@@ -51,49 +51,49 @@ export const BUILTIN_SKILL_TOOLS = Object.freeze([
     title: "切换内置世界模板",
     desc: "一键切换 7 套零成本内置通用世界模板（公寓 / Loft / 江南雅院 / 校园 / 海滨 / 星象塔 / 陆行舰）",
     tier: "basic",
-    enabled: true,
+    enabled: false,
   },
   {
     name: "map_edit_indoor_layout",
     title: "精细改造室内户型",
     desc: "增量增删楼层与房间、更换 6 种地板材质、摆放/旋转 16 件家具或开启移动基地",
     tier: "basic",
-    enabled: true,
+    enabled: false,
   },
   {
     name: "map_design_floorplan",
     title: "整体构筑建筑平面图",
     desc: "一次性设计多房间建筑平面图、门窗开合与家具排版（自动防重叠）",
     tier: "basic",
-    enabled: true,
+    enabled: false,
   },
   {
     name: "map_add_landmark",
     title: "新增地标与路网",
     desc: "在当前真实或架空世界新增一处地标并自动连接通行路线",
     tier: "basic",
-    enabled: true,
+    enabled: false,
   },
   {
     name: "map_generate_illustrated_map",
     title: "AI 精绘室内/手绘底图",
     desc: "后台生成并永久缓存 AI 精绘室内俯视图或水彩手绘地图底图",
     tier: "basic",
-    enabled: true,
+    enabled: false,
   },
   {
     name: "map_create_world",
     title: "一句话创建全新世界",
     desc: "按自然语言描述从零构筑全新的真实城市或架空幻想世界（含地标、路网与居所）",
     tier: "advanced",
-    enabled: true,
+    enabled: false,
   },
   {
     name: "map_plan_itinerary",
     title: "规划多站自主行程",
     desc: "为伙伴编排带出发时间、交通方式与停留时长的多站日程计划，到点自动真实通勤",
     tier: "advanced",
-    enabled: true,
+    enabled: false,
   },
   {
     name: "map_move_to_place",
@@ -107,20 +107,27 @@ export const BUILTIN_SKILL_TOOLS = Object.freeze([
     title: "编辑地标与连接路线",
     desc: "修改/删除已有地标信息，或创建/调整任意两处地标间的交通路线与耗时",
     tier: "advanced",
-    enabled: true,
+    enabled: false,
   },
   {
     name: "map_generate_scene_art",
     title: "绘制此刻场景插画",
     desc: "为伙伴当前所在地点、天气与心境即时绘制「此刻场景」插画并收入旅途手账",
     tier: "advanced",
-    enabled: true,
+    enabled: false,
   },
   {
     name: "map_manage_wishlist",
     title: "管理共同愿望清单地标",
     desc: "仅限私聊：添加想去的地标到共同愿望清单、完成打卡或移出清单，并写入空间记忆桥接",
     tier: "advanced",
+    enabled: false,
+  },
+  {
+    name: "map_cocreate_draft",
+    title: "统一地图共创引擎入口（便签/主题/小组件/小机关/建筑师）",
+    desc: "按需读取共创指南，发起或回滚 L1 便利贴与故事线、L2 主题氛围与 MCBP2 蓝图、L3 安全小组件与温柔小机关，及 10 项建筑师工作流",
+    tier: "basic",
     enabled: true,
   },
 ]);
@@ -206,6 +213,8 @@ export class SkillsToolsController {
       const label =
         preset === "all"
           ? `已开启全部 ${totalCount} 个地图工具`
+          : preset === "companion"
+          ? `已切换为默认精简陪伴 5+1（${enabledCount} 个核心工具，省 64% Token）`
           : `已切换为仅开启 ${basicCount || enabledCount} 个基础工具`;
       this.app?.ui?.toast?.(label);
     } catch (err) {
@@ -235,6 +244,7 @@ export class SkillsToolsController {
       <div class="mc-skill-toolbar">
         <span class="mc-skill-h4">对话可用地图工具（${total} 项）</span>
         <div class="mc-skill-preset-btns">
+          <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-preset-companion" ${this._busy ? "disabled" : ""}>精简陪伴 (5+1)</button>
           <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-preset-all" ${this._busy ? "disabled" : ""}>全部开启</button>
           <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-preset-basic" ${this._busy ? "disabled" : ""}>仅基础工具</button>
         </div>
@@ -272,6 +282,7 @@ export class SkillsToolsController {
       </div>
     `;
 
+    body.querySelector("#btn-skill-preset-companion")?.addEventListener("click", () => this.applyPreset("companion"));
     body.querySelector("#btn-skill-preset-all")?.addEventListener("click", () => this.applyPreset("all"));
     body.querySelector("#btn-skill-preset-basic")?.addEventListener("click", () => this.applyPreset("basic"));
     body.querySelectorAll("[data-skill-tool]").forEach((input) => {

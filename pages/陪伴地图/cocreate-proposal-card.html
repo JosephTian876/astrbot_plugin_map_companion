@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dawn">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>陪伴地图 · 共创试穿提案卡</title>
+  <link rel="stylesheet" href="./styles/tokens.css?v=4.1.0" />
+  <style>
+    body {
+      margin: 0;
+      padding: 12px;
+      font-family: var(--mc-font-sans, system-ui, sans-serif);
+      background: transparent;
+      color: var(--mc-text);
+    }
+    .mc-card-view {
+      background: var(--mc-surface);
+      border: 1px solid var(--mc-line-firm);
+      border-radius: var(--mc-r-panel);
+      padding: 14px 16px;
+      box-shadow: var(--mc-shadow);
+    }
+    .mc-card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .mc-card-title {
+      font-weight: 600;
+      font-size: var(--mc-text-md);
+      color: var(--mc-text-strong);
+      margin: 0;
+    }
+    .mc-card-badge {
+      font-size: var(--mc-text-2xs);
+      padding: 2px 8px;
+      border-radius: var(--mc-r-micro);
+      background: var(--mc-accent-quiet);
+      color: var(--mc-accent-ink);
+    }
+    .mc-card-summary {
+      font-size: var(--mc-text-sm);
+      color: var(--mc-text-soft);
+      line-height: 1.5;
+      margin: 0 0 12px;
+    }
+    .mc-card-status {
+      font-size: var(--mc-text-xs);
+      color: var(--mc-accent-ink);
+      margin: 0 0 10px;
+      min-height: 1em;
+    }
+    .mc-card-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .mc-card-btn {
+      border: 1px solid var(--mc-line-firm);
+      background: var(--mc-surface-soft);
+      color: var(--mc-text-strong);
+      border-radius: var(--mc-r-control);
+      padding: 6px 12px;
+      font-size: var(--mc-text-xs);
+      cursor: pointer;
+    }
+    .mc-card-btn[disabled] { opacity: 0.55; cursor: not-allowed; }
+    .mc-card-btn-primary {
+      background: var(--mc-accent-solid);
+      color: var(--mc-on-solid);
+      border-color: var(--mc-accent-solid);
+    }
+    .mc-card-link {
+      font-size: var(--mc-text-xs);
+      color: var(--mc-accent-ink);
+      text-decoration: none;
+      margin-left: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="mc-card-view" id="proposal-card">
+    <div class="mc-card-head">
+      <h3 class="mc-card-title" id="prop-title">地图共创试穿提案</h3>
+      <span class="mc-card-badge" id="prop-domain">共创预览</span>
+    </div>
+    <p class="mc-card-summary" id="prop-summary">打开陪伴地图可实时试穿预览。</p>
+    <p class="mc-card-status" id="prop-status" aria-live="polite"></p>
+    <div class="mc-card-actions">
+      <button type="button" class="mc-card-btn mc-card-btn-primary" id="btn-approve">采纳合并</button>
+      <button type="button" class="mc-card-btn" id="btn-soften">再柔和点</button>
+      <button type="button" class="mc-card-btn" id="btn-reject">取消</button>
+      <a class="mc-card-link" id="prop-link" target="_blank" rel="noopener">在地图中试穿 →</a>
+    </div>
+  </div>
+  <script>
+    (function () {
+      var currentData = {};
+      var busy = false;
+      var bridge = window.AstrBotPluginView || window.AstrBotPluginPage || null;
+
+      function setText(id, val) {
+        var el = document.getElementById(id);
+        if (el) el.textContent = String(val == null ? "" : val);
+      }
+
+      function setButtonsDisabled(flag) {
+        busy = Boolean(flag);
+        ["btn-approve", "btn-soften", "btn-reject"].forEach(function (id) {
+          var b = document.getElementById(id);
+          if (b) b.disabled = busy;
+        });
+      }
+
+      function renderData(data) {
+        currentData = (data && typeof data === "object") ? data : {};
+        setText("prop-title", currentData.title || "地图共创试穿提案");
+        setText("prop-domain", currentData.domain || "cocreate");
+        var wcag = currentData.wcag && currentData.wcag.wcag_min_ratio
+          ? "（WCAG " + currentData.wcag.wcag_min_ratio + ":1）"
+          : "";
+        setText("prop-summary", (currentData.summary || currentData.narration || "打开陪伴地图可实时试穿预览。") + wcag);
+        var softenBtn = document.getElementById("btn-soften");
+        if (softenBtn) {
+          var dom = String(currentData.domain || "").toLowerCase();
+          softenBtn.hidden = dom !== "theme" && dom !== "bundle";
+        }
+        var link = document.getElementById("prop-link");
+        if (link && currentData.preview_url) {
+          var rawUrl = String(currentData.preview_url).trim();
+          if (/^(?:https?:\/\/|\/|#)/i.test(rawUrl)) link.href = rawUrl;
+        }
+      }
+
+      async function dispatchAction(actionId) {
+        if (busy) return;
+        var payload = {
+          proposal_id: String(currentData.proposal_id || ""),
+          expected_revision: Number(currentData.expected_revision || 1)
+        };
+        setButtonsDisabled(true);
+        setText("prop-status", "正在提交操作…");
+        try {
+          if (bridge && bridge.view && typeof bridge.view.action === "function") {
+            await bridge.view.action(actionId, payload);
+            setText("prop-status", actionId === "approve" ? "已提交采纳合并。" : actionId === "soften" ? "已请求柔化预览。" : "已取消本次提案。");
+            return;
+          }
+          // Standalone fallback outside AstrBot ChatUI iframe
+          if (actionId === "approve" || actionId === "reject") {
+            var res = await fetch("./api/cocreate/proposals/decide", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                proposal_id: payload.proposal_id,
+                decision: actionId,
+                expected_rev: payload.expected_revision
+              })
+            });
+            if (!res.ok) throw new Error("请求失败 (" + res.status + ")");
+            setText("prop-status", actionId === "approve" ? "已采纳并写入时光机账本。" : "已取消提案，原世界零改动。");
+          } else {
+            setText("prop-status", "请点击右侧「在地图中试穿」体验实时柔化调色。");
+          }
+        } catch (err) {
+          setText("prop-status", (err && err.message) ? err.message : "操作失败，请稍后重试。");
+        } finally {
+          setButtonsDisabled(false);
+        }
+      }
+
+      document.getElementById("btn-approve").addEventListener("click", function () { dispatchAction("approve"); });
+      document.getElementById("btn-soften").addEventListener("click", function () { dispatchAction("soften"); });
+      document.getElementById("btn-reject").addEventListener("click", function () { dispatchAction("reject"); });
+
+      if (bridge && typeof bridge.ready === "function" && bridge.view && typeof bridge.view.subscribe === "function") {
+        bridge.ready().then(function () {
+          try {
+            bridge.view.subscribe(function (snapshot) {
+              if (snapshot && snapshot.data) renderData(snapshot.data);
+            });
+          } catch (_) {
+            /* Non-chat_message context fallback */
+          }
+        }).catch(function () {});
+      } else if (window.__MC_PROPOSAL_CARD_DATA__) {
+        renderData(window.__MC_PROPOSAL_CARD_DATA__);
+      } else {
+        try {
+          var sp = new URLSearchParams(window.location.search || "");
+          if (sp.get("proposal_id")) {
+            renderData({
+              proposal_id: sp.get("proposal_id"),
+              title: sp.get("title") || "地图共创试穿提案",
+              domain: sp.get("domain") || "theme",
+              expected_revision: Number(sp.get("expected_revision") || 1),
+              preview_url: "./#cocreate-proposal=" + encodeURIComponent(sp.get("proposal_id"))
+            });
+          }
+        } catch (_) {}
+      }
+    })();
+  </script>
+</body>
+</html>

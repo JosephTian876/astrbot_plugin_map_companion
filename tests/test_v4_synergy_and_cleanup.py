@@ -297,7 +297,8 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
         self.assertTrue(res_sa["ok"])
         self.assertEqual(res_sa["geo_bridge"]["reason"], "standalone")
 
-        # 7. LLM tool group-scope gating & private execution
+        # 7. LLM tool group-scope gating & private execution (unlock architect tool first)
+        await self.svc.toggle_skill_tools({"tool_name": "map_manage_wishlist", "enabled": True})
         plugin = object.__new__(map_main.MapCompanionPlugin)
         plugin.service = self.svc
         grp_ev = SimpleNamespace(is_private_chat=lambda: False)

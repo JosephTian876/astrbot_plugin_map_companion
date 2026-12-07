@@ -11,6 +11,8 @@
  * 所有接口路径严格对齐 `docs/API_CONTRACT.md`。
  */
 
+import { performAndroidHapticFeedback, probeStandaloneAuthPing } from "./android-bridge-helpers.js";
+
 const WS_RETRY_MIN_MS = 1500;
 const WS_RETRY_MAX_MS = 20000;
 export const DEFAULT_API_TIMEOUT_MS = 15000;
@@ -221,15 +223,28 @@ class MapCompanionApiClient {
   constructor() {
     this._ws = null;
     this._wsListeners = new Set();
+    this._authRefreshedListeners = new Set();
     this._wsRetryMs = WS_RETRY_MIN_MS;
     this._wsTimer = null;
     this._wsClosed = false;
     this._wsConnected = false;
     this._wsOnlineHandler = null;
+    this._ws1006Streak = 0;
+    this._authProbeInFlight = false;
     this._lastAuthRefreshAt = 0;
     this._scope = detectPageScope();
     this._directLoopbackBase = "";
   }
+
+  onAuthRefreshed(listener) {
+    if (typeof listener !== "function") return () => {};
+    this._authRefreshedListeners.add(listener);
+    return () => this._authRefreshedListeners.delete(listener);
+  }
+
+  performAndroidHaptic(style = "tick") { return performAndroidHapticFeedback(style); }
+  probeAuthPing() { return probeStandaloneAuthPing(this); }
+  getMobileBundle(params = {}) { return this.get("mobile-bundle", { scope: this._scope, ...params }); }
 
   _notifyAndroidSessionRefresh() {
     if (typeof window === "undefined") return false;
@@ -601,6 +616,10 @@ class MapCompanionApiClient {
 
   getSceneMemories(params = {}) {
     return this.get("scene/memories", { scope: this._scope, ...params });
+  }
+
+  stageMemoryAtlasJump(payload = {}) {
+    return this.post("memory/atlas-jump", { scope: this._scope, ...payload });
   }
 
   getTextSummary(params = {}) {
@@ -1063,7 +1082,9 @@ class MapCompanionApiClient {
       if (!window.__MC_ON_AUTH_REFRESHED__) {
         window.__MC_ON_AUTH_REFRESHED__ = () => {
           this._wsRetryMs = WS_RETRY_MIN_MS;
+          this._ws1006Streak = 0;
           if (!this._wsClosed) this.connectWs();
+          for (const fn of this._authRefreshedListeners) { try { fn(); } catch (_) {} }
         };
       }
     }
@@ -1086,6 +1107,7 @@ class MapCompanionApiClient {
         if (this._ws !== ws) return;
         this._wsConnected = true;
         this._wsRetryMs = WS_RETRY_MIN_MS;
+        this._ws1006Streak = 0;
         this._emitWs({ type: "ws_status", data: { connected: true } });
       });
 
@@ -1106,6 +1128,7 @@ class MapCompanionApiClient {
         this._wsConnected = false;
         this._emitWs({ type: "ws_status", data: { connected: false } });
         if (evt?.code === 4401 || evt?.code === 1008) this._notifyAndroidSessionRefresh();
+        else if (evt?.code === 1006) { this._ws1006Streak += 1; void this.probeAuthPing(); }
         this._scheduleReconnect();
       });
 

@@ -1,21 +1,14 @@
-/**
- * 陪伴地图 · 生态三端导航与安全跨窗口通信辅助模块
- * ----------------------------------------------------------------------------
- * - 统一 AstrBot Dashboard `/#/plugin-page/<plugin>/<page>` 标准路由（陪伴小屋 & 记忆面板）。
- * - 从 `companion_dashboard_url` / `document.referrer` / `:6185` 自动推导 Dashboard 基地址。
- * - `postMessage` 在可知来源时严格传递目标 origin，避免不必要通配符 `"*"`。
- * - 为「回到小屋」与「在记忆星图中查看」提供一致的 3-Context 回退策略。
- */
+/** 陪伴地图 · 生态三端导航与安全跨窗口通信辅助模块 */
 
 export const COTTAGE_PLUGIN_NAME = "astrbot_plugin_private_companion";
 export const COTTAGE_PAGE_NAME = "陪伴小屋";
 export const COTTAGE_PLUGIN_VIEW_HASH =
-  "/#/plugin-page/astrbot_plugin_private_companion/%E9%99%AA%E4%BC%B4%E5%B0%8F%E5%B1%8B";
+  "/#/plugin-view/astrbot_plugin_private_companion/%E9%99%AA%E4%BC%B4%E5%B0%8F%E5%B1%8B";
 
 export const MEMORY_PLUGIN_NAME = "astrbot_plugin_memory_companion";
 export const MEMORY_PAGE_NAME = "记忆面板";
 export const MEMORY_PLUGIN_VIEW_HASH =
-  "/#/plugin-page/astrbot_plugin_memory_companion/%E8%AE%B0%E5%BF%86%E9%9D%A2%E6%9D%BF";
+  "/#/plugin-view/astrbot_plugin_memory_companion/%E8%AE%B0%E5%BF%86%E9%9D%A2%E6%9D%BF";
 
 const esc = (s) =>
   String(s ?? "")
@@ -126,7 +119,11 @@ export function resolveDashboardOrigin(
   { win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null } = {}
 ) {
   const configured = parseHttpUrl(
-    state?.config?.companion_dashboard_url || state?.companion_dashboard_url || state?.config?.dashboard_origin || ""
+    state?.dashboard_origin ||
+      state?.config?.dashboard_origin ||
+      state?.config?.companion_dashboard_url ||
+      state?.companion_dashboard_url ||
+      ""
   );
   if (configured) return configured.origin;
 
@@ -151,13 +148,22 @@ export function resolveSafeParentOrigin(
   if (ref) return ref.origin;
 
   const configured = parseHttpUrl(
-    state?.config?.companion_dashboard_url || state?.companion_dashboard_url || state?.config?.dashboard_origin || ""
+    state?.dashboard_origin ||
+      state?.config?.dashboard_origin ||
+      state?.config?.companion_dashboard_url ||
+      state?.companion_dashboard_url ||
+      ""
   );
   if (configured) return configured.origin;
 
   const winParsed = parseHttpUrl(win?.location?.origin || "");
   if (winParsed) {
-    if (winParsed.port === "18768" && isLoopbackHostname(winParsed.hostname)) {
+    const cfgPort = String(state?.standalone_port ?? state?.config?.standalone_port ?? "").trim();
+    const portNum = Number(winParsed.port || 0);
+    const isStandalonePort =
+      (cfgPort && winParsed.port === cfgPort) ||
+      (Number.isFinite(portNum) && portNum >= 18760 && portNum <= 18799);
+    if (isStandalonePort && isLoopbackHostname(winParsed.hostname)) {
       return `http://${winParsed.hostname}:6185`;
     }
     return winParsed.origin;
@@ -181,13 +187,24 @@ export function buildCottageDashboardUrl(
   return origin ? `${origin}${COTTAGE_PLUGIN_VIEW_HASH}` : "";
 }
 
-export function buildMemoryGalaxyQuery({ geo_place_id = "", place_name = "", memory_id = "", world_id = "" } = {}) {
+export function buildMemoryGalaxyQueryObject({ geo_place_id = "", place_name = "", memory_id = "", world_id = "" } = {}) {
+  const obj = { view: "atlas", tab: "vector", dim: "3d" };
+  const pid = String(geo_place_id || "").trim();
+  const pname = String(place_name || "").trim();
+  const mid = String(memory_id || "").trim();
+  const wid = String(world_id || "").trim();
+  if (pid) obj.geo_place_id = pid;
+  if (mid) obj.memory_id = mid;
+  if (wid) obj.world_id = wid;
+  if (pname) obj.place_name = pname;
+  return obj;
+}
+
+export function buildMemoryGalaxyQuery(queryParams = {}) {
   const params = new URLSearchParams();
-  params.set("view", "inspect");
-  if (geo_place_id) params.set("geo_place_id", String(geo_place_id).trim());
-  if (memory_id) params.set("memory_id", String(memory_id).trim());
-  if (world_id) params.set("world_id", String(world_id).trim());
-  if (place_name) params.set("place_name", String(place_name).trim());
+  for (const [k, v] of Object.entries(buildMemoryGalaxyQueryObject(queryParams))) {
+    if (v) params.set(k, v);
+  }
   return `?${params.toString()}`;
 }
 
@@ -204,49 +221,37 @@ export function buildMemoryDashboardUrl(
 export function openQuickJumpPopover(
   targetUrl,
   {
-    id = "mc-cottage-jump-popover",
-    title = "🏡 前往陪伴小屋",
-    ariaLabel = "前往陪伴小屋快捷入口",
-    inputLabel = "陪伴小屋地址",
-    copiedToast = "已复制陪伴小屋直达地址",
-    reason = "点击下方按钮或复制链接直达陪伴小屋主页：",
-    linkUrl = "",
-    onToast = null,
-    win = typeof window !== "undefined" ? window : null,
+    id = "mc-cottage-jump-popover", title = "🏡 前往陪伴小屋", ariaLabel = "前往陪伴小屋快捷入口",
+    inputLabel = "陪伴小屋地址", copiedToast = "已复制陪伴小屋直达地址", reason = "点击下方按钮或复制链接直达陪伴小屋主页：",
+    badgeText = "", linkUrl = "", sandboxed = null, onToast = null, win = typeof window !== "undefined" ? window : null,
   } = {}
 ) {
   if (typeof document === "undefined" || !document.body) return null;
   document.getElementById(id)?.remove?.();
   const displayUrl = String(targetUrl || COTTAGE_PLUGIN_VIEW_HASH).trim();
   const hrefUrl = String(linkUrl || "").trim();
-  const hasHttpHref = /^https?:\/\//i.test(hrefUrl);
+  const inPluginSandbox = sandboxed !== null ? Boolean(sandboxed) : Boolean(win?.AstrBotPluginView || win?.AstrBotPluginPage);
+  const showExternalLink = !inPluginSandbox && /^https?:\/\//i.test(hrefUrl);
   const mobileTouch = isMobileOrTouchContext(win, document);
   const pop = document.createElement("div");
   pop.id = id;
   pop.className = "mc-cottage-jump-popover";
   pop.setAttribute("role", "dialog");
   pop.setAttribute("aria-label", ariaLabel);
-  pop.innerHTML = `<div class="mc-cjp-head"><strong>${esc(title)}</strong><button type="button" class="mc-cjp-close" aria-label="关闭">✕</button></div><p class="mc-cjp-desc">${esc(reason)}</p><div class="mc-cjp-row"><input type="text" class="mc-cjp-input" readonly value="${esc(displayUrl)}" aria-label="${esc(inputLabel)}" /><button type="button" class="mc-btn mc-btn-sm mc-cjp-copy">复制</button></div>${hasHttpHref ? `<div class="mc-cjp-actions"><a class="mc-btn mc-btn-primary mc-btn-sm" href="${esc(hrefUrl)}" target="_blank" rel="noopener noreferrer">在新标签页打开 ↗</a></div>` : ""}`;
-  pop.querySelector(".mc-cjp-close")?.addEventListener("click", () => pop.remove());
+  pop.innerHTML = `<div class="mc-cjp-head"><strong>${esc(title)}</strong><button type="button" class="mc-cjp-close" aria-label="关闭">✕</button></div>${badgeText ? `<span class="mc-cjp-badge">${esc(badgeText)}</span>` : ""}<p class="mc-cjp-desc">${esc(reason)}</p><div class="mc-cjp-row"><input type="text" class="mc-cjp-input" readonly value="${esc(displayUrl)}" aria-label="${esc(inputLabel)}" /><button type="button" class="mc-btn mc-btn-sm mc-cjp-copy">复制</button></div>${showExternalLink ? `<div class="mc-cjp-actions"><a class="mc-btn mc-btn-primary mc-btn-sm" href="${esc(hrefUrl)}" target="_blank" rel="noopener noreferrer">在新标签页打开 ↗</a></div>` : ""}`;
+  const closePop = () => { document.removeEventListener?.("keydown", onKey); document.removeEventListener?.("pointerdown", onOutside, true); pop.remove(); };
+  const onKey = (ev) => { if (ev?.key === "Escape") closePop(); };
+  const onOutside = (ev) => { if (ev?.target && !pop.contains?.(ev.target)) closePop(); };
+  pop.querySelector(".mc-cjp-close")?.addEventListener("click", closePop);
   pop.querySelector(".mc-cjp-copy")?.addEventListener("click", async () => {
     const inp = pop.querySelector(".mc-cjp-input");
     let copied = false;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(displayUrl);
-        copied = true;
-      }
-    } catch (_) {}
-    if (!copied && inp) {
-      try {
-        inp.focus();
-        inp.select();
-        copied = Boolean(document.execCommand?.("copy"));
-      } catch (_) {}
-    }
-    const manualHint = mobileTouch ? "已选中地址，请长按复制" : "已选中地址，请按 Ctrl+C 复制";
-    onToast?.(copied ? copiedToast : manualHint, copied ? "info" : "warn", 2600);
+    try { if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(displayUrl); copied = true; } } catch (_) {}
+    if (!copied && inp) { try { inp.focus(); inp.select(); copied = Boolean(document.execCommand?.("copy")); } catch (_) {} }
+    onToast?.(copied ? copiedToast : (mobileTouch ? "已选中地址，请长按复制" : "已选中地址，请按 Ctrl+C 复制"), copied ? "info" : "warn", 2600);
   });
+  document.addEventListener?.("keydown", onKey);
+  document.addEventListener?.("pointerdown", onOutside, true);
   document.body.appendChild(pop);
   return pop;
 }
@@ -269,6 +274,7 @@ export function dispatchThreeContextNavigation({
   pageName,
   hashUrl,
   fullUrl,
+  queryParams = null,
   payload,
   ackTypes = [],
   state = {},
@@ -277,12 +283,13 @@ export function dispatchThreeContextNavigation({
   onToast = null,
   ackTimeoutMs = 650,
   popoverMeta = {},
+  sandboxFallbackReason = "",
   openedToast = "",
   blockedToast = "",
   fallbackToast = "",
 } = {}) {
-  const showFallback = (url, reason) =>
-    openQuickJumpPopover(url, { ...popoverMeta, onToast, reason, linkUrl: fullUrl, win });
+  const showFallback = (url, reason, extra = {}) =>
+    openQuickJumpPopover(url, { ...popoverMeta, ...extra, onToast, reason, linkUrl: fullUrl, win });
 
   // Context 0: Android WebView 原生宿主直回陪伴小屋 / 关闭地图页
   if (isAndroidEmbedContext(win, doc) && pluginName === COTTAGE_PLUGIN_NAME) {
@@ -303,31 +310,34 @@ export function dispatchThreeContextNavigation({
     return { dispatched: false, navigated: false, standalone: false, context: "android_embed_hint", url: hashUrl, payload };
   }
 
-  // Context 1: AstrBot Plugin-Page Host (`window.AstrBotPluginView`)
-  if (win?.AstrBotPluginView) {
-    const pv = win.AstrBotPluginView;
+  // Context 1: AstrBot Plugin-Page Host (`window.AstrBotPluginView || window.AstrBotPluginPage`)
+  const pv = win?.AstrBotPluginView || win?.AstrBotPluginPage || null;
+  if (pv) {
+    const fallbackText =
+      sandboxFallbackReason || `当前 AstrBot 宿主版本未启用跨插件直跳，请点击左侧栏「${pageName}」切换，或复制下方路径：`;
     if (typeof pv.navigatePluginView === "function") {
       try {
-        const pending = Promise.resolve(pv.navigatePluginView(pluginName, pageName)).then(
+        const navCall = queryParams ? pv.navigatePluginView(pluginName, pageName, queryParams) : pv.navigatePluginView(pluginName, pageName);
+        const pending = Promise.resolve(navCall).then(
           (r) => {
             if (r === false || r?.ok === false || r?.supported === false || r?.navigated === false || (r?.code && !r?.navigated)) {
-              showFallback(hashUrl, "当前宿主版本暂未启用标签页直跳，可点此或复制下方路径直达：");
+              showFallback(hashUrl, fallbackText, { sandboxed: true });
               return { ok: false, fallback: true };
             }
             return { ok: true, fallback: false };
           },
           () => {
-            showFallback(hashUrl, "宿主标签页跳转受限，请点击下方链接或复制路径打开：");
+            showFallback(hashUrl, fallbackText, { sandboxed: true });
             return { ok: false, fallback: true };
           }
         );
         return { dispatched: true, standalone: false, context: "astrbot_plugin_view", url: hashUrl, payload, pending };
       } catch (_) {
-        showFallback(hashUrl, "宿主标签页跳转受限，请点击下方链接或复制路径打开：");
+        showFallback(hashUrl, fallbackText, { sandboxed: true });
         return { dispatched: false, standalone: false, context: "astrbot_plugin_view_fallback", url: hashUrl, payload };
       }
     }
-    showFallback(hashUrl, "当前宿主桥接未暴露直跳接口，请点击下方链接或复制路径前往：");
+    showFallback(hashUrl, fallbackText, { sandboxed: true });
     return { dispatched: false, standalone: false, context: "astrbot_plugin_view_fallback", url: hashUrl, payload };
   }
 
@@ -386,4 +396,53 @@ export function dispatchThreeContextNavigation({
   showFallback(fullUrl);
   if (fallbackToast) onToast?.(fallbackToast, "info", 3800);
   return { dispatched: false, standalone: true, context: "standalone", url: fullUrl, payload };
+}
+
+export function buildMemoryJumpFallbackCopy({ placeName = "", staged = null } = {}) {
+  const label = String(placeName || "").trim() || "该地点";
+  if (staged?.intent_staged) {
+    const mc = staged.matched_count;
+    if (typeof mc === "number" && Number.isFinite(mc) && mc > 0) {
+      return { badgeText: `${mc} 条关联记忆已就绪`, reason: `「${label}」（${mc} 条记忆）已就绪，点击左侧栏「记忆面板」即可自动飞往 3D 星图。` };
+    }
+    const suffix = mc === 0 ? "（暂未匹配到关联记忆），点击左侧栏「记忆面板」即可查看。" : "，点击左侧栏「记忆面板」即可自动飞往。";
+    return { badgeText: "3D 星图定位已就绪", reason: `「${label}」3D 星图定位已就绪${suffix}` };
+  }
+  return { badgeText: "", reason: `当前宿主未启用跨插件直跳，请点左侧栏「记忆面板」查看「${label}」，或复制路径：` };
+}
+
+export function dispatchMemoryGalaxyJump(
+  clean,
+  { state = {}, apiClient = null, win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null, onToast = null, ackTimeoutMs = 650 } = {}
+) {
+  const queryParams = buildMemoryGalaxyQueryObject(clean);
+  const fallbackQuery = buildMemoryGalaxyQuery(clean);
+  const hashUrl = `${MEMORY_PLUGIN_VIEW_HASH}${fallbackQuery}`;
+  const fullUrl = buildMemoryDashboardUrl(clean, state, { win, doc });
+  const payload = { type: "companion:navigate-memory", source: "map_companion", ...clean, ...queryParams, fallback_query: fallbackQuery };
+  const runDispatch = (staged = null) => {
+    if (staged?.installed === false) {
+      openQuickJumpPopover(MEMORY_PLUGIN_NAME, {
+        id: "mc-memory-jump-popover", title: "✦ 未安装记忆插件", ariaLabel: "未安装记忆插件提示",
+        inputLabel: "记忆插件 ID", copiedToast: "已复制记忆插件 ID", badgeText: "选装联动", sandboxed: true, linkUrl: "", onToast, win,
+        reason: `安装并启用「我会牢牢记住你」（${MEMORY_PLUGIN_NAME}）后，即可在 3D 星图查看「${clean.place_name || "该地点"}」记忆。`,
+      });
+      return { dispatched: false, navigated: false, installed: false, context: "memory_not_installed", url: hashUrl, payload, fallbackQuery, staged };
+    }
+    const copy = buildMemoryJumpFallbackCopy({ placeName: clean.place_name, staged });
+    const res = dispatchThreeContextNavigation({
+      pluginName: MEMORY_PLUGIN_NAME, pageName: MEMORY_PAGE_NAME, hashUrl, fullUrl, queryParams, payload,
+      ackTypes: ["companion:navigate-memory-ack", "memory:navigate-ack"], state, win, doc, onToast, ackTimeoutMs,
+      sandboxFallbackReason: copy.reason,
+      popoverMeta: { id: "mc-memory-jump-popover", title: "✦ 在记忆星图中查看", ariaLabel: "前往记忆面板快捷入口", inputLabel: "记忆星图直达地址", copiedToast: "已复制记忆星图直达地址", badgeText: copy.badgeText },
+      openedToast: "已为您在新标签页打开 3D 记忆星图。",
+      blockedToast: "浏览器拦截了弹窗；已为您展示 3D 记忆星图直达卡片。",
+      fallbackToast: `记忆星图定位已就绪（${clean.place_name || fallbackQuery}），请在记忆面板查看。`,
+    });
+    return { ...res, fallbackQuery, staged };
+  };
+  if (typeof apiClient?.stageMemoryAtlasJump !== "function") return runDispatch(null);
+  const stagedP = Promise.resolve().then(() => apiClient.stageMemoryAtlasJump(queryParams)).catch(() => null);
+  const timeoutP = new Promise((resolve) => { const t = setTimeout(() => resolve(null), 650); t?.unref?.(); });
+  return Promise.race([stagedP, timeoutP]).then(runDispatch);
 }

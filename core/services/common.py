@@ -170,7 +170,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "map_layer_mode": "vector3d",
     "offline_packs_dir": "",
     "offline_auto_fallback": True,
-    "disabled_llm_tools": [],
+    "llm_tool_preset": "companion",
+    "disabled_llm_tools": [
+        "map_add_landmark",
+        "map_apply_world_template",
+        "map_create_world",
+        "map_design_floorplan",
+        "map_edit_indoor_layout",
+        "map_generate_illustrated_map",
+        "map_generate_scene_art",
+        "map_manage_place_or_route",
+        "map_manage_wishlist",
+        "map_plan_itinerary",
+    ],
+    "enable_mcp_server": False,
     "autonomous_itinerary_enabled": True,
     "enable_online_routing": True,
     "enable_art_vision_review": True,
@@ -273,8 +286,25 @@ MAP_SKILL_TOOLS: tuple[dict[str, str], ...] = (
         "desc": "仅限私聊：添加想去的地标到共同愿望清单、完成打卡或移出清单，并写入空间记忆桥接",
         "tier": "advanced",
     },
+    {
+        "name": "map_cocreate_draft",
+        "title": "统一地图共创与进阶工坊入口",
+        "desc": "5+1 精简默认核心入口：按需拉取专题配方(help)、提交 L1 便利贴/故事线、L2 主题/氛围、L3 小组件/温柔小机关提案、时光机回滚与进阶造景",
+        "tier": "basic",
+    },
 )
 MAP_SKILL_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in MAP_SKILL_TOOLS)
+COMPANION_CORE_TOOL_NAMES: frozenset[str] = frozenset({
+    "map_look_around",
+    "map_check_world",
+    "map_move_to_place",
+    "map_cobuild_room",
+    "map_pin_memory",
+    "map_cocreate_draft",
+})
+DEFAULT_COMPANION_DISABLED_TOOLS: tuple[str, ...] = tuple(
+    sorted(MAP_SKILL_TOOL_NAMES - COMPANION_CORE_TOOL_NAMES)
+)
 BASIC_SKILL_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in MAP_SKILL_TOOLS if t["tier"] == "basic")
 CHAT_FIRST_SKILL_TOOL_NAMES: frozenset[str] = frozenset({
     "map_check_world",
@@ -329,7 +359,9 @@ UPDATABLE_SETTING_KEYS: frozenset[str] = frozenset({
     "default_role_name",
     "offline_packs_dir",
     "offline_auto_fallback",
+    "llm_tool_preset",
     "disabled_llm_tools",
+    "enable_mcp_server",
     "autonomous_itinerary_enabled",
     "enable_online_routing",
     "allow_bot_micro_surprises",

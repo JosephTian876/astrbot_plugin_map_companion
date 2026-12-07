@@ -114,6 +114,20 @@ export function renderActivityBubbleSvg(pos, text, vbW = 640) {
   `;
 }
 
+export function estimateSvgPillWidth(label = "", { minWidth = 60, maxWidth = 152, padX = 16 } = {}) {
+  let units = 0;
+  for (const ch of String(label || "")) {
+    units += ch.charCodeAt(0) > 255 ? 10.5 : 6.2;
+  }
+  return clamp(Math.ceil(units + padX), minWidth, maxWidth);
+}
+
+export function truncateVisualLabel(label = "", maxChars = 14) {
+  const chars = [...String(label || "").trim()];
+  if (chars.length <= maxChars) return chars.join("");
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
+}
+
 export function buildLiveActorsMarkup({
   roleOnThisFloor,
   coPresent,
@@ -130,6 +144,8 @@ export function buildLiveActorsMarkup({
   reducedMotion = false,
 }) {
   const staticMotion = Boolean(lite || reducedMotion);
+  const displayRoleName = truncateVisualLabel(roleName, 12);
+  const namePillW = estimateSvgPillWidth(displayRoleName, { minWidth: 60, maxWidth: 148, padX: 16 });
   const avatarInnerSvg = avatarSrc
     ? `<image href="${esc(avatarSrc)}" x="-16" y="-16" width="32" height="32" preserveAspectRatio="xMidYMid slice" clip-path="url(#mc-indoor-avatar-clip)" />`
     : `<text text-anchor="middle" dy="4.5" fill="var(--mc-on-solid)" font-size="12" font-weight="700" font-family="var(--mc-font-serif)">${esc(String(roleName).slice(0, 1))}</text>`;
@@ -150,8 +166,8 @@ export function buildLiveActorsMarkup({
                <circle r="16.5" fill="var(--mc-accent-solid)" stroke="var(--mc-surface-raised)" stroke-width="2.6" />
                ${avatarInnerSvg}
              </g>
-             <rect x="-30" y="19" width="60" height="16" rx="8" fill="var(--mc-surface-raised)" stroke="var(--mc-accent)" stroke-width="1" />
-             <text text-anchor="middle" y="30.5" fill="var(--mc-text-strong)" font-size="9.5" font-weight="600">${esc(roleName)}</text>
+             <rect x="${(-namePillW * 0.5).toFixed(1)}" y="19" width="${namePillW.toFixed(1)}" height="16" rx="8" fill="var(--mc-surface-raised)" stroke="var(--mc-accent)" stroke-width="1" />
+             <text text-anchor="middle" y="30.5" fill="var(--mc-text-strong)" font-size="9.5" font-weight="600">${esc(displayRoleName)}</text>
            </g>
          </g>`
       : "";

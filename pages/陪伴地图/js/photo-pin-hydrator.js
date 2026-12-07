@@ -434,7 +434,7 @@ export function attachPhotoLightboxActions(bodyEl, pin, { apiClient = null, stor
           memory_id: String(pin.memory_id || "").trim(),
           world_id: String(state?.world?.world_id || "").trim(),
         },
-        { onToast: (m, t, d) => app?.ui?.toast?.(m, t, d) }
+        { state, apiClient, onToast: (m, t, d) => app?.ui?.toast?.(m, t, d) }
       );
     });
     bar.appendChild(galaxyBtn);

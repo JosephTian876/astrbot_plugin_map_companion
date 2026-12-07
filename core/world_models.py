@@ -1080,9 +1080,64 @@ class TransitEdge:
         )
 
 
+_ADVERSE_LEVEL_BY_CANONICAL_CODE: dict[str, int] = {
+    "clear": 0,
+    "partly_cloudy": 0,
+    "overcast": 0,
+    "cloudy": 0,
+    "fog": 1,
+    "drizzle": 1,
+    "rain_light": 1,
+    "light_rain": 1,
+    "rain": 2,
+    "showers": 2,
+    "snow_light": 2,
+    "light_snow": 2,
+    "snow": 2,
+    "sleet": 2,
+    "rain_heavy": 3,
+    "heavy_rain": 3,
+    "snow_heavy": 3,
+    "heavy_snow": 3,
+    "thunderstorm": 3,
+    "storm": 3,
+    "hail": 3,
+    "typhoon": 3,
+    "blizzard": 3,
+    "squall": 3,
+}
+
+
+def _wmo_to_adverse_level(weather_code: int | None, canonical_code: str = "") -> int:
+    if weather_code is not None and not isinstance(weather_code, bool):
+        wc = int(weather_code)
+        if wc in (0, 1, 2, 3):
+            return 0
+        if wc in (45, 48, 51, 53, 55, 56, 57, 61, 80):
+            return 1
+        if wc in (63, 66, 71, 73, 77, 81, 85):
+            return 2
+        if wc in (65, 67, 75, 82, 86, 95, 96, 99):
+            return 3
+        if wc >= 95:
+            return 3
+        if wc >= 70:
+            return 2
+        if wc >= 50:
+            return 1
+        return 0
+    return _ADVERSE_LEVEL_BY_CANONICAL_CODE.get(str(canonical_code or "").strip().lower(), 0)
+
+
 @dataclass
 class WeatherInfo:
-    """Real-time or deterministic offline weather state for a location."""
+    """Real-time or deterministic offline weather state for a location.
+
+    Authoritative weather metadata contract:
+    - ``weather_code`` carries standard WMO integer code (0..99) when known.
+    - ``adverse_level`` carries normalized severity ``0..3`` (0=benign,
+      1=mild drizzle/fog, 2=moderate rain/snow, 3=heavy storm/blizzard/thunder).
+    """
 
     code: str = "clear"
     condition: str = "晴朗"
@@ -1093,9 +1148,28 @@ class WeatherInfo:
     solar_phase: str = "afternoon"
     source: str = "fallback"  # "open-meteo" | "fallback"
     fetched_at: str = field(default_factory=utc_now_iso)
+    weather_code: int | None = None
+    adverse_level: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.weather_code is not None and not isinstance(self.weather_code, bool):
+            try:
+                wc = int(self.weather_code)
+                self.weather_code = wc if 0 <= wc <= 99 else None
+            except (TypeError, ValueError):
+                self.weather_code = None
+        else:
+            self.weather_code = None
+        if self.adverse_level is None or isinstance(self.adverse_level, bool):
+            self.adverse_level = _wmo_to_adverse_level(self.weather_code, self.code)
+        else:
+            try:
+                self.adverse_level = max(0, min(3, int(self.adverse_level)))
+            except (TypeError, ValueError):
+                self.adverse_level = _wmo_to_adverse_level(self.weather_code, self.code)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "code": self.code,
             "condition": self.condition,
             "temperature_c": round(float(self.temperature_c), 1),
@@ -1104,7 +1178,11 @@ class WeatherInfo:
             "icon": self.icon,
             "solar_phase": self.solar_phase,
             "source": self.source,
+            "adverse_level": int(self.adverse_level if self.adverse_level is not None else 0),
         }
+        if self.weather_code is not None:
+            payload["weather_code"] = int(self.weather_code)
+        return payload
 
     def short_summary(self) -> str:
         temp_val = round(self.temperature_c)
@@ -1112,6 +1190,22 @@ class WeatherInfo:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WeatherInfo:
+        raw_wc = data.get("weather_code")
+        wc: int | None = None
+        if raw_wc is not None and not isinstance(raw_wc, bool) and str(raw_wc).strip() != "":
+            try:
+                parsed_wc = int(raw_wc)
+                if 0 <= parsed_wc <= 99:
+                    wc = parsed_wc
+            except (TypeError, ValueError):
+                wc = None
+        raw_adv = data.get("adverse_level")
+        adv: int | None = None
+        if raw_adv is not None and not isinstance(raw_adv, bool) and str(raw_adv).strip() != "":
+            try:
+                adv = max(0, min(3, int(raw_adv)))
+            except (TypeError, ValueError):
+                adv = None
         return cls(
             code=_safe_str(data.get("code"), "clear"),
             condition=_safe_str(data.get("condition"), "晴朗"),
@@ -1122,6 +1216,8 @@ class WeatherInfo:
             solar_phase=_safe_str(data.get("solar_phase"), "afternoon"),
             source=_safe_str(data.get("source"), "fallback"),
             fetched_at=_safe_str(data.get("fetched_at")) or utc_now_iso(),
+            weather_code=wc,
+            adverse_level=adv,
         )
 
 

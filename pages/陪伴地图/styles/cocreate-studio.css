@@ -1,0 +1,453 @@
+/* ============================================================================
+   陪伴地图 · 共创工作室、零刷新试穿预览条与安全小组件样式 (cocreate-studio.css)
+   - 100% 语义令牌驱动 (--mc-*)，0 硬编码色值，0 裸 px 圆角（严守三阶同心圆角法则）
+   - 严格层叠秩序：试穿预览条 z = popover+4，共创抽屉 z = drawer，零遮挡顶栏与浮控轨
+   ============================================================================ */
+
+/* -------------------- 零刷新毛玻璃「试穿预览条」 -------------------- */
+.mc-tryon-bar {
+  position: fixed;
+  top: calc(var(--mc-topbar-h) + 10px);
+  left: 50%;
+  transform: translateX(-50%) translateY(-10px);
+  z-index: calc(var(--mc-z-drawer) + 2);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(92vw, 720px);
+  padding: 8px 12px 8px 14px;
+  background: var(--mc-veil-strong, var(--mc-surface-raised));
+  backdrop-filter: blur(16px) saturate(1.18);
+  -webkit-backdrop-filter: blur(16px) saturate(1.18);
+  border: 1px solid var(--mc-line-firm);
+  border-radius: var(--mc-r-panel);
+  box-shadow: var(--mc-shadow-lift);
+  color: var(--mc-text-strong);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity var(--mc-dur-base) var(--mc-ease),
+    transform var(--mc-dur-base) var(--mc-ease),
+    left var(--mc-dur-base) var(--mc-ease),
+    max-width var(--mc-dur-base) var(--mc-ease);
+}
+
+.mc-tryon-bar.is-visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+  pointer-events: auto;
+}
+
+/* 桌面端共创抽屉展开时，试穿预览条丝滑居中至抽屉左侧净空，保证 1440 / 1280 / 1024px 均 0px 重叠 */
+@media (min-width: 901px) {
+  body.mc-cocreate-drawer-open .mc-tryon-bar {
+    --mc-drawer-safe-w: 426px;
+    left: calc((100% - var(--mc-drawer-safe-w)) / 2);
+    max-width: min(680px, calc(100% - var(--mc-drawer-safe-w) - 24px));
+  }
+}
+
+.mc-tryon-dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: var(--mc-r-pill);
+  background: var(--mc-accent-solid);
+  box-shadow: 0 0 0 4px var(--mc-accent-quiet);
+  animation: mc-tryon-pulse 2.2s var(--mc-ease-soft) infinite;
+}
+
+@keyframes mc-tryon-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.18); opacity: 0.72; }
+}
+
+.mc-tryon-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.mc-tryon-title {
+  font-size: var(--mc-text-sm);
+  font-weight: 600;
+  color: var(--mc-text-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mc-tryon-sub {
+  font-size: var(--mc-text-2xs);
+  color: var(--mc-text-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mc-tryon-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+/* -------------------- 纸感共创工作室抽屉 -------------------- */
+.mc-cocreate-drawer {
+  position: fixed;
+  top: calc(var(--mc-topbar-h) + 12px);
+  right: 14px;
+  bottom: 14px;
+  width: min(410px, calc(100vw - 28px));
+  z-index: var(--mc-z-drawer);
+  display: flex;
+  flex-direction: column;
+  background: var(--mc-surface);
+  background-image: var(--mc-paper-pattern);
+  background-size: var(--mc-paper-size);
+  border: 1px solid var(--mc-line-firm);
+  border-radius: var(--mc-r-panel);
+  box-shadow: var(--mc-shadow-lift);
+  color: var(--mc-text);
+  overflow: hidden;
+  transform: translateX(18px);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform var(--mc-dur-base) var(--mc-ease),
+    opacity var(--mc-dur-base) var(--mc-ease);
+}
+
+.mc-cocreate-drawer.is-open {
+  transform: translateX(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.mc-cocreate-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--mc-line);
+  background: var(--mc-surface-soft);
+}
+
+.mc-cocreate-heading {
+  margin: 0;
+  font-family: var(--mc-heading-font);
+  font-size: var(--mc-text-md);
+  font-weight: 700;
+  color: var(--mc-text-strong);
+}
+
+.mc-cocreate-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 3px;
+  margin: 10px 12px 6px;
+  padding: 3px;
+  background: var(--mc-surface-sunken);
+  border-radius: var(--mc-r-track);
+}
+
+.mc-cocreate-tab {
+  border: 0;
+  background: transparent;
+  color: var(--mc-text-soft);
+  border-radius: var(--mc-r-control);
+  padding: 6px 4px;
+  font-size: var(--mc-text-xs);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background var(--mc-dur-fast) var(--mc-ease),
+    color var(--mc-dur-fast) var(--mc-ease);
+}
+
+.mc-cocreate-tab.is-active {
+  background: var(--mc-surface-raised);
+  color: var(--mc-text-strong);
+  font-weight: 600;
+  box-shadow: var(--mc-shadow-sm);
+}
+
+.mc-cocreate-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mc-cocreate-card {
+  background: var(--mc-surface-raised);
+  border: 1px solid var(--mc-line);
+  border-radius: var(--mc-r-subcard);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mc-cocreate-card-title {
+  margin: 0;
+  font-size: var(--mc-text-sm);
+  font-weight: 600;
+  color: var(--mc-text-strong);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.mc-cocreate-session-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--mc-r-control);
+  border: 1px solid var(--mc-line-firm);
+  background: var(--mc-surface-soft);
+  color: var(--mc-text-strong);
+  font-size: var(--mc-text-xs);
+  cursor: pointer;
+}
+
+.mc-cocreate-session-pill.is-live {
+  background: var(--mc-accent-quiet);
+  border-color: var(--mc-accent);
+  color: var(--mc-accent-ink);
+  font-weight: 600;
+}
+
+/* -------------------- 纸感便利贴列表 -------------------- */
+.mc-sticky-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mc-sticky-item {
+  position: relative;
+  padding: 9px 10px;
+  border-radius: var(--mc-r-control);
+  border: 1px solid var(--mc-line);
+  background: var(--mc-surface-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mc-sticky-item[data-tone="warm"] { background: var(--mc-accent-quiet); }
+.mc-sticky-item[data-tone="sage"] { background: var(--mc-ok-quiet); }
+.mc-sticky-item[data-tone="dusk"] { background: var(--mc-warn-quiet); }
+
+.mc-sticky-text {
+  font-size: var(--mc-text-xs);
+  line-height: 1.45;
+  color: var(--mc-text-strong);
+  word-break: break-word;
+}
+
+.mc-sticky-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--mc-text-2xs);
+  color: var(--mc-text-soft);
+}
+
+/* -------------------- 桌面悬浮安全小组件坞 -------------------- */
+.mc-widget-dock {
+  position: fixed;
+  left: 16px;
+  bottom: 16px;
+  z-index: var(--mc-z-floating);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(280px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.mc-widget-tile {
+  pointer-events: auto;
+  background: var(--mc-veil-strong);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--mc-line-firm);
+  border-radius: var(--mc-r-panel);
+  padding: 10px 12px;
+  box-shadow: var(--mc-shadow);
+  color: var(--mc-text);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mc-widget-tile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--mc-text-xs);
+  font-weight: 600;
+  color: var(--mc-text-strong);
+}
+
+.mc-widget-countdown {
+  font-family: var(--mc-heading-font);
+  font-size: var(--mc-text-xl);
+  font-weight: 700;
+  color: var(--mc-accent-ink);
+  line-height: 1.15;
+}
+
+.mc-widget-check-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--mc-text-xs);
+  color: var(--mc-text);
+  cursor: pointer;
+}
+
+.mc-widget-check-row.is-done {
+  text-decoration: line-through;
+  color: var(--mc-text-faint);
+}
+
+/* -------------------- 绘本氛围粒子覆盖层（无交互遮挡） -------------------- */
+.mc-particles-layer {
+  position: fixed;
+  inset: 0;
+  z-index: var(--mc-z-map-overlay);
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.mc-particle-dot {
+  position: absolute;
+  top: -12px;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--mc-r-pill);
+  background: var(--mc-window-glow);
+  opacity: 0.65;
+  animation: mc-particle-drift 10s linear infinite;
+}
+
+@keyframes mc-particle-drift {
+  0% { transform: translate3d(0, -10px, 0) rotate(0deg); opacity: 0; }
+  12% { opacity: 0.7; }
+  88% { opacity: 0.55; }
+  100% { transform: translate3d(38px, 102vh, 0) rotate(240deg); opacity: 0; }
+}
+
+.mc-ledger-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--mc-r-control);
+  background: var(--mc-surface-soft);
+  border: 1px solid var(--mc-line);
+  font-size: var(--mc-text-xs);
+}
+
+.mc-cocreate-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mc-cocreate-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--mc-line-firm);
+  border-radius: var(--mc-r-control);
+  background: var(--mc-surface);
+  color: var(--mc-text-strong);
+  font-size: var(--mc-text-xs);
+}
+
+.mc-cocreate-btn {
+  border: 1px solid var(--mc-line-firm);
+  background: var(--mc-surface-soft);
+  color: var(--mc-text-strong);
+  border-radius: var(--mc-r-control);
+  padding: 6px 10px;
+  font-size: var(--mc-text-xs);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mc-cocreate-btn.is-primary {
+  background: var(--mc-accent-solid);
+  border-color: var(--mc-accent-solid);
+  color: var(--mc-on-solid);
+}
+
+.mc-cocreate-btn.is-quiet {
+  background: transparent;
+  border-color: var(--mc-line);
+  color: var(--mc-text-soft);
+}
+
+@media (max-width: 900px) {
+  .mc-tryon-bar {
+    left: 50%;
+    width: calc(100vw - 24px);
+    max-width: calc(100vw - 24px);
+    flex-wrap: wrap;
+    padding: 8px 10px;
+  }
+
+  body.mc-tryon-active .mc-cocreate-drawer {
+    top: calc(var(--mc-topbar-h) + 114px);
+  }
+}
+
+@media (max-width: 768px) {
+  .mc-tryon-bar {
+    top: calc(var(--mc-mobile-topbar-h) + 8px);
+    flex-wrap: wrap;
+    width: calc(100vw - 20px);
+    max-width: calc(100vw - 20px);
+    padding: 7px 10px;
+    gap: 6px;
+  }
+
+  .mc-cocreate-drawer {
+    top: calc(var(--mc-mobile-topbar-h) + 8px);
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    width: auto;
+  }
+
+  /* 移动端 390px 下试穿条与共创抽屉保留 >= 6px 呼吸缝隙（防止两行折行后贴边碰撞） */
+  body.mc-tryon-active .mc-cocreate-drawer {
+    top: calc(var(--mc-mobile-topbar-h) + var(--mc-tryon-bar-h, 100px) + 14px);
+  }
+
+  .mc-widget-dock {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-tryon-dot,
+  .mc-particle-dot {
+    animation: none;
+  }
+}

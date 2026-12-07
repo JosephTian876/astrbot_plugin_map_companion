@@ -27,7 +27,7 @@ import sys  # noqa: F401 - tests patch ``bridges.web_server.sys.platform`` for t
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aiohttp import WSMsgType, web
 
@@ -249,6 +249,7 @@ class MapWebServer:
         user_avatar_bridge: UserAvatarBridge | None = None,
         brand_icon_bridge: BrandIconBridge | None = None,
         scene_art_bridge: SceneArtBridge | None = None,
+        memory_bridge: Any = None,
         sse_heartbeat_seconds: float = DEFAULT_HEARTBEAT_SECONDS,
         browser_opener: Callable[[str], bool] | None = None,
         auth_token: str | None = None,
@@ -275,6 +276,7 @@ class MapWebServer:
         self.user_avatar_bridge = user_avatar_bridge or UserAvatarBridge(service)
         self.brand_icon_bridge = brand_icon_bridge or BrandIconBridge(service)
         self.scene_art_bridge = scene_art_bridge or SceneArtBridge(service)
+        self.memory_bridge = memory_bridge
         hook_kwargs: dict[str, Any] = {}
         if getattr(self.service, "_avatar_info_fn", None) is None:
             hook_kwargs["avatar_info_fn"] = self.avatar_bridge.get_avatar_info
@@ -305,10 +307,13 @@ class MapWebServer:
         return f"http://{display_host}:{port}"
 
     def authenticated_url(self, target_url: str | None = None) -> str:
-        """Return a shareable URL containing the standalone auth token query parameter."""
-        base = (target_url or self.base_url).rstrip("/")
-        sep = "&" if "?" in base else "?"
-        return f"{base}/{sep}token={self.auth_token}" if "?" not in base else f"{base}{sep}token={self.auth_token}"
+        """Return a shareable RFC 3986 URL containing the standalone auth token query parameter."""
+        raw = str(target_url or self.base_url).strip()
+        parsed = urlsplit(raw)
+        path = parsed.path or "/"
+        query_items = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != "token"]
+        query_items.append(("token", self.auth_token))
+        return urlunsplit((parsed.scheme, parsed.netloc, path, urlencode(query_items), parsed.fragment))
 
     # ------------------------------------------------------------ Security & CORS helpers
     def _allowed_origins_for_request(self, request: web.Request) -> set[str]:
@@ -437,6 +442,17 @@ class MapWebServer:
                 self._apply_cors_headers(request, resp_h, allowed_origin=allowed_origin)
                 return resp_h
 
+            # 2b. Optional Stateless MCP Streamable HTTP endpoint:
+            # Always delegates directly to _handle_mcp so disabled mode returns 404 (0 MB)
+            # and enabled mode strictly enforces Bearer/Header 401 EVEN on loopback!
+            if request.path == "/mcp":
+                try:
+                    resp_mcp = await handler(request)
+                except web.HTTPException as exc:
+                    resp_mcp = exc
+                self._apply_cors_headers(request, resp_mcp, allowed_origin=allowed_origin)
+                return resp_mcp
+
             # 3. Token verification & cross-site request protection
             candidate_tok, tok_source = extract_auth_token_from_request(request)
             token_valid = bool(candidate_tok and hmac.compare_digest(candidate_tok, self.auth_token))
@@ -535,7 +551,11 @@ class MapWebServer:
 
     def _view_for(self, spec: Any, router_mod: Any) -> Callable[[web.Request], Awaitable[web.StreamResponse]]:
         if spec.adapter_side:
-            native = {"ws": self._handle_ws, "events_stream": self._handle_events_stream}
+            native = {
+                "ws": self._handle_ws,
+                "events_stream": self._handle_events_stream,
+                "mcp_endpoint": self._handle_mcp,
+            }
             return native[spec.handler]
         handler = router_mod.shared_handler(spec)
 
@@ -585,6 +605,29 @@ class MapWebServer:
         except ImportError:
             from transport.handlers_media import resolve_active_world_map_art_key  # type: ignore[no-redef]
         return resolve_active_world_map_art_key(self.service, world_id=world_id, role_id=role_id)
+
+    async def _handle_mcp(self, request: web.Request) -> web.StreamResponse:
+        """Lazy zero-dep Stateless MCP Streamable HTTP adapter (404 & 0 MB when disabled)."""
+        if not bool(self.service.config.get("enable_mcp_server", False)):
+            return web.json_response(
+                {"status": "error", "error": "mcp_server_disabled", "message": "MCP endpoint is disabled."},
+                status=404,
+            )
+        try:
+            from .mcp_http import handle_mcp_http_request
+        except ImportError:
+            from bridges.mcp_http import handle_mcp_http_request  # type: ignore[no-redef]
+        raw_body = await request.read()
+        status, body, extra_headers = await handle_mcp_http_request(
+            service=self.service,
+            auth_token=self.auth_token,
+            method=request.method,
+            headers=request.headers,
+            raw_body=raw_body,
+        )
+        if body is None:
+            return web.Response(status=status, headers=extra_headers or None)
+        return web.json_response(body, status=status, headers=extra_headers or None)
 
     # ------------------------------------------------------------ Lifecycle
     async def start(self) -> int:
@@ -672,10 +715,23 @@ class MapWebServer:
         return ws
 
     async def _handle_events_stream(self, request: web.Request) -> web.StreamResponse:
-        """Real-time SSE stream with bounded queues, 25s heartbeats, and leak-free cleanup."""
+        """Real-time SSE stream with Last-Event-ID ring-buffer replay, 25s heartbeats, and leak-free cleanup."""
         sse_scope = (request.query.get("scope") or "private").strip().lower()
         if sse_scope != "group":
             sse_scope = "private"
+
+        raw_last_id = (
+            request.headers.get("Last-Event-ID")
+            or request.query.get("last_event_id")
+            or request.query.get("since_seq")
+            or ""
+        ).strip()
+        last_event_id = 0
+        if raw_last_id:
+            try:
+                last_event_id = max(0, int(raw_last_id))
+            except (TypeError, ValueError):
+                last_event_id = 0
 
         is_loopback = is_strict_loopback_request(request.remote, request.host, request.headers)
         allowed_origin = self._resolve_allowed_origin(request, is_loopback=is_loopback)
@@ -690,7 +746,15 @@ class MapWebServer:
         )
         self._apply_cors_headers(request, resp, allowed_origin=allowed_origin)
         await resp.prepare(request)
+        sanitizer = getattr(self.service, "_sanitize_sse_event", None)
+        # Subscribe BEFORE replaying so live frames published during replay are never lost.
         sub = self.service.sse_hub.subscribe(scope_kind=sse_scope)
+        replay_frames, needs_sync = self.service.sse_hub.replay_frames_since(
+            last_event_id,
+            scope_kind=sse_scope,
+            sanitizer=sanitizer if callable(sanitizer) else None,
+        )
+        latest_seq = self.service.sse_hub.latest_seq
         try:
             await resp.write(
                 format_sse_frame(
@@ -699,10 +763,26 @@ class MapWebServer:
                         "ok": True,
                         "plugin": "astrbot_plugin_map_companion",
                         "scope": sse_scope,
+                        "latest_seq": latest_seq,
+                        "replayed": len(replay_frames),
                     },
-                    event_id=0,
+                    event_id=latest_seq if last_event_id == 0 else 0,
                 )
             )
+            if needs_sync:
+                await resp.write(
+                    format_sse_frame(
+                        "sync_required",
+                        {
+                            "reason": "ring_buffer_overflow",
+                            "since_seq": last_event_id,
+                            "latest_seq": latest_seq,
+                        },
+                        event_id=latest_seq,
+                    )
+                )
+            for rframe in replay_frames:
+                await resp.write(rframe)
             while not sub.closed:
                 try:
                     frame = await asyncio.wait_for(sub.queue.get(), timeout=self.sse_heartbeat_seconds)

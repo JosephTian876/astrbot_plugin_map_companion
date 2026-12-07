@@ -186,3 +186,47 @@ export function handleNativeBackStack(app, mobileUx, { doc = typeof document !==
   }
   return false;
 }
+
+export function performAndroidHapticFeedback(style = "tick") {
+  if (typeof window === "undefined") return false;
+  const bridge = window.CompanionAndroidBridge;
+  if (!bridge) return false;
+  try {
+    if (typeof bridge.performHaptic === "function") {
+      bridge.performHaptic(String(style || "tick"));
+      return true;
+    }
+    if (typeof bridge.triggerHaptic === "function") {
+      bridge.triggerHaptic(String(style || "tick"));
+      return true;
+    }
+  } catch (_) {
+    /* ignore non-Android or unsupported haptic */
+  }
+  return false;
+}
+
+export async function probeStandaloneAuthPing(client) {
+  if (!client || client.isDashboardHost || client._authProbeInFlight) return { ok: true, status: 200 };
+  if (typeof fetch !== "function") return { ok: true, status: 200 };
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return { ok: true, status: 0 };
+  client._authProbeInFlight = true;
+  try {
+    const url = client._httpUrl("auth/ping", { scope: client._scope });
+    const resp = await client._fetchWithTimeout(
+      url,
+      { method: "GET", credentials: "include", cache: "no-store" },
+      5000,
+      "auth/ping"
+    );
+    if (resp && resp.status === 401) {
+      client._notifyAndroidSessionRefresh();
+      return { ok: false, status: 401 };
+    }
+    return { ok: Boolean(resp && resp.ok), status: resp?.status || 0 };
+  } catch (_) {
+    return { ok: false, status: 0 };
+  } finally {
+    client._authProbeInFlight = false;
+  }
+}

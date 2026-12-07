@@ -9,6 +9,7 @@ differed in LOGIC (multipart payload sources, traversal guards, binary error bod
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from typing import Any
@@ -53,7 +54,8 @@ async def h_indoor_ensure(ctx: RouterContext, req: NeutralRequest) -> HttpResult
     try:
         payload = await req.json()
         return ok(
-            ctx.service.ensure_place_indoor_space(
+            await asyncio.to_thread(
+                ctx.service.ensure_place_indoor_space,
                 place_id=payload.get("place_id"),
                 world_id=payload.get("world_id"),
                 role_id=payload.get("role_id"),
@@ -96,7 +98,7 @@ async def h_vision_snapshot(ctx: RouterContext, req: NeutralRequest) -> HttpResu
                 payload = {**meta, "raw_bytes": upload.data if upload.found else None}
         else:
             payload = await req.json()
-        return ok(ctx.service.put_vision_snapshot(payload))
+        return ok(await asyncio.to_thread(ctx.service.put_vision_snapshot, payload))
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
@@ -134,7 +136,8 @@ async def h_indoor_cobuild(ctx: RouterContext, req: NeutralRequest) -> HttpResul
 async def h_indoor_proposals_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         return ok(
-            ctx.service.list_room_proposals(
+            await asyncio.to_thread(
+                ctx.service.list_room_proposals,
                 space_id=req.q("space_id") or None,
                 status=req.q("status") or "pending",
                 role_id=req.q("role_id") or None,
@@ -185,7 +188,8 @@ async def h_indoor_history_list(ctx: RouterContext, req: NeutralRequest) -> Http
     limit = _limit(req, 20)
     try:
         return ok(
-            ctx.service.list_room_history(
+            await asyncio.to_thread(
+                ctx.service.list_room_history,
                 space_id=req.q("space_id") or None,
                 role_id=req.q("role_id") or None,
                 limit=limit,
@@ -235,7 +239,8 @@ async def h_indoor_history_restore_post(ctx: RouterContext, req: NeutralRequest)
 async def h_indoor_blueprint_export(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         return ok(
-            ctx.service.export_room_blueprint(
+            await asyncio.to_thread(
+                ctx.service.export_room_blueprint,
                 space_id=req.q("space_id") or None,
                 role_id=req.q("role_id") or None,
             )

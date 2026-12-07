@@ -31,6 +31,16 @@ class MapCompanionApp {
       onRespondArrivalPrompt: (action, nextId) => this.respondArrivalPrompt?.(action, nextId),
       onEnterIndoor: (place) => this.enterIndoorForPlace(place),
       onFocusPlaceId: (pid) => this.focusPlaceById(pid),
+      onOpenTimelinePostcard: (entry) => {
+        if (entry?.place_id) this.focusPlaceById(entry.place_id);
+        void this.travelAlbum?.openJourneyPostcard?.({
+          place_id: entry?.place_id || "",
+          place_name: entry?.place_name || "",
+          caption: entry?.slice_text || entry?.summary || "",
+          created_at: entry?.arrived_at || "",
+          transit_mode: entry?.mode || "walk",
+        });
+      },
       onHoverRoute: (pid) => this.mapEngine?.setHoveredRouteKey?.(pid),
       onOpenMemoryDetail: (mem) => this.memoryModal?.open?.(mem),
       onSyncModelSettings: (st) => this.modelSettings?.syncFromState?.(st),
@@ -154,6 +164,7 @@ class MapCompanionApp {
       }
       // 始终于首屏后静默水合今日行程、真实记忆胶囊与性能调优（引导已完成时 tour.maybeAutoStart 内部自动跳过）
       this.ensureCinemaControllers().then(() => this.hydrateV241OnBoot?.(bootData)).catch(() => {});
+      if (store.state.scope !== "group") this.ensureCoCreateStudio().catch(() => {});
     });
   }
 
@@ -251,7 +262,8 @@ class MapCompanionApp {
         msg.type === "indoor_layout_updated" ||
         msg.type === "world_updated" ||
         msg.type === "itinerary_updated" ||
-        msg.type === "room_sync_updated"
+        msg.type === "room_sync_updated" ||
+        String(msg.type).startsWith("cocreate_")
       ) {
         routeSseEventToApp(this, store, msg);
       }
@@ -1138,6 +1150,7 @@ class MapCompanionApp {
         if (this.globalSearch?.isOpen) { this.globalSearch.close(); return; }
         if (this.customSceneArt?.isOpen) { this.customSceneArt.close(); return; }
         if (this.photoWall?.isOpen) { this.photoWall.close(); return; }
+        if (this.cocreateStudio?.isOpen) { this.cocreateStudio.close(); return; }
         this.ui.closeAllModals();
         this.indoorStudio?.closeOpenOverlays?.();
         if (store.state.workshopOpen) store.set({ workshopOpen: false }, "esc");

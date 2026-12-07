@@ -142,17 +142,22 @@ test("Item #6: C¹ sin(PI*t)^1.25 profile, zoom cap, terrain sampling, horizon o
   }
 });
 
-// 4. Item #7: Unified Concentric Border-Radius Design Token System (0 Raw px Radii Across All 7 CSS Files)
-test("Item #7: Unified concentric border-radius tokens across all 7 CSS files and .mc-vn-card", () => {
+// 4. Item #7: Unified 5-Tier Even-Grid Border-Radius Design Token System (0 Raw px Radii Across All CSS Files)
+test("Item #7: Unified concentric border-radius tokens across all CSS files and .mc-vn-card", () => {
   const tokensCss = fs.readFileSync(path.join(PAGE_DIR, "styles", "tokens.css"), "utf8");
   for (const [tok, val] of [
-    ["--mc-r-xs", "6px"],
-    ["--mc-r-sm", "8px"],
-    ["--mc-r-md", "10px"],
-    ["--mc-r-lg", "14px"],
-    ["--mc-r-xl", "18px"],
-    ["--mc-r-sheet", "20px"],
+    ["--mc-r-micro", "6px"],
+    ["--mc-r-control", "8px"],
+    ["--mc-r-subcard", "12px"],
+    ["--mc-r-panel", "16px"],
+    ["--mc-r-stage", "20px"],
     ["--mc-r-pill", "999px"],
+    ["--mc-r-xs", "var\\(--mc-r-micro\\)"],
+    ["--mc-r-sm", "var\\(--mc-r-control\\)"],
+    ["--mc-r-md", "var\\(--mc-r-control\\)"],
+    ["--mc-r-lg", "var\\(--mc-r-panel\\)"],
+    ["--mc-r-xl", "var\\(--mc-r-stage\\)"],
+    ["--mc-r-sheet", "var\\(--mc-r-stage\\)"],
     ["--mc-z-popover", "42"],
   ]) {
     assert.match(tokensCss, new RegExp(`${tok}\\s*:\\s*${val}\\s*;`), `tokens.css missing ${tok}: ${val}`);

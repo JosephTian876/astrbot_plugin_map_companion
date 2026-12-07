@@ -253,7 +253,7 @@ export class MemoryCapsuleModal {
           memory_id: vm.id,
           world_id: store.state?.world?.world_id || "",
         },
-        { onToast: (m, t, d) => this.app?.ui?.toast?.(m, t, d) }
+        { state: store.state, apiClient, onToast: (m, t, d) => this.app?.ui?.toast?.(m, t, d) }
       );
     });
 

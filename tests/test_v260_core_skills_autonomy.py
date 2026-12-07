@@ -34,7 +34,7 @@ from bridges.scene_art_bridge import SUPPORTED_NAI_MODELS, SceneArtBridge  # noq
 from bridges.web_server import MapWebServer  # noqa: E402
 from core.geo_gateway import GeoGateway  # noqa: E402
 from core.living_routine import synthesize_autonomous_daily_itinerary  # noqa: E402
-from core.map_service import BASIC_SKILL_TOOL_NAMES, MAP_SKILL_TOOLS, MapCompanionService  # noqa: E402
+from core.map_service import BASIC_SKILL_TOOL_NAMES, COMPANION_CORE_TOOL_NAMES, MAP_SKILL_TOOLS, MapCompanionService  # noqa: E402
 from core.storage import MapStorage  # noqa: E402
 from core.world_models import WeatherInfo  # noqa: E402
 
@@ -228,14 +228,22 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
     async def test_item9_skill_tool_toggles_api_persistence_and_runtime_guard(self) -> None:
         expected_total = len(MAP_SKILL_TOOLS)
         expected_basic = len(BASIC_SKILL_TOOL_NAMES)
-        self.assertGreaterEqual(expected_total, 14)
+        expected_companion = len(COMPANION_CORE_TOOL_NAMES)
+        self.assertEqual(expected_total, 16)
+        self.assertEqual(expected_companion, 6)
 
-        # 1. GET /api/skills/tools returns all canonical tools enabled by default
+        # 1. GET /api/skills/tools returns 5+1 slim companion default (6 enabled, 10 architect tools disabled)
         r_list = await self.client.get("/api/skills/tools")
         self.assertEqual(r_list.status, 200)
         d_list = (await r_list.json())["data"]
         self.assertEqual(d_list["total"], expected_total)
-        self.assertEqual(d_list["enabled_count"], expected_total)
+        self.assertEqual(d_list["enabled_count"], expected_companion)
+        self.assertEqual(d_list["preset"], "companion")
+
+        # 1b. Switch to 'all' preset -> all 16 tools enabled
+        r_unlock = await self.client.post("/api/skills/tools/toggle", json={"preset": "all"})
+        self.assertEqual(r_unlock.status, 200)
+        self.assertEqual((await r_unlock.json())["data"]["enabled_count"], expected_total)
 
         # 2. Disable a single tool via POST /api/skills/tools/toggle
         r_off = await self.client.post(
@@ -254,6 +262,11 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
         self.assertEqual(r_basic.status, 200)
         d_basic = (await r_basic.json())["data"]
         self.assertEqual(d_basic["enabled_count"], expected_basic)
+
+        # 3b. Apply 'companion' preset -> back to 5+1 (6 tools)
+        r_comp = await self.client.post("/api/skills/tools/toggle", json={"preset": "companion"})
+        self.assertEqual(r_comp.status, 200)
+        self.assertEqual((await r_comp.json())["data"]["enabled_count"], expected_companion)
 
         # 4. Apply 'all' preset -> all tools enabled again
         r_all = await self.client.post("/api/skills/tools/toggle", json={"preset": "all"})

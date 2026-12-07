@@ -87,7 +87,7 @@
   min-width: 30px;
   padding: 0;
   margin-left: 4px;
-  border-radius: var(--mc-r-sm, 8px);
+  border-radius: var(--mc-r-control);
   border: 1px solid var(--mc-line);
   background: var(--mc-surface-soft);
   color: var(--mc-text-strong);
@@ -193,18 +193,18 @@
   min-width: 0;
   max-width: 248px;
   height: 34px;
-  padding: 2px;
+  padding: 3px;
   gap: 2px;
-  border-radius: var(--mc-r-md);
+  border-radius: var(--mc-r-track);
 }
 
 :root.mc-mobile-ui .mc-triad-btn,
 :root[data-embed="android"] .mc-triad-btn {
   flex: 1 1 0;
   min-width: 0;
-  height: 28px;
+  height: 26px;
   padding: 0 6px;
-  border-radius: var(--mc-r-md);
+  border-radius: var(--mc-r-control);
   font-size: 12.5px;
   font-weight: 500;
   gap: 0;
@@ -308,7 +308,7 @@
 :root[data-embed="android"] #view-map .mc-ge-search-bar {
   height: 42px;
   padding: 0 12px;
-  border-radius: var(--mc-r-lg) !important;
+  border-radius: var(--mc-r-subcard);
   background: var(--mc-veil-strong);
   border: 1px solid var(--mc-line-firm);
   box-shadow: 0 4px 18px rgba(18, 22, 30, 0.14);
@@ -344,7 +344,7 @@
 :root[data-embed="android"] #view-map .mc-ge-search-dropdown {
   background: var(--mc-surface-raised);
   border: 1px solid var(--mc-line-firm);
-  border-radius: var(--mc-r-lg);
+  border-radius: var(--mc-r-subcard);
   max-height: 44dvh;
   box-shadow: var(--mc-shadow-lift);
 }
@@ -606,7 +606,7 @@
 :root[data-embed="android"] .mc-m-rail-btn {
   width: 42px;
   height: 42px;
-  border-radius: var(--mc-r-lg);
+  border-radius: var(--mc-r-control);
   border: 1px solid var(--mc-line-firm);
   background: var(--mc-veil-strong);
   color: var(--mc-text-strong);
@@ -789,7 +789,7 @@
   bottom: 0;
   background: var(--mc-veil-strong);
   border-top: 1px solid var(--mc-line-firm);
-  border-radius: var(--mc-r-sheet) var(--mc-r-sheet) 0 0;
+  border-radius: var(--mc-r-stage) var(--mc-r-stage) 0 0;
   box-shadow: 0 -8px 28px rgba(18, 22, 30, 0.15);
   z-index: var(--mc-z-sheet, 45);
   max-height: calc(100dvh - var(--mc-m-topbar-h, 44px) - 8px);
@@ -960,7 +960,7 @@
   min-width: 0;
   max-width: none !important;
   padding: 6px 10px;
-  border-radius: var(--mc-r-lg);
+  border-radius: var(--mc-r-subcard);
   gap: 1px;
 }
 
@@ -1091,14 +1091,14 @@
 /* v2.4.3 定制重绘与编图微调底抽屉（覆盖全移动视口与 ?embed=android，突破 .mc-stage-host 堆叠上下文） */
 :root.mc-mobile-ui.mc-custom-art-open .mc-stage-host,
 :root[data-embed="android"].mc-custom-art-open .mc-stage-host {
-  z-index: 84;
+  z-index: var(--mc-z-modal-backdrop);
 }
 
 :root.mc-mobile-ui #scene-custom-art-backdrop,
 :root[data-embed="android"] #scene-custom-art-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 84;
+  z-index: var(--mc-z-modal-backdrop);
   background: rgba(10, 14, 22, 0.48);
 }
 
@@ -1109,11 +1109,11 @@
   left: 0;
   right: 0;
   bottom: 0;
-  z-index: 85;
+  z-index: var(--mc-z-modal);
   width: 100%;
   max-width: 100%;
   max-height: min(86dvh, 720px);
-  border-radius: var(--mc-r-sheet) var(--mc-r-sheet) 0 0;
+  border-radius: var(--mc-r-stage) var(--mc-r-stage) 0 0;
   border-left: none;
   border-right: none;
   border-bottom: none;
@@ -1412,7 +1412,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--mc-r-pill);
+  border-radius: 50%;
   background: var(--mc-veil-strong);
   border: 1px solid var(--mc-line-firm);
   color: var(--mc-text-strong);
@@ -1427,7 +1427,7 @@
   left: 50%;
   transform: translateX(-50%);
   bottom: calc(18px + env(safe-area-inset-bottom, 0px));
-  z-index: 125;
+  z-index: var(--mc-z-lightbox-tools);
   margin-left: 0;
   max-width: calc(100vw - 24px);
   width: max-content;
@@ -1437,7 +1437,7 @@
   align-items: center;
   overflow-x: auto;
   scrollbar-width: none;
-  border-radius: var(--mc-r-pill);
+  border-radius: var(--mc-r-panel);
   background: var(--mc-veil-strong);
   backdrop-filter: blur(18px) saturate(1.15);
   -webkit-backdrop-filter: blur(18px) saturate(1.15);
@@ -1456,7 +1456,7 @@
   height: 34px;
   min-height: 34px;
   padding: 0 10px;
-  border-radius: var(--mc-r-pill);
+  border-radius: var(--mc-r-control);
   background: var(--mc-surface-soft);
   border: 1px solid var(--mc-line);
   color: var(--mc-text-strong);
@@ -1799,6 +1799,11 @@
   z-index: 65;
 }
 
+:root.mc-mobile-ui .mc-living-furn-popover .mc-lfp-caret,
+:root[data-embed="android"] .mc-living-furn-popover .mc-lfp-caret {
+  display: none;
+}
+
 /* ============================================================================
    5. 移动端统一玻璃底抽屉（图层 / 工具 / 场景菜单 / 室内工坊 / 顶部溢出菜单）
    ============================================================================ */
@@ -1807,7 +1812,7 @@
   display: block;
   position: fixed;
   inset: 0;
-  z-index: 78;
+  z-index: var(--mc-z-sheet-backdrop);
   background: rgba(14, 18, 26, 0.44);
   opacity: 1;
   transition: opacity 180ms ease;
@@ -1826,12 +1831,12 @@
   left: 0;
   right: 0;
   bottom: 0;
-  z-index: 80;
+  z-index: var(--mc-z-sheet);
   max-height: 78dvh;
   background: var(--mc-surface-raised);
   color: var(--mc-text);
   border-top: 1px solid var(--mc-line-firm);
-  border-radius: var(--mc-r-sheet) var(--mc-r-sheet) 0 0;
+  border-radius: var(--mc-r-stage) var(--mc-r-stage) 0 0;
   box-shadow: 0 -14px 42px rgba(14, 18, 26, 0.24);
   padding-bottom: env(safe-area-inset-bottom, 0px);
   padding-left: env(safe-area-inset-left, 0px);
@@ -2157,7 +2162,7 @@
   :root[data-embed="android"] .mc-m-rail-btn {
     width: 36px;
     height: 36px;
-    border-radius: var(--mc-r-md);
+    border-radius: var(--mc-r-control);
     font-size: 15px;
   }
 
@@ -2485,7 +2490,7 @@
     height: 28px;
     min-width: 28px;
     padding: 0;
-    border-radius: var(--mc-r-pill);
+    border-radius: var(--mc-r-control);
     display: inline-flex;
     align-items: center;
     justify-content: center;

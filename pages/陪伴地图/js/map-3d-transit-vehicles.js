@@ -379,6 +379,8 @@ export function create3dTransitVehiclesLayer(id = "mc-3d-transit-vehicles", { is
     repaintTimer = setTimeout(() => {
       repaintTimer = null;
       if (paused || !mapRef || !enabled || movingCount <= 0 || liteMode || (typeof document !== "undefined" && document.hidden)) return;
+      // 缩放/拖拽/飞越期间相机每帧都在重绘：暂停 15Hz 高程采样 + VBO 重建 + 地面拆分线 setData，静止后下一帧自动续跑
+      if (mapRef.isMoving?.()) return;
       rebuildMesh(Date.now());
       if (movingCount > 0) mapRef.triggerRepaint?.();
     }, stepIntervalMs);

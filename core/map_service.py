@@ -49,11 +49,13 @@ from .services.scene_media import SceneMediaService
 from .services.memory_chat import MemoryChatService
 from .services.runtime_config import RuntimeConfigService
 from .services.wishlist import WishlistService
+from .services.cocreate_service import CoCreateServiceMixin
 from .services.role_scope import ScopeKey, UserDeviceState, current_scope, has_bound_scope
 from .services.common import (  # noqa: F401  (backward-compatible re-exports)
     ACTIVITY_CATEGORY_BADGES,
     AI_INDOOR_REMODEL_LLM_TIMEOUT_S,
     BASIC_SKILL_TOOL_NAMES,
+    COMPANION_CORE_TOOL_NAMES,
     DEFAULT_CONFIG,
     DEFAULT_UNSET_CITY_LABEL,
     LEGACY_FAKE_SEED_PHOTO_IDS,
@@ -80,6 +82,7 @@ __all__ = [
     "ACTIVITY_CATEGORY_BADGES",
     "AI_INDOOR_REMODEL_LLM_TIMEOUT_S",
     "BASIC_SKILL_TOOL_NAMES",
+    "COMPANION_CORE_TOOL_NAMES",
     "DEFAULT_CONFIG",
     "DEFAULT_UNSET_CITY_LABEL",
     "LEGACY_FAKE_SEED_PHOTO_IDS",
@@ -108,6 +111,7 @@ class MapCompanionService(
     SceneMediaService,
     MemoryChatService,
     WishlistService,
+    CoCreateServiceMixin,
     RuntimeConfigService,
 ):
     """Thin facade composing the 7 cohesive domain services (see ``core/services/``).
@@ -212,6 +216,7 @@ class MapCompanionService(
         self._active_sleep_by_role: dict[str, dict[str, Any]] = {}
         self._state_revision: int = 0
         self._autonomous_photo_moment_fn: Callable[..., Any] | None = None
+        self._memory_atlas_jump_fn: Callable[..., Any] | None = None
 
         self.weather_service = WeatherService(
             proxy_url=str(self.config.get("proxy_url") or ""),
@@ -307,6 +312,7 @@ class MapCompanionService(
 
         # Real-time SSE hub, RAM-only vision cache & Zero-token Living Routine Engine
         self.sse_hub = SSEEventHub()
+        self._init_cocreate_engine()
         self.living_routine = LivingRoutineEngine()
         self.vision_cache = VisionSnapshotCache()
         self._recent_room_changes: dict[tuple[str, str], tuple[str, float]] = {}
@@ -351,6 +357,7 @@ class MapCompanionService(
         memory_querier: Callable[..., list[dict[str, Any]]] | None = None,
         location_memory_querier: Any = _UNSET,
         memory_connected_fn: Any = _UNSET,
+        memory_atlas_jump_fn: Any = _UNSET,
         memory_cache_invalidator: Any = _UNSET,
         companion_connected_fn: Callable[[], bool] | None = None,
         tunnel_status_fn: Callable[[], dict[str, Any]] | None = None,
@@ -391,6 +398,8 @@ class MapCompanionService(
             self._location_memory_querier = location_memory_querier
         if memory_connected_fn is not _UNSET:
             self._memory_connected_fn = memory_connected_fn or (lambda: False)
+        if memory_atlas_jump_fn is not _UNSET:
+            self._memory_atlas_jump_fn = memory_atlas_jump_fn
         if memory_cache_invalidator is not _UNSET:
             self._memory_cache_invalidator = memory_cache_invalidator
         if companion_connected_fn is not None:
@@ -548,7 +557,15 @@ class MapCompanionService(
         """
         if (scope_kind or "private").strip().lower() != "group":
             return dict(data) if isinstance(data, Mapping) else {}
-        if event_type in ("user_device_update", "wishlist_updated"):
+        if event_type in (
+            "user_device_update",
+            "wishlist_updated",
+            "cocreate_proposal_created",
+            "cocreate_proposal_decided",
+            "cocreate_scene_delta",
+            "cocreate_session_changed",
+            "cocreate_rule_fired",
+        ):
             return None
         if not isinstance(data, Mapping):
             return None
@@ -617,6 +634,11 @@ class MapCompanionService(
             "memory_deleted",
             "itinerary_updated",
             "user_device_update",
+            "cocreate_proposal_created",
+            "cocreate_proposal_decided",
+            "cocreate_scene_delta",
+            "cocreate_session_changed",
+            "cocreate_rule_fired",
         ):
             self.publish_sse_event(event_type, data)
 

@@ -320,8 +320,9 @@ export function normalizeStyleTileUrls(styleObj, useBridge = false, directBaseUr
         if (srcId === "world-hillshade-dem") {
           src.minzoom = Math.max(6, Number(src.minzoom) || 0);
           src.maxzoom = Math.min(11, Number.isFinite(src.maxzoom) ? src.maxzoom : 11);
-        } else if (!Number.isFinite(src.maxzoom) || src.maxzoom > 12) {
-          src.maxzoom = 12;
+        } else {
+          if (srcId === "world-terrain-dem") src.minzoom = Math.max(5, Number(src.minzoom) || 0);
+          if (!Number.isFinite(src.maxzoom) || src.maxzoom > 12) src.maxzoom = 12;
         }
       } else if (src.type === "vector" && (!Number.isFinite(src.maxzoom) || src.maxzoom > 14)) {
         src.maxzoom = 14;
@@ -331,14 +332,18 @@ export function normalizeStyleTileUrls(styleObj, useBridge = false, directBaseUr
   return styleObj;
 }
 
+function canonicalDemTemplate(url) {
+  return String(url || "").trim().replace(/\/tiles\/terrain\//i, "/tiles/aws_terrarium/");
+}
+
 export function deduplicateStyleDemSources(styleObj) {
   const srcs = styleObj?.sources;
   if (!srcs || typeof srcs !== "object") return styleObj;
   const t = srcs["world-terrain-dem"];
   const h = srcs["world-hillshade-dem"];
   if (t?.type === "raster-dem" && h?.type === "raster-dem") {
-    const tUrl = Array.isArray(t.tiles) ? t.tiles[0] : t.url || "";
-    const hUrl = Array.isArray(h.tiles) ? h.tiles[0] : h.url || "";
+    const tUrl = canonicalDemTemplate(Array.isArray(t.tiles) ? t.tiles[0] : t.url || "");
+    const hUrl = canonicalDemTemplate(Array.isArray(h.tiles) ? h.tiles[0] : h.url || "");
     if (tUrl && tUrl === hUrl) {
       if (Array.isArray(styleObj.layers)) {
         for (const lyr of styleObj.layers) {
@@ -369,6 +374,20 @@ export function stripDisabledTerrainFromStyle(styleObj, terrainEnabled = true, {
     );
   }
   return styleObj;
+}
+
+/**
+ * HTTP/1.1 直连（独立服同源 / Dashboard 本机快车道）时浏览器每个源只有 6 条 TCP 连接：
+ * 把 MapLibre 图片并发收敛到 6，排队留在 MapLibre 侧（缩放时可零成本取消），矢量 PBF / 字形不再被 24 路 DEM/栅格请求堵住；
+ * 桥接批量通道（`mcbridge://` 微批 POST）与 HTTPS（通常为 HTTP/2 多路复用）保持原预算。
+ */
+export const DIRECT_HTTP1_MAX_PARALLEL_IMAGE_REQUESTS = 6;
+export function resolveTileRequestConcurrency(budget = {}, apiClient = null, locationObj = typeof window !== "undefined" ? window.location : null) {
+  const base = Math.max(1, Math.round(Number(budget?.maxParallelImageRequests) || 16));
+  const bridged = Boolean(apiClient?.isDashboardHost) && !apiClient?.directLoopbackBase;
+  const httpsPage = String(locationObj?.protocol || "").toLowerCase() === "https:" && !isLoopbackHost(locationObj?.hostname);
+  if (bridged || (httpsPage && !apiClient?.directLoopbackBase)) return base;
+  return Math.min(base, DIRECT_HTTP1_MAX_PARALLEL_IMAGE_REQUESTS);
 }
 
 export function hasWebGLContext() {

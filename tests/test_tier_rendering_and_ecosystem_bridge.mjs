@@ -350,9 +350,9 @@ test("PerformanceTunerPage renders & saves 4-tier render_tier selector", async (
   assert.equal(posted[0].render_tier, "flat");
 });
 
-test("Ecosystem navigation uses /#/plugin-page/, derives referrer Dashboard URL, avoids wildcard postMessage, and supports 3-context Memory Galaxy", async () => {
-  assert.ok(COTTAGE_PLUGIN_VIEW_HASH.startsWith("/#/plugin-page/astrbot_plugin_private_companion/"));
-  assert.ok(MEMORY_PLUGIN_VIEW_HASH.startsWith("/#/plugin-page/astrbot_plugin_memory_companion/"));
+test("Ecosystem navigation uses /#/plugin-view/, derives referrer Dashboard URL, avoids wildcard postMessage, and supports 3-context Memory Galaxy", async () => {
+  assert.ok(COTTAGE_PLUGIN_VIEW_HASH.startsWith("/#/plugin-view/astrbot_plugin_private_companion/"));
+  assert.ok(MEMORY_PLUGIN_VIEW_HASH.startsWith("/#/plugin-view/astrbot_plugin_memory_companion/"));
 
   // Referrer derivation beats default :6185
   const refWin = {
@@ -367,7 +367,7 @@ test("Ecosystem navigation uses /#/plugin-page/, derives referrer Dashboard URL,
   );
   assert.ok(
     buildMemoryDashboardUrl({ geo_place_id: "p_cafe" }, {}, { win: refWin }).startsWith(
-      `https://astr.example.org:8443${MEMORY_PLUGIN_VIEW_HASH}?view=inspect&geo_place_id=p_cafe`
+      `https://astr.example.org:8443${MEMORY_PLUGIN_VIEW_HASH}?view=atlas&tab=vector&dim=3d&geo_place_id=p_cafe`
     )
   );
 
@@ -410,7 +410,7 @@ test("Ecosystem navigation uses /#/plugin-page/, derives referrer Dashboard URL,
   soloWin.parent = soloWin;
   const memSolo = navigateToMemoryGalaxy({ geo_place_id: "p1" }, { win: soloWin });
   assert.equal(memSolo.context, "standalone");
-  assert.ok(opened[0].includes(":6185/#/plugin-page/astrbot_plugin_memory_companion/"));
+  assert.ok(opened[0].includes(":6185/#/plugin-view/astrbot_plugin_memory_companion/"));
 
   // Boot theme honors ?theme= and snapshot ui_theme
   const prevDoc = globalThis.document;

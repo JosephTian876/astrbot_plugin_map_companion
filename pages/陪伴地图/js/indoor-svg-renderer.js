@@ -39,8 +39,10 @@ import {
   renderFurniturePopoverHtml,
   renderLivingLightingDefs,
   renderLivingLightingOverlay,
+  renderMemoryFirefliesLayer,
   renderWindowWeatherOverlay,
 } from "./indoor-living-effects.js";
+import { IndoorPopoverController } from "./indoor-popover-controller.js";
 import {
   renderArchitecturalDoors,
   renderInnerWallShadows,
@@ -58,8 +60,10 @@ import {
 import {
   buildLiveActorsMarkup,
   computeIdleSpotNearFurniture,
+  estimateSvgPillWidth,
   renderActivityBubbleSvg,
   runCompanionWalkAnimation,
+  truncateVisualLabel,
 } from "./indoor-avatar-motion.js";
 import { parseSolarHour } from "./indoor-studio-controller.js";
 
@@ -170,8 +174,14 @@ export class IndoorSvgRenderer {
     this._lastRoleRoomId = null;
     this._lastRolePos = null;
     this._lastStaticKey = null;
+    this._lastFirefliesKey = null;
     this._lastLiveKey = null;
     this._lastLiveVisualKey = null;
+    this._lastBannersHtml = null;
+    this._lastPillHtml = null;
+    this._lastFooterHtml = null;
+    this._lastRenderCtx = null;
+    this._popoverCtrl = new IndoorPopoverController(this);
     this._staticPlanMemo = new Map();
     this._staticPlanBuildCount = 0;
     this._walkRaf = null;
@@ -206,6 +216,7 @@ export class IndoorSvgRenderer {
   onViewLeave() {
     this._cancelWalk();
     this._cancelIdleWander();
+    this._popoverCtrl.teardownGuards();
   }
 
   dispose() {
@@ -220,6 +231,8 @@ export class IndoorSvgRenderer {
       clearTimeout(this._walkStepTimer);
       this._walkStepTimer = null;
     }
+    const stepsLayer = this.getSvgElement()?.querySelector?.("#mc-indoor-footsteps");
+    if (stepsLayer) stepsLayer.innerHTML = "";
   }
 
   _cancelIdleWander() {
@@ -265,15 +278,16 @@ export class IndoorSvgRenderer {
     const timeText = showCityWeather
       ? `${esc(snap.local_time_label || "")}${state.config?.role_timezone_mode === "role_city" ? "" : snap.local_time_label ? " · 同频陪伴" : "同频陪伴"}`
       : esc(serverSpace.place_city || "");
+    const rawLeftCaption = `${activeFloor?.label || "1层"} · ${space.exterior_label || "窗外风景"}${
+      showCityWeather
+        ? ` · ${weather.condition || "晴"}${Number.isFinite(weather.temperature_c) ? ` ${weather.temperature_c}°C` : ""}`
+        : ` · ${serverSpace.place_city || "另一座城市"} · 当前空置`
+    }`;
+    const maxLeftChars = Math.max(18, Math.floor((vb.w - (timeText ? 228 : 96)) / 10.5));
+    const safeLeftCaption = truncateVisualLabel(rawLeftCaption, maxLeftChars);
     const headerCaptionSvg = usingImageBackdrop
       ? ""
-      : `<text class="mc-fp-caption-left" x="48" y="25" fill="var(--mc-text-soft)" font-size="11" font-family="var(--mc-font-sans)">
-           ${esc(activeFloor?.label || "1层")} · ${esc(space.exterior_label || "窗外风景")}${
-             showCityWeather
-               ? ` · ${esc(weather.condition || "晴")}${Number.isFinite(weather.temperature_c) ? ` ${weather.temperature_c}°C` : ""}`
-               : ` · ${esc(serverSpace.place_city || "另一座城市")} · 当前空置`
-           }
-         </text>
+      : `<text class="mc-fp-caption-left" x="48" y="25" fill="var(--mc-text-soft)" font-size="11" font-family="var(--mc-font-sans)">${esc(safeLeftCaption)}</text>
          ${timeText ? `<text class="mc-fp-caption-right" x="${(vb.w - 36).toFixed(1)}" y="25" text-anchor="end" fill="var(--mc-text-faint)" font-size="10.5" font-family="var(--mc-font-mono)">${timeText}</text>` : ""}`;
 
     let planBodySvg = "";
@@ -377,11 +391,13 @@ export class IndoorSvgRenderer {
     return rooms
       .map((room) => {
         const pt = roomAnchorOf(room, vb.w, vb.h);
+        const calLabel = truncateVisualLabel(room.name, 14);
+        const pillW = estimateSvgPillWidth(calLabel, { minWidth: 72, maxWidth: 168, padX: 18 });
         return `<g class="mc-indoor-anchor-handle" data-calibrate-room="${esc(room.room_id)}" transform="translate(${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})">
           <circle r="15" fill="var(--mc-warn)" fill-opacity="0.24" stroke="var(--mc-warn)" stroke-width="1.6" stroke-dasharray="3 2" />
           <circle r="7.5" fill="var(--mc-warn)" stroke="var(--mc-surface-raised)" stroke-width="2" />
-          <rect x="-36" y="13" width="72" height="17" rx="8.5" fill="var(--mc-surface-raised)" stroke="var(--mc-warn)" stroke-width="1" />
-          <text text-anchor="middle" y="24.5" fill="var(--mc-text-strong)" font-size="9.5" font-weight="600">${esc(room.name)}</text>
+          <rect x="${(-pillW * 0.5).toFixed(1)}" y="13" width="${pillW.toFixed(1)}" height="17" rx="8.5" fill="var(--mc-surface-raised)" stroke="var(--mc-warn)" stroke-width="1" />
+          <text text-anchor="middle" y="24.5" fill="var(--mc-text-strong)" font-size="9.5" font-weight="600">${esc(calLabel)}</text>
         </g>`;
       })
       .join("");
@@ -398,6 +414,11 @@ export class IndoorSvgRenderer {
       this._lastSpaceId = null;
       this._lastFloorId = null;
       this._lastStaticKey = null;
+      this._lastFirefliesKey = null;
+      this._lastBannersHtml = null;
+      this._lastPillHtml = null;
+      this._lastFooterHtml = null;
+      this._popoverCtrl.reset();
       this.container.innerHTML = `
         <div class="mc-indoor-stage-card" style="padding: 28px; text-align: center; height: auto;">
           <h3>当前地点暂无室内平面图</h3>
@@ -500,6 +521,14 @@ export class IndoorSvgRenderer {
       am: arrangeMode, cal: calibrating, lite, rm: reducedMotion, hb: Math.round(lightingProf.hour * 4) / 4,
       wk: weather.code || weather.condition || "", scw: showCityWeather,
     });
+    const firefliesCaps = state.scope === "group" || arrangeMode || usingImageBackdrop ? [] : state.memory_capsules || [];
+    const firefliesKey = `${space.space_id}|${activeFloor?.floor_id || ""}|${arrangeMode}|${usingImageBackdrop}|${lite}|${reducedMotion}|${firefliesCaps
+      .map((m) => `${m?.id || m?.memory_id || ""}:${m?.room_id || ""}:${m?.anchor_item || m?.furniture || ""}`)
+      .join(",")}`;
+    const buildFirefliesHtml = () =>
+      !firefliesCaps.length
+        ? ""
+        : renderMemoryFirefliesLayer(rooms, firefliesCaps, { lite: Boolean(lite || reducedMotion), reducedMotion });
     const liveVisualKey = `${roleOnThisFloor}:${coPresent}:${calibrating}:${roleName}:${avatarSrc}:${userAvatarSrc}:${userAvatarMode}:${lite}:${reducedMotion}`;
     const liveKey = `${liveVisualKey}:${roleRoom?.room_id}:${Math.round(startPos.x)}:${Math.round(startPos.y)}`;
     const liveCtx = { roleOnThisFloor, coPresent, calibrating, state, startPos, userAnchor, roleRoom, roleName, avatarSrc, userAvatarSrc, userAvatarMode, lite, reducedMotion };
@@ -530,11 +559,17 @@ export class IndoorSvgRenderer {
       this._cancelWalk();
       this._cancelIdleWander();
       const { defsHtml, staticPlanHtml } = getMemoizedStaticPlan();
+      const firefliesHtml = buildFirefliesHtml();
       const live = buildLiveActorsMarkup(liveCtx);
       const calSvg = this._buildCalibrationMarkup(rooms, vb, calibrating);
       this._lastStaticKey = staticKey;
+      this._lastFirefliesKey = firefliesKey;
       this._lastLiveKey = liveKey;
       this._lastLiveVisualKey = liveVisualKey;
+      this._lastBannersHtml = null;
+      this._lastPillHtml = null;
+      this._lastFooterHtml = null;
+      this._popoverCtrl.reset();
 
       this.container.innerHTML = `
         <div class="mc-indoor-workspace${arrangeMode ? " is-arrange-mode" : " is-living-view"}">
@@ -544,6 +579,7 @@ export class IndoorSvgRenderer {
               <svg id="mc-indoor-svg" viewBox="${esc(vb.str)}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="${esc(space.name)} 室内平面图">
                 <defs data-layer="defs">${defsHtml}</defs>
                 <g data-layer="static-plan" id="mc-indoor-static-plan">${staticPlanHtml}</g>
+                <g data-layer="memory-fireflies" id="mc-indoor-fireflies-layer" pointer-events="none">${firefliesHtml}</g>
                 <g data-layer="snap-guides" id="mc-indoor-snap-guides" pointer-events="none"></g>
                 <g data-layer="live-actors" id="mc-indoor-live-actors">
                   <g id="mc-indoor-footsteps" pointer-events="none"></g>
@@ -599,6 +635,11 @@ export class IndoorSvgRenderer {
           if (hl) hl.setAttribute?.("opacity", sel ? "0.09" : "0");
         });
       }
+      if (this._lastFirefliesKey !== firefliesKey) {
+        const ffLayer = existingSvg.querySelector('[data-layer="memory-fireflies"]');
+        if (ffLayer) ffLayer.innerHTML = buildFirefliesHtml();
+        this._lastFirefliesKey = firefliesKey;
+      }
       const calLayer = existingSvg.querySelector('[data-layer="calibration"]');
       if (calLayer) {
         const calMarkup = this._buildCalibrationMarkup(rooms, vb, calibrating);
@@ -646,7 +687,7 @@ export class IndoorSvgRenderer {
     this._renderPeripheralSlots({
       serverSpace, space, state, snap, vb, floors, activeFloor, rooms, inspectedRoom, roleRoom,
       roleFloorId, roleOnThisFloor, isCompanionInThisSpace, isCommuting, isSameAsRole, coPresent,
-      roleName, backdropMode, usingImageBackdrop, calibrating, studioOpen, arrangeMode, isDraftDirty, generating, selFurn,
+      roleName, backdropMode, usingImageBackdrop, calibrating, studioOpen, arrangeMode, isDraftDirty, generating, selFurn, lite, reducedMotion,
     });
 
     attachIndoorUserAvatarFallback(this.getSvgElement());
@@ -673,8 +714,9 @@ export class IndoorSvgRenderer {
     const {
       serverSpace, space, state, snap, vb, floors, activeFloor, rooms, inspectedRoom, roleRoom,
       roleFloorId, roleOnThisFloor, isCompanionInThisSpace, isCommuting, isSameAsRole, coPresent,
-      roleName, backdropMode, usingImageBackdrop, calibrating, studioOpen, arrangeMode, isDraftDirty, generating, selFurn,
+      roleName, backdropMode, usingImageBackdrop, calibrating, studioOpen, arrangeMode, isDraftDirty, generating, selFurn, lite, reducedMotion,
     } = ctx;
+    this._lastRenderCtx = { serverSpace, space, vb, rooms, inspectedRoom, roleRoom, coPresent, calibrating, usingImageBackdrop, arrangeMode };
 
     const spaces = state.indoor_spaces || [];
     const companionSpace = !isCommuting
@@ -712,7 +754,12 @@ export class IndoorSvgRenderer {
       : "";
 
     const bannersSlot = this.container.querySelector("#mc-indoor-banners-slot");
-    if (bannersSlot) bannersSlot.innerHTML = `${emptyBackdropPrompt}${unoccupiedBannerHtml}${calibrateBanner}${draftBarHtml}`;
+    const nextBannersHtml = `${emptyBackdropPrompt}${unoccupiedBannerHtml}${calibrateBanner}${draftBarHtml}`;
+    const bannersChanged = Boolean(bannersSlot && this._lastBannersHtml !== nextBannersHtml);
+    if (bannersChanged) {
+      bannersSlot.innerHTML = nextBannersHtml;
+      this._lastBannersHtml = nextBannersHtml;
+    }
 
     let selectedFurnItem = null;
     if (arrangeMode && selFurn && !usingImageBackdrop && !calibrating) {
@@ -742,35 +789,54 @@ export class IndoorSvgRenderer {
         const placeMemories = [...liveCaps, ...(state.place_memories || []).filter((m) => !space.place_id || m.place_id === space.place_id)];
         const meta = getFurnitureInteractionMeta(pItem, pRoom, placeMemories);
         livingPopoverCtx = { room: pRoom, item: pItem, index: this._furnPopover.index, meta };
-        livingPopoverHtml = renderFurniturePopoverHtml({ meta, item: pItem, vb, isRoleInRoom: Boolean(roleRoom && roleRoom.room_id === pRoom.room_id), roleName });
+        livingPopoverHtml = renderFurniturePopoverHtml({
+          meta,
+          item: pItem,
+          vb,
+          isRoleInRoom: Boolean(roleRoom && roleRoom.room_id === pRoom.room_id),
+          roleName,
+          canPinNote: state.scope !== "group",
+        });
       }
     }
 
     const overlaysSlot = this.container.querySelector("#mc-indoor-overlays-slot");
-    if (overlaysSlot) overlaysSlot.innerHTML = `${furnToolbarHtml}${livingPopoverHtml}`;
+    const toolbarChanged = this._popoverCtrl.syncOverlaysSlot({
+      overlaysSlot,
+      furnToolbarHtml,
+      livingPopoverHtml,
+      livingPopoverCtx,
+      space,
+      vb,
+      isRoleInRoom: Boolean(livingPopoverCtx && roleRoom && roleRoom.room_id === livingPopoverCtx.room.room_id),
+      roleName,
+      canPinNote: state.scope !== "group",
+      lite: Boolean(lite),
+      reducedMotion: Boolean(reducedMotion),
+    });
 
     const pillSlot = this.container.querySelector("#mc-arrange-pill-slot");
-    if (pillSlot) {
-      if (studioOpen && !calibrating && !usingImageBackdrop) {
-        const recItems = inspectedRoom ? getRecommendedFurnitureForRoom(inspectedRoom) : [];
-        pillSlot.innerHTML = `
+    const nextPillHtml =
+      studioOpen && !calibrating && !usingImageBackdrop
+        ? `
           <div class="mc-arrange-floating-pill" id="mc-arrange-pill" role="toolbar" aria-label="布置小家快捷栏">
             <span class="mc-arrange-pill-room">${renderInlineSvgIcon(inspectedRoom?.kind || "home", 13)} ${esc(inspectedRoom?.name || "当前房间")}</span>
-            <div class="mc-arrange-pill-chips">${recItems.map((rec, idx) => `<button type="button" class="mc-arrange-chip" draggable="true" data-pill-add-rec="${idx}" title="点击或拖入平面图放置${esc(rec.label)}">＋ ${esc(rec.label)}</button>`).join("")}</div>
+            <div class="mc-arrange-pill-chips">${(inspectedRoom ? getRecommendedFurnitureForRoom(inspectedRoom) : []).map((rec, idx) => `<button type="button" class="mc-arrange-chip" draggable="true" data-pill-add-rec="${idx}" title="点击或拖入平面图放置${esc(rec.label)}">＋ ${esc(rec.label)}</button>`).join("")}</div>
             <div class="mc-arrange-pill-actions">
               <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet" id="btn-arrange-smart-snap">${renderInlineSvgIcon("snap", 12)} 贴墙整理</button>
               <button type="button" class="mc-btn mc-btn-xs ${this._drawerExpanded ? "mc-btn-primary" : "mc-btn-quiet"}" id="btn-arrange-drawer-toggle">${this._drawerExpanded ? "收起工坊" : "全部软装与地板"}</button>
             </div>
-          </div>`;
-      } else {
-        pillSlot.innerHTML = "";
-      }
+          </div>`
+        : "";
+    const pillChanged = Boolean(pillSlot && this._lastPillHtml !== nextPillHtml);
+    if (pillChanged) {
+      pillSlot.innerHTML = nextPillHtml;
+      this._lastPillHtml = nextPillHtml;
     }
 
     const furnSummary = (inspectedRoom?.furniture || []).map((f) => f.label).filter(Boolean).slice(0, 4).join("、");
     const footerSlot = this.container.querySelector("#mc-indoor-footer-slot");
-    if (footerSlot) {
-      footerSlot.innerHTML = `
+    const nextFooterHtml = `
         <div class="mc-indoor-ambient">
           <div class="mc-indoor-room-headline">
             <strong>${esc(inspectedRoom?.name || activeFloor?.label || "")}</strong>
@@ -786,6 +852,10 @@ export class IndoorSvgRenderer {
           ${inspectedRoom && !isSameAsRole ? `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-indoor-invite-room">邀伙伴来这间房</button>` : `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-indoor-join">${coPresent ? "回到旁观" : "过去陪伴"}</button>`}
           <button type="button" class="mc-btn mc-btn-quiet mc-btn-sm" id="btn-indoor-goto-scene">此刻场景</button>
         </div>`;
+    const footerChanged = Boolean(footerSlot && this._lastFooterHtml !== nextFooterHtml);
+    if (footerChanged) {
+      footerSlot.innerHTML = nextFooterHtml;
+      this._lastFooterHtml = nextFooterHtml;
     }
 
     const drawerEl = this.container.querySelector("#mc-indoor-studio-drawer");
@@ -806,16 +876,17 @@ export class IndoorSvgRenderer {
       }
     }
 
-    this._bindDomHandlers(serverSpace, space, vb, rooms, inspectedRoom, roleRoom, coPresent, calibrating, usingImageBackdrop, arrangeMode, livingPopoverCtx);
+    this._bindDomHandlers(serverSpace, space, vb, rooms, inspectedRoom, roleRoom, coPresent, calibrating, usingImageBackdrop, arrangeMode, {
+      bannersChanged,
+      pillChanged,
+      footerChanged,
+      toolbarChanged,
+    });
   }
 
-  _bindDomHandlers(serverSpace, space, vb, rooms, inspectedRoom, roleRoom, coPresent, calibrating, usingImageBackdrop, arrangeMode, livingPopoverCtx = null) {
-    if (livingPopoverCtx) {
-      this.container.querySelector("#btn-lfp-close")?.addEventListener("click", (ev) => { ev.stopPropagation(); this._furnPopover = null; this.render(this.state); });
-      this.container.querySelector("#btn-lfp-whisper")?.addEventListener("click", (ev) => { ev.stopPropagation(); this._furnPopover = null; this.callbacks.onFurnitureWhisper?.(livingPopoverCtx.meta, livingPopoverCtx.room, space); this.render(this.state); });
-      this.container.querySelector("#btn-lfp-invite")?.addEventListener("click", (ev) => { ev.stopPropagation(); this._furnPopover = null; this.callbacks.onInviteToRoom?.(livingPopoverCtx.room.room_id, space); });
-      this.container.querySelector("#btn-lfp-edit")?.addEventListener("click", (ev) => { ev.stopPropagation(); this._furnPopover = null; this.draft.selectFurniture(livingPopoverCtx.room.room_id, livingPopoverCtx.index); this.callbacks.onToggleIndoorStudio?.(true); });
-    }
+  _bindDomHandlers(serverSpace, space, vb, rooms, inspectedRoom, roleRoom, coPresent, calibrating, usingImageBackdrop, arrangeMode, slotChanges = {}) {
+    const { bannersChanged = true, pillChanged = true, footerChanged = true, toolbarChanged = true } = slotChanges;
+    const ctxOf = () => this._lastRenderCtx || { serverSpace, space, vb, rooms, inspectedRoom, roleRoom, coPresent, calibrating, usingImageBackdrop, arrangeMode };
 
     if (!calibrating) {
       this.container.querySelectorAll("[data-room-id]").forEach((el) => {
@@ -824,7 +895,7 @@ export class IndoorSvgRenderer {
         const handler = (ev) => {
           if (ev?.target?.closest?.("[data-furn-room]")) return;
           if (this.draft.selectedFurniture) this.draft.clearSelection();
-          if (this._furnPopover) this._furnPopover = null;
+          if (this._furnPopover) this._popoverCtrl.close({ animated: true });
           this.callbacks.onInspectRoom?.(el.getAttribute("data-room-id"), space);
         };
         el.addEventListener("click", handler);
@@ -847,42 +918,51 @@ export class IndoorSvgRenderer {
       bindIndoorCalibrationDrag({ svg: this.getSvgElement(), vb, serverSpace, draft: this.draft, onRerender: () => this.render(this.state) });
     }
 
-    const recItems = inspectedRoom ? getRecommendedFurnitureForRoom(inspectedRoom) : [];
-    this.container.querySelectorAll("[data-pill-add-rec]").forEach((btn) => {
-      const preset = recItems[Number(btn.getAttribute("data-pill-add-rec"))];
-      if (!preset) return;
-      btn.addEventListener("click", () => { if (inspectedRoom && this.draft.stageAddFurniture(serverSpace, inspectedRoom.room_id, preset)) this.render(this.state); });
-      btn.addEventListener("dragstart", (ev) => { ev.dataTransfer?.setData("application/x-mc-furniture", JSON.stringify(preset)); ev.dataTransfer?.setData("text/plain", preset.type); });
-    });
-    this.container.querySelector("#btn-arrange-smart-snap")?.addEventListener("click", () => {
-      if (inspectedRoom && this.draft.stageUpdateRoomFurniture(serverSpace, inspectedRoom.room_id, smartWallSnapFurniture(inspectedRoom))) this.render(this.state);
-    });
-    this.container.querySelector("#btn-arrange-drawer-toggle")?.addEventListener("click", () => { this._drawerExpanded = !this._drawerExpanded; this.render(this.state); });
-
-    this.container.querySelector("#btn-indoor-draft-undo")?.addEventListener("click", () => { if (this.draft.undo()) this.render(this.state); });
-    this.container.querySelector("#btn-indoor-draft-reset")?.addEventListener("click", () => { this._aiRemodelNotice = null; if (this.draft.resetToDefault()) this.render(this.state); });
-    this.container.querySelector("#btn-indoor-draft-cancel")?.addEventListener("click", () => { this._aiRemodelNotice = null; this.draft.cancel(); if (calibrating) this.callbacks.onToggleCalibrate?.("indoor", false); this.render(this.state); });
-    this.container.querySelector("#btn-indoor-draft-save")?.addEventListener("click", () => { const payload = this.draft.buildSavePayload(); if (payload) this.callbacks.onSaveIndoorDraft?.(payload); });
-
-    this.container.querySelector("#btn-furn-toolbar-rotate")?.addEventListener("click", (ev) => { ev.stopPropagation(); const sel = this.draft.selectedFurniture; if (sel && this.draft.stageRotateFurniture(serverSpace, sel.roomId, sel.index)) this.render(this.state); });
-    this.container.querySelector("#btn-furn-toolbar-variant")?.addEventListener("click", (ev) => { ev.stopPropagation(); const sel = this.draft.selectedFurniture; if (sel && this.draft.stageCycleFurnitureVariant(serverSpace, sel.roomId, sel.index)) this.render(this.state); });
-    this.container.querySelector("#btn-furn-toolbar-remove")?.addEventListener("click", (ev) => { ev.stopPropagation(); const sel = this.draft.selectedFurniture; if (sel && this.draft.stageRemoveFurniture(serverSpace, sel.roomId, sel.index)) this.render(this.state); });
-
-    this.container.querySelector("#btn-indoor-goto-companion-space")?.addEventListener("click", (ev) => this.callbacks.onGotoCompanionSpace?.(ev.currentTarget?.getAttribute("data-target-space") || ""));
-    this.container.querySelectorAll("[data-ensure-place-indoor]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const pid = btn.getAttribute("data-ensure-place-indoor");
-        if (!pid) return;
-        btn.disabled = true;
-        try { await ensureAndSwitchToPlaceIndoor(pid, { apiClient, store }); } finally { btn.disabled = false; }
+    if (pillChanged) {
+      const recItems = inspectedRoom ? getRecommendedFurnitureForRoom(inspectedRoom) : [];
+      this.container.querySelectorAll("[data-pill-add-rec]").forEach((btn) => {
+        const preset = recItems[Number(btn.getAttribute("data-pill-add-rec"))];
+        if (!preset) return;
+        btn.addEventListener("click", () => { const c = ctxOf(); if (c.inspectedRoom && this.draft.stageAddFurniture(c.serverSpace, c.inspectedRoom.room_id, preset)) this.render(this.state); });
+        btn.addEventListener("dragstart", (ev) => { ev.dataTransfer?.setData("application/x-mc-furniture", JSON.stringify(preset)); ev.dataTransfer?.setData("text/plain", preset.type); });
       });
-    });
-    this.container.querySelector("#btn-indoor-quick-gen")?.addEventListener("click", () => this.callbacks.onOpenArtStudio?.("indoor", space, { autoGenerate: true }));
-    this.container.querySelector("#btn-indoor-quick-upload")?.addEventListener("click", () => document.getElementById("input-indoor-backdrop-file")?.click());
-    this.container.querySelector("#btn-indoor-calibrate-done")?.addEventListener("click", () => this.callbacks.onToggleCalibrate?.("indoor", false));
-    this.container.querySelector("#btn-indoor-invite-room")?.addEventListener("click", () => this.callbacks.onInviteToRoom?.(inspectedRoom?.room_id, space));
-    this.container.querySelector("#btn-indoor-join")?.addEventListener("click", () => this.callbacks.onRoomAction?.(coPresent ? "observe" : "join", roleRoom?.room_id, space));
-    this.container.querySelector("#btn-indoor-goto-scene")?.addEventListener("click", () => this.callbacks.onOpenScene?.());
+      this.container.querySelector("#btn-arrange-smart-snap")?.addEventListener("click", () => {
+        const c = ctxOf();
+        if (c.inspectedRoom && this.draft.stageUpdateRoomFurniture(c.serverSpace, c.inspectedRoom.room_id, smartWallSnapFurniture(c.inspectedRoom))) this.render(this.state);
+      });
+      this.container.querySelector("#btn-arrange-drawer-toggle")?.addEventListener("click", () => { this._drawerExpanded = !this._drawerExpanded; this.render(this.state); });
+    }
+
+    if (bannersChanged) {
+      this.container.querySelector("#btn-indoor-draft-undo")?.addEventListener("click", () => { if (this.draft.undo()) this.render(this.state); });
+      this.container.querySelector("#btn-indoor-draft-reset")?.addEventListener("click", () => { this._aiRemodelNotice = null; if (this.draft.resetToDefault()) this.render(this.state); });
+      this.container.querySelector("#btn-indoor-draft-cancel")?.addEventListener("click", () => { this._aiRemodelNotice = null; this.draft.cancel(); if (ctxOf().calibrating) this.callbacks.onToggleCalibrate?.("indoor", false); this.render(this.state); });
+      this.container.querySelector("#btn-indoor-draft-save")?.addEventListener("click", () => { const payload = this.draft.buildSavePayload(); if (payload) this.callbacks.onSaveIndoorDraft?.(payload); });
+      this.container.querySelector("#btn-indoor-goto-companion-space")?.addEventListener("click", (ev) => this.callbacks.onGotoCompanionSpace?.(ev.currentTarget?.getAttribute("data-target-space") || ""));
+      this.container.querySelectorAll("[data-ensure-place-indoor]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const pid = btn.getAttribute("data-ensure-place-indoor");
+          if (!pid) return;
+          btn.disabled = true;
+          try { await ensureAndSwitchToPlaceIndoor(pid, { apiClient, store }); } finally { btn.disabled = false; }
+        });
+      });
+      this.container.querySelector("#btn-indoor-quick-gen")?.addEventListener("click", () => this.callbacks.onOpenArtStudio?.("indoor", ctxOf().space, { autoGenerate: true }));
+      this.container.querySelector("#btn-indoor-quick-upload")?.addEventListener("click", () => document.getElementById("input-indoor-backdrop-file")?.click());
+      this.container.querySelector("#btn-indoor-calibrate-done")?.addEventListener("click", () => this.callbacks.onToggleCalibrate?.("indoor", false));
+    }
+
+    if (toolbarChanged) {
+      this.container.querySelector("#btn-furn-toolbar-rotate")?.addEventListener("click", (ev) => { ev.stopPropagation(); const sel = this.draft.selectedFurniture; if (sel && this.draft.stageRotateFurniture(ctxOf().serverSpace, sel.roomId, sel.index)) this.render(this.state); });
+      this.container.querySelector("#btn-furn-toolbar-variant")?.addEventListener("click", (ev) => { ev.stopPropagation(); const sel = this.draft.selectedFurniture; if (sel && this.draft.stageCycleFurnitureVariant(ctxOf().serverSpace, sel.roomId, sel.index)) this.render(this.state); });
+      this.container.querySelector("#btn-furn-toolbar-remove")?.addEventListener("click", (ev) => { ev.stopPropagation(); const sel = this.draft.selectedFurniture; if (sel && this.draft.stageRemoveFurniture(ctxOf().serverSpace, sel.roomId, sel.index)) this.render(this.state); });
+    }
+
+    if (footerChanged) {
+      this.container.querySelector("#btn-indoor-invite-room")?.addEventListener("click", () => { const c = ctxOf(); this.callbacks.onInviteToRoom?.(c.inspectedRoom?.room_id, c.space); });
+      this.container.querySelector("#btn-indoor-join")?.addEventListener("click", () => { const c = ctxOf(); this.callbacks.onRoomAction?.(c.coPresent ? "observe" : "join", c.roleRoom?.room_id, c.space); });
+      this.container.querySelector("#btn-indoor-goto-scene")?.addEventListener("click", () => this.callbacks.onOpenScene?.());
+    }
   }
 
   _clearActivityBubble() {

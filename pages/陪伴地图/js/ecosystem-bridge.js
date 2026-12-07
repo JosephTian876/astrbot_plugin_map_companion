@@ -11,15 +11,17 @@ import {
   COTTAGE_PAGE_NAME, COTTAGE_PLUGIN_NAME, COTTAGE_PLUGIN_VIEW_HASH,
   MEMORY_PAGE_NAME, MEMORY_PLUGIN_NAME, MEMORY_PLUGIN_VIEW_HASH,
   buildCottageDashboardUrl, buildMemoryDashboardUrl, buildMemoryGalaxyQuery,
-  dispatchThreeContextNavigation, isAllowedMessageOrigin, openCottageQuickJumpPopover,
-  openQuickJumpPopover, playThemeCrossfadeVeil, resolveDashboardOrigin, resolveSafeParentOrigin,
+  buildMemoryGalaxyQueryObject, dispatchMemoryGalaxyJump, dispatchThreeContextNavigation,
+  isAllowedMessageOrigin, openCottageQuickJumpPopover, openQuickJumpPopover,
+  playThemeCrossfadeVeil, resolveDashboardOrigin, resolveSafeParentOrigin,
 } from "./ecosystem-nav-helpers.js";
 
 export {
   COTTAGE_PAGE_NAME, COTTAGE_PLUGIN_NAME, COTTAGE_PLUGIN_VIEW_HASH,
   MEMORY_PAGE_NAME, MEMORY_PLUGIN_NAME, MEMORY_PLUGIN_VIEW_HASH,
   buildCottageDashboardUrl, buildMemoryDashboardUrl, buildMemoryGalaxyQuery,
-  openCottageQuickJumpPopover, openQuickJumpPopover, resolveDashboardOrigin, resolveSafeParentOrigin,
+  buildMemoryGalaxyQueryObject, openCottageQuickJumpPopover, openQuickJumpPopover,
+  resolveDashboardOrigin, resolveSafeParentOrigin,
 };
 
 export const CANONICAL_THEMES = Object.freeze([
@@ -308,7 +310,7 @@ export function renderSpatialActivityPill(pillEl, state = {}, { onActivate = nul
 
 export function navigateToMemoryGalaxy(
   { geo_place_id = "", place_name = "", memory_id = "", world_id = "" } = {},
-  { state = {}, win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null, onToast = null, ackTimeoutMs = 650 } = {}
+  { state = {}, apiClient = null, win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null, onToast = null, ackTimeoutMs = 650 } = {}
 ) {
   const clean = {
     geo_place_id: String(geo_place_id || "").trim(),
@@ -316,20 +318,7 @@ export function navigateToMemoryGalaxy(
     memory_id: String(memory_id || "").trim(),
     world_id: String(world_id || "").trim(),
   };
-  const fallbackQuery = buildMemoryGalaxyQuery(clean);
-  const hashUrl = `${MEMORY_PLUGIN_VIEW_HASH}${fallbackQuery}`;
-  const fullUrl = buildMemoryDashboardUrl(clean, state, { win, doc });
-  const payload = { type: "companion:navigate-memory", source: "map_companion", ...clean, fallback_query: fallbackQuery };
-  const res = dispatchThreeContextNavigation({
-    pluginName: MEMORY_PLUGIN_NAME, pageName: MEMORY_PAGE_NAME, hashUrl, fullUrl, payload,
-    ackTypes: ["companion:navigate-memory-ack", "memory:navigate-ack"],
-    state, win, doc, onToast, ackTimeoutMs,
-    popoverMeta: { id: "mc-memory-jump-popover", title: "✦ 在记忆星图中查看", ariaLabel: "前往记忆面板快捷入口", inputLabel: "记忆星图直达地址", copiedToast: "已复制记忆星图直达地址" },
-    openedToast: "已为您在新标签页打开记忆星图面板。",
-    blockedToast: "浏览器拦截了弹窗；已为您展示记忆星图直达链接。",
-    fallbackToast: `记忆星图深链已准备（${fallbackQuery}），请在记忆星图面板打开定位。`,
-  });
-  return { ...res, fallbackQuery };
+  return dispatchMemoryGalaxyJump(clean, { state, apiClient, win, doc, onToast, ackTimeoutMs });
 }
 
 function parseKvParams(raw) {
@@ -346,7 +335,9 @@ export function parseMapDeepLink({ hash = "", search = "", messageData = null } 
     const placeId = String(messageData.place_id || messageData.geo_place_id || messageData.place || "").trim();
     const roomId = String(messageData.room_id || messageData.room || "").trim();
     const memoryId = String(messageData.memory_id || messageData.memory || "").trim();
-    return { worldId, placeId, roomId, memoryId, hasTarget: Boolean(worldId || placeId || roomId || memoryId) };
+    const rawView = String(messageData.view || "").trim().toLowerCase();
+    const view = ["map", "indoor", "scene"].includes(rawView) ? rawView : "";
+    return { worldId, placeId, roomId, memoryId, ...(view ? { view } : {}), hasTarget: Boolean(worldId || placeId || roomId || memoryId || view) };
   }
   const sp = parseKvParams(search);
   const hp = parseKvParams(hash);
@@ -359,7 +350,9 @@ export function parseMapDeepLink({ hash = "", search = "", messageData = null } 
   const placeId = pick("place", "place_id", "geo_place_id");
   const roomId = pick("room", "room_id");
   const memoryId = pick("memory", "memory_id");
-  return { worldId, placeId, roomId, memoryId, hasTarget: Boolean(worldId || placeId || roomId || memoryId) };
+  const rawView = pick("view").toLowerCase();
+  const view = ["map", "indoor", "scene"].includes(rawView) ? rawView : "";
+  return { worldId, placeId, roomId, memoryId, ...(view ? { view } : {}), hasTarget: Boolean(worldId || placeId || roomId || memoryId || view) };
 }
 
 export async function executeMapDeepLink(target, { app, store, apiClient } = {}) {
@@ -391,6 +384,10 @@ export async function executeMapDeepLink(target, { app, store, apiClient } = {})
       result.roomFocused = true;
       result.applied = true;
     }
+  } else if (target.view) {
+    if (typeof app?.switchView === "function") app.switchView(target.view);
+    else store.set({ activeView: target.view }, "deeplink_view");
+    result.applied = true;
   }
   if (target.memoryId) {
     const allMems = [...(store.state?.memory_capsules || []), ...(store.state?.place_memories || [])];
@@ -559,7 +556,7 @@ export class EcosystemBridgeController {
     btn.addEventListener("click", () => {
       navigateToMemoryGalaxy(
         { geo_place_id: place.place_id, place_name: place.name || "", world_id: state.world?.world_id || "" },
-        { state, win: this.win, onToast: (m, t, d) => this.app?.ui?.toast?.(m, t, d) }
+        { state, apiClient: this.apiClient, win: this.win, onToast: (m, t, d) => this.app?.ui?.toast?.(m, t, d) }
       );
     });
     actions.appendChild(btn);

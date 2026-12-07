@@ -17,13 +17,21 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .prototype_router import SemanticPrototypeRouter
 from .routine_constants import (
+    ACTIVITY_KIND_TO_ROUTINE,
+    CANONICAL_INDOOR_CATEGORIES,
+    CANONICAL_OUTDOOR_CATEGORIES,
     OUTING_KIND_TO_PLACE_KINDS,
+    SPATIAL_ROOM_ALIASES,
+    SPATIAL_ROOM_FURNITURE,
     infer_indoor_category_from_text,
     infer_outdoor_kind_from_text,
+    normalize_room_category,
     resolve_room_in_space,
 )
 from .sleep_sync import is_companion_sleeping
+from .weather_service import normalize_wmo_weather_code, wmo_adverse_level
 from .world_models import IndoorSpace, PlaceNode, RoomSpec, WeatherInfo, new_id
 
 DEFAULT_MANUAL_COOLDOWN_SECONDS = 1800.0  # 30 minutes: never fight recent manual user actions
@@ -129,13 +137,15 @@ STRUCTURED_INDOOR_ROOM_CATEGORIES: frozenset[str] = frozenset({
 STRUCTURED_OUTDOOR_ROOM_CATEGORIES: frozenset[str] = frozenset({
     "cafe",
     "outdoor",
+    "outing",
     "transit",
+    "commute",
 })
 
 STRUCTURED_ROOM_CATEGORIES: frozenset[str] = (
     STRUCTURED_INDOOR_ROOM_CATEGORIES
     | STRUCTURED_OUTDOOR_ROOM_CATEGORIES
-    | frozenset({"other"})
+    | frozenset({"living_room", "yard", "other"})
 )
 
 STRUCTURED_OUTING_KINDS: frozenset[str] = frozenset({
@@ -177,20 +187,7 @@ class RoutineTarget:
     reason: str
 
 
-_STRUCTURED_ROOM_ALIASES: dict[str, str] = {
-    "living_room": "living",
-    "lounge": "living",
-    "piano_room": "music",
-    "music_room": "music",
-    "practice_room": "music",
-    "dining_room": "kitchen",
-    "dining": "kitchen",
-    "tea_room": "kitchen",
-    "terrace": "balcony",
-    "atelier": "studio",
-    "office": "study",
-    "bath": "bathroom",
-}
+_STRUCTURED_ROOM_ALIASES: dict[str, str] = dict(SPATIAL_ROOM_ALIASES)
 
 _TIMEZONE_POLICY_SNAPSHOT_KEYS: tuple[str, ...] = (
     "timezone_mode",
@@ -540,7 +537,7 @@ def extract_structured_life_signals(snapshot: Mapping[str, Any] | None) -> Struc
     )
 
 
-# Deterministic keyword tables (Chinese + English) -> 0 tokens, 0 LLM calls.
+# Authoritative canonical ASCII sleep status enums ONLY (zero free-text Chinese lexicons).
 _SLEEP_STATUS_TRUE: frozenset[str] = frozenset({
     "sleeping",
     "asleep",
@@ -549,124 +546,9 @@ _SLEEP_STATUS_TRUE: frozenset[str] = frozenset({
     "nap",
     "bedtime",
     "resting",
-    "rest",
-    "睡眠",
-    "睡觉",
-    "入睡",
-    "午睡",
-    "休眠",
 })
 
-_CATEGORY_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    (
-        "bedroom",
-        "休息睡眠",
-        (
-            "睡觉", "入睡", "午睡", "小憩", "赖床", "就寝", "晚安", "睡眠", "休息", "补觉", "早睡",
-            "sleep", "nap", "bedtime", "resting", "rest", "bedroom",
-        ),
-    ),
-    (
-        "music",
-        "练琴与音乐",
-        (
-            "练琴", "钢琴", "弹琴", "作曲", "琴房", "演奏", "乐器", "吉他", "小提琴", "练声", "排练",
-            "piano", "practice", "rehearse", "music room", "instrument",
-        ),
-    ),
-    (
-        "studio",
-        "创作与手作",
-        (
-            "画画", "绘画", "素描", "插画", "水彩", "手作", "画室", "工作室", "创作", "手账", "做手工",
-            "paint", "drawing", "sketch", "studio", "craft", "atelier",
-        ),
-    ),
-    (
-        "study",
-        "学习与工作",
-        (
-            "学习", "读书", "看书", "阅读", "写字", "写作", "工作", "办公", "复习", "整理", "写代码",
-            "书房", "自习", "作业", "备课", "日记",
-            "study", "work", "reading", "read", "writing", "write", "homework", "desk", "office",
-        ),
-    ),
-    (
-        "kitchen",
-        "料理与茶歇",
-        (
-            "做饭", "烹饪", "下厨", "早餐", "早饭", "午餐", "午饭", "晚餐", "晚饭", "吃饭", "用餐",
-            "宵夜", "下午茶", "泡茶", "喝茶", "泡咖啡", "手冲", "咖啡时间", "烘焙", "甜点", "厨房", "餐厅",
-            "cook", "cooking", "meal", "eat", "breakfast", "lunch", "dinner", "tea", "coffee", "bake", "kitchen", "dining",
-        ),
-    ),
-    (
-        "bathroom",
-        "洗漱沐浴",
-        (
-            "洗澡", "泡澡", "洗漱", "淋浴", "沐浴", "护肤", "刷牙", "洗脸",
-            "bath", "shower", "wash", "skincare",
-        ),
-    ),
-    (
-        "balcony",
-        "露台观景",
-        (
-            "露台", "阳台", "吹风", "看星星", "观星", "看夕阳", "浇花", "晾衣服", "望远镜",
-            "balcony", "terrace", "stargaze", "garden",
-        ),
-    ),
-    (
-        "living",
-        "客厅放松",
-        (
-            "客厅", "沙发", "放松", "看电影", "追剧", "看剧", "听歌", "听音乐", "发呆", "晒太阳", "休闲",
-            "living", "sofa", "relax", "movie", "chill", "lounge",
-        ),
-    ),
-    (
-        "outing",
-        "外出漫步",
-        (
-            "外出", "出门", "散步", "逛街", "采风", "郊游", "出行", "逛逛", "公园", "咖啡馆", "书店",
-            "海边", "海滩", "博物馆", "图书馆", "美术馆", "超市", "集市", "花店", "茶馆", "街头", "买菜",
-            "outing", "walk", "stroll", "park", "cafe", "bookstore", "museum", "library", "beach", "market", "shopping",
-        ),
-    ),
-)
-
-_ROOM_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "bedroom": ("bedroom", "bed", "卧室", "寝室", "睡房", "卧房", "主卧", "休眠舱"),
-    "music": ("music", "piano", "琴房", "音乐", "排练"),
-    "studio": ("studio", "atelier", "art", "alchemy", "工作室", "画室", "工坊", "创作"),
-    "study": ("study", "library", "office", "desk", "书房", "自习", "书斋", "办公", "阅览", "观测"),
-    "kitchen": ("kitchen", "dining", "tea", "tea_room", "厨房", "餐厅", "茶室", "吧台", "餐厨"),
-    "living": ("living", "lounge", "hall", "salon", "客厅", "起居", "大厅", "会客", "甲板", "舰桥"),
-    "bathroom": ("bathroom", "bath", "浴室", "卫浴", "洗手间"),
-    "balcony": ("balcony", "terrace", "courtyard", "garden", "露台", "阳台", "庭院", "花园", "观景"),
-}
-
-_ROOM_CATEGORY_FURNITURE: dict[str, tuple[str, ...]] = {
-    "bedroom": ("bed",),
-    "music": ("piano",),
-    "studio": ("easel", "alchemy_desk"),
-    "study": ("desk", "bookshelf"),
-    "kitchen": ("kitchen_counter", "dining_table", "tea_table"),
-    "living": ("sofa", "armchair", "rug"),
-    "balcony": ("telescope", "plant"),
-}
-
-_OUTING_KIND_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("cafe", ("咖啡馆", "咖啡", "甜品", "下午茶", "cafe", "coffee")),
-    ("bookstore", ("书店", "旧书", "买书", "bookstore", "bookshop")),
-    ("library", ("图书馆", "阅览", "library")),
-    ("park", ("公园", "散步", "植物园", "花园", "湖边", "park", "walk", "stroll")),
-    ("teahouse", ("茶馆", "茶楼", "茶社", "teahouse")),
-    ("beach", ("海边", "海滩", "灯塔", "海岸", "码头", "beach", "harbor", "coast")),
-    ("museum", ("博物馆", "美术馆", "展览", "画展", "museum", "gallery")),
-    ("market", ("超市", "集市", "逛街", "买菜", "商店街", "花店", "market", "shopping")),
-    ("studio", ("画室", "工作室", "排练厅", "琴行", "studio")),
-)
+_ROOM_CATEGORY_FURNITURE: dict[str, tuple[str, ...]] = dict(SPATIAL_ROOM_FURNITURE)
 
 
 def _normalize_room_hint_value(raw_hint: Any) -> tuple[str, str]:
@@ -691,27 +573,16 @@ def _resolve_hint_to_category(room_val: str, *, bypass_keywords: bool = False) -
     low = str(room_val or "").strip().lower()
     if not low:
         return "", False, ""
-    if low in STRUCTURED_INDOOR_ROOM_CATEGORIES:
-        return low, False, ""
-    if low in _STRUCTURED_ROOM_ALIASES:
-        return _STRUCTURED_ROOM_ALIASES[low], False, ""
-    if low == "cafe":
+    norm = normalize_room_category(low)
+    if norm in CANONICAL_INDOOR_CATEGORIES:
+        return norm, False, ""
+    if norm == "cafe":
         return "outing", True, "cafe"
-    if low == "transit":
+    if norm == "transit":
         return "outing", True, "transit"
-    if low in ("outdoor", "outing", "outside"):
+    if norm == "outdoor" or low == "outside":
         return "outing", True, "walk"
-    if bypass_keywords:
-        # Custom room_id/name on the structured path stays indoors and matches structurally by room_hint.
-        return "living", False, ""
-    if low in ("外出", "出门", "户外"):
-        return "outing", True, "walk"
-    if any(tok in low for tok in ("咖啡馆", "cafe", "coffee shop")):
-        return "outing", True, "cafe"
-    for cat, kws in _ROOM_CATEGORY_KEYWORDS.items():
-        if any(k in low for k in kws):
-            return cat, False, ""
-    # Non-empty custom room name/id (e.g. "sunny_nook" / "琴房二楼") -> stay indoors & match by room_hint!
+    # Non-empty custom room_id / room_name -> stay indoors and match structurally by room_hint!
     return "living", False, ""
 
 
@@ -761,13 +632,19 @@ def classify_routine_intent(
     snapshot: Mapping[str, Any] | None,
     *,
     structured: StructuredLifeSignals | None = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Sequence[float] | None = None,
 ) -> RoutineIntent | None:
-    """Map a companion snapshot to a ``RoutineIntent`` (0 LLM calls).
+    """Map a companion snapshot to a ``RoutineIntent`` (0 LLM calls, 0 keyword lexicons).
 
-    When ``structured`` (:class:`StructuredLifeSignals`) is supplied (connected Plan-A path),
-    ALL 6 legacy keyword word-lists are completely bypassed and intent is resolved solely
-    from structured enums, ``body_clock`` phase, numeric ``mood_axes``, and ``daily_outfit``.
-    When ``structured is None``, legacy behavior is preserved verbatim.
+    Consumes authoritative structured enums from ``private_companion``:
+    - ``room_hint`` (``<pc_meta>`` turn hint)
+    - ``room_category`` (12-item canonical vocabulary incl. ``music`` / ``bathroom`` / ``living_room`` / ``yard`` / ``outing`` / ``commute``)
+    - ``activity_kind`` (``sleep|wake|meal|post_meal|reading|writing|music|focus|leisure|outing|chore``)
+    - ``outing_kind``, CEP v1 host live context, and Plan-A ``StructuredLifeSignals``.
+    When no authoritative structured enum or optional ``prototype_router`` matches,
+    strictly Fails Open (returns ``None``) so phrases like ``"French restaurant"`` or
+    ``"forest walk"`` NEVER trigger substring collisions.
     """
     if not isinstance(snapshot, Mapping):
         if structured is None:
@@ -809,14 +686,16 @@ def classify_routine_intent(
             structured=True,
         )
 
-    # Extract structured enums (checking top-level and optional nested schedule/activity dicts)
+    # Extract structured enums (checking top-level, active_calendar_item, and nested schedule/activity dicts)
     nested_sched = snapshot.get("active_schedule") if isinstance(snapshot.get("active_schedule"), Mapping) else {}
     nested_act = snapshot.get("current_activity") if isinstance(snapshot.get("current_activity"), Mapping) else {}
+    nested_cal = snapshot.get("active_calendar_item") if isinstance(snapshot.get("active_calendar_item"), Mapping) else {}
 
     raw_room_hint = (
         snapshot.get("room_hint")
         or nested_sched.get("room_hint")
         or nested_act.get("room_hint")
+        or nested_cal.get("room_hint")
     )
     hint_room, hint_note = _normalize_room_hint_value(raw_room_hint)
 
@@ -824,18 +703,30 @@ def classify_routine_intent(
         snapshot.get("room_category")
         or nested_sched.get("room_category")
         or nested_act.get("room_category")
+        or nested_cal.get("room_category")
         or ""
     ).strip().lower()
+    norm_room_cat = normalize_room_category(raw_room_cat)
+
+    raw_activity_kind = str(
+        snapshot.get("activity_kind")
+        or nested_sched.get("activity_kind")
+        or nested_act.get("activity_kind")
+        or nested_cal.get("activity_kind")
+        or ""
+    ).strip().lower().replace("-", "_").replace(" ", "_")
+
     raw_outing_kind = str(
         snapshot.get("outing_kind")
         or nested_sched.get("outing_kind")
         or nested_act.get("outing_kind")
+        or nested_cal.get("outing_kind")
         or ""
     ).strip().lower()
 
     # 1. Authoritative structured room_hint (freshest Main LLM <pc_meta> turn hint)
     if hint_room:
-        hint_cat, hint_outdoor, hint_ok = _resolve_hint_to_category(hint_room, bypass_keywords=use_structured)
+        hint_cat, hint_outdoor, hint_ok = _resolve_hint_to_category(hint_room, bypass_keywords=True)
         if hint_cat:
             eff_ok = raw_outing_kind if raw_outing_kind and raw_outing_kind != "stay_in" else hint_ok
             lbl = (hint_note or schedule_text or _CATEGORY_DEFAULT_LABELS.get(hint_cat, hint_room))[:64]
@@ -851,56 +742,111 @@ def classify_routine_intent(
                 structured=True,
             )
 
-    # 2. Authoritative structured room_category enum (replaces brittle _CATEGORY_RULES!)
-    if raw_room_cat in STRUCTURED_INDOOR_ROOM_CATEGORIES:
+    host_ctx = _extract_host_live_context(snapshot)
+    h_loc = host_ctx["location"]
+    h_title = host_ctx["cal_title"]
+    h_presence = host_ctx["cal_presence"]
+    h_detail = host_ctx["cal_detail"]
+    h_busy = host_ctx["busy"]
+    h_slot = host_ctx["cal_id"] or slot_id
+    h_status_text = (
+        h_busy
+        or h_detail
+        or (f"{h_title} · {h_presence}" if (h_title and h_presence and h_presence not in h_title) else (h_title or h_presence))
+    )[:160]
+    h_label = (h_title or h_presence or _concise_busy_label(h_busy) or schedule_text)[:64]
+
+    # 2. Authoritative structured room_category enum (12-item canonical vocabulary)
+    if norm_room_cat in CANONICAL_INDOOR_CATEGORIES:
         eff_ok = "stay_in" if raw_outing_kind == "stay_in" else raw_outing_kind
-        lbl = (schedule_text or _CATEGORY_DEFAULT_LABELS.get(raw_room_cat, raw_room_cat))[:64]
-        fp = f"enum:{raw_room_cat}|{eff_ok}|{slot_id}|{schedule_text[:48]}"
+        lbl = (h_label or _CATEGORY_DEFAULT_LABELS.get(norm_room_cat, norm_room_cat))[:64]
+        eff_sched = (
+            " · ".join(p for p in (h_loc, h_title, h_presence, h_detail, h_busy) if p)[:240]
+            if host_ctx["has_signal"]
+            else (schedule_text or lbl)[:120]
+        )
+        fp = f"enum:{norm_room_cat}|{eff_ok}|{h_slot}|{lbl[:48]}"
         return RoutineIntent(
-            category=raw_room_cat,
+            category=norm_room_cat,
             label=lbl,
-            schedule_text=(schedule_text or _CATEGORY_DEFAULT_LABELS.get(raw_room_cat, raw_room_cat))[:120],
+            schedule_text=eff_sched or lbl,
             fingerprint=fp,
             prefer_outdoor=False,
             outing_kind=eff_ok,
+            room_hint=h_loc[:120],
             structured=True,
+            status_line=h_status_text,
+            location_text=h_loc[:120],
+            busy_text=h_busy[:240],
+            calendar_title=h_title[:120],
+            from_host_live=bool(host_ctx["has_signal"]),
         )
 
-    if raw_room_cat in STRUCTURED_OUTDOOR_ROOM_CATEGORIES:
+    if norm_room_cat in CANONICAL_OUTDOOR_CATEGORIES:
         if raw_outing_kind and raw_outing_kind != "stay_in":
             eff_ok = raw_outing_kind
-        elif raw_room_cat == "cafe":
+        elif norm_room_cat == "cafe":
             eff_ok = "cafe"
-        elif raw_room_cat == "transit":
+        elif norm_room_cat == "transit":
             eff_ok = "transit"
         else:
             eff_ok = "walk"
-        lbl = (schedule_text or _CATEGORY_DEFAULT_LABELS.get(raw_room_cat, "外出漫步"))[:64]
-        fp = f"enum:outing|{raw_room_cat}|{eff_ok}|{slot_id}|{schedule_text[:48]}"
+        lbl = (h_label or _CATEGORY_DEFAULT_LABELS.get(norm_room_cat, "外出漫步"))[:64]
+        eff_sched = (
+            " · ".join(p for p in (h_loc, h_title, h_presence, h_detail, h_busy) if p)[:240]
+            if host_ctx["has_signal"]
+            else (schedule_text or lbl)[:120]
+        )
+        fp = f"enum:outing|{norm_room_cat}|{eff_ok}|{h_slot}|{lbl[:48]}"
         return RoutineIntent(
             category="outing",
             label=lbl,
-            schedule_text=(schedule_text or lbl)[:120],
+            schedule_text=eff_sched or lbl,
             fingerprint=fp,
             prefer_outdoor=True,
             outing_kind=eff_ok,
+            room_hint=h_loc[:120],
             structured=True,
+            status_line=h_status_text,
+            location_text=h_loc[:120],
+            busy_text=h_busy[:240],
+            calendar_title=h_title[:120],
+            from_host_live=bool(host_ctx["has_signal"]),
         )
 
-    # 3. Authoritative structured outing_kind enum (when room_category is absent or "other")
+    # 2b. Authoritative private_companion activity_kind enum
+    if raw_activity_kind in ACTIVITY_KIND_TO_ROUTINE:
+        act_cat, act_outdoor, act_ok = ACTIVITY_KIND_TO_ROUTINE[raw_activity_kind]
+        eff_ok = raw_outing_kind if (raw_outing_kind and raw_outing_kind != "stay_in") else act_ok
+        if act_outdoor and not eff_ok:
+            eff_ok = "walk"
+        lbl = (h_label or _CATEGORY_DEFAULT_LABELS.get(act_cat, raw_activity_kind))[:64]
+        eff_sched = (
+            " · ".join(p for p in (h_loc, h_title, h_presence, h_detail, h_busy) if p)[:240]
+            if host_ctx["has_signal"]
+            else (schedule_text or lbl)[:120]
+        )
+        fp = f"activity:{raw_activity_kind}|{act_cat}|{eff_ok}|{h_slot}|{lbl[:48]}"
+        return RoutineIntent(
+            category=act_cat,
+            label=lbl,
+            schedule_text=eff_sched or lbl,
+            fingerprint=fp,
+            prefer_outdoor=act_outdoor,
+            outing_kind=eff_ok,
+            room_hint=h_loc[:120],
+            structured=True,
+            status_line=h_status_text,
+            location_text=h_loc[:120],
+            busy_text=h_busy[:240],
+            calendar_title=h_title[:120],
+            from_host_live=bool(host_ctx["has_signal"]),
+        )
+
+    # 3. Authoritative structured outing_kind enum (when room_category/activity_kind absent or "other")
     if raw_outing_kind:
         if raw_outing_kind == "stay_in":
-            if use_structured:
-                indoor_cat = structured.preferred_indoor_category()
-            else:
-                low_txt = schedule_text.lower()
-                indoor_cat = "living"
-                for cat, _dl, kws in _CATEGORY_RULES:
-                    if cat == "outing":
-                        continue
-                    if any(kw in low_txt for kw in kws):
-                        indoor_cat = cat
-                        break
+            indoor_cat = structured.preferred_indoor_category() if use_structured else "living"
             lbl = (schedule_text or _CATEGORY_DEFAULT_LABELS.get(indoor_cat, "宅家放松"))[:64]
             fp = f"enum:stay_in|{indoor_cat}|{slot_id}|{schedule_text[:48]}"
             return RoutineIntent(
@@ -926,8 +872,6 @@ def classify_routine_intent(
             )
 
     # 3a. Authoritative CEP v1 host live context (role_state.location / busy / active_calendar_item)
-    #     Runs EVEN when use_structured=True: structured signals provide mood/body-clock baseline
-    #     and NEVER mask explicit host location, active calendar item, or room semantics!
     host_ctx = _extract_host_live_context(snapshot)
     if host_ctx["has_signal"]:
         h_loc = host_ctx["location"]
@@ -937,8 +881,26 @@ def classify_routine_intent(
         h_busy = host_ctx["busy"]
         h_slot = host_ctx["cal_id"] or slot_id
 
-        inferred_indoor = infer_indoor_category_from_text(h_loc, h_title, h_presence, h_detail, h_busy)
-        inferred_outdoor = "" if inferred_indoor else infer_outdoor_kind_from_text(h_loc, h_title, h_presence)
+        inferred_indoor = infer_indoor_category_from_text(
+            h_loc,
+            h_title,
+            h_presence,
+            h_detail,
+            h_busy,
+            prototype_router=prototype_router,
+            query_vector=query_vector,
+        )
+        inferred_outdoor = (
+            ""
+            if inferred_indoor
+            else infer_outdoor_kind_from_text(
+                h_loc,
+                h_title,
+                h_presence,
+                prototype_router=prototype_router,
+                query_vector=query_vector,
+            )
+        )
 
         if inferred_indoor:
             eff_cat = inferred_indoor
@@ -987,24 +949,8 @@ def classify_routine_intent(
             from_host_live=True,
         )
 
-    # 3b. Connected Plan-A structured path: explicit indoor activity semantics first (without touching
-    #     Plan-A legacy word-lists), then body_clock / mood_axes / daily_outfit baseline.
+    # 3b. Connected Plan-A structured path: body_clock / mood_axes / daily_outfit baseline.
     if use_structured:
-        if schedule_text:
-            explicit_indoor_cat = infer_indoor_category_from_text(schedule_text)
-            if explicit_indoor_cat:
-                lbl = schedule_text[:64] or _CATEGORY_DEFAULT_LABELS.get(explicit_indoor_cat, explicit_indoor_cat)
-                fp = f"structured_sem:{explicit_indoor_cat}|{slot_id}|{schedule_text[:48]}"
-                return RoutineIntent(
-                    category=explicit_indoor_cat,
-                    label=lbl,
-                    schedule_text=schedule_text[:120],
-                    fingerprint=fp,
-                    prefer_outdoor=False,
-                    structured=True,
-                    calendar_title=schedule_text[:120],
-                    from_host_live=True,
-                )
         outfit_room, outfit_outing = structured.outfit_structured_context()
         phase = structured.body_clock_phase or _derive_body_clock_phase(structured.body_clock, is_sleeping=False)
         energy = structured.resolved_energy()
@@ -1041,22 +987,38 @@ def classify_routine_intent(
             )
         return None
 
-    if not schedule_text:
-        return None
+    # 4. Optional zero-LLM embedding prototype router (Fail-Open if absent or score < tau)
+    if prototype_router is not None and (query_vector is not None or schedule_text):
+        match = (
+            prototype_router.match_vector(query_vector)
+            if query_vector is not None
+            else prototype_router.match_text(schedule_text)
+        )
+        if match is not None:
+            norm_m = normalize_room_category(match.route)
+            if norm_m in CANONICAL_INDOOR_CATEGORIES:
+                fp = f"proto:{norm_m}|{slot_id}|{schedule_text[:48]}"
+                return RoutineIntent(
+                    category=norm_m,
+                    label=(schedule_text or _CATEGORY_DEFAULT_LABELS.get(norm_m, norm_m))[:64],
+                    schedule_text=schedule_text[:120] or norm_m,
+                    fingerprint=fp,
+                    prefer_outdoor=False,
+                    structured=False,
+                )
+            if norm_m in CANONICAL_OUTDOOR_CATEGORIES or match.route in _OUTING_KIND_TO_PLACE_KINDS:
+                ok_kind = match.route if match.route in _OUTING_KIND_TO_PLACE_KINDS else "walk"
+                fp = f"proto:outing|{ok_kind}|{slot_id}|{schedule_text[:48]}"
+                return RoutineIntent(
+                    category="outing",
+                    label=(schedule_text or _CATEGORY_DEFAULT_LABELS.get(ok_kind, "外出漫步"))[:64],
+                    schedule_text=schedule_text[:120] or ok_kind,
+                    fingerprint=fp,
+                    prefer_outdoor=True,
+                    outing_kind=ok_kind,
+                    structured=False,
+                )
 
-    # 4. Offline degraded keyword fallback (ONLY when structured is None and no structured enum was supplied)
-    low = schedule_text.lower()
-    for category, default_label, keywords in _CATEGORY_RULES:
-        if any(kw in low for kw in keywords):
-            fp = f"{category}|{slot_id}|{schedule_text[:64]}"
-            return RoutineIntent(
-                category=category,
-                label=schedule_text[:64] or default_label,
-                schedule_text=schedule_text[:120],
-                fingerprint=fp,
-                prefer_outdoor=(category == "outing"),
-                structured=False,
-            )
     return None
 
 
@@ -1084,38 +1046,34 @@ def _score_room_for_category(
     if not structured and not bypass_keywords and r_name and r_name in schedule_low:
         score += 100
 
-    if bypass_keywords:
-        canon_kind = _STRUCTURED_ROOM_ALIASES.get(r_kind, r_kind)
-        canon_id = _STRUCTURED_ROOM_ALIASES.get(r_id, r_id)
-        if canon_kind == category:
-            score += 50
-        elif canon_id == category:
-            score += 40
-    else:
-        cat_keys = _ROOM_CATEGORY_KEYWORDS.get(category, ())
-        if r_kind == category or r_kind in cat_keys:
-            score += 50
-        if any(k in r_name or k in r_id for k in cat_keys):
-            score += 35
+    canon_cat = _STRUCTURED_ROOM_ALIASES.get(category, category)
+    canon_kind = _STRUCTURED_ROOM_ALIASES.get(r_kind, r_kind)
+    canon_id = _STRUCTURED_ROOM_ALIASES.get(r_id, r_id)
+    if canon_kind == canon_cat:
+        score += 50
+    elif canon_id == canon_cat:
+        score += 40
+    elif canon_cat and canon_cat in r_id:
+        score += 30
 
     furn_types = {
         str(item.get("type") or "").strip().lower()
         for item in (room.furniture or [])
         if isinstance(item, Mapping)
     }
-    preferred_furn = _ROOM_CATEGORY_FURNITURE.get(category, ())
+    preferred_furn = _ROOM_CATEGORY_FURNITURE.get(canon_cat, ())
     if furn_types.intersection(preferred_furn):
         score += 28
 
     # Reasonable secondary fallbacks (e.g. practice/study -> studio or study -> living)
     if score == 0:
-        if category == "music" and (r_kind in ("studio", "study", "living") or "piano" in furn_types):
+        if canon_cat == "music" and (r_kind in ("studio", "study", "living") or "piano" in furn_types):
             score += 12
-        elif category == "studio" and r_kind in ("study", "music"):
+        elif canon_cat == "studio" and r_kind in ("study", "music"):
             score += 12
-        elif category == "study" and r_kind in ("studio", "bedroom"):
+        elif canon_cat == "study" and r_kind in ("studio", "bedroom"):
             score += 10
-        elif category == "kitchen" and r_kind == "living":
+        elif canon_cat == "kitchen" and r_kind == "living":
             score += 8
     return score
 
@@ -1323,11 +1281,7 @@ def resolve_routine_target(
             for mapped_k in _OUTING_KIND_TO_PLACE_KINDS.get(eff_outing_kind, (eff_outing_kind,)):
                 if mapped_k not in desired_kinds:
                     desired_kinds.append(mapped_k)
-        if not use_structured and (not intent.structured or not desired_kinds):
-            for kind_name, kws in _OUTING_KIND_KEYWORDS:
-                if any(kw in schedule_low for kw in kws) and kind_name not in desired_kinds:
-                    desired_kinds.append(kind_name)
-        if use_structured and not desired_kinds:
+        if not desired_kinds:
             desired_kinds.extend(("park", "cafe", "plaza", "landmark"))
 
         explicit_cities = _explicit_schedule_cities(schedule_low, places)
@@ -1345,19 +1299,9 @@ def resolve_routine_target(
             sc = 0
             if p_kind in desired_kinds:
                 sc += 60
-            if use_structured:
-                p_tags = {str(t or "").strip().lower() for t in (p.tags or [])}
-                if p_tags.intersection(desired_kinds):
-                    sc += 25
-                return sc
-            p_text = f"{p.name} {p.subtitle} {p.summary} {' '.join(p.tags or [])}".lower()
-            for dk in desired_kinds:
-                if dk in p_text:
-                    sc += 25
-            for _kn, kws in _OUTING_KIND_KEYWORDS:
-                for kw in kws:
-                    if kw in schedule_low and kw in p_text:
-                        sc += 30
+            p_tags = {str(t or "").strip().lower() for t in (p.tags or [])}
+            if p_tags.intersection(desired_kinds):
+                sc += 25
             return sc
 
         current_outing_score = _score_outing_place(current_place) if current_place in candidates else 0
@@ -1561,12 +1505,10 @@ class LivingRoutineEngine:
 
 
 # ============================================== Autonomous Daily Itinerary Planner
-_ADVERSE_WEATHER_TOKENS: tuple[str, ...] = (
-    "rain", "storm", "thunder", "snow", "hail", "typhoon", "blizzard",
-    "雨", "暴雨", "雷", "雪", "冰雹", "台风", "大风", "雾霾",
-)
-_TIRED_MOOD_TOKENS: tuple[str, ...] = ("tired", "sleepy", "quiet", "melancholy", "sad", "low", "疲惫", "困", "安静", "低落")
-_UPBEAT_MOOD_TOKENS: tuple[str, ...] = ("happy", "excited", "warm", "playful", "curious", "joy", "开心", "轻快", "兴奋", "好奇", "温暖")
+# Authoritative canonical mood enums ONLY (zero free-text Chinese lexicons).
+_TIRED_MOOD_ENUMS: frozenset[str] = frozenset({"tired", "sleepy", "quiet", "melancholy", "sad", "low"})
+_UPBEAT_MOOD_ENUMS: frozenset[str] = frozenset({"happy", "excited", "warm", "playful", "curious", "joy"})
+_CREATIVE_MOOD_ENUMS: frozenset[str] = frozenset({"curious", "inspired", "focused", "creative"})
 
 
 def _approx_km(a: PlaceNode, b: PlaceNode) -> float:
@@ -1595,8 +1537,8 @@ def _infer_autonomous_transit(dist_km: float, *, adverse_weather: bool = False) 
 
 
 _STRUCTURED_ADVERSE_WEATHER_CODES: frozenset[str] = frozenset({
-    "rain", "light_rain", "heavy_rain", "drizzle", "showers",
-    "storm", "thunderstorm", "snow", "light_snow", "heavy_snow",
+    "rain", "light_rain", "rain_light", "heavy_rain", "rain_heavy", "drizzle", "showers",
+    "storm", "thunderstorm", "snow", "light_snow", "snow_light", "heavy_snow", "snow_heavy",
     "sleet", "hail", "typhoon", "blizzard", "squall",
 })
 
@@ -1606,24 +1548,36 @@ def _is_weather_adverse(
     *,
     structured: bool = False,
 ) -> bool:
+    """Determine adverse weather strictly via WMO ``weather_code``, ``adverse_level``, canonical ASCII ``code``, and temperature."""
     if weather is None:
         return False
+    wmo: int | None = None
+    adv_level: int | None = None
     if isinstance(weather, WeatherInfo):
         code = str(weather.code or "").strip().lower()
-        hay = f"{weather.code} {weather.condition}".lower()
         temp = float(weather.temperature_c)
+        wmo = weather.weather_code
+        adv_level = weather.adverse_level
     else:
         code = str(weather.get("code") or weather.get("condition_code") or "").strip().lower()
-        hay = f"{weather.get('code', '')} {weather.get('condition', '')} {weather.get('condition_code', '')} {weather.get('condition_zh', '')} {weather.get('summary', '')}".lower()
+        wmo = normalize_wmo_weather_code(weather.get("weather_code"))
+        raw_adv = weather.get("adverse_level")
+        if raw_adv is not None and not isinstance(raw_adv, bool):
+            try:
+                adv_level = max(0, min(3, int(raw_adv)))
+            except (TypeError, ValueError):
+                adv_level = None
         try:
             temp = float(weather.get("temperature_c", 20.0))
         except Exception:
             temp = 20.0
     if temp <= -5.0 or temp >= 37.0:
         return True
-    if structured:
-        return code in _STRUCTURED_ADVERSE_WEATHER_CODES
-    return any(tok in hay for tok in _ADVERSE_WEATHER_TOKENS)
+    if adv_level is not None and adv_level >= 2:
+        return True
+    if wmo is not None and wmo_adverse_level(wmo) >= 2:
+        return True
+    return code in _STRUCTURED_ADVERSE_WEATHER_CODES
 
 
 def _extract_mood_energy(
@@ -1632,20 +1586,12 @@ def _extract_mood_energy(
     *,
     structured: StructuredLifeSignals | None = None,
 ) -> tuple[str, float]:
+    """Derive energy strictly from numeric ``mood_axes`` / ``energy`` and canonical English mood enum."""
     if structured is not None:
         return "", structured.resolved_energy()
     m_map = mood if isinstance(mood, Mapping) else {}
     s_map = snapshot if isinstance(snapshot, Mapping) else {}
-    mood_txt = " ".join(
-        str(x or "").strip()
-        for x in (
-            m_map.get("mood"),
-            m_map.get("mood_label"),
-            m_map.get("mood_summary"),
-            s_map.get("mood_label"),
-        )
-        if x
-    ).lower()
+    mood_enum = str(m_map.get("mood") or s_map.get("mood") or "").strip().lower()
     energy = 0.65
     for cand in (
         s_map.get("energy"),
@@ -1659,11 +1605,11 @@ def _extract_mood_energy(
                 break
         except Exception:
             pass
-    if any(tok in mood_txt for tok in _TIRED_MOOD_TOKENS):
+    if mood_enum in _TIRED_MOOD_ENUMS:
         energy = min(energy, 0.35)
-    elif any(tok in mood_txt for tok in _UPBEAT_MOOD_TOKENS):
+    elif mood_enum in _UPBEAT_MOOD_ENUMS:
         energy = max(energy, 0.80)
-    return mood_txt, max(0.05, min(1.0, energy))
+    return mood_enum, max(0.05, min(1.0, energy))
 
 
 def _place_time_score(place: PlaceNode, hour: int, *, adverse_weather: bool, day_seed: int) -> int:
@@ -1734,7 +1680,8 @@ def _pick_room_for_hour(
     elif 12 <= hour < 14:
         desired_cat = "kitchen"
     elif 14 <= hour < 17:
-        desired_cat = "studio" if any(k in mood_text for k in ("curious", "inspired", "创作", "专注")) else "living"
+        mood_enum = str(mood_text or "").strip().lower()
+        desired_cat = "studio" if mood_enum in _CREATIVE_MOOD_ENUMS else "living"
     elif 17 <= hour < 20:
         desired_cat = "balcony"
     else:

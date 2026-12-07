@@ -48,8 +48,12 @@ import {
 } from "./map-nav-overlay.js";
 import {
   createMcBridgeBatchDispatcher, deduplicateStyleDemSources, fetchNormalizedMapStyle,
-  hasWebGLContext, MAX_BRIDGE_CONCURRENT, probeDirectLoopbackBase,
+  hasWebGLContext, MAX_BRIDGE_CONCURRENT, probeDirectLoopbackBase, resolveTileRequestConcurrency,
 } from "./map-tile-transport.js";
+import {
+  applyTerrainStateForEngine, configureMapLibreWorkerPool, createMapInteractionController,
+  installSpringWheelZoom, runMapSettledTasks, setSourceDataIfChanged,
+} from "./map-engine-perf.js";
 import {
   createWebglRecoveryStateMachine, detectMobileGpuBudget,
   installWindowWebglHooks, isMapStyleAlive, teardownMapLibreInstance,
@@ -138,6 +142,7 @@ export class MapEngineManager {
     this._terrainErrorCount = 0; this._labelErrorCount = 0;
     this._loadedOfflineGeo = false; this._solarTimer = null; this._arcPulseRaf = null;
     this._cachedOfmBuildingSource = null; this._terrainMeshActive = false; this._terrainArcsSynced = false;
+    this._geoMemo = new Map(); this._terrainMemo = {}; this._interaction = null; this._springWheel = null;
     this._tilePrefetcher = createTilePrefetcher({
       apiClient,
       getProvider: () => mapLayerModeToPrefetchProvider(this.currentLayerMode),
@@ -166,11 +171,10 @@ export class MapEngineManager {
     this.routeLineMode = normalizeRouteLineMode(state?.ui_prefs?.route_line_mode || state?.config?.route_line_mode);
     const savedLayer = safeStorageGet(PREF_KEYS.layerMode);
     const cfgDefault = state?.config?.default_map_style;
-    if (cfgDefault) this.currentLayerMode = MapEngineManager.mapStyleConfigToLayerMode(cfgDefault);
-    else if (!savedLayer) {
-      const cfgLayer = state?.config?.map_layer_mode;
-      this.currentLayerMode = ["vector3d", "satellite", "night", "classic", "sentinel2"].includes(cfgLayer) ? cfgLayer : "vector3d";
-    }
+    const validLayers = ["vector3d", "satellite", "night", "classic", "sentinel2"];
+    if (savedLayer && validLayers.includes(savedLayer)) this.currentLayerMode = savedLayer;
+    else if (cfgDefault) this.currentLayerMode = MapEngineManager.mapStyleConfigToLayerMode(cfgDefault);
+    else this.currentLayerMode = validLayers.includes(state?.config?.map_layer_mode) ? state.config.map_layer_mode : "vector3d";
     this.tier0?.setState(state);
     if (!this._loadedOfflineGeo) {
       this._loadedOfflineGeo = true;
@@ -192,14 +196,17 @@ export class MapEngineManager {
       this._syncMapLibreOverlays();
     } else if (this.renderTier === "full") {
       this._gpuBudget = detectMobileGpuBudget({ isFlat: false, isLite: Boolean(this.state?.config?.lite_performance_mode) });
-      try { this.mlMap.setProjection?.({ type: "globe" }); this.mlMap.setMaxPitch?.(80); this.mlMap.setPixelRatio?.(this._gpuBudget.pixelRatio); } catch (_) {}
+      try { this.mlMap.setProjection?.({ type: "globe" }); this.mlMap.setMaxPitch?.(80); this._setBasePixelRatio(this._gpuBudget.pixelRatio); } catch (_) {}
       this._ensureMapLibreVectorLayers(); this._applyTerrainState(); this._applySolarLighting(); this._syncMapLibreOverlays();
     }
   }
-  _handleWebglContextLost() { this._webglRecovery?.onContextLost?.(); }
+  _handleWebglContextLost() { this._interaction?.reset?.(); this._webglRecovery?.onContextLost?.(); }
   _handleWebglContextRestored() { this._webglRecovery?.onContextRestored?.(); }
   _rebuildMapLibreInstance(opts = {}) { return this._webglRecovery?.rebuildInstance?.(opts); }
-  _teardownMapLibreForRebuild() { teardownMapLibreInstance(this, detachGraticuleOverlay); }
+  _teardownMapLibreForRebuild() { this._detachEnginePerf(); teardownMapLibreInstance(this, detachGraticuleOverlay); }
+  _detachEnginePerf() { this._interaction?.destroy?.(); this._interaction = null; this._springWheel?.uninstall?.(); this._springWheel = null; }
+  _setBasePixelRatio(r) { if (!this._interaction?.setBasePixelRatio?.(r)) { try { this.mlMap?.setPixelRatio?.(r); } catch (_) {} } }
+  _isMapBusy() { try { return Boolean(this._interaction?.isInteracting?.() && this.mlMap?.isMoving?.()); } catch (_) { return false; } }
   get _hasLiveMlMap() { return Boolean(this.mlMap && !this._webglContextLost && (this.activeTier === "tier1_maplibre" || this._offlineGlobeActive)); }
   async switchTier(requestedTier = "auto", { silent = false } = {}) {
     const tier = requestedTier === "auto" ? this._resolveAutoTier() : requestedTier;
@@ -323,7 +330,9 @@ export class MapEngineManager {
       const isFlat = this.renderTier === "flat";
       const isLite = isFlat || Boolean(this.state?.config?.lite_performance_mode);
       const budget = detectMobileGpuBudget({ isFlat, isLite });
+      budget.maxParallelImageRequests = resolveTileRequestConcurrency(budget, apiClient);
       this._gpuBudget = budget;
+      configureMapLibreWorkerPool(window.maplibregl, { budget });
       const effectiveStyle = isFlat ? sanitizeStyleForFlatTier(styleObj) : styleObj;
       try { window.maplibregl?.setMaxParallelImageRequests?.(budget.maxParallelImageRequests); } catch (_) {}
       const mapOpts = {
@@ -331,13 +340,14 @@ export class MapEngineManager {
         zoom: startZoom, minZoom: 1.3, maxZoom: targetMaxZoom,
         localIdeographFontFamily: "'Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif",
         pitch: startPitch, bearing: startBearing, maxPitch: 80,
-        pixelRatio: budget.pixelRatio, maxTileCacheSize: budget.maxTileCacheSize, refreshExpiredTiles: false,
+        pixelRatio: budget.pixelRatio, maxTileCacheSize: budget.maxTileCacheSize, maxTileCacheZoomLevels: budget.isMobile ? 5 : 7, refreshExpiredTiles: false,
         cancelPendingTileRequestsWhileZooming: true, collectResourceTiming: false, preserveDrawingBuffer: false,
         canvasContextAttributes: { antialias: budget.antialias, alpha: true, powerPreference: budget.powerPreference },
         dragPan: MAPLIBRE_DRAG_PAN_TUNING, dragRotate: true, pitchWithRotate: true, boxZoom: false,
         touchPitch: true, touchZoomRotate: true, doubleClickZoom: true, scrollZoom: true,
         keyboard: true, fadeDuration: 80, renderWorldCopies: false, attributionControl: { compact: true },
       };
+      if (window.__mcWebgl2StarfieldReady === true) mapOpts.canvasContextAttributes.alpha = false;
       if (isFlat) applyFlatTierMapOptions(mapOpts);
       const map = new window.maplibregl.Map(mapOpts);
       this._webglLostCleanup?.();
@@ -347,13 +357,16 @@ export class MapEngineManager {
         onContextRestored: () => this._handleWebglContextRestored(),
       });
       try { map.scrollZoom?.setWheelZoomRate?.(1 / 350); map.setPadding?.(resolveDefaultMapCameraPadding(startZoom)); } catch (_) {}
+      this._detachEnginePerf();
+      this._springWheel = installSpringWheelZoom(map);
       this._touchGesturesCleanup = enhanceMapLibreTouchGestures(map);
-      map.on("movestart", () => {
-        if (typeof document !== "undefined") document.body?.classList?.add("map-interacting");
-      });
-      map.on("moveend", () => {
-        if (typeof document !== "undefined") document.body?.classList?.remove("map-interacting");
-        if (this._deferredOverlaySync) { this._deferredOverlaySync = false; this._syncMapLibreOverlays(); }
+      this._interaction = createMapInteractionController(map, {
+        onSettle: () => this._onMapSettled(map),
+        onViewHashSettle: () => this._writeViewHash(map),
+        isDynamicDprEnabled: () =>
+          this.renderTier !== "flat" &&
+          this.state?.config?.interaction_dynamic_dpr !== false &&
+          this._perfTuningValues?.interaction_dynamic_dpr !== false,
       });
 
       this.mlControls = attachGoogleEarthControls(map, this.dom.slotTier1, {
@@ -366,11 +379,6 @@ export class MapEngineManager {
           if (showLandmarks !== this._lastShowLandmarks || (zoom < 10.5 && zBucket !== this._lastMarkerZoomBucket)) {
             this._lastShowLandmarks = showLandmarks; this._lastMarkerZoomBucket = zBucket;
             applyZoomMarkerVisibility(map, this.mlLandmarkEntries, this.mlCityEntries, { roleMarker: this.mlRoleMarker, userMarker: this.mlUserMarker, selectedPlaceId: this.state?.selectedPlaceId });
-          }
-          const wantTerrainMesh = this.renderTier !== "flat" && zoom >= 5.5;
-          if (wantTerrainMesh !== this._terrainMeshActive) {
-            this._applyTerrainState();
-            this._syncRouteOverlays();
           }
         },
       });
@@ -487,16 +495,6 @@ export class MapEngineManager {
       });
 
       map.on("click", (ev) => { if (this.measureActive && ev?.lngLat) this.addMeasurePoint(ev.lngLat.lat, ev.lngLat.lng); });
-      map.on("moveend", () => {
-        this._applySolarLighting();
-        applyZoomMarkerVisibility(map, this.mlLandmarkEntries, this.mlCityEntries, { roleMarker: this.mlRoleMarker, userMarker: this.mlUserMarker, selectedPlaceId: this.state?.selectedPlaceId });
-        const c = map.getCenter?.();
-        if (c) {
-          const z = map.getZoom();
-          writeEarthViewHash({ lat: c.lat, lng: c.lng, zoom: z, bearing: map.getBearing(), pitch: map.getPitch() });
-          this._tilePrefetcher?.trigger(c.lat, c.lng, z);
-        }
-      });
       map.on("error", (ev) => this._handleMapLibreError(ev));
 
       this.mlMap = map; this.currentTheme = theme; this._appliedStyleKey = `${theme}|${mode}`;
@@ -520,12 +518,17 @@ export class MapEngineManager {
   _basemapCtx() {
     return { activeTier: this.activeTier, offlineGlobeActive: Boolean(this._offlineGlobeActive), resolvedStyleMode: this.resolvedStyleMode, engineTierConfig: this.state?.config?.map_engine_tier || "" };
   }
+  _onMapSettled(map = this.mlMap) { runMapSettledTasks(this, map, { isMapStyleAlive, applyZoomMarkerVisibility }); }
+  _writeViewHash(map = this.mlMap) {
+    const c = map === this.mlMap ? map?.getCenter?.() : null;
+    if (c) writeEarthViewHash({ lat: c.lat, lng: c.lng, zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch() });
+  }
 
   _safeSetStyle(styleObj) {
     if (!this.mlMap || !styleObj || this._webglContextLost) return;
     deduplicateStyleDemSources(styleObj);
     try { this.mlMap.setTerrain?.(null); } catch (_) {}
-    this.mlReady = false; this._streamTotal = 0; this._streamLoaded = 0;
+    this._terrainMemo = { key: "off" }; this.mlReady = false; this._streamTotal = 0; this._streamLoaded = 0;
     this.geHud?.updateStreamProgress?.(100, { overseas: isOverseasBasemapActive(this._basemapCtx()) });
     this.mlMap.setStyle(this.renderTier === "flat" ? sanitizeStyleForFlatTier(styleObj) : styleObj, { diff: false });
   }
@@ -701,10 +704,10 @@ export class MapEngineManager {
     });
   }
 
-  _syncRouteOverlays(map = this.mlMap) {
+  _syncRouteOverlays(map = this.mlMap, { skipElevate = false } = {}) {
     if (!map || !this.mlReady || this._webglContextLost || !isMapStyleAlive(map) || !this.state) return;
     syncRouteLineModeAnd3dArcs(map, this.arcs3dLayer, this.state, {
-      routeLineMode: this.routeLineMode, hoveredRouteKey: this.hoveredRouteKey,
+      routeLineMode: this.routeLineMode, hoveredRouteKey: this.hoveredRouteKey, skipElevate, geoMemo: this._geoMemo,
       currentLayerMode: this.currentLayerMode, liteMode: Boolean(this.state?.config?.lite_performance_mode),
       isFlatTier: this.renderTier === "flat", webglContextLost: this._webglContextLost,
       onFlyTo: (la, ln, zm) => this.flyTo(la, ln, zm),
@@ -725,8 +728,8 @@ export class MapEngineManager {
     this.tier0?.setHoveredRouteKey?.(next);
     if (this.mlMap && this.mlReady && this.state) {
       const { edgeFeatures, distFeatures } = buildStateOverlayGeoJson(this.state, greatCircleGeoCoords, { hoveredRouteKey: this.hoveredRouteKey });
-      this.mlMap.getSource("mc-edges")?.setData({ type: "FeatureCollection", features: edgeFeatures });
-      this.mlMap.getSource("mc-distance-arc")?.setData({ type: "FeatureCollection", features: distFeatures });
+      setSourceDataIfChanged(this.mlMap, "mc-edges", { type: "FeatureCollection", features: edgeFeatures }, this._geoMemo);
+      setSourceDataIfChanged(this.mlMap, "mc-distance-arc", { type: "FeatureCollection", features: distFeatures }, this._geoMemo);
       this._syncRouteOverlays();
     }
   }
@@ -794,25 +797,13 @@ export class MapEngineManager {
     const demUrl = rewriteSingleUrl("/api/tiles/aws_terrarium/{z}/{x}/{y}", apiClient.isDashboardHost, apiClient.directLoopbackBase);
     // Single shared raster-dem source for both 3D terrain mesh & hillshade (eliminates duplicate DEM fetches/VRAM)
     if (!map.getSource("world-terrain-dem")) {
-      try { map.addSource("world-terrain-dem", { type: "raster-dem", tiles: [demUrl], tileSize: 256, encoding: "terrarium", minzoom: 0, maxzoom: 12 }); }
+      try { map.addSource("world-terrain-dem", { type: "raster-dem", tiles: [demUrl], tileSize: 256, encoding: "terrarium", minzoom: 5, maxzoom: 12 }); }
       catch (_) { this.terrainDegraded = true; }
     }
     this._applyTerrainState();
   }
 
-  _applyTerrainState() {
-    const map = this.mlMap;
-    if (!map || !this.mlReady || this._webglContextLost || !isMapStyleAlive(map)) return;
-    const z = map.getZoom?.() ?? 2;
-    const terrainAllowed = Boolean(this.terrainEnabled && !this.terrainDegraded && map.getSource("world-terrain-dem"));
-    const meshActive = terrainAllowed && z >= 5.5;
-    this._terrainMeshActive = meshActive;
-    try { map.setTerrain?.(meshActive ? { source: "world-terrain-dem", exaggeration: 1.35 } : null); }
-    catch (_) { this.terrainDegraded = true; this._terrainMeshActive = false; try { map.setTerrain?.(null); } catch (_) {} }
-    if (map.getLayer("world-terrain-hillshade")) {
-      try { map.setLayoutProperty("world-terrain-hillshade", "visibility", terrainAllowed && !this.terrainDegraded ? "visible" : "none"); } catch (_) {}
-    }
-  }
+  _applyTerrainState() { applyTerrainStateForEngine(this, this.mlMap, { isMapStyleAlive }); }
 
   toggleTerrain(forceValue = null) {
     this.terrainEnabled = forceValue === null ? !this.terrainEnabled : Boolean(forceValue);
@@ -1029,7 +1020,7 @@ export class MapEngineManager {
 
   _ensureMapLibreVectorLayers() {
     if (!this.mlMap || !this.mlReady) return;
-    this._lastSolarSig = "";
+    this._lastSolarSig = ""; this._lastTerminatorSig = ""; this._lastHillshadeSig = ""; this._geoMemo?.clear?.();
     const flatMode = this.renderTier === "flat";
     ensureBaseVectorOverlayLayers(this.mlMap, { currentLayerMode: this.currentLayerMode, satBuildingsEnabled: this.satBuildingsEnabled, flatMode });
     if (!flatMode) mountGlobeCustomGlLayers(this.mlMap, this);
@@ -1052,15 +1043,16 @@ export class MapEngineManager {
     if (!map || !this.mlReady || this._webglContextLost || !isMapStyleAlive(map) || !this.state) return;
     const snap = this.state.scene_snapshot;
     const { placeMap, edgeFeatures, distFeatures, fogFeatures, bldgFeatures } = buildStateOverlayGeoJson(this.state, greatCircleGeoCoords, { hoveredRouteKey: this.hoveredRouteKey });
-    map.getSource("mc-edges")?.setData({ type: "FeatureCollection", features: edgeFeatures });
-    map.getSource("mc-distance-arc")?.setData({ type: "FeatureCollection", features: distFeatures });
+    const fc = (features) => ({ type: "FeatureCollection", features });
+    setSourceDataIfChanged(map, "mc-edges", fc(edgeFeatures), this._geoMemo);
+    setSourceDataIfChanged(map, "mc-distance-arc", fc(distFeatures), this._geoMemo);
     this._startArcPulseLoop(distFeatures.length > 0);
-    map.getSource("mc-fog-zones")?.setData({ type: "FeatureCollection", features: fogFeatures });
-    map.getSource("mc-buildings-3d")?.setData({ type: "FeatureCollection", features: bldgFeatures });
+    setSourceDataIfChanged(map, "mc-fog-zones", fc(fogFeatures), this._geoMemo);
+    setSourceDataIfChanged(map, "mc-buildings-3d", fc(bldgFeatures), this._geoMemo);
     syncFogOfWarOverlay(map, this.state, {
       fogGlLayer: this.fogGlLayer, currentLayerMode: this.currentLayerMode, liteMode: Boolean(this.state?.config?.lite_performance_mode),
     });
-    this._syncRouteOverlays(map);
+    this._syncRouteOverlays(map, { skipElevate: true });
     elevateCompanionOverlayLayers(map, { routeLineMode: this.routeLineMode });
 
     const reconciled = reconcilePlaceCityAndPhotoMarkers(
@@ -1133,7 +1125,7 @@ export class MapEngineManager {
     if (nextRouteMode !== this.routeLineMode) this.routeLineMode = nextRouteMode;
     if (reason === "user_avatar") { this.syncUserAvatarPin(); return; }
     if (reason === "presence_tick" && this.mlReady && isMapStyleAlive(this.mlMap) && (this.activeTier === "tier1_maplibre" || this._offlineGlobeActive)) {
-      if (typeof document !== "undefined" && document.body?.classList?.contains("map-interacting")) { this._deferredOverlaySync = true; return; }
+      if (this._isMapBusy()) { this._deferredOverlaySync = true; return; }
       const snap = state?.scene_snapshot, rolePos = resolveCompanionCoords(snap);
       if (snap && rolePos) {
         this._syncRouteOverlays(this.mlMap);
@@ -1155,7 +1147,7 @@ export class MapEngineManager {
     }
     if (this.activeTier === "tier1_maplibre" || this._offlineGlobeActive) {
       if (this.mlReady && isMapStyleAlive(this.mlMap)) {
-        if (typeof document !== "undefined" && document.body?.classList?.contains("map-interacting")) this._deferredOverlaySync = true;
+        if (this._isMapBusy()) this._deferredOverlaySync = true;
         else this._syncMapLibreOverlays();
       }
       this._syncHud();
@@ -1191,7 +1183,7 @@ export class MapEngineManager {
     this._webglRecovery?.destroy?.(); this._webglHooksCleanup?.();
     this.tier0?.stop(); this.cinematicCam.destroy(); this._stopArcPulseLoop(); removeNavEtaPillDom();
     try { this._activeWikiPhotoRevoke(); } catch (_) {}
-    this.closePhotorealistic3dGuide(); this._destroyCesiumViewer();
+    this.closePhotorealistic3dGuide(); this._destroyCesiumViewer(); this._detachEnginePerf();
     teardownMapLibreInstance(this, detachGraticuleOverlay);
   }
 }

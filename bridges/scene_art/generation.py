@@ -34,18 +34,13 @@ from .common import (
     World,
     _ASCII_LETTER_RE,
     _CJK_RE,
-    _FRAMING_OVERRIDE_RE,
     _FURNITURE_EN,
     _IMAGE_EXTS,
-    _LIGHTING_OVERRIDE_RE,
-    _LLM_PREFIX_RE,
-    _LLM_REFUSAL_RE,
     _MARKER_NAME_RE,
     _NSFW_TAG_RE,
     _SAFE_KEY_RE,
     _TERRAIN_PROMPT_HINTS,
     _UNSAFE_MARKUP_RE,
-    _WEATHER_OVERRIDE_RE,
     _derive_transit_phase,
     _extract_concise_en_appearance,
     _extract_scene_signature_parts,
@@ -300,6 +295,9 @@ class SceneArtGenerationMixin:
             )
             if refine_prompt_with_llm is False:
                 refine_status = "skipped"
+            override_weather = False
+            override_lighting = False
+            override_framing = False
             if should_refine:
                 rinfo = await self._refine_custom_note_detailed(
                     snap,
@@ -313,6 +311,9 @@ class SceneArtGenerationMixin:
                 refine_status = str(rinfo.get("status") or "failed")
                 refine_warning = str(rinfo.get("warning") or "")
                 used_provider_id = str(rinfo.get("provider_id") or "")
+                override_weather = bool(rinfo.get("overrides_weather"))
+                override_lighting = bool(rinfo.get("overrides_lighting"))
+                override_framing = bool(rinfo.get("overrides_framing"))
 
                 # NEVER silently send raw CJK or silently reuse cached art when LLM refuses or fails!
                 if _CJK_RE.search(clean_custom_note) and refine_status in ("refused", "failed", "unavailable"):
@@ -339,6 +340,9 @@ class SceneArtGenerationMixin:
                 refined_note=refined_note,
                 mode=eff_mode,
                 prompt_mode=eff_prompt_mode,
+                override_weather=override_weather,
+                override_lighting=override_lighting,
+                override_framing=override_framing,
             )
 
         is_raw_nai = eff_prompt_mode == "raw_nai_tags"

@@ -152,7 +152,7 @@
   flex-direction: column;
   gap: 2px;
   padding: 6px 11px;
-  border-radius: var(--mc-r-lg);
+  border-radius: var(--mc-r-subcard);
   background: color-mix(in srgb, var(--mc-surface-raised) 86%, transparent);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
@@ -209,8 +209,8 @@
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
-  padding: 2px;
-  border-radius: var(--mc-r-md);
+  padding: 3px;
+  border-radius: var(--mc-r-track);
   background: rgba(20, 25, 34, 0.62);
   backdrop-filter: blur(12px);
   border: 1px solid rgba(255, 255, 255, 0.18);
@@ -219,7 +219,7 @@
 
 .mc-scene-fit-btn {
   padding: 4px 8px;
-  border-radius: var(--mc-r-sm);
+  border-radius: var(--mc-r-control);
   border: none;
   background: transparent;
   color: rgba(247, 244, 236, 0.86);
@@ -389,7 +389,7 @@
   max-height: calc(100% - 76px);
   display: flex;
   flex-direction: column;
-  border-radius: var(--mc-r-lg, 18px);
+  border-radius: var(--mc-r-panel);
   background: var(--mc-veil-strong, rgba(255, 253, 248, 0.95));
   backdrop-filter: blur(22px) saturate(1.12);
   -webkit-backdrop-filter: blur(22px) saturate(1.12);
@@ -515,7 +515,7 @@
   width: 100%;
   box-sizing: border-box;
   padding: 9px 11px;
-  border-radius: var(--mc-r-sm, 10px);
+  border-radius: var(--mc-r-sm);
   border: 1px solid var(--mc-line-firm);
   background: var(--mc-surface-raised);
   color: var(--mc-text-strong);
@@ -558,7 +558,7 @@
 
 .mc-custom-chip {
   padding: 4px 10px;
-  border-radius: var(--mc-r-pill, 999px);
+  border-radius: var(--mc-r-control);
   border: 1px solid var(--mc-line-firm);
   background: var(--mc-surface-soft);
   color: var(--mc-text);
@@ -585,7 +585,7 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px;
   padding: 3px;
-  border-radius: var(--mc-r-sm, 10px);
+  border-radius: var(--mc-r-sm);
   background: var(--mc-surface-sunken);
   border: 1px solid var(--mc-line);
 }
@@ -666,7 +666,7 @@
   flex-direction: column;
   gap: 8px;
   padding: 10px 11px;
-  border-radius: var(--mc-r-sm, 10px);
+  border-radius: var(--mc-r-sm);
   background: var(--mc-surface-soft);
   border: 1px solid var(--mc-line);
 }
@@ -708,7 +708,7 @@
 }
 
 .mc-custom-art-advanced {
-  border-radius: var(--mc-r-sm, 10px);
+  border-radius: var(--mc-r-sm);
   border: 1px solid var(--mc-line);
   background: var(--mc-surface-soft);
   overflow: hidden;
@@ -825,7 +825,7 @@
 
 .mc-custom-art-submit {
   padding: 8px 16px;
-  border-radius: var(--mc-r-sm, 10px);
+  border-radius: var(--mc-r-sm);
   font-weight: 600;
   white-space: nowrap;
 }
@@ -872,7 +872,7 @@
   width: 122px;
   height: 150px;
   flex-shrink: 0;
-  border-radius: var(--mc-r-md);
+  border-radius: var(--mc-r-subcard);
   background: var(--mc-surface-raised);
   padding: 6px 6px 14px;
   border: 1px solid var(--mc-line-firm);
@@ -888,7 +888,7 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
-  border-radius: calc(var(--mc-r-xs) + 1px);
+  border-radius: var(--mc-r-micro);
   display: block;
 }
 
@@ -1094,7 +1094,7 @@
 .mc-scene-lightbox {
   position: fixed;
   inset: 0;
-  z-index: 120;
+  z-index: var(--mc-z-lightbox);
   background: rgba(10, 14, 22, 0.92);
   display: flex;
   flex-direction: column;
@@ -1157,11 +1157,11 @@
   user-select: none;
 }
 
-/* 实时陪伴心情交互胶囊与详情浮窗（与角色名牌、私聊绑定统一为 --mc-r-pill 与一致垂直节奏） */
+/* 实时陪伴心情交互按钮（与 VN 叙事条内角色名牌、私聊绑定统一为 8px 同心 --mc-r-control） */
 .mc-mood-pill-btn {
   cursor: pointer;
   border: 1px solid color-mix(in srgb, var(--mc-accent) 26%, transparent);
-  border-radius: var(--mc-r-pill);
+  border-radius: var(--mc-r-control);
   min-height: 24px;
   padding: 3px 10px;
   line-height: 1;
@@ -1187,7 +1187,7 @@
 
 .mc-mood-popover {
   position: fixed;
-  z-index: 115;
+  z-index: var(--mc-z-lightbox);
   width: 324px;
   max-width: calc(100vw - 20px);
   max-height: calc(100dvh - 24px);
@@ -1373,7 +1373,7 @@
 
 #sidebar-mood-badge {
   cursor: pointer;
-  border-radius: var(--mc-r-pill);
+  border-radius: var(--mc-r-control);
 }
 
 .mc-mood-pop-head {
@@ -1460,7 +1460,7 @@
 .mc-vn-speaker-group .mc-vn-name-pill,
 .mc-vn-speaker-group .mc-mood-pill-btn,
 .mc-vn-speaker-group .mc-chat-bind-badge {
-  border-radius: var(--mc-r-pill);
+  border-radius: var(--mc-r-control);
   min-height: 24px;
   line-height: 1;
   display: inline-flex;
@@ -1486,7 +1486,7 @@
 
 .mc-vn-name-pill {
   padding: 3px 11px;
-  border-radius: var(--mc-r-pill);
+  border-radius: var(--mc-r-control);
   background: var(--mc-accent-solid);
   color: var(--mc-on-solid);
   font-family: var(--mc-font-serif);
@@ -1736,7 +1736,7 @@
     width: 100%;
     max-width: 100%;
     max-height: min(86dvh, 720px);
-    border-radius: var(--mc-r-xl) var(--mc-r-xl) 0 0;
+    border-radius: var(--mc-r-stage) var(--mc-r-stage) 0 0;
     border-left: none;
     border-right: none;
     border-bottom: none;
@@ -1778,7 +1778,7 @@
 
 .mc-custom-art-warning {
   padding: 10px 12px;
-  border-radius: var(--mc-r-sm, 10px);
+  border-radius: var(--mc-r-sm);
   border: 1px solid color-mix(in srgb, var(--mc-warn) 55%, var(--mc-line-firm));
   background: color-mix(in srgb, var(--mc-warn) 12%, var(--mc-surface-raised));
   display: flex;
@@ -1886,7 +1886,7 @@
 
 .mc-custom-nai-extras {
   padding: 9px 10px;
-  border-radius: var(--mc-r-sm, 10px);
+  border-radius: var(--mc-r-sm);
   background: var(--mc-surface-soft);
   border: 1px dashed var(--mc-line-firm);
 }

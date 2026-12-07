@@ -286,6 +286,10 @@ class RouterContext:
         return self._pick("scene_art_bridge")
 
     @property
+    def memory_bridge(self) -> Any:
+        return self._pick("memory_bridge")
+
+    @property
     def avatar_bridge(self) -> Any:
         return self._pick("avatar_bridge")
 

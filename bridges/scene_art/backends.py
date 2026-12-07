@@ -34,18 +34,13 @@ from .common import (
     World,
     _ASCII_LETTER_RE,
     _CJK_RE,
-    _FRAMING_OVERRIDE_RE,
     _FURNITURE_EN,
     _IMAGE_EXTS,
-    _LIGHTING_OVERRIDE_RE,
-    _LLM_PREFIX_RE,
-    _LLM_REFUSAL_RE,
     _MARKER_NAME_RE,
     _NSFW_TAG_RE,
     _SAFE_KEY_RE,
     _TERRAIN_PROMPT_HINTS,
     _UNSAFE_MARKUP_RE,
-    _WEATHER_OVERRIDE_RE,
     _derive_transit_phase,
     _extract_concise_en_appearance,
     _extract_scene_signature_parts,
@@ -258,6 +253,9 @@ class SceneArtBackendsMixin:
         refined_note: str = "",
         mode: str = "generate",
         prompt_mode: str = "blend_scene",
+        override_weather: bool = False,
+        override_lighting: bool = False,
+        override_framing: bool = False,
     ) -> str:
         eff_prompt_mode = _normalize_prompt_mode(prompt_mode)
         clean_note = _normalize_custom_note(
@@ -306,10 +304,9 @@ class SceneArtBackendsMixin:
         env = "cozy atmospheric interior" if snap.indoor_or_outdoor == "indoor" else "scenic outdoor architectural view"
         room_part = f", inside {snap.room_name}" if snap.room_name else ""
 
-        intent_probe = f"{clean_note} {clean_refined}".strip()
-        override_weather = bool(intent_probe and _WEATHER_OVERRIDE_RE.search(intent_probe))
-        override_lighting = bool(intent_probe and _LIGHTING_OVERRIDE_RE.search(intent_probe))
-        override_framing = bool(intent_probe and _FRAMING_OVERRIDE_RE.search(intent_probe))
+        override_weather = bool(override_weather)
+        override_lighting = bool(override_lighting)
+        override_framing = bool(override_framing)
 
         # Sync live companion mood organically into character expression unless manually overridden
         live_mood = snap.live_mood if isinstance(snap.live_mood, Mapping) else None
@@ -1474,6 +1471,9 @@ class SceneArtBackendsMixin:
         else:
             refine_status = "skipped"
 
+        override_weather = False
+        override_lighting = False
+        override_framing = False
         if should_refine:
             rinfo = await self._refine_custom_note_detailed(
                 snap,
@@ -1487,6 +1487,9 @@ class SceneArtBackendsMixin:
             refine_status = str(rinfo.get("status") or "failed")
             refine_warning = str(rinfo.get("warning") or "")
             used_provider_id = str(rinfo.get("provider_id") or "")
+            override_weather = bool(rinfo.get("overrides_weather"))
+            override_lighting = bool(rinfo.get("overrides_lighting"))
+            override_framing = bool(rinfo.get("overrides_framing"))
 
         prompt = self._compose_scene_prompt(
             snap,
@@ -1497,6 +1500,9 @@ class SceneArtBackendsMixin:
             refined_note=refined_note,
             mode=eff_mode,
             prompt_mode=eff_prompt_mode,
+            override_weather=override_weather,
+            override_lighting=override_lighting,
+            override_framing=override_framing,
         )
         caps = self.get_scene_art_capabilities(snap)
         art_info = self.get_scene_art_info(snap, include_data_url=False)

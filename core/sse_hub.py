@@ -47,6 +47,11 @@ CANONICAL_SSE_EVENTS: frozenset[str] = frozenset({
     "memory_deleted",
     "itinerary_updated",
     "user_device_update",
+    "cocreate_proposal_created",
+    "cocreate_proposal_decided",
+    "cocreate_scene_delta",
+    "cocreate_session_changed",
+    "cocreate_rule_fired",
 })
 
 
@@ -239,6 +244,39 @@ class SSEEventHub:
             "events": events,
             "count": len(events),
         }
+
+    def replay_frames_since(
+        self,
+        since_seq: int = 0,
+        *,
+        scope_kind: str = "private",
+        sanitizer: Callable[[str, Mapping[str, Any], str], dict[str, Any] | None] | None = None,
+    ) -> tuple[list[bytes], bool]:
+        """Return buffered SSE frames with ``seq > since_seq`` and ``needs_sync`` flag.
+
+        If ``since_seq > 0`` and the client fell behind the oldest buffered event in the
+        64-event ring buffer, ``needs_sync`` is ``True`` so the caller can emit a
+        ``sync_required`` frame prompting a single lightweight state refresh.
+        """
+        cursor = max(0, int(since_seq or 0))
+        if cursor <= 0 or not self._history:
+            return [], False
+        eff_scope = "group" if str(scope_kind or "").strip().lower() == "group" else "private"
+        snapshot = list(self._history)
+        oldest_seq = snapshot[0][0]
+        needs_sync = cursor < (oldest_seq - 1) or cursor > self._seq
+        frames: list[bytes] = []
+        for seq, ev_type, payload, _ts in snapshot:
+            if seq <= cursor:
+                continue
+            if eff_scope == "group" and sanitizer is not None:
+                sanitized = sanitizer(ev_type, payload, "group")
+                if sanitized is None:
+                    continue
+                frames.append(format_sse_frame(ev_type, sanitized, event_id=seq))
+            else:
+                frames.append(format_sse_frame(ev_type, payload, event_id=seq))
+        return frames, needs_sync
 
     def close_all(self) -> None:
         """Close all connected SSE streams cleanly during shutdown."""

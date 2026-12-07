@@ -601,18 +601,18 @@ async def test_s1_p1_6_and_p1_7_render_tier_tool_sync_toggle_and_group_mutation_
         sync_calls: dict[str, bool] = {}
         svc.attach_hooks(llm_tool_sync_fn=lambda name, enabled: sync_calls.__setitem__(name, bool(enabled)))
 
-        # Switching to text tier triggers _llm_tool_sync_fn for all 15 tools
+        # Switching to text tier triggers _llm_tool_sync_fn for all 16 tools
         await svc.update_settings({"render_tier": "text"})
-        assert len(sync_calls) == 15
+        assert len(sync_calls) == 16
         assert sync_calls["map_generate_scene_art"] is True  # chat-first tool stays enabled
-        assert sync_calls["map_plan_itinerary"] is False  # non-chat-first tool narrowed off in text tier
+        assert sync_calls["map_cobuild_room"] is False  # non-chat-first core tool narrowed off in text tier
 
         # Toggling another tool while in text tier MUST NOT persist text-tier disabled tools!
         await svc.toggle_skill_tools({"tool_name": "map_look_around", "enabled": False})
         await svc.update_settings({"render_tier": "full"})
         disabled_after_full = set(svc.get_disabled_llm_tools())
         assert "map_look_around" in disabled_after_full
-        assert "map_plan_itinerary" not in disabled_after_full
+        assert "map_cobuild_room" not in disabled_after_full
 
         # Group mutation gate default False blocks 5 mutation/paid tools; True unlocks them
         import main as map_main
@@ -646,7 +646,8 @@ async def test_s1_p1_6_and_p1_7_render_tier_tool_sync_toggle_and_group_mutation_
         assert "map_generate_scene_art" not in kept
         assert "map_look_around" not in kept  # disabled tool also filtered!
 
-        # Enabling allow_group_world_mutations unlocks mutation tools in group
+        # Enabling allow_group_world_mutations unlocks enabled mutation tools in group
+        await svc.toggle_skill_tools({"tool_name": "map_add_landmark", "enabled": True})
         await svc.update_settings({"allow_group_world_mutations": True})
         fake_req2 = SimpleNamespace(
             func_tool=SimpleNamespace(

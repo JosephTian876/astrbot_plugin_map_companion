@@ -2,14 +2,14 @@
    陪伴地图 v2.4 · 统一圆角和谐、6 层 Ctrl+K 全局搜索、活态室内光影、旅途手账与 390px 移动适配
    ============================================================================ */
 
-/* ---------- 1. 顶部搜索触发器 & 全站圆角几何和谐（外轨 12px / 控件 10px） ---------- */
+/* ---------- 1. 顶部搜索触发器 & 全站圆角几何和谐（生态 5 阶偶网格：轨 12px / 控件 8px） ---------- */
 .mc-search-trigger {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   padding: 5px 10px;
   height: 34px;
-  border-radius: var(--radius-control, 10px);
+  border-radius: var(--mc-r-control);
   border: 1px solid var(--mc-line-firm);
   background: var(--mc-surface-soft);
   color: var(--mc-text);
@@ -37,19 +37,6 @@
   font-family: var(--mc-font-mono);
   font-size: 10px;
   line-height: 1.3;
-}
-
-.mc-ge-search-bar {
-  border-radius: var(--radius-track, 12px) !important;
-}
-
-.mc-backdrop-seg {
-  border-radius: var(--radius-track, 12px) !important;
-}
-
-.mc-backdrop-seg-btn,
-.mc-floor-pill {
-  border-radius: var(--radius-control, 10px) !important;
 }
 
 .mc-badge {
@@ -83,7 +70,7 @@
   background: var(--mc-surface);
   color: var(--mc-text);
   border: 1px solid var(--mc-line-firm);
-  border-radius: var(--radius-card, 14px);
+  border-radius: var(--radius-card);
   box-shadow: var(--mc-shadow-lift);
   overflow: hidden;
   animation: mcGsPopIn 150ms var(--mc-ease);
@@ -144,7 +131,7 @@
   align-items: center;
   gap: 5px;
   padding: 5px 10px;
-  border-radius: var(--radius-control, 10px);
+  border-radius: var(--radius-control);
   border: 1px solid var(--mc-line);
   background: var(--mc-surface);
   color: var(--mc-text-soft);
@@ -189,7 +176,7 @@
   align-items: center;
   gap: 10px;
   padding: 9px 11px;
-  border-radius: var(--radius-control, 10px);
+  border-radius: var(--radius-control);
   border: 1px solid transparent;
   background: transparent;
   color: var(--mc-text);
@@ -273,16 +260,33 @@
   gap: 8px;
 }
 
-/* 设置项搜索定位暖金脉冲高亮 */
+/* 设置项搜索定位暖金脉冲高亮（纯 GPU opacity/transform 合成，0 box-shadow 重绘） */
 .mc-setting-pulse {
-  border-radius: var(--radius-control, 10px);
+  position: relative;
+  border-radius: var(--radius-control);
   animation: mcSettingPulse 1.8s var(--mc-ease) 1;
 }
 
+.mc-setting-pulse::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: inherit;
+  border: 2px solid var(--mc-accent);
+  pointer-events: none;
+  animation: mcSettingPulseRing 1.8s var(--mc-ease) 1 forwards;
+  will-change: transform, opacity;
+}
+
 @keyframes mcSettingPulse {
-  0% { box-shadow: 0 0 0 0 rgba(212, 148, 62, 0.72); background: var(--mc-accent-quiet); }
-  45% { box-shadow: 0 0 0 6px rgba(212, 148, 62, 0.28); background: var(--mc-accent-quiet); }
-  100% { box-shadow: 0 0 0 0 rgba(212, 148, 62, 0); }
+  0%, 45% { background: var(--mc-accent-quiet); }
+  100% { background: transparent; }
+}
+
+@keyframes mcSettingPulseRing {
+  0% { transform: scale(0.98); opacity: 0.85; }
+  45% { transform: scale(1.02); opacity: 0.48; }
+  100% { transform: scale(1.04); opacity: 0; }
 }
 
 /* ---------- 3. 活态室内空间：光影、窗缘天气微动效、生活小细节 & 家具交互气泡 ---------- */
@@ -500,13 +504,34 @@
   to { opacity: 1; }
 }
 
+@keyframes mcFurnPopoverReveal {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+
 .mc-living-furn-popover {
   position: absolute;
-  z-index: 22;
-  width: min(268px, calc(100% - 20px));
+  z-index: var(--mc-z-popover);
+  width: min(280px, calc(100% - 20px));
   transform: translate(-50%, calc(-100% - 10px));
+  pointer-events: auto;
+  transition: opacity 110ms var(--mc-ease-soft);
+}
+
+.mc-living-furn-popover.is-pixel-positioned {
+  transform: none;
+  margin: 0;
+}
+
+.mc-living-furn-popover.is-closing {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.mc-lfp-surface {
+  position: relative;
   padding: 11px 12px;
-  border-radius: var(--radius-card, 14px);
+  border-radius: var(--mc-r-panel);
   background: var(--mc-veil-strong);
   border: 1.5px solid var(--mc-accent);
   box-shadow: var(--mc-shadow-lift);
@@ -514,10 +539,175 @@
   display: flex;
   flex-direction: column;
   gap: 7px;
-  animation: mcGsPopIn 140ms var(--mc-ease);
+  transform-origin: var(--mc-lfp-origin-x, 50%) var(--mc-lfp-origin-y, 100%);
 }
 
-.mc-living-furn-popover.is-below {
+.mc-living-furn-popover.is-entering > .mc-lfp-surface {
+  animation: mcFurnPopoverReveal 140ms var(--mc-ease) both;
+}
+
+.mc-lfp-caret {
+  position: absolute;
+  left: var(--mc-lfp-arrow-x, 50%);
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  background: var(--mc-veil-strong);
+  border-right: 1.5px solid var(--mc-accent);
+  border-bottom: 1.5px solid var(--mc-accent);
+  bottom: -6px;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+
+.mc-living-furn-popover.is-below .mc-lfp-caret {
+  bottom: auto;
+  top: -6px;
+  border-right: 0;
+  border-bottom: 0;
+  border-left: 1.5px solid var(--mc-accent);
+  border-top: 1.5px solid var(--mc-accent);
+}
+
+.mc-lfp-notes-slot:empty {
+  display: none;
+}
+
+/* TOP 1: 情景记忆萤火与物件手写便签（纯 GPU 合成 + 100% 语义令牌） */
+@keyframes mcMemoryFireflyGlow {
+  0%, 100% { opacity: 0.48; transform: translateY(0px) scale(0.92); }
+  50% { opacity: 1; transform: translateY(-2.5px) scale(1.12); }
+}
+
+.mc-memory-firefly {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: mcMemoryFireflyGlow 3.1s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.mc-memory-firefly.is-static {
+  animation: none;
+  opacity: 0.85;
+}
+
+.mc-lfp-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: var(--mc-r-control);
+  background: var(--mc-accent-quiet);
+  border: 1px dashed color-mix(in srgb, var(--mc-accent) 44%, transparent);
+}
+
+.mc-lfp-notes-head {
+  font-size: var(--mc-text-2xs);
+  font-weight: 700;
+  color: var(--mc-accent-ink);
+  letter-spacing: 0.02em;
+}
+
+.mc-lfp-note-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--mc-line-soft) 70%, transparent);
+}
+
+.mc-lfp-note-card:first-of-type {
+  padding-top: 0;
+  border-top: none;
+}
+
+.mc-lfp-note-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--mc-text-2xs);
+  color: var(--mc-text-soft);
+}
+
+.mc-lfp-note-body {
+  margin: 0;
+  font-size: var(--mc-text-xs);
+  line-height: 1.42;
+  color: var(--mc-text-strong);
+}
+
+.mc-lfp-note-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.mc-lfp-note-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 48px;
+  font-size: var(--mc-text-xs);
+}
+
+.mc-lfp-note-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* TOP 5: 足迹时光轴明信片快捷行 & 3D 明信片手写共创编辑区 */
+.mc-timeline-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.mc-timeline-row > .mc-timeline-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mc-timeline-postcard-btn {
+  flex-shrink: 0;
+  align-self: center;
+  min-width: 30px;
+  padding: 4px 6px;
+}
+
+.mc-jp-note-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.mc-jp-note-textarea {
+  width: 100%;
+  resize: none;
+  font-size: var(--mc-text-xs);
+  line-height: 1.5;
+}
+
+.mc-jp-note-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-memory-firefly,
+  .mc-elev-scrub-pin,
+  .mc-elev-scrub-pin::after,
+  .mc-sky-ribbon-badge,
+  .mc-sky-ribbon-badge::after,
+  .mc-setting-pulse::after {
+    animation: none !important;
+  }
+}
+
+.mc-living-furn-popover.is-below:not(.is-pixel-positioned) {
   transform: translate(-50%, 18px);
 }
 
@@ -549,7 +739,7 @@
 .mc-lfp-close {
   width: 24px;
   height: 24px;
-  border-radius: var(--mc-r-sm);
+  border-radius: var(--mc-r-control);
   border: 0;
   background: var(--mc-surface-sunken);
   color: var(--mc-text-soft);
@@ -566,7 +756,7 @@
 
 .mc-lfp-memory {
   padding: 5px 8px;
-  border-radius: var(--mc-r-sm);
+  border-radius: var(--mc-r-control);
   background: var(--mc-accent-quiet);
   color: var(--mc-accent-ink);
   font-size: 11px;
@@ -591,7 +781,7 @@
 
 .mc-album-chip {
   padding: 5px 11px;
-  border-radius: var(--radius-control, 10px);
+  border-radius: var(--radius-control);
   border: 1px solid var(--mc-line-firm);
   background: var(--mc-surface-soft);
   color: var(--mc-text-soft);
@@ -639,7 +829,7 @@
 }
 
 .mc-album-card {
-  border-radius: var(--radius-card, 14px);
+  border-radius: var(--radius-card);
   border: 1px solid var(--mc-line-firm);
   background: var(--mc-surface);
   overflow: hidden;
@@ -738,7 +928,7 @@
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  border-radius: var(--radius-card, 14px);
+  border-radius: var(--radius-card);
   border: 1px dashed var(--mc-line-firm);
   background: var(--mc-surface-soft);
 }
@@ -925,6 +1115,7 @@
   .mc-indoor-activity-bubble,
   .mc-gs-modal,
   .mc-living-furn-popover,
+  .mc-living-furn-popover > .mc-lfp-surface,
   .mc-setting-pulse,
   .mc-tour-card,
   .mc-tour-spotlight,
@@ -969,7 +1160,7 @@
   position: fixed;
   max-width: calc(100vw - 20px);
   padding: 16px 16px 14px;
-  border-radius: var(--radius-card, 14px);
+  border-radius: var(--radius-card);
   background: var(--mc-surface-raised);
   color: var(--mc-text);
   border: 1px solid var(--mc-line-firm);
@@ -1036,7 +1227,7 @@
 
 .mc-tour-tip {
   padding: 7px 10px;
-  border-radius: var(--radius-control, 10px);
+  border-radius: var(--radius-control);
   background: var(--mc-surface-soft);
   border: 1px solid var(--mc-line);
   font-size: 11.5px;
@@ -1085,7 +1276,7 @@
 
 .mc-tour-btn {
   padding: 6px 12px;
-  border-radius: var(--radius-control, 10px);
+  border-radius: var(--radius-control);
   border: 1px solid var(--mc-line-firm);
   background: var(--mc-surface);
   color: var(--mc-text-strong);
@@ -1195,7 +1386,7 @@
 .mc-pw-chip {
   flex-shrink: 0;
   padding: 4px 10px;
-  border-radius: var(--radius-control, 10px);
+  border-radius: var(--radius-control);
   border: 1px solid var(--mc-line);
   background: var(--mc-surface);
   color: var(--mc-text-soft);
@@ -1379,7 +1570,20 @@
 }
 
 .mc-memory-card.is-live-memory {
-  border-left: 3px solid var(--mc-ok);
+  position: relative;
+  padding-left: 16px;
+}
+
+.mc-memory-card.is-live-memory::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: var(--mc-r-pill);
+  background: var(--mc-ok);
+  pointer-events: none;
 }
 
 @media (max-width: 768px) {
@@ -1407,7 +1611,7 @@
   z-index: 26;
   width: min(390px, calc(100% - 32px));
   padding: 13px 15px;
-  border-radius: var(--radius-card, 14px);
+  border-radius: var(--radius-card);
   background: color-mix(in srgb, var(--mc-surface-raised) 95%, transparent);
   border: 1px solid var(--mc-line-firm);
   box-shadow: var(--mc-shadow-lift);
@@ -1616,7 +1820,7 @@
   right: 8px;
   bottom: 8px;
   padding: 3px 9px;
-  border-radius: var(--mc-r-pill);
+  border-radius: var(--mc-r-micro);
   background: rgba(16, 20, 28, 0.78);
   color: var(--mc-hud-text-strong);
   font-size: 11px;
@@ -1747,7 +1951,7 @@
   justify-content: space-between;
   gap: 10px;
   padding: 9px 11px;
-  border-radius: var(--mc-r-md);
+  border-radius: var(--mc-r-subcard);
   border: 1px solid var(--mc-line);
   background: var(--mc-surface-soft);
   cursor: pointer;
@@ -2093,7 +2297,7 @@
   transform: rotateX(var(--mc-jp-rx, 0deg)) rotateY(var(--mc-jp-ry, 0deg));
   transition: transform 0.64s cubic-bezier(0.32, 1.18, 0.52, 1);
   cursor: pointer;
-  border-radius: var(--mc-r-panel);
+  border-radius: var(--mc-r-stage);
 }
 
 .mc-jp-card.is-flipped {
@@ -2105,13 +2309,13 @@
   inset: 0;
   backface-visibility: hidden;
   -webkit-backface-visibility: hidden;
-  border-radius: var(--mc-r-panel);
+  border-radius: var(--mc-r-stage);
   background-color: var(--mc-surface);
   background-image: var(--mc-paper-pattern);
   background-size: var(--mc-paper-size);
   border: 1.5px solid var(--mc-line-firm);
   box-shadow: var(--mc-shadow-lift);
-  padding: 14px;
+  padding: 12px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2222,7 +2426,7 @@
   color: var(--mc-accent-ink);
   background: var(--mc-accent-quiet);
   padding: 3px 9px;
-  border-radius: var(--mc-r-pill);
+  border-radius: var(--mc-r-micro);
   border: 1px solid var(--mc-line);
   white-space: nowrap;
 }
@@ -2348,7 +2552,7 @@
 .mc-jp-stamp-avatar {
   width: 34px;
   height: 34px;
-  border-radius: var(--mc-r-pill);
+  border-radius: 50%;
   border: 1.5px solid var(--mc-surface);
   background: var(--mc-accent-solid);
   color: var(--mc-on-solid);
@@ -2413,7 +2617,7 @@
   height: 36px;
   min-width: 36px;
   padding: 0;
-  border-radius: var(--mc-r-pill);
+  border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;

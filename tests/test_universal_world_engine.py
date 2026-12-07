@@ -789,7 +789,12 @@ class TestNaiBridgeAndAstrBotLlmTools(unittest.IsolatedAsyncioTestCase):
         with patch.object(plugin_main.StarTools, "get_data_dir", return_value=self.tmp_path / "plug"):
             plugin = plugin_main.MapCompanionPlugin(
                 context=_FakeCtx(),
-                config={"enabled": True, "enable_standalone_server": False, "enable_companion_bridge": False},
+                config={
+                    "enabled": True,
+                    "enable_standalone_server": False,
+                    "enable_companion_bridge": False,
+                    "disabled_llm_tools": [],
+                },
             )
         try:
             route_paths = {r for r, _ in registered_routes}

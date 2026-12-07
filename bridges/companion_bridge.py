@@ -525,6 +525,7 @@ class CompanionBridge:
         self._mood_cache_ttl_s: float = self.MOOD_CACHE_TTL_S
         self._role_profile_cache_ttl_s: float = self.ROLE_PROFILE_CACHE_TTL_S
         self._snapshot_cache: dict[tuple[int, str, str], tuple[float, dict[str, Any]]] = {}
+        self._snapshot_cache_epoch: int = 0
         self._mood_cache: dict[tuple[int, str, str, bool, int], tuple[float, dict[str, Any] | None]] = {}
         self._mood_cache_epoch: int = 0
         self._role_profile_cache: tuple[int, bool, float, dict[str, Any]] | None = None
@@ -537,7 +538,8 @@ class CompanionBridge:
         user_id: str | None = None,
         role_id: str | None = None,
     ) -> None:
-        """Invalidate cached ``get_companion_snapshot`` entries (all or scoped by user/role)."""
+        """Bump snapshot epoch and invalidate cached ``get_companion_snapshot`` entries."""
+        self._snapshot_cache_epoch += 1
         if user_id is None and role_id is None:
             self._snapshot_cache.clear()
             return
@@ -844,20 +846,30 @@ class CompanionBridge:
                     reg_sc(self._whisper_router)
             registered_any = True
 
-        # Hook 5: UIExtensionCard -> cottage dynamic extension card
+        # Hook 5: UIExtensionCard -> cottage dynamic extension card + Contract B 3D Voxel Globe furniture
         reg_card = caps.get("register_ui_extension_card")
         if reg_card is not None:
             card_spec: dict[str, Any] = {
                 "id": "map_companion",
                 "plugin_id": PLUGIN_ID,
                 "title": "陪伴地图",
-                "subtitle": "3D 地球 · 绘本室内 · 此刻场景",
+                "subtitle": "实时世界地图 · 室内空间 · 此刻场景",
                 "route": f"/#/plugin-page/{PLUGIN_ID}/{quote('陪伴地图', safe='')}",
                 "icon": "globe",
                 "supports_theme_sync": True,
                 "priority": 70,
                 "order": 30,
                 "is_active": is_active,
+                "furniture": {
+                    "kind": "world_globe",
+                    "model": "globe",
+                    "label": "陪伴地图 · 世界地球仪",
+                    "accent": "#4e8da8",
+                    "station_seed": "world_globe",
+                    "action_label": "前往漫游",
+                    "supports_theme_sync": True,
+                },
+                "get_telemetry": self._get_cep_globe_telemetry,
             }
             try:
                 if reg_card.can_call(card_spec):
@@ -955,6 +967,24 @@ class CompanionBridge:
         out["map_pin_id"] = pin_id
         return out
 
+    def _dispatch_cep_result(self, result: Any) -> Any:
+        """Prevent silent coroutine drops when sync CEP ``emit_nowait`` runs off the main event loop."""
+        if not inspect.isawaitable(result):
+            return result
+        try:
+            asyncio.get_running_loop()
+            return result
+        except RuntimeError:
+            pass
+        main_loop = getattr(self.service, "_main_event_loop", None)
+        if main_loop is not None and not main_loop.is_closed() and main_loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(result, main_loop)
+                return {"accepted": True, "dispatched": "main_loop"}
+            except Exception as exc:
+                logger.debug("CEP coroutine dispatch onto main_loop skipped: %s", exc)
+        return result
+
     def _on_cep_role_state_changed(self, payload: Mapping[str, Any] | None = None) -> Any:
         """CEP v1 ``role.state_changed`` subscriber (sleep, room_hint, room_sync, schedule, role_state, mood)."""
         if not self._is_enabled_fn() or not isinstance(payload, Mapping):
@@ -977,7 +1007,7 @@ class CompanionBridge:
         if kind == "sleep" or "asleep" in payload or "is_sleeping" in payload:
             return self.on_sleep_state_changed(payload)
         if kind == "room_sync" or str(payload.get("schema") or "").strip() == ROOM_SYNC_SCHEMA:
-            return self.on_room_sync(payload)
+            return self._dispatch_cep_result(self.on_room_sync(payload))
         if kind == "room_hint" or isinstance(payload.get("room_hint"), Mapping):
             return self.on_room_hint(payload)
         if kind == "schedule" or isinstance(payload.get("schedule"), Mapping):
@@ -1065,7 +1095,7 @@ class CompanionBridge:
         elif str(enriched.get("schema") or "").strip() == CEP_ACTIVITY_SCHEMA:
             enriched.setdefault("extension", "together")
             enriched.setdefault("source", "together")
-        return self.on_presence_interaction(enriched)
+        return self._dispatch_cep_result(self.on_presence_interaction(enriched))
 
     def _on_cep_media_generated(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
         """CEP v1 ``media.generated`` subscriber for generated scene/companion images."""
@@ -1403,7 +1433,7 @@ class CompanionBridge:
                     if not cand.is_file():
                         continue
                     try:
-                        conn = sqlite3.connect(f"file:{cand}?mode=ro", uri=True, timeout=1.5)
+                        conn = sqlite3.connect(f"{cand.resolve().as_uri()}?mode=ro", uri=True, timeout=1.5)
                         conn.row_factory = sqlite3.Row
                         try:
                             conn.execute("PRAGMA busy_timeout=1500")
@@ -2767,58 +2797,440 @@ class CompanionBridge:
             "visual_brief": visual_brief,
         }
 
+    @staticmethod
+    def _quantize_light_bucket(solar_phase: str, local_time_paren: str = "") -> str:
+        """Quantize minute-level time into 6 stable light buckets (prevents per-minute KV-Cache churn)."""
+        sp = str(solar_phase or "").strip().lower()
+        if sp in ("dawn", "sunrise"):
+            return "dawn"
+        if sp in ("dusk", "sunset", "golden_hour", "twilight"):
+            return "dusk"
+        if sp in ("night", "midnight"):
+            return "night"
+        m = re.search(r"(\d{1,2}):\d{2}", str(local_time_paren or ""))
+        if m:
+            try:
+                hr = int(m.group(1))
+                if 5 <= hr < 8:
+                    return "dawn"
+                if 8 <= hr < 11:
+                    return "morning"
+                if 11 <= hr < 14:
+                    return "noon"
+                if 14 <= hr < 17:
+                    return "afternoon"
+                if 17 <= hr < 20:
+                    return "dusk"
+                return "night"
+            except ValueError:
+                pass
+        return "day" if sp else "afternoon"
+
+    def _collect_room_anchor_note(self, world_id: str, place_id: str, room_name: str, role_id: str) -> str:
+        """TOP 1: Return a compact <=12-token passive room-object memory cue (0 LLM calls, private-only)."""
+        if not world_id or not place_id:
+            return ""
+        try:
+            mems = self.service.storage.list_place_memories(
+                world_id,
+                place_id=place_id,
+                include_private=True,
+                limit=8,
+                role_id=role_id or None,
+            )
+        except Exception:
+            return ""
+        rlow = str(room_name or "").strip().lower()
+        for mem in mems or []:
+            md = mem.metadata if isinstance(mem.metadata, dict) else {}
+            anchor = str(md.get("geo_anchor_item") or md.get("anchor_item") or md.get("furniture") or "").strip()
+            if not anchor:
+                continue
+            m_room = str(md.get("geo_room_name") or md.get("room_name") or "").strip().lower()
+            if rlow and m_room and m_room != rlow:
+                continue
+            label = str(mem.title or mem.content or "").strip()
+            label = " ".join(label.split())
+            if label:
+                return _truncate_chars(f"{anchor}:{label}", 20)
+        return ""
+
     def _get_cep_context(
         self,
         request: Any = None,
         *,
         scope: str | None = None,
     ) -> dict[str, Any] | None:
-        """Compact CEP v1 ``ContextProvider`` callback (strictly <= 120 tokens, strict group privacy)."""
+        """TOP 2: Compact CEP v1 Resonance ContextProvider (strictly <= 95 tokens, KV-Cache safe, strict group privacy)."""
         if not self._is_enabled_fn():
             return None
-        state = self._compute_location_state(request, scope=scope, prompt_max_tokens=72)
-        summary = _truncate_chars(state["summary"], 64)
+        state = self._compute_location_state(request, scope=scope, prompt_max_tokens=68)
+        is_group = bool(state.get("is_group", False))
+        snap = state["snap"]
+        world = state["world"]
+        place = state["place"]
+        light_bucket = self._quantize_light_bucket(snap.solar_phase, state.get("local_time_paren", ""))
+
+        # Quantize summary & prompt_ctx to remove minute-level HH:MM jitter while preserving rich spatial cues.
+        raw_summary = str(state["summary"] or "")
+        quantized_summary = re.sub(
+            r"\b\d{1,2}:\d{2}(?:\s*[（(][^）)]{1,16}[）)])?",
+            light_bucket,
+            raw_summary,
+        )
+        quantized_summary = re.sub(
+            r"\s*[（(][^）)]*\d{1,2}:\d{2}[^）)]*[）)]",
+            f"({light_bucket})",
+            quantized_summary,
+        )
+        summary = _truncate_chars(quantized_summary, 54)
         prompt_ctx = dict(state["prompt_ctx"])
+        prompt_ctx.pop("local_time", None)
+        prompt_ctx["light"] = light_bucket
+
+        # Event-driven TTL delta slot (omitted completely when idle -> 0 extra tokens)
+        if not is_group:
+            delta_text = ""
+            recent_rc = str(prompt_ctx.pop("recent_room_change", "") or "").strip()
+            if recent_rc:
+                delta_text = _truncate_chars(recent_rc, 24)
+            else:
+                act_fn = getattr(self.service, "_active_spatial_activity", None)
+                active_act = act_fn(world.role_id) if callable(act_fn) else None
+                if isinstance(active_act, Mapping) and active_act.get("active"):
+                    src_tag = str(active_act.get("source") or "").strip()
+                    act_lbl = str(active_act.get("label") or active_act.get("activity") or src_tag).strip()
+                    if act_lbl:
+                        delta_text = _truncate_chars(act_lbl, 24)
+            if delta_text:
+                prompt_ctx["delta"] = delta_text
+
+            # Dual-city weather contrast cue when |ΔT| >= 8°C (private-only)
+            care_fn = getattr(self.service, "_active_reality_care", None)
+            care = care_fn(world.role_id) if callable(care_fn) else None
+            if isinstance(care, Mapping):
+                t_delta = care.get("temp_delta_c")
+                if isinstance(t_delta, (int, float)) and abs(float(t_delta)) >= 8.0:
+                    u_cond = str(care.get("user_condition") or "").strip()
+                    u_temp = care.get("user_temp_c")
+                    if u_cond and isinstance(u_temp, (int, float)):
+                        prompt_ctx["wx_gap"] = _truncate_chars(f"{u_cond} {int(round(float(u_temp)))}°C", 14)
+
+            # TOP 1 passive furniture-anchored episodic memory hint (private-only, <=12 tok)
+            if state.get("transit_out") is None:
+                anchor_note = self._collect_room_anchor_note(
+                    world.world_id, place.place_id, str(prompt_ctx.get("room") or snap.room_name or ""), world.role_id
+                )
+                if anchor_note:
+                    prompt_ctx["anchor_note"] = anchor_note
+        else:
+            for priv_k in ("delta", "wx_gap", "anchor_note", "recent_room_change", "past_visit"):
+                prompt_ctx.pop(priv_k, None)
+
         out = {"summary": summary, "prompt_context": prompt_ctx}
-        if estimate_compact_tokens(out) > 120:
-            # Drop optional lowest-priority fields deterministically until strictly <= 120 tokens
+        budget = 95
+        if estimate_compact_tokens(out) > budget:
             drop_order = (
                 "nearby",
                 "rooms",
                 "furniture",
-                "recent_room_change",
+                "familiarity",
+                "timezone_mode",
+                "scenery",
+                "room_atmosphere",
                 "recent_slice",
+                "anchor_note",
                 "past_visit",
+                "wx_gap",
                 "user_weather",
                 "user_city",
                 "user_live_context",
                 "user_home",
+                "distance_km",
                 "distance_to_user_km",
                 "timezone_diff_hours",
                 "tz_diff_h",
+                "delta",
                 "co_present",
                 "activity",
+                "status",
                 "weather",
-                "local_time",
+                "light",
                 "room",
             )
             for drop_k in drop_order:
-                if estimate_compact_tokens(out) <= 120:
+                if estimate_compact_tokens(out) <= budget:
                     break
                 if drop_k in prompt_ctx:
                     prompt_ctx.pop(drop_k, None)
-            if estimate_compact_tokens(out) > 120:
-                for lim in (48, 36, 28, 20):
+            if estimate_compact_tokens(out) > budget:
+                for lim in (42, 32, 24, 18):
                     out["summary"] = _truncate_chars(summary, lim)
-                    if estimate_compact_tokens(out) <= 120:
+                    if estimate_compact_tokens(out) <= budget:
                         break
-            if estimate_compact_tokens(out) > 120:
+            if estimate_compact_tokens(out) > budget:
                 for k in list(prompt_ctx.keys()):
                     if k not in ("place", "city"):
                         prompt_ctx.pop(k, None)
-                    if estimate_compact_tokens(out) <= 120:
+                    if estimate_compact_tokens(out) <= budget:
                         break
         return out
+
+    def _get_cep_globe_telemetry(
+        self,
+        request: Any = None,
+        *,
+        scope: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Contract B: Read-only neutral telemetry projection for 3D Voxel Globe furniture (0 LLM / 0 DB writes)."""
+        if not self._is_enabled_fn():
+            return None
+        scope_kind, role_id = self._extract_scope_and_role(request, scope=scope)
+        is_group = scope_kind == "group"
+        rid, world, presence, place = self.service.resolve_active_context(role_id=role_id)
+        snap = self.service._build_snapshot_sync(
+            world=world,
+            presence=presence,
+            place=place,
+            scope_kind=scope_kind,
+        )
+        time_info = get_local_time_info(snap.timezone)
+        w = snap.weather if isinstance(snap.weather, Mapping) else {}
+        w_code = str(w.get("code") or "clear")[:24]
+        w_cond = str(w.get("condition") or "晴朗")[:24]
+        w_temp = w.get("temperature_c")
+        w_label = (
+            f"{w_cond} {int(round(float(w_temp)))}°C"
+            if isinstance(w_temp, (int, float))
+            else w_cond
+        )
+        active_room = None
+        if not is_group and snap.room_id and snap.status not in ("commuting", "in_transit"):
+            try:
+                in_sp = self.service._resolve_indoor_for_place(world.world_id, place)
+                if in_sp is not None:
+                    for rm in getattr(in_sp, "rooms", ()) or ():
+                        if getattr(rm, "room_id", None) == snap.room_id:
+                            active_room = rm
+                            break
+            except Exception:
+                active_room = None
+
+        sub_label = (
+            ""
+            if (is_group or snap.status in ("commuting", "in_transit"))
+            else _truncate_chars(snap.room_name or "", 32)
+        )
+        space_category = "" if is_group else self._resolve_cep_space_category(snap, active_room, place)
+        action_route = (
+            "view=indoor"
+            if (
+                not is_group
+                and snap.status not in ("commuting", "in_transit")
+                and snap.indoor_or_outdoor == "indoor"
+                and snap.has_indoor_floorplan
+            )
+            else "view=map"
+        )
+        primary: dict[str, Any] = {
+            "label": _truncate_chars(snap.place_name or snap.city or world.name, 48),
+            "sub_label": sub_label,
+            "space_category": space_category,
+            "action_route": action_route,
+            "region": _truncate_chars(snap.region or snap.city or world.name, 48),
+            "lat": round(float(place.lat or 0.0), 4),
+            "lon": round(float(place.lng or 0.0), 4),
+            "tz": str(snap.timezone or "UTC")[:48],
+            "weather": w_label,
+            "weather_code": w_code,
+            "weather_label": w_label,
+            "local_time": str(time_info.get("hhmm") or snap.local_time_label or "")[:16],
+            "solar_phase": str(snap.solar_phase or "day")[:16],
+            "status_label": _truncate_chars(snap.activity or snap.status_line or "", 48),
+        }
+
+        companion_peer: dict[str, Any] | None = None
+        arc_doc: dict[str, Any] = {"distance_km": None, "same_city": False, "active": False, "progress": None, "mode_label": ""}
+        if not is_group and isinstance(snap.distance_arc, Mapping):
+            arc = snap.distance_arc
+            dist_km = arc.get("distance_km")
+            tz_diff = arc.get("timezone_diff_hours")
+            u_lat = arc.get("user_lat")
+            u_lng = arc.get("user_lng")
+            u_city = str(arc.get("user_city") or "").strip()
+            u_wx = arc.get("user_weather") if isinstance(arc.get("user_weather"), Mapping) else {}
+            same_city = bool(
+                snap.co_present
+                or (isinstance(dist_km, (int, float)) and float(dist_km) <= 25.0)
+                or (u_city and snap.city and u_city.lower() == snap.city.lower())
+            )
+            if isinstance(u_lat, (int, float)) and isinstance(u_lng, (int, float)):
+                u_tz = str(arc.get("user_timezone") or "")
+                u_time = str(get_local_time_info(u_tz).get("hhmm") or "") if u_tz else ""
+                companion_peer = {
+                    "label": "你",
+                    "region": _truncate_chars(u_city or "你的城市", 48),
+                    "lat": round(float(u_lat), 4),
+                    "lon": round(float(u_lng), 4),
+                    "local_time": u_time[:16],
+                    "weather_code": str(u_wx.get("code") or "")[:24],
+                    "co_present": bool(snap.co_present),
+                    "distance_km": round(float(dist_km), 1) if isinstance(dist_km, (int, float)) else None,
+                    "tz_diff_hours": round(float(tz_diff), 1) if isinstance(tz_diff, (int, float)) else None,
+                }
+            arc_doc = {
+                "distance_km": round(float(dist_km), 1) if isinstance(dist_km, (int, float)) else None,
+                "same_city": same_city,
+                "active": bool(companion_peer is not None or snap.status == "commuting"),
+                "progress": (
+                    round(float(snap.transit.get("progress", 0.0) or 0.0), 3)
+                    if snap.status == "commuting" and isinstance(snap.transit, Mapping)
+                    else None
+                ),
+                "mode_label": (
+                    _truncate_chars(str(snap.transit.get("mode_label") or ""), 24)
+                    if snap.status == "commuting" and isinstance(snap.transit, Mapping)
+                    else ""
+                ),
+            }
+
+        waypoints: list[dict[str, Any]] = []
+        seen_wp: set[tuple[float, float]] = {(primary["lat"], primary["lon"])}
+        try:
+            for p in self.service.storage.list_places(world.world_id):
+                plat = round(float(p.lat or 0.0), 4)
+                plon = round(float(p.lng or 0.0), 4)
+                if (plat == 0.0 and plon == 0.0) or (plat, plon) in seen_wp:
+                    continue
+                seen_wp.add((plat, plon))
+                waypoints.append({"lat": plat, "lon": plon, "label": _truncate_chars(p.name or p.city or "", 48)})
+                if len(waypoints) >= 6:
+                    break
+        except Exception:
+            pass
+
+        return {
+            "provider_id": PLUGIN_ID,
+            "updated_at": utc_now_iso(),
+            "primary": primary,
+            "companion_peer": companion_peer,
+            "arc": arc_doc,
+            "waypoints": waypoints,
+        }
+
+    @staticmethod
+    def _resolve_cep_space_category(snap: Any, active_room: Any, place: Any) -> str:
+        """Map live snapshot/room/place onto the 12-item neutral CEP v1 ``space_category`` enum."""
+        status = str(getattr(snap, "status", "") or "").strip().lower()
+        if status in ("commuting", "in_transit"):
+            return "commute"
+
+        room_kind_map = {
+            "bedroom": "bedroom",
+            "master_bedroom": "bedroom",
+            "guest_bedroom": "bedroom",
+            "sleep": "bedroom",
+            "living": "living_room",
+            "living_room": "living_room",
+            "lounge": "living_room",
+            "tea": "living_room",
+            "hallway": "living_room",
+            "parlor": "living_room",
+            "kitchen": "kitchen",
+            "dining": "kitchen",
+            "dining_room": "kitchen",
+            "pantry": "kitchen",
+            "study": "study",
+            "office": "study",
+            "library": "study",
+            "atelier": "study",
+            "alchemy": "study",
+            "observatory": "study",
+            "studio": "study",
+            "balcony": "balcony",
+            "terrace": "balcony",
+            "veranda": "balcony",
+            "rooftop": "balcony",
+            "bathroom": "bathroom",
+            "bath": "bathroom",
+            "washroom": "bathroom",
+            "music": "music",
+            "piano": "music",
+            "piano_room": "music",
+            "music_room": "music",
+            "rehearsal": "music",
+            "courtyard": "yard",
+            "garden": "yard",
+            "yard": "yard",
+            "patio": "yard",
+            "cafe": "cafe",
+            "teahouse": "cafe",
+            "coffee": "cafe",
+        }
+        if active_room is not None or getattr(snap, "room_id", None):
+            rk = str(getattr(active_room, "kind", "") or "").strip().lower()
+            if rk in room_kind_map:
+                return room_kind_map[rk]
+            rid_tok = str(getattr(snap, "room_id", "") or getattr(active_room, "room_id", "") or "").strip().lower()
+            if rid_tok in room_kind_map:
+                return room_kind_map[rid_tok]
+            for key, cat in (
+                ("piano", "music"),
+                ("music", "music"),
+                ("bed", "bedroom"),
+                ("living", "living_room"),
+                ("kitchen", "kitchen"),
+                ("dining", "kitchen"),
+                ("study", "study"),
+                ("library", "study"),
+                ("office", "study"),
+                ("balcony", "balcony"),
+                ("bath", "bathroom"),
+                ("yard", "yard"),
+                ("garden", "yard"),
+                ("courtyard", "yard"),
+                ("cafe", "cafe"),
+            ):
+                if key in rid_tok:
+                    return cat
+            if getattr(snap, "indoor_or_outdoor", "") == "indoor":
+                return "other"
+
+        place_kind = str(getattr(place, "kind", "") or getattr(snap, "place_kind", "") or "").strip().lower()
+        place_kind_map = {
+            "cafe": "cafe",
+            "coffee": "cafe",
+            "teahouse": "cafe",
+            "bakery": "cafe",
+            "restaurant": "cafe",
+            "bistro": "cafe",
+            "concert": "music",
+            "music": "music",
+            "opera": "music",
+            "theater": "music",
+            "conservatory": "music",
+            "park": "yard",
+            "garden": "yard",
+            "yard": "yard",
+            "courtyard": "yard",
+            "plaza": "yard",
+            "library": "study",
+            "school": "study",
+            "campus": "study",
+            "university": "study",
+            "museum": "study",
+            "bookstore": "study",
+            "office": "study",
+            "studio": "study",
+            "home": "living_room",
+            "apartment": "living_room",
+            "residence": "living_room",
+            "cottage": "living_room",
+            "house": "living_room",
+        }
+        if place_kind in place_kind_map:
+            return place_kind_map[place_kind]
+        return "outing"
 
     def _get_cep_visual_brief(
         self,
@@ -3279,7 +3691,7 @@ class CompanionBridge:
                     continue
                 seen_dbs.add(db_file)
                 try:
-                    conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=1.5)
+                    conn = sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True, timeout=1.5)
                     conn.row_factory = sqlite3.Row
                     try:
                         conn.execute("PRAGMA busy_timeout=1500")
@@ -4236,7 +4648,7 @@ async def invoke_external_album_image_registration(
     raw_bytes: bytes | None = bytes(content) if isinstance(content, (bytes, bytearray, memoryview)) else None
     if raw_bytes is None and path_obj is not None and path_obj.is_file():
         try:
-            raw_bytes = path_obj.read_bytes()
+            raw_bytes = await asyncio.to_thread(path_obj.read_bytes)
         except OSError:
             raw_bytes = None
 
@@ -4244,7 +4656,7 @@ async def invoke_external_album_image_registration(
     clean_cache_key = str(cache_key or "").strip()[:120]
 
     # Deduplicate by SHA-256 and/or cache_key persisted in SQLite runtime_settings
-    stored = service.storage.get_setting(_ALBUM_DEDUP_SETTING_KEY, {})
+    stored = await asyncio.to_thread(service.storage.get_setting, _ALBUM_DEDUP_SETTING_KEY, {})
     dedup_doc = dict(stored) if isinstance(stored, Mapping) else {}
     seen_hashes = [str(h) for h in (dedup_doc.get("hashes") or []) if isinstance(h, str)]
     seen_keys = [str(k) for k in (dedup_doc.get("cache_keys") or []) if isinstance(k, str)]
@@ -4315,7 +4727,8 @@ async def invoke_external_album_image_registration(
             if clean_cache_key in seen_keys:
                 seen_keys.remove(clean_cache_key)
             seen_keys.append(clean_cache_key)
-        service.storage.save_setting(
+        await asyncio.to_thread(
+            service.storage.save_setting,
             _ALBUM_DEDUP_SETTING_KEY,
             {
                 "hashes": seen_hashes[-_ALBUM_DEDUP_MAX_ENTRIES:],

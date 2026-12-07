@@ -345,7 +345,7 @@ test("Plan A CSS Hygiene: 0 hardcoded #hex in all non-token CSS & 0 raw px borde
   assert.match(studioCss, /\.mc-dream-card\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-panel\)/);
   assert.match(studioCss, /\.mc-dream-toggle\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-control\)/);
   assert.match(layoutCss, /\.mc-cottage-return-btn\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-control\)/);
-  assert.match(layoutCss, /\.mc-spatial-activity-pill\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-pill\)/);
+  assert.match(layoutCss, /\.mc-spatial-activity-pill\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-control\)/);
 });
 
 // =====================================================================
@@ -388,7 +388,7 @@ test("Plan A Deep Links: Cottage return, Memory Galaxy outbound & inbound round-
 
   // 3b. Outbound Map -> Memory Galaxy
   const q = buildMemoryGalaxyQuery({ geo_place_id: "pl_cafe", place_name: "角楼咖啡馆", memory_id: "mem_42", world_id: "w_main" });
-  assert.ok(q.startsWith("?view=inspect&geo_place_id=pl_cafe"), `Unexpected query: ${q}`);
+  assert.ok(q.startsWith("?view=atlas&tab=vector&dim=3d&geo_place_id=pl_cafe"), `Unexpected query: ${q}`);
   assert.ok(q.includes("memory_id=mem_42"));
   assert.ok(q.includes("world_id=w_main"));
 

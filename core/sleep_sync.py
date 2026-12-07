@@ -19,9 +19,13 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .routine_constants import (
+    ACTIVITY_KIND_TO_ROUTINE,
+    CANONICAL_INDOOR_CATEGORIES,
+    CANONICAL_OUTDOOR_CATEGORIES,
     OUTING_KIND_TO_PLACE_KINDS,
     infer_indoor_category_from_text,
     infer_outdoor_kind_from_text,
+    normalize_room_category,
     resolve_room_in_space,
 )
 from .weather_service import get_local_time_info, resolve_tzinfo
@@ -528,7 +532,8 @@ def map_schedule_item_to_place(
         return target, resolved_rm
 
     activity_kind = _item_activity_kind(item)
-    room_category = str(item.get("room_category") or "").strip().lower()
+    raw_room_cat = str(item.get("room_category") or "").strip().lower()
+    room_category = normalize_room_category(raw_room_cat)
     outing_kind = str(item.get("outing_kind") or "").strip().lower()
 
     # 2. Structured sleep -> authoritative home_place + bedroom
@@ -537,11 +542,20 @@ def map_schedule_item_to_place(
         if home_place is not None:
             return home_place, explicit_room_id or (bedroom.room_id if bedroom is not None else "")
 
+    # 2b. Authoritative private_companion activity_kind enum (when room_category/outing_kind absent)
+    if not room_category and activity_kind in ACTIVITY_KIND_TO_ROUTINE:
+        mapped_cat, mapped_outdoor, mapped_ok = ACTIVITY_KIND_TO_ROUTINE[activity_kind]
+        if mapped_outdoor:
+            if not outing_kind:
+                outing_kind = mapped_ok or "walk"
+        else:
+            room_category = mapped_cat
+
     # 3. Structured rest / home / indoor room_category -> home_place + matching room
     if (
         activity_kind in HOME_ACTIVITY_KINDS
         or outing_kind == "stay_in"
-        or room_category in STRUCTURED_INDOOR_ROOM_KINDS
+        or room_category in CANONICAL_INDOOR_CATEGORIES
     ):
         home_place, bedroom = resolve_authoritative_home_bedroom(world, spaces, places)
         if home_place is not None:
@@ -557,6 +571,10 @@ def map_schedule_item_to_place(
             if matched_room is None and home_space is not None and home_space.rooms:
                 matched_room = home_space.rooms[0]
             return home_place, explicit_room_id or (matched_room.room_id if matched_room is not None else "")
+
+    # 3b. Structured outdoor room_category (cafe / outdoor / outing / transit / commute)
+    if room_category in CANONICAL_OUTDOOR_CATEGORIES and not outing_kind:
+        outing_kind = "walk" if room_category == "outdoor" else room_category
 
     # 4. place_hint / location exact or substring place match (e.g. "公寓琴房" -> apartment + piano_room)
     place_hint = str(item.get("place_hint") or item.get("location") or "").strip()

@@ -15,8 +15,10 @@ import argparse
 import asyncio
 import base64
 import copy
+import inspect
 import json
 import logging
+import re
 import sys
 import types
 from collections.abc import Mapping
@@ -82,6 +84,13 @@ except Exception:  # pragma: no cover - standalone / unit test fallback
 
             return _decorator
 
+        @staticmethod
+        def ui_action(action_id: str | None = None, **kwargs: Any):
+            def _decorator(fn: Any) -> Any:
+                return fn
+
+            return _decorator
+
     filter = _FilterStub()  # type: ignore[assignment]
 
     def register(*args: Any, **kwargs: Any):  # type: ignore[no-redef]
@@ -119,6 +128,11 @@ try:
     from astrbot.core.agent.message import TextPart as AstrBotTextPart
 except Exception:  # pragma: no cover - standalone / pure-python fallback
     AstrBotTextPart = None  # type: ignore[assignment]
+
+try:
+    from astrbot.core.message.interactive_ui import ViewResult as AstrBotViewResult
+except Exception:  # pragma: no cover - AstrBot <4.30 / standalone fallback
+    AstrBotViewResult = None  # type: ignore[assignment]
 
 try:
     from astrbot.api.web import request as astrbot_web_request
@@ -189,7 +203,7 @@ except ImportError:
     )
 
 PLUGIN_NAME = "astrbot_plugin_map_companion"
-PLUGIN_VERSION = "1.0.0-beta.1"
+PLUGIN_VERSION = "1.0.0-beta.2"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
 
 _ACTIVE_EXTENSION_API: MapCompanionExtensionAPI | None = None
@@ -341,12 +355,28 @@ async def _dashboard_read_multipart(
     file_fields: tuple[str, ...],
     max_bytes: int | None,
 ) -> Upload:
-    """Extract a single uploaded file from AstrBot/Quart ``request.files()`` into a neutral ``Upload``."""
+    """Extract uploaded file + form fields from AstrBot/Quart request into a neutral ``Upload``."""
     upload = Upload()
-    if raw_req is None or not hasattr(raw_req, "files"):
+    if raw_req is None:
+        return upload
+    form_attr = getattr(raw_req, "form", None)
+    if form_attr is not None:
+        try:
+            form_val = form_attr() if callable(form_attr) else form_attr
+            if inspect.isawaitable(form_val):
+                form_val = await form_val
+            if isinstance(form_val, Mapping):
+                for fk, fv in form_val.items():
+                    if fk is not None and fv is not None:
+                        upload.fields[str(fk)] = str(fv)
+        except Exception:
+            pass
+    if not hasattr(raw_req, "files"):
         return upload
     files_attr = getattr(raw_req, "files", None)
-    files = await files_attr() if callable(files_attr) else files_attr
+    files = files_attr() if callable(files_attr) else files_attr
+    if inspect.isawaitable(files):
+        files = await files
     if files is None:
         return upload
     item = None
@@ -358,9 +388,13 @@ async def _dashboard_read_multipart(
         return upload
     upload.found = True
     upload.filename = getattr(item, "filename", None)
-    raw = await item.read(max_bytes + 1) if max_bytes is not None else await item.read()
-    upload.data = raw
-    if max_bytes is not None and len(raw) > max_bytes:
+    read_fn = getattr(item, "read", None)
+    if not callable(read_fn):
+        return upload
+    raw_res = read_fn(max_bytes + 1) if max_bytes is not None else read_fn()
+    raw = await raw_res if inspect.isawaitable(raw_res) else raw_res
+    upload.data = raw if isinstance(raw, (bytes, bytearray)) else bytes(raw or b"")
+    if max_bytes is not None and len(upload.data) > max_bytes:
         upload.too_large = True
     return upload
 
@@ -477,6 +511,7 @@ class MapCompanionPlugin(Star):
             memory_querier=self.memory_bridge.query_place_memories,
             location_memory_querier=self.memory_bridge.query_location_memories,
             memory_connected_fn=lambda: self.memory_bridge.is_connected,
+            memory_atlas_jump_fn=self.memory_bridge.stage_atlas_jump,
             memory_cache_invalidator=self.memory_bridge.invalidate_location_cache,
             memory_capsule_emitter=self.memory_bridge.emit_capsule,
             companion_connected_fn=lambda: self.companion_bridge.is_connected,
@@ -511,6 +546,7 @@ class MapCompanionPlugin(Star):
             user_avatar_bridge=self.user_avatar_bridge,
             brand_icon_bridge=self.brand_icon_bridge,
             scene_art_bridge=self.scene_art_bridge,
+            memory_bridge=self.memory_bridge,
         )
 
         self.extension_api = MapCompanionExtensionAPI(self)
@@ -945,6 +981,7 @@ class MapCompanionPlugin(Star):
     GROUP_GATED_CORE_TOOLS: tuple[str, ...] = (
         "map_apply_world_template",
         "map_cobuild_room",
+        "map_cocreate_draft",
         "map_create_world",
         "map_design_floorplan",
         "map_edit_indoor_layout",
@@ -957,6 +994,7 @@ class MapCompanionPlugin(Star):
         "map_generate_scene_art",
         "map_manage_place_or_route",
         "map_move_to_place",
+        "map_pin_memory",
         "map_plan_itinerary",
     )
     #: Full default group-gated tool set (core authoring + write/paid world mutation tools).
@@ -1159,6 +1197,41 @@ class MapCompanionPlugin(Star):
         self.service.close()
 
     # ------------------------------------------------------ Chat Commands
+    @staticmethod
+    def _group_command_blocked_message(sub_label: str) -> str:
+        return (
+            f"「/地图 {sub_label}」会修改主人的世界状态或同行位置，默认仅在私聊模式开放。"
+            "群聊下可使用 `/地图`、`/地图 行程`、`/地图 房间` 查看公开概览。"
+        )
+
+    @staticmethod
+    def _format_album_footprint_line(ph: dict[str, Any]) -> str:
+        place = str(ph.get("place_name") or "").strip()
+        city = str(ph.get("city") or "").strip()
+        label = place or city or "留影"
+        cap = str(ph.get("caption") or "").strip()
+        # Deduplicate repeated leading place/city prefixes (e.g. "晨光公寓 · 晨光公寓 · 晴 -2°C")
+        prefixes = [p for p in (label, city) if p]
+        changed = True
+        while cap and changed:
+            changed = False
+            low_cap = cap.casefold()
+            for pref in prefixes:
+                low_pref = pref.casefold()
+                if low_cap == low_pref:
+                    cap = ""
+                    changed = True
+                    break
+                if low_cap.startswith(low_pref):
+                    tail = cap[len(pref):]
+                    stripped = tail.lstrip(" ·•-—:：/，, ")
+                    if len(stripped) < len(tail):
+                        cap = stripped
+                        changed = True
+                        break
+        cap = cap[:36].strip()
+        return f"  · {label}{(' · ' + cap) if cap else ''}"
+
     async def _handle_map_command(self, event: AstrMessageEvent) -> str:
         raw = str(getattr(event, "message_str", "") or "").strip()
         parts = raw.split()
@@ -1167,23 +1240,45 @@ class MapCompanionPlugin(Star):
         scope = self._detect_event_scope(event)
 
         if sub in ("join", "陪她", "过来", "同行"):
-            res = await self.service.presence_action({"action": "join", "scope": scope})
-            snap = res["scene_snapshot"]
-            return f"已走到{snap['role_name']}身旁（{snap['place_name']}）：{snap['status_line']}"
+            if scope == "group":
+                return self._group_command_blocked_message("同行")
+            try:
+                res = await self.service.presence_action({"action": "join", "scope": scope})
+                snap = res["scene_snapshot"]
+                return f"已走到{snap['role_name']}身旁（{snap['place_name']}）：{snap['status_line']}"
+            except (ValueError, KeyError, RuntimeError) as exc:
+                return f"切换同行模式失败：{exc}"
 
         if sub in ("observe", "旁观", "看看"):
-            res = await self.service.presence_action({"action": "observe", "scope": scope})
-            snap = res["scene_snapshot"]
-            return f"已切换为安静旁观模式 · {snap['role_name']}当前在{snap['place_name']}。"
+            if scope == "group":
+                return self._group_command_blocked_message("旁观")
+            try:
+                res = await self.service.presence_action({"action": "observe", "scope": scope})
+                snap = res["scene_snapshot"]
+                return f"已切换为安静旁观模式 · {snap['role_name']}当前在{snap['place_name']}。"
+            except (ValueError, KeyError, RuntimeError) as exc:
+                return f"切换旁观模式失败：{exc}"
 
         if sub in ("arrive", "抵达", "到达"):
-            res = await self.service.arrive_travel({"scope": scope})
-            snap = res["scene_snapshot"]
-            return f"{snap['role_name']}已抵达{snap['place_name']}（{snap['weather']['condition']} {round(snap['weather']['temperature_c'])}°C）。"
+            if scope == "group":
+                return self._group_command_blocked_message("抵达")
+            try:
+                res = await self.service.arrive_travel({"scope": scope})
+                snap = res["scene_snapshot"]
+                return f"{snap['role_name']}已抵达{snap['place_name']}（{snap['weather']['condition']} {round(snap['weather']['temperature_c'])}°C）。"
+            except (ValueError, KeyError, RuntimeError) as exc:
+                return f"当前暂无法执行抵达：{exc}"
 
-        if sub in ("switch", "切换") and arg:
-            res = await self.service.switch_world({"preset_id": arg, "world_id": arg})
-            return f"已切换世界至「{res['world']['name']}」。"
+        if sub in ("switch", "切换"):
+            if scope == "group":
+                return self._group_command_blocked_message("切换")
+            if not arg:
+                return "请指定要切换的世界名称或预设 ID，例如：/地图 切换 晨光海滨城"
+            try:
+                res = await self.service.switch_world({"preset_id": arg, "world_id": arg})
+                return f"已切换世界至「{res['world']['name']}」。"
+            except (ValueError, KeyError, RuntimeError, FileNotFoundError) as exc:
+                return f"未找到可切换的世界「{arg}」：{exc}"
 
         if sub in ("行程", "itinerary", "trip", "日程"):
             summary = await self.service.build_text_summary(scope=scope)
@@ -1246,82 +1341,95 @@ class MapCompanionPlugin(Star):
             if album:
                 lines.append("📷 最近留影：")
                 for ph in album[:4]:
-                    cap = str(ph.get("caption") or "").strip()[:36]
-                    lines.append(f"  · {ph.get('place_name') or ph.get('city') or '留影'}{(' · ' + cap) if cap else ''}")
+                    lines.append(self._format_album_footprint_line(ph))
             if not diary and not album:
                 lines.append("还没有记录下足迹，快去新地点走走吧。")
             return "\n".join(lines)
 
         if sub in ("出发", "go", "travel", "前往"):
+            if scope == "group":
+                return self._group_command_blocked_message("出发")
             if not arg:
                 summary = await self.service.build_text_summary(scope=scope)
                 names = [p["name"] for p in (summary.get("places") or []) if not p.get("is_current")][:6]
                 hint = " / ".join(names) if names else "目标地点名"
                 return f"请指定目的地，例如：/地图 出发 {hint}"
-            summary = await self.service.build_text_summary(scope=scope)
-            target_low = arg.lower()
-            matched_place = None
-            for p in summary.get("places") or []:
-                pid = str(p.get("place_id") or "")
-                pname = str(p.get("name") or "")
-                if pid.lower() == target_low or pname.lower() == target_low:
-                    matched_place = p
-                    break
-            if matched_place is None:
+            try:
+                summary = await self.service.build_text_summary(scope=scope)
+                target_low = arg.lower()
+                matched_place = None
                 for p in summary.get("places") or []:
+                    pid = str(p.get("place_id") or "")
                     pname = str(p.get("name") or "")
-                    pcity = str(p.get("city") or "")
-                    if target_low in pname.lower() or (pcity and target_low in pcity.lower()):
+                    if pid.lower() == target_low or pname.lower() == target_low:
                         matched_place = p
                         break
-            if matched_place is not None:
-                res = await self.service.start_travel({"to_place_id": matched_place["place_id"], "scope": scope})
-                snap = res["scene_snapshot"]
-                transit = snap.get("transit") if isinstance(snap.get("transit"), Mapping) else None
-                if transit:
-                    return (
-                        f"🚆 {snap['role_name']}已启程前往「{matched_place['name']}」"
-                        f"（{transit.get('mode_label', '通勤')} · 预计 {transit.get('eta_minutes', 1)} 分钟）。"
+                if matched_place is None:
+                    for p in summary.get("places") or []:
+                        pname = str(p.get("name") or "")
+                        pcity = str(p.get("city") or "")
+                        if target_low in pname.lower() or (pcity and target_low in pcity.lower()):
+                            matched_place = p
+                            break
+                if matched_place is not None:
+                    res = await self.service.start_travel({"to_place_id": matched_place["place_id"], "scope": scope})
+                    snap = res["scene_snapshot"]
+                    transit = snap.get("transit") if isinstance(snap.get("transit"), Mapping) else None
+                    if transit:
+                        return (
+                            f"🚆 {snap['role_name']}已启程前往「{matched_place['name']}」"
+                            f"（{transit.get('mode_label', '通勤')} · 预计 {transit.get('eta_minutes', 1)} 分钟）。"
+                        )
+                    return f"📍 {snap['role_name']}已在「{matched_place['name']}」。"
+                matched_room = None
+                for rm in summary.get("rooms") or []:
+                    rname = str(rm.get("name") or "")
+                    rid_val = str(rm.get("room_id") or "")
+                    if rid_val.lower() == target_low or target_low in rname.lower():
+                        matched_room = rm
+                        break
+                if matched_room is not None:
+                    res = await self.service.presence_action(
+                        {"action": "enter_room", "room_id": matched_room["room_id"], "scope": scope}
                     )
-                return f"📍 {snap['role_name']}已在「{matched_place['name']}」。"
-            matched_room = None
-            for rm in summary.get("rooms") or []:
-                rname = str(rm.get("name") or "")
-                rid_val = str(rm.get("room_id") or "")
-                if rid_val.lower() == target_low or target_low in rname.lower():
-                    matched_room = rm
-                    break
-            if matched_room is not None:
-                res = await self.service.enter_room({"room_id": matched_room["room_id"], "scope": scope})
-                snap = res["scene_snapshot"]
-                return f"🏡 {snap['role_name']}已走进「{matched_room['name']}」：{snap['status_line']}"
-            avail = "、".join(p["name"] for p in (summary.get("places") or [])[:6])
-            return f"未找到名为「{arg}」的地点或房间。可选地点：{avail or '暂无'}"
+                    snap = res["scene_snapshot"]
+                    return f"🏡 {snap['role_name']}已走进「{matched_room['name']}」：{snap['status_line']}"
+                avail = "、".join(p["name"] for p in (summary.get("places") or [])[:6])
+                return f"未找到名为「{arg}」的地点或房间。可选地点：{avail or '暂无'}"
+            except (ValueError, KeyError, RuntimeError) as exc:
+                return f"出发操作失败：{exc}"
 
         summary = await self.service.build_text_summary(scope=scope)
         lines = [summary["text_card"]]
-        if self.web_server.bound_port:
-            entry_url = (
-                self.web_server.base_url
-                if scope == "group"
-                else self.web_server.authenticated_url
+        if scope == "private":
+            if self.web_server.bound_port:
+                entry_url = self.web_server.authenticated_url()
+                lines.append(f"🌐 独立网页端：{entry_url}")
+            tunnel = self.tunnel_manager.status()
+            if tunnel.get("public_url"):
+                public_entry = self.web_server.authenticated_url(str(tunnel["public_url"]))
+                lines.append(f"📱 公网访问：{public_entry}")
+            lines.append(
+                "💡 可用子指令：/地图 行程 | /地图 房间 | /地图 足迹 | /地图 出发 <地点> | /地图 同行 | /地图 旁观 | /地图 抵达"
             )
-            lines.append(f"🌐 独立网页端：{entry_url}")
-        tunnel = self.tunnel_manager.status()
-        if tunnel.get("public_url"):
-            lines.append(f"📱 公网访问：{tunnel['public_url']}")
-        lines.append(
-            "💡 可用子指令：/地图 行程 | /地图 房间 | /地图 足迹 | /地图 出发 <地点> | /地图 同行 | /地图 旁观 | /地图 抵达"
-        )
+        else:
+            lines.append("💡 群聊可用只读子指令：/地图 行程 | /地图 房间 | /地图 足迹")
         return "\n".join(lines)
+
+    def _build_map_command_result(self, event: AstrMessageEvent, text: str) -> Any:
+        """Keep clickable map links in plain text even when AstrBot ``t2i_word_threshold`` is low (e.g. 150)."""
+        res = event.plain_result(text)
+        if ("http://" in text or "https://" in text) and callable(getattr(res, "use_t2i", None)):
+            res.use_t2i(False)
+        return res
 
     @filter.command("地图")
     async def cmd_map_zh(self, event: AstrMessageEvent):
-        yield event.plain_result(await self._handle_map_command(event))
+        yield self._build_map_command_result(event, await self._handle_map_command(event))
 
     @filter.command("map")
     async def cmd_map_en(self, event: AstrMessageEvent):
-        yield event.plain_result(await self._handle_map_command(event))
+        yield self._build_map_command_result(event, await self._handle_map_command(event))
 
     # ------------------------- Standalone Ambient Spatial Context Hook (v2.8)
     @staticmethod
@@ -1345,6 +1453,213 @@ class MapCompanionPlugin(Star):
         scope_attr = str(getattr(event, "scope_kind", "") or getattr(event, "scope", "") or "").strip().lower()
         return "group" if scope_attr == "group" else "private"
 
+    def _is_computer_use_none(self, event: Any, sys_prompt: str) -> bool:
+        """Detect AstrBot 4.30 default ``computer_use_runtime == 'none'`` deterministically."""
+        if (
+            "User has not enabled the Computer Use feature." in sys_prompt
+            or "ask the user to enable Computer Use" in sys_prompt
+        ):
+            return True
+        ctx = getattr(self, "context", None)
+        get_cfg = getattr(ctx, "get_config", None) if ctx is not None else None
+        if callable(get_cfg):
+            try:
+                umo = getattr(event, "unified_msg_origin", None)
+                cfg = get_cfg(umo=umo) if umo else get_cfg()
+                if isinstance(cfg, Mapping):
+                    ps = cfg.get("provider_settings")
+                    if isinstance(ps, Mapping) and "computer_use_runtime" in ps:
+                        return str(ps.get("computer_use_runtime") or "none").strip().lower() == "none"
+                    if "computer_use_runtime" in cfg:
+                        return str(cfg.get("computer_use_runtime") or "none").strip().lower() == "none"
+            except Exception:
+                pass
+        return False
+
+    def _strip_redundant_map_skill_prompt(self, event: Any, req: Any) -> None:
+        """De-toxify auto-injected ``world-architect`` SKILL.md block when Computer Use is ``none``.
+
+        In AstrBot 4.30 default ``computer_use_runtime == 'none'``, the LLM has no FileReadTool
+        and cannot read ``SKILL.md``; keeping the injected index wastes ~784 tokens/turn AND
+        creates a prompt contradiction ("MUST read SKILL.md first" vs "ask user to enable Computer Use").
+        Stripping only our own skill entry deterministically preserves 100% KV-Cache stability
+        while keeping ``skills/world-architect/SKILL.md`` available for Computer Use / Coding Agents.
+        """
+        raw_sys = str(getattr(req, "system_prompt", "") or "")
+        if not raw_sys or "world-architect" not in raw_sys:
+            return
+        if not self._is_computer_use_none(event, raw_sys):
+            return
+
+        # 1) Markdown bullet form: `- **world-architect**: ...\n  File: ...`
+        entry_re = re.compile(
+            r"(?m)^- \*\*world-architect(?:\s*\([^)]*\))?\*\*:[^\n]*(?:\n[ \t]+File:[^\n]*)?\n?"
+        )
+        cleaned = entry_re.sub("", raw_sys)
+        # 2) XML <skill> form: `<skill>\n  <name>world-architect</name>...\n</skill>`
+        xml_re = re.compile(
+            r"[ \t]*<skill>\s*<name>\s*world-architect\s*</name>[\s\S]*?</skill>\s*\n?",
+            flags=re.IGNORECASE,
+        )
+        cleaned = xml_re.sub("", cleaned)
+        if cleaned == raw_sys:
+            return
+
+        # Remove contradictory sandbox/Computer Use notice line that causes models to refuse map tools
+        cleaned = re.sub(
+            r"(?mi)^[^\n]*(?:ask the user to enable Computer Use|User has not enabled the Computer Use feature)[^\n]*\n?",
+            "",
+            cleaned,
+        )
+
+        # If no other skills remain inside <skills_instructions>, drop the empty wrapper
+        def _prune_empty_skills_tag(match: re.Match[str]) -> str:
+            block = match.group(0)
+            if re.search(r"(?m)^- \*\*[^*]+\*\*:", block) or "<skill>" in block:
+                return block
+            return ""
+
+        cleaned = re.sub(
+            r"\n?<skills_instructions>[\s\S]*?</skills_instructions>\n?",
+            _prune_empty_skills_tag,
+            cleaned,
+        )
+        # Legacy astr_main_agent path without <skills_instructions> wrapper
+        if "## Skills\n" in cleaned and not re.search(r"(?m)^- \*\*[^*]+\*\*:", cleaned):
+            cleaned = re.sub(r"\n?## Skills\n[\s\S]*?\n(?=\n|$)", "\n", cleaned)
+        req.system_prompt = cleaned.strip()
+
+    def _build_proposal_tool_response(self, event: Any, res: Mapping[str, Any]) -> Any:
+        """Return AstrBot 4.30 native ViewResult card on UI-capable hosts, or crisp text+deeplink on QQ."""
+        prop = res.get("proposal") if isinstance(res.get("proposal"), Mapping) else None
+        if not prop:
+            return str(res.get("message") or json.dumps(res, ensure_ascii=False, separators=(",", ":")))
+
+        prop_id = str(prop.get("proposal_id") or "")
+        base_rev = int(prop.get("base_rev") or 1)
+        title = str(prop.get("title") or "地图共创试穿提案")
+        summary = str(prop.get("summary") or "")
+        base_url = ""
+        ws = getattr(self, "web_server", None)
+        if ws is not None and getattr(ws, "bound_port", None):
+            try:
+                base_url = ws.authenticated_url()
+            except Exception:
+                base_url = str(getattr(ws, "base_url", "") or "")
+        preview_link = f"{base_url}#cocreate-proposal={prop_id}" if base_url else f"#cocreate-proposal={prop_id}"
+        fallback_text = (
+            f"已生成共创试穿提案「{title}」（proposal_id={prop_id}，base_rev={base_rev}）：{summary}。"
+            f"点开陪伴地图即可实时试穿预览并一键采纳、再柔和点或取消：{preview_link}"
+        )
+
+        # Emit native AstrBot 4.30 ViewResult ONLY when platform supports interactive UI and view is registered
+        platform_meta = getattr(event, "platform_meta", None)
+        supports_ui = bool(getattr(platform_meta, "support_ui_interaction", False))
+        if supports_ui and AstrBotViewResult is not None and self._is_chat_view_registered("cocreate_proposal_card"):
+            try:
+                return AstrBotViewResult(
+                    name="cocreate_proposal_card",
+                    title=f"✨ 共创试穿提案 · {title}",
+                    text=fallback_text,
+                    data={
+                        "proposal_id": prop_id,
+                        "expected_revision": max(1, base_rev),
+                        "domain": str(prop.get("domain") or ""),
+                        "title": title,
+                        "summary": summary,
+                        "narration": str(prop.get("narration") or ""),
+                        "wcag": dict(prop.get("wcag") or {}),
+                        "preview_url": preview_link,
+                        "actions": ["approve", "soften", "reject"],
+                    },
+                )
+            except Exception as exc:
+                astrbot_logger.debug("ViewResult fallback to plain text: %s", exc)
+        return fallback_text
+
+    def _is_chat_view_registered(self, view_name: str) -> bool:
+        try:
+            from astrbot.core.star.star import star_map
+            plugin = star_map.get(self.__class__.__module__)
+            if not plugin:
+                return False
+            return any(getattr(v, "name", "") == view_name for v in (getattr(plugin, "views", None) or ()))
+        except Exception:
+            return False
+
+    @(getattr(filter, "ui_action", None) or (lambda *a, **k: (lambda fn: fn)))()
+    async def on_cocreate_ui_action(self, event: AstrMessageEvent):
+        """Handle AstrBot 4.30 ChatUI ViewResult proposal actions (approve / soften / reject)."""
+        interaction_fn = getattr(event, "get_ui_interaction", None)
+        interaction = interaction_fn() if callable(interaction_fn) else None
+        if interaction is None:
+            return
+        act = str(getattr(interaction, "action_id", "") or "").strip().lower()
+        if act not in ("approve", "soften", "reject"):
+            return
+        scope = self._detect_event_scope(event)
+        if scope == "group":
+            yield event.plain_result("群聊模式下不可操作共创提案，请在私聊或主人视角确认。")
+            return
+
+        raw_data = getattr(interaction, "data", None)
+        data = dict(raw_data) if isinstance(raw_data, Mapping) else {}
+        pid = str(data.get("proposal_id") or "").strip()
+        exp_rev_raw = data.get("expected_revision", getattr(interaction, "expected_revision", None))
+        exp_rev: int | None = None
+        if exp_rev_raw not in (None, ""):
+            try:
+                exp_rev = int(exp_rev_raw)
+            except (TypeError, ValueError):
+                exp_rev = None
+
+        if not pid:
+            yield event.plain_result("缺少提案编号（proposal_id），请在地图共创工作室中查看。")
+            return
+
+        if act == "soften":
+            try:
+                ov = await asyncio.to_thread(self.service.get_cocreate_overview, scope=scope)
+                hit = next((p for p in (ov.get("proposals") or []) if p.get("proposal_id") == pid), None)
+                if not hit:
+                    yield event.plain_result("该共创提案已处理或不存在。")
+                    return
+                base_ov = (hit.get("preview_state") or {}).get("theme_overlay") or hit.get("patch") or {}
+                soft_res = await asyncio.to_thread(
+                    self.service.preview_cocreate_ephemeral,
+                    domain="theme",
+                    patch={**dict(base_ov), "soften": True},
+                )
+                wcag_ratio = ((soft_res.get("wcag") or {}).get("wcag_min_ratio")) or 4.5
+                yield event.plain_result(
+                    f"已为你生成柔化版试穿预览（WCAG 最低对比度 {wcag_ratio}:1，未写库），可在陪伴地图顶部试穿预览条一键采纳。"
+                )
+            except Exception as exc:
+                yield event.plain_result(f"柔化预览失败：{exc}")
+            return
+
+        try:
+            res = await asyncio.to_thread(
+                self.service.decide_cocreate_proposal,
+                proposal_id=pid,
+                decision=act,
+                expected_rev=exp_rev,
+                scope=scope,
+            )
+        except ValueError as exc:
+            yield event.plain_result(f"提案操作未通过：{exc}")
+            return
+        if res.get("conflict"):
+            yield event.plain_result(str(res.get("message") or "版本冲突，请刷新最新共创状态后再试。"))
+            return
+        if not res.get("ok"):
+            yield event.plain_result(str(res.get("message") or "提案操作失败。"))
+            return
+        if act == "approve":
+            yield event.plain_result(f"已采纳共创提案并写入时光机账本（rev={res.get('rev', '')}）。")
+        else:
+            yield event.plain_result("已取消本次试穿提案，原世界零改动。")
+
     @filter.on_llm_request()
     async def on_llm_request_ambient_world(self, event: AstrMessageEvent, req: Any) -> None:
         """Apply scope-aware map tool gating & inject standalone ambient context when bridge is inactive.
@@ -1352,6 +1667,7 @@ class MapCompanionPlugin(Star):
         Guarantees:
         - Deterministic map tool order & group-scope gating of heavy authoring tools on EVERY turn
           (even when ``private_companion`` is connected).
+        - Deterministic ``SKILL.md`` de-toxification when ``computer_use_runtime == 'none'``.
         - ZERO double-injection when ``private_companion`` is connected.
         - Standalone dynamic world snapshots are marked temporary (``.mark_as_temp()``) so they
           never accumulate permanently in conversation history.
@@ -1365,6 +1681,10 @@ class MapCompanionPlugin(Star):
             self._apply_scope_tool_gating(req, scope=scope)
         except Exception as exc:
             astrbot_logger.debug("Scope map tool gating skipped: %s", exc)
+        try:
+            self._strip_redundant_map_skill_prompt(event, req)
+        except Exception as exc:
+            astrbot_logger.debug("Redundant skill prompt strip skipped: %s", exc)
         if self.companion_bridge.is_connected:
             return
         # Self-heal after PC hot-reload: if a new live PC instance is discovered, rebind asynchronously!
@@ -1380,6 +1700,9 @@ class MapCompanionPlugin(Star):
                 try:
                     rebound = await asyncio.to_thread(self.companion_bridge.try_register)
                     if rebound and self.companion_bridge.is_connected:
+                        post_sync = getattr(self, "_post_connect_sync_async", None)
+                        if callable(post_sync):
+                            asyncio.create_task(post_sync())
                         return
                 except Exception as exc:
                     astrbot_logger.debug("Self-heal companion bridge rebind skipped: %s", exc)
@@ -1429,13 +1752,13 @@ class MapCompanionPlugin(Star):
         place_id: str = "",
         room_id: str = "",
     ) -> Any:
-        """像人类一样环顾四周，看见当前房间灯光/配色/墙地材质/家具清单（含 item_id 与摆放者）、最近用户改动、周边地标、天气与可选实时画面快照。
+        """环顾当前房间摆设/灯光/墙地材质、周边地标、天气与可选实时画面快照。
 
         Args:
-            target(string): 观察目标，可选 auto（自动判断室内/地图）、room（当前室内 2D 建筑平面房间）、map（当前世界/街区地图）、both（综合视图）。
-            include_image(boolean): 是否附带实时画面 JPEG 图像（视觉模型可直接看见画面，纯文本模型自动优雅降级；默认 true）。
-            place_id(string): 指定查看的地标 ID，留空默认当前所在地标。
-            room_id(string): 指定查看的房间 ID，留空默认当前所在房间。
+            target(string): auto|room|map|both。
+            include_image(boolean): 是否附带实时 JPEG 画面（默认 true）。
+            place_id(string): 指定地标 ID（留空当前）。
+            room_id(string): 指定房间 ID（留空当前）。
         """
         blocked = self._disabled_tool_message("map_look_around")
         if blocked:
@@ -1472,15 +1795,15 @@ class MapCompanionPlugin(Star):
         narration: str = "",
         user_approved: bool = False,
     ) -> str:
-        """与用户非破坏性原子共创 2D 室内房间（绝不误删用户未提及的家具！支持 place_item / move_item / rotate_item / remove_item / set_lighting / set_room_style / paint_surface）。
+        """原子共创室内房间（增移转删家具/墙地材质/灯光/风格，自动防覆盖与审批门控）。
 
         Args:
-            operations_json(string): 原子操作数组 JSON，例如 [{"op":"place_item","type":"flower_vase","label":"桌角白玫瑰"},{"op":"paint_surface","surface":"floor","room_id":"living_1","mat_id":"herringbone"},{"op":"set_lighting","ambient_preset":"cozy_lamp","lamps_on":true}]。
-            room_id(string): 目标房间 ID（留空默认当前所在房间；请先用 map_look_around 查看 item_id 与 room_id）。
-            place_id(string): 目标地标 ID（留空默认当前所在地标）。
-            style_mode(string): 可选快捷切换屋舍风格（classic/cabin/coastal/french/loft/washitsu）。
-            narration(string): 给用户看的一句温馨共创小旁白（可选）。
-            user_approved(boolean): 当用户已在对话中明确要求或同意本次大型改动时设为 true；否则大型改造会自动生成待确认提案。
+            operations_json(string): 操作数组 JSON（place_item|move_item|rotate_item|remove_item|set_lighting|paint_surface）。
+            room_id(string): 目标房间 ID（留空当前）。
+            place_id(string): 目标地标 ID（留空当前）。
+            style_mode(string): 可选屋舍风格（classic|cabin|coastal|french|loft|washitsu）。
+            narration(string): 温馨旁白（可选）。
+            user_approved(boolean): 用户已明确同意大改时传 true。
         """
         blocked = self._disabled_tool_message("map_cobuild_room") or self._group_scope_blocked_message(
             event, "map_cobuild_room"
@@ -1523,18 +1846,20 @@ class MapCompanionPlugin(Star):
         image_ref: str = "",
         visibility: str = "private_pair",
     ) -> str:
-        """在当前地点或房间封存一枚回忆胶囊，或钉上一张留影照片，并同步写入记忆伴侣与实时墙面。
+        """在当前地点或房间封存回忆胶囊或钉上照片墙图钉。
 
         Args:
-            kind(string): 记录类型，memory（回忆胶囊）或 photo_pin（照片墙图钉）。
-            title(string): 回忆标题或照片配文。
-            content(string): 回忆正文内容（kind=memory 时必填）。
-            place_id(string): 目标地标 ID（留空默认当前所在地标）。
-            room_id(string): 可选房间 ID（记录在 metadata.geo_room_id 中）。
-            image_ref(string): 可选图片路径或本地 scene_art/photo_pin 引用（kind=photo_pin 时可用）。
-            visibility(string): 可见性，private_pair（仅二人私密，默认）或 public（公开）。
+            kind(string): memory|photo_pin。
+            title(string): 标题或配文。
+            content(string): 回忆正文（memory 必填）。
+            place_id(string): 地标 ID（留空当前）。
+            room_id(string): 房间 ID（可选）。
+            image_ref(string): 图片或场景引用（photo_pin 可选）。
+            visibility(string): private_pair|public。
         """
-        blocked = self._disabled_tool_message("map_pin_memory")
+        blocked = self._disabled_tool_message("map_pin_memory") or self._group_scope_blocked_message(
+            event, "map_pin_memory"
+        )
         if blocked:
             return blocked
         scope = self._detect_event_scope(event)
@@ -1559,17 +1884,28 @@ class MapCompanionPlugin(Star):
 
         def _pin_memory_sync() -> str:
             rid, world, presence, current_place = self.service.resolve_active_context()
-            target_place_id = str(place_id or "").strip() or current_place.place_id
-            target_room_id = str(room_id or "").strip() or (presence.room_id or "")
+            explicit_pid = str(place_id or "").strip()
+            target_place = current_place
+            if explicit_pid and explicit_pid != current_place.place_id:
+                found_place = self.service.storage.get_place(world.world_id, explicit_pid)
+                if found_place is not None:
+                    target_place = found_place
+            target_place_id = target_place.place_id if target_place is not None else (explicit_pid or current_place.place_id)
+            same_place = target_place.place_id == current_place.place_id
+            # Only inherit current presence.room_id when pinning to the CURRENT place; never corrupt another place!
+            target_room_id = str(room_id or "").strip() or (presence.room_id or "" if same_place else "")
             room_name = ""
             if target_room_id:
-                sp = self.service._resolve_indoor_for_place(world.world_id, current_place)
+                sp = self.service._resolve_indoor_for_place(world.world_id, target_place)
                 rm = sp.find_room(target_room_id) if sp else None
                 if rm is not None:
                     room_name = rm.name
+                elif not same_place:
+                    # Explicit room_id does not belong to target_place's indoor space -> avoid cross-place corruption
+                    target_room_id = ""
 
             if eff_kind == "photo_pin":
-                caption = str(title or content or f"在{current_place.name}留下的瞬间").strip()[:160]
+                caption = str(title or content or f"在{target_place.name}留下的瞬间").strip()[:160]
                 res = self.service.pin_photo(
                     {
                         "role_id": rid,
@@ -1583,7 +1919,7 @@ class MapCompanionPlugin(Star):
                     }
                 )
                 pin = res["pin"]
-                return f"已将照片图钉「{pin['caption']}」钉在当前地点（pin_id={pin['pin_id']}），照片墙已实时刷新。"
+                return f"已将照片图钉「{pin['caption']}」钉在「{target_place.name}」（pin_id={pin['pin_id']}），照片墙已实时刷新。"
 
             body_text = str(content or title or "").strip()
             if not body_text:
@@ -1606,7 +1942,10 @@ class MapCompanionPlugin(Star):
             mem = res["memory"]
             return f"已封存地点回忆胶囊「{mem['title']}」（memory_id={mem['memory_id']}），已同步写入回忆档案。"
 
-        return await asyncio.to_thread(_pin_memory_sync)
+        try:
+            return await asyncio.to_thread(_pin_memory_sync)
+        except (ValueError, KeyError, RuntimeError) as exc:
+            return f"封存地图回忆失败：{exc}"
 
     @filter.llm_tool(name="map_check_world")
     async def map_check_world(
@@ -1644,7 +1983,10 @@ class MapCompanionPlugin(Star):
         )
         if blocked:
             return blocked
-        res = await self.service.apply_world_template({"template_id": template_id})
+        try:
+            res = await self.service.apply_world_template({"template_id": template_id})
+        except (ValueError, KeyError, RuntimeError, FileNotFoundError) as exc:
+            return f"应用世界模板失败：{exc}"
         world = res["world"]
         return (
             f"已将陪伴地图切换至模板「{world['name']}」（共 {res['places_created']} 处地标、"
@@ -1691,7 +2033,10 @@ class MapCompanionPlugin(Star):
             payload["place_id"] = str(place_id).strip()
         if place_name and str(place_name).strip():
             payload["place_name"] = str(place_name).strip()
-        res = await self.service.update_indoor_space(payload)
+        try:
+            res = await self.service.update_indoor_space(payload)
+        except (ValueError, KeyError, RuntimeError) as exc:
+            return f"室内户型改造失败：{exc}"
         sp = res.get("indoor_space") or {}
         floors = sp.get("floors") or []
         rooms = sp.get("rooms") or []
@@ -1724,14 +2069,17 @@ class MapCompanionPlugin(Star):
         )
         if blocked:
             return blocked
-        res = await self.service.design_indoor_floorplan(
-            space_name=space_name,
-            rooms_spec=rooms_json,
-            description=description,
-            place_id=str(place_id or "").strip() or None,
-            place_name=str(place_name or "").strip() or None,
-            designed_by="character",
-        )
+        try:
+            res = await self.service.design_indoor_floorplan(
+                space_name=space_name,
+                rooms_spec=rooms_json,
+                description=description,
+                place_id=str(place_id or "").strip() or None,
+                place_name=str(place_name or "").strip() or None,
+                designed_by="character",
+            )
+        except (ValueError, KeyError, RuntimeError) as exc:
+            return f"设计室内平面图失败：{exc}"
         return (
             f"已完成「{res['indoor_space']['name']}」室内平面图设计，共包含 {res['room_count']} 个房间，"
             f"已绑定至地标「{res['place_name']}」并同步展示在室内平面图页面。"
@@ -1763,14 +2111,17 @@ class MapCompanionPlugin(Star):
         )
         if blocked:
             return blocked
-        res = await self.service.add_landmark(
-            name=name,
-            city=city,
-            lat=lat,
-            lng=lng,
-            category=category,
-            description=description,
-        )
+        try:
+            res = await self.service.add_landmark(
+                name=name,
+                city=city,
+                lat=lat,
+                lng=lng,
+                category=category,
+                description=description,
+            )
+        except (ValueError, KeyError, RuntimeError) as exc:
+            return f"新增地标失败：{exc}"
         p = res["place"]
         return f"已在当前世界新增地标「{p['name']}」（{p['city']} · {p['kind']}），并已自动规划通行路线。"
 
@@ -1821,9 +2172,12 @@ class MapCompanionPlugin(Star):
         )
         if blocked:
             return blocked
-        res = await self.service.build_world_from_prompt(
-            {"prompt": str(prompt or "").strip(), "mode": mode, "theme_id": theme_id}
-        )
+        try:
+            res = await self.service.build_world_from_prompt(
+                {"prompt": str(prompt or "").strip(), "mode": mode, "theme_id": theme_id}
+            )
+        except (ValueError, KeyError, RuntimeError) as exc:
+            return f"创建新世界失败：{exc}"
         world = res.get("world") or {}
         return str(
             res.get("summary")
@@ -1848,10 +2202,13 @@ class MapCompanionPlugin(Star):
         )
         if blocked:
             return blocked
-        if clear_only:
-            res = await asyncio.to_thread(self.service.cancel_itinerary, {})
-            return f"已清空当前待执行的自主行程（共取消 {res.get('cancelled', 0)} 站）。"
-        res = await self.service.plan_itinerary({"legs": legs_json, "source": "llm_tool"})
+        try:
+            if clear_only:
+                res = await asyncio.to_thread(self.service.cancel_itinerary, {})
+                return f"已清空当前待执行的自主行程（共取消 {res.get('cancelled', 0)} 站）。"
+            res = await self.service.plan_itinerary({"legs": legs_json, "source": "llm_tool"})
+        except (ValueError, KeyError, RuntimeError) as exc:
+            return f"行程规划失败：{exc}"
         legs = [l for l in (res.get("legs") or []) if l.get("status") in ("planned", "departed")]
         if not legs:
             return "当前时段暂未安排新的外出行程（如正值深夜休息或世界地标不足）。"
@@ -1869,15 +2226,15 @@ class MapCompanionPlugin(Star):
         transit_mode: str = "",
         activity: str = "",
     ) -> str:
-        """发起前往指定地标的真实通勤动画，或自然步入当前居所的指定室内房间。
+        """前往指定地标（真实通勤）或步入当前居所的室内房间。
 
         Args:
-            place_name(string): 目的地标名称（可选，优先匹配当前世界已有地标）。
-            place_id(string): 目的地标 ID（可选）。
-            room_id(string): 目标室内房间 ID（可选，同地标内直接步入）。
-            room_name(string): 目标室内房间名称（可选，如「书房」「露台」）。
-            transit_mode(string): 交通方式，可选 walk、bike、transit、drive、train、flight（留空自动选择）。
-            activity(string): 出行或室内活动文案（可选）。
+            place_name(string): 目的地标名。
+            place_id(string): 目的地标 ID。
+            room_id(string): 目标房间 ID。
+            room_name(string): 目标房间名。
+            transit_mode(string): walk|bike|transit|drive|train|flight。
+            activity(string): 出行或室内活动文案。
         """
         blocked = self._disabled_tool_message("map_move_to_place") or self._group_scope_blocked_message(
             event, "map_move_to_place"
@@ -1900,16 +2257,31 @@ class MapCompanionPlugin(Star):
             )
 
         if target is not None and target.place_id != current_place.place_id:
-            res = await self.service.start_travel(
-                {
-                    "role_id": rid,
-                    "world_id": world.world_id,
-                    "to_place_id": target.place_id,
-                    "mode": transit_mode,
-                    "activity": activity or f"正前往{target.name}",
-                    "target_room_id": room_id,
-                }
-            )
+            resolved_target_room_id = str(room_id or "").strip()
+            if not resolved_target_room_id and room_name and room_name.strip():
+                dest_indoor = await asyncio.to_thread(
+                    self.service._resolve_indoor_for_place, world.world_id, target
+                )
+                if dest_indoor and dest_indoor.rooms:
+                    rlow = room_name.strip().lower()
+                    dest_rm = next((rm for rm in dest_indoor.rooms if rm.name.strip().lower() == rlow), None) or next(
+                        (rm for rm in dest_indoor.rooms if rlow in rm.name.strip().lower()), None
+                    )
+                    if dest_rm is not None:
+                        resolved_target_room_id = dest_rm.room_id
+            try:
+                res = await self.service.start_travel(
+                    {
+                        "role_id": rid,
+                        "world_id": world.world_id,
+                        "to_place_id": target.place_id,
+                        "mode": transit_mode,
+                        "activity": activity or f"正前往{target.name}",
+                        "target_room_id": resolved_target_room_id,
+                    }
+                )
+            except (ValueError, KeyError, RuntimeError) as exc:
+                return f"启程前往「{target.name}」失败：{exc}"
             snap = res.get("scene_snapshot") or {}
             return f"已出发前往「{target.name}」：{snap.get('status_line') or '真实通勤已启动。'}"
 
@@ -1927,15 +2299,18 @@ class MapCompanionPlugin(Star):
                     (rm for rm in indoor.rooms if rlow in rm.name.strip().lower()), None
                 )
         if desired_room is not None:
-            await self.service.presence_action(
-                {
-                    "role_id": rid,
-                    "world_id": world.world_id,
-                    "action": "enter_room",
-                    "room_id": desired_room.room_id,
-                    **({"activity": activity} if activity else {}),
-                }
-            )
+            try:
+                await self.service.presence_action(
+                    {
+                        "role_id": rid,
+                        "world_id": world.world_id,
+                        "action": "enter_room",
+                        "room_id": desired_room.room_id,
+                        **({"activity": activity} if activity else {}),
+                    }
+                )
+            except (ValueError, KeyError, RuntimeError) as exc:
+                return f"步入「{desired_room.name}」失败：{exc}"
             return f"已自然步入「{desired_room.name}」（{(target or current_place).name}）。"
         if target is not None:
             return f"伙伴目前已经在「{target.name}」了。"
@@ -1966,20 +2341,23 @@ class MapCompanionPlugin(Star):
         except Exception as exc:
             return f"params_json 解析失败：{exc}"
         act = str(action or "").strip().lower()
-        if act == "delete_place":
-            res = await asyncio.to_thread(self.service.delete_place, params)
-            return f"已删除地标 {res.get('place_id')}。" if res.get("deleted") else "未找到可删除的目标地标。"
-        if act == "upsert_edge":
-            res = await asyncio.to_thread(self.service.upsert_edge, params)
-            edge = res.get("edge") or {}
-            return (
-                f"已连通路线 {edge.get('from_place_id')} ↔ {edge.get('to_place_id')}"
-                f"（{edge.get('mode', 'walk')}，约 {edge.get('duration_min', 10)} 分钟）。"
-            )
-        if act in ("update_place", "upsert_place"):
-            res = await asyncio.to_thread(self.service.upsert_place, params)
-            p = res.get("place") or {}
-            return f"已更新地标「{p.get('name', '')}」（{p.get('kind', 'landmark')}）。"
+        try:
+            if act == "delete_place":
+                res = await asyncio.to_thread(self.service.delete_place, params)
+                return f"已删除地标 {res.get('place_id')}。" if res.get("deleted") else "未找到可删除的目标地标。"
+            if act == "upsert_edge":
+                res = await asyncio.to_thread(self.service.upsert_edge, params)
+                edge = res.get("edge") or {}
+                return (
+                    f"已连通路线 {edge.get('from_place_id')} ↔ {edge.get('to_place_id')}"
+                    f"（{edge.get('mode', 'walk')}，约 {edge.get('duration_min', 10)} 分钟）。"
+                )
+            if act in ("update_place", "upsert_place"):
+                res = await asyncio.to_thread(self.service.upsert_place, params)
+                p = res.get("place") or {}
+                return f"已更新地标「{p.get('name', '')}」（{p.get('kind', 'landmark')}）。"
+        except (ValueError, KeyError, RuntimeError) as exc:
+            return f"执行地标/路线操作失败：{exc}"
         return f"不支持的操作类型：{action}（可选 update_place / delete_place / upsert_edge）。"
 
     @filter.llm_tool(name="map_generate_scene_art")
@@ -2129,6 +2507,67 @@ class MapCompanionPlugin(Star):
             ]
             return f"共同愿望清单（共 {len(items)} 处，想去 {res.get('want_count', 0)} · 已打卡 {res.get('visited_count', 0)}）：\n" + "\n".join(lines)
         return str(res.get("message") or "已更新共同愿望清单。")
+
+    @filter.llm_tool(name="map_cocreate_draft")
+    async def map_cocreate_draft(
+        self,
+        event: AstrMessageEvent,
+        action: str = "help",
+        domain: str = "",
+        patch_json: str = "{}",
+        topic: str = "overview",
+        base_rev: int = 0,
+        title: str = "",
+        narration: str = "",
+        user_approved: bool = False,
+    ) -> Any:
+        """统一共创入口：查配方(help)、提交便签/主题/氛围/小组件/小机关/造景提案与回滚。
+
+        Args:
+            action(string): help|state|propose|rollback|list_proposals|export_blueprint|import_blueprint|world_studio。
+            domain(string): sticky_note|story_route|theme|atmosphere|widget|rule|bundle|world_studio子域。
+            patch_json(string): JSON补丁（不熟格式先调 action=help 传 topic）。
+            topic(string): help专题名（theme|atmosphere|widget|rule|sticky|story|world|itinerary）。
+            base_rev(number): 乐观锁版本号（0忽略）。
+            title(string): 提案标题。
+            narration(string): 共创说明。
+            user_approved(boolean): 用户明确同意时传 true。
+        """
+        blocked = self._disabled_tool_message("map_cocreate_draft") or self._group_scope_blocked_message(
+            event, "map_cocreate_draft"
+        )
+        if blocked:
+            return blocked
+        scope = self._detect_event_scope(event)
+        params: dict[str, Any] = {
+            "action": action,
+            "domain": domain,
+            "patch_json": patch_json,
+            "topic": topic,
+            "title": title,
+            "narration": narration,
+            "user_approved": bool(user_approved),
+        }
+        if int(base_rev or 0) > 0:
+            params["base_rev"] = int(base_rev)
+        try:
+            res = await self.service.execute_cocreate_action(
+                params,
+                actor="bot",
+                scope=scope,
+                scene_art_bridge=self.scene_art_bridge,
+            )
+        except ValueError as exc:
+            return f"共创参数校验未通过：{exc}"
+        if not res.get("ok", True):
+            return str(res.get("message") or "共创操作未能执行。")
+        if res.get("guide"):
+            return str(res["guide"])
+        if res.get("proposal"):
+            return self._build_proposal_tool_response(event, res)
+        if res.get("message"):
+            return str(res["message"])
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
 
 
 async def _run_standalone_cli(host: str, port: int, offline: bool, data_dir: str | None = None) -> None:

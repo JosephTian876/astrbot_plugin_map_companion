@@ -34,18 +34,13 @@ from .common import (
     World,
     _ASCII_LETTER_RE,
     _CJK_RE,
-    _FRAMING_OVERRIDE_RE,
     _FURNITURE_EN,
     _IMAGE_EXTS,
-    _LIGHTING_OVERRIDE_RE,
-    _LLM_PREFIX_RE,
-    _LLM_REFUSAL_RE,
     _MARKER_NAME_RE,
     _NSFW_TAG_RE,
     _SAFE_KEY_RE,
     _TERRAIN_PROMPT_HINTS,
     _UNSAFE_MARKUP_RE,
-    _WEATHER_OVERRIDE_RE,
     _derive_transit_phase,
     _extract_concise_en_appearance,
     _extract_scene_signature_parts,
@@ -53,6 +48,7 @@ from .common import (
     _normalize_custom_note,
     _normalize_negative_prompt,
     _normalize_prompt_mode,
+    _parse_structured_refine_json,
     _parse_viewbox_dims,
     _quadrant_label,
     _safe_marker_name,
@@ -786,25 +782,28 @@ class SceneArtProvidersMixin:
 
         if eff_pm == "custom_priority":
             system_prompt = (
-                "You translate a user's illustration directive into ONE concise line of comma-separated "
-                "English visual tags/cues for an anime image generator.\n"
+                "You translate a user's illustration directive into Strict JSON for an anime image generator.\n"
+                "Return ONLY one JSON object with keys:\n"
+                '{"prompt_en":"concise comma-separated English visual tags (<420 chars)",'
+                '"overrides_weather":bool,"overrides_lighting":bool,"overrides_framing":bool,"refused":bool}\n'
                 "Rules:\n"
-                "- Output ONLY pure visual tags/cues matching EVERY detail of the user's request verbatim in English.\n"
-                "- Do NOT add unrequested cozy/slice-of-life/wide-framing boilerplate or override the user's pose, outfit, mood, or theme.\n"
-                "- ZERO explanations, ZERO markdown, ZERO quotes, ZERO bullet lists, ZERO prefixes like 'Prompt:'.\n"
-                "- Keep total output under 420 characters."
+                "- Faithfully translate EVERY detail of the user's request into English tags without unrequested boilerplate.\n"
+                "- Set overrides_weather/overrides_lighting/overrides_framing=true ONLY if the user explicitly requested changing weather, lighting/time, or camera framing.\n"
+                "- Set refused=true with empty prompt_en ONLY if you must decline the request.\n"
+                "- Output raw JSON ONLY (no markdown, no explanations)."
             )
             user_prompt = f"User illustration directive to translate faithfully:\n{clean}"
         else:
             system_prompt = (
-                "You translate and refine a user's scene illustration instruction into ONE concise line of "
-                "comma-separated English visual cues for an anime slice-of-life image generator.\n"
+                "You translate and refine a user's scene illustration instruction into Strict JSON for an anime slice-of-life image generator.\n"
+                "Return ONLY one JSON object with keys:\n"
+                '{"prompt_en":"concise comma-separated English visual cues (<360 chars)",'
+                '"overrides_weather":bool,"overrides_lighting":bool,"overrides_framing":bool,"refused":bool}\n'
                 "Rules:\n"
-                "- Output ONLY pure visual cues (lighting, weather, camera framing, mood, props, composition).\n"
-                "- ZERO explanations, ZERO markdown, ZERO quotes, ZERO bullet lists, ZERO prefixes like 'Prompt:', "
-                "ZERO negative-prompt syntax, ZERO meta-instructions.\n"
-                "- Faithfully prioritize all user-requested changes over default atmosphere.\n"
-                "- Keep total output under 360 characters."
+                "- Put pure English visual cues (lighting, weather, camera framing, mood, props, composition) in prompt_en.\n"
+                "- Set overrides_weather/overrides_lighting/overrides_framing=true ONLY when the user explicitly overrides default weather, lighting/time, or shot framing.\n"
+                "- Set refused=true with empty prompt_en ONLY if you must decline the request.\n"
+                "- Output raw JSON ONLY (no markdown, no explanations)."
             )
             action_hint = (
                 "Image editing adjustments on existing scene artwork"
@@ -824,11 +823,19 @@ class SceneArtProvidersMixin:
             provider_id=resolved_pid if pid_source in ("per_request", "map_setting", "companion_task_route") else "",
         )
         effective_pid = used_pid or resolved_pid
-        if raw_out and _LLM_REFUSAL_RE.search(raw_out):
+        structured_out = _parse_structured_refine_json(raw_out)
+        override_weather = bool(structured_out.get("overrides_weather")) if structured_out else False
+        override_lighting = bool(structured_out.get("overrides_lighting")) if structured_out else False
+        override_framing = bool(structured_out.get("overrides_framing")) if structured_out else False
+
+        if structured_out is not None and structured_out.get("refused"):
             return {
                 "refined": "",
                 "used_llm": False,
                 "status": "refused",
+                "overrides_weather": False,
+                "overrides_lighting": False,
+                "overrides_framing": False,
                 "warning": (
                     "当前提示词润色模型拒绝了该中文描述，已拦截本次生图（未发送原始中文，也未复用旧缓存图）。"
                     "请在下方一键切换其他提示词模型，或切至「原生 NAI / Danbooru 标签直通」直接输入英文标签。"
@@ -842,6 +849,9 @@ class SceneArtProvidersMixin:
                 "refined": "",
                 "used_llm": False,
                 "status": "failed",
+                "overrides_weather": False,
+                "overrides_lighting": False,
+                "overrides_framing": False,
                 "warning": (
                     "提示词润色模型调用失败或未能产出有效英文视觉提示词，已拦截本次生图（未发送原始中文，也未复用旧缓存图）。"
                     "可一键切换其他提示词模型重试，或改用「原生 NAI / Danbooru 标签直通」。"
@@ -855,6 +865,9 @@ class SceneArtProvidersMixin:
                 "refined": "",
                 "used_llm": False,
                 "status": "failed",
+                "overrides_weather": False,
+                "overrides_lighting": False,
+                "overrides_framing": False,
                 "warning": (
                     "提示词润色模型仅返回了中文而未转译为英文视觉标签，已拦截本次生图以避免 NAI 忽略中文描述。"
                     "请切换其他提示词模型，或切至「原生 NAI / Danbooru 标签直通」直接填写英文标签。"
@@ -866,6 +879,9 @@ class SceneArtProvidersMixin:
             "refined": sanitized,
             "used_llm": True,
             "status": "ok",
+            "overrides_weather": override_weather,
+            "overrides_lighting": override_lighting,
+            "overrides_framing": override_framing,
             "warning": "",
             "provider_id": effective_pid,
             "provider_source": pid_source,

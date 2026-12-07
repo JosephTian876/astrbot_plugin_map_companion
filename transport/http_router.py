@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from . import handlers_cocreate as _handlers_cocreate  # noqa: F401
 from . import handlers_core as _handlers_core  # noqa: F401  (registers shared handlers)
 from . import handlers_indoor as _handlers_indoor  # noqa: F401
 from . import handlers_media as _handlers_media  # noqa: F401
@@ -98,16 +99,19 @@ _STANDALONE_ONLY = {"dashboard": False}
 ROUTES: tuple[RouteSpec, ...] = (
     # ---------------------------------------------------------------- Health, WS & real-time events
     _r("/health", "GET", "health", "Standalone health probe", standalone_paths=("/health",), **_STANDALONE_ONLY),
+    _r("/auth/ping", "GET", "auth_ping", "Authenticated session liveness probe (Contract C)"),
     _r("/ws", "GET", "ws", "Real-time WebSocket push", "ws", standalone_paths=("/ws",), adapter_side=True, **_STANDALONE_ONLY),
-    _r("/events/stream", "GET", "events_stream", "Real-time SSE stream", "sse",
-       standalone_paths=("/api/events/stream", "/events/stream"), adapter_side=True, **_STANDALONE_ONLY),
+    _r("/events/stream", "GET", "events_stream", "Real-time SSE stream with Last-Event-ID replay", "sse",
+       standalone_paths=("/api/events/stream", "/events/stream", "/api/events"), adapter_side=True, **_STANDALONE_ONLY),
     _r("/events/poll", "GET", "events_poll", "Poll bounded SSE event ring buffer for near-real-time co-build sync",
        standalone_paths=("/api/events/poll", "/events/poll")),
     # ---------------------------------------------------------------- Core REST API (docs/API_CONTRACT.md)
     _r("/bootstrap", "GET", "bootstrap", "MapCompanion bootstrap payload"),
     _r("/state", "GET", "state", "MapCompanion live state snapshot"),
     _r("/scene", "GET", "scene", "MapCompanion single-source SceneSnapshot"),
+    _r("/mobile-bundle", "GET", "mobile_bundle", "Single-RTT ETag delta bundle for Android / mobile clients (Contract C)"),
     _r("/scene/memories", "GET", "scene_memories", "Query live location memory capsules"),
+    _r("/memory/atlas-jump", "POST", "memory_atlas_jump", "Stage in-process 3D memory atlas navigation intent"),
     _r("/worlds", "GET", "worlds", "MapCompanion worlds and presets"),
     _r("/worlds/switch", "POST", "worlds_switch", "Switch active world or preset"),
     _r("/worlds/create", "POST", "worlds_create", "Create new world"),
@@ -294,6 +298,22 @@ ROUTES: tuple[RouteSpec, ...] = (
     _r("/packs/{pack_id}", "DELETE", "packs_uninstall", "1-click safe uninstall of an expansion pack by ID"),
     _r("/packs/{pack_id}/files/{relpath:.*}", "GET", "packs_file_get",
        "Serve installed expansion pack asset with ETag/304 & path-traversal guard", "binary"),
+    # ---------------------------------------------------------------- M3 Co-Creation Studio & Optional MCP
+    _r("/mcp", "POST,GET", "mcp_endpoint", "Optional Stateless MCP Streamable HTTP endpoint (disabled by default)",
+       standalone_paths=("/mcp",), adapter_side=True, **_STANDALONE_ONLY),
+    _r("/cocreate/state", "GET", "cocreate_state", "Get unified L1/L2/L3 co-creation scene graph state"),
+    _r("/cocreate/session", "POST", "cocreate_session", "Toggle 5-min active live co-build session"),
+    _r("/cocreate/preview", "POST", "cocreate_preview", "Zero-DB-write ephemeral try-on preview for theme/atmosphere/widget/rule"),
+    _r("/cocreate/draft", "POST", "cocreate_draft", "Submit L1/L2/L3 co-creation draft with base_rev optimistic lock"),
+    _r("/cocreate/proposals", "GET", "cocreate_proposals_list", "List pending or decided co-creation proposals"),
+    _r("/cocreate/proposals/decide", "POST", "cocreate_proposal_decide_post", "Approve or reject a co-creation proposal (bridge POST)"),
+    _r("/cocreate/proposals/{proposal_id}/decide", "POST", "cocreate_proposal_decide", "Approve or reject a co-creation proposal"),
+    _r("/cocreate/ledger", "GET", "cocreate_ledger", "List unified world co-creation time-machine ledger"),
+    _r("/cocreate/rollback", "POST", "cocreate_rollback", "1-click lossless rollback to a co-creation ledger revision"),
+    _r("/cocreate/blueprint/export", "GET", "cocreate_blueprint_export", "Export compact MCBP2 co-creation blueprint"),
+    _r("/cocreate/blueprint/import", "POST", "cocreate_blueprint_import", "Import and validate MCBP2 co-creation blueprint"),
+    _r("/cocreate/rules/evaluate", "POST", "cocreate_rules_evaluate", "Dry-run or evaluate deterministic Trigger-Action rules"),
+    _r("/cocreate/guide", "GET", "cocreate_guide", "Get single-source progressive co-creation topic guide"),
     # ---------------------------------------------------------------- Quick Tunnel
     _r("/tunnel/status", "GET", "tunnel_status", "Cloudflare Quick Tunnel status"),
     _r("/tunnel/start", "POST", "tunnel_start", "Start Cloudflare Quick Tunnel"),

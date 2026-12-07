@@ -347,13 +347,30 @@
     "hint": "直连 NAI 绘图插件或陪伴插件 NAI 通道时可覆盖使用的模型版本；Curated 偏向清爽日常，Full 支持更完整细粒度的标签。"
   },
   "disabled_llm_tools": {
-    "description": "在对话中关闭的地图内置工具列表（世界架构师与空间视野 Skill）",
+    "description": "在对话中关闭的地图内置工具列表（默认启用 5 核心 + 1 统一共创入口，节省上下文开销）",
     "type": "list",
     "items": {
       "type": "string"
     },
-    "default": [],
-    "hint": "留空表示启用全部 15 个地图对话工具（含环顾视野、原子共创、回忆封存、愿望清单与世界查询）；也可在网页端「🧩 内置技能指南」逐项开关。"
+    "default": [
+      "map_add_landmark",
+      "map_apply_world_template",
+      "map_create_world",
+      "map_design_floorplan",
+      "map_edit_indoor_layout",
+      "map_generate_illustrated_map",
+      "map_generate_scene_art",
+      "map_manage_place_or_route",
+      "map_manage_wishlist",
+      "map_plan_itinerary"
+    ],
+    "hint": "默认精简为 5 个日常核心工具与 map_cocreate_draft 共创总入口，大幅降低每轮上下文开销；也可在网页「内置技能指南」一键切换为「精简陪伴(5+1) / 建筑师全量(16) / 纯文字(4)」。"
+  },
+  "enable_mcp_server": {
+    "description": "启用对外无状态 MCP 协议接口（POST /mcp，默认关闭）",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭（返回 404 且零常驻内存开销）。开启后供 Claude Desktop、IDE 等外部客户端凭访问密钥接入陪伴地图；请勿在 AstrBot 自身配置中回连本接口。"
   },
   "allow_bot_micro_surprises": {
     "description": "允许伙伴在房间里悄悄添置温馨小惊喜（默认开启）",

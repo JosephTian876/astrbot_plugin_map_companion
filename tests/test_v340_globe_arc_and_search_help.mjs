@@ -398,7 +398,7 @@ test("Item #7: navigateToCottage works across AstrBotPluginView, Cottage iframe,
     await new Promise((r) => setTimeout(r, 15));
     const pop = body.querySelector("#mc-cottage-jump-popover");
     assert.ok(pop, "Unsupported AstrBotPluginView must surface quick-jump popover");
-    assert.ok(pop.innerHTML.includes("/#/plugin-page/astrbot_plugin_private_companion/"));
+    assert.ok(pop.innerHTML.includes("/#/plugin-view/astrbot_plugin_private_companion/"));
   });
 
   // Context 2: Embedded directly inside Cottage iframe -> dispatches postMessage with ACK detection
@@ -424,13 +424,13 @@ test("Item #7: navigateToCottage works across AstrBotPluginView, Cottage iframe,
   standaloneWin.parent = standaloneWin;
   assert.equal(
     buildCottageDashboardUrl({}, { win: standaloneWin }),
-    "http://192.168.1.50:6185/#/plugin-page/astrbot_plugin_private_companion/%E9%99%AA%E4%BC%B4%E5%B0%8F%E5%B1%8B"
+    "http://192.168.1.50:6185/#/plugin-view/astrbot_plugin_private_companion/%E9%99%AA%E4%BC%B4%E5%B0%8F%E5%B1%8B"
   );
   const r3 = navigateToCottage({}, { win: standaloneWin });
   assert.equal(r3.dispatched, true);
   assert.equal(r3.context, "standalone");
   assert.equal(opened.length, 1);
-  assert.ok(opened[0].includes(":6185/#/plugin-page/astrbot_plugin_private_companion/"));
+  assert.ok(opened[0].includes(":6185/#/plugin-view/astrbot_plugin_private_companion/"));
 
   // Custom companion_dashboard_url override
   const customUrl = buildCottageDashboardUrl(
@@ -577,17 +577,17 @@ test("Item #10: Real street/rail waypoints preserved, split [0..p]/[p..1], and g
 
 // ==================== Item #11: 14-Tool Skills, IME Guard & ? 使用说明 Modal ====================
 
-test("Item #11: SkillsToolsController exposes all 15 tools with dynamic preset counts", async () => {
-  assert.equal(BUILTIN_SKILL_TOOLS.length, 15);
+test("Item #11: SkillsToolsController exposes all 16 tools (5+1 default) with dynamic preset counts", async () => {
+  assert.equal(BUILTIN_SKILL_TOOLS.length, 16);
   const stats = computeSkillToolStats(BUILTIN_SKILL_TOOLS);
-  assert.equal(stats.total, 15);
-  assert.equal(stats.enabledCount, 15);
-  assert.equal(BUILTIN_SKILL_TOOLS.filter((t) => t.tier === "basic").length, 8);
+  assert.equal(stats.total, 16);
+  assert.equal(stats.enabledCount, 6);
+  assert.equal(BUILTIN_SKILL_TOOLS.filter((t) => t.tier === "basic").length, 9);
   assert.equal(BUILTIN_SKILL_TOOLS.filter((t) => t.tier === "advanced").length, 7);
 
   const toasts = [];
   const ctrl = new SkillsToolsController({ ui: { toast: (m) => toasts.push(m) } });
-  assert.equal(ctrl.tools.length, 15);
+  assert.equal(ctrl.tools.length, 16);
 });
 
 test("Item #11: IME Enter guard on #ge-search-input & ? 使用说明 modal wired in Ctrl+K, Earth search & Result card", async () => {

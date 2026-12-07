@@ -149,35 +149,10 @@ _MARKER_NAME_RE = re.compile(r"^[0-9a-f]{64}\.(?:png|jpg|webp|gif|bin)$")
 _UNSAFE_MARKUP_RE = re.compile(rb"<\s*(?:svg|html|script|!doctype|\?xml)\b", re.IGNORECASE)
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
 _ASCII_LETTER_RE = re.compile(r"[A-Za-z]{2,}")
+# lexicon-guard: allow(safety_nsfw_curated_model_guardrail)
 _NSFW_TAG_RE = re.compile(
     r"(?:\b(?:nsfw|explicit|rating\s*:\s*(?:explicit|questionable)|nude|naked|nipples|pussy|penis|"
     r"sex|hentai|ecchi|uncensored|lewd|topless|lingerie|erotic|r-?18)\b|色情|裸体|裸露|露点|无遮挡|涩图|成人向|情色)",
-    re.IGNORECASE,
-)
-_WEATHER_OVERRIDE_RE = re.compile(
-    r"(?:飘雪|细雪|大雪|下雪|暴雪|雪景|细雨|小雨|大雨|阵雨|暴雨|下雨|雨景|雨滴|薄雾|大雾|起雾|雾气|阴天|多云|放晴|晴空|阳光明媚|雷阵雨|打雷|微风|狂风|"
-    r"\b(?:snow(?:ing|y|fall|flakes?)?|rain(?:ing|y|drops?)?|drizzle|fog(?:gy)?|mist(?:y)?|storm(?:y)?|thunder|overcast|cloudy|sunny|clear\s+sky)\b)",
-    re.IGNORECASE,
-)
-_LIGHTING_OVERRIDE_RE = re.compile(
-    r"(?:黄昏|日落|夕阳|落日|夕照|逆光|黎明|破晓|清晨|早晨|朝阳|正午|午后|夜晚|夜景|深夜|月光|星夜|星空|蓝调|暮色|暖黄|室内光|台灯|落地灯|烛光|霓虹|柔和光|侧光|暗调|明亮|"
-    r"\b(?:sunset|dusk|golden\s+hour|backlit|backlight|sunrise|dawn|morning\s+light|noon|night(?:time)?|midnight|moonlight|starlight|twilight|blue\s+hour|warm\s+(?:indoor\s+)?light(?:ing)?|lamp\s*light|candlelight|neon)\b)",
-    re.IGNORECASE,
-)
-_FRAMING_OVERRIDE_RE = re.compile(
-    r"(?:特写|近景|中景|半身|全身|远景|拉远|广角|俯拍|仰拍|平视|背影|侧脸|正脸|精简构图|留白|极简|微距|镜头|构图|景别|"
-    r"\b(?:close-?up|medium\s+shot|wide\s+shot|long\s+shot|full\s+body|half\s+body|portrait|zoom\s+out|pull\s+back|aerial|top-?down|low\s+angle|high\s+angle|minimalist\s+composition|camera\s+angle)\b)",
-    re.IGNORECASE,
-)
-_LLM_REFUSAL_RE = re.compile(
-    r"(?:\b(?:i\s+cannot|i\s+can't|i\s+am\s+sorry|i'm\s+sorry|as\s+an\s+ai|cannot\s+comply|cannot\s+fulfill|"
-    r"cannot\s+generate|cannot\s+create|unable\s+to\s+assist|violat(?:es?|ing)\s+(?:our\s+)?(?:content|safety)|"
-    r"safety\s+guidelines|content\s+policy|explicit\s+content|sexually\s+explicit|inappropriate\s+content)\b|"
-    r"抱歉|无法满足|无法生成|无法提供|无法协助|不便生成|违反.*(?:政策|规范|准则)|安全规范|敏感内容|作为.*(?:人工智能|模型))",
-    re.IGNORECASE,
-)
-_LLM_PREFIX_RE = re.compile(
-    r"^(?:prompt|visual\s*cues?|scene\s*cues?|refined\s*prompt|output|result|提示词|画面描述|视觉提示词)\s*[:：\-]\s*",
     re.IGNORECASE,
 )
 
@@ -226,30 +201,58 @@ def _normalize_custom_note(text: Any, *, max_chars: int = MAX_CUSTOM_NOTE_CHARS)
     return cleaned[:max_chars]
 
 
-def _sanitize_llm_visual_cues(raw: Any, *, max_chars: int = 460) -> str:
-    """Clean LLM output into pure comma-separated visual cues without meta-chatter."""
+def _parse_structured_refine_json(raw: Any) -> dict[str, Any] | None:
+    """Parse Strict JSON refine output ``{prompt_en, overrides_weather, overrides_lighting, overrides_framing, refused}``."""
     text = str(raw or "").strip()
     if not text:
-        return ""
-    # Strip markdown code fences if wrapped
+        return None
     text = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", text)
     text = re.sub(r"\s*```$", "", text).strip()
-    if _LLM_REFUSAL_RE.search(text):
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        parsed = json.loads(text[start : end + 1])
+    except Exception:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    if not any(k in parsed for k in ("prompt_en", "refused", "overrides_weather", "overrides_lighting", "overrides_framing")):
+        return None
+    return {
+        "prompt_en": str(parsed.get("prompt_en") or "").strip(),
+        "overrides_weather": bool(parsed.get("overrides_weather", False)),
+        "overrides_lighting": bool(parsed.get("overrides_lighting", False)),
+        "overrides_framing": bool(parsed.get("overrides_framing", False)),
+        "refused": bool(parsed.get("refused", False)),
+    }
+
+
+def _sanitize_llm_visual_cues(raw: Any, *, max_chars: int = 460) -> str:
+    """Clean LLM output into pure comma-separated visual cues without regex refusal/prefix tables."""
+    structured = _parse_structured_refine_json(raw)
+    if structured is not None:
+        if structured["refused"]:
+            return ""
+        text = structured["prompt_en"]
+    else:
+        text = str(raw or "").strip()
+    if not text:
         return ""
+    text = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", text)
+    text = re.sub(r"\s*```$", "", text).strip()
     lines = [ln.strip().lstrip("-*•·0123456789.) ").strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         return ""
-    filtered: list[str] = []
+    cleaned_lines = []
     for ln in lines:
-        low = ln.lower()
-        if low.startswith(("here is", "here's", "sure,", "certainly", "note:", "explanation:", "negative prompt")):
-            continue
-        cleaned_ln = _LLM_PREFIX_RE.sub("", ln).strip().strip('"\'“”`')
-        if cleaned_ln and not _LLM_REFUSAL_RE.search(cleaned_ln):
-            filtered.append(cleaned_ln)
-    if not filtered:
+        stripped = re.sub(r"^(?:prompt|output|result)\s*:\s*", "", ln, flags=re.IGNORECASE).strip('"\'“”` ')
+        if stripped:
+            cleaned_lines.append(stripped)
+    if not cleaned_lines:
         return ""
-    merged = ", ".join(filtered)
+    merged = ", ".join(cleaned_lines)
     merged = re.sub(r"\s*,\s*,+\s*", ", ", merged)
     merged = re.sub(r"\s{2,}", " ", merged).strip(" ,;.")
     if len(merged) < 3:

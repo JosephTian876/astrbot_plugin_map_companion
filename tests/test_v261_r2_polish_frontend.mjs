@@ -138,7 +138,7 @@ test("Deliverable 1: .mc-toast & .mc-toast-stack eliminate multi-line circle exp
   const toastBody = toastMatch[1];
   assert.match(toastBody, /width\s*:\s*fit-content/i);
   assert.match(toastBody, /max-width\s*:\s*min\(360px,\s*calc\(100vw\s*-\s*24px\)\)/i);
-  assert.match(toastBody, /border-radius\s*:\s*var\(--mc-r-lg\)/i);
+  assert.match(toastBody, /border-radius\s*:\s*var\(--mc-r-subcard\)/i);
   assert.doesNotMatch(toastBody, /--mc-r-pill/i, ".mc-toast must NEVER use --mc-r-pill");
   assert.match(toastBody, /background\s*:\s*var\(--mc-veil-strong\)/i, ".mc-toast must use dark/light safe --mc-veil-strong");
   assert.match(toastBody, /color\s*:\s*var\(--mc-text-strong\)/i, ".mc-toast must use --mc-text-strong text");
@@ -149,8 +149,8 @@ test("Deliverable 1: .mc-toast & .mc-toast-stack eliminate multi-line circle exp
   assert.match(layoutCss, /@media\s*\(max-width:\s*768px\)\s*\{[^}]*\.mc-toast-stack\s*\{[^}]*top\s*:\s*calc\(env\(safe-area-inset-top,\s*0px\)\s*\+\s*114px\)[^}]*bottom\s*:\s*auto/s);
   assert.match(mobileCss, /:root\.mc-mobile-ui\s+\.mc-toast-stack[^}]*top\s*:\s*calc\(env\(safe-area-inset-top,\s*0px\)\s*\+\s*114px\)[^}]*bottom\s*:\s*auto/s);
 
-  // 举一反三: multi-line-capable pill selectors downgraded to --mc-r-md
-  assert.match(mapViewsCss, /\.mc-custom-edit-banner\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-md\)/s);
+  // 举一反三: multi-line-capable pill selectors downgraded to --mc-r-subcard / --mc-r-md (never --mc-r-pill)
+  assert.match(mapViewsCss, /\.mc-custom-edit-banner\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-subcard\)/s);
   assert.match(sceneStageCss, /\.mc-crop-drag-hint\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-md\)/s);
   assert.match(sceneStageCss, /\.mc-crop-drag-hint\s*\{[^}]*white-space\s*:\s*normal/s);
   assert.match(v24Css, /\.mc-tour-counter\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-md\)/s);

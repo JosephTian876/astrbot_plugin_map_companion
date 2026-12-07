@@ -1264,6 +1264,7 @@ class MemoryBridge:
         fallback_city: str = "",
         fallback_room_name: str = "",
         fallback_furniture: str = "",
+        match_scope: str = "place",
     ) -> dict[str, Any] | None:
         if not isinstance(raw, dict):
             return None
@@ -1272,6 +1273,10 @@ class MemoryBridge:
         if source == "memory_companion":
             if raw_scope == "group" or raw_vis == "private_secret":
                 return None
+
+        eff_match_scope = str(match_scope or "place").strip().lower()
+        if eff_match_scope not in ("place", "city", "search"):
+            eff_match_scope = "place"
 
         meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
         geo = raw.get("geo") if isinstance(raw.get("geo"), dict) else {}
@@ -1287,11 +1292,13 @@ class MemoryBridge:
         first_fact = _clean_str(key_facts[0], 120) if key_facts else ""
         canonical_summary = _clean_str(raw.get("canonical_summary") or raw.get("summary") or "", 160)
 
+        # Never fabricate place_name/room_name/furniture for non-exact (city/search) fallback results!
+        allow_place_fallback = eff_match_scope == "place"
         place_name = _clean_str(
             geo.get("geo_place_name")
             or meta.get("geo_place_name")
             or raw.get("place_name")
-            or fallback_place_name,
+            or (fallback_place_name if allow_place_fallback else ""),
             80,
         )
         city = _clean_str(
@@ -1302,14 +1309,30 @@ class MemoryBridge:
             60,
         )
         room_name = _clean_str(
-            geo.get("geo_room_name") or meta.get("geo_room_name") or meta.get("room_name") or raw.get("room_name") or fallback_room_name,
+            geo.get("geo_room_name")
+            or meta.get("geo_room_name")
+            or meta.get("room_name")
+            or raw.get("room_name")
+            or (fallback_room_name if allow_place_fallback else ""),
             60,
         )
         furniture = _clean_str(
-            meta.get("furniture")
+            geo.get("geo_anchor_item")
+            or meta.get("geo_anchor_item")
+            or meta.get("anchor_item")
+            or meta.get("furniture")
             or meta.get("furniture_name")
             or raw.get("furniture")
-            or fallback_furniture,
+            or (fallback_furniture if allow_place_fallback else ""),
+            60,
+        )
+        anchor_item = _clean_str(
+            geo.get("geo_anchor_item")
+            or meta.get("geo_anchor_item")
+            or meta.get("anchor_item")
+            or meta.get("furniture_id")
+            or raw.get("anchor_item")
+            or furniture,
             60,
         )
         emotion = _clean_str(
@@ -1350,12 +1373,15 @@ class MemoryBridge:
             "geo_coords",
             "geo_room_id",
             "geo_room_name",
+            "geo_anchor_item",
             "geo_event_kind",
             "geo_lat",
             "geo_lng",
         ):
             if gk in geo and gk not in preserved_meta:
                 preserved_meta[gk] = geo[gk]
+        if anchor_item and "geo_anchor_item" not in preserved_meta:
+            preserved_meta["geo_anchor_item"] = anchor_item
         place_id = str(
             geo.get("geo_place_id")
             or preserved_meta.get("geo_place_id")
@@ -1404,6 +1430,8 @@ class MemoryBridge:
             "city": city,
             "room_name": room_name,
             "furniture": furniture,
+            "anchor_item": anchor_item,
+            "match_scope": eff_match_scope,
             "emotion": emotion,
             "created_at": created_at,
             "visibility": visibility,
@@ -1433,6 +1461,7 @@ class MemoryBridge:
         timeout_seconds: float = DEFAULT_BRIDGE_READ_TIMEOUT,
         include_local: bool = True,
         bypass_cache: bool = False,
+        exact_place_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Safely query live ``memory_companion`` + local memories for a city/place/room/furniture.
 
@@ -1474,6 +1503,7 @@ class MemoryBridge:
             c_furn,
             bounded_limit,
             bool(include_local),
+            bool(exact_place_only),
         )
         now = time.monotonic()
         if external_bridge is None and not bypass_cache:
@@ -1548,6 +1578,7 @@ class MemoryBridge:
                         mc_degraded_error = True
                         logger.debug("memory_companion query_geo_memories skipped: %s", exc)
 
+                primary_scope = "place" if c_pid else "city"
                 for row in geo_rows or []:
                     _append_capsule(
                         self._normalize_memory_capsule(
@@ -1557,12 +1588,13 @@ class MemoryBridge:
                             fallback_city=c_city,
                             fallback_room_name=c_room,
                             fallback_furniture=c_furn,
+                            match_scope=primary_scope,
                         )
                     )
 
                 # If place_id had fewer hits than limit and city is known, also check city-level geo memories
-                # ONLY when the peer actually declares ``geo_city`` (no TypeError probing on legacy peers!).
-                if c_pid and c_city and len(capsules) < bounded_limit and geo_pc.accepts("geo_city"):
+                # ONLY when not in strict ``exact_place_only`` mode AND the peer declares ``geo_city``.
+                if not exact_place_only and c_pid and c_city and len(capsules) < bounded_limit and geo_pc.accepts("geo_city"):
                     city_kwargs: dict[str, Any] = {
                         "user_id": resolved_uid,
                         "geo_city": c_city,
@@ -1592,6 +1624,7 @@ class MemoryBridge:
                                         fallback_city=c_city,
                                         fallback_room_name=c_room,
                                         fallback_furniture=c_furn,
+                                        match_scope="city",
                                     )
                                 )
                         except asyncio.TimeoutError:
@@ -1601,14 +1634,14 @@ class MemoryBridge:
                             mc_degraded_error = True
                             logger.debug("memory_companion city geo fallback skipped: %s", exc)
 
-            # 2. Semantic + FTS recall via MemoryCompanionBridge.search (matches natural chat memories!)
+            # 2. Semantic + FTS recall via MemoryCompanionBridge.search (skipped when exact_place_only=True!)
             search_pc = caps.get("search")
             query_terms: list[str] = []
             for term in (c_city, c_place, c_room, c_furn):
                 if term and term not in query_terms:
                     query_terms.append(term)
             query_text = " ".join(query_terms).strip()
-            if search_pc is not None and query_text and len(capsules) < bounded_limit:
+            if not exact_place_only and search_pc is not None and query_text and len(capsules) < bounded_limit:
                 session_ctx: dict[str, Any] = {"scope": "private"}
                 if resolved_uid:
                     session_ctx["user_id"] = resolved_uid
@@ -1651,6 +1684,7 @@ class MemoryBridge:
                             fallback_city=c_city,
                             fallback_room_name=c_room,
                             fallback_furniture=c_furn,
+                            match_scope="search",
                         )
                     )
 
@@ -1699,6 +1733,7 @@ class MemoryBridge:
                             fallback_city=c_city,
                             fallback_room_name=c_room,
                             fallback_furniture=c_furn,
+                            match_scope="place",
                         )
                     )
 
@@ -1710,10 +1745,139 @@ class MemoryBridge:
                     self._location_cache.pop(oldest_key, None)
                 self._location_cache[cache_key] = (now, [dict(item) for item in final_items])
                 if c_pid:
-                    self._location_cache[
-                        ("place_sync", resolved_uid, env["bot_id"], env["persona_id"], c_rid, c_wid, c_pid)
-                    ] = (
-                        now,
-                        [dict(item) for item in final_items],
-                    )
+                    # Only write strictly exact-place items into place_sync cache (prevent city/search pollution!)
+                    exact_items = [
+                        dict(item)
+                        for item in final_items
+                        if item.get("match_scope") == "place"
+                        and (not item.get("place_id") or item.get("place_id") == c_pid)
+                    ]
+                    if exact_items or exact_place_only:
+                        self._location_cache[
+                            ("place_sync", resolved_uid, env["bot_id"], env["persona_id"], c_rid, c_wid, c_pid)
+                        ] = (
+                            now,
+                            exact_items,
+                        )
         return final_items
+
+    async def stage_atlas_jump(
+        self,
+        *,
+        geo_place_id: str = "",
+        place_name: str = "",
+        memory_id: str = "",
+        world_id: str = "",
+        view: str = "atlas",
+        tab: str = "vector",
+        dim: str = "3d",
+        ttl_seconds: float = 120.0,
+        scope: str = "private",
+        user_id: str = "",
+    ) -> dict[str, Any]:
+        """Stage an in-process 3D memory atlas navigation intent via weak-coupled duck typing.
+
+        Degrades gracefully (zero error) when ``astrbot_plugin_memory_companion`` is not
+        installed or is an older version without ``set_pending_atlas_intent``.
+        """
+        norm_scope = (scope or "private").strip().lower() or "private"
+        clean_view = _clean_str(view or "atlas", 24) or "atlas"
+        clean_tab = _clean_str(tab or "vector", 24) or "vector"
+        clean_dim = _clean_str(dim or "3d", 16) or "3d"
+        clean_place_id = _clean_str(geo_place_id, 96)
+        clean_place_name = _clean_str(place_name, 80)
+        clean_memory_id = _clean_str(memory_id, 96)
+        clean_world_id = _clean_str(world_id, 96)
+        clean_uid = _clean_str(user_id or current_scope()[0] or "", 64)
+        clamped_ttl = max(15.0, min(600.0, float(ttl_seconds or 120.0)))
+
+        query: dict[str, str] = {
+            "view": clean_view,
+            "tab": clean_tab,
+            "dim": clean_dim,
+        }
+        if clean_place_id:
+            query["geo_place_id"] = clean_place_id
+        if clean_place_name:
+            query["place_name"] = clean_place_name
+        if clean_memory_id:
+            query["memory_id"] = clean_memory_id
+        if clean_world_id:
+            query["world_id"] = clean_world_id
+
+        base_resp: dict[str, Any] = {
+            "ok": True,
+            "installed": False,
+            "intent_staged": False,
+            "matched_count": None,
+            "target_plugin": "astrbot_plugin_memory_companion",
+            "target_page": "记忆面板",
+            "query": query,
+        }
+
+        external_bridge = self.get_external_bridge()
+        if not self._is_external_bridge_usable(external_bridge):
+            base_resp["matched_count"] = 0
+            return base_resp
+
+        base_resp["installed"] = True
+        if norm_scope != "private":
+            base_resp["matched_count"] = 0
+            return base_resp
+
+        intent_payload: dict[str, Any] = {
+            **query,
+            "source": SOURCE_SURFACE,
+        }
+        if clean_uid:
+            intent_payload["user_id"] = clean_uid
+
+        # Duck-type across bridge / underlying service / plugin (newest first, fallback alias)
+        candidates = (
+            external_bridge,
+            getattr(external_bridge, "_service", None),
+            getattr(external_bridge, "service", None),
+            getattr(external_bridge, "_plugin", None),
+        )
+        target_fn: Any = None
+        for obj in candidates:
+            if obj is None:
+                continue
+            for method_name in ("set_pending_atlas_intent", "stage_navigation_intent"):
+                fn = getattr(obj, method_name, None)
+                if callable(fn):
+                    target_fn = fn
+                    break
+            if target_fn is not None:
+                break
+
+        if target_fn is None:
+            return base_resp
+
+        try:
+            call_kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(target_fn)
+                if "ttl_seconds" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    call_kwargs["ttl_seconds"] = clamped_ttl
+            except (TypeError, ValueError):
+                pass
+            raw_res = target_fn(intent_payload, **call_kwargs)
+            if inspect.isawaitable(raw_res):
+                raw_res = await asyncio.wait_for(raw_res, timeout=DEFAULT_BRIDGE_READ_TIMEOUT)
+            if isinstance(raw_res, Mapping):
+                if raw_res.get("ok") is False:
+                    return base_resp
+                base_resp["intent_staged"] = True
+                mc = raw_res.get("matched_count")
+                if isinstance(mc, (int, float)) and not isinstance(mc, bool):
+                    base_resp["matched_count"] = max(0, int(mc))
+                if raw_res.get("intent_id"):
+                    base_resp["intent_id"] = str(raw_res["intent_id"])[:64]
+            elif raw_res is not False:
+                base_resp["intent_staged"] = True
+        except Exception as exc:
+            logger.debug("memory_companion set_pending_atlas_intent degraded safely: %s", exc)
+        return base_resp

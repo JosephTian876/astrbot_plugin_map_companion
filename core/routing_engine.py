@@ -543,28 +543,37 @@ class RoutePlan:
         }
 
 
-def _extract_weather_code_temp(weather: WeatherInfo | Mapping[str, Any] | None) -> tuple[str, float | None]:
+def _extract_weather_code_temp(
+    weather: WeatherInfo | Mapping[str, Any] | None,
+) -> tuple[str, float | None, int]:
+    """Extract ``(canonical_code, temperature_c, adverse_level)`` strictly via WMO / canonical code."""
     if weather is None:
-        return "", None
+        return "", None, 0
     if isinstance(weather, WeatherInfo):
-        return str(weather.code or "").strip().lower(), float(weather.temperature_c)
+        adv = int(weather.adverse_level if weather.adverse_level is not None else 0)
+        return str(weather.code or "").strip().lower(), float(weather.temperature_c), adv
     if isinstance(weather, Mapping):
+        from .weather_service import normalize_wmo_weather_code, wmo_adverse_level, wmo_code_to_meta
+
         code = str(weather.get("code") or weather.get("condition_code") or "").strip().lower()
-        cond = str(weather.get("condition") or "").strip().lower()
-        if not code:
-            if any(k in cond for k in ("暴雪", "大雪", "blizzard", "snow")):
-                code = "snow_heavy" if ("暴" in cond or "大" in cond) else "snow"
-            elif any(k in cond for k in ("暴雨", "大雨", "雷", "storm")):
-                code = "rain_heavy"
-            elif any(k in cond for k in ("雨", "rain")):
-                code = "rain"
+        wmo = normalize_wmo_weather_code(weather.get("weather_code"))
+        if not code and wmo is not None:
+            code = wmo_code_to_meta(wmo)[0]
+        raw_adv = weather.get("adverse_level")
+        if raw_adv is not None and not isinstance(raw_adv, bool):
+            try:
+                adv = max(0, min(3, int(raw_adv)))
+            except (TypeError, ValueError):
+                adv = wmo_adverse_level(wmo)
+        else:
+            adv = wmo_adverse_level(wmo)
         temp_val = weather.get("temperature_c")
         try:
             temp = float(temp_val) if temp_val is not None else None
         except Exception:
             temp = None
-        return code, temp
-    return "", None
+        return code, temp, adv
+    return "", None, 0
 
 
 def _phase_kind_for_mode(mode: str) -> str:
@@ -671,8 +680,12 @@ class RoutingEngine:
         if distance_km >= 55.0:
             return "rail"
 
-        w_code, w_temp = _extract_weather_code_temp(weather)
-        is_adverse = (w_code in ADVERSE_TRANSIT_WEATHER_CODES) or (w_temp is not None and w_temp <= -4.0)
+        w_code, w_temp, w_adverse_level = _extract_weather_code_temp(weather)
+        is_adverse = (
+            (w_adverse_level >= 2)
+            or (w_code in ADVERSE_TRANSIT_WEATHER_CODES)
+            or (w_temp is not None and w_temp <= -4.0)
+        )
 
         is_late_night = False
         if local_hour is not None:
@@ -682,13 +695,14 @@ class RoutingEngine:
             except Exception:
                 is_late_night = False
 
-        tags_low = " ".join(str(t or "").strip().lower() for t in (persona_tags or ()))
+        # Authoritative structured budget_tier + canonical ASCII enum tags only (zero Chinese tag guessing)
+        tag_set = {str(t or "").strip().lower() for t in (persona_tags or ()) if str(t or "").strip()}
         budget = str(budget_tier or "").strip().lower()
-        is_frugal = budget in ("frugal", "student", "budget", "low") or any(
-            k in tags_low for k in ("student", "frugal", "学生", "节俭", "骑行", "慢行")
+        is_frugal = budget in ("frugal", "student", "budget", "low") or bool(
+            tag_set.intersection(("student", "frugal", "budget", "cycling"))
         )
-        is_luxury = budget in ("luxury", "touring", "comfort", "high") or any(
-            k in tags_low for k in ("luxury", "vip", "touring", "专车", "优雅", "巡演")
+        is_luxury = budget in ("luxury", "touring", "comfort", "high") or bool(
+            tag_set.intersection(("luxury", "vip", "touring", "first_class", "comfort"))
         )
 
         # Base mode by distance + persona/budget

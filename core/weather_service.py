@@ -136,22 +136,102 @@ _CITY_TO_CANON: dict[str, str] = {
     alias: group[0] for group in _CITY_CANONICAL_GROUPS for alias in group
 }
 
-_HOST_CONDITION_RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
-    (("雷暴", "强雷", "冰雹", "thunderstorm", "storm", "hail"), "thunderstorm", "storm"),
-    (("雷阵雨", "雷雨"), "thunderstorm", "storm"),
-    (("暴雪", "大雪", "heavy snow", "blizzard"), "snow_heavy", "snow"),
-    (("中雪", "阵雪", "snow"), "snow", "snow"),
-    (("小雪", "雪粒", "微雪", "light snow"), "snow_light", "snow"),
-    (("冻雨", "雨夹雪", "sleet"), "sleet", "rain"),
-    (("暴雨", "大雨", "强阵雨", "heavy rain"), "rain_heavy", "rain"),
-    (("中雨", "中阵雨", "细雨", "rain"), "rain", "rain"),
-    (("小雨", "微雨", "毛毛雨", "阵雨", "light rain", "drizzle", "shower"), "rain_light", "rain"),
-    (("浓雾", "大雾", "薄雾", "冻雾", "雾", "霾", "fog", "mist", "haze"), "fog", "fog"),
-    (("阴", "overcast"), "overcast", "cloud"),
-    (("晴间多云", "多云转晴", "少云", "晴间少云", "partly cloudy", "mostly clear", "few clouds"), "partly_cloudy", "cloud"),
-    (("多云", "cloudy", "broken clouds", "scattered clouds"), "partly_cloudy", "cloud"),
-    (("晴朗", "晴", "clear", "sunny"), "clear", "sun"),
-)
+# Canonical ASCII weather code table ONLY (zero Chinese condition text guessing).
+_CANONICAL_WEATHER_CODE_META: dict[str, tuple[str, str, int, int]] = {
+    # canonical_code -> (normalized_code, icon, representative_wmo, adverse_level)
+    "clear": ("clear", "sun", 0, 0),
+    "sunny": ("clear", "sun", 0, 0),
+    "mainly_clear": ("clear", "sun", 1, 0),
+    "partly_cloudy": ("partly_cloudy", "cloud", 2, 0),
+    "cloudy": ("partly_cloudy", "cloud", 2, 0),
+    "overcast": ("overcast", "cloud", 3, 0),
+    "fog": ("fog", "fog", 45, 1),
+    "mist": ("fog", "fog", 45, 1),
+    "haze": ("fog", "fog", 45, 1),
+    "drizzle": ("rain_light", "rain", 51, 1),
+    "light_rain": ("rain_light", "rain", 61, 1),
+    "rain_light": ("rain_light", "rain", 61, 1),
+    "showers": ("rain", "rain", 80, 2),
+    "rain": ("rain", "rain", 63, 2),
+    "heavy_rain": ("rain_heavy", "rain", 65, 3),
+    "rain_heavy": ("rain_heavy", "rain", 65, 3),
+    "sleet": ("sleet", "rain", 66, 2),
+    "freezing_rain": ("sleet", "rain", 66, 2),
+    "light_snow": ("snow_light", "snow", 71, 2),
+    "snow_light": ("snow_light", "snow", 71, 2),
+    "snow": ("snow", "snow", 73, 2),
+    "heavy_snow": ("snow_heavy", "snow", 75, 3),
+    "snow_heavy": ("snow_heavy", "snow", 75, 3),
+    "blizzard": ("snow_heavy", "snow", 75, 3),
+    "thunderstorm": ("thunderstorm", "storm", 95, 3),
+    "storm": ("thunderstorm", "storm", 95, 3),
+    "hail": ("thunderstorm", "storm", 96, 3),
+    "typhoon": ("thunderstorm", "storm", 99, 3),
+    "squall": ("thunderstorm", "storm", 95, 3),
+}
+
+
+def normalize_wmo_weather_code(raw: Any) -> int | None:
+    """Parse an authoritative WMO weather code integer (0..99), else ``None``."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if 0 <= raw <= 99 else None
+    if isinstance(raw, float):
+        if raw != raw:
+            return None
+        iv = int(raw)
+        return iv if 0 <= iv <= 99 and float(iv) == raw else None
+    txt = str(raw).strip()
+    if not txt or not txt.isdigit():
+        return None
+    iv = int(txt)
+    return iv if 0 <= iv <= 99 else None
+
+
+def wmo_adverse_level(weather_code: int | None) -> int:
+    """Map standard WMO weather_code (0..99) to normalized severity ``0..3``."""
+    wc = normalize_wmo_weather_code(weather_code)
+    if wc is None:
+        return 0
+    if wc in (0, 1, 2, 3):
+        return 0
+    if wc in (45, 48, 51, 53, 55, 56, 57, 61, 80):
+        return 1
+    if wc in (63, 66, 71, 73, 77, 81, 85):
+        return 2
+    if wc in (65, 67, 75, 82, 86, 95, 96, 99):
+        return 3
+    if wc >= 95:
+        return 3
+    if wc >= 70:
+        return 2
+    if wc >= 50:
+        return 1
+    return 0
+
+
+def wmo_code_to_meta(weather_code: int) -> tuple[str, str, str]:
+    """Return ``(canonical_code, condition_zh, icon)`` for any standard WMO code (0..99)."""
+    if weather_code in _WMO_MAP:
+        return _WMO_MAP[weather_code]
+    if weather_code >= 95:
+        return ("thunderstorm", "雷阵雨", "storm")
+    if weather_code >= 85:
+        return ("snow", "阵雪", "snow")
+    if weather_code >= 80:
+        return ("rain", "阵雨", "rain")
+    if weather_code >= 70:
+        return ("snow", "降雪", "snow")
+    if weather_code >= 60:
+        return ("rain", "降雨", "rain")
+    if weather_code >= 50:
+        return ("rain_light", "毛毛雨", "rain")
+    if weather_code >= 40:
+        return ("fog", "雾", "fog")
+    if weather_code >= 2:
+        return ("partly_cloudy", "多云", "cloud")
+    return ("clear", "晴朗", "sun")
 
 
 def _normalize_weather_city(raw: str | None) -> str:
@@ -227,12 +307,35 @@ def _parse_observed_utc(raw: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _classify_host_weather_condition(condition: str, raw_code: str = "") -> tuple[str, str]:
-    hay = f"{condition} {raw_code}".strip().lower()
-    for tokens, code, icon in _HOST_CONDITION_RULES:
-        if any(tok in hay for tok in tokens):
-            return code, icon
-    return "partly_cloudy", "cloud"
+def _classify_host_weather_condition(
+    condition: str,
+    raw_code: Any = "",
+    *,
+    weather_code: Any = None,
+) -> tuple[str, str, int | None, int]:
+    """Resolve ``(code, icon, wmo_code, adverse_level)`` strictly via WMO code or canonical ASCII code.
+
+    ZERO free-text Chinese condition guessing: unknown/unstructured labels Fail Open to
+    ``("partly_cloudy", "cloud", None, 0)``.
+    """
+    wmo = normalize_wmo_weather_code(weather_code)
+    if wmo is None:
+        wmo = normalize_wmo_weather_code(raw_code)
+    if wmo is not None:
+        canon_code, _cond_zh, icon = wmo_code_to_meta(wmo)
+        return canon_code, icon, wmo, wmo_adverse_level(wmo)
+
+    raw_ascii = str(raw_code or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if raw_ascii in _CANONICAL_WEATHER_CODE_META:
+        canon_code, icon, rep_wmo, adv = _CANONICAL_WEATHER_CODE_META[raw_ascii]
+        return canon_code, icon, rep_wmo, adv
+
+    cond_ascii = str(condition or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if cond_ascii in _CANONICAL_WEATHER_CODE_META:
+        canon_code, icon, rep_wmo, adv = _CANONICAL_WEATHER_CODE_META[cond_ascii]
+        return canon_code, icon, rep_wmo, adv
+
+    return "partly_cloudy", "cloud", None, 0
 
 
 def weather_info_from_host_snapshot(
@@ -273,8 +376,9 @@ def weather_info_from_host_snapshot(
         or host_weather.get("text")
         or ""
     ).strip()
-    raw_code = str(host_weather.get("code") or host_weather.get("weather_code") or "").strip()
-    if not condition and not raw_code:
+    raw_wmo = normalize_wmo_weather_code(host_weather.get("weather_code"))
+    raw_code = str(host_weather.get("code") or host_weather.get("condition_code") or "").strip()
+    if raw_wmo is None and not raw_code and not condition:
         return None
 
     eff_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -302,7 +406,19 @@ def weather_info_from_host_snapshot(
     ):
         return None
 
-    code, icon = _classify_host_weather_condition(condition, raw_code)
+    code, icon, resolved_wmo, resolved_adv = _classify_host_weather_condition(
+        condition,
+        raw_code,
+        weather_code=raw_wmo,
+    )
+    explicit_adv = host_weather.get("adverse_level")
+    if explicit_adv is not None and not isinstance(explicit_adv, bool):
+        try:
+            resolved_adv = max(0, min(3, int(explicit_adv)))
+        except (TypeError, ValueError):
+            pass
+    if not condition and resolved_wmo is not None:
+        condition = wmo_code_to_meta(resolved_wmo)[1]
     time_info = get_local_time_info(tz_name, eff_now)
     solar_phase = str(time_info["solar_phase"])
     if icon == "sun" and solar_phase in ("night", "blue_hour"):
@@ -321,7 +437,7 @@ def weather_info_from_host_snapshot(
     source = f"host:{provider}" if provider else "host_snapshot"
     return WeatherInfo(
         code=code,
-        condition=condition or raw_code,
+        condition=condition or raw_code or "多云",
         temperature_c=temp_c,
         humidity_pct=max(0, min(100, hum)),
         wind_kph=max(0.0, wind),
@@ -329,6 +445,8 @@ def weather_info_from_host_snapshot(
         solar_phase=solar_phase,
         source=source,
         fetched_at=obs_dt.isoformat(timespec="seconds"),
+        weather_code=resolved_wmo,
+        adverse_level=resolved_adv,
     )
 
 
@@ -491,6 +609,8 @@ class WeatherService:
                 solar_phase=solar_phase,
                 source=cached.source,
                 fetched_at=cached.fetched_at,
+                weather_code=cached.weather_code,
+                adverse_level=cached.adverse_level,
             )
         return self.build_offline_fallback(
             lat=lat,
@@ -588,8 +708,9 @@ class WeatherService:
         current = data.get("current")
         if not isinstance(current, dict):
             return None
-        wmo = int(current.get("weather_code", 0) or 0)
-        code, condition, icon = _WMO_MAP.get(wmo, ("partly_cloudy", "多云", "cloud"))
+        wmo = normalize_wmo_weather_code(current.get("weather_code"))
+        eff_wmo = wmo if wmo is not None else 2
+        code, condition, icon = wmo_code_to_meta(eff_wmo)
         if icon == "sun" and solar_phase in ("night", "blue_hour"):
             icon = "moon"
         return WeatherInfo(
@@ -602,6 +723,8 @@ class WeatherService:
             solar_phase=solar_phase,
             source="open-meteo",
             fetched_at=utc_now_iso(),
+            weather_code=eff_wmo,
+            adverse_level=wmo_adverse_level(eff_wmo),
         )
 
     @staticmethod
@@ -622,11 +745,11 @@ class WeatherService:
 
         if world_mode == "custom":
             profiles = [
-                ("rain_light", "微雨", 16.0, 76, 9.0, "rain"),
-                ("partly_cloudy", "清风多云", 18.0, 62, 10.0, "cloud"),
-                ("clear", "朗晴微风", 19.5, 54, 7.5, "sun"),
+                ("rain_light", "微雨", 16.0, 76, 9.0, "rain", 61),
+                ("partly_cloudy", "清风多云", 18.0, 62, 10.0, "cloud", 2),
+                ("clear", "朗晴微风", 19.5, 54, 7.5, "sun", 0),
             ]
-            code, cond, temp, hum, wind, icon = profiles[digest % len(profiles)]
+            code, cond, temp, hum, wind, icon, wmo = profiles[digest % len(profiles)]
             if icon == "sun" and solar_phase in ("night", "blue_hour"):
                 icon = "moon"
             return WeatherInfo(
@@ -638,6 +761,8 @@ class WeatherService:
                 icon=icon,
                 solar_phase=solar_phase,
                 source="fallback",
+                weather_code=wmo,
+                adverse_level=wmo_adverse_level(wmo),
             )
 
         # Generic latitude + climate-zone + season estimate (100% city-agnostic)
@@ -653,20 +778,13 @@ class WeatherService:
 
         temp = round(base_temp + ((digest % 7) - 3) * 0.7, 1)
         if temp <= 0.5:
-            code, cond, hum, wind, icon = ("snow_light", "小雪", 76, 11.0, "snow")
-        elif "海" in city or "coastal" in city_lower or "bay" in city_lower or "harbor" in city_lower:
-            if digest % 4 == 0:
-                code, cond, hum, wind, icon = ("rain_light", "海风细雨", 78, 14.0, "rain")
-            elif digest % 2 == 0:
-                code, cond, hum, wind, icon = ("partly_cloudy", "海风多云", 66, 13.0, "cloud")
-            else:
-                code, cond, hum, wind, icon = ("clear", "晴朗微风", 58, 11.0, "sun")
+            code, cond, hum, wind, icon, wmo = ("snow_light", "小雪", 76, 11.0, "snow", 71)
         elif digest % 5 == 0:
-            code, cond, hum, wind, icon = ("rain_light", "小雨", 79, 12.0, "rain")
+            code, cond, hum, wind, icon, wmo = ("rain_light", "小雨", 79, 12.0, "rain", 61)
         elif digest % 2 == 0:
-            code, cond, hum, wind, icon = ("partly_cloudy", "多云", 62, 10.0, "cloud")
+            code, cond, hum, wind, icon, wmo = ("partly_cloudy", "多云", 62, 10.0, "cloud", 2)
         else:
-            code, cond, hum, wind, icon = ("clear", "晴朗", 54, 8.0, "sun")
+            code, cond, hum, wind, icon, wmo = ("clear", "晴朗", 54, 8.0, "sun", 0)
 
         if icon == "sun" and solar_phase in ("night", "blue_hour"):
             icon = "moon"
@@ -681,4 +799,6 @@ class WeatherService:
             solar_phase=solar_phase,
             source="fallback",
             fetched_at=utc_now_iso(),
+            weather_code=wmo,
+            adverse_level=wmo_adverse_level(wmo),
         )

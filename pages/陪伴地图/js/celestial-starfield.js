@@ -1,11 +1,15 @@
 /**
- * 陪伴地图 v2.4.1 · 影院级真 3D 天球星空引擎 (零模糊大圆斑 · 锐利针尖星海 + 细腻银河星尘)
+ * 陪伴地图 v3.4.0 · 影院级真 3D 天球星空引擎 (WebGL2 Point-Sprite + 零缩放重绘 + 零同步回流)
  * ----------------------------------------------------------------------------
- * - 彻底移除任何大半径圆形光斑 / 污渍状 radialGradient，仅绘制天文级针尖恒星与微粒银河星尘：
+ * - 彻底移除任何大半径圆形光斑 / 污渍状径向圆，仅绘制天文级锐利针尖恒星与微细银河星尘：
  *   * 真实 J2000 导航亮星与标志星座（猎户座、北斗七星、仙后座、南十字座、天狼星、北极星等）
  *   * 细密多点银河星尘带（沿 62.9° 银道面 + 真实暗尘裂隙密度调制，680+ 微细星尘针尖点）
- *   * 顶级亮星仅附带极纤细 3.5px 十字星芒，锐利通透如望远镜摄影
- * - 跟随 MapLibre 3D 地球实时相机 (lng, lat, bearing, pitch, zoom) 同步 3D 球面刚体旋转 (< 0.45ms/帧)。
+ *   * 顶级亮星仅附带极纤细 3.5px 十字光学星芒，锐利通透如望远镜摄影
+ * - 零画质妥协性能升维：
+ *   * 优先启用 WebGL2 Point-Sprite 单次静态 VBO 渲染（1,365 颗星 1 DrawCall，0 CPU 投影循环）
+ *   * 优雅回退至零重绘 2D 缓存画布（支持无 WebGL2 环境与单测）
+ *   * 缓存签名 `sig` 彻底移出 `cam.zoom`：`z < 4.6` 纯滚轮缩放 0 重绘；`4.6..5.8` 纯 GPU `opacity` 淡出
+ *   * 尺寸严格由 `ResizeObserver` 缓存，热路径 0 次 `clientWidth/clientHeight` 同步布局回流
  * - 城市缩放 (zoom > 5.8) 自动 0.0 ms/帧 休眠。
  */
 
@@ -122,10 +126,8 @@ export function buildCelestialCatalog() {
   const { u, v } = buildBasisFromNormal(GAL_N);
   for (let i = 0; i < milkyCount; i += 1) {
     const lon = rand() * Math.PI * 2;
-    // 自然双峰宽度：核心细密星尘 + 边缘柔和散落
     const spread = i % 3 === 0 ? 0.065 : 0.135;
     let lat = (rand() + rand() + rand() - 1.5) * spread;
-    // 真实银河中心暗尘裂隙微调制，营造自然丝绸层次感
     const rift = Math.sin(lon * 2.0 + 0.7) * 0.018;
     if (Math.abs(lat - rift) < 0.012 && rand() < 0.45) {
       lat += (lat >= rift ? 1 : -1) * (0.014 + rand() * 0.025);
@@ -138,7 +140,6 @@ export function buildCelestialCatalog() {
     sy[idx] = cLat * (cLon * u[1] + sLon * v[1]) + sLat * GAL_N[1];
     sz[idx] = cLat * (cLon * u[2] + sLon * v[2]) + sLat * GAL_N[2];
     const b = Math.pow(rand(), 1.8);
-    // 银河微星严格控制在 0.42px–0.92px 针尖微粒，绝对无任何大圆雾斑
     sr[idx] = 0.42 + b * 0.50;
     const densityBoost = 0.8 + 0.25 * Math.cos(lon - 1.4);
     sa[idx] = Math.min(0.62, (0.11 + b * 0.36) * densityBoost);
@@ -151,6 +152,116 @@ export function buildCelestialCatalog() {
 }
 
 const SHARED_CATALOG = buildCelestialCatalog();
+
+/**
+ * 打包全天球 1,365 颗恒星为 WebGL2 单静态 VBO（每星 7 floats = 28B，总计仅 38 KB 显存）。
+ * 布局：[dirX, dirY, dirZ, radiusPx, baseAlpha, colorIndex, glowFlag]
+ */
+export function buildStarfieldVertexBuffer(catalog = SHARED_CATALOG) {
+  const { totalStars, sx, sy, sz, sr, sa, sc, sg } = catalog;
+  const buf = new Float32Array(totalStars * 7);
+  for (let i = 0; i < totalStars; i += 1) {
+    const o = i * 7;
+    buf[o] = sx[i];
+    buf[o + 1] = sy[i];
+    buf[o + 2] = sz[i];
+    buf[o + 3] = sr[i];
+    buf[o + 4] = sa[i];
+    buf[o + 5] = sc[i];
+    buf[o + 6] = sg[i];
+  }
+  return buf;
+}
+
+export const STARFIELD_VS = `#version 300 es
+precision highp float;
+
+in vec3 a_dir;
+in vec4 a_meta;
+
+uniform vec3 u_basisR;
+uniform vec3 u_basisU;
+uniform vec3 u_basisZ;
+uniform vec2 u_viewport;
+uniform float u_focal;
+uniform float u_dpr;
+
+out vec3 v_color;
+out float v_alpha;
+out float v_glow;
+out float v_radiusPx;
+
+vec3 spectralColor(float idx) {
+  if (idx < 0.5) return vec3(0.812, 0.902, 1.000);
+  if (idx < 1.5) return vec3(0.965, 0.976, 1.000);
+  if (idx < 2.5) return vec3(1.000, 0.973, 0.925);
+  if (idx < 3.5) return vec3(1.000, 0.894, 0.722);
+  return vec3(1.000, 0.816, 0.659);
+}
+
+void main() {
+  float cz = dot(a_dir, u_basisZ);
+  if (cz <= 0.04) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    v_alpha = 0.0;
+    v_glow = 0.0;
+    v_radiusPx = 0.0;
+    v_color = vec3(1.0);
+    return;
+  }
+  float cx = dot(a_dir, u_basisR);
+  float cy = dot(a_dir, u_basisU);
+  float inv = u_focal / (0.68 + cz);
+  float px = u_viewport.x * 0.5 + cx * inv;
+  float py = u_viewport.y * 0.5 - cy * inv;
+  vec2 ndc = vec2((px / max(1.0, u_viewport.x)) * 2.0 - 1.0, 1.0 - (py / max(1.0, u_viewport.y)) * 2.0);
+  gl_Position = vec4(ndc, 0.0, 1.0);
+
+  float r = a_meta.x;
+  float glow = a_meta.w;
+  float spriteCssPx = glow > 0.5 ? max(7.0, r * 5.2) : max(1.5, r * 2.6);
+  gl_PointSize = clamp(spriteCssPx * u_dpr, 1.25, 24.0);
+
+  v_color = spectralColor(a_meta.z);
+  v_alpha = clamp(a_meta.y * (0.68 + 0.32 * cz), 0.0, 1.0);
+  v_glow = glow;
+  v_radiusPx = r;
+}
+`;
+
+export const STARFIELD_FS = `#version 300 es
+precision highp float;
+
+in vec3 v_color;
+in float v_alpha;
+in float v_glow;
+in float v_radiusPx;
+
+out vec4 fragColor;
+
+void main() {
+  if (v_alpha <= 0.004) discard;
+  vec2 p = gl_PointCoord * 2.0 - 1.0;
+  float d = length(p);
+
+  float shape = 0.0;
+  if (v_glow > 0.5) {
+    float core = 1.0 - smoothstep(0.18, 0.36, d);
+    float spikeH = (1.0 - smoothstep(0.03, 0.095, abs(p.y))) * (1.0 - smoothstep(0.18, 0.96, abs(p.x)));
+    float spikeV = (1.0 - smoothstep(0.03, 0.095, abs(p.x))) * (1.0 - smoothstep(0.18, 0.96, abs(p.y)));
+    float halo = (1.0 - smoothstep(0.24, 0.82, d)) * 0.14;
+    shape = clamp(core + max(spikeH, spikeV) * 0.36 + halo, 0.0, 1.0);
+  } else {
+    float edge = v_radiusPx <= 1.05 ? 0.55 : 0.72;
+    shape = 1.0 - smoothstep(edge * 0.42, edge, d);
+  }
+
+  float a = shape * v_alpha;
+  if (a <= 0.004) discard;
+  fragColor = vec4(v_color * a, a);
+}
+`;
 
 /**
  * 构建由地球相机状态 (lng, lat, bearing, pitch) 决定的 3x3 天球观测基底矩阵。
@@ -201,96 +312,269 @@ export function projectCelestialPoint(x, y, z, basis, width, height, focal) {
   return { px, py, cz };
 }
 
+function initWebGl2Starfield(canvas) {
+  let gl = null;
+  try {
+    gl = canvas.getContext?.("webgl2", {
+      alpha: true,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      powerPreference: "low-power",
+    });
+  } catch (_) {
+    gl = null;
+  }
+  if (!gl || typeof gl.createShader !== "function" || typeof gl.drawArrays !== "function") return null;
+
+  try {
+    const compile = (type, src) => {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        gl.deleteShader(sh);
+        return null;
+      }
+      return sh;
+    };
+    const vs = compile(gl.VERTEX_SHADER, STARFIELD_VS);
+    const fs = compile(gl.FRAGMENT_SHADER, STARFIELD_FS);
+    if (!vs || !fs) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      return null;
+    }
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      gl.deleteProgram(prog);
+      return null;
+    }
+
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, buildStarfieldVertexBuffer(SHARED_CATALOG), gl.STATIC_DRAW);
+
+    const locs = {
+      a_dir: gl.getAttribLocation(prog, "a_dir"),
+      a_meta: gl.getAttribLocation(prog, "a_meta"),
+      u_basisR: gl.getUniformLocation(prog, "u_basisR"),
+      u_basisU: gl.getUniformLocation(prog, "u_basisU"),
+      u_basisZ: gl.getUniformLocation(prog, "u_basisZ"),
+      u_viewport: gl.getUniformLocation(prog, "u_viewport"),
+      u_focal: gl.getUniformLocation(prog, "u_focal"),
+      u_dpr: gl.getUniformLocation(prog, "u_dpr"),
+    };
+
+    const draw = (basis, width, height, dpr, isLite) => {
+      const physW = Math.max(1, Math.round(width * dpr));
+      const physH = Math.max(1, Math.round(height * dpr));
+      gl.viewport(0, 0, physW, physH);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      gl.useProgram(prog);
+      if (locs.u_basisR) gl.uniform3f(locs.u_basisR, basis.rx, basis.ry, basis.rz);
+      if (locs.u_basisU) gl.uniform3f(locs.u_basisU, basis.ux, basis.uy, basis.uz);
+      if (locs.u_basisZ) gl.uniform3f(locs.u_basisZ, basis.zx, basis.zy, basis.zz);
+      if (locs.u_viewport) gl.uniform2f(locs.u_viewport, width, height);
+      if (locs.u_focal) gl.uniform1f(locs.u_focal, Math.max(width, height) * 0.72);
+      if (locs.u_dpr) gl.uniform1f(locs.u_dpr, dpr);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      const stride = 7 * 4;
+      if (locs.a_dir >= 0) {
+        gl.enableVertexAttribArray(locs.a_dir);
+        gl.vertexAttribPointer(locs.a_dir, 3, gl.FLOAT, false, stride, 0);
+      }
+      if (locs.a_meta >= 0) {
+        gl.enableVertexAttribArray(locs.a_meta);
+        gl.vertexAttribPointer(locs.a_meta, 4, gl.FLOAT, false, stride, 12);
+      }
+
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      const count = isLite ? Math.ceil(SHARED_CATALOG.totalStars * 0.52) : SHARED_CATALOG.totalStars;
+      gl.drawArrays(gl.POINTS, 0, count);
+    };
+
+    const dispose = () => {
+      try { gl.deleteBuffer(vbo); } catch (_) {}
+      try { gl.deleteProgram(prog); } catch (_) {}
+    };
+
+    return { gl, draw, dispose };
+  } catch (_) {
+    return null;
+  }
+}
+
 /**
- * 在地球底层挂载随相机 3D 实时旋转的针尖星空画布（无独立空转 rAF，仅随相机变化重绘）。
+ * 在地球底层挂载随相机 3D 实时旋转的针尖星空画布（优先 WebGL2 Point-Sprite，零缩放重绘、零同步回流）。
  */
 export function attachCelestialStarfield(worldLayerEl, { liteMode = false } = {}) {
-  if (!worldLayerEl || typeof document === "undefined") {
-    return { updateCamera() {}, setActive() {}, setLite() {}, setZoom() {}, destroy() {} };
-  }
-  let canvas = worldLayerEl.querySelector(".mc-cosmos-stars-canvas");
+  const noop = {
+    updateCamera() {},
+    setActive() {},
+    setLite() {},
+    setZoom() {},
+    destroy() {},
+    getRenderBackend: () => "none",
+    getStats: () => ({ backend: "none", drawCalls: 0, skippedZoomRedraws: 0, width: 0, height: 0, totalStars: SHARED_CATALOG.totalStars }),
+  };
+  if (!worldLayerEl || typeof document === "undefined") return noop;
+
+  let canvas = worldLayerEl.querySelector?.(".mc-cosmos-stars-canvas");
   if (!canvas) {
     canvas = document.createElement("canvas");
     canvas.className = "mc-cosmos-stars-canvas";
-    canvas.setAttribute("aria-hidden", "true");
-    const backdrop = worldLayerEl.querySelector(".mc-globe-cosmos-backdrop");
+    canvas.setAttribute?.("aria-hidden", "true");
+    const backdrop = worldLayerEl.querySelector?.(".mc-globe-cosmos-backdrop");
     if (backdrop?.nextSibling) worldLayerEl.insertBefore(canvas, backdrop.nextSibling);
-    else worldLayerEl.prepend(canvas);
+    else worldLayerEl.prepend?.(canvas);
   }
-  const ctx = canvas.getContext?.("2d", { alpha: true });
-  if (!ctx) return { updateCamera() {}, setActive() {}, setLite() {}, setZoom() {}, destroy() {} };
+
+  let glRenderer = initWebGl2Starfield(canvas);
+  const ctx2d = glRenderer ? null : canvas.getContext?.("2d", { alpha: true });
+  if (!glRenderer && !ctx2d) return noop;
+
+  const backend = glRenderer ? "webgl2" : "2d";
 
   let active = false;
   let isLite = Boolean(liteMode);
+  // 尺寸仅在挂载时读取一次，后续完全由 ResizeObserver contentRect 驱动，热路径 0 次 clientWidth/Height 回流！
+  let cachedW = Math.max(1, Math.round(worldLayerEl.clientWidth || 960));
+  let cachedH = Math.max(1, Math.round(worldLayerEl.clientHeight || 640));
   let width = 0, height = 0, dpr = 1;
   let cam = { lng: 16.37, lat: 48.2, bearing: 0, pitch: 0, zoom: 2.2 };
   let lastSig = "";
+  let lastVisible = null;
+  let lastOpacityStr = "";
+  let drawCalls = 0;
+  let skippedZoomRedraws = 0;
 
-  const ensureSize = () => {
-    const w = Math.max(1, Math.round(worldLayerEl.clientWidth || 960));
-    const h = Math.max(1, Math.round(worldLayerEl.clientHeight || 640));
-    const targetDpr = Math.min(isLite ? 1 : 2, window.devicePixelRatio || 1);
-    if (width === w && height === h && dpr === targetDpr) return false;
-    width = w; height = h; dpr = targetDpr;
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const syncBufferSize = () => {
+    const devDpr = typeof window !== "undefined" ? (window.devicePixelRatio || 1) : 1;
+    const targetDpr = Math.min(isLite ? 1 : 2, devDpr);
+    if (width === cachedW && height === cachedH && dpr === targetDpr) return false;
+    width = cachedW;
+    height = cachedH;
+    dpr = targetDpr;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    if (ctx2d) ctx2d.setTransform?.(dpr, 0, 0, dpr, 0, 0);
     return true;
   };
 
-  const renderNow = (force = false) => {
-    const shouldShow = active && cam.zoom <= SLEEP_ZOOM;
-    canvas.classList.toggle("is-visible", shouldShow);
-    if (!shouldShow) return;
-
-    const resized = ensureSize();
-    const sig = `${cam.lng.toFixed(3)}|${cam.lat.toFixed(3)}|${cam.bearing.toFixed(2)}|${cam.pitch.toFixed(2)}|${cam.zoom.toFixed(2)}|${isLite ? 1 : 0}`;
-    if (!force && !resized && sig === lastSig) return;
-    lastSig = sig;
-
-    ctx.clearRect(0, 0, width, height);
-
-    const basis = computeCelestialBasis(cam);
+  const draw2dFallback = (basis) => {
+    ctx2d.clearRect(0, 0, width, height);
     const focal = Math.max(width, height) * 0.72;
-    const zoomFade = cam.zoom < 4.6 ? 1.0 : Math.max(0, 1 - (cam.zoom - 4.6) / (SLEEP_ZOOM - 4.6));
-    if (zoomFade <= 0.01) return;
-
-    // 全天球 1,360+ 锐利针尖恒星与微细银河星尘（零模糊圆斑 / 零大半径光晕）
     const { totalStars, sx, sy, sz, sr, sa, sc, sg } = SHARED_CATALOG;
     const step = isLite ? 2 : 1;
     for (let i = 0; i < totalStars; i += step) {
       const pt = projectCelestialPoint(sx[i], sy[i], sz[i], basis, width, height, focal);
       if (!pt) continue;
-      const alpha = Math.min(1, sa[i] * zoomFade * (0.68 + 0.32 * pt.cz));
+      const alpha = Math.min(1, sa[i] * (0.68 + 0.32 * pt.cz));
       const r = sr[i];
-      ctx.globalAlpha = alpha;
-      ctx.fillStyle = SPECTRAL_COLORS[sc[i]];
+      ctx2d.globalAlpha = alpha;
+      ctx2d.fillStyle = SPECTRAL_COLORS[sc[i]];
       if (r <= 1.05) {
         const size = Math.max(0.75, r * 1.25);
-        ctx.fillRect(pt.px - size * 0.5, pt.py - size * 0.5, size, size);
+        ctx2d.fillRect(pt.px - size * 0.5, pt.py - size * 0.5, size, size);
       } else {
-        ctx.beginPath();
-        ctx.arc(pt.px, pt.py, r, 0, Math.PI * 2);
-        ctx.fill();
+        ctx2d.beginPath();
+        ctx2d.arc(pt.px, pt.py, r, 0, Math.PI * 2);
+        ctx2d.fill();
         if (sg[i] === 1) {
-          // 仅顶级导航亮星附极纤细 3.5px 十字光学星芒，绝不产生脏水渍圆斑
-          ctx.globalAlpha = alpha * 0.34;
-          ctx.fillRect(pt.px - r * 2.4, pt.py - 0.3, r * 4.8, 0.6);
-          ctx.fillRect(pt.px - 0.3, pt.py - r * 2.4, 0.6, r * 4.8);
-          ctx.globalAlpha = alpha * 0.14;
-          ctx.beginPath();
-          ctx.arc(pt.px, pt.py, r * 2.1, 0, Math.PI * 2);
-          ctx.fill();
+          ctx2d.globalAlpha = alpha * 0.34;
+          ctx2d.fillRect(pt.px - r * 2.4, pt.py - 0.3, r * 4.8, 0.6);
+          ctx2d.fillRect(pt.px - 0.3, pt.py - r * 2.4, 0.6, r * 4.8);
+          ctx2d.globalAlpha = alpha * 0.14;
+          ctx2d.beginPath();
+          ctx2d.arc(pt.px, pt.py, r * 2.1, 0, Math.PI * 2);
+          ctx2d.fill();
         }
       }
     }
-    ctx.globalAlpha = 1;
+    ctx2d.globalAlpha = 1;
   };
+
+  const renderNow = (force = false) => {
+    const zoomFade = cam.zoom < 4.6 ? 1.0 : Math.max(0, 1 - (cam.zoom - 4.6) / (SLEEP_ZOOM - 4.6));
+    const shouldShow = active && cam.zoom <= SLEEP_ZOOM && zoomFade > 0.01;
+    if (shouldShow !== lastVisible) {
+      lastVisible = shouldShow;
+      canvas.classList?.toggle?.("is-visible", shouldShow);
+    }
+    if (!shouldShow) {
+      if (lastOpacityStr !== "0" && canvas.style) {
+        lastOpacityStr = "0";
+        canvas.style.opacity = "0";
+      }
+      return;
+    }
+
+    // 4.6..5.8 缩放淡出完全走 GPU 合成层 opacity，绝不触发像素重绘！
+    const opStr = zoomFade >= 0.995 ? "1" : zoomFade.toFixed(3);
+    if (opStr !== lastOpacityStr && canvas.style) {
+      lastOpacityStr = opStr;
+      canvas.style.opacity = opStr;
+    }
+
+    const resized = syncBufferSize();
+    // 签名严格剔除 cam.zoom：纯滚轮缩放时天球方向未变，0 重绘直接早退！
+    const qLng = (Math.round(cam.lng * 50) / 50).toFixed(2);
+    const qLat = (Math.round(cam.lat * 50) / 50).toFixed(2);
+    const qBear = (Math.round(cam.bearing * 20) / 20).toFixed(2);
+    const qPit = (Math.round(cam.pitch * 20) / 20).toFixed(2);
+    const sig = `${qLng}|${qLat}|${qBear}|${qPit}|${isLite ? 1 : 0}`;
+    if (!force && !resized && sig === lastSig) {
+      skippedZoomRedraws += 1;
+      return;
+    }
+    lastSig = sig;
+
+    const basis = computeCelestialBasis(cam);
+    if (glRenderer) {
+      glRenderer.draw(basis, width, height, dpr, isLite);
+    } else {
+      draw2dFallback(basis);
+    }
+    drawCalls += 1;
+  };
+
+  const onContextLost = (ev) => {
+    ev?.preventDefault?.();
+  };
+  const onContextRestored = () => {
+    if (glRenderer) {
+      glRenderer = initWebGl2Starfield(canvas);
+      lastSig = "";
+      if (active && cam.zoom <= SLEEP_ZOOM) renderNow(true);
+    }
+  };
+  if (glRenderer && typeof canvas.addEventListener === "function") {
+    canvas.addEventListener("webglcontextlost", onContextLost);
+    canvas.addEventListener("webglcontextrestored", onContextRestored);
+  }
 
   let resizeObserver = null;
   if (typeof ResizeObserver === "function") {
-    resizeObserver = new ResizeObserver(() => {
-      if (active && cam.zoom <= SLEEP_ZOOM) renderNow(true);
+    resizeObserver = new ResizeObserver((entries) => {
+      const rect = entries?.[0]?.contentRect;
+      const nextW = Math.max(1, Math.round(rect?.width || worldLayerEl.clientWidth || cachedW));
+      const nextH = Math.max(1, Math.round(rect?.height || worldLayerEl.clientHeight || cachedH));
+      if (nextW !== cachedW || nextH !== cachedH) {
+        cachedW = nextW;
+        cachedH = nextH;
+        if (active && cam.zoom <= SLEEP_ZOOM) renderNow(true);
+      }
     });
     resizeObserver.observe(worldLayerEl);
   }
@@ -308,11 +592,15 @@ export function attachCelestialStarfield(worldLayerEl, { liteMode = false } = {}
       renderNow(false);
     },
     setActive(flag) {
-      active = Boolean(flag);
+      const next = Boolean(flag);
+      if (next === active && lastVisible !== null) return;
+      active = next;
       renderNow(true);
     },
     setLite(flag) {
-      isLite = Boolean(flag);
+      const next = Boolean(flag);
+      if (next === isLite) return;
+      isLite = next;
       renderNow(true);
     },
     setZoom(z) {
@@ -321,10 +609,22 @@ export function attachCelestialStarfield(worldLayerEl, { liteMode = false } = {}
         renderNow(false);
       }
     },
+    getRenderBackend() {
+      return backend;
+    },
+    getStats() {
+      return { backend, drawCalls, skippedZoomRedraws, width, height, totalStars: SHARED_CATALOG.totalStars };
+    },
     destroy() {
       resizeObserver?.disconnect?.();
       resizeObserver = null;
-      canvas.remove();
+      if (typeof canvas.removeEventListener === "function") {
+        canvas.removeEventListener("webglcontextlost", onContextLost);
+        canvas.removeEventListener("webglcontextrestored", onContextRestored);
+      }
+      glRenderer?.dispose?.();
+      glRenderer = null;
+      canvas.remove?.();
     },
   };
 }

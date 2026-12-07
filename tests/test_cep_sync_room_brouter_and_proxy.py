@@ -189,6 +189,8 @@ def test_piano_room_resolution_under_structured_signals() -> None:
                     "title": "下午深度练琴与弱音踏板校验",
                     "detail": "冬季独奏会弱音踏板过渡练习",
                     "presence": "深度练琴中",
+                    "room_category": "music",
+                    "activity_kind": "music",
                     "interruptibility": "busy",
                 },
             }
@@ -295,6 +297,8 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
                     {
                         "id": "cal_morning_breakfast",
                         "title": "清晨早餐与红茶",
+                        "activity_kind": "meal",
+                        "room_category": "kitchen",
                         "start_at": (now - timedelta(hours=5)).isoformat(timespec="seconds"),
                         "end_at": (now - timedelta(hours=4)).isoformat(timespec="seconds"),
                         "duration_minutes": 60,
@@ -303,6 +307,8 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
                     {
                         "id": "cal_piano_afternoon",
                         "title": "下午深度练琴与弱音踏板校验",
+                        "activity_kind": "music",
+                        "room_category": "music",
                         "start_at": (now - timedelta(minutes=30)).isoformat(timespec="seconds"),
                         "end_at": (now + timedelta(minutes=90)).isoformat(timespec="seconds"),
                         "duration_minutes": 120,
@@ -448,6 +454,7 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
                         {
                             "id": "cal_night_tea",
                             "title": "睡前热茶与钢琴曲谱整理",
+                            "room_category": "music",
                             "start_at": new_ev_start,
                             "end_at": new_ev_end,
                             "duration_minutes": 60,

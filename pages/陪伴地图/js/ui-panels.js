@@ -428,8 +428,33 @@ export class UiPanels {
       if (!items.length) {
         tlEl.innerHTML = `<p class="mc-hint">${dayOffset === 1 ? "明日行程尚未排定，可前往目标地点自动生成计划。" : "该日暂无足迹记录。"}</p>`;
       } else {
-        tlEl.innerHTML = items.map((t) => `<button type="button" class="mc-timeline-item" data-focus-place="${esc(t.place_id || "")}"><span class="mc-timeline-time">${esc(t.time_label || "--:--")}</span><span class="mc-timeline-body"><div class="mc-timeline-summary">${esc(t.summary || "")}</div>${t.slice_text ? `<div class="mc-timeline-slice">${esc(t.slice_text)}</div>` : ""}</span></button>`).join("");
-        tlEl.querySelectorAll("[data-focus-place]").forEach((btn) => btn.addEventListener("click", () => { const pid = btn.getAttribute("data-focus-place"); if (pid) this.callbacks.onFocusPlaceId?.(pid); }));
+        tlEl.innerHTML = items
+          .map(
+            (t, idx) => `<div class="mc-timeline-row">
+              <button type="button" class="mc-timeline-item" data-focus-place="${esc(t.place_id || "")}">
+                <span class="mc-timeline-time">${esc(t.time_label || "--:--")}</span>
+                <span class="mc-timeline-body">
+                  <div class="mc-timeline-summary">${esc(t.summary || "")}</div>
+                  ${t.slice_text ? `<div class="mc-timeline-slice">${esc(t.slice_text)}</div>` : ""}
+                </span>
+              </button>
+              <button type="button" class="mc-btn mc-btn-xs mc-btn-ghost mc-timeline-postcard-btn" data-timeline-postcard-idx="${idx}" title="为这条足迹制作 3D 时光明信片" aria-label="制作 3D 时光明信片">💌</button>
+            </div>`
+          )
+          .join("");
+        tlEl.querySelectorAll("[data-focus-place]").forEach((btn) =>
+          btn.addEventListener("click", () => {
+            const pid = btn.getAttribute("data-focus-place");
+            if (pid) this.callbacks.onFocusPlaceId?.(pid);
+          })
+        );
+        tlEl.querySelectorAll("[data-timeline-postcard-idx]").forEach((btn) =>
+          btn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const entry = items[Number(btn.getAttribute("data-timeline-postcard-idx"))];
+            if (entry) this.callbacks.onOpenTimelinePostcard?.(entry);
+          })
+        );
       }
     }
 

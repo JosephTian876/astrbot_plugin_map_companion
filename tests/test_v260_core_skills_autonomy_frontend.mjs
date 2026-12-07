@@ -215,12 +215,12 @@ test("Item #8: Settings modal poll-freeze, mode=city autocomplete & GPS fallback
   assert.ok(html.includes("手机端实时定位开启时优先生效，常驻城市作离线兜底"));
 });
 
-test("Item #9 & #10/#12: 15 toggleable skill tools, exhaustive SKILL.md & autonomous itinerary panel", () => {
-  assert.equal(BUILTIN_SKILL_TOOLS.length, 15);
+test("Item #9 & #10/#12: 16 toggleable skill tools (5+1 default), exhaustive SKILL.md & autonomous itinerary panel", () => {
+  assert.equal(BUILTIN_SKILL_TOOLS.length, 16);
   const stats = computeSkillToolStats(
     BUILTIN_SKILL_TOOLS.map((t, i) => ({ ...t, enabled: i < 7 }))
   );
-  assert.equal(stats.total, 15);
+  assert.equal(stats.total, 16);
   assert.equal(stats.enabledCount, 7);
 
   const skillMd = fs.readFileSync(path.join(REPO_ROOT, "skills", "world-architect", "SKILL.md"), "utf8");

@@ -587,18 +587,51 @@ def _persist_generated_world(bundle: WorldBundle, data_worlds_dir: str | Path | 
     return target
 
 
-def _infer_persona_template_id(persona_text: str) -> str:
-    low = (persona_text or "").lower()
-    if any(k in low for k in ("江南", "古风", "汉服", "书斋", "茶室", "竹", "水乡", "仙侠", "国风", "courtyard", "oriental")):
-        return "jiangnan_courtyard"
-    if any(k in low for k in ("魔法", "星象", "占卜", "炼金", "奇幻", "魔女", "巫师", "精灵", "塔楼", "fantasy", "magic", "wizard")):
-        return "fantasy_tower"
-    if any(k in low for k in ("校园", "学生", "大学", "社团", "高中", "图书馆", "学妹", "学姐", "campus", "student")):
-        return "campus_town"
-    if any(k in low for k in ("海边", "灯塔", "画画", "画室", "海岛", "音乐", "钢琴", "大提琴", "度假", "coastal", "ocean", "painter")):
-        return "coastal_cottage"
-    if any(k in low for k in ("赛博", "都市", "摄影", "设计", "工业风", "loft", "夜生活", "精酿", "创意", "urban", "designer")):
-        return "urban_loft"
+_PERSONA_TEMPLATE_IDS: frozenset[str] = frozenset({
+    "jiangnan_courtyard",
+    "fantasy_tower",
+    "campus_town",
+    "coastal_cottage",
+    "urban_loft",
+    "modern_apartment",
+})
+
+
+def _infer_persona_template_id(
+    persona_text: str,
+    *,
+    template_hint: str = "",
+    prototype_router: Any | None = None,
+    query_vector: Any | None = None,
+    embed_fn: Any | None = None,
+) -> str:
+    """Resolve persona world template via explicit ID or <0.3ms SemanticPrototypeRouter (Fail-Open)."""
+    hint = str(template_hint or "").strip().lower()
+    if hint in _PERSONA_TEMPLATE_IDS:
+        return hint
+    direct = str(persona_text or "").strip().lower()
+    if direct in _PERSONA_TEMPLATE_IDS:
+        return direct
+    router = prototype_router
+    if router is None and embed_fn is not None and (query_vector is not None or direct):
+        from .prototype_router import (
+            PERSONA_TEMPLATE_PROTOTYPE_ROUTES,
+            get_cached_prototype_router,
+        )
+
+        router = get_cached_prototype_router(
+            "persona_template.v1",
+            PERSONA_TEMPLATE_PROTOTYPE_ROUTES,
+            embed_fn,
+        )
+    if router is not None:
+        match = (
+            router.match_vector(query_vector)
+            if query_vector is not None
+            else router.match_text(persona_text, embed_fn=embed_fn)
+        )
+        if match is not None and match.route in _PERSONA_TEMPLATE_IDS:
+            return match.route
     return "modern_apartment"
 
 

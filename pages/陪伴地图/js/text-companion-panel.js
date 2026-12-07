@@ -60,7 +60,7 @@ const PANEL_CSS = `
 .mc-tcp-card {
   background: var(--mc-surface, var(--t-surface, Canvas));
   border: 1px solid var(--mc-line, var(--t-line, ButtonBorder));
-  border-radius: var(--mc-radius-panel, var(--radius-card, 1rem));
+  border-radius: var(--mc-radius-panel);
   padding: 1.15rem 1.25rem;
   box-shadow: var(--mc-shadow-sm, var(--t-shadow, none));
 }
@@ -94,21 +94,32 @@ const PANEL_CSS = `
   align-items: center;
   gap: 0.3rem;
   padding: 0.22rem 0.65rem;
-  border-radius: var(--mc-radius-pill, var(--radius-pill, 999rem));
+  border-radius: var(--mc-radius-micro);
   border: 1px solid var(--mc-line, var(--t-line, ButtonBorder));
   background: var(--mc-surface-soft, var(--t-surface-soft, transparent));
   color: var(--mc-text, var(--t-text, inherit));
   font-size: 0.8125rem;
 }
 .mc-tcp-quote {
+  position: relative;
   margin: 0.75rem 0 0;
-  padding: 0.65rem 0.85rem;
-  border-left: 3px solid var(--mc-accent, var(--t-accent, Highlight));
+  padding: 0.65rem 0.85rem 0.65rem 1.25rem;
   background: var(--mc-surface-soft, var(--t-surface-soft, transparent));
-  border-radius: var(--mc-radius-control, var(--radius-control, 0.5rem));
+  border-radius: var(--mc-radius-control);
   color: var(--mc-text, var(--t-text, inherit));
   font-size: 0.92rem;
   line-height: 1.55;
+}
+.mc-tcp-quote::before {
+  content: "";
+  position: absolute;
+  left: 0.45rem;
+  top: 0.5rem;
+  bottom: 0.5rem;
+  width: 3px;
+  border-radius: var(--mc-radius-pill);
+  background: var(--mc-accent, var(--t-accent, Highlight));
+  pointer-events: none;
 }
 .mc-tcp-grid {
   display: grid;
@@ -135,14 +146,14 @@ const PANEL_CSS = `
   align-items: center;
   gap: 0.5rem;
   padding: 0.5rem 0.65rem;
-  border-radius: var(--mc-radius-control, var(--radius-control, 0.5rem));
+  border-radius: var(--mc-radius-control);
   border: 1px solid var(--mc-line, var(--t-line, ButtonBorder));
   font-size: 0.85rem;
 }
 .mc-tcp-progress {
   width: 100%;
   height: 0.45rem;
-  border-radius: var(--mc-radius-pill, var(--radius-pill, 999rem));
+  border-radius: var(--mc-radius-pill);
   background: var(--mc-line, var(--t-line, ButtonBorder));
   overflow: hidden;
   margin: 0.5rem 0;

@@ -223,7 +223,17 @@ export function attachV241CinemaControllers(app) {
           seen.add(k);
           deduped.push(item);
         }
-        store.set({ memory_capsules: deduped.slice(0, 16) }, "scene_memories");
+        const nextCaps = deduped.slice(0, 16);
+        const capSig = (arr) =>
+          (arr || [])
+            .map(
+              (m) =>
+                `${m?.id || m?.memory_id || ""}|${m?.title || ""}|${m?.summary || m?.content || ""}|${m?.anchor_item || m?.furniture || ""}|${m?.room_id || ""}`
+            )
+            .join("\n");
+        if (capSig(prev) !== capSig(nextCaps)) {
+          store.set({ memory_capsules: nextCaps }, "scene_memories");
+        }
       }
       return list;
     } catch (_) {

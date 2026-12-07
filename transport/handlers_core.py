@@ -12,6 +12,7 @@ import asyncio
 import base64
 import gzip
 import hashlib
+import inspect
 import json
 import mimetypes
 import re
@@ -166,10 +167,45 @@ def _state_revision_signature(
         pass
     cb = getattr(ctx, "companion_bridge", None)
     mood_epoch = int(getattr(cb, "_mood_cache_epoch", 0) or 0) if cb is not None else 0
+    snap_epoch = int(getattr(cb, "_snapshot_cache_epoch", 0) or 0) if cb is not None else 0
     cb_conn = bool(getattr(cb, "is_connected", False)) if cb is not None else False
     live_ctx = getattr(svc, "_live_user_context", None)
     live_ts = str(live_ctx.get("updated_at") or "") if isinstance(live_ctx, dict) else ""
-    sig = (rev_num, presence_updated, commute_bucket, tunnel_url, cb_conn, mood_epoch, live_ts, eff_port)
+    sse_seq = int(getattr(getattr(svc, "sse_hub", None), "latest_seq", 0) or 0)
+    art_sig = ""
+    try:
+        art_jobs = getattr(svc, "_art_jobs", None)
+        if isinstance(art_jobs, dict) and art_jobs:
+            latest_job = max(
+                art_jobs.values(),
+                key=lambda j: str(j.get("updated_at") or j.get("created_at") or "") if isinstance(j, dict) else "",
+            )
+            if isinstance(latest_job, dict):
+                art_sig = f"{len(art_jobs)}:{latest_job.get('status', '')}:{latest_job.get('updated_at', '')}"
+    except Exception:
+        pass
+    wx_sig = ""
+    try:
+        ws_obj = getattr(svc, "weather_service", None)
+        wx_cache = getattr(ws_obj, "_cache", None)
+        if isinstance(wx_cache, dict) and wx_cache:
+            wx_sig = f"{len(wx_cache)}:{int(max(v[0] for v in wx_cache.values() if isinstance(v, tuple) and v))}"
+    except Exception:
+        pass
+    sig = (
+        rev_num,
+        presence_updated,
+        commute_bucket,
+        tunnel_url,
+        cb_conn,
+        mood_epoch,
+        snap_epoch,
+        live_ts,
+        sse_seq,
+        art_sig,
+        wx_sig,
+        eff_port,
+    )
     return rev_num, sig
 
 
@@ -260,9 +296,17 @@ async def bootstrap(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         )
         data["standalone_port"] = eff_port
         data["standalone_enabled"] = eff_enabled
+        dash_origin = str(
+            ctx.service.config.get("companion_dashboard_url")
+            or ctx.service.config.get("dashboard_url")
+            or ""
+        ).strip().rstrip("/")
+        data["dashboard_origin"] = dash_origin
         if isinstance(data.get("config"), dict):
             data["config"]["standalone_port"] = eff_port
             data["config"]["standalone_enabled"] = eff_enabled
+            if dash_origin:
+                data["config"]["dashboard_origin"] = dash_origin
         if req.is_standalone:
             rev_num, rev_sig = await asyncio.to_thread(
                 _state_revision_signature,
@@ -346,6 +390,188 @@ async def state(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         return err(str(exc), 500)
 
 
+@route_handler("auth_ping")
+async def auth_ping(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    """Lightweight authenticated session liveness probe (Contract C: 401 triggers Android refresh)."""
+    return ok(
+        {
+            "ok": True,
+            "authenticated": True,
+            "scope": _scope(req),
+            "latest_sse_seq": int(getattr(getattr(ctx.service, "sse_hub", None), "latest_seq", 0) or 0),
+        }
+    )
+
+
+@route_handler("mobile_bundle")
+async def mobile_bundle(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    """Contract C: Single-RTT ETag delta bundle for Android / mobile clients.
+
+    Supports ``If-None-Match`` -> ``304 Not Modified``, ``?lite=1`` for ultra-compact Glance desktop
+    widgets (<1 KB), and ``?include_bootstrap=1`` for cold start single-request hydration.
+    """
+    try:
+        role_id = req.q("role_id") or None
+        world_id = req.q("world_id") or None
+        scope = _scope(req)
+        user_id = _user_id(req)
+        lite = str(req.q("lite") or "").strip().lower() in ("1", "true", "yes")
+        include_bootstrap = str(req.q("include_bootstrap") or "").strip().lower() in ("1", "true", "yes")
+        eff_port = int(getattr(ctx, "bound_port", None) or getattr(ctx, "preferred_port", 18768) or 18768)
+        cache_key = (
+            id(ctx.service),
+            "mobile_bundle",
+            role_id or "",
+            world_id or "",
+            scope,
+            user_id or "",
+            lite,
+            include_bootstrap,
+            eff_port,
+        )
+        rev_num, rev_sig = await asyncio.to_thread(
+            _state_revision_signature,
+            ctx,
+            role_id=role_id,
+            world_id=world_id,
+            scope=scope,
+            user_id=user_id,
+            eff_port=eff_port,
+        )
+        cached = _STATE_ETAG_CACHE.get(cache_key)
+        if (
+            cached is not None
+            and cached[0] == rev_sig
+            and (time.monotonic() - cached[2]) < 15.0
+            and req.if_none_match(cached[1])
+        ):
+            return empty(
+                304,
+                headers={"ETag": cached[1], "Cache-Control": "no-cache", "Vary": "Accept-Encoding"},
+            )
+
+        state_data = await ctx.service.get_state(
+            role_id=role_id,
+            world_id=world_id,
+            scope=scope,
+            user_id=user_id,
+        )
+        snap = state_data.get("scene_snapshot") if isinstance(state_data.get("scene_snapshot"), dict) else {}
+        weather = snap.get("weather") if isinstance(snap.get("weather"), dict) else {}
+        indoor_raw = state_data.get("indoor_space") if isinstance(state_data.get("indoor_space"), dict) else None
+        indoor_summary: dict[str, Any] | None = None
+        if indoor_raw:
+            rooms_brief = [
+                {
+                    "room_id": r.get("room_id", ""),
+                    "name": r.get("name", ""),
+                    "kind": r.get("kind", ""),
+                    "floor_id": r.get("floor_id", "F1"),
+                    "furniture_count": len(r.get("furniture") or []),
+                }
+                for r in (indoor_raw.get("rooms") or [])[:16]
+                if isinstance(r, dict)
+            ]
+            indoor_summary = {
+                "space_id": indoor_raw.get("space_id", ""),
+                "name": indoor_raw.get("name", ""),
+                "active_room_id": snap.get("room_id") or "",
+                "active_room_name": snap.get("room_name") or "",
+                "room_count": len(rooms_brief),
+                "rooms": rooms_brief,
+            }
+
+        recent_memories_pins: list[dict[str, Any]] = []
+        if not lite and scope == "private":
+            try:
+                mem_res = await ctx.service.get_scene_memories(
+                    role_id=role_id,
+                    world_id=world_id,
+                    place_id=str(snap.get("place_id") or "") or None,
+                    room_id=str(snap.get("room_id") or "") or None,
+                    limit=6,
+                    scope=scope,
+                    user_id=user_id,
+                )
+                for m in (mem_res.get("memories") or [])[:6]:
+                    if isinstance(m, dict):
+                        recent_memories_pins.append(
+                            {
+                                "id": m.get("id") or m.get("memory_id") or "",
+                                "title": m.get("title") or "",
+                                "summary": m.get("summary") or "",
+                                "place_id": m.get("place_id") or "",
+                                "place_name": m.get("place_name") or "",
+                                "room_name": m.get("room_name") or "",
+                                "anchor_item": m.get("anchor_item") or m.get("furniture") or "",
+                                "match_scope": m.get("match_scope") or "place",
+                                "created_at": m.get("created_at") or "",
+                            }
+                        )
+            except Exception:
+                recent_memories_pins = []
+
+        if lite:
+            lite_snap = {
+                "role_name": snap.get("role_name", ""),
+                "place_id": snap.get("place_id", ""),
+                "place_name": snap.get("place_name", ""),
+                "city": snap.get("city", ""),
+                "room_name": snap.get("room_name", ""),
+                "status": snap.get("status", "idle"),
+                "activity": snap.get("activity", ""),
+                "status_line": snap.get("status_line", ""),
+                "solar_phase": snap.get("solar_phase", "day"),
+                "local_time_label": snap.get("local_time_label", ""),
+                "co_present": False if scope == "group" else bool(snap.get("co_present", False)),
+                "distance_arc": None if scope == "group" else snap.get("distance_arc"),
+            }
+            bundle: dict[str, Any] = {
+                "snapshot": lite_snap,
+                "weather": weather,
+                "indoor_summary": (
+                    {
+                        "active_room_id": indoor_summary["active_room_id"],
+                        "active_room_name": indoor_summary["active_room_name"],
+                        "room_count": indoor_summary["room_count"],
+                    }
+                    if indoor_summary
+                    else None
+                ),
+                "recent_memories_pins": [],
+                "revision": rev_num,
+                "latest_sse_seq": int(getattr(getattr(ctx.service, "sse_hub", None), "latest_seq", 0) or 0),
+            }
+        else:
+            bundle = {
+                "snapshot": snap,
+                "weather": weather,
+                "indoor_summary": indoor_summary,
+                "recent_memories_pins": recent_memories_pins,
+                "revision": rev_num,
+                "latest_sse_seq": int(getattr(getattr(ctx.service, "sse_hub", None), "latest_seq", 0) or 0),
+            }
+            if include_bootstrap:
+                boot = await ctx.service.get_bootstrap(
+                    role_id=role_id,
+                    world_id=world_id,
+                    scope=scope,
+                    user_id=user_id,
+                )
+                bundle["bootstrap"] = boot
+
+        return await _encode_cached_json(
+            req,
+            bundle,
+            endpoint="mobile-bundle",
+            cache_key=cache_key,
+            rev_num=rev_num,
+            rev_sig=rev_sig,
+        )
+    except Exception as exc:
+        return err(str(exc), 500)
+
+
 @route_handler("scene")
 async def scene(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
@@ -397,6 +623,59 @@ async def scene_memories(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         return ok(data)
     except Exception as exc:
         return err(f"查询地点记忆胶囊失败：{exc}", 400)
+
+
+@route_handler("memory_atlas_jump")
+async def memory_atlas_jump(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    try:
+        payload = await req.json()
+        if not isinstance(payload, dict):
+            payload = {}
+        jump_fn = None
+        mb = getattr(ctx, "memory_bridge", None)
+        if mb is not None and callable(getattr(mb, "stage_atlas_jump", None)):
+            jump_fn = mb.stage_atlas_jump
+        elif callable(getattr(ctx.service, "_memory_atlas_jump_fn", None)):
+            jump_fn = ctx.service._memory_atlas_jump_fn
+        raw_ttl = payload.get("ttl_seconds", 120.0)
+        try:
+            ttl_val = float(raw_ttl)
+        except (TypeError, ValueError):
+            ttl_val = 120.0
+        kwargs = {
+            "geo_place_id": str(payload.get("geo_place_id") or payload.get("place_id") or "").strip()[:96],
+            "place_name": str(payload.get("place_name") or "").strip()[:80],
+            "memory_id": str(payload.get("memory_id") or "").strip()[:96],
+            "world_id": str(payload.get("world_id") or "").strip()[:96],
+            "view": str(payload.get("view") or "atlas").strip()[:24] or "atlas",
+            "tab": str(payload.get("tab") or "vector").strip()[:24] or "vector",
+            "dim": str(payload.get("dim") or "3d").strip()[:16] or "3d",
+            "ttl_seconds": ttl_val,
+            "scope": str(payload.get("scope") or _scope(req) or "private").strip().lower(),
+            "user_id": _user_id(req) or "",
+        }
+        if callable(jump_fn):
+            res = jump_fn(**kwargs)
+            if inspect.isawaitable(res):
+                res = await res
+            return ok(res if isinstance(res, dict) else {"ok": True})
+        query = {"view": kwargs["view"], "tab": kwargs["tab"], "dim": kwargs["dim"]}
+        for k in ("geo_place_id", "place_name", "memory_id", "world_id"):
+            if kwargs[k]:
+                query[k] = kwargs[k]
+        connected_fn = getattr(ctx.service, "_memory_connected_fn", None)
+        installed = bool(connected_fn()) if callable(connected_fn) else False
+        return ok({
+            "ok": True,
+            "installed": installed,
+            "intent_staged": False,
+            "matched_count": 0 if not installed else None,
+            "target_plugin": "astrbot_plugin_memory_companion",
+            "target_page": "记忆面板",
+            "query": query,
+        })
+    except Exception as exc:
+        return err(f"准备记忆星图跳转失败：{exc}", 400)
 
 
 @route_handler("worlds")
@@ -1003,7 +1282,7 @@ async def packs_import(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 async def packs_uninstall(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         pack_id = req.param("pack_id").strip()
-        return ok(ctx.service.uninstall_expansion_pack(pack_id))
+        return ok(await asyncio.to_thread(ctx.service.uninstall_expansion_pack, pack_id))
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
@@ -1015,7 +1294,7 @@ async def packs_uninstall_post(ctx: RouterContext, req: NeutralRequest) -> HttpR
     try:
         payload = await req.json()
         pack_id = str(payload.get("pack_id") or "").strip()
-        return ok(ctx.service.uninstall_expansion_pack(pack_id))
+        return ok(await asyncio.to_thread(ctx.service.uninstall_expansion_pack, pack_id))
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
@@ -1027,7 +1306,7 @@ async def packs_file_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         pack_id = req.param("pack_id").strip()
         relpath = req.param("relpath")
-        fpath, ctype, etag = ctx.service.expansion_hub.resolve_pack_file(pack_id, relpath)
+        fpath, ctype, etag = await asyncio.to_thread(ctx.service.expansion_hub.resolve_pack_file, pack_id, relpath)
         headers = {
             "ETag": etag,
             "Cache-Control": "public, max-age=3600",

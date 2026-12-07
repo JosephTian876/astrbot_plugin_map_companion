@@ -1387,11 +1387,11 @@ class GeoGateway:
         return f"{base}/tiles/{source_name}/{{z}}/{{x}}/{{y}}"
 
     def _build_terrain_dem_sources(self, tile_base_url: str) -> dict[str, dict[str, Any]]:
-        """Build clamped raster-dem sources: terrain z0-z12 (SRTM ~30m native) & hillshade z6-z11.
+        """Build clamped raster-dem sources: terrain z5-z12 (SRTM ~30m native) & hillshade z6-z11.
 
         Uses the ``terrain`` alias template for ``world-hillshade-dem`` (sharing the exact same
-        backend ``aws_terrarium`` cache with zero duplicate upstream fetches) so MapLibre GL v5
-        keeps terrain & hillshade on separate raster-dem sources without duplicate-source warnings.
+        backend ``aws_terrarium`` cache with zero duplicate upstream fetches); ``minzoom=5`` on
+        ``world-terrain-dem`` avoids wasted outer-space DEM fetches at global orbit zooms.
         """
         terrarium_tpl = self._tile_template_for("aws_terrarium", tile_base_url)
         hillshade_tpl = self._tile_template_for("terrain", tile_base_url)
@@ -1402,7 +1402,7 @@ class GeoGateway:
                 "tiles": [terrarium_tpl],
                 "tileSize": 256,
                 "encoding": "terrarium",
-                "minzoom": 0,
+                "minzoom": 5,
                 "maxzoom": 12,
                 "attribution": spec["attribution"],
             },
@@ -1860,21 +1860,21 @@ class GeoGateway:
                 "interpolate",
                 ["linear"],
                 ["zoom"],
-                13.0,
+                13.5,
                 0,
-                14.2,
+                14.5,
                 ["coalesce", ["get", "render_height"], ["get", "height"], 12],
             ],
             "fill-extrusion-base": [
                 "interpolate",
                 ["linear"],
                 ["zoom"],
-                13.0,
+                13.5,
                 0,
-                14.2,
+                14.5,
                 ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0],
             ],
-            "fill-extrusion-opacity": 0.78 if is_night else 0.84,
+            "fill-extrusion-opacity": 1.0,
             "fill-extrusion-vertical-gradient": True,
         }
 
@@ -1932,7 +1932,7 @@ class GeoGateway:
             ltype = layer.get("type")
             if ltype == "fill-extrusion":
                 has_extrusion = True
-                layer["minzoom"] = min(float(layer.get("minzoom", 13.5)), 13.0)
+                layer["minzoom"] = max(float(layer.get("minzoom", 13.5)), 13.5)
                 layer["paint"] = {**(layer.get("paint") or {}), **bldg_paint}
             elif ltype == "symbol":
                 layout = layer.get("layout")
@@ -1977,7 +1977,7 @@ class GeoGateway:
                     "type": "fill-extrusion",
                     "source": vector_source_id,
                     "source-layer": "building",
-                    "minzoom": 13.0,
+                    "minzoom": 13.5,
                     "filter": ["!=", ["get", "hide_3d"], True],
                     "paint": bldg_paint,
                 },

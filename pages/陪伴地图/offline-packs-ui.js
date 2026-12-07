@@ -241,18 +241,18 @@ function injectOfflinePanelStyles() {
   const style = document.createElement("style");
   style.id = STYLE_ELEMENT_ID;
   style.textContent = `
-    .mc-op-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; border-radius: var(--radius-track, 12px); }
+    .mc-op-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; border-radius: var(--mc-r-panel); }
     .mc-op-head-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
     .mc-op-body { display: flex; flex-direction: column; gap: 12px; padding-top: 8px; border-top: 1px solid var(--mc-line, rgba(128,128,128,0.18)); min-width: 0; }
     .mc-op-body[hidden] { display: none !important; }
     .mc-op-strip {
       display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-      padding: 9px 11px; border-radius: var(--radius-track, 12px); min-width: 0; overflow-wrap: anywhere;
+      padding: 9px 11px; border-radius: var(--mc-r-subcard); min-width: 0; overflow-wrap: anywhere;
       background: var(--mc-surface-sunken, rgba(0,0,0,0.04)); font-size: 12px; color: var(--mc-text, inherit);
     }
     .mc-op-tier-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
     .mc-op-tier-btn {
-      text-align: left; padding: 9px 11px; border-radius: var(--radius-control, 10px); min-width: 0;
+      text-align: left; padding: 9px 11px; border-radius: var(--mc-r-control); min-width: 0;
       border: 1.5px solid var(--mc-line-firm, rgba(128,128,128,0.28));
       background: var(--mc-surface, transparent); color: var(--mc-text, inherit);
       cursor: pointer; transition: border-color .15s, background .15s;
@@ -266,7 +266,7 @@ function injectOfflinePanelStyles() {
     .mc-op-city-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(146px, 1fr)); gap: 8px; }
     .mc-op-city-card {
       display: flex; flex-direction: column; gap: 6px; padding: 9px 10px; min-width: 0; overflow-wrap: anywhere;
-      border-radius: var(--radius-track, 12px); border: 1px solid var(--mc-line, rgba(128,128,128,0.2));
+      border-radius: var(--mc-r-subcard); border: 1px solid var(--mc-line, rgba(128,128,128,0.2));
       background: var(--mc-surface, transparent);
     }
     .mc-op-city-top { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-width: 0; }
@@ -274,15 +274,15 @@ function injectOfflinePanelStyles() {
     .mc-op-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
     .mc-op-item {
       display: flex; flex-direction: column; gap: 6px; padding: 9px 11px; min-width: 0; overflow-wrap: anywhere;
-      border-radius: var(--radius-track, 12px); border: 1px solid var(--mc-line, rgba(128,128,128,0.22));
+      border-radius: var(--mc-r-subcard); border: 1px solid var(--mc-line, rgba(128,128,128,0.22));
       background: var(--mc-surface, transparent);
     }
     .mc-op-item-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
     .mc-op-item-meta { font-size: 11px; color: var(--mc-text-soft, inherit); display: flex; gap: 8px; flex-wrap: wrap; min-width: 0; }
-    .mc-op-progress { height: 6px; border-radius: var(--radius-control, 10px); background: var(--mc-surface-sunken, rgba(128,128,128,0.18)); overflow: hidden; }
+    .mc-op-progress { height: 6px; border-radius: var(--mc-r-pill); background: var(--mc-surface-sunken, rgba(128,128,128,0.18)); overflow: hidden; }
     .mc-op-progress-fill { height: 100%; background: var(--mc-accent, #9a6f45); transition: width .25s ease; }
     .mc-op-inline-form { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; min-width: 0; }
-    .mc-op-inline-form .mc-input { flex: 1 1 160px; min-width: 0; border-radius: var(--radius-control, 10px); }
+    .mc-op-inline-form .mc-input { flex: 1 1 160px; min-width: 0; border-radius: var(--mc-r-control); }
     .mc-op-section-title { font-size: 12px; font-weight: 600; color: var(--mc-text-strong, inherit); margin-bottom: 4px; }
     .mc-op-status-msg { font-size: 12px; color: var(--mc-text-soft, inherit); min-height: 16px; overflow-wrap: anywhere; }
     .mc-op-status-msg.is-ok { color: var(--mc-ok, #3a7a4d); }

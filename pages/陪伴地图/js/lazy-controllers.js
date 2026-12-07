@@ -17,6 +17,7 @@ export const LAZY_PANEL_MODULES = Object.freeze({
   offlinePacksUi: "../offline-packs-ui.js",
   sceneArtGallery: "./scene-art-gallery.js",
   memoryCapsuleModal: "./memory-capsule-modal.js",
+  cocreateStudio: "./cocreate-studio.js",
 });
 
 export function attachLazyControllers(app) {
@@ -449,6 +450,23 @@ export function attachLazyControllers(app) {
       return inst;
     });
 
+  app.ensureCoCreateStudio = () =>
+    loadOnce("cocreateStudio", async () => {
+      const { CoCreateStudioController } = await import("./cocreate-studio.js");
+      const inst = new CoCreateStudioController(app, store, apiClient);
+      inst.mount();
+      app.cocreateStudio = inst;
+      return inst;
+    });
+  app.cocreateStudio = {
+    isOpen: false,
+    open: (...a) => app.ensureCoCreateStudio().then((c) => c.open(...a)),
+    close: () => loaded.cocreateStudio?.close?.(),
+    toggle: () => app.ensureCoCreateStudio().then((c) => c.toggle()),
+    refresh: (...a) => app.ensureCoCreateStudio().then((c) => c.refresh(...a)),
+    handleSseEvent: (...a) => app.ensureCoCreateStudio().then((c) => c.handleSseEvent(...a)),
+  };
+
   // 轻量延迟入口监听：点击即按需导入，导入后交由模块自身接管
   if (typeof document !== "undefined") {
     for (const [id, sectionId] of [
@@ -512,6 +530,9 @@ export function attachLazyControllers(app) {
         if (!loaded.cinema) app.ensureCinemaControllers().then(() => app.openSkillsGuide?.());
       });
     }
+    document.getElementById("btn-open-cocreate-studio")?.addEventListener("click", () => {
+      app.cocreateStudio.open();
+    });
     if (typeof window !== "undefined") {
       window.addEventListener("keydown", (e) => {
         if (!loaded.globalSearch && (e.ctrlKey || e.metaKey) && String(e.key || "").toLowerCase() === "k") {

@@ -454,9 +454,9 @@ class TestV340TrackBPostcardsNavAndLinks(unittest.IsolatedAsyncioTestCase):
 
     def test_item11_skill_md_v340_complete_14_tools_6_themes_no_dup_heading(self) -> None:
         skill_text = (ROOT / "skills" / "world-architect" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("v1.0.0-beta.1", skill_text)
+        self.assertIn("v1.0.0-beta.2", skill_text)
         self.assertEqual(len(re.findall(r"^## 三、", skill_text, flags=re.M)), 1, "Duplicate ## 三、 heading!")
-        self.assertEqual(len(MAP_SKILL_TOOLS), 15)
+        self.assertEqual(len(MAP_SKILL_TOOLS), 16)
         for tool in MAP_SKILL_TOOLS:
             self.assertIn(tool["name"], skill_text, f"SKILL.md missing tool {tool['name']}")
         for theme_id in ("dawn", "courtyard", "dusk", "night", "walnut", "contrast"):

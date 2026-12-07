@@ -83,8 +83,7 @@ class _PoisonWordList:
         return False
 
 
-_LEGACY_WORDLIST_ATTRS: tuple[str, ...] = (
-    "_SLEEP_STATUS_TRUE",
+_DELETED_LEGACY_WORDLIST_ATTRS: tuple[str, ...] = (
     "_CATEGORY_RULES",
     "_ROOM_CATEGORY_KEYWORDS",
     "_OUTING_KIND_KEYWORDS",
@@ -93,12 +92,18 @@ _LEGACY_WORDLIST_ATTRS: tuple[str, ...] = (
     "_UPBEAT_MOOD_TOKENS",
 )
 
+_LEGACY_WORDLIST_ATTRS: tuple[str, ...] = (
+    "_SLEEP_STATUS_TRUE",
+)
+
 
 @pytest.fixture
 def poison_legacy_wordlists(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Monkeypatch EVERY legacy keyword table in ``core.living_routine`` to explode if accessed."""
+    """Verify legacy keyword tables are deleted and poison remaining enum set on structured path."""
+    for removed in _DELETED_LEGACY_WORDLIST_ATTRS:
+        assert not hasattr(lr, removed), f"Legacy keyword table {removed} should be permanently removed"
     for attr in _LEGACY_WORDLIST_ATTRS:
-        assert hasattr(lr, attr), f"Expected legacy table {attr} on core.living_routine"
+        assert hasattr(lr, attr), f"Expected enum set {attr} on core.living_routine"
         monkeypatch.setattr(lr, attr, _PoisonWordList(attr))
 
 
@@ -390,15 +395,17 @@ def test_structured_organic_room_engine_and_itinerary_bypass_all_wordlists(poiso
 # ---------------------------------------------------------------------------
 def test_legacy_path_unchanged_when_structured_is_none() -> None:
     places, spaces, home, space = _world_fixture()
-    assert classify_routine_intent({"active_schedule": "练琴两小时"}).category == "music"  # type: ignore[union-attr]
-    assert classify_routine_intent({"active_schedule": "去咖啡馆散步"}).category == "outing"  # type: ignore[union-attr]
-    assert classify_routine_intent({"sleep_status": "睡觉"}).category == "bedroom"  # type: ignore[union-attr]
+    assert classify_routine_intent({"room_category": "music", "active_schedule": "练琴两小时"}).category == "music"  # type: ignore[union-attr]
+    assert classify_routine_intent({"room_category": "outing", "outing_kind": "cafe"}).category == "outing"  # type: ignore[union-attr]
+    assert classify_routine_intent({"sleep_status": "sleeping"}).category == "bedroom"  # type: ignore[union-attr]
+    # Unstructured prose without enums Fails Open (no substring keyword hijacking)
+    assert classify_routine_intent({"active_schedule": "French restaurant"}) is None
     rm = pick_organic_indoor_room(
-        space=space, current_room_id="living", local_hour=15, mood={"mood_label": "专注创作"}
+        space=space, current_room_id="living", local_hour=15, mood={"mood": "focused"}
     )
     assert rm is not None and rm.room_id == "studio"
     target = resolve_routine_target(
-        classify_routine_intent({"active_schedule": "书房阅读"}),  # type: ignore[arg-type]
+        classify_routine_intent({"activity_kind": "reading", "active_schedule": "书房阅读"}),  # type: ignore[arg-type]
         places=places,
         indoor_spaces=spaces,
         current_place=home,

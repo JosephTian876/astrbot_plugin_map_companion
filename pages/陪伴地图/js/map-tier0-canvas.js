@@ -1123,7 +1123,7 @@ export class MapTier0Canvas {
     ctx.strokeStyle = stroke;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(rx, ry, bw, bh, 10);
+    ctx.roundRect(rx, ry, bw, bh, 8);
     ctx.fill();
     ctx.stroke();
 

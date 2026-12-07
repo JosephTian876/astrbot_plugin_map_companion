@@ -10,13 +10,226 @@
 
 import { apiClient } from "./api-client.js";
 import { buildUnifiedCharacterPinElement } from "./map-controls-3d.js";
+import { registerMapPhotoEntries } from "./map-marker-visibility.js";
 import { attachUserTravelPill, formatUserTravelModePill } from "./map-cinematic-camera.js";
 import { resolveTransitModeMeta } from "./mc-icons.js";
 import { attachPhotoPinErrorFallback, resolvePhotoSrc } from "./photo-pin-hydrator.js";
 import { buildUserPinElement, updateUserPinElement } from "./user-avatar-controller.js";
 
 const COORD_EPS = 1e-7;
+const DEG2RAD = Math.PI / 180;
+const PHOTO_STACK_CLUSTER_METERS = 25;
+const PHOTO_ROLE_AVOID_METERS = 45;
+const PHOTO_OFFSET_DEFAULT = [34, 14];
+const PHOTO_OFFSET_AVOID_ROLE = [44, -4];
 let _dismissedGpsHintKey = "";
+
+function approxDistanceMeters(latA, lngA, latB, lngB) {
+  const cosLat = Math.max(0.08, Math.cos(((latA + latB) * 0.5) * DEG2RAD));
+  return Math.hypot((latA - latB) * 111320, (lngA - lngB) * 111320 * cosLat);
+}
+
+/**
+ * Apple Photos 风格同地标/近邻坐标 (<25m) 照片聚合：
+ * - 每个地点严格产出 1 枚相片栈（彻底消除 42 重 DOM 阴影叠罗汉导致的 Skia 8-bit 彩虹鬼影与 GPU 浪费）；
+ * - 按拍摄时间倒序取最新封面；自动检测与角色坐标重合时外扩偏移 [44, -4] 避开头像绿点。
+ */
+export function clusterPhotoPinsByLocation(
+  photoPins = [],
+  unifiedPhotos = [],
+  placeMap = new Map(),
+  { maxMeters = PHOTO_STACK_CLUSTER_METERS, rolePos = null, resolveSrc = null } = {}
+) {
+  const srcFn = typeof resolveSrc === "function" ? resolveSrc : (pin) => resolvePhotoSrc(pin, apiClient);
+  const byId = new Map();
+  const rawOrder = [];
+  const pushRaw = (pin) => {
+    if (!pin || typeof pin !== "object") return;
+    if (!(pin.data_url || pin.thumb_ref || pin.image_url)) return;
+    const id = String(pin.pin_id || pin.photo_id || "").trim();
+    if (id) {
+      const prev = byId.get(id);
+      if (prev) {
+        if (!prev.data_url && pin.data_url) byId.set(id, { ...prev, ...pin });
+        return;
+      }
+      byId.set(id, pin);
+      rawOrder.push(id);
+    } else {
+      rawOrder.push(pin);
+    }
+  };
+  for (const pin of Array.isArray(photoPins) ? photoPins : []) pushRaw(pin);
+  for (const up of Array.isArray(unifiedPhotos) ? unifiedPhotos : []) pushRaw(up);
+
+  const clusters = [];
+  const byPlaceId = new Map();
+  const rLat = Number(rolePos?.lat);
+  const rLng = Number(rolePos?.lng);
+  const hasRole = Number.isFinite(rLat) && Number.isFinite(rLng);
+  const rolePlaceId = String(rolePos?.placeId || "").trim();
+
+  for (const token of rawOrder) {
+    const pin = typeof token === "string" ? byId.get(token) : token;
+    if (!pin) continue;
+    const placeId = String(pin.place_id || "").trim();
+    const place = placeId && placeMap?.get ? placeMap.get(placeId) : null;
+    const pLat = Number.isFinite(Number(pin.lat)) ? Number(pin.lat) : Number(place?.lat);
+    const pLng = Number.isFinite(Number(pin.lng)) ? Number(pin.lng) : Number(place?.lng);
+    if (!Number.isFinite(pLat) || !Number.isFinite(pLng)) continue;
+    const src = srcFn(pin);
+    if (!src) continue;
+
+    let target = placeId ? byPlaceId.get(placeId) : null;
+    if (!target) {
+      for (const c of clusters) {
+        if (approxDistanceMeters(c.lat, c.lng, pLat, pLng) <= maxMeters) {
+          target = c;
+          break;
+        }
+      }
+    }
+    const item = { pin, src, ts: String(pin.created_at || pin.taken_at || ""), idx: clusters.length };
+    if (target) {
+      target._items.push(item);
+      if (!target.placeId && placeId) {
+        target.placeId = placeId;
+        byPlaceId.set(placeId, target);
+      }
+      if (!target.placeName && (place?.name || pin.place_name)) {
+        target.placeName = String(place?.name || pin.place_name || "").replace(/\s*\([^)]*\)/g, "").trim();
+      }
+    } else {
+      const placeName = String(place?.name || pin.place_name || "").replace(/\s*\([^)]*\)/g, "").trim();
+      const key = placeId ? `place:${placeId}` : `coord:${pLat.toFixed(4)},${pLng.toFixed(4)}`;
+      const c = { key, placeId, placeName, lat: pLat, lng: pLng, _items: [item] };
+      clusters.push(c);
+      if (placeId) byPlaceId.set(placeId, c);
+    }
+  }
+
+  return clusters.map((c) => {
+    c._items.sort((a, b) => (b.ts !== a.ts ? b.ts.localeCompare(a.ts) : 0));
+    const coverEntry = c._items[0];
+    const items = c._items.map((x) => x.pin);
+    const count = items.length;
+    const overlapsRole = Boolean(
+      (rolePlaceId && c.placeId && c.placeId === rolePlaceId) ||
+        (hasRole && approxDistanceMeters(c.lat, c.lng, rLat, rLng) <= PHOTO_ROLE_AVOID_METERS)
+    );
+    const baseLabel = c.placeName || coverEntry.pin.caption || "地点照片";
+    const title = count > 1 ? `${baseLabel} · 共 ${count} 张照片（点击浏览）` : (coverEntry.pin.caption || "查看地点照片");
+    return {
+      key: c.key,
+      placeId: c.placeId,
+      placeName: c.placeName,
+      lat: c.lat,
+      lng: c.lng,
+      cover: coverEntry.pin,
+      items,
+      count,
+      src: coverEntry.src,
+      title,
+      overlapsRole,
+      offset: overlapsRole ? [...PHOTO_OFFSET_AVOID_ROLE] : [...PHOTO_OFFSET_DEFAULT],
+    };
+  });
+}
+
+export function closePhotoStackGallery() {
+  if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
+  const sheet = document.getElementById("mc-photo-stack-sheet");
+  if (!sheet) return;
+  try { sheet._mcCleanup?.(); } catch (_) {}
+  sheet.remove?.();
+}
+
+export function openPhotoStackGallery(cluster, { onOpenPhoto = null, hostEl = null, map = null } = {}) {
+  if (!cluster || !Array.isArray(cluster.items) || !cluster.items.length) return null;
+  if (cluster.items.length === 1 || typeof document === "undefined") {
+    onOpenPhoto?.(cluster.cover || cluster.items[0]);
+    return null;
+  }
+  const host =
+    hostEl ||
+    (typeof document.getElementById === "function" ? document.getElementById("map-layer-world") : null) ||
+    document.body;
+  if (!host || typeof document.createElement !== "function") {
+    onOpenPhoto?.(cluster.cover || cluster.items[0]);
+    return null;
+  }
+
+  closePhotoStackGallery();
+  const sheet = document.createElement("div");
+  sheet.id = "mc-photo-stack-sheet";
+  sheet.className = "mc-photo-stack-sheet";
+  sheet.setAttribute("role", "dialog");
+  sheet.setAttribute("aria-label", `${cluster.placeName || "地点"}相片集`);
+
+  const dismiss = () => {
+    try { sheet._mcCleanup?.(); } catch (_) {}
+    sheet.remove?.();
+  };
+  const onKeyDown = (ev) => {
+    if (ev?.key === "Escape") dismiss();
+  };
+  const onOutsidePointer = (ev) => {
+    const tgt = ev?.target;
+    if (!tgt || tgt === sheet || sheet.contains?.(tgt)) return;
+    dismiss();
+  };
+  const onMapMove = () => dismiss();
+  if (typeof window !== "undefined") window.addEventListener?.("keydown", onKeyDown);
+  document.addEventListener?.("pointerdown", onOutsidePointer, true);
+  map?.on?.("movestart", onMapMove);
+  sheet._mcCleanup = () => {
+    if (typeof window !== "undefined") window.removeEventListener?.("keydown", onKeyDown);
+    document.removeEventListener?.("pointerdown", onOutsidePointer, true);
+    map?.off?.("movestart", onMapMove);
+    sheet._mcCleanup = null;
+  };
+
+  const head = document.createElement("div");
+  head.className = "mc-photo-stack-head";
+  const titleEl = document.createElement("strong");
+  titleEl.className = "mc-photo-stack-title";
+  titleEl.textContent = `${cluster.placeName || "地点留影"} · ${cluster.items.length} 张`;
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "mc-photo-stack-close";
+  closeBtn.textContent = "✕";
+  closeBtn.setAttribute("aria-label", "关闭地点相片集");
+  closeBtn.addEventListener("click", (ev) => { ev.stopPropagation(); dismiss(); });
+  head.append(titleEl, closeBtn);
+
+  const grid = document.createElement("div");
+  grid.className = "mc-photo-stack-grid";
+  for (const item of cluster.items.slice(0, 60)) {
+    const src = resolvePhotoSrc(item, apiClient);
+    if (!src) continue;
+    const tile = document.createElement("button");
+    tile.type = "button";
+    tile.className = "mc-photo-stack-tile";
+    tile.title = item.caption || cluster.placeName || "查看照片";
+    const img = document.createElement("img");
+    img.className = "mc-photo-stack-tile-img";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.alt = item.caption || "地点照片";
+    img.src = src;
+    tile.appendChild(img);
+    tile.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      dismiss();
+      onOpenPhoto?.(item);
+    });
+    grid.appendChild(tile);
+  }
+
+  sheet.append(head, grid);
+  host.appendChild(sheet);
+  return sheet;
+}
 
 export function formatStaleAgeShort(ageMinutes) {
   const mins = Number(ageMinutes);
@@ -679,64 +892,108 @@ export function reconcilePlaceCityAndPhotoMarkers(
   }
 
   if (state?.showPhotos !== false) {
-    const seenIds = new Set();
-    const allPins = [];
-    for (const pin of state?.photo_pins || []) {
-      if (!pin) continue;
-      const id = String(pin.pin_id || pin.photo_id || "");
-      if (id && seenIds.has(id)) continue;
-      if (id) seenIds.add(id);
-      if (pin.data_url || pin.thumb_ref || pin.image_url) allPins.push(pin);
-    }
-    for (const up of state?.unified_photos || []) {
-      if (!up) continue;
-      const id = String(up.photo_id || up.pin_id || "");
-      if (id && seenIds.has(id)) continue;
-      if (id) seenIds.add(id);
-      if (up.data_url || up.image_url) allPins.push(up);
-    }
-    for (const pin of allPins) {
-      const place = pin.place_id ? placeMap.get(pin.place_id) : null;
-      const pLat = Number.isFinite(Number(pin.lat)) ? Number(pin.lat) : Number(place?.lat);
-      const pLng = Number.isFinite(Number(pin.lng)) ? Number(pin.lng) : Number(place?.lng);
-      if (!Number.isFinite(pLat) || !Number.isFinite(pLng)) continue;
-      const src = resolvePhotoSrc(pin, apiClient);
-      if (!src) continue;
-      const key = String(pin.pin_id || pin.photo_id || `${pLat.toFixed(5)},${pLng.toFixed(5)}`);
-      const nextTitle = pin.caption || "查看地点照片";
-      const reused = prevPhotos.get(key);
-      if (reused) {
-        prevPhotos.delete(key);
-        reused.pin = pin;
-        if (reused.wrapEl && reused.wrapEl.title !== nextTitle) reused.wrapEl.title = nextTitle;
-        if (reused.imgEl && reused.src !== src) {
-          reused.src = src;
-          reused.imgEl.src = src;
+    const rolePlace = currentId && placeMap?.get ? placeMap.get(currentId) : null;
+    const rolePos = {
+      placeId: currentId || "",
+      lat: Number.isFinite(Number(snap?.latitude)) ? Number(snap.latitude) : Number(rolePlace?.lat),
+      lng: Number.isFinite(Number(snap?.longitude)) ? Number(snap.longitude) : Number(rolePlace?.lng),
+    };
+    const stacks = clusterPhotoPinsByLocation(state?.photo_pins, state?.unified_photos, placeMap, {
+      maxMeters: PHOTO_STACK_CLUSTER_METERS,
+      rolePos,
+    });
+    const syncBadge = (wrapEl, prevBadge, count) => {
+      if (count > 1) {
+        const label = count > 99 ? "99+" : String(count);
+        let badge = prevBadge || wrapEl.querySelector?.(".mc-ml-photo-count") || null;
+        if (!badge && typeof document !== "undefined") {
+          badge = document.createElement("span");
+          badge.className = "mc-ml-photo-count";
+          badge.setAttribute("aria-hidden", "true");
+          wrapEl.appendChild(badge);
         }
-        if (coordsChanged(reused.lat, reused.lng, pLat, pLng)) {
-          reused.marker.setLngLat([pLng, pLat]);
-          reused.lat = pLat;
-          reused.lng = pLng;
+        if (badge && badge.textContent !== label) badge.textContent = label;
+        return badge;
+      }
+      prevBadge?.remove?.();
+      return null;
+    };
+
+    for (const st of stacks) {
+      const reused = prevPhotos.get(st.key);
+      if (reused) {
+        prevPhotos.delete(st.key);
+        reused.pin = st.cover;
+        reused.items = st.items;
+        reused.count = st.count;
+        reused.placeId = st.placeId;
+        reused.placeName = st.placeName;
+        reused.overlapsRole = st.overlapsRole;
+        if (reused.wrapEl) {
+          if (reused.wrapEl.title !== st.title) reused.wrapEl.title = st.title;
+          reused.wrapEl.classList?.toggle?.("is-stack", st.count > 1);
+          if (reused.wrapEl.dataset) {
+            reused.wrapEl.dataset.photoCount = String(st.count);
+            reused.wrapEl.dataset.placeId = st.placeId || "";
+          }
+          reused.badgeEl = syncBadge(reused.wrapEl, reused.badgeEl, st.count);
+        }
+        if (reused.imgEl && reused.src !== st.src) {
+          reused.src = st.src;
+          reused.imgEl.src = st.src;
+        }
+        if (coordsChanged(reused.lat, reused.lng, st.lat, st.lng)) {
+          reused.marker.setLngLat([st.lng, st.lat]);
+          reused.lat = st.lat;
+          reused.lng = st.lng;
+        }
+        if (!reused.offset || reused.offset[0] !== st.offset[0] || reused.offset[1] !== st.offset[1]) {
+          reused.marker.setOffset?.(st.offset);
+          reused.offset = st.offset;
         }
         photoEntries.push(reused);
         photoMarkers.push(reused.marker);
       } else {
-        const wrap = document.createElement("button"); wrap.type = "button"; wrap.className = "mc-ml-photo-pin"; wrap.title = nextTitle;
-        const img = document.createElement("img"); img.className = "mc-ml-photo-img"; img.alt = pin.caption || "地点照片"; img.src = src;
-        attachPhotoPinErrorFallback(img, wrap, pin, { apiClient });
+        const wrap = document.createElement("button");
+        wrap.type = "button";
+        wrap.className = st.count > 1 ? "mc-ml-photo-pin is-stack" : "mc-ml-photo-pin";
+        wrap.title = st.title;
+        if (wrap.dataset) {
+          wrap.dataset.photoCount = String(st.count);
+          wrap.dataset.placeId = st.placeId || "";
+        }
+        const img = document.createElement("img");
+        img.className = "mc-ml-photo-img";
+        img.alt = st.cover?.caption || st.placeName || "地点照片";
+        img.src = st.src;
+        attachPhotoPinErrorFallback(img, wrap, st.cover, { apiClient });
         wrap.appendChild(img);
+        const badgeEl = syncBadge(wrap, null, st.count);
         const entry = {
-          key,
+          key: st.key,
           marker: null,
+          el: wrap,
           wrapEl: wrap,
           imgEl: img,
-          pin,
-          src,
-          lat: pLat,
-          lng: pLng,
+          badgeEl,
+          pin: st.cover,
+          items: st.items,
+          count: st.count,
+          placeId: st.placeId,
+          placeName: st.placeName,
+          overlapsRole: st.overlapsRole,
+          offset: st.offset,
+          src: st.src,
+          lat: st.lat,
+          lng: st.lng,
+          _detached: false,
         };
-        wrap.addEventListener("click", (ev) => { ev.stopPropagation(); onOpenPhoto?.(entry.pin); });
-        entry.marker = new window.maplibregl.Marker({ element: wrap, offset: [28, -14] }).setLngLat([pLng, pLat]).addTo(map);
+        wrap.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (entry.count > 1) openPhotoStackGallery(entry, { onOpenPhoto, map });
+          else onOpenPhoto?.(entry.pin);
+        });
+        entry.marker = new window.maplibregl.Marker({ element: wrap, offset: st.offset }).setLngLat([st.lng, st.lat]).addTo(map);
         photoEntries.push(entry);
         photoMarkers.push(entry.marker);
       }
@@ -747,5 +1004,6 @@ export function reconcilePlaceCityAndPhotoMarkers(
   for (const stale of prevCities.values()) { try { stale.marker.remove(); } catch (_) {} }
   for (const stale of prevPhotos.values()) { try { stale.marker.remove(); } catch (_) {} }
 
+  registerMapPhotoEntries(map, photoEntries);
   return { map, landmarkEntries, cityEntries, photoEntries, photoMarkers };
 }

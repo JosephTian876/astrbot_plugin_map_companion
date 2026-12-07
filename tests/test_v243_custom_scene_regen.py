@@ -246,7 +246,13 @@ class TestV243CustomSceneRegen(unittest.IsolatedAsyncioTestCase):
         long_note = prefix + ("柔和暖金光线拂过原木书桌与杯中红茶，" * 30)
         self.assertGreater(len(long_note), 500)
 
-        prompt = self.art_bridge._compose_scene_prompt(snap, custom_note=long_note)
+        prompt = self.art_bridge._compose_scene_prompt(
+            snap,
+            custom_note=long_note,
+            override_weather=True,
+            override_lighting=True,
+            override_framing=True,
+        )
         self.assertIn("PRIMARY SCENE DIRECTIVE:", prompt)
         # Appears BEFORE character & location (high semantic priority!)
         self.assertLess(prompt.index("PRIMARY SCENE DIRECTIVE:"), prompt.index("character:"))
@@ -428,7 +434,7 @@ class TestV243CustomSceneRegen(unittest.IsolatedAsyncioTestCase):
     # ------------------------------------------------- 5. LLM Prompt Refinement & Offline Fallback
     async def test_llm_prompt_refinement_sanitization_and_graceful_fallback(self) -> None:
         self.assertEqual(_sanitize_llm_visual_cues("```text\nPrompt: golden hour backlighting, gentle snowfall\n```"), "golden hour backlighting, gentle snowfall")
-        self.assertEqual(_sanitize_llm_visual_cues("I cannot assist with that request."), "")
+        self.assertEqual(_sanitize_llm_visual_cues('{"prompt_en":"","overrides_weather":false,"overrides_lighting":false,"overrides_framing":false,"refused":true}'), "")
 
         llm_calls: list[tuple[str, str]] = []
 

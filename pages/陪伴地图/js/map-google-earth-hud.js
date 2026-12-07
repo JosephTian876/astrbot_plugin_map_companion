@@ -24,6 +24,7 @@ import { createImeGuard, isImeEventGuarded } from "./ime-guard.js";
 import { closeUserGpsReconnectPopover } from "./map-marker-reconciler.js";
 import { createSearchHelpButton, openSearchGuideModal } from "./search-guide-modal.js";
 import { attachKnowledgeCardSynergyActions } from "./map-synergy-hud.js";
+import { createSolarBadgeUpdater, createStreamProgressController } from "./map-engine-perf.js";
 
 const EXPANDED_KEY = "mc_ge_expanded_v1";
 const RECENT_SEARCH_KEY = "mc_ge_recent_searches_v1";
@@ -422,12 +423,13 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
 
   const solarBadge = mk("div", "mc-ge-solar-badge");
   solarBadge.id = "ge-solar-badge";
-  const solarTextEl = mkIco("span", "mc-ge-solar-text", "sun", "实时太阳光照 · 同步世界时间");
+  const solarTextEl = mk("span", "mc-ge-solar-text");
   const solarToggleBtn = mk("button", "mc-ge-solar-mode-btn", "真实昼夜");
   solarToggleBtn.type = "button"; solarToggleBtn.id = "btn-ge-solar-mode";
   solarToggleBtn.title = "切换「真实昼夜」与「常亮清晰」";
   on(solarToggleBtn, "click", () => callbacks.onToggleRealDayNight?.());
   solarBadge.append(solarTextEl, solarToggleBtn);
+  const updateSolarBadge = createSolarBadgeUpdater({ solarBadge, solarTextEl, solarToggleBtn, mk, mkIco });
 
   topRight.append(vpRow, solarBadge);
   worldLayer.appendChild(topRight);
@@ -873,6 +875,7 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   const scaleWrap = mk("button", "mc-ge-scale-wrap is-clickable");
   scaleWrap.type = "button"; scaleWrap.title = "点击切换公制（公里/米）与英制（英里/英尺）";
   const scaleBar = mk("span", "mc-ge-scale-bar"); scaleBar.id = "ge-scale-bar-line";
+  scaleBar.style.width = "108px"; scaleBar.style.transformOrigin = "left center";
   const scaleLabel = mk("span", "mc-ge-scale-label", "1,000 公里"); scaleLabel.id = "ge-scale-bar-label";
   scaleWrap.append(scaleBar, scaleLabel);
 
@@ -923,12 +926,8 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   }
 
   // ---------- 实时遥测、海拔采样 & 瓦片流进度环（rAF 合批 + 拖拽期零布局重排） ----------
-  let lastCursor = null;
-  let lastElevQueryTs = 0;
-  let lastElevM = null;
-  let isMapMoving = false;
-  let telemetryRaf = 0;
-  let mouseMoveRaf = 0;
+  let lastCursor = null, lastElevQueryTs = 0, lastElevM = null, lastTelemetryTs = 0;
+  let isMapMoving = false, telemetryRaf = 0, mouseMoveRaf = 0;
   let pendingMouseEv = null;
   let cachedVh = worldLayer.clientHeight || 720;
   const hudNeedle = compassDial.querySelector("#ge-hud-compass-needle");
@@ -946,42 +945,9 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
 
   const STALL_HINT_MSG = "海外底图加载较慢，可在「设置 → 真实地球地图模式」切国内直连或离线地球";
   const stallTimeoutMs = Number.isFinite(Number(callbacks.stallTimeoutMs)) ? Math.max(0, Number(callbacks.stallTimeoutMs)) : 12000;
-  let streamSettleTimer = null, latestPct = 100, streamOverseas = true, stallHintShown = false, stallHintActive = false;
-  const clearStreamSettleTimer = () => { if (streamSettleTimer) { clearTimeout(streamSettleTimer); streamSettleTimer = null; } };
-  const dismissStallToast = () => {
-    if (!stallHintActive) return;
-    stallHintActive = false;
-    callbacks.onDismissToast?.(STALL_HINT_MSG);
-    document.querySelectorAll?.("#toast-stack .mc-toast").forEach((el) => {
-      if (el.dataset?.toastKey === STALL_HINT_MSG || el.textContent === STALL_HINT_MSG) el.remove();
-    });
-  };
-  cleanups.push(() => { clearStreamSettleTimer(); dismissStallToast(); });
-
-  const updateStreamProgress = (pct = 100, opts = {}) => {
-    latestPct = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
-    if (typeof opts?.overseas === "boolean") streamOverseas = opts.overseas;
-    const circ = 47.12;
-    if (streamArc) streamArc.setAttribute("stroke-dashoffset", String((circ * (1 - latestPct / 100)).toFixed(2)));
-    if (streamPct) streamPct.textContent = `${latestPct}%`;
-    streamWrap.classList.toggle("is-streaming", latestPct < 100);
-    if (latestPct >= 95 || !streamOverseas) dismissStallToast();
-    if (latestPct >= 100 || !streamOverseas) { clearStreamSettleTimer(); return; }
-    if (!streamSettleTimer) {
-      streamSettleTimer = setTimeout(() => {
-        streamSettleTimer = null;
-        if (streamArc) streamArc.setAttribute("stroke-dashoffset", "0");
-        if (streamPct) streamPct.textContent = "100%";
-        streamWrap.classList.remove("is-streaming");
-        const isOverseas = typeof callbacks.isOverseasBasemap === "function" ? callbacks.isOverseasBasemap() : streamOverseas;
-        const loaded = typeof callbacks.isBasemapLoaded === "function" ? callbacks.isBasemapLoaded() : false;
-        if (!stallHintShown && isOverseas && !loaded && latestPct < 95) {
-          stallHintShown = true; stallHintActive = true;
-          callbacks.onToast?.(STALL_HINT_MSG, "info", 7000);
-        }
-      }, stallTimeoutMs);
-    }
-  };
+  const streamCtrl = createStreamProgressController({ streamWrap, streamArc, streamPct, callbacks, stallTimeoutMs, stallHintMsg: STALL_HINT_MSG });
+  cleanups.push(streamCtrl.cleanup);
+  const updateStreamProgress = streamCtrl.update;
 
   const queryElevationSafe = (lat, lng) => {
     try {
@@ -993,6 +959,8 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     return null;
   };
 
+  const setText = (el, v) => { if (el && el.textContent !== v) el.textContent = v; };
+  const syncNeedle = () => { if (hudNeedle) hudNeedle.style.transform = `rotate(${(-(map.getBearing?.() ?? 0)).toFixed(1)}deg)`; };
   const updateTelemetry = () => {
     const center = map.getCenter?.() || { lat: 0, lng: 0 };
     const z = map.getZoom?.() ?? 2;
@@ -1000,8 +968,8 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     const pitch = map.getPitch?.() ?? 0;
     const vh = cachedVh || 720;
 
-    if (hudNeedle) hudNeedle.style.transform = `rotate(${(-bearing).toFixed(1)}deg)`;
-    btnTilt3d.textContent = pitch > 8 ? "2D" : "3D";
+    syncNeedle();
+    setText(btnTilt3d, pitch > 8 ? "2D" : "3D");
     btnTilt3d.classList.toggle("is-active", pitch > 8);
 
     if (!compassPopover.hidden) {
@@ -1012,15 +980,17 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
       bearSlider.value = String(normBear);
     }
 
+    // 比例尺走纯 GPU transform: scaleX()（零布局重排、零击穿毛玻璃合成缓存）+ 移动期 10Hz 节流
     const sc = computeScaleBarByUnit(z, center.lat, 108, unitSystem);
-    scaleBar.style.width = `${sc.widthPx}px`;
-    scaleLabel.textContent = sc.label;
+    const scTf = `scaleX(${Math.max(0.2, Math.min(1, sc.widthPx / 108)).toFixed(4)})`;
+    if (scaleBar.style.transform !== scTf) scaleBar.style.transform = scTf;
+    setText(scaleLabel, sc.label);
 
     const altMeters = computeCameraAltitudeMeters(z, center.lat, vh);
-    altEl.textContent = formatAltitudeByUnit(altMeters, unitSystem);
+    setText(altEl, formatAltitudeByUnit(altMeters, unitSystem));
 
     const pt = lastCursor || center;
-    dmsEl.textContent = formatCoordByMode(pt.lat, pt.lng, coordFormat);
+    setText(dmsEl, formatCoordByMode(pt.lat, pt.lng, coordFormat));
     // 拖拽缩放期跳过同步地形海拔查询，避免每帧卡顿；停止后在 moveend 精确刷新
     if (!isMapMoving) {
       const eVal = queryElevationSafe(pt.lat, pt.lng);
@@ -1037,7 +1007,9 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     }
     telemetryRaf = requestAnimationFrame(() => {
       telemetryRaf = 0;
-      updateTelemetry();
+      const t = Date.now();
+      if (isMapMoving && t - lastTelemetryTs < 100) { syncNeedle(); return; }
+      lastTelemetryTs = t; updateTelemetry();
     });
   };
 
@@ -1124,16 +1096,6 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     btnOrbit.classList.toggle("is-active", Boolean(autoOrbiting));
     solarToggleBtn.textContent = realDayNight ? "真实昼夜" : "常亮清晰";
     solarToggleBtn.classList.toggle("is-bright", !realDayNight);
-  };
-
-  const updateSolarBadge = (lighting) => {
-    if (!lighting) return;
-    const ico = !lighting.realDayNight ? "bulb" : lighting.phase === "night" ? "moon" : lighting.phase === "twilight" ? "sunset" : "sun";
-    solarTextEl.innerHTML = mcIconLabel(ico, lighting.realDayNight ? "实时太阳光照 · 同步世界时间" : "常亮清晰视图 · 全天候高亮");
-    const sub = lighting.subsolar || {};
-    solarBadge.title = `太阳直射点 ${sub.lat ?? 0}°, ${sub.lng ?? 0}° · 高度角 ${lighting.solarAltDeg ?? 0}°（${lighting.phaseLabel || ""}）`;
-    solarToggleBtn.textContent = lighting.realDayNight ? "真实昼夜" : "常亮清晰";
-    solarToggleBtn.classList.toggle("is-bright", !lighting.realDayNight);
   };
 
   let elevProfileHandle = null;

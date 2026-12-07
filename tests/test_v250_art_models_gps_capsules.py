@@ -307,7 +307,7 @@ class TestV250ArtModelsGpsCapsules(unittest.IsolatedAsyncioTestCase):
         refusal_provider = FakeProvider(
             "p_refuse",
             "strict-safety-llm",
-            reply="I'm sorry, I cannot fulfill this request due to content guidelines.",
+            reply='{"prompt_en":"","overrides_weather":false,"overrides_lighting":false,"overrides_framing":false,"refused":true}',
         )
         failing_provider = FakeProvider(
             "p_fail",

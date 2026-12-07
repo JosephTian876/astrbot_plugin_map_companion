@@ -504,10 +504,21 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 self._emit_arrival_capsule_payload(cap_payload)
 
         # Hook-6-safe private-only past-visit recall cache (refreshed once on arrival, never per turn!)
+        default_room_name = ""
+        if default_room_id:
+            try:
+                sp = self._resolve_indoor_for_place(world.world_id, updated_dest)
+                rm = sp.find_room(default_room_id) if sp is not None else None
+                if rm is not None:
+                    default_room_name = rm.name
+            except Exception:
+                default_room_name = ""
         self._schedule_past_visit_hint_refresh(
             role_id=presence.role_id,
             world_id=world.world_id,
             place=updated_dest,
+            room_name=default_room_name,
+            exclude_log_id=log.log_id,
         )
 
         return arrived_presence, slice_text, cand
@@ -518,40 +529,111 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         role_id: str,
         world_id: str,
         place: PlaceNode,
+        room_name: str = "",
+        exclude_log_id: str = "",
     ) -> str:
-        """Async-query private past memories on arrival and cache a compact <=28-char hint."""
+        """Async-query strict exact-place private past memories on arrival and cache a <=28-char hint.
+
+        Defense-in-depth invariants:
+        - Passes ``exact_place_only=True`` when accepted by ``querier``.
+        - Consumer-side filter strictly rejects ``match_scope in ("city", "search")``, mismatched
+          ``place_id`` / ``place_name``, and the just-created ``exclude_log_id`` arrival log.
+        - Ranks candidates: room-specific memory > substantive place memory > historical footprint
+          (stripping redundant ``抵达{place.name}：`` prefix). Returns ``""`` if none match.
+        """
         querier = getattr(self, "_location_memory_querier", None)
         if not callable(querier):
             return ""
+        clean_room = str(room_name or "").strip()
+        clean_excl = str(exclude_log_id or "").strip()
+        call_kwargs: dict[str, Any] = {
+            "place_name": place.name,
+            "city": place.city,
+            "place_id": place.place_id,
+            "world_id": world_id,
+            "role_id": role_id,
+            "room_name": clean_room,
+            "limit": 6,
+            "scope_kind": "private",
+            "exact_place_only": True,
+        }
         try:
-            res = querier(
-                place_name=place.name,
-                city=place.city,
-                place_id=place.place_id,
-                world_id=world_id,
-                role_id=role_id,
-                limit=2,
-                scope_kind="private",
-            )
+            sig = inspect.signature(querier)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            filtered_kw = call_kwargs if accepts_var_kw else {k: v for k, v in call_kwargs.items() if k in params}
+        except (TypeError, ValueError):
+            filtered_kw = call_kwargs
+        try:
+            res = querier(**filtered_kw)
             items = await res if inspect.isawaitable(res) else res
         except Exception as exc:
             logger.debug("Past visit hint refresh skipped: %s", exc)
             return ""
-        hint = ""
+
+        expected_pid = str(place.place_id or "").strip()
+        expected_pname_low = str(place.name or "").strip().lower()
+        clean_room_low = clean_room.lower()
+        arrival_prefix = f"抵达{place.name}："
+        arrival_prefix_alt = f"抵达{place.name}:"
+
+        best_tier = -1
+        best_text = ""
         for item in items or []:
             if not isinstance(item, Mapping):
                 continue
+            m_scope = str(item.get("match_scope") or "").strip().lower()
+            if m_scope in ("city", "search"):
+                continue
+            meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+            item_pid = str(item.get("place_id") or meta.get("geo_place_id") or "").strip()
+            if item_pid and expected_pid and item_pid != expected_pid:
+                continue
+            if not item_pid:
+                item_pname = str(meta.get("geo_place_name") or item.get("place_name") or "").strip().lower()
+                if item_pname and expected_pname_low and item_pname != expected_pname_low:
+                    continue
+            if clean_excl:
+                item_log_id = str(meta.get("arrival_log_id") or meta.get("log_id") or "").strip()
+                if item_log_id and item_log_id == clean_excl:
+                    continue
+
             cand = str(item.get("summary") or item.get("title") or item.get("content") or "").strip()
             cand = " ".join(cand.split())
-            if cand:
-                hint = cand[:27].rstrip() + "…" if len(cand) > 28 else cand
-                break
+            if not cand:
+                continue
+
+            ev_kind = str(meta.get("geo_event_kind") or item.get("geo_event_kind") or "").strip().lower()
+            is_footprint = ev_kind == "footprint" and str(item.get("source") or "") != "local"
+            if is_footprint:
+                if cand.startswith(arrival_prefix):
+                    cand = cand[len(arrival_prefix):].strip() or cand
+                elif cand.startswith(arrival_prefix_alt):
+                    cand = cand[len(arrival_prefix_alt):].strip() or cand
+
+            item_room = str(item.get("room_name") or meta.get("geo_room_name") or meta.get("room_name") or "").strip().lower()
+            hay_room = f"{item_room} {cand.lower()}"
+            room_hit = bool(clean_room_low and clean_room_low in hay_room)
+
+            if room_hit and not is_footprint:
+                tier = 3
+            elif not is_footprint:
+                tier = 2
+            else:
+                tier = 1
+
+            if tier > best_tier:
+                best_tier = tier
+                best_text = cand[:27].rstrip() + "…" if len(cand) > 28 else cand
+                if tier == 3:
+                    break
+
         cache = getattr(self, "_past_visit_hints", None)
         if not isinstance(cache, dict):
             cache = {}
             self._past_visit_hints = cache
-        cache[(str(role_id or ""), str(world_id or ""), str(place.place_id or ""))] = (hint, time.monotonic())
-        return hint
+        cache[(str(role_id or ""), str(world_id or ""), expected_pid)] = (best_text, time.monotonic())
+        return best_text
 
     def _schedule_past_visit_hint_refresh(
         self,
@@ -559,10 +641,18 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         role_id: str,
         world_id: str,
         place: PlaceNode,
+        room_name: str = "",
+        exclude_log_id: str = "",
     ) -> None:
         if not callable(getattr(self, "_location_memory_querier", None)):
             return
-        coro = self.refresh_past_visit_hint_async(role_id=role_id, world_id=world_id, place=place)
+        coro = self.refresh_past_visit_hint_async(
+            role_id=role_id,
+            world_id=world_id,
+            place=place,
+            room_name=room_name,
+            exclude_log_id=exclude_log_id,
+        )
         try:
             running = asyncio.get_running_loop()
             running.create_task(coro)

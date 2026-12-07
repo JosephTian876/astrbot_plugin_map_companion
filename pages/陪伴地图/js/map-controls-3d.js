@@ -10,7 +10,14 @@
 import { safeStorageGet, safeStorageSet } from "./state-store.js";
 import { attachCelestialStarfield } from "./celestial-starfield.js";
 import { resolveTransitModeMeta } from "./mc-icons.js";
+import {
+  applyPhotoStackZoomVisibility,
+  getRegisteredMapPhotoEntries,
+  registerMapPhotoEntries,
+  syncMarkerAttachment,
+} from "./map-marker-visibility.js";
 export { normalizeStyleTileUrls, rewriteSingleUrl } from "./map-tile-transport.js";
+export { getRegisteredMapPhotoEntries, registerMapPhotoEntries };
 
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
@@ -159,10 +166,26 @@ export function computeSubsolarPoint(date = new Date()) {
   };
 }
 
+let _terminatorCache = { lat: NaN, lng: NaN, steps: 0, ts: 0, fc: null };
+
+export function clearSolarTerminatorCache() {
+  _terminatorCache = { lat: NaN, lng: NaN, steps: 0, ts: 0, fc: null };
+}
+
 export function buildSolarTerminatorGeoJson(subsolarLat, subsolarLng, steps = 240) {
   const safeLat = Number.isFinite(subsolarLat) ? subsolarLat : 0;
   const safeLng = Number.isFinite(subsolarLng) ? subsolarLng : 0;
   const nSteps = Math.max(180, Number(steps) || 240);
+  const nowMs = Date.now();
+  if (
+    _terminatorCache.fc &&
+    _terminatorCache.steps === nSteps &&
+    Math.abs(safeLat - _terminatorCache.lat) < 0.25 &&
+    Math.abs(safeLng - _terminatorCache.lng) < 0.25 &&
+    nowMs - _terminatorCache.ts < 60000
+  ) {
+    return _terminatorCache.fc;
+  }
   const effDec = (safeLat >= 0 ? Math.max(safeLat, 0.08) : Math.min(safeLat, -0.08)) * DEG2RAD;
   const sinD = Math.sin(effDec);
   const cosD = Math.cos(effDec);
@@ -225,7 +248,7 @@ export function buildSolarTerminatorGeoJson(subsolarLat, subsolarLng, steps = 24
     return { type: "MultiPolygon", coordinates: polys };
   };
 
-  return {
+  const fc = {
     type: "FeatureCollection",
     features: [
       { type: "Feature", properties: { band: "twilight_outer" }, geometry: makeMultiBand(2.0) },
@@ -234,12 +257,14 @@ export function buildSolarTerminatorGeoJson(subsolarLat, subsolarLng, steps = 24
       { type: "Feature", properties: { band: "terminator_line" }, geometry: { type: "LineString", coordinates: buildCurve(0, -180, 180, nSteps) } },
     ],
   };
+  _terminatorCache = { lat: safeLat, lng: safeLng, steps: nSteps, ts: nowMs, fc };
+  return fc;
 }
 
 export function computeSolarSkyAndLight(
   viewLat = 35,
   viewLng = 105,
-  { date = new Date(), realDayNight = true, layerMode = "vector3d", theme = "muji_paper", zoom = 12 } = {}
+  { date = new Date(), realDayNight = true, layerMode = "vector3d", theme = "muji_paper", zoom = 12, includeTerminatorGeoJson = true, skipTerminatorGeoJson = false } = {}
 ) {
   const sub = computeSubsolarPoint(date);
   const lat = Number.isFinite(viewLat) ? viewLat : 35;
@@ -306,7 +331,7 @@ export function computeSolarSkyAndLight(
       : fixedSpaceLight,
     hillshadeDirection: Math.round(realDayNight ? azDeg : 315) % 360,
     hillshadeAltitude: clamp(Math.round(realDayNight ? Math.max(22, effAlt) : 45), 22, 74),
-    terminatorGeoJson: buildSolarTerminatorGeoJson(sub.lat, sub.lng, 240),
+    terminatorGeoJson: (skipTerminatorGeoJson || includeTerminatorGeoJson === false) ? null : buildSolarTerminatorGeoJson(sub.lat, sub.lng, 240),
   };
 }
 
@@ -943,23 +968,7 @@ export function attachGoogleEarthControls(map, containerEl, callbacks = {}) {
   };
 
   const syncCameraUi = () => {
-    // 3D 天球星空直接同步跟手（<0.5ms），其余轻量 DOM 合并单帧更新
-    const z = map.getZoom?.() ?? 2;
-    if (z <= 5.8) {
-      const center = map.getCenter?.() || { lng: 0, lat: 0 };
-      if (!lastShowCosmos) {
-        lastShowCosmos = true;
-        worldLayer?.classList?.toggle("is-globe-space", true);
-        starfield.setActive(true);
-      }
-      starfield.updateCamera({
-        lng: center.lng,
-        lat: center.lat,
-        bearing: map.getBearing?.() ?? 0,
-        pitch: map.getPitch?.() ?? 0,
-        zoom: z,
-      });
-    }
+    // 合并同帧多次 move 事件至单次 rAF，彻底消除同步+rAF 双次调用 starfield.updateCamera
     if (camRafId === null && typeof requestAnimationFrame === "function") {
       camRafId = requestAnimationFrame(flushCameraUi);
     } else if (typeof requestAnimationFrame !== "function") {
@@ -1078,23 +1087,23 @@ export function applyZoomMarkerVisibility(map, landmarkEntries = [], cityEntries
     pushPinnedBox(opts.userMarker, isMobile ? 72 : 60, isMobile ? 72 : 60, true);
   }
 
-  // 1. 地标图钉（街道级显示 + 屏幕空间去重防堆叠，移动端加大碰撞净空防居所徽章重叠）
+  // 1. 地标图钉（街道级显示 + 屏幕空间去重 + 隐藏真退队释放投影队列）
   if (!showLandmarks) {
     for (const item of landmarkEntries) {
       item?.el?.classList?.add("is-zoom-hidden");
       item?.el?.classList?.remove("is-collision-hidden");
+      syncMarkerAttachment(map, item, false);
     }
   } else if (canProject && landmarkEntries.length > 0) {
     const projected = landmarkEntries.map((item) => {
       const ll = item?.marker?.getLngLat?.();
       const pt = ll ? map.project([ll.lng, ll.lat]) : { x: -9999, y: -9999 };
       const shownText = String(item?.pinEl?.textContent || item?.place?.name || "");
-      const labelLen = shownText.length;
       const isSelected = Boolean(opts.selectedPlaceId && item?.place?.place_id === opts.selectedPlaceId);
       const isHome = Boolean(item?.place?.indoor_space_id);
       return {
         x: pt.x, y: pt.y,
-        width: clamp(labelLen * (isMobile ? 13 : 12) + (isMobile ? 36 : 30), isMobile ? 76 : 64, isMobile ? 188 : 164),
+        width: clamp(shownText.length * (isMobile ? 13 : 12) + (isMobile ? 36 : 30), isMobile ? 76 : 64, isMobile ? 188 : 164),
         height: isMobile ? 34 : 28,
         priority: (isSelected ? 1000 : 0) + (isHome ? 200 : 0) + (item?.place?.fog_state === "visited" ? 50 : 0),
       };
@@ -1103,20 +1112,24 @@ export function applyZoomMarkerVisibility(map, landmarkEntries = [], cityEntries
       occupiedRects: occupied, pad: isMobile ? 14 : 8, allowCluster: false,
     });
     landmarkEntries.forEach((item, idx) => {
+      const isVis = visible.has(idx);
       item?.el?.classList?.remove("is-zoom-hidden");
-      item?.el?.classList?.toggle("is-collision-hidden", !visible.has(idx));
+      item?.el?.classList?.toggle("is-collision-hidden", !isVis);
+      syncMarkerAttachment(map, item, isVis);
     });
   } else {
     for (const item of landmarkEntries) {
       item?.el?.classList?.remove("is-zoom-hidden", "is-collision-hidden");
+      syncMarkerAttachment(map, item, true);
     }
   }
 
-  // 2. 城市胶囊（球面/区域级显示 + 屏幕空间防碰撞与 +N 邻近城市聚合）
+  // 2. 城市胶囊（球面/区域级显示 + 屏幕空间防碰撞与 +N 邻近城市聚合 + 隐藏真退队）
   if (showLandmarks) {
     for (const item of cityEntries) {
       item?.el?.classList?.add("is-zoom-hidden");
       item?.el?.classList?.remove("is-collision-hidden");
+      syncMarkerAttachment(map, item, false);
     }
   } else if (canProject && cityEntries.length > 0) {
     const projected = cityEntries.map((item) => {
@@ -1137,6 +1150,7 @@ export function applyZoomMarkerVisibility(map, landmarkEntries = [], cityEntries
       item?.el?.classList?.remove("is-zoom-hidden");
       const isVis = visible.has(idx);
       item?.el?.classList?.toggle("is-collision-hidden", !isVis);
+      syncMarkerAttachment(map, item, isVis);
       const pill = item?.pillEl || item?.el?.querySelector?.(".mc-ml-city-pill");
       if (pill) {
         const baseCity = item?.city || pill.dataset.baseCity || pill.textContent || "";
@@ -1159,6 +1173,10 @@ export function applyZoomMarkerVisibility(map, landmarkEntries = [], cityEntries
   } else {
     for (const item of cityEntries) {
       item?.el?.classList?.remove("is-zoom-hidden", "is-collision-hidden");
+      syncMarkerAttachment(map, item, true);
     }
   }
+
+  // 3. 照片栈缩放分级与退队管理（z < 6.5 退队 / 6.5..15.0 微圆点 / z >= 15.0 实体相片栈）
+  applyPhotoStackZoomVisibility(map, zoom, opts.photoEntries);
 }

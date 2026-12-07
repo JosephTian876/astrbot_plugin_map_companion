@@ -155,7 +155,7 @@ test("Item #12 & #19: Model Settings Panel, Provider Options & Live City Autocom
 
 test("Item #13 & #19: Chinese Built-In Skill, Ctrl+K 'skill' Search, Welcome Card & '7 套模板' Copy", () => {
   assert.equal(BUILTIN_SKILL_SUMMARY.name, "world-architect");
-  assert.equal(BUILTIN_SKILL_SUMMARY.tools.length, 15);
+  assert.equal(BUILTIN_SKILL_SUMMARY.tools.length, 16);
 
   const skillMd = fs.readFileSync(path.join(REPO_ROOT, "skills", "world-architect", "SKILL.md"), "utf8");
   assert.ok(skillMd.includes("世界架构师"), "SKILL.md must be rewritten in Chinese");

@@ -1,9 +1,11 @@
 ---
 name: world-architect
-description: 陪伴地图（astrbot_plugin_map_companion）内置世界架构师、双通道空间视野、2D 室内原子共创、自主相片分享、世界快照回档与疗愈生活技能：完整覆盖 15 个可独立开关的对话工具——房间/地图双通道识图环顾（map_look_around）、非破坏性原子房间与墙地粉刷共创（map_cobuild_room）、互动彩蛋感知、地点回忆封存与照片图钉（map_pin_memory）、零冗余世界/距离/天气查询（map_check_world），以及 7 套通用世界模板、自然语言建世界、多楼层户型改造、地标路网、多站自主行程、真实街道/铁路通勤、AI 精绘底图与此刻场景重绘。
+description: 陪伴地图（astrbot_plugin_map_companion）世界架构师与 M3 共创技能：私聊默认启用 5 核心 + 1 统一共创入口（map_cocreate_draft），覆盖空间视野、原子房间共创、L1 便签与故事线、L2 WCAG 主题配色与氛围粒子、L3 安全小组件与温柔小机关及 16 个可独立开关工具（日常聊天直接调用工具即可，无需开启 Computer Use）。
 ---
 
-# 世界架构师与空间共创技能 · World Architect (v1.0.0-beta.1)
+# 世界架构师与空间共创技能 · World Architect (v1.0.0-beta.2)
+
+> **零配置说明**：日常对话请直接调用已注册的 `map_*` 工具（复杂配方可调用 `map_cocreate_draft(action="help", topic=...)` 按需拉取），**无需**开启 AstrBot Computer Use 或读取本地文件；本文件同时面向已开启沙箱/本地权限的管理员与外部 Coding Agent。
 
 当用户希望在对话中**让你看看现在房间/地图什么样、一起粉刷墙面地板或布置 2D 室内多楼层房间、把房间记忆或照片钉在地图上、查询周边地标/天气/距离、切换 7 套世界模板、规划多站自主行程、真实通勤出发或步入房间、绘制此刻场景插画**时，请严格遵循本指南自然地调用对应工具。
 
@@ -22,7 +24,7 @@ description: 陪伴地图（astrbot_plugin_map_companion）内置世界架构师
      - 若要搬走/移除用户摆放的家具、更换整体房间风格（`set_room_style`）或一次大改超过 3 件主体家具：如果用户**尚未明确要求**，请保持 `user_approved=false`，系统会自动生成待确认装修提案让用户一键批准；只有当用户在对话里明确提出或同意本次大改时，才传 `user_approved=true`。
 4. **严格隐私红线与工具开关尊重**
    - 群聊（`group`）下系统会自动剥离用户所在城市、真实距离、时差、用户天气与私密回忆，切勿在群聊中主动提及用户私密定位。
-   - 用户可在网页端「🧩 内置技能指南」逐项开启或关闭全部 **15 个地图工具**；若某工具被关闭，严禁伪造执行成功，用温和简短中文提示用户开启开关即可。
+   - 用户可在网页端「🧩 内置技能指南」逐项开启或关闭全部 **14 个地图工具**；若某工具被关闭，严禁伪造执行成功，用温和简短中文提示用户开启开关即可。
 5. **零瞬移、零幽灵在场（Presence Integrity）**
    - 每个室内空间、楼层与房间均以 `companion_present: bool` 精确追踪在场状态；未入住空间保持整洁空置，绝不出现分身或借用异地天气。
    - 跨地标移动优先调用 `map_move_to_place`（真实通勤动画与沿途进展）或 `map_plan_itinerary`（按时间推进的多站自主行程）；同地标换房间使用 `map_move_to_place(room_id=...)` 自然步入。
@@ -321,10 +323,13 @@ description: 陪伴地图（astrbot_plugin_map_companion）内置世界架构师
 
 ---
 
-### 15. `map_manage_wishlist`（进阶 · 仅私聊）
+### 16. `map_manage_wishlist`（进阶 · 仅私聊）
 管理私聊专属的共同愿望清单地标（添加「想去」、标记「已打卡」、移出或查询清单），持久化至 `world.sqlite3` 并在已连接记忆陪伴插件时自动写入 `geo_event_kind="wishlist"` 空间记忆：
 - `action` (`string`, 必填)：`add | checkin | remove | list`
 - `place_name` / `place_id` / `city` / `note`（按需填写）
+
+### 5. `map_cocreate_draft`（核心默认 · 5+1 统一共创与进阶工坊入口）
+通过单一精简入口覆盖 L1（纸感便利贴/旅途故事线）、L2（白名单 `--mc-*` WCAG AA 主题试穿/氛围粒子与白噪音混音/`MCBP2:` 蓝图）、L3（5 款白名单安全小组件与确定性 `Trigger-Action` 温柔小机关，冷却 >=30 分钟、单世界 <=12 条）以及全量世界工坊动作；传 `action="help", topic=...` 按需尾部拉取精准配方，零 KV-Cache 击穿。
 
 ---
 

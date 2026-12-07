@@ -10,6 +10,7 @@ ZERO aiohttp / quart / starlette imports.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -251,7 +252,7 @@ async def h_album_delete(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 async def h_album_delete_post(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     payload = await req.json()
     entry_id = str(payload.get("entry_id") or "").strip()
-    res = ctx.service.delete_album_entry(entry_id)
+    res = await asyncio.to_thread(ctx.service.delete_album_entry, entry_id)
     if not res.get("deleted"):
         return err("未找到该旅途手账记录", 404)
     return ok(res)
@@ -263,11 +264,11 @@ async def h_ui_prefs(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     if req.method == "POST":
         try:
             payload = await req.json()
-            return ok(ctx.service.update_ui_prefs(payload))
+            return ok(await asyncio.to_thread(ctx.service.update_ui_prefs, payload))
         except Exception as exc:
             return err(f"保存界面偏好失败：{exc}", 400)
     try:
-        return ok(ctx.service.get_ui_prefs())
+        return ok(await asyncio.to_thread(ctx.service.get_ui_prefs))
     except Exception as exc:
         return err(f"读取界面偏好失败：{exc}", 400)
 
@@ -296,12 +297,12 @@ async def h_ui_open_browser(ctx: RouterContext, req: NeutralRequest) -> HttpResu
 # --------------------------------------------------------------------------- Brand icon
 @route_handler("brand_icon_info")
 async def h_brand_icon_info(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    return ok(ctx.brand_icon_bridge.get_icon_info(include_data_url=req.q_flag("data")))
+    return ok(await asyncio.to_thread(ctx.brand_icon_bridge.get_icon_info, include_data_url=req.q_flag("data")))
 
 
 @route_handler("brand_icon_image")
 async def h_brand_icon_image(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    loaded = ctx.brand_icon_bridge.get_icon_bytes()
+    loaded = await asyncio.to_thread(ctx.brand_icon_bridge.get_icon_bytes)
     if loaded is None:
         return err("插件图标资源不可用", 404)
     return _image_result(req, loaded, "public, max-age=60")
@@ -317,14 +318,16 @@ async def h_brand_icon_upload(ctx: RouterContext, req: NeutralRequest) -> HttpRe
             if req.is_dashboard and not upload.found:
                 return err(_MISSING_FILE_MSG, 400)
             return ok(
-                ctx.brand_icon_bridge.save_uploaded_icon(
+                await asyncio.to_thread(
+                    ctx.brand_icon_bridge.save_uploaded_icon,
                     raw_bytes=upload.data if upload.found else None,
                     filename=_upload_filename(req, upload, "brand_icon"),
                 )
             )
         payload = await req.json()
         return ok(
-            ctx.brand_icon_bridge.save_uploaded_icon(
+            await asyncio.to_thread(
+                ctx.brand_icon_bridge.save_uploaded_icon,
                 base64_str=payload.get("base64"),
                 data_url=payload.get("data_url"),
                 filename=payload.get("filename"),
@@ -563,7 +566,8 @@ async def h_photos_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult
                 return err("照片超过 8 MB 大小上限，请压缩后再上传。", 400)
             caption = str(upload.fields.get("caption") or "").strip() if "caption" in upload.fields else ""
             return ok(
-                ctx.scene_art_bridge.save_uploaded_photo_pin(
+                await asyncio.to_thread(
+                    ctx.scene_art_bridge.save_uploaded_photo_pin,
                     raw_bytes=upload.data if upload.found else None,
                     filename=upload.filename or "photo",
                     role_id=_field(upload, "role_id", req.q("role_id") or None),
@@ -573,7 +577,8 @@ async def h_photos_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult
             )
         payload = await req.json()
         return ok(
-            ctx.scene_art_bridge.save_uploaded_photo_pin(
+            await asyncio.to_thread(
+                ctx.scene_art_bridge.save_uploaded_photo_pin,
                 base64_str=payload.get("base64"),
                 data_url=payload.get("data_url"),
                 filename=payload.get("filename"),
@@ -855,7 +860,8 @@ async def h_world_backdrop_upload(ctx: RouterContext, req: NeutralRequest) -> Ht
             if upload.too_large:
                 return err("底图图片超过 8 MB 大小上限，请压缩后再上传。", 400)
             return ok(
-                ctx.scene_art_bridge.save_uploaded_backdrop(
+                await asyncio.to_thread(
+                    ctx.scene_art_bridge.save_uploaded_backdrop,
                     target=_field(upload, "target", req.q("target") or "indoor"),
                     raw_bytes=upload.data if upload.found else None,
                     filename=upload.filename or "backdrop",
@@ -865,7 +871,8 @@ async def h_world_backdrop_upload(ctx: RouterContext, req: NeutralRequest) -> Ht
             )
         payload = await req.json()
         return ok(
-            ctx.scene_art_bridge.save_uploaded_backdrop(
+            await asyncio.to_thread(
+                ctx.scene_art_bridge.save_uploaded_backdrop,
                 target=str(payload.get("target") or "indoor"),
                 base64_str=payload.get("base64"),
                 data_url=payload.get("data_url"),

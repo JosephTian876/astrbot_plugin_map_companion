@@ -36,49 +36,94 @@ function walkFiles(dir, exts) {
 }
 
 // =====================================================================
-// 1. Automated CSS Border-Radius Token & Scope Guard (NEVER Regress!)
+// 1. Automated CSS/JS/HTML Border-Radius Constitution Guard (G1-G7)
 // =====================================================================
 
-test("v3.3.0 CSS Border-Radius Token & Scope Guard: 0 raw px, 0 out-of-:root --mc-radius-*, exact 3-tier concentric geometry", () => {
+test("Unified 5-Tier CSS/JS/HTML Border-Radius Guard (G1-G7): 6 canonical tokens, 0 px/rem fallbacks, 0 border-left slash, 0 !important hijack, concentric lock", () => {
   const tokensCss = fs.readFileSync(path.join(STYLES_ROOT, "tokens.css"), "utf8");
   const layoutCss = fs.readFileSync(path.join(STYLES_ROOT, "layout.css"), "utf8");
   const studioCss = fs.readFileSync(path.join(STYLES_ROOT, "world-studio.css"), "utf8");
+  const cocreateCss = fs.readFileSync(path.join(STYLES_ROOT, "cocreate-studio.css"), "utf8");
+  const livingCss = fs.readFileSync(path.join(STYLES_ROOT, "v24-living.css"), "utf8");
+  const sceneCss = fs.readFileSync(path.join(STYLES_ROOT, "scene-stage.css"), "utf8");
+  const mobileCss = fs.readFileSync(path.join(PAGE_ROOT, "css", "mobile-responsive.css"), "utf8");
 
-  // 1a. Verify :root defines canonical 3-tier concentric radius tokens & hoists all --mc-radius-* aliases
+  // 1a. Verify :root defines canonical 5-tier + micro even-grid radius tokens (6/8/12/16/20/999px) & unified aliases
   const rootMatch = tokensCss.match(/:root\s*\{([\s\S]*?)\}/);
   assert.ok(rootMatch, "tokens.css must define :root block");
   const rootBody = rootMatch[1];
-  assert.match(rootBody, /--mc-r-control\s*:\s*10px\s*;/, ":root must define --mc-r-control: 10px");
-  assert.match(rootBody, /--mc-r-track\s*:\s*13px\s*;/, ":root must define --mc-r-track: 13px");
-  assert.match(rootBody, /--mc-r-panel\s*:\s*14px\s*;/, ":root must define --mc-r-panel: 14px");
+  assert.match(rootBody, /--mc-r-micro\s*:\s*6px\s*;/, ":root must define --mc-r-micro: 6px");
+  assert.match(rootBody, /--mc-r-control\s*:\s*8px\s*;/, ":root must define --mc-r-control: 8px");
+  assert.match(rootBody, /--mc-r-subcard\s*:\s*12px\s*;/, ":root must define --mc-r-subcard: 12px");
+  assert.match(rootBody, /--mc-r-panel\s*:\s*16px\s*;/, ":root must define --mc-r-panel: 16px");
+  assert.match(rootBody, /--mc-r-stage\s*:\s*20px\s*;/, ":root must define --mc-r-stage: 20px");
   assert.match(rootBody, /--mc-r-pill\s*:\s*999px\s*;/, ":root must define --mc-r-pill: 999px");
-  for (const alias of ["--mc-radius-control", "--mc-radius-track", "--mc-radius-panel", "--mc-radius-pill", "--mc-radius-sm", "--mc-radius-md", "--mc-radius-lg"]) {
+  // Eliminate --mc-r-sm vs --mc-radius-sm divergence permanently
+  assert.match(rootBody, /--mc-r-sm\s*:\s*var\(--mc-r-control\)\s*;/, "--mc-r-sm must alias --mc-r-control");
+  assert.match(rootBody, /--mc-radius-sm\s*:\s*var\(--mc-r-control\)\s*;/, "--mc-radius-sm must alias --mc-r-control");
+  for (const alias of [
+    "--mc-radius-micro", "--mc-radius-control", "--mc-radius-subcard", "--mc-radius-track",
+    "--mc-radius-panel", "--mc-radius-stage", "--mc-radius-pill",
+    "--mc-radius-sm", "--mc-radius-md", "--mc-radius-lg", "--mc-radius-xl",
+  ]) {
     assert.ok(rootBody.includes(`${alias}:`), `:root in tokens.css must hoist ${alias}`);
   }
 
-  // 1b. Scan ALL CSS files in styles/ & css/: ZERO standalone raw px border-radius, ZERO px even in fallbacks
-  //     inside owned core CSS (tokens.css / layout.css / expansion-tuner.css), & ZERO --mc-radius-* outside :root
-  const strictCoreCss = new Set(["tokens.css", "layout.css", "expansion-tuner.css"]);
+  // G1, G2, G3, G4, G5, G7 across ALL non-vendor CSS files
   const allCssFiles = walkFiles(PAGE_ROOT, [".css"]);
-  assert.ok(allCssFiles.length >= 4);
+  assert.ok(allCssFiles.length >= 9, `Expected >= 9 CSS files, found ${allCssFiles.length}`);
+  const allowedSheetDecl = /^var\(--mc-r-stage\)\s+var\(--mc-r-stage\)\s+0\s+0$/i;
+
   for (const file of allCssFiles) {
     const raw = fs.readFileSync(file, "utf8");
     const rel = path.relative(REPO_ROOT, file);
-    const base = path.basename(file);
     const noComments = raw.replace(/\/\*[\s\S]*?\*\//g, "");
 
-    const rawPxHits = [];
+    const g1RawOrFallback = [];
+    const g2CalcHits = [];
+    const g4ImportantHits = [];
+    const g7BadSheetHits = [];
+
     for (const m of noComments.matchAll(/border(?:-(?:top|bottom)-(?:left|right))?-radius\s*:\s*([^;{}]+);/gi)) {
-      const val = m[1];
-      if (strictCoreCss.has(base)) {
-        if (/\b\d+(?:\.\d+)?px\b/i.test(val)) rawPxHits.push(m[0].trim());
-      } else if (!val.includes("var(") && /\b[1-9]\d*(?:\.\d+)?px\b/i.test(val)) {
-        rawPxHits.push(m[0].trim());
+      const val = m[1].trim();
+      // G1: ZERO non-zero px/rem/em literals anywhere (including inside var(--tok, Npx) fallbacks!)
+      if (/\b[1-9]\d*(?:\.\d+)?(?:px|rem|em)\b/i.test(val) || /\b0\.\d+(?:px|rem|em)\b/i.test(val)) {
+        g1RawOrFallback.push(m[0].trim());
+      }
+      // G2: ZERO orphan calc(...) arithmetic in border-radius
+      if (/\bcalc\s*\(/i.test(val)) {
+        g2CalcHits.push(m[0].trim());
+      }
+      // G4: ZERO !important hijacks (allow only explicit 0 !important split-button resets)
+      if (/!important/i.test(val) && !/^0\s*!important$/i.test(val)) {
+        g4ImportantHits.push(m[0].trim());
+      }
+      // G7: Unified 20px 20px 0 0 bottom sheets
+      if (/\s+0\s+0$/.test(val) && !allowedSheetDecl.test(val)) {
+        g7BadSheetHits.push(m[0].trim());
       }
     }
-    assert.deepEqual(rawPxHits, [], `Raw px border-radius forbidden in ${rel}: ${rawPxHits.join(" | ")}`);
 
-    // Check --mc-radius-* scope leak (MUST ONLY be defined in :root!)
+    assert.deepEqual(g1RawOrFallback, [], `[G1] Raw/fallback px/rem/em border-radius forbidden in ${rel}: ${g1RawOrFallback.join(" | ")}`);
+    assert.deepEqual(g2CalcHits, [], `[G2] Orphan calc() border-radius forbidden in ${rel}: ${g2CalcHits.join(" | ")}`);
+    assert.deepEqual(g4ImportantHits, [], `[G4] Non-zero border-radius !important hijack forbidden in ${rel}: ${g4ImportantHits.join(" | ")}`);
+    assert.deepEqual(g7BadSheetHits, [], `[G7] Bottom-sheet top-corner radius must use var(--mc-r-stage) in ${rel}: ${g7BadSheetHits.join(" | ")}`);
+
+    // G3: ZERO single-side thick border (>= 2px) paired with border-radius on the same rule
+    const g3SlashHits = [];
+    for (const m of noComments.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
+      const sel = m[1].trim().split("\n").pop().trim();
+      const body = m[2];
+      if (/border-radius\s*:\s*(?!0\b)/i.test(body) && /border-(?:left|right|top|bottom)\s*:\s*(?:[2-9]|\d{2,})px\b/i.test(body)) {
+        g3SlashHits.push(sel);
+      }
+      if (/\.mc-(?:role-quote|memory-card|tcp-quote)\b/.test(sel) && /border-left\s*:\s*(?:[2-9]|\d{2,})px\b/i.test(body)) {
+        g3SlashHits.push(`${sel} (modifier border-left)`);
+      }
+    }
+    assert.deepEqual(g3SlashHits, [], `[G3] Single-side thick border corner-slash forbidden in ${rel}: ${g3SlashHits.join(", ")}`);
+
+    // G5: ZERO radius token declarations outside :root (including all 6 [data-theme] blocks!)
     let depth = 0;
     let curSel = "";
     let buf = "";
@@ -92,7 +137,7 @@ test("v3.3.0 CSS Border-Radius Token & Scope Guard: 0 raw px, 0 out-of-:root --m
       } else if (ch === "}") {
         depth--;
         if (depth === 0) {
-          if (/--mc-radius-[a-z0-9-]+\s*:/i.test(buf) && !/^:root\b/.test(curSel)) {
+          if (/--(?:mc-r|mc-radius|radius)-[a-z0-9-]+\s*:/i.test(buf) && !/^:root\b/.test(curSel)) {
             outOfRootDefs.push(curSel);
           }
           buf = "";
@@ -101,10 +146,27 @@ test("v3.3.0 CSS Border-Radius Token & Scope Guard: 0 raw px, 0 out-of-:root --m
         buf += ch;
       }
     }
-    assert.deepEqual(outOfRootDefs, [], `Out-of-:root --mc-radius-* scope leak in ${rel}: ${outOfRootDefs.join(", ")}`);
+    assert.deepEqual(outOfRootDefs, [], `[G5] Out-of-:root radius token override forbidden in ${rel}: ${outOfRootDefs.join(", ")}`);
   }
 
-  // 1c. Global header & indoor header concentric consistency (13px track + 3px pad -> 10px controls; NO pill 999px on controls!)
+  // G1 & G3 across ALL non-vendor JS & HTML files (catch injected CSS like offline-packs-ui.js / text-companion-panel.js)
+  for (const file of walkFiles(PAGE_ROOT, [".js", ".html"])) {
+    const raw = fs.readFileSync(file, "utf8");
+    const rel = path.relative(REPO_ROOT, file);
+    const badJsHits = [];
+    for (const m of raw.matchAll(/border(?:-(?:top|bottom)-(?:left|right))?-radius\s*:\s*([^;}"'`\n]+)/gi)) {
+      const val = m[1].trim();
+      if (/\b[1-9]\d*(?:\.\d+)?(?:px|rem|em)\b/i.test(val) || /\b0\.\d+(?:px|rem|em)\b/i.test(val)) {
+        badJsHits.push(m[0].trim());
+      }
+    }
+    assert.deepEqual(badJsHits, [], `[G1-JS/HTML] Raw/fallback px/rem/em border-radius forbidden in ${rel}: ${badJsHits.join(" | ")}`);
+    if (rel.endsWith("text-companion-panel.js")) {
+      assert.doesNotMatch(raw, /\.mc-tcp-quote\s*\{[^}]*border-left\s*:\s*[2-9]\d*px/i, "[G3-JS] .mc-tcp-quote must use inset ::before capsule instead of border-left");
+    }
+  }
+
+  // G6: Concentric Nesting Contract Lock (Desktop + Mobile 390px + Co-Create + Postcard + Portrait + 390px Try-On Gap)
   const triadRule = layoutCss.match(/\.mc-triad\s*\{([^}]*)\}/);
   assert.ok(triadRule, ".mc-triad rule missing");
   assert.match(triadRule[1], /padding\s*:\s*3px\s*;/);
@@ -115,6 +177,15 @@ test("v3.3.0 CSS Border-Radius Token & Scope Guard: 0 raw px, 0 out-of-:root --m
   assert.match(triadBtnRule[1], /border-radius\s*:\s*var\(--(?:radius-control|mc-r-control|mc-radius-control)\)/);
   assert.doesNotMatch(triadBtnRule[1], /pill/i);
 
+  const mobileTriadRule = mobileCss.match(/:root\.mc-mobile-ui\s+\.mc-triad,\s*:root\[data-embed="android"\]\s+\.mc-triad\s*\{([^}]*)\}/);
+  assert.ok(mobileTriadRule, "mobile .mc-triad rule missing");
+  assert.match(mobileTriadRule[1], /padding\s*:\s*3px\s*;/, "[G6] mobile .mc-triad must keep 3px concentric padding");
+  assert.match(mobileTriadRule[1], /border-radius\s*:\s*var\(--mc-r-track\)/, "[G6] mobile .mc-triad must use 12px --mc-r-track");
+
+  const mobileTriadBtnRule = mobileCss.match(/:root\.mc-mobile-ui\s+\.mc-triad-btn,\s*:root\[data-embed="android"\]\s+\.mc-triad-btn\s*\{([^}]*)\}/);
+  assert.ok(mobileTriadBtnRule, "mobile .mc-triad-btn rule missing");
+  assert.match(mobileTriadBtnRule[1], /border-radius\s*:\s*var\(--mc-r-control\)/, "[G6] mobile .mc-triad-btn must use 8px --mc-r-control");
+
   const indoorSegRule = studioCss.match(/\.mc-indoor-mode-seg\s*\{([^}]*)\}/);
   assert.ok(indoorSegRule, ".mc-indoor-mode-seg rule missing");
   assert.match(indoorSegRule[1], /padding\s*:\s*3px\s*;/);
@@ -124,6 +195,84 @@ test("v3.3.0 CSS Border-Radius Token & Scope Guard: 0 raw px, 0 out-of-:root --m
   assert.ok(indoorSegBtnRule, ".mc-indoor-mode-btn rule missing");
   assert.match(indoorSegBtnRule[1], /border-radius\s*:\s*var\(--mc-radius-control\)/);
   assert.doesNotMatch(indoorSegBtnRule[1], /pill/i);
+
+  // Co-Create Drawer (16px) -> SubCard (12px) + 390px tryon-bar breathing gap >= 6px + ResizeObserver live re-measure
+  assert.match(cocreateCss, /\.mc-cocreate-drawer\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-panel\)/);
+  assert.match(cocreateCss, /\.mc-cocreate-card\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-subcard\)/);
+  assert.match(cocreateCss, /@media\s*\(max-width:\s*768px\)[\s\S]*body\.mc-tryon-active\s+\.mc-cocreate-drawer\s*\{[^}]*--mc-tryon-bar-h[^}]*\+\s*14px/);
+  const cocreateJs = fs.readFileSync(path.join(JS_ROOT, "cocreate-studio.js"), "utf8");
+  assert.match(cocreateJs, /new\s+ResizeObserver\s*\(\s*measure\s*\)/, "[G6] cocreate-studio.js must observe try-on bar height on live resize");
+  assert.match(cocreateJs, /_tryonResizeObserver\?\.disconnect\?\.\(\)/, "[G6] cocreate-studio.js must disconnect ResizeObserver on exitTryOn");
+
+  // Journey Postcard (20px - 12px pad = 8px exact!) & Portrait (12px - 6px pad = 6px exact!)
+  assert.match(livingCss, /\.mc-jp-face\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-stage\)[^}]*padding\s*:\s*12px\s*;/s);
+  assert.match(livingCss, /\.mc-jp-front-art\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-control\)/);
+  assert.match(sceneCss, /\.mc-postcard-portrait\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-subcard\)/);
+  assert.match(sceneCss, /\.mc-postcard-avatar-img\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-micro\)/);
+
+  // G8: Apple HIG Strict Pill Allowlist & 0-Error Concentric Floating Controls Lock
+  const mapViewsCss = fs.readFileSync(path.join(STYLES_ROOT, "map-views.css"), "utf8");
+  assert.match(mapViewsCss, /\.mc-map-pill-group\s*\{[^}]*padding\s*:\s*4px\s*;[^}]*border-radius\s*:\s*var\(--mc-r-track\)/s, "[G8] .mc-map-pill-group must satisfy 12-4=8px concentricity");
+  assert.match(mapViewsCss, /\.mc-ge-nav-group\s*\{[^}]*padding\s*:\s*4px\s*;[^}]*border-radius\s*:\s*var\(--mc-r-track\)/s, "[G8] .mc-ge-nav-group must satisfy 12-4=8px concentricity");
+  assert.match(mapViewsCss, /\.mc-ge-vp-bar\s*\{[^}]*padding\s*:\s*4px\s*;[^}]*border-radius\s*:\s*var\(--mc-r-track\)/s, "[G8] .mc-ge-vp-bar must satisfy 12-4=8px concentricity");
+  assert.match(mapViewsCss, /\.mc-ge-zoom-pill\s*\{[^}]*padding\s*:\s*4px\s*;[^}]*border-radius\s*:\s*var\(--mc-r-track\)/s, "[G8] .mc-ge-zoom-pill must satisfy 12-4=8px concentricity");
+  assert.match(mapViewsCss, /\.mc-ge-solar-mode-btn\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-2xs\)/s, "[G8] .mc-ge-solar-mode-btn inside 8px solar badge (pad 4px) must be 4px");
+  assert.match(mapViewsCss, /\.mc-ml-photo-pin\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-micro\)[^}]*padding\s*:\s*2px\s+2px\s+6px/s, "[G8] .mc-ml-photo-pin must use 6px outer with 2px pad");
+  assert.match(mapViewsCss, /\.mc-ml-photo-img\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-2xs\)/s, "[G8] .mc-ml-photo-img inside 6px polaroid (pad 2px) must be 4px");
+  assert.match(mapViewsCss, /\.mc-ge-circle-btn\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-control\)/s, "[G8] .mc-ge-circle-btn HUD tool icons must align with 8px controls");
+  assert.match(mapViewsCss, /\.mc-ge-dial-btn\s*\{[^}]*border-radius\s*:\s*50%/s, "[G8] .mc-ge-dial-btn physical compass dial keeps true 50% circle");
+  assert.match(mapViewsCss, /\.mc-ge-thumb-card\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-subcard\)/s, "[G8] .mc-ge-thumb-card must align with 12px canvas overlays");
+  assert.match(layoutCss, /\.mc-badge\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-micro\)/s, "[G8] .mc-badge sidebar chips must use crisp 6px micro radius");
+  assert.match(layoutCss, /\.mc-topbar-overflow-menu\s*\{[^}]*padding\s*:\s*8px\s*;[^}]*border-radius\s*:\s*var\(--mc-r-panel\)/s, "[G8] .mc-topbar-overflow-menu must satisfy 16-8=8px concentricity");
+  assert.match(studioCss, /\.mc-studio-tabs\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-track\)/s, "[G8] .mc-studio-tabs must use 12px track (not 999px pill)");
+  assert.match(studioCss, /\.mc-studio-tab\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-control\)/s, "[G8] .mc-studio-tab must use 8px control (not 999px pill)");
+  assert.match(studioCss, /\.mc-arrange-floating-pill\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-panel\)/s, "[G8] .mc-arrange-floating-pill must use 16px panel (16-8=8px)");
+  assert.match(studioCss, /\.mc-arrange-chip\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-control\)/s, "[G8] .mc-arrange-chip must use 8px control");
+
+  // Strict interactive pill ban across all CSS files: none of these interactive controls/toolbars may regress to --mc-r-pill
+  const allCssJoined = allCssFiles.map((f) => fs.readFileSync(f, "utf8").replace(/\/\*[\s\S]*?\*\//g, "")).join("\n");
+  const forbiddenPillSelectors = [
+    "mc-scene-lb-tools",
+    "mc-scene-glass-btn",
+    "mc-cocreate-session-pill",
+    "mc-sheet-chip",
+    "mc-spatial-activity-pill",
+    "mc-map-boot-card",
+    "mc-ge-cp-reset",
+    "mc-ge-sv-nav-btn",
+    "mc-ge-gps-status-pill",
+    "mc-nav-eta-pill",
+    "mc-qc-sync-toggle",
+    "mc-custom-chip",
+    "mc-mood-pill-btn",
+    "sidebar-mood-badge",
+    "mc-vn-name-pill",
+    "mc-studio-tabs",
+    "mc-studio-tab",
+    "mc-indoor-mobile-pill",
+    "mc-arrange-floating-pill",
+    "mc-arrange-chip",
+    "mc-mem-art-badge",
+    "mc-jp-flip-hint",
+    "mc-ml-pin",
+    "mc-ml-city-pill",
+    "mc-role-pin-pill",
+    "mc-user-gps-pill",
+    "mc-badge",
+    "mc-sky-ribbon-badge",
+  ];
+  const pillViolations = [];
+  for (const m of allCssJoined.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
+    const sel = m[1].trim().replace(/\s+/g, " ");
+    const body = m[2];
+    if (!/border-radius\s*:\s*var\(--(?:mc-r|mc-radius|radius)-pill\)/i.test(body)) continue;
+    for (const bad of forbiddenPillSelectors) {
+      if (new RegExp(`[.#]${bad}\\b`).test(sel) && !/::(?:before|after)\b/.test(sel)) {
+        pillViolations.push(`${sel} (${bad})`);
+      }
+    }
+  }
+  assert.deepEqual(pillViolations, [], `[G8] Interactive controls/HUD toolbars must NOT use 999px pill radius: ${pillViolations.join(" | ")}`);
 });
 
 // =====================================================================
@@ -210,8 +359,8 @@ test("v3.3.0 Full-Canvas World & Decor Studio: <=900L, read-only preview, impact
   ]) {
     assert.equal(typeof cli[fn], "function", `MapCompanionApiClient.${fn} must be a function`);
   }
-  assert.match(html, /\.\/styles\/tokens\.css\?v=1\.0\.0-beta\.1\b/, "CSS links must include current version cache-buster");
-  assert.match(html, /\.\/js\/app\.js\?v=1\.0\.0-beta\.1\b/, "Root app.js module must include current version cache-buster");
+  assert.match(html, /\.\/styles\/tokens\.css\?v=1\.0\.0-beta\.2\b/, "CSS links must include current version cache-buster");
+  assert.match(html, /\.\/js\/app\.js\?v=1\.0\.0-beta\.2\b/, "Root app.js module must include current version cache-buster");
 });
 
 // =====================================================================

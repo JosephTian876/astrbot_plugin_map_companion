@@ -11,8 +11,6 @@
  *   `photo_pinned`, `memory_added`, `memory_deleted`, `itinerary_updated`, `user_device_update`。
  */
 
-import { probeDirectLoopbackBase } from "./map-tile-transport.js";
-
 export const SSE_EVENT_TYPES = Object.freeze([
   "presence_updated",
   "presence_tick",
@@ -40,6 +38,12 @@ export const SSE_EVENT_TYPES = Object.freeze([
   "user_device_update",
   "spatial_activity",
   "room_sync_updated",
+  "sync_required",
+  "cocreate_proposal_created",
+  "cocreate_proposal_decided",
+  "cocreate_scene_delta",
+  "cocreate_session_changed",
+  "cocreate_rule_fired",
 ]);
 
 const RETRY_MIN_MS = 1500;
@@ -105,12 +109,14 @@ export class SseSyncClient {
     urlProvider,
     onEvent,
     onStatusChange,
+    onAuthProbe = null,
     EventSourceImpl = typeof EventSource !== "undefined" ? EventSource : null,
     enabled = true,
   } = {}) {
     this._urlProvider = urlProvider;
     this._onEvent = onEvent;
     this._onStatusChange = onStatusChange;
+    this._onAuthProbe = typeof onAuthProbe === "function" ? onAuthProbe : null;
     this._EventSource = EventSourceImpl;
     this._enabled = Boolean(enabled);
     this._es = null;
@@ -121,6 +127,52 @@ export class SseSyncClient {
     this._retryTimer = null;
     this._boundUnload = null;
     this._boundOnline = null;
+    this._lastEventId = 0;
+    this._errorStreak = 0;
+  }
+
+  get lastEventId() {
+    return this._lastEventId;
+  }
+
+  _recordEventId(ev, data) {
+    const rawId = ev?.lastEventId ?? data?.latest_seq;
+    const parsed = Number(rawId);
+    if (Number.isFinite(parsed) && parsed > this._lastEventId) {
+      this._lastEventId = Math.floor(parsed);
+    }
+  }
+
+  _appendLastEventId(url) {
+    if (!url || this._lastEventId <= 0) return url;
+    try {
+      const parsed = new URL(url, typeof window !== "undefined" ? window.location?.href : "http://127.0.0.1/");
+      parsed.searchParams.set("last_event_id", String(this._lastEventId));
+      return parsed.toString();
+    } catch (_) {
+      const sep = url.includes("?") ? "&" : "?";
+      return `${url}${sep}last_event_id=${this._lastEventId}`;
+    }
+  }
+
+  _shouldUseCredentials(url) {
+    if (typeof window === "undefined" || !url) return false;
+    try {
+      const parsed = new URL(url, window.location?.href);
+      return parsed.origin === window.location?.origin;
+    } catch (_) {
+      return !/^https?:\/\//i.test(url);
+    }
+  }
+
+  reconnectNow() {
+    if (!this._enabled || this._closed) return false;
+    this._pausedByWs = false;
+    this._retryMs = RETRY_MIN_MS;
+    this._errorStreak = 0;
+    this._clearTimer();
+    this._closeSourceOnly();
+    return this.connect();
   }
 
   get connected() {
@@ -151,24 +203,33 @@ export class SseSyncClient {
     if (!this._EventSource) return false;
     if (this._es && this._es.readyState !== 2) return true;
 
-    const url = typeof this._urlProvider === "function" ? this._urlProvider() : "";
-    if (!url) return false;
+    const baseUrl = typeof this._urlProvider === "function" ? this._urlProvider() : "";
+    if (!baseUrl) return false;
+    const url = this._appendLastEventId(baseUrl);
 
     this._clearTimer();
     try {
-      const es = new this._EventSource(url, { withCredentials: false });
+      const es = new this._EventSource(url, { withCredentials: this._shouldUseCredentials(url) });
       this._es = es;
 
       es.addEventListener("open", () => {
         if (this._es !== es) return;
         this._connected = true;
         this._retryMs = RETRY_MIN_MS;
+        this._errorStreak = 0;
         this._onStatusChange?.(true);
+      });
+
+      es.addEventListener("connected", (ev) => {
+        if (this._es !== es) return;
+        const data = safeParseJson(ev?.data);
+        this._recordEventId(ev, data);
       });
 
       const dispatchNamed = (eventType) => (ev) => {
         if (this._es !== es) return;
         const data = safeParseJson(ev?.data);
+        this._recordEventId(ev, data);
         this._onEvent?.({ type: eventType, data });
       };
 
@@ -179,6 +240,7 @@ export class SseSyncClient {
       es.addEventListener("message", (ev) => {
         if (this._es !== es) return;
         const payload = safeParseJson(ev?.data);
+        this._recordEventId(ev, payload?.data ?? payload);
         if (payload && typeof payload === "object" && typeof payload.type === "string") {
           this._onEvent?.({ type: payload.type, data: payload.data ?? payload });
         }
@@ -188,8 +250,16 @@ export class SseSyncClient {
         if (this._es !== es) return;
         const wasConnected = this._connected;
         this._connected = false;
+        this._errorStreak += 1;
         if (wasConnected) this._onStatusChange?.(false);
         this._closeSourceOnly();
+        if (this._onAuthProbe && this._errorStreak >= 1) {
+          try {
+            void this._onAuthProbe();
+          } catch (_) {
+            /* ignore probe errors */
+          }
+        }
         this._scheduleReconnect();
       });
 
@@ -532,6 +602,18 @@ export function routeSseEventToApp(app, store, msg) {
     if (syncDoc && typeof syncDoc === "object") {
       store.applyLivePatch({ cottage_room_sync: syncDoc }, "room_sync_updated");
     }
+    return;
+  }
+
+  if (
+    type === "cocreate_proposal_created" ||
+    type === "cocreate_proposal_decided" ||
+    type === "cocreate_scene_delta" ||
+    type === "cocreate_session_changed" ||
+    type === "cocreate_rule_fired"
+  ) {
+    if (store.state.scope === "group") return;
+    app?.cocreateStudio?.handleSseEvent?.(type, payload);
   }
 }
 
@@ -639,7 +721,11 @@ export class DashboardEventPoller {
         for (const ev of events) {
           const s = Number(ev?.seq || 0);
           if (s > this._sinceSeq) this._sinceSeq = s;
-          if (ev?.type === "room_proposal_created" || ev?.type === "town_proposal_created") {
+          if (
+            ev?.type === "room_proposal_created" ||
+            ev?.type === "town_proposal_created" ||
+            ev?.type === "cocreate_proposal_created"
+          ) {
             this._onEvent?.({ type: ev.type, data: ev.data ?? {}, seq: s });
           }
         }
@@ -680,9 +766,25 @@ export function setupAdaptiveRealtimeSync(app, store, apiClient) {
         { isDashboardHost: isDashboard }
       ),
     onStatusChange: (connected) => store.set({ sseConnected: Boolean(connected) }, "sse_status"),
-    onEvent: (msg) => routeSseEventToApp(app, store, msg),
+    onAuthProbe: () => apiClient?.probeAuthPing?.(),
+    onEvent: (msg) => {
+      if (msg?.type === "sync_required") {
+        app?.refreshState?.({ silent: true });
+        return;
+      }
+      routeSseEventToApp(app, store, msg);
+    },
   });
   app.sseClient = sseClient;
+
+  if (typeof apiClient?.onAuthRefreshed === "function") {
+    apiClient.onAuthRefreshed(() => {
+      if (!isDashboard && !apiClient.isWsConnected) {
+        sseClient.reconnectNow();
+      }
+      app?.refreshState?.({ silent: true });
+    });
+  }
 
   const poller = new DashboardEventPoller({
     pollFn: (params) => apiClient.pollEvents({ ...params, scope: store.state.scope }),
@@ -690,7 +792,8 @@ export function setupAdaptiveRealtimeSync(app, store, apiClient) {
     isFastMode: () =>
       store.state.activeView === "indoor" ||
       Boolean(app.indoorStudio?.isActive?.()) ||
-      Boolean(app.townStudio?.isOpen?.()),
+      Boolean(app.townStudio?.isOpen?.()) ||
+      Boolean(app.cocreateStudio?.isOpen),
     isPaused: () => Boolean(app.sseClient?.connected || apiClient.isWsConnected),
   });
   app.dashboardEventPoller = poller;
@@ -721,7 +824,10 @@ export function setupAdaptiveRealtimeSync(app, store, apiClient) {
   } else {
     const port = Number(store.state.standalone_port ?? store.state.config?.standalone_port) || 18768;
     const enabled = (store.state.standalone_enabled ?? store.state.config?.standalone_enabled) !== false;
-    probeDirectLoopbackBase({ standalonePort: port, standaloneEnabled: enabled })
+    import("./map-tile-transport.js")
+      .then(({ probeDirectLoopbackBase }) =>
+        probeDirectLoopbackBase({ standalonePort: port, standaloneEnabled: enabled })
+      )
       .then((directBase) => {
         if (!tryConnectDirectSse(directBase)) poller.start();
       })

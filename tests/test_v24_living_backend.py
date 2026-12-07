@@ -757,12 +757,12 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
 
     def test_zero_token_living_routine_maps_schedules_and_respects_manual_override(self) -> None:
         async def _run() -> None:
-            # Verify sleep/study/meal/outing intent classification (0 LLM calls)
+            # Verify sleep/study/meal/outing intent classification via structured enums (0 LLM calls)
             self.assertEqual(classify_routine_intent({"is_sleeping": True}).category, "bedroom")
-            self.assertEqual(classify_routine_intent({"active_schedule": "练琴两小时"}).category, "music")
-            self.assertEqual(classify_routine_intent({"active_schedule": "书房写笔记工作"}).category, "study")
-            self.assertEqual(classify_routine_intent({"active_schedule": "做晚餐与泡茶"}).category, "kitchen")
-            self.assertEqual(classify_routine_intent({"active_schedule": "去咖啡馆散步"}).category, "outing")
+            self.assertEqual(classify_routine_intent({"room_category": "music", "active_schedule": "练琴两小时"}).category, "music")
+            self.assertEqual(classify_routine_intent({"activity_kind": "reading", "active_schedule": "书房写笔记工作"}).category, "study")
+            self.assertEqual(classify_routine_intent({"activity_kind": "meal", "active_schedule": "做晚餐与泡茶"}).category, "kitchen")
+            self.assertEqual(classify_routine_intent({"room_category": "outing", "outing_kind": "cafe", "active_schedule": "去咖啡馆散步"}).category, "outing")
 
             # 1. Sleep schedule -> moves into bedroom
             r_sleep = await self.svc.sync_living_routine(
@@ -782,7 +782,7 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
             # 3. Study schedule -> moves into study room
             r_study = await self.svc.sync_living_routine(
                 force=True,
-                snapshot_override={"active_schedule": "看书学习写日记", "schedule_slot_id": "s2"},
+                snapshot_override={"room_category": "study", "active_schedule": "看书学习写日记", "schedule_slot_id": "s2"},
             )
             self.assertTrue(r_study["moved"])
             self.assertIn("书", r_study["room_name"])
@@ -790,7 +790,7 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
             # 4. Meal/tea schedule -> moves into kitchen/dining
             r_meal = await self.svc.sync_living_routine(
                 force=True,
-                snapshot_override={"active_schedule": "准备晚餐喝茶", "schedule_slot_id": "s3"},
+                snapshot_override={"activity_kind": "meal", "active_schedule": "准备晚餐喝茶", "schedule_slot_id": "s3"},
             )
             self.assertTrue(r_meal["moved"])
             self.assertTrue("厨" in r_meal["room_name"] or "餐" in r_meal["room_name"] or "茶" in r_meal["room_name"])
@@ -798,7 +798,7 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
             # 5. Outing schedule -> moves to matching non-home landmark!
             r_out = await self.svc.sync_living_routine(
                 force=True,
-                snapshot_override={"active_schedule": "出门去咖啡馆散步", "schedule_slot_id": "s4"},
+                snapshot_override={"room_category": "cafe", "active_schedule": "出门去咖啡馆散步", "schedule_slot_id": "s4"},
             )
             self.assertTrue(r_out["moved"])
             self.assertNotEqual(r_out["to_place_id"], r_meal["to_place_id"])
@@ -808,7 +808,7 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
             await self.svc.presence_action({"action": "observe"})
             r_guarded = await self.svc.sync_living_routine(
                 force=True,
-                snapshot_override={"active_schedule": "去书房看书整理笔记", "schedule_slot_id": "s5"},
+                snapshot_override={"room_category": "study", "active_schedule": "去书房看书整理笔记", "schedule_slot_id": "s5"},
             )
             self.assertFalse(r_guarded["moved"])
             self.assertEqual(r_guarded["reason"], "no_change_or_guarded")
@@ -826,7 +826,7 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
             self.svc.living_routine._manual_override_until.clear()
             r_cop = await self.svc.sync_living_routine(
                 force=True,
-                snapshot_override={"active_schedule": "去厨房做饭", "schedule_slot_id": "s6"},
+                snapshot_override={"room_category": "kitchen", "active_schedule": "去厨房做饭", "schedule_slot_id": "s6"},
             )
             self.assertFalse(r_cop["moved"])
 

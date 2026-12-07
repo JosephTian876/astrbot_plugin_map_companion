@@ -31,6 +31,7 @@ import {
 } from "./route-geometry.js";
 import { syncNavEtaPillDom } from "./map-nav-overlay.js";
 import { isMapStyleAlive } from "./webgl-recovery.js";
+import { setSourceDataIfChanged } from "./map-engine-perf.js";
 
 export const STREET_TETHER_CROSSFADE_ZOOM = 9.0;
 
@@ -40,6 +41,30 @@ export const CINEMATIC_FLIGHT_DEFAULTS = Object.freeze({
   duration: 2100,
   essential: true,
 });
+
+/**
+ * TOP 4: Critically damped spring solver (stiffness=220, damping=26) for silky 60fps camera motion.
+ * Smoothly converges with zero overshoot and supports instant pointer interruption.
+ */
+export function stepCriticallyDampedSpring(
+  current,
+  velocity,
+  target,
+  dtSeconds,
+  { stiffness = 220, damping = 26 } = {}
+) {
+  const dt = Math.min(0.05, Math.max(0.001, Number(dtSeconds) || 0.016));
+  const displacement = Number(current) - Number(target);
+  const accel = -stiffness * displacement - damping * Number(velocity || 0);
+  const nextVel = Number(velocity || 0) + accel * dt;
+  const nextPos = Number(current) + nextVel * dt;
+  return { position: nextPos, velocity: nextVel };
+}
+
+export function springEaseOut(t) {
+  const x = Math.max(0, Math.min(1, Number(t) || 0));
+  return 1 - Math.exp(-6.5 * x) * (1 + 6.5 * x * 0.42);
+}
 
 export const AERIAL_LONG_HAUL_FRAMING = Object.freeze({
   zoom: 5.8,
@@ -125,6 +150,7 @@ export function buildCinematicFlyOptions({
     curve: Number(curve) || CINEMATIC_FLIGHT_DEFAULTS.curve,
     speed: Number(speed) || CINEMATIC_FLIGHT_DEFAULTS.speed,
     duration: finalDuration,
+    easing: springEaseOut,
     padding: padding || resolveDefaultMapCameraPadding(clampedZoom),
     essential: true,
   };
@@ -563,6 +589,8 @@ export function syncRouteLineModeAnd3dArcs(
     isFlatTier = false,
     webglContextLost = false,
     onFlyTo = null,
+    skipElevate = false,
+    geoMemo = null,
   } = {}
 ) {
   if (!map || webglContextLost || !isMapStyleAlive(map)) return;
@@ -663,10 +691,10 @@ export function syncRouteLineModeAnd3dArcs(
       }
     }
   }
-  map.getSource?.("mc-transit-traversed")?.setData?.({ type: "FeatureCollection", features: trTraversed });
-  map.getSource?.("mc-transit-remaining")?.setData?.({ type: "FeatureCollection", features: trRemaining });
+  setSourceDataIfChanged(map, "mc-transit-traversed", { type: "FeatureCollection", features: trTraversed }, geoMemo);
+  setSourceDataIfChanged(map, "mc-transit-remaining", { type: "FeatureCollection", features: trRemaining }, geoMemo);
   const chevFc = buildRouteDirectionChevronsGeoJson(chevronLines);
-  map.getSource?.("mc-nav-direction-chevrons")?.setData?.(chevFc);
+  setSourceDataIfChanged(map, "mc-nav-direction-chevrons", chevFc, geoMemo);
   const trTravVis = trTraversed.length > 0 ? "visible" : "none";
   const trRemVis = trRemaining.length > 0 ? "visible" : "none";
   for (const lid of ["mc-transit-traversed-glow", "mc-transit-traversed-casing", "mc-transit-traversed-line"]) {
@@ -682,19 +710,20 @@ export function syncRouteLineModeAnd3dArcs(
   }
 
   // 2. 同步 3D 建筑不透明度并按路线模式精确排序图层（ground_xray 下街道线位于 3D 建筑下、穿墙虚线位于 3D 建筑上）
+  // 常态亮色底图建筑为实心 1.0：MapLibre 对 opacity<1 的 fill-extrusion 每帧强制两遍全几何绘制，实心单遍更清晰、GPU 开销减半
   if (!isFlatTier) {
-    const bldgOpacity = mode === "ground_xray" ? (isDarkMap ? 0.56 : 0.84) : isDarkMap ? 0.56 : 0.86;
+    const bldgOpacity = mode === "ground_xray" ? (isDarkMap ? 0.56 : 0.84) : isDarkMap ? 0.56 : 1.0;
     for (const lid of ["building-3d", "mc-buildings-extrusion", "mc-sat-ofm-3d-buildings"]) {
       if (map.getLayer?.(lid)) {
         try { map.setPaintProperty(lid, "fill-extrusion-opacity", bldgOpacity); } catch (_) {}
       }
     }
   }
-  elevateCompanionOverlayLayers(map, { routeLineMode: mode });
+  if (!skipElevate) elevateCompanionOverlayLayers(map, { routeLineMode: mode });
 
   // 2b. 同步主人私密实时通勤轨迹线（静息/室内漂移/群聊严格零渲染）
   const userTrailFc = buildUserTrailGeoJson(state);
-  map.getSource?.("mc-user-trail")?.setData?.(userTrailFc);
+  setSourceDataIfChanged(map, "mc-user-trail", userTrailFc, geoMemo);
   if (map.getLayer?.("mc-user-trail-line")) {
     try {
       map.setLayoutProperty("mc-user-trail-line", "visibility", userTrailFc.features.length > 0 ? "visible" : "none");
@@ -925,12 +954,16 @@ export function applySolarLightingToMap(map, ctx, nowDate = new Date()) {
     ? { lat: Number(snap.latitude), lng: Number(snap.longitude) }
     : ctx.defaultCenter || { lat: 47.3769, lng: 8.5417 };
   const isCity = zoom >= 7.0;
+  // WebGL2 球面晨昏线就绪时旧 GeoJSON 灰带图层已隐藏：不再构建 ~1,050 次三角运算的多边形、也不再跨 Worker 克隆 setData
+  const glTerminatorReady = Boolean(ctx.terminatorGlLayer?.isReady?.());
   const lighting = computeSolarSkyAndLight(isCity ? center.lat : badgeRef.lat, isCity ? center.lng : badgeRef.lng, {
     date: nowDate, realDayNight: ctx.realDayNight, layerMode: ctx.currentLayerMode, theme: ctx.currentTheme, zoom,
+    includeTerminatorGeoJson: !glTerminatorReady, skipTerminatorGeoJson: glTerminatorReady,
   });
   const badgeLighting = isCity
     ? computeSolarSkyAndLight(badgeRef.lat, badgeRef.lng, {
         date: nowDate, realDayNight: ctx.realDayNight, layerMode: ctx.currentLayerMode, theme: ctx.currentTheme, zoom: 12,
+        includeTerminatorGeoJson: false, skipTerminatorGeoJson: true,
       })
     : lighting;
   const sig = isCity
@@ -941,7 +974,9 @@ export function applySolarLightingToMap(map, ctx, nowDate = new Date()) {
     try { map.setSky?.(lighting.sky); } catch (_) {}
     try { map.setLight?.(lighting.light); } catch (_) {}
   }
-  if (isCity && map.getLayer?.("world-terrain-hillshade")) {
+  const hsSig = isCity ? `${lighting.hillshadeDirection}|${lighting.hillshadeAltitude}` : "";
+  if (isCity && hsSig !== ctx._lastHillshadeSig && map.getLayer?.("world-terrain-hillshade")) {
+    ctx._lastHillshadeSig = hsSig;
     try {
       map.setPaintProperty("world-terrain-hillshade", "hillshade-illumination-direction", lighting.hillshadeDirection);
       if (Number.isFinite(lighting.hillshadeAltitude)) {
@@ -949,11 +984,22 @@ export function applySolarLightingToMap(map, ctx, nowDate = new Date()) {
       }
     } catch (_) {}
   }
-  map.getSource?.("mc-solar-terminator")?.setData(lighting.terminatorGeoJson);
-  syncSphericalTerminatorOverlay(map, ctx.terminatorGlLayer, lighting, {
-    realDayNight: ctx.realDayNight, currentLayerMode: ctx.currentLayerMode, atmosphereLayer: ctx.atmosphereGlLayer,
-    atmosphereEnabled: ctx._atmosphereGlEnabled !== false,
-  });
+  if (lighting.terminatorGeoJson && !glTerminatorReady) {
+    setSourceDataIfChanged(map, "mc-solar-terminator", lighting.terminatorGeoJson, ctx._geoMemo instanceof Map ? ctx._geoMemo : null);
+  }
+  // 太阳直射点每分钟仅移动约 0.25°：参数未变时不重复推送 uniform、不重复 triggerRepaint
+  const sub = lighting.subsolar || {};
+  const termSig = [
+    Number(sub.lat ?? 0).toFixed(2), Number(sub.lng ?? 0).toFixed(2),
+    ctx.realDayNight, ctx.currentLayerMode, ctx._atmosphereGlEnabled !== false, glTerminatorReady,
+  ].join("|");
+  if (termSig !== ctx._lastTerminatorSig) {
+    ctx._lastTerminatorSig = termSig;
+    syncSphericalTerminatorOverlay(map, ctx.terminatorGlLayer, lighting, {
+      realDayNight: ctx.realDayNight, currentLayerMode: ctx.currentLayerMode, atmosphereLayer: ctx.atmosphereGlLayer,
+      atmosphereEnabled: ctx._atmosphereGlEnabled !== false,
+    });
+  }
   ctx.geHud?.updateSolarBadge?.(badgeLighting);
   return lighting;
 }
@@ -1011,7 +1057,8 @@ export function applyMapEnginePerformanceTuning(engine, values = {}, snapshot = 
     const dprCap = Math.min(2.0, Math.max(1.0, Number(values.max_dpr)));
     const hostDpr = typeof window !== "undefined" && Number(window.devicePixelRatio) > 0 ? Number(window.devicePixelRatio) : dprCap;
     const effDpr = Math.min(hostDpr, dprCap);
-    try { map?.setPixelRatio?.(effDpr); } catch (_) {}
+    if (typeof engine._setBasePixelRatio === "function") engine._setBasePixelRatio(effDpr);
+    else { try { map?.setPixelRatio?.(effDpr); } catch (_) {} }
     applied.max_dpr = effDpr;
   }
 

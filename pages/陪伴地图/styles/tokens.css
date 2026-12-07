@@ -30,34 +30,41 @@
   --mc-text-xl: 20px;
   --mc-text-2xl: 24px;
 
-  /* 空间与统一三阶同心圆角法则 (v3.3.0 Concentric Radius Law: R_track(13) - pad(3) = R_control(10)) */
-  --mc-r-2xs: 4px;
-  --mc-r-xs: 6px;
-  --mc-r-sm: 8px;
-  --mc-r-md: 10px;
-  --mc-r-lg: 14px;
-  --mc-r-xl: 18px;
-  --mc-r-sheet: 20px;
+  /* ==================== 陪伴生态统一 5 阶圆角几何体系（4px 偶网格） ==================== */
+  /* 6 个规范物理真源（全站唯一像素定义处；严禁在 :root 外或 6 套主题块内覆写） */
+  --mc-r-micro: 6px;       /* Micro · 极小微标 / kbd 键帽 / 迷你贴图 */
+  --mc-r-control: 8px;     /* Tier 2 · Control / Input / Icon（按钮 / 输入框 / 列表项 / 小图标底托） */
+  --mc-r-subcard: 12px;    /* Tier 3 · SubCard / Track / Popover（嵌套子卡 / 分段轨 / 搜索栏 / Toast） */
+  --mc-r-panel: 16px;      /* Tier 4 · Panel / Card（侧栏主卡 / 抽屉 / 试穿条 / 浮层气泡） */
+  --mc-r-stage: 20px;      /* Tier 5 · Stage / Hero / Sheet（主弹窗 / 明信片 / VN 叙事条 / 底部 Sheet 20 20 0 0） */
+  --mc-r-pill: 999px;      /* Tier 1 · Pill（严格白名单胶囊；1:1 真圆使用 50%） */
 
-  /* 3-Tier Concentric Law Canonical Tokens (Hoisted to :root — never scoped inside sub-trees!) */
-  --mc-r-control: 10px;
-  --mc-r-track: 13px;
-  --mc-r-panel: 14px;
-  --mc-r-pill: 999px;
+  /* 阶梯兼容映射（全部收敛至 6 个规范真源，彻底消除 --mc-r-sm ≠ --mc-radius-sm 语义分裂） */
+  --mc-r-2xs: 4px;         /* 极微内嵌角（仅限嵌套于 6px/8px 内的缩略图或 20px 微钮） */
+  --mc-r-xs: var(--mc-r-micro);
+  --mc-r-sm: var(--mc-r-control);
+  --mc-r-md: var(--mc-r-control);
+  --mc-r-track: var(--mc-r-subcard);
+  --mc-r-lg: var(--mc-r-panel);
+  --mc-r-xl: var(--mc-r-stage);
+  --mc-r-sheet: var(--mc-r-stage);
 
-  /* 全局提升 --mc-radius-* 令牌至 :root（彻底消除非舞台子树下回退 0px 尖角泄漏） */
-  --mc-radius-xs: var(--mc-r-xs);
+  /* 全局提升 --mc-radius-* 语义令牌至 :root（杜绝非舞台子树回退 0px 尖角泄漏） */
+  --mc-radius-micro: var(--mc-r-micro);
+  --mc-radius-xs: var(--mc-r-micro);
   --mc-radius-sm: var(--mc-r-control);
   --mc-radius-md: var(--mc-r-control);
-  --mc-radius-lg: var(--mc-r-panel);
-  --mc-radius-xl: var(--mc-r-xl);
   --mc-radius-control: var(--mc-r-control);
-  --mc-radius-track: var(--mc-r-track);
+  --mc-radius-subcard: var(--mc-r-subcard);
+  --mc-radius-track: var(--mc-r-subcard);
+  --mc-radius-lg: var(--mc-r-panel);
   --mc-radius-panel: var(--mc-r-panel);
+  --mc-radius-xl: var(--mc-r-stage);
+  --mc-radius-stage: var(--mc-r-stage);
   --mc-radius-pill: var(--mc-r-pill);
 
-  /* 兼容 --radius-* 语义别名（全部收敛到单一三阶同心刻度） */
-  --radius-track: var(--mc-r-track);
+  /* 兼容 --radius-* 旧语义别名（全部收敛到单一 5 阶偶网格刻度） */
+  --radius-track: var(--mc-r-subcard);
   --radius-control: var(--mc-r-control);
   --radius-btn: var(--mc-r-control);
   --radius-card: var(--mc-r-panel);
@@ -69,18 +76,23 @@
   --mc-drawer-w: 356px;
   --mc-mobile-topbar-h: 52px;
 
-  /* 层级秩序（零碰撞） */
+  /* 层级秩序（全站统一语义宪法 · 零碰撞） */
   --mc-z-stage: 1;
   --mc-z-map-overlay: 15;
   --mc-z-floating: 25;
   --mc-z-sidebar: 30;
   --mc-z-topbar: 40;
   --mc-z-popover: 42;
-  --mc-z-sheet: 45;
+  --mc-z-stage-fullscreen: 45;
   --mc-z-drawer: 55;
-  --mc-z-modal-backdrop: 70;
-  --mc-z-modal: 75;
-  --mc-z-toast: 90;
+  --mc-z-photo-drawer: 59;
+  --mc-z-sheet-backdrop: 63;
+  --mc-z-sheet: 65;
+  --mc-z-modal-backdrop: 75;
+  --mc-z-modal: 80;
+  --mc-z-lightbox: 95;
+  --mc-z-lightbox-tools: 96;
+  --mc-z-toast: 1210;
 
   /* 动效曲线 */
   --mc-ease: cubic-bezier(0.22, 1, 0.36, 1);

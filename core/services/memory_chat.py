@@ -582,10 +582,21 @@ class MemoryChatService(MapServiceBase):
             geo_meta["room_name"] = room_name_val
         if geo_event_kind in ("footprint", "room_build", "photo_pin", "co_build_milestone", "wishlist"):
             geo_meta["geo_event_kind"] = geo_event_kind
-        for opt_key in ("furniture", "emotion"):
+        for opt_key in ("furniture", "emotion", "anchor_item"):
             opt_val = str(payload.get(opt_key) or "").strip()[:60]
             if opt_val:
                 geo_meta[opt_key] = opt_val
+        anchor_val = str(
+            payload.get("geo_anchor_item")
+            or payload.get("anchor_item")
+            or payload.get("furniture_id")
+            or payload.get("furniture")
+            or ""
+        ).strip()[:60]
+        if anchor_val:
+            geo_meta["geo_anchor_item"] = anchor_val
+            geo_meta.setdefault("anchor_item", anchor_val)
+            geo_meta.setdefault("furniture", anchor_val)
         mem = PlaceMemory(
             memory_id=new_id("mem"),
             role_id=rid,
@@ -597,6 +608,9 @@ class MemoryChatService(MapServiceBase):
             metadata=geo_meta,
         )
         self.storage.add_place_memory(mem)
+        past_cache = getattr(self, "_past_visit_hints", None)
+        if isinstance(past_cache, dict):
+            past_cache.pop((str(rid or ""), str(world.world_id or ""), str(place.place_id or "")), None)
         if callable(self._memory_cache_invalidator):
             try:
                 self._memory_cache_invalidator()
@@ -617,6 +631,9 @@ class MemoryChatService(MapServiceBase):
                 extra_cap_meta["geo_room_id"] = room_id_val
             if room_name_val:
                 extra_cap_meta["geo_room_name"] = room_name_val
+            if anchor_val:
+                extra_cap_meta["geo_anchor_item"] = anchor_val
+                extra_cap_meta["anchor_item"] = anchor_val
             for opt_k in ("furniture", "emotion", "mood", "photo_url"):
                 opt_v = str(payload.get(opt_k) or "").strip()
                 if opt_v:
@@ -668,6 +685,12 @@ class MemoryChatService(MapServiceBase):
         existing = self.storage.get_place_memory(mid)
         deleted = self.storage.delete_place_memory(mid)
         if deleted:
+            past_cache = getattr(self, "_past_visit_hints", None)
+            if isinstance(past_cache, dict) and existing is not None:
+                past_cache.pop(
+                    (str(existing.role_id or ""), str(existing.world_id or ""), str(existing.place_id or "")),
+                    None,
+                )
             if callable(self._memory_cache_invalidator):
                 try:
                     self._memory_cache_invalidator()

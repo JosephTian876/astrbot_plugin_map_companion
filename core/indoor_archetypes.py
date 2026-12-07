@@ -223,19 +223,62 @@ ARCHETYPE_STYLE_MAP: dict[str, str] = {
     "park": "garden_tea_house",
 }
 
-_ARCHETYPE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("concert_hall", ("concert_hall", "concert", "music_hall", "symphony", "philharmonic", "theater", "theatre", "opera", "音乐厅", "演奏厅", "歌剧院", "剧场", "琴房")),
-    ("cafe", ("cafe", "coffee", "bakery", "patisserie", "dessert", "bistro", "咖啡馆", "咖啡", "甜品", "烘焙", "轻食")),
-    ("teahouse", ("teahouse", "tea_house", "tea", "茶馆", "茶室", "茶寮", "茶社", "茶楼")),
-    ("hotel", ("hotel", "inn", "resort", "lodge", "ryokan", "酒店", "旅馆", "宾馆", "旅社", "民宿", "套房")),
-    ("bookstore", ("bookstore", "bookshop", "books", "书店", "书坊", "旧书")),
-    ("library", ("library", "archive", "study_hall", "图书馆", "阅览室", "资料馆")),
-    ("airport", ("airport", "terminal", "aviation", "机场", "航站楼", "航空港")),
-    ("station", ("station", "train_station", "subway", "tram_stop", "harbor", "port", "车站", "火车站", "高铁站", "电车站", "码头")),
-    ("studio", ("studio", "atelier", "gallery", "museum", "workshop", "lab", "画室", "工作室", "美术馆", "博物馆", "展览馆", "工坊")),
-    ("park", ("park", "garden", "botanical", "greenhouse", "beach", "coast", "plaza", "公园", "花园", "花房", "植物园", "海边", "海滩", "栈道", "广场")),
-    ("home", ("home", "apartment", "house", "dorm", "villa", "cottage", "loft", "公寓", "住宅", "小屋", "宅邸", "寝室", "家")),
-)
+# Authoritative canonical place.kind / tag -> venue archetype mapping (zero prose keyword tables).
+_PLACE_KIND_TO_ARCHETYPE: dict[str, str] = {
+    "concert_hall": "concert_hall",
+    "music_hall": "concert_hall",
+    "theater": "concert_hall",
+    "theatre": "concert_hall",
+    "opera": "concert_hall",
+    "cafe": "cafe",
+    "coffee": "cafe",
+    "bakery": "cafe",
+    "patisserie": "cafe",
+    "bistro": "cafe",
+    "restaurant": "cafe",
+    "dining": "cafe",
+    "teahouse": "teahouse",
+    "tea_house": "teahouse",
+    "hotel": "hotel",
+    "inn": "hotel",
+    "resort": "hotel",
+    "lodge": "hotel",
+    "ryokan": "hotel",
+    "bookstore": "bookstore",
+    "bookshop": "bookstore",
+    "library": "library",
+    "archive": "library",
+    "airport": "airport",
+    "terminal": "airport",
+    "station": "station",
+    "train_station": "station",
+    "subway": "station",
+    "tram_stop": "station",
+    "harbor": "station",
+    "port": "station",
+    "pier": "station",
+    "studio": "studio",
+    "atelier": "studio",
+    "gallery": "studio",
+    "museum": "studio",
+    "workshop": "studio",
+    "lab": "studio",
+    "park": "park",
+    "garden": "park",
+    "botanical": "park",
+    "beach": "park",
+    "coast": "park",
+    "plaza": "park",
+    "home": "home",
+    "apartment": "home",
+    "residence": "home",
+    "house": "home",
+    "dorm": "home",
+    "villa": "home",
+    "cottage": "home",
+    "loft": "home",
+    "base": "home",
+}
 
 _PAREN_RE = re.compile(r"\s*[\(（][^)）]*[\)）]\s*")
 
@@ -245,24 +288,68 @@ def _clean_place_title(name: str) -> str:
     return cleaned or str(name or "室内空间").strip()
 
 
-def infer_indoor_archetype(place: PlaceNode) -> str:
-    """Deterministically infer the best venue archetype for any ``PlaceNode`` (0 tokens)."""
-    kind = str(place.kind or "").strip().lower()
+def infer_indoor_archetype(
+    place: PlaceNode,
+    *,
+    prototype_router: Any | None = None,
+    query_vector: Any | None = None,
+    embed_fn: Any | None = None,
+) -> str:
+    """Resolve the best venue archetype for any ``PlaceNode`` without keyword tables.
+
+    Priority order (0 LLM calls, <0.3ms when prototype router is enabled):
+    1. Authoritative ``place.kind`` (exact match against canonical kind -> archetype map).
+    2. Explicit canonical ``place.tags`` (exact tag token match, e.g. ``"concert_hall"``).
+    3. Zero-LLM ``<0.3ms`` :class:`core.prototype_router.SemanticPrototypeRouter` over
+       the 11 natural-sentence indoor archetype centroids (``tau=0.62`` Fail-Open).
+    4. Graceful degradation default (``"home"`` for home/residence, else ``"cafe"``).
+    """
+    kind = str(place.kind or "").strip().lower().replace("-", "_").replace(" ", "_")
     if kind in ARCHETYPE_NAMES:
         return kind
-    hay = " ".join(
-        [
-            kind,
-            str(place.name or ""),
-            str(place.subtitle or ""),
-            str(place.visual_brief or ""),
-            " ".join(place.tags or []),
-        ]
-    ).lower()
-    for arch, kws in _ARCHETYPE_KEYWORDS:
-        if any(kw in hay for kw in kws):
-            return arch
-    return "home" if place.indoor_or_outdoor == "indoor" and kind in ("residence", "base") else "cafe"
+    if kind in _PLACE_KIND_TO_ARCHETYPE:
+        return _PLACE_KIND_TO_ARCHETYPE[kind]
+
+    for raw_tag in (place.tags or ()):
+        tag_norm = str(raw_tag or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if tag_norm in ARCHETYPE_NAMES:
+            return tag_norm
+        if tag_norm in _PLACE_KIND_TO_ARCHETYPE:
+            return _PLACE_KIND_TO_ARCHETYPE[tag_norm]
+
+    router = prototype_router
+    if router is None and embed_fn is not None:
+        from .prototype_router import (
+            INDOOR_ARCHETYPE_PROTOTYPE_ROUTES,
+            get_cached_prototype_router,
+        )
+
+        router = get_cached_prototype_router(
+            "indoor_archetypes.v1",
+            INDOOR_ARCHETYPE_PROTOTYPE_ROUTES,
+            embed_fn,
+        )
+
+    if router is not None:
+        match = None
+        if query_vector is not None:
+            match = router.match_vector(query_vector)
+        else:
+            desc = " ".join(
+                part
+                for part in (
+                    str(place.name or "").strip(),
+                    str(place.subtitle or "").strip(),
+                    str(place.visual_brief or "").strip(),
+                )
+                if part
+            )
+            if desc:
+                match = router.match_text(desc, embed_fn=embed_fn)
+        if match is not None and match.route in ARCHETYPE_NAMES:
+            return match.route
+
+    return "home" if (str(getattr(place, "fog_state", "") or "").strip().lower() == "home" or kind in ("residence", "base")) else "cafe"
 
 
 def _room(
@@ -888,12 +975,20 @@ def synthesize_archetype_indoor_space(
     world_id: str | None = None,
     theme_id: str = "muji_paper",
     archetype_override: str | None = None,
+    prototype_router: Any | None = None,
+    query_vector: Any | None = None,
+    embed_fn: Any | None = None,
 ) -> IndoorSpace:
     """Synthesize a bespoke multi-room ``IndoorSpace`` for ``place`` in <5ms (0 tokens)."""
     arch = (
         str(archetype_override).strip().lower()
         if archetype_override and str(archetype_override).strip().lower() in ARCHETYPE_NAMES
-        else infer_indoor_archetype(place)
+        else infer_indoor_archetype(
+            place,
+            prototype_router=prototype_router,
+            query_vector=query_vector,
+            embed_fn=embed_fn,
+        )
     )
     title = _clean_place_title(place.name)
     subtitle, exterior_label, rooms = _archetype_rooms(arch, title, place.city or "", place.visual_brief or "")

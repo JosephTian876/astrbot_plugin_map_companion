@@ -59,6 +59,35 @@ function resolveWeatherEmoji(text) {
   return "☀️";
 }
 
+const WEATHER_TEMP_RE = /([+-]?\d+(?:\.\d+)?)\s*(?:°\s*[cC]|℃)/;
+const WEATHER_TEMP_STRIP_RE = /(?:[·•|\-\s]*)([+-]?\d+(?:\.\d+)?)\s*(?:°\s*[cC]|℃)/g;
+
+export function parseWeatherConditionAndTemp(rawText, explicitTempNum, fallbackCond = "") {
+  const raw = String(rawText || "").trim();
+  const match = WEATHER_TEMP_RE.exec(raw);
+  const parsedNum = match && Number.isFinite(Number(match[1])) ? Math.round(Number(match[1])) : null;
+  const tempNum = explicitTempNum !== null && explicitTempNum !== undefined && Number.isFinite(Number(explicitTempNum))
+    ? Math.round(Number(explicitTempNum))
+    : parsedNum;
+  const stripped = raw
+    .replace(WEATHER_TEMP_STRIP_RE, "")
+    .replace(/^[·•|\s]+|[·•|\s]+$/g, "")
+    .trim();
+  const cond = stripped || fallbackCond;
+  const tempStr = tempNum !== null ? `${tempNum}°C` : "";
+  const label = [cond, tempStr].filter(Boolean).join(" ");
+  return { cond, tempNum, tempStr, label };
+}
+
+export function formatPostcardTempCompare(tempStr, cond) {
+  const cleanTemp = String(tempStr || "").trim();
+  const cleanCond = String(cond || "").trim();
+  const parts = [];
+  if (cleanTemp && cleanTemp !== "--°C") parts.push(cleanTemp);
+  if (cleanCond) parts.push(cleanCond);
+  return parts.length ? parts.join(" · ") : "--°C";
+}
+
 function formatDistanceLabel(km) {
   if (!hasFiniteNum(km)) return "";
   const n = Number(km);
@@ -153,19 +182,27 @@ export function buildJourneyPostcardModel(entry = {}, state = {}) {
   const transitMeta = resolveTransitModeMeta(transitMode);
 
   const roleWeatherObj = snap.weather && typeof snap.weather === "object" ? snap.weather : {};
-  const roleCond = String(entry.weather_label || roleWeatherObj.condition || "晴").trim();
-  const roleTempNum = hasFiniteNum(entry.temperature_c)
+  const roleExplicitTemp = hasFiniteNum(entry.temperature_c)
     ? Math.round(Number(entry.temperature_c))
     : (hasFiniteNum(roleWeatherObj.temperature_c) ? Math.round(Number(roleWeatherObj.temperature_c)) : null);
-  const roleTempStr = roleTempNum !== null ? `${roleTempNum}°C` : "";
+  const roleWeatherParsed = parseWeatherConditionAndTemp(
+    entry.weather_label || entry.weather_text || roleWeatherObj.condition || "晴",
+    roleExplicitTemp,
+    "微风"
+  );
+  const roleCond = roleWeatherParsed.cond;
+  const roleTempStr = roleWeatherParsed.tempStr;
 
   const ownerCity = isGroup
     ? ""
     : (sliceCodePoints(String(uLive?.location?.city || dArc.user_city || uHome.city || "你的城市").trim(), 16) || "你的城市");
   const ownerWeatherObj = isGroup ? {} : (uLive?.weather || dArc.user_weather || {});
-  const ownerCond = isGroup ? "" : String(ownerWeatherObj.condition || "").trim();
-  const ownerTempNum = !isGroup && hasFiniteNum(ownerWeatherObj.temperature_c) ? Math.round(Number(ownerWeatherObj.temperature_c)) : null;
-  const ownerTempStr = ownerTempNum !== null ? `${ownerTempNum}°C` : "";
+  const ownerExplicitTemp = !isGroup && hasFiniteNum(ownerWeatherObj.temperature_c) ? Math.round(Number(ownerWeatherObj.temperature_c)) : null;
+  const ownerWeatherParsed = isGroup
+    ? { cond: "", tempStr: "", label: "" }
+    : parseWeatherConditionAndTemp(ownerWeatherObj.condition || "", ownerExplicitTemp, "");
+  const ownerCond = ownerWeatherParsed.cond;
+  const ownerTempStr = ownerWeatherParsed.tempStr;
 
   const lat = hasFiniteNum(entry.lat) ? Number(entry.lat) : (hasFiniteNum(snap.latitude) ? Number(snap.latitude) : NaN);
   const lng = hasFiniteNum(entry.lng) ? Number(entry.lng) : (hasFiniteNum(snap.longitude) ? Number(snap.longitude) : NaN);
@@ -211,11 +248,11 @@ export function buildJourneyPostcardModel(entry = {}, state = {}) {
     distanceKm,
     distanceText,
     weatherIcon: resolveWeatherEmoji(roleCond),
-    roleWeatherLabel: [roleCond, roleTempStr].filter(Boolean).join(" "),
+    roleWeatherLabel: roleWeatherParsed.label || "微风",
     roleTempStr: roleTempStr || "--°C",
     roleCond: roleCond || "微风",
     ownerCity,
-    ownerWeatherLabel: isGroup ? "" : [ownerCond || "同步中", ownerTempStr].filter(Boolean).join(" "),
+    ownerWeatherLabel: isGroup ? "" : (ownerWeatherParsed.label || [ownerCond || "同步中", ownerTempStr].filter(Boolean).join(" ")),
     ownerTempStr: isGroup ? "" : (ownerTempStr || "--°C"),
     ownerCond: isGroup ? "" : (ownerCond || "晴"),
     moodLabel: String(entry.mood_label || snap.mood_label || "").trim(),
@@ -700,22 +737,24 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
     ? `<span class="mc-badge mc-badge-accent mc-jp-mem-src">✦ 共同回忆</span>`
     : "";
 
+  const roleCompareText = formatPostcardTempCompare(model.roleTempStr, model.roleCond);
+  const ownerCompareText = formatPostcardTempCompare(model.ownerTempStr, model.ownerCond);
   const tempCompareHtml = model.isGroup
     ? `<div class="mc-jp-temp-compare is-group">
         <div>
           <div class="mc-jp-temp-city">${esc(model.roleName)} · ${esc(model.city)}</div>
-          <div class="mc-jp-temp-val">${esc(model.roleTempStr)} · ${esc(model.roleCond)}</div>
+          <div class="mc-jp-temp-val">${esc(roleCompareText)}</div>
         </div>
       </div>`
     : `<div class="mc-jp-temp-compare">
         <div>
           <div class="mc-jp-temp-city">你 · ${esc(model.ownerCity)}</div>
-          <div class="mc-jp-temp-val">${esc(model.ownerTempStr)} · ${esc(model.ownerCond)}</div>
+          <div class="mc-jp-temp-val">${esc(ownerCompareText)}</div>
         </div>
         <span aria-hidden="true">↔</span>
         <div style="text-align:right">
           <div class="mc-jp-temp-city">${esc(model.roleName)} · ${esc(model.city)}</div>
-          <div class="mc-jp-temp-val">${esc(model.roleTempStr)} · ${esc(model.roleCond)}</div>
+          <div class="mc-jp-temp-val">${esc(roleCompareText)}</div>
         </div>
       </div>`;
 
@@ -752,9 +791,17 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
                   <span class="mc-jp-back-kicker">${model.isGroup ? "POSTCARD · 旅途足迹" : "POSTCARD · 两城气象与回忆"}</span>
                   ${memSourceBadge}
                   ${memCycleHtml}
+                  <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet mc-jp-edit-note" id="btn-jp-edit-note">✏️ 亲手题字</button>
                 </div>
                 ${tempCompareHtml}
                 <p class="mc-jp-back-note" id="mc-jp-back-note">${esc(model.memoryNote)}</p>
+                <div class="mc-jp-note-editor" id="mc-jp-note-editor" hidden>
+                  <textarea class="mc-input mc-jp-note-textarea" id="input-jp-custom-note" rows="3" maxlength="160" placeholder="写下想印在明信片背面的手写寄语…">${esc(model.memoryNote)}</textarea>
+                  <div class="mc-jp-note-editor-actions">
+                    <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet" id="btn-jp-note-cancel">取消</button>
+                    <button type="button" class="mc-btn mc-btn-xs mc-btn-primary" id="btn-jp-note-apply">印上明信片</button>
+                  </div>
+                </div>
                 <div class="mc-jp-back-coords">${esc([model.stampDate, model.coordsText, model.distanceText].filter(Boolean).join(" · "))}</div>
               </div>
               <div class="mc-jp-back-divider" aria-hidden="true"></div>
@@ -790,6 +837,11 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
   const closeBtn = backdrop.querySelector("#btn-jp-close");
   const cycleBtn = backdrop.querySelector("#btn-jp-cycle-memory");
   const backNoteEl = backdrop.querySelector("#mc-jp-back-note");
+  const editNoteBtn = backdrop.querySelector("#btn-jp-edit-note");
+  const noteEditorEl = backdrop.querySelector("#mc-jp-note-editor");
+  const customNoteInput = backdrop.querySelector("#input-jp-custom-note");
+  const noteCancelBtn = backdrop.querySelector("#btn-jp-note-cancel");
+  const noteApplyBtn = backdrop.querySelector("#btn-jp-note-apply");
 
   // 破图回退：正面场景画作 404 时无缝回退至手绘微缩路径绘卷 SVG；邮票头像 404 回退首字徽章
   const frontImg = backdrop.querySelector(".mc-jp-front-img");
@@ -887,15 +939,44 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
     model.memoryNote = chosen.text;
     model.memorySource = chosen.source;
     if (backNoteEl) backNoteEl.textContent = chosen.text;
+    if (customNoteInput) customNoteInput.value = chosen.text;
     cycleBtn.textContent = `↻ 换一条回忆 (${memIdx + 1}/${candidates.length})`;
     app?.mobileUx?.bridge?.triggerHaptic?.("light");
   });
+  editNoteBtn?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (!noteEditorEl) return;
+    const opening = noteEditorEl.hidden;
+    noteEditorEl.hidden = !opening;
+    if (backNoteEl) backNoteEl.hidden = opening;
+    if (opening && customNoteInput) {
+      customNoteInput.value = model.memoryNote || "";
+      customNoteInput.focus();
+    }
+  });
+  noteCancelBtn?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (noteEditorEl) noteEditorEl.hidden = true;
+    if (backNoteEl) backNoteEl.hidden = false;
+  });
+  noteApplyBtn?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const custom = String(customNoteInput?.value || "").trim().slice(0, 160);
+    if (custom) {
+      model.memoryNote = custom;
+      model.memorySource = "co_create";
+      if (backNoteEl) backNoteEl.textContent = custom;
+    }
+    if (noteEditorEl) noteEditorEl.hidden = true;
+    if (backNoteEl) backNoteEl.hidden = false;
+    app?.mobileUx?.bridge?.triggerHaptic?.("light");
+  });
   card?.addEventListener("click", (ev) => {
-    if (ev.target?.closest?.("button")) return;
+    if (ev.target?.closest?.("button, textarea, .mc-jp-note-editor")) return;
     setFlipped(!flipped);
   });
   card?.addEventListener("keydown", (ev) => {
-    if (ev.target?.closest?.("button")) return;
+    if (ev.target?.closest?.("button, textarea, .mc-jp-note-editor")) return;
     if (ev.key === "Enter" || ev.key === " ") {
       ev.preventDefault();
       setFlipped(!flipped);

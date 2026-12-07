@@ -53,109 +53,95 @@ TEMPLATE_DISPLAY_ORDER: tuple[str, ...] = (
 # Neutral real-world city seeds for deterministic NL World Builder (0 personal lore)
 _REAL_CITY_SEEDS: dict[str, dict[str, Any]] = _CANONICAL_REAL_CITY_SEEDS
 
-# Custom fantasy/cozy archetype templates for deterministic NL World Builder
-_CUSTOM_ARCHETYPES: tuple[tuple[tuple[str, ...], dict[str, Any]], ...] = (
-    (
-        ("海", "海边", "灯塔", "港", "岛", "ocean", "sea", "lighthouse", "island", "coastal"),
-        {
-            "title": "潮汐灯塔海滨小镇",
-            "region": "望潮湾",
-            "city": "灯塔港",
-            "theme": "muji_paper",
-            "terrain_style": "coastal",
-            "home_name": "临海木屋",
-            "home_sub": "推窗见海浪与灯塔微光",
-            "exterior_label": "窗外 · 潮汐海湾与礁石海岸",
-            "places": [
-                ("灯塔崖", "landmark", "outdoor", 0.78, 0.24, "coastal_pier", "白色石砌老灯塔与海风长椅"),
-                ("海风咖啡馆", "cafe", "indoor", 0.56, 0.42, "corner_cafe", "木质露台与手冲蓝山香气"),
-                ("潮汐旧书店", "bookstore", "indoor", 0.36, 0.34, "sunlit_studio", "堆满航海图与诗集的街角书屋"),
-                ("栈桥渔市", "station", "outdoor", 0.68, 0.70, "coastal_pier", "傍晚挂起暖黄串灯的木码头"),
-                ("白沙观星滩", "park", "outdoor", 0.24, 0.68, "waterside_park", "潮退后能倒映星空的细沙滩"),
-            ],
-        },
-    ),
-    (
-        ("江南", "古风", "庭院", "茶室", "竹", "汉服", "水乡", "courtyard", "oriental", "bamboo"),
-        {
-            "title": "竹影烟雨古风雅镇",
-            "region": "青瓦水乡",
-            "city": "听雨镇",
-            "theme": "courtyard_sage",
-            "terrain_style": "courtyard",
-            "home_name": "竹影听雨院",
-            "home_sub": "青砖黛瓦 · 临水茶席与雕花木窗",
-            "exterior_label": "窗外 · 烟雨河道与青翠修竹",
-            "places": [
-                ("青石拱桥渡口", "landmark", "outdoor", 0.68, 0.60, "waterside_park", "乌篷船缓缓摇过的石拱桥码头"),
-                ("烟雨茶楼", "cafe", "indoor", 0.64, 0.34, "courtyard_pavilion", "二楼临河雅座与桂花清茶"),
-                ("宣纸旧书铺", "bookstore", "indoor", 0.34, 0.30, "courtyard_pavilion", "松烟墨香与雕版古籍小店"),
-                ("荷风曲水长廊", "park", "outdoor", 0.28, 0.66, "waterside_park", "九曲回廊与满池清荷"),
-                ("白塔古街", "landmark", "outdoor", 0.80, 0.26, "courtyard_pavilion", "暮鼓亮灯时分最静美的古巷"),
-            ],
-        },
-    ),
-    (
-        ("校园", "大学", "学院", "寝室", "教室", "图书馆", "campus", "school", "college"),
-        {
-            "title": "梧桐青春校园街区",
-            "region": "大学城",
-            "city": "梧桐学苑",
-            "theme": "muji_paper",
-            "terrain_style": "campus",
-            "home_name": "阳光学生公寓",
-            "home_sub": "明媚书桌与梧桐窗景",
-            "exterior_label": "窗外 · 梧桐大道与操场晚霞",
-            "places": [
-                ("穹顶图书馆", "library", "indoor", 0.66, 0.30, "campus_library", "玻璃穹顶下的安静自习阅览室"),
-                ("夕阳绿茵操场", "park", "outdoor", 0.26, 0.60, "waterside_park", "晚风轻拂的跑道与看台长椅"),
-                ("银杏甜品咖啡街", "cafe", "indoor", 0.72, 0.64, "corner_cafe", "下课后小聚的舒芙蕾与拿铁小店"),
-                ("社团创意楼", "studio", "indoor", 0.36, 0.26, "sunlit_studio", "充满画架、吉他与摄影作品的大楼"),
-                ("南门轻轨站", "station", "outdoor", 0.50, 0.80, "urban_terrace", "周末结伴去市区的启程站点"),
-            ],
-        },
-    ),
-    (
-        ("魔法", "奇幻", "星象", "炼金", "塔楼", "浮空", "赛博", "霓虹", "星际", "科幻", "fantasy", "magic", "space", "cyber"),
-        {
-            "title": "云端星象奇幻秘境",
-            "region": "星海空域",
-            "city": "星辉浮岛",
-            "theme": "starlight_blueprint",
-            "terrain_style": "fantasy",
-            "home_name": "星象观测塔楼",
-            "home_sub": "琉璃穹顶 · 古籍书库与炼金工坊",
-            "exterior_label": "窗外 · 流动星云与悬浮云海",
-            "places": [
-                ("浮空石桥集市", "cafe", "outdoor", 0.68, 0.38, "star_observatory", "挂满星光提灯的云端香料市集"),
-                ("晶石飞艇港", "station", "outdoor", 0.76, 0.66, "star_observatory", "连接群岛航线的云帆泊位"),
-                ("秘银药草温室", "park", "indoor", 0.28, 0.60, "waterside_park", "培育月光花与荧光蕨类的玻璃穹顶"),
-                ("古树钟楼广场", "landmark", "outdoor", 0.34, 0.26, "star_observatory", "整点洒下微光尘埃的古老钟塔"),
-                ("迷雾星海断崖", "landmark", "outdoor", 0.22, 0.80, "star_observatory", "晴夜流星划过云海的秘境尽头"),
-            ],
-        },
-    ),
-    (
-        ("雪", "雪山", "温泉", "冬", "阿尔卑斯", "snow", "winter", "onsen", "alpine"),
-        {
-            "title": "雪麓温泉山谷",
-            "region": "白桦雪原",
-            "city": "雾松温泉镇",
-            "theme": "dusk_amber",
-            "terrain_style": "atelier",
-            "home_name": "松木温泉旅宿",
-            "home_sub": "地暖榻榻米与雪见窗廊",
-            "exterior_label": "窗外 · 白雪松林与氤氲温泉雾",
-            "places": [
-                ("雪见露天汤池", "park", "outdoor", 0.30, 0.58, "waterside_park", "热气蒸腾的石砌池畔与落雪枝头"),
-                ("暖炉咖啡屋", "cafe", "indoor", 0.60, 0.38, "corner_cafe", "肉桂热红酒与噼啪松木壁炉"),
-                ("山谷小火车站", "station", "outdoor", 0.76, 0.68, "waterside_park", "穿行雪松林间的复古红色车厢月台"),
-                ("雪原观景台", "landmark", "outdoor", 0.22, 0.26, "coastal_pier", "俯瞰连绵雪峰与山谷灯火的高坡"),
-                ("暖木画册书房", "bookstore", "indoor", 0.56, 0.64, "sunlit_studio", "藏满冬日散文与黑胶唱片的小店"),
-            ],
-        },
-    ),
-)
+# Custom fantasy/cozy archetype templates keyed by canonical ID (zero prose keyword tables).
+# Resolution uses explicit ``world_archetype`` ID or <0.3ms SemanticPrototypeRouter (tau=0.62 Fail-Open).
+_CUSTOM_ARCHETYPES_BY_ID: dict[str, dict[str, Any]] = {
+    "coastal": {
+        "title": "潮汐灯塔海滨小镇",
+        "region": "望潮湾",
+        "city": "灯塔港",
+        "theme": "muji_paper",
+        "terrain_style": "coastal",
+        "home_name": "临海木屋",
+        "home_sub": "推窗见海浪与灯塔微光",
+        "exterior_label": "窗外 · 潮汐海湾与礁石海岸",
+        "places": [
+            ("灯塔崖", "landmark", "outdoor", 0.78, 0.24, "coastal_pier", "白色石砌老灯塔与海风长椅"),
+            ("海风咖啡馆", "cafe", "indoor", 0.56, 0.42, "corner_cafe", "木质露台与手冲蓝山香气"),
+            ("潮汐旧书店", "bookstore", "indoor", 0.36, 0.34, "sunlit_studio", "堆满航海图与诗集的街角书屋"),
+            ("栈桥渔市", "station", "outdoor", 0.68, 0.70, "coastal_pier", "傍晚挂起暖黄串灯的木码头"),
+            ("白沙观星滩", "park", "outdoor", 0.24, 0.68, "waterside_park", "潮退后能倒映星空的细沙滩"),
+        ],
+    },
+    "courtyard": {
+        "title": "竹影烟雨古风雅镇",
+        "region": "青瓦水乡",
+        "city": "听雨镇",
+        "theme": "courtyard_sage",
+        "terrain_style": "courtyard",
+        "home_name": "竹影听雨院",
+        "home_sub": "青砖黛瓦 · 临水茶席与雕花木窗",
+        "exterior_label": "窗外 · 烟雨河道与青翠修竹",
+        "places": [
+            ("青石拱桥渡口", "landmark", "outdoor", 0.68, 0.60, "waterside_park", "乌篷船缓缓摇过的石拱桥码头"),
+            ("烟雨茶楼", "cafe", "indoor", 0.64, 0.34, "courtyard_pavilion", "二楼临河雅座与桂花清茶"),
+            ("宣纸旧书铺", "bookstore", "indoor", 0.34, 0.30, "courtyard_pavilion", "松烟墨香与雕版古籍小店"),
+            ("荷风曲水长廊", "park", "outdoor", 0.28, 0.66, "waterside_park", "九曲回廊与满池清荷"),
+            ("白塔古街", "landmark", "outdoor", 0.80, 0.26, "courtyard_pavilion", "暮鼓亮灯时分最静美的古巷"),
+        ],
+    },
+    "campus": {
+        "title": "梧桐青春校园街区",
+        "region": "大学城",
+        "city": "梧桐学苑",
+        "theme": "muji_paper",
+        "terrain_style": "campus",
+        "home_name": "阳光学生公寓",
+        "home_sub": "明媚书桌与梧桐窗景",
+        "exterior_label": "窗外 · 梧桐大道与操场晚霞",
+        "places": [
+            ("穹顶图书馆", "library", "indoor", 0.66, 0.30, "campus_library", "玻璃穹顶下的安静自习阅览室"),
+            ("夕阳绿茵操场", "park", "outdoor", 0.26, 0.60, "waterside_park", "晚风轻拂的跑道与看台长椅"),
+            ("银杏甜品咖啡街", "cafe", "indoor", 0.72, 0.64, "corner_cafe", "下课后小聚的舒芙蕾与拿铁小店"),
+            ("社团创意楼", "studio", "indoor", 0.36, 0.26, "sunlit_studio", "充满画架、吉他与摄影作品的大楼"),
+            ("南门轻轨站", "station", "outdoor", 0.50, 0.80, "urban_terrace", "周末结伴去市区的启程站点"),
+        ],
+    },
+    "fantasy": {
+        "title": "云端星象奇幻秘境",
+        "region": "星海空域",
+        "city": "星辉浮岛",
+        "theme": "starlight_blueprint",
+        "terrain_style": "fantasy",
+        "home_name": "星象观测塔楼",
+        "home_sub": "琉璃穹顶 · 古籍书库与炼金工坊",
+        "exterior_label": "窗外 · 流动星云与悬浮云海",
+        "places": [
+            ("浮空石桥集市", "cafe", "outdoor", 0.68, 0.38, "star_observatory", "挂满星光提灯的云端香料市集"),
+            ("晶石飞艇港", "station", "outdoor", 0.76, 0.66, "star_observatory", "连接群岛航线的云帆泊位"),
+            ("秘银药草温室", "park", "indoor", 0.28, 0.60, "waterside_park", "培育月光花与荧光蕨类的玻璃穹顶"),
+            ("古树钟楼广场", "landmark", "outdoor", 0.34, 0.26, "star_observatory", "整点洒下微光尘埃的古老钟塔"),
+            ("迷雾星海断崖", "landmark", "outdoor", 0.22, 0.80, "star_observatory", "晴夜流星划过云海的秘境尽头"),
+        ],
+    },
+    "alpine": {
+        "title": "雪麓温泉山谷",
+        "region": "白桦雪原",
+        "city": "雾松温泉镇",
+        "theme": "dusk_amber",
+        "terrain_style": "atelier",
+        "home_name": "松木温泉旅宿",
+        "home_sub": "地暖榻榻米与雪见窗廊",
+        "exterior_label": "窗外 · 白雪松林与氤氲温泉雾",
+        "places": [
+            ("雪见露天汤池", "park", "outdoor", 0.30, 0.58, "waterside_park", "热气蒸腾的石砌池畔与落雪枝头"),
+            ("暖炉咖啡屋", "cafe", "indoor", 0.60, 0.38, "corner_cafe", "肉桂热红酒与噼啪松木壁炉"),
+            ("山谷小火车站", "station", "outdoor", 0.76, 0.68, "waterside_park", "穿行雪松林间的复古红色车厢月台"),
+            ("雪原观景台", "landmark", "outdoor", 0.22, 0.26, "coastal_pier", "俯瞰连绵雪峰与山谷灯火的高坡"),
+            ("暖木画册书房", "bookstore", "indoor", 0.56, 0.64, "sunlit_studio", "藏满冬日散文与黑胶唱片的小店"),
+        ],
+    },
+}
 
 _DEFAULT_CUSTOM_ARCHETYPE: dict[str, Any] = {
     "title": "晨雾松林手绘小镇",
@@ -202,11 +188,39 @@ def _validate_zip_member_name(name: str) -> None:
         raise ValueError(f"Path traversal detected in zip entry: {name!r}")
 
 
-def _build_default_indoor_rooms(home_name: str, prompt_text: str) -> list[RoomSpec]:
-    lower = (prompt_text or "").lower()
-    has_atelier = any(k in lower for k in ("画", "艺术", "摄影", "创作", "easel", "art", "studio"))
-    has_alchemy = any(k in lower for k in ("魔法", "炼金", "星象", "奇幻", "magic", "alchemy", "tower"))
-    if has_alchemy:
+def _build_default_indoor_rooms(
+    home_name: str,
+    prompt_text: str = "",
+    *,
+    room_style: str = "",
+    prototype_router: Any | None = None,
+    query_vector: Any | None = None,
+    embed_fn: Any | None = None,
+) -> list[RoomSpec]:
+    """Build 5 default indoor rooms using explicit ``room_style`` or optional prototype router (Fail-Open)."""
+    style = str(room_style or "").strip().lower()
+    if style not in ("alchemy", "atelier", "study"):
+        router = prototype_router
+        if router is None and embed_fn is not None and (query_vector is not None or prompt_text):
+            from .prototype_router import (
+                HOME_STUDY_STYLE_PROTOTYPE_ROUTES,
+                get_cached_prototype_router,
+            )
+
+            router = get_cached_prototype_router(
+                "home_study_style.v1",
+                HOME_STUDY_STYLE_PROTOTYPE_ROUTES,
+                embed_fn,
+            )
+        if router is not None:
+            match = (
+                router.match_vector(query_vector)
+                if query_vector is not None
+                else router.match_text(prompt_text, embed_fn=embed_fn)
+            )
+            if match is not None and match.route in ("alchemy", "atelier", "study"):
+                style = match.route
+    if style == "alchemy":
         first_room_name = "星象炼金工坊"
         first_icon = "⚗️"
         first_kind = "alchemy"
@@ -215,7 +229,7 @@ def _build_default_indoor_rooms(home_name: str, prompt_text: str) -> list[RoomSp
             {"type": "telescope", "label": "黄铜望远镜", "x": 220, "y": 90, "w": 36, "h": 36},
             {"type": "bookshelf", "label": "古籍书架", "x": 46, "y": 166, "w": 24, "h": 76},
         ]
-    elif has_atelier:
+    elif style == "atelier":
         first_room_name = "阳光画室"
         first_icon = "🎨"
         first_kind = "atelier"
@@ -811,8 +825,13 @@ class WorldPackManager:
         theme_id: str | None = None,
         role_id: str = DEFAULT_ROLE_ID,
         role_name: str = DEFAULT_ROLE_NAME,
+        world_archetype: str | None = None,
+        room_style: str = "",
+        prototype_router: Any | None = None,
+        query_vector: Any | None = None,
+        embed_fn: Any | None = None,
     ) -> tuple[WorldBundle, str]:
-        """Deterministic Conversational NL World Builder (0 LLM tokens required)."""
+        """Deterministic Conversational NL World Builder (0 LLM tokens, 0 brittle keyword tables)."""
         text = (prompt or "").strip()
         lower = text.lower()
         world_id = new_id("world")
@@ -826,7 +845,7 @@ class WorldPackManager:
 
         if mode in ("real", "custom"):
             resolved_mode = mode
-        elif matched_cities and not any(k in lower for k in ("自设", "架空", "幻想", "custom", "手绘")):
+        elif matched_cities:
             resolved_mode = "real"
         else:
             resolved_mode = "custom"
@@ -877,7 +896,12 @@ class WorldPackManager:
                 subtitle=f"{primary['city']}安静街区 · 五室采光格局",
                 theme=resolved_theme,
                 exterior_label=f"窗外 · {primary['city']}街景天际线",
-                rooms=_build_default_indoor_rooms(home_name, text),
+                rooms=_build_default_indoor_rooms(
+                    home_name,
+                    text,
+                    room_style=room_style,
+                    embed_fn=embed_fn,
+                ),
             )
             places: list[PlaceNode] = [
                 PlaceNode(
@@ -983,11 +1007,31 @@ class WorldPackManager:
                     )
                 )
         else:
-            archetype = _DEFAULT_CUSTOM_ARCHETYPE
-            for keywords, spec in _CUSTOM_ARCHETYPES:
-                if any(k in lower for k in keywords):
-                    archetype = spec
-                    break
+            archetype_id = str(world_archetype or "").strip().lower()
+            if archetype_id not in _CUSTOM_ARCHETYPES_BY_ID:
+                router = prototype_router
+                if router is None and embed_fn is not None and (query_vector is not None or text):
+                    from .prototype_router import (
+                        WORLD_STYLE_PROTOTYPE_ROUTES,
+                        get_cached_prototype_router,
+                    )
+
+                    router = get_cached_prototype_router(
+                        "world_style.v1",
+                        WORLD_STYLE_PROTOTYPE_ROUTES,
+                        embed_fn,
+                    )
+                if router is not None:
+                    match = (
+                        router.match_vector(query_vector)
+                        if query_vector is not None
+                        else router.match_text(text, embed_fn=embed_fn)
+                    )
+                    if match is not None and match.route in _CUSTOM_ARCHETYPES_BY_ID:
+                        archetype_id = match.route
+
+            archetype = _CUSTOM_ARCHETYPES_BY_ID.get(archetype_id, _DEFAULT_CUSTOM_ARCHETYPE)
+            eff_room_style = room_style or ("alchemy" if archetype_id == "fantasy" else "")
 
             resolved_theme = theme_id or archetype["theme"]
             short_title = text[:16].strip("，。！？ ") if text else archetype["title"]
@@ -1036,7 +1080,12 @@ class WorldPackManager:
                 subtitle=archetype["home_sub"],
                 theme=resolved_theme,
                 exterior_label=archetype["exterior_label"],
-                rooms=_build_default_indoor_rooms(home_name, text),
+                rooms=_build_default_indoor_rooms(
+                    home_name,
+                    text,
+                    room_style=eff_room_style,
+                    embed_fn=embed_fn,
+                ),
             )
 
             places = [

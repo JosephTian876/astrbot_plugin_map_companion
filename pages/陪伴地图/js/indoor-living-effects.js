@@ -161,6 +161,72 @@ export function buildIdleActivityPhrase(item, meta = null) {
   return IDLE_ACTIVITY_PHRASES[type] || (meta?.actionLabel ? `${meta.actionLabel}中` : "在屋里轻步漫游");
 }
 
+export function matchMemoriesForFurniture(item, room, memories = []) {
+  if (!Array.isArray(memories) || !memories.length) return [];
+  const label = String(item?.label || "").trim().toLowerCase();
+  const itemType = String(item?.type || "").trim().toLowerCase();
+  const roomName = String(room?.name || "").trim().toLowerCase();
+  const exactPool = memories.filter((m) => {
+    if (!m || typeof m !== "object") return false;
+    const ms = String(m.match_scope || "place").trim().toLowerCase();
+    return ms !== "city" && ms !== "search";
+  });
+  const matched = [];
+  for (const m of exactPool) {
+    const anchor = String(m.anchor_item || m.metadata?.geo_anchor_item || m.furniture || "").trim().toLowerCase();
+    const mRoom = String(m.room_name || m.metadata?.geo_room_name || "").trim().toLowerCase();
+    const hay = `${m.title || ""} ${m.summary || ""} ${m.content || ""}`.toLowerCase();
+    const anchorHit = Boolean(anchor && ((label && (anchor.includes(label) || label.includes(anchor))) || (itemType && anchor === itemType)));
+    const labelHit = Boolean(label && hay.includes(label));
+    const roomHit = Boolean(roomName && mRoom && mRoom === roomName);
+    if (anchorHit) matched.push({ mem: m, score: 3 });
+    else if (labelHit) matched.push({ mem: m, score: 2 });
+    else if (roomHit && anchor) matched.push({ mem: m, score: 1 });
+  }
+  matched.sort((a, b) => b.score - a.score);
+  return matched.map((x) => x.mem);
+}
+
+/**
+ * TOP 1: Render soft breathing warm-gold memory firefly dots anchored on indoor furniture items.
+ * Pure GPU opacity/transform animation (0 box-shadow repaint), strictly omitted in group scope.
+ */
+export function renderMemoryFirefliesLayer(rooms = [], memories = [], { lite = false, reducedMotion = false } = {}) {
+  if (!Array.isArray(rooms) || !rooms.length || !Array.isArray(memories) || !memories.length) return "";
+  const staticMode = Boolean(lite || reducedMotion);
+  const dots = [];
+  let totalDots = 0;
+  for (const room of rooms) {
+    const furnList = Array.isArray(room?.furniture) ? room.furniture : [];
+    for (let idx = 0; idx < furnList.length; idx += 1) {
+      if (totalDots >= 36) break;
+      const item = furnList[idx];
+      const anchored = matchMemoriesForFurniture(item, room, memories);
+      if (!anchored.length) continue;
+      const cx = Number(item.x || 0) + Number(item.w || 36) * 0.5;
+      const cy = Number(item.y || 0) + Number(item.h || 28) * 0.28;
+      const count = Math.min(3, anchored.length);
+      for (let d = 0; d < count; d += 1) {
+        const angle = (d * 2.15) - 0.6;
+        const rad = count === 1 ? 0 : 7.5;
+        const fx = cx + Math.cos(angle) * rad;
+        const fy = cy + Math.sin(angle) * (rad * 0.65) - 4;
+        const delaySec = ((idx * 0.55 + d * 0.85) % 3.2).toFixed(2);
+        const cls = staticMode ? "mc-memory-firefly is-static" : "mc-memory-firefly";
+        dots.push(
+          `<g class="${cls}" style="animation-delay:${delaySec}s" data-firefly-room="${esc(room.room_id)}" data-firefly-idx="${idx}" pointer-events="none">` +
+            `<circle cx="${fx.toFixed(1)}" cy="${fy.toFixed(1)}" r="6.5" fill="var(--mc-fp-lamp)" opacity="0.28" />` +
+            `<circle cx="${fx.toFixed(1)}" cy="${fy.toFixed(1)}" r="2.6" fill="var(--mc-accent)" stroke="var(--mc-surface-raised)" stroke-width="0.8" />` +
+          `</g>`
+        );
+        totalDots += 1;
+      }
+    }
+  }
+  if (!dots.length) return "";
+  return `<g class="mc-fp-firefly-layer" data-sublayer="memory-fireflies" pointer-events="none">${dots.join("")}</g>`;
+}
+
 export function getFurnitureInteractionMeta(item, room, memories = []) {
   const rawType = String(item?.type || "desk").trim().toLowerCase();
   const alias =
@@ -181,13 +247,16 @@ export function getFurnitureInteractionMeta(item, room, memories = []) {
   };
   const label = String(item?.label || spec.title).trim();
   const roomName = String(room?.name || "当前房间").trim();
-  const relatedMemory = Array.isArray(memories)
+  const anchoredMemories = matchMemoriesForFurniture(item, room, memories);
+  const relatedMemory = anchoredMemories[0] || (Array.isArray(memories)
     ? memories.find((m) => {
+        const ms = String(m?.match_scope || "place").trim().toLowerCase();
+        if (ms === "city" || ms === "search") return false;
         const txt = `${m?.title || ""} ${m?.summary || ""} ${m?.content || ""} ${m?.furniture || ""} ${m?.room_name || ""}`;
         return (label && txt.includes(label)) || (roomName && txt.includes(roomName));
-      }) || memories[0] || null
-    : null;
-  const memBody = String(relatedMemory?.summary || relatedMemory?.content || "").slice(0, 52);
+      }) || null
+    : null);
+  const memBody = String(relatedMemory?.summary || relatedMemory?.content || "").slice(0, 56);
   return {
     type: alias,
     label,
@@ -196,9 +265,95 @@ export function getFurnitureInteractionMeta(item, room, memories = []) {
     vibe: spec.vibe,
     whisper: spec.whisper,
     actionLabel: spec.actionLabel,
+    anchoredCount: anchoredMemories.length,
+    anchoredNotes: anchoredMemories.slice(0, 3).map((m) => ({
+      title: String(m.title || "").trim(),
+      snippet: String(m.summary || m.content || "").trim().slice(0, 64),
+      date: String(m.created_at || "").slice(0, 10),
+    })),
     memorySnippet: relatedMemory
       ? `${relatedMemory.title ? `「${relatedMemory.title}」` : ""}${memBody}`
       : "",
+  };
+}
+
+export function renderFurniturePopoverNotesHtml(meta) {
+  if (!meta) return "";
+  if (Array.isArray(meta.anchoredNotes) && meta.anchoredNotes.length) {
+    return `<div class="mc-lfp-notes">
+         <div class="mc-lfp-notes-head">✦ 物件便签 · ${meta.anchoredNotes.length} 条</div>
+         ${meta.anchoredNotes
+           .map(
+             (n) =>
+               `<div class="mc-lfp-note-card">
+                  <div class="mc-lfp-note-meta">${n.title ? `<strong>${esc(n.title)}</strong>` : ""}${n.date ? `<span>${esc(n.date)}</span>` : ""}</div>
+                  <p class="mc-lfp-note-body">${esc(n.snippet)}</p>
+                </div>`
+           )
+           .join("")}
+       </div>`;
+  }
+  return meta.memorySnippet ? `<div class="mc-lfp-memory">记忆片段 · ${esc(meta.memorySnippet)}</div>` : "";
+}
+
+/**
+ * 精确计算家具互动卡片在 `.mc-indoor-svg-box` 内的像素落位（折算 SVG `xMidYMid meet` 信箱留白 + 4 象限防裁切 + 尖角偏移）。
+ */
+export function computeFurniturePopoverPixelRect({
+  item,
+  vb,
+  svgRect,
+  boxRect,
+  cardWidth = 280,
+  cardHeight = 156,
+  margin = 10,
+  gap = 12,
+} = {}) {
+  const vbW = Math.max(1, Number(vb?.w) || 640);
+  const vbH = Math.max(1, Number(vb?.h) || 440);
+  const svgW = Math.max(1, Number(svgRect?.width) || vbW);
+  const svgH = Math.max(1, Number(svgRect?.height) || vbH);
+  const boxW = Math.max(1, Number(boxRect?.width) || svgW);
+  const boxH = Math.max(1, Number(boxRect?.height) || svgH);
+  const cW = Math.max(160, Math.min(Number(cardWidth) || 280, Math.max(160, boxW - margin * 2)));
+  const cH = Math.max(80, Number(cardHeight) || 156);
+
+  // preserveAspectRatio="xMidYMid meet" 真实绘制区与信箱边距
+  const scale = Math.min(svgW / vbW, svgH / vbH);
+  const drawnW = vbW * scale;
+  const drawnH = vbH * scale;
+  const offsetX = (Number(svgRect?.left || 0) - Number(boxRect?.left || 0)) + (svgW - drawnW) * 0.5;
+  const offsetY = (Number(svgRect?.top || 0) - Number(boxRect?.top || 0)) + (svgH - drawnH) * 0.5;
+
+  const ix = Number(item?.x || 0);
+  const iy = Number(item?.y || 0);
+  const iw = Math.max(12, Number(item?.w || 40));
+  const ih = Math.max(12, Number(item?.h || 28));
+  const anchorCenterX = offsetX + (ix + iw * 0.5) * scale;
+  const anchorTopY = offsetY + iy * scale;
+  const anchorBottomY = offsetY + (iy + ih) * scale;
+
+  const spaceAbove = anchorTopY - margin;
+  const spaceBelow = boxH - margin - anchorBottomY;
+  let placement = "above";
+  let rawTop = anchorTopY - cH - gap;
+  if (rawTop < margin && (spaceBelow >= cH + gap || spaceBelow > spaceAbove)) {
+    placement = "below";
+    rawTop = anchorBottomY + gap;
+  }
+
+  const maxLeft = Math.max(margin, boxW - cW - margin);
+  const maxTop = Math.max(margin, boxH - cH - margin);
+  const left = Math.round(clamp(anchorCenterX - cW * 0.5, margin, maxLeft));
+  const top = Math.round(clamp(rawTop, margin, maxTop));
+  const arrowX = Math.round(clamp(anchorCenterX - left, 18, Math.max(18, cW - 18)));
+  return {
+    left,
+    top,
+    placement,
+    arrowX,
+    originX: arrowX,
+    originY: placement === "below" ? 0 : Math.round(cH),
   };
 }
 
@@ -208,34 +363,46 @@ export function renderFurniturePopoverHtml({
   vb,
   isRoleInRoom,
   roleName,
+  canPinNote = true,
 } = {}) {
   if (!meta || !item || !vb) return "";
   const leftPct = clamp(((Number(item.x || 0) + Number(item.w || 40) * 0.5) / vb.w) * 100, 18, 82);
   const topPct = clamp((Number(item.y || 0) / vb.h) * 100, 14, 78);
   const placementClass = topPct < 36 ? " is-below" : "";
+  const notesHtml = renderFurniturePopoverNotesHtml(meta);
+  const pinNoteComposer = canPinNote
+    ? `<form class="mc-lfp-note-form" id="mc-lfp-note-form" hidden>
+         <textarea class="mc-input mc-lfp-note-input" id="input-lfp-note" rows="2" maxlength="180" placeholder="在「${esc(meta.label)}」旁贴一张此刻便签…"></textarea>
+         <div class="mc-lfp-note-form-actions">
+           <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet" id="btn-lfp-note-cancel">取消</button>
+           <button type="submit" class="mc-btn mc-btn-xs mc-btn-primary" id="btn-lfp-note-save">封存便签</button>
+         </div>
+       </form>`
+    : "";
   return `
     <div class="mc-living-furn-popover${placementClass}" id="mc-living-furn-popover" role="dialog" aria-label="${esc(meta.label)} 互动卡片"
          style="left:${leftPct.toFixed(1)}%;top:${topPct.toFixed(1)}%;">
-      <div class="mc-lfp-head">
-        <div class="mc-lfp-title-wrap">
-          <strong class="mc-lfp-title">${esc(meta.label)}</strong>
-          <span class="mc-lfp-room">${esc(meta.roomName)}</span>
+      <div class="mc-lfp-surface">
+        <span class="mc-lfp-caret" aria-hidden="true"></span>
+        <div class="mc-lfp-head">
+          <div class="mc-lfp-title-wrap">
+            <strong class="mc-lfp-title">${esc(meta.label)}</strong>
+            <span class="mc-lfp-room">${esc(meta.roomName)}</span>
+          </div>
+          <button type="button" class="mc-lfp-close" id="btn-lfp-close" aria-label="关闭互动卡片">✕</button>
         </div>
-        <button type="button" class="mc-lfp-close" id="btn-lfp-close" aria-label="关闭互动卡片">✕</button>
-      </div>
-      <p class="mc-lfp-vibe">${esc(meta.vibe)}</p>
-      ${
-        meta.memorySnippet
-          ? `<div class="mc-lfp-memory">记忆片段 · ${esc(meta.memorySnippet)}</div>`
-          : ""
-      }
-      <div class="mc-lfp-actions">
-        ${
-          isRoleInRoom
-            ? `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-lfp-whisper">${esc(meta.actionLabel)}</button>`
-            : `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-lfp-invite">邀${esc(roleName || "伙伴")}来这里</button>`
-        }
-        <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-lfp-edit">调整摆放</button>
+        <p class="mc-lfp-vibe">${esc(meta.vibe)}</p>
+        <div class="mc-lfp-notes-slot">${notesHtml}</div>
+        ${pinNoteComposer}
+        <div class="mc-lfp-actions">
+          ${
+            isRoleInRoom
+              ? `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-lfp-whisper">${esc(meta.actionLabel)}</button>`
+              : `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-lfp-invite">邀${esc(roleName || "伙伴")}来这里</button>`
+          }
+          ${canPinNote ? `<button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-lfp-pin-note">📝 贴便签</button>` : ""}
+          <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-lfp-edit">调整摆放</button>
+        </div>
       </div>
     </div>
   `;

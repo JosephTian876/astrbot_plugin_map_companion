@@ -281,7 +281,7 @@
   min-width: 0;
   padding: 12px;
   border: 1px solid var(--mc-line);
-  border-radius: var(--mc-r-panel);
+  border-radius: var(--mc-r-subcard);
   background: var(--mc-surface);
   color: var(--mc-text);
   text-align: left;
