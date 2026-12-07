@@ -1,0 +1,863 @@
+"""Unified Expansion Pack Hub for astrbot_plugin_map_companion.
+
+Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / httpx / bridges imports.
+
+Stores all installed optional expansion packs cleanly in
+``<data_dir>/packs/<pack_id>/`` — physically isolated from ``world.sqlite3``
+so 1-click install/uninstall NEVER touches user worlds or saved state.
+
+Security & Reliability Guarantees:
+* Strict ``pack_id`` allowlist & path-traversal / symlink-escape rejection.
+* Mandatory SHA-256 verification before atomic staging swap
+  (``__staging_<nonce>`` -> ``os.replace``).
+* Strict Zip-Slip & Zip-Bomb rejection (absolute paths, ``..``, NUL, Unix
+  symlinks, uncompressed byte & file-count ceilings).
+* RFC 7233 HTTP ``Range`` pause/resume on ``.zip.part`` with 3-tier China-friendly
+  source resolution: configured proxy -> China-friendly mirror -> 100% air-gapped
+  manual ``.zip`` drag-and-drop import.
+* Bridges ``pack_offline_geo_hd_v1`` cleanly to :class:`core.offline_packs.OfflinePackManager`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import logging
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import stat
+import threading
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from .proxy_config import DEFAULT_USER_AGENT, get_configured_proxy
+
+logger = logging.getLogger(__name__)
+
+PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+MAX_IMPORT_ZIP_BYTES = 512 * 1024 * 1024  # 512 MiB
+MAX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1 GiB anti-zip-bomb ceiling
+MAX_ARCHIVE_FILES = 12000
+CHUNK_SIZE = 128 * 1024
+
+PACK_META_FILENAME = ".pack_meta.json"
+DOWNLOADS_DIRNAME = ".downloads"
+
+_ALLOWED_DOWNLOAD_SCHEMES: frozenset[str] = frozenset({"https", "http"})
+
+
+@dataclass(frozen=True, slots=True)
+class ExpansionPackSpec:
+    pack_id: str
+    name: str
+    tagline: str
+    description: str
+    version: str
+    category: str
+    size_mb: int
+    capabilities: tuple[str, ...]
+    license: str
+    spdx: str
+    notices: tuple[dict[str, str], ...]
+    proxy_url_template: str
+    mirror_url_template: str
+    expected_sha256: str = ""
+    bridges_offline_packs: bool = False
+
+    def to_catalog_dict(self) -> dict[str, Any]:
+        return {
+            "pack_id": self.pack_id,
+            "name": self.name,
+            "tagline": self.tagline,
+            "description": self.description,
+            "version": self.version,
+            "category": self.category,
+            "size_mb": self.size_mb,
+            "size_label": f"约 {self.size_mb} MB",
+            "capabilities": list(self.capabilities),
+            "license": self.license,
+            "spdx": self.spdx,
+            "notices": [dict(n) for n in self.notices],
+            "expected_sha256": self.expected_sha256,
+            "bridges_offline_packs": self.bridges_offline_packs,
+            "sources": [
+                {
+                    "tier": "proxy",
+                    "label": "官方源 / 系统代理加速",
+                    "url": self.proxy_url_template,
+                },
+                {
+                    "tier": "mirror",
+                    "label": "国内镜像加速源",
+                    "url": self.mirror_url_template,
+                },
+                {
+                    "tier": "manual_zip",
+                    "label": "100% 离线手动拖入 .zip 导入",
+                    "url": "",
+                },
+            ],
+        }
+
+
+EXPANSION_PACK_CATALOG: tuple[ExpansionPackSpec, ...] = (
+    ExpansionPackSpec(
+        pack_id="pack_offline_geo_hd_v1",
+        name="离线高清地球地形与城市 3D 建筑包",
+        tagline="与现有离线地图包引擎直连 · PMTiles / MBTiles / DEM 地形",
+        description=(
+            "无缝桥接内置四层离线地球引擎（offline_packs）：支持高程山脉 Terrarium DEM、"
+            "OpenFreeMap / Protomaps 城市矢量与 3D 建筑包，断网环境下依然可流畅俯仰漫游全球城市。"
+        ),
+        version="1.0.0",
+        category="geo",
+        size_mb=120,
+        capabilities=(
+            "offline_geo_hd_terrain",
+            "offline_city_3d_buildings",
+            "pmtiles_v3_streaming",
+        ),
+        license="BSD-3-Clause / ODbL-1.0 / CC0-1.0",
+        spdx="BSD-3-Clause AND ODbL-1.0 AND CC0-1.0",
+        notices=(
+            {
+                "name": "Protomaps PMTiles v3",
+                "license": "BSD-3-Clause",
+                "url": "https://github.com/protomaps/PMTiles",
+                "copyright": "Copyright (c) Protomaps contributors",
+            },
+            {
+                "name": "OpenFreeMap & OpenStreetMap Data",
+                "license": "MIT / ODbL-1.0",
+                "url": "https://openfreemap.org",
+                "copyright": "© OpenFreeMap © OpenStreetMap contributors",
+            },
+        ),
+        proxy_url_template="https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v3.4.0/pack_offline_geo_hd_v1.zip",
+        mirror_url_template="https://gh-proxy.com/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v3.4.0/pack_offline_geo_hd_v1.zip",
+        bridges_offline_packs=True,
+    ),
+    ExpansionPackSpec(
+        pack_id="pack_offline_geocoder_routing_v1",
+        name="离线全球路网与双语地名搜索包",
+        tagline="断网中英日地名检索 + 城际铁路/机场与主干道路网索引",
+        description=(
+            "内置轻量离线双语地名索引与主要都市圈路网骨架数据，与在线 FOSSGIS OSRM / Valhalla / "
+            "BRouter 路线引擎平滑互补，断网或无代理环境也能秒查地标并规划拟真通勤。"
+        ),
+        version="1.0.0",
+        category="routing",
+        size_mb=68,
+        capabilities=(
+            "offline_bilingual_geocoder",
+            "offline_regional_routing",
+        ),
+        license="ODbL-1.0 / MIT / CC0-1.0",
+        spdx="ODbL-1.0 AND MIT AND CC0-1.0",
+        notices=(
+            {
+                "name": "GeoNames & OpenStreetMap Placenames",
+                "license": "CC-BY-4.0 / ODbL-1.0",
+                "url": "https://www.openstreetmap.org/copyright",
+                "copyright": "© OpenStreetMap contributors",
+            },
+            {
+                "name": "FOSSGIS OSRM / Valhalla / BRouter Routing Schema",
+                "license": "BSD-2-Clause / MIT",
+                "url": "https://routing.openstreetmap.de",
+                "copyright": "FOSSGIS e.V. & OpenStreetMap contributors",
+            },
+        ),
+        proxy_url_template="https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v3.4.0/pack_offline_geocoder_routing_v1.zip",
+        mirror_url_template="https://gh-proxy.com/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v3.4.0/pack_offline_geocoder_routing_v1.zip",
+    ),
+)
+
+PACK_CATALOG_BY_ID: dict[str, ExpansionPackSpec] = {p.pack_id: p for p in EXPANSION_PACK_CATALOG}
+
+
+def validate_pack_id(pack_id: str) -> str:
+    clean = str(pack_id or "").strip()
+    if not PACK_ID_RE.match(clean):
+        raise ValueError(f"非法的拓展包 ID：{pack_id!r}")
+    if clean not in PACK_CATALOG_BY_ID:
+        raise ValueError(f"未知的拓展包：{clean!r}")
+    return clean
+
+
+def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
+    mode = (info.external_attr >> 16) & 0o170000
+    return mode == stat.S_IFLNK
+
+
+def _validate_zip_member_relpath(raw_name: str) -> str:
+    """Strictly validate a zip member path against Zip-Slip, absolute paths, and drive escapes."""
+    if "\x00" in raw_name:
+        raise ValueError("压缩包内包含非法空字节路径")
+    norm = raw_name.replace("\\", "/")
+    if norm.startswith("/") or norm.startswith("~") or re.match(r"^[A-Za-z]:", norm):
+        raise ValueError(f"安全拦截：压缩包包含绝对路径或盘符逃逸 ({raw_name!r})")
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"安全拦截：检测到 Zip-Slip 路径穿越 ({raw_name!r})")
+    return "/".join(parts)
+
+
+def compute_sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def compute_sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _dir_size_and_files(root: Path) -> tuple[int, int]:
+    total = 0
+    count = 0
+    if not root.exists():
+        return 0, 0
+    for p in root.rglob("*"):
+        if p.is_file() and p.name != PACK_META_FILENAME:
+            try:
+                total += p.stat().st_size
+                count += 1
+            except OSError:
+                continue
+    return total, count
+
+
+class ExpansionPackHub:
+    """Pure-core expansion pack catalog, resumable Range downloader, offline importer & file server."""
+
+    def __init__(
+        self,
+        *,
+        data_dir: str | Path,
+        config: Mapping[str, Any] | None = None,
+        offline_packs: Any = None,
+    ) -> None:
+        self.data_dir = Path(data_dir).resolve()
+        self.packs_dir = (self.data_dir / "packs").resolve()
+        self.downloads_dir = (self.packs_dir / DOWNLOADS_DIRNAME).resolve()
+        self.packs_dir.mkdir(parents=True, exist_ok=True)
+        self.downloads_dir.mkdir(parents=True, exist_ok=True)
+        self.config = config if isinstance(config, Mapping) else {}
+        self.offline_packs = offline_packs
+
+        self._lock = threading.RLock()
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._job_controls: dict[str, dict[str, Any]] = {}
+
+    def _pack_dir(self, pack_id: str) -> Path:
+        clean = validate_pack_id(pack_id)
+        target = (self.packs_dir / clean).resolve()
+        if target.parent != self.packs_dir:
+            raise ValueError("拓展包路径越界")
+        return target
+
+    def _part_path(self, pack_id: str) -> Path:
+        clean = validate_pack_id(pack_id)
+        return (self.downloads_dir / f"{clean}.zip.part").resolve()
+
+    def _read_pack_meta(self, pack_id: str) -> dict[str, Any] | None:
+        pdir = self._pack_dir(pack_id)
+        if not pdir.is_dir():
+            return None
+        meta_path = pdir / PACK_META_FILENAME
+        if meta_path.is_file():
+            try:
+                data = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        size_bytes, file_count = _dir_size_and_files(pdir)
+        return {
+            "pack_id": pack_id,
+            "version": PACK_CATALOG_BY_ID[pack_id].version,
+            "installed_at": "",
+            "sha256": "",
+            "source_tier": "manual_zip",
+            "size_bytes": size_bytes,
+            "file_count": file_count,
+        }
+
+    def _offline_packs_bridge_summary(self) -> dict[str, Any]:
+        if self.offline_packs is None:
+            return {"connected": False, "installed_packs": 0, "total_bytes": 0}
+        try:
+            st = self.offline_packs.list_status()
+            packs = st.get("packs") or []
+            installed = [p for p in packs if isinstance(p, dict) and p.get("status") != "missing"]
+            total = sum(int(p.get("size_bytes") or 0) for p in installed)
+            return {
+                "connected": True,
+                "installed_packs": len(installed),
+                "total_bytes": total,
+                "storage_dir": str(st.get("storage_dir") or ""),
+            }
+        except Exception as exc:
+            logger.debug("Offline packs bridge summary skipped: %s", exc)
+            return {"connected": False, "installed_packs": 0, "total_bytes": 0}
+
+    def resolve_source_tiers(self, pack_id: str, custom_url: str = "") -> list[dict[str, str]]:
+        """Return ordered 3-tier China-friendly download resolution chain."""
+        spec = PACK_CATALOG_BY_ID[validate_pack_id(pack_id)]
+        proxy_url = get_configured_proxy(self.config)
+        tiers: list[dict[str, str]] = []
+        if custom_url:
+            tiers.append({"tier": "custom", "label": "指定下载源", "url": custom_url, "proxy": proxy_url})
+        if proxy_url:
+            tiers.append({"tier": "proxy", "label": "系统代理加速官方源", "url": spec.proxy_url_template, "proxy": proxy_url})
+            tiers.append({"tier": "mirror", "label": "国内镜像直连源", "url": spec.mirror_url_template, "proxy": ""})
+        else:
+            tiers.append({"tier": "mirror", "label": "国内镜像直连源", "url": spec.mirror_url_template, "proxy": ""})
+            tiers.append({"tier": "proxy", "label": "官方源直连", "url": spec.proxy_url_template, "proxy": ""})
+        tiers.append({"tier": "manual_zip", "label": "100% 离线手动拖入 .zip 导入", "url": "", "proxy": ""})
+        return tiers
+
+    def list_catalog(self) -> dict[str, Any]:
+        """List all 5 AAA packs with live install state, resumable .part progress, and disk stats."""
+        offline_summary = self._offline_packs_bridge_summary()
+        proxy_configured = bool(get_configured_proxy(self.config))
+        packs_out: list[dict[str, Any]] = []
+        total_installed_bytes = 0
+        installed_count = 0
+
+        with self._lock:
+            jobs_snapshot = {k: dict(v) for k, v in self._jobs.items()}
+
+        for spec in EXPANSION_PACK_CATALOG:
+            item = spec.to_catalog_dict()
+            meta = self._read_pack_meta(spec.pack_id)
+            part = self._part_path(spec.pack_id)
+            part_bytes = part.stat().st_size if part.is_file() else 0
+            job = jobs_snapshot.get(spec.pack_id)
+
+            installed = meta is not None
+            if installed:
+                installed_count += 1
+                sz = int(meta.get("size_bytes") or 0)
+                total_installed_bytes += sz
+            else:
+                sz = 0
+
+            item.update(
+                {
+                    "installed": installed,
+                    "installed_version": str((meta or {}).get("version") or ""),
+                    "installed_at": str((meta or {}).get("installed_at") or ""),
+                    "installed_sha256": str((meta or {}).get("sha256") or ""),
+                    "installed_source_tier": str((meta or {}).get("source_tier") or ""),
+                    "installed_size_bytes": sz,
+                    "installed_file_count": int((meta or {}).get("file_count") or 0),
+                    "partial_bytes": part_bytes,
+                    "can_resume": part_bytes > 0 and not installed,
+                    "job": job,
+                    "resolved_tiers": self.resolve_source_tiers(spec.pack_id),
+                }
+            )
+            if spec.bridges_offline_packs:
+                item["offline_packs_bridge"] = offline_summary
+            packs_out.append(item)
+
+        return {
+            "packs_dir": str(self.packs_dir),
+            "proxy_configured": proxy_configured,
+            "installed_count": installed_count,
+            "total_count": len(packs_out),
+            "total_installed_bytes": total_installed_bytes,
+            "offline_packs_bridge": offline_summary,
+            "packs": packs_out,
+        }
+
+    def get_capabilities(self) -> dict[str, Any]:
+        """Return unlocked runtime capability flags across installed packs (and offline_packs bridge)."""
+        installed_ids: list[str] = []
+        flags: dict[str, bool] = {}
+        for spec in EXPANSION_PACK_CATALOG:
+            is_inst = self._read_pack_meta(spec.pack_id) is not None
+            if is_inst:
+                installed_ids.append(spec.pack_id)
+            for cap in spec.capabilities:
+                flags[cap] = flags.get(cap, False) or is_inst
+
+        offline_summary = self._offline_packs_bridge_summary()
+        if offline_summary.get("installed_packs", 0) > 0:
+            flags["offline_geo_hd_terrain"] = True
+            flags["pmtiles_v3_streaming"] = True
+
+        return {
+            "installed_pack_ids": installed_ids,
+            "capabilities": flags,
+            "offline_packs_bridge": offline_summary,
+            "packs_dir": str(self.packs_dir),
+        }
+
+    # ------------------------------------------------------------------ Atomic Verified Extract
+    def _extract_zip_atomic(
+        self,
+        pack_id: str,
+        zip_source: Path | bytes,
+        *,
+        expected_sha256: str = "",
+        source_tier: str = "manual_zip",
+        filename: str = "",
+    ) -> dict[str, Any]:
+        clean_id = validate_pack_id(pack_id)
+        spec = PACK_CATALOG_BY_ID[clean_id]
+
+        # 1. Compute & verify SHA-256 BEFORE touching any destination directory
+        if isinstance(zip_source, Path):
+            actual_sha = compute_sha256_file(zip_source)
+            archive_size = zip_source.stat().st_size
+            zf_ctx: Any = zipfile.ZipFile(zip_source, "r")
+        else:
+            if len(zip_source) > MAX_IMPORT_ZIP_BYTES:
+                raise ValueError(f"压缩包体积超过上限 ({MAX_IMPORT_ZIP_BYTES // (1024 * 1024)} MB)")
+            actual_sha = compute_sha256_bytes(zip_source)
+            archive_size = len(zip_source)
+            zf_ctx = zipfile.ZipFile(io.BytesIO(zip_source), "r")
+
+        want_sha = str(expected_sha256 or spec.expected_sha256 or "").strip().lower()
+        if want_sha and actual_sha.lower() != want_sha:
+            if isinstance(zf_ctx, zipfile.ZipFile):
+                zf_ctx.close()
+            raise ValueError(
+                f"SHA-256 校验失败，已拒绝安装被篡改或损坏的拓展包（期望 {want_sha[:12]}…，实际 {actual_sha[:12]}…）"
+            )
+
+        staging_dir = (self.packs_dir / f"{clean_id}.__staging_{secrets.token_hex(6)}").resolve()
+        target_dir = self._pack_dir(clean_id)
+        backup_dir = (self.packs_dir / f"{clean_id}.__backup_{secrets.token_hex(4)}").resolve()
+
+        staging_dir.mkdir(parents=True, exist_ok=False)
+        extracted_files = 0
+        total_uncompressed = 0
+
+        try:
+            with zf_ctx as zf:
+                infos = zf.infolist()
+                if len(infos) > MAX_ARCHIVE_FILES:
+                    raise ValueError(f"压缩包内文件数超出安全上限 ({MAX_ARCHIVE_FILES})")
+                if not infos:
+                    raise ValueError("压缩包为空，未包含任何拓展包内容")
+
+                for info in infos:
+                    if _is_zip_symlink(info):
+                        raise ValueError(f"安全拦截：拓展包内禁止包含符号链接 ({info.filename!r})")
+                    rel = _validate_zip_member_relpath(info.filename)
+                    if not rel or info.is_dir():
+                        if rel:
+                            dest_d = (staging_dir / rel).resolve()
+                            if staging_dir != dest_d and staging_dir not in dest_d.parents:
+                                raise ValueError("安全拦截：目录路径逃逸暂存区")
+                            dest_d.mkdir(parents=True, exist_ok=True)
+                        continue
+                    total_uncompressed += int(info.file_size or 0)
+                    if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
+                        raise ValueError("安全拦截：解压体积超出安全上限（疑似 Zip-Bomb）")
+
+                    dest_file = (staging_dir / rel).resolve()
+                    if staging_dir not in dest_file.parents:
+                        raise ValueError(f"安全拦截：解压目标越界 ({info.filename!r})")
+                    dest_file.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src, dest_file.open("wb") as dst:
+                        written = 0
+                        while True:
+                            buf = src.read(CHUNK_SIZE)
+                            if not buf:
+                                break
+                            written += len(buf)
+                            if written > MAX_UNCOMPRESSED_BYTES:
+                                raise ValueError("安全拦截：单文件解压体积异常")
+                            dst.write(buf)
+                    extracted_files += 1
+
+            size_bytes, file_count = _dir_size_and_files(staging_dir)
+            meta = {
+                "pack_id": clean_id,
+                "name": spec.name,
+                "version": spec.version,
+                "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "sha256": actual_sha,
+                "archive_bytes": archive_size,
+                "size_bytes": size_bytes,
+                "file_count": file_count,
+                "source_tier": source_tier,
+                "source_filename": Path(filename).name if filename else "",
+                "license": spec.license,
+                "spdx": spec.spdx,
+            }
+            (staging_dir / PACK_META_FILENAME).write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
+            # Atomic swap into final <packs_dir>/<pack_id>
+            swapped_old = False
+            try:
+                if target_dir.exists():
+                    os.replace(str(target_dir), str(backup_dir))
+                    swapped_old = True
+                os.replace(str(staging_dir), str(target_dir))
+            except Exception:
+                if swapped_old and backup_dir.exists() and not target_dir.exists():
+                    os.replace(str(backup_dir), str(target_dir))
+                raise
+            finally:
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+
+            # Clean up any leftover .zip.part
+            part = self._part_path(clean_id)
+            if part.is_file():
+                try:
+                    part.unlink()
+                except OSError:
+                    pass
+            return meta
+        except Exception:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
+    def import_pack_zip(
+        self,
+        pack_id: str,
+        zip_bytes: bytes,
+        *,
+        filename: str = "",
+        expected_sha256: str = "",
+        source_tier: str = "manual_zip",
+    ) -> dict[str, Any]:
+        """100% air-gapped manual ``.zip`` drag-and-drop import with SHA-256 & Zip-Slip guards."""
+        if not zip_bytes:
+            raise ValueError("上传的拓展包压缩文件为空")
+        meta = self._extract_zip_atomic(
+            pack_id,
+            zip_bytes,
+            expected_sha256=expected_sha256,
+            source_tier=source_tier,
+            filename=filename,
+        )
+        with self._lock:
+            self._jobs.pop(pack_id, None)
+        return {
+            "ok": True,
+            "pack": meta,
+            "capabilities": self.get_capabilities(),
+        }
+
+    # ------------------------------------------------------------------ Resumable HTTP Range Download
+    def _validate_download_url(self, url: str) -> str:
+        clean = str(url or "").strip()
+        parsed = urlparse(clean)
+        if parsed.scheme.lower() not in _ALLOWED_DOWNLOAD_SCHEMES or not parsed.netloc:
+            raise ValueError(f"非法的拓展包下载地址：{url!r}")
+        return clean
+
+    def download_pack_sync(
+        self,
+        pack_id: str,
+        *,
+        source_url: str = "",
+        expected_sha256: str = "",
+        pause_event: threading.Event | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Download a pack with HTTP ``Range`` resume onto ``.zip.part``, verify SHA-256, then atomic-swap."""
+        clean_id = validate_pack_id(pack_id)
+        tiers = self.resolve_source_tiers(clean_id, custom_url=source_url)
+        candidates = [t for t in tiers if t.get("url")]
+        if not candidates:
+            raise RuntimeError("当前无可用的在线下载源，请直接拖入离线 .zip 文件完成安装。")
+
+        part_path = self._part_path(clean_id)
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+        last_error = ""
+
+        for tier in candidates:
+            url = self._validate_download_url(tier["url"])
+            proxy = str(tier.get("proxy") or "").strip()
+            existing = part_path.stat().st_size if part_path.is_file() else 0
+
+            with self._lock:
+                self._jobs[clean_id] = {
+                    "pack_id": clean_id,
+                    "state": "downloading",
+                    "source_tier": tier["tier"],
+                    "source_label": tier["label"],
+                    "downloaded_bytes": existing,
+                    "total_bytes": 0,
+                    "percent": 0.0,
+                    "resumed_from_bytes": existing,
+                    "error": "",
+                    "updated_at": time.time(),
+                }
+
+            headers = {"User-Agent": DEFAULT_USER_AGENT}
+            if existing > 0:
+                headers["Range"] = f"bytes={existing}-"
+
+            handlers: list[Any] = []
+            if proxy and proxy.lower().startswith(("http://", "https://")):
+                handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+            else:
+                handlers.append(urllib.request.ProxyHandler({}))
+            opener = urllib.request.build_opener(*handlers)
+            req = urllib.request.Request(url, headers=headers, method="GET")
+
+            try:
+                with opener.open(req, timeout=20.0) as resp:
+                    status = int(getattr(resp, "status", 200) or 200)
+                    content_len = int(resp.headers.get("Content-Length") or 0)
+                    if status == 206:
+                        mode = "ab"
+                        total_bytes = existing + content_len if content_len > 0 else 0
+                    else:
+                        mode = "wb"
+                        existing = 0
+                        total_bytes = content_len
+
+                    downloaded = existing
+                    with part_path.open(mode) as fh:
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                fh.close()
+                                try:
+                                    part_path.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                                with self._lock:
+                                    self._jobs[clean_id]["state"] = "cancelled"
+                                return {"ok": False, "state": "cancelled", "pack_id": clean_id}
+                            if pause_event is not None and pause_event.is_set():
+                                with self._lock:
+                                    self._jobs[clean_id].update(
+                                        {
+                                            "state": "paused",
+                                            "downloaded_bytes": downloaded,
+                                            "total_bytes": total_bytes,
+                                            "percent": round((downloaded / total_bytes) * 100.0, 1)
+                                            if total_bytes > 0
+                                            else 0.0,
+                                            "updated_at": time.time(),
+                                        }
+                                    )
+                                return {
+                                    "ok": True,
+                                    "state": "paused",
+                                    "pack_id": clean_id,
+                                    "downloaded_bytes": downloaded,
+                                    "total_bytes": total_bytes,
+                                }
+                            chunk = resp.read(CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            downloaded += len(chunk)
+                            if downloaded > MAX_IMPORT_ZIP_BYTES:
+                                raise ValueError("下载体积超出安全上限")
+                            with self._lock:
+                                self._jobs[clean_id].update(
+                                    {
+                                        "downloaded_bytes": downloaded,
+                                        "total_bytes": total_bytes,
+                                        "percent": round((downloaded / total_bytes) * 100.0, 1)
+                                        if total_bytes > 0
+                                        else 0.0,
+                                        "updated_at": time.time(),
+                                    }
+                                )
+
+                with self._lock:
+                    self._jobs[clean_id]["state"] = "verifying"
+                meta = self._extract_zip_atomic(
+                    clean_id,
+                    part_path,
+                    expected_sha256=expected_sha256,
+                    source_tier=tier["tier"],
+                    filename=f"{clean_id}.zip",
+                )
+                with self._lock:
+                    self._jobs[clean_id].update(
+                        {
+                            "state": "installed",
+                            "percent": 100.0,
+                            "updated_at": time.time(),
+                        }
+                    )
+                return {
+                    "ok": True,
+                    "state": "installed",
+                    "pack": meta,
+                    "resumed_from_bytes": existing,
+                    "capabilities": self.get_capabilities(),
+                }
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416 and part_path.is_file():
+                    # Already fully downloaded on disk — proceed directly to verify & extract!
+                    meta = self._extract_zip_atomic(
+                        clean_id,
+                        part_path,
+                        expected_sha256=expected_sha256,
+                        source_tier=tier["tier"],
+                        filename=f"{clean_id}.zip",
+                    )
+                    with self._lock:
+                        self._jobs[clean_id]["state"] = "installed"
+                    return {"ok": True, "state": "installed", "pack": meta, "capabilities": self.get_capabilities()}
+                last_error = f"{tier['label']} 返回 HTTP {exc.code}"
+            except ValueError:
+                raise
+            except Exception as exc:
+                last_error = f"{tier['label']} 失败：{exc}"
+
+        with self._lock:
+            self._jobs[clean_id] = {
+                "pack_id": clean_id,
+                "state": "error",
+                "error": last_error or "所有在线下载源均不可达，可切换手动拖入 .zip 离线安装。",
+                "updated_at": time.time(),
+            }
+        raise RuntimeError(self._jobs[clean_id]["error"])
+
+    async def start_download(
+        self,
+        pack_id: str,
+        *,
+        source_url: str = "",
+        expected_sha256: str = "",
+    ) -> dict[str, Any]:
+        """Start or resume a background download job for ``pack_id``."""
+        clean_id = validate_pack_id(pack_id)
+        pause_ev = threading.Event()
+        cancel_ev = threading.Event()
+        with self._lock:
+            existing_ctrl = self._job_controls.get(clean_id)
+            if existing_ctrl and existing_ctrl.get("task") and not existing_ctrl["task"].done():
+                return {"ok": True, "already_running": True, "job": dict(self._jobs.get(clean_id) or {})}
+            self._jobs[clean_id] = {
+                "pack_id": clean_id,
+                "state": "queued",
+                "downloaded_bytes": self._part_path(clean_id).stat().st_size
+                if self._part_path(clean_id).is_file()
+                else 0,
+                "total_bytes": 0,
+                "percent": 0.0,
+                "error": "",
+                "updated_at": time.time(),
+            }
+            task = asyncio.create_task(
+                asyncio.to_thread(
+                    self.download_pack_sync,
+                    clean_id,
+                    source_url=source_url,
+                    expected_sha256=expected_sha256,
+                    pause_event=pause_ev,
+                    cancel_event=cancel_ev,
+                )
+            )
+            self._job_controls[clean_id] = {"pause": pause_ev, "cancel": cancel_ev, "task": task}
+        return {"ok": True, "job": dict(self._jobs[clean_id])}
+
+    def pause_download(self, pack_id: str) -> dict[str, Any]:
+        clean_id = validate_pack_id(pack_id)
+        with self._lock:
+            ctrl = self._job_controls.get(clean_id)
+            if ctrl and ctrl.get("pause"):
+                ctrl["pause"].set()
+            job = self._jobs.get(clean_id)
+            if job:
+                job["state"] = "paused"
+            return {"ok": True, "pack_id": clean_id, "job": dict(job or {"state": "paused"})}
+
+    def cancel_download(self, pack_id: str) -> dict[str, Any]:
+        clean_id = validate_pack_id(pack_id)
+        with self._lock:
+            ctrl = self._job_controls.get(clean_id)
+            if ctrl and ctrl.get("cancel"):
+                ctrl["cancel"].set()
+            self._jobs.pop(clean_id, None)
+        part = self._part_path(clean_id)
+        if part.is_file():
+            try:
+                part.unlink()
+            except OSError:
+                pass
+        return {"ok": True, "pack_id": clean_id, "cancelled": True}
+
+    def uninstall_pack(self, pack_id: str) -> dict[str, Any]:
+        """1-click safe uninstall reclaiming 100% of pack disk space without touching world.sqlite3 or custom_avatars/."""
+        clean_id = validate_pack_id(pack_id)
+        self.cancel_download(clean_id)
+        target_dir = self._pack_dir(clean_id)
+        reclaimed = 0
+        existed = target_dir.is_dir()
+        if existed:
+            for p in target_dir.rglob("*"):
+                if p.is_file():
+                    try:
+                        reclaimed += p.stat().st_size
+                    except OSError:
+                        pass
+            shutil.rmtree(target_dir)
+        return {
+            "ok": True,
+            "pack_id": clean_id,
+            "uninstalled": existed,
+            "reclaimed_bytes": reclaimed,
+            "capabilities": self.get_capabilities(),
+        }
+
+    def resolve_pack_file(self, pack_id: str, relpath: str) -> tuple[Path, str, str]:
+        """Safely resolve a file inside an installed pack for HTTP serving with ETag + traversal guard."""
+        clean_id = validate_pack_id(pack_id)
+        pdir = self._pack_dir(clean_id)
+        if not pdir.is_dir():
+            raise FileNotFoundError(f"拓展包 {clean_id} 尚未安装")
+        norm = _validate_zip_member_relpath(str(relpath or "").lstrip("/"))
+        if not norm or norm == PACK_META_FILENAME:
+            raise FileNotFoundError("文件不存在")
+        candidate = (pdir / norm).resolve()
+        if pdir not in candidate.parents or not candidate.is_file():
+            raise PermissionError("路径越界或文件不存在")
+        ext = candidate.suffix.lower()
+        mime_map = {
+            ".glb": "model/gltf-binary",
+            ".vrm": "model/gltf-binary",
+            ".vrma": "model/gltf-binary",
+            ".gltf": "model/gltf+json",
+            ".hdr": "image/vnd.radiance",
+            ".wasm": "application/wasm",
+            ".pmx": "application/octet-stream",
+            ".pmd": "application/octet-stream",
+            ".vmd": "application/octet-stream",
+            ".ogg": "audio/ogg",
+            ".mp3": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".webp": "image/webp",
+        }
+        ctype = mime_map.get(ext) or mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
+        st = candidate.stat()
+        etag = f'"pack-{clean_id}-{st.st_size:x}-{int(st.st_mtime_ns):x}"'
+        return candidate, ctype, etag

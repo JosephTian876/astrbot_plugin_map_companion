@@ -1,0 +1,1042 @@
+"""Presence sub-helper: sleep lock SSOT, role timezone resolution & zero-token living routine sync.
+
+Mixin of :class:`core.map_service.MapCompanionService` (Strangler-Fig extraction).
+Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+import inspect
+import time
+from collections.abc import Mapping
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from ..living_routine import (
+    classify_routine_intent,
+    extract_structured_life_signals,
+    pick_organic_indoor_room,
+    resolve_routine_target,
+)
+from ..presence_fsm import DEFAULT_CO_PRESENT_TTL_MINUTES, is_co_present_expired
+from ..sleep_sync import (
+    extract_active_episode_lock,
+    extract_sleep_state,
+    has_authoritative_host_living_state,
+    resolve_authoritative_home_bedroom,
+    resolve_authoritative_timezone,
+)
+from ..weather_service import get_local_time_info
+from ..world_models import DEFAULT_ROLE_ID, PlaceNode, PresenceState, World, utc_now_iso
+from .base import MapServiceBase
+from .role_scope import current_scope, role_scoped
+
+logger = logging.getLogger(__name__)
+
+
+class PresenceRoutineMixin(MapServiceBase):
+    """Presence sub-helper: sleep lock SSOT, role timezone resolution & zero-token living routine sync."""
+
+    def _co_present_ttl_minutes(self) -> float:
+        """Configured idle TTL (minutes) before stale ``co_present`` auto-releases (default 90m)."""
+        raw = self.config.get("co_present_ttl_minutes", DEFAULT_CO_PRESENT_TTL_MINUTES)
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            val = DEFAULT_CO_PRESENT_TTL_MINUTES
+        return max(5.0, min(720.0, val))
+
+    def _maybe_expire_stale_co_present(
+        self,
+        presence: PresenceState,
+        *,
+        world: World | None = None,
+        current_place: PlaceNode | None = None,
+        now_utc: datetime | None = None,
+    ) -> tuple[PresenceState, bool]:
+        """Auto-release stale ``co_present`` once its heartbeat/idle TTL has elapsed."""
+        if not presence.co_present:
+            return presence, False
+        eff_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        if not is_co_present_expired(
+            presence,
+            now_utc=eff_now,
+            default_ttl_minutes=self._co_present_ttl_minutes(),
+        ):
+            return presence, False
+
+        place_name = current_place.name if current_place is not None else ""
+        cur_act = str(presence.activity or "")
+        scope_key = current_scope()
+        prev_spatial = self._spatial_activities.get(scope_key)
+        prev_chip = str(prev_spatial.get("chip_label") or "") if isinstance(prev_spatial, Mapping) else ""
+        # Clear stale spatial activity entries bound to this role/scope
+        drop_keys = [
+            k
+            for k in list(self._spatial_activities.keys())
+            if k == scope_key or (isinstance(k, tuple) and len(k) >= 2 and k[1] == self.scope_role_key(presence.role_id))
+        ]
+        for k in drop_keys:
+            self._spatial_activities.pop(k, None)
+
+        if (
+            (prev_chip and cur_act == prev_chip)
+            or cur_act.startswith("正在shared_watch")
+            or cur_act.startswith("正在一起")
+            or cur_act.startswith("对弈中")
+        ):
+            next_activity = f"在{place_name}安静休整"[:80] if place_name else "安静待在原地"
+        else:
+            next_activity = presence.activity
+
+        next_state = "staying" if presence.state == "co_present" else presence.state
+        released = replace(
+            presence,
+            state=next_state,
+            presence_mode="observing",
+            co_present=False,
+            co_present_expires_at="",
+            activity=next_activity,
+            updated_at=eff_now.isoformat(timespec="seconds"),
+        )
+        self.storage.upsert_presence(released)
+        self.publish_sse_event(
+            "presence_updated",
+            {
+                "role_id": released.role_id,
+                "world_id": released.world_id,
+                "co_present": False,
+                "reason": "co_present_ttl_expired",
+                "presence": released.to_dict(),
+            },
+        )
+        return released, True
+
+    def _effective_timezone_mode(self) -> str:
+        profile = self._connected_role_profile()
+        host_mode = str(profile.get("timezone_mode") or "").strip().lower()
+        if host_mode in ("follow_user", "role_city"):
+            return host_mode
+        cfg_mode = str(self.config.get("role_timezone_mode") or "follow_user").strip().lower()
+        return cfg_mode if cfg_mode in ("follow_user", "role_city") else "follow_user"
+
+    def _get_companion_snapshot_safe(self, role_id: str | None = None) -> dict[str, Any]:
+        """Best-effort pull of companion snapshot passing resolved ``role_id`` when accepted."""
+        fn = self._companion_snapshot_fn
+        if not callable(fn):
+            return {}
+        try:
+            rid = str(role_id or "").strip()
+            if rid:
+                try:
+                    sig = inspect.signature(fn)
+                    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                    if accepts_var_kw or "role_id" in sig.parameters:
+                        res = fn(role_id=rid)
+                    else:
+                        res = fn()
+                except (TypeError, ValueError):
+                    res = fn()
+            else:
+                res = fn()
+            return dict(res) if isinstance(res, Mapping) else {}
+        except Exception as exc:
+            logger.debug("Companion snapshot hook skipped: %s", exc)
+            return {}
+
+    def _resolve_sleep_state(
+        self,
+        role_id: str,
+        *,
+        snapshot: Mapping[str, Any] | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Resolve authoritative sleep state combining live snapshot and real-time pushed sleep lock."""
+        rid = str(role_id or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
+        if isinstance(snapshot, Mapping) and snapshot:
+            state = extract_sleep_state(snapshot, now_ts=now_ts)
+            if state["is_sleeping"]:
+                self._active_sleep_by_role[rid] = dict(state)
+                return state
+            pushed_existing = self._active_sleep_by_role.get(rid)
+            is_realtime_push = bool(
+                isinstance(pushed_existing, Mapping)
+                and pushed_existing.get("source") == "push_on_sleep_state_changed"
+            )
+            ase = snapshot.get("active_sleep_execution")
+            explicitly_awake = bool(
+                (isinstance(ase, Mapping) and ase.get("resting") is False)
+                or snapshot.get("is_sleeping") is False
+                or str(snapshot.get("sleep_status") or "").strip().lower() in ("awake", "finished", "ended", "interrupted")
+            )
+            # Clear cached snapshot sleep whenever a newer snapshot is not sleeping;
+            # clear real-time pushed sleep when host explicitly signals awake.
+            if (not is_realtime_push) or explicitly_awake:
+                self._active_sleep_by_role.pop(rid, None)
+                return state
+
+        pushed = self._active_sleep_by_role.get(rid)
+        if isinstance(pushed, Mapping) and pushed.get("is_sleeping"):
+            # Re-verify against now_ts if a planned_wake_at was explicitly recorded and already expired
+            rechecked = extract_sleep_state(
+                {
+                    "active_sleep_execution": {
+                        "resting": True,
+                        "kind": pushed.get("kind") or "sleep",
+                        "started_at": pushed.get("started_at") or "",
+                        "planned_wake_at": pushed.get("planned_wake_at") or "",
+                        "reason": pushed.get("reason") or "pushed_sleep_state",
+                    }
+                },
+                now_ts=now_ts,
+            )
+            if rechecked["is_sleeping"]:
+                return rechecked
+        return {
+            "is_sleeping": False,
+            "source": "",
+            "kind": "",
+            "started_at": "",
+            "planned_wake_at": "",
+            "reason": "",
+        }
+
+    def _resolve_role_display_timezone(
+        self,
+        place: PlaceNode,
+        *,
+        snapshot: Mapping[str, Any] | None = None,
+    ) -> str:
+        comp_snap = snapshot if isinstance(snapshot, Mapping) else self._get_companion_snapshot_safe()
+        profile = self._connected_role_profile()
+        merged_snap: dict[str, Any] = dict(comp_snap) if isinstance(comp_snap, Mapping) else {}
+        if not merged_snap.get("effective_timezone") and profile.get("effective_role_timezone"):
+            merged_snap["effective_timezone"] = profile["effective_role_timezone"]
+        static_user_tz = str(self.config.get("user_home_timezone") or "Asia/Shanghai")
+        live_user_tz = static_user_tz
+        try:
+            live_ctx = self._active_user_live_context()
+            resolver = getattr(self, "_resolve_live_user_timezone", None)
+            if callable(resolver) and isinstance(live_ctx, Mapping):
+                live_user_tz = resolver(live_ctx, static_user_tz)
+        except Exception:
+            live_user_tz = static_user_tz
+        return resolve_authoritative_timezone(
+            merged_snap,
+            fallback_tz=str(live_user_tz or place.timezone or "Asia/Shanghai"),
+            role_timezone_mode=self._effective_timezone_mode(),
+            user_home_timezone=live_user_tz,
+            place_timezone=str(place.timezone or ""),
+        )
+
+    def apply_sleep_state_change(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Real-time push receiver for ``private_companion`` sleep start/finish/interrupt events."""
+        ev = dict(payload or {})
+        rid, world, presence, current_place = self.resolve_active_context(
+            role_id=str(ev.get("role_id") or "") or None
+        )
+        event_name = str(ev.get("event") or ev.get("action") or "").strip().lower()
+        ase = ev.get("active_sleep_execution") if isinstance(ev.get("active_sleep_execution"), Mapping) else None
+        if ase is not None and "resting" in ase:
+            is_sleeping = bool(ase["resting"])
+        elif ase is not None and "asleep" in ase:
+            is_sleeping = bool(ase["asleep"])
+        elif "resting" in ev:
+            is_sleeping = bool(ev["resting"])
+        elif "is_sleeping" in ev:
+            is_sleeping = bool(ev["is_sleeping"])
+        elif "asleep" in ev:
+            is_sleeping = bool(ev["asleep"])
+        else:
+            is_sleeping = event_name in ("started", "start", "sleep_started", "sleeping")
+
+        planned_wake_at = str(
+            (ase.get("planned_wake_at") if ase else "")
+            or (ase.get("wake_at") if ase else "")
+            or ev.get("planned_wake_at")
+            or ev.get("wake_at")
+            or ""
+        ).strip()
+        started_at = str(
+            (ase.get("started_at") if ase else "")
+            or ev.get("started_at")
+            or ""
+        ).strip()
+        kind_str = str((ase.get("kind") if ase else "") or ev.get("kind") or "sleep").strip().lower() or "sleep"
+
+        places = self.storage.list_places(world.world_id)
+        indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
+        if is_sleeping:
+            sleep_info = {
+                "is_sleeping": True,
+                "source": "push_on_sleep_state_changed",
+                "kind": kind_str,
+                "started_at": started_at,
+                "planned_wake_at": planned_wake_at,
+                "reason": str(ev.get("reason") or event_name or "sleep_started"),
+            }
+            self._active_sleep_by_role[rid] = sleep_info
+            home_place, bedroom = resolve_authoritative_home_bedroom(world, indoor_spaces, places)
+            target_place = home_place or current_place
+            target_room_id = bedroom.room_id if bedroom is not None else presence.room_id
+            room_name = bedroom.name if bedroom is not None else ""
+            wake_note = f"（预计 {planned_wake_at[11:16]} 醒来）" if len(planned_wake_at) >= 16 else ""
+            status_line = f"正在{target_place.name}{f' · {room_name}' if room_name else ''}安静睡眠中{wake_note}。"
+            updated = replace(
+                presence,
+                current_place_id=target_place.place_id,
+                room_id=target_room_id,
+                state="staying",
+                transit=None,
+                activity="安静睡眠中",
+                status_line=status_line[:160],
+                current_lat=target_place.lat,
+                current_lng=target_place.lng,
+                updated_at=utc_now_iso(),
+            )
+            self.storage.upsert_presence(updated)
+            snap = self._build_snapshot_sync(
+                world=world,
+                presence=updated,
+                place=target_place,
+                scope_kind="private",
+                companion_snapshot={"active_sleep_execution": {"resting": True, "planned_wake_at": planned_wake_at, "kind": kind_str}},
+            )
+            sse_payload = {
+                "role_id": rid,
+                "world_id": world.world_id,
+                "status": "sleeping",
+                "is_sleeping": True,
+                "planned_wake_at": planned_wake_at,
+                "place_id": target_place.place_id,
+                "place_name": target_place.name,
+                "room_id": target_room_id,
+                "room_name": room_name,
+                "presence": updated.to_dict(),
+                "scene_snapshot": snap.to_dict(),
+            }
+            self._schedule_broadcast("sleep_state_changed", sse_payload)
+            self._schedule_broadcast("scene_update", {"presence": updated.to_dict(), "scene_snapshot": snap.to_dict()})
+            return {"accepted": True, **sse_payload}
+
+        # Sleep finished or interrupted -> release hard sleep lock immediately!
+        self._active_sleep_by_role.pop(rid, None)
+        updated = presence
+        if presence.activity == "安静睡眠中":
+            updated = replace(
+                presence,
+                activity="刚醒来整理精神",
+                status_line=f"刚在{current_place.name}醒来，准备开始新时段。",
+                updated_at=utc_now_iso(),
+            )
+            self.storage.upsert_presence(updated)
+        snap = self._build_snapshot_sync(
+            world=world,
+            presence=updated,
+            place=current_place,
+            scope_kind="private",
+            companion_snapshot={"active_sleep_execution": {"resting": False}, "is_sleeping": False},
+        )
+        sse_payload = {
+            "role_id": rid,
+            "world_id": world.world_id,
+            "status": snap.status,
+            "is_sleeping": False,
+            "planned_wake_at": "",
+            "place_id": current_place.place_id,
+            "place_name": current_place.name,
+            "room_id": updated.room_id,
+            "presence": updated.to_dict(),
+            "scene_snapshot": snap.to_dict(),
+        }
+        self._schedule_broadcast("sleep_state_changed", sse_payload)
+        self._schedule_broadcast("scene_update", {"presence": updated.to_dict(), "scene_snapshot": snap.to_dict()})
+        return {"accepted": True, **sse_payload}
+
+    def reconcile_authoritative_host_presence(
+        self,
+        *,
+        role_id: str | None = None,
+        snapshot: Mapping[str, Any] | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Synchronously align presence place, room, activity & status_line with authoritative CEP v1 host state.
+
+        Used on CEP v1 startup connect, real-time ``role.state_changed`` events, and periodic reconciliation.
+        Respects manual overrides, co-presence, manual user commutes, hard sleep invariant, and episode locks.
+        """
+        eff_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        now_ts = eff_now.timestamp()
+        rid, world, presence, current_place = self.resolve_active_context(role_id=role_id)
+        presence, _ = self._maybe_expire_stale_co_present(
+            presence, world=world, current_place=current_place, now_utc=eff_now
+        )
+        comp_snap = (
+            dict(snapshot)
+            if isinstance(snapshot, Mapping)
+            else self._get_companion_snapshot_safe(role_id=rid)
+        )
+        if not comp_snap:
+            return {"updated": False, "reason": "no_snapshot"}
+
+        if has_authoritative_host_living_state(comp_snap):
+            try:
+                self.storage.cancel_unfinished_autonomous_legs(world.world_id, rid)
+            except Exception:
+                pass
+
+        # Hard sleep invariant first (never overwritten by daytime routine)
+        sleep_info = self._resolve_sleep_state(rid, snapshot=comp_snap, now_ts=now_ts)
+        if sleep_info["is_sleeping"]:
+            places = self.storage.list_places(world.world_id)
+            indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
+            home_place, bedroom = resolve_authoritative_home_bedroom(world, indoor_spaces, places)
+            target_place = home_place or current_place
+            target_room_id = bedroom.room_id if bedroom is not None else presence.room_id
+            if (
+                presence.current_place_id == target_place.place_id
+                and presence.room_id == target_room_id
+                and presence.activity == "安静睡眠中"
+                and presence.state == "staying"
+            ):
+                return {"updated": False, "reason": "already_sleeping", "place_id": target_place.place_id, "room_id": target_room_id or ""}
+            planned_wake_at = str(sleep_info.get("planned_wake_at") or "").strip()
+            wake_note = f"（预计 {planned_wake_at[11:16]} 醒来）" if len(planned_wake_at) >= 16 else ""
+            room_name = bedroom.name if bedroom is not None else ""
+            status_line = f"正在{target_place.name}{f' · {room_name}' if room_name else ''}安静睡眠中{wake_note}。"
+            updated_sleep = replace(
+                presence,
+                current_place_id=target_place.place_id,
+                room_id=target_room_id,
+                state="staying",
+                transit=None,
+                activity="安静睡眠中",
+                status_line=status_line[:160],
+                current_lat=target_place.lat,
+                current_lng=target_place.lng,
+                updated_at=utc_now_iso(),
+            )
+            self.storage.upsert_presence(updated_sleep)
+            snap = self._build_snapshot_sync(
+                world=world, presence=updated_sleep, place=target_place, scope_kind="private", companion_snapshot=comp_snap, now_utc=eff_now
+            )
+            self._schedule_broadcast("scene_update", {"presence": updated_sleep.to_dict(), "scene_snapshot": snap.to_dict()})
+            return {"updated": True, "reason": "sleep_lock", "place_id": target_place.place_id, "room_id": target_room_id or ""}
+
+        if presence.co_present or self.living_routine.is_manual_override_active(rid):
+            return {"updated": False, "reason": "guarded"}
+
+        # Never interrupt a manual user-requested commute; only cancel bogus autonomous commutes
+        if presence.state == "commuting":
+            transit_doc = presence.transit if isinstance(presence.transit, Mapping) else {}
+            if not bool(transit_doc.get("is_autonomous")):
+                return {"updated": False, "reason": "manual_commute_active"}
+
+        episode_lock = extract_active_episode_lock(comp_snap, now_ts=now_ts)
+        if episode_lock["locked"]:
+            return {"updated": False, "reason": "active_episode_guard"}
+
+        if not has_authoritative_host_living_state(comp_snap):
+            return {"updated": False, "reason": "no_authoritative_host_state"}
+
+        places = self.storage.list_places(world.world_id)
+        indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
+        structured_signals = extract_structured_life_signals(comp_snap)
+        intent = classify_routine_intent(comp_snap, structured=structured_signals)
+        if intent is None or not intent.from_host_live:
+            return {"updated": False, "reason": "no_host_live_intent"}
+
+        target = resolve_routine_target(
+            intent,
+            places=places,
+            indoor_spaces=indoor_spaces,
+            current_place=current_place,
+            current_room_id=presence.room_id,
+            structured=structured_signals,
+        )
+        if target is None:
+            return {"updated": False, "reason": "no_target"}
+
+        target_place = target.place
+        target_room = target.room
+        target_room_id = target_room.room_id if target_room is not None else None
+        room_name = target_room.name if target_room is not None else ""
+
+        activity_label = (
+            intent.label
+            or (f"在{room_name}安静活动" if room_name else f"在{target_place.name}漫步")
+        )[:80]
+        status_line = (
+            intent.status_line
+            or (f"正在{target_place.name} · {room_name} · {activity_label}" if room_name else f"正在{target_place.name} · {activity_label}")
+        )[:160]
+
+        changed = (
+            presence.current_place_id != target_place.place_id
+            or (presence.room_id or "") != (target_room_id or "")
+            or presence.state == "commuting"
+            or (presence.activity or "") != activity_label
+            or (presence.status_line or "") != status_line
+        )
+        if not changed:
+            return {
+                "updated": False,
+                "reason": "already_synced",
+                "place_id": target_place.place_id,
+                "room_id": target_room_id or "",
+            }
+
+        updated = replace(
+            presence,
+            current_place_id=target_place.place_id,
+            room_id=target_room_id,
+            state="staying",
+            transit=None,
+            activity=activity_label,
+            status_line=status_line,
+            current_lat=target_place.lat,
+            current_lng=target_place.lng,
+            updated_at=utc_now_iso(),
+        )
+        self.storage.upsert_presence(updated)
+        self.living_routine._last_applied_fingerprint[rid] = intent.fingerprint
+
+        # Keep matching active companion_schedule leg marked arrived at this place/room
+        try:
+            act_cal = comp_snap.get("active_calendar_item")
+            act_cal_id = str(act_cal.get("id") or "").strip() if isinstance(act_cal, Mapping) else ""
+            if act_cal_id:
+                existing_leg = self.storage.get_itinerary_leg(act_cal_id)
+                if existing_leg is not None and existing_leg.get("status") in ("planned", "departed", "arrived"):
+                    self.storage.update_itinerary_leg_status(
+                        act_cal_id,
+                        "arrived",
+                        extra_fields={"room_id": target_room_id or ""},
+                    )
+        except Exception:
+            pass
+
+        snap = self._build_snapshot_sync(
+            world=world,
+            presence=updated,
+            place=target_place,
+            scope_kind="private",
+            companion_snapshot=comp_snap,
+            now_utc=eff_now,
+        )
+        ev_payload = {
+            "role_id": rid,
+            "world_id": world.world_id,
+            "from_place_id": presence.current_place_id,
+            "to_place_id": target_place.place_id,
+            "from_room_id": presence.room_id,
+            "to_room_id": target_room_id,
+            "place_name": target_place.name,
+            "room_name": room_name,
+            "schedule_label": intent.schedule_text,
+            "activity": updated.activity,
+            "reason": target.reason,
+            "presence": updated.to_dict(),
+            "scene_snapshot": snap.to_dict(),
+        }
+        self.publish_sse_event("routine_moved", ev_payload)
+        self._schedule_broadcast(
+            "scene_update",
+            {"presence": updated.to_dict(), "scene_snapshot": snap.to_dict()},
+        )
+        return {
+            "updated": True,
+            "reason": target.reason,
+            "place_id": target_place.place_id,
+            "room_id": target_room_id or "",
+            "activity": updated.activity,
+        }
+
+    # --------------------------------------- Zero-Token Living Routine Engine
+    @role_scoped
+    async def sync_living_routine(
+        self,
+        *,
+        role_id: str | None = None,
+        force: bool = False,
+        snapshot_override: Mapping[str, Any] | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Inspect companion schedule/sleep/mood snapshot and smoothly move rooms/landmarks (0 LLM calls).
+
+        Enforces the Hard Sleep Invariant FIRST, and respects manual overrides, active commutes,
+        and co-presence cooldowns while awake.
+        """
+        rid, world, presence, current_place = await asyncio.to_thread(
+            self.resolve_active_context, role_id=role_id
+        )
+        if not self.living_routine.should_check(rid, force=force):
+            return {"checked": False, "moved": False, "reason": "throttled"}
+
+        eff_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        now_ts = eff_now.timestamp()
+
+        # 0. Auto-release stale co_present locks once heartbeat TTL has elapsed
+        presence, _co_released = await asyncio.to_thread(
+            self._maybe_expire_stale_co_present,
+            presence,
+            world=world,
+            current_place=current_place,
+            now_utc=eff_now,
+        )
+
+        # 1. Fetch schedule/activity/sleep snapshot FIRST so Hard Sleep Invariant supersedes everything!
+        comp_snap: Mapping[str, Any] | None = snapshot_override
+        if comp_snap is None:
+            comp_snap = await asyncio.to_thread(self._get_companion_snapshot_safe, role_id=rid)
+        if not isinstance(comp_snap, Mapping):
+            comp_snap = {}
+        else:
+            comp_snap = dict(comp_snap)
+
+        # 2. HARD SLEEP INVARIANT: while sleeping, ALWAYS settle cleanly at home_place + bedroom
+        # (matching push apply_sleep_state_change — supersedes co_present/manual_override!)
+        # with status="sleeping" + planned_wake_at, and disable organic_indoor_stroll!
+        sleep_info = self._resolve_sleep_state(rid, snapshot=comp_snap, now_ts=now_ts)
+        if sleep_info["is_sleeping"]:
+            places, indoor_spaces = await asyncio.to_thread(
+                lambda: (
+                    self.storage.list_places(world.world_id),
+                    self.storage.list_indoor_spaces(world.world_id),
+                )
+            )
+            home_place, bedroom = resolve_authoritative_home_bedroom(world, indoor_spaces, places)
+            target_place = home_place or current_place
+            target_room_id = bedroom.room_id if bedroom is not None else presence.room_id
+            room_name = bedroom.name if bedroom is not None else ""
+            planned_wake_at = str(sleep_info.get("planned_wake_at") or "").strip()
+
+            already_settled = (
+                presence.current_place_id == target_place.place_id
+                and presence.room_id == target_room_id
+                and presence.state == "staying"
+                and presence.transit is None
+                and presence.activity == "安静睡眠中"
+            )
+            if already_settled:
+                return {
+                    "checked": True,
+                    "moved": False,
+                    "reason": "already_sleeping_at_home_bedroom",
+                    "status": "sleeping",
+                    "planned_wake_at": planned_wake_at,
+                    "place_id": target_place.place_id,
+                    "place_name": target_place.name,
+                    "room_id": target_room_id,
+                    "room_name": room_name,
+                }
+
+            wake_note = f"（预计 {planned_wake_at[11:16]} 醒来）" if len(planned_wake_at) >= 16 else ""
+            status_line = f"正在{target_place.name}{f' · {room_name}' if room_name else ''}安静睡眠中{wake_note}。"
+            updated_sleep = replace(
+                presence,
+                current_place_id=target_place.place_id,
+                room_id=target_room_id,
+                state="staying",
+                transit=None,
+                activity="安静睡眠中",
+                status_line=status_line[:160],
+                current_lat=target_place.lat,
+                current_lng=target_place.lng,
+                updated_at=utc_now_iso(),
+            )
+            await asyncio.to_thread(self.storage.upsert_presence, updated_sleep)
+            sleep_snap = await self._build_snapshot_async(
+                world=world,
+                presence=updated_sleep,
+                place=target_place,
+                scope_kind="private",
+                companion_snapshot=comp_snap,
+                now_utc=eff_now,
+            )
+            sleep_payload = {
+                "role_id": rid,
+                "world_id": world.world_id,
+                "from_place_id": presence.current_place_id,
+                "to_place_id": target_place.place_id,
+                "from_room_id": presence.room_id,
+                "to_room_id": target_room_id,
+                "place_id": target_place.place_id,
+                "place_name": target_place.name,
+                "room_id": target_room_id,
+                "room_name": room_name,
+                "status": "sleeping",
+                "is_sleeping": True,
+                "planned_wake_at": planned_wake_at,
+                "activity": updated_sleep.activity,
+                "reason": sleep_info.get("reason") or "hard_sleep_lock",
+                "presence": updated_sleep.to_dict(),
+                "scene_snapshot": sleep_snap.to_dict(),
+            }
+            self.publish_sse_event("routine_moved", sleep_payload)
+            self._schedule_broadcast(
+                "scene_update",
+                {"presence": updated_sleep.to_dict(), "scene_snapshot": sleep_snap.to_dict()},
+            )
+            return {"checked": True, "moved": True, **sleep_payload}
+
+        # 3. Detect live mood shifts (0 LLM calls) and emit mood_updated SSE
+        live_mood = await asyncio.to_thread(self._resolve_live_mood, rid)
+        if live_mood and not self._manual_mood_override:
+            sig = (str(live_mood.get("mood") or ""), str(live_mood.get("mood_label") or ""))
+            prev_sig = self._last_mood_signature.get(rid)
+            self._last_mood_signature[rid] = sig
+            if prev_sig is not None and prev_sig != sig:
+                self.publish_sse_event(
+                    "mood_updated",
+                    {
+                        "role_id": rid,
+                        "mood": live_mood.get("mood") or "calm",
+                        "mood_label": live_mood.get("mood_label") or "平静",
+                        "mood_summary": live_mood.get("mood_summary") or "",
+                        "mood_axes": live_mood.get("mood_axes") or {},
+                        "source": live_mood.get("source") or "companion_live",
+                        "synced": True,
+                        "manual_override": False,
+                    },
+                )
+                mood_snap = await self._build_snapshot_async(
+                    world=world, presence=presence, place=current_place, scope_kind="private"
+                )
+                await self._maybe_trigger_auto_scene_art(
+                    role_id=rid,
+                    place_id=current_place.place_id,
+                    snapshot=mood_snap,
+                    reason="mood_transition",
+                    scope="private",
+                )
+
+        # 3b. ACTIVE EPISODE GUARD (mirrors Hard Sleep Invariant):
+        # When an active locked dialogue/life episode (e.g. meal:anticipating / meal:active with
+        # soft_lock_until > now) is present, NEVER stroll to another room or push a conflicting
+        # mode="override" busy update to private_companion!
+        episode_lock = extract_active_episode_lock(comp_snap, now_ts=now_ts)
+        if episode_lock["locked"]:
+            return {
+                "checked": True,
+                "moved": False,
+                "reason": "active_episode_guard",
+                "episode_domain": episode_lock["domain"],
+                "episode_phase": episode_lock["phase"],
+                "episode_label": episode_lock["label"],
+                "soft_lock_until": episode_lock["soft_lock_until"],
+            }
+
+        # 4. Gate living routine when an active arrived companion_schedule leg already owns this time slot
+        #    (unless host role_state explicitly places the character in a different room/activity!)
+        host_owns_live = has_authoritative_host_living_state(comp_snap)
+        try:
+            arrived_legs = await asyncio.to_thread(
+                self.storage.list_itinerary_legs, world.world_id, rid, statuses=("arrived",)
+            )
+            for aleg in arrived_legs:
+                if str(aleg.get("source") or "").strip().lower() != "companion_schedule":
+                    continue
+                if str(aleg.get("place_id") or "").strip() != current_place.place_id:
+                    continue
+                aleg_room = str(aleg.get("room_id") or "").strip()
+                if aleg_room and aleg_room != (presence.room_id or ""):
+                    continue
+                if host_owns_live:
+                    # Allow host live role_state.location / active_calendar_item room resolution to run!
+                    continue
+                ref_dt = self._parse_iso_utc(aleg.get("updated_at") or aleg.get("planned_arrive_at"))
+                dwell_min = max(5, int(aleg.get("dwell_minutes") or 45))
+                if ref_dt is None or eff_now < ref_dt + timedelta(minutes=dwell_min):
+                    return {
+                        "checked": True,
+                        "moved": False,
+                        "reason": "active_schedule_leg_owns_slot",
+                        "leg_id": aleg.get("id"),
+                        "place_id": current_place.place_id,
+                    }
+        except Exception as exc:
+            logger.debug("Active schedule leg ownership check skipped: %s", exc)
+
+        # Merge fresh <pc_meta> room_hint pushed from private_companion if snapshot lacks one
+        pushed_entry = self._pushed_room_hints.get(rid)
+        if pushed_entry is not None:
+            p_hint, p_ts = pushed_entry
+            if (time.monotonic() - p_ts) <= 1800.0:
+                if not comp_snap.get("room_hint") and p_hint.get("room"):
+                    comp_snap["room_hint"] = dict(p_hint)
+            else:
+                self._pushed_room_hints.pop(rid, None)
+        if not comp_snap:
+            return {"checked": True, "moved": False, "reason": "no_snapshot"}
+
+        places, indoor_spaces = await asyncio.to_thread(
+            lambda: (
+                self.storage.list_places(world.world_id),
+                self.storage.list_indoor_spaces(world.world_id),
+            )
+        )
+        structured_signals = extract_structured_life_signals(comp_snap)
+        decision = self.living_routine.evaluate(
+            role_id=rid,
+            snapshot=comp_snap,
+            presence_state=presence.state,
+            co_present=bool(presence.co_present),
+            places=places,
+            indoor_spaces=indoor_spaces,
+            current_place=current_place,
+            current_room_id=presence.room_id,
+            structured=structured_signals,
+        )
+        if decision is None:
+            # If already in the exact target place & room, still refresh stale generic activity/status_line
+            # from authoritative host active_calendar_item / role_state.busy!
+            if (
+                host_owns_live
+                and presence.state != "commuting"
+                and not presence.co_present
+                and not self.living_routine.is_manual_override_active(rid)
+            ):
+                live_intent = classify_routine_intent(comp_snap, structured=structured_signals)
+                if live_intent is not None and live_intent.from_host_live:
+                    next_act = (live_intent.label or presence.activity)[:80]
+                    next_line = (live_intent.status_line or presence.status_line)[:160]
+                    if (next_act and next_act != presence.activity) or (next_line and next_line != presence.status_line):
+                        updated_copy = replace(
+                            presence,
+                            activity=next_act,
+                            status_line=next_line,
+                            updated_at=utc_now_iso(),
+                        )
+                        await asyncio.to_thread(self.storage.upsert_presence, updated_copy)
+                        copy_snap = await self._build_snapshot_async(
+                            world=world,
+                            presence=updated_copy,
+                            place=current_place,
+                            scope_kind="private",
+                            companion_snapshot=comp_snap,
+                            now_utc=eff_now,
+                        )
+                        self._schedule_broadcast(
+                            "scene_update",
+                            {"presence": updated_copy.to_dict(), "scene_snapshot": copy_snap.to_dict()},
+                        )
+                        return {
+                            "checked": True,
+                            "moved": False,
+                            "reason": "host_activity_refreshed",
+                            "activity": updated_copy.activity,
+                            "presence": updated_copy.to_dict(),
+                        }
+                # NEVER randomly stroll rooms while host authoritatively owns location/calendar/busy!
+                return {"checked": True, "moved": False, "reason": "host_authoritative_settled"}
+
+            # Between agenda items at a multi-room indoor space, allow gentle organic room-to-room strolling
+            # (STRICTLY disabled whenever sleeping, under active_episode_guard, or host-authoritative!)
+            if (
+                not force
+                and not host_owns_live
+                and not sleep_info["is_sleeping"]
+                and not episode_lock["locked"]
+                and bool(self.config.get("autonomous_itinerary_enabled", True))
+                and presence.state != "commuting"
+                and not presence.co_present
+                and not self.living_routine.is_manual_override_active(rid)
+                and self.living_routine.should_stroll_indoor(rid)
+            ):
+                indoor = await asyncio.to_thread(self._resolve_indoor_for_place, world.world_id, current_place)
+                tz_info = get_local_time_info(self._resolve_role_display_timezone(current_place, snapshot=comp_snap), eff_now)
+                next_rm = pick_organic_indoor_room(
+                    space=indoor,
+                    current_room_id=presence.room_id,
+                    local_hour=int(tz_info["local_dt"].hour),
+                    mood=live_mood,
+                    is_sleeping=False,
+                    structured=structured_signals,
+                )
+                if next_rm is not None:
+                    updated_stroll = replace(
+                        presence,
+                        room_id=next_rm.room_id,
+                        activity=f"在{next_rm.name}小憩"[:80],
+                        status_line=f"顺手踱步来到{next_rm.name}，换个角落放松一下。"[:160],
+                        updated_at=utc_now_iso(),
+                    )
+                    await asyncio.to_thread(self.storage.upsert_presence, updated_stroll)
+                    stroll_snap = await self._build_snapshot_async(
+                        world=world, presence=updated_stroll, place=current_place, scope_kind="private"
+                    )
+                    stroll_payload = {
+                        "role_id": rid,
+                        "world_id": world.world_id,
+                        "from_place_id": current_place.place_id,
+                        "to_place_id": current_place.place_id,
+                        "from_room_id": presence.room_id,
+                        "to_room_id": next_rm.room_id,
+                        "place_name": current_place.name,
+                        "room_name": next_rm.name,
+                        "activity": updated_stroll.activity,
+                        "reason": "organic_indoor_stroll",
+                        "presence": updated_stroll.to_dict(),
+                        "scene_snapshot": stroll_snap.to_dict(),
+                    }
+                    self.publish_sse_event("routine_moved", stroll_payload)
+                    self._schedule_broadcast(
+                        "scene_update",
+                        {"presence": updated_stroll.to_dict(), "scene_snapshot": stroll_snap.to_dict()},
+                    )
+                    self._schedule_host_presence_notify(
+                        action="indoor_stroll",
+                        role_id=rid,
+                        world_id=world.world_id,
+                        place_id=current_place.place_id,
+                        place_name=current_place.name,
+                        room_id=next_rm.room_id,
+                        room_name=next_rm.name,
+                        activity=updated_stroll.activity,
+                        co_present=False,
+                    )
+                    return {"checked": True, "moved": True, **stroll_payload}
+            return {"checked": True, "moved": False, "reason": "no_change_or_guarded"}
+
+        from_place_id = presence.current_place_id
+        from_room_id = presence.room_id
+        target_place = decision.place
+        target_room = decision.room
+        target_room_id = target_room.room_id if target_room is not None else None
+        room_name = target_room.name if target_room is not None else ""
+
+        activity_label = decision.intent.label or (
+            f"在{room_name}安静活动" if room_name else f"在{target_place.name}漫步"
+        )
+
+        # Cross-place routine move -> initiate REAL commute via start_travel(is_autonomous=True), NEVER teleport!
+        if target_place.place_id != current_place.place_id:
+            travel_res = await self.start_travel(
+                {
+                    "role_id": rid,
+                    "world_id": world.world_id,
+                    "to_place_id": target_place.place_id,
+                    "activity": f"按作息前往{target_place.name} · {activity_label}"[:80],
+                    "is_autonomous": True,
+                    "target_room_id": target_room_id or "",
+                }
+            )
+            commute_payload = {
+                "role_id": rid,
+                "world_id": world.world_id,
+                "from_place_id": from_place_id,
+                "to_place_id": target_place.place_id,
+                "from_room_id": from_room_id,
+                "to_room_id": target_room_id,
+                "place_name": target_place.name,
+                "room_name": room_name,
+                "schedule_label": decision.intent.schedule_text,
+                "activity": activity_label[:80],
+                "reason": decision.reason,
+                "commuting": True,
+                "presence": travel_res.get("presence"),
+                "scene_snapshot": travel_res.get("scene_snapshot"),
+            }
+            self.publish_sse_event("routine_moved", commute_payload)
+            tr_info = ((travel_res.get("presence") or {}).get("transit") or {}) if isinstance(travel_res, Mapping) else {}
+            self._schedule_host_presence_notify(
+                action="routine_departed",
+                role_id=rid,
+                world_id=world.world_id,
+                place_id=target_place.place_id,
+                place_name=target_place.name,
+                to_place_id=target_place.place_id,
+                to_place_name=target_place.name,
+                transit_mode=str(tr_info.get("mode") or ""),
+                transit_mode_label=str(tr_info.get("mode_label") or ""),
+                eta_minutes=tr_info.get("eta_minutes"),
+                room_id=target_room_id or "",
+                room_name=room_name,
+                activity=activity_label[:80],
+                co_present=False,
+            )
+            return {
+                "checked": True,
+                "moved": True,
+                **commute_payload,
+            }
+
+        # Same-place indoor room transition -> smooth room stroll
+        status_line = (
+            decision.intent.status_line
+            or (
+                f"正在{room_name} · {activity_label}"
+                if room_name
+                else f"正在{target_place.name} · {activity_label}"
+            )
+        )
+        updated = replace(
+            presence,
+            current_place_id=target_place.place_id,
+            room_id=target_room_id,
+            state="staying",
+            activity=activity_label[:80],
+            status_line=status_line[:160],
+            current_lat=target_place.lat,
+            current_lng=target_place.lng,
+            transit=None,
+            updated_at=utc_now_iso(),
+        )
+        await asyncio.to_thread(self.storage.upsert_presence, updated)
+        snapshot = await self._build_snapshot_async(
+            world=world,
+            presence=updated,
+            place=target_place,
+            scope_kind="private",
+            companion_snapshot=comp_snap,
+            now_utc=eff_now,
+        )
+        event_payload = {
+            "role_id": rid,
+            "world_id": world.world_id,
+            "from_place_id": from_place_id,
+            "to_place_id": target_place.place_id,
+            "from_room_id": from_room_id,
+            "to_room_id": target_room_id,
+            "place_name": target_place.name,
+            "room_name": room_name,
+            "schedule_label": decision.intent.schedule_text,
+            "activity": updated.activity,
+            "reason": decision.reason,
+            "presence": updated.to_dict(),
+            "scene_snapshot": snapshot.to_dict(),
+        }
+        self.publish_sse_event("routine_moved", event_payload)
+        self._schedule_broadcast(
+            "scene_update",
+            {"presence": updated.to_dict(), "scene_snapshot": snapshot.to_dict()},
+        )
+        self._schedule_host_presence_notify(
+            action="routine_room_moved",
+            role_id=rid,
+            world_id=world.world_id,
+            place_id=target_place.place_id,
+            place_name=target_place.name,
+            room_id=target_room_id or "",
+            room_name=room_name,
+            activity=updated.activity,
+            co_present=False,
+        )
+        auto_scene_art = await self._maybe_trigger_auto_scene_art(
+            role_id=rid,
+            place_id=target_place.place_id,
+            snapshot=snapshot,
+            reason="routine_transition",
+            scope="private",
+        )
+        return {
+            "checked": True,
+            "moved": True,
+            **event_payload,
+            **({"auto_scene_art": auto_scene_art} if auto_scene_art is not None else {}),
+        }

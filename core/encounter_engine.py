@@ -1,0 +1,388 @@
+"""4-gate ambient spatial slice generator and high-resonance proactive candidate builder.
+
+4 Gates:
+  1. ``place_kind`` + ``indoor_or_outdoor`` alignment
+  2. ``weather.code`` + ``solar_phase`` alignment
+  3. ``personality_tags`` affinity
+  4. ``cooldown_hours >= 4.0`` anti-spam gate
+
+STRICT INVARIANT:
+  Never emits outdoor sunshine / street-sunlight slices indoors or at night/dusk/blue_hour,
+  and never emits outdoor rain/snow-on-coat immersion slices contradicting indoor clear weather.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Iterable
+
+from .world_models import (
+    PlaceNode,
+    ProactiveCandidate,
+    WeatherInfo,
+    new_id,
+)
+
+DEFAULT_COOLDOWN_HOURS = 4.0
+
+SUNSHINE_SOLAR_PHASES = frozenset({"dawn", "morning", "afternoon"})
+SUNSHINE_WEATHER_CODES = frozenset({"clear", "mostly_clear", "partly_cloudy"})
+PRECIP_SNOW_CODES = frozenset({"snow_light", "snow", "snow_heavy", "blizzard"})
+PRECIP_RAIN_CODES = frozenset({"rain_light", "rain", "rain_heavy", "sleet", "thunderstorm", "storm"})
+NIGHT_PHASES = frozenset({"dusk", "blue_hour", "night"})
+
+
+@dataclass(frozen=True)
+class SliceTemplate:
+    template_id: str
+    text: str
+    place_kinds: frozenset[str]
+    allowed_io: frozenset[str]  # {"indoor"}, {"outdoor"}, or both
+    allowed_solar: frozenset[str]
+    allowed_weather: frozenset[str]  # empty => any weather compatible with tags
+    personality_tags: frozenset[str]
+    is_outdoor_sunshine: bool = False
+
+
+_ALL_SOLAR = frozenset({"dawn", "morning", "afternoon", "dusk", "blue_hour", "night"})
+_DAY_SOLAR = frozenset({"dawn", "morning", "afternoon"})
+_EVENING_SOLAR = frozenset({"dusk", "blue_hour", "night"})
+
+SLICE_CATALOG: tuple[SliceTemplate, ...] = (
+    # --- Indoor + snow ---
+    SliceTemplate(
+        template_id="indoor_studio_snow",
+        text="室内暖意融融，落地窗外正飘着细雪，远处街角的路灯在雪雾里泛起淡淡光晕。",
+        place_kinds=frozenset({"concert_hall", "studio", "landmark", "atelier", "tower"}),
+        allowed_io=frozenset({"indoor"}),
+        allowed_solar=_ALL_SOLAR,
+        allowed_weather=PRECIP_SNOW_CODES,
+        personality_tags=frozenset({"music", "art", "creative", "atelier", "cozy", "urban"}),
+    ),
+    SliceTemplate(
+        template_id="indoor_home_snow",
+        text="窗玻璃上凝了一层薄薄的冬雾，屋里暖灯安静亮着，手边的热茶正冒着轻烟。",
+        place_kinds=frozenset({"home", "hotel", "cottage", "dorm"}),
+        allowed_io=frozenset({"indoor"}),
+        allowed_solar=_ALL_SOLAR,
+        allowed_weather=PRECIP_SNOW_CODES,
+        personality_tags=frozenset({"cozy", "quiet", "modern", "coastal", "courtyard"}),
+    ),
+    SliceTemplate(
+        template_id="indoor_cafe_snow",
+        text="热茶与手冲咖啡的白气在玻璃窗上晕出一小片雾，窗外街巷安静落着细雪。",
+        place_kinds=frozenset({"cafe", "bookstore", "teahouse", "library"}),
+        allowed_io=frozenset({"indoor"}),
+        allowed_solar=_ALL_SOLAR,
+        allowed_weather=PRECIP_SNOW_CODES,
+        personality_tags=frozenset({"quiet", "cozy", "reading", "campus", "urban"}),
+    ),
+    # --- Indoor + rain ---
+    SliceTemplate(
+        template_id="indoor_rain_cozy",
+        text="细雨轻轻敲在窗棂上，室内的木香和茶香显得比平时更安静。",
+        place_kinds=frozenset({"home", "cafe", "bookstore", "hotel", "studio", "library", "teahouse", "concert_hall"}),
+        allowed_io=frozenset({"indoor"}),
+        allowed_solar=_ALL_SOLAR,
+        allowed_weather=PRECIP_RAIN_CODES,
+        personality_tags=frozenset({"quiet", "cozy", "courtyard", "reading", "coastal"}),
+    ),
+    # --- Indoor + night / dusk / blue_hour ---
+    SliceTemplate(
+        template_id="indoor_night_lamp",
+        text="夜色已经完全落下来了，落地暖灯把桌面照得柔和，屋里只剩翻页的轻响。",
+        place_kinds=frozenset({"home", "studio", "hotel", "library", "dorm", "tower", "concert_hall"}),
+        allowed_io=frozenset({"indoor"}),
+        allowed_solar=_EVENING_SOLAR,
+        allowed_weather=frozenset(),
+        personality_tags=frozenset({"quiet", "cozy", "study", "fantasy", "modern"}),
+    ),
+    SliceTemplate(
+        template_id="indoor_night_cafe",
+        text="窗外街灯一盏盏亮起来，琥珀色吊灯下杯壁还留着温热。",
+        place_kinds=frozenset({"cafe", "bookstore", "airport", "hotel", "teahouse"}),
+        allowed_io=frozenset({"indoor"}),
+        allowed_solar=_EVENING_SOLAR,
+        allowed_weather=frozenset(),
+        personality_tags=frozenset({"quiet", "cozy", "urban", "campus"}),
+    ),
+    # --- Indoor + daytime (non-outdoor-sunshine wording!) ---
+    SliceTemplate(
+        template_id="indoor_day_quiet",
+        text="透过高窗落进屋里的天光很淡，桌上的书页与茶杯安静摆在顺手的位置。",
+        place_kinds=frozenset({"home", "studio", "cafe", "bookstore", "hotel", "airport", "library", "teahouse", "concert_hall"}),
+        allowed_io=frozenset({"indoor"}),
+        allowed_solar=_DAY_SOLAR,
+        allowed_weather=frozenset(),
+        personality_tags=frozenset({"quiet", "cozy", "modern", "courtyard", "campus"}),
+    ),
+    # --- Outdoor + daytime sunshine ONLY (strictly gated!) ---
+    SliceTemplate(
+        template_id="outdoor_day_sunshine_park",
+        text="清朗阳光斜穿过林荫枝叶，在石板步道上晃出细碎的亮斑，风里带着草木气息。",
+        place_kinds=frozenset({"park", "landmark", "station", "coastal", "campus", "courtyard"}),
+        allowed_io=frozenset({"outdoor"}),
+        allowed_solar=_DAY_SOLAR,
+        allowed_weather=SUNSHINE_WEATHER_CODES,
+        personality_tags=frozenset({"quiet", "cozy", "forest", "lakeside", "coastal", "campus", "courtyard"}),
+        is_outdoor_sunshine=True,
+    ),
+    # --- Outdoor + snow ---
+    SliceTemplate(
+        template_id="outdoor_snow_walk",
+        text="微风卷起几片细雪，大衣领子沾了一点雪沫，远处街车的铃声轻轻掠过。",
+        place_kinds=frozenset({"park", "landmark", "station", "coastal", "campus"}),
+        allowed_io=frozenset({"outdoor"}),
+        allowed_solar=_ALL_SOLAR,
+        allowed_weather=PRECIP_SNOW_CODES,
+        personality_tags=frozenset({"winter", "quiet", "urban", "cozy"}),
+    ),
+    # --- Outdoor + rain ---
+    SliceTemplate(
+        template_id="outdoor_rain_walk",
+        text="透明伞面上敲出细密雨点，湿润石板路映着街角暖灯的倒影。",
+        place_kinds=frozenset({"park", "landmark", "station", "courtyard", "campus"}),
+        allowed_io=frozenset({"outdoor"}),
+        allowed_solar=_ALL_SOLAR,
+        allowed_weather=PRECIP_RAIN_CODES,
+        personality_tags=frozenset({"quiet", "cozy", "forest", "lakeside", "courtyard"}),
+    ),
+    # --- Outdoor + dusk / blue_hour / night ---
+    SliceTemplate(
+        template_id="outdoor_evening_glow",
+        text="暮色与街灯刚交接在一起，晚风清冽，顺着长街走过时脚步声格外清晰。",
+        place_kinds=frozenset({"park", "landmark", "station", "coastal", "campus", "courtyard"}),
+        allowed_io=frozenset({"outdoor"}),
+        allowed_solar=_EVENING_SOLAR,
+        allowed_weather=frozenset(),
+        personality_tags=frozenset({"quiet", "urban", "coastal", "lakeside", "fantasy"}),
+    ),
+    # --- Airport specific ---
+    SliceTemplate(
+        template_id="airport_glass_lounge",
+        text="大片玻璃幕墙外能看见停机坪上的翼尖灯闪烁，广播声远远飘过候机廊桥。",
+        place_kinds=frozenset({"airport"}),
+        allowed_io=frozenset({"indoor", "outdoor"}),
+        allowed_solar=_ALL_SOLAR,
+        allowed_weather=frozenset(),
+        personality_tags=frozenset({"travel", "urban", "coastal", "modern"}),
+    ),
+)
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _is_template_valid(
+    tpl: SliceTemplate,
+    *,
+    place_kind: str,
+    indoor_or_outdoor: str,
+    weather_code: str,
+    solar_phase: str,
+) -> bool:
+    """Enforce hard physical consistency invariants for a candidate slice."""
+    # HARD INVARIANT: never emit outdoor sunshine indoors or at night/dusk/blue_hour.
+    if tpl.is_outdoor_sunshine:
+        if indoor_or_outdoor != "outdoor":
+            return False
+        if solar_phase not in SUNSHINE_SOLAR_PHASES:
+            return False
+        if weather_code not in SUNSHINE_WEATHER_CODES:
+            return False
+
+    if indoor_or_outdoor not in tpl.allowed_io:
+        return False
+    if solar_phase not in tpl.allowed_solar:
+        return False
+    if tpl.allowed_weather and weather_code not in tpl.allowed_weather:
+        return False
+    if tpl.place_kinds and place_kind not in tpl.place_kinds:
+        return False
+    return True
+
+
+class EncounterEngine:
+    """4-gate ambient spatial slice selector & proactive journey event generator."""
+
+    def __init__(self, cooldown_hours: float = DEFAULT_COOLDOWN_HOURS) -> None:
+        self.cooldown_hours = max(4.0, float(cooldown_hours))
+
+    def generate_slice(
+        self,
+        *,
+        place: PlaceNode,
+        weather: WeatherInfo,
+        personality_tags: Iterable[str] = (),
+        last_slice_at: str | None = None,
+        now_utc: datetime | None = None,
+        force: bool = False,
+    ) -> str | None:
+        """Evaluate all 4 gates and return a spatially consistent slice or None."""
+        now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+
+        # Gate 4: Cooldown >= 4 hours unless explicitly forced (e.g., on arrival)
+        if not force and last_slice_at:
+            prev_dt = _parse_iso(last_slice_at)
+            if prev_dt is not None:
+                elapsed_hours = (now - prev_dt).total_seconds() / 3600.0
+                if elapsed_hours < self.cooldown_hours:
+                    return None
+
+        io = (place.indoor_or_outdoor or "outdoor").lower()
+        solar = (weather.solar_phase or "afternoon").lower()
+        w_code = (weather.code or "clear").lower()
+        kind = (place.kind or "landmark").lower()
+        p_tags = {str(t).strip().lower() for t in personality_tags if str(t).strip()}
+
+        # Gates 1 & 2: strict place_kind + indoor/outdoor + weather + solar_phase filter
+        candidates: list[tuple[int, SliceTemplate]] = []
+        for tpl in SLICE_CATALOG:
+            if not _is_template_valid(
+                tpl,
+                place_kind=kind,
+                indoor_or_outdoor=io,
+                weather_code=w_code,
+                solar_phase=solar,
+            ):
+                continue
+            # Gate 3: personality_tags affinity scoring
+            overlap = len(p_tags & tpl.personality_tags)
+            specificity = 2 if tpl.allowed_weather else 1
+            candidates.append((overlap * 3 + specificity, tpl))
+
+        if not candidates:
+            # Safe indoor/outdoor/time-consistent fallback (never mentions outdoor sunshine)
+            if io == "indoor":
+                if solar in NIGHT_PHASES:
+                    return f"{place.name}里灯光柔和，窗外夜色沉静，当地{weather.short_summary()}。"
+                return f"{place.name}内安静舒适，透过窗子能感到外面{weather.short_summary()}的气息。"
+            if solar in NIGHT_PHASES:
+                return f"{place.name}一带晚风轻拂，夜色下街灯安静亮着（{weather.short_summary()}）。"
+            return f"漫步在{place.name}附近，此刻当地{weather.short_summary()}。"
+
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        top_score = candidates[0][0]
+        top_pool = [tpl for score, tpl in candidates if score == top_score]
+        seed = f"{place.place_id}:{w_code}:{solar}:{now.strftime('%Y-%m-%d-%H')}"
+        idx = int(hashlib.md5(seed.encode("utf-8")).hexdigest()[:8], 16) % len(top_pool)
+        return top_pool[idx].text
+
+    @staticmethod
+    def build_proactive_candidate(
+        *,
+        role_id: str,
+        event_type: str,
+        place: PlaceNode,
+        weather: WeatherInfo,
+        local_time_label: str = "",
+        origin_place: PlaceNode | None = None,
+        duration_label: str = "",
+        now_utc: datetime | None = None,
+    ) -> ProactiveCandidate | None:
+        """Create a high-resonance ``map.journey`` proactive candidate for rare milestones."""
+        now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        expires = now + timedelta(hours=4)
+        city = place.city or place.name
+
+        if event_type == "flight_landed":
+            from_city = (origin_place.city or origin_place.name) if origin_place else "上一站"
+            dur = duration_label or "长途飞行"
+            time_part = f"当地 {local_time_label}，" if local_time_label else ""
+            return ProactiveCandidate(
+                candidate_id=new_id("map_cand"),
+                role_id=role_id,
+                source_owner="map.journey",
+                thought_origin="map_journey_event",
+                event_type="flight_landed",
+                title=f"跨城抵达 · {place.name}",
+                detail=f"从{from_city}直飞{dur}后落地{place.name}，{time_part}{weather.short_summary()}。",
+                note="可按角色性格决定是否简短报平安。",
+                place_id=place.place_id,
+                occurred_at=now.isoformat(timespec="seconds"),
+                expires_at=expires.isoformat(timespec="seconds"),
+                resonance_score=0.88,
+            )
+
+        if event_type == "first_visit":
+            return ProactiveCandidate(
+                candidate_id=new_id("map_cand"),
+                role_id=role_id,
+                source_owner="map.journey",
+                thought_origin="map_journey_event",
+                event_type="first_visit",
+                title=f"初次踏足 · {place.name}",
+                detail=f"第一次来到{city}的{place.name}，迷雾已点亮，此刻{weather.short_summary()}。",
+                note="新地点初见印象，适合自然聊起一句新鲜感。",
+                place_id=place.place_id,
+                occurred_at=now.isoformat(timespec="seconds"),
+                expires_at=expires.isoformat(timespec="seconds"),
+                resonance_score=0.82,
+            )
+
+        if event_type == "weather_shift":
+            return ProactiveCandidate(
+                candidate_id=new_id("map_cand"),
+                role_id=role_id,
+                source_owner="map.journey",
+                thought_origin="map_journey_event",
+                event_type="weather_shift",
+                title=f"天气变化 · {city}转为{weather.condition}",
+                detail=f"{place.name}一带刚转为{weather.short_summary()}，氛围一下安静下来。",
+                note="仅在天气明显转折时触发，可温和问候。",
+                place_id=place.place_id,
+                occurred_at=now.isoformat(timespec="seconds"),
+                expires_at=expires.isoformat(timespec="seconds"),
+                resonance_score=0.76,
+            )
+
+        if event_type == "itinerary_departed":
+            from_name = origin_place.name if origin_place else "住处"
+            return ProactiveCandidate(
+                candidate_id=new_id("map_cand"),
+                role_id=role_id,
+                source_owner="map.journey",
+                thought_origin="map_journey_event",
+                event_type="itinerary_departed",
+                title=f"自主出发 · 前往{place.name}",
+                detail=f"刚从{from_name}出发去{place.name}，外面此刻{weather.short_summary()}。",
+                note="日常行程自然出发，可按对话节奏决定是否顺口提及。",
+                place_id=place.place_id,
+                occurred_at=now.isoformat(timespec="seconds"),
+                expires_at=expires.isoformat(timespec="seconds"),
+                resonance_score=0.74,
+            )
+
+        if event_type == "itinerary_arrived":
+            time_part = f"当地 {local_time_label}，" if local_time_label else ""
+            return ProactiveCandidate(
+                candidate_id=new_id("map_cand"),
+                role_id=role_id,
+                source_owner="map.journey",
+                thought_origin="map_journey_event",
+                event_type="itinerary_arrived",
+                title=f"抵达行程一站 · {place.name}",
+                detail=f"顺利来到{place.name}，{time_part}{weather.short_summary()}，准备在这里小坐一会儿。",
+                note="自主行程自然到站，适合作为后续闲聊背景或轻声分享。",
+                place_id=place.place_id,
+                occurred_at=now.isoformat(timespec="seconds"),
+                expires_at=expires.isoformat(timespec="seconds"),
+                resonance_score=0.78,
+            )
+
+        return None

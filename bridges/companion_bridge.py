@@ -1,0 +1,4334 @@
+"""Low-coupling WorldProvider bridge to ``astrbot_plugin_private_companion`` V2.
+
+Implements ``pc_hook_contract.md`` 100%:
+- Synchronous ``companion_v2_status()`` (``companion.provider-status.v1``)
+- Dynamic discovery of ``get_private_companion_api()`` via ``sys.modules``
+- ``register_world_provider()`` with all 7 callbacks (A–G)
+- Strict ``<= 120``-token ``prompt_context`` compaction
+- Strict ``<= 80``-char ``visual_brief`` compaction
+- Strict ``scope_kind == "group"`` privacy stripping
+- 100% crash-free standalone degradation when ``private_companion`` is absent
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import copy
+import hashlib
+import inspect
+import json
+import logging
+import os
+import re
+import sqlite3
+import sys
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+from uuid import uuid4
+
+try:
+    from ..core.fog_of_war import (
+        WORLD_FAMILIARITY_LABELS,
+        build_anti_spoiler_hint,
+        is_place_discovered,
+        resolve_discovered_place_ids,
+    )
+    from ..core.indoor_3d_schema import HOUSE_STYLE_PRESETS, normalize_house_style
+    from ..core.map_service import MapCompanionService
+    from ..core.photo_autonomy import format_photo_pin_caption, resolve_photo_pin_coords
+    from ..core.presence_fsm import PresenceFSM
+    from ..core.room_sync import normalize_wardrobe_preview, sanitize_daily_outfit, sanitize_outfit_text
+    from ..core.sleep_sync import extract_sleep_state, is_ambient_slice_fresh
+    from ..core.weather_service import get_local_time_info
+    from ..core.world_context_writer import (
+        build_scene_visual_brief_text,
+        build_world_live_context,
+    )
+    from ..core.world_models import DEFAULT_ROLE_NAME, utc_now_iso
+    from .gateway_mount import MAP_PROXY_PREFIX, MapGatewayMount
+    from .peer_probe import (
+        PeerCallable,
+        PeerCapabilities,
+        discard_awaitable,
+        probe_callable,
+        settle_awaitable,
+    )
+    from .scene_whisper import MapSceneWhisperRouter
+except ImportError:
+    from core.fog_of_war import (
+        WORLD_FAMILIARITY_LABELS,
+        build_anti_spoiler_hint,
+        is_place_discovered,
+        resolve_discovered_place_ids,
+    )
+    from core.indoor_3d_schema import HOUSE_STYLE_PRESETS, normalize_house_style
+    from core.map_service import MapCompanionService
+    from core.photo_autonomy import format_photo_pin_caption, resolve_photo_pin_coords
+    from core.presence_fsm import PresenceFSM
+    from core.room_sync import normalize_wardrobe_preview, sanitize_daily_outfit, sanitize_outfit_text
+    from core.sleep_sync import extract_sleep_state, is_ambient_slice_fresh
+    from core.weather_service import get_local_time_info
+    from core.world_context_writer import (
+        build_scene_visual_brief_text,
+        build_world_live_context,
+    )
+    from core.world_models import DEFAULT_ROLE_NAME, utc_now_iso
+    from bridges.gateway_mount import MAP_PROXY_PREFIX, MapGatewayMount
+    from bridges.peer_probe import (
+        PeerCallable,
+        PeerCapabilities,
+        discard_awaitable,
+        probe_callable,
+        settle_awaitable,
+    )
+    from bridges.scene_whisper import MapSceneWhisperRouter
+
+logger = logging.getLogger(__name__)
+
+PLUGIN_ID = "astrbot_plugin_map_companion"
+STATUS_SCHEMA = "companion.provider-status.v1"
+LOCATION_SCHEMA = "companion.world-location.v1"
+VISUAL_BRIEF_SCHEMA = "companion.world-visual-brief.v1"
+ROOM_SYNC_SCHEMA = "companion.room-sync.v1"
+ROOM_HINT_SCHEMA = "companion.room-hint.v1"
+SPATIAL_INTERACTION_SCHEMA = "companion.spatial-interaction.v1"
+CEP_ACTIVITY_SCHEMA = "cep.activity.v1"
+ROOM_SYNC_ORIGINS: frozenset[str] = frozenset({"map_companion", "private_companion"})
+NATIVE_IMAGE_DB_CACHE_TTL_S: float = 300.0
+
+_GROUP_FORBIDDEN_CONTEXT_KEYS: frozenset[str] = frozenset({
+    "distance_to_user_km",
+    "distance_km",
+    "user_city",
+    "co_present",
+    "timezone_diff_hours",
+    "tz_diff_h",
+    "user_weather",
+    "past_visit",
+    "user_home",
+    "user_live_context",
+    "recent_messages",
+    "user_trail",
+    "flight_arc",
+    "trip_plan",
+    "wifi_anchor",
+})
+
+_GROUP_ALLOWED_PROMPT_KEYS: frozenset[str] = frozenset({
+    "place",
+    "city",
+    "local_time",
+    "weather",
+    "status",
+    "activity",
+    "familiarity",
+    "timezone_mode",
+    "transit",
+    "room",
+    "room_atmosphere",
+    "recent_room_change",
+    "scenery",
+    "recent_slice",
+    "nearby",
+    "anti_spoiler",
+})
+
+# Optional WorldProvider callbacks, offered only when the host's ``register_world_provider`` declares them.
+_OPTIONAL_PROVIDER_CALLBACKS: tuple[str, ...] = (
+    "on_user_device_context",
+    "on_room_hint",
+    "on_sleep_state_changed",
+    "on_room_sync",
+)
+
+# Public ``private_companion`` extension-API methods this bridge knows how to use (diagnostics only).
+HOST_FEATURE_METHODS: tuple[str, ...] = (
+    # CEP v1 generic pure opt-in microkernel hooks
+    "register_context_provider",
+    "unregister_context_provider",
+    "subscribe_event",
+    "unsubscribe_event",
+    "emit_event",
+    "register_gateway_extension",
+    "unregister_gateway_extension",
+    "companion_whisper",
+    "register_ui_extension_card",
+    "unregister_ui_extension_card",
+    # Legacy WorldProvider / companion hooks (backward compatible)
+    "register_world_provider",
+    "unregister_world_provider",
+    "register_sleep_state_listener",
+    "register_room_hint_listener",
+    "register_world_hint_listener",
+    "register_presence_interaction_listener",
+    "get_companion_snapshot",
+    "get_companion_mood",
+    "get_timezone_policy",
+    "get_world_map_user_device_context",
+    "world_map_amap_request",
+    "on_map_presence_changed",
+    "push_role_state",
+    "get_cottage_room_layout",
+    "patch_cottage_room_layout",
+    "apply_room_sync",
+    "get_room_sync_state",
+    "submit_autonomous_photo_moment",
+    "deliver_world_photo_to_user",
+    "record_external_album_image",
+    "task_model_route",
+)
+
+CEP_V1_EVENT_TOPICS: tuple[str, ...] = (
+    "device.context_updated",
+    "moment.created",
+    "role.state_changed",
+    "activity.interaction",
+    "media.generated",
+)
+
+# Snapshot keys of the ``companion.timezone-policy.v1`` document that Plan-A spreads into snapshots.
+_TIMEZONE_POLICY_KEYS: tuple[str, ...] = (
+    "timezone_mode",
+    "configured_mode",
+    "mode_explicit",
+    "user_timezone",
+    "configured_role_timezone",
+    "effective_role_timezone",
+    "role_timezone",
+    "is_cross_timezone",
+    "effective_timezone",
+    "planning_timezone",
+)
+
+
+def _json_safe_mapping(raw: Any, *, max_items: int = 40, max_depth: int = 3) -> dict[str, Any]:
+    """Shallow JSON-safe copy of a structured peer mapping (bounded size, no objects/bytes)."""
+    if not isinstance(raw, Mapping) or max_depth <= 0:
+        return {}
+    out: dict[str, Any] = {}
+    for key, val in list(raw.items())[:max_items]:
+        if not isinstance(key, str):
+            continue
+        if val is None or isinstance(val, (bool, int, float)):
+            out[key] = val
+        elif isinstance(val, str):
+            out[key] = val[:600]
+        elif isinstance(val, Mapping):
+            out[key] = _json_safe_mapping(val, max_items=max_items, max_depth=max_depth - 1)
+        elif isinstance(val, (list, tuple)):
+            out[key] = [
+                v if (v is None or isinstance(v, (bool, int, float, str))) else _json_safe_mapping(v, max_depth=max_depth - 1)
+                for v in list(val)[:16]
+            ]
+    return out
+
+
+def _clean_text(value: Any, max_len: int) -> str:
+    return " ".join(str(value or "").split())[:max_len]
+
+
+def normalize_room_sync_payload(
+    raw: Mapping[str, Any] | None,
+    *,
+    default_origin: str = "private_companion",
+) -> dict[str, Any] | None:
+    """Normalize a ``companion.room-sync.v1`` document (transport hygiene only, no semantics).
+
+    Returns ``None`` when ``raw`` is not a mapping or declares a different schema.
+    """
+    if not isinstance(raw, Mapping):
+        return None
+    schema = str(raw.get("schema") or ROOM_SYNC_SCHEMA).strip()
+    if schema != ROOM_SYNC_SCHEMA:
+        return None
+    origin = str(raw.get("origin") or default_origin).strip().lower()
+    if origin not in ROOM_SYNC_ORIGINS:
+        origin = default_origin
+
+    def _section(name: str, keys: tuple[str, ...], max_len: int = 240) -> dict[str, str]:
+        src = raw.get(name)
+        if not isinstance(src, Mapping):
+            return {}
+        return {k: _clean_text(src.get(k), max_len if not k.endswith("_url") else 1024) for k in keys if src.get(k) not in (None, "")}
+
+    decor = raw.get("decor_style") or raw.get("houseStyle") or raw.get("house_style") or ""
+    return {
+        "schema": ROOM_SYNC_SCHEMA,
+        "role_id": _clean_text(raw.get("role_id"), 120),
+        "user_id": _clean_text(raw.get("user_id"), 160),
+        "origin": origin,
+        "decor_style": _clean_text(decor, 48).lower(),
+        "window": _section("window", ("weather_code", "weather_label", "solar_phase", "lighting"), 64),
+        "wardrobe": normalize_wardrobe_preview(raw.get("wardrobe") if isinstance(raw.get("wardrobe"), Mapping) else None),
+        "travel_frame": _section("travel_frame", ("photo_url", "place_id", "place_name", "captured_at")),
+        "updated_at": _clean_text(raw.get("updated_at"), 64) or utc_now_iso(),
+    }
+
+
+def _infer_spatial_extension(raw: Mapping[str, Any]) -> str:
+    """Infer neutral native-extension source (``game|together|live|reality``) from schema/fields/kind."""
+    ext_field = _clean_text(raw.get("extension") or raw.get("extension_id"), 32).lower()
+    if ext_field in ("together", "game", "live", "reality"):
+        return ext_field
+    src_field = _clean_text(raw.get("source"), 32).lower()
+    if src_field in ("together", "game", "live", "reality"):
+        return src_field
+    if raw.get("game_type") or raw.get("game") or raw.get("match_id"):
+        return "game"
+    kind_val = _clean_text(
+        raw.get("kind") or raw.get("activity") or raw.get("event") or raw.get("activity_type"),
+        48,
+    ).lower()
+    if kind_val.startswith("game_") or kind_val in ("game", "match", "gomoku", "chess", "xiangqi", "go", "turtle_soup", "draw_guess"):
+        return "game"
+    if kind_val.startswith("together_") or kind_val in ("together", "watch_party", "listen_together", "voice_call", "video_call", "screening"):
+        return "together"
+    if kind_val.startswith("live_") or kind_val in ("live", "live2d", "avatar"):
+        return "live"
+    if kind_val.startswith("reality_") or kind_val in ("reality", "gps", "weather_care"):
+        return "reality"
+    return ext_field
+
+
+def normalize_spatial_interaction(raw: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Normalize a native-extension (together/game/live/reality) spatial interaction event.
+
+    Supports ``schema == companion.spatial-interaction.v1``, neutral ``schema == cep.activity.v1``,
+    explicit ``extension`` / ``source`` ∈ ``together|game|live|reality``, and raw activity kinds
+    such as ``game_room_created`` / ``together_room_created``. Returns ``None`` for legacy
+    presence actions (join/observe/leave/room_interact/room_hint).
+    """
+    if not isinstance(raw, Mapping):
+        return None
+    schema = str(raw.get("schema") or "").strip()
+    src_field = _clean_text(raw.get("source"), 32).lower()
+    extension = _infer_spatial_extension(raw)
+    if schema not in (SPATIAL_INTERACTION_SCHEMA, CEP_ACTIVITY_SCHEMA) and not extension:
+        return None
+    raw_detail = raw.get("detail")
+    detail_text = _clean_text(raw_detail, 240) if isinstance(raw_detail, str) else ""
+    detail_map = _json_safe_mapping(raw_detail) if isinstance(raw_detail, Mapping) else {}
+    observed_at = _clean_text(raw.get("observed_at") or raw.get("at"), 64)
+    activity = _clean_text(
+        raw.get("activity") or raw.get("game_type") or raw.get("kind") or raw.get("game") or raw.get("event") or raw.get("action"),
+        48,
+    ).lower()
+    if ":" in activity and activity.startswith("native_v2:"):
+        activity = activity.split(":", 1)[1]
+    phase = _clean_text(raw.get("phase") or raw.get("state"), 24).lower()
+    raw_kind = _clean_text(raw.get("kind"), 48).lower()
+    if not phase and raw_kind:
+        if raw_kind.endswith(("_created", "_started", "_joined", "_opened")):
+            phase = "start"
+        elif raw_kind.endswith(("_ended", "_closed", "_finished", "_left")):
+            phase = "end"
+        elif raw_kind.endswith(("_updated", "_progress", "_heartbeat")):
+            phase = "update"
+    out: dict[str, Any] = {
+        "schema": SPATIAL_INTERACTION_SCHEMA,
+        "source": extension or src_field or "together",
+        "extension": extension or src_field or "together",
+        "action": _clean_text(raw.get("action"), 48).lower(),
+        "kind": raw_kind or activity,
+        "activity": activity,
+        "user_id": _clean_text(raw.get("user_id"), 160),
+        "role_id": _clean_text(raw.get("role_id"), 120),
+        "scope_kind": _clean_text(raw.get("scope_kind") or raw.get("scope") or "private", 16).lower(),
+        "at": observed_at,
+        "observed_at": observed_at,
+        "active": bool(raw.get("active", phase != "end")),
+        "label": _clean_text(raw.get("label") or raw.get("title") or detail_text, 120),
+        "detail": detail_map if detail_map else detail_text,
+    }
+    if phase:
+        out["phase"] = phase
+    if "co_present" in raw:
+        out["co_present"] = bool(raw.get("co_present"))
+    elif out["source"] in ("together", "game") and out["active"]:
+        out["co_present"] = True
+    for opt_key, lim in (
+        ("mode", 32),
+        ("room_id", 120),
+        ("room_hint", 64),
+        ("tag", 64),
+        ("hotkey_id", 64),
+        ("session_id", 96),
+        ("match_id", 96),
+        ("game", 48),
+        ("game_type", 64),
+    ):
+        val = _clean_text(raw.get(opt_key), lim)
+        if val:
+            out[opt_key] = val
+    for map_key in ("weather", "mood", "result", "location"):
+        if isinstance(raw.get(map_key), Mapping):
+            out[map_key] = _json_safe_mapping(raw[map_key])
+    return out
+
+
+def _peer_result_ok(res: Any) -> bool:
+    """Interpret a peer write result: explicit ok/accepted/synced flags win, ``None`` means no error."""
+    if isinstance(res, Mapping):
+        for key in ("ok", "accepted", "synced", "applied", "saved"):
+            if key in res:
+                return bool(res.get(key))
+        return True
+    if res is None:
+        return True
+    return bool(res)
+
+
+def _truncate_chars(text: str, max_chars: int) -> str:
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def estimate_compact_tokens(payload: Mapping[str, Any]) -> int:
+    """Conservative token estimator (~1.3 chars/token for CJK-heavy JSON)."""
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    cjk_count = sum(1 for ch in serialized if "\u4e00" <= ch <= "\u9fff")
+    ascii_count = len(serialized) - cjk_count
+    return int(cjk_count * 0.85 + ascii_count * 0.30) + 2
+
+
+def compact_prompt_context(raw: dict[str, Any], *, max_tokens: int = 120) -> dict[str, Any]:
+    """Ensure ``prompt_context`` strictly fits within ``<= 120`` tokens while protecting ``transit``."""
+    ctx = {k: v for k, v in raw.items() if v is not None and v != ""}
+    if estimate_compact_tokens(ctx) <= max_tokens:
+        return ctx
+
+    # Progressive compaction preserving highest-signal spatial & active transit fields first.
+    if "scenery" in ctx:
+        ctx["scenery"] = _truncate_chars(str(ctx["scenery"]), 24)
+    if "recent_slice" in ctx:
+        ctx["recent_slice"] = _truncate_chars(str(ctx["recent_slice"]), 24)
+    if estimate_compact_tokens(ctx) <= max_tokens:
+        return ctx
+
+    if "activity" in ctx:
+        ctx["activity"] = _truncate_chars(str(ctx["activity"]), 20)
+    if "familiarity" in ctx:
+        ctx["familiarity"] = _truncate_chars(str(ctx["familiarity"]), 14)
+    if estimate_compact_tokens(ctx) <= max_tokens:
+        return ctx
+
+    ctx.pop("recent_slice", None)
+    if estimate_compact_tokens(ctx) <= max_tokens:
+        return ctx
+
+    ctx.pop("familiarity", None)
+    if estimate_compact_tokens(ctx) <= max_tokens:
+        return ctx
+
+    ctx.pop("scenery", None)
+    if estimate_compact_tokens(ctx) <= max_tokens:
+        return ctx
+
+    for low_key in ("user_weather", "tz_diff_h", "user_city", "nearby", "room_3d"):
+        if low_key in ctx:
+            ctx.pop(low_key, None)
+            if estimate_compact_tokens(ctx) <= max_tokens:
+                return ctx
+
+    if "place" in ctx:
+        ctx["place"] = _truncate_chars(str(ctx["place"]), 18)
+    if "activity" in ctx and estimate_compact_tokens(ctx) > max_tokens:
+        ctx.pop("activity", None)
+    if isinstance(ctx.get("transit"), dict) and estimate_compact_tokens(ctx) > max_tokens:
+        tr = dict(ctx["transit"])
+        tr.pop("from_place_name", None)
+        if "to_place_name" in tr:
+            tr["to_place_name"] = _truncate_chars(str(tr["to_place_name"]), 16)
+        ctx["transit"] = tr
+        if estimate_compact_tokens(ctx) > max_tokens:
+            tr = dict(ctx["transit"])
+            tr.pop("phase_label", None)
+            ctx["transit"] = tr
+    return ctx
+
+
+def discover_private_companion_api() -> Any | None:
+    """Weakly discover active ``private_companion`` Extension API from ``sys.modules``."""
+    direct = sys.modules.get("astrbot_plugin_private_companion.main")
+    candidates = [direct] if direct is not None else []
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or mod is direct:
+            continue
+        if not (mod_name.endswith(".main") or "private_companion" in mod_name):
+            continue
+        if hasattr(mod, "get_private_companion_api"):
+            candidates.append(mod)
+
+    for mod in candidates:
+        getter = getattr(mod, "get_private_companion_api", None)
+        if not callable(getter):
+            continue
+        try:
+            api = getter()
+            if api is not None:
+                return api
+        except Exception as exc:
+            logger.debug("private_companion API discovery probe failed: %s", exc)
+    return None
+
+
+class CompanionBridge:
+    """Bridge connecting ``MapCompanionService`` to ``private_companion`` V2."""
+
+    SNAPSHOT_CACHE_TTL_S: float = 3.0
+    MOOD_CACHE_TTL_S: float = 5.0
+    ROLE_PROFILE_CACHE_TTL_S: float = 45.0
+
+    def __init__(
+        self,
+        service: MapCompanionService,
+        *,
+        plugin: object | None = None,
+        is_enabled_fn: Callable[[], bool] | None = None,
+        is_ready_fn: Callable[[], bool] | None = None,
+        scene_art_bridge: Any | None = None,
+    ) -> None:
+        self.service = service
+        self._plugin = plugin
+        self._is_enabled_fn = is_enabled_fn or (lambda: bool(service.config.get("enabled", True)))
+        self._is_ready_fn = is_ready_fn or (lambda: True)
+        self._scene_art_bridge: Any | None = scene_art_bridge
+        self._host_api: Any | None = None
+        self._registration_id: str | None = None
+        self._resolved_user_id: str = ""
+        self._resolved_role_id: str = ""
+        self._pc_to_map_role_id: dict[str, str] = {}
+        self._map_to_pc_role_id: dict[str, str] = {}
+        self._last_synced_schedule_sig: dict[str, str] = {}
+        self._last_reconcile_mono: float = 0.0
+        self._caps: PeerCapabilities | None = None
+        self._accepted_callbacks: frozenset[str] = frozenset()
+        self._sleep_listener_token: str = ""
+        self._room_hint_listener_token: str = ""
+        self._room_hint_unreg_name: str = ""
+        # CEP v1 pure opt-in zero-intrusion registration handles
+        self._cep_mode: bool = False
+        self._cep_context_token: str = ""
+        self._cep_event_tokens: list[tuple[str, str]] = []
+        self._cep_gateway_token: str = ""
+        self._cep_ui_card_token: str = ""
+        self._gateway_mount: MapGatewayMount | None = None
+        self._whisper_router: MapSceneWhisperRouter | None = None
+        self._snapshot_cache_ttl_s: float = self.SNAPSHOT_CACHE_TTL_S
+        self._mood_cache_ttl_s: float = self.MOOD_CACHE_TTL_S
+        self._role_profile_cache_ttl_s: float = self.ROLE_PROFILE_CACHE_TTL_S
+        self._snapshot_cache: dict[tuple[int, str, str], tuple[float, dict[str, Any]]] = {}
+        self._mood_cache: dict[tuple[int, str, str, bool, int], tuple[float, dict[str, Any] | None]] = {}
+        self._mood_cache_epoch: int = 0
+        self._role_profile_cache: tuple[int, bool, float, dict[str, Any]] | None = None
+        self._explicit_host_api: bool = False
+        self._native_image_db_cache: dict[str, tuple[float, list[Path]]] = {}
+
+    def invalidate_snapshot_cache(
+        self,
+        *,
+        user_id: str | None = None,
+        role_id: str | None = None,
+    ) -> None:
+        """Invalidate cached ``get_companion_snapshot`` entries (all or scoped by user/role)."""
+        if user_id is None and role_id is None:
+            self._snapshot_cache.clear()
+            return
+        uid = str(user_id or "").strip()
+        rid = str(role_id or "").strip()
+        drop = [
+            key
+            for key in self._snapshot_cache
+            if (key[1] == "" and key[2] == "")
+            or (uid and key[1] in ("", uid))
+            or (rid and key[2] in ("", rid))
+        ]
+        for key in drop:
+            self._snapshot_cache.pop(key, None)
+
+    def invalidate_mood_cache(self) -> None:
+        """Bump write-epoch and clear cached ``get_live_mood`` entries."""
+        self._mood_cache_epoch += 1
+        self._mood_cache.clear()
+
+    def invalidate_role_profile_cache(self) -> None:
+        """Invalidate cached ``get_connected_role_profile`` entry."""
+        self._role_profile_cache = None
+
+    def clear_caches(self) -> None:
+        """Clear all short-TTL bridge caches (useful on reconnect, unregister, and tests)."""
+        self._snapshot_cache.clear()
+        self.invalidate_mood_cache()
+        self._role_profile_cache = None
+
+    def bind_role_id_mapping(self, pc_role_id: str, map_role_id: str = "") -> tuple[str, str]:
+        """Maintain a stable bidirectional mapping ``canonical PC role_id <-> map world role_id``."""
+        pc_rid = str(pc_role_id or "").strip()[:64]
+        if not pc_rid:
+            return "", ""
+        explicit_map = str(map_role_id or "").strip()[:64]
+        if explicit_map and explicit_map != pc_rid:
+            # Verify explicit_map is a canonical map role (or resolve it)
+            map_rid = self.service.resolve_canonical_role_id(explicit_map)
+        else:
+            map_rid = self.service.resolve_canonical_role_id(pc_rid)
+        if not map_rid:
+            map_rid = pc_rid
+        self._pc_to_map_role_id[pc_rid] = map_rid
+        self._map_to_pc_role_id[map_rid] = pc_rid
+        if pc_rid != map_rid:
+            remember = getattr(self.service, "_remember_role_alias", None)
+            if callable(remember):
+                try:
+                    # Only persist alias when pc_rid does not own its own dedicated world
+                    if not self.service.storage.list_worlds(pc_rid):
+                        remember(pc_rid, map_rid)
+                except Exception as exc:
+                    logger.debug("Persisting role_id alias %s -> %s skipped: %s", pc_rid, map_rid, exc)
+        if not self._resolved_role_id or self._resolved_role_id == map_rid:
+            self._resolved_role_id = pc_rid
+        return pc_rid, map_rid
+
+    def resolve_host_role_id(self, role_id: str = "") -> str:
+        """Translate a map world ``role_id`` (e.g. ``companion``) into the bound canonical PC ``role_id``."""
+        req = str(role_id or "").strip()
+        if req:
+            if req in self._pc_to_map_role_id:
+                return req
+            mapped = self._map_to_pc_role_id.get(req)
+            if mapped:
+                return mapped
+            rev_fn = getattr(self.service, "resolve_alias_for_canonical_role", None)
+            if callable(rev_fn):
+                try:
+                    persisted = str(rev_fn(req) or "").strip()
+                    if persisted:
+                        self._pc_to_map_role_id[persisted] = req
+                        self._map_to_pc_role_id[req] = persisted
+                        return persisted
+                except Exception:
+                    pass
+            return req
+        if self._resolved_role_id:
+            return self._resolved_role_id
+        try:
+            canon = str(self.service.resolve_canonical_role_id(None) or "").strip()
+            if canon:
+                if canon in self._map_to_pc_role_id:
+                    return self._map_to_pc_role_id[canon]
+                rev_fn = getattr(self.service, "resolve_alias_for_canonical_role", None)
+                if callable(rev_fn):
+                    persisted = str(rev_fn(canon) or "").strip()
+                    if persisted:
+                        self._pc_to_map_role_id[persisted] = canon
+                        self._map_to_pc_role_id[canon] = persisted
+                        return persisted
+        except Exception:
+            pass
+        return ""
+
+    def resolve_map_role_id(self, role_id: str = "") -> str:
+        """Translate a canonical PC ``role_id`` (e.g. ``role-3884...``) into the map world ``role_id``."""
+        req = str(role_id or "").strip()
+        if req and req in self._pc_to_map_role_id:
+            return self._pc_to_map_role_id[req]
+        return self.service.resolve_canonical_role_id(req or None)
+
+    def attach_scene_art_bridge(self, scene_art_bridge: Any | None) -> None:
+        self._scene_art_bridge = scene_art_bridge
+
+    @staticmethod
+    def _is_host_api_alive(api: Any | None) -> bool:
+        """Liveness probe for connected ``private_companion`` API (detects hot-reload & termination)."""
+        if api is None:
+            return False
+        bus = getattr(api, "extension_bus", None)
+        if bus is not None:
+            if bool(getattr(bus, "closed", False)):
+                return False
+            is_live_fn = getattr(bus, "is_live", None)
+            if callable(is_live_fn):
+                try:
+                    if not bool(is_live_fn()):
+                        return False
+                except Exception:
+                    return False
+        ctrl = getattr(api, "controller", None)
+        if ctrl is not None and bool(getattr(ctrl, "_terminated", False)):
+            return False
+        return True
+
+    @property
+    def is_connected(self) -> bool:
+        has_binding = bool(
+            self._host_api is not None
+            and (
+                self._registration_id
+                or self._cep_context_token
+                or self._cep_gateway_token
+                or self._cep_event_tokens
+                or self._cep_ui_card_token
+            )
+        )
+        if not has_binding:
+            return False
+        if not self._is_host_api_alive(self._host_api):
+            return False
+        if not self._explicit_host_api:
+            live_api = discover_private_companion_api()
+            if live_api is not None and live_api is not self._host_api and self._is_host_api_alive(live_api):
+                return False
+        return True
+
+    @property
+    def gateway_mount(self) -> MapGatewayMount | None:
+        """Return active map-owned CEP v1 ``/map`` gateway mount when registered."""
+        return self._gateway_mount
+
+    @property
+    def cep_v1_active(self) -> bool:
+        """True when connected through CEP v1 generic pure opt-in hooks."""
+        return bool(self._cep_mode and self.is_connected)
+
+    # ------------------------------------------------ Capability probing
+    def _peer(self, api: Any | None = None) -> PeerCapabilities | None:
+        """Resolve (and cache per host object) the probed capabilities of ``private_companion``."""
+        target = api if api is not None else (self._host_api or discover_private_companion_api())
+        if target is None:
+            return None
+        if self._caps is None or self._caps.owner is not target:
+            self._caps = PeerCapabilities(target)
+        return self._caps
+
+    def host_capabilities(self) -> dict[str, Any]:
+        """Secret-free diagnostics of which Plan-A seams the connected host actually exposes."""
+        caps = self._peer()
+        if caps is None:
+            return {"connected": False, "api_version": "", "features": {}, "accepted_callbacks": []}
+        return {
+            "connected": bool(self.is_connected),
+            "api_version": caps.api_version,
+            "features": caps.features(HOST_FEATURE_METHODS),
+            "accepted_callbacks": sorted(self._accepted_callbacks),
+        }
+
+    def _identity_kwargs(self, api: Any, *, user_id: str = "", role_id: str = "") -> dict[str, str]:
+        uid, rid = self._resolve_bound_identity(api, user_id=user_id, role_id=role_id)
+        out: dict[str, str] = {}
+        if uid:
+            out["user_id"] = uid
+        if rid:
+            out["role_id"] = rid
+        return out
+
+    # ---------------------------------------------------- Hook 1: Sync Status
+    def companion_v2_status(self) -> dict[str, Any]:
+        """STRICTLY synchronous status contract (``companion.provider-status.v1``).
+
+        Never returns raw config, paths, API keys, or user data.
+        """
+        return {
+            "schema": STATUS_SCHEMA,
+            "plugin_id": PLUGIN_ID,
+            "enabled": bool(self._is_enabled_fn()),
+            "runtime_ready": bool(self._is_ready_fn()),
+        }
+
+    # -------------------------------------------------- Hook 2: Registration
+    def _register_cep_v1_hooks(self, caps: PeerCapabilities, plugin_obj: Any) -> bool:
+        """Register 100% map-owned extensions via CEP v1 generic microkernel hooks.
+
+        Hooks (all optional & cleanly unregistered on ``unregister()`` / ``terminate()``):
+        1. ``register_context_provider`` -> spatial context, visual brief, proactive candidates
+        2. ``subscribe_event`` -> 5 neutral topics (device/moment/role/activity/media)
+        3. ``register_gateway_extension`` -> map-owned ``/map/*`` & ``/map/ws`` reverse proxy
+        4. ``companion_whisper`` -> map-owned scene/streetview/capsule whisper router
+        5. ``register_ui_extension_card`` -> cottage extension entry card
+        """
+        is_active = lambda: bool(self._is_enabled_fn() and self._is_ready_fn())  # noqa: E731
+        registered_any = False
+
+        # Hook 1: ContextProviderRegistry
+        reg_ctx = caps.get("register_context_provider")
+        if reg_ctx is not None:
+            ctx_offered: dict[str, Any] = {
+                "display_name": "陪伴地图 · 世界伴侣",
+                "get_context": self._get_cep_context,
+                "get_visual_brief": self._get_cep_visual_brief,
+                "poll_proactive": self.poll_proactive_candidates,
+                "priority": 50,
+                "is_active": is_active,
+                "timeout_seconds": 3.0,
+                "plugin": plugin_obj,
+            }
+            ctx_kwargs = reg_ctx.filter_kwargs(ctx_offered)
+            if not reg_ctx.missing_required(1, ctx_kwargs):
+                try:
+                    tok = reg_ctx.call(PLUGIN_ID, **ctx_kwargs)
+                    self._cep_context_token = str(tok or PLUGIN_ID)
+                    registered_any = True
+                except Exception as exc:
+                    logger.warning("CEP v1 register_context_provider failed: %s", exc)
+
+        # Hook 2: ExtensionEventBus (5 neutral topics)
+        sub_ev = caps.get("subscribe_event")
+        if sub_ev is not None:
+            topic_handlers: tuple[tuple[str, Callable[[Any], Any]], ...] = (
+                ("device.context_updated", self._on_cep_device_context_updated),
+                ("moment.created", self._on_cep_moment_created),
+                ("role.state_changed", self._on_cep_role_state_changed),
+                ("activity.interaction", self._on_cep_activity_interaction),
+                ("media.generated", self._on_cep_media_generated),
+            )
+            for topic, handler in topic_handlers:
+                sub_kwargs = sub_ev.filter_kwargs({"subscriber_id": PLUGIN_ID, "is_active": is_active})
+                if not sub_ev.missing_required(2, sub_kwargs):
+                    try:
+                        sub_tok = sub_ev.call(topic, handler, **sub_kwargs)
+                        self._cep_event_tokens.append((topic, str(sub_tok or f"{PLUGIN_ID}:{topic}")))
+                        registered_any = True
+                    except Exception as exc:
+                        logger.debug("CEP v1 subscribe_event(%s) failed: %s", topic, exc)
+
+        # Hook 3: GatewayExtensionMount (/map/* & /map/ws reverse proxy owned by map_companion)
+        reg_gw = caps.get("register_gateway_extension")
+        if reg_gw is not None:
+            if self._gateway_mount is None or getattr(self._gateway_mount, "_closed", False):
+                self._gateway_mount = MapGatewayMount(
+                    plugin=self._plugin,
+                    is_enabled_fn=self._is_enabled_fn,
+                    is_ready_fn=self._is_ready_fn,
+                    prefix=MAP_PROXY_PREFIX,
+                )
+            gw_offered: dict[str, Any] = {
+                "prefix": MAP_PROXY_PREFIX,
+                "http_handler": self._gateway_mount.handle_http,
+                "ws_handler": self._gateway_mount.handle_ws,
+                "status_fn": self._gateway_mount.status,
+                "plugin_id": PLUGIN_ID,
+                "capabilities_key": "map",
+                "feature_key": "map_proxy",
+                "is_active": is_active,
+            }
+            gw_kwargs = reg_gw.filter_kwargs(gw_offered)
+            if not reg_gw.missing_required(1, gw_kwargs):
+                try:
+                    gw_tok = reg_gw.call("map", **gw_kwargs)
+                    self._cep_gateway_token = str(gw_tok or "map")
+                    registered_any = True
+                except Exception as exc:
+                    logger.warning("CEP v1 register_gateway_extension failed: %s", exc)
+
+        # Hook 4: companion_whisper() -> map-owned scene/streetview/capsule whisper router
+        whisper = caps.get("companion_whisper")
+        if whisper is not None:
+            self._whisper_router = MapSceneWhisperRouter(
+                whisper_fn=whisper.fn,
+                resolve_user_id_fn=lambda: self._resolved_user_id,
+                resolve_role_id_fn=lambda: self._resolved_role_id,
+                default_sync_to_chat_fn=lambda: bool(self.service.config.get("scene_chat_sync_to_qq", False)),
+            )
+            reg_cep_sc = getattr(self.service, "register_cep_scene_chat_handler", None)
+            if callable(reg_cep_sc):
+                reg_cep_sc(self._whisper_router)
+            else:
+                reg_sc = getattr(self.service, "register_scene_chat_handler", None)
+                if callable(reg_sc):
+                    reg_sc(self._whisper_router)
+            registered_any = True
+
+        # Hook 5: UIExtensionCard -> cottage dynamic extension card
+        reg_card = caps.get("register_ui_extension_card")
+        if reg_card is not None:
+            card_spec: dict[str, Any] = {
+                "id": "map_companion",
+                "plugin_id": PLUGIN_ID,
+                "title": "陪伴地图",
+                "subtitle": "3D 地球 · 绘本室内 · 此刻场景",
+                "route": f"/#/plugin-page/{PLUGIN_ID}/{quote('陪伴地图', safe='')}",
+                "icon": "globe",
+                "supports_theme_sync": True,
+                "priority": 70,
+                "order": 30,
+                "is_active": is_active,
+            }
+            try:
+                if reg_card.can_call(card_spec):
+                    card_tok = reg_card.call(card_spec)
+                    self._cep_ui_card_token = str(card_tok or "map_companion")
+                    registered_any = True
+                else:
+                    card_kwargs = reg_card.filter_kwargs(card_spec)
+                    if not reg_card.missing_required(0, card_kwargs):
+                        card_tok = reg_card.call(**card_kwargs)
+                        self._cep_ui_card_token = str(card_tok or "map_companion")
+                        registered_any = True
+            except Exception as exc:
+                logger.debug("CEP v1 register_ui_extension_card failed: %s", exc)
+
+        if registered_any:
+            self._cep_mode = True
+        return registered_any
+
+    # ------------------------------------------------ CEP v1 Event Handlers
+    def _on_cep_device_context_updated(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """CEP v1 ``device.context_updated`` subscriber consuming fused travel ETA & wifi_anchor."""
+        if not self._is_enabled_fn():
+            return {"accepted": False, "reason": "map_companion_disabled"}
+        if payload is None:
+            return self.on_user_device_context(None)
+        if not isinstance(payload, Mapping):
+            return {"accepted": False, "reason": "invalid_payload"}
+        normalized = dict(payload)
+        if "available" not in normalized:
+            has_signal = any(
+                isinstance(normalized.get(k), Mapping) and bool(normalized.get(k))
+                for k in ("location", "travel", "activity", "health", "device", "wifi_anchor")
+            )
+            if has_signal and not normalized.get("reason"):
+                normalized["available"] = True
+        return self.on_user_device_context(normalized)
+
+    def _on_cep_moment_created(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """CEP v1 ``moment.created`` subscriber: in-process auto-pin without loopback HTTP."""
+        if not self._is_enabled_fn() or not isinstance(payload, Mapping):
+            return {"pinned": False, "pin_id": "", "pinned_to_map": False, "map_pin_id": "", "reason": "disabled_or_empty"}
+        inner = payload.get("payload") if isinstance(payload.get("payload"), Mapping) else {}
+        merged: dict[str, Any] = {
+            **dict(inner),
+            **{k: v for k, v in payload.items() if k != "payload" and v is not None},
+        }
+        inner_extras = inner.get("extras") if isinstance(inner.get("extras"), Mapping) else {}
+        top_extras = payload.get("extras") if isinstance(payload.get("extras"), Mapping) else {}
+        extras = {**dict(inner_extras), **dict(top_extras)}
+
+        pin_requested = merged.get("pin_to_map")
+        if pin_requested is None and "pin_to_map" in extras:
+            pin_requested = extras.get("pin_to_map")
+        if pin_requested is None:
+            pin_requested = bool(self.service.config.get("auto_pin_mobile_moments", False))
+        if not bool(pin_requested):
+            return {"pinned": False, "pin_id": "", "pinned_to_map": False, "map_pin_id": "", "skipped": True}
+
+        loc = merged.get("location") if isinstance(merged.get("location"), Mapping) else {}
+        lat = merged.get("lat") if merged.get("lat") is not None else loc.get("latitude", loc.get("lat"))
+        lng = merged.get("lng") if merged.get("lng") is not None else loc.get("longitude", loc.get("lng"))
+        event: dict[str, Any] = {
+            "scope_kind": str(merged.get("scope_kind") or merged.get("scope") or "private").strip().lower(),
+            "role_id": str(merged.get("role_id") or "").strip(),
+            "user_id": str(merged.get("user_id") or "").strip(),
+            "place_id": str(merged.get("place_id") or extras.get("place_id") or "").strip(),
+            "caption": str(merged.get("caption") or "").strip(),
+            "artifact_id": str(merged.get("moment_id") or merged.get("artifact_id") or "").strip(),
+            "taken_at": str(merged.get("taken_at") or "").strip(),
+            "thumb_ref": str(merged.get("thumb_ref") or merged.get("photo_url") or merged.get("file_path") or "").strip(),
+        }
+        if lat is not None and lng is not None:
+            event["lat"] = lat
+            event["lng"] = lng
+        for media_key in (
+            "image_bytes",
+            "bytes",
+            "media_base64",
+            "image_base64",
+            "base64",
+            "data_url",
+            "file_path",
+            "image_path",
+        ):
+            if merged.get(media_key) not in (None, ""):
+                event[media_key] = merged[media_key]
+        res = self.on_photo_generated(event)
+        out = dict(res) if isinstance(res, Mapping) else {"pinned": False}
+        pinned = bool(out.get("pinned", False))
+        pin_id = str(out.get("pin_id") or "")
+        out["pinned"] = pinned
+        out["pin_id"] = pin_id
+        out["pinned_to_map"] = pinned
+        out["map_pin_id"] = pin_id
+        return out
+
+    def _on_cep_role_state_changed(self, payload: Mapping[str, Any] | None = None) -> Any:
+        """CEP v1 ``role.state_changed`` subscriber (sleep, room_hint, room_sync, schedule, role_state, mood)."""
+        if not self._is_enabled_fn() or not isinstance(payload, Mapping):
+            return {"accepted": False}
+        self.invalidate_snapshot_cache()
+        raw_rid = str(payload.get("role_id") or "").strip()
+        map_rid = ""
+        if raw_rid:
+            _, map_rid = self.bind_role_id_mapping(raw_rid)
+        kind = str(payload.get("kind") or payload.get("state_kind") or "").strip().lower()
+        action = str(payload.get("action") or "").strip().lower()
+        if (
+            kind in ("mood", "role_state", "state")
+            or action in ("state.write", "state.maintain")
+            or "mood" in payload
+            or (isinstance(payload.get("state"), Mapping) and bool(payload.get("state")))
+            or (isinstance(payload.get("role_state"), Mapping) and bool(payload.get("role_state")))
+        ):
+            self.invalidate_mood_cache()
+        if kind == "sleep" or "asleep" in payload or "is_sleeping" in payload:
+            return self.on_sleep_state_changed(payload)
+        if kind == "room_sync" or str(payload.get("schema") or "").strip() == ROOM_SYNC_SCHEMA:
+            return self.on_room_sync(payload)
+        if kind == "room_hint" or isinstance(payload.get("room_hint"), Mapping):
+            return self.on_room_hint(payload)
+        if kind == "schedule" or isinstance(payload.get("schedule"), Mapping):
+            nested_sched = payload.get("schedule") if isinstance(payload.get("schedule"), Mapping) else {}
+            sched_ev: dict[str, Any] = {
+                **dict(nested_sched),
+                **{k: v for k, v in payload.items() if k != "schedule" and v is not None},
+            }
+            if raw_rid and not sched_ev.get("role_id"):
+                sched_ev["role_id"] = raw_rid
+            items = sched_ev.get("items")
+            snap: dict[str, Any] | None = None
+            if not (isinstance(items, list) and any(isinstance(it, Mapping) for it in items)):
+                snap = self.get_companion_snapshot(role_id=raw_rid or map_rid)
+                snap_items = snap.get("today_calendar_items")
+                if isinstance(snap_items, list) and snap_items:
+                    sched_ev["items"] = list(snap_items)
+                elif isinstance(snap.get("active_calendar_item"), Mapping) and snap["active_calendar_item"]:
+                    sched_ev["items"] = [dict(snap["active_calendar_item"])]
+            commit_res = self.on_schedule_committed(sched_ev)
+            try:
+                reconcile_snap = dict(snap) if isinstance(snap, Mapping) else self.get_companion_snapshot(role_id=raw_rid or map_rid)
+                if isinstance(payload.get("active_calendar_item"), Mapping) and payload["active_calendar_item"]:
+                    reconcile_snap["active_calendar_item"] = _json_safe_mapping(payload["active_calendar_item"])
+                reconciler = getattr(self.service, "reconcile_authoritative_host_presence", None)
+                if callable(reconciler) and isinstance(reconcile_snap, Mapping):
+                    reconciler(role_id=map_rid or None, snapshot=reconcile_snap)
+            except Exception as exc:
+                logger.debug("Post-schedule authoritative presence reconcile skipped: %s", exc)
+            return {"accepted": True, **commit_res}
+        is_role_state_ev = (
+            kind in ("role_state", "state", "location", "busy")
+            or action in ("state.write", "state.maintain")
+            or isinstance(payload.get("role_state"), Mapping)
+            or bool(str(payload.get("location") or "").strip())
+            or bool(str(payload.get("busy") or "").strip())
+        )
+        if is_role_state_ev:
+            try:
+                snap = self.get_companion_snapshot(role_id=raw_rid or map_rid)
+                merged = dict(snap) if isinstance(snap, Mapping) else {}
+                # Overlay fresher fields carried directly in the CEP v1 event payload
+                ev_rs = payload.get("role_state") if isinstance(payload.get("role_state"), Mapping) else {}
+                ev_loc = str(ev_rs.get("location") or payload.get("location") or "").strip()
+                ev_busy = str(ev_rs.get("busy") or payload.get("busy") or "").strip()
+                ev_mood_sum = str(ev_rs.get("mood_summary") or payload.get("mood_summary") or "").strip()
+                if ev_loc or ev_busy or ev_mood_sum or ev_rs:
+                    rs_doc = dict(merged.get("role_state") or {}) if isinstance(merged.get("role_state"), Mapping) else {}
+                    rs_doc.update(_json_safe_mapping(ev_rs))
+                    if ev_loc:
+                        rs_doc["location"] = ev_loc[:120]
+                        merged["role_state_location"] = ev_loc[:120]
+                    if ev_busy:
+                        rs_doc["busy"] = ev_busy[:240]
+                        merged["role_state_busy"] = ev_busy[:240]
+                    if ev_mood_sum:
+                        rs_doc["mood_summary"] = ev_mood_sum[:240]
+                    if payload.get("revision") is not None:
+                        rs_doc["revision"] = payload["revision"]
+                    merged["role_state"] = rs_doc
+                if isinstance(payload.get("active_calendar_item"), Mapping) and payload["active_calendar_item"]:
+                    merged["active_calendar_item"] = _json_safe_mapping(payload["active_calendar_item"])
+                if isinstance(payload.get("mood"), Mapping) and payload["mood"]:
+                    merged["mood"] = _json_safe_mapping(payload["mood"])
+                reconciler = getattr(self.service, "reconcile_authoritative_host_presence", None)
+                if callable(reconciler):
+                    reconciler(role_id=map_rid or None, snapshot=merged)
+            except Exception as exc:
+                logger.debug("CEP v1 role_state reconcile skipped: %s", exc)
+            return {"accepted": True}
+        if kind == "mood":
+            return {"accepted": True}
+        return {"accepted": True}
+
+    def _on_cep_activity_interaction(self, payload: Mapping[str, Any] | None = None) -> Any:
+        """CEP v1 ``activity.interaction`` subscriber for neutral companion activities."""
+        if not self._is_enabled_fn() or not isinstance(payload, Mapping):
+            return None
+        enriched = dict(payload)
+        inferred_ext = _infer_spatial_extension(enriched)
+        if inferred_ext:
+            enriched.setdefault("extension", inferred_ext)
+            enriched.setdefault("source", inferred_ext)
+            enriched.setdefault("schema", SPATIAL_INTERACTION_SCHEMA)
+        elif str(enriched.get("schema") or "").strip() == CEP_ACTIVITY_SCHEMA:
+            enriched.setdefault("extension", "together")
+            enriched.setdefault("source", "together")
+        return self.on_presence_interaction(enriched)
+
+    def _on_cep_media_generated(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        """CEP v1 ``media.generated`` subscriber for generated scene/companion images."""
+        if not self._is_enabled_fn() or not isinstance(payload, Mapping):
+            return None
+        media_kind = str(payload.get("kind") or payload.get("media_kind") or "image").strip().lower()
+        if media_kind not in ("", "image", "photo", "illustration", "scene_art"):
+            return {"pinned": False, "skipped": True}
+        return self.on_photo_generated(payload)
+
+    def try_register(self, host_api: Any | None = None) -> bool:
+        """Register with ``private_companion`` via CEP v1 pure opt-in hooks (with legacy fallback)."""
+        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
+            return False
+        if host_api is not None:
+            if self.is_connected and self._host_api is host_api:
+                return True
+            if self._host_api is not None:
+                self.unregister(_close_mount=True)
+        else:
+            if self.is_connected:
+                return True
+            if self._host_api is not None:
+                self.unregister(_close_mount=True)
+
+        api = host_api or discover_private_companion_api()
+        if api is None or not self._is_host_api_alive(api):
+            return False
+        caps = self._peer(api)
+        if caps is None:
+            return False
+
+        plugin_obj = self._plugin or self
+        has_cep_v1 = any(
+            caps.get(m) is not None
+            for m in (
+                "register_context_provider",
+                "subscribe_event",
+                "register_gateway_extension",
+                "companion_whisper",
+                "register_ui_extension_card",
+            )
+        )
+        cep_ok = self._register_cep_v1_hooks(caps, plugin_obj) if has_cep_v1 else False
+
+        legacy_ok = False
+        # Only register legacy WorldProvider when host does not expose CEP v1 ContextProviderRegistry
+        # (prevents duplicate context injection on dual-mode hosts while keeping 100% legacy parity).
+        if not self._cep_context_token:
+            register = caps.get("register_world_provider")
+            if register is not None:
+                offered: dict[str, Any] = {
+                    "plugin": plugin_obj,
+                    "get_live_location": self.get_live_location,
+                    "get_planning_places": self.get_planning_places,
+                    "on_schedule_committed": self.on_schedule_committed,
+                    "get_scene_visual_brief": self.get_scene_visual_brief,
+                    "on_photo_generated": self.on_photo_generated,
+                    "poll_proactive_candidates": self.poll_proactive_candidates,
+                    "on_presence_interaction": self.on_presence_interaction,
+                    "on_user_device_context": self.on_user_device_context,
+                    "on_room_hint": self.on_room_hint,
+                    "on_sleep_state_changed": self.on_sleep_state_changed,
+                    "on_room_sync": self.on_room_sync,
+                    "display_name": "陪伴地图 · 世界伴侣",
+                    "priority": 50,
+                    "is_active": lambda: bool(self._is_enabled_fn() and self._is_ready_fn()),
+                    "timeout_seconds": 3.0,
+                }
+                accepted_kwargs = register.filter_kwargs(offered)
+                missing = register.missing_required(1, accepted_kwargs)
+                if not missing:
+                    try:
+                        reg_id = register.call(PLUGIN_ID, **accepted_kwargs)
+                        self._registration_id = str(reg_id)
+                        self._accepted_callbacks = frozenset(k for k in _OPTIONAL_PROVIDER_CALLBACKS if k in accepted_kwargs)
+                        legacy_ok = True
+                    except Exception as exc:
+                        logger.warning("Failed to register WorldProvider with private_companion: %s", exc)
+                else:
+                    logger.debug("register_world_provider requires unsupported params %s", sorted(missing))
+
+        if not cep_ok and not legacy_ok:
+            logger.debug("private_companion detected without CEP v1 or register_world_provider; running standalone")
+            return False
+
+        self._host_api = api
+        self._explicit_host_api = host_api is not None
+        self.clear_caches()
+        if legacy_ok:
+            self._bind_secondary_listeners(caps, plugin_obj)
+
+        try:
+            # Bind optional server-side AMap proxy (NEVER reads or stores raw secrets!), presence & photo autonomy hooks.
+            amap_req = caps.get("world_map_amap_request")
+            amap_avail = caps.get("world_map_amap_proxy_available")
+            hook_kwargs: dict[str, Any] = {
+                "presence_notify_fn": self.notify_host_presence_interaction,
+                "autonomous_photo_moment_fn": self.submit_autonomous_photo_moment,
+            }
+            if amap_req is not None:
+                hook_kwargs["amap_proxy"] = amap_req.fn
+                hook_kwargs["amap_proxy_available_fn"] = amap_avail.fn if amap_avail is not None else (lambda: True)
+            attach = probe_callable(self.service, "attach_hooks")
+            if attach is not None:
+                # Stage II outbound cottage room-sync hook (only when the service declares it).
+                attach.call(**hook_kwargs, room_sync_fn=self.push_room_sync)
+        except Exception as exc:
+            logger.debug("Companion service hook binding skipped: %s", exc)
+
+        # Pull initial live phone device context if phone already reported before map booted.
+        initial_getter = caps.first(("get_device_context", "get_world_map_user_device_context"))
+        if initial_getter is not None and initial_getter.can_call():
+            try:
+                initial_ctx = initial_getter.call()
+                if isinstance(initial_ctx, Mapping) and initial_ctx.get("available"):
+                    self.on_user_device_context(initial_ctx)
+            except Exception as exc:
+                logger.debug("Initial user device context pull skipped: %s", exc)
+
+        # Dynamically pull connected character's real name & profile (zero hardcoded lore!).
+        try:
+            self.sync_role_profile_from_host()
+        except Exception as exc:
+            logger.debug("Initial companion role profile sync skipped: %s", exc)
+
+        # On CEP v1 connections, immediately pull full authoritative snapshot & reconcile
+        # schedule + current indoor room/activity so restarts never miss events!
+        if self._cep_mode:
+            try:
+                self.reconcile_from_host_snapshot(force=True)
+            except Exception as exc:
+                logger.debug("Initial CEP v1 snapshot reconciliation skipped: %s", exc)
+
+        logger.info(
+            "Connected to private_companion (cep_v1=%s, legacy_reg=%s, events=%d, gateway_mount=%s, ui_card=%s)",
+            self._cep_mode,
+            bool(self._registration_id),
+            len(self._cep_event_tokens),
+            bool(self._cep_gateway_token),
+            bool(self._cep_ui_card_token),
+        )
+        return True
+
+    def _bind_secondary_listeners(self, caps: PeerCapabilities, plugin_obj: Any) -> None:
+        """Use dedicated host listener registries for callbacks ``register_world_provider`` did not accept."""
+        if "on_sleep_state_changed" not in self._accepted_callbacks:
+            listen = caps.get("register_sleep_state_listener")
+            if listen is not None and listen.can_call(PLUGIN_ID, self.on_sleep_state_changed, plugin=plugin_obj):
+                try:
+                    self._sleep_listener_token = str(
+                        listen.call(PLUGIN_ID, self.on_sleep_state_changed, plugin=plugin_obj) or ""
+                    )
+                except Exception as exc:
+                    logger.debug("register_sleep_state_listener skipped: %s", exc)
+        if "on_room_hint" not in self._accepted_callbacks:
+            listen_hint = caps.first(("register_room_hint_listener", "register_world_hint_listener"))
+            is_active = lambda: bool(self._is_enabled_fn() and self._is_ready_fn())  # noqa: E731
+            if listen_hint is not None and listen_hint.can_call(
+                PLUGIN_ID, self.on_room_hint, plugin=plugin_obj, is_active=is_active
+            ):
+                try:
+                    self._room_hint_listener_token = str(
+                        listen_hint.call(PLUGIN_ID, self.on_room_hint, plugin=plugin_obj, is_active=is_active) or ""
+                    )
+                    self._room_hint_unreg_name = (
+                        "unregister_room_hint_listener"
+                        if listen_hint.name == "register_room_hint_listener"
+                        else "unregister_world_hint_listener"
+                    )
+                except Exception as exc:
+                    logger.debug("%s skipped: %s", listen_hint.name, exc)
+
+    def get_connected_role_profile(self) -> dict[str, Any]:
+        """Dynamically pull connected character's name, persona, city & private-chat binding."""
+        api = self._host_api or discover_private_companion_api()
+        if api is not None and self._role_profile_cache_ttl_s > 0:
+            cached = self._role_profile_cache
+            if (
+                cached is not None
+                and cached[0] == id(api)
+                and cached[1] == bool(self.is_connected)
+                and (time.monotonic() - cached[2]) < self._role_profile_cache_ttl_s
+            ):
+                return copy.deepcopy(cached[3])
+        profile: dict[str, Any] = {
+            "connected": bool(self.is_connected or api is not None),
+            "role_id": "",
+            "role_name": "",
+            "persona_text": "",
+            "city": "",
+            "world_hint": "",
+            "timezone_mode": "",
+            "effective_role_timezone": "",
+            "private_chat_binding": {
+                "bound": bool(self.is_connected),
+                "platform_label": "私聊会话",
+                "badge_label": "已自动绑定私聊会话" if self.is_connected else "",
+            },
+        }
+        if api is None:
+            return profile
+
+        def _norm_tz_mode(raw: Any) -> str:
+            val = str(raw or "").strip().lower()
+            return val if val in ("follow_user", "role_city") else ""
+
+        caps = self._peer(api)
+        ids = self._identity_kwargs(api)
+
+        def _probe_call(pc: PeerCallable | None, **kwargs: Any) -> Any:
+            if pc is None:
+                return None
+            filtered = pc.filter_kwargs({k: v for k, v in kwargs.items() if v})
+            if pc.missing_required(0, filtered):
+                return None
+            try:
+                res = pc.call(**filtered)
+            except Exception as exc:
+                logger.debug("Role profile probe %s skipped: %s", pc.name, exc)
+                return None
+            return None if discard_awaitable(res) else res
+
+        # 1. Explicit helper methods if exposed by host API (legacy hosts)
+        res = _probe_call(caps.first(("get_role_profile", "get_active_role_profile", "get_persona_profile")), **ids)
+        if isinstance(res, Mapping):
+            profile["role_name"] = str(res.get("name") or res.get("role_name") or res.get("display_name") or "").strip()
+            profile["persona_text"] = str(res.get("persona") or res.get("persona_text") or res.get("bio") or res.get("description") or "").strip()
+            profile["city"] = str(res.get("city") or res.get("location") or "").strip()
+            profile["world_hint"] = str(res.get("world") or res.get("setting") or "").strip()
+            profile["timezone_mode"] = _norm_tz_mode(res.get("timezone_mode") or res.get("role_timezone_mode"))
+            profile["effective_role_timezone"] = str(res.get("effective_role_timezone") or res.get("role_timezone") or "").strip()
+            if res.get("platform_label"):
+                profile["private_chat_binding"]["platform_label"] = str(res["platform_label"]).strip()
+
+        # 2. Plan-A single-source timezone policy (``companion.timezone-policy.v1``) + snapshot identity
+        if not profile["timezone_mode"]:
+            tz_res = _probe_call(caps.first(("get_timezone_policy", "get_role_timezone_policy")), user_id=ids.get("user_id", ""))
+            if isinstance(tz_res, Mapping):
+                profile["timezone_mode"] = _norm_tz_mode(tz_res.get("timezone_mode") or tz_res.get("role_timezone_mode"))
+                if not profile["effective_role_timezone"]:
+                    profile["effective_role_timezone"] = str(tz_res.get("effective_role_timezone") or tz_res.get("role_timezone") or "").strip()
+        if not profile["role_name"] or not profile["timezone_mode"] or not profile["role_id"]:
+            snap_res = _probe_call(caps.get("get_companion_snapshot"), **ids)
+            if isinstance(snap_res, Mapping):
+                host_rid = str(snap_res.get("role_id") or "").strip()
+                if host_rid:
+                    profile["role_id"] = host_rid[:64]
+                    try:
+                        self.bind_role_id_mapping(host_rid)
+                    except Exception:
+                        pass
+                if not profile["role_name"]:
+                    profile["role_name"] = str(snap_res.get("role_name") or "").strip()
+                if not profile["timezone_mode"]:
+                    nested_tz = snap_res.get("timezone_policy") if isinstance(snap_res.get("timezone_policy"), Mapping) else {}
+                    profile["timezone_mode"] = _norm_tz_mode(
+                        snap_res.get("timezone_mode") or snap_res.get("role_timezone_mode") or nested_tz.get("timezone_mode")
+                    )
+                if not profile["effective_role_timezone"]:
+                    profile["effective_role_timezone"] = str(snap_res.get("effective_role_timezone") or snap_res.get("role_timezone") or "").strip()
+
+        # 3. Read-only probe of private_companion V2 configuration_store (zero credentials touched!)
+        controller = getattr(api, "controller", None)
+        runtime = getattr(controller, "runtime", None) if controller is not None else None
+        session = (getattr(controller, "session", None) or getattr(controller, "last_session", None)) if controller is not None else None
+        if runtime is None and session is not None:
+            runtime = getattr(getattr(session, "application", None), "runtime", None)
+        target_ctx = getattr(getattr(session, "profile", None), "target", None) if session is not None else None
+        if target_ctx is not None:
+            platform = str(getattr(target_ctx, "platform", "") or getattr(getattr(target_ctx, "scope", None), "platform", "") or "").strip()
+            platform_map = {
+                "aiocqhttp": "QQ 私聊",
+                "qq_official": "QQ 私聊",
+                "telegram": "Telegram 私聊",
+                "discord": "Discord 私聊",
+                "wechat": "微信私聊",
+                "webchat": "WebChat 私聊",
+            }
+            if platform:
+                label = platform_map.get(platform.lower(), f"{platform} 私聊")
+                profile["private_chat_binding"]["platform"] = platform.lower()
+                profile["private_chat_binding"]["platform_label"] = label
+                profile["private_chat_binding"]["badge_label"] = f"已自动绑定{label}"
+                profile["private_chat_binding"]["bound"] = True
+
+        want = (
+            "role.life.timezone_mode",
+            "role.life.sleep_timezone",
+            "role.life.timezone",
+            "role.profile.name",
+            "role.profile.display_name",
+            "role.profile.nickname",
+            "role.profile.bio",
+            "role.profile.persona",
+            "role.profile.background",
+            "role.profile.city",
+            "role.profile.location",
+            "role.profile.world",
+            "role.profile.appearance_points",
+            "role.profile.timezone_mode",
+            "role.timezone_mode",
+            "schedule.timezone_mode",
+            "companion.timezone_mode",
+            "time.timezone_mode",
+            "role.profile.timezone",
+            "role.timezone",
+        )
+        placeholders = ",".join("?" for _ in want)
+        query_sql = (
+            f"SELECT field_id, value_json FROM configuration_values "
+            f"WHERE field_id IN ({placeholders}) ORDER BY revision DESC LIMIT 30"
+        )
+        rows: Any = ()
+        store = getattr(runtime, "configuration_store", None) or runtime
+        read_all = getattr(store, "read_all", None) if store is not None else None
+        if callable(read_all):
+            try:
+                rows = read_all(query_sql, want)
+            except Exception:
+                rows = ()
+
+        # Direct read-only SQLite fallback when private_companion exposes data_root without read_all
+        if not rows and controller is not None:
+            import sqlite3
+            from pathlib import Path
+
+            data_roots = []
+            for obj in (controller, runtime):
+                dr = getattr(obj, "data_root", None) if obj is not None else None
+                if dr:
+                    data_roots.append(Path(dr))
+            for dr in data_roots:
+                for cand in (dr / "configuration" / "companion-v2.sqlite3", dr / "companion-v2.sqlite3"):
+                    if not cand.is_file():
+                        continue
+                    try:
+                        conn = sqlite3.connect(f"file:{cand}?mode=ro", uri=True, timeout=1.5)
+                        conn.row_factory = sqlite3.Row
+                        try:
+                            conn.execute("PRAGMA busy_timeout=1500")
+                            rows = [dict(r) for r in conn.execute(query_sql, want).fetchall()]
+                        finally:
+                            conn.close()
+                    except Exception:
+                        rows = ()
+                    if rows:
+                        break
+                if rows:
+                    break
+
+        if rows:
+            picked: dict[str, str] = {}
+            for row in rows or ():
+                try:
+                    fid = str(row["field_id"])
+                    raw_val = row["value_json"]
+                except Exception:
+                    continue
+                if fid in picked:
+                    continue
+                try:
+                    parsed = json.loads(raw_val)
+                except Exception:
+                    parsed = str(raw_val or "")
+                val_str = str(parsed or "").strip()
+                if val_str:
+                    picked[fid] = val_str[:800]
+            if not profile["role_name"]:
+                profile["role_name"] = (
+                    picked.get("role.profile.display_name")
+                    or picked.get("role.profile.name")
+                    or picked.get("role.profile.nickname")
+                    or ""
+                )
+            if not profile["city"]:
+                profile["city"] = picked.get("role.profile.city") or picked.get("role.profile.location") or ""
+            if not profile["world_hint"]:
+                profile["world_hint"] = picked.get("role.profile.world") or ""
+            if not profile["timezone_mode"]:
+                for tz_key in (
+                    "role.life.timezone_mode",
+                    "role.profile.timezone_mode",
+                    "role.timezone_mode",
+                    "schedule.timezone_mode",
+                    "companion.timezone_mode",
+                    "time.timezone_mode",
+                ):
+                    norm = _norm_tz_mode(picked.get(tz_key))
+                    if norm:
+                        profile["timezone_mode"] = norm
+                        break
+            if not profile["effective_role_timezone"]:
+                profile["effective_role_timezone"] = (
+                    picked.get("role.life.timezone")
+                    or picked.get("role.life.sleep_timezone")
+                    or picked.get("role.profile.timezone")
+                    or picked.get("role.timezone")
+                    or ""
+                )
+            if not profile["persona_text"]:
+                parts = [
+                    picked[k]
+                    for k in ("role.profile.persona", "role.profile.bio", "role.profile.background", "role.profile.world", "role.profile.appearance_points")
+                    if k in picked
+                ]
+                profile["persona_text"] = "\n".join(parts)[:1800]
+
+        if self._role_profile_cache_ttl_s > 0:
+            self._role_profile_cache = (id(api), bool(self.is_connected), time.monotonic(), copy.deepcopy(profile))
+        return profile
+
+    def get_live_mood(
+        self,
+        user_id: str = "",
+        role_id: str = "",
+        *,
+        _skip_snapshot_probe: bool = False,
+    ) -> dict[str, Any] | None:
+        """Pull secret-free live companion mood from ``private_companion`` (zero hard dependency)."""
+        api = self._host_api or discover_private_companion_api()
+        if api is None:
+            return None
+
+        req_uid = str(user_id or "").strip()
+        req_rid = str(role_id or "").strip()
+        mood_cache_key = (id(api), req_uid, req_rid, bool(_skip_snapshot_probe), self._mood_cache_epoch)
+        if self._mood_cache_ttl_s > 0:
+            hit = self._mood_cache.get(mood_cache_key)
+            if hit is not None and (time.monotonic() - hit[0]) < self._mood_cache_ttl_s:
+                return copy.deepcopy(hit[1])
+
+        def _store_mood(res: dict[str, Any] | None) -> dict[str, Any] | None:
+            if self._mood_cache_ttl_s > 0:
+                if len(self._mood_cache) > 64:
+                    self._mood_cache.clear()
+                self._mood_cache[mood_cache_key] = (time.monotonic(), copy.deepcopy(res))
+            return res
+
+        def _normalize_axes(raw_axes: Any) -> dict[str, float]:
+            if not isinstance(raw_axes, Mapping):
+                return {}
+            out: dict[str, float] = {}
+            alias_pairs = (
+                ("joy", ("joy", "happy", "happiness", "喜")),
+                ("anger", ("anger", "annoyed", "怒")),
+                ("sadness", ("sadness", "sorrow", "sad", "哀")),
+                ("fear", ("fear", "anxious", "anxiety", "惧")),
+            )
+            for canonical, keys in alias_pairs:
+                for k in keys:
+                    if k in raw_axes and raw_axes[k] is not None:
+                        try:
+                            val = float(raw_axes[k])
+                            if val == val:  # finite check
+                                out[canonical] = round(val, 2)
+                                break
+                        except (TypeError, ValueError):
+                            pass
+            return out
+
+        def _extract_mood(payload: Any) -> dict[str, Any] | None:
+            if not isinstance(payload, Mapping):
+                return None
+            nested = payload.get("mood")
+            src: Mapping[str, Any] = nested if isinstance(nested, Mapping) else payload
+            label = str(
+                src.get("mood_label")
+                or src.get("label")
+                or payload.get("mood_label")
+                or ""
+            ).strip()
+            summary = str(
+                src.get("mood_summary")
+                or src.get("summary")
+                or payload.get("mood_summary")
+                or ""
+            ).strip()
+            axes = _normalize_axes(
+                src.get("mood_axes")
+                or src.get("axes")
+                or payload.get("mood_axes")
+            )
+            mood_key = str(
+                (src.get("mood") if isinstance(src.get("mood"), str) else "")
+                or src.get("mood_key")
+                or src.get("dominant_axis")
+                or ""
+            ).strip().lower()
+            intensity = src.get("intensity")
+            if intensity is None:
+                intensity = payload.get("intensity")
+            baseline = src.get("baseline")
+            if baseline is None:
+                baseline = payload.get("baseline")
+            updated_at = str(src.get("updated_at") or payload.get("updated_at") or "").strip() or None
+            if not (label or summary or axes or mood_key):
+                return None
+            if not mood_key and axes:
+                top_axis = max(axes.items(), key=lambda kv: kv[1])[0]
+                mood_key = {
+                    "joy": "happy",
+                    "anger": "annoyed",
+                    "sadness": "sad",
+                    "fear": "anxious",
+                }.get(top_axis, "calm")
+            if not label:
+                label = {
+                    "happy": "开心",
+                    "warm": "暖意",
+                    "calm": "平静",
+                    "sad": "低落",
+                    "anxious": "轻颤",
+                    "annoyed": "微烦",
+                    "focused": "专注",
+                    "smile": "微甜",
+                    "shy": "轻赧",
+                    "thinking": "沉思",
+                }.get(mood_key, "平静")
+            return {
+                "synced": True,
+                "source": "companion_live",
+                "mood": mood_key or "calm",
+                "mood_label": label[:24],
+                "mood_summary": summary[:280],
+                "mood_axes": axes,
+                "baseline": baseline,
+                "intensity": intensity,
+                "updated_at": updated_at,
+                "manual_override": False,
+            }
+
+        caps = self._peer(api)
+        ids = self._identity_kwargs(api, user_id=user_id, role_id=role_id)
+        mood_method_names = (
+            ("get_companion_mood", "get_live_mood", "get_role_profile")
+            if _skip_snapshot_probe
+            else ("get_companion_mood", "get_live_mood", "get_companion_snapshot", "get_role_profile")
+        )
+        public_mood_sources = caps.available(mood_method_names)
+        for pc in public_mood_sources:
+            if pc.name == "get_companion_snapshot":
+                raw = self.get_companion_snapshot(user_id=ids.get("user_id", ""), role_id=ids.get("role_id", ""))
+                parsed = _extract_mood(raw)
+                if parsed is not None:
+                    return _store_mood(parsed)
+                continue
+            filtered = pc.filter_kwargs(ids)
+            if pc.missing_required(0, filtered):
+                continue
+            try:
+                raw = pc.call(**filtered)
+            except Exception as exc:
+                logger.debug("Live mood probe %s skipped: %s", pc.name, exc)
+                continue
+            if discard_awaitable(raw):
+                continue
+            parsed = _extract_mood(raw)
+            if parsed is not None:
+                return _store_mood(parsed)
+        if any(pc.name in ("get_companion_mood", "get_live_mood") for pc in public_mood_sources):
+            # A Plan-A host answered authoritatively (possibly "no mood yet"); never scrape private internals.
+            return _store_mood(None)
+
+        # Legacy hosts only: read-only probe of controller -> session -> application.role_state
+        controller = getattr(api, "controller", None)
+        if controller is not None:
+            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+            app = getattr(session, "application", None) if session is not None else None
+            role_state = getattr(app, "role_state", None) if app is not None else None
+            if role_state is not None:
+                for attr in ("snapshot", "current", "get", "get_state", "latest"):
+                    fn = getattr(role_state, attr, None)
+                    if not callable(fn):
+                        continue
+                    try:
+                        raw = fn()
+                        parsed = _extract_mood(raw)
+                        if parsed is not None:
+                            return _store_mood(parsed)
+                    except Exception:
+                        continue
+        return _store_mood(None)
+
+    def _resolve_bound_identity(self, api: Any, *, user_id: str = "", role_id: str = "") -> tuple[str, str]:
+        """Deterministically resolve ``(user_id, role_id)`` so host snapshots never fall back on blank args."""
+        eff_uid = str(user_id or self._resolved_user_id or "").strip()
+        req_rid = str(role_id or "").strip()
+        eff_rid = self.resolve_host_role_id(req_rid) if req_rid else self.resolve_host_role_id("")
+        if not eff_rid:
+            eff_rid = str(self._resolved_role_id or "").strip()
+        if not eff_rid:
+            try:
+                eff_rid = str(self.service.resolve_canonical_role_id(None) or "").strip()
+            except Exception:
+                eff_rid = ""
+
+        controller = getattr(api, "controller", None) if api is not None else None
+        if controller is not None and (not eff_uid or not eff_rid):
+            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+            profile = getattr(session, "profile", None) if session is not None else None
+            target_ctx = getattr(profile, "target", None) if profile is not None else None
+            if not eff_rid and profile is not None:
+                for attr in ("role_id", "character_id"):
+                    cand = str(getattr(profile, attr, "") or "").strip()
+                    if cand:
+                        eff_rid = cand[:64]
+                        break
+            if target_ctx is not None and not eff_uid:
+                for attr in ("user_id", "sender_id", "owner_id", "target_id", "account_id"):
+                    cand = str(getattr(target_ctx, attr, "") or "").strip()
+                    if cand:
+                        eff_uid = cand[:64]
+                        break
+                if not eff_uid:
+                    scope_obj = getattr(target_ctx, "scope", None)
+                    for attr in ("user_id", "target_id", "owner_id"):
+                        cand = str(getattr(scope_obj, attr, "") or "").strip()
+                        if cand:
+                            eff_uid = cand[:64]
+                            break
+        return eff_uid, eff_rid
+
+    @staticmethod
+    def _invoke_with_identity(fn: Callable[..., Any] | PeerCallable, *, user_id: str, role_id: str) -> Any:
+        """Invoke a host snapshot getter passing ``user_id`` / ``role_id`` exactly when its signature declares them."""
+        pc = fn if isinstance(fn, PeerCallable) else PeerCallable.from_callable(getattr(fn, "__name__", "getter"), fn)
+        wanted: dict[str, Any] = {}
+        if user_id:
+            wanted["user_id"] = user_id
+        if role_id:
+            wanted["role_id"] = role_id
+        filtered = pc.filter_kwargs(wanted)
+        if pc.missing_required(0, filtered):
+            logger.debug("Host getter %s requires unsupported params; skipped", pc.name)
+            return None
+        res = pc.call(**filtered)
+        return None if discard_awaitable(res) else res
+
+    def get_companion_snapshot(self, user_id: str = "", role_id: str = "") -> dict[str, Any]:
+        """Dynamically pull a secret-free companion snapshot (owner identity, schedule, sleep, timezone, mood).
+
+        ZERO hardcoded QQ IDs, ZERO hard imports, 100% standalone-safe when
+        ``astrbot_plugin_private_companion`` is absent.
+        """
+        api = self._host_api or discover_private_companion_api()
+        snap: dict[str, Any] = {
+            "connected": bool(self.is_connected or api is not None),
+            "user_id": "",
+            "role_id": "",
+            "host_role_id": "",
+            "map_role_id": "",
+            "role_name": "",
+            "user_avatar_url": "",
+            "active_schedule": "",
+            "schedule_title": "",
+            "current_activity": "",
+            "schedule_location": "",
+            "schedule_slot_id": "",
+            "sleep_status": "",
+            "is_sleeping": False,
+            "active_sleep_execution": None,
+            "life_lease": None,
+            "active_episode": None,
+            "planned_wake_at": "",
+            "effective_timezone": "",
+            "timezone_mode": "",
+            "active_calendar_item": None,
+            "today_calendar_items": [],
+            "role_state": {},
+            "role_state_location": "",
+            "role_state_busy": "",
+            "weather": None,
+            "mood": None,
+            "today_outfit": "",
+            "room_category": "",
+            "outing_kind": "",
+            "room_hint": None,
+            # Plan-A structured life signals (empty dicts when the host does not expose them)
+            "daily_outfit": {},
+            "last_dream": {},
+            "body_clock": {},
+            "timezone_policy": {},
+            "mood_axes": {},
+            "ui_theme": "",
+        }
+        if api is None:
+            return snap
+
+        req_uid = str(user_id or "").strip()
+        req_rid = str(role_id or "").strip()
+        cache_key = (id(api), req_uid, req_rid)
+        if self._snapshot_cache_ttl_s > 0:
+            hit = self._snapshot_cache.get(cache_key)
+            if hit is not None and (time.monotonic() - hit[0]) < self._snapshot_cache_ttl_s:
+                return copy.deepcopy(hit[1])
+
+        eff_user_id, eff_role_id = self._resolve_bound_identity(api, user_id=user_id, role_id=role_id)
+        eff_key = (id(api), eff_user_id, eff_role_id)
+        if self._snapshot_cache_ttl_s > 0 and eff_key != cache_key:
+            hit = self._snapshot_cache.get(eff_key)
+            if hit is not None and (time.monotonic() - hit[0]) < self._snapshot_cache_ttl_s:
+                return copy.deepcopy(hit[1])
+        if eff_user_id:
+            snap["user_id"] = eff_user_id
+
+        def _merge_structured(raw: Mapping[str, Any]) -> None:
+            for key in ("daily_outfit", "last_dream", "body_clock"):
+                if not snap[key] and isinstance(raw.get(key), Mapping):
+                    snap[key] = _json_safe_mapping(raw[key])
+            # Plan-A ``today_outfit`` may already be the structured daily-outfit record ({local_date, summary, image_id})
+            if not snap["daily_outfit"] and isinstance(raw.get("today_outfit"), Mapping):
+                snap["daily_outfit"] = _json_safe_mapping(raw["today_outfit"])
+            if not snap["timezone_policy"]:
+                nested_tz = raw.get("timezone_policy")
+                if isinstance(nested_tz, Mapping):
+                    snap["timezone_policy"] = _json_safe_mapping(nested_tz)
+                else:
+                    spread = {k: raw[k] for k in _TIMEZONE_POLICY_KEYS if k in raw and raw[k] not in (None, "")}
+                    if spread.get("timezone_mode") or spread.get("effective_role_timezone"):
+                        snap["timezone_policy"] = _json_safe_mapping(spread)
+            if not snap["mood_axes"]:
+                mood_obj = raw.get("mood") if isinstance(raw.get("mood"), Mapping) else {}
+                axes_src = raw.get("mood_axes") if isinstance(raw.get("mood_axes"), Mapping) else mood_obj.get("mood_axes")
+                if isinstance(axes_src, Mapping):
+                    axes: dict[str, float] = {}
+                    for k, v in axes_src.items():
+                        if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) and v == v:
+                            axes[k] = float(v)
+                    snap["mood_axes"] = axes
+
+        def _merge_mapping(raw: Any) -> None:
+            if not isinstance(raw, Mapping):
+                return
+            _merge_structured(raw)
+            if not snap["user_id"]:
+                for key in ("user_id", "owner_user_id", "owner_qq", "qq_id", "owner_id", "target_user_id"):
+                    val = str(raw.get(key) or "").strip()
+                    if val:
+                        snap["user_id"] = val[:64]
+                        break
+            if not snap["role_id"]:
+                val_r = str(raw.get("role_id") or "").strip()
+                if val_r:
+                    snap["role_id"] = val_r[:64]
+            if not snap["role_name"]:
+                val_rn = str(raw.get("role_name") or "").strip()
+                if val_rn:
+                    snap["role_name"] = val_rn[:80]
+            if not snap["ui_theme"]:
+                app_obj = raw.get("appearance") if isinstance(raw.get("appearance"), Mapping) else {}
+                raw_theme = str(
+                    raw.get("ui_theme") or raw.get("theme") or app_obj.get("theme") or ""
+                ).strip().lower()
+                if raw_theme:
+                    snap["ui_theme"] = raw_theme[:40]
+            if not snap["user_avatar_url"]:
+                for key in ("user_avatar_url", "owner_avatar_url"):
+                    val = str(raw.get(key) or "").strip()
+                    if val:
+                        snap["user_avatar_url"] = val[:1024]
+                        break
+            if snap["active_sleep_execution"] is None and isinstance(raw.get("active_sleep_execution"), Mapping):
+                snap["active_sleep_execution"] = dict(raw["active_sleep_execution"])
+                if not snap["planned_wake_at"]:
+                    snap["planned_wake_at"] = str(
+                        snap["active_sleep_execution"].get("planned_wake_at")
+                        or snap["active_sleep_execution"].get("wake_at")
+                        or ""
+                    ).strip()
+            if snap["life_lease"] is None and isinstance(raw.get("life_lease"), Mapping) and raw["life_lease"]:
+                snap["life_lease"] = _json_safe_mapping(raw["life_lease"])
+            if snap["active_episode"] is None:
+                raw_ep = raw.get("active_episode") or raw.get("life_episode")
+                if isinstance(raw_ep, Mapping) and raw_ep:
+                    snap["active_episode"] = _json_safe_mapping(raw_ep)
+            if not snap["effective_timezone"]:
+                tz_pol = raw.get("timezone_policy") if isinstance(raw.get("timezone_policy"), Mapping) else {}
+                tz_val = str(
+                    raw.get("effective_timezone")
+                    or raw.get("effective_role_timezone")
+                    or tz_pol.get("effective_timezone")
+                    or tz_pol.get("effective_role_timezone")
+                    or ""
+                ).strip()
+                if tz_val:
+                    snap["effective_timezone"] = tz_val[:64]
+            if not snap["timezone_mode"]:
+                tz_pol = raw.get("timezone_policy") if isinstance(raw.get("timezone_policy"), Mapping) else {}
+                tm_val = str(
+                    raw.get("timezone_mode")
+                    or raw.get("role_timezone_mode")
+                    or tz_pol.get("timezone_mode")
+                    or tz_pol.get("mode")
+                    or ""
+                ).strip().lower()
+                if tm_val in ("follow_user", "role_city"):
+                    snap["timezone_mode"] = tm_val
+            if snap["active_calendar_item"] is None and isinstance(raw.get("active_calendar_item"), Mapping) and raw["active_calendar_item"]:
+                act_cal = _json_safe_mapping(raw["active_calendar_item"])
+                snap["active_calendar_item"] = act_cal
+                cal_title = str(act_cal.get("title") or "").strip()
+                if cal_title:
+                    if not snap["schedule_title"]:
+                        snap["schedule_title"] = cal_title[:160]
+                    if not snap["active_schedule"]:
+                        snap["active_schedule"] = cal_title[:160]
+                if not snap["schedule_slot_id"]:
+                    cal_id = str(act_cal.get("id") or act_cal.get("slot_id") or "").strip()
+                    if cal_id:
+                        snap["schedule_slot_id"] = cal_id[:64]
+            if not snap["today_calendar_items"] and isinstance(raw.get("today_calendar_items"), (list, tuple)):
+                snap["today_calendar_items"] = [
+                    _json_safe_mapping(x) for x in raw["today_calendar_items"] if isinstance(x, Mapping)
+                ][:48]
+            raw_rs = raw.get("role_state") if isinstance(raw.get("role_state"), Mapping) else None
+            if raw_rs:
+                if not snap["role_state"]:
+                    snap["role_state"] = _json_safe_mapping(raw_rs)
+                if not snap["role_state_location"]:
+                    rs_loc = str(raw_rs.get("location") or "").strip()
+                    if rs_loc:
+                        snap["role_state_location"] = rs_loc[:120]
+                if not snap["role_state_busy"]:
+                    rs_busy = str(raw_rs.get("busy") or "").strip()
+                    if rs_busy:
+                        snap["role_state_busy"] = rs_busy[:240]
+                if "energy" not in snap and raw_rs.get("energy") is not None:
+                    snap["energy"] = raw_rs["energy"]
+            if not snap["role_state_location"]:
+                loc_val = str(raw.get("role_state_location") or raw.get("location") or "").strip()
+                if loc_val:
+                    snap["role_state_location"] = loc_val[:120]
+            if not snap["role_state_busy"]:
+                busy_val = str(raw.get("role_state_busy") or raw.get("busy") or "").strip()
+                if busy_val:
+                    snap["role_state_busy"] = busy_val[:240]
+            if snap["weather"] is None and isinstance(raw.get("weather"), Mapping) and raw["weather"]:
+                snap["weather"] = _json_safe_mapping(raw["weather"])
+            if not snap["active_schedule"]:
+                sched = raw.get("active_schedule") or raw.get("current_schedule") or raw.get("schedule")
+                if isinstance(sched, Mapping):
+                    snap["active_schedule"] = str(
+                        sched.get("title") or sched.get("label") or sched.get("name") or sched.get("activity") or ""
+                    ).strip()[:160]
+                    if not snap["schedule_location"]:
+                        snap["schedule_location"] = str(sched.get("location") or sched.get("place") or "").strip()[:120]
+                    if not snap["schedule_slot_id"]:
+                        snap["schedule_slot_id"] = str(sched.get("slot_id") or sched.get("id") or "").strip()[:64]
+                    if not snap["room_category"] and sched.get("room_category"):
+                        snap["room_category"] = str(sched.get("room_category") or "").strip().lower()[:32]
+                    if not snap["outing_kind"] and sched.get("outing_kind"):
+                        snap["outing_kind"] = str(sched.get("outing_kind") or "").strip().lower()[:32]
+                elif isinstance(sched, str) and sched.strip():
+                    snap["active_schedule"] = sched.strip()[:160]
+            if not snap["schedule_title"]:
+                val = str(raw.get("schedule_title") or "").strip()
+                if val:
+                    snap["schedule_title"] = val[:160]
+            if not snap["current_activity"]:
+                raw_act = raw.get("current_activity") or raw.get("activity")
+                if isinstance(raw_act, Mapping):
+                    snap["current_activity"] = str(
+                        raw_act.get("title") or raw_act.get("label") or raw_act.get("activity") or raw_act.get("detail") or ""
+                    ).strip()[:160]
+                    if not snap["active_schedule"] and snap["current_activity"]:
+                        snap["active_schedule"] = snap["current_activity"]
+                    if not snap["schedule_location"]:
+                        snap["schedule_location"] = str(
+                            raw_act.get("location") or raw_act.get("place_name") or raw_act.get("place_id") or ""
+                        ).strip()[:120]
+                    if not snap["room_category"] and raw_act.get("room_category"):
+                        snap["room_category"] = str(raw_act.get("room_category") or "").strip().lower()[:32]
+                    if not snap["outing_kind"] and raw_act.get("outing_kind"):
+                        snap["outing_kind"] = str(raw_act.get("outing_kind") or "").strip().lower()[:32]
+                else:
+                    val = str(raw_act or "").strip()
+                    if val:
+                        snap["current_activity"] = val[:160]
+            if not snap["room_category"] and raw.get("room_category"):
+                snap["room_category"] = str(raw.get("room_category") or "").strip().lower()[:32]
+            if not snap["outing_kind"] and raw.get("outing_kind"):
+                snap["outing_kind"] = str(raw.get("outing_kind") or "").strip().lower()[:32]
+            if snap["room_hint"] is None and raw.get("room_hint") is not None:
+                rh = raw.get("room_hint")
+                if isinstance(rh, Mapping):
+                    snap["room_hint"] = {
+                        "room": str(rh.get("room") or rh.get("room_id") or "").strip()[:64],
+                        "mood": str(rh.get("mood") or "").strip()[:32],
+                        "surprise": str(rh.get("surprise") or "").strip()[:80],
+                    }
+                elif isinstance(rh, str) and rh.strip():
+                    snap["room_hint"] = {"room": rh.strip()[:64], "mood": "", "surprise": ""}
+            if not snap["schedule_location"]:
+                val = str(raw.get("schedule_location") or "").strip()
+                if val:
+                    snap["schedule_location"] = val[:120]
+            if not snap["schedule_slot_id"]:
+                val = str(raw.get("schedule_slot_id") or "").strip()
+                if val:
+                    snap["schedule_slot_id"] = val[:64]
+            raw_sleep = raw.get("sleep") if isinstance(raw.get("sleep"), Mapping) else None
+            if not snap["sleep_status"]:
+                val = str(
+                    (raw_sleep.get("status") if raw_sleep else "")
+                    or raw.get("sleep_status")
+                    or raw.get("sleep_state")
+                    or ""
+                ).strip()
+                if val:
+                    snap["sleep_status"] = val[:48]
+            if not snap["planned_wake_at"]:
+                pw = str(
+                    (raw_sleep.get("planned_wake_at") if raw_sleep else "")
+                    or raw.get("planned_wake_at")
+                    or ""
+                ).strip()
+                if pw:
+                    snap["planned_wake_at"] = pw
+            if not snap["is_sleeping"] and bool(
+                (raw_sleep.get("is_sleeping") if raw_sleep else False)
+                or raw.get("is_sleeping")
+                or raw.get("sleeping")
+            ):
+                snap["is_sleeping"] = True
+            if snap["mood"] is None and isinstance(raw.get("mood"), Mapping):
+                snap["mood"] = dict(raw["mood"])
+                if "energy" not in snap and raw["mood"].get("energy") is not None:
+                    snap["energy"] = raw["mood"]["energy"]
+            if "energy" not in snap and raw.get("energy") is not None:
+                snap["energy"] = raw.get("energy")
+            if "upcoming_schedule" not in snap and isinstance(raw.get("upcoming_schedule"), list):
+                snap["upcoming_schedule"] = [dict(x) for x in raw["upcoming_schedule"] if isinstance(x, Mapping)][:12]
+            if not snap["today_outfit"]:
+                raw_outfit = raw.get("today_outfit") or raw.get("daily_outfit") or raw.get("outfit")
+                if isinstance(raw_outfit, Mapping):
+                    outfit_parts = [
+                        sanitize_outfit_text(raw_outfit.get(k), 180)
+                        for k in ("name", "label", "summary", "description", "outfit", "top", "bottom", "outerwear", "accessories", "style")
+                    ]
+                    joined = "，".join(p for p in outfit_parts if p)
+                    if joined:
+                        snap["today_outfit"] = joined[:220]
+                elif isinstance(raw_outfit, str) and raw_outfit.strip():
+                    clean_today = sanitize_outfit_text(raw_outfit, 220)
+                    if clean_today:
+                        snap["today_outfit"] = clean_today
+
+        # 1. Explicit public methods on host API (passing deterministically resolved user_id & role_id!)
+        caps = self._peer(api)
+        snapshot_sources = caps.available((
+            "get_companion_snapshot",
+            "get_active_schedule",
+            "get_live_schedule",
+            "get_owner_identity",
+            "get_user_profile",
+            "get_today_outfit",
+        ))
+        has_public_snapshot = any(pc.name == "get_companion_snapshot" for pc in snapshot_sources)
+        for pc in snapshot_sources:
+            try:
+                res = self._invoke_with_identity(pc, user_id=eff_user_id, role_id=eff_role_id)
+                # If host rejected a map-local default alias (e.g. "companion" -> available=False / lease_ctx=None),
+                # retry once with blank role_id so single-target hosts return their canonical subject_id cleanly.
+                if (
+                    pc.name == "get_companion_snapshot"
+                    and eff_role_id
+                    and isinstance(res, Mapping)
+                    and res.get("available") is False
+                    and not str(res.get("role_id") or "").strip()
+                ):
+                    try:
+                        primary_map_rid = str(self.service.resolve_canonical_role_id(None) or "").strip()
+                    except Exception:
+                        primary_map_rid = ""
+                    if eff_role_id == primary_map_rid and eff_role_id not in self._pc_to_map_role_id:
+                        retry_res = self._invoke_with_identity(pc, user_id=eff_user_id, role_id="")
+                        if isinstance(retry_res, Mapping) and (
+                            retry_res.get("available") is not False or retry_res.get("role_id")
+                        ):
+                            res = retry_res
+                _merge_mapping(res)
+            except Exception as exc:
+                logger.debug("Companion snapshot probe %s skipped: %s", pc.name, exc)
+
+        # 2. Read-only probe of V2 configuration_values for owner/user avatar & identity ONLY
+        # (NEVER probe nonexistent field_id='sleep.status'!)
+        controller = getattr(api, "controller", None)
+        if controller is not None and (not snap["user_avatar_url"] or not snap["user_id"]):
+            runtime = getattr(controller, "runtime", None)
+            if runtime is None:
+                session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+                runtime = getattr(getattr(session, "application", None), "runtime", None)
+            store = getattr(runtime, "configuration_store", None) or runtime
+            read_all = getattr(store, "read_all", None) if store is not None else None
+            if callable(read_all):
+                want = (
+                    "user.profile.avatar_url",
+                    "owner.avatar_url",
+                    "owner.user_id",
+                    "owner.qq_id",
+                )
+                placeholders = ",".join("?" for _ in want)
+                sql = (
+                    f"SELECT field_id, value_json FROM configuration_values "
+                    f"WHERE field_id IN ({placeholders}) ORDER BY revision DESC LIMIT 16"
+                )
+                try:
+                    rows = read_all(sql, want)
+                    picked: dict[str, str] = {}
+                    for row in rows or ():
+                        try:
+                            fid = str(row["field_id"])
+                            raw_val = row["value_json"]
+                        except Exception:
+                            continue
+                        if fid in picked:
+                            continue
+                        try:
+                            parsed = json.loads(raw_val)
+                        except Exception:
+                            parsed = str(raw_val or "")
+                        val_str = str(parsed or "").strip()
+                        if val_str:
+                            picked[fid] = val_str[:512]
+                    if not snap["user_avatar_url"]:
+                        snap["user_avatar_url"] = picked.get("user.profile.avatar_url") or picked.get("owner.avatar_url") or ""
+                    if not snap["user_id"]:
+                        snap["user_id"] = picked.get("owner.user_id") or picked.get("owner.qq_id") or ""
+                except Exception:
+                    pass
+
+        if snap["mood"] is None:
+            snap["mood"] = self.get_live_mood(
+                user_id=user_id or snap["user_id"],
+                _skip_snapshot_probe=has_public_snapshot,
+            )
+
+        # 3. Gap-filling read-only probe of application.calendar / role_state / daily_outfit / timezone_policy
+        # (fills missing fields even when a streamlined public get_companion_snapshot() omitted them!)
+        needs_gap_fill = (
+            not snap["active_schedule"]
+            or snap["active_sleep_execution"] is None
+            or not snap["today_outfit"]
+            or not snap["daily_outfit"]
+            or not snap["timezone_policy"]
+            or snap["mood"] is None
+        )
+        if controller is not None and needs_gap_fill:
+            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+            app = getattr(session, "application", None) if session is not None else None
+            if app is not None:
+                role_state = getattr(app, "role_state", None)
+                if role_state is not None:
+                    for attr in ("snapshot", "current", "get_state", "latest"):
+                        fn = getattr(role_state, attr, None)
+                        if callable(fn):
+                            try:
+                                rs = fn()
+                                if isinstance(rs, Mapping):
+                                    _merge_mapping(rs)
+                                    if "energy" in rs and "energy" not in snap:
+                                        snap["energy"] = rs["energy"]
+                                    break
+                            except Exception:
+                                pass
+                cal = getattr(app, "calendar", None)
+                occ_fn = getattr(cal, "occurrences", None) if cal is not None else None
+                if callable(occ_fn) and not snap["active_schedule"]:
+                    try:
+                        occs = occ_fn()
+                        if isinstance(occs, (list, tuple)) and occs:
+                            first = occs[0]
+                            if isinstance(first, Mapping):
+                                _merge_mapping({"active_schedule": first})
+                            else:
+                                title = str(getattr(first, "title", "") or getattr(first, "label", "") or "").strip()
+                                if title:
+                                    snap["active_schedule"] = title[:160]
+                    except Exception:
+                        pass
+                if not snap["today_outfit"] or not snap["daily_outfit"]:
+                    for outfit_owner in (getattr(app, "daily_outfit", None), getattr(app, "outfit_planner", None), app):
+                        fn = getattr(outfit_owner, "today_outfit", None) if outfit_owner is not None else None
+                        if callable(fn):
+                            try:
+                                res = fn()
+                                if isinstance(res, Mapping):
+                                    _merge_mapping({"today_outfit": res, "daily_outfit": res})
+                                elif isinstance(res, str) and res.strip():
+                                    snap["today_outfit"] = res.strip()[:220]
+                                elif res is not None:
+                                    txt = str(
+                                        getattr(res, "summary", "")
+                                        or getattr(res, "description", "")
+                                        or getattr(res, "prompt", "")
+                                        or ""
+                                    ).strip()
+                                    if txt:
+                                        snap["today_outfit"] = txt[:220]
+                                if snap["today_outfit"] or snap["daily_outfit"]:
+                                    break
+                            except Exception:
+                                pass
+                if not snap["timezone_policy"]:
+                    tz_getter = caps.first(("get_timezone_policy", "get_role_timezone_policy")) if caps is not None else None
+                    if tz_getter is not None:
+                        try:
+                            tz_res = self._invoke_with_identity(tz_getter, user_id=eff_user_id, role_id=eff_role_id)
+                            if isinstance(tz_res, Mapping):
+                                _merge_mapping({"timezone_policy": tz_res})
+                        except Exception:
+                            pass
+
+        # Defensive sanitization: discard accidental stringified dict/list reprs in outfit fields
+        snap["today_outfit"] = sanitize_outfit_text(snap.get("today_outfit"), 220)
+        if isinstance(snap.get("daily_outfit"), Mapping) and snap["daily_outfit"]:
+            snap["daily_outfit"] = (
+                sanitize_daily_outfit(snap["daily_outfit"], fallback_text=snap["today_outfit"]) or {}
+            )
+
+        # Derive authoritative sleep boolean & wake time from structured fields
+        sleep_info = extract_sleep_state(snap)
+        snap["is_sleeping"] = bool(sleep_info["is_sleeping"])
+        if sleep_info["planned_wake_at"] and not snap["planned_wake_at"]:
+            snap["planned_wake_at"] = sleep_info["planned_wake_at"]
+        if snap["user_id"]:
+            self._resolved_user_id = snap["user_id"]
+        host_returned_rid = str(snap.get("role_id") or "").strip()
+        if host_returned_rid:
+            # Bind host canonical role_id <-> map world role_id cleanly (eliminates dual-row presence splits)
+            hint_map_rid = req_rid if (req_rid and req_rid != host_returned_rid and self.service.storage.list_worlds(req_rid)) else ""
+            pc_rid, mapped_rid = self.bind_role_id_mapping(host_returned_rid, map_role_id=hint_map_rid)
+            snap["host_role_id"] = pc_rid
+            snap["map_role_id"] = mapped_rid
+            self._resolved_role_id = pc_rid
+        elif eff_role_id:
+            snap["role_id"] = eff_role_id
+            snap["host_role_id"] = eff_role_id
+            snap["map_role_id"] = self.resolve_map_role_id(eff_role_id)
+            self._resolved_role_id = eff_role_id
+        # Enrich mood summary from role_state.mood_summary if live mood missed it
+        rs_mood_sum = str((snap.get("role_state") or {}).get("mood_summary") or "").strip()
+        if rs_mood_sum:
+            if isinstance(snap.get("mood"), dict) and not str(snap["mood"].get("mood_summary") or "").strip():
+                snap["mood"]["mood_summary"] = rs_mood_sum[:240]
+
+        if self._snapshot_cache_ttl_s > 0:
+            ts = time.monotonic()
+            frozen = copy.deepcopy(snap)
+            self._snapshot_cache[cache_key] = (ts, frozen)
+            for alt_key in (
+                eff_key,
+                (id(api), str(snap.get("user_id") or "").strip(), str(snap.get("role_id") or "").strip()),
+                (id(api), str(snap.get("user_id") or "").strip(), str(snap.get("map_role_id") or "").strip()),
+            ):
+                if alt_key != cache_key:
+                    self._snapshot_cache[alt_key] = (ts, copy.deepcopy(frozen))
+            if len(self._snapshot_cache) > 64:
+                self._snapshot_cache = {
+                    k: v for k, v in self._snapshot_cache.items() if (ts - v[0]) < self._snapshot_cache_ttl_s
+                }
+
+        return snap
+
+    def reconcile_from_host_snapshot(
+        self,
+        *,
+        force: bool = False,
+        min_interval_seconds: float = 60.0,
+        snapshot: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Pull full CEP v1 companion snapshot and idempotently reconcile today's schedule & live presence."""
+        if not self._is_enabled_fn():
+            return {"reconciled": False, "reason": "disabled"}
+        now_m = time.monotonic()
+        if not force and snapshot is None and (now_m - self._last_reconcile_mono) < max(5.0, float(min_interval_seconds)):
+            return {"reconciled": False, "reason": "throttled"}
+        self._last_reconcile_mono = now_m
+
+        if snapshot is not None:
+            snap = dict(snapshot)
+        else:
+            self.invalidate_snapshot_cache()
+            snap = self.get_companion_snapshot()
+        if not snap or not snap.get("connected"):
+            return {"reconciled": False, "reason": "disconnected"}
+
+        host_rid = str(snap.get("host_role_id") or snap.get("role_id") or "").strip()
+        map_rid = str(snap.get("map_role_id") or "").strip()
+        if host_rid:
+            _, bound_map = self.bind_role_id_mapping(host_rid, map_role_id=map_rid)
+            map_rid = bound_map or map_rid
+        if not map_rid:
+            map_rid = self.resolve_map_role_id(host_rid)
+
+        schedule_committed = 0
+        raw_items = snap.get("today_calendar_items")
+        items: list[dict[str, Any]] = [
+            dict(it) for it in raw_items if isinstance(it, Mapping)
+        ] if isinstance(raw_items, (list, tuple)) else []
+        active_cal = snap.get("active_calendar_item")
+        if not items and isinstance(active_cal, Mapping) and active_cal:
+            items = [dict(active_cal)]
+
+        if items:
+            sig_parts = [
+                (
+                    str(it.get("id") or ""),
+                    str(it.get("title") or ""),
+                    str(it.get("start_at") or it.get("start") or ""),
+                    str(it.get("end_at") or it.get("end") or ""),
+                    str(it.get("status") or ""),
+                    str(it.get("presence") or ""),
+                )
+                for it in items
+            ]
+            sched_sig = json.dumps(sig_parts, ensure_ascii=False, sort_keys=False)
+            has_stale_auto = False
+            try:
+                _, w_cur, _, _ = self.service.resolve_active_context(role_id=map_rid)
+                auto_unfinished = [
+                    lg
+                    for lg in self.service.storage.list_itinerary_legs(
+                        w_cur.world_id, map_rid, statuses=("planned", "departed", "arrived"), limit=20
+                    )
+                    if str(lg.get("source") or "").strip().lower() == "autonomous_daily"
+                ]
+                has_stale_auto = bool(auto_unfinished)
+            except Exception:
+                has_stale_auto = False
+
+            if force or has_stale_auto or self._last_synced_schedule_sig.get(map_rid) != sched_sig:
+                commit_res = self.service.commit_schedule_items(map_rid, items)
+                schedule_committed = int(commit_res.get("planned_legs") or 0)
+                self._last_synced_schedule_sig[map_rid] = sched_sig
+
+        presence_res: dict[str, Any] = {}
+        reconciler = getattr(self.service, "reconcile_authoritative_host_presence", None)
+        if callable(reconciler):
+            try:
+                presence_res = reconciler(role_id=map_rid, snapshot=snap) or {}
+            except Exception as exc:
+                logger.debug("Authoritative host presence reconcile skipped: %s", exc)
+
+        return {
+            "reconciled": True,
+            "host_role_id": host_rid,
+            "map_role_id": map_rid,
+            "schedule_committed": schedule_committed,
+            "presence_updated": bool(presence_res.get("updated")),
+            "room_id": presence_res.get("room_id", ""),
+            "place_id": presence_res.get("place_id", ""),
+        }
+
+    def get_private_chat_binding(self) -> dict[str, Any]:
+        """Return platform-agnostic private-chat binding metadata for UI badges."""
+        info = self.get_connected_role_profile()
+        return dict(info.get("private_chat_binding") or {
+            "bound": bool(self.is_connected),
+            "platform_label": "私聊会话",
+            "badge_label": "已自动绑定私聊会话" if self.is_connected else "",
+        })
+
+    def sync_role_profile_from_host(self) -> dict[str, Any]:
+        """Apply connected companion's real name onto generic default worlds automatically."""
+        profile = self.get_connected_role_profile()
+        real_name = str(profile.get("role_name") or "").strip()
+        if real_name and real_name != DEFAULT_ROLE_NAME:
+            cur_default = str(self.service.config.get("default_role_name") or "").strip()
+            if not cur_default or cur_default == DEFAULT_ROLE_NAME:
+                self.service.config["default_role_name"] = real_name
+            try:
+                _, world, _, _ = self.service.resolve_active_context()
+                if not world.role_name or world.role_name == DEFAULT_ROLE_NAME:
+                    from dataclasses import replace as _dc_replace
+                    self.service.storage.upsert_world(_dc_replace(world, role_name=real_name))
+            except Exception:
+                pass
+        return profile
+
+    def unregister(self, *, _close_mount: bool = True) -> bool:
+        """Cleanly unregister all CEP v1 and legacy hooks during plugin termination (zero residuals)."""
+        # Always detach server-side AMap proxy, presence notify hook, whisper router, and live phone overlay.
+        detach = probe_callable(self.service, "attach_hooks")
+        if detach is not None:
+            detach.call(
+                amap_proxy=None,
+                amap_proxy_available_fn=lambda: False,
+                presence_notify_fn=None,
+                room_sync_fn=None,
+            )
+        if self._whisper_router is not None:
+            unreg_cep_sc = getattr(self.service, "unregister_cep_scene_chat_handler", None)
+            if callable(unreg_cep_sc):
+                unreg_cep_sc(self._whisper_router)
+            elif getattr(self.service, "_scene_chat_handler", None) is self._whisper_router:
+                reg_sc = getattr(self.service, "register_scene_chat_handler", None)
+                if callable(reg_sc):
+                    reg_sc(None)
+            self._whisper_router = None
+
+        mount = self._gateway_mount
+        self._gateway_mount = None
+        if mount is not None and _close_mount:
+            mount.close()
+
+        self.service.update_user_device_context(None)
+        self.clear_caches()
+
+        api = self._host_api
+        reg_id = self._registration_id
+        cep_ctx_tok = self._cep_context_token
+        cep_ev_tokens = list(self._cep_event_tokens)
+        cep_gw_tok = self._cep_gateway_token
+        cep_card_tok = self._cep_ui_card_token
+
+        has_any_reg = bool(reg_id or cep_ctx_tok or cep_ev_tokens or cep_gw_tok or cep_card_tok)
+        if api is None or not has_any_reg:
+            self._host_api = None
+            self._caps = None
+            self._cep_mode = False
+            self._cep_context_token = ""
+            self._cep_event_tokens.clear()
+            self._cep_gateway_token = ""
+            self._cep_ui_card_token = ""
+            return False
+
+        caps = self._peer(api)
+        self._registration_id = None
+        self._host_api = None
+        self._explicit_host_api = False
+        self._accepted_callbacks = frozenset()
+        self._cep_mode = False
+        self._cep_context_token = ""
+        self._cep_event_tokens.clear()
+        self._cep_gateway_token = ""
+        self._cep_ui_card_token = ""
+        room_hint_unreg = self._room_hint_unreg_name or "unregister_room_hint_listener"
+        self._room_hint_unreg_name = ""
+
+        unregistered_any = False
+
+        # 1. Cleanly unregister CEP v1 hooks (zero residual state on host)
+        if caps is not None:
+            if cep_ctx_tok:
+                unreg_ctx = caps.get("unregister_context_provider")
+                if unreg_ctx is not None and unreg_ctx.can_call(cep_ctx_tok):
+                    try:
+                        unregistered_any = bool(unreg_ctx.call(cep_ctx_tok)) or unregistered_any
+                    except Exception as exc:
+                        logger.debug("unregister_context_provider error ignored: %s", exc)
+            if cep_ev_tokens:
+                unsub_ev = caps.get("unsubscribe_event")
+                if unsub_ev is not None:
+                    for _topic, ev_tok in cep_ev_tokens:
+                        if unsub_ev.can_call(ev_tok):
+                            try:
+                                unregistered_any = bool(unsub_ev.call(ev_tok)) or unregistered_any
+                            except Exception as exc:
+                                logger.debug("unsubscribe_event error ignored: %s", exc)
+            if cep_gw_tok:
+                unreg_gw = caps.get("unregister_gateway_extension")
+                if unreg_gw is not None and unreg_gw.can_call(cep_gw_tok):
+                    try:
+                        unregistered_any = bool(unreg_gw.call(cep_gw_tok)) or unregistered_any
+                    except Exception as exc:
+                        logger.debug("unregister_gateway_extension error ignored: %s", exc)
+            if cep_card_tok:
+                unreg_card = caps.get("unregister_ui_extension_card")
+                if unreg_card is not None and unreg_card.can_call(cep_card_tok):
+                    try:
+                        unregistered_any = bool(unreg_card.call(cep_card_tok)) or unregistered_any
+                    except Exception as exc:
+                        logger.debug("unregister_ui_extension_card error ignored: %s", exc)
+
+        # 2. Cleanly unregister legacy secondary listeners & WorldProvider
+        for token_attr, unreg_name in (
+            ("_sleep_listener_token", "unregister_sleep_state_listener"),
+            ("_room_hint_listener_token", room_hint_unreg),
+        ):
+            token = getattr(self, token_attr, "")
+            setattr(self, token_attr, "")
+            unreg_listener = caps.get(unreg_name) if (caps is not None and token) else None
+            if unreg_listener is not None and unreg_listener.can_call(token):
+                try:
+                    unreg_listener.call(token)
+                except Exception as exc:
+                    logger.debug("%s error ignored: %s", unreg_name, exc)
+        unreg = caps.get("unregister_world_provider") if (caps is not None and reg_id) else None
+        self._caps = None
+        if unreg is not None and unreg.can_call(reg_id):
+            try:
+                unregistered_any = bool(unreg.call(reg_id)) or unregistered_any
+            except Exception as exc:
+                logger.debug("unregister_world_provider error ignored: %s", exc)
+        return unregistered_any
+
+    async def aclose(self) -> bool:
+        """Async teardown for ``terminate()``: unregisters all hooks and closes proxy sessions."""
+        mount = self._gateway_mount
+        res = self.unregister(_close_mount=False)
+        if mount is not None:
+            await mount.aclose()
+        return res
+
+    # ------------------------------------------------- Callback (A): Location
+    @staticmethod
+    def _extract_scope_and_role(
+        request: Any = None,
+        *,
+        scope: str | None = None,
+    ) -> tuple[str, str | None]:
+        """Extract ``(scope_kind, role_id)`` across CEP v1 kwargs, flat dicts, and V2 context objects."""
+        req: dict[str, Any] = dict(request) if isinstance(request, Mapping) else {}
+
+        def _unwrap_scope(val: Any) -> str:
+            if val is None:
+                return ""
+            inner = getattr(val, "value", val)
+            text = str(inner or "").strip().lower()
+            if not text:
+                return ""
+            if "group" in text:
+                return "group"
+            if "private" in text or "direct" in text or "friend" in text:
+                return "private"
+            return text
+
+        resolved_scope = _unwrap_scope(scope)
+        if not resolved_scope:
+            resolved_scope = _unwrap_scope(req.get("scope_kind")) or _unwrap_scope(req.get("scope"))
+        if not resolved_scope:
+            ctx_obj = req.get("context") if req else request
+            if ctx_obj is not None and not isinstance(ctx_obj, Mapping):
+                ctx_scope = getattr(ctx_obj, "scope", None)
+                resolved_scope = (
+                    _unwrap_scope(getattr(ctx_scope, "kind", None))
+                    or _unwrap_scope(ctx_scope)
+                    or _unwrap_scope(getattr(ctx_obj, "scope_kind", None))
+                )
+        if not resolved_scope:
+            ck = str(req.get("context_key") or "").strip().lower()
+            if ck.startswith("group:"):
+                resolved_scope = "group"
+        scope_kind = "group" if resolved_scope == "group" else "private"
+
+        role_id_str = str(req.get("role_id") or "").strip()
+        if not role_id_str:
+            ctx_obj = req.get("context") if req else request
+            if ctx_obj is not None and not isinstance(ctx_obj, Mapping):
+                rb = getattr(ctx_obj, "role_binding", None)
+                role_ref = getattr(rb, "role", None) if rb is not None else None
+                cand = (
+                    getattr(role_ref, "subject_id", None)
+                    or getattr(role_ref, "role_id", None)
+                    or getattr(role_ref, "id", None)
+                    or ""
+                )
+                role_id_str = str(cand or "").strip()
+        return scope_kind, (role_id_str or None)
+
+    @staticmethod
+    def _filter_prompt_context_for_scope(prompt_ctx: Mapping[str, Any], *, is_group: bool) -> dict[str, Any]:
+        if not is_group:
+            return dict(prompt_ctx)
+        return {
+            k: v
+            for k, v in prompt_ctx.items()
+            if k in _GROUP_ALLOWED_PROMPT_KEYS and k not in _GROUP_FORBIDDEN_CONTEXT_KEYS
+        }
+
+    @staticmethod
+    def _build_compact_location_summary(
+        *,
+        snap: Any,
+        local_time_paren: str,
+        w_cond: str,
+        w_temp: float,
+        transit_out: Mapping[str, Any] | None,
+        is_group: bool,
+    ) -> str:
+        """Build a concise one-line Chinese spatial summary (strictly group-safe)."""
+        temp_s = f"{int(round(w_temp))}°C"
+        loc_parts = [p for p in (snap.city, snap.place_name) if p]
+        loc_str = "·".join(dict.fromkeys(loc_parts)) if loc_parts else (snap.place_name or "当前世界")
+        if transit_out is not None:
+            from_n = str(transit_out.get("from_place_name") or snap.place_name or "").strip()
+            to_n = str(transit_out.get("to_place_name") or "").strip()
+            m_lbl = str(transit_out.get("mode_label") or "出行").strip()
+            eta = transit_out.get("eta_minutes")
+            prog = transit_out.get("progress_pct")
+            eta_s = f"约{eta}分钟" if eta is not None else ""
+            prog_s = f"{prog}%" if prog is not None else ""
+            detail = " ".join(x for x in (eta_s, prog_s) if x)
+            base = f"正从{from_n}{m_lbl}前往{to_n}" + (f"（{detail}）" if detail else "")
+            line = f"{base}，{w_cond} {temp_s}"
+        else:
+            room_part = f"（{snap.room_name}）" if snap.room_name else ""
+            act_part = f"，{_truncate_chars(snap.activity, 18)}" if snap.activity else ""
+            time_part = f"，{local_time_paren}" if local_time_paren else ""
+            line = f"在{loc_str}{room_part}{time_part}，{w_cond} {temp_s}{act_part}"
+        if not is_group:
+            priv_bits: list[str] = []
+            if bool(snap.co_present):
+                priv_bits.append("与你同在")
+            if isinstance(snap.distance_arc, Mapping):
+                dk = snap.distance_arc.get("distance_km")
+                if isinstance(dk, (int, float)):
+                    priv_bits.append(f"相距{round(float(dk), 1)}km")
+            if priv_bits:
+                line = f"{line}（{'，'.join(priv_bits)}）"
+        return _truncate_chars(line, 110)
+
+    def _compute_location_state(
+        self,
+        request: Any = None,
+        *,
+        scope: str | None = None,
+        prompt_max_tokens: int = 120,
+    ) -> dict[str, Any]:
+        scope_kind, role_id = self._extract_scope_and_role(request, scope=scope)
+        is_group = scope_kind == "group"
+
+        _, world, presence, place = self.service.resolve_active_context(role_id=role_id)
+        snap = self.service._build_snapshot_sync(
+            world=world,
+            presence=presence,
+            place=place,
+            scope_kind=scope_kind,
+        )
+        time_info = get_local_time_info(snap.timezone)
+        local_time_paren = str(time_info["local_time_paren"])
+
+        w_cond = str(snap.weather.get("condition") or "晴朗")
+        w_temp = round(float(snap.weather.get("temperature_c", 15.0)), 1)
+        fresh_presence_slice = (
+            presence.last_slice_text
+            if (
+                presence.last_slice_text
+                and is_ambient_slice_fresh(
+                    presence.last_slice_at,
+                    effective_tz=snap.timezone,
+                    current_solar_phase=snap.solar_phase,
+                )
+            )
+            else ""
+        )
+        fresh_log_slice = ""
+        if not fresh_presence_slice and snap.place_logs:
+            top_log = snap.place_logs[0]
+            if top_log.get("slice_text") and is_ambient_slice_fresh(
+                top_log.get("arrived_at"),
+                effective_tz=snap.timezone,
+                current_solar_phase=snap.solar_phase,
+            ):
+                fresh_log_slice = str(top_log.get("slice_text") or "")
+        recent_slice = fresh_presence_slice or fresh_log_slice
+
+        transit_out: dict[str, Any] | None = None
+        if snap.status == "commuting" and isinstance(snap.transit, dict):
+            raw_prog = float(snap.transit.get("progress", 0.0) or 0.0)
+            prog_pct = max(0, min(100, int(round(raw_prog * 100.0))))
+            from_name = str(snap.transit.get("from_place_name") or snap.place_name or "")
+            phase_label = str(snap.transit.get("phase_label") or "")
+            if not phase_label:
+                t_m = str(snap.transit.get("mode") or "walk").lower()
+                if t_m == "flight":
+                    phase_label = "登机起飞" if raw_prog < 0.12 else ("准备降落" if raw_prog > 0.88 else "巡航中")
+                else:
+                    phase_label = "行进中"
+            transit_out = {
+                "mode": snap.transit.get("mode", "walk"),
+                "mode_label": snap.transit.get("mode_label", "步行"),
+                "from_place_id": snap.transit.get("from_place_id", ""),
+                "from_place_name": from_name,
+                "to_place_id": snap.transit.get("to_place_id", ""),
+                "to_place_name": snap.transit.get("to_place_name", ""),
+                "progress": raw_prog,
+                "progress_pct": prog_pct,
+                "eta_minutes": snap.transit.get("eta_minutes", 1),
+                "eta_at": snap.transit.get("eta_at", ""),
+                "transit_phase": str(snap.transit.get("transit_phase") or ("cruise" if snap.transit.get("mode") == "flight" else "en_route")),
+                "phase_label": phase_label,
+                "realism_level": snap.transit.get("realism_level", 1),
+                "is_multi_day": bool(snap.transit.get("is_multi_day", False)),
+                "current_day": int(snap.transit.get("current_day", 1) or 1),
+                "total_days": int(snap.transit.get("total_days", 1) or 1),
+                "journey_progress_label": str(snap.transit.get("journey_progress_label") or ""),
+            }
+
+        all_places = self.service.storage.list_places(world.world_id)
+        discovered_ids = resolve_discovered_place_ids(
+            all_places,
+            existing_ids=world.discovered_place_ids,
+            current_place_id=place.place_id,
+        )
+        undiscovered_count = sum(
+            1
+            for p in all_places
+            if not is_place_discovered(
+                p,
+                world_familiarity=world.world_familiarity,
+                discovered_place_ids=discovered_ids,
+            )
+        )
+        anti_spoiler_hint = build_anti_spoiler_hint(
+            world.world_familiarity,
+            undiscovered_count=undiscovered_count,
+        )
+
+        indoor_space = (
+            self.service.storage.get_indoor_space(place.indoor_space_id)
+            if place.indoor_space_id
+            else None
+        )
+        active_room = (
+            indoor_space.find_room(snap.room_id)
+            if indoor_space is not None and snap.room_id
+            else (indoor_space.rooms[0] if indoor_space is not None and indoor_space.rooms else None)
+        )
+        recent_change_getter = getattr(self.service, "get_recent_room_change", None)
+        recent_room_change = (
+            str(recent_change_getter(world.role_id, world.world_id) or "")
+            if callable(recent_change_getter)
+            else ""
+        )
+
+        tz_mode = self.service._effective_timezone_mode()
+        past_visit_getter = getattr(self.service, "get_cached_past_visit_hint", None)
+        past_visit_hint = (
+            ""
+            if is_group
+            else (
+                str(
+                    past_visit_getter(
+                        role_id=world.role_id,
+                        world_id=world.world_id,
+                        place_id=place.place_id,
+                        scope_kind=scope_kind,
+                    )
+                    or ""
+                )
+                if callable(past_visit_getter)
+                else ""
+            )
+        )
+        prompt_raw = build_world_live_context(
+            snap=snap,
+            place=place,
+            local_time_label=local_time_paren,
+            indoor_space=indoor_space if transit_out is None else None,
+            active_room=active_room if transit_out is None else None,
+            nearby_places=all_places,
+            recent_room_change=recent_room_change,
+            recent_slice=recent_slice,
+            transit_out=transit_out,
+            world_familiarity=world.world_familiarity,
+            scope_kind=scope_kind,
+            timezone_mode=tz_mode,
+            past_visit=past_visit_hint,
+            max_tokens=prompt_max_tokens,
+        )
+        prompt_ctx = self._filter_prompt_context_for_scope(
+            compact_prompt_context(prompt_raw, max_tokens=prompt_max_tokens),
+            is_group=is_group,
+        )
+        compact_summary = self._build_compact_location_summary(
+            snap=snap,
+            local_time_paren=local_time_paren,
+            w_cond=w_cond,
+            w_temp=w_temp,
+            transit_out=transit_out,
+            is_group=is_group,
+        )
+        visual_brief = build_scene_visual_brief_text(
+            snap=snap,
+            place=place,
+            indoor_space=indoor_space,
+            active_room=active_room,
+            max_chars=80,
+        ) or _truncate_chars(f"{snap.city}{snap.place_name}，{w_cond}", 80)
+
+        return {
+            "scope_kind": scope_kind,
+            "is_group": is_group,
+            "world": world,
+            "snap": snap,
+            "place": place,
+            "local_time_paren": local_time_paren,
+            "w_cond": w_cond,
+            "w_temp": w_temp,
+            "recent_slice": recent_slice,
+            "transit_out": transit_out,
+            "discovered_ids": discovered_ids,
+            "anti_spoiler_hint": anti_spoiler_hint,
+            "prompt_ctx": prompt_ctx,
+            "summary": compact_summary,
+            "visual_brief": visual_brief,
+        }
+
+    def _get_cep_context(
+        self,
+        request: Any = None,
+        *,
+        scope: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Compact CEP v1 ``ContextProvider`` callback (strictly <= 120 tokens, strict group privacy)."""
+        if not self._is_enabled_fn():
+            return None
+        state = self._compute_location_state(request, scope=scope, prompt_max_tokens=72)
+        summary = _truncate_chars(state["summary"], 64)
+        prompt_ctx = dict(state["prompt_ctx"])
+        out = {"summary": summary, "prompt_context": prompt_ctx}
+        if estimate_compact_tokens(out) > 120:
+            # Drop optional lowest-priority fields deterministically until strictly <= 120 tokens
+            drop_order = (
+                "nearby",
+                "rooms",
+                "furniture",
+                "recent_room_change",
+                "recent_slice",
+                "past_visit",
+                "user_weather",
+                "user_city",
+                "user_live_context",
+                "user_home",
+                "distance_to_user_km",
+                "timezone_diff_hours",
+                "tz_diff_h",
+                "co_present",
+                "activity",
+                "weather",
+                "local_time",
+                "room",
+            )
+            for drop_k in drop_order:
+                if estimate_compact_tokens(out) <= 120:
+                    break
+                if drop_k in prompt_ctx:
+                    prompt_ctx.pop(drop_k, None)
+            if estimate_compact_tokens(out) > 120:
+                for lim in (48, 36, 28, 20):
+                    out["summary"] = _truncate_chars(summary, lim)
+                    if estimate_compact_tokens(out) <= 120:
+                        break
+            if estimate_compact_tokens(out) > 120:
+                for k in list(prompt_ctx.keys()):
+                    if k not in ("place", "city"):
+                        prompt_ctx.pop(k, None)
+                    if estimate_compact_tokens(out) <= 120:
+                        break
+        return out
+
+    def _get_cep_visual_brief(
+        self,
+        request: Any = None,
+        *,
+        scope: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Compact CEP v1 ``get_visual_brief`` callback (non-empty ``<= 80`` chars)."""
+        if not self._is_enabled_fn():
+            return None
+        res = self.get_scene_visual_brief(request, scope=scope)
+        if not isinstance(res, Mapping):
+            return None
+        brief = _truncate_chars(str(res.get("brief") or res.get("summary") or "").strip(), 80)
+        if not brief:
+            brief = _truncate_chars(str(res.get("place_name") or "当前场景"), 80)
+        return {"summary": brief}
+
+    def get_live_location(
+        self,
+        request: Mapping[str, Any] | None = None,
+        *,
+        scope: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return ``companion.world-location.v1`` Single-Source-of-Truth location snapshot."""
+        if not self._is_enabled_fn():
+            return None
+        state = self._compute_location_state(request, scope=scope, prompt_max_tokens=120)
+        is_group = state["is_group"]
+        world = state["world"]
+        snap = state["snap"]
+        w_cond = state["w_cond"]
+        w_temp = state["w_temp"]
+
+        payload: dict[str, Any] = {
+            "schema": LOCATION_SCHEMA,
+            "summary": state["summary"],
+            "visual_brief": state["visual_brief"],
+            "world_id": snap.world_id,
+            "world_mode": snap.world_mode,
+            "place_id": snap.place_id,
+            "place_name": snap.place_name,
+            "place_kind": snap.place_kind,
+            "indoor_or_outdoor": snap.indoor_or_outdoor,
+            "floor_id": snap.floor_id,
+            "floor_label": snap.floor_label,
+            "room_id": snap.room_id,
+            "room_name": snap.room_name,
+            "city": snap.city,
+            "region": snap.region,
+            "latitude": snap.latitude,
+            "longitude": snap.longitude,
+            "timezone": snap.timezone,
+            "timezone_mode": self.service._effective_timezone_mode(),
+            "local_time": state["local_time_paren"],
+            "weather": {
+                "condition": w_cond,
+                "code": str(snap.weather.get("code") or "clear"),
+                "temperature_c": w_temp,
+                "humidity_pct": int(snap.weather.get("humidity_pct", 60)),
+                "solar_phase": snap.solar_phase,
+            },
+            "status": snap.status,
+            "activity": snap.activity,
+            "transit": state["transit_out"],
+            "queued_next_place_id": snap.queued_next_place_id,
+            "queued_next_place_name": snap.queued_next_place_name,
+            "familiarity_label": snap.familiarity_label,
+            "world_familiarity": world.world_familiarity,
+            "world_familiarity_label": WORLD_FAMILIARITY_LABELS.get(world.world_familiarity, "大致熟知"),
+            "discovered_place_ids": state["discovered_ids"],
+            "anti_spoiler_hint": state["anti_spoiler_hint"],
+            "recent_slice": state["recent_slice"],
+            "prompt_context": state["prompt_ctx"],
+        }
+
+        # PRIVACY RED LINE: strip private user-relative fields in group scope!
+        if not is_group:
+            payload["co_present"] = bool(snap.co_present)
+            if isinstance(snap.distance_arc, dict):
+                payload["distance_to_user_km"] = snap.distance_arc.get("distance_km")
+                payload["timezone_diff_hours"] = snap.distance_arc.get("timezone_diff_hours")
+        else:
+            for forbidden_k in _GROUP_FORBIDDEN_CONTEXT_KEYS:
+                payload.pop(forbidden_k, None)
+
+        return payload
+
+    # ------------------------------------------ Callback (B): Planning Places
+    def get_planning_places(self, request: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+        """Return at most 15 places for ``companion_v2/agenda`` schedule planning."""
+        if not self._is_enabled_fn():
+            return []
+        req = dict(request or {})
+        role_id = str(req.get("role_id") or "") or None
+        limit = max(1, min(15, int(req.get("limit") or 15)))
+        _, world, _, _ = self.service.resolve_active_context(role_id=role_id)
+        places = self.service.storage.list_places(world.world_id)
+        return [
+            {
+                "place_id": p.place_id,
+                "name": p.name,
+                "city": p.city,
+                "kind": p.kind,
+                "summary": _truncate_chars(p.summary or p.subtitle, 60),
+                "fog_state": p.fog_state,
+            }
+            for p in places[:limit]
+        ]
+
+    def get_task_model_route(
+        self,
+        kind: str = "image.prompt_authoring",
+        *,
+        user_id: str = "",
+    ) -> dict[str, Any]:
+        """Safely read private_companion's configured task model route (secret-free)."""
+        api = self._host_api or discover_private_companion_api()
+        route_kind = str(kind or "image.prompt_authoring").strip()
+        if api is None:
+            return {"connected": False, "kind": route_kind, "provider": "", "fallback": ""}
+        resolver = probe_callable(api, "task_model_route")
+        if resolver is None:
+            return {"connected": bool(self.is_connected), "kind": route_kind, "provider": "", "fallback": ""}
+        uid = str(user_id or "").strip()
+        if not uid:
+            try:
+                snap = self.get_companion_snapshot()
+                uid = str((snap or {}).get("user_id") or "").strip()
+            except Exception:
+                uid = ""
+        if not resolver.can_call(uid, route_kind):
+            return {"connected": bool(self.is_connected), "kind": route_kind, "provider": "", "fallback": ""}
+        try:
+            res = resolver.call(uid, route_kind)
+            if isinstance(res, Mapping):
+                return {
+                    "connected": True,
+                    "kind": route_kind,
+                    "provider": str(res.get("provider") or "").strip(),
+                    "fallback": str(res.get("fallback") or "").strip(),
+                }
+        except Exception as exc:
+            logger.debug("private_companion task_model_route(%s) skipped: %s", route_kind, exc)
+        return {"connected": bool(self.is_connected), "kind": route_kind, "provider": "", "fallback": ""}
+
+    async def notify_host_presence_interaction(self, **event: Any) -> bool:
+        """Best-effort notification to private_companion when WebUI joins/observes."""
+        api = self._host_api or discover_private_companion_api()
+        if api is None:
+            return False
+        payload = {
+            "plugin_id": PLUGIN_ID,
+            **{k: v for k, v in event.items() if v is not None},
+        }
+        if "status" not in payload:
+            act = str(payload.get("action") or "").strip().lower()
+            if act in ("itinerary_departed", "routine_departed", "departed"):
+                payload["status"] = "departed"
+            elif act in ("itinerary_arrived", "arrived"):
+                payload["status"] = "arrived"
+            elif act in ("join", "co_present") or payload.get("co_present") is True:
+                payload["status"] = "co_present"
+            elif act in ("observe", "leave", "alone"):
+                payload["status"] = "alone"
+            else:
+                payload["status"] = "idle"
+        caps = self._peer(api)
+        for pc in caps.available(("on_map_presence_changed", "notify_world_presence", "record_world_presence_event")):
+            if not pc.can_call_with_payload(payload):
+                logger.debug("Host presence notify %s declares incompatible params; skipped", pc.name)
+                continue
+            try:
+                await settle_awaitable(pc.call_with_payload(payload), timeout=2.0)
+                return True
+            except Exception as exc:
+                logger.debug("Host presence notify %s skipped: %s", pc.name, exc)
+
+        # Field-scoped role_state overlay: ``push_role_state(provider_id, *, plugin, location, busy, ...)``
+        push = caps.get("push_role_state")
+        if push is None:
+            return False
+        place_name = str(payload.get("place_name") or "").strip()
+        room_name = str(payload.get("room_name") or "").strip()
+        location = f"{place_name} · {room_name}" if (place_name and room_name and room_name not in place_name) else (place_name or room_name)
+        busy = str(payload.get("activity") or payload.get("status_line") or "").strip()
+        overlay: dict[str, Any] = {
+            "plugin": self._plugin or self,
+            "mode": "override",
+            "display_name": "陪伴地图",
+            "user_id": str(payload.get("user_id") or self._resolved_user_id or ""),
+            "role_id": str(payload.get("role_id") or self._resolved_role_id or ""),
+        }
+        if location:
+            overlay["location"] = location[:120]
+        if busy:
+            overlay["busy"] = busy[:120]
+        if "location" not in overlay and "busy" not in overlay:
+            return False
+        provider_first = bool(push.positional_names) and push.positional_names[0] == "provider_id"
+        try:
+            if provider_first:
+                if not push.can_call(PLUGIN_ID, **overlay):
+                    return False
+                res = push.call(PLUGIN_ID, **overlay)
+            else:
+                legacy_doc = {
+                    "source": PLUGIN_ID,
+                    "place_name": place_name,
+                    "room_name": room_name,
+                    "activity": busy or str(payload.get("action") or ""),
+                    "co_present": bool(payload.get("co_present", False)),
+                }
+                if not push.can_call_with_payload(legacy_doc):
+                    return False
+                res = push.call_with_payload(legacy_doc)
+            await settle_awaitable(res, timeout=2.0)
+            return True
+        except Exception as exc:
+            logger.debug("Host push_role_state overlay skipped: %s", exc)
+        return False
+
+    # --------------------------------------- Callback (C): Schedule Committed
+    def on_schedule_committed(self, event: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Receive committed schedule items and deduplicate consecutive identical blocks."""
+        if not self._is_enabled_fn():
+            return {"accepted": False, "planned_legs": 0, "deduplicated": 0}
+        self.invalidate_snapshot_cache()
+        ev = dict(event or {})
+        role_id = self.service.resolve_canonical_role_id(str(ev.get("role_id") or "") or None)
+        raw_items = ev.get("items") or []
+        items = [dict(i) for i in raw_items if isinstance(i, Mapping)]
+        return self.service.commit_schedule_items(role_id, items)
+
+    # --------------------------------------- Callback (D): Scene Visual Brief
+    def get_scene_visual_brief(
+        self,
+        request: Mapping[str, Any] | None = None,
+        *,
+        scope: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return ``companion.world-visual-brief.v1`` with ``brief`` strictly <= 80 chars."""
+        if not self._is_enabled_fn():
+            return None
+        scope_kind, role_id = self._extract_scope_and_role(request, scope=scope)
+        _, world, presence, place = self.service.resolve_active_context(role_id=role_id)
+        snap = self.service._build_snapshot_sync(
+            world=world, presence=presence, place=place, scope_kind=scope_kind
+        )
+        w_code = str(snap.weather.get("code") or "clear")
+        w_cond = str(snap.weather.get("condition") or "晴朗")
+        indoor_space = (
+            self.service.storage.get_indoor_space(place.indoor_space_id)
+            if place.indoor_space_id
+            else None
+        )
+        active_room = (
+            indoor_space.find_room(snap.room_id)
+            if indoor_space is not None and snap.room_id
+            else (indoor_space.rooms[0] if indoor_space is not None and indoor_space.rooms else None)
+        )
+        brief = build_scene_visual_brief_text(
+            snap=snap,
+            place=place,
+            indoor_space=indoor_space,
+            active_room=active_room,
+            max_chars=80,
+        ) or _truncate_chars(f"{snap.city}{snap.place_name}，{w_cond}", 80)
+
+        lighting_tags = [snap.solar_phase, w_code, snap.indoor_or_outdoor]
+        if snap.city:
+            lighting_tags.append(snap.city)
+        if indoor_space is not None and getattr(indoor_space, "house_style", ""):
+            lighting_tags.append(str(indoor_space.house_style))
+
+        return {
+            "schema": VISUAL_BRIEF_SCHEMA,
+            "place_id": snap.place_id,
+            "place_name": snap.place_name,
+            "indoor_or_outdoor": snap.indoor_or_outdoor,
+            "solar_phase": snap.solar_phase,
+            "weather_code": w_code,
+            "brief": brief,
+            "summary": brief,
+            "lighting_tags": lighting_tags,
+        }
+
+    # ------------------------------------------ Callback (E): Photo Generated
+    _PCNIMG_MARKER = b"\x00PCNIMG1/"
+    _PCNIMG_REL_RE = re.compile(r"^[0-9a-f]{2}/[0-9a-f]{64}\.(?:png|jpg|jpeg|webp|gif|bin)$")
+
+    @classmethod
+    def _resolve_pcnimg_marker(cls, raw: bytes, db_file: Path) -> bytes | None:
+        """Decode content-addressed ``\\x00PCNIMG1/<2-hex>/<64-hex>.<ext>`` offload pointers safely."""
+        if not raw or not raw.startswith(cls._PCNIMG_MARKER):
+            return None
+        try:
+            rel = raw[len(cls._PCNIMG_MARKER) :].decode("ascii", errors="strict")
+        except UnicodeDecodeError:
+            return None
+        if not cls._PCNIMG_REL_RE.match(rel):
+            return None
+        try:
+            media_root = (db_file.parent / "media" / "images").resolve()
+            target = (media_root / rel).resolve()
+            target.relative_to(media_root)
+            if not target.is_file():
+                return None
+            data = target.read_bytes()
+            return data if cls._looks_like_image_bytes(data) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _extract_imgart_id(thumb_ref: str, artifact_id: str) -> str:
+        aid = str(artifact_id or "").strip()
+        if aid and not aid.startswith(("local:", "scene_art:", "companion_sha256:", "unresolvable:")):
+            return aid
+        m = re.search(r"/artifacts/([A-Za-z0-9_.-]+?)(?:\.(?:webp|png|jpe?g))?(?:\?|$)", str(thumb_ref or ""))
+        if m:
+            return m.group(1)
+        return ""
+
+    @staticmethod
+    def _looks_like_image_bytes(raw: bytes) -> bool:
+        if not raw or len(raw) < 12:
+            return False
+        return (
+            raw.startswith(b"\x89PNG\r\n\x1a\n")
+            or raw.startswith(b"\xff\xd8\xff")
+            or (raw.startswith(b"RIFF") and b"WEBP" in raw[:16])
+            or raw.startswith((b"GIF87a", b"GIF89a"))
+        )
+
+    @staticmethod
+    def _detect_image_ext(raw: bytes) -> tuple[str, str]:
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png", "png"
+        if raw.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg", "jpg"
+        if raw.startswith(b"RIFF") and b"WEBP" in raw[:16]:
+            return "image/webp", "webp"
+        return "image/png", "png"
+
+    def _resolve_foreign_artifact_bytes(
+        self,
+        *,
+        artifact_id: str = "",
+        thumb_ref: str = "",
+        event: Mapping[str, Any] | None = None,
+    ) -> bytes | None:
+        """Resolve real image bytes from event payload, host artifact store, or native_image.sqlite3."""
+        ev = event if isinstance(event, Mapping) else {}
+        raw_direct = ev.get("image_bytes") or ev.get("bytes") or ev.get("content")
+        if isinstance(raw_direct, (bytes, bytearray, memoryview)) and self._looks_like_image_bytes(bytes(raw_direct)):
+            return bytes(raw_direct)
+
+        b64_val = str(
+            ev.get("media_base64")
+            or ev.get("image_base64")
+            or ev.get("base64")
+            or ev.get("data_url")
+            or ""
+        ).strip()
+        if b64_val:
+            try:
+                if b64_val.startswith("data:") and "," in b64_val:
+                    b64_val = b64_val.split(",", 1)[1]
+                decoded = base64.b64decode(b64_val, validate=False)
+                if self._looks_like_image_bytes(decoded):
+                    return decoded
+            except Exception:
+                pass
+
+        for path_key in ("file_path", "image_path", "path"):
+            fp = str(ev.get(path_key) or "").strip()
+            if fp:
+                try:
+                    p = Path(fp)
+                    if p.is_file():
+                        data = p.read_bytes()
+                        if self._looks_like_image_bytes(data):
+                            return data
+                except Exception:
+                    pass
+
+        aid = self._extract_imgart_id(thumb_ref, artifact_id)
+        if not aid:
+            return None
+
+        # 1. Probe connected private_companion native image service artifact store in-memory
+        api = self._host_api or discover_private_companion_api()
+        controller = getattr(api, "controller", None) if api is not None else None
+        search_roots: list[Path] = []
+
+        if controller is not None:
+            for obj in (controller, getattr(controller, "runtime", None)):
+                dr = getattr(obj, "data_root", None) if obj is not None else None
+                if dr:
+                    search_roots.append(Path(dr))
+            native_ext = getattr(controller, "native_extensions", None)
+            svc_getter = getattr(native_ext, "service", None) if native_ext is not None else None
+            img_owner = None
+            if callable(svc_getter):
+                try:
+                    img_owner = svc_getter("image")
+                except Exception:
+                    img_owner = None
+            if img_owner is not None:
+                store = getattr(img_owner, "store", None) or img_owner
+                for fn_name in ("read_artifact_bytes", "get_artifact_bytes"):
+                    fn = getattr(store, fn_name, None)
+                    if callable(fn):
+                        try:
+                            data = fn(aid)
+                            if isinstance(data, (bytes, bytearray, memoryview)) and self._looks_like_image_bytes(bytes(data)):
+                                return bytes(data)
+                        except Exception:
+                            pass
+                for fn_name in ("artifact", "get_artifact", "find_artifact"):
+                    fn = getattr(store, fn_name, None)
+                    if callable(fn):
+                        try:
+                            art = fn(aid)
+                            if art is None:
+                                continue
+                            for b_attr in ("bytes", "content", "data", "raw_bytes"):
+                                bv = art.get(b_attr) if isinstance(art, Mapping) else getattr(art, b_attr, None)
+                                if isinstance(bv, (bytes, bytearray, memoryview)) and self._looks_like_image_bytes(bytes(bv)):
+                                    return bytes(bv)
+                            for p_attr in ("file_path", "path", "blob_path", "storage_path"):
+                                pv = art.get(p_attr) if isinstance(art, Mapping) else getattr(art, p_attr, None)
+                                if pv and Path(str(pv)).is_file():
+                                    data = Path(str(pv)).read_bytes()
+                                    if self._looks_like_image_bytes(data):
+                                        return data
+                        except Exception:
+                            pass
+                store_root = getattr(store, "root", None) or getattr(store, "data_root", None) or getattr(store, "db_path", None)
+                if store_root:
+                    sr_path = Path(store_root)
+                    search_roots.append(sr_path.parent if sr_path.is_file() else sr_path)
+
+        # 2. Relative sibling private_companion plugin_data directory fallback (zero hardcoded paths!)
+        sibling_pc = self.service.data_dir.parent / "astrbot_plugin_private_companion"
+        if sibling_pc.is_dir():
+            search_roots.append(sibling_pc)
+
+        # 3. Read-only SQLite lookup across cached/bounded native_image.sqlite3 stores (TTL 300s, timeout=1.5s)
+        seen_dbs: set[Path] = set()
+        now_m = time.monotonic()
+        for root in search_roots:
+            if not root.exists():
+                continue
+            cand_dbs = self._discover_native_image_dbs(root, now_m=now_m)
+            for db_file in cand_dbs:
+                if db_file in seen_dbs or not db_file.is_file():
+                    continue
+                seen_dbs.add(db_file)
+                try:
+                    conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=1.5)
+                    conn.row_factory = sqlite3.Row
+                    try:
+                        conn.execute("PRAGMA busy_timeout=1500")
+                        tables = {
+                            str(r[0])
+                            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                        }
+                        if "artifacts" not in tables:
+                            continue
+                        cols = {
+                            str(r["name"])
+                            for r in conn.execute("PRAGMA table_info(artifacts)").fetchall()
+                        }
+                        id_col = "artifact_id" if "artifact_id" in cols else ("id" if "id" in cols else "")
+                        if not id_col:
+                            continue
+                        row = conn.execute(f"SELECT * FROM artifacts WHERE {id_col}=? LIMIT 1", (aid,)).fetchone()
+                        if row is None:
+                            continue
+                        row_dict = dict(row)
+                        for b_col in ("content", "bytes", "data", "blob"):
+                            bv = row_dict.get(b_col)
+                            if isinstance(bv, (bytes, bytearray, memoryview)):
+                                raw_b = bytes(bv)
+                                if self._looks_like_image_bytes(raw_b):
+                                    return raw_b
+                                marker_data = self._resolve_pcnimg_marker(raw_b, db_file)
+                                if marker_data:
+                                    return marker_data
+                        for p_col in ("file_path", "path", "relative_path", "rel_path", "blob_path", "storage_key"):
+                            pv = str(row_dict.get(p_col) or "").strip()
+                            if not pv:
+                                continue
+                            for cand_p in (Path(pv), db_file.parent / pv, db_file.parent / "blobs" / pv):
+                                if cand_p.is_file():
+                                    data = cand_p.read_bytes()
+                                    if self._looks_like_image_bytes(data):
+                                        return data
+                    finally:
+                        conn.close()
+                except Exception:
+                    continue
+        return None
+
+    def _discover_native_image_dbs(self, root: Path, *, now_m: float | None = None) -> list[Path]:
+        """Find ``native_image.sqlite3`` under ``root`` using fixed probes + bounded walk + 300s cache."""
+        cache_key = str(root)
+        ts = time.monotonic() if now_m is None else now_m
+        cached = self._native_image_db_cache.get(cache_key)
+        if cached is not None and (ts - cached[0]) < NATIVE_IMAGE_DB_CACHE_TTL_S:
+            live = [p for p in cached[1] if p.is_file()]
+            if live or not cached[1]:
+                return live
+
+        found: list[Path] = []
+        seen: set[Path] = set()
+        fixed_candidates = (
+            root / "native_image.sqlite3",
+            root / "extensions" / "image" / "native_image.sqlite3",
+            root / "native_extensions" / "image" / "native_image.sqlite3",
+            root / "image" / "native_image.sqlite3",
+            root / "data" / "native_image.sqlite3",
+        )
+        for cand in fixed_candidates:
+            if cand.is_file() and cand not in seen:
+                seen.add(cand)
+                found.append(cand)
+
+        if not found:
+            base_depth = len(root.parts)
+            try:
+                for dirpath, dirnames, filenames in os.walk(root):
+                    cur_path = Path(dirpath)
+                    depth = len(cur_path.parts) - base_depth
+                    if "native_image.sqlite3" in filenames:
+                        db_p = cur_path / "native_image.sqlite3"
+                        if db_p not in seen:
+                            seen.add(db_p)
+                            found.append(db_p)
+                            if len(found) >= 6:
+                                break
+                    if depth >= 3:
+                        dirnames[:] = []
+                    else:
+                        dirnames[:] = [
+                            d for d in dirnames
+                            if d not in (".git", "__pycache__", "node_modules", ".venv", "media", "blobs", "tiles")
+                        ]
+            except OSError:
+                pass
+
+        if len(self._native_image_db_cache) > 32:
+            self._native_image_db_cache = {
+                k: v for k, v in self._native_image_db_cache.items() if (ts - v[0]) < NATIVE_IMAGE_DB_CACHE_TTL_S
+            }
+        self._native_image_db_cache[cache_key] = (ts, list(found))
+        return found
+
+    def _persist_local_photo_bytes(
+        self,
+        raw: bytes,
+        *,
+        place_id: str,
+        caption: str,
+        source_tag: str = "companion_artifact",
+    ) -> tuple[str, str]:
+        """Persist bytes into map_companion's local ``photo_pins`` directory; returns ``(pin_key, thumb_ref)``."""
+        bridge = self._scene_art_bridge
+        if bridge is not None and callable(getattr(bridge, "_write_image_by_key", None)) and hasattr(bridge, "photo_pins_dir"):
+            pin_key = f"ph_{uuid4().hex[:14]}"
+            _mime, _ext, etag = bridge._write_image_by_key(
+                bridge.photo_pins_dir,
+                pin_key,
+                raw,
+                meta={"source": source_tag, "place_id": place_id, "caption": caption[:160]},
+            )
+            return pin_key, f"./api/photos/image/{pin_key}?v={etag}"
+
+        photo_dir = self.service.data_dir / "photo_pins"
+        photo_dir.mkdir(parents=True, exist_ok=True)
+        pin_key = f"ph_{uuid4().hex[:14]}"
+        mime, ext = self._detect_image_ext(raw)
+        etag = hashlib.sha256(raw).hexdigest()[:12]
+        (photo_dir / f"{pin_key}.{ext}").write_bytes(raw)
+        meta = {
+            "etag": etag,
+            "mime_type": mime,
+            "ext": ext,
+            "source": source_tag,
+            "place_id": place_id,
+            "caption": caption[:160],
+            "updated_at": utc_now_iso(),
+        }
+        (photo_dir / f"{pin_key}.meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        return pin_key, f"./api/photos/image/{pin_key}?v={etag}"
+
+    def _backfill_foreign_photo_pins(self) -> dict[str, int]:
+        """Idempotently repair existing ``/artifacts/imgart_*`` rows into local servable ``./api/photos/image/ph_*``."""
+        repaired = 0
+        marked_unresolvable = 0
+        try:
+            for world in self.service.storage.list_worlds():
+                pins = self.service.storage.list_photo_pins(world.world_id, include_private=True, limit=200)
+                for pin in pins:
+                    thumb = str(pin.thumb_ref or "").strip()
+                    aid = str(pin.artifact_id or "").strip()
+                    retry_unresolvable = (
+                        aid.startswith("unresolvable:imgart_")
+                        and not thumb.startswith("./api/photos/image/")
+                    )
+                    is_foreign = (
+                        thumb.startswith("/artifacts/")
+                        or (aid.startswith("imgart_") and not thumb.startswith("./api/photos/image/"))
+                        or retry_unresolvable
+                    )
+                    if not is_foreign:
+                        continue
+                    lookup_aid = aid[len("unresolvable:") :] if retry_unresolvable else aid
+                    img_bytes = self._resolve_foreign_artifact_bytes(artifact_id=lookup_aid, thumb_ref=thumb)
+                    if img_bytes:
+                        pin_key, local_ref = self._persist_local_photo_bytes(
+                            img_bytes,
+                            place_id=pin.place_id,
+                            caption=pin.caption,
+                            source_tag="companion_backfill",
+                        )
+                        fixed = replace(pin, thumb_ref=local_ref, artifact_id=f"local:{pin_key}")
+                        self.service.storage.add_photo_pin(fixed)
+                        repaired += 1
+                    elif not retry_unresolvable:
+                        clean_aid = self._extract_imgart_id(thumb, aid) or aid or pin.pin_id
+                        cleaned = replace(pin, thumb_ref="", artifact_id=f"unresolvable:{clean_aid}")
+                        self.service.storage.add_photo_pin(cleaned)
+                        marked_unresolvable += 1
+        except Exception as exc:
+            logger.debug("Foreign photo pin backfill skipped: %s", exc)
+        return {"repaired": repaired, "marked_unresolvable": marked_unresolvable}
+
+    def on_photo_generated(self, event: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        """Auto-pin generated photos onto the real place or en-route coordinates with accurate factual captions."""
+        if not self._is_enabled_fn() or not event:
+            return None
+        ev = dict(event)
+        scope_kind, role_id = self._extract_scope_and_role(ev)
+        user_id = str(ev.get("user_id") or "").strip()
+        _, world, presence, place = self.service.resolve_active_context(role_id=role_id)
+        visibility = "private_pair" if scope_kind == "private" else "public"
+
+        explicit_place_id = str(ev.get("place_id") or "").strip()
+        target_place = (
+            self.service.storage.get_place(world.world_id, explicit_place_id)
+            if explicit_place_id
+            else None
+        ) or place
+        target_place_id = target_place.place_id
+
+        pin_lat, pin_lng, is_en_route = resolve_photo_pin_coords(
+            presence=presence,
+            target_place=target_place,
+            explicit_place_id=explicit_place_id,
+            explicit_lat=ev.get("lat"),
+            explicit_lng=ev.get("lng"),
+        )
+
+        raw_caption = str(ev.get("caption") or "").strip()
+        if raw_caption:
+            caption = raw_caption[:160]
+        else:
+            eff_tz = self.service._resolve_role_display_timezone(target_place)
+            time_info = get_local_time_info(eff_tz)
+            hhmm = time_info["local_dt"].strftime("%H:%M")
+            weather_cond = ""
+            try:
+                w = self.service.weather_service.get_weather_sync(
+                    lat=pin_lat if pin_lat is not None else target_place.lat,
+                    lng=pin_lng if pin_lng is not None else target_place.lng,
+                    tz_name=eff_tz,
+                    city=target_place.city,
+                    world_mode=world.mode,
+                    cache_key=f"{world.world_id}:{target_place.city or target_place.place_id}",
+                )
+                weather_cond = str(getattr(w, "condition", "") or "").strip()
+            except Exception:
+                weather_cond = ""
+            room_name = ""
+            if not is_en_route and presence.room_id and target_place.place_id == presence.current_place_id:
+                indoor = self.service._resolve_indoor_for_place(world.world_id, target_place)
+                rm = indoor.find_room(presence.room_id) if indoor is not None else None
+                room_name = rm.name if rm is not None else ""
+            caption = format_photo_pin_caption(
+                place_name=target_place.name,
+                room_name=room_name,
+                local_time_hhmm=hhmm,
+                weather_condition=weather_cond,
+                presence_state=presence.state,
+                transit=presence.transit if isinstance(presence.transit, Mapping) else None,
+                explicit_place_override=bool(explicit_place_id),
+            )
+
+        taken_at = str(ev.get("taken_at") or utc_now_iso())
+        raw_thumb = str(ev.get("thumb_ref") or "").strip()
+        raw_aid = str(ev.get("artifact_id") or "").strip()
+        transit_info = presence.transit if (is_en_route and isinstance(presence.transit, Mapping)) else {}
+        extra_pin_meta = {
+            "lat": pin_lat,
+            "lng": pin_lng,
+            "en_route": is_en_route,
+            "to_place_name": str(transit_info.get("to_place_name") or ""),
+            "transit_mode": str(transit_info.get("mode") or ""),
+        }
+
+        # Resolve & persist local image bytes whenever thumb_ref is a foreign /artifacts/* path,
+        # raw bytes/base64/path exist, or thumb_ref is missing while an artifact_id is present.
+        has_inline_media = any(
+            ev.get(k)
+            for k in (
+                "image_bytes",
+                "bytes",
+                "content",
+                "media_base64",
+                "image_base64",
+                "base64",
+                "data_url",
+                "file_path",
+                "image_path",
+            )
+        )
+        needs_local_copy = (
+            raw_thumb.startswith("/artifacts/")
+            or (raw_aid.startswith("imgart_") and not raw_thumb.startswith("./api/photos/image/"))
+            or (not raw_thumb and bool(raw_aid))
+            or has_inline_media
+        )
+        if needs_local_copy:
+            resolved_bytes = self._resolve_foreign_artifact_bytes(
+                artifact_id=raw_aid,
+                thumb_ref=raw_thumb,
+                event=ev,
+            )
+            if resolved_bytes:
+                sha256_hex = hashlib.sha256(resolved_bytes).hexdigest()
+                bridge = self._scene_art_bridge
+                if bridge is not None and callable(getattr(bridge, "_create_photo_pin_from_bytes", None)):
+                    create_kwargs: dict[str, Any] = {
+                        "raw": resolved_bytes,
+                        "role_id": role_id,
+                        "place_id": target_place_id,
+                        "caption": caption,
+                        "source_tag": "companion_photo_generated",
+                        "taken_at": taken_at,
+                        "visibility": visibility,
+                        "lat": pin_lat,
+                        "lng": pin_lng,
+                        "en_route": is_en_route,
+                        "sha256": sha256_hex,
+                        "to_place_name": extra_pin_meta["to_place_name"],
+                        "transit_mode": extra_pin_meta["transit_mode"],
+                    }
+                    if user_id:
+                        create_pc = probe_callable(bridge, "_create_photo_pin_from_bytes")
+                        if create_pc is not None and create_pc.accepts("user_id"):
+                            create_kwargs["user_id"] = user_id
+                    pin_dict = bridge._create_photo_pin_from_bytes(**create_kwargs)
+                    return {
+                        "pinned": True,
+                        "pin_id": pin_dict["pin_id"],
+                        "place_id": pin_dict["place_id"],
+                        "caption": pin_dict.get("caption", caption),
+                        "lat": pin_dict.get("lat", pin_lat),
+                        "lng": pin_dict.get("lng", pin_lng),
+                        "en_route": bool(pin_dict.get("en_route", is_en_route)),
+                        "thumb_ref": pin_dict.get("thumb_ref", ""),
+                        "copied_local": True,
+                    }
+                pin_key, local_ref = self._persist_local_photo_bytes(
+                    resolved_bytes,
+                    place_id=target_place_id,
+                    caption=caption,
+                    source_tag="companion_photo_generated",
+                )
+                pin_payload: dict[str, Any] = {
+                    "role_id": role_id,
+                    "place_id": target_place_id,
+                    "caption": caption,
+                    "thumb_ref": local_ref,
+                    "artifact_id": f"local:{pin_key}",
+                    "taken_at": taken_at,
+                    "visibility": visibility,
+                    "sha256": sha256_hex,
+                    **extra_pin_meta,
+                }
+                if user_id:
+                    pin_payload["user_id"] = user_id
+                res = self.service.pin_photo(pin_payload)
+                pin = res["pin"]
+                return {
+                    "pinned": True,
+                    "pin_id": pin["pin_id"],
+                    "place_id": pin["place_id"],
+                    "caption": pin.get("caption", caption),
+                    "lat": pin.get("lat", pin_lat),
+                    "lng": pin.get("lng", pin_lng),
+                    "en_route": bool(pin.get("en_route", is_en_route)),
+                    "thumb_ref": pin.get("thumb_ref", ""),
+                    "copied_local": True,
+                }
+            # Unresolvable foreign /artifacts/* path -> never persist a guaranteed-404 thumb_ref!
+            if raw_thumb.startswith("/artifacts/"):
+                return {
+                    "pinned": False,
+                    "reason": "foreign_artifact_unresolvable",
+                    "place_id": target_place_id,
+                }
+            if not raw_thumb:
+                return {
+                    "pinned": False,
+                    "reason": "no_resolvable_media",
+                    "place_id": target_place_id,
+                }
+
+        if not raw_thumb:
+            return {
+                "pinned": False,
+                "reason": "no_resolvable_media",
+                "place_id": target_place_id,
+            }
+
+        fallback_pin_payload: dict[str, Any] = {
+            "role_id": role_id,
+            "place_id": target_place_id,
+            "caption": caption,
+            "thumb_ref": raw_thumb,
+            "artifact_id": raw_aid,
+            "taken_at": taken_at,
+            "visibility": visibility,
+            **extra_pin_meta,
+        }
+        if user_id:
+            fallback_pin_payload["user_id"] = user_id
+        res = self.service.pin_photo(fallback_pin_payload)
+        pin = res["pin"]
+        return {
+            "pinned": True,
+            "pin_id": pin["pin_id"],
+            "place_id": pin["place_id"],
+            "caption": pin.get("caption", caption),
+            "lat": pin.get("lat", pin_lat),
+            "lng": pin.get("lng", pin_lng),
+            "en_route": bool(pin.get("en_route", is_en_route)),
+            "thumb_ref": pin.get("thumb_ref", ""),
+        }
+
+    # -------------------------------------- Callback (F): Proactive Candidates
+    def poll_proactive_candidates(self, request: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+        """Poll high-resonance ``map.journey`` candidates for host proactive pool."""
+        if not self._is_enabled_fn():
+            return []
+        req = dict(request or {})
+        role_id = self.service.resolve_canonical_role_id(str(req.get("role_id") or "") or None)
+        since = str(req.get("since") or "").strip() or None
+        limit = max(1, min(10, int(req.get("limit") or 5)))
+        candidates = self.service.storage.poll_proactive_candidates(
+            role_id,
+            since=since,
+            limit=limit,
+            mark_consumed=bool(req.get("mark_consumed", False)),
+        )
+        return [c.to_dict() for c in candidates]
+
+    # ------------------------------------- Callback (G): Presence Interaction
+    def on_presence_interaction(self, event: Mapping[str, Any] | None = None) -> Any:
+        """Synchronize ``join`` / ``observe`` / ``leave`` presence interactions from host.
+
+        Structural routing (zero keyword lists):
+        - ``schema == companion.room-sync.v1``  -> :meth:`on_room_sync` (awaitable)
+        - ``schema == companion.spatial-interaction.v1`` / ``extension`` set -> :meth:`on_spatial_interaction` (awaitable)
+        - everything else -> legacy synchronous presence FSM path (returns a dict)
+
+        The host's WorldProvider registry awaits awaitable callback results, so the async
+        Stage II paths need no extra wiring on the ``private_companion`` side.
+        """
+        if not self._is_enabled_fn() or not event:
+            return None
+        self.invalidate_snapshot_cache()
+        if isinstance(event, Mapping) and str(event.get("schema") or "").strip() == ROOM_SYNC_SCHEMA:
+            return self.on_room_sync(event)
+        if normalize_spatial_interaction(event) is not None:
+            return self.on_spatial_interaction(event)
+        ev = dict(event)
+        role_id = str(ev.get("role_id") or "") or None
+        action = str(ev.get("action") or "").strip().lower()
+
+        # Accept structured <pc_meta> room_hint pushed from private_companion
+        if action == "room_hint" or isinstance(ev.get("room_hint"), Mapping):
+            return self.on_room_hint(ev)
+
+        # NEVER silently degrade unknown / actionless activity events into "observe" (which kicks co_present!).
+        if not action:
+            return {"accepted": False, "reason": "unknown_activity"}
+
+        _, world, presence, current_place = self.service.resolve_active_context(role_id=role_id)
+
+        # React naturally to user room interactions (lamp toggle / vinyl / photo frame / furniture / decor)
+        if action in (
+            "room_interact",
+            "lamp_toggle",
+            "vinyl_toggle",
+            "photo_frame_open",
+            "furniture_placed",
+            "room_edit",
+        ):
+            rec_fn = getattr(self.service, "record_room_interaction", None)
+            if callable(rec_fn):
+                summary = rec_fn(
+                    role_id=world.role_id,
+                    world_id=world.world_id,
+                    kind=str(ev.get("kind") or action),
+                    room_name=str(ev.get("room_name") or ""),
+                    item_label=str(ev.get("item_label") or ev.get("label") or ""),
+                    detail=str(ev.get("detail") or ev.get("summary") or ""),
+                    actor=str(ev.get("actor") or "user"),
+                )
+                snap = self.service._build_snapshot_sync(world=world, presence=presence, place=current_place)
+                return {"ok": True, "mode": presence.presence_mode, "recent_room_change": summary, "snapshot": snap.to_dict()}
+
+        target_place = current_place
+        if ev.get("place_id"):
+            found = self.service.storage.get_place(world.world_id, str(ev["place_id"]))
+            if found is not None:
+                target_place = found
+        indoor = self.service.storage.get_indoor_space(target_place.indoor_space_id)
+        room_id = str(ev["room_id"]) if ev.get("room_id") not in (None, "") else None
+
+        updated = PresenceFSM.apply_action(
+            presence,
+            action=action,
+            place=target_place,
+            indoor_space=indoor,
+            room_id=room_id,
+        )
+        self.service.storage.upsert_presence(updated)
+        self.service.living_routine.mark_manual_override(world.role_id)
+        snap = self.service._build_snapshot_sync(world=world, presence=updated, place=target_place)
+        self.service._schedule_broadcast(
+            "scene_update",
+            {"presence": updated.to_dict(), "scene_snapshot": snap.to_dict()},
+        )
+        return {
+            "ok": True,
+            "mode": updated.presence_mode,
+            "snapshot": snap.to_dict(),
+        }
+
+    # ---------------------------------- Callback (H): Live User Device Context
+    def on_user_device_context(self, snapshot: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Receive owner-private Reality Touch phone GPS, address, activity & health telemetry.
+
+        Strictly owner-private: ``MapCompanionService`` and ``CompanionBridge`` ensure
+        all user phone fields are 100% stripped whenever ``scope_kind == "group"``.
+        Offloads SQLite persistence and snapshot broadcast off the synchronous callback path
+        so burst updates stay well under the host 3.0s provider timeout.
+        """
+        if not self._is_enabled_fn():
+            return {"accepted": False, "reason": "map_companion_disabled"}
+        self.invalidate_snapshot_cache()
+        return self.service.update_user_device_context(snapshot, defer_io=True)
+
+    # ---------------------------------- Callback (I): Structured <pc_meta> Room Hint
+    def on_room_hint(self, event: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Accept structured ``room_hint`` pushed from ``private_companion``.
+
+        Accepts both the flat ``{room, mood, surprise}`` form and Plan-A's
+        ``companion.room-hint.v1`` envelope (``{"schema", "room_hint": {...}, "role_id", ...}``).
+        """
+        if not self._is_enabled_fn() or not isinstance(event, Mapping):
+            return {"accepted": False, "reason": "disabled_or_empty"}
+        self.invalidate_snapshot_cache()
+        return self.service.apply_room_hint(event)
+
+    # ---------------------------------- Stage II: native-extension spatial interactions
+    async def on_spatial_interaction(self, event: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Route together/game/live/reality spatial events into ``service.on_presence_interaction``."""
+        if not self._is_enabled_fn():
+            return {"accepted": False, "reason": "map_companion_disabled"}
+        normalized = normalize_spatial_interaction(event)
+        if normalized is None:
+            return {"accepted": False, "reason": "not_spatial_interaction"}
+        if normalized["scope_kind"] == "group":
+            return {"accepted": False, "reason": "private_scope_required"}
+        handler = probe_callable(self.service, "on_presence_interaction")
+        if handler is None or not handler.can_call_with_payload(normalized):
+            return {"accepted": False, "reason": "service_handler_absent"}
+        try:
+            res = await settle_awaitable(handler.call_with_payload(normalized), timeout=3.0)
+        except Exception as exc:
+            logger.debug("Spatial interaction handling skipped: %s", exc)
+            return {"accepted": False, "reason": f"error:{type(exc).__name__}"}
+        return dict(res) if isinstance(res, Mapping) else {"accepted": bool(res)}
+
+    # ---------------------------------- Stage II: cottage <-> map room sync (companion.room-sync.v1)
+    async def on_room_sync(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Inbound cottage -> map room sync: normalize, suppress echoes, delegate to ``service.apply_room_sync``."""
+        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
+            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": "bridge_disabled"}
+        self.invalidate_snapshot_cache()
+        doc = normalize_room_sync_payload(payload, default_origin="private_companion")
+        if doc is None:
+            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": "invalid_room_sync"}
+        if doc["origin"] == "map_companion":
+            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": "echo_suppressed"}
+        apply = probe_callable(self.service, "apply_room_sync")
+        if apply is None or not apply.can_call_with_payload(doc):
+            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": "service_handler_absent"}
+        try:
+            res = await settle_awaitable(apply.call_with_payload(doc), timeout=3.0)
+        except Exception as exc:
+            logger.debug("Inbound room sync skipped: %s", exc)
+            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": f"error:{type(exc).__name__}"}
+        out = dict(res) if isinstance(res, Mapping) else {"accepted": bool(res)}
+        out.setdefault("schema", ROOM_SYNC_SCHEMA)
+        return out
+
+    async def push_room_sync(self, payload: Mapping[str, Any] | None) -> bool:
+        """Outbound map -> cottage ``companion.room-sync.v1`` push (capability-probed, never raises).
+
+        Prefers a native host room-sync endpoint (``apply_room_sync``); otherwise degrades to the
+        lossless ``patch_cottage_room_layout({"houseStyle": ...})`` decor patch (stations preserved).
+        Returns ``True`` only when the host acknowledged the sync.
+        """
+        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
+            return False
+        if not bool(self.service.config.get("sync_cottage_house_style", True)):
+            return False
+        doc = normalize_room_sync_payload(payload, default_origin="map_companion")
+        if doc is None or doc["origin"] != "map_companion":
+            return False  # never bounce cottage-originated documents back to the cottage
+        api = self._host_api or discover_private_companion_api()
+        caps = self._peer(api)
+        if caps is None:
+            return False
+        ids = self._identity_kwargs(api, user_id=doc["user_id"], role_id=doc["role_id"])
+        if not doc["user_id"] and ids.get("user_id"):
+            doc["user_id"] = ids["user_id"]
+        if not doc["role_id"] and ids.get("role_id"):
+            doc["role_id"] = ids["role_id"]
+        try:
+            native = caps.first(("apply_room_sync", "push_room_sync", "on_room_sync"))
+            if native is not None and native.can_call_with_payload(doc, **ids):
+                return _peer_result_ok(await settle_awaitable(native.call_with_payload(doc, **ids), timeout=3.0))
+            style = normalize_house_style(doc["decor_style"]) if doc["decor_style"] else ""
+            patcher = caps.get("patch_cottage_room_layout")
+            if patcher is None or not style:
+                return False
+            patch = {
+                "schema": ROOM_SYNC_SCHEMA,
+                "houseStyle": style,
+                "preserve_stations": True,
+                "source_plugin": PLUGIN_ID,
+                "updated_at": doc["updated_at"],
+            }
+            if not patcher.can_call_with_payload(patch, **ids):
+                return False
+            return _peer_result_ok(await settle_awaitable(patcher.call_with_payload(patch, **ids), timeout=3.0))
+        except Exception as exc:
+            logger.debug("Outbound cottage room sync skipped: %s", exc)
+            return False
+
+    def pull_room_sync(self, *, user_id: str = "", role_id: str = "", host_api: Any | None = None) -> dict[str, Any] | None:
+        """Read the latest cottage ``companion.room-sync.v1`` envelope (falls back to cottage layout houseStyle)."""
+        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
+            return None
+        api = host_api or self._host_api or discover_private_companion_api()
+        caps = self._peer(api)
+        if caps is None:
+            return None
+        ids = self._identity_kwargs(api, user_id=user_id, role_id=role_id)
+        reader = caps.get("get_room_sync_state")
+        if reader is not None and reader.can_call(**ids):
+            try:
+                raw = reader.call(**ids)
+                if not discard_awaitable(raw) and isinstance(raw, Mapping) and raw:
+                    norm = normalize_room_sync_payload(raw, default_origin="private_companion")
+                    if norm is not None:
+                        return norm
+            except Exception as exc:
+                logger.debug("get_room_sync_state skipped: %s", exc)
+        getter = caps.get("get_cottage_room_layout")
+        if getter is not None and getter.can_call(**ids):
+            try:
+                layout = getter.call(**ids)
+                if not discard_awaitable(layout) and isinstance(layout, Mapping):
+                    inner = layout.get("layout") if isinstance(layout.get("layout"), Mapping) else layout
+                    style = normalize_house_style(inner.get("houseStyle") or inner.get("house_style"))
+                    if style:
+                        return normalize_room_sync_payload(
+                            {
+                                "schema": ROOM_SYNC_SCHEMA,
+                                "role_id": ids.get("role_id", ""),
+                                "user_id": ids.get("user_id", ""),
+                                "origin": "private_companion",
+                                "decor_style": style,
+                            },
+                            default_origin="private_companion",
+                        )
+            except Exception as exc:
+                logger.debug("get_cottage_room_layout pull_room_sync skipped: %s", exc)
+        return None
+
+    # ---------------------------------- Callback (J): Real-Time Sleep State Push
+    def on_sleep_state_changed(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Receive immediate sleep start/finish/interrupt notifications from ``private_companion``."""
+        if not self._is_enabled_fn() or not isinstance(payload, Mapping):
+            return {"accepted": False, "reason": "disabled_or_empty"}
+        self.invalidate_snapshot_cache()
+        return self.service.apply_sleep_state_change(payload)
+
+    # ---------------- Lane A & Lane B Autonomous Photo Delivery Bridges (Item #5)
+    async def deliver_world_photo_to_user(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        host_api: Any | None = None,
+    ) -> dict[str, Any]:
+        """Route active-chat ``map_generate_scene_art(send_to_user=True)`` through ``private_companion``'s delivery & review gate."""
+        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
+            return {"delivered": False, "blocked": False, "reason": "bridge_disabled"}
+        api = host_api or self._host_api or discover_private_companion_api()
+        if api is None:
+            return {"delivered": False, "blocked": False, "reason": "companion_absent"}
+        deliver = probe_callable(api, "deliver_world_photo_to_user")
+        if deliver is None:
+            return {"delivered": False, "blocked": False, "reason": "api_method_absent"}
+
+        eff_uid, eff_rid = self._resolve_bound_identity(
+            api,
+            user_id=str(payload.get("user_id") or ""),
+            role_id=str(payload.get("role_id") or ""),
+        )
+        req = dict(payload)
+        if eff_uid and not req.get("user_id"):
+            req["user_id"] = eff_uid
+        if eff_rid and not req.get("role_id"):
+            req["role_id"] = eff_rid
+        req.setdefault("source_plugin", PLUGIN_ID)
+        if not deliver.can_call_with_payload(req):
+            return {"delivered": False, "blocked": False, "reason": "api_signature_incompatible"}
+
+        try:
+            res = await settle_awaitable(deliver.call_with_payload(req), timeout=20.0)
+            if isinstance(res, Mapping):
+                out = dict(res)
+                out.setdefault("delivered", bool(out.get("ok") or out.get("sent") or out.get("delivered")))
+                out.setdefault("blocked", bool(out.get("blocked") or out.get("review_blocked")))
+                return out
+            return {"delivered": bool(res), "blocked": False, "reason": "ok" if res else "not_delivered"}
+        except Exception as exc:
+            logger.debug("deliver_world_photo_to_user bridge call failed: %s", exc)
+            return {"delivered": False, "blocked": False, "reason": f"error:{exc}"}
+
+    async def submit_autonomous_photo_moment(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        host_api: Any | None = None,
+    ) -> dict[str, Any]:
+        """Submit structured factual arrival context to ``private_companion``'s LLM proactive pipeline."""
+        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
+            return {"submitted": False, "fallback_pin_only": True, "reason": "bridge_disabled"}
+        api = host_api or self._host_api or discover_private_companion_api()
+        if api is None:
+            return {"submitted": False, "fallback_pin_only": True, "reason": "companion_absent"}
+        submit = probe_callable(api, "submit_autonomous_photo_moment")
+        if submit is None:
+            return {"submitted": False, "fallback_pin_only": True, "reason": "api_method_absent"}
+
+        eff_uid, eff_rid = self._resolve_bound_identity(
+            api,
+            user_id=str(payload.get("user_id") or ""),
+            role_id=str(payload.get("role_id") or ""),
+        )
+        req = dict(payload)
+        if eff_uid and not req.get("user_id"):
+            req["user_id"] = eff_uid
+        if eff_rid and not req.get("role_id"):
+            req["role_id"] = eff_rid
+        req.setdefault("source_plugin", PLUGIN_ID)
+        if not submit.can_call_with_payload(req):
+            return {"submitted": False, "fallback_pin_only": True, "reason": "api_signature_incompatible"}
+
+        try:
+            res = await settle_awaitable(submit.call_with_payload(req), timeout=15.0)
+            if isinstance(res, Mapping):
+                out = dict(res)
+                accepted = bool(out.get("submitted") or out.get("accepted") or out.get("queued") or out.get("ok"))
+                out["submitted"] = accepted
+                out.setdefault("fallback_pin_only", not accepted and bool(out.get("fallback_pin_only", False)))
+                return out
+            return {"submitted": bool(res), "fallback_pin_only": not bool(res), "reason": "ok" if res else "rejected"}
+        except Exception as exc:
+            logger.debug("submit_autonomous_photo_moment bridge call failed: %s", exc)
+            return {"submitted": False, "fallback_pin_only": True, "reason": f"error:{exc}"}
+
+    # ---------------------- Opt-In Cottage House Style Sync (companion.room-sync.v1)
+    def sync_cottage_house_style(
+        self,
+        house_style: str = "",
+        *,
+        direction: str = "push",
+        user_id: str = "",
+        host_api: Any | None = None,
+    ) -> dict[str, Any]:
+        """Opt-in ``companion.room-sync.v1`` sync for ``houseStyle`` with ``private_companion`` Cottage.
+
+        Strictly syncs ONLY ``houseStyle`` (``classic|cabin|coastal|french|loft|washitsu``)
+        and NEVER overwrites Cottage's 10 functional capability stations!
+        """
+        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
+            return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "bridge_disabled"}
+        if not bool(self.service.config.get("sync_cottage_house_style", True)):
+            return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "room_sync_disabled"}
+
+        api = host_api or self._host_api or discover_private_companion_api()
+        if api is None:
+            return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "companion_absent"}
+
+        norm_style = normalize_house_style(house_style)
+        dir_norm = "pull" if str(direction or "").strip().lower() == "pull" else "push"
+        uid = str(user_id or "").strip()
+        if not uid:
+            try:
+                uid = str(self.get_companion_snapshot().get("user_id") or "").strip()
+            except Exception:
+                uid = ""
+
+        caps = self._peer(api)
+        ids: dict[str, str] = {"user_id": uid} if uid else {}
+        if self._resolved_role_id:
+            ids["role_id"] = self._resolved_role_id
+
+        if dir_norm == "pull":
+            getter = caps.get("get_cottage_room_layout")
+            if getter is None:
+                return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "api_method_absent"}
+            if not getter.can_call(**ids):
+                return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "api_signature_incompatible"}
+            try:
+                layout = getter.call(**ids)
+            except Exception as exc:
+                return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": str(exc)}
+            if discard_awaitable(layout):
+                return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "async_layout_requires_await"}
+            if not isinstance(layout, Mapping):
+                return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "empty_layout"}
+            inner = layout.get("layout") if isinstance(layout.get("layout"), Mapping) else layout
+            pulled = normalize_house_style(inner.get("houseStyle") or inner.get("house_style"))
+            if not pulled:
+                return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "no_house_style"}
+            return {
+                "schema": ROOM_SYNC_SCHEMA,
+                "synced": True,
+                "direction": "pull",
+                "house_style": pulled,
+                "preset": HOUSE_STYLE_PRESETS.get(pulled, {}),
+            }
+
+        # Push ONLY houseStyle (never send/overwrite Cottage functional items!)
+        if not norm_style:
+            return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "invalid_house_style"}
+        patcher = caps.get("patch_cottage_room_layout")
+        if patcher is None:
+            return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "api_method_absent"}
+        patch_payload = {
+            "schema": ROOM_SYNC_SCHEMA,
+            "houseStyle": norm_style,
+            "preserve_stations": True,
+            "source_plugin": PLUGIN_ID,
+            "updated_at": utc_now_iso(),
+        }
+        if not patcher.can_call_with_payload(patch_payload, **ids):
+            return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "api_signature_incompatible"}
+        try:
+            res = patcher.call_with_payload(patch_payload, **ids)
+            if inspect.isawaitable(res):
+                # Sync call site: schedule the async host write without blocking (never leak the coroutine).
+                try:
+                    task = asyncio.get_running_loop().create_task(res)
+                    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+                    res = {"ok": True, "scheduled": True}
+                except RuntimeError:
+                    discard_awaitable(res)
+                    return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "async_patch_requires_loop"}
+            if not _peer_result_ok(res):
+                return {
+                    "schema": ROOM_SYNC_SCHEMA,
+                    "synced": False,
+                    "reason": str((res or {}).get("reason") or "host_rejected") if isinstance(res, Mapping) else "host_rejected",
+                }
+            return {
+                "schema": ROOM_SYNC_SCHEMA,
+                "synced": True,
+                "direction": "push",
+                "house_style": norm_style,
+                "host_result": dict(res) if isinstance(res, Mapping) else {"ok": bool(res) if res is not None else True},
+            }
+        except Exception as exc:
+            logger.debug("Cottage houseStyle sync skipped: %s", exc)
+            return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": str(exc)}
+
+    # ---------------------- Best-Effort External Album Registration (v2.4.2+)
+    async def record_external_album_image(
+        self,
+        *,
+        image_path: str | Path,
+        content: bytes | None = None,
+        cache_key: str = "",
+        user_id: str = "",
+        role_id: str = "",
+        prompt: str = "",
+        caption: str = "",
+        source_label: str = "",
+        model: str = "",
+        size: str = "",
+        created_at: str | None = None,
+        scope_kind: str = "private",
+        tool_name: str = "map_companion.scene_artwork",
+        source_plugin: str = PLUGIN_ID,
+        allow_replace_cache_key: bool = False,
+        host_api: Any | None = None,
+    ) -> dict[str, Any]:
+        """Register a generated scene artwork into ``private_companion``'s 「产出图库」.
+
+        - Zero hard import (discovers ``UnifiedCompanionExtensionAPI`` dynamically)
+        - Strictly private scope only (refuses ``scope_kind != "private"``)
+        - Deduplicated by ``cache_key`` and content SHA-256 (persisted in SQLite)
+        - 100% crash-free fallback when ``private_companion`` is absent or older
+        """
+        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
+            return {"recorded": False, "skipped": True, "reason": "bridge_disabled"}
+        if str(scope_kind or "private").strip().lower() != "private":
+            return {"recorded": False, "skipped": True, "reason": "non_private_scope"}
+
+        resolved_user_id = str(user_id or "").strip()
+        if not resolved_user_id:
+            try:
+                snap = self.get_companion_snapshot()
+                resolved_user_id = str(snap.get("user_id") or "").strip()
+            except Exception:
+                resolved_user_id = ""
+
+        api = host_api or self._host_api or discover_private_companion_api()
+        return await invoke_external_album_image_registration(
+            service=self.service,
+            host_api=api,
+            plugin=self._plugin or self,
+            image_path=image_path,
+            content=content,
+            cache_key=cache_key,
+            user_id=resolved_user_id,
+            role_id=role_id,
+            prompt=prompt,
+            caption=caption,
+            source_label=source_label,
+            model=model,
+            size=size,
+            created_at=created_at,
+            scope_kind=scope_kind,
+            tool_name=tool_name,
+            source_plugin=source_plugin,
+            allow_replace_cache_key=allow_replace_cache_key,
+        )
+
+
+_ALBUM_DEDUP_SETTING_KEY = "companion_external_album_dedup_v1"
+_ALBUM_DEDUP_MAX_ENTRIES = 200
+
+
+async def invoke_external_album_image_registration(
+    *,
+    service: MapCompanionService,
+    host_api: Any | None,
+    plugin: object,
+    image_path: str | Path,
+    content: bytes | None = None,
+    cache_key: str = "",
+    user_id: str = "",
+    role_id: str = "",
+    prompt: str = "",
+    caption: str = "",
+    source_label: str = "",
+    model: str = "",
+    size: str = "",
+    created_at: str | None = None,
+    scope_kind: str = "private",
+    tool_name: str = "map_companion.scene_artwork",
+    source_plugin: str = PLUGIN_ID,
+    allow_replace_cache_key: bool = False,
+) -> dict[str, Any]:
+    """Zero-import, private-only, SHA-256/cache_key-deduped album registration helper."""
+    if not bool(service.config.get("enable_companion_bridge", True)):
+        return {"recorded": False, "skipped": True, "reason": "bridge_disabled"}
+    if str(scope_kind or "private").strip().lower() != "private":
+        return {"recorded": False, "skipped": True, "reason": "non_private_scope"}
+
+    api = host_api if host_api is not None else discover_private_companion_api()
+    if api is None:
+        return {"recorded": False, "skipped": True, "reason": "companion_absent"}
+
+    record_pc = probe_callable(api, "record_external_album_image")
+    if record_pc is None:
+        return {"recorded": False, "skipped": True, "reason": "api_method_absent"}
+
+    path_obj = Path(image_path) if image_path else None
+    path_str = str(path_obj) if path_obj is not None else ""
+    raw_bytes: bytes | None = bytes(content) if isinstance(content, (bytes, bytearray, memoryview)) else None
+    if raw_bytes is None and path_obj is not None and path_obj.is_file():
+        try:
+            raw_bytes = path_obj.read_bytes()
+        except OSError:
+            raw_bytes = None
+
+    sha256_hex = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes else ""
+    clean_cache_key = str(cache_key or "").strip()[:120]
+
+    # Deduplicate by SHA-256 and/or cache_key persisted in SQLite runtime_settings
+    stored = service.storage.get_setting(_ALBUM_DEDUP_SETTING_KEY, {})
+    dedup_doc = dict(stored) if isinstance(stored, Mapping) else {}
+    seen_hashes = [str(h) for h in (dedup_doc.get("hashes") or []) if isinstance(h, str)]
+    seen_keys = [str(k) for k in (dedup_doc.get("cache_keys") or []) if isinstance(k, str)]
+    if sha256_hex and sha256_hex in seen_hashes:
+        return {
+            "recorded": False,
+            "deduplicated": True,
+            "reason": "duplicate_sha256",
+            "sha256": sha256_hex,
+            "cache_key": clean_cache_key,
+        }
+    if clean_cache_key and not allow_replace_cache_key and clean_cache_key in seen_keys:
+        return {
+            "recorded": False,
+            "deduplicated": True,
+            "reason": "duplicate_cache_key",
+            "sha256": sha256_hex,
+            "cache_key": clean_cache_key,
+        }
+
+    call_kwargs: dict[str, Any] = {
+        "plugin": plugin,
+        "image_path": path_str,
+        "user_id": str(user_id or "").strip(),
+        "role_id": str(role_id or "").strip(),
+        "prompt": str(prompt or "")[:1800],
+        "model": str(model or "")[:120],
+        "tool_name": str(tool_name or "map_companion.scene_artwork")[:80],
+        "source_plugin": str(source_plugin or PLUGIN_ID)[:80],
+    }
+    if clean_cache_key:
+        call_kwargs["cache_key"] = clean_cache_key
+    if caption and str(caption).strip():
+        call_kwargs["caption"] = str(caption).strip()[:240]
+    if source_label and str(source_label).strip():
+        call_kwargs["source_label"] = str(source_label).strip()[:80]
+    if size:
+        call_kwargs["size"] = str(size)[:32]
+    if created_at:
+        call_kwargs["created_at"] = str(created_at)
+
+    filtered_kwargs = record_pc.filter_kwargs(call_kwargs)
+    if record_pc.missing_required(0, filtered_kwargs):
+        return {"recorded": False, "skipped": True, "reason": "api_signature_incompatible"}
+    try:
+        res = await settle_awaitable(record_pc.call(**filtered_kwargs), timeout=15.0)
+    except Exception as exc:
+        logger.debug("private_companion record_external_album_image best-effort call skipped: %s", exc)
+        return {
+            "recorded": False,
+            "skipped": True,
+            "reason": "error",
+            "error": str(exc),
+            "sha256": sha256_hex,
+            "cache_key": clean_cache_key,
+        }
+
+    recorded_ok = True
+    if isinstance(res, Mapping) and "ok" in res and not bool(res.get("ok")):
+        recorded_ok = False
+    if isinstance(res, Mapping) and "recorded" in res and not bool(res.get("recorded")) and not bool(res.get("deduplicated")):
+        recorded_ok = False
+
+    if recorded_ok:
+        if sha256_hex and sha256_hex not in seen_hashes:
+            seen_hashes.append(sha256_hex)
+        if clean_cache_key:
+            if clean_cache_key in seen_keys:
+                seen_keys.remove(clean_cache_key)
+            seen_keys.append(clean_cache_key)
+        service.storage.save_setting(
+            _ALBUM_DEDUP_SETTING_KEY,
+            {
+                "hashes": seen_hashes[-_ALBUM_DEDUP_MAX_ENTRIES:],
+                "cache_keys": seen_keys[-_ALBUM_DEDUP_MAX_ENTRIES:],
+            },
+        )
+
+    out: dict[str, Any] = {
+        "recorded": recorded_ok,
+        "deduplicated": bool(isinstance(res, Mapping) and res.get("deduplicated")),
+        "sha256": sha256_hex,
+        "cache_key": clean_cache_key,
+    }
+    if isinstance(res, Mapping):
+        out["host_result"] = dict(res)
+    return out

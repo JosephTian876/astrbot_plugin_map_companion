@@ -1,0 +1,447 @@
+/**
+ * 陪伴地图 · 3D 地球 WebGL 上下文原地恢复状态机、移动端 GPU 预算与生命周期钩子
+ * (webgl-recovery.js)
+ * ----------------------------------------------------------------------------
+ * 1. `detectMobileGpuBudget`: 统一识别移动端 / Android WebView 并给出防 OOM 显存预算
+ *    （限幅 DPR、关闭 MSAA、降低瓦片缓存与并发、跳过重复 hillshade DEM、减半自定义球面网格）。
+ * 2. `createWebglRecoveryStateMachine`: 可重入 `webglcontextlost -> webglcontextrestored`
+ *    原地恢复 + 5 秒可见态重建看门狗（30s 内最多重建 3 次，超限仅显示非破坏性手动重试条，
+ *    绝不自动降级为 2D 网格画布或 flat 档）。
+ * 3. `installWindowWebglHooks`: 暴露 `window.__MC_PAUSE_WEBGL__` / `__MC_RESUME_WEBGL__` /
+ *    `__MC_TRIM_GPU_CACHE__` 供 Android WebView 切后台与 `onTrimMemory` 安全调用。
+ */
+
+const MANUAL_RELOAD_BANNER_ID = "mc-earth-reload-banner";
+
+export function isMapStyleAlive(map) {
+  if (!map) return false;
+  if ("style" in map && !map.style) return false;
+  if (typeof map.getStyle === "function") {
+    try {
+      if (map.getStyle() === null) return false;
+    } catch (_) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function detectMobileGpuBudget({
+  isFlat = false,
+  isLite = false,
+  win = typeof window !== "undefined" ? window : null,
+  doc = typeof document !== "undefined" ? document : null,
+} = {}) {
+  let isAndroidEmbed = false;
+  let isMobileClass = false;
+  let narrowViewport = false;
+  let coarsePointer = false;
+  let deviceMemoryGb = null;
+  let hostDpr = 1;
+
+  try {
+    const search = String(win?.location?.search || "");
+    isAndroidEmbed =
+      doc?.documentElement?.dataset?.embed === "android" ||
+      Boolean(doc?.documentElement?.classList?.contains?.("mc-embed-android")) ||
+      /[?&]embed=android(?:&|$)/i.test(search);
+    isMobileClass = Boolean(doc?.documentElement?.classList?.contains?.("mc-mobile-ui"));
+    const w = Number(win?.innerWidth);
+    narrowViewport = Number.isFinite(w) && w > 0 && w <= 768;
+    coarsePointer = Boolean(win?.matchMedia?.("(pointer: coarse)")?.matches);
+    const dm = Number(win?.navigator?.deviceMemory);
+    if (Number.isFinite(dm) && dm > 0) deviceMemoryGb = dm;
+    const rawDpr = Number(win?.devicePixelRatio);
+    if (Number.isFinite(rawDpr) && rawDpr > 0) hostDpr = rawDpr;
+  } catch (_) {}
+
+  const isMobile = Boolean(isAndroidEmbed || isMobileClass || narrowViewport || coarsePointer);
+  const lowMemory = deviceMemoryGb !== null && deviceMemoryGb <= 4;
+  const highMemory = deviceMemoryGb !== null && deviceMemoryGb >= 6;
+
+  let pixelRatio = Math.min(2, hostDpr);
+  if (isFlat) pixelRatio = 1;
+  else if (isMobile) pixelRatio = Math.min(lowMemory ? 1.25 : 1.5, hostDpr);
+  else if (isLite) pixelRatio = Math.min(1.25, hostDpr);
+
+  let maxTileCacheSize = isLite ? 256 : 512;
+  if (isFlat) maxTileCacheSize = isMobile ? 96 : 192;
+  else if (isMobile) maxTileCacheSize = highMemory ? 128 : 96;
+
+  return {
+    isMobile,
+    isAndroidEmbed,
+    deviceMemoryGb,
+    lowMemory,
+    pixelRatio,
+    antialias: !isFlat && !isMobile,
+    powerPreference: isFlat ? "low-power" : isMobile ? "default" : "high-performance",
+    maxTileCacheSize,
+    maxParallelImageRequests: isMobile ? 8 : isFlat ? 12 : 24,
+    skipHillshadeDem: isMobile,
+    atmosphereSegments: isMobile ? [48, 96] : [96, 192],
+    terminatorSegments: isMobile ? [32, 64] : [64, 128],
+    fogSphereSegments: isMobile ? [24, 48] : [40, 80],
+  };
+}
+
+export function snapshotCameraPose(map) {
+  if (!map) return null;
+  try {
+    const c = map.getCenter?.();
+    const lng = Number(c?.lng);
+    const lat = Number(c?.lat);
+    const zoom = Number(map.getZoom?.());
+    const pitch = Number(map.getPitch?.());
+    const bearing = Number(map.getBearing?.());
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+    return {
+      center: [lng, lat],
+      zoom: Number.isFinite(zoom) ? zoom : undefined,
+      pitch: Number.isFinite(pitch) ? pitch : undefined,
+      bearing: Number.isFinite(bearing) ? bearing : undefined,
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+export function restoreCameraPose(map, pose) {
+  if (!map || !pose || !isMapStyleAlive(map)) return false;
+  if (!Array.isArray(pose.center) || pose.center.length < 2) return false;
+  const opts = { center: pose.center };
+  if (Number.isFinite(pose.zoom)) opts.zoom = pose.zoom;
+  if (Number.isFinite(pose.pitch)) opts.pitch = pose.pitch;
+  if (Number.isFinite(pose.bearing)) opts.bearing = pose.bearing;
+  try {
+    if (typeof map.jumpTo === "function") {
+      map.jumpTo(opts);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+export function pauseEngineGlActivity(engine) {
+  if (!engine) return;
+  try { engine.arcs3dLayer?.pause?.(); } catch (_) {}
+  try { engine.transitVehiclesLayer?.pause?.(); } catch (_) {}
+  try { engine.fogGlLayer?.pause?.(); } catch (_) {}
+  if (engine._solarTimer) {
+    clearInterval(engine._solarTimer);
+    engine._solarTimer = null;
+  }
+  try { engine.cinematicCam?.stopOrbit?.(); } catch (_) {}
+  try { engine.mlControls?.setStarfieldActive?.(false); } catch (_) {}
+}
+
+export function resumeEngineGlActivity(engine) {
+  if (!engine || engine._webglContextLost || !engine.mlMap) return false;
+  try { engine.arcs3dLayer?.resume?.(); } catch (_) {}
+  try { engine.transitVehiclesLayer?.resume?.(); } catch (_) {}
+  try { engine.fogGlLayer?.resume?.(); } catch (_) {}
+  try { engine._startSolarRefreshTimer?.(); } catch (_) {}
+  try { engine.mlControls?.syncCameraUi?.(); } catch (_) {}
+  if (engine.mlReady && isMapStyleAlive(engine.mlMap)) {
+    try { engine.mlMap.resize?.(); } catch (_) {}
+    try { engine.mlMap.triggerRepaint?.(); } catch (_) {}
+  }
+  return true;
+}
+
+export function trimEngineGpuCache(engine) {
+  const map = engine?.mlMap || null;
+  if (!map || engine?._webglContextLost || !isMapStyleAlive(map)) {
+    return { ok: true, trimmed: 0 };
+  }
+  let trimmed = 0;
+  const buckets = [map.style?.tileManagers, map.style?.sourceCaches];
+  for (const bucket of buckets) {
+    if (!bucket || typeof bucket !== "object") continue;
+    for (const tm of Object.values(bucket)) {
+      if (!tm || typeof tm !== "object") continue;
+      if (typeof tm._outOfViewCache?.reset === "function") {
+        try { tm._outOfViewCache.reset(); trimmed += 1; } catch (_) {}
+      } else if (typeof tm._cache?.reset === "function") {
+        try { tm._cache.reset(); trimmed += 1; } catch (_) {}
+      }
+    }
+  }
+  return { ok: true, trimmed };
+}
+
+export function dismissManualEarthReloadBanner(doc = typeof document !== "undefined" ? document : null) {
+  try {
+    doc?.getElementById?.(MANUAL_RELOAD_BANNER_ID)?.remove?.();
+  } catch (_) {}
+}
+
+export function showManualEarthReloadBanner(
+  engine,
+  { onRetry = null, doc = typeof document !== "undefined" ? document : null } = {}
+) {
+  if (!doc || typeof doc.createElement !== "function") return null;
+  dismissManualEarthReloadBanner(doc);
+  const host = doc.getElementById?.("map-layer-world") || doc.body;
+  if (!host || typeof host.appendChild !== "function") return null;
+
+  const banner = doc.createElement("div");
+  banner.id = MANUAL_RELOAD_BANNER_ID;
+  banner.className = "mc-earth-reload-banner";
+  banner.setAttribute("role", "alert");
+
+  const msg = doc.createElement("span");
+  msg.className = "mc-earth-reload-msg";
+  msg.textContent = "3D 地球图形上下文多次重置，请点击重试恢复";
+
+  const btn = doc.createElement("button");
+  btn.type = "button";
+  btn.id = "btn-mc-earth-reload";
+  btn.className = "mc-btn mc-btn-primary mc-btn-sm mc-earth-reload-btn";
+  btn.textContent = "重新加载 3D 地球";
+  btn.addEventListener("click", (ev) => {
+    ev?.stopPropagation?.();
+    dismissManualEarthReloadBanner(doc);
+    onRetry?.();
+  });
+
+  banner.appendChild(msg);
+  banner.appendChild(btn);
+  host.appendChild(banner);
+  engine?.callbacks?.onToast?.("3D 地球图形上下文多次重置，请点击「重新加载 3D 地球」重试", "warn", 5000);
+  return banner;
+}
+
+export function teardownMapLibreInstance(engine, detachGraticuleFn = null) {
+  if (!engine) return;
+  if (engine._solarTimer) { clearInterval(engine._solarTimer); engine._solarTimer = null; }
+  if (engine._shortcutsCleanup) { engine._shortcutsCleanup(); engine._shortcutsCleanup = null; }
+  if (engine._touchGesturesCleanup) { engine._touchGesturesCleanup(); engine._touchGesturesCleanup = null; }
+  if (engine._webglLostCleanup) { engine._webglLostCleanup(); engine._webglLostCleanup = null; }
+  engine._clearAllMarkers?.();
+  engine._clearSearchMarker?.();
+  try { detachGraticuleFn?.(engine.mlMap); } catch (_) {}
+  engine.mlGraticuleMarkers = [];
+  engine.geHud?.destroy?.(); engine.geHud = null;
+  engine.mlControls?.destroy?.(); engine.mlControls = null;
+  engine.arcs3dLayer = null; engine.transitVehiclesLayer = null;
+  engine.terminatorGlLayer = null; engine.atmosphereGlLayer = null; engine.fogGlLayer = null;
+  if (engine.mlMap) { try { engine.mlMap.remove(); } catch (_) {} engine.mlMap = null; }
+  engine.mlReady = false;
+}
+
+export function createWebglRecoveryStateMachine(
+  engine,
+  {
+    watchdogMs = 5000,
+    rebuildYieldMs = 250,
+    maxRebuildsPerWindow = 3,
+    rebuildWindowMs = 30000,
+    doc = typeof document !== "undefined" ? document : null,
+  } = {}
+) {
+  let watchdogTimer = null;
+  let visibilityHandler = null;
+  let rebuildTimestamps = [];
+  let destroyed = false;
+
+  const getDoc = () => doc || (typeof document !== "undefined" ? document : null);
+
+  const clearWatchdog = () => {
+    if (watchdogTimer !== null) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
+    if (visibilityHandler) {
+      try { getDoc()?.removeEventListener?.("visibilitychange", visibilityHandler); } catch (_) {}
+      visibilityHandler = null;
+    }
+  };
+
+  const isVisible = () => {
+    const d = getDoc();
+    if (!d) return true;
+    if (typeof d.visibilityState === "string") return d.visibilityState === "visible";
+    return !d.hidden;
+  };
+
+  const triggerWatchdogCheck = () => {
+    clearWatchdog();
+    if (destroyed || !engine?._webglContextLost) return;
+    if (!isVisible()) {
+      const d = getDoc();
+      if (d && typeof d.addEventListener === "function") {
+        visibilityHandler = () => {
+          if (isVisible()) {
+            const h = visibilityHandler;
+            visibilityHandler = null;
+            try { d.removeEventListener?.("visibilitychange", h); } catch (_) {}
+            if (!destroyed && engine?._webglContextLost) {
+              rebuildInstance();
+            }
+          }
+        };
+        d.addEventListener("visibilitychange", visibilityHandler);
+      }
+      return;
+    }
+    rebuildInstance();
+  };
+
+  const rebuildInstance = async ({ manual = false } = {}) => {
+    if (destroyed || !engine || engine._rebuildingMapLibre) return false;
+    const now = Date.now();
+    if (manual) {
+      rebuildTimestamps = [];
+    } else {
+      rebuildTimestamps = rebuildTimestamps.filter((ts) => now - ts < rebuildWindowMs);
+      if (rebuildTimestamps.length >= maxRebuildsPerWindow) {
+        showManualEarthReloadBanner(engine, {
+          doc: getDoc(),
+          onRetry: () => { rebuildInstance({ manual: true }); },
+        });
+        return false;
+      }
+    }
+
+    rebuildTimestamps.push(now);
+    engine._rebuildingMapLibre = true;
+    clearWatchdog();
+    dismissManualEarthReloadBanner(getDoc());
+
+    const savedPose = engine._recoveryCameraPose || snapshotCameraPose(engine.mlMap);
+    engine._recoveryCameraPose = savedPose;
+
+    try {
+      engine._teardownMapLibreForRebuild?.();
+      if (rebuildYieldMs > 0) {
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, rebuildYieldMs);
+          t?.unref?.();
+        });
+      }
+      if (destroyed) return false;
+      engine._webglContextLost = false;
+      engine._pendingRecoveryRestore = true;
+      engine._pendingRebuildCameraPose = savedPose;
+      await engine._activateTier1MapLibre?.({ silent: true });
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      engine._rebuildingMapLibre = false;
+    }
+  };
+
+  const onContextLost = () => {
+    if (destroyed || !engine) return;
+    engine._webglContextLost = true;
+    engine.mlReady = false;
+    try { getDoc()?.body?.classList?.remove?.("map-interacting"); } catch (_) {}
+    const pose = snapshotCameraPose(engine.mlMap);
+    if (pose) engine._recoveryCameraPose = pose;
+    pauseEngineGlActivity(engine);
+    engine.callbacks?.onToast?.("图形上下文短暂重置，正在恢复 3D 地球…", "info", 4000);
+    clearWatchdog();
+    watchdogTimer = setTimeout(triggerWatchdogCheck, Math.max(0, Number(watchdogMs) || 5000));
+    watchdogTimer?.unref?.();
+  };
+
+  const onContextRestored = () => {
+    if (destroyed || !engine) return;
+    clearWatchdog();
+    dismissManualEarthReloadBanner(getDoc());
+    engine.arcs3dLayer = null;
+    engine.transitVehiclesLayer = null;
+    engine.terminatorGlLayer = null;
+    engine.atmosphereGlLayer = null;
+    engine.fogGlLayer = null;
+    engine._webglContextLost = false;
+    engine._pendingRecoveryRestore = true;
+  };
+
+  const onStyleLoadAfterRecovery = (map) => {
+    if (destroyed || !engine || !engine._pendingRecoveryRestore) return false;
+    engine._pendingRecoveryRestore = false;
+    dismissManualEarthReloadBanner(getDoc());
+    const pose = engine._pendingRebuildCameraPose || engine._recoveryCameraPose;
+    engine._pendingRebuildCameraPose = null;
+    if (pose) restoreCameraPose(map, pose);
+    if (!engine._webglPaused) {
+      try { engine._startSolarRefreshTimer?.(); } catch (_) {}
+      try { engine.arcs3dLayer?.resume?.(); } catch (_) {}
+      try { engine.transitVehiclesLayer?.resume?.(); } catch (_) {}
+      try { engine.fogGlLayer?.resume?.(); } catch (_) {}
+    }
+    try { map?.resize?.(); } catch (_) {}
+    engine.callbacks?.onToast?.("3D 地球已恢复", "info", 3200);
+    return true;
+  };
+
+  return {
+    onContextLost,
+    onContextRestored,
+    onStyleLoadAfterRecovery,
+    rebuildInstance,
+    onVisibilityResume() {
+      if (!destroyed && engine?._webglContextLost && isVisible() && watchdogTimer === null) {
+        triggerWatchdogCheck();
+      }
+    },
+    get rebuildCountInWindow() {
+      const now = Date.now();
+      return rebuildTimestamps.filter((ts) => now - ts < rebuildWindowMs).length;
+    },
+    destroy() {
+      destroyed = true;
+      clearWatchdog();
+      dismissManualEarthReloadBanner(getDoc());
+    },
+  };
+}
+
+export function installWindowWebglHooks(engine, win = typeof window !== "undefined" ? window : null) {
+  if (!win || !engine) return () => {};
+  const pauseFn = () => {
+    try {
+      engine._webglPaused = true;
+      pauseEngineGlActivity(engine);
+      engine.tier0?.stop?.();
+      return { ok: true, paused: true };
+    } catch (_) {
+      return { ok: false, paused: true };
+    }
+  };
+  const resumeFn = () => {
+    try {
+      engine._webglPaused = false;
+      if (engine._webglContextLost) {
+        engine._webglRecovery?.onVisibilityResume?.();
+        return { ok: true, paused: false, recovering: true };
+      }
+      if (engine.activeTier === "tier0_offline" && !engine._offlineGlobeActive) {
+        engine.tier0?.start?.();
+      } else {
+        resumeEngineGlActivity(engine);
+      }
+      return { ok: true, paused: false };
+    } catch (_) {
+      return { ok: false, paused: false };
+    }
+  };
+  const trimFn = () => {
+    try {
+      return trimEngineGpuCache(engine);
+    } catch (_) {
+      return { ok: false, trimmed: 0 };
+    }
+  };
+  win.__MC_PAUSE_WEBGL__ = pauseFn;
+  win.__MC_RESUME_WEBGL__ = resumeFn;
+  win.__MC_TRIM_GPU_CACHE__ = trimFn;
+  return () => {
+    if (win.__MC_PAUSE_WEBGL__ === pauseFn) win.__MC_PAUSE_WEBGL__ = () => ({ ok: true, paused: true });
+    if (win.__MC_RESUME_WEBGL__ === resumeFn) win.__MC_RESUME_WEBGL__ = () => ({ ok: true, paused: false });
+    if (win.__MC_TRIM_GPU_CACHE__ === trimFn) win.__MC_TRIM_GPU_CACHE__ = () => ({ ok: true, trimmed: 0 });
+  };
+}

@@ -1,0 +1,358 @@
+{
+  "schema_version": 2,
+  "preset_id": "modern_apartment",
+  "template_id": "modern_apartment",
+  "icon": "🏙️",
+  "world_id": "modern_apartment",
+  "name": "现代暖光公寓 · 晨光海滨城",
+  "tagline": "落地窗晨光、木质书房与海滨慢生活街区",
+  "aesthetic_hint": "无印暖木极简现代公寓，落地玻璃透进海风与柔和日光，米白亚麻与原木色调",
+  "default_city": {
+    "name": "晨光海滨城",
+    "region": "海滨湾区",
+    "lat": 36.0671,
+    "lng": 120.3826,
+    "timezone": "Asia/Shanghai",
+    "zoom": 13.5
+  },
+  "vector_map": {
+    "backdrop_mode": "vector",
+    "backdrop_image_url": "",
+    "terrain_style": "coastal",
+    "routes": [
+      {"from": "apt:home", "to": "apt:boardwalk", "mode": "walk", "label": "海风林荫步道", "duration_min": 8},
+      {"from": "apt:home", "to": "apt:cafe", "mode": "walk", "label": "梧桐街角步行", "duration_min": 5},
+      {"from": "apt:cafe", "to": "apt:bookstore", "mode": "walk", "label": "慢生活文化街", "duration_min": 6},
+      {"from": "apt:boardwalk", "to": "apt:park", "mode": "walk", "label": "观海栈道", "duration_min": 11},
+      {"from": "apt:home", "to": "apt:station", "mode": "tram", "label": "海湾观光轻轨", "duration_min": 14}
+    ],
+    "anchors": {}
+  },
+  "world": {
+    "schema_version": 2,
+    "world_id": "modern_apartment",
+    "template_id": "modern_apartment",
+    "role_id": "companion",
+    "role_name": "你的伙伴",
+    "name": "现代暖光公寓 · 晨光海滨城",
+    "tagline": "落地窗晨光、木质书房与海滨慢生活街区",
+    "aesthetic_hint": "无印暖木极简现代公寓，落地玻璃透进海风与柔和日光，米白亚麻与原木色调",
+    "description": "开箱即用的现代海滨城市与五室暖光公寓，支持真实 3D 地球、手绘海湾图集与沉浸室内平面。",
+    "mode": "real",
+    "active_renderer": "auto",
+    "realism_level": 1,
+    "theme_id": "muji_paper",
+    "default_center": {"lat": 36.0671, "lng": 120.3826, "zoom": 13.5},
+    "default_city": {
+      "name": "晨光海滨城",
+      "region": "海滨湾区",
+      "lat": 36.0671,
+      "lng": 120.3826,
+      "timezone": "Asia/Shanghai",
+      "zoom": 13.5
+    },
+    "vector_map": {
+      "backdrop_mode": "vector",
+      "backdrop_image_url": "",
+      "terrain_style": "coastal",
+      "routes": [],
+      "anchors": {}
+    },
+    "tags": ["modern", "cozy", "coastal", "quiet", "home"]
+  },
+  "indoor_spaces": [
+    {
+      "space_id": "indoor:modern_apartment",
+      "place_id": "apt:home",
+      "name": "现代暖光公寓 · 室内平面",
+      "subtitle": "五室采光格局 · 落地观景阳台与暖木起居空间",
+      "theme": "muji_paper",
+      "viewbox": "0 0 640 440",
+      "exterior_label": "窗外 · 晨光海湾与白帆海岸线",
+      "backdrop_mode": "vector",
+      "backdrop_image_url": "",
+      "rooms": [
+        {
+          "room_id": "living_room",
+          "name": "暖光客厅",
+          "kind": "living",
+          "icon": "🛋️",
+          "x": 36, "y": 46, "w": 244, "h": 208,
+          "bounds": [36, 46, 244, 208],
+          "door": {"x": 280, "y": 134, "orientation": "right", "radius": 28},
+          "doorways": [
+            {"x": 280, "y": 134, "orientation": "right", "radius": 28, "to_room_id": "study_room"},
+            {"x": 152, "y": 254, "orientation": "bottom", "radius": 26, "to_room_id": "bedroom"}
+          ],
+          "windows": [{"x": 76, "y": 46, "w": 146, "side": "top"}],
+          "furniture": [
+            {"type": "rug", "label": "编织棉麻地毯", "x": 66, "y": 116, "w": 164, "h": 92},
+            {"type": "sofa", "label": "米白亚麻沙发", "x": 78, "y": 78, "w": 140, "h": 42},
+            {"type": "tea_table", "label": "原木茶几", "x": 106, "y": 140, "w": 86, "h": 48},
+            {"type": "plant", "label": "琴叶榕绿植", "x": 234, "y": 66, "w": 28, "h": 28},
+            {"type": "lamp", "label": "落地暖光灯", "x": 46, "y": 72, "w": 22, "h": 22}
+          ],
+          "ambient_text": "日光透过轻纱帘洒在亚麻沙发上，茶几上的温水还冒着细腻热气。",
+          "role_anchor": {"x": 148, "y": 130},
+          "user_anchor": {"x": 148, "y": 204},
+          "anchor": [0.2312, 0.2955]
+        },
+        {
+          "room_id": "study_room",
+          "name": "采光书房",
+          "kind": "study",
+          "icon": "📚",
+          "x": 280, "y": 46, "w": 216, "h": 208,
+          "bounds": [280, 46, 216, 208],
+          "door": {"x": 384, "y": 254, "orientation": "bottom", "radius": 28},
+          "doorways": [
+            {"x": 384, "y": 254, "orientation": "bottom", "radius": 28, "to_room_id": "kitchen_entry"}
+          ],
+          "windows": [{"x": 324, "y": 46, "w": 124, "side": "top"}],
+          "furniture": [
+            {"type": "desk", "label": "胡桃木书桌", "x": 318, "y": 84, "w": 124, "h": 48},
+            {"type": "bookshelf", "label": "整墙落地书架", "x": 290, "y": 146, "w": 24, "h": 92},
+            {"type": "armchair", "label": "阅读单人椅", "x": 424, "y": 168, "w": 42, "h": 42},
+            {"type": "lamp", "label": "黄铜护眼台灯", "x": 452, "y": 76, "w": 20, "h": 20}
+          ],
+          "ambient_text": "宽大木桌上摊开着笔记本与平板，靠窗一角安静而明亮。",
+          "role_anchor": {"x": 374, "y": 152},
+          "user_anchor": {"x": 438, "y": 190},
+          "anchor": [0.5844, 0.3455]
+        },
+        {
+          "room_id": "balcony",
+          "name": "观景阳台",
+          "kind": "balcony",
+          "icon": "🌿",
+          "x": 496, "y": 46, "w": 108, "h": 208,
+          "bounds": [496, 46, 108, 208],
+          "door": {"x": 496, "y": 138, "orientation": "left", "radius": 24},
+          "doorways": [
+            {"x": 496, "y": 138, "orientation": "left", "radius": 24, "to_room_id": "study_room"}
+          ],
+          "windows": [{"x": 604, "y": 68, "w": 164, "side": "right"}],
+          "furniture": [
+            {"type": "armchair", "label": "藤编休闲椅", "x": 528, "y": 86, "w": 40, "h": 40},
+            {"type": "tea_table", "label": "阳台小圆桌", "x": 532, "y": 144, "w": 36, "h": 34},
+            {"type": "plant", "label": "迷迭香花槽", "x": 566, "y": 196, "w": 28, "h": 42}
+          ],
+          "ambient_text": "推开玻璃门吹一会儿海风，整片海湾的帆影和晚霞都能收入眼底。",
+          "role_anchor": {"x": 546, "y": 124},
+          "user_anchor": {"x": 546, "y": 196},
+          "anchor": [0.8531, 0.2818]
+        },
+        {
+          "room_id": "bedroom",
+          "name": "静谧卧室",
+          "kind": "bedroom",
+          "icon": "🛏️",
+          "x": 36, "y": 254, "w": 244, "h": 148,
+          "bounds": [36, 254, 244, 148],
+          "door": {"x": 280, "y": 318, "orientation": "right", "radius": 26},
+          "doorways": [
+            {"x": 280, "y": 318, "orientation": "right", "radius": 26, "to_room_id": "kitchen_entry"}
+          ],
+          "windows": [{"x": 84, "y": 402, "w": 116, "side": "bottom"}],
+          "furniture": [
+            {"type": "rug", "label": "床边柔绒地毯", "x": 56, "y": 272, "w": 152, "h": 106},
+            {"type": "bed", "label": "原木双人床", "x": 60, "y": 282, "w": 124, "h": 86},
+            {"type": "lamp", "label": "床头暖光灯", "x": 192, "y": 348, "w": 20, "h": 20},
+            {"type": "plant", "label": "窗边小绿植", "x": 236, "y": 356, "w": 24, "h": 24}
+          ],
+          "ambient_text": "晒过太阳的棉麻床品带着柔软蓬松的香气，夜灯始终柔和微暖。",
+          "role_anchor": {"x": 152, "y": 326},
+          "user_anchor": {"x": 218, "y": 326},
+          "anchor": [0.2375, 0.7409]
+        },
+        {
+          "room_id": "kitchen_entry",
+          "name": "餐厨与玄关",
+          "kind": "kitchen",
+          "icon": "☕",
+          "x": 280, "y": 254, "w": 324, "h": 148,
+          "bounds": [280, 254, 324, 148],
+          "door": {"x": 546, "y": 402, "orientation": "bottom", "radius": 28},
+          "doorways": [
+            {"x": 546, "y": 402, "orientation": "bottom", "radius": 28, "to_room_id": "exterior"}
+          ],
+          "windows": [{"x": 346, "y": 402, "w": 102, "side": "bottom"}],
+          "furniture": [
+            {"type": "kitchen_counter", "label": "开放式料理台", "x": 298, "y": 268, "w": 138, "h": 36},
+            {"type": "dining_table", "label": "白橡木餐桌", "x": 456, "y": 292, "w": 88, "h": 54},
+            {"type": "plant", "label": "玄关迎客绿植", "x": 566, "y": 274, "w": 24, "h": 24}
+          ],
+          "ambient_text": "手冲咖啡壶轻声作响，玄关处放着刚带回来的鲜花与钥匙盘。",
+          "role_anchor": {"x": 388, "y": 334},
+          "user_anchor": {"x": 496, "y": 334},
+          "anchor": [0.6062, 0.7591]
+        }
+      ]
+    }
+  ],
+  "places": [
+    {
+      "place_id": "apt:home",
+      "world_id": "modern_apartment",
+      "region_name": "海滨湾区",
+      "city": "晨光海滨城",
+      "name": "现代暖光公寓",
+      "subtitle": "常驻居所 · 五室采光室内平面",
+      "kind": "home",
+      "category": "home",
+      "indoor_or_outdoor": "indoor",
+      "lat": 36.0671, "lng": 120.3826,
+      "canvas_x": 0.46, "canvas_y": 0.46,
+      "canvas_pos": [0.46, 0.46],
+      "timezone": "Asia/Shanghai",
+      "familiarity_score": 1.0, "visit_count": 32, "fog_state": "home",
+      "indoor_space_id": "indoor:modern_apartment",
+      "backdrop_key": "warm_apartment",
+      "visual_brief": "海滨高层暖木公寓，大面落地窗与柔和亚麻窗帘，远眺湛蓝海湾",
+      "summary": "温馨自在的常驻公寓，推门可进入五室无印风室内平面图。",
+      "description": "温馨自在的常驻公寓，推门可进入五室无印风室内平面图。",
+      "travel_routes": ["apt:boardwalk", "apt:cafe", "apt:station"]
+    },
+    {
+      "place_id": "apt:boardwalk",
+      "world_id": "modern_apartment",
+      "region_name": "海滨湾区",
+      "city": "晨光海滨城",
+      "name": "海滨木栈道",
+      "subtitle": "听浪散步与夕阳慢跑海岸线",
+      "kind": "park",
+      "category": "park",
+      "indoor_or_outdoor": "outdoor",
+      "lat": 36.0598, "lng": 120.3912,
+      "canvas_x": 0.68, "canvas_y": 0.64,
+      "canvas_pos": [0.68, 0.64],
+      "timezone": "Asia/Shanghai",
+      "familiarity_score": 0.84, "visit_count": 16, "fog_state": "visited",
+      "indoor_space_id": null,
+      "backdrop_key": "coastal_pier",
+      "visual_brief": "延伸向蔚蓝海湾的原木海滨栈道，海鸥掠过礁石与温柔海风",
+      "summary": "沿着海岸蜿蜒的木质步道，黄昏时分海面会铺满暖金色碎光。",
+      "description": "沿着海岸蜿蜒的木质步道，黄昏时分海面会铺满暖金色碎光。",
+      "travel_routes": ["apt:home", "apt:park"]
+    },
+    {
+      "place_id": "apt:cafe",
+      "world_id": "modern_apartment",
+      "region_name": "海滨湾区",
+      "city": "晨光海滨城",
+      "name": "拐角手冲咖啡馆",
+      "subtitle": "浅烘单品与奶油可颂香气",
+      "kind": "cafe",
+      "category": "cafe",
+      "indoor_or_outdoor": "indoor",
+      "lat": 36.0715, "lng": 120.3884,
+      "canvas_x": 0.62, "canvas_y": 0.34,
+      "canvas_pos": [0.62, 0.34],
+      "timezone": "Asia/Shanghai",
+      "familiarity_score": 0.78, "visit_count": 12, "fog_state": "visited",
+      "indoor_space_id": null,
+      "backdrop_key": "corner_cafe",
+      "visual_brief": "梧桐树荫下的原木街角咖啡馆，靠窗卡座与温暖手冲咖啡雾气",
+      "summary": "常去歇脚的小咖啡馆，午后总能闻到现磨咖啡豆和刚出炉的烘焙香。",
+      "description": "常去歇脚的小咖啡馆，午后总能闻到现磨咖啡豆和刚出炉的烘焙香。",
+      "travel_routes": ["apt:home", "apt:bookstore"]
+    },
+    {
+      "place_id": "apt:bookstore",
+      "world_id": "modern_apartment",
+      "region_name": "海滨湾区",
+      "city": "晨光海滨城",
+      "name": "银杏独立书店",
+      "subtitle": "黑胶唱片角与安静阅读长廊",
+      "kind": "bookstore",
+      "category": "bookstore",
+      "indoor_or_outdoor": "indoor",
+      "lat": 36.0748, "lng": 120.3765,
+      "canvas_x": 0.36, "canvas_y": 0.28,
+      "canvas_pos": [0.36, 0.28],
+      "timezone": "Asia/Shanghai",
+      "familiarity_score": 0.68, "visit_count": 8, "fog_state": "visited",
+      "indoor_space_id": null,
+      "backdrop_key": "sunlit_studio",
+      "visual_brief": "木质挑高独立书店，满墙精选书籍与暖色阅读长桌",
+      "summary": "藏在银杏路尽头的静谧书屋，适合挑一本散文集消磨一下午。",
+      "description": "藏在银杏路尽头的静谧书屋，适合挑一本散文集消磨一下午。",
+      "travel_routes": ["apt:cafe", "apt:home"]
+    },
+    {
+      "place_id": "apt:park",
+      "world_id": "modern_apartment",
+      "region_name": "海滨湾区",
+      "city": "晨光海滨城",
+      "name": "夕阳观海公园",
+      "subtitle": "礁石草坪与日落长椅",
+      "kind": "park",
+      "category": "park",
+      "indoor_or_outdoor": "outdoor",
+      "lat": 36.0542, "lng": 120.3738,
+      "canvas_x": 0.28, "canvas_y": 0.66,
+      "canvas_pos": [0.28, 0.66],
+      "timezone": "Asia/Shanghai",
+      "familiarity_score": 0.56, "visit_count": 5, "fog_state": "visited",
+      "indoor_space_id": null,
+      "backdrop_key": "waterside_park",
+      "visual_brief": "临海缓坡草坪公园，松柏与看海长椅映着暖橙暮色",
+      "summary": "视野开阔的海角公园，晴天傍晚能看见完整的海上日落。",
+      "description": "视野开阔的海角公园，晴天傍晚能看见完整的海上日落。",
+      "travel_routes": ["apt:boardwalk", "apt:home"]
+    },
+    {
+      "place_id": "apt:station",
+      "world_id": "modern_apartment",
+      "region_name": "海滨湾区",
+      "city": "晨光海滨城",
+      "name": "海湾观光轻轨站",
+      "subtitle": "贴海行驶的高架玻璃站台（待探索）",
+      "kind": "station",
+      "category": "station",
+      "indoor_or_outdoor": "outdoor",
+      "lat": 36.0825, "lng": 120.4020,
+      "canvas_x": 0.80, "canvas_y": 0.28,
+      "canvas_pos": [0.80, 0.28],
+      "timezone": "Asia/Shanghai",
+      "familiarity_score": 0.14, "visit_count": 0, "fog_state": "heard",
+      "indoor_space_id": null,
+      "backdrop_key": "coastal_pier",
+      "visual_brief": "贴近海岸线的高架轻轨站台，玻璃顶棚倒映天空与远海",
+      "summary": "听说乘上这班临海轻轨，可以一路看遍整条海岸线的风景。",
+      "description": "听说乘上这班临海轻轨，可以一路看遍整条海岸线的风景。",
+      "travel_routes": ["apt:home"]
+    }
+  ],
+  "transit_edges": [
+    {"from_place_id": "apt:home", "to_place_id": "apt:boardwalk", "mode": "walk", "label": "海风林荫步道", "duration_min": 8},
+    {"from_place_id": "apt:home", "to_place_id": "apt:cafe", "mode": "walk", "label": "梧桐街角步行", "duration_min": 5},
+    {"from_place_id": "apt:cafe", "to_place_id": "apt:bookstore", "mode": "walk", "label": "慢生活文化街", "duration_min": 6},
+    {"from_place_id": "apt:home", "to_place_id": "apt:park", "mode": "walk", "label": "缓坡观海小路", "duration_min": 10},
+    {"from_place_id": "apt:boardwalk", "to_place_id": "apt:park", "mode": "walk", "label": "海岸栈道", "duration_min": 11},
+    {"from_place_id": "apt:home", "to_place_id": "apt:station", "mode": "tram", "label": "海湾观光轻轨", "duration_min": 14}
+  ],
+  "initial_presence": {
+    "role_id": "companion",
+    "current_place_id": "apt:home",
+    "room_id": "living_room",
+    "state": "staying",
+    "presence_mode": "observing",
+    "mood": "calm",
+    "activity": "在暖光客厅泡了一杯热茶",
+    "status_line": "窗外的海风很轻，屋里的阳光刚好落在沙发一角。"
+  },
+  "sample_logs": [
+    {
+      "log_id": "log_apt_1",
+      "place_id": "apt:home",
+      "day_offset": 0,
+      "time_label": "09:15",
+      "summary": "在现代暖光公寓拉开窗帘透透气",
+      "weather_summary": "晴朗微风 20°C",
+      "slice_text": "早上的光线特别干净，顺手给阳台的迷迭香浇了一点水。"
+    }
+  ],
+  "sample_photos": [],
+  "sample_memories": []
+}

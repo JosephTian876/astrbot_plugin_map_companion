@@ -1,0 +1,1033 @@
+"""Runtime config domain: public config, settings, UI prefs/themes, avatars, skill tools, offline & health.
+
+Mixin of :class:`core.map_service.MapCompanionService` (Strangler-Fig extraction).
+Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
+"""
+
+from __future__ import annotations
+
+import logging
+
+import asyncio
+import inspect
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import Any
+
+from .. import proxy_config
+from ..fog_of_war import normalize_world_familiarity, resolve_discovered_place_ids
+from ..config_defaults import (
+    normalize_auto_photo_on_arrival,
+    normalize_autonomous_photo_cooldown_minutes,
+    normalize_autonomous_photo_daily_limit,
+    normalize_autonomous_photo_share_mode,
+    resolve_standalone_port,
+)
+from ..proxy_config import (
+    get_configured_proxy,
+    normalize_bypass_domains,
+    test_proxy_connectivity,
+    validate_proxy_url,
+)
+from ..world_models import AUTO_FOLLOW_COTTAGE_THEME, DEFAULT_ROLE_ID, DEFAULT_ROLE_NAME, normalize_ui_theme
+from ..performance_tuner import (
+    DEFAULT_PROFILE,
+    DEFAULT_RENDER_TIER,
+    TUNING_SETTING_KEY,
+    apply_server_tuning_hot,
+    normalize_tuning_config,
+    resolve_performance_plan,
+    validate_tuning_update,
+)
+from .common import (
+    DEFAULT_UNSET_CITY_LABEL,
+    normalize_render_tier,
+    normalize_route_line_mode,
+    normalize_scene_auto_cooldown,
+    normalize_scene_auto_daily_limit,
+    MAP_SKILL_TOOLS,
+    MAP_SKILL_TOOL_NAMES,
+    BASIC_SKILL_TOOL_NAMES,
+    CHAT_FIRST_SKILL_TOOL_NAMES,
+    UPDATABLE_SETTING_KEYS,
+)
+from .state_snapshot import StateSnapshotMixin
+from .role_scope import role_scoped
+
+logger = logging.getLogger(__name__)
+
+
+class RuntimeConfigService(StateSnapshotMixin):
+    """Runtime config domain: public config, settings, UI prefs/themes, avatars, skill tools, offline & health."""
+
+    def _resolve_effective_ui_theme(self) -> tuple[str, str]:
+        """Resolve UI theme inheriting Cottage's active theme when ``auto_follow_cottage`` is active."""
+        configured = normalize_ui_theme(self.config.get("ui_theme", "dawn"), default="dawn")
+        cottage_theme = ""
+        try:
+            snap = self._get_companion_snapshot_safe()
+            raw_ct = str((snap or {}).get("ui_theme") or "").strip()
+            if raw_ct:
+                norm_ct = normalize_ui_theme(raw_ct, default="")
+                if norm_ct and norm_ct != AUTO_FOLLOW_COTTAGE_THEME:
+                    cottage_theme = norm_ct
+        except Exception:
+            cottage_theme = ""
+        if configured == AUTO_FOLLOW_COTTAGE_THEME:
+            return (cottage_theme or "dawn"), cottage_theme
+        return configured, cottage_theme
+
+    def _public_config(self) -> dict[str, Any]:
+        proxy_url = get_configured_proxy(self.config)
+        bypass_domains = normalize_bypass_domains(
+            self.config.get("proxy_bypass_domains"),
+            fallback_default=False,
+        )
+        raw_theme, cottage_theme = self._resolve_effective_ui_theme()
+        profile = self._connected_role_profile()
+        return {
+            "enabled": bool(self.config.get("enabled", True)),
+            "default_preset": str(self.config.get("default_preset", "modern_apartment")),
+            "default_role_id": str(self.config.get("default_role_id", DEFAULT_ROLE_ID)),
+            "default_role_name": (
+                profile["role_name"]
+                if profile["connected"]
+                and str(self.config.get("default_role_name") or DEFAULT_ROLE_NAME) == DEFAULT_ROLE_NAME
+                else str(self.config.get("default_role_name", DEFAULT_ROLE_NAME))
+            ),
+            "map_engine_tier": str(self.config.get("map_engine_tier", "auto")),
+            "default_map_style": (
+                str(self.config.get("default_map_style") or "3d_buildings").strip().lower()
+                if str(self.config.get("default_map_style") or "3d_buildings").strip().lower()
+                in ("3d_buildings", "satellite", "night", "vector")
+                else "3d_buildings"
+            ),
+            "route_line_mode": normalize_route_line_mode(
+                self.config.get("route_line_mode", "arc_3d")
+            ),
+            "commute_realism_level": int(self.config.get("commute_realism_level", 1)),
+            "world_familiarity": normalize_world_familiarity(self.config.get("world_familiarity", "mostly_known")),
+            "ui_theme": raw_theme,
+            "ui_theme_configured": normalize_ui_theme(self.config.get("ui_theme", "dawn"), default="dawn"),
+            "cottage_ui_theme": cottage_theme,
+            "companion_dashboard_url": str(self.config.get("companion_dashboard_url") or "").strip(),
+            "user_home_city": str(self.config.get("user_home_city") or ""),
+            "user_home_city_display": str(self.config.get("user_home_city") or "").strip() or DEFAULT_UNSET_CITY_LABEL,
+            "user_home_lat": float(self.config.get("user_home_lat", 31.2304)),
+            "user_home_lng": float(self.config.get("user_home_lng", 121.4737)),
+            "user_home_timezone": str(self.config.get("user_home_timezone", "Asia/Shanghai")),
+            "role_timezone_mode": self._effective_timezone_mode(),
+            "proxy_url": proxy_url,
+            "http_proxy": proxy_url,
+            "proxy_bypass_domains": bypass_domains,
+            "character_avatar_mode": (
+                "custom"
+                if str(self.config.get("character_avatar_mode") or "").strip().lower() == "custom"
+                else "auto_sync"
+            ),
+            "character_avatar_url": str(self.config.get("character_avatar_url") or "").strip(),
+            "user_avatar_mode": self._user_avatar_mode(),
+            "custom_image_api_url": str(self.config.get("custom_image_api_url") or "").strip(),
+            "custom_image_api_configured": bool(
+                str(self.config.get("custom_image_api_url") or "").strip()
+                and str(self.config.get("custom_image_api_key") or "").strip()
+            ),
+            "custom_image_model": str(self.config.get("custom_image_model") or "").strip(),
+            "llm_provider_scene_prompt": str(self.config.get("llm_provider_scene_prompt") or "").strip(),
+            "llm_provider_world_gen": str(self.config.get("llm_provider_world_gen") or "").strip(),
+            "vision_provider_map_analyze": str(self.config.get("vision_provider_map_analyze") or "").strip(),
+            "image_backend_preference": (
+                str(self.config.get("image_backend_preference") or "auto").strip().lower()
+                if str(self.config.get("image_backend_preference") or "auto").strip().lower()
+                in ("auto", "private_companion", "nai_image", "openai_compatible")
+                else "auto"
+            ),
+            "nai_model_override": str(self.config.get("nai_model_override") or "").strip(),
+            "scene_auto_decision_gate": (
+                "off"
+                if str(self.config.get("scene_auto_decision_gate") or "auto_jev").strip().lower() == "off"
+                else "auto_jev"
+            ),
+            "china_provider": str(self.config.get("china_provider", "amap")),
+            "amap_js_key": str(self.config.get("amap_js_key", "")),
+            "amap_security_code": str(self.config.get("amap_security_code", "")),
+            "amap_proxy_available": bool(self.geo_gateway.is_amap_proxy_available()),
+            "tianditu_configured": bool(str(self.config.get("tianditu_token", "")).strip()),
+            "google_3d_configured": bool(str(self.config.get("google_3d_api_key", "")).strip()),
+            "google_3d_monthly_cap": int(self.config.get("google_3d_monthly_cap", 800)),
+            "tile_cache_max_mb": int(self.config.get("tile_cache_max_mb", 200)),
+            "lite_performance_mode": bool(self.config.get("lite_performance_mode", False)),
+            "scene_auto_generate": bool(
+                self.config.get("scene_auto_generate", self.config.get("auto_generate_scene_art", False))
+            ),
+            "scene_auto_generate_cooldown_minutes": normalize_scene_auto_cooldown(
+                self.config.get("scene_auto_generate_cooldown_minutes", 30)
+            ),
+            "scene_auto_generate_daily_limit": normalize_scene_auto_daily_limit(
+                self.config.get("scene_auto_generate_daily_limit", 8)
+            ),
+            "auto_generate_scene_art": bool(
+                self.config.get("scene_auto_generate", self.config.get("auto_generate_scene_art", False))
+            ),
+            "auto_photo_on_arrival": normalize_auto_photo_on_arrival(
+                self.config.get("auto_photo_on_arrival", False)
+            ),
+            "autonomous_photo_share_mode": normalize_autonomous_photo_share_mode(
+                self.config.get("autonomous_photo_share_mode", "proactive_budget")
+            ),
+            "autonomous_photo_daily_limit": normalize_autonomous_photo_daily_limit(
+                self.config.get("autonomous_photo_daily_limit", 2)
+            ),
+            "autonomous_photo_cooldown_minutes": normalize_autonomous_photo_cooldown_minutes(
+                self.config.get("autonomous_photo_cooldown_minutes", 120)
+            ),
+            "map_layer_mode": str(self.config.get("map_layer_mode") or "vector3d"),
+            "enable_companion_bridge": bool(self.config.get("enable_companion_bridge", True)),
+            "enable_online_routing": bool(self.config.get("enable_online_routing", True)),
+            "enable_art_vision_review": bool(self.config.get("enable_art_vision_review", True)),
+            "art_vision_review_max_retries": max(0, min(2, int(self.config.get("art_vision_review_max_retries", 1)))),
+            "render_tier": normalize_render_tier(self.config.get("render_tier", "auto")),
+            "standalone_port": resolve_standalone_port(self.config),
+            "standalone_enabled": bool(self.config.get("enable_standalone_server", True)),
+        }
+
+    def _brand_icon_meta(self) -> dict[str, Any]:
+        if callable(self._brand_icon_info_fn):
+            try:
+                info = self._brand_icon_info_fn(include_data_url=False)
+                if isinstance(info, dict):
+                    return info
+            except Exception as exc:
+                logger.debug("Brand icon metadata hook failed: %s", exc)
+        return {
+            "custom": False,
+            "etag": "",
+            "mime_type": "image/png",
+            "image_url": "./assets/plugin-icon.png",
+            "updated_at": "",
+        }
+
+    def _avatar_meta(self, role_id: str | None = None, role_name: str | None = None) -> dict[str, Any]:
+        if callable(self._avatar_info_fn):
+            try:
+                info = self._avatar_info_fn(role_id=role_id, role_name=role_name)
+                if isinstance(info, dict):
+                    return info
+            except Exception as exc:
+                logger.debug("Avatar metadata hook failed: %s", exc)
+        return {
+            "mode": (
+                "custom"
+                if str(self.config.get("character_avatar_mode") or "").strip().lower() == "custom"
+                else "auto_sync"
+            ),
+            "source": "monogram",
+            "has_image": False,
+            "etag": "",
+            "mime_type": "",
+            "image_url": "",
+            "custom_url": str(self.config.get("character_avatar_url") or "").strip(),
+            "custom_upload_exists": False,
+            "synced_available": False,
+            "companion_connected": bool(self._companion_connected_fn()),
+            "role_name": role_name or str(self.config.get("default_role_name") or DEFAULT_ROLE_NAME),
+        }
+
+    def _user_avatar_mode(self) -> str:
+        raw = str(self.config.get("user_avatar_mode") or "auto_qq").strip().lower()
+        return raw if raw in ("auto_qq", "custom", "initials") else "auto_qq"
+
+    def _user_avatar_meta(self) -> dict[str, Any]:
+        mode = self._user_avatar_mode()
+        if callable(self._user_avatar_info_fn):
+            try:
+                info = self._user_avatar_info_fn(include_data_url=False)
+                if isinstance(info, dict):
+                    return info
+            except Exception as exc:
+                logger.debug("User avatar metadata hook failed: %s", exc)
+        return {
+            "mode": mode,
+            "source": "initials",
+            "has_image": False,
+            "etag": "",
+            "mime_type": "",
+            "image_url": "",
+            "user_avatar_mode": mode,
+            "user_avatar_url": "",
+            "custom_upload_exists": False,
+            "qq_available": False,
+        }
+
+    # ------------------------------------------ Server-Persisted UI Prefs (v2.4.1)
+    def _ui_prefs_role(self) -> str | None:
+        """Storage role for UI prefs: ``None`` (legacy global row) for the primary role."""
+        rid = self._scoped_role_id()
+        return None if rid is None or rid == self._primary_role_id() else rid
+
+    @role_scoped
+    def get_ui_prefs(self, *, role_id: str | None = None) -> dict[str, Any]:
+        """Return server-persisted UI preferences (immune to sandboxed iframe resets).
+
+        Non-primary roles read their own rows layered over the legacy global rows.
+        """
+        stored = self.storage.load_all_ui_prefs(role_id=self._ui_prefs_role())
+        raw_hints = stored.get("dismissed_hints")
+        dismissed: list[str] = []
+        if isinstance(raw_hints, list):
+            seen: set[str] = set()
+            for item in raw_hints:
+                hint_id = str(item or "").strip()[:80]
+                if hint_id and hint_id not in seen:
+                    seen.add(hint_id)
+                    dismissed.append(hint_id)
+        raw_completed = stored.get("onboarding_completed")
+        onboarding_completed = bool(raw_completed) if raw_completed is not None else False
+        raw_version = stored.get("onboarding_version")
+        try:
+            onboarding_version = max(0, int(raw_version)) if raw_version is not None else 0
+        except (TypeError, ValueError):
+            onboarding_version = 0
+        raw_mode = stored.get("route_line_mode")
+        if raw_mode is None:
+            raw_mode = self.config.get("route_line_mode", "arc_3d")
+        route_line_mode = normalize_route_line_mode(raw_mode)
+        raw_scene_ratio = str(stored.get("scene_art_aspect_ratio") or "").strip()
+        scene_art_aspect_ratio = (
+            raw_scene_ratio if raw_scene_ratio in ("16:9", "3:2", "4:3", "1:1", "3:4") else ""
+        )
+        out: dict[str, Any] = {
+            "dismissed_hints": dismissed,
+            "onboarding_completed": onboarding_completed,
+            "onboarding_version": onboarding_version,
+            "route_line_mode": route_line_mode,
+        }
+        if scene_art_aspect_ratio:
+            out["scene_art_aspect_ratio"] = scene_art_aspect_ratio
+        return out
+
+    @role_scoped
+    def update_ui_prefs(
+        self,
+        payload: Mapping[str, Any] | None,
+        *,
+        role_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Merge & persist UI preferences into SQLite (union-merging dismissed_hints).
+
+        Writes are scoped to the bound role; only the primary role mirrors
+        ``route_line_mode`` into the process-wide runtime config.
+        """
+        data = dict(payload or {})
+        pref_role = self._ui_prefs_role()
+        current = self.get_ui_prefs()
+
+        # 1. dismissed_hints (optional reset_hints + clean union merge)
+        hints = [] if bool(data.get("reset_hints")) else list(current["dismissed_hints"])
+        hints_changed = bool(data.get("reset_hints"))
+        incoming_hints: list[Any] = []
+        if isinstance(data.get("dismissed_hints"), (list, tuple, set)):
+            incoming_hints.extend(data["dismissed_hints"])
+            hints_changed = True
+        if isinstance(data.get("dismiss_hint"), str) and data["dismiss_hint"].strip():
+            incoming_hints.append(data["dismiss_hint"])
+            hints_changed = True
+        if hints_changed:
+            seen: set[str] = set(hints)
+            for item in incoming_hints:
+                hint_id = str(item or "").strip()[:80]
+                if hint_id and hint_id not in seen:
+                    seen.add(hint_id)
+                    hints.append(hint_id)
+            hints = hints[:200]
+            self.storage.save_ui_pref("dismissed_hints", hints, role_id=pref_role)
+
+        # 2. onboarding_completed & onboarding_version
+        if "onboarding_completed" in data and data["onboarding_completed"] is not None:
+            self.storage.save_ui_pref("onboarding_completed", bool(data["onboarding_completed"]), role_id=pref_role)
+        if "onboarding_version" in data and data["onboarding_version"] is not None:
+            try:
+                ver = max(0, int(data["onboarding_version"]))
+            except (TypeError, ValueError):
+                ver = current["onboarding_version"]
+            self.storage.save_ui_pref("onboarding_version", ver, role_id=pref_role)
+
+        # 3. route_line_mode (bidirectionally synced with runtime config/settings)
+        if "route_line_mode" in data and data["route_line_mode"] is not None:
+            mode = normalize_route_line_mode(data["route_line_mode"])
+            self.storage.save_ui_pref("route_line_mode", mode, role_id=pref_role)
+            if pref_role is None:
+                self.config["route_line_mode"] = mode
+                self.storage.save_setting("route_line_mode", mode)
+
+        # 4. scene_art_aspect_ratio (persisted preferred scene canvas ratio across web/sandbox)
+        if "scene_art_aspect_ratio" in data and data["scene_art_aspect_ratio"] is not None:
+            cand_ratio = str(data["scene_art_aspect_ratio"]).strip()
+            if cand_ratio in ("16:9", "3:2", "4:3", "1:1", "3:4", ""):
+                self.storage.save_ui_pref("scene_art_aspect_ratio", cand_ratio, role_id=pref_role)
+
+        updated = self.get_ui_prefs()
+        self.publish_sse_event("ui_prefs_updated", updated)
+        return updated
+
+    @staticmethod
+    def _validate_avatar_url(raw: Any) -> str:
+        from urllib.parse import urlparse
+
+        if raw is None:
+            return ""
+        text = str(raw).strip()
+        if not text:
+            return ""
+        if len(text) > 1024 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+            raise ValueError("自定义头像链接格式无效：不能包含空格、换行或控制字符。")
+        parsed = urlparse(text)
+        if (parsed.scheme or "").lower() not in ("http", "https") or not (parsed.hostname or "").strip():
+            raise ValueError("自定义头像链接仅支持 http:// 或 https:// 图片地址。")
+        return text
+
+    async def test_proxy(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        req = dict(payload or {})
+        raw_proxy = req.get("proxy_url")
+        if raw_proxy is None:
+            raw_proxy = req.get("http_proxy")
+        if raw_proxy is None:
+            raw_proxy = get_configured_proxy(self.config)
+        raw_bypass = req.get("proxy_bypass_domains")
+        bypass = (
+            normalize_bypass_domains(raw_bypass, fallback_default=False)
+            if raw_bypass is not None
+            else normalize_bypass_domains(self.config.get("proxy_bypass_domains"))
+        )
+        return await test_proxy_connectivity(str(raw_proxy or ""), bypass_domains=bypass)
+
+    async def update_settings(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        changed: dict[str, Any] = {}
+        # Validate sensitive/structured fields BEFORE mutating persisted state!
+        validated_updates: dict[str, Any] = {}
+        for key, value in payload.items():
+            if key not in UPDATABLE_SETTING_KEYS:
+                continue
+            if key in ("proxy_url", "http_proxy"):
+                validated_updates[key] = validate_proxy_url(value)
+            elif key == "proxy_bypass_domains":
+                validated_updates[key] = normalize_bypass_domains(value, fallback_default=False)
+            elif key == "character_avatar_mode":
+                mode_val = str(value or "").strip().lower()
+                if mode_val not in ("auto_sync", "custom"):
+                    raise ValueError("角色头像模式无效：仅支持 auto_sync（自动同步）或 custom（自定义）。")
+                validated_updates[key] = mode_val
+            elif key == "character_avatar_url":
+                validated_updates[key] = self._validate_avatar_url(value)
+            elif key == "user_avatar_mode":
+                u_mode = str(value or "").strip().lower()
+                if u_mode not in ("auto_qq", "custom", "initials"):
+                    raise ValueError("用户头像模式无效：仅支持 auto_qq（自动同步 QQ）、custom（自定义）或 initials（文字徽标）。")
+                validated_updates[key] = u_mode
+            elif key in ("commute_realism_level", "google_3d_monthly_cap", "tile_cache_max_mb"):
+                validated_updates[key] = int(value)
+            elif key == "art_vision_review_max_retries":
+                validated_updates[key] = max(0, min(2, int(value)))
+            elif key == "scene_auto_generate_cooldown_minutes":
+                validated_updates[key] = normalize_scene_auto_cooldown(value)
+            elif key == "scene_auto_generate_daily_limit":
+                validated_updates[key] = normalize_scene_auto_daily_limit(value)
+            elif key == "auto_photo_on_arrival":
+                validated_updates[key] = normalize_auto_photo_on_arrival(value)
+            elif key == "autonomous_photo_share_mode":
+                validated_updates[key] = normalize_autonomous_photo_share_mode(value)
+            elif key == "autonomous_photo_daily_limit":
+                validated_updates[key] = normalize_autonomous_photo_daily_limit(value)
+            elif key == "autonomous_photo_cooldown_minutes":
+                validated_updates[key] = normalize_autonomous_photo_cooldown_minutes(value)
+            elif key in ("user_home_lat", "user_home_lng"):
+                validated_updates[key] = float(value)
+            elif key in (
+                "lite_performance_mode",
+                "scene_auto_generate",
+                "auto_generate_scene_art",
+                "offline_auto_fallback",
+                "autonomous_itinerary_enabled",
+                "enable_online_routing",
+                "enable_art_vision_review",
+                "allow_bot_micro_surprises",
+                "require_approval_for_major_room_edits",
+                "sync_cottage_house_style",
+                "allow_group_world_mutations",
+            ):
+                validated_updates[key] = bool(value)
+            elif key == "render_tier":
+                validated_updates[key] = normalize_render_tier(value)
+                if "lite_performance_mode" not in payload:
+                    validated_updates["lite_performance_mode"] = validated_updates[key] in ("flat", "text")
+            elif key == "companion_dashboard_url":
+                validated_updates[key] = self._validate_avatar_url(value)
+            elif key == "disabled_llm_tools":
+                raw_tools = value if isinstance(value, (list, tuple, set)) else []
+                validated_updates[key] = sorted(
+                    {str(t).strip() for t in raw_tools if str(t).strip() in MAP_SKILL_TOOL_NAMES}
+                )
+            elif key == "ui_theme":
+                validated_updates[key] = normalize_ui_theme(value, default="dawn")
+            elif key == "custom_image_api_url":
+                validated_updates[key] = self._validate_avatar_url(value)
+            elif key in ("llm_provider_scene_prompt", "llm_provider_world_gen", "vision_provider_map_analyze"):
+                validated_updates[key] = str(value or "").strip()[:120]
+            elif key == "image_backend_preference":
+                pref_val = str(value or "auto").strip().lower()
+                if pref_val not in ("auto", "private_companion", "nai_image", "openai_compatible"):
+                    pref_val = "auto"
+                validated_updates[key] = pref_val
+            elif key == "nai_model_override":
+                nm_val = str(value or "").strip()[:80]
+                validated_updates[key] = nm_val
+            elif key == "scene_auto_decision_gate":
+                gate_val = str(value or "auto_jev").strip().lower()
+                validated_updates[key] = "off" if gate_val in ("off", "false", "0", "disabled") else "auto_jev"
+            elif key == "default_map_style":
+                dms = str(value or "3d_buildings").strip().lower()
+                if dms == "vector3d":
+                    dms = "3d_buildings"
+                elif dms == "custom":
+                    dms = "vector"
+                if dms not in ("3d_buildings", "satellite", "night", "vector"):
+                    dms = "3d_buildings"
+                validated_updates[key] = dms
+                if "map_layer_mode" not in payload:
+                    validated_updates["map_layer_mode"] = (
+                        "vector3d" if dms == "3d_buildings" else ("satellite" if dms == "satellite" else ("night" if dms == "night" else "vector3d"))
+                    )
+            elif key == "map_layer_mode":
+                layer_val = str(value or "").strip().lower()
+                if layer_val == "3d_buildings":
+                    layer_val = "vector3d"
+                if layer_val not in ("vector3d", "satellite", "night", "classic", "sentinel2", "raster"):
+                    layer_val = "vector3d"
+                validated_updates[key] = layer_val
+            elif key == "route_line_mode":
+                validated_updates[key] = normalize_route_line_mode(value)
+            elif key == "role_timezone_mode":
+                tz_mode = str(value or "").strip().lower()
+                validated_updates[key] = tz_mode if tz_mode in ("follow_user", "role_city") else "follow_user"
+            elif key == "world_familiarity":
+                validated_updates[key] = normalize_world_familiarity(str(value or "mostly_known"))
+            else:
+                validated_updates[key] = str(value)
+
+        # Keep proxy_url and legacy http_proxy synchronized seamlessly
+        if "proxy_url" in validated_updates:
+            validated_updates["http_proxy"] = validated_updates["proxy_url"]
+        elif "http_proxy" in validated_updates:
+            validated_updates["proxy_url"] = validated_updates["http_proxy"]
+
+        # Keep canonical scene_auto_generate and legacy auto_generate_scene_art synchronized
+        if "scene_auto_generate" in validated_updates:
+            validated_updates["auto_generate_scene_art"] = bool(validated_updates["scene_auto_generate"])
+        elif "auto_generate_scene_art" in validated_updates:
+            validated_updates["scene_auto_generate"] = bool(validated_updates["auto_generate_scene_art"])
+
+        def _persist_updates_sync() -> None:
+            for key, value in validated_updates.items():
+                self.config[key] = value
+                self.storage.save_setting(key, value)
+                changed[key] = value
+            if changed:
+                self._persist_host_config(changed)
+            if "route_line_mode" in changed:
+                self.storage.save_ui_pref("route_line_mode", changed["route_line_mode"])
+
+        await asyncio.to_thread(_persist_updates_sync)
+        if "route_line_mode" in changed:
+            self.publish_sse_event("ui_prefs_updated", await asyncio.to_thread(self.get_ui_prefs))
+
+        if "proxy_url" in changed or "proxy_bypass_domains" in changed:
+            eff_proxy = str(self.config.get("proxy_url") or "")
+            eff_bypass = normalize_bypass_domains(
+                self.config.get("proxy_bypass_domains"),
+                fallback_default=False,
+            )
+            self.weather_service.set_proxy_config(proxy_url=eff_proxy, bypass_domains=eff_bypass)
+            self.routing_engine.set_proxy_config(proxy_url=eff_proxy, bypass_domains=eff_bypass)
+            reset_fn = getattr(proxy_config, "reset_shared_http_clients", None)
+            if callable(reset_fn):
+                try:
+                    reset_res = reset_fn()
+                    if inspect.isawaitable(reset_res):
+                        await reset_res
+                except Exception as exc:
+                    logger.debug("reset_shared_http_clients skipped: %s", exc)
+        if "enable_online_routing" in changed:
+            self.routing_engine.set_online_routing_enabled(bool(changed["enable_online_routing"]))
+        self.geo_gateway.update_config(changed)
+        if "offline_packs_dir" in changed or "offline_auto_fallback" in changed:
+            self.offline_packs.update_settings(
+                {k: changed[k] for k in ("offline_packs_dir", "offline_auto_fallback") if k in changed}
+            )
+
+        # Keep canonical render_tier & performance_tuning_v1 synchronized when changed via settings
+        if "render_tier" in changed:
+            def _sync_tuning_tier_sync() -> None:
+                try:
+                    cur_tuning = self._load_raw_tuning_config()
+                    cur_tuning["render_tier"] = changed["render_tier"]
+                    self.storage.save_setting(TUNING_SETTING_KEY, cur_tuning)
+                except Exception:
+                    pass
+
+            await asyncio.to_thread(_sync_tuning_tier_sync)
+
+        if ("render_tier" in changed or "disabled_llm_tools" in changed) and callable(self._llm_tool_sync_fn):
+            eff_disabled = set(self.get_disabled_llm_tools())
+            for tname in sorted(MAP_SKILL_TOOL_NAMES):
+                try:
+                    res = self._llm_tool_sync_fn(tname, tname not in eff_disabled)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception as exc:
+                    logger.debug("LLM tool sync on settings update (%s) skipped: %s", tname, exc)
+
+        scope = self._normalize_scope(payload)
+
+        def _update_world_and_snapshot_sync():
+            _, w, pres, pl = self.resolve_active_context()
+            if "ui_theme" in changed or "commute_realism_level" in changed or "world_familiarity" in changed:
+                next_fam = str(changed.get("world_familiarity", w.world_familiarity))
+                places = self.storage.list_places(w.world_id)
+                next_disc = (
+                    [p.place_id for p in places]
+                    if next_fam == "all_known"
+                    else resolve_discovered_place_ids(
+                        places,
+                        existing_ids=w.discovered_place_ids,
+                        current_place_id=pl.place_id,
+                    )
+                )
+                w = replace(
+                    w,
+                    theme_id=str(self.config.get("ui_theme", w.theme_id)),
+                    realism_level=int(self.config.get("commute_realism_level", w.realism_level)),
+                    world_familiarity=next_fam,
+                    discovered_place_ids=next_disc,
+                )
+                self.storage.upsert_world(w)
+            snap = self._build_snapshot_sync(
+                world=w, presence=pres, place=pl, scope_kind=scope
+            )
+            return w, pres, pl, snap
+
+        world, presence, place, snapshot = await asyncio.to_thread(_update_world_and_snapshot_sync)
+        network_changed = bool(
+            {"proxy_url", "http_proxy", "proxy_bypass_domains", "map_engine_tier"} & set(changed)
+        )
+        if network_changed or "role_timezone_mode" in changed:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(
+                    self.weather_service.get_weather(
+                        lat=place.lat,
+                        lng=place.lng,
+                        tz_name=self._resolve_role_display_timezone(place),
+                        city=place.city,
+                        world_mode=world.mode,
+                        cache_key=f"{world.world_id}:{place.city or place.place_id}",
+                    )
+                )
+            except Exception:
+                pass
+        # Offload probe_proxy_sync inside get_engine_status to worker thread so event loop never stalls!
+        engine_status = await asyncio.to_thread(
+            self.geo_gateway.get_engine_status,
+            role_lat=place.lat,
+            role_lng=place.lng,
+            world_mode=world.mode,
+            allow_probe=network_changed,
+        )
+        is_group = scope == "group"
+        user_av = None if is_group else self._user_avatar_meta()
+        char_av = self._avatar_meta(role_id=world.role_id, role_name=world.role_name)
+        if "user_avatar_mode" in changed:
+            u_meta = self._user_avatar_meta()
+            self.publish_sse_event(
+                "avatar_updated",
+                {
+                    "target": "user",
+                    "user_avatar_mode": self._user_avatar_mode(),
+                    "user_avatar_url": str(u_meta.get("user_avatar_url") or ""),
+                    "etag": str(u_meta.get("etag") or ""),
+                    "has_image": bool(u_meta.get("has_image")),
+                },
+            )
+        if "character_avatar_mode" in changed or "character_avatar_url" in changed:
+            self.publish_sse_event(
+                "avatar_updated",
+                {
+                    "target": "character",
+                    "role_id": world.role_id,
+                    "mode": str(char_av.get("mode") or "auto_sync"),
+                    "etag": str(char_av.get("etag") or ""),
+                    "has_image": bool(char_av.get("has_image")),
+                    "avatar": char_av,
+                },
+            )
+        return {
+            "world": world.to_dict(),
+            "config": self._public_config(),
+            "ui_prefs": self.get_ui_prefs(),
+            "engine_status": engine_status,
+            "scene_snapshot": snapshot.to_dict(),
+            "avatar": char_av,
+            "user_avatar_mode": self._user_avatar_mode(),
+            "user_avatar_url": "" if is_group else str((user_av or {}).get("user_avatar_url") or ""),
+            "user_avatar": user_av,
+        }
+
+    async def search_poi(
+        self,
+        *,
+        q: str = "",
+        world_id: str | None = None,
+        lat: float | None = None,
+        lng: float | None = None,
+        city: str = "",
+        mode: str = "all",
+    ) -> dict[str, Any]:
+        def _load_poi_ctx_sync():
+            _, w, _, pl = self.resolve_active_context(world_id=world_id)
+            loc_places = self.storage.list_places(w.world_id)
+            return w, pl, loc_places
+
+        world, place, local_places = await asyncio.to_thread(_load_poi_ctx_sync)
+        effective_city = (city or "").strip() or place.city or str(self._user_home_dict().get("city") or "")
+        results = await self.geo_gateway.search_poi(
+            q,
+            local_places=local_places,
+            lat=lat if lat is not None else place.lat,
+            lng=lng if lng is not None else place.lng,
+            city=effective_city,
+            mode=mode,
+        )
+        return {"results": results}
+
+    def request_google3d_session(self, *, force_new: bool = False) -> dict[str, Any]:
+        result = self.geo_gateway.request_google_3d_session(force_new=force_new)
+        self._schedule_broadcast("quota_update", {"quota": self.geo_gateway.get_quota_status(), "session": result})
+        return result
+
+    def get_offline_geo(self) -> dict[str, Any]:
+        return self.offline_packs.get_natural_earth()
+
+    def _collect_active_world_cities(
+        self,
+        *,
+        role_id: str | None = None,
+        world_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Collect active world & user home cities for offline city search and recommendations."""
+        world_cities: list[dict[str, Any]] = []
+        home_name = str(self.config.get("user_home_city") or "").strip()
+        home_lat = self.config.get("user_home_lat")
+        home_lng = self.config.get("user_home_lng")
+        if home_name and home_lat is not None and home_lng is not None:
+            world_cities.append({"name": home_name, "lat": float(home_lat), "lng": float(home_lng)})
+        try:
+            _rid, world, _pres, cur_place = self.resolve_active_context(role_id=role_id, world_id=world_id)
+            if cur_place and cur_place.city and cur_place.lat is not None and cur_place.lng is not None:
+                world_cities.append({"name": cur_place.city, "lat": cur_place.lat, "lng": cur_place.lng})
+            for p in self.storage.list_places(world.world_id):
+                cname = (p.city or p.region_name or "").strip()
+                if cname and p.lat is not None and p.lng is not None:
+                    world_cities.append({"name": cname, "lat": p.lat, "lng": p.lng})
+        except Exception:
+            pass
+        return world_cities
+
+    def get_offline_packs_status(
+        self,
+        *,
+        role_id: str | None = None,
+        world_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return offline packs status with auto-recommended cities from user + active world."""
+        user_city: dict[str, Any] | None = None
+        home_name = str(self.config.get("user_home_city") or "").strip()
+        home_lat = self.config.get("user_home_lat")
+        home_lng = self.config.get("user_home_lng")
+        if home_name and home_lat is not None and home_lng is not None:
+            user_city = {"name": home_name, "lat": float(home_lat), "lng": float(home_lng)}
+        world_cities = self._collect_active_world_cities(role_id=role_id, world_id=world_id)
+        return self.offline_packs.list_status(user_city=user_city, world_cities=world_cities)
+
+    # ---------------------------------------- Host Config & Presence Helpers
+    def _persist_host_config(self, changed: Mapping[str, Any]) -> None:
+        if not changed:
+            return
+        if callable(self._config_persist_fn):
+            try:
+                self._config_persist_fn(dict(changed))
+                return
+            except Exception as exc:
+                logger.debug("Host config persist hook skipped: %s", exc)
+        save_fn = getattr(self.config, "save_config", None)
+        if callable(save_fn):
+            try:
+                save_fn()
+            except Exception as exc:
+                logger.debug("Config save_config() skipped: %s", exc)
+
+    # ---------------------------------------- Skill Tool Toggles (world-architect)
+    def _get_persisted_disabled_llm_tools(self) -> set[str]:
+        """Return ONLY user-persisted disabled LLM tools (without transient render_tier overlay)."""
+        raw = self.config.get("disabled_llm_tools")
+        return (
+            {str(t).strip() for t in raw if str(t).strip() in MAP_SKILL_TOOL_NAMES}
+            if isinstance(raw, (list, tuple, set))
+            else set()
+        )
+
+    def get_disabled_llm_tools(self) -> list[str]:
+        disabled = self._get_persisted_disabled_llm_tools()
+        # In pure-text QQ-only mode, auto-narrow exposed LLM tools to the 4 chat-first tools
+        if normalize_render_tier(self.config.get("render_tier", "auto")) == "text":
+            disabled |= (MAP_SKILL_TOOL_NAMES - CHAT_FIRST_SKILL_TOOL_NAMES)
+        return sorted(disabled)
+
+    def is_llm_tool_disabled(self, tool_name: str) -> bool:
+        return str(tool_name or "").strip() in set(self.get_disabled_llm_tools())
+
+    def get_skill_tools_status(self) -> dict[str, Any]:
+        disabled = set(self.get_disabled_llm_tools())
+        tools = [
+            {
+                **t,
+                "enabled": t["name"] not in disabled,
+            }
+            for t in MAP_SKILL_TOOLS
+        ]
+        enabled_count = sum(1 for t in tools if t["enabled"])
+        return {
+            "ok": True,
+            "skill_name": "world-architect",
+            "skill_title": "世界架构师内置技能（world-architect）",
+            "total": len(tools),
+            "enabled_count": enabled_count,
+            "disabled_llm_tools": sorted(disabled),
+            "tools": tools,
+        }
+
+    async def toggle_skill_tools(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Toggle one tool or apply a batch preset ('all' | 'basic' | explicit disabled_llm_tools).
+
+        Mutates ONLY the persisted ``config['disabled_llm_tools']`` (never baking transient
+        ``render_tier == 'text'`` overlays into persisted config!).
+        """
+        req = dict(payload or {})
+        prev_effective = set(self.get_disabled_llm_tools())
+        persisted = self._get_persisted_disabled_llm_tools()
+        toggled_names: set[str] = set()
+
+        preset = str(req.get("preset") or "").strip().lower()
+        if preset == "all":
+            toggled_names |= persisted
+            persisted.clear()
+        elif preset == "basic":
+            next_persisted = set(MAP_SKILL_TOOL_NAMES - BASIC_SKILL_TOOL_NAMES)
+            toggled_names |= (persisted ^ next_persisted)
+            persisted = next_persisted
+        elif isinstance(req.get("disabled_llm_tools"), (list, tuple, set)):
+            next_persisted = {
+                str(t).strip() for t in req["disabled_llm_tools"] if str(t).strip() in MAP_SKILL_TOOL_NAMES
+            }
+            toggled_names |= (persisted ^ next_persisted)
+            persisted = next_persisted
+        else:
+            tname = str(req.get("tool_name") or req.get("name") or "").strip()
+            if tname not in MAP_SKILL_TOOL_NAMES:
+                raise ValueError(f"未知的地图技能工具：{tname}")
+            if "enabled" in req:
+                want_enabled = bool(req["enabled"])
+            else:
+                want_enabled = tname in persisted
+            if want_enabled:
+                persisted.discard(tname)
+            else:
+                persisted.add(tname)
+            toggled_names.add(tname)
+
+        next_list = sorted(persisted)
+
+        def _save_disabled_sync() -> None:
+            self.config["disabled_llm_tools"] = next_list
+            self.storage.save_setting("disabled_llm_tools", next_list)
+            self._persist_host_config({"disabled_llm_tools": next_list})
+
+        await asyncio.to_thread(_save_disabled_sync)
+
+        next_effective = set(self.get_disabled_llm_tools())
+        sync_targets = sorted((prev_effective ^ next_effective) | toggled_names)
+        sync_errors: list[str] = []
+        if callable(self._llm_tool_sync_fn):
+            for tname in sync_targets:
+                want_en = tname not in next_effective
+                try:
+                    res = self._llm_tool_sync_fn(tname, want_en)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception as exc:
+                    sync_errors.append(f"{tname}: {exc}")
+
+        status = self.get_skill_tools_status()
+        if sync_errors:
+            status["sync_warnings"] = sync_errors
+        return status
+
+    # ---------------------------------------- v3.4.0 Adaptive Performance Tuner (Item #14)
+    def _load_raw_tuning_config(self) -> dict[str, Any]:
+        saved = self.storage.get_setting(TUNING_SETTING_KEY)
+        cfg_tier = normalize_render_tier(self.config.get("render_tier", DEFAULT_RENDER_TIER))
+        if isinstance(saved, Mapping):
+            norm = normalize_tuning_config(saved)
+            if "render_tier" not in saved and cfg_tier != DEFAULT_RENDER_TIER:
+                norm["render_tier"] = cfg_tier
+            elif "render_tier" not in saved and bool(self.config.get("lite_performance_mode", False)):
+                norm["render_tier"] = "flat"
+            return norm
+        fallback_tier = cfg_tier
+        if fallback_tier == DEFAULT_RENDER_TIER and bool(self.config.get("lite_performance_mode", False)):
+            fallback_tier = "flat"
+        return normalize_tuning_config({"profile": DEFAULT_PROFILE, "overrides": {}, "render_tier": fallback_tier})
+
+    def get_performance_tuning(
+        self,
+        *,
+        client_hardware: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return resolved adaptive performance plan, hardware summary, presets & field specs."""
+        if isinstance(client_hardware, Mapping) and client_hardware:
+            self._client_hardware_report = dict(client_hardware)
+        raw = self._load_raw_tuning_config()
+        plan = resolve_performance_plan(
+            raw,
+            client_hardware=self._client_hardware_report,
+            lite_performance_mode=bool(self.config.get("lite_performance_mode", False)),
+        )
+        return plan.to_payload()
+
+    def update_performance_tuning(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Persist sparse performance profile + overrides + render_tier and hot-apply settings."""
+        clean = validate_tuning_update(payload)
+        if isinstance(clean.get("client_hardware"), Mapping):
+            self._client_hardware_report = dict(clean["client_hardware"])
+        prev = self._load_raw_tuning_config()
+        if "show_fps_overlay" not in clean:
+            clean["show_fps_overlay"] = bool(prev.get("show_fps_overlay", False))
+        if "render_tier" not in clean:
+            clean["render_tier"] = str(prev.get("render_tier") or DEFAULT_RENDER_TIER)
+        plan = resolve_performance_plan(
+            clean,
+            client_hardware=self._client_hardware_report,
+            lite_performance_mode=bool(self.config.get("lite_performance_mode", False))
+            if clean["render_tier"] == DEFAULT_RENDER_TIER
+            else False,
+        )
+        persisted = {
+            "profile": plan.selected_profile,
+            "overrides": dict(plan.overrides),
+            "show_fps_overlay": bool(plan.show_fps_overlay),
+            "render_tier": plan.render_tier,
+        }
+        self.storage.save_setting(TUNING_SETTING_KEY, persisted)
+        self.storage.save_setting("render_tier", plan.render_tier)
+        applied_server = apply_server_tuning_hot(
+            plan,
+            storage=self.storage,
+            geo_gateway=self.geo_gateway,
+            config=self.config,
+        )
+        self._persist_host_config({"render_tier": plan.render_tier})
+        result = plan.to_payload()
+        result["applied_server"] = applied_server
+        self.publish_sse_event(
+            "performance_tuning_updated",
+            {
+                "profile": plan.selected_profile,
+                "resolved_profile": plan.resolved_profile,
+                "render_tier": plan.render_tier,
+                "resolved_render_tier": plan.resolved_render_tier,
+                "values": dict(plan.values),
+                "show_fps_overlay": bool(plan.show_fps_overlay),
+            },
+        )
+        return result
+
+    def reset_performance_tuning(
+        self,
+        *,
+        field_key: str = "",
+        profile: str | None = None,
+    ) -> dict[str, Any]:
+        """Reset one override field, clear all overrides on the current profile, or reset to auto."""
+        raw = self._load_raw_tuning_config()
+        if field_key:
+            overrides = dict(raw.get("overrides") or {})
+            overrides.pop(str(field_key).strip(), None)
+            next_cfg = {
+                "profile": raw.get("profile") or DEFAULT_PROFILE,
+                "overrides": overrides,
+                "show_fps_overlay": bool(raw.get("show_fps_overlay", False)),
+                "render_tier": raw.get("render_tier") or DEFAULT_RENDER_TIER,
+            }
+        else:
+            next_cfg = {
+                "profile": str(profile or DEFAULT_PROFILE).strip().lower() or DEFAULT_PROFILE,
+                "overrides": {},
+                "show_fps_overlay": bool(raw.get("show_fps_overlay", False)),
+                "render_tier": DEFAULT_RENDER_TIER,
+            }
+        return self.update_performance_tuning(next_cfg)
+
+    # ---------------------------------------- v3.4.0 Unified Expansion Pack Hub
+    def list_expansion_packs(self) -> dict[str, Any]:
+        return self.expansion_hub.list_catalog()
+
+    def get_expansion_capabilities(self) -> dict[str, Any]:
+        return self.expansion_hub.get_capabilities()
+
+    async def start_expansion_pack_download(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        pack_id = str(payload.get("pack_id") or "").strip()
+        source_url = str(payload.get("source_url") or "").strip()
+        expected_sha = str(payload.get("sha256") or payload.get("expected_sha256") or "").strip()
+        return await self.expansion_hub.start_download(
+            pack_id,
+            source_url=source_url,
+            expected_sha256=expected_sha,
+        )
+
+    def pause_expansion_pack_download(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        pack_id = str(payload.get("pack_id") or "").strip()
+        return self.expansion_hub.pause_download(pack_id)
+
+    def cancel_expansion_pack_download(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        pack_id = str(payload.get("pack_id") or "").strip()
+        return self.expansion_hub.cancel_download(pack_id)
+
+    def import_expansion_pack_zip(
+        self,
+        *,
+        pack_id: str,
+        zip_bytes: bytes,
+        filename: str = "",
+        expected_sha256: str = "",
+    ) -> dict[str, Any]:
+        res = self.expansion_hub.import_pack_zip(
+            pack_id,
+            zip_bytes,
+            filename=filename,
+            expected_sha256=expected_sha256,
+        )
+        self.publish_sse_event("expansion_packs_updated", res.get("capabilities") or {})
+        return res
+
+    def uninstall_expansion_pack(self, pack_id: str) -> dict[str, Any]:
+        res = self.expansion_hub.uninstall_pack(pack_id)
+        self.publish_sse_event("expansion_packs_updated", res.get("capabilities") or {})
+        return res

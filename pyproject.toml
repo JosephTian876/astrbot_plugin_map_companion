@@ -1,0 +1,20 @@
+[project]
+name = "astrbot-plugin-map-companion"
+version = "1.0.0-beta.1"
+license = {file = "LICENSE"}
+description = "World-class standalone companion map plugin for AstrBot"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9.0",
+    "pyyaml>=6.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    "ignore:The 'register_star' decorator is deprecated:DeprecationWarning",
+    "ignore:'audioop' is deprecated:DeprecationWarning",
+]

@@ -1,0 +1,848 @@
+"""Memory & chat domain: memory capsules, geo memory bridge, scene chat & ambient context writer.
+
+Mixin of :class:`core.map_service.MapCompanionService` (Strangler-Fig extraction).
+Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
+"""
+
+from __future__ import annotations
+
+import logging
+
+import asyncio
+import inspect
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import Any
+
+from ..world_context_writer import (
+    STANDALONE_SPATIAL_GUIDANCE,
+    build_world_live_context,
+    format_standalone_live_block,
+    format_standalone_llm_context,
+)
+from ..sleep_sync import is_ambient_slice_fresh
+from ..weather_service import get_local_time_info
+from ..world_models import (
+    MOOD_LABELS,
+    PlaceMemory,
+    PlaceNode,
+    PresenceState,
+    SceneMessage,
+    SceneSnapshot,
+    WeatherInfo,
+    World,
+    new_id,
+    utc_now_iso,
+)
+from .base import MapServiceBase
+from .role_scope import current_scope, role_scoped
+
+logger = logging.getLogger(__name__)
+
+
+class MemoryChatService(MapServiceBase):
+    """Memory & chat domain: memory capsules, geo memory bridge, scene chat & ambient context writer."""
+
+    # --------------------------------------- Live Location Memory Capsules (v2.4.1)
+    @role_scoped
+    async def get_scene_memories(
+        self,
+        *,
+        role_id: str | None = None,
+        world_id: str | None = None,
+        place_id: str | None = None,
+        room_id: str | None = None,
+        furniture: str = "",
+        limit: int = 8,
+        scope: str = "private",
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Query live bidirectional location memory capsules (strictly private scope only)."""
+        norm_scope = (scope or "private").strip().lower() or "private"
+        if norm_scope != "private":
+            return {
+                "memories": [],
+                "total": 0,
+                "connected": False,
+                "place_id": "",
+                "place_name": "",
+                "city": "",
+                "room_name": "",
+                "furniture": "",
+            }
+
+        eff_uid = str(user_id or current_scope()[0] or "").strip()[:64]
+
+        def _resolve_mem_target_sync():
+            r_id, w, pres, cur_pl = self.resolve_active_context(role_id, world_id)
+            t_place = cur_pl
+            if place_id:
+                found = self.storage.get_place(w.world_id, str(place_id).strip())
+                if found is not None:
+                    t_place = found
+            in_sp = self._resolve_indoor_for_place(w.world_id, t_place)
+            return r_id, w, pres, cur_pl, t_place, in_sp
+
+        rid, world, presence, current_place, target_place, indoor_space = await asyncio.to_thread(_resolve_mem_target_sync)
+
+        resolved_city = str(
+            target_place.city
+            or (world.default_city.get("name") if isinstance(world.default_city, dict) else "")
+            or ""
+        ).strip()
+
+        resolved_room_name = ""
+        clean_room_id = str(room_id or "").strip()
+        if not clean_room_id and target_place.place_id == current_place.place_id:
+            clean_room_id = str(presence.room_id or "").strip()
+        if indoor_space is not None and clean_room_id:
+            for rm in indoor_space.rooms:
+                if rm.room_id == clean_room_id or rm.name == clean_room_id:
+                    resolved_room_name = rm.name
+                    break
+        if not resolved_room_name and clean_room_id:
+            resolved_room_name = clean_room_id
+
+        clean_furniture = str(furniture or "").strip()[:60]
+        bounded_limit = max(1, min(30, int(limit or 8)))
+
+        capsules: list[dict[str, Any]] = []
+        querier = self._location_memory_querier
+        if callable(querier):
+            try:
+                q_kwargs: dict[str, Any] = {
+                    "room_name": resolved_room_name,
+                    "furniture_name": clean_furniture,
+                    "limit": bounded_limit,
+                    "role_id": rid,
+                    "world_id": world.world_id,
+                    "place_id": target_place.place_id,
+                    "scope_kind": norm_scope,
+                }
+                if eff_uid:
+                    try:
+                        q_sig = inspect.signature(querier)
+                        if "user_id" in q_sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in q_sig.parameters.values()
+                        ):
+                            q_kwargs["user_id"] = eff_uid
+                    except (TypeError, ValueError):
+                        pass
+                res = querier(
+                    target_place.name,
+                    resolved_city,
+                    **q_kwargs,
+                )
+                if inspect.isawaitable(res):
+                    res = await res
+                if isinstance(res, list):
+                    capsules = [dict(item) for item in res if isinstance(item, Mapping)]
+            except Exception as exc:
+                logger.debug("Location memory querier fallback: %s", exc)
+                capsules = []
+        else:
+            # Standalone fallback directly from local SQLite place_memories
+            local_mems = await asyncio.to_thread(
+                self.storage.list_place_memories,
+                world.world_id,
+                place_id=target_place.place_id,
+                include_private=True,
+                limit=bounded_limit,
+                role_id=rid,
+            )
+            for mem in local_mems:
+                md = mem.metadata if isinstance(mem.metadata, dict) else {}
+                body = " ".join(str(mem.content or "").split()).strip()
+                if not body:
+                    continue
+                capsules.append(
+                    {
+                        "id": mem.memory_id,
+                        "memory_id": mem.memory_id,
+                        "title": str(mem.title or f"{target_place.name} · 记忆胶囊")[:80],
+                        "summary": body[:119] + "…" if len(body) > 120 else body,
+                        "content": body[:2000],
+                        "place_id": str(md.get("geo_place_id") or mem.place_id or target_place.place_id)[:120],
+                        "world_id": str(md.get("geo_world_id") or mem.world_id or world.world_id)[:120],
+                        "place_name": str(md.get("geo_place_name") or target_place.name)[:80],
+                        "city": str(md.get("geo_city") or resolved_city)[:60],
+                        "room_name": str(md.get("room_name") or resolved_room_name)[:60],
+                        "furniture": str(md.get("furniture") or clean_furniture)[:60],
+                        "emotion": str(md.get("emotion") or md.get("mood_label") or "")[:40],
+                        "created_at": mem.created_at,
+                        "visibility": str(mem.visibility or "private_pair"),
+                        "source": "local",
+                        "can_delete": True,
+                        "image_url": str(md.get("image_url") or "")[:512],
+                        "art_key": str(md.get("art_key") or "")[:120],
+                        "cache_key": str(md.get("cache_key") or "")[:120],
+                        "album_entry_id": str(md.get("album_entry_id") or "")[:120],
+                        "metadata": dict(md),
+                    }
+                )
+
+        return {
+            "memories": capsules[:bounded_limit],
+            "total": len(capsules[:bounded_limit]),
+            "connected": bool(self._memory_connected_fn()),
+            "place_id": target_place.place_id,
+            "place_name": target_place.name,
+            "city": resolved_city,
+            "room_name": resolved_room_name,
+            "furniture": clean_furniture,
+        }
+
+    @staticmethod
+    def _normalize_quick_chat_context(payload: Mapping[str, Any], *, place: PlaceNode) -> dict[str, Any]:
+        """Extract clean structured context for landmark / streetview / memory-capsule quick chat."""
+        raw_ctx = payload.get("context")
+        ctx: dict[str, Any] = dict(raw_ctx) if isinstance(raw_ctx, Mapping) else {}
+        surface = str(ctx.get("surface") or payload.get("surface") or "").strip().lower()[:32]
+        if surface not in ("landmark", "streetview", "memory_capsule", "scene"):
+            surface = "scene"
+        out: dict[str, Any] = {"surface": surface}
+        landmark_id = str(ctx.get("landmark_id") or payload.get("landmark_id") or payload.get("place_id") or place.place_id).strip()[:120]
+        landmark_name = str(ctx.get("landmark_name") or ctx.get("place_name") or place.name).strip()[:80]
+        if landmark_id:
+            out["landmark_id"] = landmark_id
+        if landmark_name:
+            out["landmark_name"] = landmark_name
+        city = str(ctx.get("city") or place.city or "").strip()[:60]
+        if city:
+            out["city"] = city
+        for num_key in ("lat", "lng", "heading", "pitch", "fov"):
+            val = ctx.get(num_key)
+            if val is not None and val != "":
+                try:
+                    fval = float(val)
+                    if fval == fval:
+                        out[num_key] = round(fval, 5 if num_key in ("lat", "lng") else 1)
+                except (TypeError, ValueError):
+                    pass
+        for str_key, limit in (
+            ("capsule_id", 120),
+            ("title", 80),
+            ("snippet", 240),
+            ("room_name", 60),
+            ("provider", 48),
+            ("summary", 180),
+        ):
+            sval = str(ctx.get(str_key) or "").strip()
+            if sval:
+                out[str_key] = sval[:limit]
+        return out
+
+    @staticmethod
+    def _build_scene_chat_llm_prompts(
+        *,
+        world: World,
+        place: PlaceNode,
+        snapshot: SceneSnapshot,
+        user_text: str,
+        context: Mapping[str, Any],
+        is_group: bool,
+    ) -> tuple[str, str]:
+        loc = f"{place.name}（{snapshot.room_name}）" if snapshot.room_name else place.name
+        w_cond = str(snapshot.weather.get("condition") or "")
+        w_temp = snapshot.weather.get("temperature_c")
+        weather_desc = f"{w_cond} {round(float(w_temp))}°C" if (w_cond and isinstance(w_temp, (int, float))) else w_cond
+        surface = str(context.get("surface") or "scene")
+        ctx_bits: list[str] = []
+        if surface == "streetview":
+            heading = context.get("heading")
+            pitch = context.get("pitch")
+            sv_loc = context.get("landmark_name") or place.name
+            angle = f"朝向 {heading}°" if heading is not None else ""
+            if pitch is not None:
+                angle = f"{angle}、俯仰 {pitch}°" if angle else f"俯仰 {pitch}°"
+            ctx_bits.append(f"互动位置：360° 街景（{sv_loc}{'，' + angle if angle else ''}）")
+        elif surface == "memory_capsule":
+            cap_title = context.get("title") or "回忆胶囊"
+            cap_snip = context.get("snippet") or ""
+            ctx_bits.append(f"互动回忆胶囊：{cap_title}{(' — ' + cap_snip) if cap_snip else ''}")
+        elif surface == "landmark":
+            lm_name = context.get("landmark_name") or place.name
+            lm_sum = context.get("summary") or place.summary
+            ctx_bits.append(f"互动地标：{lm_name}{('（' + lm_sum[:80] + '）') if lm_sum else ''}")
+        scope_note = "当前为群聊公开模式，严禁提及任何私密定位或个人隐私。" if is_group else "当前为私聊陪伴模式。"
+        sys_prompt = (
+            f"你是陪伴地图中的角色「{world.role_name}」。请以自然、真诚的口吻简短回复（1-3句），"
+            f"紧密结合当前场景与互动焦点，不要复读提示词。{scope_note}\n"
+            f"当前地点：{place.city or ''}{loc}；当地时刻：{snapshot.local_time_label[:5] or '此刻'}；"
+            f"天气：{weather_desc or '舒适'}；当前状态：{snapshot.activity or snapshot.status}。\n"
+            + ("\n".join(ctx_bits) if ctx_bits else "")
+        ).strip()
+        return sys_prompt, user_text
+
+    @role_scoped
+    async def scene_chat(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        scope = self._normalize_scope(payload)
+        is_group = scope == "group"
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            raise ValueError("text is required")
+
+        def _resolve_chat_target_sync():
+            _, w, pres, cur_pl = self.resolve_active_context(payload.get("role_id"))
+            pl = cur_pl
+            req_place_id = payload.get("place_id") or payload.get("landmark_id")
+            if not req_place_id and isinstance(payload.get("context"), Mapping):
+                req_place_id = payload["context"].get("landmark_id") or payload["context"].get("place_id")
+            if req_place_id:
+                found = self.storage.get_place(w.world_id, str(req_place_id))
+                if found is not None:
+                    pl = found
+            return w, pres, pl
+
+        world, presence, place = await asyncio.to_thread(_resolve_chat_target_sync)
+
+        mode = str(payload.get("mode") or "scene").strip()[:32] or "scene"
+        sync_to_qq = bool(payload.get("sync_to_qq", False)) and (not is_group)
+        norm_context = self._normalize_quick_chat_context(payload, place=place)
+        snapshot_before = await self._build_snapshot_async(
+            world=world, presence=presence, place=place, scope_kind=scope
+        )
+        local_hhmm = snapshot_before.local_time_label[:5] if snapshot_before.local_time_label else utc_now_iso()[11:16]
+        visibility = "public" if is_group else "private_pair"
+
+        user_msg = SceneMessage(
+            id=new_id("msg"),
+            role_id=world.role_id,
+            world_id=world.world_id,
+            place_id=place.place_id,
+            sender="user",
+            name="群友" if is_group else "你",
+            text=text,
+            timestamp=local_hhmm,
+            mode=mode,
+            visibility=visibility,
+        )
+
+        reply_text = ""
+        next_mood = ""
+        reply_source = ""
+        synced_to_qq = False
+
+        if not is_group:
+            override_raw = str(payload.get("reply_text_override") or "").strip()
+            if override_raw:
+                reply_text = override_raw
+                next_mood = str(payload.get("mood_override") or "").strip()
+                reply_source = "override"
+
+        # Uniformly route BOTH private and group scopes through scene_chat_handler
+        # (group snapshot_dict is already privacy-sanitized and sync_to_qq is forced False).
+        if not reply_text and callable(self._scene_chat_handler):
+            try:
+                handler_payload = dict(payload)
+                handler_payload.setdefault("role_id", world.role_id)
+                handler_payload.setdefault("world_id", world.world_id)
+                handler_payload["place_id"] = place.place_id
+                handler_payload["text"] = text
+                handler_payload["mode"] = mode
+                handler_payload["scope"] = scope
+                handler_payload["sync_to_qq"] = sync_to_qq
+                handler_payload["context"] = norm_context
+                if norm_context.get("landmark_name"):
+                    handler_payload["landmark_name"] = norm_context["landmark_name"]
+                if norm_context.get("room_name"):
+                    handler_payload["room_name"] = norm_context["room_name"]
+                if norm_context.get("surface") == "streetview":
+                    sv_payload = {
+                        k: v
+                        for k, v in (
+                            ("location", norm_context.get("landmark_name") or place.name),
+                            ("heading", norm_context.get("heading")),
+                            ("pitch", norm_context.get("pitch")),
+                            ("fov", norm_context.get("fov")),
+                        )
+                        if v is not None and v != ""
+                    }
+                    if sv_payload:
+                        handler_payload["streetview"] = sv_payload
+                elif norm_context.get("surface") == "memory_capsule":
+                    if norm_context.get("snippet"):
+                        handler_payload["memory_snippet"] = norm_context["snippet"]
+                    if norm_context.get("title"):
+                        handler_payload["capsule_title"] = norm_context["title"]
+                    if norm_context.get("capsule_id"):
+                        handler_payload["capsule_id"] = norm_context["capsule_id"]
+                if is_group:
+                    handler_payload.pop("reply_text_override", None)
+                    handler_payload.pop("mood_override", None)
+                snapshot_dict = snapshot_before.to_dict()
+                sig = inspect.signature(self._scene_chat_handler)
+                params = list(sig.parameters.values())
+                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+                pos_params = [
+                    p for p in params
+                    if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                ]
+                if not accepts_var_kw and len(pos_params) == 2:
+                    ext_res = self._scene_chat_handler(handler_payload, snapshot_dict)
+                else:
+                    ext_res = self._scene_chat_handler(
+                        payload=handler_payload,
+                        scene_snapshot=snapshot_dict,
+                        role_id=world.role_id,
+                        world=world.to_dict(),
+                        place=place.to_dict(),
+                        presence=(
+                            self._sanitize_presence_for_group(presence.to_dict())
+                            if is_group
+                            else presence.to_dict()
+                        ),
+                        user_text=text,
+                        mode=mode,
+                        scope=scope,
+                        sync_to_qq=sync_to_qq,
+                        context=norm_context,
+                    )
+                if asyncio.iscoroutine(ext_res) or hasattr(ext_res, "__await__"):
+                    ext_res = await ext_res
+                if isinstance(ext_res, Mapping):
+                    if ext_res.get("ok") is not False:
+                        reply_text = str(ext_res.get("reply") or ext_res.get("text") or "").strip()
+                        next_mood = str(ext_res.get("mood") or "").strip()
+                        if reply_text:
+                            reply_source = "scene_chat_bridge"
+                            synced_to_qq = bool(ext_res.get("synced_to_qq", sync_to_qq))
+                elif isinstance(ext_res, str) and ext_res.strip():
+                    reply_text = ext_res.strip()
+                    reply_source = "scene_chat_bridge"
+                    synced_to_qq = bool(sync_to_qq)
+            except Exception as exc:
+                logger.debug("Optional scene_chat_handler unavailable: %s", exc)
+
+        # Fallback to real configured AstrBot LLM when scene_chat_handler did not answer.
+        if not reply_text and callable(self._llm_callable):
+            try:
+                sys_p, usr_p = self._build_scene_chat_llm_prompts(
+                    world=world,
+                    place=place,
+                    snapshot=snapshot_before,
+                    user_text=text,
+                    context=norm_context,
+                    is_group=is_group,
+                )
+                llm_raw = await asyncio.wait_for(self._llm_callable(sys_p, usr_p), timeout=45.0)
+                cleaned = str(llm_raw or "").strip()
+                if cleaned:
+                    reply_text = cleaned[:600]
+                    reply_source = "llm"
+            except Exception as exc:
+                logger.debug("Optional scene_chat LLM call failed: %s", exc)
+
+        # Honest unavailable state: NEVER fabricate keyword canned persona dialogue!
+        if not reply_text:
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "reason": "chat_bridge_unavailable",
+                "message": "当前未连接角色对话通道，请在 AstrBot 中启用对话模型或陪伴对话桥接后再试。",
+                "sync_to_qq": False,
+                "synced_to_qq": False,
+                "memory_synced": False,
+                "context": norm_context,
+                "user_message": user_msg.to_dict(),
+                "reply_message": None,
+                "scene_snapshot": snapshot_before.to_dict(),
+            }
+
+        reply_msg = SceneMessage(
+            id=new_id("msg"),
+            role_id=world.role_id,
+            world_id=world.world_id,
+            place_id=place.place_id,
+            sender="role",
+            name=world.role_name,
+            text=reply_text,
+            timestamp=local_hhmm,
+            mode=mode,
+            visibility=visibility,
+        )
+
+        def _commit_chat_reply_sync() -> tuple[PresenceState, Any]:
+            cur_pres = presence
+            if not is_group:
+                with self.storage.transaction():
+                    self.storage.add_scene_message(user_msg)
+                    if next_mood and next_mood != cur_pres.mood:
+                        cur_pres = self.storage.upsert_presence(
+                            replace(
+                                cur_pres,
+                                mood=next_mood,
+                                mood_label=MOOD_LABELS.get(next_mood, "平静"),
+                                status_line=reply_text,
+                                updated_at=utc_now_iso(),
+                            )
+                        )
+                    else:
+                        cur_pres = self.storage.upsert_presence(
+                            replace(cur_pres, status_line=reply_text, updated_at=utc_now_iso())
+                        )
+                    self.storage.add_scene_message(reply_msg)
+            snap_after = self._build_snapshot_sync(
+                world=world,
+                presence=cur_pres,
+                place=place,
+                weather=WeatherInfo.from_dict(snapshot_before.weather),
+                scope_kind=scope,
+            )
+            return cur_pres, snap_after
+
+        presence, snapshot_after = await asyncio.to_thread(_commit_chat_reply_sync)
+
+        memory_synced = False
+        if not is_group and (mode == "quick_chat" or norm_context.get("surface") != "scene"):
+            try:
+                cap_title = f"{norm_context.get('landmark_name') or place.name} · 地图随聊"
+                cap_body = f"你：{text[:240]}\n{world.role_name}：{reply_text[:360]}"
+                emit_res = self.emit_memory_capsule(
+                    role_id=world.role_id,
+                    world_id=world.world_id,
+                    place=place,
+                    event_kind="quick_chat",
+                    title=cap_title,
+                    content=cap_body,
+                    co_present=bool(snapshot_after.co_present),
+                    user_id=str(payload.get("user_id") or current_scope()[0] or "").strip()[:64],
+                    scope=scope,
+                    visibility="private_pair",
+                    extra_meta={
+                        "quick_chat_surface": norm_context.get("surface", "scene"),
+                        "sync_to_qq": sync_to_qq,
+                        **{
+                            k: v
+                            for k, v in norm_context.items()
+                            if k in ("landmark_id", "capsule_id", "heading", "pitch")
+                        },
+                    },
+                )
+                memory_synced = bool(emit_res.get("emitted") or emit_res.get("forwarded"))
+            except Exception as exc:
+                logger.debug("Silent quick-chat memory sync skipped: %s", exc)
+
+        if sync_to_qq and not synced_to_qq:
+            qq_sync_fn = getattr(self, "_scene_chat_qq_sync_fn", None)
+            if callable(qq_sync_fn):
+                try:
+                    sync_note = f"[{norm_context.get('landmark_name') or place.name}] 你：{text[:60]} / {world.role_name}：{reply_text[:80]}"
+                    sync_res = qq_sync_fn(role_id=world.role_id, note=sync_note)
+                    if inspect.isawaitable(sync_res):
+                        sync_res = await sync_res
+                    synced_to_qq = bool(isinstance(sync_res, Mapping) and sync_res.get("connected", sync_res.get("ok")))
+                except Exception as exc:
+                    logger.debug("Optional QQ chat sync skipped: %s", exc)
+
+        if not is_group:
+            self._schedule_broadcast(
+                "scene_update",
+                {"scene_snapshot": snapshot_after.to_dict(), "reply_message": reply_msg.to_dict()},
+            )
+        return {
+            "ok": True,
+            "status": "ok",
+            "source": reply_source,
+            "sync_to_qq": sync_to_qq,
+            "synced_to_qq": synced_to_qq,
+            "memory_synced": memory_synced,
+            "context": norm_context,
+            "user_message": user_msg.to_dict(),
+            "reply_message": reply_msg.to_dict(),
+            "scene_snapshot": snapshot_after.to_dict(),
+        }
+
+    def add_memory(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        rid, world, presence, current_place = self.resolve_active_context(payload.get("role_id"))
+        place_id = str(payload.get("place_id") or current_place.place_id)
+        place = self.storage.get_place(world.world_id, place_id) or current_place
+        content = str(payload.get("content") or "").strip()
+        if not content:
+            raise ValueError("content is required")
+        title = str(payload.get("title") or "").strip() or f"{place.name} · 回忆胶囊"
+        visibility = str(payload.get("visibility") or "private_pair")
+
+        # Strict metadata.geo_* schema (never tags!)
+        geo_meta: dict[str, Any] = {
+            "source_surface": "map_companion",
+            "geo_world_id": world.world_id,
+            "geo_place_id": place.place_id,
+            "geo_place_name": place.name,
+            "geo_city": place.city,
+            "geo_coords": [round(place.lat, 6), round(place.lng, 6)],
+        }
+        room_id_val = str(payload.get("room_id") or payload.get("geo_room_id") or "").strip()[:64]
+        room_name_val = str(payload.get("room_name") or payload.get("geo_room_name") or "").strip()[:64]
+        geo_event_kind = str(payload.get("geo_event_kind") or payload.get("event_kind") or "").strip().lower()[:32]
+        if room_id_val:
+            geo_meta["geo_room_id"] = room_id_val
+        if room_name_val:
+            geo_meta["geo_room_name"] = room_name_val
+            geo_meta["room_name"] = room_name_val
+        if geo_event_kind in ("footprint", "room_build", "photo_pin", "co_build_milestone", "wishlist"):
+            geo_meta["geo_event_kind"] = geo_event_kind
+        for opt_key in ("furniture", "emotion"):
+            opt_val = str(payload.get(opt_key) or "").strip()[:60]
+            if opt_val:
+                geo_meta[opt_key] = opt_val
+        mem = PlaceMemory(
+            memory_id=new_id("mem"),
+            role_id=rid,
+            world_id=world.world_id,
+            place_id=place.place_id,
+            title=title,
+            content=content,
+            visibility=visibility,
+            metadata=geo_meta,
+        )
+        self.storage.add_place_memory(mem)
+        if callable(self._memory_cache_invalidator):
+            try:
+                self._memory_cache_invalidator()
+            except Exception:
+                pass
+
+        # Unify sealed place memories onto record_capsule (Hook 6: geo_* strictly in metadata, never tags!)
+        eff_uid = str(payload.get("user_id") or current_scope()[0] or "").strip()[:64]
+        eff_scope = str(payload.get("scope") or ("group" if visibility == "public" else "private")).strip().lower()
+        eff_group_id = str(payload.get("group_id") or "").strip()[:120]
+        if self._memory_capsule_emitter is not None:
+            extra_cap_meta: dict[str, Any] = {
+                "memory_id": mem.memory_id,
+                "geo_event_kind": geo_event_kind or "footprint",
+                "manual_seal": True,
+            }
+            if room_id_val:
+                extra_cap_meta["geo_room_id"] = room_id_val
+            if room_name_val:
+                extra_cap_meta["geo_room_name"] = room_name_val
+            for opt_k in ("furniture", "emotion", "mood", "photo_url"):
+                opt_v = str(payload.get(opt_k) or "").strip()
+                if opt_v:
+                    extra_cap_meta[opt_k] = opt_v[:256]
+            self.emit_memory_capsule(
+                role_id=rid,
+                world_id=world.world_id,
+                place=place,
+                event_kind=geo_event_kind or "footprint",
+                title=title,
+                content=content,
+                co_present=(visibility == "private_pair"),
+                user_id=eff_uid,
+                scope=eff_scope,
+                visibility=visibility,
+                group_id=eff_group_id,
+                durability="durable",
+                extra_meta=extra_cap_meta,
+            )
+        elif self._memory_recorder is not None:
+            try:
+                rec_kwargs: dict[str, Any] = {
+                    "role_id": rid,
+                    "world_id": world.world_id,
+                    "place": place,
+                    "title": title,
+                    "content": content,
+                    "co_present": (visibility == "private_pair"),
+                    "user_id": eff_uid,
+                    "room_id": room_id_val,
+                    "room_name": room_name_val,
+                    "geo_event_kind": geo_event_kind,
+                    "scope": eff_scope,
+                    "visibility": visibility,
+                    "group_id": eff_group_id,
+                }
+                self._call_memory_hook(self._memory_recorder, rec_kwargs)
+            except Exception as exc:
+                logger.debug("External memory bridge write skipped: %s", exc)
+
+        self._schedule_broadcast("memory_added", {"memory": mem.to_dict()})
+        return {"memory": mem.to_dict()}
+
+    def delete_memory(self, memory_id: str) -> dict[str, Any]:
+        """Delete a locally sealed place memory capsule and propagate deletion to memory bridge."""
+        mid = str(memory_id or "").strip()
+        if not mid:
+            return {"deleted": False, "memory_id": "", "reason": "missing_id"}
+        existing = self.storage.get_place_memory(mid)
+        deleted = self.storage.delete_place_memory(mid)
+        if deleted:
+            if callable(self._memory_cache_invalidator):
+                try:
+                    self._memory_cache_invalidator()
+                except Exception:
+                    pass
+            deleter = getattr(self, "_memory_deleter", None)
+            if callable(deleter):
+                try:
+                    self._call_memory_hook(
+                        deleter,
+                        {
+                            "memory_id": mid,
+                            "role_id": existing.role_id if existing else "",
+                            "world_id": existing.world_id if existing else "",
+                            "place_id": existing.place_id if existing else "",
+                            "user_id": current_scope()[0],
+                        },
+                    )
+                except Exception as exc:
+                    logger.debug("External memory bridge delete sync skipped: %s", exc)
+            self._schedule_broadcast(
+                "memory_deleted",
+                {
+                    "memory_id": mid,
+                    "place_id": existing.place_id if existing else "",
+                    "world_id": existing.world_id if existing else "",
+                },
+            )
+        return {"deleted": deleted, "memory_id": mid}
+
+    @staticmethod
+    def _call_memory_hook(fn: Any, kwargs: Mapping[str, Any]) -> Any:
+        """Invoke an optional memory bridge hook passing only kwargs declared by its signature."""
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if accepts_var_kw:
+                filtered = dict(kwargs)
+            else:
+                filtered = {k: v for k, v in kwargs.items() if k in params}
+        except (TypeError, ValueError):
+            filtered = dict(kwargs)
+        return fn(**filtered)
+
+    # --------------------------------------- Memory Capsule & Travel Album APIs
+    def emit_memory_capsule(
+        self,
+        *,
+        role_id: str,
+        world_id: str,
+        place: PlaceNode,
+        event_kind: str,
+        title: str,
+        content: str,
+        co_present: bool = False,
+        user_id: str = "",
+        scope: str = "private",
+        visibility: str = "",
+        group_id: str = "",
+        durability: str = "",
+        importance: float | None = None,
+        extra_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Emit an optional low-coupling spatial memory capsule without hard plugin deps."""
+        if not bool(self.config.get("enable_companion_bridge", True)):
+            return {"emitted": False, "reason": "bridge_disabled"}
+        eff_uid = str(user_id or current_scope()[0] or "").strip()[:64]
+        eff_scope = "group" if str(scope or "").strip().lower() == "group" else "private"
+        eff_vis = str(visibility or "").strip().lower() or ("public" if eff_scope == "group" else "private_pair")
+        emitter = self._memory_capsule_emitter
+        if callable(emitter):
+            try:
+                call_kw: dict[str, Any] = {
+                    "role_id": role_id,
+                    "world_id": world_id,
+                    "place": place,
+                    "event_kind": event_kind,
+                    "title": title,
+                    "content": content,
+                    "co_present": co_present,
+                    "user_id": eff_uid,
+                    "scope": eff_scope,
+                    "visibility": eff_vis,
+                    "group_id": str(group_id or "").strip()[:120],
+                    "durability": str(durability or "").strip().lower(),
+                    "extra_meta": extra_meta,
+                }
+                if importance is not None:
+                    call_kw["importance"] = float(importance)
+                res = self._call_memory_hook(emitter, call_kw)
+                return dict(res) if isinstance(res, Mapping) else {"emitted": bool(res)}
+            except Exception as exc:
+                logger.debug("Optional memory capsule emitter skipped: %s", exc)
+                return {"emitted": False, "reason": "error"}
+        if callable(self._memory_recorder):
+            try:
+                res = self._call_memory_hook(
+                    self._memory_recorder,
+                    {
+                        "role_id": role_id,
+                        "world_id": world_id,
+                        "place": place,
+                        "title": title,
+                        "content": content,
+                        "co_present": co_present,
+                        "user_id": eff_uid,
+                        "scope": eff_scope,
+                        "visibility": eff_vis,
+                        "group_id": str(group_id or "").strip()[:120],
+                    },
+                )
+                return dict(res) if isinstance(res, Mapping) else {"emitted": bool(res)}
+            except Exception as exc:
+                logger.debug("Optional memory recorder fallback skipped: %s", exc)
+        return {"emitted": False, "reason": "standalone"}
+
+    @role_scoped
+    def build_standalone_ambient_context(
+        self,
+        *,
+        scope_kind: str = "private",
+        role_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Build unified ambient spatial context for standalone ``@filter.on_llm_request``."""
+        eff_scope = "group" if str(scope_kind or "").strip().lower() == "group" else "private"
+        rid, world, presence, place = self.resolve_active_context(role_id=role_id)
+        snap = self._build_snapshot_sync(world=world, presence=presence, place=place, scope_kind=eff_scope)
+        time_info = get_local_time_info(snap.timezone)
+        indoor_space = self.storage.get_indoor_space(place.indoor_space_id) if place.indoor_space_id else None
+        active_room = (
+            indoor_space.find_room(snap.room_id)
+            if indoor_space is not None and snap.room_id
+            else (indoor_space.rooms[0] if indoor_space is not None and indoor_space.rooms else None)
+        )
+        all_places = self.storage.list_places(world.world_id)
+        transit_out = snap.transit if snap.status == "commuting" and isinstance(snap.transit, Mapping) else None
+        fresh_slice = (
+            presence.last_slice_text
+            if (
+                presence.last_slice_text
+                and is_ambient_slice_fresh(
+                    presence.last_slice_at,
+                    effective_tz=snap.timezone,
+                    current_solar_phase=snap.solar_phase,
+                )
+            )
+            else ""
+        )
+        past_visit = self.get_cached_past_visit_hint(
+            role_id=rid,
+            world_id=world.world_id,
+            place_id=place.place_id,
+            scope_kind=eff_scope,
+        )
+        ctx = build_world_live_context(
+            snap=snap,
+            place=place,
+            local_time_label=str(time_info["local_time_paren"]),
+            indoor_space=indoor_space if transit_out is None else None,
+            active_room=active_room if transit_out is None else None,
+            nearby_places=all_places,
+            recent_room_change=self.get_recent_room_change(rid, world.world_id),
+            recent_slice=fresh_slice,
+            transit_out=transit_out,
+            world_familiarity=world.world_familiarity,
+            scope_kind=eff_scope,
+            timezone_mode=self._effective_timezone_mode(),
+            past_visit=past_visit,
+            max_tokens=135,
+        )
+        return {
+            "context": ctx,
+            "guidance": STANDALONE_SPATIAL_GUIDANCE,
+            "live_block": format_standalone_live_block(ctx),
+            "formatted": format_standalone_llm_context(ctx),
+            "scope": eff_scope,
+        }

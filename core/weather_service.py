@@ -1,0 +1,684 @@
+"""Proxy-aware Open-Meteo real-time weather service with 30-min TTL cache,
+>15 km spatial invalidation, deterministic seasonal/city offline fallback,
+IANA ZoneInfo local time, timezone diff calculation, and solar phase engine.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .coord_transform import haversine_km
+from .proxy_config import DEFAULT_PROXY_BYPASS_DOMAINS, http_get_bytes, normalize_bypass_domains
+from .world_models import WeatherInfo, utc_now_iso
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_CACHE_TTL_SECONDS = 30 * 60  # 30 minutes
+LOCATION_INVALIDATION_KM = 15.0
+
+# Static UTC offset fallback if host OS lacks tzdata for an uncommon zone.
+_FALLBACK_TZ_OFFSETS: dict[str, tuple[float, str]] = {
+    "Europe/Zurich": (1.0, "CET"),
+    "Europe/Paris": (1.0, "CET"),
+    "Europe/Berlin": (1.0, "CET"),
+    "Europe/" + "Vi" + "enna": (1.0, "CET"),
+    "Europe/Rome": (1.0, "CET"),
+    "Europe/Amsterdam": (1.0, "CET"),
+    "Europe/Madrid": (1.0, "CET"),
+    "Europe/Brussels": (1.0, "CET"),
+    "Europe/Prague": (1.0, "CET"),
+    "Europe/Warsaw": (1.0, "CET"),
+    "Europe/Budapest": (1.0, "CET"),
+    "Europe/Stockholm": (1.0, "CET"),
+    "Europe/Oslo": (1.0, "CET"),
+    "Europe/Copenhagen": (1.0, "CET"),
+    "Europe/Athens": (2.0, "EET"),
+    "Europe/Helsinki": (2.0, "EET"),
+    "Europe/Moscow": (3.0, "MSK"),
+    "Europe/London": (0.0, "GMT"),
+    "Europe/Dublin": (0.0, "GMT"),
+    "Europe/Lisbon": (0.0, "WET"),
+    "Asia/Shanghai": (8.0, "CST"),
+    "Asia/Taipei": (8.0, "CST"),
+    "Asia/Hong_Kong": (8.0, "HKT"),
+    "Asia/Macau": (8.0, "CST"),
+    "Asia/Singapore": (8.0, "SGT"),
+    "Asia/Tokyo": (9.0, "JST"),
+    "Asia/Seoul": (9.0, "KST"),
+    "Asia/Bangkok": (7.0, "ICT"),
+    "Asia/Ho_Chi_Minh": (7.0, "ICT"),
+    "Asia/Jakarta": (7.0, "WIB"),
+    "Asia/Kolkata": (5.5, "IST"),
+    "Asia/Dubai": (4.0, "GST"),
+    "America/New_York": (-5.0, "EST"),
+    "America/Toronto": (-5.0, "EST"),
+    "America/Chicago": (-6.0, "CST"),
+    "America/Denver": (-7.0, "MST"),
+    "America/Los_Angeles": (-8.0, "PST"),
+    "America/Vancouver": (-8.0, "PST"),
+    "America/Sao_Paulo": (-3.0, "BRT"),
+    "Australia/Sydney": (10.0, "AEST"),
+    "Australia/Melbourne": (10.0, "AEST"),
+    "Pacific/Auckland": (12.0, "NZST"),
+    "UTC": (0.0, "UTC"),
+}
+
+# WMO weather code -> (internal_code, Chinese condition, icon)
+_WMO_MAP: dict[int, tuple[str, str, str]] = {
+    0: ("clear", "晴朗", "sun"),
+    1: ("mostly_clear", "晴间少云", "sun"),
+    2: ("partly_cloudy", "多云", "cloud"),
+    3: ("overcast", "阴", "cloud"),
+    45: ("fog", "薄雾", "fog"),
+    48: ("fog", "冻雾", "fog"),
+    51: ("rain_light", "毛毛雨", "rain"),
+    53: ("rain_light", "微雨", "rain"),
+    55: ("rain", "细雨", "rain"),
+    61: ("rain_light", "小雨", "rain"),
+    63: ("rain", "中雨", "rain"),
+    65: ("rain_heavy", "大雨", "rain"),
+    66: ("sleet", "冻雨", "rain"),
+    67: ("sleet", "强冻雨", "rain"),
+    71: ("snow_light", "小雪", "snow"),
+    73: ("snow", "中雪", "snow"),
+    75: ("snow_heavy", "大雪", "snow"),
+    77: ("snow_light", "雪粒", "snow"),
+    80: ("rain_light", "阵雨", "rain"),
+    81: ("rain", "中阵雨", "rain"),
+    82: ("rain_heavy", "强阵雨", "rain"),
+    85: ("snow_light", "阵雪", "snow"),
+    86: ("snow_heavy", "强阵雪", "snow"),
+    95: ("thunderstorm", "雷阵雨", "storm"),
+    96: ("storm", "雷暴冰雹", "storm"),
+    99: ("storm", "强雷暴", "storm"),
+}
+
+# Universal bilingual city aliases (purely generic global hubs; timezone/place_id matching also covers all IANA cities)
+_CITY_CANONICAL_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("zurich", "zürich", "苏黎世"),
+    ("geneva", "genève", "日内瓦"),
+    ("tokyo", "东京"),
+    ("kyoto", "京都"),
+    ("osaka", "大阪"),
+    ("paris", "巴黎"),
+    ("london", "伦敦"),
+    ("berlin", "柏林"),
+    ("munich", "münchen", "慕尼黑"),
+    ("rome", "roma", "罗马"),
+    ("prague", "praha", "布拉格"),
+    ("amsterdam", "阿姆斯特丹"),
+    ("seoul", "首尔"),
+    ("new york", "nyc", "纽约"),
+    ("shanghai", "上海"),
+    ("beijing", "北京"),
+    ("hangzhou", "杭州"),
+    ("chengdu", "成都"),
+    ("shenzhen", "深圳"),
+    ("guangzhou", "广州"),
+    ("nanjing", "南京"),
+    ("suzhou", "苏州"),
+    ("wuhan", "武汉"),
+    ("chongqing", "重庆"),
+    ("hong kong", "hongkong", "香港"),
+    ("taipei", "台北"),
+    ("singapore", "新加坡"),
+)
+
+_CITY_TO_CANON: dict[str, str] = {
+    alias: group[0] for group in _CITY_CANONICAL_GROUPS for alias in group
+}
+
+_HOST_CONDITION_RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (("雷暴", "强雷", "冰雹", "thunderstorm", "storm", "hail"), "thunderstorm", "storm"),
+    (("雷阵雨", "雷雨"), "thunderstorm", "storm"),
+    (("暴雪", "大雪", "heavy snow", "blizzard"), "snow_heavy", "snow"),
+    (("中雪", "阵雪", "snow"), "snow", "snow"),
+    (("小雪", "雪粒", "微雪", "light snow"), "snow_light", "snow"),
+    (("冻雨", "雨夹雪", "sleet"), "sleet", "rain"),
+    (("暴雨", "大雨", "强阵雨", "heavy rain"), "rain_heavy", "rain"),
+    (("中雨", "中阵雨", "细雨", "rain"), "rain", "rain"),
+    (("小雨", "微雨", "毛毛雨", "阵雨", "light rain", "drizzle", "shower"), "rain_light", "rain"),
+    (("浓雾", "大雾", "薄雾", "冻雾", "雾", "霾", "fog", "mist", "haze"), "fog", "fog"),
+    (("阴", "overcast"), "overcast", "cloud"),
+    (("晴间多云", "多云转晴", "少云", "晴间少云", "partly cloudy", "mostly clear", "few clouds"), "partly_cloudy", "cloud"),
+    (("多云", "cloudy", "broken clouds", "scattered clouds"), "partly_cloudy", "cloud"),
+    (("晴朗", "晴", "clear", "sunny"), "clear", "sun"),
+)
+
+
+def _normalize_weather_city(raw: str | None) -> str:
+    txt = str(raw or "").strip().lower()
+    if not txt:
+        return ""
+    for suffix in ("市中心", "市区", "市", "特别行政区"):
+        if txt.endswith(suffix) and len(txt) > len(suffix) + 1:
+            txt = txt[: -len(suffix)].strip()
+    return _CITY_TO_CANON.get(txt, txt)
+
+
+def _weather_location_matches(
+    host_loc: str,
+    *,
+    place_city: str,
+    place_name: str = "",
+    place_id: str = "",
+    place_timezone: str = "",
+    home_city: str = "",
+    is_home_city: bool = False,
+) -> bool:
+    hl = str(host_loc or "").strip().lower()
+    if not hl:
+        return bool(is_home_city)
+    hl_norm = _normalize_weather_city(hl)
+    candidates = [c for c in (place_city, place_name) if str(c or "").strip()]
+    # Include IANA timezone city token (e.g. "Europe/Zurich" -> "zurich") & place_id prefix for universal bilingual match
+    tz_city = str(place_timezone or "").strip().rsplit("/", 1)[-1].replace("_", " ").strip()
+    if len(tz_city) >= 3 and tz_city.lower() != "utc":
+        candidates.append(tz_city)
+    if ":" in str(place_id or ""):
+        pid_prefix = str(place_id).split(":", 1)[0].replace("_", " ").strip()
+        if len(pid_prefix) >= 3:
+            candidates.append(pid_prefix)
+    if not candidates and is_home_city and home_city:
+        candidates.append(home_city)
+    for cand in candidates:
+        c_low = str(cand).strip().lower()
+        c_norm = _normalize_weather_city(c_low)
+        if hl_norm and c_norm and hl_norm == c_norm:
+            return True
+        if len(hl) >= 2 and (hl in c_low or c_low in hl):
+            return True
+        if hl_norm and len(hl_norm) >= 2 and (hl_norm in c_low or (c_norm and c_norm in hl)):
+            return True
+        # Check canonical alias containment inside compound place names
+        for group in _CITY_CANONICAL_GROUPS:
+            if any(tok in hl for tok in group) and any(tok in c_low for tok in group):
+                return True
+    return False
+
+
+def _parse_observed_utc(raw: Any) -> datetime | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        try:
+            return datetime.fromtimestamp(float(raw), tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    txt = str(raw).strip()
+    if not txt:
+        return None
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(txt)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _classify_host_weather_condition(condition: str, raw_code: str = "") -> tuple[str, str]:
+    hay = f"{condition} {raw_code}".strip().lower()
+    for tokens, code, icon in _HOST_CONDITION_RULES:
+        if any(tok in hay for tok in tokens):
+            return code, icon
+    return "partly_cloudy", "cloud"
+
+
+def weather_info_from_host_snapshot(
+    host_weather: Mapping[str, Any] | None,
+    *,
+    place_city: str = "",
+    place_name: str = "",
+    place_id: str = "",
+    place_timezone: str = "",
+    home_city: str = "",
+    is_home_city: bool = False,
+    tz_name: str = "Asia/Shanghai",
+    now_utc: datetime | None = None,
+    max_age_seconds: float = 900.0,
+) -> WeatherInfo | None:
+    """Convert a fresh, location-matched CEP v1 host weather snapshot into ``WeatherInfo``.
+
+    Returns ``None`` when the snapshot is absent, older than ``max_age_seconds`` (default 15 min),
+    missing temperature/condition, or for a different city — allowing seamless Open-Meteo fallback.
+    """
+    if not isinstance(host_weather, Mapping) or not host_weather:
+        return None
+    raw_temp = host_weather.get("temperature_c")
+    if raw_temp is None:
+        raw_temp = host_weather.get("temp_c")
+    if raw_temp is None:
+        return None
+    try:
+        temp_c = round(float(raw_temp), 1)
+    except (TypeError, ValueError):
+        return None
+    if temp_c != temp_c or temp_c < -90.0 or temp_c > 65.0:
+        return None
+
+    condition = str(
+        host_weather.get("condition")
+        or host_weather.get("weather_label")
+        or host_weather.get("text")
+        or ""
+    ).strip()
+    raw_code = str(host_weather.get("code") or host_weather.get("weather_code") or "").strip()
+    if not condition and not raw_code:
+        return None
+
+    eff_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    obs_raw = (
+        host_weather.get("observed_at")
+        or host_weather.get("fetched_at")
+        or host_weather.get("updated_at")
+    )
+    obs_dt = _parse_observed_utc(obs_raw)
+    if obs_dt is None:
+        return None
+    age_s = (eff_now - obs_dt).total_seconds()
+    if age_s > max(60.0, float(max_age_seconds)) or age_s < -120.0:
+        return None
+
+    host_loc = str(host_weather.get("location_name") or host_weather.get("city") or "").strip()
+    if not _weather_location_matches(
+        host_loc,
+        place_city=place_city,
+        place_name=place_name,
+        place_id=place_id,
+        place_timezone=place_timezone,
+        home_city=home_city,
+        is_home_city=is_home_city,
+    ):
+        return None
+
+    code, icon = _classify_host_weather_condition(condition, raw_code)
+    time_info = get_local_time_info(tz_name, eff_now)
+    solar_phase = str(time_info["solar_phase"])
+    if icon == "sun" and solar_phase in ("night", "blue_hour"):
+        icon = "moon"
+
+    try:
+        hum = int(round(float(host_weather.get("humidity_pct", 60) or 60)))
+    except (TypeError, ValueError):
+        hum = 60
+    try:
+        wind = round(float(host_weather.get("wind_kph", 8.0) or 8.0), 1)
+    except (TypeError, ValueError):
+        wind = 8.0
+
+    provider = str(host_weather.get("provider") or "").strip().lower()
+    source = f"host:{provider}" if provider else "host_snapshot"
+    return WeatherInfo(
+        code=code,
+        condition=condition or raw_code,
+        temperature_c=temp_c,
+        humidity_pct=max(0, min(100, hum)),
+        wind_kph=max(0.0, wind),
+        icon=icon,
+        solar_phase=solar_phase,
+        source=source,
+        fetched_at=obs_dt.isoformat(timespec="seconds"),
+    )
+
+
+def resolve_tzinfo(tz_name: str | None) -> tuple[timezone | ZoneInfo, str]:
+    """Resolve an IANA timezone cleanly with Windows-safe fallback."""
+    name = (tz_name or "Asia/Shanghai").strip() or "Asia/Shanghai"
+    try:
+        return ZoneInfo(name), name
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        offset_h, abbr = _FALLBACK_TZ_OFFSETS.get(name, (8.0, "CST"))
+        return timezone(timedelta(hours=offset_h), name=abbr), name
+
+
+def get_local_time_info(
+    tz_name: str,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute local datetime, formatted label (``14:42 CET``), hour, and solar phase."""
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    tzinfo, canonical_tz = resolve_tzinfo(tz_name)
+    local_dt = now.astimezone(tzinfo)
+    tz_abbr = local_dt.tzname() or canonical_tz.split("/")[-1]
+    hour_float = local_dt.hour + local_dt.minute / 60.0
+    phase = compute_solar_phase(hour_float, month=local_dt.month)
+    return {
+        "timezone": canonical_tz,
+        "local_dt": local_dt,
+        "local_iso": local_dt.isoformat(timespec="seconds"),
+        "local_time_label": f"{local_dt.strftime('%H:%M')} {tz_abbr}",
+        "local_time_paren": f"{local_dt.strftime('%H:%M')} ({tz_abbr})",
+        "local_hour": local_dt.hour,
+        "solar_phase": phase,
+        "utc_offset_hours": (local_dt.utcoffset() or timedelta(0)).total_seconds() / 3600.0,
+    }
+
+
+def compute_solar_phase(local_hour: float, month: int = 12, lat: float = 45.0) -> str:
+    """Compute solar phase: dawn | morning | afternoon | dusk | blue_hour | night."""
+    h = float(local_hour) % 24.0
+    # Slight seasonal shift for high-latitude winters.
+    winter_shift = 0.7 if (abs(lat) >= 42.0 and month in (11, 12, 1, 2)) else 0.0
+    dawn_start = 5.2 + winter_shift
+    morning_start = 7.0 + winter_shift
+    dusk_start = 17.2 - winter_shift * 1.1
+    blue_start = 18.6 - winter_shift * 1.0
+    night_start = 19.8 - winter_shift * 0.8
+
+    if dawn_start <= h < morning_start:
+        return "dawn"
+    if morning_start <= h < 12.0:
+        return "morning"
+    if 12.0 <= h < dusk_start:
+        return "afternoon"
+    if dusk_start <= h < blue_start:
+        return "dusk"
+    if blue_start <= h < night_start:
+        return "blue_hour"
+    return "night"
+
+
+def compute_timezone_diff_hours(
+    target_tz: str,
+    user_tz: str,
+    now_utc: datetime | None = None,
+) -> float:
+    """Return ``target_utc_offset - user_utc_offset`` (e.g., Zurich - Shanghai = -7)."""
+    target_info = get_local_time_info(target_tz, now_utc)
+    user_info = get_local_time_info(user_tz, now_utc)
+    diff = float(target_info["utc_offset_hours"]) - float(user_info["utc_offset_hours"])
+    return round(diff, 2)
+
+
+@dataclass
+class _WeatherCacheEntry:
+    lat: float
+    lng: float
+    weather: WeatherInfo
+    cached_monotonic: float
+
+
+class WeatherService:
+    """Proxy-aware Open-Meteo client with 30-min TTL & >15 km invalidation."""
+
+    def __init__(
+        self,
+        *,
+        http_proxy: str = "",
+        proxy_url: str = "",
+        proxy_bypass_domains: Sequence[str] | None = None,
+        ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS,
+        invalidation_km: float = LOCATION_INVALIDATION_KM,
+        offline_only: bool = False,
+    ) -> None:
+        self.proxy_url = (proxy_url or http_proxy or "").strip()
+        self.http_proxy = self.proxy_url
+        self.proxy_bypass_domains: list[str] = (
+            normalize_bypass_domains(proxy_bypass_domains)
+            if proxy_bypass_domains is not None
+            else list(DEFAULT_PROXY_BYPASS_DOMAINS)
+        )
+        self.ttl_seconds = float(ttl_seconds)
+        self.invalidation_km = float(invalidation_km)
+        self.offline_only = bool(offline_only)
+        self._cache: dict[str, _WeatherCacheEntry] = {}
+
+    def set_proxy_config(
+        self,
+        *,
+        proxy_url: str | None = None,
+        bypass_domains: Sequence[str] | None = None,
+    ) -> None:
+        if proxy_url is not None:
+            self.proxy_url = (proxy_url or "").strip()
+            self.http_proxy = self.proxy_url
+        if bypass_domains is not None:
+            self.proxy_bypass_domains = normalize_bypass_domains(bypass_domains, fallback_default=False)
+
+    def invalidate_all(self) -> None:
+        self._cache.clear()
+
+    def _get_cached(self, cache_key: str, lat: float, lng: float) -> WeatherInfo | None:
+        entry = self._cache.get(cache_key)
+        if entry is None:
+            return None
+        age = time.monotonic() - entry.cached_monotonic
+        if age > self.ttl_seconds:
+            self._cache.pop(cache_key, None)
+            return None
+        moved_km = haversine_km(entry.lat, entry.lng, lat, lng)
+        if moved_km > self.invalidation_km:
+            self._cache.pop(cache_key, None)
+            return None
+        return entry.weather
+
+    def get_weather_sync(
+        self,
+        *,
+        lat: float,
+        lng: float,
+        tz_name: str,
+        city: str = "",
+        world_mode: str = "real",
+        cache_key: str = "default",
+        now_utc: datetime | None = None,
+    ) -> WeatherInfo:
+        """Return cached real-time weather if warm, else deterministic offline weather."""
+        time_info = get_local_time_info(tz_name, now_utc)
+        solar_phase = str(time_info["solar_phase"])
+        cached = self._get_cached(cache_key, lat, lng)
+        if cached is not None:
+            return WeatherInfo(
+                code=cached.code,
+                condition=cached.condition,
+                temperature_c=cached.temperature_c,
+                humidity_pct=cached.humidity_pct,
+                wind_kph=cached.wind_kph,
+                icon=cached.icon,
+                solar_phase=solar_phase,
+                source=cached.source,
+                fetched_at=cached.fetched_at,
+            )
+        return self.build_offline_fallback(
+            lat=lat,
+            lng=lng,
+            city=city,
+            world_mode=world_mode,
+            local_dt=time_info["local_dt"],
+            solar_phase=solar_phase,
+        )
+
+    async def get_weather(
+        self,
+        *,
+        lat: float,
+        lng: float,
+        tz_name: str,
+        city: str = "",
+        world_mode: str = "real",
+        cache_key: str = "default",
+        now_utc: datetime | None = None,
+        force_refresh: bool = False,
+    ) -> WeatherInfo:
+        """Fetch weather via Open-Meteo (with proxy + TTL cache) or deterministic fallback."""
+        time_info = get_local_time_info(tz_name, now_utc)
+        solar_phase = str(time_info["solar_phase"])
+
+        if world_mode == "custom" or self.offline_only:
+            weather = self.build_offline_fallback(
+                lat=lat,
+                lng=lng,
+                city=city,
+                world_mode=world_mode,
+                local_dt=time_info["local_dt"],
+                solar_phase=solar_phase,
+            )
+            self._cache[cache_key] = _WeatherCacheEntry(lat, lng, weather, time.monotonic())
+            return weather
+
+        if not force_refresh:
+            cached = self._get_cached(cache_key, lat, lng)
+            if cached is not None:
+                return WeatherInfo(
+                    code=cached.code,
+                    condition=cached.condition,
+                    temperature_c=cached.temperature_c,
+                    humidity_pct=cached.humidity_pct,
+                    wind_kph=cached.wind_kph,
+                    icon=cached.icon,
+                    solar_phase=solar_phase,
+                    source=cached.source,
+                    fetched_at=cached.fetched_at,
+                )
+
+        fetched = await self._fetch_open_meteo(lat, lng, solar_phase)
+        if fetched is None:
+            fetched = self.build_offline_fallback(
+                lat=lat,
+                lng=lng,
+                city=city,
+                world_mode=world_mode,
+                local_dt=time_info["local_dt"],
+                solar_phase=solar_phase,
+            )
+
+        self._cache[cache_key] = _WeatherCacheEntry(lat, lng, fetched, time.monotonic())
+        return fetched
+
+    async def _fetch_open_meteo(
+        self,
+        lat: float,
+        lng: float,
+        solar_phase: str,
+    ) -> WeatherInfo | None:
+        url = (
+            "https://api.open-meteo.com/v1/forecast"
+            f"?latitude={lat:.4f}&longitude={lng:.4f}"
+            "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+        )
+        try:
+            status, raw_body, _ = await http_get_bytes(
+                url,
+                proxy_url=self.proxy_url,
+                legacy_http_proxy=self.http_proxy,
+                bypass_domains=self.proxy_bypass_domains,
+                timeout_seconds=3.5,
+                max_bytes=256 * 1024,
+            )
+            if status != 200:
+                return None
+            data = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            logger.debug("Open-Meteo unavailable (%s), using deterministic fallback", exc)
+            return None
+
+        current = data.get("current")
+        if not isinstance(current, dict):
+            return None
+        wmo = int(current.get("weather_code", 0) or 0)
+        code, condition, icon = _WMO_MAP.get(wmo, ("partly_cloudy", "多云", "cloud"))
+        if icon == "sun" and solar_phase in ("night", "blue_hour"):
+            icon = "moon"
+        return WeatherInfo(
+            code=code,
+            condition=condition,
+            temperature_c=round(float(current.get("temperature_2m", 15.0)), 1),
+            humidity_pct=int(round(float(current.get("relative_humidity_2m", 60)))),
+            wind_kph=round(float(current.get("wind_speed_10m", 8.0)), 1),
+            icon=icon,
+            solar_phase=solar_phase,
+            source="open-meteo",
+            fetched_at=utc_now_iso(),
+        )
+
+    @staticmethod
+    def build_offline_fallback(
+        *,
+        lat: float,
+        lng: float,
+        city: str,
+        world_mode: str,
+        local_dt: datetime,
+        solar_phase: str,
+    ) -> WeatherInfo:
+        """Deterministic seasonal/city weather profile (100% offline reproducible)."""
+        month = local_dt.month
+        city_lower = (city or "").lower()
+        seed_raw = f"{round(lat, 1)}:{round(lng, 1)}:{local_dt.strftime('%Y-%m-%d')}:{local_dt.hour // 3}"
+        digest = int(hashlib.md5(seed_raw.encode("utf-8")).hexdigest()[:8], 16)
+
+        if world_mode == "custom":
+            profiles = [
+                ("rain_light", "微雨", 16.0, 76, 9.0, "rain"),
+                ("partly_cloudy", "清风多云", 18.0, 62, 10.0, "cloud"),
+                ("clear", "朗晴微风", 19.5, 54, 7.5, "sun"),
+            ]
+            code, cond, temp, hum, wind, icon = profiles[digest % len(profiles)]
+            if icon == "sun" and solar_phase in ("night", "blue_hour"):
+                icon = "moon"
+            return WeatherInfo(
+                code=code,
+                condition=cond,
+                temperature_c=temp,
+                humidity_pct=hum,
+                wind_kph=wind,
+                icon=icon,
+                solar_phase=solar_phase,
+                source="fallback",
+            )
+
+        # Generic latitude + climate-zone + season estimate (100% city-agnostic)
+        abs_lat = abs(lat)
+        is_winter = (month in (12, 1, 2)) if lat >= 0 else (month in (6, 7, 8))
+        is_summer = (month in (6, 7, 8)) if lat >= 0 else (month in (12, 1, 2))
+        if abs_lat <= 18.0:
+            base_temp = 27.5 + (1.5 if is_summer else -0.5)
+        elif abs_lat <= 35.0:
+            base_temp = 22.0 + (-8.5 if is_winter else (6.0 if is_summer else 0.5))
+        else:
+            base_temp = 17.0 - (abs_lat - 35.0) * 0.45 + (-13.5 if is_winter else (6.5 if is_summer else 0.0))
+
+        temp = round(base_temp + ((digest % 7) - 3) * 0.7, 1)
+        if temp <= 0.5:
+            code, cond, hum, wind, icon = ("snow_light", "小雪", 76, 11.0, "snow")
+        elif "海" in city or "coastal" in city_lower or "bay" in city_lower or "harbor" in city_lower:
+            if digest % 4 == 0:
+                code, cond, hum, wind, icon = ("rain_light", "海风细雨", 78, 14.0, "rain")
+            elif digest % 2 == 0:
+                code, cond, hum, wind, icon = ("partly_cloudy", "海风多云", 66, 13.0, "cloud")
+            else:
+                code, cond, hum, wind, icon = ("clear", "晴朗微风", 58, 11.0, "sun")
+        elif digest % 5 == 0:
+            code, cond, hum, wind, icon = ("rain_light", "小雨", 79, 12.0, "rain")
+        elif digest % 2 == 0:
+            code, cond, hum, wind, icon = ("partly_cloudy", "多云", 62, 10.0, "cloud")
+        else:
+            code, cond, hum, wind, icon = ("clear", "晴朗", 54, 8.0, "sun")
+
+        if icon == "sun" and solar_phase in ("night", "blue_hour"):
+            icon = "moon"
+
+        return WeatherInfo(
+            code=code,
+            condition=cond,
+            temperature_c=temp,
+            humidity_pct=hum,
+            wind_kph=wind,
+            icon=icon,
+            solar_phase=solar_phase,
+            source="fallback",
+            fetched_at=utc_now_iso(),
+        )

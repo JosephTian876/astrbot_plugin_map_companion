@@ -1,0 +1,2176 @@
+"""AstrBot plugin entry & standalone runner for ``astrbot_plugin_map_companion``.
+
+Supports:
+- Native AstrBot Star lifecycle (``initialize`` / ``terminate``)
+- Synchronous ``self.extension_api.companion_v2_status()`` (``companion.provider-status.v1``)
+- Dashboard ``register_web_api`` routes (``/astrbot_plugin_map_companion/page/...`` mirroring ``/api/...``)
+- Standalone ``aiohttp`` HTTP + WebSocket mobile server with +10 port fallback
+- ``/地图`` & ``/map`` chat commands
+- Zero-crash isolated imports outside AstrBot (for unit tests & standalone dev server)
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import copy
+import json
+import logging
+import sys
+import types
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+# Ensure plugin root is importable when loaded standalone or via AstrBot plugin loader.
+_PLUGIN_ROOT = Path(__file__).resolve().parent
+if str(_PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_ROOT))
+
+# Graceful fallback stubs when AstrBot runtime is absent (e.g., standalone / pytest).
+try:
+    from astrbot.api import logger as astrbot_logger
+    from astrbot.api.event import AstrMessageEvent, filter
+    from astrbot.api.star import Context, Star, StarTools, register
+
+    _HAS_ASTRBOT = True
+except Exception:  # pragma: no cover - standalone / unit test fallback
+    _HAS_ASTRBOT = False
+    astrbot_logger = logging.getLogger("astrbot_plugin_map_companion")
+
+    class Context:  # type: ignore[no-redef]
+        pass
+
+    class Star:  # type: ignore[no-redef]
+        def __init__(self, context: Any = None, config: Any = None) -> None:
+            self.context = context
+            self.config = config or {}
+
+    class StarTools:  # type: ignore[no-redef]
+        @staticmethod
+        def get_data_dir(plugin_name: str) -> Path:
+            p = _PLUGIN_ROOT / "data"
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+
+    class AstrMessageEvent:  # type: ignore[no-redef]
+        message_str: str = ""
+
+        def plain_result(self, text: str) -> str:
+            return text
+
+    class _FilterStub:
+        @staticmethod
+        def command(name: str, **kwargs: Any):
+            def _decorator(fn: Any) -> Any:
+                return fn
+
+            return _decorator
+
+        @staticmethod
+        def llm_tool(name: str | None = None, **kwargs: Any):
+            def _decorator(fn: Any) -> Any:
+                return fn
+
+            return _decorator
+
+        @staticmethod
+        def on_llm_request(**kwargs: Any):
+            def _decorator(fn: Any) -> Any:
+                return fn
+
+            return _decorator
+
+    filter = _FilterStub()  # type: ignore[assignment]
+
+    def register(*args: Any, **kwargs: Any):  # type: ignore[no-redef]
+        def _decorator(cls: Any) -> Any:
+            return cls
+
+        return _decorator
+
+
+try:
+    from mcp.types import CallToolResult as MCPCallToolResult
+    from mcp.types import ImageContent as MCPImageContent
+    from mcp.types import TextContent as MCPTextContent
+except Exception:  # pragma: no cover - fallback when mcp package is absent outside AstrBot
+    from dataclasses import dataclass as _mcp_dc
+
+    @_mcp_dc
+    class MCPTextContent:  # type: ignore[no-redef]
+        type: str = "text"
+        text: str = ""
+
+    @_mcp_dc
+    class MCPImageContent:  # type: ignore[no-redef]
+        type: str = "image"
+        data: str = ""
+        mimeType: str = "image/jpeg"
+
+    @_mcp_dc
+    class MCPCallToolResult:  # type: ignore[no-redef]
+        content: list[Any]
+        isError: bool = False
+
+
+try:
+    from astrbot.core.agent.message import TextPart as AstrBotTextPart
+except Exception:  # pragma: no cover - standalone / pure-python fallback
+    AstrBotTextPart = None  # type: ignore[assignment]
+
+try:
+    from astrbot.api.web import request as astrbot_web_request
+except Exception:  # pragma: no cover
+    astrbot_web_request = None
+
+try:
+    from starlette.responses import Response as StarletteResponse
+except Exception:  # pragma: no cover
+    StarletteResponse = None
+
+try:
+    from quart import Response as QuartResponse
+    from quart import request as quart_request
+except Exception:  # pragma: no cover
+    QuartResponse = None
+    quart_request = None
+
+try:
+    from .bridges.avatar_bridge import CharacterAvatarBridge, UserAvatarBridge
+    from .bridges.brand_icon_bridge import BrandIconBridge
+    from .bridges.companion_bridge import CompanionBridge, discover_private_companion_api
+    from .bridges.memory_bridge import MemoryBridge
+    from .bridges.scene_art_bridge import SceneArtBridge
+    from .bridges.tunnel import QuickTunnelManager
+    from .bridges.web_server import (
+        MapWebServer,
+        is_strict_loopback_request,
+        open_local_url_safely,
+    )
+    from .core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
+    from .core.map_service import MAP_SKILL_TOOL_NAMES, MapCompanionService
+    from .core.performance_tuner import normalize_render_tier_id
+    from .transport import http_router
+    from .transport.http_core import (
+        DASHBOARD,
+        HttpResult,
+        NeutralRequest,
+        RouterContext,
+        Upload,
+        err_envelope as _err_envelope,
+        ok_envelope as _ok_envelope,
+    )
+except ImportError:
+    from bridges.avatar_bridge import CharacterAvatarBridge, UserAvatarBridge
+    from bridges.brand_icon_bridge import BrandIconBridge
+    from bridges.companion_bridge import CompanionBridge, discover_private_companion_api
+    from bridges.memory_bridge import MemoryBridge
+    from bridges.scene_art_bridge import SceneArtBridge
+    from bridges.tunnel import QuickTunnelManager
+    from bridges.web_server import (
+        MapWebServer,
+        is_strict_loopback_request,
+        open_local_url_safely,
+    )
+    from core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
+    from core.map_service import MAP_SKILL_TOOL_NAMES, MapCompanionService
+    from core.performance_tuner import normalize_render_tier_id
+    from transport import http_router
+    from transport.http_core import (
+        DASHBOARD,
+        HttpResult,
+        NeutralRequest,
+        RouterContext,
+        Upload,
+        err_envelope as _err_envelope,
+        ok_envelope as _ok_envelope,
+    )
+
+PLUGIN_NAME = "astrbot_plugin_map_companion"
+PLUGIN_VERSION = "1.0.0-beta.1"
+PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
+
+_ACTIVE_EXTENSION_API: MapCompanionExtensionAPI | None = None
+
+
+def get_map_companion_api() -> MapCompanionExtensionAPI | None:
+    """Return active plugin extension API while running."""
+    api = _ACTIVE_EXTENSION_API
+    if api is None or not api.plugin.runtime_ready:
+        return None
+    return api
+
+
+class MapCompanionExtensionAPI:
+    """Public low-coupling extension API exposed on ``star_instance.extension_api``."""
+
+    def __init__(self, plugin: MapCompanionPlugin) -> None:
+        self.plugin = plugin
+
+    def companion_v2_status(self) -> dict[str, Any]:
+        """Synchronous provider status contract (``companion.provider-status.v1``)."""
+        return self.plugin.companion_bridge.companion_v2_status()
+
+    @property
+    def service(self) -> MapCompanionService:
+        return self.plugin.service
+
+    @property
+    def companion_bridge(self) -> CompanionBridge:
+        return self.plugin.companion_bridge
+
+    @property
+    def memory_bridge(self) -> MemoryBridge:
+        return self.plugin.memory_bridge
+
+    def get_live_location(self, request: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        return self.plugin.companion_bridge.get_live_location(request)
+
+    def get_planning_places(self, request: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+        return self.plugin.companion_bridge.get_planning_places(request)
+
+    def get_scene_visual_brief(self, request: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        return self.plugin.companion_bridge.get_scene_visual_brief(request)
+
+    def register_scene_chat_handler(self, handler: Any) -> None:
+        """Allow legacy hosts to register a scene-chat handler (refused when CEP v1 whisper router is active)."""
+        if self.plugin.companion_bridge.cep_v1_active:
+            return
+        self.plugin.service.register_scene_chat_handler(handler)
+
+    def on_room_hint(self, event: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Accept structured ``<pc_meta>`` ``room_hint`` pushed from ``private_companion``."""
+        return self.plugin.companion_bridge.on_room_hint(event)
+
+    def on_sleep_state_changed(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Accept real-time sleep start/finish/interrupt events pushed from ``private_companion``."""
+        return self.plugin.companion_bridge.on_sleep_state_changed(payload)
+
+    def on_presence_interaction(self, event: Mapping[str, Any] | None = None) -> Any:
+        """Accept structured native-extension spatial events (together/game/live/reality)."""
+        return self.plugin.companion_bridge.on_presence_interaction(event)
+
+    async def on_room_sync(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Accept bidirectional ``companion.room-sync.v1`` state updates from «陪伴小屋»."""
+        return await self.plugin.companion_bridge.on_room_sync(payload)
+
+
+def _active_dashboard_request() -> Any:
+    if astrbot_web_request is not None:
+        try:
+            _ = astrbot_web_request.method
+            return astrbot_web_request
+        except Exception:
+            pass
+    if quart_request is not None:
+        try:
+            _ = quart_request.method
+            return quart_request
+        except Exception:
+            return None
+    return None
+
+
+def _dashboard_query(req: Any) -> Any:
+    if req is None:
+        return {}
+    # AstrBot v4.29+ PluginRequest exposes `.query` (PluginMultiDict); keep legacy fallbacks too.
+    for attr in ("query", "query_params", "args"):
+        try:
+            val = getattr(req, attr, None)
+        except Exception:
+            val = None
+        if val is not None:
+            return val
+    return {}
+
+
+def _binary_dashboard_response(
+    payload: bytes,
+    content_type: str,
+    *,
+    status_code: int = 200,
+    headers: dict[str, str] | None = None,
+) -> Any:
+    mime = content_type.split(";")[0].strip() or "application/octet-stream"
+    if StarletteResponse is not None:
+        return StarletteResponse(
+            content=payload,
+            media_type=mime,
+            status_code=status_code,
+            headers=headers or {},
+        )
+    if QuartResponse is not None:
+        resp = QuartResponse(payload, status=status_code, mimetype=mime)
+        for k, v in (headers or {}).items():
+            resp.headers[k] = v
+        return resp
+    return payload
+
+
+async def _dashboard_json(req: Any) -> dict[str, Any]:
+    if req is None:
+        return {}
+    for attr in ("get_json", "json"):
+        fn = getattr(req, attr, None)
+        if callable(fn):
+            try:
+                res = fn(silent=True) if attr == "get_json" else fn()
+                if asyncio.iscoroutine(res):
+                    res = await res
+                if isinstance(res, dict):
+                    return res
+            except TypeError:
+                try:
+                    res = fn()
+                    if asyncio.iscoroutine(res):
+                        res = await res
+                    if isinstance(res, dict):
+                        return res
+                except Exception:
+                    pass
+            except Exception:
+                pass
+    return {}
+
+
+async def _dashboard_read_multipart(
+    raw_req: Any,
+    file_fields: tuple[str, ...],
+    max_bytes: int | None,
+) -> Upload:
+    """Extract a single uploaded file from AstrBot/Quart ``request.files()`` into a neutral ``Upload``."""
+    upload = Upload()
+    if raw_req is None or not hasattr(raw_req, "files"):
+        return upload
+    files_attr = getattr(raw_req, "files", None)
+    files = await files_attr() if callable(files_attr) else files_attr
+    if files is None:
+        return upload
+    item = None
+    for field in file_fields:
+        item = files.get(field)
+        if item is not None:
+            break
+    if item is None:
+        return upload
+    upload.found = True
+    upload.filename = getattr(item, "filename", None)
+    raw = await item.read(max_bytes + 1) if max_bytes is not None else await item.read()
+    upload.data = raw
+    if max_bytes is not None and len(raw) > max_bytes:
+        upload.too_large = True
+    return upload
+
+
+def _to_dashboard_response(result: HttpResult) -> Any:
+    """Convert a neutral :class:`HttpResult` into an AstrBot Dashboard API response."""
+    if result.kind == "json":
+        if result.strict_status:
+            return _binary_dashboard_response(
+                json.dumps(result.body, ensure_ascii=False).encode("utf-8"),
+                "application/json",
+                status_code=result.status,
+                headers=result.headers or None,
+            )
+        return result.body
+    if result.kind == "bytes":
+        payload = result.body if isinstance(result.body, (bytes, bytearray)) else b""
+        return _binary_dashboard_response(
+            bytes(payload),
+            result.content_type or "application/octet-stream",
+            status_code=result.status,
+            headers=result.headers or None,
+        )
+    if result.kind == "text":
+        return _binary_dashboard_response(
+            str(result.body or "").encode("utf-8"),
+            result.content_type or "text/plain",
+            status_code=result.status,
+            headers=result.headers or None,
+        )
+    if result.kind == "file":
+        fpath = Path(result.body)
+        return _binary_dashboard_response(
+            fpath.read_bytes(),
+            result.content_type or "application/octet-stream",
+            status_code=result.status,
+            headers=result.headers or None,
+        )
+    raise ValueError(f"Unsupported neutral result kind: {result.kind!r}")
+
+
+# Sanity-checked Dashboard route suffixes that must remain registered via ``transport.http_router.ROUTES``.
+_REQUIRED_DASHBOARD_SUFFIXES: tuple[str, ...] = (
+    "/tiles-batch-b64",
+    "/offline/dem/<z>/<x>/<y>",
+    "/offline/dem-b64/<z>/<x>/<y>",
+    "/world/templates/preview",
+    "/world/snapshots",
+    "/world/snapshots/restore",
+    "/world/snapshots/delete",
+)
+
+
+@register(
+    PLUGIN_NAME,
+    "AstrBot Companion Ecosystem",
+    "陪伴地图 · 通用世界引擎（7 套通用模板、一键人设生成、AI 精绘与蒙版改图底图、3D 卫星地球）",
+    PLUGIN_VERSION,
+    "https://github.com/JosephTian876/astrbot_plugin_map_companion",
+)
+class MapCompanionPlugin(Star):
+    """AstrBot Star plugin entry for astrbot_plugin_map_companion."""
+
+    def __init__(self, context: Context | None = None, config: Mapping[str, Any] | None = None) -> None:
+        super().__init__(context)
+        self._astrbot_config = config
+        raw_cfg = dict(config) if isinstance(config, Mapping) else {}
+        self.config = raw_cfg
+        self.enabled: bool = bool(raw_cfg.get("enabled", True))
+        self.runtime_ready: bool = False
+
+        try:
+            data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
+        except Exception:
+            data_dir = _PLUGIN_ROOT / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+
+        self.service = MapCompanionService(
+            plugin_root=_PLUGIN_ROOT,
+            data_dir=data_dir,
+            config=raw_cfg,
+        )
+        self.tunnel_manager = QuickTunnelManager(
+            enabled=bool(self.service.config.get("enable_quick_tunnel", False))
+        )
+        self.companion_bridge = CompanionBridge(
+            self.service,
+            plugin=self,
+            is_enabled_fn=lambda: bool(self.enabled and self.service.config.get("enabled", True)),
+            is_ready_fn=lambda: bool(self.runtime_ready),
+        )
+        self.memory_bridge = MemoryBridge(self.service)
+        self.avatar_bridge = CharacterAvatarBridge(
+            self.service,
+            host_api_fn=lambda: self.companion_bridge._host_api or discover_private_companion_api(),
+            companion_connected_fn=lambda: self.companion_bridge.is_connected,
+        )
+        self.user_avatar_bridge = UserAvatarBridge(
+            self.service,
+            companion_snapshot_fn=self.companion_bridge.get_companion_snapshot,
+        )
+        self.brand_icon_bridge = BrandIconBridge(self.service)
+        self.scene_art_bridge = SceneArtBridge(
+            self.service,
+            host_api_fn=lambda: self.companion_bridge._host_api or discover_private_companion_api(),
+            astrbot_context=self.context,
+            companion_bridge=self.companion_bridge,
+            plugin=self,
+        )
+        self.service.attach_hooks(
+            memory_recorder=self.memory_bridge.record_memory,
+            memory_updater=self.memory_bridge.update_capsule_sync,
+            memory_deleter=self.memory_bridge.delete_capsule_sync,
+            memory_querier=self.memory_bridge.query_place_memories,
+            location_memory_querier=self.memory_bridge.query_location_memories,
+            memory_connected_fn=lambda: self.memory_bridge.is_connected,
+            memory_cache_invalidator=self.memory_bridge.invalidate_location_cache,
+            memory_capsule_emitter=self.memory_bridge.emit_capsule,
+            companion_connected_fn=lambda: self.companion_bridge.is_connected,
+            tunnel_status_fn=self.tunnel_manager.status,
+            avatar_info_fn=self.avatar_bridge.get_avatar_info,
+            user_avatar_info_fn=self.user_avatar_bridge.get_user_avatar_info,
+            brand_icon_info_fn=self.brand_icon_bridge.get_icon_info,
+            scene_art_info_fn=self.scene_art_bridge.get_scene_art_info,
+            scene_art_capabilities_fn=self.scene_art_bridge.get_scene_art_capabilities,
+            scene_auto_art_trigger_fn=self.scene_art_bridge.maybe_auto_generate_scene_art,
+            role_profile_fn=self.companion_bridge.get_connected_role_profile,
+            live_mood_fn=self.companion_bridge.get_live_mood,
+            companion_snapshot_fn=self.companion_bridge.get_companion_snapshot,
+            art_jobs_fn=self.scene_art_bridge.list_art_jobs,
+            private_chat_binding_fn=self.companion_bridge.get_private_chat_binding,
+            llm_callable=self._invoke_astrbot_llm,
+            vision_llm_callable=self._invoke_astrbot_vision_llm,
+            scene_chat_qq_sync_fn=self.scene_art_bridge.sync_scene_to_chat,
+            config_persist_fn=self._persist_plugin_config,
+            llm_tool_sync_fn=self._sync_single_llm_tool,
+            cottage_style_sync_fn=self.companion_bridge.sync_cottage_house_style,
+            room_sync_fn=self.companion_bridge.push_room_sync,
+            autonomous_photo_moment_fn=self.companion_bridge.submit_autonomous_photo_moment,
+        )
+        self.web_server = MapWebServer(
+            self.service,
+            host=str(self.service.config.get("standalone_host") or "127.0.0.1"),
+            port=resolve_standalone_port(raw_cfg, default=resolve_standalone_port(self.service.config)),
+            pages_dir=_PLUGIN_ROOT / "pages" / "陪伴地图",
+            tunnel_manager=self.tunnel_manager,
+            avatar_bridge=self.avatar_bridge,
+            user_avatar_bridge=self.user_avatar_bridge,
+            brand_icon_bridge=self.brand_icon_bridge,
+            scene_art_bridge=self.scene_art_bridge,
+        )
+
+        self.extension_api = MapCompanionExtensionAPI(self)
+        self._router_ctx = RouterContext(self.web_server, plugin=self)
+        self._dashboard_views: dict[str, Any] = {}
+        self._registered_dashboard_routes: list[str] = []
+        self._companion_retry_task: asyncio.Task[Any] | None = None
+        self._companion_backfill_task: asyncio.Task[Any] | None = None
+        self._companion_rebind_inflight: bool = False
+        self._companion_retry_interval: float = 2.0
+        self._companion_retry_max_attempts: int = 30
+        self._register_dashboard_routes()
+
+    # --------------------------------- Plugin-level Companion Callback Forwarders
+    def on_presence_interaction(self, event: Mapping[str, Any] | None = None) -> Any:
+        """Forward native-extension spatial events when host calls ``entry.plugin`` directly."""
+        return self.companion_bridge.on_presence_interaction(event)
+
+    async def on_room_sync(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Forward ``companion.room-sync.v1`` updates when host calls ``entry.plugin`` directly."""
+        return await self.companion_bridge.on_room_sync(payload)
+
+    def on_room_hint(self, event: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Forward ``companion.room-hint.v1`` updates when host calls ``entry.plugin`` directly."""
+        return self.companion_bridge.on_room_hint(event)
+
+    def on_sleep_state_changed(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Forward sleep state events when host calls ``entry.plugin`` directly."""
+        return self.companion_bridge.on_sleep_state_changed(payload)
+
+    # ------------------------------------------------- Dashboard Web API Routes
+    def _build_dashboard_request(self, path_params: Mapping[str, Any] | None = None) -> NeutralRequest:
+        raw_req = _active_dashboard_request()
+        method = "GET"
+        ctype = ""
+        hdrs: dict[str, str] = {}
+        remote = ""
+        has_files = False
+        if raw_req is not None:
+            try:
+                method = str(getattr(raw_req, "method", "GET") or "GET").upper()
+            except Exception:
+                method = "GET"
+            try:
+                ctype = str(getattr(raw_req, "content_type", "") or "").lower()
+            except Exception:
+                ctype = ""
+            try:
+                has_files = hasattr(raw_req, "files")
+            except Exception:
+                has_files = False
+            try:
+                client = getattr(raw_req, "client", None)
+                remote = str(
+                    getattr(raw_req, "remote_addr", None)
+                    or getattr(raw_req, "remote", None)
+                    or (getattr(client, "host", None) if client is not None else None)
+                    or ""
+                )
+            except Exception:
+                remote = ""
+            try:
+                raw_headers = getattr(raw_req, "headers", None)
+                if raw_headers is not None:
+                    hdrs = {str(k): str(v) for k, v in raw_headers.items()}
+            except Exception:
+                hdrs = {}
+        host_hdr = hdrs.get("Host") or hdrs.get("host") or ""
+        return NeutralRequest(
+            transport=DASHBOARD,
+            method=method,
+            query=_dashboard_query(raw_req),
+            path_params=path_params,
+            headers=hdrs,
+            content_type=ctype,
+            is_multipart=ctype.startswith("multipart/") and has_files,
+            json_loader=lambda: _dashboard_json(raw_req),
+            multipart_loader=lambda fields, max_bytes: _dashboard_read_multipart(raw_req, fields, max_bytes),
+            remote=remote,
+            host=host_hdr,
+            raw=raw_req,
+        )
+
+    def _make_dashboard_view(self, spec: http_router.RouteSpec) -> Any:
+        handler = http_router.shared_handler(spec)
+        param_names = spec.param_names()
+
+        async def _bound_view(plugin_self: MapCompanionPlugin, *args: Any, **kwargs: Any) -> Any:
+            path_params: dict[str, Any] = {}
+            for name, val in zip(param_names, args):
+                path_params[name] = val
+            path_params.update(kwargs)
+            req = plugin_self._build_dashboard_request(path_params)
+            result = await handler(plugin_self._router_ctx, req)
+            return _to_dashboard_response(result)
+
+        _bound_view.__name__ = f"_api_{spec.handler}"
+        _bound_view.__qualname__ = f"{type(self).__name__}._api_{spec.handler}"
+        _bound_view.__module__ = type(self).__module__
+        return types.MethodType(_bound_view, self)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_api_"):
+            key = name[5:]
+            view = self._dashboard_views.get(key)
+            if view is None:
+                alias = http_router.LEGACY_DASHBOARD_ALIASES.get(key)
+                if alias:
+                    view = self._dashboard_views.get(alias)
+            if view is None:
+                spec = http_router.spec_for_handler(key, dashboard=True)
+                if spec is not None:
+                    view = self._make_dashboard_view(spec)
+                    self._dashboard_views[spec.handler] = view
+            if view is not None:
+                return view
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _register_dashboard_routes(self) -> None:
+        """Register EVERY AstrBot Dashboard bridge route from ``transport.http_router.ROUTES``."""
+        specs = http_router.dashboard_routes()
+        for spec in specs:
+            if spec.handler not in self._dashboard_views:
+                self._dashboard_views[spec.handler] = self._make_dashboard_view(spec)
+
+        register_api = getattr(self.context, "register_web_api", None)
+        if not callable(register_api):
+            return
+
+        seen_suffixes: set[str] = set()
+        for spec in specs:
+            suffix = spec.dashboard_suffix()
+            seen_suffixes.add(suffix)
+            full_path = f"{PAGE_API_PREFIX}{suffix}"
+            view = self._dashboard_views[spec.handler]
+            register_api(full_path, view, list(spec.methods), spec.description)
+            self._registered_dashboard_routes.append(full_path)
+
+        missing = [s for s in _REQUIRED_DASHBOARD_SUFFIXES if s not in seen_suffixes]
+        if missing:  # pragma: no cover - defensive drift guard
+            raise RuntimeError(f"Unified router table missing required Dashboard routes: {missing}")
+
+    def _resolve_candidate_provider_ids(
+        self,
+        config_key: str,
+        route_kinds: tuple[str, ...],
+    ) -> list[str]:
+        """Resolve explicit config provider ID first, then zero-config host task model routes."""
+        candidates: list[str] = []
+        seen: set[str] = set()
+
+        def _add(pid: Any) -> None:
+            clean = str(pid or "").strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                candidates.append(clean)
+
+        _add(self.service.config.get(config_key))
+        bridge = getattr(self, "companion_bridge", None)
+        get_route = getattr(bridge, "get_task_model_route", None) if bridge is not None else None
+        if callable(get_route):
+            for kind in route_kinds:
+                try:
+                    route = get_route(kind)
+                except Exception:
+                    route = None
+                if isinstance(route, Mapping):
+                    _add(route.get("provider"))
+                    _add(route.get("fallback"))
+        return candidates
+
+    async def _invoke_astrbot_vision_llm(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        image_urls: list[str],
+    ) -> str:
+        """Call configured Vision LLM provider (explicit config -> host task route -> default)."""
+        ctx = self.context
+        if ctx is None or not image_urls:
+            return ""
+        candidate_pids = self._resolve_candidate_provider_ids(
+            "vision_provider_map_analyze",
+            ("screen.interpretation", "image.review"),
+        )
+        for configured_pid in candidate_pids:
+            get_by_id = getattr(ctx, "get_provider_by_id", None)
+            if callable(get_by_id):
+                try:
+                    provider = get_by_id(configured_pid)
+                    if provider is not None and callable(getattr(provider, "text_chat", None)):
+                        resp = await provider.text_chat(
+                            prompt=user_prompt,
+                            system_prompt=system_prompt,
+                            image_urls=list(image_urls),
+                        )
+                        text = getattr(resp, "completion_text", None)
+                        if isinstance(text, str) and text.strip():
+                            return text
+                        if isinstance(resp, str) and resp.strip():
+                            return resp
+                except Exception as exc:
+                    astrbot_logger.debug("AstrBot configured vision provider %s fallback: %s", configured_pid, exc)
+            llm_gen = getattr(ctx, "llm_generate", None)
+            if callable(llm_gen):
+                try:
+                    resp = await llm_gen(
+                        chat_provider_id=configured_pid,
+                        prompt=user_prompt,
+                        system_prompt=system_prompt,
+                        image_urls=list(image_urls),
+                    )
+                    text = getattr(resp, "completion_text", None)
+                    if isinstance(text, str) and text.strip():
+                        return text
+                except Exception as exc:
+                    astrbot_logger.debug("AstrBot configured vision llm_generate %s fallback: %s", configured_pid, exc)
+        get_prov = getattr(ctx, "get_using_provider", None)
+        if callable(get_prov):
+            try:
+                provider = get_prov()
+                if provider is not None and callable(getattr(provider, "text_chat", None)):
+                    resp = await provider.text_chat(
+                        prompt=user_prompt,
+                        system_prompt=system_prompt,
+                        image_urls=list(image_urls),
+                    )
+                    text = getattr(resp, "completion_text", None)
+                    if isinstance(text, str) and text.strip():
+                        return text
+                    if isinstance(resp, str) and resp.strip():
+                        return resp
+            except Exception as exc:
+                astrbot_logger.debug("AstrBot vision provider.text_chat fallback: %s", exc)
+        llm_gen = getattr(ctx, "llm_generate", None)
+        if callable(llm_gen):
+            try:
+                get_pid = getattr(ctx, "get_current_chat_provider_id", None)
+                pid = await get_pid(umo="") if callable(get_pid) else ""
+                resp = await llm_gen(
+                    chat_provider_id=pid,
+                    prompt=user_prompt,
+                    system_prompt=system_prompt,
+                    image_urls=list(image_urls),
+                )
+                text = getattr(resp, "completion_text", None)
+                if isinstance(text, str) and text.strip():
+                    return text
+            except Exception as exc:
+                astrbot_logger.debug("AstrBot vision context.llm_generate fallback: %s", exc)
+        return ""
+
+    async def _invoke_astrbot_llm(self, system_prompt: str, user_prompt: str) -> str:
+        """Call configured World-Gen LLM provider (explicit config -> host task route -> default)."""
+        ctx = self.context
+        if ctx is None:
+            return ""
+        candidate_pids = self._resolve_candidate_provider_ids(
+            "llm_provider_world_gen",
+            ("life.planning", "world.generation"),
+        )
+        for configured_pid in candidate_pids:
+            get_by_id = getattr(ctx, "get_provider_by_id", None)
+            if callable(get_by_id):
+                try:
+                    provider = get_by_id(configured_pid)
+                    if provider is not None and callable(getattr(provider, "text_chat", None)):
+                        resp = await provider.text_chat(prompt=user_prompt, system_prompt=system_prompt)
+                        text = getattr(resp, "completion_text", None)
+                        if isinstance(text, str) and text.strip():
+                            return text
+                        if isinstance(resp, str) and resp.strip():
+                            return resp
+                except Exception as exc:
+                    astrbot_logger.debug("AstrBot configured world_gen provider %s fallback: %s", configured_pid, exc)
+            llm_gen = getattr(ctx, "llm_generate", None)
+            if callable(llm_gen):
+                try:
+                    resp = await llm_gen(
+                        chat_provider_id=configured_pid,
+                        prompt=user_prompt,
+                        system_prompt=system_prompt,
+                    )
+                    text = getattr(resp, "completion_text", None)
+                    if isinstance(text, str) and text.strip():
+                        return text
+                except Exception as exc:
+                    astrbot_logger.debug("AstrBot configured world_gen llm_generate %s fallback: %s", configured_pid, exc)
+        # Preferred: AstrBot v4 provider.text_chat
+        get_prov = getattr(ctx, "get_using_provider", None)
+        if callable(get_prov):
+            try:
+                provider = get_prov()
+                if provider is not None and callable(getattr(provider, "text_chat", None)):
+                    resp = await provider.text_chat(prompt=user_prompt, system_prompt=system_prompt)
+                    text = getattr(resp, "completion_text", None)
+                    if isinstance(text, str) and text.strip():
+                        return text
+                    if isinstance(resp, str) and resp.strip():
+                        return resp
+            except Exception as exc:
+                astrbot_logger.debug("AstrBot provider.text_chat fallback: %s", exc)
+        # Fallback: AstrBot context.llm_generate
+        llm_gen = getattr(ctx, "llm_generate", None)
+        if callable(llm_gen):
+            try:
+                get_pid = getattr(ctx, "get_current_chat_provider_id", None)
+                pid = await get_pid(umo="") if callable(get_pid) else ""
+                resp = await llm_gen(
+                    chat_provider_id=pid,
+                    prompt=user_prompt,
+                    system_prompt=system_prompt,
+                )
+                text = getattr(resp, "completion_text", None)
+                if isinstance(text, str) and text.strip():
+                    return text
+            except Exception as exc:
+                astrbot_logger.debug("AstrBot context.llm_generate fallback: %s", exc)
+        return ""
+
+    async def _post_connect_sync_async(self) -> None:
+        if str(self.service.config.get("character_avatar_mode") or "auto_sync") == "auto_sync":
+            try:
+                await self.avatar_bridge.sync_from_companion()
+            except Exception as exc:
+                astrbot_logger.debug("Post-connect avatar auto-sync skipped: %s", exc)
+        try:
+            await asyncio.to_thread(self.companion_bridge.sync_role_profile_from_host)
+        except Exception as exc:
+            astrbot_logger.debug("Post-connect role profile sync skipped: %s", exc)
+        try:
+            await asyncio.to_thread(self.companion_bridge.reconcile_from_host_snapshot, force=True)
+        except Exception as exc:
+            astrbot_logger.debug("Post-connect CEP v1 snapshot reconcile skipped: %s", exc)
+
+    async def _retry_companion_bridge_loop(self) -> None:
+        """Exponential-backoff sentinel (2s->5s->15s->30s) handling late load & PC hot-reload self-healing."""
+        base_interval = max(0.01, float(self._companion_retry_interval))
+        backoff_schedule = (
+            (base_interval, base_interval, base_interval, base_interval)
+            if base_interval < 1.0
+            else (2.0, 5.0, 15.0, 30.0)
+        )
+        miss_streak = 0
+        while True:
+            is_conn = self.companion_bridge.is_connected
+            sleep_s = (
+                (max(0.2, base_interval * 4.0) if base_interval < 1.0 else 30.0)
+                if is_conn
+                else backoff_schedule[min(miss_streak, len(backoff_schedule) - 1)]
+            )
+            try:
+                await asyncio.sleep(sleep_s)
+            except asyncio.CancelledError:
+                return
+            if not self.enabled or not self.runtime_ready:
+                return
+            if not bool(self.service.config.get("enable_companion_bridge", True)):
+                miss_streak = len(backoff_schedule) - 1
+                continue
+            if self.companion_bridge.is_connected:
+                miss_streak = 0
+                if self.companion_bridge.cep_v1_active:
+                    try:
+                        await asyncio.to_thread(
+                            self.companion_bridge.reconcile_from_host_snapshot,
+                            force=False,
+                            min_interval_seconds=60.0,
+                        )
+                    except asyncio.CancelledError:
+                        return
+                    except Exception as exc:
+                        astrbot_logger.debug("Periodic CEP v1 snapshot reconcile skipped: %s", exc)
+                continue
+            miss_streak += 1
+            try:
+                rebound = await asyncio.to_thread(self.companion_bridge.try_register)
+                if rebound:
+                    miss_streak = 0
+                    astrbot_logger.info(
+                        "MapCompanion connected/rebound to private_companion via background sentinel"
+                    )
+                    await self._post_connect_sync_async()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                astrbot_logger.debug("CompanionBridge sentinel probe failed: %s", exc)
+
+    def _persist_plugin_config(self, changed: Mapping[str, Any]) -> None:
+        """Sync runtime setting updates back to AstrBot plugin config so restarts never drift."""
+        if not changed:
+            return
+        for k, v in changed.items():
+            self.config[k] = v
+        host_cfg = self._astrbot_config
+        if host_cfg is None or not hasattr(host_cfg, "__setitem__"):
+            return
+        try:
+            for k, v in changed.items():
+                host_cfg[k] = v
+            save_fn = getattr(host_cfg, "save_config", None)
+            if callable(save_fn):
+                save_fn()
+        except Exception as exc:
+            astrbot_logger.debug("Plugin config sync skipped: %s", exc)
+
+    async def _sync_single_llm_tool(self, tool_name: str, enabled: bool) -> None:
+        """Live activate/deactivate an AstrBot LLM tool without restart."""
+        ctx = self.context
+        if ctx is None:
+            return
+        method = "activate_llm_tool_async" if enabled else "deactivate_llm_tool_async"
+        fn = getattr(ctx, method, None)
+        if not callable(fn):
+            alt = "activate_llm_tool" if enabled else "deactivate_llm_tool"
+            fn = getattr(ctx, alt, None)
+        if not callable(fn):
+            return
+        try:
+            res = fn(tool_name)
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception as exc:
+            astrbot_logger.debug("LLM tool %s(%s) skipped: %s", method, tool_name, exc)
+
+    async def _sync_all_llm_tools(self) -> None:
+        disabled = set(self.service.get_disabled_llm_tools())
+        for name in sorted(MAP_SKILL_TOOL_NAMES):
+            await self._sync_single_llm_tool(name, name not in disabled)
+
+    #: Core cottage / world-authoring tools ALWAYS omitted from group chat LLM tool schemas.
+    GROUP_GATED_CORE_TOOLS: tuple[str, ...] = (
+        "map_apply_world_template",
+        "map_cobuild_room",
+        "map_create_world",
+        "map_design_floorplan",
+        "map_edit_indoor_layout",
+        "map_generate_illustrated_map",
+        "map_manage_wishlist",
+    )
+    #: Write / paid-quota map tools gated in group chat by default (opt-in via ``allow_group_world_mutations=True``).
+    GROUP_GATED_WORLD_MUTATION_TOOLS: tuple[str, ...] = (
+        "map_add_landmark",
+        "map_generate_scene_art",
+        "map_manage_place_or_route",
+        "map_move_to_place",
+        "map_plan_itinerary",
+    )
+    #: Full default group-gated tool set (core authoring + write/paid world mutation tools).
+    GROUP_GATED_AUTHORING_TOOLS: tuple[str, ...] = tuple(
+        sorted((*GROUP_GATED_CORE_TOOLS, *GROUP_GATED_WORLD_MUTATION_TOOLS))
+    )
+    _GROUP_GATED_CORE_TOOL_SET: frozenset[str] = frozenset(GROUP_GATED_CORE_TOOLS)
+    _GROUP_GATED_AUTHORING_TOOL_SET: frozenset[str] = frozenset(GROUP_GATED_AUTHORING_TOOLS)
+
+    def _effective_group_gated_tool_set(self) -> frozenset[str]:
+        cfg = getattr(getattr(self, "service", None), "config", None)
+        allow_mutations = bool(cfg.get("allow_group_world_mutations", False)) if isinstance(cfg, Mapping) else False
+        return self._GROUP_GATED_CORE_TOOL_SET if allow_mutations else self._GROUP_GATED_AUTHORING_TOOL_SET
+
+    def _disabled_tool_message(self, tool_name: str) -> str | None:
+        if self.service.is_llm_tool_disabled(tool_name):
+            return (
+                f"地图工具「{tool_name}」目前已在「🧩 内置技能指南」中被用户关闭，"
+                f"请先在地图页面打开该工具开关后再重试。"
+            )
+        return None
+
+    def _group_scope_blocked_message(self, event: Any, tool_name: str) -> str | None:
+        if tool_name in self._effective_group_gated_tool_set() and self._detect_event_scope(event) == "group":
+            return (
+                f"地图写/创作工具「{tool_name}」默认仅在私聊/主人模式下开放，"
+                "群聊中暂不可修改主人世界地标、行程、位置或消耗生图额度。"
+            )
+        return None
+
+    def _apply_scope_tool_gating(self, req: Any, *, scope: str) -> None:
+        """Keep map tool ordering deterministic, filter disabled tools, and gate authoring/mutation tools in group scope."""
+        is_group = scope == "group"
+        group_blocked = self._effective_group_gated_tool_set() if is_group else frozenset()
+        disabled_tools: frozenset[str] = frozenset()
+        svc = getattr(self, "service", None)
+        get_disabled = getattr(svc, "get_disabled_llm_tools", None) if svc is not None else None
+        if callable(get_disabled):
+            try:
+                disabled_tools = frozenset(get_disabled() or ())
+            except Exception:
+                disabled_tools = frozenset()
+        blocked_set = group_blocked | disabled_tools
+
+        func_tool = getattr(req, "func_tool", None)
+        if func_tool is not None:
+            raw_tools = getattr(func_tool, "tools", None)
+            if isinstance(raw_tools, list):
+                kept: list[Any] = []
+                map_indices: list[int] = []
+                map_items: list[Any] = []
+                changed = False
+                for tool in raw_tools:
+                    tname = str(getattr(tool, "name", "") or "")
+                    if tname in blocked_set:
+                        changed = True
+                        continue
+                    if tname in MAP_SKILL_TOOL_NAMES:
+                        map_indices.append(len(kept))
+                        map_items.append(tool)
+                    kept.append(tool)
+                if len(map_items) > 1:
+                    sorted_map_items = sorted(map_items, key=lambda t: str(getattr(t, "name", "") or ""))
+                    if [getattr(t, "name", "") for t in sorted_map_items] != [getattr(t, "name", "") for t in map_items]:
+                        changed = True
+                        for pos, item in zip(map_indices, sorted_map_items):
+                            kept[pos] = item
+                if changed:
+                    try:
+                        cloned = copy.copy(func_tool)
+                        cloned.tools = kept
+                        req.func_tool = cloned
+                    except Exception:
+                        func_tool.tools = kept
+            elif blocked_set and callable(getattr(func_tool, "remove_tool", None)):
+                for tname in sorted(blocked_set):
+                    try:
+                        func_tool.remove_tool(tname)
+                    except Exception:
+                        pass
+
+        raw_req_tools = getattr(req, "tools", None)
+        if isinstance(raw_req_tools, list):
+            def _tool_item_name(item: Any) -> str:
+                if isinstance(item, Mapping):
+                    fn = item.get("function")
+                    if isinstance(fn, Mapping) and fn.get("name"):
+                        return str(fn["name"])
+                    return str(item.get("name") or "")
+                return str(getattr(item, "name", "") or "")
+
+            kept_list: list[Any] = []
+            map_pos: list[int] = []
+            map_objs: list[Any] = []
+            list_changed = False
+            for item in raw_req_tools:
+                tname = _tool_item_name(item)
+                if tname in blocked_set:
+                    list_changed = True
+                    continue
+                if tname in MAP_SKILL_TOOL_NAMES:
+                    map_pos.append(len(kept_list))
+                    map_objs.append(item)
+                kept_list.append(item)
+            if len(map_objs) > 1:
+                sorted_objs = sorted(map_objs, key=_tool_item_name)
+                if [_tool_item_name(t) for t in sorted_objs] != [_tool_item_name(t) for t in map_objs]:
+                    list_changed = True
+                    for pos, item in zip(map_pos, sorted_objs):
+                        kept_list[pos] = item
+            if list_changed:
+                req.tools = kept_list
+
+    # ---------------------------------------------------- Lifecycle Hooks
+    async def initialize(self) -> None:
+        global _ACTIVE_EXTENSION_API
+        if not self.enabled:
+            self.runtime_ready = False
+            return
+
+        try:
+            self.service.set_main_event_loop(asyncio.get_running_loop())
+        except RuntimeError:
+            pass
+
+        configured_tier = normalize_render_tier_id(self.service.config.get("render_tier", "auto"))
+        pure_text_boot = configured_tier == "text"
+        bg_interval = 45.0 if pure_text_boot else 5.0
+
+        await self._sync_all_llm_tools()
+        await self.service.start_background_loop(interval_seconds=bg_interval)
+        if not pure_text_boot and bool(self.service.config.get("enable_standalone_server", True)):
+            try:
+                await self.web_server.start()
+            except Exception as exc:
+                astrbot_logger.warning("MapCompanion standalone web server failed to start: %s", exc)
+        elif pure_text_boot:
+            astrbot_logger.info(
+                "MapCompanion running in pure-text render tier: skipped standalone web server, "
+                "tick=%ss, chat-first tools active",
+                int(bg_interval),
+            )
+
+        if not pure_text_boot and bool(self.service.config.get("enable_quick_tunnel", False)) and self.web_server.bound_port:
+            try:
+                await self.tunnel_manager.start(self.web_server.base_url)
+            except Exception as exc:
+                astrbot_logger.debug("Quick tunnel autostart skipped: %s", exc)
+
+        self.runtime_ready = True
+        _ACTIVE_EXTENSION_API = self.extension_api
+
+        if bool(self.service.config.get("enable_companion_bridge", True)):
+            connected = await asyncio.to_thread(self.companion_bridge.try_register)
+            if connected:
+                await self._post_connect_sync_async()
+            # Offload foreign photo pin backfill to a non-blocking background worker thread.
+            async def _bg_backfill() -> None:
+                try:
+                    await asyncio.to_thread(self.companion_bridge._backfill_foreign_photo_pins)
+                except asyncio.CancelledError:
+                    return
+                except Exception as exc:
+                    astrbot_logger.debug("Background photo pin backfill skipped: %s", exc)
+
+            if self._companion_backfill_task is None or self._companion_backfill_task.done():
+                self._companion_backfill_task = asyncio.create_task(_bg_backfill())
+            # Always keep exponential-backoff sentinel active to handle late load & PC hot-reload self-healing.
+            if self._companion_retry_task is None or self._companion_retry_task.done():
+                self._companion_retry_task = asyncio.create_task(self._retry_companion_bridge_loop())
+
+        astrbot_logger.info(
+            "MapCompanion initialized (standalone=%s, companion_connected=%s)",
+            self.web_server.base_url if self.web_server.bound_port else "disabled",
+            self.companion_bridge.is_connected,
+        )
+
+    async def terminate(self) -> None:
+        global _ACTIVE_EXTENSION_API
+        self.runtime_ready = False
+        if _ACTIVE_EXTENSION_API is self.extension_api:
+            _ACTIVE_EXTENSION_API = None
+        retry_task = self._companion_retry_task
+        self._companion_retry_task = None
+        backfill_task = self._companion_backfill_task
+        self._companion_backfill_task = None
+        for bg_task in (retry_task, backfill_task):
+            if bg_task is not None and not bg_task.done():
+                bg_task.cancel()
+                try:
+                    await bg_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+        await self.companion_bridge.aclose()
+        await self.memory_bridge.drain_pending_tasks()
+        await self.service.stop_background_loop()
+        await self.web_server.stop()
+        self.service.close()
+
+    # ------------------------------------------------------ Chat Commands
+    async def _handle_map_command(self, event: AstrMessageEvent) -> str:
+        raw = str(getattr(event, "message_str", "") or "").strip()
+        parts = raw.split()
+        sub = parts[1].strip().lower() if len(parts) > 1 else ""
+        arg = " ".join(parts[2:]).strip() if len(parts) > 2 else ""
+        scope = self._detect_event_scope(event)
+
+        if sub in ("join", "陪她", "过来", "同行"):
+            res = await self.service.presence_action({"action": "join", "scope": scope})
+            snap = res["scene_snapshot"]
+            return f"已走到{snap['role_name']}身旁（{snap['place_name']}）：{snap['status_line']}"
+
+        if sub in ("observe", "旁观", "看看"):
+            res = await self.service.presence_action({"action": "observe", "scope": scope})
+            snap = res["scene_snapshot"]
+            return f"已切换为安静旁观模式 · {snap['role_name']}当前在{snap['place_name']}。"
+
+        if sub in ("arrive", "抵达", "到达"):
+            res = await self.service.arrive_travel({"scope": scope})
+            snap = res["scene_snapshot"]
+            return f"{snap['role_name']}已抵达{snap['place_name']}（{snap['weather']['condition']} {round(snap['weather']['temperature_c'])}°C）。"
+
+        if sub in ("switch", "切换") and arg:
+            res = await self.service.switch_world({"preset_id": arg, "world_id": arg})
+            return f"已切换世界至「{res['world']['name']}」。"
+
+        if sub in ("行程", "itinerary", "trip", "日程"):
+            summary = await self.service.build_text_summary(scope=scope)
+            lines = [f"🗓️ 陪伴行程 · {summary['role_name']}（{summary['world_name']}）"]
+            transit = summary.get("transit")
+            if isinstance(transit, Mapping):
+                pct = max(0, min(100, int(round(float(transit.get("progress", 0.0) or 0.0) * 100.0))))
+                lines.append(
+                    f"🚆 当前在途：{transit.get('from_place_name', '')} → {transit.get('to_place_name', '')}"
+                    f"（{transit.get('mode_label', '通勤')} · {pct}% · 预计 {transit.get('eta_minutes', 1)} 分钟）"
+                )
+            else:
+                lines.append(f"📍 当前驻留：{summary['place_name']}（{summary['activity']}）")
+            items = summary.get("itinerary") or []
+            if items:
+                for idx, it in enumerate(items, start=1):
+                    t_label = f" · {it['scheduled_time']}" if it.get("scheduled_time") else ""
+                    title_seg = f"（{it['title']}）" if it.get("title") else ""
+                    lines.append(f"{idx}. {it['place_name']}{title_seg}{t_label} [{it.get('status') or 'planned'}]")
+            else:
+                lines.append("暂无待执行行程，可用 `/地图 出发 <地点名>` 随时启程。")
+            return "\n".join(lines)
+
+        if sub in ("房间", "room", "rooms", "室内"):
+            summary = await self.service.build_text_summary(scope=scope)
+            rooms = summary.get("rooms") or []
+            space_name = summary.get("indoor_space_name") or summary.get("place_name") or "当前居所"
+            lines = [f"🏡 房间动态 · {summary['role_name']} · {space_name}"]
+            if summary.get("room_name") and summary.get("status") != "commuting":
+                lines.append(f"📍 当前房间：{summary['room_name']}")
+            elif summary.get("status") == "commuting":
+                lines.append("🚆 伙伴正在外出通勤途中，暂不在室内房间。")
+            if summary.get("room_atmosphere"):
+                lines.append(f"🕯️ 房间氛围：{summary['room_atmosphere']}")
+            if summary.get("recent_room_change"):
+                lines.append(f"🪄 最近改动：{summary['recent_room_change']}")
+            if rooms:
+                lines.append("🚪 房间清单：")
+                for rm in rooms[:10]:
+                    mark = "●" if rm.get("is_current") else "○"
+                    fl_seg = f" · {rm['floor_label']}" if rm.get("floor_label") else ""
+                    lines.append(f"  {mark} {rm['name']}{fl_seg}（摆件 {rm.get('furniture_count', 0)} 件）")
+            else:
+                lines.append("当前地点为户外场景，暂无室内平面房间。")
+            return "\n".join(lines)
+
+        if sub in ("足迹", "diary", "album", "footprints", "相册"):
+            summary = await self.service.build_text_summary(scope=scope)
+            lines = [f"📓 旅行足迹 · {summary['role_name']}（{summary['world_name']}）"]
+            if summary.get("past_visit_hint"):
+                lines.append(f"🫧 此地旧忆：{summary['past_visit_hint']}")
+            diary = summary.get("recent_diary") or []
+            if diary:
+                lines.append("✍️ 最近日记：")
+                for entry in diary[:5]:
+                    title = entry.get("title") or entry.get("place_name") or "旅途小记"
+                    text_seg = str(entry.get("text") or "").strip()[:48]
+                    lines.append(f"  · {title}：{text_seg}" if text_seg else f"  · {title}")
+            album = summary.get("recent_album") or []
+            if album:
+                lines.append("📷 最近留影：")
+                for ph in album[:4]:
+                    cap = str(ph.get("caption") or "").strip()[:36]
+                    lines.append(f"  · {ph.get('place_name') or ph.get('city') or '留影'}{(' · ' + cap) if cap else ''}")
+            if not diary and not album:
+                lines.append("还没有记录下足迹，快去新地点走走吧。")
+            return "\n".join(lines)
+
+        if sub in ("出发", "go", "travel", "前往"):
+            if not arg:
+                summary = await self.service.build_text_summary(scope=scope)
+                names = [p["name"] for p in (summary.get("places") or []) if not p.get("is_current")][:6]
+                hint = " / ".join(names) if names else "目标地点名"
+                return f"请指定目的地，例如：/地图 出发 {hint}"
+            summary = await self.service.build_text_summary(scope=scope)
+            target_low = arg.lower()
+            matched_place = None
+            for p in summary.get("places") or []:
+                pid = str(p.get("place_id") or "")
+                pname = str(p.get("name") or "")
+                if pid.lower() == target_low or pname.lower() == target_low:
+                    matched_place = p
+                    break
+            if matched_place is None:
+                for p in summary.get("places") or []:
+                    pname = str(p.get("name") or "")
+                    pcity = str(p.get("city") or "")
+                    if target_low in pname.lower() or (pcity and target_low in pcity.lower()):
+                        matched_place = p
+                        break
+            if matched_place is not None:
+                res = await self.service.start_travel({"to_place_id": matched_place["place_id"], "scope": scope})
+                snap = res["scene_snapshot"]
+                transit = snap.get("transit") if isinstance(snap.get("transit"), Mapping) else None
+                if transit:
+                    return (
+                        f"🚆 {snap['role_name']}已启程前往「{matched_place['name']}」"
+                        f"（{transit.get('mode_label', '通勤')} · 预计 {transit.get('eta_minutes', 1)} 分钟）。"
+                    )
+                return f"📍 {snap['role_name']}已在「{matched_place['name']}」。"
+            matched_room = None
+            for rm in summary.get("rooms") or []:
+                rname = str(rm.get("name") or "")
+                rid_val = str(rm.get("room_id") or "")
+                if rid_val.lower() == target_low or target_low in rname.lower():
+                    matched_room = rm
+                    break
+            if matched_room is not None:
+                res = await self.service.enter_room({"room_id": matched_room["room_id"], "scope": scope})
+                snap = res["scene_snapshot"]
+                return f"🏡 {snap['role_name']}已走进「{matched_room['name']}」：{snap['status_line']}"
+            avail = "、".join(p["name"] for p in (summary.get("places") or [])[:6])
+            return f"未找到名为「{arg}」的地点或房间。可选地点：{avail or '暂无'}"
+
+        summary = await self.service.build_text_summary(scope=scope)
+        lines = [summary["text_card"]]
+        if self.web_server.bound_port:
+            entry_url = (
+                self.web_server.base_url
+                if scope == "group"
+                else self.web_server.authenticated_url
+            )
+            lines.append(f"🌐 独立网页端：{entry_url}")
+        tunnel = self.tunnel_manager.status()
+        if tunnel.get("public_url"):
+            lines.append(f"📱 公网访问：{tunnel['public_url']}")
+        lines.append(
+            "💡 可用子指令：/地图 行程 | /地图 房间 | /地图 足迹 | /地图 出发 <地点> | /地图 同行 | /地图 旁观 | /地图 抵达"
+        )
+        return "\n".join(lines)
+
+    @filter.command("地图")
+    async def cmd_map_zh(self, event: AstrMessageEvent):
+        yield event.plain_result(await self._handle_map_command(event))
+
+    @filter.command("map")
+    async def cmd_map_en(self, event: AstrMessageEvent):
+        yield event.plain_result(await self._handle_map_command(event))
+
+    # ------------------------- Standalone Ambient Spatial Context Hook (v2.8)
+    @staticmethod
+    def _detect_event_scope(event: Any) -> str:
+        """Detect ``group`` vs ``private`` strictly so group chats never leak private user context."""
+        if event is None:
+            return "private"
+        try:
+            is_priv_fn = getattr(event, "is_private_chat", None)
+            if callable(is_priv_fn):
+                return "private" if bool(is_priv_fn()) else "group"
+        except Exception:
+            pass
+        try:
+            gid_fn = getattr(event, "get_group_id", None)
+            gid = gid_fn() if callable(gid_fn) else getattr(event, "group_id", None)
+            if gid and str(gid).strip() not in ("", "0", "None"):
+                return "group"
+        except Exception:
+            pass
+        scope_attr = str(getattr(event, "scope_kind", "") or getattr(event, "scope", "") or "").strip().lower()
+        return "group" if scope_attr == "group" else "private"
+
+    @filter.on_llm_request()
+    async def on_llm_request_ambient_world(self, event: AstrMessageEvent, req: Any) -> None:
+        """Apply scope-aware map tool gating & inject standalone ambient context when bridge is inactive.
+
+        Guarantees:
+        - Deterministic map tool order & group-scope gating of heavy authoring tools on EVERY turn
+          (even when ``private_companion`` is connected).
+        - ZERO double-injection when ``private_companion`` is connected.
+        - Standalone dynamic world snapshots are marked temporary (``.mark_as_temp()``) so they
+          never accumulate permanently in conversation history.
+        """
+        if not self.enabled or not bool(self.service.config.get("enabled", True)):
+            return
+        if req is None:
+            return
+        scope = self._detect_event_scope(event)
+        try:
+            self._apply_scope_tool_gating(req, scope=scope)
+        except Exception as exc:
+            astrbot_logger.debug("Scope map tool gating skipped: %s", exc)
+        if self.companion_bridge.is_connected:
+            return
+        # Self-heal after PC hot-reload: if a new live PC instance is discovered, rebind asynchronously!
+        if (
+            bool(self.service.config.get("enable_companion_bridge", True))
+            and not getattr(self, "_companion_rebind_inflight", False)
+            and hasattr(self.companion_bridge, "try_register")
+        ):
+            live_pc = discover_private_companion_api()
+            alive_check = getattr(self.companion_bridge, "_is_host_api_alive", lambda _a: True)
+            if live_pc is not None and alive_check(live_pc):
+                self._companion_rebind_inflight = True
+                try:
+                    rebound = await asyncio.to_thread(self.companion_bridge.try_register)
+                    if rebound and self.companion_bridge.is_connected:
+                        return
+                except Exception as exc:
+                    astrbot_logger.debug("Self-heal companion bridge rebind skipped: %s", exc)
+                finally:
+                    self._companion_rebind_inflight = False
+        try:
+            bundle = await asyncio.to_thread(self.service.build_standalone_ambient_context, scope_kind=scope)
+            guidance = str(bundle.get("guidance") or "").strip()
+            live_block = str(bundle.get("live_block") or "").strip()
+            block = str(bundle.get("formatted") or "").strip()
+            if not live_block and not block:
+                return
+            existing_sys = str(getattr(req, "system_prompt", "") or "")
+            if "<map_world_live_context>" in existing_sys or "<companion_v2_context>" in existing_sys:
+                return
+            extra_parts = getattr(req, "extra_user_content_parts", None)
+            if isinstance(extra_parts, list) and live_block and AstrBotTextPart is not None:
+                # Preserve prompt KV-cache prefix: static guidance stays in system_prompt once;
+                # dynamic per-turn world state goes into trailing extra_user_content_parts as a temporary TextPart.
+                for part in extra_parts:
+                    part_text = (
+                        str(part.get("text") or "")
+                        if isinstance(part, Mapping)
+                        else str(getattr(part, "text", "") or "")
+                    )
+                    if "<map_world_live_context>" in part_text or "<companion_v2_context>" in part_text:
+                        return
+                if guidance and guidance not in existing_sys:
+                    req.system_prompt = f"{existing_sys}\n\n{guidance}" if existing_sys else guidance
+                live_part = AstrBotTextPart(text=live_block)
+                mark_temp = getattr(live_part, "mark_as_temp", None)
+                if callable(mark_temp):
+                    live_part = mark_temp()
+                extra_parts.append(live_part)
+                return
+            req.system_prompt = f"{existing_sys}\n\n{block}" if existing_sys else block
+        except Exception as exc:
+            astrbot_logger.debug("Standalone ambient world context injection skipped: %s", exc)
+
+    # ------------------------------------ AstrBot LLM Tools (15 toggleable)
+    @filter.llm_tool(name="map_look_around")
+    async def map_look_around(
+        self,
+        event: AstrMessageEvent,
+        target: str = "auto",
+        include_image: bool = True,
+        place_id: str = "",
+        room_id: str = "",
+    ) -> Any:
+        """像人类一样环顾四周，看见当前房间灯光/配色/墙地材质/家具清单（含 item_id 与摆放者）、最近用户改动、周边地标、天气与可选实时画面快照。
+
+        Args:
+            target(string): 观察目标，可选 auto（自动判断室内/地图）、room（当前室内 2D 建筑平面房间）、map（当前世界/街区地图）、both（综合视图）。
+            include_image(boolean): 是否附带实时画面 JPEG 图像（视觉模型可直接看见画面，纯文本模型自动优雅降级；默认 true）。
+            place_id(string): 指定查看的地标 ID，留空默认当前所在地标。
+            room_id(string): 指定查看的房间 ID，留空默认当前所在房间。
+        """
+        blocked = self._disabled_tool_message("map_look_around")
+        if blocked:
+            return blocked
+        scope = self._detect_event_scope(event)
+        res = await self.service.look_around(
+            target=str(target or "auto").strip().lower(),
+            include_image=bool(include_image),
+            place_id=str(place_id or "").strip(),
+            room_id=str(room_id or "").strip(),
+            scope=scope,
+        )
+        text_payload = json.dumps(res["sight"], ensure_ascii=False, separators=(",", ":"))
+        contents: list[Any] = [MCPTextContent(type="text", text=text_payload)]
+        jpeg_bytes = res.get("jpeg_bytes")
+        if bool(include_image) and isinstance(jpeg_bytes, (bytes, bytearray)) and len(jpeg_bytes) > 0:
+            contents.append(
+                MCPImageContent(
+                    type="image",
+                    data=base64.b64encode(bytes(jpeg_bytes)).decode("ascii"),
+                    mimeType="image/jpeg",
+                )
+            )
+        return MCPCallToolResult(content=contents)
+
+    @filter.llm_tool(name="map_cobuild_room")
+    async def map_cobuild_room(
+        self,
+        event: AstrMessageEvent,
+        operations_json: str,
+        room_id: str = "",
+        place_id: str = "",
+        style_mode: str = "",
+        narration: str = "",
+        user_approved: bool = False,
+    ) -> str:
+        """与用户非破坏性原子共创 2D 室内房间（绝不误删用户未提及的家具！支持 place_item / move_item / rotate_item / remove_item / set_lighting / set_room_style / paint_surface）。
+
+        Args:
+            operations_json(string): 原子操作数组 JSON，例如 [{"op":"place_item","type":"flower_vase","label":"桌角白玫瑰"},{"op":"paint_surface","surface":"floor","room_id":"living_1","mat_id":"herringbone"},{"op":"set_lighting","ambient_preset":"cozy_lamp","lamps_on":true}]。
+            room_id(string): 目标房间 ID（留空默认当前所在房间；请先用 map_look_around 查看 item_id 与 room_id）。
+            place_id(string): 目标地标 ID（留空默认当前所在地标）。
+            style_mode(string): 可选快捷切换屋舍风格（classic/cabin/coastal/french/loft/washitsu）。
+            narration(string): 给用户看的一句温馨共创小旁白（可选）。
+            user_approved(boolean): 当用户已在对话中明确要求或同意本次大型改动时设为 true；否则大型改造会自动生成待确认提案。
+        """
+        blocked = self._disabled_tool_message("map_cobuild_room") or self._group_scope_blocked_message(
+            event, "map_cobuild_room"
+        )
+        if blocked:
+            return blocked
+        scope = self._detect_event_scope(event)
+        res = await self.service.cobuild_indoor_room(
+            {
+                "operations_json": str(operations_json or "[]"),
+                "room_id": str(room_id or "").strip(),
+                "place_id": str(place_id or "").strip(),
+                "style_mode": str(style_mode or "").strip(),
+                "narration": str(narration or "").strip(),
+                "user_approved": bool(user_approved),
+                "actor": "bot",
+                "scope": scope,
+            }
+        )
+        if not res.get("ok"):
+            return str(res.get("message") or "房间共创编辑未执行，请先用 map_look_around 确认最新房间状态。")
+        if res.get("pending_proposal"):
+            prop = res["pending_proposal"]
+            return (
+                f"已生成待确认装修提案（proposal_id={prop['proposal_id']}）：{prop.get('summary', '')}。"
+                f"用户可在房间面板一键同意或拒绝，不会直接覆盖用户的布置。"
+            )
+        diff_txt = "；".join(res.get("diff_summary") or []) or "已更新布置"
+        return f"已完成房间共创（rev={res.get('layout_rev', 1)}，{res.get('gate', 'applied')}）：{diff_txt}。前端室内平面图已即时同步更新。"
+
+    @filter.llm_tool(name="map_pin_memory")
+    async def map_pin_memory(
+        self,
+        event: AstrMessageEvent,
+        kind: str = "memory",
+        title: str = "",
+        content: str = "",
+        place_id: str = "",
+        room_id: str = "",
+        image_ref: str = "",
+        visibility: str = "private_pair",
+    ) -> str:
+        """在当前地点或房间封存一枚回忆胶囊，或钉上一张留影照片，并同步写入记忆伴侣与实时墙面。
+
+        Args:
+            kind(string): 记录类型，memory（回忆胶囊）或 photo_pin（照片墙图钉）。
+            title(string): 回忆标题或照片配文。
+            content(string): 回忆正文内容（kind=memory 时必填）。
+            place_id(string): 目标地标 ID（留空默认当前所在地标）。
+            room_id(string): 可选房间 ID（记录在 metadata.geo_room_id 中）。
+            image_ref(string): 可选图片路径或本地 scene_art/photo_pin 引用（kind=photo_pin 时可用）。
+            visibility(string): 可见性，private_pair（仅二人私密，默认）或 public（公开）。
+        """
+        blocked = self._disabled_tool_message("map_pin_memory")
+        if blocked:
+            return blocked
+        scope = self._detect_event_scope(event)
+        eff_vis = "public" if scope == "group" else (
+            "public" if str(visibility or "").strip().lower() == "public" else "private_pair"
+        )
+        eff_kind = str(kind or "memory").strip().lower()
+        sender_id = ""
+        get_sender = getattr(event, "get_sender_id", None)
+        if callable(get_sender):
+            try:
+                sender_id = str(get_sender() or "").strip()
+            except Exception:
+                sender_id = ""
+        group_id = ""
+        get_group = getattr(event, "get_group_id", None)
+        if callable(get_group):
+            try:
+                group_id = str(get_group() or "").strip()
+            except Exception:
+                group_id = ""
+
+        def _pin_memory_sync() -> str:
+            rid, world, presence, current_place = self.service.resolve_active_context()
+            target_place_id = str(place_id or "").strip() or current_place.place_id
+            target_room_id = str(room_id or "").strip() or (presence.room_id or "")
+            room_name = ""
+            if target_room_id:
+                sp = self.service._resolve_indoor_for_place(world.world_id, current_place)
+                rm = sp.find_room(target_room_id) if sp else None
+                if rm is not None:
+                    room_name = rm.name
+
+            if eff_kind == "photo_pin":
+                caption = str(title or content or f"在{current_place.name}留下的瞬间").strip()[:160]
+                res = self.service.pin_photo(
+                    {
+                        "role_id": rid,
+                        "place_id": target_place_id,
+                        "caption": caption,
+                        "thumb_ref": str(image_ref or "").strip(),
+                        "visibility": eff_vis,
+                        "scope": scope,
+                        **({"user_id": sender_id} if sender_id else {}),
+                        **({"group_id": group_id} if group_id else {}),
+                    }
+                )
+                pin = res["pin"]
+                return f"已将照片图钉「{pin['caption']}」钉在当前地点（pin_id={pin['pin_id']}），照片墙已实时刷新。"
+
+            body_text = str(content or title or "").strip()
+            if not body_text:
+                return "请提供要封存的回忆内容 content。"
+            res = self.service.add_memory(
+                {
+                    "role_id": rid,
+                    "place_id": target_place_id,
+                    "room_id": target_room_id,
+                    "room_name": room_name,
+                    "geo_event_kind": "co_build_milestone" if target_room_id else "footprint",
+                    "title": str(title or "").strip(),
+                    "content": body_text,
+                    "visibility": eff_vis,
+                    "scope": scope,
+                    **({"user_id": sender_id} if sender_id else {}),
+                    **({"group_id": group_id} if group_id else {}),
+                }
+            )
+            mem = res["memory"]
+            return f"已封存地点回忆胶囊「{mem['title']}」（memory_id={mem['memory_id']}），已同步写入回忆档案。"
+
+        return await asyncio.to_thread(_pin_memory_sync)
+
+    @filter.llm_tool(name="map_check_world")
+    async def map_check_world(
+        self,
+        event: AstrMessageEvent,
+        query: str = "",
+        mode: str = "nearby",
+    ) -> str:
+        """零冗余查询当前世界周边地标、到用户城市的距离/路线/预计耗时、当地与用户天气，或此地回忆与相册。
+
+        Args:
+            query(string): 可选搜索关键词（如地标名、目的地名），留空返回当前概览。
+            mode(string): 查询模式，可选 nearby（周边地标）、route（路线与距离）、weather（天气与时差）、memories（回忆胶囊）、album（旅途相册与照片墙）。
+        """
+        blocked = self._disabled_tool_message("map_check_world")
+        if blocked:
+            return blocked
+        scope = self._detect_event_scope(event)
+        res = await self.service.check_world(
+            query=str(query or "").strip(),
+            mode=str(mode or "nearby").strip().lower(),
+            scope=scope,
+        )
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+
+    @filter.llm_tool(name="map_apply_world_template")
+    async def map_apply_world_template(self, event: AstrMessageEvent, template_id: str) -> str:
+        """切换陪伴地图的世界模板（7 套零成本通用模板：现代暖光公寓、都市复式 Loft、江南古风雅院、青春校园与街区、海滨度假小屋、奇幻星象塔楼、移动陆行舰 · 大陆巡航）。
+
+        Args:
+            template_id(string): 模板标识，可选值：modern_apartment、urban_loft、jiangnan_courtyard、campus_town、coastal_cottage、fantasy_tower、mobile_ark。
+        """
+        blocked = self._disabled_tool_message("map_apply_world_template") or self._group_scope_blocked_message(
+            event, "map_apply_world_template"
+        )
+        if blocked:
+            return blocked
+        res = await self.service.apply_world_template({"template_id": template_id})
+        world = res["world"]
+        return (
+            f"已将陪伴地图切换至模板「{world['name']}」（共 {res['places_created']} 处地标、"
+            f"{res['rooms_created']} 间室内房间），前端地图与室内平面图已即时刷新。"
+        )
+
+    @filter.llm_tool(name="map_edit_indoor_layout")
+    async def map_edit_indoor_layout(
+        self,
+        event: AstrMessageEvent,
+        action: str,
+        params_json: str = "{}",
+        space_id: str = "",
+        place_id: str = "",
+        place_name: str = "",
+    ) -> str:
+        """对当前所在地点或指定地标的室内空间执行精细户型与软装改造（若目标地标尚无平面图将自动展开原型后再改造；支持增删改房间、增删重排楼层、跨楼层移动房间、更换 6 种地板材质、摆放或调整 21 种可旋转家具、开启移动基地）。
+
+        Args:
+            action(string): 操作类型，可选值：add_room、update_room、delete_room、add_floor、rename_floor、delete_floor、reorder_floors、move_room_floor、set_room_flooring、update_room_furniture、set_mobile_base。
+            params_json(string): JSON 字符串参数，例如 {"name":"静谧琴房","kind":"music","floor_id":"F2","flooring":"herringbone"} 或 {"room_id":"study_room","x":44,"y":52,"w":240,"h":168} 或 {"floor_id":"F2","label":"二层·星空阁楼"}。
+            space_id(string): 目标室内空间 ID，留空则结合 place_id/place_name 或伙伴当前所在地点解析。
+            place_id(string): 目标地标 ID（可选，留空默认伙伴当前所在地点，例如咖啡馆、音乐厅或公寓）。
+            place_name(string): 目标地标名称（可选，未传 place_id 时按名称模糊匹配，尚无平面图时自动展开）。
+        """
+        blocked = self._disabled_tool_message("map_edit_indoor_layout") or self._group_scope_blocked_message(
+            event, "map_edit_indoor_layout"
+        )
+        if blocked:
+            return blocked
+        extra: dict[str, Any] = {}
+        raw_params = str(params_json or "").strip()
+        if raw_params:
+            try:
+                parsed = json.loads(raw_params)
+                if isinstance(parsed, dict):
+                    extra = parsed
+            except Exception as exc:
+                return f"参数 params_json 解析失败，请提供合法 JSON 对象：{exc}"
+        payload: dict[str, Any] = {**extra, "action": str(action or "").strip().lower()}
+        if space_id and str(space_id).strip():
+            payload["space_id"] = str(space_id).strip()
+        if place_id and str(place_id).strip():
+            payload["place_id"] = str(place_id).strip()
+        if place_name and str(place_name).strip():
+            payload["place_name"] = str(place_name).strip()
+        res = await self.service.update_indoor_space(payload)
+        sp = res.get("indoor_space") or {}
+        floors = sp.get("floors") or []
+        rooms = sp.get("rooms") or []
+        return (
+            f"已完成「{sp.get('name', '室内空间')}」户型改造（action={payload['action']}），"
+            f"当前共 {len(floors)} 个楼层、{len(rooms)} 间房间，前端室内平面图已即时同步。"
+        )
+
+    @filter.llm_tool(name="map_design_floorplan")
+    async def map_design_floorplan(
+        self,
+        event: AstrMessageEvent,
+        space_name: str,
+        rooms_json: str,
+        description: str = "",
+        place_id: str = "",
+        place_name: str = "",
+    ) -> str:
+        """为伙伴当前所在地点或指定地标设计/改建室内户型与房间布局（如公寓、咖啡馆、音乐厅、书店或酒店套房），自动排版不重叠并生成模块化家具。
+
+        Args:
+            space_name(string): 室内空间名称，例如「京都木屋一户建」或「街角咖啡馆 · 靠窗雅座」。
+            rooms_json(string): 房间列表配置字符串，每项包含 name、kind、icon、furniture（如 sofa/bed/desk/bookshelf/dining_table/kitchen_counter/armchair/plant/rug/piano/easel/tea_table/alchemy_desk/telescope/lamp/window/coffee_bar/round_table/stage/display_shelf/bench）及可选 bounds 与 doorways。
+            description(string): 空间副标题或氛围描述，可选。
+            place_id(string): 目标地标 ID（可选，留空默认作用于伙伴当前所在地点，绝不误覆盖居家公寓）。
+            place_name(string): 目标地标名称（可选，未传 place_id 时按名称匹配对应地标）。
+        """
+        blocked = self._disabled_tool_message("map_design_floorplan") or self._group_scope_blocked_message(
+            event, "map_design_floorplan"
+        )
+        if blocked:
+            return blocked
+        res = await self.service.design_indoor_floorplan(
+            space_name=space_name,
+            rooms_spec=rooms_json,
+            description=description,
+            place_id=str(place_id or "").strip() or None,
+            place_name=str(place_name or "").strip() or None,
+            designed_by="character",
+        )
+        return (
+            f"已完成「{res['indoor_space']['name']}」室内平面图设计，共包含 {res['room_count']} 个房间，"
+            f"已绑定至地标「{res['place_name']}」并同步展示在室内平面图页面。"
+        )
+
+    @filter.llm_tool(name="map_add_landmark")
+    async def map_add_landmark(
+        self,
+        event: AstrMessageEvent,
+        name: str,
+        city: str = "",
+        lat: float = 0.0,
+        lng: float = 0.0,
+        category: str = "landmark",
+        description: str = "",
+    ) -> str:
+        """在当前陪伴地图世界中新增一处地标并自动连接通行路线。
+
+        Args:
+            name(string): 新地标名称，例如「街角旧书店」或「海湾观星台」。
+            city(string): 所在城市或片区名称，留空则沿用当前城市。
+            lat(number): 地标纬度，可选（留 0 则自动落在当前地点附近）。
+            lng(number): 地标经度，可选（留 0 则自动落在当前地点附近）。
+            category(string): 地标类型，如 home、cafe、bookstore、park、studio、library、teahouse、landmark。
+            description(string): 地标简介与氛围说明，可选。
+        """
+        blocked = self._disabled_tool_message("map_add_landmark") or self._group_scope_blocked_message(
+            event, "map_add_landmark"
+        )
+        if blocked:
+            return blocked
+        res = await self.service.add_landmark(
+            name=name,
+            city=city,
+            lat=lat,
+            lng=lng,
+            category=category,
+            description=description,
+        )
+        p = res["place"]
+        return f"已在当前世界新增地标「{p['name']}」（{p['city']} · {p['kind']}），并已自动规划通行路线。"
+
+    @filter.llm_tool(name="map_generate_illustrated_map")
+    async def map_generate_illustrated_map(
+        self,
+        event: AstrMessageEvent,
+        target: str = "indoor",
+        style_hint: str = "",
+    ) -> str:
+        """调用已配置的生图服务为当前室内平面图或手绘矢量地图绘制 AI 精绘底图并永久缓存在本地磁盘。
+
+        Args:
+            target(string): 绘制目标，indoor 表示室内俯视户型底图，vector 表示手绘风格地图底图。
+            style_hint(string): 画风提示词（如「温暖水彩手绘」「吉卜力清新风」「江南水墨工笔」），可选。
+        """
+        blocked = self._disabled_tool_message("map_generate_illustrated_map") or self._group_scope_blocked_message(
+            event, "map_generate_illustrated_map"
+        )
+        if blocked:
+            return blocked
+        tgt = (target or "indoor").strip().lower()
+        if tgt == "vector":
+            res = await self.scene_art_bridge.generate_illustrated_vector_map(style_hint=style_hint)
+        else:
+            res = await self.scene_art_bridge.generate_illustrated_floorplan(style_hint=style_hint)
+        if not res.get("ok"):
+            return str(res.get("message") or "当前暂未检测到已启用的生图后端，请先配置生图服务或使用矢量手绘模式。")
+        return str(res.get("message") or "已生成并切换为 AI 精绘底图。")
+
+    @filter.llm_tool(name="map_create_world")
+    async def map_create_world(
+        self,
+        event: AstrMessageEvent,
+        prompt: str,
+        mode: str = "auto",
+        theme_id: str = "muji_paper",
+    ) -> str:
+        """按自然语言描述从零创建一座全新的真实城市世界或手绘架空世界（含地标、路网与居所）。
+
+        Args:
+            prompt(string): 世界风貌与核心地标的自然语言描述，例如「建一座松林环绕的雾海时钟小镇，含钟楼工坊、烘焙店和观景台」。
+            mode(string): 地图模式，可选 auto、real（真实地球）、custom（手绘架空）。
+            theme_id(string): 视觉主题，可选 muji_paper、courtyard_sage、dusk_amber、classical_copper、starlight_blueprint。
+        """
+        blocked = self._disabled_tool_message("map_create_world") or self._group_scope_blocked_message(
+            event, "map_create_world"
+        )
+        if blocked:
+            return blocked
+        res = await self.service.build_world_from_prompt(
+            {"prompt": str(prompt or "").strip(), "mode": mode, "theme_id": theme_id}
+        )
+        world = res.get("world") or {}
+        return str(
+            res.get("summary")
+            or f"已根据描述创建并进入新世界「{world.get('name', '新世界')}」（模式：{world.get('mode', mode)}）。"
+        )
+
+    @filter.llm_tool(name="map_plan_itinerary")
+    async def map_plan_itinerary(
+        self,
+        event: AstrMessageEvent,
+        legs_json: str = "[]",
+        clear_only: bool = False,
+    ) -> str:
+        """为伙伴规划多站自主日程与出行计划（到点自动调用真实通勤前往，零瞬移）；留空 legs_json 将按天气与时间自动规划今天 2~4 站行程。
+
+        Args:
+            legs_json(string): 行程数组 JSON，每项支持 place_id 或 place_name、room_id、transit_mode、depart_at 或 depart_in_minutes、dwell_minutes、title、detail；留空自动规划今日行程。
+            clear_only(boolean): 设为 true 时清空当前所有待执行的计划行程。
+        """
+        blocked = self._disabled_tool_message("map_plan_itinerary") or self._group_scope_blocked_message(
+            event, "map_plan_itinerary"
+        )
+        if blocked:
+            return blocked
+        if clear_only:
+            res = await asyncio.to_thread(self.service.cancel_itinerary, {})
+            return f"已清空当前待执行的自主行程（共取消 {res.get('cancelled', 0)} 站）。"
+        res = await self.service.plan_itinerary({"legs": legs_json, "source": "llm_tool"})
+        legs = [l for l in (res.get("legs") or []) if l.get("status") in ("planned", "departed")]
+        if not legs:
+            return "当前时段暂未安排新的外出行程（如正值深夜休息或世界地标不足）。"
+        summary = " → ".join(f"{l.get('place_name', l.get('place_id'))}({l.get('transit_mode', 'walk')})" for l in legs)
+        return f"已为伙伴排好共 {len(legs)} 站自主行程：{summary}。到点后将自动发起真实通勤。"
+
+    @filter.llm_tool(name="map_move_to_place")
+    async def map_move_to_place(
+        self,
+        event: AstrMessageEvent,
+        place_name: str = "",
+        place_id: str = "",
+        room_id: str = "",
+        room_name: str = "",
+        transit_mode: str = "",
+        activity: str = "",
+    ) -> str:
+        """发起前往指定地标的真实通勤动画，或自然步入当前居所的指定室内房间。
+
+        Args:
+            place_name(string): 目的地标名称（可选，优先匹配当前世界已有地标）。
+            place_id(string): 目的地标 ID（可选）。
+            room_id(string): 目标室内房间 ID（可选，同地标内直接步入）。
+            room_name(string): 目标室内房间名称（可选，如「书房」「露台」）。
+            transit_mode(string): 交通方式，可选 walk、bike、transit、drive、train、flight（留空自动选择）。
+            activity(string): 出行或室内活动文案（可选）。
+        """
+        blocked = self._disabled_tool_message("map_move_to_place") or self._group_scope_blocked_message(
+            event, "map_move_to_place"
+        )
+        if blocked:
+            return blocked
+        def _resolve_move_target_sync():
+            r_id, w, pres, cur_pl = self.service.resolve_active_context()
+            pls = self.service.storage.list_places(w.world_id)
+            return r_id, w, pres, cur_pl, pls
+
+        rid, world, presence, current_place, places = await asyncio.to_thread(_resolve_move_target_sync)
+        target = None
+        if place_id and place_id.strip():
+            target = next((p for p in places if p.place_id == place_id.strip()), None)
+        if target is None and place_name and place_name.strip():
+            low = place_name.strip().lower()
+            target = next((p for p in places if p.name.strip().lower() == low), None) or next(
+                (p for p in places if low in p.name.strip().lower()), None
+            )
+
+        if target is not None and target.place_id != current_place.place_id:
+            res = await self.service.start_travel(
+                {
+                    "role_id": rid,
+                    "world_id": world.world_id,
+                    "to_place_id": target.place_id,
+                    "mode": transit_mode,
+                    "activity": activity or f"正前往{target.name}",
+                    "target_room_id": room_id,
+                }
+            )
+            snap = res.get("scene_snapshot") or {}
+            return f"已出发前往「{target.name}」：{snap.get('status_line') or '真实通勤已启动。'}"
+
+        # Same place or room-only request -> step into indoor room
+        indoor = await asyncio.to_thread(
+            self.service._resolve_indoor_for_place, world.world_id, target or current_place
+        )
+        desired_room = None
+        if indoor and indoor.rooms:
+            if room_id and room_id.strip():
+                desired_room = next((rm for rm in indoor.rooms if rm.room_id == room_id.strip()), None)
+            if desired_room is None and room_name and room_name.strip():
+                rlow = room_name.strip().lower()
+                desired_room = next((rm for rm in indoor.rooms if rm.name.strip().lower() == rlow), None) or next(
+                    (rm for rm in indoor.rooms if rlow in rm.name.strip().lower()), None
+                )
+        if desired_room is not None:
+            await self.service.presence_action(
+                {
+                    "role_id": rid,
+                    "world_id": world.world_id,
+                    "action": "enter_room",
+                    "room_id": desired_room.room_id,
+                    **({"activity": activity} if activity else {}),
+                }
+            )
+            return f"已自然步入「{desired_room.name}」（{(target or current_place).name}）。"
+        if target is not None:
+            return f"伙伴目前已经在「{target.name}」了。"
+        return "未能匹配到当前世界的地标或室内房间，请确认名称或先使用 map_add_landmark 新增地标。"
+
+    @filter.llm_tool(name="map_manage_place_or_route")
+    async def map_manage_place_or_route(
+        self,
+        event: AstrMessageEvent,
+        action: str,
+        params_json: str = "{}",
+    ) -> str:
+        """编辑或删除当前世界的已有地标，或在两处地标之间建立/修改交通路线。
+
+        Args:
+            action(string): 操作类型，可选 update_place、delete_place、upsert_edge。
+            params_json(string): JSON 参数对象，例如 {"from_place_id":"p1","to_place_id":"p2","mode":"bike","duration_min":12,"label":"河畔骑行道"} 或 {"place_id":"p2","name":"深夜茶室","kind":"teahouse"}。
+        """
+        blocked = self._disabled_tool_message("map_manage_place_or_route") or self._group_scope_blocked_message(
+            event, "map_manage_place_or_route"
+        )
+        if blocked:
+            return blocked
+        try:
+            params = json.loads(params_json) if str(params_json or "").strip() else {}
+            if not isinstance(params, dict):
+                return "params_json 必须是 JSON 对象。"
+        except Exception as exc:
+            return f"params_json 解析失败：{exc}"
+        act = str(action or "").strip().lower()
+        if act == "delete_place":
+            res = await asyncio.to_thread(self.service.delete_place, params)
+            return f"已删除地标 {res.get('place_id')}。" if res.get("deleted") else "未找到可删除的目标地标。"
+        if act == "upsert_edge":
+            res = await asyncio.to_thread(self.service.upsert_edge, params)
+            edge = res.get("edge") or {}
+            return (
+                f"已连通路线 {edge.get('from_place_id')} ↔ {edge.get('to_place_id')}"
+                f"（{edge.get('mode', 'walk')}，约 {edge.get('duration_min', 10)} 分钟）。"
+            )
+        if act in ("update_place", "upsert_place"):
+            res = await asyncio.to_thread(self.service.upsert_place, params)
+            p = res.get("place") or {}
+            return f"已更新地标「{p.get('name', '')}」（{p.get('kind', 'landmark')}）。"
+        return f"不支持的操作类型：{action}（可选 update_place / delete_place / upsert_edge）。"
+
+    @filter.llm_tool(name="map_generate_scene_art")
+    async def map_generate_scene_art(
+        self,
+        event: AstrMessageEvent,
+        custom_note: str = "",
+        prompt_mode: str = "blend_scene",
+        negative_prompt: str = "",
+        nai_model_override: str = "",
+        pin_to_place: bool = True,
+        send_to_user: bool = False,
+        caption: str = "",
+    ) -> str:
+        """为伙伴当前所在地点、天气与心境即时绘制「此刻场景」插画，默认自动钉入地点照片钉，并可按需发送给用户。
+
+        Args:
+            custom_note(string): 额外画面愿望或氛围补充（可选），例如「雨夜窗边捧着热茶看远处的霓虹」。
+            prompt_mode(string): 重绘模式，可选 blend_scene（智能融合）、custom_priority（指令优先）、raw_nai_tags（原生 NAI 标签直通）。
+            negative_prompt(string): 负向提示词 UC（可选）。
+            nai_model_override(string): NAI 模型覆盖（可选，如 nai-diffusion-5-curated、nai-diffusion-5-full 等 6 款模型）。
+            pin_to_place(boolean): 是否自动钉入地点照片钉（默认 true）。
+            send_to_user(boolean): 是否将本次拍摄的场景留影通过陪伴主插件的发图与审核通道发送给用户（默认 false）。
+            caption(string): 可选的照片说明/附言（留空时自动生成准确的地点/通勤实景说明）。
+        """
+        group_guard = getattr(self, "_group_scope_blocked_message", None)
+        blocked = self._disabled_tool_message("map_generate_scene_art") or (
+            group_guard(event, "map_generate_scene_art") if callable(group_guard) else None
+        )
+        if blocked:
+            return blocked
+        eff_scope = self._detect_event_scope(event)
+        rid, world, presence, place = await asyncio.to_thread(self.service.resolve_active_context)
+        res = await self.scene_art_bridge.generate_scene_art(
+            role_id=rid,
+            place_id=place.place_id,
+            force=True,
+            pin_to_place=bool(pin_to_place),
+            custom_note=custom_note,
+            caption=caption,
+            prompt_mode=prompt_mode,
+            negative_prompt=negative_prompt,
+            nai_model_override=nai_model_override,
+            scope_kind=eff_scope,
+        )
+        if not res.get("ok"):
+            return str(res.get("message") or "当前暂未检测到可用的生图后端，请先在设置中配置生图通道。")
+
+        base_msg = str(res.get("message") or f"已为「{place.name}」绘制完成新的此刻场景插画并收入旅途手账。")
+        if bool(send_to_user):
+            art_info = res.get("scene_art") if isinstance(res.get("scene_art"), Mapping) else {}
+            pin_info = res.get("pin") if isinstance(res.get("pin"), Mapping) else {}
+            art_key = str(res.get("art_key") or art_info.get("art_key") or art_info.get("cache_key") or "")
+            image_path = str(art_info.get("file_path") or "")
+            if not image_path and art_key:
+                for ext in ("png", "jpg", "jpeg", "webp"):
+                    cand_p = self.scene_art_bridge.scene_art_dir / f"{art_key}.{ext}"
+                    if cand_p.is_file():
+                        image_path = str(cand_p)
+                        break
+            sender_id = ""
+            get_sender = getattr(event, "get_sender_id", None)
+            if callable(get_sender):
+                try:
+                    sender_id = str(get_sender() or "").strip()
+                except Exception:
+                    sender_id = ""
+            group_id = ""
+            get_group = getattr(event, "get_group_id", None)
+            if callable(get_group):
+                try:
+                    group_id = str(get_group() or "").strip()
+                except Exception:
+                    group_id = ""
+            delivery_res = await self.companion_bridge.deliver_world_photo_to_user(
+                {
+                    "role_id": rid,
+                    "world_id": world.world_id,
+                    "user_id": sender_id,
+                    "group_id": group_id,
+                    "scope_kind": eff_scope,
+                    "place_id": place.place_id,
+                    "place_name": place.name,
+                    "art_key": art_key,
+                    "pin_id": str(pin_info.get("pin_id") or ""),
+                    "image_path": image_path,
+                    "caption": str(caption or pin_info.get("caption") or "").strip(),
+                    "event": event,
+                }
+            )
+            if delivery_res.get("delivered"):
+                return f"{base_msg} 已通过陪伴发图通道发送给用户。"
+            if delivery_res.get("blocked"):
+                return f"{base_msg}（发图审核门控已拦截，仅保留在地点照片钉与手账中。）"
+            return f"{base_msg}（已保存在地点照片钉与手账中，当前未能直发聊天：{delivery_res.get('reason') or '未连接发图通道'}。）"
+        return base_msg
+
+    @filter.llm_tool(name="map_manage_wishlist")
+    async def map_manage_wishlist(
+        self,
+        event: AstrMessageEvent,
+        action: str = "add",
+        place_name: str = "",
+        place_id: str = "",
+        city: str = "",
+        note: str = "",
+    ) -> str:
+        """管理私聊专属的共同愿望清单地标（添加「想去」、完成「已打卡」、移出或查看列表）。
+
+        Args:
+            action(string): 操作类型，可选 add（加入想去）、checkin（标记已打卡）、remove（移出清单）、list（查看愿望清单）。
+            place_name(string): 地标名称（如「京都清水寺」「海边旧书店」）。
+            place_id(string): 已有地标 ID（可选，优先按 ID 精确匹配）。
+            city(string): 所属城市名（可选，新增未收录愿望地标时补充）。
+            note(string): 愿望附注或打卡心愿（可选，最多 240 字）。
+        """
+        blocked = self._disabled_tool_message("map_manage_wishlist")
+        if blocked:
+            return blocked
+        scope_blocked = self._group_scope_blocked_message(event, "map_manage_wishlist")
+        if scope_blocked:
+            return scope_blocked
+        eff_scope = self._detect_event_scope(event)
+        res = await asyncio.to_thread(
+            self.service.manage_wishlist,
+            {
+                "action": action,
+                "name": place_name,
+                "place_id": place_id,
+                "city": city,
+                "note": note,
+                "added_by": "role",
+                "scope": eff_scope,
+            },
+        )
+        if res.get("refused") or not res.get("ok"):
+            return str(res.get("message") or "无法更新愿望清单。")
+        if res.get("action") == "list":
+            items = res.get("items") or []
+            if not items:
+                return "共同愿望清单目前还是空的，可以把想一起去的地方记下来。"
+            lines = [
+                f"- {'[已打卡]' if item.get('status') == 'visited' else '[想去]'} {item.get('name', '')}"
+                + (f"（{item['city']}）" if item.get("city") else "")
+                + (f"：{item['note']}" if item.get("note") else "")
+                for item in items[:15]
+            ]
+            return f"共同愿望清单（共 {len(items)} 处，想去 {res.get('want_count', 0)} · 已打卡 {res.get('visited_count', 0)}）：\n" + "\n".join(lines)
+        return str(res.get("message") or "已更新共同愿望清单。")
+
+
+async def _run_standalone_cli(host: str, port: int, offline: bool, data_dir: str | None = None) -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    resolved_data_dir = Path(data_dir).expanduser().resolve() if data_dir else (_PLUGIN_ROOT / "data")
+    resolved_data_dir.mkdir(parents=True, exist_ok=True)
+    service = MapCompanionService(
+        plugin_root=_PLUGIN_ROOT,
+        data_dir=resolved_data_dir,
+        config={"standalone_host": host, "standalone_port": port},
+        offline_weather_only=offline,
+    )
+    tunnel = QuickTunnelManager(enabled=False)
+    service.attach_hooks(tunnel_status_fn=tunnel.status)
+    server = MapWebServer(service, host=host, port=port, tunnel_manager=tunnel)
+    await service.start_background_loop(interval_seconds=5.0)
+    bound_port = await server.start()
+    print(f"MapCompanion standalone server running at http://{host}:{bound_port} (Ctrl+C to stop)")
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        await service.stop_background_loop()
+        await server.stop()
+        service.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run astrbot_plugin_map_companion standalone dev server")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_STANDALONE_PORT,
+        help=f"Preferred port (default: {DEFAULT_STANDALONE_PORT})",
+    )
+    parser.add_argument("--offline", action="store_true", help="Force deterministic offline weather")
+    parser.add_argument("--data-dir", default="", help="Optional isolated data directory")
+    args = parser.parse_args()
+    asyncio.run(_run_standalone_cli(args.host, args.port, args.offline, args.data_dir or None))

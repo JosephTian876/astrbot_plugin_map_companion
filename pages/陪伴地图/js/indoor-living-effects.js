@@ -1,0 +1,787 @@
+/**
+ * 陪伴地图 · 活态绘本室内光影、窗景天气与互动氛围引擎 (indoor-living-effects.js)
+ * ----------------------------------------------------------------------------
+ * 1. 连续小时太阳轨迹光影（SunCalc 曲线插值：光束倾角/景深/色温随 0-24h 平滑过渡，
+ *    雨雪阴雾与黄昏深夜自动点亮暖灯，柔和夜读暗角护眼不压抑）
+ * 2. 窗玻璃严格裁切窗景天气（飘雪、斜雨、雷暴微光、流云薄雾、星夜微星弯月、晴日光尘）
+ * 3. 门洞路径平滑步行与日常闲逛家具氛围短语、16 件家具互动记忆卡、并肩陪伴真头像
+ */
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function r1(n) {
+  return Number(Number(n || 0).toFixed(1));
+}
+
+function rgbaStr(r, g, b, a) {
+  return `rgba(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)}, ${Number(a).toFixed(3)})`;
+}
+
+// ==================== 1. 16 件家具氛围与互动预设 ====================
+
+export const FURNITURE_VIBE_CATALOG = Object.freeze({
+  piano: {
+    title: "钢琴",
+    vibe: "黑白琴键微凉，落下的音符像把房间里的空气轻轻折暖。",
+    whisper: "想听你弹一小段此刻心情的旋律，我在旁边安静听着。",
+    actionLabel: "一起听琴",
+  },
+  sofa: {
+    title: "布艺沙发",
+    vibe: "软绵绵的靠枕留着午后余温，最适合并肩发会儿呆或聊聊天。",
+    whisper: "靠在沙发角落歇一会儿吧，今天的风很轻。",
+    actionLabel: "靠在一起",
+  },
+  desk: {
+    title: "书桌",
+    vibe: "木纹桌面摊开着笔记本与钢笔，静谧的专注感从桌角蔓延开来。",
+    whisper: "桌上的灯光刚好，陪你把眼前的思绪慢慢理顺。",
+    actionLabel: "桌旁陪伴",
+  },
+  lamp: {
+    title: "暖光台灯",
+    vibe: "柔润的琥珀色光晕在地板上圈出一小片安心的避风港。",
+    whisper: "为你留着一盏不刺眼的暖灯，夜深了也不会觉得孤单。",
+    actionLabel: "点亮暖灯",
+  },
+  bookshelf: {
+    title: "原木书架",
+    vibe: "排满书脊与夹着干花书签的旧页，每一本都藏着安静的回声。",
+    whisper: "随手抽一本翻开看看，说不定夹着上次留下的小字条。",
+    actionLabel: "一起翻书",
+  },
+  bed: {
+    title: "床榻",
+    vibe: "带着晒过太阳的棉麻香气，是整座屋子里最松弛的柔软角落。",
+    whisper: "累了就早点窝进被子里休息，窗外有风替你守夜。",
+    actionLabel: "轻声晚安",
+  },
+  tea_table: {
+    title: "茶案",
+    vibe: "温热茶杯氤氲着细雾，两只杯子并排摆着，等一场不紧不慢的闲谈。",
+    whisper: "刚沏好的热茶冒着白气，趁热喝一口吧。",
+    actionLabel: "共饮一杯",
+  },
+  easel: {
+    title: "木质画架",
+    vibe: "画布上沾着微润的颜料光泽，留住了窗外某一瞬的天色。",
+    whisper: "这幅画的光线真好看，下一笔想画点什么呢？",
+    actionLabel: "欣赏画作",
+  },
+  telescope: {
+    title: "观星望远镜",
+    vibe: "镜筒微微扬向窗外天际，仿佛伸手就能触到远方的星尘与海岸线。",
+    whisper: "今晚的视野很清澈，一起看看远处的星光吧。",
+    actionLabel: "同看星海",
+  },
+  plant: {
+    title: "室内绿植",
+    vibe: "舒展的叶片沾着细小水珠，为纸感木作空间添了一抹呼吸感。",
+    whisper: "新长出的嫩叶很有精神呢，顺手给它松松土吧。",
+    actionLabel: "照料绿植",
+  },
+  dining_table: {
+    title: "餐桌",
+    vibe: "木质餐桌摆着素雅餐具，平凡的一餐因为有人同桌而变得珍贵。",
+    whisper: "今天想吃点什么热乎乎的？一起在桌边慢慢吃。",
+    actionLabel: "共进一餐",
+  },
+  kitchen_counter: {
+    title: "料理台",
+    vibe: "整洁台面上飘着淡淡焙烤与咖啡香，藏着烟火气十足的日常。",
+    whisper: "水壶快烧开了，要不要顺手热两杯牛奶？",
+    actionLabel: "一起下厨",
+  },
+  armchair: {
+    title: "单人扶手椅",
+    vibe: "恰到好处的倾斜弧度，窝进去就能听见窗外雨声或风声。",
+    whisper: "把这把最舒服的扶手椅留给你，慢慢歇口气。",
+    actionLabel: "落座小憩",
+  },
+  alchemy_desk: {
+    title: "调香实验案",
+    vibe: "玻璃器皿与草本瓶罐折射微光，空气里浮着淡淡柑橘与雪松清香。",
+    whisper: "今天调出的香气很特别，像是雨后森林混着暖炉。",
+    actionLabel: "闻闻香气",
+  },
+  rug: {
+    title: "编织地毯",
+    vibe: "细密亚麻纹路隔开了地板凉意，赤脚踩上去踏实又温和。",
+    whisper: "坐到地毯上靠着沙发聊聊天也很惬意呀。",
+    actionLabel: "席地闲谈",
+  },
+  window: {
+    title: "观景窗",
+    vibe: "窗框像一幅流动的画，将此刻的城市天光与天气温柔收进屋内。",
+    whisper: "一起在窗边站一会儿，看看外面的天色和云。",
+    actionLabel: "窗边望景",
+  },
+});
+
+const IDLE_ACTIVITY_PHRASES = Object.freeze({
+  piano: "轻弹一小段旋律",
+  sofa: "靠在沙发歇会儿",
+  desk: "写两行小手账",
+  lamp: "调暖台灯光线",
+  bookshelf: "翻看架上旧书",
+  bed: "拍拍松软枕头",
+  tea_table: "慢沏一杯热茶",
+  easel: "添一笔柔光水彩",
+  telescope: "望向窗外远景",
+  plant: "给绿植洒点水",
+  dining_table: "摆好温热茶点",
+  kitchen_counter: "温一杯热牛奶",
+  armchair: "窝在扶手椅发呆",
+  alchemy_desk: "轻嗅草本香气",
+  rug: "在地毯上伸懒腰",
+  window: "静静看窗外天色",
+  coffee_bar: "手冲一杯拿铁",
+  round_table: "桌边慢品咖啡",
+  stage: "轻哼柔和调子",
+  display_shelf: "驻足欣赏陈列",
+  bench: "坐下听听风声",
+});
+
+export function buildIdleActivityPhrase(item, meta = null) {
+  const type = String(meta?.type || item?.type || "").trim().toLowerCase();
+  return IDLE_ACTIVITY_PHRASES[type] || (meta?.actionLabel ? `${meta.actionLabel}中` : "在屋里轻步漫游");
+}
+
+export function getFurnitureInteractionMeta(item, room, memories = []) {
+  const rawType = String(item?.type || "desk").trim().toLowerCase();
+  const alias =
+    rawType === "grand_piano"
+      ? "piano"
+      : rawType === "kotatsu"
+      ? "tea_table"
+      : rawType === "counter"
+      ? "kitchen_counter"
+      : rawType === "chair" || rawType === "piano_bench"
+      ? "armchair"
+      : rawType;
+  const spec = FURNITURE_VIBE_CATALOG[alias] || {
+    title: item?.label || "室内陈设",
+    vibe: "这件小物静静安放在房间一角，陪伴着每天的温柔光阴。",
+    whisper: "轻轻碰了碰它，空气里满是熟悉的安心感。",
+    actionLabel: "轻声互动",
+  };
+  const label = String(item?.label || spec.title).trim();
+  const roomName = String(room?.name || "当前房间").trim();
+  const relatedMemory = Array.isArray(memories)
+    ? memories.find((m) => {
+        const txt = `${m?.title || ""} ${m?.summary || ""} ${m?.content || ""} ${m?.furniture || ""} ${m?.room_name || ""}`;
+        return (label && txt.includes(label)) || (roomName && txt.includes(roomName));
+      }) || memories[0] || null
+    : null;
+  const memBody = String(relatedMemory?.summary || relatedMemory?.content || "").slice(0, 52);
+  return {
+    type: alias,
+    label,
+    roomName,
+    roomId: room?.room_id || "",
+    vibe: spec.vibe,
+    whisper: spec.whisper,
+    actionLabel: spec.actionLabel,
+    memorySnippet: relatedMemory
+      ? `${relatedMemory.title ? `「${relatedMemory.title}」` : ""}${memBody}`
+      : "",
+  };
+}
+
+export function renderFurniturePopoverHtml({
+  meta,
+  item,
+  vb,
+  isRoleInRoom,
+  roleName,
+} = {}) {
+  if (!meta || !item || !vb) return "";
+  const leftPct = clamp(((Number(item.x || 0) + Number(item.w || 40) * 0.5) / vb.w) * 100, 18, 82);
+  const topPct = clamp((Number(item.y || 0) / vb.h) * 100, 14, 78);
+  const placementClass = topPct < 36 ? " is-below" : "";
+  return `
+    <div class="mc-living-furn-popover${placementClass}" id="mc-living-furn-popover" role="dialog" aria-label="${esc(meta.label)} 互动卡片"
+         style="left:${leftPct.toFixed(1)}%;top:${topPct.toFixed(1)}%;">
+      <div class="mc-lfp-head">
+        <div class="mc-lfp-title-wrap">
+          <strong class="mc-lfp-title">${esc(meta.label)}</strong>
+          <span class="mc-lfp-room">${esc(meta.roomName)}</span>
+        </div>
+        <button type="button" class="mc-lfp-close" id="btn-lfp-close" aria-label="关闭互动卡片">✕</button>
+      </div>
+      <p class="mc-lfp-vibe">${esc(meta.vibe)}</p>
+      ${
+        meta.memorySnippet
+          ? `<div class="mc-lfp-memory">记忆片段 · ${esc(meta.memorySnippet)}</div>`
+          : ""
+      }
+      <div class="mc-lfp-actions">
+        ${
+          isRoleInRoom
+            ? `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-lfp-whisper">${esc(meta.actionLabel)}</button>`
+            : `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-lfp-invite">邀${esc(roleName || "伙伴")}来这里</button>`
+        }
+        <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-lfp-edit">调整摆放</button>
+      </div>
+    </div>
+  `;
+}
+
+// ==================== 2. 连续小时太阳轨迹光影 & 窗玻璃天气 ====================
+
+const PHASE_TO_HOUR = Object.freeze({
+  dawn: 6.4,
+  morning: 9.4,
+  afternoon: 14.4,
+  golden_hour: 17.4,
+  dusk: 18.1,
+  sunset: 18.1,
+  twilight: 19.4,
+  blue_hour: 19.6,
+  night: 21.8,
+});
+
+// 24 小时平滑关键帧：[hour, beamR, beamG, beamB, beamA, ambR, ambG, ambB, ambA, vignetteA, lampInt]
+const SOLAR_KEYFRAMES = Object.freeze([
+  [0.0,  142, 174, 224, 0.21,  18,  28,  52, 0.22, 0.36, 0.96],
+  [4.8,  148, 176, 222, 0.20,  22,  32,  56, 0.20, 0.34, 0.92],
+  [6.3,  255, 198, 152, 0.35, 255, 210, 176, 0.09, 0.08, 0.22],
+  [9.2,  255, 234, 172, 0.36, 255, 244, 210, 0.06, 0.00, 0.00],
+  [12.8, 255, 248, 224, 0.27, 255, 250, 236, 0.03, 0.00, 0.00],
+  [15.6, 255, 236, 190, 0.32, 255, 242, 212, 0.05, 0.02, 0.00],
+  [18.0, 244, 162,  92, 0.39, 186, 108,  66, 0.13, 0.14, 0.68],
+  [19.5, 176, 148, 186, 0.26,  62,  54,  88, 0.18, 0.26, 0.88],
+  [21.5, 142, 174, 224, 0.22,  18,  28,  52, 0.22, 0.38, 1.00],
+  [24.0, 142, 174, 224, 0.21,  18,  28,  52, 0.22, 0.36, 0.96],
+]);
+
+export function isWeatherLampTrigger(weatherCode = "") {
+  const c = String(weatherCode || "").toLowerCase();
+  return /rain|drizzle|shower|storm|thunder|overcast|fog|mist|haze|snow|sleet|陰|阴|雨|雪|雾/.test(c);
+}
+
+export function classifyWeatherKind(weatherCode = "") {
+  const c = String(weatherCode || "").toLowerCase();
+  if (/snow|sleet|blizzard|雪/.test(c)) return "snow";
+  if (/storm|thunder|雷/.test(c)) return "storm";
+  if (/rain|drizzle|shower|雨/.test(c)) return "rain";
+  if (/fog|mist|haze|雾|霾/.test(c)) return "fog";
+  if (/overcast|cloud|阴|多云|云/.test(c)) return "cloudy";
+  return "clear";
+}
+
+function resolvePhaseNameFromHour(hour) {
+  const h = ((Number(hour) % 24) + 24) % 24;
+  if (h < 5.3 || h >= 20.0) return "night";
+  if (h < 7.4) return "dawn";
+  if (h < 11.5) return "morning";
+  if (h < 16.8) return "afternoon";
+  return "dusk";
+}
+
+function sampleSolarKeyframe(hour) {
+  const h = clamp(((Number(hour) % 24) + 24) % 24, 0, 24);
+  let lo = SOLAR_KEYFRAMES[0];
+  let hi = SOLAR_KEYFRAMES[SOLAR_KEYFRAMES.length - 1];
+  for (let i = 0; i < SOLAR_KEYFRAMES.length - 1; i += 1) {
+    if (h >= SOLAR_KEYFRAMES[i][0] && h <= SOLAR_KEYFRAMES[i + 1][0]) {
+      lo = SOLAR_KEYFRAMES[i];
+      hi = SOLAR_KEYFRAMES[i + 1];
+      break;
+    }
+  }
+  const span = Math.max(0.001, hi[0] - lo[0]);
+  const rawT = clamp((h - lo[0]) / span, 0, 1);
+  // Smoothstep interpolation so hour transitions are silky-smooth
+  const t = rawT * rawT * (3 - 2 * rawT);
+  return {
+    beamR: lerp(lo[1], hi[1], t),
+    beamG: lerp(lo[2], hi[2], t),
+    beamB: lerp(lo[3], hi[3], t),
+    beamA: lerp(lo[4], hi[4], t),
+    ambR: lerp(lo[5], hi[5], t),
+    ambG: lerp(lo[6], hi[6], t),
+    ambB: lerp(lo[7], hi[7], t),
+    ambA: lerp(lo[8], hi[8], t),
+    vignetteOpacity: lerp(lo[9], hi[9], t),
+    lampIntensity: lerp(lo[10], hi[10], t),
+  };
+}
+
+/**
+ * 连续小时光影曲线（支持传入 phase 字符串、连续小时数值 0-24，或 { hour, solarPhase, weatherCode }）。
+ */
+export function getSolarLightingProfile(solarInput = "afternoon", opts = {}) {
+  let explicitPhase = null;
+  let hour = 14.4;
+  let weatherCode = opts?.weatherCode || "";
+
+  if (typeof solarInput === "number" && Number.isFinite(solarInput)) {
+    hour = ((solarInput % 24) + 24) % 24;
+  } else if (solarInput && typeof solarInput === "object") {
+    weatherCode = solarInput.weatherCode ?? weatherCode;
+    const rawPhase = String(solarInput.solarPhase || solarInput.phase || "").trim().toLowerCase();
+    if (Number.isFinite(Number(solarInput.hour))) {
+      hour = ((Number(solarInput.hour) % 24) + 24) % 24;
+    } else if (rawPhase && rawPhase in PHASE_TO_HOUR) {
+      hour = PHASE_TO_HOUR[rawPhase];
+    }
+    if (rawPhase) {
+      explicitPhase = rawPhase === "sunset" ? "dusk" : rawPhase;
+    }
+  } else {
+    const raw = String(solarInput || "afternoon").trim().toLowerCase();
+    const norm = raw === "sunset" ? "dusk" : raw;
+    if (norm in PHASE_TO_HOUR) {
+      hour = PHASE_TO_HOUR[norm];
+      explicitPhase = norm === "golden_hour" ? "dusk" : norm === "twilight" || norm === "blue_hour" ? "dusk" : norm;
+    }
+  }
+
+  const phase = explicitPhase || resolvePhaseNameFromHour(hour);
+  const kf = sampleSolarKeyframe(hour);
+  const weatherKind = classifyWeatherKind(weatherCode);
+  const overcastWeather = isWeatherLampTrigger(weatherCode);
+
+  // SunCalc-inspired smooth daylight solar elevation & horizontal azimuth skew
+  const dayProgress = clamp((hour - 5.5) / 13.5, 0, 1); // 0 at 5:30, 0.5 at 12:15, 1 at 19:00
+  const isDaySun = hour >= 5.5 && hour <= 19.2;
+  const solarElevation = isDaySun ? Math.sin(dayProgress * Math.PI) : -0.35;
+  const beamSkew = isDaySun
+    ? r1(Math.cos(dayProgress * Math.PI) * 32)
+    : r1(10 + Math.sin(((hour + 2) / 24) * Math.PI * 2) * 5);
+  const beamDepth = isDaySun
+    ? r1(lerp(82, 54, Math.pow(Math.max(0, solarElevation), 0.75)))
+    : r1(48 + Math.max(0, Math.cos((hour / 24) * Math.PI * 2)) * 8);
+
+  // Dampen harsh sunbeams slightly on rainy/overcast/foggy days while warming indoor lamps
+  const beamDamp = weatherKind === "storm" ? 0.42 : overcastWeather ? 0.62 : 1.0;
+  const lampIntensity = clamp(
+    overcastWeather ? Math.max(kf.lampIntensity, weatherKind === "storm" ? 0.85 : 0.66) : kf.lampIntensity,
+    0,
+    1
+  );
+  const lampHalo = lampIntensity >= 0.42 || phase === "dusk" || phase === "night" || overcastWeather;
+  const vignetteOpacity = clamp(
+    overcastWeather ? Math.max(kf.vignetteOpacity, 0.14) : kf.vignetteOpacity,
+    0,
+    0.58
+  );
+
+  return {
+    phase,
+    hour: Number(hour.toFixed(2)),
+    solarElevation: Number(solarElevation.toFixed(3)),
+    isNight: phase === "night" || hour < 5.3 || hour >= 20.0,
+    isWarmNight: phase === "dusk" || phase === "night" || hour < 6.0 || hour >= 17.4,
+    beamStart: rgbaStr(kf.beamR, kf.beamG, kf.beamB, kf.beamA * beamDamp),
+    beamEnd: rgbaStr(kf.beamR, kf.beamG, kf.beamB, 0),
+    ambientOverlay: rgbaStr(kf.ambR, kf.ambG, kf.ambB, kf.ambA + (overcastWeather ? 0.04 : 0)),
+    lampHalo,
+    lampIntensity: Number(lampIntensity.toFixed(2)),
+    vignetteOpacity: Number(vignetteOpacity.toFixed(2)),
+    beamSkew,
+    beamDepth,
+    weatherKind,
+  };
+}
+
+export function renderLivingLightingDefs(solarInput = "afternoon", opts = {}) {
+  const prof = getSolarLightingProfile(solarInput, opts);
+  const lite = Boolean(opts?.lite);
+  const disableSketch = Boolean(lite || opts?.disableSketch || opts?.reducedMotion);
+  const sketchFilter = disableSketch
+    ? ""
+    : `
+      <filter id="mc-fp-sketch" x="-3%" y="-3%" width="106%" height="106%">
+        <feTurbulence type="fractalNoise" baseFrequency="0.032" numOctaves="2" seed="7" result="noise" />
+        <feDisplacementMap in="SourceGraphic" in2="noise" scale="1.05" xChannelSelector="R" yChannelSelector="G" />
+      </filter>
+    `;
+  const furnShadowFilter = lite
+    ? ""
+    : `
+      <filter id="mc-fp-furn-shadow" x="-18%" y="-18%" width="136%" height="144%">
+        <feDropShadow dx="0" dy="2.2" stdDeviation="2.1" flood-color="var(--mc-fp-shadow)" flood-opacity="0.22" />
+      </filter>
+    `;
+
+  return `
+    <pattern id="mc-fp-paper-grain" width="64" height="64" patternUnits="userSpaceOnUse">
+      <rect width="64" height="64" fill="var(--mc-fp-paper)" />
+      <circle cx="9" cy="14" r="0.85" fill="var(--mc-fp-paper-grain)" />
+      <circle cx="31" cy="8" r="0.65" fill="var(--mc-fp-paper-grain)" />
+      <circle cx="52" cy="22" r="0.9" fill="var(--mc-fp-paper-grain)" />
+      <circle cx="18" cy="42" r="0.7" fill="var(--mc-fp-paper-grain)" />
+      <circle cx="46" cy="51" r="0.85" fill="var(--mc-fp-paper-grain)" />
+      <path d="M 4 28 Q 16 26.5 26 28.5 M 36 39 Q 48 37.5 60 39.5" fill="none" stroke="var(--mc-fp-paper-grain)" stroke-width="0.6" />
+    </pattern>
+    <linearGradient id="mc-fp-wall-shadow-top" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="var(--mc-fp-shadow)" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="var(--mc-fp-shadow)" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="mc-fp-wall-shadow-left" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="var(--mc-fp-shadow)" stop-opacity="0.11" />
+      <stop offset="100%" stop-color="var(--mc-fp-shadow)" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="mc-living-sunbeam-v" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="${prof.beamStart}" />
+      <stop offset="100%" stop-color="${prof.beamEnd}" />
+    </linearGradient>
+    <linearGradient id="mc-living-sunbeam-h" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="${prof.beamStart}" />
+      <stop offset="100%" stop-color="${prof.beamEnd}" />
+    </linearGradient>
+    <radialGradient id="mc-living-lamp-halo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="var(--mc-fp-lamp)" stop-opacity="0.52" />
+      <stop offset="52%" stop-color="var(--mc-fp-lamp-soft)" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="var(--mc-fp-lamp-soft)" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="mc-fp-vignette-grad" cx="50%" cy="50%" r="72%">
+      <stop offset="46%" stop-color="var(--mc-fp-vignette)" stop-opacity="0" />
+      <stop offset="100%" stop-color="var(--mc-fp-vignette)" stop-opacity="1" />
+    </radialGradient>
+    ${furnShadowFilter}
+    ${sketchFilter}
+  `;
+}
+
+export function renderLivingLightingOverlay(rooms = [], solarInput = "afternoon", vbW = 640, vbH = 440, lite = false, opts = {}) {
+  const prof = getSolarLightingProfile(solarInput, opts);
+  const beams = [];
+  const halos = [];
+
+  for (const room of rooms) {
+    for (const win of room?.windows || []) {
+      const x = Number(win?.x || 0);
+      const y = Number(win?.y || 0);
+      const w = Number(win?.w || 80);
+      const side = String(win?.side || "top");
+      const d = prof.beamDepth;
+      const sk = prof.beamSkew;
+      if (side === "top") {
+        beams.push(
+          `<polygon class="mc-living-beam" points="${x},${y} ${x + w},${y} ${r1(x + w + sk)},${r1(y + d)} ${r1(x + sk)},${r1(y + d)}" fill="url(#mc-living-sunbeam-v)" />`
+        );
+      } else if (side === "bottom") {
+        beams.push(
+          `<polygon class="mc-living-beam" points="${x},${y} ${x + w},${y} ${r1(x + w - sk)},${r1(y - d)} ${r1(x - sk)},${r1(y - d)}" fill="url(#mc-living-sunbeam-v)" />`
+        );
+      } else if (side === "left") {
+        beams.push(
+          `<polygon class="mc-living-beam" points="${x},${y} ${x},${y + w} ${r1(x + d)},${r1(y + w + sk * 0.5)} ${r1(x + d)},${r1(y + sk * 0.5)}" fill="url(#mc-living-sunbeam-h)" />`
+        );
+      } else if (side === "right") {
+        beams.push(
+          `<polygon class="mc-living-beam" points="${x},${y} ${x},${y + w} ${r1(x - d)},${r1(y + w + sk * 0.5)} ${r1(x - d)},${r1(y + sk * 0.5)}" fill="url(#mc-living-sunbeam-h)" />`
+        );
+      }
+    }
+
+    if (prof.lampHalo) {
+      for (const item of room?.furniture || []) {
+        const t = String(item?.type || "").toLowerCase();
+        if (t !== "lamp" && t !== "alchemy_desk") continue;
+        const cx = Number(item.x || 0) + Number(item.w || 22) * 0.5;
+        const cy = Number(item.y || 0) + Number(item.h || 22) * 0.5;
+        const radius = t === "lamp" ? 72 : 48;
+        const op = clamp(0.45 + prof.lampIntensity * 0.55, 0.45, 1).toFixed(2);
+        halos.push(
+          `<circle class="mc-living-lamp-glow${lite ? "" : " is-breathing"}" cx="${r1(cx)}" cy="${r1(cy)}" r="${radius}" fill="url(#mc-living-lamp-halo)" opacity="${op}" />`
+        );
+      }
+    }
+  }
+
+  const vignette =
+    prof.vignetteOpacity > 0.02
+      ? `<rect class="mc-living-vignette" x="0" y="0" width="${vbW}" height="${vbH}" fill="url(#mc-fp-vignette-grad)" opacity="${prof.vignetteOpacity}" />`
+      : "";
+
+  return `
+    <g class="mc-living-lighting" data-solar-phase="${esc(prof.phase)}" data-solar-hour="${prof.hour}" pointer-events="none">
+      <rect x="0" y="0" width="${vbW}" height="${vbH}" fill="${prof.ambientOverlay}" />
+      ${beams.join("")}
+      <g class="mc-living-lamp-layer">${halos.join("")}</g>
+      ${vignette}
+    </g>
+  `;
+}
+
+function buildWindowPaneBox(win) {
+  const x = Number(win?.x || 0);
+  const y = Number(win?.y || 0);
+  const span = Math.max(36, Number(win?.w || 80));
+  const side = String(win?.side || "top").toLowerCase();
+  if (side === "left") {
+    return { x: x - 24, y: y - 2, w: 28, h: span + 4, side, span, ox: x - 12, oy: y };
+  }
+  if (side === "right") {
+    return { x: x - 4, y: y - 2, w: 28, h: span + 4, side, span, ox: x + 12, oy: y };
+  }
+  if (side === "bottom") {
+    return { x: x - 2, y: y - 4, w: span + 4, h: 28, side, span, ox: x, oy: y + 12 };
+  }
+  return { x: x - 2, y: y - 24, w: span + 4, h: 28, side: "top", span, ox: x, oy: y - 12 };
+}
+
+export function renderWindowWeatherOverlay(rooms = [], weatherCode = "", solarInput = "afternoon", lite = false, vbW = 640, vbH = 440) {
+  const prof = getSolarLightingProfile(solarInput, { weatherCode });
+  const kind = classifyWeatherKind(weatherCode);
+
+  const windows = [];
+  for (const r of rooms) {
+    for (const w of r?.windows || []) {
+      windows.push(w);
+    }
+  }
+  const anchors = windows.length
+    ? windows
+    : [
+        { x: Math.round(vbW * 0.14), y: 20, w: Math.round(vbW * 0.18), side: "top" },
+        { x: Math.round(vbW * 0.66), y: 20, w: Math.round(vbW * 0.18), side: "top" },
+      ];
+
+  const clips = [];
+  const clippedGroups = [];
+  const staticCls = lite ? " is-static" : "";
+
+  anchors.forEach((win, wi) => {
+    const box = buildWindowPaneBox(win);
+    const clipId = `mc-win-pane-clip-${wi}`;
+    clips.push(
+      `<clipPath id="${clipId}"><rect x="${r1(box.x)}" y="${r1(box.y)}" width="${r1(box.w)}" height="${r1(box.h)}" rx="3" /></clipPath>`
+    );
+
+    const elems = [];
+    if (kind === "snow") {
+      const perWin = lite ? 3 : 6;
+      for (let i = 0; i < perWin; i += 1) {
+        const frac = (i + 0.5) / perWin;
+        const px = box.side === "left" || box.side === "right" ? box.ox + ((i % 2) * 5 - 2.5) : box.x + 4 + box.span * frac;
+        const py = box.side === "left" || box.side === "right" ? box.y + 4 + box.span * frac : box.oy + ((i % 2) * 4 - 2);
+        const rad = (1.5 + ((i + wi) % 3) * 0.65).toFixed(1);
+        const delay = (((wi * 3 + i) % 6) * 0.45).toFixed(2);
+        elems.push(
+          `<circle class="mc-win-snow-flake${staticCls}" cx="${r1(px)}" cy="${r1(py)}" r="${rad}" fill="var(--mc-surface-raised)" opacity="0.9" style="animation-delay:${delay}s" />`
+        );
+      }
+    } else if (kind === "rain" || kind === "storm") {
+      const perWin = lite ? 4 : 7;
+      if (kind === "storm" && !lite) {
+        elems.push(
+          `<rect class="mc-win-storm-flash" x="${r1(box.x)}" y="${r1(box.y)}" width="${r1(box.w)}" height="${r1(box.h)}" fill="var(--mc-fp-sun-cool)" opacity="0" style="animation-delay:${(wi * 1.9).toFixed(1)}s" />`
+        );
+      }
+      for (let i = 0; i < perWin; i += 1) {
+        const frac = (i + 0.5) / perWin;
+        const px = box.side === "left" || box.side === "right" ? box.ox : box.x + 4 + box.span * frac;
+        const py = box.side === "left" || box.side === "right" ? box.y + 4 + box.span * frac : box.oy - 4;
+        const delay = (((wi * 2 + i) % 5) * 0.22).toFixed(2);
+        elems.push(
+          `<line class="mc-win-rain-drop${staticCls}" x1="${r1(px)}" y1="${r1(py)}" x2="${r1(px - 3.6)}" y2="${r1(py + 10.5)}" stroke="var(--mc-map-distance)" stroke-width="1.35" stroke-linecap="round" opacity="0.76" style="animation-delay:${delay}s" />`
+        );
+      }
+    } else if (kind === "fog" || kind === "cloudy") {
+      const isFog = kind === "fog";
+      const cx1 = box.x + box.w * 0.34;
+      const cy1 = box.y + box.h * 0.52;
+      const cx2 = box.x + box.w * 0.68;
+      const cy2 = box.y + box.h * 0.44;
+      if (isFog) {
+        elems.push(
+          `<ellipse class="mc-win-fog${staticCls}" cx="${r1(cx1)}" cy="${r1(cy1)}" rx="${r1(Math.min(26, box.w * 0.38))}" ry="5.5" fill="var(--mc-surface-raised)" opacity="0.52" style="animation-delay:${(wi * 0.7).toFixed(1)}s" />`,
+          `<ellipse class="mc-win-fog${staticCls}" cx="${r1(cx2)}" cy="${r1(cy2 + 3)}" rx="${r1(Math.min(22, box.w * 0.32))}" ry="4.5" fill="var(--mc-surface-raised)" opacity="0.42" style="animation-delay:${(wi * 0.7 + 1.4).toFixed(1)}s" />`
+        );
+      } else {
+        elems.push(
+          `<g class="mc-win-cloud${staticCls}" opacity="0.62" style="animation-delay:${(wi * 0.9).toFixed(1)}s">
+             <circle cx="${r1(cx1 - 5)}" cy="${r1(cy1 + 1)}" r="4.8" fill="var(--mc-surface-raised)" />
+             <circle cx="${r1(cx1)}" cy="${r1(cy1 - 1.5)}" r="6" fill="var(--mc-surface-raised)" />
+             <circle cx="${r1(cx1 + 6)}" cy="${r1(cy1 + 1)}" r="4.5" fill="var(--mc-surface-raised)" />
+           </g>`,
+          `<g class="mc-win-cloud${staticCls}" opacity="0.46" style="animation-delay:${(wi * 0.9 + 2.1).toFixed(1)}s">
+             <circle cx="${r1(cx2 - 4)}" cy="${r1(cy2 + 1)}" r="4" fill="var(--mc-surface-raised)" />
+             <circle cx="${r1(cx2 + 2)}" cy="${r1(cy2 - 0.8)}" r="4.8" fill="var(--mc-surface-raised)" />
+           </g>`
+        );
+      }
+    } else if (prof.isNight) {
+      const starCount = lite ? 2 : 4;
+      for (let i = 0; i < starCount; i += 1) {
+        const frac = (i + 0.6) / (starCount + 0.3);
+        const sx = box.x + 5 + (box.w - 10) * frac;
+        const sy = box.y + 6 + ((i * 7 + wi * 3) % Math.max(8, Math.round(box.h - 12)));
+        const delay = (((wi * 2 + i) % 5) * 0.55).toFixed(2);
+        elems.push(
+          `<circle class="mc-win-star${staticCls}" cx="${r1(sx)}" cy="${r1(sy)}" r="${(1.1 + (i % 2) * 0.55).toFixed(1)}" fill="var(--mc-fp-sun)" opacity="0.82" style="animation-delay:${delay}s" />`
+        );
+      }
+      if (wi === 0) {
+        const mx = r1(box.x + box.w * 0.78);
+        const my = r1(box.y + box.h * 0.44);
+        elems.push(
+          `<path class="mc-win-moon" d="M ${mx} ${r1(my - 4.5)} A 4.5 4.5 0 1 0 ${mx} ${r1(my + 4.5)} A 3.4 3.4 0 1 1 ${mx} ${r1(my - 4.5)} Z" fill="var(--mc-fp-sun)" opacity="0.88" />`
+        );
+      }
+    } else {
+      // Clear daylight dust motes gently drifting near sunlit panes
+      const mx = box.side === "left" ? win.x + 22 : box.side === "right" ? win.x - 22 : win.x + box.span * 0.5;
+      const my = box.side === "left" || box.side === "right" ? win.y + box.span * 0.5 : box.side === "bottom" ? win.y - 22 : win.y + 24;
+      elems.push(
+        `<circle class="mc-win-sun-mote${staticCls}" cx="${r1(mx)}" cy="${r1(my)}" r="2.1" fill="var(--mc-fp-sun)" opacity="0.56" style="animation-delay:${(wi * 0.6).toFixed(1)}s" />`
+      );
+      clippedGroups.push(`<g class="mc-win-sun-mote-group">${elems.join("")}</g>`);
+      return;
+    }
+
+    clippedGroups.push(
+      `<g class="mc-win-clipped-pane" clip-path="url(#${clipId})">${elems.join("")}</g>`
+    );
+  });
+
+  const moodClass =
+    kind === "snow"
+      ? "is-snow"
+      : kind === "rain" || kind === "storm"
+      ? "is-rain"
+      : kind === "fog"
+      ? "is-fog"
+      : kind === "cloudy"
+      ? "is-cloudy"
+      : prof.isNight
+      ? "is-night-sky"
+      : "is-sunny";
+
+  return `
+    <g class="mc-exterior-weather mc-window-weather ${moodClass}" data-weather-kind="${esc(kind)}" pointer-events="none">
+      <defs>${clips.join("")}</defs>
+      ${clippedGroups.join("")}
+    </g>
+  `;
+}
+
+// ==================== 3. 门洞路径平滑步行 & 并肩陪伴真头像 ====================
+
+function getDoorPortalPoints(room) {
+  const d = room?.door;
+  if (!d || !Number.isFinite(Number(d.x)) || !Number.isFinite(Number(d.y))) return null;
+  const r = Number(d.radius) || 24;
+  const ori = String(d.orientation || "bottom");
+  const x = Number(d.x);
+  const y = Number(d.y);
+  if (ori === "top") {
+    return { inner: { x: x + r * 0.5, y: y + 10 }, outer: { x: x + r * 0.5, y: y - 10 } };
+  }
+  if (ori === "bottom") {
+    return { inner: { x: x + r * 0.5, y: y - 10 }, outer: { x: x + r * 0.5, y: y + 10 } };
+  }
+  if (ori === "left") {
+    return { inner: { x: x + 10, y: y + r * 0.5 }, outer: { x: x - 10, y: y + r * 0.5 } };
+  }
+  return { inner: { x: x - 10, y: y + r * 0.5 }, outer: { x: x + 10, y: y + r * 0.5 } };
+}
+
+/**
+ * 构建房间间沿门洞与过道的自然步行路点：避免直接斜穿实体墙体。
+ */
+export function computeDoorwayWaypoints(fromRoom, toRoom, fromPt, toPt) {
+  if (!fromPt || !toPt) return [];
+  const pts = [{ x: Number(fromPt.x), y: Number(fromPt.y) }];
+  if (fromRoom && toRoom && fromRoom.room_id !== toRoom.room_id) {
+    const pFrom = getDoorPortalPoints(fromRoom);
+    const pTo = getDoorPortalPoints(toRoom);
+    if (pFrom) {
+      pts.push(pFrom.inner, pFrom.outer);
+    }
+    if (pFrom && pTo) {
+      const dx = Math.abs(pFrom.outer.x - pTo.outer.x);
+      const dy = Math.abs(pFrom.outer.y - pTo.outer.y);
+      if (dx > 28 && dy > 28) {
+        pts.push({ x: (pFrom.outer.x + pTo.outer.x) * 0.5, y: pFrom.outer.y });
+        pts.push({ x: (pFrom.outer.x + pTo.outer.x) * 0.5, y: pTo.outer.y });
+      }
+    }
+    if (pTo) {
+      pts.push(pTo.outer, pTo.inner);
+    }
+  }
+  pts.push({ x: Number(toPt.x), y: Number(toPt.y) });
+  return pts;
+}
+
+export function computeSideBySideUserAnchor(room, rolePos, vbW = 640, vbH = 440) {
+  const rx = Number(rolePos?.x ?? vbW * 0.5);
+  const ry = Number(rolePos?.y ?? vbH * 0.5);
+  const offsetX = 36;
+  const offsetY = 4;
+  if (room && Number.isFinite(room.x) && Number.isFinite(room.w)) {
+    const minX = room.x + 20;
+    const maxX = room.x + room.w - 20;
+    const minY = room.y + 22;
+    const maxY = room.y + room.h - 22;
+    const preferRight = rx + offsetX <= maxX ? rx + offsetX : rx - offsetX;
+    return {
+      x: clamp(preferRight, minX, maxX),
+      y: clamp(ry + offsetY, minY, maxY),
+    };
+  }
+  return {
+    x: clamp(rx + offsetX, 26, vbW - 26),
+    y: clamp(ry + offsetY, 26, vbH - 26),
+  };
+}
+
+export function renderSideBySideUserAvatarSvg({ userAnchor, userAvatarSrc = "", userAvatarMode = "auto_qq" } = {}) {
+  if (!userAnchor) return "";
+  const cleanSrc = userAvatarMode === "initials" ? "" : String(userAvatarSrc || "").trim();
+  const inner = cleanSrc
+    ? `<image id="mc-indoor-user-avatar-img" href="${esc(cleanSrc)}" x="-14" y="-14" width="28" height="28" preserveAspectRatio="xMidYMid slice" clip-path="url(#mc-indoor-user-avatar-clip)" />`
+    : `<text text-anchor="middle" dy="4.2" fill="var(--mc-on-solid)" font-size="11" font-weight="700" font-family="var(--mc-font-serif)">你</text>`;
+  return `
+    <g class="mc-indoor-user-avatar" id="mc-indoor-user-avatar" pointer-events="none" transform="translate(${userAnchor.x.toFixed(1)}, ${userAnchor.y.toFixed(1)})">
+      <circle r="18" fill="var(--mc-ok)" opacity="0.18" />
+      <circle r="14.5" fill="var(--mc-ok)" stroke="var(--mc-surface-raised)" stroke-width="2.4" />
+      ${inner}
+      <rect x="-18" y="17" width="36" height="14" rx="7" fill="var(--mc-surface-raised)" stroke="var(--mc-ok)" stroke-width="0.9" />
+      <text text-anchor="middle" y="27" fill="var(--mc-ok-ink)" font-size="8.5" font-weight="600">陪伴中</text>
+    </g>
+  `;
+}
+
+export function attachIndoorUserAvatarFallback(svgEl) {
+  if (!svgEl) return;
+  const img = svgEl.querySelector("#mc-indoor-user-avatar-img");
+  if (!img) return;
+  img.addEventListener(
+    "error",
+    () => {
+      const parent = img.parentNode;
+      if (!parent) return;
+      img.remove();
+      const t = document.createElementNS("http://www.w3.org/2000/svg", "text");
+      t.setAttribute("text-anchor", "middle");
+      t.setAttribute("dy", "4.2");
+      t.setAttribute("fill", "var(--mc-on-solid)");
+      t.setAttribute("font-size", "11");
+      t.setAttribute("font-weight", "700");
+      t.textContent = "你";
+      parent.insertBefore(t, parent.querySelector("rect"));
+    },
+    { once: true }
+  );
+}

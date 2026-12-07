@@ -1,0 +1,740 @@
+"""Real AI Scene Art Generation, Hybrid AI Map/Floorplan Art Studio, Mask Inpainting,
+Companion Life-Photo Auto-Sync & Photo Pin Storage Bridge.
+
+Strictly lives in ``bridges/`` (outside ``core/``) so ``core/`` stays 100%
+free of host/sibling plugin coupling.
+
+Capabilities:
+1. On-demand AI Scene Art Generation (``POST /api/scene/generate-art``):
+   - Integrates with ``astrbot_plugin_private_companion`` (``qzone_life_images`` /
+     native ``image`` extension), ``astrbot_plugin_nai_image``, OR standalone
+     OpenAI-compatible image APIs (Image2 / Imagen / GPT-Image / Flux / Seedream).
+   - Disk-caches generated high-res illustrations under ``data/scene_art/``.
+2. Hybrid AI Illustrated Floorplan & Vector Atlas Studio:
+   - Generates top-down architectural floorplans & pictorial vector maps with
+     strict spatial-quadrant prompts (``NO text labels``), permanently cached
+     under ``data/map_art/``.
+   - Supports Reference-Image Generation (1–3 user refs + optional SVG structure
+     reference + adjustable strength ``0.25–0.90``).
+   - Supports Interactive Mask Inpainting (``POST /api/world/backdrop/edit``)
+     via native mask-edit API OR reference-edit + Pillow Gaussian-feathered
+     compositing (guaranteeing 100% pixel preservation in unmasked zones).
+   - Supports Custom DIY Backdrop Upload (PNG/JPEG/WebP <= 8 MiB, magic-byte
+     verified, SVG/XSS rejected, EXIF stripped) and 8-version History & Revert.
+3. Zero-Cost Companion Life-Photo Auto-Sync & Local Photo Pins.
+4. Platform-Agnostic Private Chat Scene Sync (``POST /api/scene/sync-chat`` +
+   backward-compatible ``/api/scene/sync-qq`` alias).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import hashlib
+import inspect
+import io
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+try:
+    from PIL import Image, ImageFilter, ImageOps
+except Exception:  # pragma: no cover
+    Image = None  # type: ignore[assignment]
+    ImageFilter = None  # type: ignore[assignment]
+    ImageOps = None  # type: ignore[assignment]
+
+try:
+    from ...core.art_review_gate import ArtVisionReviewGate
+    from ...core.map_service import (
+        MapCompanionService,
+        normalize_scene_auto_cooldown,
+        normalize_scene_auto_daily_limit,
+    )
+    from ...core.photo_autonomy import (
+        find_duplicate_photo_pin,
+        format_photo_pin_caption,
+        load_photo_pin_meta_map,
+        resolve_photo_pin_coords,
+    )
+    from ...core.proxy_config import get_configured_proxy, http_get_bytes, normalize_bypass_domains, resolve_effective_proxy
+    from ...core.sleep_sync import is_companion_sleeping
+    from ...core.world_models import DEFAULT_ROLE_ID, IndoorSpace, PlaceNode, SceneSnapshot, World, utc_now_iso
+except ImportError:
+    from core.art_review_gate import ArtVisionReviewGate
+    from core.map_service import (
+        MapCompanionService,
+        normalize_scene_auto_cooldown,
+        normalize_scene_auto_daily_limit,
+    )
+    from core.photo_autonomy import (
+        find_duplicate_photo_pin,
+        format_photo_pin_caption,
+        load_photo_pin_meta_map,
+        resolve_photo_pin_coords,
+    )
+    from core.proxy_config import get_configured_proxy, http_get_bytes, normalize_bypass_domains, resolve_effective_proxy
+    from core.sleep_sync import is_companion_sleeping
+    from core.world_models import DEFAULT_ROLE_ID, IndoorSpace, PlaceNode, SceneSnapshot, World, utc_now_iso
+
+from ..avatar_bridge import detect_avatar_image_format, sanitize_role_slug, validate_avatar_filename
+from ..companion_bridge import (
+    PLUGIN_ID,
+    discover_private_companion_api,
+    invoke_external_album_image_registration,
+)
+
+logger = logging.getLogger(__name__)
+
+MAX_PHOTO_UPLOAD_BYTES = 8 * 1024 * 1024
+MAX_BACKDROP_UPLOAD_BYTES = MAX_PHOTO_UPLOAD_BYTES
+MAX_BACKDROP_HISTORY = 8
+MAX_REFERENCE_IMAGES = 3
+MAX_CUSTOM_NOTE_CHARS = 500
+MAX_PROMPT_OVERRIDE_CHARS = 2200
+MAX_NEGATIVE_PROMPT_CHARS = 1200
+SCENE_PROMPT_LLM_TIMEOUT_S = 90.0
+SUPPORTED_SCENE_ASPECT_RATIOS: tuple[str, ...] = ("16:9", "3:2", "4:3", "1:1", "3:4")
+SCENE_ASPECT_RATIO_DIMENSIONS: dict[str, tuple[int, int]] = {
+    "16:9": (1344, 768),
+    "3:2": (1216, 832),
+    "4:3": (1152, 896),
+    "1:1": (1024, 1024),
+    "3:4": (896, 1152),
+}
+
+
+def resolve_aspect_ratio_dimensions(aspect_ratio: str) -> tuple[str, int, int]:
+    """Normalize scene aspect ratio to canonical tag and exact 64px-aligned 1MP (width, height)."""
+    clean = str(aspect_ratio or "").strip()
+    if clean not in SCENE_ASPECT_RATIO_DIMENSIONS:
+        clean = "16:9"
+    w, h = SCENE_ASPECT_RATIO_DIMENSIONS[clean]
+    return clean, w, h
+
+
+def infer_aspect_ratio_from_size(width: int, height: int) -> str:
+    """Infer nearest supported aspect ratio label from image pixel dimensions."""
+    if not width or not height or width <= 0 or height <= 0:
+        return ""
+    target = width / height
+    best_key = "16:9"
+    best_err = float("inf")
+    for key, (rw, rh) in SCENE_ASPECT_RATIO_DIMENSIONS.items():
+        err = abs(target - (rw / rh))
+        if err < best_err:
+            best_err = err
+            best_key = key
+    return best_key
+SUPPORTED_PROMPT_MODES: tuple[str, ...] = ("blend_scene", "custom_priority", "raw_nai_tags")
+SUPPORTED_NAI_MODELS: tuple[dict[str, Any], ...] = (
+    {"id": "", "label": "跟随 NAI 插件设置", "curated": False, "version": "auto"},
+    {"id": "nai-diffusion-5-curated", "label": "NovelAI V5 Curated · 清爽日常推荐", "curated": True, "version": "v5"},
+    {"id": "nai-diffusion-5-full", "label": "NovelAI V5 Full · 全量精细", "curated": False, "version": "v5"},
+    {"id": "nai-diffusion-4-5-curated", "label": "NovelAI V4.5 Curated · 清爽日常", "curated": True, "version": "v4.5"},
+    {"id": "nai-diffusion-4-5-full", "label": "NovelAI V4.5 Full · 全量精细", "curated": False, "version": "v4.5"},
+    {"id": "nai-diffusion-4-curated", "label": "NovelAI V4 Curated · 清爽经典", "curated": True, "version": "v4"},
+    {"id": "nai-diffusion-4-full", "label": "NovelAI V4 Full · 全量经典", "curated": False, "version": "v4"},
+)
+_SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{4,96}$")
+_MARKER_NAME_RE = re.compile(r"^[0-9a-f]{64}\.(?:png|jpg|webp|gif|bin)$")
+_UNSAFE_MARKUP_RE = re.compile(rb"<\s*(?:svg|html|script|!doctype|\?xml)\b", re.IGNORECASE)
+_CJK_RE = re.compile(r"[\u3400-\u9fff]")
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]{2,}")
+_NSFW_TAG_RE = re.compile(
+    r"(?:\b(?:nsfw|explicit|rating\s*:\s*(?:explicit|questionable)|nude|naked|nipples|pussy|penis|"
+    r"sex|hentai|ecchi|uncensored|lewd|topless|lingerie|erotic|r-?18)\b|色情|裸体|裸露|露点|无遮挡|涩图|成人向|情色)",
+    re.IGNORECASE,
+)
+_WEATHER_OVERRIDE_RE = re.compile(
+    r"(?:飘雪|细雪|大雪|下雪|暴雪|雪景|细雨|小雨|大雨|阵雨|暴雨|下雨|雨景|雨滴|薄雾|大雾|起雾|雾气|阴天|多云|放晴|晴空|阳光明媚|雷阵雨|打雷|微风|狂风|"
+    r"\b(?:snow(?:ing|y|fall|flakes?)?|rain(?:ing|y|drops?)?|drizzle|fog(?:gy)?|mist(?:y)?|storm(?:y)?|thunder|overcast|cloudy|sunny|clear\s+sky)\b)",
+    re.IGNORECASE,
+)
+_LIGHTING_OVERRIDE_RE = re.compile(
+    r"(?:黄昏|日落|夕阳|落日|夕照|逆光|黎明|破晓|清晨|早晨|朝阳|正午|午后|夜晚|夜景|深夜|月光|星夜|星空|蓝调|暮色|暖黄|室内光|台灯|落地灯|烛光|霓虹|柔和光|侧光|暗调|明亮|"
+    r"\b(?:sunset|dusk|golden\s+hour|backlit|backlight|sunrise|dawn|morning\s+light|noon|night(?:time)?|midnight|moonlight|starlight|twilight|blue\s+hour|warm\s+(?:indoor\s+)?light(?:ing)?|lamp\s*light|candlelight|neon)\b)",
+    re.IGNORECASE,
+)
+_FRAMING_OVERRIDE_RE = re.compile(
+    r"(?:特写|近景|中景|半身|全身|远景|拉远|广角|俯拍|仰拍|平视|背影|侧脸|正脸|精简构图|留白|极简|微距|镜头|构图|景别|"
+    r"\b(?:close-?up|medium\s+shot|wide\s+shot|long\s+shot|full\s+body|half\s+body|portrait|zoom\s+out|pull\s+back|aerial|top-?down|low\s+angle|high\s+angle|minimalist\s+composition|camera\s+angle)\b)",
+    re.IGNORECASE,
+)
+_LLM_REFUSAL_RE = re.compile(
+    r"(?:\b(?:i\s+cannot|i\s+can't|i\s+am\s+sorry|i'm\s+sorry|as\s+an\s+ai|cannot\s+comply|cannot\s+fulfill|"
+    r"cannot\s+generate|cannot\s+create|unable\s+to\s+assist|violat(?:es?|ing)\s+(?:our\s+)?(?:content|safety)|"
+    r"safety\s+guidelines|content\s+policy|explicit\s+content|sexually\s+explicit|inappropriate\s+content)\b|"
+    r"抱歉|无法满足|无法生成|无法提供|无法协助|不便生成|违反.*(?:政策|规范|准则)|安全规范|敏感内容|作为.*(?:人工智能|模型))",
+    re.IGNORECASE,
+)
+_LLM_PREFIX_RE = re.compile(
+    r"^(?:prompt|visual\s*cues?|scene\s*cues?|refined\s*prompt|output|result|提示词|画面描述|视觉提示词)\s*[:：\-]\s*",
+    re.IGNORECASE,
+)
+
+
+def _normalize_prompt_mode(raw: Any) -> str:
+    val = str(raw or "blend_scene").strip().lower()
+    return val if val in SUPPORTED_PROMPT_MODES else "blend_scene"
+
+
+def _normalize_negative_prompt(text: Any, *, max_chars: int = MAX_NEGATIVE_PROMPT_CHARS) -> str:
+    raw = str(text or "")
+    cleaned = re.sub(r"[\r\n\t]+", " ", raw)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned[:max_chars]
+
+
+def _extract_concise_en_appearance(raw_hint: Any, *, max_chars: int = 200) -> str:
+    """Extract ONLY concise English visual appearance tags (never dump a long Chinese bio!)."""
+    text = str(raw_hint or "").strip()
+    if not text:
+        return ""
+    tokens = re.split(r"[,，;；\n。|]+", text)
+    picked: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        part = tok.strip()
+        if not part:
+            continue
+        # Strip parenthetical CJK notes inside mixed tags
+        part = re.sub(r"[（(][^()（）]*[\u3400-\u9fff][^()（）]*[)）]", "", part).strip()
+        if not part or _CJK_RE.search(part):
+            continue
+        if not _ASCII_LETTER_RE.search(part):
+            continue
+        key = part.lower()
+        if key not in seen:
+            seen.add(key)
+            picked.append(part)
+    return ", ".join(picked)[:max_chars].strip(" ,;")
+
+
+def _normalize_custom_note(text: Any, *, max_chars: int = MAX_CUSTOM_NOTE_CHARS) -> str:
+    raw = str(text or "")
+    cleaned = re.sub(r"[\r\n\t]+", " ", raw)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned[:max_chars]
+
+
+def _sanitize_llm_visual_cues(raw: Any, *, max_chars: int = 460) -> str:
+    """Clean LLM output into pure comma-separated visual cues without meta-chatter."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    # Strip markdown code fences if wrapped
+    text = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", text)
+    text = re.sub(r"\s*```$", "", text).strip()
+    if _LLM_REFUSAL_RE.search(text):
+        return ""
+    lines = [ln.strip().lstrip("-*•·0123456789.) ").strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    filtered: list[str] = []
+    for ln in lines:
+        low = ln.lower()
+        if low.startswith(("here is", "here's", "sure,", "certainly", "note:", "explanation:", "negative prompt")):
+            continue
+        cleaned_ln = _LLM_PREFIX_RE.sub("", ln).strip().strip('"\'“”`')
+        if cleaned_ln and not _LLM_REFUSAL_RE.search(cleaned_ln):
+            filtered.append(cleaned_ln)
+    if not filtered:
+        return ""
+    merged = ", ".join(filtered)
+    merged = re.sub(r"\s*,\s*,+\s*", ", ", merged)
+    merged = re.sub(r"\s{2,}", " ", merged).strip(" ,;.")
+    if len(merged) < 3:
+        return ""
+    return merged[:max_chars]
+_IMAGE_EXTS: tuple[tuple[str, str], ...] = (
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("webp", "image/webp"),
+)
+
+_FURNITURE_EN: dict[str, str] = {
+    "sofa": "cozy fabric sofa",
+    "bed": "comfortable bed with soft bedding",
+    "desk": "wooden study desk with chair",
+    "bookshelf": "tall wooden bookshelf",
+    "dining_table": "wooden dining table with chairs",
+    "kitchen_counter": "kitchen counter with sink and stove",
+    "armchair": "reading armchair",
+    "plant": "potted indoor greenery plant",
+    "rug": "woven area rug",
+    "piano": "upright acoustic piano",
+    "easel": "wooden painting easel",
+    "tea_table": "low wooden tea table with cushions",
+    "alchemy_desk": "arcane alchemy workbench with glass vials",
+    "telescope": "brass astronomical telescope",
+    "lamp": "warm floor lamp",
+    "window": "wide sunlit window",
+}
+
+_TERRAIN_PROMPT_HINTS: dict[str, str] = {
+    "coastal": "sunlit coastal harbor bay with turquoise shoreline, gentle waves, sandy promenade and warm seaside district",
+    "courtyard": "serene traditional East Asian water-town with stone canals, willow trees, bamboo groves and tiled courtyards",
+    "urban": "refined modern riverside city blocks with tree-lined avenues, parks, bridges and art districts",
+    "campus": "bright university campus town with tree-lined walkways, sports field, gardens and cozy cafe street",
+    "fantasy": "floating celestial islands above soft clouds with stone bridges, glowing starlight paths and ancient gardens",
+    "atelier": "pastoral hilltop town with winding garden paths, cypress trees, stone plazas and art studios",
+}
+
+
+def _weather_bucket(code: str) -> str:
+    c = str(code or "clear").strip().lower()
+    if "snow" in c:
+        return "snow"
+    if "storm" in c or "thunder" in c:
+        return "storm"
+    if "rain" in c or "drizzle" in c:
+        return "rain"
+    if "fog" in c or "mist" in c:
+        return "fog"
+    if "cloud" in c or "overcast" in c:
+        return "cloudy"
+    return "clear"
+
+
+def _time_bucket(solar_phase: str) -> str:
+    s = str(solar_phase or "afternoon").strip().lower()
+    if s in ("dawn", "morning"):
+        return "morning"
+    if s in ("dusk", "blue_hour"):
+        return "dusk"
+    if s == "night":
+        return "night"
+    return "afternoon"
+
+
+def _derive_transit_phase(transit: Mapping[str, Any] | None) -> str:
+    if not isinstance(transit, Mapping):
+        return ""
+    explicit = str(transit.get("transit_phase") or "").strip().lower()
+    if explicit in ("boarding", "cruise", "landing", "en_route"):
+        return explicit
+    mode = str(transit.get("mode") or "walk").strip().lower()
+    if mode == "flight":
+        try:
+            prog = float(transit.get("progress", 0.0) or 0.0)
+        except Exception:
+            prog = 0.5
+        if prog < 0.12:
+            return "boarding"
+        if prog > 0.88:
+            return "landing"
+        return "cruise"
+    return "en_route"
+
+
+def _extract_scene_signature_parts(snapshot: SceneSnapshot | Mapping[str, Any]) -> dict[str, str]:
+    """Extract canonical ``(place_id, room_id, mood_label, time_period, transit_bucket)`` parts from snapshot."""
+    if isinstance(snapshot, SceneSnapshot):
+        role_id = str(snapshot.role_id or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
+        place_id = str(snapshot.place_id or "").strip()
+        room_id = str(snapshot.room_id or "").strip()
+        live_mood = snapshot.live_mood if isinstance(snapshot.live_mood, Mapping) else {}
+        mood_label = str(live_mood.get("mood_label") or snapshot.mood_label or snapshot.mood or "").strip()
+        solar = str(snapshot.solar_phase or "afternoon").strip()
+        weather_code = str((snapshot.weather or {}).get("code") or "clear").strip()
+        status = str(snapshot.status or "staying").strip().lower()
+        transit = snapshot.transit if isinstance(snapshot.transit, Mapping) else None
+    else:
+        role_id = str(snapshot.get("role_id") or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
+        place_id = str(snapshot.get("place_id") or "").strip()
+        room_id = str(snapshot.get("room_id") or "").strip()
+        live_mood = snapshot.get("live_mood") if isinstance(snapshot.get("live_mood"), Mapping) else {}
+        mood_label = str(
+            live_mood.get("mood_label")
+            or snapshot.get("mood_label")
+            or snapshot.get("mood")
+            or ""
+        ).strip()
+        solar = str(snapshot.get("solar_phase") or "afternoon").strip()
+        weather_code = str(((snapshot.get("weather") or {}).get("code")) or "clear").strip()
+        status = str(snapshot.get("status") or "staying").strip().lower()
+        transit = snapshot.get("transit") if isinstance(snapshot.get("transit"), Mapping) else None
+
+    time_period = _time_bucket(solar)
+    transit_mode = ""
+    to_place_id = ""
+    transit_phase = ""
+    transit_bucket = ""
+    if status == "commuting" and isinstance(transit, Mapping):
+        transit_mode = str(transit.get("mode") or "walk").strip().lower()
+        to_place_id = str(transit.get("to_place_id") or "").strip()
+        transit_phase = _derive_transit_phase(transit)
+        transit_bucket = f"transit:{transit_mode}:{transit_phase}:{to_place_id}"
+        signature = f"{place_id}|{room_id}|{mood_label}|{time_period}|{transit_bucket}"
+    else:
+        signature = f"{place_id}|{room_id}|{mood_label}|{time_period}"
+    return {
+        "role_id": role_id,
+        "place_id": place_id,
+        "room_id": room_id,
+        "mood_label": mood_label,
+        "solar_phase": solar,
+        "time_period": time_period,
+        "weather_code": weather_code,
+        "status": status,
+        "transit_mode": transit_mode,
+        "to_place_id": to_place_id,
+        "transit_phase": transit_phase,
+        "transit_bucket": transit_bucket,
+        "signature": signature,
+    }
+
+
+def build_scene_signature(snapshot: SceneSnapshot | Mapping[str, Any]) -> str:
+    """Return canonical scene signature (transit-aware when commuting)."""
+    return _extract_scene_signature_parts(snapshot)["signature"]
+
+
+def _scene_cache_key(
+    role_id: str,
+    place_id: str,
+    solar_phase: str,
+    weather_code: str,
+    *,
+    room_id: str = "",
+    mood_label: str = "",
+    transit_bucket: str = "",
+) -> str:
+    tb = str(transit_bucket or "").strip()
+    if tb:
+        raw = (
+            f"{role_id}|{place_id}|{str(room_id or '').strip()}|"
+            f"{str(mood_label or '').strip()}|{_time_bucket(solar_phase)}|{_weather_bucket(weather_code)}|{tb}"
+        )
+    else:
+        raw = (
+            f"{role_id}|{place_id}|{str(room_id or '').strip()}|"
+            f"{str(mood_label or '').strip()}|{_time_bucket(solar_phase)}|{_weather_bucket(weather_code)}"
+        )
+    digest = hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:20]
+    return f"sc_{sanitize_role_slug(role_id)[:16]}_{digest}"
+
+
+def _quadrant_label(nx: float, ny: float) -> str:
+    """Convert normalized [0..1, 0..1] coordinates into spatial quadrant phrasing."""
+    horiz = "left" if nx < 0.36 else ("right" if nx > 0.64 else "center")
+    vert = "top" if ny < 0.36 else ("bottom" if ny > 0.64 else "middle")
+    if vert == "middle" and horiz == "center":
+        return "center"
+    if vert == "middle":
+        return f"middle-{horiz}"
+    if horiz == "center":
+        return f"{vert}-center"
+    return f"{vert}-{horiz}"
+
+
+def _make_inline_preview(data: bytes, mime_type: str, *, max_dim: int = 1280) -> tuple[bytes, str]:
+    if len(data) <= 550 * 1024 or Image is None:
+        return data, mime_type
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            if ImageOps is not None:
+                img = ImageOps.exif_transpose(img)
+            img.thumbnail((max_dim, max_dim))
+            out = io.BytesIO()
+            img.convert("RGB").save(out, format="JPEG", quality=86, optimize=True)
+            return out.getvalue(), "image/jpeg"
+    except Exception:
+        return data, mime_type
+
+
+def _safe_marker_name(value: Any) -> str:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        if len(raw) > 96:
+            return ""
+        try:
+            text = raw.decode("ascii")
+        except UnicodeDecodeError:
+            return ""
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return ""
+    return text if _MARKER_NAME_RE.fullmatch(text) else ""
+
+
+def decode_image_input(
+    *,
+    raw_bytes: bytes | None = None,
+    base64_str: str | None = None,
+    data_url: str | None = None,
+    filename: str | None = None,
+    max_bytes: int = MAX_PHOTO_UPLOAD_BYTES,
+) -> bytes:
+    """Decode image bytes from raw bytes, base64 string, or data URL with strict size guard."""
+    if filename:
+        validate_avatar_filename(filename)
+    if raw_bytes is not None:
+        payload = bytes(raw_bytes)
+        if not payload or len(payload) > max_bytes:
+            raise ValueError("图片为空或超过 8 MB 大小上限，请压缩后再试。")
+        return payload
+
+    raw_b64 = ""
+    if data_url:
+        text = str(data_url).strip()
+        if "," not in text or ";base64," not in text.lower():
+            raise ValueError("图片数据格式无效，仅支持 PNG / JPEG / WebP 图片。")
+        header = text.split(",", 1)[0].lower()
+        if "svg" in header or "html" in header or "javascript" in header:
+            raise ValueError("出于安全限制，不支持上传 SVG 或脚本类图片，请选择 PNG / JPEG / WebP。")
+        raw_b64 = text.split(",", 1)[1].strip()
+    elif base64_str:
+        raw_b64 = str(base64_str).strip()
+
+    if not raw_b64:
+        raise ValueError("未收到图片内容，请重新选择图片。")
+    max_b64 = ((max_bytes + 2) // 3) * 4 + 2048
+    if len(raw_b64) > max_b64:
+        raise ValueError("图片超过 8 MB 大小上限，请压缩后再上传。")
+    try:
+        payload = base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("图片数据解码失败，请重新选择图片。") from exc
+    if not payload or len(payload) > max_bytes:
+        raise ValueError("图片为空或超过 8 MB 大小上限。")
+    return payload
+
+
+def sanitize_and_strip_exif(
+    payload: bytes,
+    *,
+    filename: str | None = None,
+    max_bytes: int = MAX_PHOTO_UPLOAD_BYTES,
+) -> tuple[bytes, str, str]:
+    """Validate magic bytes, reject SVG/HTML/XSS payloads, normalize orientation & strip EXIF."""
+    if filename:
+        validate_avatar_filename(filename)
+    if not payload or len(payload) > max_bytes:
+        raise ValueError("图片为空或超过 8 MB 大小上限。")
+    head = payload[:512].lstrip()
+    if _UNSAFE_MARKUP_RE.search(head):
+        raise ValueError("出于安全限制，不支持 SVG / HTML / XML 等含脚本风险的文件。")
+    detected = detect_avatar_image_format(payload)
+    if detected is None:
+        raise ValueError("仅支持 PNG、JPEG 或 WebP 格式图片（已校验文件头魔数）。")
+    mime, ext = detected
+
+    if Image is None:
+        return payload, mime, ext
+
+    try:
+        with Image.open(io.BytesIO(payload)) as img:
+            img.load()
+            if ImageOps is not None:
+                img = ImageOps.exif_transpose(img)
+            # Rebuild a clean image without EXIF / ICC / text chunks
+            out = io.BytesIO()
+            if ext == "jpg":
+                clean = img.convert("RGB")
+                clean.save(out, format="JPEG", quality=92, optimize=True)
+                return out.getvalue(), "image/jpeg", "jpg"
+            if ext == "webp":
+                clean = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+                clean.save(out, format="WEBP", quality=90, method=4)
+                return out.getvalue(), "image/webp", "webp"
+            clean = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+            clean.save(out, format="PNG", optimize=True)
+            return out.getvalue(), "image/png", "png"
+    except Exception as exc:
+        raise ValueError(f"图片文件已损坏或无法解析：{exc}") from exc
+
+
+def describe_mask_region(mask_bytes: bytes) -> str:
+    """Describe the white painted mask region spatially for reference-edit prompts."""
+    if Image is None:
+        return "the marked region"
+    try:
+        with Image.open(io.BytesIO(mask_bytes)) as raw_mask:
+            gray = raw_mask.convert("L")
+            w, h = gray.size
+            if w <= 0 or h <= 0:
+                return "the marked region"
+            binary = gray.point(lambda p: 255 if p >= 128 else 0)
+            bbox = binary.getbbox()
+            if bbox is None:
+                return "the marked region"
+            x0, y0, x1, y1 = bbox
+            cx = (x0 + x1) / (2.0 * w)
+            cy = (y0 + y1) / (2.0 * h)
+            quad = _quadrant_label(cx, cy)
+            area_pct = int(round(((x1 - x0) * (y1 - y0)) / max(1.0, float(w * h)) * 100.0))
+            return f"the {quad} area (roughly {max(1, min(100, area_pct))}% of the canvas)"
+    except Exception:
+        return "the marked region"
+
+
+def composite_masked_edit(
+    base_bytes: bytes,
+    edited_bytes: bytes,
+    mask_bytes: bytes,
+    *,
+    feather_px: int = 10,
+) -> bytes:
+    """Blend ``edited_bytes`` into ``base_bytes`` ONLY inside the white mask region.
+
+    Uses a feathered boundary inside the painted mask while keeping pixels outside
+    the painted mask strictly identical to ``base_bytes`` (100% pixel-preserved
+    unmasked regions).
+    """
+    if Image is None:
+        return edited_bytes
+    with Image.open(io.BytesIO(base_bytes)) as base_raw, Image.open(
+        io.BytesIO(edited_bytes)
+    ) as edited_raw, Image.open(io.BytesIO(mask_bytes)) as mask_raw:
+        if ImageOps is not None:
+            base_raw = ImageOps.exif_transpose(base_raw)
+            edited_raw = ImageOps.exif_transpose(edited_raw)
+        base_img = base_raw.convert("RGB")
+        target_size = base_img.size
+        edited_img = edited_raw.convert("RGB")
+        if edited_img.size != target_size:
+            resample = getattr(Image, "Resampling", Image).LANCZOS
+            edited_img = edited_img.resize(target_size, resample=resample)
+
+        mask_l = mask_raw.convert("L")
+        if mask_l.size != target_size:
+            resample = getattr(Image, "Resampling", Image).BILINEAR
+            mask_l = mask_l.resize(target_size, resample=resample)
+
+        # Threshold raw binary mask so unmasked (0) regions remain strictly untouched
+        raw_binary = mask_l.point(lambda p: 255 if p >= 128 else 0)
+        eff_feather = 0 if min(target_size) < 32 else min(int(feather_px), max(1, min(target_size) // 24))
+        if eff_feather > 0 and ImageFilter is not None:
+            blurred = raw_binary.filter(ImageFilter.GaussianBlur(radius=eff_feather))
+            # Clamp alpha to 0 wherever original mask was 0 -> guarantees 100% untouched unmasked pixels
+            # while feathering smoothly inside the masked edge!
+            raw_px = raw_binary.tobytes()
+            blur_px = blurred.tobytes()
+            clamped = bytes(b if r > 0 else 0 for r, b in zip(raw_px, blur_px))
+            alpha_mask = Image.frombytes("L", target_size, clamped)
+        else:
+            alpha_mask = raw_binary
+
+        blended = Image.composite(edited_img, base_img, alpha_mask)
+        out = io.BytesIO()
+        blended.save(out, format="PNG", optimize=True)
+        return out.getvalue()
+
+
+def normalize_mask_pair(base_bytes: bytes, mask_bytes: bytes) -> tuple[bytes, bytes, tuple[int, int]]:
+    """Normalize base image (RGB PNG) and binary mask (L PNG) to identical dimensions."""
+    if Image is None:
+        return base_bytes, mask_bytes, (0, 0)
+    with Image.open(io.BytesIO(base_bytes)) as base_raw, Image.open(io.BytesIO(mask_bytes)) as mask_raw:
+        if ImageOps is not None:
+            base_raw = ImageOps.exif_transpose(base_raw)
+        base_rgb = base_raw.convert("RGB")
+        size = base_rgb.size
+        mask_l = mask_raw.convert("L")
+        if mask_l.size != size:
+            resample = getattr(Image, "Resampling", Image).BILINEAR
+            mask_l = mask_l.resize(size, resample=resample)
+        mask_bin = mask_l.point(lambda p: 255 if p >= 128 else 0)
+        b_out = io.BytesIO()
+        base_rgb.save(b_out, format="PNG")
+        m_out = io.BytesIO()
+        mask_bin.save(m_out, format="PNG")
+        return b_out.getvalue(), m_out.getvalue(), size
+
+
+def _parse_viewbox_dims(viewbox: Any) -> tuple[float, float]:
+    """Parse SVG viewBox whether stored as '0 0 640 440' string or [0, 0, 640, 440] sequence."""
+    if isinstance(viewbox, str):
+        parts = viewbox.strip().split()
+    elif isinstance(viewbox, (list, tuple)):
+        parts = list(viewbox)
+    else:
+        parts = []
+    try:
+        vb_w = max(100.0, float(parts[2])) if len(parts) >= 4 else 640.0
+        vb_h = max(100.0, float(parts[3])) if len(parts) >= 4 else 440.0
+        return vb_w, vb_h
+    except (TypeError, ValueError):
+        return 640.0, 440.0
+
+
+def compose_floorplan_prompt(
+    space: IndoorSpace,
+    *,
+    style_hint: str = "",
+    aesthetic_hint: str = "",
+) -> str:
+    """Build a strict spatial-grid top-down illustrated floorplan prompt (ZERO text labels)."""
+    vb_w, vb_h = _parse_viewbox_dims(space.viewbox)
+
+    room_clauses: list[str] = []
+    for room in space.rooms:
+        if room.anchor and len(room.anchor) >= 2:
+            nx, ny = float(room.anchor[0]), float(room.anchor[1])
+        else:
+            nx = (float(room.x) + float(room.w) * 0.5) / vb_w
+            ny = (float(room.y) + float(room.h) * 0.5) / vb_h
+        quad = _quadrant_label(nx, ny)
+        furn_labels: list[str] = []
+        for f in room.furniture or []:
+            ftype = str(f.get("type") or "").strip().lower()
+            desc = _FURNITURE_EN.get(ftype)
+            if desc and desc not in furn_labels:
+                furn_labels.append(desc)
+        furn_str = f" furnished with {', '.join(furn_labels[:5])}" if furn_labels else ""
+        room_clauses.append(f"{quad}: {room.name} ({room.kind}){furn_str}")
+
+    rooms_desc = "; ".join(room_clauses) if room_clauses else "cozy living room, study, bedroom and balcony"
+    style_desc = (style_hint or "").strip() or (aesthetic_hint or "").strip() or (
+        "warm editorial architectural watercolor and fine ink illustration, cozy sunlit wood grain, soft ambient shadows"
+    )
+    parts = [
+        "Clean architectural top-down 2D illustrated floorplan view, strictly orthographic 90-degree overhead bird's-eye cutaway",
+        "NO text labels, NO letters, NO numbers, NO annotations, NO compass text, NO watermarks, NO UI icons",
+        f"style: {style_desc}",
+        f"residence: {space.name}" + (f" ({space.subtitle})" if space.subtitle else ""),
+        f"spatial room layout: {rooms_desc}",
+        "crisp architectural walls with open doorways connecting rooms, cohesive flooring materials, gentle warm window light",
+    ]
+    return ", ".join(p for p in parts if p)[:1500]
+
+
+def compose_vector_map_prompt(
+    world: World,
+    places: Sequence[PlaceNode],
+    *,
+    style_hint: str = "",
+) -> str:
+    """Build a strict spatial-grid pictorial watercolor atlas prompt (ZERO text labels)."""
+    terrain_key = str((world.vector_map or {}).get("terrain_style") or "coastal").strip().lower()
+    terrain_desc = _TERRAIN_PROMPT_HINTS.get(terrain_key, _TERRAIN_PROMPT_HINTS["coastal"])
+
+    pin_clauses: list[str] = []
+    for place in list(places)[:10]:
+        quad = _quadrant_label(float(place.canvas_x), float(place.canvas_y))
+        pin_clauses.append(f"{quad}: {place.name} ({place.kind})")
+    landmarks_desc = "; ".join(pin_clauses) if pin_clauses else "cozy harbor town landmarks connected by scenic walkways"
+
+    style_desc = (style_hint or "").strip() or (world.aesthetic_hint or "").strip() or (
+        "hand-painted botanical watercolor pictorial atlas map, warm stationery paper texture, crisp ink contours"
+    )
+    parts = [
+        "Clean top-down 2D illustrated pictorial map backdrop",
+        "NO text labels, NO letters, NO numbers, NO street names, NO map legend text, NO watermarks, NO UI pins",
+        f"style: {style_desc}",
+        f"world terrain: {terrain_desc}",
+        f"spatial landmark placement: {landmarks_desc}",
+        "scenic winding paths and roads gracefully linking all landmark zones, balanced editorial composition",
+    ]
+    return ", ".join(p for p in parts if p)[:1500]

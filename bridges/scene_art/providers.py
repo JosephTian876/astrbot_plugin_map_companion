@@ -1,0 +1,1124 @@
+"""Provider discovery, task routing, LLM note refinement and capability reporting mixin."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import hashlib
+import inspect
+import io
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from .common import *  # noqa: F401,F403
+from .common import (
+    ArtVisionReviewGate,
+    DEFAULT_ROLE_ID,
+    Image,
+    ImageFilter,
+    ImageOps,
+    IndoorSpace,
+    MapCompanionService,
+    PLUGIN_ID,
+    PlaceNode,
+    SceneSnapshot,
+    World,
+    _ASCII_LETTER_RE,
+    _CJK_RE,
+    _FRAMING_OVERRIDE_RE,
+    _FURNITURE_EN,
+    _IMAGE_EXTS,
+    _LIGHTING_OVERRIDE_RE,
+    _LLM_PREFIX_RE,
+    _LLM_REFUSAL_RE,
+    _MARKER_NAME_RE,
+    _NSFW_TAG_RE,
+    _SAFE_KEY_RE,
+    _TERRAIN_PROMPT_HINTS,
+    _UNSAFE_MARKUP_RE,
+    _WEATHER_OVERRIDE_RE,
+    _derive_transit_phase,
+    _extract_concise_en_appearance,
+    _extract_scene_signature_parts,
+    _make_inline_preview,
+    _normalize_custom_note,
+    _normalize_negative_prompt,
+    _normalize_prompt_mode,
+    _parse_viewbox_dims,
+    _quadrant_label,
+    _safe_marker_name,
+    _sanitize_llm_visual_cues,
+    _scene_cache_key,
+    _time_bucket,
+    _weather_bucket,
+    detect_avatar_image_format,
+    discover_private_companion_api,
+    find_duplicate_photo_pin,
+    format_photo_pin_caption,
+    get_configured_proxy,
+    http_get_bytes,
+    invoke_external_album_image_registration,
+    is_companion_sleeping,
+    load_photo_pin_meta_map,
+    normalize_bypass_domains,
+    normalize_scene_auto_cooldown,
+    normalize_scene_auto_daily_limit,
+    resolve_effective_proxy,
+    resolve_photo_pin_coords,
+    sanitize_role_slug,
+    utc_now_iso,
+    validate_avatar_filename,
+)
+
+logger = logging.getLogger("bridges.scene_art_bridge")
+
+
+class SceneArtProvidersMixin:
+    def _resolve_multimodal_decision_service(self) -> Any | None:
+        ctx = self._effective_astrbot_context()
+        if ctx is not None and getattr(ctx, "decision", None) is not None:
+            return getattr(ctx, "decision")
+        api = self._host_api_fn()
+        controller = getattr(api, "controller", None) if api is not None else None
+        for attr in ("decision_service", "decision", "laya_decision_resolver"):
+            svc = getattr(controller, attr, None) if controller is not None else None
+            if svc is not None:
+                return svc
+        return None
+
+    # ---------------------------------------------------- Safe Disk Helpers
+    def _safe_file(self, base_dir: Path, filename: str) -> Path:
+        if ".." in filename or "/" in filename or "\\" in filename or "\x00" in filename:
+            raise ValueError("非法图片文件路径")
+        candidate = (base_dir / filename).resolve()
+        candidate.relative_to(base_dir)
+        return candidate
+
+    def _find_image_by_key(self, base_dir: Path, key: str) -> tuple[Path, str] | None:
+        if not _SAFE_KEY_RE.fullmatch(str(key or "")):
+            return None
+        for ext, mime in _IMAGE_EXTS:
+            path = self._safe_file(base_dir, f"{key}.{ext}")
+            if path.is_file() and not path.is_symlink():
+                return path, mime
+        return None
+
+    def _write_image_by_key(
+        self,
+        base_dir: Path,
+        key: str,
+        payload: bytes,
+        *,
+        meta: dict[str, Any] | None = None,
+    ) -> tuple[str, str, str]:
+        if not _SAFE_KEY_RE.fullmatch(str(key or "")):
+            raise ValueError("非法图片标识")
+        if not payload or len(payload) > MAX_PHOTO_UPLOAD_BYTES:
+            raise ValueError("图片为空或超过 8 MB 大小上限。")
+        detected = detect_avatar_image_format(payload)
+        if detected is None:
+            raise ValueError("仅支持 PNG、JPEG 或 WebP 格式图片（已校验文件头魔数）。")
+        mime, ext = detected
+        for old_ext, _ in _IMAGE_EXTS:
+            old_path = self._safe_file(base_dir, f"{key}.{old_ext}")
+            if old_ext != ext and old_path.exists():
+                try:
+                    old_path.unlink()
+                except OSError:
+                    pass
+        target = self._safe_file(base_dir, f"{key}.{ext}")
+        tmp = self._safe_file(base_dir, f"{key}.{ext}.tmp")
+        tmp.write_bytes(payload)
+        tmp.replace(target)
+        etag = hashlib.sha256(payload).hexdigest()[:16]
+        if meta is not None:
+            doc = {**meta, "etag": etag, "mime_type": mime, "size_bytes": len(payload), "updated_at": utc_now_iso()}
+            self._safe_file(base_dir, f"{key}.meta.json").write_text(
+                json.dumps(doc, ensure_ascii=False), encoding="utf-8"
+            )
+        return mime, ext, etag
+
+    def _read_image_by_key(self, base_dir: Path, key: str) -> tuple[bytes, str, str] | None:
+        found = self._find_image_by_key(base_dir, key)
+        if found is None:
+            return None
+        path, fallback_mime = found
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return None
+        if not raw or len(raw) > MAX_PHOTO_UPLOAD_BYTES:
+            return None
+        detected = detect_avatar_image_format(raw)
+        if detected is None:
+            return None
+        etag = hashlib.sha256(raw).hexdigest()[:16]
+        return raw, (detected[0] or fallback_mime), etag
+
+    # ---------------------------------------------- Backend Discovery & Status
+    def _has_custom_openai_image_api(self) -> bool:
+        url = str(self.service.config.get("custom_image_api_url") or "").strip()
+        key = str(self.service.config.get("custom_image_api_key") or "").strip()
+        return bool(url and key)
+
+    @staticmethod
+    def _callable_supports_edit_kwargs(fn: Any) -> bool:
+        if not callable(fn):
+            return False
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            return True
+        return any(
+            k in sig.parameters
+            for k in ("base_image", "reference_image_bytes", "reference_images", "operation")
+        )
+
+    @staticmethod
+    def _context_has_text_llm(ctx: Any | None) -> bool:
+        if ctx is None:
+            return False
+        get_prov = getattr(ctx, "get_using_provider", None)
+        if callable(get_prov):
+            try:
+                prov = get_prov()
+                if prov is not None and callable(getattr(prov, "text_chat", None)):
+                    return True
+            except Exception:
+                pass
+        if callable(getattr(ctx, "llm_generate", None)):
+            return True
+        return False
+
+    def _effective_astrbot_context(self) -> Any | None:
+        if self._astrbot_context is not None:
+            return self._astrbot_context
+        api = self._host_api_fn()
+        return getattr(getattr(api, "controller", None), "context", None) if api is not None else None
+
+    @staticmethod
+    def _extract_provider_entry(prov: Any, *, default_id: str = "") -> dict[str, Any] | None:
+        if prov is None:
+            return None
+        pid = ""
+        model = ""
+        provider_type = ""
+        meta_fn = getattr(prov, "meta", None)
+        if callable(meta_fn):
+            try:
+                m = meta_fn()
+                pid = str(getattr(m, "id", "") or "").strip()
+                model = str(getattr(m, "model", "") or "").strip()
+                provider_type = str(getattr(m, "type", "") or "").strip()
+            except Exception:
+                pass
+        cfg = getattr(prov, "provider_config", None)
+        if isinstance(cfg, Mapping):
+            if not pid:
+                pid = str(cfg.get("id") or "").strip()
+            if not model:
+                model = str(cfg.get("model") or cfg.get("model_config", {}).get("model") or "").strip() if isinstance(cfg.get("model_config"), Mapping) else str(cfg.get("model") or "").strip()
+            if not provider_type:
+                provider_type = str(cfg.get("type") or "").strip()
+        if not pid:
+            pid = str(getattr(prov, "id", "") or "").strip()
+        get_model = getattr(prov, "get_model", None)
+        if not model and callable(get_model):
+            try:
+                model = str(get_model() or "").strip()
+            except Exception:
+                pass
+        if not model:
+            model = str(getattr(prov, "model_name", "") or getattr(prov, "model", "") or "").strip()
+        if not pid:
+            return None
+        label = f"{pid} · {model}" if (model and model != pid) else pid
+        return {
+            "id": pid,
+            "model": model,
+            "label": label,
+            "type": provider_type or "chat_completion",
+            "is_default": bool(default_id and pid == default_id),
+        }
+
+    def get_companion_task_model_route(self, kind: str = "image.prompt_authoring") -> dict[str, Any]:
+        """Read private_companion's task_model_route when connected (100% secret-free)."""
+        if self._companion_bridge is not None and callable(getattr(self._companion_bridge, "get_task_model_route", None)):
+            try:
+                res = self._companion_bridge.get_task_model_route(kind)
+                if isinstance(res, Mapping):
+                    return {
+                        "connected": bool(res.get("connected")),
+                        "kind": str(res.get("kind") or kind),
+                        "provider": str(res.get("provider") or "").strip(),
+                        "fallback": str(res.get("fallback") or "").strip(),
+                    }
+            except Exception:
+                pass
+        api = self._host_api_fn()
+        resolver = getattr(api, "task_model_route", None) if api is not None else None
+        if callable(resolver):
+            try:
+                res = resolver("", kind)
+                if isinstance(res, Mapping):
+                    return {
+                        "connected": True,
+                        "kind": kind,
+                        "provider": str(res.get("provider") or "").strip(),
+                        "fallback": str(res.get("fallback") or "").strip(),
+                    }
+            except Exception:
+                pass
+        return {"connected": False, "kind": kind, "provider": "", "fallback": ""}
+
+    def resolve_scene_prompt_provider(self, override_provider_id: str = "") -> tuple[str, str]:
+        """Resolve T2I prompt LLM provider with strict precedence:
+        1. per-request override
+        2. map saved ``llm_provider_scene_prompt``
+        3. companion ``task_model_route("image.prompt_authoring")``
+        4. AstrBot default provider
+        """
+        req_pid = str(override_provider_id or "").strip()
+        if req_pid:
+            return req_pid, "per_request"
+        cfg_pid = str(self.service.config.get("llm_provider_scene_prompt") or "").strip()
+        if cfg_pid:
+            return cfg_pid, "map_setting"
+        route = self.get_companion_task_model_route("image.prompt_authoring")
+        route_pid = str(route.get("provider") or route.get("fallback") or "").strip()
+        if route_pid:
+            return route_pid, "companion_task_route"
+        ctx = self._effective_astrbot_context()
+        if ctx is not None and callable(getattr(ctx, "get_using_provider", None)):
+            try:
+                def_prov = ctx.get_using_provider()
+                entry = self._extract_provider_entry(def_prov)
+                if entry and entry["id"]:
+                    return entry["id"], "astrbot_default"
+            except Exception:
+                pass
+        return "", "astrbot_default"
+
+    def _get_nai_plugin_configured_model(self) -> str:
+        """Safely inspect installed nai_image plugin's active model name (secret-free)."""
+        nai_api = self._discover_nai_api()
+        if nai_api is None:
+            return ""
+
+        def _clean(val: Any) -> str:
+            s = str(val or "").strip()
+            return "" if not s or s == "未配置" else s
+
+        def _ordered_keys(mode: str, use_openai: Any) -> tuple[str, ...]:
+            m = mode.strip().lower()
+            if m == "openai" or use_openai is True:
+                return ("openai_api_model", "novelai_api_model", "openai_model", "model", "nai_model")
+            if m == "direct" or use_openai is False:
+                return ("model", "novelai_api_model", "openai_api_model", "openai_model", "nai_model")
+            return ("openai_api_model", "novelai_api_model", "openai_model", "model", "nai_model")
+
+        status_fn = getattr(nai_api, "status", None)
+        if callable(status_fn):
+            try:
+                st = status_fn()
+                if isinstance(st, Mapping):
+                    for k in ("default_model", "active_model", "effective_model"):
+                        val = _clean(st.get(k))
+                        if val:
+                            return val
+                    st_mode = str(st.get("call_mode") or st.get("api_mode") or "")
+                    st_use_openai = st.get("use_openai_api")
+                    for k in _ordered_keys(st_mode, st_use_openai):
+                        val = _clean(st.get(k))
+                        if val:
+                            return val
+            except Exception:
+                pass
+
+        plugin = getattr(nai_api, "_plugin", None)
+        targets = [plugin, nai_api] if plugin is not None else [nai_api]
+        for target in targets:
+            slot_fn = getattr(target, "_slot_model", None)
+            if callable(slot_fn):
+                try:
+                    slot_val = _clean(slot_fn())
+                    if slot_val:
+                        return slot_val
+                except Exception:
+                    pass
+            cfg = getattr(target, "config", None)
+            cfg_map = cfg if isinstance(cfg, Mapping) else {}
+            raw_mode = str(
+                getattr(target, "call_mode", "")
+                or getattr(target, "api_mode", "")
+                or cfg_map.get("call_mode")
+                or cfg_map.get("api_mode")
+                or ""
+            )
+            use_openai = getattr(target, "use_openai_api", None)
+            if use_openai is None and "use_openai_api" in cfg_map:
+                use_openai = cfg_map.get("use_openai_api")
+            keys = _ordered_keys(raw_mode, use_openai)
+            for attr in keys:
+                val = _clean(getattr(target, attr, ""))
+                if val:
+                    return val
+            for k in keys:
+                val = _clean(cfg_map.get(k))
+                if val:
+                    return val
+
+        return ""
+
+    def _get_companion_image_backend_info(self, *, nai_default_model: str = "") -> tuple[str, str]:
+        """Secret-free inspection of private_companion's active image backend & model."""
+        api = self._host_api_fn()
+        if api is None:
+            return "", ""
+
+        def _clean(val: Any) -> str:
+            s = str(val or "").strip()
+            return "" if not s or s == "未配置" else s
+
+        def _extract_from_mapping(raw: Any) -> tuple[str, str]:
+            if not isinstance(raw, Mapping):
+                return "", ""
+            backend = ""
+            model = ""
+            for container in (raw, raw.get("output"), raw.get("native_v2"), raw.get("image")):
+                if not isinstance(container, Mapping):
+                    continue
+                if not backend:
+                    for bk in ("backend", "image_backend", "provider", "active_backend", "default_backend"):
+                        cand = _clean(container.get(bk)).lower()
+                        if cand:
+                            backend = cand
+                            break
+                if not model:
+                    for mk in ("model", "default_model", "active_model", "image_model", "effective_model"):
+                        cand = _clean(container.get(mk))
+                        if cand:
+                            model = cand
+                            break
+            if not backend:
+                op_routes = raw.get("operation_routes")
+                if isinstance(op_routes, Mapping):
+                    gen = op_routes.get("generate")
+                    if isinstance(gen, (list, tuple)) and gen:
+                        backend = _clean(gen[0]).lower()
+            return backend, model
+
+        backend = ""
+        model = ""
+        # 1. Explicit status/info method on host API if exposed
+        for mname in ("get_image_backend_info", "get_image_status", "image_status"):
+            fn = getattr(api, mname, None)
+            if callable(fn):
+                try:
+                    b, m = _extract_from_mapping(fn())
+                    backend = backend or b
+                    model = model or m
+                except Exception:
+                    pass
+
+        # 2. Native image extension service config (secret-free keys only!)
+        controller = getattr(api, "controller", None)
+        if controller is not None and (not backend or not model):
+            native_ext = getattr(controller, "native_extensions", None)
+            svc_getter = getattr(native_ext, "service", None) if native_ext is not None else None
+            if callable(svc_getter):
+                try:
+                    img_ext = svc_getter("image")
+                    if img_ext is not None:
+                        for attr in ("config", "_config", "settings", "status"):
+                            val = getattr(img_ext, attr, None)
+                            if callable(val):
+                                try:
+                                    val = val()
+                                except Exception:
+                                    val = None
+                            b, m = _extract_from_mapping(val)
+                            backend = backend or b
+                            model = model or m
+                        provider = (
+                            img_ext.companion_v2_native()
+                            if callable(getattr(img_ext, "companion_v2_native", None))
+                            else None
+                        )
+                        owner = getattr(provider, "owner", None) if provider is not None else None
+                        for attr in ("config", "_config", "backend", "active_backend", "model", "default_model"):
+                            if owner is None:
+                                break
+                            val = getattr(owner, attr, None)
+                            if isinstance(val, Mapping):
+                                b, m = _extract_from_mapping(val)
+                                backend = backend or b
+                                model = model or m
+                            elif attr in ("backend", "active_backend") and not backend:
+                                backend = _clean(val).lower()
+                            elif attr in ("model", "default_model") and not model:
+                                model = _clean(val)
+                except Exception:
+                    pass
+
+        if backend in ("nai_image", "novelai"):
+            backend = "nai"
+        if backend == "nai" and not model and nai_default_model:
+            model = nai_default_model
+        return backend, model
+
+    def list_available_providers(self) -> dict[str, Any]:
+        """Secret-free ``GET /api/providers`` catalog of AstrBot LLMs, image backends & companion routes."""
+        ctx = self._effective_astrbot_context()
+        default_id = ""
+        if ctx is not None and callable(getattr(ctx, "get_using_provider", None)):
+            try:
+                def_entry = self._extract_provider_entry(ctx.get_using_provider())
+                if def_entry:
+                    default_id = def_entry["id"]
+            except Exception:
+                pass
+
+        text_providers: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        if ctx is not None and callable(getattr(ctx, "get_all_providers", None)):
+            try:
+                for prov in ctx.get_all_providers() or ():
+                    entry = self._extract_provider_entry(prov, default_id=default_id)
+                    if entry and entry["id"] not in seen_ids:
+                        seen_ids.add(entry["id"])
+                        text_providers.append(entry)
+            except Exception as exc:
+                logger.debug("AstrBot get_all_providers skipped: %s", exc)
+        if default_id and default_id not in seen_ids and ctx is not None:
+            try:
+                def_entry = self._extract_provider_entry(ctx.get_using_provider(), default_id=default_id)
+                if def_entry:
+                    text_providers.insert(0, def_entry)
+            except Exception:
+                pass
+
+        caps = self.get_studio_capabilities()
+        image_backends = list(caps.get("providers") or [])
+        available_ids = [str(p.get("id") or "") for p in image_backends if p.get("id")]
+        companion_route = self.get_companion_task_model_route("image.prompt_authoring")
+        eff_pid, eff_source = self.resolve_scene_prompt_provider()
+        nai_plugin_model = self._get_nai_plugin_configured_model()
+        comp_img_backend, comp_img_model = self._get_companion_image_backend_info(
+            nai_default_model=nai_plugin_model
+        )
+        custom_img_model = str(self.service.config.get("custom_image_model") or "").strip()
+        pref = str(self.service.config.get("image_backend_preference") or "auto").strip().lower()
+        nai_override = str(self.service.config.get("nai_model_override") or "").strip()
+
+        # Compute live active_resolved_backend & active_resolved_model
+        if pref in available_ids:
+            resolved_backend = pref
+        elif available_ids:
+            resolved_backend = available_ids[0]
+        else:
+            resolved_backend = ""
+
+        if resolved_backend == "nai_image":
+            resolved_model = nai_override or nai_plugin_model
+        elif resolved_backend == "private_companion":
+            if comp_img_backend == "nai":
+                resolved_model = nai_override or comp_img_model or nai_plugin_model
+            else:
+                resolved_model = comp_img_model
+        elif resolved_backend == "openai_compatible":
+            resolved_model = custom_img_model
+        else:
+            resolved_model = ""
+
+        return {
+            "ok": True,
+            "text_providers": text_providers,
+            "default_text_provider_id": default_id,
+            "image_backends": image_backends,
+            "image_backend_available": bool(caps.get("available")),
+            "nai_plugin_model": nai_plugin_model,
+            "nai_default_model": nai_plugin_model,
+            "nai_models": [dict(m) for m in SUPPORTED_NAI_MODELS if m.get("id")],
+            "nai_model_options": [dict(m) for m in SUPPORTED_NAI_MODELS],
+            "companion_image_backend": comp_img_backend,
+            "companion_image_model": comp_img_model,
+            "custom_image_model": custom_img_model,
+            "active_resolved_backend": resolved_backend,
+            "active_resolved_model": resolved_model,
+            "companion_task_route": companion_route,
+            "resolved_scene_prompt": {
+                "provider_id": eff_pid,
+                "source": eff_source,
+            },
+            "configured": {
+                "llm_provider_scene_prompt": str(self.service.config.get("llm_provider_scene_prompt") or "").strip(),
+                "llm_provider_world_gen": str(self.service.config.get("llm_provider_world_gen") or "").strip(),
+                "vision_provider_map_analyze": str(self.service.config.get("vision_provider_map_analyze") or "").strip(),
+                "image_backend_preference": pref,
+                "nai_model_override": nai_override,
+                "custom_image_model": custom_img_model,
+            },
+        }
+
+    def _is_llm_refine_available(self) -> bool:
+        if callable(self._llm_callable):
+            return True
+        svc_llm = getattr(self.service, "_llm_callable", None)
+        if callable(svc_llm):
+            owner = getattr(svc_llm, "__self__", None)
+            if owner is not None and hasattr(owner, "context"):
+                ctx = getattr(owner, "context", None)
+                return self._context_has_text_llm(ctx)
+            return True
+        return self._context_has_text_llm(self._effective_astrbot_context())
+
+    def _resolve_scene_prompt_llm_timeout_s(self, timeout_seconds: float | None = None) -> float:
+        """Resolve scene-prompt crafting LLM timeout (default 90.0s so thinking models finish cleanly)."""
+        if timeout_seconds is not None:
+            try:
+                val = float(timeout_seconds)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        cfg = getattr(self.service, "config", None)
+        if isinstance(cfg, Mapping):
+            raw = cfg.get("scene_prompt_llm_timeout_seconds")
+            if raw is not None and str(raw).strip() != "":
+                try:
+                    val = float(raw)
+                    if val > 0:
+                        return max(5.0, min(300.0, val))
+                except (TypeError, ValueError):
+                    pass
+        return float(SCENE_PROMPT_LLM_TIMEOUT_S)
+
+    async def _call_text_llm_detailed(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        provider_id: str = "",
+        timeout_seconds: float | None = None,
+    ) -> tuple[str, str, str]:
+        """Call text LLM honoring explicit ``provider_id``; returns ``(raw_text, used_pid, err_kind)``."""
+        target_pid = str(provider_id or "").strip()
+        llm_timeout = self._resolve_scene_prompt_llm_timeout_s(timeout_seconds)
+        ctx = self._effective_astrbot_context()
+
+        # 1. Explicit provider_id via AstrBot Context (get_provider_by_id -> llm_generate)
+        if target_pid and ctx is not None:
+            get_by_id = getattr(ctx, "get_provider_by_id", None)
+            if callable(get_by_id):
+                try:
+                    provider = get_by_id(target_pid)
+                    if provider is not None and callable(getattr(provider, "text_chat", None)):
+                        resp = await asyncio.wait_for(
+                            provider.text_chat(prompt=user_prompt, system_prompt=system_prompt),
+                            timeout=llm_timeout,
+                        )
+                        text = getattr(resp, "completion_text", None)
+                        if isinstance(text, str) and text.strip():
+                            return text.strip(), target_pid, ""
+                        if isinstance(resp, str) and resp.strip():
+                            return resp.strip(), target_pid, ""
+                        return "", target_pid, "empty"
+                except Exception as exc:
+                    logger.debug("Scene prompt explicit provider %s text_chat failed: %s", target_pid, exc)
+                    return "", target_pid, "error"
+            llm_gen = getattr(ctx, "llm_generate", None)
+            if callable(llm_gen):
+                try:
+                    resp = await asyncio.wait_for(
+                        llm_gen(
+                            chat_provider_id=target_pid,
+                            prompt=user_prompt,
+                            system_prompt=system_prompt,
+                        ),
+                        timeout=llm_timeout,
+                    )
+                    text = getattr(resp, "completion_text", None)
+                    if isinstance(text, str) and text.strip():
+                        return text.strip(), target_pid, ""
+                    return "", target_pid, "empty"
+                except Exception as exc:
+                    logger.debug("Scene prompt explicit llm_generate(%s) failed: %s", target_pid, exc)
+                    return "", target_pid, "error"
+
+        # 2. Injected callable (unit tests or host-wired helper)
+        for candidate in (self._llm_callable, getattr(self.service, "_llm_callable", None)):
+            if callable(candidate):
+                try:
+                    sig = inspect.signature(candidate)
+                    if "provider_id" in sig.parameters:
+                        res = candidate(system_prompt, user_prompt, provider_id=target_pid)
+                    else:
+                        res = candidate(system_prompt, user_prompt)
+                    if inspect.isawaitable(res):
+                        res = await asyncio.wait_for(res, timeout=llm_timeout)
+                    if isinstance(res, str) and res.strip():
+                        return res.strip(), target_pid, ""
+                    text = getattr(res, "completion_text", None)
+                    if isinstance(text, str) and text.strip():
+                        return text.strip(), target_pid, ""
+                    return "", target_pid, "empty"
+                except Exception as exc:
+                    logger.debug("Scene prompt LLM callable failed: %s", exc)
+                    return "", target_pid, "error"
+
+        if ctx is None:
+            return "", target_pid, "unavailable"
+
+        get_prov = getattr(ctx, "get_using_provider", None)
+        if callable(get_prov):
+            try:
+                provider = get_prov()
+                if provider is not None and callable(getattr(provider, "text_chat", None)):
+                    entry = self._extract_provider_entry(provider)
+                    used_id = target_pid or (entry["id"] if entry else "")
+                    resp = await asyncio.wait_for(
+                        provider.text_chat(prompt=user_prompt, system_prompt=system_prompt),
+                        timeout=llm_timeout,
+                    )
+                    text = getattr(resp, "completion_text", None)
+                    if isinstance(text, str) and text.strip():
+                        return text.strip(), used_id, ""
+                    if isinstance(resp, str) and resp.strip():
+                        return resp.strip(), used_id, ""
+                    return "", used_id, "empty"
+            except Exception as exc:
+                logger.debug("Scene prompt AstrBot provider.text_chat failed: %s", exc)
+                return "", target_pid, "error"
+        llm_gen = getattr(ctx, "llm_generate", None)
+        if callable(llm_gen):
+            try:
+                get_pid = getattr(ctx, "get_current_chat_provider_id", None)
+                pid = target_pid or (await get_pid(umo="") if callable(get_pid) else "")
+                resp = await asyncio.wait_for(
+                    llm_gen(
+                        chat_provider_id=pid,
+                        prompt=user_prompt,
+                        system_prompt=system_prompt,
+                    ),
+                    timeout=llm_timeout,
+                )
+                text = getattr(resp, "completion_text", None)
+                if isinstance(text, str) and text.strip():
+                    return text.strip(), str(pid or ""), ""
+                return "", str(pid or ""), "empty"
+            except Exception as exc:
+                logger.debug("Scene prompt AstrBot llm_generate failed: %s", exc)
+                return "", target_pid, "error"
+        return "", target_pid, "unavailable"
+
+    async def _call_text_llm(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        provider_id: str = "",
+        timeout_seconds: float | None = None,
+    ) -> str:
+        """Best-effort single call to available text LLM (default 90s timeout, zero crashes)."""
+        text, _pid, _err = await self._call_text_llm_detailed(
+            system_prompt,
+            user_prompt,
+            provider_id=provider_id,
+            timeout_seconds=timeout_seconds,
+        )
+        return text
+
+    async def _refine_custom_note_detailed(
+        self,
+        snap: SceneSnapshot,
+        custom_note: str,
+        *,
+        mode: str = "generate",
+        prompt_mode: str = "blend_scene",
+        provider_id: str = "",
+    ) -> dict[str, Any]:
+        """Translate/elevate user's natural-language requirement with explicit refusal/failure reporting."""
+        clean = _normalize_custom_note(custom_note)
+        eff_pm = _normalize_prompt_mode(prompt_mode)
+        resolved_pid, pid_source = self.resolve_scene_prompt_provider(provider_id)
+        if not clean:
+            return {
+                "refined": "",
+                "used_llm": False,
+                "status": "not_needed",
+                "warning": "",
+                "provider_id": resolved_pid,
+                "provider_source": pid_source,
+            }
+        if eff_pm == "raw_nai_tags":
+            return {
+                "refined": "",
+                "used_llm": False,
+                "status": "skipped",
+                "warning": "",
+                "provider_id": resolved_pid,
+                "provider_source": pid_source,
+            }
+        if not self._is_llm_refine_available() and not resolved_pid:
+            return {
+                "refined": "",
+                "used_llm": False,
+                "status": "unavailable",
+                "warning": (
+                    "未检测到可用的提示词润色模型。请在下方选择 AstrBot 文本模型，"
+                    "或切换为「原生 NAI / Danbooru 标签直通」直接输入英文标签。"
+                ),
+                "provider_id": "",
+                "provider_source": "none",
+            }
+
+        if eff_pm == "custom_priority":
+            system_prompt = (
+                "You translate a user's illustration directive into ONE concise line of comma-separated "
+                "English visual tags/cues for an anime image generator.\n"
+                "Rules:\n"
+                "- Output ONLY pure visual tags/cues matching EVERY detail of the user's request verbatim in English.\n"
+                "- Do NOT add unrequested cozy/slice-of-life/wide-framing boilerplate or override the user's pose, outfit, mood, or theme.\n"
+                "- ZERO explanations, ZERO markdown, ZERO quotes, ZERO bullet lists, ZERO prefixes like 'Prompt:'.\n"
+                "- Keep total output under 420 characters."
+            )
+            user_prompt = f"User illustration directive to translate faithfully:\n{clean}"
+        else:
+            system_prompt = (
+                "You translate and refine a user's scene illustration instruction into ONE concise line of "
+                "comma-separated English visual cues for an anime slice-of-life image generator.\n"
+                "Rules:\n"
+                "- Output ONLY pure visual cues (lighting, weather, camera framing, mood, props, composition).\n"
+                "- ZERO explanations, ZERO markdown, ZERO quotes, ZERO bullet lists, ZERO prefixes like 'Prompt:', "
+                "ZERO negative-prompt syntax, ZERO meta-instructions.\n"
+                "- Faithfully prioritize all user-requested changes over default atmosphere.\n"
+                "- Keep total output under 360 characters."
+            )
+            action_hint = (
+                "Image editing adjustments on existing scene artwork"
+                if mode == "edit"
+                else "New scene illustration directive"
+            )
+            room_ctx = f", room={snap.room_name}" if snap.room_name else ""
+            user_prompt = (
+                f"Mode: {action_hint}\n"
+                f"Scene context: {snap.city} {snap.place_name}{room_ctx} ({snap.indoor_or_outdoor})\n"
+                f"User request: {clean}"
+            )
+
+        raw_out, used_pid, err_kind = await self._call_text_llm_detailed(
+            system_prompt,
+            user_prompt,
+            provider_id=resolved_pid if pid_source in ("per_request", "map_setting", "companion_task_route") else "",
+        )
+        effective_pid = used_pid or resolved_pid
+        if raw_out and _LLM_REFUSAL_RE.search(raw_out):
+            return {
+                "refined": "",
+                "used_llm": False,
+                "status": "refused",
+                "warning": (
+                    "当前提示词润色模型拒绝了该中文描述，已拦截本次生图（未发送原始中文，也未复用旧缓存图）。"
+                    "请在下方一键切换其他提示词模型，或切至「原生 NAI / Danbooru 标签直通」直接输入英文标签。"
+                ),
+                "provider_id": effective_pid,
+                "provider_source": pid_source,
+            }
+        sanitized = _sanitize_llm_visual_cues(raw_out)
+        if not sanitized or (err_kind and not raw_out):
+            return {
+                "refined": "",
+                "used_llm": False,
+                "status": "failed",
+                "warning": (
+                    "提示词润色模型调用失败或未能产出有效英文视觉提示词，已拦截本次生图（未发送原始中文，也未复用旧缓存图）。"
+                    "可一键切换其他提示词模型重试，或改用「原生 NAI / Danbooru 标签直通」。"
+                ),
+                "provider_id": effective_pid,
+                "provider_source": pid_source,
+            }
+        # If input was CJK and model echoed back pure CJK without translating to English cues -> treat as failed
+        if _CJK_RE.search(clean) and _CJK_RE.search(sanitized) and not _ASCII_LETTER_RE.search(sanitized):
+            return {
+                "refined": "",
+                "used_llm": False,
+                "status": "failed",
+                "warning": (
+                    "提示词润色模型仅返回了中文而未转译为英文视觉标签，已拦截本次生图以避免 NAI 忽略中文描述。"
+                    "请切换其他提示词模型，或切至「原生 NAI / Danbooru 标签直通」直接填写英文标签。"
+                ),
+                "provider_id": effective_pid,
+                "provider_source": pid_source,
+            }
+        return {
+            "refined": sanitized,
+            "used_llm": True,
+            "status": "ok",
+            "warning": "",
+            "provider_id": effective_pid,
+            "provider_source": pid_source,
+        }
+
+    async def _refine_custom_note_with_llm(
+        self,
+        snap: SceneSnapshot,
+        custom_note: str,
+        *,
+        mode: str = "generate",
+        prompt_mode: str = "blend_scene",
+        provider_id: str = "",
+    ) -> tuple[str, bool]:
+        """Translate/elevate user's natural-language scene requirement into clean visual cues."""
+        res = await self._refine_custom_note_detailed(
+            snap,
+            custom_note,
+            mode=mode,
+            prompt_mode=prompt_mode,
+            provider_id=provider_id,
+        )
+        return str(res.get("refined") or ""), bool(res.get("used_llm"))
+
+    def get_studio_capabilities(self) -> dict[str, Any]:
+        """Return detailed availability across all 3 image provider bridges."""
+        providers: list[dict[str, Any]] = []
+        api = self._host_api_fn()
+        controller = getattr(api, "controller", None) if api is not None else None
+        session = (
+            (getattr(controller, "session", None) or getattr(controller, "last_session", None))
+            if controller is not None
+            else None
+        )
+        app = getattr(session, "application", None) if session is not None else None
+        has_native_image = False
+        native_ext = getattr(controller, "native_extensions", None) if controller is not None else None
+        svc_getter = getattr(native_ext, "service", None) if native_ext is not None else None
+        if callable(svc_getter):
+            try:
+                if svc_getter("image") is not None:
+                    has_native_image = True
+            except Exception:
+                pass
+        has_life_images = bool(app is not None and callable(getattr(getattr(app, "qzone_life_images", None), "generate", None)))
+        has_host_hook = bool(
+            api is not None
+            and any(
+                callable(getattr(api, m, None))
+                for m in ("generate_world_scene_image", "generate_scene_image", "edit_world_image")
+            )
+        )
+        has_host_edit_hook = bool(
+            api is not None
+            and (
+                callable(getattr(api, "edit_world_image", None))
+                or any(
+                    self._callable_supports_edit_kwargs(getattr(api, m, None))
+                    for m in ("generate_world_scene_image", "generate_scene_image")
+                )
+            )
+        )
+        if has_native_image or has_life_images or has_host_hook:
+            pc_supports_edit = bool(has_native_image or has_host_edit_hook)
+            providers.append(
+                {
+                    "id": "private_companion",
+                    "label": "陪伴插件原生生图",
+                    "supports_edit": pc_supports_edit,
+                    "supports_reference": pc_supports_edit,
+                    "supports_mask_edit": pc_supports_edit,
+                }
+            )
+        if self._discover_nai_api() is not None:
+            providers.append(
+                {
+                    "id": "nai_image",
+                    "label": "NAI 绘图插件",
+                    "supports_edit": True,
+                    "supports_reference": True,
+                    "supports_mask_edit": True,
+                }
+            )
+        if self._has_custom_openai_image_api():
+            providers.append(
+                {
+                    "id": "openai_compatible",
+                    "label": "自定义生图服务",
+                    "supports_edit": True,
+                    "supports_reference": True,
+                    "supports_mask_edit": True,
+                }
+            )
+        return {
+            "available": bool(providers),
+            "providers": providers,
+            "default_label": providers[0]["label"] if providers else "未检测到已启用的生图服务",
+            "max_reference_images": MAX_REFERENCE_IMAGES,
+            "max_history": MAX_BACKDROP_HISTORY,
+        }
+
+    def get_scene_art_capabilities(
+        self,
+        snapshot: SceneSnapshot | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Expose scene artwork generation, edit-mode & LLM prompt refinement capabilities."""
+        caps = self.get_studio_capabilities()
+        providers = list(caps.get("providers") or [])
+        edit_providers = [p for p in providers if p.get("supports_edit")]
+        edit_supported = bool(edit_providers)
+
+        has_base_art: bool | None = None
+        if snapshot is not None:
+            sig_parts = _extract_scene_signature_parts(snapshot)
+            ck = _scene_cache_key(
+                sig_parts["role_id"],
+                sig_parts["place_id"],
+                sig_parts["solar_phase"],
+                sig_parts["weather_code"],
+                room_id=sig_parts["room_id"],
+                mood_label=sig_parts["mood_label"],
+            )
+            has_base_art = self._find_image_by_key(self.scene_art_dir, ck) is not None
+
+        if not providers:
+            edit_reason = "当前未检测到已启用的生图后端，请先配置陪伴生图、NAI 绘图或自定义生图接口。"
+        elif not edit_supported:
+            edit_reason = "当前生图后端仅支持文生图，暂不支持基于当前图微调（请启用陪伴原生图像扩展、NAI 绘图或自定义生图服务）。"
+        elif snapshot is not None and not has_base_art:
+            edit_reason = "当前地点尚未生成场景底图，请先生成一幅场景图后再基于当前图微调。"
+        else:
+            labels = " / ".join(str(p.get("label") or p.get("id")) for p in edit_providers)
+            edit_reason = f"已就绪 · 支持基于当前图微调（{labels}）"
+
+        return {
+            "scene_art_available": bool(providers),
+            "scene_art_backend_label": str(caps.get("default_label") or ""),
+            "scene_art_edit_supported": bool(edit_supported),
+            "scene_art_edit_has_base_art": has_base_art,
+            "scene_art_edit_ready": bool(edit_supported and (has_base_art if snapshot is not None else True)),
+            "scene_art_edit_reason": edit_reason,
+            "scene_art_edit_providers": [str(p.get("id") or "") for p in edit_providers],
+            "scene_art_llm_refine_available": self._is_llm_refine_available(),
+            "custom_note_max_length": MAX_CUSTOM_NOTE_CHARS,
+            "negative_prompt_max_length": MAX_NEGATIVE_PROMPT_CHARS,
+            "supported_aspect_ratios": list(SUPPORTED_SCENE_ASPECT_RATIOS),
+            "supported_prompt_modes": list(SUPPORTED_PROMPT_MODES),
+            "nai_available": any(p.get("id") == "nai_image" for p in providers),
+            "nai_plugin_model": self._get_nai_plugin_configured_model(),
+            "nai_model_options": [dict(m) for m in SUPPORTED_NAI_MODELS],
+        }
+
+    def get_backend_availability(self) -> tuple[bool, str]:
+        """Inspect whether a real image generation backend is currently available."""
+        caps = self.get_studio_capabilities()
+        return bool(caps["available"]), str(caps["default_label"])
+
+    def get_scene_art_info(
+        self,
+        snapshot: SceneSnapshot | Mapping[str, Any],
+        *,
+        include_data_url: bool = False,
+    ) -> dict[str, Any]:
+        sig_parts = _extract_scene_signature_parts(snapshot)
+        cache_key = _scene_cache_key(
+            sig_parts["role_id"],
+            sig_parts["place_id"],
+            sig_parts["solar_phase"],
+            sig_parts["weather_code"],
+            room_id=sig_parts["room_id"],
+            mood_label=sig_parts["mood_label"],
+            transit_bucket=sig_parts["transit_bucket"],
+        )
+        backend_avail, backend_label = self.get_backend_availability()
+        loaded = self._read_image_by_key(self.scene_art_dir, cache_key)
+        if loaded is None:
+            return {
+                "has_art": False,
+                "cache_key": cache_key,
+                "signature": sig_parts["signature"],
+                "room_id": sig_parts["room_id"],
+                "mood_label": sig_parts["mood_label"],
+                "time_period": sig_parts["time_period"],
+                "etag": "",
+                "mime_type": "",
+                "image_url": "",
+                "backend_available": backend_avail,
+                "backend_label": backend_label,
+                "generated_at": "",
+                "prompt_preview": "",
+            }
+
+        raw, mime, etag = loaded
+        meta: dict[str, Any] = {}
+        try:
+            meta_path = self._safe_file(self.scene_art_dir, f"{cache_key}.meta.json")
+            if meta_path.is_file():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+
+        art_key = str(meta.get("art_key") or "").strip()
+        img_w = 0
+        img_h = 0
+        if Image is not None and raw:
+            try:
+                with Image.open(io.BytesIO(raw)) as _im:
+                    img_w, img_h = int(_im.width), int(_im.height)
+            except Exception:
+                img_w, img_h = 0, 0
+        raw_meta_ratio = str(meta.get("aspect_ratio") or "").strip()
+        eff_art_ratio = (
+            raw_meta_ratio
+            if raw_meta_ratio in SUPPORTED_SCENE_ASPECT_RATIOS
+            else infer_aspect_ratio_from_size(img_w, img_h)
+        )
+        info: dict[str, Any] = {
+            "has_art": True,
+            "cache_key": cache_key,
+            "art_key": art_key or cache_key,
+            "signature": sig_parts["signature"],
+            "room_id": sig_parts["room_id"],
+            "mood_label": sig_parts["mood_label"],
+            "time_period": sig_parts["time_period"],
+            "aspect_ratio": eff_art_ratio,
+            "width": img_w,
+            "height": img_h,
+            "etag": etag,
+            "mime_type": mime,
+            "image_url": f"./api/scene/art/{cache_key}?v={etag}",
+            "immutable_image_url": f"./api/scene/art/{art_key}?v={etag}" if art_key else f"./api/scene/art/{cache_key}?v={etag}",
+            "backend_available": backend_avail,
+            "backend_label": str(meta.get("backend") or backend_label),
+            "generated_at": str(meta.get("updated_at") or ""),
+            "prompt_preview": str(meta.get("prompt_preview") or ""),
+        }
+        if include_data_url:
+            p_bytes, p_mime = _make_inline_preview(raw, mime)
+            info["data_url"] = f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}"
+        return info
+
+    def get_scene_art_bytes(self, cache_key: str) -> tuple[bytes, str, str] | None:
+        return self._read_image_by_key(self.scene_art_dir, cache_key)
+
+    def get_scene_art_data_url(self, cache_key: str) -> dict[str, Any] | None:
+        loaded = self._read_image_by_key(self.scene_art_dir, cache_key)
+        if loaded is None:
+            return None
+        raw, mime, etag = loaded
+        p_bytes, p_mime = _make_inline_preview(raw, mime)
+        return {
+            "cache_key": cache_key,
+            "etag": etag,
+            "mime_type": p_mime,
+            "data_url": f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}",
+        }

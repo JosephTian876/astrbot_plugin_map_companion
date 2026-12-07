@@ -1,0 +1,723 @@
+"""Standalone ``aiohttp`` HTTP + WebSocket server for astrbot_plugin_map_companion.
+
+Serves (every route is declared ONCE in ``transport/http_router.py::ROUTES``):
+- Static frontend pages from ``pages/陪伴地图/`` (including ``vendor/``, ``styles/``, ``js/``)
+- ``GET /health``
+- ``WS  /ws`` real-time push (``presence_tick``, ``scene_update``, ``photo_pinned``, ``memory_added``, ``quota_update``)
+- Full REST API ``/api/*`` matching ``docs/API_CONTRACT.md`` 100%
+- Local open-tile LRU proxy ``/api/tiles/{source}/{z}/{x}/{y}`` (+ ``/tiles/...`` alias)
+- MapLibre GL v5 Style JSON ``/api/tile-style/{theme}``
+- Offline GeoJSON ``/api/offline-geo``
+- Port auto-fallback across ``port .. port + 10`` on ``EADDRINUSE``
+
+This module is only the aiohttp ADAPTER: it translates ``aiohttp.web.Request`` into a
+framework-neutral :class:`transport.http_core.NeutralRequest`, dispatches to the shared handler
+and converts the neutral :class:`HttpResult` back. WebSocket + SSE streaming stay adapter-side.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import hmac
+import logging
+import os
+import secrets
+import sys  # noqa: F401 - tests patch ``bridges.web_server.sys.platform`` for the headless opener
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from aiohttp import WSMsgType, web
+
+try:
+    from ..core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
+    from ..core.map_service import MapCompanionService
+    from ..core.sse_hub import DEFAULT_HEARTBEAT_SECONDS, format_sse_comment, format_sse_frame
+    from ..transport.http_core import STANDALONE, HttpResult, NeutralRequest, RouterContext, Upload
+    from ..transport.loopback import is_strict_loopback_request, open_local_url_safely
+except ImportError:
+    from core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
+    from core.map_service import MapCompanionService
+    from core.sse_hub import DEFAULT_HEARTBEAT_SECONDS, format_sse_comment, format_sse_frame
+    from transport.http_core import STANDALONE, HttpResult, NeutralRequest, RouterContext, Upload
+    from transport.loopback import is_strict_loopback_request, open_local_url_safely
+
+from .avatar_bridge import CharacterAvatarBridge, UserAvatarBridge
+from .brand_icon_bridge import BrandIconBridge
+from .scene_art_bridge import SceneArtBridge
+from .tunnel import QuickTunnelManager
+
+__all__ = [
+    "AUTH_COOKIE_NAME",
+    "AUTH_TOKEN_FILENAME",
+    "AUTH_TOKEN_HEADER",
+    "DEFAULT_STANDALONE_PORT",
+    "MapWebServer",
+    "extract_auth_token_from_request",
+    "is_loopback_origin",
+    "is_strict_loopback_request",
+    "load_or_create_auth_token",
+    "normalize_origin",
+    "open_local_url_safely",
+    "resolve_standalone_port",
+    "to_aiohttp_response",
+]
+
+logger = logging.getLogger(__name__)
+
+AUTH_COOKIE_NAME = "mc_standalone_session"
+AUTH_TOKEN_HEADER = "X-Map-Companion-Token"
+AUTH_TOKEN_FILENAME = ".standalone_auth_token"
+
+_HEALTH_PATHS: frozenset[str] = frozenset({"/health", "/api/health"})
+_PAGE_ENTRY_PATHS: frozenset[str] = frozenset({"/", "/index.html"})
+_LOOPBACK_ORIGIN_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_CORS_ALLOW_METHODS = "GET, HEAD, POST, PUT, DELETE, OPTIONS"
+_CORS_ALLOW_HEADERS = "Content-Type, Accept, Authorization, X-Requested-With, X-Map-Companion-Token, Range, If-None-Match"
+_CORS_EXPOSE_HEADERS = "Content-Range, Accept-Ranges, Content-Length, ETag, Content-Encoding"
+
+
+def normalize_origin(raw: str | None) -> str:
+    """Normalize an HTTP(S) Origin/URL to canonical ``scheme://host[:port]`` (empty if invalid)."""
+    text = str(raw or "").strip()
+    if not text or text.lower() == "null":
+        return ""
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return ""
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    default_port = 80 if scheme == "http" else 443
+    formatted_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    if port is not None and port != default_port:
+        return f"{scheme}://{formatted_host}:{port}"
+    return f"{scheme}://{formatted_host}"
+
+
+def is_loopback_origin(origin: str | None) -> bool:
+    """Return True iff ``origin`` is an HTTP(S) loopback origin (127.0.0.1 / localhost / ::1)."""
+    norm = normalize_origin(origin)
+    if not norm:
+        return False
+    host = (urlsplit(norm).hostname or "").strip().lower()
+    if host in _LOOPBACK_ORIGIN_HOSTS:
+        return True
+    if host.startswith("127."):
+        parts = host.split(".")
+        return len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
+    return False
+
+
+def load_or_create_auth_token(data_dir: Path, configured_token: str | None = None) -> str:
+    """Load an existing per-install standalone auth token or persist a fresh 256-bit token."""
+    explicit = str(configured_token or "").strip()
+    if explicit:
+        return explicit
+    token_path = Path(data_dir) / AUTH_TOKEN_FILENAME
+    try:
+        if token_path.is_file():
+            saved = token_path.read_text(encoding="utf-8").strip()
+            if len(saved) >= 16:
+                return saved
+    except OSError:
+        logger.debug("Could not read persisted standalone auth token at %s", token_path)
+    token = secrets.token_urlsafe(32)
+    try:
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text(token, encoding="utf-8")
+        try:
+            os.chmod(token_path, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        logger.warning("Could not persist standalone auth token at %s; using ephemeral token", token_path)
+    return token
+
+
+def extract_auth_token_from_request(request: web.Request) -> tuple[str | None, str]:
+    """Extract an auth token from Bearer header, custom token header, query string, or cookie."""
+    auth_hdr = (request.headers.get("Authorization") or "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        tok = auth_hdr[7:].strip()
+        if tok:
+            return tok, "bearer"
+    hdr_tok = (request.headers.get(AUTH_TOKEN_HEADER) or "").strip()
+    if hdr_tok:
+        return hdr_tok, "header"
+    query_tok = (request.query.get("token") or "").strip()
+    if query_tok:
+        return query_tok, "query"
+    cookie_tok = (request.cookies.get(AUTH_COOKIE_NAME) or "").strip()
+    if cookie_tok:
+        return cookie_tok, "cookie"
+    return None, ""
+
+
+def _append_vary_origin(resp: web.StreamResponse) -> None:
+    existing = resp.headers.get("Vary", "")
+    parts = [p.strip() for p in existing.split(",") if p.strip()]
+    if not any(p.lower() == "origin" for p in parts):
+        parts.append("Origin")
+        resp.headers["Vary"] = ", ".join(parts)
+
+
+def _router_module() -> Any:
+    """Lazy import: ``transport.http_router`` imports bridge constants (avoids an import cycle)."""
+    try:
+        from ..transport import http_router
+    except ImportError:
+        from transport import http_router  # type: ignore[no-redef]
+    return http_router
+
+
+def to_aiohttp_response(result: HttpResult) -> web.StreamResponse:
+    """Convert a neutral :class:`HttpResult` into the equivalent legacy aiohttp response."""
+    headers = result.headers or None
+    if result.kind == "json":
+        return web.json_response(result.body, status=result.status, headers=headers)
+    if result.kind == "bytes":
+        if result.content_type is None:
+            return web.Response(status=result.status, headers=headers, body=result.body)
+        return web.Response(
+            body=result.body,
+            status=result.status,
+            content_type=result.content_type,
+            headers=headers,
+        )
+    if result.kind == "file":
+        return web.FileResponse(Path(result.body), headers=headers)
+    if result.kind == "text":
+        return web.Response(text=str(result.body), status=result.status, content_type=result.content_type or "text/plain")
+    raise ValueError(f"Unsupported neutral result kind: {result.kind!r}")
+
+
+async def _read_multipart(request: web.Request, file_fields: tuple[str, ...], max_bytes: int | None) -> Upload:
+    """Stream multipart parts: text parts -> ``fields``; file part chunk-capped at ``max_bytes``."""
+    upload = Upload()
+    reader = await request.multipart()
+    async for part in reader:
+        if part.name in file_fields:
+            upload.found = True
+            upload.filename = part.filename
+            if max_bytes is None:
+                upload.data = await part.read(decode=False)
+                continue
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = await part.read_chunk(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    upload.too_large = True
+                    upload.data = None
+                    return upload
+                chunks.append(chunk)
+            upload.data = b"".join(chunks)
+        elif part.name:
+            try:
+                upload.fields[part.name] = (await part.text()).strip()
+            except Exception:
+                continue
+    return upload
+
+
+class MapWebServer:
+    """Standalone HTTP + WebSocket server with automatic port fallback (+10 ports)."""
+
+    def __init__(
+        self,
+        service: MapCompanionService,
+        *,
+        host: str = "127.0.0.1",
+        port: int = DEFAULT_STANDALONE_PORT,
+        pages_dir: str | Path | None = None,
+        tunnel_manager: QuickTunnelManager | None = None,
+        avatar_bridge: CharacterAvatarBridge | None = None,
+        user_avatar_bridge: UserAvatarBridge | None = None,
+        brand_icon_bridge: BrandIconBridge | None = None,
+        scene_art_bridge: SceneArtBridge | None = None,
+        sse_heartbeat_seconds: float = DEFAULT_HEARTBEAT_SECONDS,
+        browser_opener: Callable[[str], bool] | None = None,
+        auth_token: str | None = None,
+    ) -> None:
+        self.service = service
+        self.host = (host or "127.0.0.1").strip()
+        self.preferred_port = int(port)
+        self.bound_port: int | None = None
+        self.sse_heartbeat_seconds = max(0.05, float(sse_heartbeat_seconds))
+        self._browser_opener = browser_opener
+        self.auth_token: str = load_or_create_auth_token(
+            service.data_dir,
+            auth_token if auth_token is not None else service.config.get("standalone_auth_token"),
+        )
+        self.pages_dir = (
+            Path(pages_dir)
+            if pages_dir
+            else (service.plugin_root / "pages" / "陪伴地图")
+        )
+        self.tunnel_manager = tunnel_manager or QuickTunnelManager(
+            enabled=bool(service.config.get("enable_quick_tunnel", False))
+        )
+        self.avatar_bridge = avatar_bridge or CharacterAvatarBridge(service)
+        self.user_avatar_bridge = user_avatar_bridge or UserAvatarBridge(service)
+        self.brand_icon_bridge = brand_icon_bridge or BrandIconBridge(service)
+        self.scene_art_bridge = scene_art_bridge or SceneArtBridge(service)
+        hook_kwargs: dict[str, Any] = {}
+        if getattr(self.service, "_avatar_info_fn", None) is None:
+            hook_kwargs["avatar_info_fn"] = self.avatar_bridge.get_avatar_info
+        if getattr(self.service, "_user_avatar_info_fn", None) is None:
+            hook_kwargs["user_avatar_info_fn"] = self.user_avatar_bridge.get_user_avatar_info
+        if getattr(self.service, "_brand_icon_info_fn", None) is None:
+            hook_kwargs["brand_icon_info_fn"] = self.brand_icon_bridge.get_icon_info
+        if getattr(self.service, "_scene_art_info_fn", None) is None:
+            hook_kwargs["scene_art_info_fn"] = self.scene_art_bridge.get_scene_art_info
+        if getattr(self.service, "_scene_art_capabilities_fn", None) is None:
+            hook_kwargs["scene_art_capabilities_fn"] = self.scene_art_bridge.get_scene_art_capabilities
+        if getattr(self.service, "_scene_auto_art_trigger_fn", None) is None:
+            hook_kwargs["scene_auto_art_trigger_fn"] = self.scene_art_bridge.maybe_auto_generate_scene_art
+        if getattr(self.service, "_art_jobs_fn", None) is None:
+            hook_kwargs["art_jobs_fn"] = self.scene_art_bridge.list_art_jobs
+        if hook_kwargs:
+            self.service.attach_hooks(**hook_kwargs)
+        self._router_ctx = RouterContext(self)
+        self.registered_routes: list[tuple[str, str, str]] = []
+        self.app = self._build_app()
+        self._runner: web.AppRunner | None = None
+        self._site: web.TCPSite | None = None
+
+    @property
+    def base_url(self) -> str:
+        display_host = "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host
+        port = self.bound_port or self.preferred_port
+        return f"http://{display_host}:{port}"
+
+    def authenticated_url(self, target_url: str | None = None) -> str:
+        """Return a shareable URL containing the standalone auth token query parameter."""
+        base = (target_url or self.base_url).rstrip("/")
+        sep = "&" if "?" in base else "?"
+        return f"{base}/{sep}token={self.auth_token}" if "?" not in base else f"{base}{sep}token={self.auth_token}"
+
+    # ------------------------------------------------------------ Security & CORS helpers
+    def _allowed_origins_for_request(self, request: web.Request) -> set[str]:
+        allowed: set[str] = set()
+        if request.host:
+            same = normalize_origin(f"{request.scheme}://{request.host}")
+            if same:
+                allowed.add(same)
+            fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").strip().lower()
+            if fwd_proto in ("http", "https"):
+                same_fwd = normalize_origin(f"{fwd_proto}://{request.host}")
+                if same_fwd:
+                    allowed.add(same_fwd)
+        cfg = getattr(self.service, "config", None) or {}
+        for key in ("companion_dashboard_url", "dashboard_url"):
+            norm = normalize_origin(cfg.get(key))
+            if norm:
+                allowed.add(norm)
+        raw_extra = cfg.get("standalone_allowed_origins")
+        if isinstance(raw_extra, str):
+            extras = [item.strip() for item in raw_extra.split(",") if item.strip()]
+        elif isinstance(raw_extra, (list, tuple, set)):
+            extras = [str(item).strip() for item in raw_extra if str(item).strip()]
+        else:
+            extras = []
+        for item in extras:
+            norm = normalize_origin(item)
+            if norm:
+                allowed.add(norm)
+        tunnel_url = getattr(self.tunnel_manager, "public_url", None)
+        if tunnel_url:
+            norm_tunnel = normalize_origin(tunnel_url)
+            if norm_tunnel:
+                allowed.add(norm_tunnel)
+        return allowed
+
+    def _resolve_allowed_origin(self, request: web.Request, *, is_loopback: bool) -> str | None:
+        raw_origin = (request.headers.get("Origin") or "").strip()
+        if not raw_origin:
+            return None
+        norm = normalize_origin(raw_origin)
+        if not norm:
+            return None
+        if norm in self._allowed_origins_for_request(request):
+            return raw_origin
+        if is_loopback and is_loopback_origin(norm):
+            return raw_origin
+        return None
+
+    def _is_referer_origin_allowed(self, request: web.Request, *, is_loopback: bool) -> bool:
+        raw_ref = (request.headers.get("Referer") or "").strip()
+        if not raw_ref:
+            return True
+        norm = normalize_origin(raw_ref)
+        if not norm:
+            return False
+        if norm in self._allowed_origins_for_request(request):
+            return True
+        if is_loopback and is_loopback_origin(norm):
+            return True
+        return False
+
+    def _apply_cors_headers(
+        self,
+        request: web.Request,
+        resp: web.StreamResponse,
+        *,
+        allowed_origin: str | None,
+    ) -> None:
+        if resp.prepared:
+            return
+        raw_origin = (request.headers.get("Origin") or "").strip()
+        is_health = request.path in _HEALTH_PATHS
+        if allowed_origin:
+            resp.headers["Access-Control-Allow-Origin"] = allowed_origin
+            resp.headers["Access-Control-Allow-Credentials"] = "true"
+            _append_vary_origin(resp)
+            resp.headers["Access-Control-Allow-Methods"] = _CORS_ALLOW_METHODS
+            resp.headers["Access-Control-Allow-Headers"] = _CORS_ALLOW_HEADERS
+            resp.headers["Access-Control-Expose-Headers"] = _CORS_EXPOSE_HEADERS
+        elif request.method == "OPTIONS" and not raw_origin:
+            resp.headers["Access-Control-Allow-Methods"] = _CORS_ALLOW_METHODS
+            resp.headers["Access-Control-Allow-Headers"] = _CORS_ALLOW_HEADERS
+            resp.headers["Access-Control-Expose-Headers"] = _CORS_EXPOSE_HEADERS
+        if is_health and (not raw_origin or allowed_origin is not None):
+            if request.method == "OPTIONS" or request.headers.get("Access-Control-Request-Private-Network"):
+                resp.headers["Access-Control-Allow-Private-Network"] = "true"
+
+    def _set_auth_cookie(self, request: web.Request, resp: web.StreamResponse) -> None:
+        if resp.prepared:
+            return
+        fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").strip().lower()
+        is_https = request.scheme == "https" or fwd_proto == "https"
+        resp.set_cookie(
+            AUTH_COOKIE_NAME,
+            self.auth_token,
+            httponly=True,
+            samesite="Lax",
+            path="/",
+            secure=is_https,
+        )
+
+    def _make_security_middleware(self) -> Any:
+        @web.middleware
+        async def _middleware(request: web.Request, handler: Any) -> web.StreamResponse:
+            is_loopback = is_strict_loopback_request(request.remote, request.host, request.headers)
+            raw_origin = (request.headers.get("Origin") or "").strip()
+            allowed_origin = self._resolve_allowed_origin(request, is_loopback=is_loopback)
+            is_health = request.path in _HEALTH_PATHS
+            is_page_entry = request.path in _PAGE_ENTRY_PATHS
+
+            # 1. Strict CORS preflight
+            if request.method == "OPTIONS":
+                if raw_origin and allowed_origin is None:
+                    return web.Response(status=403, text="Forbidden origin")
+                resp_opt: web.StreamResponse = web.Response(status=204)
+                self._apply_cors_headers(request, resp_opt, allowed_origin=allowed_origin)
+                return resp_opt
+
+            # 2. Health endpoint: unauthenticated liveness check, PNA strictly scoped here
+            if is_health:
+                try:
+                    resp_h = await handler(request)
+                except web.HTTPException as exc:
+                    resp_h = exc
+                self._apply_cors_headers(request, resp_h, allowed_origin=allowed_origin)
+                return resp_h
+
+            # 3. Token verification & cross-site request protection
+            candidate_tok, tok_source = extract_auth_token_from_request(request)
+            token_valid = bool(candidate_tok and hmac.compare_digest(candidate_tok, self.auth_token))
+            explicit_bad = bool(candidate_tok and not token_valid and tok_source in ("bearer", "header", "query"))
+            if explicit_bad:
+                resp_bad = web.json_response(
+                    {"status": "error", "error": "unauthorized", "message": "Invalid authentication token"},
+                    status=401,
+                    headers={"WWW-Authenticate": 'Bearer realm="map_companion"'},
+                )
+                self._apply_cors_headers(request, resp_bad, allowed_origin=allowed_origin)
+                return resp_bad
+
+            # Block cross-origin / cross-site browser requests (stops malicious websites from accessing 127.0.0.1!)
+            if raw_origin and allowed_origin is None:
+                return web.json_response(
+                    {"status": "error", "error": "forbidden_origin", "message": "Cross-origin access denied"},
+                    status=403,
+                )
+
+            sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            sec_fetch_mode = (request.headers.get("Sec-Fetch-Mode") or "").strip().lower()
+            raw_ref = (request.headers.get("Referer") or "").strip()
+            referer_explicitly_allowed = bool(raw_ref) and self._is_referer_origin_allowed(request, is_loopback=is_loopback)
+            header_authed = token_valid and tok_source in ("bearer", "header")
+            if sec_fetch_site == "cross-site" and not (
+                header_authed
+                or allowed_origin is not None
+                or referer_explicitly_allowed
+                or (is_page_entry and sec_fetch_mode == "navigate")
+            ):
+                return web.json_response(
+                    {"status": "error", "error": "cross_site_blocked", "message": "Cross-site request blocked"},
+                    status=403,
+                )
+
+            is_protected_endpoint = (
+                request.path.startswith("/api/")
+                or request.path.startswith("/events/")
+                or request.path.startswith("/tiles/")
+                or request.path == "/ws"
+            )
+            if is_protected_endpoint and not header_authed and not self._is_referer_origin_allowed(request, is_loopback=is_loopback):
+                return web.json_response(
+                    {"status": "error", "error": "forbidden_referer", "message": "Cross-origin referer denied"},
+                    status=403,
+                )
+
+            # Non-loopback (LAN / Cloudflare Tunnel / reverse-proxied) requests strictly require valid auth token
+            if not is_loopback and not token_valid:
+                resp_unauth = web.json_response(
+                    {
+                        "status": "error",
+                        "error": "unauthorized",
+                        "message": "Authentication token required for remote standalone access",
+                    },
+                    status=401,
+                    headers={"WWW-Authenticate": 'Bearer realm="map_companion"'},
+                )
+                self._apply_cors_headers(request, resp_unauth, allowed_origin=allowed_origin)
+                return resp_unauth
+
+            try:
+                resp = await handler(request)
+            except web.HTTPException as exc:
+                resp = exc
+
+            # Seamless loopback auto-cookie bootstrap on / (and remote cookie bootstrap when ?token= verified)
+            if is_page_entry and (is_loopback or token_valid) and resp.status < 400:
+                self._set_auth_cookie(request, resp)
+            elif token_valid and tok_source == "query" and request.method == "GET" and resp.status < 400:
+                self._set_auth_cookie(request, resp)
+
+            self._apply_cors_headers(request, resp, allowed_origin=allowed_origin)
+            return resp
+
+        return _middleware
+
+    # ------------------------------------------------------------ Route table adapter
+    def _build_app(self) -> web.Application:
+        """Register EVERY standalone route from the single declarative ``ROUTES`` table."""
+        router_mod = _router_module()
+        app = web.Application(middlewares=[self._make_security_middleware()], client_max_size=25 * 1024 * 1024)
+        registered: list[tuple[str, str, str]] = []
+        for spec in router_mod.standalone_routes():
+            view = self._view_for(spec, router_mod)
+            for path in spec.standalone_full_paths():
+                for method in spec.standalone_methods():
+                    if method == "GET":
+                        app.router.add_get(path, view)  # aiohttp folds HEAD into GET routes
+                    else:
+                        app.router.add_route(method, path, view)
+                    registered.append((method, path, spec.handler))
+        self.registered_routes = registered
+        return app
+
+    def _view_for(self, spec: Any, router_mod: Any) -> Callable[[web.Request], Awaitable[web.StreamResponse]]:
+        if spec.adapter_side:
+            native = {"ws": self._handle_ws, "events_stream": self._handle_events_stream}
+            return native[spec.handler]
+        handler = router_mod.shared_handler(spec)
+
+        async def _view(request: web.Request) -> web.StreamResponse:
+            result = await handler(self._router_ctx, self._neutral_request(request))
+            return to_aiohttp_response(result)
+
+        _view.__name__ = f"_handle_{spec.handler}"
+        return _view
+
+    def _neutral_request(self, request: web.Request) -> NeutralRequest:
+        ctype = (request.content_type or "").lower()
+        return NeutralRequest(
+            transport=STANDALONE,
+            method=request.method,
+            query=request.query,
+            path_params=dict(request.match_info),
+            headers=request.headers,
+            content_type=ctype,
+            is_multipart=ctype.startswith("multipart/"),
+            json_loader=lambda: self._read_json(request),
+            body_loader=request.read,
+            multipart_loader=lambda fields, max_bytes: _read_multipart(request, fields, max_bytes),
+            remote=request.remote or "",
+            scheme=request.scheme,
+            host=request.host,
+            query_string=request.query_string,
+            raw_path=request.raw_path,
+            raw=request,
+        )
+
+    @staticmethod
+    async def _read_json(request: web.Request) -> dict[str, Any]:
+        try:
+            data = await request.json()
+            out = data if isinstance(data, dict) else {}
+        except Exception:
+            out = {}
+        query_scope = (request.query.get("scope") or "").strip().lower()
+        if query_scope and "scope" not in out and "scope_kind" not in out:
+            out["scope"] = query_scope
+        return out
+
+    def _resolve_active_world_map_art_key(self, world_id: str | None = None, role_id: str | None = None) -> str:
+        try:
+            from ..transport.handlers_media import resolve_active_world_map_art_key
+        except ImportError:
+            from transport.handlers_media import resolve_active_world_map_art_key  # type: ignore[no-redef]
+        return resolve_active_world_map_art_key(self.service, world_id=world_id, role_id=role_id)
+
+    # ------------------------------------------------------------ Lifecycle
+    async def start(self) -> int:
+        """Start listening on ``preferred_port`` with automatic +10 port fallback."""
+        self._runner = web.AppRunner(self.app, access_log=None)
+        await self._runner.setup()
+
+        last_exc: Exception | None = None
+        for offset in range(11):
+            candidate_port = self.preferred_port + offset
+            site = web.TCPSite(self._runner, self.host, candidate_port)
+            try:
+                await site.start()
+                self._site = site
+                actual_port = candidate_port
+                if actual_port == 0:
+                    server = getattr(site, "_server", None)
+                    sockets = getattr(server, "sockets", None) or ()
+                    if sockets:
+                        actual_port = int(sockets[0].getsockname()[1])
+                self.bound_port = actual_port
+                logger.info("MapCompanion standalone server listening at %s", self.base_url)
+                return actual_port
+            except OSError as exc:
+                last_exc = exc
+                if exc.errno in (errno.EADDRINUSE, 10048, 98):
+                    logger.debug("Port %s busy, trying next fallback port...", candidate_port)
+                    continue
+                raise
+
+        raise RuntimeError(
+            f"Unable to bind MapWebServer on {self.host}:{self.preferred_port}..{self.preferred_port + 10}: {last_exc}"
+        )
+
+    async def stop(self) -> None:
+        self.service.sse_hub.close_all()
+        await self.service.geo_gateway.shutdown_prefetch()
+        await self.service.offline_packs.close()
+        await self.tunnel_manager.stop()
+        if self._runner is not None:
+            await self._runner.cleanup()
+            self._runner = None
+            self._site = None
+        self.bound_port = None
+
+    # ------------------------------------------------------------ Adapter-side: WS & SSE
+    async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=25.0)
+        await ws.prepare(request)
+        ws_scope = (request.query.get("scope") or "private").strip().lower()
+        if ws_scope != "group":
+            ws_scope = "private"
+
+        async def _push(event_type: str, data: dict[str, Any]) -> None:
+            if ws.closed:
+                return
+            if ws_scope == "group":
+                sanitized = self.service.sanitize_event_for_scope(event_type, data, scope_kind="group")
+                if sanitized is None:
+                    return
+                await ws.send_json({"type": event_type, "data": sanitized})
+            else:
+                await ws.send_json({"type": event_type, "data": data})
+
+        self.service.subscribe_ws(_push)
+        try:
+            await ws.send_json(
+                {
+                    "type": "connected",
+                    "data": {
+                        "plugin": "astrbot_plugin_map_companion",
+                        "url": self.base_url,
+                        "scope": ws_scope,
+                    },
+                }
+            )
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    if msg.data.strip().lower() == "ping":
+                        await ws.send_json({"type": "pong", "data": {}})
+                elif msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            self.service.unsubscribe_ws(_push)
+        return ws
+
+    async def _handle_events_stream(self, request: web.Request) -> web.StreamResponse:
+        """Real-time SSE stream with bounded queues, 25s heartbeats, and leak-free cleanup."""
+        sse_scope = (request.query.get("scope") or "private").strip().lower()
+        if sse_scope != "group":
+            sse_scope = "private"
+
+        is_loopback = is_strict_loopback_request(request.remote, request.host, request.headers)
+        allowed_origin = self._resolve_allowed_origin(request, is_loopback=is_loopback)
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
+        self._apply_cors_headers(request, resp, allowed_origin=allowed_origin)
+        await resp.prepare(request)
+        sub = self.service.sse_hub.subscribe(scope_kind=sse_scope)
+        try:
+            await resp.write(
+                format_sse_frame(
+                    "connected",
+                    {
+                        "ok": True,
+                        "plugin": "astrbot_plugin_map_companion",
+                        "scope": sse_scope,
+                    },
+                    event_id=0,
+                )
+            )
+            while not sub.closed:
+                try:
+                    frame = await asyncio.wait_for(sub.queue.get(), timeout=self.sse_heartbeat_seconds)
+                except asyncio.TimeoutError:
+                    await resp.write(format_sse_comment("ping"))
+                    continue
+                if frame is None:
+                    break
+                await resp.write(frame)
+        except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, RuntimeError, OSError):
+            pass
+        finally:
+            self.service.sse_hub.unsubscribe(sub)
+        try:
+            await resp.write_eof()
+        except Exception:
+            pass
+        return resp

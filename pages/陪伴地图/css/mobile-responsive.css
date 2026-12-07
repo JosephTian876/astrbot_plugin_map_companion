@@ -1,0 +1,2510 @@
+/* ============================================================================
+   陪伴地图 · 移动端与嵌入 WebUI 旗舰响应式设计系统 (mobile-responsive.css)
+   ----------------------------------------------------------------------------
+   目标环境：
+   - 手机浏览器 (<768px 竖屏 360/390/430px & 横屏 844×390)
+   - iOS Safari / Android Chrome / AstrBot 移动 WebUI 沙盒 iframe / ?embed=android
+   - 桌面端 (>=768px 且高度 >500px 且非 ?embed=android) 100% 零改动、零视觉影响
+   ============================================================================ */
+
+/* 默认桌面端隐藏全部移动端专属控件 */
+.mc-mobile-only,
+.mc-triad-short,
+.mc-m-rail,
+.mc-m-locate-pop,
+.mc-m-bottom-chrome,
+.mc-m-search-fallback,
+.mc-m-webgl-banner,
+.mc-m-measure-bar,
+.mc-m-indoor-bar,
+.mc-m-indoor-fit-btn,
+.mc-m-indoor-peek-handle,
+.mc-m-sheet-backdrop,
+.mc-m-bottom-sheet,
+.mc-embed-menu-btn,
+#btn-m-rail-menu,
+#btn-mobile-overflow,
+#btn-mobile-scene-more,
+#btn-sheet-peek-cta {
+  display: none;
+}
+
+/* 纯 CSS 预保护：确保 100dvh 与小屏无 FOUC */
+@media (max-width: 767.98px), (max-height: 500px) and (max-width: 960px) {
+  html,
+  body {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .mc-app {
+    height: 100vh;
+    height: 100dvh;
+    width: 100%;
+    max-width: 100vw;
+    overflow: hidden;
+  }
+
+  .mc-sidebar,
+  #view-map .mc-map-top-controls,
+  #view-map .mc-ge-topright-stack,
+  #view-map .mc-ge-layer-deck,
+  #view-map .mc-ge-right-hud,
+  #view-map #ge-nav-cluster,
+  #view-map .mc-map-fab-stack,
+  #view-map .mc-ge-orbit-toast,
+  #view-map .mc-place-popover {
+    display: none !important;
+  }
+}
+
+/* ============================================================================
+   1. 全局移动外壳与精简顶栏 (<= 46px · 360px 宽零溢出)
+   ============================================================================ */
+:root.mc-mobile-ui,
+:root[data-embed="android"] {
+  --mc-m-topbar-h: 44px;
+  --mc-m-sheet-peek: 70px;
+}
+
+/* Android 原生外壳嵌入模式 (?embed=android)：隐藏 WebView 重复顶栏，把完整画面交给原生单一顶栏，彻底零遮挡 */
+:root[data-embed="android"] {
+  --mc-m-topbar-h: 0px;
+}
+
+:root[data-embed="android"] .mc-topbar {
+  display: none !important;
+}
+
+:root[data-embed="android"] .mc-embed-menu-btn {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0;
+  margin-left: 4px;
+  border-radius: var(--mc-r-sm, 8px);
+  border: 1px solid var(--mc-line);
+  background: var(--mc-surface-soft);
+  color: var(--mc-text-strong);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+:root[data-embed="android"] .mc-embed-menu-btn:active {
+  transform: scale(0.94);
+}
+
+:root[data-embed="android"] #btn-m-rail-menu:not([hidden]) {
+  display: inline-flex !important;
+}
+
+:root.mc-mobile-ui,
+:root.mc-mobile-ui body,
+:root[data-embed="android"],
+:root[data-embed="android"] body {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+:root.mc-mobile-ui .mc-app,
+:root[data-embed="android"] .mc-app {
+  height: 100vh;
+  height: 100dvh;
+  width: 100%;
+  max-width: 100vw;
+  overflow: hidden;
+}
+
+:root.mc-mobile-ui .mc-sidebar,
+:root[data-embed="android"] .mc-sidebar {
+  display: none !important;
+}
+
+:root.mc-mobile-ui:not([data-embed="android"]) .mc-topbar {
+  height: calc(var(--mc-m-topbar-h, 44px) + env(safe-area-inset-top, 0px));
+  min-height: var(--mc-m-topbar-h, 44px);
+  padding: env(safe-area-inset-top, 0px) calc(8px + env(safe-area-inset-right, 0px)) 0 calc(8px + env(safe-area-inset-left, 0px));
+  gap: 6px;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--mc-surface);
+  border-bottom: 1px solid var(--mc-line);
+}
+
+:root.mc-mobile-ui .mc-brand-text,
+:root.mc-mobile-ui .mc-topbar-center,
+:root.mc-mobile-ui .mc-kbd-hint,
+:root.mc-mobile-ui #topbar-overflow-wrap,
+:root.mc-mobile-ui #btn-topbar-overflow,
+:root.mc-mobile-ui #topbar-overflow-menu,
+:root.mc-mobile-ui #btn-open-album,
+:root.mc-mobile-ui #btn-open-workshop,
+:root.mc-mobile-ui #btn-open-skills,
+:root.mc-mobile-ui #btn-open-settings,
+:root[data-embed="android"] .mc-brand-text,
+:root[data-embed="android"] .mc-topbar-center,
+:root[data-embed="android"] .mc-kbd-hint,
+:root[data-embed="android"] #topbar-overflow-wrap,
+:root[data-embed="android"] #btn-topbar-overflow,
+:root[data-embed="android"] #topbar-overflow-menu,
+:root[data-embed="android"] #btn-open-album,
+:root[data-embed="android"] #btn-open-workshop,
+:root[data-embed="android"] #btn-open-skills,
+:root[data-embed="android"] #btn-open-settings {
+  display: none !important;
+}
+
+:root.mc-mobile-ui .mc-topbar-left,
+:root[data-embed="android"] .mc-topbar-left {
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 6px;
+  align-items: center;
+}
+
+:root.mc-mobile-ui .mc-brand,
+:root[data-embed="android"] .mc-brand {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 30px;
+}
+
+:root.mc-mobile-ui .mc-brand-mark,
+:root[data-embed="android"] .mc-brand-mark {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--mc-r-sm);
+}
+
+:root.mc-mobile-ui .mc-triad,
+:root[data-embed="android"] .mc-triad {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 248px;
+  height: 34px;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--mc-r-md);
+}
+
+:root.mc-mobile-ui .mc-triad-btn,
+:root[data-embed="android"] .mc-triad-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: var(--mc-r-md);
+  font-size: 12.5px;
+  font-weight: 500;
+  gap: 0;
+  justify-content: center;
+}
+
+:root.mc-mobile-ui .mc-triad-btn.has-mobile-short > span:not(.mc-triad-short),
+:root[data-embed="android"] .mc-triad-btn.has-mobile-short > span:not(.mc-triad-short) {
+  display: none !important;
+}
+
+:root.mc-mobile-ui .mc-triad-btn.has-mobile-short > .mc-triad-short,
+:root[data-embed="android"] .mc-triad-btn.has-mobile-short > .mc-triad-short {
+  display: inline !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root.mc-mobile-ui .mc-topbar-right,
+:root[data-embed="android"] .mc-topbar-right {
+  flex: 0 0 auto;
+  gap: 5px;
+  align-items: center;
+}
+
+:root.mc-mobile-ui #btn-open-global-search,
+:root.mc-mobile-ui #btn-mobile-overflow,
+:root[data-embed="android"] #btn-open-global-search,
+:root[data-embed="android"] #btn-mobile-overflow {
+  display: inline-flex !important;
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  border-radius: var(--mc-r-md);
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  border: 1px solid var(--mc-line-firm);
+  background: var(--mc-surface-soft);
+  color: var(--mc-text-strong);
+  cursor: pointer;
+}
+
+:root.mc-mobile-ui #btn-open-global-search .mc-btn-label-hide-xs,
+:root[data-embed="android"] #btn-open-global-search .mc-btn-label-hide-xs {
+  display: none !important;
+}
+
+/* ============================================================================
+   2. Tab 1 — 3D 地图 (Apple Maps / Google Earth Mobile 级纯净画布 >= 70% 净视野)
+   ============================================================================ */
+:root.mc-mobile-ui #view-map .mc-map-top-controls,
+:root.mc-mobile-ui #view-map .mc-ge-topright-stack,
+:root.mc-mobile-ui #view-map .mc-ge-layer-deck,
+:root.mc-mobile-ui #view-map .mc-ge-right-hud,
+:root.mc-mobile-ui #view-map #ge-nav-cluster,
+:root.mc-mobile-ui #view-map .mc-map-fab-stack,
+:root.mc-mobile-ui #view-map .mc-ge-orbit-toast,
+:root.mc-mobile-ui #view-map .mc-place-popover,
+:root.mc-mobile-ui #view-map .mc-vector-backdrop-bar,
+:root.mc-mobile-ui #view-map .mc-custom-zoom-controls,
+:root.mc-mobile-ui #view-map .maplibregl-ctrl-bottom-left,
+:root.mc-mobile-ui #view-map .maplibregl-ctrl-bottom-right,
+:root[data-embed="android"] #view-map .mc-map-top-controls,
+:root[data-embed="android"] #view-map .mc-ge-topright-stack,
+:root[data-embed="android"] #view-map .mc-ge-layer-deck,
+:root[data-embed="android"] #view-map .mc-ge-right-hud,
+:root[data-embed="android"] #view-map #ge-nav-cluster,
+:root[data-embed="android"] #view-map .mc-map-fab-stack,
+:root[data-embed="android"] #view-map .mc-ge-orbit-toast,
+:root[data-embed="android"] #view-map .mc-place-popover,
+:root[data-embed="android"] #view-map .mc-vector-backdrop-bar,
+:root[data-embed="android"] #view-map .mc-custom-zoom-controls,
+:root[data-embed="android"] #view-map .maplibregl-ctrl-bottom-left,
+:root[data-embed="android"] #view-map .maplibregl-ctrl-bottom-right {
+  display: none !important;
+}
+
+/* 顶部唯一通透悬浮搜索胶囊（自动跟随明暗 6 套主题，尊重安全区与横屏挖孔，零碰撞） */
+:root.mc-mobile-ui #view-map .mc-ge-search-shell,
+:root[data-embed="android"] #view-map .mc-ge-search-shell {
+  position: absolute;
+  top: 8px;
+  left: calc(12px + env(safe-area-inset-left, 0px));
+  right: calc(12px + env(safe-area-inset-right, 0px));
+  width: auto;
+  max-width: none;
+  z-index: 26;
+  gap: 6px;
+}
+
+:root[data-embed="android"] #view-map .mc-ge-search-shell,
+:root[data-embed="android"] .mc-m-search-fallback {
+  top: calc(8px + env(safe-area-inset-top, 0px));
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-search-bar,
+:root[data-embed="android"] #view-map .mc-ge-search-bar {
+  height: 42px;
+  padding: 0 12px;
+  border-radius: var(--mc-r-lg) !important;
+  background: var(--mc-veil-strong);
+  border: 1px solid var(--mc-line-firm);
+  box-shadow: 0 4px 18px rgba(18, 22, 30, 0.14);
+  color: var(--mc-text-strong);
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-search-icon,
+:root[data-embed="android"] #view-map .mc-ge-search-icon {
+  color: var(--mc-text-soft);
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-search-input,
+:root[data-embed="android"] #view-map .mc-ge-search-input {
+  color: var(--mc-text-strong);
+  font-size: 15px;
+  line-height: 1.25;
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-search-input::placeholder,
+:root[data-embed="android"] #view-map .mc-ge-search-input::placeholder {
+  color: var(--mc-text-soft);
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-search-clear,
+:root[data-embed="android"] #view-map .mc-ge-search-clear {
+  background: var(--mc-surface-sunken);
+  color: var(--mc-text-strong);
+  width: 24px;
+  height: 24px;
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-search-dropdown,
+:root[data-embed="android"] #view-map .mc-ge-search-dropdown {
+  background: var(--mc-surface-raised);
+  border: 1px solid var(--mc-line-firm);
+  border-radius: var(--mc-r-lg);
+  max-height: 44dvh;
+  box-shadow: var(--mc-shadow-lift);
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-search-group-hdr,
+:root[data-embed="android"] #view-map .mc-ge-search-group-hdr {
+  color: var(--mc-text-soft);
+  background: var(--mc-surface-soft);
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-search-item,
+:root[data-embed="android"] #view-map .mc-ge-search-item {
+  color: var(--mc-text-strong);
+  border-bottom-color: var(--mc-line);
+  min-height: 44px;
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-search-item-title,
+:root[data-embed="android"] #view-map .mc-ge-search-item-title {
+  color: var(--mc-text-strong);
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-search-item-sub,
+:root[data-embed="android"] #view-map .mc-ge-search-item-sub {
+  color: var(--mc-text-soft);
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-search-item-dist,
+:root[data-embed="android"] #view-map .mc-ge-search-item-dist {
+  color: var(--mc-accent-ink);
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-search-lucky,
+:root[data-embed="android"] #view-map .mc-ge-search-lucky {
+  color: var(--mc-accent-ink);
+  background: var(--mc-accent-quiet);
+  border-top-color: var(--mc-line);
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-knowledge-card,
+:root[data-embed="android"] #view-map .mc-ge-knowledge-card {
+  background: var(--mc-surface-raised);
+  border: 1px solid var(--mc-line-firm);
+  color: var(--mc-text-strong);
+  max-height: 46dvh;
+  overflow-y: auto;
+  box-shadow: var(--mc-shadow-lift);
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-kc-title,
+:root.mc-mobile-ui #view-map .mc-ge-kc-wiki-text,
+:root[data-embed="android"] #view-map .mc-ge-kc-title,
+:root[data-embed="android"] #view-map .mc-ge-kc-wiki-text {
+  color: var(--mc-text-strong);
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-kc-sub,
+:root.mc-mobile-ui #view-map .mc-ge-kc-wiki-loading,
+:root[data-embed="android"] #view-map .mc-ge-kc-sub,
+:root[data-embed="android"] #view-map .mc-ge-kc-wiki-loading {
+  color: var(--mc-text-soft);
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-kc-close,
+:root.mc-mobile-ui #view-map .mc-ge-kc-chip,
+:root.mc-mobile-ui #view-map .mc-ge-kc-btn,
+:root[data-embed="android"] #view-map .mc-ge-kc-close,
+:root[data-embed="android"] #view-map .mc-ge-kc-chip,
+:root[data-embed="android"] #view-map .mc-ge-kc-btn {
+  background: var(--mc-surface-soft);
+  border-color: var(--mc-line-firm);
+  color: var(--mc-text-strong);
+}
+
+:root.mc-mobile-ui #view-map .mc-ge-kc-btn.is-primary,
+:root[data-embed="android"] #view-map .mc-ge-kc-btn.is-primary {
+  background: var(--mc-accent-solid);
+  color: var(--mc-on-solid);
+  border-color: transparent;
+}
+
+/* 降级/手绘地图时的统一悬浮搜索胶囊（当 geHud 搜索栏不可见时显示） */
+:root.mc-mobile-ui .mc-m-search-fallback,
+:root[data-embed="android"] .mc-m-search-fallback {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  position: absolute;
+  top: 8px;
+  left: calc(12px + env(safe-area-inset-left, 0px));
+  right: calc(12px + env(safe-area-inset-right, 0px));
+  height: 42px;
+  padding: 0 13px;
+  border-radius: var(--mc-r-lg);
+  background: var(--mc-veil-strong);
+  border: 1px solid var(--mc-line-firm);
+  box-shadow: 0 4px 18px rgba(18, 22, 30, 0.14);
+  color: var(--mc-text-soft);
+  font-size: 14px;
+  text-align: left;
+  z-index: 25;
+  cursor: pointer;
+}
+
+:root.mc-mobile-ui .mc-m-search-fallback[hidden],
+:root[data-embed="android"] .mc-m-search-fallback[hidden] {
+  display: none !important;
+}
+
+/* 美学封神 #5: 移动端统一顶栏垂直 Flex 浮条堆栈（ETA / 测距 / WebGL 提示自动顺排，彻底零碰撞） */
+:root.mc-mobile-ui .mc-m-top-stack,
+:root[data-embed="android"] .mc-m-top-stack {
+  position: absolute;
+  top: 58px;
+  left: calc(12px + env(safe-area-inset-left, 0px));
+  right: calc(62px + env(safe-area-inset-right, 0px));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  pointer-events: none;
+  z-index: 26;
+}
+
+:root[data-embed="android"] .mc-m-top-stack {
+  top: calc(58px + env(safe-area-inset-top, 0px));
+}
+
+:root.mc-mobile-ui .mc-m-top-stack > *,
+:root[data-embed="android"] .mc-m-top-stack > * {
+  position: relative !important;
+  top: auto !important;
+  left: auto !important;
+  right: auto !important;
+  transform: none !important;
+  width: 100%;
+  max-width: 100%;
+  pointer-events: auto;
+}
+
+/* 低配设备无 WebGL2 优雅降级提示轻条（严格位于统一浮条堆栈内，零碰撞） */
+:root.mc-mobile-ui .mc-m-webgl-banner,
+:root[data-embed="android"] .mc-m-webgl-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  position: relative;
+  padding: 7px 10px;
+  border-radius: var(--mc-r-lg);
+  background: var(--mc-warn-quiet);
+  border: 1px solid var(--mc-warn);
+  color: var(--mc-warn-ink);
+  font-size: 11.5px;
+  line-height: 1.35;
+  z-index: 30;
+  box-shadow: var(--mc-shadow-sm);
+}
+
+:root.mc-mobile-ui .mc-m-webgl-banner[hidden],
+:root[data-embed="android"] .mc-m-webgl-banner[hidden] {
+  display: none !important;
+}
+
+:root.mc-mobile-ui .mc-m-webgl-banner-close,
+:root[data-embed="android"] .mc-m-webgl-banner-close {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--mc-r-sm);
+  border: 0;
+  background: rgba(0, 0, 0, 0.08);
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+/* 移动端测距活动轻条（严格位于统一浮条堆栈内，零碰撞） */
+:root.mc-mobile-ui .mc-m-measure-bar,
+:root[data-embed="android"] .mc-m-measure-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  position: relative;
+  padding: 7px 10px;
+  border-radius: var(--mc-r-lg);
+  background: var(--mc-surface-raised);
+  border: 1.5px solid var(--mc-accent);
+  color: var(--mc-text-strong);
+  font-size: 12px;
+  font-weight: 600;
+  z-index: 25;
+  box-shadow: var(--mc-shadow);
+}
+
+:root.mc-mobile-ui .mc-m-measure-bar[hidden],
+:root[data-embed="android"] .mc-m-measure-bar[hidden] {
+  display: none !important;
+}
+
+/* 实时出行 ETA 进度 HUD（避让右侧 42px 图标轨，严格零碰撞） */
+:root.mc-mobile-ui .mc-hud-travel-eta,
+:root[data-embed="android"] .mc-hud-travel-eta {
+  display: flex;
+  left: 12px;
+  right: 62px;
+  top: 62px;
+  transform: none;
+  max-width: none;
+  width: auto;
+  padding: 6px 10px;
+  gap: 8px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+:root.mc-mobile-ui .mc-hud-travel-eta[hidden],
+:root[data-embed="android"] .mc-hud-travel-eta[hidden] {
+  display: none !important;
+}
+
+:root.mc-mobile-ui .mc-hud-travel-eta .mc-hud-eta-body,
+:root[data-embed="android"] .mc-hud-travel-eta .mc-hud-eta-body {
+  min-width: 0;
+}
+
+:root.mc-mobile-ui .mc-hud-travel-eta .mc-hud-eta-top,
+:root[data-embed="android"] .mc-hud-travel-eta .mc-hud-eta-top {
+  min-width: 0;
+  gap: 6px;
+}
+
+:root.mc-mobile-ui .mc-hud-travel-eta .mc-hud-eta-label,
+:root[data-embed="android"] .mc-hud-travel-eta .mc-hud-eta-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 右侧竖排磨砂玻璃图标轨（42×42px 触控方圆钮 · 零文字拥挤 · 尊重安全区） */
+:root.mc-mobile-ui .mc-m-rail,
+:root[data-embed="android"] .mc-m-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  position: absolute;
+  top: 58px;
+  right: calc(10px + env(safe-area-inset-right, 0px));
+  z-index: 25;
+}
+
+:root[data-embed="android"] .mc-m-rail {
+  top: calc(58px + env(safe-area-inset-top, 0px));
+}
+
+:root.mc-mobile-ui .mc-m-rail-btn,
+:root[data-embed="android"] .mc-m-rail-btn {
+  width: 42px;
+  height: 42px;
+  border-radius: var(--mc-r-lg);
+  border: 1px solid var(--mc-line-firm);
+  background: var(--mc-veil-strong);
+  color: var(--mc-text-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  line-height: 1;
+  box-shadow: 0 4px 14px rgba(18, 22, 30, 0.14);
+  cursor: pointer;
+  transition: transform 120ms ease, background 140ms ease, border-color 140ms ease;
+}
+
+:root.mc-mobile-ui .mc-m-rail-btn:active,
+:root[data-embed="android"] .mc-m-rail-btn:active {
+  transform: scale(0.93);
+}
+
+:root.mc-mobile-ui .mc-m-rail-btn.is-active,
+:root[data-embed="android"] .mc-m-rail-btn.is-active {
+  background: var(--mc-accent-quiet);
+  border-color: var(--mc-accent);
+  color: var(--mc-accent-ink);
+}
+
+:root.mc-mobile-ui .mc-m-rail-btn.is-accent,
+:root[data-embed="android"] .mc-m-rail-btn.is-accent {
+  background: var(--mc-accent-solid);
+  border-color: var(--mc-accent-solid);
+  color: var(--mc-on-solid);
+}
+
+:root.mc-mobile-ui .mc-m-rail-btn[hidden],
+:root[data-embed="android"] .mc-m-rail-btn[hidden] {
+  display: none !important;
+}
+
+/* 定位智能快捷气泡（严格位于 📍 左侧，零遮挡） */
+:root.mc-mobile-ui .mc-m-locate-pop,
+:root[data-embed="android"] .mc-m-locate-pop {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  position: absolute;
+  top: 108px;
+  right: calc(60px + env(safe-area-inset-right, 0px));
+  min-width: 132px;
+  padding: 6px;
+  border-radius: var(--mc-r-lg);
+  background: var(--mc-surface-raised);
+  border: 1px solid var(--mc-line-firm);
+  box-shadow: var(--mc-shadow-lift);
+  z-index: 27;
+}
+
+:root[data-embed="android"] .mc-m-locate-pop {
+  top: calc(108px + env(safe-area-inset-top, 0px));
+}
+
+:root.mc-mobile-ui .mc-m-locate-pop[hidden],
+:root[data-embed="android"] .mc-m-locate-pop[hidden] {
+  display: none !important;
+}
+
+:root.mc-mobile-ui .mc-m-locate-opt,
+:root[data-embed="android"] .mc-m-locate-opt {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: var(--mc-r-md);
+  border: 0;
+  background: transparent;
+  color: var(--mc-text-strong);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+:root.mc-mobile-ui .mc-m-locate-opt:active,
+:root.mc-mobile-ui .mc-m-locate-opt:hover,
+:root[data-embed="android"] .mc-m-locate-opt:active,
+:root[data-embed="android"] .mc-m-locate-opt:hover {
+  background: var(--mc-accent-quiet);
+  color: var(--mc-accent-ink);
+}
+
+:root.mc-mobile-ui .mc-m-locate-opt[hidden],
+:root[data-embed="android"] .mc-m-locate-opt[hidden] {
+  display: none !important;
+}
+
+/* 底部极简比例尺 + 旋转时浮现的迷你指南针（精准锚定在 Peek 抽屉正上方） */
+:root.mc-mobile-ui .mc-m-bottom-chrome,
+:root[data-embed="android"] .mc-m-bottom-chrome {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  position: absolute;
+  left: 12px;
+  right: 10px;
+  bottom: calc(var(--mc-m-sheet-peek, 70px) + 10px + env(safe-area-inset-bottom, 0px));
+  z-index: 24;
+  pointer-events: none;
+  transition: opacity 180ms ease;
+}
+
+/* Android 嵌入宿主已为原生导航岛预留底部空间，禁止叠加 WebView safe-area-inset-bottom */
+:root[data-embed="android"] .mc-m-bottom-chrome {
+  bottom: calc(var(--mc-m-sheet-peek, 70px) + 10px);
+}
+
+:root.mc-mobile-ui .mc-m-bottom-chrome.is-sheet-raised,
+:root[data-embed="android"] .mc-m-bottom-chrome.is-sheet-raised {
+  opacity: 0;
+  pointer-events: none;
+}
+
+:root.mc-mobile-ui .mc-m-scale-pill,
+:root[data-embed="android"] .mc-m-scale-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--mc-r-sm);
+  background: var(--mc-veil-strong);
+  border: 1px solid var(--mc-line);
+  color: var(--mc-text-strong);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 2px 8px rgba(18, 22, 30, 0.12);
+}
+
+:root.mc-mobile-ui .mc-m-scale-line,
+:root[data-embed="android"] .mc-m-scale-line {
+  display: inline-block;
+  width: 38px;
+  height: 5px;
+  border-left: 1.5px solid var(--mc-text-strong);
+  border-right: 1.5px solid var(--mc-text-strong);
+  border-bottom: 1.5px solid var(--mc-text-strong);
+}
+
+:root.mc-mobile-ui .mc-m-compass-btn,
+:root[data-embed="android"] .mc-m-compass-btn {
+  pointer-events: auto;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid var(--mc-line-firm);
+  background: var(--mc-veil-strong);
+  color: var(--mc-text-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 14px rgba(18, 22, 30, 0.16);
+  cursor: pointer;
+}
+
+:root.mc-mobile-ui .mc-m-compass-btn[hidden],
+:root[data-embed="android"] .mc-m-compass-btn[hidden] {
+  display: none !important;
+}
+
+/* 三档丝滑拖拽 Apple-Maps Bottom Sheet (peek 70px / half 46dvh / full 82dvh) */
+:root.mc-mobile-ui .mc-mobile-sheet,
+:root[data-embed="android"] .mc-mobile-sheet {
+  display: flex !important;
+  flex-direction: column;
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: var(--mc-veil-strong);
+  border-top: 1px solid var(--mc-line-firm);
+  border-radius: var(--mc-r-sheet) var(--mc-r-sheet) 0 0;
+  box-shadow: 0 -8px 28px rgba(18, 22, 30, 0.15);
+  z-index: var(--mc-z-sheet, 45);
+  max-height: calc(100dvh - var(--mc-m-topbar-h, 44px) - 8px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  overflow: hidden;
+  touch-action: none;
+  transition: height 280ms cubic-bezier(0.22, 1, 0.36, 1), transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-embed="android"] .mc-mobile-sheet {
+  padding-bottom: 0;
+}
+
+:root.mc-mobile-ui .mc-mobile-sheet.is-dragging,
+:root[data-embed="android"] .mc-mobile-sheet.is-dragging {
+  transition: none !important;
+}
+
+:root.mc-mobile-ui .mc-mobile-sheet[data-snap="peek"] {
+  height: calc(var(--mc-m-sheet-peek, 70px) + env(safe-area-inset-bottom, 0px));
+}
+
+:root[data-embed="android"] .mc-mobile-sheet[data-snap="peek"] {
+  height: var(--mc-m-sheet-peek, 70px);
+}
+
+:root.mc-mobile-ui .mc-mobile-sheet[data-snap="half"],
+:root[data-embed="android"] .mc-mobile-sheet[data-snap="half"] {
+  height: 46dvh;
+}
+
+:root.mc-mobile-ui .mc-mobile-sheet[data-snap="full"],
+:root[data-embed="android"] .mc-mobile-sheet[data-snap="full"] {
+  height: 82dvh;
+}
+
+:root.mc-mobile-ui .mc-mobile-sheet.is-hidden,
+:root[data-embed="android"] .mc-mobile-sheet.is-hidden {
+  transform: translateY(112%);
+  pointer-events: none;
+}
+
+:root.mc-mobile-ui .mc-sheet-handle-area,
+:root[data-embed="android"] .mc-sheet-handle-area {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 6px 14px 8px;
+  gap: 6px;
+  flex-shrink: 0;
+  touch-action: none;
+  user-select: none;
+}
+
+:root.mc-mobile-ui .mc-sheet-pill,
+:root[data-embed="android"] .mc-sheet-pill {
+  width: 36px;
+  height: 4px;
+  border-radius: var(--mc-r-pill);
+  background: var(--mc-line-firm);
+}
+
+:root.mc-mobile-ui .mc-sheet-header-row,
+:root[data-embed="android"] .mc-sheet-header-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 40px;
+}
+
+:root.mc-mobile-ui .mc-sheet-place-title,
+:root[data-embed="android"] .mc-sheet-place-title {
+  font-size: 15px;
+  line-height: 1.25;
+}
+
+:root.mc-mobile-ui #sheet-weather-line,
+:root[data-embed="android"] #sheet-weather-line {
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root.mc-mobile-ui #btn-sheet-peek-cta,
+:root[data-embed="android"] #btn-sheet-peek-cta {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: var(--mc-r-md);
+  border: 0;
+  background: var(--mc-accent-solid);
+  color: var(--mc-on-solid);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+:root.mc-mobile-ui .mc-mobile-sheet[data-snap="peek"] .mc-sheet-scroll,
+:root[data-embed="android"] .mc-mobile-sheet[data-snap="peek"] .mc-sheet-scroll {
+  opacity: 0;
+  pointer-events: none;
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  overflow: hidden;
+}
+
+:root.mc-mobile-ui .mc-sheet-scroll,
+:root[data-embed="android"] .mc-sheet-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 14px calc(20px + env(safe-area-inset-bottom, 0px));
+  touch-action: pan-y;
+}
+
+:root[data-embed="android"] .mc-sheet-scroll {
+  padding: 2px 14px 18px;
+}
+
+:root.mc-mobile-ui .mc-toast-stack,
+:root[data-embed="android"] .mc-toast-stack {
+  top: calc(env(safe-area-inset-top, 0px) + 114px);
+  bottom: auto;
+}
+
+:root[data-embed="android"] .mc-toast-stack {
+  top: calc(env(safe-area-inset-top, 0px) + 60px);
+}
+
+/* ============================================================================
+   3. Tab 2 — 此刻场景 (纯 Flex 纵向舞台 · 零右缘裁切 · 明信片 CTA 永不被遮挡!)
+   ============================================================================ */
+:root.mc-mobile-ui #view-scene,
+:root.mc-mobile-ui #scene-stage,
+:root[data-embed="android"] #view-scene,
+:root[data-embed="android"] #scene-stage {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+}
+
+:root.mc-mobile-ui #view-scene .mc-scene-topbar,
+:root[data-embed="android"] #view-scene .mc-scene-topbar {
+  flex: 0 0 auto;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: space-between;
+  flex-wrap: nowrap !important;
+  gap: 8px;
+  padding: calc(8px + env(safe-area-inset-top, 0px)) calc(10px + env(safe-area-inset-right, 0px)) 6px calc(10px + env(safe-area-inset-left, 0px));
+}
+
+:root.mc-mobile-ui #view-scene .mc-scene-place-pill,
+:root[data-embed="android"] #view-scene .mc-scene-place-pill {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none !important;
+  padding: 6px 10px;
+  border-radius: var(--mc-r-lg);
+  gap: 1px;
+}
+
+:root.mc-mobile-ui #view-scene .mc-scene-place-name,
+:root[data-embed="android"] #view-scene .mc-scene-place-name {
+  font-size: 13.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root.mc-mobile-ui #view-scene .mc-scene-place-meta,
+:root[data-embed="android"] #view-scene .mc-scene-place-meta {
+  display: block;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root.mc-mobile-ui #view-scene .mc-scene-top-tools,
+:root[data-embed="android"] #view-scene .mc-scene-top-tools {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: nowrap;
+  overflow: visible !important;
+  padding-bottom: 0 !important;
+}
+
+/* 收纳溢出的次级按钮到 ··· 场景菜单底抽屉，彻底消灭右缘裁切 */
+:root.mc-mobile-ui #scene-art-fit-group,
+:root.mc-mobile-ui #btn-scene-crop-adjust,
+:root.mc-mobile-ui #btn-scene-pure-art,
+:root.mc-mobile-ui #btn-scene-mood-cycle,
+:root.mc-mobile-ui #btn-scene-indoor,
+:root.mc-mobile-ui #btn-scene-open-album,
+:root.mc-mobile-ui #btn-toggle-scene-drawer,
+:root[data-embed="android"] #scene-art-fit-group,
+:root[data-embed="android"] #btn-scene-crop-adjust,
+:root[data-embed="android"] #btn-scene-pure-art,
+:root[data-embed="android"] #btn-scene-mood-cycle,
+:root[data-embed="android"] #btn-scene-indoor,
+:root[data-embed="android"] #btn-scene-open-album,
+:root[data-embed="android"] #btn-toggle-scene-drawer {
+  display: none !important;
+}
+
+:root.mc-mobile-ui #scene-art-split-pill,
+:root[data-embed="android"] #scene-art-split-pill {
+  height: 36px;
+  border-radius: var(--mc-r-md);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: stretch;
+  overflow: hidden;
+}
+
+:root.mc-mobile-ui #btn-scene-generate-art,
+:root[data-embed="android"] #btn-scene-generate-art {
+  min-height: 36px;
+  padding: 6px 8px 6px 10px;
+  font-size: 12px;
+  border-radius: 0 !important;
+  white-space: nowrap;
+  max-width: 118px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root.mc-mobile-ui #btn-scene-custom-art-trigger,
+:root[data-embed="android"] #btn-scene-custom-art-trigger {
+  min-height: 36px;
+  width: 30px;
+  min-width: 30px;
+  padding: 0;
+  border-radius: 0 !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+@media (max-width: 375px) {
+  :root.mc-mobile-ui #view-scene .mc-scene-topbar,
+  :root[data-embed="android"] #view-scene .mc-scene-topbar {
+    gap: 6px;
+    padding: 8px 8px 6px;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-scene-top-tools,
+  :root[data-embed="android"] #view-scene .mc-scene-top-tools {
+    gap: 5px;
+  }
+
+  :root.mc-mobile-ui #btn-scene-generate-art,
+  :root[data-embed="android"] #btn-scene-generate-art {
+    max-width: 104px;
+    padding: 6px 6px 6px 8px;
+    font-size: 11.5px;
+  }
+
+  :root.mc-mobile-ui #btn-scene-custom-art-trigger,
+  :root[data-embed="android"] #btn-scene-custom-art-trigger {
+    width: 28px;
+    min-width: 28px;
+  }
+}
+
+:root.mc-mobile-ui #btn-mobile-scene-more,
+:root[data-embed="android"] #btn-mobile-scene-more {
+  display: inline-flex !important;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  padding: 0;
+  border-radius: var(--mc-r-md);
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  flex-shrink: 0;
+}
+
+/* v2.4.3 定制重绘与编图微调底抽屉（覆盖全移动视口与 ?embed=android，突破 .mc-stage-host 堆叠上下文） */
+:root.mc-mobile-ui.mc-custom-art-open .mc-stage-host,
+:root[data-embed="android"].mc-custom-art-open .mc-stage-host {
+  z-index: 84;
+}
+
+:root.mc-mobile-ui #scene-custom-art-backdrop,
+:root[data-embed="android"] #scene-custom-art-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 84;
+  background: rgba(10, 14, 22, 0.48);
+}
+
+:root.mc-mobile-ui #scene-custom-art-popover,
+:root[data-embed="android"] #scene-custom-art-popover {
+  position: fixed;
+  top: auto;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 85;
+  width: 100%;
+  max-width: 100%;
+  max-height: min(86dvh, 720px);
+  border-radius: var(--mc-r-sheet) var(--mc-r-sheet) 0 0;
+  border-left: none;
+  border-right: none;
+  border-bottom: none;
+  background: var(--mc-surface-raised);
+  color: var(--mc-text);
+  border-top: 1px solid var(--mc-line-firm);
+  box-shadow: 0 -14px 44px rgba(10, 14, 22, 0.28);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  transform: translateY(18px);
+  transform-origin: bottom center;
+}
+
+:root[data-theme="starlight_blueprint"].mc-mobile-ui #scene-custom-art-popover,
+:root[data-theme="starlight_blueprint"][data-embed="android"] #scene-custom-art-popover {
+  box-shadow: 0 -16px 48px rgba(0, 0, 0, 0.56);
+}
+
+:root.mc-mobile-ui #scene-custom-art-popover.is-open,
+:root[data-embed="android"] #scene-custom-art-popover.is-open {
+  transform: translateY(0);
+}
+
+:root.mc-mobile-ui #scene-custom-art-popover .mc-custom-art-body,
+:root[data-embed="android"] #scene-custom-art-popover .mc-custom-art-body {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+:root.mc-mobile-ui #scene-custom-art-popover .mc-custom-art-kbd-hint,
+:root[data-embed="android"] #scene-custom-art-popover .mc-custom-art-kbd-hint {
+  display: none;
+}
+
+:root.mc-mobile-ui #scene-custom-art-popover .mc-custom-art-foot,
+:root[data-embed="android"] #scene-custom-art-popover .mc-custom-art-foot {
+  padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+}
+
+:root.mc-mobile-ui #scene-custom-art-popover .mc-custom-art-foot-row,
+:root[data-embed="android"] #scene-custom-art-popover .mc-custom-art-foot-row {
+  justify-content: flex-end;
+}
+
+:root.mc-mobile-ui #scene-custom-art-popover .mc-custom-art-submit,
+:root[data-embed="android"] #scene-custom-art-popover .mc-custom-art-submit {
+  width: 100%;
+  justify-content: center;
+  min-height: 40px;
+}
+
+/* 中央插画 / 明信片弹性舞台（独立滚动缓冲，永远与底部叙事条互不重叠） */
+:root.mc-mobile-ui #view-scene .mc-scene-character-layer,
+:root[data-embed="android"] #view-scene .mc-scene-character-layer {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+}
+
+:root.mc-mobile-ui #scene-stage.has-scene-art .mc-scene-character-layer,
+:root[data-embed="android"] #scene-stage.has-scene-art .mc-scene-character-layer {
+  pointer-events: none;
+  overflow: hidden;
+}
+
+:root.mc-mobile-ui #view-scene .mc-editorial-postcard,
+:root[data-embed="android"] #view-scene .mc-editorial-postcard {
+  width: 100%;
+  max-width: 380px;
+  margin: auto 0;
+  padding: 14px 16px;
+  border-radius: var(--mc-r-xl);
+  flex-shrink: 0;
+}
+
+:root.mc-mobile-ui #view-scene .mc-postcard-frame,
+:root[data-embed="android"] #view-scene .mc-postcard-frame {
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 9px;
+}
+
+:root.mc-mobile-ui #view-scene .mc-postcard-portrait,
+:root[data-embed="android"] #view-scene .mc-postcard-portrait {
+  width: 74px;
+  height: 88px;
+  padding: 4px 4px 10px;
+  transform: rotate(-1.2deg);
+}
+
+:root.mc-mobile-ui #view-scene .mc-postcard-avatar-mono,
+:root[data-embed="android"] #view-scene .mc-postcard-avatar-mono {
+  font-size: 28px;
+}
+
+:root.mc-mobile-ui #view-scene .mc-postcard-meta,
+:root[data-embed="android"] #view-scene .mc-postcard-meta {
+  align-items: center;
+  gap: 6px;
+}
+
+:root.mc-mobile-ui #view-scene .mc-postcard-place,
+:root[data-embed="android"] #view-scene .mc-postcard-place {
+  font-size: 16px;
+}
+
+:root.mc-mobile-ui #view-scene .mc-postcard-quote,
+:root[data-embed="android"] #view-scene .mc-postcard-quote {
+  font-size: 12.5px;
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+:root.mc-mobile-ui #view-scene .mc-postcard-cta-row,
+:root[data-embed="android"] #view-scene .mc-postcard-cta-row {
+  justify-content: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+:root.mc-mobile-ui #btn-postcard-generate-art,
+:root.mc-mobile-ui #btn-postcard-custom-art,
+:root[data-embed="android"] #btn-postcard-generate-art,
+:root[data-embed="android"] #btn-postcard-custom-art {
+  min-height: 36px;
+  padding: 6px 11px;
+  font-size: 12px;
+  border-radius: var(--mc-r-md);
+  margin-top: 0;
+}
+
+/* 底部紧致可点击展开叙事条 */
+:root.mc-mobile-ui #view-scene .mc-vn-dialogue-dock,
+:root[data-embed="android"] #view-scene .mc-vn-dialogue-dock {
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 7;
+  padding: 4px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-card,
+:root[data-embed="android"] #view-scene .mc-vn-card {
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: var(--mc-r-xl);
+  gap: 6px;
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-card-head,
+:root[data-embed="android"] #view-scene .mc-vn-card-head {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  flex-wrap: nowrap;
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-speaker-group,
+:root[data-embed="android"] #view-scene .mc-vn-speaker-group {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-avatar,
+:root[data-embed="android"] #view-scene .mc-vn-avatar {
+  width: 24px;
+  height: 24px;
+  font-size: 11px;
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-name-pill,
+:root[data-embed="android"] #view-scene .mc-vn-name-pill {
+  padding: 2px 9px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-presence-tag,
+:root[data-embed="android"] #view-scene .mc-vn-presence-tag {
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+:root.mc-mobile-ui #view-scene .mc-chat-bind-badge,
+:root[data-embed="android"] #view-scene .mc-chat-bind-badge {
+  display: none !important;
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-card.is-expanded .mc-chat-bind-badge:not([hidden]),
+:root[data-embed="android"] #view-scene .mc-vn-card.is-expanded .mc-chat-bind-badge:not([hidden]) {
+  display: inline-flex !important;
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-card-head .mc-action-row,
+:root[data-embed="android"] #view-scene .mc-vn-card-head .mc-action-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+  margin-top: 0;
+  width: 100%;
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-card-head .mc-action-row .mc-btn,
+:root[data-embed="android"] #view-scene .mc-vn-card-head .mc-action-row .mc-btn {
+  min-height: 36px;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  border-radius: var(--mc-r-md);
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-speech,
+:root[data-embed="android"] #view-scene .mc-vn-speech {
+  font-size: 13px;
+  line-height: 1.48;
+  min-height: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-card.is-expanded .mc-vn-speech,
+:root[data-embed="android"] #view-scene .mc-vn-card.is-expanded .mc-vn-speech {
+  display: block;
+  -webkit-line-clamp: unset;
+  max-height: 26dvh;
+  overflow-y: auto;
+}
+
+:root.mc-mobile-ui .mc-scene-drawer,
+:root[data-embed="android"] .mc-scene-drawer {
+  position: fixed;
+  top: calc(var(--mc-m-topbar-h, 44px) + env(safe-area-inset-top, 0px));
+  right: 0;
+  bottom: 0;
+  width: min(340px, 92vw);
+  z-index: var(--mc-z-drawer, 55);
+}
+
+/* 全屏场景赏图灯箱（移动端单行顶栏 + 右侧独立关闭圆钮 + 底部悬浮毛玻璃操作胶囊，6 套主题全适配） */
+:root.mc-mobile-ui .mc-scene-lightbox,
+:root[data-embed="android"] .mc-scene-lightbox {
+  background: color-mix(in srgb, var(--mc-stage-dark-bg) 94%, var(--mc-canvas));
+}
+
+:root.mc-mobile-ui .mc-scene-lightbox .mc-scene-lb-bar,
+:root[data-embed="android"] .mc-scene-lightbox .mc-scene-lb-bar {
+  padding: calc(10px + env(safe-area-inset-top, 0px)) calc(14px + env(safe-area-inset-right, 0px)) 10px calc(14px + env(safe-area-inset-left, 0px));
+  gap: 10px;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--mc-stage-dark-bg) 82%, transparent), transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--mc-hud-text-strong) 12%, transparent);
+}
+
+:root.mc-mobile-ui .mc-scene-lightbox .mc-scene-lb-title,
+:root[data-embed="android"] .mc-scene-lightbox .mc-scene-lb-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--mc-text-base);
+  line-height: 1.35;
+  color: var(--mc-hud-paper-ink);
+}
+
+:root.mc-mobile-ui .mc-scene-lightbox #btn-scene-lb-close,
+:root[data-embed="android"] .mc-scene-lightbox #btn-scene-lb-close {
+  flex: 0 0 40px;
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--mc-r-pill);
+  background: var(--mc-veil-strong);
+  border: 1px solid var(--mc-line-firm);
+  color: var(--mc-text-strong);
+  box-shadow: var(--mc-shadow-sm);
+  font-size: var(--mc-text-md);
+  line-height: 1;
+}
+
+:root.mc-mobile-ui .mc-scene-lightbox .mc-scene-lb-tools,
+:root[data-embed="android"] .mc-scene-lightbox .mc-scene-lb-tools {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  z-index: 125;
+  margin-left: 0;
+  max-width: calc(100vw - 24px);
+  width: max-content;
+  padding: 6px 8px;
+  gap: 4px;
+  flex-wrap: nowrap;
+  align-items: center;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-radius: var(--mc-r-pill);
+  background: var(--mc-veil-strong);
+  backdrop-filter: blur(18px) saturate(1.15);
+  -webkit-backdrop-filter: blur(18px) saturate(1.15);
+  border: 1px solid var(--mc-line-firm);
+  box-shadow: var(--mc-shadow-lift);
+  color: var(--mc-text-strong);
+}
+
+:root.mc-mobile-ui .mc-scene-lightbox .mc-scene-lb-tools::-webkit-scrollbar,
+:root[data-embed="android"] .mc-scene-lightbox .mc-scene-lb-tools::-webkit-scrollbar {
+  display: none;
+}
+
+:root.mc-mobile-ui .mc-scene-lightbox .mc-scene-lb-tools .mc-scene-glass-btn,
+:root[data-embed="android"] .mc-scene-lightbox .mc-scene-lb-tools .mc-scene-glass-btn {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: var(--mc-r-pill);
+  background: var(--mc-surface-soft);
+  border: 1px solid var(--mc-line);
+  color: var(--mc-text-strong);
+  font-size: var(--mc-text-xs);
+  white-space: nowrap;
+  flex-shrink: 0;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+:root.mc-mobile-ui .mc-scene-lightbox #btn-scene-lb-zoom-out,
+:root.mc-mobile-ui .mc-scene-lightbox #btn-scene-lb-zoom-in,
+:root[data-embed="android"] .mc-scene-lightbox #btn-scene-lb-zoom-out,
+:root[data-embed="android"] .mc-scene-lightbox #btn-scene-lb-zoom-in {
+  width: 34px;
+  min-width: 34px;
+  padding: 0;
+  justify-content: center;
+}
+
+:root.mc-mobile-ui .mc-scene-lightbox .mc-scene-lb-pct,
+:root[data-embed="android"] .mc-scene-lightbox .mc-scene-lb-pct {
+  min-width: 38px;
+  font-size: var(--mc-text-xs);
+  font-weight: 600;
+  color: var(--mc-text-soft);
+  flex-shrink: 0;
+}
+
+:root.mc-mobile-ui .mc-scene-lightbox #btn-scene-lb-download,
+:root[data-embed="android"] .mc-scene-lightbox #btn-scene-lb-download {
+  padding: 0 13px;
+  background: var(--mc-accent-solid);
+  border-color: var(--mc-accent-solid);
+  color: var(--mc-on-solid);
+  font-weight: 600;
+}
+
+:root.mc-mobile-ui .mc-scene-lightbox .mc-scene-lb-stage,
+:root[data-embed="android"] .mc-scene-lightbox .mc-scene-lb-stage {
+  padding: 12px 14px calc(86px + env(safe-area-inset-bottom, 0px));
+}
+
+/* ============================================================================
+   4. Tab 3 — 室内平面 (FLOORPLAN-FIRST! 保证 SVG 画布 >= 55% 视口高度)
+   ============================================================================ */
+:root.mc-mobile-ui .mc-indoor-wrap,
+:root[data-embed="android"] .mc-indoor-wrap {
+  padding: 0 !important;
+  align-items: stretch;
+  justify-content: stretch;
+}
+
+:root.mc-mobile-ui .mc-indoor-workspace,
+:root[data-embed="android"] .mc-indoor-workspace {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  gap: 0;
+}
+
+:root.mc-mobile-ui .mc-indoor-stage-card,
+:root[data-embed="android"] .mc-indoor-stage-card {
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  border-radius: 0;
+  border: 0;
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 隐藏桌面端三层堆叠工具条，释放 > 220px 垂直空间给室内平面画布 */
+:root.mc-mobile-ui .mc-indoor-header,
+:root.mc-mobile-ui .mc-floor-tabs,
+:root.mc-mobile-ui .mc-indoor-stage-card > .mc-backdrop-toolbar,
+:root[data-embed="android"] .mc-indoor-header,
+:root[data-embed="android"] .mc-floor-tabs,
+:root[data-embed="android"] .mc-indoor-stage-card > .mc-backdrop-toolbar {
+  display: none !important;
+}
+
+/* 单行精炼移动端室内顶栏 (46px) */
+:root.mc-mobile-ui .mc-m-indoor-bar,
+:root[data-embed="android"] .mc-m-indoor-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 46px;
+  padding: 0 10px;
+  flex: 0 0 auto;
+  background: var(--mc-surface);
+  border-bottom: 1px solid var(--mc-line);
+  z-index: 6;
+}
+
+:root.mc-mobile-ui .mc-m-indoor-space-btn,
+:root[data-embed="android"] .mc-m-indoor-space-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--mc-r-md);
+  border: 1px solid var(--mc-line-firm);
+  background: var(--mc-surface-soft);
+  color: var(--mc-text-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  cursor: pointer;
+}
+
+:root.mc-mobile-ui .mc-m-indoor-space-label,
+:root[data-embed="android"] .mc-m-indoor-space-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root.mc-mobile-ui .mc-m-indoor-floor-btn,
+:root[data-embed="android"] .mc-m-indoor-floor-btn {
+  flex: 0 0 auto;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--mc-r-md);
+  border: 1px solid var(--mc-accent);
+  background: var(--mc-accent-quiet);
+  color: var(--mc-accent-ink);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+:root.mc-mobile-ui .mc-m-indoor-ws-btn,
+:root[data-embed="android"] .mc-m-indoor-ws-btn {
+  flex: 0 0 auto;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--mc-r-md);
+  border: 1px solid var(--mc-line-firm);
+  background: var(--mc-surface-soft);
+  color: var(--mc-text-strong);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+:root.mc-mobile-ui .mc-m-indoor-ws-btn.is-active,
+:root[data-embed="android"] .mc-m-indoor-ws-btn.is-active {
+  background: var(--mc-accent-solid);
+  border-color: var(--mc-accent-solid);
+  color: var(--mc-on-solid);
+}
+
+:root.mc-mobile-ui .mc-unoccupied-banner,
+:root[data-embed="android"] .mc-unoccupied-banner {
+  padding: 5px 10px;
+  margin: 0;
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+  border-top: 0;
+  font-size: 11.5px;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  gap: 8px;
+}
+
+:root.mc-mobile-ui .mc-unoccupied-banner-text,
+:root[data-embed="android"] .mc-unoccupied-banner-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root.mc-mobile-ui .mc-unoccupied-banner .mc-btn,
+:root[data-embed="android"] .mc-unoccupied-banner .mc-btn {
+  padding: 4px 8px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+/* 核心交互 SVG 平面图画布（严格保证 >= 55dvh 高度，支持双指捏合缩放与单指平移） */
+:root.mc-mobile-ui .mc-indoor-svg-box,
+:root[data-embed="android"] .mc-indoor-svg-box {
+  flex: 1 1 auto !important;
+  min-height: 55dvh !important;
+  padding: 6px;
+  position: relative;
+  overflow: hidden;
+  touch-action: none;
+  overscroll-behavior: contain;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+:root.mc-mobile-ui .mc-indoor-svg-box svg,
+:root[data-embed="android"] .mc-indoor-svg-box svg {
+  width: 100%;
+  height: 100%;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+:root.mc-mobile-ui .mc-m-indoor-fit-btn,
+:root[data-embed="android"] .mc-m-indoor-fit-btn {
+  display: inline-flex !important;
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 12;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--mc-r-md);
+  border: 1px solid var(--mc-line-firm);
+  background: var(--mc-veil-strong);
+  color: var(--mc-text-strong);
+  font-size: 11.5px;
+  font-weight: 600;
+  align-items: center;
+  gap: 4px;
+  box-shadow: 0 4px 12px rgba(18, 22, 30, 0.14);
+  cursor: pointer;
+}
+
+/* 彻底根治 .mc-indoor-ambient { flex-basis: 240px } 导致的 260px 空白压缩灾难! */
+:root.mc-mobile-ui .mc-indoor-footer,
+:root[data-embed="android"] .mc-indoor-footer {
+  flex: 0 0 auto !important;
+  padding: 6px 12px calc(10px + env(safe-area-inset-bottom, 0px)) !important;
+  gap: 6px !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  flex-wrap: nowrap !important;
+  border-top: 1px solid var(--mc-line-firm);
+  background: var(--mc-surface);
+  max-height: 44dvh;
+  overflow-y: auto;
+}
+
+:root.mc-mobile-ui .mc-m-indoor-peek-handle,
+:root[data-embed="android"] .mc-m-indoor-peek-handle {
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 2px 0 3px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+:root.mc-mobile-ui .mc-m-indoor-peek-handle::before,
+:root[data-embed="android"] .mc-m-indoor-peek-handle::before {
+  content: "";
+  width: 34px;
+  height: 3.5px;
+  border-radius: var(--mc-r-pill);
+  background: var(--mc-line-firm);
+}
+
+:root.mc-mobile-ui .mc-indoor-ambient,
+:root[data-embed="android"] .mc-indoor-ambient {
+  flex: 0 1 auto !important;
+  min-width: 0;
+  gap: 3px;
+}
+
+:root.mc-mobile-ui .mc-indoor-room-headline,
+:root[data-embed="android"] .mc-indoor-room-headline {
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+:root.mc-mobile-ui .mc-indoor-room-headline strong,
+:root[data-embed="android"] .mc-indoor-room-headline strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root.mc-mobile-ui .mc-indoor-room-desc,
+:root[data-embed="android"] .mc-indoor-room-desc {
+  font-size: 12px;
+  line-height: 1.42;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+:root.mc-mobile-ui .mc-indoor-footer.is-expanded .mc-indoor-room-desc,
+:root[data-embed="android"] .mc-indoor-footer.is-expanded .mc-indoor-room-desc {
+  display: block;
+  -webkit-line-clamp: unset;
+}
+
+:root.mc-mobile-ui .mc-indoor-footer > .mc-action-row,
+:root[data-embed="android"] .mc-indoor-footer > .mc-action-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 7px;
+  margin-top: 1px;
+}
+
+:root.mc-mobile-ui .mc-indoor-footer > .mc-action-row .mc-btn,
+:root[data-embed="android"] .mc-indoor-footer > .mc-action-row .mc-btn {
+  min-height: 34px;
+  padding: 5px 12px;
+  font-size: 12px;
+  border-radius: var(--mc-r-md);
+}
+
+/* 家具互动气泡在移动端固定贴底展示，绝不裁切出屏 */
+:root.mc-mobile-ui .mc-living-furn-popover,
+:root[data-embed="android"] .mc-living-furn-popover {
+  position: fixed !important;
+  left: 10px !important;
+  right: 10px !important;
+  top: auto !important;
+  bottom: calc(106px + env(safe-area-inset-bottom, 0px)) !important;
+  width: auto !important;
+  transform: none !important;
+  z-index: 65;
+}
+
+/* ============================================================================
+   5. 移动端统一玻璃底抽屉（图层 / 工具 / 场景菜单 / 室内工坊 / 顶部溢出菜单）
+   ============================================================================ */
+:root.mc-mobile-ui .mc-m-sheet-backdrop,
+:root[data-embed="android"] .mc-m-sheet-backdrop {
+  display: block;
+  position: fixed;
+  inset: 0;
+  z-index: 78;
+  background: rgba(14, 18, 26, 0.44);
+  opacity: 1;
+  transition: opacity 180ms ease;
+}
+
+:root.mc-mobile-ui .mc-m-sheet-backdrop[hidden],
+:root[data-embed="android"] .mc-m-sheet-backdrop[hidden] {
+  display: none !important;
+}
+
+:root.mc-mobile-ui .mc-m-bottom-sheet,
+:root[data-embed="android"] .mc-m-bottom-sheet {
+  display: flex;
+  flex-direction: column;
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 80;
+  max-height: 78dvh;
+  background: var(--mc-surface-raised);
+  color: var(--mc-text);
+  border-top: 1px solid var(--mc-line-firm);
+  border-radius: var(--mc-r-sheet) var(--mc-r-sheet) 0 0;
+  box-shadow: 0 -14px 42px rgba(14, 18, 26, 0.24);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  overflow: hidden;
+  animation: mcMSheetSlideUp 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-embed="android"] .mc-m-bottom-sheet {
+  padding-bottom: 10px;
+}
+
+:root.mc-mobile-ui .mc-m-bottom-sheet[hidden],
+:root[data-embed="android"] .mc-m-bottom-sheet[hidden] {
+  display: none !important;
+}
+
+@keyframes mcMSheetSlideUp {
+  from {
+    transform: translateY(28px);
+    opacity: 0.4;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+.mc-m-bs-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: var(--mc-r-pill);
+  background: var(--mc-line-firm);
+  margin: 8px auto 2px;
+  flex-shrink: 0;
+}
+
+.mc-m-bs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 16px 10px;
+  border-bottom: 1px solid var(--mc-line);
+  flex-shrink: 0;
+}
+
+.mc-m-bs-title {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mc-font-serif);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--mc-text-strong);
+}
+
+.mc-m-bs-close {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--mc-r-md);
+  border: 0;
+  background: var(--mc-surface-sunken);
+  color: var(--mc-text-soft);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.mc-m-bs-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mc-m-bs-sec-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mc-text-soft);
+  margin-bottom: -4px;
+}
+
+/* 2×2 精致微缩制图 SVG 图层卡网格 */
+.mc-m-layer-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.mc-m-layer-card {
+  padding: 0;
+  border-radius: var(--mc-r-lg);
+  border: 1.5px solid var(--mc-line-firm);
+  background: var(--mc-surface-soft);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, transform 120ms ease;
+}
+
+.mc-m-layer-card.is-active {
+  border-color: var(--mc-accent-solid);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mc-accent) 26%, transparent);
+}
+
+.mc-m-layer-art {
+  width: 100%;
+  height: 62px;
+  overflow: hidden;
+  border-bottom: 1px solid var(--mc-line);
+  display: block;
+}
+
+.mc-m-layer-art svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.mc-m-layer-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 7px 9px;
+  background: var(--mc-surface);
+}
+
+.mc-m-layer-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--mc-text-strong);
+}
+
+.mc-m-layer-card.is-active .mc-m-layer-name {
+  color: var(--mc-accent-ink);
+}
+
+.mc-m-layer-sub {
+  font-size: 10.5px;
+  color: var(--mc-text-soft);
+}
+
+/* 3 列工具磁贴网格 */
+.mc-m-tool-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mc-m-tool-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 68px;
+  padding: 9px 6px;
+  border-radius: var(--mc-r-lg);
+  border: 1px solid var(--mc-line-firm);
+  background: var(--mc-surface-soft);
+  color: var(--mc-text-strong);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+}
+
+.mc-m-tool-tile .mc-m-tile-ico {
+  font-size: 19px;
+  line-height: 1;
+}
+
+.mc-m-tool-tile.is-active {
+  background: var(--mc-accent-quiet);
+  border-color: var(--mc-accent);
+  color: var(--mc-accent-ink);
+}
+
+.mc-m-tool-tile:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* 胶囊切换行与菜单列表 */
+.mc-m-pill-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mc-m-pill-row.is-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.mc-m-pill-btn {
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: var(--mc-r-md);
+  border: 1px solid var(--mc-line-firm);
+  background: var(--mc-surface-soft);
+  color: var(--mc-text-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+}
+
+.mc-m-pill-btn.is-active {
+  background: var(--mc-accent-solid);
+  border-color: var(--mc-accent-solid);
+  color: var(--mc-on-solid);
+}
+
+.mc-m-action-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mc-m-action-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 46px;
+  padding: 10px 12px;
+  border-radius: var(--mc-r-lg);
+  border: 1px solid var(--mc-line);
+  background: var(--mc-surface-soft);
+  color: var(--mc-text-strong);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mc-m-action-item.is-active {
+  background: var(--mc-accent-quiet);
+  border-color: var(--mc-accent);
+  color: var(--mc-accent-ink);
+  font-weight: 600;
+}
+
+.mc-m-action-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.mc-m-action-item-sub {
+  font-size: 11.5px;
+  color: var(--mc-text-soft);
+  flex-shrink: 0;
+}
+
+/* ============================================================================
+   6. 手机横屏超紧凑适配 (844×390 Landscape · 零碰撞 & 平面图 >= 55% 视口高度)
+   ============================================================================ */
+@media (max-height: 500px) and (max-width: 960px) {
+  :root.mc-mobile-ui,
+  :root[data-embed="android"] {
+    --mc-m-topbar-h: 40px;
+    --mc-m-sheet-peek: 60px;
+  }
+
+  :root.mc-mobile-ui .mc-triad,
+  :root[data-embed="android"] .mc-triad {
+    height: 30px;
+  }
+
+  :root.mc-mobile-ui .mc-triad-btn,
+  :root[data-embed="android"] .mc-triad-btn {
+    height: 24px;
+    font-size: 12px;
+  }
+
+  :root.mc-mobile-ui #btn-open-global-search,
+  :root.mc-mobile-ui #btn-mobile-overflow,
+  :root[data-embed="android"] #btn-open-global-search,
+  :root[data-embed="android"] #btn-mobile-overflow {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    min-height: 30px;
+  }
+
+  :root.mc-mobile-ui #view-map .mc-ge-search-shell,
+  :root.mc-mobile-ui .mc-m-search-fallback,
+  :root[data-embed="android"] #view-map .mc-ge-search-shell,
+  :root[data-embed="android"] .mc-m-search-fallback {
+    top: 6px;
+    left: 12px;
+    right: 60px;
+  }
+
+  :root.mc-mobile-ui #view-map .mc-ge-search-bar,
+  :root.mc-mobile-ui .mc-m-search-fallback,
+  :root[data-embed="android"] #view-map .mc-ge-search-bar,
+  :root[data-embed="android"] .mc-m-search-fallback {
+    height: 36px;
+  }
+
+  :root.mc-mobile-ui .mc-m-rail,
+  :root[data-embed="android"] .mc-m-rail {
+    top: 6px;
+    right: 10px;
+    gap: 5px;
+  }
+
+  :root.mc-mobile-ui .mc-m-rail-btn,
+  :root[data-embed="android"] .mc-m-rail-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: var(--mc-r-md);
+    font-size: 15px;
+  }
+
+  :root.mc-mobile-ui .mc-m-locate-pop,
+  :root[data-embed="android"] .mc-m-locate-pop {
+    top: 46px;
+    right: 54px;
+  }
+
+  :root.mc-mobile-ui .mc-hud-travel-eta,
+  :root[data-embed="android"] .mc-hud-travel-eta {
+    top: 48px;
+    left: 12px;
+    right: 60px;
+  }
+
+  :root.mc-mobile-ui .mc-m-bottom-chrome {
+    bottom: calc(60px + 8px + env(safe-area-inset-bottom, 0px));
+  }
+
+  :root[data-embed="android"] .mc-m-bottom-chrome {
+    bottom: calc(60px + 8px);
+  }
+
+  :root.mc-mobile-ui .mc-sheet-handle-area,
+  :root[data-embed="android"] .mc-sheet-handle-area {
+    padding: 4px 14px 6px;
+    gap: 3px;
+  }
+
+  :root.mc-mobile-ui .mc-sheet-header-row,
+  :root[data-embed="android"] .mc-sheet-header-row {
+    min-height: 36px;
+  }
+
+  /* 横屏场景舞台：水平紧凑明信片 + 极简叙事条，零遮挡 CTA */
+  :root.mc-mobile-ui #view-scene .mc-scene-topbar,
+  :root[data-embed="android"] #view-scene .mc-scene-topbar {
+    padding: 5px 10px 4px;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-scene-character-layer,
+  :root[data-embed="android"] #view-scene .mc-scene-character-layer {
+    padding: 4px 12px;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-editorial-postcard,
+  :root[data-embed="android"] #view-scene .mc-editorial-postcard {
+    max-width: 560px;
+    padding: 9px 12px;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-postcard-frame,
+  :root[data-embed="android"] #view-scene .mc-postcard-frame {
+    flex-direction: row;
+    text-align: left;
+    gap: 12px;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-postcard-portrait,
+  :root[data-embed="android"] #view-scene .mc-postcard-portrait {
+    width: 60px;
+    height: 72px;
+    padding: 3px 3px 7px;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-postcard-meta,
+  :root[data-embed="android"] #view-scene .mc-postcard-meta {
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-postcard-quote,
+  :root[data-embed="android"] #view-scene .mc-postcard-quote {
+    -webkit-line-clamp: 1;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-postcard-cta-row,
+  :root[data-embed="android"] #view-scene .mc-postcard-cta-row {
+    justify-content: flex-start;
+    flex-wrap: nowrap;
+    gap: 6px;
+    margin-top: 1px;
+  }
+
+  :root.mc-mobile-ui #btn-postcard-generate-art,
+  :root.mc-mobile-ui #btn-postcard-custom-art,
+  :root[data-embed="android"] #btn-postcard-generate-art,
+  :root[data-embed="android"] #btn-postcard-custom-art {
+    min-height: 30px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+
+  :root.mc-mobile-ui #scene-custom-art-popover,
+  :root[data-embed="android"] #scene-custom-art-popover {
+    max-height: 90dvh;
+  }
+
+  :root.mc-mobile-ui #scene-custom-art-popover .mc-custom-art-head,
+  :root[data-embed="android"] #scene-custom-art-popover .mc-custom-art-head {
+    padding: 9px 14px 8px;
+  }
+
+  :root.mc-mobile-ui #scene-custom-art-popover .mc-custom-art-body,
+  :root[data-embed="android"] #scene-custom-art-popover .mc-custom-art-body {
+    padding: 10px 14px;
+    gap: 9px;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-vn-dialogue-dock,
+  :root[data-embed="android"] #view-scene .mc-vn-dialogue-dock {
+    padding: 2px 10px 6px;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-vn-card,
+  :root[data-embed="android"] #view-scene .mc-vn-card {
+    padding: 6px 10px;
+    gap: 4px;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-vn-card-head,
+  :root[data-embed="android"] #view-scene .mc-vn-card-head {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-vn-card-head .mc-action-row,
+  :root[data-embed="android"] #view-scene .mc-vn-card-head .mc-action-row {
+    width: auto;
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-vn-card-head .mc-action-row .mc-btn,
+  :root[data-embed="android"] #view-scene .mc-vn-card-head .mc-action-row .mc-btn {
+    min-height: 30px;
+    padding: 4px 9px;
+    font-size: 11.5px;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-vn-speech,
+  :root[data-embed="android"] #view-scene .mc-vn-speech {
+    -webkit-line-clamp: 1;
+    font-size: 12px;
+  }
+
+  /* 横屏室内平面：超薄 38px 顶栏 + 58px 底栏 -> 画布占比 > 62%! */
+  :root.mc-mobile-ui .mc-m-indoor-bar,
+  :root[data-embed="android"] .mc-m-indoor-bar {
+    height: 38px;
+  }
+
+  :root.mc-mobile-ui .mc-m-indoor-space-btn,
+  :root.mc-mobile-ui .mc-m-indoor-floor-btn,
+  :root.mc-mobile-ui .mc-m-indoor-ws-btn,
+  :root[data-embed="android"] .mc-m-indoor-space-btn,
+  :root[data-embed="android"] .mc-m-indoor-floor-btn,
+  :root[data-embed="android"] .mc-m-indoor-ws-btn {
+    height: 28px;
+    font-size: 11.5px;
+  }
+
+  :root.mc-mobile-ui .mc-indoor-mode-header,
+  :root[data-embed="android"] .mc-indoor-mode-header {
+    padding: 3px 10px;
+    gap: 6px;
+  }
+
+  :root.mc-mobile-ui .mc-indoor-svg-box,
+  :root[data-embed="android"] .mc-indoor-svg-box {
+    min-height: 51dvh !important;
+    padding: 4px;
+  }
+
+  :root.mc-mobile-ui .mc-indoor-footer,
+  :root[data-embed="android"] .mc-indoor-footer {
+    padding: 4px 12px 6px !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: space-between;
+    gap: 10px !important;
+  }
+
+  :root.mc-mobile-ui .mc-m-indoor-peek-handle,
+  :root[data-embed="android"] .mc-m-indoor-peek-handle {
+    display: none !important;
+  }
+
+  :root.mc-mobile-ui .mc-indoor-footer > .mc-action-row,
+  :root[data-embed="android"] .mc-indoor-footer > .mc-action-row {
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  :root.mc-mobile-ui .mc-indoor-footer > .mc-action-row .mc-btn,
+  :root[data-embed="android"] .mc-indoor-footer > .mc-action-row .mc-btn {
+    min-height: 30px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+  }
+}
+
+/* ============================================================================
+   7. 移动端 WebGL 零模糊显存优化、手动重试条与 <=480px 紧凑搜索栏 / 标牌防重叠
+   ============================================================================ */
+.mc-earth-reload-banner {
+  position: absolute;
+  left: 50%;
+  bottom: 84px;
+  transform: translateX(-50%);
+  z-index: 35;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(440px, calc(100vw - 24px));
+  padding: 10px 14px;
+  border-radius: var(--mc-r-lg);
+  background: var(--mc-veil-strong);
+  border: 1px solid var(--mc-warn);
+  color: var(--mc-text-strong);
+  box-shadow: var(--mc-shadow-lift);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.mc-earth-reload-btn {
+  flex-shrink: 0;
+}
+
+/* 移动端/Android WebView：彻底关闭 WebGL 地图画布上方 backdrop-filter 模糊，改用温润半透令牌底色 */
+:root.mc-mobile-ui .mc-toast,
+:root.mc-mobile-ui .mc-mobile-sheet,
+:root.mc-mobile-ui .mc-m-bottom-sheet,
+:root.mc-mobile-ui #view-map .mc-ge-search-bar,
+:root.mc-mobile-ui #view-map .mc-ge-search-dropdown,
+:root.mc-mobile-ui #view-map .mc-ge-knowledge-card,
+:root.mc-mobile-ui .mc-m-rail-btn,
+:root.mc-mobile-ui .mc-m-scale-pill,
+:root.mc-mobile-ui .mc-m-compass,
+:root.mc-mobile-ui .mc-m-webgl-banner,
+:root.mc-mobile-ui .mc-m-measure-bar,
+:root.mc-mobile-ui .mc-hud-travel-eta,
+:root.mc-mobile-ui .mc-nav-eta-pill,
+:root.mc-mobile-ui #view-map .mc-ge-gps-status-pill,
+:root.mc-mobile-ui .mc-earth-reload-banner,
+:root[data-embed="android"] .mc-toast,
+:root[data-embed="android"] .mc-mobile-sheet,
+:root[data-embed="android"] .mc-m-bottom-sheet,
+:root[data-embed="android"] #view-map .mc-ge-search-bar,
+:root[data-embed="android"] #view-map .mc-ge-search-dropdown,
+:root[data-embed="android"] #view-map .mc-ge-knowledge-card,
+:root[data-embed="android"] .mc-m-rail-btn,
+:root[data-embed="android"] .mc-m-scale-pill,
+:root[data-embed="android"] .mc-m-compass,
+:root[data-embed="android"] .mc-m-webgl-banner,
+:root[data-embed="android"] .mc-m-measure-bar,
+:root[data-embed="android"] .mc-hud-travel-eta,
+:root[data-embed="android"] .mc-nav-eta-pill,
+:root[data-embed="android"] #view-map .mc-ge-gps-status-pill,
+:root[data-embed="android"] .mc-earth-reload-banner {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+:root[data-render-tier="text"] #mobile-sheet,
+:root[data-render-tier="text"] #mc-mobile-map-rail,
+:root[data-render-tier="text"] #mc-mobile-search-fallback,
+:root[data-render-tier="text"] #mc-m-search-fallback,
+:root[data-render-tier="text"] .mc-m-search-fallback,
+:root[data-render-tier="text"] .mc-ge-search-shell,
+:root[data-render-tier="text"] #hud-travel-eta,
+:root[data-render-tier="text"] #mc-mobile-measure-bar,
+:root[data-render-tier="text"] #mc-mobile-bottom-chrome {
+  display: none !important;
+}
+
+:root.mc-mobile-ui .mc-text-companion-panel,
+:root[data-embed="android"] .mc-text-companion-panel {
+  padding-top: calc(16px + env(safe-area-inset-top, 0px));
+  padding-left: calc(14px + env(safe-area-inset-left, 0px));
+  padding-right: calc(14px + env(safe-area-inset-right, 0px));
+  padding-bottom: calc(28px + env(safe-area-inset-bottom, 0px));
+}
+
+/* 移动端地图地点/居所标牌紧凑排版，配合碰撞净空避免重叠 */
+:root.mc-mobile-ui .mc-ml-pin,
+:root[data-embed="android"] .mc-ml-pin {
+  max-width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+:root.mc-mobile-ui .mc-role-pin-pill,
+:root[data-embed="android"] .mc-role-pin-pill {
+  max-width: 156px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 紧凑手机屏幕 (<=480px)：紧凑 ? 图标按钮 + 搜索栏空间最大化，杜绝占位文字半字截断 */
+@media (max-width: 480px) {
+  :root.mc-mobile-ui #view-map .mc-ge-search-bar,
+  :root[data-embed="android"] #view-map .mc-ge-search-bar {
+    padding: 0 8px 0 10px;
+    gap: 6px;
+  }
+
+  :root.mc-mobile-ui #view-map .mc-ge-search-input,
+  :root[data-embed="android"] #view-map .mc-ge-search-input {
+    font-size: 14px;
+    min-width: 0;
+  }
+
+  :root.mc-mobile-ui #view-map #btn-ge-search-help,
+  :root.mc-mobile-ui #view-map .mc-ge-search-help,
+  :root[data-embed="android"] #view-map #btn-ge-search-help,
+  :root[data-embed="android"] #view-map .mc-ge-search-help {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    padding: 0;
+    border-radius: var(--mc-r-pill);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  :root.mc-mobile-ui #view-map .mc-ge-search-help .mc-ge-help-label,
+  :root[data-embed="android"] #view-map .mc-ge-search-help .mc-ge-help-label {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-mobile-sheet,
+  .mc-m-bottom-sheet,
+  .mc-m-rail-btn,
+  .mc-m-bottom-chrome {
+    animation: none !important;
+    transition: none !important;
+  }
+}

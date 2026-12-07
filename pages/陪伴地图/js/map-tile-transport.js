@@ -1,0 +1,427 @@
+/**
+ * 陪伴地图 v2.7.1 · 高速瓦片传输层（本机直连二进制快车道 + 12ms 微批处理桥接回退）
+ * ----------------------------------------------------------------------------
+ * 1. Dashboard 沙盒 iframe 启动时静默探测 `http://127.0.0.1:${standalonePort}/health`（600ms CORS 超时）：
+ *    - 可达时将瓦片/代理/字形/雪碧图直接改写至本机二进制 `http://127.0.0.1:${port}/api/...`
+ *      （彻底绕过 `:6185` 代理、Base64 +33.7% 膨胀、JSON 解析、postMessage 克隆与桥接并发瓶颈）。
+ *    - 不可达时（远程浏览器 / HTTPS / 移动端 / 独立服关闭）零报错平滑走增强版批量桥接。
+ * 2. 桥接回退微批处理调度器（`POST /page/tiles-batch-b64`）：
+ *    - 12ms 微批窗口合并最多 12 个待发瓦片请求为 1 次 HTTP/1.1 批量调用（上限 4 并发批次，逻辑并发 16）；
+ *    - 若旧后端返回 404/405 自动永久降级至单瓦片回退，零破坏兼容。
+ */
+
+import { createConcurrencySemaphore } from "./api-client.js";
+import { probeWebGLSupportCached } from "./webgl-probe.js";
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+function isLoopbackHost(hostname) {
+  const clean = String(hostname || "").trim().toLowerCase();
+  return Boolean(clean && (LOOPBACK_HOSTS.has(clean) || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)));
+}
+
+export const MAX_BRIDGE_CONCURRENT = 16;
+export const MAX_BATCH_INFLIGHT = 4;
+export const MAX_BATCH_ITEMS = 12;
+export const BATCH_WINDOW_MS = 12;
+export const DIRECT_PROBE_TIMEOUT_MS = 600;
+
+export function decodeBridgeBase64(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
+/**
+ * 静默探测本机独立二进制服务 `http://127.0.0.1:${standalonePort}/health`（CORS, credentials: omit）。
+ * 严格避免在远程 HTTPS 宿主中触发混合内容告警；超时或不可达时返回空字符串 `""`。
+ */
+export async function probeDirectLoopbackBase({
+  standalonePort = 18768,
+  standaloneEnabled = true,
+  timeoutMs = DIRECT_PROBE_TIMEOUT_MS,
+  fetchImpl = typeof fetch === "function" ? fetch : null,
+  locationObj = typeof window !== "undefined" ? window.location : null,
+  referrer = typeof document !== "undefined" ? document.referrer : "",
+} = {}) {
+  if (!standaloneEnabled || !fetchImpl) return "";
+  const port = Number(standalonePort) || 18768;
+  if (!Number.isFinite(port) || port <= 0 || port > 65535) return "";
+
+  const locProto = String(locationObj?.protocol || "").toLowerCase();
+  const locHost = String(locationObj?.hostname || "").trim();
+  if (locProto === "https:" && locHost && !isLoopbackHost(locHost)) return "";
+  if (referrer) {
+    try {
+      const refUrl = new URL(referrer);
+      if (refUrl.protocol === "https:" && !isLoopbackHost(refUrl.hostname)) return "";
+    } catch (_) {
+      /* ignore malformed referrer */
+    }
+  }
+
+  const base = `http://127.0.0.1:${port}`;
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  let timer = null;
+  const ms = Math.max(50, Number(timeoutMs) || DIRECT_PROBE_TIMEOUT_MS);
+  if (controller) {
+    timer = setTimeout(() => {
+      try { controller.abort(); } catch (_) {}
+    }, ms);
+    timer?.unref?.();
+  }
+  try {
+    const init = {
+      method: "GET",
+      mode: "cors",
+      credentials: "omit",
+      headers: { Accept: "application/json" },
+      ...(controller ? { signal: controller.signal } : {}),
+    };
+    const resp = await fetchImpl(`${base}/health`, init);
+    if (!resp || !resp.ok) return "";
+    const doc = await resp.json();
+    if (doc?.status === "ok" && doc?.plugin === "astrbot_plugin_map_companion") {
+      return base;
+    }
+    return "";
+  } catch (_) {
+    return "";
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+/**
+ * 将 `mcbridge://tiles/...` 或 `mcbridge://proxy?url=...` 转为批量接口严格允许的相对路径。
+ */
+export function mcBridgeUrlToBatchPath(rawUrl) {
+  const raw = String(rawUrl || "").trim();
+  const tileMatch = raw.match(/^mcbridge:\/\/tiles\/([^/?#]+)\/(\d+)\/(\d+)\/(\d+)/i);
+  if (tileMatch) {
+    const src = decodeURIComponent(tileMatch[1]);
+    if (!/^[A-Za-z0-9_-]+$/.test(src)) return null;
+    return `/api/tiles/${src}/${tileMatch[2]}/${tileMatch[3]}/${tileMatch[4]}`;
+  }
+  const proxyMatch = raw.match(/^mcbridge:\/\/proxy((?:@2x)?\.(?:json|png))?\?(.*)$/i);
+  if (proxyMatch) {
+    const suffix = proxyMatch[1] || "";
+    const queryStr = proxyMatch[2] || "";
+    const qIdx = queryStr.indexOf("url=");
+    const upstream = qIdx >= 0 ? queryStr.slice(qIdx + 4) : "";
+    const decoded = upstream.startsWith("https%3A") || upstream.startsWith("https%3a")
+      ? decodeURIComponent(upstream)
+      : upstream;
+    if (!decoded.startsWith("https://")) return null;
+    return `/api/tile-proxy${suffix}?url=${encodeURIComponent(decoded)}`;
+  }
+  return null;
+}
+
+function decodeProtocolResult(b64, contentType, paramType) {
+  const buf = decodeBridgeBase64(b64);
+  if (paramType === "json" || String(contentType || "").includes("json")) {
+    return { data: JSON.parse(new TextDecoder().decode(buf)) };
+  }
+  return { data: buf };
+}
+
+/**
+ * 12ms 微批处理 `mcbridge://` 协议分发器（单次打包 <= 12 瓦片，上限 4 并发批量 HTTP 调用；
+ * 若后端暂未提供批量接口则自动优雅降级至单瓦片并发通道）。
+ */
+export function createMcBridgeBatchDispatcher({
+  apiClient,
+  batchWindowMs = BATCH_WINDOW_MS,
+  maxBatchItems = MAX_BATCH_ITEMS,
+  maxBatchInflight = MAX_BATCH_INFLIGHT,
+  singleFallbackSemaphore = null,
+  handleOfflineBridgeProtocol = null,
+} = {}) {
+  const batchSem = createConcurrencySemaphore(Math.max(1, Number(maxBatchInflight) || MAX_BATCH_INFLIGHT));
+  const fallbackSem = singleFallbackSemaphore || createConcurrencySemaphore(MAX_BRIDGE_CONCURRENT);
+  const maxItems = Math.max(1, Math.min(16, Number(maxBatchItems) || MAX_BATCH_ITEMS));
+  const windowMs = Math.max(1, Number(batchWindowMs) || BATCH_WINDOW_MS);
+
+  let batchSupported = true;
+  let seq = 0;
+  let pending = [];
+  let flushTimer = null;
+
+  const dispatchSingle = async (params) => {
+    const rawUrl = String(params?.url || "");
+    return fallbackSem.run(async () => {
+      const proxyMatch = rawUrl.match(/^mcbridge:\/\/proxy((?:@2x)?\.(?:json|png))?\?(.*)$/i);
+      if (proxyMatch) {
+        const suffix = proxyMatch[1] || "";
+        const qStr = proxyMatch[2] || "";
+        const qIdx = qStr.indexOf("url=");
+        const upstream = qIdx >= 0 ? qStr.slice(qIdx + 4) : "";
+        let decoded = upstream.startsWith("https%3A") || upstream.startsWith("https%3a")
+          ? decodeURIComponent(upstream)
+          : upstream;
+        if (suffix && !decoded.toLowerCase().endsWith(suffix.toLowerCase())) decoded += suffix;
+        if (!decoded.startsWith("https://")) throw new Error(`Invalid bridge proxy URL: ${rawUrl}`);
+        const res = await apiClient.getTileProxyBase64(decoded);
+        if (!res?.base64) throw new Error("Empty bridge proxy payload");
+        return decodeProtocolResult(res.base64, res.content_type, params?.type);
+      }
+      const m = rawUrl.match(/^mcbridge:\/\/tiles\/([^/]+)\/(\d+)\/(\d+)\/(\d+)/i);
+      if (!m) throw new Error(`Invalid bridge tile URL: ${rawUrl}`);
+      const res = await apiClient.getTileBase64(decodeURIComponent(m[1]), m[2], m[3], m[4]);
+      if (!res?.base64) throw new Error("Empty bridge tile payload");
+      return { data: decodeBridgeBase64(res.base64) };
+    });
+  };
+
+  const executeBatch = (jobs) => {
+    batchSem.run(async () => {
+      const reqPayload = jobs.map((j) => ({ id: j.id, path: j.path }));
+      let resp = null;
+      try {
+        resp = await apiClient.getTilesBatchBase64(reqPayload);
+      } catch (err) {
+        const msg = String(err?.message || "");
+        if (/404|405|not found|method not allowed/i.test(msg)) {
+          batchSupported = false;
+        }
+        await Promise.all(
+          jobs.map((j) => dispatchSingle(j.params).then(j.resolve, j.reject))
+        );
+        return;
+      }
+
+      const items = Array.isArray(resp?.items) ? resp.items : null;
+      if (!items) {
+        batchSupported = false;
+        await Promise.all(
+          jobs.map((j) => dispatchSingle(j.params).then(j.resolve, j.reject))
+        );
+        return;
+      }
+
+      const byId = new Map(items.map((it) => [String(it?.id ?? ""), it]));
+      for (const job of jobs) {
+        const item = byId.get(job.id);
+        if (item?.ok && item.b64) {
+          try {
+            job.resolve(decodeProtocolResult(item.b64, item.content_type, job.params?.type));
+          } catch (decodeErr) {
+            job.reject(decodeErr);
+          }
+        } else {
+          job.reject(new Error(item?.error || `Batch tile failed (${item?.status || 502})`));
+        }
+      }
+    });
+  };
+
+  const flush = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    while (pending.length > 0) {
+      const slice = pending.splice(0, maxItems);
+      executeBatch(slice);
+    }
+  };
+
+  return {
+    get isBatchSupported() {
+      return batchSupported;
+    },
+    setBatchSupported(flag) {
+      batchSupported = Boolean(flag);
+    },
+    flush,
+    dispatch(params) {
+      const rawUrl = String(params?.url || "");
+      if (rawUrl.startsWith("mcbridge://offline-")) {
+        if (typeof handleOfflineBridgeProtocol === "function") {
+          return handleOfflineBridgeProtocol(rawUrl, apiClient);
+        }
+        return Promise.reject(new Error(`Offline bridge handler missing: ${rawUrl}`));
+      }
+      if (!batchSupported || typeof apiClient?.getTilesBatchBase64 !== "function") {
+        return dispatchSingle(params);
+      }
+      const batchPath = mcBridgeUrlToBatchPath(rawUrl);
+      if (!batchPath) {
+        return dispatchSingle(params);
+      }
+      return new Promise((resolve, reject) => {
+        seq += 1;
+        pending.push({ id: `b${seq}`, path: batchPath, params, resolve, reject });
+        if (pending.length >= maxItems) {
+          flush();
+        } else if (flushTimer === null) {
+          flushTimer = setTimeout(flush, windowMs);
+        }
+      });
+    },
+  };
+}
+
+/**
+ * 统一改写样式中的瓦片 / 代理 / 雪碧图 / 字形 URL：
+ * - 优先走已探测可达的本机直连二进制地址 `directBaseUrl`（如 `http://127.0.0.1:18765`）；
+ * - 否则在 Dashboard 沙盒内走 `mcbridge://` 批量桥接；
+ * - 独立页内走同源相对路径 `./api/...`。
+ */
+export function rewriteSingleUrl(u, useBridge, directBaseUrl = "") {
+  if (typeof u !== "string" || !u) return u;
+  const direct = String(directBaseUrl || "").trim().replace(/\/+$/, "");
+  if (direct && !u.startsWith("mcbridge://offline-")) {
+    const tm = u.match(/(?:mcbridge:\/\/|\/)tiles\/([^/]+)\/\{z\}\/\{x\}\/\{y\}/i);
+    if (tm) return `${direct}/api/tiles/${tm[1]}/{z}/{x}/{y}`;
+    const pm = u.match(/(?:mcbridge:\/\/proxy|\/tile-proxy)\?url=(.+)$/i);
+    if (pm) return `${direct}/api/tile-proxy?url=${pm[1]}`;
+    if (u.startsWith("https://")) return `${direct}/api/tile-proxy?url=${u}`;
+  }
+  if (useBridge) {
+    if (u.startsWith("mcbridge://")) return u;
+    const tm = u.match(/\/tiles\/([^/]+)\/\{z\}\/\{x\}\/\{y\}/i);
+    if (tm) return `mcbridge://tiles/${tm[1]}/{z}/{x}/{y}`;
+    const pm = u.match(/\/tile-proxy\?url=(.+)$/i);
+    if (pm) return `mcbridge://proxy?url=${pm[1]}`;
+    if (u.startsWith("https://")) return `mcbridge://proxy?url=${u}`;
+    return u;
+  }
+  if (typeof window !== "undefined" && window.location?.origin?.startsWith("http")) {
+    const tm = u.match(/\/tiles\/([^/]+)\/\{z\}\/\{x\}\/\{y\}/i);
+    if (tm && !/^https?:\/\//i.test(u)) {
+      try {
+        return new URL(`./api/tiles/${tm[1]}/{z}/{x}/{y}`, window.location.href).href
+          .replace(/%7Bz%7D/gi, "{z}").replace(/%7Bx%7D/gi, "{x}").replace(/%7By%7D/gi, "{y}");
+      } catch (_) { return `${window.location.origin}${u}`; }
+    }
+    if (u.startsWith("/")) return `${window.location.origin}${u}`;
+  }
+  return u;
+}
+
+export function normalizeStyleTileUrls(styleObj, useBridge = false, directBaseUrl = "") {
+  if (!styleObj || typeof styleObj !== "object") return styleObj;
+  const rw = (u) => rewriteSingleUrl(u, useBridge, directBaseUrl);
+  if (styleObj.sky && typeof styleObj.sky === "object") styleObj.sky["atmosphere-blend"] = 0;
+  if (typeof styleObj.sprite === "string") styleObj.sprite = rw(styleObj.sprite);
+  else if (Array.isArray(styleObj.sprite)) {
+    for (const s of styleObj.sprite) if (s && typeof s.url === "string") s.url = rw(s.url);
+  }
+  if (typeof styleObj.glyphs === "string") styleObj.glyphs = rw(styleObj.glyphs);
+  if (styleObj.sources && typeof styleObj.sources === "object") {
+    for (const [srcId, src] of Object.entries(styleObj.sources)) {
+      if (!src || typeof src !== "object") continue;
+      if (typeof src.url === "string") src.url = rw(src.url);
+      if (Array.isArray(src.tiles)) src.tiles = src.tiles.map(rw);
+      if (src.type === "raster" && (!Number.isFinite(src.maxzoom) || src.maxzoom > 18)) src.maxzoom = 18;
+      else if (src.type === "raster-dem") {
+        if (srcId === "world-hillshade-dem") {
+          src.minzoom = Math.max(6, Number(src.minzoom) || 0);
+          src.maxzoom = Math.min(11, Number.isFinite(src.maxzoom) ? src.maxzoom : 11);
+        } else if (!Number.isFinite(src.maxzoom) || src.maxzoom > 12) {
+          src.maxzoom = 12;
+        }
+      } else if (src.type === "vector" && (!Number.isFinite(src.maxzoom) || src.maxzoom > 14)) {
+        src.maxzoom = 14;
+      }
+    }
+  }
+  return styleObj;
+}
+
+export function deduplicateStyleDemSources(styleObj) {
+  const srcs = styleObj?.sources;
+  if (!srcs || typeof srcs !== "object") return styleObj;
+  const t = srcs["world-terrain-dem"];
+  const h = srcs["world-hillshade-dem"];
+  if (t?.type === "raster-dem" && h?.type === "raster-dem") {
+    const tUrl = Array.isArray(t.tiles) ? t.tiles[0] : t.url || "";
+    const hUrl = Array.isArray(h.tiles) ? h.tiles[0] : h.url || "";
+    if (tUrl && tUrl === hUrl) {
+      if (Array.isArray(styleObj.layers)) {
+        for (const lyr of styleObj.layers) {
+          if (lyr && lyr.source === "world-hillshade-dem") {
+            lyr.source = "world-terrain-dem";
+            if (!Number.isFinite(lyr.minzoom) || lyr.minzoom < 6) lyr.minzoom = 6;
+          }
+        }
+      }
+      delete srcs["world-hillshade-dem"];
+    }
+  }
+  return styleObj;
+}
+
+/**
+ * 地形开关关闭时从 Style JSON 中剔除冗余 `world-hillshade-dem` 源及山体阴影层，
+ * 避免未开启 3D 地形时下载高体积 AWS Terrarium DEM 瓦片。
+ */
+export function stripDisabledTerrainFromStyle(styleObj, terrainEnabled = true, { skipHillshadeDem = false } = {}) {
+  if (!styleObj || typeof styleObj !== "object" || (terrainEnabled && !skipHillshadeDem)) return styleObj;
+  if (styleObj.sources && typeof styleObj.sources === "object") {
+    delete styleObj.sources["world-hillshade-dem"];
+  }
+  if (Array.isArray(styleObj.layers)) {
+    styleObj.layers = styleObj.layers.filter(
+      (lyr) => !(lyr && typeof lyr === "object" && lyr.id === "world-terrain-hillshade")
+    );
+  }
+  return styleObj;
+}
+
+export function hasWebGLContext() {
+  return probeWebGLSupportCached().webgl;
+}
+
+let _mcBridgeProtocolInstalled = false;
+
+export function ensureMcBridgeProtocolInstalled(dispatchFn) {
+  if (_mcBridgeProtocolInstalled || typeof window === "undefined" || typeof window.maplibregl?.addProtocol !== "function") {
+    return;
+  }
+  _mcBridgeProtocolInstalled = true;
+  window.maplibregl.addProtocol("mcbridge", dispatchFn);
+}
+
+/**
+ * 拉取、标准化并应用地形裁剪的 MapLibre 样式（直连快车道优先 + 桥接回退）。
+ */
+export async function fetchNormalizedMapStyle({
+  apiClient,
+  theme,
+  mode,
+  terrainEnabled = true,
+  skipHillshadeDem = false,
+  ensureProtocol = null,
+  buildClientSentinel2Style,
+  buildClientNightStyle,
+  buildClientClassicStyle,
+  onCacheOfmBuildingSource = null,
+} = {}) {
+  if (apiClient?.isDashboardHost) ensureProtocol?.();
+  const direct = apiClient?.directLoopbackBase || "";
+  const useBridge = Boolean(apiClient?.isDashboardHost);
+  const tpl = (src) => rewriteSingleUrl(`/api/tiles/${src}/{z}/{x}/{y}`, useBridge, direct);
+  const finish = (style) =>
+    stripDisabledTerrainFromStyle(normalizeStyleTileUrls(style, useBridge, direct), terrainEnabled, { skipHillshadeDem });
+
+  if (mode === "sentinel2") return finish(buildClientSentinel2Style(tpl));
+  let styleObj = null;
+  try {
+    styleObj = await apiClient.getTileStyle(theme, mode);
+  } catch (_) {
+    styleObj = null;
+  }
+  if (!styleObj || typeof styleObj !== "object" || !styleObj.version) {
+    if (mode === "night") return finish(buildClientNightStyle(tpl));
+    if (mode === "classic") return finish(buildClientClassicStyle(tpl));
+    return null;
+  }
+  finish(styleObj);
+  if ((mode === "vector3d" || mode === "night") && styleObj.sources?.openmaptiles) {
+    onCacheOfmBuildingSource?.(styleObj.sources.openmaptiles);
+  }
+  return styleObj;
+}

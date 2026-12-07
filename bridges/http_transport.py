@@ -1,0 +1,465 @@
+"""Pooled aiohttp / httpx HTTP transport for ``astrbot_plugin_map_companion``.
+
+``core/proxy_config.py`` is pure stdlib: it owns the *policy* (proxy resolution,
+domestic bypass, SSRF allowlists, User-Agent headers, per-host semaphores,
+redirect hops and the outer ``asyncio.wait_for`` wall) and delegates the actual
+bytes-on-the-wire to an injectable async transport. This bridge module owns the
+third-party *mechanism*:
+
+- Direct connections and ``http://`` / ``https://`` proxies ALWAYS route through a
+  pooled ``aiohttp.ClientSession`` (eliminating ``httpcore`` tunnel zombie leaks).
+- ``httpx.AsyncClient(http2=False)`` is reserved strictly for ``socks5://`` /
+  ``socks5h://`` proxies.
+- Automatic pool eviction on ``httpx.PoolTimeout`` or ``>= 5`` consecutive errors.
+
+Importing ``bridges`` installs :class:`AiohttpHttpTransport` via
+:func:`install_default_http_transport`, so runtime behaviour is unchanged.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any
+from urllib.parse import urlparse
+
+import aiohttp
+
+try:
+    import httpx
+except Exception:  # pragma: no cover - optional fallback when httpx absent
+    httpx = None  # type: ignore[assignment]
+
+try:
+    from ..core import proxy_config
+    from ..core.proxy_config import DEFAULT_USER_AGENT, HttpTransportResponse
+except ImportError:  # pragma: no cover - flat test/standalone import layout
+    from core import proxy_config  # type: ignore[no-redef]
+    from core.proxy_config import DEFAULT_USER_AGENT, HttpTransportResponse  # type: ignore[no-redef]
+
+logger = logging.getLogger(__name__)
+
+# Shared persistent aiohttp.ClientSession pool (direct + http/https proxies) and
+# httpx.AsyncClient pool (strictly SOCKS5/SOCKS5h only, http2=False to eliminate
+# httpcore AsyncTunnelHTTPConnection zombie leaks and h2 lock deadlocks).
+_HTTPX_POOL: dict[tuple[int, str], Any] = {}
+_AIOHTTP_POOL: dict[tuple[int, str], aiohttp.ClientSession] = {}
+_CLIENT_ERROR_STREAKS: dict[tuple[str, tuple[int, str]], int] = {}
+_LAST_EVICT_AT: dict[tuple[str, tuple[int, str]], float] = {}
+_EVICT_LOCKS: dict[tuple[str, tuple[int, str]], asyncio.Lock] = {}
+_INFLIGHT_COUNTS: dict[int, int] = {}
+_PENDING_GRACE_TASKS: set[asyncio.Task[Any]] = set()
+_MAX_CONSECUTIVE_POOL_ERRORS = 5
+_EVICTION_COOLDOWN_SECONDS = 5.0
+_GRACE_CLOSE_TIMEOUT_SECONDS = 2.0
+_GRACE_CLOSE_POLL_SECONDS = 0.05
+
+
+def _get_evict_lock(pool_kind: str, key: tuple[int, str]) -> asyncio.Lock:
+    lock_key = (pool_kind, key)
+    lock = _EVICT_LOCKS.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _EVICT_LOCKS[lock_key] = lock
+    return lock
+
+
+def _extract_host(url: str) -> str:
+    try:
+        return (urlparse(str(url or "")).hostname or "").strip()[:120]
+    except Exception:
+        return ""
+
+
+def _inc_inflight(client_obj: Any) -> int:
+    cid = id(client_obj)
+    val = _INFLIGHT_COUNTS.get(cid, 0) + 1
+    _INFLIGHT_COUNTS[cid] = val
+    return cid
+
+
+def _dec_inflight(cid: int) -> None:
+    rem = _INFLIGHT_COUNTS.get(cid, 0) - 1
+    if rem <= 0:
+        _INFLIGHT_COUNTS.pop(cid, None)
+    else:
+        _INFLIGHT_COUNTS[cid] = rem
+
+
+async def _close_client_safely(pool_kind: str, client_obj: Any) -> None:
+    if client_obj is None:
+        return
+    try:
+        if pool_kind == "httpx":
+            if not getattr(client_obj, "is_closed", False):
+                await client_obj.aclose()
+        elif not getattr(client_obj, "closed", False):
+            await client_obj.close()
+    except Exception:
+        pass
+
+
+async def _grace_close_client(pool_kind: str, client_obj: Any) -> None:
+    """Wait briefly for sibling in-flight requests to drain before closing an evicted client."""
+    cid = id(client_obj)
+    deadline = time.monotonic() + _GRACE_CLOSE_TIMEOUT_SECONDS
+    while _INFLIGHT_COUNTS.get(cid, 0) > 0 and time.monotonic() < deadline:
+        await asyncio.sleep(_GRACE_CLOSE_POLL_SECONDS)
+    await _close_client_safely(pool_kind, client_obj)
+
+
+def _is_socks(proxy: str | None) -> bool:
+    return bool(proxy and proxy.lower().startswith(("socks5://", "socks5h://")))
+
+
+def _loop_id() -> int:
+    try:
+        return id(asyncio.get_running_loop())
+    except RuntimeError:
+        return 0
+
+
+def _get_shared_httpx_client(effective_proxy: str | None) -> Any | None:
+    """Return a pooled ``httpx.AsyncClient(http2=False)`` reserved for SOCKS5 proxies."""
+    if httpx is None:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    key = (id(loop), str(effective_proxy or ""))
+    client = _HTTPX_POOL.get(key)
+    if client is not None and not getattr(client, "is_closed", False):
+        return client
+
+    # Prune closed/stale pool entries from finished event loops
+    if len(_HTTPX_POOL) >= 16:
+        for stale_key in list(_HTTPX_POOL.keys()):
+            stale = _HTTPX_POOL.get(stale_key)
+            if stale is None or getattr(stale, "is_closed", False) or stale_key[0] != id(loop):
+                _HTTPX_POOL.pop(stale_key, None)
+                _CLIENT_ERROR_STREAKS.pop(("httpx", stale_key), None)
+
+    kwargs: dict[str, Any] = {
+        "headers": {"User-Agent": DEFAULT_USER_AGENT},
+        "limits": httpx.Limits(
+            max_connections=64,
+            max_keepalive_connections=32,
+            keepalive_expiry=60.0,
+        ),
+        "follow_redirects": False,
+        "trust_env": False,
+        "http2": False,
+    }
+    if effective_proxy:
+        kwargs["proxy"] = effective_proxy
+    client = httpx.AsyncClient(**kwargs)
+    _HTTPX_POOL[key] = client
+    return client
+
+
+def _get_shared_aiohttp_session(effective_proxy: str | None = None) -> aiohttp.ClientSession | None:
+    """Return a persistent pooled ``aiohttp.ClientSession`` for direct & HTTP/HTTPS proxy traffic."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    loop_id = id(loop)
+    key = (loop_id, str(effective_proxy or ""))
+    session = _AIOHTTP_POOL.get(key)
+    if session is not None and not session.closed:
+        return session
+    if len(_AIOHTTP_POOL) >= 16:
+        for stale_key in list(_AIOHTTP_POOL.keys()):
+            stale = _AIOHTTP_POOL.get(stale_key)
+            if stale is None or stale.closed or stale_key[0] != loop_id:
+                _AIOHTTP_POOL.pop(stale_key, None)
+                _CLIENT_ERROR_STREAKS.pop(("aiohttp", stale_key), None)
+    connector = aiohttp.TCPConnector(
+        limit=96,
+        limit_per_host=16,
+        ttl_dns_cache=300,
+        keepalive_timeout=60,
+        enable_cleanup_closed=True,
+    )
+    session = aiohttp.ClientSession(
+        connector=connector,
+        headers={"User-Agent": DEFAULT_USER_AGENT},
+        trust_env=False,
+    )
+    _AIOHTTP_POOL[key] = session
+    return session
+
+
+async def _evict_pooled_client(
+    pool_kind: str,
+    key: tuple[int, str],
+    *,
+    expected_client: Any = None,
+) -> bool:
+    """Evict and grace-close a degraded pooled client/session atomically per identity."""
+    pool: dict[tuple[int, str], Any] = _HTTPX_POOL if pool_kind == "httpx" else _AIOHTTP_POOL
+    current = pool.get(key)
+    if current is None:
+        _CLIENT_ERROR_STREAKS.pop((pool_kind, key), None)
+        return False
+    if expected_client is not None and current is not expected_client:
+        return False
+    evicted = pool.pop(key, None)
+    _CLIENT_ERROR_STREAKS.pop((pool_kind, key), None)
+    _LAST_EVICT_AT[(pool_kind, key)] = time.monotonic()
+    if evicted is None:
+        return False
+    if _INFLIGHT_COUNTS.get(id(evicted), 0) <= 0:
+        await _close_client_safely(pool_kind, evicted)
+    else:
+        try:
+            task = asyncio.get_running_loop().create_task(_grace_close_client(pool_kind, evicted))
+            _PENDING_GRACE_TASKS.add(task)
+            task.add_done_callback(_PENDING_GRACE_TASKS.discard)
+        except RuntimeError:
+            await _close_client_safely(pool_kind, evicted)
+    return True
+
+
+async def _record_pool_error(
+    pool_kind: str,
+    key: tuple[int, str],
+    *,
+    force_evict: bool = False,
+    client_obj: Any = None,
+    host: str = "",
+    exc: BaseException | None = None,
+) -> None:
+    streak_key = (pool_kind, key)
+    pool: dict[tuple[int, str], Any] = _HTTPX_POOL if pool_kind == "httpx" else _AIOHTTP_POOL
+    exc_name = type(exc).__name__ if exc is not None else "unknown"
+    host_label = str(host or "").strip() or "<unknown>"
+    async with _get_evict_lock(pool_kind, key):
+        current = pool.get(key)
+        if client_obj is not None and current is not client_obj:
+            # Sibling request already evicted & replaced this degraded client; skip cascade.
+            return
+        count = _CLIENT_ERROR_STREAKS.get(streak_key, 0) + 1
+        _CLIENT_ERROR_STREAKS[streak_key] = count
+        if not (force_evict or count >= _MAX_CONSECUTIVE_POOL_ERRORS):
+            return
+        now_m = time.monotonic()
+        last_evict = _LAST_EVICT_AT.get(streak_key)
+        if (
+            not force_evict
+            and last_evict is not None
+            and (now_m - last_evict) < _EVICTION_COOLDOWN_SECONDS
+        ):
+            logger.debug(
+                "Skipping pooled %s eviction during %.1fs cooldown for proxy=%r host=%r exc=%s (errors=%d)",
+                pool_kind,
+                _EVICTION_COOLDOWN_SECONDS,
+                key[1],
+                host_label,
+                exc_name,
+                count,
+            )
+            return
+        logger.warning(
+            "Evicting pooled %s client for proxy=%r host=%r exc=%s after %d consecutive error(s) (force=%s, inflight=%d)",
+            pool_kind,
+            key[1],
+            host_label,
+            exc_name,
+            count,
+            force_evict,
+            _INFLIGHT_COUNTS.get(id(current), 0) if current is not None else 0,
+        )
+        await _evict_pooled_client(pool_kind, key, expected_client=current)
+
+
+def _record_pool_success(pool_kind: str, key: tuple[int, str]) -> None:
+    _CLIENT_ERROR_STREAKS.pop((pool_kind, key), None)
+
+
+async def reset_pools() -> None:
+    """Evict and gracefully close all pooled ``aiohttp.ClientSession`` & ``httpx.AsyncClient`` instances."""
+    _CLIENT_ERROR_STREAKS.clear()
+    _LAST_EVICT_AT.clear()
+    _EVICT_LOCKS.clear()
+    _INFLIGHT_COUNTS.clear()
+    pending = list(_PENDING_GRACE_TASKS)
+    _PENDING_GRACE_TASKS.clear()
+    for task in pending:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+    clients = list(_HTTPX_POOL.values())
+    _HTTPX_POOL.clear()
+    for client in clients:
+        await _close_client_safely("httpx", client)
+    sessions = list(_AIOHTTP_POOL.values())
+    _AIOHTTP_POOL.clear()
+    for sess in sessions:
+        await _close_client_safely("aiohttp", sess)
+
+
+async def _read_aiohttp(resp: Any, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in resp.content.iter_chunked(65536):
+        total += len(chunk)
+        if total > max_bytes:
+            raise RuntimeError("响应体积超出安全上限")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+class AiohttpHttpTransport:
+    """Pooled aiohttp (direct/HTTP proxies) + httpx (SOCKS5-only) transport for ``proxy_config``."""
+
+    name = "aiohttp"
+
+    async def fetch(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None,
+        headers: dict[str, str],
+        proxy: str | None,
+        timeout_seconds: float,
+        max_bytes: int,
+        auto_decompress: bool,
+    ) -> HttpTransportResponse:
+        req_timeout = max(0.25, float(timeout_seconds))
+        pool_key = (_loop_id(), str(proxy or ""))
+        host = _extract_host(url)
+
+        if _is_socks(proxy):
+            client = _get_shared_httpx_client(proxy)
+            if client is None:
+                raise RuntimeError("当前运行环境缺少 httpx/socksio，无法使用 SOCKS5 代理，请改用 HTTP 代理。")
+            client_timeout = httpx.Timeout(req_timeout, connect=min(req_timeout, 5.0))
+            cid = _inc_inflight(client)
+            try:
+                async with client.stream(
+                    "GET",
+                    url,
+                    params=params,
+                    headers=headers,
+                    timeout=client_timeout,
+                ) as resp:
+                    status_code = int(resp.status_code)
+                    location = str(resp.headers.get("location") or "").strip()
+                    chunks: list[bytes] = []
+                    total = 0
+                    stream_iter = resp.aiter_raw(65536) if not auto_decompress else resp.aiter_bytes(65536)
+                    async for chunk in stream_iter:
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise RuntimeError("响应体积超出安全上限")
+                        chunks.append(chunk)
+                    ctype = resp.headers.get("content-type") or "application/octet-stream"
+                    _record_pool_success("httpx", pool_key)
+                    return HttpTransportResponse(status_code, b"".join(chunks), ctype, location)
+            except BaseException as exc:
+                _dec_inflight(cid)
+                cid = 0
+                if httpx is not None and isinstance(exc, httpx.PoolTimeout):
+                    await _record_pool_error(
+                        "httpx", pool_key, force_evict=True, client_obj=client, host=host, exc=exc
+                    )
+                elif isinstance(exc, (asyncio.TimeoutError, OSError)) or (
+                    httpx is not None and isinstance(exc, httpx.HTTPError)
+                ):
+                    await _record_pool_error(
+                        "httpx", pool_key, client_obj=client, host=host, exc=exc
+                    )
+                raise
+            finally:
+                if cid:
+                    _dec_inflight(cid)
+
+        aio_timeout = aiohttp.ClientTimeout(
+            total=req_timeout,
+            sock_connect=min(5.0, req_timeout),
+            sock_read=req_timeout,
+        )
+        shared_aio = _get_shared_aiohttp_session(proxy)
+        if shared_aio is not None:
+            cid = _inc_inflight(shared_aio)
+            try:
+                async with shared_aio.get(
+                    url,
+                    params=params,
+                    headers=headers,
+                    proxy=proxy,
+                    allow_redirects=False,
+                    auto_decompress=auto_decompress,
+                    timeout=aio_timeout,
+                ) as resp:
+                    status_code = int(resp.status)
+                    location = str(resp.headers.get("Location") or "").strip()
+                    body = await _read_aiohttp(resp, max_bytes)
+                    ctype = resp.headers.get("Content-Type") or "application/octet-stream"
+                    _record_pool_success("aiohttp", pool_key)
+                    return HttpTransportResponse(status_code, body, ctype, location)
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                _dec_inflight(cid)
+                cid = 0
+                await _record_pool_error(
+                    "aiohttp", pool_key, client_obj=shared_aio, host=host, exc=exc
+                )
+                raise
+            finally:
+                if cid:
+                    _dec_inflight(cid)
+
+        async with aiohttp.ClientSession(timeout=aio_timeout, headers=headers, trust_env=False) as session:
+            async with session.get(
+                url,
+                params=params,
+                proxy=proxy,
+                allow_redirects=False,
+                auto_decompress=auto_decompress,
+            ) as resp:
+                status_code = int(resp.status)
+                location = str(resp.headers.get("Location") or "").strip()
+                body = await _read_aiohttp(resp, max_bytes)
+                ctype = resp.headers.get("Content-Type") or "application/octet-stream"
+                return HttpTransportResponse(status_code, body, ctype, location)
+
+    async def note_timeout(self, proxy: str | None) -> None:
+        """Record an outer ``wait_for`` timeout against the pooled client that was in use."""
+        pool_kind = "httpx" if _is_socks(proxy) else "aiohttp"
+        key = (_loop_id(), str(proxy or ""))
+        pool = _HTTPX_POOL if pool_kind == "httpx" else _AIOHTTP_POOL
+        current = pool.get(key)
+        if current is not None:
+            await _record_pool_error(
+                pool_kind, key, client_obj=current, host="outer_wait_for", exc=asyncio.TimeoutError()
+            )
+
+    async def reset(self) -> None:
+        await reset_pools()
+
+
+_DEFAULT_TRANSPORT = AiohttpHttpTransport()
+
+
+def install_default_http_transport() -> AiohttpHttpTransport:
+    """Install the pooled aiohttp/httpx transport into ``core.proxy_config`` (idempotent)."""
+    current = proxy_config.get_installed_http_transport()
+    if not isinstance(current, AiohttpHttpTransport):
+        proxy_config.set_http_transport(_DEFAULT_TRANSPORT)
+        return _DEFAULT_TRANSPORT
+    return current
+
+
+install_default_http_transport()
+
+__all__ = [
+    "AiohttpHttpTransport",
+    "install_default_http_transport",
+    "reset_pools",
+]

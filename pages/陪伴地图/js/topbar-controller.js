@@ -1,0 +1,231 @@
+/**
+ * 陪伴地图 · 顶部栏状态渲染与桌面 ⋯ 溢出菜单控制器 (topbar-controller.js)
+ * ----------------------------------------------------------------------------
+ * 1. 分段渲染顶部实时状态胶囊（城市可省略 + 天气/气温与当地时钟永不挤压截断 + 完整 tooltip）。
+ * 2. 管理桌面端 ⋯ 溢出收纳菜单（手账 / 工坊 / 内置技能），点击选项、外部空白或 Esc 自动收起。
+ * 3. 同步品牌图标、三视图导航高亮与精简距离胶囊，保持顶部栏在 1024px–1920px 下清爽零截断。
+ */
+
+import { isImeEventGuarded } from "./ime-guard.js";
+
+export function buildTopbarLiveParts(snap, config = null) {
+  if (!snap || typeof snap !== "object") {
+    return { city: "", weather: "", time: "", fullText: "", isTransit: false };
+  }
+  const w = snap.weather || {};
+  const city = String(snap.city || "").trim();
+  const cond = String(w.condition || "晴").trim();
+  const temp = Number.isFinite(w.temperature_c) ? `${w.temperature_c}°C` : "";
+  const weather = [cond, temp].filter(Boolean).join(" ");
+  const followUserTz =
+    snap.distance_arc?.timezone_mode === "follow_user" ||
+    snap.timezone_mode === "follow_user" ||
+    config?.role_timezone_mode === "follow_user";
+  const rawTime = String(snap.local_time_label || "").trim();
+  const time = rawTime && followUserTz && !rawTime.includes("同频") ? `${rawTime} · 同频` : rawTime;
+  const fullText = [city, weather, time].filter(Boolean).join(" · ");
+  const status = String(snap.status || "").trim().toLowerCase();
+  const isTransit =
+    status === "commuting" ||
+    status === "in_transit" ||
+    Boolean(snap.transit && snap.transit.active !== false);
+  return { city, weather, time, fullText, isTransit };
+}
+
+export function syncBrandIconDom(src) {
+  if (typeof document === "undefined") return;
+  const clean = typeof src === "string" && src.trim() ? src.trim() : "./assets/plugin-icon.png";
+  const topImg = document.getElementById("topbar-brand-icon");
+  if (topImg && topImg.dataset.renderedSrc !== clean) {
+    topImg.dataset.renderedSrc = clean;
+    topImg.src = clean;
+  }
+  const setImg = document.getElementById("settings-brand-icon-img");
+  if (setImg && setImg.dataset.renderedSrc !== clean) {
+    setImg.dataset.renderedSrc = clean;
+    setImg.src = clean;
+  }
+  const fav = document.getElementById("mc-favicon");
+  if (fav && fav.getAttribute("href") !== clean) {
+    fav.setAttribute("href", clean);
+  }
+}
+
+export class TopbarController {
+  constructor() {
+    this._overflowBound = false;
+    this._overflowOpen = false;
+    this._cleanups = [];
+    this.bindOverflowMenu();
+  }
+
+  setOverflowOpen(open) {
+    if (typeof document === "undefined") return;
+    const btn = document.getElementById("btn-topbar-overflow");
+    const menu = document.getElementById("topbar-overflow-menu");
+    if (!btn || !menu) return;
+    this._overflowOpen = Boolean(open);
+    menu.hidden = !this._overflowOpen;
+    btn.setAttribute("aria-expanded", String(this._overflowOpen));
+    btn.classList.toggle("is-active", this._overflowOpen);
+  }
+
+  bindOverflowMenu() {
+    if (this._overflowBound || typeof document === "undefined") return;
+    const wrap = document.getElementById("topbar-overflow-wrap");
+    const btn = document.getElementById("btn-topbar-overflow");
+    const menu = document.getElementById("topbar-overflow-menu");
+    if (!wrap || !btn || !menu) return;
+    this._overflowBound = true;
+
+    const onToggle = (ev) => {
+      ev?.stopPropagation?.();
+      this.setOverflowOpen(!this._overflowOpen);
+    };
+    const onMenuClick = (ev) => {
+      if (ev?.target?.closest?.(".mc-overflow-item") || ev?.target?.classList?.contains?.("mc-overflow-item")) {
+        this.setOverflowOpen(false);
+      }
+    };
+    const onDocClick = (ev) => {
+      if (!this._overflowOpen) return;
+      if (typeof wrap.contains === "function" && wrap.contains(ev?.target)) return;
+      this.setOverflowOpen(false);
+    };
+    const onKeyDown = (ev) => {
+      if (isImeEventGuarded(ev)) return;
+      if (ev?.key === "Escape" && this._overflowOpen) {
+        this.setOverflowOpen(false);
+        btn.focus?.();
+      }
+    };
+
+    btn.addEventListener("click", onToggle);
+    menu.addEventListener("click", onMenuClick);
+    document.addEventListener("click", onDocClick);
+    document.addEventListener("keydown", onKeyDown);
+    this._cleanups.push(() => {
+      btn.removeEventListener("click", onToggle);
+      menu.removeEventListener("click", onMenuClick);
+      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("keydown", onKeyDown);
+    });
+  }
+
+  render(state) {
+    if (!state || typeof document === "undefined") return;
+    this.bindOverflowMenu();
+    const world = state.world;
+    const snap = state.scene_snapshot;
+
+    syncBrandIconDom(state.resolvedBrandIconSrc);
+
+    const titleEl = document.getElementById("topbar-world-name");
+    const subEl = document.getElementById("topbar-world-sub");
+    const worldTitle = world?.name || "陪伴地图 · 世界伴侣";
+    if (titleEl) {
+      titleEl.textContent = worldTitle;
+      titleEl.title = worldTitle;
+    }
+    if (subEl) {
+      const modeTag = world?.mode === "custom" ? "手绘矢量世界" : "真实地球坐标";
+      const connTag = state.companion_connected ? "已联动陪伴插件" : "独立运行模式";
+      const subText = `${modeTag} · ${connTag}`;
+      subEl.textContent = subText;
+      subEl.title = subText;
+    }
+
+    // 核心三视图导航高亮：3D 地图 / 此刻场景 / 室内空间
+    document.querySelectorAll(".mc-triad-btn[data-view]").forEach((btn) => {
+      const active = btn.getAttribute("data-view") === state.activeView;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", String(active));
+    });
+
+    const viewMap = {
+      map: document.getElementById("view-map"),
+      scene: document.getElementById("view-scene"),
+      indoor: document.getElementById("view-indoor"),
+    };
+    for (const [k, el] of Object.entries(viewMap)) {
+      el?.classList.toggle("is-active", k === state.activeView);
+    }
+
+    // 移动端 Bottom Sheet 仅在地图视图展示
+    const sheet = document.getElementById("mobile-sheet");
+    if (sheet) {
+      sheet.classList.toggle("is-hidden", state.activeView !== "map");
+    }
+
+    // 顶部实时天气 / 城市 / 当地时钟胶囊（城市按需省略，天气与时间零截断 + 完整 tooltip）
+    const livePill = document.getElementById("topbar-live-pill");
+    const liveText = document.getElementById("topbar-live-text");
+    if (snap && liveText) {
+      const parts = buildTopbarLiveParts(snap, state.config);
+      livePill?.classList.toggle("is-transit", parts.isTransit);
+      const cityEl = document.getElementById("topbar-live-city");
+      const weatherEl = document.getElementById("topbar-live-weather");
+      const timeEl = document.getElementById("topbar-live-time");
+      const sep1 = document.getElementById("topbar-live-sep-1");
+      const sep2 = document.getElementById("topbar-live-sep-2");
+      if (cityEl && weatherEl && timeEl) {
+        cityEl.textContent = parts.city || snap.place_name || "当前世界";
+        weatherEl.textContent = parts.weather;
+        timeEl.textContent = parts.time;
+        if (sep1) sep1.hidden = !(cityEl.textContent && parts.weather);
+        if (sep2) sep2.hidden = !(parts.time && (cityEl.textContent || parts.weather));
+      } else {
+        liveText.textContent = parts.fullText;
+      }
+      const placeNote = snap.place_name && snap.place_name !== parts.city ? `（${snap.place_name}）` : "";
+      const tip = `${parts.fullText}${placeNote}`;
+      if (livePill) livePill.title = tip;
+      liveText.title = tip;
+    }
+
+    // 顶部精简距离与时差胶囊（完整悬停提示）
+    const distPill = document.getElementById("topbar-distance-pill");
+    const distText = document.getElementById("topbar-distance-text");
+    if (distPill && distText) {
+      const isGroup = state.scope === "group";
+      const arc = isGroup ? null : snap?.distance_arc;
+      const compactLabel = arc?.compact_label || arc?.label;
+      const fullLabel = arc?.label || compactLabel;
+      distPill.hidden = !compactLabel;
+      distPill.classList.toggle("is-live-phone", arc?.source === "reality_phone");
+      if (compactLabel) {
+        distText.textContent = compactLabel;
+        const uw = arc?.user_weather;
+        const weatherTip = uw?.condition ? ` · 你那边 ${uw.condition} ${Math.round(uw.temperature_c)}°C` : "";
+        const isFollowTz = arc?.timezone_mode === "follow_user";
+        distPill.title =
+          arc?.source === "reality_phone"
+            ? `${fullLabel}（来自手机实时定位，点击飞往我的位置）${weatherTip}`
+            : isFollowTz
+              ? `${fullLabel}（同频陪伴模式：保留异地风光与天气，作息时间与你同频）`
+              : `${fullLabel}（与你所在城市的真实球面距离与时差）`;
+      }
+    }
+
+    // 工坊与 ⋯ 菜单展开状态
+    const wsBtn = document.getElementById("btn-open-workshop");
+    if (wsBtn) {
+      wsBtn.setAttribute("aria-expanded", String(Boolean(state.workshopOpen)));
+      wsBtn.classList.toggle("is-active", Boolean(state.workshopOpen));
+    }
+    const overflowBtn = document.getElementById("btn-topbar-overflow");
+    if (overflowBtn) {
+      overflowBtn.classList.toggle("has-active-item", Boolean(state.workshopOpen));
+    }
+  }
+
+  destroy() {
+    for (const fn of this._cleanups) {
+      try {
+        fn();
+      } catch (_) {}
+    }
+    this._cleanups = [];
+    this._overflowBound = false;
+  }
+}

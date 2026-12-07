@@ -1,0 +1,1665 @@
+"""User device sync domain: phone GPS/status, travel trails, flight arcs, user home & live mood.
+
+Mixin of :class:`core.map_service.MapCompanionService` (Strangler-Fig extraction).
+Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import math
+import statistics
+import threading
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from typing import Any
+
+from ..coord_transform import gcj02_to_wgs84, haversine_km, wgs84_to_gcj02
+from ..weather_service import resolve_tzinfo
+from ..world_models import DEFAULT_ROLE_ID
+from .common import (
+    PRECISION_LABELS_ZH,
+    DEFAULT_UNSET_CITY_LABEL,
+    ACTIVITY_CATEGORY_BADGES,
+    MOTION_STATE_BADGES,
+)
+from .base import MapServiceBase
+from .role_scope import PRIMARY_SCOPE, bind_scope, current_scope, role_scoped, scoped_state_property
+
+logger = logging.getLogger(__name__)
+
+LAST_KNOWN_USER_LOCATION_SETTING_KEY = "last_known_user_location_v1"
+
+
+class UserDeviceSyncService(MapServiceBase):
+    """User device sync domain: phone GPS/status, travel trails, flight arcs, user home & live mood."""
+
+    # Soft-stale mobile GPS retention window (24h, matching companion reality soft-stale retention)
+    SOFT_STALE_LOCATION_MAX_SECONDS: float = 24.0 * 3600.0
+    _DEVICE_PERSIST_DEBOUNCE_SECONDS: float = 20.0
+    _DEVICE_BROADCAST_DEBOUNCE_SECONDS: float = 0.12
+    _TRAIL_MAX_ACCURACY_M: float = 60.0
+    _TRAIL_MIN_BASE_DIST_M: float = 25.0
+    _TRAIL_HAMPEL_WINDOW: int = 7
+    _TRAIL_HAMPEL_K: float = 3.0
+    _TRAIL_MAX_GROUND_SPEED_MPS: float = 45.0
+    _STATIONARY_STATES: frozenset[str] = frozenset({"stationary", "still", "idle"})
+    _HIGH_SPEED_MODES: frozenset[str] = frozenset({"flight", "plane", "air", "train", "hsr", "rail"})
+    _WIFI_ANCHOR_STATIONARY_KINDS: frozenset[str] = frozenset({"home", "work", "office", "dorm", "residence"})
+    _WIFI_ANCHOR_NON_ANCHORED_KINDS: frozenset[str] = frozenset({
+        "none",
+        "off",
+        "false",
+        "unknown",
+        "unanchored",
+        "other",
+    })
+    _LIVE_NAV_ETA_SOURCES: frozenset[str] = frozenset({
+        "amap",
+        "gaode",
+        "didi",
+        "realtime_nav",
+        "amap_nav",
+        "didi_nav",
+        "navigation",
+        "live_nav",
+        "device_live",
+    })
+    _ACTIVE_TRAVEL_PHASES: frozenset[str] = frozenset({
+        "departing",
+        "en_route",
+        "arriving",
+        "commuting",
+        "departed",
+        "in_transit",
+        "in_flight",
+        "navigating",
+    })
+    _LOCATION_REVOKED_REASONS: frozenset[str] = frozenset({
+        "revoked",
+        "permission_denied",
+        "disabled",
+        "share_off",
+        "unregistered",
+        "cleared",
+    })
+
+    # Owner-private live state, transparently isolated per ``(user_id, role_id)`` scope
+    # (bound by ``@role_scoped`` entry points; unbound callers use the primary scope).
+    _live_user_context = scoped_state_property("live_user_context")
+    _last_known_user_location = scoped_state_property("last_known_user_location")
+    _last_location_revoked = scoped_state_property("last_location_revoked")
+    _user_travel_trail = scoped_state_property("user_travel_trail")
+    _user_flight_arc = scoped_state_property("user_flight_arc")
+    _user_trip_plan = scoped_state_property("user_trip_plan")
+    _user_travel_state = scoped_state_property("user_travel_state")
+    _manual_mood_override = scoped_state_property("manual_mood_override")
+
+    # ---------------------------------------- Live Phone Device Sync (Private)
+    @staticmethod
+    def _last_known_location_setting_key() -> str:
+        uid, rkey = current_scope()
+        if (uid, rkey) == PRIMARY_SCOPE:
+            return LAST_KNOWN_USER_LOCATION_SETTING_KEY
+        return f"{LAST_KNOWN_USER_LOCATION_SETTING_KEY}:{uid}:{rkey}"
+
+    def _hydrated_location_scopes(self) -> set[tuple[str, str]]:
+        scopes = getattr(self, "_hydrated_last_known_loc_scopes", None)
+        if not isinstance(scopes, set):
+            scopes = set()
+            self._hydrated_last_known_loc_scopes = scopes
+        return scopes
+
+    def _persisted_loc_meta_map(self) -> dict[str, tuple[float, float, float, str, bool]]:
+        meta = getattr(self, "_persisted_last_known_loc_meta", None)
+        if not isinstance(meta, dict):
+            meta = {}
+            self._persisted_last_known_loc_meta = meta
+        return meta
+
+    def _pending_device_io_map(self) -> dict[tuple[str, str], dict[str, Any]]:
+        pending = getattr(self, "_pending_device_io", None)
+        if not isinstance(pending, dict):
+            pending = {}
+            self._pending_device_io = pending
+        return pending
+
+    def _device_io_lock(self) -> threading.Lock:
+        lock = getattr(self, "_pending_device_io_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._pending_device_io_lock = lock
+        return lock
+
+    def _persist_last_known_user_location(
+        self,
+        loc: Mapping[str, Any] | None,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Persist last-known user location in SQLite ``runtime_settings`` or scrub cleanly on revoke.
+
+        Debounces redundant writes within ``_DEVICE_PERSIST_DEBOUNCE_SECONDS`` when movement is <20m
+        and label/stale state are unchanged, while ALWAYS persisting first-fix, city/label change,
+        and revocations immediately.
+        """
+        self._hydrated_location_scopes().add(current_scope())
+        storage = getattr(self, "storage", None)
+        if storage is None:
+            return False
+        key = self._last_known_location_setting_key()
+        meta = self._persisted_loc_meta_map()
+        try:
+            if (
+                isinstance(loc, Mapping)
+                and loc.get("available")
+                and self._finite_float(loc.get("lat")) is not None
+                and self._finite_float(loc.get("lng")) is not None
+            ):
+                lat = float(loc["lat"])
+                lng = float(loc["lng"])
+                label = str(loc.get("display_label") or loc.get("city") or "").strip()
+                is_stale = bool(loc.get("stale") or loc.get("freshness") == "stale_recent")
+                now_m = time.monotonic()
+                prev = meta.get(key)
+                if not force and prev is not None:
+                    prev_ts, prev_lat, prev_lng, prev_label, prev_stale = prev
+                    if (
+                        (now_m - prev_ts) < self._DEVICE_PERSIST_DEBOUNCE_SECONDS
+                        and (haversine_km(prev_lat, prev_lng, lat, lng) * 1000.0) < 20.0
+                        and prev_label == label
+                        and prev_stale == is_stale
+                    ):
+                        return False
+                storage.save_setting(key, dict(loc))
+                meta[key] = (now_m, lat, lng, label, is_stale)
+                return True
+            meta.pop(key, None)
+            if callable(getattr(storage, "delete_setting", None)):
+                storage.delete_setting(key)
+            else:
+                storage.save_setting(key, None)
+            return True
+        except Exception as exc:
+            logger.debug("Persist last_known_user_location_v1 skipped: %s", exc)
+            return False
+
+    def _execute_device_io_for_scope(
+        self,
+        scope: tuple[str, str],
+        entry: Mapping[str, Any],
+    ) -> None:
+        """Run deferred SQLite persistence + snapshot broadcast for a single ``(user_id, role_id)`` scope."""
+        uid, rkey = scope
+        with bind_scope(uid, rkey):
+            if entry.get("needs_persist"):
+                self._persist_last_known_user_location(
+                    entry.get("persist_loc"),
+                    force=bool(entry.get("force_persist", False)),
+                )
+            if entry.get("broadcast", True):
+                try:
+                    _, world, presence, place = self.resolve_active_context()
+                    snap = self._build_snapshot_sync(
+                        world=world,
+                        presence=presence,
+                        place=place,
+                        scope_kind="private",
+                    )
+                    self._schedule_broadcast(
+                        "user_device_update",
+                        {
+                            "user_live_context": None if entry.get("is_clear") else snap.user_live_context,
+                            "user_home": self._user_home_dict(),
+                            "scene_snapshot": snap.to_dict(),
+                            "engine_status": self.geo_gateway.get_engine_status(
+                                role_lat=place.lat,
+                                role_lng=place.lng,
+                                world_mode=world.mode,
+                                allow_probe=False,
+                            ),
+                        },
+                    )
+                except Exception as exc:
+                    logger.debug("Deferred user_device_update broadcast skipped: %s", exc)
+
+    def flush_pending_device_io(self) -> int:
+        """Synchronously drain any queued deferred device persistence/broadcasts (safe on shutdown)."""
+        with self._device_io_lock():
+            pending = self._pending_device_io_map()
+            items = list(pending.items())
+            pending.clear()
+        for scope, entry in items:
+            self._execute_device_io_for_scope(scope, entry)
+        return len(items)
+
+    def _schedule_deferred_device_io(
+        self,
+        *,
+        persist_loc: Mapping[str, Any] | None,
+        needs_persist: bool,
+        force_persist: bool = False,
+        is_clear: bool = False,
+        immediate: bool = False,
+    ) -> None:
+        """Coalesce & offload SQLite persistence + snapshot broadcast off ``on_user_device_context``."""
+        scope = current_scope()
+        with self._device_io_lock():
+            pending = self._pending_device_io_map()
+            prev = pending.get(scope) or {}
+            merged_persist = bool(needs_persist or prev.get("needs_persist"))
+            merged_loc = (
+                (dict(persist_loc) if isinstance(persist_loc, Mapping) else None)
+                if needs_persist
+                else prev.get("persist_loc")
+            )
+            pending[scope] = {
+                "persist_loc": merged_loc,
+                "needs_persist": merged_persist,
+                "force_persist": bool(force_persist or prev.get("force_persist")),
+                "is_clear": bool(is_clear),
+                "broadcast": True,
+            }
+            already_scheduled = bool(getattr(self, "_device_io_flush_scheduled", False))
+            if not already_scheduled:
+                self._device_io_flush_scheduled = True
+
+        if already_scheduled:
+            return
+
+        delay = 0.0 if immediate else self._DEVICE_BROADCAST_DEBOUNCE_SECONDS
+
+        async def _async_flush() -> None:
+            try:
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
+                while True:
+                    with self._device_io_lock():
+                        pending_map = self._pending_device_io_map()
+                        if not pending_map:
+                            self._device_io_flush_scheduled = False
+                            return
+                        batch = list(pending_map.items())
+                        pending_map.clear()
+                    for sc, ent in batch:
+                        await asyncio.to_thread(self._execute_device_io_for_scope, sc, ent)
+            except asyncio.CancelledError:
+                with self._device_io_lock():
+                    self._device_io_flush_scheduled = False
+            except Exception as exc:
+                with self._device_io_lock():
+                    self._device_io_flush_scheduled = False
+                logger.debug("Async deferred device IO flush warning: %s", exc)
+
+        loop: asyncio.AbstractEventLoop | None = None
+        on_running_loop = False
+        try:
+            loop = asyncio.get_running_loop()
+            on_running_loop = True
+        except RuntimeError:
+            main_loop = getattr(self, "_main_event_loop", None)
+            if main_loop is not None and not main_loop.is_closed() and main_loop.is_running():
+                loop = main_loop
+
+        if loop is not None and not loop.is_closed():
+            if on_running_loop:
+                loop.create_task(_async_flush())
+            else:
+                loop.call_soon_threadsafe(loop.create_task, _async_flush())
+            return
+
+        # Fallback when invoked purely synchronously outside any running asyncio loop:
+        # offload to a short-lived daemon thread so the caller never blocks >3s.
+        def _thread_flush() -> None:
+            try:
+                if delay > 0.0:
+                    time.sleep(min(0.05, delay))
+                while True:
+                    with self._device_io_lock():
+                        pending_map = self._pending_device_io_map()
+                        if not pending_map:
+                            self._device_io_flush_scheduled = False
+                            return
+                        batch = list(pending_map.items())
+                        pending_map.clear()
+                    for sc, ent in batch:
+                        self._execute_device_io_for_scope(sc, ent)
+            except Exception as exc:
+                with self._device_io_lock():
+                    self._device_io_flush_scheduled = False
+                logger.debug("Thread deferred device IO flush warning: %s", exc)
+
+        t = threading.Thread(target=_thread_flush, name="map_device_io_flush", daemon=True)
+        t.start()
+
+    def _get_last_known_user_location(self) -> dict[str, Any] | None:
+        """Return in-memory or lazily hydrated last-known user location from SQLite."""
+        mem = self._last_known_user_location
+        if isinstance(mem, dict) and mem.get("available"):
+            return mem
+        if self._last_location_revoked:
+            return None
+        scope = current_scope()
+        hydrated = self._hydrated_location_scopes()
+        if scope in hydrated:
+            return mem
+        hydrated.add(scope)
+        storage = getattr(self, "storage", None)
+        if storage is None or not callable(getattr(storage, "get_setting", None)):
+            return None
+        try:
+            saved = storage.get_setting(self._last_known_location_setting_key(), None)
+        except Exception as exc:
+            logger.debug("Hydrate last_known_user_location_v1 skipped: %s", exc)
+            return None
+        if not isinstance(saved, Mapping) or not saved.get("available"):
+            return None
+        lat = self._finite_float(saved.get("lat"))
+        lng = self._finite_float(saved.get("lng"))
+        if lat is None or lng is None or not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+            return None
+        restored = dict(saved)
+        restored["lat"] = round(lat, 6)
+        restored["lng"] = round(lng, 6)
+        self._last_known_user_location = restored
+        return restored
+
+    @staticmethod
+    def _finite_float(val: Any) -> float | None:
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return num if math.isfinite(num) else None
+
+    # ---------------------------------------- Default owner view (no explicit user_id)
+    def _scope_has_own_location_state(self) -> bool:
+        """True when the bound scope holds its own live, last-known or revoked location state."""
+        ctx = self._live_user_context
+        if (isinstance(ctx, dict) and ctx.get("available")) or self._last_location_revoked:
+            return True
+        return self._get_last_known_user_location() is not None
+
+    @classmethod
+    def _location_record_ts(cls, rec: Any) -> float:
+        if not isinstance(rec, Mapping):
+            return 0.0
+        for key in ("received_at", "captured_at", "observed_at"):
+            val = cls._finite_float(rec.get(key))
+            if val:
+                return val
+        return 0.0
+
+    def _stored_user_scoped_locations(self, role_key: str) -> list[tuple[str, dict[str, Any]]]:
+        """Persisted ``last_known_user_location_v1:<user_id>:<role_key>`` records for one role key."""
+        storage = getattr(self, "storage", None)
+        prefix = f"{LAST_KNOWN_USER_LOCATION_SETTING_KEY}:"
+        suffix = f":{role_key}"
+        try:
+            if callable(getattr(storage, "list_settings_by_prefix", None)):
+                rows = storage.list_settings_by_prefix(prefix)
+            elif callable(getattr(storage, "load_all_settings", None)):
+                rows = {k: v for k, v in storage.load_all_settings().items() if str(k).startswith(prefix)}
+            else:
+                return []
+        except Exception as exc:
+            logger.debug("Scan of scoped last_known_user_location_v1 skipped: %s", exc)
+            return []
+        out: list[tuple[str, dict[str, Any]]] = []
+        for key, rec in (rows or {}).items():
+            key = str(key)
+            if not key.endswith(suffix) or not isinstance(rec, Mapping) or not rec.get("available"):
+                continue
+            uid = key[len(prefix) : len(key) - len(suffix)]
+            if uid and self._finite_float(rec.get("lat")) is not None and self._finite_float(rec.get("lng")) is not None:
+                out.append((uid, dict(rec)))
+        return out
+
+    def _resolve_owner_view_user_id(self) -> str | None:
+        """Resolve whose phone location the default owner view shows when no ``user_id`` is bound.
+
+        Only applies when the bound scope has an empty ``user_id`` AND holds no location state
+        of its own (live, persisted or revoked). The freshest per-user record of the SAME role
+        key wins (in-memory first, then SQLite). Explicit ``user_id`` callers never fall back,
+        so per-user isolation is untouched.
+        """
+        uid, role_key = current_scope()
+        if uid or self._scope_has_own_location_state():
+            return None
+        states = getattr(self, "_user_device_states", None) or {}
+        revoked = {s_uid for (s_uid, s_rkey), st in states.items() if s_rkey == role_key and st.last_location_revoked}
+        best_uid, best_ts = "", -1.0
+        for (s_uid, s_rkey), st in list(states.items()):
+            if not s_uid or s_rkey != role_key or s_uid in revoked:
+                continue
+            ctx = st.live_user_context if isinstance(st.live_user_context, dict) else {}
+            ctx_loc = ctx.get("location") if ctx.get("available") else None
+            loc = ctx_loc if isinstance(ctx_loc, Mapping) and ctx_loc.get("available") else st.last_known_user_location
+            if not ctx.get("available") and not (isinstance(loc, Mapping) and loc.get("available")):
+                continue
+            ts = max(self._location_record_ts(loc), self._finite_float(ctx.get("observed_at")) or 0.0)
+            if ts > best_ts:
+                best_uid, best_ts = s_uid, ts
+        for s_uid, rec in self._stored_user_scoped_locations(role_key):
+            ts = self._location_record_ts(rec)
+            if s_uid not in revoked and ts > best_ts:
+                best_uid, best_ts = s_uid, ts
+        return best_uid or None
+
+    @contextmanager
+    def _owner_view_scope(self) -> Iterator[None]:
+        """Rebind an unbound/empty ``user_id`` to the resolved owner for owner-private reads."""
+        owner = self._resolve_owner_view_user_id()
+        if not owner:
+            yield
+            return
+        with bind_scope(owner, None):
+            yield
+
+    @staticmethod
+    def _build_user_hud_badges(
+        loc: Mapping[str, Any],
+        activity: Mapping[str, Any],
+        health: Mapping[str, Any],
+        device: Mapping[str, Any],
+        travel: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, str]]:
+        """Build at most 4 subtle, owner-private Chinese presence badges for the map HUD.
+
+        Trusts vetted ``motion_state`` / ``health.activity_state`` and non-stale
+        ``travel.current_phase`` — NEVER invents walking/driving/cycling badges from
+        raw ``speed_mps`` Doppler noise.
+        """
+        badges: list[dict[str, str]] = []
+
+        # 1. Vetted motion / commute state (strictly gated on non-stationary & non-stale!)
+        raw_loc_motion = str(loc.get("motion_state") or "").strip().lower()
+        raw_health_motion = str(health.get("activity_state") or "").strip().lower()
+        motion_state = raw_health_motion or raw_loc_motion
+        motion_label = str(health.get("activity_label") or "").strip()
+        is_stationary = (
+            raw_loc_motion in UserDeviceSyncService._STATIONARY_STATES
+            or raw_health_motion in UserDeviceSyncService._STATIONARY_STATES
+        )
+        is_stale_loc = bool(loc.get("stale") or loc.get("freshness") == "stale_recent")
+
+        if not is_stationary and not is_stale_loc and motion_state in MOTION_STATE_BADGES:
+            icon, default_txt = MOTION_STATE_BADGES[motion_state]
+            badges.append({"kind": "motion", "icon": icon, "label": motion_label or default_txt})
+        elif (
+            not is_stationary
+            and not is_stale_loc
+            and isinstance(travel, Mapping)
+            and str(travel.get("current_phase") or "").strip().lower() in UserDeviceSyncService._ACTIVE_TRAVEL_PHASES
+        ):
+            t_mode = str(travel.get("mode") or "").strip().lower()
+            t_label = str(travel.get("mode_label") or "").strip()
+            mode_badge_map = {
+                "walk": ("🚶", "步行中"),
+                "walking": ("🚶", "步行中"),
+                "bike": ("🚲", "骑行"),
+                "cycling": ("🚲", "骑行"),
+                "car": ("🚗", "乘车中"),
+                "driving": ("🚗", "乘车中"),
+                "taxi": ("🚕", "打车中"),
+                "bus": ("🚌", "公交中"),
+                "subway": ("🚇", "轨交中"),
+                "ferry": ("⛴️", "轮渡中"),
+                "transit": ("🚆", "通勤中"),
+                "train": ("🚄", "列车旅途中"),
+                "rail": ("🚄", "列车旅途中"),
+                "hsr": ("🚄", "高铁旅途中"),
+                "flight": ("✈️", "飞行中"),
+            }
+            if t_mode in mode_badge_map:
+                icon, default_txt = mode_badge_map[t_mode]
+                badges.append({"kind": "motion", "icon": icon, "label": t_label or default_txt})
+        elif loc.get("activity_note"):
+            badges.append({"kind": "note", "icon": "✨", "label": str(loc["activity_note"])[:20]})
+
+        # 2. Daily steps
+        steps = health.get("steps")
+        if isinstance(steps, (int, float)) and steps > 0:
+            badges.append({"kind": "steps", "icon": "👟", "label": f"{int(round(steps)):,} 步"})
+
+        # 3. Heart rate
+        hr = health.get("heart_rate")
+        if isinstance(hr, (int, float)) and hr > 0:
+            badges.append({"kind": "heart_rate", "icon": "💓", "label": f"{int(round(hr))} bpm"})
+
+        # 4. Music or foreground app category (NEVER raw app_id!)
+        music = activity.get("music") if isinstance(activity.get("music"), Mapping) else {}
+        if music.get("playing"):
+            src = str(music.get("source") or "").strip()
+            badges.append({"kind": "music", "icon": "🎵", "label": f"听歌 · {src[:10]}" if src else "听歌中"})
+        elif activity.get("available"):
+            cat = str(activity.get("category") or "").strip().lower()
+            if cat in ACTIVITY_CATEGORY_BADGES:
+                icon, text = ACTIVITY_CATEGORY_BADGES[cat]
+                badges.append({"kind": "activity", "icon": icon, "label": text})
+
+        # 5. Low battery fallback badge if slots remain
+        if len(badges) < 4 and device.get("available"):
+            pct = device.get("battery_pct")
+            if isinstance(pct, (int, float)) and 0 < pct <= 20:
+                badges.append({"kind": "battery", "icon": "🪫", "label": f"电量 {int(round(pct))}%"})
+
+        return badges[:4]
+
+    @staticmethod
+    def _format_stale_age_label(age_seconds: float) -> str:
+        mins = max(1, int(round(max(0.0, age_seconds) / 60.0)))
+        if mins < 60:
+            return f"约 {mins} 分钟"
+        hours = age_seconds / 3600.0
+        if hours < 10.0:
+            return f"约 {hours:.1f}".rstrip("0").rstrip(".") + " 小时"
+        return f"约 {int(round(hours))} 小时"
+
+    @classmethod
+    def _make_stale_recent_location(
+        cls,
+        loc: Mapping[str, Any] | None,
+        now_ts: float,
+    ) -> dict[str, Any] | None:
+        if not isinstance(loc, Mapping) or not loc.get("available"):
+            return None
+        if loc.get("lat") is None or loc.get("lng") is None:
+            return None
+        ref_ts = float(loc.get("captured_at") or loc.get("received_at") or 0.0)
+        if ref_ts <= 0.0:
+            return None
+        age = max(0.0, now_ts - ref_ts)
+        if age > cls.SOFT_STALE_LOCATION_MAX_SECONDS:
+            return None
+        stale_loc = dict(loc)
+        age_mins = max(1, int(round(age / 60.0)))
+        age_label = cls._format_stale_age_label(age)
+        label = str(stale_loc.get("display_label") or stale_loc.get("city") or "上次位置").strip()
+        stale_loc["available"] = True
+        stale_loc["freshness"] = "stale_recent"
+        stale_loc["stale"] = True
+        stale_loc["age_minutes"] = age_mins
+        stale_loc["stale_hint"] = f"上次定位：{label} · {age_label}前，等待手机唤醒刷新"
+        return stale_loc
+
+    def _wipe_user_travel_state(self) -> None:
+        """Immediately erase owner-private travel trail, flight arc, and trip plan."""
+        self._user_travel_trail = []
+        self._user_flight_arc = None
+        self._user_trip_plan = None
+        self._user_travel_state = None
+
+    @staticmethod
+    def _sanitize_trail_point(raw: Any, default_ts: float) -> dict[str, Any] | None:
+        lat: float | None = None
+        lng: float | None = None
+        ts = default_ts
+        mode = ""
+        accuracy_m: float | None = None
+        motion_state = ""
+        coord_sys = "wgs84"
+        if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+            lat = UserDeviceSyncService._finite_float(raw[0])
+            lng = UserDeviceSyncService._finite_float(raw[1])
+            if len(raw) >= 3:
+                t_val = UserDeviceSyncService._finite_float(raw[2])
+                if t_val is not None:
+                    ts = t_val
+        elif isinstance(raw, Mapping):
+            lat = UserDeviceSyncService._finite_float(raw.get("lat", raw.get("latitude")))
+            lng = UserDeviceSyncService._finite_float(raw.get("lng", raw.get("longitude")))
+            t_val = UserDeviceSyncService._finite_float(raw.get("ts", raw.get("captured_at")))
+            if t_val is not None:
+                ts = t_val
+            mode = str(raw.get("mode") or "").strip().lower()[:20]
+            accuracy_m = UserDeviceSyncService._finite_float(raw.get("accuracy_m", raw.get("accuracy")))
+            motion_state = str(raw.get("motion_state") or "").strip().lower()[:24]
+            raw_cs = str(raw.get("coord_system") or "").strip().lower()
+            if raw_cs in ("gcj02", "gcj-02", "autonavi", "amap"):
+                coord_sys = "gcj02"
+        if lat is None or lng is None or not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+            return None
+        # Canonical WGS-84 per-point conversion (NEVER apply latest fix's datum to a whole mixed trail!)
+        if coord_sys == "gcj02":
+            lat, lng = gcj02_to_wgs84(lat, lng)
+        pt: dict[str, Any] = {
+            "lat": round(lat, 6),
+            "lng": round(lng, 6),
+            "ts": round(float(ts), 1),
+            "coord_system": "wgs84",
+        }
+        if mode:
+            pt["mode"] = mode
+        if accuracy_m is not None and accuracy_m >= 0.0:
+            pt["accuracy_m"] = round(accuracy_m, 1)
+        if motion_state:
+            pt["motion_state"] = motion_state
+        return pt
+
+    def _recent_trail_speeds(self, window: int) -> list[float]:
+        trail = self._user_travel_trail
+        if len(trail) < 2:
+            return []
+        speeds: list[float] = []
+        tail = trail[-(window + 1):]
+        for prev, cur in zip(tail, tail[1:]):
+            dt = abs(float(cur.get("ts", 0.0)) - float(prev.get("ts", 0.0)))
+            if dt <= 0.0 or dt > 3600.0:
+                continue
+            d_m = haversine_km(prev["lat"], prev["lng"], cur["lat"], cur["lng"]) * 1000.0
+            speeds.append(d_m / max(1.0, dt))
+        return speeds[-window:]
+
+    def _append_user_trail_points(
+        self,
+        points: Sequence[Any],
+        *,
+        now: float,
+        motion_state: str = "",
+        default_accuracy_m: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Merge vetted WGS-84 points into the owner-private bounded ring buffer (<= 120 pts).
+
+        Enforces:
+        1. Non-stationary gate (never append while ``stationary`` / ``still`` / ``idle``).
+        2. Accuracy cap (``accuracy_m <= 60m``).
+        3. Minimum displacement ``dist_m >= max(25m, 1.2 * (prev_acc + cur_acc))`` regardless of ``dt``.
+        4. Hampel / MAD speed spike guard (W=7, K=3.0) + ground teleport cap (45 m/s),
+           preserving legitimate flight / high-speed rail jumps.
+        """
+        default_motion = str(motion_state or "").strip().lower()
+        for raw in points:
+            pt = self._sanitize_trail_point(raw, now)
+            if pt is None:
+                continue
+            pt_motion = str(pt.get("motion_state") or default_motion or "").strip().lower()
+            if pt_motion in self._STATIONARY_STATES:
+                continue
+            pt_acc = pt.get("accuracy_m")
+            if pt_acc is None and default_accuracy_m is not None:
+                pt_acc = round(max(0.0, float(default_accuracy_m)), 1)
+                pt["accuracy_m"] = pt_acc
+            if pt_acc is not None and float(pt_acc) > self._TRAIL_MAX_ACCURACY_M:
+                continue
+            if self._user_travel_trail:
+                prev = self._user_travel_trail[-1]
+                dist_m = haversine_km(prev["lat"], prev["lng"], pt["lat"], pt["lng"]) * 1000.0
+                prev_acc = float(prev.get("accuracy_m") or 0.0)
+                cur_acc = float(pt_acc or 0.0)
+                min_dist_m = max(self._TRAIL_MIN_BASE_DIST_M, 1.2 * (prev_acc + cur_acc))
+                if dist_m < min_dist_m:
+                    continue
+                dt = abs(float(pt["ts"]) - float(prev["ts"]))
+                pt_mode = str(pt.get("mode") or "").strip().lower()
+                is_high_speed = (
+                    pt_mode in self._HIGH_SPEED_MODES
+                    or pt_motion in self._HIGH_SPEED_MODES
+                    or dist_m >= 50_000.0
+                )
+                if not is_high_speed and dt <= 3600.0:
+                    implied_speed = dist_m / max(1.0, dt)
+                    if implied_speed > self._TRAIL_MAX_GROUND_SPEED_MPS:
+                        continue
+                    recent = self._recent_trail_speeds(self._TRAIL_HAMPEL_WINDOW)
+                    if len(recent) >= 4:
+                        med = statistics.median(recent)
+                        mad = statistics.median([abs(s - med) for s in recent])
+                        sigma = max(1.0, 1.4826 * mad)
+                        if (
+                            abs(implied_speed - med) > self._TRAIL_HAMPEL_K * sigma
+                            and implied_speed > max(12.0, med * 3.0)
+                        ):
+                            continue
+            self._user_travel_trail.append(pt)
+        if len(self._user_travel_trail) > 120:
+            self._user_travel_trail = self._user_travel_trail[-120:]
+        return [dict(p) for p in self._user_travel_trail]
+
+    @staticmethod
+    def _sanitize_flight_arc(raw: Any) -> dict[str, Any] | None:
+        if not isinstance(raw, Mapping):
+            return None
+        o_lat = UserDeviceSyncService._finite_float(raw.get("origin_lat", raw.get("from_lat")))
+        o_lng = UserDeviceSyncService._finite_float(raw.get("origin_lng", raw.get("from_lng")))
+        d_lat = UserDeviceSyncService._finite_float(raw.get("dest_lat", raw.get("to_lat")))
+        d_lng = UserDeviceSyncService._finite_float(raw.get("dest_lng", raw.get("to_lng")))
+        if None in (o_lat, o_lng, d_lat, d_lng):
+            return None
+        if not (-90.0 <= o_lat <= 90.0 and -180.0 <= o_lng <= 180.0 and -90.0 <= d_lat <= 90.0 and -180.0 <= d_lng <= 180.0):
+            return None
+        prog = UserDeviceSyncService._finite_float(raw.get("progress"))
+        out: dict[str, Any] = {
+            "origin_lat": round(o_lat, 6),
+            "origin_lng": round(o_lng, 6),
+            "dest_lat": round(d_lat, 6),
+            "dest_lng": round(d_lng, 6),
+            "origin_city": str(raw.get("origin_city") or raw.get("from_city") or "").strip()[:48],
+            "dest_city": str(raw.get("dest_city") or raw.get("to_city") or "").strip()[:48],
+            "origin_iata": str(raw.get("origin_iata") or "").strip().upper()[:8],
+            "dest_iata": str(raw.get("dest_iata") or "").strip().upper()[:8],
+            "flight_no": str(raw.get("flight_no") or "").strip().upper()[:24],
+            "mode": str(raw.get("mode") or "flight").strip().lower()[:16],
+            "status": str(raw.get("status") or "in_transit").strip().lower()[:24],
+            "progress": round(max(0.0, min(1.0, prog)), 4) if prog is not None else 0.5,
+            "distance_km": round(haversine_km(o_lat, o_lng, d_lat, d_lng), 1),
+        }
+        raw_wps = raw.get("waypoints")
+        if isinstance(raw_wps, list) and raw_wps:
+            wps = []
+            for p in raw_wps[:96]:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    la = UserDeviceSyncService._finite_float(p[0])
+                    lo = UserDeviceSyncService._finite_float(p[1])
+                    if la is not None and lo is not None:
+                        wps.append([round(la, 6), round(lo, 6)])
+            if len(wps) >= 2:
+                out["waypoints"] = wps
+        return out
+
+    @staticmethod
+    def _sanitize_trip_plan(raw: Any) -> dict[str, Any] | None:
+        if not isinstance(raw, Mapping):
+            return None
+        title = str(raw.get("title") or "").strip()[:80]
+        dest_city = str(
+            raw.get("dest_city")
+            or raw.get("destination_city")
+            or raw.get("destination")
+            or raw.get("arrival_city")
+            or raw.get("to_city")
+            or ""
+        ).strip()[:48]
+        flight_no = str(raw.get("flight_no") or "").strip().upper()[:24]
+        raw_status = str(raw.get("status") or "").strip().lower()[:24]
+        if not raw_status:
+            if raw.get("cancelled") or raw.get("canceled"):
+                raw_status = "cancelled"
+            elif raw.get("completed") or raw.get("finished"):
+                raw_status = "completed"
+            elif raw.get("active") or raw.get("in_transit"):
+                raw_status = "in_transit"
+            else:
+                raw_status = "planned"
+        elif raw_status == "canceled":
+            raw_status = "cancelled"
+        if not (title or dest_city or flight_no or raw.get("plan_id")):
+            return None
+        out: dict[str, Any] = {
+            "plan_id": str(raw.get("plan_id") or "").strip()[:64],
+            "title": title,
+            "mode": str(raw.get("mode") or "flight").strip().lower()[:16],
+            "flight_no": flight_no,
+            "origin_city": str(raw.get("origin_city") or "").strip()[:48],
+            "dest_city": dest_city,
+            "departure_at": str(raw.get("departure_at") or "").strip()[:40],
+            "eta_at": str(raw.get("eta_at") or "").strip()[:40],
+            "status": raw_status,
+        }
+        for k in ("origin_lat", "origin_lng", "dest_lat", "dest_lng"):
+            val = UserDeviceSyncService._finite_float(raw.get(k))
+            if val is not None:
+                out[k] = round(val, 6)
+        return out
+
+    @staticmethod
+    def _sanitize_wifi_anchor(raw: Any) -> dict[str, Any] | None:
+        """Sanitize privacy-safe Wi-Fi anchor state (never retains raw SSID/BSSID; treats ``other`` as non-anchored)."""
+        non_anchored = UserDeviceSyncService._WIFI_ANCHOR_NON_ANCHORED_KINDS
+        if isinstance(raw, str):
+            kind = raw.strip().lower()[:24]
+            if not kind or kind in non_anchored:
+                return None
+            return {"anchored": True, "kind": kind, "label": kind}
+        if not isinstance(raw, Mapping):
+            return None
+        kind = str(
+            raw.get("kind")
+            or raw.get("anchor_type")
+            or raw.get("type")
+            or raw.get("place_kind")
+            or raw.get("anchor")
+            or ""
+        ).strip().lower()[:24]
+        if kind in non_anchored:
+            return None
+        label = str(raw.get("label") or raw.get("name") or kind).strip()[:48]
+        anchored_raw = raw.get("anchored")
+        if anchored_raw is None:
+            anchored_raw = raw.get("active")
+        if anchored_raw is None and raw.get("at_home"):
+            anchored_raw = True
+            if not kind:
+                kind = "home"
+        anchored = bool(anchored_raw) if anchored_raw is not None else bool(kind and kind not in non_anchored)
+        if not anchored and not kind:
+            return None
+        out: dict[str, Any] = {
+            "anchored": anchored,
+            "kind": kind or ("anchored" if anchored else "none"),
+            "label": label or kind,
+        }
+        since = UserDeviceSyncService._finite_float(raw.get("since") or raw.get("anchored_at"))
+        if since is not None:
+            out["since"] = since
+        return out
+
+    @role_scoped
+    def update_user_device_context(
+        self,
+        snapshot: Mapping[str, Any] | None,
+        *,
+        user_id: str | None = None,
+        role_id: str | None = None,
+        defer_io: bool = False,
+    ) -> dict[str, Any]:
+        """Accept owner-private phone GPS, address precision, activity, health & travel trail telemetry.
+
+        State is isolated per ``(user_id, role_id)`` (explicit kwargs or ``snapshot`` keys);
+        omitting both keeps the historical single-owner primary scope.
+
+        Automatically converts ``GCJ-02 <-> WGS-84`` so canonical map coordinates remain
+        WGS-84 (for MapLibre/OSM/Google 3D) while also retaining GCJ-02 for AMap Tier-2.
+        Retains last-known GPS in ``stale_recent`` tier for up to 24h while distinguishing
+        explicit revocation (``revoked``) cleanly and immediately wiping private travel trails.
+        When ``defer_io=True`` (used by ``CompanionBridge.on_user_device_context``), SQLite
+        persistence and snapshot broadcast are debounced & offloaded off the sync callback path.
+        """
+        now = time.time()
+        if snapshot is None:
+            self._live_user_context = None
+            self._last_known_user_location = None
+            self._last_location_revoked = False
+            self._wipe_user_travel_state()
+            if defer_io:
+                self._schedule_deferred_device_io(
+                    persist_loc=None,
+                    needs_persist=True,
+                    force_persist=True,
+                    is_clear=True,
+                    immediate=True,
+                )
+            else:
+                self._persist_last_known_user_location(None, force=True)
+                _, world, presence, place = self.resolve_active_context()
+                snap = self._build_snapshot_sync(world=world, presence=presence, place=place, scope_kind="private")
+                self._schedule_broadcast(
+                    "user_device_update",
+                    {
+                        "user_live_context": None,
+                        "user_home": self._user_home_dict(),
+                        "scene_snapshot": snap.to_dict(),
+                        "engine_status": self.geo_gateway.get_engine_status(
+                            role_lat=place.lat, role_lng=place.lng, world_mode=world.mode, allow_probe=False
+                        ),
+                    },
+                )
+            return {"accepted": True, "available": False, "location_available": False, "freshness": "cleared"}
+
+        if not isinstance(snapshot, Mapping) or not snapshot.get("available"):
+            reason = str(snapshot.get("reason") or "").strip().lower() if isinstance(snapshot, Mapping) else "revoked"
+            is_revoked = (not reason) or (reason in self._LOCATION_REVOKED_REASONS)
+            if is_revoked:
+                self._live_user_context = None
+                self._last_known_user_location = None
+                self._last_location_revoked = True
+                self._wipe_user_travel_state()
+                # Privacy red line: ALWAYS scrub SQLite persisted location immediately on revocation!
+                self._persist_last_known_user_location(None, force=True)
+            else:
+                stale_loc = self._make_stale_recent_location(self._get_last_known_user_location(), now)
+                if stale_loc is not None:
+                    self._last_location_revoked = False
+                    prev = dict(self._live_user_context or {})
+                    self._live_user_context = {
+                        "schema": "companion.user-device-context.v1",
+                        "available": True,
+                        "observed_at": float(prev.get("observed_at") or now),
+                        "location": stale_loc,
+                        "activity": {"available": False},
+                        "health": {"available": False},
+                        "device": {"available": False},
+                        "hud_badges": [],
+                        "privacy": dict(prev.get("privacy") or {
+                            "scope": "owner_private_only",
+                            "strip_in_group": True,
+                            "address_precision": str(stale_loc.get("address_precision") or "district"),
+                        }),
+                    }
+                else:
+                    self._live_user_context = None
+            if defer_io:
+                self._schedule_deferred_device_io(
+                    persist_loc=None,
+                    needs_persist=is_revoked,
+                    force_persist=is_revoked,
+                    is_clear=False,
+                    immediate=is_revoked,
+                )
+            else:
+                _, world, presence, place = self.resolve_active_context()
+                snap = self._build_snapshot_sync(world=world, presence=presence, place=place, scope_kind="private")
+                self._schedule_broadcast(
+                    "user_device_update",
+                    {
+                        "user_live_context": snap.user_live_context,
+                        "user_home": self._user_home_dict(),
+                        "scene_snapshot": snap.to_dict(),
+                        "engine_status": self.geo_gateway.get_engine_status(
+                            role_lat=place.lat, role_lng=place.lng, world_mode=world.mode, allow_probe=False
+                        ),
+                    },
+                )
+            return {
+                "accepted": True,
+                "available": bool(self._live_user_context),
+                "location_available": bool(
+                    isinstance(self._live_user_context, dict)
+                    and (self._live_user_context.get("location") or {}).get("available")
+                ),
+                "freshness": "revoked" if is_revoked else ("stale_recent" if self._live_user_context else "expired"),
+            }
+        privacy_raw = snapshot.get("privacy") if isinstance(snapshot.get("privacy"), Mapping) else {}
+        raw_loc = snapshot.get("location") if isinstance(snapshot.get("location"), Mapping) else {}
+        raw_dev = snapshot.get("device") if isinstance(snapshot.get("device"), Mapping) else {}
+        raw_act = snapshot.get("activity") if isinstance(snapshot.get("activity"), Mapping) else {}
+        raw_health = snapshot.get("health") if isinstance(snapshot.get("health"), Mapping) else {}
+
+        precision = str(
+            raw_loc.get("address_precision")
+            or privacy_raw.get("address_precision")
+            or "district"
+        ).strip().lower()
+        if precision not in PRECISION_LABELS_ZH:
+            precision = "district"
+
+        persist_loc_target: dict[str, Any] | None = None
+        needs_persist = False
+        force_persist = False
+        loc_out: dict[str, Any] = {"available": False, "reason": str(raw_loc.get("reason") or "no_recent_location")}
+        if raw_loc.get("available"):
+            in_lat = self._finite_float(raw_loc.get("lat", raw_loc.get("latitude")))
+            in_lng = self._finite_float(raw_loc.get("lng", raw_loc.get("longitude")))
+            if in_lat is not None and in_lng is not None and -90.0 <= in_lat <= 90.0 and -180.0 <= in_lng <= 180.0:
+                raw_coord_sys = str(raw_loc.get("coord_system") or "auto").strip().lower()
+                raw_provider = str(raw_loc.get("location_provider") or raw_loc.get("provider") or "").strip().lower()
+                if raw_coord_sys in ("gcj02", "gcj-02", "autonavi", "amap"):
+                    coord_sys = "gcj02"
+                elif raw_coord_sys in ("wgs84", "gps"):
+                    coord_sys = "wgs84"
+                else:
+                    # "auto" or omitted (e.g. legacy v0.4.1 3-decimal payloads)
+                    coord_sys = "gcj02" if raw_provider in ("amap", "autonavi", "gcj02") else "wgs84"
+                if coord_sys == "gcj02":
+                    wgs_lat, wgs_lng = gcj02_to_wgs84(in_lat, in_lng)
+                    gcj_lat, gcj_lng = in_lat, in_lng
+                else:
+                    wgs_lat, wgs_lng = in_lat, in_lng
+                    gcj_lat, gcj_lng = wgs84_to_gcj02(in_lat, in_lng)
+
+                raw_place = raw_loc.get("place") if isinstance(raw_loc.get("place"), Mapping) else {}
+                raw_place_amap = raw_place.get("amap") if isinstance(raw_place.get("amap"), Mapping) else {}
+                raw_loc_amap = raw_loc.get("amap") if isinstance(raw_loc.get("amap"), Mapping) else {}
+                addr_raw = (
+                    raw_loc.get("address")
+                    if isinstance(raw_loc.get("address"), Mapping) and raw_loc.get("address")
+                    else (raw_place_amap or raw_loc_amap)
+                )
+                allowed_addr_keys = (
+                    ("precision", "province", "city", "district", "area_label", "display_label")
+                    if precision == "district"
+                    else (
+                        "precision", "province", "city", "district", "township", "street",
+                        "business_area", "aoi", "area_label", "street_label", "display_label",
+                    )
+                    if precision == "street"
+                    else (
+                        "precision", "province", "city", "district", "township", "street", "number",
+                        "business_area", "aoi", "building", "neighborhood", "poi", "poi_type",
+                        "poi_distance_m", "formatted_address", "area_label", "street_label",
+                        "precise_label", "display_label",
+                    )
+                )
+                addr_clean = {
+                    k: addr_raw[k]
+                    for k in allowed_addr_keys
+                    if k in addr_raw and addr_raw[k] not in (None, "")
+                }
+                addr_clean["precision"] = precision
+                city = (
+                    str(addr_clean.get("city") or "").strip()
+                    or str(raw_loc.get("city") or "").strip()
+                    or str(addr_clean.get("province") or "").strip()
+                    or str(self.config.get("user_home_city") or "").strip()
+                    or DEFAULT_UNSET_CITY_LABEL
+                )
+                if city.endswith("市") and len(city) > 2:
+                    city_short = city[:-1]
+                else:
+                    city_short = city
+                display_label = (
+                    str(raw_loc.get("display_label") or "").strip()
+                    or str(addr_clean.get("display_label") or "").strip()
+                    or str(addr_clean.get("precise_label") or "").strip()
+                    or str(addr_clean.get("street_label") or "").strip()
+                    or str(addr_clean.get("area_label") or "").strip()
+                    or city_short
+                )
+                ttl_s = max(60.0, float(self._finite_float(raw_loc.get("ttl_seconds")) or 1800.0))
+                rec_at = float(self._finite_float(raw_loc.get("received_at")) or now)
+                cap_at = float(
+                    self._finite_float(raw_loc.get("captured_at"))
+                    or self._finite_float(snapshot.get("observed_at"))
+                    or rec_at
+                )
+                acc_m = self._finite_float(raw_loc.get("accuracy_m"))
+                spd = self._finite_float(raw_loc.get("speed_mps")) or 0.0
+                incoming_freshness = str(raw_loc.get("freshness") or "").strip().lower()
+                is_incoming_stale = bool(
+                    raw_loc.get("stale")
+                    or incoming_freshness in ("stale_recent", "stale")
+                    or (now > (rec_at + ttl_s))
+                )
+                age_sec = max(0.0, now - cap_at)
+                age_mins = max(1, int(round(age_sec / 60.0))) if is_incoming_stale else 0
+                stale_hint = (
+                    f"上次定位：{display_label} · {self._format_stale_age_label(age_sec)}前，等待手机唤醒刷新"
+                    if is_incoming_stale
+                    else ""
+                )
+                loc_motion = str(
+                    raw_loc.get("motion_state") or raw_act.get("motion_state") or ""
+                ).strip().lower()[:24]
+                loc_travel_phase = str(raw_loc.get("travel_phase") or "").strip().lower()[:24]
+                loc_travel_mode = str(raw_loc.get("travel_mode") or "").strip().lower()[:24]
+                if loc_motion in self._STATIONARY_STATES or is_incoming_stale:
+                    if loc_travel_mode in ("bike", "cycling", "bicycle"):
+                        loc_travel_mode = ""
+                    if loc_motion in self._STATIONARY_STATES and loc_travel_phase in self._ACTIVE_TRAVEL_PHASES:
+                        loc_travel_phase = "idle"
+                loc_out = {
+                    "available": True,
+                    "lat": round(wgs_lat, 6),
+                    "lng": round(wgs_lng, 6),
+                    "gcj02_lat": round(gcj_lat, 6),
+                    "gcj02_lng": round(gcj_lng, 6),
+                    "source_coord_system": coord_sys,
+                    "accuracy_m": round(max(0.0, acc_m), 1) if acc_m is not None else None,
+                    "speed_mps": round(max(0.0, spd), 1),
+                    "altitude_m": self._finite_float(raw_loc.get("altitude_m")),
+                    "bearing": self._finite_float(raw_loc.get("bearing")),
+                    "motion_state": loc_motion,
+                    "geofence_event": str(raw_loc.get("geofence_event") or "").strip().lower()[:24],
+                    "travel_phase": loc_travel_phase,
+                    "travel_mode": loc_travel_mode,
+                    "address_precision": precision,
+                    "precision_label": PRECISION_LABELS_ZH[precision],
+                    "city": city_short,
+                    "address": addr_clean,
+                    "display_label": display_label,
+                    "place_matched": bool(
+                        raw_loc.get("place_matched") if "place_matched" in raw_loc else raw_place.get("matched", False)
+                    ),
+                    "place_name": str(raw_loc.get("place_name") or raw_place.get("name") or "").strip(),
+                    "place_kind": str(raw_loc.get("place_kind") or raw_place.get("kind") or "").strip(),
+                    "activity_note": str(raw_loc.get("activity_note") or "").strip(),
+                    "captured_at": cap_at,
+                    "received_at": rec_at,
+                    "expires_at": rec_at + ttl_s,
+                    "ttl_seconds": int(ttl_s),
+                    "freshness": "stale_recent" if is_incoming_stale else "fresh",
+                    "stale": is_incoming_stale,
+                    "age_minutes": age_mins,
+                    "stale_hint": stale_hint,
+                }
+                if raw_loc.get("timezone"):
+                    loc_out["timezone"] = str(raw_loc.get("timezone")).strip()[:64]
+                self._last_known_user_location = dict(loc_out)
+                self._last_location_revoked = False
+                persist_loc_target = dict(loc_out)
+                needs_persist = True
+                if not defer_io:
+                    self._persist_last_known_user_location(loc_out)
+                if not is_incoming_stale:
+                    eff_fix_motion = loc_motion or str(raw_health.get("activity_state") or "").strip().lower()
+                    self._append_user_trail_points(
+                        [
+                            {
+                                "lat": wgs_lat,
+                                "lng": wgs_lng,
+                                "ts": cap_at,
+                                "coord_system": "wgs84",
+                                "accuracy_m": loc_out["accuracy_m"],
+                                "motion_state": eff_fix_motion,
+                                "mode": loc_out["travel_mode"] or eff_fix_motion,
+                            }
+                        ],
+                        now=now,
+                        motion_state=eff_fix_motion,
+                        default_accuracy_m=loc_out["accuracy_m"],
+                    )
+        else:
+            explicit_loc_unavailable = isinstance(raw_loc, Mapping) and ("available" in raw_loc) and (raw_loc.get("available") is False)
+            loc_reason = str(raw_loc.get("reason") or "").strip().lower()
+            is_soft_stale_reason = loc_reason in ("expired", "location_expired", "stale", "stale_recent", "offline", "timeout")
+            is_loc_revoked = (
+                loc_reason in self._LOCATION_REVOKED_REASONS
+                or (explicit_loc_unavailable and not is_soft_stale_reason)
+            )
+            if is_loc_revoked:
+                eff_reason = loc_reason or "revoked"
+                self._last_known_user_location = None
+                self._last_location_revoked = True
+                self._wipe_user_travel_state()
+                persist_loc_target = None
+                needs_persist = True
+                force_persist = True
+                # Privacy red line: scrub SQLite immediately even when defer_io=True!
+                self._persist_last_known_user_location(None, force=True)
+                loc_out = {
+                    "available": False,
+                    "freshness": "revoked",
+                    "reason": eff_reason,
+                    "status_label": "未共享定位",
+                }
+            else:
+                retained = self._make_stale_recent_location(self._get_last_known_user_location(), now)
+                if retained is not None:
+                    loc_out = retained
+                    self._last_location_revoked = False
+
+        # Compact device status (no identifiers/tokens; accept both battery_pct and battery_percent)
+        # Prompt-safe activity projection (strip any raw app_id defensively)
+        act_out: dict[str, Any] = {"available": False}
+        if raw_act.get("available"):
+            music_raw = raw_act.get("music") if isinstance(raw_act.get("music"), Mapping) else {}
+            act_out = {
+                "available": True,
+                "category": str(raw_act.get("category") or "other").strip().lower(),
+                "app_label": str(raw_act.get("app_label") or "").strip()[:32],
+                "display_title": str(raw_act.get("display_title") or "").strip()[:32],
+                "stale": bool(raw_act.get("stale", False)),
+                "music": {
+                    "playing": bool(music_raw.get("playing", False)),
+                    "source": str(music_raw.get("source") or "").strip()[:24],
+                },
+            }
+
+        # Health summary
+        health_out: dict[str, Any] = {"available": False}
+        if raw_health.get("available"):
+            health_out = {"available": True}
+            for k in ("steps", "heart_rate", "sleep_duration", "sleep_unit", "active_calories",
+                      "activity_state", "activity_label", "activity_duration_minutes", "summary"):
+                if raw_health.get(k) not in (None, ""):
+                    health_out[k] = raw_health[k]
+
+        # Compact device status (no identifiers/tokens)
+        dev_out: dict[str, Any] = {"available": False}
+        if raw_dev.get("available"):
+            dev_out = {"available": True}
+            if raw_dev.get("battery_pct") is not None:
+                dev_out["battery_pct"] = raw_dev.get("battery_pct")
+            elif raw_dev.get("battery_percent") is not None:
+                dev_out["battery_pct"] = raw_dev.get("battery_percent")
+            for k in ("charging", "network", "screen_on", "timezone"):
+                if raw_dev.get(k) is not None:
+                    dev_out[k] = raw_dev[k]
+
+        # Owner-private real-world travel / user_trail (<=120 ring buffer) / flight_arc / trip_plan / wifi_anchor
+        raw_travel = snapshot.get("travel") if isinstance(snapshot.get("travel"), Mapping) else {}
+        raw_wifi_anchor = (
+            snapshot.get("wifi_anchor")
+            if snapshot.get("wifi_anchor") is not None
+            else (
+                raw_travel.get("wifi_anchor")
+                if raw_travel.get("wifi_anchor") is not None
+                else raw_loc.get("wifi_anchor")
+            )
+        )
+        wifi_anchor_out = self._sanitize_wifi_anchor(raw_wifi_anchor)
+        is_wifi_anchored_stationary = bool(
+            wifi_anchor_out
+            and wifi_anchor_out.get("anchored")
+            and str(wifi_anchor_out.get("kind") or "").lower() in self._WIFI_ANCHOR_STATIONARY_KINDS
+        )
+        eff_motion_now = str(
+            loc_out.get("motion_state") or health_out.get("activity_state") or ""
+        ).strip().lower()
+        is_stationary_now = eff_motion_now in self._STATIONARY_STATES
+        is_stale_now = bool(loc_out.get("stale") or loc_out.get("freshness") == "stale_recent")
+        if not self._last_location_revoked:
+            incoming_trail = snapshot.get("user_trail")
+            if incoming_trail is None and isinstance(raw_travel, Mapping):
+                incoming_trail = raw_travel.get("user_trail") or raw_travel.get("trail_points")
+            if isinstance(incoming_trail, (list, tuple)) and incoming_trail:
+                self._append_user_trail_points(
+                    incoming_trail,
+                    now=now,
+                    motion_state=eff_motion_now,
+                    default_accuracy_m=loc_out.get("accuracy_m"),
+                )
+
+            if "flight_arc" in snapshot:
+                self._user_flight_arc = self._sanitize_flight_arc(snapshot.get("flight_arc"))
+            elif isinstance(raw_travel, Mapping) and "flight_arc" in raw_travel:
+                self._user_flight_arc = self._sanitize_flight_arc(raw_travel.get("flight_arc"))
+
+            if "trip_plan" in snapshot:
+                self._user_trip_plan = self._sanitize_trip_plan(snapshot.get("trip_plan"))
+            elif isinstance(raw_travel, Mapping) and "trip_plan" in raw_travel:
+                self._user_trip_plan = self._sanitize_trip_plan(raw_travel.get("trip_plan"))
+
+            if raw_travel:
+                recent_evs: list[dict[str, Any]] = []
+                for ev in (raw_travel.get("recent_events") or [])[:12]:
+                    if isinstance(ev, Mapping):
+                        recent_evs.append(
+                            {
+                                "event_id": str(ev.get("event_id") or "")[:64],
+                                "event_type": str(ev.get("event_type") or "")[:32],
+                                "mode": str(ev.get("mode") or "")[:20],
+                                "occurred_at": self._finite_float(ev.get("occurred_at")),
+                                "distance_km": self._finite_float(ev.get("distance_km")),
+                                "duration_min": self._finite_float(ev.get("duration_min")),
+                            }
+                        )
+                t_phase = str(
+                    raw_travel.get("current_phase") or raw_travel.get("phase") or loc_out.get("travel_phase") or "idle"
+                ).strip().lower()[:24]
+                t_mode = str(raw_travel.get("mode") or loc_out.get("travel_mode") or "unknown").strip().lower()[:20]
+                t_mode_label = str(raw_travel.get("mode_label") or "").strip()[:24]
+                eta_source = str(raw_travel.get("eta_source") or raw_travel.get("source") or "").strip().lower()[:32]
+                is_live_nav = eta_source in self._LIVE_NAV_ETA_SOURCES
+                explicit_active = raw_travel.get("active")
+                if explicit_active is None and "in_transit" in raw_travel:
+                    explicit_active = raw_travel.get("in_transit")
+
+                # Gate sticky cycling/commuting pill strictly on non-stationary, non-stale,
+                # and non-Wi-Fi-anchored-stationary telemetry (unless live navigation or high-speed mode).
+                suppressed_by_anchor = (
+                    is_wifi_anchored_stationary
+                    and not is_live_nav
+                    and t_mode not in self._HIGH_SPEED_MODES
+                )
+                suppressed_by_stationary = (
+                    is_stationary_now
+                    and not is_live_nav
+                    and t_mode not in self._HIGH_SPEED_MODES
+                )
+                if is_stationary_now or is_stale_now or suppressed_by_anchor:
+                    if t_mode in ("bike", "cycling", "bicycle") and not is_live_nav:
+                        t_mode = "unknown"
+                        t_mode_label = ""
+                    if (suppressed_by_stationary or suppressed_by_anchor) and t_phase in self._ACTIVE_TRAVEL_PHASES:
+                        t_phase = "idle"
+                        if t_mode not in self._HIGH_SPEED_MODES:
+                            t_mode = "unknown"
+                            t_mode_label = ""
+
+                eta_minutes = self._finite_float(raw_travel.get("eta_minutes"))
+                if eta_minutes is not None:
+                    eta_minutes = round(max(0.0, eta_minutes), 1)
+                raw_eta_at = raw_travel.get("eta_at")
+                eta_at: Any = None
+                if isinstance(raw_eta_at, (int, float)) and not isinstance(raw_eta_at, bool):
+                    eta_at = self._finite_float(raw_eta_at)
+                elif isinstance(raw_eta_at, str) and raw_eta_at.strip():
+                    eta_at = raw_eta_at.strip()[:64]
+
+                progress_pct = self._finite_float(raw_travel.get("progress_pct"))
+                if progress_pct is None:
+                    progress_pct = self._finite_float(raw_travel.get("progress_percent"))
+                if progress_pct is None:
+                    raw_prog = self._finite_float(raw_travel.get("progress"))
+                    if raw_prog is not None:
+                        progress_pct = raw_prog * 100.0 if 0.0 <= raw_prog <= 1.0 else raw_prog
+                if progress_pct is not None:
+                    progress_pct = round(max(0.0, min(100.0, progress_pct)), 1)
+
+                plan_status = str((self._user_trip_plan or {}).get("status") or "").strip().lower()
+                plan_dest = (
+                    str((self._user_trip_plan or {}).get("dest_city") or "").strip()
+                    if plan_status not in ("cancelled", "completed")
+                    else ""
+                )
+                destination = str(
+                    raw_travel.get("destination")
+                    or raw_travel.get("dest_city")
+                    or raw_travel.get("to_place_name")
+                    or raw_travel.get("arrival_city")
+                    or raw_travel.get("to_city")
+                    or plan_dest
+                    or ""
+                ).strip()[:80]
+
+                if suppressed_by_anchor or suppressed_by_stationary:
+                    t_active = False
+                elif plan_status in ("cancelled", "completed") and eta_source == "trip_plan":
+                    t_active = False
+                elif explicit_active is not None:
+                    t_active = bool(explicit_active) and not is_stale_now
+                else:
+                    t_active = bool(
+                        (t_phase in self._ACTIVE_TRAVEL_PHASES or eta_minutes is not None)
+                        and not is_stale_now
+                    )
+
+                self._user_travel_state = {
+                    "available": True,
+                    "active": t_active,
+                    "in_transit": t_active,
+                    "current_phase": t_phase,
+                    "mode": t_mode,
+                    "mode_label": t_mode_label,
+                    "destination": destination,
+                    "from_city": str(raw_travel.get("from_city") or "").strip()[:48],
+                    "to_city": str(raw_travel.get("to_city") or "").strip()[:48],
+                    "duration_min": self._finite_float(raw_travel.get("duration_min")),
+                    "eta_minutes": eta_minutes if t_active else None,
+                    "eta_at": eta_at if t_active else None,
+                    "progress_pct": progress_pct if t_active else None,
+                    "eta_source": eta_source,
+                    "wifi_anchor": dict(wifi_anchor_out) if wifi_anchor_out is not None else None,
+                    "flight_offline": bool(raw_travel.get("flight_offline", False)),
+                    "recent_events": recent_evs,
+                }
+                if self._user_trip_plan is not None:
+                    self._user_travel_state["trip_plan"] = dict(self._user_trip_plan)
+                if self._user_flight_arc is not None:
+                    self._user_travel_state["flight_arc"] = dict(self._user_flight_arc)
+            elif suppressed_by_anchor := is_wifi_anchored_stationary:
+                # Clear stale in-transit state when anchored quietly at home/work Wi-Fi
+                if isinstance(self._user_travel_state, dict) and self._user_travel_state.get("active"):
+                    self._user_travel_state = {
+                        **self._user_travel_state,
+                        "active": False,
+                        "in_transit": False,
+                        "current_phase": "idle",
+                        "eta_minutes": None,
+                        "eta_at": None,
+                        "progress_pct": None,
+                        "wifi_anchor": dict(wifi_anchor_out) if wifi_anchor_out is not None else None,
+                    }
+
+        travel_out = dict(self._user_travel_state) if (not self._last_location_revoked and self._user_travel_state) else None
+        trail_out = [dict(p) for p in self._user_travel_trail] if not self._last_location_revoked else []
+        arc_out = dict(self._user_flight_arc) if (not self._last_location_revoked and self._user_flight_arc) else None
+        plan_out = dict(self._user_trip_plan) if (not self._last_location_revoked and self._user_trip_plan) else None
+        wifi_anchor_public = dict(wifi_anchor_out) if (not self._last_location_revoked and wifi_anchor_out is not None) else None
+
+        has_any = bool(
+            loc_out.get("available")
+            or act_out.get("available")
+            or health_out.get("available")
+            or dev_out.get("available")
+            or travel_out
+            or trail_out
+            or arc_out
+            or plan_out
+            or wifi_anchor_public
+        )
+        if not has_any:
+            self._live_user_context = None
+        else:
+            badges = self._build_user_hud_badges(loc_out, act_out, health_out, dev_out, travel=travel_out)
+            self._live_user_context = {
+                "schema": "companion.user-device-context.v1",
+                "available": True,
+                "observed_at": float(self._finite_float(snapshot.get("observed_at")) or now),
+                "location": loc_out,
+                "activity": act_out,
+                "health": health_out,
+                "device": dev_out,
+                "travel": travel_out,
+                "wifi_anchor": wifi_anchor_public,
+                "user_trail": trail_out,
+                "flight_arc": arc_out,
+                "trip_plan": plan_out,
+                "hud_badges": badges,
+                "privacy": {
+                    "scope": "owner_private_only",
+                    "strip_in_group": True,
+                    "address_precision": precision,
+                },
+            }
+
+        if defer_io:
+            self._schedule_deferred_device_io(
+                persist_loc=persist_loc_target,
+                needs_persist=needs_persist,
+                force_persist=force_persist,
+                is_clear=False,
+                immediate=force_persist,
+            )
+        else:
+            _, world, presence, place = self.resolve_active_context()
+            snap = self._build_snapshot_sync(world=world, presence=presence, place=place, scope_kind="private")
+            self._schedule_broadcast(
+                "user_device_update",
+                {
+                    "user_live_context": snap.user_live_context,
+                    "user_home": self._user_home_dict(),
+                    "scene_snapshot": snap.to_dict(),
+                    "engine_status": self.geo_gateway.get_engine_status(
+                        role_lat=place.lat, role_lng=place.lng, world_mode=world.mode, allow_probe=False
+                    ),
+                },
+            )
+        return {
+            "accepted": True,
+            "available": bool(self._live_user_context),
+            "location_available": bool(loc_out.get("available")),
+            "address_precision": precision,
+        }
+
+    def _active_user_live_context(self) -> dict[str, Any] | None:
+        """Return live user phone context, retaining expired GPS in ``stale_recent`` for up to 24h."""
+        with self._owner_view_scope():
+            return self._scope_user_live_context()
+
+    def _scope_user_live_context(self) -> dict[str, Any] | None:
+        ctx = self._live_user_context
+        now = time.time()
+        if not isinstance(ctx, dict) or not ctx.get("available"):
+            if self._last_location_revoked:
+                return None
+            retained = self._make_stale_recent_location(self._get_last_known_user_location(), now)
+            if retained is None:
+                return None
+            return {
+                "schema": "companion.user-device-context.v1",
+                "available": True,
+                "observed_at": float(retained.get("received_at") or now),
+                "location": retained,
+                "activity": {"available": False},
+                "health": {"available": False},
+                "device": {"available": False},
+                "hud_badges": [],
+                "privacy": {
+                    "scope": "owner_private_only",
+                    "strip_in_group": True,
+                    "address_precision": str(retained.get("address_precision") or "district"),
+                },
+            }
+        out = dict(ctx)
+        loc = dict(ctx.get("location") or {})
+        if loc.get("available"):
+            exp = float(loc.get("expires_at") or 0.0)
+            if exp > 0.0 and now > exp:
+                stale_loc = self._make_stale_recent_location(loc, now)
+                loc = stale_loc if stale_loc is not None else {"available": False, "freshness": "expired", "reason": "location_expired"}
+            else:
+                loc.setdefault("freshness", "stale_recent" if loc.get("stale") else "fresh")
+                loc.setdefault("stale", bool(loc.get("freshness") == "stale_recent"))
+                loc.setdefault("stale_hint", "")
+        elif not self._last_location_revoked:
+            retained = self._make_stale_recent_location(self._get_last_known_user_location(), now)
+            if retained is not None:
+                loc = retained
+        out["location"] = loc
+        if not (
+            loc.get("available")
+            or (out.get("activity") or {}).get("available")
+            or (out.get("health") or {}).get("available")
+            or (out.get("device") or {}).get("available")
+            or out.get("travel")
+            or out.get("user_trail")
+            or out.get("flight_arc")
+            or out.get("trip_plan")
+        ):
+            return None
+        return out
+
+    def _user_home_dict(self) -> dict[str, Any]:
+        with self._owner_view_scope():
+            return self._scope_user_home_dict()
+
+    @staticmethod
+    def _resolve_live_user_timezone(
+        live: Mapping[str, Any] | None,
+        fallback_tz: str = "Asia/Shanghai",
+    ) -> str:
+        """Resolve traveling user's live phone timezone when valid, else static fallback."""
+        candidates: list[str] = []
+        if isinstance(live, Mapping):
+            dev = live.get("device")
+            if isinstance(dev, Mapping) and dev.get("timezone"):
+                candidates.append(str(dev.get("timezone")).strip())
+            loc = live.get("location")
+            if isinstance(loc, Mapping) and loc.get("timezone"):
+                candidates.append(str(loc.get("timezone")).strip())
+        for cand in candidates:
+            if not cand or len(cand) > 64:
+                continue
+            try:
+                if resolve_tzinfo(cand) is not None:
+                    return cand
+            except Exception:
+                continue
+        return str(fallback_tz or "Asia/Shanghai").strip() or "Asia/Shanghai"
+
+    def _scope_user_home_dict(self) -> dict[str, Any]:
+        raw_city = str(self.config.get("user_home_city") or "").strip()
+        static_city = raw_city or DEFAULT_UNSET_CITY_LABEL
+        static_lat = float(self.config.get("user_home_lat", 31.2304))
+        static_lng = float(self.config.get("user_home_lng", 121.4737))
+        static_tz = str(self.config.get("user_home_timezone") or "Asia/Shanghai")
+
+        live = self._active_user_live_context()
+        live_tz = self._resolve_live_user_timezone(live, static_tz)
+        loc = (live or {}).get("location") if isinstance(live, dict) else None
+        if isinstance(loc, dict) and loc.get("available"):
+            is_stale = bool(loc.get("stale") or loc.get("freshness") == "stale_recent")
+            return {
+                "city": str(loc.get("city") or static_city),
+                "display_label": str(loc.get("display_label") or loc.get("city") or static_city),
+                "city_configured": True,
+                "lat": float(loc["lat"]),
+                "lng": float(loc["lng"]),
+                "gcj02_lat": float(loc.get("gcj02_lat", loc["lat"])),
+                "gcj02_lng": float(loc.get("gcj02_lng", loc["lng"])),
+                "timezone": live_tz,
+                "accuracy_m": loc.get("accuracy_m"),
+                "address_precision": str(loc.get("address_precision") or "district"),
+                "source": "reality_phone_stale" if is_stale else "reality_phone",
+                "freshness": "stale_recent" if is_stale else "fresh",
+                "stale": is_stale,
+                "age_minutes": loc.get("age_minutes"),
+                "stale_hint": str(loc.get("stale_hint") or ""),
+            }
+        g_lat, g_lng = wgs84_to_gcj02(static_lat, static_lng)
+        return {
+            "city": static_city,
+            "display_label": static_city,
+            "city_configured": bool(raw_city),
+            "lat": static_lat,
+            "lng": static_lng,
+            "gcj02_lat": round(g_lat, 6),
+            "gcj02_lng": round(g_lng, 6),
+            "timezone": live_tz,
+            "address_precision": "district",
+            "source": "static",
+            "freshness": "revoked" if self._last_location_revoked else "static",
+            "stale": False,
+            "stale_hint": "未共享定位" if self._last_location_revoked else "",
+        }
+
+    @staticmethod
+    def _call_with_optional_role_id(fn: Any, role_id: str | None) -> Any:
+        rid = str(role_id or "").strip()
+        if rid:
+            try:
+                sig = inspect.signature(fn)
+                accepts_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                if accepts_var_kw or "role_id" in sig.parameters:
+                    return fn(role_id=rid)
+            except (TypeError, ValueError):
+                pass
+        return fn()
+
+    def _resolve_live_mood(self, role_id: str | None = None) -> dict[str, Any] | None:
+        """Read live companion mood via optional host hook or pushed ``<pc_meta>`` mood hint."""
+        rid = self.resolve_canonical_role_id(role_id) if role_id else self.resolve_canonical_role_id(None)
+        raw: Any = None
+        if callable(self._live_mood_fn):
+            try:
+                raw = self._call_with_optional_role_id(self._live_mood_fn, rid)
+            except Exception as exc:
+                logger.debug("Live mood hook failed: %s", exc)
+        if not isinstance(raw, Mapping) and callable(self._role_profile_fn):
+            try:
+                prof = self._call_with_optional_role_id(self._role_profile_fn, rid)
+                if isinstance(prof, Mapping) and isinstance(prof.get("mood"), Mapping):
+                    raw = prof["mood"]
+            except Exception:
+                raw = None
+        if not isinstance(raw, Mapping):
+            hint_entry = self._pushed_mood_hints.get(rid) or self._pushed_mood_hints.get(DEFAULT_ROLE_ID)
+            if hint_entry is not None:
+                h_mood, h_ts = hint_entry
+                if (time.monotonic() - h_ts) <= 3600.0 and isinstance(h_mood, Mapping):
+                    raw = h_mood
+                else:
+                    self._pushed_mood_hints.pop(rid, None)
+        if not isinstance(raw, Mapping):
+            return None
+        mood_label = str(raw.get("mood_label") or raw.get("label") or "").strip()
+        mood_summary = str(raw.get("mood_summary") or raw.get("summary") or "").strip()
+        mood_axes = raw.get("mood_axes") if isinstance(raw.get("mood_axes"), Mapping) else {}
+        mood_key = str(raw.get("mood") or "").strip().lower()
+        if not (mood_label or mood_summary or mood_axes or mood_key):
+            return None
+        out = {
+            "synced": True,
+            "source": str(raw.get("source") or "companion_live"),
+            "mood": mood_key or "calm",
+            "mood_label": mood_label or "平静",
+            "mood_summary": mood_summary[:280],
+            "mood_axes": dict(mood_axes),
+            "baseline": raw.get("baseline"),
+            "intensity": raw.get("intensity"),
+            "updated_at": raw.get("updated_at"),
+            "manual_override": bool(self._manual_mood_override),
+        }
+        return out
+
+    def _serialize_live_mood_for_response(self, snap_dict: Mapping[str, Any]) -> dict[str, Any]:
+        """Return clean top-level ``live_mood`` payload for atmosphere box (group-sanitized)."""
+        lm = snap_dict.get("live_mood")
+        if isinstance(lm, Mapping):
+            return dict(lm)
+        return {
+            "synced": False,
+            "source": "local_presence",
+            "mood": str(snap_dict.get("mood") or "calm"),
+            "mood_label": str(snap_dict.get("mood_label") or "平静"),
+            "mood_summary": "",
+            "mood_axes": {},
+            "manual_override": bool(self._manual_mood_override),
+        }

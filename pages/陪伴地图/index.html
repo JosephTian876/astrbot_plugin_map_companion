@@ -1,0 +1,1907 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dawn" data-lite="false" data-avatar-state="loading" data-brand-icon-state="default">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>陪伴地图 · 世界伴侣</title>
+  <link id="mc-favicon" rel="icon" type="image/png" href="./assets/plugin-icon.png" />
+  <link id="mc-apple-icon" rel="apple-touch-icon" href="./assets/plugin-icon.png" />
+  <script>
+    (function () {
+      try {
+        var sp = new URLSearchParams(window.location.search || "");
+        var em = (sp.get("embed") || "").trim().toLowerCase();
+        var th = (sp.get("theme") || "").trim().toLowerCase();
+        var aliasMap = {
+          dawn: "dawn", muji_paper: "dawn", warm_cream: "dawn", light: "dawn", mist: "dawn", classical_copper: "dawn",
+          courtyard: "courtyard", courtyard_sage: "courtyard", moss_courtyard: "courtyard", grove: "courtyard",
+          dusk: "dusk", dusk_amber: "dusk", amber_dusk: "dusk", coral: "dusk",
+          night: "night", starlight_blueprint: "night", midnight_ink: "night", dark: "night",
+          walnut: "walnut", walnut_study: "walnut",
+          contrast: "contrast", high_contrast: "contrast", hc: "contrast"
+        };
+        if (em === "android") {
+          document.documentElement.dataset.embed = "android";
+          document.documentElement.classList.add("mc-embed-android", "mc-mobile-ui");
+        } else if (window.innerWidth < 768 || (window.innerHeight <= 500 && window.innerWidth <= 960)) {
+          document.documentElement.classList.add("mc-mobile-ui");
+        }
+        if (th && aliasMap[th]) {
+          var resolved = aliasMap[th];
+          document.documentElement.dataset.theme = resolved;
+          document.documentElement.dataset.embedTheme = (resolved === "night" || resolved === "walnut") ? "dark" : "light";
+        }
+      } catch (_) {}
+      try {
+        var rawAv = window.localStorage && window.localStorage.getItem("mc_char_avatar_v1");
+        if (rawAv) {
+          var av = JSON.parse(rawAv);
+          if (av && av.state === "custom" && typeof av.src === "string" && av.src && av.src.length <= 280000) {
+            document.documentElement.dataset.avatarState = "custom";
+            window.__MC_AVATAR_CACHE__ = av;
+          } else if (av && av.state === "default") {
+            document.documentElement.dataset.avatarState = "default";
+            window.__MC_AVATAR_CACHE__ = av;
+          }
+        }
+        var rawBr = window.localStorage && window.localStorage.getItem("mc_brand_icon_v1");
+        if (rawBr) {
+          var br = JSON.parse(rawBr);
+          if (br && br.state === "custom" && typeof br.src === "string" && br.src && br.src.length <= 280000) {
+            document.documentElement.dataset.brandIconState = "custom";
+            window.__MC_BRAND_ICON_CACHE__ = br;
+            var fav = document.getElementById("mc-favicon");
+            if (fav) fav.href = br.src;
+          }
+        }
+      } catch (_) {
+        /* opaque-origin iframe or storage unavailable */
+      }
+    })();
+  </script>
+  <meta name="mc-maplibre-vendor-src" content="./vendor/maplibre-gl.js" />
+  <link rel="stylesheet" href="./vendor/maplibre-gl.css" />
+  <link rel="stylesheet" href="./styles/tokens.css?v=1.0.0-beta.1" />
+  <link rel="stylesheet" href="./styles/layout.css?v=1.0.0-beta.1" />
+  <link rel="stylesheet" href="./styles/map-views.css?v=1.0.0-beta.1" />
+  <link rel="stylesheet" href="./styles/scene-stage.css?v=1.0.0-beta.1" />
+  <link rel="stylesheet" href="./styles/world-studio.css?v=1.0.0-beta.1" />
+  <link rel="stylesheet" href="./styles/v24-living.css?v=1.0.0-beta.1" />
+  <link rel="stylesheet" href="./css/mobile-responsive.css?v=1.0.0-beta.1" />
+  <link rel="modulepreload" href="./js/mc-icons.js" />
+  <link rel="modulepreload" href="./js/api-client.js" />
+  <link rel="modulepreload" href="./js/state-store.js" />
+  <link rel="modulepreload" href="./js/ecosystem-bridge.js" />
+  <link rel="modulepreload" href="./js/ui-panels.js" />
+  <link rel="modulepreload" href="./js/photo-pin-hydrator.js" />
+  <link rel="modulepreload" href="./js/sse-sync-client.js" />
+  <link rel="modulepreload" href="./js/render-tier-manager.js" />
+  <link rel="modulepreload" href="./js/mobile-ux-controller.js" />
+  <link rel="modulepreload" href="./js/lazy-controllers.js" />
+</head>
+<body>
+  <div class="mc-app" id="mc-app">
+    <!-- ==================== 顶部栏 (Desktop 1440px / Mobile 360px) ==================== -->
+    <header class="mc-topbar" role="banner">
+      <div class="mc-topbar-left">
+        <div class="mc-brand">
+          <button type="button" class="mc-brand-mark is-editable" id="btn-brand-icon" title="点击自定义左上角插件图标" aria-label="自定义插件图标">
+            <img
+              class="mc-brand-icon"
+              id="topbar-brand-icon"
+              src="./assets/plugin-icon.png"
+              alt="陪伴地图 · 世界伴侣"
+              width="32"
+              height="32"
+              decoding="async"
+            />
+          </button>
+          <script>
+            (function () {
+              var b = window.__MC_BRAND_ICON_CACHE__;
+              var img = document.getElementById("topbar-brand-icon");
+              if (b && b.state === "custom" && b.src && img) {
+                img.src = b.src;
+              }
+            })();
+          </script>
+          <div class="mc-brand-text">
+            <span class="mc-brand-title" id="topbar-world-name">陪伴地图 · 世界伴侣</span>
+            <span class="mc-brand-sub" id="topbar-world-sub">正在载入世界坐标…</span>
+          </div>
+        </div>
+
+        <nav class="mc-triad" role="tablist" aria-label="核心三视图导航">
+          <button type="button" class="mc-triad-btn is-active" role="tab" data-view="map" aria-selected="true" title="切换到 3D 地球与城市地图 (快捷键 1)">
+            <svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><polygon points="12 3.5 3.5 8 12 12.5 20.5 8 12 3.5"/><path d="M3.5 12.5 12 17l8.5-4.5"/><path d="M3.5 17 12 21.5 20.5 17"/></svg><span>3D 地图</span>
+          </button>
+          <button type="button" class="mc-triad-btn" role="tab" data-view="scene" aria-selected="false" title="切换到此刻场景舞台 (快捷键 2)">
+            <svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="9.5" r="1.5"/><path d="m4.2 17.2 4.6-4.6 3.4 3.4 3.1-3.1 4.5 4.3"/></svg><span>此刻场景</span>
+          </button>
+          <button type="button" class="mc-triad-btn" role="tab" data-view="indoor" aria-selected="false" title="切换到室内空间与平面微缩 (快捷键 3)">
+            <svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M3.5 10.8 12 4l8.5 6.8"/><path d="M5.5 9.8V19.5a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V9.8"/><path d="M9.8 20.5v-5.8h4.4v5.8"/></svg><span>室内空间</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="mc-topbar-center">
+        <div class="mc-live-pill" id="topbar-live-pill" title="当前所在城市、实时天气与当地时钟">
+          <span class="mc-live-pill-dot" aria-hidden="true"></span>
+          <span class="mc-live-text" id="topbar-live-text">
+            <span class="mc-live-city" id="topbar-live-city">正在同步位置与天气…</span>
+            <span class="mc-live-sep" id="topbar-live-sep-1" aria-hidden="true" hidden>·</span>
+            <span class="mc-live-weather" id="topbar-live-weather"></span>
+            <span class="mc-live-sep" id="topbar-live-sep-2" aria-hidden="true" hidden>·</span>
+            <span class="mc-live-time" id="topbar-live-time"></span>
+          </span>
+        </div>
+        <div class="mc-distance-pill" id="topbar-distance-pill" title="与你所在城市的真实距离与时差">
+          <svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><polygon points="15.8 8.2 13.7 13.7 8.2 15.8 10.3 10.3 15.8 8.2"/></svg>
+          <span id="topbar-distance-text">你的城市 · 同步中…</span>
+        </div>
+        <button type="button" class="mc-spatial-activity-pill" id="topbar-spatial-activity-pill" hidden title="当前共处与互动状态">
+          <span class="mc-spatial-activity-dot" aria-hidden="true"></span>
+          <span id="topbar-spatial-activity-text"></span>
+        </button>
+      </div>
+
+      <div class="mc-topbar-right">
+        <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet mc-cottage-return-btn" id="btn-return-cottage" hidden title="推门回到陪伴小屋" aria-label="回到小屋">
+          <svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M3.5 10.8 12 4l8.5 6.8"/><path d="M5.5 9.8V19.5a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V9.8"/><path d="M9.8 20.5v-5.8h4.4v5.8"/></svg><span class="mc-btn-label-hide-xs">回到小屋</span>
+        </button>
+        <button type="button" class="mc-search-trigger" id="btn-open-global-search" title="6 层全局搜索（地标、室内家具、手账、工坊与全部设置 · 快捷键 Ctrl+K）" aria-label="全局搜索">
+          <svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><circle cx="11" cy="11" r="6.8"/><path d="m20 20-4.2-4.2"/></svg><span class="mc-btn-label-hide-xs">搜索</span><kbd class="mc-kbd-hint">Ctrl K</kbd>
+        </button>
+        <div class="mc-topbar-overflow-wrap" id="topbar-overflow-wrap">
+          <button type="button" class="mc-btn mc-btn-sm mc-btn-icon mc-topbar-overflow-btn" id="btn-topbar-overflow" aria-haspopup="menu" aria-expanded="false" aria-controls="topbar-overflow-menu" title="旅途手账、世界工坊与内置技能" aria-label="更多工具">
+            <span aria-hidden="true">⋯</span>
+          </button>
+          <div class="mc-topbar-overflow-menu" id="topbar-overflow-menu" role="menu" aria-label="更多工具" hidden>
+            <button type="button" class="mc-overflow-item" role="menuitem" id="btn-open-album" title="打开旅途手账画册与复古邮戳明信片">
+              <svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="m4.5 6.8 7.5 5.8 7.5-5.8"/></svg>
+              <span class="mc-overflow-item-copy"><span class="mc-overflow-item-title">手账</span><span class="mc-overflow-item-sub">旅途画册与复古邮戳明信片</span></span>
+            </button>
+            <button type="button" class="mc-overflow-item" role="menuitem" id="btn-open-workshop" aria-expanded="false" aria-controls="workshop-drawer" title="打开世界工坊（默认收起）">
+              <svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M14.7 6.3a4.5 4.5 0 0 0-5.4 6.1L4.2 17.5a1.6 1.6 0 0 0 2.3 2.3l5.1-5.1a4.5 4.5 0 0 0 6.1-5.4l-2.6 2.6-2.2-.8-.8-2.2Z"/></svg>
+              <span class="mc-overflow-item-copy"><span class="mc-overflow-item-title">工坊</span><span class="mc-overflow-item-sub">世界模板、存档与户型布置</span></span>
+            </button>
+            <button type="button" class="mc-overflow-item" role="menuitem" id="btn-open-skills" title="查看并逐项开关全部内置地图对话技能工具" aria-label="内置技能">
+              <span class="mc-ico" aria-hidden="true">🧩</span>
+              <span class="mc-overflow-item-copy"><span class="mc-overflow-item-title">内置技能</span><span class="mc-overflow-item-sub">管理地图对话工具与预设开关</span></span>
+            </button>
+          </div>
+        </div>
+        <button type="button" class="mc-btn mc-btn-sm mc-btn-icon" id="btn-open-settings" title="外观主题、地图模式、头像与图标设置" aria-label="打开设置">
+          <svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.2M12 18.8V21M4.9 6.5l1.8 1.2M17.3 16.3l1.8 1.2M3 12h2.2M18.8 12H21M4.9 17.5l1.8-1.2M17.3 7.7l1.8-1.2"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- ==================== 主工作区 ==================== -->
+    <div class="mc-workspace">
+      <!-- 桌面端左侧玻璃暖纸侧边栏 -->
+      <aside class="mc-sidebar" id="desktop-sidebar" aria-label="角色状态与足迹侧栏">
+        <div class="mc-sidebar-scroll">
+          <!-- 角色状态卡片 -->
+          <section class="mc-card" id="sidebar-role-card" aria-label="角色实时位置">
+            <div class="mc-role-hero">
+              <button type="button" class="mc-role-avatar is-editable" id="sidebar-role-avatar" title="点击自定义或自动同步伙伴头像" aria-label="设置伙伴头像">
+                <span class="mc-role-avatar-face" id="sidebar-role-avatar-face">伴</span>
+                <span class="mc-avatar-edit-cue" aria-hidden="true">✎</span>
+                <span class="mc-role-status-dot"></span>
+              </button>
+              <script>
+                (function () {
+                  var c = window.__MC_AVATAR_CACHE__;
+                  var face = document.getElementById("sidebar-role-avatar-face");
+                  if (c && c.state === "custom" && c.src && face) {
+                    var img = document.createElement("img");
+                    img.className = "mc-avatar-img is-loaded";
+                    img.alt = "伙伴头像";
+                    img.src = c.src;
+                    face.textContent = "";
+                    face.dataset.avatarSrc = c.src;
+                    face.appendChild(img);
+                  }
+                })();
+              </script>
+              <div class="mc-role-meta">
+                <div class="mc-role-name-row">
+                  <span class="mc-role-name" id="sidebar-role-name">你的伙伴</span>
+                  <span class="mc-badge mc-badge-accent" id="sidebar-mood-badge">专注</span>
+                  <span class="mc-badge" id="sidebar-presence-badge">悄悄旁观中</span>
+                </div>
+                <div class="mc-role-place" id="sidebar-place-line">正在同步地点…</div>
+                <div class="mc-hint" id="sidebar-familiarity-line">熟知地标</div>
+              </div>
+            </div>
+            <p class="mc-role-quote" id="sidebar-status-quote">正在连接世界伴侣状态…</p>
+
+            <!-- 通勤中动态进度框 -->
+            <div class="mc-transit-box" id="sidebar-transit-box" hidden>
+              <div class="mc-transit-row">
+                <span id="sidebar-transit-label">通勤中…</span>
+                <span id="sidebar-transit-eta">--</span>
+              </div>
+              <div class="mc-transit-estimate" id="sidebar-transit-estimate" hidden></div>
+              <div class="mc-progress-track">
+                <div class="mc-progress-fill" id="sidebar-transit-progress" style="width: 0%"></div>
+              </div>
+              <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-arrive-now">立即抵达</button>
+            </div>
+
+            <!-- 到站自动续程提醒 & 已预约下一站 -->
+            <div id="sidebar-arrival-prompt" hidden></div>
+            <div id="sidebar-queued-next-card" hidden></div>
+
+            <div class="mc-action-row">
+              <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-sidebar-join">🚶 过去陪伴</button>
+              <button type="button" class="mc-btn mc-btn-sm" id="btn-sidebar-observe">👀 悄悄看</button>
+              <button type="button" class="mc-btn mc-btn-quiet mc-btn-sm" id="btn-sidebar-indoor" hidden>🏠 进入空间</button>
+            </div>
+          </section>
+
+          <!-- 你的手机实时同步卡片（仅私聊主人可见，群聊严格隐藏） -->
+          <section class="mc-card mc-user-live-card" id="sidebar-user-live-card" aria-label="你的实时手机同步" hidden>
+            <div class="mc-card-head">
+              <h2 class="mc-card-title">📱 我的实时坐标</h2>
+              <span class="mc-badge mc-badge-ok" id="sidebar-user-precision-badge">城区级</span>
+            </div>
+            <div class="mc-user-live-place" id="sidebar-user-place-line">同步中…</div>
+            <div class="mc-weather-compare" id="sidebar-weather-compare" hidden></div>
+            <div class="mc-user-hud-chips" id="sidebar-user-hud-chips"></div>
+          </section>
+
+          <!-- 双城天气与作息同频条（仅私聊可见，零额外 LLM/轮询开销） -->
+          <section class="mc-card mc-dual-city-card" id="sidebar-dual-city-resonance" aria-label="双城天气与作息同频" hidden></section>
+
+          <!-- 快速出行目的地 -->
+          <section class="mc-card" aria-label="出行与交通路线">
+            <div class="mc-card-head">
+              <h2 class="mc-card-title">🚆 前往下一站</h2>
+              <span class="mc-badge" id="sidebar-edge-count">0 条路线</span>
+            </div>
+            <div class="mc-dest-list" id="sidebar-dest-list"></div>
+            <div class="mc-itinerary-panel" id="sidebar-itinerary-panel" aria-label="今日自主行程"></div>
+          </section>
+
+          <!-- 三档通勤拟真度 -->
+          <section class="mc-card" aria-label="通勤拟真度设置">
+            <div class="mc-card-head">
+              <h2 class="mc-card-title">🧭 通勤拟真度</h2>
+              <span class="mc-badge mc-badge-ok">零对话消耗</span>
+            </div>
+            <div class="mc-realism-bar" role="radiogroup" aria-label="通勤拟真度档位">
+              <button type="button" class="mc-realism-btn is-active" data-realism="1">轻享档</button>
+              <button type="button" class="mc-realism-btn" data-realism="2">标准档</button>
+              <button type="button" class="mc-realism-btn" data-realism="3">硬核档</button>
+            </div>
+            <p class="mc-realism-desc" id="sidebar-realism-desc">1 · 意境轻享档：保留实时通勤动画与临场感，绝不硬锁聊天。</p>
+          </section>
+
+          <!-- 昨 / 今 / 明 三日轨迹时间线 -->
+          <section class="mc-card" aria-label="三日轨迹时间线">
+            <div class="mc-card-head">
+              <h2 class="mc-card-title">🕰️ 轨迹时间线</h2>
+              <div class="mc-day-tabs" role="tablist" aria-label="时间线日期">
+                <button type="button" class="mc-day-tab" data-day="-1">昨</button>
+                <button type="button" class="mc-day-tab is-active" data-day="0">今</button>
+                <button type="button" class="mc-day-tab" data-day="1">明</button>
+              </div>
+            </div>
+            <div class="mc-timeline-list" id="sidebar-timeline-list"></div>
+          </section>
+
+          <!-- 照片钉画廊（仅展示真实实景照片） -->
+          <section class="mc-card" aria-label="地点照片钉">
+            <div class="mc-card-head">
+              <h2 class="mc-card-title">📷 地点照片钉</h2>
+              <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-add-photo">＋ 钉一张</button>
+            </div>
+            <div class="mc-photo-strip" id="sidebar-photo-strip"></div>
+          </section>
+
+          <!-- 地点记忆胶囊 -->
+          <section class="mc-card" aria-label="地点记忆胶囊">
+            <div class="mc-card-head">
+              <h2 class="mc-card-title">💌 记忆胶囊</h2>
+              <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-add-memory">＋ 封存</button>
+            </div>
+            <div class="mc-memory-list" id="sidebar-memory-list"></div>
+          </section>
+        </div>
+      </aside>
+
+      <!-- 主舞台宿主 (3 核心视图：3D 地图 / 此刻场景 / 室内空间) -->
+      <main class="mc-stage-host" id="mc-stage-host">
+        <!-- ==================== 视图 1：🗺️ 3D 地图 (3D 地球 / 卫星地球 / 矢量手绘) ==================== -->
+        <section class="mc-view mc-map-view is-active" id="view-map" aria-label="交互式 3D 地球与城市地图">
+          <!-- 顶部图层模式切换条 & 渲染状态 -->
+          <div class="mc-map-top-controls">
+            <div class="mc-map-pill-group" role="tablist" aria-label="地图图层模式切换">
+              <button type="button" class="mc-map-sub-btn is-active" id="btn-layer-vector3d" data-map-layer="vector3d" title="真实 3D 地球与 3D 立体城市建筑"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><rect x="5" y="4" width="14" height="16.5" rx="1"/><path d="M9 8h2M13 8h2M9 12h2M13 12h2M10 20.5V16h4v4.5"/></svg> 3D 建筑</button>
+              <button type="button" class="mc-map-sub-btn" id="btn-layer-satellite" data-map-layer="satellite" title="全球高清蓝宝石卫星地球"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="m13.5 6.5 4 4-5.5 5.5-4-4Z"/><path d="m6.5 3.5 3.5 3.5-2.5 2.5-3.5-3.5Z"/><path d="m14.5 14.5 3.5 3.5-2.5 2.5-3.5-3.5Z"/><path d="M5 16.5a3.5 3.5 0 0 0 2.5 2.5"/></svg> 卫星地球</button>
+              <button type="button" class="mc-map-sub-btn" id="btn-layer-night" data-map-layer="night" title="NASA 黑大理石夜景与深色矢量街景"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.8 7.8 0 1 0 10 10Z"/></svg> 实景夜景</button>
+              <button type="button" class="mc-map-sub-btn" id="btn-sub-custom" data-map-sub="custom" title="手绘插画风格矢量图集与自定义世界地图"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M19.5 4.5C12 4.5 6 8.5 5 18.5c9-1 14.5-6.5 14.5-14Z"/><path d="M5 18.5c3.5-3.5 7-6.5 11.5-9.5"/></svg> 矢量手绘</button>
+              <button type="button" class="mc-map-sub-btn" id="btn-globe-overview" title="飞升至太空俯瞰 3D 地球与跨城金色弧线"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><ellipse cx="12" cy="12" rx="3.8" ry="8.5"/><path d="M3.8 12h16.4M5.2 7.8h13.6M5.2 16.2h13.6"/></svg> 全球视角</button>
+            </div>
+
+            <button type="button" class="mc-engine-badge" id="btn-engine-status-pill" title="点击配置地图模式与显示设置">
+              <span class="mc-engine-dot" id="engine-status-dot"></span>
+              <span id="engine-status-label">地图载入中…</span>
+            </button>
+          </div>
+
+          <!-- 子层 A: 真实 3D 地球与卫星地球宿主 -->
+          <div class="mc-map-layer is-active" id="map-layer-world">
+            <div class="mc-globe-cosmos-backdrop" aria-hidden="true"></div>
+            <div class="mc-map-engine-host" id="map-engine-host">
+              <div class="mc-map-engine-slot" id="slot-tier1-maplibre"></div>
+              <div class="mc-map-engine-slot" id="slot-tier2-china"></div>
+              <div class="mc-map-engine-slot" id="slot-tier3-cesium"></div>
+              <div class="mc-map-engine-slot is-active" id="slot-tier0-canvas">
+                <canvas class="mc-tier0-canvas" id="tier0-canvas" aria-label="离线手绘地球仪与城市微缩图"></canvas>
+              </div>
+            </div>
+
+            <div class="mc-map-boot-veil" id="mc-map-boot-veil" aria-live="polite" aria-label="正在展开 3D 地球">
+              <div class="mc-map-boot-card">
+                <span class="mc-map-boot-compass" aria-hidden="true"></span>
+                <span class="mc-map-boot-title">陪伴地图 · 正在展开视野</span>
+              </div>
+            </div>
+
+            <!-- Google-Earth 风格交互导航控件簇（默认隐藏，仅在无 GE HUD 的离线 Tier-0 回退模式显示，零首屏 FOUC） -->
+            <div class="mc-ge-nav-cluster" id="ge-nav-cluster" hidden aria-label="3D 地球视角与旋转控制">
+              <div class="mc-ge-nav-group">
+                <button type="button" class="mc-ge-btn mc-ge-compass" id="btn-ge-compass" title="点击一键回正北方（当前旋转角实时联动）" aria-label="回正北方">
+                  <svg viewBox="0 0 32 32" width="24" height="24" id="ge-compass-needle" aria-hidden="true">
+                    <polygon points="16,4 20,16 16,13 12,16" fill="var(--mc-risk)" />
+                    <polygon points="16,28 20,16 16,19 12,16" fill="currentColor" opacity="0.55" />
+                    <circle cx="16" cy="16" r="2.2" fill="currentColor" />
+                  </svg>
+                </button>
+                <button type="button" class="mc-ge-btn" id="btn-ge-zoom-in" title="放大视角" aria-label="放大">＋</button>
+                <button type="button" class="mc-ge-btn" id="btn-ge-zoom-out" title="缩小视角" aria-label="缩小">－</button>
+                <button type="button" class="mc-ge-btn mc-ge-tilt-btn is-active" id="btn-toggle-3d-tilt" title="一键切换 3D 建筑倾斜 / 2D 平面俯视">
+                  <span id="btn-toggle-3d-tilt-label">3D 倾斜</span>
+                </button>
+              </div>
+              <div class="mc-ge-nudge-pad" aria-label="旋转与俯仰微调（触控板友好）">
+                <button type="button" class="mc-ge-nudge-btn" id="btn-ge-rot-l" title="向左旋转地球视角" aria-label="向左旋转">↺</button>
+                <button type="button" class="mc-ge-nudge-btn" id="btn-ge-tilt-up" title="增加 3D 俯仰倾角" aria-label="加大俯仰">▲</button>
+                <button type="button" class="mc-ge-nudge-btn" id="btn-ge-tilt-dn" title="减小 3D 俯仰倾角" aria-label="减小俯仰">▼</button>
+                <button type="button" class="mc-ge-nudge-btn" id="btn-ge-rot-r" title="向右旋转地球视角" aria-label="向右旋转">↻</button>
+              </div>
+              <div class="mc-ge-orbit-hint" aria-hidden="true">右键 / Shift+拖动旋转俯仰 · 滚轮缩放</div>
+            </div>
+
+            <div class="mc-google-attrib" id="google-3d-attrib">Map data © Google Photorealistic 3D Tiles</div>
+          </div>
+
+          <!-- 子层 B: 通用手绘插画矢量世界（支持 3 种底图模式 + 锚点微调） -->
+          <div class="mc-map-layer" id="map-layer-custom">
+            <div class="mc-custom-world-wrap" id="custom-world-root">
+              <div class="mc-vector-backdrop-bar" id="vector-backdrop-bar">
+                <div class="mc-backdrop-toolbar" role="toolbar" aria-label="手绘地图底图模式">
+                  <div class="mc-backdrop-seg" role="tablist" aria-label="矢量图底图切换">
+                    <button type="button" class="mc-backdrop-seg-btn is-active" data-vector-backdrop-mode="vector" title="零费用手绘矢量地形（默认）">📐 矢量建筑手绘</button>
+                    <button type="button" class="mc-backdrop-seg-btn" data-vector-backdrop-mode="ai_art" title="AI 精绘手绘水彩地图底图，永久缓存在本地">🎨 AI 精绘底图</button>
+                    <button type="button" class="mc-backdrop-seg-btn" data-vector-backdrop-mode="custom_image" title="上传自定义地图图片">🖼️ 自传底图</button>
+                  </div>
+                  <div class="mc-backdrop-actions">
+                    <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-vector-open-art-studio" title="参考图生图、局部蒙版改图与历史版本回退">🖌️ 精绘 / 蒙版改图</button>
+                    <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-vector-vision-analyze" title="使用当前多模态视觉模型自动识别底图上的地标、路线与探索区域">✨ AI 识图自动标注</button>
+                    <button type="button" class="mc-btn mc-btn-sm" id="btn-vector-edit-world" title="在世界地图上添加/拖拽地标、编辑路线并预览保存">✏️ 编辑世界地图</button>
+                    <button type="button" class="mc-btn mc-btn-sm" id="btn-vector-calibrate" title="在底图上直接拖动校准每个地标位置">📍 微调地标位置</button>
+                    <input type="file" id="input-vector-backdrop-file" accept="image/png,image/jpeg,image/webp" hidden />
+                  </div>
+                </div>
+              </div>
+              <div class="mc-draft-bar" id="virtual-world-draft-bar" hidden></div>
+              <div class="mc-custom-edit-banner" id="custom-edit-banner">
+                <span id="custom-edit-hint">✏️ 工坊编辑模式：拖拽地标调整坐标，或点击两个地点连线</span>
+                <button type="button" class="mc-btn mc-btn-sm" id="btn-exit-custom-edit" style="background: rgba(255,255,255,0.18); color: var(--mc-on-solid); border-color: rgba(255,255,255,0.4);">完成编辑</button>
+              </div>
+              <svg class="mc-custom-world-svg" id="custom-world-svg" viewBox="0 0 960 620" role="img" aria-label="手绘插画矢量世界地图"></svg>
+              <div class="mc-vw-pin-popover" id="virtual-world-pin-popover" hidden role="dialog" aria-label="地标属性编辑器"></div>
+              <div class="mc-custom-zoom-controls" aria-label="矢量画布缩放控制">
+                <span class="mc-custom-zoom-pct" id="custom-zoom-pct">100%</span>
+                <button type="button" class="mc-ge-btn" id="btn-custom-zoom-in" title="放大手绘地图" aria-label="放大">＋</button>
+                <button type="button" class="mc-ge-btn" id="btn-custom-zoom-out" title="缩小手绘地图" aria-label="缩小">－</button>
+                <button type="button" class="mc-ge-btn mc-ge-tilt-btn" id="btn-custom-zoom-reset" title="重置手绘地图视角">重置</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 移动端/平板统一顶栏浮条堆栈（桌面端 display:contents 零影响，移动端严格垂直顺排零碰撞） -->
+          <div class="mc-m-top-stack" id="mc-m-top-stack">
+            <!-- 实时出行 ETA 进度弧/条 HUD（事件/状态驱动，零额外轮询） -->
+            <div class="mc-hud-travel-eta" id="hud-travel-eta" role="status" aria-label="实时出行进度" hidden></div>
+          </div>
+
+          <!-- 桌面端左下选中地点卡片 -->
+          <div class="mc-place-popover" id="map-place-popover" role="dialog" aria-label="选中地点详情">
+            <div class="mc-place-pop-head">
+              <div>
+                <div class="mc-place-pop-title" id="pop-place-name">--</div>
+                <div class="mc-place-pop-sub" id="pop-place-sub">--</div>
+              </div>
+              <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" id="btn-close-popover" aria-label="关闭地点卡片">✕</button>
+            </div>
+            <p class="mc-place-pop-desc" id="pop-place-desc">--</p>
+            <div class="mc-action-row" id="pop-place-actions" style="margin-top: 2px;"></div>
+            <div class="mc-qc-slot" id="pop-quick-chat-slot" hidden></div>
+          </div>
+
+          <!-- 首次启动「欢迎设定你的世界」柔和浮卡（仅默认未自定义预设时展示，一键可跳过） -->
+          <section class="mc-welcome-card" id="world-welcome-card" role="region" aria-label="欢迎设定你的世界" hidden>
+            <div class="mc-welcome-head">
+              <div class="mc-welcome-title">🌍 欢迎设定你的世界</div>
+              <button type="button" class="mc-btn mc-btn-ghost mc-btn-xs" id="btn-welcome-dismiss" title="暂时跳过" aria-label="暂时跳过">跳过 ✕</button>
+            </div>
+            <p class="mc-welcome-sub" id="welcome-card-sub">当前为默认示例世界，三选一即可搭建属于你们的专属地图与居所：</p>
+            <div class="mc-welcome-actions">
+              <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-welcome-from-persona">✨ 从已连接人设自动生成</button>
+              <button type="button" class="mc-btn mc-btn-sm" id="btn-welcome-real-city">🌍 搜任意真实城市建家</button>
+              <button type="button" class="mc-btn mc-btn-sm" id="btn-welcome-pick-template">🗂️ 选 7 套通用模板</button>
+            </div>
+          </section>
+
+          <!-- 右下悬浮微控按钮 -->
+          <div class="mc-map-fab-stack" aria-label="地图快捷控制">
+            <button type="button" class="mc-fab-btn" id="fab-locate" title="将视角平滑定位到角色当前位置"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/></svg> 定位TA</button>
+            <button type="button" class="mc-fab-btn" id="fab-locate-user" hidden title="将视角平滑飞往你的手机实时定位"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><rect x="6.5" y="3" width="11" height="18" rx="2"/><path d="M10.5 17.8h3"/></svg> 我的位置</button>
+            <button type="button" class="mc-fab-btn is-active" id="fab-trails" title="显示或隐藏交通足迹弧线"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><circle cx="5.5" cy="18" r="2"/><circle cx="18.5" cy="6" r="2"/><path d="M7.5 18h4a3.5 3.5 0 0 0 0-7h-1a3.5 3.5 0 0 1 0-7h6"/></svg> 足迹</button>
+            <button type="button" class="mc-fab-btn is-active" id="fab-fog" title="切换认知迷雾覆盖"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M4 9h14M6 13h14M3.5 17h12"/></svg> 迷雾</button>
+            <button type="button" class="mc-fab-btn is-active" id="fab-photos" title="显示或隐藏地点照片钉"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M4 8.5h3l1.6-2.5h6.8L17 8.5h3a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18v-8A1.5 1.5 0 0 1 4 8.5Z"/><circle cx="12" cy="13.8" r="3.2"/></svg> 照片</button>
+            <button type="button" class="mc-fab-btn mc-fab-indoor" id="fab-indoor" hidden title="推门进入当前地点的室内空间"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M3.5 10.8 12 4l8.5 6.8"/><path d="M5.5 9.8V19.5a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V9.8"/><path d="M9.8 20.5v-5.8h4.4v5.8"/></svg> 进入空间</button>
+          </div>
+        </section>
+
+        <!-- ==================== 视图 2：🖼️ 此刻场景 (真实 AI 场景插画 + 明信片舞台) ==================== -->
+        <section class="mc-view mc-scene-view" id="view-scene" aria-label="此刻场景舞台">
+          <div class="mc-scene-stage" id="scene-stage" data-solar="afternoon" data-indoor="indoor" data-art-fit="contain">
+            <div class="mc-scene-backdrop" id="scene-backdrop" title="点击全屏赏图"></div>
+            <div class="mc-scene-grade" aria-hidden="true"></div>
+            <canvas class="mc-backdrop-particles" id="scene-weather-canvas" aria-hidden="true"></canvas>
+
+            <!-- 交互式构图裁剪参考线层（仅在「铺满舞台 → 调整构图」时激活） -->
+            <div class="mc-scene-crop-overlay" id="scene-crop-overlay" hidden aria-label="拖动画面调整铺满焦点">
+              <div class="mc-crop-thirds" aria-hidden="true"></div>
+              <div class="mc-crop-crosshair" id="scene-crop-crosshair" aria-hidden="true"></div>
+              <div class="mc-crop-drag-hint">✋ 拖动画面微调构图焦点，让角色与关键场景完整呈现</div>
+            </div>
+
+            <div class="mc-scene-topbar">
+              <div class="mc-scene-place-pill">
+                <div class="mc-scene-place-name" id="scene-place-name">正在载入场景…</div>
+                <div class="mc-scene-place-meta" id="scene-place-meta">
+                  <span>同步中…</span>
+                </div>
+              </div>
+              <div class="mc-scene-top-tools">
+                <div class="mc-scene-fit-seg" id="scene-art-fit-group" role="group" aria-label="画幅显示模式" hidden>
+                  <button type="button" class="mc-scene-fit-btn is-active" id="btn-scene-fit-contain" title="完整展示整幅插画，搭配柔和氛围衬底（默认不裁切）">完整画幅</button>
+                  <button type="button" class="mc-scene-fit-btn" id="btn-scene-fit-cover" title="铺满整个舞台视口（默认黄金上三分构图）">铺满舞台</button>
+                </div>
+                <button type="button" class="mc-scene-glass-btn" id="btn-scene-crop-adjust" hidden title="拖动画面调整铺满焦点与缩放构图">
+                  🎯 调整构图
+                </button>
+                <button type="button" class="mc-scene-glass-btn" id="btn-scene-pure-art" hidden title="淡隐全部界面悬浮层，无遮挡纯净赏图">
+                  👁 纯净赏图
+                </button>
+                <div class="mc-scene-art-split" id="scene-art-split-pill">
+                  <button type="button" class="mc-scene-glass-btn mc-scene-art-cta mc-scene-art-split-main" id="btn-scene-generate-art" title="一键绘制或重新绘制此刻场景插画（切换插件不中断）">
+                    ✨ 生成此刻场景图
+                  </button>
+                  <span class="mc-scene-art-split-divider" aria-hidden="true"></span>
+                  <button
+                    type="button"
+                    class="mc-scene-glass-btn mc-scene-art-cta mc-scene-art-split-caret"
+                    id="btn-scene-custom-art-trigger"
+                    aria-haspopup="dialog"
+                    aria-expanded="false"
+                    aria-controls="scene-custom-art-popover"
+                    title="定制重绘、编图微调与提示词预览"
+                    aria-label="展开定制重绘面板"
+                  >
+                    <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
+                      <path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
+                </div>
+                <button type="button" class="mc-scene-glass-btn" id="btn-scene-mood-cycle" title="打开神态与心情面板（实时同步 / 7 种神态 / 自定义表情）">
+                  ✨ 神态
+                </button>
+                <button type="button" class="mc-scene-glass-btn" id="btn-scene-indoor" hidden>
+                  🏠 进入空间
+                </button>
+                <button type="button" class="mc-scene-glass-btn" id="btn-scene-open-album" title="浏览历次珍藏的场景插画并一键导出复古邮戳明信片">
+                  📮 旅途手账
+                </button>
+                <button type="button" class="mc-scene-glass-btn" id="btn-toggle-scene-drawer" aria-expanded="false">
+                  📖 场景记录
+                </button>
+              </div>
+            </div>
+
+            <!-- 定制重绘与编图微调悬浮面板（桌面锚定玻璃 Popover / 移动底部抽屉 Drawer） -->
+            <div class="mc-custom-art-backdrop" id="scene-custom-art-backdrop" hidden></div>
+            <section
+              class="mc-custom-art-popover"
+              id="scene-custom-art-popover"
+              role="dialog"
+              aria-modal="false"
+              aria-labelledby="custom-art-popover-title"
+              hidden
+            >
+              <header class="mc-custom-art-head">
+                <div class="mc-custom-art-head-copy">
+                  <h3 class="mc-custom-art-title" id="custom-art-popover-title">✨ 定制重绘此刻场景</h3>
+                  <span class="mc-custom-art-scene-badge" id="custom-art-scene-badge">当前场景</span>
+                </div>
+                <button type="button" class="mc-custom-art-close" id="btn-close-custom-art" aria-label="关闭定制重绘面板" title="关闭 (Esc)">✕</button>
+              </header>
+
+              <div class="mc-custom-art-body">
+                <!-- 可操作中文警告条（模型拒答/失败 或 NAI Curated NSFW 提示） -->
+                <div class="mc-custom-art-warning" id="scene-custom-art-warning-banner" role="alert" hidden></div>
+
+                <!-- 3 档提示词策略模式 -->
+                <div class="mc-custom-art-group">
+                  <span class="mc-custom-art-label">提示词模式</span>
+                  <div class="mc-custom-mode-seg mc-custom-mode-seg-3" id="scene-custom-prompt-mode-seg" role="group" aria-label="提示词模式">
+                    <button type="button" class="mc-custom-mode-btn is-active" id="btn-prompt-mode-blend" data-prompt-mode="blend_scene" aria-pressed="true">
+                      智能融合场景
+                    </button>
+                    <button type="button" class="mc-custom-mode-btn" id="btn-prompt-mode-priority" data-prompt-mode="custom_priority" aria-pressed="false">
+                      仅按需求重绘
+                    </button>
+                    <button type="button" class="mc-custom-mode-btn" id="btn-prompt-mode-raw-nai" data-prompt-mode="raw_nai_tags" aria-pressed="false">
+                      原生 NAI 标签直通
+                    </button>
+                  </div>
+                </div>
+
+                <!-- 自然语言画面需求 -->
+                <div class="mc-custom-art-group">
+                  <div class="mc-custom-art-label-row">
+                    <label class="mc-custom-art-label" for="scene-custom-note">画面需求描述</label>
+                    <span class="mc-custom-art-counter" id="scene-custom-note-count">0 / 500</span>
+                  </div>
+                  <textarea
+                    class="mc-custom-art-textarea"
+                    id="scene-custom-note"
+                    rows="3"
+                    maxlength="500"
+                    placeholder="例如：换成黄昏逆光、窗外飘细雪、镜头拉远一点露出整架钢琴…"
+                  ></textarea>
+                  <div class="mc-custom-art-chips" id="scene-custom-art-chips" role="group" aria-label="快捷氛围与构图标签">
+                    <button type="button" class="mc-custom-chip" data-quick-chip="dusk_backlight" aria-pressed="false">黄昏逆光</button>
+                    <button type="button" class="mc-custom-chip" data-quick-chip="window_precip" aria-pressed="false">窗外飘雪/细雨</button>
+                    <button type="button" class="mc-custom-chip" data-quick-chip="wide_distance" aria-pressed="false">拉远景别</button>
+                    <button type="button" class="mc-custom-chip" data-quick-chip="close_up" aria-pressed="false">近景特写</button>
+                    <button type="button" class="mc-custom-chip" data-quick-chip="warm_indoor" aria-pressed="false">暖黄室内光</button>
+                    <button type="button" class="mc-custom-chip" data-quick-chip="clean_comp" aria-pressed="false">精简构图</button>
+                  </div>
+                </div>
+
+                <!-- 生成模式双段切换 -->
+                <div class="mc-custom-art-group">
+                  <span class="mc-custom-art-label">重绘方式</span>
+                  <div class="mc-custom-mode-seg" id="scene-custom-mode-seg" role="group" aria-label="场景重绘方式">
+                    <button type="button" class="mc-custom-mode-btn is-active" id="btn-scene-mode-generate" data-scene-art-mode="generate" aria-pressed="true">
+                      按需求重绘（文生图）
+                    </button>
+                    <button type="button" class="mc-custom-mode-btn" id="btn-scene-mode-edit" data-scene-art-mode="edit" aria-pressed="false">
+                      基于当前图微调（编图）
+                    </button>
+                  </div>
+                  <p class="mc-custom-art-subnote" id="scene-custom-edit-hint">正在检测当前生图后端的编图支持状态…</p>
+                </div>
+
+                <!-- 画幅比例选择 -->
+                <div class="mc-custom-art-group">
+                  <span class="mc-custom-art-label">画幅比例</span>
+                  <div class="mc-custom-ratio-group" id="scene-custom-ratio-group" role="group" aria-label="画面比例">
+                    <button type="button" class="mc-custom-ratio-btn is-active" data-art-ratio="16:9" aria-pressed="true">16:9</button>
+                    <button type="button" class="mc-custom-ratio-btn" data-art-ratio="3:2" aria-pressed="false">3:2</button>
+                    <button type="button" class="mc-custom-ratio-btn" data-art-ratio="4:3" aria-pressed="false">4:3</button>
+                    <button type="button" class="mc-custom-ratio-btn" data-art-ratio="1:1" aria-pressed="false">1:1</button>
+                    <button type="button" class="mc-custom-ratio-btn" data-art-ratio="3:4" aria-pressed="false">3:4</button>
+                  </div>
+                </div>
+
+                <!-- 收录与润色开关 -->
+                <div class="mc-custom-art-toggles">
+                  <label class="mc-custom-toggle-row" for="scene-custom-save-album">
+                    <input type="checkbox" class="mc-custom-toggle-cb" id="scene-custom-save-album" checked />
+                    <span class="mc-custom-toggle-copy">
+                      <strong>同步收录进陪伴「产出图库」</strong>
+                      <small id="scene-custom-save-album-hint">每次定制重绘均以独立版本收录，可在陪伴小屋「产出图库」检索</small>
+                    </span>
+                  </label>
+                  <label class="mc-custom-toggle-row" for="scene-custom-llm-refine">
+                    <input type="checkbox" class="mc-custom-toggle-cb" id="scene-custom-llm-refine" checked />
+                    <span class="mc-custom-toggle-copy">
+                      <strong>智能润色中文画面需求</strong>
+                      <small id="scene-custom-llm-hint">自动将中文需求转译为纯净视觉词，不泄露元指令</small>
+                    </span>
+                  </label>
+                  <!-- 就地切换 T2I 提示词润色模型 -->
+                  <div class="mc-custom-llm-inline-row" id="scene-custom-llm-row-wrap">
+                    <select class="mc-custom-inline-select" id="scene-custom-llm-provider" aria-label="场景提示词润色模型">
+                      <option value="">跟随默认 / 任务路由</option>
+                    </select>
+                    <button type="button" class="mc-custom-mini-btn" id="btn-scene-llm-set-default" title="将当前选中模型保存为地图默认场景提示词模型">设为默认</button>
+                    <button type="button" class="mc-custom-mini-btn is-link" id="btn-scene-llm-route-link" title="前往「设置 → 模型配置」查看或配置任务模型路由">↗ 任务模型路由</button>
+                  </div>
+                </div>
+
+                <!-- 原生 NAI 标签 / 负向词 UC & NAI 模型覆盖 -->
+                <div class="mc-custom-art-group mc-custom-nai-extras" id="scene-custom-nai-extras" hidden>
+                  <div class="mc-custom-art-label-row">
+                    <label class="mc-custom-art-label" for="scene-custom-negative-prompt">负向提示词（UC / Negative Prompt，可选）</label>
+                  </div>
+                  <textarea
+                    class="mc-custom-art-textarea mc-custom-art-mono"
+                    id="scene-custom-negative-prompt"
+                    rows="2"
+                    maxlength="1200"
+                    placeholder="可选：lowres, bad anatomy, bad hands, blurry, text, watermark..."
+                  ></textarea>
+                  <div class="mc-custom-nai-model-row">
+                    <label class="mc-custom-art-label" for="scene-custom-nai-model" style="margin:0;white-space:nowrap;">NAI 模型</label>
+                    <select class="mc-custom-inline-select" id="scene-custom-nai-model" aria-label="NAI 绘图模型覆盖">
+                      <option value="">跟随 NAI 插件设置</option>
+                      <option value="nai-diffusion-5-curated">NovelAI V5 Curated · 清爽日常推荐</option>
+                      <option value="nai-diffusion-5-full">NovelAI V5 Full · 全量精细</option>
+                      <option value="nai-diffusion-4-5-curated">NovelAI V4.5 Curated · 清爽日常</option>
+                      <option value="nai-diffusion-4-5-full">NovelAI V4.5 Full · 全量精细</option>
+                      <option value="nai-diffusion-4-curated">NovelAI V4 Curated · 清爽经典</option>
+                      <option value="nai-diffusion-4-full">NovelAI V4 Full · 全量经典</option>
+                    </select>
+                  </div>
+                </div>
+
+                <!-- 可选留影备注 -->
+                <div class="mc-custom-art-group">
+                  <label class="mc-custom-art-label" for="scene-custom-caption">留影备注（可选）</label>
+                  <input
+                    type="text"
+                    class="mc-custom-art-input"
+                    id="scene-custom-caption"
+                    maxlength="80"
+                    placeholder="例如：下雪的黄昏一起听琴（写入旅途手账与图库备注）"
+                  />
+                </div>
+
+                <!-- 默认折叠：高级最终生图提示词预览与微调 -->
+                <details class="mc-custom-art-advanced" id="scene-custom-prompt-details">
+                  <summary class="mc-custom-art-adv-summary">
+                    <span>高级：查看/微调最终生图提示词</span>
+                    <span class="mc-custom-prompt-badge" id="scene-custom-prompt-badge">自动拼接</span>
+                  </summary>
+                  <div class="mc-custom-art-adv-body">
+                    <div class="mc-custom-art-adv-bar">
+                      <button type="button" class="mc-custom-mini-btn" id="btn-refresh-prompt-preview">↻ 刷新预览</button>
+                      <button type="button" class="mc-custom-mini-btn" id="btn-reset-prompt-override" hidden>恢复自动拼接</button>
+                    </div>
+                    <textarea
+                      class="mc-custom-art-textarea mc-custom-art-mono"
+                      id="scene-custom-prompt-override"
+                      rows="4"
+                      maxlength="2200"
+                      placeholder="展开后将自动加载最终生图提示词，可直接微调…"
+                    ></textarea>
+                  </div>
+                </details>
+              </div>
+
+              <footer class="mc-custom-art-foot">
+                <p class="mc-custom-art-inline-msg" id="scene-custom-art-inline-msg" hidden></p>
+                <div class="mc-custom-art-foot-row">
+                  <span class="mc-custom-art-kbd-hint">Ctrl+Enter 绘景 · Esc 关闭</span>
+                  <button type="button" class="mc-btn mc-btn-primary mc-custom-art-submit" id="btn-submit-custom-art">
+                    ✨ 开始定制绘景
+                  </button>
+                </div>
+              </footer>
+            </section>
+
+            <!-- 植物明信片前景（未生图时展示真实头像明信片，生成 AI 场景图后全幅展示画作） -->
+            <div class="mc-scene-character-layer" id="scene-character-layer"></div>
+
+            <!-- 纯净赏图模式右下轻巧退出胶囊 -->
+            <div class="mc-scene-pure-exit" id="scene-pure-exit-pill" hidden>
+              <button type="button" class="mc-scene-glass-btn" id="btn-scene-pure-lightbox" title="打开高清全屏赏图灯箱（支持滚轮缩放与下载原图）">🔍 大图</button>
+              <button type="button" class="mc-scene-glass-btn is-active" id="btn-scene-pure-exit">✕ 退出赏图</button>
+            </div>
+
+            <!-- 构图裁剪调节浮条 -->
+            <div class="mc-scene-crop-bar" id="scene-crop-bar" hidden>
+              <span class="mc-crop-readout" id="scene-crop-readout">焦点 50% · 22% · 1.00×</span>
+              <label class="mc-crop-zoom-wrap">
+                <span>缩放</span>
+                <input type="range" id="scene-crop-zoom-slider" min="1.0" max="1.6" step="0.02" value="1.0" />
+              </label>
+              <div class="mc-crop-bar-actions">
+                <button type="button" class="mc-btn mc-btn-sm mc-btn-ghost" id="btn-scene-crop-reset">重置默认</button>
+                <button type="button" class="mc-btn mc-btn-sm" id="btn-scene-crop-cancel">取消</button>
+                <button type="button" class="mc-btn mc-btn-sm mc-btn-primary" id="btn-scene-crop-save">💾 保存构图</button>
+              </div>
+            </div>
+
+            <!-- 底部轻盈 Galgame 磨砂叙事条 -->
+            <div class="mc-vn-dialogue-dock">
+              <div class="mc-vn-card">
+                <div class="mc-vn-card-head">
+                  <div class="mc-vn-speaker-group">
+                    <span class="mc-vn-avatar" id="vn-speaker-avatar" aria-hidden="true">伴</span>
+                    <span class="mc-vn-name-pill" id="vn-speaker-name">你的伙伴</span>
+                    <button type="button" class="mc-badge mc-badge-accent mc-mood-pill-btn" id="vn-mood-pill" title="点击查看实时陪伴心情详情">专注</button>
+                    <span class="mc-vn-presence-tag" id="vn-presence-status">正在悄悄看</span>
+                    <span class="mc-chat-bind-badge" id="vn-chat-bind-badge" hidden>🔗 已自动绑定私聊会话</span>
+                  </div>
+                  <div class="mc-action-row" style="margin-top: 0;">
+                    <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-vn-presence-cta">🚶 过去陪伴</button>
+                    <button type="button" class="mc-btn mc-btn-quiet mc-btn-sm" id="btn-scene-sync-qq" title="将当前地点、天气与同行状态推送至陪伴插件，回到私聊窗口即可自然接续此场景">💬 同步到私聊</button>
+                  </div>
+                </div>
+                <div class="mc-vn-speech" id="vn-speech-text">正在加载当前场景氛围…</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 严格 place_id 隔离的场景记录右侧滑出抽屉（叠层展开，绝不挤压画幅） -->
+          <aside class="mc-scene-drawer is-collapsed" id="scene-drawer" aria-label="当前地点场景记录">
+            <div class="mc-scene-drawer-head">
+              <h2 class="mc-card-title" id="scene-drawer-title">当前地点 · 场景记录</h2>
+              <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" id="btn-close-scene-drawer" aria-label="收起场景记录">✕</button>
+            </div>
+            <div class="mc-scene-drawer-tabs" role="tablist">
+              <button type="button" class="mc-scene-drawer-tab is-active" data-scene-tab="logs">场景记录</button>
+              <button type="button" class="mc-scene-drawer-tab" data-scene-tab="photos">地点照片</button>
+              <button type="button" class="mc-scene-drawer-tab" data-scene-tab="memories">记忆胶囊</button>
+            </div>
+            <div class="mc-scene-drawer-body" id="scene-drawer-body"></div>
+          </aside>
+        </section>
+
+        <!-- ==================== 视图 3：🏠 室内空间 (2D 绘本户型图 / 软装布置工坊) ==================== -->
+        <section class="mc-view mc-indoor-view" id="view-indoor" aria-label="室内空间与平面微缩">
+          <div class="mc-indoor-studio-shell" id="indoor-studio-shell">
+            <div class="mc-indoor-mode-header" id="indoor-mode-header"></div>
+            <div class="mc-indoor-stage-body" id="indoor-stage-body">
+              <div class="mc-indoor-wrap" id="indoor-renderer-root"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- ==================== 移动端 360px 可拖拽吸附 Bottom Sheet ==================== -->
+    <section class="mc-mobile-sheet" id="mobile-sheet" data-snap="peek" aria-label="移动端状态与快捷操作">
+      <div class="mc-sheet-handle-area" id="mobile-sheet-handle">
+        <div class="mc-sheet-pill" aria-hidden="true"></div>
+        <div class="mc-sheet-header-row">
+          <div style="min-width: 0;">
+            <div class="mc-sheet-place-title" id="sheet-place-title">当前地点</div>
+            <div class="mc-hint" id="sheet-weather-line">同步中…</div>
+          </div>
+          <span class="mc-badge mc-badge-accent" id="sheet-mood-badge">专注</span>
+        </div>
+      </div>
+      <div class="mc-sheet-scroll" id="mobile-sheet-body">
+        <p class="mc-sheet-quote" id="sheet-status-quote">正在同步当前环境氛围…</p>
+        <!-- 移动端/平板/Android 晴雨天光共鸣带（仅私聊可见，群聊自动隐藏） -->
+        <div class="mc-mobile-dual-city-resonance" id="mobile-dual-city-resonance" hidden></div>
+        <!-- 移动端 360px 实时手机同步条（仅私聊主人可见，群聊严格隐藏） -->
+        <div class="mc-mobile-user-strip" id="mobile-user-live-strip" hidden>
+          <div class="mc-mobile-user-head">
+            <span class="mc-mobile-user-place" id="mobile-user-place-line">同步中…</span>
+            <span class="mc-badge mc-badge-ok" id="mobile-user-precision-badge">城区级</span>
+          </div>
+          <div class="mc-weather-compare" id="mobile-weather-compare" hidden></div>
+          <div class="mc-user-hud-chips" id="mobile-user-hud-chips"></div>
+        </div>
+        <div class="mc-sheet-actions">
+          <button type="button" class="mc-btn mc-btn-primary" id="sheet-btn-join">🚶 过去陪伴</button>
+          <button type="button" class="mc-btn" id="sheet-btn-observe">👀 悄悄看</button>
+          <button type="button" class="mc-btn mc-btn-quiet" id="sheet-btn-scene">🖼️ 此刻场景</button>
+        </div>
+        <div class="mc-sheet-chips" id="sheet-quick-chips"></div>
+        <div class="mc-card" style="padding: 10px;">
+          <div class="mc-card-head" style="margin-bottom: 6px;">
+            <strong style="font-size: 13px;">🚆 下一站路线</strong>
+          </div>
+          <div class="mc-dest-list" id="sheet-dest-list"></div>
+        </div>
+        <div class="mc-card" style="padding: 10px;">
+          <div class="mc-card-head" style="margin-bottom: 6px;">
+            <strong style="font-size: 13px;">🕰️ 今日轨迹</strong>
+          </div>
+          <div class="mc-timeline-list" id="sheet-timeline-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== v3.3.0 全画布「世界与家装工坊」工作台 (严格默认收起!) ==================== -->
+    <div class="mc-drawer-backdrop" id="workshop-backdrop"></div>
+    <aside class="mc-workshop-drawer" id="workshop-drawer" aria-label="世界与家装工坊" aria-hidden="true">
+      <div class="mc-drawer-head">
+        <div>
+          <h2 class="mc-card-title">🛠️ 世界与家装工坊</h2>
+          <p class="mc-hint">只读沙盒预览世界模板、多方案存档切换、历史回档点与户型软装精编</p>
+        </div>
+        <div class="mc-ws-studio-tabs" role="tablist" aria-label="世界与家装工坊分区">
+          <button type="button" class="mc-ws-studio-tab" role="tab" aria-selected="false" data-ws-studio-tab="saves">💾 我的方案存档</button>
+          <button type="button" class="mc-ws-studio-tab is-active" role="tab" aria-selected="true" data-ws-studio-tab="templates">🎨 世界模板画廊</button>
+          <button type="button" class="mc-ws-studio-tab" role="tab" aria-selected="false" data-ws-studio-tab="builder">🏠 户型与软装工坊</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-workshop-open-skills" title="查看并逐项开关全部 15 个内置地图对话技能工具">🧩 内置技能</button>
+          <button type="button" class="mc-btn mc-btn-sm" id="btn-close-workshop" aria-label="关闭世界与家装工坊">✕ 返回地图</button>
+        </div>
+      </div>
+      <div class="mc-drawer-body">
+        <!-- 分区 1：我的方案存档 + 历史回档时间轴 -->
+        <div class="mc-ws-pane" data-ws-studio-pane="saves" hidden>
+          <section class="mc-card">
+            <div class="mc-card-head">
+              <h3 class="mc-card-title">💾 保存当前世界为独立方案存档</h3>
+              <button type="button" class="mc-btn mc-btn-xs" id="btn-ws-refresh-snapshots">↻ 刷新列表</button>
+            </div>
+            <form id="ws-save-slot-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <input type="text" class="mc-input" id="ws-save-slot-name" placeholder="给当前方案起个名字（例如：冬日暖金公寓）" style="flex:1 1 220px;" />
+              <input type="text" class="mc-input" id="ws-save-slot-note" placeholder="备注（可选，记录此刻布置与地点）" style="flex:1 1 220px;" />
+              <button type="submit" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-ws-save-slot">💾 保存当前方案</button>
+            </form>
+          </section>
+
+          <section class="mc-card">
+            <div class="mc-card-head">
+              <h3 class="mc-card-title">🗂️ 已保存方案存档（多方案无损切换）</h3>
+              <span class="mc-badge mc-badge-ok">完整保留房间与位置</span>
+            </div>
+            <div class="mc-ws-slot-grid" id="ws-manual-slots-grid"></div>
+          </section>
+
+          <section class="mc-card">
+            <div class="mc-card-head">
+              <h3 class="mc-card-title">⏪ 历史回档点（自动保留最近 20 次变更前快照）</h3>
+              <span class="mc-badge">一键原子回档</span>
+            </div>
+            <div class="mc-ws-slot-grid" id="ws-auto-rollback-grid"></div>
+          </section>
+        </div>
+
+        <!-- 分区 2：世界模板画廊（左：模板网格 + 人设生成；右：只读实时沙盒预览） -->
+        <div class="mc-ws-pane" data-ws-studio-pane="templates">
+          <div class="mc-ws-gallery-split">
+            <div style="display:flex;flex-direction:column;gap:16px;">
+              <section class="mc-card">
+                <div class="mc-card-head">
+                  <h3 class="mc-card-title">🎨 7 套通用世界模板画廊</h3>
+                  <span class="mc-badge mc-badge-ok">点击只读预览 · 零误覆盖</span>
+                </div>
+                <p class="mc-hint">点击任意模板卡片将在右侧展开实时沙盒预览（不写入数据库），确认后再选择「新建独立方案」或「仅套用室内户型」。</p>
+                <div class="mc-template-grid" id="workshop-template-grid"></div>
+              </section>
+
+              <section class="mc-card">
+                <div class="mc-card-head">
+                  <h3 class="mc-card-title">✨ 一键按人设生成专属世界</h3>
+                  <span class="mc-badge">生成前自动留回档点</span>
+                </div>
+                <p class="mc-hint" id="persona-gen-connected-hint">输入伙伴的性格、居住城市或理想世界描述，自动生成专属地标、室内户型与路线。</p>
+                <form class="mc-persona-gen-box" id="persona-world-form" style="margin-top: 8px;">
+                  <textarea class="mc-textarea" id="persona-world-input" placeholder="例如：喜欢看海与画插画的温柔伙伴，住在带落地窗画室和观景露台的海边木屋，附近有老书店、灯塔步道与手作咖啡馆…（若已连接陪伴插件可留空自动读取人设）"></textarea>
+                  <div class="mc-persona-status-row">
+                    <select class="mc-select" id="persona-world-mode" style="max-width: 185px;">
+                      <option value="">自动判断世界风格</option>
+                      <option value="real">真实地球坐标世界</option>
+                      <option value="custom">手绘插画架空世界</option>
+                    </select>
+                    <button type="submit" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-generate-from-persona">✨ 一键生成专属世界</button>
+                  </div>
+                </form>
+              </section>
+            </div>
+
+            <aside class="mc-ws-sandbox-pane" id="ws-template-sandbox-pane" aria-label="世界模板只读沙盒预览">
+              <p class="mc-hint">点击左侧任意世界模板卡片，在此查看只读沙盒地图、地标清单与配套房间。</p>
+            </aside>
+          </div>
+        </div>
+
+        <!-- 分区 3：户型与软装工坊（世界切换 / 熟知度 / 多楼层室内编辑 / 地标管理 / 导入导出） -->
+        <div class="mc-ws-pane" data-ws-studio-pane="builder" hidden>
+          <div class="mc-ws-studio-grid-2">
+            <div style="display:flex;flex-direction:column;gap:16px;">
+              <section class="mc-card" id="workshop-indoor-studio-card">
+                <div class="mc-card-head">
+                  <h3 class="mc-card-title">多楼层、地板材质与智能软装</h3>
+                  <span class="mc-badge mc-badge-ok">实时生效</span>
+                </div>
+                <div id="workshop-indoor-studio-host"></div>
+              </section>
+
+              <section class="mc-card" id="workshop-familiarity-card">
+                <div id="workshop-familiarity-host"></div>
+              </section>
+
+              <section class="mc-card">
+                <div class="mc-card-head">
+                  <h3 class="mc-card-title">🌍 已载入世界列表与快捷工具</h3>
+                </div>
+                <div class="mc-field">
+                  <label class="mc-label" for="workshop-world-select">当前激活世界</label>
+                  <select class="mc-select" id="workshop-world-select"></select>
+                </div>
+                <div class="mc-action-row">
+                  <button type="button" class="mc-btn mc-btn-sm" id="btn-open-ai-builder">🪄 快速对话建世界</button>
+                  <button type="button" class="mc-btn mc-btn-sm" id="btn-open-preview-gate">📱 手机视图预览</button>
+                </div>
+              </section>
+
+              <section class="mc-card">
+                <div class="mc-card-head">
+                  <h3 class="mc-card-title">📐 手绘地图节点与路线编辑</h3>
+                </div>
+                <p class="mc-hint" style="margin-bottom: 8px;">开启后可在手绘矢量地图中直接拖拽节点微调坐标，或依次点击两个地点连接路线。</p>
+                <div class="mc-action-row" style="margin-top: 0;">
+                  <button type="button" class="mc-btn mc-btn-sm" id="btn-toggle-drag-edit">✋ 开启拖拽编辑</button>
+                  <button type="button" class="mc-btn mc-btn-sm" id="btn-toggle-connect-mode">🔗 连接路线模式</button>
+                </div>
+              </section>
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:16px;">
+              <section class="mc-card">
+                <div class="mc-card-head">
+                  <h3 class="mc-card-title">🔎 搜索地标与地址</h3>
+                </div>
+                <form id="poi-search-form" style="display: flex; gap: 6px;">
+                  <input type="text" class="mc-input" id="poi-search-input" placeholder="搜索城市、咖啡馆、公园或书店…" />
+                  <button type="submit" class="mc-btn mc-btn-sm">搜索</button>
+                </form>
+                <div class="mc-dest-list" id="poi-search-results" style="margin-top: 8px;"></div>
+              </section>
+
+              <section class="mc-card">
+                <div class="mc-card-head">
+                  <h3 class="mc-card-title">📍 新增 / 编辑地点</h3>
+                  <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" id="btn-reset-place-form">清空</button>
+                </div>
+                <form id="workshop-place-form" style="display: flex; flex-direction: column; gap: 8px;">
+                  <input type="hidden" id="place-form-id" />
+                  <div class="mc-field">
+                    <label class="mc-label" for="place-form-name">地点名称</label>
+                    <input type="text" class="mc-input" id="place-form-name" required placeholder="例如：海风旧书店" />
+                  </div>
+                  <div class="mc-grid-2">
+                    <div class="mc-field">
+                      <label class="mc-label" for="place-form-city">所属城市 / 区域</label>
+                      <input type="text" class="mc-input" id="place-form-city" placeholder="晨光海滨城" />
+                    </div>
+                    <div class="mc-field">
+                      <label class="mc-label" for="place-form-kind">地标类别</label>
+                      <select class="mc-select" id="place-form-kind">
+                        <option value="landmark">地标</option>
+                        <option value="home">住所 / 寓所</option>
+                        <option value="studio">画室 / 工作室</option>
+                        <option value="cafe">咖啡馆</option>
+                        <option value="teahouse">茶室</option>
+                        <option value="park">公园 / 花园</option>
+                        <option value="bookstore">书店 / 图书馆</option>
+                        <option value="station">车站</option>
+                        <option value="airport">机场</option>
+                        <option value="hotel">旅舍 / 酒店</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="mc-grid-2">
+                    <div class="mc-field">
+                      <label class="mc-label" for="place-form-lat">纬度 / 画布 X</label>
+                      <input type="number" step="any" class="mc-input" id="place-form-lat" placeholder="31.230" />
+                    </div>
+                    <div class="mc-field">
+                      <label class="mc-label" for="place-form-lng">经度 / 画布 Y</label>
+                      <input type="number" step="any" class="mc-input" id="place-form-lng" placeholder="121.474" />
+                    </div>
+                  </div>
+                  <div class="mc-field">
+                    <label class="mc-label" for="place-form-summary">地点简介</label>
+                    <textarea class="mc-textarea" id="place-form-summary" placeholder="描述这里的环境氛围与故事记忆…"></textarea>
+                  </div>
+                  <div class="mc-action-row" style="margin-top: 2px;">
+                    <button type="submit" class="mc-btn mc-btn-primary mc-btn-sm">保存地点</button>
+                    <button type="button" class="mc-btn mc-btn-danger mc-btn-sm" id="btn-delete-place" hidden>删除地点</button>
+                  </div>
+                </form>
+              </section>
+
+              <section class="mc-card">
+                <div class="mc-card-head">
+                  <h3 class="mc-card-title">📋 世界地点清单</h3>
+                  <span class="mc-badge" id="workshop-place-count">0 处</span>
+                </div>
+                <div class="mc-dest-list" id="workshop-place-list"></div>
+              </section>
+
+              <section class="mc-card">
+                <div class="mc-card-head">
+                  <h3 class="mc-card-title">📦 世界文件导入与导出</h3>
+                </div>
+                <p class="mc-hint" style="margin-bottom: 8px;">导出当前世界分享给朋友，或导入他人创作的世界文件与地图压缩包（导入前自动创建回档点）。</p>
+                <div class="mc-action-row" style="margin-top: 0; flex-wrap: wrap;">
+                  <button type="button" class="mc-btn mc-btn-sm mc-btn-primary" id="btn-export-world-json">⬇️ 导出世界文件</button>
+                  <label class="mc-btn mc-btn-sm" style="cursor: pointer;">
+                    ⬆️ 导入世界文件
+                    <input type="file" id="input-import-world-json" accept=".json,application/json" hidden />
+                  </label>
+                  <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-export-worldpack">⬇️ 导出压缩包</button>
+                  <label class="mc-btn mc-btn-sm mc-btn-quiet" style="cursor: pointer;">
+                    ⬆️ 导入压缩包
+                    <input type="file" id="input-import-worldpack" accept=".zip,.worldpack.zip" hidden />
+                  </label>
+                </div>
+              </section>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ==================== 模态窗 0：模板应用影响摘要确认弹窗 (零误覆盖安全阀) ==================== -->
+    <div class="mc-modal-backdrop" id="modal-world-apply-confirm" role="dialog" aria-modal="true" aria-labelledby="ws-apply-confirm-title">
+      <div class="mc-modal mc-modal-card">
+        <div class="mc-modal-head mc-modal-header">
+          <h2 id="ws-apply-confirm-title">🛡️ 应用世界方案 · 影响确认</h2>
+          <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" data-close-modal="modal-world-apply-confirm" aria-label="关闭">✕</button>
+        </div>
+        <div class="mc-modal-body">
+          <div class="mc-fuse-card" id="ws-apply-impact-summary"></div>
+          <div class="mc-field">
+            <span class="mc-label">选择安全应用方式</span>
+            <label class="mc-ws-mode-option is-selected" data-apply-mode="new_profile">
+              <input type="radio" name="ws-apply-mode" value="new_profile" checked />
+              <div>
+                <strong>1. 新建独立方案存档（安全默认 · 零覆盖）</strong>
+                <div class="mc-hint">将模板存为独立世界方案，不覆盖当前世界，也不会擅自移走伙伴位置。</div>
+              </div>
+            </label>
+            <div class="mc-fuse-card" id="ws-apply-opt-new-profile">
+              <div class="mc-field">
+                <label class="mc-label" for="ws-apply-profile-name">新方案存档名称</label>
+                <input type="text" class="mc-input" id="ws-apply-profile-name" />
+              </div>
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                <input type="checkbox" id="ws-apply-move-char" />
+                <span class="mc-hint">同时立即切换到新方案并进入其起点位置（默认关闭以保护当前行程）</span>
+              </label>
+            </div>
+
+            <label class="mc-ws-mode-option" data-apply-mode="indoor_only">
+              <input type="radio" name="ws-apply-mode" value="indoor_only" />
+              <div>
+                <strong>2. 仅套用室内户型与软装风格</strong>
+                <div class="mc-hint">仅替换选定建筑的室内房间与风格，当前世界地图、地标与伙伴城市 100% 保持不变。</div>
+              </div>
+            </label>
+            <div class="mc-fuse-card" id="ws-apply-opt-indoor-only" hidden>
+              <div class="mc-field">
+                <label class="mc-label" for="ws-apply-indoor-target">选择要更新户型的建筑地点</label>
+                <select class="mc-select" id="ws-apply-indoor-target"></select>
+              </div>
+            </div>
+
+            <label class="mc-ws-mode-option" data-apply-mode="switch_world">
+              <input type="radio" name="ws-apply-mode" value="switch_world" />
+              <div>
+                <strong>3. 切换活跃世界</strong>
+                <div class="mc-hint">将当前活跃世界切换为该模板（切换前自动保存完整回档点）。</div>
+              </div>
+            </label>
+            <div class="mc-fuse-card" id="ws-apply-opt-switch-world" hidden>
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                <input type="checkbox" id="ws-apply-keep-loc" checked />
+                <span class="mc-hint">保留伙伴当前坐标与状态摘要（取消勾选则直接前往模板起点）</span>
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="mc-modal-foot mc-modal-footer">
+          <button type="button" class="mc-btn" data-close-modal="modal-world-apply-confirm">取消</button>
+          <button type="button" class="mc-btn mc-btn-primary" id="btn-confirm-apply-template">✨ 确认应用此方案</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 模态窗 1：对话建世界 ==================== -->
+    <div class="mc-modal-backdrop" id="modal-ai-builder" role="dialog" aria-modal="true" aria-labelledby="ai-builder-title">
+      <div class="mc-modal mc-modal-card">
+        <div class="mc-modal-head mc-modal-header">
+          <h2 id="ai-builder-title">✨ 对话式创建新世界</h2>
+          <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" data-close-modal="modal-ai-builder" aria-label="关闭">✕</button>
+        </div>
+        <form id="ai-builder-form">
+          <div class="mc-modal-body">
+            <div class="mc-field">
+              <label class="mc-label" for="ai-builder-prompt">用一句话描述你想去的世界、城市或理想居所</label>
+              <textarea class="mc-textarea" id="ai-builder-prompt" required placeholder="例如：帮我建一个北海道小樽海边木屋与旧运河书店、玻璃工坊、雪夜电车站的自设小镇世界，风格温暖安静。"></textarea>
+            </div>
+            <div class="mc-grid-2">
+              <div class="mc-field">
+                <label class="mc-label" for="ai-builder-mode">世界模式</label>
+                <select class="mc-select" id="ai-builder-mode">
+                  <option value="custom">手绘插画矢量世界</option>
+                  <option value="real">真实地球坐标世界</option>
+                </select>
+              </div>
+              <div class="mc-field">
+                <label class="mc-label" for="ai-builder-theme">初始视觉主题</label>
+                <select class="mc-select" id="ai-builder-theme">
+                  <option value="dawn">晨雾（浅暖纸感）</option>
+                  <option value="courtyard">庭院（日间草绿）</option>
+                  <option value="dusk">暮色（暖琥珀陶土）</option>
+                  <option value="night">夜读（靛蓝月白）</option>
+                  <option value="walnut">深林（胡桃木深调）</option>
+                  <option value="contrast">高对比（纯白清晰）</option>
+                </select>
+              </div>
+            </div>
+            <p class="mc-hint">零门槛：自动解析描述并生成地点、路线与室内居所。</p>
+          </div>
+          <div class="mc-modal-foot mc-modal-footer">
+            <button type="button" class="mc-btn" data-close-modal="modal-ai-builder">取消</button>
+            <button type="submit" class="mc-btn mc-btn-primary" id="btn-submit-ai-builder">生成并进入世界</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- ==================== 模态窗 2：照片灯箱 / 钉真实照片 / 封存记忆 ==================== -->
+    <div class="mc-modal-backdrop" id="modal-photo-lightbox" role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
+      <div class="mc-modal mc-modal-card">
+        <div class="mc-modal-head mc-modal-header">
+          <h2 id="lightbox-title">📷 地点照片钉</h2>
+          <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" data-close-modal="modal-photo-lightbox" aria-label="关闭">✕</button>
+        </div>
+        <div class="mc-modal-body" id="photo-lightbox-body"></div>
+      </div>
+    </div>
+
+    <div class="mc-modal-backdrop" id="modal-add-photo" role="dialog" aria-modal="true" aria-labelledby="add-photo-title">
+      <div class="mc-modal mc-modal-card">
+        <div class="mc-modal-head mc-modal-header">
+          <h2 id="add-photo-title">📷 在地点钉一张照片</h2>
+          <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" data-close-modal="modal-add-photo" aria-label="关闭">✕</button>
+        </div>
+        <form id="add-photo-form">
+          <div class="mc-modal-body">
+            <div class="mc-field">
+              <label class="mc-label" for="photo-place-select">选择地点</label>
+              <select class="mc-select" id="photo-place-select"></select>
+            </div>
+
+            <!-- 快捷实景来源操作 -->
+            <div class="mc-fuse-card">
+              <div class="mc-fuse-head">
+                <span>✨ 快捷获取真实照片</span>
+              </div>
+              <div class="mc-action-row" style="margin-top: 2px;">
+                <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-photo-generate-ai">🎨 调用生图绘制此地照片</button>
+                <button type="button" class="mc-btn mc-btn-sm" id="btn-photo-upload-local">📷 上传本地图片</button>
+                <button type="button" class="mc-btn mc-btn-quiet mc-btn-sm" id="btn-photo-sync-companion">🔄 同步陪伴插件生活照</button>
+                <input type="file" id="photo-local-file" accept="image/png,image/jpeg,image/webp" hidden />
+              </div>
+              <div class="mc-hint" id="photo-upload-preview-note">支持 PNG / JPEG / WebP（≤ 8 MB），或直接同步陪伴插件已有生活照（零额外费用）。</div>
+            </div>
+
+            <div class="mc-field">
+              <label class="mc-label" for="photo-caption-input">照片配文</label>
+              <input type="text" class="mc-input" id="photo-caption-input" required placeholder="记录此刻的光线、天气或心情…" />
+            </div>
+            <div class="mc-field">
+              <label class="mc-label" for="photo-url-input">或填写图片链接（HTTPS 图片地址）</label>
+              <input type="url" class="mc-input" id="photo-url-input" placeholder="https://..." />
+            </div>
+          </div>
+          <div class="mc-modal-foot mc-modal-footer">
+            <button type="button" class="mc-btn" data-close-modal="modal-add-photo">取消</button>
+            <button type="submit" class="mc-btn mc-btn-primary" id="btn-submit-add-photo">钉到地图上</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="mc-modal-backdrop" id="modal-add-memory" role="dialog" aria-modal="true" aria-labelledby="add-memory-title">
+      <div class="mc-modal mc-modal-card">
+        <div class="mc-modal-head mc-modal-header">
+          <h2 id="add-memory-title">💌 封存地点记忆胶囊</h2>
+          <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" data-close-modal="modal-add-memory" aria-label="关闭">✕</button>
+        </div>
+        <form id="add-memory-form">
+          <div class="mc-modal-body">
+            <div class="mc-field">
+              <label class="mc-label" for="memory-place-select">关联地点</label>
+              <select class="mc-select" id="memory-place-select"></select>
+            </div>
+            <div class="mc-field">
+              <label class="mc-label" for="memory-title-input">记忆标题</label>
+              <input type="text" class="mc-input" id="memory-title-input" required placeholder="例如：冬夜雪停前的约定" />
+            </div>
+            <div class="mc-field">
+              <label class="mc-label" for="memory-content-input">记忆正文</label>
+              <textarea class="mc-textarea" id="memory-content-input" required placeholder="写下与这个地点相连的对话、约会或片段…"></textarea>
+            </div>
+          </div>
+          <div class="mc-modal-foot mc-modal-footer">
+            <button type="button" class="mc-btn" data-close-modal="modal-add-memory">取消</button>
+            <button type="submit" class="mc-btn mc-btn-primary">封存记忆</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- ==================== 模态窗 3：设置面板（可滚动主体 + 固定页头与「保存并应用」页脚） ==================== -->
+    <div class="mc-modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="mc-modal mc-modal-card mc-modal-wide">
+        <div class="mc-modal-head mc-modal-header">
+          <h2 id="settings-title">⚙️ 外观主题、地图模式与个性设置</h2>
+          <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" data-close-modal="modal-settings" aria-label="关闭">✕</button>
+        </div>
+        <form id="settings-form">
+          <div class="mc-modal-body">
+            <div class="mc-field">
+              <span class="mc-label">6 套官方主题（与陪伴小屋完全同源，实时同步 3D 地图、室内空间与场景舞台）</span>
+              <div class="mc-theme-grid" id="settings-theme-grid">
+                <button type="button" class="mc-theme-swatch is-active" data-theme="dawn" data-pick-theme="dawn">
+                  <div class="mc-theme-swatch-head"><strong>晨雾</strong><span class="mc-theme-mode-tag">浅色</span></div>
+                  <span class="mc-hint" style="color: var(--mc-text-soft);">浅暖米白 · 木色纸纹</span>
+                  <div class="mc-theme-dots">
+                    <span class="mc-theme-dot" style="background: var(--mc-canvas);"></span>
+                    <span class="mc-theme-dot" style="background: var(--mc-accent);"></span>
+                    <span class="mc-theme-dot" style="background: var(--mc-window-glow);"></span>
+                  </div>
+                </button>
+                <button type="button" class="mc-theme-swatch" data-theme="courtyard" data-pick-theme="courtyard">
+                  <div class="mc-theme-swatch-head"><strong>庭院</strong><span class="mc-theme-mode-tag">浅色</span></div>
+                  <span class="mc-hint" style="color: var(--mc-text-soft);">清爽草绿 · 日间天光</span>
+                  <div class="mc-theme-dots">
+                    <span class="mc-theme-dot" style="background: var(--mc-canvas);"></span>
+                    <span class="mc-theme-dot" style="background: var(--mc-accent);"></span>
+                    <span class="mc-theme-dot" style="background: var(--mc-ok);"></span>
+                  </div>
+                </button>
+                <button type="button" class="mc-theme-swatch" data-theme="dusk" data-pick-theme="dusk">
+                  <div class="mc-theme-swatch-head"><strong>暮色</strong><span class="mc-theme-mode-tag">浅色</span></div>
+                  <span class="mc-hint" style="color: var(--mc-text-soft);">琥珀陶土 · 傍晚余晖</span>
+                  <div class="mc-theme-dots">
+                    <span class="mc-theme-dot" style="background: var(--mc-canvas);"></span>
+                    <span class="mc-theme-dot" style="background: var(--mc-accent);"></span>
+                    <span class="mc-theme-dot" style="background: var(--mc-window-glow);"></span>
+                  </div>
+                </button>
+                <button type="button" class="mc-theme-swatch" data-theme="night" data-pick-theme="night">
+                  <div class="mc-theme-swatch-head"><strong>夜读</strong><span class="mc-theme-mode-tag">深色</span></div>
+                  <span class="mc-hint" style="color: var(--mc-text-soft);">低照靛蓝 · 月白墨韵</span>
+                  <div class="mc-theme-dots">
+                    <span class="mc-theme-dot" style="background: var(--mc-canvas);"></span>
+                    <span class="mc-theme-dot" style="background: var(--mc-accent);"></span>
+                    <span class="mc-theme-dot" style="background: var(--mc-window-glow);"></span>
+                  </div>
+                </button>
+                <button type="button" class="mc-theme-swatch" data-theme="walnut" data-pick-theme="walnut">
+                  <div class="mc-theme-swatch-head"><strong>深林</strong><span class="mc-theme-mode-tag">深色</span></div>
+                  <span class="mc-hint" style="color: var(--mc-text-soft);">胡桃木作 · 苔绿沉稳</span>
+                  <div class="mc-theme-dots">
+                    <span class="mc-theme-dot" style="background: var(--mc-canvas);"></span>
+                    <span class="mc-theme-dot" style="background: var(--mc-accent);"></span>
+                    <span class="mc-theme-dot" style="background: var(--mc-ok);"></span>
+                  </div>
+                </button>
+                <button type="button" class="mc-theme-swatch" data-theme="contrast" data-pick-theme="contrast">
+                  <div class="mc-theme-swatch-head"><strong>高对比</strong><span class="mc-theme-mode-tag">清晰</span></div>
+                  <span class="mc-hint" style="color: var(--mc-text-soft);">纯白反差 · 强焦点环</span>
+                  <div class="mc-theme-dots">
+                    <span class="mc-theme-dot" style="background: var(--mc-canvas);"></span>
+                    <span class="mc-theme-dot" style="background: var(--mc-accent);"></span>
+                    <span class="mc-theme-dot" style="background: var(--mc-text-strong);"></span>
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            <div class="mc-grid-2">
+              <div class="mc-field">
+                <label class="mc-label" for="settings-engine-tier">真实地球地图模式</label>
+                <select class="mc-select" id="settings-engine-tier">
+                  <option value="auto">自动优选（推荐）</option>
+                  <option value="tier1_maplibre">免费 3D 地图与卫星地球（免密钥·推荐）</option>
+                  <option value="tier2_china_direct">国内直连地图（高德 / 天地图，免代理）</option>
+                  <option value="tier3_cesium_google">谷歌照片级实景 3D（需填密钥）</option>
+                  <option value="tier0_offline">离线轻量手绘地球（断网可用）</option>
+                </select>
+              </div>
+              <div class="mc-field">
+                <label class="mc-label" for="settings-realism">通勤拟真度档位</label>
+                <select class="mc-select" id="settings-realism">
+                  <option value="1">1 · 意境轻享档（默认推荐）</option>
+                  <option value="2">2 · 标准生活档</option>
+                  <option value="3">3 · 硬核拟真档</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- 离线地图包管理（自然地球底图 + 全球/城市离线包 + 本地 .pmtiles / .mbtiles 挂载） -->
+            <div class="mc-fuse-card" id="settings-offline-packs-section"></div>
+
+            <div class="mc-grid-2">
+              <div class="mc-field">
+                <label class="mc-label" for="settings-default-map-style">默认打开的地图样式</label>
+                <select class="mc-select" id="settings-default-map-style">
+                  <option value="3d_buildings">🏛️ 3D 建筑（默认推荐）</option>
+                  <option value="satellite">🛰️ 卫星地球（高清真实影像）</option>
+                  <option value="night">🌙 实景夜景（NASA 黑大理石 + 深色街景）</option>
+                  <option value="vector">🌿 矢量手绘（插画矢量与自定义地图）</option>
+                </select>
+              </div>
+              <div class="mc-field">
+                <label class="mc-label" for="settings-world-familiarity">世界熟知度与防剧透迷雾</label>
+                <select class="mc-select" id="settings-world-familiarity">
+                  <option value="all_known">全部熟知（全图明朗，伙伴熟悉整片区域）</option>
+                  <option value="mostly_known">大致熟知 · 默认（熟悉常去之地，远处轻雾留白）</option>
+                  <option value="fog_explore">未知探索（到站自动点亮，聊天严防剧透未访之处）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="mc-grid-2">
+              <div class="mc-field">
+                <label class="mc-label" for="settings-route-line-mode">路线连线样式（3D 光弧防遮挡）</label>
+                <select class="mc-select" id="settings-route-line-mode">
+                  <option value="arc_3d">✨ 3D 凌空光弧（默认 · 抛物线飞越 3D 建筑屋顶）</option>
+                  <option value="ground_xray">🛣️ 贴地透视路线（柔和半透明 3D 建筑透视街道）</option>
+                  <option value="hover_only">🪄 极简纯净·悬停升弧（平时隐去，悬停路线丝滑升弧）</option>
+                </select>
+              </div>
+              <div class="mc-field">
+                <label class="mc-label" for="btn-replay-onboarding-tour">交互式新手引导</label>
+                <button type="button" class="mc-btn mc-btn-sm" id="btn-replay-onboarding-tour" style="height: 38px; justify-content: center;">
+                  ✨ 重新播放新手引导（6 步导览）
+                </button>
+              </div>
+            </div>
+
+            <!-- 左上角插件图标自定义 -->
+            <div class="mc-fuse-card" id="settings-brand-icon-section">
+              <div class="mc-fuse-head">
+                <span>🏷️ 左上角插件图标</span>
+                <span class="mc-badge" id="settings-brand-icon-badge">内置默认图标</span>
+              </div>
+              <div class="mc-avatar-settings-row">
+                <div class="mc-settings-brand-preview" id="settings-brand-icon-preview" aria-label="插件图标预览">
+                  <img id="settings-brand-icon-img" src="./assets/plugin-icon.png" alt="插件图标预览" />
+                </div>
+                <div class="mc-avatar-settings-controls">
+                  <div class="mc-action-row" style="margin-top: 0;">
+                    <button type="button" class="mc-btn mc-btn-sm mc-btn-primary" id="btn-upload-brand-icon">📤 上传自定义图标</button>
+                    <button type="button" class="mc-btn mc-btn-sm" id="btn-reset-brand-icon">↩ 恢复默认图标</button>
+                    <input type="file" id="settings-brand-icon-file" accept="image/png,image/jpeg,image/webp" hidden />
+                  </div>
+                  <div class="mc-hint" id="settings-brand-icon-status" style="margin-top: 6px;">
+                    支持 PNG / JPEG / WebP（≤ 5 MB），点击左上角图标亦可直达更换；支持本地首帧无闪烁缓存。
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 角色头像设置（自动同步陪伴小屋「自我」角色档案头像 / 自定义上传或链接） -->
+            <div class="mc-fuse-card" id="settings-avatar-section">
+              <div class="mc-fuse-head">
+                <span>🎨 角色头像（优先同步陪伴小屋角色档案）</span>
+                <span class="mc-badge" id="settings-avatar-badge">首字徽章</span>
+              </div>
+              <div class="mc-avatar-settings-row">
+                <div class="mc-settings-avatar-preview" id="settings-avatar-preview" aria-label="伙伴头像预览">伴</div>
+                <div class="mc-avatar-settings-controls">
+                  <div class="mc-field" style="margin-bottom: 6px;">
+                    <label class="mc-label" for="settings-avatar-mode">头像来源模式</label>
+                    <select class="mc-select" id="settings-avatar-mode">
+                      <option value="auto_sync">自动同步陪伴插件角色头像（推荐）</option>
+                      <option value="custom">使用自定义头像（本地上传 / 链接）</option>
+                    </select>
+                  </div>
+                  <div class="mc-action-row" style="margin-top: 0;">
+                    <button type="button" class="mc-btn mc-btn-sm mc-btn-primary" id="btn-sync-avatar">🔄 立即同步头像</button>
+                    <button type="button" class="mc-btn mc-btn-sm" id="btn-upload-avatar">📤 上传本地图片</button>
+                    <input type="file" id="settings-avatar-file" accept="image/png,image/jpeg,image/webp" hidden />
+                  </div>
+                </div>
+              </div>
+              <div class="mc-field" style="margin-top: 4px;">
+                <label class="mc-label" for="settings-avatar-url">自定义头像链接（自定义模式可选，留空优先使用本地上传）</label>
+                <input type="url" class="mc-input" id="settings-avatar-url" placeholder="https://example.com/avatar.png（支持 PNG / JPEG / WebP，上限 5 MB）" />
+              </div>
+              <div class="mc-hint" id="settings-avatar-status">
+                优先自动同步陪伴小屋「自我 → 角色档案」真实头像，并全站统一呈现于地图图钉、室内空间、手绘地图与场景舞台。
+              </div>
+            </div>
+
+            <!-- 用户头像设置（「你」· 3D 地图图钉 & 室内并肩陪伴统一展示） -->
+            <div class="mc-fuse-card" id="settings-user-avatar-section">
+              <div class="mc-fuse-head">
+                <span>👤 用户头像设置（「你」）</span>
+                <span class="mc-badge mc-badge-ok" id="settings-user-avatar-badge">自动同步 QQ 头像</span>
+              </div>
+              <div class="mc-avatar-settings-row">
+                <div class="mc-settings-avatar-preview" id="settings-user-avatar-preview" aria-label="我的头像预览">你</div>
+                <div class="mc-avatar-settings-controls">
+                  <div class="mc-field" style="margin-bottom: 6px;">
+                    <label class="mc-label" for="settings-user-avatar-mode">我的头像显示方式</label>
+                    <select class="mc-select" id="settings-user-avatar-mode">
+                      <option value="auto_qq">自动同步 QQ 头像（默认推荐）</option>
+                      <option value="custom">上传自定义头像</option>
+                      <option value="initials">文字徽标「你」</option>
+                    </select>
+                  </div>
+                  <div class="mc-action-row" style="margin-top: 0;">
+                    <button type="button" class="mc-btn mc-btn-sm mc-btn-primary" id="btn-upload-user-avatar">📤 上传自定义头像</button>
+                    <button type="button" class="mc-btn mc-btn-sm" id="btn-refresh-user-avatar">🔄 刷新同步</button>
+                    <input type="file" id="settings-user-avatar-file" accept="image/png,image/jpeg,image/webp" hidden />
+                  </div>
+                </div>
+              </div>
+              <div class="mc-hint" id="settings-user-avatar-status">
+                默认自动同步你的 QQ 头像，统一呈现在 3D 地图定位与室内并肩陪伴中；不可用时自动优雅回退为「你」文字徽标。
+              </div>
+            </div>
+
+            <!-- 系统代理地址与国内直连白名单 -->
+            <div class="mc-fuse-card" id="settings-proxy-section">
+              <div class="mc-fuse-head">
+                <span>🌐 系统代理地址与国内直连白名单</span>
+                <span class="mc-badge" id="settings-proxy-badge">自动检测</span>
+              </div>
+              <div class="mc-field">
+                <label class="mc-label" for="settings-proxy-url">系统代理地址（海外 3D 地球、卫星图与实时天气加速）</label>
+                <input type="text" class="mc-input" id="settings-proxy-url" placeholder="例如 http://127.0.0.1:12450 或 socks5://127.0.0.1:10808（留空自动检测/直连）" autocomplete="off" />
+              </div>
+              <div class="mc-field">
+                <label class="mc-label" for="settings-proxy-bypass">代理直连白名单（逗号分隔，国内与本机域名自动直连）</label>
+                <input type="text" class="mc-input" id="settings-proxy-bypass" placeholder="localhost, 127.0.0.1, ::1, .amap.com, restapi.amap.com" autocomplete="off" />
+              </div>
+              <div class="mc-action-row" style="margin-top: 2px;">
+                <button type="button" class="mc-btn mc-btn-sm" id="btn-test-proxy">🧪 测试代理连通性</button>
+                <span class="mc-hint" id="settings-proxy-status">支持 http://、https://、socks5://、socks5h:// 或留空自动检测。</span>
+              </div>
+            </div>
+
+            <!-- 谷歌照片级实景 3D 月度安全熔断仪 -->
+            <div class="mc-fuse-card">
+              <div class="mc-fuse-head">
+                <span>🛡️ 谷歌照片级实景 3D 月度安全熔断仪</span>
+                <span class="mc-badge mc-badge-ok" id="settings-fuse-badge">0 / 800 会话</span>
+              </div>
+              <div class="mc-fuse-bar">
+                <div class="mc-fuse-fill" id="settings-fuse-fill" style="width: 0%;"></div>
+              </div>
+              <div class="mc-hint" id="settings-fuse-note">
+                每次会话复用 3 小时，严格保留 200 次免费缓冲；触顶自动切回免费 3D 地图，绝不产生意外账单。
+              </div>
+              <div class="mc-action-row" style="margin-top: 2px;">
+                <button type="button" class="mc-btn mc-btn-sm" id="btn-test-google3d">测试开启实景 3D 会话</button>
+              </div>
+            </div>
+
+            <div class="mc-amap-proxy-note" id="settings-amap-proxy-note" hidden>
+              ✅ 已安全复用「陪伴小屋 → 现实触及」服务端高德地图服务（全程零前端密钥暴露，支持中国大陆地址检索与路线规划）。
+            </div>
+
+            <!-- 🧠 按任务分模型配置（零密钥暴露，自动发现 AstrBot Provider 与陪伴任务路由） -->
+            <div class="mc-fuse-card" id="settings-model-config-section">
+              <div class="mc-fuse-head">
+                <span>🧠 模型配置（按任务分派 · 自动读取 AstrBot 模型）</span>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <span class="mc-badge" id="settings-model-config-badge">自动跟随默认</span>
+                  <button type="button" class="mc-btn mc-btn-xs" id="btn-refresh-providers" title="重新拉取 AstrBot 当前可用模型列表">↻ 刷新模型</button>
+                </div>
+              </div>
+              <div class="mc-field">
+                <label class="mc-label" for="settings-llm-scene-prompt">场景提示词润色 / 翻译模型</label>
+                <select class="mc-select" id="settings-llm-scene-prompt">
+                  <option value="">跟随默认 / 任务路由</option>
+                </select>
+              </div>
+              <div class="mc-grid-2">
+                <div class="mc-field">
+                  <label class="mc-label" for="settings-llm-world-gen">人设生成世界 / 室内改造模型</label>
+                  <select class="mc-select" id="settings-llm-world-gen">
+                    <option value="">跟随 AstrBot 默认对话模型</option>
+                  </select>
+                </div>
+                <div class="mc-field">
+                  <label class="mc-label" for="settings-vision-map-analyze">地图 AI 识图标注模型</label>
+                  <select class="mc-select" id="settings-vision-map-analyze">
+                    <option value="">跟随 AstrBot 默认模型</option>
+                  </select>
+                </div>
+              </div>
+              <div class="mc-grid-2">
+                <div class="mc-field">
+                  <label class="mc-label" for="settings-image-backend-pref">场景生图后端偏好</label>
+                  <select class="mc-select" id="settings-image-backend-pref">
+                    <option value="auto">自动选择（陪伴原生 → NAI → 独立接口）</option>
+                    <option value="private_companion">陪伴插件原生生图</option>
+                    <option value="nai_image">NAI 绘图插件</option>
+                    <option value="openai_compatible">独立 OpenAI 兼容生图接口</option>
+                  </select>
+                </div>
+                <div class="mc-field">
+                  <label class="mc-label" id="settings-image-model-label" for="settings-nai-model-override">NAI 绘图模型（可选覆盖）</label>
+                  <select class="mc-select" id="settings-nai-model-override">
+                    <option value="">跟随 NAI 插件设置</option>
+                    <option value="nai-diffusion-5-curated">NovelAI V5 Curated · 清爽日常推荐</option>
+                    <option value="nai-diffusion-5-full">NovelAI V5 Full · 全量精细</option>
+                    <option value="nai-diffusion-4-5-curated">NovelAI V4.5 Curated · 清爽日常</option>
+                    <option value="nai-diffusion-4-5-full">NovelAI V4.5 Full · 全量精细</option>
+                    <option value="nai-diffusion-4-curated">NovelAI V4 Curated · 清爽经典</option>
+                    <option value="nai-diffusion-4-full">NovelAI V4 Full · 全量经典</option>
+                  </select>
+                  <input type="text" class="mc-input" id="settings-image-model-custom-inline" placeholder="例如 gpt-image-1 或你的自定义模型名" autocomplete="off" hidden />
+                  <div class="mc-hint" id="settings-image-model-status" hidden></div>
+                </div>
+              </div>
+              <div class="mc-hint" id="settings-model-route-note">
+                留空项将自动遵循陪伴插件任务路由与 AstrBot 默认模型；无需重复填写 API Key。
+              </div>
+              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-top: 6px;">
+                <input type="checkbox" id="settings-enable-art-vision-review" checked />
+                <span class="mc-label">启用 AI 绘景与精绘底图多模态自检（偏差时自动修正重绘 1 次，无视觉模型时自动跳过）</span>
+              </label>
+              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-top: 4px;">
+                <input type="checkbox" id="settings-enable-online-routing" checked />
+                <span class="mc-label">启用真实街道与公交路径规划（OSM / 高德 + 本地 30 天缓存，跨城自动机场联运）</span>
+              </label>
+            </div>
+
+            <!-- 独立 AI 精绘底图接口（可选，留空自动复用陪伴插件与绘图插件） -->
+            <div class="mc-fuse-card" id="settings-custom-image-section">
+              <div class="mc-fuse-head">
+                <span>🎨 AI 精绘底图独立生图接口（可选）</span>
+                <span class="mc-badge">留空自动复用已有生图</span>
+              </div>
+              <div class="mc-field">
+                <label class="mc-label" for="settings-custom-image-url">生图服务接口地址</label>
+                <input type="url" class="mc-input" id="settings-custom-image-url" placeholder="例如 https://api.openai.com/v1（留空自动复用陪伴/绘图插件）" autocomplete="off" />
+              </div>
+              <div class="mc-grid-2">
+                <div class="mc-field">
+                  <label class="mc-label" for="settings-custom-image-key">生图服务密钥（修改时填写）</label>
+                  <input type="password" class="mc-input" id="settings-custom-image-key" placeholder="留空保持当前密钥不变" autocomplete="off" />
+                </div>
+                <div class="mc-field">
+                  <label class="mc-label" for="settings-custom-image-model">生图模型名称</label>
+                  <input type="text" class="mc-input" id="settings-custom-image-model" placeholder="例如 gpt-image-1 或你的自定义模型名" autocomplete="off" />
+                </div>
+              </div>
+              <div class="mc-hint">用于室内户型与手绘地图的 AI 精绘和局部蒙版改图；生成后永久缓存在本机，不会重复计费。</div>
+            </div>
+
+            <div class="mc-grid-2">
+              <div class="mc-field mc-city-suggest-field">
+                <label class="mc-label" for="settings-home-city">你所在的城市（输入城市名自动联想经纬度与时区）</label>
+                <input type="text" class="mc-input" id="settings-home-city" placeholder="搜索或输入城市名，如 上海 / 杭州 / 成都 / 东京 / 伦敦…" autocomplete="off" />
+                <div class="mc-city-suggest-list" id="settings-home-city-suggestions" role="listbox" aria-label="城市地理编码建议" hidden></div>
+                <div class="mc-hint" id="settings-home-city-gps-note">手机端实时定位开启时优先生效，常驻城市作离线兜底。</div>
+              </div>
+              <div class="mc-field">
+                <label class="mc-label" for="settings-home-tz">你的时区</label>
+                <input type="text" class="mc-input" id="settings-home-tz" placeholder="Asia/Shanghai" />
+              </div>
+            </div>
+
+            <div class="mc-field">
+              <label class="mc-label" for="settings-role-tz-mode">角色作息时区策略</label>
+              <select class="mc-select" id="settings-role-tz-mode">
+                <option value="follow_user">同频陪伴（跟随我的时区 · 推荐，保留异地风光与天气）</option>
+                <option value="role_city">按城市真实时区（显示伙伴所在城市的真实时间与时差）</option>
+              </select>
+            </div>
+
+            <div class="mc-grid-2">
+              <div class="mc-field">
+                <label class="mc-label" for="settings-home-lat">你的纬度</label>
+                <input type="number" step="any" class="mc-input" id="settings-home-lat" placeholder="31.2304" />
+              </div>
+              <div class="mc-field">
+                <label class="mc-label" for="settings-home-lng">你的经度</label>
+                <input type="number" step="any" class="mc-input" id="settings-home-lng" placeholder="121.4737" />
+              </div>
+            </div>
+
+            <!-- 自动绘制此刻场景（默认关闭 · 最短间隔 + 每日上限双重保护） -->
+            <div class="mc-fuse-card" id="settings-scene-auto-art-section">
+              <div class="mc-fuse-head">
+                <span>🎨 自动绘制此刻场景</span>
+                <span class="mc-badge">默认关闭 · 仅私聊生效</span>
+              </div>
+              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+                <input type="checkbox" id="settings-auto-scene-art" />
+                <span class="mc-label">自动绘制此刻场景（打开此刻场景无缓存，或地点/房间/心境切换时后台安静绘景）</span>
+              </label>
+              <div class="mc-grid-2">
+                <div class="mc-field">
+                  <label class="mc-label" for="settings-scene-auto-cooldown">自动绘景最短间隔（分钟）</label>
+                  <input type="number" class="mc-input" id="settings-scene-auto-cooldown" min="5" max="720" step="1" placeholder="30" />
+                </div>
+                <div class="mc-field">
+                  <label class="mc-label" for="settings-scene-auto-daily-limit">每日自动绘景上限</label>
+                  <input type="number" class="mc-input" id="settings-scene-auto-daily-limit" min="1" max="50" step="1" placeholder="8" />
+                </div>
+              </div>
+              <div class="mc-hint">默认关闭避免意外消耗额度；开启后受冷却间隔（5～720 分钟）与每日上限（1～50 次）保护，新绘画面同步收录进旅途手账与陪伴产出图库。</div>
+            </div>
+
+            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+              <input type="checkbox" id="settings-lite-mode" />
+              <span class="mc-label">开启低功耗省电渲染模式（降低画布倍率与连续粒子动画，适合旧手机省电）</span>
+            </label>
+          </div>
+          <div class="mc-modal-foot mc-modal-footer">
+            <button type="button" class="mc-btn mc-btn-ghost" id="btn-settings-reset-defaults" style="margin-right: auto;">恢复默认</button>
+            <button type="button" class="mc-btn" data-close-modal="modal-settings">取消</button>
+            <button type="submit" class="mc-btn mc-btn-primary" id="btn-settings-save">保存并应用</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- ==================== 模态窗 4：360px 移动端视图预览 ==================== -->
+    <div class="mc-modal-backdrop" id="modal-preview-gate" role="dialog" aria-modal="true" aria-labelledby="preview-gate-title">
+      <div class="mc-modal mc-modal-card mc-modal-wide">
+        <div class="mc-modal-head mc-modal-header">
+          <h2 id="preview-gate-title">📱 360px 移动端视图预览</h2>
+          <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" data-close-modal="modal-preview-gate" aria-label="关闭">✕</button>
+        </div>
+        <div class="mc-modal-body">
+          <p class="mc-hint">分享自设世界前，可在这里检查 360px 手机端画布布局、节点标签防重叠以及与角色头像的视觉协调度。</p>
+          <div class="mc-preview-gate-grid">
+            <div class="mc-phone-frame">
+              <div class="mc-phone-bar">
+                <span>360 × 360 预览视口</span>
+                <span id="preview-gate-world-tag">--</span>
+              </div>
+              <div class="mc-phone-stage" id="preview-gate-map-slot"></div>
+            </div>
+            <div class="mc-portrait-check-card">
+              <h3 class="mc-card-title">🎨 角色头像与主题色核对</h3>
+              <div id="preview-gate-portrait-slot" style="height: 220px; display: flex; align-items: center; justify-content: center; background: var(--mc-surface-sunken); border-radius: var(--mc-r-sm); overflow: hidden;"></div>
+              <div class="mc-hint" id="preview-gate-checklist">
+                ✅ 360px 视口零横向溢出 · ✅ 地标标签防重叠已生效 · ✅ 对比度与当前主题同步
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="mc-modal-foot mc-modal-footer">
+          <button type="button" class="mc-btn mc-btn-primary" data-close-modal="modal-preview-gate">预览完成</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 模态窗 5：专业 AI 精绘与局部蒙版改图工坊 ==================== -->
+    <div class="mc-modal-backdrop" id="modal-art-studio" role="dialog" aria-modal="true" aria-labelledby="art-studio-title">
+      <div class="mc-modal mc-modal-card mc-art-studio-modal">
+        <div class="mc-modal-head mc-modal-header">
+          <h2 id="art-studio-title">🎨 AI 精绘与局部蒙版改图工坊</h2>
+          <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" data-close-modal="modal-art-studio" aria-label="关闭">✕</button>
+        </div>
+        <div class="mc-modal-body">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div class="mc-studio-tabs" role="tablist" aria-label="精绘工坊模式">
+              <button type="button" class="mc-studio-tab is-active" data-art-studio-tab="generate">✨ 参考图生图</button>
+              <button type="button" class="mc-studio-tab" data-art-studio-tab="mask">🖌️ 局部蒙版改图</button>
+            </div>
+            <span class="mc-hint" id="art-studio-provider-hint">自动连接已配置的生图服务，结果永久保存在本地。</span>
+          </div>
+
+          <!-- 面板 1：参考图生图 + 当前矢量结构参考 -->
+          <div class="mc-studio-panel" id="art-studio-panel-generate">
+            <div class="mc-field">
+              <label class="mc-label" for="art-studio-style-input">画风与氛围补充说明（可选）</label>
+              <input type="text" class="mc-input" id="art-studio-style-input" placeholder="例如：温暖建筑水彩手绘、柔和午后阳光、清晰原木纹理，画面不要出现任何文字" />
+            </div>
+
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+              <input type="checkbox" id="art-studio-use-structure" checked />
+              <span class="mc-label" id="art-studio-struct-label">📐 以当前矢量布局为结构参考（让房间与地标精准落在原有锚点上）</span>
+            </label>
+
+            <div class="mc-field">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+                <span class="mc-label">风格 / 布局参考图（可选，最多 3 张）</span>
+                <button type="button" class="mc-btn mc-btn-sm" id="btn-art-studio-add-ref">＋ 添加参考图</button>
+                <input type="file" id="input-art-studio-ref-file" accept="image/png,image/jpeg,image/webp" multiple hidden />
+              </div>
+              <div class="mc-ref-thumbs" id="art-studio-ref-thumbs"></div>
+            </div>
+
+            <div class="mc-field">
+              <label class="mc-label" for="art-studio-strength">参考重绘强度（越低越贴近原布局结构，越高创意变化越丰富）</label>
+              <div class="mc-slider-row">
+                <input type="range" id="art-studio-strength" min="0.25" max="0.90" step="0.05" value="0.65" />
+                <span class="mc-slider-val" id="art-studio-strength-val">0.65</span>
+              </div>
+            </div>
+
+            <div class="mc-action-row" style="margin-top:0;">
+              <button type="button" class="mc-btn mc-btn-primary" id="btn-art-studio-generate">✨ 开始生成 AI 精绘底图</button>
+            </div>
+          </div>
+
+          <!-- 面板 2：交互式局部蒙版涂抹改图 -->
+          <div class="mc-studio-panel" id="art-studio-panel-mask" hidden>
+            <div class="mc-mask-toolbar">
+              <div class="mc-mask-tool-group">
+                <button type="button" class="mc-btn mc-btn-sm mc-mask-tool-btn is-active" id="btn-mask-tool-brush">🖌️ 涂抹画笔</button>
+                <button type="button" class="mc-btn mc-btn-sm mc-mask-tool-btn" id="btn-mask-tool-eraser">🧽 橡皮擦</button>
+                <span class="mc-hint">笔刷</span>
+                <input type="range" id="art-studio-brush-size" min="12" max="88" step="2" value="36" style="width:96px;" />
+                <span class="mc-slider-val" id="art-studio-brush-val" style="min-width:36px;">36px</span>
+              </div>
+              <div class="mc-mask-tool-group">
+                <button type="button" class="mc-btn mc-btn-sm" id="btn-mask-undo">↩ 撤销</button>
+                <button type="button" class="mc-btn mc-btn-sm" id="btn-mask-clear">🗑️ 清空</button>
+              </div>
+            </div>
+
+            <div class="mc-mask-stage-wrap" id="art-studio-mask-stage">
+              <canvas id="art-studio-base-canvas"></canvas>
+              <canvas class="mc-mask-overlay-canvas" id="art-studio-mask-canvas" aria-label="局部改图蒙版画布"></canvas>
+            </div>
+
+            <div class="mc-field">
+              <label class="mc-label" for="art-studio-mask-prompt">在橙色涂抹区域内要改成什么？（未涂抹区域自动 100% 像素保留）</label>
+              <input type="text" class="mc-input" id="art-studio-mask-prompt" placeholder="例如：把这块区域的沙发换成日式榻榻米矮茶几和暖色落地灯" />
+            </div>
+
+            <div class="mc-field">
+              <label class="mc-label" for="art-studio-mask-strength">局部改图强度</label>
+              <div class="mc-slider-row">
+                <input type="range" id="art-studio-mask-strength" min="0.25" max="0.90" step="0.05" value="0.72" />
+                <span class="mc-slider-val" id="art-studio-mask-strength-val">0.72</span>
+              </div>
+            </div>
+
+            <div class="mc-action-row" style="margin-top:0;">
+              <button type="button" class="mc-btn mc-btn-primary" id="btn-art-studio-mask-submit">🖌️ 执行局部蒙版改图</button>
+            </div>
+          </div>
+
+          <!-- 底部历史版本回退条（最多 8 个版本） -->
+          <div class="mc-history-section">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <strong style="font-size:13px;">🕰️ 历史版本（点击任意缩略图一键回退）</strong>
+              <span class="mc-hint">自动保留最近 8 个版本</span>
+            </div>
+            <div class="mc-history-strip" id="art-studio-history-strip"></div>
+          </div>
+        </div>
+        <div class="mc-modal-foot mc-modal-footer">
+          <button type="button" class="mc-btn" data-close-modal="modal-art-studio">关闭工坊</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 全屏场景赏图灯箱（滚轮缩放 + 拖拽平移 + 1键下载原图） -->
+    <div class="mc-scene-lightbox" id="scene-art-lightbox" role="dialog" aria-modal="true" aria-label="全屏赏图" hidden>
+      <div class="mc-scene-lb-bar">
+        <span class="mc-scene-lb-title" id="scene-art-lb-title">此刻场景画作</span>
+        <div class="mc-scene-lb-tools">
+          <button type="button" class="mc-scene-glass-btn" id="btn-scene-lb-zoom-out" title="缩小">－</button>
+          <span class="mc-scene-lb-pct" id="scene-art-lb-zoom-pct">100%</span>
+          <button type="button" class="mc-scene-glass-btn" id="btn-scene-lb-zoom-in" title="放大">＋</button>
+          <button type="button" class="mc-scene-glass-btn" id="btn-scene-lb-zoom-reset" title="原始尺寸">1:1</button>
+          <button type="button" class="mc-scene-glass-btn mc-scene-art-cta" id="btn-scene-lb-download">⬇️ 下载原图</button>
+        </div>
+        <button type="button" class="mc-scene-glass-btn" id="btn-scene-lb-close" aria-label="关闭赏图">✕</button>
+      </div>
+      <div class="mc-scene-lb-stage" id="scene-art-lb-stage">
+        <img id="scene-art-lb-img" alt="此刻场景高清画作" draggable="false" />
+      </div>
+    </div>
+
+    <!-- ==================== 模态窗 6：生态标准 6 层 Ctrl+K 全局搜索命令面板 ==================== -->
+    <div class="mc-gs-backdrop" id="modal-global-search" role="dialog" aria-modal="true" aria-label="全局快速搜索">
+      <div class="mc-gs-modal">
+        <div class="mc-gs-input-row">
+          <span class="mc-gs-input-ico" aria-hidden="true">🔍</span>
+          <input
+            type="search"
+            class="mc-gs-input"
+            id="global-search-input"
+            placeholder="搜索视图、地标、房间、家具、旅途手账、工坊或任意设置（支持中文 / 拼音首字母）…"
+            autocomplete="off"
+            aria-label="全局搜索输入框"
+          />
+          <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" id="btn-global-search-clear" hidden aria-label="清空输入">清空</button>
+          <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" id="btn-global-search-close" aria-label="关闭全局搜索">Esc</button>
+        </div>
+        <div class="mc-gs-chips" id="global-search-chips" role="tablist" aria-label="搜索分类过滤"></div>
+        <div class="mc-gs-results" id="global-search-results" role="listbox" aria-label="搜索结果列表"></div>
+        <div class="mc-gs-foot">
+          <span id="global-search-status">6 层全覆盖 · 支持中文 / 拼音首字母 / 同义词</span>
+          <span class="mc-kbd-hint">Ctrl K</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 模态窗 7：旅途手账画册与复古邮戳明信片导出器 ==================== -->
+    <div class="mc-modal-backdrop" id="modal-travel-album" role="dialog" aria-modal="true" aria-labelledby="travel-album-title">
+      <div class="mc-modal mc-modal-card mc-modal-wide">
+        <div class="mc-modal-head mc-modal-header">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <h2 id="travel-album-title">📮 旅途手账与复古明信片</h2>
+            <span class="mc-badge mc-badge-accent" id="album-count-badge">0 帧手账</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-album-replay" title="在 3D 地球上沿旅途足迹与明信片平滑飞越重温">▶ 重温旅途</button>
+            <button type="button" class="mc-btn mc-btn-sm" id="btn-album-export-gpx" title="导出标准 GPX 1.1 轨迹文件">⬇ GPX</button>
+            <button type="button" class="mc-btn mc-btn-sm" id="btn-album-export-geojson" title="导出 RFC 7946 GeoJSON 路线与足迹点">⬇ GeoJSON</button>
+            <button type="button" class="mc-btn mc-btn-sm" id="btn-album-refresh">🔄 刷新</button>
+            <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" data-close-modal="modal-travel-album" aria-label="关闭旅途手账">✕</button>
+          </div>
+        </div>
+        <div class="mc-modal-body">
+          <div class="mc-album-chips" id="album-city-filters" role="tablist" aria-label="按城市筛选手账"></div>
+          <div id="travel-album-body"></div>
+        </div>
+        <div class="mc-modal-foot mc-modal-footer">
+          <span class="mc-hint" style="margin-right:auto;">纯本地画布装裱绘制，含复古城市日期邮戳，一键导出高清明信片图片</span>
+          <button type="button" class="mc-btn mc-btn-primary" data-close-modal="modal-travel-album">收起手账</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 模态窗 8：记忆胶囊详情 ==================== -->
+    <div class="mc-modal-backdrop" id="modal-memory-detail" role="dialog" aria-modal="true" aria-labelledby="memory-detail-title">
+      <div class="mc-modal mc-modal-card">
+        <div class="mc-modal-head mc-modal-header">
+          <h2 id="memory-detail-title">💌 记忆胶囊详情</h2>
+          <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" data-close-modal="modal-memory-detail" aria-label="关闭记忆胶囊详情">✕</button>
+        </div>
+        <div class="mc-modal-body" id="memory-detail-body"></div>
+      </div>
+    </div>
+
+    <!-- ==================== 模态窗 9：内置 Skill (world-architect) 速查指南 ==================== -->
+    <div class="mc-modal-backdrop" id="modal-skill-guide" role="dialog" aria-modal="true" aria-labelledby="skill-guide-title">
+      <div class="mc-modal mc-modal-card">
+        <div class="mc-modal-head mc-modal-header">
+          <h2 id="skill-guide-title">🧩 内置技能指南 · world-architect</h2>
+          <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" data-close-modal="modal-skill-guide" aria-label="关闭技能指南">✕</button>
+        </div>
+        <div class="mc-modal-body" id="skill-guide-body"></div>
+        <div class="mc-modal-foot mc-modal-footer">
+          <button type="button" class="mc-btn mc-btn-sm" id="btn-skill-open-models">🧠 模型配置</button>
+          <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-skill-open-workshop">🛠️ 打开世界工坊</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 陪伴实时心情详情浮窗 -->
+    <div class="mc-mood-popover" id="mc-mood-popover" role="dialog" aria-label="实时陪伴心情详情" hidden></div>
+
+    <!-- Toast 轻提示容器 -->
+    <div class="mc-toast-stack" id="toast-stack" aria-live="polite" aria-atomic="true"></div>
+  </div>
+
+  <!-- 零外部 CDN：全部使用本地打包依赖；MapLibre 引擎仅在 full/flat 档位按需加载 -->
+  <script type="module" src="./js/photo-pin-hydrator.js?v=1.0.0-beta.1"></script>
+  <script type="module" src="./js/app.js?v=1.0.0-beta.1"></script>
+</body>
+</html>

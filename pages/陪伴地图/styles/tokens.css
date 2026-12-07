@@ -1,0 +1,1494 @@
+/* ============================================================================
+   陪伴地图 · 语义设计令牌层 (6 套官方主题 · 与「陪伴小屋」100% 同源色板)
+   ----------------------------------------------------------------------------
+   规范：
+   1. 与「陪伴小屋」完整对齐 6 套官方主题：
+      dawn (晨雾) / courtyard (庭院) / dusk (暮色) /
+      night (夜读) / walnut (深林) / contrast (高对比)。
+   2. 保留旧地图主题 ID 兼容别名（muji_paper / warm_cream / courtyard_sage /
+      moss_courtyard / dusk_amber / amber_dusk / classical_copper /
+      starlight_blueprint / midnight_ink / walnut_study 等）。
+   3. 每套主题必须完整声明所有 --mc-* 变量，正文与次要文字严格满足 WCAG AA ≥ 4.5:1。
+   4. 焦点环 --mc-focus 一律采用不透明实色（WCAG 1.4.11 ≥ 3:1）。
+   5. 每套主题同时写 :root[data-theme="..."] 与 [data-theme="..."] 两条选择器，
+      让主题色卡预览直接读取真实令牌，所见即所得。
+   ============================================================================ */
+
+:root {
+  /* 基础排版与字阶 */
+  --mc-font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "MiSans", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --mc-font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", Georgia, serif;
+  --mc-font-mono: ui-monospace, "SFMono-Regular", "Cascadia Mono", "Consolas", monospace;
+  --mc-heading-font: var(--mc-font-serif);
+
+  --mc-text-2xs: 11px;
+  --mc-text-xs: 12px;
+  --mc-text-sm: 13px;
+  --mc-text-base: 14px;
+  --mc-text-md: 15px;
+  --mc-text-lg: 17px;
+  --mc-text-xl: 20px;
+  --mc-text-2xl: 24px;
+
+  /* 空间与统一三阶同心圆角法则 (v3.3.0 Concentric Radius Law: R_track(13) - pad(3) = R_control(10)) */
+  --mc-r-2xs: 4px;
+  --mc-r-xs: 6px;
+  --mc-r-sm: 8px;
+  --mc-r-md: 10px;
+  --mc-r-lg: 14px;
+  --mc-r-xl: 18px;
+  --mc-r-sheet: 20px;
+
+  /* 3-Tier Concentric Law Canonical Tokens (Hoisted to :root — never scoped inside sub-trees!) */
+  --mc-r-control: 10px;
+  --mc-r-track: 13px;
+  --mc-r-panel: 14px;
+  --mc-r-pill: 999px;
+
+  /* 全局提升 --mc-radius-* 令牌至 :root（彻底消除非舞台子树下回退 0px 尖角泄漏） */
+  --mc-radius-xs: var(--mc-r-xs);
+  --mc-radius-sm: var(--mc-r-control);
+  --mc-radius-md: var(--mc-r-control);
+  --mc-radius-lg: var(--mc-r-panel);
+  --mc-radius-xl: var(--mc-r-xl);
+  --mc-radius-control: var(--mc-r-control);
+  --mc-radius-track: var(--mc-r-track);
+  --mc-radius-panel: var(--mc-r-panel);
+  --mc-radius-pill: var(--mc-r-pill);
+
+  /* 兼容 --radius-* 语义别名（全部收敛到单一三阶同心刻度） */
+  --radius-track: var(--mc-r-track);
+  --radius-control: var(--mc-r-control);
+  --radius-btn: var(--mc-r-control);
+  --radius-card: var(--mc-r-panel);
+  --radius-pill: var(--mc-r-pill);
+
+  /* 布局尺寸 */
+  --mc-topbar-h: 56px;
+  --mc-sidebar-w: 332px;
+  --mc-drawer-w: 356px;
+  --mc-mobile-topbar-h: 52px;
+
+  /* 层级秩序（零碰撞） */
+  --mc-z-stage: 1;
+  --mc-z-map-overlay: 15;
+  --mc-z-floating: 25;
+  --mc-z-sidebar: 30;
+  --mc-z-topbar: 40;
+  --mc-z-popover: 42;
+  --mc-z-sheet: 45;
+  --mc-z-drawer: 55;
+  --mc-z-modal-backdrop: 70;
+  --mc-z-modal: 75;
+  --mc-z-toast: 90;
+
+  /* 动效曲线 */
+  --mc-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --mc-ease-soft: cubic-bezier(0.4, 0, 0.2, 1);
+  --mc-dur-fast: 140ms;
+  --mc-dur-base: 240ms;
+  --mc-dur-slow: 420ms;
+
+  /* 3D 地球深空与场景暗幕专用语义令牌 */
+  --mc-space-bg: #03060f;
+  --mc-space-radial: radial-gradient(circle at 50% 50%, #0d1b36 0%, #060e1f 56%, #02050c 100%);
+  --mc-stage-dark-bg: #141820;
+  --mc-hud-surface: #091122;
+  --mc-hud-surface-deep: #070d1a;
+  --mc-hud-surface-sunken: #060a14;
+  --mc-hud-border-dark: #0e1a2e;
+  --mc-hud-text: #f4f7ff;
+  --mc-hud-text-strong: #ffffff;
+  --mc-hud-text-soft: #dbe8ff;
+  --mc-hud-text-muted: #c4ccd4;
+  --mc-hud-accent: #84d0ff;
+  --mc-hud-accent-bright: #9be0ff;
+  --mc-hud-accent-soft: #ccebff;
+  --mc-hud-accent-cyan: #64e3ff;
+  --mc-hud-accent-solid: #2e84f2;
+  --mc-hud-accent-solid-hover: #4093ff;
+  --mc-hud-accent-grad: linear-gradient(135deg, #2d8cff, #47b5ff);
+  --mc-hud-ok: #2f9e66;
+  --mc-hud-ok-soft: #a9f5d0;
+  --mc-hud-warm: #ffe29a;
+  --mc-hud-gold: #ffd479;
+  --mc-hud-risk-soft: #ffd8d4;
+  --mc-hud-paper-ink: #f7f4ec;
+  --mc-hud-text-shadow: 0 0 3px #141920, 0 1px 2px #141920;
+
+  /* 晴雨天光共鸣带 (Dual-City Sky & Weather Resonance Ribbon) 天光语义令牌（全 6 主题 × 8 天象 WCAG AA >= 5.3:1） */
+  --mc-sky-dawn: #6d93b0;
+  --mc-sky-morning: #699cc0;
+  --mc-sky-afternoon: #c99a67;
+  --mc-sky-sunset: #c97542;
+  --mc-sky-dusk: #786596;
+  --mc-sky-night: #253459;
+  --mc-sky-rain: #586f82;
+  --mc-sky-snow: #849eb5;
+  --mc-sky-scrim: rgba(14, 18, 28, 0.42);
+  --mc-sky-scrim-deep: rgba(12, 16, 26, 0.52);
+  --mc-sky-edge-scrim: rgba(10, 14, 24, 0.24);
+  --mc-sky-highlight: rgba(255, 255, 255, 0.26);
+  --mc-sky-ink: #ffffff;
+  --mc-sky-ink-soft: rgba(255, 255, 255, 0.94);
+  --mc-sky-arc: rgba(255, 255, 255, 0.68);
+  --mc-sky-badge-bg: rgba(255, 250, 240, 0.94);
+  --mc-sky-badge-border: rgba(217, 141, 89, 0.72);
+  --mc-sky-badge-ink: #4a2e16;
+  --mc-sky-badge-glow: rgba(245, 201, 120, 0.55);
+
+  /* 与「陪伴小屋」共享 --t-* 令牌桥接 */
+  --t-canvas: var(--mc-canvas);
+  --t-surface: var(--mc-surface);
+  --t-surface-soft: var(--mc-surface-soft);
+  --t-surface-raised: var(--mc-surface-raised);
+  --t-surface-sunken: var(--mc-surface-sunken);
+  --t-veil: var(--mc-veil);
+  --t-text: var(--mc-text);
+  --t-text-strong: var(--mc-text-strong);
+  --t-text-soft: var(--mc-text-soft);
+  --t-text-faint: var(--mc-text-faint);
+  --t-text-invert: var(--mc-text-invert);
+  --t-accent: var(--mc-accent);
+  --t-accent-hover: var(--mc-accent-hover);
+  --t-accent-quiet: var(--mc-accent-quiet);
+  --t-accent-ink: var(--mc-accent-ink);
+  --t-accent-solid: var(--mc-accent-solid);
+  --t-accent-solid-hover: var(--mc-accent-solid-hover);
+  --t-on-solid: var(--mc-on-solid);
+  --t-line: var(--mc-line);
+  --t-line-firm: var(--mc-line-firm);
+  --t-ok: var(--mc-ok);
+  --t-ok-quiet: var(--mc-ok-quiet);
+  --t-ok-ink: var(--mc-ok-ink);
+  --t-warn: var(--mc-warn);
+  --t-warn-quiet: var(--mc-warn-quiet);
+  --t-warn-ink: var(--mc-warn-ink);
+  --t-risk: var(--mc-risk);
+  --t-risk-quiet: var(--mc-risk-quiet);
+  --t-risk-ink: var(--mc-risk-ink);
+  --t-focus: var(--mc-focus);
+  --t-brand: var(--mc-brand);
+  --t-shadow: var(--mc-shadow);
+  --t-shadow-lift: var(--mc-shadow-lift);
+}
+
+/* ============================================================================
+   官方主题 1 / 6：晨雾 (dawn · 默认主题，与陪伴小屋 dawn 100% 同源)
+   ============================================================================ */
+:root,
+:root[data-theme="dawn"],
+[data-theme="dawn"],
+:root[data-theme="warm_cream"],
+[data-theme="warm_cream"],
+:root[data-theme="light"],
+[data-theme="light"],
+:root[data-theme="mist"],
+[data-theme="mist"] {
+  color-scheme: light;
+  --mc-scheme: light;
+  --mc-canvas: #f4f1ea;
+  --mc-surface: #fffdf8;
+  --mc-surface-soft: #f9f6ef;
+  --mc-surface-raised: #ffffff;
+  --mc-surface-sunken: #ece7dc;
+  --mc-veil: rgba(255, 253, 248, 0.84);
+  --mc-veil-strong: rgba(255, 253, 248, 0.94);
+
+  --mc-text: #3b3730;
+  --mc-text-strong: #282520;
+  --mc-text-soft: #6d675b;
+  --mc-text-faint: #726d65;
+  --mc-text-invert: #fffdf8;
+
+  --mc-accent: #9a6f45;
+  --mc-accent-hover: #7d5936;
+  --mc-accent-quiet: #f2e8d9;
+  --mc-accent-ink: #7a5636;
+  --mc-accent-solid: #8a6540;
+  --mc-accent-solid-hover: #725235;
+  --mc-on-solid: #fffdf8;
+  --mc-brand: #a87d52;
+
+  --mc-line: rgba(120, 105, 85, 0.16);
+  --mc-line-firm: rgba(120, 105, 85, 0.28);
+
+  --mc-ok: #5f7f52;
+  --mc-ok-quiet: #eaf0e3;
+  --mc-ok-ink: #4e6a43;
+  --mc-warn: #a8802f;
+  --mc-warn-quiet: #f8efda;
+  --mc-warn-ink: #87661f;
+  --mc-risk: #a86055;
+  --mc-risk-quiet: #f7e9e5;
+  --mc-risk-ink: #8a4c43;
+
+  --mc-focus: #896540;
+  --mc-window-glow: #f5c978;
+  --mc-window-glow-soft: rgba(245, 201, 120, 0.45);
+
+  --mc-shadow-sm: 0 2px 8px rgba(96, 80, 60, 0.06);
+  --mc-shadow: 0 8px 28px rgba(96, 80, 60, 0.07);
+  --mc-shadow-lift: 0 14px 36px rgba(96, 80, 60, 0.13);
+
+  --mc-heading-font: var(--mc-font-serif);
+  --mc-paper-pattern:
+    linear-gradient(90deg, rgba(154, 111, 69, 0.05) 1px, transparent 1px),
+    repeating-linear-gradient(0deg, transparent 0 31px, rgba(154, 111, 69, 0.038) 31px 32px);
+  --mc-paper-size: 40px 100%, auto;
+
+  --mc-map-ocean: #dce5e8;
+  --mc-map-ocean-deep: #c5d4db;
+  --mc-map-land: #efe9dc;
+  --mc-map-land-stroke: #c4b79f;
+  --mc-map-park: #dde6d5;
+  --mc-map-water: #c8dce3;
+  --mc-map-road: #fbf8f1;
+  --mc-map-road-major: #e6d6bc;
+  --mc-map-building: #e2d8c5;
+  --mc-map-building-top: #f2ebe0;
+  --mc-map-arc: #9a6f45;
+  --mc-map-flight: #c88a3b;
+  --mc-map-distance: #6b889c;
+  --mc-map-fog: rgba(244, 241, 234, 0.78);
+  --mc-map-grid: rgba(120, 105, 85, 0.12);
+
+  --mc-indoor-bg: #f6f2e8;
+  --mc-indoor-floor: #fcf9f2;
+  --mc-indoor-floor-alt: #f3ede0;
+  --mc-indoor-wall: #4b4338;
+  --mc-indoor-wall-fill: #d8cebd;
+  --mc-indoor-furn: #dfd3bf;
+  --mc-indoor-furn-stroke: #6f6252;
+  --mc-indoor-wood: #b88c5d;
+  --mc-indoor-fabric: #e7dfd1;
+  --mc-indoor-plant: #5f7f52;
+
+  --mc-fp-paper: #efe8da;
+  --mc-fp-paper-grain: rgba(138, 108, 74, 0.08);
+  --mc-fp-ink: #463c31;
+  --mc-fp-ink-soft: #7b6c5a;
+  --mc-fp-wall-core: #dfd4c2;
+  --mc-fp-shadow: #4a3a28;
+  --mc-fp-sun: #ffd88c;
+  --mc-fp-sun-cool: #9eb6dc;
+  --mc-fp-lamp: #ffda88;
+  --mc-fp-lamp-soft: #f2b454;
+  --mc-fp-glass: rgba(190, 222, 236, 0.74);
+  --mc-fp-sill: #c7a074;
+  --mc-fp-curtain: #f7efe0;
+  --mc-fp-piano: #3b312a;
+  --mc-fp-piano-keys: #fbf7ee;
+  --mc-fp-ribbon-bg: rgba(255, 251, 242, 0.94);
+  --mc-fp-ribbon-edge: #c7b497;
+  --mc-fp-snap-guide: #c46c3b;
+  --mc-fp-vignette: rgba(42, 34, 28, 0.42);
+  --mc-fp-cat: #d6965c;
+}
+
+/* ============================================================================
+   官方主题 2 / 6：庭院 (courtyard · 日间清爽草绿与天光)
+   ============================================================================ */
+:root[data-theme="courtyard"],
+[data-theme="courtyard"],
+:root[data-theme="moss_courtyard"],
+[data-theme="moss_courtyard"],
+:root[data-theme="grove"],
+[data-theme="grove"] {
+  color-scheme: light;
+  --mc-scheme: light;
+  --mc-canvas: #eef3ec;
+  --mc-surface: #fdfefb;
+  --mc-surface-soft: #f5f9f3;
+  --mc-surface-raised: #ffffff;
+  --mc-surface-sunken: #e3ebe0;
+  --mc-veil: rgba(253, 254, 251, 0.84);
+  --mc-veil-strong: rgba(253, 254, 251, 0.94);
+
+  --mc-text: #333a33;
+  --mc-text-strong: #212822;
+  --mc-text-soft: #616b60;
+  --mc-text-faint: #687068;
+  --mc-text-invert: #fdfefb;
+
+  --mc-accent: #4a7c50;
+  --mc-accent-hover: #3a6540;
+  --mc-accent-quiet: #e6efe4;
+  --mc-accent-ink: #3b6541;
+  --mc-accent-solid: #46754c;
+  --mc-accent-solid-hover: #375e3d;
+  --mc-on-solid: #fdfefb;
+  --mc-brand: #57875d;
+
+  --mc-line: rgba(74, 90, 74, 0.14);
+  --mc-line-firm: rgba(74, 90, 74, 0.26);
+
+  --mc-ok: #4a7c50;
+  --mc-ok-quiet: #e4efe2;
+  --mc-ok-ink: #3b6541;
+  --mc-warn: #9c7422;
+  --mc-warn-quiet: #f7f0dc;
+  --mc-warn-ink: #7d5c17;
+  --mc-risk: #a5524a;
+  --mc-risk-quiet: #f7e9e6;
+  --mc-risk-ink: #874139;
+
+  --mc-focus: #46754c;
+  --mc-window-glow: #f5cf7a;
+  --mc-window-glow-soft: rgba(245, 207, 122, 0.44);
+
+  --mc-shadow-sm: 0 2px 8px rgba(58, 80, 60, 0.05);
+  --mc-shadow: 0 8px 28px rgba(58, 80, 60, 0.06);
+  --mc-shadow-lift: 0 14px 36px rgba(58, 80, 60, 0.12);
+
+  --mc-heading-font: var(--mc-font-sans);
+  --mc-paper-pattern:
+    linear-gradient(90deg, transparent 0 63px, rgba(74, 124, 80, 0.045) 63px 64px);
+  --mc-paper-size: auto;
+
+  --mc-map-ocean: #d3e5e1;
+  --mc-map-ocean-deep: #b8d3ce;
+  --mc-map-land: #ebf1e6;
+  --mc-map-land-stroke: #a6beaa;
+  --mc-map-park: #cfe2cc;
+  --mc-map-water: #bddad7;
+  --mc-map-road: #fafcf9;
+  --mc-map-road-major: #d6e3cf;
+  --mc-map-building: #d5e0d2;
+  --mc-map-building-top: #eef4eb;
+  --mc-map-arc: #4a7c50;
+  --mc-map-flight: #3d7a6c;
+  --mc-map-distance: #4b7485;
+  --mc-map-fog: rgba(238, 243, 236, 0.78);
+  --mc-map-grid: rgba(74, 90, 74, 0.11);
+
+  --mc-indoor-bg: #edf3ea;
+  --mc-indoor-floor: #f9fcf7;
+  --mc-indoor-floor-alt: #ebf2e7;
+  --mc-indoor-wall: #354739;
+  --mc-indoor-wall-fill: #c7d6c5;
+  --mc-indoor-furn: #d6e1d1;
+  --mc-indoor-furn-stroke: #4e6351;
+  --mc-indoor-wood: #8f9e73;
+  --mc-indoor-fabric: #e3ece0;
+  --mc-indoor-plant: #4a7c50;
+
+  --mc-fp-paper: #e6efe2;
+  --mc-fp-paper-grain: rgba(74, 106, 78, 0.08);
+  --mc-fp-ink: #2f4133;
+  --mc-fp-ink-soft: #5c7260;
+  --mc-fp-wall-core: #cfdcca;
+  --mc-fp-shadow: #293d2d;
+  --mc-fp-sun: #ffe298;
+  --mc-fp-sun-cool: #94b8c8;
+  --mc-fp-lamp: #ffe08a;
+  --mc-fp-lamp-soft: #e8b85a;
+  --mc-fp-glass: rgba(178, 220, 218, 0.74);
+  --mc-fp-sill: #9ea87e;
+  --mc-fp-curtain: #f3f8f0;
+  --mc-fp-piano: #2f3831;
+  --mc-fp-piano-keys: #f8fbf6;
+  --mc-fp-ribbon-bg: rgba(252, 254, 249, 0.94);
+  --mc-fp-ribbon-edge: #a3bca6;
+  --mc-fp-snap-guide: #3e7a48;
+  --mc-fp-vignette: rgba(24, 38, 28, 0.40);
+  --mc-fp-cat: #d49862;
+}
+
+/* ============================================================================
+   官方主题 3 / 6：暮色 (dusk · 偏深暖的琥珀与陶土)
+   ============================================================================ */
+:root[data-theme="dusk"],
+[data-theme="dusk"],
+:root[data-theme="amber_dusk"],
+[data-theme="amber_dusk"],
+:root[data-theme="coral"],
+[data-theme="coral"] {
+  color-scheme: light;
+  --mc-scheme: light;
+  --mc-canvas: #faf1e8;
+  --mc-surface: #fffaf4;
+  --mc-surface-soft: #fbf4ec;
+  --mc-surface-raised: #ffffff;
+  --mc-surface-sunken: #efe0d3;
+  --mc-veil: rgba(255, 250, 244, 0.84);
+  --mc-veil-strong: rgba(255, 250, 244, 0.94);
+
+  --mc-text: #453831;
+  --mc-text-strong: #312721;
+  --mc-text-soft: #7a685e;
+  --mc-text-faint: #796b64;
+  --mc-text-invert: #fffaf4;
+
+  --mc-accent: #b85f42;
+  --mc-accent-hover: #9b4b32;
+  --mc-accent-quiet: #fae5da;
+  --mc-accent-ink: #964b33;
+  --mc-accent-solid: #a8553b;
+  --mc-accent-solid-hover: #8d452f;
+  --mc-on-solid: #fffaf4;
+  --mc-brand: #c26c4d;
+
+  --mc-line: rgba(120, 88, 70, 0.16);
+  --mc-line-firm: rgba(120, 88, 70, 0.28);
+
+  --mc-ok: #5b7f5c;
+  --mc-ok-quiet: #e9f0e5;
+  --mc-ok-ink: #4a6a4b;
+  --mc-warn: #a8792b;
+  --mc-warn-quiet: #f9eed8;
+  --mc-warn-ink: #89601d;
+  --mc-risk: #ab4f45;
+  --mc-risk-quiet: #fae7e4;
+  --mc-risk-ink: #8d3f36;
+
+  --mc-focus: #a7553b;
+  --mc-window-glow: #ffbe6b;
+  --mc-window-glow-soft: rgba(255, 190, 107, 0.5);
+
+  --mc-shadow-sm: 0 2px 8px rgba(110, 74, 54, 0.06);
+  --mc-shadow: 0 8px 28px rgba(110, 74, 54, 0.08);
+  --mc-shadow-lift: 0 14px 36px rgba(110, 74, 54, 0.14);
+
+  --mc-heading-font: var(--mc-font-serif);
+  --mc-paper-pattern:
+    repeating-linear-gradient(135deg, transparent 0 11px, rgba(184, 95, 66, 0.038) 11px 12px);
+  --mc-paper-size: auto;
+
+  --mc-map-ocean: #dfd8dc;
+  --mc-map-ocean-deep: #c7bdc6;
+  --mc-map-land: #f5e9dc;
+  --mc-map-land-stroke: #caa993;
+  --mc-map-park: #e4e1cf;
+  --mc-map-water: #cfd3db;
+  --mc-map-road: #fffaf4;
+  --mc-map-road-major: #ebd1be;
+  --mc-map-building: #e7d2c2;
+  --mc-map-building-top: #f7eadf;
+  --mc-map-arc: #b85f42;
+  --mc-map-flight: #c9713a;
+  --mc-map-distance: #6b6f93;
+  --mc-map-fog: rgba(250, 241, 232, 0.78);
+  --mc-map-grid: rgba(120, 88, 70, 0.12);
+
+  --mc-indoor-bg: #f6ebe0;
+  --mc-indoor-floor: #fff9f2;
+  --mc-indoor-floor-alt: #f4e6d8;
+  --mc-indoor-wall: #4d382f;
+  --mc-indoor-wall-fill: #dec6b6;
+  --mc-indoor-furn: #e6cfc0;
+  --mc-indoor-furn-stroke: #725245;
+  --mc-indoor-wood: #ba7b57;
+  --mc-indoor-fabric: #f0dfd2;
+  --mc-indoor-plant: #5b7f5c;
+
+  --mc-fp-paper: #f2e4d6;
+  --mc-fp-paper-grain: rgba(160, 96, 66, 0.08);
+  --mc-fp-ink: #4b342b;
+  --mc-fp-ink-soft: #856254;
+  --mc-fp-wall-core: #e3cab8;
+  --mc-fp-shadow: #543224;
+  --mc-fp-sun: #ffc478;
+  --mc-fp-sun-cool: #a29ec8;
+  --mc-fp-lamp: #ffd07a;
+  --mc-fp-lamp-soft: #ea9a4e;
+  --mc-fp-glass: rgba(206, 208, 226, 0.72);
+  --mc-fp-sill: #c88660;
+  --mc-fp-curtain: #fcf0e5;
+  --mc-fp-piano: #3d2c26;
+  --mc-fp-piano-keys: #fdf6ef;
+  --mc-fp-ribbon-bg: rgba(255, 248, 240, 0.94);
+  --mc-fp-ribbon-edge: #cfa48b;
+  --mc-fp-snap-guide: #b85639;
+  --mc-fp-vignette: rgba(52, 30, 24, 0.44);
+  --mc-fp-cat: #d48356;
+}
+
+/* ============================================================================
+   官方主题 4 / 6：夜读 (night · 低照度靛蓝与月白，夜间查看)
+   ============================================================================ */
+:root[data-theme="night"],
+[data-theme="night"],
+:root[data-theme="midnight_ink"],
+[data-theme="midnight_ink"],
+:root[data-theme="dark"],
+[data-theme="dark"] {
+  color-scheme: dark;
+  --mc-scheme: dark;
+  --mc-canvas: #15171f;
+  --mc-surface: #22252f;
+  --mc-surface-soft: #1c1f28;
+  --mc-surface-raised: #282c38;
+  --mc-surface-sunken: #181a22;
+  --mc-veil: rgba(28, 30, 39, 0.86);
+  --mc-veil-strong: rgba(28, 30, 39, 0.95);
+
+  --mc-text: #e5e6ec;
+  --mc-text-strong: #f5f5f9;
+  --mc-text-soft: #a5a8b8;
+  --mc-text-faint: #878b9a;
+  --mc-text-invert: #171920;
+
+  --mc-accent: #93a8d8;
+  --mc-accent-hover: #7b92c8;
+  --mc-accent-quiet: #252a3a;
+  --mc-accent-ink: #b3c3e8;
+  --mc-accent-solid: #61749f;
+  --mc-accent-solid-hover: #51638d;
+  --mc-on-solid: #ffffff;
+  --mc-brand: #8b9ed0;
+
+  --mc-line: rgba(255, 255, 255, 0.10);
+  --mc-line-firm: rgba(255, 255, 255, 0.20);
+
+  --mc-ok: #6fbf9a;
+  --mc-ok-quiet: #1c3029;
+  --mc-ok-ink: #87d0ad;
+  --mc-warn: #d9ae6d;
+  --mc-warn-quiet: #312818;
+  --mc-warn-ink: #e6c287;
+  --mc-risk: #d18f98;
+  --mc-risk-quiet: #301f23;
+  --mc-risk-ink: #dda1aa;
+
+  --mc-focus: #93a8d8;
+  --mc-window-glow: #ffd479;
+  --mc-window-glow-soft: rgba(255, 212, 121, 0.52);
+
+  --mc-shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.26);
+  --mc-shadow: 0 10px 26px rgba(0, 0, 0, 0.32);
+  --mc-shadow-lift: 0 14px 32px rgba(0, 0, 0, 0.46);
+
+  --mc-heading-font: var(--mc-font-serif);
+  --mc-paper-pattern:
+    repeating-linear-gradient(0deg, transparent 0 35px, rgba(147, 168, 216, 0.05) 35px 36px);
+  --mc-paper-size: auto;
+
+  --mc-map-ocean: #10131d;
+  --mc-map-ocean-deep: #0b0d14;
+  --mc-map-land: #1c202d;
+  --mc-map-land-stroke: #404b68;
+  --mc-map-park: #1a2a29;
+  --mc-map-water: #141c2c;
+  --mc-map-road: #2a3145;
+  --mc-map-road-major: #3c4663;
+  --mc-map-building: #242a3b;
+  --mc-map-building-top: #31394f;
+  --mc-map-arc: #93a8d8;
+  --mc-map-flight: #e6c287;
+  --mc-map-distance: #87d0ad;
+  --mc-map-fog: rgba(21, 23, 31, 0.82);
+  --mc-map-grid: rgba(147, 168, 216, 0.13);
+
+  --mc-indoor-bg: #15171f;
+  --mc-indoor-floor: #1e222d;
+  --mc-indoor-floor-alt: #191c26;
+  --mc-indoor-wall: #93a8d8;
+  --mc-indoor-wall-fill: #293044;
+  --mc-indoor-furn: #252b3d;
+  --mc-indoor-furn-stroke: #9fb2de;
+  --mc-indoor-wood: #61749f;
+  --mc-indoor-fabric: #2b3246;
+  --mc-indoor-plant: #6fbf9a;
+
+  --mc-fp-paper: #131620;
+  --mc-fp-paper-grain: rgba(147, 168, 216, 0.07);
+  --mc-fp-ink: #a2b5e0;
+  --mc-fp-ink-soft: #788ab6;
+  --mc-fp-wall-core: #2b3348;
+  --mc-fp-shadow: #070a12;
+  --mc-fp-sun: #ffd88a;
+  --mc-fp-sun-cool: #8db0e8;
+  --mc-fp-lamp: #ffe08e;
+  --mc-fp-lamp-soft: #f2b758;
+  --mc-fp-glass: rgba(102, 134, 192, 0.48);
+  --mc-fp-sill: #6c7ea8;
+  --mc-fp-curtain: #2d354a;
+  --mc-fp-piano: #1b202e;
+  --mc-fp-piano-keys: #e8ebf4;
+  --mc-fp-ribbon-bg: rgba(34, 38, 52, 0.94);
+  --mc-fp-ribbon-edge: #5a6c94;
+  --mc-fp-snap-guide: #8eb4ff;
+  --mc-fp-vignette: rgba(7, 9, 16, 0.58);
+  --mc-fp-cat: #d8a774;
+}
+
+/* ============================================================================
+   官方主题 5 / 6：深林 (walnut · 胡桃木与苔绿的深色，暖而稳)
+   ============================================================================ */
+:root[data-theme="walnut"],
+[data-theme="walnut"],
+:root[data-theme="walnut_study"],
+[data-theme="walnut_study"] {
+  color-scheme: dark;
+  --mc-scheme: dark;
+  --mc-canvas: #1d1a16;
+  --mc-surface: #2a2620;
+  --mc-surface-soft: #242019;
+  --mc-surface-raised: #332e26;
+  --mc-surface-sunken: #1a1713;
+  --mc-veil: rgba(36, 32, 25, 0.88);
+  --mc-veil-strong: rgba(36, 32, 25, 0.96);
+
+  --mc-text: #e8e2d6;
+  --mc-text-strong: #f5f0e6;
+  --mc-text-soft: #b3aa99;
+  --mc-text-faint: #948c7d;
+  --mc-text-invert: #1a1713;
+
+  --mc-accent: #b5926a;
+  --mc-accent-hover: #c8a67f;
+  --mc-accent-quiet: #332c22;
+  --mc-accent-ink: #d0b28e;
+  --mc-accent-solid: #8a6c4a;
+  --mc-accent-solid-hover: #785c3d;
+  --mc-on-solid: #ffffff;
+  --mc-brand: #aa8a63;
+
+  --mc-line: rgba(232, 226, 214, 0.12);
+  --mc-line-firm: rgba(232, 226, 214, 0.22);
+
+  --mc-ok: #8aa87a;
+  --mc-ok-quiet: #262b1f;
+  --mc-ok-ink: #a3bf92;
+  --mc-warn: #cfa75f;
+  --mc-warn-quiet: #2e2718;
+  --mc-warn-ink: #ddba7b;
+  --mc-risk: #c98a80;
+  --mc-risk-quiet: #2f2220;
+  --mc-risk-ink: #d79f96;
+
+  --mc-focus: #b5926a;
+  --mc-window-glow: #f2be6b;
+  --mc-window-glow-soft: rgba(242, 190, 107, 0.48);
+
+  --mc-shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.28);
+  --mc-shadow: 0 10px 26px rgba(0, 0, 0, 0.34);
+  --mc-shadow-lift: 0 14px 32px rgba(0, 0, 0, 0.48);
+
+  --mc-heading-font: "FangSong", "STSong", "Songti SC", var(--mc-font-serif);
+  --mc-paper-pattern:
+    repeating-linear-gradient(90deg, transparent 0 79px, rgba(181, 146, 106, 0.05) 79px 80px);
+  --mc-paper-size: auto;
+
+  --mc-map-ocean: #161411;
+  --mc-map-ocean-deep: #110f0c;
+  --mc-map-land: #26221b;
+  --mc-map-land-stroke: #5e503d;
+  --mc-map-park: #232c1f;
+  --mc-map-water: #1c2220;
+  --mc-map-road: #383127;
+  --mc-map-road-major: #524535;
+  --mc-map-building: #322c23;
+  --mc-map-building-top: #40382d;
+  --mc-map-arc: #b5926a;
+  --mc-map-flight: #ddba7b;
+  --mc-map-distance: #8aa87a;
+  --mc-map-fog: rgba(29, 26, 22, 0.84);
+  --mc-map-grid: rgba(181, 146, 106, 0.13);
+
+  --mc-indoor-bg: #1d1a16;
+  --mc-indoor-floor: #29241e;
+  --mc-indoor-floor-alt: #221e19;
+  --mc-indoor-wall: #b5926a;
+  --mc-indoor-wall-fill: #3a3228;
+  --mc-indoor-furn: #342d24;
+  --mc-indoor-furn-stroke: #c7a982;
+  --mc-indoor-wood: #8a6c4a;
+  --mc-indoor-fabric: #3b342a;
+  --mc-indoor-plant: #8aa87a;
+
+  --mc-fp-paper: #1a1713;
+  --mc-fp-paper-grain: rgba(181, 146, 106, 0.07);
+  --mc-fp-ink: #c7a67e;
+  --mc-fp-ink-soft: #967c5c;
+  --mc-fp-wall-core: #3c3329;
+  --mc-fp-shadow: #0c0906;
+  --mc-fp-sun: #f7c97a;
+  --mc-fp-sun-cool: #9ca9c4;
+  --mc-fp-lamp: #ffd680;
+  --mc-fp-lamp-soft: #e6a84c;
+  --mc-fp-glass: rgba(132, 152, 162, 0.44);
+  --mc-fp-sill: #9a7954;
+  --mc-fp-curtain: #3a332a;
+  --mc-fp-piano: #201a15;
+  --mc-fp-piano-keys: #efe8dc;
+  --mc-fp-ribbon-bg: rgba(44, 38, 31, 0.95);
+  --mc-fp-ribbon-edge: #7c6549;
+  --mc-fp-snap-guide: #dfb478;
+  --mc-fp-vignette: rgba(12, 9, 6, 0.56);
+  --mc-fp-cat: #d49c64;
+}
+
+/* ============================================================================
+   官方主题 6 / 6：高对比 (contrast · 纯黑白加高饱和强调，弱视与强光友好)
+   ============================================================================ */
+:root[data-theme="contrast"],
+[data-theme="contrast"],
+:root[data-theme="high_contrast"],
+[data-theme="high_contrast"] {
+  color-scheme: light;
+  --mc-scheme: light;
+  --mc-canvas: #ffffff;
+  --mc-surface: #ffffff;
+  --mc-surface-soft: #f4f4f4;
+  --mc-surface-raised: #ffffff;
+  --mc-surface-sunken: #e8e8e8;
+  --mc-veil: rgba(255, 255, 255, 0.94);
+  --mc-veil-strong: rgba(255, 255, 255, 0.98);
+
+  --mc-text: #000000;
+  --mc-text-strong: #000000;
+  --mc-text-soft: #2b2b2b;
+  --mc-text-faint: #444444;
+  --mc-text-invert: #ffffff;
+
+  --mc-accent: #0033cc;
+  --mc-accent-hover: #002599;
+  --mc-accent-quiet: #e0e8ff;
+  --mc-accent-ink: #002599;
+  --mc-accent-solid: #0033cc;
+  --mc-accent-solid-hover: #002599;
+  --mc-on-solid: #ffffff;
+  --mc-brand: #0033cc;
+
+  --mc-line: rgba(0, 0, 0, 0.42);
+  --mc-line-firm: rgba(0, 0, 0, 0.72);
+
+  --mc-ok: #0a6b2f;
+  --mc-ok-quiet: #dff5e5;
+  --mc-ok-ink: #075423;
+  --mc-warn: #8a5a00;
+  --mc-warn-quiet: #fdf0d5;
+  --mc-warn-ink: #6b4500;
+  --mc-risk: #a80016;
+  --mc-risk-quiet: #fde5e8;
+  --mc-risk-ink: #840012;
+
+  --mc-focus: #0033cc;
+  --mc-window-glow: #d48800;
+  --mc-window-glow-soft: rgba(212, 136, 0, 0.32);
+
+  /* 高对比主题：天光丝带改为高可读纯白/纯黑强边界 */
+  --mc-sky-dawn: #1b365d;
+  --mc-sky-morning: #124076;
+  --mc-sky-afternoon: #5c3a00;
+  --mc-sky-sunset: #7a2c00;
+  --mc-sky-dusk: #2e1a47;
+  --mc-sky-night: #000000;
+  --mc-sky-rain: #263238;
+  --mc-sky-snow: #1f3b4d;
+  --mc-sky-scrim: rgba(0, 0, 0, 0.42);
+  --mc-sky-badge-bg: #ffffff;
+  --mc-sky-badge-border: #000000;
+  --mc-sky-badge-ink: #000000;
+  --mc-sky-badge-glow: rgba(0, 51, 204, 0.36);
+
+  --mc-shadow-sm: 0 1px 0 rgba(0, 0, 0, 0.22);
+  --mc-shadow: 0 2px 0 rgba(0, 0, 0, 0.28);
+  --mc-shadow-lift: 0 3px 0 rgba(0, 0, 0, 0.42);
+
+  --mc-heading-font: var(--mc-font-sans);
+  --mc-paper-pattern: none;
+  --mc-paper-size: auto;
+
+  --mc-map-ocean: #dce8f5;
+  --mc-map-ocean-deep: #bfd6ee;
+  --mc-map-land: #f7f7f7;
+  --mc-map-land-stroke: #333333;
+  --mc-map-park: #dff2e3;
+  --mc-map-water: #cbe0f5;
+  --mc-map-road: #ffffff;
+  --mc-map-road-major: #cccccc;
+  --mc-map-building: #e2e2e2;
+  --mc-map-building-top: #f4f4f4;
+  --mc-map-arc: #0033cc;
+  --mc-map-flight: #8a5a00;
+  --mc-map-distance: #0a6b2f;
+  --mc-map-fog: rgba(255, 255, 255, 0.88);
+  --mc-map-grid: rgba(0, 0, 0, 0.22);
+
+  --mc-indoor-bg: #ffffff;
+  --mc-indoor-floor: #f8f8f8;
+  --mc-indoor-floor-alt: #ececec;
+  --mc-indoor-wall: #000000;
+  --mc-indoor-wall-fill: #d4d4d4;
+  --mc-indoor-furn: #e8e8e8;
+  --mc-indoor-furn-stroke: #111111;
+  --mc-indoor-wood: #5a4224;
+  --mc-indoor-fabric: #e0e8ff;
+  --mc-indoor-plant: #0a6b2f;
+
+  --mc-fp-paper: #f4f4f4;
+  --mc-fp-paper-grain: rgba(0, 0, 0, 0.05);
+  --mc-fp-ink: #000000;
+  --mc-fp-ink-soft: #262626;
+  --mc-fp-wall-core: #cccccc;
+  --mc-fp-shadow: #000000;
+  --mc-fp-sun: #d48800;
+  --mc-fp-sun-cool: #0033cc;
+  --mc-fp-lamp: #d48800;
+  --mc-fp-lamp-soft: #8a5a00;
+  --mc-fp-glass: rgba(0, 51, 204, 0.24);
+  --mc-fp-sill: #444444;
+  --mc-fp-curtain: #ffffff;
+  --mc-fp-piano: #111111;
+  --mc-fp-piano-keys: #ffffff;
+  --mc-fp-ribbon-bg: #ffffff;
+  --mc-fp-ribbon-edge: #000000;
+  --mc-fp-snap-guide: #0033cc;
+  --mc-fp-vignette: rgba(0, 0, 0, 0.22);
+  --mc-fp-cat: #8a5a00;
+
+  --mc-hud-surface: #000000;
+  --mc-hud-surface-deep: #000000;
+  --mc-hud-surface-sunken: #000000;
+  --mc-hud-text: #ffffff;
+  --mc-hud-text-soft: #f0f4ff;
+  --mc-hud-accent: #66b3ff;
+  --mc-hud-accent-solid: #0033cc;
+}
+
+/* ============================================================================
+   旧版地图主题向后兼容块（确保既有世界档案与回归测试 100% 对称解析）
+   ============================================================================ */
+
+/* Legacy Alias: muji_paper -> dawn */
+:root[data-theme="muji_paper"],
+[data-theme="muji_paper"] {
+  color-scheme: light;
+  --mc-scheme: light;
+  --mc-canvas: #f4f1ea;
+  --mc-surface: #fffdf8;
+  --mc-surface-soft: #f9f6ef;
+  --mc-surface-raised: #ffffff;
+  --mc-surface-sunken: #ece7dc;
+  --mc-veil: rgba(255, 253, 248, 0.84);
+  --mc-veil-strong: rgba(255, 253, 248, 0.94);
+
+  --mc-text: #3b3730;
+  --mc-text-strong: #282520;
+  --mc-text-soft: #6d675b;
+  --mc-text-faint: #726d65;
+  --mc-text-invert: #fffdf8;
+
+  --mc-accent: #9a6f45;
+  --mc-accent-hover: #7d5936;
+  --mc-accent-quiet: #f2e8d9;
+  --mc-accent-ink: #7a5636;
+  --mc-accent-solid: #8a6540;
+  --mc-accent-solid-hover: #725235;
+  --mc-on-solid: #fffdf8;
+  --mc-brand: #a87d52;
+
+  --mc-line: rgba(120, 105, 85, 0.16);
+  --mc-line-firm: rgba(120, 105, 85, 0.28);
+
+  --mc-ok: #5f7f52;
+  --mc-ok-quiet: #eaf0e3;
+  --mc-ok-ink: #4e6a43;
+  --mc-warn: #a8802f;
+  --mc-warn-quiet: #f8efda;
+  --mc-warn-ink: #87661f;
+  --mc-risk: #a86055;
+  --mc-risk-quiet: #f7e9e5;
+  --mc-risk-ink: #8a4c43;
+
+  --mc-focus: #896540;
+  --mc-window-glow: #f5c978;
+  --mc-window-glow-soft: rgba(245, 201, 120, 0.45);
+
+  --mc-shadow-sm: 0 2px 8px rgba(96, 80, 60, 0.06);
+  --mc-shadow: 0 8px 28px rgba(96, 80, 60, 0.07);
+  --mc-shadow-lift: 0 14px 36px rgba(96, 80, 60, 0.13);
+
+  --mc-heading-font: var(--mc-font-serif);
+  --mc-paper-pattern:
+    linear-gradient(90deg, rgba(154, 111, 69, 0.05) 1px, transparent 1px),
+    repeating-linear-gradient(0deg, transparent 0 31px, rgba(154, 111, 69, 0.038) 31px 32px);
+  --mc-paper-size: 40px 100%, auto;
+
+  --mc-map-ocean: #dce5e8;
+  --mc-map-ocean-deep: #c5d4db;
+  --mc-map-land: #efe9dc;
+  --mc-map-land-stroke: #c4b79f;
+  --mc-map-park: #dde6d5;
+  --mc-map-water: #c8dce3;
+  --mc-map-road: #fbf8f1;
+  --mc-map-road-major: #e6d6bc;
+  --mc-map-building: #e2d8c5;
+  --mc-map-building-top: #f2ebe0;
+  --mc-map-arc: #9a6f45;
+  --mc-map-flight: #c88a3b;
+  --mc-map-distance: #6b889c;
+  --mc-map-fog: rgba(244, 241, 234, 0.78);
+  --mc-map-grid: rgba(120, 105, 85, 0.12);
+
+  --mc-indoor-bg: #f6f2e8;
+  --mc-indoor-floor: #fcf9f2;
+  --mc-indoor-floor-alt: #f3ede0;
+  --mc-indoor-wall: #4b4338;
+  --mc-indoor-wall-fill: #d8cebd;
+  --mc-indoor-furn: #dfd3bf;
+  --mc-indoor-furn-stroke: #6f6252;
+  --mc-indoor-wood: #b88c5d;
+  --mc-indoor-fabric: #e7dfd1;
+  --mc-indoor-plant: #5f7f52;
+
+  --mc-fp-paper: #efe8da;
+  --mc-fp-paper-grain: rgba(138, 108, 74, 0.08);
+  --mc-fp-ink: #463c31;
+  --mc-fp-ink-soft: #7b6c5a;
+  --mc-fp-wall-core: #dfd4c2;
+  --mc-fp-shadow: #4a3a28;
+  --mc-fp-sun: #ffd88c;
+  --mc-fp-sun-cool: #9eb6dc;
+  --mc-fp-lamp: #ffda88;
+  --mc-fp-lamp-soft: #f2b454;
+  --mc-fp-glass: rgba(190, 222, 236, 0.74);
+  --mc-fp-sill: #c7a074;
+  --mc-fp-curtain: #f7efe0;
+  --mc-fp-piano: #3b312a;
+  --mc-fp-piano-keys: #fbf7ee;
+  --mc-fp-ribbon-bg: rgba(255, 251, 242, 0.94);
+  --mc-fp-ribbon-edge: #c7b497;
+  --mc-fp-snap-guide: #c46c3b;
+  --mc-fp-vignette: rgba(42, 34, 28, 0.42);
+  --mc-fp-cat: #d6965c;
+}
+
+/* Legacy Alias: courtyard_sage -> courtyard */
+:root[data-theme="courtyard_sage"],
+[data-theme="courtyard_sage"] {
+  color-scheme: light;
+  --mc-scheme: light;
+  --mc-canvas: #eef3ec;
+  --mc-surface: #fdfefb;
+  --mc-surface-soft: #f5f9f3;
+  --mc-surface-raised: #ffffff;
+  --mc-surface-sunken: #e3ebe0;
+  --mc-veil: rgba(253, 254, 251, 0.84);
+  --mc-veil-strong: rgba(253, 254, 251, 0.94);
+
+  --mc-text: #333a33;
+  --mc-text-strong: #212822;
+  --mc-text-soft: #616b60;
+  --mc-text-faint: #687068;
+  --mc-text-invert: #fdfefb;
+
+  --mc-accent: #4a7c50;
+  --mc-accent-hover: #3a6540;
+  --mc-accent-quiet: #e6efe4;
+  --mc-accent-ink: #3b6541;
+  --mc-accent-solid: #46754c;
+  --mc-accent-solid-hover: #375e3d;
+  --mc-on-solid: #fdfefb;
+  --mc-brand: #57875d;
+
+  --mc-line: rgba(74, 90, 74, 0.14);
+  --mc-line-firm: rgba(74, 90, 74, 0.26);
+
+  --mc-ok: #4a7c50;
+  --mc-ok-quiet: #e4efe2;
+  --mc-ok-ink: #3b6541;
+  --mc-warn: #9c7422;
+  --mc-warn-quiet: #f7f0dc;
+  --mc-warn-ink: #7d5c17;
+  --mc-risk: #a5524a;
+  --mc-risk-quiet: #f7e9e6;
+  --mc-risk-ink: #874139;
+
+  --mc-focus: #46754c;
+  --mc-window-glow: #f5cf7a;
+  --mc-window-glow-soft: rgba(245, 207, 122, 0.44);
+
+  --mc-shadow-sm: 0 2px 8px rgba(58, 80, 60, 0.05);
+  --mc-shadow: 0 8px 28px rgba(58, 80, 60, 0.06);
+  --mc-shadow-lift: 0 14px 36px rgba(58, 80, 60, 0.12);
+
+  --mc-heading-font: var(--mc-font-sans);
+  --mc-paper-pattern:
+    linear-gradient(90deg, transparent 0 63px, rgba(74, 124, 80, 0.045) 63px 64px);
+  --mc-paper-size: auto;
+
+  --mc-map-ocean: #d3e5e1;
+  --mc-map-ocean-deep: #b8d3ce;
+  --mc-map-land: #ebf1e6;
+  --mc-map-land-stroke: #a6beaa;
+  --mc-map-park: #cfe2cc;
+  --mc-map-water: #bddad7;
+  --mc-map-road: #fafcf9;
+  --mc-map-road-major: #d6e3cf;
+  --mc-map-building: #d5e0d2;
+  --mc-map-building-top: #eef4eb;
+  --mc-map-arc: #4a7c50;
+  --mc-map-flight: #3d7a6c;
+  --mc-map-distance: #4b7485;
+  --mc-map-fog: rgba(238, 243, 236, 0.78);
+  --mc-map-grid: rgba(74, 90, 74, 0.11);
+
+  --mc-indoor-bg: #edf3ea;
+  --mc-indoor-floor: #f9fcf7;
+  --mc-indoor-floor-alt: #ebf2e7;
+  --mc-indoor-wall: #354739;
+  --mc-indoor-wall-fill: #c7d6c5;
+  --mc-indoor-furn: #d6e1d1;
+  --mc-indoor-furn-stroke: #4e6351;
+  --mc-indoor-wood: #8f9e73;
+  --mc-indoor-fabric: #e3ece0;
+  --mc-indoor-plant: #4a7c50;
+
+  --mc-fp-paper: #e6efe2;
+  --mc-fp-paper-grain: rgba(74, 106, 78, 0.08);
+  --mc-fp-ink: #2f4133;
+  --mc-fp-ink-soft: #5c7260;
+  --mc-fp-wall-core: #cfdcca;
+  --mc-fp-shadow: #293d2d;
+  --mc-fp-sun: #ffe298;
+  --mc-fp-sun-cool: #94b8c8;
+  --mc-fp-lamp: #ffe08a;
+  --mc-fp-lamp-soft: #e8b85a;
+  --mc-fp-glass: rgba(178, 220, 218, 0.74);
+  --mc-fp-sill: #9ea87e;
+  --mc-fp-curtain: #f3f8f0;
+  --mc-fp-piano: #2f3831;
+  --mc-fp-piano-keys: #f8fbf6;
+  --mc-fp-ribbon-bg: rgba(252, 254, 249, 0.94);
+  --mc-fp-ribbon-edge: #a3bca6;
+  --mc-fp-snap-guide: #3e7a48;
+  --mc-fp-vignette: rgba(24, 38, 28, 0.40);
+  --mc-fp-cat: #d49862;
+}
+
+/* Legacy Alias: dusk_amber -> dusk */
+:root[data-theme="dusk_amber"],
+[data-theme="dusk_amber"] {
+  color-scheme: light;
+  --mc-scheme: light;
+  --mc-canvas: #faf1e8;
+  --mc-surface: #fffaf4;
+  --mc-surface-soft: #fbf4ec;
+  --mc-surface-raised: #ffffff;
+  --mc-surface-sunken: #efe0d3;
+  --mc-veil: rgba(255, 250, 244, 0.84);
+  --mc-veil-strong: rgba(255, 250, 244, 0.94);
+
+  --mc-text: #453831;
+  --mc-text-strong: #312721;
+  --mc-text-soft: #7a685e;
+  --mc-text-faint: #796b64;
+  --mc-text-invert: #fffaf4;
+
+  --mc-accent: #b85f42;
+  --mc-accent-hover: #9b4b32;
+  --mc-accent-quiet: #fae5da;
+  --mc-accent-ink: #964b33;
+  --mc-accent-solid: #a8553b;
+  --mc-accent-solid-hover: #8d452f;
+  --mc-on-solid: #fffaf4;
+  --mc-brand: #c26c4d;
+
+  --mc-line: rgba(120, 88, 70, 0.16);
+  --mc-line-firm: rgba(120, 88, 70, 0.28);
+
+  --mc-ok: #5b7f5c;
+  --mc-ok-quiet: #e9f0e5;
+  --mc-ok-ink: #4a6a4b;
+  --mc-warn: #a8792b;
+  --mc-warn-quiet: #f9eed8;
+  --mc-warn-ink: #89601d;
+  --mc-risk: #ab4f45;
+  --mc-risk-quiet: #fae7e4;
+  --mc-risk-ink: #8d3f36;
+
+  --mc-focus: #a7553b;
+  --mc-window-glow: #ffbe6b;
+  --mc-window-glow-soft: rgba(255, 190, 107, 0.5);
+
+  --mc-shadow-sm: 0 2px 8px rgba(110, 74, 54, 0.06);
+  --mc-shadow: 0 8px 28px rgba(110, 74, 54, 0.08);
+  --mc-shadow-lift: 0 14px 36px rgba(110, 74, 54, 0.14);
+
+  --mc-heading-font: var(--mc-font-serif);
+  --mc-paper-pattern:
+    repeating-linear-gradient(135deg, transparent 0 11px, rgba(184, 95, 66, 0.038) 11px 12px);
+  --mc-paper-size: auto;
+
+  --mc-map-ocean: #dfd8dc;
+  --mc-map-ocean-deep: #c7bdc6;
+  --mc-map-land: #f5e9dc;
+  --mc-map-land-stroke: #caa993;
+  --mc-map-park: #e4e1cf;
+  --mc-map-water: #cfd3db;
+  --mc-map-road: #fffaf4;
+  --mc-map-road-major: #ebd1be;
+  --mc-map-building: #e7d2c2;
+  --mc-map-building-top: #f7eadf;
+  --mc-map-arc: #b85f42;
+  --mc-map-flight: #c9713a;
+  --mc-map-distance: #6b6f93;
+  --mc-map-fog: rgba(250, 241, 232, 0.78);
+  --mc-map-grid: rgba(120, 88, 70, 0.12);
+
+  --mc-indoor-bg: #f6ebe0;
+  --mc-indoor-floor: #fff9f2;
+  --mc-indoor-floor-alt: #f4e6d8;
+  --mc-indoor-wall: #4d382f;
+  --mc-indoor-wall-fill: #dec6b6;
+  --mc-indoor-furn: #e6cfc0;
+  --mc-indoor-furn-stroke: #725245;
+  --mc-indoor-wood: #ba7b57;
+  --mc-indoor-fabric: #f0dfd2;
+  --mc-indoor-plant: #5b7f5c;
+
+  --mc-fp-paper: #f2e4d6;
+  --mc-fp-paper-grain: rgba(160, 96, 66, 0.08);
+  --mc-fp-ink: #4b342b;
+  --mc-fp-ink-soft: #856254;
+  --mc-fp-wall-core: #e3cab8;
+  --mc-fp-shadow: #543224;
+  --mc-fp-sun: #ffc478;
+  --mc-fp-sun-cool: #a29ec8;
+  --mc-fp-lamp: #ffd07a;
+  --mc-fp-lamp-soft: #ea9a4e;
+  --mc-fp-glass: rgba(206, 208, 226, 0.72);
+  --mc-fp-sill: #c88660;
+  --mc-fp-curtain: #fcf0e5;
+  --mc-fp-piano: #3d2c26;
+  --mc-fp-piano-keys: #fdf6ef;
+  --mc-fp-ribbon-bg: rgba(255, 248, 240, 0.94);
+  --mc-fp-ribbon-edge: #cfa48b;
+  --mc-fp-snap-guide: #b85639;
+  --mc-fp-vignette: rgba(52, 30, 24, 0.44);
+  --mc-fp-cat: #d48356;
+}
+
+/* Legacy Alias: classical_copper (古典铜版画兼容) */
+:root[data-theme="classical_copper"],
+[data-theme="classical_copper"] {
+  color-scheme: light;
+  --mc-scheme: light;
+  --mc-canvas: #f3ecdc;
+  --mc-surface: #fbf7ed;
+  --mc-surface-soft: #f5efe0;
+  --mc-surface-raised: #fffdf6;
+  --mc-surface-sunken: #e5dcc6;
+  --mc-veil: rgba(251, 247, 237, 0.86);
+  --mc-veil-strong: rgba(251, 247, 237, 0.95);
+
+  --mc-text: #352d23;
+  --mc-text-strong: #201a13;
+  --mc-text-soft: #5c5041;
+  --mc-text-faint: #675b4c;
+  --mc-text-invert: #fbf7ed;
+
+  --mc-accent: #8d6334;
+  --mc-accent-hover: #714d26;
+  --mc-accent-quiet: #efe3cc;
+  --mc-accent-ink: #64431e;
+  --mc-accent-solid: #7d562b;
+  --mc-accent-solid-hover: #65431f;
+  --mc-on-solid: #fffdf6;
+  --mc-brand: #8d6334;
+
+  --mc-line: rgba(105, 82, 52, 0.18);
+  --mc-line-firm: rgba(105, 82, 52, 0.34);
+
+  --mc-ok: #4b6e49;
+  --mc-ok-quiet: #e5ede0;
+  --mc-ok-ink: #375535;
+  --mc-warn: #8d681c;
+  --mc-warn-quiet: #f5ebd2;
+  --mc-warn-ink: #6c4d11;
+  --mc-risk: #96483f;
+  --mc-risk-quiet: #f4e4df;
+  --mc-risk-ink: #76342d;
+
+  --mc-focus: #7d562b;
+  --mc-window-glow: #f2be63;
+  --mc-window-glow-soft: rgba(242, 190, 99, 0.46);
+
+  --mc-shadow-sm: 0 2px 8px rgba(72, 54, 30, 0.07);
+  --mc-shadow: 0 8px 26px rgba(72, 54, 30, 0.09);
+  --mc-shadow-lift: 0 16px 40px rgba(72, 54, 30, 0.16);
+
+  --mc-heading-font: var(--mc-font-serif);
+  --mc-paper-pattern:
+    linear-gradient(90deg, rgba(141, 99, 52, 0.06) 1px, transparent 1px),
+    linear-gradient(0deg, rgba(141, 99, 52, 0.06) 1px, transparent 1px);
+  --mc-paper-size: 32px 32px;
+
+  --mc-map-ocean: #d4ddd9;
+  --mc-map-ocean-deep: #bccac5;
+  --mc-map-land: #efe4cd;
+  --mc-map-land-stroke: #9e8159;
+  --mc-map-park: #d9dfc9;
+  --mc-map-water: #c2d1cc;
+  --mc-map-road: #faf4e6;
+  --mc-map-road-major: #dec79e;
+  --mc-map-building: #dccaa9;
+  --mc-map-building-top: #f2e6cf;
+  --mc-map-arc: #8d6334;
+  --mc-map-flight: #a66a2c;
+  --mc-map-distance: #4b6978;
+  --mc-map-fog: rgba(242, 234, 216, 0.8);
+  --mc-map-grid: rgba(112, 86, 52, 0.16);
+
+  --mc-indoor-bg: #efe6d2;
+  --mc-indoor-floor: #faf4e6;
+  --mc-indoor-floor-alt: #eee4ce;
+  --mc-indoor-wall: #3a2e20;
+  --mc-indoor-wall-fill: #ceb998;
+  --mc-indoor-furn: #dec9a8;
+  --mc-indoor-furn-stroke: #5e4931;
+  --mc-indoor-wood: #9e7342;
+  --mc-indoor-fabric: #e7dbc3;
+  --mc-indoor-plant: #55724c;
+
+  --mc-fp-paper: #eae0ca;
+  --mc-fp-paper-grain: rgba(130, 94, 48, 0.09);
+  --mc-fp-ink: #3a2d1e;
+  --mc-fp-ink-soft: #6e583d;
+  --mc-fp-wall-core: #d8c4a4;
+  --mc-fp-shadow: #42301a;
+  --mc-fp-sun: #f6cd7c;
+  --mc-fp-sun-cool: #8fa6ba;
+  --mc-fp-lamp: #f8cf7a;
+  --mc-fp-lamp-soft: #df9f44;
+  --mc-fp-glass: rgba(182, 206, 204, 0.72);
+  --mc-fp-sill: #a87c48;
+  --mc-fp-curtain: #f6eedc;
+  --mc-fp-piano: #33271c;
+  --mc-fp-piano-keys: #faf4e6;
+  --mc-fp-ribbon-bg: rgba(251, 246, 234, 0.95);
+  --mc-fp-ribbon-edge: #b79b72;
+  --mc-fp-snap-guide: #8d5c28;
+  --mc-fp-vignette: rgba(38, 28, 18, 0.44);
+  --mc-fp-cat: #c6864c;
+}
+
+/* Legacy Alias: starlight_blueprint -> night */
+:root[data-theme="starlight_blueprint"],
+[data-theme="starlight_blueprint"] {
+  color-scheme: dark;
+  --mc-scheme: dark;
+  --mc-canvas: #15171f;
+  --mc-surface: #22252f;
+  --mc-surface-soft: #1c1f28;
+  --mc-surface-raised: #282c38;
+  --mc-surface-sunken: #181a22;
+  --mc-veil: rgba(28, 30, 39, 0.86);
+  --mc-veil-strong: rgba(28, 30, 39, 0.95);
+
+  --mc-text: #e5e6ec;
+  --mc-text-strong: #f5f5f9;
+  --mc-text-soft: #a5a8b8;
+  --mc-text-faint: #878b9a;
+  --mc-text-invert: #171920;
+
+  --mc-accent: #93a8d8;
+  --mc-accent-hover: #7b92c8;
+  --mc-accent-quiet: #252a3a;
+  --mc-accent-ink: #b3c3e8;
+  --mc-accent-solid: #61749f;
+  --mc-accent-solid-hover: #51638d;
+  --mc-on-solid: #ffffff;
+  --mc-brand: #8b9ed0;
+
+  --mc-line: rgba(255, 255, 255, 0.10);
+  --mc-line-firm: rgba(255, 255, 255, 0.20);
+
+  --mc-ok: #6fbf9a;
+  --mc-ok-quiet: #1c3029;
+  --mc-ok-ink: #87d0ad;
+  --mc-warn: #d9ae6d;
+  --mc-warn-quiet: #312818;
+  --mc-warn-ink: #e6c287;
+  --mc-risk: #d18f98;
+  --mc-risk-quiet: #301f23;
+  --mc-risk-ink: #dda1aa;
+
+  --mc-focus: #93a8d8;
+  --mc-window-glow: #ffd479;
+  --mc-window-glow-soft: rgba(255, 212, 121, 0.52);
+
+  --mc-shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.26);
+  --mc-shadow: 0 10px 26px rgba(0, 0, 0, 0.32);
+  --mc-shadow-lift: 0 14px 32px rgba(0, 0, 0, 0.46);
+
+  --mc-heading-font: var(--mc-font-serif);
+  --mc-paper-pattern:
+    repeating-linear-gradient(0deg, transparent 0 35px, rgba(147, 168, 216, 0.05) 35px 36px);
+  --mc-paper-size: auto;
+
+  --mc-map-ocean: #10131d;
+  --mc-map-ocean-deep: #0b0d14;
+  --mc-map-land: #1c202d;
+  --mc-map-land-stroke: #404b68;
+  --mc-map-park: #1a2a29;
+  --mc-map-water: #141c2c;
+  --mc-map-road: #2a3145;
+  --mc-map-road-major: #3c4663;
+  --mc-map-building: #242a3b;
+  --mc-map-building-top: #31394f;
+  --mc-map-arc: #93a8d8;
+  --mc-map-flight: #e6c287;
+  --mc-map-distance: #87d0ad;
+  --mc-map-fog: rgba(21, 23, 31, 0.82);
+  --mc-map-grid: rgba(147, 168, 216, 0.13);
+
+  --mc-indoor-bg: #15171f;
+  --mc-indoor-floor: #1e222d;
+  --mc-indoor-floor-alt: #191c26;
+  --mc-indoor-wall: #93a8d8;
+  --mc-indoor-wall-fill: #293044;
+  --mc-indoor-furn: #252b3d;
+  --mc-indoor-furn-stroke: #9fb2de;
+  --mc-indoor-wood: #61749f;
+  --mc-indoor-fabric: #2b3246;
+  --mc-indoor-plant: #6fbf9a;
+
+  --mc-fp-paper: #131620;
+  --mc-fp-paper-grain: rgba(147, 168, 216, 0.07);
+  --mc-fp-ink: #a2b5e0;
+  --mc-fp-ink-soft: #788ab6;
+  --mc-fp-wall-core: #2b3348;
+  --mc-fp-shadow: #070a12;
+  --mc-fp-sun: #ffd88a;
+  --mc-fp-sun-cool: #8db0e8;
+  --mc-fp-lamp: #ffe08e;
+  --mc-fp-lamp-soft: #f2b758;
+  --mc-fp-glass: rgba(102, 134, 192, 0.48);
+  --mc-fp-sill: #6c7ea8;
+  --mc-fp-curtain: #2d354a;
+  --mc-fp-piano: #1b202e;
+  --mc-fp-piano-keys: #e8ebf4;
+  --mc-fp-ribbon-bg: rgba(34, 38, 52, 0.94);
+  --mc-fp-ribbon-edge: #5a6c94;
+  --mc-fp-snap-guide: #8eb4ff;
+  --mc-fp-vignette: rgba(7, 9, 16, 0.58);
+  --mc-fp-cat: #d8a774;
+}
+
+/* ============================================================================
+   全局重置、无障碍焦点环、轻量省电模式与减动效适配
+   ============================================================================ */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--mc-canvas);
+  background-image: var(--mc-paper-pattern);
+  background-size: var(--mc-paper-size);
+  color: var(--mc-text);
+  font-family: var(--mc-font-sans);
+  font-size: var(--mc-text-base);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2.5px solid var(--mc-focus);
+  outline-offset: 2px;
+}
+
+h1, h2, h3, h4 {
+  margin: 0;
+  font-family: var(--mc-heading-font);
+  color: var(--mc-text-strong);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+p {
+  margin: 0;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--mc-line-firm);
+  border-radius: var(--mc-r-pill);
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 高对比主题强化轮廓与焦点可见性 */
+:root[data-theme="contrast"] .mc-card,
+:root[data-theme="contrast"] .mc-btn,
+:root[data-theme="contrast"] .mc-live-pill,
+:root[data-theme="contrast"] .mc-distance-pill,
+:root[data-theme="contrast"] .mc-spatial-activity-pill,
+:root[data-theme="contrast"] .mc-dream-card,
+:root[data-theme="high_contrast"] .mc-card,
+:root[data-theme="high_contrast"] .mc-btn {
+  border-color: var(--mc-line-firm);
+}
+
+/* 轻量省电模式 & 系统减动效 */
+:root[data-lite="true"] .mc-backdrop-particles,
+:root[data-lite="true"] .mc-ambient-pulse,
+:root[data-lite="true"] .mc-avatar-breathe {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

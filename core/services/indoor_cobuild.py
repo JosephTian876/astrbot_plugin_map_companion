@@ -1,0 +1,874 @@
+"""Indoor co-build domain: atomic room co-build, proposals, history, blueprints, interactions & room hints.
+
+Mixin of :class:`core.map_service.MapCompanionService` (Strangler-Fig extraction).
+Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+import json
+import time
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import Any
+
+from ..indoor_3d_schema import (
+    MAX_HISTORY_REVISIONS_PER_SPACE,
+    apply_cobuild_operations,
+    classify_cobuild_autonomy,
+    compact_space_snapshot,
+    ensure_space_v28_fields,
+    export_room_blueprint as codec_export_room_blueprint,
+    import_room_blueprint as codec_import_room_blueprint,
+    normalize_lighting,
+)
+from ..living_routine import classify_routine_intent, resolve_routine_target
+from ..storage import normalize_revision_thumbnail_b64
+from ..world_models import IndoorSpace, PlaceNode, new_id, utc_now_iso
+from .indoor_editing import IndoorEditingMixin
+from .role_scope import role_scoped
+from .spatial_hooks import SpatialHooksMixin
+
+logger = logging.getLogger(__name__)
+
+
+class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
+    """Indoor co-build domain: atomic room co-build, proposals, history, blueprints, interactions & room hints."""
+
+    def get_ambient_soundscape(
+        self,
+        role_id: str | None = None,
+        world_id: str | None = None,
+    ) -> dict[str, Any]:
+        rid, world, _, _ = self.resolve_active_context(role_id=role_id, world_id=world_id)
+        cur = self._ambient_soundscape.get((rid, world.world_id))
+        if isinstance(cur, Mapping):
+            return dict(cur)
+        return {"playing": False, "track": "mute", "track_label": "静音", "updated_at": ""}
+
+    def record_room_interaction(
+        self,
+        *,
+        role_id: str | None = None,
+        world_id: str | None = None,
+        kind: str = "room_edit",
+        room_name: str = "",
+        item_label: str = "",
+        detail: str = "",
+        actor: str = "user",
+    ) -> str:
+        """Record a recent room interaction so the Bot notices naturally in ambient context."""
+        rid, world, _, _ = self.resolve_active_context(role_id=role_id, world_id=world_id)
+        actor_zh = "用户" if str(actor or "user").strip().lower() != "bot" else world.role_name
+        rm_seg = f"在{room_name}" if room_name else "在房间里"
+        clean_kind = str(kind or "room_edit").strip().lower()
+        if detail:
+            msg = str(detail).strip()[:64]
+        elif clean_kind == "lamp_toggle":
+            msg = f"{actor_zh}刚{rm_seg}切换了{item_label or '书桌台灯'}开关"
+        elif clean_kind == "vinyl_toggle":
+            msg = f"{actor_zh}刚{rm_seg}摆弄了黑胶唱片机"
+        elif clean_kind == "photo_frame_open":
+            msg = f"{actor_zh}刚{rm_seg}翻看了墙上的记忆相框"
+        elif item_label:
+            msg = f"{actor_zh}刚{rm_seg}摆弄了{item_label}"
+        else:
+            msg = f"{actor_zh}刚{rm_seg}整理了布置"
+        self._recent_room_changes[(rid, world.world_id)] = (msg, time.monotonic())
+        if clean_kind == "cobuild_session_start":
+            self._active_cobuild_sessions[(rid, world.world_id)] = time.monotonic() + 300.0
+        elif clean_kind == "cobuild_session_end":
+            self._active_cobuild_sessions.pop((rid, world.world_id), None)
+        return msg
+
+    @role_scoped
+    async def handle_indoor_interaction(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Handle interactive 3D Easter egg actions (``lamp_toggle``, ``vinyl_toggle``, ``photo_frame_open``)."""
+        data = dict(payload or {})
+        kind = str(data.get("kind") or data.get("action") or "room_interact").strip().lower()
+        actor = "bot" if str(data.get("actor") or "user").strip().lower() == "bot" else "user"
+        rid, world, presence, current_place = self.resolve_active_context(
+            data.get("role_id"), data.get("world_id")
+        )
+        space, target_place = self._resolve_target_indoor_space(
+            world_id=world.world_id,
+            role_id=rid,
+            current_place=current_place,
+            space_id=str(data.get("space_id") or "").strip() or None,
+            place_id=str(data.get("place_id") or "").strip() or None,
+            place_name=str(data.get("place_name") or "").strip() or None,
+        )
+        room_id = str(data.get("room_id") or presence.room_id or (space.rooms[0].room_id if space.rooms else "")).strip()
+        target_room = space.find_room(room_id) or (space.rooms[0] if space.rooms else None)
+        room_name = str(data.get("room_name") or (target_room.name if target_room is not None else "")).strip()
+        item_label = str(data.get("item_label") or data.get("label") or "").strip()[:32]
+        actor_zh = "用户" if actor != "bot" else world.role_name
+
+        lighting_out: dict[str, Any] | None = None
+        soundscape_out: dict[str, Any] | None = None
+        detail_msg = str(data.get("detail") or "").strip()[:64]
+
+        if kind == "lamp_toggle":
+            cur_lighting = normalize_lighting(
+                (target_room.lighting if target_room is not None and target_room.lighting else None)
+                or space.lighting
+            )
+            cur_on = bool(cur_lighting.get("lamps_on", True))
+            if "lamps_on" in data and data["lamps_on"] is not None:
+                next_on = bool(data["lamps_on"])
+            elif "on" in data and data["on"] is not None:
+                next_on = bool(data["on"])
+            elif isinstance(data.get("state"), bool):
+                next_on = bool(data["state"])
+            else:
+                next_on = not cur_on
+
+            updated_lighting = dict(normalize_lighting(space.lighting))
+            updated_lighting["lamps_on"] = next_on
+            if isinstance(data.get("ambient_preset"), str) and data["ambient_preset"].strip():
+                updated_lighting["ambient_preset"] = normalize_lighting(
+                    {"ambient_preset": data["ambient_preset"]}
+                )["ambient_preset"]
+            space.lighting = updated_lighting
+            if target_room is not None:
+                rm_light = dict(normalize_lighting(target_room.lighting or updated_lighting))
+                rm_light["lamps_on"] = next_on
+                target_room.lighting = rm_light
+            await asyncio.to_thread(self.storage.upsert_indoor_space, space)
+            lighting_out = dict(updated_lighting)
+
+            lamp_name = item_label or "书桌台灯"
+            if not detail_msg:
+                detail_msg = f"{actor_zh}刚把{lamp_name}{'打开了' if next_on else '关掉了'}"
+            self._schedule_broadcast(
+                "indoor_layout_updated",
+                {
+                    "space_id": space.space_id,
+                    "layout_rev": space.layout_rev,
+                    "lighting": lighting_out,
+                    "indoor_space": space.to_dict(),
+                },
+            )
+
+        elif kind == "vinyl_toggle":
+            track_labels = {
+                "rain": "细雨白噪音",
+                "rain_window": "细雨白噪音",
+                "fireplace": "壁炉柴火白噪音",
+                "fire": "壁炉柴火白噪音",
+                "cafe": "午后咖啡馆白噪音",
+                "coffee": "午后咖啡馆白噪音",
+                "lofi": "黑胶轻音乐",
+                "vinyl": "黑胶唱片",
+                "mute": "静音",
+                "off": "静音",
+            }
+            prev = self.get_ambient_soundscape(role_id=rid, world_id=world.world_id)
+            raw_track = str(data.get("track") or data.get("soundscape") or data.get("mode") or "").strip().lower()
+            if "playing" in data and data["playing"] is not None:
+                playing = bool(data["playing"])
+            elif raw_track in ("mute", "off", "stop"):
+                playing = False
+            elif raw_track:
+                playing = True
+            else:
+                playing = not bool(prev.get("playing", False))
+
+            eff_track = raw_track if (playing and raw_track and raw_track not in ("mute", "off", "stop")) else (
+                str(prev.get("track") or "rain") if playing and str(prev.get("track") or "") not in ("", "mute", "off") else ("rain" if playing else "mute")
+            )
+            eff_track_label = str(data.get("track_label") or track_labels.get(eff_track, eff_track or "细雨白噪音")).strip()[:24]
+            if not playing:
+                eff_track = "mute"
+                eff_track_label = "静音"
+            soundscape_out = {
+                "playing": playing,
+                "track": eff_track,
+                "track_label": eff_track_label,
+                "updated_at": utc_now_iso(),
+            }
+            self._ambient_soundscape[(rid, world.world_id)] = soundscape_out
+            if not detail_msg:
+                detail_msg = (
+                    f"{actor_zh}打开了黑胶唱片机听{eff_track_label}"
+                    if playing
+                    else f"{actor_zh}关掉了黑胶唱片机"
+                )
+
+        elif kind == "photo_frame_open":
+            caption = str(data.get("caption") or item_label or "").strip()[:24]
+            if not detail_msg:
+                detail_msg = (
+                    f"{actor_zh}正在翻看相框里的「{caption}」"
+                    if caption
+                    else f"{actor_zh}正在翻看墙上的记忆相框"
+                )
+
+        change_msg = self.record_room_interaction(
+            role_id=rid,
+            world_id=world.world_id,
+            kind=kind,
+            room_name=room_name,
+            item_label=item_label,
+            detail=detail_msg,
+            actor=actor,
+        )
+
+        event_payload: dict[str, Any] = {
+            "kind": kind,
+            "actor": actor,
+            "space_id": space.space_id,
+            "place_id": target_place.place_id,
+            "place_name": target_place.name,
+            "room_id": target_room.room_id if target_room is not None else room_id,
+            "room_name": room_name,
+            "item_label": item_label,
+            "recent_room_change": change_msg,
+        }
+        if lighting_out is not None:
+            event_payload["lighting"] = lighting_out
+        if soundscape_out is not None:
+            event_payload["soundscape"] = soundscape_out
+
+        self.publish_sse_event("room_interaction", event_payload)
+        self._schedule_host_presence_notify(
+            action=kind,
+            kind=kind,
+            role_id=rid,
+            world_id=world.world_id,
+            place_id=target_place.place_id,
+            place_name=target_place.name,
+            room_id=event_payload["room_id"],
+            room_name=room_name,
+            item_label=item_label,
+            activity=change_msg,
+            detail=change_msg,
+            recent_room_change=change_msg,
+            co_present=bool(presence.co_present),
+            **({"lamps_on": lighting_out["lamps_on"]} if lighting_out is not None else {}),
+            **({"soundscape": soundscape_out} if soundscape_out is not None else {}),
+        )
+        return {
+            "ok": True,
+            **event_payload,
+            "indoor_space": space.to_dict(),
+        }
+
+    @role_scoped
+    def apply_room_hint(
+        self,
+        payload: Mapping[str, Any] | None,
+        *,
+        role_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Accept structured ``room_hint`` (from ``private_companion`` ``<pc_meta>``) cleanly."""
+        raw = dict(payload or {})
+        nested = raw.get("room_hint") if isinstance(raw.get("room_hint"), Mapping) else raw
+        rid, world, presence, current_place = self.resolve_active_context(
+            role_id=str(raw.get("role_id") or role_id or "") or None,
+            world_id=str(raw.get("world_id") or "") or None,
+        )
+        hint_room = str(nested.get("room") or nested.get("room_id") or "").strip()[:64]
+        hint_mood = str(nested.get("mood") or "").strip()[:32]
+        hint_surprise = str(nested.get("surprise") or "").strip()[:80]
+        room_category = str(raw.get("room_category") or nested.get("room_category") or "").strip().lower()
+        outing_kind = str(raw.get("outing_kind") or nested.get("outing_kind") or "").strip().lower()
+
+        clean_hint = {
+            "room": hint_room,
+            "mood": hint_mood,
+            "surprise": hint_surprise,
+            "room_category": room_category,
+            "outing_kind": outing_kind,
+            "updated_at": utc_now_iso(),
+        }
+        self._pushed_room_hints[rid] = (clean_hint, time.monotonic())
+
+        mood_updated = False
+        if hint_mood:
+            mood_alias = {
+                "happy": ("happy", "开心"),
+                "joy": ("happy", "开心"),
+                "开心": ("happy", "开心"),
+                "愉快": ("happy", "愉快"),
+                "warm": ("warm", "暖意"),
+                "温暖": ("warm", "暖意"),
+                "calm": ("calm", "平静"),
+                "平静": ("calm", "平静"),
+                "relaxed": ("calm", "放松"),
+                "放松": ("calm", "放松"),
+                "sad": ("sad", "低落"),
+                "低落": ("sad", "低落"),
+                "难过": ("sad", "难过"),
+                "anxious": ("anxious", "微紧"),
+                "紧张": ("anxious", "微紧"),
+                "focused": ("focused", "专注"),
+                "专注": ("focused", "专注"),
+                "shy": ("shy", "轻赧"),
+                "害羞": ("shy", "轻赧"),
+                "thinking": ("thinking", "沉思"),
+                "沉思": ("thinking", "沉思"),
+                "playful": ("smile", "轻快"),
+                "调皮": ("smile", "轻快"),
+                "tired": ("calm", "微倦"),
+                "困": ("calm", "微倦"),
+            }
+            m_low = hint_mood.lower()
+            m_key, m_label = mood_alias.get(m_low, mood_alias.get(hint_mood, ("calm", hint_mood[:16])))
+            mood_doc = {
+                "synced": True,
+                "source": "companion_room_hint",
+                "mood": m_key,
+                "mood_label": m_label,
+                "mood_summary": hint_surprise[:120],
+                "mood_axes": {},
+                "updated_at": utc_now_iso(),
+                "manual_override": False,
+            }
+            self._pushed_mood_hints[rid] = (mood_doc, time.monotonic())
+            mood_updated = True
+            self.publish_sse_event("mood_updated", {"role_id": rid, **mood_doc})
+
+        if hint_surprise:
+            self.record_room_interaction(
+                role_id=rid,
+                world_id=world.world_id,
+                kind="room_hint_surprise",
+                detail=f"{world.role_name}：{hint_surprise}"[:64],
+                actor="bot",
+            )
+
+        moved = False
+        target_room_id: str | None = presence.room_id
+        target_place_id: str = current_place.place_id
+        if (hint_room or room_category or outing_kind) and presence.state != "commuting":
+            synth_snap: dict[str, Any] = {}
+            if hint_room:
+                synth_snap["room_hint"] = {"room": hint_room, "mood": hint_mood, "surprise": hint_surprise}
+            if room_category:
+                synth_snap["room_category"] = room_category
+            if outing_kind:
+                synth_snap["outing_kind"] = outing_kind
+            intent = classify_routine_intent(synth_snap)
+            if intent is not None:
+                places = self.storage.list_places(world.world_id)
+                indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
+                target = resolve_routine_target(
+                    intent,
+                    places=places,
+                    indoor_spaces=indoor_spaces,
+                    current_place=current_place,
+                    current_room_id=presence.room_id,
+                )
+                if target is not None and target.place.place_id == current_place.place_id:
+                    next_rid = target.room.room_id if target.room is not None else presence.room_id
+                    if next_rid and next_rid != presence.room_id:
+                        next_rname = target.room.name if target.room is not None else ""
+                        updated_p = replace(
+                            presence,
+                            room_id=next_rid,
+                            activity=(hint_surprise or f"在{next_rname}" or presence.activity)[:80],
+                            updated_at=utc_now_iso(),
+                        )
+                        self.storage.upsert_presence(updated_p)
+                        snap = self._build_snapshot_sync(
+                            world=world, presence=updated_p, place=current_place, scope_kind="private"
+                        )
+                        self.publish_sse_event(
+                            "routine_moved",
+                            {
+                                "role_id": rid,
+                                "world_id": world.world_id,
+                                "from_place_id": current_place.place_id,
+                                "to_place_id": current_place.place_id,
+                                "from_room_id": presence.room_id,
+                                "to_room_id": next_rid,
+                                "place_name": current_place.name,
+                                "room_name": next_rname,
+                                "reason": f"room_hint:{intent.category}",
+                                "presence": updated_p.to_dict(),
+                                "scene_snapshot": snap.to_dict(),
+                            },
+                        )
+                        self._schedule_broadcast(
+                            "scene_update",
+                            {"presence": updated_p.to_dict(), "scene_snapshot": snap.to_dict()},
+                        )
+                        moved = True
+                        target_room_id = next_rid
+                        target_place_id = current_place.place_id
+
+        return {
+            "ok": True,
+            "accepted": True,
+            "role_id": rid,
+            "room_hint": clean_hint,
+            "moved": moved,
+            "mood_updated": mood_updated,
+            "place_id": target_place_id,
+            "room_id": target_room_id,
+        }
+
+    def mark_cobuild_session_active(
+        self,
+        role_id: str | None = None,
+        world_id: str | None = None,
+        *,
+        active: bool = True,
+        ttl_seconds: float = 300.0,
+    ) -> bool:
+        rid, world, _, _ = self.resolve_active_context(role_id=role_id, world_id=world_id)
+        if active:
+            self._active_cobuild_sessions[(rid, world.world_id)] = time.monotonic() + max(10.0, float(ttl_seconds))
+            return True
+        self._active_cobuild_sessions.pop((rid, world.world_id), None)
+        return False
+
+    def get_recent_room_change(
+        self,
+        role_id: str | None = None,
+        world_id: str | None = None,
+        *,
+        max_age_seconds: float = 1800.0,
+    ) -> str:
+        rid, world, _, _ = self.resolve_active_context(role_id=role_id, world_id=world_id)
+        entry = self._recent_room_changes.get((rid, world.world_id))
+        if not entry:
+            return ""
+        msg, ts = entry
+        if (time.monotonic() - ts) > max_age_seconds:
+            self._recent_room_changes.pop((rid, world.world_id), None)
+            return ""
+        return msg
+
+    def is_cobuild_session_active(self, role_id: str, world_id: str) -> bool:
+        expires = self._active_cobuild_sessions.get((role_id, world_id), 0.0)
+        return expires > time.monotonic()
+
+    def _resolve_target_indoor_space(
+        self,
+        *,
+        world_id: str,
+        role_id: str,
+        current_place: PlaceNode,
+        space_id: str | None = None,
+        place_id: str | None = None,
+        place_name: str | None = None,
+    ) -> tuple[IndoorSpace, PlaceNode]:
+        sid = str(space_id or "").strip()
+        space = self.storage.get_indoor_space(sid) if sid else None
+        if space is not None:
+            space = self._maybe_upgrade_legacy_archetype_space(space) or space
+        target_place = current_place
+        if space is None and (place_id or place_name):
+            found_p = self._resolve_place_by_id_or_name(
+                world_id,
+                place_id=str(place_id or "").strip() or None,
+                place_name=str(place_name or "").strip() or None,
+                fallback=current_place,
+            )
+            if found_p is not None:
+                target_place = found_p
+                ensured = self.ensure_place_indoor_space(target_place.place_id, world_id=world_id, role_id=role_id)
+                space = self.storage.get_indoor_space(ensured["indoor_space"]["space_id"])
+        if space is None:
+            space = self._resolve_indoor_for_place(world_id, target_place)
+        if space is None:
+            ensured = self.ensure_place_indoor_space(target_place.place_id, world_id=world_id, role_id=role_id)
+            space = self.storage.get_indoor_space(ensured["indoor_space"]["space_id"])
+        if space is None:
+            raise ValueError("当前地点尚未配置室内空间。")
+        ensure_space_v28_fields(space)
+        return space, target_place
+
+    @role_scoped
+    async def cobuild_indoor_room(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Atomic non-destructive co-build endpoint & LLM tool backend with autonomy gate & history."""
+        rid, world, presence, current_place = self.resolve_active_context(
+            payload.get("role_id"), payload.get("world_id")
+        )
+        space, target_place = self._resolve_target_indoor_space(
+            world_id=world.world_id,
+            role_id=rid,
+            current_place=current_place,
+            space_id=str(payload.get("space_id") or "").strip() or None,
+            place_id=str(payload.get("place_id") or "").strip() or None,
+            place_name=str(payload.get("place_name") or "").strip() or None,
+        )
+
+        raw_ops = payload.get("operations")
+        if raw_ops is None and isinstance(payload.get("operations_json"), str):
+            try:
+                raw_ops = json.loads(payload["operations_json"])
+            except Exception as exc:
+                raise ValueError(f"operations_json 解析失败：{exc}") from exc
+        if isinstance(raw_ops, Mapping):
+            raw_ops = [dict(raw_ops)]
+        if not isinstance(raw_ops, list) or not raw_ops:
+            raise ValueError("operations 必须是非空操作数组。")
+        ops: list[dict[str, Any]] = [dict(o) for o in raw_ops if isinstance(o, Mapping)]
+
+        # Optional shorthand style_mode -> append set_room_style op
+        style_mode = str(payload.get("style_mode") or "").strip().lower()
+        if style_mode:
+            if style_mode == "2d":
+                ops.append({"op": "set_room_style", "render_mode": "2d"})
+            elif style_mode in ("classic", "cabin", "coastal", "french", "loft", "washitsu"):
+                ops.append({"op": "set_room_style", "house_style": style_mode})
+
+        actor = "bot" if str(payload.get("actor") or "user").strip().lower() == "bot" else "user"
+        room_id = str(payload.get("room_id") or presence.room_id or (space.rooms[0].room_id if space.rooms else "")).strip()
+        target_room = space.find_room(room_id) or (space.rooms[0] if space.rooms else None)
+        narration = str(payload.get("narration") or "").strip()[:240]
+        base_rev = int(payload["base_rev"]) if payload.get("base_rev") not in (None, "") else None
+        user_approved = bool(payload.get("user_approved", False))
+
+        # Autonomy gate for Bot edits
+        decision = classify_cobuild_autonomy(
+            ops,
+            actor=actor,
+            user_approved=user_approved,
+            active_cobuild_session=bool(payload.get("active_cobuild_session", False))
+            or self.is_cobuild_session_active(rid, world.world_id),
+            allow_bot_micro_surprises=bool(self.config.get("allow_bot_micro_surprises", True)),
+            require_approval_for_major_room_edits=bool(self.config.get("require_approval_for_major_room_edits", True)),
+            target_room=target_room,
+        )
+
+        # Apply onto a candidate clone first (checks base_rev conflicts + produces preview)
+        applied = apply_cobuild_operations(
+            space,
+            ops,
+            room_id=room_id,
+            actor=actor,
+            base_rev=base_rev,
+        )
+        if not applied.get("ok"):
+            return applied
+
+        new_space: IndoorSpace = applied["space"]
+        if decision.requires_proposal:
+            prop_id = new_id("prop")
+            summary_txt = "；".join(applied["diff_summary"][:4]) or "房间结构/大件改造提案"
+            proposal = await asyncio.to_thread(
+                self.storage.create_indoor_proposal,
+                {
+                    "proposal_id": prop_id,
+                    "space_id": space.space_id,
+                    "place_id": target_place.place_id,
+                    "world_id": world.world_id,
+                    "room_id": applied["room_id"],
+                    "base_rev": space.layout_rev,
+                    "actor": actor,
+                    "narration": narration or decision.reason,
+                    "summary": summary_txt,
+                    "diff_summary": applied["diff_summary"],
+                    "ops": ops,
+                    "preview_space": new_space.to_dict(),
+                    "status": "pending",
+                },
+            )
+            self._schedule_broadcast(
+                "room_proposal_created",
+                {
+                    "proposal": proposal,
+                    "space_id": space.space_id,
+                    "room_id": applied["room_id"],
+                    "actor": actor,
+                    "narration": proposal["narration"],
+                },
+            )
+            return {
+                "ok": True,
+                "applied": False,
+                "pending_proposal": proposal,
+                "gate": decision.gate,
+                "message": decision.reason,
+                "layout_rev": space.layout_rev,
+            }
+
+        # Save pre-edit undo snapshot into Room Timeline ("装修进化史", bounded to 20 revisions)
+        prev_rev = max(1, int(space.layout_rev or 1))
+        summary_str = "；".join(applied["diff_summary"][:4]) or "更新房间布置"
+        thumb_b64 = normalize_revision_thumbnail_b64(
+            payload.get("thumbnail_b64")
+            or payload.get("thumbnail")
+            or payload.get("snapshot_thumbnail_b64")
+            or ""
+        )
+
+        def _commit_cobuild_sync() -> None:
+            with self.storage.transaction():
+                if not self.storage.list_indoor_revisions(space.space_id, limit=1):
+                    self.storage.save_indoor_revision(
+                        space_id=space.space_id,
+                        layout_rev=prev_rev,
+                        snapshot=compact_space_snapshot(space),
+                        actor="user",
+                        summary="初始布局快照",
+                        max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
+                    )
+                self.storage.upsert_indoor_space(new_space)
+                self.storage.save_indoor_revision(
+                    space_id=new_space.space_id,
+                    layout_rev=new_space.layout_rev,
+                    snapshot=compact_space_snapshot(new_space),
+                    actor=actor,
+                    summary=summary_str,
+                    narration=narration,
+                    thumbnail_b64=thumb_b64,
+                    max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
+                )
+
+        await asyncio.to_thread(_commit_cobuild_sync)
+
+        # Record recent room change so Bot/User notice naturally
+        self.record_room_interaction(
+            role_id=rid,
+            world_id=world.world_id,
+            kind="cobuild",
+            room_name=applied["room_name"],
+            detail=f"{'用户' if actor == 'user' else world.role_name}刚{summary_str}",
+            actor=actor,
+        )
+
+        # Opt-in Cottage houseStyle & companion.room-sync.v1 sync when house_style changed
+        cottage_sync_res = None
+        if new_space.house_style and new_space.house_style != space.house_style:
+            if callable(self._cottage_style_sync_fn):
+                try:
+                    cottage_sync_res = self._cottage_style_sync_fn(new_space.house_style, direction="push")
+                except Exception as exc:
+                    logger.debug("Cottage house_style sync skipped: %s", exc)
+            if callable(getattr(self, "_room_sync_fn", None)):
+                try:
+                    await self.push_room_sync(role_id=rid, decor_style=new_space.house_style)
+                except Exception as exc:
+                    logger.debug("Cottage room-sync.v1 push skipped: %s", exc)
+
+        delta_payload = {
+            "space_id": new_space.space_id,
+            "place_id": target_place.place_id,
+            "room_id": applied["room_id"],
+            "room_name": applied["room_name"],
+            "layout_rev": new_space.layout_rev,
+            "actor": actor,
+            "gate": decision.gate,
+            "narration": narration or summary_str,
+            "diff_summary": applied["diff_summary"],
+            "ops": applied["applied_ops"],
+            "highlight_item_ids": applied["highlight_item_ids"],
+            "indoor_space": new_space.to_dict(),
+        }
+        self._schedule_broadcast("room_cobuild_delta", delta_payload)
+        self._schedule_broadcast(
+            "indoor_layout_updated",
+            {"space_id": new_space.space_id, "layout_rev": new_space.layout_rev, "indoor_space": new_space.to_dict()},
+        )
+
+        return {
+            "ok": True,
+            "applied": True,
+            "gate": decision.gate,
+            "layout_rev": new_space.layout_rev,
+            "room_id": applied["room_id"],
+            "room_name": applied["room_name"],
+            "diff_summary": applied["diff_summary"],
+            "highlight_item_ids": applied["highlight_item_ids"],
+            "applied_ops": applied["applied_ops"],
+            "indoor_space": new_space.to_dict(),
+            "message": narration or f"已生效（rev={new_space.layout_rev}）：{summary_str}",
+            **({"cottage_sync": cottage_sync_res} if cottage_sync_res is not None else {}),
+        }
+
+    def list_room_proposals(
+        self,
+        *,
+        space_id: str | None = None,
+        status: str = "pending",
+        role_id: str | None = None,
+    ) -> dict[str, Any]:
+        sid = str(space_id or "").strip() or None
+        if not sid:
+            rid, world, _, current_place = self.resolve_active_context(role_id=role_id)
+            sp = self._resolve_indoor_for_place(world.world_id, current_place)
+            sid = sp.space_id if sp else None
+        proposals = self.storage.list_indoor_proposals(space_id=sid, status=status)
+        return {"space_id": sid or "", "status": status, "proposals": proposals, "count": len(proposals)}
+
+    async def decide_room_proposal(
+        self,
+        proposal_id: str,
+        decision: str,
+        *,
+        role_id: str | None = None,
+    ) -> dict[str, Any]:
+        prop = await asyncio.to_thread(self.storage.get_indoor_proposal, proposal_id)
+        if prop is None:
+            raise ValueError(f"未找到装修提案：{proposal_id}")
+        dec = str(decision or "").strip().lower()
+        if dec not in ("approve", "approved", "reject", "rejected"):
+            raise ValueError("decision 必须为 approve 或 reject。")
+        if prop["status"] != "pending":
+            return {"ok": True, "already_decided": True, "proposal": prop}
+
+        if dec in ("reject", "rejected"):
+            updated = await asyncio.to_thread(self.storage.update_indoor_proposal_status, proposal_id, "rejected")
+            self._schedule_broadcast(
+                "room_proposal_decided",
+                {"proposal_id": proposal_id, "decision": "rejected", "space_id": prop["space_id"], "proposal": updated},
+            )
+            return {"ok": True, "decision": "rejected", "proposal": updated}
+
+        # Approve -> apply stored ops with user_approved=True onto current space!
+        res = await self.cobuild_indoor_room(
+            {
+                "role_id": role_id,
+                "world_id": prop.get("world_id") or None,
+                "space_id": prop["space_id"],
+                "room_id": prop.get("room_id") or "",
+                "operations": prop["ops"],
+                "actor": prop.get("actor") or "bot",
+                "narration": prop.get("narration") or prop.get("summary") or "用户已批准改造提案",
+                "user_approved": True,
+            }
+        )
+        updated = await asyncio.to_thread(self.storage.update_indoor_proposal_status, proposal_id, "approved")
+        self._schedule_broadcast(
+            "room_proposal_decided",
+            {
+                "proposal_id": proposal_id,
+                "decision": "approved",
+                "space_id": prop["space_id"],
+                "layout_rev": res.get("layout_rev"),
+                "proposal": updated,
+            },
+        )
+        return {"ok": bool(res.get("ok", True)), "decision": "approved", "proposal": updated, "result": res}
+
+    def list_room_history(
+        self,
+        *,
+        space_id: str | None = None,
+        role_id: str | None = None,
+        limit: int = MAX_HISTORY_REVISIONS_PER_SPACE,
+    ) -> dict[str, Any]:
+        rid, world, _, current_place = self.resolve_active_context(role_id=role_id)
+        space, _ = self._resolve_target_indoor_space(
+            world_id=world.world_id, role_id=rid, current_place=current_place, space_id=space_id
+        )
+        revs = self.storage.list_indoor_revisions(space.space_id, limit=limit, include_snapshot=False)
+        return {
+            "space_id": space.space_id,
+            "current_rev": max(1, int(space.layout_rev or 1)),
+            "revisions": revs,
+            "count": len(revs),
+        }
+
+    async def restore_room_history(
+        self,
+        target_rev: int,
+        *,
+        space_id: str | None = None,
+        role_id: str | None = None,
+    ) -> dict[str, Any]:
+        def _restore_sync() -> IndoorSpace:
+            rid, world, _, current_place = self.resolve_active_context(role_id=role_id)
+            space, _ = self._resolve_target_indoor_space(
+                world_id=world.world_id, role_id=rid, current_place=current_place, space_id=space_id
+            )
+            rev_doc = self.storage.get_indoor_revision(space.space_id, int(target_rev))
+            if rev_doc is None or not isinstance(rev_doc.get("snapshot"), Mapping):
+                raise ValueError(f"未找到版本号为 rev={target_rev} 的历史快照。")
+
+            restored_sp = IndoorSpace.from_dict(rev_doc["snapshot"], default_world_id=world.world_id)
+            restored_sp.space_id = space.space_id
+            restored_sp.place_id = space.place_id
+            restored_sp.world_id = space.world_id
+            restored_sp.layout_rev = max(1, int(space.layout_rev or 1)) + 1
+            ensure_space_v28_fields(restored_sp)
+            with self.storage.transaction():
+                # Save current state before restoring so restore itself is undoable
+                self.storage.save_indoor_revision(
+                    space_id=space.space_id,
+                    layout_rev=max(1, int(space.layout_rev or 1)),
+                    snapshot=compact_space_snapshot(space),
+                    actor="user",
+                    summary=f"恢复到 rev={target_rev} 前自动备份",
+                    max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
+                )
+                self.storage.upsert_indoor_space(restored_sp)
+                self.storage.save_indoor_revision(
+                    space_id=restored_sp.space_id,
+                    layout_rev=restored_sp.layout_rev,
+                    snapshot=compact_space_snapshot(restored_sp),
+                    actor="user",
+                    summary=f"已恢复至历史版本 rev={target_rev}",
+                    max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
+                )
+            return restored_sp
+
+        restored = await asyncio.to_thread(_restore_sync)
+        self._schedule_broadcast(
+            "indoor_layout_updated",
+            {"space_id": restored.space_id, "layout_rev": restored.layout_rev, "restored_from_rev": int(target_rev), "indoor_space": restored.to_dict()},
+        )
+        return {
+            "ok": True,
+            "restored_from_rev": int(target_rev),
+            "layout_rev": restored.layout_rev,
+            "indoor_space": restored.to_dict(),
+        }
+
+    def export_room_blueprint(
+        self,
+        *,
+        space_id: str | None = None,
+        role_id: str | None = None,
+    ) -> dict[str, Any]:
+        rid, world, _, current_place = self.resolve_active_context(role_id=role_id)
+        space, _ = self._resolve_target_indoor_space(
+            world_id=world.world_id, role_id=rid, current_place=current_place, space_id=space_id
+        )
+        return codec_export_room_blueprint(space)
+
+    async def import_room_blueprint(self, payload: Mapping[str, Any] | str) -> dict[str, Any]:
+        role_id = payload.get("role_id") if isinstance(payload, Mapping) else None
+        space_id = str(payload.get("space_id") or "").strip() if isinstance(payload, Mapping) else ""
+
+        def _import_sync() -> IndoorSpace:
+            rid, world, _, current_place = self.resolve_active_context(role_id=role_id)
+            space, _ = self._resolve_target_indoor_space(
+                world_id=world.world_id, role_id=rid, current_place=current_place, space_id=space_id or None
+            )
+            imp = codec_import_room_blueprint(payload, target_space=space)
+            with self.storage.transaction():
+                # Save undo snapshot first
+                self.storage.save_indoor_revision(
+                    space_id=space.space_id,
+                    layout_rev=max(1, int(space.layout_rev or 1)),
+                    snapshot=compact_space_snapshot(space),
+                    actor="user",
+                    summary="导入蓝图前自动备份",
+                    max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
+                )
+                self.storage.upsert_indoor_space(imp)
+                self.storage.save_indoor_revision(
+                    space_id=imp.space_id,
+                    layout_rev=imp.layout_rev,
+                    snapshot=compact_space_snapshot(imp),
+                    actor="user",
+                    summary=f"导入房间蓝图「{imp.name}」",
+                    max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
+                )
+            return imp
+
+        imported = await asyncio.to_thread(_import_sync)
+        self._schedule_broadcast(
+            "indoor_layout_updated",
+            {"space_id": imported.space_id, "layout_rev": imported.layout_rev, "indoor_space": imported.to_dict()},
+        )
+        return {"ok": True, "layout_rev": imported.layout_rev, "indoor_space": imported.to_dict()}

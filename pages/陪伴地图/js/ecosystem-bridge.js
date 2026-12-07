@@ -1,0 +1,567 @@
+/**
+ * 陪伴地图 · 生态融合桥接与空间 UX 模块
+ * 1. 6 套官方主题注册表（与「陪伴小屋」100% 同源）+ 历史别名迁移 + 启动与父窗口双向同步
+ * 2. 「回到小屋」三端空间导航（顶栏 + 室内顶栏，修复为 `/#/plugin-page/` 标准路由）
+ * 3. 卧室晨间「昨夜梦境」可折叠暖纸浮卡（仅读取结构化 last_dream）
+ * 4. 原生扩展共处状态胶囊（together / game / live / reality，纯结构化字段，零关键词匹配）
+ * 5. 地图 ↔ 记忆星图双向深链（三端导航回退 + 入站 hash / query / message）
+ */
+
+import {
+  COTTAGE_PAGE_NAME, COTTAGE_PLUGIN_NAME, COTTAGE_PLUGIN_VIEW_HASH,
+  MEMORY_PAGE_NAME, MEMORY_PLUGIN_NAME, MEMORY_PLUGIN_VIEW_HASH,
+  buildCottageDashboardUrl, buildMemoryDashboardUrl, buildMemoryGalaxyQuery,
+  dispatchThreeContextNavigation, isAllowedMessageOrigin, openCottageQuickJumpPopover,
+  openQuickJumpPopover, playThemeCrossfadeVeil, resolveDashboardOrigin, resolveSafeParentOrigin,
+} from "./ecosystem-nav-helpers.js";
+
+export {
+  COTTAGE_PAGE_NAME, COTTAGE_PLUGIN_NAME, COTTAGE_PLUGIN_VIEW_HASH,
+  MEMORY_PAGE_NAME, MEMORY_PLUGIN_NAME, MEMORY_PLUGIN_VIEW_HASH,
+  buildCottageDashboardUrl, buildMemoryDashboardUrl, buildMemoryGalaxyQuery,
+  openCottageQuickJumpPopover, openQuickJumpPopover, resolveDashboardOrigin, resolveSafeParentOrigin,
+};
+
+export const CANONICAL_THEMES = Object.freeze([
+  Object.freeze({ id: "dawn", label: "晨雾", note: "纸页细线与衬线标题，安静柔和", mode: "light", tileTheme: "muji_paper" }),
+  Object.freeze({ id: "courtyard", label: "庭院", note: "窗格纹理与轻圆角，清爽通透", mode: "light", tileTheme: "courtyard_sage" }),
+  Object.freeze({ id: "dusk", label: "暮色", note: "陶土斜纹与暖橙余晖，温暖利落", mode: "light", tileTheme: "dusk_amber" }),
+  Object.freeze({ id: "night", label: "夜读", note: "墨色书页与月白经纬，低照度舒适", mode: "dark", tileTheme: "starlight_blueprint" }),
+  Object.freeze({ id: "walnut", label: "深林", note: "胡桃木纹与苔绿深调，沉稳耐看", mode: "dark", tileTheme: "starlight_blueprint" }),
+  Object.freeze({ id: "contrast", label: "高对比", note: "纯白高反差与醒目焦点，清晰易读", mode: "light", tileTheme: "muji_paper" }),
+]);
+
+export const CANONICAL_THEME_IDS = Object.freeze(CANONICAL_THEMES.map((t) => t.id));
+const CANONICAL_SET = new Set(CANONICAL_THEME_IDS);
+
+export const THEME_LEGACY_ALIASES = Object.freeze({
+  muji_paper: "dawn", warm_cream: "dawn", light: "dawn", mist: "dawn", classical_copper: "dawn",
+  courtyard_sage: "courtyard", moss_courtyard: "courtyard", grove: "courtyard",
+  dusk_amber: "dusk", amber_dusk: "dusk", coral: "dusk",
+  starlight_blueprint: "night", midnight_ink: "night", dark: "night",
+  walnut_study: "walnut", high_contrast: "contrast", hc: "contrast",
+});
+
+const LEGACY_TILE_SET = new Set(["muji_paper", "courtyard_sage", "dusk_amber", "classical_copper", "starlight_blueprint"]);
+const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+export function resolveCanonicalTheme(raw, fallback = "dawn") {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (!clean) return CANONICAL_SET.has(fallback) ? fallback : "dawn";
+  if (CANONICAL_SET.has(clean)) return clean;
+  if (THEME_LEGACY_ALIASES[clean]) return THEME_LEGACY_ALIASES[clean];
+  if (clean.endsWith("_copper")) return "dawn";
+  return CANONICAL_SET.has(fallback) ? fallback : "dawn";
+}
+
+export function resolveTileStyleTheme(themeId) {
+  const clean = String(themeId || "").trim().toLowerCase();
+  if (LEGACY_TILE_SET.has(clean)) return clean;
+  const canonical = resolveCanonicalTheme(clean);
+  return CANONICAL_THEMES.find((t) => t.id === canonical)?.tileTheme || "muji_paper";
+}
+
+export function isDarkTheme(themeId) {
+  const canonical = resolveCanonicalTheme(themeId);
+  return canonical === "night" || canonical === "walnut";
+}
+
+export function getThemeLabel(themeId) {
+  const canonical = resolveCanonicalTheme(themeId);
+  return CANONICAL_THEMES.find((t) => t.id === canonical)?.label || canonical;
+}
+
+function resolveKnownThemeOrNull(raw) {
+  const clean = String(raw || "").trim().toLowerCase();
+  return clean && (CANONICAL_SET.has(clean) || THEME_LEGACY_ALIASES[clean]) ? resolveCanonicalTheme(clean) : null;
+}
+
+export function readThemeFromSearch(search = "") {
+  try {
+    return resolveKnownThemeOrNull(new URLSearchParams(String(search || "")).get("theme"));
+  } catch (_) {
+    return null;
+  }
+}
+
+export function extractThemeFromMessage(data) {
+  if (!data || typeof data !== "object") return null;
+  const type = String(data.type || "").trim();
+  if (
+    type === "companion:theme-changed" ||
+    type === "companion:theme-change" ||
+    type === "cottage:theme-change" ||
+    data.channel === "companion-extension"
+  ) {
+    const candidate = data.theme ?? data.theme_id ?? data.value ?? data.detail?.theme;
+    if (candidate !== undefined) return resolveKnownThemeOrNull(candidate);
+  }
+  if (data.channel === "companion-workspace") {
+    if (data.kind === "theme") return resolveKnownThemeOrNull(data.theme);
+    if (data.kind === "appearance") {
+      return resolveKnownThemeOrNull(data.appearance?.theme ?? (data.name === "theme" ? data.value : ""));
+    }
+  }
+  return null;
+}
+
+export function broadcastThemeChange(
+  themeId,
+  { state = {}, win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null } = {}
+) {
+  const canonical = resolveCanonicalTheme(themeId);
+  const payload = {
+    type: "companion:theme-changed",
+    channel: "companion-extension",
+    source: "map_companion",
+    theme: canonical,
+    scheme: isDarkTheme(canonical) ? "dark" : "light",
+  };
+  if (win?.parent && win.parent !== win && typeof win.parent.postMessage === "function") {
+    const targetOrigin = resolveSafeParentOrigin(state, { win, doc });
+    try {
+      win.parent.postMessage(payload, targetOrigin);
+      return { dispatched: true, targetOrigin, payload };
+    } catch (_) {}
+  }
+  return { dispatched: false, payload };
+}
+
+// ==================== 「回到小屋」空间导航 (3-Context) ====================
+
+export function isCottageReturnVisible(state = {}, { win = typeof window !== "undefined" ? window : null } = {}) {
+  return Boolean(win?.AstrBotPluginView || (win && win.parent && win.parent !== win) || state?.companion_connected);
+}
+
+export function buildNavigateCottagePayload(state = {}) {
+  const snap = state?.scene_snapshot || {};
+  return {
+    type: "companion:navigate-cottage",
+    source: "map_companion",
+    space_id: String(state?.activeIndoorSpaceId || snap.indoor_space_id || "").trim(),
+    place_id: String(state?.selectedPlaceId || snap.place_id || "").trim(),
+  };
+}
+
+export function navigateToCottage(
+  state = {},
+  { win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null, onToast = null, ackTimeoutMs = 650 } = {}
+) {
+  const payload = buildNavigateCottagePayload(state);
+  const fullUrl = buildCottageDashboardUrl(state, { win, doc });
+  return dispatchThreeContextNavigation({
+    pluginName: COTTAGE_PLUGIN_NAME, pageName: COTTAGE_PAGE_NAME, hashUrl: COTTAGE_PLUGIN_VIEW_HASH, fullUrl, payload,
+    ackTypes: ["companion:navigate-cottage-ack", "cottage:navigate-ack"],
+    state, win, doc, onToast, ackTimeoutMs,
+    popoverMeta: { id: "mc-cottage-jump-popover", title: "🏡 前往陪伴小屋", ariaLabel: "前往陪伴小屋快捷入口", inputLabel: "陪伴小屋地址", copiedToast: "已复制陪伴小屋直达地址" },
+    openedToast: "已在独立地图窗口为您打开陪伴小屋主页。",
+    blockedToast: "当前处于独立地图窗口；已为您展示陪伴小屋直达链接。",
+    fallbackToast: fullUrl ? `当前处于独立地图窗口；可通过 ${fullUrl} 打开陪伴小屋主页。` : "当前处于独立地图窗口；请在设置中配置 companion_dashboard_url。",
+  });
+}
+
+// ==================== 晨间卧室「昨夜梦境」结构化暖纸卡 ====================
+
+export function extractLastDream(state = {}) {
+  if (!state || typeof state !== "object" || state.scope === "group") return null;
+  const raw = state.last_dream || state.scene_snapshot?.last_dream || state.companion_snapshot?.last_dream || null;
+  if (!raw || typeof raw !== "object") return null;
+  const title = String(raw.title || raw.dream_title || "").trim();
+  const summary = String(raw.summary || raw.content || raw.excerpt || "").trim();
+  const mood = String(raw.mood || raw.mood_label || "").trim();
+  const date = String(raw.date || raw.dream_date || raw.created_at || "").trim().slice(0, 10);
+  if (!title && !summary) return null;
+  return { title: title || "昨夜轻梦", summary, mood, date };
+}
+
+export function isBedroomRoom(room) {
+  if (!room || typeof room !== "object") return false;
+  const kind = String(room.room_type || room.type || room.kind || room.role || "").trim().toLowerCase();
+  if (kind === "bedroom" || kind === "master_bedroom" || kind === "guest_bedroom") return true;
+  const id = String(room.room_id || "").trim().toLowerCase();
+  return id === "bedroom" || id.startsWith("bedroom_") || id.endsWith("_bedroom");
+}
+
+function findRoomsInSpace(space) {
+  if (!space || typeof space !== "object") return [];
+  if (Array.isArray(space.floors) && space.floors.length) {
+    return space.floors.flatMap((fl) => (Array.isArray(fl?.rooms) ? fl.rooms : []));
+  }
+  return Array.isArray(space.rooms) ? space.rooms : [];
+}
+
+export function shouldShowLastDreamCard(state = {}, { activeSpace = null, focusedRoomId = null } = {}) {
+  if (!extractLastDream(state) || state?.activeView !== "indoor") return false;
+  const rooms = findRoomsInSpace(activeSpace);
+  if (!rooms.some(isBedroomRoom)) return false;
+  const targetRoomId = String(focusedRoomId || state?.inspectedRoomId || "").trim();
+  if (targetRoomId && rooms.length) {
+    const matched = rooms.find((r) => r && r.room_id === targetRoomId);
+    if (matched && (matched.room_type || matched.type || matched.kind || matched.role) && !isBedroomRoom(matched)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function renderLastDreamCard(hostEl, state = {}, { activeSpace = null, collapsed = false, onToggle = null } = {}) {
+  if (!hostEl || typeof document === "undefined") return null;
+  let card = hostEl.querySelector?.("#indoor-last-dream-card") || document.getElementById("indoor-last-dream-card");
+  const dream = extractLastDream(state);
+  if (!shouldShowLastDreamCard(state, { activeSpace }) || !dream) {
+    if (card) card.hidden = true;
+    return card || null;
+  }
+  if (!card) {
+    card = document.createElement("section");
+    card.id = "indoor-last-dream-card";
+    card.className = "mc-dream-card";
+    card.setAttribute("aria-label", "昨夜梦境");
+    hostEl.appendChild(card);
+  }
+  card.hidden = false;
+  card.classList.toggle("is-collapsed", Boolean(collapsed));
+  const sig = `${dream.title}|${dream.summary}|${dream.mood}|${dream.date}|${collapsed ? "1" : "0"}`;
+  if (card.dataset.dreamSig === sig) return card;
+  card.dataset.dreamSig = sig;
+  card.innerHTML = `<div class="mc-dream-head"><div class="mc-dream-head-left"><span class="mc-dream-kicker">☾ 昨夜梦境</span>${dream.date ? `<span class="mc-dream-date">${esc(dream.date)}</span>` : ""}${dream.mood ? `<span class="mc-badge mc-badge-accent mc-dream-mood" title="${esc(dream.mood)}">${esc(dream.mood)}</span>` : ""}</div><button type="button" class="mc-dream-toggle" id="btn-dream-card-toggle" aria-expanded="${String(!collapsed)}" title="${collapsed ? "展开昨夜梦境" : "收起昨夜梦境"}">${collapsed ? "展开" : "收起"}</button></div><div class="mc-dream-body"${collapsed ? " hidden" : ""}><div class="mc-dream-title">${esc(dream.title)}</div>${dream.summary ? `<p class="mc-dream-summary">${esc(dream.summary)}</p>` : ""}</div>`;
+  card.querySelector("#btn-dream-card-toggle")?.addEventListener("click", () => onToggle?.());
+  return card;
+}
+
+// ==================== 原生扩展共处状态胶囊（纯结构化字段，零关键词匹配） ====================
+
+const SOURCE_DEFAULTS = Object.freeze({
+  together: { label: "正在一起看", location: "客厅沙发", tone: "accent" },
+  game: { label: "对弈中", location: "茶几棋桌", tone: "warn" },
+  live: { label: "桌面互动中", location: "", tone: "accent" },
+  reality: { label: "同城共处中", location: "", tone: "ok" },
+});
+
+export function resolveSpatialActivityPill(state = {}) {
+  if (!state || typeof state !== "object" || state.scope === "group") return null;
+  const snap = state.scene_snapshot || {};
+  const act = snap.spatial_activity || state.spatial_activity || snap.presence_interaction || state.presence_interaction || null;
+  if (act && typeof act === "object" && act.active !== false) {
+    const source = String(act.source || act.extension || "").trim().toLowerCase();
+    const kind = String(act.kind || act.activity_type || "").trim().toLowerCase();
+    const customLabel = String(act.label || "").trim();
+    const loc = String(act.furniture_label || act.room_name || "").trim();
+    const defaults = SOURCE_DEFAULTS[source] || null;
+    let head = customLabel;
+    if (!head && source === "together") head = kind === "voice_call" || kind === "call" ? "语音通话中" : defaults.label;
+    else if (!head && source === "game") head = act.game_name ? `对弈中 · ${String(act.game_name).trim()}` : defaults.label;
+    else if (!head && defaults) head = defaults.label;
+    if (head) {
+      const spot = loc || (customLabel ? "" : defaults?.location || "");
+      const text = spot && !head.includes(spot) ? `${head} · ${spot}` : head;
+      const deltaTip = String(act.weather_delta_label || "").trim();
+      return {
+        source: source || "custom", text, tooltip: deltaTip ? `${text}（${deltaTip}）` : text,
+        tone: defaults?.tone || "accent", roomId: String(act.room_id || "").trim(),
+        placeId: String(act.place_id || snap.place_id || "").trim(),
+        coPresent: Boolean(act.co_present ?? snap.co_present ?? true),
+      };
+    }
+  }
+  const reality = snap.reality_care || state.reality_care || snap.weather_delta || state.weather_delta || null;
+  if (snap.same_city === true || reality?.same_city === true) {
+    let deltaLabel = String(reality?.delta_label || reality?.label || "").trim();
+    if (!deltaLabel && typeof reality?.delta_temperature_c === "number" && Number.isFinite(reality.delta_temperature_c) && Math.abs(reality.delta_temperature_c) >= 0.5) {
+      deltaLabel = `温差 ${reality.delta_temperature_c > 0 ? "+" : ""}${reality.delta_temperature_c.toFixed(1)}°C`;
+    }
+    const text = deltaLabel ? `同城共处中 · ${deltaLabel}` : "同城共处中";
+    return {
+      source: "reality", text, tooltip: String(reality?.care_tip || text), tone: "ok",
+      roomId: String(snap.room_id || "").trim(), placeId: String(snap.place_id || "").trim(), coPresent: true,
+    };
+  }
+  return null;
+}
+
+export function renderSpatialActivityPill(pillEl, state = {}, { onActivate = null } = {}) {
+  if (!pillEl) return null;
+  const info = resolveSpatialActivityPill(state);
+  if (!info) {
+    pillEl.hidden = true;
+    pillEl.removeAttribute("data-activity-source");
+    return null;
+  }
+  pillEl.hidden = false;
+  pillEl.dataset.activitySource = info.source;
+  pillEl.dataset.activityTone = info.tone;
+  pillEl.title = info.tooltip;
+  const textNode = pillEl.querySelector?.("#topbar-spatial-activity-text") || pillEl;
+  if (textNode.textContent !== info.text) textNode.textContent = info.text;
+  if (onActivate && !pillEl._mcSpatialClickBound) {
+    pillEl._mcSpatialClickBound = true;
+    pillEl.addEventListener("click", () => {
+      const latest = resolveSpatialActivityPill(pillEl._mcLatestState || state);
+      if (latest) onActivate(latest);
+    });
+  }
+  pillEl._mcLatestState = state;
+  return info;
+}
+
+// ==================== 地图 ↔ 记忆星图 双向深链 (3-Context) ====================
+
+export function navigateToMemoryGalaxy(
+  { geo_place_id = "", place_name = "", memory_id = "", world_id = "" } = {},
+  { state = {}, win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null, onToast = null, ackTimeoutMs = 650 } = {}
+) {
+  const clean = {
+    geo_place_id: String(geo_place_id || "").trim(),
+    place_name: String(place_name || "").trim(),
+    memory_id: String(memory_id || "").trim(),
+    world_id: String(world_id || "").trim(),
+  };
+  const fallbackQuery = buildMemoryGalaxyQuery(clean);
+  const hashUrl = `${MEMORY_PLUGIN_VIEW_HASH}${fallbackQuery}`;
+  const fullUrl = buildMemoryDashboardUrl(clean, state, { win, doc });
+  const payload = { type: "companion:navigate-memory", source: "map_companion", ...clean, fallback_query: fallbackQuery };
+  const res = dispatchThreeContextNavigation({
+    pluginName: MEMORY_PLUGIN_NAME, pageName: MEMORY_PAGE_NAME, hashUrl, fullUrl, payload,
+    ackTypes: ["companion:navigate-memory-ack", "memory:navigate-ack"],
+    state, win, doc, onToast, ackTimeoutMs,
+    popoverMeta: { id: "mc-memory-jump-popover", title: "✦ 在记忆星图中查看", ariaLabel: "前往记忆面板快捷入口", inputLabel: "记忆星图直达地址", copiedToast: "已复制记忆星图直达地址" },
+    openedToast: "已为您在新标签页打开记忆星图面板。",
+    blockedToast: "浏览器拦截了弹窗；已为您展示记忆星图直达链接。",
+    fallbackToast: `记忆星图深链已准备（${fallbackQuery}），请在记忆星图面板打开定位。`,
+  });
+  return { ...res, fallbackQuery };
+}
+
+function parseKvParams(raw) {
+  const cleaned = String(raw || "").trim().replace(/^[#?]+/, "");
+  return cleaned && cleaned.includes("=") ? new URLSearchParams(cleaned) : new URLSearchParams();
+}
+
+export function parseMapDeepLink({ hash = "", search = "", messageData = null } = {}) {
+  if (messageData && typeof messageData === "object") {
+    if (String(messageData.type || "").trim() !== "companion:navigate-map") {
+      return { worldId: "", placeId: "", roomId: "", memoryId: "", hasTarget: false };
+    }
+    const worldId = String(messageData.world_id || messageData.world || "").trim();
+    const placeId = String(messageData.place_id || messageData.geo_place_id || messageData.place || "").trim();
+    const roomId = String(messageData.room_id || messageData.room || "").trim();
+    const memoryId = String(messageData.memory_id || messageData.memory || "").trim();
+    return { worldId, placeId, roomId, memoryId, hasTarget: Boolean(worldId || placeId || roomId || memoryId) };
+  }
+  const sp = parseKvParams(search);
+  const hp = parseKvParams(hash);
+  const pick = (...keys) => {
+    for (const k of keys) { const v = String(hp.get(k) || "").trim(); if (v) return v; }
+    for (const k of keys) { const v = String(sp.get(k) || "").trim(); if (v) return v; }
+    return "";
+  };
+  const worldId = pick("world", "world_id");
+  const placeId = pick("place", "place_id", "geo_place_id");
+  const roomId = pick("room", "room_id");
+  const memoryId = pick("memory", "memory_id");
+  return { worldId, placeId, roomId, memoryId, hasTarget: Boolean(worldId || placeId || roomId || memoryId) };
+}
+
+export async function executeMapDeepLink(target, { app, store, apiClient } = {}) {
+  if (!target || !target.hasTarget || !store) return { applied: false };
+  const result = { applied: false, worldSwitched: false, placeFocused: false, roomFocused: false, memoryOpened: false };
+  if (target.worldId && store.state?.world?.world_id !== target.worldId && apiClient?.bootstrap) {
+    try {
+      const fresh = await apiClient.bootstrap({ world_id: target.worldId, scope: store.state.scope });
+      if (fresh) { store.applyBootstrap?.(fresh); result.worldSwitched = true; result.applied = true; }
+    } catch (_) {}
+  }
+  const matchedPlace = target.placeId
+    ? (store.state?.places || []).find((p) => p && (p.place_id === target.placeId || p.name === target.placeId))
+    : null;
+  if (matchedPlace) {
+    if (typeof app?.focusPlaceById === "function") app.focusPlaceById(matchedPlace.place_id);
+    else store.set({ activeView: "map", selectedPlaceId: matchedPlace.place_id }, "deeplink_place");
+    result.placeFocused = true;
+    result.applied = true;
+  }
+  if (target.roomId) {
+    const spaces = store.state?.indoor_spaces || [];
+    const targetSpace = spaces.find((sp) => findRoomsInSpace(sp).some((r) => r && r.room_id === target.roomId))
+      || (matchedPlace && store.getIndoorSpaceForPlace?.(matchedPlace.place_id)) || spaces[0] || null;
+    if (targetSpace) {
+      store.set({ activeView: "indoor", activeIndoorSpaceId: targetSpace.space_id, inspectedRoomId: target.roomId, selectedRoomId: target.roomId }, "deeplink_room");
+      app?.indoorStudio?.syncState?.(store.state, "deeplink_room");
+      app?.indoorStudio?.stage?.focusRoom?.(target.roomId);
+      result.roomFocused = true;
+      result.applied = true;
+    }
+  }
+  if (target.memoryId) {
+    const allMems = [...(store.state?.memory_capsules || []), ...(store.state?.place_memories || [])];
+    const matchedMem = allMems.find((m) => m && (m.memory_id === target.memoryId || m.id === target.memoryId));
+    store.set({ highlightedMemoryId: target.memoryId }, "deeplink_memory");
+    if (matchedMem && typeof app?.memoryModal?.open === "function") app.memoryModal.open(matchedMem);
+    if (typeof document !== "undefined") {
+      document.querySelectorAll(".mc-memory-card").forEach((el) => {
+        el.classList.toggle("is-deeplink-highlight", el.dataset.memoryId === target.memoryId);
+      });
+    }
+    result.memoryOpened = Boolean(matchedMem);
+    result.applied = true;
+  }
+  return result;
+}
+
+// ==================== 生态桥接运行时控制器 ====================
+
+export class EcosystemBridgeController {
+  constructor(app, { store, apiClient, win = typeof window !== "undefined" ? window : null } = {}) {
+    this.app = app; this.store = store; this.apiClient = apiClient; this.win = win;
+    this._dreamCollapsed = false; this._mounted = false;
+    this._urlThemeLocked = false; this._appliedSnapshotTheme = "";
+  }
+
+  mount() {
+    if (this._mounted || !this.win) return;
+    this._mounted = true;
+    const urlTheme = readThemeFromSearch(this.win.location?.search || "");
+    if (urlTheme) {
+      this._urlThemeLocked = true;
+      this.applySyncedTheme(urlTheme, { persist: false, broadcast: false });
+    }
+
+    this._onMessage = (event) => {
+      const data = event?.data;
+      if (!data || typeof data !== "object") return;
+      if (typeof event?.origin === "string" && event.origin !== "") {
+        if (!isAllowedMessageOrigin(event.origin, this.store?.state, { win: this.win, source: event.source })) return;
+      }
+      const incomingTheme = extractThemeFromMessage(data);
+      if (incomingTheme) {
+        this._urlThemeLocked = false;
+        this.applySyncedTheme(incomingTheme, { persist: false, broadcast: false, crossfade: true });
+        return;
+      }
+      const deepLink = parseMapDeepLink({ messageData: data });
+      if (deepLink.hasTarget) executeMapDeepLink(deepLink, { app: this.app, store: this.store, apiClient: this.apiClient });
+    };
+    this._onThemeChangedEvent = (ev) => {
+      const detail = ev?.detail;
+      const incoming = resolveKnownThemeOrNull(typeof detail === "string" ? detail : (detail?.theme ?? detail?.theme_id ?? detail?.value));
+      if (!incoming) return;
+      this._urlThemeLocked = false;
+      this.applySyncedTheme(incoming, { persist: false, broadcast: false, crossfade: true });
+    };
+    this._onHashChange = () => {
+      const deepLink = parseMapDeepLink({ hash: this.win.location?.hash || "", search: this.win.location?.search || "" });
+      if (deepLink.hasTarget) executeMapDeepLink(deepLink, { app: this.app, store: this.store, apiClient: this.apiClient });
+    };
+    this.win.addEventListener("message", this._onMessage);
+    this.win.addEventListener("companion:theme-changed", this._onThemeChangedEvent);
+    this.win.addEventListener("hashchange", this._onHashChange);
+    document.getElementById("btn-return-cottage")?.addEventListener("click", () => {
+      navigateToCottage(this.store?.state, { win: this.win, onToast: (m, t, d) => this.app?.ui?.toast?.(m, t, d) });
+    });
+  }
+
+  applySyncedTheme(themeId, { persist = false, broadcast = true, crossfade = false } = {}) {
+    const canonical = resolveCanonicalTheme(themeId);
+    if (typeof document !== "undefined") {
+      const prevTheme = document.documentElement.dataset.theme || "";
+      if (crossfade && prevTheme && prevTheme !== canonical) {
+        playThemeCrossfadeVeil(prevTheme, canonical, { doc: document, win: this.win });
+      }
+      document.documentElement.dataset.theme = canonical;
+      document.documentElement.dataset.embedTheme = isDarkTheme(canonical) ? "dark" : "light";
+    }
+    if (this.store?.state && this.store.state.config?.ui_theme !== canonical) {
+      this.store.set({ config: { ...(this.store.state.config || {}), ui_theme: canonical } }, "ecosystem_theme");
+    }
+    if (persist) this.app?.updateSettingsPartial?.({ ui_theme: canonical }, { silent: true });
+    if (broadcast) broadcastThemeChange(canonical, { state: this.store?.state, win: this.win });
+    return canonical;
+  }
+
+  async handleInitialDeepLink() {
+    if (!this.win) return { applied: false };
+    const target = parseMapDeepLink({ hash: this.win.location?.hash || "", search: this.win.location?.search || "" });
+    return target.hasTarget ? executeMapDeepLink(target, { app: this.app, store: this.store, apiClient: this.apiClient }) : { applied: false };
+  }
+
+  syncState(state = this.store?.state) {
+    if (typeof document === "undefined" || !state) return;
+    if (!this._urlThemeLocked) {
+      const snapTheme = resolveKnownThemeOrNull(
+        state.config?.ui_theme || state.scene_snapshot?.ui_theme || state.companion_snapshot?.ui_theme || ""
+      );
+      if (snapTheme && snapTheme !== this._appliedSnapshotTheme) {
+        this._appliedSnapshotTheme = snapTheme;
+        if (document.documentElement?.dataset?.theme !== snapTheme) {
+          this.applySyncedTheme(snapTheme, { persist: false, broadcast: false });
+        }
+      }
+    }
+
+    const showReturn = isCottageReturnVisible(state, { win: this.win });
+    const topBtn = document.getElementById("btn-return-cottage");
+    if (topBtn) topBtn.hidden = !showReturn;
+    this._syncIndoorReturnButton(state, showReturn);
+
+    const pillEl = document.getElementById("topbar-spatial-activity-pill");
+    if (pillEl) {
+      renderSpatialActivityPill(pillEl, state, {
+        onActivate: (info) => {
+          if (info.roomId) {
+            executeMapDeepLink({ worldId: "", placeId: info.placeId, roomId: info.roomId, memoryId: "", hasTarget: true }, { app: this.app, store: this.store, apiClient: this.apiClient });
+          } else if (info.placeId) this.app?.focusPlaceById?.(info.placeId);
+        },
+      });
+    }
+
+    const stageBody = document.getElementById("indoor-stage-body");
+    if (stageBody) {
+      renderLastDreamCard(stageBody, state, {
+        activeSpace: this.store?.getActiveIndoorSpace?.() || null,
+        collapsed: this._dreamCollapsed,
+        onToggle: () => { this._dreamCollapsed = !this._dreamCollapsed; this.syncState(this.store?.state); },
+      });
+    }
+    this._enhancePlacePopover(state);
+  }
+
+  _syncIndoorReturnButton(state, showReturn) {
+    const rightSlot = document.querySelector("#indoor-mode-header .mc-indoor-mode-right");
+    if (!rightSlot) return;
+    let btn = rightSlot.querySelector("#btn-indoor-return-cottage");
+    if (!showReturn) { if (btn) btn.hidden = true; return; }
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = "btn-indoor-return-cottage";
+      btn.className = "mc-btn mc-btn-sm mc-btn-quiet mc-cottage-return-btn";
+      btn.title = "回到陪伴小屋";
+      btn.textContent = "🏡 回到小屋";
+      btn.addEventListener("click", () => {
+        navigateToCottage(this.store?.state, { win: this.win, onToast: (m, t, d) => this.app?.ui?.toast?.(m, t, d) });
+      });
+      rightSlot.appendChild(btn);
+    }
+    btn.hidden = false;
+  }
+
+  _enhancePlacePopover(state) {
+    const actions = document.getElementById("pop-place-actions");
+    if (!actions || !state.selectedPlaceId || state.activeView !== "map") return;
+    const place = (state.places || []).find((p) => p && p.place_id === state.selectedPlaceId);
+    if (!place || actions.querySelector("#pop-btn-memory-galaxy")) return;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "pop-btn-memory-galaxy";
+    btn.className = "mc-btn mc-btn-sm mc-btn-quiet";
+    btn.textContent = "✦ 在星图中查看";
+    btn.title = "在记忆星图中查看与此地相连的记忆节点";
+    btn.addEventListener("click", () => {
+      navigateToMemoryGalaxy(
+        { geo_place_id: place.place_id, place_name: place.name || "", world_id: state.world?.world_id || "" },
+        { state, win: this.win, onToast: (m, t, d) => this.app?.ui?.toast?.(m, t, d) }
+      );
+    });
+    actions.appendChild(btn);
+  }
+}

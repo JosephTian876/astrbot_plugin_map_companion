@@ -1,0 +1,21 @@
+name: astrbot_plugin_map_companion
+display_name: 陪伴地图 · 通用世界引擎
+author: JosephTian876
+version: "1.0.0-beta.1"
+description: 通用空间陪伴与世界引擎：3D地球/2D平面/零负载纯文字三档渲染、绘本风室内平面、7套世界模板、6套纸感主题、15个对话建世界工具与CEP v1纯选装生态联动。
+desc: 通用空间陪伴插件：三档渐进渲染、绘本室内平面、7套模板与6套主题、15个对话工具及纯选装生态联动。
+repo: https://github.com/JosephTian876/astrbot_plugin_map_companion
+category: 陪伴
+tags:
+  - 地图
+  - 3D地球
+  - 陪伴
+  - 视觉小说
+  - 室内平面图
+  - 通用世界引擎
+  - AI绘地图
+  - WebUI
+astrbot_version: ">=4.24.2"
+# Standalone page lives in pages/陪伴地图/index.html and is auto-discovered by
+# AstrBot 4.29+ / 4.30+ PluginPageService without failing stock 4.30 ViewSpec
+# ASCII-only name validation.

@@ -1,0 +1,2850 @@
+"""World-Class 4-Tier Offline Map Engine: Natural Earth Tier 0 + Pure-Python PMTiles v3 & MBTiles.
+
+Pure ``core/`` module: ZERO AstrBot imports.
+
+Strictly open-data & TOS-compliant:
+- Tier 0: Built-in Natural Earth 110m vector bundle (Public Domain / CC0, <= 450 KB)
+- Tier 1: Global open vector base pack (z0-z5/z6 from OpenFreeMap / Protomaps -> local .mbtiles)
+- Tier 2: City-scoped vector packs (``city_light`` z0-z12, ``city_3d`` z0-z15 with 3D buildings)
+- Tier 3: Zero-RAM-load local ``.pmtiles`` v3 (RFC 7233 HTTP 206 Range + Hilbert tile reader)
+          and local ``.mbtiles`` external mounting (strictly unmount-only on delete!)
+
+NEVER downloads or persists Esri, AMap, Google, or commercial tiles to disk.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import gzip
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import sqlite3
+import struct
+import time
+import zlib
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from .city_seeds import CURATED_OFFLINE_CITIES as _CANONICAL_OFFLINE_CITIES
+from .proxy_config import get_configured_proxy, http_get_bytes
+from .world_models import resolve_tile_theme_id
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Strict Open-Source / Open-Data Allowlist & Commercial TOS Guard
+# ---------------------------------------------------------------------------
+
+OPENFREEMAP_TILEJSON_URL = "https://tiles.openfreemap.org/planet"
+OPENFREEMAP_BACKUP_TILEJSON_URL = "https://tiles.openfreemap.org/backup_planet"
+OPENFREEMAP_TILEJSON_URLS: tuple[str, ...] = (
+    OPENFREEMAP_TILEJSON_URL,
+    OPENFREEMAP_BACKUP_TILEJSON_URL,
+)
+_DEAD_UNVERSIONED_OFM_TEMPLATE = "https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf"
+
+ALLOWED_OFFLINE_TILE_HOSTS: frozenset[str] = frozenset({
+    "tiles.openfreemap.org",
+    "tile.openstreetmap.org",
+    "a.tile.openstreetmap.org",
+    "b.tile.openstreetmap.org",
+    "c.tile.openstreetmap.org",
+    "build.protomaps.com",
+    "data.protomaps.com",
+    "maps.protomaps.com",
+})
+
+AWS_TERRARIUM_DEM_HOST = "s3.amazonaws.com"
+AWS_TERRARIUM_DEM_PATH_PREFIX = "/elevation-tiles-prod/terrarium/"
+AWS_TERRARIUM_DEM_TEMPLATE = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+OFFLINE_DEM_MIN_ZOOM = 0
+OFFLINE_DEM_MAX_ZOOM = 10
+OFFLINE_DEM_MAX_TILES = 400
+OFFLINE_DEM_MAX_BYTES = 16 * 1024 * 1024  # 16 MiB safe storage ceiling per regional pack
+
+FORBIDDEN_OFFLINE_SOURCE_SUBSTRINGS: tuple[str, ...] = (
+    "esri",
+    "arcgisonline",
+    "amap",
+    "autonavi",
+    "gaode",
+    "google",
+    "googleapis",
+    "photorealistic",
+    "streetview",
+    "cesium",
+    "tianditu",
+    "mapbox",
+    "bing.com",
+    "virtualearth",
+)
+
+DEFAULT_DOWNLOAD_CONCURRENCY = 4
+MAX_DOWNLOAD_CONCURRENCY = 4
+MAX_RANGE_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB cap per HTTP 206 response chunk
+
+# Tier definitions presented to the UI
+OFFLINE_TIERS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "tier0_natural_earth",
+        "tier": 0,
+        "name": "内置博物馆级自然地球矢量底图",
+        "license": "Public Domain (CC0)",
+        "zoom_range": "z0–z6",
+        "est_size_label": "已内置（0 下载）",
+        "description": "Natural Earth 110m 全球大陆、国界、经纬网与中文大洋/国家/首都注记，断网零等待即开即用。",
+    },
+    {
+        "id": "global_base",
+        "tier": 1,
+        "name": "全球矢量基础离线包",
+        "license": "OpenFreeMap (MIT / ODbL)",
+        "min_zoom": 0,
+        "max_zoom": 5,
+        "zoom_range": "z0–z5",
+        "est_size_label": "约 15–35 MB",
+        "description": "开源 OpenFreeMap 全球矢量路网、水系与行政边界，全球任意区域断网流畅缩放。",
+    },
+    {
+        "id": "city_light",
+        "tier": 2,
+        "name": "轻享城际版",
+        "license": "OpenFreeMap (MIT / ODbL)",
+        "min_zoom": 0,
+        "max_zoom": 12,
+        "zoom_range": "z0–z12",
+        "est_size_label": "约 5–12 MB",
+        "description": "覆盖目标城市及周边主干道、水系、绿地与中文地名，小巧省空间。",
+    },
+    {
+        "id": "city_3d",
+        "tier": 2,
+        "name": "精细街景 + 3D 建筑版",
+        "license": "OpenFreeMap (MIT / ODbL)",
+        "min_zoom": 0,
+        "max_zoom": 15,
+        "zoom_range": "z0–z15",
+        "est_size_label": "约 20–50 MB",
+        "description": "完整街道细节与 3D 立体建筑轮廓高度，支持离线 3D 俯仰漫游与中文路名。",
+    },
+    {
+        "id": "local_mount",
+        "tier": 3,
+        "name": "挂载本地 .pmtiles / .mbtiles 文件",
+        "license": "PMTiles v3 (BSD-3-Clause) / MBTiles",
+        "zoom_range": "按文件元数据",
+        "est_size_label": "零复制直读（支持 100GB+）",
+        "description": "直接挂载任意本机离线地图档案，按需 Range 分片读取，绝不整文件载入内存。",
+    },
+)
+
+# Neutral curated global city catalog for quick offline pack search (0 personal lore)
+CURATED_OFFLINE_CITIES: tuple[dict[str, Any], ...] = _CANONICAL_OFFLINE_CITIES
+
+
+def assert_offline_source_allowed(url: str, *, allow_localhost: bool = False) -> str:
+    """Enforce strict open-source offline pack download compliance.
+
+    Unconditionally blocks Esri, AMap, Google, Tianditu, and commercial endpoints.
+    """
+    clean = str(url or "").strip()
+    if not clean:
+        raise PermissionError("离线包下载源地址不能为空。")
+    low = clean.lower()
+    for bad in FORBIDDEN_OFFLINE_SOURCE_SUBSTRINGS:
+        if bad in low:
+            raise PermissionError(
+                f"许可与合规拦截：严禁将商业闭源地图服务（命中 '{bad}'）下载或归档至本地离线包。"
+                "仅允许 Natural Earth / OpenFreeMap / OpenStreetMap / Protomaps 等开源开放数据源。"
+            )
+    parsed = urlparse(clean)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    path_low = (parsed.path or "").lower()
+    if allow_localhost and host in ("127.0.0.1", "localhost", "::1") and scheme in ("http", "https"):
+        return clean
+    if scheme == "https" and host == AWS_TERRARIUM_DEM_HOST and path_low.startswith(AWS_TERRARIUM_DEM_PATH_PREFIX):
+        return clean
+    if scheme != "https" or host not in ALLOWED_OFFLINE_TILE_HOSTS:
+        raise PermissionError(
+            f"离线包下载源 '{host or clean}' 不在开源开放数据白名单内（仅允许 OpenFreeMap / OpenStreetMap / Protomaps / AWS Terrarium DEM）。"
+        )
+    return clean
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python PMTiles v3 Reader, Writer & RFC 7233 Byte-Range Support
+# ---------------------------------------------------------------------------
+
+PMTILES_MAGIC = b"PMTiles"
+PMTILES_V3_HEADER_SIZE = 127
+PMTILES_V3_STRUCT = struct.Struct("<7sBQQQQQQQQQQQBBBBBBiiiiBii")
+
+PMTILES_TILE_TYPES: dict[int, tuple[str, str]] = {
+    0: ("unknown", "application/octet-stream"),
+    1: ("pbf", "application/x-protobuf"),
+    2: ("png", "image/png"),
+    3: ("jpg", "image/jpeg"),
+    4: ("webp", "image/webp"),
+    5: ("avif", "image/avif"),
+}
+
+PMTILES_COMPRESSIONS: dict[int, str] = {
+    0: "unknown",
+    1: "none",
+    2: "gzip",
+    3: "brotli",
+    4: "zstd",
+}
+
+_TZ_VALUES = tuple(
+    (4**z - 1) // 3 for z in range(32)
+)
+
+
+def _hilbert_rot(n: int, x: int, y: int, rx: int, ry: int) -> tuple[int, int]:
+    if ry == 0:
+        if rx == 1:
+            x = n - 1 - x
+            y = n - 1 - y
+        x, y = y, x
+    return x, y
+
+
+def zxy_to_tile_id(z: int, x: int, y: int) -> int:
+    """Convert Web Mercator (z, x, y) into a PMTiles v3 Hilbert TileID."""
+    if z < 0 or z > 26:
+        raise ValueError(f"Unsupported zoom level: {z}")
+    n = 1 << z
+    if x < 0 or y < 0 or x >= n or y >= n:
+        raise ValueError(f"Tile coordinates out of range for z={z}: ({x}, {y})")
+    acc = _TZ_VALUES[z]
+    tx, ty = x, y
+    d = 0
+    s = n >> 1
+    while s > 0:
+        rx = 1 if (tx & s) > 0 else 0
+        ry = 1 if (ty & s) > 0 else 0
+        d += s * s * ((3 * rx) ^ ry)
+        tx, ty = _hilbert_rot(s, tx, ty, rx, ry)
+        s >>= 1
+    return acc + d
+
+
+def _encode_varint(val: int) -> bytes:
+    if val < 0:
+        raise ValueError("Varint must be non-negative")
+    out = bytearray()
+    while val >= 0x80:
+        out.append((val & 0x7F) | 0x80)
+        val >>= 7
+    out.append(val)
+    return bytes(out)
+
+
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    length = len(buf)
+    while pos < length:
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("PMTiles varint overflow")
+    raise ValueError("Unexpected EOF while decoding PMTiles varint")
+
+
+def _decompress_internal(raw: bytes, compression: int) -> bytes:
+    if compression in (0, 1):
+        return raw
+    if compression == 2:
+        return gzip.decompress(raw)
+    if compression == 3:
+        try:
+            import brotli  # type: ignore[import-not-found]
+            return brotli.decompress(raw)
+        except Exception as exc:
+            raise RuntimeError("Brotli decompression unavailable for PMTiles internal block") from exc
+    if compression == 4:
+        try:
+            import zstandard  # type: ignore[import-not-found]
+            return zstandard.ZstdDecompressor().decompress(raw)
+        except Exception as exc:
+            raise RuntimeError("Zstd decompression unavailable for PMTiles internal block") from exc
+    return raw
+
+
+def deserialize_pmtiles_directory(raw: bytes, internal_compression: int = 2) -> list[tuple[int, int, int, int]]:
+    """Decode a PMTiles v3 directory into a list of ``(tile_id, offset, length, run_length)``."""
+    data = _decompress_internal(raw, internal_compression)
+    if not data:
+        return []
+    pos = 0
+    num_entries, pos = _read_varint(data, pos)
+    tile_ids: list[int] = []
+    last_id = 0
+    for _ in range(num_entries):
+        delta, pos = _read_varint(data, pos)
+        last_id += delta
+        tile_ids.append(last_id)
+    run_lengths: list[int] = []
+    for _ in range(num_entries):
+        rl, pos = _read_varint(data, pos)
+        run_lengths.append(rl)
+    lengths: list[int] = []
+    for _ in range(num_entries):
+        ln, pos = _read_varint(data, pos)
+        lengths.append(ln)
+    offsets: list[int] = []
+    for i in range(num_entries):
+        tmp, pos = _read_varint(data, pos)
+        if i > 0 and tmp == 0:
+            offsets.append(offsets[i - 1] + lengths[i - 1])
+        else:
+            offsets.append(tmp - 1)
+    return list(zip(tile_ids, offsets, lengths, run_lengths))
+
+
+def serialize_pmtiles_directory(entries: list[tuple[int, int, int, int]], *, compress: bool = True) -> bytes:
+    """Serialize sorted ``(tile_id, offset, length, run_length)`` entries into PMTiles v3 directory bytes."""
+    buf = bytearray()
+    buf.extend(_encode_varint(len(entries)))
+    last_id = 0
+    for tile_id, _off, _ln, _rl in entries:
+        buf.extend(_encode_varint(tile_id - last_id))
+        last_id = tile_id
+    for _tid, _off, _ln, rl in entries:
+        buf.extend(_encode_varint(rl))
+    for _tid, _off, ln, _rl in entries:
+        buf.extend(_encode_varint(ln))
+    for i, (_tid, off, ln, _rl) in enumerate(entries):
+        if i > 0 and off == entries[i - 1][1] + entries[i - 1][2]:
+            buf.extend(_encode_varint(0))
+        else:
+            buf.extend(_encode_varint(off + 1))
+    raw = bytes(buf)
+    return gzip.compress(raw, compresslevel=6) if compress else raw
+
+
+def _find_pmtiles_entry(
+    entries: list[tuple[int, int, int, int]],
+    tile_id: int,
+) -> tuple[int, int, int, int] | None:
+    lo = 0
+    hi = len(entries) - 1
+    while lo <= hi:
+        mid = (lo + hi) >> 1
+        entry_id = entries[mid][0]
+        if tile_id == entry_id:
+            return entries[mid]
+        if tile_id < entry_id:
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    if hi >= 0:
+        cand = entries[hi]
+        cand_id, _off, _ln, run_len = cand
+        if run_len == 0:
+            return cand
+        if tile_id - cand_id < run_len:
+            return cand
+    return None
+
+
+class PMTilesReader:
+    """Zero-full-RAM PMTiles v3 reader using targeted file seeks (handles 100GB+ archives)."""
+
+    def __init__(self, file_path: str | Path) -> None:
+        self.path = Path(file_path)
+        self.header = self._read_and_validate_header()
+        self._root_entries: list[tuple[int, int, int, int]] | None = None
+        self._metadata_cache: dict[str, Any] | None = None
+
+    def _read_and_validate_header(self) -> dict[str, Any]:
+        if not self.path.is_file():
+            raise FileNotFoundError(f"PMTiles 文件不存在：{self.path}")
+        file_size = self.path.stat().st_size
+        if file_size < PMTILES_V3_HEADER_SIZE:
+            raise ValueError("无效的 PMTiles 文件：文件长度小于 127 字节规范头。")
+        with self.path.open("rb") as fh:
+            raw = fh.read(PMTILES_V3_HEADER_SIZE)
+        if len(raw) != PMTILES_V3_HEADER_SIZE:
+            raise ValueError("无效的 PMTiles 文件：无法完整读取 127 字节规范头。")
+        fields = PMTILES_V3_STRUCT.unpack(raw)
+        magic, version = fields[0], fields[1]
+        if magic != PMTILES_MAGIC or version != 3:
+            raise ValueError(
+                f"无效的 PMTiles v3 文件头：期望魔数 PMTiles\\x03，实际为 {magic!r} v{version}。"
+            )
+        (
+            _magic,
+            _ver,
+            root_dir_offset,
+            root_dir_length,
+            metadata_offset,
+            metadata_length,
+            leaf_dirs_offset,
+            leaf_dirs_length,
+            tile_data_offset,
+            tile_data_length,
+            addressed_tiles_count,
+            tile_entries_count,
+            tile_contents_count,
+            clustered,
+            internal_compression,
+            tile_compression,
+            tile_type,
+            min_zoom,
+            max_zoom,
+            min_lon_e7,
+            min_lat_e7,
+            max_lon_e7,
+            max_lat_e7,
+            center_zoom,
+            center_lon_e7,
+            center_lat_e7,
+        ) = fields
+
+        if root_dir_offset + root_dir_length > file_size:
+            raise ValueError("PMTiles 根目录偏移超出文件大小，文件可能已损坏。")
+        if metadata_offset + metadata_length > file_size:
+            raise ValueError("PMTiles 元数据偏移超出文件大小，文件可能已损坏。")
+
+        fmt_ext, content_type = PMTILES_TILE_TYPES.get(tile_type, ("bin", "application/octet-stream"))
+        return {
+            "spec_version": 3,
+            "file_size": file_size,
+            "root_dir_offset": root_dir_offset,
+            "root_dir_length": root_dir_length,
+            "metadata_offset": metadata_offset,
+            "metadata_length": metadata_length,
+            "leaf_dirs_offset": leaf_dirs_offset,
+            "leaf_dirs_length": leaf_dirs_length,
+            "tile_data_offset": tile_data_offset,
+            "tile_data_length": tile_data_length,
+            "addressed_tiles_count": addressed_tiles_count,
+            "tile_entries_count": tile_entries_count,
+            "tile_contents_count": tile_contents_count,
+            "clustered": bool(clustered),
+            "internal_compression": internal_compression,
+            "internal_compression_name": PMTILES_COMPRESSIONS.get(internal_compression, "unknown"),
+            "tile_compression": tile_compression,
+            "tile_compression_name": PMTILES_COMPRESSIONS.get(tile_compression, "unknown"),
+            "tile_type": tile_type,
+            "format": fmt_ext,
+            "content_type": content_type,
+            "is_vector": tile_type == 1,
+            "min_zoom": int(min_zoom),
+            "max_zoom": int(max_zoom),
+            "bounds": [
+                round(min_lon_e7 / 1e7, 6),
+                round(min_lat_e7 / 1e7, 6),
+                round(max_lon_e7 / 1e7, 6),
+                round(max_lat_e7 / 1e7, 6),
+            ],
+            "center": [
+                round(center_lon_e7 / 1e7, 6),
+                round(center_lat_e7 / 1e7, 6),
+                int(center_zoom),
+            ],
+        }
+
+    def read_metadata(self) -> dict[str, Any]:
+        if self._metadata_cache is not None:
+            return dict(self._metadata_cache)
+        length = int(self.header["metadata_length"])
+        if length <= 0 or length > 8 * 1024 * 1024:
+            self._metadata_cache = {}
+            return {}
+        with self.path.open("rb") as fh:
+            fh.seek(int(self.header["metadata_offset"]))
+            raw = fh.read(length)
+        try:
+            decoded = _decompress_internal(raw, int(self.header["internal_compression"]))
+            parsed = json.loads(decoded.decode("utf-8"))
+            self._metadata_cache = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            self._metadata_cache = {}
+        return dict(self._metadata_cache)
+
+    def _get_root_entries(self) -> list[tuple[int, int, int, int]]:
+        if self._root_entries is not None:
+            return self._root_entries
+        with self.path.open("rb") as fh:
+            fh.seek(int(self.header["root_dir_offset"]))
+            raw = fh.read(int(self.header["root_dir_length"]))
+        self._root_entries = deserialize_pmtiles_directory(raw, int(self.header["internal_compression"]))
+        return self._root_entries
+
+    def get_tile(self, z: int, x: int, y: int) -> tuple[bytes, str, bool] | None:
+        """Read a single tile ``(payload, content_type, is_gzip)`` using O(log N) seeks only."""
+        if z < self.header["min_zoom"] or z > self.header["max_zoom"]:
+            return None
+        try:
+            tile_id = zxy_to_tile_id(z, x, y)
+        except ValueError:
+            return None
+
+        entries = self._get_root_entries()
+        entry = _find_pmtiles_entry(entries, tile_id)
+        if entry is None:
+            return None
+
+        depth = 0
+        while entry is not None and entry[3] == 0 and depth < 4:
+            depth += 1
+            leaf_off = int(self.header["leaf_dirs_offset"]) + entry[1]
+            leaf_len = entry[2]
+            if leaf_len <= 0 or leaf_len > 8 * 1024 * 1024:
+                return None
+            with self.path.open("rb") as fh:
+                fh.seek(leaf_off)
+                leaf_raw = fh.read(leaf_len)
+            leaf_entries = deserialize_pmtiles_directory(leaf_raw, int(self.header["internal_compression"]))
+            entry = _find_pmtiles_entry(leaf_entries, tile_id)
+
+        if entry is None or entry[3] == 0:
+            return None
+
+        tile_off = int(self.header["tile_data_offset"]) + entry[1]
+        tile_len = entry[2]
+        if tile_len <= 0 or tile_len > 16 * 1024 * 1024:
+            return None
+        with self.path.open("rb") as fh:
+            fh.seek(tile_off)
+            payload = fh.read(tile_len)
+        if not payload:
+            return None
+        is_gzip = int(self.header["tile_compression"]) == 2 or (len(payload) >= 2 and payload[:2] == b"\x1f\x8b")
+        return payload, str(self.header["content_type"]), is_gzip
+
+
+def write_pmtiles_v3(
+    out_path: str | Path,
+    tiles: dict[tuple[int, int, int], bytes],
+    *,
+    metadata: dict[str, Any] | None = None,
+    tile_type: int = 1,
+    tile_compression: int = 2,
+    bounds: tuple[float, float, float, float] = (-180.0, -85.0511, 180.0, 85.0511),
+    center: tuple[float, float, int] | None = None,
+) -> Path:
+    """Write a spec-compliant PMTiles v3 archive atomically (ideal for export & tests)."""
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    meta_bytes = gzip.compress(json.dumps(metadata or {}, ensure_ascii=False).encode("utf-8"), compresslevel=6)
+
+    indexed: list[tuple[int, int, bytes]] = []
+    min_z = 26
+    max_z = 0
+    for (z, x, y), data in tiles.items():
+        min_z = min(min_z, int(z))
+        max_z = max(max_z, int(z))
+        indexed.append((zxy_to_tile_id(int(z), int(x), int(y)), int(z), bytes(data)))
+    if not indexed:
+        min_z, max_z = 0, 0
+    indexed.sort(key=lambda item: item[0])
+
+    tile_blob = bytearray()
+    entries: list[tuple[int, int, int, int]] = []
+    for tid, _z, data in indexed:
+        off = len(tile_blob)
+        tile_blob.extend(data)
+        entries.append((tid, off, len(data), 1))
+
+    root_dir = serialize_pmtiles_directory(entries, compress=True)
+    root_dir_offset = PMTILES_V3_HEADER_SIZE
+    metadata_offset = root_dir_offset + len(root_dir)
+    leaf_dirs_offset = metadata_offset + len(meta_bytes)
+    tile_data_offset = leaf_dirs_offset
+
+    min_lon, min_lat, max_lon, max_lat = bounds
+    if center is None:
+        c_lon = (min_lon + max_lon) * 0.5
+        c_lat = (min_lat + max_lat) * 0.5
+        c_z = min_z
+    else:
+        c_lon, c_lat, c_z = center
+
+    header_bytes = PMTILES_V3_STRUCT.pack(
+        PMTILES_MAGIC,
+        3,
+        root_dir_offset,
+        len(root_dir),
+        metadata_offset,
+        len(meta_bytes),
+        leaf_dirs_offset,
+        0,
+        tile_data_offset,
+        len(tile_blob),
+        len(entries),
+        len(entries),
+        len(entries),
+        1,  # clustered
+        2,  # internal_compression: gzip
+        int(tile_compression),
+        int(tile_type),
+        int(min_z),
+        int(max_z),
+        int(round(min_lon * 1e7)),
+        int(round(min_lat * 1e7)),
+        int(round(max_lon * 1e7)),
+        int(round(max_lat * 1e7)),
+        int(c_z),
+        int(round(c_lon * 1e7)),
+        int(round(c_lat * 1e7)),
+    )
+    tmp = target.with_suffix(target.suffix + ".part")
+    with tmp.open("wb") as fh:
+        fh.write(header_bytes)
+        fh.write(root_dir)
+        fh.write(meta_bytes)
+        fh.write(tile_blob)
+    os.replace(tmp, target)
+    return target
+
+
+def parse_byte_range(range_header: str, file_size: int) -> tuple[int, int]:
+    """Parse an RFC 7233 single byte range ``bytes=start-end`` into inclusive ``(start, end)``."""
+    if file_size <= 0:
+        raise ValueError("Empty file cannot satisfy Range request")
+    raw = str(range_header or "").strip()
+    if not raw.lower().startswith("bytes="):
+        raise ValueError("Unsupported Range unit (only 'bytes=' is supported)")
+    spec = raw[6:].split(",", 1)[0].strip()
+    if "-" not in spec:
+        raise ValueError("Malformed Range header")
+    start_s, end_s = spec.split("-", 1)
+    start_s = start_s.strip()
+    end_s = end_s.strip()
+    if not start_s and not end_s:
+        raise ValueError("Empty byte range")
+    if not start_s:
+        # Suffix-byte-range-spec: bytes=-N
+        suffix_len = int(end_s)
+        if suffix_len <= 0:
+            raise ValueError("Invalid suffix length")
+        start = max(0, file_size - suffix_len)
+        end = file_size - 1
+    else:
+        start = int(start_s)
+        end = int(end_s) if end_s else (file_size - 1)
+        if start < 0 or start >= file_size:
+            raise ValueError("Range start out of bounds")
+        if end < start:
+            raise ValueError("Range end precedes start")
+        end = min(end, file_size - 1)
+    if end - start + 1 > MAX_RANGE_CHUNK_BYTES:
+        end = start + MAX_RANGE_CHUNK_BYTES - 1
+    return start, end
+
+
+def read_file_byte_range(file_path: str | Path, start: int, end: int) -> bytes:
+    """Read inclusive byte slice ``[start, end]`` without loading the file into RAM."""
+    count = end - start + 1
+    if count <= 0:
+        return b""
+    with Path(file_path).open("rb") as fh:
+        fh.seek(start)
+        return fh.read(count)
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python MBTiles Reader & Validation
+# ---------------------------------------------------------------------------
+
+SQLITE_MAGIC = b"SQLite format 3\x00"
+
+
+def _sniff_tile_mime(payload: bytes, declared_format: str = "") -> tuple[str, bool]:
+    is_gzip = len(payload) >= 2 and payload[:2] == b"\x1f\x8b"
+    if len(payload) >= 8 and payload[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png", False
+    if len(payload) >= 3 and payload[:3] == b"\xff\xd8\xff":
+        return "image/jpeg", False
+    if len(payload) >= 12 and payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+        return "image/webp", False
+    fmt = str(declared_format or "").strip().lower()
+    if fmt == "png":
+        return "image/png", False
+    if fmt in ("jpg", "jpeg"):
+        return "image/jpeg", False
+    if fmt == "webp":
+        return "image/webp", False
+    return "application/x-protobuf", is_gzip
+
+
+def inspect_mbtiles(file_path: str | Path) -> dict[str, Any]:
+    """Validate SQLite MBTiles schema and extract metadata without loading tiles into RAM."""
+    path = Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"MBTiles 文件不存在：{path}")
+    file_size = path.stat().st_size
+    if file_size < 100:
+        raise ValueError("无效的 MBTiles 文件：文件过小。")
+    with path.open("rb") as fh:
+        magic = fh.read(16)
+    if magic != SQLITE_MAGIC:
+        raise ValueError("无效的 MBTiles 文件：不是合法的 SQLite 3 数据库。")
+
+    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        tables = {
+            row[0].lower()
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()
+        }
+        if "tiles" not in tables:
+            raise ValueError("无效的 MBTiles 文件：缺少标准 tiles 数据表（拒绝挂载非地图数据库）。")
+
+        meta: dict[str, str] = {}
+        if "metadata" in tables:
+            for k, v in conn.execute("SELECT name, value FROM metadata").fetchall():
+                if k is not None and v is not None:
+                    meta[str(k)] = str(v)
+
+        zoom_row = conn.execute("SELECT MIN(zoom_level), MAX(zoom_level), COUNT(*) FROM tiles").fetchone()
+        db_min_z = int(zoom_row[0]) if zoom_row and zoom_row[0] is not None else 0
+        db_max_z = int(zoom_row[1]) if zoom_row and zoom_row[1] is not None else 0
+        tile_count = int(zoom_row[2]) if zoom_row and zoom_row[2] is not None else 0
+
+        min_z = int(meta["minzoom"]) if meta.get("minzoom", "").isdigit() else db_min_z
+        max_z = int(meta["maxzoom"]) if meta.get("maxzoom", "").isdigit() else db_max_z
+
+        bounds = [-180.0, -85.0511, 180.0, 85.0511]
+        if meta.get("bounds"):
+            try:
+                parts = [float(p.strip()) for p in meta["bounds"].split(",")]
+                if len(parts) == 4:
+                    bounds = [round(v, 6) for v in parts]
+            except ValueError:
+                pass
+
+        center: list[float] | None = None
+        if meta.get("center"):
+            try:
+                parts = [float(p.strip()) for p in meta["center"].split(",")]
+                if len(parts) >= 2:
+                    center = [round(parts[0], 6), round(parts[1], 6), int(parts[2]) if len(parts) >= 3 else min_z]
+            except ValueError:
+                pass
+        if center is None:
+            center = [round((bounds[0] + bounds[2]) * 0.5, 6), round((bounds[1] + bounds[3]) * 0.5, 6), min_z]
+
+        fmt = str(meta.get("format") or "pbf").strip().lower()
+        is_vector = fmt in ("pbf", "mvt", "application/x-protobuf", "")
+        dem_tile_count = 0
+        dem_max_zoom = 0
+        if "dem_tiles" in tables:
+            drow = conn.execute("SELECT COUNT(*), COALESCE(MAX(zoom_level), 0) FROM dem_tiles").fetchone()
+            if drow:
+                dem_tile_count = int(drow[0] or 0)
+                dem_max_zoom = int(drow[1] or 0)
+        cached_route_count = 0
+        if "cached_routes" in tables:
+            rrow = conn.execute("SELECT COUNT(*) FROM cached_routes").fetchone()
+            if rrow:
+                cached_route_count = int(rrow[0] or 0)
+        return {
+            "file_size": file_size,
+            "name": meta.get("name") or path.stem,
+            "description": meta.get("description") or "",
+            "attribution": meta.get("attribution") or "© OpenFreeMap © OpenStreetMap contributors",
+            "format": fmt or "pbf",
+            "is_vector": is_vector,
+            "min_zoom": min_z,
+            "max_zoom": max_z,
+            "bounds": bounds,
+            "center": center,
+            "tile_count": tile_count,
+            "tier": meta.get("mc_tier") or "",
+            "city_name": meta.get("mc_city") or "",
+            "has_3d_buildings": is_vector and (max_z >= 13 or meta.get("mc_tier") == "city_3d"),
+            "has_dem": dem_tile_count > 0,
+            "dem_tile_count": dem_tile_count,
+            "dem_max_zoom": dem_max_zoom,
+            "cached_route_count": cached_route_count,
+        }
+    finally:
+        conn.close()
+
+
+class MBTilesReader:
+    """Lightweight read-only MBTiles tile reader (TMS Y-flip + optional bundled DEM & cached OSRM routes)."""
+
+    def __init__(self, file_path: str | Path) -> None:
+        self.path = Path(file_path)
+        self.info = inspect_mbtiles(self.path)
+
+    def get_tile(self, z: int, x: int, y: int) -> tuple[bytes, str, bool] | None:
+        if z < 0 or z > 24:
+            return None
+        tms_y = (1 << z) - 1 - y
+        if tms_y < 0 or x < 0:
+            return None
+        conn = sqlite3.connect(f"file:{self.path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        try:
+            row = conn.execute(
+                "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 1",
+                (int(z), int(x), int(tms_y)),
+            ).fetchone()
+            if not row or not row[0]:
+                return None
+            payload = bytes(row[0])
+            ctype, is_gzip = _sniff_tile_mime(payload, self.info.get("format", "pbf"))
+            return payload, ctype, is_gzip
+        finally:
+            conn.close()
+
+    def get_dem_tile(self, z: int, x: int, y: int) -> tuple[bytes, str] | None:
+        """Read a bundled low-res Terrarium DEM PNG tile (z0..z10) from ``dem_tiles``."""
+        if not self.info.get("has_dem") or z < 0 or z > OFFLINE_DEM_MAX_ZOOM:
+            return None
+        tms_y = (1 << z) - 1 - y
+        if tms_y < 0 or x < 0:
+            return None
+        conn = sqlite3.connect(f"file:{self.path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        try:
+            row = conn.execute(
+                "SELECT tile_data FROM dem_tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 1",
+                (int(z), int(x), int(tms_y)),
+            ).fetchone()
+            if not row or not row[0]:
+                return None
+            return bytes(row[0]), "image/png"
+        except sqlite3.OperationalError:
+            return None
+        finally:
+            conn.close()
+
+    def get_cached_route(self, cache_key: str) -> dict[str, Any] | None:
+        """Lookup a bundled offline OSRM/OSM route by ``cache_key`` from ``cached_routes``."""
+        if not self.info.get("cached_route_count"):
+            return None
+        key = str(cache_key or "").strip()
+        if not key:
+            return None
+        conn = sqlite3.connect(f"file:{self.path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        try:
+            row = conn.execute(
+                "SELECT mode, waypoints_json, distance_km, duration_min, source FROM cached_routes WHERE cache_key=? LIMIT 1",
+                (key,),
+            ).fetchone()
+            if not row:
+                return None
+            wps = json.loads(row[1]) if row[1] else []
+            if not isinstance(wps, list) or len(wps) < 2:
+                return None
+            return {
+                "cache_key": key,
+                "mode": str(row[0] or "walk"),
+                "waypoints": wps,
+                "distance_km": float(row[2] or 0.0),
+                "duration_min": float(row[3] or 0.0),
+                "source": str(row[4] or "offline_pack_route"),
+            }
+        except Exception:
+            return None
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Web Mercator Tile Math & City BBox Planning
+# ---------------------------------------------------------------------------
+
+def lonlat_to_tile(lng: float, lat: float, z: int) -> tuple[int, int]:
+    """Convert WGS-84 (lng, lat) to slippy-map XYZ tile coordinates at zoom ``z``."""
+    lat_c = max(-85.05112878, min(85.05112878, float(lat)))
+    lng_c = max(-180.0, min(180.0, float(lng)))
+    n = 1 << z
+    x = int((lng_c + 180.0) / 360.0 * n)
+    lat_rad = math.radians(lat_c)
+    y = int((1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n)
+    return max(0, min(n - 1, x)), max(0, min(n - 1, y))
+
+
+def city_bbox_from_center(lat: float, lng: float, radius_km: float = 22.0) -> list[float]:
+    """Return ``[west, south, east, north]`` bounding box around ``(lat, lng)``."""
+    d_lat = radius_km / 111.32
+    cos_lat = max(0.2, math.cos(math.radians(lat)))
+    d_lng = radius_km / (111.32 * cos_lat)
+    return [
+        round(max(-179.9, lng - d_lng), 5),
+        round(max(-84.5, lat - d_lat), 5),
+        round(min(179.9, lng + d_lng), 5),
+        round(min(84.5, lat + d_lat), 5),
+    ]
+
+
+def enumerate_bbox_tiles(
+    bbox: list[float],
+    min_zoom: int,
+    max_zoom: int,
+    *,
+    core_bbox: list[float] | None = None,
+    core_start_zoom: int = 13,
+    max_tiles_cap: int = 25000,
+) -> list[tuple[int, int, int]]:
+    """Generate ordered ``(z, x, y)`` tile coordinates for a bounding box."""
+    west, south, east, north = bbox
+    coords: list[tuple[int, int, int]] = []
+    for z in range(max(0, int(min_zoom)), max(0, int(max_zoom)) + 1):
+        w, s, e, n = (core_bbox if (core_bbox is not None and z >= core_start_zoom) else (west, south, east, north))
+        x0, y0 = lonlat_to_tile(w, n, z)
+        x1, y1 = lonlat_to_tile(e, s, z)
+        for x in range(min(x0, x1), max(x0, x1) + 1):
+            for y in range(min(y0, y1), max(y0, y1) + 1):
+                coords.append((z, x, y))
+                if len(coords) >= max_tiles_cap:
+                    return coords
+    return coords
+
+
+# ---------------------------------------------------------------------------
+# Tier 0 Natural Earth Museum Globe & Offline Multi-Tier MapLibre Style
+# ---------------------------------------------------------------------------
+
+OFFLINE_THEME_PALETTES: dict[str, dict[str, Any]] = {
+    "muji_paper": {
+        "ocean": "#bdd3df",
+        "ocean_shelf": "#d4e3eb",
+        "sky": "#254976",
+        "horizon": "#a6cae3",
+        "fog": "#dce8ef",
+        "space": "#0a1324",
+        "land_tones": ["#ede6d6", "#e6decb", "#f1ebdd", "#e2dac6", "#ece4d3", "#e7e0ce", "#f3ede1"],
+        "border": "#a9987d",
+        "coast": "#8a785f",
+        "graticule": "rgba(110, 96, 74, 0.22)",
+        "graticule_major": "rgba(154, 111, 69, 0.42)",
+        "label_country": "#4e4437",
+        "label_ocean": "#496c82",
+        "label_city": "#2f2a23",
+        "label_halo": "rgba(247, 243, 234, 0.88)",
+        "city_dot": "#9a6f45",
+        "park": "#d8e4cf",
+        "water": "#9fc0d4",
+        "road_minor": "#f9f6ef",
+        "road_major": "#e6d2b1",
+        "road_motorway": "#d7a96c",
+        "road_casing": "#cbbba0",
+        "building_base": "#e7decb",
+        "building_mid": "#d9cbb1",
+        "building_tall": "#c7b08e",
+        "is_dark": False,
+    },
+    "courtyard_sage": {
+        "ocean": "#b9d3cf",
+        "ocean_shelf": "#cfe3df",
+        "sky": "#1c4a55",
+        "horizon": "#8fc5bd",
+        "fog": "#d8eae3",
+        "space": "#081415",
+        "land_tones": ["#e4ece1", "#dae5d6", "#ecf2e9", "#d4e0d0", "#e1eae0", "#dbe6d8", "#eef3ec"],
+        "border": "#88a18e",
+        "coast": "#62806b",
+        "graticule": "rgba(74, 110, 88, 0.20)",
+        "graticule_major": "rgba(74, 124, 80, 0.42)",
+        "label_country": "#2d4534",
+        "label_ocean": "#3a6864",
+        "label_city": "#213628",
+        "label_halo": "rgba(240, 247, 241, 0.88)",
+        "city_dot": "#4a7c50",
+        "park": "#c7ddc0",
+        "water": "#9dc2be",
+        "road_minor": "#f5faf3",
+        "road_major": "#d5e2ce",
+        "road_motorway": "#9cb995",
+        "road_casing": "#b5cab0",
+        "building_base": "#dfeae0",
+        "building_mid": "#cadbc9",
+        "building_tall": "#b0cab0",
+        "is_dark": False,
+    },
+    "dusk_amber": {
+        "ocean": "#9db0c4",
+        "ocean_shelf": "#b7c6d4",
+        "sky": "#2f264c",
+        "horizon": "#df9e6b",
+        "fog": "#eed2b9",
+        "space": "#0d0918",
+        "land_tones": ["#efe1cf", "#e7d5be", "#f4eadb", "#e1ccb2", "#ecddc9", "#e5d3bc", "#f6eee2"],
+        "border": "#b58d6c",
+        "coast": "#936846",
+        "graticule": "rgba(148, 98, 60, 0.22)",
+        "graticule_major": "rgba(181, 103, 56, 0.45)",
+        "label_country": "#4f3422",
+        "label_ocean": "#3f5369",
+        "label_city": "#352116",
+        "label_halo": "rgba(248, 239, 228, 0.88)",
+        "city_dot": "#b56738",
+        "park": "#d8dec0",
+        "water": "#8ea7bf",
+        "road_minor": "#faf3ea",
+        "road_major": "#e8caa9",
+        "road_motorway": "#d89564",
+        "road_casing": "#cca98a",
+        "building_base": "#eddcc9",
+        "building_mid": "#dfc4a8",
+        "building_tall": "#cda37e",
+        "is_dark": False,
+    },
+    "classical_copper": {
+        "ocean": "#aec2c9",
+        "ocean_shelf": "#c7d6db",
+        "sky": "#203860",
+        "horizon": "#c9b38f",
+        "fog": "#e9dfcc",
+        "space": "#080d18",
+        "land_tones": ["#efe5d2", "#e5d7be", "#f4ecdc", "#dfd0b4", "#ece0ca", "#e4d6bc", "#f5efe1"],
+        "border": "#9b7a4e",
+        "coast": "#7b582c",
+        "graticule": "rgba(128, 94, 49, 0.24)",
+        "graticule_major": "rgba(141, 99, 52, 0.48)",
+        "label_country": "#44321c",
+        "label_ocean": "#3c5966",
+        "label_city": "#2d1f11",
+        "label_halo": "rgba(246, 239, 224, 0.90)",
+        "city_dot": "#8d6334",
+        "park": "#d6dec2",
+        "water": "#99b3bd",
+        "road_minor": "#f8f2e5",
+        "road_major": "#e0cda8",
+        "road_motorway": "#c69658",
+        "road_casing": "#bda57e",
+        "building_base": "#ebe0cc",
+        "building_mid": "#dac8aa",
+        "building_tall": "#c2a87e",
+        "is_dark": False,
+    },
+    "starlight_blueprint": {
+        "ocean": "#0a162b",
+        "ocean_shelf": "#132747",
+        "sky": "#0e2242",
+        "horizon": "#3b6ba3",
+        "fog": "#172b47",
+        "space": "#030710",
+        "land_tones": ["#152642", "#1a2f50", "#13223b", "#1e3559", "#172b49", "#1c3254", "#14243e"],
+        "border": "#3c608f",
+        "coast": "#699cd1",
+        "graticule": "rgba(122, 168, 222, 0.16)",
+        "graticule_major": "rgba(217, 170, 99, 0.36)",
+        "label_country": "#b8d0ee",
+        "label_ocean": "#6c93bf",
+        "label_city": "#f0d49b",
+        "label_halo": "rgba(8, 17, 34, 0.88)",
+        "city_dot": "#d9aa63",
+        "park": "#183344",
+        "water": "#0c1b33",
+        "road_minor": "#21385c",
+        "road_major": "#2f4e7d",
+        "road_motorway": "#d9aa63",
+        "road_casing": "#101e36",
+        "building_base": "#1e3150",
+        "building_mid": "#2b456e",
+        "building_tall": "#3f6294",
+        "is_dark": True,
+    },
+}
+
+_GRATICULE_CACHE: dict[str, Any] | None = None
+
+
+def build_graticule_geojson() -> dict[str, Any]:
+    """Build delicate 15°/30° graticules plus Equator, Tropics & Polar Circles."""
+    global _GRATICULE_CACHE
+    if _GRATICULE_CACHE is not None:
+        return _GRATICULE_CACHE
+    features: list[dict[str, Any]] = []
+    # Parallels every 15 deg
+    for lat in range(-75, 90, 15):
+        coords = [[lng, lat] for lng in range(-180, 181, 6)]
+        features.append({
+            "type": "Feature",
+            "properties": {"kind": "major" if lat == 0 else "minor"},
+            "geometry": {"type": "LineString", "coordinates": coords},
+        })
+    # Tropics & Polar Circles
+    for lat in (-66.56, -23.44, 23.44, 66.56):
+        coords = [[lng, lat] for lng in range(-180, 181, 6)]
+        features.append({
+            "type": "Feature",
+            "properties": {"kind": "major"},
+            "geometry": {"type": "LineString", "coordinates": coords},
+        })
+    # Meridians every 15 deg
+    for lng in range(-180, 180, 15):
+        coords = [[lng, lat] for lat in range(-84, 85, 6)]
+        features.append({
+            "type": "Feature",
+            "properties": {"kind": "major" if lng in (0, 180, -180) else "minor"},
+            "geometry": {"type": "LineString", "coordinates": coords},
+        })
+    _GRATICULE_CACHE = {"type": "FeatureCollection", "features": features}
+    return _GRATICULE_CACHE
+
+
+def _build_zh_label_expr() -> list[Any]:
+    return [
+        "coalesce",
+        ["get", "name:zh-Hans"],
+        ["get", "name:zh"],
+        ["get", "name_zh"],
+        ["get", "name:latin"],
+        ["get", "name"],
+        "",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Offline Pack Manager (Downloads, Mounts, Settings, Tile Serving, Style)
+# ---------------------------------------------------------------------------
+
+class OfflinePackManager:
+    """Manages Tier 0 Natural Earth globe + Tier 1/2/3 local MBTiles & PMTiles packs."""
+
+    SETTINGS_DIR_KEY = "offline_packs_dir"
+    SETTINGS_FALLBACK_KEY = "offline_auto_fallback"
+    SETTINGS_MOUNTED_KEY = "offline_mounted_packs"
+
+    def __init__(
+        self,
+        *,
+        plugin_root: str | Path,
+        data_dir: str | Path,
+        storage: Any,
+        config: dict[str, Any],
+        allow_localhost_download: bool = False,
+    ) -> None:
+        self.plugin_root = Path(plugin_root).resolve()
+        self.data_dir = Path(data_dir).resolve()
+        self.storage = storage
+        self.config = config
+        self.allow_localhost_download = bool(allow_localhost_download)
+
+        self.default_storage_dir = (self.data_dir / "offline_packs").resolve()
+        self._natural_earth_path = self.plugin_root / "data" / "natural_earth_110m.json"
+        self._legacy_offline_geo_path = self.plugin_root / "assets" / "offline_world_geo.json"
+        self._natural_earth_cache: dict[str, Any] | None = None
+
+        self._pmtiles_readers: dict[str, PMTilesReader] = {}
+        self._mbtiles_readers: dict[str, MBTilesReader] = {}
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._resolved_ofm_template: tuple[float, str, int] | None = None
+        self._last_world_cities: list[dict[str, Any]] = []
+
+        # Load persisted settings
+        saved_dir = self._load_setting(self.SETTINGS_DIR_KEY)
+        cfg_dir = str(saved_dir or config.get("offline_packs_dir") or "").strip()
+        self.storage_dir: Path = self._resolve_storage_dir(cfg_dir)
+
+        saved_fb = self._load_setting(self.SETTINGS_FALLBACK_KEY)
+        if saved_fb is None:
+            saved_fb = config.get("offline_auto_fallback", True)
+        self.offline_auto_fallback: bool = bool(saved_fb)
+
+        self._mounted: dict[str, dict[str, Any]] = {}
+        self._load_mounted_registry()
+
+    def _load_setting(self, key: str) -> Any:
+        if self.storage is not None and hasattr(self.storage, "load_setting"):
+            try:
+                return self.storage.load_setting(key)
+            except Exception:
+                return None
+        return None
+
+    def _save_setting(self, key: str, value: Any) -> None:
+        if self.storage is not None and hasattr(self.storage, "save_setting"):
+            try:
+                self.storage.save_setting(key, value)
+            except Exception as exc:
+                logger.warning("Failed to persist offline setting %s: %s", key, exc)
+
+    def _resolve_storage_dir(self, raw_dir: str) -> Path:
+        if raw_dir:
+            p = Path(os.path.expanduser(raw_dir)).resolve()
+            try:
+                p.mkdir(parents=True, exist_ok=True)
+                return p
+            except OSError as exc:
+                logger.warning("Custom offline_packs_dir '%s' unavailable (%s); using default.", raw_dir, exc)
+        self.default_storage_dir.mkdir(parents=True, exist_ok=True)
+        return self.default_storage_dir
+
+    def _load_mounted_registry(self) -> None:
+        raw = self._load_setting(self.SETTINGS_MOUNTED_KEY)
+        if isinstance(raw, list):
+            for entry in raw:
+                if isinstance(entry, dict) and entry.get("pack_id") and entry.get("file_path"):
+                    self._mounted[str(entry["pack_id"])] = dict(entry)
+
+    def _save_mounted_registry(self) -> None:
+        self._save_setting(self.SETTINGS_MOUNTED_KEY, list(self._mounted.values()))
+
+    # ---------------------------------------------------- Tier 0 Natural Earth
+    def get_natural_earth(self) -> dict[str, Any]:
+        """Return Tier 0 Natural Earth 110m vector bundle (Public Domain / CC0)."""
+        if self._natural_earth_cache is not None:
+            return self._natural_earth_cache
+        if self._natural_earth_path.is_file():
+            self._natural_earth_cache = json.loads(self._natural_earth_path.read_text(encoding="utf-8"))
+            return self._natural_earth_cache
+        if self._legacy_offline_geo_path.is_file():
+            return json.loads(self._legacy_offline_geo_path.read_text(encoding="utf-8"))
+        return {"type": "FeatureCollection", "features": [], "cities": []}
+
+    def get_natural_earth_info(self) -> dict[str, Any]:
+        exists = self._natural_earth_path.is_file()
+        size_bytes = self._natural_earth_path.stat().st_size if exists else 0
+        data = self.get_natural_earth()
+        meta = data.get("metadata") if isinstance(data, dict) else {}
+        return {
+            "available": exists,
+            "path": "data/natural_earth_110m.json",
+            "size_bytes": size_bytes,
+            "license": "Public Domain (CC0)",
+            "source": (meta or {}).get("source", "Natural Earth 110m"),
+            "country_count": len(data.get("features") or []),
+            "city_count": len(data.get("cities") or []),
+            "ocean_count": len((data.get("oceans") or {}).get("features") or []),
+        }
+
+    # ----------------------------------------------------- Pack Inspection
+    @staticmethod
+    def _pack_id_for_path(file_path: Path, prefix: str = "pack") -> str:
+        digest = hashlib.blake2b(str(file_path.resolve()).encode("utf-8"), digest_size=6).hexdigest()
+        slug = re.sub(r"[^a-z0-9_-]+", "_", file_path.stem.lower()).strip("_")[:28] or "map"
+        return f"{prefix}_{slug}_{digest}"
+
+    def _inspect_pack_file(
+        self,
+        file_path: Path,
+        *,
+        pack_id: str,
+        managed: bool,
+        display_name: str | None = None,
+    ) -> dict[str, Any]:
+        ext = file_path.suffix.lower()
+        if ext == ".pmtiles":
+            reader = PMTilesReader(file_path)
+            meta = reader.read_metadata()
+            hdr = reader.header
+            self._pmtiles_readers[pack_id] = reader
+            return {
+                "pack_id": pack_id,
+                "name": display_name or str(meta.get("name") or file_path.stem),
+                "kind": "pmtiles",
+                "format": hdr["format"],
+                "is_vector": hdr["is_vector"],
+                "managed": managed,
+                "external": not managed,
+                "file_path": str(file_path.resolve()),
+                "file_name": file_path.name,
+                "size_bytes": hdr["file_size"],
+                "min_zoom": hdr["min_zoom"],
+                "max_zoom": hdr["max_zoom"],
+                "bounds": hdr["bounds"],
+                "center": hdr["center"],
+                "tile_count": hdr["addressed_tiles_count"],
+                "has_3d_buildings": hdr["is_vector"] and hdr["max_zoom"] >= 13,
+                "attribution": str(meta.get("attribution") or "© Protomaps © OpenStreetMap contributors"),
+                "tier": "local_mount" if not managed else "managed_pmtiles",
+                "status": "ready",
+            }
+        if ext == ".mbtiles":
+            reader_mb = MBTilesReader(file_path)
+            info = reader_mb.info
+            self._mbtiles_readers[pack_id] = reader_mb
+            return {
+                "pack_id": pack_id,
+                "name": display_name or str(info["name"] or file_path.stem),
+                "kind": "mbtiles",
+                "format": info["format"],
+                "is_vector": info["is_vector"],
+                "managed": managed,
+                "external": not managed,
+                "file_path": str(file_path.resolve()),
+                "file_name": file_path.name,
+                "size_bytes": info["file_size"],
+                "min_zoom": info["min_zoom"],
+                "max_zoom": info["max_zoom"],
+                "bounds": info["bounds"],
+                "center": info["center"],
+                "tile_count": info["tile_count"],
+                "has_3d_buildings": bool(info.get("has_3d_buildings")),
+                "has_dem": bool(info.get("has_dem")),
+                "dem_tile_count": int(info.get("dem_tile_count") or 0),
+                "dem_max_zoom": int(info.get("dem_max_zoom") or 0),
+                "cached_route_count": int(info.get("cached_route_count") or 0),
+                "attribution": info["attribution"],
+                "tier": info.get("tier") or ("local_mount" if not managed else "city_light"),
+                "city_name": info.get("city_name") or "",
+                "status": "ready",
+            }
+        raise ValueError("仅支持挂载 .pmtiles（v3 规范）或 .mbtiles（SQLite 瓦片包）离线地图文件。")
+
+    def list_installed_packs(self) -> list[dict[str, Any]]:
+        packs: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        # 1. Scan managed offline_packs directory
+        if self.storage_dir.is_dir():
+            for item in sorted(self.storage_dir.iterdir()):
+                if not item.is_file():
+                    continue
+                if item.suffix.lower() not in (".mbtiles", ".pmtiles"):
+                    continue
+                pid = re.sub(r"[^a-zA-Z0-9_-]+", "_", item.stem).strip("_") or self._pack_id_for_path(item, "managed")
+                if pid in seen_ids:
+                    pid = self._pack_id_for_path(item, "managed")
+                try:
+                    info = self._inspect_pack_file(item, pack_id=pid, managed=True)
+                    packs.append(info)
+                    seen_ids.add(pid)
+                except Exception as exc:
+                    logger.debug("Skipping invalid managed pack %s: %s", item.name, exc)
+
+        # 2. External mounted packs
+        for pid, entry in list(self._mounted.items()):
+            if pid in seen_ids:
+                continue
+            fpath = Path(str(entry.get("file_path") or ""))
+            if not fpath.is_file():
+                packs.append({
+                    "pack_id": pid,
+                    "name": entry.get("name") or fpath.stem,
+                    "kind": fpath.suffix.lower().lstrip(".") or "pmtiles",
+                    "managed": False,
+                    "external": True,
+                    "file_path": str(fpath),
+                    "file_name": fpath.name,
+                    "size_bytes": 0,
+                    "status": "missing",
+                    "tier": "local_mount",
+                })
+                seen_ids.add(pid)
+                continue
+            try:
+                info = self._inspect_pack_file(
+                    fpath,
+                    pack_id=pid,
+                    managed=False,
+                    display_name=entry.get("name"),
+                )
+                packs.append(info)
+                seen_ids.add(pid)
+            except Exception as exc:
+                logger.debug("External mounted pack %s unreadable: %s", fpath, exc)
+        return packs
+
+    def _find_pack(self, pack_id: str) -> dict[str, Any] | None:
+        clean_id = str(pack_id or "").strip()
+        if not clean_id:
+            return None
+        for p in self.list_installed_packs():
+            if p["pack_id"] == clean_id:
+                return p
+        return None
+
+    def get_recommended_cities(
+        self,
+        *,
+        user_city: dict[str, Any] | None = None,
+        world_cities: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Derive personalized recommended cities from user location + active world cities + global highlights."""
+        recs: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+
+        def _add(item: dict[str, Any], badge: str) -> None:
+            name = str(item.get("name") or "").strip()
+            lat = item.get("lat")
+            lng = item.get("lng")
+            if not name or lat is None or lng is None:
+                return
+            try:
+                lat_f, lng_f = float(lat), float(lng)
+            except (TypeError, ValueError):
+                return
+            key = name.lower()
+            if key in seen_names:
+                return
+            seen_names.add(key)
+            cid = str(item.get("id") or re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or f"city_{len(recs)+1}")
+            recs.append({
+                "id": cid,
+                "name": name,
+                "en": str(item.get("en") or ""),
+                "country": str(item.get("country") or ""),
+                "lat": round(lat_f, 4),
+                "lng": round(lng_f, 4),
+                "bbox": city_bbox_from_center(lat_f, lng_f, 22.0),
+                "badge": badge,
+            })
+
+        if isinstance(user_city, dict) and user_city.get("name"):
+            _add(user_city, "我的城市")
+        if world_cities:
+            self._last_world_cities = [dict(wc) for wc in world_cities if isinstance(wc, dict)]
+        for wc in (world_cities or []):
+            if isinstance(wc, dict):
+                _add(wc, "伙伴世界")
+        for c in CURATED_OFFLINE_CITIES:
+            if len(recs) >= 12:
+                break
+            _add(c, "热门城市")
+        return recs
+
+    def search_cities(
+        self,
+        query: str,
+        *,
+        world_cities: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Instant offline city search combining active world cities + curated catalog + Natural Earth 110m."""
+        q = str(query or "").strip().lower()
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        candidates: list[dict[str, Any]] = []
+        active_wc = world_cities if world_cities is not None else self._last_world_cities
+        for wc in (active_wc or []):
+            if isinstance(wc, dict) and wc.get("lat") is not None and wc.get("lng") is not None:
+                candidates.append({
+                    "id": wc.get("id") or "",
+                    "name": wc.get("name") or "",
+                    "en": wc.get("en") or "",
+                    "country": wc.get("country") or wc.get("region") or "",
+                    "lat": wc.get("lat"),
+                    "lng": wc.get("lng"),
+                })
+        candidates.extend(dict(c) for c in CURATED_OFFLINE_CITIES)
+        airports_path = self.plugin_root / "assets" / "major_airports.json"
+        if airports_path.is_file():
+            try:
+                raw_airports = json.loads(airports_path.read_text(encoding="utf-8"))
+                airport_rows = raw_airports if isinstance(raw_airports, list) else raw_airports.get("airports") or []
+                for ap in airport_rows:
+                    if isinstance(ap, dict) and ap.get("lat") is not None and ap.get("lng") is not None:
+                        c_name = str(ap.get("city_zh") or ap.get("city") or "").strip()
+                        c_en = str(ap.get("city_en") or ap.get("city") or "").strip()
+                        if c_name or c_en:
+                            candidates.append({
+                                "id": str(ap.get("iata") or "").lower(),
+                                "name": c_name or c_en,
+                                "en": c_en,
+                                "country": str(ap.get("country") or ""),
+                                "lat": ap.get("lat"),
+                                "lng": ap.get("lng"),
+                            })
+            except Exception:
+                pass
+        ne = self.get_natural_earth()
+        for c in (ne.get("cities") or []):
+            if isinstance(c, dict):
+                candidates.append({
+                    "id": c.get("id") or "",
+                    "name": c.get("name") or "",
+                    "en": c.get("en") or "",
+                    "country": c.get("country_zh") or "",
+                    "lat": c.get("lat"),
+                    "lng": c.get("lng"),
+                })
+
+        for c in candidates:
+            name = str(c.get("name") or "").strip()
+            en = str(c.get("en") or "").strip()
+            country = str(c.get("country") or "").strip()
+            hay = f"{name} {en} {country}".lower()
+            if q and q not in hay:
+                continue
+            key = (name or en).lower()
+            if not key or key in seen:
+                continue
+            try:
+                lat_f, lng_f = float(c["lat"]), float(c["lng"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            seen.add(key)
+            results.append({
+                "id": str(c.get("id") or re.sub(r"[^a-z0-9]+", "_", (en or name).lower()).strip("_") or f"city_{len(results)+1}"),
+                "name": name or en,
+                "en": en,
+                "country": country,
+                "lat": round(lat_f, 4),
+                "lng": round(lng_f, 4),
+                "bbox": city_bbox_from_center(lat_f, lng_f, 22.0),
+            })
+            if len(results) >= 20:
+                break
+        return results
+
+    async def search_cities_async(
+        self,
+        query: str,
+        *,
+        geo_gateway: Any = None,
+        world_cities: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Offline-first city search with live ``geo_gateway.geo_search(mode='city')`` fallback."""
+        local = self.search_cities(query, world_cities=world_cities)
+        clean_q = str(query or "").strip()
+        if local or not clean_q or geo_gateway is None or not hasattr(geo_gateway, "geo_search"):
+            return local
+        try:
+            remote_hits = await geo_gateway.geo_search(clean_q, mode="city", limit=8)
+        except Exception as exc:
+            logger.debug("Offline city search geo_gateway fallback failed for %r: %s", clean_q, exc)
+            return local
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for hit in (remote_hits or []):
+            if not isinstance(hit, dict):
+                continue
+            name = str(hit.get("name") or hit.get("city") or "").strip()
+            if not name:
+                continue
+            try:
+                lat_f = float(hit["lat"])
+                lng_f = float(hit["lng"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            key = f"{name.lower()}:{round(lat_f, 2)}:{round(lng_f, 2)}"
+            if key in seen:
+                continue
+            seen.add(key)
+            slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or hashlib.blake2b(name.encode("utf-8"), digest_size=4).hexdigest()
+            results.append({
+                "id": str(hit.get("id") or f"geo_{slug}"),
+                "name": name,
+                "en": str(hit.get("en") or ""),
+                "country": str(hit.get("region") or hit.get("country") or ""),
+                "lat": round(lat_f, 4),
+                "lng": round(lng_f, 4),
+                "bbox": city_bbox_from_center(lat_f, lng_f, 22.0),
+            })
+            if len(results) >= 12:
+                break
+        return results
+
+    def list_status(
+        self,
+        *,
+        user_city: dict[str, Any] | None = None,
+        world_cities: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Return full ``GET /api/offline/packs`` payload."""
+        packs = self.list_installed_packs()
+        total_bytes = sum(int(p.get("size_bytes") or 0) for p in packs if p.get("managed"))
+        mounted_bytes = sum(int(p.get("size_bytes") or 0) for p in packs if p.get("external"))
+        active_jobs = [copy.deepcopy(j) for j in self._jobs.values()]
+        active_jobs.sort(key=lambda j: float(j.get("updated_at") or 0.0), reverse=True)
+        return {
+            "packs": packs,
+            "active_jobs": active_jobs[:12],
+            "storage_dir": str(self.storage_dir),
+            "default_storage_dir": str(self.default_storage_dir),
+            "total_bytes": total_bytes,
+            "mounted_bytes": mounted_bytes,
+            "recommended_cities": self.get_recommended_cities(user_city=user_city, world_cities=world_cities),
+            "tiers": list(OFFLINE_TIERS),
+            "offline_auto_fallback": self.offline_auto_fallback,
+            "natural_earth": self.get_natural_earth_info(),
+        }
+
+    # ------------------------------------------------------- Settings Update
+    def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if "offline_packs_dir" in payload:
+            raw_dir = str(payload.get("offline_packs_dir") or "").strip()
+            target_dir = self.default_storage_dir if not raw_dir else Path(os.path.expanduser(raw_dir)).resolve()
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                probe = target_dir / ".mc_write_probe"
+                probe.write_text("ok", encoding="utf-8")
+                probe.unlink(missing_ok=True)
+            except OSError as exc:
+                raise ValueError(f"无法创建或写入离线地图目录 '{target_dir}'：{exc}") from exc
+            self.storage_dir = target_dir
+            self.config["offline_packs_dir"] = str(target_dir) if raw_dir else ""
+            self._save_setting(self.SETTINGS_DIR_KEY, str(target_dir) if raw_dir else "")
+
+        if "offline_auto_fallback" in payload:
+            self.offline_auto_fallback = bool(payload["offline_auto_fallback"])
+            self.config["offline_auto_fallback"] = self.offline_auto_fallback
+            self._save_setting(self.SETTINGS_FALLBACK_KEY, self.offline_auto_fallback)
+
+        return {
+            "storage_dir": str(self.storage_dir),
+            "default_storage_dir": str(self.default_storage_dir),
+            "offline_auto_fallback": self.offline_auto_fallback,
+        }
+
+    # ---------------------------------------------------- External Mount / Delete
+    def mount_local_pack(self, file_path: str, *, name: str | None = None) -> dict[str, Any]:
+        raw = str(file_path or "").strip().strip('"').strip("'")
+        if not raw:
+            raise ValueError("请输入本地 .pmtiles 或 .mbtiles 文件路径。")
+        path = Path(os.path.expanduser(raw)).resolve()
+        if not path.exists():
+            raise FileNotFoundError(f"找不到指定文件：{path}")
+        if not path.is_file():
+            raise ValueError(f"路径不是有效文件：{path}")
+        ext = path.suffix.lower()
+        if ext not in (".pmtiles", ".mbtiles"):
+            raise ValueError("不支持的文件格式：仅支持有效的 .pmtiles（v3）或 .mbtiles 离线地图文件。")
+
+        pack_id = self._pack_id_for_path(path, "mount")
+        info = self._inspect_pack_file(path, pack_id=pack_id, managed=False, display_name=(name or "").strip() or None)
+        self._mounted[pack_id] = {
+            "pack_id": pack_id,
+            "file_path": str(path),
+            "name": info["name"],
+            "kind": info["kind"],
+            "mounted_at": time.time(),
+        }
+        self._save_mounted_registry()
+        return info
+
+    def delete_or_unmount_pack(self, pack_id: str) -> dict[str, Any]:
+        clean_id = str(pack_id or "").strip()
+        if not clean_id:
+            raise ValueError("缺少 pack_id 参数。")
+
+        # 1. Externally mounted pack -> UNMOUNT ONLY, NEVER delete host file on disk!
+        if clean_id in self._mounted:
+            entry = self._mounted.pop(clean_id)
+            self._save_mounted_registry()
+            self._pmtiles_readers.pop(clean_id, None)
+            self._mbtiles_readers.pop(clean_id, None)
+            return {
+                "pack_id": clean_id,
+                "deleted": False,
+                "unmounted": True,
+                "file_preserved": True,
+                "file_path": entry.get("file_path", ""),
+                "message": "已安全卸载外部地图文件（本机源文件完好保留）。",
+            }
+
+        # 2. Managed downloaded pack inside storage_dir -> delete safely
+        target = self._find_pack(clean_id)
+        if target is None:
+            raise FileNotFoundError(f"未找到离线地图包：{clean_id}")
+        if not target.get("managed"):
+            raise PermissionError("安全保护：拒绝删除非托管外部文件。")
+
+        fpath = Path(target["file_path"]).resolve()
+        try:
+            fpath.relative_to(self.storage_dir.resolve())
+        except ValueError as exc:
+            raise PermissionError("安全保护：目标文件不在托管离线包目录内。") from exc
+
+        self._pmtiles_readers.pop(clean_id, None)
+        self._mbtiles_readers.pop(clean_id, None)
+        if fpath.is_file():
+            fpath.unlink()
+        part = fpath.with_suffix(fpath.suffix + ".part")
+        if part.is_file():
+            part.unlink(missing_ok=True)
+        return {
+            "pack_id": clean_id,
+            "deleted": True,
+            "unmounted": False,
+            "file_preserved": False,
+            "message": f"已删除离线地图包「{target.get('name') or clean_id}」。",
+        }
+
+    # ---------------------------------------------------- Tile & Range Serving
+    def get_tile(self, pack_id: str, z: int, x: int, y: int) -> tuple[bytes, str, bool]:
+        clean_id = str(pack_id or "").strip()
+        reader_pm = self._pmtiles_readers.get(clean_id)
+        reader_mb = self._mbtiles_readers.get(clean_id)
+        if reader_pm is None and reader_mb is None:
+            pack = self._find_pack(clean_id)
+            if pack is None:
+                raise FileNotFoundError(f"未找到离线地图包：{clean_id}")
+            reader_pm = self._pmtiles_readers.get(clean_id)
+            reader_mb = self._mbtiles_readers.get(clean_id)
+
+        res: tuple[bytes, str, bool] | None = None
+        if reader_pm is not None:
+            res = reader_pm.get_tile(z, x, y)
+        elif reader_mb is not None:
+            res = reader_mb.get_tile(z, x, y)
+        if res is None:
+            raise FileNotFoundError(f"离线包 {clean_id} 中不存在瓦片 ({z}/{x}/{y})")
+        return res
+
+    def get_dem_tile(
+        self,
+        z: int,
+        x: int,
+        y: int,
+        *,
+        pack_id: str | None = None,
+    ) -> tuple[bytes, str] | None:
+        """Serve a bundled low-res Terrarium DEM tile (z0..z10) from installed regional MBTiles packs."""
+        if z < OFFLINE_DEM_MIN_ZOOM or z > OFFLINE_DEM_MAX_ZOOM:
+            return None
+        packs = self.list_installed_packs()
+        for pack in packs:
+            if pack.get("status") != "ready" or pack.get("kind") != "mbtiles" or not pack.get("has_dem"):
+                continue
+            pid = str(pack["pack_id"])
+            if pack_id and pid != str(pack_id).strip():
+                continue
+            reader_mb = self._mbtiles_readers.get(pid)
+            if reader_mb is None:
+                continue
+            hit = reader_mb.get_dem_tile(z, x, y)
+            if hit is not None:
+                return hit
+        return None
+
+    def lookup_cached_route(self, cache_key: str) -> dict[str, Any] | None:
+        """Lookup a bundled SQLite OSRM/OSM route across all installed offline regional packs."""
+        key = str(cache_key or "").strip()
+        if not key:
+            return None
+        for pack in self.list_installed_packs():
+            if pack.get("status") != "ready" or pack.get("kind") != "mbtiles" or not pack.get("cached_route_count"):
+                continue
+            reader_mb = self._mbtiles_readers.get(str(pack["pack_id"]))
+            if reader_mb is None:
+                continue
+            hit = reader_mb.get_cached_route(key)
+            if hit is not None:
+                return hit
+        return None
+
+    def get_pmtiles_file(self, pack_id: str) -> Path:
+        clean_id = str(pack_id or "").strip()
+        pack = self._find_pack(clean_id)
+        if pack is None:
+            raise FileNotFoundError(f"未找到 PMTiles 地图包：{clean_id}")
+        if pack.get("kind") != "pmtiles":
+            raise ValueError("该离线包不是 PMTiles 格式。")
+        fpath = Path(pack["file_path"])
+        if not fpath.is_file():
+            raise FileNotFoundError(f"PMTiles 文件已丢失：{fpath}")
+        return fpath
+
+    # ---------------------------------------------------- Background Downloader
+    async def _resolve_tile_template(self, source_url: str | None = None) -> tuple[str, int]:
+        """Resolve an open vector tile template & its upstream maxzoom.
+
+        NEVER falls back to the dead 0-byte ``/planet/{z}/{x}/{y}.pbf`` URL:
+        tries ``/planet`` then ``/backup_planet`` TileJSON and fails fast with
+        a clear Chinese error if unreachable.
+        """
+        proxy_url = get_configured_proxy(self.config)
+        bypass_domains = self.config.get("proxy_bypass_domains")
+
+        if source_url:
+            clean = assert_offline_source_allowed(source_url, allow_localhost=self.allow_localhost_download)
+            if clean.rstrip("/") == _DEAD_UNVERSIONED_OFM_TEMPLATE:
+                raise RuntimeError("该 OpenFreeMap 未带版本号的 /planet/{z}/{x}/{y}.pbf 路径已失效，请通过 TileJSON 自动解析。")
+            if "{z}" in clean and "{x}" in clean and "{y}" in clean:
+                return clean, 15
+            # Treat as TileJSON URL
+            status, raw, _ctype = await http_get_bytes(
+                clean,
+                proxy_url=proxy_url,
+                bypass_domains=bypass_domains,
+                timeout_seconds=15.0,
+            )
+            if status != 200:
+                raise RuntimeError(f"无法读取开源瓦片清单 HTTP {status}")
+            doc = json.loads(raw.decode("utf-8"))
+            tiles = doc.get("tiles") or []
+            if not tiles or not isinstance(tiles[0], str):
+                raise RuntimeError("开源瓦片清单缺少 tiles 模板")
+            tpl = assert_offline_source_allowed(tiles[0], allow_localhost=self.allow_localhost_download)
+            if tpl.rstrip("/") == _DEAD_UNVERSIONED_OFM_TEMPLATE:
+                raise RuntimeError("开源瓦片清单返回了已失效的空瓦片模板，请稍后重试。")
+            return tpl, int(doc.get("maxzoom") or 14)
+
+        now = time.time()
+        if self._resolved_ofm_template and (now - self._resolved_ofm_template[0]) < 1800:
+            return self._resolved_ofm_template[1], self._resolved_ofm_template[2]
+
+        last_err: str = ""
+        for tj_url in OPENFREEMAP_TILEJSON_URLS:
+            try:
+                status, raw, _ctype = await http_get_bytes(
+                    tj_url,
+                    proxy_url=proxy_url,
+                    bypass_domains=bypass_domains,
+                    timeout_seconds=15.0,
+                )
+                if status != 200:
+                    last_err = f"{tj_url} 返回 HTTP {status}"
+                    continue
+                doc = json.loads(raw.decode("utf-8"))
+                tiles = doc.get("tiles") or []
+                if tiles and isinstance(tiles[0], str):
+                    tpl = assert_offline_source_allowed(tiles[0], allow_localhost=self.allow_localhost_download)
+                    if tpl.rstrip("/") == _DEAD_UNVERSIONED_OFM_TEMPLATE:
+                        last_err = f"{tj_url} 返回已失效的 0 字节模板"
+                        continue
+                    up_max_z = int(doc.get("maxzoom") or 14)
+                    self._resolved_ofm_template = (now, tpl, up_max_z)
+                    return tpl, up_max_z
+                last_err = f"{tj_url} 缺少有效 tiles 模板"
+            except Exception as exc:
+                last_err = str(exc) or exc.__class__.__name__
+                logger.debug("OpenFreeMap TileJSON lookup failed for %s (%s)", tj_url, exc)
+
+        raise RuntimeError(
+            f"无法获取开源矢量瓦片清单（已依次尝试 /planet 与 /backup_planet：{last_err or '网络不可达'}）。"
+            "请检查网络或代理设置后重试。"
+        )
+
+    def start_download(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Launch a detached background ``asyncio.Task`` downloading an open offline pack."""
+        tier = str(payload.get("tier") or "city_light").strip().lower()
+        if tier not in ("global_base", "city_light", "city_3d"):
+            raise ValueError("无效的离线包档位：仅支持 global_base / city_light / city_3d。")
+
+        source_url = str(payload.get("source_url") or "").strip() or None
+        if source_url:
+            assert_offline_source_allowed(source_url, allow_localhost=self.allow_localhost_download)
+
+        city_name = str(payload.get("city_name") or payload.get("name") or "").strip()
+        city_id = str(payload.get("city_id") or "").strip()
+
+        if tier == "global_base":
+            min_zoom = int(payload.get("min_zoom", 0))
+            max_zoom = max(0, min(6, int(payload.get("max_zoom", 5))))
+            bbox = [-180.0, -85.0, 180.0, 85.0]
+            core_bbox = None
+            pack_slug = f"global_base_z{min_zoom}_{max_zoom}"
+            display_name = city_name or f"全球矢量基础包 (z{min_zoom}–z{max_zoom})"
+            center = [105.0, 32.0, 2]
+        else:
+            raw_bbox = payload.get("bbox")
+            lat = payload.get("lat")
+            lng = payload.get("lng")
+            if raw_bbox and isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+                bbox = [float(v) for v in raw_bbox]
+                c_lng = (bbox[0] + bbox[2]) * 0.5
+                c_lat = (bbox[1] + bbox[3]) * 0.5
+            elif lat is not None and lng is not None:
+                c_lat, c_lng = float(lat), float(lng)
+                bbox = city_bbox_from_center(c_lat, c_lng, 22.0)
+            else:
+                # Resolve by city_name / city_id from catalog
+                matches = self.search_cities(city_name or city_id)
+                if not matches:
+                    raise ValueError("请指定目标城市或经纬度坐标。")
+                hit = matches[0]
+                city_name = city_name or hit["name"]
+                city_id = city_id or hit["id"]
+                c_lat, c_lng = float(hit["lat"]), float(hit["lng"])
+                bbox = hit["bbox"]
+
+            min_zoom = max(0, int(payload.get("min_zoom", 0)))
+            default_max_z = 12 if tier == "city_light" else 15
+            max_zoom = max(min_zoom, min(15, int(payload.get("max_zoom", default_max_z))))
+            core_bbox = city_bbox_from_center(c_lat, c_lng, 9.5) if tier == "city_3d" else None
+            if raw_bbox and tier == "city_3d":
+                # Keep custom bbox tight if explicitly provided
+                core_bbox = list(bbox)
+            base_slug = re.sub(r"[^a-z0-9_-]+", "_", (city_id or city_name or "city").lower()).strip("_")
+            if not base_slug:
+                base_slug = hashlib.blake2b(city_name.encode("utf-8"), digest_size=4).hexdigest()
+            pack_slug = f"{base_slug}_{tier}"
+            tier_zh = "轻享城际版" if tier == "city_light" else "精细街景+3D版"
+            display_name = f"{city_name or base_slug} · {tier_zh}"
+            center = [round(c_lng, 5), round(c_lat, 5), min(13, max_zoom)]
+
+        # Reject duplicate active job for same pack_id
+        for existing in self._jobs.values():
+            if existing.get("pack_id") == pack_slug and existing.get("status") in ("queued", "running"):
+                return copy.deepcopy(existing)
+
+        include_dem = bool(payload.get("include_dem", payload.get("bundle_dem", False)))
+        dem_max_zoom = max(OFFLINE_DEM_MIN_ZOOM, min(OFFLINE_DEM_MAX_ZOOM, int(payload.get("dem_max_zoom", OFFLINE_DEM_MAX_ZOOM))))
+        dem_source_url = str(payload.get("dem_source_url") or "").strip() or None
+        if dem_source_url:
+            assert_offline_source_allowed(dem_source_url, allow_localhost=self.allow_localhost_download)
+        include_cached_routes = bool(payload.get("include_cached_routes", True))
+
+        job_id = f"dl_{pack_slug}_{int(time.time() * 1000) % 1000000}"
+        now = time.time()
+        job: dict[str, Any] = {
+            "job_id": job_id,
+            "pack_id": pack_slug,
+            "name": display_name,
+            "city_name": city_name,
+            "tier": tier,
+            "bbox": bbox,
+            "min_zoom": min_zoom,
+            "max_zoom": max_zoom,
+            "include_dem": include_dem,
+            "dem_max_zoom": dem_max_zoom if include_dem else 0,
+            "dem_tiles_done": 0,
+            "dem_tiles_total": 0,
+            "cached_routes_bundled": 0,
+            "status": "queued",
+            "tiles_done": 0,
+            "tiles_total": 0,
+            "tiles_failed": 0,
+            "bytes_downloaded": 0,
+            "percent": 0.0,
+            "started_at": now,
+            "updated_at": now,
+            "error": "",
+        }
+        self._jobs[job_id] = job
+
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(
+            self._run_download_job(
+                job=job,
+                tier=tier,
+                bbox=bbox,
+                core_bbox=core_bbox,
+                min_zoom=min_zoom,
+                max_zoom=max_zoom,
+                center=center,
+                source_url=source_url,
+                concurrency=min(MAX_DOWNLOAD_CONCURRENCY, max(1, int(payload.get("concurrency", DEFAULT_DOWNLOAD_CONCURRENCY)))),
+                include_dem=include_dem,
+                dem_max_zoom=dem_max_zoom,
+                dem_source_url=dem_source_url,
+                include_cached_routes=include_cached_routes,
+            )
+        )
+        self._tasks[job_id] = task
+        return copy.deepcopy(job)
+
+    async def _run_download_job(
+        self,
+        *,
+        job: dict[str, Any],
+        tier: str,
+        bbox: list[float],
+        core_bbox: list[float] | None,
+        min_zoom: int,
+        max_zoom: int,
+        center: list[Any],
+        source_url: str | None,
+        concurrency: int,
+        include_dem: bool = False,
+        dem_max_zoom: int = OFFLINE_DEM_MAX_ZOOM,
+        dem_source_url: str | None = None,
+        include_cached_routes: bool = True,
+    ) -> None:
+        pack_id = job["pack_id"]
+        self.storage_dir.mkdir(parents=True, exist_ok=True)
+        final_path = self.storage_dir / f"{pack_id}.mbtiles"
+        part_path = self.storage_dir / f"{pack_id}.mbtiles.part"
+
+        conn: sqlite3.Connection | None = None
+        try:
+            job["status"] = "running"
+            job["updated_at"] = time.time()
+            tile_tpl, upstream_max_z = await self._resolve_tile_template(source_url)
+            eff_max_z = min(max_zoom, upstream_max_z)
+            coords = enumerate_bbox_tiles(
+                bbox,
+                min_zoom,
+                eff_max_z,
+                core_bbox=core_bbox,
+                core_start_zoom=13,
+            )
+            job["max_zoom"] = eff_max_z
+            job["tiles_total"] = len(coords)
+            job["updated_at"] = time.time()
+
+            # Initialize resumable SQLite staging container (.mbtiles.part) off the event loop
+            def _open_and_scan_staging() -> tuple[sqlite3.Connection, set[tuple[int, int, int]]]:
+                c = sqlite3.connect(str(part_path), timeout=30.0, check_same_thread=False)
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("PRAGMA synchronous=NORMAL")
+                c.execute("CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value TEXT)")
+                c.execute(
+                    "CREATE TABLE IF NOT EXISTS tiles ("
+                    "zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB, "
+                    "PRIMARY KEY (zoom_level, tile_column, tile_row))"
+                )
+                c.commit()
+                rows = {
+                    (int(r[0]), int(r[1]), int(r[2]))
+                    for r in c.execute("SELECT zoom_level, tile_column, tile_row FROM tiles").fetchall()
+                }
+                return c, rows
+
+            conn, existing_rows = await asyncio.to_thread(_open_and_scan_staging)
+
+            pending: list[tuple[int, int, int]] = []
+            already_done = 0
+            for z, x, y in coords:
+                tms_y = (1 << z) - 1 - y
+                if (z, x, tms_y) in existing_rows:
+                    already_done += 1
+                else:
+                    pending.append((z, x, y))
+
+            job["tiles_done"] = already_done
+            job["percent"] = round((already_done / max(1, len(coords))) * 100.0, 1)
+            job["updated_at"] = time.time()
+
+            sem = asyncio.Semaphore(concurrency)
+            write_lock = asyncio.Lock()
+            pending_batch: list[tuple[int, int, int, bytes]] = []
+            consecutive_failures = 0
+            attempted_tiles = 0
+            tiles_written = 0
+            abort_reason: str | None = None
+
+            def _flush_batch_sync(c: sqlite3.Connection, rows: list[tuple[int, int, int, bytes]]) -> None:
+                c.executemany(
+                    "INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)",
+                    rows,
+                )
+                c.commit()
+
+            async def _fetch_one(z: int, x: int, y: int, batch_proxy: str, batch_bypass: Any) -> None:
+                nonlocal consecutive_failures, attempted_tiles, tiles_written, abort_reason
+                if abort_reason is not None:
+                    return
+                url = tile_tpl.format(z=z, x=x, y=y)
+                assert_offline_source_allowed(url, allow_localhost=self.allow_localhost_download)
+                async with sem:
+                    if abort_reason is not None:
+                        return
+                    payload_bytes: bytes | None = None
+                    for attempt in range(3):
+                        if abort_reason is not None:
+                            return
+                        try:
+                            status, raw, _ctype = await http_get_bytes(
+                                url,
+                                proxy_url=batch_proxy,
+                                bypass_domains=batch_bypass,
+                                timeout_seconds=20.0,
+                            )
+                            if status == 200 and raw:
+                                # MBTiles 1.3 requires gzip-compressed PBF vector tiles
+                                if not (len(raw) >= 2 and raw[:2] == b"\x1f\x8b") and not raw.startswith(b"\x89PNG"):
+                                    raw = gzip.compress(raw, compresslevel=6)
+                                payload_bytes = raw
+                                break
+                            if status in (204, 404):
+                                # Empty ocean/tile in vector tileset is normal
+                                payload_bytes = b""
+                                break
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            if attempt < 2 and abort_reason is None:
+                                await asyncio.sleep(0.25 * (attempt + 1))
+
+                    tms_y = (1 << z) - 1 - y
+                    batch_to_flush: list[tuple[int, int, int, bytes]] | None = None
+                    async with write_lock:
+                        attempted_tiles += 1
+                        if payload_bytes is None:
+                            job["tiles_failed"] += 1
+                            consecutive_failures += 1
+                        else:
+                            consecutive_failures = 0
+                            if payload_bytes:
+                                tiles_written += 1
+                                pending_batch.append((z, x, tms_y, payload_bytes))
+                                job["bytes_downloaded"] += len(payload_bytes)
+                            if len(pending_batch) >= 32:
+                                batch_to_flush = list(pending_batch)
+                                pending_batch.clear()
+                        job["tiles_done"] += 1
+                        job["percent"] = round((job["tiles_done"] / max(1, job["tiles_total"])) * 100.0, 1)
+                        job["updated_at"] = time.time()
+
+                        if abort_reason is None:
+                            if consecutive_failures >= 10:
+                                abort_reason = (
+                                    f"离线瓦片连续下载失败 {consecutive_failures} 次，已自动熔断中止。"
+                                    "请检查网络或代理设置后重试。"
+                                )
+                            elif attempted_tiles >= 16 and (job["tiles_failed"] / attempted_tiles) > 0.5:
+                                abort_reason = (
+                                    f"前 {attempted_tiles} 个瓦片中失败 {job['tiles_failed']} 个（失败率超过 50%），"
+                                    "已自动中止下载。请检查代理连通性或数据源状态。"
+                                )
+
+                        if batch_to_flush and conn is not None:
+                            await asyncio.to_thread(_flush_batch_sync, conn, batch_to_flush)
+
+            # Process in bounded chunks, re-reading live proxy config per batch
+            chunk_size = 32
+            for i in range(0, len(pending), chunk_size):
+                if abort_reason is not None:
+                    break
+                batch_proxy = get_configured_proxy(self.config)
+                batch_bypass = self.config.get("proxy_bypass_domains")
+                batch_coords = pending[i : i + chunk_size]
+                await asyncio.gather(*(_fetch_one(z, x, y, batch_proxy, batch_bypass) for z, x, y in batch_coords))
+                if abort_reason is not None:
+                    break
+
+            if pending_batch and conn is not None:
+                await asyncio.to_thread(_flush_batch_sync, conn, list(pending_batch))
+                pending_batch.clear()
+
+            if abort_reason is not None:
+                raise RuntimeError(abort_reason)
+
+            total_valid_tiles = already_done + tiles_written
+            if total_valid_tiles <= 0:
+                raise RuntimeError(
+                    "未下载到任何有效地图瓦片（0 字节 / 0 瓦片），已拒绝生成空离线包。"
+                    "请检查网络或代理设置后重试。"
+                )
+
+            # Optional v3.2.0: bundle low-res AWS Terrarium DEM tiles (z0..z10, safely capped)
+            dem_written = 0
+            dem_bytes = 0
+            eff_dem_max_z = max(OFFLINE_DEM_MIN_ZOOM, min(OFFLINE_DEM_MAX_ZOOM, int(dem_max_zoom)))
+            if include_dem and conn is not None:
+                dem_tpl = dem_source_url or AWS_TERRARIUM_DEM_TEMPLATE
+                assert_offline_source_allowed(dem_tpl, allow_localhost=self.allow_localhost_download)
+                dem_coords = enumerate_bbox_tiles(
+                    bbox,
+                    OFFLINE_DEM_MIN_ZOOM,
+                    eff_dem_max_z,
+                    max_tiles_cap=OFFLINE_DEM_MAX_TILES,
+                )
+                job["dem_tiles_total"] = len(dem_coords)
+                dem_rows: list[tuple[int, int, int, bytes]] = []
+                dem_proxy = get_configured_proxy(self.config)
+                dem_bypass = self.config.get("proxy_bypass_domains")
+
+                async def _fetch_dem_one(dz: int, dx: int, dy: int) -> None:
+                    nonlocal dem_written, dem_bytes
+                    if dem_bytes >= OFFLINE_DEM_MAX_BYTES:
+                        return
+                    durl = dem_tpl.format(z=dz, x=dx, y=dy)
+                    assert_offline_source_allowed(durl, allow_localhost=self.allow_localhost_download)
+                    async with sem:
+                        if dem_bytes >= OFFLINE_DEM_MAX_BYTES:
+                            return
+                        try:
+                            st, raw, _ct = await http_get_bytes(
+                                durl,
+                                proxy_url=dem_proxy,
+                                bypass_domains=dem_bypass,
+                                timeout_seconds=15.0,
+                                max_bytes=512 * 1024,
+                            )
+                            if st == 200 and raw and (dem_bytes + len(raw)) <= OFFLINE_DEM_MAX_BYTES:
+                                tms_dy = (1 << dz) - 1 - dy
+                                async with write_lock:
+                                    dem_rows.append((dz, dx, tms_dy, raw))
+                                    dem_written += 1
+                                    dem_bytes += len(raw)
+                                    job["dem_tiles_done"] = dem_written
+                                    job["bytes_downloaded"] += len(raw)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            pass
+
+                for i in range(0, len(dem_coords), 24):
+                    if dem_bytes >= OFFLINE_DEM_MAX_BYTES:
+                        break
+                    await asyncio.gather(*(_fetch_dem_one(dz, dx, dy) for dz, dx, dy in dem_coords[i : i + 24]))
+
+                def _write_dem_sync(c: sqlite3.Connection, rows: list[tuple[int, int, int, bytes]]) -> None:
+                    c.execute(
+                        "CREATE TABLE IF NOT EXISTS dem_tiles ("
+                        "zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB, "
+                        "PRIMARY KEY (zoom_level, tile_column, tile_row))"
+                    )
+                    if rows:
+                        c.executemany(
+                            "INSERT OR REPLACE INTO dem_tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)",
+                            rows,
+                        )
+                    c.commit()
+
+                await asyncio.to_thread(_write_dem_sync, conn, dem_rows)
+
+            # Optional v3.2.0: snapshot cached SQLite OSRM/OSM routes inside this regional bbox
+            bundled_routes = 0
+            if include_cached_routes and conn is not None and self.storage is not None and callable(getattr(self.storage, "list_cached_routes", None)):
+                west, south, east, north = bbox
+                pad_deg = 0.25
+                matched_routes: list[tuple[str, str, str, float, float, str, float]] = []
+                try:
+                    for rec in self.storage.list_cached_routes(limit=256):
+                        wps = rec.get("waypoints") or []
+                        if len(wps) < 2:
+                            continue
+                        p0, p1 = wps[0], wps[-1]
+                        in_box = (
+                            (south - pad_deg <= float(p0[0]) <= north + pad_deg and west - pad_deg <= float(p0[1]) <= east + pad_deg)
+                            or (south - pad_deg <= float(p1[0]) <= north + pad_deg and west - pad_deg <= float(p1[1]) <= east + pad_deg)
+                        )
+                        if in_box:
+                            matched_routes.append((
+                                str(rec["cache_key"]),
+                                str(rec.get("mode") or "walk"),
+                                json.dumps(wps, ensure_ascii=False),
+                                float(rec.get("distance_km") or 0.0),
+                                float(rec.get("duration_min") or 0.0),
+                                str(rec.get("source") or "offline_pack_route"),
+                                float(rec.get("created_at") or time.time()),
+                            ))
+                except Exception:
+                    matched_routes = []
+                if matched_routes:
+                    def _write_routes_sync(c: sqlite3.Connection, rows: list[tuple[Any, ...]]) -> None:
+                        c.execute(
+                            "CREATE TABLE IF NOT EXISTS cached_routes ("
+                            "cache_key TEXT PRIMARY KEY, mode TEXT, waypoints_json TEXT, "
+                            "distance_km REAL, duration_min REAL, source TEXT, updated_at REAL)"
+                        )
+                        c.executemany(
+                            "INSERT OR REPLACE INTO cached_routes (cache_key, mode, waypoints_json, distance_km, duration_min, source, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            rows,
+                        )
+                        c.commit()
+
+                    await asyncio.to_thread(_write_routes_sync, conn, matched_routes)
+                    bundled_routes = len(matched_routes)
+                    job["cached_routes_bundled"] = bundled_routes
+
+            # Write MBTiles standard metadata + index and atomically swap into place off event loop
+            meta_rows = [
+                ("name", job["name"]),
+                ("type", "baselayer"),
+                ("version", "3.2.0"),
+                ("description", f"AstrBot MapCompanion offline pack ({tier})"),
+                ("format", "pbf"),
+                ("bounds", ",".join(f"{v:.5f}" for v in bbox)),
+                ("center", f"{center[0]},{center[1]},{center[2]}"),
+                ("minzoom", str(min_zoom)),
+                ("maxzoom", str(eff_max_z)),
+                ("attribution", "© OpenFreeMap © OpenStreetMap contributors (MIT / ODbL)"),
+                ("mc_tier", tier),
+                ("mc_city", job.get("city_name") or ""),
+                ("mc_has_dem", "1" if dem_written > 0 else "0"),
+                ("mc_dem_maxzoom", str(eff_dem_max_z if dem_written > 0 else 0)),
+                ("mc_dem_tile_count", str(dem_written)),
+                ("mc_cached_route_count", str(bundled_routes)),
+            ]
+
+            def _finalize_staging(c: sqlite3.Connection) -> None:
+                c.executemany("INSERT OR REPLACE INTO metadata (name, value) VALUES (?, ?)", meta_rows)
+                c.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS tile_index ON tiles (zoom_level, tile_column, tile_row)"
+                )
+                c.commit()
+                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                c.execute("PRAGMA journal_mode=DELETE")
+                c.commit()
+                c.close()
+
+            if conn is not None:
+                c_ref = conn
+                conn = None
+                await asyncio.to_thread(_finalize_staging, c_ref)
+
+            # Remove any stale cached reader for this pack_id before atomic rename
+            self._mbtiles_readers.pop(pack_id, None)
+            os.replace(part_path, final_path)
+            # Clean up any stray WAL/SHM sidecar files
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(str(part_path) + suffix)
+                if sidecar.exists():
+                    sidecar.unlink(missing_ok=True)
+
+            job["status"] = "completed"
+            job["percent"] = 100.0
+            job["size_bytes"] = final_path.stat().st_size
+            job["updated_at"] = time.time()
+        except asyncio.CancelledError:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+            job["status"] = "cancelled"
+            job["updated_at"] = time.time()
+            # Clean up partial staging file on cancel
+            part_path.unlink(missing_ok=True)
+            for suffix in ("-wal", "-shm"):
+                Path(str(part_path) + suffix).unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+            if int(job.get("bytes_downloaded") or 0) <= 0 and part_path.exists():
+                try:
+                    part_path.unlink(missing_ok=True)
+                    for suffix in ("-wal", "-shm"):
+                        Path(str(part_path) + suffix).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            job["status"] = "failed"
+            job["error"] = str(exc)
+            job["updated_at"] = time.time()
+            logger.warning("Offline pack download job %s failed: %s", job["job_id"], exc)
+        finally:
+            self._tasks.pop(job["job_id"], None)
+
+    async def cancel_download(self, job_id: str) -> dict[str, Any]:
+        clean_id = str(job_id or "").strip()
+        job = self._jobs.get(clean_id)
+        if job is None:
+            # Allow cancelling by pack_id too
+            for j in self._jobs.values():
+                if j.get("pack_id") == clean_id and j.get("status") in ("queued", "running"):
+                    job = j
+                    clean_id = j["job_id"]
+                    break
+        if job is None:
+            raise FileNotFoundError(f"未找到下载任务：{job_id}")
+
+        task = self._tasks.get(clean_id)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        job["status"] = "cancelled"
+        job["updated_at"] = time.time()
+        return copy.deepcopy(job)
+
+    async def close(self) -> None:
+        for task in list(self._tasks.values()):
+            if not task.done():
+                task.cancel()
+        for task in list(self._tasks.values()):
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._tasks.clear()
+        self._pmtiles_readers.clear()
+        self._mbtiles_readers.clear()
+
+    # ------------------------------------------------- Offline 3D Globe Style
+    def build_offline_maplibre_style(
+        self,
+        *,
+        theme_id: str = "muji_paper",
+        tile_base_url: str = "/api",
+        inline_natural_earth: bool = False,
+    ) -> dict[str, Any]:
+        """Build 100% offline MapLibre GL v5 3D Globe style:
+
+        Tier 0 Natural Earth Museum Globe (always present, 0 network)
+        + any installed/mounted MBTiles/PMTiles vector/raster packs
+        + full 3D extruded buildings (``fill-extrusion``) + Simplified Chinese labels.
+        """
+        eff_theme = resolve_tile_theme_id(theme_id)
+        pal = OFFLINE_THEME_PALETTES.get(eff_theme, OFFLINE_THEME_PALETTES["muji_paper"])
+        ne = self.get_natural_earth()
+        base = tile_base_url.rstrip("/")
+        if base.startswith("mcbridge://"):
+            glyphs_url = "mcbridge://offline-glyphs/{fontstack}/{range}.pbf"
+        else:
+            glyphs_url = f"{base}/offline/glyphs/{{fontstack}}/{{range}}.pbf"
+
+        # Inline compact Natural Earth data directly when requested (guarantees 0 extra HTTP hops offline!)
+        countries_fc = {"type": "FeatureCollection", "features": ne.get("features") or []}
+        land_fc = ne.get("land") or countries_fc
+        country_labels_fc = ne.get("country_labels") or {"type": "FeatureCollection", "features": []}
+        oceans_fc = ne.get("oceans") or {"type": "FeatureCollection", "features": []}
+        places_fc = ne.get("places") or {"type": "FeatureCollection", "features": []}
+
+        sources: dict[str, Any] = {
+            "ne-land": {"type": "geojson", "data": land_fc},
+            "ne-countries": {"type": "geojson", "data": countries_fc},
+            "ne-graticule": {"type": "geojson", "data": build_graticule_geojson()},
+            "ne-oceans": {"type": "geojson", "data": oceans_fc},
+            "ne-country-labels": {"type": "geojson", "data": country_labels_fc},
+            "ne-places": {"type": "geojson", "data": places_fc},
+        }
+
+        tones = pal["land_tones"]
+        country_color_expr = [
+            "match",
+            ["coalesce", ["get", "cidx"], 1],
+            1, tones[0],
+            2, tones[1],
+            3, tones[2],
+            4, tones[3],
+            5, tones[4],
+            6, tones[5],
+            7, tones[6],
+            tones[0],
+        ]
+
+        layers: list[dict[str, Any]] = [
+            {
+                "id": "offline-ocean-bg",
+                "type": "background",
+                "paint": {"background-color": pal["ocean"]},
+            },
+            {
+                "id": "offline-bathymetry-shelf",
+                "type": "line",
+                "source": "ne-land",
+                "paint": {
+                    "line-color": pal["ocean_shelf"],
+                    "line-width": ["interpolate", ["linear"], ["zoom"], 0, 4, 4, 10, 8, 16],
+                    "line-blur": ["interpolate", ["linear"], ["zoom"], 0, 3, 4, 8, 8, 12],
+                    "line-opacity": 0.72,
+                },
+            },
+            {
+                "id": "offline-graticule-minor",
+                "type": "line",
+                "source": "ne-graticule",
+                "filter": ["==", ["get", "kind"], "minor"],
+                "maxzoom": 9,
+                "paint": {
+                    "line-color": pal["graticule"],
+                    "line-width": 0.75,
+                    "line-opacity": ["interpolate", ["linear"], ["zoom"], 0, 0.85, 6, 0.45, 9, 0.0],
+                },
+            },
+            {
+                "id": "offline-graticule-major",
+                "type": "line",
+                "source": "ne-graticule",
+                "filter": ["==", ["get", "kind"], "major"],
+                "maxzoom": 9,
+                "paint": {
+                    "line-color": pal["graticule_major"],
+                    "line-width": 1.0,
+                    "line-dasharray": [4, 3],
+                    "line-opacity": ["interpolate", ["linear"], ["zoom"], 0, 0.9, 6, 0.5, 9, 0.0],
+                },
+            },
+            {
+                "id": "offline-countries-fill",
+                "type": "fill",
+                "source": "ne-countries",
+                "paint": {
+                    "fill-color": country_color_expr,
+                    "fill-opacity": 0.98,
+                },
+            },
+            {
+                "id": "offline-countries-border",
+                "type": "line",
+                "source": "ne-countries",
+                "paint": {
+                    "line-color": pal["border"],
+                    "line-width": ["interpolate", ["linear"], ["zoom"], 0, 0.55, 4, 1.0, 8, 1.4],
+                    "line-opacity": 0.78,
+                },
+            },
+            {
+                "id": "offline-coastline-stroke",
+                "type": "line",
+                "source": "ne-land",
+                "paint": {
+                    "line-color": pal["coast"],
+                    "line-width": ["interpolate", ["linear"], ["zoom"], 0, 0.85, 4, 1.35, 8, 1.7],
+                    "line-opacity": 0.92,
+                },
+            },
+        ]
+
+        # Layer installed & mounted offline MBTiles / PMTiles packs seamlessly on top!
+        installed = [p for p in self.list_installed_packs() if p.get("status") == "ready"]
+        # Sort so broader/global packs render first and higher-detail city packs layer cleanly on top
+        installed.sort(key=lambda p: (int(p.get("max_zoom") or 0), -int(p.get("size_bytes") or 0)))
+
+        has_vector_pack = False
+        has_3d_buildings = False
+        pack_max_zoom = 8.0
+        zh_expr = _build_zh_label_expr()
+
+        for idx, pack in enumerate(installed):
+            pid = pack["pack_id"]
+            src_id = f"offline-pack-{idx}"
+            if base.startswith("mcbridge://"):
+                tile_url = f"mcbridge://offline-tiles/{pid}/{{z}}/{{x}}/{{y}}"
+            else:
+                tile_url = f"{base}/offline/tiles/{pid}/{{z}}/{{x}}/{{y}}"
+
+            min_z = max(0, int(pack.get("min_zoom") or 0))
+            max_z = max(min_z, int(pack.get("max_zoom") or 14))
+            bounds = pack.get("bounds") or [-180.0, -85.0511, 180.0, 85.0511]
+            pack_max_zoom = max(pack_max_zoom, float(min(19.5, max_z + 5.0)))
+
+            if pack.get("is_vector"):
+                has_vector_pack = True
+                sources[src_id] = {
+                    "type": "vector",
+                    "tiles": [tile_url],
+                    "minzoom": min_z,
+                    "maxzoom": max_z,
+                    "bounds": bounds,
+                    "attribution": pack.get("attribution") or "© OpenFreeMap © OpenStreetMap contributors",
+                }
+                layers.extend([
+                    {
+                        "id": f"{src_id}-landuse",
+                        "type": "fill",
+                        "source": src_id,
+                        "source-layer": "landuse",
+                        "minzoom": max(min_z, 5),
+                        "paint": {"fill-color": pal["land_tones"][1], "fill-opacity": 0.72},
+                    },
+                    {
+                        "id": f"{src_id}-park",
+                        "type": "fill",
+                        "source": src_id,
+                        "source-layer": "park",
+                        "minzoom": max(min_z, 6),
+                        "paint": {"fill-color": pal["park"], "fill-opacity": 0.8},
+                    },
+                    {
+                        "id": f"{src_id}-water",
+                        "type": "fill",
+                        "source": src_id,
+                        "source-layer": "water",
+                        "minzoom": min_z,
+                        "paint": {"fill-color": pal["water"], "fill-opacity": 0.95},
+                    },
+                    {
+                        "id": f"{src_id}-waterway",
+                        "type": "line",
+                        "source": src_id,
+                        "source-layer": "waterway",
+                        "minzoom": max(min_z, 8),
+                        "paint": {
+                            "line-color": pal["water"],
+                            "line-width": ["interpolate", ["linear"], ["zoom"], 8, 0.8, 14, 3.0],
+                        },
+                    },
+                    {
+                        "id": f"{src_id}-boundary",
+                        "type": "line",
+                        "source": src_id,
+                        "source-layer": "boundary",
+                        "minzoom": min_z,
+                        "paint": {
+                            "line-color": pal["border"],
+                            "line-width": ["interpolate", ["linear"], ["zoom"], 2, 0.7, 10, 1.5],
+                            "line-opacity": 0.75,
+                        },
+                    },
+                    {
+                        "id": f"{src_id}-road-minor",
+                        "type": "line",
+                        "source": src_id,
+                        "source-layer": "transportation",
+                        "minzoom": max(min_z, 11),
+                        "filter": ["in", ["get", "class"], ["literal", ["minor", "service", "track", "path"]]],
+                        "layout": {"line-cap": "round", "line-join": "round"},
+                        "paint": {
+                            "line-color": pal["road_minor"],
+                            "line-width": ["interpolate", ["exponential", 1.5], ["zoom"], 11, 0.7, 16, 4.5],
+                        },
+                    },
+                    {
+                        "id": f"{src_id}-road-major",
+                        "type": "line",
+                        "source": src_id,
+                        "source-layer": "transportation",
+                        "minzoom": max(min_z, 7),
+                        "filter": ["in", ["get", "class"], ["literal", ["primary", "secondary", "tertiary", "trunk"]]],
+                        "layout": {"line-cap": "round", "line-join": "round"},
+                        "paint": {
+                            "line-color": pal["road_major"],
+                            "line-width": ["interpolate", ["exponential", 1.5], ["zoom"], 7, 0.7, 15, 6.0],
+                        },
+                    },
+                    {
+                        "id": f"{src_id}-road-motorway",
+                        "type": "line",
+                        "source": src_id,
+                        "source-layer": "transportation",
+                        "minzoom": max(min_z, 5),
+                        "filter": ["==", ["get", "class"], "motorway"],
+                        "layout": {"line-cap": "round", "line-join": "round"},
+                        "paint": {
+                            "line-color": pal["road_motorway"],
+                            "line-width": ["interpolate", ["exponential", 1.5], ["zoom"], 5, 0.9, 15, 7.5],
+                        },
+                    },
+                    {
+                        "id": f"{src_id}-building-2d",
+                        "type": "fill",
+                        "source": src_id,
+                        "source-layer": "building",
+                        "minzoom": 12.2,
+                        "maxzoom": 13.4,
+                        "paint": {
+                            "fill-color": pal["building_base"],
+                            "fill-outline-color": pal["border"],
+                            "fill-opacity": 0.78,
+                        },
+                    },
+                    {
+                        "id": f"{src_id}-building-3d",
+                        "type": "fill-extrusion",
+                        "source": src_id,
+                        "source-layer": "building",
+                        "minzoom": 13.0,
+                        "filter": ["!=", ["get", "hide_3d"], True],
+                        "paint": {
+                            "fill-extrusion-color": [
+                                "interpolate",
+                                ["linear"],
+                                ["coalesce", ["get", "render_height"], ["get", "height"], 12],
+                                0, pal["building_base"],
+                                28, pal["building_mid"],
+                                85, pal["building_tall"],
+                            ],
+                            "fill-extrusion-height": [
+                                "interpolate",
+                                ["linear"],
+                                ["zoom"],
+                                13.0, 0,
+                                14.0, ["coalesce", ["get", "render_height"], ["get", "height"], 12],
+                            ],
+                            "fill-extrusion-base": [
+                                "interpolate",
+                                ["linear"],
+                                ["zoom"],
+                                13.0, 0,
+                                14.0, ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0],
+                            ],
+                            "fill-extrusion-opacity": 0.86,
+                            "fill-extrusion-vertical-gradient": True,
+                        },
+                    },
+                    {
+                        "id": f"{src_id}-road-labels",
+                        "type": "symbol",
+                        "source": src_id,
+                        "source-layer": "transportation_name",
+                        "minzoom": 12.5,
+                        "layout": {
+                            "symbol-placement": "line",
+                            "text-field": zh_expr,
+                            "text-size": ["interpolate", ["linear"], ["zoom"], 12.5, 10, 16, 13],
+                            "text-max-angle": 30,
+                        },
+                        "paint": {
+                            "text-color": pal["label_city"],
+                            "text-halo-color": pal["label_halo"],
+                            "text-halo-width": 1.3,
+                        },
+                    },
+                    {
+                        "id": f"{src_id}-place-labels",
+                        "type": "symbol",
+                        "source": src_id,
+                        "source-layer": "place",
+                        "minzoom": max(min_z, 4),
+                        "layout": {
+                            "text-field": zh_expr,
+                            "text-size": ["interpolate", ["linear"], ["zoom"], 4, 11, 12, 14],
+                        },
+                        "paint": {
+                            "text-color": pal["label_city"],
+                            "text-halo-color": pal["label_halo"],
+                            "text-halo-width": 1.4,
+                        },
+                    },
+                ])
+                if max_z >= 13 or pack.get("has_3d_buildings"):
+                    has_3d_buildings = True
+            else:
+                sources[src_id] = {
+                    "type": "raster",
+                    "tiles": [tile_url],
+                    "tileSize": 256,
+                    "minzoom": min_z,
+                    "maxzoom": max_z,
+                    "bounds": bounds,
+                    "attribution": pack.get("attribution") or "Local Offline Raster Pack",
+                }
+                layers.append({
+                    "id": f"{src_id}-raster",
+                    "type": "raster",
+                    "source": src_id,
+                    "minzoom": min_z,
+                    "paint": {"raster-fade-duration": 80, "raster-opacity": 0.96},
+                })
+
+        # Tier 0 Natural Earth Refined Simplified Chinese Cartographic Labels
+        layers.extend([
+            {
+                "id": "offline-ocean-labels",
+                "type": "symbol",
+                "source": "ne-oceans",
+                "maxzoom": 6.5,
+                "layout": {
+                    "text-field": ["get", "name_zh"],
+                    "text-size": ["interpolate", ["linear"], ["zoom"], 1, 11, 4, 14],
+                    "text-letter-spacing": 0.18,
+                    "text-allow-overlap": False,
+                },
+                "paint": {
+                    "text-color": pal["label_ocean"],
+                    "text-halo-color": pal["label_halo"],
+                    "text-halo-width": 1.0,
+                    "text-opacity": ["interpolate", ["linear"], ["zoom"], 1, 0.85, 5.5, 0.55, 6.5, 0.0],
+                },
+            },
+            {
+                "id": "offline-country-labels",
+                "type": "symbol",
+                "source": "ne-country-labels",
+                "minzoom": 1.5,
+                "maxzoom": 8.0,
+                "filter": [
+                    "step",
+                    ["zoom"],
+                    ["<=", ["get", "tier"], 1],
+                    3.0, ["<=", ["get", "tier"], 2],
+                    4.5, ["<=", ["get", "tier"], 3],
+                ],
+                "layout": {
+                    "text-field": ["get", "name_zh"],
+                    "text-size": ["interpolate", ["linear"], ["zoom"], 1.5, 10, 5, 13],
+                    "text-padding": 6,
+                },
+                "paint": {
+                    "text-color": pal["label_country"],
+                    "text-halo-color": pal["label_halo"],
+                    "text-halo-width": 1.3,
+                    "text-opacity": ["interpolate", ["linear"], ["zoom"], 1.5, 0.85, 6.5, 0.72, 8.0, 0.0],
+                },
+            },
+            {
+                "id": "offline-city-dots",
+                "type": "circle",
+                "source": "ne-places",
+                "minzoom": 2.2,
+                "maxzoom": 9.5,
+                "filter": [
+                    "step",
+                    ["zoom"],
+                    ["<=", ["get", "rank"], 1],
+                    3.8, ["<=", ["get", "rank"], 2],
+                    5.2, ["<=", ["get", "rank"], 3],
+                ],
+                "paint": {
+                    "circle-radius": ["interpolate", ["linear"], ["zoom"], 2, 2.2, 6, 3.6],
+                    "circle-color": pal["city_dot"],
+                    "circle-stroke-color": pal["label_halo"],
+                    "circle-stroke-width": 1.1,
+                },
+            },
+            {
+                "id": "offline-city-labels",
+                "type": "symbol",
+                "source": "ne-places",
+                "minzoom": 2.4,
+                "maxzoom": 9.5,
+                "filter": [
+                    "step",
+                    ["zoom"],
+                    ["<=", ["get", "rank"], 1],
+                    3.8, ["<=", ["get", "rank"], 2],
+                    5.2, ["<=", ["get", "rank"], 3],
+                ],
+                "layout": {
+                    "text-field": ["get", "name_zh"],
+                    "text-size": ["interpolate", ["linear"], ["zoom"], 2.4, 10, 6, 12.5],
+                    "text-offset": [0, 0.85],
+                    "text-anchor": "top",
+                },
+                "paint": {
+                    "text-color": pal["label_city"],
+                    "text-halo-color": pal["label_halo"],
+                    "text-halo-width": 1.25,
+                },
+            },
+        ])
+
+        # v3.2.0: if any installed regional pack includes low-res Terrarium DEM tiles (z0..z10), attach offline 3D terrain!
+        dem_packs = [p for p in installed if p.get("has_dem")]
+        has_offline_dem = len(dem_packs) > 0
+        dem_max_z = max((int(p.get("dem_max_zoom") or 10) for p in dem_packs), default=0)
+        if has_offline_dem:
+            dem_tile_url = (
+                "mcbridge://offline-dem/{z}/{x}/{y}"
+                if base.startswith("mcbridge://")
+                else f"{base}/offline/dem/{{z}}/{{x}}/{{y}}"
+            )
+            sources["world-terrain-dem"] = {
+                "type": "raster-dem",
+                "tiles": [dem_tile_url],
+                "tileSize": 256,
+                "encoding": "terrarium",
+                "minzoom": 0,
+                "maxzoom": min(OFFLINE_DEM_MAX_ZOOM, max(0, dem_max_z)),
+                "attribution": "Elevation © Mapzen / AWS Open Data (Offline Bundled Terrarium)",
+            }
+
+        return {
+            "version": 8,
+            "name": f"MapCompanion Offline Museum Globe · {theme_id}",
+            "metadata": {
+                "mc_style_mode": "offline_globe",
+                "mc_offline": True,
+                "mc_max_zoom": pack_max_zoom if has_vector_pack else 10.0,
+                "mc_has_3d_buildings": has_3d_buildings,
+                "mc_has_terrain": has_offline_dem,
+                "mc_dem_max_zoom": dem_max_z,
+                "mc_installed_packs": len(installed),
+                "mc_natural_earth_license": "Public Domain (CC0)",
+            },
+            "projection": {"type": "globe"},
+            "glyphs": glyphs_url,
+            "sky": {
+                "sky-color": pal["sky"],
+                "horizon-color": pal["horizon"],
+                "fog-color": pal["fog"],
+                "sky-horizon-blend": 0.45,
+                "horizon-fog-blend": 0.55,
+                "fog-ground-blend": 0.50,
+                "atmosphere-blend": ["interpolate", ["linear"], ["zoom"], 0, 0.85, 5, 0.65, 8, 0.0],
+            },
+            "light": {
+                "anchor": "viewport",
+                "color": "#a8c7f5" if pal["is_dark"] else "#faf4e8",
+                "intensity": 0.28 if pal["is_dark"] else 0.34,
+                "position": [1.2, 210, 44],
+            },
+            "sources": sources,
+            "layers": layers,
+        }
+
+
+# Minimal valid empty Mapbox/MapLibre Fontstack Glyph PBF (1 empty Fontstack message; prevents
+# network errors offline while MapLibre renders CJK seamlessly via localIdeographFontFamily!)
+EMPTY_GLYPH_PBF = b"\x0a\x00"

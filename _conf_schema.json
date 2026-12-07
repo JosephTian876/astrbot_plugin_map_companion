@@ -1,0 +1,558 @@
+{
+  "enabled": {
+    "description": "启用陪伴地图 · 通用世界引擎",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后插件保持休眠，不向陪伴主插件注入任何位置上下文（不额外消耗对话额度）。"
+  },
+  "default_preset": {
+    "description": "开箱默认世界模板",
+    "type": "string",
+    "default": "modern_apartment",
+    "options": [
+      "modern_apartment",
+      "urban_loft",
+      "jiangnan_courtyard",
+      "campus_town",
+      "coastal_cottage",
+      "fantasy_tower",
+      "mobile_ark"
+    ],
+    "labels": [
+      "现代暖光公寓（默认 · 晨光海滨城 + 五室暖光居家）",
+      "都市复式 Loft（都会艺术街区 + 挑高复式工作室）",
+      "江南古风雅院（青砖黛瓦水乡 + 临水茶室与竹影庭院）",
+      "青春校园与街区（银杏大学城 + 阳光寝室与咖啡街）",
+      "海滨度假小屋（礁石灯塔海湾 + 观海客厅与露台）",
+      "奇幻星象塔楼（星海浮空群岛 + 穹顶观测台与炼金工坊）",
+      "移动陆行舰 · 大陆巡航（双层舰船移动基地 + 六大远征站点）"
+    ],
+    "hint": "首次启动时自动载入的零成本通用世界模板；你随时可以在网页端「世界工坊」一键切换、由人设自动生成，或导入分享的世界文件。"
+  },
+  "default_map_style": {
+    "description": "默认打开的地图样式",
+    "type": "string",
+    "default": "3d_buildings",
+    "options": [
+      "3d_buildings",
+      "satellite",
+      "night",
+      "vector"
+    ],
+    "labels": [
+      "3D 建筑（默认 · 立体城市建筑与山体地形）",
+      "卫星地球（高清真实卫星影像地球）",
+      "实景夜景（NASA 黑大理石夜光 + 暗夜街区）",
+      "矢量手绘（纸感手绘矢量地图 / 自传架空世界地图）"
+    ],
+    "hint": "决定每次首次打开地图面板时默认呈现的地图视图，也可在网页端设置面板随时修改。"
+  },
+  "route_line_mode": {
+    "description": "路线连线样式 / Route Line Mode",
+    "type": "string",
+    "default": "arc_3d",
+    "options": [
+      "arc_3d",
+      "ground_xray",
+      "hover_only",
+      "nav_on_demand"
+    ],
+    "labels": [
+      "3D 立体跃弧 · 3D Arc（立体跃弧越过建筑，绝不遮挡）",
+      "贴地透视路线 · Ground X-Ray（贴地路线 + 建筑柔化透视）",
+      "悬停升弧 · Hover Only（平时零干扰，悬停或选中时升起弧线）",
+      "仅导航与悬停显示 · Nav On-Demand（仅在通勤途中或悬停选中地标时显示路线）"
+    ],
+    "hint": "控制地图中地标连线与通勤路线的视觉呈现方式，也可在网页端图层面板或设置中随时切换并持久化。"
+  },
+  "render_tier": {
+    "description": "客户端渲染档位 / Render Mode",
+    "type": "string",
+    "default": "auto",
+    "options": [
+      "auto",
+      "full",
+      "flat",
+      "text"
+    ],
+    "labels": [
+      "自动探测 · Auto（按设备图形能力与内存自动匹配最佳档位）",
+      "完整 3D 地球 · Full（立体地球、地形与大气光效）",
+      "轻量平面地图 · Flat（2D 平面矢量/画布渲染，低显存与核显流畅省电）",
+      "纯文字陪伴模式 · Text（零地图引擎依赖，极速低耗查看实时位置、行程与房间动态）"
+    ],
+    "hint": "控制客户端地图与面板的渲染档位；设为 auto 时将按设备算力自动选择，并支持低帧率平滑降级。设为 text 时在纯聊天部署下将跳过独立网页端并精简对话工具。"
+  },
+  "default_role_id": {
+    "description": "默认伙伴标识",
+    "type": "string",
+    "default": "companion",
+    "hint": "独立运行时使用的默认角色标识；接入陪伴主插件后会自动读取当前绑定伙伴并按角色隔离多世界。"
+  },
+  "default_role_name": {
+    "description": "默认伙伴显示名称",
+    "type": "string",
+    "default": "你的伙伴",
+    "hint": "未连接陪伴主插件时显示的默认称呼；接入陪伴主插件后会自动同步当前伙伴的真实名称。"
+  },
+  "map_engine_tier": {
+    "description": "真实地球渲染模式",
+    "type": "string",
+    "default": "auto",
+    "options": [
+      "auto",
+      "tier1_maplibre",
+      "tier2_china_direct",
+      "tier3_cesium_google",
+      "tier0_offline"
+    ],
+    "labels": [
+      "自动优选（推荐：智能选择 3D 地球、国内直连或离线模式）",
+      "免费 3D 卫星地球（免密钥·推荐）",
+      "国内直连地图（高德 / 天地图，免代理）",
+      "谷歌照片级实景 3D（需填密钥，每月 800 次安全熔断）",
+      "离线轻量手绘地球（断网可用）"
+    ],
+    "hint": "任何模式下加载受阻都会自动平滑切换，永不白屏。"
+  },
+  "commute_realism_level": {
+    "description": "通勤拟真度档位（零对话消耗）",
+    "type": "int",
+    "default": 1,
+    "options": [1, 2, 3],
+    "labels": [
+      "1 · 意境轻享档（默认推荐：实时通勤动画与临场感，绝不硬锁聊天）",
+      "2 · 标准生活档（真实电车/航班时长，恶劣天气自动建议转室内）",
+      "3 · 硬核拟真档（完整航班起降窗口、跨时区精力波动与三日行程表）"
+    ],
+    "hint": "可随时在网页端控制栏一键切换。"
+  },
+  "world_familiarity": {
+    "description": "世界熟知度与防剧透迷雾模式",
+    "type": "string",
+    "default": "mostly_known",
+    "options": [
+      "all_known",
+      "mostly_known",
+      "fog_explore"
+    ],
+    "labels": [
+      "全部熟知（地图全部点亮，聊天知晓所有地点背景）",
+      "大致熟知（默认 · 已到访地点清晰，未踏足地点保留轻雾印象）",
+      "未知探索（到站自动点亮，聊天严防剧透未抵达区域）"
+    ],
+    "hint": "控制未到访地点在地图上的迷雾显示与陪伴对话防剧透提示，可随时在网页端「世界工坊」或设置面板切换。"
+  },
+  "ui_theme": {
+    "description": "界面美术主题 / UI Theme",
+    "type": "string",
+    "default": "dawn",
+    "options": [
+      "auto_follow_cottage",
+      "dawn",
+      "courtyard",
+      "dusk",
+      "night",
+      "walnut",
+      "contrast"
+    ],
+    "labels": [
+      "跟随陪伴小屋主题 · Follow Cottage（自动继承陪伴主插件外观）",
+      "晨光纸调 · Dawn（默认 · 暖米纸纹与柔光）",
+      "庭院青绿 · Courtyard（清爽日间草木色调）",
+      "暮色琥珀 · Dusk（傍晚陶土暖调）",
+      "星夜暗调 · Night（深色护眼暗夜风）",
+      "胡桃木韵 · Walnut（温润木纹与复古金线）",
+      "高对比护眼 · Contrast（清晰高可读边界）"
+    ],
+    "hint": "与陪伴小屋共用 6 套主题体系；选择「跟随陪伴小屋主题」时将自动同步主插件外观，室内建筑平面图与手绘地图同步生效。"
+  },
+  "companion_dashboard_url": {
+    "description": "AstrBot 控制台地址（可选 / Dashboard URL）",
+    "type": "string",
+    "default": "",
+    "hint": "可选；留空时自动从来源页面或默认 6185 端口推导，用于独立网页端一键跨跳「陪伴小屋」与「记忆面板」。"
+  },
+  "user_home_city": {
+    "description": "你所在的城市名称（用于计算真实距离与时差弧线）",
+    "type": "string",
+    "default": "",
+    "hint": "留空时自动显示为「你的城市」；仅保存在本机并在私聊视图展示真实距离与时差，群聊视图自动隐藏。"
+  },
+  "user_home_lat": {
+    "description": "你所在城市纬度",
+    "type": "float",
+    "default": 31.2304,
+    "hint": "仅用于球面距离与昼夜弧线计算；接入手机实时位置后会自动优先使用实时定位。"
+  },
+  "user_home_lng": {
+    "description": "你所在城市经度",
+    "type": "float",
+    "default": 121.4737,
+    "hint": "仅用于球面距离与昼夜弧线计算。"
+  },
+  "user_home_timezone": {
+    "description": "你所在的时区",
+    "type": "string",
+    "default": "Asia/Shanghai",
+    "hint": "例如 Asia/Shanghai、Europe/Zurich、America/New_York。"
+  },
+  "role_timezone_mode": {
+    "description": "角色作息时区策略：同频陪伴（跟随我的时区）/ 按城市真实时区",
+    "type": "string",
+    "default": "follow_user",
+    "options": [
+      "follow_user",
+      "role_city"
+    ],
+    "labels": [
+      "同频陪伴（跟随我的时区 · 推荐：保留异地风光与天气，作息时钟同频）",
+      "按城市真实时区（显示伙伴所在城市的真实当地时间与跨区时差）"
+    ],
+    "hint": "接入陪伴主插件时会自动同步主插件的时区策略；选择「同频陪伴」可保留异地风景、3D 位置与天气，同时时钟统一为你的本地时间。"
+  },
+  "proxy_url": {
+    "description": "系统代理地址（HTTP / SOCKS5，海外地图与天气加速）",
+    "type": "string",
+    "default": "",
+    "hint": "例如 http://127.0.0.1:12450 或 socks5://127.0.0.1:10808；留空则自动检测系统代理环境变量或直连。国内高德与本机请求会自动直连。"
+  },
+  "proxy_bypass_domains": {
+    "description": "代理直连白名单（国内与本机域名自动绕过代理）",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [
+      "localhost",
+      "127.0.0.1",
+      "::1",
+      ".amap.com",
+      "restapi.amap.com"
+    ],
+    "hint": "命中此列表的域名将强制直连，不经过海外代理。"
+  },
+  "character_avatar_mode": {
+    "description": "伙伴头像来源模式",
+    "type": "string",
+    "default": "auto_sync",
+    "options": [
+      "auto_sync",
+      "custom"
+    ],
+    "labels": [
+      "自动同步陪伴插件头像（推荐）",
+      "使用自定义头像"
+    ],
+    "hint": "默认优先自动同步陪伴插件中当前伙伴的头像；也可切换自定义模式并在地图设置面板上传本地图片或填写链接。"
+  },
+  "character_avatar_url": {
+    "description": "自定义伙伴头像地址（留空可使用面板上传）",
+    "type": "string",
+    "default": "",
+    "hint": "当头像模式为「使用自定义头像」时生效，支持 http:// 或 https:// 图片地址；留空时优先使用面板上传的本地头像。"
+  },
+  "user_avatar_mode": {
+    "description": "用户头像来源模式（「你」定位针与室内陪伴头像）",
+    "type": "string",
+    "default": "auto_qq",
+    "options": [
+      "auto_qq",
+      "custom",
+      "initials"
+    ],
+    "labels": [
+      "自动同步 QQ 头像（默认推荐）",
+      "使用自定义上传头像",
+      "文字徽标「你」"
+    ],
+    "hint": "默认自动读取当前绑定会话的 QQ 头像并缓存在本机；也可切换自定义模式上传本地图片，或使用极简文字徽标「你」。"
+  },
+  "custom_image_api_url": {
+    "description": "独立 AI 精绘底图接口地址（可选，兼容常见生图服务）",
+    "type": "string",
+    "default": "",
+    "hint": "留空时自动复用陪伴插件与绘图插件的现有生图能力；若单独使用，可填写支持生图与改图接口的基础地址（例如 https://api.openai.com/v1）。"
+  },
+  "custom_image_api_key": {
+    "description": "独立 AI 精绘底图接口密钥（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "仅在使用上方独立生图接口时填写，妥善保存在本机。"
+  },
+  "custom_image_model": {
+    "description": "独立 AI 精绘底图模型名称（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "例如 gpt-image-1、imagen-3.0-generate-002 或你的中转生图模型名；留空使用服务端默认模型。"
+  },
+  "llm_provider_scene_prompt": {
+    "description": "场景提示词润色/翻译模型（AstrBot Provider ID，留空跟随默认/任务路由）",
+    "type": "string",
+    "default": "",
+    "hint": "用于将「此刻场景」中文画面需求翻译与润色为英文/视觉提示词；留空时优先遵循陪伴插件「生图提示词」任务路由，其次使用 AstrBot 默认对话模型。"
+  },
+  "llm_provider_world_gen": {
+    "description": "人设生成世界 / 室内户型改造模型 / World-Gen Model（留空自动复用）",
+    "type": "string",
+    "default": "",
+    "hint": "用于「从人设一键生成世界」与「AI 户型改造建议」；留空时自动继承陪伴主插件任务路由，其次使用 AstrBot 默认对话模型。"
+  },
+  "vision_provider_map_analyze": {
+    "description": "地图识图与画质自检模型 / Vision Model（留空自动复用）",
+    "type": "string",
+    "default": "",
+    "hint": "用于识别自定义地图并自动校验生图质量；留空时自动继承陪伴主插件视觉/识图任务路由，其次使用默认模型。"
+  },
+  "image_backend_preference": {
+    "description": "场景生图后端偏好",
+    "type": "string",
+    "default": "auto",
+    "options": [
+      "auto",
+      "private_companion",
+      "nai_image",
+      "openai_compatible"
+    ],
+    "labels": [
+      "自动选择（默认）",
+      "陪伴插件原生生图",
+      "NAI 绘图插件",
+      "独立 OpenAI 兼容生图接口"
+    ],
+    "hint": "决定绘制此刻场景与地图底图时优先调用的图像后端；自动模式下按 陪伴原生 → NAI 绘图 → 独立接口 依次回退。"
+  },
+  "nai_model_override": {
+    "description": "NAI 绘图模型覆盖（可选，留空跟随 NAI 插件配置）",
+    "type": "string",
+    "default": "",
+    "options": [
+      "",
+      "nai-diffusion-5-curated",
+      "nai-diffusion-5-full",
+      "nai-diffusion-4-5-curated",
+      "nai-diffusion-4-5-full",
+      "nai-diffusion-4-curated",
+      "nai-diffusion-4-full"
+    ],
+    "labels": [
+      "跟随 NAI 插件当前设置（默认）",
+      "NovelAI V5 Curated · 清爽日常推荐",
+      "NovelAI V5 Full · 全量精细",
+      "NovelAI V4.5 Curated · 清爽日常",
+      "NovelAI V4.5 Full · 全量精细",
+      "NovelAI V4 Curated · 清爽经典",
+      "NovelAI V4 Full · 全量经典"
+    ],
+    "hint": "直连 NAI 绘图插件或陪伴插件 NAI 通道时可覆盖使用的模型版本；Curated 偏向清爽日常，Full 支持更完整细粒度的标签。"
+  },
+  "disabled_llm_tools": {
+    "description": "在对话中关闭的地图内置工具列表（世界架构师与空间视野 Skill）",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "hint": "留空表示启用全部 15 个地图对话工具（含环顾视野、原子共创、回忆封存、愿望清单与世界查询）；也可在网页端「🧩 内置技能指南」逐项开关。"
+  },
+  "allow_bot_micro_surprises": {
+    "description": "允许伙伴在房间里悄悄添置温馨小惊喜（默认开启）",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，伙伴调节室内灯光/窗帘或添置热饮/花瓶/串灯/相框/台灯等 1～3 件小摆件时会即时生效，并自动保留可一键撤回的历史快照。"
+  },
+  "require_approval_for_major_room_edits": {
+    "description": "伙伴进行重大房间改造前需用户一键确认（默认开启）",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，若伙伴在非共创会话中尝试移走家具、大改整体风格或一次调整超过 3 件主体家具，系统会自动生成待确认提案，等你一键同意后再生效，绝不私自覆盖你的布置。"
+  },
+  "sync_cottage_house_style": {
+    "description": "与陪伴小屋（Cottage）同步屋舍风格主题（默认开启）",
+    "type": "bool",
+    "default": true,
+    "hint": "检测到陪伴主插件时，仅同步屋舍外观风格（classic/cabin/coastal/french/loft/washitsu），绝不覆盖陪伴小屋的功能工位。"
+  },
+  "autonomous_itinerary_enabled": {
+    "description": "启用伙伴每日自主行程规划与自动通勤",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，当未处于手动控制、同行或睡眠状态且当日尚无待执行行程时，伙伴会根据时间、天气与心境自动规划 2～4 站日常行程并真实通勤移动（零额外对话消耗）。"
+  },
+  "enable_online_routing": {
+    "description": "启用真实街道与公交路径规划（OSM / 高德 + 本地缓存）",
+    "type": "bool",
+    "default": true,
+    "hint": "默认开启；跨街区通勤优先走真实街道/公交/轨道路径并缓存 30 天，跨城长途自动组合机场往返多段联运，断网时自动无缝回退本地路径。"
+  },
+  "enable_art_vision_review": {
+    "description": "启用 AI 绘景与精绘底图多模态自检（可选）",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，在绘制「此刻场景」或「AI 精绘室内底图」后，若检测到可用多模态决策/识图模型，将自动检查画面是否符合交通/地点/正俯视要求，偏差时自动修正重绘 1 次；无视觉模型时静默跳过。"
+  },
+  "art_vision_review_max_retries": {
+    "description": "多模态自检自动修正最大重试次数",
+    "type": "int",
+    "default": 1,
+    "hint": "范围 0～2，默认 1 次，避免过度消耗生图额度。"
+  },
+  "china_provider": {
+    "description": "国内直连地图服务商",
+    "type": "string",
+    "default": "amap",
+    "options": ["amap", "tianditu"],
+    "labels": ["高德地图 3D（国内直连）", "天地图（国内直连）"],
+    "hint": "角色位于中国大陆且未启用代理时自动选用。"
+  },
+  "amap_js_key": {
+    "description": "高德地图网页密钥（可选，个人免费 150 万次/月）",
+    "type": "string",
+    "default": "",
+    "hint": "留空时仍可正常使用免费 3D 地球与离线手绘地球。"
+  },
+  "amap_security_code": {
+    "description": "高德地图安全密钥（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "配合高德网页密钥一起填写。"
+  },
+  "tianditu_token": {
+    "description": "天地图开放平台密钥（可选，个人完全免费）",
+    "type": "string",
+    "default": "",
+    "hint": "使用天地图国内直连底图时填写。"
+  },
+  "google_3d_api_key": {
+    "description": "谷歌照片级实景 3D 密钥（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "谷歌每月赠送 1,000 次免费 3 小时实景会话。本插件严守协议绝不缓存商业 3D 网格。"
+  },
+  "google_3d_monthly_cap": {
+    "description": "谷歌实景 3D 每月安全熔断上限（防意外账单）",
+    "type": "int",
+    "default": 800,
+    "hint": "默认 800 次（保留 200 次免费缓冲）；触顶自动切回免费 3D 地图。"
+  },
+  "scene_auto_generate": {
+    "description": "自动绘制此刻场景（默认关闭）",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，在私聊视角打开「此刻场景」且当前地点、房间与心境尚无缓存画作，或地点、房间、心境发生明显切换时，自动在后台安静绘制场景插画；受最短间隔与每日上限双重保护，绝不意外消耗生图额度。"
+  },
+  "scene_auto_generate_cooldown_minutes": {
+    "description": "自动绘景最短间隔（分钟）",
+    "type": "int",
+    "default": 30,
+    "hint": "两次自动绘制此刻场景之间的最短冷却间隔（分钟，范围 5～720，默认 30 分钟），避免短时间内重复触发生图。"
+  },
+  "scene_auto_generate_daily_limit": {
+    "description": "每日自动绘景上限",
+    "type": "int",
+    "default": 8,
+    "hint": "每日允许自动绘制此刻场景的最大次数（范围 1～50，默认 8 次）；达到上限后自动暂停，仍可随时手动点击绘制。"
+  },
+  "scene_auto_decision_gate": {
+    "description": "自动绘景视觉显著变化前置判定（可选）",
+    "type": "string",
+    "default": "auto_jev",
+    "options": [
+      "auto_jev",
+      "off"
+    ],
+    "labels": [
+      "自动启用（检测到决策模型时过滤微小抖动）",
+      "关闭（仅按签名与冷却判断）"
+    ],
+    "hint": "开启时若 AstrBot 配置了轻量决策模型（Laya/JEV），会在自动绘景消耗生图额度前快速判断本次场景/心境变化是否值得重绘；未配置时静默放行。"
+  },
+  "auto_photo_on_arrival": {
+    "description": "到达地点自动留影：角色跨地点抵达新地标时，自动拍摄一张此刻实景并钉入地点照片钉（受每日配额与冷却保护，睡眠与室内换房间不触发）",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭；开启后仅在私聊视角下发生真实跨地点抵达时触发，绝不在睡眠状态或室内换房间时触发。"
+  },
+  "autonomous_photo_share_mode": {
+    "description": "角色自主留影与分享策略（与陪伴主插件主动额度联动）",
+    "type": "string",
+    "default": "proactive_budget",
+    "options": [
+      "off",
+      "pin_only",
+      "proactive_budget"
+    ],
+    "labels": [
+      "关闭自主留影",
+      "仅静默留影并钉入地图",
+      "自主留影并择机发给用户（默认推荐）"
+    ],
+    "hint": "控制角色跨地点抵达时的拟人化自主留影行为：默认将此刻客观场景交由陪伴主插件结合主动预算与人设自然决定是否留影并分享给你（睡眠与群聊严格屏蔽）；未安装陪伴主插件时自动降级为仅钉入地图。"
+  },
+  "autonomous_photo_daily_limit": {
+    "description": "角色每日自主留影上限（次）",
+    "type": "int",
+    "default": 2,
+    "hint": "每日允许角色自主触发留影/分享的最大次数（范围 1～20，默认 2 次），严防刷屏或过度消耗生图额度。"
+  },
+  "autonomous_photo_cooldown_minutes": {
+    "description": "角色自主留影冷却间隔（分钟）",
+    "type": "int",
+    "default": 120,
+    "hint": "两次自主留影之间的最短冷却时间（分钟，范围 10～1440，默认 120 分钟）。"
+  },
+  "enable_standalone_server": {
+    "description": "启动独立移动端网页服务（手机直连查看）",
+    "type": "bool",
+    "default": true,
+    "hint": "启动独立局域网网页端口，方便手机随时查看。"
+  },
+  "standalone_host": {
+    "description": "独立网页服务监听地址",
+    "type": "string",
+    "default": "127.0.0.1",
+    "hint": "仅本机访问填 127.0.0.1；局域网手机直接访问可填 0.0.0.0。"
+  },
+  "standalone_port": {
+    "description": "独立网页服务端口",
+    "type": "int",
+    "default": 18768,
+    "hint": "默认 18768（18765 归属记忆伴侣，二者默认不再冲突）；端口被占用时自动顺延尝试后续 10 个端口。"
+  },
+  "enable_quick_tunnel": {
+    "description": "允许一键开启公网临时访问隧道",
+    "type": "bool",
+    "default": false,
+    "hint": "免配置生成临时公网访问链接，方便出门在外用手机查看。"
+  },
+  "enable_companion_bridge": {
+    "description": "自动连接陪伴插件与记忆插件",
+    "type": "bool",
+    "default": true,
+    "hint": "检测到陪伴插件时自动同步伙伴名称、人设、头像、实时位置与私聊会话；未安装时也可完全独立运行。"
+  },
+  "tile_cache_max_mb": {
+    "description": "本地开源地图瓦片缓存上限 (MB)",
+    "type": "int",
+    "default": 200,
+    "hint": "仅缓存开源地图瓦片与卫星图（上限 200 MB 自动清理旧缓存），缩放拖动秒开不白屏，绝不缓存谷歌商业 3D。"
+  },
+  "offline_packs_dir": {
+    "description": "离线地图包存放目录（可选，可设至 D 盘节省系统盘空间）",
+    "type": "string",
+    "default": "",
+    "hint": "留空默认保存在插件数据目录下；可改为其他磁盘目录以存放城市或全球离线地图包。"
+  },
+  "offline_auto_fallback": {
+    "description": "网络受阻时自动切换至离线 3D 地球",
+    "type": "bool",
+    "default": true,
+    "hint": "默认开启；当在线底图不可达或处于断网环境时，自动无缝切换为内置自然地球与已下载离线地图包。"
+  },
+  "lite_performance_mode": {
+    "description": "低功耗省电渲染模式",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后降低画布倍率并减弱天气粒子动画，适合旧款手机省电。"
+  }
+}

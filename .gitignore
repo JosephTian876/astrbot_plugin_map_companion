@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+data/*
+!data/natural_earth_110m.json
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+.pytest_cache/
+.venv/
+node_modules/
+dist/
+*.log
+.DS_Store
+Thumbs.db
