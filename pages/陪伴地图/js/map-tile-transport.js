@@ -126,15 +126,28 @@ function decodeProtocolResult(b64, contentType, paramType) {
   return { data: buf };
 }
 
+export function isTransientTileFailure(status, errorMsg = "") {
+  const code = Number(status);
+  if (Number.isFinite(code) && code > 0) {
+    if (code === 400 || code === 401 || code === 403 || code === 404) return false;
+    if (code === 408 || code === 429 || code >= 500) return true;
+  }
+  const msg = String(errorMsg || "");
+  if (/\b(400|401|403|404)\b|forbidden|invalid bridge|not found/i.test(msg)) return false;
+  return /50[0234]|429|408|timeout|timed out|abort|network|failed|unavailable|empty bridge|reset|econn/i.test(msg) || !code;
+}
+
 /**
  * 12ms 微批处理 `mcbridge://` 协议分发器（单次打包 <= 12 瓦片，上限 4 并发批量 HTTP 调用；
- * 若后端暂未提供批量接口则自动优雅降级至单瓦片并发通道）。
+ * 若后端暂未提供批量接口则自动优雅降级至单瓦片并发通道；对偶发 5xx/429/超时自动退避重试）。
  */
 export function createMcBridgeBatchDispatcher({
   apiClient,
   batchWindowMs = BATCH_WINDOW_MS,
   maxBatchItems = MAX_BATCH_ITEMS,
   maxBatchInflight = MAX_BATCH_INFLIGHT,
+  maxTileRetries = 2,
+  retryBaseMs = 260,
   singleFallbackSemaphore = null,
   handleOfflineBridgeProtocol = null,
 } = {}) {
@@ -142,6 +155,8 @@ export function createMcBridgeBatchDispatcher({
   const fallbackSem = singleFallbackSemaphore || createConcurrencySemaphore(MAX_BRIDGE_CONCURRENT);
   const maxItems = Math.max(1, Math.min(16, Number(maxBatchItems) || MAX_BATCH_ITEMS));
   const windowMs = Math.max(1, Number(batchWindowMs) || BATCH_WINDOW_MS);
+  const tileRetries = Math.max(0, Math.min(3, Math.floor(Number(maxTileRetries) ?? 2)));
+  const retryDelayBase = Math.max(0, Number(retryBaseMs) ?? 260);
 
   let batchSupported = true;
   let seq = 0;
@@ -174,6 +189,22 @@ export function createMcBridgeBatchDispatcher({
     });
   };
 
+  const dispatchSingleWithRetry = async (params, initialAttempts = tileRetries) => {
+    let lastErr = null;
+    for (let attempt = 0; attempt <= initialAttempts; attempt += 1) {
+      if (attempt > 0 && retryDelayBase > 0) {
+        await new Promise((r) => setTimeout(r, retryDelayBase * attempt));
+      }
+      try {
+        return await dispatchSingle(params);
+      } catch (err) {
+        lastErr = err;
+        if (!isTransientTileFailure(err?.status, err?.message)) break;
+      }
+    }
+    throw lastErr;
+  };
+
   const executeBatch = (jobs) => {
     batchSem.run(async () => {
       const reqPayload = jobs.map((j) => ({ id: j.id, path: j.path }));
@@ -186,7 +217,7 @@ export function createMcBridgeBatchDispatcher({
           batchSupported = false;
         }
         await Promise.all(
-          jobs.map((j) => dispatchSingle(j.params).then(j.resolve, j.reject))
+          jobs.map((j) => dispatchSingleWithRetry(j.params).then(j.resolve, j.reject))
         );
         return;
       }
@@ -195,7 +226,7 @@ export function createMcBridgeBatchDispatcher({
       if (!items) {
         batchSupported = false;
         await Promise.all(
-          jobs.map((j) => dispatchSingle(j.params).then(j.resolve, j.reject))
+          jobs.map((j) => dispatchSingleWithRetry(j.params).then(j.resolve, j.reject))
         );
         return;
       }
@@ -209,6 +240,8 @@ export function createMcBridgeBatchDispatcher({
           } catch (decodeErr) {
             job.reject(decodeErr);
           }
+        } else if (tileRetries > 0 && isTransientTileFailure(item?.status, item?.error)) {
+          dispatchSingleWithRetry(job.params, tileRetries - 1).then(job.resolve, job.reject);
         } else {
           job.reject(new Error(item?.error || `Batch tile failed (${item?.status || 502})`));
         }
@@ -265,7 +298,7 @@ export function createMcBridgeBatchDispatcher({
 
 /**
  * 统一改写样式中的瓦片 / 代理 / 雪碧图 / 字形 URL：
- * - 优先走已探测可达的本机直连二进制地址 `directBaseUrl`（如 `http://127.0.0.1:18765`）；
+ * - 优先走已探测可达的本机直连二进制地址 `directBaseUrl`（如 `http://127.0.0.1:18768`）；
  * - 否则在 Dashboard 沙盒内走 `mcbridge://` 批量桥接；
  * - 独立页内走同源相对路径 `./api/...`。
  */

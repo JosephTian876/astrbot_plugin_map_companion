@@ -1,5 +1,43 @@
 # 陪伴地图 (`astrbot_plugin_map_companion`) 发布说明
 
+## v1.0.0-beta.3 — 生态极简 3 原语对齐 × 跨地标平滑通勤 × 天气光影复活 × 星图深链与定位纠偏闭环
+
+本版本基于 `v1.0.0-beta.2`（AGPL-3.0）持续演进，重点打通 **结构化日程与跨地标平滑通勤、WMO 恶劣天气光影复活、CEP v1 极简 3 原语出站契约、跨时区醒来时间修复与防二次坐标纠偏、记忆星图跨版本深链接收及前端卸载卫生加固**。
+
+---
+
+### 1. 结构化生活日程同步与跨地标平滑通勤
+- **结构化优先 + 可选语义原型路由（零硬编码中文词表）**：`LivingRoutineEngine` 与日程映射优先消费宿主透出的结构化 `room_category` / `outing_kind` / `activity_kind` / `room_hint` 字段，并支持注入可选的 `SemanticPrototypeRouter` 处理自然语言日程。
+- **跨地标平滑通勤动画**：`reconcile_authoritative_host_presence` 在目标地标变更时自动调用路径规划触发平滑通勤动画而非直接瞬移，并具备 `already_commuting` 防重复触发守卫；冷启动接管保持精准直接落位。
+
+### 2. WMO 天气编码与室内窗外光影全面复活
+- **完整天气映射**：`weather_info_from_host_snapshot()` 完整解析宿主透出的整型 WMO `weather_code`、规范英文 `code` 与 `condition_group`，不再将大雨、大雪、雷暴等恶劣天气压扁为多云。
+- **昼夜与恶劣天气窗外压暗**：室内窗外光影状态补齐 `blue_hour` 蓝调时刻与雨/雪/雷暴/冻雨/雾天压暗系数。
+
+### 3. 对齐 CEP v1 极简 3 原语与单向事件通知
+- **3 原语出站契约**：全面优先调用 `record_external_album_image`、`submit_extension_media_moment`、`sync_room_state` 3 项标准原语（向下兼容旧版回退），并通过 `capabilities()` 声明协商能力。
+- **杜绝双主脑死循环**：彻底移除 `push_role_state` 反向回写，地图内部互动与状态变动统一通过单向事件 `world.presence_changed` 通知宿主。
+
+### 4. 时区醒来时间修复与定位防二次偏移
+- **按角色本地时区格式化醒来时间**：修复全部 3 处睡眠路径直接对 UTC ISO 字符串做 `[11:16]` 裸切片导致的 8 小时显示偏差，按角色本地时区准确显示 `HH:MM`，并双键兼容 `effective_role_timezone` / `effective_timezone` 与手动维护对齐事件。
+- **终结 600–1000m 双重纠偏**：对已归一化为 WGS-84 的定位坐标严禁因 `provider == "amap"` 再次调用 `gcj02_to_wgs84()`，同步补齐 BD-09 坐标转换支持。
+
+### 5. 记忆星图跨版本深链与前端卫生加固
+- **双通道星图深链**：同时兼容新宿主 `AstrBotPluginView.getContext().query` / `onContextChange` / `postMessage` 与旧版 AstrBot `pending_map_intent` 120 秒 TTL 一次消费降级暂存，支持按 `place_id` 与 `place_name` 兜底飞镜定位。
+- **前端性能与生命周期卫生**：清零样式表全部 `transition: all`；为 SSE/轮询器、自定义世界 Canvas 与室内角色行走补全 `pagehide` / `beforeunload` 卸载资源释放，默认外置端口规范为 `18768`。
+
+### 6. 3D 建筑瓦片自愈、拖拽锐利度与全量 `Ctrl+K` 可发现性补齐
+- **3D 建筑瓦片自动退避重试与桌面 HiDPI 拖拽保锐**：后端 `.pbf` 矢量瓦片与前端批桥接增加瞬时故障退避重试并自动重载 `errored` 建筑瓦片，消除建筑区块空洞；硬件加速桌面端在拖拽/缩放期间保持原生锐利 HiDPI DPR（`balanced` 档上限提升至 `2.0`）。
+- **HUD 排版与 `Ctrl+K` 零盲区检索**：消除出行 ETA 浮标与遥测栏重叠、长路线时长孤字换行及搜索框占位符微截；将「⚡ 性能调优 & FPS 浮窗」「🧩 拓展包中心」「📸 到达留影与角色自主分享（4 项设置）」、6 套官方主题及「自动跟随陪伴小屋主题（`auto_follow_cottage`）」全量纳入设置面板静态 DOM 与 `Ctrl+K` 全局检索。
+
+### 7. Google Earth 级 3D 地球无损性能全栈提速（原生锐利画质零妥协）
+- **智能平原城区地形 RTT 旁路与山区 100% 立体保留**：新增 5 点视口高程极差迟滞决策（`< 35m` 平原城区安全旁路 MapLibre 地形离屏重绘，`>= 50m` 山地/丘陵及宏观视角 100% 完整保留 3D 山体与建筑贴地），消除街景长帧尖刺。
+- **单遍不透明 3D 建筑与精致夜景/卫星光影**：全模式常规态恢复 `fill-extrusion-opacity: 1.0` 单遍 Early-Z 绘制（消除双遍 Depth+Blend GPU 翻倍开销与半透重影），配套分级石材/夜幕建筑色阶与月光漫反射。
+- **无损道路图层合批、单上下文内联星空与清零画布毛玻璃泄漏**：新增纯 Python 样式合批器将碎片化 `transportation:line` 道路图层通过 `match` + 顶层 `interpolate` + `line-sort-key` 无损合批（视觉 100% 等价）；星空迁入 MapLibre 主 WebGL2 上下文并启用 `alpha: false` 硬件零拷贝合成；修复隐藏试穿预览条 `display: none` 并清零画布上方实时 `backdrop-filter` 模糊泄漏。
+- **主线程 DOM 零抖动、Google Earth $C^1$ 惯性手感与无锁瓦片管线**：桌面端停止空转改写隐藏移动端比例尺/指南针，3D 轨道旋转与罗盘拖拽全量合批至 `requestAnimationFrame` 且隔离回流，地图标点启用 `contain: layout style`；拖拽惯性升级缩放自适应 $C^1$ 速度继承（`linearity: 0.48..0.56`）；后端瓦片缓存拆分内存/磁盘锁并实现锁外批量淘汰、512MB 默认上限、冷瓦片后台异步落盘、热命中预计算 ETag 复用、`immutable` 缓存头及 `vector3d`/`night` `.pbf` 邻域预取。
+
+---
+
 ## v1.0.0-beta.2 — 稳定安全加固 × 室内共创引擎 × Apple HIG 同心圆角 × 相片叠堆与 60fps 3D 地球
 
 本版本基于 `v1.0.0-beta.1`（AGPL-3.0）全面升级，聚焦 **命令与群聊隐私安全加固、室内家具交互与星图直达、L1/L2/L3 渐进式共创引擎与 5+1 工具瘦身、可选无状态 MCP 端点、跨生态 5 阶同心圆角几何体系，以及 Apple Photos 相片叠堆与 3D 地球 60fps WebGL2 全栈性能优化**。

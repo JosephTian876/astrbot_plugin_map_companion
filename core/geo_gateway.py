@@ -38,7 +38,14 @@ from .proxy_config import (
     validate_photorealistic_3d_config,
 )
 from .storage import MapStorage
-from .tile_cache import DiskMemoryTileCache, FORBIDDEN_CACHE_SUBSTRINGS, assert_tos_cacheable
+from .style_optimizer import consolidate_transportation_layers
+from .tile_cache import (
+    DEFAULT_DISK_CACHE_MAX_MB,
+    MAX_DISK_CACHE_CAP_MB,
+    DiskMemoryTileCache,
+    FORBIDDEN_CACHE_SUBSTRINGS,
+    assert_tos_cacheable,
+)
 from .world_models import PlaceNode
 
 logger = logging.getLogger(__name__)
@@ -585,8 +592,12 @@ class GeoGateway:
         if not isinstance(cache_root, (str, Path)) or not str(cache_root):
             cache_root = Path(storage.db_path).parent
         cache_dir = Path(cache_root).resolve() / "tile_cache"
-        max_disk_mb = min(200, max(8, int(self.config.get("tile_cache_max_mb", 200))))
+        max_disk_mb = min(
+            MAX_DISK_CACHE_CAP_MB,
+            max(8, int(self.config.get("tile_cache_max_mb", DEFAULT_DISK_CACHE_MAX_MB))),
+        )
         self.disk_cache = DiskMemoryTileCache(cache_dir, max_disk_mb=max_disk_mb)
+        self._active_openfreemap_tile_template: str = ""
         self._inflight: dict[str, asyncio.Future[tuple[bytes, str]]] = {}
         self._search_cache: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
         self._wiki_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
@@ -634,7 +645,7 @@ class GeoGateway:
         if any(k in partial for k in ("proxy_url", "http_proxy", "proxy_bypass_domains")):
             self._proxy_probe_cache = None
         if "tile_cache_max_mb" in partial:
-            cap_mb = max(8, min(200, int(partial["tile_cache_max_mb"])))
+            cap_mb = max(8, min(MAX_DISK_CACHE_CAP_MB, int(partial["tile_cache_max_mb"])))
             self.storage.tile_cache_max_mb = cap_mb
             self.disk_cache.set_max_disk_mb(cap_mb)
 
@@ -977,7 +988,7 @@ class GeoGateway:
             if status != 200:
                 raise RuntimeError(f"Upstream tile HTTP {status} for {normalized}/{zi}/{xi}/{yi}")
             eff_ctype = ctype or spec["content_type"]
-            await self.disk_cache.put_async(
+            self.disk_cache.put_mem_and_schedule_disk(
                 disk_key,
                 payload,
                 eff_ctype,
@@ -987,6 +998,31 @@ class GeoGateway:
             return payload, eff_ctype
 
         return await self._coalesced_fetch(f"tile:{disk_key}", _fetch_upstream)
+
+    def get_cached_etag_for_tile(self, source_key: str, z: int, x: int, y: int) -> str | None:
+        """O(1) precomputed ETag lookup for warm RAM tile hits (zero blake2b recomputation)."""
+        try:
+            if str(source_key or "").strip().lower() == "terrain":
+                source_key = "aws_terrarium"
+            normalized = self.assert_cacheable_source(source_key)
+            kind = str(ALLOWED_OPEN_TILE_SOURCES[normalized].get("kind") or "tile")
+            disk_key = self._disk_cache_key(normalized, int(z), int(x), int(y), kind=kind)
+            return self.disk_cache.get_mem_etag(disk_key)
+        except Exception:
+            return None
+
+    def get_cached_etag_for_proxy_url(self, target_url: str) -> str | None:
+        """O(1) precomputed ETag lookup for warm RAM proxy hits (zero blake2b recomputation)."""
+        clean_url = (target_url or "").strip()
+        if not clean_url:
+            return None
+        if " " in clean_url and not any(ord(ch) < 32 or ord(ch) == 127 or ch in ("\t", "\r", "\n") for ch in clean_url):
+            _parsed = urlparse(clean_url)
+            if _parsed.scheme and _parsed.netloc and " " not in _parsed.netloc and " " in (_parsed.path or ""):
+                clean_url = urlunparse(_parsed._replace(path=_parsed.path.replace(" ", "%20")))
+        is_terrain = "/elevation-tiles-prod/terrarium/" in clean_url.lower()
+        cache_key = f"terrain:proxy:{clean_url}" if is_terrain else f"proxy:{clean_url}"
+        return self.disk_cache.get_mem_etag(cache_key)
 
     @staticmethod
     def compute_neighbor_tiles(
@@ -1042,6 +1078,11 @@ class GeoGateway:
         - Enforces per-provider cooldown & 10s sliding window rate limit.
         """
         raw_provider = str(provider or "").strip()
+        low_provider = raw_provider.lower()
+        if low_provider in ("openfreemap_vector", "vector3d"):
+            return self._schedule_openfreemap_vector_prefetch(
+                z, x, y, wait_for_completion=wait_for_completion
+            )
         if raw_provider == "terrain":
             raw_provider = "aws_terrarium"
         elif raw_provider == "esri_imagery":
@@ -1163,8 +1204,137 @@ class GeoGateway:
                 pass
         return summary
 
+    def _schedule_openfreemap_vector_prefetch(
+        self,
+        z: int,
+        x: int,
+        y: int,
+        *,
+        wait_for_completion: bool = False,
+    ) -> dict[str, Any] | Awaitable[dict[str, Any]]:
+        """Rate-limited 1-ring neighborhood `.pbf` prefetch for OpenFreeMap vector3d/night tiles."""
+        zi, xi, yi = int(z), int(x), int(y)
+        if zi < 0 or zi > 20 or xi < 0 or yi < 0 or xi >= (1 << zi) or yi >= (1 << zi):
+            raise ValueError(f"Tile coordinates out of range: z={zi}, x={xi}, y={yi}")
+        template = str(self._active_openfreemap_tile_template or "").strip()
+        if not template or "{z}" not in template or "{x}" not in template or "{y}" not in template:
+            res_skip: dict[str, Any] = {
+                "ok": True,
+                "provider": "openfreemap_vector",
+                "z": zi,
+                "x": xi,
+                "y": yi,
+                "scheduled": 0,
+                "prefetched": 0,
+                "already_cached": 0,
+                "neighbors_checked": 0,
+                "skipped": True,
+                "reason": "no_active_template",
+                "rate_limited": False,
+                "persist_disk": True,
+            }
+            if wait_for_completion:
+                async def _noop_skip() -> dict[str, Any]:
+                    return res_skip
+                return _noop_skip()
+            return res_skip
+
+        # OpenFreeMap vector tiles clamp at maxzoom=14; overzoomed z15..18 map cleanly to their z14 parent tile.
+        eff_z = min(zi, 14)
+        shift = zi - eff_z
+        eff_x = xi >> shift
+        eff_y = yi >> shift
+        neighbors = self.compute_neighbor_tiles(
+            eff_z, eff_x, eff_y, max_z=14, max_neighbors=self._prefetch_max_neighbors
+        )
+
+        now = time.monotonic()
+        self._prefetch_window_hits = [ts for ts in self._prefetch_window_hits if (now - ts) < 10.0]
+        last_src = self._prefetch_last_by_source.get("openfreemap_vector", -1e9)
+        if (
+            (now - last_src) < self._prefetch_min_interval_sec
+            or len(self._prefetch_window_hits) >= self._prefetch_max_per_10s
+        ):
+            res_rl: dict[str, Any] = {
+                "ok": True,
+                "provider": "openfreemap_vector",
+                "z": eff_z,
+                "x": eff_x,
+                "y": eff_y,
+                "scheduled": 0,
+                "prefetched": 0,
+                "already_cached": 0,
+                "neighbors_checked": len(neighbors),
+                "rate_limited": True,
+                "persist_disk": True,
+            }
+            if wait_for_completion:
+                async def _noop_rl() -> dict[str, Any]:
+                    return res_rl
+                return _noop_rl()
+            return res_rl
+
+        to_fetch_urls: list[str] = []
+        already_cached = 0
+        for nz, nx, ny in neighbors:
+            u = template.replace("{z}", str(nz)).replace("{x}", str(nx)).replace("{y}", str(ny))
+            if self.disk_cache.get_mem(f"proxy:{u}") is not None:
+                already_cached += 1
+                continue
+            to_fetch_urls.append(u)
+
+        self._prefetch_last_by_source["openfreemap_vector"] = now
+        self._prefetch_window_hits.append(now)
+
+        summary: dict[str, Any] = {
+            "ok": True,
+            "provider": "openfreemap_vector",
+            "z": eff_z,
+            "x": eff_x,
+            "y": eff_y,
+            "scheduled": len(to_fetch_urls),
+            "prefetched": len(to_fetch_urls),
+            "already_cached": already_cached,
+            "neighbors_checked": len(neighbors),
+            "rate_limited": False,
+            "persist_disk": True,
+        }
+
+        async def _warm_vec_batch() -> dict[str, Any]:
+            if not to_fetch_urls:
+                return summary
+            sem = asyncio.Semaphore(4)
+            warmed = 0
+
+            async def _warm_one(url: str) -> None:
+                nonlocal warmed
+                async with sem:
+                    try:
+                        await self.fetch_allowlisted_proxy_url(url)
+                        warmed += 1
+                    except Exception:
+                        pass
+
+            await asyncio.gather(*(_warm_one(u) for u in to_fetch_urls))
+            return {**summary, "prefetched": warmed}
+
+        if wait_for_completion:
+            return _warm_vec_batch()
+        if to_fetch_urls:
+            try:
+                loop = asyncio.get_running_loop()
+                task: asyncio.Task[Any] = loop.create_task(
+                    _warm_vec_batch(),
+                    name=f"map_prefetch_ofm_{eff_z}_{eff_x}_{eff_y}",
+                )
+                self._prefetch_tasks.add(task)
+                task.add_done_callback(self._prefetch_tasks.discard)
+            except RuntimeError:
+                pass
+        return summary
+
     async def shutdown_prefetch(self) -> None:
-        """Cancel any in-flight background tile prefetch tasks cleanly."""
+        """Cancel any in-flight background tile prefetch tasks and flush pending disk writes cleanly."""
         tasks = list(self._prefetch_tasks)
         self._prefetch_tasks.clear()
         for t in tasks:
@@ -1172,6 +1342,7 @@ class GeoGateway:
                 t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self.disk_cache.flush_pending_writes()
 
     async def fetch_allowlisted_proxy_url(self, target_url: str) -> tuple[bytes, str]:
         """SSRF-safe allowlisted tile/style URL proxy backed by persistent Disk+Memory LRU cache."""
@@ -1199,17 +1370,24 @@ class GeoGateway:
         parsed_initial = urlparse(clean_url)
         clean_path_initial = (parsed_initial.path or "").rstrip("/").lower()
         preserve_raw_gzip = clean_path_initial.endswith(".pbf")
+        is_vector_tile = preserve_raw_gzip
         is_sprite_asset = "/sprites/" in clean_path_initial and clean_path_initial.endswith((".json", ".png"))
 
         async def _fetch_upstream() -> tuple[bytes, str]:
-            max_attempts = 2 if (is_sprite_asset or clean_path_initial.endswith(".json") or "/styles/" in clean_path_initial) else 1
+            if is_vector_tile:
+                max_attempts = 3
+            elif is_sprite_asset or clean_path_initial.endswith(".json") or "/styles/" in clean_path_initial:
+                max_attempts = 2
+            else:
+                max_attempts = 1
             last_exc: Exception | None = None
             status, payload, ctype = 0, b"", ""
             for attempt in range(max_attempts):
+                req_timeout = (10.0 + attempt * 2.5) if is_vector_tile else (8.0 if attempt == 0 else 10.0)
                 fetch_kwargs: dict[str, Any] = {
                     "proxy_url": self._effective_proxy_url(),
                     "bypass_domains": self._bypass_domains(),
-                    "timeout_seconds": 8.0 if attempt == 0 else 10.0,
+                    "timeout_seconds": req_timeout,
                     "max_bytes": 4 * 1024 * 1024,
                     "allow_allowlisted_redirects": True,
                 }
@@ -1230,7 +1408,7 @@ class GeoGateway:
                 except Exception as exc:
                     last_exc = exc
                 if attempt + 1 < max_attempts:
-                    await asyncio.sleep(0.35)
+                    await asyncio.sleep(0.25 * (attempt + 1) if is_vector_tile else 0.35)
             if last_exc is not None:
                 raise last_exc
             if status != 200:
@@ -1272,7 +1450,7 @@ class GeoGateway:
                 ttl = 14 * 86400
             else:
                 ttl = 7 * 86400
-            await self.disk_cache.put_async(
+            self.disk_cache.put_mem_and_schedule_disk(
                 cache_key,
                 payload,
                 eff_ctype,
@@ -1731,8 +1909,8 @@ class GeoGateway:
         style["sky"] = self._build_sky_config(theme_id, satellite=False, night=is_night)
         style["light"] = {
             "anchor": "viewport",
-            "color": "#a2c0f5" if (is_night or eff_theme == "starlight_blueprint") else "#f7f1e6",
-            "intensity": 0.24 if is_night else 0.32,
+            "color": "#a8c7fa" if (is_night or eff_theme == "starlight_blueprint") else "#f7f1e6",
+            "intensity": 0.28 if is_night else 0.32,
             "position": [1.2, 210, 42],
         }
 
@@ -1761,6 +1939,15 @@ class GeoGateway:
                 tilejson = resolved_sources[src_id]
                 merged = {k: v for k, v in src_def.items() if k != "url"}
                 if isinstance(tilejson.get("tiles"), list):
+                    for raw_u in tilejson["tiles"]:
+                        if (
+                            isinstance(raw_u, str)
+                            and raw_u.startswith("https://tiles.openfreemap.org/")
+                            and "{z}" in raw_u
+                            and raw_u.lower().endswith(".pbf")
+                        ):
+                            self._active_openfreemap_tile_template = raw_u
+                            break
                     merged["tiles"] = [
                         self._proxy_url_for(u, tile_base_url) for u in tilejson["tiles"] if isinstance(u, str)
                     ]
@@ -1775,6 +1962,15 @@ class GeoGateway:
                 if isinstance(src_def.get("url"), str) and src_def["url"].startswith("https://"):
                     src_def["url"] = self._proxy_url_for(src_def["url"], tile_base_url)
                 if isinstance(src_def.get("tiles"), list):
+                    for raw_u in src_def["tiles"]:
+                        if (
+                            isinstance(raw_u, str)
+                            and raw_u.startswith("https://tiles.openfreemap.org/")
+                            and "{z}" in raw_u
+                            and raw_u.lower().endswith(".pbf")
+                        ):
+                            self._active_openfreemap_tile_template = raw_u
+                            break
                     src_def["tiles"] = [
                         self._proxy_url_for(u, tile_base_url) for u in src_def["tiles"] if isinstance(u, str)
                     ]
@@ -1850,11 +2046,11 @@ class GeoGateway:
                 ["linear"],
                 ["coalesce", ["get", "render_height"], ["get", "height"], 12],
                 0,
-                "#1d2940" if is_night else tokens["building_base"],
+                "#182338" if is_night else tokens["building_base"],
                 25,
-                "#2d4163" if is_night else tokens["building_mid"],
+                "#2a3f63" if is_night else tokens["building_mid"],
                 80,
-                "#536d94" if is_night else tokens["building_tall"],
+                "#4d6b99" if is_night else tokens["building_tall"],
             ],
             "fill-extrusion-height": [
                 "interpolate",
@@ -1982,6 +2178,8 @@ class GeoGateway:
                     "paint": bldg_paint,
                 },
             )
+
+        layers[:] = consolidate_transportation_layers(layers)
 
         meta = dict(style.get("metadata") or {})
         meta.update(

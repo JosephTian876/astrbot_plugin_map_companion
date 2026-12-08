@@ -12,11 +12,20 @@
  * 5. `setSourceDataIfChanged`：GeoJSON 内容指纹脏检，数据不变时零 `setData()` Worker 往返。
  */
 
+import { probeWebGLSupportCached } from "./webgl-probe.js";
+import { resolveDragPanInertia } from "./map-mobile-gestures.js";
+
 export const TERRAIN_MESH_ENABLE_ZOOM = 6.2;
 export const TERRAIN_MESH_DISABLE_ZOOM = 4.6;
+export const TERRAIN_CITY_RELIEF_CHECK_ZOOM = 13.5;
+export const TERRAIN_RELIEF_DISABLE_M = 35;
+export const TERRAIN_RELIEF_ENABLE_M = 50;
+export const TERRAIN_PROBE_ZOOM = 10;
 export const INTERACTION_SETTLE_MS = 160;
 export const VIEW_HASH_DEBOUNCE_MS = 250;
 export const INTERACTION_PIXEL_RATIO = 1.0;
+export const BUILDING_RETRY_SOURCE_IDS = new Set(["openmaptiles", "mc-sat-ofm-buildings", "companion-basemap"]);
+export const DESKTOP_TILE_CACHE_ZOOM_LEVELS = 10;
 export const WHEEL_NOTCH_ZOOM_SLOW = 0.34;
 export const WHEEL_NOTCH_ZOOM_FAST = 0.72;
 export const WHEEL_SPRING_STIFFNESS = 6.5;
@@ -50,12 +59,237 @@ export function configureMapLibreWorkerPool(lib, { budget = null, nav = typeof n
   return count;
 }
 
-// ==================== 2. 地形迟滞回差 & 幂等 setTerrain ====================
+// ==================== 2. 地形迟滞回差、视口高程起伏感知 & 幂等 setTerrain ====================
 
-export function resolveTerrainMeshWanted(zoom, wasActive = false, { enableAt = TERRAIN_MESH_ENABLE_ZOOM, disableAt = TERRAIN_MESH_DISABLE_ZOOM } = {}) {
+/**
+ * 智能 3D 地形网格开关决策（兼顾宏观山脉立体感与平原城区 100% 无损 RTT 旁路）：
+ * - 宏观缩放迟滞：`>= 6.2` 开、`<= 4.6` 关；
+ * - 城市街景缩放 (`z >= 13.5`) 若已知视口 5 点高程极差 `localReliefM`（且未强制开启地形）：
+ *   * `localReliefM < 35m`（平原城区）→ 返回 `false` 旁路 MapLibre RTT 离屏重绘（0 视觉损失，消除 100ms 尖刺）；
+ *   * `localReliefM >= 50m`（山地/丘陵/峡谷）→ 返回 `true` 完整保留 3D 山体与建筑贴地；
+ *   * `[35m, 50m)` 迟滞死区维持 `wasActive`，杜绝边界闪烁重建 FBO。
+ */
+export function resolveTerrainMeshWanted(
+  zoom,
+  wasActive = false,
+  {
+    enableAt = TERRAIN_MESH_ENABLE_ZOOM,
+    disableAt = TERRAIN_MESH_DISABLE_ZOOM,
+    localReliefM = null,
+    reliefDisableM = TERRAIN_RELIEF_DISABLE_M,
+    reliefEnableM = TERRAIN_RELIEF_ENABLE_M,
+    cityReliefCheckZoom = TERRAIN_CITY_RELIEF_CHECK_ZOOM,
+    forceTerrainMesh = false,
+  } = {}
+) {
   const z = Number(zoom);
   if (!Number.isFinite(z)) return Boolean(wasActive);
-  return wasActive ? z > disableAt : z >= enableAt;
+  const zoomWanted = wasActive ? z > disableAt : z >= enableAt;
+  if (!zoomWanted) return false;
+  if (forceTerrainMesh || z < cityReliefCheckZoom) return true;
+  if (localReliefM === null || localReliefM === undefined) return true;
+  const relief = Number(localReliefM);
+  if (!Number.isFinite(relief)) return true;
+  if (relief < reliefDisableM) return false;
+  if (relief >= reliefEnableM) return true;
+  return Boolean(wasActive);
+}
+
+export function decodeTerrariumRgbMeters(r, g, b) {
+  return r * 256 + g + b / 256 - 32768;
+}
+
+export function buildViewportReliefSamplePoints(map) {
+  const c = map?.getCenter?.();
+  if (!c || !Number.isFinite(Number(c.lat)) || !Number.isFinite(Number(c.lng))) return [];
+  const lat = clamp(Number(c.lat), -85, 85);
+  const lng = Number(c.lng);
+  let dLat = 0.015;
+  let dLng = 0.015;
+  try {
+    const b = map.getBounds?.();
+    if (b && typeof b.getNorth === "function" && typeof b.getSouth === "function") {
+      const spanLat = Math.abs(Number(b.getNorth()) - Number(b.getSouth()));
+      const spanLng = Math.abs(Number(b.getEast()) - Number(b.getWest()));
+      if (Number.isFinite(spanLat) && spanLat > 0) dLat = clamp(spanLat * 0.32, 0.004, 0.045);
+      if (Number.isFinite(spanLng) && spanLng > 0) dLng = clamp(spanLng * 0.32, 0.004, 0.045);
+    }
+  } catch (_) {}
+  const wrapLng = (x) => ((((x + 180) % 360) + 360) % 360) - 180;
+  return [
+    [wrapLng(lng), lat],
+    [wrapLng(lng - dLng), clamp(lat - dLat, -85, 85)],
+    [wrapLng(lng + dLng), clamp(lat - dLat, -85, 85)],
+    [wrapLng(lng - dLng), clamp(lat + dLat, -85, 85)],
+    [wrapLng(lng + dLng), clamp(lat + dLat, -85, 85)],
+  ];
+}
+
+function lngLatToTilePixel(lng, lat, z, tileSize = 256) {
+  const n = Math.pow(2, z);
+  const clampedLat = clamp(lat, -85.05112878, 85.05112878);
+  const rad = (clampedLat * Math.PI) / 180;
+  const fx = (((lng + 180) / 360) * n) % n;
+  const normFx = fx < 0 ? fx + n : fx;
+  const fy = ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n;
+  const tx = Math.floor(normFx);
+  const ty = clamp(Math.floor(fy), 0, n - 1);
+  const px = clamp(Math.floor((normFx - tx) * tileSize), 0, tileSize - 1);
+  const py = clamp(Math.floor((fy - ty) * tileSize), 0, tileSize - 1);
+  return { z, x: tx, y: ty, px, py };
+}
+
+export function sampleCachedDemElevationMeters(map, lng, lat, sourceId = "world-terrain-dem") {
+  const tm = map?.style?.tileManagers?.[sourceId] || map?.style?.sourceCaches?.[sourceId];
+  if (!tm) return null;
+  const candidates = [];
+  const inView = tm._inViewTiles;
+  if (inView && typeof inView.getAllIds === "function") {
+    for (const id of inView.getAllIds()) {
+      const tile = inView.getTileById?.(id);
+      if (tile?.dem && typeof tile.dem.get === "function" && tile.tileID?.canonical) candidates.push(tile);
+    }
+  }
+  const cacheMap = tm._tileCache?.data;
+  if (cacheMap && typeof cacheMap.values === "function") {
+    for (const arr of cacheMap.values()) {
+      const list = Array.isArray(arr) ? arr : [arr];
+      for (const item of list) {
+        const tile = item?.value || item;
+        if (tile?.dem && typeof tile.dem.get === "function" && tile.tileID?.canonical) candidates.push(tile);
+      }
+    }
+  }
+  let bestZ = -1;
+  let bestVal = null;
+  for (const tile of candidates) {
+    const can = tile.tileID.canonical;
+    if (can.z < bestZ) continue;
+    const dim = Number(tile.dem.dim) || 256;
+    const pos = lngLatToTilePixel(lng, lat, can.z, dim);
+    if (pos.x !== can.x || pos.y !== can.y) continue;
+    try {
+      const v = Number(tile.dem.get(pos.px, pos.py));
+      if (Number.isFinite(v) && v > -12000 && v < 10000) {
+        bestZ = can.z;
+        bestVal = v;
+      }
+    } catch (_) {}
+  }
+  return bestVal;
+}
+
+/** 同步采样当前视口 5 点无夸张高程极差（m）；优先 `queryTerrainElevation`，地形关闭态直读已缓存 DEM 瓦片。 */
+export function sampleViewportElevationRelief(map, { sourceId = "world-terrain-dem" } = {}) {
+  const pts = buildViewportReliefSamplePoints(map);
+  if (!pts.length) return null;
+  const hasLiveTerrain = Boolean(map?.getTerrain?.());
+  const vals = [];
+  for (const pt of pts) {
+    let v = null;
+    if (hasLiveTerrain && typeof map.queryTerrainElevation === "function") {
+      try {
+        const q = map.queryTerrainElevation(pt, { exaggerated: false });
+        if (Number.isFinite(Number(q))) v = Number(q);
+      } catch (_) {}
+    }
+    if (v === null) v = sampleCachedDemElevationMeters(map, pt[0], pt[1], sourceId);
+    if (v !== null && Number.isFinite(v)) vals.push(v);
+  }
+  if (vals.length < 3) return null;
+  let minM = Infinity;
+  let maxM = -Infinity;
+  for (const v of vals) {
+    if (v < minM) minM = v;
+    if (v > maxM) maxM = v;
+  }
+  return { reliefM: Number((maxM - minM).toFixed(2)), minM, maxM, samples: vals.length };
+}
+
+const _terrariumProbeCache = new Map();
+const _terrariumProbeInflight = new Map();
+
+function viewportReliefCellKey(map) {
+  const c = map?.getCenter?.();
+  if (!c || !Number.isFinite(Number(c.lat)) || !Number.isFinite(Number(c.lng))) return "";
+  const t = lngLatToTilePixel(Number(c.lng), Number(c.lat), TERRAIN_PROBE_ZOOM, 256);
+  return `${t.z}/${t.x}/${t.y}`;
+}
+
+async function probeViewportReliefAsync(map, cellKey, { sourceId = "world-terrain-dem" } = {}) {
+  if (!cellKey || typeof fetch !== "function") return null;
+  if (_terrariumProbeCache.has(cellKey)) return _terrariumProbeCache.get(cellKey);
+  if (_terrariumProbeInflight.has(cellKey)) return _terrariumProbeInflight.get(cellKey);
+  const src = map?.getStyle?.()?.sources?.[sourceId];
+  const tpl = Array.isArray(src?.tiles) ? src.tiles[0] : "";
+  if (!tpl || !/^https?:\/\//i.test(tpl)) return null;
+  const pts = buildViewportReliefSamplePoints(map);
+  if (!pts.length) return null;
+  const [zStr, xStr, yStr] = cellKey.split("/");
+  const url = tpl.replace("{z}", zStr).replace("{x}", xStr).replace("{y}", yStr);
+  const task = (async () => {
+    try {
+      const resp = await fetch(url, { credentials: "same-origin" });
+      if (!resp || !resp.ok) return null;
+      const blob = await resp.blob();
+      if (typeof createImageBitmap !== "function") return null;
+      const bmp = await createImageBitmap(blob);
+      try {
+        const w = bmp.width || 256;
+        const h = bmp.height || 256;
+        let ctx = null;
+        if (typeof OffscreenCanvas === "function") {
+          ctx = new OffscreenCanvas(w, h).getContext("2d", { willReadFrequently: true });
+        } else if (typeof document !== "undefined") {
+          const cv = document.createElement("canvas");
+          cv.width = w; cv.height = h;
+          ctx = cv.getContext("2d", { willReadFrequently: true });
+        }
+        if (!ctx) return null;
+        ctx.drawImage(bmp, 0, 0, w, h);
+        const data = ctx.getImageData(0, 0, w, h).data;
+        const vals = [];
+        for (const [lng, lat] of pts) {
+          const tp = lngLatToTilePixel(lng, lat, TERRAIN_PROBE_ZOOM, w);
+          const px = tp.x === Number(xStr) ? tp.px : clamp(tp.x < Number(xStr) ? 0 : w - 1, 0, w - 1);
+          const py = tp.y === Number(yStr) ? tp.py : clamp(tp.y < Number(yStr) ? 0 : h - 1, 0, h - 1);
+          const idx = (py * w + px) * 4;
+          vals.push(decodeTerrariumRgbMeters(data[idx], data[idx + 1], data[idx + 2]));
+        }
+        const reliefM = Number((Math.max(...vals) - Math.min(...vals)).toFixed(2));
+        if (_terrariumProbeCache.size >= 32) _terrariumProbeCache.delete(_terrariumProbeCache.keys().next().value);
+        _terrariumProbeCache.set(cellKey, reliefM);
+        return reliefM;
+      } finally {
+        bmp.close?.();
+      }
+    } catch (_) {
+      return null;
+    } finally {
+      _terrariumProbeInflight.delete(cellKey);
+    }
+  })();
+  _terrariumProbeInflight.set(cellKey, task);
+  return task;
+}
+
+/** Google Earth 级单遍不透明 3D 建筑材质色阶（零半透双遍 Depth+Blend 开销，卫星/夜景依旧精致通透）。 */
+export function buildSatellite3dBuildingPaint(layerMode = "satellite") {
+  const isNight = layerMode === "night";
+  return {
+    "fill-extrusion-color": [
+      "interpolate",
+      ["linear"],
+      ["coalesce", ["get", "render_height"], ["get", "height"], 14],
+      0, isNight ? "#182338" : "#b8bec8",
+      25, isNight ? "#2a3f63" : "#cfd6e0",
+      80, isNight ? "#4d6b99" : "#e3e8f0",
+    ],
+    "fill-extrusion-height": ["coalesce", ["get", "render_height"], ["get", "height"], 14],
+    "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0],
+    "fill-extrusion-opacity": 1.0,
+    "fill-extrusion-vertical-gradient": true,
+  };
 }
 
 const terrainKey = (spec) => (spec && spec.source ? `${spec.source}|${Number(spec.exaggeration ?? 1)}` : "off");
@@ -91,6 +325,152 @@ export function setSourceDataIfChanged(map, sourceId, data, memo = null) {
 }
 
 // ==================== 4. 交互态控制器 & 无感动态 DPR ====================
+
+/**
+ * 桌面硬件加速 GPU 默认禁用拖拽/缩放期降分辨率（彻底消除拖动发糊），保持原生高清 DPR；
+ * 仅在显式开启、软渲染器、极简性能模式或低内存移动端（<=4GB）时启用交互降 DPR。
+ */
+export function shouldUseInteractionDynamicDpr({
+  budget = null,
+  isMobile = undefined,
+  lowMemory = undefined,
+  isLite = false,
+  softwareGpu = undefined,
+  renderTier = "full",
+  configFlag = undefined,
+  perfFlag = undefined,
+} = {}) {
+  if (renderTier === "flat") return false;
+  if (configFlag === false || perfFlag === false) return false;
+  if (configFlag === true || perfFlag === true) return true;
+  const effMobile = isMobile !== undefined ? Boolean(isMobile) : Boolean(budget?.isMobile);
+  const effLowMem = lowMemory !== undefined ? Boolean(lowMemory) : Boolean(budget?.lowMemory);
+  let effSoftGpu = softwareGpu;
+  if (effSoftGpu === undefined) {
+    try { effSoftGpu = Boolean(probeWebGLSupportCached?.()?.softwareGpu); } catch (_) { effSoftGpu = false; }
+  }
+  return Boolean(effSoftGpu || isLite || (effMobile && effLowMem));
+}
+
+/**
+ * 3D 矢量建筑瓦片偶发失败自动退避补齐控制器：
+ * MapLibre v5 遇到单张 z14 .pbf 偶发 502/超时后会将瓦片永久置为 errored（导致画面出现矩形缺块）；
+ * 本控制器对可重试错误执行有界指数退避原地 `_reloadTile` 并在相机静止时自动巡检补齐。
+ */
+export function createErroredTileRetryController(map, {
+  maxRetries = 3,
+  baseDelayMs = 450,
+  sourceIds = BUILDING_RETRY_SOURCE_IDS,
+  schedule = (fn, ms) => setTimeout(fn, ms),
+  cancel = (id) => clearTimeout(id),
+} = {}) {
+  if (!map) return null;
+  const attempts = new Map();
+  const timers = new Map();
+  let destroyed = false;
+
+  const getTileManager = (srcId) => map.style?.tileManagers?.[srcId] || map.style?.sourceCaches?.[srcId] || null;
+  const tileKeyOf = (tile) => {
+    const k = tile?.tileID?.key ?? tile?.uid ?? "";
+    return k !== "" ? String(k) : "";
+  };
+  const isTrackedSource = (srcId) => {
+    if (!srcId) return false;
+    if (sourceIds.has(srcId)) return true;
+    const tm = getTileManager(srcId);
+    return tm?.getSource?.()?.type === "vector";
+  };
+  const isPermanentStatus = (err) => {
+    const s = Number(err?.status ?? err?.statusCode);
+    if (s === 400 || s === 401 || s === 403 || s === 404) return true;
+    const msg = String(err?.message || "");
+    return /\b(400|401|403|404)\b/i.test(msg);
+  };
+  const reloadTileInPlace = (srcId, rawKey) => {
+    if (destroyed) return false;
+    const tm = getTileManager(srcId);
+    if (!tm || typeof tm._reloadTile !== "function") return false;
+    const inView = tm._inViewTiles;
+    const lookupKey = inView?.getTileById?.(rawKey) ? rawKey : (inView?.getTileById?.(Number(rawKey)) ? Number(rawKey) : rawKey);
+    const tile = inView?.getTileById?.(lookupKey);
+    if (!tile || tile.state === "loaded" || tile.state === "loading") return false;
+    try {
+      tm._reloadTile(lookupKey, "reloading");
+      map.triggerRepaint?.();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+  const scheduleRetry = (srcId, rawKey) => {
+    if (destroyed || !srcId || !rawKey) return false;
+    const mapKey = `${srcId}:${rawKey}`;
+    if (timers.has(mapKey)) return true;
+    const prev = attempts.get(mapKey) || 0;
+    if (prev >= maxRetries) return false;
+    const nextAttempt = prev + 1;
+    attempts.set(mapKey, nextAttempt);
+    const delay = Math.max(0, baseDelayMs * Math.pow(2, prev));
+    const tid = schedule(() => {
+      timers.delete(mapKey);
+      reloadTileInPlace(srcId, rawKey);
+    }, delay);
+    timers.set(mapKey, tid);
+    return true;
+  };
+
+  return {
+    onTileError(ev) {
+      if (destroyed || !ev?.tile) return false;
+      const srcId = String(ev.sourceId || "");
+      if (!isTrackedSource(srcId) || isPermanentStatus(ev.error)) return false;
+      const key = tileKeyOf(ev.tile);
+      return scheduleRetry(srcId, key);
+    },
+    onTileLoaded(ev) {
+      const srcId = String(ev?.sourceId || "");
+      const key = tileKeyOf(ev?.tile);
+      if (!srcId || !key) return;
+      const mapKey = `${srcId}:${key}`;
+      if (ev?.tile?.state === "loaded") {
+        attempts.delete(mapKey);
+        if (timers.has(mapKey)) { try { cancel(timers.get(mapKey)); } catch (_) {} timers.delete(mapKey); }
+      }
+    },
+    healVisibleErroredTiles() {
+      if (destroyed) return 0;
+      const managers = map.style?.tileManagers || map.style?.sourceCaches;
+      if (!managers || typeof managers !== "object") return 0;
+      let healed = 0;
+      for (const [srcId, tm] of Object.entries(managers)) {
+        if (!tm || !isTrackedSource(srcId) || typeof tm._reloadTile !== "function") continue;
+        const ids = tm._inViewTiles?.getAllIds?.();
+        if (!ids) continue;
+        for (const id of ids) {
+          const tile = tm._inViewTiles.getTileById?.(id);
+          if (!tile) continue;
+          if (tile.state === "errored" || tile.state === "unloaded") {
+            const mapKey = `${srcId}:${String(id)}`;
+            if (timers.has(mapKey)) continue;
+            const prev = attempts.get(mapKey) || 0;
+            if (prev >= maxRetries) continue;
+            attempts.set(mapKey, prev + 1);
+            if (reloadTileInPlace(srcId, id)) healed += 1;
+          }
+        }
+      }
+      return healed;
+    },
+    getAttemptCount: (srcId, key) => attempts.get(`${srcId}:${key}`) || 0,
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      for (const tid of timers.values()) { try { cancel(tid); } catch (_) {} }
+      timers.clear();
+      attempts.clear();
+    },
+  };
+}
 
 /**
  * 静默切换像素比：MapLibre `resize()` 在非 `_moving` 态会 `stop()` 掉进行中的手势并补发
@@ -422,12 +802,42 @@ export function createStreamProgressController({
   return { update, cleanup: () => { clearTimer(); dismissStallToast(); } };
 }
 
-/** 按迟滞回差幂等同步 3D 地形网格与山体阴影可见性，同态绝不重复触发 MapLibre Terrain 重建。 */
+/** 按缩放迟滞 + 视口高程起伏感知幂等同步 3D 地形网格与山体阴影可见性，平原城区零 RTT 重绘，山区 100% 保留 3D 山脉。 */
 export function applyTerrainStateForEngine(engine, map, { isMapStyleAlive }) {
   if (!map || !engine.mlReady || engine._webglContextLost || !isMapStyleAlive(map)) return;
   const z = map.getZoom?.() ?? 2;
   const terrainAllowed = Boolean(engine.terrainEnabled && !engine.terrainDegraded && map.getSource("world-terrain-dem"));
-  const meshActive = terrainAllowed && engine.renderTier !== "flat" && resolveTerrainMeshWanted(z, engine._terrainMeshActive);
+  let localReliefM = null;
+  if (terrainAllowed && engine.renderTier !== "flat" && !engine.forceTerrainMesh && z >= TERRAIN_CITY_RELIEF_CHECK_ZOOM) {
+    const cellKey = viewportReliefCellKey(map);
+    const sampled = sampleViewportElevationRelief(map);
+    if (sampled) {
+      engine._lastViewportReliefM = sampled.reliefM;
+      engine._lastReliefCellKey = cellKey;
+      localReliefM = sampled.reliefM;
+    } else if (cellKey && engine._lastReliefCellKey === cellKey && Number.isFinite(engine._lastViewportReliefM)) {
+      localReliefM = engine._lastViewportReliefM;
+    } else if (cellKey && _terrariumProbeCache.has(cellKey)) {
+      localReliefM = _terrariumProbeCache.get(cellKey);
+      engine._lastViewportReliefM = localReliefM;
+      engine._lastReliefCellKey = cellKey;
+    } else if (cellKey) {
+      engine._lastViewportReliefM = null;
+      engine._lastReliefCellKey = cellKey;
+      probeViewportReliefAsync(map, cellKey).then((val) => {
+        if (val === null || map !== engine.mlMap || engine._lastReliefCellKey !== cellKey) return;
+        engine._lastViewportReliefM = val;
+        engine._applyTerrainState?.();
+      }).catch(() => {});
+    }
+  }
+  const meshActive =
+    terrainAllowed &&
+    engine.renderTier !== "flat" &&
+    resolveTerrainMeshWanted(z, engine._terrainMeshActive, {
+      localReliefM,
+      forceTerrainMesh: Boolean(engine.forceTerrainMesh),
+    });
   engine._terrainMeshActive = meshActive;
   try {
     applyTerrainIfChanged(map, meshActive ? { source: "world-terrain-dem", exaggeration: 1.35 } : null, (engine._terrainMemo ||= {}));
@@ -441,21 +851,31 @@ export function applyTerrainStateForEngine(engine, map, { isMapStyleAlive }) {
   }
 }
 
-/** 相机静止 160ms 后统一结算：延迟浮层、地形迟滞切换、太阳光照、地标可见性与邻域预取。 */
+/** 相机静止 160ms 后统一结算：延迟浮层、地形起伏感知迟滞切换、太阳光照、地标可见性与邻域预取。 */
 export function runMapSettledTasks(engine, map, { isMapStyleAlive, applyZoomMarkerVisibility }) {
   if (!map || map !== engine.mlMap || engine._webglContextLost || !engine.mlReady || !isMapStyleAlive(map)) return;
   if (engine._deferredOverlaySync) {
     engine._deferredOverlaySync = false;
     engine._syncMapLibreOverlays();
   }
-  if (resolveTerrainMeshWanted(map.getZoom?.(), engine._terrainMeshActive) !== engine._terrainMeshActive) {
+  const z = map.getZoom?.();
+  if (Number.isFinite(Number(z)) && typeof map.dragPan?.enable === "function") {
+    const prevInertiaZ = engine._lastDragPanInertiaZoom;
+    if (!Number.isFinite(prevInertiaZ) || Math.abs(Number(z) - prevInertiaZ) >= 0.75) {
+      engine._lastDragPanInertiaZoom = Number(z);
+      try { map.dragPan.enable(resolveDragPanInertia(Number(z))); } catch (_) {}
+    }
+  }
+  const prevTerrainActive = Boolean(engine._terrainMeshActive);
+  if (z >= TERRAIN_CITY_RELIEF_CHECK_ZOOM || resolveTerrainMeshWanted(z, prevTerrainActive) !== prevTerrainActive) {
     engine._applyTerrainState();
-    engine._syncRouteOverlays();
+    if (Boolean(engine._terrainMeshActive) !== prevTerrainActive) engine._syncRouteOverlays();
   }
   engine._applySolarLighting();
   applyZoomMarkerVisibility(map, engine.mlLandmarkEntries, engine.mlCityEntries, {
     roleMarker: engine.mlRoleMarker, userMarker: engine.mlUserMarker, selectedPlaceId: engine.state?.selectedPlaceId,
   });
   const c = map.getCenter?.();
-  if (c) engine._tilePrefetcher?.trigger(c.lat, c.lng, map.getZoom());
+  if (c) engine._tilePrefetcher?.trigger(c.lat, c.lng, z);
+  engine._tileRetry?.healVisibleErroredTiles?.();
 }

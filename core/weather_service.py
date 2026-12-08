@@ -141,7 +141,8 @@ _CANONICAL_WEATHER_CODE_META: dict[str, tuple[str, str, int, int]] = {
     # canonical_code -> (normalized_code, icon, representative_wmo, adverse_level)
     "clear": ("clear", "sun", 0, 0),
     "sunny": ("clear", "sun", 0, 0),
-    "mainly_clear": ("clear", "sun", 1, 0),
+    "mainly_clear": ("mostly_clear", "sun", 1, 0),
+    "mostly_clear": ("mostly_clear", "sun", 1, 0),
     "partly_cloudy": ("partly_cloudy", "cloud", 2, 0),
     "cloudy": ("partly_cloudy", "cloud", 2, 0),
     "overcast": ("overcast", "cloud", 3, 0),
@@ -149,9 +150,11 @@ _CANONICAL_WEATHER_CODE_META: dict[str, tuple[str, str, int, int]] = {
     "mist": ("fog", "fog", 45, 1),
     "haze": ("fog", "fog", 45, 1),
     "drizzle": ("rain_light", "rain", 51, 1),
+    "freezing_drizzle": ("sleet", "rain", 56, 2),
     "light_rain": ("rain_light", "rain", 61, 1),
     "rain_light": ("rain_light", "rain", 61, 1),
     "showers": ("rain", "rain", 80, 2),
+    "rain_shower": ("rain", "rain", 80, 2),
     "rain": ("rain", "rain", 63, 2),
     "heavy_rain": ("rain_heavy", "rain", 65, 3),
     "rain_heavy": ("rain_heavy", "rain", 65, 3),
@@ -160,10 +163,12 @@ _CANONICAL_WEATHER_CODE_META: dict[str, tuple[str, str, int, int]] = {
     "light_snow": ("snow_light", "snow", 71, 2),
     "snow_light": ("snow_light", "snow", 71, 2),
     "snow": ("snow", "snow", 73, 2),
+    "snow_shower": ("snow", "snow", 85, 2),
     "heavy_snow": ("snow_heavy", "snow", 75, 3),
     "snow_heavy": ("snow_heavy", "snow", 75, 3),
     "blizzard": ("snow_heavy", "snow", 75, 3),
     "thunderstorm": ("thunderstorm", "storm", 95, 3),
+    "thunder": ("thunderstorm", "storm", 95, 3),
     "storm": ("thunderstorm", "storm", 95, 3),
     "hail": ("thunderstorm", "storm", 96, 3),
     "typhoon": ("thunderstorm", "storm", 99, 3),
@@ -376,8 +381,17 @@ def weather_info_from_host_snapshot(
         or host_weather.get("text")
         or ""
     ).strip()
-    raw_wmo = normalize_wmo_weather_code(host_weather.get("weather_code"))
-    raw_code = str(host_weather.get("code") or host_weather.get("condition_code") or "").strip()
+    raw_wmo = normalize_wmo_weather_code(
+        host_weather.get("weather_code")
+        if host_weather.get("weather_code") is not None
+        else host_weather.get("wmo_code")
+    )
+    raw_code = str(
+        host_weather.get("code")
+        or host_weather.get("condition_code")
+        or host_weather.get("condition_group")
+        or ""
+    ).strip()
     if raw_wmo is None and not raw_code and not condition:
         return None
 

@@ -259,22 +259,27 @@ export function computeTileCoordsFromLatLng(lat, lng, zoom) {
   };
 }
 
-export function mapLayerModeToPrefetchProvider(layerMode) {
+export function mapLayerModeToPrefetchProvider(layerMode, zoom = null) {
   const m = String(layerMode || "").trim().toLowerCase();
   if (m === "satellite") return "esri_imagery";
-  if (m === "night") return "nasa_black_marble";
+  if (m === "night") {
+    const z = Number(zoom);
+    return Number.isFinite(z) && z >= 9 ? "openfreemap_vector" : "nasa_black_marble";
+  }
   if (m === "sentinel2") return "eox_sentinel2";
   if (m === "classic") return "osm";
-  if (m === "vector3d" || m === "openfreemap" || m === "offline" || !m) return null;
+  if (m === "vector3d") return "openfreemap_vector";
+  if (m === "openfreemap" || m === "offline" || !m) return null;
   return null;
 }
 
-const SKIP_PREFETCH_PROVIDERS = new Set(["", "openfreemap", "vector3d", "offline"]);
+const SKIP_PREFETCH_PROVIDERS = new Set(["", "openfreemap", "offline"]);
 export const PREFETCH_PROVIDER_MAX_ZOOM = Object.freeze({
   nasa_black_marble: 8,
   eox_sentinel2: 14,
   esri_imagery: 16,
   osm: 16,
+  openfreemap_vector: 18,
 });
 
 export function createTilePrefetcher({ apiClient, getProvider, isEnabled, debounceMs = 500 } = {}) {
@@ -286,7 +291,7 @@ export function createTilePrefetcher({ apiClient, getProvider, isEnabled, deboun
     if (typeof isEnabled === "function" && !isEnabled()) return;
     if (!Number.isFinite(Number(lat)) || !Number.isFinite(Number(lng))) return;
     const coords = computeTileCoordsFromLatLng(lat, lng, zoom);
-    const provider = typeof getProvider === "function" ? getProvider() : "esri_imagery";
+    const provider = typeof getProvider === "function" ? getProvider(coords.z) : "esri_imagery";
     const normProvider = String(provider || "").trim().toLowerCase();
     if (SKIP_PREFETCH_PROVIDERS.has(normProvider)) return;
     const maxZ = PREFETCH_PROVIDER_MAX_ZOOM[normProvider] ?? 16;

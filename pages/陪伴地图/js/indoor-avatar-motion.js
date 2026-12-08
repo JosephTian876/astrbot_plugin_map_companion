@@ -263,3 +263,15 @@ export function runCompanionWalkAnimation(renderer, pathPts, { speedPxPerSec = 9
     onArrive?.();
   }
 }
+
+export function cancelAvatarWalk(renderer) {
+  if (!renderer || typeof renderer !== "object") return;
+  if (renderer._walkRaf && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(renderer._walkRaf);
+  }
+  renderer._walkRaf = null;
+  if (renderer._walkStepTimer) {
+    clearTimeout(renderer._walkStepTimer);
+    renderer._walkStepTimer = null;
+  }
+}

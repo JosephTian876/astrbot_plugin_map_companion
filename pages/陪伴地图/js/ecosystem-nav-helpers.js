@@ -446,3 +446,145 @@ export function dispatchMemoryGalaxyJump(
   const timeoutP = new Promise((resolve) => { const t = setTimeout(() => resolve(null), 650); t?.unref?.(); });
   return Promise.race([stagedP, timeoutP]).then(runDispatch);
 }
+
+// ==================== 星图 #229 入站深链双模辅助（PluginView context.query + pending_map_intent 120s TTL） ====================
+
+export const PENDING_MAP_INTENT_KEY = "pending_map_intent";
+export const DEFAULT_PENDING_MAP_INTENT_TTL_MS = 120000;
+
+let _safeStorageAdapter = null;
+
+export function registerSafeStorageAdapter(adapter) {
+  if (adapter && typeof adapter.getItem === "function") _safeStorageAdapter = adapter;
+}
+
+export function resolvePluginViewBridge(win = typeof window !== "undefined" ? window : null) {
+  if (!win || typeof win !== "object") return null;
+  if (win.AstrBotPluginView || win.AstrBotPluginPage) return win.AstrBotPluginView || win.AstrBotPluginPage;
+  try {
+    if (win.parent && win.parent !== win && (win.parent.AstrBotPluginView || win.parent.AstrBotPluginPage)) {
+      return win.parent.AstrBotPluginView || win.parent.AstrBotPluginPage;
+    }
+  } catch (_) {}
+  return null;
+}
+
+export function readPluginViewContextQuery(win = typeof window !== "undefined" ? window : null) {
+  const bridge = resolvePluginViewBridge(win);
+  if (!bridge || typeof bridge !== "object") return null;
+  try {
+    const ctx = typeof bridge.getContext === "function" ? bridge.getContext() : bridge.context;
+    const query = ctx && typeof ctx === "object" ? ctx.query : null;
+    return query && typeof query === "object" ? query : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+export function readPendingMapIntent({
+  storage = null,
+  nowMs = Date.now(),
+  ttlMs = DEFAULT_PENDING_MAP_INTENT_TTL_MS,
+  consume = false,
+} = {}) {
+  const effNow = Number.isFinite(nowMs) ? Number(nowMs) : Date.now();
+  const effTtl = Number.isFinite(Number(ttlMs)) ? Math.max(5000, Math.min(600000, Number(ttlMs))) : DEFAULT_PENDING_MAP_INTENT_TTL_MS;
+  const stores = [];
+  if (storage && typeof storage.getItem === "function") stores.push(storage);
+  if (_safeStorageAdapter && !stores.includes(_safeStorageAdapter)) stores.push(_safeStorageAdapter);
+  for (const st of stores) {
+    let raw = null;
+    try { raw = st.getItem(PENDING_MAP_INTENT_KEY); } catch (_) { continue; }
+    if (!raw) continue;
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch (_) {
+      if (consume) { try { st.removeItem?.(PENDING_MAP_INTENT_KEY); } catch (_e) {} }
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object") continue;
+    const exp = Number(parsed.expires_at);
+    const createdAt = Number(parsed.created_at);
+    const expired = (Number.isFinite(exp) && exp > 0 && effNow > exp)
+      || (!Number.isFinite(exp) && Number.isFinite(createdAt) && createdAt > 0 && (effNow - createdAt) > effTtl);
+    if (expired) {
+      try { st.removeItem?.(PENDING_MAP_INTENT_KEY); } catch (_e) {}
+      continue;
+    }
+    if (consume) { try { st.removeItem?.(PENDING_MAP_INTENT_KEY); } catch (_e) {} }
+    return parsed;
+  }
+  return null;
+}
+
+export function consumePendingMapIntent(options = {}) {
+  return readPendingMapIntent({ ...options, consume: true });
+}
+
+function parseKvParams(raw) {
+  const cleaned = String(raw || "").trim().replace(/^[#?]+/, "");
+  return cleaned && cleaned.includes("=") ? new URLSearchParams(cleaned) : new URLSearchParams();
+}
+
+export function parseMapDeepLink({ hash = "", search = "", messageData = null, query = null, pendingIntent = null } = {}) {
+  if (messageData && typeof messageData === "object") {
+    if (String(messageData.kind || "").trim() === "context" && messageData.context?.query) {
+      return parseDeepLinkObject(messageData.context.query);
+    }
+    if (String(messageData.type || "").trim() !== "companion:navigate-map") {
+      return { worldId: "", placeId: "", roomId: "", memoryId: "", hasTarget: false };
+    }
+    return parseDeepLinkObject(messageData);
+  }
+  if (query && typeof query === "object") {
+    const fromQuery = parseDeepLinkObject(query);
+    if (fromQuery.hasTarget) return fromQuery;
+  }
+  if (pendingIntent && typeof pendingIntent === "object") {
+    const fromPending = parseDeepLinkObject(pendingIntent);
+    if (fromPending.hasTarget) return fromPending;
+  }
+  const sp = parseKvParams(search), hp = parseKvParams(hash);
+  const pick = (...keys) => {
+    for (const k of keys) { const v = String(hp.get(k) || "").trim(); if (v) return v; }
+    for (const k of keys) { const v = String(sp.get(k) || "").trim(); if (v) return v; }
+    return "";
+  };
+  const worldId = pick("world", "world_id");
+  const placeId = pick("place", "place_id", "geo_place_id");
+  const placeName = pick("place_name", "geo_place_name");
+  const roomId = pick("room", "room_id");
+  const memoryId = pick("memory", "memory_id");
+  const rawView = pick("view").toLowerCase();
+  const view = ["map", "indoor", "scene"].includes(rawView) ? rawView : "";
+  return {
+    worldId,
+    placeId,
+    ...(placeName ? { placeName } : {}),
+    roomId,
+    memoryId,
+    ...(view ? { view } : {}),
+    hasTarget: Boolean(worldId || placeId || placeName || roomId || memoryId || view),
+  };
+}
+
+export function parseDeepLinkObject(obj) {
+  if (!obj || typeof obj !== "object") {
+    return { worldId: "", placeId: "", roomId: "", memoryId: "", hasTarget: false };
+  }
+  const worldId = String(obj.world_id || obj.worldId || obj.world || "").trim();
+  const placeId = String(obj.place_id || obj.placeId || obj.geo_place_id || obj.geoPlaceId || obj.place || "").trim();
+  const placeName = String(obj.place_name || obj.placeName || obj.geo_place_name || "").trim();
+  const roomId = String(obj.room_id || obj.roomId || obj.room || "").trim();
+  const memoryId = String(obj.memory_id || obj.memoryId || obj.memory || "").trim();
+  const rawView = String(obj.view || "").trim().toLowerCase();
+  const view = ["map", "indoor", "scene"].includes(rawView) ? rawView : "";
+  return {
+    worldId,
+    placeId,
+    ...(placeName ? { placeName } : {}),
+    roomId,
+    memoryId,
+    ...(view ? { view } : {}),
+    hasTarget: Boolean(worldId || placeId || placeName || roomId || memoryId || view),
+  };
+}

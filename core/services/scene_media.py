@@ -133,7 +133,7 @@ class SceneMediaService(SceneSightMixin):
         companion_snapshot: Mapping[str, Any] | None = None,
         now_ts: float | None = None,
     ) -> dict[str, Any]:
-        """Handle Item #4 (``auto_photo_on_arrival``) and Item #5 Lane B (``autonomous_photo_share_mode``).
+        """Handle ``auto_photo_on_arrival`` and proactive autonomous photo sharing (``autonomous_photo_share_mode``).
 
         Strictly gated by objective state ONLY (private scope, real cross-place arrival,
         not sleeping, daily limit, cooldown) — ZERO keyword/regex word-lists!
@@ -171,7 +171,7 @@ class SceneMediaService(SceneSightMixin):
         else:
             out["arrival_photo"] = {"triggered": False, "reason": arrival_reason}
 
-        # 2. Item #5 Lane B: Autonomous Character Photo & Share (default proactive_budget)
+        # 2. Autonomous Character Photo & Share (default proactive_budget)
         binding = self._private_chat_binding_info()
         private_bound = bool(
             self._companion_connected_fn()

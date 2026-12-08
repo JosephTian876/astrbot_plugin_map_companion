@@ -90,6 +90,7 @@ class PresenceItineraryMixin(MapServiceBase):
         deduped, removed = deduplicate_schedule_items(items)
         places_list = self.storage.list_places(world.world_id)
         indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
+        proto_router = self._resolve_routine_prototype_router()
         now = datetime.now(timezone.utc)
         cursor = now + timedelta(minutes=2)
         built_legs: list[dict[str, Any]] = []
@@ -97,7 +98,13 @@ class PresenceItineraryMixin(MapServiceBase):
             raw_status = str(item.get("status") or "").strip().lower()
             if raw_status in ("cancelled", "canceled", "deleted"):
                 continue
-            target, mapped_room_id = map_schedule_item_to_place(item, world, places_list, indoor_spaces)
+            target, mapped_room_id = map_schedule_item_to_place(
+                item,
+                world,
+                places_list,
+                indoor_spaces,
+                prototype_router=proto_router,
+            )
             if target is None:
                 continue
             raw_start = str(item.get("start") or item.get("start_at") or item.get("planned_depart_at") or "").strip()

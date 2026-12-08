@@ -490,7 +490,9 @@ def extract_structured_life_signals(snapshot: Mapping[str, Any] | None) -> Struc
             if k in snapshot and snapshot[k] not in (None, "")
         }
         timezone_policy = _shallow_copy_mapping(spread_tz) if (
-            spread_tz.get("timezone_mode") or spread_tz.get("effective_role_timezone")
+            spread_tz.get("timezone_mode")
+            or spread_tz.get("effective_role_timezone")
+            or spread_tz.get("effective_timezone")
         ) else {}
 
     mood_obj = snapshot.get("mood") if isinstance(snapshot.get("mood"), Mapping) else {}
@@ -603,7 +605,15 @@ def _extract_host_live_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     cal_detail = str(act_cal.get("detail") or "").strip()
     cal_presence = str(act_cal.get("presence") or "").strip()
     mood_summary = str(rs.get("mood_summary") or "").strip()
-    has_signal = bool(location or busy or cal_title or cal_detail or cal_presence)
+    has_structured_spatial = bool(
+        str(rs.get("room_category") or "").strip()
+        or str(rs.get("outing_kind") or "").strip()
+        or str(rs.get("activity_kind") or "").strip()
+        or str(act_cal.get("room_category") or "").strip()
+        or str(act_cal.get("outing_kind") or "").strip()
+        or str(act_cal.get("activity_kind") or "").strip()
+    )
+    has_signal = bool(location or busy or cal_title or cal_detail or cal_presence or has_structured_spatial)
     return {
         "has_signal": has_signal,
         "location": location[:120],
@@ -686,41 +696,46 @@ def classify_routine_intent(
             structured=True,
         )
 
-    # Extract structured enums (checking top-level, active_calendar_item, and nested schedule/activity dicts)
+    # Extract structured enums (checking top-level, active_calendar_item, role_state, and nested schedule/activity dicts)
     nested_sched = snapshot.get("active_schedule") if isinstance(snapshot.get("active_schedule"), Mapping) else {}
     nested_act = snapshot.get("current_activity") if isinstance(snapshot.get("current_activity"), Mapping) else {}
     nested_cal = snapshot.get("active_calendar_item") if isinstance(snapshot.get("active_calendar_item"), Mapping) else {}
+    nested_rs = snapshot.get("role_state") if isinstance(snapshot.get("role_state"), Mapping) else {}
 
     raw_room_hint = (
         snapshot.get("room_hint")
+        or nested_cal.get("room_hint")
+        or nested_rs.get("room_hint")
         or nested_sched.get("room_hint")
         or nested_act.get("room_hint")
-        or nested_cal.get("room_hint")
     )
     hint_room, hint_note = _normalize_room_hint_value(raw_room_hint)
 
     raw_room_cat = str(
         snapshot.get("room_category")
+        or nested_cal.get("room_category")
+        or nested_rs.get("room_category")
         or nested_sched.get("room_category")
         or nested_act.get("room_category")
-        or nested_cal.get("room_category")
         or ""
     ).strip().lower()
     norm_room_cat = normalize_room_category(raw_room_cat)
 
     raw_activity_kind = str(
         snapshot.get("activity_kind")
+        or nested_cal.get("activity_kind")
+        or nested_rs.get("activity_kind")
         or nested_sched.get("activity_kind")
         or nested_act.get("activity_kind")
-        or nested_cal.get("activity_kind")
         or ""
     ).strip().lower().replace("-", "_").replace(" ", "_")
 
     raw_outing_kind = str(
         snapshot.get("outing_kind")
+        or nested_cal.get("outing_kind")
+        or nested_rs.get("outing_kind")
         or nested_sched.get("outing_kind")
         or nested_act.get("outing_kind")
-        or nested_cal.get("outing_kind")
         or ""
     ).strip().lower()
 
@@ -845,30 +860,47 @@ def classify_routine_intent(
 
     # 3. Authoritative structured outing_kind enum (when room_category/activity_kind absent or "other")
     if raw_outing_kind:
+        eff_sched = (
+            " · ".join(p for p in (h_loc, h_title, h_presence, h_detail, h_busy) if p)[:240]
+            if host_ctx["has_signal"]
+            else schedule_text[:120]
+        )
         if raw_outing_kind == "stay_in":
             indoor_cat = structured.preferred_indoor_category() if use_structured else "living"
-            lbl = (schedule_text or _CATEGORY_DEFAULT_LABELS.get(indoor_cat, "宅家放松"))[:64]
-            fp = f"enum:stay_in|{indoor_cat}|{slot_id}|{schedule_text[:48]}"
+            lbl = (h_label or schedule_text or _CATEGORY_DEFAULT_LABELS.get(indoor_cat, "宅家放松"))[:64]
+            fp = f"enum:stay_in|{indoor_cat}|{h_slot}|{lbl[:48]}"
             return RoutineIntent(
                 category=indoor_cat,
                 label=lbl,
-                schedule_text=(schedule_text or lbl)[:120],
+                schedule_text=(eff_sched or lbl)[:120],
                 fingerprint=fp,
                 prefer_outdoor=False,
                 outing_kind="stay_in",
+                room_hint=h_loc[:120],
                 structured=True,
+                status_line=h_status_text,
+                location_text=h_loc[:120],
+                busy_text=h_busy[:240],
+                calendar_title=h_title[:120],
+                from_host_live=bool(host_ctx["has_signal"]),
             )
         if raw_outing_kind in STRUCTURED_OUTING_KINDS or raw_outing_kind in _OUTING_KIND_TO_PLACE_KINDS:
-            lbl = (schedule_text or _CATEGORY_DEFAULT_LABELS.get(raw_outing_kind, "外出漫步"))[:64]
-            fp = f"enum:outing|{raw_outing_kind}|{slot_id}|{schedule_text[:48]}"
+            lbl = (h_label or schedule_text or _CATEGORY_DEFAULT_LABELS.get(raw_outing_kind, "外出漫步"))[:64]
+            fp = f"enum:outing|{raw_outing_kind}|{h_slot}|{lbl[:48]}"
             return RoutineIntent(
                 category="outing",
                 label=lbl,
-                schedule_text=(schedule_text or lbl)[:120],
+                schedule_text=(eff_sched or lbl)[:120],
                 fingerprint=fp,
                 prefer_outdoor=True,
                 outing_kind=raw_outing_kind,
+                room_hint=h_loc[:120],
                 structured=True,
+                status_line=h_status_text,
+                location_text=h_loc[:120],
+                busy_text=h_busy[:240],
+                calendar_title=h_title[:120],
+                from_host_live=bool(host_ctx["has_signal"]),
             )
 
     # 3a. Authoritative CEP v1 host live context (role_state.location / busy / active_calendar_item)
@@ -1466,6 +1498,7 @@ class LivingRoutineEngine:
         current_room_id: str | None,
         now: float | None = None,
         structured: StructuredLifeSignals | None = None,
+        prototype_router: SemanticPrototypeRouter | None = None,
     ) -> RoutineTarget | None:
         """Return a ``RoutineTarget`` if a smooth automatic move should occur, else ``None``."""
         rid = str(role_id or "default").strip() or "default"
@@ -1474,7 +1507,11 @@ class LivingRoutineEngine:
         if self.is_manual_override_active(rid, now=now):
             return None
 
-        intent = classify_routine_intent(snapshot, structured=structured)
+        intent = classify_routine_intent(
+            snapshot,
+            structured=structured,
+            prototype_router=prototype_router,
+        )
         if intent is None:
             return None
 

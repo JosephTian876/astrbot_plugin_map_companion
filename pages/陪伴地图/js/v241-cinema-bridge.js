@@ -63,21 +63,24 @@ function createV340ModalHost(id, title, onOpen, onClose) {
 function mountV340SettingsLauncherBar(app) {
   if (typeof document === "undefined") return;
   const body = document.querySelector("#settings-form .mc-modal-body");
-  if (!body || document.getElementById("mc-v340-launcher-bar")) return;
-  const bar = document.createElement("div");
-  bar.id = "mc-v340-launcher-bar";
-  bar.className = "mc-v340-launcher-bar";
-  bar.innerHTML = `
+  let bar = document.getElementById("mc-v340-launcher-bar");
+  if (!bar) {
+    if (!body) return;
+    bar = document.createElement("div");
+    bar.id = "mc-v340-launcher-bar";
+    bar.className = "mc-v340-launcher-bar";
+    bar.innerHTML = `
     <button type="button" class="mc-v340-launcher-btn" id="btn-open-perf-tuner">
       <strong>⚡ 性能调优 &amp; FPS 浮窗</strong>
-      <span>硬件体检 · 五档预设 · 14 项热生效</span>
+      <span>硬件体检 · 五档预设（balanced / 3D 建筑 / DPR·HiDPI / 渲染档位）· 14 项热生效</span>
     </button>
     <button type="button" class="mc-v340-launcher-btn" id="btn-open-expansion-hub">
       <strong>🧩 拓展包中心</strong>
       <span>可选离线地图与路网拓展包 · 断点续传 &amp; 离线导入</span>
     </button>
   `;
-  body.insertBefore(bar, body.firstChild);
+    body.insertBefore(bar, body.firstChild);
+  }
 
   const tunerModal = createV340ModalHost(
     "modal-v340-perf-tuner",
@@ -92,8 +95,11 @@ function mountV340SettingsLauncherBar(app) {
     () => app.expansionHub?.unmount?.()
   );
 
-  bar.querySelector("#btn-open-perf-tuner")?.addEventListener("click", () => tunerModal?._mcOpen?.());
-  bar.querySelector("#btn-open-expansion-hub")?.addEventListener("click", () => hubModal?._mcOpen?.());
+  if (!bar._mcLauncherBound) {
+    bar._mcLauncherBound = true;
+    bar.querySelector("#btn-open-perf-tuner")?.addEventListener("click", () => tunerModal?._mcOpen?.());
+    bar.querySelector("#btn-open-expansion-hub")?.addEventListener("click", () => hubModal?._mcOpen?.());
+  }
   app.openPerformanceTuner = () => tunerModal?._mcOpen?.();
   app.openExpansionHub = () => hubModal?._mcOpen?.();
 }

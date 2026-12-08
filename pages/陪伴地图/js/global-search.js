@@ -16,6 +16,10 @@ import {
 } from "./global-search-index.js";
 import { createSearchHelpButton, openSearchGuideModal } from "./search-guide-modal.js";
 import { createImeGuard, isImeEventGuarded } from "./ime-guard.js";
+import {
+  ensurePhotoAutonomySettingsSection,
+  syncPhotoAutonomySettingsControls,
+} from "./settings-media-controller.js";
 
 function esc(str) {
   return String(str ?? "")
@@ -173,7 +177,7 @@ export class GlobalSearchPalette {
   }
 
   close() {
-    const backdrop = document.getElementById("modal-global-search");
+    const backdrop = typeof document !== "undefined" ? document.getElementById("modal-global-search") : null;
     this.isOpen = false;
     this._isComposing = false;
     if (backdrop) {
@@ -423,6 +427,28 @@ export class GlobalSearchPalette {
       case "preview_offline_globe":
         app?.offlinePacksUi?.previewOfflineGlobe?.();
         return;
+      case "open_perf_tuner":
+        Promise.resolve(app?.ensureCinemaControllers?.())
+          .then(() => {
+            if (typeof app?.openPerformanceTuner === "function") {
+              app.openPerformanceTuner();
+            } else {
+              this.jumpToSettingField("btn-open-perf-tuner");
+            }
+          })
+          .catch(() => this.jumpToSettingField("btn-open-perf-tuner"));
+        return;
+      case "open_expansion_hub":
+        Promise.resolve(app?.ensureCinemaControllers?.())
+          .then(() => {
+            if (typeof app?.openExpansionHub === "function") {
+              app.openExpansionHub();
+            } else {
+              this.jumpToSettingField("btn-open-expansion-hub");
+            }
+          })
+          .catch(() => this.jumpToSettingField("btn-open-expansion-hub"));
+        return;
       case "open_setting":
         this.jumpToSettingField(act.targetId, {
           focusId: act.focusId || "",
@@ -436,7 +462,10 @@ export class GlobalSearchPalette {
 
   jumpToSettingField(targetId, opts = {}) {
     if (!targetId || typeof document === "undefined") return;
+    ensurePhotoAutonomySettingsSection();
+    syncPhotoAutonomySettingsControls(store.state);
     this.app?.ui?.openModal?.("modal-settings");
+    this.app?.ensureCinemaControllers?.();
     this.app?.offlinePacksUi?.refresh?.();
     this.app?.modelSettings?.refreshProviders?.();
     if (opts.expandOfflinePanel || targetId === "settings-offline-packs-section") {

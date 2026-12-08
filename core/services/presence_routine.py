@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 
 import inspect
 import time
@@ -16,6 +17,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ..coord_transform import haversine_km
 from ..living_routine import (
     classify_routine_intent,
     extract_structured_life_signals,
@@ -26,11 +28,12 @@ from ..presence_fsm import DEFAULT_CO_PRESENT_TTL_MINUTES, is_co_present_expired
 from ..sleep_sync import (
     extract_active_episode_lock,
     extract_sleep_state,
+    format_wake_time_local,
     has_authoritative_host_living_state,
     resolve_authoritative_home_bedroom,
     resolve_authoritative_timezone,
 )
-from ..weather_service import get_local_time_info
+from ..weather_service import compute_timezone_diff_hours, get_local_time_info
 from ..world_models import DEFAULT_ROLE_ID, PlaceNode, PresenceState, World, utc_now_iso
 from .base import MapServiceBase
 from .role_scope import current_scope, role_scoped
@@ -284,7 +287,19 @@ class PresenceRoutineMixin(MapServiceBase):
             target_place = home_place or current_place
             target_room_id = bedroom.room_id if bedroom is not None else presence.room_id
             room_name = bedroom.name if bedroom is not None else ""
-            wake_note = f"（预计 {planned_wake_at[11:16]} 醒来）" if len(planned_wake_at) >= 16 else ""
+            cached_snap = self._get_companion_snapshot_safe(role_id=rid)
+            tz_snap = {
+                **cached_snap,
+                **{
+                    k: v
+                    for k, v in ev.items()
+                    if k in ("timezone_policy", "effective_timezone", "effective_role_timezone", "timezone_mode", "role_timezone_mode")
+                    and v
+                },
+            }
+            eff_tz = self._resolve_role_display_timezone(target_place, snapshot=tz_snap)
+            local_wake = format_wake_time_local(planned_wake_at, eff_tz)
+            wake_note = f"（预计 {local_wake} 醒来）" if local_wake else ""
             status_line = f"正在{target_place.name}{f' · {room_name}' if room_name else ''}安静睡眠中{wake_note}。"
             updated = replace(
                 presence,
@@ -363,6 +378,7 @@ class PresenceRoutineMixin(MapServiceBase):
         role_id: str | None = None,
         snapshot: Mapping[str, Any] | None = None,
         now_utc: datetime | None = None,
+        allow_commute: bool = True,
     ) -> dict[str, Any]:
         """Synchronously align presence place, room, activity & status_line with authoritative CEP v1 host state.
 
@@ -405,7 +421,9 @@ class PresenceRoutineMixin(MapServiceBase):
             ):
                 return {"updated": False, "reason": "already_sleeping", "place_id": target_place.place_id, "room_id": target_room_id or ""}
             planned_wake_at = str(sleep_info.get("planned_wake_at") or "").strip()
-            wake_note = f"（预计 {planned_wake_at[11:16]} 醒来）" if len(planned_wake_at) >= 16 else ""
+            eff_tz = self._resolve_role_display_timezone(target_place, snapshot=comp_snap)
+            local_wake = format_wake_time_local(planned_wake_at, eff_tz)
+            wake_note = f"（预计 {local_wake} 醒来）" if local_wake else ""
             room_name = bedroom.name if bedroom is not None else ""
             status_line = f"正在{target_place.name}{f' · {room_name}' if room_name else ''}安静睡眠中{wake_note}。"
             updated_sleep = replace(
@@ -446,7 +464,12 @@ class PresenceRoutineMixin(MapServiceBase):
         places = self.storage.list_places(world.world_id)
         indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
         structured_signals = extract_structured_life_signals(comp_snap)
-        intent = classify_routine_intent(comp_snap, structured=structured_signals)
+        proto_router = self._resolve_routine_prototype_router()
+        intent = classify_routine_intent(
+            comp_snap,
+            structured=structured_signals,
+            prototype_router=proto_router,
+        )
         if intent is None or not intent.from_host_live:
             return {"updated": False, "reason": "no_host_live_intent"}
 
@@ -474,6 +497,145 @@ class PresenceRoutineMixin(MapServiceBase):
             intent.status_line
             or (f"正在{target_place.name} · {room_name} · {activity_label}" if room_name else f"正在{target_place.name} · {activity_label}")
         )[:160]
+
+        # Cross-landmark transition -> smooth real commute animation instead of instant teleport!
+        if allow_commute and target_place.place_id != current_place.place_id:
+            if presence.state == "commuting":
+                cur_transit = presence.transit if isinstance(presence.transit, Mapping) else {}
+                if str(cur_transit.get("to_place_id") or "").strip() == target_place.place_id:
+                    return {
+                        "updated": False,
+                        "commuting": True,
+                        "reason": "already_commuting",
+                        "place_id": target_place.place_id,
+                        "room_id": target_room_id or "",
+                    }
+            if world.mode == "real" and (
+                current_place.lat != 0.0
+                or current_place.lng != 0.0
+                or target_place.lat != 0.0
+                or target_place.lng != 0.0
+            ):
+                needs_commute = haversine_km(current_place.lat, current_place.lng, target_place.lat, target_place.lng) > 0.05
+            else:
+                needs_commute = math.hypot(
+                    float(target_place.canvas_x) - float(current_place.canvas_x),
+                    float(target_place.canvas_y) - float(current_place.canvas_y),
+                ) > 0.01
+
+            if needs_commute:
+                existing_edge = self.storage.find_edge(world.world_id, current_place.place_id, target_place.place_id)
+                eff_tz = self._resolve_role_display_timezone(current_place, snapshot=comp_snap)
+                dest_weather = self._resolve_host_weather_if_fresh(
+                    world=world,
+                    place=target_place,
+                    eff_tz=eff_tz,
+                    companion_snapshot=comp_snap,
+                    now_utc=eff_now,
+                ) or self.weather_service.get_weather_sync(
+                    lat=target_place.lat,
+                    lng=target_place.lng,
+                    tz_name=eff_tz,
+                    city=target_place.city,
+                    world_mode=world.mode,
+                    cache_key=f"{world.world_id}:{target_place.city or target_place.place_id}:{eff_tz}",
+                    now_utc=eff_now,
+                )
+                tz_diff = compute_timezone_diff_hours(target_place.timezone, current_place.timezone, eff_now)
+                realism = int(self.config.get("commute_realism_level", world.realism_level or 1))
+                origin_local = get_local_time_info(eff_tz, eff_now)
+                origin_hour_float = float(origin_local["local_dt"].hour) + float(origin_local["local_dt"].minute) / 60.0
+                plan = self.routing_engine.plan_route(
+                    current_place,
+                    target_place,
+                    edge=existing_edge,
+                    world_mode=world.mode,
+                    realism_level=realism,
+                    weather=dest_weather,
+                    timezone_diff_hours=tz_diff,
+                    world_places=places,
+                    local_hour=origin_hour_float,
+                    persona_tags=world.tags,
+                )
+                transit = plan.to_transit_dict(eff_now)
+                transit["is_autonomous"] = True
+                if target_room_id:
+                    transit["target_room_id"] = target_room_id
+                commute_activity = f"前往{target_place.name} · {activity_label}"[:80]
+                commute_status = (
+                    f"出发去{target_place.name}了（{plan.mode_label}，预计 "
+                    f"{self.routing_engine.format_duration_zh(plan.duration_min)}）。"
+                )[:160]
+                updated_commute = replace(
+                    presence,
+                    current_place_id=current_place.place_id,
+                    room_id=None,
+                    state="commuting",
+                    transit=transit,
+                    activity=commute_activity,
+                    status_line=commute_status,
+                    current_lat=current_place.lat,
+                    current_lng=current_place.lng,
+                    updated_at=eff_now.isoformat(timespec="seconds"),
+                )
+                self.storage.upsert_presence(updated_commute)
+                self.living_routine._last_applied_fingerprint[rid] = intent.fingerprint
+                try:
+                    act_cal = comp_snap.get("active_calendar_item")
+                    act_cal_id = str(act_cal.get("id") or "").strip() if isinstance(act_cal, Mapping) else ""
+                    if act_cal_id:
+                        existing_leg = self.storage.get_itinerary_leg(act_cal_id)
+                        if existing_leg is not None and existing_leg.get("status") in ("planned", "departed"):
+                            self.storage.update_itinerary_leg_status(
+                                act_cal_id,
+                                "departed",
+                                extra_fields={"room_id": target_room_id or ""},
+                            )
+                except Exception as exc:
+                    logger.debug("Commute leg status update skipped: %s", exc)
+                snap = self._build_snapshot_sync(
+                    world=world,
+                    presence=updated_commute,
+                    place=current_place,
+                    scope_kind="private",
+                    companion_snapshot=comp_snap,
+                    now_utc=eff_now,
+                )
+                ev_payload = {
+                    "role_id": rid,
+                    "world_id": world.world_id,
+                    "from_place_id": current_place.place_id,
+                    "to_place_id": target_place.place_id,
+                    "from_room_id": presence.room_id,
+                    "to_room_id": target_room_id,
+                    "place_name": target_place.name,
+                    "room_name": room_name,
+                    "schedule_label": intent.schedule_text,
+                    "activity": updated_commute.activity,
+                    "reason": target.reason,
+                    "commuting": True,
+                    "transit_mode": plan.mode,
+                    "presence": updated_commute.to_dict(),
+                    "scene_snapshot": snap.to_dict(),
+                }
+                self.publish_sse_event("routine_moved", ev_payload)
+                self._schedule_broadcast(
+                    "presence_tick",
+                    {"presence": updated_commute.to_dict(), "scene_snapshot": snap.to_dict()},
+                )
+                self._schedule_broadcast(
+                    "scene_update",
+                    {"presence": updated_commute.to_dict(), "scene_snapshot": snap.to_dict()},
+                )
+                return {
+                    "updated": True,
+                    "commuting": True,
+                    "reason": target.reason,
+                    "place_id": target_place.place_id,
+                    "room_id": target_room_id or "",
+                    "activity": updated_commute.activity,
+                    "transit_mode": plan.mode,
+                }
 
         changed = (
             presence.current_place_id != target_place.place_id
@@ -635,7 +797,9 @@ class PresenceRoutineMixin(MapServiceBase):
                     "room_name": room_name,
                 }
 
-            wake_note = f"（预计 {planned_wake_at[11:16]} 醒来）" if len(planned_wake_at) >= 16 else ""
+            eff_tz = self._resolve_role_display_timezone(target_place, snapshot=comp_snap)
+            local_wake = format_wake_time_local(planned_wake_at, eff_tz)
+            wake_note = f"（预计 {local_wake} 醒来）" if local_wake else ""
             status_line = f"正在{target_place.name}{f' · {room_name}' if room_name else ''}安静睡眠中{wake_note}。"
             updated_sleep = replace(
                 presence,
@@ -781,6 +945,7 @@ class PresenceRoutineMixin(MapServiceBase):
             )
         )
         structured_signals = extract_structured_life_signals(comp_snap)
+        proto_router = self._resolve_routine_prototype_router()
         decision = self.living_routine.evaluate(
             role_id=rid,
             snapshot=comp_snap,
@@ -791,6 +956,7 @@ class PresenceRoutineMixin(MapServiceBase):
             current_place=current_place,
             current_room_id=presence.room_id,
             structured=structured_signals,
+            prototype_router=proto_router,
         )
         if decision is None:
             # If already in the exact target place & room, still refresh stale generic activity/status_line
@@ -801,7 +967,11 @@ class PresenceRoutineMixin(MapServiceBase):
                 and not presence.co_present
                 and not self.living_routine.is_manual_override_active(rid)
             ):
-                live_intent = classify_routine_intent(comp_snap, structured=structured_signals)
+                live_intent = classify_routine_intent(
+                    comp_snap,
+                    structured=structured_signals,
+                    prototype_router=proto_router,
+                )
                 if live_intent is not None and live_intent.from_host_live:
                     next_act = (live_intent.label or presence.activity)[:80]
                     next_line = (live_intent.status_line or presence.status_line)[:160]

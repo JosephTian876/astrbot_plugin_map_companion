@@ -2,7 +2,8 @@
  * 陪伴地图 v2.6.0 · Google-Maps 级移动端多点触控手势与惯性物理引擎 (map-mobile-gestures.js)
  * ----------------------------------------------------------------------------
  * 1. MapLibre v5 触控手感深度精调 (`enhanceMapLibreTouchGestures`)：
- *    - 黄金阻尼惯性参数 `MAPLIBRE_DRAG_PAN_TUNING` (`linearity: 0.18, deceleration: 1650, maxSpeed: 2200`)；
+ *    - Google Earth 级 $C^1$ 速度连续惯性参数 `MAPLIBRE_DRAG_PAN_TUNING` (`linearity: 0.48, deceleration: 1550, maxSpeed: 2600`)
+ *      及缩放自适应曲线 `resolveDragPanInertia(zoom)`（彻底消除旧 `linearity: 0.18` 松手急刹车掉速 70% 断崖）；
  *    - 旋转死区迟滞 (`computeTouchRotateDeadzoneDeg`)：约 10°–14° 有意识旋转即丝滑解锁，
  *      彻底告别 MapLibre 默认 40px 指距下高达 ~71° 的紧捏旋转锁死；
  *    - 双指 3D 俯仰倾角 (`isTwoFingerPitchOrientationAllowed` / `evaluateTwoFingerPitchMove`)：
@@ -16,11 +17,42 @@ function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
 }
 
+/**
+ * Google Earth 级 C¹ 速度连续拖拽惯性默认调校（街景基准）：
+ * MapLibre `dr()` 初始滑行速度 `v_release = v_drag * (linearity / 0.6)`；
+ * 旧值 `0.18` 会瞬间砍掉 70% 速度，升级至 `0.48..0.56` 实现 80%–93% 平滑速度继承。
+ */
 export const MAPLIBRE_DRAG_PAN_TUNING = Object.freeze({
-  linearity: 0.18,
-  deceleration: 1650,
-  maxSpeed: 2200,
+  linearity: 0.48,
+  deceleration: 1550,
+  maxSpeed: 2600,
 });
+
+export const GLOBE_DRAG_PAN_INERTIA = Object.freeze({
+  linearity: 0.56,
+  deceleration: 950,
+  maxSpeed: 3200,
+});
+
+export const STREET_DRAG_PAN_INERTIA = MAPLIBRE_DRAG_PAN_TUNING;
+
+/**
+ * 缩放层级自适应 Google Earth 级 C¹ 惯性阻尼：
+ * - 全球球面 (`z <= 5.5`)：高惯量低阻尼，丝滑地球仪滑行 (`v_release ≈ 0.93 * v_drag`)；
+ * - 城市街景 (`z >= 12.5`)：适中阻尼干脆制动 (`v_release ≈ 0.80 * v_drag`)；
+ * - 中间缩放线性平滑过渡。
+ */
+export function resolveDragPanInertia(zoom = 12) {
+  const z = Number(zoom);
+  if (!Number.isFinite(z) || z >= 12.5) return { ...STREET_DRAG_PAN_INERTIA };
+  if (z <= 5.5) return { ...GLOBE_DRAG_PAN_INERTIA };
+  const t = (z - 5.5) / (12.5 - 5.5);
+  return {
+    linearity: Number((GLOBE_DRAG_PAN_INERTIA.linearity + (STREET_DRAG_PAN_INERTIA.linearity - GLOBE_DRAG_PAN_INERTIA.linearity) * t).toFixed(3)),
+    deceleration: Math.round(GLOBE_DRAG_PAN_INERTIA.deceleration + (STREET_DRAG_PAN_INERTIA.deceleration - GLOBE_DRAG_PAN_INERTIA.deceleration) * t),
+    maxSpeed: Math.round(GLOBE_DRAG_PAN_INERTIA.maxSpeed + (STREET_DRAG_PAN_INERTIA.maxSpeed - GLOBE_DRAG_PAN_INERTIA.maxSpeed) * t),
+  };
+}
 
 /**
  * 计算双指旋转解锁角度阈值（度）：

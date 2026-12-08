@@ -459,6 +459,7 @@
   flex-direction: column;
   align-items: center;
   cursor: pointer;
+  contain: layout style;
   transition: opacity 180ms ease;
   touch-action: none;
   overscroll-behavior: none;
@@ -538,6 +539,7 @@
   flex-direction: column;
   align-items: center;
   cursor: pointer;
+  contain: layout style;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
@@ -643,6 +645,7 @@
   width: 34px;
   height: 34px;
   border-radius: 50%;
+  contain: layout style;
   background: var(--mc-map-distance);
   border: 2.5px solid var(--mc-surface-raised);
   color: var(--mc-on-solid);
@@ -772,6 +775,7 @@
   position: relative;
   width: 36px;
   height: 40px;
+  contain: layout style;
   background: var(--mc-surface-raised);
   border: 1.5px solid var(--mc-accent);
   border-radius: var(--mc-r-micro);
@@ -871,7 +875,7 @@
   background: color-mix(in srgb, var(--mc-surface-raised) 96%, transparent);
   border: 1px solid var(--mc-line-firm);
   box-shadow: var(--mc-shadow-lift);
-  backdrop-filter: blur(12px);
+  backdrop-filter: none;
   z-index: 32;
 }
 
@@ -1259,10 +1263,14 @@ body.map-interacting .mc-fab-btn {
 #map-layer-world.is-interacting .mc-ge-solar-badge,
 #map-layer-world.is-interacting .mc-ge-zoom-pill,
 #map-layer-world.is-interacting .mc-ge-telemetry-bar,
+#map-layer-world.is-interacting .mc-nav-eta-pill,
 #map-layer-world.is-interacting .mc-ge-search-box,
 #map-layer-world.is-interacting .mc-ge-gps-status-pill,
 #map-layer-world.is-interacting .mc-ge-circle-btn,
 #map-layer-world.is-interacting .mc-fab-btn,
+#map-layer-world.is-interacting .mc-replay-bar,
+#map-layer-world.is-interacting .mc-photo-stack-sheet,
+#map-layer-world.is-interacting .mc-hud-travel-eta,
 body.map-interacting #map-layer-world .mc-map-pill-group,
 body.map-interacting #map-layer-world .mc-ge-vp-bar,
 body.map-interacting #map-layer-world .mc-ge-solar-badge,
@@ -1335,7 +1343,7 @@ body.mc-theater-fullscreen .mc-stage-host {
   position: absolute;
   top: 56px;
   left: 14px;
-  width: min(348px, calc(100% - 28px));
+  width: min(392px, calc(100% - 28px));
   z-index: var(--mc-z-floating);
   display: flex;
   flex-direction: column;
@@ -2293,11 +2301,11 @@ body.mc-theater-fullscreen .mc-stage-host {
   color: rgba(196, 222, 255, 0.92);
 }
 
-/* ---------- 首次访问 360° 视角提示轻条（严格位于底部控件簇上方，零碰撞！） ---------- */
+/* ---------- 首次访问 360° 视角提示轻条（严格位于底部控件簇与导航浮标上方，零碰撞！） ---------- */
 .mc-ge-orbit-toast {
   position: absolute;
   left: 50%;
-  bottom: 136px;
+  bottom: 170px;
   transform: translateX(-50%);
   z-index: var(--mc-z-floating);
   display: inline-flex;
@@ -3435,8 +3443,8 @@ body.mc-theater-fullscreen .mc-stage-host {
   width: min(560px, calc(100% - 28px));
   padding: 10px 14px;
   border-radius: var(--mc-r-lg);
-  background: var(--mc-veil-strong);
-  backdrop-filter: blur(14px);
+  background: color-mix(in srgb, var(--mc-surface-raised) 95%, transparent);
+  backdrop-filter: none;
   border: 1px solid var(--mc-line-firm);
   box-shadow: var(--mc-shadow-lift);
   display: flex;
@@ -3540,11 +3548,11 @@ body.mc-theater-fullscreen .mc-stage-host {
   max-width: min(360px, calc(100vw - 28px));
   padding: 4px 7px 4px 10px;
   border-radius: var(--mc-r-subcard);
-  background: color-mix(in srgb, var(--mc-hud-surface) 84%, transparent);
+  background: color-mix(in srgb, var(--mc-hud-surface) 92%, transparent);
   color: var(--mc-hud-text-soft);
   border: 1px solid rgba(255, 212, 121, 0.32);
   box-shadow: var(--mc-shadow-sm);
-  backdrop-filter: blur(12px);
+  backdrop-filter: none;
   font-size: var(--mc-text-2xs);
   opacity: 0.9;
   transition: opacity var(--mc-dur-fast) var(--mc-ease);
@@ -3726,29 +3734,35 @@ body.mc-theater-fullscreen .mc-stage-host {
   word-break: break-all;
 }
 
-/* 按需导航与路线预览轻玻璃 ETA 胶囊（仅在途或悬停/选中路线时呈现，静息态隐藏） */
+/* 按需导航与路线预览轻玻璃 ETA 胶囊（严格位于右下角遥测条与控件簇上方 13px，零重叠零遮挡版权条） */
 .mc-nav-eta-pill {
   position: absolute;
-  bottom: 20px;
+  bottom: 126px;
   left: 50%;
   transform: translateX(-50%);
   z-index: var(--mc-z-floating);
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  max-width: min(420px, calc(100% - 32px));
+  max-width: min(380px, calc(100% - 220px));
   padding: 7px 14px;
   border-radius: var(--mc-r-subcard);
   border: 1px solid var(--mc-line-firm);
-  background: var(--mc-veil-strong);
+  background: color-mix(in srgb, var(--mc-surface-raised) 95%, transparent);
   color: var(--mc-text-strong);
   box-shadow: var(--mc-shadow-lift);
-  backdrop-filter: blur(14px);
+  backdrop-filter: none;
   font-size: var(--mc-text-xs);
   line-height: 1.25;
   cursor: pointer;
   white-space: nowrap;
   transition: transform var(--mc-dur-fast) var(--mc-ease), border-color var(--mc-dur-fast) var(--mc-ease);
+}
+@media (max-width: 900px) {
+  .mc-nav-eta-pill {
+    bottom: 132px;
+    max-width: calc(100% - 28px);
+  }
 }
 .mc-nav-eta-pill:hover {
   transform: translateX(-50%) translateY(-1px);
@@ -4139,11 +4153,11 @@ body.mc-theater-fullscreen .mc-stage-host {
   max-width: min(480px, calc(100% - 28px));
   padding: 7px 12px;
   border-radius: var(--mc-r-panel);
-  background: var(--mc-surface-raised);
+  background: color-mix(in srgb, var(--mc-surface-raised) 96%, transparent);
   color: var(--mc-text-strong);
   border: 1px solid var(--mc-line-firm);
   box-shadow: var(--mc-shadow-lift);
-  backdrop-filter: blur(12px);
+  backdrop-filter: none;
 }
 @media (max-width: 820px) {
   .mc-hud-travel-eta {
@@ -4275,7 +4289,7 @@ body.mc-theater-fullscreen .mc-stage-host {
 }
 
 /* ============================================================================
-   晴雨天光共鸣带 (52px Dual-City Sky & Weather Resonance Ribbon)
+   v4.1.0 晴雨天光共鸣带 (52px Dual-City Sky & Weather Resonance Ribbon)
    ============================================================================ */
 .mc-sky-ribbon-wrap {
   display: flex;

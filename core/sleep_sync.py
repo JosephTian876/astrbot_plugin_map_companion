@@ -359,15 +359,20 @@ def resolve_authoritative_timezone(
 ) -> str:
     """Resolve the single authoritative display & lighting timezone.
 
-    Strictly honors ``private_companion``'s ``effective_timezone`` (e.g.
-    ``Asia/Shanghai`` in 同频陪伴 mode) so time-of-day labels, lighting phases,
-    scene-art prompts, and LLM world context NEVER slip back to a conflicting
-    geographic timezone.
+    Strictly honors ``private_companion``'s ``effective_timezone`` /
+    ``effective_role_timezone`` (e.g. ``Asia/Shanghai`` in 同频陪伴 mode) so
+    time-of-day labels, lighting phases, wake-time formatting, scene-art
+    prompts, and LLM world context NEVER slip back to a conflicting timezone.
     """
     if isinstance(snapshot, Mapping):
         tz_policy = snapshot.get("timezone_policy")
         policy_tz = (
-            str(tz_policy.get("effective_timezone") or "").strip()
+            str(
+                tz_policy.get("effective_role_timezone")
+                or tz_policy.get("effective_timezone")
+                or tz_policy.get("role_timezone")
+                or ""
+            ).strip()
             if isinstance(tz_policy, Mapping)
             else ""
         )
@@ -384,7 +389,11 @@ def resolve_authoritative_timezone(
         snap_mode = str(
             snapshot.get("timezone_mode")
             or snapshot.get("role_timezone_mode")
-            or (tz_policy.get("mode") if isinstance(tz_policy, Mapping) else "")
+            or (
+                (tz_policy.get("timezone_mode") or tz_policy.get("mode"))
+                if isinstance(tz_policy, Mapping)
+                else ""
+            )
             or ""
         ).strip().lower()
         if snap_mode in ("follow_user", "role_city"):
@@ -397,6 +406,29 @@ def resolve_authoritative_timezone(
         chosen = str(place_timezone or fallback_tz or user_home_timezone or "Asia/Shanghai").strip()
     _, canonical = resolve_tzinfo(chosen or "Asia/Shanghai")
     return canonical
+
+
+def format_wake_time_local(planned_wake_at: Any, tz_name: str = "Asia/Shanghai") -> str:
+    """Convert an ISO-8601 ``planned_wake_at`` timestamp into ``HH:MM`` in the role's local timezone.
+
+    Replaces raw ``planned_wake_at[11:16]`` UTC string slicing that displayed
+    ``00:34`` instead of ``08:34`` for Asia/Shanghai roles.
+    """
+    raw = str(planned_wake_at or "").strip()
+    if not raw:
+        return ""
+    # Pass through an already-formatted bare HH:MM string (e.g. "08:30")
+    if len(raw) == 5 and raw[2] == ":" and raw[:2].isdigit() and raw[3:].isdigit():
+        return raw
+    iso_str = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        dt = datetime.fromisoformat(iso_str)
+    except ValueError:
+        return raw[11:16] if len(raw) >= 16 and raw[13] == ":" else ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    tzinfo, _ = resolve_tzinfo(tz_name)
+    return dt.astimezone(tzinfo).strftime("%H:%M")
 
 
 def resolve_authoritative_home_bedroom(
@@ -510,6 +542,8 @@ def map_schedule_item_to_place(
     world: World | None,
     places: Sequence[PlaceNode],
     spaces: Sequence[IndoorSpace] = (),
+    *,
+    prototype_router: Any | None = None,
 ) -> tuple[PlaceNode | None, str]:
     """Map a companion schedule item onto ``(PlaceNode, room_id)``.
 
@@ -522,19 +556,22 @@ def map_schedule_item_to_place(
         return None, ""
 
     by_id = {p.place_id: p for p in places}
-    explicit_room_id = str(item.get("room_id") or "").strip()
+    planning_meta = item.get("planning") if isinstance(item.get("planning"), Mapping) else {}
+    explicit_room_id = str(item.get("room_id") or planning_meta.get("room_id") or "").strip()
 
     # 1. Explicit canonical place_id
-    pid = str(item.get("place_id") or "").strip()
+    pid = str(item.get("place_id") or planning_meta.get("place_id") or "").strip()
     if pid and pid in by_id:
         target = by_id[pid]
         resolved_rm = explicit_room_id or _resolve_room_id_for_place(target, item, spaces)
         return target, resolved_rm
 
     activity_kind = _item_activity_kind(item)
-    raw_room_cat = str(item.get("room_category") or "").strip().lower()
+    if not activity_kind and planning_meta:
+        activity_kind = _item_activity_kind(planning_meta)
+    raw_room_cat = str(item.get("room_category") or planning_meta.get("room_category") or "").strip().lower()
     room_category = normalize_room_category(raw_room_cat)
-    outing_kind = str(item.get("outing_kind") or "").strip().lower()
+    outing_kind = str(item.get("outing_kind") or planning_meta.get("outing_kind") or "").strip().lower()
 
     # 2. Structured sleep -> authoritative home_place + bedroom
     if activity_kind in SLEEP_ACTIVITY_KINDS or room_category == "bedroom":
@@ -577,7 +614,13 @@ def map_schedule_item_to_place(
         outing_kind = "walk" if room_category == "outdoor" else room_category
 
     # 4. place_hint / location exact or substring place match (e.g. "公寓琴房" -> apartment + piano_room)
-    place_hint = str(item.get("place_hint") or item.get("location") or "").strip()
+    place_hint = str(
+        item.get("place_hint")
+        or item.get("location")
+        or planning_meta.get("place_hint")
+        or planning_meta.get("location")
+        or ""
+    ).strip()
     if place_hint:
         if place_hint in by_id:
             target = by_id[place_hint]
@@ -629,8 +672,20 @@ def map_schedule_item_to_place(
 
         home_place, bedroom = resolve_authoritative_home_bedroom(world, spaces, places)
         # 6b. Check indoor room semantic match FIRST when title/location signals indoor routine
-        indoor_cat = infer_indoor_category_from_text(place_hint, title_str, presence_str, detail_str)
-        outdoor_kind = infer_outdoor_kind_from_text(place_hint, title_str, presence_str)
+        indoor_cat = infer_indoor_category_from_text(
+            place_hint,
+            title_str,
+            presence_str,
+            detail_str,
+            prototype_router=prototype_router,
+        )
+        outdoor_kind = infer_outdoor_kind_from_text(
+            place_hint,
+            title_str,
+            presence_str,
+            detail_str,
+            prototype_router=prototype_router,
+        )
         if outdoor_kind and not indoor_cat:
             desired_kinds = _OUTING_KIND_PLACE_KINDS.get(outdoor_kind, (outdoor_kind,))
             home_city = str(home_place.city or "").strip().lower() if home_place is not None else ""
@@ -669,7 +724,13 @@ def has_authoritative_host_living_state(snapshot: Mapping[str, Any] | None) -> b
         return True
     rs = snapshot.get("role_state")
     if isinstance(rs, Mapping):
-        if str(rs.get("location") or "").strip() or str(rs.get("busy") or "").strip():
+        if (
+            str(rs.get("location") or "").strip()
+            or str(rs.get("busy") or "").strip()
+            or str(rs.get("room_category") or "").strip()
+            or str(rs.get("outing_kind") or "").strip()
+            or str(rs.get("activity_kind") or "").strip()
+        ):
             return True
     if str(snapshot.get("role_state_location") or "").strip():
         return True

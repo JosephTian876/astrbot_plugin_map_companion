@@ -396,7 +396,7 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "sqlite_synchronous": "NORMAL",
     },
     "balanced": {
-        "max_dpr": 1.5,
+        "max_dpr": 2.0,
         "target_fps": "60",
         "enable_3d_buildings": True,
         "enable_terrain_3d": True,

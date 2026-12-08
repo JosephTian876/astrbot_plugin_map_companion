@@ -359,8 +359,8 @@ test("v3.3.0 Full-Canvas World & Decor Studio: <=900L, read-only preview, impact
   ]) {
     assert.equal(typeof cli[fn], "function", `MapCompanionApiClient.${fn} must be a function`);
   }
-  assert.match(html, /\.\/styles\/tokens\.css\?v=1\.0\.0-beta\.2\b/, "CSS links must include current version cache-buster");
-  assert.match(html, /\.\/js\/app\.js\?v=1\.0\.0-beta\.2\b/, "Root app.js module must include current version cache-buster");
+  assert.match(html, /\.\/styles\/tokens\.css\?v=1\.0\.0-beta\.3\b/, "CSS links must include current version cache-buster");
+  assert.match(html, /\.\/js\/app\.js\?v=1\.0\.0-beta\.3\b/, "Root app.js module must include current version cache-buster");
 });
 
 // =====================================================================

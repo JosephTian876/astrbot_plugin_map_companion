@@ -322,6 +322,8 @@ class MapCompanionService(
         self._active_cobuild_sessions: dict[tuple[str, str], float] = {}
         self._cottage_style_sync_fn: Callable[..., Any] | None = None
         self._room_sync_fn: Callable[..., Any] | None = None
+        self._routine_prototype_router: Any | None = None
+        self._routine_embed_fn: Callable[..., Any] | None = None
         self._spatial_activities: dict[ScopeKey, dict[str, Any]] = {}
         self._reality_care_by_scope: dict[ScopeKey, dict[str, Any]] = {}
         self._room_sync_by_role: dict[str, dict[str, Any]] = {}
@@ -385,6 +387,8 @@ class MapCompanionService(
         cottage_style_sync_fn: Any = _UNSET,
         room_sync_fn: Any = _UNSET,
         autonomous_photo_moment_fn: Any = _UNSET,
+        prototype_router: Any = _UNSET,
+        embed_fn: Any = _UNSET,
     ) -> None:
         if memory_recorder is not None:
             self._memory_recorder = memory_recorder
@@ -450,6 +454,10 @@ class MapCompanionService(
             self._room_sync_fn = room_sync_fn
         if autonomous_photo_moment_fn is not _UNSET:
             self._autonomous_photo_moment_fn = autonomous_photo_moment_fn
+        if prototype_router is not _UNSET:
+            self._routine_prototype_router = prototype_router
+        if embed_fn is not _UNSET:
+            self._routine_embed_fn = embed_fn
         if amap_proxy is not _UNSET or amap_proxy_available_fn is not _UNSET:
             proxy_cb = self._amap_proxy if amap_proxy is _UNSET else amap_proxy
             avail_cb = (
@@ -467,6 +475,27 @@ class MapCompanionService(
                 amap_proxy=proxy_cb,
                 amap_proxy_available_fn=avail_cb,
             )
+
+    def _resolve_routine_prototype_router(self) -> Any | None:
+        """Return optional embedding prototype router for zero-lexicon routine intent routing (Fail-Open)."""
+        if self._routine_prototype_router is not None:
+            return self._routine_prototype_router
+        if self._routine_embed_fn is None:
+            return None
+        try:
+            from .prototype_router import (
+                ROUTINE_INTENT_PROTOTYPE_ROUTES,
+                get_cached_prototype_router,
+            )
+
+            return get_cached_prototype_router(
+                "routine_intent",
+                ROUTINE_INTENT_PROTOTYPE_ROUTES,
+                self._routine_embed_fn,
+            )
+        except Exception as exc:
+            logger.debug("Routine prototype router unavailable; failing open: %s", exc)
+            return None
 
     def register_cep_scene_chat_handler(self, handler: Callable[..., Awaitable[Any]] | None) -> None:
         """Install the CEP v1 map-owned whisper router (protected from legacy ``together`` overwrites)."""

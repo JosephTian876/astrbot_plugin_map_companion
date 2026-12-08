@@ -3,7 +3,7 @@ name: world-architect
 description: 陪伴地图（astrbot_plugin_map_companion）世界架构师与 M3 共创技能：私聊默认启用 5 核心 + 1 统一共创入口（map_cocreate_draft），覆盖空间视野、原子房间共创、L1 便签与故事线、L2 WCAG 主题配色与氛围粒子、L3 安全小组件与温柔小机关及 16 个可独立开关工具（日常聊天直接调用工具即可，无需开启 Computer Use）。
 ---
 
-# 世界架构师与空间共创技能 · World Architect (v1.0.0-beta.2)
+# 世界架构师与空间共创技能 · World Architect (v1.0.0-beta.3)
 
 > **零配置说明**：日常对话请直接调用已注册的 `map_*` 工具（复杂配方可调用 `map_cocreate_draft(action="help", topic=...)` 按需拉取），**无需**开启 AstrBot Computer Use 或读取本地文件；本文件同时面向已开启沙箱/本地权限的管理员与外部 Coding Agent。
 

@@ -204,6 +204,7 @@ class TestGoogleEarthAllowlistAndTosGuard(unittest.IsolatedAsyncioTestCase):
             await self.gw.fetch_tile("nasa_black_marble", 2, 2, 1)
             await self.gw.fetch_tile("eox_sentinel2", 2, 2, 1)
             await self.gw.fetch_tile("nasa_imerg_precip", 2, 2, 1)
+        await self.gw.disk_cache.flush_pending_writes()
 
         # WMTS {z}/{y}/{x}: x=2, y=1 -> /2/1/2!
         self.assertIn("/GoogleMapsCompatible_Level8/2/1/2.png", fetched[0])

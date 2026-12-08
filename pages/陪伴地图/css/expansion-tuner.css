@@ -8,10 +8,10 @@
    3. 与「陪伴小屋」性能调优视觉语言 100% 同源。
    ============================================================================ */
 
-/* ==================== 设置面板顶部三合一功能入口条 ==================== */
+/* ==================== 设置面板顶部功能入口条 ==================== */
 .mc-v340-launcher-bar {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 8px;
   padding: 10px;
   margin-bottom: 12px;
@@ -630,10 +630,10 @@
   padding: 8px 10px;
   border: 1px solid var(--mc-line-firm);
   border-radius: var(--mc-r-panel);
-  background: color-mix(in srgb, var(--mc-hud-surface) 90%, transparent);
+  background: color-mix(in srgb, var(--mc-hud-surface) 94%, transparent);
   color: var(--mc-hud-text);
   box-shadow: var(--mc-shadow-lift);
-  backdrop-filter: blur(10px);
+  backdrop-filter: none;
   font-family: var(--mc-font-mono);
   font-size: var(--mc-text-2xs);
   user-select: none;

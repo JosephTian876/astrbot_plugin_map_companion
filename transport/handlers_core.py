@@ -919,6 +919,18 @@ def _is_gzip(payload: bytes) -> bool:
     return len(payload) >= 2 and payload[:2] == b"\x1f\x8b"
 
 
+def _is_immutable_proxy_asset(target_url: str) -> bool:
+    low = (target_url or "").lower()
+    if "/elevation-tiles-prod/terrarium/" in low:
+        return True
+    if "tiles.openfreemap.org/" in low:
+        if low.endswith(".pbf") and ("/planet/20" in low or "/backup_planet/20" in low):
+            return True
+        if "/sprites/" in low and low.endswith((".json", ".png")):
+            return True
+    return False
+
+
 @route_handler("tile")
 async def tile(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     source = _tile_source(req)
@@ -935,8 +947,13 @@ async def tile(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
                 clean_ctype or "application/octet-stream",
                 headers={"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"},
             )
-        etag = _etag_of(payload)
-        cache_ctrl = "public, max-age=3600" if source.startswith("esri_") else "public, max-age=86400"
+        etag = ctx.service.geo_gateway.get_cached_etag_for_tile(source, z, x, y) or _etag_of(payload)
+        if source.startswith("esri_"):
+            cache_ctrl = "public, max-age=3600"
+        elif source == "aws_terrarium":
+            cache_ctrl = "public, max-age=604800, immutable"
+        else:
+            cache_ctrl = "public, max-age=86400"
         if req.if_none_match(etag):
             return empty(304, headers={"ETag": etag, "Cache-Control": cache_ctrl})
         return binary(
@@ -1035,8 +1052,13 @@ async def tile_proxy(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
                 hdrs["Content-Encoding"] = "gzip"
                 hdrs["Vary"] = "Accept-Encoding"
             return binary(payload, clean_ctype or "application/octet-stream", headers=hdrs)
-        etag = _etag_of(payload)
-        cache_ctrl = "public, max-age=3600" if "arcgisonline.com" in target_url.lower() else "public, max-age=86400"
+        etag = ctx.service.geo_gateway.get_cached_etag_for_proxy_url(target_url) or _etag_of(payload)
+        if "arcgisonline.com" in target_url.lower():
+            cache_ctrl = "public, max-age=3600"
+        elif _is_immutable_proxy_asset(target_url):
+            cache_ctrl = "public, max-age=604800, immutable"
+        else:
+            cache_ctrl = "public, max-age=86400"
         if req.if_none_match(etag):
             return empty(304, headers={"ETag": etag, "Cache-Control": cache_ctrl})
         headers = {"ETag": etag, "Cache-Control": cache_ctrl, "X-Content-Type-Options": "nosniff"}

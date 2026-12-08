@@ -186,7 +186,7 @@ describe("v3.3.0 Item #1: Globe MSAA, Continuous Rayleigh Limb & Premultiplied B
     assert.equal(desktopBudget.powerPreference, "high-performance");
     assert.equal(mobileBudget.antialias, false);
     assert.equal(mobileBudget.powerPreference, "default");
-    assert.match(engineSrc, /canvasContextAttributes\s*:\s*\{\s*antialias\s*:\s*budget\.antialias,\s*alpha\s*:\s*true,\s*powerPreference\s*:\s*budget\.powerPreference\s*\}/);
+    assert.match(engineSrc, /canvasContextAttributes\s*:\s*\{\s*antialias\s*:\s*budget\.antialias,\s*alpha\s*:\s*false,\s*powerPreference\s*:\s*budget\.powerPreference\s*\}/);
 
     // Atmosphere shader: R_in <= 0.995, no old RIM_RADIUS = 1.001, premultiplied output, (96, 192) sphere
     const innerMatch = atmoMod.ATMOSPHERE_FS.match(/const\s+float\s+INNER_RADIUS\s*=\s*([0-9.]+)/);

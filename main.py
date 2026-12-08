@@ -203,7 +203,7 @@ except ImportError:
     )
 
 PLUGIN_NAME = "astrbot_plugin_map_companion"
-PLUGIN_VERSION = "1.0.0-beta.2"
+PLUGIN_VERSION = "1.0.0-beta.3"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
 
 _ACTIVE_EXTENSION_API: MapCompanionExtensionAPI | None = None

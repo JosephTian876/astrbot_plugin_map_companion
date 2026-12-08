@@ -552,7 +552,7 @@ test("v4.1.0 Red-Line Audits: 0 #hex in HTML/CSS, 0 raw px border-radius in new 
   assert.ok((html.match(/rel=["']modulepreload["']/g) || []).length <= 10, "modulepreload count must be <= 10");
   assert.equal(html.includes("?v=4.0.0"), false, "index.html must not contain stale ?v=4.0.0");
   assert.equal(html.includes("?v=4.1.0"), false, "index.html must not contain stale ?v=4.1.0");
-  assert.ok(html.includes("./js/app.js?v=1.0.0-beta.2"));
+  assert.ok(html.includes("./js/app.js?v=1.0.0-beta.3"));
   assert.match(
     html,
     /<div class="mc-scene-lb-tools">[\s\S]*?<\/div>\s*<button[^>]*id="btn-scene-lb-close"/,

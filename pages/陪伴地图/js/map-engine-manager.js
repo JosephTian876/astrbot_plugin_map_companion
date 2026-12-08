@@ -35,7 +35,7 @@ import {
 import { activateOfflineGlobeMode, handleOfflineBridgeProtocol } from "../offline-packs-ui.js";
 import { normalizeRouteLineMode } from "./map-3d-arcs-layer.js";
 import { computeGlobeFramingOptions } from "./map-globe-atmosphere-gl.js";
-import { enhanceMapLibreTouchGestures, MAPLIBRE_DRAG_PAN_TUNING } from "./map-mobile-gestures.js";
+import { enhanceMapLibreTouchGestures, resolveDragPanInertia } from "./map-mobile-gestures.js";
 import {
   applyMapEnginePerformanceTuning, applySolarLightingToMap, CinematicCameraController, dispatchMcBridgeProtocolRequest,
   mountGlobeCustomGlLayers, resolveCompanionCoords, resolveCompanionFraming, resolveDefaultMapCameraPadding,
@@ -51,8 +51,8 @@ import {
   hasWebGLContext, MAX_BRIDGE_CONCURRENT, probeDirectLoopbackBase, resolveTileRequestConcurrency,
 } from "./map-tile-transport.js";
 import {
-  applyTerrainStateForEngine, configureMapLibreWorkerPool, createMapInteractionController,
-  installSpringWheelZoom, runMapSettledTasks, setSourceDataIfChanged,
+  applyTerrainStateForEngine, buildSatellite3dBuildingPaint, configureMapLibreWorkerPool, createErroredTileRetryController, createMapInteractionController,
+  DESKTOP_TILE_CACHE_ZOOM_LEVELS, installSpringWheelZoom, runMapSettledTasks, setSourceDataIfChanged, shouldUseInteractionDynamicDpr,
 } from "./map-engine-perf.js";
 import {
   createWebglRecoveryStateMachine, detectMobileGpuBudget,
@@ -117,7 +117,7 @@ export class MapEngineManager {
     this._gpuBudget = detectMobileGpuBudget();
     this._webglRecovery = createWebglRecoveryStateMachine(this);
     this._webglHooksCleanup = installWindowWebglHooks(this);
-    this.arcs3dLayer = null; this.transitVehiclesLayer = null; this.terminatorGlLayer = null; this.atmosphereGlLayer = null; this.fogGlLayer = null;
+    this.arcs3dLayer = null; this.transitVehiclesLayer = null; this.terminatorGlLayer = null; this.atmosphereGlLayer = null; this.fogGlLayer = null; this.starfieldGlLayer = null;
     this.state = null; this._lastShowLandmarks = null; this._lastMarkerZoomBucket = null;
     this._deferredOverlaySync = false; this._touchGesturesCleanup = null; this._lastSolarSig = "";
     this.tier0 = this.dom.tier0Canvas ? new MapTier0Canvas(this.dom.tier0Canvas, callbacks) : null;
@@ -145,7 +145,7 @@ export class MapEngineManager {
     this._geoMemo = new Map(); this._terrainMemo = {}; this._interaction = null; this._springWheel = null;
     this._tilePrefetcher = createTilePrefetcher({
       apiClient,
-      getProvider: () => mapLayerModeToPrefetchProvider(this.currentLayerMode),
+      getProvider: (z) => mapLayerModeToPrefetchProvider(this.currentLayerMode, z),
       isEnabled: () => this.activeTier === "tier1_maplibre" && !this.state?.config?.lite_performance_mode,
     });
   }
@@ -204,7 +204,7 @@ export class MapEngineManager {
   _handleWebglContextRestored() { this._webglRecovery?.onContextRestored?.(); }
   _rebuildMapLibreInstance(opts = {}) { return this._webglRecovery?.rebuildInstance?.(opts); }
   _teardownMapLibreForRebuild() { this._detachEnginePerf(); teardownMapLibreInstance(this, detachGraticuleOverlay); }
-  _detachEnginePerf() { this._interaction?.destroy?.(); this._interaction = null; this._springWheel?.uninstall?.(); this._springWheel = null; }
+  _detachEnginePerf() { this._interaction?.destroy?.(); this._interaction = null; this._springWheel?.uninstall?.(); this._springWheel = null; this._tileRetry?.destroy?.(); this._tileRetry = null; }
   _setBasePixelRatio(r) { if (!this._interaction?.setBasePixelRatio?.(r)) { try { this.mlMap?.setPixelRatio?.(r); } catch (_) {} } }
   _isMapBusy() { try { return Boolean(this._interaction?.isInteracting?.() && this.mlMap?.isMoving?.()); } catch (_) { return false; } }
   get _hasLiveMlMap() { return Boolean(this.mlMap && !this._webglContextLost && (this.activeTier === "tier1_maplibre" || this._offlineGlobeActive)); }
@@ -340,14 +340,13 @@ export class MapEngineManager {
         zoom: startZoom, minZoom: 1.3, maxZoom: targetMaxZoom,
         localIdeographFontFamily: "'Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif",
         pitch: startPitch, bearing: startBearing, maxPitch: 80,
-        pixelRatio: budget.pixelRatio, maxTileCacheSize: budget.maxTileCacheSize, maxTileCacheZoomLevels: budget.isMobile ? 5 : 7, refreshExpiredTiles: false,
+        pixelRatio: budget.pixelRatio, maxTileCacheSize: budget.maxTileCacheSize, maxTileCacheZoomLevels: budget.isMobile ? 5 : DESKTOP_TILE_CACHE_ZOOM_LEVELS, refreshExpiredTiles: false,
         cancelPendingTileRequestsWhileZooming: true, collectResourceTiming: false, preserveDrawingBuffer: false,
-        canvasContextAttributes: { antialias: budget.antialias, alpha: true, powerPreference: budget.powerPreference },
-        dragPan: MAPLIBRE_DRAG_PAN_TUNING, dragRotate: true, pitchWithRotate: true, boxZoom: false,
+        canvasContextAttributes: { antialias: budget.antialias, alpha: false, powerPreference: budget.powerPreference },
+        dragPan: resolveDragPanInertia(startZoom), dragRotate: true, pitchWithRotate: true, boxZoom: false,
         touchPitch: true, touchZoomRotate: true, doubleClickZoom: true, scrollZoom: true,
-        keyboard: true, fadeDuration: 80, renderWorldCopies: false, attributionControl: { compact: true },
+        keyboard: true, fadeDuration: 120, renderWorldCopies: false, attributionControl: { compact: true },
       };
-      if (window.__mcWebgl2StarfieldReady === true) mapOpts.canvasContextAttributes.alpha = false;
       if (isFlat) applyFlatTierMapOptions(mapOpts);
       const map = new window.maplibregl.Map(mapOpts);
       this._webglLostCleanup?.();
@@ -360,17 +359,17 @@ export class MapEngineManager {
       this._detachEnginePerf();
       this._springWheel = installSpringWheelZoom(map);
       this._touchGesturesCleanup = enhanceMapLibreTouchGestures(map);
+      this._tileRetry = createErroredTileRetryController(map);
       this._interaction = createMapInteractionController(map, {
         onSettle: () => this._onMapSettled(map),
         onViewHashSettle: () => this._writeViewHash(map),
-        isDynamicDprEnabled: () =>
-          this.renderTier !== "flat" &&
-          this.state?.config?.interaction_dynamic_dpr !== false &&
-          this._perfTuningValues?.interaction_dynamic_dpr !== false,
+        isDynamicDprEnabled: () => shouldUseInteractionDynamicDpr({ budget, isLite, renderTier: this.renderTier, configFlag: this.state?.config?.interaction_dynamic_dpr, perfFlag: this._perfTuningValues?.interaction_dynamic_dpr }),
       });
 
       this.mlControls = attachGoogleEarthControls(map, this.dom.slotTier1, {
         liteMode: isLite,
+        useInlineStarfieldGl: !isFlat,
+        getStarfieldLayer: () => this.starfieldGlLayer,
         isHintDismissed: (hintId) => Boolean(this.callbacks.isHintDismissed?.(hintId)),
         onDismissHint: (hintId) => this.callbacks.onDismissHint?.(hintId),
         onCameraChange: ({ zoom }) => {
@@ -475,7 +474,9 @@ export class MapEngineManager {
         }
       });
       map.on("sourcedata", (ev) => {
+        if (ev?.tile) this._tileRetry?.onTileLoaded?.(ev);
         if (ev?.sourceId === "world-terrain-dem" && ev?.isSourceLoaded) {
+          this._applyTerrainState();
           this._maybeResyncTerrainArcs(map);
         }
         if (!isOverseasBasemapSourceEvent(ev, this._basemapCtx())) return;
@@ -550,7 +551,11 @@ export class MapEngineManager {
       }
       return;
     }
-    if (srcId === "mc-sat-ofm-buildings" || srcId === "nasa-modis-clouds" || srcId === "nasa-imerg-precip" || srcId === "nasa-black-marble") return;
+    if (srcId === "mc-sat-ofm-buildings" || srcId === "nasa-modis-clouds" || srcId === "nasa-imerg-precip" || srcId === "nasa-black-marble") {
+      if (srcId === "mc-sat-ofm-buildings") this._tileRetry?.onTileError?.(ev);
+      return;
+    }
+    if (this._tileRetry?.onTileError?.(ev)) return;
 
     this._tileErrorCount += 1;
     if (this._tileErrorCount >= 14 && this.activeTier === "tier1_maplibre" && this.state?.config?.offline_auto_fallback !== false) {
@@ -884,24 +889,22 @@ export class MapEngineManager {
     if (!map || !this.mlReady || this.currentLayerMode === "vector3d") return;
     const vis = this.satBuildingsEnabled ? "visible" : "none";
     if (map.getLayer("mc-buildings-extrusion")) { try { map.setLayoutProperty("mc-buildings-extrusion", "visibility", vis); } catch (_) {} }
+    const paint = buildSatellite3dBuildingPaint(this.currentLayerMode);
     if (this._cachedOfmBuildingSource && !map.getSource("mc-sat-ofm-buildings")) {
       try {
         map.addSource("mc-sat-ofm-buildings", { ...this._cachedOfmBuildingSource });
         map.addLayer({
           id: "mc-sat-ofm-3d-buildings", type: "fill-extrusion", source: "mc-sat-ofm-buildings",
           "source-layer": "building", minzoom: 15.0, layout: { visibility: vis },
-          filter: ["!=", ["get", "hide_3d"], true],
-          paint: {
-            "fill-extrusion-color": this.currentLayerMode === "night" ? "#4e72a8" : "#f0e8d8",
-            "fill-extrusion-height": ["coalesce", ["get", "render_height"], ["get", "height"], 14],
-            "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0],
-            "fill-extrusion-opacity": this.currentLayerMode === "night" ? 0.56 : 0.48,
-            "fill-extrusion-vertical-gradient": true,
-          },
+          filter: ["!=", ["get", "hide_3d"], true], paint,
         });
       } catch (_) {}
     } else if (map.getLayer("mc-sat-ofm-3d-buildings")) {
-      try { map.setLayoutProperty("mc-sat-ofm-3d-buildings", "visibility", vis); } catch (_) {}
+      try {
+        map.setLayoutProperty("mc-sat-ofm-3d-buildings", "visibility", vis);
+        map.setPaintProperty("mc-sat-ofm-3d-buildings", "fill-extrusion-color", paint["fill-extrusion-color"]);
+        map.setPaintProperty("mc-sat-ofm-3d-buildings", "fill-extrusion-opacity", 1.0);
+      } catch (_) {}
     }
     elevateCompanionOverlayLayers(map, { routeLineMode: this.routeLineMode });
   }
@@ -910,7 +913,7 @@ export class MapEngineManager {
     this.satBuildingsEnabled = forceValue === null ? !this.satBuildingsEnabled : Boolean(forceValue);
     safeStorageSet(PREF_KEYS.satBuildings, this.satBuildingsEnabled ? "1" : "0");
     this._maybeAttachSatelliteStreetBuildings(); this._syncHud();
-    this.callbacks.onToast?.(this.satBuildingsEnabled ? "街道视角 (z≥15) 已开启半透明 3D 建筑" : "已关闭卫星底图 3D 建筑叠加");
+    this.callbacks.onToast?.(this.satBuildingsEnabled ? "街道视角 (z≥15) 已开启 3D 立体建筑" : "已关闭卫星底图 3D 建筑叠加");
   }
 
   _startSolarRefreshTimer() {
@@ -1024,7 +1027,7 @@ export class MapEngineManager {
     const flatMode = this.renderTier === "flat";
     ensureBaseVectorOverlayLayers(this.mlMap, { currentLayerMode: this.currentLayerMode, satBuildingsEnabled: this.satBuildingsEnabled, flatMode });
     if (!flatMode) mountGlobeCustomGlLayers(this.mlMap, this);
-    else { this.arcs3dLayer = null; this.transitVehiclesLayer = null; this.terminatorGlLayer = null; this.atmosphereGlLayer = null; this.fogGlLayer = null; }
+    else { this.arcs3dLayer = null; this.transitVehiclesLayer = null; this.terminatorGlLayer = null; this.atmosphereGlLayer = null; this.fogGlLayer = null; this.starfieldGlLayer = null; }
   }
 
   _clearAllMarkers() {

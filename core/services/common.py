@@ -158,7 +158,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "standalone_port": DEFAULT_STANDALONE_PORT,
     "enable_quick_tunnel": False,
     "enable_companion_bridge": True,
-    "tile_cache_max_mb": 200,
+    "tile_cache_max_mb": 512,
     "lite_performance_mode": False,
     "scene_auto_generate": False,
     "scene_auto_generate_cooldown_minutes": 30,

@@ -17,6 +17,11 @@ from collections.abc import Mapping
 from typing import Any
 
 from .indoor_3d_schema import normalize_house_style
+from .weather_service import (
+    normalize_wmo_weather_code,
+    wmo_adverse_level,
+    wmo_code_to_meta,
+)
 from .world_models import IndoorSpace, PlaceNode, WeatherInfo, utc_now_iso
 
 ROOM_SYNC_SCHEMA = "companion.room-sync.v1"
@@ -29,15 +34,28 @@ _SOLAR_WINDOW_LIGHTING: dict[str, dict[str, Any]] = {
     "noon": {"preset": "daylight", "brightness": 1.0, "color_temp_k": 5600},
     "afternoon": {"preset": "warm_afternoon", "brightness": 0.85, "color_temp_k": 4600},
     "dusk": {"preset": "golden_dusk", "brightness": 0.52, "color_temp_k": 2900},
+    "blue_hour": {"preset": "blue_hour_twilight", "brightness": 0.34, "color_temp_k": 2800},
     "evening": {"preset": "cozy_evening", "brightness": 0.36, "color_temp_k": 2600},
     "night": {"preset": "starlight_lamp", "brightness": 0.24, "color_temp_k": 2400},
 }
 
 _WEATHER_DIM_FACTOR: dict[str, float] = {
+    "rain_light": 0.84,
+    "drizzle": 0.84,
+    "light_rain": 0.84,
     "rain": 0.78,
-    "storm": 0.68,
+    "showers": 0.78,
+    "rain_heavy": 0.66,
+    "heavy_rain": 0.66,
+    "sleet": 0.74,
+    "storm": 0.64,
+    "thunderstorm": 0.64,
+    "snow_light": 0.88,
+    "light_snow": 0.88,
     "snow": 0.85,
-    "fog": 0.8,
+    "snow_heavy": 0.76,
+    "heavy_snow": 0.76,
+    "fog": 0.80,
     "overcast": 0.86,
 }
 
@@ -141,14 +159,46 @@ def build_window_lighting_state(
     solar_phase: str = "",
 ) -> dict[str, Any]:
     """Derive a structured window weather & lighting payload from live weather + solar phase."""
+    wmo_code: int | None = None
+    adv_level = 0
     if isinstance(weather, WeatherInfo):
-        w_code = _clean_str(weather.code, 24).lower() or "clear"
-        w_label = _clean_str(weather.condition, 32) or "晴朗"
+        wmo_code = normalize_wmo_weather_code(weather.weather_code)
+        w_code = _clean_str(weather.code, 24).lower()
+        if not w_code and wmo_code is not None:
+            w_code = wmo_code_to_meta(wmo_code)[0]
+        w_code = w_code or "clear"
+        w_label = _clean_str(weather.condition, 32) or (
+            wmo_code_to_meta(wmo_code)[1] if wmo_code is not None else "晴朗"
+        )
         phase = _clean_str(solar_phase or weather.solar_phase, 24).lower() or "afternoon"
+        adv_level = max(0, min(3, int(weather.adverse_level or 0)))
+        if adv_level == 0 and wmo_code is not None:
+            adv_level = wmo_adverse_level(wmo_code)
     elif isinstance(weather, Mapping):
-        w_code = _clean_str(weather.get("code") or weather.get("weather_code"), 24).lower() or "clear"
-        w_label = _clean_str(weather.get("condition") or weather.get("weather_label"), 32) or "晴朗"
+        wmo_code = normalize_wmo_weather_code(
+            weather.get("wmo_code")
+            if weather.get("wmo_code") is not None
+            else weather.get("weather_code")
+        )
+        raw_code_str = _clean_str(
+            weather.get("code")
+            or weather.get("condition_group")
+            or (weather.get("weather_code") if not isinstance(weather.get("weather_code"), (int, float)) else ""),
+            24,
+        ).lower()
+        if wmo_code is not None and (not raw_code_str or raw_code_str.isdigit() or raw_code_str == "unknown"):
+            w_code = wmo_code_to_meta(wmo_code)[0]
+        else:
+            w_code = raw_code_str or "clear"
+        w_label = _clean_str(weather.get("condition") or weather.get("weather_label"), 32) or (
+            wmo_code_to_meta(wmo_code)[1] if wmo_code is not None else "晴朗"
+        )
         phase = _clean_str(solar_phase or weather.get("solar_phase"), 24).lower() or "afternoon"
+        raw_adv = weather.get("adverse_level")
+        if isinstance(raw_adv, (int, float)) and not isinstance(raw_adv, bool):
+            adv_level = max(0, min(3, int(raw_adv)))
+        elif wmo_code is not None:
+            adv_level = wmo_adverse_level(wmo_code)
     else:
         w_code = "clear"
         w_label = "晴朗"
@@ -156,13 +206,23 @@ def build_window_lighting_state(
 
     base = dict(_SOLAR_WINDOW_LIGHTING.get(phase, _SOLAR_WINDOW_LIGHTING["afternoon"]))
     dim = _WEATHER_DIM_FACTOR.get(w_code, 1.0)
+    if adv_level >= 3:
+        dim = min(dim, 0.66)
+    elif adv_level == 2:
+        dim = min(dim, 0.78)
+    elif adv_level == 1:
+        dim = min(dim, 0.86)
     base["brightness"] = round(max(0.15, min(1.0, float(base["brightness"]) * dim)), 2)
-    return {
+    out: dict[str, Any] = {
         "weather_code": w_code,
         "weather_label": w_label,
         "solar_phase": phase,
+        "adverse_level": adv_level,
         "lighting": base,
     }
+    if wmo_code is not None:
+        out["wmo_code"] = wmo_code
+    return out
 
 
 def normalize_wardrobe_preview(raw: Mapping[str, Any] | None) -> dict[str, Any]:

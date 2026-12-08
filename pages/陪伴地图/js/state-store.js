@@ -7,7 +7,7 @@
  * 3. `applyBootstrap` 与局部更新均通知订阅器并同步 DOM 主题与轻量化属性。
  */
 
-import { readThemeFromSearch, resolveCanonicalTheme } from "./ecosystem-bridge.js";
+import { readThemeFromSearch, registerSafeStorageAdapter, resolveCanonicalTheme } from "./ecosystem-bridge.js";
 
 function normalizeTheme(themeId) {
   return resolveCanonicalTheme(themeId, "dawn");
@@ -103,6 +103,8 @@ export function safeStorageRemove(key) {
     }
   }
 }
+
+registerSafeStorageAdapter({ getItem: safeStorageGet, removeItem: safeStorageRemove });
 
 function readCachedBrandIcon() {
   if (typeof window === "undefined") return null;

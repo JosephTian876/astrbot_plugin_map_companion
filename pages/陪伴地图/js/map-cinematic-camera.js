@@ -16,6 +16,7 @@ import { create3dTransitVehiclesLayer, extractActiveTransitVehicles } from "./ma
 import { createSphericalTerminatorLayer } from "./map-globe-terminator-gl.js";
 import { createGlobeAtmosphereLayer } from "./map-globe-atmosphere-gl.js";
 import { createFogOfWarCustomLayer } from "./map-fog-of-war-gl.js";
+import { createCelestialStarfieldCustomLayer } from "./celestial-starfield.js";
 import { buildFogOfWarGeoJson, elevateCompanionOverlayLayers } from "./map-earth-tools.js";
 import {
   buildRouteDirectionChevronsGeoJson,
@@ -710,9 +711,9 @@ export function syncRouteLineModeAnd3dArcs(
   }
 
   // 2. 同步 3D 建筑不透明度并按路线模式精确排序图层（ground_xray 下街道线位于 3D 建筑下、穿墙虚线位于 3D 建筑上）
-  // 常态亮色底图建筑为实心 1.0：MapLibre 对 opacity<1 的 fill-extrusion 每帧强制两遍全几何绘制，实心单遍更清晰、GPU 开销减半
+  // 常规 3D 模式（含夜景与卫星）一律实心 1.0：触发 MapLibre 单遍 Early-Z 深度剔除，消除双遍 Depth+Blend GPU 翻倍开销与半透重影；仅 ground_xray 透视模式启用半透
   if (!isFlatTier) {
-    const bldgOpacity = mode === "ground_xray" ? (isDarkMap ? 0.56 : 0.84) : isDarkMap ? 0.56 : 1.0;
+    const bldgOpacity = mode === "ground_xray" ? (isDarkMap ? 0.58 : 0.84) : 1.0;
     for (const lid of ["building-3d", "mc-buildings-extrusion", "mc-sat-ofm-3d-buildings"]) {
       if (map.getLayer?.(lid)) {
         try { map.setPaintProperty(lid, "fill-extrusion-opacity", bldgOpacity); } catch (_) {}
@@ -918,6 +919,13 @@ export function mountGlobeCustomGlLayers(map, refs = {}) {
   const [atmoLat, atmoLon] = Array.isArray(budget?.atmosphereSegments) ? budget.atmosphereSegments : (isMobile ? [48, 96] : [96, 192]);
   const [termLat, termLon] = Array.isArray(budget?.terminatorSegments) ? budget.terminatorSegments : (isMobile ? [32, 64] : [64, 128]);
   const [fogLat, fogLon] = Array.isArray(budget?.fogSphereSegments) ? budget.fogSphereSegments : (isMobile ? [24, 48] : [40, 80]);
+  if (!map.getLayer?.("mc-cosmos-starfield-gl")) {
+    try {
+      const firstLayerId = map.getStyle?.()?.layers?.[0]?.id;
+      refs.starfieldGlLayer = createCelestialStarfieldCustomLayer("mc-cosmos-starfield-gl", { liteMode: Boolean(refs?.state?.config?.lite_performance_mode) });
+      map.addLayer(refs.starfieldGlLayer, firstLayerId);
+    } catch (_) { refs.starfieldGlLayer = null; }
+  }
   const beforeFog = map.getLayer?.("mc-fog-veil-fill") ? "mc-fog-veil-fill" : undefined;
   if (!map.getLayer?.("mc-solar-terminator-gl")) {
     try { refs.terminatorGlLayer = createSphericalTerminatorLayer("mc-solar-terminator-gl", { latBands: termLat, lonBands: termLon }); map.addLayer(refs.terminatorGlLayer, beforeFog); } catch (_) { refs.terminatorGlLayer = null; }

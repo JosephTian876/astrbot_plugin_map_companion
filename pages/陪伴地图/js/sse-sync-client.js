@@ -798,6 +798,20 @@ export function setupAdaptiveRealtimeSync(app, store, apiClient) {
   });
   app.dashboardEventPoller = poller;
 
+  if (app && !app._lifecycleTeardownBound && typeof window !== "undefined") {
+    app._lifecycleTeardownBound = true;
+    app.destroy = () => {
+      if (app._pollTimer) { clearInterval(app._pollTimer); app._pollTimer = null; }
+      sseClient.stop?.();
+      poller.stop?.();
+      app.customCanvas?.destroy?.();
+      app.indoorRenderer?.dispose?.();
+      app.ecosystemBridge?.unmount?.();
+    };
+    window.addEventListener("pagehide", app.destroy);
+    window.addEventListener("beforeunload", app.destroy);
+  }
+
   if (!isDashboard) {
     if (typeof apiClient?.onWsEvent === "function") {
       apiClient.onWsEvent((msg) => {

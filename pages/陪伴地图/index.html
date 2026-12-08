@@ -61,14 +61,14 @@
   </script>
   <meta name="mc-maplibre-vendor-src" content="./vendor/maplibre-gl.js" />
   <link rel="stylesheet" href="./vendor/maplibre-gl.css" />
-  <link rel="stylesheet" href="./styles/tokens.css?v=1.0.0-beta.2" />
-  <link rel="stylesheet" href="./styles/layout.css?v=1.0.0-beta.2" />
-  <link rel="stylesheet" href="./styles/map-views.css?v=1.0.0-beta.2" />
-  <link rel="stylesheet" href="./styles/scene-stage.css?v=1.0.0-beta.2" />
-  <link rel="stylesheet" href="./styles/world-studio.css?v=1.0.0-beta.2" />
-  <link rel="stylesheet" href="./styles/v24-living.css?v=1.0.0-beta.2" />
-  <link rel="stylesheet" href="./styles/cocreate-studio.css?v=1.0.0-beta.2" />
-  <link rel="stylesheet" href="./css/mobile-responsive.css?v=1.0.0-beta.2" />
+  <link rel="stylesheet" href="./styles/tokens.css?v=1.0.0-beta.3" />
+  <link rel="stylesheet" href="./styles/layout.css?v=1.0.0-beta.3" />
+  <link rel="stylesheet" href="./styles/map-views.css?v=1.0.0-beta.3" />
+  <link rel="stylesheet" href="./styles/scene-stage.css?v=1.0.0-beta.3" />
+  <link rel="stylesheet" href="./styles/world-studio.css?v=1.0.0-beta.3" />
+  <link rel="stylesheet" href="./styles/v24-living.css?v=1.0.0-beta.3" />
+  <link rel="stylesheet" href="./styles/cocreate-studio.css?v=1.0.0-beta.3" />
+  <link rel="stylesheet" href="./css/mobile-responsive.css?v=1.0.0-beta.3" />
   <link rel="modulepreload" href="./js/mc-icons.js" />
   <link rel="modulepreload" href="./js/api-client.js" />
   <link rel="modulepreload" href="./js/state-store.js" />
@@ -1261,6 +1261,16 @@
         </div>
         <form id="settings-form">
           <div class="mc-modal-body">
+            <div id="mc-v340-launcher-bar" class="mc-v340-launcher-bar">
+              <button type="button" class="mc-v340-launcher-btn" id="btn-open-perf-tuner">
+                <strong>⚡ 性能调优 &amp; FPS 浮窗</strong>
+                <span>硬件体检 · 五档预设（balanced / 3D 建筑 / DPR·HiDPI / 渲染档位）· 14 项热生效</span>
+              </button>
+              <button type="button" class="mc-v340-launcher-btn" id="btn-open-expansion-hub">
+                <strong>🧩 拓展包中心</strong>
+                <span>可选离线地图与路网拓展包 · 断点续传 &amp; 离线导入</span>
+              </button>
+            </div>
             <div class="mc-field">
               <span class="mc-label">6 套官方主题（与陪伴小屋完全同源，实时同步 3D 地图、室内空间与场景舞台）</span>
               <div class="mc-theme-grid" id="settings-theme-grid">
@@ -1319,6 +1329,10 @@
                   </div>
                 </button>
               </div>
+              <label style="display: flex; align-items: center; gap: 8px; margin-top: 8px; cursor: pointer;">
+                <input type="checkbox" id="settings-auto-follow-cottage" />
+                <span class="mc-label">跟随陪伴小屋主题（自动继承陪伴主插件当前外观，切换小屋主题时实时同步）</span>
+              </label>
             </div>
 
             <div class="mc-grid-2">
@@ -1652,10 +1666,41 @@
               <div class="mc-hint">默认关闭避免意外消耗额度；开启后受冷却间隔（5～720 分钟）与每日上限（1～50 次）保护，新绘画面同步收录进旅途手账与陪伴产出图库。</div>
             </div>
 
+            <div class="mc-fuse-card" id="settings-photo-autonomy-section">
+              <div class="mc-fuse-head">
+                <span>📸 到达留影与角色自主分享</span>
+                <span class="mc-badge">睡眠与群聊严格屏蔽</span>
+              </div>
+              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+                <input type="checkbox" id="settings-auto-photo-on-arrival" />
+                <span class="mc-label">到达地点自动留影（跨地点抵达新地标时自动拍一张此刻实景并钉入地点照片钉，默认关闭）</span>
+              </label>
+              <div class="mc-field" style="margin-top: 8px;">
+                <label class="mc-label" for="settings-autonomous-photo-share-mode">角色自主留影与分享策略</label>
+                <select class="mc-select" id="settings-autonomous-photo-share-mode">
+                  <option value="proactive_budget">自主留影并择机发给用户（默认推荐 · 交由陪伴主插件预算决策）</option>
+                  <option value="pin_only">仅静默留影并钉入地图（不主动私聊发送）</option>
+                  <option value="off">关闭自主留影</option>
+                </select>
+              </div>
+              <div class="mc-grid-2">
+                <div class="mc-field">
+                  <label class="mc-label" for="settings-autonomous-photo-daily-limit">每日自主留影上限（次）</label>
+                  <input type="number" class="mc-input" id="settings-autonomous-photo-daily-limit" min="1" max="20" step="1" placeholder="2" />
+                </div>
+                <div class="mc-field">
+                  <label class="mc-label" for="settings-autonomous-photo-cooldown">自主留影冷却间隔（分钟）</label>
+                  <input type="number" class="mc-input" id="settings-autonomous-photo-cooldown" min="10" max="1440" step="5" placeholder="120" />
+                </div>
+              </div>
+              <div class="mc-hint">仅在私聊视角下发生真实跨地点抵达且角色清醒时评估；未连接陪伴主插件时自动平滑降级为仅钉入地图。</div>
+            </div>
+
             <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
               <input type="checkbox" id="settings-lite-mode" />
               <span class="mc-label">开启低功耗省电渲染模式（降低画布倍率与连续粒子动画，适合旧手机省电）</span>
             </label>
+            <div class="mc-hint" style="margin-top: -4px;">如需五档性能预设（自动 / 省电 / 平衡推荐 / 高性能 / 兼容）、3D 建筑、HiDPI/DPR 分辨率、渲染档位或实时 FPS 浮窗，请点顶部「⚡ 性能调优 &amp; FPS 浮窗」。</div>
           </div>
           <div class="mc-modal-foot mc-modal-footer">
             <button type="button" class="mc-btn mc-btn-ghost" id="btn-settings-reset-defaults" style="margin-right: auto;">恢复默认</button>
@@ -1906,7 +1951,7 @@
   </div>
 
   <!-- 零外部 CDN：全部使用本地打包依赖；MapLibre 引擎仅在 full/flat 档位按需加载 -->
-  <script type="module" src="./js/photo-pin-hydrator.js?v=1.0.0-beta.2"></script>
-  <script type="module" src="./js/app.js?v=1.0.0-beta.2"></script>
+  <script type="module" src="./js/photo-pin-hydrator.js?v=1.0.0-beta.3"></script>
+  <script type="module" src="./js/app.js?v=1.0.0-beta.3"></script>
 </body>
 </html>

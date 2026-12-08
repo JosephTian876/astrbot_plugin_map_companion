@@ -93,6 +93,11 @@ export function syncPhotoAutonomySettingsControls(state = {}) {
   if (limEl) limEl.value = String(cfg.autonomous_photo_daily_limit ?? 2);
   const cdEl = document.getElementById("settings-autonomous-photo-cooldown");
   if (cdEl) cdEl.value = String(cfg.autonomous_photo_cooldown_minutes ?? 120);
+  const followCb = document.getElementById("settings-auto-follow-cottage");
+  if (followCb) {
+    const rawTheme = String(cfg.ui_theme_configured || cfg.ui_theme || "").trim().toLowerCase();
+    followCb.checked = rawTheme === "auto_follow_cottage" || rawTheme === "auto" || rawTheme === "follow_cottage";
+  }
 }
 
 export function openSettingsModal(app, sectionId = null) {
@@ -119,7 +124,7 @@ export function bindSettingsAndMediaEvents(app) {
   ensurePhotoAutonomySettingsSection();
   syncPhotoAutonomySettingsControls(store.state);
   store.subscribe?.((nextState, reason) => {
-    if (reason === "bootstrap" || reason === "settings_updated" || reason === "config") {
+    if (reason === "bootstrap" || reason === "settings_updated" || reason === "settings_update" || reason === "config") {
       syncPhotoAutonomySettingsControls(nextState);
     }
   });
@@ -383,6 +388,8 @@ export function bindSettingsAndMediaEvents(app) {
   document.querySelectorAll("[data-pick-theme]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const theme = resolveCanonicalTheme(btn.getAttribute("data-pick-theme"), "dawn");
+      const followCb = document.getElementById("settings-auto-follow-cottage");
+      if (followCb) followCb.checked = false;
       const prevTheme = resolveCanonicalTheme(
         document.documentElement?.dataset?.theme || store.state.config?.ui_theme || "dawn",
         "dawn"
@@ -410,6 +417,31 @@ export function bindSettingsAndMediaEvents(app) {
         ui.toast(`主题保存失败，已回滚至「${getThemeLabel(prevTheme)}」`, "risk", 3400);
       }
     });
+  });
+
+  document.getElementById("settings-auto-follow-cottage")?.addEventListener("change", async (e) => {
+    const follow = Boolean(e.target?.checked);
+    const nextUiTheme = follow
+      ? "auto_follow_cottage"
+      : resolveCanonicalTheme(document.documentElement?.dataset?.theme || store.state.config?.ui_theme || "dawn", "dawn");
+    const ok = await app.updateSettingsPartial({ ui_theme: nextUiTheme }, { silent: true, suppressErrorToast: true });
+    if (ok === false) {
+      if (e.target) e.target.checked = !follow;
+      ui.toast("保存主题跟随策略失败，请稍后重试", "risk");
+      return;
+    }
+    if (follow) {
+      const synced =
+        store.state.companion_snapshot?.ui_theme ||
+        store.state.config?.cottage_ui_theme ||
+        store.state.scene_snapshot?.ui_theme;
+      if (synced && app.ecosystemBridge?.applySyncedTheme) {
+        app.ecosystemBridge.applySyncedTheme(synced, { persist: false, broadcast: false, crossfade: true });
+      }
+      ui.toast("已开启：自动跟随陪伴小屋主题");
+    } else {
+      ui.toast(`已固定为当前主题：${getThemeLabel(nextUiTheme)}`);
+    }
   });
 
   document.getElementById("btn-test-google3d")?.addEventListener("click", async () => {

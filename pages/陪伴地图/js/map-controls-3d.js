@@ -652,14 +652,19 @@ export function bindCompassDialInteraction(compassBtn, map, { onSingleClick = nu
   if (!compassBtn || typeof window === "undefined") return () => {};
   compassBtn.classList.add("is-draggable-dial");
   compassBtn.title = "拖动罗盘环旋转 360° · 单击展开俯仰/方向滑块 · 双击回正北方（保留倾斜）";
-  let dialDrag = false, dialMoved = false, startAngle = 0, startBearing = 0, sx = 0, sy = 0;
-  let clickTimer = null;
-  const dialAngle = (ev) => {
-    const r = compassBtn.getBoundingClientRect();
-    return Math.atan2(ev.clientY - (r.top + r.height * 0.5), ev.clientX - (r.left + r.width * 0.5)) * RAD2DEG;
+  let dialDrag = false, dialMoved = false, startAngle = 0, startBearing = 0, sx = 0, sy = 0, dialCx = 0, dialCy = 0;
+  let clickTimer = null, dialRaf = null, pendingDialBearing = null;
+  const dialAngle = (ev) => Math.atan2(ev.clientY - dialCy, ev.clientX - dialCx) * RAD2DEG;
+  const flushDial = () => {
+    dialRaf = null;
+    if (pendingDialBearing === null) return;
+    const nextB = pendingDialBearing; pendingDialBearing = null;
+    map.jumpTo({ bearing: nextB });
   };
   const onDown = (ev) => {
     if (ev.button !== 0) return;
+    const r = compassBtn.getBoundingClientRect?.() || { left: 0, top: 0, width: 0, height: 0 };
+    dialCx = r.left + r.width * 0.5; dialCy = r.top + r.height * 0.5;
     dialDrag = true; dialMoved = false; sx = ev.clientX; sy = ev.clientY;
     startAngle = dialAngle(ev); startBearing = map.getBearing();
     compassBtn.classList.add("is-spinning");
@@ -668,10 +673,16 @@ export function bindCompassDialInteraction(compassBtn, map, { onSingleClick = nu
   const onMove = (ev) => {
     if (!dialDrag) return;
     if (Math.hypot(ev.clientX - sx, ev.clientY - sy) > 4) dialMoved = true;
-    if (dialMoved) map.jumpTo({ bearing: startBearing - (dialAngle(ev) - startAngle) });
+    if (!dialMoved) return;
+    pendingDialBearing = startBearing - (dialAngle(ev) - startAngle);
+    if (typeof requestAnimationFrame === "function") {
+      if (!dialRaf) dialRaf = requestAnimationFrame(flushDial);
+    } else flushDial();
   };
   const onUp = () => {
     if (!dialDrag) return;
+    if (dialRaf && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(dialRaf); dialRaf = null; }
+    flushDial();
     dialDrag = false; compassBtn.classList.remove("is-spinning");
     if (dialMoved) {
       compassBtn.dataset.suppressClick = "1";
@@ -705,6 +716,7 @@ export function bindCompassDialInteraction(compassBtn, map, { onSingleClick = nu
   window.addEventListener("pointercancel", onUp);
   return () => {
     clearTimeout(clickTimer);
+    if (dialRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(dialRaf);
     compassBtn.removeEventListener("pointerdown", onDown);
     compassBtn.removeEventListener("click", onClickCap, true);
     window.removeEventListener("pointermove", onMove);
@@ -776,97 +788,77 @@ export function attachGoogleEarthControls(map, containerEl, callbacks = {}) {
   canvasContainer?.addEventListener?.("contextmenu", onContextMenu);
   cleanups.push(() => canvasContainer?.removeEventListener?.("contextmenu", onContextMenu));
 
-  // 2. Shift+左键 / 中键拖动 360° 旋转与 0°–80° 俯仰（100% 对齐 MapLibre 原生右键拖动方向与灵敏度；Ctrl+左键与右键由原生 dragRotate 处理）
-  const isCustomOrbitEvent = (ev) =>
-    ev.button === 1 || (ev.button === 0 && Boolean(ev.shiftKey) && !ev.ctrlKey);
-  const toCanvasPt = (ev) => {
-    const rect = canvasContainer?.getBoundingClientRect?.();
-    return rect
-      ? { x: ev.clientX - rect.left, y: ev.clientY - rect.top }
-      : { x: ev.clientX, y: ev.clientY };
-  };
-  const getCenterPt = () => {
+  // 2. Shift+左键 / 中键拖动 360° 旋转与 0°–80° 俯仰（rAF 合批 + 零 pointermove 回流 + Google Earth 级指数惯性）
+  const isCustomOrbitEvent = (ev) => ev.button === 1 || (ev.button === 0 && Boolean(ev.shiftKey) && !ev.ctrlKey);
+  let cachedRect = null, cachedCenterPt = null, orbitActive = false, activePointerId = null;
+  let lastPt = { x: 0, y: 0 }, inertiaSamples = [], pendingB = 0, pendingP = 0, orbitRaf = null;
+  const toCanvasPt = (ev) => (cachedRect ? { x: ev.clientX - cachedRect.left, y: ev.clientY - cachedRect.top } : { x: ev.clientX, y: ev.clientY });
+  const refreshOrbitGeom = () => {
+    cachedRect = canvasContainer?.getBoundingClientRect?.() || null;
     try {
-      if (typeof map.project === "function" && typeof map.getCenter === "function") {
-        const p = map.project(map.getCenter());
-        if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) return { x: p.x, y: p.y };
-      }
+      const p = typeof map.project === "function" && typeof map.getCenter === "function" ? map.project(map.getCenter()) : null;
+      if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) { cachedCenterPt = { x: p.x, y: p.y }; return; }
     } catch (_) {}
-    const rect = canvasContainer?.getBoundingClientRect?.();
-    return rect ? { x: rect.width * 0.5, y: rect.height * 0.5 } : { x: 0, y: 0 };
+    cachedCenterPt = cachedRect ? { x: cachedRect.width * 0.5, y: cachedRect.height * 0.5 } : { x: 0, y: 0 };
   };
-
-  let orbitActive = false;
-  let activePointerId = null;
-  let lastPt = { x: 0, y: 0 };
-  let inertiaSamples = [];
-
-  const onMouseDownCap = (ev) => {
-    if (!isCustomOrbitEvent(ev)) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    ev.stopImmediatePropagation?.();
+  const flushOrbitFrame = () => {
+    orbitRaf = null;
+    if (!pendingB && !pendingP) return;
+    const db = pendingB, dp = pendingP; pendingB = 0; pendingP = 0;
+    const maxPitch = typeof map.getMaxPitch === "function" ? Number(map.getMaxPitch()) || 80 : 80;
+    map.jumpTo({ bearing: map.getBearing() + db, pitch: clamp(map.getPitch() + dp, 0, maxPitch) });
   };
+  const onMouseDownCap = (ev) => { if (isCustomOrbitEvent(ev)) { ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation?.(); } };
   const onPointerDown = (ev) => {
     if (!isCustomOrbitEvent(ev)) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    ev.stopImmediatePropagation?.();
+    ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation?.();
     try { map.stop?.(); } catch (_) {}
-    orbitActive = true;
-    activePointerId = ev.pointerId ?? null;
-    lastPt = toCanvasPt(ev);
-    inertiaSamples = [];
+    refreshOrbitGeom();
+    orbitActive = true; activePointerId = ev.pointerId ?? null;
+    lastPt = toCanvasPt(ev); inertiaSamples = []; pendingB = 0; pendingP = 0;
     canvasContainer?.classList?.add("is-orbiting");
-    try {
-      if (ev.pointerId !== undefined) canvasContainer?.setPointerCapture?.(ev.pointerId);
-    } catch (_) {}
+    try { if (ev.pointerId !== undefined) canvasContainer?.setPointerCapture?.(ev.pointerId); } catch (_) {}
   };
   const onPointerMove = (ev) => {
     if (!orbitActive) return;
     ev.preventDefault();
     const curPt = toCanvasPt(ev);
-    const centerPt = getCenterPt();
-    const { bearingDelta, pitchDelta } = computeNativeOrbitDragDeltas(lastPt, curPt, centerPt);
+    const { bearingDelta, pitchDelta } = computeNativeOrbitDragDeltas(lastPt, curPt, cachedCenterPt);
     lastPt = curPt;
     if (!bearingDelta && !pitchDelta) return;
     const now = typeof performance !== "undefined" ? performance.now() : Date.now();
     inertiaSamples.push({ t: now, db: bearingDelta, dp: pitchDelta });
     while (inertiaSamples.length > 1 && now - inertiaSamples[0].t > 110) inertiaSamples.shift();
-    const maxPitch = typeof map.getMaxPitch === "function" ? Number(map.getMaxPitch()) || 80 : 80;
-    map.jumpTo({
-      bearing: map.getBearing() + bearingDelta,
-      pitch: clamp(map.getPitch() + pitchDelta, 0, maxPitch),
-    });
+    pendingB += bearingDelta; pendingP += pitchDelta;
+    if (typeof requestAnimationFrame === "function") {
+      if (!orbitRaf) orbitRaf = requestAnimationFrame(flushOrbitFrame);
+    } else flushOrbitFrame();
   };
   const endOrbit = () => {
     if (!orbitActive) return;
-    orbitActive = false;
-    canvasContainer?.classList?.remove("is-orbiting");
-    try {
-      if (activePointerId !== null) canvasContainer?.releasePointerCapture?.(activePointerId);
-    } catch (_) {}
+    if (orbitRaf && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(orbitRaf); orbitRaf = null; }
+    flushOrbitFrame();
+    orbitActive = false; canvasContainer?.classList?.remove("is-orbiting");
+    try { if (activePointerId !== null) canvasContainer?.releasePointerCapture?.(activePointerId); } catch (_) {}
     activePointerId = null;
     if (inertiaSamples.length >= 2 && typeof map.easeTo === "function") {
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
       const recent = inertiaSamples.filter((s) => now - s.t <= 90);
-      const last = recent[recent.length - 1];
-      const first = recent[0];
+      const last = recent[recent.length - 1], first = recent[0];
       const dt = last && first ? Math.max(16, last.t - first.t) : 0;
       if (last && now - last.t < 55 && dt >= 16) {
         let sumB = 0, sumP = 0;
         for (const s of recent) { sumB += s.db; sumP += s.dp; }
-        const vB = sumB / dt;
-        const vP = sumP / dt;
-        if (Math.abs(vB) > 0.08 || Math.abs(vP) > 0.05) {
+        const vB = sumB / dt, vP = sumP / dt;
+        if (Math.abs(vB) > 0.06 || Math.abs(vP) > 0.04) {
           const maxPitch = typeof map.getMaxPitch === "function" ? Number(map.getMaxPitch()) || 80 : 80;
-          const extraB = clamp(vB * 120, -14, 14);
-          const extraP = clamp(vP * 90, -6, 6);
+          const extraB = clamp(vB * 220, -42, 42), extraP = clamp(vP * 140, -14, 14);
+          const dur = Math.round(clamp(260 + Math.abs(vB) * 180, 260, 560));
           map.easeTo({
             bearing: map.getBearing() + extraB,
             pitch: clamp(map.getPitch() + extraP, 0, maxPitch),
-            duration: 210,
-            easing: (t) => 1 - Math.pow(1 - t, 3),
+            duration: dur,
+            easing: (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -7 * t)),
           });
         }
       }
@@ -881,6 +873,7 @@ export function attachGoogleEarthControls(map, containerEl, callbacks = {}) {
     window.addEventListener("pointerup", endOrbit);
     window.addEventListener("pointercancel", endOrbit);
     cleanups.push(() => {
+      if (orbitRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(orbitRaf);
       canvasContainer?.removeEventListener?.("mousedown", onMouseDownCap, true);
       canvasContainer?.removeEventListener?.("pointerdown", onPointerDown, true);
       window.removeEventListener("pointermove", onPointerMove);
@@ -889,11 +882,18 @@ export function attachGoogleEarthControls(map, containerEl, callbacks = {}) {
     });
   }
 
-  // 3. 绑定原生指南针拖拽旋转 + 银河星海画布
+  // 3. 绑定原生指南针拖拽旋转 + 银河星海（单 WebGL2 上下文内联 CustomLayer 优先，零副画布上下文）
   const compassBtn = typeof document !== "undefined" ? document.getElementById("btn-ge-compass") : null;
   cleanups.push(bindCompassDialInteraction(compassBtn, map));
-
-  const starfield = attachCosmosStarfield(worldLayer, { liteMode: Boolean(callbacks.liteMode) });
+  const starfield = callbacks.useInlineStarfieldGl
+    ? {
+        updateCamera() {},
+        setActive: (flag) => callbacks.getStarfieldLayer?.()?.setActive?.(flag),
+        setLite: (flag) => callbacks.getStarfieldLayer?.()?.setLite?.(flag),
+        destroy() {},
+      }
+    : attachCosmosStarfield(worldLayer, { liteMode: Boolean(callbacks.liteMode) });
+  if (callbacks.useInlineStarfieldGl) worldLayer?.querySelector?.(".mc-cosmos-stars-canvas")?.remove?.();
   cleanups.push(() => starfield.destroy());
 
   // 4. 首次访问可关闭的操作提示（双向同步后端 ui_prefs.dismissed_hints + safeStorage 镜像，沙盒 iframe 永不复现！）

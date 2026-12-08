@@ -270,7 +270,7 @@ test("All 6 universal WorldPack v2 templates, offline geojson, and _conf_schema.
   assert.equal(schema.character_avatar_mode?.default, "auto_sync", "character_avatar_mode default must be auto_sync");
   assert.equal(schema.character_avatar_url?.default, "", "character_avatar_url default must be empty string");
   assert.equal(schema.scene_auto_generate?.default, false, "scene_auto_generate must default to false (opt-in)");
-  assert.equal(schema.tile_cache_max_mb?.default, 200, "tile_cache_max_mb default must be 200");
+  assert.equal(schema.tile_cache_max_mb?.default, 512, "tile_cache_max_mb default must be 512");
 
   // Schema labels/hints must be plain Chinese without developer jargon
   const visibleSchemaText = Object.values(schema)
@@ -471,7 +471,7 @@ test("Frontend JS modules cover all core & Universal World Engine features", () 
     ["fill-extrusion", "3D extruded buildings layer"],
     ["dragRotate: true", "360-degree Google-Earth dragRotate"],
     ["pitchWithRotate: true", "3D pitch with rotate enabled"],
-    ["fadeDuration: 80", "Smooth fast tile fadeDuration: 80"],
+    ["fadeDuration: 120", "Smooth progressive tile fadeDuration: 120"],
     ["cancelPendingTileRequestsWhileZooming: true", "Zoom tile request cancellation for 60fps"],
     ["elevateCompanionOverlayLayers", "Top-layer route/arc elevation invariant"],
     ["attachCelestialStarfield", "True 3D rotating celestial starfield"],

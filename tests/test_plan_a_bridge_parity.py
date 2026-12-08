@@ -751,13 +751,11 @@ async def test_companion_bridge_legacy_peer_and_standalone_resilience() -> None:
         assert snap["active_schedule"] == "午后阅读"
         assert snap["daily_outfit"] == {} and snap["last_dream"] == {} and snap["body_clock"] == {}
 
-        # Presence notification falls back to real push_role_state(provider_id, *, plugin, location, busy) signature
+        # Presence notification NEVER writes back to push_role_state (prevents dual-brain ping-pong loop!)
         assert await bridge.notify_host_presence_interaction(
             place_name="书店", room_name="二楼", activity="翻画册"
-        ) is True
-        assert len(legacy.role_state_pushes) == 1
-        assert legacy.role_state_pushes[0][0] == PLUGIN_ID
-        assert legacy.role_state_pushes[0][1]["location"] == "书店 · 二楼"
+        ) is False
+        assert legacy.role_state_pushes == []
 
         # push_room_sync degrades gracefully to patch_cottage_room_layout when apply_room_sync is absent
         assert await bridge.push_room_sync({

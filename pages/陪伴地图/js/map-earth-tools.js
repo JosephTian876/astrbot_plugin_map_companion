@@ -522,7 +522,7 @@ export function ensureBaseVectorOverlayLayers(map, { currentLayerMode = "satelli
     if (!map.getLayer("mc-solar-sunset-rim")) map.addLayer({ id: "mc-solar-sunset-rim", type: "line", source: "mc-solar-terminator", maxzoom: 7, filter: ["==", ["get", "band"], "terminator_line"], paint: { "line-color": "#e89a64", "line-width": 3.0, "line-blur": 5, "line-opacity": ["interpolate", ["linear"], ["zoom"], 1.2, 0.22, 5.0, 0.10, 6.5, 0] } });
     if (!map.getLayer("building-3d") && !map.getLayer("mc-buildings-extrusion")) {
       const isSat = isDarkMap;
-      map.addLayer({ id: "mc-buildings-extrusion", type: "fill-extrusion", source: "mc-buildings-3d", minzoom: isSat ? 14.5 : 12.0, layout: { visibility: !isSat || satBuildingsEnabled ? "visible" : "none" }, paint: { "fill-extrusion-color": ["case", ["==", ["get", "is_current"], true], bldgAccent, bldgColor], "fill-extrusion-height": ["get", "height"], "fill-extrusion-base": 0, "fill-extrusion-opacity": isSat ? 0.56 : 0.82, "fill-extrusion-vertical-gradient": true } });
+      map.addLayer({ id: "mc-buildings-extrusion", type: "fill-extrusion", source: "mc-buildings-3d", minzoom: isSat ? 14.5 : 12.0, layout: { visibility: !isSat || satBuildingsEnabled ? "visible" : "none" }, paint: { "fill-extrusion-color": ["case", ["==", ["get", "is_current"], true], bldgAccent, bldgColor], "fill-extrusion-height": ["get", "height"], "fill-extrusion-base": 0, "fill-extrusion-opacity": 1.0, "fill-extrusion-vertical-gradient": true } });
     }
   }
   if (!map.getLayer("mc-fog-veil-fill")) {

@@ -750,8 +750,10 @@
 :root.mc-mobile-ui .mc-m-scale-line,
 :root[data-embed="android"] .mc-m-scale-line {
   display: inline-block;
-  width: 38px;
+  width: 74px;
   height: 5px;
+  transform-origin: left center;
+  will-change: transform;
   border-left: 1.5px solid var(--mc-text-strong);
   border-right: 1.5px solid var(--mc-text-strong);
   border-bottom: 1.5px solid var(--mc-text-strong);

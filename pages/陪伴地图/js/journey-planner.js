@@ -140,6 +140,20 @@ export function formatJourneyProgress(transit) {
   };
 }
 
+/** 将路线预计耗时格式化为单行紧凑中文（>=90 分钟转为小时，避免侧栏「分钟」孤字换行）。 */
+export function formatRouteDurationZh(durationMin) {
+  const m = Number(durationMin);
+  if (!Number.isFinite(m) || m <= 0) return "约 10 分钟";
+  if (m >= 90) {
+    const hours = Math.round((m / 60) * 10) / 10;
+    const hText = Number.isInteger(hours) ? String(hours) : hours.toFixed(1).replace(/\.0$/, "");
+    return `约 ${hText} 小时`;
+  }
+  const rounded = m >= 10 ? Math.round(m) : Math.round(m * 10) / 10;
+  const mText = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1).replace(/\.0$/, "");
+  return `约 ${mText} 分钟`;
+}
+
 /**
  * 渲染侧边栏多日行程副标签、预约下一站卡片与到站续程提示卡片。
  */

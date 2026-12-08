@@ -353,6 +353,17 @@ export class CustomWorldCanvas {
     this._animRaf = requestAnimationFrame(step);
   }
 
+  cancelSmoothLoop() {
+    if (this._animRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this._animRaf);
+    }
+    this._animRaf = null;
+  }
+
+  destroy() {
+    this.cancelSmoothLoop();
+  }
+
   zoomAtClientPoint(clientX, clientY, factor) {
     if (!this.svg) return;
     const rect = this.svg.getBoundingClientRect();

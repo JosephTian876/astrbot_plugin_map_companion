@@ -177,7 +177,7 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   searchInput.type = "search"; searchInput.className = "mc-ge-search-input"; searchInput.id = "ge-search-input";
   const syncSearchPlaceholder = () => {
     const compact = typeof window !== "undefined" && Number(window.innerWidth) > 0 && Number(window.innerWidth) <= 480;
-    searchInput.placeholder = compact ? "搜索地点、城市或山脉" : "搜索地球任意地点、山脉、城市或经纬度…";
+    searchInput.placeholder = compact ? "搜索地点、城市或山脉" : "搜索地点、城市、山脉或经纬度";
   };
   syncSearchPlaceholder();
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") on(window, "resize", syncSearchPlaceholder, { passive: true });
@@ -926,7 +926,8 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   }
 
   // ---------- 实时遥测、海拔采样 & 瓦片流进度环（rAF 合批 + 拖拽期零布局重排） ----------
-  let lastCursor = null, lastElevQueryTs = 0, lastElevM = null, lastTelemetryTs = 0;
+  let lastCursor = null, lastElevQueryTs = 0, lastElevM = null, lastTelemetryTs = 0, lastCursorDomTs = 0;
+  let lastNeedleTf = "", lastTiltedState = null;
   let isMapMoving = false, telemetryRaf = 0, mouseMoveRaf = 0;
   let pendingMouseEv = null;
   let cachedVh = worldLayer.clientHeight || 720;
@@ -960,7 +961,11 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   };
 
   const setText = (el, v) => { if (el && el.textContent !== v) el.textContent = v; };
-  const syncNeedle = () => { if (hudNeedle) hudNeedle.style.transform = `rotate(${(-(map.getBearing?.() ?? 0)).toFixed(1)}deg)`; };
+  const syncNeedle = () => {
+    if (!hudNeedle) return;
+    const tf = `rotate(${(-(map.getBearing?.() ?? 0)).toFixed(1)}deg)`;
+    if (tf !== lastNeedleTf) { lastNeedleTf = tf; hudNeedle.style.transform = tf; }
+  };
   const updateTelemetry = () => {
     const center = map.getCenter?.() || { lat: 0, lng: 0 };
     const z = map.getZoom?.() ?? 2;
@@ -969,8 +974,12 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     const vh = cachedVh || 720;
 
     syncNeedle();
-    setText(btnTilt3d, pitch > 8 ? "2D" : "3D");
-    btnTilt3d.classList.toggle("is-active", pitch > 8);
+    const tiltedNow = pitch > 8;
+    if (tiltedNow !== lastTiltedState) {
+      lastTiltedState = tiltedNow;
+      setText(btnTilt3d, tiltedNow ? "2D" : "3D");
+      btnTilt3d.classList.toggle("is-active", tiltedNow);
+    }
 
     if (!compassPopover.hidden) {
       const normBear = ((Math.round(bearing) % 360) + 360) % 360;
@@ -995,7 +1004,7 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     if (!isMapMoving) {
       const eVal = queryElevationSafe(pt.lat, pt.lng);
       if (Number.isFinite(eVal)) lastElevM = eVal;
-      elevEl.textContent = formatElevationByUnit(lastElevM, unitSystem);
+      setText(elevEl, formatElevationByUnit(lastElevM, unitSystem));
     }
   };
 
@@ -1022,15 +1031,19 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     pendingMouseEv = null;
     if (!ev?.lngLat || !Number.isFinite(ev.lngLat.lat) || !Number.isFinite(ev.lngLat.lng)) return;
     lastCursor = { lat: ev.lngLat.lat, lng: ev.lngLat.lng };
-    dmsEl.textContent = formatCoordByMode(lastCursor.lat, lastCursor.lng, coordFormat);
+    const now = Date.now();
+    // 拖拽缩放期对光标经纬度 DOM 写入执行 10Hz 节流，消除 165Hz 每帧文本重排
+    if (!isMapMoving || now - lastCursorDomTs >= 100) {
+      lastCursorDomTs = now;
+      setText(dmsEl, formatCoordByMode(lastCursor.lat, lastCursor.lng, coordFormat));
+    }
     if (!isMapMoving) {
-      const now = Date.now();
       if (now - lastElevQueryTs >= 120) {
         lastElevQueryTs = now;
         const eVal = queryElevationSafe(lastCursor.lat, lastCursor.lng);
         if (Number.isFinite(eVal)) {
           lastElevM = eVal;
-          elevEl.textContent = formatElevationByUnit(eVal, unitSystem);
+          setText(elevEl, formatElevationByUnit(eVal, unitSystem));
         }
       }
     }

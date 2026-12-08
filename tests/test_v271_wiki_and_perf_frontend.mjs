@@ -394,7 +394,7 @@ await test("Strict quality gates: MapLibre tuning, ALL JS <= 1,200 lines, 0 raw 
   assert.ok(engSrc.includes("setMaxParallelImageRequests?.(budget.maxParallelImageRequests)"), "Engine must apply budget.maxParallelImageRequests");
   assert.ok(engSrc.includes("maxTileCacheSize: budget.maxTileCacheSize"), "Engine must apply budget.maxTileCacheSize");
   assert.ok(engSrc.includes("refreshExpiredTiles: false"), "Must set refreshExpiredTiles: false");
-  assert.ok(engSrc.includes("fadeDuration: 80"), "Must preserve fadeDuration: 80");
+  assert.ok(engSrc.includes("fadeDuration: 120"), "Must preserve smooth fadeDuration: 120");
   assert.ok(engSrc.includes("cancelPendingTileRequestsWhileZooming: true"), "Must preserve cancelPendingTileRequestsWhileZooming: true");
 
   // Check ALL non-vendor JS files <= 1,200 lines & node --check & 0 bare localStorage & 0 CDN & 0 CARTO

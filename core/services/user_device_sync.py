@@ -17,7 +17,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
-from ..coord_transform import gcj02_to_wgs84, haversine_km, wgs84_to_gcj02
+from ..coord_transform import bd09_to_gcj02, gcj02_to_wgs84, haversine_km, wgs84_to_gcj02
 from ..weather_service import resolve_tzinfo
 from ..world_models import DEFAULT_ROLE_ID
 from .common import (
@@ -984,16 +984,28 @@ class UserDeviceSyncService(MapServiceBase):
             in_lat = self._finite_float(raw_loc.get("lat", raw_loc.get("latitude")))
             in_lng = self._finite_float(raw_loc.get("lng", raw_loc.get("longitude")))
             if in_lat is not None and in_lng is not None and -90.0 <= in_lat <= 90.0 and -180.0 <= in_lng <= 180.0:
-                raw_coord_sys = str(raw_loc.get("coord_system") or "auto").strip().lower()
+                raw_coord_sys = str(raw_loc.get("coord_system") or "").strip().lower().replace("_", "-")
                 raw_provider = str(raw_loc.get("location_provider") or raw_loc.get("provider") or "").strip().lower()
-                if raw_coord_sys in ("gcj02", "gcj-02", "autonavi", "amap"):
+                already_normalized_wgs = bool(raw_loc.get("normalized_to_wgs84")) or bool(
+                    str(raw_loc.get("raw_coord_system") or "").strip()
+                )
+                if raw_coord_sys in ("wgs84", "wgs-84", "gps", "epsg:4326", "4326"):
+                    # Strictly honor explicit WGS-84 — NEVER re-run gcj02_to_wgs84 even if provider == "amap"!
+                    coord_sys = "wgs84"
+                elif raw_coord_sys in ("bd09", "bd-09", "bd09ll", "baidu"):
+                    coord_sys = "bd09"
+                elif raw_coord_sys in ("gcj02", "gcj-02", "autonavi", "amap", "mars"):
                     coord_sys = "gcj02"
-                elif raw_coord_sys in ("wgs84", "gps"):
+                elif already_normalized_wgs:
+                    # Gateway already normalized to WGS-84 (recorded raw_coord_system / normalized_to_wgs84)
                     coord_sys = "wgs84"
                 else:
                     # "auto" or omitted (e.g. legacy v0.4.1 3-decimal payloads)
                     coord_sys = "gcj02" if raw_provider in ("amap", "autonavi", "gcj02") else "wgs84"
-                if coord_sys == "gcj02":
+                if coord_sys == "bd09":
+                    gcj_lat, gcj_lng = bd09_to_gcj02(in_lat, in_lng)
+                    wgs_lat, wgs_lng = gcj02_to_wgs84(gcj_lat, gcj_lng)
+                elif coord_sys == "gcj02":
                     wgs_lat, wgs_lng = gcj02_to_wgs84(in_lat, in_lng)
                     gcj_lat, gcj_lng = in_lat, in_lng
                 else:

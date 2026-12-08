@@ -430,7 +430,7 @@ def test_cep_v1_gateway_mount_path_allowlist_and_cookie_security() -> None:
         ("/map/api/bootstrap?token=abc&scope=private", "/api/bootstrap", "scope=private"),
         ("/map/ws?token=abc", "/ws", ""),
         ("/map/events/stream", "/events/stream", ""),
-        ("/map/js/app.js?v=1.0.0-beta.2", "/js/app.js", "v=1.0.0-beta.2"),
+        ("/map/js/app.js?v=1.0.0-beta.3", "/js/app.js", "v=1.0.0-beta.3"),
         ("/map/world.pmtiles", "/world.pmtiles", ""),
     ):
         sub, clean_q, reject = validate_map_proxy_path(ok_path)

@@ -7,7 +7,7 @@ import { resolveCanonicalTheme } from "./ecosystem-bridge.js";
 import { mcIcon, resolveTransitModeMeta } from "./mc-icons.js";
 import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
 import { attachPhotoLightboxActions, hydratePin, resolvePhotoSrc } from "./photo-pin-hydrator.js";
-import { estimateGeodesicDestinationLite, formatJourneyProgress, isPlaceUndiscovered, renderJourneyStatusAndQueue } from "./journey-planner.js";
+import { estimateGeodesicDestinationLite, formatJourneyProgress, formatRouteDurationZh, isPlaceUndiscovered, renderJourneyStatusAndQueue } from "./journey-planner.js";
 import { syncBrandIconDom, TopbarController } from "./topbar-controller.js";
 
 function esc(str) {
@@ -386,7 +386,7 @@ export class UiPanels {
             <div class="mc-dest-item" data-hover-route="${esc(item.place.place_id)}">
               <div class="mc-dest-info">
                 <div class="mc-dest-name">${esc(item.place.name.replace(/\s*\([^)]*\)/g, ""))}${isFog ? ` <span class="mc-badge">未访</span>` : ""}</div>
-                <div class="mc-dest-meta">${esc(item.label || MODE_LABELS[item.mode] || "前往")} · 约 ${esc(item.duration_min || 10)} 分钟</div>
+                <div class="mc-dest-meta" title="${esc(`${item.label || MODE_LABELS[item.mode] || "前往"} · ${formatRouteDurationZh(item.duration_min || 10)}`)}"><span class="mc-dest-meta-label">${esc(item.label || MODE_LABELS[item.mode] || "前往")}</span><span class="mc-dest-meta-sep" aria-hidden="true">·</span><span class="mc-dest-duration">${esc(formatRouteDurationZh(item.duration_min || 10))}</span></div>
               </div>
               <div class="mc-dest-actions">
                 <button type="button" class="mc-btn mc-btn-sm ${isQueued ? "mc-btn-primary" : "mc-btn-ghost"}" data-queue-next="${esc(item.place.place_id)}" title="预约为抵达后的下一站">${isQueued ? "已预约" : "预约"}</button>

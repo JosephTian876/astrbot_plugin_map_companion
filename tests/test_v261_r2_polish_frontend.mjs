@@ -293,12 +293,13 @@ await testAsync("Deliverable 4: layer-popover-art.js uses preserveAspectRatio sl
     assert.match(pref, /preserveAspectRatio="xMidYMid slice"/);
   }
 
-  // 4b. Vector styles (vector3d / openfreemap / offline) skip /api/tiles/prefetch (0 HTTP 400 noise)
-  assert.equal(mapLayerModeToPrefetchProvider("vector3d"), null);
+  // 4b. OpenFreeMap vector3d prefetches via openfreemap_vector (HTTP 200); legacy openfreemap / offline skip cleanly
+  assert.equal(mapLayerModeToPrefetchProvider("vector3d"), "openfreemap_vector");
   assert.equal(mapLayerModeToPrefetchProvider("openfreemap"), null);
   assert.equal(mapLayerModeToPrefetchProvider("offline"), null);
   assert.equal(mapLayerModeToPrefetchProvider("satellite"), "esri_imagery");
   assert.equal(mapLayerModeToPrefetchProvider("night"), "nasa_black_marble");
+  assert.equal(mapLayerModeToPrefetchProvider("night", 12), "openfreemap_vector");
   assert.equal(mapLayerModeToPrefetchProvider("sentinel2"), "eox_sentinel2");
   assert.equal(mapLayerModeToPrefetchProvider("classic"), "osm");
 
@@ -310,15 +311,27 @@ await testAsync("Deliverable 4: layer-popover-art.js uses preserveAspectRatio sl
     debounceMs: 10,
   });
   skipPrefetcher.trigger(47.3769, 8.5417, 13);
+  const offlinePrefetcher = createTilePrefetcher({
+    apiClient: { prefetchTiles: async (p) => { calls.push(p); return { ok: true }; } },
+    getProvider: () => mapLayerModeToPrefetchProvider("offline"),
+    isEnabled: () => true,
+    debounceMs: 10,
+  });
+  offlinePrefetcher.trigger(47.3769, 8.5417, 13);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(calls.length, 0, "legacy openfreemap/offline MUST skip /api/tiles/prefetch (0 HTTP 400 noise)");
+
+  // Vector3D prefetches cleanly via openfreemap_vector
   const vecPrefetcher = createTilePrefetcher({
     apiClient: { prefetchTiles: async (p) => { calls.push(p); return { ok: true }; } },
-    getProvider: () => mapLayerModeToPrefetchProvider("vector3d"),
+    getProvider: (z) => mapLayerModeToPrefetchProvider("vector3d", z),
     isEnabled: () => true,
     debounceMs: 10,
   });
   vecPrefetcher.trigger(47.3769, 8.5417, 13);
   await new Promise((r) => setTimeout(r, 40));
-  assert.equal(calls.length, 0, "openfreemap/vector3d MUST skip /api/tiles/prefetch (0 HTTP 400 noise)");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].provider, "openfreemap_vector");
 
   // Raster satellite still prefetches cleanly
   const satPrefetcher = createTilePrefetcher({
@@ -329,8 +342,8 @@ await testAsync("Deliverable 4: layer-popover-art.js uses preserveAspectRatio sl
   });
   satPrefetcher.trigger(47.3769, 8.5417, 13);
   await new Promise((r) => setTimeout(r, 40));
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].provider, "esri_imagery");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].provider, "esri_imagery");
 });
 
 test("Deliverable 5: Strict repo invariants + v2.6.1 version bump consistency", () => {

@@ -521,8 +521,8 @@ test("Mobile touch gesture deadzone math, MapLibre tuning, multi-touch controlle
   assert.equal(events.some((e) => e[0] === "tap"), false, "Must NEVER emit ghost tap after multi-touch");
   cleanup();
 
-  // MapLibre dragPan tuning + viewport meta + CSS touch-action
-  assert.deepEqual(gesturesMod.MAPLIBRE_DRAG_PAN_TUNING, { linearity: 0.18, deceleration: 1650, maxSpeed: 2200 });
+  // MapLibre dragPan Google Earth C1 tuning + viewport meta + CSS touch-action
+  assert.deepEqual(gesturesMod.MAPLIBRE_DRAG_PAN_TUNING, { linearity: 0.48, deceleration: 1550, maxSpeed: 2600 });
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
   assert.ok(html.includes("width=device-width, initial-scale=1.0, viewport-fit=cover"), "index.html viewport must support viewport-fit=cover and WCAG 1.4.4 zoom (map canvas uses touch-action: none)");
   const css = fs.readFileSync(path.join(PAGE_DIR, "styles", "map-views.css"), "utf8");

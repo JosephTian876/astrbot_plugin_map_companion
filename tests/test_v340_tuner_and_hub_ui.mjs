@@ -417,17 +417,17 @@ test("v3.4.0 Cross-Track Seam: PerformanceTuner live hot-apply to Stage & MapEng
   assert.equal(mockMapEngine.terrainEnabled, true);
   assert.equal(atmoVisible, true);
 
-  // 3) Verify release version parity (v1.0.0-beta.2) & AGPL-3.0 license across all release artifacts
-  assert.match(fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8"), /^version:\s*"?1\.0\.0-beta\.2"?\s*$/m);
-  assert.match(fs.readFileSync(path.join(REPO_ROOT, "pyproject.toml"), "utf8"), /^version\s*=\s*"1\.0\.0-beta\.2"\s*$/m);
-  assert.match(fs.readFileSync(path.join(REPO_ROOT, "main.py"), "utf8"), /^PLUGIN_VERSION\s*=\s*"1\.0\.0-beta\.2"\s*$/m);
-  assert.match(fs.readFileSync(path.join(REPO_ROOT, "core", "proxy_config.py"), "utf8"), /AstrBotMapCompanion\/1\.0\.0-beta\.2/);
-  assert.match(fs.readFileSync(path.join(REPO_ROOT, "RELEASE_NOTES.md"), "utf8"), /^## v1\.0\.0-beta\.2/m);
+  // 3) Verify release version parity (v1.0.0-beta.3) & AGPL-3.0 license across all release artifacts
+  assert.match(fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8"), /^version:\s*"?1\.0\.0-beta\.3"?\s*$/m);
+  assert.match(fs.readFileSync(path.join(REPO_ROOT, "pyproject.toml"), "utf8"), /^version\s*=\s*"1\.0\.0-beta\.3"\s*$/m);
+  assert.match(fs.readFileSync(path.join(REPO_ROOT, "main.py"), "utf8"), /^PLUGIN_VERSION\s*=\s*"1\.0\.0-beta\.3"\s*$/m);
+  assert.match(fs.readFileSync(path.join(REPO_ROOT, "core", "proxy_config.py"), "utf8"), /AstrBotMapCompanion\/1\.0\.0-beta\.3/);
+  assert.match(fs.readFileSync(path.join(REPO_ROOT, "RELEASE_NOTES.md"), "utf8"), /^## v1\.0\.0-beta\.3/m);
   const lic = fs.readFileSync(path.join(REPO_ROOT, "LICENSE"), "utf8");
   assert.ok(lic.includes("GNU AFFERO GENERAL PUBLIC LICENSE") && lic.includes("Version 3, 19 November 2007"), "LICENSE must be official AGPL-3.0");
   const html = fs.readFileSync(path.join(PAGE_ROOT, "index.html"), "utf8");
-  assert.ok(html.includes("./styles/tokens.css?v=1.0.0-beta.2"), "index.html CSS must use ?v=1.0.0-beta.2 cache-buster");
-  assert.ok(html.includes("./js/app.js?v=1.0.0-beta.2"), "index.html app.js must use ?v=1.0.0-beta.2 cache-buster");
+  assert.ok(html.includes("./styles/tokens.css?v=1.0.0-beta.3"), "index.html CSS must use ?v=1.0.0-beta.3 cache-buster");
+  assert.ok(html.includes("./js/app.js?v=1.0.0-beta.3"), "index.html app.js must use ?v=1.0.0-beta.3 cache-buster");
   assert.equal(html.includes("?v=3.3.0"), false, "index.html must have 0 stale ?v=3.3.0 query strings");
   assert.equal(html.includes("?v=3.4.0"), false, "index.html must have 0 stale ?v=3.4.0 query strings");
   assert.equal(html.includes("?v=4.0.0"), false, "index.html must have 0 stale ?v=4.0.0 query strings");

@@ -7,7 +7,7 @@
   sleep/indoor-hop/group guards, atomic reservation reuse.
 - Item #5: Human-like ``autonomous_photo_share_mode`` (default ``"proactive_budget"``),
   fixed ``map_generate_scene_art`` (``scope_kind``, ``pin_to_place``, ``send_to_user``,
-  fail-closed delivery gate), Lane B structured factual context delegation to
+  fail-closed delivery gate), proactive structured factual context delegation to
   ``private_companion`` with graceful ``pin_only`` fallback — ZERO word-lists!
 - Item #14: Single-Source-of-Truth Hard Sleep Lock, tick() order, 同频陪伴 timezone
   & solar_phase alignment (private + group), structured schedule mapping (never drops
@@ -861,7 +861,7 @@ class TestPhotoPinSyncCaptionsAndAutonomy(unittest.TestCase):
         self.assertFalse(ok_sleep)
         self.assertEqual(r_sleep, "sleeping")
 
-        # 3. Lane B autonomous_photo_share_mode: proactive delegation, cooldown & daily limit enforcement!
+        # 3. Proactive autonomous_photo_share_mode: delegation, cooldown & daily limit enforcement!
         submitted_moments: list[dict[str, Any]] = []
 
         async def _mock_submit(payload: dict[str, Any]) -> dict[str, Any]:

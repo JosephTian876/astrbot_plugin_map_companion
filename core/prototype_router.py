@@ -505,6 +505,129 @@ PERSONA_TEMPLATE_PROTOTYPE_ROUTES: tuple[PrototypeRoute, ...] = (
     ),
 )
 
+ROUTINE_INTENT_PROTOTYPE_ROUTES: tuple[PrototypeRoute, ...] = (
+    PrototypeRoute(
+        name="bedroom",
+        utterances=(
+            "Resting quietly on the bed, taking an afternoon nap, preparing to sleep, or waking up softly in the bedroom.",
+            "回到卧室休息小憩、睡前放松看会儿天花板、赖床醒来或准备入睡。",
+            "Unwinding in bed under warm blankets for quiet rest and sleep recovery.",
+        ),
+    ),
+    PrototypeRoute(
+        name="living",
+        utterances=(
+            "Relaxing on the living room sofa, chatting casually, tidying the lounge, or watching a movie at home.",
+            "在客厅沙发上放松歇息、追剧看电影、喝茶聊天或简单整理家务。",
+            "Spending comfortable leisure time indoors in the main living room.",
+        ),
+    ),
+    PrototypeRoute(
+        name="kitchen",
+        utterances=(
+            "Cooking dinner, preparing breakfast, brewing hot tea or coffee, and enjoying a home-cooked meal at the dining table.",
+            "在厨房准备早饭或做晚饭、煮热茶冲咖啡、烘焙点心或在餐桌边用餐。",
+            "Making homemade food, warming soup, and dining comfortably in the kitchen.",
+        ),
+    ),
+    PrototypeRoute(
+        name="study",
+        utterances=(
+            "Sitting at the desk to read books, write a diary, review notes, study focused subjects, or handle quiet work.",
+            "回到书房坐在书桌前看书学习、写日记笔记、整理资料或专注处理工作。",
+            "Focused reading, journaling, research, and quiet desk study indoors.",
+        ),
+    ),
+    PrototypeRoute(
+        name="balcony",
+        utterances=(
+            "Stepping onto the balcony or terrace to enjoy the breeze, water potted plants, watch sunset clouds, or stargaze.",
+            "去阳台露台吹风透气、给绿植浇水、看傍晚晚霞或在夜空下仰望星星。",
+            "Standing out on the apartment terrace taking in fresh air and open sky views.",
+        ),
+    ),
+    PrototypeRoute(
+        name="bathroom",
+        utterances=(
+            "Taking a warm bath or shower, washing up in the morning, doing skincare, and freshening up in the bathroom.",
+            "去浴室泡热水澡、洗漱刷牙、护肤吹头发并换上舒适居家服。",
+            "Grooming, bathing, and evening wash-up routine inside the bathroom.",
+        ),
+    ),
+    PrototypeRoute(
+        name="music",
+        utterances=(
+            "Practicing classical piano repertoire, rehearsing musical pieces, tuning an instrument, or composing melodies in the music room.",
+            "回琴房练钢琴、分段精练曲目、弹奏乐器或沉浸在音乐排练中。",
+            "Dedicated instrumental rehearsal, piano practice, and musical performance study.",
+        ),
+    ),
+    PrototypeRoute(
+        name="studio",
+        utterances=(
+            "Sketching illustrations, watercolor painting at an easel, crafting handmade projects, or working on creative design in the studio.",
+            "在画室或创作工作室里画画写生、水彩创作、做手工或构思设计作品。",
+            "Artistic painting, drawing, and hands-on creative craft inside a home atelier.",
+        ),
+    ),
+    PrototypeRoute(
+        name="cafe",
+        utterances=(
+            "Heading out to a neighborhood coffee shop or bakery cafe for pour-over coffee, latte, pastries, and reading by the window.",
+            "出门去楼下或街角的精品咖啡馆喝手冲拿铁、吃甜点并靠窗看书小憩。",
+            "Visiting a cozy cafe outside for afternoon coffee and desserts.",
+        ),
+    ),
+    PrototypeRoute(
+        name="dining",
+        utterances=(
+            "Going out to a local restaurant, bistro, or teahouse for lunch, dinner, or specialty street food.",
+            "出门去附近的餐厅、小馆子或茶楼吃午饭晚饭、品尝特色美食。",
+            "Dining out at a neighborhood eatery or restaurant away from home.",
+        ),
+    ),
+    PrototypeRoute(
+        name="walk",
+        utterances=(
+            "Going outside for a refreshing stroll through a city park, lakeside promenade, harbor pier, or quiet tree-lined street.",
+            "出门去公园、湖畔步道、海边或林荫街道散步遛弯、晒太阳透气。",
+            "Taking a leisurely outdoor walk around scenic parks and public plazas.",
+        ),
+    ),
+    PrototypeRoute(
+        name="bookstore",
+        utterances=(
+            "Visiting an independent bookstore or public library to browse novels, art books, vinyl records, and quiet reading tables.",
+            "出门去独立书店或城市图书馆挑书翻画册、安静阅读并挑选文具唱片。",
+            "Browsing shelves and reading quietly at a nearby bookshop or library.",
+        ),
+    ),
+    PrototypeRoute(
+        name="errand",
+        utterances=(
+            "Stepping out to buy fresh groceries at a market, pick up daily necessities, or run quick shopping errands downtown.",
+            "出门去市集超市采购生鲜食材、买日用品或顺路逛街办点杂事。",
+            "Running practical local errands and shopping for everyday supplies.",
+        ),
+    ),
+    PrototypeRoute(
+        name="museum",
+        utterances=(
+            "Visiting an art museum, gallery exhibition, or concert hall performance venue in the city.",
+            "出门去美术馆看展览、逛艺术画廊或前往音乐厅剧院欣赏演出。",
+            "Exploring cultural exhibitions, museums, galleries, and live concerts.",
+        ),
+    ),
+    PrototypeRoute(
+        name="transit",
+        utterances=(
+            "Commuting by metro, train station, bus, or airport terminal while traveling across districts or cities.",
+            "乘坐地铁、公交、火车高铁或在车站机场换乘通勤出行。",
+            "In transit via rail, subway, or public transport between destinations.",
+        ),
+    ),
+)
+
 
 class PrototypeRouterCache:
     """Thread-safe-enough in-process cache mapping ``(bank_key, embedder_id)`` -> router."""

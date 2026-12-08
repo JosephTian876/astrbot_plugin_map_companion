@@ -1052,11 +1052,8 @@ export class MobileUxController {
     if (!mlMap || this._mapBound === mlMap) return;
     this._mapBound = mlMap;
     const scheduleSync = () => {
-      if (this._scaleRaf) return;
-      this._scaleRaf = requestAnimationFrame(() => {
-        this._scaleRaf = null;
-        this._syncScaleAndCompass();
-      });
+      if (!this.isMobileActive() || this._scaleRaf) return;
+      this._scaleRaf = requestAnimationFrame(() => { this._scaleRaf = null; this._syncScaleAndCompass(); });
     };
     mlMap.on?.("move", scheduleSync);
     mlMap.on?.("zoom", scheduleSync);
@@ -1066,24 +1063,25 @@ export class MobileUxController {
   }
 
   _syncScaleAndCompass() {
+    if (!this.isMobileActive()) return;
     const engine = this.app?.mapEngine;
-    const mlLive = Boolean(engine?.mlMap && !engine?._webglContextLost && engine?.activeTier !== "tier0_offline");
-    const mlMap = mlLive ? engine.mlMap : null;
+    const mlMap = engine?.mlMap && !engine?._webglContextLost && engine?.activeTier !== "tier0_offline" ? engine.mlMap : null;
     const scaleLine = document.getElementById("mc-m-scale-line");
     const scaleLabel = document.getElementById("mc-m-scale-label");
     const compassBtn = document.getElementById("mc-mobile-compass");
     const needle = document.getElementById("mc-m-compass-needle");
-
     if (mlMap && typeof mlMap.getZoom === "function") {
       const spec = computeMobileScaleBar(mlMap.getZoom(), mlMap.getCenter?.()?.lat || 0, 74);
-      if (scaleLine && spec?.widthPx) scaleLine.style.width = `${Math.max(24, Math.min(78, Math.round(spec.widthPx)))}px`;
-      if (scaleLabel && spec?.label) scaleLabel.textContent = spec.label;
-
+      const tf = spec?.widthPx ? `scaleX(${Math.max(0.32, Math.min(1.05, spec.widthPx / 74)).toFixed(4)})` : "";
+      if (scaleLine && tf && tf !== this._lastMobileScaleTf) { this._lastMobileScaleTf = tf; scaleLine.style.transform = tf; }
+      if (scaleLabel && spec?.label && spec.label !== this._lastMobileScaleText) { this._lastMobileScaleText = spec.label; scaleLabel.textContent = spec.label; }
       const bearing = Number(mlMap.getBearing?.() || 0);
-      if (compassBtn) compassBtn.hidden = Math.abs(bearing) <= 1.5;
-      if (needle) needle.style.transform = `rotate(${(-bearing).toFixed(1)}deg)`;
-    } else if (compassBtn) {
-      compassBtn.hidden = true;
+      const hideCompass = Math.abs(bearing) <= 1.5;
+      if (compassBtn && hideCompass !== this._lastMobileCompassHidden) { this._lastMobileCompassHidden = hideCompass; compassBtn.hidden = hideCompass; }
+      const needleTf = `rotate(${(-bearing).toFixed(1)}deg)`;
+      if (needle && !hideCompass && needleTf !== this._lastMobileNeedleTf) { this._lastMobileNeedleTf = needleTf; needle.style.transform = needleTf; }
+    } else if (compassBtn && this._lastMobileCompassHidden !== true) {
+      this._lastMobileCompassHidden = true; compassBtn.hidden = true;
     }
   }
 

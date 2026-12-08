@@ -888,7 +888,7 @@
   font-size: var(--mc-text-xs);
   color: var(--mc-text-soft);
   text-align: center;
-  transition: all var(--mc-dur-fast) var(--mc-ease);
+  transition: background-color var(--mc-dur-fast) var(--mc-ease), color var(--mc-dur-fast) var(--mc-ease), box-shadow var(--mc-dur-fast) var(--mc-ease);
 }
 
 .mc-realism-btn.is-active {
@@ -1015,8 +1015,29 @@
 }
 
 .mc-dest-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
   font-size: var(--mc-text-2xs);
   color: var(--mc-text-soft);
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mc-dest-meta-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-dest-meta-sep,
+.mc-dest-duration {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 /* 拍立得照片钉与记忆胶囊 */

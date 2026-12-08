@@ -230,6 +230,66 @@ void main() {
 }
 `;
 
+export const STARFIELD_CUSTOM_VS = `#version 300 es
+precision highp float;
+
+in vec3 a_dir;
+in vec4 a_meta;
+
+uniform vec3 u_basisR;
+uniform vec3 u_basisU;
+uniform vec3 u_basisZ;
+uniform vec2 u_viewport;
+uniform float u_focal;
+uniform float u_dpr;
+uniform float u_zoomFade;
+
+out vec3 v_color;
+out float v_alpha;
+out float v_glow;
+out float v_radiusPx;
+
+vec3 spectralColor(float idx) {
+  if (idx < 0.5) return vec3(0.812, 0.902, 1.000);
+  if (idx < 1.5) return vec3(0.965, 0.976, 1.000);
+  if (idx < 2.5) return vec3(1.000, 0.973, 0.925);
+  if (idx < 3.5) return vec3(1.000, 0.894, 0.722);
+  return vec3(1.000, 0.816, 0.659);
+}
+
+void main() {
+  float cz = dot(a_dir, u_basisZ);
+  if (cz <= 0.04 || u_zoomFade <= 0.004) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    v_alpha = 0.0;
+    v_glow = 0.0;
+    v_radiusPx = 0.0;
+    v_color = vec3(1.0);
+    return;
+  }
+  float cx = dot(a_dir, u_basisR);
+  float cy = dot(a_dir, u_basisU);
+  float inv = u_focal / (0.68 + cz);
+  float px = u_viewport.x * 0.5 + cx * inv;
+  float py = u_viewport.y * 0.5 - cy * inv;
+  vec2 ndc = vec2((px / max(1.0, u_viewport.x)) * 2.0 - 1.0, 1.0 - (py / max(1.0, u_viewport.y)) * 2.0);
+  // Placed at NDC z=0.9999 (window Z=0.99995 under depthRange[0,1]): strictly behind MapLibre 3D globe depth
+  // and strictly in front of cleared empty-space depth (1.0), giving pixel-accurate Earth occlusion with alpha:false!
+  gl_Position = vec4(ndc, 0.9999, 1.0);
+
+  float r = a_meta.x;
+  float glow = a_meta.w;
+  float spriteCssPx = glow > 0.5 ? max(7.0, r * 5.2) : max(1.5, r * 2.6);
+  gl_PointSize = clamp(spriteCssPx * u_dpr, 1.25, 24.0);
+
+  v_color = spectralColor(a_meta.z);
+  v_alpha = clamp(a_meta.y * (0.68 + 0.32 * cz) * u_zoomFade, 0.0, 1.0);
+  v_glow = glow;
+  v_radiusPx = r;
+}
+`;
+
 export const STARFIELD_FS = `#version 300 es
 precision highp float;
 
@@ -625,6 +685,173 @@ export function attachCelestialStarfield(worldLayerEl, { liteMode = false } = {}
       glRenderer?.dispose?.();
       glRenderer = null;
       canvas.remove?.();
+    },
+  };
+}
+
+/**
+ * 单 WebGL2 上下文内联星空 CustomLayer（零副画布、解禁主画布 `alpha: false` DirectComposition 硬件零拷贝叠加）：
+ * - 直接复用 MapLibre 主 WebGL2 上下文在 `layers[0]` 之前绘制 1,365 颗 J2000 针尖恒星与银河星尘；
+ * - 借助 MapLibre 球面深度预写 + `depthRange(0,1)` + `z_ndc=0.9999` 自动实现像素级地球遮挡；
+ * - 城市缩放 (`z > 5.8`) 或平面投影瞬间 0 DrawCall 早退。
+ */
+export function createCelestialStarfieldCustomLayer(id = "mc-cosmos-starfield-gl", { liteMode = false } = {}) {
+  let mapRef = null;
+  let program = null;
+  let vbo = null;
+  let vao = null;
+  let locs = null;
+  let isLite = Boolean(liteMode);
+  let active = true;
+  let drawCalls = 0;
+
+  return {
+    id,
+    type: "custom",
+    renderingMode: "2d",
+    isReady() {
+      return Boolean(program && vbo);
+    },
+    setLite(flag) {
+      const next = Boolean(flag);
+      if (next === isLite) return;
+      isLite = next;
+      try { mapRef?.triggerRepaint?.(); } catch (_) {}
+    },
+    setActive(flag) {
+      const next = Boolean(flag);
+      if (next === active) return;
+      active = next;
+      try { mapRef?.triggerRepaint?.(); } catch (_) {}
+    },
+    getStats() {
+      return { backend: program ? "maplibre-custom-webgl2" : "none", drawCalls, totalStars: SHARED_CATALOG.totalStars };
+    },
+    onAdd(map, gl) {
+      mapRef = map;
+      if (!gl || typeof gl.createShader !== "function" || typeof gl.drawArrays !== "function") return;
+      try {
+        const compile = (type, src) => {
+          const sh = gl.createShader(type);
+          gl.shaderSource(sh, src);
+          gl.compileShader(sh);
+          if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+            gl.deleteShader(sh);
+            return null;
+          }
+          return sh;
+        };
+        const vs = compile(gl.VERTEX_SHADER, STARFIELD_CUSTOM_VS);
+        const fs = compile(gl.FRAGMENT_SHADER, STARFIELD_FS);
+        if (!vs || !fs) {
+          if (vs) gl.deleteShader(vs);
+          if (fs) gl.deleteShader(fs);
+          return;
+        }
+        const prog = gl.createProgram();
+        gl.attachShader(prog, vs);
+        gl.attachShader(prog, fs);
+        gl.linkProgram(prog);
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+          gl.deleteProgram(prog);
+          return;
+        }
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, buildStarfieldVertexBuffer(SHARED_CATALOG), gl.STATIC_DRAW);
+
+        const aDir = gl.getAttribLocation(prog, "a_dir");
+        const aMeta = gl.getAttribLocation(prog, "a_meta");
+        if (typeof gl.createVertexArray === "function") {
+          vao = gl.createVertexArray();
+          gl.bindVertexArray(vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          const stride = 7 * 4;
+          if (aDir >= 0) { gl.enableVertexAttribArray(aDir); gl.vertexAttribPointer(aDir, 3, gl.FLOAT, false, stride, 0); }
+          if (aMeta >= 0) { gl.enableVertexAttribArray(aMeta); gl.vertexAttribPointer(aMeta, 4, gl.FLOAT, false, stride, 12); }
+          gl.bindVertexArray(null);
+        }
+
+        program = prog;
+        vbo = buf;
+        locs = {
+          a_dir: aDir,
+          a_meta: aMeta,
+          u_basisR: gl.getUniformLocation(prog, "u_basisR"),
+          u_basisU: gl.getUniformLocation(prog, "u_basisU"),
+          u_basisZ: gl.getUniformLocation(prog, "u_basisZ"),
+          u_viewport: gl.getUniformLocation(prog, "u_viewport"),
+          u_focal: gl.getUniformLocation(prog, "u_focal"),
+          u_dpr: gl.getUniformLocation(prog, "u_dpr"),
+          u_zoomFade: gl.getUniformLocation(prog, "u_zoomFade"),
+        };
+      } catch (_) {
+        program = null;
+        vbo = null;
+      }
+    },
+    render(gl, options) {
+      if (!program || !vbo || !mapRef || !active) return;
+      const z = Number(mapRef.getZoom?.() ?? 12);
+      if (!Number.isFinite(z) || z > SLEEP_ZOOM) return;
+      const pTrans = Number(options?.defaultProjectionData?.projectionTransition);
+      if (Number.isFinite(pTrans) && pTrans < 0.05) return;
+      const zoomFade = z < 4.6 ? 1.0 : Math.max(0, 1 - (z - 4.6) / (SLEEP_ZOOM - 4.6));
+      if (zoomFade <= 0.005) return;
+
+      const center = mapRef.getCenter?.() || { lng: 16.37, lat: 48.2 };
+      const bearing = Number(mapRef.getBearing?.() || 0);
+      const pitch = Number(mapRef.getPitch?.() || 0);
+      const basis = computeCelestialBasis({ lng: center.lng, lat: center.lat, bearing, pitch });
+
+      const dpr = Math.max(1, Number(mapRef.getPixelRatio?.()) || (typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1));
+      const physW = Math.max(1, Number(gl.canvas?.width) || 1280);
+      const physH = Math.max(1, Number(gl.canvas?.height) || 800);
+      const width = physW / dpr;
+      const height = physH / dpr;
+
+      gl.useProgram(program);
+      if (locs.u_basisR) gl.uniform3f(locs.u_basisR, basis.rx, basis.ry, basis.rz);
+      if (locs.u_basisU) gl.uniform3f(locs.u_basisU, basis.ux, basis.uy, basis.uz);
+      if (locs.u_basisZ) gl.uniform3f(locs.u_basisZ, basis.zx, basis.zy, basis.zz);
+      if (locs.u_viewport) gl.uniform2f(locs.u_viewport, width, height);
+      if (locs.u_focal) gl.uniform1f(locs.u_focal, Math.max(width, height) * 0.72);
+      if (locs.u_dpr) gl.uniform1f(locs.u_dpr, dpr);
+      if (locs.u_zoomFade) gl.uniform1f(locs.u_zoomFade, zoomFade);
+
+      if (vao && typeof gl.bindVertexArray === "function") {
+        gl.bindVertexArray(vao);
+      } else {
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        const stride = 7 * 4;
+        if (locs.a_dir >= 0) { gl.enableVertexAttribArray(locs.a_dir); gl.vertexAttribPointer(locs.a_dir, 3, gl.FLOAT, false, stride, 0); }
+        if (locs.a_meta >= 0) { gl.enableVertexAttribArray(locs.a_meta); gl.vertexAttribPointer(locs.a_meta, 4, gl.FLOAT, false, stride, 12); }
+      }
+
+      gl.enable?.(gl.DEPTH_TEST);
+      gl.depthMask?.(false);
+      gl.depthFunc?.(gl.LEQUAL);
+      gl.depthRange?.(0.0, 1.0);
+      gl.enable?.(gl.BLEND);
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+      const count = isLite ? Math.ceil(SHARED_CATALOG.totalStars * 0.52) : SHARED_CATALOG.totalStars;
+      gl.drawArrays(gl.POINTS, 0, count);
+      drawCalls += 1;
+
+      if (vao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
+    },
+    onRemove(_map, gl) {
+      try { if (vao) gl?.deleteVertexArray?.(vao); } catch (_) {}
+      try { if (vbo) gl?.deleteBuffer?.(vbo); } catch (_) {}
+      try { if (program) gl?.deleteProgram?.(program); } catch (_) {}
+      vao = null;
+      vbo = null;
+      program = null;
+      locs = null;
+      mapRef = null;
     },
   };
 }

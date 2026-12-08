@@ -439,7 +439,7 @@ def evaluate_autonomous_photo_moment(
     private_scope_bound: bool = False,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Objective-only pre-flight gate for Lane B autonomous photo moments.
+    """Objective-only pre-flight gate for proactive autonomous photo moments.
 
     Checks ONLY structured/objective state (ZERO keyword/regex text heuristics):
     - ``share_mode != "off"``

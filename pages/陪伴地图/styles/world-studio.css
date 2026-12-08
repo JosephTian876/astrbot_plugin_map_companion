@@ -476,7 +476,7 @@
   font-size: var(--mc-text-xs);
   font-weight: 600;
   cursor: pointer;
-  transition: all var(--mc-dur-fast) var(--mc-ease);
+  transition: background-color var(--mc-dur-fast) var(--mc-ease), border-color var(--mc-dur-fast) var(--mc-ease), color var(--mc-dur-fast) var(--mc-ease);
 }
 
 .mc-floor-pill:hover {
@@ -585,7 +585,7 @@
   border: 1.5px solid var(--mc-line);
   background: var(--mc-surface-soft);
   cursor: pointer;
-  transition: all var(--mc-dur-fast) var(--mc-ease);
+  transition: background-color var(--mc-dur-fast) var(--mc-ease), border-color var(--mc-dur-fast) var(--mc-ease), box-shadow var(--mc-dur-fast) var(--mc-ease);
 }
 
 .mc-flooring-swatch:hover {
@@ -676,7 +676,7 @@
   background: var(--mc-surface-soft);
   text-align: left;
   cursor: pointer;
-  transition: all var(--mc-dur-fast) var(--mc-ease);
+  transition: background-color var(--mc-dur-fast) var(--mc-ease), border-color var(--mc-dur-fast) var(--mc-ease);
 }
 
 .mc-familiarity-card:hover {

@@ -281,6 +281,7 @@ async def test_openfreemap_planet_tilejson_ttl_capped_at_1800s_and_dead_source_r
                     "https://tiles.openfreemap.org/backup_planet",
                 ):
                     data, ctype = await gw.fetch_allowlisted_proxy_url(url)
+                    await gw.disk_cache.flush_pending_writes()
                     assert data == fake_tj
                     assert "json" in ctype
                     digest = gw.disk_cache._digest(f"proxy:{url}")
