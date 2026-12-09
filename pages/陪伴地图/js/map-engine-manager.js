@@ -58,6 +58,10 @@ import {
   createWebglRecoveryStateMachine, detectMobileGpuBudget,
   installWindowWebglHooks, isMapStyleAlive, teardownMapLibreInstance,
 } from "./webgl-recovery.js";
+import {
+  createDebouncedServerLayerSync, createOfflineRecoveryController, isAuthTileError,
+  MAP_LAYER_SWITCH_TOASTS, normalizeClientMapLayerMode, resolveInitialMapLayerMode,
+} from "./map-resilience.js";
 
 export { wgs84ToGcj02, haversineDistanceKm, greatCircleGeoCoords, computeParabolicFlightOptions, MAX_BRIDGE_CONCURRENT, deduplicateStyleDemSources };
 
@@ -117,6 +121,8 @@ export class MapEngineManager {
     this._gpuBudget = detectMobileGpuBudget();
     this._webglRecovery = createWebglRecoveryStateMachine(this);
     this._webglHooksCleanup = installWindowWebglHooks(this);
+    this._layerPrefSync = createDebouncedServerLayerSync(apiClient);
+    this._offlineRecovery = createOfflineRecoveryController(this, { apiClient });
     this.arcs3dLayer = null; this.transitVehiclesLayer = null; this.terminatorGlLayer = null; this.atmosphereGlLayer = null; this.fogGlLayer = null; this.starfieldGlLayer = null;
     this.state = null; this._lastShowLandmarks = null; this._lastMarkerZoomBucket = null;
     this._deferredOverlaySync = false; this._touchGesturesCleanup = null; this._lastSolarSig = "";
@@ -150,14 +156,7 @@ export class MapEngineManager {
     });
   }
 
-  static mapStyleConfigToLayerMode(rawStyle) {
-    const clean = String(rawStyle || "3d_buildings").trim().toLowerCase();
-    if (clean === "satellite") return "satellite";
-    if (clean === "night") return "night";
-    if (clean === "classic") return "classic";
-    if (clean === "sentinel2") return "sentinel2";
-    return "vector3d";
-  }
+  static mapStyleConfigToLayerMode(rawStyle) { return normalizeClientMapLayerMode(rawStyle, "vector3d"); }
 
   async init(stateOrOpts, opts = {}) {
     const isWrap = Boolean(stateOrOpts && typeof stateOrOpts === "object" && "state" in stateOrOpts && !("places" in stateOrOpts) && !("config" in stateOrOpts));
@@ -169,12 +168,10 @@ export class MapEngineManager {
     if (this.renderTier === "text") { this.tier0?.stop?.(); return; }
     this.currentTheme = state?.config?.ui_theme || "muji_paper";
     this.routeLineMode = normalizeRouteLineMode(state?.ui_prefs?.route_line_mode || state?.config?.route_line_mode);
-    const savedLayer = safeStorageGet(PREF_KEYS.layerMode);
-    const cfgDefault = state?.config?.default_map_style;
-    const validLayers = ["vector3d", "satellite", "night", "classic", "sentinel2"];
-    if (savedLayer && validLayers.includes(savedLayer)) this.currentLayerMode = savedLayer;
-    else if (cfgDefault) this.currentLayerMode = MapEngineManager.mapStyleConfigToLayerMode(cfgDefault);
-    else this.currentLayerMode = validLayers.includes(state?.config?.map_layer_mode) ? state.config.map_layer_mode : "vector3d";
+    this.currentLayerMode = resolveInitialMapLayerMode({
+      search: typeof window !== "undefined" ? window.location?.search || "" : "", uiPrefs: state?.ui_prefs,
+      savedLayer: safeStorageGet(PREF_KEYS.layerMode), defaultMapStyle: state?.config?.default_map_style, configLayerMode: state?.config?.map_layer_mode,
+    }).mode;
     this.tier0?.setState(state);
     if (!this._loadedOfflineGeo) {
       this._loadedOfflineGeo = true;
@@ -287,7 +284,8 @@ export class MapEngineManager {
     if (!presetStyleObj && this._offlineGlobeActive) return;
     if (!styleObj) {
       this._activateTier0("离线自然地球（在线底图暂不可达）", true);
-      if (!silent) this.callbacks.onToast?.("在线地图暂不可达，已平滑切换至离线 3D 地球", "warn");
+      this._offlineRecovery?.enterAutoOfflineFallback?.(mode);
+      if (!silent) this.callbacks.onToast?.("在线地图暂不可达，已平滑切换至离线 3D 地球，点击左下角胶囊可重连", "warn");
       return;
     }
 
@@ -474,7 +472,7 @@ export class MapEngineManager {
         }
       });
       map.on("sourcedata", (ev) => {
-        if (ev?.tile) this._tileRetry?.onTileLoaded?.(ev);
+    if (ev?.tile) { this._tileRetry?.onTileLoaded?.(ev); if (!this._offlineGlobeActive && this.activeTier === "tier1_maplibre" && ev.tile.state === "loaded" && ev.sourceId && !String(ev.sourceId).startsWith("mc-")) this._offlineRecovery?.notifyOnlineTileLoaded?.(); }
         if (ev?.sourceId === "world-terrain-dem" && ev?.isSourceLoaded) {
           this._applyTerrainState();
           this._maybeResyncTerrainArcs(map);
@@ -555,12 +553,14 @@ export class MapEngineManager {
       if (srcId === "mc-sat-ofm-buildings") this._tileRetry?.onTileError?.(ev);
       return;
     }
+    if (isAuthTileError(ev)) { this._offlineRecovery?.handleAuthError?.(ev); return; }
     if (this._tileRetry?.onTileError?.(ev)) return;
 
     this._tileErrorCount += 1;
     if (this._tileErrorCount >= 14 && this.activeTier === "tier1_maplibre" && this.state?.config?.offline_auto_fallback !== false) {
-      this._activateTier0("离线 3D 地球（在线瓦片受阻已切换）", true);
-      this.callbacks.onToast?.("在线地图加载受阻，已自动切换至离线 3D 地球", "warn");
+      this._activateTier0("离线 3D 地球（网络波动已保护切换）", true);
+      this._offlineRecovery?.enterAutoOfflineFallback?.(this.currentLayerMode);
+      this.callbacks.onToast?.("在线底图受阻，已切至离线地球，点击左下角胶囊可一键重连", "warn");
     }
   }
 
@@ -578,6 +578,8 @@ export class MapEngineManager {
     if (this.activeTier === "tier1_maplibre") {
       this._updateBadge(this._badgeForStyleMode(this.resolvedStyleMode), this.resolvedStyleMode === "raster_fallback");
     }
+    this._offlineRecovery?.syncPillHost?.();
+    this.callbacks.onHudSync?.({ layerMode: this.currentLayerMode, offlineActive: Boolean(this._offlineGlobeActive) });
   }
 
   // ==================== 全球地点搜索、知识卡片与地理测距仪 ====================
@@ -939,9 +941,8 @@ export class MapEngineManager {
     );
   }
 
-  async setMapLayerMode(mode = "vector3d", { silent = false } = {}) {
-    const normalized = mode === "3d_buildings" ? "vector3d" : mode;
-    const clean = ["satellite", "sentinel2", "vector3d", "classic", "night"].includes(normalized) ? normalized : "vector3d";
+  async setMapLayerMode(mode = "vector3d", { silent = false, persistServer = true } = {}) {
+    const clean = normalizeClientMapLayerMode(mode, "vector3d");
     const guard = resolveModeConflictGuardrails({ nextMode: clean, cloudsEnabled: this.cloudsEnabled });
     if (guard.cloudsEnabled !== this.cloudsEnabled) {
       this.cloudsEnabled = guard.cloudsEnabled;
@@ -950,15 +951,15 @@ export class MapEngineManager {
     this.currentLayerMode = clean;
     this.labelsFallbackApplied = false; this._labelErrorCount = 0;
     safeStorageSet(PREF_KEYS.layerMode, clean);
-    if (typeof document !== "undefined") {
-      document.getElementById("map-layer-world")?.classList.add("is-active");
-      document.getElementById("map-layer-custom")?.classList.remove("is-active");
-    }
+    if (persistServer !== false) this._layerPrefSync?.push?.(clean);
+    else this._layerPrefSync?.cancel?.();
+    if (typeof document !== "undefined") { document.getElementById("map-layer-world")?.classList.add("is-active"); document.getElementById("map-layer-custom")?.classList.remove("is-active"); }
     if ((this.activeTier === "tier1_maplibre" || this._offlineGlobeActive) && this.mlMap) {
       const theme = this.state?.config?.ui_theme || "muji_paper";
       const styleObj = await this._fetchNormalizedStyle(theme, clean);
       if (styleObj) {
         this._offlineGlobeActive = false; this.activeTier = "tier1_maplibre";
+        this._offlineRecovery?.exitOfflineFallback?.({ resetBackoff: persistServer !== false });
         const meta = styleObj.metadata || {};
         this.resolvedStyleMode = meta.mc_style_mode || clean;
         const maxZ = Number(meta.mc_max_zoom) || (this.resolvedStyleMode === "vector3d" ? 19.5 : 19.0);
@@ -968,21 +969,20 @@ export class MapEngineManager {
         this._tileErrorCount = 0;
         this._safeSetStyle(styleObj);
         this._syncHud();
-        if (!silent) {
-          const labels = {
-            satellite: "已切换至真实卫星地球 + 3D 山体地形",
-            sentinel2: "已切换至开源无云卫星 (EOX Sentinel-2 · CC-BY-4.0)",
-            vector3d: "已切换至 3D 矢量立体建筑地图",
-            classic: "已切换至经典政区地球",
-            night: "已切换至 NASA VIIRS 黑大理石实景夜景地球",
-          };
-          this.callbacks.onToast?.(guard.notice || labels[clean] || labels.satellite);
-        }
+        if (!silent) this.callbacks.onToast?.(guard.notice || MAP_LAYER_SWITCH_TOASTS[clean] || MAP_LAYER_SWITCH_TOASTS.satellite);
+        return true;
       }
-    } else {
-      this._syncHud();
+      return false;
     }
+    if (!this.mlMap && this.activeTier === "tier0_offline") {
+      await this._activateTier1MapLibre({ silent });
+      this._syncHud();
+      return this.activeTier === "tier1_maplibre" && Boolean(this.mlMap) && !this._offlineGlobeActive;
+    }
+    this._syncHud();
+    return true;
   }
+  retryOnlineEarth() { return this._offlineRecovery?.attemptOnlineRecovery?.({ trigger: "manual" }); }
 
   // ==================== 相机控制、抛物线飞越与矢量图层 ====================
 
@@ -1183,6 +1183,7 @@ export class MapEngineManager {
   }
 
   destroy() {
+    this._layerPrefSync?.cancel?.(); this._offlineRecovery?.destroy?.();
     this._webglRecovery?.destroy?.(); this._webglHooksCleanup?.();
     this.tier0?.stop(); this.cinematicCam.destroy(); this._stopArcPulseLoop(); removeNavEtaPillDom();
     try { this._activeWikiPhotoRevoke(); } catch (_) {}

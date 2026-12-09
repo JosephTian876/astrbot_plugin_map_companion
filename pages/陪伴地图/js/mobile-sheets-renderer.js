@@ -165,16 +165,16 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
   titleEl.innerHTML = `${mcIcon("toolbox")}<span>地图工具箱</span>`;
 
   const tiles = [
-    { id: "trails", ico: mcIcon("footprints"), label: "交通足迹", active: state.showTrails !== false },
-    { id: "fog", ico: mcIcon("fog"), label: "认知迷雾", active: Boolean(state.showFog) },
-    { id: "photos", ico: mcIcon("camera"), label: "地点照片", active: Boolean(state.photoWallOpen) },
-    { id: "tilt", ico: mcIcon(is3d ? "cube" : "map"), label: is3d ? "切换 2D" : "切换 3D", active: is3d, disabled: isCustom },
-    { id: "measure", ico: mcIcon("ruler"), label: "测距测量", active: Boolean(engine?.measureActive), disabled: isCustom },
+    { id: "measure", ico: mcIcon("ruler"), label: "地理测距", active: Boolean(engine?.measureActive), disabled: isCustom },
     { id: "streetview", ico: mcIcon("walk"), label: "360° 街景", active: false, disabled: isCustom },
-    { id: "expand", ico: mcIcon("expand"), label: expanded ? "退出大图" : "沉浸大图", active: expanded },
-    { id: "fullscreen", ico: mcIcon("expand"), label: theater ? "退出全屏" : "全屏浏览", active: theater },
-    { id: "offline", ico: mcIcon("box"), label: "离线地图", active: false },
-    { id: "guide", ico: mcIcon("help"), label: "使用指引", active: false },
+    { id: "orbit", ico: mcIcon("orbit"), label: engine?.autoOrbiting ? "停止环绕" : "自动环绕", active: Boolean(engine?.autoOrbiting), disabled: isCustom },
+    { id: "daynight", ico: mcIcon(engine?.realDayNight !== false ? "sun" : "bulb"), label: engine?.realDayNight !== false ? "真实昼夜" : "常亮视图", active: engine?.realDayNight !== false, disabled: isCustom },
+    { id: "offline", ico: mcIcon("box"), label: "离线地图", active: Boolean(engine?._offlineGlobeActive) },
+    { id: "render-tier", ico: mcIcon("sliders"), label: "渲染档位", active: false },
+    { id: "layers", ico: mcIcon("layers"), label: "更多底图", active: false },
+    { id: "terrain", ico: mcIcon("mountain"), label: "3D 地形", active: Boolean(engine?.terrainEnabled), disabled: isCustom },
+    { id: "labels", ico: mcIcon("tag"), label: "中文地名", active: engine?.labelsEnabled !== false, disabled: isCustom },
+    { id: "clouds", ico: mcIcon("cloud"), label: "实时云层", active: Boolean(engine?.cloudsEnabled), disabled: isCustom },
     { id: "lucky", ico: mcIcon("dice"), label: "随心漫游", active: false, disabled: isCustom },
     { id: "standalone", ico: mcIcon("popout"), label: "独立全屏页", active: false },
   ];
@@ -211,6 +211,20 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
       if (id === "photos") { ctx.closeSheet(); document.getElementById("fab-photos")?.click(); return; }
       if (id === "tilt") { engine?.toggle3dTilt?.(); ctx.closeSheet(); return; }
       if (id === "measure") { engine?.toggleMeasureMode?.(); ctx.syncMeasureBar(); ctx.closeSheet(); return; }
+      if (id === "orbit") { engine?.toggleAutoOrbit?.(); ctx.refreshSheet(); return; }
+      if (id === "daynight") { engine?.toggleRealDayNight?.(); ctx.refreshSheet(); return; }
+      if (id === "terrain") { engine?.toggleTerrain?.(); ctx.refreshSheet(); return; }
+      if (id === "labels") { engine?.toggleLabels?.(); ctx.refreshSheet(); return; }
+      if (id === "clouds") { engine?.toggleWeatherClouds?.(); ctx.refreshSheet(); return; }
+      if (id === "layers") { ctx.app?.mobileUx?.openSheet?.("layers"); return; }
+      if (id === "render-tier") {
+        ctx.closeSheet();
+        ctx.app?.ui?.openModal?.("modal-settings");
+        setTimeout(() => {
+          document.getElementById("settings-engine-tier")?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+        }, 120);
+        return;
+      }
       if (id === "streetview") {
         ctx.closeSheet();
         const c = engine?.mlMap?.getCenter?.();
@@ -240,7 +254,7 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
         ctx.closeSheet();
         const worldLayer = document.getElementById("map-layer-world");
         if (worldLayer && !isCustom) {
-          import("./map-earth-tools.js")
+          import("./map-earth-tools.js?v=1.0.0-beta.4")
             .then((m) => m?.openShortcutsModal?.(worldLayer, { onReplayTour: () => ctx.app?.replayOnboardingTour?.() }))
             .catch(() => ctx.app?.replayOnboardingTour?.());
         } else ctx.app?.replayOnboardingTour?.();

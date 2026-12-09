@@ -21,12 +21,23 @@ import { applyNativeThemeAndPalette, handleNativeBackStack, registerNativeDownlo
 let _sheetsRendererPromise = null;
 function loadMobileSheetsRenderer() {
   if (!_sheetsRendererPromise) {
-    _sheetsRendererPromise = import("./mobile-sheets-renderer.js").catch((err) => {
+    _sheetsRendererPromise = import("./mobile-sheets-renderer.js?v=1.0.0-beta.4").catch((err) => {
       _sheetsRendererPromise = null;
       throw err;
     });
   }
   return _sheetsRendererPromise;
+}
+
+let _mapHudPromise = null;
+function loadMobileMapHud() {
+  if (!_mapHudPromise) {
+    _mapHudPromise = import("./mobile-map-hud.js?v=1.0.0-beta.4").catch((err) => {
+      _mapHudPromise = null;
+      throw err;
+    });
+  }
+  return _mapHudPromise;
 }
 
 function computeMobileScaleBar(zoom, lat = 0, maxWidthPx = 74) {
@@ -86,9 +97,9 @@ export function computeSnapDetent({
   peekHeight = 70,
 } = {}) {
   const vh = Math.max(320, Number(viewportHeight) || 844);
-  const peekH = Math.max(54, Number(peekHeight) || 70);
+  const peekH = Math.max(54, Number(peekHeight) || 74);
   const halfH = Math.round(vh * 0.46);
-  const fullH = Math.round(vh * 0.82);
+  const fullH = Math.round(vh * 0.80);
   const deltaH = endHeight - startHeight;
 
   if (Math.abs(deltaH) < 10 && Math.abs(velocityY) < 0.25) {
@@ -313,7 +324,11 @@ export class MobileUxController {
     this._resizeRaf = null;
     this._lastActiveView = store.state?.activeView || "map";
     this._suppressNextViewCallback = false;
+    this.mapHud = null;
   }
+
+  getState() { return store.state; }
+  syncMapChrome() { this.mapHud?.syncChrome?.(store.state); }
 
   switchViewFromNative(view) {
     const clean = String(view || "").trim().toLowerCase();
@@ -375,21 +390,47 @@ export class MobileUxController {
 
   notifyReady() {
     this._bindMapEngineListeners();
-    this._syncWebglNotice();
-    this.sync(store.state);
-    this.bridge.notifyReady({
-      embed: this.params.embed || "browser",
-      mobile: this.isMobileActive(),
-      theme: document.documentElement.dataset.theme || "muji_paper",
-      webgl: hasWebGLSupport(),
-    });
+    const finish = () => {
+      this._syncWebglNotice();
+      this.sync(store.state);
+      this.bridge.notifyReady({
+        embed: this.params.embed || "browser",
+        mobile: this.isMobileActive(),
+        theme: document.documentElement.dataset.theme || "muji_paper",
+        webgl: hasWebGLSupport(),
+      });
+    };
+    if (this.isMobileActive() && !this.mapHud) {
+      this._ensureMobileMapHud();
+      if (_mapHudPromise) {
+        _mapHudPromise.then(finish, finish);
+        return;
+      }
+    }
+    finish();
+  }
+
+  _ensureMobileMapHud() {
+    if (this.mapHud || typeof document === "undefined" || !this.isMobileActive()) return;
+    loadMobileMapHud()
+      .then((mod) => {
+        if (this.mapHud || !this.isMobileActive()) return;
+        this.mapHud = mod?.mountMobileMapHud?.(this) || null;
+        this.mapHud?.syncChrome?.(store.state);
+        this.app?.mapEngine?._offlineRecovery?.syncPillHost?.();
+        this._syncScaleAndCompass();
+        this._syncBottomChromeVisibility();
+      })
+      .catch(() => {});
   }
 
   _syncViewportClass() {
     const mobile = this.isMobileActive();
     document.documentElement.classList.toggle("mc-mobile-ui", mobile);
+    if (mobile) this._ensureMobileMapHud();
     if (!mobile && this._activeSheetType) this.closeSheet();
-    if (!mobile) this._setLocatePopover(false);
+    if (!mobile) this.mapHud?.closeSearch?.();
+    if (!mobile) this.mapHud?.setHudHidden?.(false);
   }
 
   _bindGlobalEvents() {
@@ -405,19 +446,12 @@ export class MobileUxController {
     window.addEventListener("resize", onResize, { passive: true });
     window.addEventListener("orientationchange", onResize, { passive: true });
 
-    document.addEventListener("click", (ev) => {
-      const pop = document.getElementById("mc-mobile-locate-pop");
-      const locBtn = document.getElementById("btn-m-rail-locate");
-      if (pop && !pop.hidden && !pop.contains(ev.target) && !locBtn?.contains(ev.target)) {
-        this._setLocatePopover(false);
-      }
-    });
-
     window.addEventListener("keydown", (ev) => {
       if (isImeEventGuarded(ev)) return;
       if (ev.key === "Escape") {
         if (this._activeSheetType) this.closeSheet();
-        this._setLocatePopover(false);
+        if (this.mapHud?.isSearchOpen) this.mapHud.closeSearch();
+        if (this.mapHud?.isHudHidden) this.mapHud.setHudHidden(false);
       }
     });
 
@@ -517,107 +551,16 @@ export class MobileUxController {
     }
 
     if (!document.getElementById("mc-mobile-map-rail")) {
-      const rail = document.createElement("div");
-      rail.id = "mc-mobile-map-rail";
-      rail.className = "mc-m-rail";
-      rail.setAttribute("aria-label", "地图快捷控制轨");
-      rail.innerHTML = `
-        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-menu" title="更多菜单（手账/工坊/设置/离线包）" aria-label="更多菜单" hidden>${mcIcon("menu")}</button>
-        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-layers" title="图层与视角" aria-label="切换地图图层">${mcIcon("layers")}</button>
-        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-locate" title="定位切换" aria-label="定位伙伴或我的位置">${mcIcon("locate")}</button>
-        <button type="button" class="mc-m-rail-btn is-accent" id="btn-m-rail-indoor" title="进入空间" aria-label="进入空间" hidden>${mcIcon("home")}</button>
-        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-tools" title="地图工具箱" aria-label="打开地图工具">${mcIcon("toolbox")}</button>
-      `;
-      rail.querySelector("#btn-m-rail-menu")?.addEventListener("click", () => {
-        this.bridge.triggerHaptic("light");
-        this._setLocatePopover(false);
-        this.openSheet("overflow");
-      });
-      rail.querySelector("#btn-m-rail-layers")?.addEventListener("click", () => {
-        this.bridge.triggerHaptic("light");
-        this._setLocatePopover(false);
-        this.openSheet("layers");
-      });
-      rail.querySelector("#btn-m-rail-locate")?.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        this.bridge.triggerHaptic("light");
-        const pop = document.getElementById("mc-mobile-locate-pop");
-        this._setLocatePopover(pop ? pop.hidden : true);
-      });
-      rail.querySelector("#btn-m-rail-indoor")?.addEventListener("click", () => {
-        this.bridge.triggerHaptic("medium");
-        this._setLocatePopover(false);
-        this.app?.enterIndoorForPlace?.();
-      });
-      rail.querySelector("#btn-m-rail-tools")?.addEventListener("click", () => {
-        this.bridge.triggerHaptic("light");
-        this._setLocatePopover(false);
-        this.openSheet("tools");
-      });
-      viewMap.appendChild(rail);
+      const railStub = document.createElement("div");
+      railStub.id = "mc-mobile-map-rail";
+      railStub.className = "mc-m-rail";
+      railStub.setAttribute("aria-label", "地图快捷控制轨");
+      viewMap.appendChild(railStub);
     }
-
-    if (!document.getElementById("mc-mobile-locate-pop")) {
-      const pop = document.createElement("div");
-      pop.id = "mc-mobile-locate-pop";
-      pop.className = "mc-m-locate-pop";
-      pop.setAttribute("role", "menu");
-      pop.hidden = true;
-      pop.innerHTML = `
-        <button type="button" class="mc-m-locate-opt" id="btn-m-loc-role">${mcIcon("heart")}<span>定位TA</span></button>
-        <button type="button" class="mc-m-locate-opt" id="btn-m-loc-user">${mcIcon("phone")}<span>我的位置</span></button>
-        <button type="button" class="mc-m-locate-opt" id="btn-m-loc-dual">${mcIcon("globe")}<span>双城全景</span></button>
-      `;
-      pop.querySelector("#btn-m-loc-role")?.addEventListener("click", () => {
-        this._setLocatePopover(false);
-        this.bridge.triggerHaptic("light");
-        this.app?.locateRole?.();
-      });
-      pop.querySelector("#btn-m-loc-user")?.addEventListener("click", () => {
-        this._setLocatePopover(false);
-        this.bridge.triggerHaptic("light");
-        this.app?.locateUser?.();
-      });
-      pop.querySelector("#btn-m-loc-dual")?.addEventListener("click", () => {
-        this._setLocatePopover(false);
-        this.bridge.triggerHaptic("light");
-        this._flyToDualCityOverview();
-      });
-      viewMap.appendChild(pop);
-    }
-
-    if (!document.getElementById("mc-mobile-bottom-chrome")) {
-      const bar = document.createElement("div");
-      bar.id = "mc-mobile-bottom-chrome";
-      bar.className = "mc-m-bottom-chrome";
-      bar.innerHTML = `
-        <div class="mc-m-scale-pill" id="mc-mobile-scale-pill" aria-label="地图比例尺">
-          <span class="mc-m-scale-line" id="mc-m-scale-line"></span>
-          <span id="mc-m-scale-label">500 米</span>
-        </div>
-        <button type="button" class="mc-m-compass-btn" id="mc-mobile-compass" title="点击回正北方" aria-label="回正北方" hidden>
-          <svg viewBox="0 0 32 32" width="22" height="22" id="mc-m-compass-needle" aria-hidden="true">
-            <polygon points="16,4 20,16 16,13.5 12,16" fill="var(--mc-risk)" />
-            <polygon points="16,28 20,16 16,18.5 12,16" fill="currentColor" opacity="0.55" />
-            <circle cx="16" cy="16" r="2.2" fill="currentColor" />
-          </svg>
-        </button>
-      `;
-      bar.querySelector("#mc-mobile-compass")?.addEventListener("click", () => {
-        this.bridge.triggerHaptic("light");
-        this.app?.mapEngine?.resetNorth?.();
-      });
-      viewMap.appendChild(bar);
-    }
+    this._ensureMobileMapHud();
   }
 
-  _setLocatePopover(open) {
-    const pop = document.getElementById("mc-mobile-locate-pop");
-    const btn = document.getElementById("btn-m-rail-locate");
-    if (!pop) return;
-    pop.hidden = !open;
-    btn?.classList.toggle("is-active", Boolean(open));
-  }
+  _setLocatePopover() {}
 
   _flyToDualCityOverview() {
     const state = store.state;
@@ -675,12 +618,13 @@ export class MobileUxController {
     let lastY = 0;
     let lastTs = 0;
     let velocityY = 0;
-    const getPeekH = () => (window.innerHeight <= 500 ? 60 : 70);
+    const getPeekH = () => (window.innerHeight <= 500 ? 60 : 74);
 
     const applySnap = (snap) => {
       sheet.classList.remove("is-dragging");
       sheet.style.height = "";
       sheet.dataset.snap = snap;
+      if (snap !== "peek") this.mapHud?.setHudHidden?.(false);
       if (this.app?.ui) this.app.ui._sheetSnap = snap;
       this._syncBottomChromeVisibility();
     };
@@ -1058,6 +1002,7 @@ export class MobileUxController {
     mlMap.on?.("move", scheduleSync);
     mlMap.on?.("zoom", scheduleSync);
     mlMap.on?.("rotate", scheduleSync);
+    mlMap.on?.("pitch", scheduleSync);
     mlMap.on?.("load", scheduleSync);
     scheduleSync();
   }
@@ -1065,7 +1010,7 @@ export class MobileUxController {
   _syncScaleAndCompass() {
     if (!this.isMobileActive()) return;
     const engine = this.app?.mapEngine;
-    const mlMap = engine?.mlMap && !engine?._webglContextLost && engine?.activeTier !== "tier0_offline" ? engine.mlMap : null;
+    const mlMap = engine?.mlMap && !engine?._webglContextLost && (engine?.activeTier !== "tier0_offline" || engine?._offlineGlobeActive) ? engine.mlMap : null;
     const scaleLine = document.getElementById("mc-m-scale-line");
     const scaleLabel = document.getElementById("mc-m-scale-label");
     const compassBtn = document.getElementById("mc-mobile-compass");
@@ -1080,6 +1025,7 @@ export class MobileUxController {
       if (compassBtn && hideCompass !== this._lastMobileCompassHidden) { this._lastMobileCompassHidden = hideCompass; compassBtn.hidden = hideCompass; }
       const needleTf = `rotate(${(-bearing).toFixed(1)}deg)`;
       if (needle && !hideCompass && needleTf !== this._lastMobileNeedleTf) { this._lastMobileNeedleTf = needleTf; needle.style.transform = needleTf; }
+      this.mapHud?.syncTiltButton?.(store.state);
     } else if (compassBtn && this._lastMobileCompassHidden !== true) {
       this._lastMobileCompassHidden = true; compassBtn.hidden = true;
     }
@@ -1138,6 +1084,10 @@ export class MobileUxController {
     const curView = state.activeView || "map";
     if (curView !== this._lastActiveView) {
       this._lastActiveView = curView;
+      if (curView !== "map") {
+        this.mapHud?.closeSearch?.();
+        this.mapHud?.setHudHidden?.(false);
+      }
       if (!this._suppressNextViewCallback) {
         this.bridge.notifyViewChanged(curView);
       }
@@ -1154,31 +1104,10 @@ export class MobileUxController {
     }
 
     this._bindMapEngineListeners();
+    this.mapHud?.syncChrome?.(state);
 
-    const railIndoor = document.getElementById("btn-m-rail-indoor");
-    if (railIndoor) railIndoor.hidden = !(state.indoor_spaces || []).length;
-
-    const locUserBtn = document.getElementById("btn-m-loc-user");
-    if (locUserBtn) {
-      const isGroup = state.scope === "group";
-      const live = isGroup ? null : state.user_live_context || state.scene_snapshot?.user_live_context;
-      const dArc = isGroup ? null : state.scene_snapshot?.distance_arc;
-      locUserBtn.hidden = !(
-        !isGroup &&
-        ((live?.available && live?.location?.available) ||
-          (Number.isFinite(Number(dArc?.user_lat)) && Number.isFinite(Number(dArc?.user_lng))))
-      );
-    }
-
-    const worldLayer = document.getElementById("map-layer-world");
-    const geSearchVisible = Boolean(
-      worldLayer?.classList.contains("is-active") &&
-        worldLayer?.classList.contains("has-ge-hud") &&
-        document.getElementById("ge-search-shell")
-    );
     const fallbackSearch = document.getElementById("mc-mobile-search-fallback");
-    if (fallbackSearch) fallbackSearch.hidden = geSearchVisible;
-    this._ensureEmbedSearchMenu(geSearchVisible);
+    if (fallbackSearch) fallbackSearch.hidden = true;
 
     this._syncWebglNotice();
     this.syncMeasureBar();

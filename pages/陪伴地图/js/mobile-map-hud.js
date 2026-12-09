@@ -1,0 +1,512 @@
+/**
+ * 陪伴地图 · Apple Maps / Google Earth Mobile 级移动端 3D 地球交互 HUD 模块
+ * (mobile-map-hud.js)
+ * ----------------------------------------------------------------------------
+ * 职责单一、低耦合、100% 沙盒 iframe 安全、0 裸本地存储、桌面端 0 像素影响：
+ * 1. 顶部单行可横滑底图模式胶囊条 (`#mc-m-mode-bar`)：
+ *    [3D建筑 | 卫星地球 | 实景夜景 | 矢量手绘 | 全球] + 原地平滑展开搜索钮 (`🔍`) + 菜单钮 (`☰`)。
+ * 2. 右侧拇指顺手 4 组竖排浮钮轨 (`#mc-mobile-map-rail`，0 backdrop-filter)：
+ *    - 组 1：定位TA / 我的位置（单击定位自己 · 双击或长按双城全景）/ 进屋
+ *    - 组 2：足迹 / 迷雾 / 照片 / 2D-3D 倾角 (`0°↔56°`)
+ *    - 组 3：单手紧凑 `[+ / −]` 缩放胶囊
+ *    - 组 4：`⋯` 更多工具（测距/街景/环绕/昼夜/离线包/渲染档位/完整图层）
+ * 3. 轻点地图空白处沉浸观球（`220ms cubic-bezier(0.22, 1, 0.36, 1)`，兼容 `prefers-reduced-motion`）。
+ * 4. 底部比例尺 + 离线重连轻胶囊宿主页 + 智能指南针 (`|bearing| > 1.5°` 浮现)。
+ */
+
+import { mcIcon } from "./mc-icons.js";
+import { resolveSafeAvatarSrc } from "./api-client.js";
+
+export const MOBILE_MODE_ITEMS = Object.freeze([
+  Object.freeze({ id: "vector3d", label: "3D建筑", title: "3D 立体城市建筑地球" }),
+  Object.freeze({ id: "satellite", label: "卫星地球", title: "高清蓝宝石真实卫星地球" }),
+  Object.freeze({ id: "night", label: "实景夜景", title: "NASA 黑大理石实景夜景地球" }),
+  Object.freeze({ id: "custom", label: "矢量手绘", title: "手绘插画矢量地图" }),
+  Object.freeze({ id: "globe", label: "全球", title: "太空俯瞰 3D 地球与双城金色弧线" }),
+]);
+
+const INTERACTIVE_EXCLUDE_SEL =
+  "button, a, input, textarea, select, label, [role='button'], [role='dialog'], " +
+  ".maplibregl-marker, .maplibregl-ctrl, .maplibregl-popup, .mc-ml-pin, .mc-role-pin-pill, " +
+  ".mc-ge-search-pin, .mc-earth-reload-banner, .mc-hud-travel-eta, .mc-sky-ribbon-badge, .mc-ge-gps-status-pill, " +
+  "#mc-m-mode-bar, #mc-mobile-map-rail, #mobile-sheet, #ge-search-shell, #mc-mobile-bottom-chrome, " +
+  "#mc-m-top-stack, #mc-offline-reconnect-pill, .mc-ge-knowledge-card, .mc-ge-search-dropdown, .mc-modal, .mc-popover";
+
+export function resolveActiveModePillId(state = {}, engine = null) {
+  if (state?.mapSubView === "custom") return "custom";
+  const mlZoom = Number(engine?.mlMap?.getZoom?.());
+  if (Number.isFinite(mlZoom) && mlZoom > 0 && mlZoom < 3.6 && engine?._globeOverviewPinned) {
+    return "globe";
+  }
+  const layer = String(engine?.currentLayerMode || state?.mapLayerMode || "vector3d").trim().toLowerCase();
+  if (layer === "satellite" || layer === "sentinel2") return "satellite";
+  if (layer === "night") return "night";
+  return "vector3d";
+}
+
+export function resolveTiltState(engine = null, state = {}) {
+  const isCustom = state?.mapSubView === "custom";
+  const rawPitch = Number(engine?.mlMap?.getPitch?.());
+  const is3d = Number.isFinite(rawPitch) ? rawPitch >= 15 : state?.is3dTilt !== false;
+  return { is3d, disabled: isCustom, label: is3d ? "3D" : "2D" };
+}
+
+export function mountMobileMapHud(
+  ctrl,
+  {
+    doc = typeof document !== "undefined" ? document : null,
+    win = doc?.defaultView || (typeof window !== "undefined" ? window : null),
+    tapDebounceMs = 240,
+  } = {}
+) {
+  if (!ctrl || !doc) return null;
+  const viewMap = doc.getElementById("view-map");
+  if (!viewMap) return null;
+
+  let searchOpen = false;
+  let hudHidden = false;
+  let lastUserLocTapAt = 0;
+  let userLocLongTimer = null;
+  let userLocLongFired = false;
+
+  const setHudHidden = (next) => {
+    const flag = Boolean(next);
+    if (hudHidden === flag) return;
+    hudHidden = flag;
+    viewMap.classList.toggle("is-m-hud-hidden", flag);
+    const mainSheet = doc.getElementById("mobile-sheet");
+    if (mainSheet) {
+      mainSheet.classList.toggle("is-immersive-hidden", flag && (mainSheet.dataset.snap || "peek") === "peek");
+    }
+  };
+
+  const setSearchOpen = (open) => {
+    const hasGeSearch = Boolean(doc.getElementById("ge-search-shell"));
+    if (open && !hasGeSearch) {
+      doc.getElementById("btn-open-global-search")?.click();
+      return false;
+    }
+    const next = Boolean(open && hasGeSearch);
+    searchOpen = next;
+    if (next) setHudHidden(false);
+    viewMap.classList.toggle("is-m-search-open", next);
+    const bar = doc.getElementById("mc-m-mode-bar");
+    if (bar) bar.setAttribute("aria-hidden", String(next));
+    const searchBtn = doc.getElementById("btn-m-mode-search");
+    if (searchBtn) searchBtn.setAttribute("aria-expanded", String(next));
+    ensureSearchCloseBtn();
+    const input = doc.getElementById("ge-search-input");
+    const dropdown = doc.getElementById("ge-search-dropdown");
+    if (next) {
+      setTimeout(() => { try { input?.focus?.(); } catch (_) {} }, 60);
+    } else {
+      try { input?.blur?.(); } catch (_) {}
+      if (dropdown) dropdown.hidden = true;
+    }
+    return next;
+  };
+
+  const ensureSearchCloseBtn = () => {
+    const searchBar = doc.querySelector("#ge-search-shell .mc-ge-search-bar");
+    if (!searchBar || doc.getElementById("btn-m-search-close")) return;
+    const closeBtn = doc.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.id = "btn-m-search-close";
+    closeBtn.className = "mc-m-search-close";
+    closeBtn.setAttribute("aria-label", "收起地图搜索");
+    closeBtn.title = "收起搜索栏";
+    closeBtn.textContent = "✕";
+    closeBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("light");
+      setSearchOpen(false);
+    });
+    searchBar.appendChild(closeBtn);
+  };
+
+  // 1. 顶部单行可横滑底图模式胶囊条 + 🔍 + ☰
+  if (!doc.getElementById("mc-m-mode-bar")) {
+    const bar = doc.createElement("div");
+    bar.id = "mc-m-mode-bar";
+    bar.className = "mc-m-mode-bar";
+    bar.setAttribute("role", "toolbar");
+    bar.setAttribute("aria-label", "地球底图模式与快捷入口");
+    bar.innerHTML = `
+      <div class="mc-m-mode-pills" id="mc-m-mode-pills" role="tablist" aria-label="地球模式切换">
+        ${MOBILE_MODE_ITEMS.map(
+          (item) =>
+            `<button type="button" class="mc-m-mode-pill" id="btn-m-mode-${item.id}" data-m-mode="${item.id}" role="tab" aria-selected="false" title="${item.title}">${item.label}</button>`
+        ).join("")}
+      </div>
+      <div class="mc-m-mode-actions">
+        <button type="button" class="mc-m-mode-ico-btn" id="btn-m-mode-search" aria-label="展开地图搜索" aria-expanded="false" title="搜索地球任意地点">${mcIcon("search")}</button>
+        <button type="button" class="mc-m-mode-ico-btn mc-embed-menu-btn" id="btn-embed-search-menu" aria-label="更多菜单" title="手账、工坊、设置与离线包">${mcIcon("menu")}</button>
+      </div>
+    `;
+    bar.querySelectorAll("[data-m-mode]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const mode = btn.getAttribute("data-m-mode");
+        ctrl.bridge?.triggerHaptic?.("light");
+        const engine = ctrl.app?.mapEngine;
+        if (mode === "custom") {
+          if (engine) engine._globeOverviewPinned = false;
+          ctrl.app?.switchMapSubView?.("custom");
+        } else if (mode === "globe") {
+          if (engine) engine._globeOverviewPinned = true;
+          if (ctrl.getState?.()?.mapSubView === "custom") ctrl.app?.switchMapSubView?.("world");
+          ctrl.app?.mapEngine?.flyToGlobe?.();
+        } else {
+          if (engine) engine._globeOverviewPinned = false;
+          ctrl.app?.selectMapLayer?.(mode);
+        }
+        syncChrome(ctrl.getState?.());
+      });
+    });
+    bar.querySelector("#btn-m-mode-search")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("light");
+      setSearchOpen(!searchOpen);
+    });
+    bar.querySelector("#btn-embed-search-menu")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("light");
+      ctrl.openSheet?.("overflow");
+    });
+    viewMap.appendChild(bar);
+  }
+
+  // 2. 右侧拇指顺手分组浮钮轨 (0 backdrop-filter)
+  let rail = doc.getElementById("mc-mobile-map-rail");
+  if (!rail || !rail.querySelector?.("#btn-m-rail-tools")) {
+    if (!rail) {
+      rail = doc.createElement("div");
+      rail.id = "mc-mobile-map-rail";
+      rail.className = "mc-m-rail";
+      rail.setAttribute("aria-label", "地图快捷控制轨");
+      viewMap.appendChild(rail);
+    }
+    rail.innerHTML = `
+      <div class="mc-m-rail-group" data-m-rail-group="locate" role="group" aria-label="定位与空间">
+        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-locate-role" title="定位到伙伴所在位置" aria-label="定位TA">${mcIcon("locate")}</button>
+        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-locate-user" title="单击定位自己，双击或长按双城全景" aria-label="我的位置">${mcIcon("phone")}</button>
+        <button type="button" class="mc-m-rail-btn is-accent" id="btn-m-rail-indoor" title="推门进入当前地点的室内空间" aria-label="进屋" hidden>${mcIcon("home")}</button>
+      </div>
+      <div class="mc-m-rail-group" data-m-rail-group="layers" role="group" aria-label="图层叠加与立体倾角">
+        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-trails" title="显示或隐藏交通足迹弧线" aria-label="足迹" aria-pressed="true">${mcIcon("footprints")}</button>
+        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-fog" title="切换认知迷雾覆盖" aria-label="迷雾" aria-pressed="false">${mcIcon("fog")}</button>
+        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-photos" title="显示或隐藏地点照片墙" aria-label="照片" aria-pressed="false">${mcIcon("camera")}</button>
+        <button type="button" class="mc-m-rail-btn mc-m-rail-tilt" id="btn-m-rail-tilt" title="平滑切换 2D 俯视 / 3D 立体倾角" aria-label="切换 2D 或 3D 视角" aria-pressed="true"><span class="mc-m-tilt-code" id="mc-m-tilt-code">3D</span></button>
+      </div>
+      <div class="mc-m-rail-group mc-m-rail-zoom" data-m-rail-group="zoom" role="group" aria-label="单手缩放">
+        <button type="button" class="mc-m-rail-btn mc-m-rail-zoom-btn" id="btn-m-rail-zoom-in" title="放大视角" aria-label="放大">＋</button>
+        <button type="button" class="mc-m-rail-btn mc-m-rail-zoom-btn" id="btn-m-rail-zoom-out" title="缩小视角" aria-label="缩小">－</button>
+      </div>
+      <div class="mc-m-rail-group" data-m-rail-group="more" role="group" aria-label="更多地图工具">
+        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-tools" title="测距、街景、环绕、昼夜、离线包与渲染档位" aria-label="更多地图工具"><span aria-hidden="true">⋯</span></button>
+      </div>
+    `;
+
+    rail.querySelector("#btn-m-rail-locate-role")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("light");
+      ctrl.app?.locateRole?.();
+    });
+
+    const userLocBtn = rail.querySelector("#btn-m-rail-locate-user");
+    const clearUserLong = () => {
+      if (userLocLongTimer !== null) { clearTimeout(userLocLongTimer); userLocLongTimer = null; }
+    };
+    userLocBtn?.addEventListener("pointerdown", () => {
+      userLocLongFired = false;
+      clearUserLong();
+      userLocLongTimer = setTimeout(() => {
+        userLocLongTimer = null;
+        userLocLongFired = true;
+        ctrl.bridge?.triggerHaptic?.("medium");
+        ctrl._flyToDualCityOverview?.();
+      }, 480);
+    });
+    userLocBtn?.addEventListener("pointerup", clearUserLong);
+    userLocBtn?.addEventListener("pointercancel", clearUserLong);
+    userLocBtn?.addEventListener("pointerleave", clearUserLong);
+    userLocBtn?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      clearUserLong();
+      if (userLocLongFired) { userLocLongFired = false; return; }
+      const nowTs = Date.now();
+      if (nowTs - lastUserLocTapAt <= 320) {
+        lastUserLocTapAt = 0;
+        ctrl.bridge?.triggerHaptic?.("medium");
+        ctrl._flyToDualCityOverview?.();
+      } else {
+        lastUserLocTapAt = nowTs;
+        ctrl.bridge?.triggerHaptic?.("light");
+        ctrl.app?.locateUser?.();
+      }
+    });
+
+    rail.querySelector("#btn-m-rail-indoor")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("medium");
+      ctrl.app?.enterIndoorForPlace?.();
+    });
+    rail.querySelector("#btn-m-rail-trails")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("light");
+      doc.getElementById("fab-trails")?.click();
+    });
+    rail.querySelector("#btn-m-rail-fog")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("light");
+      doc.getElementById("fab-fog")?.click();
+    });
+    rail.querySelector("#btn-m-rail-photos")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("light");
+      doc.getElementById("fab-photos")?.click();
+    });
+    rail.querySelector("#btn-m-rail-tilt")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("light");
+      const engine = ctrl.app?.mapEngine;
+      const mlMap = engine?.mlMap;
+      if (mlMap && typeof mlMap.easeTo === "function") {
+        const is3d = Number(mlMap.getPitch?.() ?? 0) >= 15;
+        const lite = Boolean(ctrl.getState?.()?.config?.lite_performance_mode);
+        mlMap.easeTo({ pitch: is3d ? 0 : 56, bearing: is3d ? 0 : (mlMap.getBearing?.() || -16), duration: lite ? 220 : 480 });
+      } else {
+        engine?.toggle3dTilt?.();
+      }
+      setTimeout(() => syncTiltButton(ctrl.getState?.()), 120);
+    });
+    rail.querySelector("#btn-m-rail-zoom-in")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("light");
+      if (ctrl.getState?.()?.mapSubView === "custom") ctrl.app?.customCanvas?.zoomByStep?.(1.28);
+      else ctrl.app?.mapEngine?.zoomIn?.();
+    });
+    rail.querySelector("#btn-m-rail-zoom-out")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("light");
+      if (ctrl.getState?.()?.mapSubView === "custom") ctrl.app?.customCanvas?.zoomByStep?.(0.78);
+      else ctrl.app?.mapEngine?.zoomOut?.();
+    });
+    rail.querySelector("#btn-m-rail-tools")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("light");
+      ctrl.openSheet?.("tools");
+    });
+  }
+
+  // 3. 底部比例尺 + 离线重连轻胶囊宿主页 + 智能指南针
+  if (!doc.getElementById("mc-mobile-bottom-chrome")) {
+    const bar = doc.createElement("div");
+    bar.id = "mc-mobile-bottom-chrome";
+    bar.className = "mc-m-bottom-chrome";
+    bar.innerHTML = `
+      <div class="mc-m-bottom-left" id="mc-mobile-bottom-left">
+        <div class="mc-m-scale-pill" id="mc-mobile-scale-pill" aria-label="地图比例尺">
+          <span class="mc-m-scale-line" id="mc-m-scale-line"></span>
+          <span id="mc-m-scale-label">500 米</span>
+        </div>
+      </div>
+      <button type="button" class="mc-m-compass-btn" id="mc-mobile-compass" title="点击回正北方" aria-label="回正北方" hidden>
+        <svg viewBox="0 0 32 32" width="22" height="22" id="mc-m-compass-needle" aria-hidden="true">
+          <polygon points="16,4 20,16 16,13.5 12,16" fill="var(--mc-risk)" />
+          <polygon points="16,28 20,16 16,18.5 12,16" fill="currentColor" opacity="0.55" />
+          <circle cx="16" cy="16" r="2.2" fill="currentColor" />
+        </svg>
+      </button>
+    `;
+    bar.querySelector("#mc-mobile-compass")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("light");
+      ctrl.app?.mapEngine?.resetNorth?.();
+    });
+    viewMap.appendChild(bar);
+  }
+
+  // 4. 轻点地图空白处沉浸观球（单指轻点 + 双击消抖 + 跨容器防卡死，再点唤醒）
+  const engineHost = doc.getElementById("map-engine-host");
+  if (engineHost && !engineHost.dataset.immersiveTapBound) {
+    engineHost.dataset.immersiveTapBound = "1";
+    let tapPtr = null;
+    let multiTouch = false;
+    let pendingTapTimer = null;
+    let lastTapUpAt = 0;
+    const activeIds = new Set();
+
+    const cancelPendingTap = () => {
+      if (pendingTapTimer !== null) {
+        clearTimeout(pendingTapTimer);
+        pendingTapTimer = null;
+      }
+    };
+    const clearTap = (ev) => {
+      if (ev && ev.pointerId !== undefined) activeIds.delete(ev.pointerId);
+      if (activeIds.size === 0) multiTouch = false;
+    };
+    const resetAllPointers = () => {
+      activeIds.clear();
+      multiTouch = false;
+      tapPtr = null;
+      cancelPendingTap();
+    };
+    const isInsideEngineHost = (node) => Boolean(node && (node === engineHost || engineHost.contains?.(node)));
+
+    engineHost.addEventListener("pointerdown", (ev) => {
+      if (!ctrl.isMobileActive?.()) return;
+      activeIds.add(ev.pointerId);
+      if (activeIds.size > 1) { multiTouch = true; tapPtr = null; cancelPendingTap(); return; }
+      const nowTs = Date.now();
+      if (pendingTapTimer !== null || (lastTapUpAt && nowTs - lastTapUpAt <= Math.max(260, tapDebounceMs + 20))) {
+        cancelPendingTap();
+        tapPtr = null;
+        lastTapUpAt = 0;
+        return;
+      }
+      if (ev.target?.closest?.(INTERACTIVE_EXCLUDE_SEL)) { tapPtr = null; return; }
+      const mlMap = ctrl.app?.mapEngine?.mlMap;
+      tapPtr = {
+        id: ev.pointerId,
+        x: ev.clientX,
+        y: ev.clientY,
+        ts: nowTs,
+        zoom: Number(mlMap?.getZoom?.()),
+      };
+      multiTouch = false;
+    }, { capture: true, passive: true });
+
+    engineHost.addEventListener("dblclick", () => { cancelPendingTap(); tapPtr = null; lastTapUpAt = 0; }, { capture: true, passive: true });
+    engineHost.addEventListener("pointercancel", (ev) => { tapPtr = null; cancelPendingTap(); clearTap(ev); }, { capture: true, passive: true });
+    engineHost.addEventListener("pointerup", (ev) => {
+      const start = tapPtr;
+      const wasMulti = multiTouch;
+      tapPtr = null;
+      clearTap(ev);
+      if (!ctrl.isMobileActive?.() || !start || wasMulti || start.id !== ev.pointerId) return;
+      if (searchOpen || ctrl._activeSheetType || ctrl.app?.mapEngine?.measureActive) return;
+      const mainSheet = doc.getElementById("mobile-sheet");
+      if (mainSheet && (mainSheet.dataset.snap || "peek") !== "peek") return;
+      if (ev.target?.closest?.(INTERACTIVE_EXCLUDE_SEL)) return;
+      const dist = Math.hypot(ev.clientX - start.x, ev.clientY - start.y);
+      const dt = Date.now() - start.ts;
+      if (dist <= 8 && dt <= 320) {
+        cancelPendingTap();
+        lastTapUpAt = Date.now();
+        pendingTapTimer = setTimeout(() => {
+          pendingTapTimer = null;
+          if (!ctrl.isMobileActive?.() || searchOpen || ctrl._activeSheetType || ctrl.app?.mapEngine?.measureActive) return;
+          if (multiTouch || activeIds.size > 0) return;
+          const sheetNow = doc.getElementById("mobile-sheet");
+          if (sheetNow && (sheetNow.dataset.snap || "peek") !== "peek") return;
+          const mlMap = ctrl.app?.mapEngine?.mlMap;
+          if (mlMap?.isZooming?.() || mlMap?.isMoving?.()) return;
+          if (Number.isFinite(start.zoom)) {
+            const zNow = Number(mlMap?.getZoom?.());
+            if (Number.isFinite(zNow) && Math.abs(zNow - start.zoom) >= 0.05) return;
+          }
+          setHudHidden(!hudHidden);
+        }, Math.max(0, Number(tapDebounceMs) || 0));
+      }
+    }, { capture: true, passive: true });
+
+    if (win && typeof win.addEventListener === "function") {
+      win.addEventListener("pointerup", (ev) => {
+        if (!isInsideEngineHost(ev.target)) { tapPtr = null; clearTap(ev); }
+      }, { capture: true, passive: true });
+      win.addEventListener("pointerup", clearTap, { capture: false, passive: true });
+      win.addEventListener("pointercancel", (ev) => { tapPtr = null; cancelPendingTap(); clearTap(ev); }, { capture: true, passive: true });
+      win.addEventListener("blur", resetAllPointers, { passive: true });
+    }
+    if (typeof doc.addEventListener === "function") {
+      doc.addEventListener("visibilitychange", () => { if (doc.hidden) resetAllPointers(); }, { passive: true });
+    }
+  }
+
+  const syncTiltButton = (state = {}) => {
+    const tiltBtn = doc.getElementById("btn-m-rail-tilt");
+    const tiltCode = doc.getElementById("mc-m-tilt-code");
+    if (!tiltBtn) return;
+    const info = resolveTiltState(ctrl.app?.mapEngine, state);
+    tiltBtn.disabled = info.disabled;
+    tiltBtn.classList.toggle("is-active", !info.disabled && info.is3d);
+    tiltBtn.setAttribute("aria-pressed", String(!info.disabled && info.is3d));
+    if (tiltCode && tiltCode.textContent !== info.label) tiltCode.textContent = info.label;
+  };
+
+  const syncPeekAvatar = (state = {}) => {
+    const handleRow = doc.querySelector("#mobile-sheet-handle .mc-sheet-header-row");
+    if (!handleRow) return;
+    let orb = doc.getElementById("sheet-role-avatar-mini");
+    if (!orb) {
+      orb = doc.createElement("span");
+      orb.id = "sheet-role-avatar-mini";
+      orb.className = "mc-sheet-mini-avatar";
+      orb.setAttribute("aria-hidden", "true");
+      handleRow.insertBefore(orb, handleRow.firstChild);
+    }
+    const snap = state?.scene_snapshot;
+    const roleName = String(snap?.role_name || state?.world?.role_name || "伴").trim();
+    const src = resolveSafeAvatarSrc(state, snap, ctrl.app?.apiClient);
+    if (src) {
+      if (orb.dataset.avatarSrc !== src) {
+        orb.dataset.avatarSrc = src;
+        orb.textContent = "";
+        const img = doc.createElement("img");
+        img.src = src;
+        img.alt = "";
+        img.decoding = "async";
+        orb.appendChild(img);
+      }
+    } else if (orb.dataset.avatarSrc || !orb.textContent) {
+      delete orb.dataset.avatarSrc;
+      orb.textContent = roleName.slice(0, 1) || "伴";
+    }
+  };
+
+  const syncChrome = (state = {}) => {
+    const activeId = resolveActiveModePillId(state, ctrl.app?.mapEngine);
+    doc.querySelectorAll("#mc-m-mode-pills [data-m-mode]").forEach((btn) => {
+      const active = btn.getAttribute("data-m-mode") === activeId;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", String(active));
+    });
+
+    const isGroup = state?.scope === "group";
+    const userLocBtn = doc.getElementById("btn-m-rail-locate-user");
+    if (userLocBtn) userLocBtn.hidden = isGroup;
+    const indoorBtn = doc.getElementById("btn-m-rail-indoor");
+    if (indoorBtn) indoorBtn.hidden = !(state?.indoor_spaces || []).length;
+
+    const trailsBtn = doc.getElementById("btn-m-rail-trails");
+    const trailsOn = state?.showTrails !== false;
+    trailsBtn?.classList.toggle("is-active", trailsOn);
+    trailsBtn?.setAttribute("aria-pressed", String(trailsOn));
+
+    const fogBtn = doc.getElementById("btn-m-rail-fog");
+    const fogOn = Boolean(state?.showFog);
+    fogBtn?.classList.toggle("is-active", fogOn);
+    fogBtn?.setAttribute("aria-pressed", String(fogOn));
+
+    const photosBtn = doc.getElementById("btn-m-rail-photos");
+    const photosOn = Boolean(state?.photoWallOpen);
+    photosBtn?.classList.toggle("is-active", photosOn);
+    photosBtn?.setAttribute("aria-pressed", String(photosOn));
+
+    syncTiltButton(state);
+    syncPeekAvatar(state);
+    ensureSearchCloseBtn();
+  };
+
+  return {
+    get isSearchOpen() { return searchOpen; },
+    get isHudHidden() { return hudHidden; },
+    openSearch: () => setSearchOpen(true),
+    closeSearch: () => setSearchOpen(false),
+    setHudHidden,
+    syncTiltButton,
+    syncChrome,
+  };
+}

@@ -263,6 +263,7 @@ class MapCompanionApp {
         msg.type === "world_updated" ||
         msg.type === "itinerary_updated" ||
         msg.type === "room_sync_updated" ||
+        msg.type === "ui_prefs_updated" ||
         String(msg.type).startsWith("cocreate_")
       ) {
         routeSseEventToApp(this, store, msg);
@@ -596,7 +597,7 @@ class MapCompanionApp {
   _syncSynergyHud(state) {
     if (typeof document === "undefined") return;
     if (!this._synergyHudModPromise) {
-      this._synergyHudModPromise = import("./map-synergy-hud.js").catch(() => {
+      this._synergyHudModPromise = import("./map-synergy-hud.js?v=1.0.0-beta.4").catch(() => {
         this._synergyHudModPromise = null;
         return null;
       });
@@ -1168,7 +1169,7 @@ class MapCompanionApp {
     });
   }
   async openStandalonePage() {
-    const { computeReachableStandaloneUrl, openStandaloneFullscreen } = await import("./standalone-fullscreen.js");
+    const { computeReachableStandaloneUrl, openStandaloneFullscreen } = await import("./standalone-fullscreen.js?v=1.0.0-beta.4");
     const url = computeReachableStandaloneUrl({
       tunnelUrl: store.state.tunnel?.public_url || "",
       standalonePort: Number(store.state.standalone_port ?? store.state.config?.standalone_port) || 18768,

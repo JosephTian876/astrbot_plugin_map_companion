@@ -321,7 +321,7 @@ test("All 3 interactive surfaces wire lazy quick-chat and new modules pass synta
   }
   for (const surfaceFile of ["ui-panels.js", "map-streetview-modal.js", "memory-capsule-modal.js"]) {
     const src = fs.readFileSync(path.join(JS_DIR, surfaceFile), "utf8");
-    assert.ok(src.includes('import("./quick-chat-composer.js")'), `${surfaceFile} must lazy-import quick-chat-composer.js`);
+    assert.match(src, /import\("\.\/quick-chat-composer\.js(?:\?v=[^"]+)?"\)/, `${surfaceFile} must lazy-import quick-chat-composer.js`);
   }
   for (const bridgeCaller of ["app.js", "lazy-controllers.js", "memory-capsule-modal.js"]) {
     const src = fs.readFileSync(path.join(JS_DIR, bridgeCaller), "utf8");

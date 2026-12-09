@@ -8,6 +8,7 @@
  */
 
 import { readThemeFromSearch, registerSafeStorageAdapter, resolveCanonicalTheme } from "./ecosystem-bridge.js";
+import { normalizeClientMapLayerMode, resolveInitialMapLayerMode } from "./map-layer-prefs.js";
 
 function normalizeTheme(themeId) {
   return resolveCanonicalTheme(themeId, "dawn");
@@ -578,6 +579,7 @@ class StateStore {
     const mergedHints = [...new Set([...prevHints, ...incomingHints].map((h) => String(h || "").trim()).filter(Boolean))];
     const rawRouteMode = String(rawPrefs.route_line_mode || prev.route_line_mode || this._state.config?.route_line_mode || "arc_3d").trim();
     const routeMode = ["arc_3d", "ground_xray", "hover_only"].includes(rawRouteMode) ? rawRouteMode : "arc_3d";
+    const prefLayer = normalizeClientMapLayerMode(rawPrefs.map_layer_mode ?? prev.map_layer_mode, null);
     const nextPrefs = {
       dismissed_hints: mergedHints,
       onboarding_completed:
@@ -588,6 +590,7 @@ class StateStore {
         ? Math.max(Number(prev.onboarding_version || 0), Number(rawPrefs.onboarding_version))
         : Number(prev.onboarding_version || 0),
       route_line_mode: routeMode,
+      ...(prefLayer ? { map_layer_mode: prefLayer } : {}),
     };
     if (nextPrefs.dismissed_hints.includes("drag_tilt_hint")) {
       safeStorageSet("mc_ge_orbit_hint_dismissed_v1", "1");
@@ -597,7 +600,8 @@ class StateStore {
     this.set(
       {
         ui_prefs: nextPrefs,
-        config: { ...this._state.config, route_line_mode: routeMode },
+        config: { ...this._state.config, route_line_mode: routeMode, ...(prefLayer ? { map_layer_mode: prefLayer } : {}) },
+        ...(prefLayer ? { mapLayerMode: prefLayer } : {}),
       },
       reason
     );
@@ -668,26 +672,23 @@ class StateStore {
       places[0]?.place_id ||
       null;
 
-    // 根据世界模式与 default_map_style 决定默认打开的地图子层与底图样式
+    // 优先级：URL ?layer= > 服务端 ui_prefs.map_layer_mode > 本地缓存 > config.default_map_style > config.map_layer_mode
     const defaultStyle = String(config.default_map_style || "3d_buildings").trim().toLowerCase();
+    const resolvedLayer = resolveInitialMapLayerMode({
+      search: typeof window !== "undefined" ? window.location?.search || "" : "",
+      uiPrefs: data.ui_prefs,
+      savedLayer: safeStorageGet("mc_ge_layer_mode_v1"),
+      defaultMapStyle: defaultStyle,
+      configLayerMode: config.map_layer_mode,
+    });
     let nextSubView = this._state.mapSubView;
     let nextLayerMode = this._state.mapLayerMode || "vector3d";
     if (world?.mode === "custom") {
       nextSubView = nextSubView === "indoor" ? "indoor" : "custom";
     } else if (isInitialBootstrap) {
-      if (defaultStyle === "vector") {
-        nextSubView = "custom";
-        nextLayerMode = "vector3d";
-      } else if (defaultStyle === "satellite") {
-        nextSubView = "world";
-        nextLayerMode = "satellite";
-      } else if (defaultStyle === "night") {
-        nextSubView = "world";
-        nextLayerMode = "night";
-      } else {
-        nextSubView = "world";
-        nextLayerMode = "vector3d";
-      }
+      const explicitOnline = resolvedLayer.source === "url" || resolvedLayer.source === "server_ui_prefs";
+      nextSubView = defaultStyle === "vector" && !explicitOnline ? "custom" : "world";
+      nextLayerMode = resolvedLayer.mode;
     } else if (world?.mode === "real" && nextSubView === "custom" && defaultStyle !== "vector") {
       nextSubView = "world";
     }
@@ -833,6 +834,7 @@ class StateStore {
             ),
           ];
           if (hints.includes("drag_tilt_hint")) safeStorageSet("mc_ge_orbit_hint_dismissed_v1", "1");
+          const bootPrefLayer = normalizeClientMapLayerMode(incomingPrefs.map_layer_mode ?? prevPrefs.map_layer_mode, null);
           return {
             config: {
               ...config,
@@ -845,6 +847,7 @@ class StateStore {
                       : "auto_qq")
                   : config.user_avatar_mode,
               route_line_mode: routeMode,
+              ...(bootPrefLayer ? { map_layer_mode: bootPrefLayer } : {}),
             },
             ui_prefs: {
               dismissed_hints: hints,
@@ -854,6 +857,7 @@ class StateStore {
                   : Boolean(prevPrefs.onboarding_completed),
               onboarding_version: Number(incomingPrefs.onboarding_version ?? prevPrefs.onboarding_version ?? 0) || 0,
               route_line_mode: routeMode,
+              ...(bootPrefLayer ? { map_layer_mode: bootPrefLayer } : {}),
             },
           };
         })(),

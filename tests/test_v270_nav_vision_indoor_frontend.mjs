@@ -344,13 +344,20 @@ await test("#13 Multi-place indoor switcher, unoccupied/commuting banner CTA & 5
 
 await test("Coordination hooks & settings toggles (index.html + model-settings-panel.js + Ctrl+K registry)", async () => {
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
-  assert.ok(
-    html.includes('href="./js/photo-pin-hydrator.js"'),
+  assert.match(
+    html,
+    /href="\.\/js\/photo-pin-hydrator\.js(?:\?[^"]*)?"/,
     "index.html must preload ./js/photo-pin-hydrator.js for Branch 1 coordination"
   );
-  const hydratorScriptIdx = html.search(/<script type="module" src="\.\/js\/photo-pin-hydrator\.js(?:\?[^"]*)?"><\/script>/);
   const appScriptIdx = html.search(/<script type="module" src="\.\/js\/app\.js(?:\?[^"]*)?"><\/script>/);
-  assert.ok(hydratorScriptIdx > 0 && appScriptIdx > hydratorScriptIdx, "index.html must load photo-pin-hydrator.js before app.js");
+  const appJsSrc = fs.readFileSync(path.join(JS_DIR, "app.js"), "utf8");
+  assert.ok(appScriptIdx > 0, "index.html must load app.js module");
+  assert.ok(appJsSrc.includes("./photo-pin-hydrator.js"), "app.js must statically import photo-pin-hydrator.js (single instance)");
+  assert.equal(
+    /<script type="module" src="\.\/js\/photo-pin-hydrator\.js/.test(html),
+    false,
+    "index.html must not double-load photo-pin-hydrator.js via duplicate script tag"
+  );
   assert.ok(html.includes('id="settings-enable-art-vision-review"'));
   assert.ok(html.includes('id="settings-enable-online-routing"'));
 

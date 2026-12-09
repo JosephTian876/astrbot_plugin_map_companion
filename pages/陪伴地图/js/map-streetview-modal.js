@@ -9,6 +9,7 @@
  */
 
 import { isImeEventGuarded } from "./ime-guard.js";
+import { resolveAppRelativeUrl } from "./api-client.js";
 
 const _wikiClientCache = new Map();
 const _svClientCache = new Map();
@@ -81,7 +82,7 @@ export async function fetchAllowlistedJson(upstreamUrl, apiClient) {
     const text = new TextDecoder("utf-8").decode(decodeBase64ToBytes(res.base64));
     return JSON.parse(text);
   }
-  const proxyEndpoint = `./api/tile-proxy?url=${encodeURIComponent(upstreamUrl)}`;
+  const proxyEndpoint = resolveAppRelativeUrl(`api/tile-proxy?url=${encodeURIComponent(upstreamUrl)}`);
   const resp = await fetch(proxyEndpoint, { credentials: "same-origin" });
   if (!resp.ok) return null;
   return resp.json();
@@ -118,7 +119,7 @@ export async function resolveProxiedImageUrl(upstreamUrl, apiClient) {
     return { url: upstreamUrl, revoke: () => {} };
   }
   try {
-    const proxyEndpoint = `./api/tile-proxy?url=${encodeURIComponent(upstreamUrl)}`;
+    const proxyEndpoint = resolveAppRelativeUrl(`api/tile-proxy?url=${encodeURIComponent(upstreamUrl)}`);
     const resp = await fetch(proxyEndpoint, { credentials: "same-origin" });
     if (resp.ok) {
       const blob = await resp.blob();
@@ -637,7 +638,7 @@ export function openStreetViewModal(
       qcHandle = null;
       return;
     }
-    const mod = await import("./quick-chat-composer.js");
+    const mod = await import("./quick-chat-composer.js?v=1.0.0-beta.4");
     qcHandle = mod.mountInlineQuickChat(qcSlot, {
       context: ctx,
       getContext: buildStreetViewChatContext,

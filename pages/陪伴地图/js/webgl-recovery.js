@@ -11,6 +11,8 @@
  *    `__MC_TRIM_GPU_CACHE__` 供 Android WebView 切后台与 `onTrimMemory` 安全调用。
  */
 
+import { probeWebGLSupportCached } from "./webgl-probe.js";
+
 const MANUAL_RELOAD_BANNER_ID = "mc-earth-reload-banner";
 
 export function isMapStyleAlive(map) {
@@ -31,6 +33,7 @@ export function detectMobileGpuBudget({
   isLite = false,
   win = typeof window !== "undefined" ? window : null,
   doc = typeof document !== "undefined" ? document : null,
+  webgl2 = null,
 } = {}) {
   let isAndroidEmbed = false;
   let isMobileClass = false;
@@ -58,21 +61,36 @@ export function detectMobileGpuBudget({
   const isMobile = Boolean(isAndroidEmbed || isMobileClass || narrowViewport || coarsePointer);
   const lowMemory = deviceMemoryGb !== null && deviceMemoryGb <= 4;
   const highMemory = deviceMemoryGb !== null && deviceMemoryGb >= 6;
+  const needsWebgl2Check = Boolean(isMobile && !lowMemory && deviceMemoryGb === null && hostDpr >= 2);
+  const hasWebgl2 =
+    typeof webgl2 === "boolean"
+      ? webgl2
+      : !needsWebgl2Check
+        ? true
+        : win?.__MC_SIMULATE_NO_WEBGL__
+          ? false
+          : doc
+            ? Boolean(probeWebGLSupportCached().webgl2)
+            : true;
+  const modernMobile = Boolean(
+    isMobile && !lowMemory && (highMemory || (deviceMemoryGb === null && hostDpr >= 2 && hasWebgl2))
+  );
 
   let pixelRatio = Math.min(2, hostDpr);
   if (isFlat) pixelRatio = 1;
-  else if (isMobile) pixelRatio = Math.min(lowMemory ? 1.25 : 1.5, hostDpr);
+  else if (isMobile) pixelRatio = Math.min(modernMobile ? 2.0 : 1.5, hostDpr);
   else if (isLite) pixelRatio = Math.min(1.25, hostDpr);
 
   let maxTileCacheSize = isLite ? 256 : 512;
   if (isFlat) maxTileCacheSize = isMobile ? 96 : 192;
-  else if (isMobile) maxTileCacheSize = highMemory ? 128 : 96;
+  else if (isMobile) maxTileCacheSize = modernMobile ? 192 : lowMemory ? 96 : 128;
 
   return {
     isMobile,
     isAndroidEmbed,
     deviceMemoryGb,
     lowMemory,
+    modernMobile,
     pixelRatio,
     antialias: !isFlat && !isMobile,
     powerPreference: isFlat ? "low-power" : isMobile ? "default" : "high-performance",

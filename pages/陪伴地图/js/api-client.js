@@ -11,7 +11,8 @@
  * 所有接口路径严格对齐 `docs/API_CONTRACT.md`。
  */
 
-import { performAndroidHapticFeedback, probeStandaloneAuthPing } from "./android-bridge-helpers.js";
+import { performAndroidHapticFeedback, probeStandaloneAuthPing, resolveAppBaseDirUrl, resolveAppRelativeUrl } from "./android-bridge-helpers.js";
+export { resolveAppBaseDirUrl, resolveAppRelativeUrl };
 
 const WS_RETRY_MIN_MS = 1500;
 const WS_RETRY_MAX_MS = 20000;
@@ -302,7 +303,7 @@ class MapCompanionApiClient {
   _httpUrl(route, params) {
     const { cleanPath, cleanParams } = splitRouteAndParams(route, params);
     const qs = buildQuery(cleanParams);
-    return `./api/${cleanPath}${qs}`;
+    return resolveAppRelativeUrl(`api/${cleanPath}${qs}`);
   }
 
   _guardedHttpUrl(route, params = {}) {
@@ -314,7 +315,7 @@ class MapCompanionApiClient {
       }
       return "";
     }
-    return `./api/${cleanPath}${qs}`;
+    return resolveAppRelativeUrl(`api/${cleanPath}${qs}`);
   }
 
   async _fetchWithTimeout(url, fetchInit, timeoutMs, routeLabel) {
@@ -675,14 +676,15 @@ class MapCompanionApiClient {
     }
     try {
       if (rawHref && /^https?:/i.test(rawHref)) {
-        const resolved = new URL("./api/events/stream", rawHref);
+        const baseDir = resolveAppBaseDirUrl({ href: rawHref }) || rawHref;
+        const resolved = new URL("./api/events/stream", baseDir);
         resolved.searchParams.set("scope", this._scope);
         return resolved.toString();
       }
     } catch (_) {
       /* fallback to relative URL */
     }
-    return `./api/events/stream?scope=${encodeURIComponent(this._scope)}`;
+    return resolveAppRelativeUrl(`api/events/stream?scope=${encodeURIComponent(this._scope)}`);
   }
 
   pollEvents(params = {}) {
@@ -1052,7 +1054,7 @@ class MapCompanionApiClient {
       }
       return "";
     }
-    return `./api/tiles/${enc}/{z}/{x}/{y}`;
+    return resolveAppRelativeUrl(`api/tiles/${enc}/{z}/{x}/{y}`);
   }
 
   // ==================== WebSocket 实时推送 (/ws) ====================
@@ -1090,7 +1092,8 @@ class MapCompanionApiClient {
     }
     let wsUrl = "";
     try {
-      const resolved = new URL("./ws", window.location.href);
+      const baseDir = resolveAppBaseDirUrl(window.location) || window.location.href;
+      const resolved = new URL("./ws", baseDir);
       resolved.protocol = resolved.protocol === "https:" ? "wss:" : "ws:";
       resolved.searchParams.set("scope", this._scope);
       wsUrl = resolved.toString();

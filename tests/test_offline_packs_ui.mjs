@@ -89,7 +89,7 @@ test("Settings modal wires #settings-offline-packs-section, modulepreload, and 0
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
   assert.ok(html.includes('id="settings-offline-packs-section"'), "index.html missing #settings-offline-packs-section");
   const lazyJs = fs.readFileSync(path.join(PAGE_DIR, "js", "lazy-controllers.js"), "utf8");
-  assert.ok(lazyJs.includes('import("../offline-packs-ui.js")'), "lazy-controllers.js must lazy-import ../offline-packs-ui.js on demand");
+  assert.match(lazyJs, /import\("\.\.\/offline-packs-ui\.js(?:\?v=[^"]+)?"\)/, "lazy-controllers.js must lazy-import ../offline-packs-ui.js on demand");
 
   // Confirm #settings-offline-packs-section sits cleanly right after settings-engine-tier
   const engineIdx = html.indexOf('id="settings-engine-tier"');

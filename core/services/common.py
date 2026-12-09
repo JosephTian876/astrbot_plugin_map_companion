@@ -25,8 +25,24 @@ DEFAULT_UNSET_CITY_LABEL = "你的城市"
 
 VALID_ROUTE_LINE_MODES: frozenset[str] = frozenset({"arc_3d", "ground_xray", "hover_only", "nav_on_demand"})
 VALID_RENDER_TIERS: frozenset[str] = frozenset({"auto", "full", "flat", "text"})
+VALID_MAP_LAYER_MODES: frozenset[str] = frozenset({"vector3d", "satellite", "night", "sentinel2", "classic"})
 _PHOTO_KEY_URL_RE = re.compile(r"/api/photos/image/([A-Za-z0-9_.-]+)")
 _SCENE_ART_KEY_URL_RE = re.compile(r"/api/scene/art/([A-Za-z0-9_.-]+)")
+
+
+def normalize_map_layer_mode(
+    raw: Any,
+    *,
+    default: str | None = "vector3d",
+    allow_aliases: bool = False,
+) -> str | None:
+    """Normalize basemap layer mode strictly to vector3d | satellite | night | sentinel2 | classic."""
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    if allow_aliases and val == "3d_buildings":
+        val = "vector3d"
+    return val if val in VALID_MAP_LAYER_MODES else default
 
 
 def normalize_route_line_mode(raw: Any) -> str:

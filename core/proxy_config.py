@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import io
 import ipaddress
 import logging
 import os
@@ -25,6 +26,56 @@ from typing import Any, NamedTuple, Protocol, runtime_checkable
 from urllib.parse import urlencode, urlparse, urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
+
+MAX_TILEJSON_DECOMPRESSED_BYTES: int = 1 * 1024 * 1024
+MAX_PROXY_DECOMPRESSED_BYTES: int = 8 * 1024 * 1024
+
+
+class GzipSizeLimitError(ValueError):
+    """Raised when a compressed gzip/deflate stream exceeds its safe output byte limit."""
+
+
+def decompress_gzip_bounded(
+    data: bytes,
+    max_bytes: int = MAX_PROXY_DECOMPRESSED_BYTES,
+) -> bytes:
+    """Stream-decompress gzip bytes with a strict output-size cap (anti-gzip-bomb)."""
+    limit = max(1, int(max_bytes))
+    chunks: list[bytes] = []
+    total = 0
+    with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as gz:
+        while True:
+            to_read = min(65536, limit + 1 - total)
+            chunk = gz.read(to_read)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise GzipSizeLimitError(f"Gzip payload exceeds bounded limit ({limit} bytes)")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def decompress_deflate_bounded(
+    data: bytes,
+    max_bytes: int = MAX_PROXY_DECOMPRESSED_BYTES,
+) -> bytes:
+    """Stream-decompress zlib/raw-deflate bytes with a strict output-size cap."""
+    limit = max(1, int(max_bytes))
+    for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+        try:
+            decomp = zlib.decompressobj(wbits)
+            out = decomp.decompress(data, limit + 1)
+            if len(out) > limit or decomp.unconsumed_tail:
+                raise GzipSizeLimitError(f"Deflate payload exceeds bounded limit ({limit} bytes)")
+            tail = decomp.flush(max(1, limit + 1 - len(out)))
+            if len(out) + len(tail) > limit or decomp.unconsumed_tail:
+                raise GzipSizeLimitError(f"Deflate payload exceeds bounded limit ({limit} bytes)")
+            return out + tail
+        except zlib.error:
+            if wbits == -zlib.MAX_WBITS:
+                raise
+    raise ValueError("Invalid deflate stream")
 
 DEFAULT_PROXY_BYPASS_DOMAINS: tuple[str, ...] = (
     "localhost",
@@ -134,9 +185,9 @@ _FORBIDDEN_PROXY_SUBSTRINGS: tuple[str, ...] = (
     "cesium_mesh",
 )
 
-DEFAULT_USER_AGENT = "AstrBot-MapCompanion/1.0.0-beta.3"
+DEFAULT_USER_AGENT = "AstrBot-MapCompanion/1.0.0-beta.4"
 WIKIMEDIA_USER_AGENT = (
-    "AstrBotMapCompanion/1.0.0-beta.3 "
+    "AstrBotMapCompanion/1.0.0-beta.4 "
     "(https://github.com/JosephTian876/astrbot_plugin_map_companion; map-companion@astrbot.app)"
 )
 HOST_CONCURRENCY_LIMITS: dict[str, int] = {
@@ -223,13 +274,13 @@ def _urllib_get_sync(
     body = b"".join(chunks)
     encoding = str(hdrs.get("Content-Encoding") or "").lower() if hdrs is not None else ""
     if auto_decompress and body and encoding:
-        if "gzip" in encoding:
-            body = gzip.decompress(body)
-        elif "deflate" in encoding:
-            try:
-                body = zlib.decompress(body)
-            except zlib.error:
-                body = zlib.decompress(body, -zlib.MAX_WBITS)
+        try:
+            if "gzip" in encoding:
+                body = decompress_gzip_bounded(body, max_bytes)
+            elif "deflate" in encoding:
+                body = decompress_deflate_bounded(body, max_bytes)
+        except GzipSizeLimitError as exc:
+            raise RuntimeError("响应体积超出安全上限") from exc
         if len(body) > max_bytes:
             raise RuntimeError("响应体积超出安全上限")
     ctype = (hdrs.get("Content-Type") if hdrs is not None else None) or "application/octet-stream"

@@ -159,11 +159,17 @@ sse.reconnectNow();
 assert.ok(openedUrls[1].includes("last_event_id=17"), `Reconnect URL must carry last_event_id=17: ${openedUrls[1]}`);
 sse.disconnect();
 
-// 6. Layer preference persistence priority (savedLayer overrides cfgDefault)
+// 6. Layer preference persistence priority (savedLayer overrides defaultMapStyle via shared resolveInitialMapLayerMode)
 const mgrSrc = fs.readFileSync(path.join(mapDir, "js", "map-engine-manager.js"), "utf-8");
-const savedIdx = mgrSrc.indexOf("if (savedLayer &&");
-const cfgIdx = mgrSrc.indexOf("else if (cfgDefault)");
-assert.ok(savedIdx > 0 && cfgIdx > savedIdx, "savedLayer must take priority over cfgDefault in map-engine-manager.js");
+assert.ok(mgrSrc.includes("resolveInitialMapLayerMode("), "map-engine-manager.js must use shared resolveInitialMapLayerMode()");
+const { resolveInitialMapLayerMode } = await import(
+  `file:///${path.join(mapDir, "js", "map-layer-prefs.js").replace(/\\/g, "/")}`
+);
+assert.equal(
+  resolveInitialMapLayerMode({ search: "", uiPrefs: {}, savedLayer: "night", defaultMapStyle: "satellite" }).mode,
+  "night",
+  "savedLayer must take priority over cfgDefault"
+);
 
 // 7. TOP 4 CSS Constitution: unified --mc-z-* ladder + zero box-shadow @keyframes repaints
 const tokensCss = fs.readFileSync(path.join(mapDir, "styles", "tokens.css"), "utf-8");

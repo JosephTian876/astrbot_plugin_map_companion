@@ -682,7 +682,7 @@ export class UiPanels {
       const ctx = { surface: "landmark", landmark_id: place.place_id, landmark_name: place.name, place_name: place.name, city: place.city || "", lat: place.lat, lng: place.lng, summary: place.summary || "" };
       if (this.callbacks.onOpenQuickChat?.(ctx) || !qcSlot) return;
       if (this._popQcHandle && !qcSlot.hidden) { this._popQcHandle.destroy(); this._popQcHandle = null; return; }
-      const mod = await import("./quick-chat-composer.js");
+      const mod = await import("./quick-chat-composer.js?v=1.0.0-beta.4");
       this._popQcHandle = mod.mountInlineQuickChat(qcSlot, { context: ctx, apiClient, store, placeholder: `就「${place.name}」和 TA 聊两句…`, onToast: (m, t) => this.toast(m, t) });
       this._popQcHandle?.focus?.();
     });
@@ -1099,7 +1099,7 @@ export class UiPanels {
     if (tag) tag.textContent = this.state?.world?.name || "当前世界";
     if (mapSlot && this.state) {
       const snapState = this.state;
-      import("./custom-world-canvas.js")
+      import("./custom-world-canvas.js?v=1.0.0-beta.4")
         .then((mod) => mod?.renderCustomWorldPreview?.(mapSlot, snapState))
         .catch(() => {});
     }

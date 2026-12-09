@@ -625,6 +625,11 @@ class MapCompanionService(
 
     def subscribe_ws(self, callback: Callable[[str, dict[str, Any]], Awaitable[None]]) -> None:
         self._ws_subscribers.add(callback)
+        if self._main_event_loop is None or self._main_event_loop.is_closed():
+            try:
+                self._main_event_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                pass
 
     def unsubscribe_ws(self, callback: Callable[[str, dict[str, Any]], Awaitable[None]]) -> None:
         self._ws_subscribers.discard(callback)
@@ -668,6 +673,7 @@ class MapCompanionService(
             "cocreate_scene_delta",
             "cocreate_session_changed",
             "cocreate_rule_fired",
+            "ui_prefs_updated",
         ):
             self.publish_sse_event(event_type, data)
 

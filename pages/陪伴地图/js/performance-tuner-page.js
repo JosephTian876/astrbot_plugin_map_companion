@@ -267,20 +267,28 @@ export function applyClientPerformancePlan(plan, app = null) {
     } catch (_) {}
   }
 
-  if (typeof document !== "undefined" && document.documentElement) {
-    const isLite = snapshot.resolved_profile === "eco" || snapshot.resolved_profile === "compat";
-    document.documentElement.dataset.lite = isLite ? "true" : "false";
-    document.documentElement.dataset.perfProfile = snapshot.resolved_profile;
-    document.documentElement.dataset.renderTier = snapshot.resolved_render_tier;
-  }
-
-  if (app?.fpsHud && typeof app.fpsHud.setVisible === "function") {
-    app.fpsHud.setVisible(snapshot.show_fps_overlay);
-  }
   if (app?.applyRenderTierFromPlan && plan.render_tier) {
     try {
       app.applyRenderTierFromPlan(plan);
     } catch (_) {}
+  }
+
+  if (typeof document !== "undefined" && document.documentElement) {
+    const isLite = snapshot.resolved_profile === "eco" || snapshot.resolved_profile === "compat";
+    document.documentElement.dataset.lite = isLite ? "true" : "false";
+    document.documentElement.dataset.perfProfile = snapshot.resolved_profile;
+    const activeTier =
+      (app && typeof app._activeRenderTier === "string" && app._activeRenderTier) ||
+      (snapshot.render_tier !== "auto"
+        ? snapshot.resolved_render_tier
+        : document.documentElement.dataset.renderTier || snapshot.resolved_render_tier);
+    if (activeTier) {
+      document.documentElement.dataset.renderTier = activeTier;
+    }
+  }
+
+  if (app?.fpsHud && typeof app.fpsHud.setVisible === "function") {
+    app.fpsHud.setVisible(snapshot.show_fps_overlay);
   }
   if (app?.mapEngine?.applyPerformanceTuning) {
     try {

@@ -443,15 +443,17 @@ async function auditLayoutInFrame(frame, { tab, viewportName, minIndoorHeightPx 
       const selectorsByTab = {
         map: [
           ["topbar", ".mc-topbar"],
+          ["mode-bar", "#mc-m-mode-bar"],
           ["search-bar", "#ge-search-shell .mc-ge-search-bar"],
           ["search-fallback", "#mc-mobile-search-fallback"],
           ["webgl-banner", "#mc-mobile-webgl-banner"],
           ["hud-travel-eta", "#hud-travel-eta"],
-          ["rail-layers", "#btn-m-rail-layers"],
-          ["rail-locate", "#btn-m-rail-locate"],
-          ["rail-indoor", "#btn-m-rail-indoor"],
-          ["rail-tools", "#btn-m-rail-tools"],
+          ["rail-group-locate", '#mc-mobile-map-rail [data-m-rail-group="locate"]'],
+          ["rail-group-layers", '#mc-mobile-map-rail [data-m-rail-group="layers"]'],
+          ["rail-group-zoom", '#mc-mobile-map-rail [data-m-rail-group="zoom"]'],
+          ["rail-group-more", '#mc-mobile-map-rail [data-m-rail-group="more"]'],
           ["scale-pill", "#mc-mobile-scale-pill"],
+          ["offline-pill", "#mc-offline-reconnect-pill"],
           ["compass", "#mc-mobile-compass"],
           ["mobile-sheet", "#mobile-sheet"],
           ["legacy-top-pills", "#view-map .mc-map-top-controls"],
@@ -702,23 +704,35 @@ async function runSuite() {
             await page.screenshot({ path: path.join(SCREENSHOT_DIR, `after_map_${cfg.name}.png`) });
           }
 
-          // Interactive checks on 390x844-light: Layer sheet, Locate popover, Tools sheet, Sheet detents
+          // Interactive checks on 390x844-light: Mode bar pills, in-place search expand/collapse, Tools sheet -> Layers sheet
           if (cfg.name === "390x844-light") {
-            await page.click("#btn-m-rail-layers");
+            assert.equal(await page.locator("#mc-m-mode-bar").isVisible(), true, "Top mode capsule bar must be visible");
+            assert.equal(await page.locator("#mc-m-mode-pills [data-m-mode]").count(), 5, "Mode bar must show 5 mode pills");
+            await page.click("#btn-m-mode-satellite");
+            await page.waitForTimeout(160);
+            assert.equal(
+              await page.evaluate(() => document.getElementById("btn-m-mode-satellite")?.classList.contains("is-active")),
+              true,
+              "Clicking 卫星地球 pill must activate it"
+            );
+            // Expand in-place search & collapse cleanly
+            await page.click("#btn-m-mode-search");
+            await page.waitForTimeout(140);
+            assert.equal(await page.locator("#ge-search-input").isVisible(), true, "Clicking 🔍 must expand search bar in-place");
+            await page.click("#btn-m-search-close");
+            await page.waitForTimeout(140);
+            assert.equal(await page.locator("#mc-m-mode-bar").isVisible(), true, "Closing search must restore mode capsule bar");
+
+            await page.click("#btn-m-rail-tools");
+            await page.waitForTimeout(180);
+            assert.ok((await page.locator(".mc-m-tool-tile").count()) >= 10, "Tools bottom sheet must show >=10 tools");
+            await page.click('[data-m-tool="layers"]');
             await page.waitForTimeout(180);
             const cardCount = await page.locator(".mc-m-layer-card").count();
             assert.equal(cardCount, 4, "Layer bottom sheet must show 2x2 (4) style cards");
             if (SCREENSHOT_DIR) {
               await page.screenshot({ path: path.join(SCREENSHOT_DIR, "after_layers_sheet_390x844.png") });
             }
-            await page.click("#btn-m-bs-close");
-
-            await page.click("#btn-m-rail-locate");
-            await page.waitForTimeout(120);
-            assert.equal(await page.locator("#mc-mobile-locate-pop").isVisible(), true);
-            await page.click("#btn-m-rail-tools");
-            await page.waitForTimeout(180);
-            assert.ok((await page.locator(".mc-m-tool-tile").count()) >= 10, "Tools bottom sheet must show >=10 tools");
             await page.click("#btn-m-bs-close");
           }
 
@@ -1057,12 +1071,12 @@ async function runSuite() {
 
           const m2 = await page.evaluate(() => {
             const hud = document.getElementById("hud-travel-eta");
-            const railLayers = document.getElementById("btn-m-rail-layers");
+            const rail = document.getElementById("mc-mobile-map-rail");
             const ctaBtn = document.getElementById("btn-hud-accompany-departure");
             const pinPill = document.querySelector(".mc-role-pin-pill");
             const weatherLine = document.getElementById("sheet-weather-line");
             const etaRect = hud ? hud.getBoundingClientRect() : null;
-            const railRect = railLayers ? railLayers.getBoundingClientRect() : null;
+            const railRect = rail ? rail.getBoundingClientRect() : null;
             return {
               etaRect: etaRect ? { left: etaRect.left, top: etaRect.top, right: etaRect.right, bottom: etaRect.bottom, width: etaRect.width, height: etaRect.height } : null,
               railRect: railRect ? { left: railRect.left, top: railRect.top, right: railRect.right, bottom: railRect.bottom, width: railRect.width, height: railRect.height } : null,
@@ -1074,10 +1088,10 @@ async function runSuite() {
           });
 
           assert.ok(m2.etaRect && m2.etaRect.width > 120, `${vp.name} #hud-travel-eta must be rendered`);
-          assert.ok(m2.railRect && m2.railRect.width >= 36, `${vp.name} #btn-m-rail-layers must be rendered`);
+          assert.ok(m2.railRect && m2.railRect.width >= 36, `${vp.name} #mc-mobile-map-rail must be rendered`);
           assert.ok(
             m2.etaRect.right <= m2.railRect.left,
-            `${vp.name} #hud-travel-eta right (${m2.etaRect.right}) must be <= #btn-m-rail-layers left (${m2.railRect.left})`
+            `${vp.name} #hud-travel-eta right (${m2.etaRect.right}) must be <= #mc-mobile-map-rail left (${m2.railRect.left})`
           );
           assert.ok(m2.pinText.includes("🚲"), `${vp.name} cycling role pin must include 🚲, got "${m2.pinText}"`);
           assert.equal(m2.pinText.includes("🚆"), false, `${vp.name} cycling role pin must NOT include 🚆, got "${m2.pinText}"`);

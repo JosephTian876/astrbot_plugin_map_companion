@@ -38,6 +38,7 @@ export const SSE_EVENT_TYPES = Object.freeze([
   "user_device_update",
   "spatial_activity",
   "room_sync_updated",
+  "ui_prefs_updated",
   "sync_required",
   "cocreate_proposal_created",
   "cocreate_proposal_decided",
@@ -605,6 +606,20 @@ export function routeSseEventToApp(app, store, msg) {
     return;
   }
 
+  if (type === "ui_prefs_updated") {
+    store.applyUiPrefs?.(payload, "ui_prefs_sse");
+    const nextLayer = String(payload?.map_layer_mode || "").trim().toLowerCase();
+    if (
+      nextLayer &&
+      store.state?.mapSubView !== "custom" &&
+      app?.mapEngine &&
+      app.mapEngine.currentLayerMode !== nextLayer
+    ) {
+      app.mapEngine.setMapLayerMode?.(nextLayer, { silent: true, persistServer: false });
+    }
+    return;
+  }
+
   if (
     type === "cocreate_proposal_created" ||
     type === "cocreate_proposal_decided" ||
@@ -838,7 +853,7 @@ export function setupAdaptiveRealtimeSync(app, store, apiClient) {
   } else {
     const port = Number(store.state.standalone_port ?? store.state.config?.standalone_port) || 18768;
     const enabled = (store.state.standalone_enabled ?? store.state.config?.standalone_enabled) !== false;
-    import("./map-tile-transport.js")
+    import("./map-tile-transport.js?v=1.0.0-beta.4")
       .then(({ probeDirectLoopbackBase }) =>
         probeDirectLoopbackBase({ standalonePort: port, standaloneEnabled: enabled })
       )

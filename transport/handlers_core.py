@@ -41,8 +41,10 @@ from .http_core import (
 
 try:
     from ..core.config_defaults import resolve_standalone_port
+    from ..core.proxy_config import MAX_PROXY_DECOMPRESSED_BYTES, decompress_gzip_bounded
 except ImportError:  # pragma: no cover - flat sys.path layout (tests / standalone)
     from core.config_defaults import resolve_standalone_port
+    from core.proxy_config import MAX_PROXY_DECOMPRESSED_BYTES, decompress_gzip_bounded
 
 
 def _solar_fns() -> tuple[Any, Any]:
@@ -1046,34 +1048,74 @@ async def tile_proxy(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload, content_type = await ctx.service.geo_gateway.fetch_allowlisted_proxy_url(target_url)
         clean_ctype = content_type.split(";")[0].strip()
+        tile_base = "mcbridge://" if req.is_dashboard else standalone_tile_base(req)
+        tilejson_rewritten = False
+        if ctx.service.geo_gateway.is_tilejson_rewrite_candidate(clean_ctype, target_url):
+            if _is_gzip(payload) or len(payload) > 32768:
+                payload, tilejson_rewritten = await asyncio.to_thread(
+                    ctx.service.geo_gateway.rewrite_tilejson_payload_urls,
+                    payload,
+                    clean_ctype,
+                    tile_base,
+                    target_url,
+                )
+            else:
+                payload, tilejson_rewritten = ctx.service.geo_gateway.rewrite_tilejson_payload_urls(
+                    payload,
+                    clean_ctype,
+                    tile_base,
+                    source_url=target_url,
+                )
+        if tilejson_rewritten:
+            clean_ctype = "application/json"
         if req.is_dashboard:
             hdrs = {"Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff"}
             if _is_gzip(payload):
                 hdrs["Content-Encoding"] = "gzip"
                 hdrs["Vary"] = "Accept-Encoding"
             return binary(payload, clean_ctype or "application/octet-stream", headers=hdrs)
-        etag = ctx.service.geo_gateway.get_cached_etag_for_proxy_url(target_url) or _etag_of(payload)
-        if "arcgisonline.com" in target_url.lower():
+        etag = (
+            _etag_of(payload)
+            if tilejson_rewritten
+            else (ctx.service.geo_gateway.get_cached_etag_for_proxy_url(target_url) or _etag_of(payload))
+        )
+        if tilejson_rewritten:
+            cache_ctrl = "public, max-age=1800"
+        elif "arcgisonline.com" in target_url.lower():
             cache_ctrl = "public, max-age=3600"
         elif _is_immutable_proxy_asset(target_url):
             cache_ctrl = "public, max-age=604800, immutable"
         else:
             cache_ctrl = "public, max-age=86400"
+        vary_hdr = (
+            "Accept-Encoding, X-Forwarded-Prefix, X-Forwarded-Host, X-Forwarded-Proto"
+            if tilejson_rewritten
+            else None
+        )
         if req.if_none_match(etag):
-            return empty(304, headers={"ETag": etag, "Cache-Control": cache_ctrl})
+            hdrs_304 = {"ETag": etag, "Cache-Control": cache_ctrl}
+            if vary_hdr:
+                hdrs_304["Vary"] = vary_hdr
+            return empty(304, headers=hdrs_304)
         headers = {"ETag": etag, "Cache-Control": cache_ctrl, "X-Content-Type-Options": "nosniff"}
+        if vary_hdr:
+            headers["Vary"] = vary_hdr
         body = payload
         accept_enc = (req.header("Accept-Encoding") or "").lower()
         if _is_gzip(payload):
             if "gzip" in accept_enc:
                 headers["Content-Encoding"] = "gzip"
-                headers["Vary"] = "Accept-Encoding"
+                if "Vary" not in headers:
+                    headers["Vary"] = "Accept-Encoding"
             else:
-                body = await asyncio.to_thread(gzip.decompress, payload)
+                body = await asyncio.to_thread(
+                    decompress_gzip_bounded, payload, MAX_PROXY_DECOMPRESSED_BYTES
+                )
         elif "gzip" in accept_enc and len(payload) > 8192 and not clean_ctype.startswith("image/"):
             body = await asyncio.to_thread(gzip.compress, payload, 4)
             headers["Content-Encoding"] = "gzip"
-            headers["Vary"] = "Accept-Encoding"
+            if "Vary" not in headers:
+                headers["Vary"] = "Accept-Encoding"
         return binary(body, clean_ctype, headers=headers)
     except PermissionError as exc:
         return err(str(exc), 403)
@@ -1112,7 +1154,14 @@ async def tile_proxy_b64(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload, content_type = await ctx.service.geo_gateway.fetch_allowlisted_proxy_url(target_url)
         if _is_gzip(payload):
-            payload = await asyncio.to_thread(gzip.decompress, payload)
+            payload = await asyncio.to_thread(
+                decompress_gzip_bounded, payload, MAX_PROXY_DECOMPRESSED_BYTES
+            )
+        tile_base = "mcbridge://" if req.is_dashboard else standalone_tile_base(req)
+        if ctx.service.geo_gateway.is_tilejson_rewrite_candidate(content_type, target_url):
+            payload, _rewritten = ctx.service.geo_gateway.rewrite_tilejson_payload_urls(
+                payload, content_type, tile_base, source_url=target_url
+            )
         return ok(
             {
                 "content_type": content_type.split(";")[0].strip(),
@@ -1175,7 +1224,7 @@ def _client_hw_from_query(req: NeutralRequest) -> dict[str, Any] | None:
     out: dict[str, Any] = {}
     for k in keys:
         val = req.q(k)
-        if val != "":
+        if val is not None and str(val).strip() != "":
             if k in ("webgl2_supported", "webgl1_supported", "save_data"):
                 out[k] = str(val).strip().lower() not in ("0", "false", "no")
             else:

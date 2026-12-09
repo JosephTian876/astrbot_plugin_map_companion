@@ -37,9 +37,9 @@ const nowMs = () => (typeof performance !== "undefined" && typeof performance.no
 
 // ==================== 1. 多核 WebWorker 池 ====================
 
-export function resolveWorkerCount({ hardwareConcurrency = 4, isMobile = false, lowMemory = false } = {}) {
+export function resolveWorkerCount({ hardwareConcurrency = 4, isMobile = false, lowMemory = false, modernMobile = false } = {}) {
   const cores = Math.max(1, Math.floor(Number(hardwareConcurrency) || 4));
-  if (isMobile) return lowMemory || cores <= 4 ? 1 : 2;
+  if (isMobile) return lowMemory ? 1 : (modernMobile || cores > 4 ? 2 : 1);
   return clamp(Math.floor(cores / 2), 2, 6);
 }
 
@@ -50,6 +50,7 @@ export function configureMapLibreWorkerPool(lib, { budget = null, nav = typeof n
     hardwareConcurrency: nav?.hardwareConcurrency,
     isMobile: Boolean(budget?.isMobile),
     lowMemory: Boolean(budget?.lowMemory),
+    modernMobile: Boolean(budget?.modernMobile),
   });
   if (_configuredLibs.has(lib)) return count;
   _configuredLibs.add(lib);
@@ -426,6 +427,16 @@ export function createErroredTileRetryController(map, {
       if (!isTrackedSource(srcId) || isPermanentStatus(ev.error)) return false;
       const key = tileKeyOf(ev.tile);
       return scheduleRetry(srcId, key);
+    },
+    scheduleAuthRetry(ev) {
+      if (destroyed || !ev?.tile) return false;
+      const srcId = String(ev.sourceId || "");
+      const key = tileKeyOf(ev.tile);
+      if (!srcId || !key) return false;
+      return scheduleRetry(srcId, key);
+    },
+    resetAttempts() {
+      attempts.clear();
     },
     onTileLoaded(ev) {
       const srcId = String(ev?.sourceId || "");

@@ -28,7 +28,11 @@ from .world_models import resolve_tile_theme_id
 from .proxy_config import (
     ALLOWED_TILE_STYLE_PROXY_HOSTS,
     DEFAULT_PROXY_BYPASS_DOMAINS,
+    GzipSizeLimitError,
+    MAX_PROXY_DECOMPRESSED_BYTES,
+    MAX_TILEJSON_DECOMPRESSED_BYTES,
     WIKIMEDIA_USER_AGENT,
+    decompress_gzip_bounded,
     get_configured_proxy,
     http_get_bytes,
     is_ssrf_safe_proxy_target,
@@ -733,6 +737,14 @@ class GeoGateway:
         cesium_ion_ready = bool(photo3d["cesium_ion_ready"])
         tier3_available = google_allowed or cesium_ion_ready
 
+        disk_stats = self.disk_cache.stats()
+        storage_tile_stats = self.storage.get_tile_cache_stats()
+        has_warm_tile_cache = bool(
+            disk_stats.get("mem_entries", 0) > 0
+            or disk_stats.get("disk_entries", 0) > 0
+            or storage_tile_stats.get("entries", 0) > 0
+        )
+
         if world_mode == "custom":
             resolved = "custom_vector"
         elif requested == "tier0_offline":
@@ -744,11 +756,13 @@ class GeoGateway:
         elif requested == "tier1_maplibre":
             resolved = "tier1_maplibre"
         else:
-            # auto progression
-            if in_china and not proxy_ok and china_ready:
+            # auto progression: prefer tier1_maplibre whenever warm cache or proxy is available
+            if in_china and not proxy_ok and not proxy_url and not has_warm_tile_cache and china_ready:
                 resolved = "tier2_china_direct"
-            elif proxy_ok or not in_china:
+            elif proxy_ok or proxy_url or has_warm_tile_cache or not in_china:
                 resolved = "tier1_maplibre"
+            elif china_ready:
+                resolved = "tier2_china_direct"
             else:
                 resolved = "tier0_offline"
 
@@ -796,8 +810,8 @@ class GeoGateway:
                 },
             },
             "tile_cache": {
-                **self.storage.get_tile_cache_stats(),
-                **self.disk_cache.stats(),
+                **storage_tile_stats,
+                **disk_stats,
             },
         }
 
@@ -1526,8 +1540,14 @@ class GeoGateway:
                             raise
 
                 if len(payload) >= 2 and payload[:2] == b"\x1f\x8b":
-                    payload = await asyncio.to_thread(gzip.decompress, payload)
+                    payload = await asyncio.to_thread(
+                        decompress_gzip_bounded, payload, MAX_PROXY_DECOMPRESSED_BYTES
+                    )
                 clean_ctype = (content_type or "application/octet-stream").split(";")[0].strip()
+                if m_proxy and self.is_tilejson_rewrite_candidate(clean_ctype, target_url):
+                    payload, _rewritten = self.rewrite_tilejson_payload_urls(
+                        payload, clean_ctype, "mcbridge://", source_url=target_url
+                    )
                 return {
                     "id": item_id,
                     "ok": True,
@@ -1546,16 +1566,161 @@ class GeoGateway:
         return {"items": list(items)}
 
     # -------------------------------------------------- MapLibre Style Builder
+    _NON_TILEJSON_EXTS: tuple[str, ...] = (
+        ".pbf",
+        ".mvt",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".avif",
+        ".gif",
+        ".ico",
+        ".svg",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".wasm",
+        ".bin",
+    )
+    _BINARY_CTYPE_PREFIXES: tuple[str, ...] = (
+        "image/",
+        "font/",
+        "audio/",
+        "video/",
+    )
+    _BINARY_CTYPE_TOKENS: tuple[str, ...] = (
+        "protobuf",
+        "mapbox-vector-tile",
+        "x-protobuf",
+        "wasm",
+        "font-",
+    )
+
+    @classmethod
+    def is_tilejson_rewrite_candidate(cls, content_type: str, source_url: str = "") -> bool:
+        """Fast O(1) gate skipping binary tiles (`.pbf`/images/fonts/wasm) before any decompression."""
+        url_path = ""
+        if source_url:
+            try:
+                url_path = (urlparse(str(source_url).strip()).path or "").rstrip("/").lower()
+            except Exception:
+                url_path = str(source_url).split("?", 1)[0].split("#", 1)[0].rstrip("/").lower()
+            if url_path.endswith(cls._NON_TILEJSON_EXTS):
+                return False
+
+        ctype_low = str(content_type or "").split(";")[0].strip().lower()
+        if ctype_low.startswith(cls._BINARY_CTYPE_PREFIXES):
+            return False
+        if any(tok in ctype_low for tok in cls._BINARY_CTYPE_TOKENS):
+            return False
+        if "json" in ctype_low or ctype_low == "text/plain":
+            return True
+        if ctype_low in ("", "application/octet-stream"):
+            # Only probe octet-stream/missing content-type when URL explicitly looks like a TileJSON/style doc
+            if not url_path:
+                return ctype_low == ""
+            return url_path.endswith(".json") or url_path.endswith("/planet") or "/styles/" in url_path
+        return False
+
     @staticmethod
     def _proxy_url_for(upstream_url: str, tile_base_url: str) -> str:
         """Rewrite an allowlisted HTTPS upstream URL through our local proxy or mcbridge://."""
         raw = str(upstream_url or "").strip()
         if not raw.startswith("https://"):
             return raw
+        safe_raw = raw.replace("&", "%26").replace("#", "%23")
         if tile_base_url.startswith("mcbridge://"):
-            return f"mcbridge://proxy?url={raw}"
+            return f"mcbridge://proxy?url={safe_raw}"
         base = tile_base_url.rstrip("/")
-        return f"{base}/tile-proxy?url={raw}"
+        return f"{base}/tile-proxy?url={safe_raw}"
+
+    @classmethod
+    def rewrite_tilejson_payload_urls(
+        cls,
+        payload: bytes,
+        content_type: str,
+        tile_base_url: str,
+        source_url: str = "",
+    ) -> tuple[bytes, bool]:
+        """Rewrite allowlisted external ``https://`` URLs inside proxied TileJSON/style JSON.
+
+        Strictly enforces ``is_ssrf_safe_proxy_target(..., allowed_hosts=ALLOWED_TILE_STYLE_PROXY_HOSTS)``
+        for every embedded URL before rewriting; skips binary/PBF tiles prior to any decompression and
+        uses streaming bounded gzip decompression to eliminate gzip-bomb OOM attacks.
+        """
+        if not payload or not tile_base_url:
+            return payload, False
+        if not cls.is_tilejson_rewrite_candidate(content_type, source_url):
+            return payload, False
+        raw = payload
+        if len(raw) >= 2 and raw[:2] == b"\x1f\x8b":
+            try:
+                raw = decompress_gzip_bounded(raw, MAX_TILEJSON_DECOMPRESSED_BYTES)
+            except GzipSizeLimitError:
+                raise
+            except Exception:
+                return payload, False
+        if len(raw) > MAX_TILEJSON_DECOMPRESSED_BYTES:
+            return payload, False
+        ctype_low = str(content_type or "").split(";")[0].strip().lower()
+        stripped = raw.lstrip()
+        if not stripped.startswith(b"{") and "json" not in ctype_low:
+            return payload, False
+        if not stripped.startswith(b"{"):
+            return payload, False
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return payload, False
+        if not isinstance(doc, dict):
+            return payload, False
+
+        changed = False
+
+        def _maybe_rewrite(val: Any) -> Any:
+            nonlocal changed
+            if not isinstance(val, str):
+                return val
+            cand = val.strip()
+            if not cand.startswith("https://") or "/tile-proxy?" in cand or "mcbridge://" in cand:
+                return val
+            allowed, _reason = is_ssrf_safe_proxy_target(
+                cand,
+                allowed_hosts=ALLOWED_TILE_STYLE_PROXY_HOSTS,
+            )
+            if not allowed:
+                return val
+            rewritten = cls._proxy_url_for(cand, tile_base_url)
+            if rewritten != val:
+                changed = True
+            return rewritten
+
+        if isinstance(doc.get("tiles"), list):
+            doc["tiles"] = [_maybe_rewrite(item) for item in doc["tiles"]]
+        if isinstance(doc.get("glyphs"), str):
+            doc["glyphs"] = _maybe_rewrite(doc["glyphs"])
+        sprite_val = doc.get("sprite")
+        if isinstance(sprite_val, str):
+            doc["sprite"] = _maybe_rewrite(sprite_val)
+        elif isinstance(sprite_val, list):
+            for entry in sprite_val:
+                if isinstance(entry, dict) and isinstance(entry.get("url"), str):
+                    entry["url"] = _maybe_rewrite(entry["url"])
+        sources_val = doc.get("sources")
+        if isinstance(sources_val, dict):
+            for src_def in sources_val.values():
+                if not isinstance(src_def, dict):
+                    continue
+                if isinstance(src_def.get("url"), str):
+                    src_def["url"] = _maybe_rewrite(src_def["url"])
+                if isinstance(src_def.get("tiles"), list):
+                    src_def["tiles"] = [_maybe_rewrite(item) for item in src_def["tiles"]]
+
+        if not changed:
+            return payload, False
+        return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), True
 
     @staticmethod
     def _tile_template_for(source_name: str, tile_base_url: str) -> str:

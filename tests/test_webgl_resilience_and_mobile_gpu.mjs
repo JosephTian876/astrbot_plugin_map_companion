@@ -449,7 +449,7 @@ test("(f) Mobile GPU budget, custom sphere segment halving, CSS zero-blur on mob
     doc: null,
   });
   assert.equal(lowRamMobile.isMobile, true);
-  assert.equal(lowRamMobile.pixelRatio, 1.25);
+  assert.equal(lowRamMobile.pixelRatio, 1.5);
   assert.equal(lowRamMobile.antialias, false);
   assert.equal(lowRamMobile.powerPreference, "default");
   assert.equal(lowRamMobile.maxTileCacheSize, 96);
@@ -464,8 +464,8 @@ test("(f) Mobile GPU budget, custom sphere segment halving, CSS zero-blur on mob
     win: { innerWidth: 412, devicePixelRatio: 3, navigator: { deviceMemory: 8 }, location: { search: "" } },
     doc: null,
   });
-  assert.equal(highRamMobile.pixelRatio, 1.5);
-  assert.equal(highRamMobile.maxTileCacheSize, 128);
+  assert.equal(highRamMobile.pixelRatio, 2);
+  assert.equal(highRamMobile.maxTileCacheSize, 192);
 
   // Mobile stripDisabledTerrainFromStyle removes duplicate world-hillshade-dem when skipHillshadeDem=true
   const style = {

@@ -19,11 +19,35 @@ export function sanitizeNativeCssColor(raw) {
   return SAFE_CSS_COLOR_RE.test(clean) ? clean : "";
 }
 
+export function resolveAppBaseDirUrl(locationObj = typeof window !== "undefined" ? window.location : null) {
+  if (!locationObj) return "";
+  const href = String(locationObj.href || "").trim();
+  if (!href || /^(?:about:|blob:|data:|null$)/i.test(href)) return "";
+  try {
+    const parsed = new URL(href);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    const p = parsed.pathname || "/";
+    let dirPath;
+    if (p.endsWith("/")) dirPath = p;
+    else if (/\.[a-z0-9]{1,8}$/i.test(p)) dirPath = p.slice(0, p.lastIndexOf("/") + 1) || "/";
+    else dirPath = `${p}/`;
+    return `${parsed.origin}${dirPath}`;
+  } catch (_) {
+    return "";
+  }
+}
+
+export function resolveAppRelativeUrl(relPath, locationObj = typeof window !== "undefined" ? window.location : null) {
+  const clean = String(relPath || "").replace(/^\.?\//, "");
+  const base = resolveAppBaseDirUrl(locationObj);
+  return base ? `${base}${clean}` : `./${clean}`;
+}
+
 export function resolveAbsoluteImageUrl(rawUrl, win = typeof window !== "undefined" ? window : null) {
   const safeUrl = String(rawUrl || "").trim();
   if (!safeUrl) return "";
   if (/^(?:data:|blob:|https?:\/\/)/i.test(safeUrl)) return safeUrl;
-  const baseHref = String(win?.location?.href || "").trim();
+  const baseHref = resolveAppBaseDirUrl(win?.location) || String(win?.location?.href || "").trim();
   if (/^https?:\/\//i.test(baseHref)) {
     try {
       return new URL(safeUrl, baseHref).href;
@@ -162,11 +186,19 @@ export function handleNativeBackStack(app, mobileUx, { doc = typeof document !==
     mobileUx?._setLocatePopover?.(false);
     return true;
   }
-  // 4. 地图搜索下拉列表
+  // 4. 移动端原地展开搜索栏 / 地图搜索下拉列表 / 沉浸观球唤醒
+  if (mobileUx?.mapHud?.isSearchOpen) {
+    mobileUx.mapHud.closeSearch();
+    return true;
+  }
   const geResults = doc.getElementById("ge-search-results") || doc.querySelector?.(".mc-ge-search-results");
   if (geResults && !geResults.hidden && geResults.children?.length > 0) {
     geResults.hidden = true;
     doc.getElementById("ge-search-input")?.blur?.();
+    return true;
+  }
+  if (mobileUx?.mapHud?.isHudHidden) {
+    mobileUx.mapHud.setHudHidden(false);
     return true;
   }
   // 5. 移动端底部主抽屉收回 peek

@@ -64,7 +64,7 @@ test("All JS modules pass node --check, <= 1200 lines, 0 bare localStorage, 0 CD
   const lazyJs = fs.readFileSync(path.join(JS_DIR, "lazy-controllers.js"), "utf8");
   const mgrJs = fs.readFileSync(path.join(JS_DIR, "map-engine-manager.js"), "utf8");
   assert.ok(mgrJs.includes('./map-globe-atmosphere-gl.js'), "map-engine-manager.js must import map-globe-atmosphere-gl.js");
-  assert.ok(lazyJs.includes('import("./mood-popover.js")'), "lazy-controllers.js must lazy-import mood-popover.js");
+  assert.match(lazyJs, /import\("\.\/mood-popover\.js(?:\?v=[^"]+)?"\)/, "lazy-controllers.js must lazy-import mood-popover.js");
   assert.ok(!/https?:\/\/(cdn|unpkg|jsdelivr|cdnjs)/i.test(html), "index.html must have 0 external CDNs");
 });
 

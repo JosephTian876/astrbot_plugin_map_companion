@@ -41,6 +41,8 @@ from ..performance_tuner import (
 )
 from .common import (
     DEFAULT_UNSET_CITY_LABEL,
+    VALID_MAP_LAYER_MODES,
+    normalize_map_layer_mode,
     normalize_render_tier,
     normalize_route_line_mode,
     normalize_scene_auto_cooldown,
@@ -183,7 +185,14 @@ class RuntimeConfigService(StateSnapshotMixin):
             "autonomous_photo_cooldown_minutes": normalize_autonomous_photo_cooldown_minutes(
                 self.config.get("autonomous_photo_cooldown_minutes", 120)
             ),
-            "map_layer_mode": str(self.config.get("map_layer_mode") or "vector3d"),
+            "map_layer_mode": (
+                normalize_map_layer_mode(
+                    self.config.get("map_layer_mode"),
+                    default="vector3d",
+                    allow_aliases=True,
+                )
+                or "vector3d"
+            ),
             "enable_companion_bridge": bool(self.config.get("enable_companion_bridge", True)),
             "enable_online_routing": bool(self.config.get("enable_online_routing", True)),
             "enable_art_vision_review": bool(self.config.get("enable_art_vision_review", True)),
@@ -298,6 +307,11 @@ class RuntimeConfigService(StateSnapshotMixin):
         scene_art_aspect_ratio = (
             raw_scene_ratio if raw_scene_ratio in ("16:9", "3:2", "4:3", "1:1", "3:4") else ""
         )
+        map_layer_mode = normalize_map_layer_mode(
+            stored.get("map_layer_mode"),
+            default=None,
+            allow_aliases=False,
+        )
         out: dict[str, Any] = {
             "dismissed_hints": dismissed,
             "onboarding_completed": onboarding_completed,
@@ -306,6 +320,8 @@ class RuntimeConfigService(StateSnapshotMixin):
         }
         if scene_art_aspect_ratio:
             out["scene_art_aspect_ratio"] = scene_art_aspect_ratio
+        if map_layer_mode:
+            out["map_layer_mode"] = map_layer_mode
         return out
 
     @role_scoped
@@ -368,8 +384,21 @@ class RuntimeConfigService(StateSnapshotMixin):
             if cand_ratio in ("16:9", "3:2", "4:3", "1:1", "3:4", ""):
                 self.storage.save_ui_pref("scene_art_aspect_ratio", cand_ratio, role_id=pref_role)
 
+        # 5. map_layer_mode (PC <-> mobile basemap SSOT; strict enum validation)
+        if "map_layer_mode" in data and data["map_layer_mode"] is not None:
+            raw_layer = str(data["map_layer_mode"]).strip().lower()
+            if raw_layer:
+                layer_mode = normalize_map_layer_mode(raw_layer, default=None, allow_aliases=False)
+                if layer_mode is None:
+                    allowed_str = " / ".join(sorted(VALID_MAP_LAYER_MODES))
+                    raise ValueError(f"map_layer_mode 无效，仅支持：{allowed_str}")
+                self.storage.save_ui_pref("map_layer_mode", layer_mode, role_id=pref_role)
+                if pref_role is None:
+                    self.config["map_layer_mode"] = layer_mode
+                    self.storage.save_setting("map_layer_mode", layer_mode)
+
         updated = self.get_ui_prefs()
-        self.publish_sse_event("ui_prefs_updated", updated)
+        self._schedule_broadcast("ui_prefs_updated", updated)
         return updated
 
     @staticmethod
@@ -506,12 +535,10 @@ class RuntimeConfigService(StateSnapshotMixin):
                         "vector3d" if dms == "3d_buildings" else ("satellite" if dms == "satellite" else ("night" if dms == "night" else "vector3d"))
                     )
             elif key == "map_layer_mode":
-                layer_val = str(value or "").strip().lower()
-                if layer_val == "3d_buildings":
-                    layer_val = "vector3d"
-                if layer_val not in ("vector3d", "satellite", "night", "classic", "sentinel2", "raster"):
-                    layer_val = "vector3d"
-                validated_updates[key] = layer_val
+                validated_updates[key] = (
+                    normalize_map_layer_mode(value, default="vector3d", allow_aliases=True)
+                    or "vector3d"
+                )
             elif key == "route_line_mode":
                 validated_updates[key] = normalize_route_line_mode(value)
             elif key == "role_timezone_mode":
@@ -543,10 +570,12 @@ class RuntimeConfigService(StateSnapshotMixin):
                 self._persist_host_config(changed)
             if "route_line_mode" in changed:
                 self.storage.save_ui_pref("route_line_mode", changed["route_line_mode"])
+            if "map_layer_mode" in changed:
+                self.storage.save_ui_pref("map_layer_mode", changed["map_layer_mode"])
 
         await asyncio.to_thread(_persist_updates_sync)
-        if "route_line_mode" in changed:
-            self.publish_sse_event("ui_prefs_updated", await asyncio.to_thread(self.get_ui_prefs))
+        if "route_line_mode" in changed or "map_layer_mode" in changed:
+            await self.broadcast_event("ui_prefs_updated", await asyncio.to_thread(self.get_ui_prefs))
 
         if "proxy_url" in changed or "proxy_bypass_domains" in changed:
             eff_proxy = str(self.config.get("proxy_url") or "")

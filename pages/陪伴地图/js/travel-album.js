@@ -701,7 +701,7 @@ export class TravelAlbumController {
    */
   async openJourneyPostcard(entry = null) {
     try {
-      const mod = await import("./journey-postcard.js");
+      const mod = await import("./journey-postcard.js?v=1.0.0-beta.4");
       const target = entry || mod.buildMilestonePostcardFromSnapshot(store.state);
       if (!target) {
         this.app?.ui?.toast?.("暂无可冲印的旅途明信片", "info");

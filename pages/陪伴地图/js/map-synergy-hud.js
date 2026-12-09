@@ -137,7 +137,7 @@ export function attachKnowledgeCardSynergyActions(
       qcHandle = null;
       return;
     }
-    const mod = await import("./quick-chat-composer.js");
+    const mod = await import("./quick-chat-composer.js?v=1.0.0-beta.4");
     qcHandle = mod.mountInlineQuickChat(slot, {
       context: ctx,
       apiClient: apiClient || undefined,
@@ -445,7 +445,7 @@ export function renderDualCityResonance(containerEl, state, opts = {}) {
     skySlot._mcLatestState = state;
     skySlot._mcLatestOpts = { compact: true, hideConnector: true, ...opts };
     if (!_skyRibbonModPromise) {
-      _skyRibbonModPromise = import("./sky-resonance-ribbon.js").catch(() => {
+      _skyRibbonModPromise = import("./sky-resonance-ribbon.js?v=1.0.0-beta.4").catch(() => {
         _skyRibbonModPromise = null;
         return null;
       });

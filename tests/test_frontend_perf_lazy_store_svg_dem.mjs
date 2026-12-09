@@ -59,8 +59,9 @@ test("Boot critical path: <=10 modulepreload, <=450KB static JS graph, 8 non-boo
   const lazySrc = fs.readFileSync(path.join(JS_DIR, "lazy-controllers.js"), "utf8");
   for (const mod of lazyModules) {
     assert.equal(staticNames.has(mod), false, `${mod} must NOT be statically imported at boot`);
+    const escaped = mod.replace(/\./g, "\\.");
     assert.ok(
-      lazySrc.includes(`import("./${mod}")`) || lazySrc.includes(`import("../${mod}")`),
+      new RegExp(`import\\(["']\\.\\.?\\/${escaped}(?:\\?v=[^"']+)?["']\\)`).test(lazySrc),
       `lazy-controllers.js must dynamically import ${mod}`
     );
   }

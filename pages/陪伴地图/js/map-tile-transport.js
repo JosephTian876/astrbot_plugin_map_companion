@@ -297,12 +297,42 @@ export function createMcBridgeBatchDispatcher({
 }
 
 /**
+ * 动态解析当前页面的反代挂载基路径（如 `http://host:6322/map/` 或 `http://127.0.0.1:18768/`），
+ * 即使访问 `/map`（无尾斜杠）或 `/map/index.html` 也能稳定保留 `/map/` 子路径前缀。
+ */
+export function resolveAppBaseHref(locationObj = typeof window !== "undefined" ? window.location : null) {
+  const origin = String(locationObj?.origin || "");
+  if (!/^https?:\/\//i.test(origin)) return "";
+  const rawHref = String(locationObj?.href || "");
+  try {
+    const parsed = new URL(rawHref || `${origin}/`);
+    const p = parsed.pathname || "/";
+    let dirPath;
+    if (p.endsWith("/")) {
+      dirPath = p;
+    } else if (/\.[a-z0-9]{1,8}$/i.test(p)) {
+      dirPath = p.slice(0, p.lastIndexOf("/") + 1) || "/";
+    } else {
+      dirPath = `${p}/`;
+    }
+    return `${parsed.origin}${dirPath}`;
+  } catch (_) {
+    return `${origin}/`;
+  }
+}
+
+/**
  * 统一改写样式中的瓦片 / 代理 / 雪碧图 / 字形 URL：
  * - 优先走已探测可达的本机直连二进制地址 `directBaseUrl`（如 `http://127.0.0.1:18768`）；
  * - 否则在 Dashboard 沙盒内走 `mcbridge://` 批量桥接；
- * - 独立页内走同源相对路径 `./api/...`。
+ * - 独立页 / `/map/` 网关反代下动态保留完整挂载前缀，绝不丢失 `/map`！
  */
-export function rewriteSingleUrl(u, useBridge, directBaseUrl = "") {
+export function rewriteSingleUrl(
+  u,
+  useBridge,
+  directBaseUrl = "",
+  locationObj = typeof window !== "undefined" ? window.location : null
+) {
   if (typeof u !== "string" || !u) return u;
   const direct = String(directBaseUrl || "").trim().replace(/\/+$/, "");
   if (direct && !u.startsWith("mcbridge://offline-")) {
@@ -321,15 +351,46 @@ export function rewriteSingleUrl(u, useBridge, directBaseUrl = "") {
     if (u.startsWith("https://")) return `mcbridge://proxy?url=${u}`;
     return u;
   }
-  if (typeof window !== "undefined" && window.location?.origin?.startsWith("http")) {
-    const tm = u.match(/\/tiles\/([^/]+)\/\{z\}\/\{x\}\/\{y\}/i);
-    if (tm && !/^https?:\/\//i.test(u)) {
-      try {
-        return new URL(`./api/tiles/${tm[1]}/{z}/{x}/{y}`, window.location.href).href
-          .replace(/%7Bz%7D/gi, "{z}").replace(/%7Bx%7D/gi, "{x}").replace(/%7By%7D/gi, "{y}");
-      } catch (_) { return `${window.location.origin}${u}`; }
+  const baseHref = resolveAppBaseHref(locationObj);
+  if (baseHref) {
+    const baseNoSlash = baseHref.replace(/\/+$/, "");
+    let origin = String(locationObj?.origin || "").replace(/\/+$/, "");
+    let basePrefix = "";
+    try {
+      const bp = new URL(baseHref);
+      origin = bp.origin;
+      basePrefix = bp.pathname.replace(/\/+$/, "");
+    } catch (_) {}
+    if (basePrefix && /^https?:\/\//i.test(u)) {
+      const mAbs = u.match(/^(https?:\/\/[^/?#]+)(\/[^#]*)(#.*)?$/i);
+      if (mAbs) {
+        const uOrigin = mAbs[1];
+        const pathAndQuery = mAbs[2];
+        const hashPart = mAbs[3] || "";
+        const isSameOrigin = Boolean(origin && uOrigin.toLowerCase() === origin.toLowerCase());
+        const isLoopback = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(uOrigin);
+        if (
+          (isSameOrigin || isLoopback) &&
+          pathAndQuery.startsWith("/api/") &&
+          !pathAndQuery.startsWith(`${basePrefix}/api/`)
+        ) {
+          return `${baseNoSlash}${pathAndQuery}${hashPart}`;
+        }
+      }
     }
-    if (u.startsWith("/")) return `${window.location.origin}${u}`;
+    const tm = !/\/offline\/tiles\//i.test(u) ? u.match(/\/tiles\/([^/]+)\/\{z\}\/\{x\}\/\{y\}/i) : null;
+    if (tm && !/^https?:\/\//i.test(u)) {
+      return `${baseNoSlash}/api/tiles/${tm[1]}/{z}/{x}/{y}`;
+    }
+    if (u.startsWith("./")) {
+      return `${baseNoSlash}/${u.slice(2)}`;
+    }
+    if (u.startsWith("/")) {
+      if (basePrefix && (u === basePrefix || u.startsWith(`${basePrefix}/`))) {
+        return `${origin}${u}`;
+      }
+      return `${baseNoSlash}${u}`;
+    }
   }
   return u;
 }

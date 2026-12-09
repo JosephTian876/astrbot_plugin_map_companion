@@ -224,7 +224,7 @@ export class MemoryCapsuleModal {
         qcHandle = null;
         return;
       }
-      const mod = await import("./quick-chat-composer.js");
+      const mod = await import("./quick-chat-composer.js?v=1.0.0-beta.4");
       qcHandle = mod.mountInlineQuickChat(slot, {
         context: ctx,
         apiClient,
