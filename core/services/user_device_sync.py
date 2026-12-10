@@ -306,10 +306,33 @@ class UserDeviceSyncService(MapServiceBase):
 
         if loop is not None and not loop.is_closed():
             if on_running_loop:
-                loop.create_task(_async_flush())
+                try:
+                    task = loop.create_task(_async_flush())
+                    bg_set = getattr(self, "_bg_tasks", None)
+                    if isinstance(bg_set, set):
+                        bg_set.add(task)
+                        task.add_done_callback(bg_set.discard)
+                    return
+                except RuntimeError:
+                    pass
             else:
-                loop.call_soon_threadsafe(loop.create_task, _async_flush())
-            return
+                def _spawn_on_loop() -> None:
+                    try:
+                        task = loop.create_task(_async_flush())
+                        bg_set = getattr(self, "_bg_tasks", None)
+                        if isinstance(bg_set, set):
+                            bg_set.add(task)
+                            task.add_done_callback(bg_set.discard)
+                    except RuntimeError:
+                        with self._device_io_lock():
+                            self._device_io_flush_scheduled = False
+
+                try:
+                    loop.call_soon_threadsafe(_spawn_on_loop)
+                    return
+                except RuntimeError:
+                    with self._device_io_lock():
+                        self._device_io_flush_scheduled = False
 
         # Fallback when invoked purely synchronously outside any running asyncio loop:
         # offload to a short-lived daemon thread so the caller never blocks >3s.

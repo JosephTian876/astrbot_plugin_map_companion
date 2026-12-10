@@ -91,12 +91,13 @@ class StateSnapshotMixin(MapServiceBase):
         scope_kind: str = "private",
         companion_snapshot: Mapping[str, Any] | None = None,
         now_utc: datetime | None = None,
+        skip_host_reentry: bool = False,
     ) -> SceneSnapshot:
         is_group = (scope_kind or "private").strip().lower() == "group"
         comp_snap = (
             dict(companion_snapshot)
             if isinstance(companion_snapshot, Mapping)
-            else self._get_companion_snapshot_safe(role_id=world.role_id)
+            else ({} if skip_host_reentry else self._get_companion_snapshot_safe(role_id=world.role_id))
         )
         eff_tz = self._resolve_role_display_timezone(place, snapshot=comp_snap)
         eff_now_ts = now_utc.timestamp() if isinstance(now_utc, datetime) else None
@@ -188,7 +189,7 @@ class StateSnapshotMixin(MapServiceBase):
             fallback_user_timezone=eff_user_tz,
             queued_next_place_name=queued_name,
             undiscovered_place_count=undiscovered_count,
-            live_mood=self._resolve_live_mood(world.role_id),
+            live_mood=None if skip_host_reentry else self._resolve_live_mood(world.role_id),
             now_utc=now_utc,
             effective_timezone_override=eff_tz,
             sleep_state=sleep_state,
@@ -657,8 +658,9 @@ class StateSnapshotMixin(MapServiceBase):
                 "memory_capsules": memory_capsules,
                 "engine_status": engine_status,
                 "quota": self.geo_gateway.get_quota_status(),
-                "config": self._public_config(),
+                "config": self._public_config(scope="group" if is_group else "private"),
                 "ui_prefs": ui_prefs_data,
+                "server_boot_id": getattr(self.sse_hub, "server_boot_id", ""),
                 "welcome_needed": is_untouched_default,
                 "presets": templates,
                 "world_templates": templates,
@@ -682,7 +684,18 @@ class StateSnapshotMixin(MapServiceBase):
                 "scene_art": scene_art,
                 "capabilities": self._scene_art_capabilities(snapshot),
                 "art_jobs": self._art_jobs_list(world_id=world.world_id),
-                "tunnel": dict(self._tunnel_status_fn()),
+                "tunnel": (
+                    {
+                        "enabled": False,
+                        "binary_available": False,
+                        "running": False,
+                        "local_url": "",
+                        "public_url": "",
+                        "last_error": "",
+                    }
+                    if is_group
+                    else dict(self._tunnel_status_fn())
+                ),
                 "standalone_port": resolve_standalone_port(self.config),
                 "standalone_enabled": bool(self.config.get("enable_standalone_server", True)),
                 **stage2,
@@ -786,6 +799,7 @@ class StateSnapshotMixin(MapServiceBase):
                 "capabilities": self._scene_art_capabilities(snapshot),
                 "art_jobs": self._art_jobs_list(world_id=world.world_id),
                 "ui_prefs": self.get_ui_prefs(),
+                "server_boot_id": getattr(self.sse_hub, "server_boot_id", ""),
                 **stage2,
                 **sync_fields,
             }

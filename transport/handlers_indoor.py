@@ -316,6 +316,11 @@ async def h_offline_packs_cancel(ctx: RouterContext, req: NeutralRequest) -> Htt
 @route_handler("offline_packs_mount")
 async def h_offline_packs_mount(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
+        if req.is_standalone:
+            from .loopback import is_strict_loopback_request
+
+            if not is_strict_loopback_request(req.remote, req.host, req.headers):
+                return err("安全限制：仅允许从本机回环地址挂载服务器本地离线地图文件。", 403)
         payload = await req.json()
         file_path = str(payload.get("path") or payload.get("file_path") or "").strip()
         return ok(ctx.service.offline_packs.mount_local_pack(file_path, name=payload.get("name")))
@@ -353,6 +358,11 @@ async def h_offline_packs_delete(ctx: RouterContext, req: NeutralRequest) -> Htt
 @route_handler("offline_settings")
 async def h_offline_settings(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
+        if req.is_standalone:
+            from .loopback import is_strict_loopback_request
+
+            if not is_strict_loopback_request(req.remote, req.host, req.headers):
+                return err("安全限制：仅允许从本机回环地址修改离线地图目录设置。", 403)
         payload = await req.json()
         return ok(ctx.service.offline_packs.update_settings(payload))
     except ValueError as exc:

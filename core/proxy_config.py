@@ -478,6 +478,52 @@ def _is_non_public_ip(host: str) -> bool:
     )
 
 
+def validate_public_http_url(
+    url: str,
+    *,
+    label: str = "URL",
+    allow_private: bool = False,
+) -> str:
+    """Validate an HTTP(S) URL against SSRF (blocks loopback, private, link-local & metadata IPs)."""
+    clean = str(url or "").strip()
+    if not clean:
+        raise ValueError(f"{label}不能为空")
+    if len(clean) > 2048 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        raise ValueError(f"{label}格式无效：不能包含空格、换行或控制字符")
+    parsed = urlparse(clean)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if scheme not in ("http", "https") or not host:
+        raise ValueError(f"{label}仅支持合法的 http:// 或 https:// 地址")
+    if allow_private:
+        return clean
+    if host in ("localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback") or host.endswith(".localhost"):
+        raise ValueError(f"安全拦截：{label}不允许指向本机回环地址 ({host})")
+    if host == "metadata.google.internal" or host.endswith(".internal"):
+        raise ValueError(f"安全拦截：{label}不允许指向内网/云元数据地址 ({host})")
+    if _is_non_public_ip(host):
+        raise ValueError(f"安全拦截：{label}不允许指向私网或保留 IP 地址 ({host})")
+    # Block obfuscated integer/hex/octal IPv4 literals (e.g. 0x7f000001, 2130706433, 0177.0.0.1)
+    if host.isdigit() or host.startswith("0x"):
+        raise ValueError(f"安全拦截：{label}不允许使用数字或十六进制 IP 字面量 ({host})")
+    # Resolve DNS when hostname is not already a literal public IP to prevent DNS-to-private SSRF
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+            for _fam, _type, _proto, _canon, sockaddr in infos:
+                resolved_ip = str(sockaddr[0]).split("%", 1)[0]
+                if _is_non_public_ip(resolved_ip):
+                    raise ValueError(f"安全拦截：{label}域名 {host} 解析到私网/回环地址 ({resolved_ip})")
+        except ValueError:
+            raise
+        except OSError:
+            # Offline/unresolvable DNS is handled downstream at connect time; literal checks already ran.
+            pass
+    return clean
+
+
 def _host_matches_bypass_rule(hostname: str, rule: str) -> bool:
     host = hostname.strip().lower().strip("[]")
     pat = rule.strip().lower().strip("[]")

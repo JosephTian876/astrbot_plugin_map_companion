@@ -339,7 +339,7 @@ async def test_world_context_writer_standalone_dedup_and_all_four_llm_tools():
             for tname in ("map_look_around", "map_cobuild_room", "map_pin_memory", "map_check_world"):
                 assert tname in MAP_SKILL_TOOL_NAMES
 
-            priv_ev = SimpleNamespace(is_private_chat=lambda: True, get_group_id=lambda: "")
+            priv_ev = SimpleNamespace(is_private_chat=lambda: True, is_admin=lambda: True, get_group_id=lambda: "")
             grp_ev = SimpleNamespace(is_private_chat=lambda: False, get_group_id=lambda: "987654321")
 
             # Standalone @filter.on_llm_request injects when private_companion is NOT connected

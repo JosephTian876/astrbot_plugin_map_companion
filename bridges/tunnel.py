@@ -40,6 +40,10 @@ class QuickTunnelManager:
         }
 
     async def start(self, local_url: str, *, wait_seconds: float = 10.0) -> dict[str, Any]:
+        if not self.enabled:
+            self._last_error = "公网临时隧道未启用（enable_quick_tunnel=false），请先在插件配置中显式开启。"
+            return self.status()
+
         if self._proc is not None and self._proc.returncode is None:
             return self.status()
 

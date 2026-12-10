@@ -20,10 +20,12 @@ from __future__ import annotations
 import asyncio
 import errno
 import hmac
+import json
 import logging
 import os
 import secrets
 import sys  # noqa: F401 - tests patch ``bridges.web_server.sys.platform`` for the headless opener
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -34,13 +36,13 @@ from aiohttp import WSMsgType, web
 try:
     from ..core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
     from ..core.map_service import MapCompanionService
-    from ..core.sse_hub import DEFAULT_HEARTBEAT_SECONDS, format_sse_comment, format_sse_frame
+    from ..core.sse_hub import DEFAULT_HEARTBEAT_SECONDS, extract_sse_frame_seq, format_sse_comment, format_sse_frame
     from ..transport.http_core import STANDALONE, HttpResult, NeutralRequest, RouterContext, Upload
     from ..transport.loopback import is_strict_loopback_request, open_local_url_safely
 except ImportError:
     from core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
     from core.map_service import MapCompanionService
-    from core.sse_hub import DEFAULT_HEARTBEAT_SECONDS, format_sse_comment, format_sse_frame
+    from core.sse_hub import DEFAULT_HEARTBEAT_SECONDS, extract_sse_frame_seq, format_sse_comment, format_sse_frame
     from transport.http_core import STANDALONE, HttpResult, NeutralRequest, RouterContext, Upload
     from transport.loopback import is_strict_loopback_request, open_local_url_safely
 
@@ -202,14 +204,43 @@ def to_aiohttp_response(result: HttpResult) -> web.StreamResponse:
     raise ValueError(f"Unsupported neutral result kind: {result.kind!r}")
 
 
-async def _read_multipart(request: web.Request, file_fields: tuple[str, ...], max_bytes: int | None) -> Upload:
-    """Stream multipart parts: text parts -> ``fields``; file part chunk-capped at ``max_bytes``."""
+async def _read_multipart(
+    request: web.Request,
+    file_fields: tuple[str, ...],
+    max_bytes: int | None,
+    *,
+    spool_dir: Path | None = None,
+) -> Upload:
+    """Stream multipart parts: text parts -> ``fields``; file part chunk-capped (spooled to disk when ``spool_dir`` set)."""
     upload = Upload()
     reader = await request.multipart()
     async for part in reader:
         if part.name in file_fields:
             upload.found = True
             upload.filename = part.filename
+            if spool_dir is not None:
+                sdir = Path(spool_dir)
+                sdir.mkdir(parents=True, exist_ok=True)
+                spool_file = sdir / f".upload_{secrets.token_hex(8)}.zip.upload"
+                total = 0
+                try:
+                    with spool_file.open("wb") as fh:
+                        while True:
+                            chunk = await part.read_chunk(65536)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if max_bytes is not None and total > max_bytes:
+                                upload.too_large = True
+                                fh.close()
+                                spool_file.unlink(missing_ok=True)
+                                return upload
+                            fh.write(chunk)
+                except Exception:
+                    spool_file.unlink(missing_ok=True)
+                    raise
+                upload.spool_path = spool_file
+                continue
             if max_bytes is None:
                 upload.data = await part.read(decode=False)
                 continue
@@ -264,6 +295,8 @@ class MapWebServer:
             service.data_dir,
             auth_token if auth_token is not None else service.config.get("standalone_auth_token"),
         )
+        # Single-use short-lived (5 min default) bootstrap codes for chat `/地图` entry links
+        self._one_time_codes: dict[str, float] = {}
         self.pages_dir = (
             Path(pages_dir)
             if pages_dir
@@ -314,6 +347,52 @@ class MapWebServer:
         query_items = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != "token"]
         query_items.append(("token", self.auth_token))
         return urlunsplit((parsed.scheme, parsed.netloc, path, urlencode(query_items), parsed.fragment))
+
+    def _prune_expired_one_time_codes(self, now_m: float | None = None) -> None:
+        now = time.monotonic() if now_m is None else now_m
+        expired = [k for k, exp in self._one_time_codes.items() if exp <= now]
+        for k in expired:
+            self._one_time_codes.pop(k, None)
+        if len(self._one_time_codes) > 256:
+            oldest = sorted(self._one_time_codes.items(), key=lambda kv: kv[1])[: len(self._one_time_codes) - 256]
+            for k, _ in oldest:
+                self._one_time_codes.pop(k, None)
+
+    def issue_one_time_entry_url(
+        self,
+        target_url: str | None = None,
+        *,
+        ttl_seconds: float = 300.0,
+    ) -> str:
+        """Issue a single-use short-lived ``?code=`` URL that exchanges into an HttpOnly cookie via 302."""
+        now = time.monotonic()
+        self._prune_expired_one_time_codes(now)
+        code = secrets.token_urlsafe(24)
+        self._one_time_codes[code] = now + max(10.0, float(ttl_seconds))
+        raw = str(target_url or self.base_url).strip()
+        parsed = urlsplit(raw)
+        path = parsed.path or "/"
+        query_items = [
+            (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k not in ("token", "code")
+        ]
+        query_items.append(("code", code))
+        return urlunsplit((parsed.scheme, parsed.netloc, path, urlencode(query_items), parsed.fragment))
+
+    def consume_one_time_code(self, code: str) -> bool:
+        """Atomically verify and burn a single-use bootstrap code (constant-time comparison)."""
+        clean = str(code or "").strip()
+        if not clean:
+            return False
+        now = time.monotonic()
+        self._prune_expired_one_time_codes(now)
+        matched_key: str | None = None
+        for stored_key in list(self._one_time_codes.keys()):
+            if hmac.compare_digest(stored_key, clean):
+                matched_key = stored_key
+        if matched_key is None:
+            return False
+        exp = self._one_time_codes.pop(matched_key, 0.0)
+        return exp > now
 
     # ------------------------------------------------------------ Security & CORS helpers
     def _allowed_origins_for_request(self, request: web.Request) -> set[str]:
@@ -411,7 +490,8 @@ class MapWebServer:
             AUTH_COOKIE_NAME,
             self.auth_token,
             httponly=True,
-            samesite="Lax",
+            samesite="Strict",
+            max_age=86400,
             path="/",
             secure=is_https,
         )
@@ -452,6 +532,35 @@ class MapWebServer:
                     resp_mcp = exc
                 self._apply_cors_headers(request, resp_mcp, allowed_origin=allowed_origin)
                 return resp_mcp
+
+            # 2c. Single-use short-lived bootstrap code exchange (?code=... -> 302 + HttpOnly SameSite=Strict cookie)
+            raw_code = (request.query.get("code") or "").strip()
+            if raw_code and request.method in ("GET", "HEAD"):
+                if not self.consume_one_time_code(raw_code):
+                    resp_code_err = web.json_response(
+                        {
+                            "status": "error",
+                            "error": "invalid_or_expired_code",
+                            "message": "一次性登录链接已失效或已使用，请重新发送 /地图 获取新链接。",
+                        },
+                        status=401,
+                        headers={"WWW-Authenticate": 'Bearer realm="map_companion"'},
+                    )
+                    self._apply_cors_headers(request, resp_code_err, allowed_origin=allowed_origin)
+                    return resp_code_err
+                kept_qs = [
+                    (k, v)
+                    for k, v in parse_qsl(request.query_string, keep_blank_values=True)
+                    if k not in ("code", "token")
+                ]
+                clean_target = request.path + (f"?{urlencode(kept_qs)}" if kept_qs else "")
+                resp_redir = web.Response(
+                    status=302,
+                    headers={"Location": clean_target, "Cache-Control": "no-store"},
+                )
+                self._set_auth_cookie(request, resp_redir)
+                self._apply_cors_headers(request, resp_redir, allowed_origin=allowed_origin)
+                return resp_redir
 
             # 3. Token verification & cross-site request protection
             candidate_tok, tok_source = extract_auth_token_from_request(request)
@@ -535,7 +644,7 @@ class MapWebServer:
     def _build_app(self) -> web.Application:
         """Register EVERY standalone route from the single declarative ``ROUTES`` table."""
         router_mod = _router_module()
-        app = web.Application(middlewares=[self._make_security_middleware()], client_max_size=25 * 1024 * 1024)
+        app = web.Application(middlewares=[self._make_security_middleware()], client_max_size=64 * 1024 * 1024)
         registered: list[tuple[str, str, str]] = []
         for spec in router_mod.standalone_routes():
             view = self._view_for(spec, router_mod)
@@ -578,7 +687,9 @@ class MapWebServer:
             is_multipart=ctype.startswith("multipart/"),
             json_loader=lambda: self._read_json(request),
             body_loader=request.read,
-            multipart_loader=lambda fields, max_bytes: _read_multipart(request, fields, max_bytes),
+            multipart_loader=lambda fields, max_bytes, spool_dir=None: _read_multipart(
+                request, fields, max_bytes, spool_dir=spool_dir
+            ),
             remote=request.remote or "",
             scheme=request.scheme,
             host=request.host,
@@ -701,13 +812,22 @@ class MapWebServer:
                         "plugin": "astrbot_plugin_map_companion",
                         "url": self.base_url,
                         "scope": ws_scope,
+                        "server_boot_id": getattr(self.service.sse_hub, "server_boot_id", ""),
                     },
                 }
             )
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:
-                    if msg.data.strip().lower() == "ping":
+                    raw_text = msg.data.strip()
+                    if raw_text.lower() == "ping":
                         await ws.send_json({"type": "pong", "data": {}})
+                    elif raw_text.startswith("{"):
+                        try:
+                            parsed_ws = json.loads(raw_text)
+                            if isinstance(parsed_ws, dict) and str(parsed_ws.get("type") or "").lower() == "ping":
+                                await ws.send_json({"type": "pong", "data": {"ts": parsed_ws.get("ts")}})
+                        except Exception:
+                            pass
                 elif msg.type == WSMsgType.ERROR:
                     break
         finally:
@@ -749,12 +869,13 @@ class MapWebServer:
         sanitizer = getattr(self.service, "_sanitize_sse_event", None)
         # Subscribe BEFORE replaying so live frames published during replay are never lost.
         sub = self.service.sse_hub.subscribe(scope_kind=sse_scope)
-        replay_frames, needs_sync = self.service.sse_hub.replay_frames_since(
+        replay_frames, needs_sync, replayed_max_seq = self.service.sse_hub.replay_frames_with_max_seq(
             last_event_id,
             scope_kind=sse_scope,
             sanitizer=sanitizer if callable(sanitizer) else None,
         )
         latest_seq = self.service.sse_hub.latest_seq
+        boot_id = getattr(self.service.sse_hub, "server_boot_id", "")
         try:
             await resp.write(
                 format_sse_frame(
@@ -763,6 +884,7 @@ class MapWebServer:
                         "ok": True,
                         "plugin": "astrbot_plugin_map_companion",
                         "scope": sse_scope,
+                        "server_boot_id": boot_id,
                         "latest_seq": latest_seq,
                         "replayed": len(replay_frames),
                     },
@@ -775,6 +897,7 @@ class MapWebServer:
                         "sync_required",
                         {
                             "reason": "ring_buffer_overflow",
+                            "server_boot_id": boot_id,
                             "since_seq": last_event_id,
                             "latest_seq": latest_seq,
                         },
@@ -791,6 +914,10 @@ class MapWebServer:
                     continue
                 if frame is None:
                     break
+                if replayed_max_seq > 0:
+                    ev_seq = extract_sse_frame_seq(frame)
+                    if 0 < ev_seq <= replayed_max_seq:
+                        continue
                 await resp.write(frame)
         except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, RuntimeError, OSError):
             pass

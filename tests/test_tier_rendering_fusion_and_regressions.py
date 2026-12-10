@@ -460,10 +460,10 @@ async def test_render_tier_resolution_text_summary_boot_savings_and_chat_command
     assert tick_intervals == [45.0]
 
     # 4. Upgraded /地图 chat-first subcommands
-    ev_main = SimpleNamespace(message_str="/地图", is_private_chat=lambda: True)
-    ev_itin = SimpleNamespace(message_str="/地图 行程", is_private_chat=lambda: True)
-    ev_room = SimpleNamespace(message_str="/地图 房间", is_private_chat=lambda: True)
-    ev_foot = SimpleNamespace(message_str="/地图 足迹", is_private_chat=lambda: True)
+    ev_main = SimpleNamespace(message_str="/地图", is_private_chat=lambda: True, is_admin=lambda: True)
+    ev_itin = SimpleNamespace(message_str="/地图 行程", is_private_chat=lambda: True, is_admin=lambda: True)
+    ev_room = SimpleNamespace(message_str="/地图 房间", is_private_chat=lambda: True, is_admin=lambda: True)
+    ev_foot = SimpleNamespace(message_str="/地图 足迹", is_private_chat=lambda: True, is_admin=lambda: True)
     assert "陪伴地图" in await plugin._handle_map_command(ev_main)
     assert "陪伴行程" in await plugin._handle_map_command(ev_itin)
     assert "房间动态" in await plugin._handle_map_command(ev_room)
@@ -472,7 +472,7 @@ async def test_render_tier_resolution_text_summary_boot_savings_and_chat_command
     places = plugin.service.storage.list_places(plugin.service.resolve_active_context()[1].world_id)
     dest = next((p for p in places if p.place_id != plugin.service.resolve_active_context()[3].place_id), None)
     if dest is not None:
-        ev_go = SimpleNamespace(message_str=f"/地图 出发 {dest.name}", is_private_chat=lambda: True)
+        ev_go = SimpleNamespace(message_str=f"/地图 出发 {dest.name}", is_private_chat=lambda: True, is_admin=lambda: True)
         go_reply = await plugin._handle_map_command(ev_go)
         assert dest.name in go_reply
 

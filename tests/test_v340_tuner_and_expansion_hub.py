@@ -330,6 +330,7 @@ def test_expansion_hub_http_range_resume_on_part_file() -> None:
                 "pack_offline_geocoder_routing_v1",
                 source_url=url,
                 expected_sha256=expected_sha,
+                allow_private_urls=True,
             )
             assert out["ok"] is True
             assert out["resumed_from_bytes"] == half

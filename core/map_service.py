@@ -331,6 +331,7 @@ class MapCompanionService(
 
         # WebSocket subscribers: set of async callbacks ``(event_type, data) -> Awaitable[None]``
         self._ws_subscribers: set[Callable[[str, dict[str, Any]], Awaitable[None]]] = set()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._bg_task: asyncio.Task[Any] | None = None
         self._main_event_loop: asyncio.AbstractEventLoop | None = None
         self._stopped = False
@@ -689,20 +690,16 @@ class MapCompanionService(
     async def broadcast_event(self, event_type: str, data: dict[str, Any]) -> None:
         data = self._tag_event_scope(data)
         self._mirror_to_sse(event_type, data)
-        if not self._ws_subscribers:
-            return
-        dead: list[Callable[[str, dict[str, Any]], Awaitable[None]]] = []
-        for cb in list(self._ws_subscribers):
-            try:
-                await cb(event_type, data)
-            except Exception:
-                dead.append(cb)
-        for cb in dead:
-            self._ws_subscribers.discard(cb)
+        await self._broadcast_ws_only(event_type, data)
 
     def set_main_event_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
         """Register the main asyncio event loop for worker-thread coroutine scheduling."""
         self._main_event_loop = loop
+
+    def _track_bg_task(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
 
     def _schedule_broadcast(self, event_type: str, data: dict[str, Any]) -> None:
         data = self._tag_event_scope(data)
@@ -711,7 +708,7 @@ class MapCompanionService(
             return
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(self._broadcast_ws_only(event_type, data))
+            self._track_bg_task(loop.create_task(self._broadcast_ws_only(event_type, data)))
             return
         except RuntimeError:
             pass
@@ -725,12 +722,16 @@ class MapCompanionService(
     async def _broadcast_ws_only(self, event_type: str, data: dict[str, Any]) -> None:
         if not self._ws_subscribers:
             return
+        subs = list(self._ws_subscribers)
         dead: list[Callable[[str, dict[str, Any]], Awaitable[None]]] = []
-        for cb in list(self._ws_subscribers):
+
+        async def _send_one(cb: Callable[[str, dict[str, Any]], Awaitable[None]]) -> None:
             try:
-                await cb(event_type, data)
+                await asyncio.wait_for(cb(event_type, data), timeout=3.0)
             except Exception:
                 dead.append(cb)
+
+        await asyncio.gather(*(_send_one(cb) for cb in subs), return_exceptions=True)
         for cb in dead:
             self._ws_subscribers.discard(cb)
 

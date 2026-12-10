@@ -63,12 +63,13 @@ async def test_map_command_p0_p1_urls_rooms_group_gates_and_t2i(tmp_path: Path) 
         status=lambda: {"running": True, "public_url": "https://demo-tunnel.example.com/map"}
     )
     try:
-        priv_ev = SimpleNamespace(message_str="/地图", is_private_chat=lambda: True)
+        priv_ev = SimpleNamespace(message_str="/地图", is_private_chat=lambda: True, is_admin=lambda: True)
         priv_text = await plugin._handle_map_command(priv_ev)
         assert "<bound method" not in priv_text
-        assert re.search(r"http://127\.0\.0\.1:18765/\?token=[A-Za-z0-9_-]+", priv_text)
-        assert re.search(r"https://demo-tunnel\.example\.com/map\?token=[A-Za-z0-9_-]+", priv_text)
-        assert "/map/?token=" not in priv_text
+        assert "?token=" not in priv_text
+        assert re.search(r"http://127\.0\.0\.1:18765/\?code=[A-Za-z0-9_-]+", priv_text)
+        assert re.search(r"https://demo-tunnel\.example\.com/map\?code=[A-Za-z0-9_-]+", priv_text)
+        assert "/map/?code=" not in priv_text
 
         # Clickable URLs stay plain text even under AstrBot default t2i_word_threshold=150
         t2i_flags: list[bool] = []
@@ -84,6 +85,7 @@ async def test_map_command_p0_p1_urls_rooms_group_gates_and_t2i(tmp_path: Path) 
         fake_ev = SimpleNamespace(
             message_str="/地图",
             is_private_chat=lambda: True,
+            is_admin=lambda: True,
             plain_result=lambda body: _FakeResult(body),
         )
         res_obj = plugin._build_map_command_result(fake_ev, priv_text)
@@ -96,6 +98,7 @@ async def test_map_command_p0_p1_urls_rooms_group_gates_and_t2i(tmp_path: Path) 
         assert "http://" not in grp_text
         assert "https://" not in grp_text
         assert "token=" not in grp_text
+        assert "code=" not in grp_text
         assert "demo-tunnel.example.com" not in grp_text
 
         # All 5 mutating /地图 subcommands are blocked in group chat
@@ -109,13 +112,21 @@ async def test_map_command_p0_p1_urls_rooms_group_gates_and_t2i(tmp_path: Path) 
         rooms = summary.get("rooms") or []
         assert rooms, "Default home place should have indoor rooms"
         target_room = rooms[-1]
-        room_ev = SimpleNamespace(message_str=f"/地图 出发 {target_room['name']}", is_private_chat=lambda: True)
+        room_ev = SimpleNamespace(
+            message_str=f"/地图 出发 {target_room['name']}",
+            is_private_chat=lambda: True,
+            is_admin=lambda: True,
+        )
         room_out = await plugin._handle_map_command(room_ev)
         assert target_room["name"] in room_out
         assert "已走进" in room_out
 
         # Invalid world switch returns friendly message, zero unhandled traceback
-        bad_sw = SimpleNamespace(message_str="/地图 切换 totally_missing_world_xyz", is_private_chat=lambda: True)
+        bad_sw = SimpleNamespace(
+            message_str="/地图 切换 totally_missing_world_xyz",
+            is_private_chat=lambda: True,
+            is_admin=lambda: True,
+        )
         bad_out = await plugin._handle_map_command(bad_sw)
         assert "未找到" in bad_out or "失败" in bad_out
     finally:

@@ -64,14 +64,14 @@ async def test_loopback_auto_cookie_bootstrap_and_cross_site_isolation() -> None
         server = MapWebServer(svc, host="127.0.0.1", port=18768)
         try:
             async with TestClient(TestServer(server.app)) as client:
-                # 1. Local user visits / -> seamless HttpOnly SameSite=Lax cookie bootstrap (zero password prompt)
+                # 1. Local user visits / -> seamless HttpOnly SameSite=Strict cookie bootstrap (zero password prompt)
                 r_index = await client.get("/")
                 assert r_index.status == 200
                 cookie = r_index.cookies.get(AUTH_COOKIE_NAME)
                 assert cookie is not None
                 assert cookie.value == server.auth_token
                 assert cookie["httponly"]
-                assert cookie["samesite"] == "Lax"
+                assert cookie["samesite"] == "Strict"
 
                 # Subsequent same-origin API call works smoothly with cookie
                 r_boot = await client.get("/api/bootstrap")

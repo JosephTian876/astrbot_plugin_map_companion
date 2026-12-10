@@ -21,7 +21,7 @@ import logging
 import re
 import sys
 import types
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -535,6 +535,7 @@ class MapCompanionPlugin(Star):
             cottage_style_sync_fn=self.companion_bridge.sync_cottage_house_style,
             room_sync_fn=self.companion_bridge.push_room_sync,
             autonomous_photo_moment_fn=self.companion_bridge.submit_autonomous_photo_moment,
+            embed_fn=self._make_prototype_embed_fn(),
         )
         self.web_server = MapWebServer(
             self.service,
@@ -558,7 +559,83 @@ class MapCompanionPlugin(Star):
         self._companion_rebind_inflight: bool = False
         self._companion_retry_interval: float = 2.0
         self._companion_retry_max_attempts: int = 30
+        self._embed_cache: dict[str, tuple[float, ...]] = {}
+        self._embed_main_loop: asyncio.AbstractEventLoop | None = None
         self._register_dashboard_routes()
+
+    def _make_prototype_embed_fn(self) -> Any:
+        """Create a cached, fail-open sync embedding callable backed by AstrBot's EmbeddingProvider."""
+
+        def _embed_sync(texts: Sequence[str]) -> list[list[float]]:
+            clean_texts = [str(t or "").strip() for t in texts]
+            if not clean_texts:
+                return []
+            ctx = getattr(self, "context", None)
+            if ctx is None:
+                return []
+            get_all = getattr(ctx, "get_all_embedding_providers", None)
+            providers: list[Any] = []
+            if callable(get_all):
+                try:
+                    raw_provs = get_all()
+                    if isinstance(raw_provs, (list, tuple)):
+                        providers = [p for p in raw_provs if p is not None]
+                except Exception:
+                    providers = []
+            if not providers:
+                return []
+            provider = providers[0]
+            missing: list[str] = [t for t in dict.fromkeys(clean_texts) if t and t not in self._embed_cache]
+            if missing:
+                async def _fetch_batch() -> list[list[float]]:
+                    batch_fn = getattr(provider, "get_embeddings", None)
+                    if callable(batch_fn):
+                        res = await batch_fn(missing)
+                        return [list(v) for v in (res or [])]
+                    single_fn = getattr(provider, "get_embedding", None)
+                    if callable(single_fn):
+                        out: list[list[float]] = []
+                        for item in missing:
+                            out.append(list(await single_fn(item)))
+                        return out
+                    return []
+
+                vecs: list[list[float]] = []
+                loop = self._embed_main_loop or getattr(self.service, "_main_event_loop", None)
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if running is None and loop is not None and not loop.is_closed() and loop.is_running():
+                    try:
+                        fut = asyncio.run_coroutine_threadsafe(_fetch_batch(), loop)
+                        vecs = fut.result(timeout=4.0)
+                    except Exception:
+                        return []
+                elif running is None:
+                    try:
+                        vecs = asyncio.run(asyncio.wait_for(_fetch_batch(), timeout=4.0))
+                    except Exception:
+                        return []
+                else:
+                    return []
+                if len(vecs) != len(missing):
+                    return []
+                for text_key, vec in zip(missing, vecs):
+                    if not vec:
+                        return []
+                    if len(self._embed_cache) >= 256:
+                        self._embed_cache.pop(next(iter(self._embed_cache)), None)
+                    self._embed_cache[text_key] = tuple(float(x) for x in vec)
+            result: list[list[float]] = []
+            for t in clean_texts:
+                cached = self._embed_cache.get(t)
+                if not cached:
+                    return []
+                result.append(list(cached))
+            return result
+
+        return _embed_sync
 
     # --------------------------------- Plugin-level Companion Callback Forwarders
     def on_presence_interaction(self, event: Mapping[str, Any] | None = None) -> Any:
@@ -1146,6 +1223,10 @@ class MapCompanionPlugin(Star):
 
         self.runtime_ready = True
         _ACTIVE_EXTENSION_API = self.extension_api
+        try:
+            self._embed_main_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._embed_main_loop = None
 
         if bool(self.service.config.get("enable_companion_bridge", True)):
             connected = await asyncio.to_thread(self.companion_bridge.try_register)
@@ -1192,13 +1273,24 @@ class MapCompanionPlugin(Star):
                     pass
         await self.companion_bridge.aclose()
         await self.memory_bridge.drain_pending_tasks()
+        shutdown_art = getattr(self.scene_art_bridge, "shutdown_art_jobs", None)
+        if callable(shutdown_art):
+            try:
+                await shutdown_art()
+            except Exception as exc:
+                astrbot_logger.debug("shutdown_art_jobs warning: %s", exc)
         await self.service.stop_background_loop()
         await self.web_server.stop()
         self.service.close()
 
     # ------------------------------------------------------ Chat Commands
     @staticmethod
-    def _group_command_blocked_message(sub_label: str) -> str:
+    def _group_command_blocked_message(sub_label: str, *, access_scope: str = "group") -> str:
+        if access_scope == "public_dm":
+            return (
+                f"「/地图 {sub_label}」会修改主人的世界状态或同行位置，仅限主人或 AstrBot 管理员使用。"
+                "你仍可使用 `/地图`、`/地图 行程`、`/地图 房间` 查看公开概览。"
+            )
         return (
             f"「/地图 {sub_label}」会修改主人的世界状态或同行位置，默认仅在私聊模式开放。"
             "群聊下可使用 `/地图`、`/地图 行程`、`/地图 房间` 查看公开概览。"
@@ -1237,11 +1329,12 @@ class MapCompanionPlugin(Star):
         parts = raw.split()
         sub = parts[1].strip().lower() if len(parts) > 1 else ""
         arg = " ".join(parts[2:]).strip() if len(parts) > 2 else ""
-        scope = self._detect_event_scope(event)
+        access_scope = self._resolve_access_scope(event)
+        scope = self._effective_data_scope(access_scope)
 
         if sub in ("join", "陪她", "过来", "同行"):
-            if scope == "group":
-                return self._group_command_blocked_message("同行")
+            if access_scope != "private":
+                return self._group_command_blocked_message("同行", access_scope=access_scope)
             try:
                 res = await self.service.presence_action({"action": "join", "scope": scope})
                 snap = res["scene_snapshot"]
@@ -1250,8 +1343,8 @@ class MapCompanionPlugin(Star):
                 return f"切换同行模式失败：{exc}"
 
         if sub in ("observe", "旁观", "看看"):
-            if scope == "group":
-                return self._group_command_blocked_message("旁观")
+            if access_scope != "private":
+                return self._group_command_blocked_message("旁观", access_scope=access_scope)
             try:
                 res = await self.service.presence_action({"action": "observe", "scope": scope})
                 snap = res["scene_snapshot"]
@@ -1260,8 +1353,8 @@ class MapCompanionPlugin(Star):
                 return f"切换旁观模式失败：{exc}"
 
         if sub in ("arrive", "抵达", "到达"):
-            if scope == "group":
-                return self._group_command_blocked_message("抵达")
+            if access_scope != "private":
+                return self._group_command_blocked_message("抵达", access_scope=access_scope)
             try:
                 res = await self.service.arrive_travel({"scope": scope})
                 snap = res["scene_snapshot"]
@@ -1270,8 +1363,8 @@ class MapCompanionPlugin(Star):
                 return f"当前暂无法执行抵达：{exc}"
 
         if sub in ("switch", "切换"):
-            if scope == "group":
-                return self._group_command_blocked_message("切换")
+            if access_scope != "private":
+                return self._group_command_blocked_message("切换", access_scope=access_scope)
             if not arg:
                 return "请指定要切换的世界名称或预设 ID，例如：/地图 切换 晨光海滨城"
             try:
@@ -1347,8 +1440,8 @@ class MapCompanionPlugin(Star):
             return "\n".join(lines)
 
         if sub in ("出发", "go", "travel", "前往"):
-            if scope == "group":
-                return self._group_command_blocked_message("出发")
+            if access_scope != "private":
+                return self._group_command_blocked_message("出发", access_scope=access_scope)
             if not arg:
                 summary = await self.service.build_text_summary(scope=scope)
                 names = [p["name"] for p in (summary.get("places") or []) if not p.get("is_current")][:6]
@@ -1401,17 +1494,19 @@ class MapCompanionPlugin(Star):
 
         summary = await self.service.build_text_summary(scope=scope)
         lines = [summary["text_card"]]
-        if scope == "private":
+        if access_scope == "private":
             if self.web_server.bound_port:
-                entry_url = self.web_server.authenticated_url()
-                lines.append(f"🌐 独立网页端：{entry_url}")
+                entry_url = self.web_server.issue_one_time_entry_url()
+                lines.append(f"🌐 独立网页端（5 分钟单次安全链接）：{entry_url}")
             tunnel = self.tunnel_manager.status()
             if tunnel.get("public_url"):
-                public_entry = self.web_server.authenticated_url(str(tunnel["public_url"]))
-                lines.append(f"📱 公网访问：{public_entry}")
+                public_entry = self.web_server.issue_one_time_entry_url(str(tunnel["public_url"]))
+                lines.append(f"📱 公网访问（5 分钟单次安全链接）：{public_entry}")
             lines.append(
                 "💡 可用子指令：/地图 行程 | /地图 房间 | /地图 足迹 | /地图 出发 <地点> | /地图 同行 | /地图 旁观 | /地图 抵达"
             )
+        elif access_scope == "public_dm":
+            lines.append("💡 仅主人或管理员可打开管理端链接与修改世界；当前可用只读子指令：/地图 行程 | /地图 房间 | /地图 足迹")
         else:
             lines.append("💡 群聊可用只读子指令：/地图 行程 | /地图 房间 | /地图 足迹")
         return "\n".join(lines)
@@ -1452,6 +1547,85 @@ class MapCompanionPlugin(Star):
             pass
         scope_attr = str(getattr(event, "scope_kind", "") or getattr(event, "scope", "") or "").strip().lower()
         return "group" if scope_attr == "group" else "private"
+
+    def _is_owner_or_admin(self, event: Any) -> bool:
+        """Fail-closed owner/admin verification for private-chat privileges & entry links."""
+        if event is None:
+            return False
+        is_admin_fn = getattr(event, "is_admin", None)
+        if callable(is_admin_fn):
+            try:
+                if bool(is_admin_fn()):
+                    return True
+            except Exception:
+                pass
+        elif isinstance(is_admin_fn, bool) and is_admin_fn:
+            return True
+
+        sender_id = ""
+        get_sid = getattr(event, "get_sender_id", None)
+        if callable(get_sid):
+            try:
+                sender_id = str(get_sid() or "").strip()
+            except Exception:
+                sender_id = ""
+        if not sender_id:
+            sender_id = str(getattr(event, "sender_id", "") or getattr(event, "user_id", "") or "").strip()
+        if not sender_id:
+            return False
+
+        svc_obj = getattr(self, "service", None)
+        cfg = getattr(svc_obj, "config", None) if svc_obj is not None else getattr(self, "config", None)
+        if isinstance(cfg, Mapping):
+            owners_val = cfg.get("owner_user_ids")
+            if isinstance(owners_val, (list, tuple, set)):
+                if any(str(x).strip() == sender_id for x in owners_val if str(x).strip()):
+                    return True
+            elif isinstance(owners_val, str) and owners_val.strip():
+                if any(x.strip() == sender_id for x in owners_val.split(",") if x.strip()):
+                    return True
+
+        ctx = getattr(self, "context", None)
+        get_cfg = getattr(ctx, "get_config", None) if ctx is not None else None
+        if callable(get_cfg):
+            try:
+                host_cfg = get_cfg()
+                if isinstance(host_cfg, Mapping):
+                    admins = host_cfg.get("admins_id") or host_cfg.get("admin_ids") or []
+                    if isinstance(admins, (list, tuple, set)):
+                        if any(str(a).strip() == sender_id for a in admins if str(a).strip()):
+                            return True
+            except Exception:
+                pass
+
+        cb = getattr(self, "companion_bridge", None)
+        bind_fn = getattr(cb, "get_private_chat_binding", None) if cb is not None else None
+        if callable(bind_fn):
+            try:
+                binding = bind_fn()
+                if isinstance(binding, Mapping) and binding.get("bound"):
+                    for key in ("user_id", "target_id", "owner_user_id"):
+                        bval = str(binding.get(key) or "").strip()
+                        if bval and bval == sender_id:
+                            return True
+                    umo = str(binding.get("umo") or "").strip()
+                    if umo and umo.rsplit(":", 1)[-1].strip() == sender_id:
+                        return True
+            except Exception:
+                pass
+        return False
+
+    def _resolve_access_scope(self, event: Any) -> str:
+        """Return ``'private'`` (verified owner/admin DM), ``'public_dm'`` (unprivileged DM), or ``'group'``."""
+        raw_scope = self._detect_event_scope(event)
+        if raw_scope == "group":
+            return "group"
+        return "private" if self._is_owner_or_admin(event) else "public_dm"
+
+    @staticmethod
+    def _effective_data_scope(access_scope: str) -> str:
+        """Map ``public_dm`` onto strict read-only redacted ``group`` data scope."""
+        return "private" if access_scope == "private" else "group"
 
     def _is_computer_use_none(self, event: Any, sys_prompt: str) -> bool:
         """Detect AstrBot 4.30 default ``computer_use_runtime == 'none'`` deterministically."""
@@ -1543,7 +1717,7 @@ class MapCompanionPlugin(Star):
         ws = getattr(self, "web_server", None)
         if ws is not None and getattr(ws, "bound_port", None):
             try:
-                base_url = ws.authenticated_url()
+                base_url = ws.issue_one_time_entry_url()
             except Exception:
                 base_url = str(getattr(ws, "base_url", "") or "")
         preview_link = f"{base_url}#cocreate-proposal={prop_id}" if base_url else f"#cocreate-proposal={prop_id}"
@@ -1597,9 +1771,13 @@ class MapCompanionPlugin(Star):
         act = str(getattr(interaction, "action_id", "") or "").strip().lower()
         if act not in ("approve", "soften", "reject"):
             return
-        scope = self._detect_event_scope(event)
-        if scope == "group":
-            yield event.plain_result("群聊模式下不可操作共创提案，请在私聊或主人视角确认。")
+        access_scope = self._resolve_access_scope(event)
+        scope = self._effective_data_scope(access_scope)
+        if access_scope != "private":
+            if access_scope == "group":
+                yield event.plain_result("群聊视角不可操作共创提案，请在主人私聊中确认。")
+            else:
+                yield event.plain_result("仅限主人或管理员私聊操作共创提案。")
             return
 
         raw_data = getattr(interaction, "data", None)
@@ -1676,7 +1854,8 @@ class MapCompanionPlugin(Star):
             return
         if req is None:
             return
-        scope = self._detect_event_scope(event)
+        access_scope = self._resolve_access_scope(event)
+        scope = self._effective_data_scope(access_scope)
         try:
             self._apply_scope_tool_gating(req, scope=scope)
         except Exception as exc:

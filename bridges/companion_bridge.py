@@ -534,6 +534,9 @@ class CompanionBridge:
         self._role_profile_cache: tuple[int, bool, float, dict[str, Any]] | None = None
         self._explicit_host_api: bool = False
         self._native_image_db_cache: dict[str, tuple[float, list[Path]]] = {}
+        self._globe_telemetry_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        self._globe_telemetry_ttl_s: float = 20.0
+        self._globe_refresh_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
 
     def invalidate_snapshot_cache(
         self,
@@ -572,6 +575,7 @@ class CompanionBridge:
         self._snapshot_cache.clear()
         self.invalidate_mood_cache()
         self._role_profile_cache = None
+        self._globe_telemetry_cache.clear()
 
     def bind_role_id_mapping(self, pc_role_id: str, map_role_id: str = "") -> tuple[str, str]:
         """Maintain a stable bidirectional mapping ``canonical PC role_id <-> map world role_id``."""
@@ -3080,16 +3084,13 @@ class CompanionBridge:
                         break
         return out
 
-    def _get_cep_globe_telemetry(
+    def _build_cep_globe_telemetry_projection(
         self,
-        request: Any = None,
         *,
-        scope: str | None = None,
-    ) -> dict[str, Any] | None:
-        """Contract B: Read-only neutral telemetry projection for 3D Voxel Globe furniture (0 LLM / 0 DB writes)."""
-        if not self._is_enabled_fn():
-            return None
-        scope_kind, role_id = self._extract_scope_and_role(request, scope=scope)
+        scope_kind: str,
+        role_id: str,
+        skip_host_reentry: bool = True,
+    ) -> dict[str, Any]:
         is_group = scope_kind == "group"
         rid, world, presence, place = self.service.resolve_active_context(role_id=role_id)
         snap = self.service._build_snapshot_sync(
@@ -3097,6 +3098,7 @@ class CompanionBridge:
             presence=presence,
             place=place,
             scope_kind=scope_kind,
+            skip_host_reentry=skip_host_reentry,
         )
         time_info = get_local_time_info(snap.timezone)
         w = snap.weather if isinstance(snap.weather, Mapping) else {}
@@ -3221,6 +3223,80 @@ class CompanionBridge:
             "arc": arc_doc,
             "waypoints": waypoints,
         }
+
+    def _schedule_globe_telemetry_refresh(self, scope_kind: str, role_id: str) -> None:
+        """Refresh cached globe telemetry asynchronously off the 1.5s CEP hot path."""
+        key = (scope_kind, role_id)
+        existing = self._globe_refresh_tasks.get(key)
+        if existing is not None and not existing.done():
+            return
+
+        async def _refresh() -> None:
+            try:
+                proj = await asyncio.to_thread(
+                    self._build_cep_globe_telemetry_projection,
+                    scope_kind=scope_kind,
+                    role_id=role_id,
+                    skip_host_reentry=True,
+                )
+                cur_rev = int(getattr(self.service, "_state_revision", 0) or 0)
+                self._globe_telemetry_cache[key] = (time.monotonic(), cur_rev, proj)
+            except Exception as exc:
+                logger.debug("Async globe telemetry cache refresh skipped: %s", exc)
+            finally:
+                self._globe_refresh_tasks.pop(key, None)
+
+        loop = getattr(self.service, "_main_event_loop", None)
+        try:
+            running = asyncio.get_running_loop()
+            task = running.create_task(_refresh())
+            self._globe_refresh_tasks[key] = task
+        except RuntimeError:
+            if loop is not None and not loop.is_closed() and loop.is_running():
+                def _spawn() -> None:
+                    if key not in self._globe_refresh_tasks:
+                        self._globe_refresh_tasks[key] = loop.create_task(_refresh())
+                try:
+                    loop.call_soon_threadsafe(_spawn)
+                except RuntimeError:
+                    pass
+
+    def _get_cep_globe_telemetry(
+        self,
+        request: Any = None,
+        *,
+        scope: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Contract B: O(1) non-blocking telemetry projection for 3D Voxel Globe (0 host SQLite re-entry)."""
+        if not self._is_enabled_fn():
+            return None
+        scope_kind, role_id = self._extract_scope_and_role(request, scope=scope)
+        key = (scope_kind, role_id)
+        now = time.monotonic()
+        main_loop = getattr(self.service, "_main_event_loop", None)
+        has_live_loop = bool(main_loop is not None and not main_loop.is_closed() and main_loop.is_running())
+        if not has_live_loop:
+            try:
+                asyncio.get_running_loop()
+                has_live_loop = True
+            except RuntimeError:
+                has_live_loop = False
+        cur_rev = int(getattr(self.service, "_state_revision", 0) or 0)
+        cached = self._globe_telemetry_cache.get(key)
+        if has_live_loop and cached is not None:
+            cached_at, cached_rev, payload = cached
+            if (now - cached_at) > self._globe_telemetry_ttl_s or cached_rev != cur_rev:
+                self._schedule_globe_telemetry_refresh(scope_kind, role_id)
+            return copy.deepcopy(payload)
+        # Cold miss (or sync unit test without running loop): build fast projection with skip_host_reentry=True
+        proj = self._build_cep_globe_telemetry_projection(
+            scope_kind=scope_kind,
+            role_id=role_id,
+            skip_host_reentry=True,
+        )
+        if has_live_loop:
+            self._globe_telemetry_cache[key] = (now, cur_rev, proj)
+        return copy.deepcopy(proj)
 
     @staticmethod
     def _resolve_cep_space_category(snap: Any, active_room: Any, place: Any) -> str:

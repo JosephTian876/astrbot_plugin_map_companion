@@ -828,6 +828,7 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
 
         soft_ui_ev = SimpleNamespace(
             is_private_chat=lambda: True,
+            is_admin=lambda: True,
             plain_result=lambda t: t,
             get_ui_interaction=lambda: SimpleNamespace(action_id="soften", data={"proposal_id": pid_live}, expected_revision=1),
         )
@@ -836,6 +837,7 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
 
         stale_ui_ev = SimpleNamespace(
             is_private_chat=lambda: True,
+            is_admin=lambda: True,
             plain_result=lambda t: t,
             get_ui_interaction=lambda: SimpleNamespace(action_id="approve", data={"proposal_id": pid_live, "expected_revision": 999}, expected_revision=999),
         )
@@ -845,6 +847,7 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
         cur_rev_for_ui = svc.get_cocreate_overview()["rev"]
         ok_ui_ev = SimpleNamespace(
             is_private_chat=lambda: True,
+            is_admin=lambda: True,
             plain_result=lambda t: t,
             get_ui_interaction=lambda: SimpleNamespace(action_id="approve", data={"proposal_id": pid_live, "expected_revision": cur_rev_for_ui}, expected_revision=cur_rev_for_ui),
         )

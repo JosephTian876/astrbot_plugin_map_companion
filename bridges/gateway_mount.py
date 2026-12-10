@@ -53,6 +53,7 @@ MAP_PROXY_COOKIE_TTL_SECONDS = 24 * 60 * 60
 MAP_PROXY_COOKIE_VERSION = "v1"
 MAP_PROXY_STREAM_CHUNK_BYTES = 64 * 1024
 MAP_PROXY_MAX_BODY_BYTES = 24 * 1024 * 1024
+MAP_PROXY_PACK_IMPORT_MAX_BODY_BYTES = 512 * 1024 * 1024
 
 MAP_PROXY_ALLOWED_EXACT: frozenset[str] = frozenset({
     "/",
@@ -912,14 +913,32 @@ class MapGatewayMount:
             prefix=self.prefix,
         )
 
-        body = None
+        is_pack_import = sub_raw in ("/api/packs/import", "/packs/import")
+        body_cap = MAP_PROXY_PACK_IMPORT_MAX_BODY_BYTES if is_pack_import else MAP_PROXY_MAX_BODY_BYTES
+        is_sse_path = sub_raw in ("/events/stream", "/api/events/stream")
+
+        body: Any = None
         if getattr(request, "can_read_body", False):
             cl = getattr(request, "content_length", None)
-            if cl is not None and cl > MAP_PROXY_MAX_BODY_BYTES:
+            if cl is not None and cl > body_cap:
                 return _json_error("请求体过大", 413, code="payload_too_large")
-            body = await request.read()
-            if body is not None and len(body) > MAP_PROXY_MAX_BODY_BYTES:
-                return _json_error("请求体过大", 413, code="payload_too_large")
+            if is_pack_import and getattr(request, "content", None) is not None:
+                # Stream large offline pack uploads chunk-by-chunk to upstream without buffering in RAM
+                async def _bounded_body_stream():
+                    seen = 0
+                    async for chunk in request.content.iter_chunked(MAP_PROXY_STREAM_CHUNK_BYTES):
+                        if not chunk:
+                            continue
+                        seen += len(chunk)
+                        if seen > body_cap:
+                            raise ValueError("payload_too_large")
+                        yield chunk
+
+                body = _bounded_body_stream()
+            else:
+                body = await request.read()
+                if body is not None and len(body) > body_cap:
+                    return _json_error("请求体过大", 413, code="payload_too_large")
 
         session = self._ensure_session()
         stream = None
@@ -932,7 +951,12 @@ class MapGatewayMount:
                 data=body,
                 allow_redirects=False,
                 auto_decompress=False,
-                timeout=aiohttp.ClientTimeout(total=None, connect=10.0, sock_connect=10.0, sock_read=None),
+                timeout=aiohttp.ClientTimeout(
+                    total=None,
+                    connect=10.0,
+                    sock_connect=10.0,
+                    sock_read=None if is_sse_path else 90.0,
+                ),
             ) as response:
                 resp_headers, is_sse, is_nobody = build_map_proxy_downstream_headers(
                     response.headers,

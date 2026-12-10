@@ -28,6 +28,7 @@ from ..proxy_config import (
     normalize_bypass_domains,
     test_proxy_connectivity,
     validate_proxy_url,
+    validate_public_http_url,
 )
 from ..world_models import AUTO_FOLLOW_COTTAGE_THEME, DEFAULT_ROLE_ID, DEFAULT_ROLE_NAME, normalize_ui_theme
 from ..performance_tuner import (
@@ -81,11 +82,16 @@ class RuntimeConfigService(StateSnapshotMixin):
             return (cottage_theme or "dawn"), cottage_theme
         return configured, cottage_theme
 
-    def _public_config(self) -> dict[str, Any]:
-        proxy_url = get_configured_proxy(self.config)
-        bypass_domains = normalize_bypass_domains(
-            self.config.get("proxy_bypass_domains"),
-            fallback_default=False,
+    def _public_config(self, *, scope: str = "private") -> dict[str, Any]:
+        is_group = str(scope or "private").strip().lower() == "group"
+        proxy_url = "" if is_group else get_configured_proxy(self.config)
+        bypass_domains = (
+            []
+            if is_group
+            else normalize_bypass_domains(
+                self.config.get("proxy_bypass_domains"),
+                fallback_default=False,
+            )
         )
         raw_theme, cottage_theme = self._resolve_effective_ui_theme()
         profile = self._connected_role_profile()
@@ -114,12 +120,16 @@ class RuntimeConfigService(StateSnapshotMixin):
             "ui_theme": raw_theme,
             "ui_theme_configured": normalize_ui_theme(self.config.get("ui_theme", "dawn"), default="dawn"),
             "cottage_ui_theme": cottage_theme,
-            "companion_dashboard_url": str(self.config.get("companion_dashboard_url") or "").strip(),
-            "user_home_city": str(self.config.get("user_home_city") or ""),
-            "user_home_city_display": str(self.config.get("user_home_city") or "").strip() or DEFAULT_UNSET_CITY_LABEL,
-            "user_home_lat": float(self.config.get("user_home_lat", 31.2304)),
-            "user_home_lng": float(self.config.get("user_home_lng", 121.4737)),
-            "user_home_timezone": str(self.config.get("user_home_timezone", "Asia/Shanghai")),
+            "companion_dashboard_url": "" if is_group else str(self.config.get("companion_dashboard_url") or "").strip(),
+            "user_home_city": "" if is_group else str(self.config.get("user_home_city") or ""),
+            "user_home_city_display": (
+                ""
+                if is_group
+                else (str(self.config.get("user_home_city") or "").strip() or DEFAULT_UNSET_CITY_LABEL)
+            ),
+            "user_home_lat": None if is_group else float(self.config.get("user_home_lat", 31.2304)),
+            "user_home_lng": None if is_group else float(self.config.get("user_home_lng", 121.4737)),
+            "user_home_timezone": "" if is_group else str(self.config.get("user_home_timezone", "Asia/Shanghai")),
             "role_timezone_mode": self._effective_timezone_mode(),
             "proxy_url": proxy_url,
             "http_proxy": proxy_url,
@@ -131,29 +141,29 @@ class RuntimeConfigService(StateSnapshotMixin):
             ),
             "character_avatar_url": str(self.config.get("character_avatar_url") or "").strip(),
             "user_avatar_mode": self._user_avatar_mode(),
-            "custom_image_api_url": str(self.config.get("custom_image_api_url") or "").strip(),
+            "custom_image_api_url": "" if is_group else str(self.config.get("custom_image_api_url") or "").strip(),
             "custom_image_api_configured": bool(
                 str(self.config.get("custom_image_api_url") or "").strip()
                 and str(self.config.get("custom_image_api_key") or "").strip()
             ),
-            "custom_image_model": str(self.config.get("custom_image_model") or "").strip(),
-            "llm_provider_scene_prompt": str(self.config.get("llm_provider_scene_prompt") or "").strip(),
-            "llm_provider_world_gen": str(self.config.get("llm_provider_world_gen") or "").strip(),
-            "vision_provider_map_analyze": str(self.config.get("vision_provider_map_analyze") or "").strip(),
+            "custom_image_model": "" if is_group else str(self.config.get("custom_image_model") or "").strip(),
+            "llm_provider_scene_prompt": "" if is_group else str(self.config.get("llm_provider_scene_prompt") or "").strip(),
+            "llm_provider_world_gen": "" if is_group else str(self.config.get("llm_provider_world_gen") or "").strip(),
+            "vision_provider_map_analyze": "" if is_group else str(self.config.get("vision_provider_map_analyze") or "").strip(),
             "image_backend_preference": (
                 str(self.config.get("image_backend_preference") or "auto").strip().lower()
                 if str(self.config.get("image_backend_preference") or "auto").strip().lower()
                 in ("auto", "private_companion", "nai_image", "openai_compatible")
                 else "auto"
             ),
-            "nai_model_override": str(self.config.get("nai_model_override") or "").strip(),
+            "nai_model_override": "" if is_group else str(self.config.get("nai_model_override") or "").strip(),
             "scene_auto_decision_gate": (
                 "off"
                 if str(self.config.get("scene_auto_decision_gate") or "auto_jev").strip().lower() == "off"
                 else "auto_jev"
             ),
             "china_provider": str(self.config.get("china_provider", "amap")),
-            "amap_js_key": str(self.config.get("amap_js_key", "")),
+            "amap_js_key": "" if is_group else str(self.config.get("amap_js_key", "")),
             "amap_security_code_configured": bool(str(self.config.get("amap_security_code", "")).strip()),
             "amap_proxy_available": bool(self.geo_gateway.is_amap_proxy_available()),
             "tianditu_configured": bool(str(self.config.get("tianditu_token", "")).strip()),
@@ -402,6 +412,15 @@ class RuntimeConfigService(StateSnapshotMixin):
         return updated
 
     @staticmethod
+    def _validate_custom_image_api_url(raw: Any) -> str:
+        if raw is None:
+            return ""
+        text = str(raw).strip()
+        if not text:
+            return ""
+        return validate_public_http_url(text, label="自定义生图接口地址", allow_private=False)
+
+    @staticmethod
     def _validate_avatar_url(raw: Any) -> str:
         from urllib.parse import urlparse
 
@@ -507,7 +526,7 @@ class RuntimeConfigService(StateSnapshotMixin):
             elif key == "ui_theme":
                 validated_updates[key] = normalize_ui_theme(value, default="dawn")
             elif key == "custom_image_api_url":
-                validated_updates[key] = self._validate_avatar_url(value)
+                validated_updates[key] = self._validate_custom_image_api_url(value)
             elif key in ("llm_provider_scene_prompt", "llm_provider_world_gen", "vision_provider_map_analyze"):
                 validated_updates[key] = str(value or "").strip()[:120]
             elif key == "image_backend_preference":
@@ -548,6 +567,14 @@ class RuntimeConfigService(StateSnapshotMixin):
                 validated_updates[key] = normalize_world_familiarity(str(value or "mostly_known"))
             else:
                 validated_updates[key] = str(value)
+
+        # Clear saved custom_image_api_key if custom_image_api_url changed without supplying a new key
+        # (prevents Bearer credential exfiltration by redirecting custom_image_api_url).
+        if "custom_image_api_url" in validated_updates and "custom_image_api_key" not in payload:
+            old_img_url = str(self.config.get("custom_image_api_url") or "").strip().rstrip("/")
+            new_img_url = str(validated_updates["custom_image_api_url"] or "").strip().rstrip("/")
+            if new_img_url != old_img_url and str(self.config.get("custom_image_api_key") or "").strip():
+                validated_updates["custom_image_api_key"] = ""
 
         # Keep proxy_url and legacy http_proxy synchronized seamlessly
         if "proxy_url" in validated_updates:
@@ -1083,6 +1110,23 @@ class RuntimeConfigService(StateSnapshotMixin):
         res = self.expansion_hub.import_pack_zip(
             pack_id,
             zip_bytes,
+            filename=filename,
+            expected_sha256=expected_sha256,
+        )
+        self.publish_sse_event("expansion_packs_updated", res.get("capabilities") or {})
+        return res
+
+    def import_expansion_pack_file(
+        self,
+        *,
+        pack_id: str,
+        zip_path: Any,
+        filename: str = "",
+        expected_sha256: str = "",
+    ) -> dict[str, Any]:
+        res = self.expansion_hub.import_pack_file(
+            pack_id,
+            zip_path,
             filename=filename,
             expected_sha256=expected_sha256,
         )
