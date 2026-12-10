@@ -730,27 +730,17 @@ class MapCompanionApp {
     }
   }
 
-  async saveMovedPlace(place, canvasX, canvasY) {
+  async saveMovedPlace(place, posOrCanvasX, maybeCanvasY) {
+    if (!place?.place_id) return;
+    const isGeo = posOrCanvasX && typeof posOrCanvasX === "object";
+    const patch = isGeo
+      ? { lat: Number(Number(posOrCanvasX.lat).toFixed(6)), lng: Number(Number(posOrCanvasX.lng).toFixed(6)) }
+      : { canvas_x: Number(Number(posOrCanvasX).toFixed(4)), canvas_y: Number(Number(maybeCanvasY).toFixed(4)) };
     try {
-      const res = await apiClient.upsertPlace({
-        world_id: store.state.world?.world_id,
-        place: {
-          ...place,
-          canvas_x: Number(canvasX.toFixed(4)),
-          canvas_y: Number(canvasY.toFixed(4)),
-        },
-      });
+      const res = await apiClient.upsertPlace({ role_id: store.state.world?.role_id, world_id: store.state.world?.world_id, scope: store.state.scope, place: { ...place, ...patch } });
       if (res?.place) {
-        const nextPlaces = (store.state.places || []).map((p) =>
-          p.place_id === res.place.place_id ? res.place : p
-        );
-        store.set(
-          {
-            places: nextPlaces,
-            ...(Array.isArray(res.edges) ? { edges: res.edges } : {}),
-          },
-          "place_moved"
-        );
+        const nextPlaces = Array.isArray(res.places) ? res.places : (store.state.places || []).map((p) => (p.place_id === res.place.place_id ? res.place : p));
+        store.set({ places: nextPlaces, ...(Array.isArray(res.edges) ? { edges: res.edges } : {}), ...(res.presence ? { presence: res.presence } : {}), ...(res.scene_snapshot ? { scene_snapshot: res.scene_snapshot } : {}) }, "place_moved");
         this.ui.toast(`已保存「${res.place.name}」新坐标`);
       }
     } catch (err) {
@@ -924,20 +914,12 @@ class MapCompanionApp {
       }
     });
 
-    // 工坊拖拽编辑 & 连线模式
+    // 工坊拖拽编辑 & 连线模式（同时支持真实 3D/卫星地图与手绘矢量地图）
     document.getElementById("btn-toggle-drag-edit")?.addEventListener("click", () => {
       const next = !store.state.workshopEditMode;
-      store.set(
-        {
-          activeView: "map",
-          mapSubView: "custom",
-          workshopEditMode: next,
-          connectingFromPlaceId: null,
-          workshopOpen: false,
-        },
-        "toggle_edit"
-      );
-      if (next) this.ui.toast("已进入节点拖拽编辑模式，拖动任意地标松手即保存");
+      const sub = store.state.mapSubView === "custom" ? "custom" : "world";
+      store.set({ activeView: "map", mapSubView: sub, workshopEditMode: next, connectingFromPlaceId: null, workshopOpen: false }, "toggle_edit");
+      if (next) this.ui.toast(sub === "custom" ? "已进入手绘地图拖拽编辑模式，拖动任意地标松手即保存" : "已开启真实地图拖拽编辑模式，拖动任意地标或居所松手即保存");
     });
 
     document.getElementById("btn-toggle-connect-mode")?.addEventListener("click", () => {
@@ -957,6 +939,12 @@ class MapCompanionApp {
 
     document.getElementById("btn-exit-custom-edit")?.addEventListener("click", () => {
       store.set({ workshopEditMode: false, vectorCalibrateMode: false, connectingFromPlaceId: null }, "exit_edit");
+    });
+    document.getElementById("btn-exit-world-edit")?.addEventListener("click", () => {
+      store.set({ workshopEditMode: false }, "exit_edit");
+    });
+    document.getElementById("fab-drag-edit")?.addEventListener("click", () => {
+      document.getElementById("btn-toggle-drag-edit")?.click();
     });
 
     // 地标搜索
@@ -1016,13 +1004,17 @@ class MapCompanionApp {
         });
         if (res?.place) {
           const exists = (store.state.places || []).some((p) => p.place_id === res.place.place_id);
-          const nextPlaces = exists
+          const nextPlaces = Array.isArray(res.places)
+            ? res.places
+            : exists
             ? store.state.places.map((p) => (p.place_id === res.place.place_id ? res.place : p))
             : [...(store.state.places || []), res.place];
           store.set(
             {
               places: nextPlaces,
               ...(Array.isArray(res.edges) ? { edges: res.edges } : {}),
+              ...(res.presence ? { presence: res.presence } : {}),
+              ...(res.scene_snapshot ? { scene_snapshot: res.scene_snapshot } : {}),
             },
             "place_upserted"
           );
@@ -1156,6 +1148,7 @@ class MapCompanionApp {
         this.indoorStudio?.closeOpenOverlays?.();
         if (store.state.workshopOpen) store.set({ workshopOpen: false }, "esc");
         if (store.state.selectedPlaceId) store.set({ selectedPlaceId: null }, "esc");
+        if (store.state.workshopEditMode) store.set({ workshopEditMode: false }, "esc");
         if (store.state.connectingFromPlaceId) store.set({ connectingFromPlaceId: null }, "esc");
         if (store.state.indoorCalibrateMode) store.set({ indoorCalibrateMode: false }, "esc");
         if (store.state.vectorCalibrateMode) store.set({ vectorCalibrateMode: false }, "esc");

@@ -505,6 +505,28 @@
   color: var(--mc-accent-ink);
 }
 
+.mc-ml-marker.is-draggable {
+  cursor: grab;
+  z-index: 12 !important;
+}
+
+.mc-ml-marker.is-draggable.is-dragging {
+  cursor: grabbing;
+  z-index: 20 !important;
+}
+
+.mc-ml-pin.is-draggable {
+  cursor: grab;
+  border-style: dashed;
+  border-color: var(--mc-accent-solid);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mc-accent) 28%, transparent), var(--mc-shadow-lift);
+}
+
+.mc-ml-marker.is-draggable.is-dragging .mc-ml-pin.is-draggable {
+  cursor: grabbing;
+  transform: scale(1.06) translateY(-2px);
+}
+
 .mc-ml-city-pill {
   padding: 5px 12px;
   border-radius: var(--mc-r-control);
@@ -656,7 +678,7 @@
   justify-content: center;
   box-shadow: 0 0 0 5px color-mix(in srgb, var(--mc-map-distance) 24%, transparent), var(--mc-shadow-lift);
   cursor: pointer;
-  position: relative;
+  position: absolute;
   padding: 0;
   overflow: visible;
   touch-action: none;
@@ -772,7 +794,7 @@
 }
 
 .mc-ml-photo-pin {
-  position: relative;
+  position: absolute;
   width: 36px;
   height: 40px;
   contain: layout style;
@@ -1157,6 +1179,16 @@
 
 .mc-custom-edit-banner.is-active {
   display: inline-flex;
+}
+
+#map-layer-world.has-ge-hud .mc-world-edit-banner {
+  top: 108px;
+}
+
+@media (max-width: 820px) {
+  #map-layer-world.has-ge-hud .mc-world-edit-banner {
+    top: 98px;
+  }
 }
 
 /* ============================================================================
@@ -1588,13 +1620,13 @@ body.mc-theater-fullscreen .mc-stage-host {
 
 /* 搜索落点脉动图钉 */
 .mc-ge-search-pin {
-  position: relative;
+  position: absolute;
   z-index: 2;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 4px;
-  padding-top: 4px;
+  padding-top: 0;
   pointer-events: none;
 }
 
@@ -3409,7 +3441,7 @@ body.mc-theater-fullscreen .mc-stage-host {
   100% { transform: scale(2.15); opacity: 0; }
 }
 .mc-elev-scrub-pin {
-  position: relative;
+  position: absolute;
   width: 14px;
   height: 14px;
   border-radius: var(--mc-r-pill);

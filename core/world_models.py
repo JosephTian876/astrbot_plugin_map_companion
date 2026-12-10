@@ -494,6 +494,7 @@ class PlaceNode:
             "summary": self.summary,
             "description": self.summary,
             "tags": list(self.tags),
+            "approx_coord": "approx_coord" in self.tags,
         }
 
     @classmethod

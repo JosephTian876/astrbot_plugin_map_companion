@@ -1059,7 +1059,8 @@ export function resolveScreenSpaceMarkerCollisions(items = [], { occupiedRects =
 export function applyZoomMarkerVisibility(map, landmarkEntries = [], cityEntries = [], opts = {}) {
   if (!map) return;
   const zoom = map.getZoom?.() ?? 12;
-  const showLandmarks = zoom >= 10.5;
+  const editMode = Boolean(opts.editMode);
+  const showLandmarks = editMode ? zoom >= 3.5 : zoom >= 10.5;
   const canProject = typeof map.project === "function";
   const isMobile = opts.isMobile !== undefined
     ? Boolean(opts.isMobile)
@@ -1093,6 +1094,11 @@ export function applyZoomMarkerVisibility(map, landmarkEntries = [], cityEntries
       item?.el?.classList?.add("is-zoom-hidden");
       item?.el?.classList?.remove("is-collision-hidden");
       syncMarkerAttachment(map, item, false);
+    }
+  } else if (editMode) {
+    for (const item of landmarkEntries) {
+      item?.el?.classList?.remove("is-zoom-hidden", "is-collision-hidden");
+      syncMarkerAttachment(map, item, true);
     }
   } else if (canProject && landmarkEntries.length > 0) {
     const projected = landmarkEntries.map((item) => {

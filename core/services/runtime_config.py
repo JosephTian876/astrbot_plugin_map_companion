@@ -154,7 +154,7 @@ class RuntimeConfigService(StateSnapshotMixin):
             ),
             "china_provider": str(self.config.get("china_provider", "amap")),
             "amap_js_key": str(self.config.get("amap_js_key", "")),
-            "amap_security_code": str(self.config.get("amap_security_code", "")),
+            "amap_security_code_configured": bool(str(self.config.get("amap_security_code", "")).strip()),
             "amap_proxy_available": bool(self.geo_gateway.is_amap_proxy_available()),
             "tianditu_configured": bool(str(self.config.get("tianditu_token", "")).strip()),
             "google_3d_configured": bool(str(self.config.get("google_3d_api_key", "")).strip()),
@@ -595,6 +595,11 @@ class RuntimeConfigService(StateSnapshotMixin):
                     logger.debug("reset_shared_http_clients skipped: %s", exc)
         if "enable_online_routing" in changed:
             self.routing_engine.set_online_routing_enabled(bool(changed["enable_online_routing"]))
+        if "amap_js_key" in changed or "amap_security_code" in changed:
+            self.routing_engine.set_amap_credentials(
+                amap_key=str(self.config.get("amap_js_key") or ""),
+                amap_security_code=str(self.config.get("amap_security_code") or ""),
+            )
         self.geo_gateway.update_config(changed)
         if "offline_packs_dir" in changed or "offline_auto_fallback" in changed:
             self.offline_packs.update_settings(

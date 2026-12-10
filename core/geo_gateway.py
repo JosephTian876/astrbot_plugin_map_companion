@@ -648,6 +648,8 @@ class GeoGateway:
         self.config.update(partial)
         if any(k in partial for k in ("proxy_url", "http_proxy", "proxy_bypass_domains")):
             self._proxy_probe_cache = None
+        if any(k in partial for k in ("amap_js_key", "amap_security_code", "china_provider")):
+            self._search_cache.clear()
         if "tile_cache_max_mb" in partial:
             cap_mb = max(8, min(MAX_DISK_CACHE_CAP_MB, int(partial["tile_cache_max_mb"])))
             self.storage.tile_cache_max_mb = cap_mb
@@ -2788,9 +2790,33 @@ class GeoGateway:
                     _append(item)
             else:
                 online_hits: list[dict[str, Any]] = []
-                # 3a. Server-side AMap proxy reuse when own AMap JS key is blank
+                # 3a. Own AMap key direct REST query (JS Key + jscode or Web Service Key), with proxy fallback
                 own_amap_key = str(self.config.get("amap_js_key") or "").strip()
-                if not own_amap_key and self.is_amap_proxy_available():
+                if own_amap_key:
+                    if city_only:
+                        geo_hit = await self._geocode_amap_direct(raw_q)
+                        if geo_hit and geo_hit.get("lat") is not None and geo_hit.get("lng") is not None:
+                            cname = str(geo_hit.get("city") or raw_q).strip()
+                            online_hits.append(
+                                {
+                                    "source": "amap_direct",
+                                    "name": cname,
+                                    "city": cname,
+                                    "region": str(geo_hit.get("formatted_address") or "中国"),
+                                    "kind": "city",
+                                    "lat": geo_hit["lat"],
+                                    "lng": geo_hit["lng"],
+                                    "timezone": "Asia/Shanghai",
+                                    "indoor_or_outdoor": "outdoor",
+                                }
+                            )
+                    else:
+                        amap_items = await self._search_amap_direct(
+                            raw_q, city=city, limit=limit - len(results)
+                        )
+                        online_hits.extend(amap_items)
+
+                if not online_hits and self.is_amap_proxy_available():
                     if city_only:
                         geo_hit = await self.geocode_via_proxy(raw_q)
                         if geo_hit and geo_hit.get("lat") is not None and geo_hit.get("lng") is not None:
@@ -2843,6 +2869,252 @@ class GeoGateway:
         if city_only and coord_hit is None:
             results = self._rank_city_results(raw_q, results)
         return results[:limit]
+
+    # Official AMap v3 6-digit POI typecode 4-digit prefix taxonomy (zero ad-hoc name wordlists).
+    _AMAP_TYPECODE_PREFIX_TO_KIND: tuple[tuple[str, str], ...] = (
+        ("1501", "airport"),
+        ("1502", "station"),
+        ("1503", "station"),
+        ("1504", "station"),
+        ("1505", "station"),
+        ("1506", "station"),
+        ("1507", "station"),
+        ("0505", "cafe"),
+        ("0506", "teahouse"),
+        ("0608", "bookstore"),
+        ("1405", "bookstore"),
+        ("1001", "hotel"),
+        ("1002", "hotel"),
+        ("1101", "park"),
+        ("1102", "park"),
+        ("1401", "studio"),
+        ("1402", "studio"),
+        ("1403", "studio"),
+        ("1406", "studio"),
+        ("1412", "studio"),
+    )
+    # Fallback mapping strictly for AMap's structured semicolon-delimited category labels when typecode is absent.
+    _AMAP_TAXONOMY_LABEL_TO_KIND: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("airport", ("机场相关", "飞机场", "航站楼")),
+        ("station", ("地铁站", "火车站", "高铁站", "长途汽车站", "公交车站", "港口码头")),
+        ("cafe", ("咖啡厅",)),
+        ("teahouse", ("茶艺馆", "冷饮店")),
+        ("bookstore", ("图书音像店", "书店", "图书馆")),
+        ("hotel", ("宾馆酒店", "旅馆招待所", "住宿服务")),
+        ("park", ("公园广场", "风景名胜")),
+        ("studio", ("科教文化服务", "美术馆", "博物馆", "学校", "高等院校")),
+    )
+
+    @classmethod
+    def _map_amap_poi_kind(cls, raw_type: str, name: str = "", typecode: str = "") -> str:
+        # 1. Primary: official AMap 6-digit structured typecode (may be pipe-separated for multi-category POIs)
+        raw_tc = str(typecode or "").strip()
+        if raw_tc:
+            for code in raw_tc.split("|"):
+                digits = code.strip()
+                if len(digits) >= 4:
+                    prefix4 = digits[:4]
+                    for tc_prefix, kind in cls._AMAP_TYPECODE_PREFIX_TO_KIND:
+                        if prefix4 == tc_prefix:
+                            return kind
+        # 2. Fallback: AMap's structured `major;mid;sub` category segments (never duplicated)
+        segments = {seg.strip() for seg in str(raw_type or "").replace("|", ";").split(";") if seg.strip()}
+        if segments:
+            for kind, labels in cls._AMAP_TAXONOMY_LABEL_TO_KIND:
+                if any(lbl in segments for lbl in labels):
+                    return kind
+        return "landmark"
+
+    def _amap_direct_auth_params(self) -> dict[str, str]:
+        key = str(self.config.get("amap_js_key") or "").strip()
+        if not key:
+            return {}
+        params: dict[str, str] = {"key": key}
+        sc = str(self.config.get("amap_security_code") or "").strip()
+        if sc:
+            params["s"] = "rsv3"
+            params["jscode"] = sc
+        return params
+
+    async def _search_amap_direct(
+        self,
+        query: str,
+        *,
+        city: str = "",
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Query AMap v3 place/text directly with user's AMap key (GCJ-02 -> WGS-84)."""
+        auth = self._amap_direct_auth_params()
+        if not auth or not query:
+            return []
+        params: dict[str, Any] = {
+            **auth,
+            "keywords": query,
+            "offset": str(max(1, min(12, int(limit)))),
+            "page": "1",
+            "extensions": "base",
+        }
+        clean_city = (city or "").strip()
+        if clean_city and clean_city not in ("你的城市", "未知"):
+            params["city"] = clean_city
+
+        async def _fetch_pois(kw: str) -> list[dict[str, Any]]:
+            q_params = {**params, "keywords": kw}
+            try:
+                status, raw_body, _ = await http_get_bytes(
+                    "https://restapi.amap.com/v3/place/text",
+                    proxy_url=self._effective_proxy_url(),
+                    bypass_domains=self._bypass_domains(),
+                    params=q_params,
+                    timeout_seconds=5.0,
+                    max_bytes=512 * 1024,
+                )
+                if status != 200:
+                    return []
+                data = json.loads(raw_body.decode("utf-8"))
+            except Exception as exc:
+                logger.debug("Direct AMap place/text search skipped: %s", exc)
+                return []
+            if not isinstance(data, dict) or str(data.get("status") or "") != "1":
+                logger.debug(
+                    "Direct AMap place/text non-OK: info=%s infocode=%s",
+                    data.get("info") if isinstance(data, dict) else "",
+                    data.get("infocode") if isinstance(data, dict) else "",
+                )
+                return []
+            return [x for x in (data.get("pois") or []) if isinstance(x, dict)]
+
+        raw_pois = await _fetch_pois(query)
+        if not raw_pois and " " in query.strip():
+            collapsed = " ".join(query.split())
+            no_space = collapsed.replace(" ", "")
+            raw_pois = await _fetch_pois(no_space)
+            if not raw_pois and len(collapsed.split()) > 1:
+                raw_pois = await _fetch_pois(collapsed.split()[0])
+
+        found: list[dict[str, Any]] = []
+        for item in raw_pois:
+            name = str(item.get("name") or "").strip()
+            loc = str(item.get("location") or "").strip()
+            if not name or "," not in loc:
+                continue
+            try:
+                lng_s, lat_s = loc.split(",", 1)
+                gcj_lat = float(lat_s)
+                gcj_lng = float(lng_s)
+            except (TypeError, ValueError):
+                continue
+            wgs_lat, wgs_lng = gcj02_to_wgs84(gcj_lat, gcj_lng)
+            city_val = item.get("cityname")
+            if isinstance(city_val, list):
+                city_val = city_val[0] if city_val else ""
+            district_val = item.get("adname")
+            if isinstance(district_val, list):
+                district_val = district_val[0] if district_val else ""
+            prov_val = item.get("pname")
+            if isinstance(prov_val, list):
+                prov_val = prov_val[0] if prov_val else ""
+            addr_val = item.get("address")
+            if isinstance(addr_val, list):
+                addr_val = addr_val[0] if addr_val else ""
+            region_str = " · ".join(
+                p for p in (str(prov_val or "").strip(), str(district_val or "").strip()) if p
+            ) or "中国"
+            addr_str = str(addr_val or "").strip()
+            found.append(
+                {
+                    "source": "amap_direct",
+                    "name": name,
+                    "city": str(city_val or "").strip(),
+                    "region": region_str,
+                    "address": addr_str,
+                    "summary": f"{region_str} {addr_str}".strip(),
+                    "kind": self._map_amap_poi_kind(
+                        str(item.get("type") or ""),
+                        name,
+                        typecode=str(item.get("typecode") or ""),
+                    ),
+                    "lat": round(wgs_lat, 6),
+                    "lng": round(wgs_lng, 6),
+                    "gcj02_lat": round(gcj_lat, 6),
+                    "gcj02_lng": round(gcj_lng, 6),
+                    "timezone": "Asia/Shanghai",
+                    "indoor_or_outdoor": "outdoor",
+                }
+            )
+        return found
+
+    async def _geocode_amap_direct(self, address: str, *, city: str = "") -> dict[str, Any] | None:
+        """Geocode a China city/address directly via AMap v3 geocode/geo (GCJ-02 -> WGS-84)."""
+        auth = self._amap_direct_auth_params()
+        clean_addr = (address or "").strip()
+        if not auth or not clean_addr:
+            return None
+        params: dict[str, Any] = {**auth, "address": clean_addr}
+        if (city or "").strip():
+            params["city"] = city.strip()
+        try:
+            status, raw_body, _ = await http_get_bytes(
+                "https://restapi.amap.com/v3/geocode/geo",
+                proxy_url=self._effective_proxy_url(),
+                bypass_domains=self._bypass_domains(),
+                params=params,
+                timeout_seconds=5.0,
+                max_bytes=256 * 1024,
+            )
+            if status != 200:
+                return None
+            data = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            logger.debug("Direct AMap geocode/geo skipped: %s", exc)
+            return None
+
+        if not isinstance(data, dict) or str(data.get("status") or "") != "1":
+            return None
+        geocodes = data.get("geocodes") or []
+        if not geocodes or not isinstance(geocodes[0], dict):
+            return None
+        g0 = geocodes[0]
+        loc = str(g0.get("location") or "").strip()
+        if "," not in loc:
+            return None
+        try:
+            lng_s, lat_s = loc.split(",", 1)
+            gcj_lat = float(lat_s)
+            gcj_lng = float(lng_s)
+        except (TypeError, ValueError):
+            return None
+        w_lat, w_lng = gcj02_to_wgs84(gcj_lat, gcj_lng)
+        city_val = g0.get("city")
+        if isinstance(city_val, list):
+            city_val = city_val[0] if city_val else ""
+        prov_val = g0.get("province")
+        if isinstance(prov_val, list):
+            prov_val = prov_val[0] if prov_val else ""
+        dist_val = g0.get("district")
+        if isinstance(dist_val, list):
+            dist_val = dist_val[0] if dist_val else ""
+        resolved_city = str(city_val or "").strip()
+        if not resolved_city:
+            if dist_val:
+                resolved_city = str(dist_val).strip()
+            else:
+                fa = str(g0.get("formatted_address") or "").strip()
+                pv = str(prov_val or "").strip()
+                if fa and pv and fa.startswith(pv) and len(fa) > len(pv):
+                    resolved_city = fa[len(pv):].strip()
+                else:
+                    resolved_city = pv or clean_addr
+        return {
+            "lat": round(w_lat, 6),
+            "lng": round(w_lng, 6),
+            "gcj02_lat": round(gcj_lat, 6),
+            "gcj02_lng": round(gcj_lng, 6),
+            "formatted_address": str(g0.get("formatted_address") or ""),
+            "city": resolved_city,
+            "district": str(dist_val or "").strip(),
+            "source": "amap_direct",
+        }
 
     async def _search_amap_via_proxy(
         self,

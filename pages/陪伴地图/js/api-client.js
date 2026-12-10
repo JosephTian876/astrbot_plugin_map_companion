@@ -519,6 +519,10 @@ class MapCompanionApiClient {
     return this.post("places/delete", payload);
   }
 
+  calibratePlaces(payload = {}) {
+    return this.post("places/calibrate", { scope: this._scope, ...payload });
+  }
+
   upsertEdge(payload = {}) {
     return this.post("edges/upsert", payload);
   }

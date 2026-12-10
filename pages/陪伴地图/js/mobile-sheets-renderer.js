@@ -198,7 +198,10 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
              <button type="button" class="mc-m-pill-btn" data-m-custom-act="art">${mcIcon("brush")} 精绘 / 蒙版</button>
              <button type="button" class="mc-m-pill-btn" data-m-custom-act="edit">${mcIcon("edit")} 编辑地标</button>
            </div>`
-        : ""
+        : `<div class="mc-m-bs-sec-label">地标与居所位置</div>
+           <div class="mc-m-pill-row">
+             <button type="button" class="mc-m-pill-btn ${state.workshopEditMode ? "is-active" : ""}" data-m-world-act="drag-edit">${mcIcon("edit")} ${state.workshopEditMode ? "退出拖拽编辑" : "拖拽编辑地标"}</button>
+           </div>`
     }
   `;
 
@@ -271,6 +274,13 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
       ctx.closeSheet();
       if (act === "art") document.getElementById("btn-vector-open-art-studio")?.click();
       else if (act === "edit") document.getElementById("btn-vector-edit-world")?.click();
+    });
+  });
+  bodyEl.querySelectorAll("[data-m-world-act]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const act = btn.getAttribute("data-m-world-act");
+      ctx.closeSheet();
+      if (act === "drag-edit") document.getElementById("btn-toggle-drag-edit")?.click();
     });
   });
 }

@@ -61,6 +61,7 @@ export function attachLazyControllers(app) {
         {
           onSelectPlace: (place) => app.selectPlace(place),
           onEnterIndoor: (place) => app.enterIndoorForPlace(place),
+          onMovePlace: (place, coords) => app.saveMovedPlace(place, coords),
           onOpenPhoto: (pin) => app.ui.openPhotoLightbox(pin),
           onToast: (msg, tone, dur) => app.ui.toast(msg, tone, dur),
           onDismissToast: (msg) => app.ui.dismissToast?.(msg),

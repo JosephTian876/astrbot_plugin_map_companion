@@ -751,7 +751,7 @@ export function reconcilePlaceCityAndPhotoMarkers(
   state,
   placeMap,
   prev = {},
-  { onEnterIndoor, onSelectPlace, onFlyTo, onOpenPhoto } = {}
+  { onEnterIndoor, onSelectPlace, onFlyTo, onOpenPhoto, onMovePlace } = {}
 ) {
   const sameMap = prev?.map === map;
   const prevLandmarks = new Map();
@@ -785,6 +785,7 @@ export function reconcilePlaceCityAndPhotoMarkers(
   const places = state?.places || [];
   const snap = state?.scene_snapshot;
   const currentId = snap?.place_id;
+  const isEditMode = Boolean(state?.workshopEditMode);
   const cityBuckets = new Map();
 
   for (const place of places) {
@@ -794,36 +795,46 @@ export function reconcilePlaceCityAndPhotoMarkers(
     const b = cityBuckets.get(cityKey);
     b.latSum += place.lat; b.lngSum += place.lng; b.count += 1;
     if (place.place_id === currentId) b.hasRole = true;
-    if (place.place_id === currentId && !snap?.transit) continue;
+    if (place.place_id === currentId && !snap?.transit && !isEditMode) continue;
 
     const key = String(place.place_id || `${place.name}|${place.lat}|${place.lng}`);
     const isFog = isPlaceUndiscovered(place, state?.world, state?.showFog !== false);
-    const isHome = Boolean(place.indoor_space_id);
+    const isHome = Boolean(place.indoor_space_id || place.kind === "home");
     const wishSt = state?.scope === "group" ? "" : (place.wishlist_status || ((place.tags || []).includes("wishlist:visited") ? "visited" : ((place.tags || []).includes("wishlist:want") || place.kind === "wishlist") ? "want" : ""));
-    const nextClass = `mc-ml-pin${isFog ? " is-fog" : ""}${isHome ? " is-home" : ""}${wishSt === "want" ? " is-wishlist-want" : wishSt === "visited" ? " is-wishlist-visited" : ""}`;
+    const nextClass = `mc-ml-pin${isFog ? " is-fog" : ""}${isHome ? " is-home" : ""}${wishSt === "want" ? " is-wishlist-want" : wishSt === "visited" ? " is-wishlist-visited" : ""}${isEditMode ? " is-draggable" : ""}`;
     const shortName = String(place.name || "").replace(/\s*\([^)]*\)/g, "");
     const nextText = wishSt === "want" ? `♡ ${shortName}` : wishSt === "visited" ? `✓ ${shortName}` : isHome ? `居所 · ${shortName}` : isFog ? `未访 · ${shortName}` : shortName;
+    const nextTitle = isEditMode ? `拖动调整「${shortName}」位置` : "";
 
     const reused = prevLandmarks.get(key);
     if (reused) {
       prevLandmarks.delete(key);
       reused.place = place;
       reused.stateRef = state;
+      reused.onMovePlace = onMovePlace;
+      reused.el?.classList?.toggle?.("is-draggable", isEditMode);
       if (reused.pinEl) {
         if (reused.pinEl.className !== nextClass) reused.pinEl.className = nextClass;
         if (reused.pinEl.textContent !== nextText) reused.pinEl.textContent = nextText;
+        if (reused.pinEl.title !== nextTitle) reused.pinEl.title = nextTitle;
       }
-      if (coordsChanged(reused.lat, reused.lng, place.lat, place.lng)) {
+      if (typeof reused.marker?.setDraggable === "function") {
+        const curDrag = typeof reused.marker.isDraggable === "function" ? Boolean(reused.marker.isDraggable()) : false;
+        if (curDrag !== isEditMode) reused.marker.setDraggable(isEditMode);
+      }
+      if (!reused._isDragging && coordsChanged(reused.lat, reused.lng, place.lat, place.lng)) {
         reused.marker.setLngLat([place.lng, place.lat]);
         reused.lat = place.lat;
         reused.lng = place.lng;
       }
       landmarkEntries.push(reused);
     } else {
-      const el = document.createElement("div"); el.className = "mc-ml-marker";
+      const el = document.createElement("div");
+      el.className = `mc-ml-marker${isEditMode ? " is-draggable" : ""}`;
       const pin = document.createElement("button"); pin.type = "button";
       pin.className = nextClass;
       pin.textContent = nextText;
+      if (nextTitle) pin.title = nextTitle;
       const entry = {
         key,
         marker: null,
@@ -833,16 +844,44 @@ export function reconcilePlaceCityAndPhotoMarkers(
         stateRef: state,
         lat: place.lat,
         lng: place.lng,
+        onMovePlace,
+        _isDragging: false,
+        _suppressClickUntil: 0,
       };
       pin.addEventListener("click", (ev) => {
         ev.stopPropagation();
+        if (entry._suppressClickUntil > Date.now()) return;
         const curP = entry.place;
+        if (entry.stateRef?.workshopEditMode) {
+          onSelectPlace?.(curP);
+          return;
+        }
         const curHome = Boolean(curP?.indoor_space_id);
         if (curHome && entry.stateRef?.selectedPlaceId === curP.place_id) onEnterIndoor?.(curP);
         else onSelectPlace?.(curP);
       });
       el.appendChild(pin);
-      entry.marker = new window.maplibregl.Marker({ element: el, anchor: "bottom" }).setLngLat([place.lng, place.lat]).addTo(map);
+      const marker = new window.maplibregl.Marker({ element: el, anchor: "bottom", draggable: isEditMode })
+        .setLngLat([place.lng, place.lat])
+        .addTo(map);
+      if (typeof marker.on === "function") {
+        marker.on("dragstart", () => {
+          entry._isDragging = true;
+          entry.el?.classList?.add?.("is-dragging");
+        });
+        marker.on("dragend", () => {
+          entry._isDragging = false;
+          entry._suppressClickUntil = Date.now() + 280;
+          entry.el?.classList?.remove?.("is-dragging");
+          const ll = marker.getLngLat?.();
+          if (ll && Number.isFinite(ll.lat) && Number.isFinite(ll.lng)) {
+            entry.lat = ll.lat;
+            entry.lng = ll.lng;
+            entry.onMovePlace?.(entry.place, { lat: ll.lat, lng: ll.lng });
+          }
+        });
+      }
+      entry.marker = marker;
       landmarkEntries.push(entry);
     }
   }

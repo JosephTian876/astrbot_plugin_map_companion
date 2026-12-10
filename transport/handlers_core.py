@@ -62,6 +62,7 @@ _BODY_CALLS: dict[str, tuple[str, str]] = {
     "worlds_build_prompt": ("build_world_from_prompt", ""),
     "places_upsert": ("upsert_place", ""),
     "places_delete": ("delete_place", ""),
+    "places_calibrate": ("calibrate_world_places", "校准地标坐标失败："),
     "edges_upsert": ("upsert_edge", ""),
     "travel_start": ("start_travel", ""),
     "travel_arrive": ("arrive_travel", ""),

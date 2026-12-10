@@ -118,6 +118,7 @@ ROUTES: tuple[RouteSpec, ...] = (
     _r("/worlds/build-from-prompt", "POST", "worlds_build_prompt", "Conversational NL World Builder"),
     _r("/places/upsert", "POST", "places_upsert", "Create or update place node"),
     _r("/places/delete", "POST", "places_delete", "Delete place node"),
+    _r("/places/calibrate", "POST", "places_calibrate", "Geocode-calibrate real-world places via AMap"),
     _r("/edges/upsert", "POST", "edges_upsert", "Create or update transit edge"),
     _r("/travel/start", "POST", "travel_start", "Start deterministic commute"),
     _r("/travel/arrive", "POST", "travel_arrive", "Complete active commute"),
