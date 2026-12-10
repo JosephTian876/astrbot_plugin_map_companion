@@ -164,7 +164,12 @@ try:
         open_local_url_safely,
     )
     from .core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
-    from .core.map_service import MAP_SKILL_TOOL_NAMES, MapCompanionService
+    from .core.map_service import (
+        LEGACY_LLM_TOOL_TO_DOMAIN,
+        MAP_SKILL_TOOL_NAMES,
+        MapCompanionService,
+        resolve_canonical_llm_tool_name,
+    )
     from .core.performance_tuner import normalize_render_tier_id
     from .transport import http_router
     from .transport.http_core import (
@@ -189,7 +194,12 @@ except ImportError:
         open_local_url_safely,
     )
     from core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
-    from core.map_service import MAP_SKILL_TOOL_NAMES, MapCompanionService
+    from core.map_service import (
+        LEGACY_LLM_TOOL_TO_DOMAIN,
+        MAP_SKILL_TOOL_NAMES,
+        MapCompanionService,
+        resolve_canonical_llm_tool_name,
+    )
     from core.performance_tuner import normalize_render_tier_id
     from transport import http_router
     from transport.http_core import (
@@ -1054,8 +1064,20 @@ class MapCompanionPlugin(Star):
         for name in sorted(MAP_SKILL_TOOL_NAMES):
             await self._sync_single_llm_tool(name, name not in disabled)
 
-    #: Core cottage / world-authoring tools ALWAYS omitted from group chat LLM tool schemas.
+    #: Core world-authoring domain tools ALWAYS omitted from group chat LLM tool schemas.
     GROUP_GATED_CORE_TOOLS: tuple[str, ...] = (
+        "map_world_edit",
+    )
+    #: Write / paid-quota domain tools gated in group chat by default (opt-in via ``allow_group_world_mutations=True``).
+    GROUP_GATED_WORLD_MUTATION_TOOLS: tuple[str, ...] = (
+        "map_room_studio",
+    )
+    #: Full default group-gated domain tool set (ONLY ``map_observe`` remains open in group chat).
+    GROUP_GATED_AUTHORING_TOOLS: tuple[str, ...] = tuple(
+        sorted((*GROUP_GATED_CORE_TOOLS, *GROUP_GATED_WORLD_MUTATION_TOOLS))
+    )
+    #: Legacy 16-tool names still honored when internal helper methods are called directly.
+    _LEGACY_GROUP_GATED_CORE_TOOLS: frozenset[str] = frozenset({
         "map_apply_world_template",
         "map_cobuild_room",
         "map_cocreate_draft",
@@ -1064,20 +1086,15 @@ class MapCompanionPlugin(Star):
         "map_edit_indoor_layout",
         "map_generate_illustrated_map",
         "map_manage_wishlist",
-    )
-    #: Write / paid-quota map tools gated in group chat by default (opt-in via ``allow_group_world_mutations=True``).
-    GROUP_GATED_WORLD_MUTATION_TOOLS: tuple[str, ...] = (
+    })
+    _LEGACY_GROUP_GATED_MUTATION_TOOLS: frozenset[str] = frozenset({
         "map_add_landmark",
         "map_generate_scene_art",
         "map_manage_place_or_route",
         "map_move_to_place",
         "map_pin_memory",
         "map_plan_itinerary",
-    )
-    #: Full default group-gated tool set (core authoring + write/paid world mutation tools).
-    GROUP_GATED_AUTHORING_TOOLS: tuple[str, ...] = tuple(
-        sorted((*GROUP_GATED_CORE_TOOLS, *GROUP_GATED_WORLD_MUTATION_TOOLS))
-    )
+    })
     _GROUP_GATED_CORE_TOOL_SET: frozenset[str] = frozenset(GROUP_GATED_CORE_TOOLS)
     _GROUP_GATED_AUTHORING_TOOL_SET: frozenset[str] = frozenset(GROUP_GATED_AUTHORING_TOOLS)
 
@@ -1088,17 +1105,42 @@ class MapCompanionPlugin(Star):
 
     def _disabled_tool_message(self, tool_name: str) -> str | None:
         if self.service.is_llm_tool_disabled(tool_name):
+            canonical = resolve_canonical_llm_tool_name(tool_name)
             return (
-                f"地图工具「{tool_name}」目前已在「🧩 内置技能指南」中被用户关闭，"
+                f"地图工具「{canonical}」目前已在「🧩 内置技能指南」中被用户关闭，"
                 f"请先在地图页面打开该工具开关后再重试。"
             )
         return None
 
     def _group_scope_blocked_message(self, event: Any, tool_name: str) -> str | None:
-        if tool_name in self._effective_group_gated_tool_set() and self._detect_event_scope(event) == "group":
+        canonical = resolve_canonical_llm_tool_name(tool_name)
+        cfg = getattr(getattr(self, "service", None), "config", None)
+        allow_mutations = bool(cfg.get("allow_group_world_mutations", False)) if isinstance(cfg, Mapping) else False
+        is_core_gated = (
+            tool_name in self._GROUP_GATED_CORE_TOOL_SET
+            or tool_name in self._LEGACY_GROUP_GATED_CORE_TOOLS
+            or (tool_name in MAP_SKILL_TOOL_NAMES and canonical in self._GROUP_GATED_CORE_TOOL_SET)
+        )
+        is_mut_gated = (
+            is_core_gated
+            or tool_name in self._GROUP_GATED_AUTHORING_TOOL_SET
+            or tool_name in self._LEGACY_GROUP_GATED_MUTATION_TOOLS
+            or canonical in self._GROUP_GATED_AUTHORING_TOOL_SET
+        )
+        gated = is_core_gated if allow_mutations else is_mut_gated
+        if not gated:
+            return None
+        if self._detect_event_scope(event) == "group":
             return (
                 f"地图写/创作工具「{tool_name}」默认仅在私聊/主人模式下开放，"
                 "群聊中暂不可修改主人世界地标、行程、位置或消耗生图额度。"
+            )
+        if (
+            hasattr(event, "is_admin") or hasattr(event, "get_sender_id") or bool(getattr(event, "sender_id", ""))
+        ) and not self._is_owner_or_admin(event):
+            return (
+                f"地图写/创作工具「{tool_name}」仅限主人或 AstrBot 管理员私聊使用，"
+                "当前私聊会话仅开放只读空间查询。"
             )
         return None
 
@@ -1921,8 +1963,288 @@ class MapCompanionPlugin(Star):
         except Exception as exc:
             astrbot_logger.debug("Standalone ambient world context injection skipped: %s", exc)
 
-    # ------------------------------------ AstrBot LLM Tools (15 toggleable)
-    @filter.llm_tool(name="map_look_around")
+    # ---------------- AstrBot LLM Tools (3 consolidated high-cohesion domain tools)
+    @staticmethod
+    def _parse_tool_params_json(raw: str) -> tuple[dict[str, Any] | None, str | None]:
+        text = str(raw or "").strip()
+        if not text:
+            return {}, None
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed, None
+            if isinstance(parsed, list):
+                return {"operations": parsed}, None
+            return None, "params_json 必须是 JSON 对象或数组。"
+        except Exception as exc:
+            return None, f"params_json 解析失败：{exc}"
+
+    @filter.llm_tool(name="map_observe")
+    async def map_observe(
+        self,
+        event: AstrMessageEvent,
+        action: str = "look",
+        query: str = "",
+        target: str = "auto",
+        include_image: bool = True,
+        place_id: str = "",
+        room_id: str = "",
+    ) -> Any:
+        """只读观察陪伴地图与室内空间：环顾实景(look)、查周边/路线/天气(check)、查行程(itinerary)或回忆相册(memories|album)。
+
+        Args:
+            action(string): look|check|itinerary|memories|album。
+            query(string): 可选搜索词或 check 模式（nearby|route|weather|memories|album）。
+            target(string): look 目标：auto|room|map|both。
+            include_image(boolean): look 是否附带 JPEG 画面（默认 true）。
+            place_id(string): 指定地标 ID（留空当前）。
+            room_id(string): 指定房间 ID（留空当前）。
+        """
+        blocked = self._disabled_tool_message("map_observe")
+        if blocked:
+            return blocked
+        act = str(action or "look").strip().lower()
+        if act in ("look", "look_around"):
+            return await self.map_look_around(
+                event,
+                target=target,
+                include_image=include_image,
+                place_id=place_id,
+                room_id=room_id,
+            )
+        if act == "itinerary":
+            scope = self._effective_data_scope(self._resolve_access_scope(event))
+            summary = await self.service.build_text_summary(scope=scope)
+            out = {
+                "world_name": summary.get("world_name", ""),
+                "place_name": summary.get("place_name", ""),
+                "activity": summary.get("activity", ""),
+                "transit": summary.get("transit"),
+                "itinerary": summary.get("itinerary") or [],
+            }
+            return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        if act in ("memories", "album", "nearby", "route", "weather"):
+            return await self.map_check_world(event, query=query, mode=act)
+        if act == "check":
+            q_raw = str(query or "").strip()
+            q_low = q_raw.lower()
+            if q_low in ("nearby", "route", "weather", "memories", "album"):
+                return await self.map_check_world(event, query="", mode=q_low)
+            return await self.map_check_world(event, query=q_raw, mode="nearby")
+        return f"不支持的 map_observe 动作：{action}（可选 look | check | itinerary | memories | album）。"
+
+    @filter.llm_tool(name="map_room_studio")
+    async def map_room_studio(
+        self,
+        event: AstrMessageEvent,
+        action: str = "move",
+        params_json: str = "{}",
+        place_id: str = "",
+        room_id: str = "",
+        narration: str = "",
+        user_approved: bool = False,
+    ) -> Any:
+        """伙伴出行、室内共创、户型改造、L1-L3共创提案与此刻场景绘图的统一工作室（仅私聊）。
+
+        Args:
+            action(string): move|plan_itinerary|cobuild|edit_indoor|design_floorplan|cocreate_draft|generate_scene_art。
+            params_json(string): 动作 JSON 参数（move:place_name/room_name/transit_mode；cobuild:operations/style_mode；cocreate_draft:sub_action/domain/patch_json/topic/base_rev/title；generate_scene_art:custom_note/prompt_mode/send_to_user）。
+            place_id(string): 目标地标 ID（留空当前）。
+            room_id(string): 目标房间 ID（留空当前）。
+            narration(string): 温馨旁白（可选）。
+            user_approved(boolean): 用户明确同意大改时传 true。
+        """
+        blocked = self._disabled_tool_message("map_room_studio") or self._group_scope_blocked_message(
+            event, "map_room_studio"
+        )
+        if blocked:
+            return blocked
+        params, err = self._parse_tool_params_json(params_json)
+        if err is not None or params is None:
+            return err or "params_json 解析失败。"
+        act = str(action or "move").strip().lower()
+        eff_place_id = str(place_id or params.get("place_id") or "").strip()
+        eff_room_id = str(room_id or params.get("room_id") or "").strip()
+        eff_narration = str(narration or params.get("narration") or "").strip()
+        eff_approved = bool(user_approved or params.get("user_approved", False))
+
+        if act == "move":
+            return await self.map_move_to_place(
+                event,
+                place_name=str(params.get("place_name") or ""),
+                place_id=eff_place_id,
+                room_id=eff_room_id,
+                room_name=str(params.get("room_name") or ""),
+                transit_mode=str(params.get("transit_mode") or params.get("mode") or ""),
+                activity=str(params.get("activity") or ""),
+            )
+        if act == "plan_itinerary":
+            legs_raw = params.get("legs_json", params.get("legs", "[]"))
+            legs_str = legs_raw if isinstance(legs_raw, str) else json.dumps(legs_raw, ensure_ascii=False)
+            return await self.map_plan_itinerary(
+                event,
+                legs_json=legs_str,
+                clear_only=bool(params.get("clear_only", False)),
+            )
+        if act == "cobuild":
+            ops_raw = params.get("operations_json", params.get("operations", "[]"))
+            ops_str = ops_raw if isinstance(ops_raw, str) else json.dumps(ops_raw, ensure_ascii=False)
+            return await self.map_cobuild_room(
+                event,
+                operations_json=ops_str,
+                room_id=eff_room_id,
+                place_id=eff_place_id,
+                style_mode=str(params.get("style_mode") or ""),
+                narration=eff_narration,
+                user_approved=eff_approved,
+            )
+        if act == "edit_indoor":
+            sub_action = str(params.get("sub_action") or params.get("op") or params.get("action") or "").strip()
+            inner = {k: v for k, v in params.items() if k not in ("sub_action", "op", "action", "space_id", "place_id", "place_name")}
+            return await self.map_edit_indoor_layout(
+                event,
+                action=sub_action,
+                params_json=json.dumps(inner, ensure_ascii=False),
+                space_id=str(params.get("space_id") or ""),
+                place_id=eff_place_id,
+                place_name=str(params.get("place_name") or ""),
+            )
+        if act == "design_floorplan":
+            rooms_raw = params.get("rooms_json", params.get("rooms", "[]"))
+            rooms_str = rooms_raw if isinstance(rooms_raw, str) else json.dumps(rooms_raw, ensure_ascii=False)
+            return await self.map_design_floorplan(
+                event,
+                space_name=str(params.get("space_name") or params.get("name") or "室内空间"),
+                rooms_json=rooms_str,
+                description=str(params.get("description") or ""),
+                place_id=eff_place_id,
+                place_name=str(params.get("place_name") or ""),
+            )
+        if act == "cocreate_draft":
+            sub_action = str(params.get("sub_action") or params.get("action") or "help").strip()
+            patch_raw = params.get("patch_json", params.get("patch", "{}"))
+            patch_str = patch_raw if isinstance(patch_raw, str) else json.dumps(patch_raw, ensure_ascii=False)
+            return await self.map_cocreate_draft(
+                event,
+                action=sub_action,
+                domain=str(params.get("domain") or ""),
+                patch_json=patch_str,
+                topic=str(params.get("topic") or "overview"),
+                base_rev=int(params.get("base_rev") or 0),
+                title=str(params.get("title") or ""),
+                narration=eff_narration,
+                user_approved=eff_approved,
+            )
+        if act == "generate_scene_art":
+            return await self.map_generate_scene_art(
+                event,
+                custom_note=str(params.get("custom_note") or ""),
+                prompt_mode=str(params.get("prompt_mode") or "blend_scene"),
+                negative_prompt=str(params.get("negative_prompt") or ""),
+                nai_model_override=str(params.get("nai_model_override") or ""),
+                pin_to_place=bool(params.get("pin_to_place", True)),
+                send_to_user=bool(params.get("send_to_user", False)),
+                caption=str(params.get("caption") or ""),
+            )
+        return (
+            f"不支持的 map_room_studio 动作：{action}"
+            "（可选 move | plan_itinerary | cobuild | edit_indoor | design_floorplan | cocreate_draft | generate_scene_art）。"
+        )
+
+    @filter.llm_tool(name="map_world_edit")
+    async def map_world_edit(
+        self,
+        event: AstrMessageEvent,
+        action: str = "pin_memory",
+        params_json: str = "{}",
+        place_id: str = "",
+        room_id: str = "",
+    ) -> str:
+        """世界构筑、模板切换、地标路网、共同愿望清单、回忆封存与精绘底图编辑（仅私聊）。
+
+        Args:
+            action(string): create_world|apply_template|add_landmark|manage_place_or_route|manage_wishlist|pin_memory|generate_illustrated_map。
+            params_json(string): 动作 JSON 参数（pin_memory:kind/title/content/image_ref；add_landmark:name/city/lat/lng/category；apply_template:template_id；create_world:prompt/mode/theme_id；manage_wishlist:sub_action/place_name/note）。
+            place_id(string): 目标地标 ID（留空当前）。
+            room_id(string): 目标房间 ID（留空当前）。
+        """
+        blocked = self._disabled_tool_message("map_world_edit") or self._group_scope_blocked_message(
+            event, "map_world_edit"
+        )
+        if blocked:
+            return blocked
+        params, err = self._parse_tool_params_json(params_json)
+        if err is not None or params is None:
+            return err or "params_json 解析失败。"
+        act = str(action or "pin_memory").strip().lower()
+        eff_place_id = str(place_id or params.get("place_id") or "").strip()
+        eff_room_id = str(room_id or params.get("room_id") or "").strip()
+
+        if act == "create_world":
+            return await self.map_create_world(
+                event,
+                prompt=str(params.get("prompt") or ""),
+                mode=str(params.get("mode") or "auto"),
+                theme_id=str(params.get("theme_id") or "muji_paper"),
+            )
+        if act == "apply_template":
+            return await self.map_apply_world_template(
+                event,
+                template_id=str(params.get("template_id") or ""),
+            )
+        if act == "add_landmark":
+            return await self.map_add_landmark(
+                event,
+                name=str(params.get("name") or ""),
+                city=str(params.get("city") or ""),
+                lat=float(params.get("lat") or 0.0),
+                lng=float(params.get("lng") or 0.0),
+                category=str(params.get("category") or "landmark"),
+                description=str(params.get("description") or ""),
+            )
+        if act == "manage_place_or_route":
+            sub_act = str(params.get("sub_action") or params.get("op") or params.get("action") or "update_place").strip()
+            inner = {k: v for k, v in params.items() if k not in ("sub_action", "op", "action")}
+            if eff_place_id and "place_id" not in inner:
+                inner["place_id"] = eff_place_id
+            return await self.map_manage_place_or_route(
+                event,
+                action=sub_act,
+                params_json=json.dumps(inner, ensure_ascii=False),
+            )
+        if act == "manage_wishlist":
+            sub_act = str(params.get("sub_action") or params.get("op") or params.get("action") or "add").strip()
+            return await self.map_manage_wishlist(
+                event,
+                action=sub_act,
+                place_name=str(params.get("place_name") or params.get("name") or ""),
+                place_id=eff_place_id,
+                city=str(params.get("city") or ""),
+                note=str(params.get("note") or ""),
+            )
+        if act == "pin_memory":
+            return await self.map_pin_memory(
+                event,
+                kind=str(params.get("kind") or "memory"),
+                title=str(params.get("title") or ""),
+                content=str(params.get("content") or ""),
+                place_id=eff_place_id,
+                room_id=eff_room_id,
+                image_ref=str(params.get("image_ref") or ""),
+                visibility=str(params.get("visibility") or "private_pair"),
+            )
+        if act == "generate_illustrated_map":
+            return await self.map_generate_illustrated_map(
+                event,
+                target=str(params.get("target") or "indoor"),
+                style_hint=str(params.get("style_hint") or ""),
+            )
+        return (
+            f"不支持的 map_world_edit 动作：{action}"
+            "（可选 create_world | apply_template | add_landmark | manage_place_or_route | manage_wishlist | pin_memory | generate_illustrated_map）。"
+        )
+
+    # ---------------- Internal domain implementations (backed by the 3 tools above)
     async def map_look_around(
         self,
         event: AstrMessageEvent,
@@ -1963,7 +2285,6 @@ class MapCompanionPlugin(Star):
             )
         return MCPCallToolResult(content=contents)
 
-    @filter.llm_tool(name="map_cobuild_room")
     async def map_cobuild_room(
         self,
         event: AstrMessageEvent,
@@ -2013,7 +2334,6 @@ class MapCompanionPlugin(Star):
         diff_txt = "；".join(res.get("diff_summary") or []) or "已更新布置"
         return f"已完成房间共创（rev={res.get('layout_rev', 1)}，{res.get('gate', 'applied')}）：{diff_txt}。前端室内平面图已即时同步更新。"
 
-    @filter.llm_tool(name="map_pin_memory")
     async def map_pin_memory(
         self,
         event: AstrMessageEvent,
@@ -2126,7 +2446,6 @@ class MapCompanionPlugin(Star):
         except (ValueError, KeyError, RuntimeError) as exc:
             return f"封存地图回忆失败：{exc}"
 
-    @filter.llm_tool(name="map_check_world")
     async def map_check_world(
         self,
         event: AstrMessageEvent,
@@ -2150,7 +2469,6 @@ class MapCompanionPlugin(Star):
         )
         return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
 
-    @filter.llm_tool(name="map_apply_world_template")
     async def map_apply_world_template(self, event: AstrMessageEvent, template_id: str) -> str:
         """切换陪伴地图的世界模板（7 套零成本通用模板：现代暖光公寓、都市复式 Loft、江南古风雅院、青春校园与街区、海滨度假小屋、奇幻星象塔楼、移动陆行舰 · 大陆巡航）。
 
@@ -2172,7 +2490,6 @@ class MapCompanionPlugin(Star):
             f"{res['rooms_created']} 间室内房间），前端地图与室内平面图已即时刷新。"
         )
 
-    @filter.llm_tool(name="map_edit_indoor_layout")
     async def map_edit_indoor_layout(
         self,
         event: AstrMessageEvent,
@@ -2224,7 +2541,6 @@ class MapCompanionPlugin(Star):
             f"当前共 {len(floors)} 个楼层、{len(rooms)} 间房间，前端室内平面图已即时同步。"
         )
 
-    @filter.llm_tool(name="map_design_floorplan")
     async def map_design_floorplan(
         self,
         event: AstrMessageEvent,
@@ -2264,7 +2580,6 @@ class MapCompanionPlugin(Star):
             f"已绑定至地标「{res['place_name']}」并同步展示在室内平面图页面。"
         )
 
-    @filter.llm_tool(name="map_add_landmark")
     async def map_add_landmark(
         self,
         event: AstrMessageEvent,
@@ -2304,7 +2619,6 @@ class MapCompanionPlugin(Star):
         p = res["place"]
         return f"已在当前世界新增地标「{p['name']}」（{p['city']} · {p['kind']}），并已自动规划通行路线。"
 
-    @filter.llm_tool(name="map_generate_illustrated_map")
     async def map_generate_illustrated_map(
         self,
         event: AstrMessageEvent,
@@ -2331,7 +2645,6 @@ class MapCompanionPlugin(Star):
             return str(res.get("message") or "当前暂未检测到已启用的生图后端，请先配置生图服务或使用矢量手绘模式。")
         return str(res.get("message") or "已生成并切换为 AI 精绘底图。")
 
-    @filter.llm_tool(name="map_create_world")
     async def map_create_world(
         self,
         event: AstrMessageEvent,
@@ -2363,7 +2676,6 @@ class MapCompanionPlugin(Star):
             or f"已根据描述创建并进入新世界「{world.get('name', '新世界')}」（模式：{world.get('mode', mode)}）。"
         )
 
-    @filter.llm_tool(name="map_plan_itinerary")
     async def map_plan_itinerary(
         self,
         event: AstrMessageEvent,
@@ -2394,7 +2706,6 @@ class MapCompanionPlugin(Star):
         summary = " → ".join(f"{l.get('place_name', l.get('place_id'))}({l.get('transit_mode', 'walk')})" for l in legs)
         return f"已为伙伴排好共 {len(legs)} 站自主行程：{summary}。到点后将自动发起真实通勤。"
 
-    @filter.llm_tool(name="map_move_to_place")
     async def map_move_to_place(
         self,
         event: AstrMessageEvent,
@@ -2495,7 +2806,6 @@ class MapCompanionPlugin(Star):
             return f"伙伴目前已经在「{target.name}」了。"
         return "未能匹配到当前世界的地标或室内房间，请确认名称或先使用 map_add_landmark 新增地标。"
 
-    @filter.llm_tool(name="map_manage_place_or_route")
     async def map_manage_place_or_route(
         self,
         event: AstrMessageEvent,
@@ -2539,7 +2849,6 @@ class MapCompanionPlugin(Star):
             return f"执行地标/路线操作失败：{exc}"
         return f"不支持的操作类型：{action}（可选 update_place / delete_place / upsert_edge）。"
 
-    @filter.llm_tool(name="map_generate_scene_art")
     async def map_generate_scene_art(
         self,
         event: AstrMessageEvent,
@@ -2634,7 +2943,6 @@ class MapCompanionPlugin(Star):
             return f"{base_msg}（已保存在地点照片钉与手账中，当前未能直发聊天：{delivery_res.get('reason') or '未连接发图通道'}。）"
         return base_msg
 
-    @filter.llm_tool(name="map_manage_wishlist")
     async def map_manage_wishlist(
         self,
         event: AstrMessageEvent,
@@ -2687,7 +2995,6 @@ class MapCompanionPlugin(Star):
             return f"共同愿望清单（共 {len(items)} 处，想去 {res.get('want_count', 0)} · 已打卡 {res.get('visited_count', 0)}）：\n" + "\n".join(lines)
         return str(res.get("message") or "已更新共同愿望清单。")
 
-    @filter.llm_tool(name="map_cocreate_draft")
     async def map_cocreate_draft(
         self,
         event: AstrMessageEvent,

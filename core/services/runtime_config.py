@@ -54,7 +54,10 @@ from .common import (
     CHAT_FIRST_SKILL_TOOL_NAMES,
     COMPANION_CORE_TOOL_NAMES,
     DEFAULT_COMPANION_DISABLED_TOOLS,
+    LEGACY_LLM_TOOL_TO_DOMAIN,
     UPDATABLE_SETTING_KEYS,
+    normalize_disabled_llm_tools,
+    resolve_canonical_llm_tool_name,
 )
 from .state_snapshot import StateSnapshotMixin
 from .role_scope import role_scoped
@@ -519,10 +522,7 @@ class RuntimeConfigService(StateSnapshotMixin):
             elif key == "companion_dashboard_url":
                 validated_updates[key] = self._validate_avatar_url(value)
             elif key == "disabled_llm_tools":
-                raw_tools = value if isinstance(value, (list, tuple, set)) else []
-                validated_updates[key] = sorted(
-                    {str(t).strip() for t in raw_tools if str(t).strip() in MAP_SKILL_TOOL_NAMES}
-                )
+                validated_updates[key] = normalize_disabled_llm_tools(value)
             elif key == "ui_theme":
                 validated_updates[key] = normalize_ui_theme(value, default="dawn")
             elif key == "custom_image_api_url":
@@ -846,16 +846,11 @@ class RuntimeConfigService(StateSnapshotMixin):
     # ---------------------------------------- Skill Tool Toggles (world-architect)
     def _get_persisted_disabled_llm_tools(self) -> set[str]:
         """Return ONLY user-persisted disabled LLM tools (without transient render_tier overlay)."""
-        raw = self.config.get("disabled_llm_tools")
-        return (
-            {str(t).strip() for t in raw if str(t).strip() in MAP_SKILL_TOOL_NAMES}
-            if isinstance(raw, (list, tuple, set))
-            else set()
-        )
+        return set(normalize_disabled_llm_tools(self.config.get("disabled_llm_tools")))
 
     def get_disabled_llm_tools(self) -> list[str]:
         disabled = self._get_persisted_disabled_llm_tools()
-        # In pure-text QQ-only mode, auto-narrow exposed LLM tools to the 4 chat-first tools
+        # In pure-text QQ-only mode, auto-narrow exposed LLM tools to the chat-first domain tools
         # (preserving any explicit user disable outside the default companion preset).
         if normalize_render_tier(self.config.get("render_tier", "auto")) == "text":
             user_extra_disabled = disabled - set(DEFAULT_COMPANION_DISABLED_TOOLS)
@@ -863,7 +858,8 @@ class RuntimeConfigService(StateSnapshotMixin):
         return sorted(disabled)
 
     def is_llm_tool_disabled(self, tool_name: str) -> bool:
-        return str(tool_name or "").strip() in set(self.get_disabled_llm_tools())
+        canonical = resolve_canonical_llm_tool_name(tool_name)
+        return canonical in set(self.get_disabled_llm_tools())
 
     def get_skill_tools_status(self) -> dict[str, Any]:
         disabled = set(self.get_disabled_llm_tools())
@@ -890,9 +886,10 @@ class RuntimeConfigService(StateSnapshotMixin):
         return {
             "ok": True,
             "skill_name": "world-architect",
-            "skill_title": "世界架构师与共创技能（5+1 精简默认 · world-architect）",
+            "skill_title": "世界架构师与共创技能（3 域精简架构 · world-architect）",
             "preset": preset,
             "core_tool_names": sorted(COMPANION_CORE_TOOL_NAMES),
+            "legacy_tool_map": dict(LEGACY_LLM_TOOL_TO_DOMAIN),
             "total": len(tools),
             "enabled_count": enabled_count,
             "disabled_llm_tools": sorted(disabled),
@@ -900,7 +897,7 @@ class RuntimeConfigService(StateSnapshotMixin):
         }
 
     async def toggle_skill_tools(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Toggle one tool or apply a batch preset ('companion' | 'architect' | 'all' | 'basic' | 'text' | explicit)."""
+        """Toggle one tool or apply a batch preset ('companion' | 'architect' | 'all' | 'basic' | 'text' | 'readonly' | explicit)."""
         req = dict(payload or {})
         prev_effective = set(self.get_disabled_llm_tools())
         persisted = self._get_persisted_disabled_llm_tools()
@@ -922,16 +919,19 @@ class RuntimeConfigService(StateSnapshotMixin):
             next_persisted = set(MAP_SKILL_TOOL_NAMES - CHAT_FIRST_SKILL_TOOL_NAMES)
             toggled_names |= (persisted ^ next_persisted)
             persisted = next_persisted
+        elif preset == "readonly":
+            next_persisted = set(MAP_SKILL_TOOL_NAMES - {"map_observe"})
+            toggled_names |= (persisted ^ next_persisted)
+            persisted = next_persisted
         elif isinstance(req.get("disabled_llm_tools"), (list, tuple, set)):
-            next_persisted = {
-                str(t).strip() for t in req["disabled_llm_tools"] if str(t).strip() in MAP_SKILL_TOOL_NAMES
-            }
+            next_persisted = set(normalize_disabled_llm_tools(req["disabled_llm_tools"]))
             toggled_names |= (persisted ^ next_persisted)
             persisted = next_persisted
         else:
-            tname = str(req.get("tool_name") or req.get("name") or "").strip()
+            raw_tname = str(req.get("tool_name") or req.get("name") or "").strip()
+            tname = resolve_canonical_llm_tool_name(raw_tname)
             if tname not in MAP_SKILL_TOOL_NAMES:
-                raise ValueError(f"未知的地图技能工具：{tname}")
+                raise ValueError(f"未知的地图技能工具：{raw_tname}")
             if "enabled" in req:
                 want_enabled = bool(req["enabled"])
             else:

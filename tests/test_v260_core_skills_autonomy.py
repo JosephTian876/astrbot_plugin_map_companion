@@ -229,10 +229,10 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
         expected_total = len(MAP_SKILL_TOOLS)
         expected_basic = len(BASIC_SKILL_TOOL_NAMES)
         expected_companion = len(COMPANION_CORE_TOOL_NAMES)
-        self.assertEqual(expected_total, 16)
-        self.assertEqual(expected_companion, 6)
+        self.assertEqual(expected_total, 3)
+        self.assertEqual(expected_companion, 3)
 
-        # 1. GET /api/skills/tools returns 5+1 slim companion default (6 enabled, 10 architect tools disabled)
+        # 1. GET /api/skills/tools returns 3 consolidated domain tools
         r_list = await self.client.get("/api/skills/tools")
         self.assertEqual(r_list.status, 200)
         d_list = (await r_list.json())["data"]
@@ -240,22 +240,22 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
         self.assertEqual(d_list["enabled_count"], expected_companion)
         self.assertEqual(d_list["preset"], "companion")
 
-        # 1b. Switch to 'all' preset -> all 16 tools enabled
+        # 1b. Switch to 'all' preset -> all 3 domain tools enabled
         r_unlock = await self.client.post("/api/skills/tools/toggle", json={"preset": "all"})
         self.assertEqual(r_unlock.status, 200)
         self.assertEqual((await r_unlock.json())["data"]["enabled_count"], expected_total)
 
-        # 2. Disable a single tool via POST /api/skills/tools/toggle
+        # 2. Disable a single tool via POST /api/skills/tools/toggle (legacy alias maps cleanly to domain tool)
         r_off = await self.client.post(
             "/api/skills/tools/toggle",
-            json={"tool_name": "map_create_world", "enabled": False},
+            json={"tool_name": "map_world_edit", "enabled": False},
         )
         self.assertEqual(r_off.status, 200)
         d_off = (await r_off.json())["data"]
         self.assertEqual(d_off["enabled_count"], expected_total - 1)
-        self.assertIn("map_create_world", d_off["disabled_llm_tools"])
-        self.assertIn(("map_create_world", False), self.synced_tools)
-        self.assertIn("map_create_world", self.persisted_cfg.get("disabled_llm_tools", []))
+        self.assertIn("map_world_edit", d_off["disabled_llm_tools"])
+        self.assertIn(("map_world_edit", False), self.synced_tools)
+        self.assertIn("map_world_edit", self.persisted_cfg.get("disabled_llm_tools", []))
 
         # 3. Apply 'basic' preset -> only basic tools enabled
         r_basic = await self.client.post("/api/skills/tools/toggle", json={"preset": "basic"})
@@ -263,7 +263,7 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
         d_basic = (await r_basic.json())["data"]
         self.assertEqual(d_basic["enabled_count"], expected_basic)
 
-        # 3b. Apply 'companion' preset -> back to 5+1 (6 tools)
+        # 3b. Apply 'companion' preset -> back to 3 core domain tools
         r_comp = await self.client.post("/api/skills/tools/toggle", json={"preset": "companion"})
         self.assertEqual(r_comp.status, 200)
         self.assertEqual((await r_comp.json())["data"]["enabled_count"], expected_companion)
@@ -275,7 +275,7 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
         self.assertEqual(d_all["enabled_count"], expected_total)
         self.assertEqual(d_all["disabled_llm_tools"], [])
 
-        # 5. Verify MapCompanionPlugin live context sync + runtime guard for all 10 tools
+        # 5. Verify MapCompanionPlugin live context sync + runtime guard
         import main as plugin_main
 
         ctx_events: list[tuple[str, str]] = []
@@ -290,13 +290,13 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
             async def deactivate_llm_tool_async(self, name: str) -> None:
                 ctx_events.append(("deactivate", name))
 
-        fake_host_cfg: dict[str, Any] = {"disabled_llm_tools": ["map_create_world"]}
+        fake_host_cfg: dict[str, Any] = {"disabled_llm_tools": ["map_world_edit"]}
         with patch.object(plugin_main.StarTools, "get_data_dir", return_value=str(self.tmp_dir / "p_data")):
             plugin = plugin_main.MapCompanionPlugin(context=_FakeCtx(), config=fake_host_cfg)
         try:
             await plugin._sync_all_llm_tools()
-            self.assertIn(("deactivate", "map_create_world"), ctx_events)
-            self.assertIn(("activate", "map_plan_itinerary"), ctx_events)
+            self.assertIn(("deactivate", "map_world_edit"), ctx_events)
+            self.assertIn(("activate", "map_room_studio"), ctx_events)
 
             from types import SimpleNamespace
             dummy_ev = SimpleNamespace(message_str="", plain_result=lambda text: text)
@@ -306,7 +306,7 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
             self.assertIn("关闭", blocked_msg)
 
             # Re-enable and invoke new wish-fulfillment tools cleanly
-            await plugin.service.toggle_skill_tools({"tool_name": "map_create_world", "enabled": True})
+            await plugin.service.toggle_skill_tools({"tool_name": "map_world_edit", "enabled": True})
             out_itin = await plugin.map_plan_itinerary(dummy_ev, "[]")
             self.assertTrue("行程" in out_itin or "站" in out_itin)
             out_move = await plugin.map_move_to_place(dummy_ev, place_name="咖啡")

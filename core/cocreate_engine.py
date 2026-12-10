@@ -103,10 +103,11 @@ CREATE INDEX IF NOT EXISTS idx_cocreate_ledger_world_rev
 # Single-source progressive topic guides (each strictly compact <450 tokens; returned on demand!)
 TOPIC_GUIDES: dict[str, str] = {
     "overview": (
-        "【陪伴地图共创与进阶速查】常用 5 核心工具直接可用：map_look_around（视野）、map_check_world（查世界/天气/距离/回忆）、"
-        "map_move_to_place（通勤/进房）、map_cobuild_room（原子室内共创）、map_pin_memory（封存回忆/照片）。"
-        "其余 L1 便利贴与故事线、L2 专属主题配色与氛围粒子、L3 安全小组件与温柔小机关，以及建世界/户型/行程/生图/愿望单，"
-        "全部通过 map_cocreate_draft 统一发起！传 action='help', topic='theme|widget|rule|sticky|story|floorplan|world|itinerary|art|wishlist' 获取精准参数配方。"
+        "【陪伴地图 3 域工具与共创速查】3 个高内聚域工具覆盖全部能力："
+        "1) map_observe(action='look|check|itinerary|memories|album') 只读感知与查询（群聊安全）；"
+        "2) map_room_studio(action='move|plan_itinerary|cobuild|edit_indoor|design_floorplan|cocreate_draft|generate_scene_art') 出行、室内共创、L1-L3 共创提案与生图；"
+        "3) map_world_edit(action='create_world|apply_template|add_landmark|manage_place_or_route|manage_wishlist|pin_memory|generate_illustrated_map') 世界构筑、地标路网与回忆封存。"
+        "调 map_room_studio(action='cocreate_draft', params_json='{\"sub_action\":\"help\",\"topic\":\"theme|widget|rule|sticky|story|floorplan|world|itinerary|art|wishlist\"}') 可按需拉取精准参数配方。"
     ),
     "theme": (
         "【L2 主题配色与氛围配方】使用 map_cocreate_draft(action='propose', domain='theme', patch_json=...)："

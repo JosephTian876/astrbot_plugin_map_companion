@@ -162,7 +162,7 @@ def test_ast_main_service_and_webserver_attributes_exist(tmp_path: Path) -> None
 async def test_map_pin_memory_group_gate_and_cross_place_isolation(tmp_path: Path) -> None:
     plugin = _make_plugin_for_tests(tmp_path)
     try:
-        assert "map_pin_memory" in map_main.MapCompanionPlugin.GROUP_GATED_AUTHORING_TOOLS
+        assert "map_world_edit" in map_main.MapCompanionPlugin.GROUP_GATED_AUTHORING_TOOLS
         grp_ev = SimpleNamespace(
             is_private_chat=lambda: False,
             get_sender_id=lambda: "u_other",
@@ -177,6 +177,7 @@ async def test_map_pin_memory_group_gate_and_cross_place_isolation(tmp_path: Pat
         other_place = next(p for p in all_places if p.place_id != current_place.place_id)
         priv_ev = SimpleNamespace(
             is_private_chat=lambda: True,
+            is_admin=lambda: True,
             get_sender_id=lambda: "u_owner",
             get_group_id=lambda: "",
         )

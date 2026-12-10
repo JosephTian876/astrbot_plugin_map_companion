@@ -601,65 +601,57 @@ async def test_s1_p1_6_and_p1_7_render_tier_tool_sync_toggle_and_group_mutation_
         sync_calls: dict[str, bool] = {}
         svc.attach_hooks(llm_tool_sync_fn=lambda name, enabled: sync_calls.__setitem__(name, bool(enabled)))
 
-        # Switching to text tier triggers _llm_tool_sync_fn for all 16 tools
+        # Switching to text tier triggers _llm_tool_sync_fn for all 3 consolidated domain tools
         await svc.update_settings({"render_tier": "text"})
-        assert len(sync_calls) == 16
-        assert sync_calls["map_generate_scene_art"] is True  # chat-first tool stays enabled
-        assert sync_calls["map_cobuild_room"] is False  # non-chat-first core tool narrowed off in text tier
+        assert len(sync_calls) == 3
+        assert sync_calls["map_observe"] is True
+        assert sync_calls["map_room_studio"] is True  # chat-first tool stays enabled
+        assert sync_calls["map_world_edit"] is False  # world-edit narrowed off in text tier
 
         # Toggling another tool while in text tier MUST NOT persist text-tier disabled tools!
-        await svc.toggle_skill_tools({"tool_name": "map_look_around", "enabled": False})
+        await svc.toggle_skill_tools({"tool_name": "map_observe", "enabled": False})
         await svc.update_settings({"render_tier": "full"})
         disabled_after_full = set(svc.get_disabled_llm_tools())
-        assert "map_look_around" in disabled_after_full
-        assert "map_cobuild_room" not in disabled_after_full
+        assert "map_observe" in disabled_after_full
+        assert "map_world_edit" not in disabled_after_full
 
-        # Group mutation gate default False blocks 5 mutation/paid tools; True unlocks them
+        # Group mutation gate default False blocks map_room_studio & map_world_edit; True unlocks map_room_studio
         import main as map_main
 
         assert svc.config.get("allow_group_world_mutations") is False
-        for tool_name in (
-            "map_add_landmark",
-            "map_generate_scene_art",
-            "map_manage_place_or_route",
-            "map_move_to_place",
-            "map_plan_itinerary",
-        ):
+        for tool_name in ("map_room_studio", "map_world_edit"):
             assert tool_name in map_main.MapCompanionPlugin.GROUP_GATED_AUTHORING_TOOLS
 
         fake_plugin = map_main.MapCompanionPlugin.__new__(map_main.MapCompanionPlugin)
         fake_plugin.service = svc
+        await svc.toggle_skill_tools({"tool_name": "map_observe", "enabled": True})
         fake_req = SimpleNamespace(
             func_tool=SimpleNamespace(
                 tools=[
-                    SimpleNamespace(name="map_check_world"),
-                    SimpleNamespace(name="map_move_to_place"),
-                    SimpleNamespace(name="map_generate_scene_art"),
-                    SimpleNamespace(name="map_look_around"),
+                    SimpleNamespace(name="map_world_edit"),
+                    SimpleNamespace(name="map_room_studio"),
+                    SimpleNamespace(name="map_observe"),
                 ]
             )
         )
         fake_plugin._apply_scope_tool_gating(fake_req, scope="group")
         kept = {t.name for t in fake_req.func_tool.tools}
-        assert "map_check_world" in kept
-        assert "map_move_to_place" not in kept
-        assert "map_generate_scene_art" not in kept
-        assert "map_look_around" not in kept  # disabled tool also filtered!
+        assert kept == {"map_observe"}
 
-        # Enabling allow_group_world_mutations unlocks enabled mutation tools in group
-        await svc.toggle_skill_tools({"tool_name": "map_add_landmark", "enabled": True})
+        # Enabling allow_group_world_mutations unlocks map_room_studio in group while keeping map_world_edit core-gated
         await svc.update_settings({"allow_group_world_mutations": True})
         fake_req2 = SimpleNamespace(
             func_tool=SimpleNamespace(
                 tools=[
-                    SimpleNamespace(name="map_move_to_place"),
-                    SimpleNamespace(name="map_add_landmark"),
+                    SimpleNamespace(name="map_world_edit"),
+                    SimpleNamespace(name="map_room_studio"),
+                    SimpleNamespace(name="map_observe"),
                 ]
             )
         )
         fake_plugin._apply_scope_tool_gating(fake_req2, scope="group")
         kept2 = {t.name for t in fake_req2.func_tool.tools}
-        assert kept2 == {"map_move_to_place", "map_add_landmark"}
+        assert kept2 == {"map_observe", "map_room_studio"}
     finally:
         svc.close()
 
