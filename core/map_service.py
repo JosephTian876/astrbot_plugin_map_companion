@@ -227,6 +227,7 @@ class MapCompanionService(
             proxy_url=str(self.config.get("proxy_url") or ""),
             proxy_bypass_domains=self.config.get("proxy_bypass_domains"),
             amap_key=str(self.config.get("amap_js_key") or ""),
+            amap_security_code=str(self.config.get("amap_security_code") or ""),
             enable_online_routing=bool(self.config.get("enable_online_routing", True)),
             storage=self.storage,
             assets_dir=self.assets_dir,

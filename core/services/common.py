@@ -356,6 +356,8 @@ UPDATABLE_SETTING_KEYS: frozenset[str] = frozenset({
     "role_timezone_mode",
     "google_3d_monthly_cap",
     "china_provider",
+    "amap_js_key",
+    "amap_security_code",
     "proxy_url",
     "proxy_bypass_domains",
     "http_proxy",

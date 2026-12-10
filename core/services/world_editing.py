@@ -317,9 +317,36 @@ class WorldEditingMixin(MapServiceBase):
         _, world, presence, current_place = self.resolve_active_context(world_id=world_id)
         existing_places = self.storage.list_places(world.world_id)
 
-        eff_lat = float(lat) if (lat or lng) else float(current_place.lat) + 0.012
-        eff_lng = float(lng) if (lat or lng) else float(current_place.lng) + 0.015
-        eff_city = (city or "").strip() or current_place.city or world.name
+        eff_city = (city or "").strip() or current_place.city or (
+            (world.default_city or {}).get("name") if isinstance(world.default_city, Mapping) else ""
+        ) or world.name
+        if lat or lng:
+            eff_lat = float(lat)
+            eff_lng = float(lng)
+        elif world.mode == "real":
+            eff_lat = float(current_place.lat) + 0.012
+            eff_lng = float(current_place.lng) + 0.015
+            try:
+                hits = await self.geo_gateway.search_poi(
+                    clean_name,
+                    city=eff_city if eff_city not in ("你的城市", "未知", "晨光海滨城") else "",
+                    lat=float(current_place.lat),
+                    lng=float(current_place.lng),
+                    limit=2,
+                    mode="all",
+                )
+                for h in hits:
+                    if str(h.get("source") or "") in ("amap_direct", "amap_server_proxy", "nominatim", "photon"):
+                        eff_lat = float(h["lat"])
+                        eff_lng = float(h["lng"])
+                        if not (city or "").strip() and h.get("city"):
+                            eff_city = str(h["city"]).strip()
+                        break
+            except Exception:
+                pass
+        else:
+            eff_lat = float(current_place.lat) + 0.012
+            eff_lng = float(current_place.lng) + 0.015
 
         # Find a clean, non-overlapping canvas coordinate
         idx = len(existing_places)
@@ -386,14 +413,95 @@ class WorldEditingMixin(MapServiceBase):
 
     def upsert_place(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         world_id = str(payload.get("world_id") or "").strip()
+        role_id_hint = payload.get("role_id")
         if not world_id:
-            _, world, _, _ = self.resolve_active_context(payload.get("role_id"))
+            _, world, _, _ = self.resolve_active_context(role_id_hint)
             world_id = world.world_id
         place_raw = payload.get("place") if isinstance(payload.get("place"), Mapping) else payload
-        place = PlaceNode.from_dict(place_raw, default_world_id=world_id)
+        pid = str(place_raw.get("place_id") or place_raw.get("id") or "").strip()
+        prev = self.storage.get_place(world_id, pid) if pid else None
+        merged_raw = {**prev.to_dict(), **dict(place_raw)} if prev is not None else dict(place_raw)
+        place = PlaceNode.from_dict(merged_raw, default_world_id=world_id)
         self.storage.upsert_place(place)
+
+        coords_moved = prev is not None and (
+            abs(float(prev.lat) - float(place.lat)) > 1e-7
+            or abs(float(prev.lng) - float(place.lng)) > 1e-7
+        )
+        canvas_moved = prev is not None and (
+            abs(float(prev.canvas_x) - float(place.canvas_x)) > 1e-5
+            or abs(float(prev.canvas_y) - float(place.canvas_y)) > 1e-5
+        )
         edges = self.storage.list_edges(world_id)
-        return {"place": place.to_dict(), "edges": [e.to_dict() for e in edges]}
+        if coords_moved and edges:
+            places_by_id = {p.place_id: p for p in self.storage.list_places(world_id)}
+            updated_edges: list[TransitEdge] = []
+            for edge in edges:
+                if edge.from_place_id == place.place_id or edge.to_place_id == place.place_id:
+                    p_from = places_by_id.get(edge.from_place_id)
+                    p_to = places_by_id.get(edge.to_place_id)
+                    if p_from is not None and p_to is not None:
+                        dist_km = round(haversine_km(p_from.lat, p_from.lng, p_to.lat, p_to.lng), 2)
+                        dur_min = round(
+                            self.routing_engine.estimate_duration_min(dist_km, edge.mode),
+                            1,
+                        )
+                        edge = replace(
+                            edge,
+                            distance_km=dist_km,
+                            duration_min=dur_min,
+                            waypoints=[],
+                        )
+                        self.storage.upsert_edge(edge)
+                updated_edges.append(edge)
+            edges = updated_edges
+
+        out: dict[str, Any] = {
+            "place": place.to_dict(),
+            "edges": [e.to_dict() for e in edges],
+        }
+        if coords_moved or canvas_moved or prev is None:
+            try:
+                _rid, world, presence, cur_place = self.resolve_active_context(role_id_hint, world_id)
+                if (
+                    coords_moved
+                    and presence.world_id == world_id
+                    and presence.current_place_id == place.place_id
+                    and presence.state != "commuting"
+                ):
+                    presence = self.storage.upsert_presence(
+                        replace(
+                            presence,
+                            current_lat=place.lat,
+                            current_lng=place.lng,
+                            updated_at=utc_now_iso(),
+                        )
+                    )
+                    cur_place = place
+                snap = self._build_snapshot_sync(
+                    world=world,
+                    presence=presence,
+                    place=cur_place,
+                    scope_kind=self._normalize_scope(payload),
+                )
+                all_places = [p.to_dict() for p in self.storage.list_places(world_id)]
+                snap_dict = snap.to_dict()
+                pres_dict = presence.to_dict()
+                out["presence"] = pres_dict
+                out["scene_snapshot"] = snap_dict
+                out["places"] = all_places
+                self._schedule_broadcast(
+                    "scene_update",
+                    {
+                        "scene_snapshot": snap_dict,
+                        "presence": pres_dict,
+                        "places": all_places,
+                        "edges": out["edges"],
+                    },
+                )
+            except Exception:
+                pass
+        return out
 
     def delete_place(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         world_id = str(payload.get("world_id") or "").strip()

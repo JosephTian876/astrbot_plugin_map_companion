@@ -11,7 +11,7 @@
 
 import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
 import { formatJourneyProgress, isPlaceUndiscovered } from "./journey-planner.js";
-import { createMultiTouchController } from "./map-mobile-gestures.js";
+import { attachTier0PlaceDrag, createMultiTouchController } from "./map-mobile-gestures.js";
 import { isDistanceArcVisible, isEdgeOnDemandVisible } from "./route-geometry.js";
 
 const DEG = Math.PI / 180;
@@ -153,6 +153,7 @@ export class MapTier0Canvas {
 
     this._dragging = false;
     this._dragMoved = false;
+    this._draggingPlace = null;
     this._lastX = 0;
     this._lastY = 0;
     this._hitTargets = [];
@@ -286,6 +287,9 @@ export class MapTier0Canvas {
         this.centerLat = this.targetLat;
       }
     };
+    this._tier0DragCleanup?.();
+    this._tier0DragCleanup = attachTier0PlaceDrag(el, this);
+
     this._gestureCleanup?.();
     this._gestureCleanup = createMultiTouchController(el, {
       onPan: (dx, dy) => applyPanDelta(dx, dy, true),
@@ -753,6 +757,14 @@ export class MapTier0Canvas {
     const x = this.width * 0.5 + (lng - this.centerLng) * scale * cosLat;
     const y = this.height * 0.5 - (lat - this.centerLat) * scale;
     return { x, y };
+  }
+
+  _unprojectCity(x, y) {
+    const scale = (256 * Math.pow(2, this.zoom)) / 360;
+    const cosLat = Math.max(0.25, Math.cos(this.centerLat * DEG));
+    const lng = clamp(this.centerLng + (x - this.width * 0.5) / (scale * cosLat), -180, 180);
+    const lat = clamp(this.centerLat - (y - this.height * 0.5) / scale, -85, 85);
+    return { lat, lng };
   }
 
   _renderCity(ctx, pal, dt) {

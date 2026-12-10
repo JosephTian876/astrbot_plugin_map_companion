@@ -479,6 +479,11 @@
               <div class="mc-ge-orbit-hint" aria-hidden="true">右键 / Shift+拖动旋转俯仰 · 滚轮缩放</div>
             </div>
 
+            <div class="mc-custom-edit-banner mc-world-edit-banner" id="world-edit-banner">
+              <span id="world-edit-hint">✏️ 地标拖拽编辑模式：拖动任意地标或居所调整位置，松手自动保存</span>
+              <button type="button" class="mc-btn mc-btn-sm" id="btn-exit-world-edit" style="background: rgba(255,255,255,0.18); color: var(--mc-on-solid); border-color: rgba(255,255,255,0.4);">完成编辑</button>
+            </div>
+
             <div class="mc-google-attrib" id="google-3d-attrib">Map data © Google Photorealistic 3D Tiles</div>
           </div>
 
@@ -558,6 +563,7 @@
             <button type="button" class="mc-fab-btn is-active" id="fab-trails" title="显示或隐藏交通足迹弧线"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><circle cx="5.5" cy="18" r="2"/><circle cx="18.5" cy="6" r="2"/><path d="M7.5 18h4a3.5 3.5 0 0 0 0-7h-1a3.5 3.5 0 0 1 0-7h6"/></svg> 足迹</button>
             <button type="button" class="mc-fab-btn is-active" id="fab-fog" title="切换认知迷雾覆盖"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M4 9h14M6 13h14M3.5 17h12"/></svg> 迷雾</button>
             <button type="button" class="mc-fab-btn is-active" id="fab-photos" title="显示或隐藏地点照片钉"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M4 8.5h3l1.6-2.5h6.8L17 8.5h3a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18v-8A1.5 1.5 0 0 1 4 8.5Z"/><circle cx="12" cy="13.8" r="3.2"/></svg> 照片</button>
+            <button type="button" class="mc-fab-btn" id="fab-drag-edit" title="开启或退出地标与居所拖拽编辑"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M12 3v18M3 12h18M8 7l4-4 4 4M8 17l4 4 4-4M7 8l-4 4 4 4M17 8l4 4-4 4"/></svg> 拖移</button>
             <button type="button" class="mc-fab-btn mc-fab-indoor" id="fab-indoor" hidden title="推门进入当前地点的室内空间"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M3.5 10.8 12 4l8.5 6.8"/><path d="M5.5 9.8V19.5a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V9.8"/><path d="M9.8 20.5v-5.8h4.4v5.8"/></svg> 进入空间</button>
           </div>
         </section>
@@ -1051,9 +1057,9 @@
 
               <section class="mc-card">
                 <div class="mc-card-head">
-                  <h3 class="mc-card-title">📐 手绘地图节点与路线编辑</h3>
+                  <h3 class="mc-card-title">📐 地图地标拖拽与路线编辑</h3>
                 </div>
-                <p class="mc-hint" style="margin-bottom: 8px;">开启后可在手绘矢量地图中直接拖拽节点微调坐标，或依次点击两个地点连接路线。</p>
+                <p class="mc-hint" style="margin-bottom: 8px;">开启后可在当前地图（真实 3D/卫星/手绘）直接拖拽地标与居所调整位置，或在手绘地图点击两个地点连线。</p>
                 <div class="mc-action-row" style="margin-top: 0;">
                   <button type="button" class="mc-btn mc-btn-sm" id="btn-toggle-drag-edit">✋ 开启拖拽编辑</button>
                   <button type="button" class="mc-btn mc-btn-sm" id="btn-toggle-connect-mode">🔗 连接路线模式</button>
@@ -1129,7 +1135,10 @@
               <section class="mc-card">
                 <div class="mc-card-head">
                   <h3 class="mc-card-title">📋 世界地点清单</h3>
-                  <span class="mc-badge" id="workshop-place-count">0 处</span>
+                  <div style="display:flex;align-items:center;gap:6px;">
+                    <button type="button" class="mc-btn mc-btn-xs" id="btn-calibrate-world-places" title="使用高德/在线地理编码自动校准当前真实世界全部地标的经纬度">📡 高德校准坐标</button>
+                    <span class="mc-badge" id="workshop-place-count">0 处</span>
+                  </div>
                 </div>
                 <div class="mc-dest-list" id="workshop-place-list"></div>
               </section>

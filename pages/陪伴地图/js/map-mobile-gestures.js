@@ -335,3 +335,72 @@ export function createMultiTouchController(el, callbacks = {}) {
     el.removeEventListener("dblclick", onDblClick);
   };
 }
+
+/**
+ * Tier-0 离线地球城市视图下的地标与居所拖拽编辑器。
+ */
+export function attachTier0PlaceDrag(canvas, tier0) {
+  if (!canvas || !tier0) return () => {};
+  const isEdit = () => Boolean(tier0.state?.workshopEditMode && tier0.zoom >= 4.8);
+  const findHit = (x, y) => {
+    for (let i = tier0._hitTargets.length - 1; i >= 0; i--) {
+      const t = tier0._hitTargets[i];
+      if (t.type === "place" && Math.hypot(x - t.x, y - t.y) <= (t.r || 26)) return t.place;
+    }
+    return null;
+  };
+  const onDown = (e) => {
+    if (!isEdit() || e.button > 0) return;
+    const rect = canvas.getBoundingClientRect?.();
+    if (!rect) return;
+    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+    const hit = findHit(x, y);
+    if (!hit) return;
+    e.stopImmediatePropagation?.();
+    e.preventDefault();
+    tier0._draggingPlace = { place: hit, lat: hit.lat, lng: hit.lng, pointerId: e.pointerId, moved: false, startX: x, startY: y };
+    canvas.style.cursor = "grabbing";
+    try { canvas.setPointerCapture?.(e.pointerId); } catch (_) {}
+  };
+  const onMove = (e) => {
+    const dp = tier0._draggingPlace;
+    if (!dp || (dp.pointerId !== undefined && e.pointerId !== dp.pointerId)) return;
+    e.stopImmediatePropagation?.();
+    const rect = canvas.getBoundingClientRect?.();
+    if (!rect) return;
+    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+    if (Math.hypot(x - dp.startX, y - dp.startY) > 4) dp.moved = true;
+    const geo = tier0._unprojectCity(x, y);
+    dp.lat = Number(geo.lat.toFixed(6));
+    dp.lng = Number(geo.lng.toFixed(6));
+    if (tier0.state && Array.isArray(tier0.state.places)) {
+      tier0.state = {
+        ...tier0.state,
+        places: tier0.state.places.map((p) => (p.place_id === dp.place.place_id ? { ...p, lat: dp.lat, lng: dp.lng } : p)),
+      };
+    }
+  };
+  const onUp = (e) => {
+    const dp = tier0._draggingPlace;
+    if (!dp || (dp.pointerId !== undefined && e.pointerId !== dp.pointerId)) return;
+    e.stopImmediatePropagation?.();
+    tier0._draggingPlace = null;
+    canvas.style.cursor = isEdit() ? "grab" : "";
+    try { if (dp.pointerId !== undefined) canvas.releasePointerCapture?.(dp.pointerId); } catch (_) {}
+    if (dp.moved && Number.isFinite(dp.lat) && Number.isFinite(dp.lng)) {
+      tier0.callbacks.onMovePlace?.(dp.place, { lat: dp.lat, lng: dp.lng });
+    } else {
+      tier0.callbacks.onSelectPlace?.(dp.place);
+    }
+  };
+  canvas.addEventListener("pointerdown", onDown, true);
+  canvas.addEventListener("pointermove", onMove, true);
+  canvas.addEventListener("pointerup", onUp, true);
+  canvas.addEventListener("pointercancel", onUp, true);
+  return () => {
+    canvas.removeEventListener("pointerdown", onDown, true);
+    canvas.removeEventListener("pointermove", onMove, true);
+    canvas.removeEventListener("pointerup", onUp, true);
+    canvas.removeEventListener("pointercancel", onUp, true);
+  };
+}
