@@ -32,7 +32,10 @@ from core.routing_engine import (  # noqa: E402
     is_brouter_fake_45kmh_duration,
 )
 from core.sleep_sync import map_schedule_item_to_place  # noqa: E402
-from core.weather_service import weather_info_from_host_snapshot  # noqa: E402
+from core.weather_service import (  # noqa: E402
+    get_local_time_info,
+    weather_info_from_host_snapshot,
+)
 from core.world_models import (  # noqa: E402
     IndoorSpace,
     PlaceNode,
@@ -249,6 +252,15 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
                 )
             )
             now = datetime.now(timezone.utc)
+            sh_today_start = (
+                get_local_time_info("Asia/Shanghai")["local_dt"]
+                .replace(hour=0, minute=0, second=0, microsecond=0)
+                .astimezone(timezone.utc)
+            )
+            breakfast_start = max(sh_today_start + timedelta(minutes=1), now - timedelta(hours=5))
+            breakfast_end = max(breakfast_start + timedelta(minutes=10), now - timedelta(hours=4))
+            piano_start = max(sh_today_start + timedelta(minutes=2), now - timedelta(minutes=30))
+            piano_end = max(piano_start + timedelta(minutes=30), now + timedelta(minutes=90))
             svc.storage.upsert_itinerary_leg(
                 {
                     "id": "auto_fake_park",
@@ -286,8 +298,8 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
                     "id": "cal_piano_afternoon",
                     "title": "下午深度练琴与弱音踏板校验",
                     "detail": "冬季独奏会排练",
-                    "start_at": (now - timedelta(minutes=30)).isoformat(timespec="seconds"),
-                    "end_at": (now + timedelta(minutes=90)).isoformat(timespec="seconds"),
+                    "start_at": piano_start.isoformat(timespec="seconds"),
+                    "end_at": piano_end.isoformat(timespec="seconds"),
                     "duration_minutes": 120,
                     "presence": "深度练琴中",
                     "interruptibility": "busy",
@@ -299,8 +311,8 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
                         "title": "清晨早餐与红茶",
                         "activity_kind": "meal",
                         "room_category": "kitchen",
-                        "start_at": (now - timedelta(hours=5)).isoformat(timespec="seconds"),
-                        "end_at": (now - timedelta(hours=4)).isoformat(timespec="seconds"),
+                        "start_at": breakfast_start.isoformat(timespec="seconds"),
+                        "end_at": breakfast_end.isoformat(timespec="seconds"),
                         "duration_minutes": 60,
                         "status": "completed",
                     },
@@ -309,8 +321,8 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
                         "title": "下午深度练琴与弱音踏板校验",
                         "activity_kind": "music",
                         "room_category": "music",
-                        "start_at": (now - timedelta(minutes=30)).isoformat(timespec="seconds"),
-                        "end_at": (now + timedelta(minutes=90)).isoformat(timespec="seconds"),
+                        "start_at": piano_start.isoformat(timespec="seconds"),
+                        "end_at": piano_end.isoformat(timespec="seconds"),
                         "duration_minutes": 120,
                         "presence": "深度练琴中",
                         "status": "active",
@@ -556,10 +568,15 @@ def test_list_itinerary_legs_never_truncates_today_or_upcoming_behind_old_histor
                         "source": "companion_schedule",
                     }
                 )
-            # Seed today's completed, arrived, and planned legs
-            today_done_dt = now - timedelta(hours=2)
-            today_active_dt = now - timedelta(minutes=15)
-            today_next_dt = now + timedelta(hours=1)
+            # Seed today's completed, arrived, and planned legs (clamped to local calendar day so midnight runs stay deterministic)
+            local_today_start = (
+                get_local_time_info(svc._resolve_role_display_timezone(apt))["local_dt"]
+                .replace(hour=0, minute=0, second=0, microsecond=0)
+                .astimezone(timezone.utc)
+            )
+            today_done_dt = max(local_today_start + timedelta(minutes=1), now - timedelta(hours=2))
+            today_active_dt = max(today_done_dt + timedelta(minutes=1), now - timedelta(minutes=15))
+            today_next_dt = max(today_active_dt + timedelta(minutes=1), now + timedelta(hours=1))
             for lid, dt, st in (
                 ("today_done", today_done_dt, "completed"),
                 ("today_active", today_active_dt, "arrived"),
