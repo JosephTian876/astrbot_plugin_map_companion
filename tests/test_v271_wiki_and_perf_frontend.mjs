@@ -221,6 +221,45 @@ await test("Items #26/#27: Direct loopback 600ms CORS probe & binary URL rewrite
   });
   assert.equal(disabled, "");
 
+  // Opaque sandbox iframe (origin === "null") MUST skip :18768/health probe cleanly (0 CORS console errors)
+  assert.equal(transportMod.isOpaqueSandboxOrigin({ windowOrigin: "null" }), true);
+  assert.equal(transportMod.isOpaqueSandboxOrigin({ locationObj: { origin: "null", protocol: "http:", hostname: "127.0.0.1" } }), true);
+  assert.equal(transportMod.isOpaqueSandboxOrigin({ locationObj: { protocol: "file:", hostname: "" } }), true);
+  assert.equal(transportMod.isOpaqueSandboxOrigin({ windowOrigin: "http://127.0.0.1:6185", locationObj: { origin: "http://127.0.0.1:6185", protocol: "http:", hostname: "127.0.0.1" } }), false);
+
+  const skippedOpaqueWin = await transportMod.probeDirectLoopbackBase({
+    standalonePort: 18768,
+    standaloneEnabled: true,
+    fetchImpl: async () => { throw new Error("must not probe :18768 from opaque sandbox window.origin === 'null'"); },
+    windowOrigin: "null",
+    locationObj: { origin: "null", protocol: "http:", hostname: "127.0.0.1" },
+    referrer: "http://127.0.0.1:6185/",
+  });
+  assert.equal(skippedOpaqueWin, "");
+
+  const skippedOpaqueLoc = await transportMod.probeDirectLoopbackBase({
+    standalonePort: 18768,
+    standaloneEnabled: true,
+    fetchImpl: async () => { throw new Error("must not probe :18768 from opaque sandbox location.origin === 'null'"); },
+    locationObj: { origin: "null", protocol: "about:", hostname: "" },
+    referrer: "http://127.0.0.1:6185/",
+  });
+  assert.equal(skippedOpaqueLoc, "");
+
+  // Non-opaque same-origin loopback Dashboard still probes :18768/health cleanly
+  const sameOriginOk = await transportMod.probeDirectLoopbackBase({
+    standalonePort: 18768,
+    standaloneEnabled: true,
+    fetchImpl: async (url) => ({
+      ok: true,
+      json: async () => ({ status: "ok", plugin: "astrbot_plugin_map_companion", url }),
+    }),
+    windowOrigin: "http://127.0.0.1:6185",
+    locationObj: { origin: "http://127.0.0.1:6185", protocol: "http:", hostname: "127.0.0.1" },
+    referrer: "http://127.0.0.1:6185/",
+  });
+  assert.equal(sameOriginOk, "http://127.0.0.1:18768");
+
   // Rewrite mcbridge:// and /api/... to direct binary loopback while keeping mcbridge://offline-... intact
   assert.equal(
     controlsMod.rewriteSingleUrl("mcbridge://tiles/esri_satellite/{z}/{x}/{y}", true, base),
