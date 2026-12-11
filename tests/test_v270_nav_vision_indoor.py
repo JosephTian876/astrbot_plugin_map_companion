@@ -662,27 +662,11 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
         art_bridge = SceneArtBridge(self.svc)
         cb = CompanionBridge(service=self.svc, scene_art_bridge=art_bridge)
 
-        # Build a mock private_companion native_image.sqlite3 + artifact file
-        pc_dir = self.data_dir / "mock_private_companion"
-        art_dir = pc_dir / "artifacts"
-        art_dir.mkdir(parents=True, exist_ok=True)
+        # Expose artifact bytes via CEP read_extension_artifact (zero direct SQLite scraping!)
         img_bytes = _make_png((210, 120, 90), (80, 60))
-        img_file = art_dir / "imgart_live01.png"
-        img_file.write_bytes(img_bytes)
-
-        db_path = pc_dir / "native_image.sqlite3"
-        conn = sqlite3.connect(str(db_path))
-        conn.execute(
-            "CREATE TABLE artifacts (artifact_id TEXT PRIMARY KEY, file_path TEXT, mime_type TEXT)"
+        cb._host_api = types.SimpleNamespace(
+            read_extension_artifact=lambda aid: img_bytes if aid == "imgart_live01" else None
         )
-        conn.execute(
-            "INSERT INTO artifacts VALUES (?, ?, ?)",
-            ("imgart_live01", str(img_file), "image/png"),
-        )
-        conn.commit()
-        conn.close()
-
-        cb._host_api = types.SimpleNamespace(controller=types.SimpleNamespace(data_root=pc_dir))
 
         # 1) Live on_photo_generated resolves /artifacts/imgart_live01 into local ./api/photos/image/ph_...
         pin = cb.on_photo_generated(
@@ -748,42 +732,25 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(p.pin_id == "pin_legacy_broken" for p in visible))
 
     async def test_photo_pin_pcnimg1_file_marker_and_unresolvable_self_heal(self) -> None:
-        import hashlib
         from core.world_models import PhotoPin
 
         rid, world, _, cur_place = self.svc.resolve_active_context()
         art_bridge = SceneArtBridge(self.svc)
         cb = CompanionBridge(service=self.svc, scene_art_bridge=art_bridge)
 
-        # Build a mock native_image.sqlite3 using content-addressed PCNIMG1 file markers
-        pc_dir = self.data_dir / "mock_pc_pcnimg1"
         img_bytes = _make_png((95, 165, 220), (64, 48))
-        digest = hashlib.sha256(img_bytes).hexdigest()
-        rel = f"{digest[:2]}/{digest}.png"
-        blob_file = pc_dir / "media" / "images" / digest[:2] / f"{digest}.png"
-        blob_file.parent.mkdir(parents=True, exist_ok=True)
-        blob_file.write_bytes(img_bytes)
 
-        db_path = pc_dir / "native_image.sqlite3"
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("CREATE TABLE artifacts (id TEXT PRIMARY KEY, data BLOB NOT NULL)")
-        conn.execute(
-            "INSERT INTO artifacts VALUES (?, ?)",
-            ("imgart_pcnimg01", b"\x00PCNIMG1/" + rel.encode("ascii")),
-        )
-        conn.execute(
-            "INSERT INTO artifacts VALUES (?, ?)",
-            ("imgart_badpath", b"\x00PCNIMG1/../../escape.png"),
-        )
-        conn.commit()
-        conn.close()
+        def _fake_read_extension_artifact(artifact_id: str) -> bytes | None:
+            if artifact_id == "imgart_pcnimg01":
+                return img_bytes
+            return None
 
-        cb._host_api = types.SimpleNamespace(controller=types.SimpleNamespace(data_root=pc_dir))
+        cb._host_api = types.SimpleNamespace(read_extension_artifact=_fake_read_extension_artifact)
 
-        # 1) Path-traversal marker is strictly rejected
+        # 1) Unknown / non-image artifact returns None cleanly (zero direct SQLite scraping!)
         self.assertIsNone(cb._resolve_foreign_artifact_bytes(artifact_id="imgart_badpath"))
 
-        # 2) Previously marked unresolvable:imgart_* pin self-heals cleanly via PCNIMG1 marker
+        # 2) Previously marked unresolvable:imgart_* pin self-heals cleanly via CEP read_extension_artifact
         self.svc.storage.add_photo_pin(
             PhotoPin(
                 pin_id="pin_self_heal_01",

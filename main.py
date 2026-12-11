@@ -1906,11 +1906,12 @@ class MapCompanionPlugin(Star):
             self._strip_redundant_map_skill_prompt(event, req)
         except Exception as exc:
             astrbot_logger.debug("Redundant skill prompt strip skipped: %s", exc)
-        if self.companion_bridge.is_connected:
+        if getattr(self.companion_bridge, "host_handles_context_injection", self.companion_bridge.is_connected):
             return
         # Self-heal after PC hot-reload: if a new live PC instance is discovered, rebind asynchronously!
         if (
-            bool(self.service.config.get("enable_companion_bridge", True))
+            not self.companion_bridge.is_connected
+            and bool(self.service.config.get("enable_companion_bridge", True))
             and not getattr(self, "_companion_rebind_inflight", False)
             and hasattr(self.companion_bridge, "try_register")
         ):
@@ -1924,7 +1925,8 @@ class MapCompanionPlugin(Star):
                         post_sync = getattr(self, "_post_connect_sync_async", None)
                         if callable(post_sync):
                             asyncio.create_task(post_sync())
-                        return
+                        if getattr(self.companion_bridge, "host_handles_context_injection", True):
+                            return
                 except Exception as exc:
                     astrbot_logger.debug("Self-heal companion bridge rebind skipped: %s", exc)
                 finally:

@@ -19,9 +19,7 @@ import hashlib
 import inspect
 import json
 import logging
-import os
 import re
-import sqlite3
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -98,8 +96,26 @@ ROOM_SYNC_SCHEMA = "companion.room-sync.v1"
 ROOM_HINT_SCHEMA = "companion.room-hint.v1"
 SPATIAL_INTERACTION_SCHEMA = "companion.spatial-interaction.v1"
 CEP_ACTIVITY_SCHEMA = "cep.activity.v1"
+EXTERNAL_STATE_SCHEMA = "companion.external-state.v1"
+EXTERNAL_PROACTIVE_SCHEMA = "companion.external-proactive.v1"
 ROOM_SYNC_ORIGINS: frozenset[str] = frozenset({"map_companion", "private_companion"})
-NATIVE_IMAGE_DB_CACHE_TTL_S: float = 300.0
+
+# Image/visual-brief actions that must NEVER receive indoor furniture/room background cues
+# (prevents living-room sofa contamination in Cosplay / reference-edit / outfit-swap prompts).
+_VISUAL_BRIEF_EXCLUDED_INTENTS: frozenset[str] = frozenset({
+    "image.edit",
+    "image_edit",
+    "edit",
+    "inpaint",
+    "inpainting",
+    "cosplay",
+    "reference_edit",
+    "outfit_swap",
+    "character_edit",
+    "portrait_edit",
+    "virtual_tryon",
+    "avatar_edit",
+})
 
 _GROUP_FORBIDDEN_CONTEXT_KEYS: frozenset[str] = frozenset({
     "distance_to_user_km",
@@ -516,8 +532,12 @@ class CompanionBridge:
         self._sleep_listener_token: str = ""
         self._room_hint_listener_token: str = ""
         self._room_hint_unreg_name: str = ""
-        # CEP v1 pure opt-in zero-intrusion registration handles
+        # CEP v1 / v2 & Tier-0 vanilla readonly registration handles
         self._cep_mode: bool = False
+        self._cep_v2_state_active: bool = False
+        self._cep_v2_proactive_active: bool = False
+        self._cep_v2_state_token: str = ""
+        self._tier0_readonly_mode: bool = False
         self._cep_context_token: str = ""
         self._cep_event_tokens: list[tuple[str, str]] = []
         self._cep_gateway_token: str = ""
@@ -533,8 +553,7 @@ class CompanionBridge:
         self._mood_cache_epoch: int = 0
         self._role_profile_cache: tuple[int, bool, float, dict[str, Any]] | None = None
         self._explicit_host_api: bool = False
-        self._native_image_db_cache: dict[str, tuple[float, list[Path]]] = {}
-        self._globe_telemetry_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        self._globe_telemetry_cache: dict[tuple[str, str], tuple[float, int, dict[str, Any]]] = {}
         self._globe_telemetry_ttl_s: float = 20.0
         self._globe_refresh_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
 
@@ -681,9 +700,12 @@ class CompanionBridge:
             and (
                 self._registration_id
                 or self._cep_context_token
+                or self._cep_v2_state_active
+                or self._cep_v2_proactive_active
                 or self._cep_gateway_token
                 or self._cep_event_tokens
                 or self._cep_ui_card_token
+                or self._tier0_readonly_mode
             )
         )
         if not has_binding:
@@ -695,6 +717,39 @@ class CompanionBridge:
             if live_api is not None and live_api is not self._host_api and self._is_host_api_alive(live_api):
                 return False
         return True
+
+    @property
+    def host_handles_context_injection(self) -> bool:
+        """True ONLY when the connected host injects map context (False in Tier-0 vanilla readonly mode)."""
+        return bool(
+            self.is_connected
+            and (self._cep_context_token or self._cep_v2_state_active or self._registration_id)
+        )
+
+    @property
+    def cep_v2_active(self) -> bool:
+        """True when connected with CEP v2 external-state or external-proactive primitives."""
+        return bool(self.is_connected and (self._cep_v2_state_active or self._cep_v2_proactive_active))
+
+    @property
+    def tier0_readonly_active(self) -> bool:
+        """True when linked to upstream vanilla private_companion via readonly snapshot fallback."""
+        return bool(self.is_connected and self._tier0_readonly_mode)
+
+    @property
+    def bridge_tier(self) -> str:
+        """Return active companion bridge tier: cep_v2 | cep_v1 | legacy_world_provider | tier0_readonly | standalone."""
+        if not self.is_connected:
+            return "standalone"
+        if self._cep_v2_state_active or self._cep_v2_proactive_active:
+            return "cep_v2"
+        if self._cep_mode:
+            return "cep_v1"
+        if self._registration_id:
+            return "legacy_world_provider"
+        if self._tier0_readonly_mode:
+            return "tier0_readonly"
+        return "standalone"
 
     @property
     def gateway_mount(self) -> MapGatewayMount | None:
@@ -759,6 +814,10 @@ class CompanionBridge:
         amap_proxy_ready = bool(declared.get("amap_proxy")) if "amap_proxy" in declared else caps.has("world_map_amap_request")
         return {
             "connected": bool(self.is_connected),
+            "bridge_tier": self.bridge_tier,
+            "cep_v2_active": self.cep_v2_active,
+            "tier0_readonly": self.tier0_readonly_active,
+            "host_handles_context_injection": self.host_handles_context_injection,
             "api_version": caps.api_version or str(declared.get("api_version") or ""),
             "features": caps.features(HOST_FEATURE_METHODS),
             "accepted_callbacks": sorted(self._accepted_callbacks),
@@ -824,7 +883,7 @@ class CompanionBridge:
                 except Exception as exc:
                     logger.warning("CEP v1 register_context_provider failed: %s", exc)
 
-        # Hook 2: ExtensionEventBus (5 neutral topics)
+        # Hook 2: ExtensionEventBus (6 neutral topics incl. room.state_synced)
         sub_ev = caps.get("subscribe_event")
         if sub_ev is not None:
             topic_handlers: tuple[tuple[str, Callable[[Any], Any]], ...] = (
@@ -833,6 +892,7 @@ class CompanionBridge:
                 ("role.state_changed", self._on_cep_role_state_changed),
                 ("activity.interaction", self._on_cep_activity_interaction),
                 ("media.generated", self._on_cep_media_generated),
+                ("room.state_synced", self._on_cep_room_state_synced),
             )
             for topic, handler in topic_handlers:
                 sub_kwargs = sub_ev.filter_kwargs({"subscriber_id": PLUGIN_ID, "is_active": is_active})
@@ -929,6 +989,14 @@ class CompanionBridge:
                         registered_any = True
             except Exception as exc:
                 logger.debug("CEP v1 register_ui_extension_card failed: %s", exc)
+
+        # Hook 6 (CEP v2): companion.external-state.v1 & companion.external-proactive.v1
+        if caps.get("put_external_state") is not None:
+            self._cep_v2_state_active = True
+            registered_any = True
+        if caps.get("submit_proactive_signal") is not None:
+            self._cep_v2_proactive_active = True
+            registered_any = True
 
         if registered_any:
             self._cep_mode = True
@@ -1161,6 +1229,141 @@ class CompanionBridge:
             return {"pinned": False, "skipped": True}
         return self.on_photo_generated(payload)
 
+    def _on_cep_room_state_synced(self, payload: Mapping[str, Any] | None = None) -> Any:
+        """CEP v1/v2 ``room.state_synced`` subscriber forwarding cottage room sync updates."""
+        if not self._is_enabled_fn() or not isinstance(payload, Mapping):
+            return {"synced": False, "reason": "disabled_or_empty"}
+        self.invalidate_snapshot_cache()
+        return self._dispatch_cep_result(self.on_room_sync(payload))
+
+    def sync_cep_v2_external_state(
+        self,
+        *,
+        scope: str = "private",
+        user_id: str = "",
+        role_id: str = "",
+        ttl_seconds: int = 900,
+        host_api: Any | None = None,
+    ) -> dict[str, Any]:
+        """Push declarative map/room location into CEP v2 ``companion.external-state.v1``."""
+        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
+            return {"ok": False, "reason": "bridge_disabled"}
+        api = host_api or self._host_api or discover_private_companion_api()
+        caps = self._peer(api)
+        put_fn = caps.get("put_external_state") if caps is not None else None
+        if put_fn is None:
+            return {"ok": False, "reason": "cep_v2_external_state_absent"}
+
+        eff_scope = "group" if str(scope or "").strip().lower() == "group" else "private"
+        eff_uid, eff_rid = self._resolve_bound_identity(api, user_id=user_id, role_id=role_id)
+        state = self._compute_location_state({"role_id": role_id} if role_id else None, scope=eff_scope, prompt_max_tokens=95)
+        snap = state["snap"]
+        place = state["place"]
+        world = state["world"]
+        active_room = None
+        if not state["is_group"] and snap.room_id and snap.status not in ("commuting", "in_transit"):
+            try:
+                sp = self.service._resolve_indoor_for_place(world.world_id, place)
+                active_room = sp.find_room(snap.room_id) if sp is not None else None
+            except Exception:
+                active_room = None
+
+        payload: dict[str, Any] = {
+            "schema": EXTERNAL_STATE_SCHEMA,
+            "source_plugin": PLUGIN_ID,
+            "summary": _truncate_chars(str(state.get("summary") or snap.place_name or ""), 160),
+            "facts": dict(state.get("prompt_ctx") or {}),
+            "room_category": "" if state["is_group"] else self._resolve_cep_space_category(snap, active_room, place),
+            "busy_hint": "soft" if snap.status in ("commuting", "in_transit") else "none",
+            "usage_hints": ["chat_ambient", "daily_selfie"],
+            "exclude_actions": ["image.edit", "cosplay"],
+            "revision": int(getattr(self.service, "_state_revision", 0) or 0),
+            "updated_at": utc_now_iso(),
+        }
+        offered_kwargs: dict[str, Any] = {
+            "user_id": eff_uid,
+            "role_id": eff_rid,
+            "scope": eff_scope,
+            "ttl_seconds": max(60, min(3600, int(ttl_seconds or 900))),
+            "priority": 50,
+            "token": self._cep_v2_state_token or None,
+        }
+        call_kwargs = put_fn.filter_kwargs(offered_kwargs)
+        if put_fn.missing_required(3, call_kwargs):
+            return {"ok": False, "reason": "api_signature_incompatible"}
+        try:
+            res = put_fn.call("map", "location", payload, **call_kwargs)
+            if inspect.isawaitable(res):
+                try:
+                    task = asyncio.get_running_loop().create_task(res)
+                    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+                    res = {"ok": True, "scheduled": True}
+                except RuntimeError:
+                    discard_awaitable(res)
+                    return {"ok": False, "reason": "async_requires_loop"}
+            if isinstance(res, Mapping):
+                tok = str(res.get("token") or "")
+                if tok:
+                    self._cep_v2_state_token = tok
+                return {"ok": _peer_result_ok(res), "result": dict(res), "payload": payload}
+            if isinstance(res, str) and res.strip():
+                self._cep_v2_state_token = res.strip()
+                return {"ok": True, "token": self._cep_v2_state_token, "payload": payload}
+            return {"ok": bool(res is not False), "payload": payload}
+        except Exception as exc:
+            logger.debug("CEP v2 put_external_state failed: %s", exc)
+            return {"ok": False, "reason": str(exc)}
+
+    def record_cep_v2_afterglow(
+        self,
+        *,
+        event_id: str,
+        kind: str,
+        summary: str,
+        mood_cue: str = "",
+        ttl_seconds: int = 7200,
+        metadata: Mapping[str, Any] | None = None,
+        user_id: str = "",
+        role_id: str = "",
+        host_api: Any | None = None,
+    ) -> dict[str, Any]:
+        """Push an idempotent map experience afterglow via CEP v2 ``record_external_afterglow``."""
+        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
+            return {"ok": False, "reason": "bridge_disabled"}
+        api = host_api or self._host_api or discover_private_companion_api()
+        caps = self._peer(api)
+        rec_fn = caps.get("record_external_afterglow") if caps is not None else None
+        if rec_fn is None:
+            return {"ok": False, "reason": "cep_v2_afterglow_absent"}
+        eff_uid, eff_rid = self._resolve_bound_identity(api, user_id=user_id, role_id=role_id)
+        offered = {
+            "user_id": eff_uid,
+            "role_id": eff_rid,
+            "source_plugin": PLUGIN_ID,
+            "kind": str(kind or "map_moment").strip()[:48],
+            "summary": _truncate_chars(summary, 300),
+            "mood_cue": _truncate_chars(mood_cue, 80),
+            "ttl_seconds": max(60, min(86400, int(ttl_seconds or 7200))),
+            "metadata": dict(metadata or {}),
+        }
+        call_kwargs = rec_fn.filter_kwargs(offered)
+        if rec_fn.missing_required(1, call_kwargs):
+            return {"ok": False, "reason": "api_signature_incompatible"}
+        try:
+            res = rec_fn.call(str(event_id or uuid4().hex), **call_kwargs)
+            if inspect.isawaitable(res):
+                try:
+                    task = asyncio.get_running_loop().create_task(res)
+                    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+                    return {"ok": True, "scheduled": True}
+                except RuntimeError:
+                    discard_awaitable(res)
+                    return {"ok": False, "reason": "async_requires_loop"}
+            return {"ok": _peer_result_ok(res), "result": dict(res) if isinstance(res, Mapping) else res}
+        except Exception as exc:
+            logger.debug("CEP v2 record_external_afterglow failed: %s", exc)
+            return {"ok": False, "reason": str(exc)}
+
     def try_register(self, host_api: Any | None = None) -> bool:
         """Register with ``private_companion`` via CEP v1 pure opt-in hooks (with legacy fallback)."""
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
@@ -1192,14 +1395,16 @@ class CompanionBridge:
                 "register_gateway_extension",
                 "companion_whisper",
                 "register_ui_extension_card",
+                "put_external_state",
+                "submit_proactive_signal",
             )
         )
         cep_ok = self._register_cep_v1_hooks(caps, plugin_obj) if has_cep_v1 else False
 
         legacy_ok = False
         # Only register legacy WorldProvider when host does not expose CEP v1 ContextProviderRegistry
-        # (prevents duplicate context injection on dual-mode hosts while keeping 100% legacy parity).
-        if not self._cep_context_token:
+        # or CEP v2 external-state slot (prevents duplicate context injection while keeping legacy parity).
+        if not self._cep_context_token and not self._cep_v2_state_active:
             register = caps.get("register_world_provider")
             if register is not None:
                 offered: dict[str, Any] = {
@@ -1233,8 +1438,25 @@ class CompanionBridge:
                 else:
                     logger.debug("register_world_provider requires unsupported params %s", sorted(missing))
 
+        # Tier-0 upstream vanilla private_companion readonly-snapshot fallback bridge:
+        # Connects out-of-the-box for ordinary AstrBot Marketplace users running vanilla private_companion
+        # without CEP hooks or legacy WorldProvider, while keeping standalone context injection active.
+        tier0_ok = False
         if not cep_ok and not legacy_ok:
-            logger.debug("private_companion detected without CEP v1 or register_world_provider; running standalone")
+            has_tier0 = caps.first((
+                "get_companion_snapshot",
+                "get_role_context_snapshot",
+                "get_role_profile",
+                "get_active_role_profile",
+                "get_companion_mood",
+                "get_live_mood",
+            )) is not None
+            if has_tier0:
+                self._tier0_readonly_mode = True
+                tier0_ok = True
+
+        if not cep_ok and not legacy_ok and not tier0_ok:
+            logger.debug("private_companion detected without CEP/WorldProvider/readonly snapshot; running standalone")
             return False
 
         self._host_api = api
@@ -1282,17 +1504,25 @@ class CompanionBridge:
         except Exception as exc:
             logger.debug("Initial companion role profile sync skipped: %s", exc)
 
-        # On CEP v1 connections, immediately pull full authoritative snapshot & reconcile
+        # On CEP v1/v2 or Tier-0 connections, immediately pull authoritative snapshot & reconcile
         # schedule + current indoor room/activity so restarts never miss events!
-        if self._cep_mode:
+        if self._cep_mode or self._tier0_readonly_mode:
             try:
                 self.reconcile_from_host_snapshot(force=True)
             except Exception as exc:
-                logger.debug("Initial CEP v1 snapshot reconciliation skipped: %s", exc)
+                logger.debug("Initial host snapshot reconciliation skipped: %s", exc)
+        if self._cep_v2_state_active:
+            try:
+                self.sync_cep_v2_external_state(scope="private")
+            except Exception as exc:
+                logger.debug("Initial CEP v2 external state push skipped: %s", exc)
 
         logger.info(
-            "Connected to private_companion (cep_v1=%s, legacy_reg=%s, events=%d, gateway_mount=%s, ui_card=%s)",
+            "Connected to private_companion (tier=%s, cep_v1=%s, cep_v2=%s, tier0=%s, legacy_reg=%s, events=%d, gateway_mount=%s, ui_card=%s)",
+            self.bridge_tier,
             self._cep_mode,
+            self.cep_v2_active,
+            self._tier0_readonly_mode,
             bool(self._registration_id),
             len(self._cep_event_tokens),
             bool(self._cep_gateway_token),
@@ -2143,17 +2373,20 @@ class CompanionBridge:
                     if clean_today:
                         snap["today_outfit"] = clean_today
 
-        # 1. Explicit public methods on host API (passing deterministically resolved user_id & role_id!)
+        # 1. Explicit public methods on host API (incl. vanilla upstream companion.readonly-context.v1!)
         caps = self._peer(api)
         snapshot_sources = caps.available((
             "get_companion_snapshot",
+            "get_role_context_snapshot",
             "get_active_schedule",
             "get_live_schedule",
             "get_owner_identity",
             "get_user_profile",
             "get_today_outfit",
         ))
-        has_public_snapshot = any(pc.name == "get_companion_snapshot" for pc in snapshot_sources)
+        has_public_snapshot = any(
+            pc.name in ("get_companion_snapshot", "get_role_context_snapshot") for pc in snapshot_sources
+        )
         for pc in snapshot_sources:
             try:
                 res = self._invoke_with_identity(pc, user_id=eff_user_id, role_id=eff_role_id)
@@ -2520,12 +2753,28 @@ class CompanionBridge:
         cep_ev_tokens = list(self._cep_event_tokens)
         cep_gw_tok = self._cep_gateway_token
         cep_card_tok = self._cep_ui_card_token
+        cep_v2_state_active = self._cep_v2_state_active
+        cep_v2_state_tok = self._cep_v2_state_token
+        was_tier0 = self._tier0_readonly_mode
 
-        has_any_reg = bool(reg_id or cep_ctx_tok or cep_ev_tokens or cep_gw_tok or cep_card_tok)
+        has_any_reg = bool(
+            reg_id
+            or cep_ctx_tok
+            or cep_ev_tokens
+            or cep_gw_tok
+            or cep_card_tok
+            or cep_v2_state_active
+            or self._cep_v2_proactive_active
+            or was_tier0
+        )
         if api is None or not has_any_reg:
             self._host_api = None
             self._caps = None
             self._cep_mode = False
+            self._cep_v2_state_active = False
+            self._cep_v2_proactive_active = False
+            self._cep_v2_state_token = ""
+            self._tier0_readonly_mode = False
             self._cep_context_token = ""
             self._cep_event_tokens.clear()
             self._cep_gateway_token = ""
@@ -2538,6 +2787,10 @@ class CompanionBridge:
         self._explicit_host_api = False
         self._accepted_callbacks = frozenset()
         self._cep_mode = False
+        self._cep_v2_state_active = False
+        self._cep_v2_proactive_active = False
+        self._cep_v2_state_token = ""
+        self._tier0_readonly_mode = False
         self._cep_context_token = ""
         self._cep_event_tokens.clear()
         self._cep_gateway_token = ""
@@ -2545,10 +2798,21 @@ class CompanionBridge:
         room_hint_unreg = self._room_hint_unreg_name or "unregister_room_hint_listener"
         self._room_hint_unreg_name = ""
 
-        unregistered_any = False
+        unregistered_any = was_tier0
 
-        # 1. Cleanly unregister CEP v1 hooks (zero residual state on host)
+        # 1. Cleanly unregister CEP v1/v2 hooks (zero residual state on host)
         if caps is not None:
+            if cep_v2_state_active:
+                clr_state = caps.get("clear_external_state")
+                if clr_state is not None:
+                    clr_kwargs = clr_state.filter_kwargs({"token": cep_v2_state_tok} if cep_v2_state_tok else {})
+                    if not clr_state.missing_required(2, clr_kwargs):
+                        try:
+                            res_clr = clr_state.call("map", "location", **clr_kwargs)
+                            discard_awaitable(res_clr)
+                            unregistered_any = True
+                        except Exception as exc:
+                            logger.debug("clear_external_state error ignored: %s", exc)
             if cep_ctx_tok:
                 unreg_ctx = caps.get("unregister_context_provider")
                 if unreg_ctx is not None and unreg_ctx.can_call(cep_ctx_tok):
@@ -3412,14 +3676,54 @@ class CompanionBridge:
             return place_kind_map[place_kind]
         return "outing"
 
+    @staticmethod
+    def _should_suppress_visual_brief(request: Any) -> bool:
+        """Return True for image.edit / cosplay / reference-edit intents so indoor furniture never pollutes them."""
+        if request is None:
+            return False
+        values: list[str] = []
+        fields = ("action", "purpose", "intent", "task_kind", "mode", "operation", "kind", "tool_name", "scene_kind")
+        if isinstance(request, Mapping):
+            for key in fields:
+                v = request.get(key)
+                if v is not None:
+                    values.append(str(v))
+            tags = request.get("tags") or request.get("exclude_actions")
+            if isinstance(tags, (list, tuple, set)):
+                values.extend(str(t) for t in tags)
+            if request.get("skip_location_background") or request.get("is_cosplay") or request.get("is_image_edit"):
+                return True
+        else:
+            for key in fields:
+                v = getattr(request, key, None)
+                if v is not None:
+                    values.append(str(v))
+            if (
+                getattr(request, "skip_location_background", False)
+                or getattr(request, "is_cosplay", False)
+                or getattr(request, "is_image_edit", False)
+            ):
+                return True
+        for raw in values:
+            tok = raw.strip().lower()
+            if not tok:
+                continue
+            if tok in _VISUAL_BRIEF_EXCLUDED_INTENTS:
+                return True
+            if "cosplay" in tok or "image.edit" in tok or "image_edit" in tok or "outfit_swap" in tok:
+                return True
+        return False
+
     def _get_cep_visual_brief(
         self,
         request: Any = None,
         *,
         scope: str | None = None,
     ) -> dict[str, Any] | None:
-        """Compact CEP v1 ``get_visual_brief`` callback (non-empty ``<= 80`` chars)."""
+        """Compact CEP v1/v2 ``get_visual_brief`` callback (strictly skipped for image.edit & cosplay)."""
         if not self._is_enabled_fn():
+            return None
+        if self._should_suppress_visual_brief(request):
             return None
         res = self.get_scene_visual_brief(request, scope=scope)
         if not isinstance(res, Mapping):
@@ -3427,7 +3731,11 @@ class CompanionBridge:
         brief = _truncate_chars(str(res.get("brief") or res.get("summary") or "").strip(), 80)
         if not brief:
             brief = _truncate_chars(str(res.get("place_name") or "当前场景"), 80)
-        return {"summary": brief}
+        return {
+            "summary": brief,
+            "usage_hints": ["daily_selfie", "chat_ambient"],
+            "exclude_actions": ["image.edit", "cosplay"],
+        }
 
     def get_live_location(
         self,
@@ -3629,8 +3937,10 @@ class CompanionBridge:
         *,
         scope: str | None = None,
     ) -> dict[str, Any] | None:
-        """Return ``companion.world-visual-brief.v1`` with ``brief`` strictly <= 80 chars."""
+        """Return ``companion.world-visual-brief.v1`` with ``brief`` strictly <= 80 chars (suppressed for image.edit/cosplay)."""
         if not self._is_enabled_fn():
+            return None
+        if self._should_suppress_visual_brief(request):
             return None
         scope_kind, role_id = self._extract_scope_and_role(request, scope=scope)
         _, world, presence, place = self.service.resolve_active_context(role_id=role_id)
@@ -3739,7 +4049,10 @@ class CompanionBridge:
         thumb_ref: str = "",
         event: Mapping[str, Any] | None = None,
     ) -> bytes | None:
-        """Resolve real image bytes from event payload, host artifact store, or native_image.sqlite3."""
+        """Resolve real image bytes via event payload, CEP ``read_extension_artifact``, or host in-memory store.
+
+        Strictly zero cross-plugin filesystem walking or direct host DB scraping!
+        """
         ev = event if isinstance(event, Mapping) else {}
         raw_direct = ev.get("image_bytes") or ev.get("bytes") or ev.get("content")
         if isinstance(raw_direct, (bytes, bytearray, memoryview)) and self._looks_like_image_bytes(bytes(raw_direct)):
@@ -3778,16 +4091,60 @@ class CompanionBridge:
         if not aid:
             return None
 
-        # 1. Probe connected private_companion native image service artifact store in-memory
-        api = self._host_api or discover_private_companion_api()
-        controller = getattr(api, "controller", None) if api is not None else None
-        search_roots: list[Path] = []
+        def _extract_bytes_from_artifact_result(art: Any) -> bytes | None:
+            if art is None:
+                return None
+            if isinstance(art, (bytes, bytearray, memoryview)):
+                raw_b = bytes(art)
+                return raw_b if self._looks_like_image_bytes(raw_b) else None
+            for b_attr in ("bytes", "content", "data", "raw_bytes"):
+                bv = art.get(b_attr) if isinstance(art, Mapping) else getattr(art, b_attr, None)
+                if isinstance(bv, (bytes, bytearray, memoryview)) and self._looks_like_image_bytes(bytes(bv)):
+                    return bytes(bv)
+            for b64_attr in ("media_base64", "image_base64", "base64", "data_url"):
+                sv = art.get(b64_attr) if isinstance(art, Mapping) else getattr(art, b64_attr, None)
+                if isinstance(sv, str) and sv.strip():
+                    try:
+                        sval = sv.strip()
+                        if sval.startswith("data:") and "," in sval:
+                            sval = sval.split(",", 1)[1]
+                        dec = base64.b64decode(sval, validate=False)
+                        if self._looks_like_image_bytes(dec):
+                            return dec
+                    except Exception:
+                        pass
+            for p_attr in ("file_path", "path", "blob_path", "storage_path"):
+                pv = art.get(p_attr) if isinstance(art, Mapping) else getattr(art, p_attr, None)
+                if pv and Path(str(pv)).is_file():
+                    try:
+                        data = Path(str(pv)).read_bytes()
+                        if self._looks_like_image_bytes(data):
+                            return data
+                    except Exception:
+                        pass
+            return None
 
+        api = self._host_api or discover_private_companion_api()
+        if api is None:
+            return None
+
+        # 1. Preferred CEP v2 standard artifact read API (zero internal DB coupling!)
+        caps = self._peer(api)
+        if caps is not None:
+            reader = caps.first(("read_extension_artifact", "get_extension_artifact", "read_artifact_bytes"))
+            if reader is not None and reader.can_call(aid):
+                try:
+                    raw_art = reader.call(aid)
+                    if not discard_awaitable(raw_art):
+                        extracted = _extract_bytes_from_artifact_result(raw_art)
+                        if extracted is not None:
+                            return extracted
+                except Exception as exc:
+                    logger.debug("CEP read_extension_artifact(%s) skipped: %s", aid, exc)
+
+        # 2. Clean in-memory host native image service store probe (no SQLite scraping, no os.walk!)
+        controller = getattr(api, "controller", None)
         if controller is not None:
-            for obj in (controller, getattr(controller, "runtime", None)):
-                dr = getattr(obj, "data_root", None) if obj is not None else None
-                if dr:
-                    search_roots.append(Path(dr))
             native_ext = getattr(controller, "native_extensions", None)
             svc_getter = getattr(native_ext, "service", None) if native_ext is not None else None
             img_owner = None
@@ -3811,141 +4168,12 @@ class CompanionBridge:
                     fn = getattr(store, fn_name, None)
                     if callable(fn):
                         try:
-                            art = fn(aid)
-                            if art is None:
-                                continue
-                            for b_attr in ("bytes", "content", "data", "raw_bytes"):
-                                bv = art.get(b_attr) if isinstance(art, Mapping) else getattr(art, b_attr, None)
-                                if isinstance(bv, (bytes, bytearray, memoryview)) and self._looks_like_image_bytes(bytes(bv)):
-                                    return bytes(bv)
-                            for p_attr in ("file_path", "path", "blob_path", "storage_path"):
-                                pv = art.get(p_attr) if isinstance(art, Mapping) else getattr(art, p_attr, None)
-                                if pv and Path(str(pv)).is_file():
-                                    data = Path(str(pv)).read_bytes()
-                                    if self._looks_like_image_bytes(data):
-                                        return data
+                            extracted = _extract_bytes_from_artifact_result(fn(aid))
+                            if extracted is not None:
+                                return extracted
                         except Exception:
                             pass
-                store_root = getattr(store, "root", None) or getattr(store, "data_root", None) or getattr(store, "db_path", None)
-                if store_root:
-                    sr_path = Path(store_root)
-                    search_roots.append(sr_path.parent if sr_path.is_file() else sr_path)
-
-        # 2. Relative sibling private_companion plugin_data directory fallback (zero hardcoded paths!)
-        sibling_pc = self.service.data_dir.parent / "astrbot_plugin_private_companion"
-        if sibling_pc.is_dir():
-            search_roots.append(sibling_pc)
-
-        # 3. Read-only SQLite lookup across cached/bounded native_image.sqlite3 stores (TTL 300s, timeout=1.5s)
-        seen_dbs: set[Path] = set()
-        now_m = time.monotonic()
-        for root in search_roots:
-            if not root.exists():
-                continue
-            cand_dbs = self._discover_native_image_dbs(root, now_m=now_m)
-            for db_file in cand_dbs:
-                if db_file in seen_dbs or not db_file.is_file():
-                    continue
-                seen_dbs.add(db_file)
-                try:
-                    conn = sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True, timeout=1.5)
-                    conn.row_factory = sqlite3.Row
-                    try:
-                        conn.execute("PRAGMA busy_timeout=1500")
-                        tables = {
-                            str(r[0])
-                            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-                        }
-                        if "artifacts" not in tables:
-                            continue
-                        cols = {
-                            str(r["name"])
-                            for r in conn.execute("PRAGMA table_info(artifacts)").fetchall()
-                        }
-                        id_col = "artifact_id" if "artifact_id" in cols else ("id" if "id" in cols else "")
-                        if not id_col:
-                            continue
-                        row = conn.execute(f"SELECT * FROM artifacts WHERE {id_col}=? LIMIT 1", (aid,)).fetchone()
-                        if row is None:
-                            continue
-                        row_dict = dict(row)
-                        for b_col in ("content", "bytes", "data", "blob"):
-                            bv = row_dict.get(b_col)
-                            if isinstance(bv, (bytes, bytearray, memoryview)):
-                                raw_b = bytes(bv)
-                                if self._looks_like_image_bytes(raw_b):
-                                    return raw_b
-                                marker_data = self._resolve_pcnimg_marker(raw_b, db_file)
-                                if marker_data:
-                                    return marker_data
-                        for p_col in ("file_path", "path", "relative_path", "rel_path", "blob_path", "storage_key"):
-                            pv = str(row_dict.get(p_col) or "").strip()
-                            if not pv:
-                                continue
-                            for cand_p in (Path(pv), db_file.parent / pv, db_file.parent / "blobs" / pv):
-                                if cand_p.is_file():
-                                    data = cand_p.read_bytes()
-                                    if self._looks_like_image_bytes(data):
-                                        return data
-                    finally:
-                        conn.close()
-                except Exception:
-                    continue
         return None
-
-    def _discover_native_image_dbs(self, root: Path, *, now_m: float | None = None) -> list[Path]:
-        """Find ``native_image.sqlite3`` under ``root`` using fixed probes + bounded walk + 300s cache."""
-        cache_key = str(root)
-        ts = time.monotonic() if now_m is None else now_m
-        cached = self._native_image_db_cache.get(cache_key)
-        if cached is not None and (ts - cached[0]) < NATIVE_IMAGE_DB_CACHE_TTL_S:
-            live = [p for p in cached[1] if p.is_file()]
-            if live or not cached[1]:
-                return live
-
-        found: list[Path] = []
-        seen: set[Path] = set()
-        fixed_candidates = (
-            root / "native_image.sqlite3",
-            root / "extensions" / "image" / "native_image.sqlite3",
-            root / "native_extensions" / "image" / "native_image.sqlite3",
-            root / "image" / "native_image.sqlite3",
-            root / "data" / "native_image.sqlite3",
-        )
-        for cand in fixed_candidates:
-            if cand.is_file() and cand not in seen:
-                seen.add(cand)
-                found.append(cand)
-
-        if not found:
-            base_depth = len(root.parts)
-            try:
-                for dirpath, dirnames, filenames in os.walk(root):
-                    cur_path = Path(dirpath)
-                    depth = len(cur_path.parts) - base_depth
-                    if "native_image.sqlite3" in filenames:
-                        db_p = cur_path / "native_image.sqlite3"
-                        if db_p not in seen:
-                            seen.add(db_p)
-                            found.append(db_p)
-                            if len(found) >= 6:
-                                break
-                    if depth >= 3:
-                        dirnames[:] = []
-                    else:
-                        dirnames[:] = [
-                            d for d in dirnames
-                            if d not in (".git", "__pycache__", "node_modules", ".venv", "media", "blobs", "tiles")
-                        ]
-            except OSError:
-                pass
-
-        if len(self._native_image_db_cache) > 32:
-            self._native_image_db_cache = {
-                k: v for k, v in self._native_image_db_cache.items() if (ts - v[0]) < NATIVE_IMAGE_DB_CACHE_TTL_S
-            }
-        self._native_image_db_cache[cache_key] = (ts, list(found))
-        return found
 
     def _persist_local_photo_bytes(
         self,
@@ -4602,7 +4830,15 @@ class CompanionBridge:
                 )
                 if isinstance(res, Mapping):
                     out = dict(res)
-                    out.setdefault("delivered", bool(out.get("ok") or out.get("sent") or out.get("delivered")))
+                    if "delivered" in out:
+                        is_delivered = bool(out.get("delivered"))
+                    elif "sent" in out:
+                        is_delivered = bool(out.get("sent"))
+                    elif "queued" in out:
+                        is_delivered = bool(out.get("queued"))
+                    else:
+                        is_delivered = bool(out.get("ok"))
+                    out["delivered"] = is_delivered
                     out.setdefault("blocked", bool(out.get("blocked") or out.get("review_blocked")))
                     return out
                 return {"delivered": bool(res), "blocked": False, "reason": "ok" if res else "not_delivered"}
@@ -4621,7 +4857,15 @@ class CompanionBridge:
             res = await settle_awaitable(deliver.call_with_payload(req), timeout=20.0)
             if isinstance(res, Mapping):
                 out = dict(res)
-                out.setdefault("delivered", bool(out.get("ok") or out.get("sent") or out.get("delivered")))
+                if "delivered" in out:
+                    is_delivered = bool(out.get("delivered"))
+                elif "sent" in out:
+                    is_delivered = bool(out.get("sent"))
+                elif "queued" in out:
+                    is_delivered = bool(out.get("queued"))
+                else:
+                    is_delivered = bool(out.get("ok"))
+                out["delivered"] = is_delivered
                 out.setdefault("blocked", bool(out.get("blocked") or out.get("review_blocked")))
                 return out
             return {"delivered": bool(res), "blocked": False, "reason": "ok" if res else "not_delivered"}
@@ -4635,10 +4879,12 @@ class CompanionBridge:
         *,
         host_api: Any | None = None,
     ) -> dict[str, Any]:
-        """Submit structured factual arrival context to ``private_companion``'s LLM proactive pipeline.
+        """Submit structured factual arrival context to ``private_companion``'s proactive pipeline.
 
-        Prefers CEP v1 minimal primitive ``submit_extension_media_moment(payload, mode="proactive")``
-        and falls back cleanly to legacy ``submit_autonomous_photo_moment``.
+        Priority 0: CEP v2 ``submit_proactive_signal`` (``companion.external-proactive.v1``).
+        Priority 1: CEP v1 ``submit_extension_media_moment(payload, mode="proactive")``.
+        Legacy fallback: ``submit_autonomous_photo_moment``.
+        Never falsely claims ``submitted=True`` when the host returns ``queued=False`` / ``delivered=False``.
         """
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return {"submitted": False, "fallback_pin_only": True, "reason": "bridge_disabled"}
@@ -4658,6 +4904,56 @@ class CompanionBridge:
             req["role_id"] = eff_rid
         req.setdefault("source_plugin", PLUGIN_ID)
 
+        def _normalize_proactive_response(raw_res: Any) -> dict[str, Any]:
+            if isinstance(raw_res, Mapping):
+                out = dict(raw_res)
+                explicit_keys = [k for k in ("submitted", "accepted", "queued", "delivered") if k in out]
+                if explicit_keys:
+                    accepted = any(bool(out.get(k)) for k in explicit_keys)
+                else:
+                    accepted = bool(out.get("ok"))
+                out["submitted"] = accepted
+                out["fallback_pin_only"] = (not accepted) or bool(out.get("fallback_pin_only", False))
+                return out
+            return {"submitted": bool(raw_res), "fallback_pin_only": not bool(raw_res), "reason": "ok" if raw_res else "rejected"}
+
+        # Priority 0: CEP v2 companion.external-proactive.v1 — submit_proactive_signal
+        pro_sig = probe_callable(api, "submit_proactive_signal")
+        if pro_sig is not None:
+            place_name = str(req.get("place_name") or req.get("place_id") or "新地点").strip()
+            summary = _truncate_chars(
+                str(req.get("caption") or req.get("summary") or f"刚抵达{place_name}并拍下留影"),
+                240,
+            )
+            sig_id = str(req.get("signal_id") or req.get("pin_id") or f"map_photo_{uuid4().hex[:10]}")
+            offered_sig: dict[str, Any] = {
+                "user_id": eff_uid,
+                "role_id": eff_rid,
+                "source_plugin": PLUGIN_ID,
+                "purpose": str(req.get("purpose") or "map_arrival_photo"),
+                "summary": summary,
+                "facts": {
+                    "schema": EXTERNAL_PROACTIVE_SCHEMA,
+                    "place_id": str(req.get("place_id") or ""),
+                    "place_name": place_name,
+                    "city": str(req.get("city") or ""),
+                    "weather": str(req.get("weather_label") or req.get("weather") or ""),
+                    "pin_id": str(req.get("pin_id") or ""),
+                },
+                "urgency": str(req.get("urgency") or "ambient"),
+                "media_ref": str(req.get("image_path") or req.get("thumb_ref") or req.get("art_key") or ""),
+                "ttl_seconds": 1800,
+                "idempotency_key": str(req.get("idempotency_key") or sig_id),
+            }
+            sig_kwargs = pro_sig.filter_kwargs(offered_sig)
+            if not pro_sig.missing_required(1, sig_kwargs):
+                try:
+                    res = await settle_awaitable(pro_sig.call(sig_id, **sig_kwargs), timeout=15.0)
+                    return _normalize_proactive_response(res)
+                except Exception as exc:
+                    logger.debug("CEP v2 submit_proactive_signal failed: %s", exc)
+                    return {"submitted": False, "fallback_pin_only": True, "reason": f"error:{exc}"}
+
         # Priority 1: CEP v1 minimal primitive #2 — submit_extension_media_moment(payload, mode="proactive")
         prim = probe_callable(api, "submit_extension_media_moment")
         if prim is not None and prim.can_call_with_payload(req, mode="proactive", user_id=eff_uid, role_id=eff_rid):
@@ -4666,13 +4962,7 @@ class CompanionBridge:
                     prim.call_with_payload(req, mode="proactive", user_id=eff_uid, role_id=eff_rid),
                     timeout=15.0,
                 )
-                if isinstance(res, Mapping):
-                    out = dict(res)
-                    accepted = bool(out.get("submitted") or out.get("accepted") or out.get("queued") or out.get("ok"))
-                    out["submitted"] = accepted
-                    out.setdefault("fallback_pin_only", not accepted and bool(out.get("fallback_pin_only", False)))
-                    return out
-                return {"submitted": bool(res), "fallback_pin_only": not bool(res), "reason": "ok" if res else "rejected"}
+                return _normalize_proactive_response(res)
             except Exception as exc:
                 logger.debug("submit_extension_media_moment(proactive) bridge call failed: %s", exc)
                 return {"submitted": False, "fallback_pin_only": True, "reason": f"error:{exc}"}
@@ -4686,13 +4976,7 @@ class CompanionBridge:
 
         try:
             res = await settle_awaitable(submit.call_with_payload(req), timeout=15.0)
-            if isinstance(res, Mapping):
-                out = dict(res)
-                accepted = bool(out.get("submitted") or out.get("accepted") or out.get("queued") or out.get("ok"))
-                out["submitted"] = accepted
-                out.setdefault("fallback_pin_only", not accepted and bool(out.get("fallback_pin_only", False)))
-                return out
-            return {"submitted": bool(res), "fallback_pin_only": not bool(res), "reason": "ok" if res else "rejected"}
+            return _normalize_proactive_response(res)
         except Exception as exc:
             logger.debug("submit_autonomous_photo_moment bridge call failed: %s", exc)
             return {"submitted": False, "fallback_pin_only": True, "reason": f"error:{exc}"}
