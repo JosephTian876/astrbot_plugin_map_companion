@@ -823,7 +823,13 @@ class TestPhotoPinSyncCaptionsAndAutonomy(unittest.TestCase):
     def test_auto_photo_on_arrival_and_autonomous_photo_share_mode_guards(self) -> None:
         """Defaults, sleep-lock, daily cap, cooldown, proactive delegation, pin_only fallback, and ZERO word-lists."""
         # 1. Verify schema & runtime defaults
-        schema = json.loads((REPO_ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        raw_schema = json.loads((REPO_ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        schema = {}
+        for k, v in raw_schema.items():
+            if isinstance(v, dict) and v.get("type") == "object" and isinstance(v.get("items"), dict):
+                schema.update(v["items"])
+            else:
+                schema[k] = v
         self.assertIs(schema["auto_photo_on_arrival"]["default"], False)
         self.assertEqual(schema["autonomous_photo_share_mode"]["default"], "proactive_budget")
         self.assertEqual(schema["autonomous_photo_daily_limit"]["default"], 2)

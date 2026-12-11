@@ -645,7 +645,8 @@ async def test_dual_matrix_zero_intrusion_full_synergy_and_hot_uninstall(tmp_pat
         assert bridge.is_connected is True
         assert bridge.cep_v1_active is True
         assert len(host.context_providers) == 1
-        assert len(host.event_subscribers) == 5
+        assert len(host.event_subscribers) == 6
+        assert "room.state_synced" in host.event_subscribers
         assert len(host.gateway_extensions) == 1
         assert len(host.ui_cards) == 1
 

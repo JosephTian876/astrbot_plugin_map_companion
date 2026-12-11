@@ -154,7 +154,7 @@ test("Item #7: Unified concentric border-radius tokens across all CSS files and 
     ["--mc-r-pill", "999px"],
     ["--mc-r-xs", "var\\(--mc-r-micro\\)"],
     ["--mc-r-sm", "var\\(--mc-r-control\\)"],
-    ["--mc-r-md", "var\\(--mc-r-control\\)"],
+    ["--mc-r-md", "var\\(--mc-r-subcard\\)"],
     ["--mc-r-lg", "var\\(--mc-r-panel\\)"],
     ["--mc-r-xl", "var\\(--mc-r-stage\\)"],
     ["--mc-r-sheet", "var\\(--mc-r-stage\\)"],

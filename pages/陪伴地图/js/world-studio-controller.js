@@ -683,4 +683,28 @@ export function bindWorldStudioEvents(app) {
       ui.toast(err.message || "续程操作失败", "risk");
     }
   };
+
+  document.getElementById("btn-calibrate-world-places")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-calibrate-world-places");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiClient.calibratePlaces({ role_id: store.state.world?.role_id, world_id: store.state.world?.world_id });
+      store.set(
+        {
+          ...(res?.world ? { world: res.world } : {}),
+          ...(Array.isArray(res?.places) ? { places: res.places } : {}),
+          ...(Array.isArray(res?.edges) ? { edges: res.edges } : {}),
+          ...(res?.presence ? { presence: res.presence } : {}),
+          ...(res?.scene_snapshot ? { scene_snapshot: res.scene_snapshot } : {}),
+        },
+        "places_calibrated"
+      );
+      const cnt = Number(res?.calibrated_count || 0);
+      ui.toast(cnt > 0 ? `已通过高德校准 ${cnt} 处地标真实坐标` : "全部地标坐标已与检索结果一致");
+    } catch (err) {
+      ui.toast(err.message || "高德校准坐标失败", "risk");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
 }

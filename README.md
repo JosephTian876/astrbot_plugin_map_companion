@@ -2,34 +2,34 @@
 
 > **让任意 AI 伙伴真真实实活在一个有距离、有天气、有光阴、有小家的世界里。**
 >
-> [![Version](https://img.shields.io/badge/version-1.0.0--beta.4-c67a52.svg)](RELEASE_NOTES.md)
+> [![Version](https://img.shields.io/badge/version-1.0.0-c67a52.svg)](RELEASE_NOTES.md)
 > [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-4f7c66.svg)](LICENSE)
 > [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.24.2%20%7C%204.29%20%7C%204.30%2B-5b6e8a.svg)](https://github.com/AstrBotDevs/AstrBot)
-> [![Zero Hard Deps](https://img.shields.io/badge/CEP%20v1-纯选装零侵入-8a6b4f.svg)](#cep-v1-纯选装零侵入生态联动)
+> [![Zero Hard Deps](https://img.shields.io/badge/Ecosystem-Tier--0%20%2B%20CEP%20v2-8a6b4f.svg)](#生态联动tier-0-原版兼容--cep-v2-纯选装热插拔)
 
-面向 AstrBot 生态打造的 **100% 角色中立、跨平台通用空间陪伴插件（`v1.0.0-beta.4` 公开测试版）**——内置 **3 档渐进式渲染**（完整 3D 地球 / 轻量 2D 平面 / 零负载纯文字陪伴）、**绘本建筑风 2D 温馨室内平面图**、**7 套零成本通用世界模板**、**6 套纸感暖调与夜间主题**、**15 个聊天建世界与互动工具**、**全域「点哪聊哪」与场景灯箱**、**实时出行 ETA 进度弧 HUD**、**纸感 3D 翻面时光明信片**、**晴雨天光共鸣带**，以及 **CEP v1 纯选装零侵入热插拔联动**。
+面向 AstrBot 官方插件市场打造的 **100% 角色中立、跨平台通用空间陪伴插件（`v1.0.0` 正式版）**——内置 **3 档渐进式渲染**（完整 3D 地球 / 轻量 2D 平面 / 零负载纯文字陪伴）、**绘本建筑风 2D 温馨室内平面图**、**7 套零成本通用世界模板**、**6 套纸感暖调与夜间主题**、**3 个高内聚域对话工具（较旧 16 工具直降 ~78% 工具 Token）**、**全域「点哪聊哪」与场景灯箱**、**实时出行 ETA 进度弧 HUD**、**纸感 3D 翻面时光明信片**、**晴雨天光共鸣带**，以及 **开箱兼容原版陪伴插件的 Tier-0 只读快照桥接 + CEP v2 纯选装零侵入热插拔联动**。
 
 ---
 
 ## ⚡ 30 秒萌新极速上手
 
 1. **安装插件**：
-   - 在 AstrBot 管理后台「插件市场」通过仓库地址一键安装：`https://github.com/JosephTian876/astrbot_plugin_map_companion`；
+   - 在 AstrBot 管理后台「插件市场」搜索 **`astrbot_plugin_map_companion`** 或通过仓库地址一键安装：`https://github.com/JosephTian876/astrbot_plugin_map_companion`；
    - 或手动将本仓库克隆/解压至 `AstrBot/data/plugins/astrbot_plugin_map_companion`（兼容原版 AstrBot **`4.30+`** 与 **`4.29`**，最低支持 `>=4.24.2`）。
 2. **零配置开箱即用**：无需填写任何 API Key、无需安装其他依赖插件（`requirements.txt` 仅需 `aiohttp` + `pyyaml`），重载插件即可运行。
 3. **打开地图**：
    - 在 AstrBot 控制台左侧栏点击 **「陪伴地图」** 直接进入；
-   - 或在任意私聊/群聊发送 **`/地图`**（或 `/map`）查看此刻位置、天气、时间与本地独立入口链接。
+   - 或在私聊发送 **`/地图`**（或 `/map`）获取带 **5 分钟一次性鉴权码（`?code=`）** 的安全入口链接（群聊与非主人私聊自动脱敏，绝不泄露链接与凭证）。
 
-### 萌新只需看这 3 项（其余 35 项保持默认即可！）
+### 萌新只需看这 3 项（配置页已按 6 大中文分组折叠，其余保持默认即可！）
 
-| 配置项 | 默认值 | 什么时候需要改？ |
+| 配置项（位于「🚀 基础与开箱设置」） | 默认值 | 什么时候需要改？ |
 | :--- | :--- | :--- |
-| **`default_world_template`**（默认世界模板） | `modern_apartment`（现代暖光公寓） | 想换成江南古风雅院、都市复式 Loft、海滨小屋、奇幻星象塔楼或移动陆行舰时，也可在网页右上角「🛠️ 世界工坊」随时一键切换。 |
-| **`render_tier`**（渲染档位） | `auto`（自动匹配硬件） | 低配机/纯文字党选 **`text`**（不加载地图引擎、不启独立服务、零显存占用）；想要完整 3D 地球选 **`full`**；省电选 **`flat`**。 |
-| **`user_home_city`**（你的常驻城市） | 留空（零配置可用） | 想体验「跨城距离弧线 / 两城天气与时差共鸣」时填入城市名即可；若配合手机端实时定位则自动接管。 |
+| **`default_preset`**（开箱默认世界模板） | `modern_apartment`（现代暖光公寓） | 想换成江南古风雅院、都市复式 Loft、海滨小屋、奇幻星象塔楼或移动陆行舰时，也可在网页右上角「🛠️ 世界工坊」随时一键切换。 |
+| **`render_tier`**（客户端渲染档位） | `auto`（自动匹配硬件） | 低配机/纯文字党选 **`text`**（不加载地图引擎、不启独立服务、零显存占用）；想要完整 3D 地球选 **`full`**；省电选 **`flat`**。 |
+| **`user_home_city`**（你所在的城市） | 留空（零配置可用） | 想体验「跨城距离弧线 / 两城天气与时差共鸣」时填入城市名即可；未配置时地图绝不虚构默认坐标，配合手机端实时定位后自动接管。 |
 
-> 💡 **小贴士**：`render_tier = text`（纯文字档位）会自动跳过 `maplibre-gl.js` 解析、关闭独立 Web 端口并精简重型渲染开销，非常适合小上下文模型或纯文字陪伴用户。
+> 💡 **小贴士**：`render_tier = text`（纯文字档位）会自动跳过 `maplibre-gl.js` 解析、关闭独立 Web 端口并精简对话工具，非常适合小上下文模型或纯文字陪伴用户。
 
 ---
 
@@ -38,7 +38,7 @@
 ### 1. 三档渐进式渲染引擎（从 3D 地球到零负载纯文字）
 | 档位 | 适用场景 | 能力与性能特性 |
 | :--- | :--- | :--- |
-| **🌍 `full`（完整 3D 地球）** | 桌面端 / 主流手机 | 本地打包 MapLibre GL v5（0 外链 CDN）、3D 地球与地形建筑、按需航线与真实街道路网通勤动画、实时光照与天气氛围。 |
+| **🌍 `full`（完整 3D 地球）** | 桌面端 / 主流手机 | 本地打包 MapLibre GL v5（0 外链 CDN）、3D 地球与地形建筑、国内高德直连地标/逆地理与真实拖拽校准、按需航线与街道路网通勤动画、实时光照与天气氛围。 |
 | **🗺️ `flat`（轻量 2D 平面）** | 核显笔记本 / 省电优先 | 2D 平面地图与绘本建筑室内图，流畅丝滑且大幅降低 GPU 功耗。 |
 | **📜 `text`（纯文字陪伴模式）** | 低配设备 / 纯文字党 | 启动时 **0 字节加载 `maplibre-gl.js`**，优雅呈现双城天气、当地时刻、实时通勤进度与房间状态卡片，并可一键切回地图。 |
 
@@ -53,68 +53,59 @@
 7. 🚢 **`mobile_ark` · 移动陆行舰 · 大陆巡航**：舰桥主控室 / 观星舱 / 休息舱 / 机修工坊 / 露天甲板 + 巡航大世界。
 
 ### 3. 绘本建筑风 2D 温馨室内平面 & 混合 AI 精绘底图工作室
-- **绘本建筑平面图**：静态建筑墙体/90° 门弧层与动态角色漫步层解耦分离，内置 16+ 家具建筑图元、随太阳高度角变化的连续窗光与窗外雨雪粒子、单行清爽顶栏。
-- **3 种底图模式自由切换**：矢量建筑手绘（0 费用） / **✨ AI 精绘底图工作室**（参考图生图 + 画布涂抹局部蒙版羽化改图 + 8 版本一键回退） / **🖼️ 自传底图**（自动魔数校验与 EXIF 剥离）+ 拖拽锚点校准。
+- **绘本建筑平面图**：静态建筑墙体/90° 门弧层与动态角色漫步层解耦分离，支持多楼层编辑、拖拽/旋转/撤销/重做与 16+ 家具建筑图元、连续窗光与窗外雨雪粒子。
+- **3 种底图模式自由切换**：矢量建筑手绘（0 费用） / **✨ AI 精绘底图工作室**（参考图生图 + 画布涂抹局部蒙版羽化改图 + 8 版本一键回退） / **🖼️ 自传底图**（魔数校验 + 无论是否安装 Pillow 均自动剥离 JPEG/PNG EXIF 隐私元数据）+ 拖拽锚点校准。
 
 ### 4. 6 套纸感暖调与夜间主题（全量 WCAG AA · 0 硬编码色值）
-严格遵循 **纸感暖调 + 宋体标题 + 三阶同心圆角** 设计语言，支持浅/深色自动切换与 6 套完整令牌主题：
+严格遵循 **纸感暖调 + 宋体标题 + 四轴外观令牌（圆角/密度/字阶/动效）** 设计语言，支持与陪伴小屋及 Android 客户端外观无缝同步：
 - `dawn`（无印纸感暖调） · `courtyard`（庭院青绿） · `dusk`（暮色琥珀） · `walnut`（胡桃木书房） · `night`（星夜蓝图） · `contrast`（高对比无障碍）。
 
-### 5. 全域「点哪聊哪」、移动端场景灯箱 & 实时出行 ETA HUD
-- **全域「点哪聊哪」**：点击任意地标、360° 街景朝向或回忆胶囊即可轻声随聊；默认 **模式 A**（地图内以角色真实人设回应并记入记忆，不刷私聊消息），可一键切至 **模式 B** 同步至私聊；群聊自动脱敏。
-- **移动端灯箱与原生原图保存**：全屏赏图支持双指/滚轮缩放与拖拽，移动端采用「顶栏单行省略号 + 独立 40×40px 关闭钮 + 底部居中毛玻璃操作胶囊」排版，点击「⬇️ 下载原图」优先调用 `CompanionAndroidBridge.downloadImage` 直存相册，浏览器端优雅回退 `<a download>`。
-- **实时出行 ETA 进度弧 HUD & 统一交通图标**：自动融合高德/滴滴实时导航 ETA 与 Wi-Fi 锚点静置省电（居家/公司不误判在途），移动端自动避让右侧竖排浮控轨（零遮挡），全仓统一步行/骑行/驾车/打车/公交/轨交/列车/航班/轮渡图标，同频时区模式清晰标注 `· 同频`。
-- **💌 纸感 3D 翻面「时光明信片」 & 🌅 「晴雨天光共鸣带」（均 0 首屏负担 / 0 额外 Token）**：
-  - **时光明信片**：在旅途手账中纯前端按需冲印纸感明信片——正面呈现场景画作或手绘微缩路径弧线 + 主题自适应双色地理邮戳 + 宋体抵达心声，丝滑 3D 翻面查看两城气温对照与双人头像联名邮票，一键直存相册；
-  - **晴雨天光共鸣带**：在纯文字与双城视图呈现 `52px` 高三阶圆角双城实时天光渐变丝带，当触发「两城同雨 / 同赏日落 / 温差 >= 12°C / 刚落地报平安」时浮现呼吸暖光小徽章，轻点直接带天光上下文唤起「点哪聊哪」轻语！
+### 5. 全域「点哪聊哪」、移动端场景灯箱、实时出行 ETA HUD & 拓展包中心
+- **全域「点哪聊哪」**：点击任意地标、360° 街景朝向或回忆胶囊即可轻声随聊；默认 **模式 A**（地图内以角色真实人设回应，不刷私聊消息），可一键切至 **模式 B** 同步至私聊；群聊自动脱敏。
+- **移动端灯箱与 Android WebView 双向桥接**：内置完整 `CompanionAndroidChannel` / `CompanionAndroidBridge` 双向钩子（实时推送、渲染模式切换、会话重连、一键返回陪伴小屋与原图保存）。
+- **实时出行 ETA 进度弧 HUD & 时光明信片 & 晴雨天光共鸣带**：自动融合实时导航 ETA 与 Wi-Fi 锚点静置省电；按需冲印 3D 翻面纸感明信片与双城天光共鸣丝带。
+- **离线拓展包中心（`packs-v1.0.0`）**：支持一键下载或离线拖入 `.zip` 安装高清地球地形包（Natural Earth CC0）与离线双语地名路网包（GeoNames CC-BY-4.0），全量强制 SHA-256 校验、SSRF 防护与流式大包上传。
 
-### 6. 15 个内置 AstrBot 对话工具 & `world-architect` Skill
-内置 [`skills/world-architect/SKILL.md`](skills/world-architect/SKILL.md) 并在对话中提供 **15 个开箱即用工具**（全部可在网页「🧩 内置技能指南」或配置 `disabled_llm_tools` 逐项开关，群聊自动门控重型/私密工具）：
+### 6. 3 个高内聚域对话工具 & `world-architect` Skill（Token 直降 ~78%）
+内置 [`skills/world-architect/SKILL.md`](skills/world-architect/SKILL.md)，将原 16 个零散工具收敛为 **3 个确定性高内聚域工具**，在保留 100% 全部能力的同时将每轮工具 Schema 开销直降 **~78%** 并锁定 KV-Cache 前缀稳定性（群聊仅开放只读的 `map_observe`）：
 
-| 类别 | 工具名 | 功能说明 |
+| 工具名 | 权限范围 | 核心动作与能力 |
 | :--- | :--- | :--- |
-| **空间视野与查询** | `map_look_around`、`map_check_world` | 环顾当前房间/地标/天气/周边状态，查询世界与地点详情。 |
-| **出行与日程** | `map_move_to_place`、`map_plan_itinerary` | 立即步行/骑行/乘车/乘机前往某地，或规划当日多站自主行程。 |
-| **世界与室内共建** | `map_create_world`、`map_apply_world_template`、`map_design_floorplan`、`map_edit_indoor_layout`、`map_cobuild_room`、`map_add_landmark`、`map_manage_place_or_route` | 对话中新建世界、切模板、设计户型、添置家具/小惊喜、管理地标与路线。 |
-| **画作、回忆与心愿** | `map_generate_scene_art`、`map_generate_illustrated_map`、`map_pin_memory`、`map_manage_wishlist` | 绘制此刻场景画作或俯视手绘底图、封存空间回忆胶囊、维护共同心愿清单。 |
+| **`map_observe`** | 私聊 / 群聊（自动脱敏） | `look`（环顾房间/地图含可选实时 JPEG 画面）、`check`（周边地标/路线/天气）、`itinerary`（当前与待执行行程）、`memories`、`album`。 |
+| **`map_room_studio`** | 仅主人私聊 | `move`（真实通勤或步入房间）、`plan_itinerary`（多站日程）、`cobuild`（原子房间共创）、`edit_indoor`（多楼层与软装改造）、`design_floorplan`（整体户型设计）、`cocreate_draft`（L1-L3 共创提案与时光机回滚）、`generate_scene_art`（绘制此刻场景插画）。 |
+| **`map_world_edit`** | 仅主人私聊 | `create_world`（自然语言新建世界）、`apply_template`（切换 7 套模板）、`add_landmark`、`manage_place_or_route`（编辑/删除地标与路线）、`manage_wishlist`（共同愿望清单）、`pin_memory`（封存回忆胶囊/照片钉）、`generate_illustrated_map`（AI 精绘底图）。 |
 
 ---
 
-## 🔌 CEP v1 纯选装零侵入生态联动
+## 🔌 生态联动（Tier-0 原版兼容 + CEP v2 纯选装热插拔）
 
-陪伴地图遵循 **CEP v1（Companion Extension Protocol）** 纯选装微内核设计，做到 **「独立可满血，合体更惊艳，卸载零残留」**：
+陪伴地图坚持 **「独立可满血，原版即联动，CEP v2 更深度，卸载零残留」**：
 
-- **100% 独立运行**：不依赖任何其他插件即可完整启动、建世界、看 3D 地球、画室内平面、对话调工具。
-- **可选联动「我会永远陪着你」(`astrbot_plugin_private_companion`)**：
-  - 未安装地图时，主插件 **0 行地图代码执行、0 额外 Prompt Token、`system_hash` 100% 不变、0 报错**；
-  - 装上地图后，无论启动先后顺序，自动通过 CEP v1 五大通用钩子热插拔接入：
-    1. `ContextProviderRegistry`：按需提供精简空间上下文（`<= 120` Token）、视觉简报与旅途主动素材；
-    2. `ExtensionEventBus`：订阅 `device.context_updated`（融合实时 ETA 与 Wi-Fi 锚点）、`moment.created`（手机此刻照片进程内零延迟自动钉图）、`role.state_changed`、`activity.interaction`、`media.generated`；
-    3. `GatewayExtensionMount`：地图自带 `/map/*` 与 `/map/ws` 安全反代处理器挂载到移动网关，手机 App 通过 Adaptive Feature Gate 自动点亮地图入口；
-    4. `companion_whisper()`：地图内部完成地标/街景/回忆上下文编排与群聊脱敏，直接调用主插件通用人设轻语（不绑死 `together` 扩展）；
-    5. `UIExtensionCard`：在陪伴小屋动态注册入口卡片并支持 6 套主题同步。
-  - 热停用或卸载地图时，`terminate()` 自动反注册全部 5 项钩子并关闭代理会话，主插件无需重启即无损回退。
-- **可选联动「我会牢牢记住你」(`astrbot_plugin_memory_companion`)**：空间记忆严格写入 `metadata.geo_*`，绝不污染标签体系；未安装时自动使用本地 SQLite 空间记忆胶囊。
+| 联动层级 | 适用环境 | 开箱体验 |
+| :--- | :--- | :--- |
+| **Standalone（独立运行）** | 仅安装陪伴地图 | 100% 完整功能：3D 地球、室内平面、3 域工具、自主行程、本地空间回忆与临时尾注上下文注入。 |
+| **Tier-0 只读快照桥接** | **原版上游 `astrbot_plugin_private_companion`** | 无需任何魔改即可自动探测并只读同步角色名称、人设档案、实时心情、睡眠与日程；地图继续使用 KV-Cache 友好的临时尾注注入空间在场感。 |
+| **CEP v1 / CEP v2 深度联动** | 支持 CEP 微内核的 `private_companion` | 自动启用 `companion.external-state.v1`（声明式位置槽位 + `exclude_actions: ["image.edit", "cosplay"]` 防生图串场）、`companion.external-proactive.v1`（统一门控主动留影信号）、6 类事件订阅（含 `room.state_synced`）、`/map/*` 移动网关反代、人设轻语与小屋 3D 地球仪入口卡片。 |
+| **记忆伴侣联动** | `astrbot_plugin_memory_companion` | 空间记忆与愿望清单自动写入 `metadata.geo_*`，不污染原有标签体系；未安装时无缝回退本地 SQLite 记忆胶囊。 |
 
 ---
 
 ## 🔒 隐私安全与网络访问透明声明
 
-本插件坚持 **隐私最小化、本地优先、透明可控** 原则：
+本插件坚持 **隐私最小化、默认关闭公网暴露、默认拒绝陌生人越权** 原则：
 
-1. **外部开源地理服务清单（均为公开只读数据，按需访问且本地缓存）**：
-   - **天气与气象**：[Open-Meteo](https://open-meteo.com/)（仅传经纬度，无需 Key，30 分钟本地缓存）
-   - **地图底图与矢量瓦片**：OpenStreetMap / OpenFreeMap / Esri World Imagery & Labels / AWS Open Terrarium DEM / NASA GIBS / EOX Sentinel-2（全量经严格域名白名单代理，**零 CARTO、零第三方 CDN 脚本**；前端 `MapLibre GL` 与 `Pannellum` 100% 本地静态打包）
-   - **路网与街景百科**：FOSSGIS OSRM / Valhalla / BRouter（按需算路并缓存 30 天）、Panoramax / KartaView 开源街景、Wikipedia 公开词条
-   - **商业底图零落盘承诺**：绝不缓存或转存商业受限瓦片数据，严格遵守各开源数据源许可协议（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）
-2. **定位、Wi-Fi 锚点与群聊隐私铁壁**：
-   - 手机实时定位、公里数、电量/网络状态、私人照片与愿望清单 **严格限定私聊/主人视角**；进入群聊时前后端双重自动剥离，并自动禁用私密及重型建世界工具；
+1. **私聊身份校验与一次性鉴权码**：
+   - `/地图` 链接下发、修改子命令与共创提案交互严格校验主人/管理员身份（`is_admin()`、`owner_user_ids` 或已绑定陪伴主人），陌生人私聊与群聊仅可见脱敏概览；
+   - 独立网页链接采用 **5 分钟单次有效 `?code=` 引导码**，首次访问即通过 `302` 清除 URL 参数并签发 `HttpOnly; SameSite=Strict` 会话 Cookie，重放即返回 `401`。
+2. **群聊隐私铁壁与脱敏**：
+   - 群聊模式下前后端双重剥离用户家坐标/城市、代理设置、自定义生图地址、高德密钥、控制台地址、公网隧道、手机实时定位与私密回忆，且自动隐藏写操作工具；
    - Wi-Fi 锚点仅保留语义类别（如 `home`/`work`），**绝不记录或透传原始 SSID / BSSID / MAC 地址**；
-   - 用户上传的自定义底图与照片均做魔数校验、拒绝 SVG/脚本并自动剥离 EXIF 隐私信息。
-3. **本地网络安全与零公网默认暴露**：
-   - 独立 Web 服务默认 **仅监听 `127.0.0.1:18768`**，自动生成每安装独立的 256-bit 随机鉴权令牌（`.standalone_auth_token`，权限 `0600`）与 `HttpOnly; SameSite=Strict` 会话 Cookie，执行严格回环 CORS 白名单；
-   - 临时公网隧道 **`enable_quick_tunnel` 默认关闭**，仅在用户主动显式开启时运行；
-   - `/map/*` 网关反代内置多层目录穿越/编码绕过拦截与白名单校验，绝不透传宿主凭证。
+   - 上传底图与照片均校验文件头魔数、拦截 SVG/脚本并剥离 EXIF 元数据（内置纯 Python JPEG/PNG 剥离回退，无 Pillow 时同样安全）。
+3. **供应链安全与本地网络安全**：
+   - 在线拓展包强制 SHA-256 校验、跳转链 SSRF 防护与实际解压字节防炸弹上限；自定义生图 URL 实施 SSRF 校验且更换地址自动清空旧 API Key；
+   - 独立 Web 服务默认 **仅监听 `127.0.0.1:18768`**，临时公网隧道 `enable_quick_tunnel` 与外部 `/mcp` 接口均默认关闭；本地离线包目录挂载严格限定本机回环访问。
+4. **外部开源地理服务透明清单**：
+   - 所有在线地图、气象（Open-Meteo）、路网（OSRM/Valhalla/BRouter）、街景（Panoramax/KartaView）与百科数据均经域名白名单访问；商业受限底图（Esri / Google）严守条款零磁盘缓存，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 
@@ -124,18 +115,14 @@
 ```bash
 python main.py --host 127.0.0.1 --port 18768
 ```
-启动日志会输出带随机访问令牌的本地 URL，浏览器直接打开即可完整体验（受限沙盒 iframe 亦完全兼容，零裸 `localStorage` 报错）。
 
 ### 运行全套自动化测试
 ```bash
-# 1. Python 后端全套单测（含核心纯度、CEP v1 解耦与双矩阵验收）
-pytest -q
+# 1. Python 后端全套单测（支持 pytest-xdist 并行）
+pytest -n auto -q
 
-# 2. 前端语法、主题 WCAG AA 对比度、首屏体积与移动端灯箱/HUD 校验
+# 2. 前端语法、主题 WCAG AA 对比度、首屏体积与移动端/3D/Android 桥接校验
 node --test tests/*.mjs
-
-# 3. 无头 Chrome 移动端排版、骑行 HUD AABB 零碰撞与灯箱 E2E
-node tests/test_mobile_webui_layout_e2e.cjs
 ```
 
 ---
@@ -144,5 +131,5 @@ node tests/test_mobile_webui_layout_e2e.cjs
 
 - 本插件代码采用 **[GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)** 开源发布。
 - 开源仓库地址：[https://github.com/JosephTian876/astrbot_plugin_map_companion](https://github.com/JosephTian876/astrbot_plugin_map_companion)
-- 内置打包的开源组件（MapLibre GL JS、Pannellum、Natural Earth 等）及数据来源声明详见 **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**。
+- 内置开源组件（MapLibre GL JS、Pannellum、Natural Earth CC0、GeoNames CC-BY-4.0 等）及数据来源声明详见 **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**。
 - 版本更新说明详见 **[RELEASE_NOTES.md](RELEASE_NOTES.md)**。

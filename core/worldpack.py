@@ -946,8 +946,8 @@ class WorldPackManager:
                         subtitle=f"根据描述生成的{primary['city']}地标",
                         kind=kind,
                         indoor_or_outdoor=io,
-                        lat=round(primary["lat"] + dlat, 5),
-                        lng=round(primary["lng"] + dlng, 5),
+                        lat=round(primary["lat"] + dlat, 6),
+                        lng=round(primary["lng"] + dlng, 6),
                         canvas_x=cx,
                         canvas_y=cy,
                         timezone=primary["tz"],
@@ -957,6 +957,7 @@ class WorldPackManager:
                         backdrop_key=bkey,
                         visual_brief=f"{primary['city']}极具本地氛围的{label}，光线层次柔和",
                         summary=f"位于{primary['city']}的{label}，适合漫步或小坐。",
+                        tags=["approx_coord"],
                     )
                 )
                 edges.append(

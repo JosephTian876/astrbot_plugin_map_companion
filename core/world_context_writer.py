@@ -341,8 +341,8 @@ def build_scene_visual_brief_text(
 
 
 STANDALONE_SPATIAL_GUIDANCE = (
-    "【空间在场】系统会随消息附上实时世界与房间环境；请自然感知所处光线、摆设与最近变化，严禁复述坐标/ID；"
-    "查询周边地标/天气/回忆可调用 map_check_world，出发或进房可调用 map_move_to_place，封存回忆可调用 map_pin_memory。"
+    "【空间在场】系统随消息附带实时世界与房间环境，请自然感知光线、摆设与变化，严禁复述坐标/ID；"
+    "查询周边/天气/行程/回忆用 map_observe，出行/房间共创/生图用 map_room_studio，建世界/地标/愿望单/封存回忆用 map_world_edit。"
 )
 
 

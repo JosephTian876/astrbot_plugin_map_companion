@@ -136,34 +136,30 @@ def _extract_llm_tool_schemas_from_ast() -> dict[str, dict[str, Any]]:
 async def test_token_budget_5_plus_1_and_group_gate(tmp_path: Path) -> None:
     schemas = _extract_llm_tool_schemas_from_ast()
     assert set(schemas.keys()) == set(MAP_SKILL_TOOL_NAMES)
-    assert len(MAP_SKILL_TOOLS) == 16
-    assert len(COMPANION_CORE_TOOL_NAMES) == 6
-    assert "map_cocreate_draft" in COMPANION_CORE_TOOL_NAMES
+    assert len(MAP_SKILL_TOOLS) == 3
+    assert len(COMPANION_CORE_TOOL_NAMES) == 3
+    assert set(COMPANION_CORE_TOOL_NAMES) == {"map_observe", "map_room_studio", "map_world_edit"}
 
     def _tok(names: set[str]) -> int:
         payload = json.dumps([schemas[n] for n in sorted(names)], ensure_ascii=False)
         return estimate_context_tokens(payload)
 
     guidance_tok = estimate_context_tokens(STANDALONE_SPATIAL_GUIDANCE)
-    all16_tok = _tok(set(MAP_SKILL_TOOL_NAMES)) + guidance_tok
-    priv6_tok = _tok(set(COMPANION_CORE_TOOL_NAMES)) + guidance_tok
-    # W2-10 + W2-12 unified security: map_pin_memory is strictly group-gated by default so group chat
-    # exposes ONLY pure read-only tools (even smaller static prefix, zero group write leakage).
+    priv3_tok = _tok(set(COMPANION_CORE_TOOL_NAMES)) + guidance_tok
     grp_ro_names = set(COMPANION_CORE_TOOL_NAMES) - set(map_main.MapCompanionPlugin.GROUP_GATED_AUTHORING_TOOLS)
-    assert grp_ro_names == {"map_look_around", "map_check_world"}
+    assert grp_ro_names == {"map_observe"}
     grp_ro_tok = _tok(grp_ro_names) + guidance_tok
 
-    assert priv6_tok <= 1750, f"Private 5+1 schema+guidance={priv6_tok} exceeds 1750 tok!"
-    assert grp_ro_tok <= 850, f"Group read-only schema+guidance={grp_ro_tok} exceeds 850 tok!"
-    assert priv6_tok < all16_tok * 0.55, f"Expected substantial slimming vs 16 tools ({priv6_tok} vs {all16_tok})"
+    assert priv3_tok <= 1150, f"Private 3-domain schema+guidance={priv3_tok} exceeds 1150 tok!"
+    assert grp_ro_tok <= 420, f"Group read-only schema+guidance={grp_ro_tok} exceeds 420 tok!"
 
-    # Default service config activates ONLY 5+1 tools
+    # Default service config activates all 3 consolidated domain tools
     svc = _make_service(tmp_path)
     try:
         status = svc.get_skill_tools_status()
         assert status["preset"] == "companion"
-        assert status["total"] == 16
-        assert status["enabled_count"] == 6
+        assert status["total"] == 3
+        assert status["enabled_count"] == 3
         enabled_names = {t["name"] for t in status["tools"] if t["enabled"]}
         assert enabled_names == set(COMPANION_CORE_TOOL_NAMES)
 
@@ -828,6 +824,7 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
 
         soft_ui_ev = SimpleNamespace(
             is_private_chat=lambda: True,
+            is_admin=lambda: True,
             plain_result=lambda t: t,
             get_ui_interaction=lambda: SimpleNamespace(action_id="soften", data={"proposal_id": pid_live}, expected_revision=1),
         )
@@ -836,6 +833,7 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
 
         stale_ui_ev = SimpleNamespace(
             is_private_chat=lambda: True,
+            is_admin=lambda: True,
             plain_result=lambda t: t,
             get_ui_interaction=lambda: SimpleNamespace(action_id="approve", data={"proposal_id": pid_live, "expected_revision": 999}, expected_revision=999),
         )
@@ -845,6 +843,7 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
         cur_rev_for_ui = svc.get_cocreate_overview()["rev"]
         ok_ui_ev = SimpleNamespace(
             is_private_chat=lambda: True,
+            is_admin=lambda: True,
             plain_result=lambda t: t,
             get_ui_interaction=lambda: SimpleNamespace(action_id="approve", data={"proposal_id": pid_live, "expected_revision": cur_rev_for_ui}, expected_revision=cur_rev_for_ui),
         )

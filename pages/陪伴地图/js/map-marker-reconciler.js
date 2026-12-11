@@ -10,7 +10,9 @@
 
 import { apiClient } from "./api-client.js";
 import { buildUnifiedCharacterPinElement } from "./map-controls-3d.js";
+import { resolveUserFocusLatLng } from "./map-layer-prefs.js";
 import { registerMapPhotoEntries } from "./map-marker-visibility.js";
+export { resolveUserFocusLatLng };
 import { attachUserTravelPill, formatUserTravelModePill } from "./map-cinematic-camera.js";
 import { resolveTransitModeMeta } from "./mc-icons.js";
 import { attachPhotoPinErrorFallback, resolvePhotoSrc } from "./photo-pin-hydrator.js";
@@ -306,11 +308,18 @@ export function resolveUserMarkerDisplayState(state = {}, snap = null) {
     };
   }
 
-  const hLat = Number(userHome?.lat ?? dArc?.user_lat);
-  const hLng = Number(userHome?.lng ?? dArc?.user_lng);
+  const homeStale = Boolean(userHome?.stale || userHome?.freshness === "stale_recent" || userHome?.source === "reality_phone_stale");
+  if (userHome?.city_configured === false && !homeStale) return null;
+
+  const rawHLat = userHome?.lat ?? dArc?.user_lat;
+  const rawHLng = userHome?.lng ?? dArc?.user_lng;
+  if (rawHLat === null || rawHLat === undefined || rawHLat === "" || rawHLng === null || rawHLng === undefined || rawHLng === "") {
+    return null;
+  }
+  const hLat = Number(rawHLat);
+  const hLng = Number(rawHLng);
   if (!Number.isFinite(hLat) || !Number.isFinite(hLng)) return null;
 
-  const homeStale = Boolean(userHome?.stale || userHome?.freshness === "stale_recent" || userHome?.source === "reality_phone_stale");
   const isRevoked = String(userHome?.freshness || "").trim().toLowerCase() === "revoked";
   const cityLabel = String(userHome?.display_label || userHome?.city || dArc?.user_city || "常驻城市").trim() || "常驻城市";
   if (homeStale) {
@@ -478,6 +487,10 @@ export function syncGpsCanvasStatusPill(displayState, { hostEl = null } = {}) {
     openBtn.id = "btn-ge-gps-status-help";
     openBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      if (pill._mcGpsState?.tier === "unconfigured") {
+        document.getElementById?.("btn-open-settings")?.click?.();
+        return;
+      }
       openUserGpsReconnectPopover(pill._mcGpsState, { hostEl: host });
     });
 
@@ -504,7 +517,9 @@ export function syncGpsCanvasStatusPill(displayState, { hostEl = null } = {}) {
   const mainBtn = pill.querySelector("#btn-ge-gps-status-help");
   const cityText = displayState.label ? `（${displayState.label}）` : "";
   const nextLabel =
-    displayState.tier === "stale_recent"
+    displayState.tier === "unconfigured"
+      ? "📍 未设置常驻城市 · 去设置定位你的城市"
+      : displayState.tier === "stale_recent"
       ? `📱 ${displayState.statusPill} · 重连说明`
       : displayState.tier === "revoked"
       ? `📱 手机定位已暂停 · 常驻城市${cityText} · 说明`
@@ -678,7 +693,26 @@ export function reconcileRoleMarker(mgr, map, { snap, rolePos, placeMap, avatarS
 export function reconcileUserMarker(mgr, map, { state, snap, markerClass = "mc-ml-user-marker", onFlyTo } = {}) {
   if (!map || typeof window === "undefined" || !window.maplibregl) return null;
   const resolved = resolveUserMarkerDisplayState(state, snap);
-  syncGpsCanvasStatusPill(resolved);
+  const isPrivateUnconfigured =
+    !resolved &&
+    state &&
+    state.scope !== "group" &&
+    state.scope_kind !== "group" &&
+    (state.user_home?.city_configured === false ||
+      (!state.config?.user_home_city && !state.user_home?.city && !state.user_live_context?.location?.available));
+  syncGpsCanvasStatusPill(
+    resolved ||
+      (isPrivateUnconfigured
+        ? {
+            tier: "unconfigured",
+            showCanvasHint: true,
+            statusPill: "未设置常驻城市",
+            staleHint: "尚未配置常驻城市或开启手机实时定位，点此前往「设置」选择你的城市。",
+            statusKey: "unconfigured_home",
+            label: "",
+          }
+        : null)
+  );
 
   if (!resolved) {
     closeUserGpsReconnectPopover();
@@ -751,7 +785,7 @@ export function reconcilePlaceCityAndPhotoMarkers(
   state,
   placeMap,
   prev = {},
-  { onEnterIndoor, onSelectPlace, onFlyTo, onOpenPhoto } = {}
+  { onEnterIndoor, onSelectPlace, onFlyTo, onOpenPhoto, onMovePlace } = {}
 ) {
   const sameMap = prev?.map === map;
   const prevLandmarks = new Map();
@@ -785,6 +819,7 @@ export function reconcilePlaceCityAndPhotoMarkers(
   const places = state?.places || [];
   const snap = state?.scene_snapshot;
   const currentId = snap?.place_id;
+  const isEditMode = Boolean(state?.workshopEditMode);
   const cityBuckets = new Map();
 
   for (const place of places) {
@@ -794,36 +829,46 @@ export function reconcilePlaceCityAndPhotoMarkers(
     const b = cityBuckets.get(cityKey);
     b.latSum += place.lat; b.lngSum += place.lng; b.count += 1;
     if (place.place_id === currentId) b.hasRole = true;
-    if (place.place_id === currentId && !snap?.transit) continue;
+    if (place.place_id === currentId && !snap?.transit && !isEditMode) continue;
 
     const key = String(place.place_id || `${place.name}|${place.lat}|${place.lng}`);
     const isFog = isPlaceUndiscovered(place, state?.world, state?.showFog !== false);
-    const isHome = Boolean(place.indoor_space_id);
+    const isHome = Boolean(place.indoor_space_id || place.kind === "home");
     const wishSt = state?.scope === "group" ? "" : (place.wishlist_status || ((place.tags || []).includes("wishlist:visited") ? "visited" : ((place.tags || []).includes("wishlist:want") || place.kind === "wishlist") ? "want" : ""));
-    const nextClass = `mc-ml-pin${isFog ? " is-fog" : ""}${isHome ? " is-home" : ""}${wishSt === "want" ? " is-wishlist-want" : wishSt === "visited" ? " is-wishlist-visited" : ""}`;
+    const nextClass = `mc-ml-pin${isFog ? " is-fog" : ""}${isHome ? " is-home" : ""}${wishSt === "want" ? " is-wishlist-want" : wishSt === "visited" ? " is-wishlist-visited" : ""}${isEditMode ? " is-draggable" : ""}`;
     const shortName = String(place.name || "").replace(/\s*\([^)]*\)/g, "");
     const nextText = wishSt === "want" ? `♡ ${shortName}` : wishSt === "visited" ? `✓ ${shortName}` : isHome ? `居所 · ${shortName}` : isFog ? `未访 · ${shortName}` : shortName;
+    const nextTitle = isEditMode ? `拖动调整「${shortName}」位置` : "";
 
     const reused = prevLandmarks.get(key);
     if (reused) {
       prevLandmarks.delete(key);
       reused.place = place;
       reused.stateRef = state;
+      reused.onMovePlace = onMovePlace;
+      reused.el?.classList?.toggle?.("is-draggable", isEditMode);
       if (reused.pinEl) {
         if (reused.pinEl.className !== nextClass) reused.pinEl.className = nextClass;
         if (reused.pinEl.textContent !== nextText) reused.pinEl.textContent = nextText;
+        if (reused.pinEl.title !== nextTitle) reused.pinEl.title = nextTitle;
       }
-      if (coordsChanged(reused.lat, reused.lng, place.lat, place.lng)) {
+      if (typeof reused.marker?.setDraggable === "function") {
+        const curDrag = typeof reused.marker.isDraggable === "function" ? Boolean(reused.marker.isDraggable()) : false;
+        if (curDrag !== isEditMode) reused.marker.setDraggable(isEditMode);
+      }
+      if (!reused._isDragging && coordsChanged(reused.lat, reused.lng, place.lat, place.lng)) {
         reused.marker.setLngLat([place.lng, place.lat]);
         reused.lat = place.lat;
         reused.lng = place.lng;
       }
       landmarkEntries.push(reused);
     } else {
-      const el = document.createElement("div"); el.className = "mc-ml-marker";
+      const el = document.createElement("div");
+      el.className = `mc-ml-marker${isEditMode ? " is-draggable" : ""}`;
       const pin = document.createElement("button"); pin.type = "button";
       pin.className = nextClass;
       pin.textContent = nextText;
+      if (nextTitle) pin.title = nextTitle;
       const entry = {
         key,
         marker: null,
@@ -833,16 +878,44 @@ export function reconcilePlaceCityAndPhotoMarkers(
         stateRef: state,
         lat: place.lat,
         lng: place.lng,
+        onMovePlace,
+        _isDragging: false,
+        _suppressClickUntil: 0,
       };
       pin.addEventListener("click", (ev) => {
         ev.stopPropagation();
+        if (entry._suppressClickUntil > Date.now()) return;
         const curP = entry.place;
+        if (entry.stateRef?.workshopEditMode) {
+          onSelectPlace?.(curP);
+          return;
+        }
         const curHome = Boolean(curP?.indoor_space_id);
         if (curHome && entry.stateRef?.selectedPlaceId === curP.place_id) onEnterIndoor?.(curP);
         else onSelectPlace?.(curP);
       });
       el.appendChild(pin);
-      entry.marker = new window.maplibregl.Marker({ element: el, anchor: "bottom" }).setLngLat([place.lng, place.lat]).addTo(map);
+      const marker = new window.maplibregl.Marker({ element: el, anchor: "bottom", draggable: isEditMode })
+        .setLngLat([place.lng, place.lat])
+        .addTo(map);
+      if (typeof marker.on === "function") {
+        marker.on("dragstart", () => {
+          entry._isDragging = true;
+          entry.el?.classList?.add?.("is-dragging");
+        });
+        marker.on("dragend", () => {
+          entry._isDragging = false;
+          entry._suppressClickUntil = Date.now() + 280;
+          entry.el?.classList?.remove?.("is-dragging");
+          const ll = marker.getLngLat?.();
+          if (ll && Number.isFinite(ll.lat) && Number.isFinite(ll.lng)) {
+            entry.lat = ll.lat;
+            entry.lng = ll.lng;
+            entry.onMovePlace?.(entry.place, { lat: ll.lat, lng: ll.lng });
+          }
+        });
+      }
+      entry.marker = marker;
       landmarkEntries.push(entry);
     }
   }
@@ -962,12 +1035,15 @@ export function reconcilePlaceCityAndPhotoMarkers(
           wrap.dataset.photoCount = String(st.count);
           wrap.dataset.placeId = st.placeId || "";
         }
+        const inner = document.createElement("span");
+        inner.className = "mc-ml-photo-pin-inner";
         const img = document.createElement("img");
         img.className = "mc-ml-photo-img";
         img.alt = st.cover?.caption || st.placeName || "地点照片";
         img.src = st.src;
         attachPhotoPinErrorFallback(img, wrap, st.cover, { apiClient });
-        wrap.appendChild(img);
+        inner.appendChild(img);
+        wrap.appendChild(inner);
         const badgeEl = syncBadge(wrap, null, st.count);
         const entry = {
           key: st.key,

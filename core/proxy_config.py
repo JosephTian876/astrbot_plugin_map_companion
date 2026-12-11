@@ -185,9 +185,9 @@ _FORBIDDEN_PROXY_SUBSTRINGS: tuple[str, ...] = (
     "cesium_mesh",
 )
 
-DEFAULT_USER_AGENT = "AstrBot-MapCompanion/1.0.0-beta.4"
+DEFAULT_USER_AGENT = "AstrBot-MapCompanion/1.0.0"
 WIKIMEDIA_USER_AGENT = (
-    "AstrBotMapCompanion/1.0.0-beta.4 "
+    "AstrBotMapCompanion/1.0.0 "
     "(https://github.com/JosephTian876/astrbot_plugin_map_companion; map-companion@astrbot.app)"
 )
 HOST_CONCURRENCY_LIMITS: dict[str, int] = {
@@ -403,15 +403,15 @@ def validate_proxy_url(raw: Any) -> str:
     if raw is None:
         return ""
     if not isinstance(raw, str):
-        raise ValueError("代理地址格式无效：请填写字符串形式的代理地址（例如 http://127.0.0.1:12450），留空则自动检测。")
+        raise ValueError("代理地址格式无效：请填写字符串形式的代理地址（例如 http://127.0.0.1:7890），留空则自动检测。")
     cleaned = raw.strip()
     if not cleaned:
         return ""
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
-        raise ValueError("代理地址格式无效：不能包含空格、换行或控制字符（例如 http://127.0.0.1:12450）。")
+        raise ValueError("代理地址格式无效：不能包含空格、换行或控制字符（例如 http://127.0.0.1:7890）。")
     if "://" not in cleaned:
         raise ValueError(
-            "代理地址缺少协议前缀：仅支持 http://、https://、socks5:// 或 socks5h://（例如 http://127.0.0.1:12450）。"
+            "代理地址缺少协议前缀：仅支持 http://、https://、socks5:// 或 socks5h://（例如 http://127.0.0.1:7890）。"
         )
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
@@ -421,7 +421,7 @@ def validate_proxy_url(raw: Any) -> str:
         )
     host = (parsed.hostname or "").strip()
     if not host:
-        raise ValueError("代理地址缺少主机名：请填写完整地址（例如 http://127.0.0.1:12450）。")
+        raise ValueError("代理地址缺少主机名：请填写完整地址（例如 http://127.0.0.1:7890）。")
     try:
         port = parsed.port
     except ValueError as exc:
@@ -429,7 +429,7 @@ def validate_proxy_url(raw: Any) -> str:
     if port is not None and not (1 <= port <= 65535):
         raise ValueError("代理端口超出范围：端口必须为 1~65535 之间的整数。")
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
-        raise ValueError("代理地址不应包含路径、查询参数或锚点（例如 http://127.0.0.1:12450）。")
+        raise ValueError("代理地址不应包含路径、查询参数或锚点（例如 http://127.0.0.1:7890）。")
     return cleaned.rstrip("/")
 
 
@@ -476,6 +476,52 @@ def _is_non_public_ip(host: str) -> bool:
         or ip.is_reserved
         or ip.is_unspecified
     )
+
+
+def validate_public_http_url(
+    url: str,
+    *,
+    label: str = "URL",
+    allow_private: bool = False,
+) -> str:
+    """Validate an HTTP(S) URL against SSRF (blocks loopback, private, link-local & metadata IPs)."""
+    clean = str(url or "").strip()
+    if not clean:
+        raise ValueError(f"{label}不能为空")
+    if len(clean) > 2048 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        raise ValueError(f"{label}格式无效：不能包含空格、换行或控制字符")
+    parsed = urlparse(clean)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if scheme not in ("http", "https") or not host:
+        raise ValueError(f"{label}仅支持合法的 http:// 或 https:// 地址")
+    if allow_private:
+        return clean
+    if host in ("localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback") or host.endswith(".localhost"):
+        raise ValueError(f"安全拦截：{label}不允许指向本机回环地址 ({host})")
+    if host == "metadata.google.internal" or host.endswith(".internal"):
+        raise ValueError(f"安全拦截：{label}不允许指向内网/云元数据地址 ({host})")
+    if _is_non_public_ip(host):
+        raise ValueError(f"安全拦截：{label}不允许指向私网或保留 IP 地址 ({host})")
+    # Block obfuscated integer/hex/octal IPv4 literals (e.g. 0x7f000001, 2130706433, 0177.0.0.1)
+    if host.isdigit() or host.startswith("0x"):
+        raise ValueError(f"安全拦截：{label}不允许使用数字或十六进制 IP 字面量 ({host})")
+    # Resolve DNS when hostname is not already a literal public IP to prevent DNS-to-private SSRF
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+            for _fam, _type, _proto, _canon, sockaddr in infos:
+                resolved_ip = str(sockaddr[0]).split("%", 1)[0]
+                if _is_non_public_ip(resolved_ip):
+                    raise ValueError(f"安全拦截：{label}域名 {host} 解析到私网/回环地址 ({resolved_ip})")
+        except ValueError:
+            raise
+        except OSError:
+            # Offline/unresolvable DNS is handled downstream at connect time; literal checks already ran.
+            pass
+    return clean
 
 
 def _host_matches_bypass_rule(hostname: str, rule: str) -> bool:

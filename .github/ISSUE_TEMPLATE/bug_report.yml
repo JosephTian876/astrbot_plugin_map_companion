@@ -1,0 +1,51 @@
+name: "🐛 Bug 反馈 / Bug Report"
+description: 反馈地图渲染、地理编码、室内编辑、安全鉴权或插件联动中的异常问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先确保你使用的是最新版本，且**不要粘贴**包含真实令牌、家庭精确坐标或接口密钥的敏感日志。
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / What happened?
+      description: 清晰简述你遇到的现象及预期行为
+      placeholder: 例如：修改个人居住城市后地图标点未更新 / WebGL 画布黑屏...
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      placeholder: |
+        1. 打开 ...
+        2. 点击 / 输入指令 ...
+        3. 出现现象 ...
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: 环境与版本 / Environment
+      description: 插件版本、AstrBot 版本、操作系统、浏览器或移动端环境
+      placeholder: "map_companion v1.0.0 / AstrBot v4.x / Windows 11 / Chrome 131"
+    validations:
+      required: true
+  - type: dropdown
+    id: render_mode
+    attributes:
+      label: 当前地图引擎与访问方式 / Render Mode & Access
+      options:
+        - 3D 建筑 / 卫星地球（桌面浏览器）
+        - 3D 建筑 / 卫星地球（手机浏览器 / WebView）
+        - 2D 轻量平面地图 / 离线地球
+        - 纯文字陪伴模式
+        - 反向代理子路径（如 /map/）
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或控制台报错（可选）
+      description: 请移除任何密钥、token 或个人精确坐标后再粘贴
+      render: text

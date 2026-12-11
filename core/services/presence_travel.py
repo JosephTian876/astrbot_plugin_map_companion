@@ -290,6 +290,39 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         arrival_capsule_out: list[dict[str, Any]] | None = None,
         user_id: str = "",
     ) -> tuple[PresenceState, str | None, ProactiveCandidate | None]:
+        lock = getattr(self, "_arrival_sync_lock", None)
+        if lock is None:
+            return self._complete_arrival_sync_unlocked(
+                world,
+                presence,
+                weather_override=weather_override,
+                defer_capsule=defer_capsule,
+                arrival_capsule_out=arrival_capsule_out,
+                user_id=user_id,
+            )
+        with lock:
+            latest = self.storage.get_presence(presence.role_id)
+            if latest is not None and (latest.state != "commuting" or not latest.transit):
+                return latest, None, None
+            return self._complete_arrival_sync_unlocked(
+                world,
+                presence,
+                weather_override=weather_override,
+                defer_capsule=defer_capsule,
+                arrival_capsule_out=arrival_capsule_out,
+                user_id=user_id,
+            )
+
+    def _complete_arrival_sync_unlocked(
+        self,
+        world: World,
+        presence: PresenceState,
+        *,
+        weather_override: WeatherInfo | None = None,
+        defer_capsule: bool = False,
+        arrival_capsule_out: list[dict[str, Any]] | None = None,
+        user_id: str = "",
+    ) -> tuple[PresenceState, str | None, ProactiveCandidate | None]:
         transit = dict(presence.transit or {})
         dest_id = str(transit.get("to_place_id") or presence.current_place_id)
         origin_id = str(transit.get("from_place_id") or presence.current_place_id)
@@ -675,6 +708,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             self.resolve_active_context,
             payload.get("role_id"),
             payload.get("world_id"),
+            auto_advance_commute=False,
         )
         async with self._get_arrival_lock(rid):
             fresh_presence = (await asyncio.to_thread(self.storage.get_presence, rid)) or presence

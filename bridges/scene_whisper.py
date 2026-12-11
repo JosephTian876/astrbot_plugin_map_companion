@@ -22,6 +22,8 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+WHISPER_LLM_TIMEOUT_SECONDS = 90.0
+
 
 def _clean(value: Any, limit: int = 240) -> str:
     return " ".join(str(value or "").replace("\x00", " ").split()).strip()[:limit]
@@ -213,7 +215,7 @@ class MapSceneWhisperRouter:
             filtered = call_kwargs if accepts_var_kw else {k: v for k, v in call_kwargs.items() if k in sig.parameters}
             res = self._whisper_fn(**filtered)
             if inspect.isawaitable(res):
-                res = await settle_awaitable(res, timeout=25.0)
+                res = await settle_awaitable(res, timeout=WHISPER_LLM_TIMEOUT_SECONDS)
         except Exception as exc:
             logger.debug("CEP v1 companion_whisper call failed: %s", exc)
             return None

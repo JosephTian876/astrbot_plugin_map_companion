@@ -39,7 +39,9 @@ This project (`astrbot_plugin_map_companion`) bundles permissive open-source fro
 
 | Source | Provider / Dataset | License & Compliance Policy |
 | :--- | :--- | :--- |
-| **Natural Earth (`110m` Cultural & Physical)** (`naturalearthdata.com`, `nvkelso/natural-earth-vector`) | Bundled `data/natural_earth_110m.json` (177 country polygons, coastline land polygons, oceans & populated places) | **Public Domain / CC0** (*Made with Natural Earth. Free vector and raster map data @ naturalearthdata.com.*). Bundled locally (`<= 450 KB`) for Tier 0 zero-download offline 3D globe. |
+| **GeoNames** (`geonames.org`) | Optional offline bilingual place-name gazetteer (`pack_offline_geocoder_routing_v1.zip`, `packs-v1.0.0`) | **CC-BY-4.0** (*GeoNames geographical database — https://www.geonames.org/, licensed under Creative Commons Attribution 4.0 International (CC BY 4.0).*). |
+| **Natural Earth (`110m` & `10m` Cultural / Physical)** (`naturalearthdata.com`, `nvkelso/natural-earth-vector`) | Bundled `data/natural_earth_110m.json` (177 country polygons, coastlines, oceans & populated places) and optional `pack_offline_geo_hd_v1.zip` (`1:10m` coastlines/rivers/places) | **Public Domain / CC0-1.0** (*Made with Natural Earth. Free vector and raster map data @ naturalearthdata.com.*). Bundled `110m` (`<= 450 KB`) powers Tier 0 zero-download offline 3D globe. |
+| **Poly Haven** (`polyhaven.com`) | Optional public-domain surface/environment material references | **CC0-1.0** (Public Domain Dedication; zero proprietary textures). |
 | **Protomaps Basemaps** (`protomaps.com`) | Optional user-mounted `.pmtiles` v3 offline archives | **BSD-3-Clause / ODbL 1.0** (*© Protomaps © OpenStreetMap contributors*). Externally mounted files are streamed read-only and never deleted on unmount. |
 | **NASA GIBS** (`gibs.earthdata.nasa.gov`) | VIIRS Black Marble Night Lights, MODIS Terra Cloud Fraction, GPM IMERG 30-Min Precipitation | **U.S. Government Public Domain** (zero key; attribution: *Imagery © NASA Earth Observatory / EOSDIS GIBS*). |
 | **EOX Sentinel-2 Cloudless** (`tiles.maps.eox.at`) | `s2cloudless_3857` (2016 global mosaic) | **CC-BY-4.0** (*Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2016 & 2017)*). |
@@ -59,3 +61,4 @@ This project (`astrbot_plugin_map_companion`) bundles permissive open-source fro
 ## 3. Permissive Algorithm Citations
 
 - **Turf / `@turf/along`** (MIT, https://github.com/Turfjs/turf): Cumulative geodesic polyline distance interpolation and road-tangent bearing computation for real-world street/rail vehicle animation.
+- **MapLibre GL CustomLayerInterface** (BSD-3-Clause, https://maplibre.org): Custom WebGL2 rendering layers for atmospheric starfield, fog-of-war, 3D transit arcs, and vehicle motion.

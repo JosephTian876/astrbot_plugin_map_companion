@@ -28,6 +28,7 @@ from ..proxy_config import (
     normalize_bypass_domains,
     test_proxy_connectivity,
     validate_proxy_url,
+    validate_public_http_url,
 )
 from ..world_models import AUTO_FOLLOW_COTTAGE_THEME, DEFAULT_ROLE_ID, DEFAULT_ROLE_NAME, normalize_ui_theme
 from ..performance_tuner import (
@@ -53,7 +54,10 @@ from .common import (
     CHAT_FIRST_SKILL_TOOL_NAMES,
     COMPANION_CORE_TOOL_NAMES,
     DEFAULT_COMPANION_DISABLED_TOOLS,
+    LEGACY_LLM_TOOL_TO_DOMAIN,
     UPDATABLE_SETTING_KEYS,
+    normalize_disabled_llm_tools,
+    resolve_canonical_llm_tool_name,
 )
 from .state_snapshot import StateSnapshotMixin
 from .role_scope import role_scoped
@@ -81,11 +85,16 @@ class RuntimeConfigService(StateSnapshotMixin):
             return (cottage_theme or "dawn"), cottage_theme
         return configured, cottage_theme
 
-    def _public_config(self) -> dict[str, Any]:
-        proxy_url = get_configured_proxy(self.config)
-        bypass_domains = normalize_bypass_domains(
-            self.config.get("proxy_bypass_domains"),
-            fallback_default=False,
+    def _public_config(self, *, scope: str = "private") -> dict[str, Any]:
+        is_group = str(scope or "private").strip().lower() == "group"
+        proxy_url = "" if is_group else get_configured_proxy(self.config)
+        bypass_domains = (
+            []
+            if is_group
+            else normalize_bypass_domains(
+                self.config.get("proxy_bypass_domains"),
+                fallback_default=False,
+            )
         )
         raw_theme, cottage_theme = self._resolve_effective_ui_theme()
         profile = self._connected_role_profile()
@@ -114,12 +123,16 @@ class RuntimeConfigService(StateSnapshotMixin):
             "ui_theme": raw_theme,
             "ui_theme_configured": normalize_ui_theme(self.config.get("ui_theme", "dawn"), default="dawn"),
             "cottage_ui_theme": cottage_theme,
-            "companion_dashboard_url": str(self.config.get("companion_dashboard_url") or "").strip(),
-            "user_home_city": str(self.config.get("user_home_city") or ""),
-            "user_home_city_display": str(self.config.get("user_home_city") or "").strip() or DEFAULT_UNSET_CITY_LABEL,
-            "user_home_lat": float(self.config.get("user_home_lat", 31.2304)),
-            "user_home_lng": float(self.config.get("user_home_lng", 121.4737)),
-            "user_home_timezone": str(self.config.get("user_home_timezone", "Asia/Shanghai")),
+            "companion_dashboard_url": "" if is_group else str(self.config.get("companion_dashboard_url") or "").strip(),
+            "user_home_city": "" if is_group else str(self.config.get("user_home_city") or ""),
+            "user_home_city_display": (
+                ""
+                if is_group
+                else (str(self.config.get("user_home_city") or "").strip() or DEFAULT_UNSET_CITY_LABEL)
+            ),
+            "user_home_lat": None if is_group else float(self.config.get("user_home_lat", 31.2304)),
+            "user_home_lng": None if is_group else float(self.config.get("user_home_lng", 121.4737)),
+            "user_home_timezone": "" if is_group else str(self.config.get("user_home_timezone", "Asia/Shanghai")),
             "role_timezone_mode": self._effective_timezone_mode(),
             "proxy_url": proxy_url,
             "http_proxy": proxy_url,
@@ -131,30 +144,30 @@ class RuntimeConfigService(StateSnapshotMixin):
             ),
             "character_avatar_url": str(self.config.get("character_avatar_url") or "").strip(),
             "user_avatar_mode": self._user_avatar_mode(),
-            "custom_image_api_url": str(self.config.get("custom_image_api_url") or "").strip(),
+            "custom_image_api_url": "" if is_group else str(self.config.get("custom_image_api_url") or "").strip(),
             "custom_image_api_configured": bool(
                 str(self.config.get("custom_image_api_url") or "").strip()
                 and str(self.config.get("custom_image_api_key") or "").strip()
             ),
-            "custom_image_model": str(self.config.get("custom_image_model") or "").strip(),
-            "llm_provider_scene_prompt": str(self.config.get("llm_provider_scene_prompt") or "").strip(),
-            "llm_provider_world_gen": str(self.config.get("llm_provider_world_gen") or "").strip(),
-            "vision_provider_map_analyze": str(self.config.get("vision_provider_map_analyze") or "").strip(),
+            "custom_image_model": "" if is_group else str(self.config.get("custom_image_model") or "").strip(),
+            "llm_provider_scene_prompt": "" if is_group else str(self.config.get("llm_provider_scene_prompt") or "").strip(),
+            "llm_provider_world_gen": "" if is_group else str(self.config.get("llm_provider_world_gen") or "").strip(),
+            "vision_provider_map_analyze": "" if is_group else str(self.config.get("vision_provider_map_analyze") or "").strip(),
             "image_backend_preference": (
                 str(self.config.get("image_backend_preference") or "auto").strip().lower()
                 if str(self.config.get("image_backend_preference") or "auto").strip().lower()
                 in ("auto", "private_companion", "nai_image", "openai_compatible")
                 else "auto"
             ),
-            "nai_model_override": str(self.config.get("nai_model_override") or "").strip(),
+            "nai_model_override": "" if is_group else str(self.config.get("nai_model_override") or "").strip(),
             "scene_auto_decision_gate": (
                 "off"
                 if str(self.config.get("scene_auto_decision_gate") or "auto_jev").strip().lower() == "off"
                 else "auto_jev"
             ),
             "china_provider": str(self.config.get("china_provider", "amap")),
-            "amap_js_key": str(self.config.get("amap_js_key", "")),
-            "amap_security_code": str(self.config.get("amap_security_code", "")),
+            "amap_js_key": "" if is_group else str(self.config.get("amap_js_key", "")),
+            "amap_security_code_configured": bool(str(self.config.get("amap_security_code", "")).strip()),
             "amap_proxy_available": bool(self.geo_gateway.is_amap_proxy_available()),
             "tianditu_configured": bool(str(self.config.get("tianditu_token", "")).strip()),
             "google_3d_configured": bool(str(self.config.get("google_3d_api_key", "")).strip()),
@@ -246,6 +259,8 @@ class RuntimeConfigService(StateSnapshotMixin):
 
     def _user_avatar_mode(self) -> str:
         raw = str(self.config.get("user_avatar_mode") or "auto_qq").strip().lower()
+        if raw == "auto_platform":
+            return "auto_qq"
         return raw if raw in ("auto_qq", "custom", "initials") else "auto_qq"
 
     def _user_avatar_meta(self) -> dict[str, Any]:
@@ -402,6 +417,15 @@ class RuntimeConfigService(StateSnapshotMixin):
         return updated
 
     @staticmethod
+    def _validate_custom_image_api_url(raw: Any) -> str:
+        if raw is None:
+            return ""
+        text = str(raw).strip()
+        if not text:
+            return ""
+        return validate_public_http_url(text, label="自定义生图接口地址", allow_private=False)
+
+    @staticmethod
     def _validate_avatar_url(raw: Any) -> str:
         from urllib.parse import urlparse
 
@@ -452,8 +476,10 @@ class RuntimeConfigService(StateSnapshotMixin):
                 validated_updates[key] = self._validate_avatar_url(value)
             elif key == "user_avatar_mode":
                 u_mode = str(value or "").strip().lower()
+                if u_mode == "auto_platform":
+                    u_mode = "auto_qq"
                 if u_mode not in ("auto_qq", "custom", "initials"):
-                    raise ValueError("用户头像模式无效：仅支持 auto_qq（自动同步 QQ）、custom（自定义）或 initials（文字徽标）。")
+                    raise ValueError("用户头像模式无效：仅支持 auto_qq（自动同步平台头像）、custom（自定义）或 initials（文字徽标）。")
                 validated_updates[key] = u_mode
             elif key in ("commute_realism_level", "google_3d_monthly_cap", "tile_cache_max_mb"):
                 validated_updates[key] = int(value)
@@ -500,14 +526,11 @@ class RuntimeConfigService(StateSnapshotMixin):
             elif key == "companion_dashboard_url":
                 validated_updates[key] = self._validate_avatar_url(value)
             elif key == "disabled_llm_tools":
-                raw_tools = value if isinstance(value, (list, tuple, set)) else []
-                validated_updates[key] = sorted(
-                    {str(t).strip() for t in raw_tools if str(t).strip() in MAP_SKILL_TOOL_NAMES}
-                )
+                validated_updates[key] = normalize_disabled_llm_tools(value)
             elif key == "ui_theme":
                 validated_updates[key] = normalize_ui_theme(value, default="dawn")
             elif key == "custom_image_api_url":
-                validated_updates[key] = self._validate_avatar_url(value)
+                validated_updates[key] = self._validate_custom_image_api_url(value)
             elif key in ("llm_provider_scene_prompt", "llm_provider_world_gen", "vision_provider_map_analyze"):
                 validated_updates[key] = str(value or "").strip()[:120]
             elif key == "image_backend_preference":
@@ -548,6 +571,14 @@ class RuntimeConfigService(StateSnapshotMixin):
                 validated_updates[key] = normalize_world_familiarity(str(value or "mostly_known"))
             else:
                 validated_updates[key] = str(value)
+
+        # Clear saved custom_image_api_key if custom_image_api_url changed without supplying a new key
+        # (prevents Bearer credential exfiltration by redirecting custom_image_api_url).
+        if "custom_image_api_url" in validated_updates and "custom_image_api_key" not in payload:
+            old_img_url = str(self.config.get("custom_image_api_url") or "").strip().rstrip("/")
+            new_img_url = str(validated_updates["custom_image_api_url"] or "").strip().rstrip("/")
+            if new_img_url != old_img_url and str(self.config.get("custom_image_api_key") or "").strip():
+                validated_updates["custom_image_api_key"] = ""
 
         # Keep proxy_url and legacy http_proxy synchronized seamlessly
         if "proxy_url" in validated_updates:
@@ -595,6 +626,11 @@ class RuntimeConfigService(StateSnapshotMixin):
                     logger.debug("reset_shared_http_clients skipped: %s", exc)
         if "enable_online_routing" in changed:
             self.routing_engine.set_online_routing_enabled(bool(changed["enable_online_routing"]))
+        if "amap_js_key" in changed or "amap_security_code" in changed:
+            self.routing_engine.set_amap_credentials(
+                amap_key=str(self.config.get("amap_js_key") or ""),
+                amap_security_code=str(self.config.get("amap_security_code") or ""),
+            )
         self.geo_gateway.update_config(changed)
         if "offline_packs_dir" in changed or "offline_auto_fallback" in changed:
             self.offline_packs.update_settings(
@@ -814,16 +850,11 @@ class RuntimeConfigService(StateSnapshotMixin):
     # ---------------------------------------- Skill Tool Toggles (world-architect)
     def _get_persisted_disabled_llm_tools(self) -> set[str]:
         """Return ONLY user-persisted disabled LLM tools (without transient render_tier overlay)."""
-        raw = self.config.get("disabled_llm_tools")
-        return (
-            {str(t).strip() for t in raw if str(t).strip() in MAP_SKILL_TOOL_NAMES}
-            if isinstance(raw, (list, tuple, set))
-            else set()
-        )
+        return set(normalize_disabled_llm_tools(self.config.get("disabled_llm_tools")))
 
     def get_disabled_llm_tools(self) -> list[str]:
         disabled = self._get_persisted_disabled_llm_tools()
-        # In pure-text QQ-only mode, auto-narrow exposed LLM tools to the 4 chat-first tools
+        # In pure-text QQ-only mode, auto-narrow exposed LLM tools to the chat-first domain tools
         # (preserving any explicit user disable outside the default companion preset).
         if normalize_render_tier(self.config.get("render_tier", "auto")) == "text":
             user_extra_disabled = disabled - set(DEFAULT_COMPANION_DISABLED_TOOLS)
@@ -831,7 +862,8 @@ class RuntimeConfigService(StateSnapshotMixin):
         return sorted(disabled)
 
     def is_llm_tool_disabled(self, tool_name: str) -> bool:
-        return str(tool_name or "").strip() in set(self.get_disabled_llm_tools())
+        canonical = resolve_canonical_llm_tool_name(tool_name)
+        return canonical in set(self.get_disabled_llm_tools())
 
     def get_skill_tools_status(self) -> dict[str, Any]:
         disabled = set(self.get_disabled_llm_tools())
@@ -858,9 +890,10 @@ class RuntimeConfigService(StateSnapshotMixin):
         return {
             "ok": True,
             "skill_name": "world-architect",
-            "skill_title": "世界架构师与共创技能（5+1 精简默认 · world-architect）",
+            "skill_title": "世界架构师与共创技能（3 域精简架构 · world-architect）",
             "preset": preset,
             "core_tool_names": sorted(COMPANION_CORE_TOOL_NAMES),
+            "legacy_tool_map": dict(LEGACY_LLM_TOOL_TO_DOMAIN),
             "total": len(tools),
             "enabled_count": enabled_count,
             "disabled_llm_tools": sorted(disabled),
@@ -868,7 +901,7 @@ class RuntimeConfigService(StateSnapshotMixin):
         }
 
     async def toggle_skill_tools(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Toggle one tool or apply a batch preset ('companion' | 'architect' | 'all' | 'basic' | 'text' | explicit)."""
+        """Toggle one tool or apply a batch preset ('companion' | 'architect' | 'all' | 'basic' | 'text' | 'readonly' | explicit)."""
         req = dict(payload or {})
         prev_effective = set(self.get_disabled_llm_tools())
         persisted = self._get_persisted_disabled_llm_tools()
@@ -890,16 +923,19 @@ class RuntimeConfigService(StateSnapshotMixin):
             next_persisted = set(MAP_SKILL_TOOL_NAMES - CHAT_FIRST_SKILL_TOOL_NAMES)
             toggled_names |= (persisted ^ next_persisted)
             persisted = next_persisted
+        elif preset == "readonly":
+            next_persisted = set(MAP_SKILL_TOOL_NAMES - {"map_observe"})
+            toggled_names |= (persisted ^ next_persisted)
+            persisted = next_persisted
         elif isinstance(req.get("disabled_llm_tools"), (list, tuple, set)):
-            next_persisted = {
-                str(t).strip() for t in req["disabled_llm_tools"] if str(t).strip() in MAP_SKILL_TOOL_NAMES
-            }
+            next_persisted = set(normalize_disabled_llm_tools(req["disabled_llm_tools"]))
             toggled_names |= (persisted ^ next_persisted)
             persisted = next_persisted
         else:
-            tname = str(req.get("tool_name") or req.get("name") or "").strip()
+            raw_tname = str(req.get("tool_name") or req.get("name") or "").strip()
+            tname = resolve_canonical_llm_tool_name(raw_tname)
             if tname not in MAP_SKILL_TOOL_NAMES:
-                raise ValueError(f"未知的地图技能工具：{tname}")
+                raise ValueError(f"未知的地图技能工具：{raw_tname}")
             if "enabled" in req:
                 want_enabled = bool(req["enabled"])
             else:
@@ -1078,6 +1114,23 @@ class RuntimeConfigService(StateSnapshotMixin):
         res = self.expansion_hub.import_pack_zip(
             pack_id,
             zip_bytes,
+            filename=filename,
+            expected_sha256=expected_sha256,
+        )
+        self.publish_sse_event("expansion_packs_updated", res.get("capabilities") or {})
+        return res
+
+    def import_expansion_pack_file(
+        self,
+        *,
+        pack_id: str,
+        zip_path: Any,
+        filename: str = "",
+        expected_sha256: str = "",
+    ) -> dict[str, Any]:
+        res = self.expansion_hub.import_pack_file(
+            pack_id,
+            zip_path,
             filename=filename,
             expected_sha256=expected_sha256,
         )

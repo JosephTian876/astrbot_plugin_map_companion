@@ -597,6 +597,7 @@ class RoutingEngine:
         proxy_url: str = "",
         proxy_bypass_domains: Sequence[str] | None = None,
         amap_key: str = "",
+        amap_security_code: str = "",
         enable_online_routing: bool = True,
         storage: Any | None = None,
         assets_dir: str | Path | None = None,
@@ -609,6 +610,7 @@ class RoutingEngine:
             else list(DEFAULT_PROXY_BYPASS_DOMAINS)
         )
         self.amap_key = amap_key.strip()
+        self.amap_security_code = amap_security_code.strip()
         self.enable_online_routing = bool(enable_online_routing)
         self.storage = storage
         self.assets_dir = Path(assets_dir) if assets_dir else None
@@ -639,6 +641,17 @@ class RoutingEngine:
 
     def set_online_routing_enabled(self, enabled: bool) -> None:
         self.enable_online_routing = bool(enabled)
+
+    def set_amap_credentials(
+        self,
+        *,
+        amap_key: str | None = None,
+        amap_security_code: str | None = None,
+    ) -> None:
+        if amap_key is not None:
+            self.amap_key = str(amap_key or "").strip()
+        if amap_security_code is not None:
+            self.amap_security_code = str(amap_security_code or "").strip()
 
     def attach_amap_proxy(
         self,
@@ -2052,17 +2065,18 @@ class RoutingEngine:
         o_lat, o_lng = wgs84_to_gcj02(o_lat_wgs, o_lng_wgs)
         d_lat, d_lng = wgs84_to_gcj02(d_lat_wgs, d_lng_wgs)
         is_transit = mode in ("tram", "subway", "bus", "rail")
+        sec_suffix = f"&s=rsv3&jscode={quote(self.amap_security_code)}" if self.amap_security_code else ""
         if is_transit:
-            city_param = f"&city={city}" if city else "&city=010"
+            city_param = f"&city={quote(str(city))}" if city else "&city=010"
             url = (
                 "https://restapi.amap.com/v3/direction/transit/integrated"
-                f"?origin={o_lng:.6f},{o_lat:.6f}&destination={d_lng:.6f},{d_lat:.6f}{city_param}&key={self.amap_key}"
+                f"?origin={o_lng:.6f},{o_lat:.6f}&destination={d_lng:.6f},{d_lat:.6f}{city_param}&key={quote(self.amap_key)}{sec_suffix}"
             )
         else:
             endpoint = "walking" if mode in ("walk", "bike") else "driving"
             url = (
                 f"https://restapi.amap.com/v3/direction/{endpoint}"
-                f"?origin={o_lng:.6f},{o_lat:.6f}&destination={d_lng:.6f},{d_lat:.6f}&key={self.amap_key}"
+                f"?origin={o_lng:.6f},{o_lat:.6f}&destination={d_lng:.6f},{d_lat:.6f}&key={quote(self.amap_key)}{sec_suffix}"
             )
         status, raw_body, _ = await http_get_bytes(
             url,

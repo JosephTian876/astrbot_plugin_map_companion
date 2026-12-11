@@ -310,7 +310,7 @@ export function resolveAppBaseHref(locationObj = typeof window !== "undefined" ?
     let dirPath;
     if (p.endsWith("/")) {
       dirPath = p;
-    } else if (/\.[a-z0-9]{1,8}$/i.test(p)) {
+    } else if (/\.(?:html?|js|mjs|css|json|png|jpe?g|webp|svg|ico)$/i.test(p)) {
       dirPath = p.slice(0, p.lastIndexOf("/") + 1) || "/";
     } else {
       dirPath = `${p}/`;
@@ -340,7 +340,7 @@ export function rewriteSingleUrl(
     if (tm) return `${direct}/api/tiles/${tm[1]}/{z}/{x}/{y}`;
     const pm = u.match(/(?:mcbridge:\/\/proxy|\/tile-proxy)\?url=(.+)$/i);
     if (pm) return `${direct}/api/tile-proxy?url=${pm[1]}`;
-    if (u.startsWith("https://")) return `${direct}/api/tile-proxy?url=${u}`;
+    if (u.startsWith("https://")) return `${direct}/api/tile-proxy?url=${encodeURIComponent(u)}`;
   }
   if (useBridge) {
     if (u.startsWith("mcbridge://")) return u;
@@ -348,7 +348,7 @@ export function rewriteSingleUrl(
     if (tm) return `mcbridge://tiles/${tm[1]}/{z}/{x}/{y}`;
     const pm = u.match(/\/tile-proxy\?url=(.+)$/i);
     if (pm) return `mcbridge://proxy?url=${pm[1]}`;
-    if (u.startsWith("https://")) return `mcbridge://proxy?url=${u}`;
+    if (u.startsWith("https://")) return `mcbridge://proxy?url=${encodeURIComponent(u)}`;
     return u;
   }
   const baseHref = resolveAppBaseHref(locationObj);

@@ -313,7 +313,8 @@
   background: var(--mc-surface-raised);
   border: 1px solid var(--mc-line-firm);
   box-shadow: var(--mc-shadow-lift);
-  backdrop-filter: blur(14px);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -1432,8 +1433,9 @@
 .mc-modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(16, 15, 13, 0.52);
-  backdrop-filter: blur(4px);
+  background: rgba(16, 15, 13, 0.62);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   z-index: var(--mc-z-modal-backdrop);
   display: none;
   align-items: center;
@@ -1700,8 +1702,8 @@ body.mc-replay-active #ge-knowledge-card {
   text-align: left;
   word-break: break-word;
   box-shadow: var(--mc-shadow-lg, 0 10px 28px rgba(0, 0, 0, 0.24));
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   animation: mcToastIn 220ms var(--mc-ease);
 }
 
@@ -2044,7 +2046,7 @@ body.mc-replay-active #ge-knowledge-card {
 .mc-theme-crossfade-veil {
   position: fixed;
   inset: 0;
-  z-index: 9999;
+  z-index: var(--mc-z-crossfade, 9999);
   pointer-events: none;
   background: var(--mc-canvas);
   opacity: 0.92;

@@ -198,7 +198,10 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
              <button type="button" class="mc-m-pill-btn" data-m-custom-act="art">${mcIcon("brush")} 精绘 / 蒙版</button>
              <button type="button" class="mc-m-pill-btn" data-m-custom-act="edit">${mcIcon("edit")} 编辑地标</button>
            </div>`
-        : ""
+        : `<div class="mc-m-bs-sec-label">地标与居所位置</div>
+           <div class="mc-m-pill-row">
+             <button type="button" class="mc-m-pill-btn ${state.workshopEditMode ? "is-active" : ""}" data-m-world-act="drag-edit">${mcIcon("edit")} ${state.workshopEditMode ? "退出拖拽编辑" : "拖拽编辑地标"}</button>
+           </div>`
     }
   `;
 
@@ -254,7 +257,7 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
         ctx.closeSheet();
         const worldLayer = document.getElementById("map-layer-world");
         if (worldLayer && !isCustom) {
-          import("./map-earth-tools.js?v=1.0.0-beta.4")
+          import("./map-earth-tools.js?v=1.0.0")
             .then((m) => m?.openShortcutsModal?.(worldLayer, { onReplayTour: () => ctx.app?.replayOnboardingTour?.() }))
             .catch(() => ctx.app?.replayOnboardingTour?.());
         } else ctx.app?.replayOnboardingTour?.();
@@ -271,6 +274,13 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
       ctx.closeSheet();
       if (act === "art") document.getElementById("btn-vector-open-art-studio")?.click();
       else if (act === "edit") document.getElementById("btn-vector-edit-world")?.click();
+    });
+  });
+  bodyEl.querySelectorAll("[data-m-world-act]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const act = btn.getAttribute("data-m-world-act");
+      ctx.closeSheet();
+      if (act === "drag-edit") document.getElementById("btn-toggle-drag-edit")?.click();
     });
   });
 }
@@ -448,8 +458,10 @@ function renderIndoorFloorSheet(ctx, titleEl, bodyEl) {
 
 function renderIndoorWorkshopSheet(ctx, titleEl, bodyEl) {
   titleEl.innerHTML = `${mcIcon("wrench")}<span>室内平面工坊</span>`;
-  const root = document.getElementById("indoor-renderer-root");
-  const curMode = root?.querySelector("[data-indoor-backdrop-mode].is-active")?.getAttribute("data-indoor-backdrop-mode") || "vector";
+  const activeSpace = store.getActiveIndoorSpace?.() || null;
+  const curMode = ["vector", "ai_art", "custom_image"].includes(activeSpace?.backdrop_mode)
+    ? activeSpace.backdrop_mode
+    : "vector";
   const studioOpen = Boolean(store.state?.indoorStudioOpen);
   const calibrating = Boolean(store.state?.indoorCalibrateMode);
 
@@ -485,7 +497,20 @@ function renderIndoorWorkshopSheet(ctx, titleEl, bodyEl) {
       const mode = btn.getAttribute("data-m-ib");
       ctx.bridge.triggerHaptic("light");
       ctx.closeSheet();
-      root?.querySelector(`[data-indoor-backdrop-mode="${mode}"]`)?.click();
+      const latestSpace = store.getActiveIndoorSpace?.() || activeSpace;
+      if (mode === "custom_image" && !latestSpace?.custom_backdrop_url) {
+        const fileInput = document.getElementById("input-indoor-backdrop-file");
+        if (fileInput) {
+          fileInput.click();
+          return;
+        }
+      }
+      const cb = ctx.app?.indoorRenderer?.callbacks?.onChangeBackdropMode;
+      if (typeof cb === "function") {
+        cb("indoor", mode, latestSpace);
+      } else {
+        document.querySelector(`#indoor-more-popover [data-indoor-backdrop-mode="${mode}"]`)?.click();
+      }
     });
   });
 

@@ -231,8 +231,8 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
 
     async def test_wishlist_pin_persistence_api_geo_bridge_and_group_gating(self) -> None:
         self.assertIn("wishlist", VALID_GEO_EVENT_KINDS)
-        self.assertIn("map_manage_wishlist", MAP_SKILL_TOOL_NAMES)
-        self.assertIn("map_manage_wishlist", map_main.MapCompanionPlugin.GROUP_GATED_AUTHORING_TOOLS)
+        self.assertIn("map_world_edit", MAP_SKILL_TOOL_NAMES)
+        self.assertIn("map_world_edit", map_main.MapCompanionPlugin.GROUP_GATED_AUTHORING_TOOLS)
 
         host = _RecordingMemoryHost()
         mem_bridge = MemoryBridge(self.svc)

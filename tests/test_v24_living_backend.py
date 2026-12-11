@@ -278,7 +278,13 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
     # ---------------------------------------- Deliverable 2: User Avatar APIs
     async def test_user_avatar_schema_auto_qq_cache_etag_proxy_and_custom_upload(self) -> None:
         # 1. Verify _conf_schema.json declares user_avatar_mode cleanly
-        schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        raw_schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        schema = {}
+        for k, v in raw_schema.items():
+            if isinstance(v, dict) and v.get("type") == "object" and isinstance(v.get("items"), dict):
+                schema.update(v["items"])
+            else:
+                schema[k] = v
         self.assertIn("user_avatar_mode", schema)
         self.assertEqual(schema["user_avatar_mode"]["default"], "auto_qq")
         self.assertEqual(schema["user_avatar_mode"]["options"], ["auto_qq", "custom", "initials"])

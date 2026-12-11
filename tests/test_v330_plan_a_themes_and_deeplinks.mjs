@@ -647,7 +647,14 @@ test("Plan A Cross-Stack Contract: backend spatial_activity/reality_care/SSE sha
   assert.equal(patched[1].data.cottage_room_sync.decor_style, "cabin");
 
   // Default standalone port 18768 parity across backend schema/defaults & frontend transport
-  const schema = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "_conf_schema.json"), "utf8"));
+  const rawSchema = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "_conf_schema.json"), "utf8"));
+  const schema = Object.fromEntries(
+    Object.entries(rawSchema).flatMap(([k, v]) =>
+      v && v.type === "object" && v.items && typeof v.items === "object"
+        ? Object.entries(v.items)
+        : [[k, v]]
+    )
+  );
   assert.equal(schema.standalone_port.default, 18768);
   const cfgPy = fs.readFileSync(path.join(REPO_ROOT, "core", "config_defaults.py"), "utf8");
   assert.match(cfgPy, /DEFAULT_STANDALONE_PORT\s*:\s*int\s*=\s*18768/);

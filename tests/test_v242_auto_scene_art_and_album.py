@@ -148,7 +148,13 @@ class TestV242AutoSceneArtAndAlbum(unittest.IsolatedAsyncioTestCase):
 
     # ------------------------------------------------------------ 1. Settings & Version
     async def test_settings_schema_defaults_clamping_and_version_242(self) -> None:
-        schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        raw_schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        schema = {}
+        for k, v in raw_schema.items():
+            if isinstance(v, dict) and v.get("type") == "object" and isinstance(v.get("items"), dict):
+                schema.update(v["items"])
+            else:
+                schema[k] = v
         self.assertIs(schema["scene_auto_generate"]["default"], False)
         self.assertIn("自动绘制此刻场景", schema["scene_auto_generate"]["description"])
         self.assertEqual(schema["scene_auto_generate_cooldown_minutes"]["default"], 30)

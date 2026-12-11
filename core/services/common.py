@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import re
 from typing import Any
 
@@ -147,6 +148,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "user_home_lat": 31.2304,
     "user_home_lng": 121.4737,
     "user_home_timezone": "Asia/Shanghai",
+    "owner_user_ids": [],
     "role_timezone_mode": "follow_user",
     "proxy_url": "",
     "proxy_bypass_domains": list(DEFAULT_PROXY_BYPASS_DOMAINS),
@@ -187,18 +189,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "offline_packs_dir": "",
     "offline_auto_fallback": True,
     "llm_tool_preset": "companion",
-    "disabled_llm_tools": [
-        "map_add_landmark",
-        "map_apply_world_template",
-        "map_create_world",
-        "map_design_floorplan",
-        "map_edit_indoor_layout",
-        "map_generate_illustrated_map",
-        "map_generate_scene_art",
-        "map_manage_place_or_route",
-        "map_manage_wishlist",
-        "map_plan_itinerary",
-    ],
+    "disabled_llm_tools": [],
     "enable_mcp_server": False,
     "autonomous_itinerary_enabled": True,
     "enable_online_routing": True,
@@ -210,124 +201,138 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "allow_group_world_mutations": False,
 }
 
-# Canonical registry of all 15 individually toggleable world-architect & spatial-sight LLM tools
+# Collapsible section keys used by AstrBot Marketplace `_conf_schema.json` ("type": "object").
+CONFIG_SECTION_KEYS: tuple[str, ...] = (
+    "basic",
+    "visual",
+    "geo_network",
+    "ai_art_models",
+    "autonomy",
+    "advanced_server",
+)
+
+
+def flatten_plugin_config(raw_config: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Unpack grouped AstrBot ``_conf_schema.json`` object sections into a flat config dict.
+
+    Supports three layouts transparently:
+    1. Grouped object sections (AstrBot v1.0.0+ Marketplace UI): ``{"basic": {"enabled": True}, ...}``
+    2. Legacy flat configs (beta / unit tests): ``{"enabled": True, "user_home_city": "Suzhou"}``
+    3. Mixed upgrade configs (legacy flat + newly initialized default sections):
+       a non-default value edited inside a grouped section always wins; if the grouped section
+       still holds the untouched default, an existing non-default legacy flat value is preserved.
+    """
+    if not isinstance(raw_config, Mapping):
+        return {}
+
+    section_values: dict[str, Any] = {}
+    top_values: dict[str, Any] = {}
+    for k, v in raw_config.items():
+        if k in CONFIG_SECTION_KEYS and isinstance(v, Mapping):
+            for sub_k, sub_v in v.items():
+                if sub_v is not None:
+                    section_values[str(sub_k)] = sub_v
+        elif k not in CONFIG_SECTION_KEYS and v is not None:
+            top_values[str(k)] = v
+
+    flat = dict(section_values)
+    for k, v_top in top_values.items():
+        if k not in flat:
+            flat[k] = v_top
+            continue
+        default_val = DEFAULT_CONFIG.get(k, _UNSET)
+        if default_val is not _UNSET and flat[k] == default_val and v_top != default_val:
+            flat[k] = v_top
+    return flat
+
+# Canonical registry of the 3 consolidated, deterministic, high-cohesion domain LLM tools
+# (~78% fewer tool tokens than the legacy 16-tool layout while preserving 100% of capabilities).
 MAP_SKILL_TOOLS: tuple[dict[str, str], ...] = (
     {
-        "name": "map_look_around",
-        "title": "环顾当前地图与室内空间",
-        "desc": "像人类一样看见当前房间灯光、摆设、墙地材质、周边地标、天气与可选画面快照",
+        "name": "map_observe",
+        "title": "空间观察与信息查询（只读）",
+        "desc": "环顾房间摆设/灯光与地图画面（look）、查周边地标/路线/天气（check）、查当前行程（itinerary）与回忆相册（memories/album）；群聊只读安全",
         "tier": "basic",
     },
     {
-        "name": "map_cobuild_room",
-        "title": "与用户原子共创室内房间",
-        "desc": "非破坏性增量摆放/移动/旋转家具、粉刷墙面地板、调节灯光与房间风格（含审批门控）",
+        "name": "map_room_studio",
+        "title": "出行、室内共创与场景绘图工作室",
+        "desc": "真实通勤与进房（move）、多站行程规划（plan_itinerary）、原子房间共创（cobuild）、多楼层户型改造（edit_indoor/design_floorplan）、L1-L3 共创提案与时光机回滚（cocreate_draft）及此刻场景插画（generate_scene_art）",
         "tier": "basic",
     },
     {
-        "name": "map_check_world",
-        "title": "查询周边地标/路线/天气/回忆",
-        "desc": "零冗余读取周边 POI、到用户城市距离与时差（仅私聊）、实时天气及此地回忆相册",
-        "tier": "basic",
-    },
-    {
-        "name": "map_pin_memory",
-        "title": "封存地点回忆或钉上照片",
-        "desc": "在当前地点或房间封存回忆胶囊或钉上照片，并同步写入记忆伴侣与实时墙面",
+        "name": "map_world_edit",
+        "title": "世界构筑、地标路网与回忆管理",
+        "desc": "新建世界（create_world）、切换 7 套内置模板（apply_template）、增改删地标与路线（add_landmark/manage_place_or_route）、共同愿望清单（manage_wishlist）、封存回忆/照片钉（pin_memory）及 AI 精绘底图（generate_illustrated_map）",
         "tier": "advanced",
-    },
-    {
-        "name": "map_apply_world_template",
-        "title": "切换内置世界模板",
-        "desc": "一键切换 7 套零成本内置通用世界模板（公寓 / Loft / 江南雅院 / 校园 / 海滨 / 星象塔 / 陆行舰）",
-        "tier": "basic",
-    },
-    {
-        "name": "map_edit_indoor_layout",
-        "title": "精细改造室内户型",
-        "desc": "增量增删楼层与房间、更换 6 种地板材质、摆放/旋转 16 件家具或开启移动基地",
-        "tier": "basic",
-    },
-    {
-        "name": "map_design_floorplan",
-        "title": "整体构筑建筑平面图",
-        "desc": "一次性设计多房间建筑平面图、门窗开合与家具排版（自动防重叠）",
-        "tier": "basic",
-    },
-    {
-        "name": "map_add_landmark",
-        "title": "新增地标与路网",
-        "desc": "在当前真实或架空世界新增一处地标并自动连接通行路线",
-        "tier": "basic",
-    },
-    {
-        "name": "map_generate_illustrated_map",
-        "title": "AI 精绘室内/手绘底图",
-        "desc": "后台生成并永久缓存 AI 精绘室内俯视图或水彩手绘地图底图",
-        "tier": "basic",
-    },
-    {
-        "name": "map_create_world",
-        "title": "一句话创建全新世界",
-        "desc": "按自然语言描述从零构筑全新的真实城市或架空幻想世界（含地标、路网与居所）",
-        "tier": "advanced",
-    },
-    {
-        "name": "map_plan_itinerary",
-        "title": "规划多站自主行程",
-        "desc": "为伙伴编排带出发时间、交通方式与停留时长的多站日程计划，到点自动真实通勤",
-        "tier": "advanced",
-    },
-    {
-        "name": "map_move_to_place",
-        "title": "发起通勤或步入房间",
-        "desc": "发起前往任意地标的真实通勤动画，或自然步入当前居所的指定室内房间",
-        "tier": "advanced",
-    },
-    {
-        "name": "map_manage_place_or_route",
-        "title": "编辑地标与连接路线",
-        "desc": "修改/删除已有地标信息，或创建/调整任意两处地标间的交通路线与耗时",
-        "tier": "advanced",
-    },
-    {
-        "name": "map_generate_scene_art",
-        "title": "绘制此刻场景插画",
-        "desc": "为伙伴当前所在地点、天气与心境即时绘制「此刻场景」插画并收入旅途手账",
-        "tier": "advanced",
-    },
-    {
-        "name": "map_manage_wishlist",
-        "title": "管理共同愿望清单地标",
-        "desc": "仅限私聊：添加想去的地标到共同愿望清单、完成打卡或移出清单，并写入空间记忆桥接",
-        "tier": "advanced",
-    },
-    {
-        "name": "map_cocreate_draft",
-        "title": "统一地图共创与进阶工坊入口",
-        "desc": "5+1 精简默认核心入口：按需拉取专题配方(help)、提交 L1 便利贴/故事线、L2 主题/氛围、L3 小组件/温柔小机关提案、时光机回滚与进阶造景",
-        "tier": "basic",
     },
 )
 MAP_SKILL_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in MAP_SKILL_TOOLS)
 COMPANION_CORE_TOOL_NAMES: frozenset[str] = frozenset({
-    "map_look_around",
-    "map_check_world",
-    "map_move_to_place",
-    "map_cobuild_room",
-    "map_pin_memory",
-    "map_cocreate_draft",
+    "map_observe",
+    "map_room_studio",
+    "map_world_edit",
 })
 DEFAULT_COMPANION_DISABLED_TOOLS: tuple[str, ...] = tuple(
     sorted(MAP_SKILL_TOOL_NAMES - COMPANION_CORE_TOOL_NAMES)
 )
 BASIC_SKILL_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in MAP_SKILL_TOOLS if t["tier"] == "basic")
 CHAT_FIRST_SKILL_TOOL_NAMES: frozenset[str] = frozenset({
-    "map_check_world",
-    "map_move_to_place",
-    "map_pin_memory",
-    "map_generate_scene_art",
+    "map_observe",
+    "map_room_studio",
 })
+
+# Backward-compatible mapping from the legacy 16 LLM tool names onto the 3 domain tools
+LEGACY_LLM_TOOL_TO_DOMAIN: dict[str, str] = {
+    "map_look_around": "map_observe",
+    "map_check_world": "map_observe",
+    "map_move_to_place": "map_room_studio",
+    "map_plan_itinerary": "map_room_studio",
+    "map_cobuild_room": "map_room_studio",
+    "map_edit_indoor_layout": "map_room_studio",
+    "map_design_floorplan": "map_room_studio",
+    "map_cocreate_draft": "map_room_studio",
+    "map_generate_scene_art": "map_room_studio",
+    "map_create_world": "map_world_edit",
+    "map_apply_world_template": "map_world_edit",
+    "map_add_landmark": "map_world_edit",
+    "map_manage_place_or_route": "map_world_edit",
+    "map_manage_wishlist": "map_world_edit",
+    "map_pin_memory": "map_world_edit",
+    "map_generate_illustrated_map": "map_world_edit",
+}
+
+_DOMAIN_TO_LEGACY_TOOLS: dict[str, frozenset[str]] = {
+    domain: frozenset(k for k, v in LEGACY_LLM_TOOL_TO_DOMAIN.items() if v == domain)
+    for domain in MAP_SKILL_TOOL_NAMES
+}
+
+
+def normalize_disabled_llm_tools(raw_tools: Any) -> list[str]:
+    """Normalize canonical + legacy ``disabled_llm_tools`` lists onto the 3 domain tools.
+
+    - Canonical domain names (``map_observe``, ``map_room_studio``, ``map_world_edit``) pass directly.
+    - Legacy names only disable a domain tool if EVERY legacy tool in that domain was disabled
+      (so upgrading from the previous 10-of-16 default smoothly migrates to all 3 domain tools).
+    """
+    if not isinstance(raw_tools, (list, tuple, set)):
+        return []
+    cleaned = {str(t).strip() for t in raw_tools if str(t).strip()}
+    disabled: set[str] = {t for t in cleaned if t in MAP_SKILL_TOOL_NAMES}
+    legacy_only = cleaned - MAP_SKILL_TOOL_NAMES
+    if legacy_only:
+        for domain, legacy_members in _DOMAIN_TO_LEGACY_TOOLS.items():
+            if legacy_members and legacy_members.issubset(legacy_only):
+                disabled.add(domain)
+    return sorted(disabled)
+
+
+def resolve_canonical_llm_tool_name(tool_name: str) -> str:
+    """Resolve either a canonical 3-tool name or a legacy 16-tool alias to its domain tool."""
+    clean = str(tool_name or "").strip()
+    if clean in MAP_SKILL_TOOL_NAMES:
+        return clean
+    return LEGACY_LLM_TOOL_TO_DOMAIN.get(clean, clean)
 
 # Runtime keys that the Web UI is permitted to update via /api/settings/update
 UPDATABLE_SETTING_KEYS: frozenset[str] = frozenset({
@@ -356,6 +361,8 @@ UPDATABLE_SETTING_KEYS: frozenset[str] = frozenset({
     "role_timezone_mode",
     "google_3d_monthly_cap",
     "china_provider",
+    "amap_js_key",
+    "amap_security_code",
     "proxy_url",
     "proxy_bypass_domains",
     "http_proxy",

@@ -259,9 +259,17 @@ export class IndoorDraftManager {
     this.baselineSpace = null;
     this.draftSpace = null;
     this.undoStack = [];
+    this.redoStack = [];
     this.changeCount = 0;
+    this.draftRevision = 0;
     this.selectedFurniture = null; // { roomId, index }
     this.activeStudioTab = "furniture"; // "furniture" | "flooring" | "floors"
+  }
+
+  _bumpMutation() {
+    this.changeCount += 1;
+    this.draftRevision += 1;
+    this.redoStack = [];
   }
 
   syncBaseline(serverSpace) {
@@ -274,7 +282,9 @@ export class IndoorDraftManager {
       this.baselineSpace = deepClone(serverSpace);
       this.draftSpace = null;
       this.undoStack = [];
+      this.redoStack = [];
       this.changeCount = 0;
+      this.draftRevision += 1;
       this.selectedFurniture = null;
       return;
     }
@@ -288,7 +298,9 @@ export class IndoorDraftManager {
     this.baselineSpace = null;
     this.draftSpace = null;
     this.undoStack = [];
+    this.redoStack = [];
     this.changeCount = 0;
+    this.draftRevision += 1;
     this.selectedFurniture = null;
   }
 
@@ -342,7 +354,7 @@ export class IndoorDraftManager {
     }
     room.furniture[index] = { ...item, x: clamped.x, y: clamped.y };
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     this.selectedFurniture = { roomId, index };
     return room.furniture[index];
   }
@@ -356,7 +368,7 @@ export class IndoorDraftManager {
     }
     room.furniture[index] = rotateFurniturePiece(room.furniture[index], room);
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     this.selectedFurniture = { roomId, index };
     return room.furniture[index];
   }
@@ -374,7 +386,7 @@ export class IndoorDraftManager {
     const nextVariant = VARIANT_CYCLE[(curIdx + 1) % VARIANT_CYCLE.length];
     room.furniture[index] = { ...item, variant: nextVariant };
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     this.selectedFurniture = { roomId, index };
     return room.furniture[index];
   }
@@ -388,7 +400,7 @@ export class IndoorDraftManager {
     }
     room.furniture.splice(index, 1);
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     this.selectedFurniture = null;
     return true;
   }
@@ -436,7 +448,7 @@ export class IndoorDraftManager {
     }
     room.furniture = nextFurn;
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     this.selectedFurniture = { roomId, index: selectedIndex };
     return nextFurn[selectedIndex];
   }
@@ -450,7 +462,7 @@ export class IndoorDraftManager {
     }
     room.furniture = deepClone(furnitureList);
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     return true;
   }
 
@@ -467,7 +479,7 @@ export class IndoorDraftManager {
     }
     room.flooring = flooringId;
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     return true;
   }
 
@@ -480,7 +492,7 @@ export class IndoorDraftManager {
     }
     room.anchor = [Number(clamp(nx, 0.04, 0.96).toFixed(4)), Number(clamp(ny, 0.04, 0.96).toFixed(4))];
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     return true;
   }
 
@@ -529,7 +541,7 @@ export class IndoorDraftManager {
     };
     targetFloor.rooms = [...existing, newRoom];
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     return roomId;
   }
 
@@ -600,7 +612,7 @@ export class IndoorDraftManager {
       return false;
     }
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     return true;
   }
 
@@ -623,7 +635,7 @@ export class IndoorDraftManager {
     }
     if (this.selectedFurniture?.roomId === roomId) this.selectedFurniture = null;
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     return draft.rooms?.[0]?.room_id || null;
   }
 
@@ -668,7 +680,7 @@ export class IndoorDraftManager {
       : [];
     draft.floors = [...floors, { floor_id: fid, label: flLabel, level: flLevel, rooms: starterRooms }];
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     return fid;
   }
 
@@ -683,7 +695,7 @@ export class IndoorDraftManager {
     }
     fl.label = clean;
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     return true;
   }
 
@@ -707,7 +719,7 @@ export class IndoorDraftManager {
     ];
     draft.floors = remaining;
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     return dest.floor_id;
   }
 
@@ -724,7 +736,7 @@ export class IndoorDraftManager {
     floors.splice(nextIdx, 0, moved);
     draft.floors = floors;
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     return true;
   }
 
@@ -751,7 +763,7 @@ export class IndoorDraftManager {
     found.floor_id = dest.floor_id;
     dest.rooms = [...(dest.rooms || []), found];
     syncFlatRoomsFromFloors(draft);
-    this.changeCount += 1;
+    this._bumpMutation();
     return true;
   }
 
@@ -760,7 +772,7 @@ export class IndoorDraftManager {
     draft.is_mobile_base = Boolean(is_mobile_base);
     if (mobile_base_kind) draft.mobile_base_kind = String(mobile_base_kind);
     if (mobile_base_label !== undefined) draft.mobile_base_label = String(mobile_base_label || "").slice(0, 48);
-    this.changeCount += 1;
+    this._bumpMutation();
     return true;
   }
 
@@ -777,12 +789,18 @@ export class IndoorDraftManager {
     if (aiDraftSpace.mobile_base_label !== undefined) draft.mobile_base_label = aiDraftSpace.mobile_base_label;
     syncFlatRoomsFromFloors(draft);
     this.selectedFurniture = null;
-    this.changeCount += 1;
+    this._bumpMutation();
     return true;
   }
 
   undo() {
     if (!this.undoStack.length) return false;
+    this.redoStack.push({
+      space: deepClone(this.draftSpace),
+      changeCount: this.changeCount,
+      selectedFurniture: this.selectedFurniture ? { ...this.selectedFurniture } : null,
+    });
+    if (this.redoStack.length > 30) this.redoStack.shift();
     const prev = this.undoStack.pop();
     this.draftSpace = prev.space;
     this.changeCount = prev.changeCount;
@@ -791,6 +809,23 @@ export class IndoorDraftManager {
       this.draftSpace = null;
       this.changeCount = 0;
     }
+    this.draftRevision += 1;
+    return true;
+  }
+
+  redo() {
+    if (!this.redoStack.length) return false;
+    this.undoStack.push({
+      space: deepClone(this.draftSpace || this.baselineSpace),
+      changeCount: this.changeCount,
+      selectedFurniture: this.selectedFurniture ? { ...this.selectedFurniture } : null,
+    });
+    if (this.undoStack.length > 30) this.undoStack.shift();
+    const next = this.redoStack.pop();
+    this.draftSpace = next.space;
+    this.changeCount = next.changeCount;
+    this.selectedFurniture = next.selectedFurniture;
+    this.draftRevision += 1;
     return true;
   }
 
@@ -798,7 +833,9 @@ export class IndoorDraftManager {
     if (!this.baselineSpace) return false;
     this.draftSpace = null;
     this.undoStack = [];
+    this.redoStack = [];
     this.changeCount = 0;
+    this.draftRevision += 1;
     this.selectedFurniture = null;
     return true;
   }
@@ -852,7 +889,9 @@ export class IndoorDraftManager {
     }
     this.draftSpace = null;
     this.undoStack = [];
+    this.redoStack = [];
     this.changeCount = 0;
+    this.draftRevision += 1;
   }
 }
 

@@ -922,7 +922,7 @@ export function create3dArcsCustomLayer(id = "mc-3d-parabolic-arcs", { isMobile 
       const canvas = gl.canvas;
       const vpW = Math.max(1, canvas?.width || 1024);
       const vpH = Math.max(1, canvas?.height || 768);
-      const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
+      const dpr = Math.max(1, Number(mapRef?.getPixelRatio?.()) || (typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1));
       const zoom = Number(mapRef?.getZoom?.() ?? 2);
       const center = mapRef?.getCenter?.() || { lat: 0 };
       const camAltM = computeCameraAltitudeForZoom(zoom, center.lat || 0, vpH / Math.max(1, dpr));

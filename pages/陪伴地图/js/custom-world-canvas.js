@@ -367,8 +367,11 @@ export class CustomWorldCanvas {
   zoomAtClientPoint(clientX, clientY, factor) {
     if (!this.svg) return;
     const rect = this.svg.getBoundingClientRect();
-    const sx = ((clientX - rect.left) / Math.max(1, rect.width)) * this.vbW;
-    const sy = ((clientY - rect.top) / Math.max(1, rect.height)) * this.vbH;
+    const scaleFit = Math.min(rect.width / this.vbW, rect.height / this.vbH) || 1;
+    const offX = rect.left + (rect.width - this.vbW * scaleFit) * 0.5;
+    const offY = rect.top + (rect.height - this.vbH * scaleFit) * 0.5;
+    const sx = (clientX - offX) / scaleFit;
+    const sy = (clientY - offY) / scaleFit;
     const nextScale = clamp(this._targetScale * factor, MIN_SCALE, MAX_SCALE);
     const ratio = nextScale / this._targetScale;
     this._targetTx = sx - (sx - this._targetTx) * ratio;
@@ -713,7 +716,12 @@ export class CustomWorldCanvas {
         }
         const placeId = nodeEl.getAttribute("data-place-id");
         const workingPlaces = this.editor.getWorkingPlaces(this.state);
-        this._draggingPlace = workingPlaces.find((p) => p.place_id === placeId) || null;
+        const foundIdx = workingPlaces.findIndex((p) => p.place_id === placeId);
+        this._draggingPlace = foundIdx >= 0 ? workingPlaces[foundIdx] : null;
+        this._draggingNodeEl = nodeEl;
+        this._draggingOrigPos = this._draggingPlace
+          ? placeToCanvasXY(this._draggingPlace, foundIdx, workingPlaces.length, this.vbW, this.vbH)
+          : null;
         this.svg.setPointerCapture?.(e.pointerId);
         return;
       }
@@ -754,22 +762,22 @@ export class CustomWorldCanvas {
         const pt = this._clientToWorld(e.clientX, e.clientY);
         const normX = clamp(pt.x / this.vbW, 0.04, 0.96);
         const normY = clamp(pt.y / this.vbH, 0.05, 0.95);
+        const targetX = normX * this.vbW;
+        const targetY = normY * this.vbH;
         this._draggingPlace = {
           ...this._draggingPlace,
           canvas_x: normX,
           canvas_y: normY,
         };
         if (this.editor.isOpen) {
-          this.editor.dragReadout = { x: normX * this.vbW, y: normY * this.vbH, normX, normY };
+          this.editor.dragReadout = { x: targetX, y: targetY, normX, normY };
           this.editor.draftPlaces = (this.editor.draftPlaces || []).map((p) =>
             p.place_id === this._draggingPlace.place_id ? this._draggingPlace : p
           );
-          this.render(this.state);
-        } else {
-          const updatedPlaces = (this.state.places || []).map((p) =>
-            p.place_id === this._draggingPlace.place_id ? this._draggingPlace : p
-          );
-          this.render({ ...this.state, places: updatedPlaces });
+        }
+        // Lightweight per-frame GPU transform update on dragged <g> instead of rewriting svg.innerHTML every frame
+        if (this._draggingNodeEl && typeof this._draggingNodeEl.setAttribute === "function") {
+          this._draggingNodeEl.setAttribute("transform", `translate(${targetX.toFixed(1)}, ${targetY.toFixed(1)})`);
         }
         return;
       }
@@ -811,6 +819,8 @@ export class CustomWorldCanvas {
       if (this._draggingPlace) {
         const moved = this._draggingPlace;
         this._draggingPlace = null;
+        this._draggingNodeEl = null;
+        this._draggingOrigPos = null;
         this.editor.dragReadout = null;
         if (this.editor.isOpen) {
           if (this._dragMoved) {

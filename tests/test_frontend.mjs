@@ -101,18 +101,22 @@ function contrastRatio(hexA, hexB) {
 
 function parseThemeBlocks(cssText) {
   const themes = {};
-  const regex = /\[data-theme="([a-z0-9_-]+)"\][^{]*\{([^}]+)\}/g;
+  const regex = /([^{}]+)\{([^{}]+)\}/g;
   let match;
   while ((match = regex.exec(cssText)) !== null) {
-    const theme = match[1];
+    const selectorList = match[1];
     const body = match[2];
-    const vars = themes[theme] || {};
+    const names = [...selectorList.matchAll(/\[data-theme="([a-z0-9_-]+)"\]/g)].map((m) => m[1]);
+    if (!names.length) continue;
     const varRe = /(--mc-[a-z0-9-]+)\s*:\s*([^;]+);/g;
+    const blockVars = {};
     let vm;
     while ((vm = varRe.exec(body)) !== null) {
-      vars[vm[1].trim()] = vm[2].trim();
+      blockVars[vm[1].trim()] = vm[2].trim();
     }
-    themes[theme] = vars;
+    for (const theme of names) {
+      themes[theme] = { ...(themes[theme] || {}), ...blockVars };
+    }
   }
   return themes;
 }
@@ -254,7 +258,20 @@ test("Responsive 360px mobile, scrollable modal flex layout, and prefers-reduced
 test("All 6 universal WorldPack v2 templates, offline geojson, and _conf_schema.json are valid & 0 personal lore", () => {
   const schemaText = fs.readFileSync(path.join(REPO_ROOT, "_conf_schema.json"), "utf8");
   assert.ok(!FORBIDDEN_LORE_RE.test(schemaText), "_conf_schema.json must contain 0 personal lore");
-  const schema = JSON.parse(schemaText);
+  const rawSchema = JSON.parse(schemaText);
+  const schema = {};
+  const allSchemaEntries = [];
+  for (const [k, v] of Object.entries(rawSchema)) {
+    allSchemaEntries.push(v);
+    if (v && v.type === "object" && v.items && typeof v.items === "object") {
+      for (const [subK, subV] of Object.entries(v.items)) {
+        schema[subK] = subV;
+        allSchemaEntries.push(subV);
+      }
+    } else {
+      schema[k] = v;
+    }
+  }
   assert.equal(schema.default_preset?.default, "modern_apartment", "default_preset must be modern_apartment");
   assert.equal(schema.user_home_city?.default, "", "user_home_city must default to empty string");
   assert.ok(schema.google_3d_monthly_cap?.default === 800, "google_3d_monthly_cap default must be 800");
@@ -273,8 +290,8 @@ test("All 6 universal WorldPack v2 templates, offline geojson, and _conf_schema.
   assert.equal(schema.tile_cache_max_mb?.default, 512, "tile_cache_max_mb default must be 512");
 
   // Schema labels/hints must be plain Chinese without developer jargon
-  const visibleSchemaText = Object.values(schema)
-    .flatMap((v) => [v.description || "", v.hint || "", ...(v.labels || [])])
+  const visibleSchemaText = allSchemaEntries
+    .flatMap((v) => [v?.description || "", v?.hint || "", ...(v?.labels || [])])
     .join(" ");
   assert.doesNotMatch(
     visibleSchemaText,
@@ -668,7 +685,8 @@ test("Phone-map bridge: HTML, CSS, JS markers and runtime StateStore live phone 
   assert.ok(appJs.includes('"user_device_update"'));
   assert.ok(!appJs.includes('scope: "private"'));
   const apiJs = fs.readFileSync(path.join(JS_DIR, "api-client.js"), "utf8");
-  assert.ok(apiJs.includes("/ws?scope="));
+  const apiWsJs = fs.readFileSync(path.join(JS_DIR, "api-ws-client.js"), "utf8");
+  assert.ok((apiJs + "\n" + apiWsJs).includes("ws?scope="));
   assert.ok(uiJs.includes("sidebar-weather-compare"));
   assert.ok(uiJs.includes("mobile-user-live-strip"));
   assert.ok(engJs.includes("amap_proxy_available"));

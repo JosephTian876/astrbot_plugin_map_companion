@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -56,11 +57,16 @@ from .services.common import (  # noqa: F401  (backward-compatible re-exports)
     AI_INDOOR_REMODEL_LLM_TIMEOUT_S,
     BASIC_SKILL_TOOL_NAMES,
     COMPANION_CORE_TOOL_NAMES,
+    CONFIG_SECTION_KEYS,
     DEFAULT_CONFIG,
     DEFAULT_UNSET_CITY_LABEL,
+    flatten_plugin_config,
     LEGACY_FAKE_SEED_PHOTO_IDS,
+    LEGACY_LLM_TOOL_TO_DOMAIN,
     MAP_SKILL_TOOLS,
     MAP_SKILL_TOOL_NAMES,
+    normalize_disabled_llm_tools,
+    resolve_canonical_llm_tool_name,
     MOTION_STATE_BADGES,
     PRECISION_LABELS_ZH,
     UPDATABLE_SETTING_KEYS,
@@ -83,11 +89,16 @@ __all__ = [
     "AI_INDOOR_REMODEL_LLM_TIMEOUT_S",
     "BASIC_SKILL_TOOL_NAMES",
     "COMPANION_CORE_TOOL_NAMES",
+    "CONFIG_SECTION_KEYS",
     "DEFAULT_CONFIG",
     "DEFAULT_UNSET_CITY_LABEL",
+    "flatten_plugin_config",
     "LEGACY_FAKE_SEED_PHOTO_IDS",
+    "LEGACY_LLM_TOOL_TO_DOMAIN",
     "MAP_SKILL_TOOLS",
     "MAP_SKILL_TOOL_NAMES",
+    "normalize_disabled_llm_tools",
+    "resolve_canonical_llm_tool_name",
     "MOTION_STATE_BADGES",
     "PRECISION_LABELS_ZH",
     "UPDATABLE_SETTING_KEYS",
@@ -137,7 +148,7 @@ class MapCompanionService(
 
         merged_cfg = dict(DEFAULT_CONFIG)
         if config:
-            for k, v in config.items():
+            for k, v in flatten_plugin_config(config).items():
                 if v is not None:
                     merged_cfg[k] = v
         # Normalize proxy_url with backward-compatible http_proxy fallback
@@ -227,6 +238,7 @@ class MapCompanionService(
             proxy_url=str(self.config.get("proxy_url") or ""),
             proxy_bypass_domains=self.config.get("proxy_bypass_domains"),
             amap_key=str(self.config.get("amap_js_key") or ""),
+            amap_security_code=str(self.config.get("amap_security_code") or ""),
             enable_online_routing=bool(self.config.get("enable_online_routing", True)),
             storage=self.storage,
             assets_dir=self.assets_dir,
@@ -309,6 +321,7 @@ class MapCompanionService(
         self._llm_tool_sync_fn: Callable[[str, bool], Any] | None = None
         self._last_weather_codes: dict[str, str] = {}
         self._arrival_locks: dict[str, asyncio.Lock] = {}
+        self._arrival_sync_lock = threading.RLock()
 
         # Real-time SSE hub, RAM-only vision cache & Zero-token Living Routine Engine
         self.sse_hub = SSEEventHub()
@@ -330,6 +343,7 @@ class MapCompanionService(
 
         # WebSocket subscribers: set of async callbacks ``(event_type, data) -> Awaitable[None]``
         self._ws_subscribers: set[Callable[[str, dict[str, Any]], Awaitable[None]]] = set()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._bg_task: asyncio.Task[Any] | None = None
         self._main_event_loop: asyncio.AbstractEventLoop | None = None
         self._stopped = False
@@ -688,20 +702,16 @@ class MapCompanionService(
     async def broadcast_event(self, event_type: str, data: dict[str, Any]) -> None:
         data = self._tag_event_scope(data)
         self._mirror_to_sse(event_type, data)
-        if not self._ws_subscribers:
-            return
-        dead: list[Callable[[str, dict[str, Any]], Awaitable[None]]] = []
-        for cb in list(self._ws_subscribers):
-            try:
-                await cb(event_type, data)
-            except Exception:
-                dead.append(cb)
-        for cb in dead:
-            self._ws_subscribers.discard(cb)
+        await self._broadcast_ws_only(event_type, data)
 
     def set_main_event_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
         """Register the main asyncio event loop for worker-thread coroutine scheduling."""
         self._main_event_loop = loop
+
+    def _track_bg_task(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
 
     def _schedule_broadcast(self, event_type: str, data: dict[str, Any]) -> None:
         data = self._tag_event_scope(data)
@@ -710,7 +720,7 @@ class MapCompanionService(
             return
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(self._broadcast_ws_only(event_type, data))
+            self._track_bg_task(loop.create_task(self._broadcast_ws_only(event_type, data)))
             return
         except RuntimeError:
             pass
@@ -724,12 +734,16 @@ class MapCompanionService(
     async def _broadcast_ws_only(self, event_type: str, data: dict[str, Any]) -> None:
         if not self._ws_subscribers:
             return
+        subs = list(self._ws_subscribers)
         dead: list[Callable[[str, dict[str, Any]], Awaitable[None]]] = []
-        for cb in list(self._ws_subscribers):
+
+        async def _send_one(cb: Callable[[str, dict[str, Any]], Awaitable[None]]) -> None:
             try:
-                await cb(event_type, data)
+                await asyncio.wait_for(cb(event_type, data), timeout=3.0)
             except Exception:
                 dead.append(cb)
+
+        await asyncio.gather(*(_send_one(cb) for cb in subs), return_exceptions=True)
         for cb in dead:
             self._ws_subscribers.discard(cb)
 
@@ -843,7 +857,17 @@ class MapCompanionService(
     _OPAQUE_COMPANION_ROLE_RE = re.compile(r"^role-(?:[0-9a-zA-Z]+-)?[0-9a-f]{6,}$")
 
     def _primary_role_id(self) -> str:
-        return str(self.config.get("default_role_id") or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
+        configured = str(self.config.get("default_role_id") or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
+        storage = getattr(self, "storage", None)
+        if storage is not None:
+            try:
+                if not storage.list_worlds(configured):
+                    owners = {w.role_id for w in storage.list_worlds() if w.role_id}
+                    if len(owners) == 1:
+                        return next(iter(owners))
+            except Exception:
+                pass
+        return configured
 
     def _role_aliases(self) -> dict[str, str]:
         raw = self.storage.get_setting(self._ROLE_ALIASES_SETTING_KEY, {})
@@ -981,6 +1005,8 @@ class MapCompanionService(
         self,
         role_id: str | None = None,
         world_id: str | None = None,
+        *,
+        auto_advance_commute: bool = True,
     ) -> tuple[str, World, PresenceState, PlaceNode]:
         """Resolve ``(role_id, world, presence, current_place)`` safely with zero None crashes."""
         if not role_id:
@@ -1011,13 +1037,20 @@ class MapCompanionService(
                 world = replace(world, role_name=profile["role_name"])
 
         presence = self._ensure_presence_for_world(rid, world)
-        # Advance live commute if needed
-        if presence.state == "commuting":
-            updated, arrived = PresenceFSM.advance_commute(presence)
-            if arrived:
-                presence, _, _ = self._complete_arrival_sync(world, updated)
-            elif updated.updated_at != presence.updated_at:
-                presence = self.storage.upsert_presence(updated)
+        # Advance live commute if needed (serialized across threads to prevent duplicate arrivals)
+        if auto_advance_commute and presence.state == "commuting":
+            with self._arrival_sync_lock:
+                fresh_p = self.storage.get_presence(rid) or presence
+                if fresh_p.state == "commuting" and fresh_p.transit:
+                    updated, arrived = PresenceFSM.advance_commute(fresh_p)
+                    if arrived:
+                        presence, _, _ = self._complete_arrival_sync(world, updated)
+                    elif updated.updated_at != fresh_p.updated_at:
+                        presence = self.storage.upsert_presence(updated)
+                    else:
+                        presence = fresh_p
+                else:
+                    presence = fresh_p
 
         place = self.storage.get_place(world.world_id, presence.current_place_id)
         if place is None:

@@ -221,20 +221,20 @@ class TestProxyConfigAndSSRF(unittest.TestCase):
     def test_proxy_url_validation_accepts_valid_and_rejects_malformed(self) -> None:
         self.assertEqual(validate_proxy_url(""), "")
         self.assertEqual(validate_proxy_url(None), "")
-        self.assertEqual(validate_proxy_url("  http://127.0.0.1:12450/ "), "http://127.0.0.1:12450")
+        self.assertEqual(validate_proxy_url("  http://127.0.0.1:7890/ "), "http://127.0.0.1:7890")
         self.assertEqual(validate_proxy_url("https://proxy.example.com:8443"), "https://proxy.example.com:8443")
         self.assertEqual(validate_proxy_url("socks5://127.0.0.1:10808"), "socks5://127.0.0.1:10808")
         self.assertEqual(validate_proxy_url("socks5h://127.0.0.1:10808"), "socks5h://127.0.0.1:10808")
 
         bad_inputs = [
-            "127.0.0.1:12450",
+            "127.0.0.1:7890",
             "ftp://127.0.0.1:21",
             "socks4://127.0.0.1:1080",
             "javascript:alert(1)",
-            "http://:12450",
+            "http://:7890",
             "http://127.0.0.1:99999",
-            "http://127.0.0.1:12450/extra?a=1",
-            "http://127.0.0.1:12450\r\nX-Injected: 1",
+            "http://127.0.0.1:7890/extra?a=1",
+            "http://127.0.0.1:7890\r\nX-Injected: 1",
         ]
         for bad in bad_inputs:
             with self.assertRaises(ValueError, msg=f"Should reject malformed proxy_url: {bad!r}") as ctx:
@@ -243,7 +243,7 @@ class TestProxyConfigAndSSRF(unittest.TestCase):
             self.assertTrue(any("\u4e00" <= ch <= "\u9fff" for ch in str(ctx.exception)))
 
     def test_domestic_bypass_and_env_fallback(self) -> None:
-        proxy = "http://127.0.0.1:12450"
+        proxy = "http://127.0.0.1:7890"
         # Domestic AMap & local loopback MUST bypass overseas proxy
         for bypassed in (
             "https://restapi.amap.com/v3/direction/walking",
@@ -498,11 +498,11 @@ class TestAstrBotBridgeAvatarAndRetry(unittest.IsolatedAsyncioTestCase):
                 # Valid proxy_url + bypass_domains persists cleanly!
                 async with client.post(
                     f"{base}/api/settings/update",
-                    json={"proxy_url": "http://127.0.0.1:12450", "proxy_bypass_domains": ["localhost", ".amap.com"]},
+                    json={"proxy_url": "http://127.0.0.1:7890", "proxy_bypass_domains": ["localhost", ".amap.com"]},
                 ) as r:
                     self.assertEqual(r.status, 200)
                     saved_cfg = (await r.json())["data"]["config"]
-                    self.assertEqual(saved_cfg["proxy_url"], "http://127.0.0.1:12450")
+                    self.assertEqual(saved_cfg["proxy_url"], "http://127.0.0.1:7890")
                     self.assertEqual(saved_cfg["proxy_bypass_domains"], ["localhost", ".amap.com"])
         finally:
             await server.stop()

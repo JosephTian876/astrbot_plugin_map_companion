@@ -475,11 +475,14 @@ export class UiPanels {
           .map((pin) => {
             const imgSrc = resolvePhotoSrc(pin, apiClient);
             const thumbBody = imgSrc
-              ? `<img src="${esc(imgSrc)}" alt="${esc(pin.caption || "")}" onerror="this.hidden=true" />`
+              ? `<img class="mc-polaroid-img" src="${esc(imgSrc)}" alt="${esc(pin.caption || "")}" />`
               : `<span class="mc-polaroid-fallback" aria-hidden="true">📷</span>`;
             return `<button type="button" class="mc-polaroid-mini" data-pin-id="${esc(pin.pin_id)}"><div class="mc-polaroid-thumb">${thumbBody}<span class="mc-polaroid-date">${esc(String(pin.taken_at || "").slice(5, 10))}</span></div><div class="mc-polaroid-caption">${esc(pin.caption || "")}</div></button>`;
           })
           .join("");
+        photoStrip.querySelectorAll("img.mc-polaroid-img").forEach((img) => {
+          img.addEventListener("error", () => { img.hidden = true; }, { once: true });
+        });
         photoStrip.querySelectorAll("[data-pin-id]").forEach((btn) => {
           btn.addEventListener("click", () => {
             const pin = pins.find((p) => p.pin_id === btn.getAttribute("data-pin-id"));
@@ -670,7 +673,8 @@ export class UiPanels {
     const wishBtnLabel = wishSt === "want" ? "✓ 打卡愿望" : wishSt === "visited" ? "✓ 已打卡" : "♡ 想去";
     const wishNextAct = wishSt === "want" ? "checkin" : wishSt === "visited" ? "remove" : "add";
     const hasCoords = Number.isFinite(Number(place.lat)) && Number.isFinite(Number(place.lng)) && state.world?.mode !== "custom";
-    actions.innerHTML = `${!isCurrent ? `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="pop-btn-travel">前往这里</button><button type="button" class="mc-btn mc-btn-sm ${isQueued ? "is-active" : ""}" id="pop-btn-queue-next">${isQueued ? "已预约下一站" : "预约下一站"}</button>` : `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="pop-btn-scene">此刻场景</button>`}<button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="pop-btn-quick-chat">💬 聊这里</button>${!isGroup ? `<button type="button" class="mc-btn mc-btn-sm${wishSt ? " is-active" : ""}" id="pop-btn-wishlist" data-wishlist-status="${esc(wishSt)}">${wishBtnLabel}</button>` : ""}${hasIndoor ? `<button type="button" class="mc-btn mc-btn-quiet mc-btn-sm" id="pop-btn-indoor">进屋平面</button>` : ""}<button type="button" class="mc-btn mc-btn-sm" id="pop-btn-photo">钉照片</button>${hasCoords ? `<button type="button" class="mc-btn mc-btn-sm" id="pop-btn-ext-nav">🧭 导航</button>` : ""}`;
+    const isEditing = Boolean(state.workshopEditMode);
+    actions.innerHTML = `${!isCurrent ? `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="pop-btn-travel">前往这里</button><button type="button" class="mc-btn mc-btn-sm ${isQueued ? "is-active" : ""}" id="pop-btn-queue-next">${isQueued ? "已预约下一站" : "预约下一站"}</button>` : `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="pop-btn-scene">此刻场景</button>`}<button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="pop-btn-quick-chat">💬 聊这里</button>${!isGroup ? `<button type="button" class="mc-btn mc-btn-sm${wishSt ? " is-active" : ""}" id="pop-btn-wishlist" data-wishlist-status="${esc(wishSt)}">${wishBtnLabel}</button>` : ""}${hasIndoor ? `<button type="button" class="mc-btn mc-btn-quiet mc-btn-sm" id="pop-btn-indoor">进屋平面</button>` : ""}<button type="button" class="mc-btn mc-btn-sm" id="pop-btn-photo">钉照片</button>${hasCoords ? `<button type="button" class="mc-btn mc-btn-sm" id="pop-btn-ext-nav">🧭 导航</button>` : ""}<button type="button" class="mc-btn mc-btn-sm ${isEditing ? "is-active" : "mc-btn-quiet"}" id="pop-btn-drag-edit" title="在地图上拖拽调整地标与居所位置">${isEditing ? "✓ 完成拖移" : "✋ 拖移位置"}</button>`;
     actions.querySelector("#pop-btn-travel")?.addEventListener("click", () => this.callbacks.onStartTravel?.(place.place_id));
     actions.querySelector("#pop-btn-queue-next")?.addEventListener("click", () => this.callbacks.onQueueNextStop?.(isQueued ? null : place.place_id, { clear: isQueued }));
     actions.querySelector("#pop-btn-scene")?.addEventListener("click", () => this.callbacks.onSwitchView?.("scene"));
@@ -678,11 +682,12 @@ export class UiPanels {
     actions.querySelector("#pop-btn-photo")?.addEventListener("click", () => this.openAddPhotoModal(place.place_id));
     actions.querySelector("#pop-btn-wishlist")?.addEventListener("click", () => this.callbacks.onManageWishlist?.(place, wishNextAct));
     actions.querySelector("#pop-btn-ext-nav")?.addEventListener("click", () => this.callbacks.onOpenExternalNavigation?.(place));
+    actions.querySelector("#pop-btn-drag-edit")?.addEventListener("click", () => document.getElementById("btn-toggle-drag-edit")?.click());
     actions.querySelector("#pop-btn-quick-chat")?.addEventListener("click", async () => {
       const ctx = { surface: "landmark", landmark_id: place.place_id, landmark_name: place.name, place_name: place.name, city: place.city || "", lat: place.lat, lng: place.lng, summary: place.summary || "" };
       if (this.callbacks.onOpenQuickChat?.(ctx) || !qcSlot) return;
       if (this._popQcHandle && !qcSlot.hidden) { this._popQcHandle.destroy(); this._popQcHandle = null; return; }
-      const mod = await import("./quick-chat-composer.js?v=1.0.0-beta.4");
+      const mod = await import("./quick-chat-composer.js?v=1.0.0");
       this._popQcHandle = mod.mountInlineQuickChat(qcSlot, { context: ctx, apiClient, store, placeholder: `就「${place.name}」和 TA 聊两句…`, onToast: (m, t) => this.toast(m, t) });
       this._popQcHandle?.focus?.();
     });
@@ -701,6 +706,7 @@ export class UiPanels {
 
     document.getElementById("map-layer-world")?.classList.toggle("is-active", !isCustom);
     document.getElementById("map-layer-custom")?.classList.toggle("is-active", isCustom);
+    document.getElementById("world-edit-banner")?.classList.toggle("is-active", !isCustom && Boolean(state.workshopEditMode));
 
     const geNav = document.getElementById("ge-nav-cluster");
     const worldLayerEl = document.getElementById("map-layer-world");
@@ -757,6 +763,7 @@ export class UiPanels {
       dragBtn.classList.toggle("is-active", Boolean(state.workshopEditMode));
       dragBtn.textContent = state.workshopEditMode ? "✅ 退出拖拽编辑" : "✋ 开启拖拽编辑";
     }
+    document.getElementById("fab-drag-edit")?.classList.toggle("is-active", Boolean(state.workshopEditMode));
     const connBtn = document.getElementById("btn-toggle-connect-mode");
     if (connBtn) {
       connBtn.classList.toggle("is-active", Boolean(state.connectingFromPlaceId));
@@ -767,6 +774,8 @@ export class UiPanels {
     const placeCount = document.getElementById("workshop-place-count");
     const places = state.places || [];
     if (placeCount) placeCount.textContent = `${places.length} 处`;
+    const calBtn = document.getElementById("btn-calibrate-world-places");
+    if (calBtn) calBtn.hidden = state.world?.mode === "custom" || !places.length;
     if (placeList) {
       placeList.innerHTML = places
         .map(
@@ -810,43 +819,24 @@ export class UiPanels {
   renderPoiResults(results = []) {
     const host = document.getElementById("poi-search-results");
     if (!host) return;
-    if (!results.length) {
-      host.innerHTML = `<p class="mc-hint">没有找到匹配地点，你可以直接在下方表单手动添加。</p>`;
-      return;
-    }
-    host.innerHTML = results
-      .slice(0, 6)
-      .map(
-        (r, i) => `
-        <div class="mc-dest-item">
-          <div class="mc-dest-info">
-            <div class="mc-dest-name">${esc(r.name || "")}</div>
-            <div class="mc-dest-meta">${esc(r.city || r.region_name || "")} · ${Number(r.lat || 0).toFixed(3)}, ${Number(r.lng || 0).toFixed(3)}</div>
-          </div>
-          <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" data-pick-poi="${i}">填入</button>
-        </div>
-      `
-      )
-      .join("");
-    host.querySelectorAll("[data-pick-poi]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const item = results[Number(btn.getAttribute("data-pick-poi"))];
-        if (!item) return;
-        if (item.place_id && (this.state?.places || []).some((p) => p.place_id === item.place_id)) {
-          this.callbacks.onFocusPlaceId?.(item.place_id);
-        } else {
-          this.fillPlaceForm({
-            name: item.name,
-            city: item.city || item.region_name || "",
-            kind: item.kind || "landmark",
-            lat: item.lat,
-            lng: item.lng,
-            summary: item.summary || "",
-          });
-          this.toast(`已将「${item.name}」填入地点表单`);
-        }
+    if (!results.length) { host.innerHTML = `<p class="mc-hint">没有找到匹配地点，你可以直接在下方表单手动添加。</p>`; return; }
+    host.innerHTML = results.slice(0, 6).map((r, i) => `<div class="mc-dest-item"><div class="mc-dest-info"><div class="mc-dest-name">${esc(r.name || "")}</div><div class="mc-dest-meta">${esc(r.city || r.region_name || "")} · ${Number(r.lat || 0).toFixed(3)}, ${Number(r.lng || 0).toFixed(3)}</div></div><button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" data-pick-poi="${i}">填入</button></div>`).join("");
+    host.querySelectorAll("[data-pick-poi]").forEach((btn) => btn.addEventListener("click", () => {
+      const item = results[Number(btn.getAttribute("data-pick-poi"))];
+      if (!item) return;
+      if (item.place_id && (this.state?.places || []).some((p) => p.place_id === item.place_id)) { this.callbacks.onFocusPlaceId?.(item.place_id); return; }
+      const editingId = document.getElementById("place-form-id")?.value?.trim() || "";
+      const v = (id) => document.getElementById(id)?.value?.trim() || "";
+      this.fillPlaceForm({
+        ...(editingId ? { place_id: editingId } : {}),
+        name: editingId && v("place-form-name") ? v("place-form-name") : item.name,
+        city: item.city || item.region_name || "",
+        kind: editingId && v("place-form-kind") ? v("place-form-kind") : item.kind || "landmark",
+        lat: item.lat, lng: item.lng,
+        summary: editingId && v("place-form-summary") ? v("place-form-summary") : item.summary || "",
       });
-    });
+      this.toast(editingId ? `已将「${item.name}」新坐标填入当前编辑地点` : `已将「${item.name}」填入地点表单`);
+    }));
   }
 
   _renderAvatarNode(el, src, roleName) {
@@ -938,8 +928,9 @@ export class UiPanels {
       setVal("settings-home-city", cfg.user_home_city || "");
       setVal("settings-home-tz", cfg.user_home_timezone || state.user_home?.timezone || "Asia/Shanghai");
       setVal("settings-role-tz-mode", cfg.role_timezone_mode || "follow_user");
-      setVal("settings-home-lat", cfg.user_home_lat ?? state.user_home?.lat ?? 31.2304);
-      setVal("settings-home-lng", cfg.user_home_lng ?? state.user_home?.lng ?? 121.4737);
+      const homeConfigured = Boolean(cfg.user_home_city || state.user_home?.city_configured);
+      setVal("settings-home-lat", homeConfigured ? (cfg.user_home_lat ?? state.user_home?.lat ?? "") : (cfg.user_home_lat ?? ""));
+      setVal("settings-home-lng", homeConfigured ? (cfg.user_home_lng ?? state.user_home?.lng ?? "") : (cfg.user_home_lng ?? ""));
       setVal("settings-proxy-url", cfg.proxy_url ?? cfg.http_proxy ?? "");
       const bypassArr = Array.isArray(cfg.proxy_bypass_domains)
         ? cfg.proxy_bypass_domains
@@ -1099,7 +1090,7 @@ export class UiPanels {
     if (tag) tag.textContent = this.state?.world?.name || "当前世界";
     if (mapSlot && this.state) {
       const snapState = this.state;
-      import("./custom-world-canvas.js?v=1.0.0-beta.4")
+      import("./custom-world-canvas.js?v=1.0.0")
         .then((mod) => mod?.renderCustomWorldPreview?.(mapSlot, snapState))
         .catch(() => {});
     }

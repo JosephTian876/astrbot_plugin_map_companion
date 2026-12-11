@@ -123,9 +123,10 @@ class Upload:
     filename: str | None = None
     fields: dict[str, str] = field(default_factory=dict)
     too_large: bool = False
+    spool_path: Path | None = None
 
 
-MultipartLoader = Callable[[tuple[str, ...], "int | None"], Awaitable[Upload]]
+MultipartLoader = Callable[..., Awaitable[Upload]]
 
 
 # --------------------------------------------------------------------------- Request
@@ -252,9 +253,22 @@ class NeutralRequest:
             return b""
         return await self._body_loader()
 
-    async def multipart(self, file_fields: tuple[str, ...], max_bytes: int | None = None) -> Upload:
+    async def multipart(
+        self,
+        file_fields: tuple[str, ...],
+        max_bytes: int | None = None,
+        *,
+        spool_dir: Path | None = None,
+    ) -> Upload:
         if self._multipart_loader is None:
             return Upload()
+        if spool_dir is not None:
+            try:
+                sig = inspect.signature(self._multipart_loader)
+                if "spool_dir" in sig.parameters:
+                    return await self._multipart_loader(tuple(file_fields), max_bytes, spool_dir=spool_dir)
+            except (TypeError, ValueError):
+                pass
         return await self._multipart_loader(tuple(file_fields), max_bytes)
 
 

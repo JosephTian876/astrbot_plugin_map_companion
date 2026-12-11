@@ -28,7 +28,7 @@ class TestStorageAndGeoGateway(unittest.TestCase):
             self.storage,
             {
                 "map_engine_tier": "auto",
-                "http_proxy": "http://127.0.0.1:12450",
+                "http_proxy": "http://127.0.0.1:7890",
                 "google_3d_api_key": "FAKE_TEST_KEY_NOT_REAL",
                 "google_3d_monthly_cap": 3,
             },

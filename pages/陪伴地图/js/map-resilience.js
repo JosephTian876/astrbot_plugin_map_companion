@@ -361,12 +361,16 @@ export function createOfflineRecoveryController(
     if (authCircuitOpen) {
       return { handled: true, refreshed: false, retried: false, circuitOpen: true };
     }
+    if ((typeof navigator !== "undefined" && navigator.onLine === false) || doc?.hidden) {
+      return { handled: true, refreshed: false, retried: false, circuitOpen: false, deferred: true };
+    }
     const ts = now();
     const sharedLast = Math.max(lastAuthRefreshAt, Number(apiClient?._lastAuthRefreshAt) || 0);
     let refreshed = false;
     if (ts - sharedLast >= authRefreshThrottleMs) {
       if (consecutiveAuthRefreshes >= maxConsecutiveAuthRefreshes) {
         authCircuitOpen = true;
+        apiClient?.tripStandaloneAuthCircuit?.("tile_401", { doc });
         if (!authNoticeShown) {
           authNoticeShown = true;
           engine?.callbacks?.onToast?.("登录凭证已过期，请返回重进地图或重新登录后重试", "warn", 5000);
@@ -374,13 +378,19 @@ export function createOfflineRecoveryController(
         return { handled: true, refreshed: false, retried: false, circuitOpen: true };
       }
       lastAuthRefreshAt = ts;
-      if (apiClient && typeof apiClient === "object") {
-        apiClient._lastAuthRefreshAt = ts;
-      }
       const fn = win?.CompanionAndroidBridge?.requestSessionRefresh;
-      if (typeof fn === "function") {
+      const ch = win?.CompanionAndroidChannel?.postMessage;
+      if (typeof ch === "function") {
+        try {
+          ch.call(win.CompanionAndroidChannel, JSON.stringify({ action: "auth_expired", reason: "tile_401" }));
+          if (apiClient && typeof apiClient === "object") apiClient._lastAuthRefreshAt = ts;
+          refreshed = true;
+        } catch (_) {}
+      }
+      if (!refreshed && typeof fn === "function") {
         try {
           fn.call(win.CompanionAndroidBridge);
+          if (apiClient && typeof apiClient === "object") apiClient._lastAuthRefreshAt = ts;
           refreshed = true;
         } catch (_) {}
       }
@@ -388,8 +398,10 @@ export function createOfflineRecoveryController(
         try { refreshed = Boolean(apiClient._notifyAndroidSessionRefresh()); } catch (_) {}
       }
       consecutiveAuthRefreshes += 1;
-      if (!refreshed && consecutiveAuthRefreshes >= maxConsecutiveAuthRefreshes) {
+      const isAndroidEnv = Boolean(ch || fn || doc?.documentElement?.dataset?.embed === "android");
+      if (!refreshed && (!isAndroidEnv || consecutiveAuthRefreshes >= maxConsecutiveAuthRefreshes)) {
         authCircuitOpen = true;
+        apiClient?.tripStandaloneAuthCircuit?.("tile_401", { doc });
         if (!authNoticeShown) {
           authNoticeShown = true;
           engine?.callbacks?.onToast?.("登录凭证已过期，请返回重进地图或重新登录后重试", "warn", 5000);

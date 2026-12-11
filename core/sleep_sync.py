@@ -244,9 +244,10 @@ def extract_sleep_state(
             # Explicit authoritative wake/not-resting receipt unless a separate active sleep block overrides
             pass
 
-    # 1b. CEP v1 body_clock sleep projection (state == "sleeping" or is_sleeping is True)
+    # 1b. CEP v1 body_clock sleep projection (authoritative biological clock)
     bc = snapshot.get("body_clock")
-    if isinstance(bc, Mapping):
+    bc_explicitly_awake = False
+    if isinstance(bc, Mapping) and bc:
         bc_state = str(bc.get("state") or "").strip().lower()
         if bc.get("is_sleeping") is True or bc_state in SLEEP_STATUS_ENUMS:
             bc_wake = str(bc.get("planned_wake_at") or bc.get("wake_at") or "").strip()
@@ -260,6 +261,8 @@ def extract_sleep_state(
                 "planned_wake_at": bc_wake,
                 "reason": "body_clock_sleeping",
             }
+        if bc.get("is_sleeping") is False and bc_state in ("awake", "waking", "up", "active"):
+            bc_explicitly_awake = True
 
     # 2. Structured boolean flags & sleep.status enum
     sleep_obj = snapshot.get("sleep") if isinstance(snapshot.get("sleep"), Mapping) else {}
@@ -295,6 +298,14 @@ def extract_sleep_state(
             "planned_wake_at": wake_str,
             "reason": "companion_sleep_state",
         }
+
+    # Authoritative biological wake signal: when body_clock or role_state explicitly confirms
+    # the companion is awake, never let a stale or timezone-shifted planned calendar sleep block
+    # force the map back into "sleeping" state.
+    rs_obj = snapshot.get("role_state") if isinstance(snapshot.get("role_state"), Mapping) else {}
+    rs_sleep_level = str(rs_obj.get("sleep_level") or "").strip().lower()
+    if bc_explicitly_awake or rs_sleep_level in ("awake", "alert", "rested"):
+        return {**empty, "source": "body_clock_awake" if bc_explicitly_awake else "role_state_awake"}
 
     # 3. Structured active calendar item (activity_kind == "sleep" with start_at <= now < end_at)
     active_item = snapshot.get("active_calendar_item")

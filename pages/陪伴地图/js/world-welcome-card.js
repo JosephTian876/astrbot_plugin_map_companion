@@ -117,12 +117,23 @@ export class WorldWelcomeCardController {
     }
   }
 
+  isVisible() {
+    if (typeof document !== "undefined") {
+      const card = document.getElementById("world-welcome-card");
+      if (card && !card.hidden) return true;
+    }
+    return this.shouldShow(store.state);
+  }
+
   dismiss({ persist = true } = {}) {
     this._dismissedLocally = true;
     const card = typeof document !== "undefined" ? document.getElementById("world-welcome-card") : null;
     if (card) card.hidden = true;
     if (persist) {
       this.app?.dismissHint?.("world_welcome_card");
+    }
+    if (this.app?.tour?._deferredForWelcome) {
+      this.app.tour.resumeAfterWelcome?.();
     }
   }
 

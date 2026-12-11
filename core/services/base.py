@@ -11,6 +11,7 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,7 @@ class MapServiceBase:
     vision_cache: VisionSnapshotCache
 
     _arrival_locks: dict[str, asyncio.Lock]
+    _arrival_sync_lock: threading.RLock
     _ws_subscribers: set[Callable[[str, dict[str, Any]], Awaitable[None]]]
     _bg_task: asyncio.Task[Any] | None
     _main_event_loop: asyncio.AbstractEventLoop | None

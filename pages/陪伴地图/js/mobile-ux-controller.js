@@ -13,15 +13,25 @@
  */
 
 import { store } from "./state-store.js";
+import { apiClient } from "./api-client.js";
+import { routeSseEventToApp } from "./sse-sync-client.js";
 import { mcIcon } from "./mc-icons.js";
 import { probeWebGLSupportCached } from "./webgl-probe.js";
 import { isImeEventGuarded } from "./ime-guard.js";
-import { applyNativeThemeAndPalette, handleNativeBackStack, registerNativeDownloadResultHandler, resolveAbsoluteImageUrl, resolveCanonicalTheme } from "./android-bridge-helpers.js";
+import {
+  applyNativeThemeAndPalette,
+  createAndroidBridge,
+  handleNativeBackStack,
+  registerAndroidNativeHooks,
+  registerNativeDownloadResultHandler,
+  resolveCanonicalTheme,
+} from "./android-bridge-helpers.js";
+export { createAndroidBridge };
 
 let _sheetsRendererPromise = null;
 function loadMobileSheetsRenderer() {
   if (!_sheetsRendererPromise) {
-    _sheetsRendererPromise = import("./mobile-sheets-renderer.js?v=1.0.0-beta.4").catch((err) => {
+    _sheetsRendererPromise = import("./mobile-sheets-renderer.js?v=1.0.0").catch((err) => {
       _sheetsRendererPromise = null;
       throw err;
     });
@@ -32,7 +42,7 @@ function loadMobileSheetsRenderer() {
 let _mapHudPromise = null;
 function loadMobileMapHud() {
   if (!_mapHudPromise) {
-    _mapHudPromise = import("./mobile-map-hud.js?v=1.0.0-beta.4").catch((err) => {
+    _mapHudPromise = import("./mobile-map-hud.js?v=1.0.0").catch((err) => {
       _mapHudPromise = null;
       throw err;
     });
@@ -118,192 +128,6 @@ export function computeSnapDetent({
   return candidates[0].name;
 }
 
-export function createAndroidBridge(app, win = typeof window !== "undefined" ? window : null) {
-  const nativeBridge = () => (win && win.CompanionAndroidBridge) || null;
-  const savePostcardImpl = (dataUrl, filename = "companion-postcard.png") => {
-    try {
-      const nb = nativeBridge();
-      const safeUrl = String(dataUrl || "");
-      const safeName = String(filename || "companion-postcard.png");
-      if (nb && typeof nb.saveOrSharePostcard === "function") {
-        nb.saveOrSharePostcard(safeUrl, safeName);
-        return true;
-      }
-      if (nb && typeof nb.savePostcardPng === "function") {
-        nb.savePostcardPng(safeUrl, safeName);
-        return true;
-      }
-      if (typeof document !== "undefined" && safeUrl) {
-        const a = document.createElement("a");
-        a.href = safeUrl;
-        a.download = safeName;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        return true;
-      }
-    } catch (_) {}
-    return false;
-  };
-  return {
-    get isEmbedded() {
-      return Boolean(win && document?.documentElement?.dataset?.embed === "android");
-    },
-    get hasNativeDownloadImage() {
-      const nb = nativeBridge();
-      return Boolean(nb && (typeof nb.downloadImage === "function" || typeof nb.saveOrSharePostcard === "function"));
-    },
-    triggerHaptic(style = "light") {
-      try {
-        const nb = nativeBridge();
-        if (nb && typeof nb.triggerHaptic === "function") {
-          nb.triggerHaptic(String(style || "light"));
-          return true;
-        }
-        if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
-          navigator.vibrate(style === "heavy" ? 22 : style === "medium" ? 14 : 8);
-          return true;
-        }
-      } catch (_) {}
-      return false;
-    },
-    savePostcardPng(dataUrl, filename = "companion-postcard.png") {
-      return savePostcardImpl(dataUrl, filename);
-    },
-    saveOrSharePostcard(dataUrl, filename = "companion-postcard.png") {
-      return savePostcardImpl(dataUrl, filename);
-    },
-    downloadImage(urlOrDataUrl, filename = "scene_art.png") {
-      const safeUrl = resolveAbsoluteImageUrl(urlOrDataUrl, win);
-      const safeName = String(filename || "scene_art.png").replace(/[\\/:*?"<>|]+/g, "_") || "scene_art.png";
-      if (!safeUrl) return false;
-      try {
-        const nb = nativeBridge();
-        if (nb && typeof nb.downloadImage === "function") { nb.downloadImage(safeUrl, safeName); return true; }
-        if (safeUrl.startsWith("data:")) return savePostcardImpl(safeUrl, safeName);
-        if (typeof document === "undefined") return false;
-        const a = Object.assign(document.createElement("a"), { href: safeUrl, download: safeName, rel: "noopener" });
-        document.body.appendChild(a); a.click(); a.remove(); return true;
-      } catch (_) { return false; }
-    },
-    openNativeSubView(target = "") {
-      const clean = String(target || "").trim().toLowerCase();
-      try {
-        const nb = nativeBridge();
-        if (nb && typeof nb.openNativeSubView === "function") {
-          nb.openNativeSubView(clean);
-          return true;
-        }
-        if (clean === "privacy" && nb && typeof nb.openNativePrivacy === "function") {
-          nb.openNativePrivacy();
-          return true;
-        }
-        if (clean === "radar" && nb && typeof nb.openNativeRadar === "function") {
-          nb.openNativeRadar();
-          return true;
-        }
-      } catch (_) {}
-      if (clean === "privacy") app?.ui?.openModal?.("modal-settings");
-      else if (clean === "radar") app?.locateUser?.();
-      return false;
-    },
-    openNativePrivacy() {
-      try {
-        const nb = nativeBridge();
-        if (nb && typeof nb.openNativePrivacy === "function") {
-          nb.openNativePrivacy();
-          return true;
-        }
-        if (nb && typeof nb.openNativeSubView === "function") {
-          nb.openNativeSubView("privacy");
-          return true;
-        }
-      } catch (_) {}
-      app?.ui?.openModal?.("modal-settings");
-      return false;
-    },
-    openNativeRadar() {
-      try {
-        const nb = nativeBridge();
-        if (nb && typeof nb.openNativeRadar === "function") {
-          nb.openNativeRadar();
-          return true;
-        }
-        if (nb && typeof nb.openNativeSubView === "function") {
-          nb.openNativeSubView("radar");
-          return true;
-        }
-      } catch (_) {}
-      app?.locateUser?.();
-      return false;
-    },
-    notifyViewChanged(view = "map") {
-      const clean = String(view || "map").trim().toLowerCase();
-      try {
-        const nb = nativeBridge();
-        if (nb && typeof nb.onViewChanged === "function") {
-          nb.onViewChanged(clean);
-          return true;
-        }
-      } catch (_) {}
-      return false;
-    },
-    openQuickChat(context = {}) {
-      const raw = context && typeof context === "object" ? context : {};
-      const payload = { ...raw, kind: raw.kind || raw.surface || "landmark" };
-      try {
-        const nb = nativeBridge();
-        if (nb && typeof nb.openQuickChat === "function") {
-          nb.openQuickChat(JSON.stringify(payload));
-          return true;
-        }
-      } catch (_) {}
-      return false;
-    },
-    openExternalNavigation({ lat, lng, name = "", label = "" } = {}) {
-      const nLat = Number(lat);
-      const nLng = Number(lng);
-      const title = String(label || name || "").trim();
-      if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return false;
-      try {
-        const nb = nativeBridge();
-        if (nb && typeof nb.openExternalNavigation === "function") {
-          nb.openExternalNavigation(nLat, nLng, title);
-          return true;
-        }
-      } catch (_) {}
-      const url = `https://www.openstreetmap.org/?mlat=${nLat.toFixed(6)}&mlon=${nLng.toFixed(6)}#map=16/${nLat.toFixed(6)}/${nLng.toFixed(6)}`;
-      try {
-        if (win && typeof win.open === "function") {
-          const opened = win.open(url, "_blank", "noopener,noreferrer");
-          if (opened) return false;
-        }
-      } catch (_) {}
-      app?.ui?.toast?.(`坐标 ${nLat.toFixed(4)}, ${nLng.toFixed(4)}${title ? ` · ${title}` : ""}`, "info");
-      return false;
-    },
-    notifyReady(detail = {}) {
-      if (!win) return;
-      win.__MC_READY__ = true;
-      try {
-        win.dispatchEvent(new CustomEvent("mc:ready", { detail }));
-      } catch (_) {}
-      try {
-        const nb = nativeBridge();
-        if (nb && typeof nb.onMapReady === "function") {
-          const payload = JSON.stringify({ ready: true, ...detail });
-          try {
-            nb.onMapReady(payload);
-          } catch (_) {
-            // 兼容旧版 0 参 Kotlin @JavascriptInterface onMapReady() 签名，消除 1100ms 超时等待
-            nb.onMapReady();
-          }
-        }
-      } catch (_) {}
-    },
-  };
-}
-
 export function hasWebGLSupport() {
   return probeWebGLSupportCached().webgl;
 }
@@ -368,6 +192,13 @@ export class MobileUxController {
     window.__MC_SWITCH_VIEW__ = (view) => this.switchViewFromNative(view);
     window.__MC_HANDLE_BACK__ = () => handleNativeBackStack(this.app, this);
     registerNativeDownloadResultHandler(this.app, window);
+    this._nativeHooksCleanup = registerAndroidNativeHooks(this.app, this, {
+      store,
+      apiClient,
+      routeEvent: routeSseEventToApp,
+      win: window,
+      doc: document,
+    });
 
     if (this.params.isAndroidEmbed) {
       document.documentElement.dataset.embed = "android";
@@ -940,36 +771,61 @@ export class MobileUxController {
       this.app.customSceneArt.close();
     }
     this._activeSheetType = type;
+    this._lastSheetSig = "";
     const backdrop = document.getElementById("mc-mobile-sheet-backdrop");
     const sheet = document.getElementById("mc-mobile-bottom-sheet");
     if (!backdrop || !sheet) return;
-    this.refreshSheet();
+    this.refreshSheet({ force: true });
     backdrop.hidden = false;
     sheet.hidden = false;
   }
 
   closeSheet() {
     this._activeSheetType = null;
+    this._lastSheetSig = "";
     const backdrop = document.getElementById("mc-mobile-sheet-backdrop");
     const sheet = document.getElementById("mc-mobile-bottom-sheet");
     if (backdrop) backdrop.hidden = true;
     if (sheet) sheet.hidden = true;
   }
 
-  refreshSheet() {
+  _computeSheetSignature(sheetType) {
+    const st = store.state || {};
+    const eng = this.app?.mapEngine;
+    const sp = store.getActiveIndoorSpace?.() || null;
+    const snap = st.scene_snapshot || {};
+    return [
+      sheetType, st.activeView, st.mapSubView, st.mapLayerMode, eng?.currentLayerMode,
+      st.showTrails, st.showFog, st.showPhotos, st.photoWallOpen, st.workshopEditMode,
+      st.indoorStudioOpen, st.indoorCalibrateMode, st.activeIndoorSpaceId, st.activeIndoorFloorId,
+      sp?.backdrop_mode, sp?.floors?.length, st.renderTier, st.selectedPlaceId,
+      eng?.measureActive, eng?.measureMode, eng?._offlineGlobeActive, eng?.cloudsEnabled, eng?.graticuleEnabled,
+      snap.place_id, snap.mood, st.config?.ui_theme, st.config?.lite_performance_mode,
+      (st.places || []).length, (st.worlds || []).length,
+    ].map((v) => String(v ?? "")).join("|");
+  }
+
+  refreshSheet({ force = false } = {}) {
     const sheetType = this._activeSheetType;
     if (!sheetType) return;
     const titleEl = document.getElementById("mc-m-bs-title");
     const bodyEl = document.getElementById("mc-m-bs-body");
+    const nextSig = this._computeSheetSignature(sheetType);
+    if (!force && this._lastSheetSig === nextSig && bodyEl && bodyEl.childElementCount > 0) {
+      return;
+    }
+    const prevScrollTop = bodyEl ? Number(bodyEl.scrollTop || 0) : 0;
     loadMobileSheetsRenderer()
       .then((mod) => {
         if (this._activeSheetType !== sheetType) return;
+        const liveSig = this._computeSheetSignature(sheetType);
+        if (!force && this._lastSheetSig === liveSig && bodyEl && bodyEl.childElementCount > 0) return;
         mod?.renderMobileBottomSheet?.(
           {
             app: this.app,
             bridge: this.bridge,
             closeSheet: () => this.closeSheet(),
-            refreshSheet: () => this.refreshSheet(),
+            refreshSheet: () => this.refreshSheet({ force: true }),
             syncMeasureBar: () => this.syncMeasureBar(),
             openOfflineManager: () => this.openOfflineManager(),
           },
@@ -977,6 +833,8 @@ export class MobileUxController {
           titleEl,
           bodyEl
         );
+        this._lastSheetSig = liveSig;
+        if (bodyEl && prevScrollTop > 0) bodyEl.scrollTop = prevScrollTop;
       })
       .catch(() => {});
   }

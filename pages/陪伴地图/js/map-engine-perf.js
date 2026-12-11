@@ -884,7 +884,7 @@ export function runMapSettledTasks(engine, map, { isMapStyleAlive, applyZoomMark
   }
   engine._applySolarLighting();
   applyZoomMarkerVisibility(map, engine.mlLandmarkEntries, engine.mlCityEntries, {
-    roleMarker: engine.mlRoleMarker, userMarker: engine.mlUserMarker, selectedPlaceId: engine.state?.selectedPlaceId,
+    roleMarker: engine.mlRoleMarker, userMarker: engine.mlUserMarker, selectedPlaceId: engine.state?.selectedPlaceId, editMode: Boolean(engine.state?.workshopEditMode),
   });
   const c = map.getCenter?.();
   if (c) engine._tilePrefetcher?.trigger(c.lat, c.lng, z);

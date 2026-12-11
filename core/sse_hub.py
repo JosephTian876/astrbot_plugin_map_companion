@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -80,6 +81,18 @@ def format_sse_comment(comment: str = "ping") -> bytes:
     return f": {clean}\n\n".encode("utf-8")
 
 
+def extract_sse_frame_seq(frame: bytes) -> int:
+    """Extract the leading numeric ``id: <N>`` sequence number from a formatted SSE frame."""
+    if not isinstance(frame, (bytes, bytearray)) or not frame.startswith(b"id: "):
+        return 0
+    nl = frame.find(b"\n")
+    raw = frame[4:nl] if nl > 4 else frame[4:]
+    try:
+        return max(0, int(raw.strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
 @dataclass(eq=False)
 class SSESubscriber:
     """Represents one connected SSE client with a bounded delivery queue."""
@@ -124,6 +137,7 @@ class SSEEventHub:
         self._queue_size = max(8, int(queue_size))
         self._subscribers: set[SSESubscriber] = set()
         self._seq: int = 0
+        self.server_boot_id: str = secrets.token_hex(8)
         self._history: deque[tuple[int, str, dict[str, Any], float]] = deque(
             maxlen=max(16, int(ring_size))
         )
@@ -239,11 +253,42 @@ class SSEEventHub:
             if len(events) >= lim:
                 break
         return {
+            "server_boot_id": self.server_boot_id,
             "latest_seq": self._seq,
             "since_seq": cursor,
             "events": events,
             "count": len(events),
         }
+
+    def replay_frames_with_max_seq(
+        self,
+        since_seq: int = 0,
+        *,
+        scope_kind: str = "private",
+        sanitizer: Callable[[str, Mapping[str, Any], str], dict[str, Any] | None] | None = None,
+    ) -> tuple[list[bytes], bool, int]:
+        """Return ``(frames, needs_sync, replayed_max_seq)`` so live SSE queues can deduplicate cleanly."""
+        cursor = max(0, int(since_seq or 0))
+        if cursor <= 0 or not self._history:
+            return [], False, 0
+        eff_scope = "group" if str(scope_kind or "").strip().lower() == "group" else "private"
+        snapshot = list(self._history)
+        oldest_seq = snapshot[0][0]
+        needs_sync = cursor < (oldest_seq - 1) or cursor > self._seq
+        frames: list[bytes] = []
+        max_seq = cursor
+        for seq, ev_type, payload, _ts in snapshot:
+            if seq <= cursor:
+                continue
+            max_seq = max(max_seq, seq)
+            if eff_scope == "group" and sanitizer is not None:
+                sanitized = sanitizer(ev_type, payload, "group")
+                if sanitized is None:
+                    continue
+                frames.append(format_sse_frame(ev_type, sanitized, event_id=seq))
+            else:
+                frames.append(format_sse_frame(ev_type, payload, event_id=seq))
+        return frames, needs_sync, max_seq
 
     def replay_frames_since(
         self,
@@ -252,30 +297,11 @@ class SSEEventHub:
         scope_kind: str = "private",
         sanitizer: Callable[[str, Mapping[str, Any], str], dict[str, Any] | None] | None = None,
     ) -> tuple[list[bytes], bool]:
-        """Return buffered SSE frames with ``seq > since_seq`` and ``needs_sync`` flag.
-
-        If ``since_seq > 0`` and the client fell behind the oldest buffered event in the
-        64-event ring buffer, ``needs_sync`` is ``True`` so the caller can emit a
-        ``sync_required`` frame prompting a single lightweight state refresh.
-        """
-        cursor = max(0, int(since_seq or 0))
-        if cursor <= 0 or not self._history:
-            return [], False
-        eff_scope = "group" if str(scope_kind or "").strip().lower() == "group" else "private"
-        snapshot = list(self._history)
-        oldest_seq = snapshot[0][0]
-        needs_sync = cursor < (oldest_seq - 1) or cursor > self._seq
-        frames: list[bytes] = []
-        for seq, ev_type, payload, _ts in snapshot:
-            if seq <= cursor:
-                continue
-            if eff_scope == "group" and sanitizer is not None:
-                sanitized = sanitizer(ev_type, payload, "group")
-                if sanitized is None:
-                    continue
-                frames.append(format_sse_frame(ev_type, sanitized, event_id=seq))
-            else:
-                frames.append(format_sse_frame(ev_type, payload, event_id=seq))
+        frames, needs_sync, _max_seq = self.replay_frames_with_max_seq(
+            since_seq,
+            scope_kind=scope_kind,
+            sanitizer=sanitizer,
+        )
         return frames, needs_sync
 
     def close_all(self) -> None:

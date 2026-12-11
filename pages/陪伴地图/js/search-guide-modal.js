@@ -83,7 +83,7 @@ export function openSearchGuideModal({ context = "global", onClose = null } = {}
   backdrop.id = "mc-search-guide-modal";
   backdrop.className = "mc-search-guide-backdrop";
   backdrop.dataset.guideContext = String(context || "global");
-  backdrop.style.zIndex = "1200";
+  backdrop.style.zIndex = "var(--mc-z-search-guide, 92)";
   backdrop.setAttribute("role", "dialog");
   backdrop.setAttribute("aria-modal", "true");
   backdrop.setAttribute("aria-label", "陪伴地图搜索与漫游使用说明");

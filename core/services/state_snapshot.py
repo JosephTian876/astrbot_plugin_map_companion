@@ -49,25 +49,38 @@ class StateSnapshotMixin(MapServiceBase):
         eff_tz: str,
         companion_snapshot: Mapping[str, Any] | None = None,
         now_utc: datetime | None = None,
+        allow_cached_host: bool = False,
     ) -> WeatherInfo | None:
         """Prefer fresh, city-matched host weather snapshot (<= 90 min station TTL) for 100% dual-end consistency."""
-        if world.mode != "real" or not isinstance(companion_snapshot, Mapping):
+        if world.mode != "real":
             return None
-        host_w = companion_snapshot.get("weather")
-        if not isinstance(host_w, Mapping) or not host_w:
-            return None
+        cache = getattr(self, "_cached_host_weather_by_place", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._cached_host_weather_by_place = cache
         raw_def_city = getattr(world, "default_city", None)
         home_city_name = (
             str(raw_def_city.get("name") or "").strip()
             if isinstance(raw_def_city, Mapping)
             else str(raw_def_city or "").strip()
         )
+        cache_key = f"{world.world_id}:{place.city or place.place_id}:{eff_tz}"
+        host_w = companion_snapshot.get("weather") if isinstance(companion_snapshot, Mapping) else None
+        if not isinstance(host_w, Mapping) or not host_w:
+            if allow_cached_host:
+                cached_entry = cache.get(cache_key)
+                if isinstance(cached_entry, tuple) and len(cached_entry) == 2:
+                    cached_ts, cached_w = cached_entry
+                    import time as _time
+                    if (_time.monotonic() - float(cached_ts)) <= 5400.0 and isinstance(cached_w, WeatherInfo):
+                        return cached_w
+            return None
         is_home_city = bool(
             (place.kind or "").strip().lower() == "home"
             or (place.fog_state or "").strip().lower() == "home"
             or (place.city and home_city_name and place.city.strip().lower() == home_city_name.lower())
         )
-        return weather_info_from_host_snapshot(
+        resolved = weather_info_from_host_snapshot(
             host_w,
             place_city=place.city,
             place_name=place.name,
@@ -79,6 +92,10 @@ class StateSnapshotMixin(MapServiceBase):
             now_utc=now_utc,
             max_age_seconds=5400.0,
         )
+        if resolved is not None:
+            import time as _time
+            cache[cache_key] = (_time.monotonic(), resolved)
+        return resolved
 
     def _build_snapshot_sync(
         self,
@@ -91,12 +108,13 @@ class StateSnapshotMixin(MapServiceBase):
         scope_kind: str = "private",
         companion_snapshot: Mapping[str, Any] | None = None,
         now_utc: datetime | None = None,
+        skip_host_reentry: bool = False,
     ) -> SceneSnapshot:
         is_group = (scope_kind or "private").strip().lower() == "group"
         comp_snap = (
             dict(companion_snapshot)
             if isinstance(companion_snapshot, Mapping)
-            else self._get_companion_snapshot_safe(role_id=world.role_id)
+            else ({} if skip_host_reentry else self._get_companion_snapshot_safe(role_id=world.role_id))
         )
         eff_tz = self._resolve_role_display_timezone(place, snapshot=comp_snap)
         eff_now_ts = now_utc.timestamp() if isinstance(now_utc, datetime) else None
@@ -109,6 +127,7 @@ class StateSnapshotMixin(MapServiceBase):
                 eff_tz=eff_tz,
                 companion_snapshot=comp_snap,
                 now_utc=now_utc,
+                allow_cached_host=skip_host_reentry,
             )
             or self.weather_service.get_weather_sync(
                 lat=place.lat,
@@ -188,7 +207,7 @@ class StateSnapshotMixin(MapServiceBase):
             fallback_user_timezone=eff_user_tz,
             queued_next_place_name=queued_name,
             undiscovered_place_count=undiscovered_count,
-            live_mood=self._resolve_live_mood(world.role_id),
+            live_mood=None if skip_host_reentry else self._resolve_live_mood(world.role_id),
             now_utc=now_utc,
             effective_timezone_override=eff_tz,
             sleep_state=sleep_state,
@@ -657,8 +676,9 @@ class StateSnapshotMixin(MapServiceBase):
                 "memory_capsules": memory_capsules,
                 "engine_status": engine_status,
                 "quota": self.geo_gateway.get_quota_status(),
-                "config": self._public_config(),
+                "config": self._public_config(scope="group" if is_group else "private"),
                 "ui_prefs": ui_prefs_data,
+                "server_boot_id": getattr(self.sse_hub, "server_boot_id", ""),
                 "welcome_needed": is_untouched_default,
                 "presets": templates,
                 "world_templates": templates,
@@ -682,7 +702,18 @@ class StateSnapshotMixin(MapServiceBase):
                 "scene_art": scene_art,
                 "capabilities": self._scene_art_capabilities(snapshot),
                 "art_jobs": self._art_jobs_list(world_id=world.world_id),
-                "tunnel": dict(self._tunnel_status_fn()),
+                "tunnel": (
+                    {
+                        "enabled": False,
+                        "binary_available": False,
+                        "running": False,
+                        "local_url": "",
+                        "public_url": "",
+                        "last_error": "",
+                    }
+                    if is_group
+                    else dict(self._tunnel_status_fn())
+                ),
                 "standalone_port": resolve_standalone_port(self.config),
                 "standalone_enabled": bool(self.config.get("enable_standalone_server", True)),
                 **stage2,
@@ -786,6 +817,7 @@ class StateSnapshotMixin(MapServiceBase):
                 "capabilities": self._scene_art_capabilities(snapshot),
                 "art_jobs": self._art_jobs_list(world_id=world.world_id),
                 "ui_prefs": self.get_ui_prefs(),
+                "server_boot_id": getattr(self.sse_hub, "server_boot_id", ""),
                 **stage2,
                 **sync_fields,
             }

@@ -514,6 +514,77 @@ def decode_image_input(
     return payload
 
 
+def _strip_jpeg_metadata_pure_python(data: bytes) -> bytes:
+    """Pure-Python JPEG metadata stripper removing APP1 (EXIF/XMP), APP13 (IPTC) & COM segments."""
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        return data
+    out = bytearray(b"\xff\xd8")
+    i = 2
+    n = len(data)
+    while i < n:
+        if data[i] != 0xFF:
+            out.extend(data[i:])
+            break
+        # Skip fill 0xFF bytes
+        j = i
+        while j < n and data[j] == 0xFF:
+            j += 1
+        if j >= n:
+            break
+        marker = data[j]
+        # EOI or standalone markers (RST0..RST7, TEM, SOI)
+        if marker == 0xD9:
+            out.extend(b"\xff\xd9")
+            break
+        if marker in (0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8):
+            out.extend(bytes((0xFF, marker)))
+            i = j + 1
+            continue
+        # Start of Scan (SOS) — copy SOS header + compressed entropy stream through EOI verbatim
+        if marker == 0xDA:
+            out.extend(data[i:])
+            break
+        if j + 2 >= n:
+            break
+        seg_len = (data[j + 1] << 8) | data[j + 2]
+        if seg_len < 2 or j + 1 + seg_len > n:
+            # Malformed segment length; preserve rest safely
+            out.extend(data[i:])
+            break
+        seg_end = j + 1 + seg_len
+        # Strip APP1 (0xE1 EXIF/XMP), APP2 ICC/FPXR kept unless APP1/APP12/APP13/APP14/COM:
+        # Specifically drop APP1 (EXIF/XMP), APP13 (IPTC/Photoshop), and COM (0xFE) comments.
+        if marker not in (0xE1, 0xED, 0xFE):
+            out.extend(b"\xff")
+            out.append(marker)
+            out.extend(data[j + 1 : seg_end])
+        i = seg_end
+    return bytes(out) if len(out) >= 4 else data
+
+
+def _strip_png_metadata_pure_python(data: bytes) -> bytes:
+    """Pure-Python PNG metadata stripper removing eXIf, tEXt, zTXt, iTXt, and tIME chunks."""
+    sig = b"\x89PNG\r\n\x1a\n"
+    if len(data) < 24 or not data.startswith(sig):
+        return data
+    drop_types = {b"eXIf", b"tEXt", b"zTXt", b"iTXt", b"tIME"}
+    out = bytearray(sig)
+    i = 8
+    n = len(data)
+    while i + 12 <= n:
+        length = int.from_bytes(data[i : i + 4], "big")
+        ctype = data[i + 4 : i + 8]
+        chunk_end = i + 12 + length
+        if chunk_end > n:
+            return data
+        if ctype not in drop_types:
+            out.extend(data[i:chunk_end])
+        i = chunk_end
+        if ctype == b"IEND":
+            break
+    return bytes(out) if len(out) >= 24 else data
+
+
 def sanitize_and_strip_exif(
     payload: bytes,
     *,
@@ -534,6 +605,10 @@ def sanitize_and_strip_exif(
     mime, ext = detected
 
     if Image is None:
+        if ext == "jpg":
+            return _strip_jpeg_metadata_pure_python(payload), mime, ext
+        if ext == "png":
+            return _strip_png_metadata_pure_python(payload), mime, ext
         return payload, mime, ext
 
     try:

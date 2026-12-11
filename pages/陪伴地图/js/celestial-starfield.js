@@ -501,7 +501,7 @@ export function attachCelestialStarfield(worldLayerEl, { liteMode = false } = {}
   }
 
   let glRenderer = initWebGl2Starfield(canvas);
-  const ctx2d = glRenderer ? null : canvas.getContext?.("2d", { alpha: true });
+  let ctx2d = glRenderer ? null : canvas.getContext?.("2d", { alpha: true });
   if (!glRenderer && !ctx2d) return noop;
 
   const backend = glRenderer ? "webgl2" : "2d";
@@ -533,6 +533,7 @@ export function attachCelestialStarfield(worldLayerEl, { liteMode = false } = {}
   };
 
   const draw2dFallback = (basis) => {
+    if (!ctx2d) return;
     ctx2d.clearRect(0, 0, width, height);
     const focal = Math.max(width, height) * 0.72;
     const { totalStars, sx, sy, sz, sr, sa, sc, sg } = SHARED_CATALOG;
@@ -603,8 +604,10 @@ export function attachCelestialStarfield(worldLayerEl, { liteMode = false } = {}
     const basis = computeCelestialBasis(cam);
     if (glRenderer) {
       glRenderer.draw(basis, width, height, dpr, isLite);
-    } else {
+    } else if (ctx2d) {
       draw2dFallback(basis);
+    } else {
+      return;
     }
     drawCalls += 1;
   };
@@ -615,8 +618,12 @@ export function attachCelestialStarfield(worldLayerEl, { liteMode = false } = {}
   const onContextRestored = () => {
     if (glRenderer) {
       glRenderer = initWebGl2Starfield(canvas);
+      if (!glRenderer) {
+        try { ctx2d = canvas.getContext?.("2d") || null; } catch (_) { ctx2d = null; }
+        backend = ctx2d ? "2d" : "none";
+      }
       lastSig = "";
-      if (active && cam.zoom <= SLEEP_ZOOM) renderNow(true);
+      if ((glRenderer || ctx2d) && active && cam.zoom <= SLEEP_ZOOM) renderNow(true);
     }
   };
   if (glRenderer && typeof canvas.addEventListener === "function") {
@@ -682,8 +689,13 @@ export function attachCelestialStarfield(worldLayerEl, { liteMode = false } = {}
         canvas.removeEventListener("webglcontextlost", onContextLost);
         canvas.removeEventListener("webglcontextrestored", onContextRestored);
       }
+      const loseExt = glRenderer?.gl?.getExtension?.("WEBGL_lose_context");
       glRenderer?.dispose?.();
+      try { loseExt?.loseContext?.(); } catch (_) {}
       glRenderer = null;
+      ctx2d = null;
+      canvas.width = 0;
+      canvas.height = 0;
       canvas.remove?.();
     },
   };
@@ -841,7 +853,17 @@ export function createCelestialStarfieldCustomLayer(id = "mc-cosmos-starfield-gl
       gl.drawArrays(gl.POINTS, 0, count);
       drawCalls += 1;
 
-      if (vao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
+      gl.depthMask?.(true);
+      if (vao && typeof gl.bindVertexArray === "function") {
+        gl.bindVertexArray(null);
+      } else {
+        if (locs.a_dir >= 0) gl.disableVertexAttribArray?.(locs.a_dir);
+        if (locs.a_meta >= 0) gl.disableVertexAttribArray?.(locs.a_meta);
+      }
+    },
+    destroy() {
+      active = false;
+      mapRef = null;
     },
     onRemove(_map, gl) {
       try { if (vao) gl?.deleteVertexArray?.(vao); } catch (_) {}

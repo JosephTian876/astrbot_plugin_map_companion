@@ -244,6 +244,7 @@ export function teardownMapLibreInstance(engine, detachGraticuleFn = null) {
   engine.mlControls?.destroy?.(); engine.mlControls = null;
   engine.arcs3dLayer = null; engine.transitVehiclesLayer = null;
   engine.terminatorGlLayer = null; engine.atmosphereGlLayer = null; engine.fogGlLayer = null;
+  if (engine.starfieldGlLayer) { try { engine.starfieldGlLayer.destroy?.(); } catch (_) {} engine.starfieldGlLayer = null; }
   if (engine.mlMap) { try { engine.mlMap.remove(); } catch (_) {} engine.mlMap = null; }
   engine.mlReady = false;
 }
@@ -285,7 +286,8 @@ export function createWebglRecoveryStateMachine(
 
   const triggerWatchdogCheck = () => {
     clearWatchdog();
-    if (destroyed || !engine?._webglContextLost) return;
+    const stillNeedsRecovery = Boolean(engine?._webglContextLost || (engine?._pendingRecoveryRestore && !engine?.mlReady));
+    if (destroyed || !stillNeedsRecovery) return;
     if (!isVisible()) {
       const d = getDoc();
       if (d && typeof d.addEventListener === "function") {
@@ -294,7 +296,8 @@ export function createWebglRecoveryStateMachine(
             const h = visibilityHandler;
             visibilityHandler = null;
             try { d.removeEventListener?.("visibilitychange", h); } catch (_) {}
-            if (!destroyed && engine?._webglContextLost) {
+            const activeNeed = Boolean(engine?._webglContextLost || (engine?._pendingRecoveryRestore && !engine?.mlReady));
+            if (!destroyed && activeNeed) {
               rebuildInstance();
             }
           }
@@ -302,6 +305,18 @@ export function createWebglRecoveryStateMachine(
         d.addEventListener("visibilitychange", visibilityHandler);
       }
       return;
+    }
+    if (!engine._webglContextLost && engine._pendingRecoveryRestore && !engine.mlReady && !engine._triedRestoreStyleReapply) {
+      engine._triedRestoreStyleReapply = true;
+      if (typeof engine._reapplyStyleAfterRestore === "function") {
+        try {
+          if (engine._reapplyStyleAfterRestore()) {
+            watchdogTimer = setTimeout(triggerWatchdogCheck, Math.max(0, Number(watchdogMs) || 5000));
+            watchdogTimer?.unref?.();
+            return;
+          }
+        } catch (_) {}
+      }
     }
     rebuildInstance();
   };
@@ -333,10 +348,7 @@ export function createWebglRecoveryStateMachine(
     try {
       engine._teardownMapLibreForRebuild?.();
       if (rebuildYieldMs > 0) {
-        await new Promise((resolve) => {
-          const t = setTimeout(resolve, rebuildYieldMs);
-          t?.unref?.();
-        });
+        await new Promise((resolve) => setTimeout(resolve, rebuildYieldMs));
       }
       if (destroyed) return false;
       engine._webglContextLost = false;
@@ -374,13 +386,31 @@ export function createWebglRecoveryStateMachine(
     engine.terminatorGlLayer = null;
     engine.atmosphereGlLayer = null;
     engine.fogGlLayer = null;
+    if (engine.starfieldGlLayer) { try { engine.starfieldGlLayer.destroy?.(); } catch (_) {} engine.starfieldGlLayer = null; }
     engine._webglContextLost = false;
     engine._pendingRecoveryRestore = true;
+    engine._triedRestoreStyleReapply = false;
+    // Keep recovery watchdog armed until style.load actually fires (prevents pre-style.load context-lost black-screen deadlock)
+    if (!engine.mlReady) {
+      const preStyleLost = Boolean(
+        engine.mlMap &&
+          ((engine.mlMap._lostContextStyle && !engine.mlMap._lostContextStyle.style) ||
+            (!engine.mlMap.style && !engine._everStyleLoaded))
+      );
+      if (preStyleLost && typeof engine._reapplyStyleAfterRestore === "function") {
+        engine._triedRestoreStyleReapply = true;
+        try { engine._reapplyStyleAfterRestore(); } catch (_) {}
+      }
+      watchdogTimer = setTimeout(triggerWatchdogCheck, Math.max(0, Number(watchdogMs) || 5000));
+      watchdogTimer?.unref?.();
+    }
   };
 
   const onStyleLoadAfterRecovery = (map) => {
     if (destroyed || !engine || !engine._pendingRecoveryRestore) return false;
+    clearWatchdog();
     engine._pendingRecoveryRestore = false;
+    engine._triedRestoreStyleReapply = false;
     dismissManualEarthReloadBanner(getDoc());
     const pose = engine._pendingRebuildCameraPose || engine._recoveryCameraPose;
     engine._pendingRebuildCameraPose = null;
@@ -402,7 +432,8 @@ export function createWebglRecoveryStateMachine(
     onStyleLoadAfterRecovery,
     rebuildInstance,
     onVisibilityResume() {
-      if (!destroyed && engine?._webglContextLost && isVisible() && watchdogTimer === null) {
+      const activeNeed = Boolean(engine?._webglContextLost || (engine?._pendingRecoveryRestore && !engine?.mlReady));
+      if (!destroyed && activeNeed && isVisible() && watchdogTimer === null) {
         triggerWatchdogCheck();
       }
     },

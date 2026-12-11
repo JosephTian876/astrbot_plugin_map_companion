@@ -40,7 +40,7 @@ export function isAndroidEmbedContext(
   win = typeof window !== "undefined" ? window : null,
   doc = typeof document !== "undefined" ? document : null
 ) {
-  if (win?.CompanionAndroidBridge) return true;
+  if (win?.CompanionAndroidChannel || win?.CompanionAndroidBridge) return true;
   if (doc?.documentElement?.dataset?.embed === "android") return true;
   try {
     const sp = new URLSearchParams(String(win?.location?.search || ""));
@@ -291,8 +291,22 @@ export function dispatchThreeContextNavigation({
   const showFallback = (url, reason, extra = {}) =>
     openQuickJumpPopover(url, { ...popoverMeta, ...extra, onToast, reason, linkUrl: fullUrl, win });
 
-  // Context 0: Android WebView 原生宿主直回陪伴小屋 / 关闭地图页
+  // Context 0: Android WebView 原生宿主直回陪伴小屋 / 关闭地图页（优先同源 CompanionAndroidChannel）
   if (isAndroidEmbedContext(win, doc) && pluginName === COTTAGE_PLUGIN_NAME) {
+    const ch = win?.CompanionAndroidChannel || null;
+    if (ch && typeof ch.postMessage === "function") {
+      try {
+        ch.postMessage(
+          JSON.stringify({
+            action: "navigate_to_cottage",
+            type: "navigate_to_cottage",
+            space_id: payload?.space_id || "",
+            place_id: payload?.place_id || "",
+          })
+        );
+        return { dispatched: true, navigated: true, standalone: false, context: "android_channel", url: hashUrl, payload };
+      } catch (_) {}
+    }
     const nb = win?.CompanionAndroidBridge || null;
     if (nb && typeof nb.navigateToCottage === "function") {
       try {

@@ -892,6 +892,18 @@ class SceneArtMediaJobsMixin:
         if wait_for_completion:
             return await asyncio.shield(task)
 
+        def _consume_detached_exc(done_task: asyncio.Task[Any]) -> None:
+            if done_task.cancelled():
+                return
+            try:
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.debug("Detached art job %s ended with recorded error: %s", job_id, exc)
+            except Exception:
+                pass
+
+        task.add_done_callback(_consume_detached_exc)
+
         return {
             "ok": True,
             "accepted": True,

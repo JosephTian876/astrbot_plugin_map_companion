@@ -38,24 +38,30 @@ export function updateUserPinElement(el, { avatarSrc = "", mode = "auto_qq" } = 
   if (el.dataset && el.dataset.userPinSig === sig) return;
   if (el.dataset) el.dataset.userPinSig = sig;
 
-  const preservePill = () => el.querySelector?.(".mc-user-travel-pill") || null;
+  const preservePills = () =>
+    [el.querySelector?.(".mc-user-travel-pill"), el.querySelector?.(".mc-user-gps-pill")].filter(Boolean);
+  const reattachPills = (pills) => {
+    for (const pill of pills) {
+      if (pill && pill.parentElement !== el) el.appendChild?.(pill);
+    }
+  };
 
   const renderFallback = () => {
-    const pill = preservePill();
+    const pills = preservePills();
     el.classList?.remove?.("has-photo");
     el.textContent = "你";
-    if (pill && pill.parentElement !== el) el.appendChild?.(pill);
+    reattachPills(pills);
   };
 
   if (cleanSrc) {
-    const pill = preservePill();
+    const pills = preservePills();
     const existingImg = el.querySelector?.("img.mc-user-pin-img") || null;
     el.classList?.add?.("has-photo");
     if (existingImg) {
       if (existingImg.getAttribute?.("src") !== cleanSrc && existingImg.src !== cleanSrc) {
         existingImg.src = cleanSrc;
       }
-      if (pill && pill.parentElement !== el) el.appendChild?.(pill);
+      reattachPills(pills);
     } else {
       el.textContent = "";
       const img = document.createElement("img");
@@ -65,7 +71,7 @@ export function updateUserPinElement(el, { avatarSrc = "", mode = "auto_qq" } = 
       img.decoding = "async";
       img.addEventListener("error", renderFallback, { once: true });
       el.appendChild(img);
-      if (pill && pill.parentElement !== el) el.appendChild?.(pill);
+      reattachPills(pills);
     }
   } else {
     renderFallback();

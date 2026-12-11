@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .proxy_config import DEFAULT_USER_AGENT, get_configured_proxy
+from .proxy_config import DEFAULT_USER_AGENT, get_configured_proxy, validate_public_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -119,11 +119,11 @@ EXPANSION_PACK_CATALOG: tuple[ExpansionPackSpec, ...] = (
         tagline="与现有离线地图包引擎直连 · PMTiles / MBTiles / DEM 地形",
         description=(
             "无缝桥接内置四层离线地球引擎（offline_packs）：支持高程山脉 Terrarium DEM、"
-            "OpenFreeMap / Protomaps 城市矢量与 3D 建筑包，断网环境下依然可流畅俯仰漫游全球城市。"
+            "Natural Earth 1:10m 全球岸线河流与城市矢量，断网环境下依然可流畅俯仰漫游全球城市。"
         ),
         version="1.0.0",
         category="geo",
-        size_mb=120,
+        size_mb=13,
         capabilities=(
             "offline_geo_hd_terrain",
             "offline_city_3d_buildings",
@@ -132,6 +132,12 @@ EXPANSION_PACK_CATALOG: tuple[ExpansionPackSpec, ...] = (
         license="BSD-3-Clause / ODbL-1.0 / CC0-1.0",
         spdx="BSD-3-Clause AND ODbL-1.0 AND CC0-1.0",
         notices=(
+            {
+                "name": "Natural Earth 1:10m Vector Data (nvkelso/natural-earth-vector)",
+                "license": "CC0-1.0",
+                "url": "https://www.naturalearthdata.com/about/terms-of-use/",
+                "copyright": "Made with Natural Earth. Free vector and raster map data @ naturalearthdata.com (CC0-1.0).",
+            },
             {
                 "name": "Protomaps PMTiles v3",
                 "license": "BSD-3-Clause",
@@ -145,8 +151,9 @@ EXPANSION_PACK_CATALOG: tuple[ExpansionPackSpec, ...] = (
                 "copyright": "© OpenFreeMap © OpenStreetMap contributors",
             },
         ),
-        proxy_url_template="https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v3.4.0/pack_offline_geo_hd_v1.zip",
-        mirror_url_template="https://gh-proxy.com/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v3.4.0/pack_offline_geo_hd_v1.zip",
+        proxy_url_template="https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geo_hd_v1.zip",
+        mirror_url_template="https://gh-proxy.com/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geo_hd_v1.zip",
+        expected_sha256="dd0fb3d2bae8f401ef2bd3e5e5ab722d1a5ddc8a4cd12e51a564ff92c983f80a",
         bridges_offline_packs=True,
     ),
     ExpansionPackSpec(
@@ -154,24 +161,24 @@ EXPANSION_PACK_CATALOG: tuple[ExpansionPackSpec, ...] = (
         name="离线全球路网与双语地名搜索包",
         tagline="断网中英日地名检索 + 城际铁路/机场与主干道路网索引",
         description=(
-            "内置轻量离线双语地名索引与主要都市圈路网骨架数据，与在线 FOSSGIS OSRM / Valhalla / "
+            "内置轻量离线双语地名索引（基于 GeoNames CC-BY-4.0）与主要都市圈路网骨架数据，与在线 FOSSGIS OSRM / Valhalla / "
             "BRouter 路线引擎平滑互补，断网或无代理环境也能秒查地标并规划拟真通勤。"
         ),
         version="1.0.0",
         category="routing",
-        size_mb=68,
+        size_mb=29,
         capabilities=(
             "offline_bilingual_geocoder",
             "offline_regional_routing",
         ),
-        license="ODbL-1.0 / MIT / CC0-1.0",
-        spdx="ODbL-1.0 AND MIT AND CC0-1.0",
+        license="CC-BY-4.0 / ODbL-1.0 / MIT / CC0-1.0",
+        spdx="CC-BY-4.0 AND ODbL-1.0 AND MIT AND CC0-1.0",
         notices=(
             {
-                "name": "GeoNames & OpenStreetMap Placenames",
-                "license": "CC-BY-4.0 / ODbL-1.0",
-                "url": "https://www.openstreetmap.org/copyright",
-                "copyright": "© OpenStreetMap contributors",
+                "name": "GeoNames Geographical Database (cities1000 + countryInfo)",
+                "license": "CC-BY-4.0",
+                "url": "https://www.geonames.org/",
+                "copyright": "GeoNames (https://www.geonames.org/) — licensed under Creative Commons Attribution 4.0 International (CC BY 4.0).",
             },
             {
                 "name": "FOSSGIS OSRM / Valhalla / BRouter Routing Schema",
@@ -180,8 +187,9 @@ EXPANSION_PACK_CATALOG: tuple[ExpansionPackSpec, ...] = (
                 "copyright": "FOSSGIS e.V. & OpenStreetMap contributors",
             },
         ),
-        proxy_url_template="https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v3.4.0/pack_offline_geocoder_routing_v1.zip",
-        mirror_url_template="https://gh-proxy.com/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v3.4.0/pack_offline_geocoder_routing_v1.zip",
+        proxy_url_template="https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geocoder_routing_v1.zip",
+        mirror_url_template="https://gh-proxy.com/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geocoder_routing_v1.zip",
+        expected_sha256="0ceeca3fff816d0602da92782d18750cc7771a8dc11f2c67fd133b55364bbf44",
     ),
 )
 
@@ -438,7 +446,12 @@ class ExpansionPackHub:
             archive_size = len(zip_source)
             zf_ctx = zipfile.ZipFile(io.BytesIO(zip_source), "r")
 
-        want_sha = str(expected_sha256 or spec.expected_sha256 or "").strip().lower()
+        require_sha = source_tier != "manual_zip"
+        want_sha = str(expected_sha256 or (spec.expected_sha256 if require_sha else "") or "").strip().lower()
+        if require_sha and not want_sha:
+            if isinstance(zf_ctx, zipfile.ZipFile):
+                zf_ctx.close()
+            raise ValueError("安全拦截：拓展包缺少 SHA-256 校验值，已拒绝在线安装")
         if want_sha and actual_sha.lower() != want_sha:
             if isinstance(zf_ctx, zipfile.ZipFile):
                 zf_ctx.close()
@@ -452,7 +465,8 @@ class ExpansionPackHub:
 
         staging_dir.mkdir(parents=True, exist_ok=False)
         extracted_files = 0
-        total_uncompressed = 0
+        total_header_uncompressed = 0
+        total_actual_written = 0
 
         try:
             with zf_ctx as zf:
@@ -473,8 +487,8 @@ class ExpansionPackHub:
                                 raise ValueError("安全拦截：目录路径逃逸暂存区")
                             dest_d.mkdir(parents=True, exist_ok=True)
                         continue
-                    total_uncompressed += int(info.file_size or 0)
-                    if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
+                    total_header_uncompressed += max(0, int(info.file_size or 0))
+                    if total_header_uncompressed > MAX_UNCOMPRESSED_BYTES:
                         raise ValueError("安全拦截：解压体积超出安全上限（疑似 Zip-Bomb）")
 
                     dest_file = (staging_dir / rel).resolve()
@@ -488,8 +502,9 @@ class ExpansionPackHub:
                             if not buf:
                                 break
                             written += len(buf)
-                            if written > MAX_UNCOMPRESSED_BYTES:
-                                raise ValueError("安全拦截：单文件解压体积异常")
+                            total_actual_written += len(buf)
+                            if written > MAX_UNCOMPRESSED_BYTES or total_actual_written > MAX_UNCOMPRESSED_BYTES:
+                                raise ValueError("安全拦截：实际解压字节数超出安全上限（疑似 Zip-Bomb）")
                             dst.write(buf)
                     extracted_files += 1
 
@@ -567,13 +582,43 @@ class ExpansionPackHub:
             "capabilities": self.get_capabilities(),
         }
 
+    def import_pack_file(
+        self,
+        pack_id: str,
+        zip_path: Path,
+        *,
+        filename: str = "",
+        expected_sha256: str = "",
+        source_tier: str = "manual_zip",
+    ) -> dict[str, Any]:
+        """Stream-friendly offline ``.zip`` import directly from a spooled file on disk (low RAM)."""
+        p = Path(zip_path)
+        if not p.is_file() or p.stat().st_size <= 0:
+            raise ValueError("上传的拓展包压缩文件为空")
+        if p.stat().st_size > MAX_IMPORT_ZIP_BYTES:
+            raise ValueError(f"压缩包体积超过上限 ({MAX_IMPORT_ZIP_BYTES // (1024 * 1024)} MB)")
+        meta = self._extract_zip_atomic(
+            pack_id,
+            p,
+            expected_sha256=expected_sha256,
+            source_tier=source_tier,
+            filename=filename or p.name,
+        )
+        with self._lock:
+            self._jobs.pop(pack_id, None)
+        return {
+            "ok": True,
+            "pack": meta,
+            "capabilities": self.get_capabilities(),
+        }
+
     # ------------------------------------------------------------------ Resumable HTTP Range Download
-    def _validate_download_url(self, url: str) -> str:
+    def _validate_download_url(self, url: str, *, allow_private: bool = False) -> str:
         clean = str(url or "").strip()
         parsed = urlparse(clean)
         if parsed.scheme.lower() not in _ALLOWED_DOWNLOAD_SCHEMES or not parsed.netloc:
             raise ValueError(f"非法的拓展包下载地址：{url!r}")
-        return clean
+        return validate_public_http_url(clean, label="拓展包下载地址", allow_private=allow_private)
 
     def download_pack_sync(
         self,
@@ -583,9 +628,21 @@ class ExpansionPackHub:
         expected_sha256: str = "",
         pause_event: threading.Event | None = None,
         cancel_event: threading.Event | None = None,
+        allow_private_urls: bool = False,
     ) -> dict[str, Any]:
         """Download a pack with HTTP ``Range`` resume onto ``.zip.part``, verify SHA-256, then atomic-swap."""
         clean_id = validate_pack_id(pack_id)
+        custom_src = str(source_url or "").strip()
+        if custom_src:
+            # Validate custom source_url eagerly BEFORE mutating state or contacting network
+            self._validate_download_url(custom_src, allow_private=allow_private_urls)
+        spec = PACK_CATALOG_BY_ID.get(clean_id)
+        eff_sha = str(expected_sha256 or "").strip().lower()
+        if not eff_sha and not custom_src and spec is not None:
+            eff_sha = str(spec.expected_sha256 or "").strip().lower()
+        if not eff_sha:
+            raise ValueError("在线下载扩展包必须提供有效的 SHA-256 校验值（sha256_required_for_online_download）。")
+        expected_sha256 = eff_sha
         tiers = self.resolve_source_tiers(clean_id, custom_url=source_url)
         candidates = [t for t in tiers if t.get("url")]
         if not candidates:
@@ -595,8 +652,15 @@ class ExpansionPackHub:
         part_path.parent.mkdir(parents=True, exist_ok=True)
         last_error = ""
 
+        hub_self = self
+
+        class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+                hub_self._validate_download_url(str(newurl or ""), allow_private=allow_private_urls)
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
         for tier in candidates:
-            url = self._validate_download_url(tier["url"])
+            url = self._validate_download_url(tier["url"], allow_private=allow_private_urls)
             proxy = str(tier.get("proxy") or "").strip()
             existing = part_path.stat().st_size if part_path.is_file() else 0
 
@@ -618,7 +682,7 @@ class ExpansionPackHub:
             if existing > 0:
                 headers["Range"] = f"bytes={existing}-"
 
-            handlers: list[Any] = []
+            handlers: list[Any] = [_SafeRedirectHandler()]
             if proxy and proxy.lower().startswith(("http://", "https://")):
                 handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
             else:
@@ -750,6 +814,9 @@ class ExpansionPackHub:
     ) -> dict[str, Any]:
         """Start or resume a background download job for ``pack_id``."""
         clean_id = validate_pack_id(pack_id)
+        if str(source_url or "").strip():
+            # Reject SSRF / invalid custom URLs synchronously with HTTP 400 before spawning worker
+            self._validate_download_url(source_url, allow_private=False)
         pause_ev = threading.Event()
         cancel_ev = threading.Event()
         with self._lock:

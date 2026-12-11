@@ -195,6 +195,11 @@ export function resolveClientRenderTier({
     return { requestedTier: "text", resolvedTier: "text", source: "query_embed", reason: "embed_text", capabilities: capabilities || null };
   }
 
+  const sessionNorm = normalizeRenderTier(arguments[0]?.sessionOverride, "");
+  if (CONCRETE_RENDER_TIERS.includes(sessionNorm)) {
+    return { requestedTier: sessionNorm, resolvedTier: sessionNorm, source: "session_override", reason: "session_override", capabilities: capabilities || null };
+  }
+
   const storedTier = getLocalRenderTierOverride();
   if (CONCRETE_RENDER_TIERS.includes(storedTier)) {
     return { requestedTier: storedTier, resolvedTier: storedTier, source: "storage", reason: "user_override", capabilities: capabilities || null };
@@ -273,22 +278,30 @@ function applyTierDomAttrs(resolvedTier, requestedTier) {
 export function attachRenderTierLifecycle(app, store, apiClient) {
   app._activeRenderTier = "full";
   app._requestedRenderTier = "auto";
+  app._sessionTierOverride = "";
   app._mapEngineBooted = false;
   app._renderTierWatchdog = null;
   app.textCompanionPanel = null;
   let _textPanelPromise = null;
+  let _switchSeq = 0;
+  let _switchChain = Promise.resolve();
 
   const ensureTextPanel = async () => {
     if (app.textCompanionPanel) return app.textCompanionPanel;
     if (!_textPanelPromise) {
-      _textPanelPromise = import("./text-companion-panel.js?v=1.0.0-beta.4").then(({ TextCompanionPanel }) => {
-        app.textCompanionPanel = new TextCompanionPanel(app, {
-          store,
-          apiClient,
-          onSwitchTier: (tier) => app.switchRenderTier(tier),
+      _textPanelPromise = import("./text-companion-panel.js?v=1.0.0")
+        .then(({ TextCompanionPanel }) => {
+          app.textCompanionPanel = new TextCompanionPanel(app, {
+            store,
+            apiClient,
+            onSwitchTier: (tier) => app.switchRenderTier(tier),
+          });
+          return app.textCompanionPanel;
+        })
+        .catch((err) => {
+          _textPanelPromise = null;
+          throw err;
         });
-        return app.textCompanionPanel;
-      });
     }
     return _textPanelPromise;
   };
@@ -328,71 +341,96 @@ export function attachRenderTierLifecycle(app, store, apiClient) {
     return resolution;
   };
 
-  app.switchRenderTier = async (nextTier, { persistLocal = true, toastMessage = "" } = {}) => {
-    const requested = normalizeRenderTier(nextTier, "auto");
-    if (persistLocal) setLocalRenderTierOverride(requested);
-    const cfg = store.state.config || {};
-    const resolution = resolveClientRenderTier({
-      search: "",
-      configRenderTier: requested === "auto" ? cfg.render_tier || "auto" : requested,
-      litePerformanceMode: Boolean(cfg.lite_performance_mode),
-    });
-    const prevTier = app._activeRenderTier;
-    app._requestedRenderTier = requested;
-    app._activeRenderTier = resolution.resolvedTier;
-    applyTierDomAttrs(resolution.resolvedTier, requested);
-    store.set({ renderTier: resolution.resolvedTier, requestedRenderTier: requested }, "render_tier_switch");
-
-    if (resolution.resolvedTier === "text") {
-      app._renderTierWatchdog?.stop?.();
-      if (app.mapEngine) {
-        try { app.mapEngine.tier0?.stop?.(); } catch (_) {}
-        try { app.mapEngine._stopArcPulseLoop?.(); } catch (_) {}
-        try { app.mapEngine._destroyCesiumViewer?.(); } catch (_) {}
-        if (app.mapEngine._solarTimer) {
-          clearInterval(app.mapEngine._solarTimer);
-          app.mapEngine._solarTimer = null;
-        }
-        app.mapEngine._webglPaused = true;
-        try {
-          const w = await import("./webgl-recovery.js?v=1.0.0-beta.4");
-          const pose = w.snapshotCameraPose?.(app.mapEngine.mlMap);
-          if (pose) app.mapEngine._pendingRebuildCameraPose = pose;
-          w.pauseEngineGlActivity?.(app.mapEngine);
-          w.trimEngineGpuCache?.(app.mapEngine);
-          w.teardownMapLibreInstance?.(app.mapEngine);
-        } catch (_) {}
-        app._mapEngineBooted = false;
+  app.switchRenderTier = (nextTier, { persistLocal = true, toastMessage = "" } = {}) => {
+    const seq = ++_switchSeq;
+    const runSwitch = async () => {
+      if (seq !== _switchSeq) {
+        return { requestedTier: app._requestedRenderTier, resolvedTier: app._activeRenderTier, superseded: true };
       }
-      const panel = await ensureTextPanel();
-      panel.mount(document.getElementById("map-layer-world"));
-      panel.syncState(store.state);
-      panel.refreshSummary().catch(() => {});
-    } else {
-      app.textCompanionPanel?.unmount?.();
-      if (app.mapEngine?._webglPaused) {
-        app.mapEngine._webglPaused = false;
-        import("./webgl-recovery.js?v=1.0.0-beta.4").then((w) => w.resumeEngineGlActivity?.(app.mapEngine)).catch(() => {});
-      }
-      if (prevTier === "text" || (!app._mapEngineBooted && !app.mapEngine?.mlMap && !app.mapEngine?.initialized)) {
-        await Promise.all([
-          ensureMapLibreVendorLoaded(),
-          !app.mapEngine && typeof app.ensureMapEngine === "function" ? app.ensureMapEngine() : Promise.resolve(),
-        ]);
-        await app.mapEngine?.init?.(store.state, { renderTier: resolution.resolvedTier });
-        app._mapEngineBooted = true;
+      const requested = normalizeRenderTier(nextTier, "auto");
+      if (persistLocal) {
+        app._sessionTierOverride = "";
+        setLocalRenderTierOverride(requested);
       } else {
-        app.mapEngine?.setRenderTier?.(resolution.resolvedTier);
-        app.mapEngine?.updateState?.(store.state, "render_tier_switch");
-        app.mapEngine?.resize?.();
+        app._sessionTierOverride = requested === "auto" ? "" : requested;
       }
-      if (resolution.resolvedTier === "full") app._renderTierWatchdog?.start?.();
-      else app._renderTierWatchdog?.stop?.();
-    }
+      const cfg = store.state.config || {};
+      const resolution = resolveClientRenderTier({
+        search: "",
+        sessionOverride: app._sessionTierOverride,
+        configRenderTier: requested === "auto" ? cfg.render_tier || "auto" : requested,
+        litePerformanceMode: Boolean(cfg.lite_performance_mode),
+      });
+      if (seq !== _switchSeq) return { ...resolution, superseded: true };
+      const prevTier = app._activeRenderTier;
+      app._requestedRenderTier = requested;
+      app._activeRenderTier = resolution.resolvedTier;
+      applyTierDomAttrs(resolution.resolvedTier, requested);
+      store.set({ renderTier: resolution.resolvedTier, requestedRenderTier: requested }, "render_tier_switch");
 
-    const msg = toastMessage || `已切换至「${RENDER_TIER_META[resolution.resolvedTier]?.label || resolution.resolvedTier}」模式`;
-    app.ui?.toast?.(msg, "info", 3800);
-    return resolution;
+      if (resolution.resolvedTier === "text") {
+        app._renderTierWatchdog?.stop?.();
+        if (app.mapEngine) {
+          try { app.mapEngine.tier0?.stop?.(); } catch (_) {}
+          try { app.mapEngine._stopArcPulseLoop?.(); } catch (_) {}
+          try { app.mapEngine._destroyCesiumViewer?.(); } catch (_) {}
+          if (app.mapEngine._solarTimer) {
+            clearInterval(app.mapEngine._solarTimer);
+            app.mapEngine._solarTimer = null;
+          }
+          app.mapEngine._webglPaused = true;
+          try {
+            const w = await import("./webgl-recovery.js?v=1.0.0");
+            if (seq !== _switchSeq) return { ...resolution, superseded: true };
+            const pose = w.snapshotCameraPose?.(app.mapEngine.mlMap);
+            if (pose) app.mapEngine._pendingRebuildCameraPose = pose;
+            w.pauseEngineGlActivity?.(app.mapEngine);
+            w.trimEngineGpuCache?.(app.mapEngine);
+            w.teardownMapLibreInstance?.(app.mapEngine);
+          } catch (_) {}
+          app._mapEngineBooted = false;
+        }
+        if (seq !== _switchSeq) return { ...resolution, superseded: true };
+        const panel = await ensureTextPanel();
+        if (seq !== _switchSeq) return { ...resolution, superseded: true };
+        panel.mount(document.getElementById("map-layer-world"));
+        panel.syncState(store.state);
+        panel.refreshSummary().catch(() => {});
+      } else {
+        app.textCompanionPanel?.unmount?.();
+        if (app.mapEngine?._webglPaused) {
+          app.mapEngine._webglPaused = false;
+          try {
+            const w = await import("./webgl-recovery.js?v=1.0.0");
+            if (seq !== _switchSeq) return { ...resolution, superseded: true };
+            w.resumeEngineGlActivity?.(app.mapEngine);
+          } catch (_) {}
+        }
+        if (prevTier === "text" || (!app._mapEngineBooted && !app.mapEngine?.mlMap && !app.mapEngine?.initialized)) {
+          await Promise.all([
+            ensureMapLibreVendorLoaded(),
+            !app.mapEngine && typeof app.ensureMapEngine === "function" ? app.ensureMapEngine() : Promise.resolve(),
+          ]);
+          if (seq !== _switchSeq) return { ...resolution, superseded: true };
+          await app.mapEngine?.init?.(store.state, { renderTier: resolution.resolvedTier });
+          if (seq !== _switchSeq) return { ...resolution, superseded: true };
+          app._mapEngineBooted = true;
+        } else {
+          app.mapEngine?.setRenderTier?.(resolution.resolvedTier);
+          app.mapEngine?.updateState?.(store.state, "render_tier_switch");
+          app.mapEngine?.resize?.();
+        }
+        if (resolution.resolvedTier === "full") app._renderTierWatchdog?.start?.();
+        else app._renderTierWatchdog?.stop?.();
+      }
+
+      const msg = toastMessage || `已切换至「${RENDER_TIER_META[resolution.resolvedTier]?.label || resolution.resolvedTier}」模式`;
+      app.ui?.toast?.(msg, "info", 3800);
+      return resolution;
+    };
+    const nextRun = _switchChain.then(runSwitch, runSwitch);
+    _switchChain = nextRun.catch(() => {});
+    return nextRun;
   };
 
   app.applyRenderTierFromPlan = (plan) => {

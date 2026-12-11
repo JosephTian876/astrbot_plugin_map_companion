@@ -513,8 +513,9 @@ export class IndoorSvgRenderer {
       arrangeMode, usingImageBackdrop, backdropSrc, lightingProf, weather, showCityWeather, snap, state, lite, reducedMotion,
     };
     const layoutRev = Number(space.layout_rev || serverSpace?.layout_rev || 1);
+    const draftRev = Number(this.draft?.draftRevision || 0);
     const staticKey = JSON.stringify({
-      sid: space.space_id, fid: activeFloor?.floor_id || "", rev: layoutRev,
+      sid: space.space_id, fid: activeFloor?.floor_id || "", rev: layoutRev, drev: draftRev,
       dirty: isDraftDirty ? rooms.map((r) => [r.room_id, r.x, r.y, r.w, r.h, r.flooring, (r.furniture || []).length]) : 0,
       vb: vb.str, bm: backdropMode, bs: backdropSrc,
       ir: usingImageBackdrop ? (inspectedRoom?.room_id || "") : "", sf: arrangeMode ? selFurn : null,

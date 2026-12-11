@@ -54,6 +54,68 @@ _MAX_CONSECUTIVE_POOL_ERRORS = 5
 _EVICTION_COOLDOWN_SECONDS = 5.0
 _GRACE_CLOSE_TIMEOUT_SECONDS = 2.0
 _GRACE_CLOSE_POLL_SECONDS = 0.05
+_PROXY_CONCURRENCY_LIMIT = 16
+_PROXY_PER_HOST_CONCURRENCY_LIMIT = 8
+_PROXY_CIRCUIT_FAILURE_THRESHOLD = 5
+_PROXY_CIRCUIT_COOLDOWN_SECONDS = 10.0
+_PROXY_SEMAPHORES: dict[tuple[int, str], asyncio.Semaphore] = {}
+_PROXY_HOST_SEMAPHORES: dict[tuple[int, str, str], asyncio.Semaphore] = {}
+_PROXY_CONN_FAIL_STREAKS: dict[tuple[int, str], int] = {}
+_PROXY_CIRCUIT_OPEN_UNTIL: dict[tuple[int, str], float] = {}
+_PROXY_CIRCUIT_HALF_OPEN_PROBE: set[tuple[int, str]] = set()
+
+
+def _get_proxy_semaphores(loop_id: int, proxy: str, host: str) -> tuple[asyncio.Semaphore, asyncio.Semaphore]:
+    pkey = (loop_id, proxy)
+    psem = _PROXY_SEMAPHORES.get(pkey)
+    if psem is None:
+        psem = asyncio.Semaphore(_PROXY_CONCURRENCY_LIMIT)
+        _PROXY_SEMAPHORES[pkey] = psem
+    hkey = (loop_id, proxy, host or "")
+    hsem = _PROXY_HOST_SEMAPHORES.get(hkey)
+    if hsem is None:
+        hsem = asyncio.Semaphore(_PROXY_PER_HOST_CONCURRENCY_LIMIT)
+        _PROXY_HOST_SEMAPHORES[hkey] = hsem
+    return psem, hsem
+
+
+def _is_proxy_connect_failure(exc: BaseException) -> bool:
+    if isinstance(exc, (aiohttp.ClientProxyConnectionError, aiohttp.ClientConnectorError, ConnectionRefusedError)):
+        return True
+    if httpx is not None and isinstance(exc, getattr(httpx, "ProxyError", ())):
+        return True
+    return False
+
+
+def _check_proxy_circuit(pool_key: tuple[int, str]) -> bool:
+    """Return True if this call is a half-open probe; raise fast when circuit is open."""
+    open_until = _PROXY_CIRCUIT_OPEN_UNTIL.get(pool_key, 0.0)
+    if open_until <= 0.0:
+        return False
+    now = time.monotonic()
+    if now < open_until:
+        raise RuntimeError(f"Proxy circuit open for {pool_key[1]!r}; fast-failing during cooldown")
+    # Cooldown elapsed: allow a single half-open probe
+    if pool_key in _PROXY_CIRCUIT_HALF_OPEN_PROBE:
+        raise RuntimeError(f"Proxy circuit half-open probe in progress for {pool_key[1]!r}")
+    _PROXY_CIRCUIT_HALF_OPEN_PROBE.add(pool_key)
+    return True
+
+
+def _record_proxy_circuit_success(pool_key: tuple[int, str]) -> None:
+    _PROXY_CONN_FAIL_STREAKS.pop(pool_key, None)
+    _PROXY_CIRCUIT_OPEN_UNTIL.pop(pool_key, None)
+    _PROXY_CIRCUIT_HALF_OPEN_PROBE.discard(pool_key)
+
+
+def _record_proxy_circuit_failure(pool_key: tuple[int, str], exc: BaseException) -> None:
+    _PROXY_CIRCUIT_HALF_OPEN_PROBE.discard(pool_key)
+    if not _is_proxy_connect_failure(exc):
+        return
+    streak = _PROXY_CONN_FAIL_STREAKS.get(pool_key, 0) + 1
+    _PROXY_CONN_FAIL_STREAKS[pool_key] = streak
+    if streak >= _PROXY_CIRCUIT_FAILURE_THRESHOLD:
+        _PROXY_CIRCUIT_OPEN_UNTIL[pool_key] = time.monotonic() + _PROXY_CIRCUIT_COOLDOWN_SECONDS
 
 
 def _get_evict_lock(pool_kind: str, key: tuple[int, str]) -> asyncio.Lock:
@@ -176,9 +238,10 @@ def _get_shared_aiohttp_session(effective_proxy: str | None = None) -> aiohttp.C
             if stale is None or stale.closed or stale_key[0] != loop_id:
                 _AIOHTTP_POOL.pop(stale_key, None)
                 _CLIENT_ERROR_STREAKS.pop(("aiohttp", stale_key), None)
+    is_proxied = bool(effective_proxy)
     connector = aiohttp.TCPConnector(
-        limit=96,
-        limit_per_host=16,
+        limit=24 if is_proxied else 96,
+        limit_per_host=8 if is_proxied else 16,
         ttl_dns_cache=300,
         keepalive_timeout=60,
         enable_cleanup_closed=True,
@@ -285,6 +348,11 @@ async def reset_pools() -> None:
     _LAST_EVICT_AT.clear()
     _EVICT_LOCKS.clear()
     _INFLIGHT_COUNTS.clear()
+    _PROXY_SEMAPHORES.clear()
+    _PROXY_HOST_SEMAPHORES.clear()
+    _PROXY_CONN_FAIL_STREAKS.clear()
+    _PROXY_CIRCUIT_OPEN_UNTIL.clear()
+    _PROXY_CIRCUIT_HALF_OPEN_PROBE.clear()
     pending = list(_PENDING_GRACE_TASKS)
     _PENDING_GRACE_TASKS.clear()
     for task in pending:
@@ -387,33 +455,51 @@ class AiohttpHttpTransport:
         )
         shared_aio = _get_shared_aiohttp_session(proxy)
         if shared_aio is not None:
-            cid = _inc_inflight(shared_aio)
-            try:
-                async with shared_aio.get(
-                    url,
-                    params=params,
-                    headers=headers,
-                    proxy=proxy,
-                    allow_redirects=False,
-                    auto_decompress=auto_decompress,
-                    timeout=aio_timeout,
-                ) as resp:
-                    status_code = int(resp.status)
-                    location = str(resp.headers.get("Location") or "").strip()
-                    body = await _read_aiohttp(resp, max_bytes)
-                    ctype = resp.headers.get("Content-Type") or "application/octet-stream"
-                    _record_pool_success("aiohttp", pool_key)
-                    return HttpTransportResponse(status_code, body, ctype, location)
-            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
-                _dec_inflight(cid)
-                cid = 0
-                await _record_pool_error(
-                    "aiohttp", pool_key, client_obj=shared_aio, host=host, exc=exc
-                )
-                raise
-            finally:
-                if cid:
+            is_proxied = bool(proxy)
+            if is_proxied:
+                _check_proxy_circuit(pool_key)
+
+            async def _do_aio_fetch() -> HttpTransportResponse:
+                cid = _inc_inflight(shared_aio)
+                try:
+                    async with shared_aio.get(
+                        url,
+                        params=params,
+                        headers=headers,
+                        proxy=proxy,
+                        allow_redirects=False,
+                        auto_decompress=auto_decompress,
+                        timeout=aio_timeout,
+                    ) as resp:
+                        status_code = int(resp.status)
+                        location = str(resp.headers.get("Location") or "").strip()
+                        body = await _read_aiohttp(resp, max_bytes)
+                        ctype = resp.headers.get("Content-Type") or "application/octet-stream"
+                        _record_pool_success("aiohttp", pool_key)
+                        if is_proxied:
+                            _record_proxy_circuit_success(pool_key)
+                        return HttpTransportResponse(status_code, body, ctype, location)
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
                     _dec_inflight(cid)
+                    cid = 0
+                    if is_proxied:
+                        _record_proxy_circuit_failure(pool_key, exc)
+                    await _record_pool_error(
+                        "aiohttp", pool_key, client_obj=shared_aio, host=host, exc=exc
+                    )
+                    raise
+                finally:
+                    if cid:
+                        _dec_inflight(cid)
+
+            if is_proxied:
+                psem, hsem = _get_proxy_semaphores(pool_key[0], str(proxy or ""), host)
+                try:
+                    async with psem, hsem:
+                        return await _do_aio_fetch()
+                finally:
+                    _PROXY_CIRCUIT_HALF_OPEN_PROBE.discard(pool_key)
+            return await _do_aio_fetch()
 
         async with aiohttp.ClientSession(timeout=aio_timeout, headers=headers, trust_env=False) as session:
             async with session.get(

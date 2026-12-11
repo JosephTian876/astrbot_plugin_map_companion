@@ -37,7 +37,14 @@ const {
 const { store } = await import(toUrl("state-store.js"));
 
 const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
-const schema = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "_conf_schema.json"), "utf8"));
+const rawSchema = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "_conf_schema.json"), "utf8"));
+const schema = Object.fromEntries(
+  Object.entries(rawSchema).flatMap(([k, v]) =>
+    v && v.type === "object" && v.items && typeof v.items === "object"
+      ? Object.entries(v.items)
+      : [[k, v]]
+  )
+);
 const metadata = fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8");
 
 test("v2.4.2 schema & metadata expose opt-in scene_auto_generate settings with safe defaults", () => {

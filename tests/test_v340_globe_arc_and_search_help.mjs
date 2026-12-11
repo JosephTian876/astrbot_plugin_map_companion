@@ -705,12 +705,12 @@ test("v3.4.0 Hot-Deploy #14 QA R2 Fixes: P0 #2 z-index 1200, P1 #3 pill/tether s
   const mobileCss = fs.readFileSync(path.join(PAGE_DIR, "css", "mobile-responsive.css"), "utf8");
   const indexHtml = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
 
-  // P0 #2: #mc-search-guide-modal z-index === 1200 (strictly above #modal-global-search)
-  assert.match(mapViewsCss, /\.mc-search-guide-backdrop\s*\{[^}]*z-index:\s*1200;/s);
+  // P0 #2: #mc-search-guide-modal uses unified z-index token (92, strictly above #modal-global-search 88 and below toast 110)
+  assert.match(mapViewsCss, /\.mc-search-guide-backdrop\s*\{[^}]*z-index:\s*var\(--mc-z-search-guide,\s*92\);/s);
   withFakeDom(({ doc }) => {
     const modal = openSearchGuideModal({ context: "ctrl_k_search" });
     assert.ok(modal, "Search guide modal must mount");
-    assert.equal(modal.style.zIndex, "1200", "Inline z-index must be 1200 above Ctrl+K modal");
+    assert.equal(modal.style.zIndex, "var(--mc-z-search-guide, 92)", "Inline z-index must use unified token above Ctrl+K modal");
     closeSearchGuideModal();
   });
 

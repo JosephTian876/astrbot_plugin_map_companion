@@ -335,11 +335,11 @@ async def test_world_context_writer_standalone_dedup_and_all_four_llm_tools():
             ):
                 assert any(r.endswith(suffix) for r in registered_routes), f"Missing dashboard route {suffix}"
 
-            # Verify 14 toggleable LLM tools include all 4 new tools
-            for tname in ("map_look_around", "map_cobuild_room", "map_pin_memory", "map_check_world"):
+            # Verify 3 consolidated domain LLM tools exist
+            for tname in ("map_observe", "map_room_studio", "map_world_edit"):
                 assert tname in MAP_SKILL_TOOL_NAMES
 
-            priv_ev = SimpleNamespace(is_private_chat=lambda: True, get_group_id=lambda: "")
+            priv_ev = SimpleNamespace(is_private_chat=lambda: True, is_admin=lambda: True, get_group_id=lambda: "")
             grp_ev = SimpleNamespace(is_private_chat=lambda: False, get_group_id=lambda: "987654321")
 
             # Standalone @filter.on_llm_request injects when private_companion is NOT connected
@@ -370,7 +370,7 @@ async def test_world_context_writer_standalone_dedup_and_all_four_llm_tools():
             assert hasattr(res_img, "content") and len(res_img.content) == 2
             assert res_img.content[0].type == "text"
             assert res_img.content[1].type == "image"
-            assert res_img.content[1].mimeType == "image/jpeg"
+            assert getattr(res_img.content[1], "mimeType", getattr(res_img.content[1], "mime_type", None)) == "image/jpeg"
             assert base64.b64decode(res_img.content[1].data).startswith(b"\xff\xd8\xff")
             parsed_sight = json.loads(res_img.content[0].text)
             assert parsed_sight["visual_source"].startswith("tier_b:")
@@ -669,14 +669,13 @@ async def test_proposal_reject_revision_cap_mcp_types_and_group_poll_privacy():
             assert isinstance(res_real_mcp.content[0], mcp_types.TextContent)
             assert isinstance(res_real_mcp.content[1], mcp_types.ImageContent)
 
-            # Disable all 4 new tools and confirm clean runtime guard
+            # Disable all 3 domain tools and confirm clean runtime guard across legacy + domain entry points
             await plugin.service.toggle_skill_tools(
                 {
                     "disabled_llm_tools": [
-                        "map_look_around",
-                        "map_cobuild_room",
-                        "map_pin_memory",
-                        "map_check_world",
+                        "map_observe",
+                        "map_room_studio",
+                        "map_world_edit",
                     ]
                 }
             )

@@ -510,7 +510,7 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
             extra_user_content_parts=[],
             func_tool=shared_ts,
         )
-        priv_event = SimpleNamespace(is_private_chat=lambda: True)
+        priv_event = SimpleNamespace(is_private_chat=lambda: True, is_admin=lambda: True)
         orig_part = map_main.AstrBotTextPart
         map_main.AstrBotTextPart = FakeTextPart
         try:

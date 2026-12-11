@@ -11,97 +11,35 @@
  * 所有接口路径严格对齐 `docs/API_CONTRACT.md`。
  */
 
-import { performAndroidHapticFeedback, probeStandaloneAuthPing, resolveAppBaseDirUrl, resolveAppRelativeUrl } from "./android-bridge-helpers.js";
-export { resolveAppBaseDirUrl, resolveAppRelativeUrl };
-
-const WS_RETRY_MIN_MS = 1500;
-const WS_RETRY_MAX_MS = 20000;
-export const DEFAULT_API_TIMEOUT_MS = 15000;
-export const TILE_STYLE_API_TIMEOUT_MS = 10000;
-export const AI_GENERATION_API_TIMEOUT_MS = 60000;
-
-export function resolveRequestTimeoutMs(cleanPath, overrideMs = null) {
-  if (Number.isFinite(Number(overrideMs)) && Number(overrideMs) > 0) {
-    return Number(overrideMs);
-  }
-  const p = String(cleanPath || "").toLowerCase();
-  if (
-    p.startsWith("tile-style") ||
-    p.startsWith("tiles-b64") ||
-    p.startsWith("tiles-batch-b64") ||
-    p.startsWith("tile-proxy") ||
-    p.startsWith("offline/tiles") ||
-    p.startsWith("offline/style")
-  ) {
-    return TILE_STYLE_API_TIMEOUT_MS;
-  }
-  if (
-    p.includes("generate-art") ||
-    p.includes("backdrop/generate") ||
-    p.includes("backdrop/edit") ||
-    p.includes("ai-remodel") ||
-    p.includes("build-from-prompt") ||
-    p.includes("generate-from-persona") ||
-    p.includes("vision-analyze-map")
-  ) {
-    return AI_GENERATION_API_TIMEOUT_MS;
-  }
-  return DEFAULT_API_TIMEOUT_MS;
-}
-
-export function withRequestTimeout(promise, timeoutMs, routeLabel = "") {
-  const ms = Math.max(50, Number(timeoutMs) || DEFAULT_API_TIMEOUT_MS);
-  let timer = null;
-  const timeoutPromise = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      const err = new Error(`请求超时 (${Math.round(ms / 1000)}s)${routeLabel ? ` · ${routeLabel}` : ""}`);
-      err.name = "TimeoutError";
-      err.code = "REQUEST_TIMEOUT";
-      reject(err);
-    }, ms);
-  });
-  return Promise.race([promise, timeoutPromise]).finally(() => {
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-  });
-}
-
-export function createConcurrencySemaphore(maxConcurrent = 3) {
-  const limit = Math.max(1, Math.floor(Number(maxConcurrent) || 3));
-  let active = 0;
-  const queue = [];
-  const next = () => {
-    if (active >= limit || !queue.length) return;
-    const job = queue.shift();
-    active += 1;
-    Promise.resolve()
-      .then(job.fn)
-      .then(job.resolve, job.reject)
-      .finally(() => {
-        active -= 1;
-        next();
-      });
-  };
-  return {
-    get activeCount() {
-      return active;
-    },
-    get pendingCount() {
-      return queue.length;
-    },
-    get limit() {
-      return limit;
-    },
-    run(fn) {
-      return new Promise((resolve, reject) => {
-        queue.push({ fn, resolve, reject });
-        next();
-      });
-    },
-  };
-}
+import { performAndroidHapticFeedback, postAndroidChannelMessage, probeStandaloneAuthPing, resolveAppBaseDirUrl, resolveAppRelativeUrl } from "./android-bridge-helpers.js";
+import {
+  AI_GENERATION_API_TIMEOUT_MS,
+  bindClientWsLifecycleListeners,
+  buildPluginWsUrl,
+  clearWsHeartbeatTimers,
+  createConcurrencySemaphore,
+  DEFAULT_API_TIMEOUT_MS,
+  recordAuth401Failure,
+  resolveRequestTimeoutMs,
+  resetStandaloneAuthCircuit,
+  startWsHeartbeat,
+  TILE_STYLE_API_TIMEOUT_MS,
+  trackServerBootId,
+  unbindClientWsLifecycleListeners,
+  withRequestTimeout,
+  WS_RETRY_MAX_MS,
+  WS_RETRY_MIN_MS,
+} from "./api-ws-client.js";
+export {
+  AI_GENERATION_API_TIMEOUT_MS,
+  createConcurrencySemaphore,
+  DEFAULT_API_TIMEOUT_MS,
+  resolveAppBaseDirUrl,
+  resolveAppRelativeUrl,
+  resolveRequestTimeoutMs,
+  TILE_STYLE_API_TIMEOUT_MS,
+  withRequestTimeout,
+};
 
 export function detectPageScope() {
   if (typeof window === "undefined") return "private";
@@ -230,11 +168,52 @@ class MapCompanionApiClient {
     this._wsClosed = false;
     this._wsConnected = false;
     this._wsOnlineHandler = null;
+    this._wsOfflineHandler = null;
+    this._wsVisibilityHandler = null;
+    this._wsHeartbeatTimer = null;
+    this._wsLastMessageAt = 0;
     this._ws1006Streak = 0;
     this._authProbeInFlight = false;
     this._lastAuthRefreshAt = 0;
+    this._standalone401Streak = 0;
+    this._authCircuitOpen = false;
+    this._serverBootId = "";
+    this._bootIdListeners = new Set();
+    this._customBaseUrl = "";
     this._scope = detectPageScope();
     this._directLoopbackBase = "";
+  }
+
+  get isAuthCircuitOpen() { return Boolean(this._authCircuitOpen); }
+  get serverBootId() { return this._serverBootId; }
+
+  onServerBootIdChanged(listener) {
+    if (typeof listener !== "function") return () => {};
+    this._bootIdListeners.add(listener);
+    return () => this._bootIdListeners.delete(listener);
+  }
+
+  observeServerBootId(bootId) {
+    return trackServerBootId(this, bootId);
+  }
+
+  setCustomBaseUrl(baseUrl) {
+    const clean = String(baseUrl || "").trim().replace(/\/+$/, "");
+    this._customBaseUrl = /^https?:\/\/[^/\s]+/i.test(clean) ? clean : "";
+  }
+
+  tripStandaloneAuthCircuit(reason = "", opts = {}) {
+    return recordAuth401Failure(this, reason, { forceTrip: true, ...opts });
+  }
+
+  resetAuthCircuit() {
+    resetStandaloneAuthCircuit(this);
+  }
+
+  _handleAuth401(reason = "") {
+    const refreshed = this._notifyAndroidSessionRefresh();
+    if (!refreshed) recordAuth401Failure(this, reason);
+    return refreshed;
   }
 
   onAuthRefreshed(listener) {
@@ -250,12 +229,17 @@ class MapCompanionApiClient {
   _notifyAndroidSessionRefresh() {
     if (typeof window === "undefined") return false;
     const isAndroid = Boolean(
+      window.CompanionAndroidChannel ||
       window.CompanionAndroidBridge ||
       (typeof document !== "undefined" && document.documentElement?.dataset?.embed === "android")
     );
     if (!isAndroid) return false;
     const now = Date.now();
     if (now - this._lastAuthRefreshAt < 15000) return false;
+    if (postAndroidChannelMessage("auth_expired", { reason: "session_refresh" }, window)) {
+      this._lastAuthRefreshAt = now;
+      return true;
+    }
     const fn = window.CompanionAndroidBridge?.requestSessionRefresh;
     if (typeof fn !== "function") return false;
     this._lastAuthRefreshAt = now;
@@ -303,6 +287,7 @@ class MapCompanionApiClient {
   _httpUrl(route, params) {
     const { cleanPath, cleanParams } = splitRouteAndParams(route, params);
     const qs = buildQuery(cleanParams);
+    if (this._customBaseUrl) return `${this._customBaseUrl}/api/${cleanPath}${qs}`;
     return resolveAppRelativeUrl(`api/${cleanPath}${qs}`);
   }
 
@@ -315,6 +300,7 @@ class MapCompanionApiClient {
       }
       return "";
     }
+    if (this._customBaseUrl) return `${this._customBaseUrl}/api/${cleanPath}${qs}`;
     return resolveAppRelativeUrl(`api/${cleanPath}${qs}`);
   }
 
@@ -331,7 +317,8 @@ class MapCompanionApiClient {
       const init = controller ? { ...fetchInit, signal: controller.signal } : fetchInit;
       const req = fetch(url, init);
       const resp = controller ? await req : await withRequestTimeout(req, ms, routeLabel);
-      if (resp && resp.status === 401) this._notifyAndroidSessionRefresh();
+      if (resp && resp.status === 401) this._handleAuth401(routeLabel);
+      else if (resp && resp.ok && this._authCircuitOpen) resetStandaloneAuthCircuit(this);
       return resp;
     } catch (err) {
       if (err && (err.name === "AbortError" || err.code === "REQUEST_TIMEOUT")) {
@@ -391,7 +378,13 @@ class MapCompanionApiClient {
 
     if (contentType.includes("application/json")) {
       const json = await resp.json();
-      return unwrapEnvelope(json);
+      const unwrapped = unwrapEnvelope(json);
+      if (unwrapped && typeof unwrapped === "object" && unwrapped.server_boot_id) {
+        this.observeServerBootId(unwrapped.server_boot_id);
+      } else if (json && typeof json === "object" && json.server_boot_id) {
+        this.observeServerBootId(json.server_boot_id);
+      }
+      return unwrapped;
     }
     return resp;
   }
@@ -517,6 +510,10 @@ class MapCompanionApiClient {
 
   deletePlace(payload = {}) {
     return this.post("places/delete", payload);
+  }
+
+  calibratePlaces(payload = {}) {
+    return this.post("places/calibrate", { scope: this._scope, ...payload });
   }
 
   upsertEdge(payload = {}) {
@@ -1065,43 +1062,27 @@ class MapCompanionApiClient {
   }
 
   connectWs() {
-    if (this.isDashboardHost) return;
+    if (this.isDashboardHost || this._authCircuitOpen) return;
     if (typeof window === "undefined" || !("WebSocket" in window)) return;
     if (window.location.protocol !== "http:" && window.location.protocol !== "https:") return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     if (this._ws && (this._ws.readyState === WebSocket.OPEN || this._ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
 
     this._wsClosed = false;
-    if (typeof window !== "undefined" && !this._wsOnlineHandler && typeof window.addEventListener === "function") {
-      this._wsOnlineHandler = () => {
-        if (this._wsClosed || this._wsConnected) return;
+    bindClientWsLifecycleListeners(this);
+    if (!window.__MC_ON_AUTH_REFRESHED__) {
+      window.__MC_ON_AUTH_REFRESHED__ = () => {
+        resetStandaloneAuthCircuit(this);
         this._wsRetryMs = WS_RETRY_MIN_MS;
-        if (this._wsTimer) { clearTimeout(this._wsTimer); this._wsTimer = null; }
-        this.connectWs();
+        this._ws1006Streak = 0;
+        if (!this._wsClosed) this.connectWs();
+        for (const fn of this._authRefreshedListeners) { try { fn(); } catch (_) {} }
       };
-      window.addEventListener("online", this._wsOnlineHandler);
-      if (!window.__MC_ON_AUTH_REFRESHED__) {
-        window.__MC_ON_AUTH_REFRESHED__ = () => {
-          this._wsRetryMs = WS_RETRY_MIN_MS;
-          this._ws1006Streak = 0;
-          if (!this._wsClosed) this.connectWs();
-          for (const fn of this._authRefreshedListeners) { try { fn(); } catch (_) {} }
-        };
-      }
-    }
-    let wsUrl = "";
-    try {
-      const baseDir = resolveAppBaseDirUrl(window.location) || window.location.href;
-      const resolved = new URL("./ws", baseDir);
-      resolved.protocol = resolved.protocol === "https:" ? "wss:" : "ws:";
-      resolved.searchParams.set("scope", this._scope);
-      wsUrl = resolved.toString();
-    } catch (_) {
-      const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      wsUrl = `${wsProto}//${window.location.host}/ws?scope=${encodeURIComponent(this._scope)}`;
     }
 
+    const wsUrl = buildPluginWsUrl(window.location, this._scope, this._customBaseUrl);
     try {
       const ws = new WebSocket(wsUrl);
       this._ws = ws;
@@ -1111,16 +1092,20 @@ class MapCompanionApiClient {
         this._wsConnected = true;
         this._wsRetryMs = WS_RETRY_MIN_MS;
         this._ws1006Streak = 0;
+        resetStandaloneAuthCircuit(this);
+        startWsHeartbeat(this, ws);
         this._emitWs({ type: "ws_status", data: { connected: true } });
       });
 
       ws.addEventListener("message", (evt) => {
         if (this._ws !== ws) return;
+        this._wsLastMessageAt = Date.now();
         try {
           const msg = JSON.parse(evt.data);
-          if (msg && msg.type) {
-            this._emitWs(msg);
-          }
+          const bootId = msg?.server_boot_id || msg?.data?.server_boot_id;
+          if (bootId) this.observeServerBootId(bootId);
+          if (msg && msg.type === "pong") return;
+          if (msg && msg.type) this._emitWs(msg);
         } catch (_) {
           /* ignore malformed frames */
         }
@@ -1128,9 +1113,10 @@ class MapCompanionApiClient {
 
       ws.addEventListener("close", (evt) => {
         if (this._ws !== ws) return;
+        clearWsHeartbeatTimers(this);
         this._wsConnected = false;
         this._emitWs({ type: "ws_status", data: { connected: false } });
-        if (evt?.code === 4401 || evt?.code === 1008) this._notifyAndroidSessionRefresh();
+        if (evt?.code === 4401 || evt?.code === 1008) this._handleAuth401("ws_auth_close");
         else if (evt?.code === 1006) { this._ws1006Streak += 1; void this.probeAuthPing(); }
         this._scheduleReconnect();
       });
@@ -1145,9 +1131,11 @@ class MapCompanionApiClient {
   }
 
   _scheduleReconnect() {
-    if (this._wsClosed) return;
+    if (this._wsClosed || this._authCircuitOpen) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     if (this._wsTimer) clearTimeout(this._wsTimer);
-    const jittered = Math.max(500, Math.round(this._wsRetryMs * (0.75 + Math.random() * 0.5)));
+    const hiddenFactor = typeof document !== "undefined" && document.hidden ? 2 : 1;
+    const jittered = Math.max(500, Math.round(this._wsRetryMs * hiddenFactor * (0.75 + Math.random() * 0.5)));
     this._wsRetryMs = Math.min(WS_RETRY_MAX_MS, Math.round(this._wsRetryMs * 1.7));
     this._wsTimer = setTimeout(() => {
       this._wsTimer = null;
@@ -1161,18 +1149,11 @@ class MapCompanionApiClient {
       clearTimeout(this._wsTimer);
       this._wsTimer = null;
     }
-    if (typeof window !== "undefined" && this._wsOnlineHandler) {
-      window.removeEventListener?.("online", this._wsOnlineHandler);
-      this._wsOnlineHandler = null;
-    }
+    unbindClientWsLifecycleListeners(this);
     if (this._ws) {
       const oldWs = this._ws;
       this._ws = null;
-      try {
-        oldWs.close();
-      } catch (_) {
-        /* ignore */
-      }
+      try { oldWs.close(); } catch (_) {}
     }
     this._wsConnected = false;
   }

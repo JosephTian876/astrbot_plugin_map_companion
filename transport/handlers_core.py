@@ -62,6 +62,7 @@ _BODY_CALLS: dict[str, tuple[str, str]] = {
     "worlds_build_prompt": ("build_world_from_prompt", ""),
     "places_upsert": ("upsert_place", ""),
     "places_delete": ("delete_place", ""),
+    "places_calibrate": ("calibrate_world_places", "校准地标坐标失败："),
     "edges_upsert": ("upsert_edge", ""),
     "travel_start": ("start_travel", ""),
     "travel_arrive": ("arrive_travel", ""),
@@ -171,8 +172,14 @@ def _state_revision_signature(
     mood_epoch = int(getattr(cb, "_mood_cache_epoch", 0) or 0) if cb is not None else 0
     snap_epoch = int(getattr(cb, "_snapshot_cache_epoch", 0) or 0) if cb is not None else 0
     cb_conn = bool(getattr(cb, "is_connected", False)) if cb is not None else False
+    live_dev_rev = int(getattr(svc, "_live_device_revision", 0) or 0)
     live_ctx = getattr(svc, "_live_user_context", None)
-    live_ts = str(live_ctx.get("updated_at") or "") if isinstance(live_ctx, dict) else ""
+    live_ts = (
+        str(live_ctx.get("observed_at") or live_ctx.get("updated_at") or "")
+        if isinstance(live_ctx, dict)
+        else ""
+    )
+    live_ts = f"{live_dev_rev}:{live_ts}"
     sse_seq = int(getattr(getattr(svc, "sse_hub", None), "latest_seq", 0) or 0)
     art_sig = ""
     try:
@@ -1318,17 +1325,29 @@ async def packs_cancel(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 
 @route_handler("packs_import")
 async def packs_import(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    spool_path: Path | None = None
     try:
         if req.is_multipart:
-            upload = await req.multipart(("file", "pack"), 512 * 1024 * 1024)
+            spool_dir = getattr(ctx.service.expansion_hub, "downloads_dir", None)
+            upload = await req.multipart(("file", "pack"), 512 * 1024 * 1024, spool_dir=spool_dir)
             if upload.too_large:
                 return err("拓展包压缩文件超过 512 MB 上限", 400)
-            if not upload.found or not upload.data:
+            spool_path = upload.spool_path
+            if not upload.found or (spool_path is None and not upload.data):
                 return err("未找到上传的拓展包 .zip 文件", 400)
             pack_id = str(upload.fields.get("pack_id") or req.q("pack_id") or "").strip()
             expected_sha = str(upload.fields.get("sha256") or req.q("sha256") or "").strip()
-            raw_bytes = upload.data
             filename = upload.filename or f"{pack_id}.zip"
+            if spool_path is not None:
+                res = await asyncio.to_thread(
+                    ctx.service.import_expansion_pack_file,
+                    pack_id=pack_id,
+                    zip_path=spool_path,
+                    filename=filename,
+                    expected_sha256=expected_sha,
+                )
+                return ok(res)
+            raw_bytes = upload.data or b""
         else:
             payload = await req.json()
             pack_id = str(payload.get("pack_id") or req.q("pack_id") or "").strip()
@@ -1347,6 +1366,12 @@ async def packs_import(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         return err(str(exc), 400)
     except Exception as exc:
         return err(f"离线导入拓展包失败：{exc}", 400)
+    finally:
+        if spool_path is not None:
+            try:
+                spool_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 @route_handler("packs_uninstall")
@@ -1386,8 +1411,7 @@ async def packs_file_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         }
         if req.if_none_match(etag):
             return empty(304, headers=headers)
-        raw = await asyncio.to_thread(fpath.read_bytes)
-        return cached_binary(req, raw, ctype, etag, cache_control="public, max-age=3600")
+        return file_result(fpath, headers=headers)
     except PermissionError as exc:
         return err(str(exc), 403)
     except ValueError as exc:

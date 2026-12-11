@@ -9,6 +9,7 @@
  * 3. 为地图照片钉提供优雅 `onerror` 回退，彻底告别破损 `<img>` 图标。
  */
 
+import { resolvePluginAssetUrl } from "./android-bridge-helpers.js";
 import { navigateToMemoryGalaxy } from "./ecosystem-bridge.js";
 import { createImeGuard } from "./ime-guard.js";
 
@@ -55,6 +56,9 @@ export function resolvePhotoSrc(pin, apiClientObj = null) {
   const isSandbox = Boolean(apiClientObj?.isDashboardHost);
   if (isSandbox) {
     return /^https?:\/\//i.test(rawRef) ? rawRef : "";
+  }
+  if (/^(?:\.?\/)?(?:api|assets)\//i.test(rawRef) && typeof window !== "undefined" && /^https?:/i.test(window.location?.protocol || window.location?.href || "")) {
+    return resolvePluginAssetUrl(rawRef, window);
   }
   return rawRef;
 }

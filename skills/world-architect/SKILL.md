@@ -1,11 +1,16 @@
 ---
 name: world-architect
-description: 陪伴地图（astrbot_plugin_map_companion）世界架构师与 M3 共创技能：私聊默认启用 5 核心 + 1 统一共创入口（map_cocreate_draft），覆盖空间视野、原子房间共创、L1 便签与故事线、L2 WCAG 主题配色与氛围粒子、L3 安全小组件与温柔小机关及 16 个可独立开关工具（日常聊天直接调用工具即可，无需开启 Computer Use）。
+description: 陪伴地图（astrbot_plugin_map_companion）世界架构师与共创技能：聚合为 3 个高内聚域工具（map_observe、map_room_studio、map_world_edit），较旧 16 工具大幅削减 ~78% 工具定义 Token 并保持 KV-Cache 前缀恒定，100% 保留空间视野、原子房间共创、L1/L2/L3 提案回滚、多站通勤、世界构筑与场景绘图能力（日常聊天直接调用工具，无需开启 Computer Use）。
 ---
 
-# 世界架构师与空间共创技能 · World Architect (v1.0.0-beta.4)
+# 世界架构师与空间共创技能 · World Architect (v1.0.0)
 
-> **零配置说明**：日常对话请直接调用已注册的 `map_*` 工具（复杂配方可调用 `map_cocreate_draft(action="help", topic=...)` 按需拉取），**无需**开启 AstrBot Computer Use 或读取本地文件；本文件同时面向已开启沙箱/本地权限的管理员与外部 Coding Agent。
+> **零配置 3 域精简工具架构**：
+> - **`map_observe`**（只读 · 群聊安全）：`action = look | check | itinerary | memories | album`
+> - **`map_room_studio`**（仅私聊）：`action = move | plan_itinerary | cobuild | edit_indoor | design_floorplan | cocreate_draft | generate_scene_art`
+> - **`map_world_edit`**（仅私聊）：`action = create_world | apply_template | add_landmark | manage_place_or_route | manage_wishlist | pin_memory | generate_illustrated_map`
+>
+> 日常对话直接调用以上 3 个域工具即可（复杂共创配方可调用 `map_room_studio(action="cocreate_draft", params_json='{"sub_action":"help","topic":"..."}')` 按需拉取），**无需**开启 AstrBot Computer Use 或读取本地文件。
 
 当用户希望在对话中**让你看看现在房间/地图什么样、一起粉刷墙面地板或布置 2D 室内多楼层房间、把房间记忆或照片钉在地图上、查询周边地标/天气/距离、切换 7 套世界模板、规划多站自主行程、真实通勤出发或步入房间、绘制此刻场景插画**时，请严格遵循本指南自然地调用对应工具。
 

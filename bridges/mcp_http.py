@@ -27,102 +27,70 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "astrbot-map-companion"
 MCP_SERVER_VERSION = "1.1.0-m3"
 
-# Canonical 5+1 core tools exposed over external MCP (sorted alphabetically for deterministic caching)
+# Canonical 3 high-cohesion domain tools exposed over external MCP (sorted alphabetically for deterministic caching)
 MCP_CORE_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     {
-        "name": "map_check_world",
-        "description": "零冗余查询当前世界周边地标、路线距离、实时天气、此地回忆或旅途相册。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "可选搜索关键词"},
-                "mode": {
-                    "type": "string",
-                    "description": "查询模式：nearby | route | weather | memories | album",
-                    "enum": ["nearby", "route", "weather", "memories", "album"],
-                },
-            },
-        },
-    },
-    {
-        "name": "map_cobuild_room",
-        "description": "与用户非破坏性原子共创 2D 室内房间（摆放/移动/旋转/移除家具、灯光、风格、粉刷墙地，含审批门控）。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "operations_json": {"type": "string", "description": "原子操作 JSON 数组字符串"},
-                "room_id": {"type": "string", "description": "目标房间 ID（可选）"},
-                "place_id": {"type": "string", "description": "目标地标 ID（可选）"},
-                "narration": {"type": "string", "description": "共创旁白（可选）"},
-                "user_approved": {"type": "boolean", "description": "用户是否已确认大改（默认 false）"},
-            },
-            "required": ["operations_json"],
-        },
-    },
-    {
-        "name": "map_cocreate_draft",
-        "description": "统一地图共创与进阶工坊入口：按需查配方(help)、提交 L1 便签/故事线、L2 主题/氛围、L3 小组件/规则提案、时光机回滚或蓝图导出。",
+        "name": "map_observe",
+        "description": "只读观察陪伴地图与室内空间：环顾实景与可选 JPEG 画面(look)、查周边地标/路线/天气(check)、查行程(itinerary)与回忆相册(memories|album)。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "description": "动作：help | state | propose | rollback | list_proposals | export_blueprint | import_blueprint | world_studio",
+                    "description": "look | check | itinerary | memories | album",
+                    "enum": ["look", "check", "itinerary", "memories", "album"],
                 },
-                "domain": {
-                    "type": "string",
-                    "description": "领域：sticky_note | story_route | theme | atmosphere | widget | rule | bundle | apply_template | create_world | add_landmark | plan_itinerary | wishlist",
-                },
-                "patch_json": {"type": "string", "description": "JSON 补丁或参数对象字符串"},
-                "topic": {"type": "string", "description": "action=help 时的专题名"},
-                "base_rev": {"type": "integer", "description": "可选乐观锁版本号"},
-                "title": {"type": "string", "description": "提案标题（可选）"},
-                "narration": {"type": "string", "description": "给用户的共创说明（可选）"},
-                "user_approved": {"type": "boolean", "description": "用户已明确确认时传 true"},
-            },
-            "required": ["action"],
-        },
-    },
-    {
-        "name": "map_look_around",
-        "description": "环顾当前房间灯光/摆设/墙地材质、周边地标、天气与可选实时画面 JPEG。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "target": {"type": "string", "description": "auto | room | map | both"},
-                "include_image": {"type": "boolean", "description": "是否附带 JPEG 画面（默认 true）"},
+                "query": {"type": "string", "description": "可选关键词或 check 模式(nearby|route|weather|memories|album)"},
+                "target": {"type": "string", "description": "look 目标：auto | room | map | both"},
+                "include_image": {"type": "boolean", "description": "look 模式是否附带 JPEG 画面（默认 true）"},
                 "place_id": {"type": "string", "description": "可选地标 ID"},
                 "room_id": {"type": "string", "description": "可选房间 ID"},
             },
         },
     },
     {
-        "name": "map_move_to_place",
-        "description": "发起前往指定地标的真实通勤动画，或自然步入当前居所的指定室内房间。",
+        "name": "map_room_studio",
+        "description": "伙伴通勤/进房、多站行程、原子房间共创、户型改造与 L1-L3 共创提案/回滚的统一工作室工具。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "place_name": {"type": "string", "description": "目的地标名称"},
-                "place_id": {"type": "string", "description": "目的地标 ID"},
-                "room_id": {"type": "string", "description": "目标室内房间 ID"},
-                "room_name": {"type": "string", "description": "目标室内房间名称"},
-                "transit_mode": {"type": "string", "description": "walk | bike | transit | drive | train | flight"},
-                "activity": {"type": "string", "description": "出行或活动文案"},
+                "action": {
+                    "type": "string",
+                    "description": "move | plan_itinerary | cobuild | edit_indoor | design_floorplan | cocreate_draft",
+                    "enum": ["move", "plan_itinerary", "cobuild", "edit_indoor", "design_floorplan", "cocreate_draft"],
+                },
+                "params_json": {"type": "string", "description": "对应动作的 JSON 参数对象字符串"},
+                "place_id": {"type": "string", "description": "目标地标 ID（可选）"},
+                "room_id": {"type": "string", "description": "目标房间 ID（可选）"},
+                "narration": {"type": "string", "description": "共创旁白（可选）"},
+                "user_approved": {"type": "boolean", "description": "用户是否已确认大改（默认 false）"},
             },
+            "required": ["action"],
         },
     },
     {
-        "name": "map_pin_memory",
-        "description": "在当前地点或房间封存回忆胶囊或钉上留影照片。",
+        "name": "map_world_edit",
+        "description": "世界构建、模板切换、地标路网编辑、共同愿望清单与回忆/照片钉封存工具。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "description": "memory | photo_pin"},
-                "title": {"type": "string", "description": "标题或配文"},
-                "content": {"type": "string", "description": "回忆正文"},
+                "action": {
+                    "type": "string",
+                    "description": "create_world | apply_template | add_landmark | manage_place_or_route | manage_wishlist | pin_memory",
+                    "enum": [
+                        "create_world",
+                        "apply_template",
+                        "add_landmark",
+                        "manage_place_or_route",
+                        "manage_wishlist",
+                        "pin_memory",
+                    ],
+                },
+                "params_json": {"type": "string", "description": "对应动作的 JSON 参数对象字符串"},
                 "place_id": {"type": "string", "description": "目标地标 ID（可选）"},
                 "room_id": {"type": "string", "description": "目标房间 ID（可选）"},
             },
+            "required": ["action"],
         },
     },
 )
@@ -189,9 +157,141 @@ def _rpc_err(req_id: Any, code: int, message: str, data: Any = None) -> dict[str
 
 
 async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) -> dict[str, Any]:
-    """Execute one canonical core tool in authenticated owner scope."""
+    """Execute one canonical 3-domain tool (or backward-compatible legacy alias) in owner scope."""
     tool_name = str(name or "").strip()
     params = dict(args or {})
+
+    def _parse_params_json(raw: Any) -> dict[str, Any]:
+        if isinstance(raw, Mapping):
+            return dict(raw)
+        text = str(raw or "").strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+            if isinstance(parsed, list):
+                return {"operations": parsed}
+        except Exception:
+            pass
+        return {}
+
+    if tool_name == "map_observe":
+        act = str(params.get("action") or "look").strip().lower()
+        if act in ("look", "look_around"):
+            return await _dispatch_tool_call(service, "map_look_around", params)
+        if act == "itinerary":
+            summary = await service.build_text_summary(scope="private")
+            out = {
+                "world_name": summary.get("world_name", ""),
+                "place_name": summary.get("place_name", ""),
+                "activity": summary.get("activity", ""),
+                "transit": summary.get("transit"),
+                "itinerary": summary.get("itinerary") or [],
+            }
+            return {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
+        if act in ("memories", "album", "nearby", "route", "weather"):
+            return await _dispatch_tool_call(service, "map_check_world", {"query": params.get("query", ""), "mode": act})
+        q_raw = str(params.get("query") or "").strip()
+        q_low = q_raw.lower()
+        mode = q_low if q_low in ("nearby", "route", "weather", "memories", "album") else "nearby"
+        eff_q = "" if q_low == mode else q_raw
+        return await _dispatch_tool_call(service, "map_check_world", {"query": eff_q, "mode": mode})
+
+    if tool_name == "map_room_studio":
+        act = str(params.get("action") or "move").strip().lower()
+        sub = _parse_params_json(params.get("params_json"))
+        merged = {**sub}
+        for k in ("place_id", "room_id", "narration", "user_approved"):
+            if params.get(k) not in (None, ""):
+                merged.setdefault(k, params[k])
+        if act == "move":
+            return await _dispatch_tool_call(service, "map_move_to_place", merged)
+        if act == "cobuild":
+            ops = merged.get("operations_json")
+            if ops is None and "operations" in merged:
+                ops = json.dumps(merged["operations"], ensure_ascii=False)
+            merged["operations_json"] = str(ops or "[]")
+            return await _dispatch_tool_call(service, "map_cobuild_room", merged)
+        if act == "cocreate_draft":
+            draft_params = dict(merged)
+            if "sub_action" in draft_params and "action" not in draft_params:
+                draft_params["action"] = draft_params.pop("sub_action")
+            draft_params.setdefault("action", "help")
+            return await _dispatch_tool_call(service, "map_cocreate_draft", draft_params)
+        if act == "plan_itinerary":
+            if bool(merged.get("clear_only", False)):
+                res = await asyncio.to_thread(service.cancel_itinerary, {})
+            else:
+                legs = merged.get("legs_json", merged.get("legs", "[]"))
+                res = await service.plan_itinerary({"legs": legs, "source": "mcp"})
+            return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
+        if act == "edit_indoor":
+            res = await service.update_indoor_space(merged)
+            return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
+        if act == "design_floorplan":
+            res = await service.design_indoor_floorplan(
+                space_name=str(merged.get("space_name") or merged.get("name") or "室内空间"),
+                rooms_spec=merged.get("rooms_json", merged.get("rooms", "[]")),
+                description=str(merged.get("description") or ""),
+                place_id=str(merged.get("place_id") or "").strip() or None,
+                place_name=str(merged.get("place_name") or "").strip() or None,
+                designed_by="character",
+            )
+            return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
+        return {"content": [{"type": "text", "text": f"Unsupported map_room_studio action: {act}"}], "isError": True}
+
+    if tool_name == "map_world_edit":
+        act = str(params.get("action") or "pin_memory").strip().lower()
+        sub = _parse_params_json(params.get("params_json"))
+        merged = {**sub}
+        for k in ("place_id", "room_id"):
+            if params.get(k) not in (None, ""):
+                merged.setdefault(k, params[k])
+        if act == "pin_memory":
+            return await _dispatch_tool_call(service, "map_pin_memory", merged)
+        if act == "apply_template":
+            res = await service.apply_world_template({"template_id": str(merged.get("template_id") or "")})
+            return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
+        if act == "create_world":
+            res = await service.build_world_from_prompt(merged)
+            return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
+        if act == "add_landmark":
+            res = await service.add_landmark(
+                name=str(merged.get("name") or ""),
+                city=str(merged.get("city") or ""),
+                lat=float(merged.get("lat") or 0.0),
+                lng=float(merged.get("lng") or 0.0),
+                category=str(merged.get("category") or "landmark"),
+                description=str(merged.get("description") or ""),
+            )
+            return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
+        if act == "manage_place_or_route":
+            sub_act = str(merged.get("sub_action") or merged.get("op") or merged.get("action") or "update_place").strip().lower()
+            if sub_act == "delete_place":
+                res = await asyncio.to_thread(service.delete_place, merged)
+            elif sub_act == "upsert_edge":
+                res = await asyncio.to_thread(service.upsert_edge, merged)
+            else:
+                res = await asyncio.to_thread(service.upsert_place, merged)
+            return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
+        if act == "manage_wishlist":
+            sub_act = str(merged.get("sub_action") or merged.get("op") or merged.get("action") or "list").strip().lower()
+            res = await asyncio.to_thread(
+                service.manage_wishlist,
+                {
+                    "action": sub_act,
+                    "name": str(merged.get("place_name") or merged.get("name") or ""),
+                    "place_id": str(merged.get("place_id") or ""),
+                    "city": str(merged.get("city") or ""),
+                    "note": str(merged.get("note") or ""),
+                    "added_by": "role",
+                    "scope": "private",
+                },
+            )
+            return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": not bool(res.get("ok", True))}
+        return {"content": [{"type": "text", "text": f"Unsupported map_world_edit action: {act}"}], "isError": True}
 
     if tool_name == "map_look_around":
         res = await service.look_around(

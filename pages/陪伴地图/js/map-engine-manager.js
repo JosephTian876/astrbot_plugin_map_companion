@@ -6,7 +6,7 @@
 import { apiClient, createConcurrencySemaphore, resolveSafeAvatarSrc } from "./api-client.js";
 import { resolveTileStyleTheme } from "./ecosystem-bridge.js";
 import { MapTier0Canvas } from "./map-tier0-canvas.js";
-import { safeStorageGet, safeStorageSet } from "./state-store.js";
+import { safeStorageGet, safeStorageSet, resolveUserFocusLatLng } from "./state-store.js";
 import {
   applyZoomMarkerVisibility, attachGoogleEarthControls, buildClientClassicStyle,
   buildClientNightStyle, buildClientSentinel2Style, buildPhotorealistic3dSheet,
@@ -199,6 +199,7 @@ export class MapEngineManager {
   }
   _handleWebglContextLost() { this._interaction?.reset?.(); this._webglRecovery?.onContextLost?.(); }
   _handleWebglContextRestored() { this._webglRecovery?.onContextRestored?.(); }
+  _reapplyStyleAfterRestore() { if (!this.mlMap || this._webglContextLost || !this._lastStyleObj) return false; try { this._safeSetStyle(this._lastStyleObj); return true; } catch (_) { return false; } }
   _rebuildMapLibreInstance(opts = {}) { return this._webglRecovery?.rebuildInstance?.(opts); }
   _teardownMapLibreForRebuild() { this._detachEnginePerf(); teardownMapLibreInstance(this, detachGraticuleOverlay); }
   _detachEnginePerf() { this._interaction?.destroy?.(); this._interaction = null; this._springWheel?.uninstall?.(); this._springWheel = null; this._tileRetry?.destroy?.(); this._tileRetry = null; }
@@ -332,6 +333,7 @@ export class MapEngineManager {
       this._gpuBudget = budget;
       configureMapLibreWorkerPool(window.maplibregl, { budget });
       const effectiveStyle = isFlat ? sanitizeStyleForFlatTier(styleObj) : styleObj;
+      this._lastStyleObj = styleObj; this._everStyleLoaded = false;
       try { window.maplibregl?.setMaxParallelImageRequests?.(budget.maxParallelImageRequests); } catch (_) {}
       const mapOpts = {
         container: this.dom.slotTier1, style: effectiveStyle, center: [startLng, startLat],
@@ -375,7 +377,7 @@ export class MapEngineManager {
           const zBucket = zoom < 10.5 ? Math.floor(zoom * 2) : -1;
           if (showLandmarks !== this._lastShowLandmarks || (zoom < 10.5 && zBucket !== this._lastMarkerZoomBucket)) {
             this._lastShowLandmarks = showLandmarks; this._lastMarkerZoomBucket = zBucket;
-            applyZoomMarkerVisibility(map, this.mlLandmarkEntries, this.mlCityEntries, { roleMarker: this.mlRoleMarker, userMarker: this.mlUserMarker, selectedPlaceId: this.state?.selectedPlaceId });
+            applyZoomMarkerVisibility(map, this.mlLandmarkEntries, this.mlCityEntries, { roleMarker: this.mlRoleMarker, userMarker: this.mlUserMarker, selectedPlaceId: this.state?.selectedPlaceId, editMode: Boolean(this.state?.workshopEditMode) });
           }
         },
       });
@@ -445,7 +447,7 @@ export class MapEngineManager {
         if (this._webglContextLost || !isMapStyleAlive(map)) return;
         const flat = this.renderTier === "flat";
         try { map.setProjection?.({ type: flat ? "mercator" : "globe" }); } catch (_) {}
-        this.mlReady = true; this._terrainArcsSynced = false;
+        this.mlReady = true; this._everStyleLoaded = true; this._terrainArcsSynced = false;
         if (!flat && !this._offlineGlobeActive) { this._ensureTerrainAndHillshade(); this._ensureWeatherOverlay(); }
         this._applyLabelsVisibility();
         this._ensureMapLibreVectorLayers();
@@ -459,7 +461,7 @@ export class MapEngineManager {
         const perfV = this._perfTuningValues || (typeof window !== "undefined" ? window.__MC_PERF_TUNING__?.values : null); if (perfV) this.applyPerformanceTuning(perfV, this._perfTuningSnapshot);
         this._syncHud();
         this._lastShowLandmarks = null; this._lastMarkerZoomBucket = null;
-        applyZoomMarkerVisibility(map, this.mlLandmarkEntries, this.mlCityEntries, { roleMarker: this.mlRoleMarker, userMarker: this.mlUserMarker, selectedPlaceId: this.state?.selectedPlaceId });
+        applyZoomMarkerVisibility(map, this.mlLandmarkEntries, this.mlCityEntries, { roleMarker: this.mlRoleMarker, userMarker: this.mlUserMarker, selectedPlaceId: this.state?.selectedPlaceId, editMode: Boolean(this.state?.workshopEditMode) });
         this._dismissBootVeil(false);
         this._webglRecovery?.onStyleLoadAfterRecovery?.(map);
       });
@@ -525,7 +527,7 @@ export class MapEngineManager {
 
   _safeSetStyle(styleObj) {
     if (!this.mlMap || !styleObj || this._webglContextLost) return;
-    deduplicateStyleDemSources(styleObj);
+    this._lastStyleObj = styleObj; deduplicateStyleDemSources(styleObj);
     try { this.mlMap.setTerrain?.(null); } catch (_) {}
     this._terrainMemo = { key: "off" }; this.mlReady = false; this._streamTotal = 0; this._streamLoaded = 0;
     this.geHud?.updateStreamProgress?.(100, { overseas: isOverseasBasemapActive(this._basemapCtx()) });
@@ -686,15 +688,13 @@ export class MapEngineManager {
   }
 
   cinematicTargetOrbit() {
-    const isGroup = this.state?.scope === "group";
-    const live = isGroup ? null : this.state?.user_live_context?.location;
-    const home = isGroup ? null : this.state?.user_home;
+    const focus = resolveUserFocusLatLng(this.state);
     const snap = this.state?.scene_snapshot;
-    const lat = Number(live?.available ? live.lat : home?.lat ?? snap?.latitude);
-    const lng = Number(live?.available ? live.lng : home?.lng ?? snap?.longitude);
+    const lat = focus ? focus.lat : Number(snap?.latitude);
+    const lng = focus ? focus.lng : Number(snap?.longitude);
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-    const label = live?.available ? live.display_label || live.city || "我的位置" : home?.city || snap?.place_name || "";
-    return this.cinematicCam.cinematicTargetOrbit({ lat, lng, zoom: live?.available ? 15.2 : 14.6, label });
+    const label = focus ? focus.label : snap?.place_name || "";
+    return this.cinematicCam.cinematicTargetOrbit({ lat, lng, zoom: focus?.isLive ? 15.2 : 14.6, label });
   }
 
   cinematicCompanionSwoop() {
@@ -847,11 +847,11 @@ export class MapEngineManager {
   _syncChineseGlobalLabels() {}
   _swapToFallbackLabels() {
     if (!this.mlMap || !this.mlReady) return;
-    attachFallbackLabelsLayer(this.mlMap, { layerMode: this.currentLayerMode, labelsEnabled: this.labelsEnabled, tpl: (s) => rewriteSingleUrl(`/api/tiles/${s}/{z}/{x}/{y}`, apiClient.isDashboardHost) });
+    attachFallbackLabelsLayer(this.mlMap, { layerMode: this.currentLayerMode, labelsEnabled: this.labelsEnabled, tpl: (s) => rewriteSingleUrl(`/api/tiles/${s}/{z}/{x}/{y}`, apiClient.isDashboardHost, apiClient.directLoopbackBase) });
   }
   _ensureWeatherOverlay() {
     if (!this.mlMap || !this.mlReady) return;
-    syncWeatherOverlayLayers(this.mlMap, this.cloudsEnabled, (s) => rewriteSingleUrl(`/api/tiles/${s}/{z}/{x}/{y}`, apiClient.isDashboardHost));
+    syncWeatherOverlayLayers(this.mlMap, this.cloudsEnabled, (s) => rewriteSingleUrl(`/api/tiles/${s}/{z}/{x}/{y}`, apiClient.isDashboardHost, apiClient.directLoopbackBase));
   }
   toggleWeatherClouds(forceValue = null) {
     this.cloudsEnabled = forceValue === null ? !this.cloudsEnabled : Boolean(forceValue);
@@ -1068,6 +1068,7 @@ export class MapEngineManager {
         onSelectPlace: (p) => this.callbacks.onSelectPlace?.(p),
         onFlyTo: (la, ln, zm) => this.flyTo(la, ln, zm),
         onOpenPhoto: (pin) => this.callbacks.onOpenPhoto?.(pin),
+        onMovePlace: (p, coords) => this.callbacks.onMovePlace?.(p, coords),
       }
     );
     this._mlMarkerMap = reconciled.map;
@@ -1086,7 +1087,7 @@ export class MapEngineManager {
       state: this.state, snap, markerClass: "mc-ml-user-marker",
       onFlyTo: (la, ln, zm) => this.flyTo(la, ln, zm),
     });
-    applyZoomMarkerVisibility(map, this.mlLandmarkEntries, this.mlCityEntries, { roleMarker: this.mlRoleMarker, userMarker: this.mlUserMarker, selectedPlaceId: this.state?.selectedPlaceId });
+    applyZoomMarkerVisibility(map, this.mlLandmarkEntries, this.mlCityEntries, { roleMarker: this.mlRoleMarker, userMarker: this.mlUserMarker, selectedPlaceId: this.state?.selectedPlaceId, editMode: Boolean(this.state?.workshopEditMode) });
   }
 
   // ==================== 国内直连 & 照片级 3D 实景 ====================
