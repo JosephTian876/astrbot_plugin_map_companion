@@ -19,6 +19,24 @@ function isLoopbackHost(hostname) {
   return Boolean(clean && (LOOPBACK_HOSTS.has(clean) || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)));
 }
 
+/**
+ * 判断当前文档是否处于浏览器不透明沙盒源（如 AstrBot `sandbox="allow-scripts"` 无 `allow-same-origin`，
+ * `window.origin === "null"` 或 `location.origin === "null"`，以及 `file:`/`data:`）。
+ * 此类环境下浏览器 `fetch` 固定发送 `Origin: null`，独立 `:18768` 服务出于安全策略严格拒绝 `Origin: null`，
+ * 直接跳过跨域探测可彻底消除 Chromium 控制台 CORS 报错并避免无谓等待，同时无缝走 12ms 批量桥接通道。
+ */
+export function isOpaqueSandboxOrigin({
+  locationObj = typeof window !== "undefined" ? window.location : null,
+  windowOrigin = typeof window !== "undefined" ? window.origin : undefined,
+} = {}) {
+  const winOrig = String(windowOrigin ?? "").trim().toLowerCase();
+  const locOrig = String(locationObj?.origin ?? "").trim().toLowerCase();
+  if (winOrig === "null" || locOrig === "null") return true;
+  const locProto = String(locationObj?.protocol || "").trim().toLowerCase();
+  if (locProto === "file:" || locProto === "data:") return true;
+  return false;
+}
+
 export const MAX_BRIDGE_CONCURRENT = 16;
 export const MAX_BATCH_INFLIGHT = 4;
 export const MAX_BATCH_ITEMS = 12;
@@ -34,7 +52,8 @@ export function decodeBridgeBase64(b64) {
 
 /**
  * 静默探测本机独立二进制服务 `http://127.0.0.1:${standalonePort}/health`（CORS, credentials: omit）。
- * 严格避免在远程 HTTPS 宿主中触发混合内容告警；超时或不可达时返回空字符串 `""`。
+ * 严格避免在远程 HTTPS 宿主中触发混合内容告警，并在不透明沙盒源（`origin === "null"`）下静默跳过探测以避免 CORS 控制台报错；
+ * 超时、沙盒不透明或不可达时返回空字符串 `""`。
  */
 export async function probeDirectLoopbackBase({
   standalonePort = 18768,
@@ -42,11 +61,13 @@ export async function probeDirectLoopbackBase({
   timeoutMs = DIRECT_PROBE_TIMEOUT_MS,
   fetchImpl = typeof fetch === "function" ? fetch : null,
   locationObj = typeof window !== "undefined" ? window.location : null,
+  windowOrigin = typeof window !== "undefined" ? window.origin : undefined,
   referrer = typeof document !== "undefined" ? document.referrer : "",
 } = {}) {
   if (!standaloneEnabled || !fetchImpl) return "";
   const port = Number(standalonePort) || 18768;
   if (!Number.isFinite(port) || port <= 0 || port > 65535) return "";
+  if (isOpaqueSandboxOrigin({ locationObj, windowOrigin })) return "";
 
   const locProto = String(locationObj?.protocol || "").toLowerCase();
   const locHost = String(locationObj?.hostname || "").trim();

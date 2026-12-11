@@ -118,6 +118,17 @@ async def test_loopback_auto_cookie_bootstrap_and_cross_site_isolation() -> None
                 assert r_sse_evil.status == 403
                 assert r_sse_evil.headers.get("Access-Control-Allow-Origin") is None
 
+                # Opaque sandbox Origin: null MUST remain strictly untrusted (prevents sandboxed-iframe localhost bypass)
+                r_opt_null = await client.options("/health", headers={"Origin": "null"})
+                assert r_opt_null.status == 403
+                assert r_opt_null.headers.get("Access-Control-Allow-Origin") is None
+                r_health_null = await client.get("/health", headers={"Origin": "null"})
+                assert r_health_null.status == 200
+                assert r_health_null.headers.get("Access-Control-Allow-Origin") is None
+                r_api_null = await client.get("/api/bootstrap", headers={"Origin": "null"})
+                assert r_api_null.status == 403
+                assert r_api_null.headers.get("Access-Control-Allow-Origin") is None
+
                 # 3. Configured Dashboard origin & loopback Dashboard origin are allowlisted (incl. Sec-Fetch-Site: cross-site); PNA ONLY on /health
                 dash_origin = "https://dashboard.example.net"
                 r_opt_dash = await client.options(
