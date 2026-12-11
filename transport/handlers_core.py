@@ -172,8 +172,14 @@ def _state_revision_signature(
     mood_epoch = int(getattr(cb, "_mood_cache_epoch", 0) or 0) if cb is not None else 0
     snap_epoch = int(getattr(cb, "_snapshot_cache_epoch", 0) or 0) if cb is not None else 0
     cb_conn = bool(getattr(cb, "is_connected", False)) if cb is not None else False
+    live_dev_rev = int(getattr(svc, "_live_device_revision", 0) or 0)
     live_ctx = getattr(svc, "_live_user_context", None)
-    live_ts = str(live_ctx.get("updated_at") or "") if isinstance(live_ctx, dict) else ""
+    live_ts = (
+        str(live_ctx.get("observed_at") or live_ctx.get("updated_at") or "")
+        if isinstance(live_ctx, dict)
+        else ""
+    )
+    live_ts = f"{live_dev_rev}:{live_ts}"
     sse_seq = int(getattr(getattr(svc, "sse_hub", None), "latest_seq", 0) or 0)
     art_sig = ""
     try:

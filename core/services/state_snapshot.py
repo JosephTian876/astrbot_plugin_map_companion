@@ -49,25 +49,38 @@ class StateSnapshotMixin(MapServiceBase):
         eff_tz: str,
         companion_snapshot: Mapping[str, Any] | None = None,
         now_utc: datetime | None = None,
+        allow_cached_host: bool = False,
     ) -> WeatherInfo | None:
         """Prefer fresh, city-matched host weather snapshot (<= 90 min station TTL) for 100% dual-end consistency."""
-        if world.mode != "real" or not isinstance(companion_snapshot, Mapping):
+        if world.mode != "real":
             return None
-        host_w = companion_snapshot.get("weather")
-        if not isinstance(host_w, Mapping) or not host_w:
-            return None
+        cache = getattr(self, "_cached_host_weather_by_place", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._cached_host_weather_by_place = cache
         raw_def_city = getattr(world, "default_city", None)
         home_city_name = (
             str(raw_def_city.get("name") or "").strip()
             if isinstance(raw_def_city, Mapping)
             else str(raw_def_city or "").strip()
         )
+        cache_key = f"{world.world_id}:{place.city or place.place_id}:{eff_tz}"
+        host_w = companion_snapshot.get("weather") if isinstance(companion_snapshot, Mapping) else None
+        if not isinstance(host_w, Mapping) or not host_w:
+            if allow_cached_host:
+                cached_entry = cache.get(cache_key)
+                if isinstance(cached_entry, tuple) and len(cached_entry) == 2:
+                    cached_ts, cached_w = cached_entry
+                    import time as _time
+                    if (_time.monotonic() - float(cached_ts)) <= 5400.0 and isinstance(cached_w, WeatherInfo):
+                        return cached_w
+            return None
         is_home_city = bool(
             (place.kind or "").strip().lower() == "home"
             or (place.fog_state or "").strip().lower() == "home"
             or (place.city and home_city_name and place.city.strip().lower() == home_city_name.lower())
         )
-        return weather_info_from_host_snapshot(
+        resolved = weather_info_from_host_snapshot(
             host_w,
             place_city=place.city,
             place_name=place.name,
@@ -79,6 +92,10 @@ class StateSnapshotMixin(MapServiceBase):
             now_utc=now_utc,
             max_age_seconds=5400.0,
         )
+        if resolved is not None:
+            import time as _time
+            cache[cache_key] = (_time.monotonic(), resolved)
+        return resolved
 
     def _build_snapshot_sync(
         self,
@@ -110,6 +127,7 @@ class StateSnapshotMixin(MapServiceBase):
                 eff_tz=eff_tz,
                 companion_snapshot=comp_snap,
                 now_utc=now_utc,
+                allow_cached_host=skip_host_reentry,
             )
             or self.weather_service.get_weather_sync(
                 lat=place.lat,

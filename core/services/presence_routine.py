@@ -445,6 +445,16 @@ class PresenceRoutineMixin(MapServiceBase):
             self._schedule_broadcast("scene_update", {"presence": updated_sleep.to_dict(), "scene_snapshot": snap.to_dict()})
             return {"updated": True, "reason": "sleep_lock", "place_id": target_place.place_id, "room_id": target_room_id or ""}
 
+        # Release stale persisted "安静睡眠中" label immediately when biological SSOT confirms awake
+        if presence.activity == "安静睡眠中":
+            presence = replace(
+                presence,
+                activity="刚醒来整理精神",
+                status_line=f"刚在{current_place.name}醒来，准备开始新时段。",
+                updated_at=utc_now_iso(),
+            )
+            self.storage.upsert_presence(presence)
+
         if presence.co_present or self.living_routine.is_manual_override_active(rid):
             return {"updated": False, "reason": "guarded"}
 

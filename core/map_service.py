@@ -855,7 +855,17 @@ class MapCompanionService(
     _OPAQUE_COMPANION_ROLE_RE = re.compile(r"^role-(?:[0-9a-zA-Z]+-)?[0-9a-f]{6,}$")
 
     def _primary_role_id(self) -> str:
-        return str(self.config.get("default_role_id") or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
+        configured = str(self.config.get("default_role_id") or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
+        storage = getattr(self, "storage", None)
+        if storage is not None:
+            try:
+                if not storage.list_worlds(configured):
+                    owners = {w.role_id for w in storage.list_worlds() if w.role_id}
+                    if len(owners) == 1:
+                        return next(iter(owners))
+            except Exception:
+                pass
+        return configured
 
     def _role_aliases(self) -> dict[str, str]:
         raw = self.storage.get_setting(self._ROLE_ALIASES_SETTING_KEY, {})

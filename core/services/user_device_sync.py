@@ -441,45 +441,95 @@ class UserDeviceSyncService(MapServiceBase):
                 out.append((uid, dict(rec)))
         return out
 
-    def _resolve_owner_view_user_id(self) -> str | None:
-        """Resolve whose phone location the default owner view shows when no ``user_id`` is bound.
+    def _resolve_owner_view_scope(self) -> tuple[str, str] | None:
+        """Resolve a fallback ``(user_id, role_key)`` scope for owner-private device reads.
 
-        Only applies when the bound scope has an empty ``user_id`` AND holds no location state
-        of its own (live, persisted or revoked). The freshest per-user record of the SAME role
-        key wins (in-memory first, then SQLite). Explicit ``user_id`` callers never fall back,
-        so per-user isolation is untouched.
+        Preserves strict per-user and explicit per-role isolation while ensuring role-agnostic
+        phone telemetry (pushed by ``device.context_updated`` with ``user_id`` and no ``role_id``,
+        stored under ``(user_id, "")``) remains visible across migrated/secondary roles:
+
+        1. If the bound ``(uid, role_key)`` already has its own state (live, persisted or revoked),
+           never rebind (preserves explicit per-role overrides & per-role revocations).
+        2. If ``uid`` is explicit and ``role_key`` is non-empty, fall back ONLY to ``(uid, "")``
+           when that same user's role-agnostic phone scope is non-revoked and has state (never
+           leaks across different users).
+        3. If ``uid`` is empty (default owner view), prefer the freshest non-revoked per-user
+           record of the SAME ``role_key``; if none exist and ``role_key`` is non-empty, fall
+           back to the role-agnostic ``""`` phone bucket (``("", "")`` or freshest non-revoked
+           ``(s_uid, "")`` in memory or SQLite).
         """
         uid, role_key = current_scope()
-        if uid or self._scope_has_own_location_state():
+        if self._scope_has_own_location_state():
             return None
         states = getattr(self, "_user_device_states", None) or {}
-        revoked = {s_uid for (s_uid, s_rkey), st in states.items() if s_rkey == role_key and st.last_location_revoked}
-        best_uid, best_ts = "", -1.0
-        for (s_uid, s_rkey), st in list(states.items()):
-            if not s_uid or s_rkey != role_key or s_uid in revoked:
-                continue
-            ctx = st.live_user_context if isinstance(st.live_user_context, dict) else {}
-            ctx_loc = ctx.get("location") if ctx.get("available") else None
-            loc = ctx_loc if isinstance(ctx_loc, Mapping) and ctx_loc.get("available") else st.last_known_user_location
-            if not ctx.get("available") and not (isinstance(loc, Mapping) and loc.get("available")):
-                continue
-            ts = max(self._location_record_ts(loc), self._finite_float(ctx.get("observed_at")) or 0.0)
-            if ts > best_ts:
-                best_uid, best_ts = s_uid, ts
-        for s_uid, rec in self._stored_user_scoped_locations(role_key):
-            ts = self._location_record_ts(rec)
-            if s_uid not in revoked and ts > best_ts:
-                best_uid, best_ts = s_uid, ts
-        return best_uid or None
+
+        def _has_live_or_persisted(target_uid: str, target_rkey: str) -> bool:
+            st = states.get((target_uid, target_rkey))
+            if st is not None:
+                if st.last_location_revoked:
+                    return False
+                ctx = st.live_user_context if isinstance(st.live_user_context, dict) else {}
+                ctx_loc = ctx.get("location") if ctx.get("available") else None
+                loc = ctx_loc if isinstance(ctx_loc, Mapping) and ctx_loc.get("available") else st.last_known_user_location
+                if ctx.get("available") or (isinstance(loc, Mapping) and loc.get("available")):
+                    return True
+            with bind_scope(target_uid, target_rkey):
+                return (not self._last_location_revoked) and (self._get_last_known_user_location() is not None)
+
+        if uid:
+            if role_key and _has_live_or_persisted(uid, ""):
+                return (uid, "")
+            return None
+
+        def _freshest_for_role(target_rkey: str) -> str | None:
+            revoked = {
+                s_uid for (s_uid, s_rkey), st in states.items() if s_rkey == target_rkey and st.last_location_revoked
+            }
+            best_uid, best_ts = "", -1.0
+            for (s_uid, s_rkey), st in list(states.items()):
+                if not s_uid or s_rkey != target_rkey or s_uid in revoked:
+                    continue
+                ctx = st.live_user_context if isinstance(st.live_user_context, dict) else {}
+                ctx_loc = ctx.get("location") if ctx.get("available") else None
+                loc = ctx_loc if isinstance(ctx_loc, Mapping) and ctx_loc.get("available") else st.last_known_user_location
+                if not ctx.get("available") and not (isinstance(loc, Mapping) and loc.get("available")):
+                    continue
+                ts = max(self._location_record_ts(loc), self._finite_float(ctx.get("observed_at")) or 0.0)
+                if ts > best_ts:
+                    best_uid, best_ts = s_uid, ts
+            for s_uid, rec in self._stored_user_scoped_locations(target_rkey):
+                ts = self._location_record_ts(rec)
+                if s_uid not in revoked and ts > best_ts:
+                    best_uid, best_ts = s_uid, ts
+            return best_uid or None
+
+        same_role_uid = _freshest_for_role(role_key)
+        if same_role_uid:
+            return (same_role_uid, role_key)
+
+        if role_key:
+            # Physical phone GPS is role-agnostic (stored under role_key == ""); surface it to
+            # migrated/secondary roles unless this role explicitly set or revoked its own location.
+            if _has_live_or_persisted("", ""):
+                return ("", "")
+            shared_uid = _freshest_for_role("")
+            if shared_uid:
+                return (shared_uid, "")
+        return None
+
+    def _resolve_owner_view_user_id(self) -> str | None:
+        """Backward-compatible wrapper returning the resolved owner ``user_id`` (if any)."""
+        resolved = self._resolve_owner_view_scope()
+        return resolved[0] if resolved and resolved[0] else None
 
     @contextmanager
     def _owner_view_scope(self) -> Iterator[None]:
-        """Rebind an unbound/empty ``user_id`` to the resolved owner for owner-private reads."""
-        owner = self._resolve_owner_view_user_id()
-        if not owner:
+        """Rebind to the resolved owner/role-agnostic phone scope for owner-private reads."""
+        resolved = self._resolve_owner_view_scope()
+        if resolved is None:
             yield
             return
-        with bind_scope(owner, None):
+        with bind_scope(resolved[0], resolved[1]):
             yield
 
     @staticmethod
@@ -892,6 +942,7 @@ class UserDeviceSyncService(MapServiceBase):
         persistence and snapshot broadcast are debounced & offloaded off the sync callback path.
         """
         now = time.time()
+        self._live_device_revision = int(getattr(self, "_live_device_revision", 0) or 0) + 1
         if snapshot is None:
             self._live_user_context = None
             self._last_known_user_location = None
@@ -1064,13 +1115,42 @@ class UserDeviceSyncService(MapServiceBase):
                     if k in addr_raw and addr_raw[k] not in (None, "")
                 }
                 addr_clean["precision"] = precision
-                city = (
+                explicit_city = (
                     str(addr_clean.get("city") or "").strip()
                     or str(raw_loc.get("city") or "").strip()
                     or str(addr_clean.get("province") or "").strip()
-                    or str(self.config.get("user_home_city") or "").strip()
-                    or DEFAULT_UNSET_CITY_LABEL
                 )
+                if explicit_city:
+                    city = explicit_city
+                else:
+                    # Never stamp a distant static home city onto live GPS coordinates from
+                    # another city while reverse-geocoding is still in flight.
+                    fallback_city = ""
+                    prev_loc = self._last_known_user_location
+                    if isinstance(prev_loc, Mapping) and prev_loc.get("available"):
+                        p_lat = self._finite_float(prev_loc.get("lat"))
+                        p_lng = self._finite_float(prev_loc.get("lng"))
+                        p_city = str(prev_loc.get("city") or "").strip()
+                        if (
+                            p_lat is not None
+                            and p_lng is not None
+                            and p_city
+                            and p_city != DEFAULT_UNSET_CITY_LABEL
+                            and haversine_km(p_lat, p_lng, wgs_lat, wgs_lng) <= 25.0
+                        ):
+                            fallback_city = p_city
+                    if not fallback_city:
+                        home_city_cfg = str(self.config.get("user_home_city") or "").strip()
+                        home_lat_cfg = self._finite_float(self.config.get("user_home_lat"))
+                        home_lng_cfg = self._finite_float(self.config.get("user_home_lng"))
+                        if home_city_cfg:
+                            if (
+                                home_lat_cfg is None
+                                or home_lng_cfg is None
+                                or haversine_km(home_lat_cfg, home_lng_cfg, wgs_lat, wgs_lng) <= 50.0
+                            ):
+                                fallback_city = home_city_cfg
+                    city = fallback_city or "实时位置"
                 if city.endswith("市") and len(city) > 2:
                     city_short = city[:-1]
                 else:
@@ -1179,7 +1259,20 @@ class UserDeviceSyncService(MapServiceBase):
         else:
             explicit_loc_unavailable = isinstance(raw_loc, Mapping) and ("available" in raw_loc) and (raw_loc.get("available") is False)
             loc_reason = str(raw_loc.get("reason") or "").strip().lower()
-            is_soft_stale_reason = loc_reason in ("expired", "location_expired", "stale", "stale_recent", "offline", "timeout")
+            is_soft_stale_reason = loc_reason in (
+                "expired",
+                "location_expired",
+                "stale",
+                "stale_recent",
+                "offline",
+                "timeout",
+                "no_recent_location",
+                "not_reported",
+                "unavailable",
+                "cold_start",
+                "mobile_gateway_disabled",
+                "user_missing",
+            )
             is_loc_revoked = (
                 loc_reason in self._LOCATION_REVOKED_REASONS
                 or (explicit_loc_unavailable and not is_soft_stale_reason)

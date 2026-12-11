@@ -588,10 +588,16 @@ def _resolve_hint_to_category(room_val: str, *, bypass_keywords: bool = False) -
     return "living", False, ""
 
 
-def _extract_host_live_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+def _extract_host_live_context(
+    snapshot: Mapping[str, Any],
+    *,
+    ignore_sleep_calendar: bool = False,
+) -> dict[str, Any]:
     """Extract authoritative CEP v1 host life context (``role_state`` + ``active_calendar_item``)."""
     rs = snapshot.get("role_state") if isinstance(snapshot.get("role_state"), Mapping) else {}
-    act_cal = snapshot.get("active_calendar_item") if isinstance(snapshot.get("active_calendar_item"), Mapping) else {}
+    raw_cal = snapshot.get("active_calendar_item") if isinstance(snapshot.get("active_calendar_item"), Mapping) else {}
+    cal_kind = str(raw_cal.get("activity_kind") or raw_cal.get("kind") or "").strip().lower()
+    act_cal = {} if (ignore_sleep_calendar and cal_kind in ("sleep", "nap", "rest_sleep")) else raw_cal
     location = str(
         rs.get("location")
         or snapshot.get("role_state_location")
@@ -600,10 +606,11 @@ def _extract_host_live_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         or ""
     ).strip()
     busy = str(rs.get("busy") or snapshot.get("role_state_busy") or "").strip()
+    rs_presence = str(rs.get("presence") or "").strip()
     cal_id = str(act_cal.get("id") or act_cal.get("slot_id") or "").strip()
     cal_title = str(act_cal.get("title") or "").strip()
     cal_detail = str(act_cal.get("detail") or "").strip()
-    cal_presence = str(act_cal.get("presence") or "").strip()
+    cal_presence = str(act_cal.get("presence") or rs_presence or "").strip()
     mood_summary = str(rs.get("mood_summary") or "").strip()
     has_structured_spatial = bool(
         str(rs.get("room_category") or "").strip()
@@ -699,7 +706,9 @@ def classify_routine_intent(
     # Extract structured enums (checking top-level, active_calendar_item, role_state, and nested schedule/activity dicts)
     nested_sched = snapshot.get("active_schedule") if isinstance(snapshot.get("active_schedule"), Mapping) else {}
     nested_act = snapshot.get("current_activity") if isinstance(snapshot.get("current_activity"), Mapping) else {}
-    nested_cal = snapshot.get("active_calendar_item") if isinstance(snapshot.get("active_calendar_item"), Mapping) else {}
+    raw_nested_cal = snapshot.get("active_calendar_item") if isinstance(snapshot.get("active_calendar_item"), Mapping) else {}
+    cal_is_stale_sleep = str(raw_nested_cal.get("activity_kind") or "").strip().lower() in ("sleep", "nap", "rest_sleep")
+    nested_cal = {} if cal_is_stale_sleep else raw_nested_cal
     nested_rs = snapshot.get("role_state") if isinstance(snapshot.get("role_state"), Mapping) else {}
 
     raw_room_hint = (
@@ -757,7 +766,7 @@ def classify_routine_intent(
                 structured=True,
             )
 
-    host_ctx = _extract_host_live_context(snapshot)
+    host_ctx = _extract_host_live_context(snapshot, ignore_sleep_calendar=True)
     h_loc = host_ctx["location"]
     h_title = host_ctx["cal_title"]
     h_presence = host_ctx["cal_presence"]
@@ -904,7 +913,7 @@ def classify_routine_intent(
             )
 
     # 3a. Authoritative CEP v1 host live context (role_state.location / busy / active_calendar_item)
-    host_ctx = _extract_host_live_context(snapshot)
+    host_ctx = _extract_host_live_context(snapshot, ignore_sleep_calendar=True)
     if host_ctx["has_signal"]:
         h_loc = host_ctx["location"]
         h_title = host_ctx["cal_title"]
