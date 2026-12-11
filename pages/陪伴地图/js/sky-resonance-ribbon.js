@@ -53,13 +53,39 @@ function getLocalHourFloat(tzName, nowDate = new Date()) {
   return null;
 }
 
-export function resolveCitySkyPhase({ lat = null, lng = null, solarPhase = "", tzName = "", nowDate = new Date() } = {}) {
-  const hint = String(solarPhase || "").trim().toLowerCase();
-  const validHints = new Set(["dawn", "morning", "afternoon", "sunset", "dusk", "night"]);
-  const elev = computeSolarElevationDeg(lat, lng, nowDate);
+const SOLAR_PHASE_HINT_ALIASES = Object.freeze({
+  dawn: "dawn",
+  morning: "morning",
+  afternoon: "afternoon",
+  golden_hour: "sunset",
+  sunset: "sunset",
+  dusk: "dusk",
+  twilight: "dusk",
+  blue_hour: "dusk",
+  night: "night",
+});
+
+export function resolveCitySkyPhase({
+  lat = null,
+  lng = null,
+  solarPhase = "",
+  tzName = "",
+  timezoneMode = "",
+  followUser = false,
+  fallbackPhase = "",
+  nowDate = new Date(),
+} = {}) {
+  const rawHint = String(solarPhase || "").trim().toLowerCase();
+  const hint = SOLAR_PHASE_HINT_ALIASES[rawHint] || "";
+  const isFollowUser = Boolean(
+    followUser || String(timezoneMode || "").trim().toLowerCase() === "follow_user"
+  );
+  // In follow_user mode, the role's day/night rhythm is synced to the user's
+  // timezone rather than the remote city's astronomical solar elevation.
+  const elev = isFollowUser ? null : computeSolarElevationDeg(lat, lng, nowDate);
   const localH = getLocalHourFloat(tzName, nowDate);
 
-  if (validHints.has(hint)) {
+  if (hint) {
     return { phase: hint, elevationDeg: elev, localHour: localH };
   }
   if (elev !== null) {
@@ -76,6 +102,10 @@ export function resolveCitySkyPhase({ lat = null, lng = null, solarPhase = "", t
     if (localH >= 17 && localH < 19.5) return { phase: "sunset", elevationDeg: null, localHour: localH };
     if (localH >= 19.5 && localH < 21) return { phase: "dusk", elevationDeg: null, localHour: localH };
     return { phase: "night", elevationDeg: null, localHour: localH };
+  }
+  const cleanFallback = SOLAR_PHASE_HINT_ALIASES[String(fallbackPhase || "").trim().toLowerCase()] || "";
+  if (cleanFallback) {
+    return { phase: cleanFallback, elevationDeg: null, localHour: null };
   }
   return { phase: "afternoon", elevationDeg: null, localHour: null };
 }
@@ -219,8 +249,18 @@ export function buildSkyResonanceRibbonModel(state = {}, nowDate = new Date()) {
   const roleCity = String(snap.city || snap.place_name || "").trim();
   if (!ownerCity && !roleCity) return null;
 
+  const rawTzMode = String(
+    snap.timezone_mode ||
+    dArc.timezone_mode ||
+    state.config?.role_timezone_mode ||
+    ""
+  ).trim().toLowerCase();
+  const followUserTz = rawTzMode === "follow_user";
+
   const ownerTz = String(dArc.user_timezone || uHome.timezone || "Asia/Shanghai");
-  const roleTz = String(snap.timezone || "Asia/Shanghai");
+  const roleTz = followUserTz
+    ? ownerTz
+    : String(snap.timezone || "Asia/Shanghai");
   const ownerTime = formatHHMM(ownerTz, nowDate);
   const rawRoleTime = String(snap.local_time_label || "").trim();
   const roleTime = rawRoleTime.match(/\b(\d{1,2}:\d{2})\b/)?.[1] || formatHHMM(roleTz, nowDate);
@@ -243,6 +283,9 @@ export function buildSkyResonanceRibbonModel(state = {}, nowDate = new Date()) {
     lng: roleLng,
     solarPhase: snap.solar_phase || "",
     tzName: roleTz,
+    timezoneMode: rawTzMode,
+    followUser: followUserTz,
+    fallbackPhase: followUserTz ? ownerSky.phase : "",
     nowDate,
   });
 
@@ -254,11 +297,6 @@ export function buildSkyResonanceRibbonModel(state = {}, nowDate = new Date()) {
     snap.same_city ||
     state.reality_care?.same_city ||
     (ownerCity && roleCity && ownerCity.replace(/市$/, "") === roleCity.replace(/市$/, ""))
-  );
-  const followUserTz = Boolean(
-    dArc.timezone_mode === "follow_user" ||
-    snap.timezone_mode === "follow_user" ||
-    state.config?.role_timezone_mode === "follow_user"
   );
   const distKm = hasFiniteNum(dArc.distance_km) ? Number(dArc.distance_km) : NaN;
   const tzDiff = hasFiniteNum(dArc.timezone_diff_hours) ? Number(dArc.timezone_diff_hours) : NaN;

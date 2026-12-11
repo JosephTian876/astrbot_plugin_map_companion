@@ -35,6 +35,7 @@ from .common import (
     _ASCII_LETTER_RE,
     _CJK_RE,
     _FURNITURE_EN,
+    _INLINE_PREVIEW_CACHE,
     _IMAGE_EXTS,
     _MARKER_NAME_RE,
     _NSFW_TAG_RE,
@@ -45,6 +46,7 @@ from .common import (
     _extract_concise_en_appearance,
     _extract_scene_signature_parts,
     _make_inline_preview,
+    _make_inline_preview_async,
     _normalize_custom_note,
     _normalize_negative_prompt,
     _normalize_prompt_mode,
@@ -1119,9 +1121,27 @@ class SceneArtProvidersMixin:
             "prompt_preview": str(meta.get("prompt_preview") or ""),
         }
         if include_data_url:
-            p_bytes, p_mime = _make_inline_preview(raw, mime)
+            p_bytes, p_mime = _make_inline_preview(
+                raw,
+                mime,
+                cache_key=f"scene_art:{cache_key}",
+                etag=f"{etag}:{len(raw)}",
+            )
             info["data_url"] = f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}"
         return info
+
+    async def get_scene_art_info_async(
+        self,
+        snapshot: SceneSnapshot,
+        *,
+        include_data_url: bool = False,
+    ) -> dict[str, Any]:
+        """Offload scene art disk read + optional PIL inline preview transcode off the event loop."""
+        return await asyncio.to_thread(
+            self.get_scene_art_info,
+            snapshot,
+            include_data_url=include_data_url,
+        )
 
     def get_scene_art_bytes(self, cache_key: str) -> tuple[bytes, str, str] | None:
         return self._read_image_by_key(self.scene_art_dir, cache_key)
@@ -1131,10 +1151,19 @@ class SceneArtProvidersMixin:
         if loaded is None:
             return None
         raw, mime, etag = loaded
-        p_bytes, p_mime = _make_inline_preview(raw, mime)
+        p_bytes, p_mime = _make_inline_preview(
+            raw,
+            mime,
+            cache_key=f"scene_art:{cache_key}",
+            etag=f"{etag}:{len(raw)}",
+        )
         return {
             "cache_key": cache_key,
             "etag": etag,
             "mime_type": p_mime,
             "data_url": f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}",
         }
+
+    async def get_scene_art_data_url_async(self, cache_key: str) -> dict[str, Any] | None:
+        """Non-blocking scene art inline data-URL loader (thread-pool + bounded LRU preview cache)."""
+        return await asyncio.to_thread(self.get_scene_art_data_url, cache_key)

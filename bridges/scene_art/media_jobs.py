@@ -35,6 +35,7 @@ from .common import (
     _ASCII_LETTER_RE,
     _CJK_RE,
     _FURNITURE_EN,
+    _INLINE_PREVIEW_CACHE,
     _IMAGE_EXTS,
     _MARKER_NAME_RE,
     _NSFW_TAG_RE,
@@ -45,6 +46,7 @@ from .common import (
     _extract_concise_en_appearance,
     _extract_scene_signature_parts,
     _make_inline_preview,
+    _make_inline_preview_async,
     _normalize_custom_note,
     _normalize_negative_prompt,
     _normalize_prompt_mode,
@@ -132,7 +134,13 @@ class SceneArtMediaJobsMixin:
             )
             pin = dict(res["pin"])
             mime = detect_avatar_image_format(raw)[0] if detect_avatar_image_format(raw) else "image/png"
-            p_bytes, p_mime = _make_inline_preview(raw, mime, max_dim=720)
+            p_bytes, p_mime = _make_inline_preview(
+                raw,
+                mime,
+                max_dim=720,
+                cache_key=f"photo_pin:{eff_sha[:16]}",
+                etag=f"{eff_sha[:16]}:{len(raw)}",
+            )
             pin["data_url"] = f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}"
             pin["deduplicated"] = True
             return pin
@@ -164,7 +172,13 @@ class SceneArtMediaJobsMixin:
             }
         )
         pin = dict(res["pin"])
-        p_bytes, p_mime = _make_inline_preview(raw, mime, max_dim=720)
+        p_bytes, p_mime = _make_inline_preview(
+            raw,
+            mime,
+            max_dim=720,
+            cache_key=f"photo_pin:{pin_key}",
+            etag=f"{etag}:{len(raw)}",
+        )
         pin["data_url"] = f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}"
         return pin
 
@@ -210,13 +224,23 @@ class SceneArtMediaJobsMixin:
         if loaded is None:
             return None
         raw, mime, etag = loaded
-        p_bytes, p_mime = _make_inline_preview(raw, mime, max_dim=900)
+        p_bytes, p_mime = _make_inline_preview(
+            raw,
+            mime,
+            max_dim=900,
+            cache_key=f"photo_pin:{photo_key}",
+            etag=f"{etag}:{len(raw)}",
+        )
         return {
             "photo_key": photo_key,
             "etag": etag,
             "mime_type": p_mime,
             "data_url": f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}",
         }
+
+    async def get_photo_pin_data_url_async(self, photo_key: str) -> dict[str, Any] | None:
+        """Non-blocking photo pin inline data-URL loader."""
+        return await asyncio.to_thread(self.get_photo_pin_data_url, photo_key)
 
     def _collect_companion_photos_sync(self, controller: Any, *, limit: int = 6) -> list[dict[str, Any]]:
         """Read recent already-generated real photos from private_companion (0 API cost)."""
@@ -336,7 +360,8 @@ class SceneArtMediaJobsMixin:
             if art_key in existing_artifacts:
                 continue
             existing_artifacts.add(art_key)
-            pin = self._create_photo_pin_from_bytes(
+            pin = await asyncio.to_thread(
+                self._create_photo_pin_from_bytes,
                 raw=item["bytes"],
                 role_id=rid,
                 place_id=target_pid,
@@ -473,6 +498,10 @@ class SceneArtMediaJobsMixin:
             return None
         return self._hydrate_job_result(job, include_data_url=include_data_url)
 
+    async def get_art_job_async(self, job_id: str, *, include_data_url: bool = False) -> dict[str, Any] | None:
+        """Non-blocking art job lookup (offloads preview hydration when requested)."""
+        return await asyncio.to_thread(self.get_art_job, job_id, include_data_url=include_data_url)
+
     def list_art_jobs(
         self,
         *,
@@ -482,6 +511,21 @@ class SceneArtMediaJobsMixin:
     ) -> list[dict[str, Any]]:
         rows = self.service.storage.list_art_jobs(world_id=world_id, limit=limit)
         return [self._hydrate_job_result(r, include_data_url=include_data_url) for r in rows]
+
+    async def list_art_jobs_async(
+        self,
+        *,
+        world_id: str | None = None,
+        limit: int = 12,
+        include_data_url: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Non-blocking art job list (offloads preview hydration when requested)."""
+        return await asyncio.to_thread(
+            self.list_art_jobs,
+            world_id=world_id,
+            limit=limit,
+            include_data_url=include_data_url,
+        )
 
     def has_inflight_scene_art_job(self, role_id: str | None = None) -> tuple[bool, str | None]:
         """Return ``(is_inflight, job_id)`` for any active ``scene_art`` job for ``role_id``."""
