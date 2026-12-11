@@ -242,7 +242,13 @@ class TestV241PrefsAndSynergyHttp(AioHTTPTestCase):
 
     # ---------------------------------------- 1. Server-Persisted ui_prefs
     async def test_conf_schema_and_ui_prefs_persistence_roundtrip(self) -> None:
-        schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        raw_schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        schema = {}
+        for k, v in raw_schema.items():
+            if isinstance(v, dict) and v.get("type") == "object" and isinstance(v.get("items"), dict):
+                schema.update(v["items"])
+            else:
+                schema[k] = v
         self.assertIn("route_line_mode", schema)
         self.assertEqual(schema["route_line_mode"]["default"], "arc_3d")
         self.assertEqual(

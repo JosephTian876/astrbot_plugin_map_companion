@@ -4830,16 +4830,21 @@ class CompanionBridge:
                 )
                 if isinstance(res, Mapping):
                     out = dict(res)
+                    is_blocked = bool(out.get("blocked") or out.get("review_blocked"))
                     if "delivered" in out:
                         is_delivered = bool(out.get("delivered"))
                     elif "sent" in out:
                         is_delivered = bool(out.get("sent"))
+                    elif is_blocked:
+                        is_delivered = False
+                    elif str(out.get("mode") or "").strip().lower() == "active_chat" and bool(out.get("ok")):
+                        is_delivered = True
                     elif "queued" in out:
                         is_delivered = bool(out.get("queued"))
                     else:
                         is_delivered = bool(out.get("ok"))
                     out["delivered"] = is_delivered
-                    out.setdefault("blocked", bool(out.get("blocked") or out.get("review_blocked")))
+                    out.setdefault("blocked", is_blocked)
                     return out
                 return {"delivered": bool(res), "blocked": False, "reason": "ok" if res else "not_delivered"}
             except Exception as exc:

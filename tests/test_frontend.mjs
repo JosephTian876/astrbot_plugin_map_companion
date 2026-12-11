@@ -258,7 +258,20 @@ test("Responsive 360px mobile, scrollable modal flex layout, and prefers-reduced
 test("All 6 universal WorldPack v2 templates, offline geojson, and _conf_schema.json are valid & 0 personal lore", () => {
   const schemaText = fs.readFileSync(path.join(REPO_ROOT, "_conf_schema.json"), "utf8");
   assert.ok(!FORBIDDEN_LORE_RE.test(schemaText), "_conf_schema.json must contain 0 personal lore");
-  const schema = JSON.parse(schemaText);
+  const rawSchema = JSON.parse(schemaText);
+  const schema = {};
+  const allSchemaEntries = [];
+  for (const [k, v] of Object.entries(rawSchema)) {
+    allSchemaEntries.push(v);
+    if (v && v.type === "object" && v.items && typeof v.items === "object") {
+      for (const [subK, subV] of Object.entries(v.items)) {
+        schema[subK] = subV;
+        allSchemaEntries.push(subV);
+      }
+    } else {
+      schema[k] = v;
+    }
+  }
   assert.equal(schema.default_preset?.default, "modern_apartment", "default_preset must be modern_apartment");
   assert.equal(schema.user_home_city?.default, "", "user_home_city must default to empty string");
   assert.ok(schema.google_3d_monthly_cap?.default === 800, "google_3d_monthly_cap default must be 800");
@@ -277,8 +290,8 @@ test("All 6 universal WorldPack v2 templates, offline geojson, and _conf_schema.
   assert.equal(schema.tile_cache_max_mb?.default, 512, "tile_cache_max_mb default must be 512");
 
   // Schema labels/hints must be plain Chinese without developer jargon
-  const visibleSchemaText = Object.values(schema)
-    .flatMap((v) => [v.description || "", v.hint || "", ...(v.labels || [])])
+  const visibleSchemaText = allSchemaEntries
+    .flatMap((v) => [v?.description || "", v?.hint || "", ...(v?.labels || [])])
     .join(" ");
   assert.doesNotMatch(
     visibleSchemaText,

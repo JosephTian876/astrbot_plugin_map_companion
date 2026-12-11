@@ -21,7 +21,7 @@ import logging
 import re
 import sys
 import types
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -165,9 +165,11 @@ try:
     )
     from .core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
     from .core.map_service import (
+        CONFIG_SECTION_KEYS,
         LEGACY_LLM_TOOL_TO_DOMAIN,
         MAP_SKILL_TOOL_NAMES,
         MapCompanionService,
+        flatten_plugin_config,
         resolve_canonical_llm_tool_name,
     )
     from .core.performance_tuner import normalize_render_tier_id
@@ -195,9 +197,11 @@ except ImportError:
     )
     from core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
     from core.map_service import (
+        CONFIG_SECTION_KEYS,
         LEGACY_LLM_TOOL_TO_DOMAIN,
         MAP_SKILL_TOOL_NAMES,
         MapCompanionService,
+        flatten_plugin_config,
         resolve_canonical_llm_tool_name,
     )
     from core.performance_tuner import normalize_render_tier_id
@@ -213,8 +217,34 @@ except ImportError:
     )
 
 PLUGIN_NAME = "astrbot_plugin_map_companion"
-PLUGIN_VERSION = "1.0.0-beta.4"
+PLUGIN_VERSION = "1.0.0"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
+
+_CONFIG_KEY_TO_SECTION_CACHE: dict[str, str] | None = None
+
+
+def _get_config_key_to_section() -> dict[str, str]:
+    """Lazily map flat config keys to their grouped ``_conf_schema.json`` section name."""
+    global _CONFIG_KEY_TO_SECTION_CACHE
+    if _CONFIG_KEY_TO_SECTION_CACHE is not None:
+        return _CONFIG_KEY_TO_SECTION_CACHE
+    mapping: dict[str, str] = {}
+    try:
+        schema_path = _PLUGIN_ROOT / "_conf_schema.json"
+        raw_schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        if isinstance(raw_schema, dict):
+            for sec_name, sec_def in raw_schema.items():
+                if (
+                    isinstance(sec_def, dict)
+                    and sec_def.get("type") == "object"
+                    and isinstance(sec_def.get("items"), dict)
+                ):
+                    for field_key in sec_def["items"]:
+                        mapping[str(field_key)] = str(sec_name)
+    except Exception:
+        mapping = {}
+    _CONFIG_KEY_TO_SECTION_CACHE = mapping
+    return mapping
 
 _ACTIVE_EXTENSION_API: MapCompanionExtensionAPI | None = None
 
@@ -460,8 +490,8 @@ _REQUIRED_DASHBOARD_SUFFIXES: tuple[str, ...] = (
 
 @register(
     PLUGIN_NAME,
-    "AstrBot Companion Ecosystem",
-    "陪伴地图 · 通用世界引擎（7 套通用模板、一键人设生成、AI 精绘与蒙版改图底图、3D 卫星地球）",
+    "JosephTian876",
+    "陪伴地图 · 通用世界引擎（7 套通用模板、一键人设生成、AI 精绘与场景绘景、3D 卫星地球、3 域精简对话工具与跨插件协同）",
     PLUGIN_VERSION,
     "https://github.com/JosephTian876/astrbot_plugin_map_companion",
 )
@@ -471,7 +501,7 @@ class MapCompanionPlugin(Star):
     def __init__(self, context: Context | None = None, config: Mapping[str, Any] | None = None) -> None:
         super().__init__(context)
         self._astrbot_config = config
-        raw_cfg = dict(config) if isinstance(config, Mapping) else {}
+        raw_cfg = flatten_plugin_config(config) if isinstance(config, Mapping) else {}
         self.config = raw_cfg
         self.enabled: bool = bool(raw_cfg.get("enabled", True))
         self.runtime_ready: bool = False
@@ -1032,8 +1062,27 @@ class MapCompanionPlugin(Star):
         if host_cfg is None or not hasattr(host_cfg, "__setitem__"):
             return
         try:
+            key_to_section = _get_config_key_to_section()
+            uses_sections = any(
+                isinstance(host_cfg.get(sec), MutableMapping)
+                for sec in CONFIG_SECTION_KEYS
+            ) if hasattr(host_cfg, "get") else False
             for k, v in changed.items():
-                host_cfg[k] = v
+                written_section = False
+                if uses_sections:
+                    sec = key_to_section.get(k)
+                    if sec and isinstance(host_cfg.get(sec), MutableMapping):
+                        host_cfg[sec][k] = v
+                        written_section = True
+                    else:
+                        for cand_sec in CONFIG_SECTION_KEYS:
+                            sec_obj = host_cfg.get(cand_sec)
+                            if isinstance(sec_obj, MutableMapping) and k in sec_obj:
+                                sec_obj[k] = v
+                                written_section = True
+                                break
+                if not written_section or (hasattr(host_cfg, "__contains__") and k in host_cfg):
+                    host_cfg[k] = v
             save_fn = getattr(host_cfg, "save_config", None)
             if callable(save_fn):
                 save_fn()

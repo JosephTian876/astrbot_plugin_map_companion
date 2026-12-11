@@ -56,8 +56,10 @@ from .services.common import (  # noqa: F401  (backward-compatible re-exports)
     AI_INDOOR_REMODEL_LLM_TIMEOUT_S,
     BASIC_SKILL_TOOL_NAMES,
     COMPANION_CORE_TOOL_NAMES,
+    CONFIG_SECTION_KEYS,
     DEFAULT_CONFIG,
     DEFAULT_UNSET_CITY_LABEL,
+    flatten_plugin_config,
     LEGACY_FAKE_SEED_PHOTO_IDS,
     LEGACY_LLM_TOOL_TO_DOMAIN,
     MAP_SKILL_TOOLS,
@@ -86,8 +88,10 @@ __all__ = [
     "AI_INDOOR_REMODEL_LLM_TIMEOUT_S",
     "BASIC_SKILL_TOOL_NAMES",
     "COMPANION_CORE_TOOL_NAMES",
+    "CONFIG_SECTION_KEYS",
     "DEFAULT_CONFIG",
     "DEFAULT_UNSET_CITY_LABEL",
+    "flatten_plugin_config",
     "LEGACY_FAKE_SEED_PHOTO_IDS",
     "LEGACY_LLM_TOOL_TO_DOMAIN",
     "MAP_SKILL_TOOLS",
@@ -143,7 +147,7 @@ class MapCompanionService(
 
         merged_cfg = dict(DEFAULT_CONFIG)
         if config:
-            for k, v in config.items():
+            for k, v in flatten_plugin_config(config).items():
                 if v is not None:
                     merged_cfg[k] = v
         # Normalize proxy_url with backward-compatible http_proxy fallback

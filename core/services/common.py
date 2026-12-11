@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import re
 from typing import Any
 
@@ -147,6 +148,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "user_home_lat": 31.2304,
     "user_home_lng": 121.4737,
     "user_home_timezone": "Asia/Shanghai",
+    "owner_user_ids": [],
     "role_timezone_mode": "follow_user",
     "proxy_url": "",
     "proxy_bypass_domains": list(DEFAULT_PROXY_BYPASS_DOMAINS),
@@ -198,6 +200,50 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "sync_cottage_house_style": True,
     "allow_group_world_mutations": False,
 }
+
+# Collapsible section keys used by AstrBot Marketplace `_conf_schema.json` ("type": "object").
+CONFIG_SECTION_KEYS: tuple[str, ...] = (
+    "basic",
+    "visual",
+    "geo_network",
+    "ai_art_models",
+    "autonomy",
+    "advanced_server",
+)
+
+
+def flatten_plugin_config(raw_config: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Unpack grouped AstrBot ``_conf_schema.json`` object sections into a flat config dict.
+
+    Supports three layouts transparently:
+    1. Grouped object sections (AstrBot v1.0.0+ Marketplace UI): ``{"basic": {"enabled": True}, ...}``
+    2. Legacy flat configs (beta / unit tests): ``{"enabled": True, "user_home_city": "Suzhou"}``
+    3. Mixed upgrade configs (legacy flat + newly initialized default sections):
+       a non-default value edited inside a grouped section always wins; if the grouped section
+       still holds the untouched default, an existing non-default legacy flat value is preserved.
+    """
+    if not isinstance(raw_config, Mapping):
+        return {}
+
+    section_values: dict[str, Any] = {}
+    top_values: dict[str, Any] = {}
+    for k, v in raw_config.items():
+        if k in CONFIG_SECTION_KEYS and isinstance(v, Mapping):
+            for sub_k, sub_v in v.items():
+                if sub_v is not None:
+                    section_values[str(sub_k)] = sub_v
+        elif k not in CONFIG_SECTION_KEYS and v is not None:
+            top_values[str(k)] = v
+
+    flat = dict(section_values)
+    for k, v_top in top_values.items():
+        if k not in flat:
+            flat[k] = v_top
+            continue
+        default_val = DEFAULT_CONFIG.get(k, _UNSET)
+        if default_val is not _UNSET and flat[k] == default_val and v_top != default_val:
+            flat[k] = v_top
+    return flat
 
 # Canonical registry of the 3 consolidated, deterministic, high-cohesion domain LLM tools
 # (~78% fewer tool tokens than the legacy 16-tool layout while preserving 100% of capabilities).

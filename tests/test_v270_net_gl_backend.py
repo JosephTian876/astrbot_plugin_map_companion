@@ -82,15 +82,15 @@ async def test_http_proxy_routes_through_aiohttp_never_httpx():
     ):
         status, body, ctype = await proxy_config.http_get_bytes(
             "https://tiles.openfreemap.org/planet",
-            proxy_url="http://127.0.0.1:12450",
+            proxy_url="http://127.0.0.1:7890",
             timeout_seconds=7.0,
         )
 
     assert status == 200
     assert body == b"tile-bytes"
     assert ctype == "application/x-protobuf"
-    mock_aio.assert_called_once_with("http://127.0.0.1:12450")
-    assert captured["proxy"] == "http://127.0.0.1:12450"
+    mock_aio.assert_called_once_with("http://127.0.0.1:7890")
+    assert captured["proxy"] == "http://127.0.0.1:7890"
     assert isinstance(captured["timeout"], aiohttp.ClientTimeout)
     assert captured["timeout"].total == 7.0
     assert captured["timeout"].sock_connect == 5.0
@@ -154,7 +154,7 @@ async def test_aiohttp_pool_auto_evicts_after_five_consecutive_errors_and_reset_
             with pytest.raises(aiohttp.ClientConnectionError):
                 await proxy_config.http_get_bytes(
                     "https://tiles.openfreemap.org/planet",
-                    proxy_url="http://127.0.0.1:12450",
+                    proxy_url="http://127.0.0.1:7890",
                     timeout_seconds=3.0,
                 )
 
@@ -167,7 +167,7 @@ async def test_aiohttp_pool_auto_evicts_after_five_consecutive_errors_and_reset_
         with pytest.raises(aiohttp.ClientConnectionError):
             await proxy_config.http_get_bytes(
                 "https://tiles.openfreemap.org/planet",
-                proxy_url="http://127.0.0.1:12450",
+                proxy_url="http://127.0.0.1:7890",
                 timeout_seconds=3.0,
             )
         assert len(created_sessions) == 2
@@ -363,7 +363,7 @@ async def test_offline_tilejson_tries_backup_planet_rejects_dead_template_and_fa
             plugin_root=REPO_ROOT,
             data_dir=tmp,
             storage=None,
-            config={"http_proxy": "http://127.0.0.1:12450"},
+            config={"http_proxy": "http://127.0.0.1:7890"},
         )
 
         # 1. /planet fails -> falls back to /backup_planet using live get_configured_proxy (legacy http_proxy too!)
@@ -381,8 +381,8 @@ async def test_offline_tilejson_tries_backup_planet_rejects_dead_template_and_fa
         assert tpl == "https://tiles.openfreemap.org/planet/20261201/{z}/{x}/{y}.pbf"
         assert max_z == 14
         assert seen_calls == [
-            ("https://tiles.openfreemap.org/planet", "http://127.0.0.1:12450"),
-            ("https://tiles.openfreemap.org/backup_planet", "http://127.0.0.1:12450"),
+            ("https://tiles.openfreemap.org/planet", "http://127.0.0.1:7890"),
+            ("https://tiles.openfreemap.org/backup_planet", "http://127.0.0.1:7890"),
         ]
 
         # 2. Both unreachable -> MUST fail fast (NEVER return dead 0-byte /planet/{z}/{x}/{y}.pbf!)
@@ -404,7 +404,7 @@ async def test_offline_tilejson_tries_backup_planet_rejects_dead_template_and_fa
 async def test_offline_download_circuit_breaker_aborts_on_consecutive_failures_and_rejects_zero_tiles():
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        cfg = {"proxy_url": "http://127.0.0.1:12450"}
+        cfg = {"proxy_url": "http://127.0.0.1:7890"}
         mgr = OfflinePackManager(plugin_root=REPO_ROOT, data_dir=tmp, storage=None, config=cfg)
 
         # Simulate TileJSON succeeding, then EVERY tile returning 0-byte HTTP 200 (dead endpoint)
@@ -434,7 +434,7 @@ async def test_offline_download_circuit_breaker_aborts_on_consecutive_failures_a
         # Must NOT have produced a corrupt empty .mbtiles or leftover 0-byte .part
         assert not (mgr.storage_dir / "global_base_z0_3.mbtiles").exists()
         assert not (mgr.storage_dir / "global_base_z0_3.mbtiles.part").exists()
-        assert "http://127.0.0.1:12450" in proxies_used
+        assert "http://127.0.0.1:7890" in proxies_used
         await mgr.close()
 
 

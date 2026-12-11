@@ -259,6 +259,8 @@ class RuntimeConfigService(StateSnapshotMixin):
 
     def _user_avatar_mode(self) -> str:
         raw = str(self.config.get("user_avatar_mode") or "auto_qq").strip().lower()
+        if raw == "auto_platform":
+            return "auto_qq"
         return raw if raw in ("auto_qq", "custom", "initials") else "auto_qq"
 
     def _user_avatar_meta(self) -> dict[str, Any]:
@@ -474,8 +476,10 @@ class RuntimeConfigService(StateSnapshotMixin):
                 validated_updates[key] = self._validate_avatar_url(value)
             elif key == "user_avatar_mode":
                 u_mode = str(value or "").strip().lower()
+                if u_mode == "auto_platform":
+                    u_mode = "auto_qq"
                 if u_mode not in ("auto_qq", "custom", "initials"):
-                    raise ValueError("用户头像模式无效：仅支持 auto_qq（自动同步 QQ）、custom（自定义）或 initials（文字徽标）。")
+                    raise ValueError("用户头像模式无效：仅支持 auto_qq（自动同步平台头像）、custom（自定义）或 initials（文字徽标）。")
                 validated_updates[key] = u_mode
             elif key in ("commute_realism_level", "google_3d_monthly_cap", "tile_cache_max_mb"):
                 validated_updates[key] = int(value)

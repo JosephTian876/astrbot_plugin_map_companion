@@ -185,9 +185,9 @@ _FORBIDDEN_PROXY_SUBSTRINGS: tuple[str, ...] = (
     "cesium_mesh",
 )
 
-DEFAULT_USER_AGENT = "AstrBot-MapCompanion/1.0.0-beta.4"
+DEFAULT_USER_AGENT = "AstrBot-MapCompanion/1.0.0"
 WIKIMEDIA_USER_AGENT = (
-    "AstrBotMapCompanion/1.0.0-beta.4 "
+    "AstrBotMapCompanion/1.0.0 "
     "(https://github.com/JosephTian876/astrbot_plugin_map_companion; map-companion@astrbot.app)"
 )
 HOST_CONCURRENCY_LIMITS: dict[str, int] = {
@@ -403,15 +403,15 @@ def validate_proxy_url(raw: Any) -> str:
     if raw is None:
         return ""
     if not isinstance(raw, str):
-        raise ValueError("代理地址格式无效：请填写字符串形式的代理地址（例如 http://127.0.0.1:12450），留空则自动检测。")
+        raise ValueError("代理地址格式无效：请填写字符串形式的代理地址（例如 http://127.0.0.1:7890），留空则自动检测。")
     cleaned = raw.strip()
     if not cleaned:
         return ""
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
-        raise ValueError("代理地址格式无效：不能包含空格、换行或控制字符（例如 http://127.0.0.1:12450）。")
+        raise ValueError("代理地址格式无效：不能包含空格、换行或控制字符（例如 http://127.0.0.1:7890）。")
     if "://" not in cleaned:
         raise ValueError(
-            "代理地址缺少协议前缀：仅支持 http://、https://、socks5:// 或 socks5h://（例如 http://127.0.0.1:12450）。"
+            "代理地址缺少协议前缀：仅支持 http://、https://、socks5:// 或 socks5h://（例如 http://127.0.0.1:7890）。"
         )
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
@@ -421,7 +421,7 @@ def validate_proxy_url(raw: Any) -> str:
         )
     host = (parsed.hostname or "").strip()
     if not host:
-        raise ValueError("代理地址缺少主机名：请填写完整地址（例如 http://127.0.0.1:12450）。")
+        raise ValueError("代理地址缺少主机名：请填写完整地址（例如 http://127.0.0.1:7890）。")
     try:
         port = parsed.port
     except ValueError as exc:
@@ -429,7 +429,7 @@ def validate_proxy_url(raw: Any) -> str:
     if port is not None and not (1 <= port <= 65535):
         raise ValueError("代理端口超出范围：端口必须为 1~65535 之间的整数。")
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
-        raise ValueError("代理地址不应包含路径、查询参数或锚点（例如 http://127.0.0.1:12450）。")
+        raise ValueError("代理地址不应包含路径、查询参数或锚点（例如 http://127.0.0.1:7890）。")
     return cleaned.rstrip("/")
 
 
