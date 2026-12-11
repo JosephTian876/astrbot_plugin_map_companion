@@ -55,6 +55,18 @@ SOLAR_LIGHT_ZH: dict[str, str] = {
     "night": "静谧夜色暖灯",
 }
 
+_NIGHT_SOLAR_PHASES: frozenset[str] = frozenset({"night", "blue_hour"})
+_CLEAR_DAY_CONDITIONS: frozenset[str] = frozenset({"晴", "晴朗", "大晴", "晴天"})
+
+
+def format_weather_condition_for_solar_phase(condition: str, solar_phase: str) -> str:
+    """Qualify clear-sky meteorological labels as ``晴夜`` during night / blue_hour."""
+    cond = str(condition or "晴朗").strip() or "晴朗"
+    phase = str(solar_phase or "").strip().lower()
+    if phase in _NIGHT_SOLAR_PHASES and cond in _CLEAR_DAY_CONDITIONS:
+        return "晴夜"
+    return cond
+
 
 def estimate_context_tokens(obj: Any) -> int:
     """Fast conservative CJK/ASCII token estimator for KV-cache budget enforcement."""
@@ -166,7 +178,10 @@ def build_world_live_context(
 ) -> dict[str, Any]:
     """Serialize compact ``world_live_context`` (<= 135 tokens) with strict group privacy."""
     is_group = str(scope_kind or "private").strip().lower() == "group"
-    w_cond = str((snap.weather or {}).get("condition") or "晴朗")
+    w_cond = format_weather_condition_for_solar_phase(
+        str((snap.weather or {}).get("condition") or "晴朗"),
+        snap.solar_phase,
+    )
     w_temp = int(round(float((snap.weather or {}).get("temperature_c", 16.0))))
     weather_short = f"{w_cond} {w_temp}°C"
 
@@ -322,7 +337,10 @@ def build_scene_visual_brief_text(
     max_chars: int = MAX_VISUAL_BRIEF_CHARS,
 ) -> str:
     """Build a crisp <= 80-char visual brief incorporating 3D room furniture & lighting."""
-    w_cond = str((snap.weather or {}).get("condition") or "晴朗")
+    w_cond = format_weather_condition_for_solar_phase(
+        str((snap.weather or {}).get("condition") or "晴朗"),
+        snap.solar_phase,
+    )
     solar_zh = SOLAR_LIGHT_ZH.get(snap.solar_phase, "柔和光线")
     room_info = (
         describe_room_compact(indoor_space, active_room, solar_phase=snap.solar_phase)

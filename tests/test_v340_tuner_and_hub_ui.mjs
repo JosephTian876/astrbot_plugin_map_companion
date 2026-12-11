@@ -417,12 +417,12 @@ test("v3.4.0 Cross-Track Seam: PerformanceTuner live hot-apply to Stage & MapEng
   assert.equal(mockMapEngine.terrainEnabled, true);
   assert.equal(atmoVisible, true);
 
-  // 3) Verify release version parity (v1.0.0) & AGPL-3.0 license across all release artifacts
-  assert.match(fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8"), /^version:\s*"?1\.0\.0(?:-beta\.4)?"?\s*$/m);
-  assert.match(fs.readFileSync(path.join(REPO_ROOT, "pyproject.toml"), "utf8"), /^version\s*=\s*"1\.0\.0(?:-beta\.4)?"\s*$/m);
-  assert.match(fs.readFileSync(path.join(REPO_ROOT, "main.py"), "utf8"), /^PLUGIN_VERSION\s*=\s*"1\.0\.0(?:-beta\.4)?"\s*$/m);
-  assert.match(fs.readFileSync(path.join(REPO_ROOT, "core", "proxy_config.py"), "utf8"), /AstrBotMapCompanion\/1\.0\.0(?:-beta\.4)?/);
-  assert.match(fs.readFileSync(path.join(REPO_ROOT, "RELEASE_NOTES.md"), "utf8"), /^## v1\.0\.0(?:-beta\.4)?/m);
+  // 3) Verify release version parity (v1.0.x) & AGPL-3.0 license across all release artifacts
+  assert.match(fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8"), /^version:\s*"?1\.0\.[01](?:-beta\.4)?"?\s*$/m);
+  assert.match(fs.readFileSync(path.join(REPO_ROOT, "pyproject.toml"), "utf8"), /^version\s*=\s*"1\.0\.[01](?:-beta\.4)?"\s*$/m);
+  assert.match(fs.readFileSync(path.join(REPO_ROOT, "main.py"), "utf8"), /^PLUGIN_VERSION\s*=\s*"1\.0\.[01](?:-beta\.4)?"\s*$/m);
+  assert.match(fs.readFileSync(path.join(REPO_ROOT, "core", "proxy_config.py"), "utf8"), /AstrBotMapCompanion\/1\.0\.[01](?:-beta\.4)?/);
+  assert.match(fs.readFileSync(path.join(REPO_ROOT, "RELEASE_NOTES.md"), "utf8"), /^## v1\.0\.[01](?:-beta\.4)?/m);
   const lic = fs.readFileSync(path.join(REPO_ROOT, "LICENSE"), "utf8");
   assert.ok(lic.includes("GNU AFFERO GENERAL PUBLIC LICENSE") && lic.includes("Version 3, 19 November 2007"), "LICENSE must be official AGPL-3.0");
   const html = fs.readFileSync(path.join(PAGE_ROOT, "index.html"), "utf8");

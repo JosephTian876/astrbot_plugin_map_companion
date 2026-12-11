@@ -35,6 +35,7 @@ from .common import (
     _ASCII_LETTER_RE,
     _CJK_RE,
     _FURNITURE_EN,
+    _INLINE_PREVIEW_CACHE,
     _IMAGE_EXTS,
     _MARKER_NAME_RE,
     _NSFW_TAG_RE,
@@ -45,6 +46,7 @@ from .common import (
     _extract_concise_en_appearance,
     _extract_scene_signature_parts,
     _make_inline_preview,
+    _make_inline_preview_async,
     _normalize_custom_note,
     _normalize_negative_prompt,
     _normalize_prompt_mode,
@@ -163,7 +165,7 @@ class SceneArtGenerationMixin:
         )
 
         if not force and not clean_custom_note and not clean_prompt_override and eff_mode != "edit" and eff_prompt_mode == "blend_scene":
-            existing = self.get_scene_art_info(snap, include_data_url=True)
+            existing = await self.get_scene_art_info_async(snap, include_data_url=True)
             cached_ratio = str(existing.get("aspect_ratio") or "").strip()
             ratio_matches = (
                 eff_trigger.startswith("auto")
@@ -198,7 +200,8 @@ class SceneArtGenerationMixin:
                             explicit_place_override=bool(place_id),
                         )
                         transit_info = presence.transit if (is_en_route and isinstance(presence.transit, Mapping)) else {}
-                        pin_out = self._create_photo_pin_from_bytes(
+                        pin_out = await asyncio.to_thread(
+                            self._create_photo_pin_from_bytes,
                             raw=cached_bytes,
                             role_id=rid,
                             place_id=target_place.place_id,
@@ -488,7 +491,7 @@ class SceneArtGenerationMixin:
         )
         saved_image_path = self._safe_file(self.scene_art_dir, f"{art_key}.{saved_ext}")
         immutable_art_url = f"./api/scene/art/{art_key}?v={saved_etag}"
-        art_info = self.get_scene_art_info(snap, include_data_url=True)
+        art_info = await self.get_scene_art_info_async(snap, include_data_url=True)
         art_info["art_key"] = art_key
         art_info["immutable_image_url"] = immutable_art_url
         art_info["framing"] = self.service.get_scene_art_framing(
@@ -695,7 +698,8 @@ class SceneArtGenerationMixin:
                 explicit_place_override=bool(place_id),
             )
             transit_info = presence.transit if (is_en_route and isinstance(presence.transit, Mapping)) else {}
-            pin_out = self._create_photo_pin_from_bytes(
+            pin_out = await asyncio.to_thread(
+                self._create_photo_pin_from_bytes,
                 raw=raw_bytes,
                 role_id=rid,
                 place_id=target_place.place_id,
@@ -888,7 +892,13 @@ class SceneArtGenerationMixin:
         version: dict[str, Any] | None = None,
         message: str = "",
     ) -> dict[str, Any]:
-        p_bytes, p_mime = _make_inline_preview(raw_bytes, mime, max_dim=1440)
+        p_bytes, p_mime = _make_inline_preview(
+            raw_bytes,
+            mime,
+            max_dim=1440,
+            cache_key=f"map_art:{art_key}",
+            etag=f"{etag}:{len(raw_bytes)}",
+        )
         return {
             "ok": True,
             "cached": cached,
@@ -905,6 +915,9 @@ class SceneArtGenerationMixin:
             **state_update,
             "message": message,
         }
+
+    async def _make_art_response_async(self, **kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(self._make_art_response, **kwargs)
 
     async def generate_illustrated_floorplan(
         self,
@@ -950,7 +963,7 @@ class SceneArtGenerationMixin:
                     space_id=space.space_id,
                     world_id=world.world_id,
                 )
-                return self._make_art_response(
+                return await self._make_art_response_async(
                     art_key=art_key,
                     raw_bytes=raw,
                     mime=mime,
@@ -1072,7 +1085,7 @@ class SceneArtGenerationMixin:
             space_id=space.space_id,
             world_id=world.world_id,
         )
-        return self._make_art_response(
+        return await self._make_art_response_async(
             art_key=art_key,
             raw_bytes=clean_bytes,
             mime=mime,
@@ -1128,7 +1141,7 @@ class SceneArtGenerationMixin:
                     ai_backdrop_key=art_key,
                     world_id=world.world_id,
                 )
-                return self._make_art_response(
+                return await self._make_art_response_async(
                     art_key=art_key,
                     raw_bytes=raw,
                     mime=mime,
@@ -1203,7 +1216,7 @@ class SceneArtGenerationMixin:
             ai_backdrop_key=art_key,
             world_id=world.world_id,
         )
-        return self._make_art_response(
+        return await self._make_art_response_async(
             art_key=art_key,
             raw_bytes=clean_bytes,
             mime=mime,
@@ -1340,7 +1353,7 @@ class SceneArtGenerationMixin:
             space_id=space.space_id if space is not None else None,
             world_id=world.world_id,
         )
-        return self._make_art_response(
+        return await self._make_art_response_async(
             art_key=art_key,
             raw_bytes=clean_final,
             mime=mime,
@@ -1443,7 +1456,13 @@ class SceneArtGenerationMixin:
             if include_thumbs and vid:
                 loaded = self._read_image_by_key(self.map_art_history_dir, vid)
                 if loaded is not None:
-                    p_bytes, p_mime = _make_inline_preview(loaded[0], loaded[1], max_dim=320)
+                    p_bytes, p_mime = _make_inline_preview(
+                        loaded[0],
+                        loaded[1],
+                        max_dim=320,
+                        cache_key=f"map_art_hist:{vid}",
+                        etag=f"{loaded[2]}:{len(loaded[0])}",
+                    )
                     item["thumb_data_url"] = f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}"
             out.append(item)
         return {
@@ -1522,10 +1541,20 @@ class SceneArtGenerationMixin:
         if loaded is None:
             return None
         raw, mime, etag = loaded
-        p_bytes, p_mime = _make_inline_preview(raw, mime, max_dim=1440)
+        p_bytes, p_mime = _make_inline_preview(
+            raw,
+            mime,
+            max_dim=1440,
+            cache_key=f"map_art:{art_key}",
+            etag=f"{etag}:{len(raw)}",
+        )
         return {
             "art_key": art_key,
             "etag": etag,
             "mime_type": p_mime,
             "data_url": f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}",
         }
+
+    async def get_map_art_data_url_async(self, art_key: str) -> dict[str, Any] | None:
+        """Non-blocking map art inline data-URL loader."""
+        return await asyncio.to_thread(self.get_map_art_data_url, art_key)

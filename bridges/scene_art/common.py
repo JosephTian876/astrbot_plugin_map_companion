@@ -39,7 +39,9 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -440,19 +442,173 @@ def _quadrant_label(nx: float, ny: float) -> str:
     return f"{vert}-{horiz}"
 
 
-def _make_inline_preview(data: bytes, mime_type: str, *, max_dim: int = 1280) -> tuple[bytes, str]:
-    if len(data) <= 550 * 1024 or Image is None:
+DEFAULT_INLINE_PREVIEW_THRESHOLD_BYTES = 550 * 1024
+DEFAULT_INLINE_PREVIEW_QUALITY = 86
+DEFAULT_INLINE_PREVIEW_MAX_ENTRIES = 64
+DEFAULT_INLINE_PREVIEW_MAX_BYTES = 16 * 1024 * 1024
+
+
+class InlinePreviewCache:
+    """Thread-safe bounded LRU cache for transcoded inline preview bytes.
+
+    Enforces both an entry-count cap and a total-byte cap so RAM usage remains
+    strictly bounded under heavy scene-art / photo-wall traffic.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = DEFAULT_INLINE_PREVIEW_MAX_ENTRIES,
+        max_bytes: int = DEFAULT_INLINE_PREVIEW_MAX_BYTES,
+    ) -> None:
+        self.max_entries = max(0, int(max_entries))
+        self.max_bytes = max(0, int(max_bytes))
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[tuple[str, str, int, int], tuple[bytes, str]] = OrderedDict()
+        self._total_bytes = 0
+        self._hits = 0
+        self._misses = 0
+
+    def get(self, key: tuple[str, str, int, int]) -> tuple[bytes, str] | None:
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is not None:
+                self._entries.move_to_end(key)
+                self._hits += 1
+                return hit
+            self._misses += 1
+            return None
+
+    def put(self, key: tuple[str, str, int, int], value: tuple[bytes, str]) -> None:
+        payload_size = len(value[0])
+        if self.max_entries <= 0 or self.max_bytes <= 0 or payload_size > self.max_bytes:
+            return
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None:
+                self._total_bytes = max(0, self._total_bytes - len(existing[0]))
+                self._entries[key] = value
+                self._entries.move_to_end(key)
+            else:
+                self._entries[key] = value
+            self._total_bytes += payload_size
+            while len(self._entries) > self.max_entries or self._total_bytes > self.max_bytes:
+                _evicted_key, evicted_val = self._entries.popitem(last=False)
+                self._total_bytes = max(0, self._total_bytes - len(evicted_val[0]))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._total_bytes = 0
+            self._hits = 0
+            self._misses = 0
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "entries": len(self._entries),
+                "total_bytes": self._total_bytes,
+                "max_entries": self.max_entries,
+                "max_bytes": self.max_bytes,
+                "hits": self._hits,
+                "misses": self._misses,
+            }
+
+
+_INLINE_PREVIEW_CACHE = InlinePreviewCache()
+
+
+def _build_inline_preview_cache_key(
+    data: bytes,
+    *,
+    max_dim: int = 1280,
+    quality: int = DEFAULT_INLINE_PREVIEW_QUALITY,
+    cache_key: str | None = None,
+    etag: str | None = None,
+) -> tuple[str, str, int, int]:
+    eff_max_dim = max(1, int(max_dim))
+    eff_quality = max(1, min(95, int(quality)))
+    ck = str(cache_key or "").strip()
+    et = str(etag or "").strip()
+    if ck and et:
+        return (ck, et, eff_max_dim, eff_quality)
+    digest = hashlib.blake2b(data, digest_size=16).hexdigest()
+    return (ck or f"bytes:{len(data)}", f"{digest}:{len(data)}", eff_max_dim, eff_quality)
+
+
+def _make_inline_preview(
+    data: bytes,
+    mime_type: str,
+    *,
+    max_dim: int = 1280,
+    quality: int = DEFAULT_INLINE_PREVIEW_QUALITY,
+    cache_key: str | None = None,
+    etag: str | None = None,
+    cache: InlinePreviewCache | None = None,
+) -> tuple[bytes, str]:
+    if len(data) <= DEFAULT_INLINE_PREVIEW_THRESHOLD_BYTES or Image is None:
         return data, mime_type
+    preview_cache = cache if cache is not None else _INLINE_PREVIEW_CACHE
+    lru_key = _build_inline_preview_cache_key(
+        data,
+        max_dim=max_dim,
+        quality=quality,
+        cache_key=cache_key,
+        etag=etag,
+    )
+    cached = preview_cache.get(lru_key)
+    if cached is not None:
+        return cached
+    eff_max_dim, eff_quality = lru_key[2], lru_key[3]
     try:
         with Image.open(io.BytesIO(data)) as img:
             if ImageOps is not None:
                 img = ImageOps.exif_transpose(img)
-            img.thumbnail((max_dim, max_dim))
+            img.thumbnail((eff_max_dim, eff_max_dim))
             out = io.BytesIO()
-            img.convert("RGB").save(out, format="JPEG", quality=86, optimize=True)
-            return out.getvalue(), "image/jpeg"
+            img.convert("RGB").save(out, format="JPEG", quality=eff_quality, optimize=True)
+            result = (out.getvalue(), "image/jpeg")
+            preview_cache.put(lru_key, result)
+            return result
     except Exception:
         return data, mime_type
+
+
+async def _make_inline_preview_async(
+    data: bytes,
+    mime_type: str,
+    *,
+    max_dim: int = 1280,
+    quality: int = DEFAULT_INLINE_PREVIEW_QUALITY,
+    cache_key: str | None = None,
+    etag: str | None = None,
+    cache: InlinePreviewCache | None = None,
+) -> tuple[bytes, str]:
+    """Non-blocking variant of :func:`_make_inline_preview` for async routes/bridges."""
+    if len(data) <= DEFAULT_INLINE_PREVIEW_THRESHOLD_BYTES or Image is None:
+        return data, mime_type
+    preview_cache = cache if cache is not None else _INLINE_PREVIEW_CACHE
+    if cache_key and etag:
+        lru_key = _build_inline_preview_cache_key(
+            data,
+            max_dim=max_dim,
+            quality=quality,
+            cache_key=cache_key,
+            etag=etag,
+        )
+        cached = preview_cache.get(lru_key)
+        if cached is not None:
+            return cached
+    return await asyncio.to_thread(
+        _make_inline_preview,
+        data,
+        mime_type,
+        max_dim=max_dim,
+        quality=quality,
+        cache_key=cache_key,
+        etag=etag,
+        cache=preview_cache,
+    )
 
 
 def _safe_marker_name(value: Any) -> str:

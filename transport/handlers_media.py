@@ -226,12 +226,19 @@ async def h_album_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         include_data = req.q_flag("data")
         res = ctx.service.list_album(world_id=world_id, all_worlds=all_worlds, limit=limit, offset=offset)
         if include_data:
-            for entry in res.get("entries", []):
-                ck = str(entry.get("art_key") or entry.get("cache_key") or "").strip()
-                if ck:
-                    loaded = ctx.scene_art_bridge.get_scene_art_data_url(ck)
-                    if isinstance(loaded, dict) and loaded.get("data_url"):
-                        entry["data_url"] = loaded["data_url"]
+            entries = res.get("entries", [])
+            if entries:
+                bridge = ctx.scene_art_bridge
+
+                def _hydrate_album() -> None:
+                    for entry in entries:
+                        ck = str(entry.get("art_key") or entry.get("cache_key") or "").strip()
+                        if ck:
+                            loaded = bridge.get_scene_art_data_url(ck)
+                            if isinstance(loaded, dict) and loaded.get("data_url"):
+                                entry["data_url"] = loaded["data_url"]
+
+                await asyncio.to_thread(_hydrate_album)
         return ok(res)
     except Exception as exc:
         return err(f"查询旅途手账失败：{exc}", 400)
@@ -472,7 +479,12 @@ async def h_art_jobs_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult
         world_id = req.q("world_id") or None
         limit = int(req.q("limit") or 12)
         inc_data = req.q_flag("data")
-        jobs = ctx.scene_art_bridge.list_art_jobs(world_id=world_id, limit=limit, include_data_url=inc_data)
+        jobs = await asyncio.to_thread(
+            ctx.scene_art_bridge.list_art_jobs,
+            world_id=world_id,
+            limit=limit,
+            include_data_url=inc_data,
+        )
         return ok({"jobs": jobs})
     except Exception as exc:
         return err(f"查询绘制任务列表失败：{exc}", 400)
@@ -481,7 +493,11 @@ async def h_art_jobs_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult
 @route_handler("art_job_get")
 async def h_art_job_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     job_id = req.param("job_id")
-    job = ctx.scene_art_bridge.get_art_job(job_id, include_data_url=req.q_flag("data"))
+    job = await asyncio.to_thread(
+        ctx.scene_art_bridge.get_art_job,
+        job_id,
+        include_data_url=req.q_flag("data"),
+    )
     if job is None:
         return err("未找到该后台绘制任务", 404)
     return ok({"job": job})
@@ -489,7 +505,7 @@ async def h_art_job_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 
 @route_handler("scene_art_image")
 async def h_scene_art_image(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    loaded = ctx.scene_art_bridge.get_scene_art_bytes(req.param("cache_key"))
+    loaded = await asyncio.to_thread(ctx.scene_art_bridge.get_scene_art_bytes, req.param("cache_key"))
     if loaded is None:
         return err("未找到该场景画作缓存", 404)
     return _image_result(req, loaded, "public, max-age=3600")
@@ -497,7 +513,7 @@ async def h_scene_art_image(ctx: RouterContext, req: NeutralRequest) -> HttpResu
 
 @route_handler("scene_art_data")
 async def h_scene_art_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    data = ctx.scene_art_bridge.get_scene_art_data_url(req.param("cache_key"))
+    data = await asyncio.to_thread(ctx.scene_art_bridge.get_scene_art_data_url, req.param("cache_key"))
     if data is None:
         return err("未找到该场景画作缓存", 404)
     return ok(data)
@@ -540,17 +556,23 @@ async def h_photos_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             limit=limit,
         )
         if include_data:
-            bridge = ctx.scene_art_bridge
-            for item in res.get("photos", []):
-                pk = str(item.get("photo_key") or "").strip()
-                ck = str(item.get("art_key") or item.get("cache_key") or "").strip()
-                loaded = None
-                if pk:
-                    loaded = bridge.get_photo_pin_data_url(pk)
-                elif ck:
-                    loaded = bridge.get_scene_art_data_url(ck)
-                if isinstance(loaded, dict) and loaded.get("data_url"):
-                    item["data_url"] = loaded["data_url"]
+            photos = res.get("photos", [])
+            if photos:
+                bridge = ctx.scene_art_bridge
+
+                def _hydrate_photos() -> None:
+                    for item in photos:
+                        pk = str(item.get("photo_key") or "").strip()
+                        ck = str(item.get("art_key") or item.get("cache_key") or "").strip()
+                        loaded = None
+                        if pk:
+                            loaded = bridge.get_photo_pin_data_url(pk)
+                        elif ck:
+                            loaded = bridge.get_scene_art_data_url(ck)
+                        if isinstance(loaded, dict) and loaded.get("data_url"):
+                            item["data_url"] = loaded["data_url"]
+
+                await asyncio.to_thread(_hydrate_photos)
         return ok(res)
     except Exception as exc:
         return err(f"查询地点照片墙失败：{exc}", 400)
@@ -609,7 +631,7 @@ async def h_photos_sync_companion(ctx: RouterContext, req: NeutralRequest) -> Ht
 
 @route_handler("photo_pin_image")
 async def h_photo_pin_image(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    loaded = ctx.scene_art_bridge.get_photo_pin_bytes(req.param("photo_key"))
+    loaded = await asyncio.to_thread(ctx.scene_art_bridge.get_photo_pin_bytes, req.param("photo_key"))
     if loaded is None:
         return err("未找到该地点照片", 404)
     return _image_result(req, loaded, "public, max-age=3600")
@@ -617,7 +639,7 @@ async def h_photo_pin_image(ctx: RouterContext, req: NeutralRequest) -> HttpResu
 
 @route_handler("photo_pin_data")
 async def h_photo_pin_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    data = ctx.scene_art_bridge.get_photo_pin_data_url(req.param("photo_key"))
+    data = await asyncio.to_thread(ctx.scene_art_bridge.get_photo_pin_data_url, req.param("photo_key"))
     if data is None:
         return err("未找到该地点照片", 404)
     return ok(data)
@@ -909,7 +931,8 @@ async def h_world_backdrop_history(ctx: RouterContext, req: NeutralRequest) -> H
         include_thumbs = str(req.q("thumbs") or "1").strip().lower() not in ("0", "false", "no")
         target = req.q("target") or "indoor"
         return ok(
-            ctx.scene_art_bridge.list_backdrop_history(
+            await asyncio.to_thread(
+                ctx.scene_art_bridge.list_backdrop_history,
                 target=str(target) if req.is_dashboard else target,
                 space_id=req.q("space_id") or None,
                 world_id=req.q("world_id") or None,
@@ -925,7 +948,8 @@ async def h_world_backdrop_revert(ctx: RouterContext, req: NeutralRequest) -> Ht
     try:
         payload = await req.json()
         return ok(
-            ctx.scene_art_bridge.revert_backdrop_version(
+            await asyncio.to_thread(
+                ctx.scene_art_bridge.revert_backdrop_version,
                 version_id=str(payload.get("version_id") or ""),
                 target=str(payload.get("target") or "indoor"),
                 space_id=payload.get("space_id"),
@@ -939,7 +963,7 @@ async def h_world_backdrop_revert(ctx: RouterContext, req: NeutralRequest) -> Ht
 # --------------------------------------------------------------------------- World art / map image
 @route_handler("world_art_image")
 async def h_world_art_image(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    loaded = ctx.scene_art_bridge.get_map_art_bytes(req.param("art_key"))
+    loaded = await asyncio.to_thread(ctx.scene_art_bridge.get_map_art_bytes, req.param("art_key"))
     if loaded is None:
         return err("未找到该地图底图缓存", 404)
     return _image_result(req, loaded, "public, max-age=3600")
@@ -947,7 +971,7 @@ async def h_world_art_image(ctx: RouterContext, req: NeutralRequest) -> HttpResu
 
 @route_handler("world_art_data")
 async def h_world_art_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    data = ctx.scene_art_bridge.get_map_art_data_url(req.param("art_key"))
+    data = await asyncio.to_thread(ctx.scene_art_bridge.get_map_art_data_url, req.param("art_key"))
     if data is None:
         return err("未找到该地图底图缓存", 404)
     return ok(data)
@@ -960,7 +984,7 @@ async def h_world_map_image(ctx: RouterContext, req: NeutralRequest) -> HttpResu
     )
     if not art_key:
         return err("当前世界未配置自定义或 AI 世界地图底图", 404)
-    loaded = ctx.scene_art_bridge.get_map_art_bytes(art_key)
+    loaded = await asyncio.to_thread(ctx.scene_art_bridge.get_map_art_bytes, art_key)
     if loaded is None:
         return err("未找到世界地图底图文件", 404)
     return _image_result(req, loaded, "public, max-age=3600")
@@ -973,7 +997,7 @@ async def h_world_map_image_data(ctx: RouterContext, req: NeutralRequest) -> Htt
     )
     if not art_key:
         return ok({"has_image": False, "data_url": ""})
-    data = ctx.scene_art_bridge.get_map_art_data_url(art_key)
+    data = await asyncio.to_thread(ctx.scene_art_bridge.get_map_art_data_url, art_key)
     if data is None:
         return ok({"has_image": False, "data_url": ""})
     return ok({"has_image": True, **data})
@@ -989,7 +1013,7 @@ async def h_world_vision_analyze(ctx: RouterContext, req: NeutralRequest) -> Htt
                 ctx.service, world_id=payload.get("world_id"), role_id=payload.get("role_id")
             )
             if art_key:
-                art_data = ctx.scene_art_bridge.get_map_art_data_url(art_key)
+                art_data = await asyncio.to_thread(ctx.scene_art_bridge.get_map_art_data_url, art_key)
                 if isinstance(art_data, dict):
                     image_ref = str(art_data.get("data_url") or "")
         return ok(await ctx.service.analyze_world_map_vision(payload, image_ref=image_ref))

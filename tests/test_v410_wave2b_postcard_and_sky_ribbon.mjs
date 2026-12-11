@@ -189,6 +189,90 @@ test("Idea #8 Sky Resonance Ribbon: solar elevation, sky tokens, all 4 resonance
 
   // 5. Group scope privacy wall: returns null
   assert.equal(buildSkyResonanceRibbonModel({ ...rainState, scope: "group" }), null);
+
+  // 6. follow_user fallback must NOT evaluate remote city astronomical solar elevation
+  // 2026-12-11T13:36:00Z = 21:36 Asia/Shanghai (night) / 14:36 Europe/Paris (daytime afternoon)
+  const decNightCst = new Date("2026-12-11T13:36:00Z");
+  const followUserDirect = resolveCitySkyPhase({
+    lat: 48.8566,
+    lng: 2.3522,
+    solarPhase: "",
+    tzName: "Asia/Shanghai",
+    timezoneMode: "follow_user",
+    nowDate: decNightCst,
+  });
+  assert.equal(followUserDirect.phase, "night");
+  assert.equal(followUserDirect.elevationDeg, null);
+
+  // In role_city mode, missing solarPhase still falls back to remote astronomical elevation
+  const roleCityDirect = resolveCitySkyPhase({
+    lat: 48.8566,
+    lng: 2.3522,
+    solarPhase: "",
+    tzName: "Europe/Paris",
+    timezoneMode: "role_city",
+    nowDate: decNightCst,
+  });
+  assert.equal(roleCityDirect.phase, "afternoon");
+  assert.ok(roleCityDirect.elevationDeg > 0, `Expected daytime Paris elevation, got ${roleCityDirect.elevationDeg}`);
+
+  // Backend "blue_hour" solar_phase hint must normalize to "dusk" (never fall through to remote elevation)
+  const blueHourPhase = resolveCitySkyPhase({
+    lat: 48.8566,
+    lng: 2.3522,
+    solarPhase: "blue_hour",
+    tzName: "Asia/Shanghai",
+    timezoneMode: "follow_user",
+    nowDate: decNightCst,
+  });
+  assert.equal(blueHourPhase.phase, "dusk");
+  assert.equal(blueHourPhase.elevationDeg, null);
+
+  // Full ribbon model in follow_user mode with stale snap.timezone and empty solar_phase
+  const followUserNightState = {
+    scope: "private",
+    world: { role_name: "星屿伙伴" },
+    config: { role_timezone_mode: "follow_user" },
+    user_home: { city: "上海", timezone: "Asia/Shanghai", lat: 31.2304, lng: 121.4737 },
+    user_live_context: {
+      location: { city: "上海", lat: 31.2304, lng: 121.4737 },
+      weather: { condition: "晴", temperature_c: 9 },
+    },
+    scene_snapshot: {
+      role_name: "星屿伙伴",
+      city: "巴黎",
+      latitude: 48.8566,
+      longitude: 2.3522,
+      timezone: "Europe/Paris",
+      solar_phase: "",
+      weather: { condition: "晴", temperature_c: 5 },
+      distance_arc: { distance_km: 9260, user_timezone: "Asia/Shanghai", timezone_mode: "follow_user" },
+    },
+  };
+  const followUserModel = buildSkyResonanceRibbonModel(followUserNightState, decNightCst);
+  assert.ok(followUserModel);
+  assert.equal(followUserModel.ownerSkyPhase, "night");
+  assert.equal(followUserModel.roleSkyPhase, "night");
+  assert.equal(followUserModel.roleElevationDeg, null);
+  assert.equal(followUserModel.rightColorToken, "var(--mc-sky-night)");
+  assert.equal(followUserModel.roleTime, "21:36");
+  assert.equal(followUserModel.connector, "9,260 km · 同频");
+
+  // Full ribbon model in explicit role_city mode keeps remote city daytime sky contrast
+  const roleCityState = {
+    ...followUserNightState,
+    config: { role_timezone_mode: "role_city" },
+    scene_snapshot: {
+      ...followUserNightState.scene_snapshot,
+      timezone_mode: "role_city",
+      distance_arc: { distance_km: 9260, user_timezone: "Asia/Shanghai", timezone_mode: "role_city", timezone_diff_hours: -7 },
+    },
+  };
+  const roleCityModel = buildSkyResonanceRibbonModel(roleCityState, decNightCst);
+  assert.ok(roleCityModel);
+  assert.equal(roleCityModel.ownerSkyPhase, "night");
+  assert.equal(roleCityModel.roleSkyPhase, "afternoon");
+  assert.equal(roleCityModel.rightColorToken, "var(--mc-sky-afternoon)");
 });
 
 test("Wave 2B Hygiene & +0 KB Boot Guard: lazy-only imports, <=1200L, 0 #hex/bare-radius/localStorage/CDN", () => {

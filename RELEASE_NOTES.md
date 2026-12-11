@@ -1,5 +1,31 @@
 # 陪伴地图 (`astrbot_plugin_map_companion`) 发布说明
 
+## v1.0.1 — 场景画作预览异步下放与有界 LRU 缓存 × 夜间晴夜气象语义分离 × 同频时区天光丝带对齐
+
+本维护版本基于 `v1.0.0`（AGPL-3.0）发布，重点根治 **大图场景预览阻塞主线程事件循环** 与 **同频陪伴模式夜间晴天/天光丝带误判白昼** 两类体验问题，并清理 4 份历史测试文件换行符规范。
+
+---
+
+### 1. 场景画作内联预览异步下放与有界 LRU 缓存（事件循环性能优化）
+- **根因消除**：原 `bridges/scene_art/common.py` 中 `_make_inline_preview()` 在每次请求 `>550 KiB` PNG 时直接在 AstrBot 主线程事件循环中同步执行 Pillow 解码、`exif_transpose()`、`thumbnail()` 与 `optimize=True` JPEG 编码，且无缓存，容易在打开场景卡片、相册或照片墙时造成 `1.5s+` 事件循环卡顿。
+- **核心改进**：
+  - 在 `bridges/scene_art/common.py` 新增线程安全有界 LRU 缓存 `InlinePreviewCache`（上限 `64` 条 / `16 MiB`，基于 `OrderedDict` + `threading.RLock`，按 `(cache_key_or_digest, etag, max_dim, quality)` 索引）及 `_make_inline_preview_async()`；
+  - 在 `bridges/scene_art/providers.py`、`generation.py`、`media_jobs.py` 与 `bridges/scene_art_bridge.py` 贯通稳定的 `(cache_key, etag)` 缓存键与 `asyncio.to_thread(...)` 非阻塞辅助接口；
+  - 将 `transport/handlers_media.py` 中全部 15 个图片/预览/相册/底图读取 HTTP 处理器统一通过 `asyncio.to_thread(...)` 下放至工作线程，彻底消除主线程图片编解码阻塞。
+
+### 2. 夜间「晴夜」气象语义分离与同频时区天光丝带修正
+- **世界实时上下文与视觉简报（`core/world_context_writer.py`）**：
+  - 新增纯函数 `format_weather_condition_for_solar_phase(condition, solar_phase)`：当 `snap.solar_phase` 处于 `night` 或 `blue_hour` 时，将晴朗气象描述（`晴` / `晴朗` / `大晴` / `晴天`）规范格式化为 `晴夜`（例如 `晴夜 5°C`），在 `build_world_live_context()` 与 `build_scene_visual_brief_text()` 中杜绝深夜上下文误诱发出白昼日照描写，同时完整保留白昼与非晴天气象原文。
+- **双城晴雨天光共鸣带（`pages/陪伴地图/js/sky-resonance-ribbon.js`）**：
+  - `resolveCitySkyPhase()` 与 `buildSkyResonanceRibbonModel()` 完整尊重 `role_timezone_mode === "follow_user"`：在同频陪伴模式下，回退天光推演跳过远端城市的天文太阳高度角计算，改按用户生效时区时钟（并回退至 `ownerSky.phase`）推导天光阶段；跨时区 `role_city` 模式则继续按远端城市天文高度角推演；
+  - 补齐 `blue_hour` / `twilight` → `dusk` 与 `golden_hour` → `sunset` 阶段别名映射，确保后端 `blue_hour` 快照精准渲染 `--mc-sky-dusk` 暮色丝带。
+
+### 3. 回归测试与仓库卫生
+- 新增后端回归测试 `tests/test_scene_preview_and_night_sky.py` 并扩展前端 `tests/test_v410_wave2b_postcard_and_sky_ribbon.mjs`；
+- 按 `.gitattributes`（`eol=lf`）规范化 4 份既有测试文件行尾换行符（零代码逻辑变更）。
+
+---
+
 ## v1.0.0 — 正式版：安全鉴权与隐私加固 × 3 域精简对话工具 × 高德直连与真实地图拖拽 × 全栈 3D/前端与跨插件生态协同
 
 本版本面向 AstrBot 官方插件市场正式发布（AGPL-3.0），在 `v1.0.0-beta.4` 基础上完成 **私聊主人鉴权与群聊严格脱敏、拓展包供应链校验与流式上传、16 合 3 高内聚域工具瘦身（~78% Token 降幅）、社区 PR `#5`（感谢 `@zhiyuWW`）高德直连地理编码与真实地图拖拽整合、WebGL/室内编辑/反代/移动端体验全面打磨、Android 客户端 6 项双向桥接与陪伴插件双阶生态联动**。
