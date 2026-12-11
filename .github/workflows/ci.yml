@@ -27,7 +27,7 @@ jobs:
       - name: Install runtime & test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt Pillow mcp pytest pytest-asyncio pytest-xdist aiohttp httpx
+          pip install -r requirements.txt Pillow "mcp>=1.8.0,<2" pytest pytest-asyncio pytest-xdist aiohttp httpx
 
       - name: Validate marketplace manifest & schema parity
         run: |

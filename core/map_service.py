@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -320,6 +321,7 @@ class MapCompanionService(
         self._llm_tool_sync_fn: Callable[[str, bool], Any] | None = None
         self._last_weather_codes: dict[str, str] = {}
         self._arrival_locks: dict[str, asyncio.Lock] = {}
+        self._arrival_sync_lock = threading.RLock()
 
         # Real-time SSE hub, RAM-only vision cache & Zero-token Living Routine Engine
         self.sse_hub = SSEEventHub()
@@ -1003,6 +1005,8 @@ class MapCompanionService(
         self,
         role_id: str | None = None,
         world_id: str | None = None,
+        *,
+        auto_advance_commute: bool = True,
     ) -> tuple[str, World, PresenceState, PlaceNode]:
         """Resolve ``(role_id, world, presence, current_place)`` safely with zero None crashes."""
         if not role_id:
@@ -1033,13 +1037,20 @@ class MapCompanionService(
                 world = replace(world, role_name=profile["role_name"])
 
         presence = self._ensure_presence_for_world(rid, world)
-        # Advance live commute if needed
-        if presence.state == "commuting":
-            updated, arrived = PresenceFSM.advance_commute(presence)
-            if arrived:
-                presence, _, _ = self._complete_arrival_sync(world, updated)
-            elif updated.updated_at != presence.updated_at:
-                presence = self.storage.upsert_presence(updated)
+        # Advance live commute if needed (serialized across threads to prevent duplicate arrivals)
+        if auto_advance_commute and presence.state == "commuting":
+            with self._arrival_sync_lock:
+                fresh_p = self.storage.get_presence(rid) or presence
+                if fresh_p.state == "commuting" and fresh_p.transit:
+                    updated, arrived = PresenceFSM.advance_commute(fresh_p)
+                    if arrived:
+                        presence, _, _ = self._complete_arrival_sync(world, updated)
+                    elif updated.updated_at != fresh_p.updated_at:
+                        presence = self.storage.upsert_presence(updated)
+                    else:
+                        presence = fresh_p
+                else:
+                    presence = fresh_p
 
         place = self.storage.get_place(world.world_id, presence.current_place_id)
         if place is None:

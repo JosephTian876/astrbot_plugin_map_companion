@@ -42,6 +42,9 @@ from core.world_context_writer import (
     estimate_context_tokens,
 )
 from core.world_models import PlaceNode
+from unittest.mock import patch
+
+import main as plugin_main
 from main import MapCompanionPlugin
 
 
@@ -562,21 +565,40 @@ async def test_ecosystem_zero_config_models_theme_sleep_calendar_kv_cache_and_ho
     assert review_res.provider_id == "host_review_vlm"
     assert "host_review_vlm" in called_pids
 
-    # 4. Standalone KV-cache hoisting: static guidance in system_prompt, dynamic JSON as real AstrBot TextPart
-    from astrbot.core.agent.message import TextPart
+    # 4. Standalone KV-cache hoisting: static guidance in system_prompt, dynamic JSON as AstrBot TextPart
+    try:
+        from astrbot.core.agent.message import TextPart as _TextPart
+        _text_part_patch = None
+    except ImportError:
+        class _TextPart:  # type: ignore[no-redef]
+            def __init__(self, text: str = "") -> None:
+                self.text = text
+                self.is_temp = False
+
+            def mark_as_temp(self):
+                self.is_temp = True
+                return self
+
+        _text_part_patch = patch.object(plugin_main, "AstrBotTextPart", _TextPart)
 
     req = SimpleNamespace(system_prompt="You are a warm companion.", extra_user_content_parts=[])
     ev_priv = SimpleNamespace(is_private_chat=lambda: True)
-    await plugin.on_llm_request_ambient_world(ev_priv, req)
-    assert STANDALONE_SPATIAL_GUIDANCE in req.system_prompt
-    assert "<map_world_live_context>" not in req.system_prompt
-    assert len(req.extra_user_content_parts) == 1
-    assert isinstance(req.extra_user_content_parts[0], TextPart)
-    assert "<map_world_live_context>" in req.extra_user_content_parts[0].text
+    if _text_part_patch is not None:
+        _text_part_patch.start()
+    try:
+        await plugin.on_llm_request_ambient_world(ev_priv, req)
+        assert STANDALONE_SPATIAL_GUIDANCE in req.system_prompt
+        assert "<map_world_live_context>" not in req.system_prompt
+        assert len(req.extra_user_content_parts) == 1
+        assert isinstance(req.extra_user_content_parts[0], _TextPart)
+        assert "<map_world_live_context>" in req.extra_user_content_parts[0].text
 
-    # Calling again on the same request is idempotent (no duplicate injection)
-    await plugin.on_llm_request_ambient_world(ev_priv, req)
-    assert len(req.extra_user_content_parts) == 1
+        # Calling again on the same request is idempotent (no duplicate injection)
+        await plugin.on_llm_request_ambient_world(ev_priv, req)
+        assert len(req.extra_user_content_parts) == 1
+    finally:
+        if _text_part_patch is not None:
+            _text_part_patch.stop()
 
     # Pure-text context stays <= 135 tokens and strips private fields in group
     rid2, w2, pres2, p2 = plugin.service.resolve_active_context()

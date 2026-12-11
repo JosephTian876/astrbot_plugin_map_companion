@@ -370,7 +370,7 @@ async def test_world_context_writer_standalone_dedup_and_all_four_llm_tools():
             assert hasattr(res_img, "content") and len(res_img.content) == 2
             assert res_img.content[0].type == "text"
             assert res_img.content[1].type == "image"
-            assert res_img.content[1].mimeType == "image/jpeg"
+            assert getattr(res_img.content[1], "mimeType", getattr(res_img.content[1], "mime_type", None)) == "image/jpeg"
             assert base64.b64decode(res_img.content[1].data).startswith(b"\xff\xd8\xff")
             parsed_sight = json.loads(res_img.content[0].text)
             assert parsed_sight["visual_source"].startswith("tier_b:")
