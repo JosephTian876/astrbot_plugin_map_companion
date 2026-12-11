@@ -6,6 +6,7 @@ description = "World-class standalone companion map plugin for AstrBot"
 requires-python = ">=3.11"
 dependencies = [
     "aiohttp>=3.9.0",
+    "Pillow>=10.0.0",
     "pyyaml>=6.0",
 ]
 

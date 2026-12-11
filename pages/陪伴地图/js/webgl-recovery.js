@@ -348,10 +348,7 @@ export function createWebglRecoveryStateMachine(
     try {
       engine._teardownMapLibreForRebuild?.();
       if (rebuildYieldMs > 0) {
-        await new Promise((resolve) => {
-          const t = setTimeout(resolve, rebuildYieldMs);
-          t?.unref?.();
-        });
+        await new Promise((resolve) => setTimeout(resolve, rebuildYieldMs));
       }
       if (destroyed) return false;
       engine._webglContextLost = false;
