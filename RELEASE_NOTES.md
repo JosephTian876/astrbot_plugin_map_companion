@@ -1,5 +1,24 @@
 # 陪伴地图 (`astrbot_plugin_map_companion`) 发布说明
 
+## v1.0.2 — AstrBot 不透明沙盒 iframe 控制台 CORS 报错清零
+
+本维护版本基于 `v1.0.1`（AGPL-3.0）发布，重点修复 AstrBot 沙盒页面（`sandbox="allow-scripts"` 不透明源 `origin === "null"`）下前端发起本地 `:18768/health` 直连探测所产生的浏览器控制台 CORS 报错，同时严格保持独立服务对 `Origin: null` 的零信任安全边界。
+
+---
+
+### 1. 不透明沙盒源跳过直连回环探测（`pages/陪伴地图/js/map-tile-transport.js`）
+- **根因消除**：在 AstrBot 沙盒 iframe（`window.origin === "null"` / `location.origin === "null"`）中，浏览器 `fetch` 固定携带 `Origin: null`。独立 `:18768` 服务出于安全策略严格拒绝 `Origin: null`，导致每次打开地图面板时前端执行 600ms 本地探测都会在 Chromium 控制台触发跨域 CORS 报错。
+- **核心改进**：
+  - 新增并导出 `isOpaqueSandboxOrigin()`，精准识别不透明沙盒源（`window.origin === "null"`、`location.origin === "null"`、`file:`、`data:` 等）；
+  - `probeDirectLoopbackBase()` 在命中不透明沙盒源时直接返回空串跳过 `:18768/health` 跨域探测，彻底消除控制台 CORS 报错与无谓探测等待，直接走稳定的 `12ms` 批量宿主桥接通道；
+  - 同源浏览器与桌面端访问 Dashboard 时继续完整保留 `:18768` 直连二进制加速探测，零性能退化。
+
+### 2. 安全边界与回归测试验证
+- **后端安全测试（`tests/test_standalone_server_security.py`）**：补充 `Origin: null` 对 `/health` 与 `/api/bootstrap` 的严格校验，确保独立服务始终拒绝不透明沙盒跨源访问（无 `Access-Control-Allow-Origin` 放行），防范沙盒 iframe 绕过本地服务隔离；
+- **前端回归测试（`tests/test_v271_wiki_and_perf_frontend.mjs`）**：新增 `isOpaqueSandboxOrigin()` 及 `probeDirectLoopbackBase()` 单元测试，验证 `origin === "null"` 下 0 次 `fetch` 调用、同源回环 Dashboard 正常完成 `:18768` 探测。
+
+---
+
 ## v1.0.1 — 场景画作预览异步下放与有界 LRU 缓存 × 夜间晴夜气象语义分离 × 同频时区天光丝带对齐
 
 本维护版本基于 `v1.0.0`（AGPL-3.0）发布，重点根治 **大图场景预览阻塞主线程事件循环** 与 **同频陪伴模式夜间晴天/天光丝带误判白昼** 两类体验问题，并清理 4 份历史测试文件换行符规范。

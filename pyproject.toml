@@ -1,6 +1,6 @@
 [project]
 name = "astrbot-plugin-map-companion"
-version = "1.0.1"
+version = "1.0.2"
 license = {file = "LICENSE"}
 description = "World-class standalone companion map plugin for AstrBot"
 requires-python = ">=3.11"
