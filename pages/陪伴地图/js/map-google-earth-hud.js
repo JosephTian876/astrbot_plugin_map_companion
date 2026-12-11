@@ -377,7 +377,10 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
       const frame = mk("button", "mc-ge-kc-ambient-btn");
       frame.type = "button"; frame.title = "点击查看大图与版权信息";
       const bg = mk("div", "mc-ge-ambient-bg");
-      bg.style.backgroundImage = `url("${resolvedPhotoUrl.replace(/"/g, "%22")}")`;
+      const safeCssUrl = /^(?:https?:\/\/|blob:|data:image\/)/i.test(String(resolvedPhotoUrl || "").trim())
+        ? String(resolvedPhotoUrl).trim().replace(/[\\"'()\r\n]/g, (c) => encodeURIComponent(c))
+        : "";
+      if (safeCssUrl) bg.style.backgroundImage = `url("${safeCssUrl}")`;
       const img = document.createElement("img");
       img.className = "mc-ge-ambient-img"; img.src = resolvedPhotoUrl; img.alt = wiki?.title || item.name || "地标实景";
       const badge = mkIco("span", "mc-ge-kc-hero-badge", "search", "维基影像");

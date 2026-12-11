@@ -372,19 +372,23 @@ export function create3dTransitVehiclesLayer(id = "mc-3d-transit-vehicles", { is
     return built;
   };
 
-  const scheduleIfMoving = () => {
+  const scheduleIfMoving = (delayOverride = null) => {
     // ZERO 60fps idle repaint burn when no active transit is moving!
     if (repaintTimer !== null || paused || !mapRef || !enabled || movingCount <= 0 || liteMode || prefersReduced()) return;
     if (typeof document !== "undefined" && document.hidden) return;
+    const waitMs = Number.isFinite(Number(delayOverride)) && Number(delayOverride) > 0 ? Number(delayOverride) : stepIntervalMs;
     repaintTimer = setTimeout(() => {
       repaintTimer = null;
       if (paused || !mapRef || !enabled || movingCount <= 0 || liteMode || (typeof document !== "undefined" && document.hidden)) return;
-      // 缩放/拖拽/飞越期间相机每帧都在重绘：暂停 15Hz 高程采样 + VBO 重建 + 地面拆分线 setData，静止后下一帧自动续跑
-      if (mapRef.isMoving?.()) return;
+      // 缩放/拖拽/飞越期间延后重调度，杜绝交互结束瞬间永久停帧
+      if (mapRef.isMoving?.()) { scheduleIfMoving(120); return; }
       rebuildMesh(Date.now());
       if (movingCount > 0) mapRef.triggerRepaint?.();
-    }, stepIntervalMs);
+    }, waitMs);
     repaintTimer?.unref?.();
+  };
+  const onMoveEndWake = () => {
+    if (!paused && enabled && movingCount > 0 && !liteMode) scheduleIfMoving();
   };
 
   const getProgram = (gl, shaderData) => {
@@ -411,9 +415,9 @@ export function create3dTransitVehiclesLayer(id = "mc-3d-transit-vehicles", { is
     id, type: "custom", renderingMode: "3d",
     pause() { paused = true; clearTimer(); },
     resume() { paused = false; if (enabled && movingCount > 0 && !liteMode) { rebuildMesh(Date.now()); mapRef?.triggerRepaint?.(); } },
-    onAdd(map, gl) { mapRef = map; vbo = gl.createBuffer(); dirtyBuffer = pendingVertices.length > 0; },
+    onAdd(map, gl) { mapRef = map; vbo = gl.createBuffer(); dirtyBuffer = pendingVertices.length > 0; map?.on?.("moveend", onMoveEndWake); },
     onRemove(_map, gl) {
-      clearTimer();
+      clearTimer(); mapRef?.off?.("moveend", onMoveEndWake);
       if (vbo) { try { gl.deleteBuffer(vbo); } catch (_) {} vbo = null; }
       for (const e of programs.values()) if (e?.prog) { try { gl.deleteProgram(e.prog); } catch (_) {} }
       programs.clear(); mapRef = null;
@@ -424,8 +428,7 @@ export function create3dTransitVehiclesLayer(id = "mc-3d-transit-vehicles", { is
       if ("liteMode" in opts) liteMode = Boolean(opts.liteMode);
       if ("enabled" in opts) enabled = Boolean(opts.enabled);
       vehicles = Array.isArray(nextVehicles) ? nextVehicles : [];
-      clearTimer();
-      rebuildMesh(opts.nowMs ?? Date.now());
+      clearTimer(); rebuildMesh(opts.nowMs ?? Date.now());
       if (enabled && vehicleCount > 0) mapRef?.triggerRepaint?.();
     },
     getStats() { return { vehicleCount, movingCount, vertexCount, enabled, mode, repaintTimerActive: repaintTimer !== null }; },
@@ -436,7 +439,7 @@ export function create3dTransitVehiclesLayer(id = "mc-3d-transit-vehicles", { is
       const entry = getProgram(gl, shaderData); if (!entry) return;
       if (dirtyBuffer) { gl.bindBuffer(gl.ARRAY_BUFFER, vbo); gl.bufferData(gl.ARRAY_BUFFER, pendingVertices, gl.DYNAMIC_DRAW); dirtyBuffer = false; }
       const canvas = gl.canvas, vpW = Math.max(1, canvas?.width || 1024), vpH = Math.max(1, canvas?.height || 768);
-      const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
+      const dpr = Math.max(1, Number(mapRef?.getPixelRatio?.()) || (typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1));
       const camAltM = computeCameraAltitudeForZoom(Number(mapRef?.getZoom?.() ?? 3), mapRef?.getCenter?.()?.lat || 0, vpH / Math.max(1, dpr));
       const isGlobe = String(shaderData?.define || "").includes("GLOBE");
       const shifted = shiftMercatorMatrixRTE(isGlobe && proj.fallbackMatrix ? proj.fallbackMatrix : proj.mainMatrix, mercOrigin[0], mercOrigin[1]);

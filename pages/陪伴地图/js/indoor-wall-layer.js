@@ -75,6 +75,9 @@ export function subtractOpenings(spans = [], openings = []) {
   return pieces.filter((p) => p.b - p.a > 1.5);
 }
 
+export const DEFAULT_WINDOW_WIDTH = 84;
+const MIN_WINDOW_WIDTH = 24;
+
 function collectRoomOpenings(rooms = []) {
   const doorOpenings = [];
   const winOpenings = [];
@@ -105,7 +108,7 @@ function collectRoomOpenings(rooms = []) {
     for (const win of room.windows || []) {
       const wx = Number(win?.x);
       const wy = Number(win?.y);
-      const ww = Math.max(12, Number(win?.w || 64));
+      const ww = Math.max(MIN_WINDOW_WIDTH, Number(win?.w || DEFAULT_WINDOW_WIDTH));
       const side = String(win?.side || "top").toLowerCase();
       if (!Number.isFinite(wx) || !Number.isFinite(wy)) continue;
       if (side === "top" || side === "bottom") {
@@ -368,7 +371,7 @@ export function renderStorybookWindow(win, { isWarmNight = false, lampHalo = fal
   if (!win || !Number.isFinite(Number(win.x)) || !Number.isFinite(Number(win.y))) return "";
   const x = round1(win.x);
   const y = round1(win.y);
-  const w = Math.max(24, round1(win.w || 84));
+  const w = Math.max(MIN_WINDOW_WIDTH, round1(win.w || DEFAULT_WINDOW_WIDTH));
   const side = String(win.side || "top").toLowerCase();
   const glassFill = isWarmNight ? "var(--mc-fp-sun-cool)" : lampHalo ? "var(--mc-fp-sun)" : "var(--mc-fp-glass)";
   const curtainLen = Math.min(18, Math.max(9, w * 0.16));

@@ -805,12 +805,30 @@
   box-shadow: 0 4px 12px rgba(24, 20, 16, 0.22);
   cursor: pointer;
   overflow: visible;
-  transition: transform 160ms var(--mc-ease), width 160ms var(--mc-ease), height 160ms var(--mc-ease);
+  transition: width 160ms var(--mc-ease), height 160ms var(--mc-ease), box-shadow 160ms var(--mc-ease);
+}
+
+.mc-ml-photo-pin-inner {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--mc-r-2xs);
+  overflow: hidden;
+  transition: transform 160ms var(--mc-ease);
 }
 
 .mc-ml-photo-pin:hover {
-  transform: translateY(-2px) scale(1.06);
   z-index: 8;
+  box-shadow: 0 8px 18px rgba(24, 20, 16, 0.3);
+}
+
+.mc-ml-photo-pin:hover .mc-ml-photo-pin-inner {
+  transform: translateY(-2px) scale(1.06);
+}
+
+.mc-ml-photo-pin.is-compact-dot .mc-ml-photo-pin-inner {
+  border-radius: 50%;
 }
 
 .mc-ml-photo-pin.is-stack::before {
@@ -3444,15 +3462,22 @@ body.mc-theater-fullscreen .mc-stage-host {
   position: absolute;
   width: 14px;
   height: 14px;
+  pointer-events: none;
+  overflow: visible;
+}
+.mc-elev-scrub-dot {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
   border-radius: var(--mc-r-pill);
   background: var(--mc-hud-gold);
   border: 2px solid var(--mc-hud-border-dark);
   box-shadow: 0 0 12px color-mix(in srgb, var(--mc-hud-gold) 78%, transparent);
   animation: mcElevPulse 1.5s ease-in-out infinite;
   will-change: transform, opacity;
-  pointer-events: none;
 }
-.mc-elev-scrub-pin::after {
+.mc-elev-scrub-dot::after {
   content: "";
   position: absolute;
   inset: -2px;
@@ -3462,9 +3487,12 @@ body.mc-theater-fullscreen .mc-stage-host {
   will-change: transform, opacity;
   pointer-events: none;
 }
-.mc-elev-scrub-pin.is-replay {
+.mc-elev-scrub-pin.is-replay .mc-elev-scrub-dot {
   background: var(--mc-hud-accent-cyan);
   box-shadow: 0 0 14px rgba(100, 227, 255, 0.9);
+}
+.mc-elev-scrub-pin.is-replay .mc-elev-scrub-dot::after {
+  border-color: var(--mc-hud-accent-cyan);
 }
 .mc-replay-bar {
   position: absolute;
@@ -3537,15 +3565,24 @@ body.mc-theater-fullscreen .mc-stage-host {
    ============================================================================ */
 
 /* Item #5: 离线/滞后用户头像柔暗环 + 状态胶囊 + 重连指引浮层 */
+.mc-ml-user-marker.is-stale,
+.mc-ml-user-marker.is-offline {
+  opacity: 0.78;
+  border-style: dashed;
+}
+.mc-ml-user-marker.is-stale::after,
+.mc-ml-user-marker.is-offline::after,
 .mc-ml-user-marker.is-stale .mc-ml-user-ring,
 .mc-ml-user-marker.is-offline .mc-ml-user-ring {
-  opacity: 0.72;
+  opacity: 0.42;
   filter: saturate(0.55);
   border-style: dashed;
 }
+.mc-ml-user-marker.is-stale .mc-user-pin-img,
+.mc-ml-user-marker.is-offline .mc-user-pin-img,
 .mc-ml-user-marker.is-stale .mc-ml-user-avatar,
 .mc-ml-user-marker.is-offline .mc-ml-user-avatar {
-  filter: saturate(0.65) brightness(0.92);
+  filter: saturate(0.55) brightness(0.9);
 }
 .mc-user-gps-pill {
   position: absolute;
@@ -3894,9 +3931,10 @@ body.mc-theater-fullscreen .mc-stage-host {
 .mc-search-guide-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1200;
-  background: rgba(8, 12, 22, 0.56);
-  backdrop-filter: blur(6px);
+  z-index: var(--mc-z-search-guide, 92);
+  background: rgba(8, 12, 22, 0.68);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3904,7 +3942,7 @@ body.mc-theater-fullscreen .mc-stage-host {
 }
 .mc-search-guide-modal {
   position: relative;
-  z-index: 1201;
+  z-index: var(--mc-z-search-guide-modal, 93);
   width: min(760px, 100%);
   max-height: min(84vh, 720px);
   overflow-y: auto;

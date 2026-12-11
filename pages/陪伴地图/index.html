@@ -23,6 +23,7 @@
         if (em === "android") {
           document.documentElement.dataset.embed = "android";
           document.documentElement.classList.add("mc-embed-android", "mc-mobile-ui");
+          if (!th) document.documentElement.dataset.embedTheme = "light";
         } else if (window.innerWidth < 768 || (window.innerHeight <= 500 && window.innerWidth <= 960)) {
           document.documentElement.classList.add("mc-mobile-ui");
         }
@@ -30,7 +31,16 @@
           var resolved = aliasMap[th];
           document.documentElement.dataset.theme = resolved;
           document.documentElement.dataset.embedTheme = (resolved === "night" || resolved === "walnut") ? "dark" : "light";
+          if (em === "android") window.__MC_ANDROID_LOCKED_THEME__ = resolved;
         }
+        var axRadius = (sp.get("radius") || "").trim().toLowerCase();
+        if (axRadius === "sharp" || axRadius === "standard" || axRadius === "round") document.documentElement.dataset.radius = axRadius;
+        var axDensity = (sp.get("density") || "").trim().toLowerCase();
+        if (axDensity === "compact" || axDensity === "roomy") document.documentElement.dataset.density = axDensity;
+        var axScale = (sp.get("type_scale") || sp.get("typeScale") || "").trim().toLowerCase();
+        if (axScale === "s" || axScale === "l" || axScale === "xl") document.documentElement.dataset.typeScale = axScale;
+        var axMotion = (sp.get("motion") || "").trim().toLowerCase();
+        if (axMotion === "low" || axMotion === "off") document.documentElement.dataset.motion = axMotion;
       } catch (_) {}
       try {
         var rawAv = window.localStorage && window.localStorage.getItem("mc_char_avatar_v1");
@@ -61,122 +71,123 @@
   </script>
   <meta name="mc-maplibre-vendor-src" content="./vendor/maplibre-gl.js" />
   <link rel="stylesheet" href="./vendor/maplibre-gl.css" />
-  <link rel="stylesheet" href="./styles/tokens.css?v=1.0.0-beta.4" />
-  <link rel="stylesheet" href="./styles/layout.css?v=1.0.0-beta.4" />
-  <link rel="stylesheet" href="./styles/map-views.css?v=1.0.0-beta.4" />
-  <link rel="stylesheet" href="./styles/scene-stage.css?v=1.0.0-beta.4" />
-  <link rel="stylesheet" href="./styles/world-studio.css?v=1.0.0-beta.4" />
-  <link rel="stylesheet" href="./styles/v24-living.css?v=1.0.0-beta.4" />
-  <link rel="stylesheet" href="./styles/cocreate-studio.css?v=1.0.0-beta.4" />
-  <link rel="stylesheet" href="./css/mobile-responsive.css?v=1.0.0-beta.4" />
+  <link rel="stylesheet" href="./styles/tokens.css?v=1.0.0" />
+  <link rel="stylesheet" href="./styles/layout.css?v=1.0.0" />
+  <link rel="stylesheet" href="./styles/map-views.css?v=1.0.0" />
+  <link rel="stylesheet" href="./styles/scene-stage.css?v=1.0.0" />
+  <link rel="stylesheet" href="./styles/world-studio.css?v=1.0.0" />
+  <link rel="stylesheet" href="./styles/v24-living.css?v=1.0.0" />
+  <link rel="stylesheet" href="./styles/cocreate-studio.css?v=1.0.0" />
+  <link rel="stylesheet" href="./css/mobile-responsive.css?v=1.0.0" />
   <script type="importmap">
     {
       "imports": {
-        "./offline-packs-ui.js": "./offline-packs-ui.js?v=1.0.0-beta.4",
-        "./js/android-bridge-helpers.js": "./js/android-bridge-helpers.js?v=1.0.0-beta.4",
-        "./js/api-client.js": "./js/api-client.js?v=1.0.0-beta.4",
-        "./js/app.js": "./js/app.js?v=1.0.0-beta.4",
-        "./js/art-job-tracker.js": "./js/art-job-tracker.js?v=1.0.0-beta.4",
-        "./js/celestial-starfield.js": "./js/celestial-starfield.js?v=1.0.0-beta.4",
-        "./js/cocreate-studio.js": "./js/cocreate-studio.js?v=1.0.0-beta.4",
-        "./js/custom-world-canvas.js": "./js/custom-world-canvas.js?v=1.0.0-beta.4",
-        "./js/ecosystem-bridge.js": "./js/ecosystem-bridge.js?v=1.0.0-beta.4",
-        "./js/ecosystem-nav-helpers.js": "./js/ecosystem-nav-helpers.js?v=1.0.0-beta.4",
-        "./js/expansion-hub-page.js": "./js/expansion-hub-page.js?v=1.0.0-beta.4",
-        "./js/fps-overlay-hud.js": "./js/fps-overlay-hud.js?v=1.0.0-beta.4",
-        "./js/global-search.js": "./js/global-search.js?v=1.0.0-beta.4",
-        "./js/global-search-index.js": "./js/global-search-index.js?v=1.0.0-beta.4",
-        "./js/ime-guard.js": "./js/ime-guard.js?v=1.0.0-beta.4",
-        "./js/indoor-architect-panel.js": "./js/indoor-architect-panel.js?v=1.0.0-beta.4",
-        "./js/indoor-avatar-motion.js": "./js/indoor-avatar-motion.js?v=1.0.0-beta.4",
-        "./js/indoor-catalog.js": "./js/indoor-catalog.js?v=1.0.0-beta.4",
-        "./js/indoor-draft-controller.js": "./js/indoor-draft-controller.js?v=1.0.0-beta.4",
-        "./js/indoor-furniture-art.js": "./js/indoor-furniture-art.js?v=1.0.0-beta.4",
-        "./js/indoor-living-effects.js": "./js/indoor-living-effects.js?v=1.0.0-beta.4",
-        "./js/indoor-popover-controller.js": "./js/indoor-popover-controller.js?v=1.0.0-beta.4",
-        "./js/indoor-studio-controller.js": "./js/indoor-studio-controller.js?v=1.0.0-beta.4",
-        "./js/indoor-studio-editor.js": "./js/indoor-studio-editor.js?v=1.0.0-beta.4",
-        "./js/indoor-svg-renderer.js": "./js/indoor-svg-renderer.js?v=1.0.0-beta.4",
-        "./js/indoor-wall-layer.js": "./js/indoor-wall-layer.js?v=1.0.0-beta.4",
-        "./js/itinerary-panel.js": "./js/itinerary-panel.js?v=1.0.0-beta.4",
-        "./js/journey-planner.js": "./js/journey-planner.js?v=1.0.0-beta.4",
-        "./js/journey-postcard.js": "./js/journey-postcard.js?v=1.0.0-beta.4",
-        "./js/layer-popover-art.js": "./js/layer-popover-art.js?v=1.0.0-beta.4",
-        "./js/lazy-controllers.js": "./js/lazy-controllers.js?v=1.0.0-beta.4",
-        "./js/map-3d-arcs-layer.js": "./js/map-3d-arcs-layer.js?v=1.0.0-beta.4",
-        "./js/map-3d-transit-vehicles.js": "./js/map-3d-transit-vehicles.js?v=1.0.0-beta.4",
-        "./js/map-art-studio.js": "./js/map-art-studio.js?v=1.0.0-beta.4",
-        "./js/map-cinematic-camera.js": "./js/map-cinematic-camera.js?v=1.0.0-beta.4",
-        "./js/map-controls-3d.js": "./js/map-controls-3d.js?v=1.0.0-beta.4",
-        "./js/map-earth-tools.js": "./js/map-earth-tools.js?v=1.0.0-beta.4",
-        "./js/map-elevation-replay.js": "./js/map-elevation-replay.js?v=1.0.0-beta.4",
-        "./js/map-engine-manager.js": "./js/map-engine-manager.js?v=1.0.0-beta.4",
-        "./js/map-engine-perf.js": "./js/map-engine-perf.js?v=1.0.0-beta.4",
-        "./js/map-fog-of-war-gl.js": "./js/map-fog-of-war-gl.js?v=1.0.0-beta.4",
-        "./js/map-globe-atmosphere-gl.js": "./js/map-globe-atmosphere-gl.js?v=1.0.0-beta.4",
-        "./js/map-globe-terminator-gl.js": "./js/map-globe-terminator-gl.js?v=1.0.0-beta.4",
-        "./js/map-google-earth-hud.js": "./js/map-google-earth-hud.js?v=1.0.0-beta.4",
-        "./js/map-graticule-ge.js": "./js/map-graticule-ge.js?v=1.0.0-beta.4",
-        "./js/map-layer-prefs.js": "./js/map-layer-prefs.js?v=1.0.0-beta.4",
-        "./js/map-local-search-index.js": "./js/map-local-search-index.js?v=1.0.0-beta.4",
-        "./js/map-marker-reconciler.js": "./js/map-marker-reconciler.js?v=1.0.0-beta.4",
-        "./js/map-marker-visibility.js": "./js/map-marker-visibility.js?v=1.0.0-beta.4",
-        "./js/map-mobile-gestures.js": "./js/map-mobile-gestures.js?v=1.0.0-beta.4",
-        "./js/map-nav-overlay.js": "./js/map-nav-overlay.js?v=1.0.0-beta.4",
-        "./js/map-resilience.js": "./js/map-resilience.js?v=1.0.0-beta.4",
-        "./js/map-streetview-modal.js": "./js/map-streetview-modal.js?v=1.0.0-beta.4",
-        "./js/map-synergy-hud.js": "./js/map-synergy-hud.js?v=1.0.0-beta.4",
-        "./js/map-tier0-canvas.js": "./js/map-tier0-canvas.js?v=1.0.0-beta.4",
-        "./js/map-tile-transport.js": "./js/map-tile-transport.js?v=1.0.0-beta.4",
-        "./js/mc-icons.js": "./js/mc-icons.js?v=1.0.0-beta.4",
-        "./js/memory-capsule-modal.js": "./js/memory-capsule-modal.js?v=1.0.0-beta.4",
-        "./js/mobile-map-hud.js": "./js/mobile-map-hud.js?v=1.0.0-beta.4",
-        "./js/mobile-sheets-renderer.js": "./js/mobile-sheets-renderer.js?v=1.0.0-beta.4",
-        "./js/mobile-ux-controller.js": "./js/mobile-ux-controller.js?v=1.0.0-beta.4",
-        "./js/model-settings-panel.js": "./js/model-settings-panel.js?v=1.0.0-beta.4",
-        "./js/mood-popover.js": "./js/mood-popover.js?v=1.0.0-beta.4",
-        "./js/onboarding-tour.js": "./js/onboarding-tour.js?v=1.0.0-beta.4",
-        "./js/performance-tuner-page.js": "./js/performance-tuner-page.js?v=1.0.0-beta.4",
-        "./js/photo-pin-hydrator.js": "./js/photo-pin-hydrator.js?v=1.0.0-beta.4",
-        "./js/photo-wall-drawer.js": "./js/photo-wall-drawer.js?v=1.0.0-beta.4",
-        "./js/quick-chat-composer.js": "./js/quick-chat-composer.js?v=1.0.0-beta.4",
-        "./js/render-tier-manager.js": "./js/render-tier-manager.js?v=1.0.0-beta.4",
-        "./js/route-geometry.js": "./js/route-geometry.js?v=1.0.0-beta.4",
-        "./js/scene-art-gallery.js": "./js/scene-art-gallery.js?v=1.0.0-beta.4",
-        "./js/scene-custom-art-popover.js": "./js/scene-custom-art-popover.js?v=1.0.0-beta.4",
-        "./js/search-guide-modal.js": "./js/search-guide-modal.js?v=1.0.0-beta.4",
-        "./js/settings-media-controller.js": "./js/settings-media-controller.js?v=1.0.0-beta.4",
-        "./js/skills-tools-controller.js": "./js/skills-tools-controller.js?v=1.0.0-beta.4",
-        "./js/sky-resonance-ribbon.js": "./js/sky-resonance-ribbon.js?v=1.0.0-beta.4",
-        "./js/sse-sync-client.js": "./js/sse-sync-client.js?v=1.0.0-beta.4",
-        "./js/standalone-fullscreen.js": "./js/standalone-fullscreen.js?v=1.0.0-beta.4",
-        "./js/state-store.js": "./js/state-store.js?v=1.0.0-beta.4",
-        "./js/text-companion-panel.js": "./js/text-companion-panel.js?v=1.0.0-beta.4",
-        "./js/topbar-controller.js": "./js/topbar-controller.js?v=1.0.0-beta.4",
-        "./js/travel-album.js": "./js/travel-album.js?v=1.0.0-beta.4",
-        "./js/ui-panels.js": "./js/ui-panels.js?v=1.0.0-beta.4",
-        "./js/user-avatar-controller.js": "./js/user-avatar-controller.js?v=1.0.0-beta.4",
-        "./js/v241-cinema-bridge.js": "./js/v241-cinema-bridge.js?v=1.0.0-beta.4",
-        "./js/virtual-world-editor.js": "./js/virtual-world-editor.js?v=1.0.0-beta.4",
-        "./js/vn-scene-stage.js": "./js/vn-scene-stage.js?v=1.0.0-beta.4",
-        "./js/webgl-probe.js": "./js/webgl-probe.js?v=1.0.0-beta.4",
-        "./js/webgl-recovery.js": "./js/webgl-recovery.js?v=1.0.0-beta.4",
-        "./js/world-studio-controller.js": "./js/world-studio-controller.js?v=1.0.0-beta.4",
-        "./js/world-studio-page.js": "./js/world-studio-page.js?v=1.0.0-beta.4",
-        "./js/world-welcome-card.js": "./js/world-welcome-card.js?v=1.0.0-beta.4"
+        "./offline-packs-ui.js": "./offline-packs-ui.js?v=1.0.0",
+        "./js/android-bridge-helpers.js": "./js/android-bridge-helpers.js?v=1.0.0",
+        "./js/api-client.js": "./js/api-client.js?v=1.0.0",
+        "./js/api-ws-client.js": "./js/api-ws-client.js?v=1.0.0",
+        "./js/app.js": "./js/app.js?v=1.0.0",
+        "./js/art-job-tracker.js": "./js/art-job-tracker.js?v=1.0.0",
+        "./js/celestial-starfield.js": "./js/celestial-starfield.js?v=1.0.0",
+        "./js/cocreate-studio.js": "./js/cocreate-studio.js?v=1.0.0",
+        "./js/custom-world-canvas.js": "./js/custom-world-canvas.js?v=1.0.0",
+        "./js/ecosystem-bridge.js": "./js/ecosystem-bridge.js?v=1.0.0",
+        "./js/ecosystem-nav-helpers.js": "./js/ecosystem-nav-helpers.js?v=1.0.0",
+        "./js/expansion-hub-page.js": "./js/expansion-hub-page.js?v=1.0.0",
+        "./js/fps-overlay-hud.js": "./js/fps-overlay-hud.js?v=1.0.0",
+        "./js/global-search.js": "./js/global-search.js?v=1.0.0",
+        "./js/global-search-index.js": "./js/global-search-index.js?v=1.0.0",
+        "./js/ime-guard.js": "./js/ime-guard.js?v=1.0.0",
+        "./js/indoor-architect-panel.js": "./js/indoor-architect-panel.js?v=1.0.0",
+        "./js/indoor-avatar-motion.js": "./js/indoor-avatar-motion.js?v=1.0.0",
+        "./js/indoor-catalog.js": "./js/indoor-catalog.js?v=1.0.0",
+        "./js/indoor-draft-controller.js": "./js/indoor-draft-controller.js?v=1.0.0",
+        "./js/indoor-furniture-art.js": "./js/indoor-furniture-art.js?v=1.0.0",
+        "./js/indoor-living-effects.js": "./js/indoor-living-effects.js?v=1.0.0",
+        "./js/indoor-popover-controller.js": "./js/indoor-popover-controller.js?v=1.0.0",
+        "./js/indoor-studio-controller.js": "./js/indoor-studio-controller.js?v=1.0.0",
+        "./js/indoor-studio-editor.js": "./js/indoor-studio-editor.js?v=1.0.0",
+        "./js/indoor-svg-renderer.js": "./js/indoor-svg-renderer.js?v=1.0.0",
+        "./js/indoor-wall-layer.js": "./js/indoor-wall-layer.js?v=1.0.0",
+        "./js/itinerary-panel.js": "./js/itinerary-panel.js?v=1.0.0",
+        "./js/journey-planner.js": "./js/journey-planner.js?v=1.0.0",
+        "./js/journey-postcard.js": "./js/journey-postcard.js?v=1.0.0",
+        "./js/layer-popover-art.js": "./js/layer-popover-art.js?v=1.0.0",
+        "./js/lazy-controllers.js": "./js/lazy-controllers.js?v=1.0.0",
+        "./js/map-3d-arcs-layer.js": "./js/map-3d-arcs-layer.js?v=1.0.0",
+        "./js/map-3d-transit-vehicles.js": "./js/map-3d-transit-vehicles.js?v=1.0.0",
+        "./js/map-art-studio.js": "./js/map-art-studio.js?v=1.0.0",
+        "./js/map-cinematic-camera.js": "./js/map-cinematic-camera.js?v=1.0.0",
+        "./js/map-controls-3d.js": "./js/map-controls-3d.js?v=1.0.0",
+        "./js/map-earth-tools.js": "./js/map-earth-tools.js?v=1.0.0",
+        "./js/map-elevation-replay.js": "./js/map-elevation-replay.js?v=1.0.0",
+        "./js/map-engine-manager.js": "./js/map-engine-manager.js?v=1.0.0",
+        "./js/map-engine-perf.js": "./js/map-engine-perf.js?v=1.0.0",
+        "./js/map-fog-of-war-gl.js": "./js/map-fog-of-war-gl.js?v=1.0.0",
+        "./js/map-globe-atmosphere-gl.js": "./js/map-globe-atmosphere-gl.js?v=1.0.0",
+        "./js/map-globe-terminator-gl.js": "./js/map-globe-terminator-gl.js?v=1.0.0",
+        "./js/map-google-earth-hud.js": "./js/map-google-earth-hud.js?v=1.0.0",
+        "./js/map-graticule-ge.js": "./js/map-graticule-ge.js?v=1.0.0",
+        "./js/map-layer-prefs.js": "./js/map-layer-prefs.js?v=1.0.0",
+        "./js/map-local-search-index.js": "./js/map-local-search-index.js?v=1.0.0",
+        "./js/map-marker-reconciler.js": "./js/map-marker-reconciler.js?v=1.0.0",
+        "./js/map-marker-visibility.js": "./js/map-marker-visibility.js?v=1.0.0",
+        "./js/map-mobile-gestures.js": "./js/map-mobile-gestures.js?v=1.0.0",
+        "./js/map-nav-overlay.js": "./js/map-nav-overlay.js?v=1.0.0",
+        "./js/map-resilience.js": "./js/map-resilience.js?v=1.0.0",
+        "./js/map-streetview-modal.js": "./js/map-streetview-modal.js?v=1.0.0",
+        "./js/map-synergy-hud.js": "./js/map-synergy-hud.js?v=1.0.0",
+        "./js/map-tier0-canvas.js": "./js/map-tier0-canvas.js?v=1.0.0",
+        "./js/map-tile-transport.js": "./js/map-tile-transport.js?v=1.0.0",
+        "./js/mc-icons.js": "./js/mc-icons.js?v=1.0.0",
+        "./js/memory-capsule-modal.js": "./js/memory-capsule-modal.js?v=1.0.0",
+        "./js/mobile-map-hud.js": "./js/mobile-map-hud.js?v=1.0.0",
+        "./js/mobile-sheets-renderer.js": "./js/mobile-sheets-renderer.js?v=1.0.0",
+        "./js/mobile-ux-controller.js": "./js/mobile-ux-controller.js?v=1.0.0",
+        "./js/model-settings-panel.js": "./js/model-settings-panel.js?v=1.0.0",
+        "./js/mood-popover.js": "./js/mood-popover.js?v=1.0.0",
+        "./js/onboarding-tour.js": "./js/onboarding-tour.js?v=1.0.0",
+        "./js/performance-tuner-page.js": "./js/performance-tuner-page.js?v=1.0.0",
+        "./js/photo-pin-hydrator.js": "./js/photo-pin-hydrator.js?v=1.0.0",
+        "./js/photo-wall-drawer.js": "./js/photo-wall-drawer.js?v=1.0.0",
+        "./js/quick-chat-composer.js": "./js/quick-chat-composer.js?v=1.0.0",
+        "./js/render-tier-manager.js": "./js/render-tier-manager.js?v=1.0.0",
+        "./js/route-geometry.js": "./js/route-geometry.js?v=1.0.0",
+        "./js/scene-art-gallery.js": "./js/scene-art-gallery.js?v=1.0.0",
+        "./js/scene-custom-art-popover.js": "./js/scene-custom-art-popover.js?v=1.0.0",
+        "./js/search-guide-modal.js": "./js/search-guide-modal.js?v=1.0.0",
+        "./js/settings-media-controller.js": "./js/settings-media-controller.js?v=1.0.0",
+        "./js/skills-tools-controller.js": "./js/skills-tools-controller.js?v=1.0.0",
+        "./js/sky-resonance-ribbon.js": "./js/sky-resonance-ribbon.js?v=1.0.0",
+        "./js/sse-sync-client.js": "./js/sse-sync-client.js?v=1.0.0",
+        "./js/standalone-fullscreen.js": "./js/standalone-fullscreen.js?v=1.0.0",
+        "./js/state-store.js": "./js/state-store.js?v=1.0.0",
+        "./js/text-companion-panel.js": "./js/text-companion-panel.js?v=1.0.0",
+        "./js/topbar-controller.js": "./js/topbar-controller.js?v=1.0.0",
+        "./js/travel-album.js": "./js/travel-album.js?v=1.0.0",
+        "./js/ui-panels.js": "./js/ui-panels.js?v=1.0.0",
+        "./js/user-avatar-controller.js": "./js/user-avatar-controller.js?v=1.0.0",
+        "./js/v241-cinema-bridge.js": "./js/v241-cinema-bridge.js?v=1.0.0",
+        "./js/virtual-world-editor.js": "./js/virtual-world-editor.js?v=1.0.0",
+        "./js/vn-scene-stage.js": "./js/vn-scene-stage.js?v=1.0.0",
+        "./js/webgl-probe.js": "./js/webgl-probe.js?v=1.0.0",
+        "./js/webgl-recovery.js": "./js/webgl-recovery.js?v=1.0.0",
+        "./js/world-studio-controller.js": "./js/world-studio-controller.js?v=1.0.0",
+        "./js/world-studio-page.js": "./js/world-studio-page.js?v=1.0.0",
+        "./js/world-welcome-card.js": "./js/world-welcome-card.js?v=1.0.0"
       }
     }
   </script>
-  <link rel="modulepreload" href="./js/mc-icons.js?v=1.0.0-beta.4" />
-  <link rel="modulepreload" href="./js/api-client.js?v=1.0.0-beta.4" />
-  <link rel="modulepreload" href="./js/state-store.js?v=1.0.0-beta.4" />
-  <link rel="modulepreload" href="./js/ecosystem-bridge.js?v=1.0.0-beta.4" />
-  <link rel="modulepreload" href="./js/ui-panels.js?v=1.0.0-beta.4" />
-  <link rel="modulepreload" href="./js/photo-pin-hydrator.js?v=1.0.0-beta.4" />
-  <link rel="modulepreload" href="./js/sse-sync-client.js?v=1.0.0-beta.4" />
-  <link rel="modulepreload" href="./js/render-tier-manager.js?v=1.0.0-beta.4" />
-  <link rel="modulepreload" href="./js/mobile-ux-controller.js?v=1.0.0-beta.4" />
-  <link rel="modulepreload" href="./js/lazy-controllers.js?v=1.0.0-beta.4" />
+  <link rel="modulepreload" href="./js/mc-icons.js?v=1.0.0" />
+  <link rel="modulepreload" href="./js/api-client.js?v=1.0.0" />
+  <link rel="modulepreload" href="./js/state-store.js?v=1.0.0" />
+  <link rel="modulepreload" href="./js/ecosystem-bridge.js?v=1.0.0" />
+  <link rel="modulepreload" href="./js/ui-panels.js?v=1.0.0" />
+  <link rel="modulepreload" href="./js/photo-pin-hydrator.js?v=1.0.0" />
+  <link rel="modulepreload" href="./js/sse-sync-client.js?v=1.0.0" />
+  <link rel="modulepreload" href="./js/render-tier-manager.js?v=1.0.0" />
+  <link rel="modulepreload" href="./js/mobile-ux-controller.js?v=1.0.0" />
+  <link rel="modulepreload" href="./js/lazy-controllers.js?v=1.0.0" />
 </head>
 <body>
   <div class="mc-app" id="mc-app">
@@ -1742,11 +1753,11 @@
             <div class="mc-grid-2">
               <div class="mc-field">
                 <label class="mc-label" for="settings-home-lat">你的纬度</label>
-                <input type="number" step="any" class="mc-input" id="settings-home-lat" placeholder="31.2304" />
+                <input type="number" step="any" class="mc-input" id="settings-home-lat" placeholder="选择城市自动填充纬度" />
               </div>
               <div class="mc-field">
                 <label class="mc-label" for="settings-home-lng">你的经度</label>
-                <input type="number" step="any" class="mc-input" id="settings-home-lng" placeholder="121.4737" />
+                <input type="number" step="any" class="mc-input" id="settings-home-lng" placeholder="选择城市自动填充经度" />
               </div>
             </div>
 
@@ -2058,6 +2069,6 @@
   </div>
 
   <!-- 零外部 CDN：全部使用本地打包依赖；MapLibre 引擎仅在 full/flat 档位按需加载；photo-pin-hydrator.js 由 app.js 单实例静态导入 -->
-  <script type="module" src="./js/app.js?v=1.0.0-beta.4"></script>
+  <script type="module" src="./js/app.js?v=1.0.0"></script>
 </body>
 </html>

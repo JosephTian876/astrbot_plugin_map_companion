@@ -5,7 +5,7 @@
  * - 支持全 6 步核心功能导览，实时步骤计数 (1 / 6)、「上一步 / 下一步 / 跳过引导」与键盘操控。
  * - 通过 `POST /api/ui/prefs` (`onboarding_completed: true`, `onboarding_version: 1`) 服务端永久记住，
  *   彻底解决 AstrBot 沙盒 iframe 刷新后状态丢失问题，并支持随时经由 `?` 帮助、设置项或 `Ctrl+K` 重播。
- * - 严守性能与无障碍红线：零 WebGL 画布 backdrop-filter 模糊，全 5 套主题 WCAG AA >= 4.5:1。
+ * - 严守性能与无障碍红线：零 WebGL 画布 backdrop-filter 模糊，全 6 套主题 WCAG AA >= 4.5:1。
  */
 
 import { safeStorageGet, safeStorageSet } from "./state-store.js";
@@ -19,6 +19,7 @@ export const ONBOARDING_TOUR_STEPS = Object.freeze([
     title: "3D 地球与自由视角",
     body: "左键拖拽漫游全球，右键或 Shift + 左键拖动可 360° 自由旋转与 0°–80° 立体倾斜；滚轮拉远可直达深空星空，点击底部 🎯 靶子或 🩷 爱心可体验电影级抛物线飞越。",
     tip: "快捷键：O 切换 3D 倾斜 · N 回正北方 · X 飞向太空地球",
+    mobileTip: "触控手势：单指拖动漫游 · 双指捏合缩放 · 双指扭转旋转 · 双指上下推切 3D 倾角",
     targetSelectors: ["#btn-ge-hud-tilt", "#btn-globe-overview", "#map-engine-host"],
     placement: "top",
     icon: "🌍",
@@ -28,6 +29,7 @@ export const ONBOARDING_TOUR_STEPS = Object.freeze([
     title: "图层与 3D 凌空光弧",
     body: "点击左下角精致底图卡片，即可在 3D 建筑、卫星实景、实景夜景与无云影像之间切换，并自由选择「3D 凌空光弧 / 贴地透视 / 悬停升弧」路线样式，让旅途轨迹优雅跃过所有立体建筑屋顶。",
     tip: "快捷键：Ctrl + B 随时展开或收起图层面板",
+    mobileTip: "触控小贴士：滑动顶部底图模式胶囊可秒切 3D 建筑、卫星地球、实景夜景与全球视角",
     targetSelectors: ["#btn-ge-layer-thumb", "#ge-layer-deck", "#btn-layer-vector3d"],
     placement: "right",
     icon: "✨",
@@ -37,6 +39,7 @@ export const ONBOARDING_TOUR_STEPS = Object.freeze([
     title: "此刻场景与心情同步",
     body: "切换到「此刻场景」即可欣赏当前地点的实时天气、光照氛围与 AI 实景画作，点击心情标签查看实时陪伴情绪，侧边场景记录抽屉还联动呈现来自「记忆陪伴」的真实记忆胶囊。",
     tip: "快捷键：按数字键 2 直达此刻场景舞台",
+    mobileTip: "触控小贴士：轻点顶部「此刻场景」即可查看实时天气氛围与 AI 场景画作",
     targetSelectors: ['.mc-triad-btn[data-view="scene"]', "#btn-sidebar-join"],
     placement: "bottom",
     icon: "🖼️",
@@ -44,8 +47,9 @@ export const ONBOARDING_TOUR_STEPS = Object.freeze([
   {
     id: "indoor_studio",
     title: "室内平面与户型工坊",
-    body: "点击「室内平面」或地图右侧「进屋」按钮进入多楼层活态居所：昼夜阳光与窗外雨雪实时联动，轻点钢琴、沙发或书桌可触发家具记忆互动，打开工坊还能自由摆放家具与改造户型。",
-    tip: "快捷键：按数字键 3 直达当前居所平面图",
+    body: "点击「室内空间」或地图右侧「进入空间」按钮进入多楼层活态居所：昼夜阳光与窗外雨雪实时联动，轻点钢琴、沙发或书桌可触发家具记忆互动，打开工坊还能自由摆放家具与改造户型。",
+    tip: "快捷键：按数字键 3 直达当前居所室内空间",
+    mobileTip: "触控小贴士：轻点右侧小房子图标即可推门进入室内空间，点击家具互动或布置小家",
     targetSelectors: ['.mc-triad-btn[data-view="indoor"]', "#fab-indoor"],
     placement: "bottom",
     icon: "🏠",
@@ -53,8 +57,9 @@ export const ONBOARDING_TOUR_STEPS = Object.freeze([
   {
     id: "search_album",
     title: "Ctrl+K 全局搜索与手账",
-    body: "随时按下 Ctrl + K 呼出 6 层全局命令面板，支持中文、拼音首字母与同义词秒搜地标、室内家具、旅途手账、工坊工具与全部设置项；点击「手账」还可装裱并导出复古邮戳明信片。",
-    tip: "小贴士：在 Ctrl+K 输入「新手引导」或「光弧」即可直达对应功能",
+    body: "随时呼出 6 层全局命令面板，支持中文、拼音首字母与同义词秒搜地标、室内家具、旅途手账、工坊工具与全部设置项；点击「手账」还可装裱并导出复古邮戳明信片。",
+    tip: "小贴士：按 Ctrl+K 输入「新手引导」或「光弧」即可直达对应功能",
+    mobileTip: "触控小贴士：轻点顶部 🔍 搜索图标搜地标与功能，点 ☰ 菜单打开旅途手账与明信片",
     targetSelectors: ["#btn-open-global-search", "#btn-open-album"],
     placement: "bottom",
     icon: "🔍",
@@ -62,8 +67,9 @@ export const ONBOARDING_TOUR_STEPS = Object.freeze([
   {
     id: "offline_settings",
     title: "离线地图包与个性设置",
-    body: "在设置中可自由切换 5 套美术主题、配置自动同步 QQ 头像与自定义插件图标、管理零下载自然地球与城市 3D 建筑离线包；随时可从这里重新播放本次新手引导。",
+    body: "在设置中可自由切换 6 套美术主题、配置自动同步 QQ 头像与自定义插件图标、管理零下载自然地球与城市 3D 建筑离线包；随时可从这里重新播放本次新手引导。",
     tip: "小贴士：点击右下角 ? 按钮亦可随时查看快捷键与重播引导",
+    mobileTip: "触控小贴士：轻点顶部 ☰ 菜单进入「设置」切换 6 套主题、管理离线包或重播引导",
     targetSelectors: ["#btn-open-settings", "#btn-ge-shortcuts"],
     placement: "bottom",
     icon: "⚙️",
@@ -196,6 +202,28 @@ export class OnboardingTourController {
     this._boundKeyDown = null;
     this._boundResize = null;
     this._autoStarted = false;
+    this._deferredForWelcome = false;
+    this._deferredPrefs = null;
+  }
+
+  _isWelcomeCardBlocking() {
+    if (this.app?.worldWelcome?.isVisible?.()) return true;
+    if (typeof document !== "undefined") {
+      const card = document.getElementById("world-welcome-card");
+      if (card && !card.hidden) return true;
+    }
+    return false;
+  }
+
+  _isMobileTouchContext() {
+    if (typeof document !== "undefined") {
+      const root = document.documentElement;
+      if (root?.dataset?.embed === "android" || root?.classList?.contains?.("mc-mobile-ui")) return true;
+    }
+    if (typeof window !== "undefined" && Number(window.innerWidth) > 0 && Number(window.innerWidth) <= 768) {
+      return true;
+    }
+    return false;
   }
 
   isCompleted(uiPrefs = null) {
@@ -211,14 +239,43 @@ export class OnboardingTourController {
 
   maybeAutoStart(uiPrefs = null) {
     if (this._autoStarted || this.active) return false;
+    if (this.isCompleted(uiPrefs)) {
+      this._autoStarted = true;
+      return false;
+    }
+    if (this._isWelcomeCardBlocking()) {
+      this._deferredForWelcome = true;
+      this._deferredPrefs = uiPrefs;
+      return false;
+    }
     this._autoStarted = true;
-    if (this.isCompleted(uiPrefs)) return false;
+    this._deferredForWelcome = false;
     // Slight delay so initial layout, map HUD and topbar pills finish mounting cleanly
     setTimeout(() => {
+      if (this._isWelcomeCardBlocking()) {
+        this._autoStarted = false;
+        this._deferredForWelcome = true;
+        this._deferredPrefs = uiPrefs;
+        return;
+      }
       if (!this.active && !this.isCompleted(this.app?.getUiPrefs?.() || uiPrefs)) {
         this.start(0);
       }
     }, 680);
+    return true;
+  }
+
+  resumeAfterWelcome() {
+    if (!this._deferredForWelcome || this.active) return false;
+    this._deferredForWelcome = false;
+    const prefs = this.app?.getUiPrefs?.() || this._deferredPrefs;
+    if (this.isCompleted(prefs)) return false;
+    this._autoStarted = true;
+    setTimeout(() => {
+      if (!this.active && !this._isWelcomeCardBlocking() && !this.isCompleted(this.app?.getUiPrefs?.() || prefs)) {
+        this.start(0);
+      }
+    }, 320);
     return true;
   }
 
@@ -389,7 +446,7 @@ export class OnboardingTourController {
 
     const tip = document.createElement("div");
     tip.className = "mc-tour-tip";
-    tip.textContent = step.tip || "";
+    tip.textContent = (this._isMobileTouchContext() ? step.mobileTip : step.tip) || step.tip || "";
 
     const dots = document.createElement("div");
     dots.className = "mc-tour-dots";

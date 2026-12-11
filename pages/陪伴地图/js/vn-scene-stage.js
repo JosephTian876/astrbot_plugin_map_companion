@@ -221,12 +221,20 @@ export class VnSceneStage {
   }
 
   startWeatherLoop() {
+    this._weatherLoopWanted = true;
+    this._bindVisibilityGuard();
     if (this._running) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (this.state && this.state.activeView && this.state.activeView !== "scene") return;
     this._running = true;
-    this._lastTime = performance.now();
+    this._lastTime = typeof performance !== "undefined" ? performance.now() : Date.now();
     const tick = (now) => {
       if (!this._running) return;
-      const dt = Math.min(0.05, (now - this._lastTime) / 1000);
+      if ((typeof document !== "undefined" && document.hidden) || (this.state?.activeView && this.state.activeView !== "scene")) {
+        this._pauseWeatherRafOnly();
+        return;
+      }
+      const dt = Math.min(0.05, Math.max(0, (now - this._lastTime) / 1000));
       this._lastTime = now;
       this._renderWeatherCanvas(dt);
       this._raf = requestAnimationFrame(tick);
@@ -234,7 +242,7 @@ export class VnSceneStage {
     this._raf = requestAnimationFrame(tick);
   }
 
-  stopWeatherLoop() {
+  _pauseWeatherRafOnly() {
     this._running = false;
     if (this._raf) {
       cancelAnimationFrame(this._raf);
@@ -242,10 +250,42 @@ export class VnSceneStage {
     }
   }
 
+  _bindVisibilityGuard() {
+    if (this._boundVis || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+    this._boundVis = () => {
+      if (document.hidden) {
+        this._pauseWeatherRafOnly();
+      } else if (this._weatherLoopWanted && (!this.state?.activeView || this.state.activeView === "scene")) {
+        this.startWeatherLoop();
+      }
+    };
+    document.addEventListener("visibilitychange", this._boundVis, { passive: true });
+  }
+
+  stopWeatherLoop() {
+    this._weatherLoopWanted = false;
+    this._pauseWeatherRafOnly();
+  }
+
+  destroy() {
+    this.stopWeatherLoop();
+    if (this._boundVis && typeof document !== "undefined") {
+      document.removeEventListener?.("visibilitychange", this._boundVis);
+      this._boundVis = null;
+    }
+  }
+
   render(state) {
     this.state = state;
+    if (state?.activeView && state.activeView !== "scene") {
+      this._pauseWeatherRafOnly();
+      return;
+    }
     this._renderSceneStage(state);
     this._renderSceneDrawer(state);
+    if (this._weatherLoopWanted && !this._running && (typeof document === "undefined" || !document.hidden)) {
+      this.startWeatherLoop();
+    }
   }
 
   _renderSceneStage(state) {

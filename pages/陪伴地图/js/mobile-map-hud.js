@@ -68,6 +68,7 @@ export function mountMobileMapHud(
   let lastUserLocTapAt = 0;
   let userLocLongTimer = null;
   let userLocLongFired = false;
+  const _cleanups = [];
 
   const setHudHidden = (next) => {
     const flag = Boolean(next);
@@ -412,17 +413,31 @@ export function mountMobileMapHud(
       }
     }, { capture: true, passive: true });
 
+    const onWinPointerUpCapture = (ev) => {
+      if (!isInsideEngineHost(ev.target)) { tapPtr = null; clearTap(ev); }
+    };
+    const onWinPointerCancelCapture = (ev) => { tapPtr = null; cancelPendingTap(); clearTap(ev); };
+    const onDocVisibilityChange = () => { if (doc.hidden) resetAllPointers(); };
     if (win && typeof win.addEventListener === "function") {
-      win.addEventListener("pointerup", (ev) => {
-        if (!isInsideEngineHost(ev.target)) { tapPtr = null; clearTap(ev); }
-      }, { capture: true, passive: true });
+      win.addEventListener("pointerup", onWinPointerUpCapture, { capture: true, passive: true });
       win.addEventListener("pointerup", clearTap, { capture: false, passive: true });
-      win.addEventListener("pointercancel", (ev) => { tapPtr = null; cancelPendingTap(); clearTap(ev); }, { capture: true, passive: true });
+      win.addEventListener("pointercancel", onWinPointerCancelCapture, { capture: true, passive: true });
       win.addEventListener("blur", resetAllPointers, { passive: true });
+      _cleanups.push(() => {
+        win.removeEventListener?.("pointerup", onWinPointerUpCapture, { capture: true });
+        win.removeEventListener?.("pointerup", clearTap, { capture: false });
+        win.removeEventListener?.("pointercancel", onWinPointerCancelCapture, { capture: true });
+        win.removeEventListener?.("blur", resetAllPointers);
+      });
     }
     if (typeof doc.addEventListener === "function") {
-      doc.addEventListener("visibilitychange", () => { if (doc.hidden) resetAllPointers(); }, { passive: true });
+      doc.addEventListener("visibilitychange", onDocVisibilityChange, { passive: true });
+      _cleanups.push(() => doc.removeEventListener?.("visibilitychange", onDocVisibilityChange));
     }
+    _cleanups.push(() => {
+      cancelPendingTap();
+      delete engineHost.dataset.immersiveTapBound;
+    });
   }
 
   const syncTiltButton = (state = {}) => {
@@ -500,6 +515,17 @@ export function mountMobileMapHud(
     ensureSearchCloseBtn();
   };
 
+  const destroy = () => {
+    if (userLocLongTimer !== null) {
+      clearTimeout(userLocLongTimer);
+      userLocLongTimer = null;
+    }
+    while (_cleanups.length) {
+      const fn = _cleanups.pop();
+      try { fn(); } catch (_) {}
+    }
+  };
+
   return {
     get isSearchOpen() { return searchOpen; },
     get isHudHidden() { return hudHidden; },
@@ -508,5 +534,6 @@ export function mountMobileMapHud(
     setHudHidden,
     syncTiltButton,
     syncChrome,
+    destroy,
   };
 }

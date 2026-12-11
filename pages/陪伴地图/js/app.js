@@ -4,11 +4,10 @@
  */
 
 import { apiClient } from "./api-client.js";
-import { store } from "./state-store.js";
+import { store, resolveUserFocusLatLng } from "./state-store.js";
 import { UiPanels } from "./ui-panels.js";
 import { setupAdaptiveRealtimeSync, routeSseEventToApp } from "./sse-sync-client.js";
 import { attachRenderTierLifecycle } from "./render-tier-manager.js";
-import { MobileUxController } from "./mobile-ux-controller.js";
 import { hydratePhotoPins } from "./photo-pin-hydrator.js";
 import { EcosystemBridgeController } from "./ecosystem-bridge.js";
 import { attachLazyControllers } from "./lazy-controllers.js";
@@ -49,37 +48,39 @@ class MapCompanionApp {
       onOpenExternalNavigation: (place) => this.mobileUx?.bridge?.openExternalNavigation?.(place),
     });
 
-    this.ui._photoPinAppRef = this;
-    this.mobileUx = new MobileUxController(this);
+    this.ui._photoPinAppRef = this; this.mobileUx = null; this._mobileUxPromise = null;
     this.ecosystemBridge = new EcosystemBridgeController(this, { store, apiClient });
     attachLazyControllers(this);
     attachRenderTierLifecycle(this, store, apiClient);
   }
 
+  _ensureMobileUx() {
+    if (this.mobileUx) return Promise.resolve(this.mobileUx);
+    if (!this._mobileUxPromise) {
+      this._mobileUxPromise = import("./mobile-ux-controller.js?v=1.0.0").then((m) => {
+        this.mobileUx = new m.MobileUxController(this); this.mobileUx.mount();
+        if (store.state?.world) this.mobileUx.sync(store.state);
+        return this.mobileUx;
+      }).catch((err) => { this._mobileUxPromise = null; throw err; });
+    }
+    return this._mobileUxPromise;
+  }
+
   async boot() {
     ensureGlobalImeTracking(document);
     this._bindEvents();
-    this.mobileUx?.mount();
+    const mobileUxPromise = this._ensureMobileUx().catch(() => null);
     this.ecosystemBridge?.mount();
     apiClient.onHostContext(() => store.reapplyTheme());
 
     store.subscribe((state, reason, _prev, changedKeys) => {
       if (reason === "presence_tick") {
-        const snapStatus = state.scene_snapshot?.status;
-        const _inTransit = snapStatus === "commuting" || snapStatus === "in_transit";
-        void _inTransit;
         this.ui.updatePresenceTick(state);
-        if (state.activeView === "indoor") {
-          this.indoorRenderer?.render?.(state);
-        } else if (state.activeView === "scene") {
-          this.vnStage?.render?.(state);
-        } else if (this.isTextRenderTier?.()) {
-          this.textCompanionPanel?.syncState?.(state);
-        } else if (state.mapSubView === "custom") {
-          this.customCanvas?.render?.(state);
-        } else {
-          this.mapEngine?.updateState?.(state, "presence_tick");
-        }
+        if (state.activeView === "indoor") this.indoorRenderer?.render?.(state);
+        else if (state.activeView === "scene") this.vnStage?.render?.(state);
+        else if (this.isTextRenderTier?.()) this.textCompanionPanel?.syncState?.(state);
+        else if (state.mapSubView === "custom") this.customCanvas?.render?.(state);
+        else this.mapEngine?.updateState?.(state, "presence_tick");
         return;
       }
 
@@ -145,8 +146,9 @@ class MapCompanionApp {
       this.ui.toast(`连接后端服务失败：${err.message || "请检查服务状态"}`, "risk", 5000);
     }
 
-    await (renderBootPromise || this.resolveAndInitRenderTier(null));
+    await Promise.all([renderBootPromise || this.resolveAndInitRenderTier(null), mobileUxPromise]);
     this.mapEngine?.syncUserAvatarPin?.();
+    this.mobileUx?.sync?.(store.state);
     this.mobileUx?.notifyReady();
     await this.ecosystemBridge?.handleInitialDeepLink();
     if (store.state.mapSubView === "custom") {
@@ -439,19 +441,17 @@ class MapCompanionApp {
 
   locateUser() {
     if (store.state.scope === "group" || this.isTextRenderTier?.()) return;
-    const live = store.state.user_live_context || store.state.scene_snapshot?.user_live_context;
-    const loc = live?.location;
-    const dArc = store.state.scene_snapshot?.distance_arc;
-    const uHome = store.state.user_home;
-    const lat = loc?.available ? Number(loc.lat) : Number(dArc?.user_lat ?? uHome?.lat);
-    const lng = loc?.available ? Number(loc.lng) : Number(dArc?.user_lng ?? uHome?.lng);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    const focus = resolveUserFocusLatLng(store.state);
+    if (!focus) {
+      this.ui.toast("尚未配置常驻城市或开启手机定位，请在「⚙️ 设置」选择你的城市。", "warn");
+      return;
+    }
     const needSwitch = store.state.activeView !== "map" || store.state.mapSubView !== "world";
     if (needSwitch) {
       store.set({ activeView: "map", mapSubView: "world" }, "locate_user");
       this.mapEngine?.resize?.();
     }
-    this.mapEngine?.cinematicFlyTo?.(lat, lng, loc?.available ? 15.0 : 12.0, { pitch: 48 });
+    this.mapEngine?.cinematicFlyTo?.(focus.lat, focus.lng, focus.zoom, { pitch: 48 });
   }
 
   openIndoorSpace(placeId, _opts = {}) {
@@ -597,7 +597,7 @@ class MapCompanionApp {
   _syncSynergyHud(state) {
     if (typeof document === "undefined") return;
     if (!this._synergyHudModPromise) {
-      this._synergyHudModPromise = import("./map-synergy-hud.js?v=1.0.0-beta.4").catch(() => {
+      this._synergyHudModPromise = import("./map-synergy-hud.js?v=1.0.0").catch(() => {
         this._synergyHudModPromise = null;
         return null;
       });
@@ -992,8 +992,8 @@ class MapCompanionApp {
               canvas_y: Number.isFinite(v2) ? v2 : 0.5,
             }
           : {
-              lat: Number.isFinite(v1) ? v1 : store.state.scene_snapshot?.latitude ?? 31.2304,
-              lng: Number.isFinite(v2) ? v2 : store.state.scene_snapshot?.longitude ?? 121.4737,
+              lat: Number.isFinite(v1) ? v1 : (store.state.scene_snapshot?.latitude ?? store.state.places?.[0]?.lat ?? this.mapEngine?.mlMap?.getCenter?.()?.lat ?? 0),
+              lng: Number.isFinite(v2) ? v2 : (store.state.scene_snapshot?.longitude ?? store.state.places?.[0]?.lng ?? this.mapEngine?.mlMap?.getCenter?.()?.lng ?? 0),
             }),
       };
 
@@ -1162,7 +1162,7 @@ class MapCompanionApp {
     });
   }
   async openStandalonePage() {
-    const { computeReachableStandaloneUrl, openStandaloneFullscreen } = await import("./standalone-fullscreen.js?v=1.0.0-beta.4");
+    const { computeReachableStandaloneUrl, openStandaloneFullscreen } = await import("./standalone-fullscreen.js?v=1.0.0");
     const url = computeReachableStandaloneUrl({
       tunnelUrl: store.state.tunnel?.public_url || "",
       standalonePort: Number(store.state.standalone_port ?? store.state.config?.standalone_port) || 18768,

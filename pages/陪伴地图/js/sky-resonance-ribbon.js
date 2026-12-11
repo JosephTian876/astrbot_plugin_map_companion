@@ -425,7 +425,7 @@ export function renderSkyResonanceRibbon(
         return;
       }
       try {
-        const mod = await import("./quick-chat-composer.js?v=1.0.0-beta.4");
+        const mod = await import("./quick-chat-composer.js?v=1.0.0");
         qcSlot._mcQcHandle = mod.mountInlineQuickChat(qcSlot, {
           context: ctx,
           apiClient,

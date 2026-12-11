@@ -144,7 +144,7 @@ test("Deliverable 1: .mc-toast & .mc-toast-stack eliminate multi-line circle exp
   assert.match(toastBody, /color\s*:\s*var\(--mc-text-strong\)/i, ".mc-toast must use --mc-text-strong text");
   assert.doesNotMatch(toastBody, /background\s*:\s*var\(--mc-text-strong\)/i, ".mc-toast must NOT invert to blinding white in dark mode");
   assert.match(toastBody, /border\s*:\s*1px\s+solid\s+var\(--mc-line-firm\)/i);
-  assert.match(toastBody, /backdrop-filter\s*:\s*blur\(14px\)/i);
+  assert.match(toastBody, /backdrop-filter\s*:\s*none/i, ".mc-toast must avoid WebGL-stalling backdrop-filter blur");
 
   assert.match(layoutCss, /@media\s*\(max-width:\s*768px\)\s*\{[^}]*\.mc-toast-stack\s*\{[^}]*top\s*:\s*calc\(env\(safe-area-inset-top,\s*0px\)\s*\+\s*114px\)[^}]*bottom\s*:\s*auto/s);
   assert.match(mobileCss, /:root\.mc-mobile-ui\s+\.mc-toast-stack[^}]*top\s*:\s*calc\(env\(safe-area-inset-top,\s*0px\)\s*\+\s*114px\)[^}]*bottom\s*:\s*auto/s);

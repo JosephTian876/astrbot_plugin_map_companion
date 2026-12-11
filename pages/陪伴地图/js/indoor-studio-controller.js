@@ -813,21 +813,24 @@ export class IndoorStudioController {
       if (listEl) {
         listEl.innerHTML = this._historyRevs
           .map(
-            (r) => `
+            (r) => {
+              const revNum = Number(r.layout_rev) || 0;
+              return `
             <div class="mc-i3d-film-frame">
-              <div class="mc-i3d-film-thumb mc-i3d-film-thumb-empty">v${r.layout_rev}</div>
+              <div class="mc-i3d-film-thumb mc-i3d-film-thumb-empty">v${revNum}</div>
               <div class="mc-i3d-film-meta">
                 <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
-                  <span class="mc-badge mc-badge-accent">v${r.layout_rev}</span>
+                  <span class="mc-badge mc-badge-accent">v${revNum}</span>
                   <span class="mc-badge">${r.actor === "bot" ? "伙伴" : "我"}</span>
                 </div>
                 <div class="mc-i3d-film-summary" title="${esc(r.summary)}">${esc(r.summary)}</div>
                 <div class="mc-hint">${esc(r.timeLabel)}</div>
               </div>
               <div class="mc-i3d-film-actions">
-                <button type="button" class="mc-btn mc-btn-xs mc-btn-primary" data-restore-rev="${r.layout_rev}">恢复此版本</button>
+                <button type="button" class="mc-btn mc-btn-xs mc-btn-primary" data-restore-rev="${revNum}">恢复此版本</button>
               </div>
-            </div>`
+            </div>`;
+            }
           )
           .join("");
         listEl.querySelectorAll("[data-restore-rev]").forEach((btn) =>

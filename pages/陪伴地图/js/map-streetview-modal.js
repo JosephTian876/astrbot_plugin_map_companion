@@ -638,7 +638,7 @@ export function openStreetViewModal(
       qcHandle = null;
       return;
     }
-    const mod = await import("./quick-chat-composer.js?v=1.0.0-beta.4");
+    const mod = await import("./quick-chat-composer.js?v=1.0.0");
     qcHandle = mod.mountInlineQuickChat(qcSlot, {
       context: ctx,
       getContext: buildStreetViewChatContext,
@@ -660,7 +660,10 @@ export function openStreetViewModal(
     frame.className = "mc-ge-ambient-frame is-sv";
     const bg = document.createElement("div");
     bg.className = "mc-ge-ambient-bg";
-    bg.style.backgroundImage = `url("${imgUrl.replace(/"/g, "%22")}")`;
+    const safeCssUrl = /^(?:https?:\/\/|blob:|data:image\/)/i.test(String(imgUrl || "").trim())
+      ? String(imgUrl).trim().replace(/[\\"'()\r\n]/g, (c) => encodeURIComponent(c))
+      : "";
+    if (safeCssUrl) bg.style.backgroundImage = `url("${safeCssUrl}")`;
     const img = document.createElement("img");
     img.className = "mc-ge-ambient-img";
     img.src = imgUrl;

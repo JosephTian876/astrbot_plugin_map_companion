@@ -131,6 +131,7 @@ export function mountInteractiveElevationProfile(
     if (typeof window !== "undefined" && window.maplibregl?.Marker) {
       if (!scrubMarker) {
         const el = document.createElement("div"); el.className = "mc-elev-scrub-pin"; el.setAttribute("aria-hidden", "true");
+        const inner = document.createElement("span"); inner.className = "mc-elev-scrub-dot"; el.appendChild?.(inner);
         scrubMarker = new window.maplibregl.Marker({ element: el, anchor: "center" }).setLngLat([pt.lng, pt.lat]).addTo(map);
       } else scrubMarker.setLngLat([pt.lng, pt.lat]);
     }
@@ -406,6 +407,7 @@ export class TravelTimelineReplayController {
     if (map && typeof window !== "undefined" && window.maplibregl?.Marker) {
       if (!this._activePin) {
         const el = document.createElement("div"); el.className = "mc-elev-scrub-pin is-replay";
+        const inner = document.createElement("span"); inner.className = "mc-elev-scrub-dot"; el.appendChild?.(inner);
         this._activePin = new window.maplibregl.Marker({ element: el, anchor: "center" }).setLngLat([stop.lng, stop.lat]).addTo(map);
       } else this._activePin.setLngLat([stop.lng, stop.lat]);
     }

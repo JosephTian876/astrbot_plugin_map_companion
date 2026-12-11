@@ -876,19 +876,8 @@ export function createFogOfWarCustomLayer(
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
           sdfDirty = true;
-
-          const cloud = bakeSeamlessCloudNoiseTexture(FOG_CLOUD_SIZE);
-          cloudTex = gl.createTexture();
-          gl.activeTexture(gl.TEXTURE1);
-          gl.bindTexture(gl.TEXTURE_2D, cloudTex);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
-          if (typeof gl.pixelStorei === "function" && gl.UNPACK_FLIP_Y_WEBGL !== undefined) {
-            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-          }
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, cloud.width, cloud.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, cloud.data);
+          // 256×256 分形云纹噪声纹理延后至首次可见绘制时惰性烘焙，避免默认关闭迷雾时阻塞首屏 TTI
+          cloudTex = null;
         }
 
         ready = true;
@@ -933,6 +922,20 @@ export function createFogOfWarCustomLayer(
       const elapsedSec = shouldAnimate ? (now - startEpoch) * 0.001 : 0;
 
       if (hasTexSupport) {
+        if (!cloudTex) {
+          const cloud = bakeSeamlessCloudNoiseTexture(FOG_CLOUD_SIZE);
+          cloudTex = gl.createTexture();
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, cloudTex);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+          if (typeof gl.pixelStorei === "function" && gl.UNPACK_FLIP_Y_WEBGL !== undefined) {
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+          }
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, cloud.width, cloud.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, cloud.data);
+        }
         if (useSdfTex) uploadSdfTextureIfDirty(gl);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, sdfTex);
@@ -1059,6 +1062,7 @@ export function createFogOfWarCustomLayer(
         flatDraws += 1;
       }
 
+      if (hasTexSupport) gl.activeTexture(gl.TEXTURE0);
       if (shouldAnimate && !isMoving) {
         scheduleIdlePulse();
       }

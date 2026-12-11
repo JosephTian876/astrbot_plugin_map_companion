@@ -8,7 +8,8 @@
  */
 
 import { readThemeFromSearch, registerSafeStorageAdapter, resolveCanonicalTheme } from "./ecosystem-bridge.js";
-import { normalizeClientMapLayerMode, resolveInitialMapLayerMode } from "./map-layer-prefs.js";
+import { normalizeClientMapLayerMode, resolveInitialMapLayerMode, resolveUserFocusLatLng } from "./map-layer-prefs.js";
+export { resolveUserFocusLatLng };
 
 function normalizeTheme(themeId) {
   return resolveCanonicalTheme(themeId, "dawn");
@@ -243,8 +244,8 @@ class StateStore {
         commute_realism_level: 1,
         lite_performance_mode: false,
         user_home_city: "",
-        user_home_lat: 31.2304,
-        user_home_lng: 121.4737,
+        user_home_lat: null,
+        user_home_lng: null,
         user_home_timezone: "Asia/Shanghai",
         role_timezone_mode: "follow_user",
         proxy_url: "",
@@ -335,8 +336,8 @@ class StateStore {
         city: "你的城市",
         display_label: "你的城市",
         city_configured: false,
-        lat: 31.2304,
-        lng: 121.4737,
+        lat: null,
+        lng: null,
         timezone: "Asia/Shanghai",
       },
       user_live_context: null,
@@ -399,24 +400,20 @@ class StateStore {
 
   _syncDomAttributes() {
     if (typeof document === "undefined") return;
-    const theme = normalizeTheme(
-      this._state.config?.ui_theme || this._state.world?.theme_id || "muji_paper"
-    );
-    if (document.documentElement.dataset.theme !== theme) {
-      document.documentElement.dataset.theme = theme;
-    }
-    const lite = Boolean(this._state.config?.lite_performance_mode);
-    document.documentElement.dataset.lite = lite ? "true" : "false";
+    const root = document.documentElement;
+    const isAndroidEmbed = root.dataset.embed === "android" || (typeof window !== "undefined" && Boolean(window.__MC_ANDROID_LOCKED_THEME__));
+    const lockedAndroidTheme = isAndroidEmbed
+      ? (typeof window !== "undefined" && (window.__MC_ANDROID_LOCKED_THEME__ || readThemeFromSearch(window.location?.search || ""))) || null
+      : null;
+    const theme = normalizeTheme(lockedAndroidTheme || this._state.config?.ui_theme || this._state.world?.theme_id || "muji_paper");
+    if (root.dataset.theme !== theme) root.dataset.theme = theme;
+    root.dataset.lite = this._state.config?.lite_performance_mode ? "true" : "false";
     const avState = this._state.avatarState || "loading";
-    if (document.documentElement.dataset.avatarState !== avState) {
-      document.documentElement.dataset.avatarState = avState;
-    }
+    if (root.dataset.avatarState !== avState) root.dataset.avatarState = avState;
     const brandState = this._state.brandIconState || "default";
-    if (document.documentElement.dataset.brandIconState !== brandState) {
-      document.documentElement.dataset.brandIconState = brandState;
-    }
+    if (root.dataset.brandIconState !== brandState) root.dataset.brandIconState = brandState;
     const activeView = this._state.activeView || "map";
-    if (document.documentElement.dataset.activeView !== activeView) document.documentElement.dataset.activeView = activeView;
+    if (root.dataset.activeView !== activeView) root.dataset.activeView = activeView;
   }
 
   _notify(reason, prev, changedKeys = null) {
@@ -689,8 +686,10 @@ class StateStore {
       const explicitOnline = resolvedLayer.source === "url" || resolvedLayer.source === "server_ui_prefs";
       nextSubView = defaultStyle === "vector" && !explicitOnline ? "custom" : "world";
       nextLayerMode = resolvedLayer.mode;
-    } else if (world?.mode === "real" && nextSubView === "custom" && defaultStyle !== "vector") {
-      nextSubView = "world";
+    } else {
+      if (world?.mode === "real" && nextSubView === "custom" && defaultStyle !== "vector") nextSubView = "world";
+      const serverLayer = normalizeClientMapLayerMode(data.ui_prefs?.map_layer_mode, null);
+      if (serverLayer) nextLayerMode = serverLayer; if (nextLayerMode) config.map_layer_mode = nextLayerMode;
     }
 
     const activeIndoorSpaceId =
@@ -736,8 +735,8 @@ class StateStore {
               city: config.user_home_city || "你的城市",
               display_label: config.user_home_city || "你的城市",
               city_configured: Boolean(config.user_home_city),
-              lat: Number(config.user_home_lat ?? 31.2304),
-              lng: Number(config.user_home_lng ?? 121.4737),
+              lat: config.user_home_lat !== null && config.user_home_lat !== undefined && config.user_home_lat !== "" && Number.isFinite(Number(config.user_home_lat)) ? Number(config.user_home_lat) : null,
+              lng: config.user_home_lng !== null && config.user_home_lng !== undefined && config.user_home_lng !== "" && Number.isFinite(Number(config.user_home_lng)) ? Number(config.user_home_lng) : null,
               timezone: config.user_home_timezone || "Asia/Shanghai",
             },
         user_live_context: isGroup
@@ -1080,6 +1079,8 @@ class StateStore {
           ].filter(Boolean)
         ),
       ];
+      const incomingLayer = normalizeClientMapLayerMode(data.ui_prefs.map_layer_mode, null);
+      const nextMapLayer = incomingLayer || normalizeClientMapLayerMode(prevP.map_layer_mode, null);
       patch.ui_prefs = {
         dismissed_hints: mergedHints,
         onboarding_completed:
@@ -1088,8 +1089,10 @@ class StateStore {
             : Boolean(prevP.onboarding_completed),
         onboarding_version: Number(data.ui_prefs.onboarding_version ?? prevP.onboarding_version ?? 0) || 0,
         route_line_mode: validRm,
+        ...(nextMapLayer ? { map_layer_mode: nextMapLayer } : {}),
       };
-      patch.config = { ...(patch.config || this._state.config), route_line_mode: validRm };
+      patch.config = { ...(patch.config || this._state.config), route_line_mode: validRm, ...(nextMapLayer ? { map_layer_mode: nextMapLayer } : {}) };
+      if (incomingLayer) patch.mapLayerMode = incomingLayer;
     }
     this.set(patch, reason);
   }

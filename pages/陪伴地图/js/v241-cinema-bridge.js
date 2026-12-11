@@ -22,8 +22,16 @@ function ensureExpansionTunerStylesheet() {
   const link = document.createElement("link");
   link.id = "mc-v340-expansion-tuner-css";
   link.rel = "stylesheet";
-  link.href = "./css/expansion-tuner.css?v=3.4.0";
+  link.href = "./css/expansion-tuner.css?v=1.0.0";
   document.head?.appendChild?.(link);
+}
+
+function escModalText(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function createV340ModalHost(id, title, onOpen, onClose) {
@@ -37,7 +45,7 @@ function createV340ModalHost(id, title, onOpen, onClose) {
   backdrop.setAttribute("aria-modal", "true");
   backdrop.innerHTML = `<div class="mc-modal mc-modal-card mc-v340-modal-shell">
     <div class="mc-modal-head mc-modal-header">
-      <h2>${title}</h2>
+      <h2>${escModalText(title)}</h2>
       <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" data-v340-close aria-label="关闭">✕</button>
     </div>
     <div class="mc-modal-body mc-v340-modal-body" data-v340-slot></div>

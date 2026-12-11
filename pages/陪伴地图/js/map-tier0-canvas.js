@@ -140,32 +140,15 @@ export class MapTier0Canvas {
     this.state = null;
 
     // 视图摄像机参数（zoom < 4.8 为 3D 地球仪，>= 4.8 为 2.5D 城市微缩图）
-    this.centerLat = 36.0671;
-    this.centerLng = 120.3826;
-    this.zoom = 13.6;
-    this.targetLat = 36.0671;
-    this.targetLng = 120.3826;
-    this.targetZoom = 13.6;
-
-    this.width = 800;
-    this.height = 600;
-    this.dpr = 1;
-
-    this._dragging = false;
-    this._dragMoved = false;
-    this._draggingPlace = null;
-    this._lastX = 0;
-    this._lastY = 0;
-    this._hitTargets = [];
-    this._particles = [];
-    this._raf = null;
-    this._active = false;
+    this.centerLat = 36.0671; this.centerLng = 120.3826; this.zoom = 13.6;
+    this.targetLat = 36.0671; this.targetLng = 120.3826; this.targetZoom = 13.6;
+    this.width = 800; this.height = 600; this.dpr = 1;
+    this._dragging = false; this._dragMoved = false; this._draggingPlace = null;
+    this._lastX = 0; this._lastY = 0; this._hitTargets = []; this._particles = [];
+    this._raf = null; this._active = false;
     this._lastTime = 0; this._lastRenderNow = 0; this._clock = 0;
     this.renderTier = "full"; this.hoveredRouteKey = null;
-    this._avatarSrc = "";
-    this._avatarImg = null;
-    this._avatarReady = false;
-
+    this._avatarSrc = ""; this._avatarImg = null; this._avatarReady = false;
     this._boundResize = () => this.resize();
     this._paletteCache = null; this._paletteThemeKey = null; this._resizeObserver = null;
     this._bindEvents(); this._initParticles();
@@ -194,16 +177,15 @@ export class MapTier0Canvas {
   start() {
     if (this._active) return;
     this._active = true;
+    if (!this._gestureCleanup) this._bindEvents();
     this.resize();
     window.addEventListener("resize", this._boundResize);
     if (typeof ResizeObserver === "function" && this.canvas) {
       try { this._resizeObserver = new ResizeObserver(() => this.resize()); this._resizeObserver.observe(this.canvas); } catch (_) {}
     }
-    this._lastTime = performance.now();
-    this._lastRenderNow = 0;
     const tick = (now) => {
       if (!this._active) return;
-      if (typeof document !== "undefined" && document.hidden) { this._lastTime = now; this._raf = requestAnimationFrame(tick); return; }
+      if (typeof document !== "undefined" && document.hidden) { this._raf = null; return; }
       const capped = Boolean(this.state?.config?.lite_performance_mode || this.renderTier === "flat");
       if (capped && this._lastRenderNow && now - this._lastRenderNow < 33.0) { this._raf = requestAnimationFrame(tick); return; }
       this._lastRenderNow = now;
@@ -212,15 +194,31 @@ export class MapTier0Canvas {
       try { this._stepCamera(dt); this.render(dt); } catch (_) {}
       this._raf = requestAnimationFrame(tick);
     };
-    this._raf = requestAnimationFrame(tick);
+    this._tickLoop = tick;
+    if (typeof document !== "undefined" && !this._boundVis) {
+      this._boundVis = () => {
+        if (!this._active) return;
+        if (document.hidden) { if (this._raf) { cancelAnimationFrame(this._raf); this._raf = null; } }
+        else if (!this._raf) { this._lastTime = performance.now(); this._raf = requestAnimationFrame(this._tickLoop); }
+      };
+      document.addEventListener("visibilitychange", this._boundVis, { passive: true });
+    }
+    this._lastTime = performance.now();
+    this._lastRenderNow = 0;
+    if (typeof document === "undefined" || !document.hidden) this._raf = requestAnimationFrame(tick);
   }
 
   stop() {
     this._active = false;
     window.removeEventListener("resize", this._boundResize);
+    if (this._boundVis && typeof document !== "undefined") { document.removeEventListener("visibilitychange", this._boundVis); this._boundVis = null; }
     if (this._resizeObserver) { try { this._resizeObserver.disconnect(); } catch (_) {} this._resizeObserver = null; }
     if (this._raf) { cancelAnimationFrame(this._raf); this._raf = null; }
+    this._gestureCleanup?.(); this._gestureCleanup = null;
+    this._tier0DragCleanup?.(); this._tier0DragCleanup = null;
   }
+
+  destroy() { this.stop(); }
 
   resize() {
     if (!this.canvas) return;

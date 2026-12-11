@@ -222,14 +222,12 @@ export class CinematicCameraController {
     this.orbiting = true;
     this._onOrbitChange?.(true);
 
-    if ((map.getPitch?.() ?? 0) < 38) {
-      try {
-        map.easeTo?.({ pitch: targetPitch, duration: 720, essential: true });
-      } catch (_) {}
-    }
-
     const nowFn = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
-    this._lastTs = nowFn();
+    const startTs = nowFn();
+    this._lastTs = startTs;
+    const startPitch = Number(map.getPitch?.() ?? 0);
+    const shouldLerpPitch = Number.isFinite(startPitch) && startPitch < 38 && Number.isFinite(Number(targetPitch));
+    const pitchDurationMs = 720;
 
     const step = (ts) => {
       if (!this.orbiting) {
@@ -248,7 +246,13 @@ export class CinematicCameraController {
       if (typeof document === "undefined" || !document.hidden) {
         try {
           const curBear = m.getBearing?.() ?? 0;
-          m.jumpTo?.({ bearing: (curBear + degPerSec * dtSec) % 360 });
+          const jumpOpts = { bearing: (curBear + degPerSec * dtSec) % 360 };
+          if (shouldLerpPitch) {
+            const rawT = Math.min(1, Math.max(0, (curTs - startTs) / pitchDurationMs));
+            const eased = 1 - Math.pow(1 - rawT, 3);
+            jumpOpts.pitch = startPitch + (Number(targetPitch) - startPitch) * eased;
+          }
+          m.jumpTo?.(jumpOpts);
         } catch (_) {}
       }
       if (typeof requestAnimationFrame === "function") {

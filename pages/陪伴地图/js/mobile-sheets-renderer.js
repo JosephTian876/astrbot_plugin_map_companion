@@ -257,7 +257,7 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
         ctx.closeSheet();
         const worldLayer = document.getElementById("map-layer-world");
         if (worldLayer && !isCustom) {
-          import("./map-earth-tools.js?v=1.0.0-beta.4")
+          import("./map-earth-tools.js?v=1.0.0")
             .then((m) => m?.openShortcutsModal?.(worldLayer, { onReplayTour: () => ctx.app?.replayOnboardingTour?.() }))
             .catch(() => ctx.app?.replayOnboardingTour?.());
         } else ctx.app?.replayOnboardingTour?.();
@@ -458,8 +458,10 @@ function renderIndoorFloorSheet(ctx, titleEl, bodyEl) {
 
 function renderIndoorWorkshopSheet(ctx, titleEl, bodyEl) {
   titleEl.innerHTML = `${mcIcon("wrench")}<span>室内平面工坊</span>`;
-  const root = document.getElementById("indoor-renderer-root");
-  const curMode = root?.querySelector("[data-indoor-backdrop-mode].is-active")?.getAttribute("data-indoor-backdrop-mode") || "vector";
+  const activeSpace = store.getActiveIndoorSpace?.() || null;
+  const curMode = ["vector", "ai_art", "custom_image"].includes(activeSpace?.backdrop_mode)
+    ? activeSpace.backdrop_mode
+    : "vector";
   const studioOpen = Boolean(store.state?.indoorStudioOpen);
   const calibrating = Boolean(store.state?.indoorCalibrateMode);
 
@@ -495,7 +497,20 @@ function renderIndoorWorkshopSheet(ctx, titleEl, bodyEl) {
       const mode = btn.getAttribute("data-m-ib");
       ctx.bridge.triggerHaptic("light");
       ctx.closeSheet();
-      root?.querySelector(`[data-indoor-backdrop-mode="${mode}"]`)?.click();
+      const latestSpace = store.getActiveIndoorSpace?.() || activeSpace;
+      if (mode === "custom_image" && !latestSpace?.custom_backdrop_url) {
+        const fileInput = document.getElementById("input-indoor-backdrop-file");
+        if (fileInput) {
+          fileInput.click();
+          return;
+        }
+      }
+      const cb = ctx.app?.indoorRenderer?.callbacks?.onChangeBackdropMode;
+      if (typeof cb === "function") {
+        cb("indoor", mode, latestSpace);
+      } else {
+        document.querySelector(`#indoor-more-popover [data-indoor-backdrop-mode="${mode}"]`)?.click();
+      }
     });
   });
 

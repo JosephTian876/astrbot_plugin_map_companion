@@ -118,6 +118,8 @@ export class SseSyncClient {
     this._onEvent = onEvent;
     this._onStatusChange = onStatusChange;
     this._onAuthProbe = typeof onAuthProbe === "function" ? onAuthProbe : null;
+    this._onBootIdChanged = typeof arguments[0]?.onBootIdChanged === "function" ? arguments[0].onBootIdChanged : null;
+    this._isAuthBlocked = typeof arguments[0]?.isAuthBlocked === "function" ? arguments[0].isAuthBlocked : () => false;
     this._EventSource = EventSourceImpl;
     this._enabled = Boolean(enabled);
     this._es = null;
@@ -128,12 +130,41 @@ export class SseSyncClient {
     this._retryTimer = null;
     this._boundUnload = null;
     this._boundOnline = null;
+    this._boundOffline = null;
+    this._boundVis = null;
     this._lastEventId = 0;
+    this._serverBootId = "";
     this._errorStreak = 0;
   }
 
   get lastEventId() {
     return this._lastEventId;
+  }
+
+  resetCursorForBoot(newBootId = "") {
+    this._lastEventId = 0;
+    if (newBootId) this._serverBootId = String(newBootId).trim();
+  }
+
+  _checkBootId(data) {
+    const bootId = String(data?.server_boot_id || "").trim();
+    if (data?.seq_reset === true) {
+      this._lastEventId = 0;
+      this._onBootIdChanged?.(bootId || "seq_reset");
+      return true;
+    }
+    if (!bootId) return false;
+    if (!this._serverBootId) {
+      this._serverBootId = bootId;
+      return false;
+    }
+    if (this._serverBootId !== bootId) {
+      this._serverBootId = bootId;
+      this._lastEventId = 0;
+      this._onBootIdChanged?.(bootId);
+      return true;
+    }
+    return false;
   }
 
   _recordEventId(ev, data) {
@@ -200,7 +231,8 @@ export class SseSyncClient {
   }
 
   connect() {
-    if (!this._enabled || this._closed || this._pausedByWs) return false;
+    if (!this._enabled || this._closed || this._pausedByWs || this._isAuthBlocked()) return false;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
     if (!this._EventSource) return false;
     if (this._es && this._es.readyState !== 2) return true;
 
@@ -224,12 +256,14 @@ export class SseSyncClient {
       es.addEventListener("connected", (ev) => {
         if (this._es !== es) return;
         const data = safeParseJson(ev?.data);
+        this._checkBootId(data);
         this._recordEventId(ev, data);
       });
 
       const dispatchNamed = (eventType) => (ev) => {
         if (this._es !== es) return;
         const data = safeParseJson(ev?.data);
+        this._checkBootId(data);
         this._recordEventId(ev, data);
         this._onEvent?.({ type: eventType, data });
       };
@@ -241,9 +275,11 @@ export class SseSyncClient {
       es.addEventListener("message", (ev) => {
         if (this._es !== es) return;
         const payload = safeParseJson(ev?.data);
-        this._recordEventId(ev, payload?.data ?? payload);
+        const inner = payload?.data ?? payload;
+        this._checkBootId(inner);
+        this._recordEventId(ev, inner);
         if (payload && typeof payload === "object" && typeof payload.type === "string") {
-          this._onEvent?.({ type: payload.type, data: payload.data ?? payload });
+          this._onEvent?.({ type: payload.type, data: inner });
         }
       });
 
@@ -254,14 +290,17 @@ export class SseSyncClient {
         this._errorStreak += 1;
         if (wasConnected) this._onStatusChange?.(false);
         this._closeSourceOnly();
-        if (this._onAuthProbe && this._errorStreak >= 1) {
+        if (this._isAuthBlocked()) return;
+        const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+        const isHidden = typeof document !== "undefined" && Boolean(document.hidden);
+        if (!isOffline && !isHidden && this._onAuthProbe && this._errorStreak >= 1) {
           try {
             void this._onAuthProbe();
           } catch (_) {
             /* ignore probe errors */
           }
         }
-        this._scheduleReconnect();
+        if (!isOffline && !this._isAuthBlocked()) this._scheduleReconnect();
       });
 
       if (typeof window !== "undefined" && !this._boundUnload) {
@@ -270,12 +309,26 @@ export class SseSyncClient {
       }
       if (typeof window !== "undefined" && !this._boundOnline && typeof window.addEventListener === "function") {
         this._boundOnline = () => {
-          if (this._closed || this._pausedByWs || this._connected || !this._enabled) return;
+          if (this._closed || this._pausedByWs || this._connected || !this._enabled || this._isAuthBlocked()) return;
           this._retryMs = RETRY_MIN_MS;
           this._clearTimer();
           this.connect();
         };
         window.addEventListener("online", this._boundOnline);
+      }
+      if (typeof window !== "undefined" && !this._boundOffline && typeof window.addEventListener === "function") {
+        this._boundOffline = () => { this._clearTimer(); this._closeSourceOnly(); };
+        window.addEventListener("offline", this._boundOffline);
+      }
+      if (typeof document !== "undefined" && !this._boundVis && typeof document.addEventListener === "function") {
+        this._boundVis = () => {
+          if (!document.hidden && !this._closed && !this._pausedByWs && !this._connected && this._enabled && !this._isAuthBlocked()) {
+            this._retryMs = RETRY_MIN_MS;
+            this._clearTimer();
+            this.connect();
+          }
+        };
+        document.addEventListener("visibilitychange", this._boundVis);
       }
       return true;
     } catch (_) {
@@ -304,14 +357,17 @@ export class SseSyncClient {
   }
 
   _scheduleReconnect() {
-    if (this._closed || !this._enabled || this._pausedByWs) return;
+    if (this._closed || !this._enabled || this._pausedByWs || this._isAuthBlocked()) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     this._clearTimer();
-    const jittered = Math.max(500, Math.round(this._retryMs * (0.75 + Math.random() * 0.5)));
+    const hiddenMul = typeof document !== "undefined" && document.hidden ? 2 : 1;
+    const jittered = Math.max(500, Math.round(this._retryMs * hiddenMul * (0.75 + Math.random() * 0.5)));
     this._retryMs = Math.min(RETRY_MAX_MS, Math.round(this._retryMs * 1.7));
     this._retryTimer = setTimeout(() => {
       this._retryTimer = null;
       this.connect();
     }, jittered);
+    this._retryTimer?.unref?.();
   }
 
   disconnect() {
@@ -331,6 +387,14 @@ export class SseSyncClient {
       window.removeEventListener("online", this._boundOnline);
       this._boundOnline = null;
     }
+    if (typeof window !== "undefined" && this._boundOffline) {
+      window.removeEventListener("offline", this._boundOffline);
+      this._boundOffline = null;
+    }
+    if (typeof document !== "undefined" && this._boundVis) {
+      document.removeEventListener("visibilitychange", this._boundVis);
+      this._boundVis = null;
+    }
   }
 }
 
@@ -342,8 +406,24 @@ export function routeSseEventToApp(app, store, msg) {
   const { type, data } = msg;
   const payload = data && typeof data === "object" ? data : {};
 
-  if (type === "presence_tick") {
-    store.applyLivePatch(payload, "presence_tick");
+  if (type === "sync_required") {
+    const nowTs = Date.now();
+    const lastTs = Number(app?._lastSyncRequiredAt || 0);
+    if (!app || nowTs - lastTs >= 3000) {
+      if (app) app._lastSyncRequiredAt = nowTs;
+      app?.refreshState?.({ silent: true });
+    }
+    return;
+  }
+
+  if (type === "presence_tick" || type === "presence_update" || type === "scene_update") {
+    store.applyLivePatch(payload, type);
+    return;
+  }
+
+  if (type === "location_enriched") {
+    if (store.state?.scope === "group") return;
+    store.applyLivePatch(payload, "location_enriched");
     return;
   }
 
@@ -653,6 +733,8 @@ export class DashboardEventPoller {
     this._fastMs = Math.max(400, Number(fastMs) || FAST_POLL_INTERVAL_MS);
     this._idleMs = Math.max(this._fastMs, Number(idleMs) || IDLE_POLL_INTERVAL_MS);
     this._sinceSeq = 0;
+    this._serverBootId = "";
+    this._onBootIdChanged = typeof arguments[0]?.onBootIdChanged === "function" ? arguments[0].onBootIdChanged : null;
     this._initialized = false;
     this._running = false;
     this._inflight = false;
@@ -728,6 +810,18 @@ export class DashboardEventPoller {
     try {
       const res = await this._pollFn({ since_seq: this._sinceSeq, limit: 48 });
       this._failCount = 0;
+      const incomingBoot = String(res?.server_boot_id || "").trim();
+      if (res?.seq_reset === true) {
+        this._sinceSeq = 0;
+        this._onBootIdChanged?.(incomingBoot || "seq_reset");
+      } else if (incomingBoot) {
+        if (!this._serverBootId) this._serverBootId = incomingBoot;
+        else if (this._serverBootId !== incomingBoot) {
+          this._serverBootId = incomingBoot;
+          this._sinceSeq = 0;
+          this._onBootIdChanged?.(incomingBoot);
+        }
+      }
       const latest = Number(res?.latest_seq);
       const events = Array.isArray(res?.events) ? res.events : [];
       if (!this._initialized) {
@@ -782,13 +876,12 @@ export function setupAdaptiveRealtimeSync(app, store, apiClient) {
       ),
     onStatusChange: (connected) => store.set({ sseConnected: Boolean(connected) }, "sse_status"),
     onAuthProbe: () => apiClient?.probeAuthPing?.(),
-    onEvent: (msg) => {
-      if (msg?.type === "sync_required") {
-        app?.refreshState?.({ silent: true });
-        return;
-      }
-      routeSseEventToApp(app, store, msg);
+    isAuthBlocked: () => Boolean(apiClient?.isAuthCircuitOpen),
+    onBootIdChanged: (bootId) => {
+      if (bootId) apiClient?.observeServerBootId?.(bootId);
+      app?.refreshState?.({ silent: true });
     },
+    onEvent: (msg) => routeSseEventToApp(app, store, msg),
   });
   app.sseClient = sseClient;
 
@@ -804,21 +897,39 @@ export function setupAdaptiveRealtimeSync(app, store, apiClient) {
   const poller = new DashboardEventPoller({
     pollFn: (params) => apiClient.pollEvents({ ...params, scope: store.state.scope }),
     onEvent: (msg) => routeSseEventToApp(app, store, msg),
+    onBootIdChanged: (bootId) => {
+      if (bootId) apiClient?.observeServerBootId?.(bootId);
+      app?.refreshState?.({ silent: true });
+    },
     isFastMode: () =>
       store.state.activeView === "indoor" ||
       Boolean(app.indoorStudio?.isActive?.()) ||
       Boolean(app.townStudio?.isOpen?.()) ||
       Boolean(app.cocreateStudio?.isOpen),
-    isPaused: () => Boolean(app.sseClient?.connected || apiClient.isWsConnected),
+    isPaused: () => Boolean(app.sseClient?.connected || apiClient.isWsConnected || apiClient?.isAuthCircuitOpen),
   });
   app.dashboardEventPoller = poller;
+
+  if (typeof apiClient?.onServerBootIdChanged === "function") {
+    apiClient.onServerBootIdChanged((newBootId) => {
+      sseClient.resetCursorForBoot(newBootId);
+      poller._sinceSeq = 0;
+      poller._serverBootId = String(newBootId || "").trim();
+      app?.refreshState?.({ silent: true });
+    });
+  }
 
   if (app && !app._lifecycleTeardownBound && typeof window !== "undefined") {
     app._lifecycleTeardownBound = true;
     app.destroy = () => {
       if (app._pollTimer) { clearInterval(app._pollTimer); app._pollTimer = null; }
-      sseClient.stop?.();
+      sseClient.disconnect?.();
       poller.stop?.();
+      apiClient?.disconnectWs?.();
+      app.mapEngine?.destroy?.();
+      app.mobileUx?.mapHud?.destroy?.();
+      app.mobileMapHud?.destroy?.();
+      app.vnStage?.destroy?.();
       app.customCanvas?.destroy?.();
       app.indoorRenderer?.dispose?.();
       app.ecosystemBridge?.unmount?.();
@@ -853,7 +964,7 @@ export function setupAdaptiveRealtimeSync(app, store, apiClient) {
   } else {
     const port = Number(store.state.standalone_port ?? store.state.config?.standalone_port) || 18768;
     const enabled = (store.state.standalone_enabled ?? store.state.config?.standalone_enabled) !== false;
-    import("./map-tile-transport.js?v=1.0.0-beta.4")
+    import("./map-tile-transport.js?v=1.0.0")
       .then(({ probeDirectLoopbackBase }) =>
         probeDirectLoopbackBase({ standalonePort: port, standaloneEnabled: enabled })
       )

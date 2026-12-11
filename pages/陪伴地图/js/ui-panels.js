@@ -475,11 +475,14 @@ export class UiPanels {
           .map((pin) => {
             const imgSrc = resolvePhotoSrc(pin, apiClient);
             const thumbBody = imgSrc
-              ? `<img src="${esc(imgSrc)}" alt="${esc(pin.caption || "")}" onerror="this.hidden=true" />`
+              ? `<img class="mc-polaroid-img" src="${esc(imgSrc)}" alt="${esc(pin.caption || "")}" />`
               : `<span class="mc-polaroid-fallback" aria-hidden="true">📷</span>`;
             return `<button type="button" class="mc-polaroid-mini" data-pin-id="${esc(pin.pin_id)}"><div class="mc-polaroid-thumb">${thumbBody}<span class="mc-polaroid-date">${esc(String(pin.taken_at || "").slice(5, 10))}</span></div><div class="mc-polaroid-caption">${esc(pin.caption || "")}</div></button>`;
           })
           .join("");
+        photoStrip.querySelectorAll("img.mc-polaroid-img").forEach((img) => {
+          img.addEventListener("error", () => { img.hidden = true; }, { once: true });
+        });
         photoStrip.querySelectorAll("[data-pin-id]").forEach((btn) => {
           btn.addEventListener("click", () => {
             const pin = pins.find((p) => p.pin_id === btn.getAttribute("data-pin-id"));
@@ -684,7 +687,7 @@ export class UiPanels {
       const ctx = { surface: "landmark", landmark_id: place.place_id, landmark_name: place.name, place_name: place.name, city: place.city || "", lat: place.lat, lng: place.lng, summary: place.summary || "" };
       if (this.callbacks.onOpenQuickChat?.(ctx) || !qcSlot) return;
       if (this._popQcHandle && !qcSlot.hidden) { this._popQcHandle.destroy(); this._popQcHandle = null; return; }
-      const mod = await import("./quick-chat-composer.js?v=1.0.0-beta.4");
+      const mod = await import("./quick-chat-composer.js?v=1.0.0");
       this._popQcHandle = mod.mountInlineQuickChat(qcSlot, { context: ctx, apiClient, store, placeholder: `就「${place.name}」和 TA 聊两句…`, onToast: (m, t) => this.toast(m, t) });
       this._popQcHandle?.focus?.();
     });
@@ -925,8 +928,9 @@ export class UiPanels {
       setVal("settings-home-city", cfg.user_home_city || "");
       setVal("settings-home-tz", cfg.user_home_timezone || state.user_home?.timezone || "Asia/Shanghai");
       setVal("settings-role-tz-mode", cfg.role_timezone_mode || "follow_user");
-      setVal("settings-home-lat", cfg.user_home_lat ?? state.user_home?.lat ?? 31.2304);
-      setVal("settings-home-lng", cfg.user_home_lng ?? state.user_home?.lng ?? 121.4737);
+      const homeConfigured = Boolean(cfg.user_home_city || state.user_home?.city_configured);
+      setVal("settings-home-lat", homeConfigured ? (cfg.user_home_lat ?? state.user_home?.lat ?? "") : (cfg.user_home_lat ?? ""));
+      setVal("settings-home-lng", homeConfigured ? (cfg.user_home_lng ?? state.user_home?.lng ?? "") : (cfg.user_home_lng ?? ""));
       setVal("settings-proxy-url", cfg.proxy_url ?? cfg.http_proxy ?? "");
       const bypassArr = Array.isArray(cfg.proxy_bypass_domains)
         ? cfg.proxy_bypass_domains
@@ -1086,7 +1090,7 @@ export class UiPanels {
     if (tag) tag.textContent = this.state?.world?.name || "当前世界";
     if (mapSlot && this.state) {
       const snapState = this.state;
-      import("./custom-world-canvas.js?v=1.0.0-beta.4")
+      import("./custom-world-canvas.js?v=1.0.0")
         .then((mod) => mod?.renderCustomWorldPreview?.(mapSlot, snapState))
         .catch(() => {});
     }

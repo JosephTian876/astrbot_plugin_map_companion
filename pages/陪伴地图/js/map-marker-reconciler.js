@@ -10,7 +10,9 @@
 
 import { apiClient } from "./api-client.js";
 import { buildUnifiedCharacterPinElement } from "./map-controls-3d.js";
+import { resolveUserFocusLatLng } from "./map-layer-prefs.js";
 import { registerMapPhotoEntries } from "./map-marker-visibility.js";
+export { resolveUserFocusLatLng };
 import { attachUserTravelPill, formatUserTravelModePill } from "./map-cinematic-camera.js";
 import { resolveTransitModeMeta } from "./mc-icons.js";
 import { attachPhotoPinErrorFallback, resolvePhotoSrc } from "./photo-pin-hydrator.js";
@@ -306,11 +308,18 @@ export function resolveUserMarkerDisplayState(state = {}, snap = null) {
     };
   }
 
-  const hLat = Number(userHome?.lat ?? dArc?.user_lat);
-  const hLng = Number(userHome?.lng ?? dArc?.user_lng);
+  const homeStale = Boolean(userHome?.stale || userHome?.freshness === "stale_recent" || userHome?.source === "reality_phone_stale");
+  if (userHome?.city_configured === false && !homeStale) return null;
+
+  const rawHLat = userHome?.lat ?? dArc?.user_lat;
+  const rawHLng = userHome?.lng ?? dArc?.user_lng;
+  if (rawHLat === null || rawHLat === undefined || rawHLat === "" || rawHLng === null || rawHLng === undefined || rawHLng === "") {
+    return null;
+  }
+  const hLat = Number(rawHLat);
+  const hLng = Number(rawHLng);
   if (!Number.isFinite(hLat) || !Number.isFinite(hLng)) return null;
 
-  const homeStale = Boolean(userHome?.stale || userHome?.freshness === "stale_recent" || userHome?.source === "reality_phone_stale");
   const isRevoked = String(userHome?.freshness || "").trim().toLowerCase() === "revoked";
   const cityLabel = String(userHome?.display_label || userHome?.city || dArc?.user_city || "常驻城市").trim() || "常驻城市";
   if (homeStale) {
@@ -478,6 +487,10 @@ export function syncGpsCanvasStatusPill(displayState, { hostEl = null } = {}) {
     openBtn.id = "btn-ge-gps-status-help";
     openBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      if (pill._mcGpsState?.tier === "unconfigured") {
+        document.getElementById?.("btn-open-settings")?.click?.();
+        return;
+      }
       openUserGpsReconnectPopover(pill._mcGpsState, { hostEl: host });
     });
 
@@ -504,7 +517,9 @@ export function syncGpsCanvasStatusPill(displayState, { hostEl = null } = {}) {
   const mainBtn = pill.querySelector("#btn-ge-gps-status-help");
   const cityText = displayState.label ? `（${displayState.label}）` : "";
   const nextLabel =
-    displayState.tier === "stale_recent"
+    displayState.tier === "unconfigured"
+      ? "📍 未设置常驻城市 · 去设置定位你的城市"
+      : displayState.tier === "stale_recent"
       ? `📱 ${displayState.statusPill} · 重连说明`
       : displayState.tier === "revoked"
       ? `📱 手机定位已暂停 · 常驻城市${cityText} · 说明`
@@ -678,7 +693,26 @@ export function reconcileRoleMarker(mgr, map, { snap, rolePos, placeMap, avatarS
 export function reconcileUserMarker(mgr, map, { state, snap, markerClass = "mc-ml-user-marker", onFlyTo } = {}) {
   if (!map || typeof window === "undefined" || !window.maplibregl) return null;
   const resolved = resolveUserMarkerDisplayState(state, snap);
-  syncGpsCanvasStatusPill(resolved);
+  const isPrivateUnconfigured =
+    !resolved &&
+    state &&
+    state.scope !== "group" &&
+    state.scope_kind !== "group" &&
+    (state.user_home?.city_configured === false ||
+      (!state.config?.user_home_city && !state.user_home?.city && !state.user_live_context?.location?.available));
+  syncGpsCanvasStatusPill(
+    resolved ||
+      (isPrivateUnconfigured
+        ? {
+            tier: "unconfigured",
+            showCanvasHint: true,
+            statusPill: "未设置常驻城市",
+            staleHint: "尚未配置常驻城市或开启手机实时定位，点此前往「设置」选择你的城市。",
+            statusKey: "unconfigured_home",
+            label: "",
+          }
+        : null)
+  );
 
   if (!resolved) {
     closeUserGpsReconnectPopover();
@@ -1001,12 +1035,15 @@ export function reconcilePlaceCityAndPhotoMarkers(
           wrap.dataset.photoCount = String(st.count);
           wrap.dataset.placeId = st.placeId || "";
         }
+        const inner = document.createElement("span");
+        inner.className = "mc-ml-photo-pin-inner";
         const img = document.createElement("img");
         img.className = "mc-ml-photo-img";
         img.alt = st.cover?.caption || st.placeName || "地点照片";
         img.src = st.src;
         attachPhotoPinErrorFallback(img, wrap, st.cover, { apiClient });
-        wrap.appendChild(img);
+        inner.appendChild(img);
+        wrap.appendChild(inner);
         const badgeEl = syncBadge(wrap, null, st.count);
         const entry = {
           key: st.key,
