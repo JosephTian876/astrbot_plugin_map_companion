@@ -12,7 +12,8 @@ import {
   DEFAULT_PENDING_MAP_INTENT_TTL_MS, MEMORY_PAGE_NAME, MEMORY_PLUGIN_NAME,
   MEMORY_PLUGIN_VIEW_HASH, PENDING_MAP_INTENT_KEY, buildCottageDashboardUrl,
   buildMemoryDashboardUrl, buildMemoryGalaxyQuery, buildMemoryGalaxyQueryObject,
-  consumePendingMapIntent, dispatchMemoryGalaxyJump, dispatchThreeContextNavigation,
+  consumePendingMapIntent, computeDreamCardLayoutMetrics, createDreamCardLayoutManager,
+  dispatchMemoryGalaxyJump, dispatchThreeContextNavigation,
   isAllowedMessageOrigin, openCottageQuickJumpPopover, openQuickJumpPopover,
   parseMapDeepLink, playThemeCrossfadeVeil, readPendingMapIntent,
   readPluginViewContextQuery, registerSafeStorageAdapter, resolveDashboardOrigin,
@@ -24,7 +25,7 @@ export {
   DEFAULT_PENDING_MAP_INTENT_TTL_MS, MEMORY_PAGE_NAME, MEMORY_PLUGIN_NAME,
   MEMORY_PLUGIN_VIEW_HASH, PENDING_MAP_INTENT_KEY, buildCottageDashboardUrl,
   buildMemoryDashboardUrl, buildMemoryGalaxyQuery, buildMemoryGalaxyQueryObject,
-  consumePendingMapIntent, openCottageQuickJumpPopover, openQuickJumpPopover,
+  computeDreamCardLayoutMetrics, consumePendingMapIntent, openCottageQuickJumpPopover, openQuickJumpPopover,
   parseMapDeepLink, readPendingMapIntent, readPluginViewContextQuery,
   registerSafeStorageAdapter, resolveDashboardOrigin, resolveSafeParentOrigin,
 };
@@ -386,11 +387,8 @@ export async function executeMapDeepLink(target, { app, store, apiClient } = {})
 export class EcosystemBridgeController {
   constructor(app, { store, apiClient, win = typeof window !== "undefined" ? window : null } = {}) {
     this.app = app; this.store = store; this.apiClient = apiClient; this.win = win;
-    this._dreamCollapsed = false; this._mounted = false;
-    this._urlThemeLocked = false; this._appliedSnapshotTheme = "";
-    this._contextUnsub = null;
-    this._lastDeepLinkSig = "";
-    this._lastDeepLinkAt = 0;
+    this._dreamCollapsed = false; this._mounted = false; this._urlThemeLocked = false; this._appliedSnapshotTheme = "";
+    this._contextUnsub = null; this._lastDeepLinkSig = ""; this._lastDeepLinkAt = 0; this._dreamLayout = null;
   }
 
   _dispatchDeepLinkDedup(deepLink) {
@@ -443,7 +441,7 @@ export class EcosystemBridgeController {
     this.win.addEventListener("message", this._onMessage);
     this.win.addEventListener("companion:theme-changed", this._onThemeChangedEvent);
     this.win.addEventListener("hashchange", this._onHashChange);
-
+    this._dreamLayout = createDreamCardLayoutManager({ win: this.win });
     const pluginBridge = resolvePluginViewBridge(this.win);
     if (pluginBridge && typeof pluginBridge.onContextChange === "function") {
       try {
@@ -454,7 +452,6 @@ export class EcosystemBridgeController {
         if (typeof unsub === "function") this._contextUnsub = unsub;
       } catch (_) {}
     }
-
     if (typeof document !== "undefined") {
       document.getElementById("btn-return-cottage")?.addEventListener("click", () => {
         navigateToCottage(this.store?.state, { win: this.win, onToast: (m, t, d) => this.app?.ui?.toast?.(m, t, d) });
@@ -468,6 +465,7 @@ export class EcosystemBridgeController {
     if (this._onMessage) this.win.removeEventListener("message", this._onMessage);
     if (this._onThemeChangedEvent) this.win.removeEventListener("companion:theme-changed", this._onThemeChangedEvent);
     if (this._onHashChange) this.win.removeEventListener("hashchange", this._onHashChange);
+    this._dreamLayout?.destroy?.(); this._dreamLayout = null;
     if (typeof this._contextUnsub === "function") { try { this._contextUnsub(); } catch (_) {} this._contextUnsub = null; }
   }
 
@@ -547,11 +545,12 @@ export class EcosystemBridgeController {
 
     const stageBody = document.getElementById("indoor-stage-body");
     if (stageBody) {
-      renderLastDreamCard(stageBody, state, {
+      const dreamCard = renderLastDreamCard(stageBody, state, {
         activeSpace: this.store?.getActiveIndoorSpace?.() || null,
         collapsed: this._dreamCollapsed,
         onToggle: () => { this._dreamCollapsed = !this._dreamCollapsed; this.syncState(this.store?.state); },
       });
+      if (dreamCard && !dreamCard.hidden) (this._dreamLayout ||= createDreamCardLayoutManager({ win: this.win })).observe(stageBody);
     }
     this._enhancePlacePopover(state);
   }

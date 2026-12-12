@@ -952,7 +952,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 12px;
   flex-wrap: wrap;
   padding: 8px 12px;
   margin-bottom: 8px;
@@ -961,13 +961,20 @@
   border: 1px dashed var(--mc-line-firm);
   color: var(--mc-text-soft);
   font-size: 12px;
+  line-height: 1.45;
 }
 
 .mc-unoccupied-banner-text {
-  display: inline-flex;
-  align-items: center;
+  display: flex;
+  align-items: flex-start;
   gap: 7px;
+  flex: 1 1 220px;
   min-width: 0;
+}
+
+.mc-unoccupied-banner-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .mc-unoccupied-banner-text strong {
@@ -977,9 +984,20 @@
 .mc-unoccupied-dot {
   width: 8px;
   height: 8px;
+  margin-top: 0.36em;
   border-radius: var(--mc-r-pill);
   background: var(--mc-text-faint);
   flex-shrink: 0;
+}
+
+.mc-unoccupied-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .mc-space-live-dot {
@@ -1700,9 +1718,10 @@
 .mc-dream-card {
   position: absolute;
   left: 16px;
-  bottom: 66px;
+  bottom: var(--mc-dream-bottom-offset, 92px);
   z-index: var(--mc-z-floating);
-  width: min(336px, calc(100% - 32px));
+  width: min(336px, var(--mc-dream-max-width, calc(100% - 32px)));
+  max-height: var(--mc-dream-max-height, calc(100% - 140px));
   padding: 12px 14px;
   border-radius: var(--mc-r-panel);
   border: 1px solid var(--mc-line-firm);
@@ -1731,6 +1750,7 @@
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
+  flex-shrink: 0;
 }
 
 .mc-dream-head-left {
@@ -1773,6 +1793,12 @@
   vertical-align: middle;
 }
 
+.mc-dream-head-left .mc-badge.mc-dream-mood {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: inline-block;
+}
+
 .mc-dream-toggle {
   padding: 3px 9px;
   border-radius: var(--mc-r-control);
@@ -1795,6 +1821,9 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding-top: 6px;
   border-top: 1px dashed var(--mc-line);
 }
@@ -1816,8 +1845,9 @@
 @media (max-width: 640px) {
   .mc-dream-card {
     left: 10px;
-    bottom: 10px;
-    width: min(300px, calc(100% - 20px));
+    bottom: var(--mc-dream-bottom-offset, calc(132px + env(safe-area-inset-bottom, 0px)));
+    width: min(300px, var(--mc-dream-max-width, calc(100% - 96px)));
+    max-height: var(--mc-dream-max-height, min(42dvh, 220px));
     padding: 10px 12px;
   }
 }

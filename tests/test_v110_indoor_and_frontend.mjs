@@ -192,3 +192,71 @@ test("Item 12 & Hygiene: 3-domain BUILTIN_SKILL_TOOLS, clean Expansion Hub copy 
   assert.equal(html.includes("127.0.0.1:12450"), false, "Personal proxy port 12450 must be replaced with 7890");
   assert.ok(html.includes("btn-user-returned-home"), "Return-home button must exist in sidebar-user-live-card");
 });
+
+test("Mobile 390x844 Indoor Polish: Dream card clears footer & fit button, unoccupied banner wraps cleanly with 0 clipping", async () => {
+  const ecoMod = await import("../pages/陪伴地图/js/ecosystem-bridge.js");
+  const archMod = await import("../pages/陪伴地图/js/indoor-architect-panel.js");
+
+  // 1) computeDreamCardLayoutMetrics guarantees >=10px clearance above footer & beside fit button on 390x844
+  const mobileCollapsedFooter = ecoMod.computeDreamCardLayoutMetrics({
+    stageRect: { left: 0, top: 98, width: 390, height: 746, bottom: 844 },
+    footerRect: { left: 0, top: 731, width: 390, height: 113, bottom: 844 },
+    svgBoxRect: { left: 0, top: 212, width: 390, height: 519, bottom: 731 },
+    fitBtnRect: { left: 314, top: 689, width: 66, height: 32, bottom: 721 },
+    isMobile: true,
+  });
+  assert.ok(mobileCollapsedFooter, "Must compute mobile dream card metrics");
+  assert.ok(844 - mobileCollapsedFooter.bottomOffset <= 721, "Dream card bottom must clear footer top (731px) by >=10px");
+  assert.ok(10 + mobileCollapsedFooter.maxWidth <= 304, "Dream card right edge must clear fit button (314px) by >=10px");
+  assert.ok(mobileCollapsedFooter.maxHeight >= 160 && mobileCollapsedFooter.maxHeight <= 220);
+
+  // 2) Expanded mobile footer lifts dream card upward dynamically with 0 overlap
+  const mobileExpandedFooter = ecoMod.computeDreamCardLayoutMetrics({
+    stageRect: { left: 0, top: 98, width: 390, height: 746, bottom: 844 },
+    footerRect: { left: 0, top: 654, width: 390, height: 190, bottom: 844 },
+    svgBoxRect: { left: 0, top: 212, width: 390, height: 442, bottom: 654 },
+    fitBtnRect: { left: 314, top: 612, width: 66, height: 32, bottom: 644 },
+    isMobile: true,
+  });
+  assert.ok(844 - mobileExpandedFooter.bottomOffset <= 644, "Dream card must lift above expanded footer (654px)");
+
+  // 3) Ultra-narrow fallback lifts dream card above fit button rather than overlapping or crushing
+  const ultraNarrow = ecoMod.computeDreamCardLayoutMetrics({
+    stageRect: { left: 0, top: 98, width: 260, height: 746, bottom: 844 },
+    footerRect: { left: 0, top: 731, width: 260, height: 113, bottom: 844 },
+    svgBoxRect: { left: 0, top: 212, width: 260, height: 519, bottom: 731 },
+    fitBtnRect: { left: 184, top: 689, width: 66, height: 32, bottom: 721 },
+    isMobile: true,
+  });
+  assert.ok(844 - ultraNarrow.bottomOffset <= 679, "Ultra-narrow viewport must lift dream card above fit button (top 689px)");
+
+  // 4) Desktop 1440x900 clears padded desktop footer cleanly
+  const desktopMetrics = ecoMod.computeDreamCardLayoutMetrics({
+    stageRect: { left: 292, top: 98, width: 1148, height: 802, bottom: 900 },
+    footerRect: { left: 308, top: 821, width: 1116, height: 65, bottom: 886 },
+    svgBoxRect: { left: 308, top: 162, width: 1116, height: 659, bottom: 821 },
+    fitBtnRect: null,
+    isMobile: false,
+  });
+  assert.ok(900 - desktopMetrics.bottomOffset <= 811, "Desktop dream card must clear footer top (821px) by >=10px");
+
+  // 5) Unoccupied banner uses semantic classes for responsive wrap (no inline flex box)
+  const bannerHtml = archMod.renderUnoccupiedSpaceBanner({
+    space: { space_id: "sp_apt", name: "老城公寓 · 3F" },
+    snap: { place_id: "p_hall", place_name: "城中音乐厅", city: "苏黎世" },
+    roleName: "星野",
+    companionSpace: null,
+    isCommuting: false,
+  });
+  assert.ok(bannerHtml.includes('class="mc-unoccupied-banner-copy"'));
+  assert.ok(bannerHtml.includes('class="mc-unoccupied-banner-actions"'));
+  assert.equal(bannerHtml.includes('style="display:flex'), false);
+
+  // 6) CSS guards: no mobile bottom: 10px dream-card regression & unoccupied banner wraps cleanly
+  const studioCss = fs.readFileSync(path.join(PAGE_ROOT, "styles", "world-studio.css"), "utf8");
+  const mobileCss = fs.readFileSync(path.join(PAGE_ROOT, "css", "mobile-responsive.css"), "utf8");
+  assert.doesNotMatch(studioCss, /@media\s*\(max-width:\s*640px\)\s*\{\s*\.mc-dream-card\s*\{[^}]*bottom\s*:\s*10px/);
+  assert.match(mobileCss, /:root\.mc-mobile-ui\s+\.mc-dream-card[\s\S]*?bottom\s*:\s*var\(--mc-dream-bottom-offset/);
+  assert.match(mobileCss, /:root\.mc-mobile-ui\s+\.mc-unoccupied-banner[\s\S]*?flex-wrap\s*:\s*wrap/);
+  assert.match(mobileCss, /:root\.mc-mobile-ui\s+\.mc-unoccupied-banner-text[\s\S]*?white-space\s*:\s*normal/);
+});
