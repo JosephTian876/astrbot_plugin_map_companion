@@ -393,9 +393,10 @@ test("[P0-5] Luxury Mobile HUD mounts mode bar + 4-group rail, syncs state, and 
   assert.ok(actions.some((a) => a[0] === "sheet" && a[1] === "tools"));
 
   // Static red-line audits for all new/touched files
+  const metaVer = fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8").match(/^version:\s*["']?([^"'\s]+)["']?/m)?.[1] || "1.1.0";
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
-  assert.ok(html.includes("./css/mobile-responsive.css?v=1.0.0"));
-  assert.ok(html.includes("./js/app.js?v=1.0.0"));
+  assert.ok(html.includes(`./css/mobile-responsive.css?v=${metaVer}`));
+  assert.ok(html.includes(`./js/app.js?v=${metaVer}`));
   assert.equal(html.includes("?v=4.1.0"), false, "index.html must have 0 stale ?v=4.1.0");
   assert.ok((html.match(/rel=["']modulepreload["']/g) || []).length <= 10);
 
@@ -611,7 +612,8 @@ test("[Hardening P1-1 & P1-6] Offline probe exponential backoff without flapping
   ctrl.destroy();
 });
 
-test("[Hardening P1-2] Every dynamic import() carries ?v=1.0.0, importmap covers all modules, 0 photo-pin-hydrator double load", () => {
+test("[Hardening P1-2] Every dynamic import() carries current ?v=<version>, importmap covers all modules, 0 photo-pin-hydrator double load", () => {
+  const metaVer = fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8").match(/^version:\s*["']?([^"'\s]+)["']?/m)?.[1] || "1.1.0";
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
   assert.equal(
     /<script\s+type="module"\s+src="\.\/js\/photo-pin-hydrator\.js/.test(html),
@@ -621,21 +623,21 @@ test("[Hardening P1-2] Every dynamic import() carries ?v=1.0.0, importmap covers
   const preloads = [...html.matchAll(/<link[^>]+rel=["']modulepreload["'][^>]+href=["']([^"']+)["'][^>]*>/g)].map((m) => m[1]);
   assert.ok(preloads.length > 0 && preloads.length <= 10);
   for (const href of preloads) {
-    assert.ok(href.includes("?v=1.0.0"), `modulepreload missing ?v=1.0.0: ${href}`);
+    assert.ok(href.includes(`?v=${metaVer}`), `modulepreload missing ?v=${metaVer}: ${href}`);
   }
 
   // Validate importmap covers every local JS module
   const imMatch = html.match(/<script\s+type="importmap">\s*([\s\S]*?)\s*<\/script>/);
   assert.ok(imMatch, "index.html must include importmap for static/dynamic single-instance cache busting");
   const imJson = JSON.parse(imMatch[1]);
-  assert.equal(imJson.imports["./offline-packs-ui.js"], "./offline-packs-ui.js?v=1.0.0");
+  assert.equal(imJson.imports["./offline-packs-ui.js"], `./offline-packs-ui.js?v=${metaVer}`);
   const jsFiles = fs.readdirSync(JS_DIR).filter((f) => f.endsWith(".js"));
   for (const f of jsFiles) {
-    assert.equal(imJson.imports[`./js/${f}`], `./js/${f}?v=1.0.0`, `importmap missing ./js/${f}`);
+    assert.equal(imJson.imports[`./js/${f}`], `./js/${f}?v=${metaVer}`, `importmap missing ./js/${f}`);
     const src = fs.readFileSync(path.join(JS_DIR, f), "utf8");
     const noComments = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
     for (const m of noComments.matchAll(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g)) {
-      assert.ok(m[1].includes("?v=1.0.0"), `Dynamic import in ${f} missing ?v=1.0.0: ${m[1]}`);
+      assert.ok(m[1].includes(`?v=${metaVer}`), `Dynamic import in ${f} missing ?v=${metaVer}: ${m[1]}`);
     }
   }
 });

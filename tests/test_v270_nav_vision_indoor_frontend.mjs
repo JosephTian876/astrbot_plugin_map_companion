@@ -264,10 +264,10 @@ await test("#13 Multi-place indoor switcher, unoccupied/commuting banner CTA & 5
     new URL(`file:///${path.join(JS_DIR, "indoor-studio-editor.js").replace(/\\/g, "/")}`)
   );
 
-  // 1) 5 venue furniture primitives render clean SVG & exist in catalog
+  // 1) 5 classic venue furniture primitives + 20 extended venue primitives render clean SVG & exist in catalog
   assert.equal(FURNITURE_LIBRARY_TYPES.length, 16);
   assert.deepEqual([...VENUE_FURNITURE_TYPES], ["coffee_bar", "round_table", "stage", "display_shelf", "bench"]);
-  assert.equal(ALL_FURNITURE_TYPES.length, 21);
+  assert.ok(ALL_FURNITURE_TYPES.length >= 41);
   const palette = { stroke: "#333", fill: "#ddd", wood: "#b89", fabric: "#aac", accent: "#c86" };
   const catalogTypes = new Set(FURNITURE_CATALOG.map((c) => c.type));
   for (const vt of VENUE_FURNITURE_TYPES) {

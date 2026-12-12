@@ -52,7 +52,15 @@ except Exception:  # pragma: no cover - standalone / unit test fallback
     class StarTools:  # type: ignore[no-redef]
         @staticmethod
         def get_data_dir(plugin_name: str) -> Path:
-            p = _PLUGIN_ROOT / "data"
+            import os as _os
+            import tempfile as _tempfile
+
+            env_dir = str(_os.environ.get("MAP_COMPANION_DATA_DIR") or "").strip()
+            if env_dir:
+                p = Path(env_dir).expanduser().resolve()
+            else:
+                slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(plugin_name or "astrbot_plugin_map_companion")).strip("_") or "astrbot_plugin_map_companion"
+                p = Path(_tempfile.gettempdir()) / f"{slug}_data"
             p.mkdir(parents=True, exist_ok=True)
             return p
 
@@ -217,7 +225,7 @@ except ImportError:
     )
 
 PLUGIN_NAME = "astrbot_plugin_map_companion"
-PLUGIN_VERSION = "1.0.2"
+PLUGIN_VERSION = "1.1.0"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
 
 _CONFIG_KEY_TO_SECTION_CACHE: dict[str, str] | None = None
@@ -523,6 +531,7 @@ class MapCompanionPlugin(Star):
         self.companion_bridge = CompanionBridge(
             self.service,
             plugin=self,
+            astrbot_context=self.context,
             is_enabled_fn=lambda: bool(self.enabled and self.service.config.get("enabled", True)),
             is_ready_fn=lambda: bool(self.runtime_ready),
         )
@@ -575,6 +584,7 @@ class MapCompanionPlugin(Star):
             cottage_style_sync_fn=self.companion_bridge.sync_cottage_house_style,
             room_sync_fn=self.companion_bridge.push_room_sync,
             autonomous_photo_moment_fn=self.companion_bridge.submit_autonomous_photo_moment,
+            mobile_event_pusher=self.companion_bridge.push_mobile_event,
             embed_fn=self._make_prototype_embed_fn(),
         )
         self.web_server = MapWebServer(
@@ -2375,7 +2385,7 @@ class MapCompanionPlugin(Star):
             }
         )
         if not res.get("ok"):
-            return str(res.get("message") or "房间共创编辑未执行，请先用 map_look_around 确认最新房间状态。")
+            return str(res.get("message") or '房间共创编辑未执行，请先用 map_observe(action="look") 确认最新房间状态。')
         if res.get("pending_proposal"):
             prop = res["pending_proposal"]
             return (
@@ -2855,7 +2865,7 @@ class MapCompanionPlugin(Star):
             return f"已自然步入「{desired_room.name}」（{(target or current_place).name}）。"
         if target is not None:
             return f"伙伴目前已经在「{target.name}」了。"
-        return "未能匹配到当前世界的地标或室内房间，请确认名称或先使用 map_add_landmark 新增地标。"
+        return '未能匹配到当前世界的地标或室内房间，请确认名称或先使用 map_world_edit(action="add_landmark") 新增地标。'
 
     async def map_manage_place_or_route(
         self,

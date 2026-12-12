@@ -246,14 +246,17 @@ class TestMobileMapServerHttp(AioHTTPTestCase):
         gw = self.svc.geo_gateway
         shanghai = {"role_lat": 31.2304, "role_lng": 121.4737, "allow_probe": False}
 
-        # 1) Truly offline in China: no proxy configured, no cache, no AMap/Tianditu -> tier0_offline
+        # 1) Fresh China user in auto mode (no proxy, no cache, no AMap/Tianditu):
+        #    Day-1 3D Globe fix boots tier1_maplibre (MapLibre 3D Globe + bundled Natural Earth)
+        #    with china_no_key_hint=True rather than condemning them to tier0_offline before probing.
         gw.update_config({"map_engine_tier": "auto", "proxy_url": "", "http_proxy": "", "amap_js_key": "", "tianditu_token": ""})
         gw._proxy_probe_cache = None
         with patch.object(gw, "is_amap_proxy_available", return_value=False), patch.object(
             gw, "_effective_proxy_url", return_value=""
         ):
-            st_offline = gw.get_engine_status(**shanghai)
-            self.assertEqual(st_offline["resolved_tier"], "tier0_offline")
+            st_fresh = gw.get_engine_status(**shanghai)
+            self.assertEqual(st_fresh["resolved_tier"], "tier1_maplibre")
+            self.assertTrue(st_fresh.get("china_no_key_hint"))
 
         # 2) Configured proxy (even before first TCP probe completes) -> tier1_maplibre
         gw.update_config({"map_engine_tier": "auto", "proxy_url": "http://127.0.0.1:7890"})

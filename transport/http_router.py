@@ -127,6 +127,7 @@ ROUTES: tuple[RouteSpec, ...] = (
     _r("/presence/action", "POST", "presence_action", "Presence interaction action"),
     _r("/scene/chat", "POST", "scene_chat", "Scene stage chat message"),
     _r("/settings/update", "POST", "settings_update", "Update runtime settings"),
+    _r("/user/location/return-home", "POST", "user_return_home", "Confirm traveler returned to immutable home_base"),
     _r("/proxy/test", "POST", "proxy_test", "Test proxy connectivity"),
     _r("/photos/pin", "POST", "photos_pin", "Add geo-tagged photo pin"),
     _r("/photos/update", "POST", "photos_update", "Update photo pin caption inline"),

@@ -1,5 +1,29 @@
 # 陪伴地图 (`astrbot_plugin_map_companion`) 发布说明
 
+## v1.1.0 — 声明式世界设定（WorldCanon）× 20 项商铺矢量家具与 5 层 Z-Order × 离线包真接线 × 国内开箱 3D 地球 × 旅居分离与 Android 实时推送
+
+本版本基于 `v1.0.2`（AGPL-3.0）发布，系统性消除室内世界与人设设定矛盾、打通离线拓展包运行时真加载与国内零配置开箱 3D 地球体验、上线「常驻地 vs 旅居地」分离架构与 AstrBot 原生人设独立开箱支持，并清理全部遗留工具名称与版本缓存一致性。
+
+---
+
+### 1. 声明式 `WorldCanon` 与室内世界一致性全面升级
+- **彻底清除幽灵猫与未声明宠物**：删除 `indoor-svg-renderer.js` 中无条件在沙发/地毯上绘制猫咪的逻辑；新增声明式 `WorldCanon`（`era` / `setting_genre` / `ambient_tone` / `pets` / `forbid_visual_elements`，随世界生成 JSON 零额外调用落库，默认 `pets: []`），仅在明确声明宠物时才于独立图层渲染交互式宠物实体。
+- **严格 5 层确定性 Z-Order 排序**：`Layer 0 地毯 (floor_cover)` → `Layer 1 家具 (furniture)` → `Layer 2 桌面摆件 (decor)` → `Layer 3 声明宠物 (pets)` → `Layer 4 动态角色 (actors)`，彻底解决被炉/矮桌等家具被地毯遮盖的问题。
+- **20 项商铺与玄关专属矢量家具补全**：为 `coat_rack`、`arched_window`、`velvet_banquette`、`espresso_machine`、`cake_stand`、`pastry_case`、`bar_counter`、`bar_stool`、`cafe_table`、`pendant_lamp`、`floor_lamp`、`monstera`、`potted_plant`、`flower_vase`、`mirror`、`curtains`、`menu_chalkboard`、`photo_frame`、`hot_drink`、`wall_clock` 绘制完整暖调绘本 SVG（零空白方块回退、零硬编码 `#hex`）。
+- **状态驱动细节与防梦游守卫**：茶水/炉灶热气严格绑定「伙伴在场且清醒」状态（空屋与睡眠绝不冒烟）；时钟指针按世界真实 `localHour/localMinute` 绘制，并在 `ancient` / `fantasy` / `historical` 世界自动隐去现代钟面；睡眠、通勤或锁定剧情期间禁止闲逛并展示轻柔 `Zzz` 呼吸指示；单层室内空间隐藏冗余 `1层` 标签；`WorldCanon` 事实与负面约束全链路注入生图与 VLM 审图门控。
+
+### 2. 离线拓展包运行时真接线 × 国内首日 3D 地球 × 独立原生人设支持
+- **离线拓展包真正生效**：新增 `core/offline_geocoder.py`（SQLite FTS5 + R-Tree 只读毫秒级双语地名搜索）并接入 `GeoGateway.search_poi()`；在 `core/offline_packs.py`、`/api/offline-geo?detail=hd` 与 `map-tier0-canvas.js` 真正加载已安装的 `pack_offline_geo_hd_v1`（Natural Earth 1:10m 海岸线、国界、湖泊与河流）；修正拓展包中心过期文案并校验 `packs-v1.0.0` 官方 SHA-256。
+- **国内用户首日体验 3D 地球**：优化 `GeoGateway.get_engine_status()` 在 `auto` 模式下的判定，无代理且无高德 Key 的新用户不再于探测前被直接压降到 `tier0_offline`，默认优先启动 3D 地球并附带友好国内底图配置提示（仍 100% 尊重显式 `tier0_offline` / 代理 / 高德 Key 选择）。
+- **独立运行 AstrBot 原生人设支持**：`CompanionBridge` 在未安装陪伴主插件时自动回退读取 AstrBot 原生 `context.persona_mgr` 人设并支持一键生成专属世界；`WorldGenerator` 接入零依赖离线语义原型路由并补全 `mobile_ark` 模板路由。
+
+### 3. 旅居分离架构（常驻地 vs 当前旅途）× Android 实时推送 × 仓库卫生
+- **常驻地与旅居分离**：拆分不可变 `home_base` 与 `current_presence`，几何判定 `stay_mode`（`at_home` / `local_out` / `traveling_away`）；异地旅途定位支持 7 天 `stale_travel` 柔和留存（不再 24 小时后静默瞬移回家），侧栏提供一键「🏠 我已回到 XX」按钮（`POST /api/user/location/return-home`）；私聊上下文仅在 `traveling_away` 时附加紧凑 `user_home_city` 与 `user_stay_mode`（在家零额外 Token，群聊 100% 剥离）。
+- **Android 客户端实时事件推送**：将 `push_mobile_event` 接入地图服务广播通道，室内共创、提案审批、照片钉图与位置变更可实时推送至 `companion_android` WebSocket。
+- **3 域工具文档对齐与卫生修复**：同步清理 `core/cocreate_engine.py`、`skills/world-architect/SKILL.md` 与 `js/skills-tools-controller.js` 中所有历史 16 工具旧名；全局资源缓存标识统一同步至 `?v=1.1.0`；修复独立运行模式下 `StarTools` 数据目录回退不再污染插件源码目录。
+
+---
+
 ## v1.0.2 — AstrBot 不透明沙盒 iframe 控制台 CORS 报错清零
 
 本维护版本基于 `v1.0.1`（AGPL-3.0）发布，重点修复 AstrBot 沙盒页面（`sandbox="allow-scripts"` 不透明源 `origin === "null"`）下前端发起本地 `:18768/health` 直连探测所产生的浏览器控制台 CORS 报错，同时严格保持独立服务对 `Origin: null` 的零信任安全边界。

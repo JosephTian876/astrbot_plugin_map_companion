@@ -650,7 +650,8 @@ class TestV250ArtModelsGpsCapsules(unittest.IsolatedAsyncioTestCase):
         text = skill_path.read_text(encoding="utf-8")
         self.assertIn("世界架构师", text)
         self.assertIn("7 套", text)
-        self.assertIn("map_apply_world_template", text)
+        self.assertIn("map_world_edit", text)
+        self.assertIn("apply_template", text)
         self.assertIn("raw_nai_tags", text)
         self.assertIn("GET /api/providers", text)
 

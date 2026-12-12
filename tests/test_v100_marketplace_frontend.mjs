@@ -623,14 +623,15 @@ test("[Area 7] Render tier serialization, camera single-rAF pitch, starfield dep
 // Area 8: Version ?v=1.0.0, Z-Index Ladder, Welcome/Tour Exclusion, Zero Blur, 4-Axis Cottage + Botanical
 // ============================================================================
 
-test("[Area 8] Unified ?v=1.0.0, z-index ladder, 0 WebGL blur, 4-axis Cottage & Botanical embed tokens, welcome/tour mutual exclusion", () => {
-  // 8a. ?v=1.0.0 unified across index.html, importmap, dynamic imports, cocreate-proposal-card.html
+test("[Area 8] Unified ?v=<version>, z-index ladder, 0 WebGL blur, 4-axis Cottage & Botanical embed tokens, welcome/tour mutual exclusion", () => {
+  // 8a. ?v=<version> unified across index.html, importmap, dynamic imports, cocreate-proposal-card.html
+  const metaVer = fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8").match(/^version:\s*["']?([^"'\s]+)["']?/m)?.[1] || "1.1.0";
   const html = readPage("index.html");
   assert.equal(/\?v=(?:1\.0\.0-beta\.\d+|3\.4\.0|4\.0\.0|4\.1\.0)\b/.test(html), false, "index.html must have 0 stale ?v= query strings");
   const imMatch = html.match(/<script\s+type="importmap">\s*([\s\S]*?)\s*<\/script>/);
   assert.ok(imMatch);
   const im = JSON.parse(imMatch[1]);
-  assert.equal(im.imports["./js/api-ws-client.js"], "./js/api-ws-client.js?v=1.0.0");
+  assert.equal(im.imports["./js/api-ws-client.js"], `./js/api-ws-client.js?v=${metaVer}`);
 
   // 8b. Unified z-index ladder & 4-axis Cottage tokens + Android botanical dark/light tokens
   const tokensCss = readPage("styles/tokens.css");

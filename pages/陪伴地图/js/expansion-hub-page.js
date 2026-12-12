@@ -392,7 +392,7 @@ export class ExpansionHubPage {
             <span class="mc-tuning-badge is-ok">已安装 ${escHtml(cat.installed_count)} / ${escHtml(cat.total_count)}</span>
             <span class="mc-tuning-badge is-subtle">占用 ${escHtml(formatBytesCompact(cat.total_installed_bytes))}</span>
           </div>
-          <span class="mc-hint">${escHtml(netLabel)} · 物理隔离存储于 packs/，一键卸载绝不触碰 world.sqlite3 与本地 3D 角色</span>
+          <span class="mc-hint">${escHtml(netLabel)} · 物理隔离存储于 packs/，一键卸载绝不触碰 world.sqlite3 与你的世界存档及室内空间</span>
         </div>
         <button type="button" class="mc-btn mc-btn-sm" data-hub-refresh>↻ 刷新状态</button>
       </div>

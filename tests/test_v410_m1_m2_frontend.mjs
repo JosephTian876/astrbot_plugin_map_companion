@@ -550,9 +550,10 @@ test("v4.1.0 Red-Line Audits: 0 #hex in HTML/CSS, 0 raw px border-radius in new 
   assert.deepEqual(html.match(/#[0-9a-fA-F]{3,8}\b/g) || [], [], "index.html must contain 0 #hex literals");
   assert.ok(html.includes('id="btn-exit-custom-edit"') && html.includes("color: var(--mc-on-solid);"));
   assert.ok((html.match(/rel=["']modulepreload["']/g) || []).length <= 10, "modulepreload count must be <= 10");
+  const metaVer = fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8").match(/^version:\s*["']?([^"'\s]+)["']?/m)?.[1] || "1.1.0";
   assert.equal(html.includes("?v=4.0.0"), false, "index.html must not contain stale ?v=4.0.0");
   assert.equal(html.includes("?v=4.1.0"), false, "index.html must not contain stale ?v=4.1.0");
-  assert.ok(html.includes("./js/app.js?v=1.0.0"));
+  assert.ok(html.includes(`./js/app.js?v=${metaVer}`));
   assert.match(
     html,
     /<div class="mc-scene-lb-tools">[\s\S]*?<\/div>\s*<button[^>]*id="btn-scene-lb-close"/,

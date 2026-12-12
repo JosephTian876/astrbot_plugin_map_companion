@@ -31,7 +31,7 @@ export { createAndroidBridge };
 let _sheetsRendererPromise = null;
 function loadMobileSheetsRenderer() {
   if (!_sheetsRendererPromise) {
-    _sheetsRendererPromise = import("./mobile-sheets-renderer.js?v=1.0.0").catch((err) => {
+    _sheetsRendererPromise = import("./mobile-sheets-renderer.js?v=1.1.0").catch((err) => {
       _sheetsRendererPromise = null;
       throw err;
     });
@@ -42,7 +42,7 @@ function loadMobileSheetsRenderer() {
 let _mapHudPromise = null;
 function loadMobileMapHud() {
   if (!_mapHudPromise) {
-    _mapHudPromise = import("./mobile-map-hud.js?v=1.0.0").catch((err) => {
+    _mapHudPromise = import("./mobile-map-hud.js?v=1.1.0").catch((err) => {
       _mapHudPromise = null;
       throw err;
     });
@@ -597,7 +597,7 @@ export class MobileUxController {
           <span class="mc-m-indoor-space-label">${mcIcon("home")} ${esc(space?.name || "室内空间")}</span>
           <span aria-hidden="true">▾</span>
         </button>
-        <button type="button" class="mc-m-indoor-floor-btn" id="btn-m-indoor-floor" aria-label="切换楼层">
+        <button type="button" class="mc-m-indoor-floor-btn" id="btn-m-indoor-floor" aria-label="切换楼层"${floors.length <= 1 ? " hidden" : ""}>
           <span>${esc(shortFloor)}</span><span aria-hidden="true">▾</span>
         </button>
         <button type="button" class="mc-m-indoor-ws-btn ${state?.indoorStudioOpen ? "is-active" : ""}" id="btn-m-indoor-workshop" aria-label="室内工坊">
@@ -622,6 +622,9 @@ export class MobileUxController {
         this.openSheet("indoor-workshop");
       });
       card.insertBefore(bar, card.firstChild);
+    } else {
+      const mFloorBtn = card.querySelector("#btn-m-indoor-floor");
+      if (mFloorBtn) mFloorBtn.hidden = floors.length <= 1;
     }
 
     const svgBox = card.querySelector(".mc-indoor-svg-box");

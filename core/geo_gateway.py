@@ -613,6 +613,15 @@ class GeoGateway:
         self._prefetch_min_interval_sec: float = 1.5
         self._prefetch_max_per_10s: int = 16
         self._prefetch_max_neighbors: int = 8
+        # Optional installed offline bilingual geocoder pack reader (packs/pack_offline_geocoder_routing_v1)
+        from .offline_geocoder import OfflineGeocoderPack
+
+        default_packs_root = Path(storage.db_path).resolve().parent / "packs" if hasattr(storage, "db_path") else None
+        self.offline_geocoder = OfflineGeocoderPack(default_packs_root)
+
+    def set_packs_dir(self, packs_dir: str | Path | None) -> None:
+        """Attach the ExpansionPackHub packs directory so offline geocoder queries activate seamlessly."""
+        self.offline_geocoder.set_packs_root(packs_dir)
 
     def attach_amap_proxy(
         self,
@@ -758,15 +767,17 @@ class GeoGateway:
         elif requested == "tier1_maplibre":
             resolved = "tier1_maplibre"
         else:
-            # auto progression: prefer tier1_maplibre whenever warm cache or proxy is available
+            # auto progression:
+            # - Honor configured AMap / Tianditu keys in China when no overseas proxy/warm cache exists.
+            # - Never prematurely condemn fresh China users (no proxy, no AMap key) to tier0_offline before
+            #   letting MapLibre 3D Globe boot & probe directly (its built-in _offlineRecovery handles real offline).
             if in_china and not proxy_ok and not proxy_url and not has_warm_tile_cache and china_ready:
                 resolved = "tier2_china_direct"
-            elif proxy_ok or proxy_url or has_warm_tile_cache or not in_china:
-                resolved = "tier1_maplibre"
-            elif china_ready:
-                resolved = "tier2_china_direct"
             else:
-                resolved = "tier0_offline"
+                resolved = "tier1_maplibre"
+
+        china_no_key_hint = bool(in_china and not proxy_ok and not proxy_url and not china_ready)
+        offline_geocoder_installed = bool(self.offline_geocoder.is_available())
 
         return {
             "requested_tier": requested,
@@ -776,6 +787,8 @@ class GeoGateway:
             "proxy_url": proxy_url,
             "proxy_reachable": proxy_ok,
             "in_china_mainland": in_china,
+            "china_no_key_hint": china_no_key_hint,
+            "offline_geocoder_installed": offline_geocoder_installed,
             "china_provider": str(self.config.get("china_provider") or "amap"),
             "terrain_dem": {
                 "source": "aws_terrarium",
@@ -2781,8 +2794,27 @@ class GeoGateway:
                 if not q or q in hay:
                     _append({"source": "placebook", **item})
 
+        # 2b. Installed offline bilingual geocoder expansion pack (pack_offline_geocoder_routing_v1, <1ms SQLite FTS5)
+        pack_hits_count = 0
+        if raw_q and coord_hit is None and self.offline_geocoder.is_available():
+            try:
+                pack_hits = self.offline_geocoder.search(
+                    raw_q,
+                    limit=max(limit, 8),
+                    city_only=city_only,
+                )
+                for item in pack_hits:
+                    _append(item)
+                pack_hits_count = len(pack_hits)
+            except Exception as exc:
+                logger.debug("Offline geocoder pack search skipped: %s", exc)
+
         # 3. Online search enrichment with 5-min LRU cache for instant repeat queries
-        if raw_q and coord_hit is None and len(results) < limit:
+        own_amap_key_fast = str(self.config.get("amap_js_key") or "").strip()
+        skip_online_for_pack = bool(
+            city_only and pack_hits_count > 0 and not own_amap_key_fast and not self.is_amap_proxy_available()
+        )
+        if raw_q and coord_hit is None and len(results) < limit and not skip_online_for_pack:
             cache_key = f"{search_mode}|{q}|{city.strip().lower() if not city_only else ''}|{round(lat, 1) if (lat is not None and not city_only) else ''}|{round(lng, 1) if (lng is not None and not city_only) else ''}|{limit}"
             cached_online = self._get_cached_search(cache_key)
             if cached_online is not None:

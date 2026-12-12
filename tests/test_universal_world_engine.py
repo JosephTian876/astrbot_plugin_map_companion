@@ -181,10 +181,13 @@ class TestUniversalTemplatesSkillAndHygiene(unittest.TestCase):
         body = parts[2]
         for token in (
             "schema_version",
-            "map_apply_world_template",
-            "map_design_floorplan",
-            "map_add_landmark",
-            "map_generate_illustrated_map",
+            "map_observe",
+            "map_room_studio",
+            "map_world_edit",
+            "apply_template",
+            "design_floorplan",
+            "add_landmark",
+            "generate_illustrated_map",
             "NO text labels",
             "alchemy_desk",
             "telescope",

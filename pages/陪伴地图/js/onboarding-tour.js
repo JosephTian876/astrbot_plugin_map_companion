@@ -37,7 +37,7 @@ export const ONBOARDING_TOUR_STEPS = Object.freeze([
   {
     id: "scene_mood",
     title: "此刻场景与心情同步",
-    body: "切换到「此刻场景」即可欣赏当前地点的实时天气、光照氛围与 AI 实景画作，点击心情标签查看实时陪伴情绪，侧边场景记录抽屉还联动呈现来自「记忆陪伴」的真实记忆胶囊。",
+    body: "切换到「此刻场景」即可欣赏当前地点的实时天气、光照氛围与 AI 实景画作，点击心情标签查看实时陪伴情绪，侧边场景记录抽屉还会呈现当前地点的真实记忆胶囊与旅途手账。",
     tip: "快捷键：按数字键 2 直达此刻场景舞台",
     mobileTip: "触控小贴士：轻点顶部「此刻场景」即可查看实时天气氛围与 AI 场景画作",
     targetSelectors: ['.mc-triad-btn[data-view="scene"]', "#btn-sidebar-join"],
@@ -67,7 +67,7 @@ export const ONBOARDING_TOUR_STEPS = Object.freeze([
   {
     id: "offline_settings",
     title: "离线地图包与个性设置",
-    body: "在设置中可自由切换 6 套美术主题、配置自动同步 QQ 头像与自定义插件图标、管理零下载自然地球与城市 3D 建筑离线包；随时可从这里重新播放本次新手引导。",
+    body: "在设置中可自由切换 6 套美术主题、配置自动同步平台头像与自定义插件图标、管理离线高清地球与双语地名检索拓展包；随时可从这里重新播放本次新手引导。",
     tip: "小贴士：点击右下角 ? 按钮亦可随时查看快捷键与重播引导",
     mobileTip: "触控小贴士：轻点顶部 ☰ 菜单进入「设置」切换 6 套主题、管理离线包或重播引导",
     targetSelectors: ["#btn-open-settings", "#btn-ge-shortcuts"],

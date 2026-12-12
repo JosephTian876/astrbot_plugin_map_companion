@@ -687,7 +687,11 @@ def build_scene_snapshot(
 
     co_present = False if is_group else bool(presence.co_present)
     presence_mode = "observing" if is_group else presence.presence_mode
-    is_sleeping_now = bool(isinstance(sleep_state, Mapping) and sleep_state.get("is_sleeping"))
+    is_sleeping_now = bool(
+        (isinstance(sleep_state, Mapping) and sleep_state.get("is_sleeping"))
+        or str(presence.state or "").strip().lower() == "sleeping"
+        or str(presence.activity or "").strip() == "安静睡眠中"
+    )
     if presence.state == "commuting":
         status_str = "commuting"
     elif is_sleeping_now:

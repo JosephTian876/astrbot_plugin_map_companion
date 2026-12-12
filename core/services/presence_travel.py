@@ -367,6 +367,8 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             personality_tags=world.tags,
             last_slice_at=presence.last_slice_at,
             force=True,
+            world_canon=getattr(world, "world_canon", None),
+            status=presence.state,
         )
 
         # Determine initial room if destination has an indoor floorplan (or active mobile base)

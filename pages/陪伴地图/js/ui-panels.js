@@ -11,11 +11,7 @@ import { estimateGeodesicDestinationLite, formatJourneyProgress, formatRouteDura
 import { syncBrandIconDom, TopbarController } from "./topbar-controller.js";
 
 function esc(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
 const REALISM_COPY = {
@@ -24,15 +20,7 @@ const REALISM_COPY = {
   3: "3 · 硬核拟真档：完整航班起降窗口、跨时区精力波动与三日行程表。",
 };
 
-const MODE_LABELS = {
-  walk: "步行",
-  tram: "电车",
-  subway: "地铁",
-  rail: "铁路",
-  flight: "航班",
-  car: "乘车",
-  ferry: "渡轮",
-};
+const MODE_LABELS = { walk: "步行", tram: "电车", subway: "地铁", rail: "铁路", flight: "航班", car: "乘车", ferry: "渡轮" };
 
 const AVATAR_SOURCE_DETAIL_ZH = {
   role_profile: "陪伴小屋「自我 → 角色档案」头像",
@@ -130,62 +118,24 @@ export class UiPanels {
     el.querySelector("input:not([type=hidden]), textarea, select, button")?.focus?.();
   }
 
-  closeModal(modalId) {
-    const el = document.getElementById(modalId);
-    el?.classList.remove("is-open");
-  }
+  closeModal(modalId) { document.getElementById(modalId)?.classList.remove("is-open"); }
 
-  closeAllModals() {
-    document.querySelectorAll(".mc-modal-backdrop.is-open").forEach((m) => {
-      m.classList.remove("is-open");
-    });
-  }
+  closeAllModals() { document.querySelectorAll(".mc-modal-backdrop.is-open").forEach((m) => m.classList.remove("is-open")); }
 
   _bindStaticModals() {
-    document.querySelectorAll("[data-close-modal]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        this.closeModal(btn.getAttribute("data-close-modal"));
-      });
-    });
-
-    document.querySelectorAll(".mc-modal-backdrop").forEach((backdrop) => {
-      backdrop.addEventListener("click", (e) => {
-        if (e.target === backdrop) backdrop.classList.remove("is-open");
-      });
-    });
+    document.querySelectorAll("[data-close-modal]").forEach((btn) => btn.addEventListener("click", () => this.closeModal(btn.getAttribute("data-close-modal"))));
+    document.querySelectorAll(".mc-modal-backdrop").forEach((backdrop) => backdrop.addEventListener("click", (e) => { if (e.target === backdrop) backdrop.classList.remove("is-open"); }));
   }
 
-  // ==================== 移动端 Bottom Sheet 拖拽与三档吸附 ====================
-
   _initMobileSheetGesture() {
-    const sheet = document.getElementById("mobile-sheet");
-    const handle = document.getElementById("mobile-sheet-handle");
+    const sheet = document.getElementById("mobile-sheet"), handle = document.getElementById("mobile-sheet-handle");
     if (!sheet || !handle) return;
-
-    let startY = 0;
-    let moved = false;
-
-    handle.addEventListener("pointerdown", (e) => {
-      startY = e.clientY;
-      moved = false;
-      handle.setPointerCapture?.(e.pointerId);
-    });
-
-    handle.addEventListener("pointermove", (e) => {
-      if (Math.abs(e.clientY - startY) > 12) moved = true;
-    });
-
+    let startY = 0, moved = false;
+    handle.addEventListener("pointerdown", (e) => { startY = e.clientY; moved = false; handle.setPointerCapture?.(e.pointerId); });
+    handle.addEventListener("pointermove", (e) => { if (Math.abs(e.clientY - startY) > 12) moved = true; });
     handle.addEventListener("pointerup", (e) => {
-      const dy = e.clientY - startY;
-      const order = ["peek", "half", "full"];
-      const idx = order.indexOf(this._sheetSnap);
-      if (!moved) {
-        this._sheetSnap = order[(idx + 1) % order.length];
-      } else if (dy < -28) {
-        this._sheetSnap = order[Math.min(order.length - 1, idx + 1)];
-      } else if (dy > 28) {
-        this._sheetSnap = order[Math.max(0, idx - 1)];
-      }
+      const dy = e.clientY - startY, order = ["peek", "half", "full"], idx = order.indexOf(this._sheetSnap);
+      this._sheetSnap = !moved ? order[(idx + 1) % order.length] : dy < -28 ? order[Math.min(order.length - 1, idx + 1)] : dy > 28 ? order[Math.max(0, idx - 1)] : this._sheetSnap;
       sheet.dataset.snap = this._sheetSnap;
     });
   }
@@ -306,20 +256,50 @@ export class UiPanels {
           : "飞往当前默认坐标（可在设置中设定常驻城市或开启手机定位）";
     }
     if (userCard) {
-      const showCard = Boolean(liveCtx && liveCtx.available);
+      const stayMode = String(uHome?.stay_mode || liveCtx?.location?.stay_mode || "").trim().toLowerCase();
+      const isTravelingAway = stayMode === "traveling_away";
+      const distHomeKm = Number(uHome?.distance_from_home_km ?? liveCtx?.location?.distance_from_home_km ?? 0);
+      const homeBaseCity = String(uHome?.home_base?.city || state.config?.user_home_city || "").trim();
+      const showCard = Boolean((liveCtx && liveCtx.available) || isTravelingAway);
       userCard.hidden = !showCard;
       if (showCard) {
-        const loc = liveCtx.location || {};
-        setText("sidebar-user-precision-badge", loc.stale ? "上次定位" : (loc.precision_label || "手机已连接"));
-        const placeText = loc.available
+        const loc = liveCtx?.location || uHome?.current_presence || {};
+        const isStaleTravel = loc.freshness === "stale_travel" || uHome?.freshness === "stale_travel";
+        const badgeText = isStaleTravel
+          ? "上次旅途定位"
+          : isTravelingAway
+            ? `旅途中${Number.isFinite(distHomeKm) && distHomeKm >= 1 ? ` · 距家 ${Math.round(distHomeKm)} km` : ""}`
+            : loc.stale
+              ? "上次定位"
+              : (loc.precision_label || "手机已连接");
+        setText("sidebar-user-precision-badge", badgeText);
+        const placeText = loc.available || uHome?.city
           ? (loc.stale && loc.stale_hint
               ? loc.stale_hint
-              : `${loc.display_label || loc.city || "实时定位中"}${Number.isFinite(loc.accuracy_m) && loc.accuracy_m > 0 ? ` · ±${Math.round(loc.accuracy_m)}m` : ""}`)
+              : `${loc.display_label || loc.city || uHome?.city || "实时定位中"}${Number.isFinite(loc.accuracy_m) && loc.accuracy_m > 0 ? ` · ±${Math.round(loc.accuracy_m)}m` : ""}`)
           : "手机状态已同步（未共享定位）";
         setText("sidebar-user-place-line", placeText);
 
+        const retRow = document.getElementById("sidebar-user-return-home-row"), retBtn = document.getElementById("btn-user-returned-home");
+        const showReturnBtn = Boolean(isTravelingAway && homeBaseCity && homeBaseCity !== "你的城市");
+        if (retRow) retRow.hidden = !showReturnBtn;
+        if (retBtn && showReturnBtn) {
+          retBtn.textContent = `🏠 我已回到${homeBaseCity.replace(/市$/, "") || homeBaseCity}`;
+          retBtn.title = `清除异地旅途定位缓存，切回常驻地「${homeBaseCity}」`;
+          if (!retBtn._mcReturnHomeBound) {
+            retBtn._mcReturnHomeBound = true;
+            retBtn.addEventListener("click", async () => {
+              retBtn.disabled = true;
+              try {
+                const res = await apiClient.confirmUserReturnedHome({ role_id: store.state.world?.role_id, world_id: store.state.world?.world_id });
+                if (res) { store.applyLivePatch(res, "user_returned_home"); this.toast(`已切回常驻地「${res.home_city || homeBaseCity}」`); }
+              } catch (err) { this.toast(err?.message || "切换常驻地失败", "warn"); } finally { retBtn.disabled = false; }
+            });
+          }
+        }
+
         const cmpEl = document.getElementById("sidebar-weather-compare");
-        const uw = liveCtx.weather || snap.distance_arc?.user_weather;
+        const uw = liveCtx?.weather || snap.distance_arc?.user_weather;
         const rw = snap.weather;
         if (cmpEl) {
           if (uw?.condition && rw?.condition) {
@@ -334,7 +314,7 @@ export class UiPanels {
 
         const chipsEl = document.getElementById("sidebar-user-hud-chips");
         if (chipsEl) {
-          const badges = Array.isArray(liveCtx.hud_badges) ? liveCtx.hud_badges : [];
+          const badges = Array.isArray(liveCtx?.hud_badges) ? liveCtx.hud_badges : [];
           chipsEl.innerHTML = badges
             .slice(0, 4)
             .map((b) => `<span class="mc-user-hud-chip">${esc(b.icon || "•")} ${esc(b.label || "")}</span>`)
@@ -687,7 +667,7 @@ export class UiPanels {
       const ctx = { surface: "landmark", landmark_id: place.place_id, landmark_name: place.name, place_name: place.name, city: place.city || "", lat: place.lat, lng: place.lng, summary: place.summary || "" };
       if (this.callbacks.onOpenQuickChat?.(ctx) || !qcSlot) return;
       if (this._popQcHandle && !qcSlot.hidden) { this._popQcHandle.destroy(); this._popQcHandle = null; return; }
-      const mod = await import("./quick-chat-composer.js?v=1.0.0");
+      const mod = await import("./quick-chat-composer.js?v=1.1.0");
       this._popQcHandle = mod.mountInlineQuickChat(qcSlot, { context: ctx, apiClient, store, placeholder: `就「${place.name}」和 TA 聊两句…`, onToast: (m, t) => this.toast(m, t) });
       this._popQcHandle?.focus?.();
     });
@@ -736,26 +716,11 @@ export class UiPanels {
 
     const select = document.getElementById("workshop-world-select");
     if (select) {
-      const worlds = state.worlds || [];
-      const presets = state.presets || [];
-      const curId = state.world?.world_id || "";
-      const worldOpts = worlds
-        .map(
-          (w) =>
-            `<option value="world:${esc(w.world_id)}" ${w.world_id === curId ? "selected" : ""}>🌍 ${esc(w.name)} (${w.mode === "custom" ? "手绘" : "真实"})</option>`
-        )
-        .join("");
+      const worlds = state.worlds || [], presets = state.presets || [], curId = state.world?.world_id || "";
+      const worldOpts = worlds.map((w) => `<option value="world:${esc(w.world_id)}" ${w.world_id === curId ? "selected" : ""}>🌍 ${esc(w.name)} (${w.mode === "custom" ? "手绘" : "真实"})</option>`).join("");
       const existingIds = new Set(worlds.map((w) => w.world_id));
-      const presetOpts = presets
-        .filter((p) => !existingIds.has(p.preset_id))
-        .map(
-          (p) =>
-            `<option value="preset:${esc(p.preset_id)}">✨ 预设：${esc(p.name || p.preset_id)}</option>`
-        )
-        .join("");
-      select.innerHTML = `<optgroup label="已载入世界">${worldOpts}</optgroup>${
-        presetOpts ? `<optgroup label="开箱预设包">${presetOpts}</optgroup>` : ""
-      }`;
+      const presetOpts = presets.filter((p) => !existingIds.has(p.preset_id)).map((p) => `<option value="preset:${esc(p.preset_id)}">✨ 预设：${esc(p.name || p.preset_id)}</option>`).join("");
+      select.innerHTML = `<optgroup label="已载入世界">${worldOpts}</optgroup>${presetOpts ? `<optgroup label="开箱预设包">${presetOpts}</optgroup>` : ""}`;
     }
 
     const dragBtn = document.getElementById("btn-toggle-drag-edit");
@@ -1090,7 +1055,7 @@ export class UiPanels {
     if (tag) tag.textContent = this.state?.world?.name || "当前世界";
     if (mapSlot && this.state) {
       const snapState = this.state;
-      import("./custom-world-canvas.js?v=1.0.0")
+      import("./custom-world-canvas.js?v=1.1.0")
         .then((mod) => mod?.renderCustomWorldPreview?.(mapSlot, snapState))
         .catch(() => {});
     }

@@ -187,7 +187,148 @@ VALID_FURNITURE_TYPES = frozenset({
     "telescope",
     "lamp",
     "window",
+    # Venue & entryway architectural types
+    "coffee_bar",
+    "round_table",
+    "stage",
+    "display_shelf",
+    "bench",
+    "coat_rack",
+    "arched_window",
+    "bar_counter",
+    "bar_stool",
+    "cafe_table",
+    "cake_stand",
+    "curtains",
+    "espresso_machine",
+    "floor_lamp",
+    "flower_vase",
+    "hot_drink",
+    "menu_chalkboard",
+    "mirror",
+    "monstera",
+    "pastry_case",
+    "pendant_lamp",
+    "photo_frame",
+    "potted_plant",
+    "velvet_banquette",
+    "wall_clock",
 })
+
+VALID_SETTING_GENRES = frozenset({
+    "modern",
+    "historical",
+    "ancient",
+    "fantasy",
+    "scifi",
+    "campus",
+    "coastal",
+    "urban",
+})
+VALID_WORLD_ERAS = frozenset({
+    "modern",
+    "historical",
+    "ancient",
+    "fantasy",
+    "futuristic",
+})
+VALID_AMBIENT_TONES = frozenset({
+    "warm",
+    "restrained",
+    "playful",
+    "formal",
+})
+
+
+def normalize_pet_entities(raw: Any) -> list[dict[str, Any]]:
+    """Normalize explicit pet entity declarations (strictly empty unless declared)."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(_safe_list(raw), 1):
+        if isinstance(item, str):
+            clean = item.strip()
+            if not clean:
+                continue
+            item = {"species": "cat", "name": clean}
+        if not isinstance(item, Mapping):
+            continue
+        species = str(item.get("species") or item.get("kind") or "cat").strip().lower()[:24] or "cat"
+        name = str(item.get("name") or item.get("label") or "").strip()[:32]
+        pid = str(item.get("id") or item.get("pet_id") or f"pet_{idx}").strip()[:48] or f"pet_{idx}"
+        if pid in seen:
+            continue
+        seen.add(pid)
+        entry: dict[str, Any] = {
+            "id": pid,
+            "species": species,
+            "name": name,
+            "room_id": str(item.get("room_id") or "").strip()[:64],
+            "anchor": str(item.get("anchor") or "rug").strip().lower()[:32] or "rug",
+        }
+        if item.get("variant"):
+            entry["variant"] = str(item.get("variant")).strip()[:32]
+        if item.get("x") is not None and item.get("y") is not None:
+            entry["x"] = round(_safe_float(item.get("x"), 0.0), 1)
+            entry["y"] = round(_safe_float(item.get("y"), 0.0), 1)
+        out.append(entry)
+        if len(out) >= 6:
+            break
+    return out
+
+
+def default_world_canon(
+    *,
+    setting_genre: str = "modern",
+    era: str = "modern",
+    ambient_tone: str = "warm",
+) -> dict[str, Any]:
+    """Declarative single source of truth for world facts (0 keyword tables, default 0 pets)."""
+    sg = str(setting_genre or "modern").strip().lower()
+    if sg not in VALID_SETTING_GENRES:
+        sg = "modern"
+    er = str(era or "").strip().lower()
+    if er not in VALID_WORLD_ERAS:
+        er = "ancient" if sg == "ancient" else ("historical" if sg == "historical" else ("fantasy" if sg == "fantasy" else ("futuristic" if sg == "scifi" else "modern")))
+    tone = str(ambient_tone or "warm").strip().lower()
+    if tone not in VALID_AMBIENT_TONES:
+        tone = "warm"
+    return {
+        "setting_genre": sg,
+        "era": er,
+        "pets": [],
+        "constraints": [],
+        "forbid_visual_elements": [],
+        "ambient_tone": tone,
+        "owner_verified": False,
+    }
+
+
+def normalize_world_canon(raw: Any, *, fallback_genre: str = "modern") -> dict[str, Any]:
+    """Normalize a declarative ``WorldCanon`` mapping cleanly while preserving backward compat."""
+    src = _safe_dict(raw)
+    sg_raw = str(src.get("setting_genre") or fallback_genre or "modern").strip().lower()
+    sg = sg_raw if sg_raw in VALID_SETTING_GENRES else "modern"
+    base = default_world_canon(
+        setting_genre=sg,
+        era=str(src.get("era") or "").strip().lower(),
+        ambient_tone=str(src.get("ambient_tone") or "warm").strip().lower(),
+    )
+    pets_raw = src.get("pets") if src.get("pets") is not None else src.get("household_pets")
+    base["pets"] = normalize_pet_entities(pets_raw)
+    constraints = [
+        str(c).strip()[:120]
+        for c in _safe_list(src.get("constraints"))
+        if str(c or "").strip()
+    ][:12]
+    forbid = [
+        str(c).strip()[:64]
+        for c in _safe_list(src.get("forbid_visual_elements"))
+        if str(c or "").strip()
+    ][:12]
+    base["constraints"] = list(dict.fromkeys(constraints))
+    base["forbid_visual_elements"] = list(dict.fromkeys(forbid))
+    base["owner_verified"] = bool(src.get("owner_verified", False))
+    return base
 
 
 def _normalize_backdrop_mode(raw: Any) -> str:
@@ -363,6 +504,7 @@ class World:
     schema_version: int = 2
     template_id: str = ""
     tags: list[str] = field(default_factory=list)
+    world_canon: dict[str, Any] = field(default_factory=default_world_canon)
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
 
@@ -387,6 +529,7 @@ class World:
             "world_familiarity": _normalize_world_familiarity(self.world_familiarity),
             "discovered_place_ids": list(dict.fromkeys(str(p) for p in self.discovered_place_ids if str(p).strip())),
             "tags": list(self.tags),
+            "world_canon": normalize_world_canon(self.world_canon),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -412,6 +555,17 @@ class World:
         disc_ids = list(
             dict.fromkeys(str(p).strip() for p in _safe_list(data.get("discovered_place_ids")) if str(p).strip())
         )
+        tpl_id = _safe_str(data.get("template_id") or data.get("preset_id"), "")
+        vmap = _normalize_vector_map(data.get("vector_map"))
+        inferred_genre = (
+            "fantasy" if tpl_id == "fantasy_tower" or vmap.get("terrain_style") == "fantasy"
+            else "historical" if tpl_id == "jiangnan_courtyard"
+            else "scifi" if tpl_id == "mobile_ark"
+            else "campus" if tpl_id == "campus_town"
+            else "coastal" if tpl_id == "coastal_cottage"
+            else "modern"
+        )
+        raw_canon = data.get("world_canon") if data.get("world_canon") is not None else data.get("canon")
         return cls(
             world_id=_safe_str(data.get("world_id")) or new_id("world"),
             role_id=_safe_str(data.get("role_id"), DEFAULT_ROLE_ID),
@@ -426,12 +580,13 @@ class World:
             theme_id=theme_raw,
             default_center=center,
             default_city=default_city,
-            vector_map=_normalize_vector_map(data.get("vector_map")),
+            vector_map=vmap,
             world_familiarity=_normalize_world_familiarity(data.get("world_familiarity")),
             discovered_place_ids=disc_ids,
             schema_version=max(2, _safe_int(data.get("schema_version"), 2)),
-            template_id=_safe_str(data.get("template_id") or data.get("preset_id"), ""),
+            template_id=tpl_id,
             tags=[str(t) for t in _safe_list(data.get("tags")) if str(t).strip()],
+            world_canon=normalize_world_canon(raw_canon, fallback_genre=inferred_genre),
             created_at=_safe_str(data.get("created_at")) or now,
             updated_at=_safe_str(data.get("updated_at")) or now,
         )
@@ -771,6 +926,7 @@ class IndoorSpace:
     wall_display_mode: str = "cutaway"  # "full" | "cutaway" | "low"
     floor_stack_mode: str = "single"  # "single" | "translucent" | "solid"
     roof_style: str = "none"  # "none" | "flat" | "gable" | "hipped"
+    pets: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.mobile_base_kind = _normalize_mobile_base_kind(self.mobile_base_kind)
@@ -788,6 +944,7 @@ class IndoorSpace:
         self.wall_display_mode = _normalize_wall_display_mode(self.wall_display_mode)
         self.floor_stack_mode = _normalize_floor_stack_mode(self.floor_stack_mode)
         self.roof_style = _normalize_roof_style(self.roof_style)
+        self.pets = normalize_pet_entities(self.pets)
         self._sync_floors_and_rooms()
 
     def _sync_floors_and_rooms(self, *, prefer_floors: bool = False) -> None:
@@ -899,6 +1056,7 @@ class IndoorSpace:
             "wall_display_mode": _normalize_wall_display_mode(self.wall_display_mode),
             "floor_stack_mode": _normalize_floor_stack_mode(self.floor_stack_mode),
             "roof_style": _normalize_roof_style(self.roof_style),
+            "pets": normalize_pet_entities(self.pets),
             "floor_count": max(1, len(self.floors)) if self.rooms else len(self.floors),
             "floors": [fl.to_dict() for fl in self.floors],
             "rooms": [room.to_dict() for room in self.rooms],
@@ -956,6 +1114,7 @@ class IndoorSpace:
             wall_display_mode=_normalize_wall_display_mode(data.get("wall_display_mode")),
             floor_stack_mode=_normalize_floor_stack_mode(data.get("floor_stack_mode")),
             roof_style=_normalize_roof_style(data.get("roof_style")),
+            pets=normalize_pet_entities(data.get("pets")),
         )
 
     def find_room(self, room_id: str | None) -> RoomSpec | None:

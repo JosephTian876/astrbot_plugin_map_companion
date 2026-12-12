@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 
 class CoCreateServiceMixin:
-    """High-level L1/L2/L3 Co-Creation API & unified ``map_cocreate_draft`` dispatcher."""
+    """High-level L1/L2/L3 Co-Creation API & unified ``map_room_studio(action="cocreate_draft")`` dispatcher."""
 
     cocreate: CoCreateEngine
 
@@ -271,7 +271,7 @@ class CoCreateServiceMixin:
         scope: str = "private",
         scene_art_bridge: Any = None,
     ) -> dict[str, Any]:
-        """Unified dispatcher backing ``map_cocreate_draft`` across AstrBot & external MCP."""
+        """Unified dispatcher backing ``map_room_studio(action="cocreate_draft")`` across AstrBot & external MCP."""
         act = str(params.get("action") or "help").strip().lower()
         dom = str(params.get("domain") or "").strip().lower()
         topic = str(params.get("topic") or dom or "overview").strip().lower()

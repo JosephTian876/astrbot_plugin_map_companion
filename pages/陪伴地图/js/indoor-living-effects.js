@@ -37,128 +37,332 @@ export const FURNITURE_VIBE_CATALOG = Object.freeze({
   piano: {
     title: "钢琴",
     vibe: "黑白琴键微凉，落下的音符像把房间里的空气轻轻折暖。",
-    whisper: "想听你弹一小段此刻心情的旋律，我在旁边安静听着。",
+    whisper: "琴盖半开着，谱架上还留着翻到一半的乐谱。",
     actionLabel: "一起听琴",
   },
   sofa: {
     title: "布艺沙发",
-    vibe: "软绵绵的靠枕留着午后余温，最适合并肩发会儿呆或聊聊天。",
-    whisper: "靠在沙发角落歇一会儿吧，今天的风很轻。",
-    actionLabel: "靠在一起",
+    vibe: "柔软的靠枕留着午后余温，是整间屋子里最松弛的一角。",
+    whisper: "靠在沙发角落歇一会儿，窗外的光线正柔和。",
+    actionLabel: "坐下小憩",
   },
   desk: {
     title: "书桌",
-    vibe: "木纹桌面摊开着笔记本与钢笔，静谧的专注感从桌角蔓延开来。",
-    whisper: "桌上的灯光刚好，陪你把眼前的思绪慢慢理顺。",
-    actionLabel: "桌旁陪伴",
+    vibe: "木纹桌面整齐放着纸笔与工具，静谧的专注感从桌角蔓延开来。",
+    whisper: "桌上的光线恰到好处，适合把思绪慢慢理顺。",
+    actionLabel: "桌旁停留",
   },
   lamp: {
     title: "暖光台灯",
-    vibe: "柔润的琥珀色光晕在地板上圈出一小片安心的避风港。",
-    whisper: "为你留着一盏不刺眼的暖灯，夜深了也不会觉得孤单。",
-    actionLabel: "点亮暖灯",
+    vibe: "柔润的琥珀色光晕在地板上圈出一小片安静的避风港。",
+    whisper: "暖黄灯光柔柔亮着，照亮了手边的一方空间。",
+    actionLabel: "调节灯光",
   },
   bookshelf: {
     title: "原木书架",
-    vibe: "排满书脊与夹着干花书签的旧页，每一本都藏着安静的回声。",
-    whisper: "随手抽一本翻开看看，说不定夹着上次留下的小字条。",
-    actionLabel: "一起翻书",
+    vibe: "排满书脊与夹着书签的旧页，每一本都藏着安静的回声。",
+    whisper: "随手抽出一本翻看，书页间飘出淡淡纸墨气息。",
+    actionLabel: "翻阅藏书",
   },
   bed: {
     title: "床榻",
-    vibe: "带着晒过太阳的棉麻香气，是整座屋子里最松弛的柔软角落。",
-    whisper: "累了就早点窝进被子里休息，窗外有风替你守夜。",
-    actionLabel: "轻声晚安",
+    vibe: "带着晒过太阳的棉麻香气，是整座屋子里最放松的柔软角落。",
+    whisper: "整洁柔软的床褥静静铺着，适合好好睡上一觉。",
+    actionLabel: "稍作休整",
   },
   tea_table: {
     title: "茶案",
-    vibe: "温热茶杯氤氲着细雾，两只杯子并排摆着，等一场不紧不慢的闲谈。",
-    whisper: "刚沏好的热茶冒着白气，趁热喝一口吧。",
-    actionLabel: "共饮一杯",
+    vibe: "素雅的桌面收拾得干干净净，静待片刻不紧不慢的闲暇。",
+    whisper: "矮桌边留着宽敞的空位，随时可以坐下歇口气。",
+    actionLabel: "桌边小坐",
   },
   easel: {
     title: "木质画架",
     vibe: "画布上沾着微润的颜料光泽，留住了窗外某一瞬的天色。",
-    whisper: "这幅画的光线真好看，下一笔想画点什么呢？",
+    whisper: "画架角度刚好迎着采光，细节轮廓清晰分明。",
     actionLabel: "欣赏画作",
   },
   telescope: {
     title: "观星望远镜",
     vibe: "镜筒微微扬向窗外天际，仿佛伸手就能触到远方的星尘与海岸线。",
-    whisper: "今晚的视野很清澈，一起看看远处的星光吧。",
-    actionLabel: "同看星海",
+    whisper: "目镜擦拭得很干净，窗外视野一览无余。",
+    actionLabel: "远眺天际",
   },
   plant: {
     title: "室内绿植",
     vibe: "舒展的叶片沾着细小水珠，为纸感木作空间添了一抹呼吸感。",
-    whisper: "新长出的嫩叶很有精神呢，顺手给它松松土吧。",
+    whisper: "叶片生机勃勃，给室内带来了一点自然清意。",
     actionLabel: "照料绿植",
   },
   dining_table: {
     title: "餐桌",
-    vibe: "木质餐桌摆着素雅餐具，平凡的一餐因为有人同桌而变得珍贵。",
-    whisper: "今天想吃点什么热乎乎的？一起在桌边慢慢吃。",
-    actionLabel: "共进一餐",
+    vibe: "木质餐桌摆着素雅器皿，平实而有条理。",
+    whisper: "桌面擦拭得光洁温润，随时适合慢慢吃上一顿饭。",
+    actionLabel: "桌边落座",
   },
   kitchen_counter: {
     title: "料理台",
-    vibe: "整洁台面上飘着淡淡焙烤与咖啡香，藏着烟火气十足的日常。",
-    whisper: "水壶快烧开了，要不要顺手热两杯牛奶？",
-    actionLabel: "一起下厨",
+    vibe: "整洁的台面收好了常用器具，泛着淡淡木质与烘烤气息。",
+    whisper: "台面一尘不染，器皿摆在顺手的位置。",
+    actionLabel: "整理台面",
   },
   armchair: {
     title: "单人扶手椅",
-    vibe: "恰到好处的倾斜弧度，窝进去就能听见窗外雨声或风声。",
-    whisper: "把这把最舒服的扶手椅留给你，慢慢歇口气。",
+    vibe: "恰到好处的倾斜弧度，坐进去就能听见窗外风声或雨声。",
+    whisper: "扶手椅摆在光线柔和的一侧，坐感格外踏实。",
     actionLabel: "落座小憩",
   },
   alchemy_desk: {
     title: "调香实验案",
     vibe: "玻璃器皿与草本瓶罐折射微光，空气里浮着淡淡柑橘与雪松清香。",
-    whisper: "今天调出的香气很特别，像是雨后森林混着暖炉。",
-    actionLabel: "闻闻香气",
+    whisper: "案上器皿排列有序，透出微微草木与矿物光泽。",
+    actionLabel: "细看器皿",
   },
   rug: {
     title: "编织地毯",
-    vibe: "细密亚麻纹路隔开了地板凉意，赤脚踩上去踏实又温和。",
-    whisper: "坐到地毯上靠着沙发聊聊天也很惬意呀。",
-    actionLabel: "席地闲谈",
+    vibe: "细密纹路隔开了地板凉意，踩上去踏实而温和。",
+    whisper: "织毯平整铺在室内中央，把整个区域的氛围收拢在一起。",
+    actionLabel: "轻踏织毯",
   },
   window: {
     title: "观景窗",
-    vibe: "窗框像一幅流动的画，将此刻的城市天光与天气温柔收进屋内。",
-    whisper: "一起在窗边站一会儿，看看外面的天色和云。",
+    vibe: "窗框像一幅流动的画，将此刻的城市天光与天气收进屋内。",
+    whisper: "站在窗边向外望去，天色与街景尽收眼底。",
     actionLabel: "窗边望景",
+  },
+  coat_rack: {
+    title: "玄关衣架",
+    vibe: "归来与出门的过渡角落，外衣与围巾井然有序地挂在实木挂钩上。",
+    whisper: "挂好外套，仿佛把外头的风雪也一并留在了门外。",
+    actionLabel: "整理外衣",
+  },
+  arched_window: {
+    title: "拱形高窗",
+    vibe: "高挑的拱券窗格引入大片天光，将街景定格成一幅古典版画。",
+    whisper: "透过拱形窗玻璃望出去，沿街建筑与天色格外明朗。",
+    actionLabel: "临窗远望",
+  },
+  velvet_banquette: {
+    title: "丝绒卡座",
+    vibe: "柔和厚实的软包卡座沿墙延展，自带百年老馆特有的从容气度。",
+    whisper: "在靠墙的丝绒卡座落座，整个空间的声音都柔和了几分。",
+    actionLabel: "落座卡座",
+  },
+  espresso_machine: {
+    title: "意式咖啡机",
+    vibe: "黄铜与拉丝金属机身擦得锃亮，是吧台最具烟火气的灵魂核心。",
+    whisper: "双头萃取把手整齐归位，空气里弥漫着焙烤咖啡豆的余香。",
+    actionLabel: "观赏吧台",
+  },
+  cake_stand: {
+    title: "玻璃蛋糕架",
+    vibe: "通透玻璃罩下陈列着精致糕点，泛着柔润的奶油与焦糖色泽。",
+    whisper: "罩下的点心造型工整，像午后最克制的一抹甜意。",
+    actionLabel: "细看甜点",
+  },
+  bar_counter: {
+    title: "吧台",
+    vibe: "深色木作与大理石台面相映，杯垫与器具井井有条。",
+    whisper: "倚在吧台边稍作停留，整个厅堂的节奏一览无余。",
+    actionLabel: "吧台小驻",
+  },
+  bar_stool: {
+    title: "吧台高脚凳",
+    vibe: "纤巧稳固的圆凳沿着吧台排开，适合短暂歇脚或独自小坐。",
+    whisper: "轻靠在圆凳边，恰好能看清吧台里的忙碌细节。",
+    actionLabel: "落座高凳",
+  },
+  cafe_table: {
+    title: "咖啡小圆桌",
+    vibe: "大理石圆桌配曲木椅，桌面上整齐放着瓷碟与小银匙。",
+    whisper: "小圆桌临窗而设，适合独自翻书或静看窗外人流。",
+    actionLabel: "桌旁小坐",
+  },
+  pastry_case: {
+    title: "甜点陈列柜",
+    vibe: "弧面玻璃橱窗折射出柔和暖光，双层架上摆满刚出炉的点心。",
+    whisper: "玻璃柜里的每一样点心都码得整整齐齐，令人目不暇接。",
+    actionLabel: "驻足挑选",
+  },
+  pendant_lamp: {
+    title: "暖光吊灯",
+    vibe: "垂落的灯罩洒下柔和光圈，将下方的桌面映得格外沉静。",
+    whisper: "吊灯光晕温润不刺眼，给空间勾勒出安静的层次。",
+    actionLabel: "仰望吊灯",
+  },
+  floor_lamp: {
+    title: "落地灯",
+    vibe: "修长灯柱静立角落，布艺灯罩滤出均匀柔和的阅读光。",
+    whisper: "落地灯在墙角投下一片安静的光影，氛围从容。",
+    actionLabel: "驻足灯旁",
+  },
+  monstera: {
+    title: "龟背竹盆栽",
+    vibe: "宽大裂叶舒展在陶盆之上，为室内添上一抹沉稳的绿意。",
+    whisper: "宽阔的叶片在光影里透出深深浅浅的绿。",
+    actionLabel: "细看叶片",
+  },
+  potted_plant: {
+    title: "陶盆绿植",
+    vibe: "釉面陶盆里层层叠叠的新叶安静生长，柔和了硬朗的建筑线条。",
+    whisper: "盆栽摆在光线恰好落到的角落，显得格外精神。",
+    actionLabel: "轻抚叶尖",
+  },
+  flower_vase: {
+    title: "花瓶",
+    vibe: "素瓷瓶中插着几枝当季鲜花，为桌面点亮一抹轻盈色彩。",
+    whisper: "花枝舒展得恰到好处，散发出若有若无的清香。",
+    actionLabel: "欣赏花枝",
+  },
+  hot_drink: {
+    title: "热饮瓷杯",
+    vibe: "温润白瓷杯静置杯碟之中，保留着恰到好处的余温。",
+    whisper: "轻捧杯壁，温热的触感让片刻时光更加舒缓。",
+    actionLabel: "小口慢品",
+  },
+  menu_chalkboard: {
+    title: "手写黑板",
+    vibe: "木框石板黑板上用粉笔工整写着今日推荐，充满手作温度。",
+    whisper: "粉笔字迹清秀利落，记录着今天的新鲜风味。",
+    actionLabel: "细看招牌",
+  },
+  mirror: {
+    title: "立镜",
+    vibe: "金属细框圆弧镜面映出整洁室内一角，也让空间显得更通透。",
+    whisper: "在镜前稍整衣领，准备迎接接下来的时光。",
+    actionLabel: "整理仪容",
+  },
+  photo_frame: {
+    title: "挂画相框",
+    vibe: "原木画框内嵌素雅卡纸，定格了一帧值得反复回味的画面。",
+    whisper: "驻足凝视框中的光影，思绪随之放慢下来。",
+    actionLabel: "驻足欣赏",
+  },
+  curtains: {
+    title: "布艺窗帘",
+    vibe: "垂坠的织物在窗侧挽起柔软褶皱，轻轻过滤过强的日照。",
+    whisper: "微风偶尔拂动帘角，带来一丝窗外的气息。",
+    actionLabel: "轻拂帘角",
+  },
+  wall_clock: {
+    title: "挂钟",
+    vibe: "指针平稳走过刻度，忠实记录着此刻世界流淌的时间。",
+    whisper: "抬头看一眼时刻，心境也随之安定下来。",
+    actionLabel: "查看时刻",
+  },
+  coffee_bar: {
+    title: "咖啡吧台",
+    vibe: "胡桃木与黄铜构成的经典吧台，散发着醇厚咖啡与木作气息。",
+    whisper: "吧台后器皿齐全，空气里满是沉稳的烘焙香。",
+    actionLabel: "吧台驻足",
+  },
+  round_table: {
+    title: "圆桌",
+    vibe: "精致小圆桌搭配双椅，留出安静舒适的独处或对坐空间。",
+    whisper: "桌面整洁素雅，随时可以坐下来歇一会儿。",
+    actionLabel: "桌边落座",
+  },
+  stage: {
+    title: "演奏舞台",
+    vibe: "微拱的木质台面沉静宽阔，仿佛还回荡着上一曲终了时的余韵。",
+    whisper: "站在舞台边缘环视厅堂，声场与光影层次分明。",
+    actionLabel: "驻足台边",
+  },
+  display_shelf: {
+    title: "陈列展架",
+    vibe: "错落有致的层架摆放着精选器物与画册，细节耐人寻味。",
+    whisper: "沿展架慢慢浏览，每件陈设都有自己的故事。",
+    actionLabel: "浏览陈列",
+  },
+  bench: {
+    title: "长椅",
+    vibe: "温润条木拼成的长椅质朴稳重，适合驻足停歇片刻。",
+    whisper: "在长椅上坐一小会儿，静静感受四周的氛围。",
+    actionLabel: "暂坐片刻",
   },
 });
 
 const IDLE_ACTIVITY_PHRASES = Object.freeze({
-  piano: "轻弹一小段旋律",
+  piano: "在琴旁静听余韵",
   sofa: "靠在沙发歇会儿",
-  desk: "写两行小手账",
-  lamp: "调暖台灯光线",
-  bookshelf: "翻看架上旧书",
-  bed: "拍拍松软枕头",
-  tea_table: "慢沏一杯热茶",
-  easel: "添一笔柔光水彩",
+  desk: "整理桌上的物件",
+  lamp: "调适身旁光线",
+  bookshelf: "翻看架上藏书",
+  bed: "在床边稍作休整",
+  tea_table: "在桌边静坐片刻",
+  easel: "端详画架上的色彩",
   telescope: "望向窗外远景",
-  plant: "给绿植洒点水",
-  dining_table: "摆好温热茶点",
-  kitchen_counter: "温一杯热牛奶",
-  armchair: "窝在扶手椅发呆",
-  alchemy_desk: "轻嗅草本香气",
-  rug: "在地毯上伸懒腰",
+  plant: "照看角落绿植",
+  dining_table: "整理桌面器皿",
+  kitchen_counter: "在台边顺手收拾",
+  armchair: "在扶手椅上小憩",
+  alchemy_desk: "察看案上器皿",
+  rug: "在屋里缓缓踱步",
   window: "静静看窗外天色",
-  coffee_bar: "手冲一杯拿铁",
-  round_table: "桌边慢品咖啡",
-  stage: "轻哼柔和调子",
-  display_shelf: "驻足欣赏陈列",
-  bench: "坐下听听风声",
+  coffee_bar: "在吧台旁小驻",
+  round_table: "在桌边安静片刻",
+  stage: "在台边细听回响",
+  display_shelf: "驻足浏览陈列",
+  bench: "在长椅上歇口气",
+  coat_rack: "整理玄关外衣",
+  arched_window: "临窗望向街景",
+  velvet_banquette: "在卡座静坐片刻",
+  espresso_machine: "闻着淡淡咖啡香",
+  cake_stand: "细看玻璃罩下的点心",
+  bar_counter: "倚在吧台边小歇",
+  bar_stool: "在圆凳旁稍作停留",
+  cafe_table: "在圆桌旁安静小坐",
+  pastry_case: "看看橱窗里的点心",
+  pendant_lamp: "在柔和灯光下驻足",
+  floor_lamp: "在落地灯旁静待片刻",
+  monstera: "留意舒展的绿叶",
+  potted_plant: "照看窗边盆栽",
+  flower_vase: "轻赏瓶中花枝",
+  hot_drink: "静静感受杯中余温",
+  menu_chalkboard: "细看黑板上的字迹",
+  mirror: "在镜前稍整仪容",
+  photo_frame: "凝视框中的画面",
+  curtains: "轻拂窗边帘角",
+  wall_clock: "抬头看了一眼时刻",
 });
 
-export function buildIdleActivityPhrase(item, meta = null) {
+export function buildIdleActivityPhrase(item, meta = null, ctx = null) {
+  const snap = ctx?.snap || null;
+  const liveAct = String(snap?.activity || "").trim();
+  const status = String(snap?.status || "").trim().toLowerCase();
+  if (status === "sleeping") return "安静休息中";
+  if (liveAct && liveAct.length <= 14 && !liveAct.startsWith("抵达")) {
+    return liveAct;
+  }
+  const era = String(ctx?.canon?.era || ctx?.canon?.setting_genre || "modern").trim().toLowerCase();
   const type = String(meta?.type || item?.type || "").trim().toLowerCase();
-  return IDLE_ACTIVITY_PHRASES[type] || (meta?.actionLabel ? `${meta.actionLabel}中` : "在屋里轻步漫游");
+  if (era === "scifi" || era === "futuristic") {
+    const scifiMap = {
+      desk: "核对航行日志",
+      window: "观察舷窗外地平线",
+      telescope: "扫描远方星域",
+      lamp: "微调舱室照明",
+      sofa: "在休息区短暂放松",
+    };
+    if (scifiMap[type]) return scifiMap[type];
+  } else if (era === "ancient" || era === "historical") {
+    const histMap = {
+      desk: "展卷静思片刻",
+      window: "倚窗看廊外天色",
+      lamp: "挑亮身旁灯火",
+      bookshelf: "轻翻案头典籍",
+    };
+    if (histMap[type]) return histMap[type];
+  } else if (era === "fantasy") {
+    const fanMap = {
+      alchemy_desk: "端详星纹器皿",
+      telescope: "仰观天穹星轨",
+      bookshelf: "查阅古老卷轴",
+      desk: "记下新的观测笔记",
+    };
+    if (fanMap[type]) return fanMap[type];
+  }
+  return IDLE_ACTIVITY_PHRASES[type] || (meta?.actionLabel ? `${meta.actionLabel}中` : "在室内轻步漫游");
 }
 
 export function matchMemoriesForFurniture(item, room, memories = []) {
@@ -227,7 +431,7 @@ export function renderMemoryFirefliesLayer(rooms = [], memories = [], { lite = f
   return `<g class="mc-fp-firefly-layer" data-sublayer="memory-fireflies" pointer-events="none">${dots.join("")}</g>`;
 }
 
-export function getFurnitureInteractionMeta(item, room, memories = []) {
+export function getFurnitureInteractionMeta(item, room, memories = [], ctx = null) {
   const rawType = String(item?.type || "desk").trim().toLowerCase();
   const alias =
     rawType === "grand_piano"
@@ -241,12 +445,20 @@ export function getFurnitureInteractionMeta(item, room, memories = []) {
       : rawType;
   const spec = FURNITURE_VIBE_CATALOG[alias] || {
     title: item?.label || "室内陈设",
-    vibe: "这件小物静静安放在房间一角，陪伴着每天的温柔光阴。",
-    whisper: "轻轻碰了碰它，空气里满是熟悉的安心感。",
-    actionLabel: "轻声互动",
+    vibe: "这件摆设静静安放在房间一角，与四周的建筑格局相映成趣。",
+    whisper: "近看之下细节整洁雅致，透出安静的生活秩序感。",
+    actionLabel: "细看陈设",
   };
   const label = String(item?.label || spec.title).trim();
   const roomName = String(room?.name || "当前房间").trim();
+  const status = String(ctx?.snap?.status || "").trim().toLowerCase();
+  const tone = String(ctx?.canon?.ambient_tone || "warm").trim().toLowerCase();
+  let whisper = spec.whisper;
+  if (status === "sleeping") {
+    whisper = `屋里一片静谧，${label}在柔和夜影下安然静置。`;
+  } else if (tone === "restrained" || tone === "formal") {
+    whisper = `${label}收拾得一丝不苟，在室内光影下显得沉静克制。`;
+  }
   const anchoredMemories = matchMemoriesForFurniture(item, room, memories);
   const relatedMemory = anchoredMemories[0] || (Array.isArray(memories)
     ? memories.find((m) => {
@@ -263,7 +475,7 @@ export function getFurnitureInteractionMeta(item, room, memories = []) {
     roomName,
     roomId: room?.room_id || "",
     vibe: spec.vibe,
-    whisper: spec.whisper,
+    whisper,
     actionLabel: spec.actionLabel,
     anchoredCount: anchoredMemories.length,
     anchoredNotes: anchoredMemories.slice(0, 3).map((m) => ({

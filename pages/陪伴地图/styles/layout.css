@@ -558,10 +558,20 @@
 .mc-sidebar-scroll {
   flex: 1;
   overflow-y: auto;
-  padding: 14px;
+  padding: 14px 14px 28px;
   display: flex;
   flex-direction: column;
   gap: 14px;
+  mask-image: linear-gradient(to bottom, var(--mc-surface) 0%, var(--mc-surface) calc(100% - 18px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, var(--mc-surface) 0%, var(--mc-surface) calc(100% - 18px), transparent 100%);
+}
+
+.mc-user-return-home-row {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--mc-line);
+  display: flex;
+  justify-content: flex-end;
 }
 
 /* 侧边栏卡片 */

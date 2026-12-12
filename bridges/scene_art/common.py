@@ -903,11 +903,60 @@ def _parse_viewbox_dims(viewbox: Any) -> tuple[float, float]:
         return 640.0, 440.0
 
 
+def format_world_canon_art_cues(world_canon: Mapping[str, Any] | None) -> tuple[str, str]:
+    """Return ``(positive_cues, negative_constraints)`` derived declaratively from ``WorldCanon``."""
+    if not isinstance(world_canon, Mapping):
+        return "", "NO unowned pets, NO stray cats or dogs"
+    era = str(world_canon.get("era") or "").strip().lower()
+    genre = str(world_canon.get("setting_genre") or "").strip().lower()
+    pets_raw = world_canon.get("pets") if world_canon.get("pets") is not None else world_canon.get("household_pets")
+    pets = [p for p in (pets_raw or []) if isinstance(p, Mapping)] if isinstance(pets_raw, list) else []
+    forbid = [str(x).strip() for x in (world_canon.get("forbid_visual_elements") or []) if str(x or "").strip()]
+    constraints = [str(x).strip() for x in (world_canon.get("constraints") or []) if str(x or "").strip()]
+
+    pos_parts: list[str] = []
+    neg_parts: list[str] = []
+    era_cues = {
+        "ancient": "historically consistent ancient/traditional architecture and props",
+        "historical": "period-accurate classical/historical interior details",
+        "fantasy": "cohesive arcane/fantasy setting consistency",
+        "futuristic": "cohesive sci-fi/futuristic architectural design",
+    }
+    if era in era_cues:
+        pos_parts.append(era_cues[era])
+    elif genre in ("scifi", "fantasy", "ancient", "historical"):
+        pos_parts.append(era_cues.get("futuristic" if genre == "scifi" else genre, ""))
+
+    if era in ("ancient", "historical"):
+        neg_parts.append("NO modern electronics, NO modern smartphones, NO modern round wall clocks")
+    elif era == "fantasy":
+        neg_parts.append("NO anachronistic modern smartphones or office electronics")
+
+    if pets:
+        pet_descs: list[str] = []
+        for p in pets[:3]:
+            sp = str(p.get("species") or "pet").strip()
+            nm = str(p.get("name") or "").strip()
+            pet_descs.append(f"{sp} ({nm})" if nm else sp)
+        if pet_descs:
+            pos_parts.append(f"declared companion pet present: {', '.join(pet_descs)}")
+    else:
+        neg_parts.append("NO pets, NO cats, NO dogs, NO stray animals")
+
+    if forbid:
+        neg_parts.append("NO " + ", NO ".join(forbid[:6]))
+    if constraints:
+        pos_parts.append("; ".join(constraints[:4]))
+
+    return ", ".join(p for p in pos_parts if p), ", ".join(n for n in neg_parts if n)
+
+
 def compose_floorplan_prompt(
     space: IndoorSpace,
     *,
     style_hint: str = "",
     aesthetic_hint: str = "",
+    world_canon: Mapping[str, Any] | None = None,
 ) -> str:
     """Build a strict spatial-grid top-down illustrated floorplan prompt (ZERO text labels)."""
     vb_w, vb_h = _parse_viewbox_dims(space.viewbox)
@@ -933,10 +982,16 @@ def compose_floorplan_prompt(
     style_desc = (style_hint or "").strip() or (aesthetic_hint or "").strip() or (
         "warm editorial architectural watercolor and fine ink illustration, cozy sunlit wood grain, soft ambient shadows"
     )
+    eff_canon = dict(world_canon) if isinstance(world_canon, Mapping) else {}
+    if getattr(space, "pets", None) and not eff_canon.get("pets"):
+        eff_canon["pets"] = list(space.pets)
+    canon_pos, canon_neg = format_world_canon_art_cues(eff_canon)
     parts = [
         "Clean architectural top-down 2D illustrated floorplan view, strictly orthographic 90-degree overhead bird's-eye cutaway",
         "NO text labels, NO letters, NO numbers, NO annotations, NO compass text, NO watermarks, NO UI icons",
+        canon_neg,
         f"style: {style_desc}",
+        canon_pos,
         f"residence: {space.name}" + (f" ({space.subtitle})" if space.subtitle else ""),
         f"spatial room layout: {rooms_desc}",
         "crisp architectural walls with open doorways connecting rooms, cohesive flooring materials, gentle warm window light",

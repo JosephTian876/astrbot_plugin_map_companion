@@ -245,6 +245,7 @@ class MapCompanionService(
         )
         self.encounter_engine = EncounterEngine(cooldown_hours=4.0)
         self.geo_gateway = GeoGateway(self.storage, self.config)
+        self.geo_gateway.set_packs_dir(self.data_dir / "packs")
         self.worldpack_mgr = WorldPackManager(self.presets_dir)
         self.offline_packs = OfflinePackManager(
             plugin_root=self.plugin_root,
@@ -335,6 +336,7 @@ class MapCompanionService(
         self._active_cobuild_sessions: dict[tuple[str, str], float] = {}
         self._cottage_style_sync_fn: Callable[..., Any] | None = None
         self._room_sync_fn: Callable[..., Any] | None = None
+        self._mobile_event_pusher: Callable[..., Any] | None = None
         self._routine_prototype_router: Any | None = None
         self._routine_embed_fn: Callable[..., Any] | None = None
         self._spatial_activities: dict[ScopeKey, dict[str, Any]] = {}
@@ -401,6 +403,7 @@ class MapCompanionService(
         cottage_style_sync_fn: Any = _UNSET,
         room_sync_fn: Any = _UNSET,
         autonomous_photo_moment_fn: Any = _UNSET,
+        mobile_event_pusher: Any = _UNSET,
         prototype_router: Any = _UNSET,
         embed_fn: Any = _UNSET,
     ) -> None:
@@ -468,6 +471,8 @@ class MapCompanionService(
             self._room_sync_fn = room_sync_fn
         if autonomous_photo_moment_fn is not _UNSET:
             self._autonomous_photo_moment_fn = autonomous_photo_moment_fn
+        if mobile_event_pusher is not _UNSET:
+            self._mobile_event_pusher = mobile_event_pusher
         if prototype_router is not _UNSET:
             self._routine_prototype_router = prototype_router
         if embed_fn is not _UNSET:
@@ -699,9 +704,31 @@ class MapCompanionService(
             return data
         return {**data, "scope_user_id": user_id, "scope_role_id": role_key}
 
+    _MOBILE_WS_FORWARD_EVENTS: frozenset[str] = frozenset({
+        "room_cobuild_delta",
+        "room_proposal_created",
+        "room_proposal_decided",
+        "indoor_layout_updated",
+        "photo_pinned",
+        "memory_added",
+        "presence_changed",
+    })
+
+    def _forward_mobile_event(self, event_type: str, data: dict[str, Any]) -> None:
+        if event_type not in self._MOBILE_WS_FORWARD_EVENTS:
+            return
+        pusher = self._mobile_event_pusher
+        if not callable(pusher):
+            return
+        try:
+            pusher(event_type, data)
+        except Exception as exc:
+            logger.debug("Mobile WS event forward '%s' skipped: %s", event_type, exc)
+
     async def broadcast_event(self, event_type: str, data: dict[str, Any]) -> None:
         data = self._tag_event_scope(data)
         self._mirror_to_sse(event_type, data)
+        self._forward_mobile_event(event_type, data)
         await self._broadcast_ws_only(event_type, data)
 
     def set_main_event_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
@@ -716,6 +743,7 @@ class MapCompanionService(
     def _schedule_broadcast(self, event_type: str, data: dict[str, Any]) -> None:
         data = self._tag_event_scope(data)
         self._mirror_to_sse(event_type, data)
+        self._forward_mobile_event(event_type, data)
         if not self._ws_subscribers:
             return
         try:
@@ -784,6 +812,7 @@ class MapCompanionService(
             except Exception:
                 pass
         self.sse_hub.close_all()
+        self.geo_gateway.offline_geocoder.close()
         await self.geo_gateway.shutdown_prefetch()
         await self.offline_packs.close()
         await close_shared_http_clients()
@@ -796,22 +825,35 @@ class MapCompanionService(
                 flush_fn()
             except Exception:
                 pass
+        self.geo_gateway.offline_geocoder.close()
         self.storage.close()
 
     # ---------------------------------------------------- Default Boot Helper
     def _connected_role_profile(self) -> dict[str, Any]:
-        """Pull live character profile dynamically from private_companion when connected."""
+        """Pull live character profile from private_companion, or fall back to AstrBot native Persona."""
         fallback_id = str(self.config.get("default_role_id") or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
         fallback_name = str(self.config.get("default_role_name") or DEFAULT_ROLE_NAME).strip() or DEFAULT_ROLE_NAME
         if callable(self._role_profile_fn):
             try:
                 info = self._role_profile_fn()
-                if isinstance(info, Mapping) and info.get("connected"):
+                if isinstance(info, Mapping) and (
+                    info.get("connected")
+                    or info.get("native_persona_available")
+                    or str(info.get("persona_text") or info.get("persona") or "").strip()
+                    or str(info.get("role_name") or "").strip()
+                ):
+                    persona_val = str(info.get("persona") or info.get("persona_text") or "").strip()
                     return {
-                        "connected": True,
+                        "connected": bool(info.get("connected")),
+                        "native_persona_available": bool(info.get("native_persona_available")),
+                        "persona_source": str(
+                            info.get("persona_source")
+                            or ("private_companion" if info.get("connected") else "astrbot_native_persona")
+                        ),
                         "role_id": str(info.get("role_id") or fallback_id).strip() or fallback_id,
                         "role_name": str(info.get("role_name") or fallback_name).strip() or fallback_name,
-                        "persona": str(info.get("persona") or "").strip(),
+                        "persona": persona_val,
+                        "persona_text": persona_val,
                         "appearance_hint": str(
                             info.get("appearance_hint")
                             or info.get("image_identity_hint")
@@ -827,9 +869,12 @@ class MapCompanionService(
                 logger.debug("Role profile hook fallback: %s", exc)
         return {
             "connected": False,
+            "native_persona_available": False,
+            "persona_source": "default",
             "role_id": fallback_id,
             "role_name": fallback_name,
             "persona": "",
+            "persona_text": "",
             "city": "",
             "world_hint": "",
             "timezone_mode": "",

@@ -11,7 +11,7 @@ Capabilities:
   gentle automation rules (anti-loop, >=30m cooldown, <=12 rules/world).
 - Shared-State Concurrency & Time-Machine: ``base_rev`` optimistic lock, zero-DB-write proposal
   preview & discard, atomic approval commit, and 1-click lossless revision rollback.
-- Progressive Topic Guides: single source of truth backing ``map_cocreate_draft(action="help")``
+- Progressive Topic Guides: single source of truth backing ``map_room_studio(action="cocreate_draft", sub_action="help")``
   and WebUI skill guide with ZERO KV-Cache prefix pollution.
 """
 
@@ -107,23 +107,23 @@ TOPIC_GUIDES: dict[str, str] = {
         "1) map_observe(action='look|check|itinerary|memories|album') 只读感知与查询（群聊安全）；"
         "2) map_room_studio(action='move|plan_itinerary|cobuild|edit_indoor|design_floorplan|cocreate_draft|generate_scene_art') 出行、室内共创、L1-L3 共创提案与生图；"
         "3) map_world_edit(action='create_world|apply_template|add_landmark|manage_place_or_route|manage_wishlist|pin_memory|generate_illustrated_map') 世界构筑、地标路网与回忆封存。"
-        "调 map_room_studio(action='cocreate_draft', params_json='{\"sub_action\":\"help\",\"topic\":\"theme|widget|rule|sticky|story|floorplan|world|itinerary|art|wishlist\"}') 可按需拉取精准参数配方。"
+        "调 map_room_studio(action='cocreate_draft', params_json='{\"sub_action\":\"help\",\"topic\":\"theme|atmosphere|widget|rule|sticky|story|floorplan|world|itinerary|art|wishlist\"}') 可按需拉取精准参数配方。"
     ),
     "theme": (
-        "【L2 主题配色与氛围配方】使用 map_cocreate_draft(action='propose', domain='theme', patch_json=...)："
+        "【L2 主题配色与氛围配方】使用 map_room_studio(action='cocreate_draft', params_json='{\"sub_action\":\"propose\",\"domain\":\"theme\",\"patch_json\":...}')："
         "支持 base_theme(dawn|courtyard|dusk|night|walnut|contrast)、name、paper_grain(0~1) 与白名单 --mc-* 颜色令牌"
         "（--mc-canvas/--mc-surface/--mc-text/--mc-accent/--mc-accent-solid/--mc-map-ocean/--mc-window-glow 等）。"
         "系统自动校验并校准 WCAG AA >= 4.5:1，严禁 CSS url()/script；默认生成试穿提案卡供用户预览采纳。"
         "示例：{\"name\":\"梅雨青瓷\",\"base_theme\":\"courtyard\",\"tokens\":{\"--mc-canvas\":\"#eef3f4\",\"--mc-accent\":\"#c86d3b\",\"--mc-window-glow\":\"#ffbe6b\"}}"
     ),
     "atmosphere": (
-        "【L2 绘本粒子与白噪音混音】使用 map_cocreate_draft(action='propose', domain='atmosphere', patch_json=...)："
+        "【L2 绘本粒子与白噪音混音】使用 map_room_studio(action='cocreate_draft', params_json='{\"sub_action\":\"propose\",\"domain\":\"atmosphere\",\"patch_json\":...}')："
         "particles 可选 none|sakura|snow|fireflies|dust_motes|rain|autumn_leaves；particle_density/paper_grain/window_warmth 为 0~1；"
         "soundscape_mix 最多混 3 轨（rain|fireplace|cafe|lofi|wind|ocean|night_crickets）。"
         "示例：{\"particles\":\"rain\",\"particle_density\":0.55,\"soundscape_mix\":{\"rain\":0.7,\"fireplace\":0.3}}"
     ),
     "widget": (
-        "【L3 安全声明式小组件目录】使用 map_cocreate_draft(action='propose', domain='widget', patch_json=...)："
+        "【L3 安全声明式小组件目录】使用 map_room_studio(action='cocreate_draft', params_json='{\"sub_action\":\"propose\",\"domain\":\"widget\",\"patch_json\":...}')："
         "仅支持 5 种白名单积木（0 HTML / 0 eval，单世界 <=8 个）："
         "1) anniversary_plaque(target_date YYYY-MM-DD, subtitle)；2) mood_weather_jar(caption, show_dual_city)；"
         "3) co_checklist_card(items:[{text,done}])；4) vinyl_playlist_shelf(tracks:[{title,artist,note}])；"
@@ -131,7 +131,7 @@ TOPIC_GUIDES: dict[str, str] = {
         "示例：{\"op\":\"upsert\",\"widget\":{\"type\":\"anniversary_plaque\",\"title\":\"京都之约\",\"placement\":\"sidebar\",\"config\":{\"target_date\":\"2026-10-01\",\"subtitle\":\"一起去岚山喝抹茶\"}}}"
     ),
     "rule": (
-        "【L3 温柔小机关规则配方】使用 map_cocreate_draft(action='propose', domain='rule', patch_json=...)："
+        "【L3 温柔小机关规则配方】使用 map_room_studio(action='cocreate_draft', params_json='{\"sub_action\":\"propose\",\"domain\":\"rule\",\"patch_json\":...}')："
         "触发器 when 白名单：user_weather/bot_weather(rain|snow|clear|cloudy|storm|fog)、local_hour_range([h0,h1])、"
         "bot_room_kind、arrive_wishlist、lamp_toggled、sticky_note_added、co_present_changed。"
         "动作 do 白名单（1~4条）：set_lighting、set_soundscape、add_sticky_note、trigger_atmosphere_fx、unlock_memory_prompt、show_gentle_toast。"
@@ -139,36 +139,36 @@ TOPIC_GUIDES: dict[str, str] = {
         "{\"op\":\"upsert\",\"rule\":{\"name\":\"雨天暖灯小纸条\",\"when\":{\"user_weather\":\"rain\",\"bot_room_kind\":\"study\"},\"do\":[{\"op\":\"set_lighting\",\"lamps_on\":true},{\"op\":\"set_soundscape\",\"track\":\"rain\",\"playing\":true},{\"op\":\"add_sticky_note\",\"text\":\"外面下雨啦记得带伞\"}],\"cooldown_minutes\":180}}"
     ),
     "sticky": (
-        "【L1 双人纸感便利贴】使用 map_cocreate_draft(action='propose', domain='sticky_note', patch_json=...)："
+        "【L1 双人纸感便利贴】使用 map_room_studio(action='cocreate_draft', params_json='{\"sub_action\":\"propose\",\"domain\":\"sticky_note\",\"patch_json\":...}')："
         "op 支持 add|remove；字段 text(<=80字)、anchor(fridge|desk|window|cafe|landmark)、color_tone(warm|sage|dusk|sky|paper)。"
         "单条小便签在允许温馨小惊喜时即时贴上并记入时光机账本。"
     ),
     "story": (
-        "【L1 双人共创旅途故事线】使用 map_cocreate_draft(action='propose', domain='story_route', patch_json=...)："
+        "【L1 双人共创旅途故事线】使用 map_room_studio(action='cocreate_draft', params_json='{\"sub_action\":\"propose\",\"domain\":\"story_route\",\"patch_json\":...}')："
         "op 支持 upsert|checkin|remove；包含 title、tagline、stops:[{place_name, prompt, transit_mode, done}]（最多 6 站）。"
     ),
     "floorplan": (
-        "【户型与多楼层改造】可通过 map_cocreate_draft(action='world_studio', domain='indoor_layout', patch_json=...) "
+        "【户型与多楼层改造】使用 map_room_studio(action='edit_indoor', params_json=...) "
         "执行 add_room/update_room/delete_room/add_floor/rename_floor/set_room_flooring/update_room_furniture/set_mobile_base，"
-        "或 domain='design_floorplan' 整体设计多房间平面（640×440 安全区，8px 网格对齐）。"
+        "或 map_room_studio(action='design_floorplan', params_json=...) 整体设计多房间平面（640×440 安全区，8px 网格对齐）。"
     ),
     "world": (
-        "【建世界/切模板/地标路网】通过 map_cocreate_draft(action='world_studio', domain=...)："
-        "domain='apply_template'（7套模板：modern_apartment/urban_loft/jiangnan_courtyard/campus_town/coastal_cottage/fantasy_tower/mobile_ark）；"
-        "domain='create_world'（prompt, mode, theme_id）；domain='add_landmark'；domain='manage_place_or_route'。"
+        "【建世界/切模板/地标路网】使用 map_world_edit："
+        "action='apply_template'（7套模板：modern_apartment/urban_loft/jiangnan_courtyard/campus_town/coastal_cottage/fantasy_tower/mobile_ark）；"
+        "action='create_world'（prompt, mode, theme_id）；action='add_landmark'；action='manage_place_or_route'。"
     ),
     "itinerary": (
-        "【多站自主行程】通过 map_cocreate_draft(action='world_studio', domain='plan_itinerary', patch_json=...)："
+        "【多站自主行程】使用 map_room_studio(action='plan_itinerary', params_json=...)："
         "传 {\"legs_json\":\"[]\"} 自动规划今日 2~4 站，或传自定义 legs 数组（place_name, transit_mode, depart_in_minutes, dwell_minutes, title）。"
     ),
     "art": (
-        "【场景插画与精绘底图】通过 map_cocreate_draft(action='world_studio', domain='scene_art', patch_json=...) "
+        "【场景插画与精绘底图】使用 map_room_studio(action='generate_scene_art', params_json=...) "
         "传 custom_note/prompt_mode(blend_scene|custom_priority|raw_nai_tags)/send_to_user；"
-        "或 domain='illustrated_map' 传 target(indoor|vector) 与 style_hint。"
+        "或 map_world_edit(action='generate_illustrated_map', params_json=...) 传 target(indoor|vector) 与 style_hint。"
     ),
     "wishlist": (
-        "【共同愿望清单（仅私聊）】通过 map_cocreate_draft(action='world_studio', domain='wishlist', patch_json=...)："
-        "传 action(add|checkin|remove|list)、place_name、city、note。"
+        "【共同愿望清单（仅私聊）】使用 map_world_edit(action='manage_wishlist', params_json=...)："
+        "传 sub_action(add|checkin|remove|list)、place_name、city、note。"
     ),
 }
 

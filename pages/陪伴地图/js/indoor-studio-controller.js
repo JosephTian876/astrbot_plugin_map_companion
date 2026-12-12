@@ -351,8 +351,9 @@ export class IndoorStudioController {
       return full.split("·")[0].trim() || fl?.floor_id || "1层";
     };
 
+    // Hide redundant single-floor badge ("1层") to avoid clashing with single-level titles like "Apartment · 3F"
     const floorHtml =
-      floors.length > 0
+      floors.length > 1
         ? `<div class="mc-i3d-chip-grid mc-indoor-floor-track" role="tablist" aria-label="楼层切换">${floors
             .map((fl) => {
               const isActive = fl.floor_id === activeFloor?.floor_id;

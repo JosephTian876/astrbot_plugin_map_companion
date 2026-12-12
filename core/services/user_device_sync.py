@@ -37,8 +37,10 @@ LAST_KNOWN_USER_LOCATION_SETTING_KEY = "last_known_user_location_v1"
 class UserDeviceSyncService(MapServiceBase):
     """User device sync domain: phone GPS/status, travel trails, flight arcs, user home & live mood."""
 
-    # Soft-stale mobile GPS retention window (24h, matching companion reality soft-stale retention)
+    # Soft-stale mobile GPS retention window (24h local / 7d traveling_away soft landing)
+    FRESH_LOCATION_TTL_SECONDS: float = 1800.0
     SOFT_STALE_LOCATION_MAX_SECONDS: float = 24.0 * 3600.0
+    STALE_TRAVEL_MAX_SECONDS: float = 7.0 * 24.0 * 3600.0
     _DEVICE_PERSIST_DEBOUNCE_SECONDS: float = 20.0
     _DEVICE_BROADCAST_DEBOUNCE_SECONDS: float = 0.12
     _TRAIL_MAX_ACCURACY_M: float = 60.0
@@ -623,6 +625,81 @@ class UserDeviceSyncService(MapServiceBase):
         return badges[:4]
 
     @staticmethod
+    def _normalize_city_name(city: str) -> str:
+        clean = str(city or "").strip()
+        for suffix in ("特别行政区", "自治州", "地区", "盟", "市"):
+            if clean.endswith(suffix) and len(clean) > len(suffix) + 1:
+                clean = clean[: -len(suffix)]
+                break
+        return clean.lower()
+
+    def _build_home_base_dict(self) -> dict[str, Any]:
+        """Return immutable configured home base (NEVER overwritten by traveling GPS fixes)."""
+        raw_city = str(self.config.get("user_home_city") or "").strip()
+        static_city = raw_city or DEFAULT_UNSET_CITY_LABEL
+        static_lat = float(self.config.get("user_home_lat", 31.2304))
+        static_lng = float(self.config.get("user_home_lng", 121.4737))
+        static_tz = str(self.config.get("user_home_timezone") or "Asia/Shanghai")
+        g_lat, g_lng = wgs84_to_gcj02(static_lat, static_lng)
+        return {
+            "city": static_city,
+            "display_label": static_city,
+            "city_configured": bool(raw_city),
+            "lat": static_lat,
+            "lng": static_lng,
+            "gcj02_lat": round(g_lat, 6),
+            "gcj02_lng": round(g_lng, 6),
+            "timezone": static_tz,
+        }
+
+    @classmethod
+    def classify_stay_mode(
+        cls,
+        home_base: Mapping[str, Any] | None,
+        loc: Mapping[str, Any] | None,
+        *,
+        wifi_anchor: Mapping[str, Any] | None = None,
+    ) -> tuple[str, float]:
+        """Pure geometric + Wi-Fi anchor classification into ``at_home | local_out | traveling_away``."""
+        if not isinstance(loc, Mapping) or loc.get("lat") is None or loc.get("lng") is None:
+            return "at_home", 0.0
+        if not isinstance(home_base, Mapping) or home_base.get("lat") is None or home_base.get("lng") is None:
+            return "at_home", 0.0
+        dist_km = round(
+            haversine_km(
+                float(home_base["lat"]),
+                float(home_base["lng"]),
+                float(loc["lat"]),
+                float(loc["lng"]),
+            ),
+            1,
+        )
+        anchor = wifi_anchor if isinstance(wifi_anchor, Mapping) else (
+            loc.get("wifi_anchor") if isinstance(loc.get("wifi_anchor"), Mapping) else None
+        )
+        anchor_kind = str((anchor or {}).get("kind") or "").strip().lower()
+        if anchor_kind in ("home", "residence") and bool((anchor or {}).get("anchored", True)):
+            return "at_home", dist_km
+
+        home_configured = bool(home_base.get("city_configured", True))
+        home_norm = cls._normalize_city_name(str(home_base.get("city") or ""))
+        loc_norm = cls._normalize_city_name(str(loc.get("city") or ""))
+        same_city = bool(
+            home_norm
+            and loc_norm
+            and (home_norm == loc_norm or home_norm in loc_norm or loc_norm in home_norm)
+        )
+        if not home_configured:
+            return ("at_home" if dist_km < 5.0 else "local_out"), dist_km
+        if same_city and dist_km < 5.0:
+            return "at_home", dist_km
+        if not same_city and dist_km >= 50.0:
+            return "traveling_away", dist_km
+        if dist_km < 5.0:
+            return "at_home", dist_km
+        return "local_out", dist_km
+
+    @staticmethod
     def _format_stale_age_label(age_seconds: float) -> str:
         mins = max(1, int(round(max(0.0, age_seconds) / 60.0)))
         if mins < 60:
@@ -630,13 +707,19 @@ class UserDeviceSyncService(MapServiceBase):
         hours = age_seconds / 3600.0
         if hours < 10.0:
             return f"约 {hours:.1f}".rstrip("0").rstrip(".") + " 小时"
-        return f"约 {int(round(hours))} 小时"
+        if hours < 24.0:
+            return f"约 {int(round(hours))} 小时"
+        days = max(1, int(round(hours / 24.0)))
+        return f"约 {days} 天"
 
     @classmethod
     def _make_stale_recent_location(
         cls,
         loc: Mapping[str, Any] | None,
         now_ts: float,
+        *,
+        home_base: Mapping[str, Any] | None = None,
+        wifi_anchor: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if not isinstance(loc, Mapping) or not loc.get("available"):
             return None
@@ -646,17 +729,37 @@ class UserDeviceSyncService(MapServiceBase):
         if ref_ts <= 0.0:
             return None
         age = max(0.0, now_ts - ref_ts)
-        if age > cls.SOFT_STALE_LOCATION_MAX_SECONDS:
+        stay_mode, dist_km = cls.classify_stay_mode(home_base, loc, wifi_anchor=wifi_anchor)
+        is_traveling = stay_mode == "traveling_away"
+        max_window = cls.STALE_TRAVEL_MAX_SECONDS if is_traveling else cls.SOFT_STALE_LOCATION_MAX_SECONDS
+        if age > max_window:
             return None
         stale_loc = dict(loc)
         age_mins = max(1, int(round(age / 60.0)))
         age_label = cls._format_stale_age_label(age)
         label = str(stale_loc.get("display_label") or stale_loc.get("city") or "上次位置").strip()
+        home_city = str((home_base or {}).get("city") or "").strip()
+        anchor_kind = str(((wifi_anchor or {}).get("kind") or "")).strip().lower()
+        if age > cls.SOFT_STALE_LOCATION_MAX_SECONDS and is_traveling:
+            freshness = "stale_travel"
+            hint = f"上次定位（旅途中）：{label}（{age_label}前）· 距常驻地{home_city or '家'} {int(round(dist_km))} km"
+        else:
+            freshness = "stale_recent"
+            if stay_mode == "at_home" and anchor_kind in ("home", "residence"):
+                hint = f"在家静止 · {age_label}前已确认"
+            elif is_traveling and home_city:
+                hint = f"上次定位（旅途中）：{label} · {age_label}前（距常驻地{home_city} {int(round(dist_km))} km）"
+            else:
+                hint = f"上次定位：{label} · {age_label}前，等待手机唤醒刷新"
         stale_loc["available"] = True
-        stale_loc["freshness"] = "stale_recent"
+        stale_loc["freshness"] = freshness
         stale_loc["stale"] = True
         stale_loc["age_minutes"] = age_mins
-        stale_loc["stale_hint"] = f"上次定位：{label} · {age_label}前，等待手机唤醒刷新"
+        stale_loc["stale_hint"] = hint
+        stale_loc["stay_mode"] = stay_mode
+        stale_loc["distance_from_home_km"] = dist_km
+        if home_city:
+            stale_loc["home_city"] = home_city
         return stale_loc
 
     def _wipe_user_travel_state(self) -> None:
@@ -1592,10 +1695,15 @@ class UserDeviceSyncService(MapServiceBase):
     def _scope_user_live_context(self) -> dict[str, Any] | None:
         ctx = self._live_user_context
         now = time.time()
+        home_base = self._build_home_base_dict()
         if not isinstance(ctx, dict) or not ctx.get("available"):
             if self._last_location_revoked:
                 return None
-            retained = self._make_stale_recent_location(self._get_last_known_user_location(), now)
+            retained = self._make_stale_recent_location(
+                self._get_last_known_user_location(),
+                now,
+                home_base=home_base,
+            )
             if retained is None:
                 return None
             return {
@@ -1615,17 +1723,28 @@ class UserDeviceSyncService(MapServiceBase):
             }
         out = dict(ctx)
         loc = dict(ctx.get("location") or {})
+        wifi_anchor = out.get("wifi_anchor") if isinstance(out.get("wifi_anchor"), Mapping) else None
         if loc.get("available"):
             exp = float(loc.get("expires_at") or 0.0)
             if exp > 0.0 and now > exp:
-                stale_loc = self._make_stale_recent_location(loc, now)
+                stale_loc = self._make_stale_recent_location(loc, now, home_base=home_base, wifi_anchor=wifi_anchor)
                 loc = stale_loc if stale_loc is not None else {"available": False, "freshness": "expired", "reason": "location_expired"}
             else:
+                stay_mode, dist_km = self.classify_stay_mode(home_base, loc, wifi_anchor=wifi_anchor)
                 loc.setdefault("freshness", "stale_recent" if loc.get("stale") else "fresh")
-                loc.setdefault("stale", bool(loc.get("freshness") == "stale_recent"))
+                loc.setdefault("stale", bool(loc.get("freshness") in ("stale_recent", "stale_travel")))
                 loc.setdefault("stale_hint", "")
+                loc["stay_mode"] = stay_mode
+                loc["distance_from_home_km"] = dist_km
+                if home_base.get("city_configured"):
+                    loc["home_city"] = home_base["city"]
         elif not self._last_location_revoked:
-            retained = self._make_stale_recent_location(self._get_last_known_user_location(), now)
+            retained = self._make_stale_recent_location(
+                self._get_last_known_user_location(),
+                now,
+                home_base=home_base,
+                wifi_anchor=wifi_anchor,
+            )
             if retained is not None:
                 loc = retained
         out["location"] = loc
@@ -1671,21 +1790,23 @@ class UserDeviceSyncService(MapServiceBase):
         return str(fallback_tz or "Asia/Shanghai").strip() or "Asia/Shanghai"
 
     def _scope_user_home_dict(self) -> dict[str, Any]:
-        raw_city = str(self.config.get("user_home_city") or "").strip()
-        static_city = raw_city or DEFAULT_UNSET_CITY_LABEL
-        static_lat = float(self.config.get("user_home_lat", 31.2304))
-        static_lng = float(self.config.get("user_home_lng", 121.4737))
-        static_tz = str(self.config.get("user_home_timezone") or "Asia/Shanghai")
+        home_base = self._build_home_base_dict()
+        static_city = home_base["city"]
+        static_lat = home_base["lat"]
+        static_lng = home_base["lng"]
+        static_tz = home_base["timezone"]
 
         live = self._active_user_live_context()
         live_tz = self._resolve_live_user_timezone(live, static_tz)
         loc = (live or {}).get("location") if isinstance(live, dict) else None
+        wifi_anchor = (live or {}).get("wifi_anchor") if isinstance(live, dict) else None
         if isinstance(loc, dict) and loc.get("available"):
-            is_stale = bool(loc.get("stale") or loc.get("freshness") == "stale_recent")
-            return {
+            freshness = str(loc.get("freshness") or ("stale_recent" if loc.get("stale") else "fresh"))
+            is_stale = bool(loc.get("stale") or freshness in ("stale_recent", "stale_travel"))
+            stay_mode, dist_km = self.classify_stay_mode(home_base, loc, wifi_anchor=wifi_anchor)
+            presence_obj = {
                 "city": str(loc.get("city") or static_city),
                 "display_label": str(loc.get("display_label") or loc.get("city") or static_city),
-                "city_configured": True,
                 "lat": float(loc["lat"]),
                 "lng": float(loc["lng"]),
                 "gcj02_lat": float(loc.get("gcj02_lat", loc["lat"])),
@@ -1694,26 +1815,73 @@ class UserDeviceSyncService(MapServiceBase):
                 "accuracy_m": loc.get("accuracy_m"),
                 "address_precision": str(loc.get("address_precision") or "district"),
                 "source": "reality_phone_stale" if is_stale else "reality_phone",
-                "freshness": "stale_recent" if is_stale else "fresh",
+                "freshness": freshness,
                 "stale": is_stale,
                 "age_minutes": loc.get("age_minutes"),
                 "stale_hint": str(loc.get("stale_hint") or ""),
             }
-        g_lat, g_lng = wgs84_to_gcj02(static_lat, static_lng)
-        return {
+            return {
+                **presence_obj,
+                "city_configured": True,
+                "home_base": home_base,
+                "current_presence": presence_obj,
+                "stay_mode": stay_mode,
+                "distance_from_home_km": dist_km,
+                "can_confirm_returned_home": bool(stay_mode == "traveling_away"),
+            }
+        presence_obj = {
             "city": static_city,
             "display_label": static_city,
-            "city_configured": bool(raw_city),
             "lat": static_lat,
             "lng": static_lng,
-            "gcj02_lat": round(g_lat, 6),
-            "gcj02_lng": round(g_lng, 6),
+            "gcj02_lat": home_base["gcj02_lat"],
+            "gcj02_lng": home_base["gcj02_lng"],
             "timezone": live_tz,
             "address_precision": "district",
             "source": "static",
             "freshness": "revoked" if self._last_location_revoked else "static",
             "stale": False,
             "stale_hint": "未共享定位" if self._last_location_revoked else "",
+        }
+        return {
+            **presence_obj,
+            "city_configured": home_base["city_configured"],
+            "home_base": home_base,
+            "current_presence": presence_obj,
+            "stay_mode": "at_home",
+            "distance_from_home_km": 0.0,
+            "can_confirm_returned_home": False,
+        }
+
+    def confirm_user_returned_home(self, *, role_id: str | None = None, world_id: str | None = None) -> dict[str, Any]:
+        """One-click soft-landing reset: clear away-travel cached location and return presence to immutable ``home_base``."""
+        with self._owner_view_scope():
+            self._last_known_user_location = None
+            self._last_location_revoked = False
+            if isinstance(self._live_user_context, dict):
+                ctx_copy = dict(self._live_user_context)
+                ctx_copy["location"] = {"available": False, "freshness": "returned_home"}
+                self._live_user_context = ctx_copy
+            self._wipe_user_travel_state()
+            self._persist_last_known_user_location(None)
+            home_dict = self._scope_user_home_dict()
+
+        _, world, presence, place = self.resolve_active_context(role_id=role_id, world_id=world_id)
+        snap = self._build_snapshot_sync(world=world, presence=presence, place=place, scope_kind="private")
+        self._schedule_broadcast(
+            "user_device_update",
+            {
+                "user_live_context": snap.user_live_context,
+                "user_home": home_dict,
+                "scene_snapshot": snap.to_dict(),
+            },
+        )
+        return {
+            "returned_home": True,
+            "home_city": home_dict["home_base"]["city"],
+            "user_home": home_dict,
+            "user_live_context": snap.user_live_context,
+            "scene_snapshot": snap.to_dict(),
         }
 
     @staticmethod

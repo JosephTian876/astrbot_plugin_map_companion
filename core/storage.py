@@ -121,6 +121,7 @@ CREATE TABLE IF NOT EXISTS worlds (
     schema_version INTEGER NOT NULL DEFAULT 2,
     template_id TEXT NOT NULL DEFAULT '',
     tags_json TEXT NOT NULL DEFAULT '[]',
+    canon_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -188,7 +189,8 @@ CREATE TABLE IF NOT EXISTS indoor_spaces (
     floor_materials_json TEXT NOT NULL DEFAULT '{}',
     wall_display_mode TEXT NOT NULL DEFAULT 'cutaway',
     floor_stack_mode TEXT NOT NULL DEFAULT 'single',
-    roof_style TEXT NOT NULL DEFAULT 'none'
+    roof_style TEXT NOT NULL DEFAULT 'none',
+    pets_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_indoor_spaces_world_id ON indoor_spaces(world_id);
@@ -964,6 +966,7 @@ class MapStorage:
             ("discovered_place_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("schema_version", "INTEGER NOT NULL DEFAULT 2"),
             ("template_id", "TEXT NOT NULL DEFAULT ''"),
+            ("canon_json", "TEXT NOT NULL DEFAULT '{}'"),
         ):
             if col not in world_cols:
                 self._conn.execute(f"ALTER TABLE worlds ADD COLUMN {col} {ddl}")
@@ -996,6 +999,7 @@ class MapStorage:
             ("wall_display_mode", "TEXT NOT NULL DEFAULT 'cutaway'"),
             ("floor_stack_mode", "TEXT NOT NULL DEFAULT 'single'"),
             ("roof_style", "TEXT NOT NULL DEFAULT 'none'"),
+            ("pets_json", "TEXT NOT NULL DEFAULT '[]'"),
         ):
             if col not in indoor_cols:
                 self._conn.execute(f"ALTER TABLE indoor_spaces ADD COLUMN {col} {ddl}")
@@ -1320,8 +1324,8 @@ class MapStorage:
                     active_renderer, realism_level, theme_id,
                     default_center_json, default_city_json, vector_map_json,
                     world_familiarity, discovered_place_ids_json,
-                    schema_version, template_id, tags_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    schema_version, template_id, tags_json, canon_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(world_id) DO UPDATE SET
                     role_id=excluded.role_id,
                     role_name=excluded.role_name,
@@ -1341,6 +1345,7 @@ class MapStorage:
                     schema_version=excluded.schema_version,
                     template_id=excluded.template_id,
                     tags_json=excluded.tags_json,
+                    canon_json=excluded.canon_json,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -1363,6 +1368,7 @@ class MapStorage:
                     int(world.schema_version or 2),
                     world.template_id,
                     json.dumps(world.tags, ensure_ascii=False),
+                    json.dumps(world.to_dict().get("world_canon") or {}, ensure_ascii=False),
                     world.created_at,
                     world.updated_at,
                 ),
@@ -1413,6 +1419,7 @@ class MapStorage:
                 "schema_version": int(row["schema_version"]) if "schema_version" in keys else 2,
                 "template_id": row["template_id"] if "template_id" in keys else "",
                 "tags": _loads(row["tags_json"], []),
+                "world_canon": _loads(row["canon_json"], {}) if "canon_json" in keys else {},
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
             }
@@ -1564,8 +1571,9 @@ class MapStorage:
                     rooms_json, floors_json, is_mobile_base, mobile_base_kind, mobile_base_label,
                     origin_kind, archetype, designed_by, vision_review_json,
                     render_mode, layout_rev, house_style, palette_json, lighting_json, voxels_json,
-                    wall_materials_json, floor_materials_json, wall_display_mode, floor_stack_mode, roof_style
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    wall_materials_json, floor_materials_json, wall_display_mode, floor_stack_mode, roof_style,
+                    pets_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(space_id) DO UPDATE SET
                     place_id=excluded.place_id,
                     world_id=excluded.world_id,
@@ -1600,7 +1608,8 @@ class MapStorage:
                     floor_materials_json=excluded.floor_materials_json,
                     wall_display_mode=excluded.wall_display_mode,
                     floor_stack_mode=excluded.floor_stack_mode,
-                    roof_style=excluded.roof_style
+                    roof_style=excluded.roof_style,
+                    pets_json=excluded.pets_json
                 """,
                 (
                     space.space_id,
@@ -1638,6 +1647,7 @@ class MapStorage:
                     str(space_dict.get("wall_display_mode") or "cutaway"),
                     str(space_dict.get("floor_stack_mode") or "single"),
                     str(space_dict.get("roof_style") or "none"),
+                    json.dumps(space_dict.get("pets") or [], ensure_ascii=False),
                 ),
             )
         if eff_origin:
@@ -1720,6 +1730,7 @@ class MapStorage:
                 "wall_display_mode": r["wall_display_mode"] if "wall_display_mode" in keys else "cutaway",
                 "floor_stack_mode": r["floor_stack_mode"] if "floor_stack_mode" in keys else "single",
                 "roof_style": r["roof_style"] if "roof_style" in keys else "none",
+                "pets": _loads(r["pets_json"], []) if "pets_json" in keys else [],
             }
         )
         setattr(space, "origin_kind", str(r["origin_kind"] or "") if "origin_kind" in keys else "")

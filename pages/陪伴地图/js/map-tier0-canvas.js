@@ -18,65 +18,19 @@ const DEG = Math.PI / 180;
 const RAD = 180 / Math.PI;
 
 // 内置兜底简化大陆轮廓（即使 /api/offline-geo 断连也能立绘地球）
+const _poly = (id, name, coords) => ({ properties: { id, name }, geometry: { type: "Polygon", coordinates: [coords] } });
 const FALLBACK_CONTINENTS = {
   type: "FeatureCollection",
   features: [
-    {
-      properties: { id: "eurasia", name: "欧亚大陆" },
-      geometry: {
-        type: "Polygon",
-        coordinates: [[
-          [-9.5, 37], [-4.5, 48.4], [8.5, 57], [28, 71], [74, 72.5], [135, 71.5],
-          [165, 68.5], [156, 51], [135, 44], [122, 31], [114, 22.3], [103.8, 1.3],
-          [89, 22], [77.5, 8.1], [67, 25], [45, 12.8], [35.5, 36.5], [13.5, 45.5], [-5.5, 36], [-9.5, 37]
-        ]],
-      },
-    },
-    {
-      properties: { id: "japan", name: "日本列岛" },
-      geometry: {
-        type: "Polygon",
-        coordinates: [[
-          [130, 31.5], [135.5, 34.5], [139.8, 35.4], [145, 43.3], [141.5, 45.2], [138, 37.5], [130, 31.5]
-        ]],
-      },
-    },
-    {
-      properties: { id: "africa", name: "非洲" },
-      geometry: {
-        type: "Polygon",
-        coordinates: [[
-          [-17.5, 14.7], [-5.8, 35.8], [32.5, 31.2], [51.2, 11.8], [35, -24], [18.4, -34.4], [9, 4], [-17.5, 14.7]
-        ]],
-      },
-    },
-    {
-      properties: { id: "north_america", name: "北美洲" },
-      geometry: {
-        type: "Polygon",
-        coordinates: [[
-          [-165, 60], [-130, 70], [-65, 62], [-53, 47], [-81, 25], [-97, 19], [-117, 32.5], [-165, 60]
-        ]],
-      },
-    },
-    {
-      properties: { id: "south_america", name: "南美洲" },
-      geometry: {
-        type: "Polygon",
-        coordinates: [[
-          [-79, 9], [-50, 1.5], [-35, -6], [-48, -26], [-67, -54.5], [-72, -35], [-81, -5], [-79, 9]
-        ]],
-      },
-    },
-    {
-      properties: { id: "australia", name: "大洋洲" },
-      geometry: {
-        type: "Polygon",
-        coordinates: [[
-          [114, -22], [131, -12], [142.5, -10.8], [153.5, -28], [149.5, -37.5], [125, -33.5], [114, -22]
-        ]],
-      },
-    },
+    _poly("eurasia", "欧亚大陆", [
+      [-9.5, 37], [-4.5, 48.4], [8.5, 57], [28, 71], [74, 72.5], [135, 71.5], [165, 68.5], [156, 51], [135, 44], [122, 31],
+      [114, 22.3], [103.8, 1.3], [89, 22], [77.5, 8.1], [67, 25], [45, 12.8], [35.5, 36.5], [13.5, 45.5], [-5.5, 36], [-9.5, 37],
+    ]),
+    _poly("japan", "日本列岛", [[130, 31.5], [135.5, 34.5], [139.8, 35.4], [145, 43.3], [141.5, 45.2], [138, 37.5], [130, 31.5]]),
+    _poly("africa", "非洲", [[-17.5, 14.7], [-5.8, 35.8], [32.5, 31.2], [51.2, 11.8], [35, -24], [18.4, -34.4], [9, 4], [-17.5, 14.7]]),
+    _poly("north_america", "北美洲", [[-165, 60], [-130, 70], [-65, 62], [-53, 47], [-81, 25], [-97, 19], [-117, 32.5], [-165, 60]]),
+    _poly("south_america", "南美洲", [[-79, 9], [-50, 1.5], [-35, -6], [-48, -26], [-67, -54.5], [-72, -35], [-81, -5], [-79, 9]]),
+    _poly("australia", "大洋洲", [[114, -22], [131, -12], [142.5, -10.8], [153.5, -28], [149.5, -37.5], [125, -33.5], [114, -22]]),
   ],
   cities: [
     { name: "苏黎世", lat: 47.3769, lng: 8.5417 },
@@ -137,6 +91,9 @@ export class MapTier0Canvas {
     this.callbacks = callbacks;
 
     this.geoData = FALLBACK_CONTINENTS;
+    this._hdLayers = { countries: null, rivers: null, lakes: null };
+    this._hdLoading = false;
+    this._hdLoadedPackId = "";
     this.state = null;
 
     // 视图摄像机参数（zoom < 4.8 为 3D 地球仪，>= 4.8 为 2.5D 城市微缩图）
@@ -157,6 +114,40 @@ export class MapTier0Canvas {
   setGeoData(geo) {
     if (geo && Array.isArray(geo.features) && geo.features.length) {
       this.geoData = geo;
+      if (geo.hd_pack?.installed && geo.hd_pack.layers) {
+        this._maybeLoadHdGeoPack(geo.hd_pack);
+      }
+    }
+  }
+
+  async _maybeLoadHdGeoPack(hdPack) {
+    const pid = String(hdPack?.pack_id || "pack_offline_geo_hd_v1");
+    if (this._hdLoading || this._hdLoadedPackId === pid || typeof fetch !== "function") return;
+    this._hdLoading = true;
+    const loadJson = async (url) => {
+      if (!url) return null;
+      try {
+        const res = await fetch(url, { credentials: "same-origin" });
+        if (!res.ok) return null;
+        const doc = await res.json();
+        return doc && Array.isArray(doc.features) ? doc.features : null;
+      } catch (_) {
+        return null;
+      }
+    };
+    try {
+      const L = hdPack.layers || {};
+      const [countries, lakes, rivers] = await Promise.all([
+        loadJson(L.countries?.url || L.coastline?.url),
+        loadJson(L.lakes?.url),
+        loadJson(L.rivers?.url),
+      ]);
+      if (countries?.length) this._hdLayers.countries = countries;
+      if (lakes?.length) this._hdLayers.lakes = lakes;
+      if (rivers?.length) this._hdLayers.rivers = rivers;
+      this._hdLoadedPackId = pid;
+    } finally {
+      this._hdLoading = false;
     }
   }
 
@@ -469,16 +460,8 @@ export class MapTier0Canvas {
       let started = false;
       for (let lng = -180; lng <= 180; lng += 6) {
         const p = this._projectGlobe(lat, lng, cx, cy, R);
-        if (p.visible) {
-          if (!started) {
-            ctx.moveTo(p.x, p.y);
-            started = true;
-          } else {
-            ctx.lineTo(p.x, p.y);
-          }
-        } else {
-          started = false;
-        }
+        if (p.visible) { if (!started) { ctx.moveTo(p.x, p.y); started = true; } else ctx.lineTo(p.x, p.y); }
+        else started = false;
       }
       ctx.stroke();
     }
@@ -487,52 +470,67 @@ export class MapTier0Canvas {
       let started = false;
       for (let lat = -84; lat <= 84; lat += 6) {
         const p = this._projectGlobe(lat, lng, cx, cy, R);
-        if (p.visible) {
-          if (!started) {
-            ctx.moveTo(p.x, p.y);
-            started = true;
-          } else {
-            ctx.lineTo(p.x, p.y);
-          }
-        } else {
-          started = false;
-        }
+        if (p.visible) { if (!started) { ctx.moveTo(p.x, p.y); started = true; } else ctx.lineTo(p.x, p.y); }
+        else started = false;
       }
       ctx.stroke();
     }
 
-    // 陆地多边形
-    const features = this.geoData?.features || [];
+    // 陆地多边形（优先使用已安装的 1:10m 高清拓展包，未安装时回退 110m Natural Earth）
+    const features = this._hdLayers.countries || this.geoData?.features || [];
+    const stride = this._hdLayers.countries ? (this.zoom < 2.4 ? 4 : this.zoom < 3.6 ? 2 : 1) : 1;
     ctx.fillStyle = pal.land;
     ctx.strokeStyle = pal.landStroke;
-    ctx.lineWidth = 1.1;
+    ctx.lineWidth = this._hdLayers.countries ? 0.85 : 1.1;
     for (const f of features) {
       const gType = f.geometry?.type;
-      const rings =
-        gType === "Polygon"
-          ? f.geometry.coordinates
-          : gType === "MultiPolygon"
-            ? f.geometry.coordinates.flat(1)
-            : [];
+      const rings = gType === "Polygon" ? f.geometry.coordinates : gType === "MultiPolygon" ? f.geometry.coordinates.flat(1) : [];
       for (const ring of rings) {
         ctx.beginPath();
         let anyVisible = false;
         let started = false;
-        for (const [lng, lat] of ring) {
+        for (let i = 0; i < ring.length; i += stride) {
+          const [lng, lat] = ring[i];
           const p = this._projectGlobe(lat, lng, cx, cy, R);
           if (p.depth > -0.18) {
             anyVisible = true;
-            if (!started) {
-              ctx.moveTo(p.x, p.y);
-              started = true;
-            } else {
-              ctx.lineTo(p.x, p.y);
-            }
+            if (!started) { ctx.moveTo(p.x, p.y); started = true; } else { ctx.lineTo(p.x, p.y); }
           }
         }
-        if (anyVisible) {
-          ctx.closePath();
-          ctx.fill();
+        if (anyVisible) { ctx.closePath(); ctx.fill(); ctx.stroke(); }
+      }
+    }
+    // 已安装 HD 拓展包时叠加 1:10m 湖泊与主要河流矢量层
+    if (this._hdLayers.lakes?.length) {
+      ctx.fillStyle = pal.ocean;
+      for (const f of this._hdLayers.lakes) {
+        const g = f.geometry;
+        const rings = g?.type === "Polygon" ? g.coordinates : g?.type === "MultiPolygon" ? g.coordinates.flat(1) : [];
+        for (const ring of rings) {
+          ctx.beginPath();
+          let any = false, started = false;
+          for (let i = 0; i < ring.length; i += stride) {
+            const p = this._projectGlobe(ring[i][1], ring[i][0], cx, cy, R);
+            if (p.depth > 0.02) { any = true; if (!started) { ctx.moveTo(p.x, p.y); started = true; } else ctx.lineTo(p.x, p.y); }
+          }
+          if (any) { ctx.closePath(); ctx.fill(); }
+        }
+      }
+    }
+    if (this._hdLayers.rivers?.length && this.zoom >= 1.8) {
+      ctx.strokeStyle = pal.ocean;
+      ctx.lineWidth = 0.7;
+      for (const f of this._hdLayers.rivers) {
+        const g = f.geometry;
+        const lines = g?.type === "LineString" ? [g.coordinates] : g?.type === "MultiLineString" ? g.coordinates : [];
+        for (const line of lines) {
+          ctx.beginPath();
+          let started = false;
+          for (let i = 0; i < line.length; i += stride) {
+            const p = this._projectGlobe(line[i][1], line[i][0], cx, cy, R);
+            if (p.depth > 0.05) { if (!started) { ctx.moveTo(p.x, p.y); started = true; } else ctx.lineTo(p.x, p.y); }
+            else started = false;
+          }
           ctx.stroke();
         }
       }

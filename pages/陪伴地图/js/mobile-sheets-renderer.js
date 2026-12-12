@@ -257,7 +257,7 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
         ctx.closeSheet();
         const worldLayer = document.getElementById("map-layer-world");
         if (worldLayer && !isCustom) {
-          import("./map-earth-tools.js?v=1.0.0")
+          import("./map-earth-tools.js?v=1.1.0")
             .then((m) => m?.openShortcutsModal?.(worldLayer, { onReplayTour: () => ctx.app?.replayOnboardingTour?.() }))
             .catch(() => ctx.app?.replayOnboardingTour?.());
         } else ctx.app?.replayOnboardingTour?.();
