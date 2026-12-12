@@ -969,8 +969,12 @@ class MapCompanionApiClient {
     return this.post("worldpack/import", payload);
   }
 
-  getOfflineGeo() {
-    return this.get("offline-geo");
+  getOfflineGeo(params = {}) {
+    return this.get("offline-geo", params);
+  }
+
+  confirmUserReturnedHome(payload = {}) {
+    return this.post("user/location/return-home", payload);
   }
 
   getOfflinePacks(params = {}) {

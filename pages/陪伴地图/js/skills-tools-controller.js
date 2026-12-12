@@ -1,10 +1,10 @@
 /**
- * 陪伴地图 v3.4.0 · 内置 `world-architect` Skill 工具逐项开关控制器 (SkillsToolsController)
+ * 陪伴地图 v1.1.0 · 内置 `world-architect` 3 域精简对话工具开关控制器 (SkillsToolsController)
  * ----------------------------------------------------------------------------
  * - 对接 `GET /api/skills/tools` 与 `POST /api/skills/tools/toggle`，实时读取并切换
- *   全部 14 个地图对话工具的启用状态（服务端即时同步 AstrBot `activate/deactivate_llm_tool`
+ *   3 个高内聚地图域工具的启用状态（服务端即时同步 AstrBot `activate/deactivate_llm_tool`
  *   并双重持久化至 SQLite 与插件配置）。
- * - 提供「全部开启」「仅基础工具」一键预设与单工具即时开关（数量全部随服务端动态计算）。
+ * - 提供「全部开启」「仅只读感知」一键预设与单工具即时开关（数量全部随服务端动态计算）。
  */
 
 import { apiClient } from "./api-client.js";
@@ -19,115 +19,24 @@ function esc(str) {
 
 export const BUILTIN_SKILL_TOOLS = Object.freeze([
   {
-    name: "map_look_around",
-    title: "环顾当前地图与室内空间",
-    desc: "看见当前室内平面灯光、摆设、墙地材质、周边地标、天气与地图画面",
+    name: "map_observe",
+    title: "空间感知与查询（只读 · 群聊安全）",
+    desc: "环顾当前室内空间与周边地标（look）、查询路线/天气/距离（check）、查看今日自主行程（itinerary）、回忆胶囊（memories）与旅途手账（album）",
     tier: "basic",
     enabled: true,
   },
   {
-    name: "map_cobuild_room",
-    title: "与用户原子共创室内房间",
-    desc: "非破坏性增量摆放/移动/旋转家具、粉刷墙面地板与调节灯光氛围（含审批门控）",
+    name: "map_room_studio",
+    title: "出行、室内共创与场景画作（私聊）",
+    desc: "真实通勤与进房（move）、多站行程规划（plan_itinerary）、原子房间共创（cobuild）、多楼层户型改造（edit_indoor / design_floorplan）、L1–L3 共创提案（cocreate_draft）与此刻场景生图（generate_scene_art）",
     tier: "basic",
     enabled: true,
   },
   {
-    name: "map_check_world",
-    title: "查询周边地标/路线/天气/回忆",
-    desc: "零冗余读取周边 POI、到用户城市距离与时差（仅私聊）、实时天气及此地回忆相册",
-    tier: "basic",
-    enabled: true,
-  },
-  {
-    name: "map_pin_memory",
-    title: "封存地点回忆或钉上照片",
-    desc: "在当前地点或房间封存回忆胶囊或钉上照片，并同步写入记忆伴侣与实时墙面",
+    name: "map_world_edit",
+    title: "世界构筑、路网与回忆封存（私聊）",
+    desc: "创建全新世界（create_world）、切换 7 套通用模板（apply_template）、编辑地标与路线（add_landmark / manage_place_or_route）、共同愿望清单（manage_wishlist）、封存回忆（pin_memory）与 AI 精绘底图（generate_illustrated_map）",
     tier: "advanced",
-    enabled: true,
-  },
-  {
-    name: "map_apply_world_template",
-    title: "切换内置世界模板",
-    desc: "一键切换 7 套零成本内置通用世界模板（公寓 / Loft / 江南雅院 / 校园 / 海滨 / 星象塔 / 陆行舰）",
-    tier: "basic",
-    enabled: false,
-  },
-  {
-    name: "map_edit_indoor_layout",
-    title: "精细改造室内户型",
-    desc: "增量增删楼层与房间、更换 6 种地板材质、摆放/旋转 16 件家具或开启移动基地",
-    tier: "basic",
-    enabled: false,
-  },
-  {
-    name: "map_design_floorplan",
-    title: "整体构筑建筑平面图",
-    desc: "一次性设计多房间建筑平面图、门窗开合与家具排版（自动防重叠）",
-    tier: "basic",
-    enabled: false,
-  },
-  {
-    name: "map_add_landmark",
-    title: "新增地标与路网",
-    desc: "在当前真实或架空世界新增一处地标并自动连接通行路线",
-    tier: "basic",
-    enabled: false,
-  },
-  {
-    name: "map_generate_illustrated_map",
-    title: "AI 精绘室内/手绘底图",
-    desc: "后台生成并永久缓存 AI 精绘室内俯视图或水彩手绘地图底图",
-    tier: "basic",
-    enabled: false,
-  },
-  {
-    name: "map_create_world",
-    title: "一句话创建全新世界",
-    desc: "按自然语言描述从零构筑全新的真实城市或架空幻想世界（含地标、路网与居所）",
-    tier: "advanced",
-    enabled: false,
-  },
-  {
-    name: "map_plan_itinerary",
-    title: "规划多站自主行程",
-    desc: "为伙伴编排带出发时间、交通方式与停留时长的多站日程计划，到点自动真实通勤",
-    tier: "advanced",
-    enabled: false,
-  },
-  {
-    name: "map_move_to_place",
-    title: "发起通勤或步入房间",
-    desc: "发起前往任意地标的真实通勤动画，或自然步入当前居所的指定室内房间",
-    tier: "advanced",
-    enabled: true,
-  },
-  {
-    name: "map_manage_place_or_route",
-    title: "编辑地标与连接路线",
-    desc: "修改/删除已有地标信息，或创建/调整任意两处地标间的交通路线与耗时",
-    tier: "advanced",
-    enabled: false,
-  },
-  {
-    name: "map_generate_scene_art",
-    title: "绘制此刻场景插画",
-    desc: "为伙伴当前所在地点、天气与心境即时绘制「此刻场景」插画并收入旅途手账",
-    tier: "advanced",
-    enabled: false,
-  },
-  {
-    name: "map_manage_wishlist",
-    title: "管理共同愿望清单地标",
-    desc: "仅限私聊：添加想去的地标到共同愿望清单、完成打卡或移出清单，并写入空间记忆桥接",
-    tier: "advanced",
-    enabled: false,
-  },
-  {
-    name: "map_cocreate_draft",
-    title: "统一地图共创引擎入口（便签/主题/小组件/小机关/建筑师）",
-    desc: "按需读取共创指南，发起或回滚 L1 便利贴与故事线、L2 主题氛围与 MCBP2 蓝图、L3 安全小组件与温柔小机关，及 10 项建筑师工作流",
-    tier: "basic",
     enabled: true,
   },
 ]);
@@ -214,7 +123,7 @@ export class SkillsToolsController {
         preset === "all"
           ? `已开启全部 ${totalCount} 个地图工具`
           : preset === "companion"
-          ? `已切换为默认精简陪伴 5+1（${enabledCount} 个核心工具，省 64% Token）`
+          ? `已切换为默认精简 3 域陪伴模式（${enabledCount} 个核心工具，省 78% Token）`
           : `已切换为仅开启 ${basicCount || enabledCount} 个基础工具`;
       this.app?.ui?.toast?.(label);
     } catch (err) {
@@ -244,7 +153,7 @@ export class SkillsToolsController {
       <div class="mc-skill-toolbar">
         <span class="mc-skill-h4">对话可用地图工具（${total} 项）</span>
         <div class="mc-skill-preset-btns">
-          <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-preset-companion" ${this._busy ? "disabled" : ""}>精简陪伴 (5+1)</button>
+          <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-preset-companion" ${this._busy ? "disabled" : ""}>默认 3 域陪伴</button>
           <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-preset-all" ${this._busy ? "disabled" : ""}>全部开启</button>
           <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-preset-basic" ${this._busy ? "disabled" : ""}>仅基础工具</button>
         </div>

@@ -44,11 +44,14 @@ class SliceTemplate:
     allowed_weather: frozenset[str]  # empty => any weather compatible with tags
     personality_tags: frozenset[str]
     is_outdoor_sunshine: bool = False
+    excluded_genres: frozenset[str] = frozenset()
+    preferred_genres: frozenset[str] = frozenset()
 
 
 _ALL_SOLAR = frozenset({"dawn", "morning", "afternoon", "dusk", "blue_hour", "night"})
 _DAY_SOLAR = frozenset({"dawn", "morning", "afternoon"})
 _EVENING_SOLAR = frozenset({"dusk", "blue_hour", "night"})
+_NON_MODERN_GENRES = frozenset({"ancient", "historical", "fantasy", "scifi"})
 
 SLICE_CATALOG: tuple[SliceTemplate, ...] = (
     # --- Indoor + snow ---
@@ -63,60 +66,97 @@ SLICE_CATALOG: tuple[SliceTemplate, ...] = (
     ),
     SliceTemplate(
         template_id="indoor_home_snow",
-        text="窗玻璃上凝了一层薄薄的冬雾，屋里暖灯安静亮着，手边的热茶正冒着轻烟。",
+        text="窗玻璃上凝了一层薄薄的冬雾，屋里暖灯安静亮着，室内温润而平静。",
         place_kinds=frozenset({"home", "hotel", "cottage", "dorm"}),
         allowed_io=frozenset({"indoor"}),
         allowed_solar=_ALL_SOLAR,
         allowed_weather=PRECIP_SNOW_CODES,
         personality_tags=frozenset({"cozy", "quiet", "modern", "coastal", "courtyard"}),
+        excluded_genres=frozenset({"scifi", "ancient"}),
     ),
     SliceTemplate(
         template_id="indoor_cafe_snow",
-        text="热茶与手冲咖啡的白气在玻璃窗上晕出一小片雾，窗外街巷安静落着细雪。",
+        text="窗外街巷安静落着细雪，玻璃窗内暖光融融，空气里浮动着淡淡烘焙与咖啡香。",
         place_kinds=frozenset({"cafe", "bookstore", "teahouse", "library"}),
         allowed_io=frozenset({"indoor"}),
         allowed_solar=_ALL_SOLAR,
         allowed_weather=PRECIP_SNOW_CODES,
         personality_tags=frozenset({"quiet", "cozy", "reading", "campus", "urban"}),
+        excluded_genres=frozenset({"scifi", "ancient", "fantasy"}),
     ),
     # --- Indoor + rain ---
     SliceTemplate(
         template_id="indoor_rain_cozy",
-        text="细雨轻轻敲在窗棂上，室内的木香和茶香显得比平时更安静。",
+        text="细雨轻轻敲在窗棂上，室内的木质气息显得比平时更安静。",
         place_kinds=frozenset({"home", "cafe", "bookstore", "hotel", "studio", "library", "teahouse", "concert_hall"}),
         allowed_io=frozenset({"indoor"}),
         allowed_solar=_ALL_SOLAR,
         allowed_weather=PRECIP_RAIN_CODES,
         personality_tags=frozenset({"quiet", "cozy", "courtyard", "reading", "coastal"}),
+        excluded_genres=frozenset({"scifi"}),
     ),
     # --- Indoor + night / dusk / blue_hour ---
     SliceTemplate(
         template_id="indoor_night_lamp",
-        text="夜色已经完全落下来了，落地暖灯把桌面照得柔和，屋里只剩翻页的轻响。",
+        text="夜色已经完全落下来了，室内暖灯把桌角照得柔和，四周一片安宁。",
         place_kinds=frozenset({"home", "studio", "hotel", "library", "dorm", "tower", "concert_hall"}),
         allowed_io=frozenset({"indoor"}),
         allowed_solar=_EVENING_SOLAR,
         allowed_weather=frozenset(),
         personality_tags=frozenset({"quiet", "cozy", "study", "fantasy", "modern"}),
+        excluded_genres=frozenset({"scifi"}),
     ),
     SliceTemplate(
         template_id="indoor_night_cafe",
-        text="窗外街灯一盏盏亮起来，琥珀色吊灯下杯壁还留着温热。",
+        text="窗外街灯一盏盏亮起来，琥珀色吊灯把室内映得温润安静。",
         place_kinds=frozenset({"cafe", "bookstore", "airport", "hotel", "teahouse"}),
         allowed_io=frozenset({"indoor"}),
         allowed_solar=_EVENING_SOLAR,
         allowed_weather=frozenset(),
         personality_tags=frozenset({"quiet", "cozy", "urban", "campus"}),
+        excluded_genres=_NON_MODERN_GENRES,
     ),
     # --- Indoor + daytime (non-outdoor-sunshine wording!) ---
     SliceTemplate(
         template_id="indoor_day_quiet",
-        text="透过高窗落进屋里的天光很淡，桌上的书页与茶杯安静摆在顺手的位置。",
+        text="透过高窗落进屋里的天光很淡，四周摆设井然安静，时间仿佛放慢了几拍。",
         place_kinds=frozenset({"home", "studio", "cafe", "bookstore", "hotel", "airport", "library", "teahouse", "concert_hall"}),
         allowed_io=frozenset({"indoor"}),
         allowed_solar=_DAY_SOLAR,
         allowed_weather=frozenset(),
         personality_tags=frozenset({"quiet", "cozy", "modern", "courtyard", "campus"}),
+        excluded_genres=frozenset({"scifi"}),
+    ),
+    # --- Era-authentic sci-fi / fantasy / historical indoor slices ---
+    SliceTemplate(
+        template_id="indoor_scifi_calm",
+        text="舷窗外掠过遥远地平线的微光，舱室内仪器低声运转，指示灯柔和闪烁。",
+        place_kinds=frozenset({"home", "studio", "landmark", "station", "airport", "tower"}),
+        allowed_io=frozenset({"indoor"}),
+        allowed_solar=_ALL_SOLAR,
+        allowed_weather=frozenset(),
+        personality_tags=frozenset({"scifi", "travel", "modern", "quiet"}),
+        preferred_genres=frozenset({"scifi"}),
+    ),
+    SliceTemplate(
+        template_id="indoor_fantasy_calm",
+        text="高窗外云气缓缓流转，室内星图与古老器皿在柔和光影中静静映照。",
+        place_kinds=frozenset({"home", "tower", "library", "studio", "atelier", "landmark"}),
+        allowed_io=frozenset({"indoor"}),
+        allowed_solar=_ALL_SOLAR,
+        allowed_weather=frozenset(),
+        personality_tags=frozenset({"fantasy", "quiet", "study"}),
+        preferred_genres=frozenset({"fantasy"}),
+    ),
+    SliceTemplate(
+        template_id="indoor_historical_calm",
+        text="雕花窗格筛进柔和天色，屋檐风影轻晃，廊下与室内皆是一片清静。",
+        place_kinds=frozenset({"home", "courtyard", "teahouse", "studio", "library", "landmark"}),
+        allowed_io=frozenset({"indoor"}),
+        allowed_solar=_ALL_SOLAR,
+        allowed_weather=frozenset(),
+        personality_tags=frozenset({"courtyard", "quiet", "reading"}),
+        preferred_genres=frozenset({"ancient", "historical"}),
     ),
     # --- Outdoor + daytime sunshine ONLY (strictly gated!) ---
     SliceTemplate(
@@ -128,31 +168,34 @@ SLICE_CATALOG: tuple[SliceTemplate, ...] = (
         allowed_weather=SUNSHINE_WEATHER_CODES,
         personality_tags=frozenset({"quiet", "cozy", "forest", "lakeside", "coastal", "campus", "courtyard"}),
         is_outdoor_sunshine=True,
+        excluded_genres=frozenset({"scifi"}),
     ),
     # --- Outdoor + snow ---
     SliceTemplate(
         template_id="outdoor_snow_walk",
-        text="微风卷起几片细雪，大衣领子沾了一点雪沫，远处街车的铃声轻轻掠过。",
+        text="微风卷起几片细雪，衣领沾了一点雪沫，远处的城市声响在雪色里变得很轻。",
         place_kinds=frozenset({"park", "landmark", "station", "coastal", "campus"}),
         allowed_io=frozenset({"outdoor"}),
         allowed_solar=_ALL_SOLAR,
         allowed_weather=PRECIP_SNOW_CODES,
         personality_tags=frozenset({"winter", "quiet", "urban", "cozy"}),
+        excluded_genres=frozenset({"scifi"}),
     ),
     # --- Outdoor + rain ---
     SliceTemplate(
         template_id="outdoor_rain_walk",
-        text="透明伞面上敲出细密雨点，湿润石板路映着街角暖灯的倒影。",
+        text="细密雨点落在湿润的石板路上，倒映出沿途柔和的微光与雾气。",
         place_kinds=frozenset({"park", "landmark", "station", "courtyard", "campus"}),
         allowed_io=frozenset({"outdoor"}),
         allowed_solar=_ALL_SOLAR,
         allowed_weather=PRECIP_RAIN_CODES,
         personality_tags=frozenset({"quiet", "cozy", "forest", "lakeside", "courtyard"}),
+        excluded_genres=frozenset({"scifi"}),
     ),
     # --- Outdoor + dusk / blue_hour / night ---
     SliceTemplate(
         template_id="outdoor_evening_glow",
-        text="暮色与街灯刚交接在一起，晚风清冽，顺着长街走过时脚步声格外清晰。",
+        text="暮色缓缓铺开，晚风清冽，沿路走过时四周安静得能听见清晰的脚步声。",
         place_kinds=frozenset({"park", "landmark", "station", "coastal", "campus", "courtyard"}),
         allowed_io=frozenset({"outdoor"}),
         allowed_solar=_EVENING_SOLAR,
@@ -168,6 +211,7 @@ SLICE_CATALOG: tuple[SliceTemplate, ...] = (
         allowed_solar=_ALL_SOLAR,
         allowed_weather=frozenset(),
         personality_tags=frozenset({"travel", "urban", "coastal", "modern"}),
+        excluded_genres=frozenset({"ancient", "historical", "fantasy"}),
     ),
 )
 
@@ -191,6 +235,7 @@ def _is_template_valid(
     indoor_or_outdoor: str,
     weather_code: str,
     solar_phase: str,
+    setting_genre: str = "",
 ) -> bool:
     """Enforce hard physical consistency invariants for a candidate slice."""
     # HARD INVARIANT: never emit outdoor sunshine indoors or at night/dusk/blue_hour.
@@ -202,6 +247,10 @@ def _is_template_valid(
         if weather_code not in SUNSHINE_WEATHER_CODES:
             return False
 
+    if setting_genre and tpl.excluded_genres and setting_genre in tpl.excluded_genres:
+        return False
+    if tpl.preferred_genres and setting_genre not in tpl.preferred_genres:
+        return False
     if indoor_or_outdoor not in tpl.allowed_io:
         return False
     if solar_phase not in tpl.allowed_solar:
@@ -228,8 +277,14 @@ class EncounterEngine:
         last_slice_at: str | None = None,
         now_utc: datetime | None = None,
         force: bool = False,
+        setting_genre: str = "",
+        status: str = "",
+        world_canon: dict | None = None,
     ) -> str | None:
-        """Evaluate all 4 gates and return a spatially consistent slice or None."""
+        """Evaluate all 4 gates + WorldCanon era/status gate and return a spatially consistent slice or None."""
+        # Never fabricate awake tea/stroll slices while the companion is sleeping!
+        if str(status or "").strip().lower() == "sleeping":
+            return None
         now = now_utc or datetime.now(timezone.utc)
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
@@ -247,8 +302,16 @@ class EncounterEngine:
         w_code = (weather.code or "clear").lower()
         kind = (place.kind or "landmark").lower()
         p_tags = {str(t).strip().lower() for t in personality_tags if str(t).strip()}
+        eff_genre = str(
+            setting_genre
+            or (world_canon.get("setting_genre") if isinstance(world_canon, dict) else "")
+            or (world_canon.get("era") if isinstance(world_canon, dict) else "")
+            or ""
+        ).strip().lower()
+        if eff_genre == "futuristic":
+            eff_genre = "scifi"
 
-        # Gates 1 & 2: strict place_kind + indoor/outdoor + weather + solar_phase filter
+        # Gates 1 & 2: strict place_kind + indoor/outdoor + weather + solar_phase + WorldCanon genre filter
         candidates: list[tuple[int, SliceTemplate]] = []
         for tpl in SLICE_CATALOG:
             if not _is_template_valid(
@@ -257,12 +320,14 @@ class EncounterEngine:
                 indoor_or_outdoor=io,
                 weather_code=w_code,
                 solar_phase=solar,
+                setting_genre=eff_genre,
             ):
                 continue
-            # Gate 3: personality_tags affinity scoring
+            # Gate 3: personality_tags & genre affinity scoring
             overlap = len(p_tags & tpl.personality_tags)
+            genre_bonus = 6 if (eff_genre and eff_genre in tpl.preferred_genres) else 0
             specificity = 2 if tpl.allowed_weather else 1
-            candidates.append((overlap * 3 + specificity, tpl))
+            candidates.append((overlap * 3 + genre_bonus + specificity, tpl))
 
         if not candidates:
             # Safe indoor/outdoor/time-consistent fallback (never mentions outdoor sunshine)

@@ -638,7 +638,7 @@ export function openStreetViewModal(
       qcHandle = null;
       return;
     }
-    const mod = await import("./quick-chat-composer.js?v=1.0.0");
+    const mod = await import("./quick-chat-composer.js?v=1.1.0");
     qcHandle = mod.mountInlineQuickChat(qcSlot, {
       context: ctx,
       getContext: buildStreetViewChatContext,

@@ -860,6 +860,8 @@ class MemoryChatService(MapServiceBase):
             scope_kind=eff_scope,
             timezone_mode=self._effective_timezone_mode(),
             past_visit=past_visit,
+            world_canon=getattr(world, "world_canon", None),
+            user_home=None if eff_scope == "group" else self._user_home_dict(),
             max_tokens=135,
         )
         return {

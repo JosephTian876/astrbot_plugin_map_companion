@@ -664,10 +664,11 @@ class TestV23OverhaulBackendAndHttp(AioHTTPTestCase):
         self.assertEqual(r_del_fl.status, 200)
         self.assertEqual(len((await r_del_fl.json())["data"]["indoor_space"]["floors"]), orig_floor_count)
 
-        # 3. Verify updated world-architect SKILL.md covers v2.3.0 capabilities
+        # 3. Verify updated world-architect SKILL.md covers 3-domain indoor capabilities
         skill_text = (ROOT / "skills" / "world-architect" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("mobile_ark", skill_text)
-        self.assertIn("map_edit_indoor_layout", skill_text)
+        self.assertIn("map_room_studio", skill_text)
+        self.assertIn("edit_indoor", skill_text)
         self.assertIn("companion_present", skill_text)
 
 

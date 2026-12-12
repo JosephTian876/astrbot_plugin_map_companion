@@ -602,3 +602,133 @@ export function parseDeepLinkObject(obj) {
     hasTarget: Boolean(worldId || placeId || placeName || roomId || memoryId || view),
   };
 }
+
+export function computeDreamCardLayoutMetrics({
+  stageRect,
+  footerRect = null,
+  svgBoxRect = null,
+  fitBtnRect = null,
+  isMobile = false,
+  gapPx = 10,
+} = {}) {
+  if (!stageRect || !(stageRect.height > 0)) return null;
+  const leftInset = isMobile ? 10 : 16;
+  const hasFooter = Boolean(footerRect && footerRect.height > 0);
+  const footerInset = hasFooter ? Math.max(0, stageRect.bottom - footerRect.top) : 0;
+  let bottomOffset = hasFooter
+    ? Math.ceil(footerInset) + gapPx
+    : (isMobile ? 132 : 84);
+  let maxWidth = Math.max(180, Math.floor((stageRect.width || 0) - leftInset * 2));
+  if (isMobile && fitBtnRect && fitBtnRect.width > 0) {
+    const besideFit = Math.floor(fitBtnRect.left - stageRect.left - leftInset - gapPx);
+    if (besideFit >= 200) {
+      maxWidth = Math.min(maxWidth, besideFit);
+    } else if (fitBtnRect.height > 0) {
+      const aboveFit = Math.ceil(Math.max(0, stageRect.bottom - fitBtnRect.top)) + gapPx;
+      bottomOffset = Math.max(bottomOffset, aboveFit);
+    }
+  }
+  const topBound = svgBoxRect && svgBoxRect.height > 0
+    ? Math.max(stageRect.top, svgBoxRect.top) + gapPx
+    : stageRect.top + gapPx;
+  const availableH = Math.floor((stageRect.bottom - bottomOffset) - topBound);
+  const maxHeight = Math.max(72, Math.min(availableH, isMobile ? 220 : 280));
+  return { bottomOffset, maxHeight, maxWidth };
+}
+
+export function createDreamCardLayoutManager({ win = typeof window !== "undefined" ? window : null } = {}) {
+  let resizeObs = null;
+  let observedFooter = null;
+  let observedSvgBox = null;
+  let mutObs = null;
+  let rafId = 0;
+  let activeStage = null;
+
+  const apply = (stageBody = activeStage) => {
+    if (!stageBody || typeof document === "undefined") return;
+    const card = stageBody.querySelector?.("#indoor-last-dream-card") || document.getElementById("indoor-last-dream-card");
+    if (!card || card.hidden || typeof stageBody.getBoundingClientRect !== "function") return;
+    const stageRect = stageBody.getBoundingClientRect();
+    if (!stageRect || !(stageRect.height > 0)) return;
+    const footerEl = stageBody.querySelector?.(".mc-indoor-footer") || null;
+    const svgBoxEl = stageBody.querySelector?.(".mc-indoor-svg-box") || null;
+    const fitBtnEl = stageBody.querySelector?.("#btn-m-indoor-fit") || null;
+    const docEl = document.documentElement;
+    const isMobile = Boolean(
+      docEl?.classList?.contains?.("mc-mobile-ui") ||
+      docEl?.dataset?.embed === "android" ||
+      (win?.innerWidth && win.innerWidth <= 640)
+    );
+    const metrics = computeDreamCardLayoutMetrics({
+      stageRect,
+      footerRect: footerEl?.getBoundingClientRect?.() || null,
+      svgBoxRect: svgBoxEl?.getBoundingClientRect?.() || null,
+      fitBtnRect: fitBtnEl && !fitBtnEl.hidden ? (fitBtnEl.getBoundingClientRect?.() || null) : null,
+      isMobile,
+    });
+    if (!metrics) return;
+    card.style?.setProperty?.("--mc-dream-bottom-offset", `${metrics.bottomOffset}px`);
+    card.style?.setProperty?.("--mc-dream-max-height", `${metrics.maxHeight}px`);
+    if (isMobile) card.style?.setProperty?.("--mc-dream-max-width", `${metrics.maxWidth}px`);
+    else card.style?.removeProperty?.("--mc-dream-max-width");
+  };
+
+  const schedule = (stageBody = activeStage) => {
+    if (!stageBody || typeof stageBody.getBoundingClientRect !== "function") return;
+    activeStage = stageBody;
+    const run = () => { rafId = 0; apply(stageBody); };
+    if (typeof win?.requestAnimationFrame === "function") {
+      if (rafId) return;
+      rafId = win.requestAnimationFrame(run);
+    } else {
+      run();
+    }
+  };
+
+  const observe = (stageBody) => {
+    if (!stageBody) return;
+    activeStage = stageBody;
+    if (typeof ResizeObserver !== "undefined") {
+      if (!resizeObs) {
+        resizeObs = new ResizeObserver(() => schedule(stageBody));
+        try { resizeObs.observe(stageBody); } catch (_) {}
+      }
+      const footerEl = stageBody.querySelector?.(".mc-indoor-footer") || null;
+      if (footerEl && footerEl !== observedFooter) {
+        if (observedFooter) { try { resizeObs.unobserve(observedFooter); } catch (_) {} }
+        try { resizeObs.observe(footerEl); } catch (_) {}
+        observedFooter = footerEl;
+      }
+      const svgBoxEl = stageBody.querySelector?.(".mc-indoor-svg-box") || null;
+      if (svgBoxEl && svgBoxEl !== observedSvgBox) {
+        if (observedSvgBox) { try { resizeObs.unobserve(observedSvgBox); } catch (_) {} }
+        try { resizeObs.observe(svgBoxEl); } catch (_) {}
+        observedSvgBox = svgBoxEl;
+      }
+    }
+    if (!mutObs && typeof MutationObserver !== "undefined") {
+      const rootEl = stageBody.querySelector?.("#indoor-renderer-root") || stageBody;
+      mutObs = new MutationObserver(() => { observe(stageBody); schedule(stageBody); });
+      try { mutObs.observe(rootEl, { childList: true }); } catch (_) {}
+    }
+    schedule(stageBody);
+  };
+
+  const onResize = () => { if (activeStage) schedule(activeStage); };
+  win?.addEventListener?.("resize", onResize);
+
+  const destroy = () => {
+    win?.removeEventListener?.("resize", onResize);
+    if (rafId && typeof win?.cancelAnimationFrame === "function") {
+      try { win.cancelAnimationFrame(rafId); } catch (_) {}
+    }
+    rafId = 0;
+    if (resizeObs) { try { resizeObs.disconnect(); } catch (_) {} resizeObs = null; }
+    observedFooter = null;
+    observedSvgBox = null;
+    if (mutObs) { try { mutObs.disconnect(); } catch (_) {} mutObs = null; }
+    activeStage = null;
+  };
+
+  return { observe, schedule, destroy };
+}

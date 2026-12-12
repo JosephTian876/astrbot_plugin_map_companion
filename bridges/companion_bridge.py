@@ -121,6 +121,11 @@ _GROUP_FORBIDDEN_CONTEXT_KEYS: frozenset[str] = frozenset({
     "distance_to_user_km",
     "distance_km",
     "user_city",
+    "user_home_city",
+    "user_stay_mode",
+    "stay_mode",
+    "home_base",
+    "current_presence",
     "co_present",
     "timezone_diff_hours",
     "tz_diff_h",
@@ -151,6 +156,7 @@ _GROUP_ALLOWED_PROMPT_KEYS: frozenset[str] = frozenset({
     "scenery",
     "recent_slice",
     "nearby",
+    "pets",
     "anti_spoiler",
 })
 
@@ -510,12 +516,14 @@ class CompanionBridge:
         service: MapCompanionService,
         *,
         plugin: object | None = None,
+        astrbot_context: Any | None = None,
         is_enabled_fn: Callable[[], bool] | None = None,
         is_ready_fn: Callable[[], bool] | None = None,
         scene_art_bridge: Any | None = None,
     ) -> None:
         self.service = service
         self._plugin = plugin
+        self._astrbot_context: Any | None = astrbot_context or getattr(plugin, "context", None)
         self._is_enabled_fn = is_enabled_fn or (lambda: bool(service.config.get("enabled", True)))
         self._is_ready_fn = is_ready_fn or (lambda: True)
         self._scene_art_bridge: Any | None = scene_art_bridge
@@ -1559,6 +1567,69 @@ class CompanionBridge:
                 except Exception as exc:
                     logger.debug("%s skipped: %s", listen_hint.name, exc)
 
+    def _probe_astrbot_native_persona(self) -> tuple[str, str]:
+        """Read-only synchronous probe of AstrBot's native ``context.persona_mgr`` for standalone mode."""
+        ctx = self._astrbot_context or getattr(self._plugin, "context", None)
+        if ctx is None:
+            return "", ""
+        pmgr = getattr(ctx, "persona_mgr", None)
+        if pmgr is None:
+            return "", ""
+
+        def _extract_entry(entry: Any) -> tuple[str, str]:
+            if entry is None:
+                return "", ""
+            if isinstance(entry, Mapping):
+                nm = str(entry.get("name") or entry.get("persona_id") or "").strip()
+                pr = str(entry.get("prompt") or entry.get("system_prompt") or "").strip()
+                return nm, pr
+            nm = str(getattr(entry, "persona_id", "") or getattr(entry, "name", "") or "").strip()
+            pr = str(getattr(entry, "system_prompt", "") or getattr(entry, "prompt", "") or "").strip()
+            return nm, pr
+
+        candidates: list[Any] = []
+        default_id = str(getattr(pmgr, "default_persona", "") or "").strip()
+        getter = getattr(pmgr, "get_persona_v3_by_id", None)
+        if default_id and callable(getter):
+            try:
+                candidates.append(getter(default_id))
+            except Exception:
+                pass
+        for attr in ("selected_default_persona_v3", "selected_default_persona"):
+            val = getattr(pmgr, attr, None)
+            if val is not None:
+                candidates.append(val)
+        for list_attr in ("personas_v3", "personas"):
+            items = getattr(pmgr, list_attr, None)
+            if isinstance(items, (list, tuple)):
+                if default_id:
+                    for it in items:
+                        nm, _ = _extract_entry(it)
+                        if nm == default_id:
+                            candidates.append(it)
+                for it in items:
+                    nm, _ = _extract_entry(it)
+                    if nm and nm.lower() != "default":
+                        candidates.append(it)
+                candidates.extend(items[:2])
+
+        best_name, best_prompt = "", ""
+        generic_default_prompt = "you are a helpful and friendly assistant."
+        for cand in candidates:
+            nm, pr = _extract_entry(cand)
+            if not nm and not pr:
+                continue
+            is_generic_name = nm.lower() in ("", "default")
+            is_generic_prompt = pr.lower().strip() == generic_default_prompt
+            if not is_generic_name and pr and not is_generic_prompt:
+                return nm[:48], pr[:4000]
+            if not best_prompt and pr and not is_generic_prompt:
+                best_name = "" if is_generic_name else nm[:48]
+                best_prompt = pr[:4000]
+            elif not best_name and not is_generic_name:
+                best_name = nm[:48]
+        return best_name, best_prompt
+
     def get_connected_role_profile(self) -> dict[str, Any]:
         """Dynamically pull connected character's name, persona, city & private-chat binding."""
         api = self._host_api or discover_private_companion_api()
@@ -1573,6 +1644,8 @@ class CompanionBridge:
                 return copy.deepcopy(cached[3])
         profile: dict[str, Any] = {
             "connected": bool(self.is_connected or api is not None),
+            "native_persona_available": False,
+            "persona_source": "private_companion" if (self.is_connected or api is not None) else "default",
             "role_id": "",
             "role_name": "",
             "persona_text": "",
@@ -1587,6 +1660,13 @@ class CompanionBridge:
             },
         }
         if api is None:
+            native_name, native_prompt = self._probe_astrbot_native_persona()
+            if native_name or native_prompt:
+                profile["role_name"] = native_name
+                profile["persona_text"] = native_prompt
+                profile["persona"] = native_prompt
+                profile["native_persona_available"] = True
+                profile["persona_source"] = "astrbot_native_persona"
             return profile
 
         def _norm_tz_mode(raw: Any) -> str:
@@ -3129,6 +3209,8 @@ class CompanionBridge:
             scope_kind=scope_kind,
             timezone_mode=tz_mode,
             past_visit=past_visit_hint,
+            world_canon=getattr(world, "world_canon", None),
+            user_home=None if is_group else self.service._user_home_dict(),
             max_tokens=prompt_max_tokens,
         )
         prompt_ctx = self._filter_prompt_context_for_scope(
@@ -3868,6 +3950,46 @@ class CompanionBridge:
         except Exception as exc:
             logger.debug("private_companion task_model_route(%s) skipped: %s", route_kind, exc)
         return {"connected": bool(self.is_connected), "kind": route_kind, "provider": "", "fallback": ""}
+
+    def push_mobile_event(
+        self,
+        event_type: str,
+        data: Mapping[str, Any],
+        *,
+        user_id: str = "",
+        namespace: str = "map",
+    ) -> int:
+        """Push live map state updates onto ``private_companion`` mobile ``/events/ws`` as ``ext.map.<event>``."""
+        api = self._host_api or discover_private_companion_api()
+        if api is None:
+            return 0
+        ev = str(event_type or "").strip().lower()
+        if not ev or not isinstance(data, Mapping):
+            return 0
+        caps = self._peer(api)
+        pusher = caps.get("push_mobile_event") if caps is not None else None
+        if pusher is None:
+            raw_fn = getattr(api, "push_mobile_event", None)
+            if not callable(raw_fn):
+                return 0
+        uid = str(user_id or data.get("scope_user_id") or "").strip()
+        if not uid:
+            ids = self._identity_kwargs(api)
+            uid = str(ids.get("user_id") or self._resolved_user_id or "").strip()
+        if not uid:
+            uid = "*"
+        payload = {k: v for k, v in data.items() if k != "scope_user_id"}
+        try:
+            if pusher is not None and pusher.can_call(uid, namespace, ev, payload):
+                res = pusher.call(uid, namespace, ev, payload)
+                return int(res or 0) if not inspect.isawaitable(res) else 0
+            raw_fn = getattr(api, "push_mobile_event", None)
+            if callable(raw_fn):
+                res = raw_fn(uid, namespace, ev, payload)
+                return int(res or 0) if not inspect.isawaitable(res) else 0
+        except Exception as exc:
+            logger.debug("push_mobile_event(%s, %s) skipped: %s", namespace, ev, exc)
+        return 0
 
     async def notify_host_presence_interaction(self, **event: Any) -> bool:
         """One-way presence notification to ``private_companion`` via CEP v1 event bus.
@@ -4801,7 +4923,7 @@ class CompanionBridge:
         *,
         host_api: Any | None = None,
     ) -> dict[str, Any]:
-        """Route active-chat ``map_generate_scene_art(send_to_user=True)`` through ``private_companion``'s delivery & review gate.
+        """Route active-chat ``map_room_studio(action="generate_scene_art", send_to_user=True)`` through ``private_companion``'s delivery & review gate.
 
         Prefers CEP v1 minimal primitive ``submit_extension_media_moment(payload, mode="active_chat")``
         and falls back cleanly to legacy ``deliver_world_photo_to_user``.

@@ -54,7 +54,11 @@ import {
   ALL_FURNITURE_TYPES,
   FURNITURE_LIBRARY_TYPES,
   FURNITURE_VARIANTS,
+  FURNITURE_Z_LAYERS,
+  getFurnitureZLayer,
   renderFurnitureItem,
+  renderPetEntity,
+  sortFurnitureByZOrder,
   VENUE_FURNITURE_TYPES,
 } from "./indoor-furniture-art.js";
 import {
@@ -71,8 +75,12 @@ export {
   ALL_FURNITURE_TYPES,
   FURNITURE_LIBRARY_TYPES,
   FURNITURE_VARIANTS,
+  FURNITURE_Z_LAYERS,
+  getFurnitureZLayer,
   renderFurnitureItem,
+  renderPetEntity,
   renderWallLayer,
+  sortFurnitureByZOrder,
   VENUE_FURNITURE_TYPES,
 };
 
@@ -152,14 +160,76 @@ function shortFloorTabLabel(fl) {
   return String(fl?.label || fl?.floor_id || "1层").trim().split("·")[0].trim() || fl?.floor_id || "1层";
 }
 
-function pickCatHostKey(rooms = []) {
-  for (const kind of ["rug", "bed"]) {
-    for (const room of rooms) {
-      const idx = (room?.furniture || []).findIndex((f) => String(f?.type || "").toLowerCase() === kind);
-      if (idx >= 0) return `${room.room_id}:${idx}`;
-    }
+function parseClockTime(snap = {}, fallbackHour = 10) {
+  const m = String(snap?.local_time_label || "").match(/(\d{1,2})\s*[:：]\s*(\d{2})/);
+  if (m) {
+    return { hour: Number(m[1]) % 24, minute: Number(m[2]) % 60 };
   }
-  return "";
+  const h = Number.isFinite(Number(fallbackHour)) ? Number(fallbackHour) : 10;
+  return { hour: Math.floor(h) % 24, minute: Math.floor((h - Math.floor(h)) * 60) % 60 };
+}
+
+function collectDeclaredPets(space, state) {
+  const out = [];
+  const seen = new Set();
+  const addList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const p of list) {
+      if (!p || typeof p !== "object") continue;
+      const pid = String(p.id || p.pet_id || `${p.species || "pet"}:${p.name || out.length}`);
+      if (seen.has(pid)) continue;
+      seen.add(pid);
+      out.push(p);
+    }
+  };
+  addList(space?.pets);
+  addList(state?.world?.world_canon?.pets);
+  addList(state?.world?.world_canon?.household_pets);
+  return out;
+}
+
+function resolvePetAnchorPos(pet, rooms = []) {
+  if (!Array.isArray(rooms) || !rooms.length) return null;
+  if (Number.isFinite(Number(pet?.x)) && Number.isFinite(Number(pet?.y)) && (Number(pet.x) > 0 || Number(pet.y) > 0)) {
+    return { x: Number(pet.x), y: Number(pet.y) };
+  }
+  const targetRoom = (pet?.room_id && rooms.find((r) => r.room_id === pet.room_id)) || rooms[0];
+  if (!targetRoom) return null;
+  const anchorKind = String(pet?.anchor || "rug").trim().toLowerCase();
+  const furn = Array.isArray(targetRoom.furniture) ? targetRoom.furniture : [];
+  const host =
+    furn.find((f) => String(f?.type || "").toLowerCase() === anchorKind) ||
+    furn.find((f) => ["rug", "bed", "sofa"].includes(String(f?.type || "").toLowerCase()));
+  if (host) {
+    return {
+      x: Number(host.x || targetRoom.x || 0) + Number(host.w || 40) * 0.72,
+      y: Number(host.y || targetRoom.y || 0) + Number(host.h || 32) * 0.68,
+    };
+  }
+  return {
+    x: Number(targetRoom.x || 0) + Number(targetRoom.w || 120) * 0.65,
+    y: Number(targetRoom.y || 0) + Number(targetRoom.h || 100) * 0.68,
+  };
+}
+
+const STEAM_FURNITURE_TYPES = new Set([
+  "kitchen_counter", "tea_table", "kotatsu", "alchemy_desk", "coffee_bar", "espresso_machine", "hot_drink",
+]);
+
+function isSleepingState(snap = {}, state = null) {
+  const s1 = String(snap?.status || "").trim().toLowerCase();
+  const s2 = String(state?.presence?.state || "").trim().toLowerCase();
+  return Boolean(s1 === "sleeping" || s2 === "sleeping" || snap?.is_sleeping === true || String(snap?.activity || "").trim() === "安静睡眠中");
+}
+
+function isWanderBlockedState(snap = {}, state = null) {
+  if (isSleepingState(snap, state)) return true;
+  const st = String(snap?.status || state?.presence?.state || "").trim().toLowerCase();
+  if (st === "commuting" || st === "in_transit") return true;
+  if (snap?.active_episode_locked === true || snap?.episode_locked === true || snap?.active_episode?.locked === true) {
+    return true;
+  }
+  return false;
 }
 
 export class IndoorSvgRenderer {
@@ -252,8 +322,9 @@ export class IndoorSvgRenderer {
 
   _buildStaticPlanMarkup(ctx) {
     const {
-      space, serverSpace, activeFloor, vb, rooms, inspectedRoom, roleRoom, selFurn,
-      arrangeMode, usingImageBackdrop, backdropSrc, lightingProf, weather, showCityWeather, snap, state, lite, reducedMotion,
+      space, serverSpace, floors, activeFloor, vb, rooms, inspectedRoom, roleRoom, selFurn,
+      arrangeMode, usingImageBackdrop, backdropSrc, lightingProf, weather, showCityWeather,
+      isCompanionInThisSpace, isSleeping, snap, state, lite, reducedMotion,
     } = ctx;
     const staticMotion = Boolean(lite || reducedMotion);
 
@@ -278,7 +349,8 @@ export class IndoorSvgRenderer {
     const timeText = showCityWeather
       ? `${esc(snap.local_time_label || "")}${state.config?.role_timezone_mode === "role_city" ? "" : snap.local_time_label ? " · 同频陪伴" : "同频陪伴"}`
       : esc(serverSpace.place_city || "");
-    const rawLeftCaption = `${activeFloor?.label || "1层"} · ${space.exterior_label || "窗外风景"}${
+    const showFloorPrefix = Array.isArray(floors) && floors.length > 1;
+    const rawLeftCaption = `${showFloorPrefix ? `${activeFloor?.label || "1层"} · ` : ""}${space.exterior_label || "窗外风景"}${
       showCityWeather
         ? ` · ${weather.condition || "晴"}${Number.isFinite(weather.temperature_c) ? ` ${weather.temperature_c}°C` : ""}`
         : ` · ${serverSpace.place_city || "另一座城市"} · 当前空置`
@@ -310,7 +382,14 @@ export class IndoorSvgRenderer {
         })
         .join("");
     } else {
-      const catHostKey = pickCatHostKey(rooms);
+      const canon = state?.world?.world_canon || {};
+      const eraOrGenre = String(canon.era || canon.setting_genre || "modern").trim().toLowerCase();
+      const allowModernClock = !["ancient", "fantasy", "historical"].includes(eraOrGenre);
+      const clockTime = parseClockTime(snap, lightingProf.hour);
+      const isCommercialVenue = Boolean(
+        ["cafe", "teahouse", "restaurant", "bakery"].includes(String(space?.archetype || "").toLowerCase())
+      );
+
       const floorsHtml = rooms
         .map((room) => {
           const isInspected = room.room_id === inspectedRoom?.room_id;
@@ -323,21 +402,42 @@ export class IndoorSvgRenderer {
         })
         .join("");
 
-      const furnHtml = rooms
-        .map((room) =>
-          (room.furniture || [])
-            .map((f, idx) =>
-              renderFurnitureItem(f, lightingProf.isWarmNight || lightingProf.lampHalo, {
-                roomId: room.room_id,
-                index: idx,
-                lite: staticMotion,
-                arrangeMode,
-                withCat: `${room.room_id}:${idx}` === catHostKey,
-                selected: Boolean(arrangeMode && selFurn && selFurn.roomId === room.room_id && selFurn.index === idx),
-              })
-            )
-            .join("")
-        )
+      // Strict deterministic 5-Layer Z-Order:
+      // Layer 0 (floor_cover: rug) -> Layer 1 (furniture) -> Layer 2 (tabletop/decor) -> Layer 3 (declared pets) -> Layer 4 (live actors)
+      const floorCoverChunks = [];
+      const furnitureChunks = [];
+      const decorChunks = [];
+      for (const room of rooms) {
+        const isRoleInThisRoom = Boolean(isCompanionInThisSpace && !isSleeping && roleRoom && roleRoom.room_id === room.room_id);
+        const allowSteamInRoom = isRoleInThisRoom || (isCommercialVenue && isCompanionInThisSpace && !isSleeping);
+        for (const entry of sortFurnitureByZOrder(room.furniture || [])) {
+          const f = entry.item;
+          const idx = entry.index;
+          const markup = renderFurnitureItem(f, lightingProf.isWarmNight || lightingProf.lampHalo, {
+            roomId: room.room_id,
+            index: idx,
+            lite: staticMotion,
+            arrangeMode,
+            withCat: false,
+            allowSteam: allowSteamInRoom,
+            allowModernClock,
+            localHour: clockTime.hour,
+            localMinute: clockTime.minute,
+            selected: Boolean(arrangeMode && selFurn && selFurn.roomId === room.room_id && selFurn.index === idx),
+          });
+          if (entry.layer === FURNITURE_Z_LAYERS.FLOOR_COVER) floorCoverChunks.push(markup);
+          else if (entry.layer === FURNITURE_Z_LAYERS.TABLETOP_DECOR) decorChunks.push(markup);
+          else furnitureChunks.push(markup);
+        }
+      }
+
+      // Layer 3: Explicit declared pets ONLY (ZERO phantom cats when pets list is empty!)
+      const declaredPets = collectDeclaredPets(space, state);
+      const petsHtml = declaredPets
+        .map((pet) => {
+          const pos = resolvePetAnchorPos(pet, rooms);
+          return pos ? renderPetEntity(pet, pos, { lite: staticMotion }) : "";
+        })
         .join("");
 
       const labelsHtml = rooms
@@ -356,7 +456,12 @@ export class IndoorSvgRenderer {
       planBodySvg = `
         <g class="mc-fp-floor-base" data-sublayer="floor-base">${floorsHtml}</g>
         ${renderInnerWallShadows(rooms)}
-        <g class="mc-fp-furniture-layer" data-sublayer="furniture">${furnHtml}</g>
+        <g class="mc-fp-furniture-layer" data-sublayer="furniture">
+          <g class="mc-fp-z-floor-cover" data-z-layer="0">${floorCoverChunks.join("")}</g>
+          <g class="mc-fp-z-furniture" data-z-layer="1">${furnitureChunks.join("")}</g>
+          <g class="mc-fp-z-decor" data-z-layer="2">${decorChunks.join("")}</g>
+        </g>
+        ${petsHtml ? `<g class="mc-fp-pets-layer" data-sublayer="pets" data-z-layer="3">${petsHtml}</g>` : ""}
         ${renderWallLayer(rooms, { lite: staticMotion })}
         ${renderStorybookWindows(rooms, lightingProf)}
         ${renderArchitecturalDoors(rooms)}
@@ -508,19 +613,30 @@ export class IndoorSvgRenderer {
     const userAvatarSrc = state.scope === "group" ? "" : state.resolvedUserAvatarSrc || "";
     const userAvatarMode = state.config?.user_avatar_mode || state.user_avatar?.mode || "auto_qq";
 
+    const isSleeping = isSleepingState(snap, state);
+    const wanderBlocked = isWanderBlockedState(snap, state);
     const staticCtx = {
-      space, serverSpace, activeFloor, vb, rooms, inspectedRoom, roleRoom, selFurn,
-      arrangeMode, usingImageBackdrop, backdropSrc, lightingProf, weather, showCityWeather, snap, state, lite, reducedMotion,
+      space, serverSpace, floors, activeFloor, vb, rooms, inspectedRoom, roleRoom, selFurn,
+      arrangeMode, usingImageBackdrop, backdropSrc, lightingProf, weather, showCityWeather,
+      isCompanionInThisSpace, isSleeping, snap, state, lite, reducedMotion,
     };
     const layoutRev = Number(space.layout_rev || serverSpace?.layout_rev || 1);
     const draftRev = Number(this.draft?.draftRevision || 0);
+    const declaredPetsSig = collectDeclaredPets(space, state).map((p) => `${p.id || ""}:${p.species || ""}:${p.name || ""}:${p.room_id || ""}`).join(",");
+    const clockBucket = parseClockTime(snap, lightingProf.hour);
+    const isCommercialVenue = ["cafe", "teahouse", "restaurant", "bakery"].includes(String(space?.archetype || "").toLowerCase());
+    const roleRoomHasSteam = Boolean(roleRoom && (roleRoom.furniture || []).some((f) => STEAM_FURNITURE_TYPES.has(String(f?.type || "").toLowerCase())));
+    const occSteamKey = !isCompanionInThisSpace || isSleeping ? "0" : isCommercialVenue ? "venue" : roleRoomHasSteam ? roleRoom.room_id : "awake";
     const staticKey = JSON.stringify({
-      sid: space.space_id, fid: activeFloor?.floor_id || "", rev: layoutRev, drev: draftRev,
+      sid: space.space_id, fid: activeFloor?.floor_id || "", fc: floors.length, rev: layoutRev, drev: draftRev,
       dirty: isDraftDirty ? rooms.map((r) => [r.room_id, r.x, r.y, r.w, r.h, r.flooring, (r.furniture || []).length]) : 0,
       vb: vb.str, bm: backdropMode, bs: backdropSrc,
       ir: usingImageBackdrop ? (inspectedRoom?.room_id || "") : "", sf: arrangeMode ? selFurn : null,
       am: arrangeMode, cal: calibrating, lite, rm: reducedMotion, hb: Math.round(lightingProf.hour * 4) / 4,
+      ck: `${clockBucket.hour}:${Math.floor(clockBucket.minute / 5)}`,
       wk: weather.code || weather.condition || "", scw: showCityWeather,
+      occ: occSteamKey, slp: isSleeping ? 1 : 0,
+      pets: declaredPetsSig, era: state?.world?.world_canon?.era || state?.world?.world_canon?.setting_genre || "",
     });
     const firefliesCaps = state.scope === "group" || arrangeMode || usingImageBackdrop ? [] : state.memory_capsules || [];
     const firefliesKey = `${space.space_id}|${activeFloor?.floor_id || ""}|${arrangeMode}|${usingImageBackdrop}|${lite}|${reducedMotion}|${firefliesCaps
@@ -530,9 +646,9 @@ export class IndoorSvgRenderer {
       !firefliesCaps.length
         ? ""
         : renderMemoryFirefliesLayer(rooms, firefliesCaps, { lite: Boolean(lite || reducedMotion), reducedMotion });
-    const liveVisualKey = `${roleOnThisFloor}:${coPresent}:${calibrating}:${roleName}:${avatarSrc}:${userAvatarSrc}:${userAvatarMode}:${lite}:${reducedMotion}`;
+    const liveVisualKey = `${roleOnThisFloor}:${coPresent}:${calibrating}:${isSleeping}:${roleName}:${avatarSrc}:${userAvatarSrc}:${userAvatarMode}:${lite}:${reducedMotion}`;
     const liveKey = `${liveVisualKey}:${roleRoom?.room_id}:${Math.round(startPos.x)}:${Math.round(startPos.y)}`;
-    const liveCtx = { roleOnThisFloor, coPresent, calibrating, state, startPos, userAnchor, roleRoom, roleName, avatarSrc, userAvatarSrc, userAvatarMode, lite, reducedMotion };
+    const liveCtx = { roleOnThisFloor, coPresent, calibrating, isSleeping, state, startPos, userAnchor, roleRoom, roleName, avatarSrc, userAvatarSrc, userAvatarMode, lite, reducedMotion };
 
     const getMemoizedStaticPlan = () => {
       const cached = this._staticPlanMemo.get(staticKey);
@@ -693,7 +809,7 @@ export class IndoorSvgRenderer {
 
     attachIndoorUserAvatarFallback(this.getSvgElement());
 
-    if (shouldAnimateWalk) {
+    if (shouldAnimateWalk && !wanderBlocked) {
       this._cancelIdleWander();
       this._activeWalkDestRoomId = roleRoom?.room_id || null;
       this._animateWalk(walkPathPts, {
@@ -703,9 +819,9 @@ export class IndoorSvgRenderer {
           this._scheduleIdleWander(roleRoom, targetRolePos, rooms, state);
         },
       });
-    } else if (roleOnThisFloor && !arrangeMode && !calibrating && !lite && !prefersReducedMotion() && !this._walkRaf) {
+    } else if (roleOnThisFloor && !arrangeMode && !calibrating && !lite && !prefersReducedMotion() && !this._walkRaf && !wanderBlocked) {
       this._scheduleIdleWander(roleRoom, this._lastRolePos || targetRolePos, rooms, state);
-    } else if (arrangeMode || calibrating || lite || !roleOnThisFloor) {
+    } else if (arrangeMode || calibrating || lite || !roleOnThisFloor || wanderBlocked) {
       this._cancelIdleWander();
       this._clearActivityBubble();
     }
@@ -788,7 +904,11 @@ export class IndoorSvgRenderer {
       if (pRoom && pItem) {
         const liveCaps = state.scope === "group" ? [] : state.memory_capsules || [];
         const placeMemories = [...liveCaps, ...(state.place_memories || []).filter((m) => !space.place_id || m.place_id === space.place_id)];
-        const meta = getFurnitureInteractionMeta(pItem, pRoom, placeMemories);
+        const meta = getFurnitureInteractionMeta(pItem, pRoom, placeMemories, {
+          canon: state?.world?.world_canon,
+          space,
+          snap,
+        });
         livingPopoverCtx = { room: pRoom, item: pItem, index: this._furnPopover.index, meta };
         livingPopoverHtml = renderFurniturePopoverHtml({
           meta,
@@ -983,6 +1103,7 @@ export class IndoorSvgRenderer {
   _scheduleIdleWander(roleRoom, curPos, _rooms, state) {
     if (typeof window === "undefined" || !roleRoom || this._idleTimer || this._walkRaf) return;
     if (state?.config?.lite_performance_mode || prefersReducedMotion()) return;
+    if (isWanderBlockedState(state?.scene_snapshot, state)) return;
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     const furnList = Array.isArray(roleRoom.furniture) ? roleRoom.furniture : [];
     if (!furnList.length) return;
@@ -992,6 +1113,10 @@ export class IndoorSvgRenderer {
       this._idleTimer = null;
       if (!this.state || this.state.activeView !== "indoor" || this.state.indoorStudioOpen || this.state.indoorCalibrateMode || this.draft.isDirty()) return;
       if (this.state.config?.lite_performance_mode || prefersReducedMotion() || this._walkRaf) return;
+      if (isWanderBlockedState(this.state?.scene_snapshot, this.state)) {
+        this._clearActivityBubble();
+        return;
+      }
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
 
       const idx = (this._idleTargetIdx + 1 + Math.floor(Math.random() * Math.max(1, furnList.length - 1))) % furnList.length;
@@ -1000,9 +1125,16 @@ export class IndoorSvgRenderer {
       if (!item) return;
       const fromPt = this._lastRolePos || curPos || roomAnchorOf(roleRoom);
       const toPt = computeIdleSpotNearFurniture(roleRoom, item);
-      const meta = getFurnitureInteractionMeta(item, roleRoom, []);
+      const activeSpace = this._resolveSpace(this.state);
+      const phraseCtx = {
+        canon: this.state?.world?.world_canon,
+        space: activeSpace,
+        snap: this.state?.scene_snapshot,
+      };
+      const meta = getFurnitureInteractionMeta(item, roleRoom, [], phraseCtx);
+      const bubbleText = buildIdleActivityPhrase(item, meta, phraseCtx);
       if (Math.hypot(toPt.x - fromPt.x, toPt.y - fromPt.y) < 14) {
-        this._showActivityBubble(fromPt, buildIdleActivityPhrase(item, meta));
+        this._showActivityBubble(fromPt, bubbleText);
         this._scheduleIdleWander(roleRoom, fromPt, _rooms, this.state);
         return;
       }
@@ -1010,8 +1142,10 @@ export class IndoorSvgRenderer {
         speedPxPerSec: 58,
         onArrive: () => {
           this._lastRolePos = { ...toPt };
-          this._showActivityBubble(toPt, buildIdleActivityPhrase(item, meta));
-          this._scheduleIdleWander(roleRoom, toPt, _rooms, this.state);
+          if (!isWanderBlockedState(this.state?.scene_snapshot, this.state)) {
+            this._showActivityBubble(toPt, bubbleText);
+            this._scheduleIdleWander(roleRoom, toPt, _rooms, this.state);
+          }
         },
       });
     }, delayMs);

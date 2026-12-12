@@ -132,6 +132,7 @@ export function buildLiveActorsMarkup({
   roleOnThisFloor,
   coPresent,
   calibrating,
+  isSleeping = false,
   state,
   startPos,
   userAnchor,
@@ -155,17 +156,26 @@ export function buildLiveActorsMarkup({
       ? `<line id="mc-indoor-copresent-line" x1="${startPos.x.toFixed(1)}" y1="${startPos.y.toFixed(1)}" x2="${userAnchor.x.toFixed(1)}" y2="${userAnchor.y.toFixed(1)}" stroke="var(--mc-accent)" stroke-width="1.5" stroke-dasharray="4 3" opacity="0.72" />`
       : "";
 
+  const sleepZzzHtml = isSleeping
+    ? `<g class="mc-indoor-sleep-zzz" transform="translate(15, -18)" pointer-events="none" aria-label="休息中">
+         <rect x="-12" y="-9" width="28" height="15" rx="7.5" fill="var(--mc-fp-ribbon-bg)" stroke="var(--mc-line-firm)" stroke-width="0.9" opacity="0.94" />
+         <text x="2" y="1.5" text-anchor="middle" fill="var(--mc-text-soft)" font-size="8.5" font-weight="700" font-family="var(--mc-font-mono)">Zzz</text>
+         ${staticMotion ? "" : '<animateTransform attributeName="transform" type="translate" values="15,-18;17,-22;15,-18" dur="3.4s" repeatCount="indefinite" />'}
+       </g>`
+    : "";
+
   const roleAvatarHtml =
     roleOnThisFloor && !calibrating
-      ? `<g class="mc-indoor-role-avatar" id="mc-indoor-role-avatar" pointer-events="none" data-role-room="${esc(roleRoom?.room_id || "")}" transform="translate(${startPos.x.toFixed(1)}, ${startPos.y.toFixed(1)})">
+      ? `<g class="mc-indoor-role-avatar${isSleeping ? " is-sleeping" : ""}" id="mc-indoor-role-avatar" pointer-events="none" data-role-room="${esc(roleRoom?.room_id || "")}" transform="translate(${startPos.x.toFixed(1)}, ${startPos.y.toFixed(1)})">
            <g id="mc-indoor-role-body">
-             <circle r="22" fill="var(--mc-fp-lamp)" opacity="0.32">
-               ${staticMotion ? "" : '<animate attributeName="r" values="18;24;18" dur="2.8s" repeatCount="indefinite" />'}
+             <circle r="22" fill="var(--mc-fp-lamp)" opacity="${isSleeping ? "0.2" : "0.32"}">
+               ${staticMotion ? "" : `<animate attributeName="r" values="18;24;18" dur="${isSleeping ? "4.2s" : "2.8s"}" repeatCount="indefinite" />`}
              </circle>
              <g id="mc-indoor-role-facing" transform="scale(1, 1)">
                <circle r="16.5" fill="var(--mc-accent-solid)" stroke="var(--mc-surface-raised)" stroke-width="2.6" />
                ${avatarInnerSvg}
              </g>
+             ${sleepZzzHtml}
              <rect x="${(-namePillW * 0.5).toFixed(1)}" y="19" width="${namePillW.toFixed(1)}" height="16" rx="8" fill="var(--mc-surface-raised)" stroke="var(--mc-accent)" stroke-width="1" />
              <text text-anchor="middle" y="30.5" fill="var(--mc-text-strong)" font-size="9.5" font-weight="600">${esc(displayRoleName)}</text>
            </g>

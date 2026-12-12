@@ -189,9 +189,9 @@ export function renderUnoccupiedSpaceBanner({ space, snap, roleName, companionSp
     <div class="mc-unoccupied-banner" id="mc-indoor-unoccupied-banner" role="status">
       <div class="mc-unoccupied-banner-text">
         <span class="mc-unoccupied-dot" aria-hidden="true"></span>
-        <span><strong>当前空置</strong> · ${esc(roleName)} ${esc(locationText)}</span>
+        <span class="mc-unoccupied-banner-copy"><strong>当前空置</strong> · ${esc(roleName)} ${esc(locationText)}</span>
       </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+      <div class="mc-unoccupied-banner-actions">
         ${ensureBtnHtml}
         <button type="button" class="${gotoBtnClass}" id="btn-indoor-goto-companion-space" data-target-space="${esc(companionSpace?.space_id || "")}">
           ${esc(ctaLabel)}

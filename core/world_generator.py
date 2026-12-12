@@ -7,7 +7,7 @@ Pure ``core/`` module (ZERO AstrBot hard dependency):
   ``WorldPack v2`` under ``data/worlds/`` for zero recurring token cost.
 - Gracefully degrades to smart deterministic persona synthesis if the LLM is unavailable,
   raises an exception, or returns malformed JSON.
-- ``design_floorplan_rooms`` powers the ``map_design_floorplan`` LLM tool so an AI companion
+- ``design_floorplan_rooms`` powers ``map_room_studio(action="design_floorplan")`` so an AI companion
   can renovate/build a home or add a new room mid-conversation.
 """
 
@@ -110,9 +110,17 @@ JSON 必须严格遵循 WorldPack v2 结构：
   "tagline": "一句氛围副标题（10-24字）",
   "aesthetic_hint": "整体美术与建筑风格描述（用于AI底图生成参考）",
   "mode": "real 或 custom",
-  "theme_id": "muji_paper | courtyard_sage | dusk_amber | classical_copper | starlight_blueprint",
+  "theme_id": "dawn | courtyard | dusk | night | walnut | contrast",
   "default_city": {"name": "城市或小镇名", "region": "区域", "lat": 30.27, "lng": 120.15, "timezone": "Asia/Shanghai", "zoom": 13.5},
   "vector_map": {"backdrop_mode": "vector", "terrain_style": "coastal | courtyard | urban | campus | fantasy | atelier"},
+  "world_canon": {
+    "era": "modern | historical | ancient | fantasy | futuristic",
+    "setting_genre": "modern | historical | ancient | fantasy | scifi | campus | coastal | urban",
+    "pets": [],
+    "constraints": [],
+    "forbid_visual_elements": [],
+    "ambient_tone": "warm | restrained | playful | formal"
+  },
   "places": [
     {
       "id": "p_home",
@@ -155,7 +163,8 @@ JSON 必须严格遵循 WorldPack v2 结构：
 1. 生成 5-6 个相互连通的地点（第 1 个为 home 并绑定 indoor_space_id，至少 1 个地点 fog_state 为 "heard" 作为待探索迷雾地点）。
 2. 生成 4-6 个互不重叠的室内房间，总画布范围 x∈[36,604], y∈[46,402]（推荐上排 2-3 间、下排 2-3 间紧密拼接）。
 3. 家具 type 仅限以下 16 种：sofa, bed, desk, bookshelf, dining_table, kitchen_counter, armchair, plant, rug, piano, easel, tea_table, alchemy_desk, telescope, lamp, window。
-4. 只输出合法 JSON，禁止任何额外文本。"""
+4. world_canon 必须严格忠实于角色人设：仅当人设明确写明角色养有宠物时才在 pets 中声明 [{"species":"cat|dog|bird|...","name":"...","room_id":"..."}]；未明确提及养宠物时，pets 必须为空数组 []，绝不擅自添加猫狗！
+5. 只输出合法 JSON，禁止任何额外文本。"""
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -594,7 +603,41 @@ _PERSONA_TEMPLATE_IDS: frozenset[str] = frozenset({
     "coastal_cottage",
     "urban_loft",
     "modern_apartment",
+    "mobile_ark",
 })
+
+
+def _hashed_ngram_embed(texts: Sequence[str], dim: int = 256) -> list[list[float]]:
+    """Zero-dependency hashed character-bigram/trigram L2-normalized embedder for offline centroid routing."""
+    import hashlib
+    import math
+
+    out: list[list[float]] = []
+    for raw in texts:
+        clean = re.sub(r"\s+", " ", str(raw or "").strip().lower())
+        vec = [0.0] * dim
+        if clean:
+            grams: list[str] = []
+            # Character bigrams & trigrams (works symmetrically across Chinese, Japanese, English with 0 wordlists)
+            compact = clean.replace(" ", "")
+            for n in (2, 3):
+                for i in range(max(0, len(compact) - n + 1)):
+                    grams.append(compact[i : i + n])
+            # Whole ASCII tokens for English exemplar fidelity
+            for tok in re.findall(r"[a-z]{3,}", clean):
+                grams.append(f"w:{tok}")
+            for g in grams:
+                digest = hashlib.blake2b(g.encode("utf-8"), digest_size=4).digest()
+                h = int.from_bytes(digest, "little")
+                idx = h % dim
+                sign = 1.0 if ((h >> 16) & 1) == 0 else -1.0
+                vec[idx] += sign
+            norm = math.sqrt(sum(v * v for v in vec))
+            if norm > 1e-12:
+                inv = 1.0 / norm
+                vec = [v * inv for v in vec]
+        out.append(vec)
+    return out
 
 
 def _infer_persona_template_id(
@@ -640,14 +683,35 @@ def _synthesize_fallback_persona_world(
     role_name: str,
     role_id: str,
     presets_dir: str | Path | None,
+    *,
+    embed_fn: Any | None = None,
+    prototype_router: Any | None = None,
 ) -> WorldBundle:
     """Smart zero-token deterministic persona -> WorldPack v2 fallback."""
     clean_name = (role_name or "").strip() or DEFAULT_ROLE_NAME
     text = (persona_text or "").strip()
 
-    # If a preset directory is provided and persona matches one of the 6 archetypes strongly,
-    # clone & personalize that template with a fresh world_id so it never collides!
-    tpl_id = _infer_persona_template_id(text)
+    # Route persona across all 7 archetypes via SemanticPrototypeRouter (caller embedder or zero-dep offline ngram centroids)
+    eff_router = prototype_router
+    eff_embed = embed_fn
+    if eff_router is None and eff_embed is None and text:
+        from .prototype_router import (
+            PERSONA_TEMPLATE_PROTOTYPE_ROUTES,
+            get_cached_prototype_router,
+        )
+
+        eff_embed = _hashed_ngram_embed
+        eff_router = get_cached_prototype_router(
+            "persona_template.v1.offline_ngram",
+            PERSONA_TEMPLATE_PROTOTYPE_ROUTES,
+            eff_embed,
+            default_threshold=0.14,
+        )
+    tpl_id = _infer_persona_template_id(
+        text,
+        prototype_router=eff_router,
+        embed_fn=eff_embed,
+    )
     if presets_dir and (Path(presets_dir) / f"{tpl_id}.json").is_file():
         mgr = WorldPackManager(presets_dir)
         base = mgr.load_preset(tpl_id, override_role_id=role_id, override_role_name=clean_name)
@@ -732,6 +796,8 @@ async def generate_world_from_persona(
     presets_dir: str | Path | None = None,
     preferred_mode: str | None = None,
     preferred_theme: str | None = None,
+    embed_fn: Any | None = None,
+    prototype_router: Any | None = None,
 ) -> dict[str, Any]:
     """Generate a validated ``WorldPack v2`` from character persona text via 1 LLM call (with fallback).
 
@@ -771,10 +837,7 @@ async def generate_world_from_persona(
 
             # Force unique world_id and proper role identity
             parsed = dict(parsed)
-            if not parsed.get("world_id") or str(parsed.get("world_id")) in (
-                "modern_apartment", "urban_loft", "jiangnan_courtyard",
-                "campus_town", "coastal_cottage", "fantasy_tower",
-            ):
+            if not parsed.get("world_id") or str(parsed.get("world_id")) in _PERSONA_TEMPLATE_IDS:
                 parsed["world_id"] = new_id("world")
             if preferred_mode in ("real", "custom"):
                 parsed["mode"] = preferred_mode
@@ -797,7 +860,14 @@ async def generate_world_from_persona(
         fallback_reason = "no_llm_configured"
 
     if bundle is None:
-        bundle = _synthesize_fallback_persona_world(clean_persona, clean_name, role_id, presets_dir)
+        bundle = _synthesize_fallback_persona_world(
+            clean_persona,
+            clean_name,
+            role_id,
+            presets_dir,
+            embed_fn=embed_fn,
+            prototype_router=prototype_router,
+        )
         if preferred_mode in ("real", "custom") or preferred_theme:
             bundle = replace(
                 bundle,

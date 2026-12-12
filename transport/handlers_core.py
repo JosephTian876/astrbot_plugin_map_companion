@@ -907,7 +907,25 @@ async def wishlist_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 
 @route_handler("offline_geo")
 async def offline_geo(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    return json_result(ctx.service.get_offline_geo())
+    detail = str(req.q("detail") or "").strip().lower()
+    prefer_hd = detail in ("hd", "10m", "high", "1", "true")
+    return json_result(ctx.service.get_offline_geo(prefer_hd=prefer_hd))
+
+
+@route_handler("user_return_home")
+async def user_return_home(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if _scope(req) == "group":
+        return err("群聊视图禁止操作个人旅途定位状态。", 403)
+    payload = await req.json()
+    try:
+        res = await asyncio.to_thread(
+            ctx.service.confirm_user_returned_home,
+            role_id=payload.get("role_id") or req.q("role_id") or None,
+            world_id=payload.get("world_id") or req.q("world_id") or None,
+        )
+        return ok(res)
+    except Exception as exc:
+        return err(str(exc), 400)
 
 
 # --------------------------------------------------------------- Tiles & proxies

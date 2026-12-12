@@ -256,6 +256,7 @@ class SceneArtBackendsMixin:
         override_weather: bool = False,
         override_lighting: bool = False,
         override_framing: bool = False,
+        world_canon: Mapping[str, Any] | None = None,
     ) -> str:
         eff_prompt_mode = _normalize_prompt_mode(prompt_mode)
         clean_note = _normalize_custom_note(
@@ -395,6 +396,9 @@ class SceneArtBackendsMixin:
         eff_mode = "edit" if str(mode or "generate").strip().lower() == "edit" else "generate"
         clean_outfit = str(today_outfit or "").strip()[:180]
         clean_room_visuals = str(room_visual_details or "").strip()[:240]
+        from .common import format_world_canon_art_cues
+
+        canon_pos, canon_neg = format_world_canon_art_cues(world_canon)
         if eff_mode == "edit":
             pieces = [
                 "high quality anime slice-of-life illustration edit, preserve character identity and core spatial continuity from the provided reference artwork",
@@ -417,6 +421,10 @@ class SceneArtBackendsMixin:
                 wl_parts.append(lighting)
             if wl_parts:
                 pieces.append(f"ambient context: {', '.join(wl_parts)}")
+            if canon_pos:
+                pieces.append(f"world canon: {canon_pos}")
+            if canon_neg:
+                pieces.append(f"STRICT WORLD CONSTRAINTS: {canon_neg}")
             pieces.append(mood_part)
             return ", ".join(p for p in pieces if p)[:2000]
 
@@ -457,6 +465,10 @@ class SceneArtBackendsMixin:
             wl_parts.append(lighting)
         if wl_parts:
             pieces.append(f"weather & lighting: {', '.join(wl_parts)}")
+        if canon_pos:
+            pieces.append(f"world canon: {canon_pos}")
+        if canon_neg:
+            pieces.append(f"STRICT WORLD CONSTRAINTS: {canon_neg}")
         pieces.append(mood_part)
         return ", ".join(p for p in pieces if p)[:2000]
 

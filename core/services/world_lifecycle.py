@@ -690,6 +690,7 @@ class WorldLifecycleService(WorldEditingMixin):
             presets_dir=self.presets_dir,
             preferred_mode=preferred_mode if preferred_mode in ("real", "custom") else None,
             preferred_theme=preferred_theme,
+            embed_fn=getattr(self, "_routine_embed_fn", None),
         )
         bundle = gen_result["bundle"]
         if bundle.world.mode == "real":

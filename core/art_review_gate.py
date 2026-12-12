@@ -197,8 +197,26 @@ def _default_correction_patch(
     return ", ".join(parts)
 
 
+def _format_canon_review_rule(context_meta: Mapping[str, Any]) -> str:
+    canon = context_meta.get("world_canon")
+    if not isinstance(canon, Mapping):
+        return "No unowned pets (cats/dogs/stray animals) unless explicitly requested."
+    pets = canon.get("pets") if isinstance(canon.get("pets"), list) else []
+    era = str(canon.get("era") or canon.get("setting_genre") or "").strip().lower()
+    forbid = [str(x).strip() for x in (canon.get("forbid_visual_elements") or []) if str(x or "").strip()]
+    bits: list[str] = []
+    if not pets:
+        bits.append("No unowned pets (reject_mismatch if stray cats/dogs appear in the room/scene)")
+    if era and era != "modern":
+        bits.append(f"Era/setting consistency ({era}; reject anachronistic props)")
+    if forbid:
+        bits.append(f"Forbidden visual elements: {', '.join(forbid[:6])}")
+    return "; ".join(bits) if bits else "Match declared world canon and furnishings."
+
+
 def build_review_prompt(target: str, context_meta: Mapping[str, Any]) -> str:
     """Build concise, structured vision review prompt for ``scene`` or ``floorplan``."""
+    canon_rule = _format_canon_review_rule(context_meta)
     if target == "floorplan":
         room_count = int(context_meta.get("room_count") or 0)
         space_name = str(context_meta.get("space_name") or "室内空间").strip()
@@ -206,10 +224,11 @@ def build_review_prompt(target: str, context_meta: Mapping[str, Any]) -> str:
         return (
             "You are a strict architectural floorplan QA reviewer. Inspect this generated floorplan image.\n"
             f"Expected space: {space_name}; room_count={room_count}; rooms=[{room_names}].\n"
-            "Check 3 criteria:\n"
+            "Check 4 criteria:\n"
             "1. True 90-degree flat 2D top-down orthographic architectural floorplan (NOT isometric, NOT 3D perspective, NOT a first-person room photo).\n"
             "2. Structural room count and doorway layout broadly match the expected space.\n"
             "3. Zero garbled text labels, watermarks, or severe visual artifacts.\n"
+            f"4. World canon consistency: {canon_rule}\n"
             "Return ONLY compact JSON: "
             '{"verdict":"pass|reject_perspective|reject_mismatch|reject_artifact","issues":["..."],"prompt_patch":"..."}'
         )
@@ -239,11 +258,12 @@ def build_review_prompt(target: str, context_meta: Mapping[str, Any]) -> str:
         "You are a concise multimodal QA reviewer for an anime slice-of-life companion scene illustration.\n"
         f"Expected context: {expected_desc}\n"
         f"Weather={weather or 'normal'}, solar_phase={solar or 'day'}.\n"
-        "Check 4 criteria:\n"
+        "Check 5 criteria:\n"
         "1. Location / transit mode matches expected context (reject_mismatch if flight shows a cafe/room!).\n"
         "2. Weather and day/night lighting broadly match.\n"
         "3. Character framing is intact (head not harshly cut off).\n"
         "4. No severe anatomy collapse, broken limbs, or garbled text/watermarks (reject_artifact).\n"
+        f"5. World canon consistency: {canon_rule}\n"
         "Return ONLY compact JSON: "
         '{"verdict":"pass|reject_mismatch|reject_artifact","issues":["..."],"prompt_patch":"..."}'
     )

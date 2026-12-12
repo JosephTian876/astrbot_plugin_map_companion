@@ -2,12 +2,12 @@
 
 > **让任意 AI 伙伴真真实实活在一个有距离、有天气、有光阴、有小家的世界里。**
 >
-> [![Version](https://img.shields.io/badge/version-1.0.2-c67a52.svg)](RELEASE_NOTES.md)
+> [![Version](https://img.shields.io/badge/version-1.1.0-c67a52.svg)](RELEASE_NOTES.md)
 > [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-4f7c66.svg)](LICENSE)
 > [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.24.2%20%7C%204.29%20%7C%204.30%2B-5b6e8a.svg)](https://github.com/AstrBotDevs/AstrBot)
 > [![Zero Hard Deps](https://img.shields.io/badge/Ecosystem-Tier--0%20%2B%20CEP%20v2-8a6b4f.svg)](#生态联动tier-0-原版兼容--cep-v2-纯选装热插拔)
 
-面向 AstrBot 官方插件市场打造的 **100% 角色中立、跨平台通用空间陪伴插件（`v1.0.2` 正式版）**——内置 **3 档渐进式渲染**（完整 3D 地球 / 轻量 2D 平面 / 零负载纯文字陪伴）、**绘本建筑风 2D 温馨室内平面图**、**7 套零成本通用世界模板**、**6 套纸感暖调与夜间主题**、**3 个高内聚域对话工具（较旧 16 工具直降 ~78% 工具 Token）**、**全域「点哪聊哪」与场景灯箱**、**实时出行 ETA 进度弧 HUD**、**纸感 3D 翻面时光明信片**、**晴雨天光共鸣带**，以及 **开箱兼容原版陪伴插件的 Tier-0 只读快照桥接 + CEP v2 纯选装零侵入热插拔联动**。
+面向 AstrBot 官方插件市场打造的 **100% 角色中立、跨平台通用空间陪伴插件（`v1.1.0` 正式版）**——内置 **3 档渐进式渲染**（完整 3D 地球 / 轻量 2D 平面 / 零负载纯文字陪伴）、**绘本建筑风 2D 温馨室内平面图**、**7 套零成本通用世界模板**、**6 套纸感暖调与夜间主题**、**3 个高内聚域对话工具（较旧 16 工具直降 ~78% 工具 Token）**、**全域「点哪聊哪」与场景灯箱**、**实时出行 ETA 进度弧 HUD**、**纸感 3D 翻面时光明信片**、**晴雨天光共鸣带**，以及 **开箱兼容原版陪伴插件的 Tier-0 只读快照桥接 + CEP v2 纯选装零侵入热插拔联动**。
 
 ---
 
@@ -16,7 +16,7 @@
 1. **安装插件**：
    - 在 AstrBot 管理后台「插件市场」搜索 **`astrbot_plugin_map_companion`** 或通过仓库地址一键安装：`https://github.com/JosephTian876/astrbot_plugin_map_companion`；
    - 或手动将本仓库克隆/解压至 `AstrBot/data/plugins/astrbot_plugin_map_companion`（兼容原版 AstrBot **`4.30+`** 与 **`4.29`**，最低支持 `>=4.24.2`）。
-2. **零配置开箱即用**：无需填写任何 API Key、无需安装其他依赖插件（`requirements.txt` 仅需 `aiohttp` + `pyyaml`），重载插件即可运行。
+2. **零配置开箱即用**：无需填写任何 API Key、无需安装其他依赖插件（`requirements.txt` 仅需 `aiohttp` + `Pillow` + `pyyaml`），重载插件即可运行。
 3. **打开地图**：
    - 在 AstrBot 控制台左侧栏点击 **「陪伴地图」** 直接进入；
    - 或在私聊发送 **`/地图`**（或 `/map`）获取带 **5 分钟一次性鉴权码（`?code=`）** 的安全入口链接（群聊与非主人私聊自动脱敏，绝不泄露链接与凭证）。

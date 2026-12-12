@@ -268,8 +268,8 @@ test("Living Indoor Rooms: dynamic solar lighting, window weather, doorway walk,
   const waypoints = computeDoorwayWaypoints(rooms[0], rooms[1], { x: 140, y: 140 }, { x: 460, y: 140 });
   assert.ok(waypoints.length >= 6, `Expected multi-waypoint doorway path, got ${waypoints.length}`);
 
-  // All 16 furniture types have rich interaction popovers
-  assert.equal(Object.keys(FURNITURE_VIBE_CATALOG).length, 16);
+  // All 16+ core + venue furniture types have rich interaction popovers (41 in v1.1.0)
+  assert.ok(Object.keys(FURNITURE_VIBE_CATALOG).length >= 16);
   const meta = getFurnitureInteractionMeta(rooms[0].furniture[1], rooms[0], [{ title: "琴声", content: "立式钢琴弹起夜曲" }]);
   assert.equal(meta.type, "piano");
   assert.ok(meta.memorySnippet.includes("琴声"));

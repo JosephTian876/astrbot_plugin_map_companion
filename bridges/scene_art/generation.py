@@ -346,6 +346,7 @@ class SceneArtGenerationMixin:
                 override_weather=override_weather,
                 override_lighting=override_lighting,
                 override_framing=override_framing,
+                world_canon=getattr(world, "world_canon", None),
             )
 
         is_raw_nai = eff_prompt_mode == "raw_nai_tags"
@@ -418,6 +419,7 @@ class SceneArtGenerationMixin:
                 "indoor_or_outdoor": snap.indoor_or_outdoor,
                 "weather": str((snap.weather or {}).get("condition") or ""),
                 "solar_phase": snap.solar_phase,
+                "world_canon": getattr(world, "world_canon", None) or {},
             }
 
             async def _regen_scene(refined_prompt: str) -> tuple[bytes, str] | None:
@@ -937,7 +939,12 @@ class SceneArtGenerationMixin:
             target="indoor", space_id=space_id, world_id=world_id
         )
         assert space is not None
-        prompt = compose_floorplan_prompt(space, style_hint=style_hint, aesthetic_hint=world.aesthetic_hint)
+        prompt = compose_floorplan_prompt(
+            space,
+            style_hint=style_hint,
+            aesthetic_hint=world.aesthetic_hint,
+            world_canon=getattr(world, "world_canon", None),
+        )
 
         parsed_refs = self._parse_reference_list(reference_images)
         struct_bytes: bytes | None = None
@@ -1014,6 +1021,7 @@ class SceneArtGenerationMixin:
                 "space_name": space.name,
                 "room_count": len(space.rooms),
                 "room_names": [rm.name for rm in space.rooms[:10]],
+                "world_canon": getattr(world, "world_canon", None) or {},
             }
 
             async def _regen_floorplan(refined_prompt: str) -> tuple[bytes, str] | None:

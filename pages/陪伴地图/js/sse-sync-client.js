@@ -964,7 +964,7 @@ export function setupAdaptiveRealtimeSync(app, store, apiClient) {
   } else {
     const port = Number(store.state.standalone_port ?? store.state.config?.standalone_port) || 18768;
     const enabled = (store.state.standalone_enabled ?? store.state.config?.standalone_enabled) !== false;
-    import("./map-tile-transport.js?v=1.0.0")
+    import("./map-tile-transport.js?v=1.1.0")
       .then(({ probeDirectLoopbackBase }) =>
         probeDirectLoopbackBase({ standalonePort: port, standaloneEnabled: enabled })
       )

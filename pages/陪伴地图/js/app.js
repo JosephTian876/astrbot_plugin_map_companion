@@ -57,7 +57,7 @@ class MapCompanionApp {
   _ensureMobileUx() {
     if (this.mobileUx) return Promise.resolve(this.mobileUx);
     if (!this._mobileUxPromise) {
-      this._mobileUxPromise = import("./mobile-ux-controller.js?v=1.0.0").then((m) => {
+      this._mobileUxPromise = import("./mobile-ux-controller.js?v=1.1.0").then((m) => {
         this.mobileUx = new m.MobileUxController(this); this.mobileUx.mount();
         if (store.state?.world) this.mobileUx.sync(store.state);
         return this.mobileUx;
@@ -597,7 +597,7 @@ class MapCompanionApp {
   _syncSynergyHud(state) {
     if (typeof document === "undefined") return;
     if (!this._synergyHudModPromise) {
-      this._synergyHudModPromise = import("./map-synergy-hud.js?v=1.0.0").catch(() => {
+      this._synergyHudModPromise = import("./map-synergy-hud.js?v=1.1.0").catch(() => {
         this._synergyHudModPromise = null;
         return null;
       });
@@ -1162,7 +1162,7 @@ class MapCompanionApp {
     });
   }
   async openStandalonePage() {
-    const { computeReachableStandaloneUrl, openStandaloneFullscreen } = await import("./standalone-fullscreen.js?v=1.0.0");
+    const { computeReachableStandaloneUrl, openStandaloneFullscreen } = await import("./standalone-fullscreen.js?v=1.1.0");
     const url = computeReachableStandaloneUrl({
       tunnelUrl: store.state.tunnel?.public_url || "",
       standalonePort: Number(store.state.standalone_port ?? store.state.config?.standalone_port) || 18768,

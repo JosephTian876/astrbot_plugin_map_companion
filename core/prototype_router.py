@@ -503,6 +503,14 @@ PERSONA_TEMPLATE_PROTOTYPE_ROUTES: tuple[PrototypeRoute, ...] = (
             "A metropolitan creative persona thriving in a stylish downtown studio district.",
         ),
     ),
+    PrototypeRoute(
+        name="mobile_ark",
+        utterances=(
+            "A sci-fi captain, operator, pilot, or wanderer traveling across frontier wastelands aboard a mobile landship, starship, airship, or touring ark.",
+            "乘坐移动陆行舰、星际飞船、巡航舰桥或房车方舟穿越边境荒原与星海的科幻舰长、干员或旅人设定。",
+            "A futuristic nomad crew member operating from a mobile command deck, hangar bay, and traveling ark.",
+        ),
+    ),
 )
 
 ROUTINE_INTENT_PROTOTYPE_ROUTES: tuple[PrototypeRoute, ...] = (

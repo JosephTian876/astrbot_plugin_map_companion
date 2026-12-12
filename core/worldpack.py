@@ -437,6 +437,7 @@ class WorldPackManager:
             "aesthetic_hint": bundle.world.aesthetic_hint,
             "default_city": dict(bundle.world.default_city),
             "vector_map": dict(w_dict.get("vector_map") or {}),
+            "world_canon": dict(w_dict.get("world_canon") or {}),
             "world": w_dict,
             "indoor_spaces": [s.to_dict() for s in bundle.indoor_spaces],
             "places": [p.to_dict() for p in bundle.places],
@@ -476,6 +477,8 @@ class WorldPackManager:
             "template_id",
             "preset_id",
             "tags",
+            "world_canon",
+            "canon",
             "role_id",
             "role_name",
         ):

@@ -174,6 +174,8 @@ def build_world_live_context(
     scope_kind: str = "private",
     timezone_mode: str = "",
     past_visit: str = "",
+    world_canon: Mapping[str, Any] | None = None,
+    user_home: Mapping[str, Any] | None = None,
     max_tokens: int = MAX_WORLD_CONTEXT_TOKENS,
 ) -> dict[str, Any]:
     """Serialize compact ``world_live_context`` (<= 135 tokens) with strict group privacy."""
@@ -251,6 +253,28 @@ def build_world_live_context(
     if world_familiarity == "fog_explore":
         ctx["anti_spoiler"] = "严防剧透未抵达地点"
 
+    # Declared WorldCanon pets ONLY (0 extra tokens when no pets are explicitly owned!)
+    declared_pets: list[Mapping[str, Any]] = []
+    if indoor_space is not None and getattr(indoor_space, "pets", None):
+        declared_pets.extend(p for p in indoor_space.pets if isinstance(p, Mapping))
+    if isinstance(world_canon, Mapping):
+        canon_pets = world_canon.get("pets") or world_canon.get("household_pets") or []
+        if isinstance(canon_pets, list):
+            seen_ids = {str(p.get("id") or "") for p in declared_pets if p.get("id")}
+            for p in canon_pets:
+                if isinstance(p, Mapping):
+                    pid = str(p.get("id") or "")
+                    if not pid or pid not in seen_ids:
+                        declared_pets.append(p)
+    if declared_pets:
+        pet_labels: list[str] = []
+        for p in declared_pets[:3]:
+            sp = str(p.get("species") or "pet").strip()
+            nm = str(p.get("name") or "").strip()
+            pet_labels.append(truncate_chars(f"{nm}({sp})" if nm else sp, 14))
+        if pet_labels:
+            ctx["pets"] = pet_labels
+
     # PRIVATE SCOPE ONLY — 100% stripped when scope_kind == "group"!
     if not is_group:
         ctx["co_present"] = bool(snap.co_present)
@@ -279,6 +303,17 @@ def build_world_live_context(
                 loc_city = str((ulc.get("location") or {}).get("city") or ulc.get("city") or "").strip()
                 if loc_city and loc_city != "你的城市":
                     ctx["user_city"] = truncate_chars(loc_city, 12)
+        # Travel-away separation: 0 extra tokens when at_home; compact +2 fields only when traveling_away!
+        stay_source = user_home if isinstance(user_home, Mapping) else {}
+        if not stay_source and isinstance(ulc, Mapping):
+            stay_source = ulc.get("location") if isinstance(ulc.get("location"), Mapping) else {}
+        stay_mode = str(stay_source.get("stay_mode") or "").strip().lower()
+        if stay_mode == "traveling_away":
+            hb = stay_source.get("home_base") if isinstance(stay_source.get("home_base"), Mapping) else {}
+            hb_city = str(hb.get("city") or stay_source.get("home_city") or "").strip()
+            if hb_city and hb_city != "你的城市":
+                ctx["user_home_city"] = truncate_chars(hb_city, 12)
+            ctx["user_stay_mode"] = "traveling_away"
         if past_visit and str(past_visit).strip():
             ctx["past_visit"] = truncate_chars(past_visit, MAX_PAST_VISIT_HINT_CHARS)
 

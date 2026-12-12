@@ -178,8 +178,34 @@ export class TopbarController {
         liveText.textContent = parts.fullText;
       }
       const placeNote = snap.place_name && snap.place_name !== parts.city ? `（${snap.place_name}）` : "";
-      const tip = `${parts.fullText}${placeNote}`;
+      const isFollow = Boolean(
+        snap.distance_arc?.timezone_mode === "follow_user" ||
+        snap.timezone_mode === "follow_user" ||
+        state.config?.role_timezone_mode === "follow_user"
+      );
+      let realLocalClock = "";
+      if (isFollow && typeof Intl !== "undefined") {
+        const curPlace = (state.places || []).find((p) => p?.place_id === snap.place_id);
+        const cityTz = curPlace?.timezone || "";
+        if (cityTz && cityTz !== snap.timezone) {
+          try {
+            realLocalClock = new Intl.DateTimeFormat("zh-CN", {
+              timeZone: cityTz,
+              hour: "2-digit",
+              minute: "2-digit",
+              hour12: false,
+            }).format(new Date());
+          } catch (_) {
+            realLocalClock = "";
+          }
+        }
+      }
+      const followNote = isFollow
+        ? ` · 作息同频你的时区${realLocalClock ? `（${parts.city || "当地"}真实时刻 ${realLocalClock}）` : "（保留当地风景与天气）"}`
+        : "";
+      const tip = `${parts.fullText}${placeNote}${followNote}`;
       if (livePill) livePill.title = tip;
+      if (timeEl) timeEl.title = tip;
       liveText.title = tip;
     }
 

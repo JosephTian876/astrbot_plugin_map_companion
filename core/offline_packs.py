@@ -25,6 +25,7 @@ import os
 import re
 import sqlite3
 import struct
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -1193,32 +1194,104 @@ class OfflinePackManager:
     def _save_mounted_registry(self) -> None:
         self._save_setting(self.SETTINGS_MOUNTED_KEY, list(self._mounted.values()))
 
-    # ---------------------------------------------------- Tier 0 Natural Earth
-    def get_natural_earth(self) -> dict[str, Any]:
-        """Return Tier 0 Natural Earth 110m vector bundle (Public Domain / CC0)."""
-        if self._natural_earth_cache is not None:
-            return self._natural_earth_cache
-        if self._natural_earth_path.is_file():
-            self._natural_earth_cache = json.loads(self._natural_earth_path.read_text(encoding="utf-8"))
-            return self._natural_earth_cache
-        if self._legacy_offline_geo_path.is_file():
-            return json.loads(self._legacy_offline_geo_path.read_text(encoding="utf-8"))
-        return {"type": "FeatureCollection", "features": [], "cities": []}
+    # ---------------------------------------------------- Tier 0 Natural Earth & HD 1:10m Pack
+    def get_hd_geo_pack_info(self) -> dict[str, Any]:
+        """Inspect installed ``pack_offline_geo_hd_v1`` (Natural Earth 1:10m vectors) cleanly."""
+        pack_id = "pack_offline_geo_hd_v1"
+        geo_dir = self.data_dir / "packs" / pack_id / "geo"
+        if not geo_dir.is_dir():
+            return {"installed": False, "pack_id": pack_id, "scale": "1:110m", "layers": {}}
+        index_path = geo_dir / "layers_index.json"
+        raw_layers: dict[str, Any] = {}
+        if index_path.is_file():
+            try:
+                parsed = json.loads(index_path.read_text(encoding="utf-8"))
+                if isinstance(parsed.get("layers"), dict):
+                    raw_layers = parsed["layers"]
+            except Exception:
+                raw_layers = {}
+        default_map = {
+            "countries": "geo/ne_10m_admin_0_countries.geojson",
+            "coastline": "geo/ne_10m_coastline.geojson",
+            "boundaries": "geo/ne_10m_admin_0_boundary_lines_land.geojson",
+            "rivers": "geo/ne_10m_rivers_lake_centerlines.geojson",
+            "lakes": "geo/ne_10m_lakes.geojson",
+        }
+        layers: dict[str, dict[str, Any]] = {}
+        for key, fallback_rel in default_map.items():
+            meta = raw_layers.get(key) if isinstance(raw_layers.get(key), dict) else {}
+            rel = str(meta.get("path") or fallback_rel).replace("\\", "/")
+            fpath = self.data_dir / "packs" / pack_id / rel
+            if fpath.is_file():
+                layers[key] = {
+                    "path": rel,
+                    "url": f"./api/packs/{pack_id}/files/{rel}",
+                    "scale": str(meta.get("scale") or "1:10m"),
+                    "bytes": int(meta.get("bytes") or fpath.stat().st_size),
+                    "feature_count": int(meta.get("feature_count") or 0),
+                }
+        return {
+            "installed": bool(layers),
+            "pack_id": pack_id,
+            "scale": "1:10m" if layers else "1:110m",
+            "layers": layers,
+        }
+
+    def get_natural_earth(self, *, prefer_hd: bool = False) -> dict[str, Any]:
+        """Return Tier 0 Natural Earth vector bundle, wired with installed 1:10m HD pack layers."""
+        if self._natural_earth_cache is None:
+            if self._natural_earth_path.is_file():
+                self._natural_earth_cache = json.loads(self._natural_earth_path.read_text(encoding="utf-8"))
+            elif self._legacy_offline_geo_path.is_file():
+                self._natural_earth_cache = json.loads(self._legacy_offline_geo_path.read_text(encoding="utf-8"))
+            else:
+                self._natural_earth_cache = {"type": "FeatureCollection", "features": [], "cities": []}
+
+        base = self._natural_earth_cache
+        hd_info = self.get_hd_geo_pack_info()
+        if not hd_info["installed"]:
+            return {**base, "hd_pack": hd_info}
+
+        if prefer_hd:
+            countries_meta = hd_info["layers"].get("countries") or hd_info["layers"].get("coastline")
+            if countries_meta:
+                hd_path = self.data_dir / "packs" / hd_info["pack_id"] / countries_meta["path"]
+                try:
+                    hd_fc = json.loads(hd_path.read_text(encoding="utf-8"))
+                    if isinstance(hd_fc, dict) and isinstance(hd_fc.get("features"), list):
+                        return {
+                            **base,
+                            "type": "FeatureCollection",
+                            "features": hd_fc["features"],
+                            "metadata": {
+                                **(base.get("metadata") if isinstance(base.get("metadata"), dict) else {}),
+                                "source": "Natural Earth 1:10m HD Expansion Pack",
+                                "scale": "1:10m",
+                            },
+                            "hd_pack": hd_info,
+                        }
+                except Exception as exc:
+                    logger.warning("Failed to load HD Natural Earth layer %s: %s", hd_path, exc)
+
+        return {**base, "hd_pack": hd_info}
 
     def get_natural_earth_info(self) -> dict[str, Any]:
         exists = self._natural_earth_path.is_file()
         size_bytes = self._natural_earth_path.stat().st_size if exists else 0
         data = self.get_natural_earth()
         meta = data.get("metadata") if isinstance(data, dict) else {}
+        hd_info = data.get("hd_pack") if isinstance(data.get("hd_pack"), dict) else self.get_hd_geo_pack_info()
         return {
-            "available": exists,
+            "available": exists or bool(hd_info.get("installed")),
             "path": "data/natural_earth_110m.json",
             "size_bytes": size_bytes,
             "license": "Public Domain (CC0)",
-            "source": (meta or {}).get("source", "Natural Earth 110m"),
+            "source": "Natural Earth 1:10m HD + 110m" if hd_info.get("installed") else (meta or {}).get("source", "Natural Earth 110m"),
             "country_count": len(data.get("features") or []),
             "city_count": len(data.get("cities") or []),
             "ocean_count": len((data.get("oceans") or {}).get("features") or []),
+            "hd_pack_installed": bool(hd_info.get("installed")),
+            "hd_pack": hd_info,
         }
 
     # ----------------------------------------------------- Pack Inspection
@@ -1970,8 +2043,17 @@ class OfflinePackManager:
             job["updated_at"] = time.time()
 
             # Initialize resumable SQLite staging container (.mbtiles.part) off the event loop
-            def _open_and_scan_staging() -> tuple[sqlite3.Connection, set[tuple[int, int, int]]]:
+            staging_conns: list[sqlite3.Connection] = []
+            cancel_flag = threading.Event()
+
+            def _open_and_scan_staging() -> tuple[sqlite3.Connection | None, set[tuple[int, int, int]]]:
+                if cancel_flag.is_set():
+                    return None, set()
                 c = sqlite3.connect(str(part_path), timeout=30.0, check_same_thread=False)
+                staging_conns.append(c)
+                if cancel_flag.is_set():
+                    c.close()
+                    return None, set()
                 c.execute("PRAGMA journal_mode=WAL")
                 c.execute("PRAGMA synchronous=NORMAL")
                 c.execute("CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value TEXT)")
@@ -1985,9 +2067,14 @@ class OfflinePackManager:
                     (int(r[0]), int(r[1]), int(r[2]))
                     for r in c.execute("SELECT zoom_level, tile_column, tile_row FROM tiles").fetchall()
                 }
+                if cancel_flag.is_set():
+                    c.close()
+                    return None, set()
                 return c, rows
 
             conn, existing_rows = await asyncio.to_thread(_open_and_scan_staging)
+            if conn is None:
+                raise asyncio.CancelledError()
 
             pending: list[tuple[int, int, int]] = []
             already_done = 0
@@ -2277,18 +2364,30 @@ class OfflinePackManager:
             job["size_bytes"] = final_path.stat().st_size
             job["updated_at"] = time.time()
         except asyncio.CancelledError:
+            if "cancel_flag" in locals():
+                cancel_flag.set()
             if conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     pass
                 conn = None
+            for stray_c in locals().get("staging_conns") or ():
+                try:
+                    stray_c.close()
+                except Exception:
+                    pass
             job["status"] = "cancelled"
             job["updated_at"] = time.time()
             # Clean up partial staging file on cancel
-            part_path.unlink(missing_ok=True)
-            for suffix in ("-wal", "-shm"):
-                Path(str(part_path) + suffix).unlink(missing_ok=True)
+            for _attempt in range(3):
+                try:
+                    part_path.unlink(missing_ok=True)
+                    for suffix in ("-wal", "-shm"):
+                        Path(str(part_path) + suffix).unlink(missing_ok=True)
+                    break
+                except OSError:
+                    time.sleep(0.03)
             raise
         except Exception as exc:
             if conn is not None:

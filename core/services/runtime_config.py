@@ -786,8 +786,8 @@ class RuntimeConfigService(StateSnapshotMixin):
         self._schedule_broadcast("quota_update", {"quota": self.geo_gateway.get_quota_status(), "session": result})
         return result
 
-    def get_offline_geo(self) -> dict[str, Any]:
-        return self.offline_packs.get_natural_earth()
+    def get_offline_geo(self, *, prefer_hd: bool = False) -> dict[str, Any]:
+        return self.offline_packs.get_natural_earth(prefer_hd=prefer_hd)
 
     def _collect_active_world_cities(
         self,

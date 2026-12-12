@@ -577,17 +577,17 @@ test("Item #10: Real street/rail waypoints preserved, split [0..p]/[p..1], and g
 
 // ==================== Item #11: 14-Tool Skills, IME Guard & ? 使用说明 Modal ====================
 
-test("Item #11: SkillsToolsController exposes all 16 tools (5+1 default) with dynamic preset counts", async () => {
-  assert.equal(BUILTIN_SKILL_TOOLS.length, 16);
+test("Item #11: SkillsToolsController exposes 3 consolidated domain tools with dynamic preset counts", async () => {
+  assert.equal(BUILTIN_SKILL_TOOLS.length, 3);
   const stats = computeSkillToolStats(BUILTIN_SKILL_TOOLS);
-  assert.equal(stats.total, 16);
-  assert.equal(stats.enabledCount, 6);
-  assert.equal(BUILTIN_SKILL_TOOLS.filter((t) => t.tier === "basic").length, 9);
-  assert.equal(BUILTIN_SKILL_TOOLS.filter((t) => t.tier === "advanced").length, 7);
+  assert.equal(stats.total, 3);
+  assert.equal(stats.enabledCount, 3);
+  assert.equal(BUILTIN_SKILL_TOOLS.filter((t) => t.tier === "basic").length, 2);
+  assert.equal(BUILTIN_SKILL_TOOLS.filter((t) => t.tier === "advanced").length, 1);
 
   const toasts = [];
   const ctrl = new SkillsToolsController({ ui: { toast: (m) => toasts.push(m) } });
-  assert.equal(ctrl.tools.length, 16);
+  assert.equal(ctrl.tools.length, 3);
 });
 
 test("Item #11: IME Enter guard on #ge-search-input & ? 使用说明 modal wired in Ctrl+K, Earth search & Result card", async () => {
