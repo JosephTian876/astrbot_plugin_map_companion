@@ -284,7 +284,7 @@ class WorldLifecycleService(WorldEditingMixin):
             for world in self.storage.list_worlds():
                 places_by_id = {p.place_id: p for p in self.storage.list_places(world.world_id)}
                 for edge in self.storage.list_edges(world.world_id):
-                    if self._is_bogus_synthesized_flight_edge(edge, places_by_id):
+                    if edge.origin == "planned" and self._is_bogus_synthesized_flight_edge(edge, places_by_id):
                         self.storage.delete_edge(world.world_id, edge.edge_id)
                         removed += 1
         except Exception as exc:

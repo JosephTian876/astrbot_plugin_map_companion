@@ -678,6 +678,7 @@ async def test_brouter_rail_and_tram_duration_recompute_and_dirty_cache_self_hea
             svc.storage.upsert_edge(
                 TransitEdge(
                     edge_id="edge:zurich:apartment->geneva:festival_hall:rail",
+                    origin="brouter_v1",
                     world_id=world.world_id,
                     from_place_id=apt.place_id,
                     to_place_id=geneva.place_id,
@@ -691,6 +692,7 @@ async def test_brouter_rail_and_tram_duration_recompute_and_dirty_cache_self_hea
             svc.storage.upsert_edge(
                 TransitEdge(
                     edge_id="edge:zurich:apartment->zurich:tonhalle:tram",
+                    origin="brouter_v1",
                     world_id=world.world_id,
                     from_place_id=apt.place_id,
                     to_place_id="zurich:tonhalle",
@@ -701,13 +703,23 @@ async def test_brouter_rail_and_tram_duration_recompute_and_dirty_cache_self_hea
                     waypoints=[[47.3769, 8.5417], [47.3660, 8.5380]],
                 )
             )
+            for source in ("manual", "unknown", "imported"):
+                svc.storage.upsert_edge(TransitEdge(
+                    edge_id=f"hand_{source}", world_id=world.world_id, origin=source,
+                    from_place_id=geneva.place_id, to_place_id=apt.place_id,
+                    mode="rail", distance_km=45.0, duration_min=60.0,
+                ))
+            expiry = svc.storage.get_cached_route(ckey_rail)["expires_at"]
             res = router.heal_brouter_dirty_caches(svc.storage)
             assert res["route_cache_healed"] >= 1
             assert res["edges_healed"] >= 2
 
             healed_rc = svc.storage.get_cached_route(ckey_rail)
             assert healed_rc is not None and 148.0 <= healed_rc["duration_min"] <= 155.0
+            assert healed_rc["expires_at"] == expiry
             edges_by_id = {e.edge_id: e for e in svc.storage.list_edges(world.world_id)}
+            for source in ("manual", "unknown", "imported"):
+                assert edges_by_id[f"hand_{source}"].duration_min == 60.0
             assert 148.0 <= edges_by_id["edge:zurich:apartment->geneva:festival_hall:rail"].duration_min <= 155.0
             assert 26.0 <= edges_by_id["edge:zurich:apartment->zurich:tonhalle:tram"].duration_min <= 31.0
         finally:

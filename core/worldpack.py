@@ -418,11 +418,14 @@ class WorldPackManager:
         if not path.exists():
             raise FileNotFoundError(f"Template '{preset_id}' not found in {self.presets_dir}")
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return self.parse_bundle_dict(
+        bundle = self.parse_bundle_dict(
             raw,
             override_role_id=override_role_id,
             override_role_name=override_role_name,
         )
+        for edge in bundle.edges:
+            edge.origin = "preset"
+        return bundle
 
     @staticmethod
     def bundle_to_worldpack_v2_dict(bundle: WorldBundle) -> dict[str, Any]:
@@ -1027,17 +1030,8 @@ class WorldPackManager:
                         summary=f"由自然语言描述添加的{extra['city']}远行站点。",
                     )
                 )
-                edges.append(
-                    TransitEdge(
-                        edge_id=f"edge:{home_id}->{epid}:flight",
-                        world_id=world_id,
-                        from_place_id=home_id,
-                        to_place_id=epid,
-                        mode="flight",
-                        label=f"直飞航线 {primary['city']} → {extra['city']}",
-                        duration_min=180.0,
-                    )
-                )
+                # The travel planner can include ground transfers. Do not invent a direct
+                # flight from a residence to a city centre in permanent world topology.
         else:
             archetype_id = str(world_archetype or "").strip().lower()
             if archetype_id not in _CUSTOM_ARCHETYPES_BY_ID:

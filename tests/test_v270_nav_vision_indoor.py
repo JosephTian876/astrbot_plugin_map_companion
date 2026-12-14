@@ -334,7 +334,7 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
         self.svc.storage.upsert_place(zrh_cafe)
         self.svc.storage.upsert_place(osa_cafe)
 
-        # Seed a legacy bogus synthesized flight edge directly into DB and verify sanitizer deletes it
+        # An unmarked legacy flight must be preserved. Only the planner's own transient edge can be pruned.
         bogus = TransitEdge(
             edge_id="edge:zrh:cafe_test->osa:cafe_test:flight",
             world_id=world.world_id,
@@ -345,6 +345,10 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
             duration_min=660,
             distance_km=9200.0,
         )
+        self.svc.storage.upsert_edge(bogus)
+        self.assertEqual(self.svc._sanitize_bogus_flight_edges(), 0)
+        self.assertIsNotNone(self.svc.storage.find_edge(world.world_id, zrh_cafe.place_id, osa_cafe.place_id))
+        bogus.origin = "planned"
         self.svc.storage.upsert_edge(bogus)
         removed = self.svc._sanitize_bogus_flight_edges()
         self.assertGreaterEqual(removed, 1)

@@ -1200,6 +1200,7 @@ class TransitEdge:
     distance_km: float = 0.0
     waypoints: list[list[float]] = field(default_factory=list)
     bidirectional: bool = True
+    origin: str = "unknown"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1213,6 +1214,7 @@ class TransitEdge:
             "distance_km": round(float(self.distance_km), 2),
             "waypoints": [list(pt) for pt in self.waypoints],
             "bidirectional": bool(self.bidirectional),
+            "origin": self.origin,
         }
 
     @classmethod
@@ -1237,6 +1239,7 @@ class TransitEdge:
             distance_km=max(0.0, _safe_float(data.get("distance_km"), 0.0)),
             waypoints=waypoints,
             bidirectional=bool(data.get("bidirectional", True)),
+            origin=str(data.get("origin") or "unknown"),
         )
 
 

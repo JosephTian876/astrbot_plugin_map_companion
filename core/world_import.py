@@ -158,7 +158,7 @@ def prepare_copy(bundle: WorldBundle, cleaner: ImageCleaner | None) -> WorldBund
         )
         for p in bundle.places
     ]
-    edges = [replace(e, world_id=world_id) for e in bundle.edges]
+    edges = [replace(e, world_id=world_id, origin="imported") for e in bundle.edges]
     start = str(bundle.initial_presence.get("current_place_id") or places[0].place_id)
     if start not in {p.place_id for p in places}:
         raise ValueError("初始位置引用了不存在的地点。")

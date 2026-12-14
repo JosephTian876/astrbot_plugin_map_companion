@@ -220,6 +220,7 @@ CREATE TABLE IF NOT EXISTS transit_edges (
     distance_km REAL NOT NULL DEFAULT 0.0,
     waypoints_json TEXT NOT NULL DEFAULT '[]',
     bidirectional INTEGER NOT NULL DEFAULT 1,
+    origin TEXT NOT NULL DEFAULT 'unknown',
     PRIMARY KEY (world_id, edge_id)
 );
 
@@ -925,6 +926,10 @@ class MapStorage:
         Tables already scoped (photo_pins, place_memories, art_jobs, scene_auto_art_state,
         journey_logs, scene_messages, itinerary_legs, world_snapshots, ...) are untouched.
         """
+        edge_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(transit_edges)")}
+        if "origin" not in edge_cols:
+            self._conn.execute("ALTER TABLE transit_edges ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown'")
+
         album_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(travel_album)").fetchall()}
         if "role_id" not in album_cols:
             self._conn.execute("ALTER TABLE travel_album ADD COLUMN role_id TEXT NOT NULL DEFAULT ''")
@@ -1789,8 +1794,8 @@ class MapStorage:
                 """
                 INSERT INTO transit_edges (
                     edge_id, world_id, from_place_id, to_place_id, mode,
-                    label, duration_min, distance_km, waypoints_json, bidirectional
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    label, duration_min, distance_km, waypoints_json, bidirectional, origin
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(world_id, edge_id) DO UPDATE SET
                     from_place_id=excluded.from_place_id,
                     to_place_id=excluded.to_place_id,
@@ -1799,7 +1804,8 @@ class MapStorage:
                     duration_min=excluded.duration_min,
                     distance_km=excluded.distance_km,
                     waypoints_json=excluded.waypoints_json,
-                    bidirectional=excluded.bidirectional
+                    bidirectional=excluded.bidirectional,
+                    origin=excluded.origin
                 """,
                 (
                     edge.edge_id,
@@ -1812,6 +1818,7 @@ class MapStorage:
                     float(edge.distance_km),
                     json.dumps(edge.waypoints, ensure_ascii=False),
                     1 if edge.bidirectional else 0,
+                    edge.origin,
                 ),
             )
         return edge
@@ -1841,6 +1848,7 @@ class MapStorage:
                 distance_km=float(r["distance_km"]),
                 waypoints=_loads(r["waypoints_json"], []),
                 bidirectional=bool(r["bidirectional"]),
+                origin=r["origin"],
             )
             for r in rows
         ]
@@ -2594,6 +2602,16 @@ class MapStorage:
                 "created_at": float(row["created_at"] or 0.0),
                 "expires_at": float(row["expires_at"] or 0.0),
             }
+
+    def repair_cached_duration(self, key: str, previous: float, corrected: float) -> bool:
+        """Repair only the matching legacy route. Preserve its original expiry."""
+        with self._cache_lock:
+            result = self._cache_conn.execute(
+                "UPDATE route_cache SET duration_min=? WHERE cache_key=? AND source='brouter' "
+                "AND duration_min=? AND expires_at>?",
+                (corrected, key, previous, time.time()),
+            )
+            return bool(result.rowcount)
 
     def put_cached_route(
         self,

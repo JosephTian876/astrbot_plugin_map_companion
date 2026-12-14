@@ -804,6 +804,11 @@ class MapCompanionService(
             except asyncio.CancelledError:
                 pass
             self._bg_task = None
+        pending = list(self._bg_tasks)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         flush_fn = getattr(self, "flush_pending_device_io", None)
         if callable(flush_fn):
             try:

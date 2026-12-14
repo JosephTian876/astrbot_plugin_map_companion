@@ -171,21 +171,17 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             duration_min=plan.duration_min,
             distance_km=plan.distance_km,
             waypoints=plan.waypoints,
+            origin="planned",
         )
-        if existing_edge is not None and (not existing_edge.waypoints or len(existing_edge.waypoints) <= 2) and plan.waypoints:
-            edge_obj = replace(
-                existing_edge,
-                waypoints=plan.waypoints,
-                duration_min=plan.duration_min or existing_edge.duration_min,
-                distance_km=plan.distance_km or existing_edge.distance_km,
-            )
         places_by_id = {origin.place_id: origin, destination.place_id: destination}
-        should_save_edge = existing_edge is not None or not self._is_bogus_synthesized_flight_edge(edge_obj, places_by_id)
+        should_save_edge = existing_edge is None and not self._is_bogus_synthesized_flight_edge(edge_obj, places_by_id)
 
         def _commit_travel_start_sync() -> None:
             with self.storage.transaction():
                 self.storage.upsert_presence(updated_presence)
-                if should_save_edge:
+                if should_save_edge and not self.storage.find_edge(
+                    world.world_id, origin.place_id, destination.place_id, edge_obj.mode,
+                ):
                     self.storage.upsert_edge(edge_obj)
 
         await asyncio.to_thread(_commit_travel_start_sync)
@@ -1301,7 +1297,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         wid = str(world_id or "").strip()
         if not wid:
             return False
-        if not self.routing_engine.enable_online_routing and not self.routing_engine.is_amap_proxy_available():
+        if self._stopped or not self.routing_engine.enable_online_routing:
             return False
         cache_key = f"{wid}|{str(city or '').strip().lower()}"
         history: dict[str, float] = getattr(self, "_edge_prewarm_ts", None)
@@ -1314,7 +1310,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             return False
         edges = self.storage.list_edges(wid)
         has_cold = any(
-            str(e.mode or "walk").lower() not in ("flight", "custom", "ferry")
+            e.origin in ("planned", "preset") and str(e.mode or "walk").lower() not in ("flight", "custom", "ferry")
             and (not e.waypoints or len(e.waypoints) <= 2)
             for e in edges
         )
@@ -1332,17 +1328,33 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 places, cur_edges = await asyncio.to_thread(
                     lambda: (self.storage.list_places(wid), self.storage.list_edges(wid))
                 )
-                await self.routing_engine.prewarm_edges_async(
-                    places,
-                    cur_edges,
-                    city=city,
-                    max_edges=max_edges,
-                    on_edge_updated=self.storage.upsert_edge,
-                )
+                old = {edge.edge_id: edge for edge in cur_edges}
+                coordinates = {place.place_id: (place.lat, place.lng) for place in places}
+
+                def fill_if_current(updated: TransitEdge) -> None:
+                    if self._stopped or not self.routing_engine.enable_online_routing:
+                        return
+                    with self.storage.transaction():
+                        current = next((edge for edge in self.storage.list_edges(wid) if edge.edge_id == updated.edge_id), None)
+                        if not current or current != old.get(updated.edge_id):
+                            return
+                        for pid in (current.from_place_id, current.to_place_id):
+                            place = self.storage.get_place(wid, pid)
+                            if not place or coordinates.get(pid) != (place.lat, place.lng):
+                                return
+                        if not self._stopped and self.routing_engine.enable_online_routing:
+                            self.storage.upsert_edge(updated)
+
+                async with asyncio.timeout(30):
+                    await self.routing_engine.prewarm_edges_async(
+                        places, cur_edges, city=city, max_edges=max_edges, on_edge_updated=fill_if_current,
+                    )
             except Exception as exc:
                 diagnostics.logger.debug("Background edge pre-warm finished with warning: %s", type(exc).__name__)
 
-        loop.create_task(_run_prewarm())
+        task = loop.create_task(_run_prewarm())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
         return True
 
     def _schedule_host_presence_notify(self, **event: Any) -> None:

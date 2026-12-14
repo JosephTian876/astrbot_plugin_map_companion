@@ -19,7 +19,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
@@ -398,6 +398,7 @@ class TestV340TrackBPostcardsNavAndLinks(unittest.IsolatedAsyncioTestCase):
         cold_edge = TransitEdge(
             world_id=world.world_id,
             edge_id="edge_zrh_cold",
+            origin="planned",
             from_place_id="zrh_a",
             to_place_id="zrh_b",
             mode="walk",
@@ -449,6 +450,54 @@ class TestV340TrackBPostcardsNavAndLinks(unittest.IsolatedAsyncioTestCase):
             e for e in self.service.storage.list_edges(world.world_id) if e.edge_id == "edge_zrh_cold"
         )
         self.assertGreaterEqual(len(refreshed.waypoints), 3)
+        self.assertEqual(refreshed.duration_min, cold_edge.duration_min)
+
+        # A late geometry response cannot recreate a deleted edge or replace an edit.
+        async def delayed(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return {"waypoints": [[1, 1], [2, 2], [3, 3]], "duration_min": 99}
+
+        for operation in ("edit", "delete", "stop"):
+            started, release = asyncio.Event(), asyncio.Event()
+            self.service.storage.upsert_edge(cold_edge)
+            self.service._edge_prewarm_ts.clear()
+            with patch.object(self.service.routing_engine, "_fetch_ground_segment_online", side_effect=delayed):
+                self.assertTrue(self.service.schedule_prewarm_active_city_edges(world.world_id, city="苏黎世"))
+                await asyncio.wait_for(started.wait(), 2)
+                if operation == "delete":
+                    self.service.storage.delete_edge(world.world_id, cold_edge.edge_id)
+                elif operation == "edit":
+                    cold_edge.label = "edited"
+                    self.service.storage.upsert_edge(cold_edge)
+                else:
+                    await self.service.stop_background_loop()
+                release.set()
+                await asyncio.gather(*list(self.service._bg_tasks))
+                remaining = [e for e in self.service.storage.list_edges(world.world_id) if e.edge_id == cold_edge.edge_id]
+                self.assertEqual(remaining, [] if operation == "delete" else [cold_edge])
+
+    async def test_route_gate_cache_expiry_and_pack_detach(self) -> None:
+        router = self.service.routing_engine
+        router.set_online_routing_enabled(False)
+        proxy = AsyncMock()
+        router.attach_amap_proxy(amap_proxy=proxy, amap_proxy_available_fn=lambda: True)
+        coords = (31.23, 121.47, 31.26, 121.48, "walk")
+        key = router.make_cache_key(*coords)
+        self.assertIsNone(await router._fetch_ground_segment_online(*coords))
+        proxy.assert_not_called()
+        route = dict(waypoints=[[31.23, 121.47], [31.26, 121.48]], mode="walk",
+                     duration_min=8, distance_km=1, source="osrm")
+        router._put_cached_route(key, **route)
+        self.assertTrue(await router._fetch_ground_segment_online(*coords))
+        later = time.time() + ROUTE_CACHE_TTL_SECONDS + 60
+        with patch("time.time", return_value=later):
+            self.assertIsNone(await router._fetch_ground_segment_online(*coords))
+        router.set_offline_route_provider(lambda _: route)
+        self.assertTrue(await router._fetch_ground_segment_online(*coords))
+        router.set_offline_route_provider(None)
+        self.assertIsNone(await router._fetch_ground_segment_online(*coords))
+        proxy.assert_not_called()
 
     # ---------- Item #11: SKILL.md v3.4.0 parity & AST Core Purity ----------
 

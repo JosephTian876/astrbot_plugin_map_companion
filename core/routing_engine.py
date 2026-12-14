@@ -19,10 +19,13 @@ Supports:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
+import threading
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -613,6 +616,7 @@ class RoutingEngine:
         self.storage = storage
         self.assets_dir = Path(assets_dir) if assets_dir else None
         self._route_cache: dict[str, dict[str, Any]] = {}
+        self._cache_lock = threading.Lock()
         self._prewarming_keys: set[str] = set()
         self._amap_proxy: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None
         self._amap_proxy_available_fn: Callable[[], bool] = lambda: False
@@ -1124,6 +1128,7 @@ class RoutingEngine:
             "distance_km": round(float(rec.get("distance_km") or 0.0), 2),
             "duration_min": round(float(rec.get("duration_min") or 0.0), 1),
             "source": str(rec.get("source") or "cached_online"),
+            "expires_at": float(rec.get("expires_at") or 0),
         }
         m = str(mode or rec.get("mode") or "").strip().lower()
         if not m and ":" in cache_key:
@@ -1147,28 +1152,33 @@ class RoutingEngine:
                     )
         return out
 
+    def _remember_route(self, key: str, record: dict[str, Any]) -> None:
+        with self._cache_lock:
+            self._route_cache[key] = record
+            if len(self._route_cache) > 256:
+                self._route_cache.pop(next(iter(self._route_cache)))
+
     def _get_cached_route(self, cache_key: str, *, mode: str = "") -> dict[str, Any] | None:
-        mem = self._route_cache.get(cache_key)
-        if mem:
-            healed = self._sanitize_route_record(mem, mode, cache_key=cache_key, persist_if_healed=True)
-            self._route_cache[cache_key] = healed
-            return healed
-        if self.storage is not None and callable(getattr(self.storage, "get_cached_route", None)):
+        with self._cache_lock:
+            cached = self._route_cache.get(cache_key)
+            if cached and cached["expires_at"] > time.time():
+                return cached
+            self._route_cache.pop(cache_key, None)
+        if callable(getattr(self.storage, "get_cached_route", None)):
             try:
-                db_hit = self.storage.get_cached_route(cache_key)
-                if db_hit:
-                    healed = self._sanitize_route_record(db_hit, mode, cache_key=cache_key, persist_if_healed=True)
-                    self._route_cache[cache_key] = healed
-                    return healed
+                row = self.storage.get_cached_route(cache_key)
+                if row and row.get("waypoints") and row.get("source") not in (None, "", "route_cache", "unknown"):
+                    record = self._sanitize_route_record(row, mode, cache_key=cache_key)
+                    self._remember_route(cache_key, record)
+                    return record
             except Exception as exc:
-                diagnostics.logger.debug("SQLite route_cache lookup skipped: %s", type(exc).__name__)
+                diagnostics.logger.debug("SQLite route cache lookup skipped: %s", type(exc).__name__)
+        # Consult the current mount each time: an unmounted file must not survive in RAM.
         if callable(self._offline_route_provider):
             try:
-                pack_hit = self._offline_route_provider(cache_key)
-                if pack_hit and pack_hit.get("waypoints"):
-                    healed = self._sanitize_route_record(pack_hit, mode, cache_key=cache_key, persist_if_healed=False)
-                    self._route_cache[cache_key] = healed
-                    return healed
+                hit = self._offline_route_provider(cache_key)
+                if hit and hit.get("waypoints") and hit.get("source"):
+                    return self._sanitize_route_record(hit, mode, cache_key=cache_key)
             except Exception as exc:
                 diagnostics.logger.debug("Offline pack cached_routes lookup skipped: %s", type(exc).__name__)
         return None
@@ -1180,11 +1190,10 @@ class RoutingEngine:
             return {"route_cache_healed": 0, "edges_healed": 0}
         rc_healed = 0
         edges_healed = 0
-        brouter_keys: set[str] = set()
 
         # 1. Heal route_cache rows in tiles.sqlite3
         list_rc = getattr(st, "list_cached_routes", None)
-        put_rc = getattr(st, "put_cached_route", None)
+        repair = getattr(st, "repair_cached_duration", None)
         if callable(list_rc):
             try:
                 rows = list_rc(limit=1000)
@@ -1198,75 +1207,29 @@ class RoutingEngine:
                 m = str(row.get("mode") or "").strip().lower()
                 if not m and ":" in ckey:
                     m = ckey.rsplit(":", 1)[-1].strip().lower()
-                if ckey:
-                    brouter_keys.add(ckey)
                 dist_km = float(row.get("distance_km") or 0.0)
                 dur_min = float(row.get("duration_min") or 0.0)
                 if m in _BROUTER_TRANSIT_RECOMPUTE_MODES and dist_km > 0.0:
                     expected = estimate_routed_duration_min(dist_km, m)
                     if abs(dur_min - expected) > 0.5:
-                        wps = row.get("waypoints") or []
-                        if callable(put_rc) and len(wps) >= 2:
-                            put_rc(
-                                cache_key=ckey,
-                                mode=m,
-                                waypoints=wps,
-                                distance_km=dist_km,
-                                duration_min=expected,
-                                source="brouter",
-                                ttl_seconds=ROUTE_CACHE_TTL_SECONDS,
-                            )
-                        self._route_cache.pop(ckey, None)
-                        rc_healed += 1
+                        if callable(repair) and repair(ckey, dur_min, expected):
+                            with self._cache_lock:
+                                self._route_cache.pop(ckey, None)
+                            rc_healed += 1
 
-        # 2. Heal transit_edges rows in world.sqlite3
-        list_worlds = getattr(st, "list_worlds", None)
-        list_places = getattr(st, "list_places", None)
-        list_edges = getattr(st, "list_edges", None)
-        upsert_edge = getattr(st, "upsert_edge", None)
-        if callable(list_worlds) and callable(list_places) and callable(list_edges) and callable(upsert_edge):
-            try:
-                worlds = list_worlds()
-            except Exception:
-                worlds = []
-            for w in worlds:
-                try:
-                    place_map = {p.place_id: p for p in list_places(w.world_id)}
-                    edges = list_edges(w.world_id)
-                except Exception:
-                    continue
-                for edge in edges:
-                    m = str(edge.mode or "").strip().lower()
-                    if m not in _BROUTER_TRANSIT_RECOMPUTE_MODES:
+        # Only a known legacy engine origin can authorize correction of a stored edge.
+        # Endpoint coincidence and a speed of 45 km/h do not identify the author.
+        if callable(getattr(st, "list_worlds", None)) and callable(getattr(st, "list_edges", None)):
+            for world in st.list_worlds():
+                for edge in st.list_edges(world.world_id):
+                    if edge.origin != "brouter_v1" or not is_brouter_fake_45kmh_duration(
+                        edge.distance_km, edge.duration_min, edge.mode
+                    ):
                         continue
-                    dist_km = float(edge.distance_km or 0.0)
-                    dur_min = float(edge.duration_min or 0.0)
-                    if dist_km <= 0.0 or dur_min <= 0.0:
-                        continue
-                    a = place_map.get(edge.from_place_id)
-                    b = place_map.get(edge.to_place_id)
-                    from_brouter_cache = False
-                    if a is not None and b is not None:
-                        fwd_key = self.make_cache_key(a.lat, a.lng, b.lat, b.lng, m)
-                        rev_key = self.make_cache_key(b.lat, b.lng, a.lat, a.lng, m)
-                        from_brouter_cache = (fwd_key in brouter_keys) or (rev_key in brouter_keys)
-                    if from_brouter_cache or is_brouter_fake_45kmh_duration(dist_km, dur_min, m):
-                        expected = estimate_routed_duration_min(dist_km, m)
-                        if abs(dur_min - expected) > 0.5:
-                            healed_edge = TransitEdge(
-                                edge_id=edge.edge_id,
-                                world_id=edge.world_id,
-                                from_place_id=edge.from_place_id,
-                                to_place_id=edge.to_place_id,
-                                mode=edge.mode,
-                                label=edge.label,
-                                duration_min=expected,
-                                distance_km=edge.distance_km,
-                                waypoints=list(edge.waypoints or []),
-                                bidirectional=edge.bidirectional,
-                            )
-                            upsert_edge(healed_edge)
-                            edges_healed += 1
+                    expected = estimate_routed_duration_min(edge.distance_km, edge.mode)
+                    if abs(edge.duration_min - expected) > 0.5:
+                        st.upsert_edge(replace(edge, duration_min=expected, origin="brouter"))
+                        edges_healed += 1
 
         return {"route_cache_healed": rc_healed, "edges_healed": edges_healed}
 
@@ -1286,7 +1249,8 @@ class RoutingEngine:
             "duration_min": round(float(duration_min or 0.0), 1),
             "source": source,
         }
-        self._route_cache[cache_key] = rec
+        rec["expires_at"] = time.time() + ROUTE_CACHE_TTL_SECONDS
+        self._remember_route(cache_key, rec)
         if self.storage is not None and callable(getattr(self.storage, "put_cached_route", None)):
             try:
                 self.storage.put_cached_route(
@@ -1321,7 +1285,7 @@ class RoutingEngine:
 
         # Always check memory / SQLite / offline regional pack cached_routes BEFORE online gate!
         cache_key = self.make_cache_key(o_lat, o_lng, d_lat, d_lng, mode)
-        cached = self._get_cached_route(cache_key, mode=mode)
+        cached = await asyncio.to_thread(self._get_cached_route, cache_key, mode=mode)
         if cached and cached.get("waypoints"):
             return {
                 "waypoints": [list(pt) for pt in cached["waypoints"]],
@@ -1332,7 +1296,7 @@ class RoutingEngine:
 
         in_china = is_in_china_mainland(o_lat, o_lng) and is_in_china_mainland(d_lat, d_lng)
         can_use_amap_proxy = in_china and not self.amap_key and self.is_amap_proxy_available()
-        if not self.enable_online_routing and not can_use_amap_proxy:
+        if not self.enable_online_routing:
             return None
 
         try:
@@ -1343,9 +1307,9 @@ class RoutingEngine:
                 res = await self._fetch_amap_proxy_route_coords(o_lat, o_lng, d_lat, d_lng, mode, city=city)
             elif self.enable_online_routing:
                 res = await self._fetch_non_china_route(o_lat, o_lng, d_lat, d_lng, mode)
-            if res and res.get("waypoints") and len(res["waypoints"]) >= 2:
-                self._put_cached_route(
-                    cache_key,
+            if self.enable_online_routing and res and res.get("waypoints") and len(res["waypoints"]) >= 2:
+                await asyncio.to_thread(
+                    self._put_cached_route, cache_key,
                     mode=mode,
                     waypoints=res["waypoints"],
                     distance_km=float(res.get("distance_km") or 0.0),
@@ -1622,7 +1586,7 @@ class RoutingEngine:
         city: str = "",
     ) -> dict[str, Any] | None:
         """Invoke private_companion's server-side AMap direction proxy (GCJ-02 <-> WGS-84)."""
-        if self._amap_proxy is None:
+        if self._amap_proxy is None or not self.enable_online_routing:
             return None
         o_lat, o_lng = wgs84_to_gcj02(o_lat_wgs, o_lng_wgs)
         d_lat, d_lng = wgs84_to_gcj02(d_lat_wgs, d_lng_wgs)
@@ -1822,6 +1786,8 @@ class RoutingEngine:
             profiles = ("trekking",)
         lonlats = f"{o_lng:.6f},{o_lat:.6f}|{d_lng:.6f},{d_lat:.6f}"
         for profile in profiles:
+            if not self.enable_online_routing:
+                return None
             url = (
                 f"https://brouter.de/brouter?lonlats={lonlats}"
                 f"&profile={profile}&alternativeidx=0&format=geojson"
@@ -1936,11 +1902,13 @@ class RoutingEngine:
                 self._fetch_brouter_route,
             )
         for fetcher in order:
+            if not self.enable_online_routing:
+                return None
             res = await fetcher(o_lat, o_lng, d_lat, d_lng, mode)
             if res and res.get("waypoints") and len(res["waypoints"]) >= 2:
                 return res
         # NEVER call router.project-osrm.org/foot/ or /bike/ (car-graph trap)!
-        if mode in ("car", "taxi", "bus"):
+        if self.enable_online_routing and mode in ("car", "taxi", "bus"):
             return await self._fetch_osrm_car_fallback(o_lat, o_lng, d_lat, d_lng)
         return None
 
@@ -1965,16 +1933,18 @@ class RoutingEngine:
         on_edge_updated: Callable[[TransitEdge], Any] | None = None,
     ) -> int:
         """Lazily pre-warm real street/rail waypoints for unpopulated ground edges in the active city."""
-        if not self.enable_online_routing and not self.is_amap_proxy_available():
+        if not self.enable_online_routing:
             return 0
         place_map = {p.place_id: p for p in places if p and p.place_id}
         city_clean = str(city or "").strip().lower()
-        warmed = 0
+        warmed = attempts = 0
         cap = max(1, min(24, int(max_edges)))
 
         for edge in edges:
-            if warmed >= cap:
+            if attempts >= cap or not self.enable_online_routing:
                 break
+            if edge.origin not in ("planned", "preset"):
+                continue
             mode = str(edge.mode or "walk").strip().lower()
             if mode in ("flight", "custom", "ferry"):
                 continue
@@ -1995,6 +1965,7 @@ class RoutingEngine:
             if ckey in self._prewarming_keys:
                 continue
             self._prewarming_keys.add(ckey)
+            attempts += 1
             try:
                 seg = await self._fetch_ground_segment_online(
                     a.lat,
@@ -2005,20 +1976,9 @@ class RoutingEngine:
                     city=a.city or b.city or city,
                 )
                 if seg and seg.get("waypoints") and len(seg["waypoints"]) >= 2:
-                    updated = TransitEdge(
-                        edge_id=edge.edge_id,
-                        world_id=edge.world_id,
-                        from_place_id=edge.from_place_id,
-                        to_place_id=edge.to_place_id,
-                        mode=edge.mode,
-                        label=edge.label,
-                        duration_min=float(seg.get("duration_min") or edge.duration_min or 10.0),
-                        distance_km=float(seg.get("distance_km") or edge.distance_km or 0.0),
-                        waypoints=[list(pt) for pt in seg["waypoints"]],
-                        bidirectional=edge.bidirectional,
-                    )
-                    if callable(on_edge_updated):
-                        on_edge_updated(updated)
+                    updated = replace(edge, waypoints=[list(pt) for pt in seg["waypoints"]])
+                    if callable(on_edge_updated) and self.enable_online_routing:
+                        await asyncio.to_thread(on_edge_updated, updated)
                     warmed += 1
             except Exception as exc:
                 diagnostics.logger.debug("Edge pre-warm skipped (%s): %s", edge.edge_id, type(exc).__name__)

@@ -590,6 +590,7 @@ class WorldEditingMixin(MapServiceBase):
                 **dict(payload),
                 "world_id": world_id,
                 "mode": mode,
+                "origin": "manual",
                 "duration_min": duration_min,
                 "distance_km": round(dist_km, 2),
             },
