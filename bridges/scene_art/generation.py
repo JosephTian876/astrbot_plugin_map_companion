@@ -158,15 +158,15 @@ class SceneArtGenerationMixin:
         )
         sig_parts = _extract_scene_signature_parts(snap)
         cache_key = self._scene_file_key(sig_parts)
-        media_target = MediaTarget.resolve(self.service, rid, world.world_id)
+        media_target = await asyncio.to_thread(MediaTarget.resolve, self.service, rid, world.world_id)
         pin_only = eff_trigger == "auto:autonomous_photo_pin_only" or (
             eff_trigger in ("auto:arrival_auto_photo", "auto:location_transition")
             and self.service.config.get("autonomous_photo_share_mode") == "pin_only"
         )
         if pin_only:
             save_to_companion_album = False
-        if arrival_log_id and not self.service.journey_receipts.resolve(
-            arrival_log_id, rid, world.world_id, target_place.place_id,
+        if arrival_log_id and not await asyncio.to_thread(
+            self.service.journey_receipts.resolve, arrival_log_id, rid, world.world_id, target_place.place_id,
         ):
             return {"ok": False, "code": "authorization_changed", "message": "抵达事件的授权已经变化。"}
         override = bool(place_id and place_id != current_place.place_id) if selected_place is None else bool(selected_place)
@@ -188,11 +188,11 @@ class SceneArtGenerationMixin:
                     cache_key=cache_key, place_id=target_place.place_id
                 )
                 pin_out = None
-                removed = eff_trigger.startswith("auto") and self.service.storage.removed_photo_art(
-                    rid, world.world_id, str(existing.get("art_key") or cache_key),
+                removed = eff_trigger.startswith("auto") and await asyncio.to_thread(
+                    self.service.storage.removed_photo_art, rid, world.world_id, str(existing.get("art_key") or cache_key),
                 )
                 if pin_to_place and not removed:
-                    loaded = self._read_image_by_key(self.scene_art_dir, cache_key)
+                    loaded = await asyncio.to_thread(self._read_image_by_key, self.scene_art_dir, cache_key)
                     if loaded is not None:
                         cached_bytes = loaded[0]
                         cached_sha = hashlib.sha256(cached_bytes).hexdigest()
@@ -456,8 +456,8 @@ class SceneArtGenerationMixin:
                 regenerate_fn=_regen_scene,
             )
 
-        if arrival_log_id and not self.service.journey_receipts.resolve(
-            arrival_log_id, rid, world.world_id, target_place.place_id,
+        if arrival_log_id and not await asyncio.to_thread(
+            self.service.journey_receipts.resolve, arrival_log_id, rid, world.world_id, target_place.place_id,
         ):
             return {"ok": False, "code": "authorization_changed", "message": "抵达事件的授权已经变化。"}
         created_iso = snap.captured_at or utc_now_iso()
@@ -497,15 +497,15 @@ class SceneArtGenerationMixin:
             "cache_key": cache_key,
             **({"vision_review": vision_review_telemetry} if vision_review_telemetry is not None else {}),
         }
-        _mime, saved_ext, saved_etag = self._write_image_by_key(
-            self.scene_art_dir,
+        _mime, saved_ext, saved_etag = await asyncio.to_thread(
+            self._write_image_by_key, self.scene_art_dir,
             art_key,
             raw_bytes,
             meta=common_meta, media_target=media_target,
         )
         # Keep {cache_key} purely as the current-stage pointer!
-        self._write_image_by_key(
-            self.scene_art_dir,
+        await asyncio.to_thread(
+            self._write_image_by_key, self.scene_art_dir,
             cache_key,
             raw_bytes,
             meta=common_meta, media_target=media_target,

@@ -697,8 +697,8 @@ class SceneArtMediaJobsMixin:
         )
         if not place_id:
             target_place = current_place
-        if target_place is None or (arrival_log_id and not self.service.journey_receipts.resolve(
-            arrival_log_id, rid, world.world_id, target_place.place_id,
+        if target_place is None or (arrival_log_id and not await asyncio.to_thread(
+            self.service.journey_receipts.resolve, arrival_log_id, rid, world.world_id, target_place.place_id,
         )):
             return {"ok": False, "triggered": False, "reason": "target_changed"}
 
@@ -735,7 +735,7 @@ class SceneArtMediaJobsMixin:
                     self.service.storage.list_photo_pins, world.world_id, role_id=rid, place_id=target_place.place_id,
                     owned=True, source=(art_key, "", ""), limit=1,
                 )
-                removed = self.service.storage.removed_photo_art(rid, world.world_id, art_key)
+                removed = await asyncio.to_thread(self.service.storage.removed_photo_art, rid, world.world_id, art_key)
                 pin_id = pins[0].pin_id if pins else ""
                 if not pin_id and not removed and reason in ("arrival_auto_photo", "autonomous_photo_pin_only"):
                     original = art_info.get("capture") or {}
@@ -747,7 +747,7 @@ class SceneArtMediaJobsMixin:
                             pin = await asyncio.to_thread(
                                 self._create_photo_pin_from_bytes,
                                 raw=loaded[0], role_id=rid, place_id=target_place.place_id,
-                                media_target=MediaTarget.resolve(self.service, rid, world.world_id),
+                                media_target=await asyncio.to_thread(MediaTarget.resolve, self.service, rid, world.world_id),
                                 art_key=art_key, caption=target_place.name, source_tag="scene_art",
                                 taken_at=original.get("taken_at") or art_info.get("generated_at"),
                                 capture=original, lat=original.get("lat"), lng=original.get("lng"),
