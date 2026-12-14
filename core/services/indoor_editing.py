@@ -77,7 +77,7 @@ class IndoorEditingMixin(MapServiceBase):
         if indoor and (indoor.world_id != world_id or indoor.place_id != place.place_id):
             return None
         if indoor is not None:
-            return self._maybe_upgrade_legacy_archetype_space(indoor, place=place)
+            return indoor
         # Optional mobile base (campervan / yacht / airship / touring RV) stays accessible everywhere
         for sp in self.storage.list_indoor_spaces(world_id):
             if sp.is_mobile_base:

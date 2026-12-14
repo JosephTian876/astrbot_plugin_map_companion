@@ -469,6 +469,27 @@ async def test_world_context_writer_standalone_dedup_and_all_four_llm_tools():
             res_tier_a = await plugin.map_look_around(priv_ev, target="room", include_image=True)
             assert json.loads(res_tier_a.content[0].text)["visual_source"].startswith("tier_a:")
 
+            svc = plugin.service
+            _, world, pres, current = svc.resolve_active_context()
+            space = svc.storage.get_indoor_space(current.indoor_space_id)
+            other = next(room for room in space.rooms if room.room_id != pres.room_id)
+            room = await svc.look_around(target="room", include_image=True, room_id=other.room_id)
+            assert room["sight"]["room"]["room_id"] == other.room_id
+            assert room["visual_source"].startswith("tier_b:")
+            public = await svc.look_around(scope="group", target="room", include_image=True)
+            assert public["jpeg_bytes"] is None and public["sight"]["room"] is None
+            outside = next(p for p in svc.storage.list_places(world.world_id) if not p.indoor_space_id)
+            before = svc.storage.write_revision
+            await svc.look_around(place_id=outside.place_id, target="room", include_image=False)
+            assert svc.storage.write_revision == before
+            assert not svc.storage.get_place(world.world_id, outside.place_id).indoor_space_id
+            with pytest.raises(ValueError):
+                svc.put_vision_snapshot({"raw_bytes": _make_sample_room_image(), "layout_rev": space.layout_rev + 1})
+            space.layout_rev += 1
+            svc.storage.upsert_indoor_space(space)
+            after = await svc.look_around(target="room", include_image=True)
+            assert after["visual_source"].startswith("tier_b:")
+
             # Text-only fallback when include_image=False & group privacy stripping
             res_grp = await plugin.map_look_around(grp_ev, target="room", include_image=False)
             assert len(res_grp.content) == 1

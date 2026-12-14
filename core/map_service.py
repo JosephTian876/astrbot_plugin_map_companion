@@ -319,7 +319,7 @@ class MapCompanionService(
         self._presence_notify_fn: Callable[..., Any] | None = None
         self._config_persist_fn: Callable[[dict[str, Any]], bool | None] | None = None
         self._llm_tool_sync_fn: Callable[[str, bool], Any] | None = None
-        self._last_weather_codes: dict[str, str] = {}
+        self._last_weather_codes: dict[tuple[str, str, str], str] = {}
         self._arrival_locks: dict[str, asyncio.Lock] = {}
         self._arrival_sync_lock = threading.RLock()
         self._settings_lock = threading.RLock()

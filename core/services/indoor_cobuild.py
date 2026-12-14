@@ -432,7 +432,7 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         *,
         max_age_seconds: float = 1800.0,
     ) -> str:
-        rid, world, _, _ = self.resolve_active_context(role_id=role_id, world_id=world_id)
+        rid, world, _, _ = self.resolve_active_context(role_id=role_id, world_id=world_id, auto_advance_commute=False)
         entry = self._recent_room_changes.get((rid, world.world_id))
         if not entry:
             return ""

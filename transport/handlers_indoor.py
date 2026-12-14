@@ -98,6 +98,11 @@ async def h_vision_snapshot(ctx: RouterContext, req: NeutralRequest) -> HttpResu
                 payload = {**meta, "raw_bytes": upload.data if upload.found else None}
         else:
             payload = await req.json()
+        if req.qs("scope", "private") != "private":
+            return err("实时画面仅限私人窗口。", 403)
+        for key in ("role_id", "world_id", "layout_rev"):
+            if req.q(key) is not None:
+                payload.setdefault(key, req.q(key))
         return ok(await asyncio.to_thread(ctx.service.put_vision_snapshot, payload))
     except ValueError as exc:
         return err(str(exc), 400)

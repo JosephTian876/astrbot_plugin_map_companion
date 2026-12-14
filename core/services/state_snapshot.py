@@ -237,6 +237,7 @@ class StateSnapshotMixin(MapServiceBase):
         scope_kind: str = "private",
         companion_snapshot: Mapping[str, Any] | None = None,
         now_utc: datetime | None = None,
+        observe_only: bool = False,
     ) -> SceneSnapshot:
         is_group = (scope_kind or "private").strip().lower() == "group"
         comp_snap = (
@@ -295,8 +296,9 @@ class StateSnapshotMixin(MapServiceBase):
             u_weather = None
 
         # Detect notable weather shift for proactive candidate
-        prev_code = self._last_weather_codes.get(place.place_id)
-        if prev_code and prev_code != w_info.code and w_info.code in ("snow_light", "snow", "rain", "rain_heavy", "storm"):
+        weather_key = (world.role_id, world.world_id, place.place_id)
+        prev_code = self._last_weather_codes.get(weather_key)
+        if not observe_only and not is_group and prev_code and prev_code != w_info.code and w_info.code in ("snow_light", "snow", "rain", "rain_heavy", "storm"):
             cand = self.encounter_engine.build_proactive_candidate(
                 role_id=world.role_id,
                 event_type="weather_shift",
@@ -305,7 +307,8 @@ class StateSnapshotMixin(MapServiceBase):
             )
             if cand is not None:
                 await asyncio.to_thread(self.storage.add_proactive_candidate, cand)
-        self._last_weather_codes[place.place_id] = w_info.code
+        if not observe_only and not is_group:
+            self._last_weather_codes[weather_key] = w_info.code
 
         return await asyncio.to_thread(
             self._build_snapshot_sync,
