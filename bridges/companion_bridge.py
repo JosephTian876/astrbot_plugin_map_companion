@@ -700,8 +700,15 @@ class CompanionBridge:
             return False
         return True
 
+    def _available_api(self, explicit: Any = None) -> Any | None:
+        if not self._is_enabled_fn() or self.service.config.get("enable_companion_bridge", True) is not True:
+            return None
+        return explicit or self._host_api or discover_private_companion_api()
+
     @property
     def is_connected(self) -> bool:
+        if not self._is_enabled_fn() or self.service.config.get("enable_companion_bridge", True) is not True:
+            return False
         has_binding = bool(
             self._host_api is not None
             and (
@@ -771,7 +778,7 @@ class CompanionBridge:
     # ------------------------------------------------ Capability probing
     def _peer(self, api: Any | None = None) -> PeerCapabilities | None:
         """Resolve (and cache per host object) the probed capabilities of ``private_companion``."""
-        target = api if api is not None else (self._host_api or discover_private_companion_api())
+        target = self._available_api(api)
         if target is None:
             return None
         if self._caps is None or self._caps.owner is not target:
@@ -1255,7 +1262,7 @@ class CompanionBridge:
         """Push declarative map/room location into CEP v2 ``companion.external-state.v1``."""
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return {"ok": False, "reason": "bridge_disabled"}
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
         caps = self._peer(api)
         put_fn = caps.get("put_external_state") if caps is not None else None
         if put_fn is None:
@@ -1337,7 +1344,7 @@ class CompanionBridge:
         """Push an idempotent map experience afterglow via CEP v2 ``record_external_afterglow``."""
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return {"ok": False, "reason": "bridge_disabled"}
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
         caps = self._peer(api)
         rec_fn = caps.get("record_external_afterglow") if caps is not None else None
         if rec_fn is None:
@@ -1631,7 +1638,7 @@ class CompanionBridge:
 
     def get_connected_role_profile(self) -> dict[str, Any]:
         """Dynamically pull connected character's name, persona, city & private-chat binding."""
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         if api is not None and self._role_profile_cache_ttl_s > 0:
             cached = self._role_profile_cache
             if (
@@ -1885,7 +1892,7 @@ class CompanionBridge:
         _skip_snapshot_probe: bool = False,
     ) -> dict[str, Any] | None:
         """Pull secret-free live companion mood from ``private_companion`` (zero hard dependency)."""
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         if api is None:
             return None
 
@@ -2110,7 +2117,7 @@ class CompanionBridge:
         ZERO hardcoded QQ IDs, ZERO hard imports, 100% standalone-safe when
         ``astrbot_plugin_private_companion`` is absent.
         """
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         snap: dict[str, Any] = {
             "connected": bool(self.is_connected or api is not None),
             "user_id": "",
@@ -3921,7 +3928,7 @@ class CompanionBridge:
         user_id: str = "",
     ) -> dict[str, Any]:
         """Safely read private_companion's configured task model route (secret-free)."""
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         route_kind = str(kind or "image.prompt_authoring").strip()
         if api is None:
             return {"connected": False, "kind": route_kind, "provider": "", "fallback": ""}
@@ -3959,7 +3966,7 @@ class CompanionBridge:
         namespace: str = "map",
     ) -> int:
         """Push live map state updates onto ``private_companion`` mobile ``/events/ws`` as ``ext.map.<event>``."""
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         if api is None:
             return 0
         ev = str(event_type or "").strip().lower()
@@ -3972,12 +3979,14 @@ class CompanionBridge:
             if not callable(raw_fn):
                 return 0
         uid = str(user_id or data.get("scope_user_id") or "").strip()
-        if not uid:
-            ids = self._identity_kwargs(api)
-            uid = str(ids.get("user_id") or self._resolved_user_id or "").strip()
-        if not uid:
-            uid = "*"
-        payload = {k: v for k, v in data.items() if k != "scope_user_id"}
+        if not uid or uid == "*" or (user_id and data.get("scope_user_id") not in (None, "", user_id)):
+            return 0
+        payload = {
+            k: data[k] for k in (
+                "event_id", "revision", "world_id", "role_id", "place_id", "space_id", "layout_rev",
+                "pin_id", "photo_id", "memory_id", "proposal_id", "kind", "decision",
+            ) if k in data
+        }
         try:
             if pusher is not None and pusher.can_call(uid, namespace, ev, payload):
                 res = pusher.call(uid, namespace, ev, payload)
@@ -3998,7 +4007,7 @@ class CompanionBridge:
         remains the single authoritative owner of ``role_state`` (zero dual-brain
         ping-pong loops!).
         """
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         if api is None:
             return False
         payload = {
@@ -4249,7 +4258,7 @@ class CompanionBridge:
                         pass
             return None
 
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         if api is None:
             return None
 
@@ -4778,7 +4787,7 @@ class CompanionBridge:
         doc = normalize_room_sync_payload(payload, default_origin="map_companion")
         if doc is None or doc["origin"] != "map_companion":
             return False  # never bounce cottage-originated documents back to the cottage
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         caps = self._peer(api)
         if caps is None:
             return False
@@ -4842,7 +4851,7 @@ class CompanionBridge:
         """Read the latest cottage ``companion.room-sync.v1`` envelope (prefers CEP v1 ``sync_room_state('get')``)."""
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return None
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
         caps = self._peer(api)
         if caps is None:
             return None
@@ -4929,7 +4938,7 @@ class CompanionBridge:
         """
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return {"delivered": False, "blocked": False, "reason": "bridge_disabled"}
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
         if api is None:
             return {"delivered": False, "blocked": False, "reason": "companion_absent"}
 
@@ -5018,7 +5027,7 @@ class CompanionBridge:
         """
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return {"submitted": False, "fallback_pin_only": True, "reason": "bridge_disabled"}
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
         if api is None:
             return {"submitted": False, "fallback_pin_only": True, "reason": "companion_absent"}
 
@@ -5132,7 +5141,7 @@ class CompanionBridge:
         if not bool(self.service.config.get("sync_cottage_house_style", True)):
             return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "room_sync_disabled"}
 
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
         if api is None:
             return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "companion_absent"}
 
@@ -5319,7 +5328,7 @@ class CompanionBridge:
             except Exception:
                 resolved_user_id = ""
 
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
         return await invoke_external_album_image_registration(
             service=self.service,
             host_api=api,

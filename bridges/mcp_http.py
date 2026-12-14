@@ -231,7 +231,9 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
             draft_params.setdefault("action", "help")
             return await _dispatch_tool_call(service, "map_cocreate_draft", draft_params)
         if act == "plan_itinerary":
-            if bool(merged.get("clear_only", False)):
+            if "clear_only" in merged and type(merged["clear_only"]) is not bool:
+                return {"isError": True, "content": [{"type": "text", "text": "请明确确认是否清空计划。"}]}
+            if merged.get("clear_only") is True:
                 res = await asyncio.to_thread(service.cancel_itinerary, {})
             else:
                 legs = merged.get("legs_json", merged.get("legs", "[]"))

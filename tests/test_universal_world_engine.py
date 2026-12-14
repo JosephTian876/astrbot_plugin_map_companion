@@ -859,7 +859,7 @@ class TestNaiBridgeAndAstrBotLlmTools(unittest.IsolatedAsyncioTestCase):
             ):
                 self.assertIn(expected, route_paths, f"Missing Dashboard route {expected}")
 
-            dummy_ev = types.SimpleNamespace(message_str="")
+            dummy_ev = types.SimpleNamespace(message_str="", is_private_chat=lambda: True, is_admin=lambda: True)
 
             # Tool 1: map_apply_world_template
             out1 = await plugin.map_apply_world_template(dummy_ev, "fantasy_tower")

@@ -52,6 +52,37 @@ def _make_plugin(tmp_path: Path, config: dict[str, Any] | None = None) -> map_ma
 # 1. Stranger private DM blocked; owner gets single-use 5-min ?code= URL
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
+async def test_plugin_disable_and_bridge_disable_keep_distinct_boundaries(tmp_path: Path) -> None:
+    with patch.object(map_main.StarTools, "get_data_dir", side_effect=AssertionError):
+        disabled = map_main.MapCompanionPlugin(None, {"enabled": False})
+        await disabled.initialize()
+        assert not disabled.runtime_ready and disabled.extension_api is None
+        req = SimpleNamespace(tools=[{"name": "map_observe"}, {"name": "other"}])
+        await disabled.on_llm_request_ambient_world(None, req)
+        assert req.tools == [{"name": "other"}]
+        await disabled.terminate()
+    with (
+        patch.object(map_main.StarTools, "get_data_dir", return_value=tmp_path),
+        patch("bridges.companion_bridge.discover_private_companion_api") as companion,
+        patch("bridges.memory_bridge.discover_memory_companion_bridge") as memory,
+    ):
+        plugin = map_main.MapCompanionPlugin(None, {
+            "enabled": True, "enable_standalone_server": False, "enable_companion_bridge": False,
+            "enable_online_routing": False,
+        })
+        try:
+            await plugin.initialize()
+            assert plugin.runtime_ready
+            boot = await plugin.service.get_bootstrap()
+            assert boot["world"] and not boot["companion_connected"]
+            assert not plugin.companion_bridge.try_register()
+        finally:
+            await plugin.terminate()
+        companion.assert_not_called()
+        memory.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_private_dm_owner_gate_and_single_use_code_exchange(tmp_path: Path) -> None:
     plugin = _make_plugin(tmp_path, config={"owner_user_ids": ["owner_42"]})
     try:
@@ -68,6 +99,25 @@ async def test_private_dm_owner_gate_and_single_use_code_exchange(tmp_path: Path
         assert "token=" not in stranger_text
         assert "code=" not in stranger_text
         assert "pub.example.com" not in stranger_text
+        plugin.service.config.update(
+            allow_group_world_mutations=True, group_mutation_ids=["chosen"], group_mutation_actions=["map_move_to_place"],
+        )
+        for event in (stranger_ev, SimpleNamespace(is_private_chat=lambda: True), None):
+            assert plugin._group_scope_blocked_message(event, "map_move_to_place")
+            with patch.object(plugin.service, "check_world", return_value={}) as query:
+                await plugin.map_check_world(event, mode="album")
+                assert query.call_args.kwargs["scope"] == "group"
+        group = SimpleNamespace(is_private_chat=lambda: False, get_group_id=lambda: "chosen")
+        assert not plugin._group_scope_blocked_message(group, "map_move_to_place")
+        assert plugin._group_scope_blocked_message(group, "map_generate_scene_art")
+        stranger_ev.unified_msg_origin = "fake:friend:other"
+        with patch.object(plugin.companion_bridge, "get_private_chat_binding", return_value={
+            "bound": True, "user_id": "stranger_999", "umo": "fake:friend:bound",
+        }):
+            assert plugin._resolve_access_scope(stranger_ev) == "public_dm"
+            stranger_ev.unified_msg_origin = "fake:friend:bound"
+            assert plugin._resolve_access_scope(stranger_ev) == "private"
+        stranger_ev.unified_msg_origin = ""
 
         # Stranger cannot run mutating subcommands in private DM
         stranger_mut = SimpleNamespace(

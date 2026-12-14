@@ -299,7 +299,7 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
             self.assertIn(("activate", "map_room_studio"), ctx_events)
 
             from types import SimpleNamespace
-            dummy_ev = SimpleNamespace(message_str="", plain_result=lambda text: text)
+            dummy_ev = SimpleNamespace(message_str="", plain_result=lambda text: text, is_private_chat=lambda: True, is_admin=lambda: True)
             # Disabled tool returns clear disabled message instead of executing
             blocked_msg = await plugin.map_create_world(dummy_ev, "建一座山谷小镇")
             self.assertIn("已", blocked_msg)

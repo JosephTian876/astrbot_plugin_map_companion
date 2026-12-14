@@ -153,8 +153,9 @@ class MemoryBridge:
         with self._cache_lock:
             self._location_cache.clear()
 
-    @staticmethod
-    def get_external_bridge() -> Any | None:
+    def get_external_bridge(self) -> Any | None:
+        if not self.service.config.get("enable_companion_bridge", True):
+            return None
         return discover_memory_companion_bridge()
 
     @staticmethod

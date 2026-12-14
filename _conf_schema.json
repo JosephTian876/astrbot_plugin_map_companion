@@ -67,6 +67,25 @@
         "default": [],
         "hint": "默认仅允许 AstrBot 管理员或陪伴主插件已绑定主人在私聊中打开地图链接与执行修改指令，防止陌生人私聊越权；如需额外授权请填入平台用户编号。"
       },
+      "allow_group_world_mutations": {
+        "description": "允许指定群使用已选的地图操作",
+        "type": "bool",
+        "default": false,
+        "hint": "还需要填写群号并选择动作。任一清单为空时，群聊只能使用公开查询。"
+      },
+      "group_mutation_ids": {
+        "description": "获准操作地图的群号",
+        "type": "list",
+        "items": {"type": "string"},
+        "default": []
+      },
+      "group_mutation_actions": {
+        "description": "这些群可用的动作",
+        "type": "list",
+        "items": {"type": "string"},
+        "default": [],
+        "hint": "按需填写 map_move_to_place（移动）、map_plan_itinerary（规划行程）或 map_generate_scene_art（绘图，可能消耗额度）。"
+      },
       "default_role_name": {
         "description": "默认伙伴显示名称",
         "type": "string",

@@ -292,7 +292,7 @@ class MapCompanionExtensionAPI:
 
     def register_scene_chat_handler(self, handler: Any) -> None:
         """Allow legacy hosts to register a scene-chat handler (refused when CEP v1 whisper router is active)."""
-        if self.plugin.companion_bridge.cep_v1_active:
+        if not self.plugin.service.config.get("enable_companion_bridge", True) or self.plugin.companion_bridge.cep_v1_active:
             return
         self.plugin.service.register_scene_chat_handler(handler)
 
@@ -507,6 +507,9 @@ class MapCompanionPlugin(Star):
         self.config = raw_cfg
         self.enabled: bool = bool(raw_cfg.get("enabled", True))
         self.runtime_ready: bool = False
+        if not self.enabled:
+            self.extension_api = None
+            return
 
         data_dir = StarTools.get_data_dir(PLUGIN_NAME)
         if not data_dir:
@@ -524,23 +527,24 @@ class MapCompanionPlugin(Star):
             self.service,
             plugin=self,
             astrbot_context=self.context,
-            is_enabled_fn=lambda: bool(self.enabled and self.service.config.get("enabled", True)),
+            is_enabled_fn=lambda: bool(self.enabled and self.service.config.get("enabled", True) and self.service.config.get("enable_companion_bridge", True)),
             is_ready_fn=lambda: bool(self.runtime_ready),
         )
+        bridge_enabled = self.service.config.get("enable_companion_bridge", True) is True
         self.memory_bridge = MemoryBridge(self.service)
         self.avatar_bridge = CharacterAvatarBridge(
             self.service,
-            host_api_fn=lambda: self.companion_bridge._host_api or discover_private_companion_api(),
+            host_api_fn=self._available_host_api,
             companion_connected_fn=lambda: self.companion_bridge.is_connected,
         )
         self.user_avatar_bridge = UserAvatarBridge(
             self.service,
-            companion_snapshot_fn=self.companion_bridge.get_companion_snapshot,
+            companion_snapshot_fn=self.companion_bridge.get_companion_snapshot if bridge_enabled else None,
         )
         self.brand_icon_bridge = BrandIconBridge(self.service)
         self.scene_art_bridge = SceneArtBridge(
             self.service,
-            host_api_fn=lambda: self.companion_bridge._host_api or discover_private_companion_api(),
+            host_api_fn=self._available_host_api,
             astrbot_context=self.context,
             companion_bridge=self.companion_bridge,
             plugin=self,
@@ -564,19 +568,19 @@ class MapCompanionPlugin(Star):
             scene_art_capabilities_fn=self.scene_art_bridge.get_scene_art_capabilities,
             scene_auto_art_trigger_fn=self.scene_art_bridge.maybe_auto_generate_scene_art,
             role_profile_fn=self.companion_bridge.get_connected_role_profile,
-            live_mood_fn=self.companion_bridge.get_live_mood,
-            companion_snapshot_fn=self.companion_bridge.get_companion_snapshot,
+            live_mood_fn=self.companion_bridge.get_live_mood if bridge_enabled else None,
+            companion_snapshot_fn=self.companion_bridge.get_companion_snapshot if bridge_enabled else None,
             art_jobs_fn=self.scene_art_bridge.list_art_jobs,
-            private_chat_binding_fn=self.companion_bridge.get_private_chat_binding,
+            private_chat_binding_fn=self.companion_bridge.get_private_chat_binding if bridge_enabled else None,
             llm_callable=self._invoke_astrbot_llm,
             vision_llm_callable=self._invoke_astrbot_vision_llm,
             scene_chat_qq_sync_fn=self.scene_art_bridge.sync_scene_to_chat,
             config_persist_fn=self._persist_plugin_config,
             llm_tool_sync_fn=self._sync_single_llm_tool,
-            cottage_style_sync_fn=self.companion_bridge.sync_cottage_house_style,
-            room_sync_fn=self.companion_bridge.push_room_sync,
-            autonomous_photo_moment_fn=self.companion_bridge.submit_autonomous_photo_moment,
-            mobile_event_pusher=self.companion_bridge.push_mobile_event,
+            cottage_style_sync_fn=self.companion_bridge.sync_cottage_house_style if bridge_enabled else None,
+            room_sync_fn=self.companion_bridge.push_room_sync if bridge_enabled else None,
+            autonomous_photo_moment_fn=self.companion_bridge.submit_autonomous_photo_moment if bridge_enabled else None,
+            mobile_event_pusher=self.companion_bridge.push_mobile_event if bridge_enabled else None,
             embed_fn=self._make_prototype_embed_fn(),
         )
         self.web_server = MapWebServer(
@@ -1093,6 +1097,11 @@ class MapCompanionPlugin(Star):
             logger.warning("Plugin config save pending: %s", type(exc).__name__)
             return False
 
+    def _available_host_api(self):
+        if not self.enabled or not self.service.config.get("enable_companion_bridge", True):
+            return None
+        return self.companion_bridge._host_api
+
     async def _sync_single_llm_tool(self, tool_name: str, enabled: bool) -> bool:
         """Live activate/deactivate an AstrBot LLM tool without restart."""
         ctx = self.context
@@ -1153,56 +1162,55 @@ class MapCompanionPlugin(Star):
     _GROUP_GATED_CORE_TOOL_SET: frozenset[str] = frozenset(GROUP_GATED_CORE_TOOLS)
     _GROUP_GATED_AUTHORING_TOOL_SET: frozenset[str] = frozenset(GROUP_GATED_AUTHORING_TOOLS)
 
-    def _effective_group_gated_tool_set(self) -> frozenset[str]:
-        cfg = getattr(getattr(self, "service", None), "config", None)
-        allow_mutations = bool(cfg.get("allow_group_world_mutations", False)) if isinstance(cfg, Mapping) else False
-        return self._GROUP_GATED_CORE_TOOL_SET if allow_mutations else self._GROUP_GATED_AUTHORING_TOOL_SET
+    def _allowed_group_actions(self, event: Any) -> frozenset[str]:
+        cfg = self.service.config
+        if cfg.get("allow_group_world_mutations") is not True or event is None:
+            return frozenset()
+        group = getattr(event, "get_group_id", None)
+        try:
+            group_id = str((group() if callable(group) else getattr(event, "group_id", "")) or "").strip()
+        except Exception:
+            return frozenset()
+        allowed = cfg.get("group_mutation_ids")
+        actions = cfg.get("group_mutation_actions")
+        if not group_id or not isinstance(allowed, (list, tuple, set)) or not isinstance(actions, (list, tuple, set)):
+            return frozenset()
+        if group_id not in {str(item).strip() for item in allowed}:
+            return frozenset()
+        return frozenset(name for name in ("map_move_to_place", "map_plan_itinerary", "map_generate_scene_art")
+                         if name in actions and not self.service.is_llm_tool_disabled(name))
 
     def _disabled_tool_message(self, tool_name: str) -> str | None:
+        if not getattr(self, "enabled", True) or not self.service.config.get("enabled", True):
+            return "陪伴地图已停用。"
         if self.service.is_llm_tool_disabled(tool_name):
             canonical = resolve_canonical_llm_tool_name(tool_name)
-            return (
-                f"地图工具「{canonical}」目前已在「🧩 内置技能指南」中被用户关闭，"
-                f"请先在地图页面打开该工具开关后再重试。"
-            )
+            return f"地图工具「{canonical}」目前已被用户关闭，请先在地图技能设置中确认。"
         return None
 
     def _group_scope_blocked_message(self, event: Any, tool_name: str) -> str | None:
-        canonical = resolve_canonical_llm_tool_name(tool_name)
-        cfg = getattr(getattr(self, "service", None), "config", None)
-        allow_mutations = bool(cfg.get("allow_group_world_mutations", False)) if isinstance(cfg, Mapping) else False
-        is_core_gated = (
-            tool_name in self._GROUP_GATED_CORE_TOOL_SET
-            or tool_name in self._LEGACY_GROUP_GATED_CORE_TOOLS
-            or (tool_name in MAP_SKILL_TOOL_NAMES and canonical in self._GROUP_GATED_CORE_TOOL_SET)
-        )
-        is_mut_gated = (
-            is_core_gated
-            or tool_name in self._GROUP_GATED_AUTHORING_TOOL_SET
-            or tool_name in self._LEGACY_GROUP_GATED_MUTATION_TOOLS
-            or canonical in self._GROUP_GATED_AUTHORING_TOOL_SET
-        )
-        gated = is_core_gated if allow_mutations else is_mut_gated
-        if not gated:
+        access = self._resolve_access_scope(event)
+        if access == "private":
             return None
-        if self._detect_event_scope(event) == "group":
-            return (
-                f"地图写/创作工具「{tool_name}」默认仅在私聊/主人模式下开放，"
-                "群聊中暂不可修改主人世界地标、行程、位置或消耗生图额度。"
-            )
-        if (
-            hasattr(event, "is_admin") or hasattr(event, "get_sender_id") or bool(getattr(event, "sender_id", ""))
-        ) and not self._is_owner_or_admin(event):
-            return (
-                f"地图写/创作工具「{tool_name}」仅限主人或 AstrBot 管理员私聊使用，"
-                "当前私聊会话仅开放只读空间查询。"
-            )
-        return None
+        if access == "group":
+            allowed = self._allowed_group_actions(event)
+            if tool_name in allowed or (tool_name == "map_room_studio" and allowed):
+                return None
+        return (
+            f"地图写入工具「{tool_name}」仅在私聊的主人或管理员窗口及明确授权的群操作中开放，"
+            "当前会话可查看公开摘要。"
+        )
 
-    def _apply_scope_tool_gating(self, req: Any, *, scope: str) -> None:
-        """Keep map tool ordering deterministic, filter disabled tools, and gate authoring/mutation tools in group scope."""
-        is_group = scope == "group"
-        group_blocked = self._effective_group_gated_tool_set() if is_group else frozenset()
+    def _apply_scope_tool_gating(self, req: Any, *, scope: str, event: Any = None) -> None:
+        """Expose only domain tools with at least one authorized action in this window."""
+        if scope == "disabled":
+            group_blocked = MAP_SKILL_TOOL_NAMES
+        elif scope == "private":
+            group_blocked = frozenset()
+        elif scope == "group" and self._allowed_group_actions(event):
+            group_blocked = self._GROUP_GATED_CORE_TOOL_SET
+        else:
+            group_blocked = self._GROUP_GATED_AUTHORING_TOOL_SET
         disabled_tools: frozenset[str] = frozenset()
         svc = getattr(self, "service", None)
         get_disabled = getattr(svc, "get_disabled_llm_tools", None) if svc is not None else None
@@ -1353,6 +1361,8 @@ class MapCompanionPlugin(Star):
     async def terminate(self) -> None:
         global _ACTIVE_EXTENSION_API
         self.runtime_ready = False
+        if not hasattr(self, "service"):
+            return
         if _ACTIVE_EXTENSION_API is self.extension_api:
             _ACTIVE_EXTENSION_API = None
         retry_task = self._companion_retry_task
@@ -1422,6 +1432,8 @@ class MapCompanionPlugin(Star):
         return f"  · {label}{(' · ' + cap) if cap else ''}"
 
     async def _handle_map_command(self, event: AstrMessageEvent) -> str:
+        if not getattr(self, "enabled", True) or not self.service.config.get("enabled", True):
+            return "陪伴地图已停用。"
         raw = str(getattr(event, "message_str", "") or "").strip()
         parts = raw.split()
         sub = parts[1].strip().lower() if len(parts) > 1 else ""
@@ -1628,22 +1640,21 @@ class MapCompanionPlugin(Star):
     def _detect_event_scope(event: Any) -> str:
         """Detect ``group`` vs ``private`` strictly so group chats never leak private user context."""
         if event is None:
-            return "private"
+            return "public_dm"
         try:
-            is_priv_fn = getattr(event, "is_private_chat", None)
-            if callable(is_priv_fn):
-                return "private" if bool(is_priv_fn()) else "group"
-        except Exception:
-            pass
-        try:
-            gid_fn = getattr(event, "get_group_id", None)
-            gid = gid_fn() if callable(gid_fn) else getattr(event, "group_id", None)
+            group = getattr(event, "get_group_id", None)
+            gid = group() if callable(group) else getattr(event, "group_id", None)
             if gid and str(gid).strip() not in ("", "0", "None"):
                 return "group"
+            explicit = str(getattr(event, "scope_kind", "") or getattr(event, "scope", "")).strip().lower()
+            if explicit == "group":
+                return "group"
+            private = getattr(event, "is_private_chat", None)
+            if callable(private):
+                return "private" if private() is True else "group"
+            return "private" if explicit == "private" else "public_dm"
         except Exception:
-            pass
-        scope_attr = str(getattr(event, "scope_kind", "") or getattr(event, "scope", "") or "").strip().lower()
-        return "group" if scope_attr == "group" else "private"
+            return "public_dm"
 
     def _is_owner_or_admin(self, event: Any) -> bool:
         """Fail-closed owner/admin verification for private-chat privileges & entry links."""
@@ -1652,7 +1663,7 @@ class MapCompanionPlugin(Star):
         is_admin_fn = getattr(event, "is_admin", None)
         if callable(is_admin_fn):
             try:
-                if bool(is_admin_fn()):
+                if is_admin_fn() is True:
                     return True
             except Exception:
                 pass
@@ -1700,14 +1711,16 @@ class MapCompanionPlugin(Star):
         if callable(bind_fn):
             try:
                 binding = bind_fn()
-                if isinstance(binding, Mapping) and binding.get("bound"):
-                    for key in ("user_id", "target_id", "owner_user_id"):
-                        bval = str(binding.get(key) or "").strip()
-                        if bval and bval == sender_id:
-                            return True
+                if isinstance(binding, Mapping) and binding.get("bound") is True:
+                    identities = {str(binding[key]).strip() for key in ("user_id", "target_id", "owner_user_id")
+                                  if binding.get(key)}
                     umo = str(binding.get("umo") or "").strip()
-                    if umo and umo.rsplit(":", 1)[-1].strip() == sender_id:
-                        return True
+                    actual_umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+                    if umo and actual_umo != umo:
+                        return False
+                    if identities:
+                        return identities == {sender_id}
+                    return bool(umo and actual_umo == umo)
             except Exception:
                 pass
         return False
@@ -1715,8 +1728,8 @@ class MapCompanionPlugin(Star):
     def _resolve_access_scope(self, event: Any) -> str:
         """Return ``'private'`` (verified owner/admin DM), ``'public_dm'`` (unprivileged DM), or ``'group'``."""
         raw_scope = self._detect_event_scope(event)
-        if raw_scope == "group":
-            return "group"
+        if raw_scope != "private":
+            return raw_scope
         return "private" if self._is_owner_or_admin(event) else "public_dm"
 
     @staticmethod
@@ -1861,6 +1874,8 @@ class MapCompanionPlugin(Star):
     @(getattr(filter, "ui_action", None) or (lambda *a, **k: (lambda fn: fn)))()
     async def on_cocreate_ui_action(self, event: AstrMessageEvent):
         """Handle AstrBot 4.30 ChatUI ViewResult proposal actions (approve / soften / reject)."""
+        if not getattr(self, "enabled", True):
+            return
         interaction_fn = getattr(event, "get_ui_interaction", None)
         interaction = interaction_fn() if callable(interaction_fn) else None
         if interaction is None:
@@ -1947,14 +1962,15 @@ class MapCompanionPlugin(Star):
         - Standalone dynamic world snapshots are marked temporary (``.mark_as_temp()``) so they
           never accumulate permanently in conversation history.
         """
-        if not self.enabled or not bool(self.service.config.get("enabled", True)):
-            return
         if req is None:
+            return
+        if not self.enabled or not bool(self.service.config.get("enabled", True)):
+            self._apply_scope_tool_gating(req, scope="disabled", event=event)
             return
         access_scope = self._resolve_access_scope(event)
         scope = self._effective_data_scope(access_scope)
         try:
-            self._apply_scope_tool_gating(req, scope=scope)
+            self._apply_scope_tool_gating(req, scope=access_scope, event=event)
         except Exception as exc:
             logger.debug("Scope map tool gating skipped: %s", type(exc).__name__)
         try:
@@ -2136,12 +2152,14 @@ class MapCompanionPlugin(Star):
                 activity=str(params.get("activity") or ""),
             )
         if act == "plan_itinerary":
+            if "clear_only" in params and type(params["clear_only"]) is not bool:
+                return "请明确确认是否清空计划。"
             legs_raw = params.get("legs_json", params.get("legs", "[]"))
             legs_str = legs_raw if isinstance(legs_raw, str) else json.dumps(legs_raw, ensure_ascii=False)
             return await self.map_plan_itinerary(
                 event,
                 legs_json=legs_str,
-                clear_only=bool(params.get("clear_only", False)),
+                clear_only=params.get("clear_only") is True,
             )
         if act == "cobuild":
             ops_raw = params.get("operations_json", params.get("operations", "[]"))
@@ -2200,7 +2218,7 @@ class MapCompanionPlugin(Star):
                 negative_prompt=str(params.get("negative_prompt") or ""),
                 nai_model_override=str(params.get("nai_model_override") or ""),
                 pin_to_place=bool(params.get("pin_to_place", True)),
-                send_to_user=bool(params.get("send_to_user", False)),
+                send_to_user=params.get("send_to_user") is True,
                 caption=str(params.get("caption") or ""),
             )
         return (
@@ -2321,10 +2339,10 @@ class MapCompanionPlugin(Star):
         blocked = self._disabled_tool_message("map_look_around")
         if blocked:
             return blocked
-        scope = self._detect_event_scope(event)
+        scope = self._effective_data_scope(self._resolve_access_scope(event))
         res = await self.service.look_around(
             target=str(target or "auto").strip().lower(),
-            include_image=bool(include_image),
+            include_image=scope == "private" and include_image is True,
             place_id=str(place_id or "").strip(),
             room_id=str(room_id or "").strip(),
             scope=scope,
@@ -2367,7 +2385,7 @@ class MapCompanionPlugin(Star):
         )
         if blocked:
             return blocked
-        scope = self._detect_event_scope(event)
+        scope = self._effective_data_scope(self._resolve_access_scope(event))
         res = await self.service.cobuild_indoor_room(
             {
                 "operations_json": str(operations_json or "[]"),
@@ -2418,7 +2436,7 @@ class MapCompanionPlugin(Star):
         )
         if blocked:
             return blocked
-        scope = self._detect_event_scope(event)
+        scope = self._effective_data_scope(self._resolve_access_scope(event))
         eff_vis = "public" if scope == "group" else (
             "public" if str(visibility or "").strip().lower() == "public" else "private_pair"
         )
@@ -2518,7 +2536,7 @@ class MapCompanionPlugin(Star):
         blocked = self._disabled_tool_message("map_check_world")
         if blocked:
             return blocked
-        scope = self._detect_event_scope(event)
+        scope = self._effective_data_scope(self._resolve_access_scope(event))
         res = await self.service.check_world(
             query=str(query or "").strip(),
             mode=str(mode or "nearby").strip().lower(),
@@ -2751,7 +2769,7 @@ class MapCompanionPlugin(Star):
         if blocked:
             return blocked
         try:
-            if clear_only:
+            if clear_only is True:
                 res = await asyncio.to_thread(self.service.cancel_itinerary, {})
                 return f"已清空当前待执行的自主行程（共取消 {res.get('cancelled', 0)} 站）。"
             res = await self.service.plan_itinerary({"legs": legs_json, "source": "llm_tool"})
@@ -2949,7 +2967,7 @@ class MapCompanionPlugin(Star):
             return str(res.get("message") or "当前暂未检测到可用的生图后端，请先在设置中配置生图通道。")
 
         base_msg = str(res.get("message") or f"已为「{place.name}」绘制完成新的此刻场景插画并收入旅途手账。")
-        if bool(send_to_user):
+        if send_to_user is True:
             art_info = res.get("scene_art") if isinstance(res.get("scene_art"), Mapping) else {}
             pin_info = res.get("pin") if isinstance(res.get("pin"), Mapping) else {}
             art_key = str(res.get("art_key") or art_info.get("art_key") or art_info.get("cache_key") or "")
@@ -3078,7 +3096,7 @@ class MapCompanionPlugin(Star):
         )
         if blocked:
             return blocked
-        scope = self._detect_event_scope(event)
+        scope = self._effective_data_scope(self._resolve_access_scope(event))
         params: dict[str, Any] = {
             "action": action,
             "domain": domain,

@@ -554,7 +554,9 @@ class RuntimeConfigService(StateSnapshotMixin):
                 "allow_group_world_mutations",
                 "enable_mcp_server",
             ):
-                validated_updates[key] = bool(value)
+                if type(value) is not bool:
+                    raise ValueError("请使用明确的开关值。")
+                validated_updates[key] = value
             elif key == "llm_tool_preset":
                 p_val = str(value or "companion").strip().lower()
                 if p_val not in ("companion", "architect", "all", "basic", "text", "custom"):

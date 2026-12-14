@@ -353,7 +353,7 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
         plugin = object.__new__(map_main.MapCompanionPlugin)
         plugin.service = self.svc
         grp_ev = SimpleNamespace(is_private_chat=lambda: False)
-        priv_ev = SimpleNamespace(is_private_chat=lambda: True)
+        priv_ev = SimpleNamespace(is_private_chat=lambda: True, is_admin=lambda: True)
         blocked_msg = await plugin.map_manage_wishlist(grp_ev, action="add", place_name="群聊拦截测试")
         self.assertIn("仅在私聊", blocked_msg)
         ok_msg = await plugin.map_manage_wishlist(priv_ev, action="list")

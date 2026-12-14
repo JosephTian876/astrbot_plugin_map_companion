@@ -649,7 +649,8 @@ async def test_s1_p1_6_and_p1_7_render_tier_tool_sync_toggle_and_group_mutation_
                 ]
             )
         )
-        fake_plugin._apply_scope_tool_gating(fake_req2, scope="group")
+        svc.config.update(group_mutation_ids=["allowed"], group_mutation_actions=["map_move_to_place"])
+        fake_plugin._apply_scope_tool_gating(fake_req2, scope="group", event=SimpleNamespace(get_group_id=lambda: "allowed"))
         kept2 = {t.name for t in fake_req2.func_tool.tools}
         assert kept2 == {"map_observe", "map_room_studio"}
     finally:

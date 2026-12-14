@@ -485,6 +485,11 @@ def test_android_ws_push_mobile_event_forwarding(tmp_path: Path) -> None:
         bridge._host_api = _FakeHost()
         svc.attach_hooks(mobile_event_pusher=bridge.push_mobile_event)
 
+        svc._schedule_broadcast("photo_pinned", {"pin_id": "disabled", "scope_user_id": "fixture-owner"})
+        assert not pushed
+        svc.config["enable_companion_bridge"] = True
+        svc._schedule_broadcast("photo_pinned", {"pin_id": "unknown"})
+        assert not pushed
         svc._schedule_broadcast("indoor_layout_updated", {"space_id": "indoor:1", "scope_user_id": "1538054427"})
         svc._schedule_broadcast("photo_pinned", {"pin_id": "pin_1", "scope_user_id": "1538054427"})
         svc._schedule_broadcast("unrelated_ping", {"ok": True})

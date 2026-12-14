@@ -750,7 +750,7 @@ async def test_proposal_reject_revision_cap_mcp_types_and_group_poll_privacy():
         with patch.object(plugin_main.StarTools, "get_data_dir", return_value=str(tmp_path / "p2_data")):
             plugin = plugin_main.MapCompanionPlugin(context=None, config={})
         try:
-            ev = SimpleNamespace(is_private_chat=lambda: True, get_group_id=lambda: "")
+            ev = SimpleNamespace(is_private_chat=lambda: True, is_admin=lambda: True, get_group_id=lambda: "")
             res_real_mcp = await plugin.map_look_around(ev, target="room", include_image=True)
             assert isinstance(res_real_mcp, mcp_types.CallToolResult)
             assert isinstance(res_real_mcp.content[0], mcp_types.TextContent)

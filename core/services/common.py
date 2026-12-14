@@ -199,6 +199,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "require_approval_for_major_room_edits": True,
     "sync_cottage_house_style": True,
     "allow_group_world_mutations": False,
+    "group_mutation_ids": [],
+    "group_mutation_actions": [],
 }
 
 # Collapsible section keys used by AstrBot Marketplace `_conf_schema.json` ("type": "object").
