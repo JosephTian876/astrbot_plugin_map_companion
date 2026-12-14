@@ -16,6 +16,7 @@ from .. import diagnostics
 from .. import proxy_config
 from ..fog_of_war import normalize_world_familiarity
 from ..config_defaults import (
+    VALID_AUTONOMOUS_PHOTO_SHARE_MODES,
     normalize_auto_photo_on_arrival,
     normalize_autonomous_photo_cooldown_minutes,
     normalize_autonomous_photo_daily_limit,
@@ -55,6 +56,8 @@ from .common import (
     DEFAULT_COMPANION_DISABLED_TOOLS,
     LEGACY_LLM_TOOL_TO_DOMAIN,
     UPDATABLE_SETTING_KEYS,
+    disabled_actions,
+    persisted_tool_restrictions,
     normalize_disabled_llm_tools,
     resolve_canonical_llm_tool_name,
 )
@@ -524,8 +527,12 @@ class RuntimeConfigService(StateSnapshotMixin):
             elif key == "scene_auto_generate_daily_limit":
                 validated_updates[key] = normalize_scene_auto_daily_limit(value)
             elif key == "auto_photo_on_arrival":
-                validated_updates[key] = normalize_auto_photo_on_arrival(value)
+                if type(value) is not bool:
+                    raise ValueError("到达自动留影需要明确开启或关闭。")
+                validated_updates[key] = value
             elif key == "autonomous_photo_share_mode":
+                if str(value).strip().lower() not in VALID_AUTONOMOUS_PHOTO_SHARE_MODES:
+                    raise ValueError("不支持的自主留影方式，请重新选择。")
                 validated_updates[key] = normalize_autonomous_photo_share_mode(value)
             elif key == "autonomous_photo_daily_limit":
                 validated_updates[key] = normalize_autonomous_photo_daily_limit(value)
@@ -560,7 +567,9 @@ class RuntimeConfigService(StateSnapshotMixin):
             elif key == "companion_dashboard_url":
                 validated_updates[key] = self._validate_avatar_url(value)
             elif key == "disabled_llm_tools":
-                validated_updates[key] = normalize_disabled_llm_tools(value)
+                if not isinstance(value, (list, tuple, set)):
+                    raise ValueError("禁用工具必须为列表。")
+                validated_updates[key] = persisted_tool_restrictions(value)
             elif key == "ui_theme":
                 validated_updates[key] = normalize_ui_theme(value, default="dawn")
             elif key == "custom_image_api_url":
@@ -899,7 +908,8 @@ class RuntimeConfigService(StateSnapshotMixin):
 
     def is_llm_tool_disabled(self, tool_name: str) -> bool:
         canonical = resolve_canonical_llm_tool_name(tool_name)
-        return canonical in set(self.get_disabled_llm_tools())
+        return (canonical in set(self.get_disabled_llm_tools())
+                or tool_name in disabled_actions(self.config.get("disabled_llm_tools")))
 
     def get_skill_tools_status(self) -> dict[str, Any]:
         disabled = set(self.get_disabled_llm_tools())
@@ -930,6 +940,7 @@ class RuntimeConfigService(StateSnapshotMixin):
             "preset": preset,
             "core_tool_names": sorted(COMPANION_CORE_TOOL_NAMES),
             "legacy_tool_map": dict(LEGACY_LLM_TOOL_TO_DOMAIN),
+            "disabled_actions": sorted(disabled_actions(self.config.get("disabled_llm_tools"))),
             "total": len(tools),
             "enabled_count": enabled_count,
             "disabled_llm_tools": sorted(disabled),
@@ -941,12 +952,14 @@ class RuntimeConfigService(StateSnapshotMixin):
         req = dict(payload or {})
         prev_effective = set(self.get_disabled_llm_tools())
         persisted = self._get_persisted_disabled_llm_tools()
+        individual = disabled_actions(self.config.get("disabled_llm_tools"))
         toggled_names: set[str] = set()
 
         preset = str(req.get("preset") or "").strip().lower()
         if preset in ("all", "architect"):
             toggled_names |= persisted
             persisted.clear()
+            individual.clear()
         elif preset == "companion":
             next_persisted = set(MAP_SKILL_TOOL_NAMES - COMPANION_CORE_TOOL_NAMES)
             toggled_names |= (persisted ^ next_persisted)
@@ -964,6 +977,7 @@ class RuntimeConfigService(StateSnapshotMixin):
             toggled_names |= (persisted ^ next_persisted)
             persisted = next_persisted
         elif isinstance(req.get("disabled_llm_tools"), (list, tuple, set)):
+            individual = disabled_actions(req["disabled_llm_tools"])
             next_persisted = set(normalize_disabled_llm_tools(req["disabled_llm_tools"]))
             toggled_names |= (persisted ^ next_persisted)
             persisted = next_persisted
@@ -973,20 +987,31 @@ class RuntimeConfigService(StateSnapshotMixin):
             if tname not in MAP_SKILL_TOOL_NAMES:
                 raise ValueError(f"未知的地图技能工具：{raw_tname}")
             if "enabled" in req:
-                want_enabled = bool(req["enabled"])
+                if type(req["enabled"]) is not bool:
+                    raise ValueError("请明确开启或关闭工具。")
+                want_enabled = req["enabled"]
             else:
-                want_enabled = tname in persisted
-            if want_enabled:
+                want_enabled = self.is_llm_tool_disabled(raw_tname)
+            if raw_tname in LEGACY_LLM_TOOL_TO_DOMAIN:
+                if want_enabled and tname in persisted:
+                    persisted.remove(tname)
+                    individual.update(name for name, domain in LEGACY_LLM_TOOL_TO_DOMAIN.items() if domain == tname)
+                if want_enabled:
+                    individual.discard(raw_tname)
+                else:
+                    individual.add(raw_tname)
+            elif want_enabled:
                 persisted.discard(tname)
+                individual = {name for name in individual if LEGACY_LLM_TOOL_TO_DOMAIN[name] != tname}
             else:
                 persisted.add(tname)
             toggled_names.add(tname)
 
-        next_list = sorted(persisted)
+        next_list = persisted_tool_restrictions(persisted | individual)
 
         def _save_disabled_sync() -> None:
-            self.config["disabled_llm_tools"] = next_list
             self.storage.save_setting("disabled_llm_tools", next_list)
+            self.config["disabled_llm_tools"] = next_list
             self._persist_host_config({"disabled_llm_tools": next_list})
 
         await asyncio.to_thread(_save_disabled_sync)

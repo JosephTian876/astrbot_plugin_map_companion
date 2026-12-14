@@ -327,6 +327,19 @@ def normalize_disabled_llm_tools(raw_tools: Any) -> list[str]:
     return sorted(disabled)
 
 
+def disabled_actions(raw_tools: Any) -> set[str]:
+    """Keep individually disabled legacy actions when their domain remains enabled."""
+    if not isinstance(raw_tools, (tuple, list, set)):
+        return set()
+    domains = set(normalize_disabled_llm_tools(raw_tools))
+    return {name for item in raw_tools if (name := str(item).strip()) in LEGACY_LLM_TOOL_TO_DOMAIN
+            and LEGACY_LLM_TOOL_TO_DOMAIN[name] not in domains}
+
+
+def persisted_tool_restrictions(raw_tools: Any) -> list[str]:
+    return sorted(set(normalize_disabled_llm_tools(raw_tools)) | disabled_actions(raw_tools))
+
+
 def resolve_canonical_llm_tool_name(tool_name: str) -> str:
     """Resolve either a canonical 3-tool name or a legacy 16-tool alias to its domain tool."""
     clean = str(tool_name or "").strip()

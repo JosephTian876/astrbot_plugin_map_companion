@@ -159,6 +159,17 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
     """Execute one canonical 3-domain tool (or backward-compatible legacy alias) in owner scope."""
     tool_name = str(name or "").strip()
     params = dict(args or {})
+    act = str(params.get("action") or "").strip().lower()
+    action_tool = tool_name
+    if tool_name == "map_observe":
+        action_tool = "map_look_around" if act in ("", "look", "look_around") else "map_check_world"
+    elif tool_name == "map_room_studio":
+        action_tool = {"move": "map_move_to_place", "cobuild": "map_cobuild_room",
+                       "edit_indoor": "map_edit_indoor_layout"}.get(act, "map_" + act)
+    elif tool_name == "map_world_edit":
+        action_tool = "map_apply_world_template" if act == "apply_template" else "map_" + (act or "pin_memory")
+    if service.is_llm_tool_disabled(tool_name) or service.is_llm_tool_disabled(action_tool):
+        return {"isError": True, "content": [{"type": "text", "text": "此地图操作已关闭。"}]}
 
     def _parse_params_json(raw: Any) -> dict[str, Any]:
         if isinstance(raw, Mapping):

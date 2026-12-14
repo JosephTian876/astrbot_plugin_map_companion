@@ -90,7 +90,7 @@ def normalize_auto_photo_on_arrival(raw: Any) -> bool:
     if isinstance(raw, bool):
         return raw
     if isinstance(raw, (int, float)):
-        return bool(raw)
+        return raw == 1
     if isinstance(raw, str):
         val = raw.strip().lower()
         if val in ("1", "true", "yes", "on"):
@@ -105,7 +105,8 @@ def normalize_autonomous_photo_share_mode(raw: Any) -> str:
     val = str(raw or "").strip().lower()
     if val in VALID_AUTONOMOUS_PHOTO_SHARE_MODES:
         return val
-    return DEFAULT_AUTONOMOUS_PHOTO_SHARE_MODE
+    # A missing setting on a new install is initialized by PHOTO_AUTONOMY_CONFIG_DEFAULTS.
+    return "off"
 
 
 def normalize_autonomous_photo_daily_limit(raw: Any) -> int:
