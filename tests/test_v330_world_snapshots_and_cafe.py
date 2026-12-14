@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import sys
@@ -452,6 +453,35 @@ class TestV330WorldSnapshotsAndCafe(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(restored["indoor_space"]["rooms"][0]["role_anchor"], {"x": 928, "y": 380})
         self.assertEqual(restored["layout_rev"], loaded["layout_rev"] + 1)
+
+    async def test_room_invitation_requires_saved_room_and_replays_once(self) -> None:
+        rid, world, position, place = self.svc.resolve_active_context()
+        storage = self.svc.storage
+        space = storage.require_indoor_space(place.indoor_space_id, world.world_id, place.place_id)
+        room_id = next(room.room_id for room in space.rooms if room.room_id != position.room_id)
+        request = dict(role_id=rid, world_id=world.world_id, place_id=place.place_id,
+                       space_id=space.space_id, base_rev=space.layout_rev, action="enter_room",
+                       room_id=room_id, request_id="invite-once")
+        before = _db_fingerprint(storage.db_path)
+        for stale in (dict(room_id="new-draft"), dict(base_rev=0), dict(space_id="missing"),
+                      dict(place_id="missing"), dict(world_id="missing")):
+            with self.assertRaises(ValueError):
+                await self.svc.presence_action({**request, **stale})
+        self.assertEqual(before, _db_fingerprint(storage.db_path))
+        with patch.object(self.svc, "_maybe_trigger_auto_scene_art", return_value=None) as trigger:
+            results = await asyncio.gather(*(self.svc.presence_action(request) for _ in range(8)))
+            self.assertEqual(trigger.await_count, 1)
+        self.assertEqual(sum(bool(x["deduplicated"]) for x in results), 7)
+        for result in results:
+            self.assertEqual(result["presence"]["room_id"], room_id)
+            self.assertEqual(result["scene_snapshot"]["room_id"], room_id)
+        other = next(room.room_id for room in space.rooms if room.room_id != room_id)
+        with self.assertRaises(ValueError):
+            await self.svc.presence_action({**request, "room_id": other})
+        await self.svc.presence_action({**request, "room_id": other, "request_id": "next"})
+        with self.assertRaises(ValueError):
+            await self.svc.presence_action(request)
+        self.assertEqual(storage.get_presence(rid).room_id, other)
 
     # 5. Static Cache-Control: no-cache + ETag/304 & AstrBot Bridge Routes
     async def test_static_cache_headers_and_snapshot_bridge_routes(self) -> None:

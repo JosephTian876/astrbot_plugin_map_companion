@@ -7,7 +7,9 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import time
 from collections.abc import Mapping
 from dataclasses import replace
@@ -1008,11 +1010,14 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         scope = self._normalize_scope(payload)
         is_group = scope == "group"
         action = str(payload.get("action") or "observe").strip().lower()
-        _, world, presence, current_place = await asyncio.to_thread(
-            self.resolve_active_context, payload.get("role_id")
-        )
-        # PRIVACY RED LINE: group scope MUST refuse co_present / join mutations and strip private fields!
-        if is_group and action == "join":
+        target_room = action == "enter_room" or (action == "join" and bool(payload.get("room_id")))
+        if not target_room or is_group:
+            _, world, presence, current_place = await asyncio.to_thread(
+                self.resolve_active_context, payload.get("role_id"), auto_advance_commute=not is_group,
+            )
+            if payload.get("world_id") and payload["world_id"] != world.world_id:
+                raise ValueError("当前世界已切换，请刷新后重试。")
+        if is_group and action in {"join", "enter_room"}:
             snapshot = await self._build_snapshot_async(
                 world=world, presence=presence, place=current_place, scope_kind="group"
             )
@@ -1023,22 +1028,13 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 "reason": "group_scope_disallows_co_present",
             }
 
-        def _apply_presence_action_sync():
+        def _apply_action(world, presence, t_place, in_sp):
             cur_p = presence
-            t_place = current_place
-            if payload.get("place_id"):
-                found = self.storage.get_place(world.world_id, str(payload["place_id"]))
-                if found is not None:
-                    t_place = found
-                    if (action == "enter_room" or (action == "join" and payload.get("room_id"))) and t_place.place_id != cur_p.current_place_id:
-                        cur_p = replace(
-                            cur_p,
-                            current_place_id=t_place.place_id,
-                            current_lat=t_place.lat,
-                            current_lng=t_place.lng,
-                            transit=None,
-                        )
-            in_sp = self._resolve_indoor_for_place(world.world_id, t_place)
+            if target_room and t_place.place_id != presence.current_place_id:
+                cur_p = replace(
+                    presence, current_place_id=t_place.place_id,
+                    current_lat=t_place.lat, current_lng=t_place.lng,
+                )
             r_id = payload.get("room_id")
             m_val = payload.get("mood")
             m_lbl: str | None = None
@@ -1069,13 +1065,6 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                         "mood_label": resolved_label,
                         "mood_note": raw_note,
                     }
-            prev_meta = (
-                cur_p.current_place_id,
-                cur_p.room_id,
-                cur_p.mood,
-                cur_p.mood_label,
-                getattr(cur_p, "custom_mood_note", ""),
-            )
             upd = PresenceFSM.apply_action(
                 cur_p,
                 action=action,
@@ -1087,38 +1076,72 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 mood_note=m_note,
                 co_present_ttl_minutes=self._co_present_ttl_minutes(),
             )
-            with self.storage.transaction():
-                self.storage.upsert_presence(upd)
-                if action in ("enter_room", "join", "observe", "leave"):
-                    self.living_routine.mark_manual_override(world.role_id)
-                if action == "join" and not is_group:
-                    rm_obj = in_sp.find_room(upd.room_id) if (in_sp and upd.room_id) else None
-                    rm_suffix = f"（{rm_obj.name}）" if rm_obj else ""
-                    w_sync = self.weather_service.get_weather_sync(
-                        lat=t_place.lat,
-                        lng=t_place.lng,
-                        tz_name=self._resolve_role_display_timezone(t_place),
-                        city=t_place.city,
-                        world_mode=world.mode,
-                        cache_key=f"{world.world_id}:{t_place.city or t_place.place_id}",
-                    )
-                    join_log = JourneyLog(
-                        log_id=new_id("log"),
-                        world_id=world.world_id,
-                        role_id=upd.role_id,
-                        place_id=t_place.place_id,
-                        arrived_at=utc_now_iso(),
-                        summary=f"你来到{t_place.name}{rm_suffix}身旁陪伴",
-                        slice_text="co_present_joined",
-                        weather_summary=f"{w_sync.condition} {int(round(w_sync.temperature_c))}°C",
-                        visibility="private_pair",
-                    )
-                    self.storage.add_journey_log(join_log)
-            return t_place, in_sp, upd, prev_meta
+            self.storage.upsert_presence(upd)
+            if action in ("enter_room", "join", "observe", "leave"):
+                self.storage.after_commit(lambda: self.living_routine.mark_manual_override(world.role_id))
+            if action == "join" and not is_group:
+                rm_obj = in_sp.find_room(upd.room_id) if (in_sp and upd.room_id) else None
+                rm_suffix = f"（{rm_obj.name}）" if rm_obj else ""
+                w_sync = self.weather_service.get_weather_sync(
+                    lat=t_place.lat,
+                    lng=t_place.lng,
+                    tz_name=self._resolve_role_display_timezone(t_place),
+                    city=t_place.city,
+                    world_mode=world.mode,
+                    cache_key=f"{world.world_id}:{t_place.city or t_place.place_id}",
+                )
+                join_log = JourneyLog(
+                    log_id=new_id("log"),
+                    world_id=world.world_id,
+                    role_id=upd.role_id,
+                    place_id=t_place.place_id,
+                    arrived_at=utc_now_iso(),
+                    summary=f"你来到{t_place.name}{rm_suffix}身旁陪伴",
+                    slice_text="co_present_joined",
+                    weather_summary=f"{w_sync.condition} {int(round(w_sync.temperature_c))}°C",
+                    visibility="private_pair",
+                )
+                self.storage.add_journey_log(join_log)
+            return upd
 
-        target_place, indoor, updated, (prev_place_id, prev_room_id, prev_mood, prev_mood_label, prev_mood_note) = (
-            await asyncio.to_thread(_apply_presence_action_sync)
-        )
+        def _commit_action():
+            with self.storage.transaction():
+                if not target_room:
+                    latest = self.storage.get_presence(world.role_id)
+                    if not latest or latest.world_id != world.world_id:
+                        raise ValueError("当前世界已切换，请刷新后重试。")
+                    place = self.storage.get_place(world.world_id, latest.current_place_id)
+                    if not place or (payload.get("place_id") and payload["place_id"] != place.place_id):
+                        raise ValueError("当前地点已变更，请刷新后重试。")
+                    indoor = self._resolve_indoor_for_place(world.world_id, place)
+                    return world, latest, place, _apply_action(world, latest, place, indoor), False
+
+                selected, original, _, place, indoor, revision = self._room_target(payload, navigation=True)
+                room_id = str(payload.get("room_id") or "")
+                if not indoor.find_room(room_id):
+                    raise ValueError("目标房间尚未保存或已删除，请重新选择。")
+                if original.transit or original.state == "commuting":
+                    raise ValueError("行程尚未结束，请抵达后再邀请。")
+                request_id = str(payload.get("request_id") or "").strip()
+                intent = hashlib.sha256(json.dumps([
+                    action, selected.role_id, selected.world_id, place.place_id, indoor.space_id,
+                    room_id, revision,
+                ], separators=(",", ":")).encode()).hexdigest()
+                previous = self.storage.indoor_request(selected.role_id, request_id, intent)
+                if previous:
+                    if original.current_place_id != place.place_id or original.room_id != room_id:
+                        raise ValueError("先前的邀请已处理，当前位置已变化。")
+                    return selected, original, place, original, True
+                changed = _apply_action(selected, original, place, indoor)
+                self.storage.indoor_request(selected.role_id, request_id, intent, committed=indoor)
+                return selected, original, place, changed, False
+
+        world, previous, target_place, updated, repeated = await asyncio.to_thread(_commit_action)
+        if repeated:
+            snapshot = await self._build_snapshot_async(
+                world=world, presence=updated, place=target_place, scope_kind=scope
+            )
+            return {"presence": updated.to_dict(), "scene_snapshot": snapshot.to_dict(), "deduplicated": True}
 
         if not is_group and action in ("join", "observe", "leave") and callable(self._presence_notify_fn):
             try:
@@ -1165,12 +1188,12 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             )
         auto_scene_art: dict[str, Any] | None = None
         if not is_group:
-            place_changed = updated.current_place_id != prev_place_id
-            room_changed = (updated.room_id or "") != (prev_room_id or "")
+            place_changed = updated.current_place_id != previous.current_place_id
+            room_changed = (updated.room_id or "") != (previous.room_id or "")
             mood_changed = (
-                (updated.mood_label or "") != (prev_mood_label or "")
-                or (updated.mood or "") != (prev_mood or "")
-                or (getattr(updated, "custom_mood_note", "") or "") != (prev_mood_note or "")
+                (updated.mood_label or "") != (previous.mood_label or "")
+                or (updated.mood or "") != (previous.mood or "")
+                or (getattr(updated, "custom_mood_note", "") or "") != (previous.custom_mood_note or "")
             )
             if place_changed or room_changed or mood_changed:
                 tx_reason = (
@@ -1189,6 +1212,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         return {
             "presence": p_out,
             "scene_snapshot": snapshot.to_dict(),
+            **({"deduplicated": False} if target_room else {}),
             **({"auto_scene_art": auto_scene_art} if auto_scene_art is not None else {}),
         }
 

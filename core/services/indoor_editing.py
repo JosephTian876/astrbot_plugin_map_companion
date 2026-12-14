@@ -329,14 +329,16 @@ class IndoorEditingMixin(MapServiceBase):
             "room_count": len(space.rooms),
         }
 
-    def _draft_target(self, payload: Mapping[str, Any], *, allow_empty: bool = False):
+    def _room_target(
+        self, payload: Mapping[str, Any], *, allow_empty: bool = False, navigation: bool = False,
+    ):
         """Resolve only the selected active world. Never provision a space on read."""
         rid = self.resolve_canonical_role_id(payload.get("role_id") or self._scoped_role_id())
         active = self.storage.get_presence(rid)
         world = self.storage.get_world(active.world_id) if active else None
         if not world or world.role_id != rid or (payload.get("world_id") and payload["world_id"] != world.world_id):
             raise ValueError("当前世界已切换，请刷新后重试。")
-        if self._normalize_scope(payload) != "private" or not self.private_owner(rid):
+        if self._normalize_scope(payload) != "private" or (not navigation and not self.private_owner(rid)):
             raise ValueError("请在本人的私人窗口编辑户型。")
         sid = str(payload.get("space_id") or "").strip()
         pid = str(payload.get("place_id") or "").strip()
@@ -553,7 +555,7 @@ class IndoorEditingMixin(MapServiceBase):
 
         def _save_and_list_sync():
             with self.storage.transaction():
-                world, active, current, target, space, revision = self._draft_target(payload, allow_empty=create)
+                world, active, current, target, space, revision = self._room_target(payload, allow_empty=create)
                 previous = compact_space_snapshot(space) if revision else None
                 self._edit_layout(space, action, payload)
                 rollback_id = ""
@@ -648,7 +650,7 @@ class IndoorEditingMixin(MapServiceBase):
             }
 
         world, _, _, target, base_space, revision = await asyncio.to_thread(
-            self._draft_target, payload, allow_empty=True
+            self._room_target, payload, allow_empty=True
         )
         draft = IndoorSpace.from_dict(base_space.to_dict())
 
@@ -710,7 +712,7 @@ class IndoorEditingMixin(MapServiceBase):
 
         check = {"role_id": world.role_id, "world_id": world.world_id, "place_id": target.place_id,
                  "space_id": base_space.space_id, "base_rev": revision}
-        await asyncio.to_thread(self._draft_target, check, allow_empty=not revision)
+        await asyncio.to_thread(self._room_target, check, allow_empty=not revision)
         return {
             "ok": True,
             "preview_only": True,
