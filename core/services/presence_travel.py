@@ -1391,6 +1391,9 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                         "world_id": world.world_id,
                         "presence": p_compact,
                         "transit_progress": {
+                            "journey_id": str(tr.get("journey_id") or ""),
+                            "itinerary_leg_id": str(tr.get("itinerary_leg_id") or ""),
+                            "queue_revision": updated.queue_revision,
                             "progress": float(tr.get("progress", 0.0) or 0.0),
                             "eta_minutes": tr.get("eta_minutes"),
                             "lat": round(float(updated.current_lat), 6),

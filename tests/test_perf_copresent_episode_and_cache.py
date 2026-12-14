@@ -376,6 +376,8 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
                 delta = tick_ws[-1]
                 self.assertIn("presence", delta)
                 self.assertIn("transit_progress", delta)
+                self.assertEqual(delta["transit_progress"]["journey_id"],
+                                 svc.storage.get_presence(world.role_id).transit["journey_id"])
                 self.assertNotIn("scene_snapshot", delta)
                 self.assertLess(len(json.dumps(delta, ensure_ascii=False).encode("utf-8")), 2048)
                 sse_events = svc.poll_sse_events(since_seq=before_seq, scope="private").get("events") or []
