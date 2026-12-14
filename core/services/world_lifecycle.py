@@ -80,7 +80,8 @@ class WorldLifecycleService(WorldEditingMixin):
         eff_city = (place.city or city_hint or "").strip()
         if eff_city in ("你的城市", "未知", "晨光海滨城"):
             eff_city = ""
-        trusted_sources = {"amap_direct", "amap_server_proxy", "nominatim", "photon"}
+        trusted_sources = {"amap_direct", "amap_server_proxy", "offline_geocoder_pack"}
+        failures = 0
         for q in queries:
             try:
                 hits = await self.geo_gateway.search_poi(
@@ -90,8 +91,10 @@ class WorldLifecycleService(WorldEditingMixin):
                     lng=anchor_lng,
                     limit=4,
                     mode="all",
+                    purpose="calibrate",
                 )
             except Exception:
+                failures += 1
                 hits = []
             for h in hits:
                 src = str(h.get("source") or "").strip().lower()
@@ -109,9 +112,13 @@ class WorldLifecycleService(WorldEditingMixin):
                     if h_city and eff_city.rstrip("市") not in h_city:
                         continue
                 return {**h, "lat": round(h_lat, 6), "lng": round(h_lng, 6)}
+        if failures and failures == len(queries):
+            raise RuntimeError("地名服务暂不可用。")
         return None
 
-    async def _ground_real_bundle_with_geocoder(self, bundle: WorldBundle) -> WorldBundle:
+    async def _ground_real_bundle_with_geocoder(
+        self, bundle: WorldBundle, *, counts: dict[str, Any] | None = None,
+    ) -> WorldBundle:
         """Ground LLM-synthesized real-world landmarks using AMap/online geocoders (WGS-84)."""
         if bundle.world.mode != "real" or not bundle.places:
             return bundle
@@ -122,8 +129,8 @@ class WorldLifecycleService(WorldEditingMixin):
         anchor_lng = float(def_center.get("lng") or def_city.get("lng") or bundle.places[0].lng or 121.4737)
         if city_hint and city_hint not in ("你的城市", "未知", "晨光海滨城"):
             try:
-                c_hits = await self.geo_gateway.search_poi(city_hint, mode="city", limit=1)
-                if c_hits and str(c_hits[0].get("source") or "") in ("amap_direct", "amap_server_proxy", "city_atlas", "nominatim", "photon"):
+                c_hits = await self.geo_gateway.search_poi(city_hint, mode="city", limit=1, purpose="calibrate")
+                if c_hits and str(c_hits[0].get("source") or "") in ("amap_direct", "amap_server_proxy", "city_atlas", "offline_geocoder_pack"):
                     anchor_lat = float(c_hits[0]["lat"])
                     anchor_lng = float(c_hits[0]["lng"])
                     def_city["lat"] = round(anchor_lat, 6)
@@ -131,20 +138,21 @@ class WorldLifecycleService(WorldEditingMixin):
             except Exception:
                 pass
 
-        hits = await asyncio.gather(
-            *[
-                self._geocode_real_place_candidate(
-                    p,
-                    city_hint=city_hint,
-                    anchor_lat=anchor_lat,
-                    anchor_lng=anchor_lng,
+        semaphore = asyncio.Semaphore(4)
+
+        async def resolve(place: PlaceNode):
+            async with semaphore:
+                return await self._geocode_real_place_candidate(
+                    place, city_hint=city_hint, anchor_lat=anchor_lat, anchor_lng=anchor_lng,
                 )
-                for p in bundle.places
-            ],
-            return_exceptions=True,
-        )
+
+        hits = await asyncio.gather(*(resolve(p) for p in bundle.places), return_exceptions=True)
+        if counts is not None:
+            counts["failed_count"] = sum(isinstance(hit, BaseException) for hit in hits)
+            counts["unmatched_count"] = sum(hit is None for hit in hits)
+            counts["verified_count"] = sum(isinstance(hit, dict) for hit in hits)
         new_places: list[PlaceNode] = []
-        changed = False
+        moved = set()
         for p, hit in zip(bundle.places, hits):
             if isinstance(hit, dict) and hit.get("lat") is not None and hit.get("lng") is not None:
                 new_city = p.city or str(hit.get("city") or city_hint or "").strip()
@@ -158,10 +166,11 @@ class WorldLifecycleService(WorldEditingMixin):
                         tags=clean_tags,
                     )
                 )
-                changed = True
+                if (p.lat, p.lng) != (new_places[-1].lat, new_places[-1].lng):
+                    moved.add(p.place_id)
             else:
                 new_places.append(p)
-        if not changed:
+        if not moved:
             return bundle
 
         home_p = next((p for p in new_places if p.kind == "home" or p.indoor_space_id), new_places[0])
@@ -174,7 +183,8 @@ class WorldLifecycleService(WorldEditingMixin):
         for edge in bundle.edges:
             a = p_map.get(edge.from_place_id)
             b = p_map.get(edge.to_place_id)
-            if a is not None and b is not None:
+            if (a and b and edge.origin in ("planned", "preset")
+                    and (a.place_id in moved or b.place_id in moved)):
                 dist_km = round(haversine_km(a.lat, a.lng, b.lat, b.lng), 2)
                 dur_min = round(self.routing_engine.estimate_duration_min(dist_km, edge.mode), 1)
                 new_edges.append(replace(edge, distance_km=dist_km, duration_min=dur_min, waypoints=[]))
@@ -185,77 +195,87 @@ class WorldLifecycleService(WorldEditingMixin):
     async def calibrate_world_places(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Re-geocode real-world places in the target world via AMap/online geocoders."""
         req = dict(payload or {})
-        _, world, presence, cur_place = self.resolve_active_context(
-            req.get("role_id"), req.get("world_id")
-        )
-        if world.mode != "real":
-            raise ValueError("手绘架空世界无需校准真实地理坐标。")
-        places = self.storage.list_places(world.world_id)
-        if not places:
-            return {"world_id": world.world_id, "calibrated_count": 0, "places": []}
-        edges = self.storage.list_edges(world.world_id)
-        grounded = await self._ground_real_bundle_with_geocoder(
-            WorldBundle(
-                world=world,
-                places=places,
-                indoor_spaces=[],
-                edges=edges,
-                initial_presence=presence.to_dict(),
-                sample_logs=[],
-                sample_photos=[],
-                sample_memories=[],
-            )
-        )
-        old_by_id = {p.place_id: p for p in places}
-        calibrated_names: list[str] = []
-        for np in grounded.places:
-            op = old_by_id.get(np.place_id)
-            if op and (abs(op.lat - np.lat) > 1e-6 or abs(op.lng - np.lng) > 1e-6):
-                calibrated_names.append(np.name)
-            self.storage.upsert_place(np)
-        for ne in grounded.edges:
-            self.storage.upsert_edge(ne)
-        self.storage.upsert_world(grounded.world)
-        cur_updated = next((p for p in grounded.places if p.place_id == cur_place.place_id), cur_place)
-        if (
-            presence.world_id == world.world_id
-            and presence.state != "commuting"
-            and presence.current_place_id == cur_updated.place_id
-        ):
-            presence = self.storage.upsert_presence(
-                replace(
-                    presence,
-                    current_lat=cur_updated.lat,
-                    current_lng=cur_updated.lng,
+        def read_target():
+            with self.storage._lock:
+                rid, world, presence, _ = self.resolve_active_context(
+                    req.get("role_id"), req.get("world_id"), auto_advance_commute=False,
                 )
-            )
-        snap = self._build_snapshot_sync(
-            world=grounded.world,
-            presence=presence,
-            place=cur_updated,
-            scope_kind=self._normalize_scope(req),
+                if world.mode != "real":
+                    raise ValueError("手绘架空世界无需校准真实地理坐标。")
+                return rid, WorldBundle(
+                    world, self.storage.list_places(world.world_id), [], self.storage.list_edges(world.world_id),
+                    presence.to_dict(), [], [], [],
+                )
+
+        rid, original = await asyncio.to_thread(read_target)
+        wid = original.world.world_id
+        result = {"world_id": wid, "calibrated_count": 0, "conflict_count": 0, "calibrated_names": []}
+        grounded = await self._ground_real_bundle_with_geocoder(original, counts=result)
+        moved = [
+            (old, new) for old, new in zip(original.places, grounded.places)
+            if (old.lat, old.lng) != (new.lat, new.lng)
+        ]
+        if not moved:
+            result["message"] = "已核实，坐标未变化。" if result.get("verified_count") else "未查到可核实的位置。"
+            return result
+
+        def commit():
+            with self.storage.transaction():
+                active = self.storage.get_presence(rid)
+                world = self.storage.get_world(wid)
+                if not active or active.world_id != wid or world is None or world.role_id != rid:
+                    return None
+                applied = {}
+                for old, candidate in moved:
+                    current = self.storage.get_place(wid, old.place_id)
+                    if current != old:
+                        continue
+                    self.storage.upsert_place(candidate)
+                    applied[old.place_id] = candidate
+                if not applied:
+                    return None
+                current_edges = {edge.edge_id: edge for edge in self.storage.list_edges(wid)}
+                for old, updated in zip(original.edges, grounded.edges):
+                    if old == updated or not {old.from_place_id, old.to_place_id}.intersection(applied):
+                        continue
+                    if current_edges.get(old.edge_id) != old:
+                        continue
+                    endpoints = [self.storage.get_place(wid, pid) for pid in (old.from_place_id, old.to_place_id)]
+                    if all(endpoints):
+                        a, b = endpoints
+                        distance = round(haversine_km(a.lat, a.lng, b.lat, b.lng), 2)
+                        self.storage.upsert_edge(replace(
+                            old, distance_km=distance, waypoints=[],
+                            duration_min=round(self.routing_engine.estimate_duration_min(distance, old.mode), 1),
+                        ))
+                current = self.storage.get_place(wid, active.current_place_id)
+                if active.current_place_id in applied and active.state != "commuting" and not active.transit:
+                    active = self.storage.upsert_presence(replace(
+                        active, current_lat=current.lat, current_lng=current.lng,
+                    ))
+                home = next((p for p in original.places if p.kind == "home" or p.indoor_space_id), None)
+                if home and home.place_id in applied and world.default_center == original.world.default_center:
+                    position = applied[home.place_id]
+                    world = self.storage.upsert_world(replace(
+                        world, default_center={**world.default_center, "lat": position.lat, "lng": position.lng},
+                    ))
+                return world, active, current, list(applied.values()), self.storage.list_places(wid), self.storage.list_edges(wid)
+
+        committed = await asyncio.to_thread(commit)
+        if committed is None:
+            return {**result, "conflict_count": len(moved), "message": "世界或地标已变更，请刷新后重新校准。"}
+        world, active, current, changed, places, edges = committed
+        snapshot = await self._build_snapshot_async(
+            world=world, presence=active, place=current, scope_kind=self._normalize_scope(req),
         )
-        out = {
-            "world": grounded.world.to_dict(),
-            "world_id": world.world_id,
-            "calibrated_count": len(calibrated_names),
-            "calibrated_names": calibrated_names,
-            "places": [p.to_dict() for p in grounded.places],
-            "edges": [e.to_dict() for e in grounded.edges],
-            "presence": presence.to_dict(),
-            "scene_snapshot": snap.to_dict(),
-        }
-        self._schedule_broadcast(
-            "scene_update",
-            {
-                "scene_snapshot": out["scene_snapshot"],
-                "presence": out["presence"],
-                "places": out["places"],
-                "edges": out["edges"],
-                "world": out["world"],
-            },
+        result.update(
+            calibrated_count=len(changed), calibrated_names=[p.name for p in changed],
+            conflict_count=len(moved) - len(changed),
+            world=world.to_dict(), places=[p.to_dict() for p in places], edges=[e.to_dict() for e in edges],
+            presence=active.to_dict(), scene_snapshot=snapshot.to_dict(),
         )
-        return out
+        self._schedule_broadcast("scene_update", result)
+        return result
 
     @staticmethod
     def _is_bogus_synthesized_flight_edge(

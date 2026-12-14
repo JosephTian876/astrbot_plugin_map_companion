@@ -331,7 +331,7 @@ class WorldEditingMixin(MapServiceBase):
                     lat=float(current_place.lat),
                     lng=float(current_place.lng),
                     limit=2,
-                    mode="all",
+                    mode="all", purpose="calibrate",
                 )
                 for h in hits:
                     if str(h.get("source") or "") in ("amap_direct", "amap_server_proxy", "nominatim", "photon"):
@@ -453,7 +453,7 @@ class WorldEditingMixin(MapServiceBase):
             places_by_id = {p.place_id: p for p in self.storage.list_places(world_id)}
             updated_edges: list[TransitEdge] = []
             for edge in edges:
-                if edge.from_place_id == place.place_id or edge.to_place_id == place.place_id:
+                if edge.origin in ("planned", "preset") and place.place_id in (edge.from_place_id, edge.to_place_id):
                     p_from = places_by_id.get(edge.from_place_id)
                     p_to = places_by_id.get(edge.to_place_id)
                     if p_from is not None and p_to is not None:
