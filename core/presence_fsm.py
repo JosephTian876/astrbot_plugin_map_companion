@@ -824,6 +824,7 @@ def build_scene_snapshot(
             "live2d_slot": None,
         },
         transit=transit_payload,
+        queue_revision=presence.queue_revision,
         queued_next_place_id=presence.queued_next_place_id,
         queued_next_place_name=queued_next_place_name,
         pending_arrival_prompt=(

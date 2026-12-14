@@ -280,6 +280,7 @@ CREATE TABLE IF NOT EXISTS presence_state (
     current_lat REAL NOT NULL DEFAULT 0.0,
     current_lng REAL NOT NULL DEFAULT 0.0,
     transit_json TEXT,
+    queue_revision TEXT NOT NULL DEFAULT '',
     queued_next_place_id TEXT,
     pending_arrival_prompt_json TEXT,
     last_slice_text TEXT NOT NULL DEFAULT '',
@@ -1247,6 +1248,7 @@ class MapStorage:
 
         presence_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(presence_state)").fetchall()}
         for col, ddl in (
+            ("queue_revision", "TEXT NOT NULL DEFAULT ''"),
             ("queued_next_place_id", "TEXT"),
             ("pending_arrival_prompt_json", "TEXT"),
             ("custom_mood_note", "TEXT NOT NULL DEFAULT ''"),
@@ -2143,9 +2145,9 @@ class MapStorage:
                     role_id, world_id, current_place_id, room_id, state,
                     presence_mode, co_present, co_present_expires_at, mood, mood_label, custom_mood_note, activity,
                     status_line, current_lat, current_lng, transit_json,
-                    queued_next_place_id, pending_arrival_prompt_json,
+                    queue_revision, queued_next_place_id, pending_arrival_prompt_json,
                     last_slice_text, last_slice_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(role_id) DO UPDATE SET
                     world_id=excluded.world_id,
                     current_place_id=excluded.current_place_id,
@@ -2162,6 +2164,7 @@ class MapStorage:
                     current_lat=excluded.current_lat,
                     current_lng=excluded.current_lng,
                     transit_json=excluded.transit_json,
+                    queue_revision=excluded.queue_revision,
                     queued_next_place_id=excluded.queued_next_place_id,
                     pending_arrival_prompt_json=excluded.pending_arrival_prompt_json,
                     last_slice_text=excluded.last_slice_text,
@@ -2186,6 +2189,7 @@ class MapStorage:
                     float(presence.current_lat),
                     float(presence.current_lng),
                     json.dumps(presence.transit, ensure_ascii=False) if presence.transit is not None else None,
+                    presence.queue_revision,
                     presence.queued_next_place_id,
                     (
                         json.dumps(presence.pending_arrival_prompt, ensure_ascii=False)
@@ -2224,6 +2228,7 @@ class MapStorage:
             current_lat=float(r["current_lat"]),
             current_lng=float(r["current_lng"]),
             transit=_loads(r["transit_json"], None),
+            queue_revision=str(r["queue_revision"] or ""),
             queued_next_place_id=r["queued_next_place_id"] if "queued_next_place_id" in keys else None,
             pending_arrival_prompt=(
                 _loads(r["pending_arrival_prompt_json"], None)

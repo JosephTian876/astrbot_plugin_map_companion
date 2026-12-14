@@ -318,6 +318,32 @@ class TestV22HttpAndBridgeEndToEnd(AioHTTPTestCase):
         assert stored.transit["to_place_id"] == c.place_id and not stored.queued_next_place_id
         assert not stored.pending_arrival_prompt
 
+    async def test_same_journey_rebooking_changes_revision_even_for_the_same_stop(self) -> None:
+        rid, world, _, origin = self.svc.resolve_active_context()
+        a, b, c = [p for p in self.svc.storage.list_places(world.world_id) if p.place_id != origin.place_id][:3]
+        moving = (await self.svc.start_travel({"to_place_id": a.place_id, "journey_days": 2}))["presence"]
+        claim = {"world_id": world.world_id, "role_id": rid, "journey_id": moving["transit"]["journey_id"],
+                 "queue_revision": moving["queue_revision"], "expected_next_place_id": ""}
+        previous = None
+        for stop in (b, c, c, b):
+            result = await self.svc.queue_next_stop({**claim, "place_id": stop.place_id})
+            version = result["presence"]["queue_revision"]
+            self.assertEqual(result["scene_snapshot"]["queue_revision"], version)
+            self.assertNotEqual(version, claim["queue_revision"])
+            if previous:
+                with self.assertRaises(ValueError):
+                    await self.svc.queue_next_stop({**previous, "clear": True})
+                with self.assertRaises(ValueError):
+                    await self.svc.start_travel({**previous, "to_place_id": previous["expected_next_place_id"]})
+            previous = claim
+            claim = {**claim, "expected_next_place_id": stop.place_id, "queue_revision": version}
+        saved = self.svc.storage.get_presence(rid)
+        self.assertEqual(saved.queue_revision, claim["queue_revision"])
+        self.assertEqual(saved.queued_next_place_id, b.place_id)
+        cleared = await self.svc.queue_next_stop({**claim, "clear": True})
+        self.assertFalse(cleared["presence"]["queued_next_place_id"])
+        self.assertNotEqual(cleared["presence"]["queue_revision"], claim["queue_revision"])
+
     async def test_multi_day_journey_next_stop_queue_and_auto_arrival_prompt(self) -> None:
         r_boot = await self.client.get("/api/bootstrap")
         places = (await r_boot.json())["data"]["places"]

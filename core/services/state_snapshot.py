@@ -152,7 +152,7 @@ class StateSnapshotMixin(MapServiceBase):
             presence = replace(
                 presence, co_present=False, co_present_expires_at="", presence_mode="observing",
                 activity="正在路上" if presence.state == "commuting" else "停留中", status_line="",
-                custom_mood_note="", last_slice_text="", pending_arrival_prompt=None, queued_next_place_id=None,
+                custom_mood_note="", last_slice_text="", pending_arrival_prompt=None, queued_next_place_id=None, queue_revision="",
             )
             if place.kind == "wishlist":
                 place = replace(place, name="旅途中", city="", region_name="", summary="", subtitle="")

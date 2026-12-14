@@ -1458,6 +1458,7 @@ class PresenceState:
     current_lat: float = 0.0
     current_lng: float = 0.0
     transit: dict[str, Any] | None = None
+    queue_revision: str = ""
     queued_next_place_id: str | None = None
     pending_arrival_prompt: dict[str, Any] | None = None
     last_slice_text: str = ""
@@ -1482,6 +1483,7 @@ class PresenceState:
             "current_lat": round(float(self.current_lat), 6),
             "current_lng": round(float(self.current_lng), 6),
             "transit": dict(self.transit) if isinstance(self.transit, Mapping) else None,
+            "queue_revision": self.queue_revision,
             "queued_next_place_id": self.queued_next_place_id,
             "pending_arrival_prompt": (
                 dict(self.pending_arrival_prompt) if isinstance(self.pending_arrival_prompt, Mapping) else None
@@ -1527,6 +1529,7 @@ class PresenceState:
             current_lat=_safe_float(data.get("current_lat"), 0.0),
             current_lng=_safe_float(data.get("current_lng"), 0.0),
             transit=transit,
+            queue_revision=str(data.get("queue_revision") or ""),
             queued_next_place_id=queued_next,
             pending_arrival_prompt=pending_prompt,
             last_slice_text=_safe_str(data.get("last_slice_text"), ""),
@@ -1837,6 +1840,7 @@ class SceneSnapshot:
     world_familiarity: str = "mostly_known"
     discovered_place_ids: list[str] = field(default_factory=list)
     anti_spoiler_hint: str = ""
+    queue_revision: str = ""
     queued_next_place_id: str | None = None
     queued_next_place_name: str | None = None
     pending_arrival_prompt: dict[str, Any] | None = None
@@ -1888,6 +1892,7 @@ class SceneSnapshot:
             "backdrop_url": self.backdrop_url,
             "character_layer": dict(self.character_layer),
             "transit": dict(self.transit) if isinstance(self.transit, Mapping) else None,
+            "queue_revision": self.queue_revision,
             "queued_next_place_id": self.queued_next_place_id,
             "queued_next_place_name": self.queued_next_place_name,
             "pending_arrival_prompt": (
@@ -1945,6 +1950,7 @@ class SceneSnapshot:
             backdrop_url=_safe_str(data.get("backdrop_url"), ""),
             character_layer=_safe_dict(data.get("character_layer")),
             transit=_safe_dict(data.get("transit")) if isinstance(data.get("transit"), Mapping) else None,
+            queue_revision=str(data.get("queue_revision") or ""),
             queued_next_place_id=data.get("queued_next_place_id"),
             queued_next_place_name=data.get("queued_next_place_name"),
             pending_arrival_prompt=(

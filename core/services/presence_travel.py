@@ -62,7 +62,8 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             r_id, w, pres, orig = self.resolve_active_context(
                 payload.get("role_id"), payload.get("world_id")
             )
-            if "prompt_revision" in payload:
+            self._check_queue_revision(pres, payload)
+            if payload.get("prompt_revision"):
                 self._check_arrival_prompt(pres, to_place_id, payload["prompt_revision"])
             dest = self.storage.get_place(w.world_id, to_place_id)
             if dest is None:
@@ -159,6 +160,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             current_lat=origin.lat,
             current_lng=origin.lng,
             transit=transit,
+            queue_revision=new_id("queue") if next_queued != presence.queued_next_place_id else presence.queue_revision,
             queued_next_place_id=next_queued,
             pending_arrival_prompt=None,
             updated_at=now.isoformat(timespec="seconds"),
@@ -185,6 +187,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 current = self.storage.get_presence(rid)
                 if (not current or current.world_id != world.world_id or current.current_place_id != origin.place_id
                         or current.transit != presence.transit
+                        or current.queue_revision != presence.queue_revision
                         or current.pending_arrival_prompt != presence.pending_arrival_prompt
                         or current.queued_next_place_id != presence.queued_next_place_id
                         or not self.storage.get_place(world.world_id, destination.place_id)
@@ -466,6 +469,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             current_lat=updated_dest.lat,
             current_lng=updated_dest.lng,
             transit=None,
+            queue_revision=new_id("queue") if queued_next_id != presence.queued_next_place_id else presence.queue_revision,
             queued_next_place_id=queued_next_id,
             pending_arrival_prompt=pending_prompt,
             last_slice_text=slice_text or presence.last_slice_text,
@@ -900,6 +904,17 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             "message": f"已抵达 {place.name}，是否继续前往预约的下一站 {next_place.name}？",
         }
 
+    @staticmethod
+    def _check_queue_revision(presence: PresenceState, payload: Mapping[str, Any]) -> None:
+        if "journey_id" in payload:
+            journey = presence.transit or presence.pending_arrival_prompt or {}
+            if payload["journey_id"] != journey.get("journey_id", ""):
+                raise ValueError("当前旅程已变化，请刷新。")
+        if "queue_revision" in payload or "expected_next_place_id" in payload:
+            if (payload.get("queue_revision") != presence.queue_revision
+                    or payload.get("expected_next_place_id") != (presence.queued_next_place_id or "")):
+                raise ValueError("下一站预约已变化，请刷新后重新确认。")
+
     def _check_arrival_prompt(self, presence: PresenceState, next_id: str, revision: str) -> None:
         prompt = presence.pending_arrival_prompt or {}
         if (
@@ -928,9 +943,12 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 _, w, pres, cur_pl = self.resolve_active_context(
                     payload.get("role_id"), payload.get("world_id"), auto_advance_commute=False,
                 )
-                if (payload.get("journey_id") and (pres.transit or pres.pending_arrival_prompt or {}).get("journey_id")
-                        != payload["journey_id"]):
-                    raise ValueError("当前旅程已变化，请刷新。")
+                active = self.storage.get_presence(w.role_id)
+                if not active or active.world_id != w.world_id:
+                    raise ValueError("当前世界已变化，请刷新。")
+                self._check_queue_revision(pres, payload)
+                if clear and not pres.pending_arrival_prompt and "queue_revision" not in payload:
+                    raise ValueError("请刷新后确认要取消的下一站预约。")
                 prompt = pres.pending_arrival_prompt
                 if prompt and (clear or payload.get("prompt_revision")):
                     self._check_arrival_prompt(pres, pres.queued_next_place_id or "", payload.get("prompt_revision"))
@@ -946,7 +964,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                         str(prompt.get("arrival_log_id") or ""),
                     )
                 upd = replace(
-                    pres, queued_next_place_id=q_place.place_id if q_place else None,
+                    pres, queue_revision=new_id("queue"), queued_next_place_id=q_place.place_id if q_place else None,
                     pending_arrival_prompt=next_prompt, updated_at=utc_now_iso(),
                 )
                 self.storage.upsert_presence(upd)
@@ -982,12 +1000,14 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 rid, world, presence, place = self.resolve_active_context(
                     payload.get("role_id"), payload.get("world_id"), auto_advance_commute=False,
                 )
+                self._check_queue_revision(presence, payload)
                 self._check_arrival_prompt(presence, next_id, revision)
                 if not self.storage.get_place(world.world_id, next_id):
                     raise ValueError("预约地点已失效，请重新选择。")
                 if action == "dismiss":
                     presence = self.storage.upsert_presence(replace(
-                        presence, queued_next_place_id=None, pending_arrival_prompt=None, updated_at=utc_now_iso(),
+                        presence, queue_revision=new_id("queue"), queued_next_place_id=None,
+                        pending_arrival_prompt=None, updated_at=utc_now_iso(),
                     ))
                 return world, place, presence
 
@@ -997,6 +1017,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 "role_id": world.role_id, "world_id": world.world_id, "to_place_id": next_id,
                 "mode": payload.get("mode"), "journey_days": payload.get("journey_days"),
                 "scope": scope, "prompt_revision": revision,
+                "expected_next_place_id": next_id, "queue_revision": presence.queue_revision,
             })
         snapshot = await self._build_snapshot_async(
             world=world, presence=presence, place=current_place, scope_kind=scope,
