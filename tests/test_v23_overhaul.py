@@ -118,6 +118,35 @@ class TestV23OverhaulBackendAndHttp(AioHTTPTestCase):
                 for s in spaces
             ))
 
+    async def test_full_draft_preserves_unedited_room_and_door_connections(self) -> None:
+        async def home():
+            data = (await (await self.client.get("/api/bootstrap")).json())["data"]
+            return next(s for s in data["indoor_spaces"] if s["place_id"] == "apt:home")
+
+        space = await home()
+        before = space["rooms"][0]
+        self.assertEqual(before["doorways"][0]["to_room_id"], "study_room")
+        space["floors"][0]["rooms"][1]["flooring"] = "tatami"
+        rooms = [{k: room[k] for k in ("room_id", "door", "flooring", "furniture", "windows", "anchor")}
+                 for floor in space["floors"] for room in floor["rooms"]]
+        response = await self.client.post("/api/indoor/update", json={
+            "space_id": space["space_id"], "action": "save_draft", "base_rev": space["layout_rev"],
+            "floors": space["floors"], "rooms": rooms,
+        })
+        self.assertEqual(response.status, 200)
+        saved = await home()
+        self.assertEqual(saved["rooms"][1]["flooring"], "tatami")
+        self.assertEqual(saved["rooms"][0], before)
+        self.assertEqual(saved["floors"][0]["rooms"][0], before)
+        moved = {**before["door"], "y": before["door"]["y"] + 4}
+        edited = await self.svc.update_indoor_space({
+            "space_id": space["space_id"], "action": "update_room", "base_rev": saved["layout_rev"],
+            "room_id": before["room_id"], "door": moved,
+        })
+        doors = edited["indoor_space"]["rooms"][0]["doorways"]
+        self.assertEqual(doors[0], {**before["doorways"][0], **moved})
+        self.assertEqual(doors[1:], before["doorways"][1:])
+
     async def test_indoor_save_draft_persists_furniture_flooring_and_anchors(self) -> None:
         r_boot = await self.client.get("/api/bootstrap")
         boot = (await r_boot.json())["data"]

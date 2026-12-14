@@ -112,6 +112,13 @@ def fit_starter_room(room: RoomSpec, viewbox: str) -> None:
 def apply_room_patch(
     room: RoomSpec, patch: Mapping[str, Any], canvas: IndoorCanvas
 ) -> None:
+    # Legacy clients include both complete rooms and a second flat projection.
+    # Unchanged projected fields must never overwrite richer saved data.
+    saved = room.to_dict(canvas=canvas)
+    patch = {
+        k: v for k, v in patch.items()
+        if k not in saved or saved[k] != v or k in ("x", "y", "w", "h", "anchor")
+    }
     for key in ("name", "kind", "icon", "ambient_text", "wall_material"):
         if key in patch:
             value = str(patch[key] or "").strip()
@@ -146,12 +153,17 @@ def apply_room_patch(
             raise ValueError("房间过小或超出当前画布范围。")
         room.x, room.y, room.w, room.h = x, y, w, h
     if "doorways" in patch:
-        room.doorways = [_feature(d) for d in _records(patch["doorways"])]
-        room.door = dict(room.doorways[0]) if room.doorways else {}
+        openings = [_feature(d) for d in _records(patch["doorways"])]
+        if openings and room.doorways and openings[0].get("door_id") == room.doorways[0].get("door_id"):
+            openings[0] = {**room.doorways[0], **openings[0]}
+        room.doorways = openings
+        if "door" not in patch:
+            room.door = dict(openings[0]) if openings else {}
     if "door" in patch:
         room.door = _feature(patch["door"])
         if room.door:
-            room.doorways[:1] = [dict(room.door)]
+            primary = room.doorways[0] if room.doorways else {}
+            room.doorways[:1] = [{**primary, **room.door}]
     if "windows" in patch:
         room.windows = [_feature(window) for window in _records(patch["windows"])]
     if "furniture" in patch:
