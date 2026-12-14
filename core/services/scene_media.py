@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -17,6 +17,7 @@ from ..config_defaults import (
     normalize_autonomous_photo_cooldown_minutes,
     normalize_autonomous_photo_daily_limit,
 )
+from ..place_requests import PlaceRequest
 from ..photo_autonomy import (
     AutonomousPhotoBudgetLedger,
     build_autonomous_photo_moment_payload,
@@ -744,14 +745,56 @@ class SceneMediaService(SceneSightMixin):
     @role_scoped
     def pin_photo(
         self, payload: Mapping[str, Any], *, local_pin_id: str = "", capture: Mapping[str, Any] | None = None,
+        install: Callable[[], None] | None = None, source_owner: str = "",
     ) -> dict[str, Any]:
-        rid, world, presence, place = self.resolve_active_context(payload.get("role_id"), payload.get("world_id"))
+        """Claim the target and source before publishing a pin or saving its private image."""
+        rid = self.resolve_canonical_role_id(payload.get("role_id") or self._scoped_role_id())
+        intent = dict(payload)
+        if local_pin_id:
+            # Upload paths and timestamps are created locally and change on retries.
+            for key in ("thumb_ref", "taken_at", "artifact_id"):
+                intent.pop(key, None)
+        operation = PlaceRequest.prepare(self.storage, rid, "photo", intent)
+        if source_owner and source_owner != operation.owner:
+            raise ValueError("授权窗口已变更，请重新选择照片。")
+        if payload.get("visibility", "private_pair") not in ("private_pair", "public"):
+            raise ValueError("照片的可见范围无效。")
+        with self.storage.transaction() as conn:
+            active = self.storage.get_presence(rid)
+            if not active or (payload.get("world_id") and active.world_id != payload["world_id"]):
+                raise ValueError("当前世界已切换，请重新确认。")
+            world = self.storage.get_world(active.world_id)
+            if not world or world.role_id != rid:
+                raise ValueError("当前角色的世界不可用。")
+            prior = operation.previous(conn)
+            if prior:
+                pins = self.storage.list_photo_pins(
+                    world.world_id, role_id=rid, pin_id=prior, place_id=payload.get("place_id"), owned=True, limit=1,
+                )
+                if not pins:
+                    raise ValueError("本次钉图已处理，原照片钉已移除。")
+                pin = pins[0]
+                dedup = True
+            else:
+                pin, dedup = self._store_photo_pin(
+                    payload, world, active, local_pin_id=local_pin_id, capture=capture, install=install,
+                )
+                operation.commit(conn, self.storage, pin.pin_id)
+            target = self.storage.get_place(world.world_id, pin.place_id)
+            pin_dict = enrich_photo_pin_dict(
+                pin.to_dict(), meta_map=load_photo_pin_meta_map(self.storage, [pin]),
+                places_by_id={pin.place_id: target} if target else {},
+            )
+            if not dedup:
+                self.storage.after_commit(lambda: self._publish_photo_pin(
+                    payload, target, pin, pin_dict, operation.owner,
+                ))
+        return {"pin": pin_dict, "deduplicated": dedup, "request_id": operation.request_id}
+
+    def _store_photo_pin(self, payload, world, presence, *, local_pin_id, capture, install):
+        rid = world.role_id
         explicit_place_id = str(payload.get("place_id") or "").strip()
-        target_place = (
-            self.storage.get_place(world.world_id, explicit_place_id)
-            if explicit_place_id
-            else place
-        )
+        target_place = self.storage.get_place(world.world_id, explicit_place_id or presence.current_place_id)
         if target_place is None:
             raise ValueError("目标地点已变更，请刷新后重新选择。")
         place_id = target_place.place_id
@@ -786,7 +829,6 @@ class SceneMediaService(SceneSightMixin):
         if not art_key and artifact_id.startswith("scene_art:"):
             art_key = artifact_id.split(":", 1)[1].strip()
 
-        places_by_id = {p.place_id: p for p in self.storage.list_places(world.world_id)}
         # Deduplicate cleanly by art_key / sha256 so repeated scene art generations NEVER create duplicate pins!
         existing_pins = self.storage.list_photo_pins(
             world.world_id, place_id=place_id, role_id=rid, owned=True, limit=1,
@@ -801,12 +843,7 @@ class SceneMediaService(SceneSightMixin):
             )
             if updated_dup is not dup_pin:
                 self.storage.add_photo_pin(updated_dup)
-            dup_dict = enrich_photo_pin_dict(
-                updated_dup.to_dict(),
-                meta_map=load_photo_pin_meta_map(self.storage, existing_pins),
-                places_by_id=places_by_id,
-            )
-            return {"pin": dup_dict, "deduplicated": True}
+            return updated_dup, True
 
         detail = clean_photo_metadata({
             "art_key": art_key, "sha256": sha256,
@@ -828,14 +865,15 @@ class SceneMediaService(SceneSightMixin):
             palette=list(payload.get("palette")) if isinstance(payload.get("palette"), list) else ["#2d3b55", "#d9a96a", "#f4efe6"],
             visibility=visibility,
         )
+        if install:
+            install()
         self.storage.add_photo_pin(pin)
-        pin_dict = enrich_photo_pin_dict(
-            pin.to_dict(),
-            meta_map={pin.pin_id: pin.capture},
-            places_by_id=places_by_id,
-        )
-        # Unify uploaded/generated photo pins onto Hook-6-pure record_capsule (skip scene_art dupes)
-        target_place = places_by_id.get(place_id)
+        return pin, False
+
+    def _publish_photo_pin(self, payload, target_place, pin: PhotoPin, pin_dict, owner: str) -> None:
+        if self.private_owner(pin.role_id) != owner:
+            return
+        visibility, caption, artifact_id = pin.visibility, pin.caption, pin.artifact_id
         if (
             target_place is not None
             and not bool(payload.get("skip_memory_capsule", False))
@@ -845,8 +883,8 @@ class SceneMediaService(SceneSightMixin):
             pin_scope = str(payload.get("scope") or ("group" if visibility == "public" else "private")).strip().lower()
             pin_gid = str(payload.get("group_id") or "").strip()[:120]
             self.emit_memory_capsule(
-                role_id=rid,
-                world_id=world.world_id,
+                role_id=pin.role_id,
+                world_id=pin.world_id,
                 place=target_place,
                 event_kind="photo_pin",
                 title=f"{target_place.name} · 旅途留影",
@@ -859,13 +897,12 @@ class SceneMediaService(SceneSightMixin):
                 extra_meta={
                     "pin_id": pin.pin_id,
                     "photo_url": str(pin.thumb_ref or "")[:512],
-                    "sha256": sha256,
+                    "sha256": pin.capture.get("sha256", ""),
                     "geo_event_kind": "photo_pin",
                 },
             )
         # Emit both nested "pin" and flat pin fields so SSE AND WS listeners update <1s seamlessly!
         self._schedule_broadcast("photo_pinned", {**pin_dict, "pin": pin_dict})
-        return {"pin": pin_dict, "deduplicated": False}
 
     @role_scoped
     def update_photo_pin(self, payload: Mapping[str, Any]) -> dict[str, Any]:

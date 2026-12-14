@@ -102,86 +102,58 @@ class SceneArtMediaJobsMixin:
         to_place_name: str = "",
         transit_mode: str = "",
         user_id: str = "",
+        request_id: str = "",
     ) -> dict[str, Any]:
-        eff_sha = str(sha256 or "").strip().lower() or hashlib.sha256(raw).hexdigest()
+        digest = hashlib.sha256(raw).hexdigest()
+        eff_sha = str(sha256 or "").strip().lower() or digest
         eff_art = str(art_key or "").strip()
         audience = media_target or MediaTarget.resolve(self.service, role_id or "")
-        if not self.service.storage.get_place(audience.world_id, place_id):
-            raise ValueError("目标地点不可用。")
-        existing_pins = self.service.storage.list_photo_pins(
-            audience.world_id, role_id=audience.role_id, place_id=place_id, owned=True, limit=1,
-            source=(eff_art, eff_sha, artifact_id),
-        )
-        if existing_pins:
-            dup = existing_pins[0]
-            res = self.service.pin_photo(
-                {
-                    "role_id": audience.role_id, "world_id": audience.world_id,
-                    "place_id": place_id,
-                    "caption": caption,
-                    "thumb_ref": dup.thumb_ref,
-                    "artifact_id": dup.artifact_id or artifact_id,
-                    "taken_at": taken_at or dup.taken_at,
-                    "visibility": dup.visibility,
-                    "art_key": eff_art,
-                    "sha256": eff_sha,
-                    "lat": lat,
-                    "lng": lng,
-                    "en_route": en_route,
-                    "to_place_name": to_place_name,
-                    "transit_mode": transit_mode,
-                    **({"user_id": user_id} if user_id else {}),
-                }
-            )
-            pin = dict(res["pin"])
-            mime = detect_avatar_image_format(raw)[0] if detect_avatar_image_format(raw) else "image/png"
-            p_bytes, p_mime = _make_inline_preview(
-                raw,
-                mime,
-                max_dim=720,
-                cache_key=f"photo_pin:{eff_sha[:16]}",
-                etag=f"{eff_sha[:16]}:{len(raw)}",
-            )
-            pin["data_url"] = f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}"
-            pin["deduplicated"] = True
-            return pin
-
         pin_key = f"ph_{uuid4().hex[:14]}"
         pin_id = f"pin_{uuid4().hex[:12]}"
-        mime, _ext, etag = self._write_image_by_key(
-            self.photo_pins_dir,
-            pin_key,
-            raw,
-            media_target=audience, pin_id=pin_id,
-            meta={"source": source_tag, "place_id": place_id, "caption": caption[:160], "art_key": eff_art, "sha256": eff_sha},
-        )
-        res = self.service.pin_photo(
-            {
-                "role_id": audience.role_id, "world_id": audience.world_id,
-                **({"user_id": user_id} if user_id else {}),
-                "place_id": place_id,
-                "caption": caption,
-                "thumb_ref": audience.link(f"./api/photos/image/{pin_key}", etag),
-                "artifact_id": artifact_id or (f"scene_art:{eff_art}" if eff_art else f"local:{pin_key}"),
-                "taken_at": taken_at or utc_now_iso(),
-                "visibility": "public" if str(visibility or "").strip().lower() == "public" else "private_pair",
-                "art_key": eff_art,
-                "sha256": eff_sha,
-                "lat": lat,
-                "lng": lng,
-                "en_route": en_route,
-                "to_place_name": to_place_name,
-                "transit_mode": transit_mode,
-            }, local_pin_id=pin_id, capture=capture,
-        )
-        pin = dict(res["pin"])
+        etag = digest[:16]
+        detected = detect_avatar_image_format(raw)
+        if not detected:
+            raise ValueError("照片格式无效。")
+        mime, ext = detected
+        started = False
+
+        def _install() -> None:
+            nonlocal started
+            started = True
+            self._write_image_by_key(
+                self.photo_pins_dir, pin_key, raw, media_target=audience, pin_id=pin_id,
+                meta={"source": source_tag, "place_id": place_id, "art_key": eff_art, "sha256": eff_sha},
+            )
+
+        try:
+            result = self.service.pin_photo(
+                {
+                    "role_id": audience.role_id, "world_id": audience.world_id,
+                    "request_id": request_id, "place_id": place_id,
+                    **({"user_id": user_id} if user_id else {}),
+                    "caption": caption,
+                    "thumb_ref": audience.link(f"./api/photos/image/{pin_key}", etag),
+                    "artifact_id": artifact_id or (f"scene_art:{eff_art}" if eff_art else f"local:{pin_key}"),
+                    "taken_at": taken_at or utc_now_iso(), "visibility": visibility,
+                    "art_key": eff_art, "sha256": eff_sha,
+                    "lat": lat, "lng": lng, "en_route": en_route,
+                    "to_place_name": to_place_name, "transit_mode": transit_mode,
+                },
+                local_pin_id=pin_id, capture=capture, install=_install, source_owner=audience.owner,
+            )
+        except Exception:
+            if started and not self.service.storage.media_file("photo", pin_key):
+                for suffix in (ext, "meta.json"):
+                    self._safe_file(self.photo_pins_dir, f"{pin_key}.{suffix}").unlink(missing_ok=True)
+            raise
+        pin = dict(result["pin"])
+        if result["deduplicated"]:
+            pin["deduplicated"] = True
         p_bytes, p_mime = _make_inline_preview(
-            raw,
-            mime,
-            max_dim=720,
-            cache_key=f"photo_pin:{pin_key}",
-            etag=f"{etag}:{len(raw)}",
+            raw, mime, max_dim=720, cache_key=f"photo_pin:{audience.owner}:{etag}", etag=f"{etag}:{len(raw)}",
         )
+        if self.service.private_owner(audience.role_id) != audience.owner:
+            raise ValueError("授权窗口已变化，请重新查看照片墙。")
         pin["data_url"] = f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}"
         return pin
 
@@ -193,33 +165,31 @@ class SceneArtMediaJobsMixin:
         data_url: str | None = None,
         filename: str | None = None,
         role_id: str | None = None,
+        world_id: str | None = None,
         place_id: str | None = None,
+        request_id: str = "",
         caption: str = "",
     ) -> dict[str, Any]:
+        target = MediaTarget.resolve(self.service, role_id or "")
+        if world_id and world_id != target.world_id:
+            raise ValueError("目标世界已变更，请重新确认。")
+        presence = self.service.storage.get_presence(target.role_id)
+        if not presence or presence.world_id != target.world_id:
+            raise ValueError("当前角色尚未选择世界。")
+        place = self.service.storage.get_place(target.world_id, place_id or presence.current_place_id)
+        if not place:
+            raise ValueError("目标地点不可用。")
         decoded = decode_image_input(
-            raw_bytes=raw_bytes,
-            base64_str=base64_str,
-            data_url=data_url,
-            filename=filename,
+            raw_bytes=raw_bytes, base64_str=base64_str, data_url=data_url, filename=filename,
         )
         clean_bytes, _, _ = sanitize_and_strip_exif(decoded, filename=filename)
-        rid, world, _presence, place = self.service.resolve_active_context(role_id=role_id)
-        target_pid = str(place_id or place.place_id)
-        target_place = self.service.storage.get_place(world.world_id, target_pid)
-        if target_place is None:
-            raise ValueError("目标地点不可用。")
-        cap = (caption or "").strip() or f"在{target_place.name}留下的照片"
         pin = self._create_photo_pin_from_bytes(
-            raw=clean_bytes,
-            role_id=rid,
-            place_id=target_place.place_id,
-            caption=cap,
-            source_tag="user_upload",
-            lat=target_place.lat,
-            lng=target_place.lng,
-            en_route=False,
+            raw=clean_bytes, media_target=target, request_id=request_id, role_id=target.role_id,
+            place_id=place.place_id, caption=(caption or "").strip() or f"在{place.name}留下的照片",
+            source_tag="user_upload", lat=place.lat, lng=place.lng, en_route=False,
         )
-        return {"ok": True, "pin": pin, "message": "照片已上传并钉在地图上。"}
+        return {"ok": True, "pin": pin, "request_id": request_id,
+                "deduplicated": bool(pin.get("deduplicated")), "message": "照片已钉在地图上。"}
 
     def get_photo_pin_bytes(self, photo_key: str, **scope: Any) -> tuple[bytes, str, str] | None:
         return self._read_image_by_key(self.photo_pins_dir, photo_key, **scope)

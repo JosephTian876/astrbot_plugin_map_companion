@@ -483,6 +483,45 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         assert (await self.client.get(photo_url, headers={"If-None-Match": etags[photo_url]})).status == 404
         assert (await self.client.get(photo_data)).status == 404
 
+    async def test_user_photo_confirmation_replays_without_a_second_image_or_caption_change(self) -> None:
+        role, world, _, place = self.svc.resolve_active_context()
+        self.svc.attach_hooks(memory_target_fn=private_target("window_a"))
+        payload = {"role_id": role, "world_id": world.world_id, "place_id": place.place_id,
+                   "request_id": "upload-once", "scope": "private", "filename": "lamp.png",
+                   "base64": base64.b64encode(_make_png((100, 101, 102))).decode(), "caption": "before"}
+        directory = self.art_bridge.photo_pins_dir
+        initial = set(directory.iterdir())
+        with patch.object(self.svc.storage, "add_photo_pin", side_effect=OSError("interrupted")):
+            self.assertEqual((await self.client.post("/api/photos/upload", json=payload)).status, 503)
+        self.assertEqual(initial, set(directory.iterdir()))
+        for bad in (dict(world_id="wrong"), dict(place_id="gone"), dict(scope="group")):
+            reply = await self.client.post("/api/photos/upload", json={**payload, **bad})
+            self.assertIn(reply.status, (400, 403))
+        self.assertEqual(initial, set(directory.iterdir()))
+
+        async def upload():
+            reply = await self.client.post("/api/photos/upload", json=payload)
+            self.assertEqual(reply.status, 200)
+            self.assertIn("no-store", reply.headers["Cache-Control"])
+            return (await reply.json())["data"]
+
+        responses = await asyncio.gather(*(upload() for _ in range(6)))
+        self.assertEqual(len({r["pin"]["pin_id"] for r in responses}), 1)
+        self.assertEqual(sum(r["deduplicated"] for r in responses), 5)
+        self.assertEqual(len(set(directory.iterdir()) - initial), 2)
+        pin_id = responses[0]["pin"]["pin_id"]
+        self.svc.update_photo_pin({"pin_id": pin_id, "caption": "after"})
+        self.assertEqual((await upload())["pin"]["caption"], "after")
+        changed = await self.client.post("/api/photos/upload", json={**payload, "caption": "overwrite"})
+        self.assertEqual(changed.status, 400)
+        self.svc.delete_photo_pin(pin_id)
+        self.assertEqual((await self.client.post("/api/photos/upload", json=payload)).status, 400)
+        link = {key: payload[key] for key in ("world_id", "role_id", "place_id", "scope")}
+        link.update(request_id="link-once", thumb_ref="https://example.invalid/image.png")
+        results = [await (await self.client.post("/api/photos/pin", json=link)).json() for _ in range(2)]
+        self.assertTrue(results[1]["data"]["deduplicated"])
+        self.assertEqual(results[0]["data"]["pin"]["pin_id"], results[1]["data"]["pin"]["pin_id"])
+
     async def test_open_timeout_is_unconfirmed_and_gzip_quality_is_honored(self) -> None:
         import gzip
         import threading

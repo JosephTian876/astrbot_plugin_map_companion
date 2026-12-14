@@ -652,6 +652,8 @@ async def h_photos_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult
             upload = await req.multipart(("file",), MAX_PHOTO_UPLOAD_BYTES)
             if upload.too_large:
                 return err("照片超过 8 MB 大小上限，请压缩后再上传。", 400)
+            if any(upload.fields.get(k) not in ("private", "", None) for k in ("scope", "scope_kind")):
+                return err("仅限私聊窗口操作。", 403, strict=True, headers={"Cache-Control": _NO_STORE})
             caption = str(upload.fields.get("caption") or "").strip() if "caption" in upload.fields else ""
             return ok(
                 await asyncio.to_thread(
@@ -660,6 +662,8 @@ async def h_photos_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult
                     filename=upload.filename or "photo",
                     role_id=_field(upload, "role_id", req.q("role_id") or None),
                     place_id=_field(upload, "place_id", req.q("place_id") or None),
+                    world_id=_field(upload, "world_id", req.q("world_id") or None),
+                    request_id=_field(upload, "request_id", req.q("request_id") or ""),
                     caption=caption,
                 )
             )
@@ -671,14 +675,15 @@ async def h_photos_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult
                 data_url=payload.get("data_url"),
                 filename=payload.get("filename"),
                 role_id=payload.get("role_id"),
-                place_id=payload.get("place_id"),
+                place_id=payload.get("place_id"), world_id=payload.get("world_id"),
+                request_id=str(payload.get("request_id") or ""),
                 caption=str(payload.get("caption") or ""),
             )
         )
     except ValueError as exc:
         return err(str(exc), 400)
-    except Exception as exc:
-        return err(f"上传地点照片失败：{exc}", 400)
+    except Exception:
+        return err("暂时无法保存照片，请稍后重试。", 503)
 
 
 @route_handler("photos_sync_companion")
