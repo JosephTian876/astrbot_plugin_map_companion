@@ -669,13 +669,15 @@ async def h_world_template_preview(ctx: RouterContext, req: NeutralRequest) -> H
 
 @route_handler("world_snapshots_list")
 async def h_world_snapshots_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可操作存档。", 403)
     try:
         try:
             limit = int(req.q("limit") or 60)
         except (TypeError, ValueError):
             limit = 60
         return ok(
-            ctx.service.list_world_snapshots(
+            await asyncio.to_thread(ctx.service.list_world_snapshots,
                 role_id=req.q("role_id") or None,
                 slot_kind=req.q("slot_kind") or None,
                 limit=limit,
@@ -687,9 +689,11 @@ async def h_world_snapshots_list(ctx: RouterContext, req: NeutralRequest) -> Htt
 
 @route_handler("world_snapshots_create")
 async def h_world_snapshots_create(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可操作存档。", 403)
     try:
         payload = await req.json()
-        return ok(ctx.service.create_world_snapshot(payload))
+        return ok(await asyncio.to_thread(ctx.service.create_world_snapshot, payload))
     except Exception as exc:
         return err(str(exc), 400)
 
@@ -701,6 +705,8 @@ def _path_snapshot_id(req: NeutralRequest) -> str:
 
 @route_handler("world_snapshot_restore")
 async def h_world_snapshot_restore(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可操作存档。", 403)
     try:
         sid = _path_snapshot_id(req)
         payload = await req.json()
@@ -711,6 +717,8 @@ async def h_world_snapshot_restore(ctx: RouterContext, req: NeutralRequest) -> H
 
 @route_handler("world_snapshot_restore_post")
 async def h_world_snapshot_restore_post(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可操作存档。", 403)
     try:
         payload = await req.json()
         sid = str(payload.get("snapshot_id") or "").strip()
@@ -721,18 +729,22 @@ async def h_world_snapshot_restore_post(ctx: RouterContext, req: NeutralRequest)
 
 @route_handler("world_snapshot_delete")
 async def h_world_snapshot_delete(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可操作存档。", 403)
     try:
-        return ok(ctx.service.delete_world_snapshot(_path_snapshot_id(req)))
+        return ok(await asyncio.to_thread(ctx.service.delete_world_snapshot, _path_snapshot_id(req), role_id=req.q("role_id")))
     except Exception as exc:
         return err(str(exc), 400)
 
 
 @route_handler("world_snapshot_delete_post")
 async def h_world_snapshot_delete_post(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可操作存档。", 403)
     try:
         payload = await req.json()
         sid = str(payload.get("snapshot_id") or "").strip()
-        return ok(ctx.service.delete_world_snapshot(sid))
+        return ok(await asyncio.to_thread(ctx.service.delete_world_snapshot, sid, role_id=payload.get("role_id") or req.q("role_id")))
     except Exception as exc:
         return err(str(exc), 400)
 

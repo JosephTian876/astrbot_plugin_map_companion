@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -286,6 +287,42 @@ class TestV330WorldSnapshotsAndCafe(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.svc.config["ui_theme"], "muji_paper")
 
     # 4. Auto-Snapshot 20-Slot Ring Buffer + Mutation Hooks
+    async def test_restore_protects_target_and_never_reuses_a_layout_revision(self) -> None:
+        svc = self.svc
+        storage = svc.storage
+        _, world, _, _ = svc.resolve_active_context()
+        saved = svc.create_world_snapshot({"name": "original"})
+        space = storage.list_indoor_spaces(world.world_id)[0]
+        space.layout_rev += 7
+        space.name = "another layout"
+        storage.upsert_indoor_space(space)
+        await svc.apply_world_template({"template_id": "campus_town", "mode": "switch_world"})
+        storage.save_setting("ui_theme", "dawn")
+        svc.config["ui_theme"] = "dawn"
+        before = _db_fingerprint(storage.db_path)
+        for method in ("insert_world_snapshot", "save_setting"):
+            with patch.object(storage, method, side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    await svc.restore_world_snapshot(saved["snapshot_id"])
+            self.assertEqual(_db_fingerprint(storage.db_path), before)
+            self.assertEqual(svc.config["ui_theme"], "dawn")
+        result = await svc.restore_world_snapshot(saved["snapshot_id"])
+        safety = storage.get_world_snapshot(result["safety_snapshot_id"])
+        self.assertEqual(safety["world_id"], world.world_id)
+        self.assertIn("another layout", safety["bundle_json"])
+        first = storage.get_indoor_space(space.space_id)
+        self.assertGreater(first.layout_rev, space.layout_rev)
+        await svc.restore_world_snapshot(saved["snapshot_id"])
+        second = storage.get_indoor_space(space.space_id)
+        self.assertGreater(second.layout_rev, first.layout_rev)
+        self.assertIsNotNone(storage.get_indoor_revision(space.space_id, second.layout_rev))
+        before = _db_fingerprint(storage.db_path)
+        with self.assertRaises(FileNotFoundError):
+            await svc.apply_world_template({"template_id": "missing"})
+        with self.assertRaises(ValueError):
+            await svc.apply_world_template({"template_id": "campus_town", "mode": "indoor_only", "target_place_id": "missing"})
+        self.assertEqual(_db_fingerprint(storage.db_path), before)
+
     async def test_auto_snapshot_ring_buffer_and_mutation_hooks(self) -> None:
         await self.svc.get_bootstrap(role_id="role_v330")
         manual = self.svc.create_world_snapshot({"role_id": "role_v330", "name": "永久手动存档", "note": "keep"})

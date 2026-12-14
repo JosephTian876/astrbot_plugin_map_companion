@@ -623,10 +623,12 @@ class WorldLifecycleService(WorldEditingMixin):
         payload: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         scope = self._normalize_scope(payload or {})
-        return await restore_saved_world_snapshot(self, snapshot_id, scope=scope, take_safety_snapshot=True)
+        return await restore_saved_world_snapshot(
+            self, snapshot_id, scope=scope, role_id=(payload or {}).get("role_id"), take_safety_snapshot=True,
+        )
 
-    def delete_world_snapshot(self, snapshot_id: str) -> dict[str, Any]:
-        return delete_saved_world_snapshot(self, snapshot_id)
+    def delete_world_snapshot(self, snapshot_id: str, *, role_id: str | None = None) -> dict[str, Any]:
+        return delete_saved_world_snapshot(self, snapshot_id, role_id=role_id)
 
     async def apply_world_template(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Safe WorldPack v2 template apply with automatic pre-apply rollback snapshot & 3 modes."""
