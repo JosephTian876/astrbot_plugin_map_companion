@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -252,6 +253,12 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
             self.assertEqual(d_add["pin"]["status"], "want")
             self.assertEqual(d_add["place"]["kind"], "wishlist")
             self.assertEqual(d_add["place"]["wishlist_status"], "want")
+            self.assertNotIn("春天一起看樱花", d_add["place"]["summary"])
+            self.assertNotIn("春天一起看樱花", d_add["place"]["description"])
+            for data in (await self.svc.get_bootstrap(scope="group"), await self.svc.get_state(scope="group"),
+                         self.svc.export_world_json(names=True)):
+                self.assertNotIn("春天一起看樱花", json.dumps(data, ensure_ascii=False))
+                self.assertNotIn("京都哲学之道", json.dumps(data, ensure_ascii=False))
             self.assertEqual(len(host.capsule_calls), 1)
             self.assertEqual(host.capsule_calls[0]["geo_event_kind"], "wishlist")
             self.assertEqual(host.capsule_calls[0]["metadata"]["geo_event_kind"], "wishlist")
@@ -268,6 +275,9 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
             self.assertEqual(d_chk["place"]["wishlist_status"], "visited")
             self.assertEqual(len(host.capsule_calls), 2)
             self.assertEqual(host.capsule_calls[1]["geo_event_kind"], "wishlist")
+            repeated = self.svc.manage_wishlist({"action": "checkin", "wishlist_id": wish_id})
+            self.assertFalse(repeated["changed"])
+            self.assertEqual(len(host.capsule_calls), 2)
 
             # 3. GET /api/wishlist returns persisted pins in private, empty in group
             r_list = await client.get("/api/wishlist")
@@ -293,7 +303,7 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
         standalone_bridge = MemoryBridge(self.svc)
         standalone_bridge.get_external_bridge = lambda: None
         self.svc.attach_hooks(memory_capsule_emitter=standalone_bridge.emit_capsule)
-        res_sa = self.svc.manage_wishlist({"action": "add", "name": "海边灯塔"})
+        res_sa = self.svc.manage_wishlist({"action": "add", "name": "海边灯塔", "lat": 0, "lng": 0})
         self.assertTrue(res_sa["ok"])
         self.assertEqual(res_sa["geo_bridge"]["reason"], "standalone")
 
@@ -307,6 +317,40 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
         self.assertIn("仅在私聊", blocked_msg)
         ok_msg = await plugin.map_manage_wishlist(priv_ev, action="list")
         self.assertIn("海边灯塔", ok_msg)
+
+    async def test_wishlist_pending_coordinates_owner_checks_and_retryable_reads(self) -> None:
+        from transport.handlers_core import wishlist_list
+        from transport.http_core import NeutralRequest
+
+        svc = self.svc
+        _, world, _, _ = svc.resolve_active_context()
+        before = svc.storage.list_places(world.world_id)
+        pending = svc.manage_wishlist({"name": "书店", "city": "甲"})["pin"]
+        self.assertTrue(pending["location_pending"])
+        self.assertIsNone(pending["lat"])
+        self.assertEqual(before, svc.storage.list_places(world.world_id))
+        with self.assertRaises(ValueError):
+            svc.manage_wishlist({"name": "书店", "city": "乙", "lat": 0})
+        with patch.object(svc.storage, "upsert_wishlist_pin", side_effect=OSError):
+            with self.assertRaises(OSError):
+                svc.manage_wishlist({"name": "书店", "city": "乙", "lat": 0, "lng": 0})
+        self.assertEqual(before, svc.storage.list_places(world.world_id))
+        located = svc.manage_wishlist({"name": "书店", "city": "乙", "lat": 0, "lng": 0})["pin"]
+        self.assertNotEqual(pending["wishlist_id"], located["wishlist_id"])
+        self.assertEqual((located["lat"], located["lng"]), (0, 0))
+        for params in ({"name": "书店"}, {"wishlist_id": "missing", "name": "书店"},
+                       {"wishlist_id": located["wishlist_id"], "role_id": "other"}):
+            with self.assertRaises(ValueError):
+                svc.manage_wishlist({"action": "remove", **params})
+        for transport in ("standalone", "dashboard"):
+            req = NeutralRequest(transport=transport)
+            with patch.object(svc, "list_wishlist", side_effect=OSError("internal")):
+                response = await wishlist_list(SimpleNamespace(service=svc), req)
+                self.assertEqual(response.status, 503)
+                self.assertIn("重试", response.body["message"])
+                self.assertNotIn("internal", response.body["message"])
+            recovered = await wishlist_list(SimpleNamespace(service=svc), req)
+            self.assertEqual(recovered.body["data"]["total"], 2)
 
     def test_modular_scene_art_facade_and_deduplicated_tables(self) -> None:
         # 1. SceneArtBridge facade parity & clean submodule layout

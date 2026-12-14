@@ -4249,8 +4249,9 @@ class MapStorage:
             "name": str(row["name"] or ""),
             "city": str(row["city"] or ""),
             "region_name": str(row["region_name"] or ""),
-            "lat": float(row["lat"] or 0.0),
-            "lng": float(row["lng"] or 0.0),
+            "location_pending": not bool(row["place_id"]),
+            "lat": float(row["lat"]) if row["place_id"] else None,
+            "lng": float(row["lng"]) if row["place_id"] else None,
             "status": "visited" if str(row["status"] or "") == "visited" else "want",
             "note": str(row["note"] or ""),
             "added_by": str(row["added_by"] or "user"),
@@ -4283,7 +4284,7 @@ class MapStorage:
             "updated_at": str(pin.get("updated_at") or now),
         }
         with self.transaction():
-            self._conn.execute(
+            saved = self._conn.execute(
                 """
                 INSERT INTO wishlist_pins (
                     wishlist_id, role_id, world_id, place_id, name, city, region_name,
@@ -4303,9 +4304,12 @@ class MapStorage:
                     note=excluded.note,
                     visited_at=excluded.visited_at,
                     updated_at=excluded.updated_at
+                WHERE wishlist_pins.role_id=excluded.role_id AND wishlist_pins.world_id=excluded.world_id
                 """,
                 row_data,
             )
+            if not saved.rowcount:
+                raise ValueError("愿望已属于其他世界或角色。")
         return row_data
 
     def list_wishlist_pins(

@@ -80,8 +80,7 @@ class SceneSightMixin(MapServiceBase):
 
         # Tier B: pure-Python Pillow renderer (<25ms)
         if resolved_tgt == "map":
-            places = self.storage.list_places(world.world_id)
-            edges = self.storage.list_edges(world.world_id)
+            places, edges, _ = self._visible_topology(world, is_group=scope == "group")
             snap = self._build_snapshot_sync(world=world, presence=presence, place=current_place, scope_kind=scope)
             jpeg = render_map_snapshot_jpeg(
                 world,
@@ -137,7 +136,7 @@ class SceneSightMixin(MapServiceBase):
         snap = await self._build_snapshot_async(
             world=world, presence=presence, place=target_place, scope_kind=eff_scope
         )
-        all_places = self.storage.list_places(world.world_id)
+        all_places = self._visible_places(world.world_id, is_group=is_group)
         edges = self.storage.list_edges(world.world_id)
         discovered_ids = resolve_discovered_place_ids(
             all_places,
@@ -329,7 +328,7 @@ class SceneSightMixin(MapServiceBase):
             return out
 
         if eff_mode == "route":
-            places = self.storage.list_places(world.world_id)
+            places = self._visible_places(world.world_id, is_group=is_group)
             q_low = str(query or "").strip().lower()
             dest = None
             if q_low:
@@ -411,7 +410,7 @@ class SceneSightMixin(MapServiceBase):
             }
 
         # Default: nearby landmarks + optional query search
-        places = self.storage.list_places(world.world_id)
+        places = self._visible_places(world.world_id, is_group=is_group)
         discovered_ids = resolve_discovered_place_ids(
             places, existing_ids=world.discovered_place_ids, current_place_id=current_place.place_id
         )

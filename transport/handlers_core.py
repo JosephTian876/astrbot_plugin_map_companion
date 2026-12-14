@@ -923,8 +923,8 @@ async def wishlist_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             status=req.q("status") or None,
         )
         return ok(res)
-    except Exception as exc:
-        return err(str(exc), status=400, is_dashboard=req.is_dashboard)
+    except Exception:
+        return err("暂时无法读取愿望清单，请稍后重试。", 503)
 
 
 @route_handler("offline_geo")

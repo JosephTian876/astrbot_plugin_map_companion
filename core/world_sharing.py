@@ -158,7 +158,7 @@ def public_template(
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Return the exact document and images to preview, download or archive."""
     world = bundle.world
-    chosen = [p for p in bundle.places if place_ids is None or p.place_id in place_ids]
+    chosen = [p for p in bundle.places if p.kind != "wishlist" and (place_ids is None or p.place_id in place_ids)]
     if not chosen or place_ids is not None and len(chosen) != len(place_ids):
         raise ValueError("所选地点已变更，请重新选择。")
     ids = {p.place_id: f"place_{i}" for i, p in enumerate(chosen, 1)}

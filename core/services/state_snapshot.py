@@ -137,7 +137,7 @@ class StateSnapshotMixin(MapServiceBase):
             )
         )
         indoor = self._resolve_indoor_for_place(world.world_id, place)
-        all_places = self.storage.list_places(world.world_id)
+        all_places = self._visible_places(world.world_id, is_group=is_group)
         discovered_ids = resolve_discovered_place_ids(
             all_places,
             existing_ids=world.discovered_place_ids,
@@ -312,7 +312,10 @@ class StateSnapshotMixin(MapServiceBase):
 
     def _build_timeline(self, world: World, presence: PresenceState, *, include_private: bool = True) -> dict[str, Any]:
         logs = self.storage.list_journey_logs(world.world_id, limit=40, include_private=include_private)
-        places = self.storage.list_places(world.world_id)
+        places = self._visible_places(world.world_id, is_group=not include_private)
+        if not include_private:
+            allowed = {p.place_id for p in places}
+            logs = [log for log in logs if log.place_id in allowed]
         yesterday = [l.to_dict() for l in logs if l.day_offset < 0]
         today = [l.to_dict() for l in logs if l.day_offset == 0]
         tomorrow = [l.to_dict() for l in logs if l.day_offset > 0]
@@ -551,6 +554,20 @@ class StateSnapshotMixin(MapServiceBase):
             "reality_care": reality_care,
         }
 
+    def _visible_places(self, world_id: str, *, is_group: bool) -> list[PlaceNode]:
+        places = self.storage.list_places(world_id)
+        return [place for place in places if place.kind != "wishlist"] if is_group else places
+
+    def _visible_topology(self, world: World, *, is_group: bool):
+        places = self._visible_places(world.world_id, is_group=is_group)
+        edges = self.storage.list_edges(world.world_id)
+        spaces = self.storage.list_indoor_spaces(world.world_id)
+        if is_group:
+            visible = {p.place_id for p in places}
+            edges = [e for e in edges if e.from_place_id in visible and e.to_place_id in visible]
+            spaces = [s for s in spaces if s.place_id in visible]
+        return places, edges, spaces
+
     # ------------------------------------------------------ REST API Facades
     @role_scoped
     async def get_bootstrap(
@@ -598,12 +615,7 @@ class StateSnapshotMixin(MapServiceBase):
                 companion_snapshot=comp_snap,
                 weather=snapshot.weather,
             )
-            places = self.storage.list_places(world.world_id)
-            edges = self.storage.list_edges(world.world_id)
-            indoor_spaces = self._upgrade_legacy_archetype_spaces(
-                self.storage.list_indoor_spaces(world.world_id),
-                places=places,
-            )
+            places, edges, indoor_spaces = self._visible_topology(world, is_group=is_group)
             photo_pins = self._filter_real_photo_pins(
                 self.storage.list_photo_pins(world.world_id, include_private=not is_group)
             )
@@ -637,7 +649,7 @@ class StateSnapshotMixin(MapServiceBase):
                 indoor_spaces, places=places, presence=presence, snapshot=snapshot
             )
             ui_prefs_data = self.get_ui_prefs()
-            all_worlds_list = self.storage.list_worlds()
+            all_worlds_list = self.storage.list_worlds(rid)
             dismissed_hints = set(ui_prefs_data.get("dismissed_hints") or [])
             default_preset_id = str(self.config.get("default_preset") or "modern_apartment").strip()
             is_untouched_default = bool(
@@ -764,12 +776,7 @@ class StateSnapshotMixin(MapServiceBase):
             for k, v in stage2.items():
                 if v is not None:
                     snap_dict[k] = v
-            places = self.storage.list_places(world.world_id)
-            edges = self.storage.list_edges(world.world_id)
-            indoor_spaces = self._upgrade_legacy_archetype_spaces(
-                self.storage.list_indoor_spaces(world.world_id),
-                places=places,
-            )
+            places, edges, indoor_spaces = self._visible_topology(world, is_group=is_group)
             sync_fields = self._build_virtual_sync_fields(
                 world=world,
                 places=places,
@@ -980,7 +987,7 @@ class StateSnapshotMixin(MapServiceBase):
                         }
                     )
 
-            all_places = self.storage.list_places(world.world_id)
+            all_places = self._visible_places(world.world_id, is_group=is_group)
             discovered_ids = set(
                 resolve_discovered_place_ids(
                     all_places,
