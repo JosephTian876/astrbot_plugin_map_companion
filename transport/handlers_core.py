@@ -40,9 +40,11 @@ from .http_core import (
 )
 
 try:
+    from ..bridges.scene_art.common import sanitize_and_strip_exif
     from ..core.config_defaults import resolve_standalone_port
     from ..core.proxy_config import MAX_PROXY_DECOMPRESSED_BYTES, decompress_gzip_bounded
 except ImportError:  # pragma: no cover - flat sys.path layout (tests / standalone)
+    from bridges.scene_art.common import sanitize_and_strip_exif
     from core.config_defaults import resolve_standalone_port
     from core.proxy_config import MAX_PROXY_DECOMPRESSED_BYTES, decompress_gzip_bounded
 
@@ -864,16 +866,27 @@ async def google3d_session(ctx: RouterContext, req: NeutralRequest) -> HttpResul
 @route_handler("worldpack_export")
 async def worldpack_export(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        world_id = req.q("world_id") or None
+        if _scope(req) != "private":
+            return err("仅私人窗口可以导出世界模板。", 403)
         fmt = str(req.q("format") or "base64").strip().lower()
-        if fmt == "zip" and not req.is_dashboard:
-            res = ctx.service.export_worldpack(world_id=world_id, fmt="bytes")
+        binary_zip = fmt == "zip" and not req.is_dashboard
+        res = await asyncio.to_thread(
+            ctx.service.export_worldpack,
+            world_id=req.q("world_id") or None,
+            role_id=req.q("role_id") or ctx.service._primary_role_id(),
+            fmt="bytes" if binary_zip else fmt,
+            names=req.q_flag("include_names"),
+            place_ids=req.q_ids("place_ids"),
+            selected_art=req.q_ids("assets") or frozenset(),
+            cleaner=sanitize_and_strip_exif,
+        )
+        if binary_zip:
             return binary(
                 res["bytes"],
                 "application/zip",
                 headers={"Content-Disposition": f'attachment; filename="{res["filename"]}"'},
             )
-        return ok(ctx.service.export_worldpack(world_id=world_id, fmt="base64"))
+        return ok(res)
     except Exception as exc:
         return err(str(exc), 400)
 

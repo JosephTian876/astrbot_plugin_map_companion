@@ -237,9 +237,18 @@ class TestV23OverhaulBackendAndHttp(AioHTTPTestCase):
         # 6. .worldpack.zip export bundles embedded custom backdrop asset and restores cleanly
         r_exp = await self.client.get("/api/worldpack/export?world_id=mobile_ark&format=base64")
         self.assertEqual(r_exp.status, 200)
+        import zipfile
+        public = (await r_exp.json())["data"]["base64"]
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(public))) as zf:
+            self.assertEqual(set(zf.namelist()), {"manifest.json", "worldpack.json"})
+            doc = json.loads(zf.read("worldpack.json"))
+            self.assertEqual(doc["initial_presence"], {})
+            self.assertNotIn("role_id", doc["world"])
+            self.assertFalse(any("lat" in place for place in doc["places"]))
+        r_exp = await self.client.get("/api/worldpack/export?world_id=mobile_ark&assets=world")
+        self.assertEqual(r_exp.status, 200)
         zip_b64 = (await r_exp.json())["data"]["base64"]
         self.assertTrue(bool(zip_b64))
-        import zipfile
         with zipfile.ZipFile(io.BytesIO(base64.b64decode(zip_b64)), "r") as zf:
             names = zf.namelist()
             self.assertTrue(any(n.startswith("assets/") for n in names), f"Expected bundled custom map asset in zip, got {names}")

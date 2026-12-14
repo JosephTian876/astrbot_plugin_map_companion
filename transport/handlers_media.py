@@ -758,7 +758,15 @@ async def h_world_generate_from_persona(ctx: RouterContext, req: NeutralRequest)
 @route_handler("world_export")
 async def h_world_export(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        exported = ctx.service.export_world_json(world_id=req.q("world_id") or None)
+        if req.qs("scope", "private") != "private":
+            return err("仅私人窗口可以导出世界模板。", 403)
+        exported = await asyncio.to_thread(
+            ctx.service.export_world_json,
+            world_id=req.q("world_id") or None,
+            role_id=req.q("role_id") or ctx.service._primary_role_id(),
+            names=req.q_flag("include_names"),
+            place_ids=req.q_ids("place_ids"),
+        )
         # Dashboard legacy handler had no ``download`` attachment mode.
         if not req.is_dashboard and req.q_flag("download"):
             body = json.dumps(exported["worldpack"], ensure_ascii=False, indent=2).encode("utf-8")

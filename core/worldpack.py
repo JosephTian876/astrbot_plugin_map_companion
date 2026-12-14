@@ -702,28 +702,40 @@ class WorldPackManager:
         safe_slug = re.sub(r"[^A-Za-z0-9_\-]", "_", bundle.world.world_id).strip("_") or "world"
         filename = f"{safe_slug}.worldpack.zip"
         payload = cls.bundle_to_worldpack_v2_dict(bundle)
+        return filename, cls.archive_payload(payload, bundle.embedded_assets)
+
+    @staticmethod
+    def archive_payload(payload: Mapping[str, Any], assets: Mapping[str, bytes]) -> bytes:
+        """Archive exactly the supplied document, without reading any live world state."""
         manifest = {
             "schema_version": WORLDPACK_SCHEMA_VERSION,
-            "world_id": bundle.world.world_id,
-            "name": bundle.world.name,
-            "tagline": bundle.world.tagline,
-            "mode": bundle.world.mode,
-            "place_count": len(bundle.places),
-            "indoor_count": len(bundle.indoor_spaces),
+            "world_id": payload["world_id"],
+            "name": payload["name"],
+            "tagline": payload.get("tagline", ""),
+            "mode": payload["world"]["mode"],
+            "place_count": len(payload["places"]),
+            "indoor_count": len(payload["indoor_spaces"]),
             "exported_at": payload["exported_at"],
         }
 
+        document = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+        if len(document) > MAX_JSON_BYTES or len(assets) + 2 > MAX_ZIP_ENTRIES:
+            raise ValueError("世界包超过可导入的结构或附件数量上限。")
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-            zf.writestr("worldpack.json", json.dumps(payload, ensure_ascii=False, indent=2))
-            for asset_name, asset_bytes in (bundle.embedded_assets or {}).items():
+            zf.writestr("worldpack.json", document)
+            for asset_name, asset_bytes in assets.items():
                 if not asset_bytes:
                     continue
                 safe_name = re.sub(r"[^A-Za-z0-9._\-]", "_", Path(asset_name).name)
                 if safe_name and not safe_name.startswith("."):
                     zf.writestr(f"assets/{safe_name}", bytes(asset_bytes))
-        return filename, buf.getvalue()
+            if sum(item.file_size for item in zf.infolist()) > MAX_UNZIPPED_BYTES:
+                raise ValueError("世界包解压内容过大，请减少所选图片。")
+        if buf.tell() > MAX_ZIP_BYTES:
+            raise ValueError("世界包压缩后超过 20 MB，请减少所选图片。")
+        return buf.getvalue()
 
     @classmethod
     def import_worldpack_bytes(

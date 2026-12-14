@@ -197,6 +197,12 @@ class NeutralRequest:
         """Query value as stripped-free ``str`` (``""`` when absent/empty)."""
         return str(self.q(name) or default)
 
+    def q_ids(self, name: str) -> frozenset[str] | None:
+        """A missing selection differs from an explicit empty selection."""
+        if self.q(name) is None:
+            return None
+        return frozenset(item.strip() for item in self.qs(name).split(",") if item.strip())
+
     def q_flag(self, name: str) -> bool:
         return str(self.q(name) or "").strip().lower() in TRUTHY
 

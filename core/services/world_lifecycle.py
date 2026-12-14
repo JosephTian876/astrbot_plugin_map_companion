@@ -41,6 +41,7 @@ from ..world_generator import (
     generate_world_from_persona as run_persona_world_generator,
 )
 from ..worldpack import WORLDPACK_SCHEMA_VERSION, WorldBundle
+from ..world_sharing import ImageCleaner, public_template
 from .role_scope import namespace_bundle_for_role
 from .world_editing import WorldEditingMixin
 
@@ -719,25 +720,39 @@ class WorldLifecycleService(WorldEditingMixin):
             "bootstrap": boot,
         }
 
-    def export_world_json(self, *, world_id: str | None = None) -> dict[str, Any]:
-        """Export active (or specified) world as a clean WorldPack v2 JSON object."""
-        _, world, presence, _ = self.resolve_active_context(world_id=world_id)
-        bundle = WorldBundle(
-            world=world,
-            places=self.storage.list_places(world.world_id),
-            indoor_spaces=self.storage.list_indoor_spaces(world.world_id),
-            edges=self.storage.list_edges(world.world_id),
-            initial_presence=presence.to_dict(),
-            sample_logs=self.storage.list_journey_logs(world.world_id, limit=30),
-            sample_photos=[],
-            sample_memories=self.storage.list_place_memories(world.world_id, limit=30, role_id=world.role_id),
+    def _share_template(
+        self, *, world_id: str | None = None, role_id: str | None = None,
+        names: bool = False, place_ids: frozenset[str] | None = None,
+        selected_art: frozenset[str] = frozenset(), cleaner: ImageCleaner | None = None,
+    ) -> tuple[dict[str, Any], dict[str, bytes]]:
+        # Export is a pure read. In particular, it must never move a role or advance a trip.
+        with self.storage._lock:
+            owner = role_id or self._scoped_role_id()
+            if not world_id:
+                owner = owner or self._primary_role_id()
+                presence = self.storage.get_presence(owner)
+                world_id = presence.world_id if presence else ""
+            world = self.storage.get_world(world_id)
+            if not world or (owner and world.role_id != owner):
+                raise ValueError("目标世界已变更，请刷新后重新选择。")
+            bundle = WorldBundle(
+                world=world,
+                places=self.storage.list_places(world_id),
+                indoor_spaces=self.storage.list_indoor_spaces(world_id),
+                edges=self.storage.list_edges(world_id),
+                initial_presence={}, sample_logs=[], sample_photos=[], sample_memories=[],
+            )
+        return public_template(
+            bundle, art_dir=self.data_dir / "map_art", names=names is True,
+            place_ids=place_ids, selected_art=selected_art, cleaner=cleaner,
         )
-        filename, worldpack = self.worldpack_mgr.export_world_json_dict(bundle)
-        return {
-            "filename": filename,
-            "schema_version": WORLDPACK_SCHEMA_VERSION,
-            "worldpack": worldpack,
-        }
+
+    def export_world_json(
+        self, *, world_id: str | None = None, role_id: str | None = None,
+        names: bool = False, place_ids: frozenset[str] | None = None,
+    ) -> dict[str, Any]:
+        doc, _ = self._share_template(world_id=world_id, role_id=role_id, names=names, place_ids=place_ids)
+        return {"filename": "shared.worldpack.json", "schema_version": WORLDPACK_SCHEMA_VERSION, "worldpack": doc}
 
     async def import_world_json(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Validate and import a WorldPack v2 JSON payload (dict or JSON text)."""
@@ -784,46 +799,22 @@ class WorldLifecycleService(WorldEditingMixin):
             "bootstrap": boot,
         }
 
-    def export_worldpack(self, *, world_id: str | None = None, fmt: str = "base64") -> dict[str, Any]:
-        _, world, presence, _ = self.resolve_active_context(world_id=world_id)
-        indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
-        embedded_assets: dict[str, bytes] = {}
-        art_dir = self.data_dir / "map_art"
-        if art_dir.exists():
-            vec_key = str((world.vector_map or {}).get("backdrop_cache_key") or (world.vector_map or {}).get("custom_backdrop_key") or "").strip()
-            if vec_key:
-                for ext in (".png", ".jpg", ".jpeg", ".webp"):
-                    fp = art_dir / f"{vec_key}{ext}"
-                    if fp.is_file():
-                        embedded_assets[f"world_map_{vec_key}{ext}"] = fp.read_bytes()
-                        break
-            for sp in indoor_spaces:
-                ikey = str(sp.backdrop_cache_key or sp.custom_backdrop_key or "").strip()
-                if ikey:
-                    for ext in (".png", ".jpg", ".jpeg", ".webp"):
-                        fp = art_dir / f"{ikey}{ext}"
-                        if fp.is_file():
-                            embedded_assets[f"indoor_{ikey}{ext}"] = fp.read_bytes()
-                            break
-        bundle = WorldBundle(
-            world=world,
-            places=self.storage.list_places(world.world_id),
-            indoor_spaces=indoor_spaces,
-            edges=self.storage.list_edges(world.world_id),
-            initial_presence=presence.to_dict(),
-            sample_logs=self.storage.list_journey_logs(world.world_id, limit=50),
-            sample_photos=self.storage.list_photo_pins(world.world_id, limit=50),
-            sample_memories=self.storage.list_place_memories(world.world_id, limit=50, role_id=world.role_id),
-            embedded_assets=embedded_assets,
+    def export_worldpack(
+        self, *, world_id: str | None = None, role_id: str | None = None,
+        fmt: str = "base64", names: bool = False, place_ids: frozenset[str] | None = None,
+        selected_art: frozenset[str] = frozenset(), cleaner: ImageCleaner | None = None,
+    ) -> dict[str, Any]:
+        doc, assets = self._share_template(
+            world_id=world_id, role_id=role_id, names=names, place_ids=place_ids,
+            selected_art=selected_art, cleaner=cleaner,
         )
-        filename, raw_bytes = self.worldpack_mgr.export_worldpack_bytes(bundle)
+        filename = "shared.worldpack.zip"
+        if fmt == "preview":
+            return {"filename": filename, "worldpack": doc, "assets": list(assets)}
+        raw_bytes = self.worldpack_mgr.archive_payload(doc, assets)
         if fmt == "bytes":
             return {"filename": filename, "bytes": raw_bytes}
-        return {
-            "filename": filename,
-            "base64": base64.b64encode(raw_bytes).decode("ascii"),
-            "size_bytes": len(raw_bytes),
-        }
+        return {"filename": filename, "base64": base64.b64encode(raw_bytes).decode("ascii"), "size_bytes": len(raw_bytes)}
 
     def import_worldpack(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         role_id = str(payload.get("role_id") or self.config.get("default_role_id") or DEFAULT_ROLE_ID)
