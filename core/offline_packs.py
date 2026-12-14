@@ -1575,7 +1575,7 @@ class OfflinePackManager:
         if local or not clean_q or geo_gateway is None or not hasattr(geo_gateway, "geo_search"):
             return local
         try:
-            remote_hits = await geo_gateway.geo_search(clean_q, mode="city", limit=8)
+            remote_hits = await geo_gateway.geo_search(clean_q, mode="city", limit=8, purpose="suggest")
         except Exception as exc:
             diagnostics.logger.debug("Offline city search geo_gateway fallback failed: %s", type(exc).__name__)
             return local

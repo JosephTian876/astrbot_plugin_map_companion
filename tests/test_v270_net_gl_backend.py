@@ -352,7 +352,7 @@ async def test_offline_city_search_includes_expanded_catalog_world_cities_and_ge
         remote_hits = await mgr.search_cities_async("因斯布鲁克", geo_gateway=fake_gw)
         assert len(remote_hits) == 1
         assert remote_hits[0]["name"] == "因斯布鲁克"
-        fake_gw.geo_search.assert_awaited_once_with("因斯布鲁克", mode="city", limit=8)
+        fake_gw.geo_search.assert_awaited_once_with("因斯布鲁克", mode="city", limit=8, purpose="suggest")
 
 
 @pytest.mark.asyncio

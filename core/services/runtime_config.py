@@ -760,6 +760,7 @@ class RuntimeConfigService(StateSnapshotMixin):
         lng: float | None = None,
         city: str = "",
         mode: str = "all",
+        purpose: str = "search",
     ) -> dict[str, Any]:
         def _load_poi_ctx_sync():
             _, w, _, pl = self.resolve_active_context(world_id=world_id)
@@ -774,7 +775,7 @@ class RuntimeConfigService(StateSnapshotMixin):
             lat=lat if lat is not None else place.lat,
             lng=lng if lng is not None else place.lng,
             city=effective_city,
-            mode=mode,
+            mode=mode, purpose=purpose,
         )
         return {"results": results}
 

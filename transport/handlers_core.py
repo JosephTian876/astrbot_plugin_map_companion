@@ -781,6 +781,7 @@ async def poi_search(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
                 lat=lat,
                 lng=lng,
                 mode=mode,
+                purpose=req.qs("purpose", "suggest"),
             )
         )
     except Exception as exc:

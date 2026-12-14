@@ -535,6 +535,9 @@ class TestGoogleEarthStylesAndChineseSearch(unittest.IsolatedAsyncioTestCase):
             patch.object(self.gw, "probe_proxy", return_value=True),
             patch("core.geo_gateway.http_get_bytes", side_effect=fake_http_get),
         ):
+            for purpose in ("suggest", "calibrate"):
+                await self.gw.geo_search("日内瓦湖", purpose=purpose)
+            self.assertEqual(calls, [])
             r1 = await self.gw.geo_search("日内瓦湖", lat=47.3769, lng=8.5417, limit=5)
             r2 = await self.gw.geo_search("日内瓦湖", lat=47.3769, lng=8.5417, limit=5)
 

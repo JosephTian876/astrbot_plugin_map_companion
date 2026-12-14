@@ -585,6 +585,8 @@ class GeoGateway:
         self.storage = storage
         self.config = dict(config)
         self._search_revision = 0
+        self._nominatim_gate = threading.Lock()
+        self._next_nominatim = 0.0
         self._proxy_probe_cache: tuple[object, str, float, bool] | None = None
         self._probe_lock = threading.Lock()
         self._probe_tasks: dict[tuple[asyncio.AbstractEventLoop, int, str], asyncio.Task[bool]] = {}
@@ -2718,14 +2720,18 @@ class GeoGateway:
             c_norm = cls._normalize_city_token(c_low)
             r_low = region.lower()
 
+            aliases = [
+                cls._normalize_city_token(str(item.get(key) or "").lower())
+                for key in ("en_name", "en", "zh_name", "ja_name")
+            ]
             score = 0
             if not q_norm:
                 score = 10
-            elif n_norm == q_norm or c_norm == q_norm or n_low == q_raw or c_low == q_raw:
+            elif q_norm in aliases or n_norm == q_norm or c_norm == q_norm or n_low == q_raw or c_low == q_raw:
                 score = 100
             elif n_norm.startswith(q_norm) or c_norm.startswith(q_norm):
                 score = 75
-            elif q_norm in n_norm or q_norm in c_norm:
+            elif q_norm in n_norm or q_norm in c_norm or any(q_norm in alias for alias in aliases):
                 score = 50
             elif q_norm in r_low:
                 score = 20
@@ -2754,6 +2760,7 @@ class GeoGateway:
         city: str = "",
         limit: int = 12,
         mode: str = "all",
+        purpose: str = "search",
     ) -> list[dict[str, Any]]:
         """Google-Earth style global search alias delegating to ``search_poi``."""
         return await self.search_poi(
@@ -2763,7 +2770,7 @@ class GeoGateway:
             lng=lng,
             city=city,
             limit=limit,
-            mode=mode,
+            mode=mode, purpose=purpose,
         )
 
     async def search_poi(
@@ -2776,6 +2783,7 @@ class GeoGateway:
         city: str = "",
         limit: int = 12,
         mode: str = "all",
+        purpose: str = "search",
     ) -> list[dict[str, Any]]:
         """Search direct coords + active world places + curated placebook + AMap proxy / Nominatim / Photon.
 
@@ -2783,6 +2791,8 @@ class GeoGateway:
         to Nominatim and ``osm_tag=place:city`` to Photon, filters out restaurants/streets/POIs,
         and ranks exact local/Chinese city name matches first.
         """
+        if purpose not in ("search", "suggest", "calibrate"):
+            raise ValueError("地名检索用途无效。")
         search_mode = "city" if str(mode or "").strip().lower() == "city" else "all"
         city_only = search_mode == "city"
         raw_q = (query or "").strip()
@@ -2815,7 +2825,7 @@ class GeoGateway:
         if city_only:
             # City-only offline atlas matches (exact/substring on city or region, zero POI noise)
             for item in self._CURATED_CITIES:
-                hay = f"{item['name']} {item['city']} {item['region']}".lower()
+                hay = " ".join(str(item.get(k) or "") for k in ("name", "city", "region", "en", "en_name", "ja_name")).lower()
                 if not q_norm or q_norm in hay or q in hay:
                     _append({"source": "city_atlas", "kind": "city", "indoor_or_outdoor": "outdoor", **item})
         else:
@@ -2866,10 +2876,10 @@ class GeoGateway:
         skip_online_for_pack = bool(
             city_only and pack_hits_count > 0 and not own_amap_key_fast and not self.is_amap_proxy_available()
         )
-        if raw_q and coord_hit is None and len(results) < limit and not skip_online_for_pack:
+        if raw_q and coord_hit is None and len(results) < limit and not skip_online_for_pack and purpose != "suggest":
             revision = self._search_revision
             cache_key = json.dumps((
-                revision, self.is_amap_proxy_available(), search_mode, q,
+                revision, purpose, self.is_amap_proxy_available(), search_mode, q,
                 city.strip().lower() if not city_only else "",
                 round(lat, 1) if lat is not None and not city_only else None,
                 round(lng, 1) if lng is not None and not city_only else None, limit,
@@ -2931,7 +2941,7 @@ class GeoGateway:
                         online_hits.extend(amap_items)
 
                 # 3b. Nominatim (zh-CN bilingual) + Photon online enrichment when proxy reachable
-                if (revision == self._search_revision and len(results) + len(online_hits) < limit
+                if (purpose == "search" and revision == self._search_revision and len(results) + len(online_hits) < limit
                         and await self.probe_proxy()):
                     nom_items = await self._search_nominatim(
                         raw_q,
@@ -3381,7 +3391,8 @@ class GeoGateway:
                     "kind": osm_val or feat_type or ("city" if city_only else "landmark"),
                     "lat": round(float(coords[1]), 6),
                     "lng": round(float(coords[0]), 6),
-                    "timezone": "Asia/Shanghai",
+                    "timezone": "",
+                    "timezone_known": False,
                     "indoor_or_outdoor": "outdoor",
                 }
             )
@@ -3394,7 +3405,15 @@ class GeoGateway:
         limit: int = 5,
         city_only: bool = False,
     ) -> list[dict[str, Any]]:
-        """Proxy-aware Nominatim geocoding enrichment."""
+        """Rate-limited explicit searches only. Never used for autocomplete or bulk calibration."""
+        while True:
+            with self._nominatim_gate:
+                now = time.monotonic()
+                wait = self._next_nominatim - now
+                if wait <= 0:
+                    self._next_nominatim = now + 1.0
+                    break
+            await asyncio.sleep(wait)
         params = {
             "q": query,
             "format": "jsonv2",
@@ -3456,7 +3475,8 @@ class GeoGateway:
                     "kind": row_type or ("city" if city_only else "landmark"),
                     "lat": round(lat_val, 6),
                     "lng": round(lng_val, 6),
-                    "timezone": "Asia/Shanghai",
+                    "timezone": "",
+                    "timezone_known": False,
                     "indoor_or_outdoor": "outdoor",
                 }
             )

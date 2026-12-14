@@ -208,7 +208,7 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
         with patch.object(self.svc.geo_gateway, "probe_proxy", return_value=True), patch(
             "core.geo_gateway.http_get_bytes", side_effect=_fake_http_get
         ):
-            r_city = await self.client.get("/api/geo/search?q=北京&mode=city")
+            r_city = await self.client.get("/api/geo/search?q=北京&mode=city&purpose=search")
             self.assertEqual(r_city.status, 200)
             results = (await r_city.json())["data"]["results"]
             self.assertGreaterEqual(len(results), 1)
