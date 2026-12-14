@@ -246,12 +246,15 @@ class NeutralRequest:
         return "gzip" in ae
 
     # ------------------------------------------------------------ Bodies
-    async def json(self) -> dict[str, Any]:
+    async def json(self, *, require_object: bool = False) -> dict[str, Any]:
         if self._json_cache is None:
             data: Any = {}
             if self._json_loader is not None:
                 data = await self._json_loader()
-            self._json_cache = data if isinstance(data, dict) else {}
+            self._json_object = isinstance(data, dict)
+            self._json_cache = data if self._json_object else {}
+        if require_object and not getattr(self, "_json_object", False):
+            raise ValueError("请求正文必须是有效的 JSON 对象。")
         return self._json_cache
 
     async def read(self) -> bytes:
@@ -382,11 +385,13 @@ def body_call(
 
     async def _handler(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         try:
-            payload = await req.json()
+            payload = await req.json(require_object=method in ("cancel_itinerary", "respond_arrival_prompt", "queue_next_stop"))
+            if method == "cancel_itinerary" and not payload:
+                return err("请指定要取消的行程。", 400)
             scope = req.qs("scope").strip().lower()
             if scope and scope != "private":
                 payload = {**payload, "scope": "group"}
-            if method in ("pin_photo", "update_photo_pin", "add_memory") and any(
+            if method in ("pin_photo", "update_photo_pin", "add_memory", "cancel_itinerary") and any(
                 payload.get(k) not in ("private", "", None) for k in ("scope", "scope_kind")
             ):
                 return err("仅限私聊窗口操作。", 403, strict=True)

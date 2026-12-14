@@ -3818,6 +3818,23 @@ class MapStorage:
             row = self._conn.execute("SELECT * FROM itinerary_legs WHERE id=?", (lid,)).fetchone()
         return self._row_to_itinerary_leg(row) if row is not None else None
 
+    def itinerary_revision(self, world_id: str, role_id: str) -> tuple[str, int]:
+        """A cancellation claim describes the entire active plan, including rows outside the first page."""
+        import hashlib
+
+        digest = hashlib.sha256()
+        digest.update(json.dumps((world_id, role_id)).encode())
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM itinerary_legs WHERE world_id=? AND role_id=?
+                AND status IN ('planned','departed') ORDER BY id""", (world_id, role_id),
+            )
+            count = 0
+            for row in rows:
+                digest.update(json.dumps(dict(row), sort_keys=True, separators=(",", ":")).encode())
+                count += 1
+        return digest.hexdigest()[:24], count
+
     def cancel_itinerary_legs(
         self,
         world_id: str,

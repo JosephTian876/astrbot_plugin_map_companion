@@ -369,9 +369,9 @@ def _binary_dashboard_response(
     return payload
 
 
-async def _dashboard_json(req: Any) -> dict[str, Any]:
+async def _dashboard_json(req: Any) -> dict[str, Any] | None:
     if req is None:
-        return {}
+        return None
     for attr in ("get_json", "json"):
         fn = getattr(req, attr, None)
         if callable(fn):
@@ -392,7 +392,7 @@ async def _dashboard_json(req: Any) -> dict[str, Any]:
                     pass
             except Exception:
                 pass
-    return {}
+    return None
 
 
 async def _dashboard_read_multipart(
@@ -2195,6 +2195,7 @@ class MapCompanionPlugin(Star):
                 event,
                 legs_json=legs_str,
                 clear_only=params.get("clear_only") is True,
+                cancel_target=params if params.get("clear_only") is True or "leg_id" in params else None,
             )
         if act == "cobuild":
             ops_raw = params.get("operations_json", params.get("operations", "[]"))
@@ -2792,6 +2793,7 @@ class MapCompanionPlugin(Star):
         event: AstrMessageEvent,
         legs_json: str = "[]",
         clear_only: bool = False,
+        cancel_target: Mapping[str, Any] | None = None,
     ) -> str:
         """为伙伴规划多站自主日程与出行计划（到点自动调用真实通勤前往，零瞬移）；留空 legs_json 将按天气与时间自动规划今天 2~4 站行程。
 
@@ -2805,9 +2807,15 @@ class MapCompanionPlugin(Star):
         if blocked:
             return blocked
         try:
-            if clear_only is True:
-                res = await asyncio.to_thread(self.service.cancel_itinerary, {})
-                return f"已清空当前待执行的自主行程（共取消 {res.get('cancelled', 0)} 站）。"
+            if clear_only is True or cancel_target is not None:
+                target = dict(cancel_target or {})
+                if legs_json.strip() not in ("", "[]") or (clear_only and "leg_id" in target):
+                    return "不能同时提交新计划和取消操作，请先确认范围。"
+                target["action"] = "all" if clear_only else "single"
+                if clear_only and not target.get("plan_revision"):
+                    return "请先在行程页核对待取消的全部站点和计划版本。"
+                res = await asyncio.to_thread(self.service.cancel_itinerary, target)
+                return f"已取消 {res.get('cancelled', 0)} 站行程。"
             res = await self.service.plan_itinerary({"legs": legs_json, "source": "llm_tool"})
         except (ValueError, KeyError, RuntimeError) as exc:
             return f"行程规划失败：{exc}"

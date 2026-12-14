@@ -57,7 +57,9 @@ class PresenceItineraryMixin(MapServiceBase):
         role_id: str | None = None,
         world_id: str | None = None,
     ) -> dict[str, Any]:
-        rid, world, presence, place = self.resolve_active_context(role_id=role_id, world_id=world_id)
+        rid, world, presence, place = self.resolve_active_context(
+            role_id=role_id, world_id=world_id, auto_advance_commute=False,
+        )
         eff_tz = self._resolve_role_display_timezone(place)
         tz_info = get_local_time_info(eff_tz)
         today_start_utc = (
@@ -66,15 +68,19 @@ class PresenceItineraryMixin(MapServiceBase):
             .astimezone(timezone.utc)
             .isoformat(timespec="seconds")
         )
-        legs = self.storage.list_itinerary_legs(
-            world.world_id, rid, limit=48, since_iso=today_start_utc
-        )
-        if not legs:
-            legs = self.storage.list_itinerary_legs(world.world_id, rid, limit=30)
+        with self.storage.transaction():
+            revision, count = self.storage.itinerary_revision(world.world_id, rid)
+            legs = self.storage.list_itinerary_legs(
+                world.world_id, rid, limit=48, since_iso=today_start_utc
+            )
+            if not legs:
+                legs = self.storage.list_itinerary_legs(world.world_id, rid, limit=30)
         return {
             "ok": True,
             "role_id": rid,
             "world_id": world.world_id,
+            "plan_revision": revision,
+            "cancelable_count": count,
             "current_place_id": place.place_id,
             "current_place_name": place.name,
             "presence_state": presence.state,
@@ -403,12 +409,58 @@ class PresenceItineraryMixin(MapServiceBase):
         return {**res, "planned": True}
 
     def cancel_itinerary(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        req = dict(payload or {})
-        rid, world, _, _ = self.resolve_active_context(role_id=req.get("role_id"), world_id=req.get("world_id"))
-        leg_id = str(req.get("leg_id") or req.get("id") or "").strip() or None
-        cancelled = self.storage.cancel_itinerary_legs(world.world_id, rid, leg_id=leg_id)
-        res = self.get_itinerary(role_id=rid, world_id=world.world_id)
-        self.publish_sse_event("itinerary_updated", res)
+        if not isinstance(payload, Mapping):
+            raise ValueError("请指定要取消的行程。")
+        for key in ("role_id", "world_id", "leg_id", "id", "plan_revision", "action"):
+            if key in payload and (not isinstance(payload[key], str) or not payload[key].strip()):
+                raise ValueError("取消行程的目标字段无效。")
+        for key in ("all", "clear_only"):
+            if key in payload and type(payload[key]) is not bool:
+                raise ValueError("请明确确认取消范围。")
+        ids = {str(payload[k]).strip() for k in ("id", "leg_id") if k in payload}
+        leg_id = next(iter(ids), None)
+        action = str(payload.get("action") or ("single" if leg_id else "")).strip()
+        flags = {payload[k] for k in ("all", "clear_only") if k in payload}
+        if not action and flags == {True}:
+            action = "all"
+        if len(ids) > 1 or action not in ("single", "all") or (action == "single") != bool(leg_id):
+            raise ValueError("请明确选择取消单站或清空全部行程。")
+        if flags and flags != {action == "all"}:
+            raise ValueError("取消范围不一致。")
+        revision = str(payload.get("plan_revision") or "").strip()
+        if not leg_id and not (revision and payload.get("world_id") and payload.get("role_id")):
+            raise ValueError("请刷新行程，确认当前角色、世界和计划版本后再清空。")
+        rid = str(payload.get("role_id") or self._scoped_role_id() or self._primary_role_id()).strip()
+        rid = self._role_aliases().get(rid, rid)
+        with self.storage.transaction():
+            presence = self.storage.get_presence(rid)
+            world_id = str(payload.get("world_id") or (presence.world_id if presence else "")).strip()
+            world = self.storage.get_world(world_id)
+            if not world or world.role_id != rid or not self.private_owner(rid):
+                raise ValueError("当前角色或世界不可用。")
+            current, _ = self.storage.itinerary_revision(world_id, rid)
+            if revision and revision != current:
+                raise ValueError("行程已有变化，请刷新后重新确认。")
+            if leg_id:
+                leg = self.storage.get_itinerary_leg(leg_id)
+                if not leg or leg["role_id"] != rid or leg["world_id"] != world_id:
+                    raise ValueError("当前行程中没有该站。")
+            cancelled = self.storage.cancel_itinerary_legs(world_id, rid, leg_id=leg_id)
+            transit = presence.transit if presence and presence.world_id == world_id else None
+            active_id = str((transit or {}).get("itinerary_leg_id") or "")
+            if cancelled and active_id and (not leg_id or active_id == leg_id):
+                linked = self.storage.get_itinerary_leg(active_id)
+                if linked and linked["status"] == "cancelled" and linked["world_id"] == world_id and linked["role_id"] == rid:
+                    origin = self.storage.get_place(world_id, presence.current_place_id)
+                    self.storage.upsert_presence(replace(
+                        presence, state="co_present" if presence.co_present else "staying", transit=None,
+                        activity="行程已取消", status_line="已取消本段行程。", updated_at=utc_now_iso(),
+                        current_lat=origin.lat if origin else presence.current_lat,
+                        current_lng=origin.lng if origin else presence.current_lng,
+                    ))
+            res = self.get_itinerary(role_id=rid, world_id=world_id)
+        if cancelled:
+            self.publish_sse_event("itinerary_updated", res)
         return {**res, "cancelled": cancelled}
 
     async def advance_itinerary(

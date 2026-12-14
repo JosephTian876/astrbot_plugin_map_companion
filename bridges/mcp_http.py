@@ -212,6 +212,14 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
     if tool_name == "map_room_studio":
         act = str(params.get("action") or "move").strip().lower()
         sub = _parse_params_json(params.get("params_json"))
+        if act == "plan_itinerary" and "params_json" in params:
+            raw = params.get("params_json")
+            try:
+                parsed = raw if isinstance(raw, Mapping) else json.loads(raw)
+            except (ValueError, TypeError):
+                parsed = None
+            if not isinstance(parsed, Mapping):
+                return {"isError": True, "content": [{"type": "text", "text": "行程参数必须是对象。"}]}
         merged = {**sub}
         for k in ("place_id", "place_name", "room_id", "room_name", "narration", "user_approved"):
             if params.get(k) not in (None, ""):
@@ -233,8 +241,16 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
         if act == "plan_itinerary":
             if "clear_only" in merged and type(merged["clear_only"]) is not bool:
                 return {"isError": True, "content": [{"type": "text", "text": "请明确确认是否清空计划。"}]}
-            if merged.get("clear_only") is True:
-                res = await asyncio.to_thread(service.cancel_itinerary, {})
+            if merged.get("clear_only") is True or "leg_id" in merged:
+                clear = merged.get("clear_only") is True
+                if (clear and "leg_id" in merged) or merged.get("legs_json", merged.get("legs")) not in (None, "", "[]", []):
+                    return {"isError": True, "content": [{"type": "text", "text": "请单独指定取消范围。"}]}
+                try:
+                    res = await asyncio.to_thread(service.cancel_itinerary, {
+                        **merged, "action": "all" if clear else "single",
+                    })
+                except ValueError as exc:
+                    return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             else:
                 legs = merged.get("legs_json", merged.get("legs", "[]"))
                 res = await service.plan_itinerary({"legs": legs, "source": "mcp"})

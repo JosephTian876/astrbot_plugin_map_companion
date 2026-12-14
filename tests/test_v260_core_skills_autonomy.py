@@ -314,6 +314,60 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
         finally:
             plugin.service.close()
 
+    async def test_itinerary_cancel_rejects_malformed_stale_and_ambiguous_targets(self) -> None:
+        from types import SimpleNamespace
+        import main
+        from bridges.mcp_http import _dispatch_tool_call
+        from transport.http_core import RouterContext
+        from transport.http_router import shared_handler, spec_for_handler
+
+        rid, world, _, place = self.svc.resolve_active_context()
+        storage = self.svc.storage
+        storage.replace_planned_itinerary_legs(world.world_id, rid, [
+            {"id": f"leg{i}", "place_id": place.place_id, "title": f"stop{i}"} for i in range(3)
+        ])
+        target = {"role_id": rid, "world_id": world.world_id}
+        original = self.svc.get_itinerary(**target)
+        clear = {**target, "action": "all", "plan_revision": original["plan_revision"]}
+        path = "/api/itinerary/cancel"
+
+        async def dashboard(raw):
+            request = SimpleNamespace(method="POST", get_json=lambda **kw: json.loads(raw))
+            with patch("main._active_dashboard_request", return_value=request):
+                req = main.MapCompanionPlugin._build_dashboard_request(None)
+                handler = shared_handler(spec_for_handler("itinerary_cancel", dashboard=True))
+                result = await handler(RouterContext(self.web_server), req)
+                return main._to_dashboard_response(result)
+
+        async def mcp(raw):
+            return await _dispatch_tool_call(self.svc, "map_room_studio", {
+                "action": "plan_itinerary", "params_json": raw,
+            })
+
+        before = storage.write_revision, self.svc.sse_hub.latest_seq
+        for raw in ("", " ", "{", "[]", "null", "false", '{"leg_id":', "{}", json.dumps(target),
+                    json.dumps({**clear, "leg_id": "leg0"}), json.dumps({**clear, "all": "true"}),
+                    json.dumps({**clear, "role_id": "other"}), json.dumps({**clear, "plan_revision": "stale"}),
+                    json.dumps({**target, "leg_id": "leg0", "id": "leg1"})):
+            assert (await self.client.post(path, data=raw, headers={"Content-Type": "application/json"})).status == 400
+            assert (await dashboard(raw))["status"] == "error"
+        for raw in ("[]", "{", '{"clear_only":"true"}', '{"clear_only":true}', '{"clear_only":true,"leg_id":"leg0"}'):
+            assert (await mcp(raw))["isError"]
+        assert before == (storage.write_revision, self.svc.sse_hub.latest_seq)
+        assert self.svc.get_itinerary(**target)["plan_revision"] == original["plan_revision"]
+        one = await dashboard(json.dumps({**target, "leg_id": "leg0"}))
+        assert one["data"]["cancelled"] == 1
+        after = storage.write_revision, self.svc.sse_hub.latest_seq
+        assert (await dashboard(json.dumps({**target, "leg_id": "leg0"})))["data"]["cancelled"] == 0
+        assert (await self.client.post(path, json=clear)).status == 400
+        assert after == (storage.write_revision, self.svc.sse_hub.latest_seq)
+        assert not (await mcp(json.dumps({**target, "leg_id": "leg1"})))["isError"]
+        current = self.svc.get_itinerary(**target)
+        assert current["cancelable_count"] == 1
+        clear["plan_revision"] = current["plan_revision"]
+        assert (await dashboard(json.dumps(clear)))["data"]["cancelled"] == 1
+        assert self.svc.get_itinerary(**target)["cancelable_count"] == 0
+
     async def test_item10_12_itinerary_planning_real_commute_tick_and_nonblocking_gps(self) -> None:
         # 1. commit_schedule_items persists executable itinerary_legs, NOT false past JourneyLogs!
         _, world, _, _ = self.svc.resolve_active_context()
@@ -377,9 +431,15 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
 
         r_get = await self.client.get("/api/itinerary")
         self.assertEqual(r_get.status, 200)
-        self.assertGreaterEqual(len((await r_get.json())["data"]["legs"]), 2)
+        current = (await r_get.json())["data"]
+        self.assertGreaterEqual(len(current["legs"]), 2)
 
         r_cancel = await self.client.post("/api/itinerary/cancel", json={})
+        self.assertEqual(r_cancel.status, 400)
+        r_cancel = await self.client.post("/api/itinerary/cancel", json={
+            "role_id": current["role_id"], "world_id": current["world_id"],
+            "plan_revision": current["plan_revision"], "action": "all",
+        })
         self.assertEqual(r_cancel.status, 200)
         self.assertGreaterEqual((await r_cancel.json())["data"]["cancelled"], 1)
 

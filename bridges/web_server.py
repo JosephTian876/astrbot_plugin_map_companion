@@ -698,12 +698,14 @@ class MapWebServer:
         )
 
     @staticmethod
-    async def _read_json(request: web.Request) -> dict[str, Any]:
+    async def _read_json(request: web.Request) -> dict[str, Any] | None:
         try:
             data = await request.json()
-            out = data if isinstance(data, dict) else {}
-        except Exception:
-            out = {}
+            if not isinstance(data, dict):
+                return None
+            out = data
+        except (ValueError, TypeError, UnicodeError):
+            return None
         query_scope = (request.query.get("scope") or "").strip().lower()
         if query_scope and "scope" not in out and "scope_kind" not in out:
             out["scope"] = query_scope
