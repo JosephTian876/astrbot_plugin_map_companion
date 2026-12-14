@@ -7,6 +7,7 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from collections.abc import Mapping
@@ -26,7 +27,7 @@ from ..indoor_3d_schema import (
 )
 from ..living_routine import classify_routine_intent, resolve_routine_target
 from ..storage import normalize_revision_thumbnail_b64
-from ..world_models import IndoorSpace, PlaceNode, new_id, utc_now_iso
+from ..world_models import IndoorSpace, PlaceNode, World, new_id, utc_now_iso
 from .indoor_editing import IndoorEditingMixin
 from .role_scope import current_scope, role_scoped
 from .spatial_hooks import SpatialHooksMixin
@@ -850,51 +851,87 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         }
 
     def export_room_blueprint(
-        self,
-        *,
-        space_id: str | None = None,
-        role_id: str | None = None,
+        self, *, space_id: str | None = None, role_id: str | None = None,
+        room_ids: frozenset[str] | None = None, entire_space: bool = False, include_names: bool = False,
     ) -> dict[str, Any]:
-        rid, world, _, current_place = self.resolve_active_context(role_id=role_id)
-        space, _ = self._resolve_target_indoor_space(
-            world_id=world.world_id, role_id=rid, current_place=current_place, space_id=space_id
-        )
-        return codec_export_room_blueprint(space)
+        space = self._existing_room_space(role_id, space_id)
+        if not space:
+            raise ValueError("当前地点没有可分享的户型。")
+        if room_ids is None and not entire_space:
+            rid = self.resolve_canonical_role_id(role_id or self._scoped_role_id())
+            active = self.storage.get_presence(rid)
+            if not active or active.current_place_id != space.place_id or not active.room_id:
+                raise ValueError("请先选择要分享的房间。")
+            room_ids = frozenset({active.room_id})
+        return codec_export_room_blueprint(space, room_ids=room_ids, include_names=include_names)
 
     async def import_room_blueprint(self, payload: Mapping[str, Any] | str) -> dict[str, Any]:
-        role_id = payload.get("role_id") if isinstance(payload, Mapping) else None
-        space_id = str(payload.get("space_id") or "").strip() if isinstance(payload, Mapping) else ""
+        request = payload if isinstance(payload, Mapping) else {}
+        if self._normalize_scope(request) != "private":
+            raise ValueError("仅私人窗口可以导入蓝图。")
+        mode = str(request.get("mode") or "copy")
+        if mode not in ("copy", "replace"):
+            raise ValueError("请选择导入副本或替换当前空间。")
 
-        def _import_sync() -> IndoorSpace:
-            rid, world, _, current_place = self.resolve_active_context(role_id=role_id)
-            space, _ = self._resolve_target_indoor_space(
-                world_id=world.world_id, role_id=rid, current_place=current_place, space_id=space_id or None
-            )
-            imp = codec_import_room_blueprint(payload, target_space=space)
+        def install() -> dict[str, Any]:
+            rid = self.resolve_canonical_role_id(request.get("role_id") or self._scoped_role_id())
+            space = self._existing_room_space(rid, request.get("space_id"))
+            if not space or (request.get("world_id") and request["world_id"] != space.world_id):
+                raise ValueError("当前世界或空间已变更，请重新选择。")
+            base = space if mode == "replace" else IndoorSpace(space_id="", place_id="")
+            imported = codec_import_room_blueprint(payload, target_space=base)
+            source = request.get("compact_code") or request.get("blueprint") or payload
+            fingerprint = hashlib.sha256(json.dumps(
+                [mode, rid, space.world_id, space.space_id, space.layout_rev, source],
+                sort_keys=True, ensure_ascii=False,
+            ).encode()).hexdigest()
+            preview = {
+                "ok": True, "preview": True, "mode": mode, "world_id": space.world_id, "space_id": space.space_id,
+                "preview_hash": fingerprint,
+                "base_rev": space.layout_rev, "room_count": len(imported.rooms), "floor_count": len(imported.floors),
+                "replaced_rooms": len(space.rooms) if mode == "replace" else 0,
+            }
+            if request.get("confirm") is not True:
+                return preview
+            if (request.get("space_id") != space.space_id or request.get("world_id") != space.world_id
+                    or request.get("base_rev") != space.layout_rev or request.get("preview_hash") != fingerprint):
+                raise ValueError("请先重新预览当前版本。")
             with self.storage.transaction():
-                # Save undo snapshot first
+                current = self._existing_room_space(rid, space.space_id)
+                if not current or current.layout_rev != space.layout_rev:
+                    raise ValueError("装修已变更，请重新预览。")
+                if mode == "copy":
+                    world_id = new_id("world")
+                    imported.world_id = world_id
+                    imported.space_id = new_id("indoor")
+                    imported.place_id = new_id("home")
+                    imported.layout_rev = 1
+                    self.storage.upsert_world(World(world_id=world_id, role_id=rid, mode="custom", name=imported.name))
+                    self.storage.upsert_place(PlaceNode(
+                        place_id=imported.place_id, world_id=world_id, name=imported.name,
+                        indoor_space_id=imported.space_id, kind="home", indoor_or_outdoor="indoor",
+                    ))
+                else:
+                    if not self.storage.get_indoor_revision(space.space_id, space.layout_rev):
+                        self.storage.save_indoor_revision(
+                            space_id=space.space_id, layout_rev=space.layout_rev,
+                            snapshot=compact_space_snapshot(space), actor="user", summary="导入蓝图前备份",
+                        )
+                    active = self.storage.get_presence(rid)
+                    if active.current_place_id == space.place_id and not imported.find_room(active.room_id):
+                        self.storage.upsert_presence(replace(active, room_id=imported.rooms[0].room_id))
+                self.storage.upsert_indoor_space(imported)
                 self.storage.save_indoor_revision(
-                    space_id=space.space_id,
-                    layout_rev=max(1, int(space.layout_rev or 1)),
-                    snapshot=compact_space_snapshot(space),
-                    actor="user",
-                    summary="导入蓝图前自动备份",
-                    max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
+                    space_id=imported.space_id, layout_rev=imported.layout_rev,
+                    snapshot=compact_space_snapshot(imported), actor="user", summary="导入户型蓝图",
                 )
-                self.storage.upsert_indoor_space(imp)
-                self.storage.save_indoor_revision(
-                    space_id=imp.space_id,
-                    layout_rev=imp.layout_rev,
-                    snapshot=compact_space_snapshot(imp),
-                    actor="user",
-                    summary=f"导入房间蓝图「{imp.name}」",
-                    max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
-                )
-            return imp
+            return {
+                "ok": True, "preview": False, "mode": mode, "role_id": rid,
+                "world_id": imported.world_id, "space_id": imported.space_id,
+                "layout_rev": imported.layout_rev, "indoor_space": imported.to_dict(),
+            }
 
-        imported = await asyncio.to_thread(_import_sync)
-        self._schedule_broadcast(
-            "indoor_layout_updated",
-            {"space_id": imported.space_id, "layout_rev": imported.layout_rev, "indoor_space": imported.to_dict()},
-        )
-        return {"ok": True, "layout_rev": imported.layout_rev, "indoor_space": imported.to_dict()}
+        result = await asyncio.to_thread(install)
+        if not result["preview"]:
+            self._schedule_broadcast("indoor_layout_updated" if mode == "replace" else "world_updated", result)
+        return result

@@ -1426,12 +1426,22 @@ def apply_cobuild_operations(
 # ------------------------------------ Compact 4-12 KB Blueprint Export/Import
 
 
-def export_room_blueprint(space: IndoorSpace) -> dict[str, Any]:
-    """Export a sanitized, portable, compact 4-12 KB room blueprint safe for QQ groups."""
+def export_room_blueprint(
+    space: IndoorSpace, *, room_ids: frozenset[str] | None = None, include_names: bool = False,
+) -> dict[str, Any]:
+    """Export only reviewed structure. Live media, private notes and owner IDs stay local."""
+    from .world_sharing import public_indoor
+
+    clean = public_indoor(space, room_ids=room_ids, names=include_names is True)
+    space = IndoorSpace.from_dict(clean)
+    if not 1 <= len(space.rooms) <= 12:
+        raise ValueError("蓝图需包含 1 至 12 个房间，请缩小分享范围。")
     clean_rooms: list[dict[str, Any]] = []
     for rm in space.rooms:
         clean_furn = []
-        for it in rm.furniture[:MAX_ROOM_FURNITURE]:
+        if len(rm.furniture) > MAX_ROOM_FURNITURE:
+            raise ValueError("房间家具超出蓝图容量。")
+        for it in rm.furniture:
             n = normalize_furniture_item(it, room=rm)
             entry: dict[str, Any] = {
                 "id": n["item_id"],
@@ -1456,13 +1466,14 @@ def export_room_blueprint(space: IndoorSpace) -> dict[str, Any]:
         clean_rooms.append(
             {
                 "id": rm.room_id,
-                "name": rm.name[:28],
+                "name": rm.name,
                 "kind": rm.kind[:20],
                 "floor_id": rm.floor_id,
                 "flooring": rm.flooring,
                 "bounds": [round(rm.x, 1), round(rm.y, 1), round(rm.w, 1), round(rm.h, 1)],
                 "door": dict(rm.door) if rm.door else {},
-                "windows": [dict(w) for w in rm.windows[:6]],
+                "doorways": [dict(door) for door in rm.doorways],
+                "windows": [dict(w) for w in rm.windows],
                 "furniture": clean_furn,
                 **({"lighting": normalize_lighting(rm.lighting)} if rm.lighting else {}),
                 **({"palette": normalize_palette(rm.palette)} if rm.palette else {}),
@@ -1472,7 +1483,7 @@ def export_room_blueprint(space: IndoorSpace) -> dict[str, Any]:
     vox = normalize_voxels(space.voxels)
     bp: dict[str, Any] = {
         "schema": "map_companion.room_blueprint.v1",
-        "name": str(space.name or "温馨空间")[:40],
+        "name": str(space.name or "温馨空间"),
         "subtitle": str(space.subtitle or "")[:80],
         "theme": space.theme,
         "render_mode": normalize_render_mode(space.render_mode),
@@ -1491,7 +1502,9 @@ def export_room_blueprint(space: IndoorSpace) -> dict[str, Any]:
         "voxels": vox,
     }
     raw_json = json.dumps(bp, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    compact_gz = base64.b64encode(gzip.compress(raw_json, compresslevel=6)).decode("ascii")
+    if len(raw_json) > 512 * 1024:
+        raise ValueError("蓝图超过 512 KB，请减少分享的房间或陈设。")
+    compact_gz = base64.b64encode(gzip.compress(raw_json, compresslevel=6, mtime=0)).decode("ascii")
     return {
         "blueprint": bp,
         "compact_code": f"MCBP1:{compact_gz}",
@@ -1511,13 +1524,18 @@ def import_room_blueprint(
         text = raw_payload.strip()
         if text.startswith("MCBP1:"):
             try:
-                raw_bytes = gzip.decompress(base64.b64decode(text[6:].encode("ascii")))
-                if len(raw_bytes) > 512 * 1024:
-                    raise ValueError("蓝图解压后体积超过安全上限。")
+                from .proxy_config import decompress_gzip_bounded
+
+                if len(text) > 720 * 1024:
+                    raise ValueError("蓝图编码过长。")
+                compressed = base64.b64decode(text[6:].encode("ascii"), validate=True)
+                raw_bytes = decompress_gzip_bounded(compressed, 512 * 1024)
                 parsed = json.loads(raw_bytes.decode("utf-8"))
             except Exception as exc:
                 raise ValueError(f"无法解析压缩蓝图码：{exc}") from exc
         else:
+            if len(text.encode()) > 512 * 1024:
+                raise ValueError("蓝图内容超过 512 KB。")
             parsed = json.loads(text)
         if not isinstance(parsed, Mapping):
             raise ValueError("蓝图数据必须为 JSON 对象。")
@@ -1530,6 +1548,10 @@ def import_room_blueprint(
     else:
         raise ValueError("无效的蓝图输入格式。")
 
+    if bp.get("schema", "map_companion.room_blueprint.v1") != "map_companion.room_blueprint.v1":
+        raise ValueError("不支持的户型蓝图版本。")
+    if len(json.dumps(bp, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()) > 512 * 1024:
+        raise ValueError("蓝图内容超过 512 KB。")
     raw_rooms = bp.get("rooms")
     if not isinstance(raw_rooms, list) or not raw_rooms:
         raise ValueError("蓝图中缺少房间列表 rooms。")
@@ -1541,22 +1563,23 @@ def import_room_blueprint(
     voxels = normalize_voxels(bp.get("voxels"))
 
     rebuilt_rooms: list[RoomSpec] = []
-    for idx, rm_raw in enumerate(raw_rooms[:12], 1):
+    if len(raw_rooms) > 12:
+        raise ValueError("蓝图超过 12 个房间，请先拆分。")
+    for idx, rm_raw in enumerate(raw_rooms, 1):
         if not isinstance(rm_raw, Mapping):
-            continue
+            raise ValueError("蓝图包含无效房间。")
         bounds = rm_raw.get("bounds")
         if isinstance(bounds, (list, tuple)) and len(bounds) >= 4:
-            rx = max(24.0, min(520.0, float(bounds[0])))
-            ry = max(38.0, min(330.0, float(bounds[1])))
-            rw = max(80.0, min(616.0 - rx, float(bounds[2])))
-            rh = max(72.0, min(412.0 - ry, float(bounds[3])))
+            rx, ry, rw, rh = (float(n) for n in bounds[:4])
+            if not all(math.isfinite(n) and 0 <= n <= 8192 for n in (rx, ry, rw, rh)) or min(rw, rh) < 48:
+                raise ValueError("蓝图中的房间尺寸无效。")
         else:
             rx, ry, rw, rh = 36.0, 46.0, 560.0, 344.0
 
         room_obj = RoomSpec.from_dict(
             {
                 "room_id": str(rm_raw.get("id") or rm_raw.get("room_id") or f"bp_room_{idx}")[:40],
-                "name": str(rm_raw.get("name") or f"房间 {idx}")[:28],
+                "name": str(rm_raw.get("name") or f"房间 {idx}"),
                 "kind": str(rm_raw.get("kind") or "living")[:20],
                 "floor_id": str(rm_raw.get("floor_id") or "F1"),
                 "flooring": str(rm_raw.get("flooring") or "oak_plank"),
@@ -1565,15 +1588,19 @@ def import_room_blueprint(
                 "w": rw,
                 "h": rh,
                 "door": rm_raw.get("door") if isinstance(rm_raw.get("door"), Mapping) else {},
+                "doorways": rm_raw.get("doorways") if isinstance(rm_raw.get("doorways"), list) else [],
                 "windows": rm_raw.get("windows") if isinstance(rm_raw.get("windows"), list) else [],
                 "lighting": rm_raw.get("lighting") if isinstance(rm_raw.get("lighting"), Mapping) else lighting,
                 "palette": rm_raw.get("palette") if isinstance(rm_raw.get("palette"), Mapping) else palette,
             }
         )
         furn_list: list[dict[str, Any]] = []
-        for f_raw in (rm_raw.get("furniture") or [])[:MAX_ROOM_FURNITURE]:
+        raw_furniture = rm_raw.get("furniture") or []
+        if not isinstance(raw_furniture, list) or len(raw_furniture) > MAX_ROOM_FURNITURE:
+            raise ValueError("房间家具数量或格式无效。")
+        for f_raw in raw_furniture:
             if not isinstance(f_raw, Mapping):
-                continue
+                raise ValueError("蓝图含有无效家具。")
             expanded = {
                 "item_id": f_raw.get("item_id") or f_raw.get("id") or new_id("itm"),
                 "type": f_raw.get("type") or f_raw.get("t") or "desk",
@@ -1593,11 +1620,15 @@ def import_room_blueprint(
         room_obj.furniture = furn_list
         rebuilt_rooms.append(room_obj)
 
-    if not rebuilt_rooms:
-        raise ValueError("蓝图中没有有效的房间定义。")
+    ids = {room.room_id for room in rebuilt_rooms}
+    if len(ids) != len(rebuilt_rooms):
+        raise ValueError("蓝图中的房间编号重复。")
+    for room in rebuilt_rooms:
+        if any(door.get("to_room_id") and door["to_room_id"] not in ids for door in room.doorways):
+            raise ValueError("蓝图中的房门指向未知房间。")
 
     updated = IndoorSpace.from_dict(target_space.to_dict())
-    updated.name = str(bp.get("name") or updated.name)[:40]
+    updated.name = str(bp.get("name") or updated.name)
     updated.subtitle = str(bp.get("subtitle") or updated.subtitle)[:80]
     updated.theme = str(bp.get("theme") or updated.theme)[:32]
     updated.render_mode = render_mode

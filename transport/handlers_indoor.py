@@ -242,10 +242,14 @@ async def h_indoor_history_restore_post(ctx: RouterContext, req: NeutralRequest)
 
 @route_handler("indoor_blueprint_export")
 async def h_indoor_blueprint_export(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可以导出户型。", 403)
     try:
         return ok(
             await asyncio.to_thread(
                 ctx.service.export_room_blueprint,
+                room_ids=req.q_ids("room_ids") or req.q_ids("room_id"),
+                entire_space=req.q_flag("entire_space"), include_names=req.q_flag("include_names"),
                 space_id=req.q("space_id") or None,
                 role_id=req.q("role_id") or None,
             )

@@ -51,12 +51,17 @@ def _lighting(value: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def public_indoor(space: IndoorSpace, *, names: bool = False) -> dict[str, Any]:
+def public_indoor(
+    space: IndoorSpace, *, names: bool = False, room_ids: frozenset[str] | None = None,
+) -> dict[str, Any]:
     """Keep geometry and material choices, never private notes, actors, media or identifiers."""
-    room_ids = {room.room_id: f"room_{i}" for i, room in enumerate(space.rooms, 1)}
+    chosen = [room for room in space.rooms if room_ids is None or room.room_id in room_ids]
+    if room_ids is not None and (not chosen or len(chosen) != len(room_ids)):
+        raise ValueError("所选房间已发生变化，请重新选择。")
+    mapped = {room.room_id: f"room_{i}" for i, room in enumerate(chosen, 1)}
     floors: dict[str, str] = {}
     rooms = []
-    for i, room in enumerate(space.rooms, 1):
+    for i, room in enumerate(chosen, 1):
         furniture = []
         for j, raw in enumerate(room.furniture, 1):
             item = normalize_furniture_item(raw, room=room)
@@ -75,10 +80,12 @@ def public_indoor(space: IndoorSpace, *, names: bool = False) -> dict[str, Any]:
                 )
             }
             clean["item_id"] = f"item_{i}_{j}"
+            if names:
+                clean["label"] = str(raw.get("label") or "")
             furniture.append(clean)
         rooms.append(
             {
-                "room_id": room_ids[room.room_id],
+                "room_id": mapped[room.room_id],
                 "name": room.name if names else f"房间 {i}",
                 "kind": room.kind
                 if room.kind in DEFAULT_FLOORING_BY_KIND
@@ -88,8 +95,8 @@ def public_indoor(space: IndoorSpace, *, names: bool = False) -> dict[str, Any]:
                 if room.flooring in VALID_FLOORING_MATERIALS
                 else "oak_plank",
                 "bounds": [room.x, room.y, room.w, room.h],
-                "door": _opening(room.door, room_ids),
-                "doorways": [_opening(entry, room_ids) for entry in room.doorways],
+                "door": _opening(room.door, mapped),
+                "doorways": [_opening(entry, mapped) for entry in room.doorways if not entry.get("to_room_id") or entry["to_room_id"] in mapped],
                 "windows": [_opening(entry, {}) for entry in room.windows],
                 "furniture": furniture,
                 "palette": normalize_palette(room.palette),
@@ -103,7 +110,7 @@ def public_indoor(space: IndoorSpace, *, names: bool = False) -> dict[str, Any]:
         "house_style": normalize_house_style(space.house_style),
         "palette": normalize_palette(space.palette, house_style=space.house_style),
         "lighting": _lighting(space.lighting),
-        "voxels": normalize_voxels(space.voxels),
+        "voxels": normalize_voxels(space.voxels if len(chosen) == len(space.rooms) else {}),
         "rooms": rooms,
     }
 

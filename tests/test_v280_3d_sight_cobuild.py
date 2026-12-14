@@ -261,7 +261,11 @@ async def test_autonomy_gate_micro_surprise_vs_major_proposal_and_timeline_resto
             bp = svc.export_room_blueprint()
             assert bp["compact_code"].startswith("MCBP1:")
             assert bp["json_bytes"] < 16 * 1024
-            imp = await svc.import_room_blueprint({"compact_code": bp["compact_code"]})
+            request = {"compact_code": bp["compact_code"], "mode": "replace"}
+            preview = await svc.import_room_blueprint(request)
+            assert preview["preview"] and preview["room_count"] == 1
+            assert svc.list_room_history()["current_rev"] == restored["layout_rev"]
+            imp = await svc.import_room_blueprint({**request, **preview, "confirm": True})
             assert imp["ok"] is True
             assert imp["layout_rev"] > restored["layout_rev"]
         finally:
@@ -307,6 +311,42 @@ async def test_proposal_preserves_reviewed_ids_and_rechecks_scope_revision_and_c
 
 
 # ----------------------------------------- 3. Fast PIL Spatial Renderer & RAM Cache
+
+@pytest.mark.asyncio
+async def test_blueprint_room_selection_bounds_and_copy_are_non_destructive(tmp_path: Path):
+    svc = _make_service(tmp_path)
+    try:
+        rid, world, before, place = svc.resolve_active_context()
+        space = svc.storage.get_indoor_space(place.indoor_space_id)
+        selected = space.rooms[0]
+        selected.name = "PRIVATE_LABEL"
+        selected.furniture[0]["photo_ref"] = "PRIVATE_PHOTO"
+        svc.storage.upsert_indoor_space(space)
+        export = svc.export_room_blueprint(room_ids=frozenset({selected.room_id}))
+        assert len(export["blueprint"]["rooms"]) == 1
+        assert "PRIVATE_" not in json.dumps(export["blueprint"])
+        request = {"compact_code": export["compact_code"]}
+        preview = await svc.import_room_blueprint(request)
+        assert preview["mode"] == "copy" and preview["replaced_rooms"] == 0
+        with pytest.raises(ValueError):
+            await svc.import_room_blueprint({**preview, **request, "mode": "replace", "confirm": True})
+        copied = await svc.import_room_blueprint({**preview, **request, "confirm": True})
+        assert copied["world_id"] != world.world_id and copied["space_id"] != space.space_id
+        assert svc.storage.get_presence(rid) == before
+        assert svc.storage.get_indoor_space(space.space_id).rooms[0].name == "PRIVATE_LABEL"
+        rooms = [{"id": f"r{n}", "name": "长中文房间名" * 5, "floor_id": f"F{1 + n // 4}"} for n in range(12)]
+        rooms[0]["doorways"] = [{"to_room_id": "r1"}, {"to_room_id": "r2"}]
+        result = import_room_blueprint({"rooms": rooms}, target_space=space)
+        assert len(result.rooms) == 12 and len(result.floors) == 3
+        assert len(result.rooms[0].doorways) == 2 and result.rooms[0].name == rooms[0]["name"]
+        with pytest.raises(ValueError):
+            import_room_blueprint({"rooms": rooms + [{"id": "r12"}]}, target_space=space)
+        import gzip
+        bomb = "MCBP1:" + base64.b64encode(gzip.compress(b"x" * (512 * 1024 + 1))).decode()
+        with pytest.raises(ValueError):
+            import_room_blueprint(bomb, target_space=space)
+    finally:
+        svc.close()
 
 
 def test_pil_spatial_renderer_performance_and_ram_snapshot_cache():
