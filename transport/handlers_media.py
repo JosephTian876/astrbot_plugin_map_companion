@@ -342,6 +342,7 @@ async def h_ui_prefs(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 
 
 @route_handler("ui_open_browser")
+@_private_media
 async def h_ui_open_browser(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     """Strictly loopback-only desktop browser opener (zero user-supplied URL, remote & headless safe)."""
     hdrs: Any = req.headers
@@ -354,7 +355,10 @@ async def h_ui_open_browser(ctx: RouterContext, req: NeutralRequest) -> HttpResu
     if not is_strict_loopback_request(req.remote, host_hdr, hdrs):
         res = {"ok": False, "opened": False, "reason": "remote_client"}
         return json_result({"status": "ok", **res, "data": res}, 200)
-    port = ctx.bound_port or ctx.preferred_port
+    port = ctx.bound_port
+    if not port or getattr(ctx.server, "host", "") not in ("127.0.0.1", "localhost", "0.0.0.0"):
+        res = {"ok": False, "opened": False, "reason": "standalone_unavailable"}
+        return json_result({"status": "ok", **res, "data": res}, 200)
     target_url = f"http://127.0.0.1:{port}/"
     # Dashboard legacy never passed the server's injected opener.
     opener = None if req.is_dashboard else getattr(ctx.server, "_browser_opener", None)

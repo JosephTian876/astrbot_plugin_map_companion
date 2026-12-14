@@ -419,6 +419,26 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
             self.assertEqual(j_lan["reason"], "remote_client")
         self.assertEqual(self.opened_urls, [])
 
+        # Dashboard can outlive the listener. Never use a preferred port in this case.
+        from transport.handlers_core import bootstrap
+        from transport.http_core import DASHBOARD, NeutralRequest, RouterContext
+
+        req = NeutralRequest(transport=DASHBOARD)
+        ctx = RouterContext(self.web)
+        state = (await bootstrap(ctx, req)).body["data"]
+        self.assertTrue(state["standalone_enabled"])
+        self.assertFalse(state["standalone_available"])
+        unbound = await self.client.post("/api/ui/open-browser", json={})
+        self.assertEqual((await unbound.json())["reason"], "standalone_unavailable")
+        self.web.bound_port = self.client.server.port
+        state = (await bootstrap(ctx, req)).body["data"]
+        self.assertTrue(state["standalone_available"])
+        self.assertEqual(state["standalone_port"], self.client.server.port)
+        for suffix in ("?scope=group", ""):
+            reply = await self.client.post("/api/ui/open-browser" + suffix, json={} if suffix else {"scope": "group"})
+            self.assertEqual(reply.status, 403)
+        self.assertEqual(self.opened_urls, [])
+
         # 3. Strict loopback opens ONLY server's own http://127.0.0.1:<port>/ (ignores user URL!)
         r_ok = await self.client.post(
             "/api/ui/open-browser",
@@ -429,7 +449,7 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         self.assertTrue(j_ok["ok"])
         self.assertTrue(j_ok["opened"])
         self.assertEqual(j_ok["reason"], "opened")
-        self.assertEqual(self.opened_urls, ["http://127.0.0.1:18765/"])
+        self.assertEqual(self.opened_urls, [f"http://127.0.0.1:{self.client.server.port}/"])
 
         # 4. Headless / browser error returns clean reason="headless"
         self.opener_behavior["mode"] = "error"
@@ -582,6 +602,7 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
             return True
 
         self.web._browser_opener = slow_open
+        self.web.bound_port = self.client.server.port
         requests = [asyncio.create_task(self.client.post("/api/ui/open-browser")) for _ in range(2)]
         try:
             await asyncio.sleep(0.04)

@@ -283,7 +283,8 @@ async def _read_view(ctx: RouterContext, req: NeutralRequest, endpoint: str) -> 
     if req.is_dashboard and endpoint == "bootstrap":
         config = getattr(getattr(ctx, "plugin", None), "config", None)
         port = int(bound or resolve_standalone_port(config, default=resolve_standalone_port(ctx.service.config)))
-    cache_key = (id(ctx.service), endpoint, *args.values(), lite, include_boot, port)
+    available = bool(bound) or req.is_standalone
+    cache_key = (id(ctx.service), endpoint, *args.values(), lite, include_boot, port, available, req.transport)
 
     async def version():
         return await asyncio.to_thread(_state_revision_signature, ctx, **args, eff_port=port)
@@ -324,9 +325,10 @@ async def _read_view(ctx: RouterContext, req: NeutralRequest, endpoint: str) -> 
         elif endpoint == "bootstrap":
             enabled = bool(bound is not None or ctx.service.config.get("enable_standalone_server", True)) if req.is_dashboard else True
             origin = str(ctx.service.config.get("companion_dashboard_url") or ctx.service.config.get("dashboard_url") or "").strip().rstrip("/")
-            data.update(standalone_port=port, standalone_enabled=enabled, dashboard_origin=origin)
+            ports = dict(standalone_port=port, standalone_enabled=enabled, standalone_available=available)
+            data.update(**ports, dashboard_origin=origin)
             if isinstance(data.get("config"), dict):
-                data["config"].update(standalone_port=port, standalone_enabled=enabled)
+                data["config"].update(ports)
                 if origin:
                     data["config"]["dashboard_origin"] = origin
         data.update(revision=rev, latest_sse_seq=final.sequence, server_boot_id=final.boot_id, weather_revision=final.weather)
