@@ -379,7 +379,10 @@ class ExpansionPackHub:
                     "partial_bytes": part_bytes,
                     "can_resume": part_bytes > 0 and not installed,
                     "job": job,
-                    "resolved_tiers": self.resolve_source_tiers(spec.pack_id),
+                    "resolved_tiers": [
+                        {"tier": source["tier"], "label": source["label"], "uses_proxy": bool(source["proxy"])}
+                        for source in self.resolve_source_tiers(spec.pack_id)
+                    ],
                 }
             )
             if spec.bridges_offline_packs:

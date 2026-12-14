@@ -836,7 +836,7 @@ class GeoGateway:
             "resolved_tier": resolved,
             "world_mode": world_mode,
             "proxy_configured": bool(proxy_url),
-            "proxy_url": proxy_url,
+            "proxy_url": "",
             "proxy_reachable": proxy_ok,
             "in_china_mainland": in_china,
             "china_no_key_hint": china_no_key_hint,

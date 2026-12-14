@@ -13,6 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 from .. import diagnostics
+from ..public_scope import public_world, public_snapshot
 from .. import proxy_config
 from ..fog_of_war import normalize_world_familiarity, resolve_discovered_place_ids
 from ..config_defaults import (
@@ -84,7 +85,8 @@ class RuntimeConfigService(StateSnapshotMixin):
 
     def _public_config(self, *, scope: str = "private") -> dict[str, Any]:
         is_group = str(scope or "private").strip().lower() == "group"
-        proxy_url = "" if is_group else get_configured_proxy(self.config)
+        configured_proxy = get_configured_proxy(self.config)
+        proxy_url = "" if is_group or "@" in configured_proxy else configured_proxy
         bypass_domains = (
             []
             if is_group
@@ -131,6 +133,7 @@ class RuntimeConfigService(StateSnapshotMixin):
             "user_home_lng": None if is_group else float(self.config.get("user_home_lng", 121.4737)),
             "user_home_timezone": "" if is_group else str(self.config.get("user_home_timezone", "Asia/Shanghai")),
             "role_timezone_mode": self._effective_timezone_mode(),
+            "proxy_configured": bool(configured_proxy) and not is_group,
             "proxy_url": proxy_url,
             "http_proxy": proxy_url,
             "proxy_bypass_domains": bypass_domains,
@@ -139,7 +142,7 @@ class RuntimeConfigService(StateSnapshotMixin):
                 if str(self.config.get("character_avatar_mode") or "").strip().lower() == "custom"
                 else "auto_sync"
             ),
-            "character_avatar_url": str(self.config.get("character_avatar_url") or "").strip(),
+            "character_avatar_url": "" if is_group else str(self.config.get("character_avatar_url") or "").strip(),
             "user_avatar_mode": self._user_avatar_mode(),
             "custom_image_api_url": "" if is_group else str(self.config.get("custom_image_api_url") or "").strip(),
             "custom_image_api_configured": bool(
@@ -443,7 +446,7 @@ class RuntimeConfigService(StateSnapshotMixin):
         raw_proxy = req.get("proxy_url")
         if raw_proxy is None:
             raw_proxy = req.get("http_proxy")
-        if raw_proxy is None:
+        if raw_proxy is None or (not raw_proxy and "@" in get_configured_proxy(self.config)):
             raw_proxy = get_configured_proxy(self.config)
         raw_bypass = req.get("proxy_bypass_domains")
         bypass = (
@@ -461,6 +464,8 @@ class RuntimeConfigService(StateSnapshotMixin):
             if key not in UPDATABLE_SETTING_KEYS:
                 continue
             if key in ("proxy_url", "http_proxy"):
+                if not value and "@" in get_configured_proxy(self.config) and payload.get("clear_proxy") is not True:
+                    continue
                 validated_updates[key] = validate_proxy_url(value)
             elif key == "proxy_bypass_domains":
                 validated_updates[key] = normalize_bypass_domains(value, fallback_default=False)
@@ -577,6 +582,8 @@ class RuntimeConfigService(StateSnapshotMixin):
             if new_img_url != old_img_url and str(self.config.get("custom_image_api_key") or "").strip():
                 validated_updates["custom_image_api_key"] = ""
 
+        if payload.get("clear_proxy") is True:
+            validated_updates["proxy_url"] = ""
         # Keep proxy_url and legacy http_proxy synchronized seamlessly
         if "proxy_url" in validated_updates:
             validated_updates["http_proxy"] = validated_updates["proxy_url"]
@@ -740,12 +747,12 @@ class RuntimeConfigService(StateSnapshotMixin):
                 },
             )
         return {
-            "world": world.to_dict(),
-            "config": self._public_config(),
-            "ui_prefs": self.get_ui_prefs(),
+            "world": public_world(world.to_dict()) if is_group else world.to_dict(),
+            "config": self._public_config(scope=scope),
+            "ui_prefs": {} if is_group else self.get_ui_prefs(),
             "engine_status": engine_status,
-            "scene_snapshot": snapshot.to_dict(),
-            "avatar": char_av,
+            "scene_snapshot": public_snapshot(snapshot.to_dict()) if is_group else snapshot.to_dict(),
+            "avatar": None if is_group else char_av,
             "user_avatar_mode": self._user_avatar_mode(),
             "user_avatar_url": "" if is_group else str((user_av or {}).get("user_avatar_url") or ""),
             "user_avatar": user_av,

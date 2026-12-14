@@ -858,14 +858,15 @@ async def test_proxy_connectivity(
     """Validate and probe proxy connectivity with a lightweight overseas endpoint."""
     try:
         validated = validate_proxy_url(proxy_url)
-    except ValueError as exc:
+    except ValueError:
         return {
             "ok": False,
             "reachable": False,
-            "proxy_url": str(proxy_url or "").strip(),
+            "proxy_url": "",
+            "proxy_configured": False,
             "mode": "invalid",
             "latency_ms": 0,
-            "message": str(exc),
+            "message": "代理地址格式无效，请检查协议、主机名和端口。",
         }
 
     probe_url = (
@@ -886,10 +887,11 @@ async def test_proxy_connectivity(
             return {
                 "ok": False,
                 "reachable": False,
-                "proxy_url": effective_proxy,
+                "proxy_url": "",
+                "proxy_configured": True,
                 "mode": mode,
                 "latency_ms": elapsed,
-                "message": f"无法连接到代理端口 {effective_proxy}，请确认本地代理客户端已启动且端口一致。",
+                "message": "无法连接到代理端口，请确认本地代理客户端已启动且端口一致。",
             }
 
     try:
@@ -902,15 +904,11 @@ async def test_proxy_connectivity(
         )
         elapsed = int(round((time.monotonic() - started) * 1000))
         if 200 <= status < 400:
-            via = (
-                f"代理 {effective_proxy}"
-                if mode == "proxy"
-                else (f"系统环境代理 {effective_proxy}" if mode == "env" else "直连网络")
-            )
+            via = {"proxy": "指定代理", "env": "系统环境代理"}.get(mode, "直连网络")
             return {
                 "ok": True,
                 "reachable": True,
-                "proxy_url": effective_proxy or "",
+                "proxy_url": "", "proxy_configured": bool(effective_proxy),
                 "mode": mode,
                 "latency_ms": elapsed,
                 "message": f"连通正常（经由{via}，耗时 {elapsed} ms，国内白名单域名自动直连）。",
@@ -918,18 +916,18 @@ async def test_proxy_connectivity(
         return {
             "ok": False,
             "reachable": False,
-            "proxy_url": effective_proxy or "",
+            "proxy_url": "", "proxy_configured": bool(effective_proxy),
             "mode": mode,
             "latency_ms": elapsed,
             "message": f"连通测试返回异常状态码 HTTP {status}，请检查代理节点状态。",
         }
-    except Exception as exc:
+    except Exception:
         elapsed = int(round((time.monotonic() - started) * 1000))
         return {
             "ok": False,
             "reachable": False,
-            "proxy_url": effective_proxy or "",
+            "proxy_url": "", "proxy_configured": bool(effective_proxy),
             "mode": mode,
             "latency_ms": elapsed,
-            "message": f"代理连通测试失败（{elapsed} ms）：{exc}",
+            "message": f"代理连通测试失败（{elapsed} ms），请检查网络后重试。",
         }

@@ -128,8 +128,8 @@ async def test_group_scope_redacts_home_proxy_amap_and_tunnel(tmp_path: Path) ->
             "user_home_lon": 121.4737,
             "user_home_city": "SecretHomeCity",
             "user_home_label": "SecretApt404",
-            "proxy_url": "http://127.0.0.1:7890",
-            "http_proxy": "http://127.0.0.1:7890",
+            "proxy_url": "http://fixture:proxy-marker@test.invalid:7890",
+            "http_proxy": "http://fixture:proxy-marker@test.invalid:7890",
             "proxy_bypass_domains": "internal.corp",
             "custom_image_api_url": "https://img.example.com/v1",
             "amap_js_key": "amap-key-secret",
@@ -161,6 +161,22 @@ async def test_group_scope_redacts_home_proxy_amap_and_tunnel(tmp_path: Path) ->
         assert grp["tunnel"]["public_url"] == ""
         assert grp["tunnel"]["running"] is False
         assert grp["server_boot_id"]
+        for response in (grp, priv, svc.list_expansion_packs(), await svc.get_state(scope="group")):
+            assert "proxy-marker" not in str(response)
+        assert "proxy-marker" not in str(await svc.test_proxy({"proxy_url": "invalid-proxy-marker"}))
+        with patch("core.proxy_config.probe_proxy_tcp_sync", return_value=False):
+            assert "proxy-marker" not in str(await svc.test_proxy())
+        with patch("core.proxy_config.probe_proxy_tcp_sync", return_value=True):
+            with patch("core.proxy_config.http_get_bytes", side_effect=OSError("proxy-marker")):
+                assert "proxy-marker" not in str(await svc.test_proxy())
+            with patch("core.proxy_config.http_get_bytes", return_value=(200, b"", "text/plain")):
+                result = await svc.test_proxy()
+                assert result["reachable"] and "proxy-marker" not in str(result)
+        saved = await svc.update_settings({"proxy_url": "", "ui_theme": "dawn", "scope": "group"})
+        assert "proxy-marker" not in str(saved) and not saved["config"]["amap_js_key"]
+        assert "proxy-marker" in svc.config["proxy_url"]
+        await svc.update_settings({"clear_proxy": True})
+        assert not svc.config["proxy_url"] and not svc.config["http_proxy"]
     finally:
         svc.close()
 
