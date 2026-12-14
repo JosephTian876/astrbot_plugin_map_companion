@@ -1233,6 +1233,22 @@ class MapStorage:
             """
         )
 
+        snapshot_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(world_snapshots)")}
+        if "summary_json" not in snapshot_columns:
+            self._conn.execute("ALTER TABLE world_snapshots ADD COLUMN summary_json TEXT")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_snapshot_cursor ON world_snapshots(role_id,created_at DESC,snapshot_id DESC)"
+        )
+        # Backfill gradually; older snapshots outside this batch remain readable on demand.
+        pending = self._conn.execute(
+            "SELECT snapshot_id, bundle_json, presence_json FROM world_snapshots WHERE summary_json IS NULL LIMIT 32"
+        ).fetchall()
+        self._conn.executemany(
+            "UPDATE world_snapshots SET summary_json=? WHERE snapshot_id=?",
+            [(json.dumps(self._snapshot_summary(row["bundle_json"], row["presence_json"]), ensure_ascii=False),
+              row["snapshot_id"]) for row in pending],
+        )
+
     def _migrate_legacy_commute_album_titles_locked(self) -> int:
         """v3.4.0 idempotent, zero-loss backfill for legacy commute rows in ``travel_album``.
 
@@ -4093,6 +4109,25 @@ class MapStorage:
         }
 
     # ---------------------------------------------- v3.3.0 World Snapshots
+    @staticmethod
+    def _snapshot_summary(bundle_json: str, presence_json: str) -> dict[str, Any]:
+        bundle, position = _loads(bundle_json, {}), _loads(presence_json, {})
+        if not isinstance(bundle, dict) or not isinstance(position, dict):
+            return {"damaged": True}
+        world, places, spaces = (bundle.get(key) for key in ("world", "places", "indoor_spaces"))
+        if (not isinstance(world, dict) or not isinstance(places, list) or not isinstance(spaces, list)
+                or any(not isinstance(p, dict) for p in places)
+                or any(not isinstance(s, dict) or not isinstance(s.get("rooms"), list) for s in spaces)):
+            return {"damaged": True}
+        current = position.get("current_place_id", "")
+        return {
+            "world_name": world.get("name", ""), "world_mode": world.get("mode", "real"),
+            "place_count": len(places), "indoor_space_count": len(spaces),
+            "room_count": sum(len(s["rooms"]) for s in spaces), "current_place_id": current,
+            "current_place_name": next((p.get("name", "") for p in places if p.get("place_id") == current), ""),
+            "damaged": False,
+        }
+
     def insert_world_snapshot(
         self,
         *,
@@ -4113,18 +4148,8 @@ class MapStorage:
                 """
                 INSERT INTO world_snapshots (
                     snapshot_id, role_id, world_id, slot_kind, name, note,
-                    bundle_json, presence_json, ui_theme, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(snapshot_id) DO UPDATE SET
-                    role_id=excluded.role_id,
-                    world_id=excluded.world_id,
-                    slot_kind=excluded.slot_kind,
-                    name=excluded.name,
-                    note=excluded.note,
-                    bundle_json=excluded.bundle_json,
-                    presence_json=excluded.presence_json,
-                    ui_theme=excluded.ui_theme,
-                    created_at=excluded.created_at
+                    bundle_json, presence_json, ui_theme, created_at, summary_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(snapshot_id),
@@ -4137,6 +4162,7 @@ class MapStorage:
                     str(presence_json or "{}"),
                     str(ui_theme or "muji_paper")[:48],
                     ts,
+                    json.dumps(self._snapshot_summary(bundle_json, presence_json), ensure_ascii=False),
                 ),
             )
         return {
@@ -4150,67 +4176,58 @@ class MapStorage:
             "created_at": ts,
         }
 
-    def list_world_snapshots(
-        self,
-        role_id: str | None = None,
-        *,
-        slot_kind: str | None = None,
-        limit: int = 60,
-        include_payload: bool = False,
-    ) -> list[dict[str, Any]]:
-        lim = max(1, min(120, int(limit)))
-        clauses: list[str] = []
-        params: list[Any] = []
+    def snapshot_page(
+        self, role_id: str | None = None, *, slot_kind: str | None = None,
+        limit: int = 60, cursor: str = "", include_payload: bool = False,
+    ) -> tuple[list[dict[str, Any]], int, str]:
+        limit = max(1, min(120, int(limit)))
+        clauses, params = [], []
         if role_id:
             clauses.append("role_id=?")
             params.append(str(role_id))
-        if slot_kind:
-            sk = str(slot_kind).strip()
-            if sk == "auto":
-                clauses.append("slot_kind LIKE 'auto_pre_%'")
-            else:
-                clauses.append("slot_kind=?")
-                params.append(sk)
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM world_snapshots {where} ORDER BY created_at DESC LIMIT ?"
-        params.append(lim)
+        if slot_kind == "auto":
+            clauses.append("slot_kind LIKE 'auto_pre_%'")
+        elif slot_kind:
+            clauses.append("slot_kind=?")
+            params.append(slot_kind)
+        where = " AND ".join(clauses) or "1"
+        fields = "snapshot_id,role_id,world_id,slot_kind,name,note,ui_theme,created_at,summary_json"
+        if include_payload:
+            fields += ",bundle_json,presence_json"
+        else:
+            fields += ",CASE WHEN summary_json IS NULL THEN bundle_json END AS bundle_json"
+            fields += ",CASE WHEN summary_json IS NULL THEN presence_json END AS presence_json"
         with self._lock:
-            rows = self._conn.execute(sql, tuple(params)).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            bundle = _loads(r["bundle_json"], {})
-            presence = _loads(r["presence_json"], {})
-            w_meta = bundle.get("world") if isinstance(bundle, dict) else {}
-            places = bundle.get("places") if isinstance(bundle, dict) else []
-            spaces = bundle.get("indoor_spaces") if isinstance(bundle, dict) else []
-            room_count = sum(len(s.get("rooms") or []) for s in spaces if isinstance(s, dict))
-            cur_pid = presence.get("current_place_id") if isinstance(presence, dict) else ""
-            cur_pname = next(
-                (p.get("name") for p in places if isinstance(p, dict) and p.get("place_id") == cur_pid),
-                "",
-            )
-            item: dict[str, Any] = {
-                "snapshot_id": r["snapshot_id"],
-                "role_id": r["role_id"],
-                "world_id": r["world_id"],
-                "slot_kind": r["slot_kind"],
-                "name": r["name"],
-                "note": r["note"],
-                "ui_theme": r["ui_theme"],
-                "created_at": float(r["created_at"]),
-                "world_name": (w_meta.get("name") if isinstance(w_meta, dict) else "") or r["world_id"],
-                "world_mode": (w_meta.get("mode") if isinstance(w_meta, dict) else "real") or "real",
-                "place_count": len(places) if isinstance(places, list) else 0,
-                "indoor_space_count": len(spaces) if isinstance(spaces, list) else 0,
-                "room_count": room_count,
-                "current_place_id": cur_pid or "",
-                "current_place_name": cur_pname or "",
-            }
-            if include_payload:
-                item["bundle_json"] = r["bundle_json"]
-                item["presence_json"] = r["presence_json"]
+            total = self._conn.execute(f"SELECT COUNT(*) FROM world_snapshots WHERE {where}", params).fetchone()[0]
+            if cursor:
+                anchor = self._conn.execute(
+                    f"SELECT created_at FROM world_snapshots WHERE {where} AND snapshot_id=?", (*params, cursor),
+                ).fetchone()
+                if not anchor:
+                    raise ValueError("存档列表已变更，请重新加载。")
+                where += " AND (created_at,snapshot_id)<(?,?)"
+                params.extend((anchor[0], cursor))
+            rows = self._conn.execute(
+                f"SELECT {fields} FROM world_snapshots WHERE {where} ORDER BY created_at DESC,snapshot_id DESC LIMIT ?",
+                (*params, limit + 1),
+            ).fetchall()
+        out = []
+        for row in rows[:limit]:
+            item = dict(row)
+            summary = item.pop("summary_json")
+            info = self._snapshot_summary(item["bundle_json"], item["presence_json"]) if summary is None else _loads(summary, None)
+            if not include_payload:
+                item.pop("bundle_json")
+                item.pop("presence_json")
+            item.update(info if isinstance(info, dict) else {"damaged": True})
             out.append(item)
-        return out
+        return out, int(total), out[-1]["snapshot_id"] if len(rows) > limit else ""
+
+    def list_world_snapshots(
+        self, role_id: str | None = None, *, slot_kind: str | None = None,
+        limit: int = 60, include_payload: bool = False,
+    ) -> list[dict[str, Any]]:
+        return self.snapshot_page(role_id, slot_kind=slot_kind, limit=limit, include_payload=include_payload)[0]
 
     def get_world_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
         sid = str(snapshot_id or "").strip()

@@ -633,8 +633,9 @@ class WorldLifecycleService(WorldEditingMixin):
         role_id: str | None = None,
         slot_kind: str | None = None,
         limit: int = 60,
+        cursor: str = "",
     ) -> dict[str, Any]:
-        return list_saved_world_snapshots(self, role_id=role_id, slot_kind=slot_kind, limit=limit)
+        return list_saved_world_snapshots(self, role_id=role_id, slot_kind=slot_kind, limit=limit, cursor=cursor)
 
     async def restore_world_snapshot(
         self,

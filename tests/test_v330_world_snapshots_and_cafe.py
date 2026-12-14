@@ -164,6 +164,26 @@ class TestV330WorldSnapshotsAndCafe(unittest.IsolatedAsyncioTestCase):
             d_miss = await client.delete(f"/api/world/snapshots/{s1['snapshot_id']}")
             self.assertEqual(d_miss.status, 400)
 
+    def test_snapshot_pagination_counts_older_manual_saves_and_isolates_corruption(self) -> None:
+        rid, world, _, _ = self.svc.resolve_active_context()
+        for n in range(66):
+            self.svc.storage.insert_world_snapshot(
+                snapshot_id=f"save-{n:02}", role_id=rid, world_id=world.world_id,
+                slot_kind="manual" if n < 64 else "auto_pre_switch", name="saved", note="",
+                bundle_json='{"world":{},"places":[],"indoor_spaces":[]}' if n != 42 else "{",
+                presence_json="{}", ui_theme="dawn", created_at=123.0,
+            )
+        page = self.svc.list_world_snapshots(role_id=rid)
+        assert page["total"] == 66 and page["has_more"]
+        assert sum(bool(item["damaged"]) for item in page["snapshots"]) == 1
+        assert all("bundle_json" not in item for item in page["snapshots"])
+        following = self.svc.list_world_snapshots(role_id=rid, cursor=page["next_cursor"])
+        assert len(following["manual_slots"]) == 6 and not following["has_more"]
+        assert following["manual_slots"][-1]["snapshot_id"] == "save-00"
+        assert self.svc.list_world_snapshots(role_id=rid, slot_kind="manual")["total"] == 64
+        with self.assertRaises(ValueError):
+            self.svc.list_world_snapshots(role_id="other", cursor=page["next_cursor"])
+
     # 3. Safe apply_world_template 3 Modes + Full 1-Click Rollback
     async def test_safe_apply_modes_and_full_one_click_rollback(self) -> None:
         init_boot = await self.svc.get_bootstrap(role_id="role_v330")

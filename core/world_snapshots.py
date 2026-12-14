@@ -176,17 +176,20 @@ def list_world_snapshots(
     role_id: str | None = None,
     slot_kind: str | None = None,
     limit: int = 60,
+    cursor: str = "",
 ) -> dict[str, Any]:
     """List saved multi-slot profiles and auto rollback snapshots."""
     rid = str(role_id or service._scoped_role_id() or service._primary_role_id()).strip()
-    all_rows = service.storage.list_world_snapshots(rid, slot_kind=slot_kind, limit=limit)
+    all_rows, total, next_cursor = service.storage.snapshot_page(rid, slot_kind=slot_kind, limit=limit, cursor=cursor)
     manual = [r for r in all_rows if r.get("slot_kind") == "manual"]
     auto = [r for r in all_rows if str(r.get("slot_kind") or "").startswith("auto_pre_")]
     return {
         "snapshots": all_rows,
         "manual_slots": manual,
         "auto_snapshots": auto,
-        "total": len(all_rows),
+        "total": total,
+        "next_cursor": next_cursor,
+        "has_more": bool(next_cursor),
     }
 
 

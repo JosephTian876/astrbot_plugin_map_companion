@@ -680,7 +680,7 @@ async def h_world_snapshots_list(ctx: RouterContext, req: NeutralRequest) -> Htt
             await asyncio.to_thread(ctx.service.list_world_snapshots,
                 role_id=req.q("role_id") or None,
                 slot_kind=req.q("slot_kind") or None,
-                limit=limit,
+                limit=limit, cursor=req.qs("cursor"),
             )
         )
     except Exception as exc:
