@@ -784,13 +784,16 @@ async def skills_tools(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 async def itinerary_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         return ok(
-            ctx.service.get_itinerary(
+            await asyncio.to_thread(
+                ctx.service.get_itinerary,
                 role_id=req.q("role_id") or None,
                 world_id=req.q("world_id") or None,
             )
         )
-    except Exception as exc:
-        return err(f"查询自主行程失败：{exc}", 400)
+    except ValueError:
+        return err("目标行程不可用，请重新选择。", 400)
+    except Exception:
+        return err("当前无法读取行程，请稍后重试。", 503)
 
 
 # --------------------------------------------------------------- POI / Geo

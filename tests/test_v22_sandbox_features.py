@@ -271,6 +271,53 @@ class TestV22HttpAndBridgeEndToEnd(AioHTTPTestCase):
         self.assertEqual(all_data["scene_snapshot"]["anti_spoiler_hint"], "")
         self.assertEqual(len(all_data["world"]["discovered_place_ids"]), len(places))
 
+    async def test_next_stop_stale_actions_failed_route_and_competing_confirmations(self) -> None:
+        import asyncio
+        from unittest.mock import patch
+
+        svc = self.svc
+        rid, world, _, origin = svc.resolve_active_context()
+        a, b, c = [p for p in svc.storage.list_places(world.world_id) if p.place_id != origin.place_id][:3]
+        await svc.start_travel({"to_place_id": a.place_id, "journey_days": 2})
+        await svc.queue_next_stop({"place_id": b.place_id})
+        restart = self.tmp_path / "reopened"
+        svc.storage.backup_to(restart / "world.sqlite3")
+        reopened = MapCompanionService(data_dir=restart, offline_weather_only=True, config={"enable_online_routing": False})
+        try:
+            persisted = (await reopened.arrive_travel({}))["pending_arrival_prompt"]
+            assert persisted["next_place_id"] == b.place_id
+            reopened.storage.delete_place(world.world_id, b.place_id)
+            with self.assertRaises(ValueError):
+                await reopened.respond_arrival_prompt({
+                    "action": "continue", "next_place_id": b.place_id, "prompt_revision": persisted["prompt_revision"],
+                })
+            assert reopened.storage.get_presence(rid).pending_arrival_prompt == persisted
+        finally:
+            reopened.close()
+        original = (await svc.arrive_travel({}))["pending_arrival_prompt"]
+        changed = (await svc.queue_next_stop({"place_id": c.place_id}))["presence"]["pending_arrival_prompt"]
+        assert changed["journey_id"] == original["journey_id"]
+        assert changed["prompt_revision"] != original["prompt_revision"] and changed["next_place_id"] == c.place_id
+        before = svc.storage.write_revision
+        for action in ("continue", "dismiss"):
+            bad = {"action": action, "next_place_id": b.place_id, "prompt_revision": original["prompt_revision"]}
+            assert (await self.client.post("/api/travel/continue-next", json=bad)).status == 400
+            assert (await self.client.post("/api/travel/continue-next", json={"action": action})).status == 400
+        assert (await self.client.post("/api/travel/queue-next", json={"clear": "false"})).status == 400
+        assert svc.storage.write_revision == before
+        confirm = {"action": "continue", "next_place_id": c.place_id, "prompt_revision": changed["prompt_revision"]}
+        with patch.object(svc.routing_engine, "plan_route", side_effect=RuntimeError("route unavailable")):
+            with self.assertRaises(RuntimeError):
+                await svc.respond_arrival_prompt(confirm)
+        assert svc.storage.get_presence(rid).pending_arrival_prompt == changed
+        results = await asyncio.gather(
+            svc.respond_arrival_prompt(confirm), svc.respond_arrival_prompt(confirm), return_exceptions=True,
+        )
+        assert sum(isinstance(item, dict) for item in results) == 1
+        stored = svc.storage.get_presence(rid)
+        assert stored.transit["to_place_id"] == c.place_id and not stored.queued_next_place_id
+        assert not stored.pending_arrival_prompt
+
     async def test_multi_day_journey_next_stop_queue_and_auto_arrival_prompt(self) -> None:
         r_boot = await self.client.get("/api/bootstrap")
         places = (await r_boot.json())["data"]["places"]
@@ -312,7 +359,7 @@ class TestV22HttpAndBridgeEndToEnd(AioHTTPTestCase):
         # 4. Continue directly to stop_b via /api/travel/continue-next
         r_cont = await self.client.post(
             "/api/travel/continue-next",
-            json={"action": "continue"},
+            json={"action": "continue", "next_place_id": prompt["next_place_id"], "prompt_revision": prompt["prompt_revision"]},
         )
         self.assertEqual(r_cont.status, 200)
         cont_snap = (await r_cont.json())["data"]["scene_snapshot"]
