@@ -19,7 +19,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .coord_transform import haversine_km, interpolate_polyline
+from .coord_transform import compute_cumulative_ratios, haversine_km, interpolate_polyline
 from .fog_of_war import build_anti_spoiler_hint, format_familiarity_label
 from .weather_service import compute_timezone_diff_hours, get_local_time_info
 from .world_models import (
@@ -223,7 +223,14 @@ class PresenceFSM:
         waypoints = transit.get("waypoints") or []
         lat, lng = presence.current_lat, presence.current_lng
         if waypoints:
-            lat, lng = interpolate_polyline(waypoints, progress)
+            geographic = transit.get("geographic", transit.get("mode") != "custom")
+            ratios = transit.get("cumulative_ratios")
+            if not isinstance(ratios, list) or len(ratios) != len(waypoints):
+                ratios = compute_cumulative_ratios(waypoints, geographic=geographic)
+                transit["cumulative_ratios"] = ratios
+            lat, lng = interpolate_polyline(
+                waypoints, progress, cumulative_ratios=ratios, geographic=geographic,
+            )
             transit["current_lat"] = lat
             transit["current_lng"] = lng
 

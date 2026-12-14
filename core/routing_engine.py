@@ -33,6 +33,7 @@ from urllib.parse import quote
 
 from . import diagnostics
 from .coord_transform import (
+    compute_cumulative_ratios,
     gcj02_to_wgs84,
     great_circle_points,
     haversine_km,
@@ -376,29 +377,6 @@ def decode_encoded_polyline(encoded: str, precision: int = 6) -> list[list[float
     return pts
 
 
-def compute_cumulative_ratios(waypoints: Sequence[Sequence[float]]) -> list[float]:
-    """Compute cumulative normalized [0.0..1.0] geodesic distances along ``waypoints``."""
-    n = len(waypoints)
-    if n <= 0:
-        return []
-    if n == 1:
-        return [0.0]
-    cum = [0.0]
-    total = 0.0
-    for i in range(1, n):
-        d = haversine_km(
-            float(waypoints[i - 1][0]),
-            float(waypoints[i - 1][1]),
-            float(waypoints[i][0]),
-            float(waypoints[i][1]),
-        )
-        total += max(0.0, d)
-        cum.append(total)
-    if total <= 1e-9:
-        return [round(i / float(n - 1), 6) for i in range(n)]
-    return [round(v / total, 6) for v in cum]
-
-
 def _flatten_leg_waypoints(legs: Sequence[RouteLeg]) -> list[list[float]]:
     merged: list[list[float]] = []
     for leg in legs:
@@ -471,10 +449,11 @@ class RoutePlan:
     from_place_name: str = ""
     from_city: str = ""
     to_city: str = ""
+    geographic: bool = True
 
     def __post_init__(self) -> None:
         if not self.cumulative_ratios and self.waypoints:
-            self.cumulative_ratios = compute_cumulative_ratios(self.waypoints)
+            self.cumulative_ratios = compute_cumulative_ratios(self.waypoints, geographic=self.geographic)
 
     def to_transit_dict(
         self,
@@ -537,7 +516,8 @@ class RoutePlan:
             "flight_window": self.flight_window,
             "jetlag_note": self.jetlag_note,
             "waypoints": [list(p) for p in self.waypoints],
-            "cumulative_ratios": list(self.cumulative_ratios or compute_cumulative_ratios(self.waypoints)),
+            "geographic": self.geographic,
+            "cumulative_ratios": list(self.cumulative_ratios or compute_cumulative_ratios(self.waypoints, geographic=self.geographic)),
             "legs": [leg.to_dict() for leg in self.legs],
             "speed_multiplier": mult,
             "source": self.source,
@@ -960,15 +940,18 @@ class RoutingEngine:
                 mode_label = default_label
                 edge_id = f"edge:{origin.place_id}->{destination.place_id}:{mode}"
 
-            if edge is not None and edge.waypoints:
+            if edge is not None and edge.mode == mode and edge.waypoints:
                 if edge.from_place_id == origin.place_id:
                     waypoints = [list(pt) for pt in edge.waypoints]
                 else:
                     waypoints = [list(pt) for pt in reversed(edge.waypoints)]
             else:
                 steps = 40 if mode == "flight" else (24 if raw_km > 20 else 12)
-                pts = great_circle_points(origin.lat, origin.lng, destination.lat, destination.lng, steps=steps)
-                waypoints = [[p[0], p[1]] for p in pts]
+                if world_mode == "real":
+                    pts = great_circle_points(origin.lat, origin.lng, destination.lat, destination.lng, steps=steps)
+                    waypoints = [[p[0], p[1]] for p in pts]
+                else:
+                    waypoints = [[origin.lat, origin.lng], [destination.lat, destination.lng]]
 
             legs = [
                 RouteLeg(
@@ -983,7 +966,7 @@ class RoutingEngine:
                 )
             ]
 
-        cum_ratios = compute_cumulative_ratios(waypoints)
+        cum_ratios = compute_cumulative_ratios(waypoints, geographic=world_mode == "real")
 
         # Commute Realism Level policies
         chat_locked = False
@@ -1039,6 +1022,7 @@ class RoutingEngine:
             waypoints=waypoints,
             legs=legs,
             cumulative_ratios=cum_ratios,
+            geographic=world_mode == "real",
             indoor_suggestion=indoor_suggestion,
             realism_note=realism_note,
             flight_window=flight_window,
@@ -1501,7 +1485,7 @@ class RoutingEngine:
     ) -> RoutePlan:
         """Enhance single-mode or multi-leg ground segments via FOSSGIS OSM / OSRM / AMap + SQLite/offline cache,
         falling back to CC0 ``hub_corridor`` multi-leg routing for offline intercity trips."""
-        if plan.mode == "custom":
+        if not plan.geographic or plan.mode == "custom":
             return plan
 
         # Multi-leg intermodal plan (e.g., Origin -> Airport A -> Airport B -> Destination):

@@ -114,7 +114,10 @@ def resolve_photo_pin_coords(
         if isinstance(waypoints, list) and waypoints:
             try:
                 progress = max(0.0, min(1.0, float(transit.get("progress", 0.0) or 0.0)))
-                la, ln = interpolate_polyline(waypoints, progress)
+                la, ln = interpolate_polyline(
+                    waypoints, progress, cumulative_ratios=transit.get("cumulative_ratios"),
+                    geographic=transit.get("geographic", transit.get("mode") != "custom"),
+                )
                 if _is_valid_coord(la, ln):
                     return round(float(la), 6), round(float(ln), 6), True
             except Exception:
