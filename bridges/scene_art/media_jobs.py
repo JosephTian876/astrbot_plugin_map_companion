@@ -661,6 +661,7 @@ class SceneArtMediaJobsMixin:
         aspect_ratio: str = "",
         now_ts: float | None = None,
         bypass_toggle: bool = False,
+        arrival_log_id: str = "",
     ) -> dict[str, Any]:
         """Opt-in, non-blocking background auto-generator for 「此刻场景」 artwork.
 
@@ -693,7 +694,13 @@ class SceneArtMediaJobsMixin:
             await asyncio.to_thread(self.service.storage.get_place, world.world_id, place_id)
             if place_id
             else None
-        ) or current_place
+        )
+        if not place_id:
+            target_place = current_place
+        if target_place is None or (arrival_log_id and not self.service.journey_receipts.resolve(
+            arrival_log_id, rid, world.world_id, target_place.place_id,
+        )):
+            return {"ok": False, "triggered": False, "reason": "target_changed"}
 
         # Synchronous pre-await single in-flight guard (prevents concurrent bursts firing 2 jobs!)
         inflight, existing_job_id = self.has_inflight_scene_art_job(rid)
@@ -784,6 +791,8 @@ class SceneArtMediaJobsMixin:
                     role_id=rid,
                     place_id=target_place.place_id,
                     selected_place=False,
+                    arrival_log_id=arrival_log_id,
+                    save_to_companion_album=reason != "autonomous_photo_pin_only",
                     force=False,
                     pin_to_place=True,
                     aspect_ratio=aspect_ratio,

@@ -1122,7 +1122,8 @@ async def test_s2_p0_3_p0_4_p1_1_p1_4_p1_5_p2_3_settle_cache_crud_weakref_and_de
         arrival_caps: list[dict[str, Any]] = []
         arrival_updates: list[dict[str, Any]] = []
         svc.attach_hooks(
-            memory_capsule_emitter=lambda **kw: arrival_caps.append(dict(kw)) or {"emitted": True},
+            memory_target_fn=private_target("u_arr_1"),
+            memory_capsule_emitter=lambda **kw: arrival_caps.append(dict(kw)) or {"emitted": True, "memory_id": "durable_arrival"},
             memory_updater=lambda **kw: arrival_updates.append(dict(kw)) or {"updated": True},
         )
         places = svc.storage.list_places(world.world_id)
@@ -1133,8 +1134,8 @@ async def test_s2_p0_3_p0_4_p1_1_p1_4_p1_5_p2_3_settle_cache_crud_weakref_and_de
         assert arrival_caps[-1]["user_id"] == "u_arr_1"
         arr_log_id = arrival_caps[-1]["extra_meta"]["arrival_log_id"]
         assert arr_log_id
-        # Simulate auto_photo_on_arrival immediately firing for same place -> merges via updater, no 2nd capsule!
-        assert svc._recent_arrival_logs["role_a"][0] == dest_p.place_id
-        assert svc._recent_arrival_logs["role_a"][1] == arr_log_id
+        receipt = svc.journey_receipts.resolve(arr_log_id, "role_a", world.world_id, dest_p.place_id)
+        assert receipt and receipt["memory_id"] == "durable_arrival"
+        assert receipt["journey_id"] and receipt["log_id"] == arr_log_id
     finally:
         svc.close()

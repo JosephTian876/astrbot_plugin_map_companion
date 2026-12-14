@@ -582,6 +582,51 @@ class MemoryChatService(MapServiceBase):
             return "local"
         return "rejected" if receipt.get("status") == "rejected" else "unknown"
 
+    async def attach_arrival_photo(
+        self, *, log_id: str, role_id: str, world_id: str, place: PlaceNode,
+        art_key: str, cache_key: str, photo_url: str, album_entry_id: str,
+    ) -> str:
+        """Attach immutable artwork to exactly one confirmed arrival without changing its prose."""
+        receipts = self.journey_receipts
+        updater = self._memory_updater
+        receipt = await asyncio.to_thread(receipts.resolve, log_id, role_id, world_id, place.place_id)
+        if not receipt or not callable(updater) or not self.config.get("enable_companion_bridge", True):
+            return "unavailable"
+        if not receipt["memory_id"]:
+            return receipt["memory_status"]
+        if receipt["art_key"] == art_key:
+            return receipt["photo_status"]
+        if not receipts.claim_image(receipt, art_key):
+            return "already_linked"
+        status = "unknown"
+        try:
+            if receipts.authority(role_id) == receipt["authority"]:
+                result = self._call_memory_hook(updater, {
+                    "memory_id": receipt["memory_id"], "idempotency_key": f"cap_arr_{log_id}",
+                    "role_id": role_id, "world_id": world_id, "place": place,
+                    "extra_meta": {
+                        "arrival_log_id": log_id, "album_entry_id": album_entry_id, "art_key": art_key,
+                        "cache_key": cache_key, "image_url": photo_url, "photo_url": photo_url,
+                    },
+                })
+                if inspect.isawaitable(result):
+                    result = await result
+                completion = getattr(result, "completion", None)
+                if completion is not None:
+                    await asyncio.shield(completion)
+                if isinstance(result, Mapping):
+                    if result.get("updated") is True:
+                        status = "updated"
+                    elif result.get("status") == "rejected":
+                        status = "rejected"
+            else:
+                status = "authorization_changed"
+        except Exception as exc:
+            diagnostics.logger.warning("Arrival image link unconfirmed: %s", type(exc).__name__)
+        finally:
+            await asyncio.to_thread(receipts.record_image, log_id, art_key, status)
+        return status
+
     @role_scoped
     def add_memory(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         rid, world, presence, current_place = self.resolve_active_context(payload.get("role_id"), payload.get("world_id"))

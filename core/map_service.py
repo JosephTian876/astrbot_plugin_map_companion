@@ -56,6 +56,7 @@ from .services.runtime_config import RuntimeConfigService
 from .services.wishlist import WishlistService
 from .services.cocreate_service import CoCreateServiceMixin
 from .private_identity import record_owner
+from .journey_receipts import JourneyReceipts
 from .services.role_scope import ScopeKey, UserDeviceState, current_memory_target, current_scope, has_bound_scope
 from .services.common import (  # noqa: F401  (backward-compatible re-exports)
     ACTIVITY_CATEGORY_BADGES,
@@ -284,6 +285,7 @@ class MapCompanionService(
         self._memory_target_fn: Callable[..., Mapping[str, str] | None] | None = None
         self._chat_operations: weakref.WeakValueDictionary[tuple[Any, ...], asyncio.Lock] = weakref.WeakValueDictionary()
         self.storage.private_owner = self.private_owner
+        self.journey_receipts = JourneyReceipts(self)
         self._location_memory_querier: Callable[..., Any] | None = None
         self._memory_connected_fn: Callable[[], bool] = lambda: False
         self._memory_cache_invalidator: Callable[[], None] | None = None

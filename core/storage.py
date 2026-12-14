@@ -367,6 +367,20 @@ CREATE TABLE IF NOT EXISTS scene_chat_receipts (
     PRIMARY KEY (owner_key, request_id)
 );
 
+CREATE TABLE IF NOT EXISTS journey_receipts (
+    journey_id TEXT PRIMARY KEY,
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    place_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    authority TEXT NOT NULL,
+    log_id TEXT UNIQUE,
+    memory_id TEXT NOT NULL DEFAULT '',
+    memory_status TEXT NOT NULL DEFAULT 'unknown',
+    art_key TEXT NOT NULL DEFAULT '',
+    photo_status TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS runtime_settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,

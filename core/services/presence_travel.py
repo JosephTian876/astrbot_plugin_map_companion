@@ -47,6 +47,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             self._arrival_locks[rid] = lock
         return lock
 
+    @role_scoped
     async def start_travel(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         scope = self._normalize_scope(payload)
         is_group = scope == "group"
@@ -70,6 +71,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             _load_travel_start_sync
         )
 
+        authority = "" if is_group else self.journey_receipts.authority(rid)
         if destination.place_id == origin.place_id:
             snapshot = await self._build_snapshot_async(
                 world=world, presence=presence, place=origin, scope_kind=scope
@@ -179,6 +181,15 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
 
         def _commit_travel_start_sync() -> None:
             with self.storage.transaction():
+                current = self.storage.get_presence(rid)
+                if (not current or current.world_id != world.world_id or current.current_place_id != origin.place_id
+                        or current.transit != presence.transit
+                        or not self.storage.get_place(world.world_id, destination.place_id)
+                        or (authority and self.journey_receipts.authority(rid) != authority)):
+                    raise ValueError("出发地点、账号或行程已经变化，请刷新后重新规划。")
+                self.journey_receipts.start(
+                    transit["journey_id"], rid, world.world_id, destination.place_id, scope, authority,
+                )
                 self.storage.upsert_presence(updated_presence)
                 if should_save_edge and not self.storage.find_edge(
                     world.world_id, origin.place_id, destination.place_id, edge_obj.mode,
@@ -201,29 +212,30 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             "presence_tick",
             {"presence": updated_presence.to_dict(), "scene_snapshot": snapshot.to_dict()},
         )
-        self._schedule_host_presence_notify(
-            action="travel_started",
-            role_id=rid,
-            world_id=world.world_id,
-            place_id=origin.place_id,
-            place_name=origin.name,
-            from_place_id=origin.place_id,
-            from_place_name=origin.name,
-            to_place_id=destination.place_id,
-            to_place_name=destination.name,
-            transit_mode=plan.mode,
-            transit_mode_label=plan.mode_label,
-            eta_minutes=transit.get("eta_minutes"),
-            distance_km=plan.distance_km,
-            activity=activity,
-            co_present=updated_presence.co_present,
-        )
+        if authority:
+            self._schedule_host_presence_notify(
+                action="travel_started",
+                role_id=rid,
+                world_id=world.world_id,
+                place_id=origin.place_id,
+                place_name=origin.name,
+                from_place_id=origin.place_id,
+                from_place_name=origin.name,
+                to_place_id=destination.place_id,
+                to_place_name=destination.name,
+                transit_mode=plan.mode,
+                transit_mode_label=plan.mode_label,
+                eta_minutes=transit.get("eta_minutes"),
+                distance_km=plan.distance_km,
+                activity=activity,
+                co_present=updated_presence.co_present,
+            )
         is_scenic_or_long = bool(
             plan.duration_min >= 15.0
             or plan.mode == "flight"
             or (origin.city and destination.city and origin.city != destination.city)
         )
-        if not is_group and is_scenic_or_long:
+        if authority and is_scenic_or_long:
             await self._maybe_trigger_auto_scene_art(
                 role_id=rid,
                 place_id=origin.place_id,
@@ -238,10 +250,15 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             "edge": edge_obj.to_dict(),
         }
 
-    def _emit_arrival_capsule_payload(self, cap_payload: Mapping[str, Any]) -> None:
+    def _emit_arrival_capsule_payload(self, cap_payload: Mapping[str, Any]) -> str:
         """Emit an arrival memory capsule (preferring the main asyncio event loop)."""
+        log_id = str(cap_payload["extra_meta"]["arrival_log_id"])
+        if not self.journey_receipts.resolve(
+            log_id, cap_payload["role_id"], cap_payload["world_id"], cap_payload["place"].place_id,
+        ):
+            return ""
         if self._memory_capsule_emitter is not None:
-            self.emit_memory_capsule(
+            receipt = self.emit_memory_capsule(
                 role_id=str(cap_payload["role_id"]),
                 world_id=str(cap_payload["world_id"]),
                 place=cap_payload["place"],
@@ -255,6 +272,20 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 durability=str(cap_payload.get("durability") or ""),
                 extra_meta=dict(cap_payload.get("extra_meta") or {}),
             )
+            self.journey_receipts.record_memory(log_id, receipt)
+            task = getattr(receipt, "completion", None)
+            worker = getattr(receipt, "worker_completion", None)
+            if worker is not None:
+                worker.add_done_callback(lambda _: self.journey_receipts.record_memory(log_id, receipt))
+            if task is not None and not task.done():
+                async def save_receipt() -> None:
+                    try:
+                        await asyncio.shield(task)
+                        await asyncio.to_thread(self.journey_receipts.record_memory, log_id, receipt)
+                    except Exception as exc:
+                        diagnostics.logger.warning("Arrival receipt unavailable: %s", type(exc).__name__)
+
+                self._track_bg_task(asyncio.create_task(save_receipt()))
         elif self._memory_recorder:
             try:
                 self._call_memory_hook(
@@ -273,6 +304,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 )
             except Exception as exc:
                 diagnostics.logger.debug("Optional memory bridge record skipped: %s", type(exc).__name__)
+        return log_id
 
     def _complete_arrival_sync(
         self,
@@ -282,6 +314,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         weather_override: WeatherInfo | None = None,
         defer_capsule: bool = False,
         arrival_capsule_out: list[dict[str, Any]] | None = None,
+        arrival_scope: str = "private",
         user_id: str = "",
     ) -> tuple[PresenceState, str | None, ProactiveCandidate | None]:
         lock = getattr(self, "_arrival_sync_lock", None)
@@ -291,19 +324,23 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 presence,
                 weather_override=weather_override,
                 defer_capsule=defer_capsule,
-                arrival_capsule_out=arrival_capsule_out,
+                arrival_capsule_out=arrival_capsule_out, arrival_scope=arrival_scope,
                 user_id=user_id,
             )
-        with lock:
+        with lock, self.storage.transaction():
             latest = self.storage.get_presence(presence.role_id)
-            if latest is not None and (latest.state != "commuting" or not latest.transit):
+            if latest is not None and (
+                latest.state != "commuting" or not latest.transit or latest.world_id != world.world_id
+                or latest.transit.get("journey_id") != (presence.transit or {}).get("journey_id")
+                or latest.transit.get("to_place_id") != (presence.transit or {}).get("to_place_id")
+            ):
                 return latest, None, None
             return self._complete_arrival_sync_unlocked(
                 world,
                 presence,
                 weather_override=weather_override,
                 defer_capsule=defer_capsule,
-                arrival_capsule_out=arrival_capsule_out,
+                arrival_capsule_out=arrival_capsule_out, arrival_scope=arrival_scope,
                 user_id=user_id,
             )
 
@@ -315,6 +352,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         weather_override: WeatherInfo | None = None,
         defer_capsule: bool = False,
         arrival_capsule_out: list[dict[str, Any]] | None = None,
+        arrival_scope: str = "private",
         user_id: str = "",
     ) -> tuple[PresenceState, str | None, ProactiveCandidate | None]:
         transit = dict(presence.transit or {})
@@ -327,8 +365,13 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         dest = self.storage.get_place(world.world_id, dest_id)
         origin = self.storage.get_place(world.world_id, origin_id)
         if dest is None:
-            return replace(presence, state="staying", transit=None, updated_at=utc_now_iso()), None, None
+            stopped = replace(presence, state="staying", transit=None, updated_at=utc_now_iso())
+            return self.storage.upsert_presence(stopped), None, None
 
+        log_id = new_id("log")
+        authorized = arrival_scope == "private" and self.journey_receipts.arrive(
+            str(transit.get("journey_id") or ""), presence.role_id, world.world_id, dest_id, log_id,
+        )
         updated_dest, is_first_visit = record_visit(dest, increment=1)
         self.storage.upsert_place(updated_dest)
 
@@ -363,7 +406,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             force=True,
             world_canon=getattr(world, "world_canon", None),
             status=presence.state,
-        )
+        ) if authorized else None
 
         # Determine initial room if destination has an indoor floorplan (or active mobile base)
         indoor = self._resolve_indoor_for_place(world.world_id, updated_dest)
@@ -432,7 +475,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
 
         # Persist arrival journey log strictly scoped to updated_dest.place_id
         log = JourneyLog(
-            log_id=new_id("log"),
+            log_id=log_id,
             role_id=presence.role_id,
             world_id=world.world_id,
             place_id=updated_dest.place_id,
@@ -447,6 +490,8 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             visibility="public",
         )
         self.storage.add_journey_log(log)
+        if not authorized:
+            return arrived_presence, None, None
 
         # Rare high-resonance proactive candidate
         cand: ProactiveCandidate | None = None
@@ -498,10 +543,6 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         )
 
         # Record arrival diary / milestone into optional memory_companion bridge (Hook 6: metadata.geo_*, never tags!)
-        recent_map = getattr(self, "_recent_arrival_logs", None)
-        if not isinstance(recent_map, dict):
-            recent_map = {}
-            self._recent_arrival_logs = recent_map
         if mode == "flight" or is_first_visit or arrived_presence.co_present or slice_text:
             event_kind = "landmark_visit" if is_first_visit else "journey_milestone"
             diary_content = log.summary + (f"：{slice_text}" if slice_text else "")
@@ -526,7 +567,6 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                     "mood": arrived_presence.mood_label or arrived_presence.mood,
                 },
             }
-            recent_map[presence.role_id] = (updated_dest.place_id, log.log_id, time.monotonic())
             if defer_capsule and arrival_capsule_out is not None:
                 arrival_capsule_out.append(cap_payload)
             else:
@@ -700,6 +740,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 pass
         coro.close()
 
+    @role_scoped
     async def arrive_travel(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         scope = self._normalize_scope(payload)
         is_group = scope == "group"
@@ -746,6 +787,11 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
 
             def _finalize_arrival_sync():
                 recheck = self.storage.get_presence(rid) or fresh_presence
+                if recheck.world_id != world.world_id or (recheck.transit and (
+                    recheck.transit.get("journey_id") != fresh_presence.transit.get("journey_id")
+                    or recheck.transit.get("to_place_id") != dest_id
+                )):
+                    raise ValueError("当前行程已经变化，请刷新后确认。")
                 if recheck.state != "commuting" or not recheck.transit:
                     cur_p = self.storage.get_place(world.world_id, recheck.current_place_id) or dest_place
                     snap = self._build_snapshot_sync(
@@ -758,7 +804,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                     recheck,
                     weather_override=dest_weather,
                     defer_capsule=True,
-                    arrival_capsule_out=pending_caps,
+                    arrival_capsule_out=pending_caps, arrival_scope=scope,
                     user_id=req_uid,
                 )
                 self.living_routine.mark_manual_override(world.role_id)
@@ -778,8 +824,9 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             tag, res_pres, snapshot, slice_text, cand, fresh_world, final_place, extra = await asyncio.to_thread(
                 _finalize_arrival_sync
             )
+            arrival_log_id = ""
             for cap_item in pending_caps:
-                self._emit_arrival_capsule_payload(cap_item)
+                arrival_log_id = self._emit_arrival_capsule_payload(cap_item)
             if tag == "already_arrived":
                 p_out = (
                     self._sanitize_presence_for_group(res_pres.to_dict())
@@ -794,6 +841,10 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 }
             arrived_presence = res_pres
             origin_pid, all_places = extra
+            if not is_group and not arrival_log_id:
+                arrival_log_id = self.journey_receipts.arrival_log(
+                    str(fresh_presence.transit.get("journey_id") or ""), rid, world.world_id, final_place.place_id,
+                )
             self._schedule_broadcast(
                 "scene_update",
                 {
@@ -806,16 +857,16 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             )
             auto_scene_art: dict[str, Any] | None = None
             arrival_autonomy: dict[str, Any] | None = None
-            if not is_group:
+            if not is_group and arrival_log_id:
                 auto_scene_art = await self._maybe_trigger_auto_scene_art(
-                    role_id=fresh_world.role_id,
+                    arrival_log_id=arrival_log_id, role_id=fresh_world.role_id,
                     place_id=final_place.place_id,
                     snapshot=snapshot,
                     reason="location_transition",
                     scope=scope,
                 )
                 arrival_autonomy = await self._on_cross_place_arrival_autonomy(
-                    world=fresh_world,
+                    arrival_log_id=arrival_log_id, world=fresh_world,
                     origin_place_id=origin_pid,
                     dest_place=final_place,
                     snapshot=snapshot,
@@ -1168,7 +1219,8 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
 
                     def _complete_tick_arrival_sync():
                         still = self.storage.get_presence(presence.role_id)
-                        if still is None or still.state != "commuting":
+                        if (still is None or still.state != "commuting" or still.world_id != world.world_id
+                                or (still.transit or {}).get("journey_id") != (updated.transit or {}).get("journey_id")):
                             return None
                         o_pid = str((updated.transit or {}).get("from_place_id") or updated.current_place_id)
                         arr_p, sl_txt, _ = self._complete_arrival_sync(
@@ -1186,8 +1238,9 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                         return o_pid, arr_p, sl_txt, f_place, s, itin
 
                     done_tuple = await asyncio.to_thread(_complete_tick_arrival_sync)
+                    arrival_log_id = ""
                     for cap_item in tick_pending_caps:
-                        self._emit_arrival_capsule_payload(cap_item)
+                        arrival_log_id = self._emit_arrival_capsule_payload(cap_item)
                     if done_tuple is not None:
                         origin_pid, arrived_p, slice_text, final_place, snap, itin_doc = done_tuple
                         await self.broadcast_event(
@@ -1199,15 +1252,22 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                             },
                         )
                         self.publish_sse_event("itinerary_updated", itin_doc)
+                        if not arrival_log_id:
+                            arrival_log_id = self.journey_receipts.arrival_log(
+                                str((updated.transit or {}).get("journey_id") or ""), world.role_id,
+                                world.world_id, final_place.place_id,
+                            )
+                        if not arrival_log_id:
+                            continue
                         await self._maybe_trigger_auto_scene_art(
-                            role_id=world.role_id,
+                            arrival_log_id=arrival_log_id, role_id=world.role_id,
                             place_id=final_place.place_id,
                             snapshot=snap,
                             reason="location_transition",
                             scope="private",
                         )
                         await self._on_cross_place_arrival_autonomy(
-                            world=world,
+                            arrival_log_id=arrival_log_id, world=world,
                             origin_place_id=origin_pid,
                             dest_place=final_place,
                             snapshot=snap,

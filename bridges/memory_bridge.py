@@ -131,6 +131,7 @@ class WriteReceipt(dict[str, Any]):
     """Only the public response fields are serialized. In-process callers may await completion."""
 
     completion: asyncio.Task[None] | None = None
+    worker_completion: Any = None
 
 
 class MemoryBridge:
@@ -278,6 +279,7 @@ class MemoryBridge:
                 pending = finish()
                 try:
                     future = asyncio.run_coroutine_threadsafe(pending, owner)
+                    receipt.worker_completion = future
                     self._thread_writes.add(future)
                     future.add_done_callback(self._thread_writes.discard)
                 except RuntimeError:
@@ -636,6 +638,7 @@ class MemoryBridge:
         world_id: str = "",
         place: PlaceNode | None = None,
         memory_id: str = "",
+        idempotency_key: str = "",
         pin_id: str = "",
         title: str = "",
         content: str = "",
@@ -658,7 +661,7 @@ class MemoryBridge:
         if caps is None:
             return {"updated": False, "reason": "standalone"}
         ref_id = str(memory_id or pin_id or "").strip()
-        idem_key = capsule_key(ref_id)
+        idem_key = capsule_key(idempotency_key or ref_id)
         env = self._resolve_mc_identity_envelope(
             explicit_user_id=user_id,
             role_id=role_id,

@@ -315,6 +315,86 @@ async def test_standalone_astrbot_native_persona_and_mobile_ark_fallback(tmp_pat
 # =====================================================================
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["manual", "tick"])
+async def test_private_arrival_checks_original_window_across_restart(tmp_path: Path, finish: str) -> None:
+    from dataclasses import replace
+    from memory_fixture import private_target
+
+    events = []
+    for case in ("private", "group", "revoked", "rebound", "old", "changed_grant"):
+        path = tmp_path / case
+        svc = _make_service(path, {"enable_companion_bridge": True})
+        try:
+            rid, world, _, place = svc.resolve_active_context()
+            target = next(p for p in svc.storage.list_places(world.world_id) if p.place_id != place.place_id)
+            svc.attach_hooks(memory_target_fn=private_target("one"))
+            await svc.start_travel({"to_place_id": target.place_id, "scope": "group" if case == "group" else "private"})
+            presence = svc.storage.get_presence(rid)
+            transit = dict(presence.transit)
+            assert transit.get("journey_id")
+            if case == "old":
+                transit.pop("journey_id")
+            if finish == "tick":
+                transit["eta_at"] = "2001-01-01T00:00:00+00:00"
+            svc.storage.upsert_presence(replace(presence, transit=transit))
+            svc.close()
+            svc = _make_service(path, {
+                "scene_auto_generate": True, "auto_photo_on_arrival": True, "enable_companion_bridge": True,
+            })
+            window = private_target("two" if case == "rebound" else "one")(role_id=rid)
+            if case == "revoked":
+                window = {}
+            if case == "changed_grant":
+                window["authorization_version"] = "changed"
+            svc.attach_hooks(
+                memory_target_fn=lambda **kw: window,
+                memory_capsule_emitter=lambda **kw: events.append(("memory", kw)) or {"emitted": True, "memory_id": "saved"},
+                scene_auto_art_trigger_fn=lambda **kw: events.append(("image", kw)) or {"triggered": True},
+                autonomous_photo_moment_fn=lambda **kw: events.append(("share", kw)) or {"ok": True},
+            )
+            events.clear()
+            if finish == "tick":
+                await svc.tick()
+            else:
+                await svc.arrive_travel({})
+            final = svc.storage.get_presence(rid)
+            assert final.current_place_id == target.place_id and not final.transit, case
+            if case != "private":
+                assert events == [], case
+                continue
+            log_id = next(data["extra_meta"]["arrival_log_id"] for kind, data in events if kind == "memory")
+            assert any(kind == "image" and data["arrival_log_id"] == log_id for kind, data in events)
+            saved = svc.journey_receipts.resolve(log_id, rid, world.world_id, target.place_id)
+            assert saved["memory_id"] == "saved"
+            first = saved["journey_id"]
+            for stop in (place, target):
+                await svc.start_travel({"to_place_id": stop.place_id})
+                await svc.arrive_travel({})
+            next_log = [data["extra_meta"]["arrival_log_id"] for kind, data in events if kind == "memory"][-1]
+            assert log_id != next_log
+            svc.close()
+            svc = _make_service(path, {"enable_companion_bridge": True})
+            svc.attach_hooks(memory_target_fn=private_target("one"))
+            assert svc.journey_receipts.arrival_log(first, rid, world.world_id, target.place_id) == log_id
+            updates = []
+            svc.attach_hooks(memory_updater=lambda **kw: updates.append(kw) or {"updated": True})
+            photo = dict(log_id=log_id, role_id=rid, world_id=world.world_id, place=target, art_key="photo",
+                         cache_key="cache", photo_url="./api/photos/image/photo", album_entry_id="entry")
+            with patch("core.services.presence_travel.time", SimpleNamespace(monotonic=lambda: 89.0)):
+                assert await svc.attach_arrival_photo(**photo) == "updated"
+            with patch("core.services.presence_travel.time", SimpleNamespace(monotonic=lambda: 91.0)):
+                assert await svc.attach_arrival_photo(**photo) == "updated"
+            assert len(updates) == 1 and "content" not in updates[0] and "title" not in updates[0]
+            assert updates[0]["extra_meta"]["arrival_log_id"] == log_id
+            assert not svc.journey_receipts.resolve(next_log, rid, world.world_id, target.place_id)["art_key"]
+            assert await svc.attach_arrival_photo(**{**photo, "place": place}) == "unavailable"
+            assert await svc.attach_arrival_photo(**{**photo, "art_key": "another"}) == "already_linked"
+            assert len(updates) == 1
+        finally:
+            svc.close()
+
+
 def test_home_base_vs_traveling_away_stale_travel_and_return_home(tmp_path: Path) -> None:
     svc = _make_service(
         tmp_path,

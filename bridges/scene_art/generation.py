@@ -92,6 +92,7 @@ class SceneArtGenerationMixin:
         scope_kind: str = "private",
         trigger_source: str = "manual",
         selected_place: bool | None = None,
+        arrival_log_id: str = "",
         mode: str = "generate",
         prompt_mode: str = "blend_scene",
         negative_prompt: str = "",
@@ -158,8 +159,14 @@ class SceneArtGenerationMixin:
         sig_parts = _extract_scene_signature_parts(snap)
         cache_key = self._scene_file_key(sig_parts)
         media_target = MediaTarget.resolve(self.service, rid, world.world_id)
+        if arrival_log_id and not self.service.journey_receipts.resolve(
+            arrival_log_id, rid, world.world_id, target_place.place_id,
+        ):
+            return {"ok": False, "code": "authorization_changed", "message": "抵达事件的授权已经变化。"}
         override = bool(place_id and place_id != current_place.place_id) if selected_place is None else bool(selected_place)
         capture = photo_capture(presence, target_place, taken_at=snap.captured_at, selected=override)
+        if arrival_log_id:
+            capture["arrival_log_id"] = arrival_log_id
 
         if not force and not clean_custom_note and not clean_prompt_override and eff_mode != "edit" and eff_prompt_mode == "blend_scene":
             existing = await self.get_scene_art_info_async(snap, include_data_url=True)
@@ -439,6 +446,10 @@ class SceneArtGenerationMixin:
                 regenerate_fn=_regen_scene,
             )
 
+        if arrival_log_id and not self.service.journey_receipts.resolve(
+            arrival_log_id, rid, world.world_id, target_place.place_id,
+        ):
+            return {"ok": False, "code": "authorization_changed", "message": "抵达事件的授权已经变化。"}
         created_iso = snap.captured_at or utc_now_iso()
         source_label = self._resolve_scene_art_source_label(
             eff_trigger,
@@ -615,50 +626,14 @@ class SceneArtGenerationMixin:
                 "saved_to_companion_album": False,
             }
 
-        # Emit optional low-coupling memory_companion capsule linked to immutable art_key.
-        # Avoid double-capsule emission when auto_photo fires immediately after an arrival capsule!
-        recent_arrivals = getattr(self.service, "_recent_arrival_logs", None)
-        recent_arrival_entry = (
-            recent_arrivals.get(rid)
-            if isinstance(recent_arrivals, Mapping)
-            else None
-        )
-        linked_arrival_log_id = ""
-        if (
-            eff_trigger in ("auto:arrival_auto_photo", "auto:location_transition", "auto:autonomous_photo_pin_only")
-            and isinstance(recent_arrival_entry, tuple)
-            and len(recent_arrival_entry) == 3
-            and recent_arrival_entry[0] == target_place.place_id
-            and (time.monotonic() - float(recent_arrival_entry[2])) <= 90.0
-        ):
-            linked_arrival_log_id = str(recent_arrival_entry[1] or "").strip()
-
-        if linked_arrival_log_id:
-            updater = getattr(self.service, "_memory_updater", None)
-            if callable(updater):
-                try:
-                    self.service._call_memory_hook(
-                        updater,
-                        {
-                            "memory_id": f"cap_arr_{linked_arrival_log_id}",
-                            "role_id": rid,
-                            "world_id": world.world_id,
-                            "place": target_place,
-                            "title": f"抵达{target_place.name}",
-                            "content": f"{album_caption}（{weather_label}" + (f"，心境：{mood_label}" if mood_label else "") + "）",
-                            "extra_meta": {
-                                "arrival_log_id": linked_arrival_log_id,
-                                "album_entry_id": album_entry["entry_id"],
-                                "art_key": art_key,
-                                "cache_key": cache_key,
-                                "image_url": immutable_art_url,
-                                "photo_url": immutable_art_url,
-                            },
-                        },
-                    )
-                except Exception as exc:
-                    diagnostics.logger.debug("Arrival auto-photo capsule merge skipped: %s", type(exc).__name__)
-        else:
+        attachment = "not_requested"
+        if arrival_log_id and eff_trigger != "auto:autonomous_photo_pin_only":
+            attachment = await self.service.attach_arrival_photo(
+                log_id=arrival_log_id, role_id=rid, world_id=world.world_id, place=target_place,
+                art_key=art_key, cache_key=cache_key, photo_url=immutable_art_url,
+                album_entry_id=album_entry["entry_id"],
+            )
+        elif eff_trigger not in ("auto:autonomous_photo_pin_only", "auto:arrival_auto_photo", "auto:location_transition"):
             self.service.emit_memory_capsule(
                 role_id=rid,
                 world_id=world.world_id,
@@ -724,6 +699,7 @@ class SceneArtGenerationMixin:
         return {
             "ok": True,
             "cached": False,
+            "arrival_memory_status": attachment,
             "mode": eff_mode,
             "prompt_mode": eff_prompt_mode,
             "art_key": art_key,

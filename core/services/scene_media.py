@@ -84,6 +84,7 @@ class SceneMediaService(SceneSightMixin):
         reason: str = "scene_opened",
         scope: str = "private",
         bypass_scene_auto_toggle: bool = False,
+        arrival_log_id: str = "",
     ) -> dict[str, Any] | None:
         """Best-effort non-blocking opt-in auto scene art trigger (strictly private scope)."""
         if str(scope or "private").strip().lower() != "private":
@@ -104,13 +105,10 @@ class SceneMediaService(SceneSightMixin):
                 "scope": scope,
             }
             if bypass_scene_auto_toggle:
-                try:
-                    sig = inspect.signature(trigger_fn)
-                    if "bypass_toggle" in sig.parameters:
-                        call_kwargs["bypass_toggle"] = True
-                except (TypeError, ValueError):
-                    pass
-            res = trigger_fn(**call_kwargs)
+                call_kwargs["bypass_toggle"] = True
+            if arrival_log_id:
+                call_kwargs["arrival_log_id"] = arrival_log_id
+            res = self._call_memory_hook(trigger_fn, call_kwargs)
             if inspect.isawaitable(res):
                 res = await res
             return dict(res) if isinstance(res, Mapping) else None
@@ -128,6 +126,7 @@ class SceneMediaService(SceneSightMixin):
         scope: str = "private",
         companion_snapshot: Mapping[str, Any] | None = None,
         now_ts: float | None = None,
+        arrival_log_id: str = "",
     ) -> dict[str, Any]:
         """Handle ``auto_photo_on_arrival`` and proactive autonomous photo sharing (``autonomous_photo_share_mode``).
 
@@ -137,6 +136,10 @@ class SceneMediaService(SceneSightMixin):
         eff_scope = str(scope or "private").strip().lower()
         if eff_scope != "private":
             return {"arrival_photo": {"triggered": False, "reason": "group_scope_disallowed"}}
+        if arrival_log_id and not self.journey_receipts.resolve(
+            arrival_log_id, world.role_id, world.world_id, dest_place.place_id,
+        ):
+            return {"arrival_photo": {"triggered": False, "reason": "authorization_changed"}}
         comp_snap = (
             dict(companion_snapshot)
             if isinstance(companion_snapshot, Mapping)
@@ -160,6 +163,7 @@ class SceneMediaService(SceneSightMixin):
                 place_id=dest_place.place_id,
                 snapshot=snapshot,
                 reason="arrival_auto_photo",
+                arrival_log_id=arrival_log_id,
                 scope="private",
                 bypass_scene_auto_toggle=True,
             )
@@ -276,6 +280,7 @@ class SceneMediaService(SceneSightMixin):
                 place_id=dest_place.place_id,
                 snapshot=snapshot,
                 reason="autonomous_photo_pin_only",
+                arrival_log_id=arrival_log_id,
                 scope="private",
                 bypass_scene_auto_toggle=True,
             )
