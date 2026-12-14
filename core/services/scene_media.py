@@ -577,7 +577,7 @@ class SceneMediaService(SceneSightMixin):
         if clean_wid:
             world = self.storage.get_world(clean_wid)
             if not world or world.role_id != (self._scoped_role_id() or self._primary_role_id()):
-                raise ValueError("请重新选择当前角色的世界。")
+                return {"photos": [], "total": 0, "world_id": clean_wid, "reason": "world_unavailable"}
             resolved_wid = clean_wid
         else:
             _, world, _, _ = self.resolve_active_context(role_id=role_id)

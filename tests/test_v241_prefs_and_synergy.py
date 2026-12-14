@@ -567,7 +567,10 @@ class TestV241PrefsAndSynergyHttp(AioHTTPTestCase):
         grp_photos = (await (await self.client.get("/api/photos?scope=group")).json())["data"]
         grp_ids = {p["photo_id"] for p in grp_photos["photos"]}
         self.assertNotIn(uploaded_pin["pin_id"], grp_ids)
-        self.assertIn("alb_demo_1", grp_ids)
+        self.assertNotIn("alb_demo_1", grp_ids)
+        captions = [p["caption"] for p in grp_photos["photos"]]
+        self.assertNotIn("晨光微风插画", captions)
+        self.assertIn("重复插画引用", captions)
 
 
 class TestV241MemoryBridgeResilienceAndDashboardParity(unittest.IsolatedAsyncioTestCase):
