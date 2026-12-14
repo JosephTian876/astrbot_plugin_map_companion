@@ -1093,24 +1093,26 @@ class MapCompanionPlugin(Star):
             logger.warning("Plugin config save pending: %s", type(exc).__name__)
             return False
 
-    async def _sync_single_llm_tool(self, tool_name: str, enabled: bool) -> None:
+    async def _sync_single_llm_tool(self, tool_name: str, enabled: bool) -> bool:
         """Live activate/deactivate an AstrBot LLM tool without restart."""
         ctx = self.context
         if ctx is None:
-            return
+            return False
         method = "activate_llm_tool_async" if enabled else "deactivate_llm_tool_async"
         fn = getattr(ctx, method, None)
         if not callable(fn):
             alt = "activate_llm_tool" if enabled else "deactivate_llm_tool"
             fn = getattr(ctx, alt, None)
         if not callable(fn):
-            return
+            return False
         try:
             res = fn(tool_name)
-            if asyncio.iscoroutine(res):
-                await res
+            if inspect.isawaitable(res):
+                res = await res
+            return res is not False
         except Exception as exc:
             logger.debug("LLM tool %s(%s) skipped: %s", method, tool_name, type(exc).__name__)
+            return False
 
     async def _sync_all_llm_tools(self) -> None:
         disabled = set(self.service.get_disabled_llm_tools())

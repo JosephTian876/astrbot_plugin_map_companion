@@ -189,9 +189,28 @@ def test_performance_tuner_service_persistence_and_hot_apply() -> None:
             assert after_one["overrides"].get("sqlite_cache_mb") == 20
 
             # Full reset returns to auto with 0 overrides
-            after_all = svc.reset_performance_tuning()
+            svc.get_performance_tuning(client_hardware={"gpu_tier": "software"})
+            after_all = svc.reset_performance_tuning(profile="compat", client_hardware={"gpu_tier": "discrete"})
+            assert after_all["hardware"]["client"]["gpu_tier"] == "discrete"
             assert after_all["profile"] == "auto"
             assert after_all["overrides"] == {}
+            previous = svc.storage.database_tuning()
+            assert set(previous) == {"sqlite_conn", "sqlite_cache_conn"}
+            old_limit = svc.geo_gateway.disk_cache.max_disk_mb
+            old_config = svc.storage.load_all_settings()
+            from unittest.mock import patch
+            with patch.object(svc.storage, "save_setting", side_effect=OSError("disk full")):
+                with pytest.raises(OSError):
+                    svc.update_performance_tuning({"profile": "compat", "render_tier": "text"})
+            assert svc.storage.database_tuning() == previous
+            assert svc.geo_gateway.disk_cache.max_disk_mb == old_limit
+            assert svc.storage.load_all_settings() == old_config
+            from core.storage import MapStorage
+            single = MapStorage(Path(td) / "single.sqlite3")
+            try:
+                assert set(single.apply_database_tuning(16, "FULL")) == {"sqlite_conn"}
+            finally:
+                single.close()
         finally:
             svc.storage.close()
 
@@ -363,7 +382,8 @@ async def test_v340_http_routes_end_to_end() -> None:
 
                 r_post = await client.post(
                     "/api/performance/tuning",
-                    json={"profile": "balanced", "overrides": {"max_dpr": 1.5}, "show_fps_overlay": True},
+                    json={"profile": "balanced", "overrides": {"max_dpr": 1.5}, "show_fps_overlay": True,
+                          "client_hardware": {"gpu_tier": "software"}},
                 )
                 assert r_post.status == 200
                 j_post = await r_post.json()

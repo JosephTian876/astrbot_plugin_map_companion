@@ -29,7 +29,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import diagnostics
 from .render_tier import (  # noqa: F401
     CONCRETE_RENDER_TIER_IDS,
     DEFAULT_RENDER_TIER,
@@ -1123,42 +1122,17 @@ def apply_server_tuning_hot(
         sqlite_sync = "NORMAL"
 
     if storage is not None:
-        for conn_attr in ("_conn", "_cache_conn"):
-            conn = getattr(storage, conn_attr, None)
-            if conn is None:
-                continue
-            try:
-                lock = getattr(storage, "_lock", None)
-                if lock is not None:
-                    with lock:
-                        conn.execute(f"PRAGMA cache_size = -{sqlite_mb * 1024}")
-                        conn.execute(f"PRAGMA synchronous = {sqlite_sync}")
-                else:
-                    conn.execute(f"PRAGMA cache_size = -{sqlite_mb * 1024}")
-                    conn.execute(f"PRAGMA synchronous = {sqlite_sync}")
-                applied[f"sqlite_{conn_attr.strip('_')}"] = {
-                    "cache_mb": sqlite_mb,
-                    "synchronous": sqlite_sync,
-                }
-            except Exception as exc:
-                diagnostics.logger.debug("Hot-apply SQLite PRAGMA skipped on %s: %s", conn_attr, type(exc).__name__)
+        applied.update(storage.apply_database_tuning(sqlite_mb, sqlite_sync))
 
-    # 2. Disk/SQLite tile cache max MB
     tile_mb = int(vals.get("tile_cache_mb", 200))
-    if storage is not None and hasattr(storage, "tile_cache_max_mb"):
-        try:
-            storage.tile_cache_max_mb = tile_mb
-            applied["storage_tile_cache_mb"] = tile_mb
-        except Exception:
-            pass
     if geo_gateway is not None:
         tcache = getattr(geo_gateway, "disk_cache", None) or getattr(geo_gateway, "tile_cache", None)
-        if tcache is not None and hasattr(tcache, "set_max_disk_mb"):
-            try:
-                tcache.set_max_disk_mb(tile_mb)
-                applied["disk_tile_cache_mb"] = tcache.max_disk_mb
-            except Exception as exc:
-                diagnostics.logger.debug("Hot-apply disk_cache.set_max_disk_mb skipped: %s", type(exc).__name__)
+        if tcache is not None:
+            tcache.set_max_disk_mb(tile_mb)
+            applied["disk_tile_cache_mb"] = tcache.max_disk_mb
+    if storage is not None:
+        storage.tile_cache_max_mb = tile_mb
+        applied["storage_tile_cache_mb"] = tile_mb
 
     if isinstance(config, dict):
         config["tile_cache_max_mb"] = tile_mb

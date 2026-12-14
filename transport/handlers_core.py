@@ -1282,7 +1282,7 @@ def _client_hw_from_query(req: NeutralRequest) -> dict[str, Any] | None:
 @route_handler("performance_tuning_get")
 async def performance_tuning_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        return ok(ctx.service.get_performance_tuning(client_hardware=_client_hw_from_query(req)))
+        return ok(await asyncio.to_thread(ctx.service.get_performance_tuning, client_hardware=_client_hw_from_query(req)))
     except Exception as exc:
         return err(f"读取性能调优配置失败：{exc}", 500)
 
@@ -1291,7 +1291,9 @@ async def performance_tuning_get(ctx: RouterContext, req: NeutralRequest) -> Htt
 async def performance_tuning_update(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
-        return ok(ctx.service.update_performance_tuning(payload))
+        result = await asyncio.to_thread(ctx.service.update_performance_tuning, payload)
+        result["sync_warnings"] = await ctx.service.sync_tool_availability()
+        return ok(result)
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
@@ -1302,12 +1304,13 @@ async def performance_tuning_update(ctx: RouterContext, req: NeutralRequest) -> 
 async def performance_tuning_reset(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
-        return ok(
-            ctx.service.reset_performance_tuning(
-                field_key=str(payload.get("field") or payload.get("key") or "").strip(),
-                profile=payload.get("profile"),
-            )
+        result = await asyncio.to_thread(
+            ctx.service.reset_performance_tuning,
+            field_key=str(payload.get("field") or payload.get("key") or "").strip(),
+            client_hardware=payload.get("client_hardware"),
         )
+        result["sync_warnings"] = await ctx.service.sync_tool_availability()
+        return ok(result)
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:

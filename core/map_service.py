@@ -258,7 +258,6 @@ class MapCompanionService(
             config=self.config,
             offline_packs=self.offline_packs,
         )
-        self._client_hardware_report: dict[str, Any] | None = None
         try:
             saved_tuning = saved_settings.get(TUNING_SETTING_KEY)
             if isinstance(saved_tuning, Mapping):
@@ -318,7 +317,7 @@ class MapCompanionService(
         self._amap_proxy: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None
         self._amap_proxy_available_fn: Callable[[], bool] = lambda: False
         self._presence_notify_fn: Callable[..., Any] | None = None
-        self._config_persist_fn: Callable[[dict[str, Any]], None] | None = None
+        self._config_persist_fn: Callable[[dict[str, Any]], bool | None] | None = None
         self._llm_tool_sync_fn: Callable[[str, bool], Any] | None = None
         self._last_weather_codes: dict[str, str] = {}
         self._arrival_locks: dict[str, asyncio.Lock] = {}

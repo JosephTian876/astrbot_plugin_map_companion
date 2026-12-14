@@ -716,15 +716,9 @@ class RuntimeConfigService(StateSnapshotMixin):
                 {k: changed[k] for k in ("offline_packs_dir", "offline_auto_fallback") if k in changed}
             )
 
-        if ("render_tier" in changed or "disabled_llm_tools" in changed) and callable(self._llm_tool_sync_fn):
-            eff_disabled = set(self.get_disabled_llm_tools())
-            for tname in sorted(MAP_SKILL_TOOL_NAMES):
-                try:
-                    res = self._llm_tool_sync_fn(tname, tname not in eff_disabled)
-                    if inspect.isawaitable(res):
-                        await res
-                except Exception as exc:
-                    diagnostics.logger.debug("LLM tool sync on settings update (%s) skipped: %s", tname, type(exc).__name__)
+        sync_errors = []
+        if "render_tier" in changed or "disabled_llm_tools" in changed:
+            sync_errors = await self.sync_tool_availability()
 
         def _update_world_and_snapshot_sync():
             _, w, pres, pl = self.resolve_active_context(rid, world.world_id, auto_advance_commute=False)
@@ -791,6 +785,7 @@ class RuntimeConfigService(StateSnapshotMixin):
         return {
             "settings_revision": revision,
             "host_status": host_status,
+            "sync_warnings": sync_errors,
             "world": world.to_dict(),
             "config": config,
             "ui_prefs": self.get_ui_prefs(),
@@ -1035,6 +1030,21 @@ class RuntimeConfigService(StateSnapshotMixin):
         return status
 
     # ---------------------------------------- v3.4.0 Adaptive Performance Tuner (Item #14)
+    async def sync_tool_availability(self) -> list[str]:
+        errors = []
+        if callable(self._llm_tool_sync_fn):
+            disabled = set(self.get_disabled_llm_tools())
+            for name in sorted(MAP_SKILL_TOOL_NAMES):
+                try:
+                    result = self._llm_tool_sync_fn(name, name not in disabled)
+                    if inspect.isawaitable(result):
+                        result = await result
+                    if result is False:
+                        errors.append(name)
+                except Exception:
+                    errors.append(name)
+        return errors
+
     def _load_raw_tuning_config(self) -> dict[str, Any]:
         saved = self.storage.get_setting(TUNING_SETTING_KEY)
         cfg_tier = normalize_render_tier(self.config.get("render_tier", DEFAULT_RENDER_TIER))
@@ -1056,61 +1066,53 @@ class RuntimeConfigService(StateSnapshotMixin):
         client_hardware: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Return resolved adaptive performance plan, hardware summary, presets & field specs."""
-        if isinstance(client_hardware, Mapping) and client_hardware:
-            self._client_hardware_report = dict(client_hardware)
         raw = self._load_raw_tuning_config()
-        plan = resolve_performance_plan(
-            raw,
-            client_hardware=self._client_hardware_report,
-            lite_performance_mode=bool(self.config.get("lite_performance_mode", False)),
-        )
-        return plan.to_payload()
+        return resolve_performance_plan(raw, client_hardware=client_hardware).to_payload()
 
     def update_performance_tuning(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Persist sparse performance profile + overrides + render_tier and hot-apply settings."""
+        """Apply host limits independently of device-only render recommendations."""
         clean = validate_tuning_update(payload)
-        if isinstance(clean.get("client_hardware"), Mapping):
-            self._client_hardware_report = dict(clean["client_hardware"])
-        prev = self._load_raw_tuning_config()
-        if "show_fps_overlay" not in clean:
-            clean["show_fps_overlay"] = bool(prev.get("show_fps_overlay", False))
-        if "render_tier" not in clean:
-            clean["render_tier"] = str(prev.get("render_tier") or DEFAULT_RENDER_TIER)
-        plan = resolve_performance_plan(
-            clean,
-            client_hardware=self._client_hardware_report,
-            lite_performance_mode=bool(self.config.get("lite_performance_mode", False))
-            if clean["render_tier"] == DEFAULT_RENDER_TIER
-            else False,
-        )
-        persisted = {
-            "profile": plan.selected_profile,
-            "overrides": dict(plan.overrides),
-            "show_fps_overlay": bool(plan.show_fps_overlay),
-            "render_tier": plan.render_tier,
-        }
-        self.storage.save_setting(TUNING_SETTING_KEY, persisted)
-        self.storage.save_setting("render_tier", plan.render_tier)
-        applied_server = apply_server_tuning_hot(
-            plan,
-            storage=self.storage,
-            geo_gateway=self.geo_gateway,
-            config=self.config,
-        )
-        self._persist_host_config({"render_tier": plan.render_tier})
+        with self._settings_lock:
+            prev = self._load_raw_tuning_config()
+            clean.setdefault("show_fps_overlay", bool(prev.get("show_fps_overlay", False)))
+            clean.setdefault("render_tier", str(prev.get("render_tier") or DEFAULT_RENDER_TIER))
+            plan = resolve_performance_plan(clean, client_hardware=clean.get("client_hardware"))
+            host_plan = resolve_performance_plan(clean)
+            persisted = {
+                "profile": host_plan.selected_profile,
+                "overrides": dict(clean.get("overrides") or {}),
+                "show_fps_overlay": host_plan.show_fps_overlay,
+                "render_tier": host_plan.render_tier,
+            }
+            previous_sqlite = self.storage.database_tuning()
+            previous_disk = self.geo_gateway.disk_cache.max_disk_mb
+            previous_limit = self.storage.tile_cache_max_mb
+            candidate = {}
+            try:
+                applied = apply_server_tuning_hot(
+                    host_plan, storage=self.storage, geo_gateway=self.geo_gateway, config=candidate,
+                )
+                with self.storage.transaction():
+                    self.storage.save_setting(TUNING_SETTING_KEY, persisted)
+                    self.storage.save_setting("render_tier", plan.render_tier)
+                    self.storage.save_setting("lite_performance_mode", candidate["lite_performance_mode"])
+            except BaseException:
+                self.storage.restore_database_tuning(previous_sqlite)
+                if self.geo_gateway.disk_cache.max_disk_mb != previous_disk:
+                    self.geo_gateway.disk_cache.set_max_disk_mb(previous_disk)
+                self.storage.tile_cache_max_mb = previous_limit
+                raise
+            self.config.update(candidate)
+            host_status = self._persist_host_config({"render_tier": plan.render_tier})
         result = plan.to_payload()
-        result["applied_server"] = applied_server
-        self.publish_sse_event(
-            "performance_tuning_updated",
-            {
-                "profile": plan.selected_profile,
-                "resolved_profile": plan.resolved_profile,
-                "render_tier": plan.render_tier,
-                "resolved_render_tier": plan.resolved_render_tier,
-                "values": dict(plan.values),
-                "show_fps_overlay": bool(plan.show_fps_overlay),
-            },
+        result.update(
+            applied_server=applied, host_status=host_status,
+            reload_required=(prev["render_tier"] == "text") != (plan.render_tier == "text"),
         )
+        self.publish_sse_event("performance_tuning_updated", {
+            "profile": plan.selected_profile, "render_tier": plan.render_tier,
+            "show_fps_overlay": plan.show_fps_overlay, "reload_required": result["reload_required"],
+        })
         return result
 
     def reset_performance_tuning(
@@ -1118,6 +1120,7 @@ class RuntimeConfigService(StateSnapshotMixin):
         *,
         field_key: str = "",
         profile: str | None = None,
+        client_hardware: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Reset one override field, clear all overrides on the current profile, or reset to auto."""
         raw = self._load_raw_tuning_config()
@@ -1132,11 +1135,13 @@ class RuntimeConfigService(StateSnapshotMixin):
             }
         else:
             next_cfg = {
-                "profile": str(profile or DEFAULT_PROFILE).strip().lower() or DEFAULT_PROFILE,
+                "profile": DEFAULT_PROFILE,
                 "overrides": {},
                 "show_fps_overlay": bool(raw.get("show_fps_overlay", False)),
                 "render_tier": DEFAULT_RENDER_TIER,
             }
+        if client_hardware:
+            next_cfg["client_hardware"] = dict(client_hardware)
         return self.update_performance_tuning(next_cfg)
 
     # ---------------------------------------- v3.4.0 Unified Expansion Pack Hub

@@ -828,6 +828,44 @@ class MapStorage:
             finally:
                 self._tx_depth -= 1
 
+    def _tuning_connections(self):
+        yield "sqlite_conn", self._conn, self._lock
+        if self._cache_conn is not self._conn:
+            yield "sqlite_cache_conn", self._cache_conn, self._cache_lock
+
+    def database_tuning(self) -> dict[str, tuple[int, int]]:
+        values = {}
+        for name, conn, lock in self._tuning_connections():
+            with lock:
+                values[name] = (
+                    int(conn.execute("PRAGMA cache_size").fetchone()[0]),
+                    int(conn.execute("PRAGMA synchronous").fetchone()[0]),
+                )
+        return values
+
+    def restore_database_tuning(self, values: dict[str, tuple[int, int]]) -> None:
+        for name, conn, lock in self._tuning_connections():
+            with lock:
+                size, sync = values[name]
+                conn.execute(f"PRAGMA cache_size = {int(size)}")
+                conn.execute(f"PRAGMA synchronous = {int(sync)}")
+
+    def apply_database_tuning(self, cache_mb: int, sync: str) -> dict[str, Any]:
+        if sync not in ("NORMAL", "FULL") or int(cache_mb) <= 0:
+            raise ValueError("数据库缓存或同步级别无效。")
+        previous = self.database_tuning()
+        applied = {}
+        try:
+            for name, conn, lock in self._tuning_connections():
+                with lock:
+                    conn.execute(f"PRAGMA cache_size = -{int(cache_mb) * 1024}")
+                    conn.execute(f"PRAGMA synchronous = {sync}")
+                applied[name] = {"cache_mb": cache_mb, "synchronous": sync}
+        except BaseException:
+            self.restore_database_tuning(previous)
+            raise
+        return applied
+
     def maintenance_checkpoint(self, *, truncate: bool = True, optimize: bool = True) -> dict[str, Any]:
         """Run WAL checkpoint (TRUNCATE by default) and ``PRAGMA optimize`` on durable & cache DBs."""
         mode = "TRUNCATE" if truncate else "PASSIVE"
