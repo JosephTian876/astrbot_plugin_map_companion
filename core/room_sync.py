@@ -294,8 +294,6 @@ def build_room_sync_payload(
     raw_style = _clean_str(decor_style or (space.house_style if space is not None else ""), 40)
     clean_style = normalize_house_style(raw_style) if raw_style else ""
     frame = normalize_travel_frame(travel_frame)
-    if not frame and place is not None:
-        frame = normalize_travel_frame({"place_id": place.place_id, "place_name": place.name})
     return {
         "schema": ROOM_SYNC_SCHEMA,
         "role_id": _clean_str(role_id, 128),
@@ -320,6 +318,11 @@ def normalize_room_sync_payload(raw: Mapping[str, Any] | None) -> dict[str, Any]
     origin = raw_origin if raw_origin in VALID_ORIGINS else "private_companion"
     raw_style = _clean_str(raw.get("decor_style") or raw.get("houseStyle") or raw.get("house_style"), 40)
     decor_style = normalize_house_style(raw_style) if raw_style else ""
+    if raw_style and not decor_style:
+        return None
+    revision = raw.get("revision")
+    if revision is not None and (type(revision) is not int or revision < 0):
+        return None
 
     window_raw = _mapping(raw.get("window"))
     window = (
@@ -342,6 +345,9 @@ def normalize_room_sync_payload(raw: Mapping[str, Any] | None) -> dict[str, Any]
         "role_id": _clean_str(raw.get("role_id"), 128),
         "user_id": _clean_str(raw.get("user_id"), 128),
         "origin": origin,
+        "revision": revision,
+        **{key: _clean_str(raw[key], 180) for key in ("source_plugin", "window_id", "world_id", "space_id")
+           if key in raw},
         "decor_style": decor_style,
         "window": window,
         "wardrobe": wardrobe,

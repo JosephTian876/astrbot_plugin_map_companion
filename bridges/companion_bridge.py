@@ -45,7 +45,7 @@ try:
     from ..core.map_service import MapCompanionService
     from ..core.photo_autonomy import format_photo_pin_caption, resolve_photo_pin_coords
     from ..core.presence_fsm import PresenceFSM
-    from ..core.room_sync import normalize_wardrobe_preview, sanitize_daily_outfit, sanitize_outfit_text
+    from ..core.room_sync import normalize_room_sync_payload as normalize_room_document, sanitize_daily_outfit, sanitize_outfit_text
     from ..core.sleep_sync import extract_sleep_state, is_ambient_slice_fresh
     from ..core.weather_service import get_local_time_info
     from ..core.world_context_writer import (
@@ -75,7 +75,7 @@ except ImportError:
     from core.map_service import MapCompanionService
     from core.photo_autonomy import format_photo_pin_caption, resolve_photo_pin_coords
     from core.presence_fsm import PresenceFSM
-    from core.room_sync import normalize_wardrobe_preview, sanitize_daily_outfit, sanitize_outfit_text
+    from core.room_sync import normalize_room_sync_payload as normalize_room_document, sanitize_daily_outfit, sanitize_outfit_text
     from core.sleep_sync import extract_sleep_state, is_ambient_slice_fresh
     from core.weather_service import get_local_time_info
     from core.world_context_writer import (
@@ -264,42 +264,11 @@ def _clean_text(value: Any, max_len: int) -> str:
     return " ".join(str(value or "").split())[:max_len]
 
 
-def normalize_room_sync_payload(
-    raw: Mapping[str, Any] | None,
-    *,
-    default_origin: str = "private_companion",
-) -> dict[str, Any] | None:
-    """Normalize a ``companion.room-sync.v1`` document (transport hygiene only, no semantics).
-
-    Returns ``None`` when ``raw`` is not a mapping or declares a different schema.
-    """
+def normalize_room_sync_payload(raw: Mapping[str, Any] | None, *, default_origin="private_companion"):
+    """Use the shared schema without converting nested lighting into a string."""
     if not isinstance(raw, Mapping):
         return None
-    schema = str(raw.get("schema") or ROOM_SYNC_SCHEMA).strip()
-    if schema != ROOM_SYNC_SCHEMA:
-        return None
-    origin = str(raw.get("origin") or default_origin).strip().lower()
-    if origin not in ROOM_SYNC_ORIGINS:
-        origin = default_origin
-
-    def _section(name: str, keys: tuple[str, ...], max_len: int = 240) -> dict[str, str]:
-        src = raw.get(name)
-        if not isinstance(src, Mapping):
-            return {}
-        return {k: _clean_text(src.get(k), max_len if not k.endswith("_url") else 1024) for k in keys if src.get(k) not in (None, "")}
-
-    decor = raw.get("decor_style") or raw.get("houseStyle") or raw.get("house_style") or ""
-    return {
-        "schema": ROOM_SYNC_SCHEMA,
-        "role_id": _clean_text(raw.get("role_id"), 120),
-        "user_id": _clean_text(raw.get("user_id"), 160),
-        "origin": origin,
-        "decor_style": _clean_text(decor, 48).lower(),
-        "window": _section("window", ("weather_code", "weather_label", "solar_phase", "lighting"), 64),
-        "wardrobe": normalize_wardrobe_preview(raw.get("wardrobe") if isinstance(raw.get("wardrobe"), Mapping) else None),
-        "travel_frame": _section("travel_frame", ("photo_url", "place_id", "place_name", "captured_at")),
-        "updated_at": _clean_text(raw.get("updated_at"), 64) or utc_now_iso(),
-    }
+    return normalize_room_document({"origin": default_origin, **raw})
 
 
 def _infer_spatial_extension(raw: Mapping[str, Any]) -> str:
@@ -401,6 +370,13 @@ def normalize_spatial_interaction(raw: Mapping[str, Any] | None) -> dict[str, An
         if isinstance(raw.get(map_key), Mapping):
             out[map_key] = _json_safe_mapping(raw[map_key])
     return out
+
+
+def _room_confirmed(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        flags = [value[k] for k in ("ok", "accepted", "synced", "applied", "saved") if k in value]
+        return bool(flags) and not value.get("scheduled") and all(flag is True for flag in flags)
+    return value is True
 
 
 def _peer_result_ok(res: Any) -> bool:
@@ -4610,27 +4586,99 @@ class CompanionBridge:
         return dict(res) if isinstance(res, Mapping) else {"accepted": bool(res)}
 
     # ---------------------------------- Stage II: cottage <-> map room sync (companion.room-sync.v1)
+    def _room_enabled(self) -> bool:
+        return bool(self._is_enabled_fn() and self.service.config.get("enable_companion_bridge", True)
+                    and self.service.config.get("sync_cottage_house_style", True) is True)
+
+    def _read_window_room(self, api, grant):
+        if (not self._room_enabled() or not grant or "room_state.sync" not in grant["capabilities"]
+                or not callable(getattr(api, "sync_room_state", None))):
+            return None
+        result = api.sync_room_state(
+            "get", role_id=grant["map_role_id"], user_id=grant["user_id"],
+            authorization_version=grant["authorization_version"],
+        )
+        if not isinstance(result, Mapping) or result.get("ok") is not True or not api.current(grant):
+            return None
+        state = result.get("state")
+        if (not isinstance(state, Mapping) or state.get("role_id") != grant["role_id"]
+                or type(state.get("revision")) is not int):
+            return None
+        return state
+
+    def _update_window_style(self, api, grant, style, expected=None):
+        unavailable = {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "room_state_unavailable"}
+        current = self._read_window_room(api, grant)
+        if not current or not style or not self._room_enabled():
+            return unavailable
+        revision = current["revision"]
+        if expected is not None and (type(expected) is not int or expected != revision):
+            return {**unavailable, "reason": "revision_conflict"}
+        if current.get("house_style") != style:
+            result = api.sync_room_state(
+                "apply", {"house_style": style, "source_plugin": PLUGIN_ID, "expected_revision": revision},
+                role_id=grant["map_role_id"], user_id=grant["user_id"],
+                authorization_version=grant["authorization_version"],
+            )
+            if not isinstance(result, Mapping) or result.get("ok") is not True:
+                return {**unavailable, "reason": "host_rejected"}
+            current = result.get("state")
+            if (not isinstance(current, Mapping) or current.get("house_style") != style
+                    or current.get("revision") != revision + 1 or current.get("role_id") != grant["role_id"]):
+                return unavailable
+        if self._host_api is not api or not api.current(grant):
+            return {**unavailable, "reason": "authorization_changed"}
+        return {"schema": ROOM_SYNC_SCHEMA, "synced": True, "direction": "push",
+                "house_style": style, "revision": current["revision"]}
+
     async def on_room_sync(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """Inbound cottage -> map room sync: normalize, suppress echoes, delegate to ``service.apply_room_sync``."""
-        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
-            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": "bridge_disabled"}
+        """The bus carries a revision hint. Re-read the authorized document before applying it."""
+        no = {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "applied": False}
+        if not self._room_enabled():
+            return {**no, "reason": "room_sync_disabled"}
+        if not isinstance(payload, Mapping) or payload.get("schema", ROOM_SYNC_SCHEMA) != ROOM_SYNC_SCHEMA:
+            return {**no, "reason": "invalid_room_sync"}
+        if payload.get("origin") == "map_companion" or payload.get("source_plugin") == PLUGIN_ID:
+            return {**no, "reason": "echo_suppressed"}
         self.invalidate_snapshot_cache()
-        doc = normalize_room_sync_payload(payload, default_origin="private_companion")
-        if doc is None:
-            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": "invalid_room_sync"}
-        if doc["origin"] == "map_companion":
-            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": "echo_suppressed"}
+        api = self._available_api()
+        grant = None
+        role = self.resolve_map_role_id(str(payload.get("role_id") or ""))
+        if isinstance(api, ExtensionWindow):
+            grant = api.callback_target(payload, "room_state.sync")
+            if not grant:
+                return {**no, "reason": "authorization_changed"}
+            role = self.resolve_map_role_id(grant["map_role_id"])
+            position = await asyncio.to_thread(self.service.storage.get_presence, role)
+            if not position:
+                return {**no, "reason": "missing_position"}
+            state = await asyncio.to_thread(self._read_window_room, api, grant)
+            revision = payload.get("revision")
+            if not state or (revision is not None and revision != state.get("revision")):
+                return {**no, "reason": "stale_revision"}
+            if state.get("source_plugin") == PLUGIN_ID:
+                return {**no, "reason": "echo_suppressed"}
+            payload = {**state, "role_id": role, "world_id": position.world_id, "origin": "private_companion"}
+        elif payload.get("revision") is None:
+            payload = await asyncio.to_thread(self.pull_room_sync, role_id=role)
+            if not payload or payload.get("revision") is None:
+                return {**no, "reason": "revision_required"}
+        if not any(key in payload for key in ("house_style", "houseStyle", "decor_style")):
+            return {**no, "reason": "style_unavailable"}
+        if not self._room_enabled() or (grant and (self._host_api is not api or not api.current(grant))):
+            return {**no, "reason": "authorization_changed"}
         apply = probe_callable(self.service, "apply_room_sync")
-        if apply is None or not apply.can_call_with_payload(doc):
-            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": "service_handler_absent"}
+        if apply is None:
+            return {**no, "reason": "service_handler_absent"}
         try:
-            res = await settle_awaitable(apply.call_with_payload(doc), timeout=3.0)
+            extra = {}
+            if grant:
+                extra["still_current"] = lambda: self._host_api is api and api.current(grant)
+            result = await settle_awaitable(apply.call_with_payload(payload, **extra), timeout=3.0)
         except Exception as exc:
             diagnostics.logger.debug("Inbound room sync skipped: %s", type(exc).__name__)
-            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": f"error:{type(exc).__name__}"}
-        out = dict(res) if isinstance(res, Mapping) else {"accepted": bool(res)}
-        out.setdefault("schema", ROOM_SYNC_SCHEMA)
-        return out
+            return {**no, "reason": "apply_failed"}
+        return {"schema": ROOM_SYNC_SCHEMA, **dict(result)}
 
     async def push_room_sync(self, payload: Mapping[str, Any] | None) -> bool:
         """Outbound map -> cottage ``companion.room-sync.v1`` push (capability-probed, never raises).
@@ -4650,44 +4698,31 @@ class CompanionBridge:
         caps = self._peer(api)
         if caps is None:
             return False
+        style = doc["decor_style"]
+        if not style:
+            return False
+        if isinstance(api, ExtensionWindow):
+            grant = self._window_target(role_id=doc["role_id"], user_id=doc["user_id"])
+            result = await asyncio.to_thread(
+                self._update_window_style, api, grant, style, payload.get("expected_revision"),
+            )
+            return bool(result["synced"])
         ids = self._identity_kwargs(api, user_id=doc["user_id"], role_id=doc["role_id"])
-        if not doc["user_id"] and ids.get("user_id"):
-            doc["user_id"] = ids["user_id"]
-        if not doc["role_id"] and ids.get("role_id"):
-            doc["role_id"] = ids["role_id"]
+        doc = {key: doc[key] for key in ("schema", "origin", "role_id", "user_id", "decor_style", "updated_at")}
         try:
-            # Priority 1: CEP v1 minimal primitive #3 — sync_room_state("apply", payload, **ids)
             sync_prim = caps.get("sync_room_state")
             if sync_prim is not None:
-                style = normalize_house_style(doc["decor_style"]) if doc["decor_style"] else ""
-                prim_payload: dict[str, Any] = {
-                    "source_plugin": PLUGIN_ID,
-                    "metadata": {
-                        "schema": ROOM_SYNC_SCHEMA,
-                        "origin": doc["origin"],
-                        "window": doc.get("window") or {},
-                        "wardrobe": doc.get("wardrobe") or {},
-                        "travel_frame": doc.get("travel_frame") or {},
-                        "updated_at": doc["updated_at"],
-                    },
-                }
-                if style:
-                    prim_payload["house_style"] = style
-                if isinstance(payload, Mapping):
-                    if isinstance(payload.get("room_layout"), Mapping):
-                        prim_payload["room_layout"] = _json_safe_mapping(payload["room_layout"])
-                    if isinstance(payload.get("furniture"), Mapping):
-                        prim_payload["furniture"] = _json_safe_mapping(payload["furniture"])
-                    if isinstance(payload.get("expected_revision"), int):
-                        prim_payload["expected_revision"] = payload["expected_revision"]
+                prim_payload = {"source_plugin": PLUGIN_ID, "house_style": style}
+                if type(payload.get("expected_revision")) is int:
+                    prim_payload["expected_revision"] = payload["expected_revision"]
                 if sync_prim.can_call("apply", prim_payload, **ids):
                     res = await settle_awaitable(sync_prim.call("apply", prim_payload, **ids), timeout=3.0)
-                    return _peer_result_ok(res)
+                    return _room_confirmed(res)
 
             # Legacy fallback: apply_room_sync / patch_cottage_room_layout
             native = caps.first(("apply_room_sync", "push_room_sync", "on_room_sync"))
             if native is not None and native.can_call_with_payload(doc, **ids):
-                return _peer_result_ok(await settle_awaitable(native.call_with_payload(doc, **ids), timeout=3.0))
+                return _room_confirmed(await settle_awaitable(native.call_with_payload(doc, **ids), timeout=3.0))
             style = normalize_house_style(doc["decor_style"]) if doc["decor_style"] else ""
             patcher = caps.get("patch_cottage_room_layout")
             if patcher is None or not style:
@@ -4701,16 +4736,26 @@ class CompanionBridge:
             }
             if not patcher.can_call_with_payload(patch, **ids):
                 return False
-            return _peer_result_ok(await settle_awaitable(patcher.call_with_payload(patch, **ids), timeout=3.0))
+            return _room_confirmed(await settle_awaitable(patcher.call_with_payload(patch, **ids), timeout=3.0))
         except Exception as exc:
             diagnostics.logger.debug("Outbound cottage room sync skipped: %s", type(exc).__name__)
             return False
 
     def pull_room_sync(self, *, user_id: str = "", role_id: str = "", host_api: Any | None = None) -> dict[str, Any] | None:
         """Read the latest cottage ``companion.room-sync.v1`` envelope (prefers CEP v1 ``sync_room_state('get')``)."""
-        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
+        if not self._room_enabled():
             return None
         api = self._available_api(host_api)
+        if isinstance(api, ExtensionWindow):
+            grant = self._window_target(user_id=user_id, role_id=role_id)
+            state = self._read_window_room(api, grant)
+            if not state:
+                return None
+            return normalize_room_sync_payload({
+                "role_id": self.resolve_map_role_id(grant["map_role_id"]), "origin": "private_companion",
+                "revision": state["revision"], "source_plugin": state.get("source_plugin") or "",
+                "house_style": state.get("house_style"),
+            })
         caps = self._peer(api)
         if caps is None:
             return None
@@ -4727,6 +4772,7 @@ class CompanionBridge:
                     style = normalize_house_style(st.get("house_style") or st.get("houseStyle") or meta.get("decor_style"))
                     envelope: dict[str, Any] = {
                         "schema": ROOM_SYNC_SCHEMA,
+                        "revision": st.get("revision"), "source_plugin": st.get("source_plugin") or "",
                         "role_id": str(st.get("role_id") or ids.get("role_id") or ""),
                         "user_id": str(ids.get("user_id") or ""),
                         "origin": "private_companion",
@@ -4987,6 +5033,7 @@ class CompanionBridge:
         direction: str = "push",
         user_id: str = "",
         host_api: Any | None = None,
+        role_id: str = "", expected_revision: int | None = None,
     ) -> dict[str, Any]:
         """Opt-in ``companion.room-sync.v1`` sync for ``houseStyle`` with ``private_companion`` Cottage.
 
@@ -5006,6 +5053,14 @@ class CompanionBridge:
 
         norm_style = normalize_house_style(house_style)
         dir_norm = "pull" if str(direction or "").strip().lower() == "pull" else "push"
+        if isinstance(api, ExtensionWindow):
+            grant = self._window_target(user_id=user_id, role_id=role_id)
+            if dir_norm == "push":
+                return self._update_window_style(api, grant, norm_style, expected_revision)
+            state = self._read_window_room(api, grant)
+            style = normalize_house_style(state.get("house_style")) if state else ""
+            return {"schema": ROOM_SYNC_SCHEMA, "synced": bool(style), "direction": "pull",
+                    "house_style": style, "revision": state.get("revision") if state else None}
         uid = str(user_id or "").strip()
         if not uid:
             try:
@@ -5024,7 +5079,7 @@ class CompanionBridge:
                 try:
                     raw_res = sync_prim.call("get", **ids)
                 except Exception as exc:
-                    return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": str(exc)}
+                    return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "host_unavailable"}
                 if discard_awaitable(raw_res):
                     return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "async_layout_requires_await"}
                 if isinstance(raw_res, Mapping) and raw_res.get("ok") is not False:
@@ -5047,7 +5102,7 @@ class CompanionBridge:
             try:
                 layout = getter.call(**ids)
             except Exception as exc:
-                return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": str(exc)}
+                return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "host_unavailable"}
             if discard_awaitable(layout):
                 return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "async_layout_requires_await"}
             if not isinstance(layout, Mapping):
@@ -5084,11 +5139,11 @@ class CompanionBridge:
                         try:
                             task = asyncio.get_running_loop().create_task(res)
                             task.add_done_callback(lambda t: t.cancelled() or t.exception())
-                            res = {"ok": True, "scheduled": True}
+                            return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "scheduled": True, "reason": "pending"}
                         except RuntimeError:
                             discard_awaitable(res)
                             return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "async_patch_requires_loop"}
-                    if not _peer_result_ok(res):
+                    if not _room_confirmed(res):
                         return {
                             "schema": ROOM_SYNC_SCHEMA,
                             "synced": False,
@@ -5105,7 +5160,7 @@ class CompanionBridge:
                     }
                 except Exception as exc:
                     diagnostics.logger.debug("Cottage sync_room_state houseStyle push skipped: %s", type(exc).__name__)
-                    return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": str(exc)}
+                    return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "host_unavailable"}
         patcher = caps.get("patch_cottage_room_layout") if caps is not None else None
         if patcher is None:
             return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "api_method_absent"}
@@ -5125,11 +5180,11 @@ class CompanionBridge:
                 try:
                     task = asyncio.get_running_loop().create_task(res)
                     task.add_done_callback(lambda t: t.cancelled() or t.exception())
-                    res = {"ok": True, "scheduled": True}
+                    return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "scheduled": True, "reason": "pending"}
                 except RuntimeError:
                     discard_awaitable(res)
                     return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "async_patch_requires_loop"}
-            if not _peer_result_ok(res):
+            if not _room_confirmed(res):
                 return {
                     "schema": ROOM_SYNC_SCHEMA,
                     "synced": False,
@@ -5144,7 +5199,7 @@ class CompanionBridge:
             }
         except Exception as exc:
             diagnostics.logger.debug("Cottage houseStyle sync skipped: %s", type(exc).__name__)
-            return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": str(exc)}
+            return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "host_unavailable"}
 
     # ---------------------- Best-Effort External Album Registration (v2.4.2+)
     async def record_external_album_image(

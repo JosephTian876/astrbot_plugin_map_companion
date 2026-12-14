@@ -666,20 +666,12 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
             actor=actor,
         )
 
-        # Opt-in Cottage houseStyle & companion.room-sync.v1 sync when house_style changed
         cottage_sync_res = None
-        if (new_space.house_style and new_space.house_style != space.house_style
-                and self.config.get("sync_cottage_house_style") is True):
-            if callable(self._cottage_style_sync_fn):
-                try:
-                    cottage_sync_res = self._cottage_style_sync_fn(new_space.house_style, direction="push")
-                except Exception as exc:
-                    diagnostics.logger.debug("Cottage house_style sync skipped: %s", type(exc).__name__)
-            if callable(getattr(self, "_room_sync_fn", None)):
-                try:
-                    await self.push_room_sync(role_id=rid, decor_style=new_space.house_style)
-                except Exception as exc:
-                    diagnostics.logger.debug("Cottage room-sync.v1 push skipped: %s", type(exc).__name__)
+        if new_space.house_style and new_space.house_style != space.house_style:
+            home, _ = await asyncio.to_thread(self._find_home_indoor_space, world.world_id, current_place)
+            if home and home.space_id == new_space.space_id:
+                cottage_sync_res = await self.push_room_sync(role_id=rid, decor_style=new_space.house_style)
+                cottage_sync_res.pop("room_sync", None)
 
         delta_payload = {
             "space_id": new_space.space_id,

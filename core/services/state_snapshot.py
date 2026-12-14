@@ -531,6 +531,7 @@ class StateSnapshotMixin(MapServiceBase):
         self,
         *,
         rid: str,
+        world_id: str | None = None,
         is_group: bool,
         companion_snapshot: Mapping[str, Any] | None = None,
         weather: WeatherInfo | Mapping[str, Any] | None = None,
@@ -579,7 +580,7 @@ class StateSnapshotMixin(MapServiceBase):
         cottage_room_sync: dict[str, Any] | None = None
         try:
             sync_doc = self.build_room_sync_payload(
-                role_id=rid,
+                role_id=rid, world_id=world_id,
                 companion_snapshot=comp,
                 weather_override=weather,
             )
@@ -691,7 +692,7 @@ class StateSnapshotMixin(MapServiceBase):
 
         def _assemble_bootstrap_sync() -> dict[str, Any]:
             stage2 = self._extract_stage2_fields(
-                rid=rid,
+                rid=rid, world_id=world.world_id,
                 is_group=is_group,
                 companion_snapshot=comp_snap,
                 weather=snapshot.weather,
@@ -863,7 +864,7 @@ class StateSnapshotMixin(MapServiceBase):
 
         def _assemble_state_sync() -> dict[str, Any]:
             stage2 = self._extract_stage2_fields(
-                rid=rid,
+                rid=rid, world_id=world.world_id,
                 is_group=is_group,
                 companion_snapshot=comp_snap,
                 weather=snapshot.weather,

@@ -373,8 +373,9 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(doc["schema"], ROOM_SYNC_SCHEMA)
         self.assertEqual(doc["origin"], "map_companion")
         self.assertEqual(doc["decor_style"], "cabin")
-        self.assertIn("window", doc)
-        self.assertEqual(doc["wardrobe"]["outfit_id"], "outfit_2026_12_04")
+        self.assertIn("window", push_res["room_sync"])
+        self.assertEqual(push_res["room_sync"]["wardrobe"]["outfit_id"], "outfit_2026_12_04")
+        self.assertFalse({"window", "wardrobe", "travel_frame", "furniture", "room_layout"}.intersection(doc))
 
         # Inbound echo from map_companion is skipped cleanly
         echo = await self.svc.apply_room_sync(doc)
@@ -391,6 +392,7 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
             {
                 "schema": ROOM_SYNC_SCHEMA,
                 "origin": "private_companion",
+                "revision": 1,
                 "decor_style": "loft",
                 "window": {
                     "weather_code": "rain",
@@ -411,6 +413,8 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(inbound["style_changed"])
         home_sp_after = self.svc.storage.get_indoor_space(home_sp_before.space_id)
         self.assertEqual(home_sp_after.house_style, "loft")
+        self.assertEqual(home_sp_after.lighting, home_sp_before.lighting)
+        self.assertEqual(home_sp_after.layout_rev, home_sp_before.layout_rev + 1)
         self.assertEqual(len(home_sp_after.rooms), room_count_before)
 
         # /api/state surfaces daily_outfit, last_dream, body_clock, cottage_room_sync in private scope
@@ -439,7 +443,7 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
         frame = self.svc.build_room_sync_payload(role_id=rid)["travel_frame"]
         self.assertEqual(frame["captured_at"], pin.taken_at)
         self.assertEqual(frame["place_name"], place.name)
-        self.svc._room_sync_by_role[rid] = {"travel_frame": frame}
+        self.svc._room_sync_by_role = {rid: {"travel_frame": frame}}
         with patch.object(self.svc.storage, "list_travel_album", side_effect=AssertionError) as album:
             for public in (
                 await self.svc.get_bootstrap(scope="group"), await self.svc.get_state(scope="group"),
@@ -450,6 +454,43 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
             album.assert_not_called()
         self.svc.delete_photo_pin(pin.pin_id, role_id=rid, world_id=world.world_id)
         self.assertNotIn("owner-only", json.dumps(self.svc.build_room_sync_payload(role_id=rid)))
+
+    async def test_cottage_needs_new_revision_ignores_echo_and_sends_style_only(self) -> None:
+        from bridges.companion_bridge import CompanionBridge, normalize_room_sync_payload
+
+        svc = self.svc
+        bridge = CompanionBridge(svc)
+        rid, world, _, place = svc.resolve_active_context()
+        stored = svc.storage.get_indoor_space(place.indoor_space_id)
+        received = []
+        svc.attach_hooks(room_sync_fn=lambda item: received.append(item) or {"synced": False})
+        request = {"schema": ROOM_SYNC_SCHEMA, "role_id": rid, "world_id": world.world_id,
+                   "space_id": stored.space_id, "origin": "private_companion", "decor_style": "cabin",
+                   "revision": 8, "window": {"lighting": {"brightness": 0.27, "lamps_on": False}},
+                   "travel_frame": {}, "wardrobe": {}}
+        doc = normalize_room_sync_payload(request)
+        self.assertEqual(doc["window"]["lighting"]["brightness"], 0.27)
+        self.assertFalse(doc["window"]["lighting"]["lamps_on"])
+        self.assertEqual(doc["travel_frame"], {})
+        self.assertEqual(doc["revision"], 8)
+        svc.config["sync_cottage_house_style"] = False
+        self.assertFalse((await bridge.on_room_sync(request))["accepted"])
+        self.assertFalse((await svc.apply_room_sync(request))["applied"])
+        self.assertEqual((await svc.push_room_sync(decor_style="cabin"))["sync_status"], "local")
+        self.assertEqual(received, [])
+        self.assertEqual(svc.storage.get_indoor_space(stored.space_id).layout_rev, stored.layout_rev)
+        svc.config["sync_cottage_house_style"] = True
+        self.assertTrue((await bridge.on_room_sync(request))["applied"])
+        for patch in ({"revision": 7}, {"revision": 8}, {"revision": None}, {"origin": "map_companion"},
+                      {"space_id": "gone", "revision": 9}):
+            self.assertFalse((await bridge.on_room_sync({**request, **patch}))["applied"])
+        after = svc.storage.get_indoor_space(stored.space_id)
+        self.assertEqual(after.layout_rev, stored.layout_rev + 1)
+        self.assertEqual(after.lighting, stored.lighting)
+        self.assertTrue(svc.storage.get_indoor_revision(stored.space_id, after.layout_rev))
+        self.assertEqual((await svc.push_room_sync(decor_style="loft"))["sync_status"], "pending")
+        self.assertEqual(len(received), 1)
+        self.assertFalse({"wardrobe", "travel_frame", "lighting", "window", "room_layout"}.intersection(received[0]))
 
     async def test_stage2_bridge_to_service_spatial_and_room_sync_roundtrip(self) -> None:
         from bridges.companion_bridge import CompanionBridge
@@ -485,6 +526,7 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
             {
                 "schema": ROOM_SYNC_SCHEMA,
                 "origin": "private_companion",
+                "revision": 1,
                 "decor_style": "washitsu",
                 "window": {"weather_code": "snow", "weather_label": "细雪", "solar_phase": "evening"},
             }

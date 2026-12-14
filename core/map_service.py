@@ -355,7 +355,6 @@ class MapCompanionService(
         self._routine_embed_fn: Callable[..., Any] | None = None
         self._spatial_activities: dict[ScopeKey, dict[str, Any]] = {}
         self._reality_care_by_scope: dict[ScopeKey, dict[str, Any]] = {}
-        self._room_sync_by_role: dict[str, dict[str, Any]] = {}
 
         # WebSocket subscribers: set of async callbacks ``(event_type, data) -> Awaitable[None]``
         self._ws_subscribers: set[Callable[[str, dict[str, Any]], Awaitable[None]]] = set()

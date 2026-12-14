@@ -557,13 +557,13 @@ async def test_companion_bridge_plan_a_full_seam_parity() -> None:
         }
         assert await bridge.push_room_sync(sync_payload) is True
         assert host.layout["houseStyle"] == "washitsu"
-        assert host.room_sync_state["window"]["weather_code"] == "clear"
+        assert not {"window", "wardrobe", "travel_frame"}.intersection(host.room_sync_state)
 
         # Pull room sync back from Plan-A host
         pulled_sync = bridge.pull_room_sync(user_id="u_owner_42", role_id="role_alpha")
         assert pulled_sync is not None
         assert pulled_sync["decor_style"] == "washitsu"
-        assert pulled_sync["travel_frame"]["place_name"] == "咖啡馆"
+        assert not pulled_sync["travel_frame"]
 
         # Outbound presence notification + autonomous photo moment + active photo delivery
         assert await bridge.notify_host_presence_interaction(
@@ -639,6 +639,7 @@ async def test_companion_bridge_inbound_room_sync_and_spatial_interactions() -> 
             "role_id": "r1",
             "user_id": "u1",
             "origin": "private_companion",
+            "revision": 1,
             "decor_style": "cabin",
             "window": {"weather_code": "snow", "solar_phase": "dusk"},
             "wardrobe": {"outfit_id": "coat_02", "label": "格纹大衣"},

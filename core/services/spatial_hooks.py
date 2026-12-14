@@ -20,10 +20,8 @@ from typing import Any
 
 from .. import diagnostics
 from ..coord_transform import haversine_km
-from ..indoor_3d_schema import normalize_house_style
 from ..presence_fsm import DEFAULT_CO_PRESENT_TTL_MINUTES, compute_co_present_expires_at
 from ..room_sync import (
-    ROOM_SYNC_SCHEMA,
     build_room_sync_payload as codec_build_room_sync_payload,
     normalize_room_sync_payload,
 )
@@ -34,6 +32,7 @@ from ..spatial_interaction import (
     normalize_presence_interaction,
     resolve_spatial_room,
 )
+from ..world_editor import primary_home
 from ..world_models import IndoorSpace, PlaceMemory, PlaceNode, new_id, utc_now_iso
 from .base import MapServiceBase
 from .role_scope import current_scope, role_scoped
@@ -51,17 +50,17 @@ class SpatialHooksMixin(MapServiceBase):
     """Structured native-extension spatial hooks & ``companion.room-sync.v1`` orchestration."""
 
     def _find_home_indoor_space(self, world_id: str, fallback_place: PlaceNode) -> tuple[IndoorSpace | None, PlaceNode]:
-        """Resolve the primary home indoor space (falling back to the current place's space)."""
+        """Only the home linked in both directions may receive a cottage style."""
+        world = self.storage.get_world(world_id)
         places = self.storage.list_places(world_id)
-        spaces = self.storage.list_indoor_spaces(world_id)
-        by_id = {s.space_id: s for s in spaces}
-        by_place = {s.place_id: s for s in spaces}
-        home_place = next((p for p in places if str(p.kind or "").lower() == "home"), fallback_place)
-        for p in (home_place, fallback_place):
-            sp = by_id.get(p.indoor_space_id or "") or by_place.get(p.place_id)
-            if sp is not None:
-                return sp, p
-        return (spaces[0], home_place) if spaces else (None, home_place)
+        selected = primary_home(world, places) if world else ""
+        home = next((p for p in places if p.place_id == selected), None)
+        if not home or not home.indoor_space_id:
+            return None, home or fallback_place
+        space = self.storage.get_indoor_space(home.indoor_space_id)
+        if not space or space.world_id != world_id or space.place_id != home.place_id:
+            return None, home
+        return space, home
 
     def _active_spatial_activity(self, role_id: str | None = None) -> dict[str, Any] | None:
         """Return active structured ``spatial_activity`` for the bound scope (or None)."""
@@ -317,6 +316,7 @@ class SpatialHooksMixin(MapServiceBase):
         self,
         *,
         role_id: str | None = None,
+        world_id: str | None = None,
         user_id: str = "",
         origin: str = "map_companion",
         decor_style: str = "",
@@ -324,7 +324,9 @@ class SpatialHooksMixin(MapServiceBase):
         weather_override: Any = None,
     ) -> dict[str, Any]:
         """Construct the canonical ``companion.room-sync.v1`` state for this role."""
-        rid, world, presence, current_place = self.resolve_active_context(role_id=role_id)
+        rid, world, presence, current_place = self.resolve_active_context(
+            role_id=role_id, world_id=world_id, auto_advance_commute=False,
+        )
         space, home_place = self._find_home_indoor_space(world.world_id, current_place)
         comp_snap = (
             dict(companion_snapshot)
@@ -360,9 +362,7 @@ class SpatialHooksMixin(MapServiceBase):
             if isinstance(weather, Mapping)
             else str(getattr(weather, "solar_phase", "") or "")
         )
-        cached = self._room_sync_by_role.get(rid) or {}
-
-        wardrobe = comp_snap.get("daily_outfit") or cached.get("wardrobe") or {}
+        wardrobe = comp_snap.get("daily_outfit") or {}
         travel_frame: dict[str, Any] = {}
         try:
             album_entries, _ = self.storage.list_travel_album(
@@ -399,108 +399,109 @@ class SpatialHooksMixin(MapServiceBase):
             user_id=eff_uid,
             origin=origin,
             space=space,
-            decor_style=decor_style or str(cached.get("decor_style") or ""),
+            decor_style=decor_style,
             weather=weather,
             solar_phase=solar_phase,
             wardrobe=wardrobe if isinstance(wardrobe, Mapping) else {},
             travel_frame=travel_frame,
             place=home_place,
         )
-        # Refresh cached window weather so stale weather (e.g. offline snow_light) never lingers!
-        if isinstance(cached, dict) and cached and isinstance(payload.get("window"), Mapping):
-            self._room_sync_by_role[rid] = {**cached, "window": dict(payload["window"])}
+        payload.update(world_id=world.world_id, space_id=space.space_id if space else "")
         return payload
+
+    def _cottage_enabled(self) -> bool:
+        return bool(self.config.get("sync_cottage_house_style") is True
+                    and self.config.get("enable_companion_bridge") is True)
 
     @role_scoped
     async def apply_room_sync(
-        self,
-        payload: Mapping[str, Any] | None,
-        *,
-        skip_self_origin: bool = True,
+        self, payload: Mapping[str, Any] | None, *, skip_self_origin: bool = True, still_current=None,
     ) -> dict[str, Any]:
-        """Apply an inbound ``companion.room-sync.v1`` sync document non-destructively."""
+        """An authorized style update never imports album, wardrobe, lighting or station content."""
+        denied = {"ok": False, "accepted": False, "applied": False}
+        if not self._cottage_enabled():
+            return {**denied, "reason": "room_sync_disabled"}
+        if self._normalize_scope(payload) != "private":
+            return {**denied, "reason": "private_scope_required"}
         doc = normalize_room_sync_payload(payload)
         if doc is None:
-            return {"ok": False, "applied": False, "reason": "invalid_schema"}
-        if skip_self_origin and doc.get("origin") == "map_companion":
-            return {"ok": True, "applied": False, "reason": "self_origin_skipped", "room_sync": doc}
+            return {**denied, "reason": "invalid_schema"}
+        if skip_self_origin and (doc.get("origin") == "map_companion"
+                                 or doc.get("source_plugin") == "astrbot_plugin_map_companion"):
+            return {"ok": True, "applied": False, "reason": "self_origin_skipped"}
+        if not doc["revision"] or not any(key in payload for key in ("house_style", "houseStyle", "decor_style")):
+            return {**denied, "reason": "revision_required"}
 
-        rid, world, presence, current_place = self.resolve_active_context(
-            role_id=doc.get("role_id") or None,
-        )
-        space, _ = self._find_home_indoor_space(world.world_id, current_place)
-        style_changed = False
-        lighting_changed = False
+        def commit():
+            rid = self.resolve_canonical_role_id(doc.get("role_id") or self._scoped_role_id())
+            owner = self.private_owner(rid)
+            if not owner or (still_current and not still_current()):
+                return {**denied, "reason": "authorization_changed"}
+            with self.storage.transaction():
+                active = self.storage.get_presence(rid)
+                if not active or (doc.get("world_id") and active.world_id != doc["world_id"]):
+                    return {**denied, "reason": "world_changed"}
+                current = self.storage.get_place(active.world_id, active.current_place_id)
+                space, _ = self._find_home_indoor_space(active.world_id, current)
+                if not space or (doc.get("space_id") and space.space_id != doc["space_id"]):
+                    return {**denied, "reason": "home_unavailable"}
+                key = f"cottage_revision:{owner}:{rid}:{active.world_id}:{space.space_id}"
+                prior = int(self.storage.get_setting(key, 0))
+                if doc["revision"] <= prior:
+                    return {**denied, "reason": "stale_revision"}
+                style = doc["decor_style"]
+                changed = style != space.house_style
+                if changed:
+                    if not self.storage.get_indoor_revision(space.space_id, space.layout_rev):
+                        self.storage.save_indoor_revision(
+                            space_id=space.space_id, layout_rev=space.layout_rev,
+                            snapshot=space.to_dict(), summary="小屋同步前布局",
+                        )
+                    space.house_style = style
+                    space.layout_rev += 1
+                    self.storage.upsert_indoor_space(space)
+                    self.storage.save_indoor_revision(
+                        space_id=space.space_id, layout_rev=space.layout_rev,
+                        snapshot=space.to_dict(), summary="同步小屋外观",
+                    )
+                self.storage.save_setting(key, doc["revision"])
+                if not self._cottage_enabled() or self.private_owner(rid) != owner or (still_current and not still_current()):
+                    raise ValueError("小屋同步权限已变化。")
+                notice = {"role_id": rid, "world_id": active.world_id, "space_id": space.space_id,
+                          "revision": doc["revision"], "layout_rev": space.layout_rev}
+                if changed:
+                    self.storage.after_commit(lambda: self._schedule_broadcast("indoor_layout_updated", notice))
+                return {"ok": True, "accepted": True, "applied": changed, "style_changed": changed,
+                        "lighting_changed": False, "sync_status": "confirmed", **notice}
 
-        if space is not None:
-            updates: dict[str, Any] = {}
-            if doc.get("decor_style"):
-                clean_style = normalize_house_style(doc["decor_style"])
-                if clean_style and clean_style != space.house_style:
-                    updates["house_style"] = clean_style
-                    style_changed = True
-            win_light = (doc.get("window") or {}).get("lighting")
-            if isinstance(win_light, Mapping) and win_light:
-                merged_light = dict(space.lighting or {})
-                merged_light.update(dict(win_light))
-                updates["lighting"] = merged_light
-                lighting_changed = True
-            if updates:
-                self.storage.upsert_indoor_space(replace(space, **updates))
-
-        merged_cache = dict(self._room_sync_by_role.get(rid) or {})
-        for k in ("decor_style", "window", "wardrobe", "travel_frame", "updated_at", "origin"):
-            if doc.get(k):
-                merged_cache[k] = doc[k]
-        merged_cache["schema"] = ROOM_SYNC_SCHEMA
-        merged_cache["role_id"] = rid
-        self._room_sync_by_role[rid] = merged_cache
-
-        self.publish_sse_event("room_sync_updated", {"role_id": rid, "room_sync": merged_cache})
-        return {
-            "ok": True,
-            "applied": True,
-            "role_id": rid,
-            "style_changed": style_changed,
-            "lighting_changed": lighting_changed,
-            "room_sync": merged_cache,
-        }
+        return await asyncio.to_thread(commit)
 
     @role_scoped
     async def push_room_sync(
-        self,
-        *,
-        role_id: str | None = None,
-        user_id: str = "",
-        decor_style: str = "",
+        self, *, role_id: str | None = None, user_id: str = "", decor_style: str = "",
     ) -> dict[str, Any]:
-        """Build ``companion.room-sync.v1`` and push it outbound to «陪伴小屋»."""
-        payload = self.build_room_sync_payload(
-            role_id=role_id,
-            user_id=user_id,
-            origin="map_companion",
+        if not self._cottage_enabled():
+            return {"ok": True, "pushed": False, "sync_status": "local", "reason": "room_sync_disabled"}
+        payload = await asyncio.to_thread(
+            self.build_room_sync_payload, role_id=role_id, user_id=user_id, origin="map_companion",
             decor_style=decor_style,
         )
-        rid = payload["role_id"]
-        self._room_sync_by_role[rid] = dict(payload)
-
-        pushed = False
+        style = {k: payload[k] for k in ("schema", "role_id", "user_id", "origin", "decor_style", "updated_at")}
         hook = getattr(self, "_room_sync_fn", None)
-        if callable(hook):
+        fallback = getattr(self, "_cottage_style_sync_fn", None)
+        state = "local"
+        if style["decor_style"] and self._cottage_enabled() and (callable(hook) or callable(fallback)):
+            state = "pending"
             try:
-                res = hook(payload)
-                if inspect.isawaitable(res):
-                    res = await res
-                pushed = bool(res)
+                if callable(hook):
+                    receipt = hook(style)
+                else:
+                    receipt = await asyncio.to_thread(fallback, style["decor_style"], direction="push")
+                if inspect.isawaitable(receipt):
+                    receipt = await receipt
+                if receipt is True or (isinstance(receipt, Mapping) and receipt.get("synced") is True):
+                    state = "confirmed"
             except Exception as exc:
-                diagnostics.logger.debug("Outbound room_sync hook skipped: %s", type(exc).__name__)
-        elif payload.get("decor_style") and callable(getattr(self, "_cottage_style_sync_fn", None)):
-            try:
-                res = self._cottage_style_sync_fn(payload["decor_style"])
-                if inspect.isawaitable(res):
-                    res = await res
-                pushed = bool(res)
-            except Exception as exc:
-                diagnostics.logger.debug("Legacy cottage_style_sync fallback skipped: %s", type(exc).__name__)
-
-        return {"ok": True, "pushed": pushed, "room_sync": payload}
+                diagnostics.logger.debug("Cottage style not confirmed: %s", type(exc).__name__)
+        return {"ok": True, "pushed": state=="confirmed", "synced": state=="confirmed",
+                "sync_status": state, "room_sync": payload}
