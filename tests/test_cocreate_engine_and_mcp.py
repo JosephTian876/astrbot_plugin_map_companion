@@ -733,6 +733,7 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
             # WebChat client supporting UI interaction -> ViewResult
             webchat_ev = SimpleNamespace(
                 is_private_chat=lambda: True,
+                is_admin=lambda: True,
                 platform_meta=SimpleNamespace(support_ui_interaction=True),
             )
             with patch.object(plugin, "_is_chat_view_registered", return_value=True):
@@ -740,19 +741,29 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
             assert isinstance(vr, _FakeViewResult)
             assert vr.kwargs["name"] == "cocreate_proposal_card"
             assert vr.kwargs["data"]["proposal_id"] == prop_res["proposal"]["proposal_id"]
+            assert vr.kwargs["data"]["role_id"] == prop_res["role_id"]
+            assert vr.kwargs["data"]["world_id"] == prop_res["proposal"]["world_id"]
             assert "expected_revision" in vr.kwargs["data"]
 
             # QQ client (no UI interaction) -> plain text + #cocreate-proposal=<id> deep link
             qq_ev = SimpleNamespace(
                 is_private_chat=lambda: True,
+                is_admin=lambda: True,
                 platform_meta=SimpleNamespace(support_ui_interaction=False),
             )
             txt = plugin._build_proposal_tool_response(qq_ev, prop_res)
             assert isinstance(txt, str)
             assert f"#cocreate-proposal={prop_res['proposal']['proposal_id']}" in txt
+            assert f"&role_id={prop_res['role_id']}&world_id={prop_res['world_id']}" in txt
 
             # 3. Group-scope tool invocation blocked 100%
             grp_ev = SimpleNamespace(is_private_chat=lambda: False, get_group_id=lambda: "grp_123")
+            plugin.web_server = SimpleNamespace(bound_port=80)
+            with patch.object(plugin.web_server, "issue_one_time_entry_url", create=True) as issue:
+                for denied in (grp_ev, SimpleNamespace(is_private_chat=lambda: True), None):
+                    result = plugin._build_proposal_tool_response(denied, prop_res)
+                    assert "私人窗口" in result and prop_res["proposal"]["proposal_id"] not in result
+                issue.assert_not_called()
             grp_tool_out = await plugin.map_cocreate_draft(grp_ev, action="propose", domain="theme", patch_json="{}")
             assert "私聊" in str(grp_tool_out) or "关闭" in str(grp_tool_out)
         finally:

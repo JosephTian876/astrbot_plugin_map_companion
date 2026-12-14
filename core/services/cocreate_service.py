@@ -179,7 +179,7 @@ class CoCreateServiceMixin:
         world_id: str | None = None,
     ) -> dict[str, Any]:
         with self._cocreate_world(role_id, world_id) as (rid, world):
-            return self.cocreate.submit_draft(
+            result = self.cocreate.submit_draft(
                 world.world_id,
                 domain,
                 patch,
@@ -191,6 +191,7 @@ class CoCreateServiceMixin:
                 scope=scope,
                 active_session=self.is_cobuild_session_active(rid, world.world_id),
             )
+            return {**result, "role_id": rid, "world_id": world.world_id}
 
     @role_scoped
     def list_cocreate_proposals(

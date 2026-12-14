@@ -23,6 +23,7 @@ import types
 from collections.abc import Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent
 if __package__:
@@ -1844,11 +1845,17 @@ class MapCompanionPlugin(Star):
 
     def _build_proposal_tool_response(self, event: Any, res: Mapping[str, Any]) -> Any:
         """Return AstrBot 4.30 native ViewResult card on UI-capable hosts, or crisp text+deeplink on QQ."""
+        if self._resolve_access_scope(event) != "private":
+            return "请在已授权的私人窗口查看共创提案。"
         prop = res.get("proposal") if isinstance(res.get("proposal"), Mapping) else None
         if not prop:
             return str(res.get("message") or json.dumps(res, ensure_ascii=False, separators=(",", ":")))
 
         prop_id = str(prop.get("proposal_id") or "")
+        role_id = str(res.get("role_id") or "")
+        world_id = str(prop.get("world_id") or "")
+        if not role_id or not world_id or world_id != res.get("world_id"):
+            return "提案所属角色或世界已变化，请重新打开地图查看。"
         base_rev = int(prop.get("base_rev") or 1)
         title = str(prop.get("title") or "地图共创试穿提案")
         summary = str(prop.get("summary") or "")
@@ -1859,7 +1866,8 @@ class MapCompanionPlugin(Star):
                 base_url = ws.issue_one_time_entry_url()
             except Exception:
                 base_url = str(getattr(ws, "base_url", "") or "")
-        preview_link = f"{base_url}#cocreate-proposal={prop_id}" if base_url else f"#cocreate-proposal={prop_id}"
+        fragment = urlencode({"cocreate-proposal": prop_id, "role_id": role_id, "world_id": world_id})
+        preview_link = f"{base_url}#{fragment}"
         fallback_text = (
             f"已生成共创试穿提案「{title}」（proposal_id={prop_id}，base_rev={base_rev}）：{summary}。"
             f"点开陪伴地图即可实时试穿预览并一键采纳、再柔和点或取消：{preview_link}"
@@ -1876,6 +1884,8 @@ class MapCompanionPlugin(Star):
                     text=fallback_text,
                     data={
                         "proposal_id": prop_id,
+                        "role_id": role_id,
+                        "world_id": world_id,
                         "expected_revision": max(1, base_rev),
                         "domain": str(prop.get("domain") or ""),
                         "title": title,
