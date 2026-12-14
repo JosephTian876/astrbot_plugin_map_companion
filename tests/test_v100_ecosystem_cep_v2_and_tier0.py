@@ -35,6 +35,80 @@ def _make_service(tmp_path: Path) -> MapCompanionService:
 
 
 @pytest.mark.asyncio
+async def test_window_notifications_refresh_one_slot_and_discard_revoked_candidates(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from bridges.extension_window import COMPANION_ID
+    from core.world_models import ProactiveCandidate
+
+    svc = _make_service(tmp_path)
+    rid, world, _, place = svc.resolve_active_context()
+    callbacks, writes, events = [], [], []
+    grant = dict(
+        ok=True, user_id="owner", role_id="role-live", window_id="window", account_id="account",
+        platform="qq", session_id="qq:FriendMessage:bound", owner_bot_id="owner-bot", persona_id="persona",
+        authorization_version="one", capabilities=["external_state.write", "role_activities.read", "proactive.signal"],
+    )
+
+    def publish(*args, **kwargs):
+        writes.append(kwargs)
+        return {"ok": True, "token": "only-this-row"}
+
+    methods = ["get_extension_target", "register_extension", "put_external_state",
+               "list_role_activities", "push_extension_mobile_event"]
+    api = SimpleNamespace(
+        capabilities=lambda: {"cep_v2_primitives": methods},
+        register_extension=lambda *args, **kw: "secret",
+        unregister_extension=lambda *args, **kw: True,
+        get_extension_target=lambda **kw: dict(grant),
+        register_context_provider=lambda *args, **kw: callbacks.append(kw) or "provider",
+        unregister_context_provider=lambda *args, **kw: True,
+        put_external_state=publish,
+        list_role_activities=lambda **kw: {"ok": True, "role_id": grant["role_id"], "window_id": grant["window_id"],
+            "activities": [{"activity_id": "activity", "state": "active", "description": "private marker"}]},
+        push_extension_mobile_event=lambda **kw: events.append(kw["payload"]) or {"ok": True, "scheduled": 1},
+    )
+    star = SimpleNamespace(name=COMPANION_ID, activated=True, star_cls=SimpleNamespace(extension_api=api))
+    bridge = CompanionBridge(svc, plugin=object(), astrbot_context=SimpleNamespace(get_registered_star=lambda name: star))
+    svc.attach_hooks(private_chat_binding_fn=bridge.get_private_chat_binding)
+    context = {"role_id": grant["role_id"], "window_id": "window", "user_id": "owner"}
+    try:
+        assert bridge.try_register() and bridge.try_register()
+        assert len(callbacks) == len(writes) == 1
+        assert bridge.host_handles_context_injection
+        assert callbacks[0]["get_context"](context) is None
+        bridge.refresh_authorized_window()
+        assert len(writes) == 1
+        version, expiry, token = bridge._state_leases["window"]
+        bridge._state_leases["window"] = (version, expiry - 901, token)
+        bridge.refresh_authorized_window()
+        assert len(writes) == 2 and writes[-1]["token"] == token
+        assert callbacks[0]["get_context"](context) is None
+        assert bridge.push_mobile_event("memory_added", {"world_id": world.world_id, "role_id": rid, "text": "private marker"}) == 1
+        assert set(events[0]) == {"event_id", "world_id", "role_id", "kind", "revision", "scope"}
+        state = await svc.get_state()
+        assert state["companion_permissions"]["granted"] == sorted(grant["capabilities"])
+        assert state["role_activities"] == [{"activity_id": "activity", "state": "active"}]
+        assert not (await svc.get_state(scope="group"))["role_activities"]
+        expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+        svc.storage.add_proactive_candidate(ProactiveCandidate(
+            "real-event", rid, "first_visit", "title", "summary", place.place_id, expires_at=expires,
+        ))
+        poll = callbacks[0]["poll_proactive"]
+        result = poll(context)
+        assert result[0]["signal_id"] == "real-event" and result[0]["expires_at"] == expires
+        assert not poll({**context, "window_id": "different"})
+        grant.update(authorization_version="two", capabilities=["role_activities.read"])
+        assert not poll(context) and not bridge.host_handles_context_injection
+        assert not bridge.push_mobile_event("memory_added", {"world_id": world.world_id, "role_id": rid})
+        assert not (await svc.get_state())["role_activities"]
+        bridge.unregister()
+        assert not poll(context)
+    finally:
+        bridge.unregister()
+        svc.close()
+
+
+@pytest.mark.asyncio
 async def test_async_readonly_role_is_scoped_coalesced_and_retired_on_reload(tmp_path: Path) -> None:
     from core.services.role_scope import bind_memory_target
 

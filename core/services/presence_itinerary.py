@@ -597,7 +597,7 @@ class PresenceItineraryMixin(MapServiceBase):
                         origin_place=current_place,
                     )
                     if cand is not None:
-                        self.storage.add_proactive_candidate(cand)
+                        self.storage.add_proactive_candidate(cand, world_id=world.world_id)
                 except Exception:
                     pass
                 return self.get_itinerary(role_id=rid, world_id=world.world_id)

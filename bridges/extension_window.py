@@ -17,6 +17,7 @@ MEMORY_ID = "astrbot_plugin_memory_companion"
 # The host verifies the actual Star instance and grants each data capability independently.
 _PERMISSIONS = {
     "put_external_state": "external_state.write",
+    "push_extension_mobile_event": "external_state.write",
     "clear_external_state": "external_state.write",
     "list_external_states": "external_state.read",
     "get_role_public_identity": "role_identity.read",
@@ -94,7 +95,6 @@ class ExtensionWindow:
         self._primary_role = primary_role
         self._token = ""
         self._closed = False
-        self._started = False
         self._methods: frozenset[str] = frozenset()
         self._requested: frozenset[str] = frozenset()
         self._register(plugin)
@@ -122,7 +122,6 @@ class ExtensionWindow:
             diagnostics.logger.warning(
                 "Map window registration unavailable: %s", type(exc).__name__
             )
-        self._started = bool(self._token)
 
     def is_active(self) -> bool:
         return not self._closed and self._active()
@@ -130,9 +129,93 @@ class ExtensionWindow:
     def matches(self, api: Any) -> bool:
         return self._api is api
 
+    def permissions(self, role_id: str = "") -> dict[str, Any]:
+        grant = self.target(role_id=role_id)
+        allowed = set(grant.get("capabilities") or ())
+        return {
+            "bound": grant["ok"],
+            "reason": grant.get("reason", ""),
+            "granted": sorted(allowed),
+            "pending": sorted(self._requested - allowed),
+            "unavailable": sorted(_REQUESTED - self._requested),
+        }
+
+    def callback_target(self, request: Any, capability: str) -> dict[str, Any] | None:
+        """Correlate the event with its origin. A default role is never proof of a user."""
+        raw = request if isinstance(request, Mapping) else {}
+        nested = raw.get("payload")
+        event = nested if isinstance(nested, Mapping) else {}
+        context = raw.get("context") or request
+        scope = getattr(context, "scope", None)
+        kind = getattr(getattr(scope, "kind", None), "value", None)
+        role = getattr(getattr(context, "role_binding", None), "role", None)
+        if kind == "group" or any(
+            source.get("scope_kind") == "group"
+            or source.get("scope") == "group"
+            or source.get("group_id")
+            for source in (raw, event)
+        ):
+            return None
+        actual = {
+            "window_id": getattr(context, "key", None),
+            "role_id": getattr(role, "subject_id", None),
+            "user_id": getattr(scope, "native_scope_id", None),
+            "account_id": getattr(scope, "account_id", None),
+        }
+        values = {k: raw.get(k) or event.get(k) or actual.get(k) for k in _TARGET}
+        if not values["window_id"] and not all(
+            values[k] for k in ("role_id", "user_id", "account_id")
+        ):
+            return None
+        grant = self.target(
+            role_id=values["role_id"] or "", user_id=values["user_id"] or ""
+        )
+        if not grant.get("ok") or capability not in grant["capabilities"]:
+            return None
+        if any(
+            source.get(k) and source[k] != grant[k]
+            for k in _TARGET
+            for source in (actual, raw, event)
+        ):
+            return None
+        return grant
+
+    def activities(self, role_id: str = "") -> list[dict[str, Any]]:
+        grant = self.target(role_id=role_id)
+        if not grant["ok"] or "role_activities.read" not in grant["capabilities"]:
+            return []
+        if "list_role_activities" not in self._methods:
+            return []
+        result = self.list_role_activities(
+            limit=32,
+            role_id=role_id,
+            authorization_version=grant["authorization_version"],
+        )
+        if (
+            not isinstance(result, Mapping)
+            or not result.get("ok")
+            or any(result.get(k) != grant[k] for k in ("window_id", "role_id"))
+            or not isinstance(result.get("activities"), list)
+        ):
+            return []
+        fields = (
+            "activity_id",
+            "revision",
+            "started_at",
+            "updated_at",
+            "kind",
+            "state",
+            "withdrawn",
+        )
+        return [
+            {k: item[k] for k in fields if isinstance(item.get(k), (str, int, bool))}
+            for item in result["activities"][:32]
+            if isinstance(item, Mapping) and item.get("activity_id")
+        ]
+
     @property
     def registered(self) -> bool:
-        return self._started and not self._closed and bool(self._token)
+        return not self._closed and bool(self._token)
 
     def close(self) -> bool:
         token, self._token = self._token, ""

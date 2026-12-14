@@ -1061,6 +1061,7 @@ class MapCompanionPlugin(Star):
                 miss_streak = 0
                 if self.companion_bridge.cep_v1_active:
                     try:
+                        await asyncio.to_thread(self.companion_bridge.refresh_authorized_window)
                         await asyncio.to_thread(
                             self.companion_bridge.reconcile_from_host_snapshot,
                             force=False,

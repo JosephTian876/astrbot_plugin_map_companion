@@ -340,7 +340,7 @@ class StateSnapshotMixin(MapServiceBase):
                     role_id=world.role_id, event_type="weather_shift", place=place, weather=weather,
                 )
                 if candidate is not None:
-                    self.storage.add_proactive_candidate(candidate)
+                    self.storage.add_proactive_candidate(candidate, world_id=world.world_id)
             self._last_weather_codes[key] = (weather.fetched_at, weather.code)
 
     def _build_timeline(self, world: World, presence: PresenceState, *, include_private: bool = True) -> dict[str, Any]:
@@ -737,6 +737,9 @@ class StateSnapshotMixin(MapServiceBase):
             places_payload = self._serialize_places_with_wishlist(
                 world.world_id, rid, places=places, wishlist_items=wishlist_items, is_group=is_group
             )
+            binding = {} if is_group else self._private_chat_binding_info()
+            permissions = binding.pop("permissions", None)
+            role_activities = binding.pop("activities", [])
             return {
                 "transfer_version": 0 if is_group else 1,
                 "world": public_world(world.to_dict()) if is_group else world.to_dict(),
@@ -776,7 +779,9 @@ class StateSnapshotMixin(MapServiceBase):
                     "has_persona": bool(role_prof["persona"]),
                     "city": role_prof["city"],
                 },
-                "private_chat_binding": None if is_group else self._private_chat_binding_info(),
+                "private_chat_binding": None if is_group else binding,
+                "companion_permissions": permissions,
+                "role_activities": role_activities,
                 "avatar": None if is_group else self._avatar_meta(role_id=world.role_id, role_name=world.role_name),
                 "user_avatar_mode": self._user_avatar_mode(),
                 "user_avatar_url": "" if is_group else str(self._user_avatar_meta().get("user_avatar_url") or ""),
@@ -868,6 +873,9 @@ class StateSnapshotMixin(MapServiceBase):
             places_payload = self._serialize_places_with_wishlist(
                 world.world_id, rid, places=places, wishlist_items=wishlist_items, is_group=is_group
             )
+            binding = {} if is_group else self._private_chat_binding_info()
+            permissions = binding.pop("permissions", None)
+            role_activities = binding.pop("activities", [])
             return {
                 "world": public_world(world.to_dict()) if is_group else world.to_dict(),
                 "places": [public_place(p) for p in places_payload] if is_group else places_payload,
@@ -888,7 +896,9 @@ class StateSnapshotMixin(MapServiceBase):
                 "quota": self.geo_gateway.get_quota_status(),
                 "timeline": self._build_timeline(world, presence, include_private=not is_group),
                 "companion_connected": bool(self._companion_connected_fn()),
-                "private_chat_binding": None if is_group else self._private_chat_binding_info(),
+                "private_chat_binding": None if is_group else binding,
+                "companion_permissions": permissions,
+                "role_activities": role_activities,
                 "avatar": None if is_group else self._avatar_meta(role_id=world.role_id, role_name=world.role_name),
                 "user_avatar_mode": self._user_avatar_mode(),
                 "user_avatar_url": "" if is_group else str((user_av or {}).get("user_avatar_url") or ""),

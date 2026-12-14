@@ -38,6 +38,7 @@ def project_role(
         None,
         "",
         "companion.role-context-snapshot.v1",
+        "companion.snapshot.v1",
         "companion.readonly-context.v1",
     ):
         return {}

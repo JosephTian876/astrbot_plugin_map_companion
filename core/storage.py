@@ -71,7 +71,7 @@ PRE_SPLIT_BACKUP_SUFFIX = ".pre_split.bak"
 CACHE_TABLES: tuple[str, ...] = ("tile_cache", "route_cache")
 # Per-role state tables that gained a ``role_id TEXT NOT NULL DEFAULT ''`` column in Plan-A M2.
 ROLE_SCOPED_MIGRATED_TABLES: tuple[str, ...] = ("travel_album", "ui_prefs")
-PRIVATE_TABLES = ("photo_pins", "place_memories", "scene_messages", "art_jobs", "travel_album")
+PRIVATE_TABLES = ("photo_pins", "place_memories", "scene_messages", "art_jobs", "travel_album", "proactive_candidates")
 
 # Legacy commute postcard caption pattern (v3.4.0 idempotent backfill)
 _LEGACY_COMMUTE_CAPTION_RE = re.compile(r"^(.+?)前往(.+?)(?:\s*·\s*.*)?$")
@@ -337,6 +337,8 @@ CREATE TABLE IF NOT EXISTS quota_ledger (
 );
 
 CREATE TABLE IF NOT EXISTS proactive_candidates (
+    owner_key TEXT NOT NULL DEFAULT '',
+    world_id TEXT NOT NULL DEFAULT '',
     candidate_id TEXT PRIMARY KEY,
     role_id TEXT NOT NULL,
     source_owner TEXT NOT NULL DEFAULT 'map.journey',
@@ -1056,6 +1058,8 @@ class MapStorage:
         with self.transaction():
             for table in missing:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN owner_key TEXT NOT NULL DEFAULT ''")
+                if table == "proactive_candidates":
+                    self._conn.execute("ALTER TABLE proactive_candidates ADD COLUMN world_id TEXT NOT NULL DEFAULT ''")
 
     def _require_owner(self, role_id: str | None) -> str:
         key = self.private_owner(role_id)
@@ -2641,15 +2645,19 @@ class MapStorage:
         ]
 
     # ---------------------------------------------------- Proactive Candidates
-    def add_proactive_candidate(self, cand: ProactiveCandidate) -> ProactiveCandidate:
+    def add_proactive_candidate(self, cand: ProactiveCandidate, *, world_id: str = "") -> ProactiveCandidate:
         with self._lock:
+            owner = self.private_owner(cand.role_id)
+            presence = self.get_presence(cand.role_id)
+            if not owner or not presence:
+                return cand
             self._conn.execute(
                 """
-                INSERT OR REPLACE INTO proactive_candidates (
+                INSERT OR IGNORE INTO proactive_candidates (
                     candidate_id, role_id, source_owner, thought_origin, event_type,
                     title, detail, note, place_id, occurred_at, expires_at,
-                    resonance_score, consumed
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    resonance_score, consumed, owner_key, world_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cand.candidate_id,
@@ -2665,6 +2673,8 @@ class MapStorage:
                     cand.expires_at,
                     float(cand.resonance_score),
                     1 if cand.consumed else 0,
+                    owner,
+                    world_id or presence.world_id,
                 ),
             )
         return cand
@@ -2678,8 +2688,11 @@ class MapStorage:
         mark_consumed: bool = False,
     ) -> list[ProactiveCandidate]:
         now_iso = utc_now_iso()
-        clauses = ["role_id=?", "consumed=0", "(expires_at='' OR expires_at >= ?)"]
-        params: list[Any] = [role_id, now_iso]
+        presence = self.get_presence(role_id)
+        if not presence:
+            return []
+        clauses = ["role_id=?", "owner_key=?", "world_id=?", "consumed=0", "(expires_at='' OR expires_at > ?)"]
+        params: list[Any] = [role_id, self.private_owner(role_id), presence.world_id, now_iso]
         if since:
             clauses.append("occurred_at >= ?")
             params.append(since)

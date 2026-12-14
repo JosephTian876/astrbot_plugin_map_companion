@@ -17,6 +17,7 @@ import base64
 import copy
 import hashlib
 import inspect
+import functools
 import json
 import re
 import time
@@ -548,6 +549,8 @@ class CompanionBridge:
         self._reader: RoleReader | None = None
         self._connection_lock = threading.RLock()
         self._window_keys: dict[str, tuple[Any, ...]] = {}
+        self._state_leases: dict[str, tuple[str, float, str]] = {}
+        self._activity_summaries: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self._globe_telemetry_cache: dict[tuple[str, str], tuple[float, int, dict[str, Any]]] = {}
         self._globe_telemetry_ttl_s: float = 20.0
         self._globe_refresh_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
@@ -708,6 +711,8 @@ class CompanionBridge:
             self._resolved_user_id = ""
             self._resolved_role_id = ""
             self._last_synced_schedule_sig.clear()
+            self._state_leases.clear()
+            self._activity_summaries.clear()
             self._last_reconcile_mono = 0.0
             invalidator = getattr(self.service, "_memory_cache_invalidator", None)
             if callable(invalidator):
@@ -761,6 +766,12 @@ class CompanionBridge:
     @property
     def host_handles_context_injection(self) -> bool:
         """True ONLY when the connected host injects map context (False in Tier-0 vanilla readonly mode)."""
+        if isinstance(self._host_api, ExtensionWindow):
+            grant = self._window_target()
+            return bool(
+                grant and "external_state.write" in grant["capabilities"]
+                and (self._state_current(grant) or self._cep_context_token)
+            )
         return bool(
             self.is_connected
             and (self._cep_context_token or self._cep_v2_state_active or self._registration_id)
@@ -888,6 +899,52 @@ class CompanionBridge:
         }
 
     # -------------------------------------------------- Hook 2: Registration
+    def _guard_listener(self, api: Any, fn: Callable[..., Any], capability: str) -> Callable[..., Any]:
+        """An old subscription cannot become active again just because a new host is live."""
+        generation = self._host_generation
+
+        @functools.wraps(fn)
+        def guarded(*args: Any, **kwargs: Any) -> Any:
+            if generation != self._host_generation or self._host_api is not api or not self.is_connected:
+                return None
+            if isinstance(api, ExtensionWindow):
+                request = args[0] if args else kwargs.get("request") or kwargs.get("payload")
+                if kwargs.get("scope") == "group" and fn in (self._get_cep_context, self._get_cep_visual_brief):
+                    return fn(*args, **kwargs)
+                grant = api.callback_target(request, capability)
+                if not grant:
+                    return None
+                if fn == self._get_cep_context and self._state_current(grant):
+                    return None
+            return fn(*args, **kwargs)
+
+        return guarded
+
+    def _state_current(self, grant: Mapping[str, Any], *, renew_in: float = 0.0) -> bool:
+        lease = self._state_leases.get(grant["window_id"])
+        return bool(
+            lease and lease[0] == grant["authorization_version"]
+            and lease[1] > time.monotonic() + renew_in
+        )
+
+    def refresh_authorized_window(self, *, role_id: str = "") -> None:
+        """Renew only an authorized state slot and refresh metadata without replaying events."""
+        api = self._available_api()
+        if not isinstance(api, ExtensionWindow):
+            return
+        grant = self._window_target(role_id=role_id)
+        if not grant:
+            return
+        if "external_state.write" in grant["capabilities"] and not self._state_current(grant, renew_in=120):
+            self.sync_cep_v2_external_state(role_id=role_id)
+        if "role_activities.read" in grant["capabilities"]:
+            try:
+                rows = api.activities(role_id)
+                if api is self._host_api and api.current(grant):
+                    self._activity_summaries[grant["window_id"]] = (grant["authorization_version"], rows)
+            except Exception as exc:
+                diagnostics.logger.debug("Role activities unavailable: %s", type(exc).__name__)
+
     def _register_cep_v1_hooks(self, caps: PeerCapabilities, plugin_obj: Any) -> bool:
         """Register 100% map-owned extensions via CEP v1 generic microkernel hooks.
 
@@ -898,7 +955,11 @@ class CompanionBridge:
         4. ``companion_whisper`` -> map-owned scene/streetview/capsule whisper router
         5. ``register_ui_extension_card`` -> cottage extension entry card
         """
-        is_active = lambda: bool(self._is_enabled_fn() and self._is_ready_fn())  # noqa: E731
+        generation = self._host_generation
+
+        def is_active():
+            return generation == self._host_generation and self._is_enabled_fn() and self._is_ready_fn()
+
         registered_any = False
 
         # Hook 1: ContextProviderRegistry
@@ -906,9 +967,9 @@ class CompanionBridge:
         if reg_ctx is not None:
             ctx_offered: dict[str, Any] = {
                 "display_name": "陪伴地图 · 世界伴侣",
-                "get_context": self._get_cep_context,
-                "get_visual_brief": self._get_cep_visual_brief,
-                "poll_proactive": self.poll_proactive_candidates,
+                "get_context": self._guard_listener(caps.owner, self._get_cep_context, "external_state.write"),
+                "get_visual_brief": self._guard_listener(caps.owner, self._get_cep_visual_brief, "external_state.write"),
+                "poll_proactive": self._guard_listener(caps.owner, self.poll_proactive_candidates, "proactive.signal"),
                 "priority": 50,
                 "is_active": is_active,
                 "timeout_seconds": 3.0,
@@ -934,7 +995,13 @@ class CompanionBridge:
                 ("media.generated", self._on_cep_media_generated),
                 ("room.state_synced", self._on_cep_room_state_synced),
             )
+            permissions = {
+                "device.context_updated": "device_context.read", "moment.created": "artifacts.read",
+                "role.state_changed": "role_context.read", "activity.interaction": "role_activities.read",
+                "media.generated": "artifacts.read", "room.state_synced": "room_state.sync",
+            }
             for topic, handler in topic_handlers:
+                handler = self._guard_listener(caps.owner, handler, permissions[topic])
                 sub_kwargs = sub_ev.filter_kwargs({"subscriber_id": PLUGIN_ID, "is_active": is_active})
                 if not sub_ev.missing_required(2, sub_kwargs):
                     try:
@@ -1014,7 +1081,7 @@ class CompanionBridge:
                     "action_label": "前往漫游",
                     "supports_theme_sync": True,
                 },
-                "get_telemetry": self._get_cep_globe_telemetry,
+                "get_telemetry": self._guard_listener(caps.owner, self._get_cep_globe_telemetry, "external_state.write"),
             }
             try:
                 if reg_card.can_call(card_spec):
@@ -1294,8 +1361,20 @@ class CompanionBridge:
         if put_fn is None:
             return {"ok": False, "reason": "cep_v2_external_state_absent"}
 
-        eff_scope = "group" if str(scope or "").strip().lower() == "group" else "private"
-        eff_uid, eff_rid = self._resolve_bound_identity(api, user_id=user_id, role_id=role_id)
+        eff_scope = "private" if scope == "private" else "group"
+        grant = None
+        token = self._cep_v2_state_token or None
+        if isinstance(api, ExtensionWindow):
+            grant = api.target(role_id=role_id, user_id=user_id)
+            if not grant["ok"]:
+                return grant
+            if eff_scope != "private" or "external_state.write" not in grant["capabilities"]:
+                return {"ok": False, "reason": "capability_denied"}
+            prior = self._state_leases.get(grant["window_id"])
+            token = prior[2] if prior and prior[0] == grant["authorization_version"] else None
+            eff_uid, eff_rid = grant["user_id"], grant["role_id"]
+        else:
+            eff_uid, eff_rid = self._resolve_bound_identity(api, user_id=user_id, role_id=role_id)
         state = self._compute_location_state({"role_id": role_id} if role_id else None, scope=eff_scope, prompt_max_tokens=95)
         snap = state["snap"]
         place = state["place"]
@@ -1317,7 +1396,7 @@ class CompanionBridge:
             "busy_hint": "soft" if snap.status in ("commuting", "in_transit") else "none",
             "usage_hints": ["chat_ambient", "daily_selfie"],
             "exclude_actions": ["image.edit", "cosplay"],
-            "revision": int(getattr(self.service, "_state_revision", 0) or 0),
+            "revision": self.service.current_state_revision(),
             "updated_at": utc_now_iso(),
         }
         offered_kwargs: dict[str, Any] = {
@@ -1326,7 +1405,8 @@ class CompanionBridge:
             "scope": eff_scope,
             "ttl_seconds": max(60, min(3600, int(ttl_seconds or 900))),
             "priority": 50,
-            "token": self._cep_v2_state_token or None,
+            "token": token,
+            **({"authorization_version": grant["authorization_version"]} if grant else {}),
         }
         call_kwargs = put_fn.filter_kwargs(offered_kwargs)
         if put_fn.missing_required(3, call_kwargs):
@@ -1337,12 +1417,21 @@ class CompanionBridge:
                 try:
                     task = asyncio.get_running_loop().create_task(res)
                     task.add_done_callback(lambda t: t.cancelled() or t.exception())
-                    res = {"ok": True, "scheduled": True}
+                    return {"ok": False, "scheduled": True, "reason": "pending"}
                 except RuntimeError:
                     discard_awaitable(res)
                     return {"ok": False, "reason": "async_requires_loop"}
             if isinstance(res, Mapping):
                 tok = str(res.get("token") or "")
+                if grant:
+                    if not _peer_result_ok(res):
+                        return {"ok": False, "reason": res.get("reason") or res.get("error") or "rejected"}
+                    if api is not self._host_api or not api.current(grant):
+                        return {"ok": False, "reason": "authorization_changed"}
+                    self._state_leases[grant["window_id"]] = (
+                        grant["authorization_version"], time.monotonic() + offered_kwargs["ttl_seconds"], tok,
+                    )
+                    return {"ok": True, "ttl_seconds": offered_kwargs["ttl_seconds"]}
                 if tok:
                     self._cep_v2_state_token = tok
                 return {"ok": _peer_result_ok(res), "result": dict(res), "payload": payload}
@@ -1352,7 +1441,7 @@ class CompanionBridge:
             return {"ok": bool(res is not False), "payload": payload}
         except Exception as exc:
             diagnostics.logger.debug("CEP v2 put_external_state failed: %s", type(exc).__name__)
-            return {"ok": False, "reason": str(exc)}
+            return {"ok": False, "reason": "host_unavailable"}
 
     def record_cep_v2_afterglow(
         self,
@@ -1589,7 +1678,9 @@ class CompanionBridge:
                 self.reconcile_from_host_snapshot(force=True)
             except Exception as exc:
                 diagnostics.logger.debug("Initial host snapshot reconciliation skipped: %s", type(exc).__name__)
-        if self._cep_v2_state_active:
+        if isinstance(api, ExtensionWindow):
+            self.refresh_authorized_window()
+        elif self._cep_v2_state_active:
             try:
                 self.sync_cep_v2_external_state(scope="private")
             except Exception as exc:
@@ -2615,7 +2706,11 @@ class CompanionBridge:
         """Return platform-agnostic private-chat binding metadata for UI badges."""
         if isinstance(self._host_api, ExtensionWindow):
             target = self._window_target()
+            permissions = self._host_api.permissions()
+            activities = self._activity_summaries.get(target["window_id"]) if target else None
+            rows = activities[1] if activities and target and activities[0] == target["authorization_version"] else []
             return {
+                "permissions": permissions, "activities": copy.deepcopy(rows),
                 "bound": bool(target), "platform_label": "私聊会话",
                 "badge_label": "已授权的私聊窗口" if target else "尚未授权私聊窗口",
             }
@@ -2678,6 +2773,8 @@ class CompanionBridge:
         self.service.update_user_device_context(None)
         self.clear_caches()
         self._window_keys.clear()
+        self._state_leases.clear()
+        self._activity_summaries.clear()
         self._reader = None
         self._resolved_user_id = ""
         self._resolved_role_id = ""
@@ -3830,6 +3927,28 @@ class CompanionBridge:
         ev = str(event_type or "").strip().lower()
         if not ev or not isinstance(data, Mapping):
             return 0
+        if isinstance(api, ExtensionWindow):
+            callback = getattr(api, "push_extension_mobile_event", None)
+            if not callable(callback):
+                return 0
+            target = self._window_target(
+                role_id=str(data.get("role_id") or ""), user_id=user_id or str(data.get("scope_user_id") or ""),
+            )
+            if not target or "external_state.write" not in target["capabilities"]:
+                return 0
+            world_id = str(data.get("world_id") or "")
+            if not world_id:
+                return 0
+            kind = {"photo_pinned": "album", "memory_added": "memory", "presence_changed": "presence",
+                    "itinerary_updated": "schedule", "world_updated": "world"}.get(ev, "layout")
+            notice = {
+                "event_id": str(data.get("event_id") or uuid4().hex),
+                "revision": int(data.get("revision") or self.service.current_state_revision()),
+                "world_id": world_id, "role_id": target["role_id"], "scope": "private", "kind": kind,
+            }
+            result = callback(event_type="ext.map.map_changed", payload=notice,
+                              role_id=target["role_id"], authorization_version=target["authorization_version"])
+            return int(result.get("scheduled") or 0) if isinstance(result, Mapping) and result.get("ok") else 0
         caps = self._peer(api)
         pusher = caps.get("push_mobile_event") if caps is not None else None
         if pusher is None:
@@ -3868,6 +3987,12 @@ class CompanionBridge:
         api = self._available_api()
         if api is None:
             return False
+        if isinstance(api, ExtensionWindow):
+            res = await asyncio.to_thread(
+                self.sync_cep_v2_external_state, role_id=str(event.get("role_id") or ""),
+                user_id=str(event.get("user_id") or ""), scope=str(event.get("scope") or "private"),
+            )
+            return res.get("ok") is True
         payload = {
             "plugin_id": PLUGIN_ID,
             **{k: v for k, v in event.items() if v is not None},
@@ -4466,17 +4591,40 @@ class CompanionBridge:
         """Poll high-resonance ``map.journey`` candidates for host proactive pool."""
         if not self._is_enabled_fn():
             return []
-        req = dict(request or {})
-        role_id = self.service.resolve_canonical_role_id(str(req.get("role_id") or "") or None)
+        req = dict(request) if isinstance(request, Mapping) else {}
+        if req.get("scope", "private") != "private" or req.get("scope_kind", "private") != "private":
+            return []
+        api = self._available_api()
+        grant = None
+        if isinstance(api, ExtensionWindow):
+            grant = api.callback_target(request, "proactive.signal")
+            if not grant:
+                return []
+            primary = api.target()
+            role_id = (
+                primary["map_role_id"] if primary.get("window_id") == grant["window_id"]
+                else self.resolve_map_role_id(grant["role_id"])
+            )
+        elif isinstance(self._host_api, ExtensionWindow):
+            return []
+        else:
+            role_id = self.service.resolve_canonical_role_id(str(req.get("role_id") or "") or None)
         since = str(req.get("since") or "").strip() or None
         limit = max(1, min(10, int(req.get("limit") or 5)))
         candidates = self.service.storage.poll_proactive_candidates(
-            role_id,
-            since=since,
-            limit=limit,
-            mark_consumed=bool(req.get("mark_consumed", False)),
+            role_id, since=since, limit=limit,
+            mark_consumed=not grant and req.get("mark_consumed") is True,
         )
-        return [c.to_dict() for c in candidates]
+        if grant and not api.current(grant):
+            return []
+        return [
+            {
+                **item.to_dict(), "signal_id": item.candidate_id,
+                "summary": " · ".join(v for v in (item.title, item.detail) if v)[:500],
+                "role_id": grant["role_id"] if grant else role_id,
+                **({"window_id": grant["window_id"], "user_id": grant["user_id"]} if grant else {}),
+            } for item in candidates if item.expires_at or not grant
+        ]
 
     # ------------------------------------- Callback (G): Presence Interaction
     def on_presence_interaction(self, event: Mapping[str, Any] | None = None) -> Any:

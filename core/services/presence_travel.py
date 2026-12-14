@@ -523,7 +523,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 duration_label=self.routing_engine.format_duration_zh(duration_min),
             )
         if cand is not None:
-            self.storage.add_proactive_candidate(cand)
+            self.storage.add_proactive_candidate(cand, world_id=world.world_id)
 
         self._schedule_host_presence_notify(
             action="itinerary_arrived" if (transit.get("is_autonomous") or itinerary_leg_id) else "travel_arrived",
