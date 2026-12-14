@@ -202,7 +202,7 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
         act = str(params.get("action") or "move").strip().lower()
         sub = _parse_params_json(params.get("params_json"))
         merged = {**sub}
-        for k in ("place_id", "room_id", "narration", "user_approved"):
+        for k in ("place_id", "place_name", "room_id", "room_name", "narration", "user_approved"):
             if params.get(k) not in (None, ""):
                 merged.setdefault(k, params[k])
         if act == "move":
@@ -251,7 +251,7 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
         if act == "pin_memory":
             return await _dispatch_tool_call(service, "map_pin_memory", merged)
         if act == "apply_template":
-            res = await service.apply_world_template({"template_id": str(merged.get("template_id") or "")})
+            res = await service.apply_world_template({"template_id": str(merged.get("template_id") or ""), "mode": "new_profile", "move_character": True})
             return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
         if act == "create_world":
             res = await service.build_world_from_prompt(merged)
@@ -339,15 +339,14 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
         }
 
     if tool_name == "map_move_to_place":
-        rid, world, _, current_place = await asyncio.to_thread(service.resolve_active_context)
-        places = await asyncio.to_thread(service.storage.list_places, world.world_id)
-        pid = str(params.get("place_id") or "").strip()
-        pname = str(params.get("place_name") or "").strip().lower()
-        target = next((p for p in places if pid and p.place_id == pid), None)
-        if target is None and pname:
-            target = next((p for p in places if p.name.strip().lower() == pname), None) or next(
-                (p for p in places if pname in p.name.strip().lower()), None
+        rid, world, _, current_place = await asyncio.to_thread(service.resolve_active_context, auto_advance_commute=False)
+        try:
+            target = await asyncio.to_thread(
+                service._resolve_place_by_id_or_name, world.world_id,
+                place_id=params.get("place_id"), place_name=params.get("place_name"), fallback=current_place,
             )
+        except ValueError as exc:
+            return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
         if target is not None and target.place_id != current_place.place_id:
             res = await service.start_travel({
                 "role_id": rid,
@@ -367,8 +366,9 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
         desired = None
         if indoor and indoor.rooms:
             desired = next((r for r in indoor.rooms if rm_id and r.room_id == rm_id), None)
-            if desired is None and rm_name:
-                desired = next((r for r in indoor.rooms if rm_name in r.name.strip().lower()), None)
+            if not rm_id and rm_name:
+                matches = [r for r in indoor.rooms if rm_name in r.name.strip().lower()]
+                desired = matches[0] if len(matches) == 1 else None
         if desired is not None:
             res = await service.presence_action({
                 "role_id": rid,

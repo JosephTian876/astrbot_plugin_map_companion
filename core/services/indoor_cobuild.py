@@ -456,10 +456,13 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         place_name: str | None = None,
     ) -> tuple[IndoorSpace, PlaceNode]:
         sid = str(space_id or "").strip()
-        space = self.storage.get_indoor_space(sid) if sid else None
-        if space is not None:
-            space = self._maybe_upgrade_legacy_archetype_space(space) or space
+        space = self.storage.require_indoor_space(sid, world_id, place_id) if sid else None
         target_place = current_place
+        if space is not None:
+            target_place = self.storage.get_place(world_id, space.place_id)
+            if target_place is None:
+                raise ValueError("该室内空间的地标已不存在。")
+            space = self._maybe_upgrade_legacy_archetype_space(space, place=target_place) or space
         if space is None and (place_id or place_name):
             found_p = self._resolve_place_by_id_or_name(
                 world_id,

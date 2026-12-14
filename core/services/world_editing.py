@@ -33,22 +33,20 @@ class WorldEditingMixin(MapServiceBase):
         pid = str(place_id or "").strip()
         if pid:
             found = self.storage.get_place(world_id, pid)
-            if found is not None:
-                return found
-        pname = str(place_name or "").strip().lower()
-        if pname:
-            clean_q = re.sub(r"\s*[\(（][^)）]*[\)）]\s*", "", pname).strip()
-            places = self.storage.list_places(world_id)
-            for p in places:
-                pn = str(p.name or "").strip().lower()
-                pb = re.sub(r"\s*[\(（][^)）]*[\)）]\s*", "", pn).strip()
-                if pname == pn or (clean_q and clean_q == pb):
-                    return p
-            for p in places:
-                pn = str(p.name or "").strip().lower()
-                if pname in pn or (clean_q and clean_q in pn):
-                    return p
-        return fallback
+            if found is None:
+                raise ValueError("目标地标已变更，请重新选择。")
+            return found
+        name = str(place_name or "").strip().casefold()
+        if not name:
+            return fallback
+        places = self.storage.list_places(world_id)
+        exact = [place for place in places if place.name.strip().casefold() == name]
+        matches = exact or [place for place in places if name in place.name.casefold()]
+        if not matches and fallback is None:
+            return None
+        if len(matches) != 1:
+            raise ValueError("没有唯一匹配的地标，请按地点编号重新选择。")
+        return matches[0]
 
     async def update_world_anchors(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Persist interactively dragged room anchors (indoor) or landmark pins (vector map)."""
@@ -95,7 +93,7 @@ class WorldEditingMixin(MapServiceBase):
 
         if target == "indoor":
             space_id = str(payload.get("space_id") or current_place.indoor_space_id or "").strip()
-            space = self.storage.get_indoor_space(space_id) if space_id else None
+            space = self.storage.require_indoor_space(space_id, world.world_id) if space_id else None
             if space is None:
                 spaces = self.storage.list_indoor_spaces(world.world_id)
                 space = spaces[0] if spaces else None
@@ -198,7 +196,7 @@ class WorldEditingMixin(MapServiceBase):
 
         if tgt == "indoor":
             sid = (space_id or current_place.indoor_space_id or "").strip()
-            space = self.storage.get_indoor_space(sid) if sid else None
+            space = self.storage.require_indoor_space(sid, world.world_id) if sid else None
             if space is None:
                 spaces = self.storage.list_indoor_spaces(world.world_id)
                 space = spaces[0] if spaces else None
@@ -414,14 +412,17 @@ class WorldEditingMixin(MapServiceBase):
     def upsert_place(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         world_id = str(payload.get("world_id") or "").strip()
         role_id_hint = payload.get("role_id")
-        if not world_id:
-            _, world, _, _ = self.resolve_active_context(role_id_hint)
-            world_id = world.world_id
+        _, world, _, _ = self.resolve_active_context(role_id_hint, world_id or None, auto_advance_commute=False)
+        world_id = world.world_id
         place_raw = payload.get("place") if isinstance(payload.get("place"), Mapping) else payload
+        if place_raw.get("world_id") and place_raw["world_id"] != world_id:
+            raise ValueError("地标与目标世界不匹配。")
         pid = str(place_raw.get("place_id") or place_raw.get("id") or "").strip()
         prev = self.storage.get_place(world_id, pid) if pid else None
         merged_raw = {**prev.to_dict(), **dict(place_raw)} if prev is not None else dict(place_raw)
         place = PlaceNode.from_dict(merged_raw, default_world_id=world_id)
+        if place.indoor_space_id and (prev is None or place.indoor_space_id != prev.indoor_space_id):
+            self.storage.require_indoor_space(place.indoor_space_id, world_id, place.place_id)
         coords_moved = prev is not None and (
             abs(float(prev.lat) - float(place.lat)) > 1e-7
             or abs(float(prev.lng) - float(place.lng)) > 1e-7

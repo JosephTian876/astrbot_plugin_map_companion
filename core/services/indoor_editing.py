@@ -74,6 +74,8 @@ class IndoorEditingMixin(MapServiceBase):
 
     def _resolve_indoor_for_place(self, world_id: str, place: PlaceNode) -> IndoorSpace | None:
         indoor = self.storage.get_indoor_space(place.indoor_space_id) if place.indoor_space_id else None
+        if indoor and (indoor.world_id != world_id or indoor.place_id != place.place_id):
+            return None
         if indoor is not None:
             return self._maybe_upgrade_legacy_archetype_space(indoor, place=place)
         # Optional mobile base (campervan / yacht / airship / touring RV) stays accessible everywhere
@@ -158,7 +160,7 @@ class IndoorEditingMixin(MapServiceBase):
 
         existing: IndoorSpace | None = None
         if target_place.indoor_space_id:
-            existing = self.storage.get_indoor_space(target_place.indoor_space_id)
+            existing = self.storage.require_indoor_space(target_place.indoor_space_id, world.world_id, target_place.place_id)
         if existing is None:
             for sp in self.storage.list_indoor_spaces(world.world_id):
                 if sp.place_id == target_place.place_id:
@@ -259,7 +261,7 @@ class IndoorEditingMixin(MapServiceBase):
                 fallback=cur_pl,
             ) or cur_pl
             existing_space = (
-                self.storage.get_indoor_space(t_place.indoor_space_id) if t_place.indoor_space_id else None
+                self.storage.require_indoor_space(t_place.indoor_space_id, w.world_id, t_place.place_id) if t_place.indoor_space_id else None
             )
             sp = design_floorplan_rooms(
                 space_name=space_name or (existing_space.name if existing_space else t_place.name),
@@ -291,7 +293,8 @@ class IndoorEditingMixin(MapServiceBase):
             return w, pres, t_place, sp
 
         world, presence, target_place, space = await asyncio.to_thread(_design_sync)
-        snap = await self._build_snapshot_async(world=world, presence=presence, place=target_place)
+        actual_place = await asyncio.to_thread(self.storage.get_place, world.world_id, presence.current_place_id)
+        snap = await self._build_snapshot_async(world=world, presence=presence, place=actual_place)
         places, all_spaces = await asyncio.to_thread(
             lambda: (self.storage.list_places(world.world_id), self.storage.list_indoor_spaces(world.world_id))
         )
@@ -335,7 +338,7 @@ class IndoorEditingMixin(MapServiceBase):
             _, w, pres, cur_pl = self.resolve_active_context(
                 payload.get("role_id"), payload.get("world_id")
             )
-            sp = self.storage.get_indoor_space(space_id) if space_id else None
+            sp = self.storage.require_indoor_space(space_id, w.world_id, place_id_req or None) if space_id else None
             if sp is None and (place_id_req or place_name_req):
                 t_place = self._resolve_place_by_id_or_name(
                     w.world_id,
@@ -722,8 +725,10 @@ class IndoorEditingMixin(MapServiceBase):
             _, w, pres, cur_pl = self.resolve_active_context(
                 payload.get("role_id"), payload.get("world_id")
             )
-            b_space = self.storage.get_indoor_space(space_id) if space_id else None
-            target_pl = cur_pl
+            b_space = self.storage.require_indoor_space(space_id, w.world_id, place_id_req or None) if space_id else None
+            target_pl = self.storage.get_place(w.world_id, b_space.place_id) if b_space else cur_pl
+            if target_pl is None:
+                raise ValueError("该室内空间的地标已不存在。")
             if b_space is None and (place_id_req or place_name_req):
                 found_pl = self._resolve_place_by_id_or_name(
                     w.world_id,
@@ -734,7 +739,7 @@ class IndoorEditingMixin(MapServiceBase):
                 if found_pl is not None:
                     target_pl = found_pl
                     if found_pl.indoor_space_id:
-                        b_space = self.storage.get_indoor_space(found_pl.indoor_space_id)
+                        b_space = self.storage.require_indoor_space(found_pl.indoor_space_id, w.world_id, found_pl.place_id)
                     if b_space is None:
                         for sp in self.storage.list_indoor_spaces(w.world_id):
                             if sp.place_id == found_pl.place_id:

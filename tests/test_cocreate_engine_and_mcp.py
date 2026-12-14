@@ -888,6 +888,14 @@ async def test_optional_stateless_mcp_zero_sdk_and_strict_auth(tmp_path: Path) -
 
         with patch.dict(sys.modules, {"mcp": None, "mcp.types": None, "mcp.server": None}):
             async with TestClient(TestServer(server_on.app)) as client:
+                from bridges.mcp_http import _dispatch_tool_call
+
+                rid, world, before, place = svc_on.resolve_active_context()
+                space = svc_on._resolve_indoor_for_place(world.world_id, place)
+                stale = {"place_id": "missing", "place_name": place.name, "room_id": space.rooms[-1].room_id}
+                for tool in ("map_room_studio", "map_move_to_place"):
+                    assert (await _dispatch_tool_call(svc_on, tool, stale))["isError"]
+                    assert svc_on.storage.get_presence(rid) == before
                 # 2a. Missing auth EVEN on loopback 127.0.0.1 -> 401
                 r_no_auth = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
                 assert r_no_auth.status == 401

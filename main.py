@@ -2534,7 +2534,7 @@ class MapCompanionPlugin(Star):
         if blocked:
             return blocked
         try:
-            res = await self.service.apply_world_template({"template_id": template_id})
+            res = await self.service.apply_world_template({"template_id": template_id, "mode": "new_profile", "move_character": True})
         except (ValueError, KeyError, RuntimeError, FileNotFoundError) as exc:
             return f"应用世界模板失败：{exc}"
         world = res["world"]
@@ -2785,19 +2785,16 @@ class MapCompanionPlugin(Star):
         if blocked:
             return blocked
         def _resolve_move_target_sync():
-            r_id, w, pres, cur_pl = self.service.resolve_active_context()
-            pls = self.service.storage.list_places(w.world_id)
-            return r_id, w, pres, cur_pl, pls
-
-        rid, world, presence, current_place, places = await asyncio.to_thread(_resolve_move_target_sync)
-        target = None
-        if place_id and place_id.strip():
-            target = next((p for p in places if p.place_id == place_id.strip()), None)
-        if target is None and place_name and place_name.strip():
-            low = place_name.strip().lower()
-            target = next((p for p in places if p.name.strip().lower() == low), None) or next(
-                (p for p in places if low in p.name.strip().lower()), None
+            r_id, w, _, cur_pl = self.service.resolve_active_context(auto_advance_commute=False)
+            destination = self.service._resolve_place_by_id_or_name(
+                w.world_id, place_id=place_id, place_name=place_name, fallback=cur_pl
             )
+            return r_id, w, cur_pl, destination
+
+        try:
+            rid, world, current_place, target = await asyncio.to_thread(_resolve_move_target_sync)
+        except ValueError as exc:
+            return str(exc)
 
         if target is not None and target.place_id != current_place.place_id:
             resolved_target_room_id = str(room_id or "").strip()
@@ -2836,7 +2833,7 @@ class MapCompanionPlugin(Star):
         if indoor and indoor.rooms:
             if room_id and room_id.strip():
                 desired_room = next((rm for rm in indoor.rooms if rm.room_id == room_id.strip()), None)
-            if desired_room is None and room_name and room_name.strip():
+            if not room_id and room_name and room_name.strip():
                 rlow = room_name.strip().lower()
                 desired_room = next((rm for rm in indoor.rooms if rm.name.strip().lower() == rlow), None) or next(
                     (rm for rm in indoor.rooms if rlow in rm.name.strip().lower()), None

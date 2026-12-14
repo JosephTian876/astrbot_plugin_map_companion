@@ -41,6 +41,38 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.svc.config["standalone_port"], 18768)
 
     # ---------------------------------------- M2 complete multi-role isolation
+    async def test_inactive_world_preview_cannot_switch_roles_and_positions_survive_restart(self) -> None:
+        from dataclasses import replace
+        from core.indoor_archetypes import indoor_id
+
+        rid, original, first, _ = self.svc.resolve_active_context()
+        first = self.svc.storage.upsert_presence(replace(first, custom_mood_note="owner-only"))
+        profile = await self.svc.apply_world_template({"template_id": "campus_town", "mode": "new_profile"})
+        target = profile["profile_world"]["world_id"]
+        _, _, preview, _ = self.svc.resolve_active_context(rid, target)
+        self.assertEqual(preview.world_id, target)
+        self.assertEqual(self.svc.storage.get_presence(rid), first)
+        with self.assertRaises(ValueError):
+            self.svc.storage.upsert_presence(preview)
+        with self.assertRaises(ValueError):
+            self.svc.resolve_active_context("different-owner", target)
+        with self.assertRaises(ValueError):
+            self.svc.resolve_active_context(rid, "removed-world")
+        with self.assertRaises(ValueError):
+            self.svc.storage.upsert_world(replace(original, role_id="different-owner"))
+        space = self.svc.storage.list_indoor_spaces(original.world_id)[0]
+        with self.assertRaises(ValueError):
+            await self.svc.update_indoor_space({"world_id": target, "space_id": space.space_id, "action": "add_floor"})
+        with self.assertRaises(ValueError):
+            self.svc.storage.upsert_indoor_space(replace(space, world_id=target))
+        self.assertEqual(len({indoor_id(w, p) for w in ("一", "二") for p in ("图书馆", "咖啡馆")}), 4)
+        await self.svc.switch_world({"world_id": target})
+        self.svc.close()
+        self.svc = MapCompanionService(data_dir=self.data_dir, offline_weather_only=True)
+        self.assertEqual(self.svc.resolve_active_context()[1].world_id, target)
+        await self.svc.switch_world({"world_id": original.world_id})
+        self.assertEqual(self.svc.storage.get_presence(rid).custom_mood_note, "owner-only")
+
     async def test_m2_parallel_roles_a_and_b_zero_cross_contamination(self) -> None:
         # 1. Worlds & canonical role resolution: zero single-owner collapsing onto "companion"
         rid_a, world_a, pres_a, place_a = self.svc.resolve_active_context(role_id="role_alpha")

@@ -840,7 +840,7 @@ class SceneArtGenerationMixin:
         rid, world, _presence, current_place = self.service.resolve_active_context(world_id=world_id)
         if tgt == "indoor":
             sid = (space_id or current_place.indoor_space_id or "").strip()
-            space = self.service.storage.get_indoor_space(sid) if sid else None
+            space = self.service.storage.require_indoor_space(sid, world.world_id) if sid else None
             if space is None:
                 spaces = self.service.storage.list_indoor_spaces(world.world_id)
                 space = spaces[0] if spaces else None
