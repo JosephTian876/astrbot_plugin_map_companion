@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import copy
 import gzip
+import hashlib
 import json
 import math
 import re
@@ -703,9 +704,16 @@ def normalize_furniture_item(
 # -------------------------------------------- Collision & Bounds Solver
 
 
+def _footprint(item: Mapping[str, Any]) -> tuple[float, float, float, float]:
+    x, y, w, h = (float(item[key]) for key in ("x", "y", "w", "h"))
+    if int(item.get("rotation") or 0) % 180 == 90:
+        return x + (w - h) / 2, y + (h - w) / 2, h, w
+    return x, y, w, h
+
+
 def _rects_overlap(a: Mapping[str, Any], b: Mapping[str, Any], pad: float = 4.0) -> bool:
-    ax, ay, aw, ah = float(a["x"]), float(a["y"]), float(a["w"]), float(a["h"])
-    bx, by, bw, bh = float(b["x"]), float(b["y"]), float(b["w"]), float(b["h"])
+    ax, ay, aw, ah = _footprint(a)
+    bx, by, bw, bh = _footprint(b)
     return not (
         ax + aw + pad <= bx
         or bx + bw + pad <= ax
@@ -848,13 +856,17 @@ def clamp_and_resolve_item_placement(
     ]
     if respect_doors:
         obstacles.extend(door_clearance_boxes_for_room(room, all_rooms))
+    left, top, width, height = _footprint(placed)
+    dx, dy = placed["x"] - left, placed["y"] - top
+    min_x, max_x = room.x + 4 + dx, room.x + room.w - width - 4 + dx
+    min_y, max_y = room.y + 4 + dy, room.y + room.h - height - 4 + dy
+    if min_x > max_x or min_y > max_y:
+        raise ValueError("旋转后的家具超出房间边界。")
+    placed["x"] = min(max_x, max(min_x, placed["x"]))
+    placed["y"] = min(max_y, max(min_y, placed["y"]))
     if not any(_rects_overlap(placed, ob, pad=4.0) for ob in obstacles):
         return placed
 
-    min_x = room.x + 6.0
-    max_x = max(min_x, room.x + room.w - placed["w"] - 6.0)
-    min_y = room.y + 6.0
-    max_y = max(min_y, room.y + room.h - placed["h"] - 6.0)
     orig_x, orig_y = placed["x"], placed["y"]
 
     # Deterministic spiral ring search around desired position (fast <1ms)
@@ -876,8 +888,9 @@ def clamp_and_resolve_item_placement(
         if best is not None:
             break
 
-    if best is not None:
-        placed["x"], placed["y"] = best
+    if best is None:
+        raise ValueError("房间没有足够的摆放空间，请调整后重试。")
+    placed["x"], placed["y"] = best
     return placed
 
 
@@ -945,7 +958,7 @@ def classify_cobuild_autonomy(
     eff_actor = str(actor or "user").strip().lower()
     if eff_actor == "user":
         return AutonomyDecision(True, False, "user_direct", "用户直接编辑", diff_summary)
-    if user_approved or active_cobuild_session:
+    if user_approved is True or active_cobuild_session is True:
         return AutonomyDecision(True, False, "approved", "用户已授权本次共创编辑", diff_summary)
 
     # Evaluate whether the bot's batch qualifies as a harmless cozy micro-surprise
@@ -977,16 +990,16 @@ def classify_cobuild_autonomy(
             continue
         if kind in ("place_item", "move_item", "rotate_item"):
             micro_item_ops += 1
-            raw_type = op.get("type")
-            if not raw_type and kind in ("move_item", "rotate_item"):
-                iid = str(op.get("item_id") or "").strip()
-                ex = existing_by_id.get(iid)
-                if ex:
-                    raw_type = ex.get("type")
-                    if str(ex.get("placed_by") or "user") == "user":
-                        is_micro = False
-                        major_reasons.append("移动/调整用户摆放的家具")
-                        continue
+            actual = op.get("item") if isinstance(op.get("item"), Mapping) else {}
+            raw_type = actual.get("type") or op.get("type")
+            if kind in ("move_item", "rotate_item"):
+                iid = str(op.get("item_id") or actual.get("item_id") or "").strip()
+                existing = actual or existing_by_id.get(iid)
+                if not existing or existing.get("placed_by") != "bot":
+                    is_micro = False
+                    major_reasons.append("移动/调整用户摆放的家具")
+                    continue
+                raw_type = existing.get("type")
             norm_type = normalize_furniture_type(raw_type) if raw_type else ""
             if norm_type not in MICRO_SURPRISE_ITEM_TYPES:
                 is_micro = False
@@ -1100,23 +1113,36 @@ def summarize_cobuild_ops(ops: list[dict[str, Any]], *, target_room: RoomSpec | 
 
 
 def _find_furniture_index(room: RoomSpec, op: Mapping[str, Any]) -> int:
-    target_id = str(op.get("item_id") or op.get("id") or "").strip()
-    if target_id:
-        for idx, it in enumerate(room.furniture):
-            if str(it.get("item_id") or it.get("id") or "") == target_id:
-                return idx
-    target_label = str(op.get("label") or "").strip().lower()
-    if target_label:
-        for idx, it in enumerate(room.furniture):
-            if str(it.get("label") or "").strip().lower() == target_label:
-                return idx
-    target_type = str(op.get("type") or "").strip().lower()
-    if target_type:
-        norm_t = normalize_furniture_type(target_type)
-        for idx, it in enumerate(room.furniture):
-            if normalize_furniture_type(it.get("type")) == norm_t:
-                return idx
+    # An explicit identifier is authoritative. Ambiguous display names cannot authorize edits.
+    for field in ("item_id", "label", "type"):
+        raw = op.get(field) or (op.get("id") if field == "item_id" else "")
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        matches = [
+            idx for idx, item in enumerate(room.furniture)
+            if (item.get(field) == value if field == "item_id" else
+                str(item.get(field) or "").strip().casefold() == value.casefold())
+        ]
+        return matches[0] if len(matches) == 1 else -1
     return -1
+
+
+def _hydrate_furniture(room: RoomSpec, space_id: str) -> list[dict[str, Any]]:
+    hydrated = []
+    for index, item in enumerate(room.furniture):
+        if not isinstance(item, Mapping):
+            raise ValueError("房间中有无法识别的家具记录，请先修正。")
+        original = dict(item)
+        if not (original.get("item_id") or original.get("id")):
+            stable = json.dumps([space_id, room.room_id, index], ensure_ascii=False).encode()
+            original["item_id"] = "legacy_" + hashlib.sha256(stable).hexdigest()[:18]
+        normalized = normalize_furniture_item(original, room=room)
+        hydrated.append({**original, **normalized})
+    ids = {item["item_id"] for item in hydrated}
+    if len(ids) != len(hydrated):
+        raise ValueError("同一房间内存在重复家具编号。")
+    return hydrated
 
 
 def apply_cobuild_operations(
@@ -1150,13 +1176,11 @@ def apply_cobuild_operations(
 
     # Ensure every existing furniture item has a stable item_id
     for rm in cloned.rooms:
-        rm.furniture = [
-            normalize_furniture_item(it, room=rm, default_actor=str(it.get("placed_by") or "user"))
-            for it in rm.furniture
-            if isinstance(it, Mapping)
-        ]
+        rm.furniture = _hydrate_furniture(rm, space.space_id)
 
     target_room = cloned.find_room(room_id) if room_id else None
+    if target_room is None and room_id:
+        raise ValueError("目标房间已变更，请重新选择。")
     if target_room is None and cloned.rooms:
         target_room = cloned.rooms[0]
     if target_room is None:
@@ -1166,17 +1190,23 @@ def apply_cobuild_operations(
     applied_ops: list[dict[str, Any]] = []
     highlight_item_ids: list[str] = []
 
-    for raw_op in ops[:32]:
+    if len(ops) > 32:
+        raise ValueError("每次最多提交 32 项改动，请拆分后再试。")
+    for raw_op in ops:
         if not isinstance(raw_op, Mapping):
-            continue
+            raise ValueError("改动必须为对象。")
         op = dict(raw_op)
         kind = str(op.get("op") or op.get("action") or "").strip().lower()
-        op_room = cloned.find_room(str(op.get("room_id") or "").strip()) or target_room
+        requested_room = str(op.get("room_id") or "").strip()
+        op_room = cloned.find_room(requested_room) if requested_room else target_room
+        if op_room is None:
+            raise ValueError("操作中的房间已变更，请重新选择。")
 
         if kind == "place_item":
             if len(op_room.furniture) >= MAX_ROOM_FURNITURE:
-                continue
-            item_in = dict(op)
+                raise ValueError("目标房间已满，无法继续摆放家具。")
+            item_in = dict(op.get("item") or op)
+            item_in["item_id"] = new_id("itm")
             item_in["placed_by"] = eff_actor
             item_in["updated_at"] = utc_now_iso()
             placed = clamp_and_resolve_item_placement(item_in, op_room, op_room.furniture, all_rooms=cloned.rooms)
@@ -1187,7 +1217,7 @@ def apply_cobuild_operations(
         elif kind == "move_item":
             idx = _find_furniture_index(op_room, op)
             if idx < 0:
-                continue
+                raise ValueError("无法唯一定位家具，请重新选择房间和家具编号。")
             cur = dict(op_room.furniture[idx])
             if "x" in op:
                 cur["x"] = float(op["x"])
@@ -1216,7 +1246,7 @@ def apply_cobuild_operations(
         elif kind == "rotate_item":
             idx = _find_furniture_index(op_room, op)
             if idx < 0:
-                continue
+                raise ValueError("无法唯一定位家具，请重新选择房间和家具编号。")
             cur = dict(op_room.furniture[idx])
             if "rotation" in op:
                 new_rot = (int(float(op["rotation"])) // 90 * 90) % 360
@@ -1225,6 +1255,9 @@ def apply_cobuild_operations(
                 new_rot = ((int(cur.get("rotation", 0)) + delta) // 90 * 90) % 360
             cur["rotation"] = new_rot
             cur["updated_at"] = utc_now_iso()
+            cur = clamp_and_resolve_item_placement(
+                cur, op_room, op_room.furniture, ignore_item_id=cur["item_id"], all_rooms=cloned.rooms,
+            )
             op_room.furniture[idx] = cur
             highlight_item_ids.append(cur["item_id"])
             applied_ops.append(
@@ -1235,13 +1268,14 @@ def apply_cobuild_operations(
                     "type": cur.get("type", ""),
                     "label": cur.get("label", ""),
                     "rotation": new_rot,
+                    "item": cur,
                 }
             )
 
         elif kind == "remove_item":
             idx = _find_furniture_index(op_room, op)
             if idx < 0:
-                continue
+                raise ValueError("无法唯一定位家具，请重新选择房间和家具编号。")
             removed = op_room.furniture.pop(idx)
             applied_ops.append(
                 {
@@ -1367,8 +1401,8 @@ def apply_cobuild_operations(
                     }
                 )
 
-    if not applied_ops:
-        return {"ok": False, "conflict": False, "message": "没有匹配到可执行的房间操作（请检查 item_id 或参数）。"}
+    if len(applied_ops) != len(ops):
+        return {"ok": False, "conflict": False, "message": "存在无法执行的房间操作，未保存本次改动。"}
 
     cloned.layout_rev = current_rev + 1
     cloned._sync_floors_and_rooms(prefer_floors=True)
@@ -1382,7 +1416,10 @@ def apply_cobuild_operations(
         "layout_rev": cloned.layout_rev,
         "applied_ops": applied_ops,
         "highlight_item_ids": list(dict.fromkeys(highlight_item_ids)),
-        "diff_summary": summarize_cobuild_ops(applied_ops, target_room=target_room),
+        "diff_summary": [
+            detail for op in applied_ops
+            for detail in summarize_cobuild_ops([op], target_room=cloned.find_room(op["room_id"]))
+        ],
     }
 
 
@@ -1606,11 +1643,7 @@ def ensure_space_v28_fields(space: IndoorSpace) -> IndoorSpace:
     space.floor_stack_mode = normalize_floor_stack_mode(getattr(space, "floor_stack_mode", DEFAULT_FLOOR_STACK_MODE))
     space.roof_style = normalize_roof_style(getattr(space, "roof_style", DEFAULT_ROOF_STYLE))
     for rm in space.rooms:
-        rm.furniture = [
-            normalize_furniture_item(it, room=rm, default_actor=str(it.get("placed_by") or "user"))
-            for it in rm.furniture
-            if isinstance(it, Mapping)
-        ]
+        rm.furniture = _hydrate_furniture(rm, space.space_id)
     return space
 
 

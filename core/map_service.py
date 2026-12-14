@@ -333,7 +333,7 @@ class MapCompanionService(
         self._ambient_soundscape: dict[tuple[str, str], dict[str, Any]] = {}
         self._pushed_room_hints: dict[str, tuple[dict[str, Any], float]] = {}
         self._pushed_mood_hints: dict[str, tuple[dict[str, Any], float]] = {}
-        self._active_cobuild_sessions: dict[tuple[str, str], float] = {}
+        self._active_cobuild_sessions: dict[tuple[str, str, str], float] = {}
         self._cottage_style_sync_fn: Callable[..., Any] | None = None
         self._room_sync_fn: Callable[..., Any] | None = None
         self._mobile_event_pusher: Callable[..., Any] | None = None

@@ -5,6 +5,7 @@ SSE Ring Buffer, and Deep Companion Ecosystem Fusion.
 from __future__ import annotations
 
 import base64
+import asyncio
 import io
 import json
 import sys
@@ -149,6 +150,14 @@ def test_schema_v280_catalog_voxels_caps_and_non_destructive_cobuild():
     # User's sofa untouched at exact original coordinates
     usr_sofa = next(i for i in rm.furniture if i["item_id"] == "usr_sofa")
     assert usr_sofa["x"] == 60.0 and usr_sofa["y"] == 70.0 and usr_sofa["placed_by"] == "user"
+    for invalid in (
+        [{"op": "set_lighting"}] * 33,
+        [{"op": "remove_item", "item_id": "stale", "type": "sofa"}],
+        [{"op": "rotate_item", "item_id": "usr_sofa", "room_id": "stale"}],
+    ):
+        with pytest.raises(ValueError):
+            apply_cobuild_operations(new_sp, invalid)
+    assert new_sp.layout_rev == 2 and rm.furniture[0]["item_id"] == "usr_sofa"
     # New bot armchair placed without colliding
     bot_chair = next(i for i in rm.furniture if i["placed_by"] == "bot")
     assert not (bot_chair["x"] == 60.0 and bot_chair["y"] == 70.0)
@@ -257,6 +266,44 @@ async def test_autonomy_gate_micro_surprise_vs_major_proposal_and_timeline_resto
             assert imp["layout_rev"] > restored["layout_rev"]
         finally:
             svc.close()
+
+
+@pytest.mark.asyncio
+async def test_proposal_preserves_reviewed_ids_and_rechecks_scope_revision_and_commit(tmp_path: Path):
+    svc = _make_service(tmp_path)
+    try:
+        request = {
+            "actor": "bot", "user_approved": "false", "active_cobuild_session": True,
+            "operations": [{"op": "set_room_style", "house_style": "cabin"},
+                           {"op": "place_item", "type": "flower_vase"}],
+        }
+        proposal = (await svc.cobuild_indoor_room(request))["pending_proposal"]
+        pid = proposal["proposal_id"]
+        assert not svc.list_room_proposals(scope="group")["proposals"]
+        with pytest.raises(ValueError):
+            await svc.decide_room_proposal(pid, "approve", role_id="other")
+        with patch.object(svc.storage, "update_indoor_proposal_status", side_effect=OSError("interrupted")):
+            with pytest.raises(OSError):
+                await svc.decide_room_proposal(pid, "approve")
+        assert svc.storage.get_indoor_proposal(pid)["status"] == "pending"
+        assert svc.list_room_history()["current_rev"] == proposal["base_rev"]
+        accepted = await svc.decide_room_proposal(pid, "approve")
+        selected = proposal["ops"][-1]["item"]["item_id"]
+        assert selected in accepted["result"]["highlight_item_ids"]
+        assert selected in json.dumps(accepted["result"]["indoor_space"])
+        assert (await svc.decide_room_proposal(pid, "reject"))["decision"] == "approved"
+
+        stale = (await svc.cobuild_indoor_room(request))["pending_proposal"]
+        await svc.cobuild_indoor_room({"operations": [{"op": "set_lighting", "lamps_on": False}]})
+        result = await svc.decide_room_proposal(stale["proposal_id"], "approve")
+        assert result["conflict"] and not result["applied"]
+        assert svc.storage.get_indoor_proposal(stale["proposal_id"])["status"] == "pending"
+        race = (await svc.cobuild_indoor_room(request))["pending_proposal"]
+        called = await asyncio.gather(*(svc.decide_room_proposal(race["proposal_id"], d) for d in ("reject", "approve")))
+        final = svc.storage.get_indoor_proposal(race["proposal_id"])["status"]
+        assert all(not item.get("ok") or item["decision"] == final for item in called)
+    finally:
+        svc.close()
 
 
 # ----------------------------------------- 3. Fast PIL Spatial Renderer & RAM Cache

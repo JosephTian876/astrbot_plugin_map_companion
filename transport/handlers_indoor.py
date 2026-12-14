@@ -138,6 +138,7 @@ async def h_indoor_proposals_list(ctx: RouterContext, req: NeutralRequest) -> Ht
         return ok(
             await asyncio.to_thread(
                 ctx.service.list_room_proposals,
+                scope=req.qs("scope", "private"),
                 space_id=req.q("space_id") or None,
                 status=req.q("status") or "pending",
                 role_id=req.q("role_id") or None,
@@ -149,7 +150,7 @@ async def h_indoor_proposals_list(ctx: RouterContext, req: NeutralRequest) -> Ht
 
 async def _decide(ctx: RouterContext, proposal_id: str, payload: dict[str, Any]) -> HttpResult:
     decision = str(payload.get("decision") or payload.get("action") or "").strip()
-    return ok(await ctx.service.decide_room_proposal(proposal_id, decision, role_id=payload.get("role_id") or None))
+    return ok(await ctx.service.decide_room_proposal(proposal_id, decision, role_id=payload.get("role_id") or None, scope=payload.get("scope") or "private"))
 
 
 @route_handler("indoor_proposal_decide")
@@ -157,6 +158,8 @@ async def h_indoor_proposal_decide(ctx: RouterContext, req: NeutralRequest) -> H
     try:
         proposal_id = req.param("proposal_id")
         payload = await req.json()
+        if req.qs("scope", "private") != "private":
+            return err("仅私人窗口可以操作装修提案。", 403)
         return await _decide(ctx, proposal_id, payload)
     except ValueError as exc:
         return err(str(exc), 400)
@@ -169,6 +172,8 @@ async def h_indoor_proposal_decide_post(ctx: RouterContext, req: NeutralRequest)
     try:
         payload = await req.json()
         proposal_id = str(payload.get("proposal_id") or "").strip()
+        if req.qs("scope", "private") != "private":
+            return err("仅私人窗口可以操作装修提案。", 403)
         return await _decide(ctx, proposal_id, payload)
     except ValueError as exc:
         return err(str(exc), 400)
