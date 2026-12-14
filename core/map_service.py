@@ -366,6 +366,7 @@ class MapCompanionService(
         self._past_visit_hints: dict[tuple[str, str, str, str], tuple[str, float]] = {}
 
         # Preserve unknown and user-authored entries during versioned data repairs.
+        self.storage.on_world_switched = self._notify_previous_world
         self._ensure_bootstrapped_default()
         self._sanitize_bogus_flight_edges()
         try:
@@ -399,7 +400,9 @@ class MapCompanionService(
     def client_scope(self, role_id: str) -> str:
         """Opaque browser storage namespace independent of the selected world."""
         target = self.memory_target(role_id)
-        owner = record_owner(target, role_id)
+        return self._window_scope(role_id, target, record_owner(target, role_id))
+
+    def _window_scope(self, role_id, target, owner) -> str:
         if not owner or not target or target.get("scope") == "group":
             return ""
         fields = [owner, role_id, target.get("authorization_version") or ""]
@@ -614,7 +617,7 @@ class MapCompanionService(
         if not isinstance(data, Mapping):
             return None
         if str(scope_kind).strip().lower() == "private":
-            return {k: v for k, v in data.items() if k not in ("_record_owner", "scope_user_id")}
+            return {k: v for k, v in data.items() if k not in ("_record_owner", "_window_scope", "scope_user_id")}
         return public_event(event_type, data)
 
     def event_filter(
@@ -630,7 +633,9 @@ class MapCompanionService(
         if not world or world.role_id != rid or (bound_role and bound_role != rid):
             raise ValueError("当前角色或世界不可用，请刷新。")
         primary_view = rid == primary and not uid and position and position.world_id == wid
-        viewer = self.private_owner(rid)
+        binding = self.memory_target(rid)
+        viewer = record_owner(binding, rid)
+        window = self._window_scope(rid, binding, viewer)
         bound_window = current_memory_target() is not None
         lookup = self._memory_target_fn
 
@@ -642,8 +647,11 @@ class MapCompanionService(
                     fresh = lookup(role_id=rid)
                 except Exception:
                     return False
-                if not fresh or record_owner(fresh, rid) != viewer:
+                if (not fresh or record_owner(fresh, rid) != viewer
+                        or self._window_scope(rid, fresh, viewer) != window):
                     return False
+            if "_window_scope" in payload and payload["_window_scope"] != window:
+                return False
             if "_record_owner" in payload and (not viewer or payload["_record_owner"] != viewer):
                 return False
             owner = str(payload.get("scope_user_id") or "").strip()
@@ -685,40 +693,22 @@ class MapCompanionService(
             sanitizer=lambda ev, payload, sc: self.sanitize_event_for_scope(ev, payload, scope_kind=sc),
         )
 
-    def _mirror_to_sse(self, event_type: str, data: dict[str, Any]) -> None:
-        """Map internal WS event names onto canonical v2.8.0 SSE event types automatically."""
-        if event_type in ("scene_update", "presence_tick"):
-            self.publish_sse_event("presence_updated", data)
-        elif event_type == "art_job_update":
-            self.publish_sse_event("art_job_updated", data)
-        elif event_type in (
-            "presence_updated",
-            "mood_updated",
-            "art_job_updated",
-            "avatar_updated",
-            "album_updated",
-            "routine_moved",
-            "room_cobuild_delta",
-            "room_proposal_created",
-            "room_proposal_decided",
-            "indoor_layout_updated",
-            "world_updated",
-            "photo_pinned",
-            "photo_pin_updated",
-            "photo_pin_deleted",
-            "sleep_state_changed",
-            "memory_added",
-            "memory_deleted",
-            "itinerary_updated",
-            "user_device_update",
-            "cocreate_proposal_created",
-            "cocreate_proposal_decided",
-            "cocreate_scene_delta",
-            "cocreate_session_changed",
-            "cocreate_rule_fired",
-            "ui_prefs_updated",
-        ):
-            self.publish_sse_event(event_type, data)
+    def _notify_previous_world(self, role_id: str, world_id: str) -> None:
+        self._schedule_broadcast("sync_required", {
+            "role_id": role_id, "world_id": world_id, "sync_required": True,
+            "reason": "active_world_changed",
+        })
+
+    def _record_broadcast(self, event_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Stamp a single record for websocket delivery, SSE and later polling."""
+        kind = {"scene_update": "presence_updated", "art_job_update": "art_job_updated"}.get(event_type, event_type)
+        payload = self._event_payload(kind, data)
+        payload["seq"] = self.sse_hub.publish(
+            kind, payload, return_sequence=True,
+            sanitizer=lambda ev, item, scope: self.sanitize_event_for_scope(ev, item, scope_kind=scope),
+        )
+        self._forward_mobile_event(event_type, payload)
+        return payload
 
     _PRIVATE_EVENTS = {
         "photo_pinned": "pin", "photo_pin_updated": "pin", "photo_pin_deleted": "pin",
@@ -744,13 +734,17 @@ class MapCompanionService(
                     "revision": data.get("revision") or self.current_state_revision(),
                     "action": data.get("action") or row.get("status") or event_type,
                 }
-        return self._tag_event_scope(data)
+        return self._tag_event_scope({
+            **data, "event_id": data.get("event_id") or uuid4().hex, "event_kind": event_type,
+        })
 
     def _tag_event_scope(self, data: dict[str, Any]) -> dict[str, Any]:
         """Tag events emitted inside a non-primary `(user_id, role_id)` scope so clients can filter."""
         user_id, role_key = current_scope()
-        owner = self.private_owner(str(data.get("role_id") or role_key or ""))
-        data = {**data, "_record_owner": owner}
+        rid = str(data.get("role_id") or role_key or self._primary_role_id())
+        target = self.memory_target(rid)
+        owner = record_owner(target, rid)
+        data = {**data, "_record_owner": owner, "_window_scope": self._window_scope(rid, target, owner)}
         if not (user_id or role_key) or not isinstance(data, dict):
             return data
         return {**data, "scope_user_id": user_id, "scope_role_id": role_key}
@@ -772,14 +766,12 @@ class MapCompanionService(
         if not callable(pusher):
             return
         try:
-            pusher(event_type, {k: v for k, v in data.items() if k != "_record_owner"})
+            pusher(event_type, {k: v for k, v in data.items() if k not in ("_record_owner", "_window_scope")})
         except Exception as exc:
             diagnostics.logger.debug("Mobile WS event forward '%s' skipped: %s", event_type, type(exc).__name__)
 
     async def broadcast_event(self, event_type: str, data: dict[str, Any]) -> None:
-        data = self._event_payload(event_type, data)
-        self._mirror_to_sse(event_type, data)
-        self._forward_mobile_event(event_type, data)
+        data = self._record_broadcast(event_type, data)
         await self._broadcast_ws_only(event_type, data)
 
     def set_main_event_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
@@ -792,9 +784,7 @@ class MapCompanionService(
         return task
 
     def _schedule_broadcast(self, event_type: str, data: dict[str, Any]) -> None:
-        data = self._event_payload(event_type, data)
-        self._mirror_to_sse(event_type, data)
-        self._forward_mobile_event(event_type, data)
+        data = self._record_broadcast(event_type, data)
         if not self._ws_subscribers:
             return
         try:

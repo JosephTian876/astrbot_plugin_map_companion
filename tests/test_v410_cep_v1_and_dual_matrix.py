@@ -508,6 +508,57 @@ def test_cep_v1_scene_whisper_context_mode_ab_and_group_privacy() -> None:
 
 
 @pytest.mark.asyncio
+async def test_ws_handshake_failure_and_parent_cancellation_close_both_pumps() -> None:
+    from types import SimpleNamespace
+
+    class Side:
+        def __init__(self):
+            self.closed = False
+            self.started = asyncio.Event()
+            self.finished = False
+
+        async def prepare(self, request):
+            if request.fail:
+                raise ConnectionError("fixture")
+
+        async def close(self):
+            self.closed = True
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            self.started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.finished = True
+
+    server = SimpleNamespace(bound_port=19000, base_url="http://127.0.0.1:19000", auth_token="")
+    mount = MapGatewayMount(web_server_fn=lambda: server)
+    request = SimpleNamespace(headers={}, query={}, raw_path="/map/ws", fail=True)
+    for fail in (True, False):
+        request.fail = fail
+        inbound, outbound = Side(), Side()
+        async def connect(*args, **kwargs):
+            return outbound
+        with patch.object(mount, "_ensure_session", return_value=SimpleNamespace(ws_connect=connect)), \
+                patch.object(web, "WebSocketResponse", return_value=inbound):
+            task = asyncio.create_task(mount.handle_ws(request, "/ws", {"authenticated": True}))
+            if fail:
+                with pytest.raises(ConnectionError):
+                    await task
+            else:
+                await asyncio.wait_for(asyncio.gather(inbound.started.wait(), outbound.started.wait()), timeout=2)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert inbound.finished and outbound.finished and inbound.closed
+            assert outbound.closed and not mount._active_websockets
+    await mount.aclose()
+
+
+@pytest.mark.asyncio
 async def test_cep_v1_gateway_mount_live_http_and_ws_proxy(tmp_path: Path) -> None:
     svc = MapCompanionService(plugin_root=PLUGIN_ROOT, data_dir=tmp_path, config={"enabled": True})
     map_server = MapWebServer(

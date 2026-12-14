@@ -216,7 +216,7 @@ class SSEEventHub:
     @staticmethod
     def _visible(event_type, data, scope, sanitizer):
         if scope == "private":
-            return {k: v for k, v in data.items() if k not in ("_record_owner", "scope_user_id")}
+            return {k: v for k, v in data.items() if k not in ("_record_owner", "_window_scope", "scope_user_id")}
         return (
             sanitizer(event_type, data, "group")
             if sanitizer
@@ -228,6 +228,7 @@ class SSEEventHub:
         event_type: str,
         data: Mapping[str, Any] | dict[str, Any],
         *,
+        return_sequence: bool = False,
         sanitizer: Callable[[str, Mapping[str, Any], str], dict[str, Any] | None]
         | None = None,
     ) -> int:
@@ -236,6 +237,8 @@ class SSEEventHub:
         with self._lock:
             self._seq += 1
             seq = self._seq
+            if return_sequence:
+                payload["seq"] = seq
             self._history.append(
                 (seq, str(event_type or "message"), payload, time.time())
             )
@@ -259,7 +262,7 @@ class SSEEventHub:
                 frame = frames[sub.scope_kind]
                 if frame is not None and sub.dispatch(frame):
                     delivered += 1
-            return delivered
+            return seq if return_sequence else delivered
 
     def poll_events(
         self,

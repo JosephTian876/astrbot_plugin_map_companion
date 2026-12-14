@@ -354,14 +354,25 @@ async def state(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 @route_handler("auth_ping")
 async def auth_ping(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     """Lightweight authenticated session liveness probe (Contract C: 401 triggers Android refresh)."""
-    return ok(
+    scope = _scope(req)
+
+    def current_namespace():
+        rid = ctx.service.resolve_canonical_role_id(req.qs("role_id") or None)
+        if not ctx.service.storage.get_presence(rid):
+            return ""
+        return ctx.service.client_scope(rid)
+
+    response = ok(
         {
             "ok": True,
             "authenticated": True,
-            "scope": _scope(req),
+            "scope": scope,
+            "client_scope": await asyncio.to_thread(current_namespace) if scope == "private" else "",
             "latest_sse_seq": int(getattr(getattr(ctx.service, "sse_hub", None), "latest_seq", 0) or 0),
         }
     )
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @route_handler("mobile_bundle")

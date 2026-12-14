@@ -1407,7 +1407,6 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                         },
                     }
                     await self.broadcast_event("presence_tick", compact_delta)
-                    self.publish_sse_event("presence_tick", compact_delta)
 
         # CRITICAL ORDER (Item #14): ALWAYS sync biological/sleep routine BEFORE advancing itinerary
         # so an active sleep lock immediately settles home/bedroom & blocks non-home departures!

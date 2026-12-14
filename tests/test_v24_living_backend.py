@@ -489,6 +489,10 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         self.svc.attach_hooks(memory_target_fn=lambda **kw: {**private_target("first")(**kw), **values})
         first = (await (await self.client.get("/api/bootstrap")).json())["data"]["client_scope"]
         self.assertRegex(first, r"^[a-f0-9]{64}$")
+        for expected, params in ((first, {"role_id": role}), ("", {"scope": "group"}), ("", {"role_id": "gone"})):
+            ping = await self.client.get("/api/auth/ping", params=params)
+            self.assertIn("no-store", ping.headers["Cache-Control"])
+            self.assertEqual((await ping.json())["data"]["client_scope"], expected)
         self.assertEqual(first, (await (await self.client.get("/api/state")).json())["data"]["client_scope"])
         self.assertEqual((await self.svc.get_state(scope="group"))["client_scope"], "")
         self.assertNotEqual(self.svc.client_scope("another"), first)
@@ -615,6 +619,66 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
             clock.time.return_value += 60
             next_minute = await self.client.get("/api/state", headers={"If-None-Match": current.headers["ETag"]})
             self.assertEqual(next_minute.status, 200)
+
+    async def test_slow_ws_closes_and_prompt_subscriber_receives_single_notice(self) -> None:
+        from aiohttp import web
+        original = web.WebSocketResponse.send_json
+        sockets = []
+
+        async def send_one(ws, data, *args, **kwargs):
+            if data["type"] == "connected":
+                sockets.append(ws)
+            if sockets and ws is sockets[0] and data["type"] == "world_updated":
+                await asyncio.Event().wait()
+            return await original(ws, data, *args, **kwargs)
+
+        with patch.object(web.WebSocketResponse, "send_json", send_one):
+            async with self.client.ws_connect("/ws") as slow, self.client.ws_connect("/ws") as quick:
+                await slow.receive_json()
+                await quick.receive_json()
+                await slow.send_str("ping")
+                self.assertEqual((await slow.receive_json())["type"], "pong")
+                push = asyncio.create_task(self.svc.broadcast_event("world_updated", {"revision": 42}))
+                notice = await quick.receive_json(timeout=1.5)
+                self.assertEqual(notice["data"]["revision"], 42)
+                self.assertFalse(push.done())
+                closed = await slow.receive(timeout=5)
+                self.assertEqual(closed.type, aiohttp.WSMsgType.CLOSE)
+                self.assertEqual(closed.data, 1013)
+                await asyncio.wait_for(push, timeout=2)
+                self.assertEqual(len(self.svc._ws_subscribers), 1)
+                await quick.send_str("ping")
+                self.assertEqual((await quick.receive_json())["type"], "pong")
+
+    async def test_ws_and_sse_share_one_event_id_and_resync_the_previous_world(self) -> None:
+        svc = self.svc
+        rid, world, _, _ = svc.resolve_active_context()
+        auth = {"authorization_version": "first"}
+        svc.attach_hooks(memory_target_fn=lambda **kw: {**private_target("owner")(**kw), **auth})
+        original = dict(role_id=rid, world_id=world.world_id)
+        initial = svc.event_filter(**original)
+        async with self.client.ws_connect("/ws", params=original) as ws:
+            greeting = await ws.receive_json(timeout=3)
+            start = greeting["data"]["latest_seq"]
+            self.assertEqual(start, svc.sse_hub.latest_seq)
+            svc.add_memory({**original, "content": "private note"})
+            frame = await ws.receive_json(timeout=3)
+            events = svc.poll_sse_events(**original, since_seq=start)["events"]
+            self.assertEqual(len(events), 1)
+            self.assertEqual(frame["event_id"], events[0]["data"]["event_id"])
+            self.assertEqual(frame["seq"], events[0]["seq"])
+            self.assertEqual(frame["kind"], events[0]["type"])
+            self.assertNotIn("private note", str(frame))
+            self.assertNotIn("_window_scope", str(frame))
+            result = await svc.switch_world({"role_id": rid, "preset_id": "mobile_ark"})
+            resync = await ws.receive_json(timeout=3)
+            self.assertEqual(resync["type"], "sync_required")
+            self.assertEqual(resync["data"]["reason"], "active_world_changed")
+            self.assertEqual(resync["data"]["world_id"], world.world_id)
+            self.assertNotIn(result["world"]["world_id"], str(resync))
+            auth["authorization_version"] = "second"
+            self.assertFalse(initial({"role_id": rid, "world_id": world.world_id}))
+            self.assertEqual(svc.poll_sse_events(**original, since_seq=start)["events"], [])
 
     async def test_private_media_events_replay_and_album_mutations_are_scoped(self) -> None:
         svc = self.svc

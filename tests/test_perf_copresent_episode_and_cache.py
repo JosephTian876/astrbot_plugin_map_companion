@@ -379,7 +379,10 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
                 self.assertNotIn("scene_snapshot", delta)
                 self.assertLess(len(json.dumps(delta, ensure_ascii=False).encode("utf-8")), 2048)
                 sse_events = svc.poll_sse_events(since_seq=before_seq, scope="private").get("events") or []
-                self.assertTrue(any(e.get("type") == "presence_tick" for e in sse_events))
+                ticks = [e for e in sse_events if e.get("type") == "presence_tick"]
+                self.assertEqual(len(ticks), 1)
+                self.assertEqual(ticks[0]["seq"], delta["seq"])
+                self.assertEqual(ticks[0]["data"]["event_id"], delta["event_id"])
         finally:
             svc.storage.close()
 

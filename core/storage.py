@@ -873,6 +873,7 @@ class MapStorage:
         self._lock = threading.RLock()
         self._tx_depth: int = 0
         self._commit_listeners: list[Callable[[], None]] = []
+        self.on_world_switched: Callable[[str, str], None] | None = None
         self._write_revision: int = 1
         self._last_maintenance_ts: float = time.monotonic()
         self._tile_cache_bytes: int | None = None
@@ -2166,6 +2167,9 @@ class MapStorage:
                     "INSERT OR REPLACE INTO world_presence_history VALUES (?,?,?)",
                     (current.role_id, current.world_id, json.dumps(current.to_dict(), ensure_ascii=False)),
                 )
+                notify = self.on_world_switched
+                if notify:
+                    self.after_commit(lambda: notify(current.role_id, current.world_id))
             return self.upsert_presence(presence, activate=True)
 
     def upsert_presence(self, presence: PresenceState, *, activate: bool = False) -> PresenceState:

@@ -804,7 +804,10 @@ class MapWebServer:
             if visible is None:
                 return
             try:
-                await ws.send_json({"type": event_type, "data": visible})
+                await ws.send_json({
+                    "type": event_type, "data": visible, "kind": data.get("event_kind", event_type),
+                    "event_id": data.get("event_id"), "seq": data.get("seq"),
+                })
             except (asyncio.CancelledError, Exception):
                 await ws.close(code=1013, message=b"resync required")
                 raise
@@ -819,6 +822,7 @@ class MapWebServer:
                         "url": self.base_url,
                         "scope": ws_scope,
                         "server_boot_id": getattr(self.service.sse_hub, "server_boot_id", ""),
+                        "latest_seq": self.service.sse_hub.latest_seq,
                     },
                 }
             )

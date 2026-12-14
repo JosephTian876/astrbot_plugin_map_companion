@@ -65,16 +65,17 @@ def public_event(event_type: str, data: Mapping[str, Any]) -> dict[str, Any] | N
             return None
         allowed = "pin_id photo_id memory_id world_id place_id caption title content visibility taken_at created_at"
         clean = _pick(row, allowed)
-        return {**clean, key: clean} if key in data else clean
+        meta = _pick(data, "event_id event_kind seq")
+        return {**meta, **clean, key: clean} if key in data else {**meta, **clean}
     if event_type not in (
         "presence_updated", "presence_changed", "scene_update", "presence_tick", "mood_updated",
         "routine_moved", "indoor_layout_updated", "world_updated", "settings_updated", "weather_updated",
-        "avatar_updated", "map_changed", "resync_required",
+        "avatar_updated", "map_changed", "resync_required", "sync_required",
     ):
         return None
     if event_type == "avatar_updated" and data.get("target") != "character":
         return None
-    result = _pick(data, "event_id revision world_id role_id server_boot_id layout_rev seq reason")
+    result = _pick(data, "event_id event_kind revision world_id role_id server_boot_id layout_rev seq reason sync_required")
     for key, project in (("presence", public_presence), ("scene_snapshot", public_snapshot), ("world", public_world)):
         if isinstance(data.get(key), Mapping):
             result[key] = project(data[key])
