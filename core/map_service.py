@@ -286,6 +286,7 @@ class MapCompanionService(
         self._memory_querier: Callable[..., list[dict[str, Any]]] | None = None
         self._memory_target_fn: Callable[..., Mapping[str, str] | None] | None = None
         self._chat_operations: weakref.WeakValueDictionary[tuple[Any, ...], asyncio.Lock] = weakref.WeakValueDictionary()
+        self._daily_plan_locks = weakref.WeakValueDictionary()
         self.storage.private_owner = self.private_owner
         self.journey_receipts = JourneyReceipts(self)
         self._location_memory_querier: Callable[..., Any] | None = None

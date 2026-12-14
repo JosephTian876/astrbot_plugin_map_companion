@@ -398,12 +398,6 @@ class PresenceRoutineMixin(MapServiceBase):
         if not comp_snap:
             return {"updated": False, "reason": "no_snapshot"}
 
-        if has_authoritative_host_living_state(comp_snap):
-            try:
-                self.storage.cancel_unfinished_autonomous_legs(world.world_id, rid)
-            except Exception:
-                pass
-
         # Hard sleep invariant first (never overwritten by daytime routine)
         sleep_info = self._resolve_sleep_state(rid, snapshot=comp_snap, now_ts=now_ts)
         if sleep_info["is_sleeping"]:
@@ -932,9 +926,10 @@ class PresenceRoutineMixin(MapServiceBase):
                 if host_owns_live:
                     # Allow host live role_state.location / active_calendar_item room resolution to run!
                     continue
-                ref_dt = self._parse_iso_utc(aleg.get("updated_at") or aleg.get("planned_arrive_at"))
+                end = self._parse_iso_utc(aleg.get("activity_ends_at"))
+                ref_dt = self._parse_iso_utc(aleg.get("arrived_at") or aleg.get("planned_arrive_at"))
                 dwell_min = max(5, int(aleg.get("dwell_minutes") or 45))
-                if ref_dt is None or eff_now < ref_dt + timedelta(minutes=dwell_min):
+                if (end and eff_now < end) or (not end and (not ref_dt or eff_now < ref_dt + timedelta(minutes=dwell_min))):
                     return {
                         "checked": True,
                         "moved": False,

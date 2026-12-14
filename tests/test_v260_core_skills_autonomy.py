@@ -368,6 +368,107 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
         assert (await dashboard(json.dumps(clear)))["data"]["cancelled"] == 1
         assert self.svc.get_itinerary(**target)["cancelable_count"] == 0
 
+    async def test_daily_plan_keeps_manual_host_and_other_dates_and_retries_after_quiet_hours(self) -> None:
+        svc = self.svc
+        rid, world, _, here = svc.resolve_active_context()
+        target = next(p for p in svc.storage.list_places(world.world_id) if p.place_id != here.place_id)
+        quiet = datetime(2026, 12, 15, 17, 10, tzinfo=timezone.utc)
+        daytime = quiet + timedelta(hours=9)
+        scope = {"role_id": rid, "world_id": world.world_id}
+        plan = svc.plan_autonomous_itinerary
+        with patch.object(svc, "_resolve_role_display_timezone", return_value="Asia/Shanghai"):
+            early = await plan(**scope, now_utc=quiet, snapshot_override={})
+            self.assertFalse(early["planned"])
+            again = await plan(**scope, now_utc=quiet+timedelta(seconds=1), snapshot_override={})
+            self.assertEqual(again["reason"], "retry_later")
+            with patch.object(svc, "_generate_plan", wraps=svc._generate_plan) as generate:
+                results = await asyncio.gather(*(plan(**scope, now_utc=daytime, snapshot_override={}) for _ in range(6)))
+                self.assertEqual(generate.await_count, 1)
+                self.assertEqual(sum(r["planned"] for r in results), 1)
+            for kind, day, lid in (("user_queue", 0, "manual"), ("companion_schedule", 0, "host"),
+                                   ("autonomous_daily", 1, "tomorrow"), ("user_queue", -3, "old")):
+                svc.storage.upsert_itinerary_leg({
+                    **scope, "id": lid, "place_id": target.place_id, "source": kind,
+                    "planned_depart_at": (daytime + timedelta(days=day)).isoformat(),
+                    "status": "completed" if day < 0 else "planned",
+                })
+            before = svc.get_itinerary(**scope, now_utc=daytime)
+            self.assertEqual(before["local_date"], "2026-12-16")
+            self.assertEqual([x["id"] for x in before["tomorrow"]], ["tomorrow"])
+            self.assertNotIn("old", [x["id"] for x in before["legs"]])
+            self.assertEqual(before["timezone"], "Asia/Shanghai")
+            for bad in ([], "invalid", [{"place_id": here.place_id}, {"place_id": "gone"}]):
+                with self.assertRaises(ValueError):
+                    await svc.plan_itinerary({**scope, "legs": bad})
+            previous = before["plan_revision"]
+            with patch.object(svc.storage, "save_daily_plan_state", side_effect=OSError("disk")):
+                with self.assertRaises(OSError):
+                    await plan(**scope, now_utc=daytime, snapshot_override={}, force=True, plan_revision=previous)
+            self.assertEqual(svc.get_itinerary(**scope, now_utc=daytime)["plan_revision"], previous)
+            result = await plan(**scope, now_utc=daytime, snapshot_override={}, force=True, plan_revision=previous)
+            self.assertTrue(result["planned"])
+            self.assertEqual(result["preserved"], 3)
+            with self.assertRaises(ValueError):
+                await plan(**scope, now_utc=daytime, snapshot_override={}, force=True, plan_revision=previous)
+            for leg_id in ("manual", "host", "tomorrow"):
+                self.assertEqual(svc.storage.get_itinerary_leg(leg_id)["status"], "planned")
+            after = await plan(**scope, now_utc=daytime, snapshot_override={}, force=True)
+            self.assertFalse(after["planned"])
+            self.assertEqual(after["added"], 0)
+            overnight = await plan(**scope, now_utc=quiet-timedelta(hours=2), snapshot_override={}, force=True, preview=True)
+            self.assertTrue(overnight["suggestions"][0]["planned_depart_at"].startswith("2026-12-16T01:00:00"))
+            folder = self.tmp_dir / "daily-restart"
+            svc.storage.backup_to(folder / "world.sqlite3")
+            restored = MapCompanionService(data_dir=folder, config={"enable_online_routing": False},
+                                           offline_weather_only=True)
+            try:
+                with patch.object(restored, "_resolve_role_display_timezone", return_value="Asia/Shanghai"):
+                    restored.storage.cancel_itinerary_legs(world.world_id, rid)
+                    res = await restored.plan_autonomous_itinerary(**scope, now_utc=daytime, snapshot_override={})
+                    self.assertFalse(res["planned"])
+                    self.assertEqual(res["reason"], "already_planned")
+                    await restored.plan_itinerary({**scope, "legs": [{"place_id": here.place_id}], "source": "user_queue"})
+                    initial = restored.get_itinerary(**scope, now_utc=daytime)["plan_revision"]
+                    original = restored._generate_plan
+
+                    async def concurrent_edit(*args, **kwargs):
+                        batch = await original(*args, **kwargs)
+                        await restored.plan_itinerary({**scope, "legs": [{"place_id": target.place_id}]})
+                        return batch
+
+                    with patch.object(restored, "_generate_plan", side_effect=concurrent_edit):
+                        with self.assertRaises(ValueError):
+                            await restored.plan_autonomous_itinerary(
+                                **scope, now_utc=daytime, force=True, plan_revision=initial, snapshot_override={},
+                            )
+                    self.assertEqual(restored.get_itinerary(**scope)["cancelable_count"], 2)
+            finally:
+                restored.close()
+
+    async def test_suggestions_and_append_confirmations_never_replace_other_plans(self) -> None:
+        rid, world, _, here = self.svc.resolve_active_context()
+        plan = self.svc.plan_itinerary
+        target = {"role_id": rid, "world_id": world.world_id}
+        first = self.svc.get_itinerary(**target)
+        request = {**target, "action": "append", "plan_revision": first["plan_revision"], "request_id": "add",
+                   "legs": [{"place_id": here.place_id, "title": "manual"}], "source": "user_queue"}
+        inserted = await plan(request)
+        self.assertEqual(inserted["added"], 1)
+        replay = await plan(request)
+        self.assertTrue(replay["deduplicated"])
+        self.assertFalse(replay["planned"])
+        self.assertEqual(replay["added"], 0)
+        proposal = await plan({**target, "action": "suggest"})
+        self.assertEqual(proposal["plan_revision"], replay["plan_revision"])
+        self.assertFalse(proposal["planned"])
+        with self.assertRaises(ValueError):
+            await plan({**target, "action": "plan_today", "plan_revision": first["plan_revision"]})
+        with self.assertRaises(ValueError):
+            await plan({**request, "request_id": "new"})
+        self.assertEqual(self.svc.get_itinerary(**target)["cancelable_count"], 1)
+        self.assertEqual((await self.client.post("/api/itinerary/plan", data=b"{")).status, 400)
+        self.assertEqual((await self.client.get("/api/itinerary?scope=group")).status, 403)
+
     async def test_exact_departure_and_cancelled_or_expired_schedule_never_resurrects(self) -> None:
         svc = self.svc
         svc.config["enable_online_routing"] = False

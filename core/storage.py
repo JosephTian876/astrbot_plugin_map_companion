@@ -510,6 +510,17 @@ CREATE TABLE IF NOT EXISTS scene_auto_art_state (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS daily_plans (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    local_day TEXT NOT NULL,
+    zone TEXT NOT NULL,
+    plan_revision TEXT NOT NULL DEFAULT '',
+    retry_after REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY(owner_key,role_id,world_id,local_day,zone)
+);
+
 CREATE TABLE IF NOT EXISTS calendar_receipts (
     owner_key TEXT NOT NULL,
     role_id TEXT NOT NULL,
@@ -3880,16 +3891,34 @@ class MapStorage:
             conn.execute(f"UPDATE itinerary_legs SET {', '.join(sets)} WHERE id=?", [*vals, lid])
             return self.get_itinerary_leg(lid)
 
+    def daily_plan_state(self, key: tuple[str, ...]) -> tuple[str, float]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT plan_revision,retry_after FROM daily_plans "
+                "WHERE owner_key=? AND role_id=? AND world_id=? AND local_day=? AND zone=?", key,
+            ).fetchone()
+        return (row["plan_revision"], row["retry_after"]) if row else ("", 0.0)
+
+    def save_daily_plan_state(self, key: tuple[str, ...], *, revision: str = "", retry_after: float = 0.0) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO daily_plans(owner_key,role_id,world_id,local_day,zone,plan_revision,retry_after)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner_key,role_id,world_id,local_day,zone) DO UPDATE SET
+                plan_revision=CASE WHEN excluded.plan_revision<>'' THEN excluded.plan_revision ELSE plan_revision END,
+                retry_after=excluded.retry_after""", (*key, revision, retry_after),
+            )
+
     def itinerary_revision(self, world_id: str, role_id: str) -> tuple[str, int]:
         """A cancellation claim describes the entire active plan, including rows outside the first page."""
         import hashlib
 
         digest = hashlib.sha256()
-        digest.update(json.dumps((world_id, role_id)).encode())
+        owner = self.private_owner(role_id)
+        digest.update(json.dumps((world_id, role_id, owner)).encode())
         with self._lock:
             rows = self._conn.execute(
                 """SELECT * FROM itinerary_legs WHERE world_id=? AND role_id=?
-                AND owner_key=? AND status IN ('planned','departed') ORDER BY id""", (world_id, role_id, self.private_owner(role_id)),
+                AND owner_key=? AND status IN ('planned','departed') ORDER BY id""", (world_id, role_id, owner),
             )
             count = 0
             for row in rows:

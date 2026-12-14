@@ -253,7 +253,11 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
                     return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             else:
                 legs = merged.get("legs_json", merged.get("legs", "[]"))
-                res = await service.plan_itinerary({"legs": legs, "source": "mcp"})
+                target = {k: merged[k] for k in ("role_id", "world_id", "request_id", "plan_revision") if k in merged}
+                if legs in (None, "", "[]", []):
+                    res = await service.plan_itinerary({**target, "action": "suggest"})
+                else:
+                    res = await service.plan_itinerary({**target, "legs": legs, "source": "mcp"})
             return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
         if act == "edit_indoor":
             res = await service.update_indoor_space(merged)

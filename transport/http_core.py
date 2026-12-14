@@ -401,7 +401,7 @@ def body_call(
 
     async def _handler(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         try:
-            payload = await req.json(require_object=method in ("cancel_itinerary", "respond_arrival_prompt", "queue_next_stop"))
+            payload = await req.json(require_object=method in ("cancel_itinerary", "plan_itinerary", "respond_arrival_prompt", "queue_next_stop"))
             if method == "cancel_itinerary" and not payload:
                 return err("请指定要取消的行程。", 400)
             scope = req.qs("scope").strip().lower()

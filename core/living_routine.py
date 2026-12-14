@@ -31,7 +31,7 @@ from .routine_constants import (
     resolve_room_in_space,
 )
 from .sleep_sync import is_companion_sleeping
-from .weather_service import normalize_wmo_weather_code, wmo_adverse_level
+from .weather_service import get_local_time_info, normalize_wmo_weather_code, wmo_adverse_level
 from .world_models import IndoorSpace, PlaceNode, RoomSpec, WeatherInfo, new_id
 
 DEFAULT_MANUAL_COOLDOWN_SECONDS = 1800.0  # 30 minutes: never fight recent manual user actions
@@ -1451,7 +1451,6 @@ class LivingRoutineEngine:
         self._last_checked_at: dict[str, float] = {}
         self._last_applied_fingerprint: dict[str, str] = {}
         self._last_indoor_stroll_at: dict[str, float] = {}
-        self._last_auto_plan_day: dict[str, str] = {}
 
     def should_stroll_indoor(
         self,
@@ -1466,14 +1465,6 @@ class LivingRoutineEngine:
             return False
         self._last_indoor_stroll_at[rid] = ts
         return True
-
-    def mark_auto_plan_day(self, role_id: str, day_key: str) -> None:
-        rid = str(role_id or "default").strip() or "default"
-        self._last_auto_plan_day[rid] = str(day_key or "")
-
-    def already_auto_planned_day(self, role_id: str, day_key: str) -> bool:
-        rid = str(role_id or "default").strip() or "default"
-        return bool(day_key) and self._last_auto_plan_day.get(rid) == day_key
 
     def mark_manual_override(self, role_id: str, *, cooldown_seconds: float | None = None) -> None:
         """Record a manual user interaction so routine sync will not override the user."""
@@ -1778,6 +1769,7 @@ def synthesize_autonomous_daily_itinerary(
     companion_snapshot: Mapping[str, Any] | None = None,
     max_stops: int = 4,
     allow_upcoming_day_if_night: bool = False,
+    role_timezone: str = "",
     structured: StructuredLifeSignals | None = None,
 ) -> list[dict[str, Any]]:
     """Synthesize a natural 2-4 stop daily itinerary from world landmarks, time, weather & mood (0 LLM calls)."""
@@ -1808,7 +1800,8 @@ def synthesize_autonomous_daily_itinerary(
     space_by_id = {sp.space_id: sp for sp in indoor_spaces}
     adverse = _is_weather_adverse(weather, structured=use_structured)
     mood_txt, energy = _extract_mood_energy(mood, snap, structured=structured)
-    day_seed = int(now.strftime("%Y%m%d"))
+    local = get_local_time_info(role_timezone or current_place.timezone, now)["local_dt"]
+    day_seed = int(local.strftime("%Y%m%d"))
 
     # Resolve local shelter/home within same-city or <=35km (never auto-fly home across continents!)
     local_home = (
@@ -1856,8 +1849,11 @@ def synthesize_autonomous_daily_itinerary(
             ]
         return []
     if allow_upcoming_day_if_night and (hour >= 23 or hour < 6):
-        hours_until_morning = (9 - hour) if hour < 6 else (33 - hour)
-        start_delay_minutes = max(60, hours_until_morning * 60)
+        morning = local.replace(hour=9, minute=0, second=0, microsecond=0)
+        if hour >= 23:
+            morning += timedelta(days=1)
+        day_seed = int(morning.strftime("%Y%m%d"))
+        start_delay_minutes = max(60, (morning.astimezone(timezone.utc) - now).total_seconds() / 60)
         hour = 9
 
     # Strict same-city or <=35km guardrail: NEVER schedule cross-city flights for daily autonomous outings!
@@ -1917,7 +1913,7 @@ def synthesize_autonomous_daily_itinerary(
             or (home_place is not None and target.place_id == home_place.place_id)
         )
         dwell = 90 if is_return_home else (65 if energy < 0.45 else 45)
-        est_local_hour = (hour + int((depart_at - now).total_seconds() // 3600)) % 24
+        est_local_hour = get_local_time_info(target.timezone or role_timezone, arrive_at)["local_hour"]
         sp = space_by_id.get(target.indoor_space_id or "")
         room = _pick_room_for_hour(sp, est_local_hour, is_sleeping=False, mood_text=mood_txt, structured=structured)
         title = (

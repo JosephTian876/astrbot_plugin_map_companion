@@ -438,7 +438,10 @@ class CoCreateServiceMixin:
             if dom == "plan_itinerary":
                 if bool(patch.get("clear_only", False)):
                     return {"ok": True, **(await asyncio.to_thread(self.cancel_itinerary, {}))}
-                return {"ok": True, **(await self.plan_itinerary({"legs": patch.get("legs_json", patch.get("legs", "[]")), "source": "llm_tool"}))}
+                legs = patch.get("legs_json", patch.get("legs", "[]"))
+                target = {k: patch[k] for k in ("role_id", "world_id", "request_id", "plan_revision") if k in patch}
+                body = {"action": "suggest"} if legs in (None, "", "[]", []) else {"legs": legs, "source": "llm_tool"}
+                return {"ok": True, **(await self.plan_itinerary({**target, **body}))}
             if dom == "wishlist":
                 return await asyncio.to_thread(self.manage_wishlist, {**patch, "added_by": "role", "scope": scope})
             if dom == "illustrated_map" and scene_art_bridge is not None:

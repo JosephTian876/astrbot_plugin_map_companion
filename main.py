@@ -2823,10 +2823,13 @@ class MapCompanionPlugin(Star):
                     return "请先在行程页核对待取消的全部站点和计划版本。"
                 res = await asyncio.to_thread(self.service.cancel_itinerary, target)
                 return f"已取消 {res.get('cancelled', 0)} 站行程。"
-            res = await self.service.plan_itinerary({"legs": legs_json, "source": "llm_tool"})
+            automatic = legs_json.strip() in ("", "[]")
+            res = await self.service.plan_itinerary({} if automatic else {"legs": legs_json, "source": "llm_tool"})
         except (ValueError, KeyError, RuntimeError) as exc:
             return f"行程规划失败：{exc}"
-        legs = [l for l in (res.get("legs") or []) if l.get("status") in ("planned", "departed")]
+        legs = res.get("created_legs") if res.get("planned") else []
+        if res.get("reason") == "already_planned":
+            return "已有行程仍保留。请在行程页核对后再规划。"
         if not legs:
             return "当前时段暂未安排新的外出行程（如正值深夜休息或世界地标不足）。"
         summary = " → ".join(f"{l.get('place_name', l.get('place_id'))}({l.get('transit_mode', 'walk')})" for l in legs)
