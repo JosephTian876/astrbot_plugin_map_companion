@@ -118,6 +118,20 @@ python main.py --host 127.0.0.1 --port 18768
 
 独立预览优先使用 `--data-dir` 指定的目录，其次读取 `MAP_COMPANION_DATA_DIR`，默认写入用户主目录下的 `.map-companion`。若旧版在插件的 `data/` 中保存过世界，请先停止服务并备份整个目录，将副本放在插件目录以外，再用 `--data-dir` 指向副本。确认世界、相册和室内布局都可读取后，仍请保留原件。AstrBot 下沿用宿主管理的插件数据目录。
 
+### 分享模板和备份私人物品
+
+网页导出的 JSON 和 ZIP 用于分享地图结构。默认会隐藏名称、地理坐标和角色资料，跳过行程、记忆、相册和自定义底图。若选择了名称或底图，请先核对预览。共创蓝图默认只保留主题和氛围。
+
+需要保留所有角色与历史时，请先停用地图插件或关闭独立服务，在插件目录中运行以下命令。示例里的路径请替换为自己的独立数据目录、受保护的备份位置和一个尚不存在的还原目录。
+
+```bash
+python -m core.private_backup create ../map-data ../map-private.zip
+python -m core.private_backup verify ../map-private.zip
+python -m core.private_backup restore ../map-private.zip ../map-restored
+```
+
+私人备份含世界数据库、插件设置、相册、手记、室内装修和数据目录内的离线包，可能含精确位置与服务凭据，请勿外发。缓存、临时登录令牌和外部挂载的文件不在备份中。请另存主程序配置和外部文件。还原时会逐文件核对 SHA-256，并检查数据库完整性。请只还原自己信任的备份，在新目录核对世界和媒体后再切换，保留原目录。
+
 ### 运行全套自动化测试
 ```bash
 # 1. Python 后端全套单测（支持 pytest-xdist 并行）

@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from core.map_service import MapCompanionService
+from core.private_backup import create_backup, restore_backup
 from core.world_sharing import public_template
 from core.worldpack import TEMPLATE_DISPLAY_ORDER, WorldPackManager
 
@@ -92,3 +93,41 @@ async def test_import_is_an_idempotent_copy_and_rolls_back_failed_install(
         assert len(storage.list_world_snapshots(role)) == 1
     finally:
         service.close()
+
+
+def test_private_backup_round_trip_and_corruption_leave_original_untouched(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "source"
+    service = MapCompanionService(data_dir=root, offline_weather_only=True)
+    service.storage.save_setting("private_fixture", "only in personal backup")
+    service.close()
+    (root / ".standalone_auth_token").write_text("test-session")
+    original = root / "scene_art" / "test.png"
+    original.parent.mkdir(exist_ok=True)
+    original.write_bytes(b"original")
+    archive = tmp_path / "personal.zip"
+    count = create_backup(root, archive)
+    restored = tmp_path / "new"
+    assert restore_backup(archive, restored) == count
+    assert not (restored / ".standalone_auth_token").exists()
+    assert (restored / "scene_art" / "test.png").read_bytes() == b"original"
+    reopened = MapCompanionService(data_dir=restored, offline_weather_only=True)
+    try:
+        assert (
+            reopened.storage.get_setting("private_fixture") == "only in personal backup"
+        )
+    finally:
+        reopened.close()
+    with pytest.raises(ValueError):
+        restore_backup(archive, root)
+    damaged = tmp_path / "damaged.zip"
+    with zipfile.ZipFile(archive) as src, zipfile.ZipFile(damaged, "w") as out:
+        for name in src.namelist():
+            out.writestr(
+                name, b"tampered" if name.endswith("test.png") else src.read(name)
+            )
+    with pytest.raises(ValueError, match="校验失败"):
+        restore_backup(damaged, tmp_path / "failed")
+    assert not (tmp_path / "failed").exists()
+    assert original.read_bytes() == b"original"
