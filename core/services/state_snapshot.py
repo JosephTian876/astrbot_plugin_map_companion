@@ -32,6 +32,7 @@ from ..world_models import (
 )
 from ..world_context_writer import format_room_atmosphere
 from ..world_generator import CANONICAL_FURNITURE_TYPES
+from ..world_editor import backdrop_revision, primary_home, world_revision
 from .base import MapServiceBase
 from .role_scope import role_scoped
 
@@ -420,6 +421,7 @@ class StateSnapshotMixin(MapServiceBase):
                 current_place_id=presence.current_place_id,
             )
         )
+        home_id = primary_home(world, places)
         nodes = [
             {
                 "place_id": p.place_id,
@@ -436,7 +438,7 @@ class StateSnapshotMixin(MapServiceBase):
                     world_familiarity=world.world_familiarity,
                     discovered_place_ids=discovered_ids,
                 ),
-                "is_home": bool(p.indoor_space_id or p.fog_state == "home" or p.kind == "home"),
+                "is_home": p.place_id == home_id,
                 "is_current": p.place_id == presence.current_place_id,
                 "indoor_space_id": p.indoor_space_id or "",
                 "summary": p.summary,
@@ -449,7 +451,7 @@ class StateSnapshotMixin(MapServiceBase):
                 "from_place_id": e.from_place_id,
                 "to_place_id": e.to_place_id,
                 "mode": e.mode,
-                "duration_minutes": e.duration_min,
+                "duration_minutes": e.duration_min, "bidirectional": e.bidirectional, "origin": e.origin,
                 "label": e.label,
             }
             for e in edges
@@ -510,6 +512,7 @@ class StateSnapshotMixin(MapServiceBase):
             }
         return {
             "world_mode": world_mode,
+            "home_place_id": home_id,
             "world_name": world.name,
             "world_map_image_url": world_map_image_url,
             "nodes": nodes,
@@ -742,11 +745,16 @@ class StateSnapshotMixin(MapServiceBase):
             role_activities = binding.pop("activities", [])
             return {
                 "client_scope": "" if is_group else self.client_scope(rid),
+                "world_revision": "" if is_group else world_revision(world, places, edges),
+                "backdrop_revision": "" if is_group else backdrop_revision(world),
                 "transfer_version": 0 if is_group else 1,
                 "edit_version": 0 if is_group else 1,
                 "media_version": 0 if is_group else 1,
                 "itinerary_version": 0 if is_group else 1,
-                "world": public_world(world.to_dict()) if is_group else world.to_dict(),
+                "world_edit_version": 0 if is_group else 1,
+                "world": public_world(world.to_dict()) if is_group else {
+                    **world.to_dict(), "home_place_id": sync_fields["home_place_id"],
+                },
                 "worlds": [public_world(world.to_dict())] if is_group else [w.to_dict() for w in all_worlds_list],
                 "places": [public_place(p) for p in places_payload] if is_group else places_payload,
                 "wishlist": wishlist_items,
@@ -882,7 +890,11 @@ class StateSnapshotMixin(MapServiceBase):
             role_activities = binding.pop("activities", [])
             return {
                 "client_scope": "" if is_group else self.client_scope(rid),
-                "world": public_world(world.to_dict()) if is_group else world.to_dict(),
+                "world_revision": "" if is_group else world_revision(world, places, edges),
+                "backdrop_revision": "" if is_group else backdrop_revision(world),
+                "world": public_world(world.to_dict()) if is_group else {
+                    **world.to_dict(), "home_place_id": sync_fields["home_place_id"],
+                },
                 "places": [public_place(p) for p in places_payload] if is_group else places_payload,
                 "wishlist": wishlist_items,
                 "indoor_spaces": [] if is_group else indoor_spaces_payload,

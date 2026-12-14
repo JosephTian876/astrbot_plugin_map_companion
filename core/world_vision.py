@@ -183,6 +183,9 @@ def normalize_vision_map_proposal(
                 p["is_home"] = True
                 p["fog_state"] = "home"
 
+    for p in places:
+        p["is_home"] = p["place_id"] == rec_home_id
+
     routes: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
     raw_routes = raw.get("routes") if isinstance(raw.get("routes"), list) else []

@@ -498,6 +498,8 @@ def _normalize_vector_map(raw: Any) -> dict[str, Any]:
         "terrain_style": _normalize_terrain_style(src.get("terrain_style")),
         "routes": routes,
         "anchors": anchors,
+        "home_place_id": _safe_str(src.get("home_place_id"), ""),
+        "fog_revision": _safe_str(src.get("fog_revision"), ""),
     })
     return base
 
@@ -558,6 +560,7 @@ class World:
             "default_center": dict(self.default_center),
             "default_city": dict(self.default_city),
             "vector_map": _normalize_vector_map(self.vector_map),
+            "home_place_id": str(self.vector_map.get("home_place_id") or ""),
             "world_familiarity": _normalize_world_familiarity(self.world_familiarity),
             "discovered_place_ids": list(dict.fromkeys(str(p) for p in self.discovered_place_ids if str(p).strip())),
             "tags": list(self.tags),

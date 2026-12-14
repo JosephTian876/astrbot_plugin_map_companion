@@ -453,8 +453,11 @@ def resolve_authoritative_home_bedroom(
     Checks ONLY structured attributes (``place.kind == "home"``, ``place.fog_state == "home"``,
     ``room.kind == "bedroom"``, ``room.room_id == "bedroom"``, furniture ``type == "bed"``).
     """
-    home_place: PlaceNode | None = None
+    home_id = (world.vector_map.get("home_place_id") or "") if world else ""
+    home_place = next((p for p in places if p.place_id == home_id), None)
     for p in places:
+        if home_place:
+            break
         if (p.kind or "").strip().lower() == "home" or (p.fog_state or "").strip().lower() == "home":
             home_place = p
             break
@@ -476,7 +479,7 @@ def resolve_authoritative_home_bedroom(
                 (sp for sp in spaces if sp.place_id == home_place.place_id),
                 None,
             )
-        if target_space is None:
+        if target_space is None and not places:
             target_space = spaces[0]
 
     bedroom: RoomSpec | None = None

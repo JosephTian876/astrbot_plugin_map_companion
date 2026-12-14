@@ -105,7 +105,11 @@ def _field(upload: Upload, name: str, fallback: Any) -> Any:
 
 
 def resolve_active_world_map_art_key(service: Any, world_id: str | None = None, role_id: str | None = None) -> str:
-    _, world, _, _ = service.resolve_active_context(role_id=role_id, world_id=world_id)
+    rid = service.resolve_canonical_role_id(role_id)
+    active = service.storage.get_presence(rid)
+    world = service.storage.get_world(world_id or (active.world_id if active else ""))
+    if not world or world.role_id != rid:
+        return ""
     vec = world.vector_map if isinstance(world.vector_map, dict) else {}
     if str(vec.get("backdrop_mode") or "vector").strip().lower() == "vector":
         return ""
@@ -1104,24 +1108,30 @@ async def h_world_map_image_data(ctx: RouterContext, req: NeutralRequest) -> Htt
 
 
 @route_handler("world_vision_analyze")
+@_private_media
 async def h_world_vision_analyze(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
+        target = await asyncio.to_thread(ctx.service.world_edit_target, payload)
+        payload = {**target, **payload}
         image_ref = str(payload.get("data_url") or "").strip()
         if not image_ref:
-            art_key = resolve_active_world_map_art_key(
-                ctx.service, world_id=payload.get("world_id"), role_id=payload.get("role_id")
+            art_key = await asyncio.to_thread(
+                resolve_active_world_map_art_key, ctx.service, world_id=payload.get("world_id"), role_id=payload.get("role_id")
             )
             if art_key:
                 art_data = await asyncio.to_thread(ctx.scene_art_bridge.get_map_art_data_url, art_key)
                 if isinstance(art_data, dict):
                     image_ref = str(art_data.get("data_url") or "")
         return ok(await ctx.service.analyze_world_map_vision(payload, image_ref=image_ref))
-    except Exception as exc:
-        return err(f"AI 识图分析失败：{exc}", 400)
+    except ValueError as exc:
+        return err(str(exc), 400)
+    except Exception:
+        return err("暂时无法识别当前地图。", 503)
 
 
 @route_handler("world_editor_save")
+@_private_media
 async def h_world_editor_save(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()

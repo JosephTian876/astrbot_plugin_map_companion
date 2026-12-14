@@ -183,6 +183,9 @@ def public_template(
     vector = {
         "terrain_style": terrain if terrain in VALID_TERRAIN_STYLES else "coastal"
     }
+    home = ids.get(world.vector_map.get("home_place_id"))
+    if home:
+        vector["home_place_id"] = home
     assets: dict[str, bytes] = {}
     pending = set(selected_art)
     if "world" in pending:

@@ -2038,6 +2038,19 @@ class MapStorage:
             ).fetchall()
         return [self._row_to_indoor_space(r) for r in rows]
 
+    def rebind_indoor_space(self, space: IndoorSpace, place_id: str) -> None:
+        """Move a known space only when the destination already points back to it."""
+        with self._lock:
+            changed = self._conn.execute(
+                """UPDATE indoor_spaces SET place_id=?,layout_rev=layout_rev+1
+                WHERE world_id=? AND place_id=? AND space_id=? AND layout_rev=?
+                AND EXISTS (SELECT 1 FROM places p WHERE p.world_id=indoor_spaces.world_id
+                    AND p.place_id=? AND p.indoor_space_id=indoor_spaces.space_id)""",
+                (place_id, space.world_id, space.place_id, space.space_id, space.layout_rev, place_id),
+            )
+            if not changed.rowcount:
+                raise ValueError("房屋归属已变化，请重新确认。")
+
     def require_indoor_space(self, space_id: str, world_id: str, place_id: str | None = None) -> IndoorSpace:
         space = self.get_indoor_space(space_id)
         if not space or space.world_id != world_id or (place_id and place_id != space.place_id):

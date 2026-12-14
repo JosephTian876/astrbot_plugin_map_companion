@@ -486,6 +486,9 @@ class WorldLifecycleService(WorldEditingMixin):
 
         def switch() -> tuple[World, str]:
             with self.storage.transaction():
+                prior = self.storage.get_presence(role_id)
+                if "expected_world_id" in payload and (not prior or prior.world_id != payload["expected_world_id"]):
+                    raise ValueError("当前世界已经变化，请重新确认切换。")
                 world = self.storage.get_world(world_id) if world_id else None
                 if world_id and (world is None or world.role_id != role_id):
                     raise ValueError("目标世界已变更，请刷新后重新选择。")
