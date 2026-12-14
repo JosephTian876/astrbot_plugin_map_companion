@@ -201,14 +201,7 @@ def _state_revision_signature(
                 art_sig = f"{len(art_jobs)}:{latest_job.get('status', '')}:{latest_job.get('updated_at', '')}"
     except Exception:
         pass
-    wx_sig = ""
-    try:
-        ws_obj = getattr(svc, "weather_service", None)
-        wx_cache = getattr(ws_obj, "_cache", None)
-        if isinstance(wx_cache, dict) and wx_cache:
-            wx_sig = f"{len(wx_cache)}:{int(max(v[0] for v in wx_cache.values() if isinstance(v, tuple) and v))}"
-    except Exception:
-        pass
+    wx_sig = int(getattr(getattr(svc, "weather_service", None), "revision", 0))
     sig = (
         rev_num,
         presence_updated,
@@ -577,6 +570,11 @@ async def mobile_bundle(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
                 )
                 bundle["bootstrap"] = boot
 
+        rev_num, rev_sig = await asyncio.to_thread(
+            _state_revision_signature, ctx, role_id=role_id, world_id=world_id,
+            scope=scope, user_id=user_id, eff_port=eff_port,
+        )
+        bundle["revision"] = rev_num
         return await _encode_cached_json(
             req,
             bundle,

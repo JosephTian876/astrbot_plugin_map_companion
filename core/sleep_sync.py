@@ -395,7 +395,8 @@ def resolve_authoritative_timezone(
             clean = str(cand or "").strip()
             if clean:
                 _, canonical = resolve_tzinfo(clean)
-                return canonical
+                if canonical == clean:
+                    return canonical
 
         snap_mode = str(
             snapshot.get("timezone_mode")

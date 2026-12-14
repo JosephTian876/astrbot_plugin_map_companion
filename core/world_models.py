@@ -1313,6 +1313,7 @@ class WeatherInfo:
     fetched_at: str = field(default_factory=utc_now_iso)
     weather_code: int | None = None
     adverse_level: int | None = None
+    valid_until: str = ""
 
     def __post_init__(self) -> None:
         if self.weather_code is not None and not isinstance(self.weather_code, bool):
@@ -1341,6 +1342,9 @@ class WeatherInfo:
             "icon": self.icon,
             "solar_phase": self.solar_phase,
             "source": self.source,
+            "fetched_at": self.fetched_at,
+            "valid_until": self.valid_until,
+            "estimated": self.source == "fallback",
             "adverse_level": int(self.adverse_level if self.adverse_level is not None else 0),
         }
         if self.weather_code is not None:
@@ -1379,6 +1383,7 @@ class WeatherInfo:
             solar_phase=_safe_str(data.get("solar_phase"), "afternoon"),
             source=_safe_str(data.get("source"), "fallback"),
             fetched_at=_safe_str(data.get("fetched_at")) or utc_now_iso(),
+            valid_until=_safe_str(data.get("valid_until")),
             weather_code=wc,
             adverse_level=adv,
         )

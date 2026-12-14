@@ -1781,7 +1781,7 @@ class UserDeviceSyncService(MapServiceBase):
             if not cand or len(cand) > 64:
                 continue
             try:
-                if resolve_tzinfo(cand) is not None:
+                if resolve_tzinfo(cand)[1] == cand:
                     return cand
             except Exception:
                 continue

@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from .. import diagnostics
@@ -17,7 +17,7 @@ from ..public_scope import public_world, public_place, public_presence, public_s
 from ..fog_of_war import is_place_discovered, resolve_discovered_place_ids
 from ..indoor_archetypes import VENUE_FURNITURE_TYPES
 from ..room_sync import sanitize_daily_outfit
-from ..weather_service import weather_info_from_host_snapshot
+from ..weather_service import get_local_time_info, weather_for_phase, weather_info_from_host_snapshot
 from ..config_defaults import resolve_standalone_port
 from ..photo_autonomy import enrich_photo_pin_dict, load_photo_pin_meta_map
 from ..presence_fsm import build_scene_snapshot
@@ -52,27 +52,30 @@ class StateSnapshotMixin(MapServiceBase):
         """Prefer fresh, city-matched host weather snapshot (<= 90 min station TTL) for 100% dual-end consistency."""
         if world.mode != "real":
             return None
-        cache = getattr(self, "_cached_host_weather_by_place", None)
-        if not isinstance(cache, dict):
-            cache = {}
-            self._cached_host_weather_by_place = cache
+        cache = self._cached_host_weather_by_place
+        now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
         raw_def_city = getattr(world, "default_city", None)
         home_city_name = (
             str(raw_def_city.get("name") or "").strip()
             if isinstance(raw_def_city, Mapping)
             else str(raw_def_city or "").strip()
         )
-        cache_key = f"{world.world_id}:{place.city or place.place_id}:{eff_tz}"
+        cache_key = (self.private_owner(world.role_id), world.role_id, world.world_id, place.place_id,
+                     place.city, place.lat, place.lng, eff_tz)
         host_w = companion_snapshot.get("weather") if isinstance(companion_snapshot, Mapping) else None
-        if not isinstance(host_w, Mapping) or not host_w:
-            if allow_cached_host:
-                cached_entry = cache.get(cache_key)
-                if isinstance(cached_entry, tuple) and len(cached_entry) == 2:
-                    cached_ts, cached_w = cached_entry
-                    import time as _time
-                    if (_time.monotonic() - float(cached_ts)) <= 5400.0 and isinstance(cached_w, WeatherInfo):
-                        return cached_w
-            return None
+        with self._weather_observation_lock:
+            cached = cache.get(cache_key)
+            if cached and now >= datetime.fromisoformat(cached.valid_until):
+                cache.pop(cache_key, None)
+                self.weather_service.note_change()
+                cached = None
+            if not isinstance(host_w, Mapping) or not host_w:
+                if cached and allow_cached_host:
+                    phase = get_local_time_info(eff_tz, now)["solar_phase"]
+                    return weather_for_phase(cached, phase)
+                return None
         is_home_city = bool(
             (place.kind or "").strip().lower() == "home"
             or (place.fog_state or "").strip().lower() == "home"
@@ -91,8 +94,15 @@ class StateSnapshotMixin(MapServiceBase):
             max_age_seconds=5400.0,
         )
         if resolved is not None:
-            import time as _time
-            cache[cache_key] = (_time.monotonic(), resolved)
+            with self._weather_observation_lock:
+                previous = cache.get(cache_key)
+                if previous and previous.fetched_at > resolved.fetched_at:
+                    return weather_for_phase(previous, resolved.solar_phase)
+                if previous != resolved:
+                    if cache_key not in cache and len(cache) >= 128:
+                        cache.pop(next(iter(cache)))
+                    cache[cache_key] = resolved
+                    self.weather_service.note_change()
         return resolved
 
     def _build_snapshot_sync(
@@ -133,7 +143,7 @@ class StateSnapshotMixin(MapServiceBase):
                 tz_name=eff_tz,
                 city=place.city,
                 world_mode=world.mode,
-                cache_key=f"{world.world_id}:{place.city or place.place_id}:{eff_tz}",
+                cache_key=f"{world.role_id}:{world.world_id}:{place.place_id}:{eff_tz}",
                 now_utc=now_utc,
             )
         )
@@ -264,7 +274,7 @@ class StateSnapshotMixin(MapServiceBase):
                 tz_name=eff_tz,
                 city=place.city,
                 world_mode=world.mode,
-                cache_key=f"{world.world_id}:{place.city or place.place_id}:{eff_tz}",
+                cache_key=f"{world.role_id}:{world.world_id}:{place.place_id}:{eff_tz}",
                 now_utc=now_utc,
             )
         )
@@ -297,20 +307,8 @@ class StateSnapshotMixin(MapServiceBase):
             w_info = await role_weather_coro
             u_weather = None
 
-        # Detect notable weather shift for proactive candidate
-        weather_key = (world.role_id, world.world_id, place.place_id)
-        prev_code = self._last_weather_codes.get(weather_key)
-        if not observe_only and not is_group and prev_code and prev_code != w_info.code and w_info.code in ("snow_light", "snow", "rain", "rain_heavy", "storm"):
-            cand = self.encounter_engine.build_proactive_candidate(
-                role_id=world.role_id,
-                event_type="weather_shift",
-                place=place,
-                weather=w_info,
-            )
-            if cand is not None:
-                await asyncio.to_thread(self.storage.add_proactive_candidate, cand)
-        if not observe_only and not is_group:
-            self._last_weather_codes[weather_key] = w_info.code
+        if not observe_only and not is_group and w_info.source != "fallback":
+            await asyncio.to_thread(self._record_weather_shift, world, place, w_info)
 
         return await asyncio.to_thread(
             self._build_snapshot_sync,
@@ -323,6 +321,23 @@ class StateSnapshotMixin(MapServiceBase):
             companion_snapshot=comp_snap,
             now_utc=now_utc,
         )
+
+    def _record_weather_shift(self, world: World, place: PlaceNode, weather: WeatherInfo) -> None:
+        """Only advance the observation cursor after any resulting candidate is durable."""
+        key = (world.role_id, world.world_id, place.place_id)
+        with self._weather_candidate_lock:
+            prior = self._last_weather_codes.get(key)
+            if prior and prior[0] >= weather.fetched_at:
+                return
+            if prior and prior[1] != weather.code and weather.code in (
+                "snow_light", "snow", "rain", "rain_heavy", "storm", "thunderstorm",
+            ):
+                candidate = self.encounter_engine.build_proactive_candidate(
+                    role_id=world.role_id, event_type="weather_shift", place=place, weather=weather,
+                )
+                if candidate is not None:
+                    self.storage.add_proactive_candidate(candidate)
+            self._last_weather_codes[key] = (weather.fetched_at, weather.code)
 
     def _build_timeline(self, world: World, presence: PresenceState, *, include_private: bool = True) -> dict[str, Any]:
         logs = self.storage.list_journey_logs(world.world_id, limit=40, include_private=include_private)

@@ -487,6 +487,78 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
 # ---------------------------------------------------------------------------
 # 3. Host weather freshness, universal timezone/bilingual matching & city-mismatch fallback
 # ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_weather_preserves_observation_until_its_actual_expiry(tmp_path: Path) -> None:
+    import asyncio
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from core.weather_service import WeatherService
+    from core.world_models import WeatherInfo
+
+    now = datetime(2026, 12, 7, 17, 50, tzinfo=timezone.utc)
+    observation = {
+        "temperature_c": 0, "humidity_pct": 0, "wind_kph": 0, "weather_code": 67,
+        "observed_at": (now - timedelta(minutes=89)).isoformat(), "location_name": "Zurich",
+    }
+    assert weather_info_from_host_snapshot(
+        observation, place_city="日内瓦", place_id="zurich:one", place_timezone="Europe/Zurich",
+        now_utc=now, max_age_seconds=5400,
+    ) is None
+    svc = MapCompanionService(data_dir=tmp_path, config={"enable_online_routing": False}, offline_weather_only=True)
+    try:
+        rid, world, _, p = svc.resolve_active_context()
+        world = replace(world, mode="real")
+        place = replace(p, city="苏黎世")
+        target = dict(world=world, place=place, eff_tz="Europe/Zurich", allow_cached_host=True)
+        cold = svc._resolve_host_weather_if_fresh(**target, companion_snapshot={"weather": observation}, now_utc=now)
+        assert cold.weather_code == 67 and cold.wind_kph == cold.humidity_pct == 0
+        assert svc._resolve_host_weather_if_fresh(**target, now_utc=now).fetched_at == cold.fetched_at
+        for elapsed in (60, 120):
+            assert svc._resolve_host_weather_if_fresh(**target, now_utc=now + timedelta(seconds=elapsed)) is None
+        assert svc._resolve_live_user_timezone({"device": {"timezone": "bad/zone"}}, "Europe/Paris") == "Europe/Paris"
+
+        clear = WeatherInfo(source="open-meteo", fetched_at=now.isoformat())
+        rain = replace(clear, code="rain", fetched_at=(now + timedelta(minutes=2)).isoformat())
+        svc._record_weather_shift(world, place, clear)
+        svc._record_weather_shift(replace(world, world_id="elsewhere"), place, rain)
+        with patch.object(svc.storage, "add_proactive_candidate", side_effect=RuntimeError("disk")):
+            with pytest.raises(RuntimeError):
+                svc._record_weather_shift(world, place, rain)
+        with patch.object(svc.storage, "add_proactive_candidate") as save:
+            await asyncio.gather(*(asyncio.to_thread(svc._record_weather_shift, world, place, rain) for _ in range(8)))
+            assert save.call_count == 1
+    finally:
+        svc.close()
+
+    service = WeatherService(ttl_seconds=3600)
+    opts = dict(lat=45.0, lng=5.0, tz_name="UTC", city="fixture")
+    raw = dict(temperature_2m=0, relative_humidity_2m=0, wind_speed_10m=0, time=now.isoformat(), weather_code=67)
+    payload = json.dumps({"current": raw}).encode()
+    fake = AsyncMock(side_effect=[
+        (503, b"", ""), (200, payload, "application/json"), (200, b'{"current":{"weather_code":67}}', ""),
+    ])
+    with patch("core.weather_service.http_get_bytes", fake):
+        assert (await service.get_weather(**opts, now_utc=now)).source == "fallback"
+        assert (await service.get_weather(**opts, now_utc=now + timedelta(seconds=59))).source == "fallback"
+        recovered = await service.get_weather(**opts, now_utc=now + timedelta(seconds=61))
+        warm = await service.get_weather(**opts, now_utc=now + timedelta(minutes=3))
+        sync = service.get_weather_sync(**opts, now_utc=now + timedelta(minutes=3))
+        assert recovered.source == "open-meteo" and warm.weather_code == sync.weather_code == 67
+        assert warm.fetched_at == recovered.fetched_at == sync.fetched_at
+        assert warm.adverse_level == sync.adverse_level == recovered.adverse_level and warm.wind_kph == 0
+        assert (await service.get_weather(**opts, now_utc=now + timedelta(minutes=4), force_refresh=True)).source == "fallback"
+        assert fake.await_count == 3
+
+    service = WeatherService(ttl_seconds=12 * 3600)
+    day = now.replace(hour=12)
+    clear = WeatherInfo(source="open-meteo", weather_code=0, icon="sun", fetched_at=day.isoformat())
+    with patch.object(service, "_fetch_open_meteo", AsyncMock(return_value=clear)):
+        assert (await service.get_weather(**opts, now_utc=day)).icon == "sun"
+        late = await service.get_weather(**opts, now_utc=day.replace(hour=22))
+        assert late.icon == "moon" and late.weather_code == 0
+        assert service.get_weather_sync(**opts, now_utc=day.replace(hour=22)).icon == "moon"
+
+
 def test_host_weather_freshness_and_city_fallback() -> None:
     now = datetime(2026, 12, 7, 7, 0, 0, tzinfo=timezone.utc)
     fresh_zurich = {
@@ -513,7 +585,7 @@ def test_host_weather_freshness_and_city_fallback() -> None:
     assert w_ok.code == "partly_cloudy"
     assert w_ok.source == "host:qweather"
 
-    # Universal IANA timezone bilingual match (works for ANY city via place_timezone without hardcoding!)
+    # Verified multilingual alias, independent of the display timezone.
     fresh_lisbon = {**fresh_zurich, "location_name": "Lisbon"}
     w_tz = weather_info_from_host_snapshot(
         fresh_lisbon,
