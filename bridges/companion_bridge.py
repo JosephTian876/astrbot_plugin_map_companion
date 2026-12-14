@@ -1910,6 +1910,14 @@ class CompanionBridge:
             profile["effective_role_timezone"] = str(res.get("effective_role_timezone") or res.get("role_timezone") or "").strip()
             if res.get("platform_label"):
                 profile["private_chat_binding"]["platform_label"] = str(res["platform_label"]).strip()
+            binding = res.get("private_chat_binding")
+            if isinstance(binding, Mapping):
+                profile["private_chat_binding"] = {
+                    "bound": binding.get("bound") is True,
+                    "platform": str(binding.get("platform") or "")[:40],
+                    "platform_label": str(binding.get("platform_label") or "私聊会话")[:60],
+                    "badge_label": str(binding.get("badge_label") or "")[:80],
+                }
 
         # 2. Plan-A single-source timezone policy (``companion.timezone-policy.v1``) + snapshot identity
         if not profile["timezone_mode"]:

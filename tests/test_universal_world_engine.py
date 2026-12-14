@@ -346,7 +346,7 @@ class TestPersonaGeneratorAndCompanionProfile(unittest.IsolatedAsyncioTestCase):
             )
             conn.execute(
                 "INSERT INTO configuration_values VALUES (?, ?, ?, ?)",
-                ("role:default", "role.profile.name", json.dumps("林清浅", ensure_ascii=False), 1),
+                ("role:default", "role.profile.name", json.dumps("private database marker", ensure_ascii=False), 1),
             )
             conn.execute(
                 "INSERT INTO configuration_values VALUES (?, ?, ?, ?)",
@@ -379,6 +379,10 @@ class TestPersonaGeneratorAndCompanionProfile(unittest.IsolatedAsyncioTestCase):
                 display_name="Telegram 私聊",
             )
             fake_host = types.SimpleNamespace(
+                get_role_profile=lambda **kwargs: {
+                    "name": "林清浅", "persona": "住在江南水乡的茶艺师", "city": "苏州",
+                    "private_chat_binding": {"bound": True, "platform": "telegram", "platform_label": "Telegram 私聊"},
+                },
                 controller=types.SimpleNamespace(
                     data_root=pc_data,
                     runtime=types.SimpleNamespace(data_root=pc_data),
