@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from memory_fixture import private_target  # noqa: E402
 from bridges.memory_bridge import MemoryBridge  # noqa: E402
 from bridges.scene_art_bridge import SceneArtBridge  # noqa: E402
 from bridges.web_server import MapWebServer  # noqa: E402
@@ -71,6 +72,9 @@ class _FakeMemoryCompanionBridge:
         self,
         *,
         user_id: str = "",
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        role_id: str = "",
         geo_place_id: str = "",
         geo_world_id: str = "",
         geo_city: str = "",
@@ -218,6 +222,7 @@ class TestV241PrefsAndSynergyHttp(AioHTTPTestCase):
         self.memory_bridge.get_external_bridge = lambda: self.fake_mc  # type: ignore[method-assign]
 
         self.svc.attach_hooks(
+            memory_target_fn=private_target("test_user_42"),
             memory_recorder=self.memory_bridge.record_memory,
             memory_querier=self.memory_bridge.query_place_memories,
             location_memory_querier=self.memory_bridge.query_location_memories,
@@ -582,6 +587,7 @@ class TestV241MemoryBridgeResilienceAndDashboardParity(unittest.IsolatedAsyncioT
             data_dir=self.tmp_dir / "data",
             offline_weather_only=True,
         )
+        self.svc.attach_hooks(memory_target_fn=private_target())
         self.mbridge = MemoryBridge(self.svc)
 
     async def asyncTearDown(self) -> None:
@@ -648,6 +654,92 @@ class TestV241MemoryBridgeResilienceAndDashboardParity(unittest.IsolatedAsyncioT
         self.mbridge.invalidate_location_cache()
         await self.mbridge.query_location_memories("晨光海滨公寓", "晨光海滨城", limit=4)
         self.assertEqual(len(good_bridge.search_calls), 2)
+
+    async def test_memory_recall_cache_hard_limit_reload_and_late_delete(self) -> None:
+        _, world, _, place = self.svc.resolve_active_context()
+        peer = _FakeMemoryCompanionBridge(geo_items=[{"id": "remote", "content": "before edit"}])
+        self.mbridge.get_external_bridge = lambda: peer
+        target = dict(role_id=world.role_id, world_id=world.world_id, include_local=False)
+
+        async def read(pid: str):
+            return await self.mbridge.query_location_memories("place", place_id=pid, **target)
+
+        for idx in range(100):
+            assert await read(f"place_{idx}")
+            assert len(self.mbridge._location_cache) <= 64
+        peer.geo_calls.clear()
+        results = await asyncio.gather(*(read(place.place_id) for _ in range(16)))
+        assert len(peer.geo_calls) == 1
+        results[0][0]["metadata"]["room_name"] = "caller mutated"
+        assert "room_name" not in (await read(place.place_id))[0]["metadata"]
+
+        started, release = asyncio.Event(), asyncio.Event()
+
+        class SlowPeer:
+            async def query_geo_memories(self, **kwargs: Any):
+                started.set()
+                await release.wait()
+                return [{"id": "deleted", "content": "stale"}]
+
+        peer = SlowPeer()
+        late = asyncio.create_task(read(place.place_id))
+        await asyncio.wait_for(started.wait(), 1)
+        self.mbridge.invalidate_location_cache()
+        release.set()
+        assert await late == []
+        assert not self.mbridge._location_cache
+
+        peer = _FakeMemoryCompanionBridge(geo_items=[{"id": "after", "content": "reconnected"}])
+        assert (await read(place.place_id))[0]["id"] == "after"
+        peer._active = False
+        assert await read(place.place_id) == []
+        peer._active = True
+        peer.geo_items = []
+        assert await read(place.place_id) == []
+        assert len(peer.geo_calls) == 2
+
+    async def test_memory_recall_keeps_distinct_sources_and_actual_furniture(self) -> None:
+        from core.memory_recall import capsule_key
+
+        rid, world, _, place = self.svc.resolve_active_context()
+        common = "shared opening " * 10
+        local = self.svc.add_memory({
+            "title": "local", "content": common + "A", "room_id": "room_a",
+            "furniture_id": "table_a", "furniture": "桌子",
+        })
+        external = [
+            {"id": "place", "content": common + "B", "metadata": {"account_id": "private"}},
+            {"id": "other", "content": common + "C",
+             "metadata": {"geo_room_id": "room_b", "furniture": "桌子"}},
+            {"id": "room", "content": common + "D", "metadata": {"geo_room_id": "room_a"}},
+            {"id": "other_user", "content": "wrong", "metadata": {"user_id": "wrong"}},
+        ]
+        peer = _FakeMemoryCompanionBridge(geo_items=external)
+        self.mbridge.get_external_bridge = lambda: peer
+        target = dict(
+            place_name=place.name, place_id=place.place_id, world_id=world.world_id, role_id=rid,
+            room_id="room_a", furniture_name="桌子", furniture_id="table_a",
+        )
+        rows = await self.mbridge.query_location_memories(**target, limit=3)
+        assert [r["id"] for r in rows] == [local["memory"]["memory_id"], "room", "place"]
+        assert [r["match_scope"] for r in rows] == ["item", "room", "place"]
+        assert not rows[-1]["room_name"] and not rows[-1]["furniture"]
+        assert "account_id" not in rows[-1]["metadata"]
+        rows = await self.mbridge.query_location_memories(**target, limit=8)
+        assert [r["content"][-1] for r in rows] == ["A", "D", "B", "C"]
+        assert rows[-1]["room_id"] == "room_b" and rows[-1]["match_scope"] == "place"
+        peer.geo_items[0]["external_event_id"] = capsule_key(local["memory"]["memory_id"])
+        rows = await self.mbridge.query_location_memories(**target, bypass_cache=True)
+        assert [r["content"][-1] for r in rows] == ["A", "D", "C"]
+        peer.raise_on_call = True
+        rows = await self.mbridge.query_location_memories(**target, bypass_cache=True)
+        assert [r["id"] for r in rows] == [local["memory"]["memory_id"]]
+        for idx in range(24):
+            self.svc.add_memory({"title": "at this location", "content": str(idx)})
+        rows = await self.mbridge.query_location_memories(**target, limit=1, bypass_cache=True)
+        assert rows[0]["id"] == local["memory"]["memory_id"]
+        with self.assertRaises(ValueError):
+            await self.svc.get_scene_memories(place_id="deleted_place")
 
     async def test_dashboard_bridge_routes_mirror_all_v241_endpoints(self) -> None:
         ctx = _FakeAstrBotContext()

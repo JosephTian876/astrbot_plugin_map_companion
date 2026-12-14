@@ -633,13 +633,16 @@ async def scene_memories(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             place_id=req.q("place_id") or None,
             room_id=req.q("room_id") or None,
             furniture=req.q("furniture") or "",
+            furniture_id=req.q("furniture_id") or "",
             limit=limit,
             scope=_scope(req),
             user_id=_user_id(req),
         )
         return ok(data)
-    except Exception as exc:
-        return err(f"查询地点记忆胶囊失败：{exc}", 400)
+    except ValueError:
+        return err("目标地点已变更，请刷新后重新选择。", 400)
+    except Exception:
+        return err("暂时无法读取地点记忆，请稍后重试。", 503)
 
 
 @route_handler("memory_atlas_jump")

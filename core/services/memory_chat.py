@@ -13,6 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 from .. import diagnostics
+from ..memory_recall import normalize_capsule, rank_capsules
 from ..public_scope import public_world, public_place, public_snapshot
 from ..world_context_writer import (
     STANDALONE_SPATIAL_GUIDANCE,
@@ -26,7 +27,6 @@ from ..world_models import (
     MOOD_LABELS,
     PlaceMemory,
     PlaceNode,
-    PresenceState,
     SceneMessage,
     SceneSnapshot,
     WeatherInfo,
@@ -51,6 +51,7 @@ class MemoryChatService(MapServiceBase):
         place_id: str | None = None,
         room_id: str | None = None,
         furniture: str = "",
+        furniture_id: str = "",
         limit: int = 8,
         scope: str = "private",
         user_id: str | None = None,
@@ -72,12 +73,13 @@ class MemoryChatService(MapServiceBase):
         eff_uid = str(user_id or current_scope()[0] or "").strip()[:64]
 
         def _resolve_mem_target_sync():
-            r_id, w, pres, cur_pl = self.resolve_active_context(role_id, world_id)
+            r_id, w, pres, cur_pl = self.resolve_active_context(role_id, world_id, auto_advance_commute=False)
             t_place = cur_pl
             if place_id:
                 found = self.storage.get_place(w.world_id, str(place_id).strip())
-                if found is not None:
-                    t_place = found
+                if found is None:
+                    raise ValueError("目标地点已变更，请刷新后重新选择。")
+                t_place = found
             in_sp = self._resolve_indoor_for_place(w.world_id, t_place)
             return r_id, w, pres, cur_pl, t_place, in_sp
 
@@ -97,87 +99,50 @@ class MemoryChatService(MapServiceBase):
             for rm in indoor_space.rooms:
                 if rm.room_id == clean_room_id or rm.name == clean_room_id:
                     resolved_room_name = rm.name
+                    clean_room_id = rm.room_id
                     break
-        if not resolved_room_name and clean_room_id:
-            resolved_room_name = clean_room_id
+        if not resolved_room_name:
+            clean_room_id = ""
 
         clean_furniture = str(furniture or "").strip()[:60]
         bounded_limit = max(1, min(30, int(limit or 8)))
 
+        target = {
+            "room_id": clean_room_id,
+            "room_name": resolved_room_name,
+            "furniture_id": str(furniture_id or "").strip()[:120],
+            "furniture_name": clean_furniture,
+            "limit": bounded_limit,
+        }
         capsules: list[dict[str, Any]] = []
         querier = self._location_memory_querier
         if callable(querier):
             try:
-                q_kwargs: dict[str, Any] = {
-                    "room_name": resolved_room_name,
-                    "furniture_name": clean_furniture,
-                    "limit": bounded_limit,
-                    "role_id": rid,
-                    "world_id": world.world_id,
-                    "place_id": target_place.place_id,
-                    "scope_kind": norm_scope,
-                }
-                if eff_uid:
-                    try:
-                        q_sig = inspect.signature(querier)
-                        if "user_id" in q_sig.parameters or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD for p in q_sig.parameters.values()
-                        ):
-                            q_kwargs["user_id"] = eff_uid
-                    except (TypeError, ValueError):
-                        pass
-                res = querier(
-                    target_place.name,
-                    resolved_city,
-                    **q_kwargs,
-                )
-                if inspect.isawaitable(res):
-                    res = await res
+                result = self._call_memory_hook(querier, {
+                    "place_name": target_place.name, "city": resolved_city, **target,
+                    "role_id": rid, "world_id": world.world_id, "place_id": target_place.place_id,
+                    "scope_kind": norm_scope, "user_id": eff_uid,
+                })
+                res = await result if inspect.isawaitable(result) else result
                 if isinstance(res, list):
                     capsules = [dict(item) for item in res if isinstance(item, Mapping)]
             except Exception as exc:
                 diagnostics.logger.debug("Location memory querier fallback: %s", type(exc).__name__)
-                capsules = []
-        else:
-            # Standalone fallback directly from local SQLite place_memories
-            local_mems = await asyncio.to_thread(
-                self.storage.list_place_memories,
-                world.world_id,
-                place_id=target_place.place_id,
-                include_private=True,
-                limit=bounded_limit,
-                role_id=rid,
+        if not capsules:
+            memories = await asyncio.to_thread(
+                self.storage.list_place_memories, world.world_id, place_id=target_place.place_id,
+                include_private=True, limit=max(16, bounded_limit * 2), role_id=rid,
+                room_id=clean_room_id, room_name=resolved_room_name,
+                furniture_id=target["furniture_id"], furniture=clean_furniture,
             )
-            for mem in local_mems:
-                md = mem.metadata if isinstance(mem.metadata, dict) else {}
-                body = " ".join(str(mem.content or "").split()).strip()
-                if not body:
-                    continue
-                capsules.append(
-                    {
-                        "id": mem.memory_id,
-                        "memory_id": mem.memory_id,
-                        "title": str(mem.title or f"{target_place.name} · 记忆胶囊")[:80],
-                        "summary": body[:119] + "…" if len(body) > 120 else body,
-                        "content": body[:2000],
-                        "place_id": str(md.get("geo_place_id") or mem.place_id or target_place.place_id)[:120],
-                        "world_id": str(md.get("geo_world_id") or mem.world_id or world.world_id)[:120],
-                        "place_name": str(md.get("geo_place_name") or target_place.name)[:80],
-                        "city": str(md.get("geo_city") or resolved_city)[:60],
-                        "room_name": str(md.get("room_name") or resolved_room_name)[:60],
-                        "furniture": str(md.get("furniture") or clean_furniture)[:60],
-                        "emotion": str(md.get("emotion") or md.get("mood_label") or "")[:40],
-                        "created_at": mem.created_at,
-                        "visibility": str(mem.visibility or "private_pair"),
-                        "source": "local",
-                        "can_delete": True,
-                        "image_url": str(md.get("image_url") or "")[:512],
-                        "art_key": str(md.get("art_key") or "")[:120],
-                        "cache_key": str(md.get("cache_key") or "")[:120],
-                        "album_entry_id": str(md.get("album_entry_id") or "")[:120],
-                        "metadata": dict(md),
-                    }
+            for memory in memories:
+                row = normalize_capsule(
+                    memory.to_dict(), source="local", fallback_place_name=target_place.name,
+                    fallback_city=resolved_city,
                 )
+                if row:
+                    capsules.append(row)
+            capsules = rank_capsules(capsules, **target)
 
         return {
             "memories": capsules[:bounded_limit],
@@ -187,7 +152,9 @@ class MemoryChatService(MapServiceBase):
             "place_name": target_place.name,
             "city": resolved_city,
             "room_name": resolved_room_name,
+            "room_id": clean_room_id,
             "furniture": clean_furniture,
+            "furniture_id": target["furniture_id"],
         }
 
     @staticmethod
@@ -550,9 +517,11 @@ class MemoryChatService(MapServiceBase):
         }
 
     def add_memory(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        rid, world, presence, current_place = self.resolve_active_context(payload.get("role_id"))
+        rid, world, presence, current_place = self.resolve_active_context(payload.get("role_id"), payload.get("world_id"))
         place_id = str(payload.get("place_id") or current_place.place_id)
-        place = self.storage.get_place(world.world_id, place_id) or current_place
+        place = self.storage.get_place(world.world_id, place_id)
+        if place is None:
+            raise ValueError("目标地点已变更，请刷新后重新选择。")
         content = str(payload.get("content") or "").strip()
         if not content:
             raise ValueError("content is required")
@@ -578,7 +547,7 @@ class MemoryChatService(MapServiceBase):
             geo_meta["room_name"] = room_name_val
         if geo_event_kind in ("footprint", "room_build", "photo_pin", "co_build_milestone", "wishlist"):
             geo_meta["geo_event_kind"] = geo_event_kind
-        for opt_key in ("furniture", "emotion", "anchor_item"):
+        for opt_key in ("furniture", "furniture_id", "emotion", "anchor_item"):
             opt_val = str(payload.get(opt_key) or "").strip()[:60]
             if opt_val:
                 geo_meta[opt_key] = opt_val
@@ -630,7 +599,7 @@ class MemoryChatService(MapServiceBase):
             if anchor_val:
                 extra_cap_meta["geo_anchor_item"] = anchor_val
                 extra_cap_meta["anchor_item"] = anchor_val
-            for opt_k in ("furniture", "emotion", "mood", "photo_url"):
+            for opt_k in ("furniture", "furniture_id", "emotion", "mood", "photo_url"):
                 opt_v = str(payload.get(opt_k) or "").strip()
                 if opt_v:
                     extra_cap_meta[opt_k] = opt_v[:256]

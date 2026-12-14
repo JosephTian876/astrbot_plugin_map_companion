@@ -2235,6 +2235,10 @@ class MapStorage:
         include_private: bool = True,
         limit: int = 50,
         role_id: str | None = None,
+        room_id: str = "",
+        room_name: str = "",
+        furniture_id: str = "",
+        furniture: str = "",
     ) -> list[PlaceMemory]:
         clauses = ["world_id=?"]
         params: list[Any] = [world_id]
@@ -2246,8 +2250,24 @@ class MapStorage:
         if role_id is not None:
             clauses.append("role_id IN ('', ?)")
             params.append(_clean_role(role_id))
+        order = "created_at DESC, memory_id"
+        if room_id or room_name:
+            # Prioritize verified room/item metadata before limiting a busy place's history.
+            order = """CASE WHEN json_valid(metadata_json) THEN
+                CASE WHEN
+                    CASE WHEN ? <> '' AND COALESCE(json_extract(metadata_json, '$.geo_room_id'), '') <> ''
+                    THEN json_extract(metadata_json, '$.geo_room_id') = ?
+                    ELSE ? <> '' AND coalesce(json_extract(metadata_json, '$.geo_room_name'),
+                                              json_extract(metadata_json, '$.room_name')) = ? END
+                THEN CASE WHEN ? <> '' AND COALESCE(json_extract(metadata_json, '$.furniture_id'), '') <> ''
+                    THEN CASE WHEN json_extract(metadata_json, '$.furniture_id') = ? THEN 2 ELSE 1 END
+                    WHEN ? <> '' AND coalesce(json_extract(metadata_json, '$.furniture'),
+                                              json_extract(metadata_json, '$.geo_anchor_item')) = ? THEN 2
+                    ELSE 1 END
+                ELSE 0 END ELSE 0 END DESC, """ + order
+            params.extend((room_id, room_id, room_name, room_name, furniture_id, furniture_id, furniture, furniture))
         params.append(max(1, int(limit)))
-        sql = f"SELECT * FROM place_memories WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?"
+        sql = f"SELECT * FROM place_memories WHERE {' AND '.join(clauses)} ORDER BY {order} LIMIT ?"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [

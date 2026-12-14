@@ -28,6 +28,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 import main as map_main
 from bridges.companion_bridge import CompanionBridge, estimate_compact_tokens
+from memory_fixture import private_target  # noqa: E402
 from bridges.memory_bridge import MemoryBridge
 from bridges.web_server import MapWebServer
 from core.map_service import MapCompanionService
@@ -318,6 +319,7 @@ async def test_past_visit_hint_zero_cross_place_contamination_and_ranking(tmp_pa
                     ]
                 return []
 
+        svc.attach_hooks(memory_target_fn=private_target())
         fake_mc = _FakeExternalMC()
         mb.get_external_bridge = lambda: fake_mc  # type: ignore[method-assign]
         # Non-exact browse gets city item tagged match_scope="city" (not fabricating apartment name!)

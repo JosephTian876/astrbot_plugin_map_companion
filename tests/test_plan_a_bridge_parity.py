@@ -365,6 +365,9 @@ class _StrictPlanAMemoryPeer:
         *,
         user_id: str = "",
         role_id: str = "",
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        session_id: str = "",
         geo_place_id: str = "",
         geo_world_id: str = "",
         geo_city: str = "",
@@ -922,8 +925,7 @@ async def test_memory_bridge_legacy_peer_no_typeerror_fallback() -> None:
         assert not res["emitted"] and res["reason"] == "no_private_channel"
         assert legacy.persona_calls == 0
 
-        # query_location_memories calls query_geo_memories ONCE (skips city query since geo_city not declared!)
-        # and calls 1-arg search ONCE without top_k / session_context!
+        # Narrow readers cannot enforce the authenticated window. Never send private queries.
         rows = await mbridge.query_location_memories(
             place_name="转角咖啡馆",
             city="晨光城",
@@ -932,9 +934,9 @@ async def test_memory_bridge_legacy_peer_no_typeerror_fallback() -> None:
             external_bridge=legacy,
             include_local=False,
         )
-        assert legacy.geo_calls == 1
-        assert legacy.search_calls == 1
-        assert {r["id"] for r in rows} == {"leg_1", "leg_2"}
+        assert legacy.geo_calls == 0
+        assert legacy.search_calls == 0
+        assert rows == []
 
         # Group scope strictly isolated
         assert await mbridge.query_location_memories(

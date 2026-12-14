@@ -12,24 +12,24 @@ STRICT FTS DISCIPLINE (``pc_hook_contract.md`` Hook 6):
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
 import sys
-import threading
-import time
 import weakref
 from collections.abc import Mapping
 from typing import Any
 
 from . import diagnostics
+from .memory_cache import RecallCache
 
 try:
     from ..core.map_service import MapCompanionService
+    from ..core.memory_recall import capsule_key, normalize_capsule, rank_capsules
     from ..core.services.role_scope import current_memory_target, current_scope
     from ..core.world_models import PlaceNode
     from .peer_probe import PeerCapabilities, discard_awaitable
 except ImportError:
     from core.map_service import MapCompanionService
+    from core.memory_recall import capsule_key, normalize_capsule, rank_capsules
     from core.services.role_scope import current_memory_target, current_scope
     from core.world_models import PlaceNode
     from bridges.peer_probe import PeerCapabilities, discard_awaitable
@@ -143,16 +143,15 @@ class MemoryBridge:
 
     def __init__(self, service: MapCompanionService) -> None:
         self.service = service
-        self._cache_lock = threading.RLock()
-        self._location_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
+        self._recall = RecallCache(limit=LOCATION_CACHE_MAX_ENTRIES, ttl=LOCATION_CACHE_TTL_SECONDS)
+        self._location_cache = self._recall.rows
         self._pending_tasks: set[asyncio.Task[Any]] = set()
         self._thread_writes: set[Any] = set()
         self._peer_ref: weakref.ReferenceType[Any] | None = None
 
     def invalidate_location_cache(self) -> None:
         """Clear the short-TTL location memory capsule cache after writes."""
-        with self._cache_lock:
-            self._location_cache.clear()
+        self._recall.clear()
 
     def get_external_bridge(self) -> Any | None:
         if not self.service.config.get("enable_companion_bridge", True):
@@ -227,6 +226,7 @@ class MemoryBridge:
 
     async def drain_pending_tasks(self, timeout: float = 2.0) -> None:
         """Best-effort await for background async write tasks before plugin shutdown."""
+        await self._recall.close()
         pending = [t for t in list(self._pending_tasks) if not t.done()]
         pending.extend(asyncio.wrap_future(f) for f in list(self._thread_writes) if not f.done())
         if not pending:
@@ -564,11 +564,7 @@ class MemoryBridge:
             or extra_dict.get("event_id")
             or f"{role_id}|{world_id}|{place.place_id}|{eff_geo_kind}|{title}|{content}"
         ).strip()
-        idem_key = (
-            seed_id[:64]
-            if seed_id.startswith("cap_")
-            else f"cap_{hashlib.sha256(seed_id.encode('utf-8')).hexdigest()[:16]}"
-        )
+        idem_key = capsule_key(seed_id)
         capsule_meta: dict[str, Any] = self._merge_bridge_meta(
             {
                 **geo_meta,
@@ -719,11 +715,7 @@ class MemoryBridge:
         if caps is None:
             return {"updated": False, "reason": "standalone"}
         ref_id = str(memory_id or pin_id or "").strip()
-        idem_key = (
-            ref_id[:64]
-            if ref_id.startswith("cap_")
-            else (f"cap_{hashlib.sha256(ref_id.encode('utf-8')).hexdigest()[:16]}" if ref_id else "")
-        )
+        idem_key = capsule_key(ref_id)
         env = self._resolve_mc_identity_envelope(
             explicit_user_id=user_id,
             role_id=role_id,
@@ -813,11 +805,7 @@ class MemoryBridge:
         if caps is None:
             return {"deleted": False, "reason": "standalone"}
         ref_id = str(memory_id or pin_id or "").strip()
-        idem_key = (
-            ref_id[:64]
-            if ref_id.startswith("cap_")
-            else (f"cap_{hashlib.sha256(ref_id.encode('utf-8')).hexdigest()[:16]}" if ref_id else "")
-        )
+        idem_key = capsule_key(ref_id)
         del_pc = caps.first(("delete_capsule", "soft_delete_capsule"))
         if del_pc is None:
             return {"deleted": False, "reason": "method_unavailable", "idempotency_key": idem_key}
@@ -858,681 +846,207 @@ class MemoryBridge:
             diagnostics.logger.debug("memory_companion %s skipped: %s", del_pc.name, type(exc).__name__)
             return {"deleted": False, "reason": "error", "idempotency_key": idem_key}
 
+    @staticmethod
+    def _recall_key(env: Mapping[str, str], world_id: str, place_id: str) -> tuple[str, ...]:
+        return (
+            "place_sync", env["user_id"], env["owner_bot_id"], env["platform"],
+            env["session_id"], env["persona_id"], env["role_id"], world_id, place_id,
+        )
+
+    def _recall_peer(self, env: Mapping[str, str], explicit_peer: Any = None) -> Any:
+        if env["identity_error"] or not self.service.config.get("enable_companion_bridge", True):
+            return None
+        peer = explicit_peer if explicit_peer is not None else self.get_external_bridge()
+        return peer if self._is_external_bridge_usable(peer) else None
+
     def query_place_memories(
-        self,
-        *,
-        role_id: str,
-        place_id: str,
-        world_id: str | None = None,
-        user_id: str = "",
-        scope_kind: str = "private",
-        limit: int = 5,
-        external_bridge: Any | None = None,
+        self, *, role_id: str, place_id: str, world_id: str | None = None, user_id: str = "",
+        scope_kind: str = "private", limit: int = 5, external_bridge: Any | None = None,
     ) -> list[dict[str, Any]]:
-        """Query place memories from external bridge if available, else local SQLite mirror.
-
-        Safely bridges ``async def query_geo_memories`` peers without leaking unawaited
-        coroutines, and strictly enforces fail-closed group privacy isolation.
-        """
-        is_group = (scope_kind or "private").strip().lower() == "group"
-        results: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        env = self._resolve_mc_identity_envelope(
-            explicit_user_id=user_id,
-            role_id=role_id,
-            scope="group" if is_group else "private",
+        """Serve exact hits immediately and warm a missing asynchronous result once."""
+        if not world_id:
+            role_id, world, _, _ = self.service.resolve_active_context(role_id=role_id)
+            world_id = world.world_id
+        private = scope_kind == "private"
+        limit = max(1, min(30, int(limit)))
+        local = self.service.storage.list_place_memories(
+            world_id, place_id=place_id, include_private=private, limit=limit, role_id=role_id,
         )
-
-        # 1. External memory_companion query (private scope ONLY)
-        if not is_group:
-            caps = self._peer(external_bridge)
-            query_pc = caps.get("query_geo_memories") if caps is not None else None
-            if query_pc is not None:
-                q_kwargs: dict[str, Any] = {
-                    "user_id": env["user_id"],
-                    "role_id": role_id,
-                    "geo_place_id": place_id,
-                    "scope": "private",
-                    "include_private": True,
-                    "limit": max(1, int(limit)),
-                }
-                for id_k in ("bot_id", "owner_bot_id", "platform", "persona_id", "session_id"):
-                    if env.get(id_k):
-                        q_kwargs[id_k] = env[id_k]
-                if world_id:
-                    q_kwargs["geo_world_id"] = world_id
-                if query_pc.can_call(**q_kwargs):
-                    ext_items: Any = []
-                    try:
-                        if not query_pc.is_coroutine_function:
-                            ext_items = query_pc.call(**q_kwargs)
-                            if discard_awaitable(ext_items):
-                                ext_items = []
-                        else:
-                            cache_tag = (
-                                "place_sync",
-                                env["user_id"],
-                                env["bot_id"],
-                                env["persona_id"],
-                                str(role_id or ""),
-                                str(world_id or ""),
-                                str(place_id or ""),
-                            )
-                            now_m = time.monotonic()
-                            with self._cache_lock:
-                                cached_hit = self._location_cache.get(cache_tag)
-                            if external_bridge is None and cached_hit is not None and (now_m - cached_hit[0]) <= LOCATION_CACHE_TTL_SECONDS:
-                                ext_items = [dict(x) for x in cached_hit[1]]
-                            else:
-                                try:
-                                    running_loop = asyncio.get_running_loop()
-                                except RuntimeError:
-                                    running_loop = None
-                                if running_loop is None:
-                                    main_loop = getattr(self.service, "_main_event_loop", None)
-                                    if (
-                                        main_loop is not None
-                                        and not main_loop.is_closed()
-                                        and main_loop.is_running()
-                                    ):
-                                        fut = asyncio.run_coroutine_threadsafe(
-                                            asyncio.wait_for(
-                                                query_pc.call(**q_kwargs),
-                                                timeout=DEFAULT_BRIDGE_READ_TIMEOUT,
-                                            ),
-                                            main_loop,
-                                        )
-                                        ext_items = fut.result(timeout=DEFAULT_BRIDGE_READ_TIMEOUT + 0.3)
-                                    else:
-                                        ext_items = asyncio.run(
-                                            asyncio.wait_for(
-                                                query_pc.call(**q_kwargs),
-                                                timeout=DEFAULT_BRIDGE_READ_TIMEOUT,
-                                            )
-                                        )
-                                    if isinstance(ext_items, list):
-                                        with self._cache_lock:
-                                            self._location_cache[cache_tag] = (
-                                                now_m,
-                                                [dict(x) for x in ext_items if isinstance(x, dict)],
-                                            )
-                                else:
-                                    if cached_hit is not None:
-                                        ext_items = [dict(x) for x in cached_hit[1]]
-
-                                    async def _warm_geo_cache() -> None:
-                                        try:
-                                            rows = await asyncio.wait_for(
-                                                query_pc.call(**q_kwargs),
-                                                timeout=DEFAULT_BRIDGE_READ_TIMEOUT,
-                                            )
-                                            if isinstance(rows, list):
-                                                with self._cache_lock:
-                                                    self._location_cache[cache_tag] = (
-                                                        time.monotonic(),
-                                                        [dict(x) for x in rows if isinstance(x, dict)],
-                                                    )
-                                        except Exception:
-                                            pass
-
-                                    warm_task = running_loop.create_task(_warm_geo_cache())
-                                    self._pending_tasks.add(warm_task)
-                                    warm_task.add_done_callback(self._pending_tasks.discard)
-                        for item in ext_items or []:
-                            if isinstance(item, dict):
-                                mid = str(item.get("memory_id") or item.get("id") or "")
-                                if mid and mid not in seen_ids:
-                                    seen_ids.add(mid)
-                                    results.append(item)
-                    except Exception as exc:
-                        diagnostics.logger.debug("memory_companion query_geo_memories skipped: %s", type(exc).__name__)
-
-        # 2. Local SQLite place_memories mirror (fail-closed public whitelist + role_id isolation!)
-        resolved_world_id = world_id
-        if not resolved_world_id:
-            _, world, _, _ = self.service.resolve_active_context(role_id=role_id)
-            resolved_world_id = world.world_id
-
-        local_mems = self.service.storage.list_place_memories(
-            resolved_world_id,
-            place_id=place_id,
-            include_private=not is_group,
-            limit=max(1, int(limit)),
-            role_id=role_id or None,
-        )
-        for mem in local_mems:
-            if is_group and str(mem.visibility or "").strip().lower() != "public":
-                continue
-            if mem.memory_id not in seen_ids:
-                seen_ids.add(mem.memory_id)
-                results.append(mem.to_dict())
-
-        return results[: max(1, int(limit))]
-
-    def _resolve_private_user_id(self, explicit_user_id: str = "", role_id: str = "") -> str:
-        return self._resolve_mc_identity_envelope(
-            explicit_user_id=explicit_user_id,
-            role_id=role_id,
-            scope="private",
-        )["user_id"]
+        rows = [mem.to_dict() for mem in local]
+        if not private:
+            return rows
+        env = self._resolve_mc_identity_envelope(explicit_user_id=user_id, role_id=role_id)
+        peer = self._recall_peer(env, external_bridge)
+        epoch = self._recall.observe(peer)
+        if peer is None:
+            return rows
+        key = self._recall_key(env, world_id, place_id)
+        hits = self._recall.get(key, epoch)
+        if hits is None:
+            refresh = self.query_location_memories(
+                "", role_id=role_id, world_id=world_id, place_id=place_id, user_id=user_id,
+                limit=limit, exact_place_only=True, external_bridge=external_bridge, include_local=False,
+            )
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                task = loop.create_task(refresh)
+                self._pending_tasks.add(task)
+                task.add_done_callback(self._pending_tasks.discard)
+            else:
+                owner = getattr(self.service, "_main_event_loop", None)
+                try:
+                    if owner is not None and owner.is_running():
+                        request = asyncio.run_coroutine_threadsafe(refresh, owner)
+                        hits = request.result(timeout=DEFAULT_BRIDGE_READ_TIMEOUT + 0.5)
+                    else:
+                        hits = asyncio.run(refresh)
+                except Exception as exc:
+                    refresh.close()
+                    diagnostics.logger.debug("Memory refresh skipped: %s", type(exc).__name__)
+        local_ids = {capsule_key(mem.memory_id) for mem in local}
+        rows.extend(row for row in hits or () if row.get("external_event_id") not in local_ids)
+        return rows[:limit]
 
     @staticmethod
     async def _invoke_bridge_read(
-        fn: Any,
-        *args: Any,
-        timeout_seconds: float = DEFAULT_BRIDGE_READ_TIMEOUT,
-        **kwargs: Any,
-    ) -> Any:
-        result = fn(*args, **kwargs)
-        if inspect.isawaitable(result):
-            return await asyncio.wait_for(result, timeout=max(0.1, float(timeout_seconds)))
+        fn: Any, *args: Any, timeout_seconds: float = DEFAULT_BRIDGE_READ_TIMEOUT, **kwargs: Any,
+    ) -> list[Any]:
+        async def read() -> Any:
+            if inspect.iscoroutinefunction(fn):
+                return await fn(*args, **kwargs)
+            result = await asyncio.to_thread(fn, *args, **kwargs)
+            return await result if inspect.isawaitable(result) else result
+
+        result = await asyncio.wait_for(read(), timeout=max(0.1, float(timeout_seconds)))
+        if not isinstance(result, list):
+            raise ValueError("invalid recall response")
         return result
 
-    @staticmethod
-    def _normalize_memory_capsule(
-        raw: Any,
-        *,
-        source: str,
-        fallback_place_name: str = "",
-        fallback_city: str = "",
-        fallback_room_name: str = "",
-        fallback_furniture: str = "",
-        match_scope: str = "place",
-    ) -> dict[str, Any] | None:
-        if not isinstance(raw, dict):
-            return None
-        raw_scope = str(raw.get("scope") or "").strip().lower()
-        raw_vis = str(raw.get("visibility") or "").strip().lower()
-        if source == "memory_companion":
-            if raw_scope == "group" or raw_vis == "private_secret":
-                return None
+    async def _read_external(
+        self, peer: Any, env: dict[str, str], *, world_id: str, place_id: str, place_name: str,
+        city: str, room_id: str, query: str, exact: bool, limit: int, timeout_seconds: float,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        caps = PeerCapabilities(peer)
+        geo = caps.get("query_geo_memories")
+        search = caps.get("search")
+        target = {k: v for k, v in env.items() if k != "identity_error" and v}
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        valid = True
 
-        eff_match_scope = str(match_scope or "place").strip().lower()
-        if eff_match_scope not in ("place", "city", "search"):
-            eff_match_scope = "place"
+        async def collect(method: Any, section: str, *args: Any, **params: Any) -> None:
+            nonlocal valid
+            kwargs = method.filter_kwargs(params)
+            if method.missing_required(len(args), kwargs):
+                return
+            try:
+                raw_rows = await self._invoke_bridge_read(method.fn, *args, timeout_seconds=timeout_seconds, **kwargs)
+            except Exception as exc:
+                valid = False
+                diagnostics.logger.debug("Memory recall skipped: %s", type(exc).__name__)
+                return
+            for raw in raw_rows:
+                if not isinstance(raw, dict):
+                    continue
+                meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+                # The host is authoritative. Discard contradictory attribution before display.
+                if any(row.get(k) and str(row[k]) != v for k, v in target.items() for row in (raw, meta)):
+                    continue
+                item = normalize_capsule(
+                    raw, source="memory_companion", fallback_place_name=place_name,
+                    fallback_city=city, match_scope=section,
+                )
+                if not item or item["id"] in seen:
+                    continue
+                if world_id and item["world_id"] and item["world_id"] != world_id:
+                    continue
+                if section == "place" and item["place_id"] and item["place_id"] != place_id:
+                    continue
+                if section == "city" and item["city"].casefold() != city.casefold():
+                    continue
+                seen.add(item["id"])
+                rows.append(item)
 
-        meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
-        geo = raw.get("geo") if isinstance(raw.get("geo"), dict) else {}
-
-        content = _clean_str(
-            raw.get("content") or raw.get("evidence_preview") or raw.get("canonical_summary") or "",
-            2000,
-        )
-        if not content:
-            return None
-
-        key_facts = raw.get("key_facts") if isinstance(raw.get("key_facts"), list) else []
-        first_fact = _clean_str(key_facts[0], 120) if key_facts else ""
-        canonical_summary = _clean_str(raw.get("canonical_summary") or raw.get("summary") or "", 160)
-
-        # Never fabricate place_name/room_name/furniture for non-exact (city/search) fallback results!
-        allow_place_fallback = eff_match_scope == "place"
-        place_name = _clean_str(
-            geo.get("geo_place_name")
-            or meta.get("geo_place_name")
-            or raw.get("place_name")
-            or (fallback_place_name if allow_place_fallback else ""),
-            80,
-        )
-        city = _clean_str(
-            geo.get("geo_city")
-            or meta.get("geo_city")
-            or raw.get("city")
-            or fallback_city,
-            60,
-        )
-        room_name = _clean_str(
-            geo.get("geo_room_name")
-            or meta.get("geo_room_name")
-            or meta.get("room_name")
-            or raw.get("room_name")
-            or (fallback_room_name if allow_place_fallback else ""),
-            60,
-        )
-        furniture = _clean_str(
-            geo.get("geo_anchor_item")
-            or meta.get("geo_anchor_item")
-            or meta.get("anchor_item")
-            or meta.get("furniture")
-            or meta.get("furniture_name")
-            or raw.get("furniture")
-            or (fallback_furniture if allow_place_fallback else ""),
-            60,
-        )
-        anchor_item = _clean_str(
-            geo.get("geo_anchor_item")
-            or meta.get("geo_anchor_item")
-            or meta.get("anchor_item")
-            or meta.get("furniture_id")
-            or raw.get("anchor_item")
-            or furniture,
-            60,
-        )
-        emotion = _clean_str(
-            raw.get("emotion")
-            or raw.get("mood")
-            or meta.get("emotion")
-            or meta.get("mood_label")
-            or raw.get("mood_label")
-            or meta.get("mood")
-            or "",
-            40,
-        )
-        title = _clean_str(
-            raw.get("title")
-            or meta.get("title")
-            or (first_fact[:36] if first_fact else "")
-            or (canonical_summary[:36] if canonical_summary else "")
-            or (f"{place_name} · 记忆胶囊" if place_name else (f"{city} · 记忆胶囊" if city else "共同记忆")),
-            80,
-        )
-        summary = canonical_summary or first_fact or _clean_str(content, 120)
-        created_at = str(
-            raw.get("occurred_at")
-            or raw.get("created_at")
-            or raw.get("updated_at")
-            or ""
-        ).strip()[:64]
-        mem_id = str(raw.get("id") or raw.get("memory_id") or raw.get("memory_ref") or "").strip()[:120]
-        if not mem_id:
-            mem_id = f"{source}:{abs(hash((title, content[:80], created_at)))}"
-
-        preserved_meta = dict(meta)
-        for gk in (
-            "geo_world_id",
-            "geo_place_id",
-            "geo_place_name",
-            "geo_city",
-            "geo_coords",
-            "geo_room_id",
-            "geo_room_name",
-            "geo_anchor_item",
-            "geo_event_kind",
-            "geo_lat",
-            "geo_lng",
-        ):
-            if gk in geo and gk not in preserved_meta:
-                preserved_meta[gk] = geo[gk]
-        if anchor_item and "geo_anchor_item" not in preserved_meta:
-            preserved_meta["geo_anchor_item"] = anchor_item
-        place_id = str(
-            geo.get("geo_place_id")
-            or preserved_meta.get("geo_place_id")
-            or raw.get("place_id")
-            or ""
-        ).strip()[:120]
-        world_id = str(
-            geo.get("geo_world_id")
-            or preserved_meta.get("geo_world_id")
-            or raw.get("world_id")
-            or ""
-        ).strip()[:120]
-        image_url = str(
-            preserved_meta.get("image_url")
-            or preserved_meta.get("photo_url")
-            or raw.get("image_url")
-            or raw.get("photo_url")
-            or ""
-        ).strip()[:512]
-        art_key = str(
-            preserved_meta.get("art_key")
-            or raw.get("art_key")
-            or ""
-        ).strip()[:120]
-        cache_key = str(
-            preserved_meta.get("cache_key")
-            or raw.get("cache_key")
-            or ""
-        ).strip()[:120]
-        album_entry_id = str(
-            preserved_meta.get("album_entry_id")
-            or raw.get("album_entry_id")
-            or ""
-        ).strip()[:120]
-        visibility = raw_vis or "private_pair"
-
-        return {
-            "id": mem_id,
-            "memory_id": mem_id,
-            "title": title,
-            "summary": summary,
-            "content": content,
-            "place_id": place_id,
-            "world_id": world_id,
-            "place_name": place_name,
-            "city": city,
-            "room_name": room_name,
-            "furniture": furniture,
-            "anchor_item": anchor_item,
-            "match_scope": eff_match_scope,
-            "emotion": emotion,
-            "created_at": created_at,
-            "visibility": visibility,
-            "source": source,
-            "can_delete": bool(source == "local"),
-            "image_url": image_url,
-            "art_key": art_key,
-            "cache_key": cache_key,
-            "album_entry_id": album_entry_id,
-            "metadata": preserved_meta,
-        }
+        if geo and all(geo.accepts(k) for k in ("user_id", "owner_bot_id", "role_id", "persona_id", "session_id")):
+            common = dict(target, include_private=True, geo_world_id=world_id, limit=limit)
+            can_geo = not world_id or geo.accepts("geo_world_id")
+            if can_geo and place_id and geo.accepts("geo_place_id"):
+                if room_id and geo.accepts("geo_room_id"):
+                    await collect(geo, "place", geo_place_id=place_id, geo_room_id=room_id, **common)
+                if len(rows) < limit:
+                    await collect(geo, "place", geo_place_id=place_id, **common)
+            if can_geo and not exact and city and len(rows) < limit and geo.accepts("geo_city"):
+                await collect(geo, "city", geo_city=city, **common)
+        if not exact and query and len(rows) < limit and search and search.accepts("session_context") and search.accepts_positional(1):
+            await collect(search, "search", query, session_context=target, top_k=limit)
+        return rows, valid
 
     async def query_location_memories(
-        self,
-        place_name: str,
-        city: str = "",
-        room_name: str = "",
-        furniture_name: str = "",
-        limit: int = 8,
-        *,
-        role_id: str = "",
-        world_id: str = "",
-        place_id: str = "",
-        user_id: str = "",
-        scope_kind: str = "private",
-        external_bridge: Any | None = None,
-        timeout_seconds: float = DEFAULT_BRIDGE_READ_TIMEOUT,
-        include_local: bool = True,
-        bypass_cache: bool = False,
-        exact_place_only: bool = False,
+        self, place_name: str, city: str = "", room_name: str = "", furniture_name: str = "",
+        limit: int = 8, *, role_id: str = "", world_id: str = "", place_id: str = "",
+        room_id: str = "", furniture_id: str = "", user_id: str = "", scope_kind: str = "private",
+        external_bridge: Any | None = None, timeout_seconds: float = DEFAULT_BRIDGE_READ_TIMEOUT,
+        include_local: bool = True, bypass_cache: bool = False, exact_place_only: bool = False,
     ) -> list[dict[str, Any]]:
-        """Safely query live ``memory_companion`` + local memories for a city/place/room/furniture.
-
-        STRICT INVARIANTS:
-        - Read-only, zero hard imports, timeout-guarded (never slows page loads).
-        - Private scope ONLY: strictly returns ``[]`` in ``group`` (or any non-private) scope!
-        - Short-TTL in-memory caching when querying the live external bridge.
-        """
-        if (scope_kind or "private").strip().lower() != "private":
+        """Merge the authorized local and external results before applying the page limit."""
+        if scope_kind != "private":
             return []
-
-        bounded_limit = max(1, min(30, int(limit or 8)))
-        c_place = _clean_str(place_name, 80)
-        c_city = _clean_str(city, 60)
-        c_room = _clean_str(room_name, 60)
-        c_furn = _clean_str(furniture_name, 60)
-        c_pid = str(place_id or "").strip()[:120]
-        c_wid = str(world_id or "").strip()[:120]
-        c_rid = str(role_id or "").strip()[:120]
-
-        env = self._resolve_mc_identity_envelope(
-            explicit_user_id=user_id,
-            role_id=c_rid,
-            scope="private",
-        )
-        resolved_uid = env["user_id"]
-
-        cache_key = (
-            resolved_uid,
-            env["bot_id"],
-            env["persona_id"],
-            "private",
-            c_rid,
-            c_wid,
-            c_pid,
-            c_place,
-            c_city,
-            c_room,
-            c_furn,
-            bounded_limit,
-            bool(include_local),
-            bool(exact_place_only),
-        )
-        now = time.monotonic()
-        if external_bridge is None and not bypass_cache:
-            with self._cache_lock:
-                cached = self._location_cache.get(cache_key)
-            if cached is not None and (now - cached[0]) <= LOCATION_CACHE_TTL_SECONDS:
-                return [dict(item) for item in cached[1]]
-
-        capsules: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        seen_signatures: set[str] = set()
-
-        def _append_capsule(item: dict[str, Any] | None) -> None:
-            if not item:
-                return
-            cid = str(item.get("id") or "")
-            sig = _clean_str(item.get("content") or "", 96).lower()
-            if (cid and cid in seen_ids) or (sig and sig in seen_signatures):
-                return
-            if cid:
-                seen_ids.add(cid)
-            if sig:
-                seen_signatures.add(sig)
-            capsules.append(item)
-
-        bridge_enabled = bool(self.service.config.get("enable_companion_bridge", True))
-        bridge = external_bridge if external_bridge is not None else (
-            self.get_external_bridge() if bridge_enabled else None
-        )
-        caps = self._peer(bridge) if bridge is not None else None
-        mc_degraded_error = False
-
-        if caps is not None:
-            # 1. Exact geo-tagged memory recall via MemoryCompanionBridge.query_geo_memories
-            geo_pc = caps.get("query_geo_memories")
-            if geo_pc is not None and (c_pid or c_city or c_wid):
-                geo_rows: Any = None
-                geo_kwargs: dict[str, Any] = {
-                    "user_id": resolved_uid,
-                    "scope": "private",
-                    "include_private": True,
-                    "limit": bounded_limit,
-                }
-                if c_rid:
-                    geo_kwargs["role_id"] = c_rid
-                for id_k in ("bot_id", "owner_bot_id", "platform", "persona_id", "session_id"):
-                    if env.get(id_k):
-                        geo_kwargs[id_k] = env[id_k]
-                if c_pid:
-                    geo_kwargs["geo_place_id"] = c_pid
-                elif c_city:
-                    geo_kwargs["geo_city"] = c_city
-                if c_wid and c_pid:
-                    geo_kwargs["geo_world_id"] = c_wid
-                # Only invoke if the peer accepts our primary spatial filter (or has **kwargs).
-                filtered_geo = geo_pc.filter_kwargs(geo_kwargs)
-                has_spatial_key = bool(
-                    (not c_pid or "geo_place_id" in filtered_geo)
-                    and (c_pid or not c_city or "geo_city" in filtered_geo)
+        limit = max(1, min(30, int(limit or 8)))
+        place_name = _clean_str(place_name, 80)
+        city = _clean_str(city, 60)
+        room_name = _clean_str(room_name, 60)
+        furniture_name = _clean_str(furniture_name, 60)
+        if not role_id:
+            role_id = self.service.resolve_canonical_role_id(current_scope()[1])
+        env = self._resolve_mc_identity_envelope(explicit_user_id=user_id, role_id=role_id)
+        peer = self._recall_peer(env, external_bridge)
+        epoch = self._recall.observe(peer)
+        key = self._recall_key(env, world_id, place_id)
+        query = " ".join(dict.fromkeys(term for term in (city, place_name, room_name, furniture_name) if term))
+        cache_key = ("location", key, query, room_id, furniture_id, limit, exact_place_only)
+        rows: list[dict[str, Any]] = []
+        if peer is not None:
+            async def load() -> list[dict[str, Any]]:
+                cached = self._recall.get(cache_key, epoch) if not bypass_cache else None
+                if cached is not None:
+                    return cached
+                items, valid = await self._read_external(
+                    peer, env, world_id=world_id, place_id=place_id, place_name=place_name, city=city,
+                    room_id=room_id, query=query, exact=exact_place_only, limit=limit, timeout_seconds=timeout_seconds,
                 )
-                if has_spatial_key and not geo_pc.missing_required(0, filtered_geo):
-                    try:
-                        geo_rows = await self._invoke_bridge_read(
-                            geo_pc.fn,
-                            timeout_seconds=timeout_seconds,
-                            **filtered_geo,
-                        )
-                    except asyncio.TimeoutError:
-                        mc_degraded_error = True
-                        diagnostics.logger.debug("memory_companion query_geo_memories timed out after %.2fs", timeout_seconds)
-                    except Exception as exc:
-                        mc_degraded_error = True
-                        diagnostics.logger.debug("memory_companion query_geo_memories skipped: %s", type(exc).__name__)
-
-                primary_scope = "place" if c_pid else "city"
-                for row in geo_rows or []:
-                    _append_capsule(
-                        self._normalize_memory_capsule(
-                            row,
-                            source="memory_companion",
-                            fallback_place_name=c_place,
-                            fallback_city=c_city,
-                            fallback_room_name=c_room,
-                            fallback_furniture=c_furn,
-                            match_scope=primary_scope,
-                        )
-                    )
-
-                # If place_id had fewer hits than limit and city is known, also check city-level geo memories
-                # ONLY when not in strict ``exact_place_only`` mode AND the peer declares ``geo_city``.
-                if not exact_place_only and c_pid and c_city and len(capsules) < bounded_limit and geo_pc.accepts("geo_city"):
-                    city_kwargs: dict[str, Any] = {
-                        "user_id": resolved_uid,
-                        "geo_city": c_city,
-                        "scope": "private",
-                        "include_private": True,
-                        "limit": bounded_limit,
-                    }
-                    if c_rid:
-                        city_kwargs["role_id"] = c_rid
-                    for id_k in ("bot_id", "owner_bot_id", "platform", "persona_id", "session_id"):
-                        if env.get(id_k):
-                            city_kwargs[id_k] = env[id_k]
-                    filtered_city = geo_pc.filter_kwargs(city_kwargs)
-                    if not geo_pc.missing_required(0, filtered_city):
-                        try:
-                            city_rows = await self._invoke_bridge_read(
-                                geo_pc.fn,
-                                timeout_seconds=timeout_seconds,
-                                **filtered_city,
-                            )
-                            for row in city_rows or []:
-                                _append_capsule(
-                                    self._normalize_memory_capsule(
-                                        row,
-                                        source="memory_companion",
-                                        fallback_place_name=c_place,
-                                        fallback_city=c_city,
-                                        fallback_room_name=c_room,
-                                        fallback_furniture=c_furn,
-                                        match_scope="city",
-                                    )
-                                )
-                        except asyncio.TimeoutError:
-                            mc_degraded_error = True
-                            diagnostics.logger.debug("memory_companion city geo query timed out after %.2fs", timeout_seconds)
-                        except Exception as exc:
-                            mc_degraded_error = True
-                            diagnostics.logger.debug("memory_companion city geo fallback skipped: %s", type(exc).__name__)
-
-            # 2. Semantic + FTS recall via MemoryCompanionBridge.search (skipped when exact_place_only=True!)
-            search_pc = caps.get("search")
-            query_terms: list[str] = []
-            for term in (c_city, c_place, c_room, c_furn):
-                if term and term not in query_terms:
-                    query_terms.append(term)
-            query_text = " ".join(query_terms).strip()
-            if not exact_place_only and search_pc is not None and query_text and len(capsules) < bounded_limit:
-                session_ctx: dict[str, Any] = {"scope": "private"}
-                if resolved_uid:
-                    session_ctx["user_id"] = resolved_uid
-                if env["bot_id"]:
-                    session_ctx["bot_id"] = env["bot_id"]
-                if env["owner_bot_id"]:
-                    session_ctx["owner_bot_id"] = env["owner_bot_id"]
-                if env["platform"]:
-                    session_ctx["platform"] = env["platform"]
-                if env["persona_id"]:
-                    session_ctx["persona_id"] = env["persona_id"]
-                if env["session_id"]:
-                    session_ctx["session_id"] = env["session_id"]
-                search_kwargs = search_pc.filter_kwargs({
-                    "session_context": session_ctx,
-                    "top_k": bounded_limit,
-                })
-                search_rows: Any = None
-                if search_pc.accepts_positional(1) and not search_pc.missing_required(1, search_kwargs):
-                    try:
-                        search_rows = await self._invoke_bridge_read(
-                            search_pc.fn,
-                            query_text,
-                            timeout_seconds=timeout_seconds,
-                            **search_kwargs,
-                        )
-                    except asyncio.TimeoutError:
-                        mc_degraded_error = True
-                        diagnostics.logger.debug("memory_companion search timed out after %.2fs", timeout_seconds)
-                    except Exception as exc:
-                        mc_degraded_error = True
-                        diagnostics.logger.debug("memory_companion search skipped: %s", type(exc).__name__)
-
-                for row in search_rows or []:
-                    _append_capsule(
-                        self._normalize_memory_capsule(
-                            row,
-                            source="memory_companion",
-                            fallback_place_name=c_place,
-                            fallback_city=c_city,
-                            fallback_room_name=c_room,
-                            fallback_furniture=c_furn,
-                            match_scope="search",
-                        )
-                    )
-
-        # 3. Local SQLite place_memories mirror (offloaded off event loop + role_id isolated!)
-        if include_local and len(capsules) < bounded_limit:
-            def _load_local_mems_sync() -> list[Any]:
-                resolved_wid = c_wid
-                if not resolved_wid:
-                    try:
-                        _, active_world, _, _ = self.service.resolve_active_context(role_id=c_rid or None)
-                        resolved_wid = active_world.world_id
-                    except Exception:
-                        resolved_wid = ""
-                if not resolved_wid:
+                if not self._is_external_bridge_usable(peer):
                     return []
+                if valid:
+                    self._recall.put(cache_key, epoch, items)
+                    if place_id:
+                        exact = [item for item in items if item["match_scope"] == "place"]
+                        self._recall.put(key, epoch, exact)
+                return items
+
+            rows = await self._recall.read((cache_key, timeout_seconds, bypass_cache), epoch, load)
+        if include_local:
+            def local_records() -> list[Any]:
+                wid = world_id
+                if not wid:
+                    _, world, _, _ = self.service.resolve_active_context(role_id=role_id)
+                    wid = world.world_id
                 return self.service.storage.list_place_memories(
-                    resolved_wid,
-                    place_id=c_pid or None,
-                    include_private=True,
-                    limit=max(bounded_limit * 2, 16),
-                    role_id=c_rid or None,
+                    wid, place_id=place_id or None, include_private=True, role_id=role_id,
+                    room_id=room_id, room_name=room_name, furniture_id=furniture_id, furniture=furniture_name,
+                    limit=max(2 * limit, 16),
                 )
 
-            local_mems = await asyncio.to_thread(_load_local_mems_sync)
-            if local_mems:
-                # Prefer entries matching room/furniture if specified
-                scored_local: list[tuple[int, Any]] = []
-                for mem in local_mems:
-                    md = mem.metadata if isinstance(mem.metadata, dict) else {}
-                    hay = f"{mem.title} {mem.content} {md.get('room_name', '')} {md.get('furniture', '')}".lower()
-                    score = 0
-                    if c_furn and c_furn.lower() in hay:
-                        score += 3
-                    if c_room and c_room.lower() in hay:
-                        score += 2
-                    if c_place and c_place.lower() in hay:
-                        score += 1
-                    scored_local.append((score, mem))
-                scored_local.sort(key=lambda pair: pair[0], reverse=True)
-                for _score, mem in scored_local:
-                    _append_capsule(
-                        self._normalize_memory_capsule(
-                            mem.to_dict(),
-                            source="local",
-                            fallback_place_name=c_place,
-                            fallback_city=c_city,
-                            fallback_room_name=c_room,
-                            fallback_furniture=c_furn,
-                            match_scope="place",
-                        )
-                    )
-
-        final_items = capsules[:bounded_limit]
-        if external_bridge is None and not mc_degraded_error:
-            with self._cache_lock:
-                if len(self._location_cache) >= LOCATION_CACHE_MAX_ENTRIES:
-                    oldest_key = min(self._location_cache, key=lambda k: self._location_cache[k][0])
-                    self._location_cache.pop(oldest_key, None)
-                self._location_cache[cache_key] = (now, [dict(item) for item in final_items])
-                if c_pid:
-                    # Only write strictly exact-place items into place_sync cache (prevent city/search pollution!)
-                    exact_items = [
-                        dict(item)
-                        for item in final_items
-                        if item.get("match_scope") == "place"
-                        and (not item.get("place_id") or item.get("place_id") == c_pid)
-                    ]
-                    if exact_items or exact_place_only:
-                        self._location_cache[
-                            ("place_sync", resolved_uid, env["bot_id"], env["persona_id"], c_rid, c_wid, c_pid)
-                        ] = (
-                            now,
-                            exact_items,
-                        )
-        return final_items
+            for mem in await asyncio.to_thread(local_records):
+                item = normalize_capsule(mem.to_dict(), source="local", fallback_place_name=place_name, fallback_city=city)
+                if item:
+                    rows.append(item)
+        return rank_capsules(
+            rows, room_id=room_id, room_name=room_name, furniture_id=furniture_id,
+            furniture_name=furniture_name, limit=limit,
+        )
 
     async def stage_atlas_jump(
         self,

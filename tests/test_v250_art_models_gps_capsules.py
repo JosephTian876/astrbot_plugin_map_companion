@@ -38,6 +38,7 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from bridges.companion_bridge import CompanionBridge
+from memory_fixture import private_target  # noqa: E402
 from bridges.memory_bridge import MemoryBridge
 from bridges.scene_art_bridge import SceneArtBridge
 from bridges.web_server import MapWebServer
@@ -598,7 +599,9 @@ class TestV250ArtModelsGpsCapsules(unittest.IsolatedAsyncioTestCase):
                 ]
 
         mem_bridge = MemoryBridge(self.service)
-        mem_bridge.get_external_bridge = lambda: AsyncMemoryPlugin()  # type: ignore[method-assign]
+        self.service.attach_hooks(memory_target_fn=private_target())
+        peer = AsyncMemoryPlugin()
+        mem_bridge.get_external_bridge = lambda: peer  # type: ignore[method-assign]
 
         # 1) Sync query_place_memories MUST emit 0 RuntimeWarning even when query_geo_memories is async!
         with warnings.catch_warnings(record=True) as caught:
