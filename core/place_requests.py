@@ -32,8 +32,13 @@ class PlaceRequest:
             raise ValueError("当前窗口身份不可用，请重新连接后再操作。")
         fingerprint = ""
         if request_id:
-            raw = json.dumps([kind, payload], ensure_ascii=False, sort_keys=True,
-                             separators=(",", ":"), allow_nan=False)
+            raw = json.dumps(
+                [kind, payload],
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
             fingerprint = hashlib.sha256(raw.encode()).hexdigest()
         return cls(owner, role_id, request_id, fingerprint)
 
@@ -58,5 +63,11 @@ class PlaceRequest:
             conn.execute(
                 "INSERT INTO place_request_receipts "
                 "(owner_key,role_id,request_id,fingerprint,record_id) VALUES(?,?,?,?,?)",
-                (self.owner, self.role_id, self.request_id, self.fingerprint, record_id),
+                (
+                    self.owner,
+                    self.role_id,
+                    self.request_id,
+                    self.fingerprint,
+                    record_id,
+                ),
             )
