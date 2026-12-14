@@ -189,12 +189,18 @@ class CoCreateServiceMixin:
         decision: str,
         expected_rev: int | None = None,
         scope: str = "private",
+        role_id: str | None = None,
     ) -> dict[str, Any]:
+        rid = self.resolve_canonical_role_id(role_id or self._scoped_role_id())
+        position = self.storage.get_presence(rid)
+        if not position:
+            raise ValueError("当前角色没有活动世界。")
         return self.cocreate.decide_proposal(
             proposal_id,
             decision,
             expected_rev=expected_rev,
             scope=scope,
+            world_id=position.world_id,
         )
 
     @role_scoped

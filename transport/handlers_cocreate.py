@@ -110,7 +110,7 @@ async def _decide_impl(ctx: RouterContext, req: NeutralRequest, pid: str) -> Htt
             proposal_id=proposal_id,
             decision=decision,
             expected_rev=int(exp_rev) if exp_rev not in (None, "") else None,
-            scope=scope,
+            role_id=body.get("role_id"), scope=scope,
         )
         if data.get("conflict"):
             return err(str(data.get("message") or "版本冲突"), 409)

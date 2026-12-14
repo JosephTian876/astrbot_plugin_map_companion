@@ -848,6 +848,13 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
         assert stale_out and "版本" in stale_out[0]
 
         cur_rev_for_ui = svc.get_cocreate_overview()["rev"]
+        # The client's latest revision cannot make an older proposal current.
+        stale = svc.decide_cocreate_proposal(proposal_id=pid_live, decision="approve", expected_rev=cur_rev_for_ui)
+        assert stale["conflict"]
+        refreshed = svc.submit_cocreate_draft(
+            domain="theme", patch={"tokens": {"--mc-accent": "#c86d3b"}}, actor="bot", base_rev=cur_rev_for_ui,
+        )
+        pid_live = refreshed["proposal"]["proposal_id"]
         ok_ui_ev = SimpleNamespace(
             is_private_chat=lambda: True,
             is_admin=lambda: True,
@@ -856,6 +863,49 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
         )
         ok_out = [m async for m in plugin.on_cocreate_ui_action(ok_ui_ev)]
         assert ok_out and "已采纳" in ok_out[0]
+    finally:
+        svc.close()
+
+
+def test_frozen_bundle_atomic_ledger_and_owner_assigned_notes(tmp_path: Path) -> None:
+    svc = _make_service(tmp_path)
+    try:
+        rid, world, _, _ = svc.resolve_active_context()
+        with patch("core.services.indoor_cobuild.time.monotonic", return_value=10):
+            svc.set_cocreate_session_active(ttl_seconds=30)
+        with patch("core.services.indoor_cobuild.time.monotonic", return_value=41):
+            assert not svc.is_cobuild_session_active(rid, world.world_id)
+        first = svc.submit_cocreate_draft(
+            domain="sticky", actor="user", patch={"text": "原件", "author": "bot", "note_id": "fixed"},
+        )["state"]["sticky_notes"][0]
+        assert first["note_id"] != "fixed" and first["author"] == "user"
+        bundle = {"patches": [
+            {"domain": "sticky", "patch": {"text": f"新便签 {n}", "note_id": first["note_id"]}} for n in range(8)
+        ]}
+        proposed = svc.submit_cocreate_draft(domain="bundle", actor="bot", patch=bundle, user_approved=True)
+        proposal = proposed["proposal"]
+        pid = proposal["proposal_id"]
+        with svc.storage.transaction() as conn:
+            conn.execute("CREATE TEMP TRIGGER fail_ledger BEFORE INSERT ON cocreate_ledger BEGIN SELECT RAISE(ABORT, 'test'); END")
+        import sqlite3
+        with pytest.raises(sqlite3.IntegrityError):
+            svc.decide_cocreate_proposal(proposal_id=pid, decision="approve")
+        assert svc.get_cocreate_overview()["state"]["sticky_notes"] == [first]
+        assert svc.list_cocreate_proposals()["count"] == 1
+        with svc.storage.transaction() as conn:
+            conn.execute("DROP TRIGGER fail_ledger")
+        approved = svc.decide_cocreate_proposal(proposal_id=pid, decision="approve")
+        assert approved["state"] == proposal["preview_state"]
+        assert len(approved["state"]["sticky_notes"]) == 9
+        for n in range(15):
+            svc.submit_cocreate_draft(domain="sticky", actor="user", patch={"text": str(n)})
+        with pytest.raises(ValueError):
+            svc.submit_cocreate_draft(domain="sticky", actor="bot", patch={"text": "overflow"})
+        assert first in svc.get_cocreate_overview()["state"]["sticky_notes"]
+        with pytest.raises(ValueError):
+            validate_widget_spec({"type": "co_checklist_card", "config": {"items": [
+                {"id": "a" * 25, "text": "one"}, {"id": "a" * 24 + "b", "text": "two"},
+            ]}})
     finally:
         svc.close()
 
