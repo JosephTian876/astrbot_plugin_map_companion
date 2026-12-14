@@ -585,6 +585,15 @@ async def test_cep_v1_gateway_mount_live_http_and_ws_proxy(tmp_path: Path) -> No
                 headers={"Cookie": f"{MAP_PROXY_COOKIE_NAME}={cookie_val}"},
             ) as r_cookie_api:
                 assert r_cookie_api.status == 200
+            for encoding, compressed in (("identity", False), ("gzip;q=0,*;q=1", False), ("gzip", True)):
+                async with client.get(
+                    f"{gw_base}/map/api/mobile-bundle?include_bootstrap=1",
+                    headers={"Cookie": f"{MAP_PROXY_COOKIE_NAME}={cookie_val}", "Accept-Encoding": encoding},
+                    auto_decompress=False,
+                ) as reply:
+                    assert reply.status == 200
+                    assert (reply.headers.get("Content-Encoding") == "gzip") == compressed
+                    assert (await reply.read()).startswith(b"\x1f\x8b" if compressed else b"{")
 
             # 5. WebSocket /map/ws live proxy succeeds!
             async with client.ws_connect(

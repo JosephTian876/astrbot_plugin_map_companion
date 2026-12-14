@@ -100,6 +100,7 @@ MAP_PROXY_UPSTREAM_REQUEST_HEADERS: tuple[str, ...] = (
     "If-None-Match",
     "If-Modified-Since",
     "Accept",
+    "Accept-Encoding",
     "Content-Type",
     "User-Agent",
     "Last-Event-ID",
@@ -375,6 +376,8 @@ def build_map_proxy_upstream_headers(
             val = _sanitize_header_value(req_headers.get(key))
             if val:
                 headers[key] = val
+        # The proxy streams encoded bytes unchanged. Do not negotiate on the client's behalf.
+        headers.setdefault("Accept-Encoding", "identity")
 
     external_scheme = detect_external_scheme(aio_request)
     external_host = detect_external_host(aio_request)
@@ -964,7 +967,7 @@ class MapGatewayMount:
                     fallback_content_type=response.content_type or "",
                 )
                 stream = web.StreamResponse(status=response.status, reason=response.reason, headers=resp_headers)
-                if cookie_to_set is not None and response.status < 400:
+                if cookie_to_set is not None and 200 <= response.status < 300:
                     cookie_val, cookie_max_age = cookie_to_set
                     stream.set_cookie(
                         MAP_PROXY_COOKIE_NAME,

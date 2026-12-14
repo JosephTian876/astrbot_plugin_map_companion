@@ -1033,6 +1033,7 @@ class CompanionBridge:
                 "ws_handler": self._gateway_mount.handle_ws,
                 "status_fn": self._gateway_mount.status,
                 "plugin_id": PLUGIN_ID,
+                "plugin": self._plugin,
                 "capabilities_key": "map",
                 "feature_key": "map_proxy",
                 "is_active": is_active,
