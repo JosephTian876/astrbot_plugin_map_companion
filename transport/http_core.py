@@ -386,6 +386,10 @@ def body_call(
             scope = req.qs("scope").strip().lower()
             if scope and scope != "private":
                 payload = {**payload, "scope": "group"}
+            if method in ("pin_photo", "update_photo_pin", "add_memory") and any(
+                payload.get(k) not in ("private", "", None) for k in ("scope", "scope_kind")
+            ):
+                return err("仅限私聊窗口操作。", 403, strict=True)
             fn = getattr(ctx.service, method)
             if inspect.iscoroutinefunction(fn):
                 res = await fn(payload)

@@ -216,7 +216,7 @@ class SSEEventHub:
     @staticmethod
     def _visible(event_type, data, scope, sanitizer):
         if scope == "private":
-            return dict(data)
+            return {k: v for k, v in data.items() if k not in ("_record_owner", "scope_user_id")}
         return (
             sanitizer(event_type, data, "group")
             if sanitizer

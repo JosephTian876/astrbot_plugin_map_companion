@@ -490,9 +490,13 @@ class SceneArtMediaJobsMixin:
         out["result"] = res
         return out
 
-    def get_art_job(self, job_id: str, *, include_data_url: bool = False) -> dict[str, Any] | None:
-        job = self.service.storage.get_art_job(job_id)
-        if job is None:
+    def get_art_job(
+        self, job_id: str, *, include_data_url: bool = False,
+        role_id: str | None = None, world_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        rid = self.service.resolve_canonical_role_id(role_id)
+        job = self.service.storage.get_art_job(job_id, role_id=rid)
+        if not job or (world_id and job["world_id"] != world_id):
             return None
         return self._hydrate_job_result(job, include_data_url=include_data_url)
 
@@ -504,10 +508,12 @@ class SceneArtMediaJobsMixin:
         self,
         *,
         world_id: str | None = None,
+        role_id: str | None = None,
         limit: int = 12,
         include_data_url: bool = False,
     ) -> list[dict[str, Any]]:
-        rows = self.service.storage.list_art_jobs(world_id=world_id, limit=limit)
+        rid = self.service.resolve_canonical_role_id(role_id)
+        rows = self.service.storage.list_art_jobs(role_id=rid, world_id=world_id, limit=limit)
         return [self._hydrate_job_result(r, include_data_url=include_data_url) for r in rows]
 
     async def list_art_jobs_async(
@@ -527,7 +533,7 @@ class SceneArtMediaJobsMixin:
 
     def has_inflight_scene_art_job(self, role_id: str | None = None) -> tuple[bool, str | None]:
         """Return ``(is_inflight, job_id)`` for any active ``scene_art`` job for ``role_id``."""
-        role_key = str(role_id or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
+        role_key = self._job_role_key(role_id)
         job_id = self._inflight_scene_art_by_role.get(role_key)
         if job_id and job_id in self._art_job_tasks:
             task = self._art_job_tasks[job_id]
@@ -820,6 +826,13 @@ class SceneArtMediaJobsMixin:
         finally:
             self._auto_scene_art_pending_roles.discard(rid)
 
+    def _job_role_key(self, role_id: str | None) -> str:
+        role = self.service.resolve_canonical_role_id(role_id)
+        owner = self.service.private_owner(role)
+        if not owner:
+            raise ValueError("当前窗口身份不可用。")
+        return f"{owner}:{role}"
+
     async def submit_art_job(
         self,
         *,
@@ -834,8 +847,9 @@ class SceneArtMediaJobsMixin:
         wait_for_completion: bool = False,
     ) -> dict[str, Any]:
         """Run AI art generation in a detached background task that survives client disconnects."""
-        role_key = str(role_id or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
-        dedup_key = f"{kind}|{world_id}|{place_id}|{space_id}|{target}"
+        role_id = self.service.resolve_canonical_role_id(role_id)
+        role_key = self._job_role_key(role_id)
+        dedup_key = f"{role_key}|{kind}|{world_id}|{place_id}|{space_id}|{target}"
         existing_job_id = self._art_job_keys.get(dedup_key)
         if not existing_job_id and kind == "scene_art":
             # Enforce strict single in-flight scene_art job per role (never 2 at once!)
@@ -846,7 +860,7 @@ class SceneArtMediaJobsMixin:
                 if wait_for_completion:
                     res = await asyncio.shield(existing_task)
                     return {**res, "job_id": existing_job_id}
-                existing_rec = self.get_art_job(existing_job_id) or {"job_id": existing_job_id, "status": "running"}
+                existing_rec = self.get_art_job(existing_job_id, role_id=role_id) or {"job_id": existing_job_id, "status": "running"}
                 return {
                     "ok": True,
                     "accepted": True,
@@ -904,14 +918,15 @@ class SceneArtMediaJobsMixin:
                 return {"ok": ok, "job_id": job_id, "job_status": rec["status"]}
             except Exception as exc:
                 fail_at = utc_now_iso()
+                diagnostics.logger.warning("Map art job failed: %s", type(exc).__name__)
                 rec = await asyncio.to_thread(
                     self.service.storage.upsert_art_job,
                     {
                         **initial,
                         "status": "failed",
-                        "message": f"绘制失败：{exc}",
+                        "message": "绘制暂时未完成，请查看任务状态。",
                         "result": {},
-                        "error": str(exc),
+                        "error": type(exc).__name__,
                         "updated_at": fail_at,
                         "completed_at": fail_at,
                     },

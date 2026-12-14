@@ -441,6 +441,39 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         self.assertEqual(j_hl["reason"], "headless")
 
     # ------------------------------------ Deliverable 4: Travel Journal Album
+    async def test_private_media_events_replay_and_album_mutations_are_scoped(self) -> None:
+        svc = self.svc
+        role, world, _, place = svc.resolve_active_context()
+        other, other_world, _, _ = svc.resolve_active_context("other_role")
+        svc.attach_hooks(memory_target_fn=private_target("owner"))
+        accepts = svc.event_filter(role_id=role, world_id=world.world_id)
+        marker = "synthetic private text"
+        start = svc.sse_hub.latest_seq
+        entry = svc.record_album_entry({"world_id": world.world_id, "place_id": place.place_id, "caption": marker})
+        pin = svc.pin_photo({"role_id": role, "caption": marker, "artifact_id": "synthetic"})["pin"]
+        svc.update_photo_pin({"pin_id": pin["pin_id"], "caption": marker + " edited"})
+        svc.publish_sse_event("art_job_updated", {"job": {
+            "job_id": "job_one", "role_id": role, "world_id": world.world_id, "result": {"prompt": marker},
+        }})
+        notices = svc.poll_sse_events(since_seq=start)
+        assert notices["count"] == 4
+        assert marker not in str(notices) and "_record_owner" not in str(notices)
+        assert "job_one" in str(notices) and entry["entry_id"] in str(notices)
+        assert not svc.poll_sse_events(since_seq=start, scope="group")["count"]
+        assert not svc.poll_sse_events(since_seq=start, role_id=other, world_id=other_world.world_id)["count"]
+        assert (await self.client.get("/api/album?scope=group&data=1")).status == 403
+        assert (await self.client.get("/api/art/jobs?scope=group&data=1")).status == 403
+        wrong = await self.client.post("/api/album/delete", json={"entry_id": entry["entry_id"], "world_id": other_world.world_id})
+        assert wrong.status == 404
+        svc.attach_hooks(memory_target_fn=private_target("another"))
+        assert not svc.poll_sse_events(since_seq=start)["count"]
+        assert not svc.sse_hub.replay_frames_with_max_seq(start, accepts=accepts)[0]
+        assert (await self.client.delete("/api/album/" + entry["entry_id"])).status == 404
+        assert (await (await self.client.get("/api/album")).json())["data"]["total"] == 0
+        svc.attach_hooks(memory_target_fn=private_target("owner"))
+        right = await self.client.post("/api/album/delete", json={"entry_id": entry["entry_id"], "role_id": role, "world_id": world.world_id})
+        assert right.status == 200 and "no-store" in right.headers["Cache-Control"]
+
     async def test_travel_album_auto_saves_generated_scene_art_and_supports_delete(self) -> None:
         png1 = _make_png((220, 140, 80), size=(96, 64))
         png2 = _make_png((70, 110, 200), size=(96, 64))

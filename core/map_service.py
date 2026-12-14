@@ -11,6 +11,7 @@ import asyncio
 import re
 import threading
 import weakref
+from uuid import uuid4
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -613,8 +614,19 @@ class MapCompanionService(
             raise ValueError("当前角色或世界不可用，请刷新。")
         primary_view = rid == primary and not uid and position and position.world_id == wid
         viewer = self.private_owner(rid)
+        bound_window = current_memory_target() is not None
+        lookup = self._memory_target_fn
 
         def accepts(payload: Mapping[str, Any]) -> bool:
+            if lookup is not self._memory_target_fn:
+                return False
+            if not bound_window and lookup is not None:
+                try:
+                    fresh = lookup(role_id=rid)
+                except Exception:
+                    return False
+                if not fresh or record_owner(fresh, rid) != viewer:
+                    return False
             if "_record_owner" in payload and (not viewer or payload["_record_owner"] != viewer):
                 return False
             owner = str(payload.get("scope_user_id") or "").strip()
@@ -652,7 +664,7 @@ class MapCompanionService(
         """Publish an event immediately to all connected SSE subscribers (non-blocking, bounded)."""
         return self.sse_hub.publish(
             event_type,
-            self._tag_event_scope(dict(data)),
+            self._event_payload(event_type, dict(data)),
             sanitizer=lambda ev, payload, sc: self.sanitize_event_for_scope(ev, payload, scope_kind=sc),
         )
 
@@ -691,6 +703,32 @@ class MapCompanionService(
         ):
             self.publish_sse_event(event_type, data)
 
+    _PRIVATE_EVENTS = {
+        "photo_pinned": "pin", "photo_pin_updated": "pin", "photo_pin_deleted": "pin",
+        "memory_added": "memory", "memory_deleted": "memory", "album_updated": "entry",
+        "art_job_update": "job", "art_job_updated": "job",
+    }
+
+    def _event_payload(self, event_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Keep private bytes, captions and prompts out of event queues and replay history."""
+        field = self._PRIVATE_EVENTS.get(event_type)
+        if field:
+            record = data.get(field)
+            row = record if isinstance(record, Mapping) else data
+            if field in ("entry", "job") or row.get("visibility") != "public":
+                notice = {
+                    k: row.get(k) or data.get(k) for k in
+                    ("pin_id", "photo_id", "memory_id", "entry_id", "job_id", "role_id", "world_id",
+                     "place_id", "scope_user_id", "scope_role_id")
+                    if row.get(k) or data.get(k)
+                }
+                data = {
+                    **notice, "event_id": data.get("event_id") or uuid4().hex,
+                    "revision": data.get("revision") or self.current_state_revision(),
+                    "action": data.get("action") or row.get("status") or event_type,
+                }
+        return self._tag_event_scope(data)
+
     def _tag_event_scope(self, data: dict[str, Any]) -> dict[str, Any]:
         """Tag events emitted inside a non-primary `(user_id, role_id)` scope so clients can filter."""
         user_id, role_key = current_scope()
@@ -722,7 +760,7 @@ class MapCompanionService(
             diagnostics.logger.debug("Mobile WS event forward '%s' skipped: %s", event_type, type(exc).__name__)
 
     async def broadcast_event(self, event_type: str, data: dict[str, Any]) -> None:
-        data = self._tag_event_scope(data)
+        data = self._event_payload(event_type, data)
         self._mirror_to_sse(event_type, data)
         self._forward_mobile_event(event_type, data)
         await self._broadcast_ws_only(event_type, data)
@@ -737,7 +775,7 @@ class MapCompanionService(
         return task
 
     def _schedule_broadcast(self, event_type: str, data: dict[str, Any]) -> None:
-        data = self._tag_event_scope(data)
+        data = self._event_payload(event_type, data)
         self._mirror_to_sse(event_type, data)
         self._forward_mobile_event(event_type, data)
         if not self._ws_subscribers:

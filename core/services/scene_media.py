@@ -399,7 +399,7 @@ class SceneMediaService(SceneSightMixin):
     def _art_jobs_list(self, *, world_id: str | None = None, role_id: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
         if callable(self._art_jobs_fn):
             try:
-                res = self._art_jobs_fn(world_id=world_id, limit=limit)
+                res = self._art_jobs_fn(world_id=world_id, role_id=role_id, limit=limit)
                 if isinstance(res, list):
                     return [job for job in res if not role_id or job.get("role_id") == role_id]
             except Exception as exc:
@@ -979,7 +979,10 @@ class SceneMediaService(SceneSightMixin):
             explicit_role_id=role_id or str(data.get("role_id") or "") or None,
         )
         saved = self.storage.add_travel_album_entry(data, role_id=eff_rid)
-        self.publish_sse_event("album_updated", {"action": "added", "entry": saved})
+        self.publish_sse_event("album_updated", {
+            "action": "added", "entry_id": saved["entry_id"],
+            "world_id": saved["world_id"], "role_id": eff_rid,
+        })
         return saved
 
     @role_scoped
@@ -993,18 +996,16 @@ class SceneMediaService(SceneSightMixin):
         role_id: str | None = None,
     ) -> dict[str, Any]:
         """Return the bound role's Travel Journal Album entries newest-first plus grouped city/date view."""
-        resolved_wid: str | None = None
+        rid = self._album_role_id(explicit_role_id=role_id)
+        resolved_wid = None
         if not all_worlds:
-            if world_id:
-                resolved_wid = str(world_id).strip()
-            else:
-                _, world, _, _ = self.resolve_active_context(role_id=role_id)
-                resolved_wid = world.world_id
+            _, world, _, _ = self.resolve_active_context(rid, world_id, auto_advance_commute=False)
+            resolved_wid = world.world_id
         entries, total = self.storage.list_travel_album(
             world_id=resolved_wid,
             limit=limit,
             offset=offset,
-            role_id=self._album_role_id(resolved_wid, explicit_role_id=role_id),
+            role_id=rid,
         )
         groups_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
         group_order: list[tuple[str, str]] = []
@@ -1029,12 +1030,21 @@ class SceneMediaService(SceneSightMixin):
         }
 
     @role_scoped
-    def delete_album_entry(self, entry_id: str, *, role_id: str | None = None) -> dict[str, Any]:
+    def delete_album_entry(
+        self, entry_id: str, *, role_id: str | None = None, world_id: str | None = None,
+    ) -> dict[str, Any]:
         """Delete a Travel Journal Album entry and emit ``album_updated``."""
         eid = str(entry_id or "").strip()
         if not eid:
             return {"ok": False, "deleted": False, "entry_id": ""}
-        deleted = self.storage.delete_travel_album_entry(eid, role_id=self._album_role_id(explicit_role_id=role_id))
+        rid = self._album_role_id(explicit_role_id=role_id)
+        with self.storage.transaction():
+            entry = self.storage.get_travel_album_entry(eid, role_id=rid)
+            if not entry or (world_id and entry["world_id"] != world_id) or entry["role_id"] != rid:
+                return {"ok": False, "deleted": False, "entry_id": eid}
+            deleted = self.storage.delete_travel_album_entry(eid, role_id=rid)
         if deleted:
-            self.publish_sse_event("album_updated", {"action": "deleted", "entry_id": eid})
+            self.publish_sse_event("album_updated", {
+                "action": "deleted", "entry_id": eid, "world_id": entry["world_id"], "role_id": rid,
+            })
         return {"ok": deleted, "deleted": deleted, "entry_id": eid}
