@@ -778,6 +778,8 @@ class MemoryChatService(MapServiceBase):
                 if importance is not None:
                     call_kw["importance"] = float(importance)
                 res = self._call_memory_hook(emitter, call_kw)
+                if isinstance(res, dict):
+                    return res
                 return dict(res) if isinstance(res, Mapping) else {"emitted": bool(res)}
             except Exception as exc:
                 diagnostics.logger.debug("Optional memory capsule emitter skipped: %s", type(exc).__name__)

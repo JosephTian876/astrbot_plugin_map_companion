@@ -25,6 +25,7 @@ if str(PLUGIN_ROOT) not in sys.path:
 import bridges.http_transport as http_transport
 from bridges.companion_bridge import CompanionBridge
 from bridges.memory_bridge import MemoryBridge
+from memory_fixture import private_target
 from bridges.web_server import MapWebServer
 from core.art_review_gate import ArtVisionReviewGate
 from core.map_service import MAP_SKILL_TOOL_NAMES, MapCompanionService
@@ -634,6 +635,7 @@ async def test_ecosystem_zero_config_models_theme_sleep_calendar_kv_cache_and_ho
             title: str = "",
             content: str = "",
             capsule_kind: str = "",
+            visibility: str = "",
             metadata: dict[str, Any] | None = None,
             source_plugin: str = "",
             idempotency_key: str = "",
@@ -650,7 +652,7 @@ async def test_ecosystem_zero_config_models_theme_sleep_calendar_kv_cache_and_ho
                     "idempotency_key": idempotency_key,
                 }
             )
-            return {"ok": True, "id": "cap_1"}
+            return {"ok": True, "memory_id": "cap_1"}
 
         def update_capsule(self, **kw: Any) -> dict[str, Any]:
             updated.append(dict(kw))
@@ -667,6 +669,7 @@ async def test_ecosystem_zero_config_models_theme_sleep_calendar_kv_cache_and_ho
     fake_mem_host = _FakeMemoryHost()
     mbridge.get_external_bridge = lambda: fake_mem_host  # type: ignore[method-assign]
     svc.attach_hooks(
+        memory_target_fn=private_target(),
         memory_capsule_emitter=mbridge.emit_capsule,
         memory_updater=mbridge.update_capsule_sync,
         memory_deleter=mbridge.delete_capsule_sync,

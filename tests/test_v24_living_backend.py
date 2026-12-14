@@ -45,6 +45,7 @@ from bridges.avatar_bridge import (  # noqa: E402
     validate_safe_public_avatar_url,
 )
 from bridges.companion_bridge import CompanionBridge  # noqa: E402
+from memory_fixture import private_target  # noqa: E402
 from bridges.memory_bridge import MemoryBridge  # noqa: E402
 from bridges.scene_art_bridge import SceneArtBridge  # noqa: E402
 from bridges.web_server import (  # noqa: E402
@@ -560,6 +561,7 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
 
         mem_bridge = MemoryBridge(self.svc)
         self.svc.attach_hooks(
+            memory_target_fn=private_target(),
             memory_capsule_emitter=lambda **kw: mem_bridge.emit_capsule(
                 external_bridge=_FakeExternalMem(), **kw
             )
@@ -702,6 +704,7 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
                 captured.append(kwargs)
                 return "cap_1"
 
+        self.svc.attach_hooks(memory_target_fn=private_target())
         res_ok = mem_bridge.emit_capsule(
             role_id=world.role_id,
             world_id=world.world_id,

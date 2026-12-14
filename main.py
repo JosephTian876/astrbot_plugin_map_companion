@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import base64
 import copy
+import functools
 import inspect
 import json
 import re
@@ -26,9 +27,11 @@ from typing import Any
 _PLUGIN_ROOT = Path(__file__).resolve().parent
 if __package__:
     from .core import diagnostics
+    from .core.services.role_scope import bind_memory_target
     from .core.config_defaults import standalone_data_dir
 else:
     from core import diagnostics
+    from core.services.role_scope import bind_memory_target
     from core.config_defaults import standalone_data_dir
 
 # Graceful fallback stubs when AstrBot runtime is absent (e.g., standalone / pytest).
@@ -488,6 +491,35 @@ _REQUIRED_DASHBOARD_SUFFIXES: tuple[str, ...] = (
     "/world/snapshots/restore",
     "/world/snapshots/delete",
 )
+
+
+def _with_memory_target(handler):
+    """Bind one real AstrBot window across nested calls and worker threads."""
+    @functools.wraps(handler)
+    async def wrapped(self, event, *args, **kwargs):
+        target = {}
+        if getattr(self, "enabled", True) and getattr(self, "service", None):
+            scope = self._resolve_access_scope(event)
+            if scope != "public_dm" and self.service.config.get("enable_companion_bridge", True):
+                try:
+                    session = str(event.unified_msg_origin or "").strip()
+                    platform = str(event.get_platform_name() or "").strip()
+                    manager = getattr(getattr(self, "context", None), "persona_manager", None)
+                    resolver = getattr(manager, "resolve_selected_persona", None)
+                    if session and platform and callable(resolver):
+                        persona_id, _, _ = await resolver(umo=session, platform_name=platform)
+                        target = {
+                            "user_id": str(event.get_sender_id() or "").strip(),
+                            "owner_bot_id": str(event.get_self_id() or "").strip(),
+                            "platform": platform, "session_id": session, "persona_id": str(persona_id or ""),
+                            "group_id": str(event.get_group_id() or "") if scope == "group" else "",
+                            "scope": scope,
+                        }
+                except (AttributeError, TypeError, ValueError, RuntimeError):
+                    target = {}
+        with bind_memory_target(target):
+            return await handler(self, event, *args, **kwargs)
+    return wrapped
 
 
 @register(
@@ -1431,6 +1463,7 @@ class MapCompanionPlugin(Star):
         cap = cap[:36].strip()
         return f"  · {label}{(' · ' + cap) if cap else ''}"
 
+    @_with_memory_target
     async def _handle_map_command(self, event: AstrMessageEvent) -> str:
         if not getattr(self, "enabled", True) or not self.service.config.get("enabled", True):
             return "陪伴地图已停用。"
@@ -2053,6 +2086,7 @@ class MapCompanionPlugin(Star):
             return None, f"params_json 解析失败：{exc}"
 
     @filter.llm_tool(name="map_observe")
+    @_with_memory_target
     async def map_observe(
         self,
         event: AstrMessageEvent,
@@ -2107,6 +2141,7 @@ class MapCompanionPlugin(Star):
         return f"不支持的 map_observe 动作：{action}（可选 look | check | itinerary | memories | album）。"
 
     @filter.llm_tool(name="map_room_studio")
+    @_with_memory_target
     async def map_room_studio(
         self,
         event: AstrMessageEvent,
@@ -2227,6 +2262,7 @@ class MapCompanionPlugin(Star):
         )
 
     @filter.llm_tool(name="map_world_edit")
+    @_with_memory_target
     async def map_world_edit(
         self,
         event: AstrMessageEvent,

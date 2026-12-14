@@ -32,6 +32,7 @@ from bridges.companion_bridge import (  # noqa: E402
     normalize_spatial_interaction,
 )
 from bridges.gateway_mount import MAP_PROXY_COOKIE_NAME, MapGatewayMount  # noqa: E402
+from memory_fixture import private_target  # noqa: E402
 from bridges.memory_bridge import MemoryBridge  # noqa: E402
 from bridges.scene_art_bridge import SceneArtBridge  # noqa: E402
 from bridges.scene_whisper import MapSceneWhisperRouter  # noqa: E402
@@ -665,7 +666,7 @@ async def test_s2_p0_1_p0_2_mc_identity_envelope_capsule_event_and_fail_closed(t
     svc = _make_service(tmp_path)
     try:
         svc.attach_hooks(
-            companion_snapshot_fn=lambda role_id="": {
+            memory_target_fn=lambda role_id="": {
                 "user_id": "u_real_77",
                 "bot_id": "bot_main_1",
                 "owner_bot_id": "bot_main_1",
@@ -858,6 +859,57 @@ async def test_s2_p0_1_p0_2_mc_identity_envelope_capsule_event_and_fail_closed(t
         svc.close()
 
 
+@pytest.mark.asyncio
+async def test_memory_requires_verified_target_and_persistent_receipt(tmp_path: Path) -> None:
+    from core.services.role_scope import bind_memory_target
+
+    class Peer:
+        calls = 0
+        fallbacks = 0
+        result: Any = ""
+
+        async def record_capsule(self, **kw: Any) -> Any:
+            self.calls += 1
+            assert kw["return_receipt"] and kw["external_event_id"] == kw["idempotency_key"]
+            return self.result
+
+        def record_event(self, **kw: Any) -> str:
+            self.fallbacks += 1
+            return "duplicate"
+
+    svc = _make_service(tmp_path)
+    try:
+        bridge = MemoryBridge(svc)
+        peer = Peer()
+        rid, world, _, place = svc.resolve_active_context()
+        payload = dict(role_id=rid, world_id=world.world_id, place=place, event_kind="photo_pin",
+                       title="fixture", content="same operation", external_bridge=peer)
+        svc.attach_hooks(companion_snapshot_fn=private_target())
+        assert bridge.emit_capsule(**payload)["reason"] == "missing_attribution"
+        target = private_target()(role_id=rid)
+        for diff in ({"user_id": "another"}, {"persona_id": ""}, {"role_id": "other"},
+                     {"owner_bot_id": ""}, {"session_id": "map:FriendMessage:fixture_owner"}):
+            with bind_memory_target({**target, **diff}):
+                assert bridge.emit_capsule(**payload)["status"] == "rejected"
+        with bind_memory_target(target):
+            assert bridge.emit_capsule(**payload, user_id="foreign")["status"] == "rejected"
+            assert peer.calls == 0
+            for result in ("", {"ok": True}, {"ok": False, "memory_id": "old"}, {"memory_id": True}):
+                peer.result = result
+                receipt = bridge.emit_capsule(**payload)
+                assert receipt["queued"] and not receipt["emitted"]
+                await bridge.drain_pending_tasks()
+                assert not receipt["emitted"] and receipt["status"] == "rejected"
+            peer.result = {"ok": True, "memory_id": "saved", "status": "deduplicated"}
+            receipt = bridge.emit_capsule(**payload, extra_meta={"user_id": target["user_id"]})
+            await bridge.drain_pending_tasks()
+            assert receipt["status"] == "deduplicated" and receipt["memory_id"] == "saved"
+            assert "user_id" not in receipt["metadata"]
+            assert peer.calls == 5 and peer.fallbacks == 0
+    finally:
+        svc.close()
+
+
 # ---------------------------------------------------------------------------
 # 10. S2 P0-3 / P0-4 / P1-1 / P1-4 / P1-5 / P2-3: Settle, Cache, CRUD, Weakref, Dedup
 # ---------------------------------------------------------------------------
@@ -869,16 +921,18 @@ async def test_s2_p0_3_p0_4_p1_1_p1_4_p1_5_p2_3_settle_cache_crud_weakref_and_de
         mbridge = MemoryBridge(svc)
         _, world, _, place = svc.resolve_active_context("role_a")
 
+        svc.attach_hooks(memory_target_fn=private_target("u_1"))
         # (a) Worker thread (asyncio.to_thread) async write delivers via run_coroutine_threadsafe!
         delivered: list[str] = []
+        release_write = asyncio.Event()
 
         class _AsyncPeer:
             _active = True
 
             async def record_capsule(self, *, title: str = "", idempotency_key: str = "", **kw: Any) -> dict[str, Any]:
-                await asyncio.sleep(0.01)
+                await release_write.wait()
                 delivered.append(f"{title}:{idempotency_key}")
-                return {"ok": True}
+                return {"ok": True, "memory_id": "thread_1"}
 
         peer = _AsyncPeer()
         worker_res = await asyncio.to_thread(
@@ -892,8 +946,10 @@ async def test_s2_p0_3_p0_4_p1_1_p1_4_p1_5_p2_3_settle_cache_crud_weakref_and_de
             user_id="u_1",
             external_bridge=peer,
         )
+        assert worker_res["queued"] and not worker_res["emitted"], worker_res
+        release_write.set()
+        await mbridge.drain_pending_tasks()
         assert worker_res["emitted"] is True and worker_res["forwarded"] is True
-        await asyncio.sleep(0.05)
         assert len(delivered) == 1
 
         # (b) Inactive peer (_active=False) returns honest forwarded=False
@@ -915,6 +971,7 @@ async def test_s2_p0_3_p0_4_p1_1_p1_4_p1_5_p2_3_settle_cache_crud_weakref_and_de
         def _sync_no_loop_check() -> dict[str, Any]:
             svc_tmp = _make_service(tmp_path / "sub_noloop")
             try:
+                svc_tmp.attach_hooks(memory_target_fn=private_target("u_1"))
                 mb_tmp = MemoryBridge(svc_tmp)
                 peer2 = _AsyncPeer()
                 return mb_tmp.emit_capsule(
@@ -947,9 +1004,11 @@ async def test_s2_p0_3_p0_4_p1_1_p1_4_p1_5_p2_3_settle_cache_crud_weakref_and_de
 
         mu_peer = _MultiUserMCPeer()
         mbridge.get_external_bridge = lambda: mu_peer  # type: ignore[method-assign]
+        svc.attach_hooks(memory_target_fn=private_target("user_A"))
         res_a = await mbridge.query_location_memories(
             place_name=place.name, role_id="role_a", world_id=world.world_id, place_id=place.place_id, user_id="user_A", include_local=False
         )
+        svc.attach_hooks(memory_target_fn=private_target("user_B"))
         res_b = await mbridge.query_location_memories(
             place_name=place.name, role_id="role_a", world_id=world.world_id, place_id=place.place_id, user_id="user_B", include_local=False
         )
@@ -958,6 +1017,7 @@ async def test_s2_p0_3_p0_4_p1_1_p1_4_p1_5_p2_3_settle_cache_crud_weakref_and_de
 
         # Error during query MUST NOT pollute cache for user_C!
         query_state["fail"] = True
+        svc.attach_hooks(memory_target_fn=private_target("user_C"))
         res_c_err = await mbridge.query_location_memories(
             place_name=place.name, role_id="role_a", world_id=world.world_id, place_id=place.place_id, user_id="user_C", include_local=False
         )
@@ -983,6 +1043,7 @@ async def test_s2_p0_3_p0_4_p1_1_p1_4_p1_5_p2_3_settle_cache_crud_weakref_and_de
                 soft_deleted.append({"memory_id": memory_id, "idempotency_key": idempotency_key})
                 return {"ok": True}
 
+        svc.attach_hooks(memory_target_fn=private_target("u_1"))
         nu_peer = _NoUpdateOnlySoftDeletePeer()
         upd_res = mbridge.update_capsule_sync(
             role_id="role_a",
@@ -997,7 +1058,9 @@ async def test_s2_p0_3_p0_4_p1_1_p1_4_p1_5_p2_3_settle_cache_crud_weakref_and_de
         assert upd_res["reason"] == "method_unavailable"
         assert not emitted_on_upd
 
-        del_res = mbridge.delete_capsule_sync(memory_id="cap_arr_log123", external_bridge=nu_peer)
+        del_res = mbridge.delete_capsule_sync(
+            memory_id="cap_arr_log123", role_id="role_a", world_id=world.world_id, external_bridge=nu_peer
+        )
         assert del_res["deleted"] is True and del_res["method"] == "soft_delete_capsule"
         assert soft_deleted[-1]["idempotency_key"] == "cap_arr_log123"
 

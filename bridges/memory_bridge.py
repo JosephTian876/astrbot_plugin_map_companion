@@ -25,12 +25,12 @@ from . import diagnostics
 
 try:
     from ..core.map_service import MapCompanionService
-    from ..core.services.role_scope import current_scope
+    from ..core.services.role_scope import current_memory_target, current_scope
     from ..core.world_models import PlaceNode
     from .peer_probe import PeerCapabilities, discard_awaitable
 except ImportError:
     from core.map_service import MapCompanionService
-    from core.services.role_scope import current_scope
+    from core.services.role_scope import current_memory_target, current_scope
     from core.world_models import PlaceNode
     from bridges.peer_probe import PeerCapabilities, discard_awaitable
 
@@ -146,6 +146,7 @@ class MemoryBridge:
         self._cache_lock = threading.RLock()
         self._location_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
         self._pending_tasks: set[asyncio.Task[Any]] = set()
+        self._thread_writes: set[Any] = set()
         self._peer_ref: weakref.ReferenceType[Any] | None = None
 
     def invalidate_location_cache(self) -> None:
@@ -171,20 +172,26 @@ class MemoryBridge:
         return True
 
     @staticmethod
-    def _write_result_ok(res: Any) -> bool:
-        """Interpret sync/async peer write results honestly (falsy / empty str / ok=False -> False)."""
-        if res is None:
-            return True
-        if isinstance(res, bool):
-            return res
-        if isinstance(res, Mapping):
-            for key in ("ok", "accepted", "stored", "forwarded", "emitted", "updated", "deleted"):
-                if key in res:
-                    return bool(res.get(key))
-            return True
-        if isinstance(res, str):
-            return bool(res.strip())
-        return bool(res)
+    def _apply_receipt(receipt: dict[str, Any], result: Any) -> None:
+        """Queued work is not durable. Require a persistent ID for every new record."""
+        writes = receipt["method"] in ("record_capsule", "record_event")
+        doc = result if isinstance(result, Mapping) else {}
+        raw_id = doc.get("memory_id") if doc else result
+        memory_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        status = str(doc.get("status") or "").strip()
+        if writes:
+            ok = bool(memory_id and doc.get("ok") is not False and status in ("", "recorded", "deduplicated"))
+        else:
+            confirmed = doc.get(receipt["operation"], doc.get("ok"))
+            ok = result is True or (confirmed is True and doc.get("ok") is not False)
+        receipt.update(
+            ok=ok, queued=False, status=(status or "recorded") if ok else ("unknown" if status == "unknown" else "rejected"),
+            reason="" if ok else str(doc.get("reason") or "peer_rejected"),
+        )
+        if writes:
+            receipt.update(memory_id=memory_id if ok else "", emitted=ok, forwarded=ok)
+        else:
+            receipt[receipt["operation"]] = ok
 
     def _peer(self, external_bridge: Any | None = None) -> PeerCapabilities | None:
         """Resolve capabilities of ``memory_companion`` without pinning unloaded peers in RAM."""
@@ -221,6 +228,7 @@ class MemoryBridge:
     async def drain_pending_tasks(self, timeout: float = 2.0) -> None:
         """Best-effort await for background async write tasks before plugin shutdown."""
         pending = [t for t in list(self._pending_tasks) if not t.done()]
+        pending.extend(asyncio.wrap_future(f) for f in list(self._thread_writes) if not f.done())
         if not pending:
             return
         try:
@@ -228,65 +236,59 @@ class MemoryBridge:
         except asyncio.TimeoutError:
             diagnostics.logger.debug("memory_companion pending write drain timed out (%d tasks)", len(pending))
 
-    def _settle_maybe_async(self, result: Any, *, method: str = "") -> dict[str, Any]:
-        """Settle sync or async peer write results honestly without silently dropping coroutines."""
+    def _settle_maybe_async(
+        self, result: Any, *, method: str, key: str, operation: str = "emitted",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        receipt: dict[str, Any] = {
+            "method": method, "operation": operation, "ok": False, "queued": False, "status": "unknown",
+            "idempotency_key": key, "reason": "", "emitted": False, "forwarded": False, operation: False,
+        }
+        if metadata is not None:
+            receipt["metadata"] = dict(metadata)
         if not inspect.isawaitable(result):
-            ok = self._write_result_ok(result)
-            return {
-                "ok": ok,
-                "queued": False,
-                "reason": "" if ok else "peer_rejected",
-                "result": result,
-            }
+            self._apply_receipt(receipt, result)
+            self.invalidate_location_cache()
+            return receipt
 
-        def _on_done(fut: Any) -> None:
+        async def finish() -> None:
             try:
-                res = fut.result()
-                if not self._write_result_ok(res):
-                    diagnostics.logger.warning(
-                        "memory_companion async write (%s) returned non-ok result",
-                        method or "write",
-                    )
+                value = await asyncio.wait_for(result, timeout=15.0)
+                self._apply_receipt(receipt, value)
             except asyncio.CancelledError:
-                pass
+                receipt.update(queued=False, status="unknown", reason="cancelled")
+                raise
             except Exception as exc:
-                diagnostics.logger.warning("memory_companion async write (%s) failed: %s", method or "write", type(exc).__name__)
+                receipt.update(queued=False, status="unknown", reason="write_unconfirmed")
+                diagnostics.logger.warning("Memory write unconfirmed (%s): %s", method, type(exc).__name__)
             finally:
                 self.invalidate_location_cache()
 
+        receipt.update(queued=True, status="queued")
         try:
             loop = asyncio.get_running_loop()
-            task = loop.create_task(result)
-            self._pending_tasks.add(task)
-
-            def _cleanup_task(done: asyncio.Task[Any]) -> None:
-                self._pending_tasks.discard(done)
-                _on_done(done)
-
-            task.add_done_callback(_cleanup_task)
-            return {"ok": True, "queued": True, "reason": ""}
         except RuntimeError:
-            pass
-
-        main_loop = getattr(self.service, "_main_event_loop", None)
-        if main_loop is not None and not main_loop.is_closed() and main_loop.is_running():
-            try:
-                cfut = asyncio.run_coroutine_threadsafe(result, main_loop)
-                cfut.add_done_callback(_on_done)
-                return {"ok": True, "queued": True, "reason": ""}
-            except Exception as exc:
-                diagnostics.logger.warning("memory_companion threadsafe schedule (%s) failed: %s", method or "write", type(exc).__name__)
-                if inspect.iscoroutine(result):
-                    result.close()
-                return {"ok": False, "queued": False, "reason": "schedule_failed"}
-
-        if inspect.iscoroutine(result):
-            result.close()
-        diagnostics.logger.warning(
-            "memory_companion async write (%s) dropped: no running event loop available",
-            method or "write",
-        )
-        return {"ok": False, "queued": False, "reason": "no_event_loop"}
+            loop = None
+        if loop is not None:
+            task = loop.create_task(finish())
+            self._pending_tasks.add(task)
+            task.add_done_callback(self._pending_tasks.discard)
+        else:
+            owner = getattr(self.service, "_main_event_loop", None)
+            if owner is None or owner.is_closed() or not owner.is_running():
+                discard_awaitable(result)
+                receipt.update(queued=False, status="rejected", reason="no_event_loop")
+            else:
+                pending = finish()
+                try:
+                    future = asyncio.run_coroutine_threadsafe(pending, owner)
+                    self._thread_writes.add(future)
+                    future.add_done_callback(self._thread_writes.discard)
+                except RuntimeError:
+                    pending.close()
+                    discard_awaitable(result)
+                    receipt.update(queued=False, status="unknown", reason="schedule_failed")
+        return receipt
 
     @staticmethod
     def _clean_identity_id(raw: Any, max_len: int = 120) -> str:
@@ -309,91 +311,44 @@ class MemoryBridge:
         clean_rid = str(role_id or scoped_rid or "").strip()[:120]
         clean_gid = self._clean_identity_id(group_id, 120)
 
-        snap: dict[str, Any] = {}
-        snap_fn = getattr(self.service, "_companion_snapshot_fn", None)
-        if callable(snap_fn):
-            try:
-                raw_snap = snap_fn(role_id=clean_rid) if clean_rid else snap_fn()
-            except TypeError:
+        # Do not combine a previous private window with a live group or a different account.
+        target = current_memory_target()
+        if target is None:
+            lookup = getattr(self.service, "_memory_target_fn", None)
+            if callable(lookup):
                 try:
-                    raw_snap = snap_fn()
-                except Exception:
-                    raw_snap = None
-            except Exception:
-                raw_snap = None
-            if isinstance(raw_snap, Mapping):
-                snap = dict(raw_snap)
-
-        binding: dict[str, Any] = {}
-        bind_fn = getattr(self.service, "_private_chat_binding_info", None)
-        if callable(bind_fn):
-            try:
-                raw_bind = bind_fn()
-                if isinstance(raw_bind, Mapping):
-                    binding = dict(raw_bind)
-            except Exception:
-                pass
-
-        if eff_scope == "group":
-            uid = self._clean_identity_id(explicit_user_id, 64)
-        else:
-            uid = self._clean_identity_id(
-                explicit_user_id
-                or scoped_uid
-                or snap.get("user_id")
-                or snap.get("owner_user_id")
-                or snap.get("qq_id")
-                or binding.get("user_id")
-                or "",
-                64,
-            )
-
-        owner_bot_id = self._clean_identity_id(
-            snap.get("owner_bot_id")
-            or snap.get("bot_id")
-            or binding.get("owner_bot_id")
-            or binding.get("bot_id")
-            or "",
-            120,
+                    target = lookup(role_id=clean_rid)
+                except Exception as exc:
+                    diagnostics.logger.debug("Memory target unavailable: %s", type(exc).__name__)
+        doc = dict(target) if isinstance(target, Mapping) else {}
+        clean = self._clean_identity_id
+        uid = clean(doc.get("user_id"))
+        bot = clean(doc.get("owner_bot_id") or doc.get("bot_id"))
+        session = str(doc.get("session_id") or doc.get("unified_msg_origin") or "").strip()
+        persona = clean(doc.get("persona_id"))
+        platform = clean(doc.get("platform"))
+        target_role = clean(doc.get("map_role_id") or doc.get("role_id"))
+        explicit = clean(explicit_user_id)
+        expected = clean_gid if eff_scope == "group" else uid
+        kind = "GroupMessage" if eff_scope == "group" else "FriendMessage"
+        parts = session.split(":", 2)
+        mismatch = (
+            any(user and user != uid for user in (explicit, scoped_uid))
+            or (doc.get("scope") and doc["scope"] != eff_scope)
+            or (target_role and target_role != clean_rid)
+            or (clean(doc.get("bot_id")) and clean(doc.get("bot_id")) != bot)
+            or clean(doc.get("group_id")) != clean_gid
+            or doc.get("authorized") is False or doc.get("available") is False
         )
-        bot_id = self._clean_identity_id(
-            snap.get("bot_id")
-            or owner_bot_id
-            or binding.get("bot_id")
-            or "",
-            120,
+        valid = (
+            not mismatch and all((platform, bot, persona, uid, clean_rid, expected))
+            and len(parts) == 3 and parts[1] == kind and parts[2] == expected
+            and parts[0].lower() not in ("", "map", "map_companion", "external", "cron", "private_companion")
         )
-        owner_bot_id = owner_bot_id or bot_id
-        persona_id = self._clean_identity_id(
-            snap.get("persona_id") or binding.get("persona_id") or "",
-            120,
-        )
-        platform = self._clean_identity_id(
-            snap.get("platform") or binding.get("platform") or "",
-            64,
-        )
-        session_id = str(
-            snap.get("session_id")
-            or snap.get("unified_msg_origin")
-            or binding.get("session_id")
-            or ""
-        ).strip()[:200]
-        if not session_id and platform:
-            if eff_scope == "private" and uid:
-                session_id = f"{platform}:FriendMessage:{uid}"
-            elif eff_scope == "group" and clean_gid:
-                session_id = f"{platform}:GroupMessage:{clean_gid}"
-
         return {
-            "user_id": uid,
-            "role_id": clean_rid,
-            "bot_id": bot_id,
-            "owner_bot_id": owner_bot_id,
-            "platform": platform,
-            "persona_id": persona_id,
-            "session_id": session_id,
-            "group_id": clean_gid,
-            "scope": eff_scope,
+            "user_id": uid, "role_id": clean_rid, "bot_id": bot, "owner_bot_id": bot, "platform": platform,
+            "persona_id": persona, "session_id": session, "group_id": clean_gid, "scope": eff_scope,
+            "identity_error": "" if valid else "identity_conflict" if mismatch else "missing_attribution",
         }
 
     def _try_record_event_fallback(
@@ -421,7 +376,8 @@ class MemoryBridge:
             if env.get(id_k) and id_k not in ev_meta:
                 ev_meta[id_k] = env[id_k]
         if idem_key:
-            ev_meta.setdefault("idempotency_key", idem_key)
+            ev_meta["idempotency_key"] = idem_key
+            ev_meta["external_event_id"] = idem_key
 
         subject: dict[str, Any] | None = None
         if env["owner_bot_id"] or env["role_id"]:
@@ -460,25 +416,18 @@ class MemoryBridge:
             "tags": [],
             "metadata": ev_meta,
             "source_plugin": SOURCE_PLUGIN_ID,
-            "memory_id": idem_key,
         }
         if importance is not None:
             ev_kwargs["importance"] = float(importance)
         ev_kwargs = {k: v for k, v in ev_kwargs.items() if v is not None}
+        if not all(event_pc.accepts(k) for k in ("visibility", "metadata", "scope")):
+            return None
+        ev_kwargs = event_pc.filter_kwargs(ev_kwargs)
         if not event_pc.can_call(**ev_kwargs):
             return None
         try:
             res = event_pc.call(**ev_kwargs)
-            settled = self._settle_maybe_async(res, method="record_event")
-            return {
-                "ok": bool(settled["ok"]),
-                "emitted": bool(settled["ok"]),
-                "forwarded": bool(settled["ok"]),
-                "method": "record_event",
-                **({"reason": settled["reason"]} if settled["reason"] else {}),
-                **({"idempotency_key": idem_key} if idem_key else {}),
-                "metadata": ev_meta,
-            }
+            return self._settle_maybe_async(res, method="record_event", key=idem_key, metadata=metadata)
         except Exception as exc:
             diagnostics.logger.debug("memory_companion record_event skipped: %s", type(exc).__name__)
             return None
@@ -521,122 +470,11 @@ class MemoryBridge:
         external_bridge: Any | None = None,
     ) -> dict[str, Any]:
         """Write geo-tagged memory strictly via ``metadata`` (zero ``tags`` pollution)."""
-        env = self._resolve_mc_identity_envelope(
-            explicit_user_id=user_id,
-            role_id=role_id,
-            scope=scope,
-            group_id=group_id,
+        return self.emit_capsule(
+            role_id=role_id, world_id=world_id, place=place, event_kind=geo_event_kind or "footprint",
+            title=title, content=content, co_present=co_present, user_id=user_id, room_id=room_id,
+            room_name=room_name, scope=scope, visibility=visibility, group_id=group_id, external_bridge=external_bridge,
         )
-        eff_scope = env["scope"]
-        raw_vis = str(visibility or "").strip().lower()
-        eff_vis = raw_vis or ("public" if eff_scope == "group" else "private_pair")
-
-        geo_meta = self._merge_bridge_meta(
-            build_geo_metadata(
-                world_id,
-                place,
-                room_id=room_id,
-                room_name=room_name,
-                event_kind=geo_event_kind,
-            ),
-            role_id=role_id,
-            title=title,
-        )
-        formatted_content = self._format_bridge_content(title, content)
-        self.invalidate_location_cache()
-
-        raw_bridge = external_bridge if external_bridge is not None else self.get_external_bridge()
-        if raw_bridge is None:
-            return {"forwarded": False, "reason": "standalone", "metadata": geo_meta}
-        if not self._is_external_bridge_usable(raw_bridge):
-            return {"forwarded": False, "reason": "peer_inactive", "metadata": geo_meta}
-        caps = self._peer(raw_bridge)
-        if caps is None:
-            return {"forwarded": False, "reason": "standalone", "metadata": geo_meta}
-
-        if eff_scope == "group" and not env["group_id"]:
-            diagnostics.logger.warning("memory_companion group write blocked (missing group_id)")
-            return {"forwarded": False, "reason": "group_id_required", "metadata": geo_meta}
-
-        # Real MC bridge (with record_event): ALWAYS write explicit visibility (private_pair / group public)
-        # instead of record_shared_experience / record_persona_life which force bot_self!
-        if raw_vis == "private_pair" or co_present or env["user_id"] or eff_scope == "group":
-            ev_res = self._try_record_event_fallback(
-                caps,
-                env=env,
-                content=formatted_content,
-                visibility=eff_vis,
-                memory_type="shared_experience" if co_present else "map_memory",
-                metadata=geo_meta,
-            )
-            if ev_res is not None:
-                return {
-                    "forwarded": bool(ev_res.get("forwarded")),
-                    "method": ev_res.get("method", "record_event"),
-                    **({"reason": ev_res["reason"]} if ev_res.get("reason") else {}),
-                    "metadata": geo_meta,
-                }
-
-        if eff_scope == "group":
-            return {"forwarded": False, "reason": "no_group_channel", "metadata": geo_meta}
-
-        if co_present:
-            shared_pc = caps.get("record_shared_experience")
-            if shared_pc is not None and (raw_vis != "private_pair" or shared_pc.accepts("visibility")):
-                shared_kwargs: dict[str, Any] = {
-                    "user_id": env["user_id"],
-                    "content": formatted_content,
-                    "experience_type": "journey",
-                    "scope": "private",
-                    "visibility": eff_vis,
-                    "metadata": geo_meta,
-                    "source_plugin": SOURCE_PLUGIN_ID,
-                }
-                if env["bot_id"]:
-                    shared_kwargs["bot_id"] = env["bot_id"]
-                if env["platform"]:
-                    shared_kwargs["platform"] = env["platform"]
-                if env["session_id"]:
-                    shared_kwargs["session_id"] = env["session_id"]
-                if shared_pc.can_call(**shared_kwargs):
-                    try:
-                        res = shared_pc.call(**shared_kwargs)
-                        settled = self._settle_maybe_async(res, method="record_shared_experience")
-                        return {
-                            "forwarded": bool(settled["ok"]),
-                            "method": "record_shared_experience",
-                            **({"reason": settled["reason"]} if settled["reason"] else {}),
-                            "metadata": geo_meta,
-                        }
-                    except Exception as exc:
-                        diagnostics.logger.debug("memory_companion record_shared_experience skipped: %s", type(exc).__name__)
-
-        # Fail-closed: NEVER downgrade private_pair or co_present memories to bot_self / record_persona_life!
-        if raw_vis == "private_pair" or co_present or env["user_id"]:
-            diagnostics.logger.warning("memory_companion private write blocked: no private-capable channel on peer")
-            return {"forwarded": False, "reason": "no_private_channel", "metadata": geo_meta}
-
-        persona_pc = caps.get("record_persona_life")
-        if persona_pc is not None:
-            persona_kwargs: dict[str, Any] = {
-                "content": formatted_content,
-                "metadata": geo_meta,
-                "source_plugin": SOURCE_PLUGIN_ID,
-            }
-            if persona_pc.can_call(**persona_kwargs):
-                try:
-                    res = persona_pc.call(**persona_kwargs)
-                    settled = self._settle_maybe_async(res, method="record_persona_life")
-                    return {
-                        "forwarded": bool(settled["ok"]),
-                        "method": "record_persona_life",
-                        **({"reason": settled["reason"]} if settled["reason"] else {}),
-                        "metadata": geo_meta,
-                    }
-                except Exception as exc:
-                    diagnostics.logger.debug("memory_companion record_persona_life skipped: %s", type(exc).__name__)
-
-        return {"forwarded": False, "reason": "method_unavailable", "metadata": geo_meta}
 
     def emit_capsule(
         self,
@@ -679,14 +517,7 @@ class MemoryBridge:
             group_id=eff_group_id,
         )
 
-        raw_vis = str(visibility or extra_dict.get("visibility") or "").strip().lower()
-        is_private_user_memory = (eff_scope == "private") and (
-            raw_vis == "private_pair"
-            or bool(co_present)
-            or bool(env["user_id"])
-            or bool(extra_dict.get("manual_seal"))
-        )
-        eff_visibility = raw_vis or ("public" if eff_scope == "group" else "private_pair")
+        eff_visibility = "group_public" if eff_scope == "group" else "private_pair"
 
         eff_geo_kind = str(geo_event_kind or "").strip().lower()
         ek_low = str(event_kind or "").strip().lower()
@@ -730,7 +561,8 @@ class MemoryBridge:
             or extra_dict.get("memory_id")
             or extra_dict.get("pin_id")
             or extra_dict.get("log_id")
-            or f"{role_id}|{world_id}|{place.place_id}|{eff_geo_kind}|{title[:64]}|{content[:96]}"
+            or extra_dict.get("event_id")
+            or f"{role_id}|{world_id}|{place.place_id}|{eff_geo_kind}|{title}|{content}"
         ).strip()
         idem_key = (
             seed_id[:64]
@@ -741,6 +573,7 @@ class MemoryBridge:
             {
                 **geo_meta,
                 "capsule_kind": str(event_kind or "landmark_visit").strip()[:48],
+                "co_present": co_present,
                 "idempotency_key": idem_key,
                 "scope": eff_scope,
                 "visibility": eff_visibility,
@@ -752,8 +585,7 @@ class MemoryBridge:
         if isinstance(extra_meta, dict):
             for k, v in extra_meta.items():
                 key_clean = str(k)[:48]
-                # Hook 6 purity: NEVER forward tags or geo_* tags outside metadata
-                if key_clean == "tags":
+                if key_clean == "tags" or key_clean in env:
                     continue
                 if key_clean not in capsule_meta and v is not None and v != "":
                     capsule_meta[key_clean] = v
@@ -772,6 +604,16 @@ class MemoryBridge:
         if eff_scope == "group" and not env["group_id"]:
             diagnostics.logger.warning("memory_companion group capsule blocked (missing group_id)")
             return {"emitted": False, "forwarded": False, "reason": "group_id_required", "metadata": capsule_meta}
+
+        if env["identity_error"] or not world_id or place.world_id != world_id:
+            return {"emitted": False, "forwarded": False, "status": "rejected",
+                    "reason": env["identity_error"] or "world_mismatch", "metadata": capsule_meta}
+        if eff_scope == "group" and visibility not in ("public", "group_public"):
+            return {"emitted": False, "forwarded": False, "status": "rejected", "reason": "visibility_conflict"}
+        for key in ("user_id", "owner_bot_id", "bot_id", "persona_id", "session_id", "platform", "group_id", "role_id"):
+            if extra_dict.get(key) and str(extra_dict[key]) != env[key]:
+                return {"emitted": False, "forwarded": False, "status": "rejected", "reason": "identity_conflict"}
+        capsule_meta["external_event_id"] = idem_key
 
         # Priority 1: Official record_capsule seam (exact #173 signature filtered via PeerCallable!)
         capsule_pc = caps.get("record_capsule")
@@ -819,109 +661,34 @@ class MemoryBridge:
                     if capsule_pc.accepts(k):
                         capsule_kwargs[k] = v
 
-            if capsule_pc.can_call(**capsule_kwargs):
-                try:
-                    res = capsule_pc.call(**capsule_kwargs)
-                    settled = self._settle_maybe_async(res, method="record_capsule")
-                    return {
-                        "emitted": bool(settled["ok"]),
-                        "forwarded": bool(settled["ok"]),
-                        "method": "record_capsule",
-                        "idempotency_key": idem_key,
-                        **({"reason": settled["reason"]} if settled["reason"] else {}),
-                        "metadata": capsule_meta,
-                    }
-                except Exception as exc:
-                    diagnostics.logger.debug("memory_companion record_capsule skipped: %s", type(exc).__name__)
+            if capsule_pc.accepts("return_receipt"):
+                capsule_kwargs["return_receipt"] = True
+            if capsule_pc.accepts("external_event_id"):
+                capsule_kwargs["external_event_id"] = idem_key
+            if not capsule_pc.accepts("visibility") or not capsule_pc.accepts("metadata"):
+                return {"emitted": False, "forwarded": False, "reason": "signature_incompatible"}
+            # Older capsule APIs receive attribution through their explicit metadata argument.
+            missing = {k: v for k, v in env.items() if v and not capsule_pc.accepts(k)}
+            capsule_kwargs["metadata"] = {**capsule_meta, **missing}
+            filtered = capsule_pc.filter_kwargs(capsule_kwargs)
+            if not capsule_pc.can_call(**filtered):
+                return {"emitted": False, "forwarded": False, "reason": "signature_incompatible"}
+            try:
+                res = capsule_pc.call(**filtered)
+                return self._settle_maybe_async(res, method="record_capsule", key=idem_key, metadata=capsule_meta)
+            except Exception as exc:
+                diagnostics.logger.debug("Memory capsule unconfirmed: %s", type(exc).__name__)
+                return {"emitted": False, "forwarded": False, "status": "unknown", "reason": "write_unconfirmed"}
 
-        # Priority 2: Explicit-visibility record_event fallback (zero bot_self leak on older MC builds!)
-        ev_res = self._try_record_event_fallback(
-            caps,
-            env=env,
-            content=formatted_content,
-            visibility=eff_visibility,
+        fallback = self._try_record_event_fallback(
+            caps, env=env, content=formatted_content, visibility=eff_visibility,
             memory_type="shared_experience" if co_present else "map_capsule",
-            metadata=capsule_meta,
-            idem_key=idem_key,
-            importance=eff_importance,
+            metadata=capsule_meta, idem_key=idem_key, importance=eff_importance,
         )
-        if ev_res is not None:
-            return {
-                "emitted": bool(ev_res.get("emitted")),
-                "forwarded": bool(ev_res.get("forwarded")),
-                "method": ev_res.get("method", "record_event"),
-                "idempotency_key": idem_key,
-                **({"reason": ev_res["reason"]} if ev_res.get("reason") else {}),
-                "metadata": capsule_meta,
-            }
-
-        if eff_scope == "group":
-            return {"emitted": False, "forwarded": False, "reason": "no_group_channel", "metadata": capsule_meta}
-
-        # Priority 3: Safe legacy fallback — ONLY if channel explicitly honours visibility (never bot_self!)
-        if co_present:
-            shared_pc = caps.get("record_shared_experience")
-            if shared_pc is not None and shared_pc.accepts("visibility"):
-                shared_kwargs = {
-                    "user_id": env["user_id"],
-                    "content": formatted_content,
-                    "experience_type": "journey",
-                    "scope": "private",
-                    "visibility": eff_visibility,
-                    "metadata": capsule_meta,
-                    "source_plugin": SOURCE_PLUGIN_ID,
-                }
-                if shared_pc.can_call(**shared_kwargs):
-                    try:
-                        res = shared_pc.call(**shared_kwargs)
-                        settled = self._settle_maybe_async(res, method="record_shared_experience")
-                        return {
-                            "emitted": bool(settled["ok"]),
-                            "forwarded": bool(settled["ok"]),
-                            "method": "record_shared_experience",
-                            "idempotency_key": idem_key,
-                            **({"reason": settled["reason"]} if settled["reason"] else {}),
-                            "metadata": capsule_meta,
-                        }
-                    except Exception as exc:
-                        diagnostics.logger.debug("memory_companion capsule shared write skipped: %s", type(exc).__name__)
-
-        # Fail-closed for private user memories: NEVER write to record_persona_life (visibility="bot_self")!
-        if is_private_user_memory:
-            diagnostics.logger.warning(
-                "memory_companion private capsule blocked (fail-closed): peer lacks record_capsule/record_event"
-            )
-            return {
-                "emitted": False,
-                "forwarded": False,
-                "reason": "no_private_channel",
-                "idempotency_key": idem_key,
-                "metadata": capsule_meta,
-            }
-
-        persona_pc = caps.get("record_persona_life")
-        if persona_pc is not None:
-            persona_kwargs = {
-                "content": formatted_content,
-                "metadata": capsule_meta,
-                "source_plugin": SOURCE_PLUGIN_ID,
-            }
-            if persona_pc.can_call(**persona_kwargs):
-                try:
-                    res = persona_pc.call(**persona_kwargs)
-                    settled = self._settle_maybe_async(res, method="record_persona_life")
-                    return {
-                        "emitted": bool(settled["ok"]),
-                        "forwarded": bool(settled["ok"]),
-                        "method": "record_persona_life",
-                        "idempotency_key": idem_key,
-                        **({"reason": settled["reason"]} if settled["reason"] else {}),
-                        "metadata": capsule_meta,
-                    }
-                except Exception as exc:
-                    diagnostics.logger.debug("memory_companion capsule persona write skipped: %s", type(exc).__name__)
-
-        return {"emitted": False, "forwarded": False, "reason": "method_unavailable", "metadata": capsule_meta}
+        if fallback is not None:
+            return fallback
+        return {"emitted": False, "forwarded": False, "metadata": capsule_meta,
+                "reason": "no_group_channel" if eff_scope == "group" else "no_private_channel"}
 
     def update_capsule_sync(
         self,
@@ -963,11 +730,15 @@ class MemoryBridge:
             scope=scope,
             group_id=group_id,
         )
-        upd_pc = caps.first(("update_capsule", "update_memory", "upsert_capsule"))
+        upd_pc = caps.get("update_capsule")
         if upd_pc is None:
             # Never fall back to emit_capsule on edit (prevents duplicate rows or silent dedup drops!)
             return {"updated": False, "reason": "method_unavailable", "idempotency_key": idem_key}
 
+        if env["identity_error"] or not world_id or not ref_id:
+            return {"updated": False, "reason": env["identity_error"] or "missing_attribution"}
+        if place is not None and place.world_id != world_id:
+            return {"updated": False, "reason": "world_mismatch"}
         upd_kwargs: dict[str, Any] = {
             "memory_id": memory_id,
             "pin_id": pin_id,
@@ -995,21 +766,26 @@ class MemoryBridge:
                 role_id=role_id,
                 title=title,
             )
+        upd_kwargs.update(
+            platform=env["platform"], persona_id=env["persona_id"], session_id=env["session_id"],
+            group_id=env["group_id"], geo_world_id=world_id, scope=env["scope"],
+        )
         filtered = upd_pc.filter_kwargs({k: v for k, v in upd_kwargs.items() if v not in ("", None)})
-        if upd_pc.missing_required(0, filtered):
+        if not self._can_mutate(upd_pc, filtered):
             return {"updated": False, "reason": "signature_incompatible", "idempotency_key": idem_key}
         try:
             res = upd_pc.call(**filtered)
-            settled = self._settle_maybe_async(res, method=upd_pc.name)
-            return {
-                "updated": bool(settled["ok"]),
-                "method": upd_pc.name,
-                "idempotency_key": idem_key,
-                **({"reason": settled["reason"]} if settled["reason"] else {}),
-            }
+            return self._settle_maybe_async(res, method=upd_pc.name, key=idem_key, operation="updated")
         except Exception as exc:
             diagnostics.logger.debug("memory_companion %s skipped: %s", upd_pc.name, type(exc).__name__)
             return {"updated": False, "reason": "error", "idempotency_key": idem_key}
+
+    @staticmethod
+    def _can_mutate(method: Any, params: dict[str, Any]) -> bool:
+        fields = {"user_id", "owner_bot_id", "platform", "persona_id", "session_id", "role_id", "geo_world_id"}
+        if params.get("scope") == "group":
+            fields.add("group_id")
+        return fields <= params.keys() and method.can_call(**params)
 
     def delete_capsule_sync(
         self,
@@ -1042,9 +818,7 @@ class MemoryBridge:
             if ref_id.startswith("cap_")
             else (f"cap_{hashlib.sha256(ref_id.encode('utf-8')).hexdigest()[:16]}" if ref_id else "")
         )
-        del_pc = caps.first(
-            ("delete_capsule", "soft_delete_capsule", "delete_memory", "soft_delete_memory", "remove_capsule")
-        )
+        del_pc = caps.first(("delete_capsule", "soft_delete_capsule"))
         if del_pc is None:
             return {"deleted": False, "reason": "method_unavailable", "idempotency_key": idem_key}
         env = self._resolve_mc_identity_envelope(
@@ -1053,6 +827,8 @@ class MemoryBridge:
             scope=scope,
             group_id=group_id,
         )
+        if env["identity_error"] or not world_id or not ref_id:
+            return {"deleted": False, "reason": env["identity_error"] or "missing_attribution"}
         del_kwargs: dict[str, Any] = {
             "memory_id": ref_id,
             "id": ref_id,
@@ -1068,18 +844,16 @@ class MemoryBridge:
             "source_plugin": SOURCE_PLUGIN_ID,
             "source_surface": SOURCE_SURFACE,
         }
+        del_kwargs.update(
+            platform=env["platform"], persona_id=env["persona_id"], session_id=env["session_id"],
+            group_id=env["group_id"], geo_world_id=world_id, scope=env["scope"],
+        )
         filtered = del_pc.filter_kwargs({k: v for k, v in del_kwargs.items() if v not in ("", None)})
-        if del_pc.missing_required(0, filtered):
+        if not self._can_mutate(del_pc, filtered):
             return {"deleted": False, "reason": "signature_incompatible", "idempotency_key": idem_key}
         try:
             res = del_pc.call(**filtered)
-            settled = self._settle_maybe_async(res, method=del_pc.name)
-            return {
-                "deleted": bool(settled["ok"]),
-                "method": del_pc.name,
-                "idempotency_key": idem_key,
-                **({"reason": settled["reason"]} if settled["reason"] else {}),
-            }
+            return self._settle_maybe_async(res, method=del_pc.name, key=idem_key, operation="deleted")
         except Exception as exc:
             diagnostics.logger.debug("memory_companion %s skipped: %s", del_pc.name, type(exc).__name__)
             return {"deleted": False, "reason": "error", "idempotency_key": idem_key}

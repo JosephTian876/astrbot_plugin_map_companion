@@ -278,6 +278,7 @@ class MapCompanionService(
         self._memory_updater: Callable[..., Any] | None = None
         self._memory_deleter: Callable[..., Any] | None = None
         self._memory_querier: Callable[..., list[dict[str, Any]]] | None = None
+        self._memory_target_fn: Callable[..., Mapping[str, str] | None] | None = None
         self._location_memory_querier: Callable[..., Any] | None = None
         self._memory_connected_fn: Callable[[], bool] = lambda: False
         self._memory_cache_invalidator: Callable[[], None] | None = None
@@ -373,6 +374,7 @@ class MapCompanionService(
         memory_updater: Any = _UNSET,
         memory_deleter: Any = _UNSET,
         memory_querier: Callable[..., list[dict[str, Any]]] | None = None,
+        memory_target_fn: Any = _UNSET,
         location_memory_querier: Any = _UNSET,
         memory_connected_fn: Any = _UNSET,
         memory_atlas_jump_fn: Any = _UNSET,
@@ -415,6 +417,8 @@ class MapCompanionService(
             self._memory_deleter = memory_deleter
         if memory_querier is not None:
             self._memory_querier = memory_querier
+        if memory_target_fn is not _UNSET:
+            self._memory_target_fn = memory_target_fn
         if location_memory_querier is not _UNSET:
             self._location_memory_querier = location_memory_querier
         if memory_connected_fn is not _UNSET:

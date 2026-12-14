@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from memory_fixture import private_target  # noqa: E402
 from bridges.memory_bridge import VALID_GEO_EVENT_KINDS, MemoryBridge
 from bridges.scene_art_bridge import (
     MAX_BACKDROP_HISTORY,
@@ -60,6 +61,7 @@ class _RecordingMemoryHost:
         lng: float = 0.0,
         source_surface: str = "",
         scope: str = "private",
+        visibility: str = "",
         idempotency_key: str = "",
     ) -> dict[str, Any]:
         self.capsule_calls.append(
@@ -73,7 +75,7 @@ class _RecordingMemoryHost:
                 "geo_place_name": geo_place_name,
             }
         )
-        return {"ok": True, "id": "cap_rec_1"}
+        return {"ok": True, "memory_id": "cap_rec_1"}
 
 
 class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
@@ -279,7 +281,7 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
         host = _RecordingMemoryHost()
         mem_bridge = MemoryBridge(self.svc)
         mem_bridge.get_external_bridge = lambda: host
-        self.svc.attach_hooks(memory_capsule_emitter=mem_bridge.emit_capsule)
+        self.svc.attach_hooks(memory_target_fn=private_target(), memory_capsule_emitter=mem_bridge.emit_capsule)
 
         web = MapWebServer(self.svc, host="127.0.0.1", port=0)
         async with TestClient(TestServer(web._build_app())) as client:

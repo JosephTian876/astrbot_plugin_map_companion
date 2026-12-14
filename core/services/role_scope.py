@@ -35,6 +35,7 @@ ScopeKey = tuple[str, str]
 PRIMARY_SCOPE: ScopeKey = ("", "")
 
 _ACTIVE_SCOPE: ContextVar[ScopeKey | None] = ContextVar("map_companion_active_scope", default=None)
+_MEMORY_TARGET: ContextVar[Mapping[str, str] | None] = ContextVar("map_memory_target", default=None)
 _SLUG_UNSAFE_RE = re.compile(r"[^a-z0-9_-]+")
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -62,6 +63,20 @@ def normalize_scope_id(raw: Any) -> str:
 def current_scope() -> ScopeKey:
     """Return the bound ``(user_id, role_key)`` scope, or :data:`PRIMARY_SCOPE`."""
     return _ACTIVE_SCOPE.get() or PRIMARY_SCOPE
+
+
+def current_memory_target() -> Mapping[str, str] | None:
+    """Host-verified window for this invocation. Never sourced from a tool payload."""
+    return _MEMORY_TARGET.get()
+
+
+@contextmanager
+def bind_memory_target(target: Mapping[str, str]) -> Iterator[None]:
+    token = _MEMORY_TARGET.set(dict(target))
+    try:
+        yield
+    finally:
+        _MEMORY_TARGET.reset(token)
 
 
 def has_bound_scope() -> bool:
