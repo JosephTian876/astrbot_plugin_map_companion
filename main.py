@@ -2123,7 +2123,7 @@ class MapCompanionPlugin(Star):
         eff_place_id = str(place_id or params.get("place_id") or "").strip()
         eff_room_id = str(room_id or params.get("room_id") or "").strip()
         eff_narration = str(narration or params.get("narration") or "").strip()
-        eff_approved = bool(user_approved or params.get("user_approved", False))
+        eff_approved = False  # Model arguments cannot replace an approved, versioned proposal.
 
         if act == "move":
             return await self.map_move_to_place(
@@ -2375,7 +2375,7 @@ class MapCompanionPlugin(Star):
                 "place_id": str(place_id or "").strip(),
                 "style_mode": str(style_mode or "").strip(),
                 "narration": str(narration or "").strip(),
-                "user_approved": bool(user_approved),
+                "user_approved": False,
                 "actor": "bot",
                 "scope": scope,
             }
@@ -3086,7 +3086,7 @@ class MapCompanionPlugin(Star):
             "topic": topic,
             "title": title,
             "narration": narration,
-            "user_approved": bool(user_approved),
+            "user_approved": False,
         }
         if int(base_rev or 0) > 0:
             params["base_rev"] = int(base_rev)

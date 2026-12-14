@@ -28,10 +28,14 @@ async def _h_cocreate_session(ctx: RouterContext, req: NeutralRequest) -> HttpRe
     scope = _req_scope(req, body)
     if scope == "group":
         return err("群聊模式下不可开启共创协作会话。", 403)
-    active = bool(body.get("active", True))
-    ttl = float(body.get("ttl_seconds", 300.0) or 300.0)
-    data = await asyncio.to_thread(ctx.service.set_cocreate_session_active, active=active, ttl_seconds=ttl)
-    return ok(data)
+    try:
+        data = await asyncio.to_thread(
+            ctx.service.set_cocreate_session_active, active=body.get("active"),
+            ttl_seconds=float(body.get("ttl_seconds", 300.0)), role_id=body.get("role_id"),
+        )
+        return ok(data)
+    except (TypeError, ValueError):
+        return err("请确认会话开关及有效期。", 400)
 
 
 @route_handler("cocreate_preview")
@@ -72,7 +76,7 @@ async def _h_cocreate_draft(ctx: RouterContext, req: NeutralRequest) -> HttpResu
             base_rev=int(base_rev) if base_rev not in (None, "") else None,
             title=str(body.get("title") or ""),
             narration=str(body.get("narration") or ""),
-            user_approved=bool(body.get("user_approved", False)),
+            user_approved=body.get("user_approved") is True,
             scope=scope,
         )
         if data.get("conflict"):

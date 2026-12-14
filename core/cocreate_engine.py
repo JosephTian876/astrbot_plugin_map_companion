@@ -703,7 +703,6 @@ class CoCreateEngine:
         # unless user explicitly approved; single L1 sticky note qualifies as harmless micro-surprise.
         is_green_lane = (
             eff_actor == "user"
-            or bool(user_approved)
             or (dom in ("sticky_note", "sticky") and (allow_micro or active_session) and str(patch.get("op") or "add") == "add")
         )
 

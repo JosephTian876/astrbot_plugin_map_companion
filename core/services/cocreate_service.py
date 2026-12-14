@@ -105,10 +105,12 @@ class CoCreateServiceMixin:
         role_id: str | None = None,
     ) -> dict[str, Any]:
         rid, world, _, _ = self.resolve_active_context(role_id=role_id)
+        if type(active) is not bool:
+            raise ValueError("请明确开启或结束一起布置。")
         ok_flag = self.mark_cobuild_session_active(
             role_id=rid,
             world_id=world.world_id,
-            active=bool(active),
+            active=active,
             ttl_seconds=ttl_seconds,
         )
         self.record_room_interaction(
@@ -161,7 +163,7 @@ class CoCreateServiceMixin:
             base_rev=base_rev,
             title=title,
             narration=narration,
-            user_approved=user_approved,
+            user_approved=actor == "user" and user_approved is True,
             scope=scope,
             active_session=self.is_cobuild_session_active(rid, world.world_id),
         )
@@ -338,7 +340,7 @@ class CoCreateServiceMixin:
                 base_rev=int(base_rev) if base_rev not in (None, "") else None,
                 title=str(params.get("title") or ""),
                 narration=str(params.get("narration") or ""),
-                user_approved=bool(params.get("user_approved", False)),
+                user_approved=False,
                 scope=scope,
             )
 

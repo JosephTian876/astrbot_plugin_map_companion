@@ -340,7 +340,7 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
             "room_id": str(params.get("room_id") or "").strip(),
             "place_id": str(params.get("place_id") or "").strip(),
             "narration": str(params.get("narration") or "").strip(),
-            "user_approved": bool(params.get("user_approved", False)),
+            "user_approved": False,
             "actor": "bot",
             "scope": "private",
         })
