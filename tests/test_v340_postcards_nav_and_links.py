@@ -155,6 +155,7 @@ class TestV340TrackBPostcardsNavAndLinks(unittest.IsolatedAsyncioTestCase):
         self.service.storage.add_travel_album_entry(
             {
                 "entry_id": "alb_legacy_1",
+                "legacy_commute": True,
                 "world_id": world.world_id,
                 "place_id": origin.place_id,
                 "place_name": origin.name,
@@ -167,6 +168,7 @@ class TestV340TrackBPostcardsNavAndLinks(unittest.IsolatedAsyncioTestCase):
         self.service.storage.add_travel_album_entry(
             {
                 "entry_id": "alb_legacy_2",
+                "legacy_commute": True,
                 "world_id": world.world_id,
                 "place_id": origin.place_id,
                 "place_name": origin.name,
@@ -201,6 +203,21 @@ class TestV340TrackBPostcardsNavAndLinks(unittest.IsolatedAsyncioTestCase):
             }
         )
 
+        for entry_id, caption in (
+            ("future", f"明天前往{dest.name}"), ("new", f"{origin.name}前往{dest.name} · 明天计划")
+        ):
+            self.service.storage.add_travel_album_entry({
+                "entry_id": entry_id, "world_id": world.world_id, "place_id": origin.place_id,
+                "place_name": origin.name, "caption": caption,
+            })
+        self.service.storage.upsert_place(PlaceNode(
+            world_id=world.world_id, place_id="duplicate-a", name="同名馆"))
+        self.service.storage.upsert_place(PlaceNode(
+            world_id=world.world_id, place_id="duplicate-b", name="同名馆"))
+        self.service.storage.add_travel_album_entry({
+            "entry_id": "ambiguous", "world_id": world.world_id, "place_id": origin.place_id,
+            "place_name": origin.name, "caption": f"{origin.name}前往同名馆 · 途中", "legacy_commute": True,
+        })
         # Simulate fresh plugin boot (MapStorage.__init__ automatically runs migration)
         db_path = self.service.storage.db_path
         reopened = MapStorage(db_path)
@@ -211,6 +228,9 @@ class TestV340TrackBPostcardsNavAndLinks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(by_id["alb_legacy_1"]["place_id"], dest.place_id)
             self.assertEqual(by_id["alb_legacy_2"]["place_name"], f"在途 · 前往 {dest.name}")
             self.assertEqual(by_id["alb_legacy_2"]["place_id"], dest.place_id)
+            for entry_id in ("future", "new", "ambiguous"):
+                self.assertEqual(by_id[entry_id]["place_name"], origin.name)
+                self.assertEqual(by_id[entry_id]["place_id"], origin.place_id)
             self.assertEqual(by_id["alb_indoor_keep"]["place_name"], origin.name)
             self.assertEqual(by_id["alb_indoor_keep"]["place_id"], origin.place_id)
             self.assertEqual(by_id["alb_already_ok"]["place_name"], f"在途 · 前往 {dest.name}")

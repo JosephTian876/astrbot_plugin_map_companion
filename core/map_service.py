@@ -350,7 +350,7 @@ class MapCompanionService(
         self._stopped = False
         self._past_visit_hints: dict[tuple[str, str, str], tuple[str, float]] = {}
 
-        # Ensure default world exists on first boot, sanitize bogus flight edges & self-heal BRouter 45km/h cache rows
+        # Preserve unknown and user-authored entries during versioned data repairs.
         self._ensure_bootstrapped_default()
         self._sanitize_bogus_flight_edges()
         try:

@@ -380,6 +380,8 @@ CREATE TABLE IF NOT EXISTS travel_album (
     image_url TEXT NOT NULL DEFAULT '',
     cache_key TEXT NOT NULL DEFAULT '',
     art_key TEXT NOT NULL DEFAULT '',
+    legacy_commute INTEGER NOT NULL DEFAULT 0,
+    legacy_location_json TEXT NOT NULL DEFAULT '',
     caption TEXT NOT NULL DEFAULT '',
     weather_label TEXT NOT NULL DEFAULT '',
     mood_label TEXT NOT NULL DEFAULT '',
@@ -1038,6 +1040,13 @@ class MapStorage:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_transit_edges_world_id ON transit_edges(world_id)")
 
         album_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(travel_album)").fetchall()}
+        if "legacy_commute" not in album_cols:
+            self._conn.execute("ALTER TABLE travel_album ADD COLUMN legacy_commute INTEGER NOT NULL DEFAULT 0")
+            if "art_key" not in album_cols:
+                # Only a pre-art-key schema proves this row predates the modern caption writer.
+                self._conn.execute("UPDATE travel_album SET legacy_commute=1")
+        if "legacy_location_json" not in album_cols:
+            self._conn.execute("ALTER TABLE travel_album ADD COLUMN legacy_location_json TEXT NOT NULL DEFAULT ''")
         if "art_key" not in album_cols:
             self._conn.execute("ALTER TABLE travel_album ADD COLUMN art_key TEXT NOT NULL DEFAULT ''")
 
@@ -1198,13 +1207,13 @@ class MapStorage:
             """
             SELECT entry_id, world_id, place_id, place_name, city, room_name, caption
             FROM travel_album
-            WHERE room_name = '' AND caption LIKE '%前往%'
+            WHERE legacy_commute=1
             """
         ).fetchall()
         if not rows:
             return 0
 
-        # Index known places per world lazily so destination lookup is O(1)
+        # Fetch each affected world's places only once.
         world_places_cache: dict[str, list[dict[str, str]]] = {}
 
         def _get_world_places(wid: str) -> list[dict[str, str]]:
@@ -1230,19 +1239,14 @@ class MapStorage:
             if not clean_dest:
                 return None
             places = _get_world_places(wid)
-            for p in places:
-                if p["name"] == clean_dest:
-                    return p
-            for p in places:
-                if short_dest and p["short_name"] == short_dest:
-                    return p
-            city_matches = [p for p in places if p["city"] and p["city"] == clean_dest]
-            if len(city_matches) == 1:
-                return city_matches[0]
-            return None
+            exact = [p for p in places if p["name"] == clean_dest]
+            matches = exact or [p for p in places if short_dest and p["short_name"] == short_dest]
+            return matches[0] if len(matches) == 1 else None
 
-        updates: list[tuple[str, str, str, str]] = []
+        updates: list[tuple[str, str, str, str, str]] = []
         for r in rows:
+            if r["room_name"]:
+                continue
             place_name = str(r["place_name"] or "").strip()
             caption = str(r["caption"] or "").strip()
             if not caption or place_name.startswith("在途 · 前往"):
@@ -1278,30 +1282,26 @@ class MapStorage:
                 prefix.startswith(mp) or prefix.endswith(mp)
                 for mp in _COMMUTE_PREFIX_MODES
             )
-            cur_points_elsewhere = bool(
-                dest_place is not None and cur_pid != dest_place["place_id"]
-            )
-            if not (place_matches_origin or (prefix_is_transit and bool(place_name)) or cur_points_elsewhere):
+            if not dest_place or dest_place["place_id"] == cur_pid:
+                continue
+            if not place_matches_origin and not (prefix_is_transit and place_name):
                 continue
 
-            new_place_name = f"在途 · 前往 {dest}"[:120]
-            new_place_id = dest_place["place_id"] if dest_place is not None else cur_pid
-            new_city = (dest_place["city"] or cur_city) if dest_place is not None else cur_city
-            updates.append((new_place_name, new_place_id, new_city, str(r["entry_id"])))
-
-        if not updates:
-            return 0
-
-        self._conn.execute("BEGIN IMMEDIATE;")
-        try:
-            self._conn.executemany(
-                "UPDATE travel_album SET place_name=?, place_id=?, city=? WHERE entry_id=?",
-                updates,
+            original = json.dumps(
+                {"place_name": place_name, "place_id": cur_pid, "city": cur_city}, ensure_ascii=False
             )
-            self._conn.execute("COMMIT;")
-        except BaseException:
-            self._conn.execute("ROLLBACK;")
-            raise
+            updates.append((
+                f"在途 · 前往 {dest}"[:120], dest_place["place_id"],
+                dest_place["city"] or cur_city, original, str(r["entry_id"]),
+            ))
+
+        with self.transaction() as conn:
+            conn.executemany(
+                "UPDATE travel_album SET place_name=?, place_id=?, city=?, legacy_location_json=? "
+                "WHERE entry_id=? AND legacy_commute=1", updates,
+            )
+            # Ambiguous rows stay as they were. A future place rename cannot make them eligible.
+            conn.execute("UPDATE travel_album SET legacy_commute=0 WHERE legacy_commute=1")
         diagnostics.logger.info("Backfilled %d legacy commute travel_album titles", len(updates))
         return len(updates)
 
@@ -3017,8 +3017,8 @@ class MapStorage:
                 INSERT INTO travel_album (
                     entry_id, world_id, place_id, place_name, city, room_name,
                     image_url, cache_key, art_key, caption, weather_label, mood_label,
-                    mood_summary, created_at, role_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    mood_summary, created_at, role_id, legacy_commute
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(entry_id) DO UPDATE SET
                     place_name=excluded.place_name,
                     city=excluded.city,
@@ -3047,6 +3047,7 @@ class MapStorage:
                     rec["mood_summary"],
                     rec["created_at"],
                     rec["role_id"],
+                    int(entry.get("legacy_commute") is True),
                 ),
             )
         return rec
