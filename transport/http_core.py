@@ -383,6 +383,9 @@ def body_call(
     async def _handler(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         try:
             payload = await req.json()
+            scope = req.qs("scope").strip().lower()
+            if scope and scope != "private":
+                payload = {**payload, "scope": "group"}
             fn = getattr(ctx.service, method)
             if inspect.iscoroutinefunction(fn):
                 res = await fn(payload)

@@ -323,6 +323,7 @@ class MapCompanionService(
         self._last_weather_codes: dict[str, str] = {}
         self._arrival_locks: dict[str, asyncio.Lock] = {}
         self._arrival_sync_lock = threading.RLock()
+        self._settings_lock = threading.RLock()
 
         # Real-time SSE hub, RAM-only vision cache & Zero-token Living Routine Engine
         self.sse_hub = SSEEventHub()

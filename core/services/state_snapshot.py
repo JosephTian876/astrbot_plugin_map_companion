@@ -697,7 +697,7 @@ class StateSnapshotMixin(MapServiceBase):
                 "memory_capsules": memory_capsules,
                 "engine_status": engine_status,
                 "quota": self.geo_gateway.get_quota_status(),
-                "config": self._public_config(scope="group" if is_group else "private"),
+                "config": self._config_for_world(world, "group" if is_group else "private"),
                 "ui_prefs": {} if is_group else ui_prefs_data,
                 "server_boot_id": getattr(self.sse_hub, "server_boot_id", ""),
                 "welcome_needed": is_untouched_default,

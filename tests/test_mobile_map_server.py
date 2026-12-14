@@ -410,6 +410,48 @@ class TestMobileMapServerHttp(AioHTTPTestCase):
             self.assertIn("X-Forwarded-Prefix", r_304.headers.get("Vary", ""))
 
     # ------------------------------------------------- Hardening P0-2: WS + SSE dual broadcast for ui_prefs_updated
+    async def test_atomic_preferences_role_isolation_and_host_retry(self) -> None:
+        from unittest.mock import patch
+
+        svc = self.svc
+        initial = svc.get_ui_prefs()
+        with self.assertRaises(ValueError):
+            svc.update_ui_prefs({"dismiss_hint": "first", "map_layer_mode": "invalid"})
+        self.assertEqual(svc.get_ui_prefs(), initial)
+        await asyncio.gather(*(asyncio.to_thread(svc.update_ui_prefs, {"dismiss_hint": key}) for key in ("a", "b")))
+        self.assertTrue({"a", "b"}.issubset(svc.get_ui_prefs()["dismissed_hints"]))
+
+        rid, current, _, _ = svc.resolve_active_context()
+        other, target, _, _ = svc.resolve_active_context("other")
+        settings = {"role_id": other, "world_id": target.world_id, "ui_theme": "walnut", "route_line_mode": "ground_xray"}
+        saved = await svc.update_settings(settings)
+        self.assertEqual(saved["world"]["world_id"], target.world_id)
+        self.assertEqual(saved["ui_prefs"]["route_line_mode"], "ground_xray")
+        self.assertEqual(svc.storage.get_world(current.world_id), current)
+        self.assertNotEqual(svc.get_ui_prefs(role_id=rid)["route_line_mode"], "ground_xray")
+        with self.assertRaises(ValueError):
+            await svc.update_settings({**settings, "role_id": rid})
+        previous = dict(svc.config)
+        stored = svc.storage.load_all_settings()
+        with patch.object(svc.storage, "save_setting", side_effect=OSError("write failed")):
+            with self.assertRaises(OSError):
+                await svc.update_settings({"ui_theme": "night"})
+        self.assertEqual(svc.config, previous)
+        self.assertEqual(svc.storage.load_all_settings(), stored)
+
+        svc.attach_hooks(config_persist_fn=lambda _: False)
+        pending = await svc.update_settings({"ui_theme": "night"})
+        self.assertEqual(pending["host_status"], "pending")
+        self.assertIn("ui_theme", svc.storage.get_setting("host_config_pending"))
+        with self.assertRaises(ValueError):
+            await svc.update_settings({"base_settings_revision": saved["settings_revision"], "ui_theme": "dawn"})
+        attempts = []
+        svc.attach_hooks(config_persist_fn=attempts.append)
+        done = await svc.update_settings({})
+        self.assertEqual(done["host_status"], "confirmed")
+        self.assertEqual(attempts, [{"ui_theme": "night"}])
+        self.assertEqual(svc.storage.get_setting("host_config_pending"), [])
+
     async def test_hardening_p0_2_ui_prefs_updated_broadcasts_to_both_ws_and_sse(self) -> None:
         ws_events: list[tuple[str, dict]] = []
 

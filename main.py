@@ -1054,15 +1054,15 @@ class MapCompanionPlugin(Star):
             except Exception as exc:
                 logger.debug("CompanionBridge sentinel probe failed: %s", type(exc).__name__)
 
-    def _persist_plugin_config(self, changed: Mapping[str, Any]) -> None:
+    def _persist_plugin_config(self, changed: Mapping[str, Any]) -> bool:
         """Sync runtime setting updates back to AstrBot plugin config so restarts never drift."""
         if not changed:
-            return
+            return True
         for k, v in changed.items():
             self.config[k] = v
         host_cfg = self._astrbot_config
         if host_cfg is None or not hasattr(host_cfg, "__setitem__"):
-            return
+            return False
         try:
             key_to_section = _get_config_key_to_section()
             uses_sections = any(
@@ -1087,9 +1087,11 @@ class MapCompanionPlugin(Star):
                     host_cfg[k] = v
             save_fn = getattr(host_cfg, "save_config", None)
             if callable(save_fn):
-                save_fn()
+                return save_fn() is not False
+            return False
         except Exception as exc:
-            logger.debug("Plugin config sync skipped: %s", type(exc).__name__)
+            logger.warning("Plugin config save pending: %s", type(exc).__name__)
+            return False
 
     async def _sync_single_llm_tool(self, tool_name: str, enabled: bool) -> None:
         """Live activate/deactivate an AstrBot LLM tool without restart."""

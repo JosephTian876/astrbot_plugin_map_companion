@@ -13,9 +13,8 @@ from dataclasses import replace
 from typing import Any
 
 from .. import diagnostics
-from ..public_scope import public_world, public_snapshot
 from .. import proxy_config
-from ..fog_of_war import normalize_world_familiarity, resolve_discovered_place_ids
+from ..fog_of_war import normalize_world_familiarity
 from ..config_defaults import (
     normalize_auto_photo_on_arrival,
     normalize_autonomous_photo_cooldown_minutes,
@@ -99,6 +98,7 @@ class RuntimeConfigService(StateSnapshotMixin):
         profile = self._connected_role_profile()
         return {
             "enabled": bool(self.config.get("enabled", True)),
+            "settings_revision": int(self.storage.get_setting("settings_revision", 0)) if not is_group else 0,
             "default_preset": str(self.config.get("default_preset", "modern_apartment")),
             "default_role_id": str(self.config.get("default_role_id", DEFAULT_ROLE_ID)),
             "default_role_name": (
@@ -291,6 +291,17 @@ class RuntimeConfigService(StateSnapshotMixin):
         rid = self._scoped_role_id()
         return None if rid is None or rid == self._primary_role_id() else rid
 
+    def _config_for_world(self, world: Any, scope: str) -> dict[str, Any]:
+        config = self._public_config(scope=scope)
+        if scope != "private":
+            return config
+        if world.role_id != self._primary_role_id() or self.storage.get_setting(f"world_settings:{world.world_id}"):
+            config.update(
+                ui_theme=world.theme_id, ui_theme_configured=world.theme_id,
+                commute_realism_level=world.realism_level, world_familiarity=world.world_familiarity,
+            )
+        return config
+
     @role_scoped
     def get_ui_prefs(self, *, role_id: str | None = None) -> dict[str, Any]:
         """Return server-persisted UI preferences (immune to sandboxed iframe resets).
@@ -352,6 +363,18 @@ class RuntimeConfigService(StateSnapshotMixin):
         ``route_line_mode`` into the process-wide runtime config.
         """
         data = dict(payload or {})
+        if self._normalize_scope(data) != "private":
+            raise ValueError("仅私人窗口可以修改个人偏好。")
+        with self._settings_lock:
+            with self.storage.transaction():
+                mirrored = {}
+                self._write_ui_preferences(data, mirrored)
+            self.config.update(mirrored)
+            updated = self.get_ui_prefs()
+        self._schedule_broadcast("ui_prefs_updated", {**updated, "role_id": self._scoped_role_id()})
+        return updated
+
+    def _write_ui_preferences(self, data: Mapping[str, Any], mirrored: dict[str, Any]) -> None:
         pref_role = self._ui_prefs_role()
         current = self.get_ui_prefs()
 
@@ -390,14 +413,15 @@ class RuntimeConfigService(StateSnapshotMixin):
             mode = normalize_route_line_mode(data["route_line_mode"])
             self.storage.save_ui_pref("route_line_mode", mode, role_id=pref_role)
             if pref_role is None:
-                self.config["route_line_mode"] = mode
+                mirrored["route_line_mode"] = mode
                 self.storage.save_setting("route_line_mode", mode)
 
         # 4. scene_art_aspect_ratio (persisted preferred scene canvas ratio across web/sandbox)
         if "scene_art_aspect_ratio" in data and data["scene_art_aspect_ratio"] is not None:
             cand_ratio = str(data["scene_art_aspect_ratio"]).strip()
-            if cand_ratio in ("16:9", "3:2", "4:3", "1:1", "3:4", ""):
-                self.storage.save_ui_pref("scene_art_aspect_ratio", cand_ratio, role_id=pref_role)
+            if cand_ratio not in ("16:9", "3:2", "4:3", "1:1", "3:4", ""):
+                raise ValueError("画幅比例无效。")
+            self.storage.save_ui_pref("scene_art_aspect_ratio", cand_ratio, role_id=pref_role)
 
         # 5. map_layer_mode (PC <-> mobile basemap SSOT; strict enum validation)
         if "map_layer_mode" in data and data["map_layer_mode"] is not None:
@@ -409,12 +433,8 @@ class RuntimeConfigService(StateSnapshotMixin):
                     raise ValueError(f"map_layer_mode 无效，仅支持：{allowed_str}")
                 self.storage.save_ui_pref("map_layer_mode", layer_mode, role_id=pref_role)
                 if pref_role is None:
-                    self.config["map_layer_mode"] = layer_mode
+                    mirrored["map_layer_mode"] = layer_mode
                     self.storage.save_setting("map_layer_mode", layer_mode)
-
-        updated = self.get_ui_prefs()
-        self._schedule_broadcast("ui_prefs_updated", updated)
-        return updated
 
     @staticmethod
     def _validate_custom_image_api_url(raw: Any) -> str:
@@ -456,7 +476,19 @@ class RuntimeConfigService(StateSnapshotMixin):
         )
         return await test_proxy_connectivity(str(raw_proxy or ""), bypass_domains=bypass)
 
+    @role_scoped
     async def update_settings(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        scope = self._normalize_scope(payload)
+        if scope != "private":
+            state = await self.get_state(scope="group")
+            return {
+                "refused": True, "config": self._public_config(scope="group"),
+                "scene_snapshot": state["scene_snapshot"], "world": state["world"],
+            }
+        rid = self._scoped_role_id() or self._primary_role_id()
+        before = await asyncio.to_thread(self.storage.get_presence, rid)
+        if not before or payload.get("world_id") and payload["world_id"] != before.world_id:
+            raise ValueError("角色或世界已变更，请刷新后再保存。")
         changed: dict[str, Any] = {}
         # Validate sensitive/structured fields BEFORE mutating persisted state!
         validated_updates: dict[str, Any] = {}
@@ -574,14 +606,6 @@ class RuntimeConfigService(StateSnapshotMixin):
             else:
                 validated_updates[key] = str(value)
 
-        # Clear saved custom_image_api_key if custom_image_api_url changed without supplying a new key
-        # (prevents Bearer credential exfiltration by redirecting custom_image_api_url).
-        if "custom_image_api_url" in validated_updates and "custom_image_api_key" not in payload:
-            old_img_url = str(self.config.get("custom_image_api_url") or "").strip().rstrip("/")
-            new_img_url = str(validated_updates["custom_image_api_url"] or "").strip().rstrip("/")
-            if new_img_url != old_img_url and str(self.config.get("custom_image_api_key") or "").strip():
-                validated_updates["custom_image_api_key"] = ""
-
         if payload.get("clear_proxy") is True:
             validated_updates["proxy_url"] = ""
         # Keep proxy_url and legacy http_proxy synchronized seamlessly
@@ -596,21 +620,63 @@ class RuntimeConfigService(StateSnapshotMixin):
         elif "auto_generate_scene_art" in validated_updates:
             validated_updates["scene_auto_generate"] = bool(validated_updates["auto_generate_scene_art"])
 
-        def _persist_updates_sync() -> None:
-            for key, value in validated_updates.items():
-                self.config[key] = value
-                self.storage.save_setting(key, value)
-                changed[key] = value
-            if changed:
-                self._persist_host_config(changed)
-            if "route_line_mode" in changed:
-                self.storage.save_ui_pref("route_line_mode", changed["route_line_mode"])
-            if "map_layer_mode" in changed:
-                self.storage.save_ui_pref("map_layer_mode", changed["map_layer_mode"])
+        def _persist_updates_sync():
+            world_keys = {"ui_theme", "commute_realism_level", "world_familiarity"}
+            role_keys = {"route_line_mode", "map_layer_mode"}
+            with self._settings_lock:
+                with self.storage.transaction():
+                    current = self.storage.get_presence(rid)
+                    world = self.storage.get_world(before.world_id)
+                    if not current or current.world_id != before.world_id or not world or world.role_id != rid:
+                        raise ValueError("保存期间角色或世界已变更，请刷新后重试。")
+                    revision = int(self.storage.get_setting("settings_revision", 0))
+                    if "base_settings_revision" in payload and int(payload["base_settings_revision"]) != revision:
+                        raise ValueError("设置已被其他设备更新，请刷新后重新确认。")
+                    if "custom_image_api_url" in validated_updates and "custom_image_api_key" not in payload:
+                        old_url = str(self.config.get("custom_image_api_url") or "").strip().rstrip("/")
+                        if validated_updates["custom_image_api_url"].rstrip("/") != old_url:
+                            validated_updates["custom_image_api_key"] = ""
+                    pref_role = self._ui_prefs_role()
+                    for key, value in validated_updates.items():
+                        if key in role_keys:
+                            self.storage.save_ui_pref(key, value, role_id=pref_role)
+                            if pref_role:
+                                continue
+                        if key in world_keys and (pref_role or payload.get("world_id")):
+                            continue
+                        self.storage.save_setting(key, value)
+                        changed[key] = value
+                    if world_keys.intersection(validated_updates):
+                        world = replace(
+                            world,
+                            theme_id=validated_updates.get("ui_theme", world.theme_id),
+                            realism_level=validated_updates.get("commute_realism_level", world.realism_level),
+                            world_familiarity=validated_updates.get("world_familiarity", world.world_familiarity),
+                        )
+                        self.storage.upsert_world(world)
+                        if pref_role or payload.get("world_id"):
+                            self.storage.save_setting(f"world_settings:{world.world_id}", True)
+                    if "render_tier" in changed:
+                        tuning = self._load_raw_tuning_config()
+                        self.storage.save_setting(TUNING_SETTING_KEY, {**tuning, "render_tier": changed["render_tier"]})
+                    if validated_updates:
+                        revision += 1
+                        self.storage.save_setting("settings_revision", revision)
+                    pending = set(self.storage.get_setting("host_config_pending", []) or [])
+                    host_keys = pending | set(changed)
+                    if host_keys and callable(self._config_persist_fn):
+                        self.storage.save_setting("host_config_pending", sorted(host_keys))
+                self.config.update(changed)
+                host_changes = {key: self.config[key] for key in host_keys if key in self.config}
+                host_status = self._persist_host_config(host_changes)
+                if host_status == "confirmed":
+                    self.storage.save_setting("host_config_pending", [])
+                return world, revision, host_status
 
-        await asyncio.to_thread(_persist_updates_sync)
-        if "route_line_mode" in changed or "map_layer_mode" in changed:
-            await self.broadcast_event("ui_prefs_updated", await asyncio.to_thread(self.get_ui_prefs))
+        world, revision, host_status = await asyncio.to_thread(_persist_updates_sync)
+        if {"route_line_mode", "map_layer_mode"}.intersection(validated_updates):
+            prefs = await asyncio.to_thread(self.get_ui_prefs)
+            await self.broadcast_event("ui_prefs_updated", {**prefs, "role_id": rid})
 
         if "proxy_url" in changed or "proxy_bypass_domains" in changed:
             eff_proxy = str(self.config.get("proxy_url") or "")
@@ -641,18 +707,6 @@ class RuntimeConfigService(StateSnapshotMixin):
                 {k: changed[k] for k in ("offline_packs_dir", "offline_auto_fallback") if k in changed}
             )
 
-        # Keep canonical render_tier & performance_tuning_v1 synchronized when changed via settings
-        if "render_tier" in changed:
-            def _sync_tuning_tier_sync() -> None:
-                try:
-                    cur_tuning = self._load_raw_tuning_config()
-                    cur_tuning["render_tier"] = changed["render_tier"]
-                    self.storage.save_setting(TUNING_SETTING_KEY, cur_tuning)
-                except Exception:
-                    pass
-
-            await asyncio.to_thread(_sync_tuning_tier_sync)
-
         if ("render_tier" in changed or "disabled_llm_tools" in changed) and callable(self._llm_tool_sync_fn):
             eff_disabled = set(self.get_disabled_llm_tools())
             for tname in sorted(MAP_SKILL_TOOL_NAMES):
@@ -663,30 +717,8 @@ class RuntimeConfigService(StateSnapshotMixin):
                 except Exception as exc:
                     diagnostics.logger.debug("LLM tool sync on settings update (%s) skipped: %s", tname, type(exc).__name__)
 
-        scope = self._normalize_scope(payload)
-
         def _update_world_and_snapshot_sync():
-            _, w, pres, pl = self.resolve_active_context()
-            if "ui_theme" in changed or "commute_realism_level" in changed or "world_familiarity" in changed:
-                next_fam = str(changed.get("world_familiarity", w.world_familiarity))
-                places = self.storage.list_places(w.world_id)
-                next_disc = (
-                    [p.place_id for p in places]
-                    if next_fam == "all_known"
-                    else resolve_discovered_place_ids(
-                        places,
-                        existing_ids=w.discovered_place_ids,
-                        current_place_id=pl.place_id,
-                    )
-                )
-                w = replace(
-                    w,
-                    theme_id=str(self.config.get("ui_theme", w.theme_id)),
-                    realism_level=int(self.config.get("commute_realism_level", w.realism_level)),
-                    world_familiarity=next_fam,
-                    discovered_place_ids=next_disc,
-                )
-                self.storage.upsert_world(w)
+            _, w, pres, pl = self.resolve_active_context(rid, world.world_id, auto_advance_commute=False)
             snap = self._build_snapshot_sync(
                 world=w, presence=pres, place=pl, scope_kind=scope
             )
@@ -746,12 +778,15 @@ class RuntimeConfigService(StateSnapshotMixin):
                     "avatar": char_av,
                 },
             )
+        config = await asyncio.to_thread(self._config_for_world, world, scope)
         return {
-            "world": public_world(world.to_dict()) if is_group else world.to_dict(),
-            "config": self._public_config(scope=scope),
-            "ui_prefs": {} if is_group else self.get_ui_prefs(),
+            "settings_revision": revision,
+            "host_status": host_status,
+            "world": world.to_dict(),
+            "config": config,
+            "ui_prefs": self.get_ui_prefs(),
             "engine_status": engine_status,
-            "scene_snapshot": public_snapshot(snapshot.to_dict()) if is_group else snapshot.to_dict(),
+            "scene_snapshot": snapshot.to_dict(),
             "avatar": None if is_group else char_av,
             "user_avatar_mode": self._user_avatar_mode(),
             "user_avatar_url": "" if is_group else str((user_av or {}).get("user_avatar_url") or ""),
@@ -836,21 +871,17 @@ class RuntimeConfigService(StateSnapshotMixin):
         return self.offline_packs.list_status(user_city=user_city, world_cities=world_cities)
 
     # ---------------------------------------- Host Config & Presence Helpers
-    def _persist_host_config(self, changed: Mapping[str, Any]) -> None:
+    def _persist_host_config(self, changed: Mapping[str, Any]) -> str:
         if not changed:
-            return
-        if callable(self._config_persist_fn):
-            try:
-                self._config_persist_fn(dict(changed))
-                return
-            except Exception as exc:
-                diagnostics.logger.debug("Host config persist hook skipped: %s", type(exc).__name__)
-        save_fn = getattr(self.config, "save_config", None)
-        if callable(save_fn):
-            try:
-                save_fn()
-            except Exception as exc:
-                diagnostics.logger.debug("Config save_config() skipped: %s", type(exc).__name__)
+            return "unchanged"
+        if not callable(self._config_persist_fn):
+            return "local"
+        try:
+            result = self._config_persist_fn(dict(changed))
+            return "pending" if result is False else "confirmed"
+        except Exception as exc:
+            diagnostics.logger.warning("Host config save pending: %s", type(exc).__name__)
+            return "pending"
 
     # ---------------------------------------- Skill Tool Toggles (world-architect)
     def _get_persisted_disabled_llm_tools(self) -> set[str]:
