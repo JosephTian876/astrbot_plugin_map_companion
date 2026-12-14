@@ -15,12 +15,13 @@ from typing import Any
 from .. import diagnostics
 from ..indoor_3d_schema import MAX_HISTORY_REVISIONS_PER_SPACE, compact_space_snapshot
 from ..indoor_archetypes import maybe_upgrade_legacy_archetype_space, synthesize_archetype_indoor_space
+from ..indoor_drafts import apply_draft, apply_room_patch, check_layout_revision, clean_furniture, fit_starter_room
 from ..world_snapshots import capture_world_snapshot
 from ..storage import normalize_revision_thumbnail_b64
 from ..world_models import (
     VALID_FLOORING_MATERIALS,
     VALID_MOBILE_BASE_KINDS,
-    FloorSpec,
+    IndoorCanvas,
     IndoorSpace,
     PlaceNode,
     PresenceState,
@@ -32,6 +33,7 @@ from ..world_models import (
 from ..world_generator import design_floorplan_rooms, extract_json_object
 from .common import AI_INDOOR_REMODEL_LLM_TIMEOUT_S
 from .base import MapServiceBase
+from .role_scope import role_scoped
 
 
 class IndoorEditingMixin(MapServiceBase):
@@ -104,7 +106,7 @@ class IndoorEditingMixin(MapServiceBase):
                 not is_commuting
                 and (
                     (active_space_id and sp.space_id == active_space_id)
-                    or (sp.place_id and sp.place_id == presence.current_place_id)
+                    or (not active_space_id and sp.space_id == getattr(places_by_id.get(presence.current_place_id), 'indoor_space_id', ''))
                 )
             )
             eff_room_id = (
@@ -327,47 +329,48 @@ class IndoorEditingMixin(MapServiceBase):
             "room_count": len(space.rooms),
         }
 
-    async def update_indoor_space(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Mutate an IndoorSpace: floors, cross-floor room move, mobile base, room flooring, or room furniture."""
-        scope = self._normalize_scope(payload)
-        space_id = str(payload.get("space_id") or "").strip()
-        place_id_req = str(payload.get("place_id") or "").strip()
-        place_name_req = str(payload.get("place_name") or "").strip()
+    def _draft_target(self, payload: Mapping[str, Any], *, allow_empty: bool = False):
+        """Resolve only the selected active world. Never provision a space on read."""
+        rid = self.resolve_canonical_role_id(payload.get("role_id") or self._scoped_role_id())
+        active = self.storage.get_presence(rid)
+        world = self.storage.get_world(active.world_id) if active else None
+        if not world or world.role_id != rid or (payload.get("world_id") and payload["world_id"] != world.world_id):
+            raise ValueError("当前世界已切换，请刷新后重试。")
+        if self._normalize_scope(payload) != "private" or not self.private_owner(rid):
+            raise ValueError("请在本人的私人窗口编辑户型。")
+        sid = str(payload.get("space_id") or "").strip()
+        pid = str(payload.get("place_id") or "").strip()
+        if sid and not pid:
+            pid = self.storage.require_indoor_space(sid, world.world_id).place_id
+        current = self.storage.get_place(world.world_id, active.current_place_id)
+        target = self._resolve_place_by_id_or_name(
+            world.world_id, place_id=pid, place_name=payload.get("place_name"), fallback=current
+        )
+        if not target or not current:
+            raise ValueError("地点已变更，请重新选择。")
+        if target.indoor_space_id:
+            space = self.storage.require_indoor_space(target.indoor_space_id, world.world_id, target.place_id)
+            revision = space.layout_rev
+        elif allow_empty:
+            if any(sp.place_id == target.place_id for sp in self.storage.list_indoor_spaces(world.world_id)):
+                raise ValueError("地标与原户型的关联已变化，请重新选择。")
+            space = synthesize_archetype_indoor_space(target, world_id=world.world_id, theme_id=world.theme_id)
+            revision = 0
+        else:
+            raise ValueError("当前地点尚未保存户型。")
+        if sid and sid != space.space_id:
+            raise ValueError("室内空间与当前地标不匹配，请重新选择。")
+        check_layout_revision(payload, revision)
+        return world, active, current, target, space, revision
 
-        def _load_target_space_sync():
-            _, w, pres, cur_pl = self.resolve_active_context(
-                payload.get("role_id"), payload.get("world_id")
-            )
-            sp = self.storage.require_indoor_space(space_id, w.world_id, place_id_req or None) if space_id else None
-            if sp is None and (place_id_req or place_name_req):
-                t_place = self._resolve_place_by_id_or_name(
-                    w.world_id,
-                    place_id=place_id_req or None,
-                    place_name=place_name_req or None,
-                    fallback=cur_pl,
-                )
-                if t_place is not None:
-                    ensured = self.ensure_place_indoor_space(
-                        t_place.place_id, world_id=w.world_id, role_id=w.role_id
-                    )
-                    sp = self.storage.get_indoor_space(ensured["indoor_space"]["space_id"])
-            if sp is None:
-                sp = self._resolve_indoor_for_place(w.world_id, cur_pl)
-            if sp is None:
-                ensured = self.ensure_place_indoor_space(
-                    cur_pl.place_id, world_id=w.world_id, role_id=w.role_id
-                )
-                sp = self.storage.get_indoor_space(ensured["indoor_space"]["space_id"])
-            return w, pres, cur_pl, sp
-
-        world, presence, current_place, space = await asyncio.to_thread(_load_target_space_sync)
-        if space is None:
-            raise ValueError("当前世界尚未配置室内平面图。")
-
-        action = str(payload.get("action") or "").strip().lower()
-
+    @staticmethod
+    def _edit_layout(space: IndoorSpace, action: str, payload: Mapping[str, Any]) -> None:
         if action == "add_floor":
-            fid = str(payload.get("floor_id") or "").strip() or f"F{len(space.floors) + 1}"
+            fid = str(payload.get("floor_id") or "").strip()
+            if not fid:
+                fid = next(f"F{i}" for i in range(1, len(space.floors) + 2) if not space.find_floor(f"F{i}"))
+            if space.find_floor(fid):
+                raise ValueError("楼层编号已存在，请使用新编号。")
             label = str(payload.get("label") or "").strip()
             raw_level = payload.get("level")
             level = int(raw_level) if raw_level not in (None, "") else None
@@ -393,6 +396,7 @@ class IndoorEditingMixin(MapServiceBase):
                         "user_anchor": {"x": 360, "y": 230},
                     }
                 )
+                fit_starter_room(starter, space.viewbox)
                 fl.rooms.append(starter)
                 space._sync_floors_and_rooms(prefer_floors=True)
 
@@ -401,6 +405,8 @@ class IndoorEditingMixin(MapServiceBase):
             target_floor_id = str(payload.get("target_floor_id") or "").strip()
             if not room_id or not target_floor_id:
                 raise ValueError("缺少 room_id 或 target_floor_id。")
+            if not space.find_floor(target_floor_id):
+                raise ValueError("目标楼层不存在，请先新增楼层。")
             if not space.move_room_to_floor(room_id, target_floor_id):
                 raise ValueError(f"未找到房间：{room_id}")
 
@@ -431,33 +437,13 @@ class IndoorEditingMixin(MapServiceBase):
             rm = space.find_room(room_id)
             if rm is None:
                 raise ValueError(f"未找到房间：{room_id}")
-            cleaned: list[dict[str, Any]] = []
-            for item in raw_furn[:40]:
-                if not isinstance(item, Mapping):
-                    continue
-                f_type = str(item.get("type") or "desk").strip().lower()
-                fx = max(rm.x + 4.0, min(rm.x + rm.w - 16.0, float(item.get("x", rm.x + 12.0))))
-                fy = max(rm.y + 4.0, min(rm.y + rm.h - 16.0, float(item.get("y", rm.y + 12.0))))
-                fw = max(14.0, min(rm.w - 8.0, float(item.get("w", 48.0))))
-                fh = max(14.0, min(rm.h - 8.0, float(item.get("h", 36.0))))
-                fx = min(fx, rm.x + rm.w - fw - 4.0)
-                fy = min(fy, rm.y + rm.h - fh - 4.0)
-                rot = (int(item.get("rotation", 0) or 0) // 90 * 90) % 360
-                cleaned.append({
-                    "type": f_type,
-                    "label": str(item.get("label") or f_type)[:32],
-                    "x": round(max(rm.x + 4.0, fx), 1),
-                    "y": round(max(rm.y + 4.0, fy), 1),
-                    "w": round(fw, 1),
-                    "h": round(fh, 1),
-                    "rotation": rot,
-                })
-            rm.furniture = cleaned
-            space._sync_floors_and_rooms()
+            rm.furniture = clean_furniture(rm, raw_furn)
 
         elif action == "add_room":
             fid = str(payload.get("floor_id") or (space.floors[0].floor_id if space.floors else "F1")).strip()
-            fl = space.find_floor(fid) or space.add_floor(fid)
+            fl = space.find_floor(fid)
+            if fl is None:
+                raise ValueError("目标楼层不存在，请先新增楼层。")
             rm_name = str(payload.get("name") or "新房间").strip()[:24]
             rm_kind = str(payload.get("kind") or "living").strip().lower()
             rm_flooring = str(payload.get("flooring") or "oak_plank").strip().lower()
@@ -482,6 +468,7 @@ class IndoorEditingMixin(MapServiceBase):
                     "user_anchor": {"x": rx + 196.0, "y": ry + 110.0},
                 }
             )
+            fit_starter_room(new_room, space.viewbox)
             fl.rooms.append(new_room)
             space._sync_floors_and_rooms(prefer_floors=True)
 
@@ -516,7 +503,9 @@ class IndoorEditingMixin(MapServiceBase):
             if not isinstance(order, list) or not order:
                 raise ValueError("floor_order 必须为非空楼层 ID 列表。")
             by_id = {f.floor_id: f for f in space.floors}
-            reordered = [by_id[fid] for fid in order if fid in by_id]
+            if any(not isinstance(fid, str) or fid not in by_id for fid in order) or len(set(order)) != len(order):
+                raise ValueError("楼层排序含有重复或失效的编号。")
+            reordered = [by_id[fid] for fid in order]
             for f in space.floors:
                 if f not in reordered:
                     reordered.append(f)
@@ -528,32 +517,12 @@ class IndoorEditingMixin(MapServiceBase):
             rm = space.find_room(room_id)
             if rm is None:
                 raise ValueError(f"未找到房间：{room_id}")
-            if "name" in payload and str(payload["name"]).strip():
-                rm.name = str(payload["name"]).strip()[:28]
-            if "kind" in payload and str(payload["kind"]).strip():
-                rm.kind = str(payload["kind"]).strip().lower()[:24]
-            if "ambient_text" in payload:
-                rm.ambient_text = str(payload["ambient_text"] or "").strip()[:140]
-            if "flooring" in payload:
-                fl_val = str(payload["flooring"] or "").strip().lower()
-                if fl_val in VALID_FLOORING_MATERIALS:
-                    rm.flooring = fl_val
-            if any(k in payload for k in ("x", "y", "w", "h")):
-                nx = max(24.0, min(520.0, float(payload.get("x", rm.x))))
-                ny = max(38.0, min(330.0, float(payload.get("y", rm.y))))
-                nw = max(80.0, min(616.0 - nx, float(payload.get("w", rm.w))))
-                nh = max(72.0, min(412.0 - ny, float(payload.get("h", rm.h))))
-                rm.x, rm.y, rm.w, rm.h = round(nx, 1), round(ny, 1), round(nw, 1), round(nh, 1)
-                rm.role_anchor = {"x": round(rm.x + rm.w * 0.5, 1), "y": round(rm.y + rm.h * 0.54, 1)}
-            if isinstance(payload.get("door"), Mapping):
-                rm.door = dict(payload["door"])
-            if isinstance(payload.get("windows"), list):
-                rm.windows = [dict(w) for w in payload["windows"][:6] if isinstance(w, Mapping)]
-            if "floor_id" in payload and str(payload["floor_id"]).strip():
-                tgt_fid = str(payload["floor_id"]).strip()
-                if tgt_fid != rm.floor_id:
-                    space.move_room_to_floor(rm.room_id, tgt_fid)
-            space._sync_floors_and_rooms(prefer_floors=True)
+            apply_room_patch(rm, payload, IndoorCanvas.parse(space.viewbox, strict=True))
+            tgt_fid = str(payload.get("floor_id") or rm.floor_id).strip()
+            if not space.find_floor(tgt_fid):
+                raise ValueError("目标楼层不存在，请先新增楼层。")
+            if tgt_fid != rm.floor_id:
+                space.move_room_to_floor(rm.room_id, tgt_fid)
 
         elif action == "delete_room":
             room_id = str(payload.get("room_id") or "").strip()
@@ -571,101 +540,55 @@ class IndoorEditingMixin(MapServiceBase):
             space._sync_floors_and_rooms(prefer_floors=True)
 
         elif action == "save_draft":
-            # Atomic batch draft save: floors, room geometry/name/kind/door/windows, anchors, flooring, furniture & mobile base
-            vb_parts = str(space.viewbox or "0 0 640 440").strip().split()
-            vb_w = float(vb_parts[2]) if len(vb_parts) >= 4 else 640.0
-            vb_h = float(vb_parts[3]) if len(vb_parts) >= 4 else 440.0
-            if isinstance(payload.get("floors"), list) and payload["floors"]:
-                space.floors = [
-                    FloorSpec.from_dict(fl, default_index=idx)
-                    for idx, fl in enumerate(payload["floors"], 1)
-                    if isinstance(fl, Mapping)
-                ]
-                space._sync_floors_and_rooms(prefer_floors=True)
-            room_patches = payload.get("rooms")
-            if isinstance(room_patches, list):
-                for rp in room_patches:
-                    if not isinstance(rp, Mapping):
-                        continue
-                    rid_p = str(rp.get("room_id") or "").strip()
-                    rm = space.find_room(rid_p)
-                    if rm is None:
-                        continue
-                    if "name" in rp and str(rp["name"]).strip():
-                        rm.name = str(rp["name"]).strip()[:28]
-                    if "kind" in rp and str(rp["kind"]).strip():
-                        rm.kind = str(rp["kind"]).strip().lower()[:24]
-                    if "ambient_text" in rp:
-                        rm.ambient_text = str(rp["ambient_text"] or "").strip()[:140]
-                    if any(k in rp for k in ("x", "y", "w", "h")):
-                        nx = max(24.0, min(520.0, float(rp.get("x", rm.x))))
-                        ny = max(38.0, min(330.0, float(rp.get("y", rm.y))))
-                        nw = max(80.0, min(616.0 - nx, float(rp.get("w", rm.w))))
-                        nh = max(72.0, min(412.0 - ny, float(rp.get("h", rm.h))))
-                        rm.x, rm.y, rm.w, rm.h = round(nx, 1), round(ny, 1), round(nw, 1), round(nh, 1)
-                    if isinstance(rp.get("door"), Mapping):
-                        rm.door = dict(rp["door"])
-                    if isinstance(rp.get("windows"), list):
-                        rm.windows = [dict(w) for w in rp["windows"][:6] if isinstance(w, Mapping)]
-                    if "flooring" in rp:
-                        fl_val = str(rp.get("flooring") or "").strip().lower()
-                        if fl_val in VALID_FLOORING_MATERIALS:
-                            rm.flooring = fl_val
-                    if isinstance(rp.get("anchor"), (list, tuple)) and len(rp["anchor"]) >= 2:
-                        ax = round(max(0.03, min(0.97, float(rp["anchor"][0]))), 4)
-                        ay = round(max(0.03, min(0.97, float(rp["anchor"][1]))), 4)
-                        rm.anchor = [ax, ay]
-                        rm.role_anchor = {"x": round(ax * vb_w, 2), "y": round(ay * vb_h, 2)}
-                    if isinstance(rp.get("furniture"), list):
-                        cleaned_f: list[dict[str, Any]] = []
-                        for item in rp["furniture"][:40]:
-                            if not isinstance(item, Mapping):
-                                continue
-                            f_type = str(item.get("type") or "desk").strip().lower()
-                            fx = max(rm.x + 4.0, min(rm.x + rm.w - 16.0, float(item.get("x", rm.x + 12.0))))
-                            fy = max(rm.y + 4.0, min(rm.y + rm.h - 16.0, float(item.get("y", rm.y + 12.0))))
-                            fw = max(14.0, min(rm.w - 8.0, float(item.get("w", 48.0))))
-                            fh = max(14.0, min(rm.h - 8.0, float(item.get("h", 36.0))))
-                            fx = min(fx, rm.x + rm.w - fw - 4.0)
-                            fy = min(fy, rm.y + rm.h - fh - 4.0)
-                            rot = (int(item.get("rotation", 0) or 0) // 90 * 90) % 360
-                            cleaned_f.append({
-                                "type": f_type,
-                                "label": str(item.get("label") or f_type)[:32],
-                                "x": round(max(rm.x + 4.0, fx), 1),
-                                "y": round(max(rm.y + 4.0, fy), 1),
-                                "w": round(fw, 1),
-                                "h": round(fh, 1),
-                                "rotation": rot,
-                            })
-                        rm.furniture = cleaned_f
-            if "is_mobile_base" in payload:
-                space.is_mobile_base = bool(payload.get("is_mobile_base"))
-            if "mobile_base_kind" in payload:
-                mk = str(payload.get("mobile_base_kind") or "").strip().lower()
-                if mk in VALID_MOBILE_BASE_KINDS:
-                    space.mobile_base_kind = mk
-            if "mobile_base_label" in payload:
-                space.mobile_base_label = str(payload.get("mobile_base_label") or "").strip()[:48]
-            space._sync_floors_and_rooms(prefer_floors=True)
-
-        elif isinstance(payload.get("floors"), list):
-            space.floors = [
-                FloorSpec.from_dict(fl, default_index=idx)
-                for idx, fl in enumerate(payload["floors"], 1)
-                if isinstance(fl, Mapping)
-            ]
-            space._sync_floors_and_rooms(prefer_floors=True)
+            apply_draft(space, payload)
         else:
             raise ValueError(f"不支持的室内工坊操作：{action or 'empty'}")
 
-        space.layout_rev = max(1, int(getattr(space, "layout_rev", 1) or 1)) + 1
+    @role_scoped
+    async def update_indoor_space(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate and persist the selected layout, its history and current room together."""
+        scope = self._normalize_scope(payload)
+        action = str(payload.get("action") or ("save_draft" if "floors" in payload else "")).strip().lower()
+        create = action == "save_draft" and str(payload.get("base_rev")) == "0" and bool(payload.get("place_id"))
 
         def _save_and_list_sync():
-            self.storage.upsert_indoor_space(space)
-            return self.storage.list_indoor_spaces(world.world_id), self.storage.list_places(world.world_id)
+            with self.storage.transaction():
+                world, active, current, target, space, revision = self._draft_target(payload, allow_empty=create)
+                previous = compact_space_snapshot(space) if revision else None
+                self._edit_layout(space, action, payload)
+                rollback_id = ""
+                if revision and action == "save_draft" and "floors" in payload:
+                    snap = capture_world_snapshot(
+                        self, role_id=world.role_id, world_id=world.world_id, slot_kind="auto_pre_remodel",
+                        name=f"保存「{space.name}」前自动回档点",
+                    )
+                    rollback_id = snap["snapshot_id"]
+                if previous and not self.storage.get_indoor_revision(space.space_id, revision):
+                    self.storage.save_indoor_revision(
+                        space_id=space.space_id, layout_rev=revision, snapshot=previous,
+                        summary="编辑前布局", max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
+                    )
+                space.layout_rev = revision + 1
+                self.storage.upsert_indoor_space(space, designed_by="user")
+                if not revision:
+                    target = replace(target, indoor_space_id=space.space_id, indoor_or_outdoor="indoor")
+                    self.storage.upsert_place(target)
+                self.storage.save_indoor_revision(
+                    space_id=space.space_id, layout_rev=space.layout_rev, snapshot=compact_space_snapshot(space),
+                    summary="保存户型编辑", max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
+                    thumbnail_b64=normalize_revision_thumbnail_b64(payload.get("thumbnail_b64")),
+                )
+                if current.place_id == target.place_id:
+                    current = target
+                    if not active.transit and not space.find_room(active.room_id) and space.rooms:
+                        active = self.storage.upsert_presence(
+                            replace(active, room_id=space.rooms[0].room_id, updated_at=utc_now_iso())
+                        )
+                spaces = self.storage.list_indoor_spaces(world.world_id)
+                places = self.storage.list_places(world.world_id)
+                return world, active, current, space, rollback_id, spaces, places
 
-        all_spaces, places = await asyncio.to_thread(_save_and_list_sync)
+        world, presence, current_place, space, rollback_id, all_spaces, places = await asyncio.to_thread(_save_and_list_sync)
         snapshot = await self._build_snapshot_async(
             world=world, presence=presence, place=current_place, scope_kind=scope
         )
@@ -691,11 +614,18 @@ class IndoorEditingMixin(MapServiceBase):
             },
         )
         return {
+            "role_id": world.role_id,
+            "world_id": world.world_id,
+            "place_id": space.place_id,
+            "space_id": space.space_id,
+            "layout_rev": space.layout_rev,
+            "rollback_snapshot_id": rollback_id,
             "indoor_space": enriched_cur,
             "indoor_spaces": enriched_spaces,
             "scene_snapshot": snapshot.to_dict(),
         }
 
+    @role_scoped
     async def ai_remodel_indoor_space(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Generate a non-destructive Draft Preview remodel for an IndoorSpace from natural language.
 
@@ -717,50 +647,14 @@ class IndoorEditingMixin(MapServiceBase):
                 "changes": [],
             }
 
-        space_id = str(payload.get("space_id") or "").strip()
-        place_id_req = str(payload.get("place_id") or "").strip()
-        place_name_req = str(payload.get("place_name") or "").strip()
-
-        def _load_remodel_base_readonly_sync():
-            _, w, pres, cur_pl = self.resolve_active_context(
-                payload.get("role_id"), payload.get("world_id")
-            )
-            b_space = self.storage.require_indoor_space(space_id, w.world_id, place_id_req or None) if space_id else None
-            target_pl = self.storage.get_place(w.world_id, b_space.place_id) if b_space else cur_pl
-            if target_pl is None:
-                raise ValueError("该室内空间的地标已不存在。")
-            if b_space is None and (place_id_req or place_name_req):
-                found_pl = self._resolve_place_by_id_or_name(
-                    w.world_id,
-                    place_id=place_id_req or None,
-                    place_name=place_name_req or None,
-                    fallback=cur_pl,
-                )
-                if found_pl is not None:
-                    target_pl = found_pl
-                    if found_pl.indoor_space_id:
-                        b_space = self.storage.require_indoor_space(found_pl.indoor_space_id, w.world_id, found_pl.place_id)
-                    if b_space is None:
-                        for sp in self.storage.list_indoor_spaces(w.world_id):
-                            if sp.place_id == found_pl.place_id:
-                                b_space = sp
-                                break
-            if b_space is None:
-                b_space = self._resolve_indoor_for_place(w.world_id, target_pl)
-            if b_space is None:
-                b_space = synthesize_archetype_indoor_space(
-                    target_pl,
-                    world_id=w.world_id,
-                    theme_id=w.theme_id,
-                )
-            return w, pres, target_pl, b_space
-
-        world, _presence, _target_place, base_space = await asyncio.to_thread(_load_remodel_base_readonly_sync)
+        world, _, _, target, base_space, revision = await asyncio.to_thread(
+            self._draft_target, payload, allow_empty=True
+        )
         draft = IndoorSpace.from_dict(base_space.to_dict())
 
         sys_p = (
             "你是室内建筑平面图设计师。根据用户的一句话改造要求，修改给定 IndoorSpace 的 JSON 方案。"
-            "严格保持 viewBox='0 0 640 440'，所有房间 x∈[24,616], y∈[38,412] 且尽量不重叠。"
+            f"严格保持 viewBox={draft.viewbox!r}，所有房间位于画布内，避免重叠。保留未变动房间和家具编号。"
             "地板材质仅限 oak_plank/herringbone/tatami/slate_tile/terrazzo/woven_rug。"
             "家具 type 仅限 sofa/bed/desk/bookshelf/dining_table/kitchen_counter/armchair/plant/rug/piano/easel/tea_table/alchemy_desk/telescope/lamp/window，rotation 仅限 0/90/180/270。"
             "只输出 JSON 对象：{\"summary\": \"一句改造摘要\", \"changes\": [\"改动1\", ...], \"floors\": [...], \"is_mobile_base\": bool, \"mobile_base_kind\": str, \"mobile_base_label\": str}。"
@@ -806,43 +700,23 @@ class IndoorEditingMixin(MapServiceBase):
                 "changes": [],
             }
 
-        draft.floors = [
-            FloorSpec.from_dict(fl, default_index=idx)
-            for idx, fl in enumerate(parsed["floors"], 1)
-            if isinstance(fl, Mapping)
-        ]
-        if "is_mobile_base" in parsed:
-            draft.is_mobile_base = bool(parsed["is_mobile_base"])
-        if "mobile_base_kind" in parsed:
-            mb_kind = str(parsed.get("mobile_base_kind") or "").lower()
-            if mb_kind in VALID_MOBILE_BASE_KINDS:
-                draft.mobile_base_kind = mb_kind
-        if parsed.get("mobile_base_label"):
-            draft.mobile_base_label = str(parsed["mobile_base_label"])[:48]
-        draft._sync_floors_and_rooms(prefer_floors=True)
+        try:
+            apply_draft(draft, parsed)
+        except ValueError as exc:
+            return {"ok": False, "reason": "invalid_layout", "message": str(exc),
+                    "preview_only": True, "used_llm": True, "changes": []}
         changes = [str(c)[:80] for c in (parsed.get("changes") or [])[:6] if str(c).strip()]
         summary = str(parsed.get("summary") or "已生成 AI 户型改造预览方案").strip()[:120]
 
-        def _capture_pre_remodel_snapshot_sync() -> str:
-            try:
-                snap = capture_world_snapshot(
-                    self,
-                    role_id=world.role_id,
-                    world_id=world.world_id,
-                    slot_kind="auto_pre_remodel",
-                    name=f"AI 改造「{base_space.name}」前自动回档点",
-                )
-                return str(snap.get("snapshot_id") or "")
-            except Exception:
-                return ""
-
-        rollback_id = await asyncio.to_thread(_capture_pre_remodel_snapshot_sync)
+        check = {"role_id": world.role_id, "world_id": world.world_id, "place_id": target.place_id,
+                 "space_id": base_space.space_id, "base_rev": revision}
+        await asyncio.to_thread(self._draft_target, check, allow_empty=not revision)
         return {
             "ok": True,
             "preview_only": True,
             "used_llm": True,
             "summary": summary,
             "changes": changes or [summary],
-            "rollback_snapshot_id": rollback_id,
+            **check,
             "draft_space": draft.to_dict(),
         }

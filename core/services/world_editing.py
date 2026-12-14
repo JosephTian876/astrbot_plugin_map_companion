@@ -6,15 +6,15 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 
 from __future__ import annotations
 
+import asyncio
 import math
-import re
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
 from ..coord_transform import haversine_km
 from ..fog_of_war import WORLD_FAMILIARITY_LABELS, resolve_discovered_place_ids
-from ..world_models import PlaceNode, RoomSpec, TransitEdge, new_id, utc_now_iso
+from ..world_models import PlaceNode, TransitEdge, new_id, utc_now_iso
 from ..world_vision import analyze_world_map_with_vision
 from .base import MapServiceBase
 
@@ -53,9 +53,6 @@ class WorldEditingMixin(MapServiceBase):
         target = str(payload.get("target") or "indoor").strip().lower()
         if target not in ("indoor", "vector"):
             raise ValueError("target 仅支持 indoor 或 vector。")
-        _, world, presence, current_place = self.resolve_active_context(
-            payload.get("role_id"), payload.get("world_id")
-        )
         raw_anchors = payload.get("anchors")
         if not isinstance(raw_anchors, (list, Mapping)) or not raw_anchors:
             raise ValueError("请提供要保存的锚点坐标列表。")
@@ -92,48 +89,19 @@ class WorldEditingMixin(MapServiceBase):
                 )
 
         if target == "indoor":
-            space_id = str(payload.get("space_id") or current_place.indoor_space_id or "").strip()
-            space = self.storage.require_indoor_space(space_id, world.world_id) if space_id else None
-            if space is None:
-                spaces = self.storage.list_indoor_spaces(world.world_id)
-                space = spaces[0] if spaces else None
-            if space is None:
-                raise ValueError("当前世界尚未配置室内空间，无法校准房间锚点。")
-            vb_parts = str(space.viewbox or "0 0 640 440").strip().split()
-            vb_w = float(vb_parts[2]) if len(vb_parts) >= 4 else 640.0
-            vb_h = float(vb_parts[3]) if len(vb_parts) >= 4 else 440.0
-            updated_rooms: list[RoomSpec] = []
-            changed_count = 0
-            for room in space.rooms:
-                if room.room_id in anchor_map:
-                    ax, ay = anchor_map[room.room_id]
-                    ra_x = round(ax * vb_w, 2)
-                    ra_y = round(ay * vb_h, 2)
-                    updated_rooms.append(
-                        replace(
-                            room,
-                            anchor=[ax, ay],
-                            role_anchor={"x": ra_x, "y": ra_y},
-                        )
-                    )
-                    changed_count += 1
-                else:
-                    updated_rooms.append(room)
-            updated_space = replace(space, rooms=updated_rooms)
-            self.storage.upsert_indoor_space(updated_space)
-            all_spaces = self.storage.list_indoor_spaces(world.world_id)
-            snap = await self._build_snapshot_async(world=world, presence=presence, place=current_place)
-            self._schedule_broadcast(
-                "scene_update",
-                {"scene_snapshot": snap.to_dict(), "indoor_space": updated_space.to_dict()},
-            )
-            return {
-                "target": "indoor",
-                "updated_count": changed_count,
-                "indoor_space": updated_space.to_dict(),
-                "indoor_spaces": [s.to_dict() for s in all_spaces],
-            }
+            if not anchor_map:
+                raise ValueError("请指定要保存定位点的房间。")
+            result = await self.update_indoor_space({
+                **{key: payload[key] for key in ("world_id", "role_id", "place_id", "space_id", "scope", "base_rev")
+                   if key in payload},
+                "action": "save_draft",
+                "rooms": [{"room_id": key, "anchor": point} for key, point in anchor_map.items()],
+            })
+            return {**result, "target": "indoor", "updated_count": len(anchor_map)}
 
+        _, world, presence, current_place = await asyncio.to_thread(
+            self.resolve_active_context, payload.get("role_id"), payload.get("world_id")
+        )
         # target == "vector"
         places = self.storage.list_places(world.world_id)
         updated_places: list[PlaceNode] = []

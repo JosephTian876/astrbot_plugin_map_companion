@@ -7,6 +7,7 @@ WorldPack bundles share a single schema contract.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -134,6 +135,35 @@ DEFAULT_CENTER_LAT = 36.0671
 DEFAULT_CENTER_LNG = 120.3826
 DEFAULT_VIEWBOX_W = 640.0
 DEFAULT_VIEWBOX_H = 440.0
+
+
+@dataclass(frozen=True)
+class IndoorCanvas:
+    """Coordinate conversion for a floor plan, including non-zero SVG origins."""
+
+    x: float = 0.0
+    y: float = 0.0
+    width: float = DEFAULT_VIEWBOX_W
+    height: float = DEFAULT_VIEWBOX_H
+
+    @classmethod
+    def parse(cls, value: str, *, strict: bool = False) -> IndoorCanvas:
+        try:
+            x, y, width, height = map(float, str(value).replace(",", " ").split())
+            if width > 0 and height > 0 and all(map(math.isfinite, (x, y, x + width, y + height))):
+                return cls(x, y, width, height)
+        except ValueError:
+            pass
+        if strict:
+            raise ValueError("户型画布范围无效，请先修复画布。")
+        return cls()
+
+    def normalized(self, x: float, y: float) -> list[float]:
+        return [round((x - self.x) / self.width, 6), round((y - self.y) / self.height, 6)]
+
+    def point(self, x: float, y: float) -> dict[str, float]:
+        return {"x": round(self.x + x * self.width, 2), "y": round(self.y + y * self.height, 2)}
+
 
 VALID_BACKDROP_MODES = frozenset({"vector", "ai_art", "custom_image"})
 VALID_TERRAIN_STYLES = frozenset({"coastal", "courtyard", "urban", "campus", "fantasy", "atelier"})
@@ -730,11 +760,9 @@ class RoomSpec:
     palette: dict[str, str] = field(default_factory=dict)
     lighting: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, canvas: IndoorCanvas = IndoorCanvas()) -> dict[str, Any]:
         ra_x = float(self.role_anchor.get("x", self.x + self.w * 0.45))
         ra_y = float(self.role_anchor.get("y", self.y + self.h * 0.55))
-        ax = round(max(0.02, min(0.98, ra_x / DEFAULT_VIEWBOX_W)), 4)
-        ay = round(max(0.02, min(0.98, ra_y / DEFAULT_VIEWBOX_H)), 4)
         doorways = [dict(d) for d in self.doorways] if self.doorways else ([dict(self.door)] if self.door else [])
         primary_door = dict(self.door) if self.door else (dict(doorways[0]) if doorways else {})
         out: dict[str, Any] = {
@@ -757,7 +785,7 @@ class RoomSpec:
             "ambient_text": self.ambient_text,
             "role_anchor": {"x": round(ra_x, 2), "y": round(ra_y, 2)},
             "user_anchor": dict(self.user_anchor),
-            "anchor": [ax, ay],
+            "anchor": canvas.normalized(ra_x, ra_y),
         }
         if self.wall_material:
             out["wall_material"] = str(self.wall_material)
@@ -768,7 +796,7 @@ class RoomSpec:
         return out
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> RoomSpec:
+    def from_dict(cls, data: Mapping[str, Any], *, canvas: IndoorCanvas = IndoorCanvas()) -> RoomSpec:
         bounds = data.get("bounds")
         if isinstance(bounds, (list, tuple)) and len(bounds) >= 4:
             x = _safe_float(bounds[0], 40.0)
@@ -790,8 +818,8 @@ class RoomSpec:
             ax_in = _safe_float(anchor_raw[0], (x + w * 0.45) / DEFAULT_VIEWBOX_W)
             ay_in = _safe_float(anchor_raw[1], (y + h * 0.55) / DEFAULT_VIEWBOX_H)
             if 0.0 <= ax_in <= 1.0 and 0.0 <= ay_in <= 1.0:
-                ra_x = ax_in * DEFAULT_VIEWBOX_W
-                ra_y = ay_in * DEFAULT_VIEWBOX_H
+                ra_x = canvas.x + ax_in * canvas.width
+                ra_y = canvas.y + ay_in * canvas.height
             else:
                 ra_x, ra_y = ax_in, ay_in
         else:
@@ -822,10 +850,7 @@ class RoomSpec:
             "hallway": "🚪",
         }
         icon = _safe_str(data.get("icon"), default_icons.get(kind, "🏠"))
-        norm_anchor = [
-            round(max(0.02, min(0.98, ra_x / DEFAULT_VIEWBOX_W)), 4),
-            round(max(0.02, min(0.98, ra_y / DEFAULT_VIEWBOX_H)), 4),
-        ]
+        norm_anchor = canvas.normalized(ra_x, ra_y)
         furn_list: list[dict[str, Any]] = []
         for item in _safe_list(data.get("furniture")):
             if isinstance(item, Mapping):
@@ -870,22 +895,23 @@ class FloorSpec:
     level: int = 1
     rooms: list[RoomSpec] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, canvas: IndoorCanvas = IndoorCanvas()) -> dict[str, Any]:
         return {
             "floor_id": _normalize_floor_id(self.floor_id),
             "label": self.label or _default_floor_label(self.floor_id),
             "level": int(self.level),
-            "rooms": [room.to_dict() for room in self.rooms],
+            "rooms": [room.to_dict(canvas=canvas) for room in self.rooms],
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any], *, default_index: int = 1) -> FloorSpec:
+    def from_dict(cls, data: Mapping[str, Any], *, default_index: int = 1,
+                  canvas: IndoorCanvas = IndoorCanvas()) -> FloorSpec:
         fid = _normalize_floor_id(data.get("floor_id") or data.get("id") or f"F{default_index}")
         level = _safe_int(data.get("level"), _infer_floor_level(fid, default_index))
         label = _safe_str(data.get("label") or data.get("name"), _default_floor_label(fid))
         rooms: list[RoomSpec] = []
         for item in _safe_list(data.get("rooms")):
-            room = item if isinstance(item, RoomSpec) else RoomSpec.from_dict(_safe_dict(item))
+            room = item if isinstance(item, RoomSpec) else RoomSpec.from_dict(_safe_dict(item), canvas=canvas)
             room.floor_id = fid
             rooms.append(room)
         return cls(floor_id=fid, label=label, level=level, rooms=rooms)
@@ -1014,6 +1040,7 @@ class IndoorSpace:
 
     def to_dict(self) -> dict[str, Any]:
         self._sync_floors_and_rooms()
+        canvas = IndoorCanvas.parse(self.viewbox)
         mode = _normalize_backdrop_mode(self.backdrop_mode)
         active_url = (
             self.ai_backdrop_url or self.backdrop_image_url
@@ -1058,20 +1085,21 @@ class IndoorSpace:
             "roof_style": _normalize_roof_style(self.roof_style),
             "pets": normalize_pet_entities(self.pets),
             "floor_count": max(1, len(self.floors)) if self.rooms else len(self.floors),
-            "floors": [fl.to_dict() for fl in self.floors],
-            "rooms": [room.to_dict() for room in self.rooms],
+            "floors": [fl.to_dict(canvas=canvas) for fl in self.floors],
+            "rooms": [room.to_dict(canvas=canvas) for room in self.rooms],
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], default_world_id: str = "") -> IndoorSpace:
+        canvas = IndoorCanvas.parse(str(data.get("viewbox") or ""))
         raw_floors = _safe_list(data.get("floors"))
         floors: list[FloorSpec] = [
-            item if isinstance(item, FloorSpec) else FloorSpec.from_dict(_safe_dict(item), default_index=idx)
+            item if isinstance(item, FloorSpec) else FloorSpec.from_dict(_safe_dict(item), default_index=idx, canvas=canvas)
             for idx, item in enumerate(raw_floors, 1)
             if isinstance(item, (FloorSpec, Mapping))
         ]
         rooms = [
-            item if isinstance(item, RoomSpec) else RoomSpec.from_dict(_safe_dict(item))
+            item if isinstance(item, RoomSpec) else RoomSpec.from_dict(_safe_dict(item), canvas=canvas)
             for item in _safe_list(data.get("rooms"))
             if isinstance(item, (RoomSpec, Mapping))
         ]

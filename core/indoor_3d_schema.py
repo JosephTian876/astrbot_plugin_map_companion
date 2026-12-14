@@ -698,6 +698,9 @@ def normalize_furniture_item(
         out["glb_url"] = str(item["glb_url"]).strip()[:256]
     if "lamp_on" in item:
         out["lamp_on"] = bool(item["lamp_on"])
+    if isinstance(item.get("variant"), (int, str)):
+        variant = item["variant"]
+        out["variant"] = variant[:48] if isinstance(variant, str) else variant
     return out
 
 

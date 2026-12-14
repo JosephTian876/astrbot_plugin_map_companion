@@ -390,11 +390,68 @@ class TestV330WorldSnapshotsAndCafe(unittest.IsolatedAsyncioTestCase):
             }, ensure_ascii=False)
 
         self.svc._llm_callable = _fake_remodel_llm
+        before = _db_fingerprint(self.svc.storage.db_path)
         remodel = await self.svc.ai_remodel_indoor_space(
             {"role_id": "role_v330", "prompt": "暖木色书房配大落地窗与地毯"}
         )
         self.assertTrue(remodel.get("ok"))
-        self.assertTrue(remodel.get("rollback_snapshot_id"))
+        self.assertFalse(remodel.get("rollback_snapshot_id"))
+        self.assertEqual(before, _db_fingerprint(self.svc.storage.db_path))
+        target = {k: remodel[k] for k in ("role_id", "world_id", "place_id", "space_id", "base_rev")}
+        saved = await self.svc.update_indoor_space({
+            **target, "action": "save_draft", "floors": remodel["draft_space"]["floors"],
+        })
+        self.assertTrue(saved.get("rollback_snapshot_id"))
+        self.assertEqual(saved["layout_rev"], target["base_rev"] + 1)
+
+    async def test_confirmed_editor_layout_uses_its_canvas_and_rejects_partial_writes(self) -> None:
+        rid, world, _, place = self.svc.resolve_active_context()
+        storage = self.svc.storage
+        space = storage.require_indoor_space(place.indoor_space_id, world.world_id, place.place_id)
+        space.viewbox = "100 -20 1200 800"
+        storage.upsert_indoor_space(space)
+        target = dict(role_id=rid, world_id=world.world_id, place_id=place.place_id,
+                      space_id=space.space_id, base_rev=space.layout_rev)
+        room = space.rooms[0].to_dict()
+        room.update(x=740, y=210, w=480, h=460, anchor=[0.8, 0.6],
+                    windows=[{"x": 760 + 45 * i, "y": 210, "w": 25} for i in range(7)],
+                    furniture=[{"item_id": f"lamp-{i}", "type": "lamp", "variant": i, "x": 760 + i % 8 * 40,
+                                "y": 230 + i // 8 * 40, "w": 20, "h": 20} for i in range(40)])
+        change = {**target, "action": "save_draft", "floors": [{"floor_id": "F1", "rooms": [room]}],
+                  "rooms": [room]}
+        before = _db_fingerprint(storage.db_path)
+        for invalid in (
+            {**change, "base_rev": 0}, {**change, "world_id": "gone"}, {**change, "role_id": "other"},
+            {**change, "rooms": [{**room, "furniture": room["furniture"] + [{"type": "lamp"}]}]},
+            {**change, "rooms": [{**room, "x": float("nan")}]}, {**change, "rooms": [{"room_id": "gone"}]},
+            {**target, "action": "add_floor", "floor_id": "F1", "label": "overwrite"},
+        ):
+            with self.assertRaises(ValueError):
+                await self.svc.update_indoor_space(invalid)
+        for method in ("insert_world_snapshot", "save_indoor_revision", "upsert_indoor_space"):
+            with patch.object(storage, method, side_effect=OSError("disk")):
+                with self.assertRaises(OSError):
+                    await self.svc.update_indoor_space(change)
+        self.assertEqual(before, _db_fingerprint(storage.db_path))
+        saved = await self.svc.update_indoor_space(change)
+        loaded = storage.get_indoor_space(space.space_id).to_dict()
+        for result in (loaded["rooms"][0], loaded["floors"][0]["rooms"][0], saved["indoor_space"]["rooms"][0]):
+            self.assertEqual(result["bounds"], [740, 210, 480, 460])
+            self.assertEqual(result["anchor"], [0.8, 0.6])
+            self.assertEqual(result["role_anchor"], {"x": 1060, "y": 460})
+            self.assertEqual(result["windows"], room["windows"])
+            self.assertEqual([item["variant"] for item in result["furniture"]], list(range(40)))
+        self.assertEqual(loaded["layout_rev"], space.layout_rev + 1)
+        self.assertTrue(storage.get_indoor_revision(space.space_id, space.layout_rev))
+        self.assertTrue(storage.get_indoor_revision(space.space_id, loaded["layout_rev"]))
+        with self.assertRaises(ValueError):
+            await self.svc.update_indoor_space(change)
+        restored = await self.svc.update_world_anchors({
+            **target, "base_rev": loaded["layout_rev"], "target": "indoor",
+            "anchors": {room["room_id"]: [0.69, 0.5]},
+        })
+        self.assertEqual(restored["indoor_space"]["rooms"][0]["role_anchor"], {"x": 928, "y": 380})
+        self.assertEqual(restored["layout_rev"], loaded["layout_rev"] + 1)
 
     # 5. Static Cache-Control: no-cache + ETag/304 & AstrBot Bridge Routes
     async def test_static_cache_headers_and_snapshot_bridge_routes(self) -> None:
