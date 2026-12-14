@@ -117,6 +117,7 @@ class StateSnapshotMixin(MapServiceBase):
         companion_snapshot: Mapping[str, Any] | None = None,
         now_utc: datetime | None = None,
         skip_host_reentry: bool = False,
+        compact: bool = False,
     ) -> SceneSnapshot:
         is_group = (scope_kind or "private").strip().lower() == "group"
         comp_snap = (
@@ -155,8 +156,8 @@ class StateSnapshotMixin(MapServiceBase):
             )
             if place.kind == "wishlist":
                 place = replace(place, name="旅途中", city="", region_name="", summary="", subtitle="")
-        indoor = self._resolve_indoor_for_place(world.world_id, place)
-        all_places = self._visible_places(world.world_id, is_group=is_group)
+        indoor = None if compact and not place.indoor_space_id else self._resolve_indoor_for_place(world.world_id, place)
+        all_places = [place] if compact else self._visible_places(world.world_id, is_group=is_group)
         discovered_ids = resolve_discovered_place_ids(
             all_places,
             existing_ids=world.discovered_place_ids,
@@ -180,13 +181,13 @@ class StateSnapshotMixin(MapServiceBase):
         if presence.queued_next_place_id:
             qp = next((p for p in all_places if p.place_id == presence.queued_next_place_id), None)
             queued_name = qp.name if qp else presence.queued_next_place_id
-        logs = self.storage.list_journey_logs(
+        logs = [] if compact else self.storage.list_journey_logs(
             world.world_id,
             place_id=place.place_id,
             limit=20,
             include_private=(not is_group),
         )
-        messages = [] if is_group else self.storage.list_scene_messages(
+        messages = [] if is_group or compact else self.storage.list_scene_messages(
             world.world_id, role_id=world.role_id, place_id=place.place_id, limit=30,
         )
 
@@ -198,7 +199,7 @@ class StateSnapshotMixin(MapServiceBase):
             or "Asia/Shanghai"
         )
         u_weather = user_weather
-        if not is_group and u_weather is None and isinstance(live_ctx, dict) and (live_ctx.get("location") or {}).get("available"):
+        if not compact and not is_group and u_weather is None and isinstance(live_ctx, dict) and (live_ctx.get("location") or {}).get("available"):
             u_loc = live_ctx["location"]
             u_weather = self.weather_service.get_weather_sync(
                 lat=float(u_loc["lat"]),
@@ -230,6 +231,8 @@ class StateSnapshotMixin(MapServiceBase):
             effective_timezone_override=eff_tz,
             sleep_state=sleep_state,
         )
+        if compact:
+            return snap
         av_meta = self._avatar_meta(role_id=world.role_id, role_name=world.role_name)
         if isinstance(snap.character_layer, dict):
             if av_meta.get("image_url"):
@@ -250,6 +253,7 @@ class StateSnapshotMixin(MapServiceBase):
         companion_snapshot: Mapping[str, Any] | None = None,
         now_utc: datetime | None = None,
         observe_only: bool = False,
+        compact: bool = False,
     ) -> SceneSnapshot:
         is_group = (scope_kind or "private").strip().lower() == "group"
         comp_snap = (
@@ -279,7 +283,7 @@ class StateSnapshotMixin(MapServiceBase):
             )
         )
         user_weather_coro = None
-        if not is_group:
+        if not compact and not is_group:
             live_ctx = self._active_user_live_context()
             user_home = self._user_home_dict()
             eff_user_tz = str(
@@ -319,7 +323,7 @@ class StateSnapshotMixin(MapServiceBase):
             user_weather=u_weather,
             scope_kind=scope_kind,
             companion_snapshot=comp_snap,
-            now_utc=now_utc,
+            now_utc=now_utc, compact=compact,
         )
 
     def _record_weather_shift(self, world: World, place: PlaceNode, weather: WeatherInfo) -> None:
@@ -602,6 +606,41 @@ class StateSnapshotMixin(MapServiceBase):
 
     # ------------------------------------------------------ REST API Facades
     @role_scoped
+    async def get_mobile_projection(
+        self, *, role_id: str | None = None, world_id: str | None = None, scope: str = "private",
+        user_id: str | None = None, lite: bool = False,
+    ) -> dict[str, Any]:
+        """Read a single scene without constructing desktop panels, history or media jobs."""
+        rid, world, presence, place = await asyncio.to_thread(
+            self.resolve_active_context, role_id, world_id, auto_advance_commute=False,
+        )
+        snap = await self._build_snapshot_async(
+            world=world, presence=presence, place=place, scope_kind=scope, compact=lite, observe_only=True,
+        )
+        weather_revision = self.weather_service.revision
+        if scope != "private":
+            return {"scene_snapshot": public_snapshot(snap.to_dict()), "weather_revision": weather_revision}
+        indoor = None
+        if snap.indoor_space_id:
+            space = await asyncio.to_thread(self.storage.get_indoor_space, snap.indoor_space_id)
+            if space and space.world_id == world.world_id and space.place_id == place.place_id:
+                indoor = {
+                    "space_id": space.space_id, "name": space.name, "room_count": len(space.rooms),
+                    "rooms": [] if lite else [
+                        {"room_id": rm.room_id, "name": rm.name, "kind": rm.kind, "floor_id": rm.floor_id,
+                         "furniture_count": len(rm.furniture)} for rm in space.rooms[:16]
+                    ],
+                }
+        memories = [] if lite else (await self.get_scene_memories(
+            role_id=rid, world_id=world.world_id, place_id=place.place_id, room_id=snap.room_id,
+            limit=6, scope=scope, user_id=user_id,
+        )).get("memories", [])
+        return {
+            "scene_snapshot": snap.to_dict(), "indoor_space": indoor,
+            "memory_capsules": memories, "weather_revision": weather_revision,
+        }
+
+    @role_scoped
     async def get_bootstrap(
         self,
         *,
@@ -624,6 +663,7 @@ class StateSnapshotMixin(MapServiceBase):
             scope_kind=scope,
             companion_snapshot=comp_snap,
         )
+        weather_revision = self.weather_service.revision
         memory_capsules: list[dict[str, Any]] = []
         if not is_group:
             try:
@@ -706,6 +746,7 @@ class StateSnapshotMixin(MapServiceBase):
                 "indoor_spaces": [] if is_group else indoor_spaces_payload,
                 "presence": public_presence(presence.to_dict()) if is_group else presence.to_dict(),
                 "scene_snapshot": snap_dict,
+                "weather_revision": weather_revision,
                 "live_mood": self._serialize_live_mood_for_response(snap_dict),
                 "ambient_soundscape": self.get_ambient_soundscape(role_id=rid, world_id=world.world_id),
                 "timeline": self._build_timeline(world, presence, include_private=not is_group),
@@ -794,6 +835,8 @@ class StateSnapshotMixin(MapServiceBase):
             companion_snapshot=comp_snap,
         )
 
+        weather_revision = self.weather_service.revision
+
         def _assemble_state_sync() -> dict[str, Any]:
             stage2 = self._extract_stage2_fields(
                 rid=rid,
@@ -831,6 +874,7 @@ class StateSnapshotMixin(MapServiceBase):
                 "indoor_spaces": [] if is_group else indoor_spaces_payload,
                 "presence": public_presence(presence.to_dict()) if is_group else presence.to_dict(),
                 "scene_snapshot": snap_dict,
+                "weather_revision": weather_revision,
                 "live_mood": self._serialize_live_mood_for_response(snap_dict),
                 "ambient_soundscape": self.get_ambient_soundscape(role_id=world.role_id, world_id=world.world_id),
                 "user_home": None if is_group else self._user_home_dict(),

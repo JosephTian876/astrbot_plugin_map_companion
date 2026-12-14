@@ -187,6 +187,64 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
         finally:
             svc.storage.close()
 
+    async def test_mobile_snapshot_retries_changed_context_and_omits_heavy_reads(self) -> None:
+        from dataclasses import replace
+        from unittest.mock import patch
+        from memory_fixture import private_target
+        from transport.handlers_core import mobile_bundle
+
+        svc = _make_service(self._tmp.name)
+        try:
+            ctx = RouterContext(SimpleNamespace(service=svc, bound_port=18768))
+            rid, world, initial, place = svc.resolve_active_context()
+            target = next(p for p in svc.storage.list_places(world.world_id) if p.place_id != place.place_id)
+            svc.attach_hooks(memory_target_fn=private_target("first"))
+            request = NeutralRequest(transport="standalone", query={"include_bootstrap": "1"})
+            started, release = asyncio.Event(), asyncio.Event()
+            calls = []
+
+            async def pause(*args, **kwargs):
+                calls.append(kwargs["place_id"])
+                if len(calls) == 1:
+                    started.set()
+                    await release.wait()
+                return [{"id": kwargs["place_id"], "title": kwargs["place_id"]}]
+
+            svc.attach_hooks(location_memory_querier=pause)
+            pending = asyncio.create_task(mobile_bundle(ctx, request))
+            await asyncio.wait_for(started.wait(), 3)
+            svc.storage.upsert_presence(replace(initial, current_place_id=target.place_id, room_id=None))
+            release.set()
+            response = await pending
+            assert response.status == 200
+            result = response.body["data"]
+            assert result["bootstrap"]["scene_snapshot"] == result["snapshot"]
+            assert result["snapshot"]["place_id"] == target.place_id
+            assert result["recent_memories_pins"][0]["id"] == target.place_id
+            assert calls == [place.place_id, target.place_id]
+            assert result["latest_sse_seq"] == svc.sse_hub.latest_seq
+            check = NeutralRequest(transport="standalone", query=request.query, headers={"If-None-Match": response.headers["ETag"]})
+            assert (await mobile_bundle(ctx, check)).status == 304
+            assert len(calls) == 2
+            svc.attach_hooks(memory_target_fn=lambda **kw: {})
+            assert (await mobile_bundle(ctx, check)).status == 403
+            svc.attach_hooks(memory_target_fn=private_target("second"))
+            assert (await mobile_bundle(ctx, check)).status == 200
+            svc.storage.upsert_presence(initial)
+            lite = NeutralRequest(transport="standalone", query={"lite": "1", "include_bootstrap": "1"})
+            with patch.object(svc, "get_bootstrap", side_effect=AssertionError("full bootstrap")), \
+                    patch.object(svc, "get_state", side_effect=AssertionError("full state")), \
+                    patch.object(svc.storage, "list_scene_messages", side_effect=AssertionError("messages")), \
+                    patch.object(svc.storage, "list_journey_logs", side_effect=AssertionError("journal")), \
+                    patch.object(svc, "get_scene_memories", side_effect=AssertionError("memory")):
+                tiny = await mobile_bundle(ctx, lite)
+            assert tiny.status == 200
+            compact = tiny.body["data"]
+            assert "bootstrap" not in compact and not compact["recent_memories_pins"]
+            assert compact["indoor_summary"]["room_count"] > 0
+        finally:
+            svc.close()
+
     async def test_etag_304_gzip_immutable_static_and_compact_presence_tick(self) -> None:
         svc = _make_service(self._tmp.name)
         try:
