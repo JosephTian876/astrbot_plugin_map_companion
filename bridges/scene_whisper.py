@@ -17,9 +17,9 @@ from typing import Any
 from . import diagnostics
 
 try:
-    from .peer_probe import probe_callable, settle_awaitable
+    from .peer_probe import settle_awaitable
 except ImportError:
-    from bridges.peer_probe import probe_callable, settle_awaitable
+    from bridges.peer_probe import settle_awaitable
 
 WHISPER_LLM_TIMEOUT_SECONDS = 90.0
 
@@ -203,6 +203,7 @@ class MapSceneWhisperRouter:
             "scene_hint": scene_hint,
             "scope": scope,
             "sync_to_chat": sync_to_chat,
+            "request_id": _clean(raw.get("request_id"), 128),
             "role_id": role_id,
             "extra": extra,
         }
@@ -235,7 +236,9 @@ class MapSceneWhisperRouter:
                 "synced_to_chat": recorded,
                 "history_recorded": recorded,
                 "delivered": synced,
-                "delivery_status": "delivered" if synced else "unknown" if sync_to_chat else "not_requested",
+                "delivery_status": "delivered" if synced else (
+                    "failed" if res.get("delivery_status") == "failed" else "unknown"
+                ) if sync_to_chat else "not_requested",
                 "source": "cep_companion_whisper",
             }
         if isinstance(res, str) and res.strip():

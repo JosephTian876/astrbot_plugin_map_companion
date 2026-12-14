@@ -2,7 +2,7 @@
 
 Implements ``pc_hook_contract.md`` 100%:
 - Synchronous ``companion_v2_status()`` (``companion.provider-status.v1``)
-- Dynamic discovery of ``get_private_companion_api()`` via ``sys.modules``
+- Exact discovery through the active AstrBot Star registry
 - ``register_world_provider()`` with all 7 callbacks (A–G)
 - Strict ``<= 120``-token ``prompt_context`` compaction
 - Strict ``<= 80``-char ``visual_brief`` compaction
@@ -19,7 +19,6 @@ import hashlib
 import inspect
 import json
 import re
-import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -29,6 +28,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from . import diagnostics
+from .extension_window import COMPANION_ID, ExtensionWindow, active_star
 
 try:
     from ..core.fog_of_war import (
@@ -478,29 +478,9 @@ def compact_prompt_context(raw: dict[str, Any], *, max_tokens: int = 120) -> dic
     return ctx
 
 
-def discover_private_companion_api() -> Any | None:
-    """Weakly discover active ``private_companion`` Extension API from ``sys.modules``."""
-    direct = sys.modules.get("astrbot_plugin_private_companion.main")
-    candidates = [direct] if direct is not None else []
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None or mod is direct:
-            continue
-        if not (mod_name.endswith(".main") or "private_companion" in mod_name):
-            continue
-        if hasattr(mod, "get_private_companion_api"):
-            candidates.append(mod)
-
-    for mod in candidates:
-        getter = getattr(mod, "get_private_companion_api", None)
-        if not callable(getter):
-            continue
-        try:
-            api = getter()
-            if api is not None:
-                return api
-        except Exception as exc:
-            diagnostics.logger.debug("private_companion API discovery probe failed: %s", type(exc).__name__)
-    return None
+def discover_private_companion_api(context: Any | None = None) -> Any | None:
+    """Resolve the public API of the exact active host plugin."""
+    return getattr(active_star(context, COMPANION_ID), "extension_api", None)
 
 
 class CompanionBridge:
@@ -560,6 +540,8 @@ class CompanionBridge:
         self._mood_cache_epoch: int = 0
         self._role_profile_cache: tuple[int, bool, float, dict[str, Any]] | None = None
         self._explicit_host_api: bool = False
+        self._host_generation = 0
+        self._window_keys: dict[str, tuple[Any, ...]] = {}
         self._globe_telemetry_cache: dict[tuple[str, str], tuple[float, int, dict[str, Any]]] = {}
         self._globe_telemetry_ttl_s: float = 20.0
         self._globe_refresh_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
@@ -598,6 +580,7 @@ class CompanionBridge:
 
     def clear_caches(self) -> None:
         """Clear all short-TTL bridge caches (useful on reconnect, unregister, and tests)."""
+        self._snapshot_cache_epoch += 1
         self._snapshot_cache.clear()
         self.invalidate_mood_cache()
         self._role_profile_cache = None
@@ -700,15 +683,44 @@ class CompanionBridge:
             return False
         return True
 
+    def _discover_host(self) -> Any | None:
+        if self._astrbot_context is None:
+            return discover_private_companion_api()
+        return discover_private_companion_api(self._astrbot_context)
+
+    def _window_target(self, *, role_id: str = "", user_id: str = "") -> dict[str, Any] | None:
+        api = self._host_api
+        if not isinstance(api, ExtensionWindow):
+            return None
+        grant = api.target(role_id=role_id, user_id=user_id)
+        key = tuple(grant.get(k) for k in ("authorization_version", "account_id", "role_id", "window_id"))
+        if self._window_keys.get(role_id) != key:
+            self._window_keys[role_id] = key
+            self.clear_caches()
+            self._resolved_user_id = ""
+            self._resolved_role_id = ""
+            self._last_synced_schedule_sig.clear()
+            self._last_reconcile_mono = 0.0
+            invalidator = getattr(self.service, "_memory_cache_invalidator", None)
+            if callable(invalidator):
+                invalidator()
+        return grant if grant["ok"] else None
+
     def _available_api(self, explicit: Any = None) -> Any | None:
         if not self._is_enabled_fn() or self.service.config.get("enable_companion_bridge", True) is not True:
             return None
-        return explicit or self._host_api or discover_private_companion_api()
+        if explicit is not None:
+            return explicit
+        if self._host_api is not None:
+            return self._host_api if self._is_host_api_alive(self._host_api) else None
+        return None
 
     @property
     def is_connected(self) -> bool:
         if not self._is_enabled_fn() or self.service.config.get("enable_companion_bridge", True) is not True:
             return False
+        if isinstance(self._host_api, ExtensionWindow):
+            return self._host_api.registered and self._host_api.is_active()
         has_binding = bool(
             self._host_api is not None
             and (
@@ -727,8 +739,8 @@ class CompanionBridge:
         if not self._is_host_api_alive(self._host_api):
             return False
         if not self._explicit_host_api:
-            live_api = discover_private_companion_api()
-            if live_api is not None and live_api is not self._host_api and self._is_host_api_alive(live_api):
+            live_api = self._discover_host()
+            if live_api is not self._host_api:
                 return False
         return True
 
@@ -1383,7 +1395,9 @@ class CompanionBridge:
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return False
         if host_api is not None:
-            if self.is_connected and self._host_api is host_api:
+            if self.is_connected and (
+                self._host_api is host_api or isinstance(self._host_api, ExtensionWindow) and self._host_api.matches(host_api)
+            ):
                 return True
             if self._host_api is not None:
                 self.unregister(_close_mount=True)
@@ -1393,14 +1407,31 @@ class CompanionBridge:
             if self._host_api is not None:
                 self.unregister(_close_mount=True)
 
-        api = host_api or discover_private_companion_api()
+        api = host_api or self._discover_host()
         if api is None or not self._is_host_api_alive(api):
             return False
+        plugin_obj = self._plugin or self
+        if callable(getattr(api, "get_extension_target", None)):
+            raw_api = api
+            generation = self._host_generation
+
+            def active() -> bool:
+                return bool(
+                    generation == self._host_generation and self._is_enabled_fn() and self._is_ready_fn()
+                    and self.service.config.get("enable_companion_bridge", True)
+                    and self._is_host_api_alive(raw_api)
+                    and (host_api is not None or self._discover_host() is raw_api)
+                )
+
+            api = ExtensionWindow(
+                raw_api, plugin=plugin_obj, primary_role=self.service._primary_role_id(), active=active,
+            )
+            if not api.registered:
+                return False
         caps = self._peer(api)
         if caps is None:
             return False
 
-        plugin_obj = self._plugin or self
         has_cep_v1 = any(
             caps.get(m) is not None
             for m in (
@@ -1469,11 +1500,16 @@ class CompanionBridge:
                 self._tier0_readonly_mode = True
                 tier0_ok = True
 
+        if isinstance(api, ExtensionWindow):
+            self._cep_mode = True
+            cep_ok = True
         if not cep_ok and not legacy_ok and not tier0_ok:
             diagnostics.logger.debug("private_companion detected without CEP/WorldProvider/readonly snapshot; running standalone")
             return False
 
         self._host_api = api
+        if isinstance(api, ExtensionWindow):
+            self.service.attach_hooks(memory_target_fn=self._window_target)
         self._explicit_host_api = host_api is not None
         self.clear_caches()
         if legacy_ok:
@@ -2058,6 +2094,9 @@ class CompanionBridge:
 
     def _resolve_bound_identity(self, api: Any, *, user_id: str = "", role_id: str = "") -> tuple[str, str]:
         """Deterministically resolve ``(user_id, role_id)`` so host snapshots never fall back on blank args."""
+        if isinstance(api, ExtensionWindow):
+            target = self._window_target(role_id=role_id, user_id=user_id)
+            return (target["user_id"], target["role_id"]) if target else ("", "")
         eff_uid = str(user_id or self._resolved_user_id or "").strip()
         req_rid = str(role_id or "").strip()
         eff_rid = self.resolve_host_role_id(req_rid) if req_rid else self.resolve_host_role_id("")
@@ -2780,6 +2819,12 @@ class CompanionBridge:
 
     def get_private_chat_binding(self) -> dict[str, Any]:
         """Return platform-agnostic private-chat binding metadata for UI badges."""
+        if isinstance(self._host_api, ExtensionWindow):
+            target = self._window_target()
+            return {
+                "bound": bool(target), "platform_label": "私聊会话",
+                "badge_label": "已授权的私聊窗口" if target else "尚未授权私聊窗口",
+            }
         info = self.get_connected_role_profile()
         return dict(info.get("private_chat_binding") or {
             "bound": bool(self.is_connected),
@@ -2790,6 +2835,8 @@ class CompanionBridge:
     def sync_role_profile_from_host(self) -> dict[str, Any]:
         """Apply connected companion's real name onto generic default worlds automatically."""
         profile = self.get_connected_role_profile()
+        if isinstance(self._host_api, ExtensionWindow):
+            return profile
         real_name = str(profile.get("role_name") or "").strip()
         if real_name and real_name != DEFAULT_ROLE_NAME:
             cur_default = str(self.service.config.get("default_role_name") or "").strip()
@@ -2832,8 +2879,17 @@ class CompanionBridge:
 
         self.service.update_user_device_context(None)
         self.clear_caches()
-
+        self._window_keys.clear()
+        self._resolved_user_id = ""
+        self._resolved_role_id = ""
+        self._pc_to_map_role_id.clear()
+        self._map_to_pc_role_id.clear()
+        self._last_synced_schedule_sig.clear()
+        self._last_reconcile_mono = 0.0
         api = self._host_api
+        if isinstance(api, ExtensionWindow):
+            self.service.attach_hooks(memory_target_fn=None)
+        self._host_generation += 1
         reg_id = self._registration_id
         cep_ctx_tok = self._cep_context_token
         cep_ev_tokens = list(self._cep_event_tokens)
@@ -2852,6 +2908,7 @@ class CompanionBridge:
             or cep_v2_state_active
             or self._cep_v2_proactive_active
             or was_tier0
+            or isinstance(api, ExtensionWindow)
         )
         if api is None or not has_any_reg:
             self._host_api = None
@@ -2950,6 +3007,8 @@ class CompanionBridge:
                 unregistered_any = bool(unreg.call(reg_id)) or unregistered_any
             except Exception as exc:
                 diagnostics.logger.debug("unregister_world_provider error ignored: %s", type(exc).__name__)
+        if isinstance(api, ExtensionWindow):
+            unregistered_any = api.close() or unregistered_any
         return unregistered_any
 
     async def aclose(self) -> bool:

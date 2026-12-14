@@ -77,7 +77,18 @@ def verified_identity(
         and all((platform, bot, persona, uid, clean_rid, expected))
         and len(parts) == 3
         and parts[1] == kind
-        and parts[2] == expected
+        and bool(parts[2])
+        and (
+            parts[2] == expected
+            or (
+                eff_scope == "private"
+                and doc.get("extension_id") == "astrbot_plugin_map_companion"
+                and doc.get("authorized") is True
+                and doc.get("authorization_version")
+                and doc.get("account_id")
+                and doc.get("window_id")
+            )
+        )
         and parts[0].lower()
         not in ("", "map", "map_companion", "external", "cron", "private_companion")
     )

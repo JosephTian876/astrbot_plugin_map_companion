@@ -563,7 +563,7 @@ class MapCompanionPlugin(Star):
             is_ready_fn=lambda: bool(self.runtime_ready),
         )
         bridge_enabled = self.service.config.get("enable_companion_bridge", True) is True
-        self.memory_bridge = MemoryBridge(self.service)
+        self.memory_bridge = MemoryBridge(self.service, context=context)
         self.avatar_bridge = CharacterAvatarBridge(
             self.service,
             host_api_fn=self._available_host_api,
@@ -2019,7 +2019,7 @@ class MapCompanionPlugin(Star):
             and not getattr(self, "_companion_rebind_inflight", False)
             and hasattr(self.companion_bridge, "try_register")
         ):
-            live_pc = discover_private_companion_api()
+            live_pc = self.companion_bridge._discover_host()
             alive_check = getattr(self.companion_bridge, "_is_host_api_alive", lambda _a: True)
             if live_pc is not None and alive_check(live_pc):
                 self._companion_rebind_inflight = True

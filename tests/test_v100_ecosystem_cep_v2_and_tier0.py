@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -31,6 +32,73 @@ def _make_service(tmp_path: Path) -> MapCompanionService:
         offline_weather_only=True,
         config={"enable_online_routing": False, "enable_companion_bridge": True},
     )
+
+
+@pytest.mark.asyncio
+async def test_private_window_rechecks_receipts_and_never_calls_the_legacy_writer(tmp_path: Path) -> None:
+    from bridges.extension_window import COMPANION_ID, MAP_ID
+
+    svc = _make_service(tmp_path)
+    plugin = object()
+    permissions = ["scene_chat.reply"]
+    calls = []
+    started, release = asyncio.Event(), asyncio.Event()
+    version = "one"
+    registered = {}
+
+    def register(extension_id, *, plugin_id, plugin, capabilities, is_active):
+        assert extension_id == plugin_id == MAP_ID
+        assert "scene_chat.deliver" in capabilities and is_active()
+        registered["plugin"] = plugin
+        return "test-in-memory"
+
+    def target(**auth):
+        assert auth["extension_token"] == "test-in-memory"
+        return dict(ok=True, account_id="account", role_id="role-a", owner_bot_id="bot-a", bot_id="route",
+                    platform="qq", session_id="qq:FriendMessage:window", user_id="user", window_id="window",
+                    persona_id="persona", authorization_version=version, capabilities=list(permissions))
+
+    async def whisper(**params):
+        calls.append(params)
+        started.set()
+        await release.wait()
+        return {"ok": True, "reply": "old window", "history_recorded": True, "delivered": True}
+
+    api = SimpleNamespace(
+        capabilities=lambda: dict(cep_v2_primitives=["register_extension", "get_extension_target", "extension_scene_whisper"]),
+        register_extension=register, get_extension_target=target, extension_scene_whisper=whisper,
+        companion_whisper=lambda **kw: pytest.fail("legacy send is not an authorization fallback"),
+        unregister_extension=lambda *args, **kwargs: True,
+    )
+    meta = SimpleNamespace(name=COMPANION_ID, activated=False, star_cls=SimpleNamespace(extension_api=api))
+    context = SimpleNamespace(get_registered_star=lambda key: meta if key == COMPANION_ID else None)
+    bridge = CompanionBridge(svc, plugin=plugin, astrbot_context=context)
+    try:
+        assert not bridge.try_register()
+        meta.activated = True
+        assert bridge.try_register() and registered["plugin"] is plugin
+        assert "test-in-memory" not in str(bridge.host_capabilities())
+        assert "test-in-memory" not in str(svc.memory_target())
+        assert svc.private_owner() and svc.private_owner() != "standalone"
+        blocked = await svc.scene_chat({"text": "fixture", "sync_to_qq": True, "request_id": "one"})
+        assert not blocked["ok"] and not calls
+        permissions.append("scene_chat.deliver")
+        pending = asyncio.create_task(svc.scene_chat({"text": "fixture", "sync_to_qq": True, "request_id": "two"}))
+        await asyncio.wait_for(started.wait(), 2)
+        version = "two"
+        release.set()
+        old = await pending
+        assert not old["ok"] and "old window" not in str(old)
+        assert len(calls) == 1 and calls[0]["request_id"] == "two"
+        new = await svc.scene_chat({"text": "fixture", "sync_to_qq": True, "request_id": "three"})
+        assert new["delivered"] and new["history_recorded"] and calls[-1]["authorization_version"] == "two"
+        meta.star_cls = SimpleNamespace(extension_api=object())
+        assert not bridge.is_connected
+        assert (await bridge._host_api.extension_scene_whisper(text="after unload"))["ok"] is False
+        assert len(calls) == 2
+    finally:
+        bridge.unregister()
+        svc.close()
 
 
 # ---------------------------------------------------------------------------

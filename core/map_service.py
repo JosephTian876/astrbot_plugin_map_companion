@@ -387,7 +387,7 @@ class MapCompanionService(
         except Exception as exc:
             diagnostics.logger.debug("Private window unavailable: %s", type(exc).__name__)
             return {}
-        return result if isinstance(result, Mapping) else {}
+        return result if result is None or isinstance(result, Mapping) else {}
 
     def private_owner(self, role_id: str | None = None) -> str | None:
         role = role_id or current_scope()[1] or self._primary_role_id()

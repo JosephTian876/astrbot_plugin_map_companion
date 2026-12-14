@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import sys
 import weakref
 from collections.abc import Mapping
 from typing import Any
 
 from . import diagnostics
+from .extension_window import MAP_ID, MEMORY_ID, active_star
 from .memory_cache import RecallCache
 
 try:
@@ -102,29 +102,15 @@ def build_geo_metadata(
     return meta
 
 
-def discover_memory_companion_bridge() -> Any | None:
-    """Weakly locate ``astrbot_plugin_memory_companion.main.get_memory_companion_bridge()``."""
-    direct = sys.modules.get("astrbot_plugin_memory_companion.main")
-    candidates = [direct] if direct is not None else []
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None or mod is direct:
-            continue
-        if not (mod_name.endswith(".main") or "memory_companion" in mod_name):
-            continue
-        if hasattr(mod, "get_memory_companion_bridge"):
-            candidates.append(mod)
-
-    for mod in candidates:
-        getter = getattr(mod, "get_memory_companion_bridge", None)
-        if not callable(getter):
-            continue
-        try:
-            bridge = getter()
-            if bridge is not None:
-                return bridge
-        except Exception as exc:
-            diagnostics.logger.debug("memory_companion bridge probe skipped: %s", type(exc).__name__)
-    return None
+def discover_memory_companion_bridge(context: Any | None = None) -> Any | None:
+    """Resolve only the active memory plugin and respect its independent bridge toggle."""
+    plugin = active_star(context, MEMORY_ID)
+    bridge = getattr(plugin, "memory_companion", None)
+    config = getattr(getattr(plugin, "service", None), "config", None)
+    enabled = getattr(config, "bool", None)
+    if callable(enabled) and not enabled("private_companion_bridge.enabled", True):
+        return None
+    return bridge
 
 
 class WriteReceipt(dict[str, Any]):
@@ -137,8 +123,9 @@ class WriteReceipt(dict[str, Any]):
 class MemoryBridge:
     """Weak-coupled read/write bridge for geo-tagged memories."""
 
-    def __init__(self, service: MapCompanionService) -> None:
+    def __init__(self, service: MapCompanionService, *, context: Any = None) -> None:
         self.service = service
+        self._context = context
         self._recall = RecallCache(limit=LOCATION_CACHE_MAX_ENTRIES, ttl=LOCATION_CACHE_TTL_SECONDS)
         self._location_cache = self._recall.rows
         self._pending_tasks: set[asyncio.Task[Any]] = set()
@@ -152,7 +139,7 @@ class MemoryBridge:
     def get_external_bridge(self) -> Any | None:
         if not self.service.config.get("enable_companion_bridge", True):
             return None
-        return discover_memory_companion_bridge()
+        return discover_memory_companion_bridge(self._context)
 
     @staticmethod
     def _is_external_bridge_usable(bridge: Any | None) -> bool:
@@ -290,11 +277,20 @@ class MemoryBridge:
 
     def _resolve_mc_identity_envelope(
         self, *, explicit_user_id: str = "", role_id: str = "", scope: str = "private", group_id: str = "",
-    ) -> dict[str, str]:
-        return verified_identity(
-            self.service.memory_target(role_id), explicit_user_id=explicit_user_id,
-            role_id=role_id, scope=scope, group_id=group_id,
+    ) -> dict[str, Any]:
+        target = self.service.memory_target(role_id)
+        env: dict[str, Any] = verified_identity(
+            target, explicit_user_id=explicit_user_id, role_id=role_id, scope=scope, group_id=group_id,
         )
+        if target and target.get("extension_id") == MAP_ID:
+            auth = {key: target.get(key) for key in (
+                "extension_id", "authorization_version", "account_id", "window_id",
+            )}
+            if "memory.sync" not in target.get("capabilities", ()) or not all(auth.values()):
+                env["identity_error"] = "capability_denied"
+            else:
+                env.update(role_id=target["role_id"], target_authorization=auth)
+        return env
 
     def _try_record_event_fallback(
         self,
@@ -309,6 +305,8 @@ class MemoryBridge:
         importance: float | None = None,
     ) -> dict[str, Any] | None:
         """Private/group-safe fallback onto ``MC.record_event`` with explicit visibility & attribution."""
+        if env.get("target_authorization"):
+            return None
         event_pc = caps.get("record_event")
         if event_pc is None:
             return None
@@ -520,7 +518,7 @@ class MemoryBridge:
                 "visibility": eff_visibility,
                 **({"durability": eff_durability} if eff_durability else {}),
             },
-            role_id=role_id,
+            role_id=env["role_id"],
             title=title,
         )
         if isinstance(extra_meta, dict):
@@ -560,7 +558,7 @@ class MemoryBridge:
         capsule_pc = caps.get("record_capsule")
         if capsule_pc is not None:
             capsule_kwargs: dict[str, Any] = {
-                "role_id": role_id,
+                "role_id": env["role_id"],
                 "user_id": env["user_id"],
                 "title": title,
                 "content": content,
@@ -602,6 +600,10 @@ class MemoryBridge:
                     if capsule_pc.accepts(k):
                         capsule_kwargs[k] = v
 
+            if "target_authorization" in env:
+                if not capsule_pc.accepts("target_authorization"):
+                    return {"emitted": False, "forwarded": False, "reason": "signature_incompatible"}
+                capsule_kwargs["target_authorization"] = env["target_authorization"]
             if capsule_pc.accepts("return_receipt"):
                 capsule_kwargs["return_receipt"] = True
             if capsule_pc.accepts("external_event_id"):
@@ -682,7 +684,7 @@ class MemoryBridge:
             "pin_id": pin_id,
             "idempotency_key": idem_key,
             "external_event_id": idem_key,
-            "role_id": role_id,
+            "role_id": env["role_id"],
             "user_id": env["user_id"],
             "bot_id": env["bot_id"],
             "owner_bot_id": env["owner_bot_id"],
@@ -701,13 +703,17 @@ class MemoryBridge:
                     **({"idempotency_key": idem_key} if idem_key else {}),
                     **(extra_meta if isinstance(extra_meta, dict) else {}),
                 },
-                role_id=role_id,
+                role_id=env["role_id"],
                 title=title,
             )
         upd_kwargs.update(
             platform=env["platform"], persona_id=env["persona_id"], session_id=env["session_id"],
             group_id=env["group_id"], geo_world_id=world_id, scope=env["scope"],
         )
+        if "target_authorization" in env:
+            if not upd_pc.accepts("target_authorization"):
+                return {"updated": False, "reason": "signature_incompatible"}
+            upd_kwargs["target_authorization"] = env["target_authorization"]
         filtered = upd_pc.filter_kwargs({k: v for k, v in upd_kwargs.items() if v not in ("", None)})
         if not self._can_mutate(upd_pc, filtered):
             return {"updated": False, "reason": "signature_incompatible", "idempotency_key": idem_key}
@@ -769,7 +775,7 @@ class MemoryBridge:
             "pin_id": pin_id,
             "idempotency_key": idem_key,
             "external_event_id": idem_key,
-            "role_id": role_id,
+            "role_id": env["role_id"],
             "user_id": env["user_id"],
             "bot_id": env["bot_id"],
             "owner_bot_id": env["owner_bot_id"],
@@ -782,6 +788,10 @@ class MemoryBridge:
             platform=env["platform"], persona_id=env["persona_id"], session_id=env["session_id"],
             group_id=env["group_id"], geo_world_id=world_id, scope=env["scope"],
         )
+        if "target_authorization" in env:
+            if not del_pc.accepts("target_authorization"):
+                return {"deleted": False, "reason": "signature_incompatible"}
+            del_kwargs["target_authorization"] = env["target_authorization"]
         filtered = del_pc.filter_kwargs({k: v for k, v in del_kwargs.items() if v not in ("", None)})
         if not self._can_mutate(del_pc, filtered):
             return {"deleted": False, "reason": "signature_incompatible", "idempotency_key": idem_key}
@@ -793,9 +803,10 @@ class MemoryBridge:
             return {"deleted": False, "reason": "error", "idempotency_key": idem_key}
 
     @staticmethod
-    def _recall_key(env: Mapping[str, str], world_id: str, place_id: str) -> tuple[str, ...]:
+    def _recall_key(env: Mapping[str, Any], world_id: str, place_id: str) -> tuple[str, ...]:
+        auth = env.get("target_authorization", {})
         return (
-            "place_sync", env["user_id"], env["owner_bot_id"], env["platform"],
+            "place_sync", auth.get("authorization_version", ""), auth.get("account_id", ""), auth.get("window_id", ""), env["user_id"], env["owner_bot_id"], env["platform"],
             env["session_id"], env["persona_id"], env["role_id"], world_id, place_id,
         )
 
@@ -916,6 +927,10 @@ class MemoryBridge:
                 seen.add(item["id"])
                 rows.append(item)
 
+        if "target_authorization" in env:
+            search = None
+            if not geo or not geo.accepts("target_authorization"):
+                return [], False
         if geo and all(geo.accepts(k) for k in ("user_id", "owner_bot_id", "role_id", "persona_id", "session_id")):
             common = dict(target, include_private=True, geo_world_id=world_id, limit=limit)
             can_geo = not world_id or geo.accepts("geo_world_id")
@@ -965,6 +980,13 @@ class MemoryBridge:
                 )
                 if not self._is_external_bridge_usable(peer):
                     return []
+                if "target_authorization" in env:
+                    current = await asyncio.to_thread(
+                        self._resolve_mc_identity_envelope, explicit_user_id=user_id, role_id=role_id,
+                    )
+                    if current != env:
+                        self.invalidate_location_cache()
+                        return []
                 if valid:
                     self._recall.put(cache_key, epoch, items)
                     if place_id:
