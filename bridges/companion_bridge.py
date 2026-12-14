@@ -513,6 +513,11 @@ class CompanionBridge:
         self._astrbot_context: Any | None = astrbot_context or getattr(plugin, "context", None)
         self._is_enabled_fn = is_enabled_fn or (lambda: bool(service.config.get("enabled", True)))
         self._is_ready_fn = is_ready_fn or (lambda: True)
+        if scene_art_bridge is None:
+            # A standalone server may already own this service's image store.
+            server_bridge = getattr(getattr(plugin, "web_server", None), "scene_art_bridge", None)
+            if getattr(server_bridge, "service", None) is service:
+                scene_art_bridge = server_bridge
         self._scene_art_bridge: Any | None = scene_art_bridge
         self._host_api: Any | None = None
         self._registration_id: str | None = None

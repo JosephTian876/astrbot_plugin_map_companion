@@ -704,6 +704,13 @@ async def test_dual_matrix_zero_intrusion_full_synergy_and_hot_uninstall(tmp_pat
         )
         assert pin_ev["merged"].get("pinned") is True
         assert pin_ev["merged"].get("pin_id")
+        row = svc.storage.list_photo_pins(
+            svc.storage.get_presence("companion").world_id, pin_id=pin_ev["merged"]["pin_id"],
+            role_id="companion", owned=True,
+        )[0]
+        assert row.thumb_ref.startswith("./api/photos/image/")
+        key = row.thumb_ref.split("/")[-1].split("?")[0]
+        assert map_server.scene_art_bridge.get_photo_pin_bytes(key)[0]
 
         # S2-5: device.context_updated event feeds fused ETA into user_device_sync.py
         await host.emit_event(
