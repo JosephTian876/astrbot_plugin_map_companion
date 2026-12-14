@@ -368,6 +368,90 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
         assert (await dashboard(json.dumps(clear)))["data"]["cancelled"] == 1
         assert self.svc.get_itinerary(**target)["cancelable_count"] == 0
 
+    async def test_exact_departure_and_cancelled_or_expired_schedule_never_resurrects(self) -> None:
+        svc = self.svc
+        svc.config["enable_online_routing"] = False
+        rid, world, _, here = svc.resolve_active_context()
+        target = next(p for p in svc.storage.list_places(world.world_id) if p.place_id != here.place_id)
+        now = datetime.now(timezone.utc)
+        item = dict(id="outing", title="短时活动", place_id=target.place_id, outing_kind="cafe",
+                    start_at=(now - timedelta(minutes=1)).isoformat(), duration_minutes=5)
+        receipt = svc.commit_schedule_items(rid, [item], now_utc=now)
+        self.assertTrue(receipt["accepted"])
+        leg = receipt["legs"][0]
+        count = len(svc.storage.list_journey_logs(world.world_id))
+        ticket = {"action": "start_leg", "role_id": rid, "world_id": world.world_id, "leg_id": leg["id"],
+                  "plan_revision": svc.get_itinerary()["plan_revision"]}
+        for stale in (dict(leg_id="gone"), dict(plan_revision="old"), dict(to_place_id=here.place_id)):
+            self.assertEqual((await self.client.post("/api/travel/start", json={**ticket, **stale})).status, 400)
+        with patch.object(svc.storage, "upsert_presence", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                await svc.start_travel(ticket)
+        self.assertEqual(svc.storage.get_itinerary_leg(leg["id"])["status"], "planned")
+        self.assertFalse(svc.storage.get_presence(rid).transit)
+        expired = await svc.advance_itinerary(
+            now_utc=now + timedelta(minutes=10), auto_plan_if_empty=False, snapshot_override={},
+        )
+        self.assertFalse(expired["advanced"])
+        self.assertEqual(svc.storage.get_itinerary_leg(leg["id"])["status"], "skipped")
+        self.assertEqual(len(svc.storage.list_journey_logs(world.world_id)), count)
+
+        item["id"] = "next"
+        svc.commit_schedule_items(rid, [item], now_utc=now)
+        ticket.update(leg_id="next", plan_revision=svc.get_itinerary()["plan_revision"])
+        reply = await self.client.post("/api/travel/start", json=ticket)
+        self.assertEqual(reply.status, 200)
+        data = (await reply.json())["data"]
+        self.assertEqual(data["leg_id"], "next")
+        self.assertEqual(data["presence"]["transit"]["itinerary_leg_id"], "next")
+        moving = svc.storage.get_presence(rid)
+        self.assertTrue(moving.transit["journey_id"])
+        self.assertEqual(svc.storage.get_itinerary_leg("next")["status"], "departed")
+        svc.cancel_itinerary({"leg_id": "next", "world_id": world.world_id, "role_id": rid})
+        svc._complete_arrival_sync(world, moving)
+        self.assertEqual(svc.storage.get_itinerary_leg("next")["status"], "cancelled")
+        self.assertEqual(svc.storage.get_presence(rid).current_place_id, here.place_id)
+        self.assertEqual(len(svc.storage.list_journey_logs(world.world_id)), count)
+
+    async def test_active_host_event_links_one_journey_and_arrives_after_reopening(self) -> None:
+        svc = self.svc
+        rid, world, _, here = svc.resolve_active_context()
+        target = next(p for p in svc.storage.list_places(world.world_id) if p.place_id != here.place_id)
+        now = datetime.now(timezone.utc)
+        item = dict(id="event-A", title="安静阅读", place_id=target.place_id, outing_kind="cafe",
+                    start_at=(now - timedelta(minutes=1)).isoformat(), duration_minutes=180)
+        metadata = dict(calendar_date=now.date().isoformat(), calendar_timezone="UTC", calendar_complete=True,
+                        calendar_revision=1, calendar_source="companion")
+        receipt = svc.commit_schedule_items(rid, [item], calendar=metadata, now_utc=now)
+        leg_id = receipt["legs"][0]["id"]
+        state = {"active_calendar_item": item, **metadata}
+        outcome = svc.reconcile_authoritative_host_presence(role_id=rid, snapshot=state, now_utc=now)
+        self.assertTrue(outcome.get("commuting"), outcome)
+        first = svc.storage.get_presence(rid).transit
+        self.assertEqual(first["itinerary_leg_id"], leg_id)
+        self.assertEqual(first["to_place_id"], target.place_id)
+        self.assertEqual(svc.storage.get_itinerary_leg(leg_id)["status"], "departed")
+        svc.reconcile_authoritative_host_presence(role_id=rid, snapshot=state, now_utc=now)
+        self.assertEqual(svc.storage.get_presence(rid).transit["journey_id"], first["journey_id"])
+        folder = self.tmp_dir / "copy"
+        svc.storage.backup_to(folder / "world.sqlite3")
+        restored = MapCompanionService(data_dir=folder, config={"enable_online_routing": False}, offline_weather_only=True)
+        try:
+            await restored.arrive_travel({"role_id": rid, "world_id": world.world_id})
+            arrived = restored.storage.get_itinerary_leg(leg_id)
+            self.assertEqual(arrived["status"], "arrived")
+            self.assertTrue(arrived["arrived_at"])
+            self.assertEqual(arrived["activity_ends_at"], receipt["legs"][0]["activity_ends_at"])
+        finally:
+            restored.close()
+        stale = svc.storage.get_presence(rid)
+        cancelled = svc.commit_schedule_items(rid, [], calendar={**metadata, "calendar_revision": 2})
+        self.assertEqual(cancelled["cancelled"], 1)
+        svc._complete_arrival_sync(world, stale)
+        self.assertFalse(svc.storage.get_presence(rid).transit)
+        self.assertEqual(svc.storage.get_itinerary_leg(leg_id)["status"], "cancelled")
+        self.assertFalse(svc.reconcile_authoritative_host_presence(role_id=rid, snapshot=state, now_utc=now)["updated"])
+
     async def test_item10_12_itinerary_planning_real_commute_tick_and_nonblocking_gps(self) -> None:
         # 1. commit_schedule_items persists executable itinerary_legs, NOT false past JourneyLogs!
         _, world, _, _ = self.svc.resolve_active_context()

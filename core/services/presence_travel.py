@@ -49,8 +49,33 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             self._arrival_locks[rid] = lock
         return lock
 
+    def _persist_departure(
+        self, world, updated, destination, leg, *, scope, authority, expected_revision="", now_utc=None,
+    ) -> None:
+        """Commit one journey and its source transition inside the caller's transaction."""
+        transit = updated.transit
+        if leg:
+            target, room_id = self._check_departure_leg(
+                leg, world, now_utc or datetime.now(timezone.utc), expected_revision=expected_revision,
+            )
+            if target.place_id != destination.place_id or room_id != (transit.get("target_room_id") or ""):
+                raise ValueError("行程目标或房间已变化，请重新确认。")
+            if not self.storage.update_itinerary_leg_status(
+                leg["id"], "departed", extra_fields={"room_id": room_id}, expected="planned",
+            ):
+                raise ValueError("行程已处理，请刷新。")
+            transit["itinerary_leg_id"] = leg["id"]
+        self.journey_receipts.start(
+            transit["journey_id"], world.role_id, world.world_id, destination.place_id, scope, authority,
+        )
+        self.storage.upsert_presence(updated)
+
     @role_scoped
-    async def start_travel(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    async def start_travel(
+        self, payload: Mapping[str, Any], *, _leg=None, _plan_revision="", _now_utc=None,
+    ) -> dict[str, Any]:
+        if "leg_id" in payload or "itinerary_leg_id" in payload or payload.get("action") == "start_leg":
+            return await self.depart_itinerary_leg(payload)
         scope = self._normalize_scope(payload)
         is_group = scope == "group"
         to_place_id = str(payload.get("to_place_id") or "").strip()
@@ -119,7 +144,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 destination,
                 world_places=all_places,
             )
-        now = datetime.now(timezone.utc)
+        now = _now_utc or datetime.now(timezone.utc)
         speed_mult = float(payload.get("speed_multiplier") or 1.0)
         raw_days = payload.get("journey_days") or payload.get("total_days")
         journey_days = max(1, min(30, int(raw_days))) if raw_days not in (None, "") else None
@@ -130,9 +155,8 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         target_room_id = str(payload.get("target_room_id") or "").strip()
         if target_room_id:
             transit["target_room_id"] = target_room_id
-        itinerary_leg_id = str(payload.get("itinerary_leg_id") or "").strip()
-        if itinerary_leg_id:
-            transit["itinerary_leg_id"] = itinerary_leg_id
+        if _leg:
+            transit["itinerary_leg_id"] = _leg["id"]
         if is_autonomous:
             transit["is_autonomous"] = True
         activity = str(payload.get("activity") or f"正乘{plan.mode_label}前往{destination.name}")
@@ -193,10 +217,12 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                         or not self.storage.get_place(world.world_id, destination.place_id)
                         or (authority and self.journey_receipts.authority(rid) != authority)):
                     raise ValueError("出发地点、账号或行程已经变化，请刷新后重新规划。")
-                self.journey_receipts.start(
-                    transit["journey_id"], rid, world.world_id, destination.place_id, scope, authority,
+                if _leg and current != presence:
+                    raise ValueError("当前位置已变化，请重新确认行程。")
+                self._persist_departure(
+                    world, updated_presence, destination, _leg, scope=scope, authority=authority,
+                    expected_revision=_plan_revision, now_utc=_now_utc,
                 )
-                self.storage.upsert_presence(updated_presence)
                 if should_save_edge and not self.storage.find_edge(
                     world.world_id, origin.place_id, destination.place_id, edge_obj.mode,
                 ):
@@ -376,6 +402,17 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             stopped = replace(presence, state="staying", transit=None, updated_at=utc_now_iso())
             return self.storage.upsert_presence(stopped), None, None
 
+        itinerary_leg_id = str(transit.get("itinerary_leg_id") or "").strip()
+        if itinerary_leg_id:
+            leg = self.storage.get_itinerary_leg(itinerary_leg_id)
+            if (not leg or leg["status"] != "departed" or leg["place_id"] != dest_id
+                    or leg["role_id"] != presence.role_id or leg["world_id"] != world.world_id):
+                stopped = replace(
+                    presence, state="staying", transit=None, activity="行程待核对",
+                    status_line="原行程已变化，请重新确认。", updated_at=utc_now_iso(),
+                )
+                return self.storage.upsert_presence(stopped), None, None
+
         log_id = new_id("log")
         authorized = arrival_scope == "private" and self.journey_receipts.arrive(
             str(transit.get("journey_id") or ""), presence.role_id, world.world_id, dest_id, log_id,
@@ -418,26 +455,21 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
 
         # Determine initial room if destination has an indoor floorplan (or active mobile base)
         indoor = self._resolve_indoor_for_place(world.world_id, updated_dest)
+        if itinerary_leg_id and indoor and indoor.place_id != dest_id:
+            indoor = None
         desired_room_id = str(transit.get("target_room_id") or "").strip()
         default_room_id: str | None = None
         if indoor and indoor.rooms:
             if desired_room_id and any(rm.room_id == desired_room_id for rm in indoor.rooms):
                 default_room_id = desired_room_id
-            else:
+            elif not desired_room_id:
                 default_room_id = indoor.rooms[0].room_id
 
-        # Mark linked itinerary leg arrived (and complete any older arrived legs)
-        itinerary_leg_id = str(transit.get("itinerary_leg_id") or "").strip()
         if itinerary_leg_id:
-            try:
-                for prev_leg in self.storage.list_itinerary_legs(
-                    world.world_id, presence.role_id, statuses=("arrived",)
-                ):
-                    if prev_leg["id"] != itinerary_leg_id:
-                        self.storage.update_itinerary_leg_status(prev_leg["id"], "completed")
-                self.storage.update_itinerary_leg_status(itinerary_leg_id, "arrived")
-            except Exception:
-                pass
+            self.storage.update_itinerary_leg_status(
+                itinerary_leg_id, "arrived", expected="departed",
+                extra_fields={"room_id": default_room_id or ""},
+            )
 
         next_state = "co_present" if presence.co_present else "staying"
         activity = f"抵达{updated_dest.name}"

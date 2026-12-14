@@ -351,3 +351,52 @@ def commit_calendar(storage, world, batch, changes, *, owner, still_current=None
         "skipped": changes.skipped,
         "legs": saved,
     }
+
+
+def active_occurrence(storage, world, snapshot, now):
+    """Match an active host event by its stable identifier and occurrence interval."""
+    item = snapshot.get("active_calendar_item")
+    if not isinstance(item, Mapping) or not item:
+        return None
+    if str(item.get("status") or "") in {"completed", "cancelled", "canceled", "skipped", "deleted"}:
+        raise ValueError("日程已结束。")
+    source_id = str(item.get("id") or item.get("event_id") or "").strip()
+    timed = item.get("start_at") or item.get("start") or item.get("start_time")
+    revision = snapshot.get("calendar_revision")
+    start_iso = ""
+    if timed or revision is not None:
+        batch = CalendarBatch.parse(
+            snapshot if revision is not None else {}, now=now, default_timezone="UTC",
+        )
+        start, end = batch.occurrence(item)
+        if not start <= now < end:
+            raise ValueError("当前不在日程时段内。")
+        start_iso = start.isoformat(timespec="seconds")
+    if not source_id:
+        if revision is not None:
+            raise ValueError("日程缺少来源编号。")
+        return None
+    with storage.transaction() as conn:
+        owner = storage.private_owner(world.role_id)
+        if revision is not None:
+            seen = conn.execute(
+                """SELECT revision FROM calendar_receipts WHERE owner_key=? AND world_id=?
+                AND role_id=? AND local_day=? AND zone=?""",
+                (owner, world.world_id, world.role_id, batch.day.isoformat(), batch.zone_name),
+            ).fetchone()
+            if not seen or seen["revision"] != revision:
+                raise ValueError("日程版本已变更。")
+        rows = conn.execute(
+            """SELECT id, status, planned_depart_at, activity_ends_at FROM itinerary_legs
+            WHERE owner_key=? AND world_id=? AND role_id=? AND source='companion_schedule' AND source_event=?""",
+            (owner, world.world_id, world.role_id, _digest(source_id)),
+        ).fetchall()
+        if not rows and revision is None:
+            return None
+        iso = now.isoformat(timespec="seconds")
+        valid = [row for row in rows if row["status"] in {"planned", "departed", "arrived"}
+                 and (not start_iso or row["planned_depart_at"] == start_iso)
+                 and row["planned_depart_at"] <= iso < row["activity_ends_at"]]
+        if len(valid) != 1:
+            raise ValueError("无法核对日程编号与时段。")
+        return storage.get_itinerary_leg(valid[0]["id"])

@@ -18,6 +18,7 @@ from typing import Any
 
 from .. import diagnostics
 from ..coord_transform import haversine_km
+from ..host_calendar import active_occurrence
 from ..living_routine import (
     classify_routine_intent,
     extract_structured_life_signals,
@@ -34,7 +35,7 @@ from ..sleep_sync import (
     resolve_authoritative_timezone,
 )
 from ..weather_service import compute_timezone_diff_hours, get_local_time_info
-from ..world_models import DEFAULT_ROLE_ID, PlaceNode, PresenceState, World, utc_now_iso
+from ..world_models import DEFAULT_ROLE_ID, PlaceNode, PresenceState, World, new_id, utc_now_iso
 from .base import MapServiceBase
 from .role_scope import current_scope, role_scoped
 
@@ -469,6 +470,11 @@ class PresenceRoutineMixin(MapServiceBase):
         if not has_authoritative_host_living_state(comp_snap):
             return {"updated": False, "reason": "no_authoritative_host_state"}
 
+        try:
+            leg = active_occurrence(self.storage, world, comp_snap, eff_now)
+        except (ValueError, TypeError, OverflowError):
+            return {"updated": False, "reason": "invalid_or_expired_schedule"}
+        authority = self.journey_receipts.authority(rid)
         places = self.storage.list_places(world.world_id)
         indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
         structured_signals = extract_structured_life_signals(comp_snap)
@@ -494,6 +500,24 @@ class PresenceRoutineMixin(MapServiceBase):
 
         target_place = target.place
         target_room = target.room
+        if leg:
+            target_place = next((p for p in places if p.place_id == leg["place_id"]), None)
+            if not target_place:
+                return {"updated": False, "reason": "place_missing"}
+            space = next((s for s in indoor_spaces if s.space_id == target_place.indoor_space_id
+                          and s.place_id == target_place.place_id), None)
+            target_room = space.find_room(leg["room_id"]) if space else None
+            if leg["status"] == "departed" or presence.transit:
+                return {"updated": False, "reason": "already_commuting"}
+            if leg["status"] == "arrived" and presence.current_place_id != target_place.place_id:
+                return {"updated": False, "reason": "already_synced"}
+            if target_place.place_id != current_place.place_id and not allow_commute:
+                # On startup only an independently confirmed live position can establish
+                # an arrival. An appointment alone never teleports the role.
+                state = comp_snap.get("role_state")
+                if (not isinstance(state, Mapping) or not state.get("location")
+                        or target.place.place_id != target_place.place_id):
+                    return {"updated": False, "reason": "awaiting_schedule_departure"}
         target_room_id = target_room.room_id if target_room is not None else None
         room_name = target_room.name if target_room is not None else ""
 
@@ -566,6 +590,7 @@ class PresenceRoutineMixin(MapServiceBase):
                     persona_tags=world.tags,
                 )
                 transit = plan.to_transit_dict(eff_now)
+                transit["journey_id"] = new_id("trip")
                 transit["is_autonomous"] = True
                 if target_room_id:
                     transit["target_room_id"] = target_room_id
@@ -586,21 +611,13 @@ class PresenceRoutineMixin(MapServiceBase):
                     current_lng=current_place.lng,
                     updated_at=eff_now.isoformat(timespec="seconds"),
                 )
-                self.storage.upsert_presence(updated_commute)
+                with self.storage.transaction():
+                    if self.storage.get_presence(rid) != presence or self.journey_receipts.authority(rid) != authority:
+                        return {"updated": False, "reason": "target_changed"}
+                    self._persist_departure(
+                        world, updated_commute, target_place, leg, scope="private", authority=authority, now_utc=now_utc,
+                    )
                 self.living_routine._last_applied_fingerprint[rid] = intent.fingerprint
-                try:
-                    act_cal = comp_snap.get("active_calendar_item")
-                    act_cal_id = str(act_cal.get("id") or "").strip() if isinstance(act_cal, Mapping) else ""
-                    if act_cal_id:
-                        existing_leg = self.storage.get_itinerary_leg(act_cal_id)
-                        if existing_leg is not None and existing_leg.get("status") in ("planned", "departed"):
-                            self.storage.update_itinerary_leg_status(
-                                act_cal_id,
-                                "departed",
-                                extra_fields={"room_id": target_room_id or ""},
-                            )
-                except Exception as exc:
-                    diagnostics.logger.debug("Commute leg status update skipped: %s", type(exc).__name__)
                 snap = self._build_snapshot_sync(
                     world=world,
                     presence=updated_commute,
@@ -652,7 +669,7 @@ class PresenceRoutineMixin(MapServiceBase):
             or (presence.activity or "") != activity_label
             or (presence.status_line or "") != status_line
         )
-        if not changed:
+        if not changed and not (leg and leg["status"] == "planned"):
             return {
                 "updated": False,
                 "reason": "already_synced",
@@ -672,23 +689,17 @@ class PresenceRoutineMixin(MapServiceBase):
             current_lng=target_place.lng,
             updated_at=utc_now_iso(),
         )
-        self.storage.upsert_presence(updated)
+        with self.storage.transaction():
+            if self.storage.get_presence(rid) != presence or self.journey_receipts.authority(rid) != authority:
+                return {"updated": False, "reason": "target_changed"}
+            if leg and leg["status"] == "planned":
+                self._check_departure_leg(leg, world, eff_now)
+                self.storage.update_itinerary_leg_status(
+                    leg["id"], "arrived", expected="planned",
+                    extra_fields={"room_id": target_room_id or "", "arrived_at": eff_now.isoformat(timespec="seconds")},
+                )
+            self.storage.upsert_presence(updated)
         self.living_routine._last_applied_fingerprint[rid] = intent.fingerprint
-
-        # Keep matching active companion_schedule leg marked arrived at this place/room
-        try:
-            act_cal = comp_snap.get("active_calendar_item")
-            act_cal_id = str(act_cal.get("id") or "").strip() if isinstance(act_cal, Mapping) else ""
-            if act_cal_id:
-                existing_leg = self.storage.get_itinerary_leg(act_cal_id)
-                if existing_leg is not None and existing_leg.get("status") in ("planned", "departed", "arrived"):
-                    self.storage.update_itinerary_leg_status(
-                        act_cal_id,
-                        "arrived",
-                        extra_fields={"room_id": target_room_id or ""},
-                    )
-        except Exception:
-            pass
 
         snap = self._build_snapshot_sync(
             world=world,
