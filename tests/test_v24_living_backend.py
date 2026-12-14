@@ -567,23 +567,32 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
             assert len(calls) == 1
         finally:
             release.set()
-        for path in ("/api/state", "/js/indoor-catalog.js"):
-            for header, compressed in (("gzip;q=0,*;q=1", False), ("x-gzip-test", False),
-                                       ("gzip; q=0.2, identity;q=1", False), ("gzip;q=1", True), ("*", True)):
-                reply = await self.client.get(path, headers={"Accept-Encoding": header}, auto_decompress=False)
-                body = await reply.read()
-                assert reply.status == 200 and ("gzip" == reply.headers.get("Content-Encoding")) == compressed
-                assert "Accept-Encoding" in reply.headers.get("Vary", "")
-                raw = gzip.decompress(body) if compressed else body
-                if path == "/api/state":
-                    assert json.loads(raw)["status"] == "ok"
-                else:
-                    assert raw.decode("utf-8")
-                validate = await self.client.get(path, headers={
-                    "Accept-Encoding": header, "If-None-Match": reply.headers["ETag"],
-                })
-                assert validate.status == 304
-                assert "Accept-Encoding" in validate.headers.get("Vary", "")
+        # A change of the minute is a legitimate cache miss. Test both phases explicitly.
+        import time
+        with patch("transport.handlers_core.time", wraps=time) as clock:
+            clock.time.return_value = 1_800_000_000
+            for path in ("/api/state", "/js/indoor-catalog.js"):
+                for header, compressed in (("gzip;q=0,*;q=1", False), ("x-gzip-test", False),
+                                           ("gzip; q=0.2, identity;q=1", False), ("gzip;q=1", True), ("*", True)):
+                    reply = await self.client.get(path, headers={"Accept-Encoding": header}, auto_decompress=False)
+                    body = await reply.read()
+                    assert reply.status == 200 and ("gzip" == reply.headers.get("Content-Encoding")) == compressed
+                    assert "Accept-Encoding" in reply.headers.get("Vary", "")
+                    raw = gzip.decompress(body) if compressed else body
+                    if path == "/api/state":
+                        assert json.loads(raw)["status"] == "ok"
+                    else:
+                        assert raw.decode("utf-8")
+                    validate = await self.client.get(path, headers={
+                        "Accept-Encoding": header, "If-None-Match": reply.headers["ETag"],
+                    })
+                    assert validate.status == 304
+                    assert "Accept-Encoding" in validate.headers.get("Vary", "")
+
+            current = await self.client.get("/api/state")
+            clock.time.return_value += 60
+            next_minute = await self.client.get("/api/state", headers={"If-None-Match": current.headers["ETag"]})
+            self.assertEqual(next_minute.status, 200)
 
     async def test_private_media_events_replay_and_album_mutations_are_scoped(self) -> None:
         svc = self.svc
