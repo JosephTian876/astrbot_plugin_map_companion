@@ -273,6 +273,56 @@ async def test_autonomy_gate_micro_surprise_vs_major_proposal_and_timeline_resto
 
 
 @pytest.mark.asyncio
+async def test_room_history_uses_exact_row_and_blueprint_copy_replays_once(tmp_path: Path):
+    from core.indoor_3d_schema import compact_space_snapshot
+    svc = _make_service(tmp_path)
+    try:
+        rid, world, _, place = svc.resolve_active_context()
+        space = svc._existing_room_space(rid, place.indoor_space_id)
+        target = dict(role_id=rid, world_id=world.world_id, space_id=space.space_id)
+        snap = {**compact_space_snapshot(space), "name": "first"}
+        svc.storage.save_indoor_revision(space_id=space.space_id, layout_rev=1, snapshot=snap,
+                                         actor="user", summary="first")
+        with pytest.raises(ValueError):
+            svc.storage.save_indoor_revision(space_id=space.space_id, layout_rev=1,
+                                              snapshot={**snap, "name": "second"}, actor="user", summary="second")
+        # Simulate a legacy database that already contained duplicate revision numbers.
+        with svc.storage.transaction() as conn:
+            conn.execute(
+                """INSERT INTO indoor_revisions(space_id, layout_rev, actor, summary, snapshot_json, created_at)
+                VALUES(?, 1, 'user', 'second', ?, '2025-01-01T00:00:00Z')""",
+                (space.space_id, json.dumps({**snap, "name": "second"})),
+            )
+        rows = svc.list_room_history(**target)["revisions"]
+        first = next(r for r in rows if r["summary"] == "first")
+        assert first["revision_id"] == first["rev_id"]
+        with pytest.raises(ValueError):
+            await svc.restore_room_history(1, **target)
+        with pytest.raises(ValueError):
+            await svc.restore_room_history(1, revision_id=first["rev_id"], base_rev=99, **target)
+        with pytest.raises(ValueError):
+            await svc.restore_room_history(1, revision_id=999999, base_rev=1, **target)
+        assert svc.list_room_history(**target)["current_rev"] == 1
+        restored = await svc.restore_room_history(1, revision_id=first["rev_id"], base_rev=1, **target)
+        assert restored["indoor_space"]["name"] == "first"
+        with pytest.raises(ValueError):
+            svc.export_room_blueprint(**target, base_rev=1)
+        exported = svc.export_room_blueprint(**target, base_rev=2, entire_space=True)
+        assert exported["world_id"] == world.world_id and exported["base_rev"] == 2
+        source = {**target, "compact_code": exported["compact_code"], "mode": "copy"}
+        preview = await svc.import_room_blueprint(source)
+        confirm = {**source, **preview, "confirm": True, "request_id": "copy-1"}
+        first, second = await asyncio.gather(svc.import_room_blueprint(confirm), svc.import_room_blueprint(confirm))
+        assert first["space_id"] == second["space_id"] and first["world_id"] == second["world_id"]
+        assert bool(first.get("deduplicated")) != bool(second.get("deduplicated"))
+        assert len(svc.storage.list_worlds(rid)) == 2
+        with pytest.raises(ValueError):
+            await svc.import_room_blueprint({**confirm, "mode": "replace"})
+    finally:
+        svc.close()
+
+
+@pytest.mark.asyncio
 async def test_proposal_preserves_reviewed_ids_and_rechecks_scope_revision_and_commit(tmp_path: Path):
     svc = _make_service(tmp_path)
     try:

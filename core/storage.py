@@ -71,7 +71,7 @@ PRE_SPLIT_BACKUP_SUFFIX = ".pre_split.bak"
 CACHE_TABLES: tuple[str, ...] = ("tile_cache", "route_cache")
 # Per-role state tables that gained a ``role_id TEXT NOT NULL DEFAULT ''`` column in Plan-A M2.
 ROLE_SCOPED_MIGRATED_TABLES: tuple[str, ...] = ("travel_album", "ui_prefs")
-PRIVATE_TABLES = ("photo_pins", "place_memories", "scene_messages", "art_jobs", "travel_album", "proactive_candidates")
+PRIVATE_TABLES = ("photo_pins", "place_memories", "scene_messages", "art_jobs", "travel_album", "proactive_candidates", "indoor_proposals")
 
 # Legacy commute postcard caption pattern (v3.4.0 idempotent backfill)
 _LEGACY_COMMUTE_CAPTION_RE = re.compile(r"^(.+?)前往(.+?)(?:\s*·\s*.*)?$")
@@ -108,6 +108,17 @@ CREATE TABLE IF NOT EXISTS world_presence_history (
     world_id TEXT NOT NULL,
     presence_json TEXT NOT NULL,
     PRIMARY KEY (role_id, world_id)
+);
+
+CREATE TABLE IF NOT EXISTS indoor_request_receipts (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    space_id TEXT NOT NULL,
+    layout_rev INTEGER NOT NULL,
+    PRIMARY KEY(owner_key,role_id,request_id)
 );
 
 CREATE TABLE IF NOT EXISTS transfer_receipts (
@@ -517,6 +528,7 @@ CREATE TABLE IF NOT EXISTS indoor_revisions (
 CREATE INDEX IF NOT EXISTS idx_indoor_revisions_space ON indoor_revisions(space_id, layout_rev DESC, rev_id DESC);
 
 CREATE TABLE IF NOT EXISTS indoor_proposals (
+    owner_key TEXT NOT NULL DEFAULT '',
     proposal_id TEXT PRIMARY KEY,
     space_id TEXT NOT NULL,
     place_id TEXT NOT NULL DEFAULT '',
@@ -3933,6 +3945,34 @@ class MapStorage:
             return int(cur.rowcount or 0)
 
     # ------------------------------------------ Indoor Timeline & Proposals (v2.8 / v3.0)
+    def indoor_request(
+        self, role_id: str, request_id: str, intent: str, *, committed: IndoorSpace | None = None,
+    ) -> dict[str, Any] | None:
+        """Reserve no space until commit. Reuse a completed response only for the same intent."""
+        if not request_id:
+            return None
+        if len(request_id) > 128:
+            raise ValueError("请求编号无效。")
+        owner = self._require_owner(role_id)
+        with self._lock:
+            if committed is not None:
+                self._conn.execute(
+                    """INSERT INTO indoor_request_receipts
+                    (owner_key,role_id,request_id,intent,world_id,space_id,layout_rev)
+                    VALUES(?,?,?,?,?,?,?)""",
+                    (owner, role_id, request_id, intent, committed.world_id, committed.space_id, committed.layout_rev),
+                )
+                return None
+            row = self._conn.execute(
+                """SELECT * FROM indoor_request_receipts WHERE owner_key=? AND role_id=? AND request_id=?""",
+                (owner, role_id, request_id),
+            ).fetchone()
+        if not row:
+            return None
+        if row["intent"] != intent:
+            raise ValueError("同一请求编号已经用于其他操作，请重新确认。")
+        return {"world_id": row["world_id"], "space_id": row["space_id"], "layout_rev": row["layout_rev"]}
+
     def save_indoor_revision(
         self,
         *,
@@ -3951,6 +3991,15 @@ class MapStorage:
         snap_json = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
         clean_thumb = normalize_revision_thumbnail_b64(thumbnail_b64)
         with self._lock:
+            existing = self.get_indoor_revision(sid, layout_rev)
+            if existing:
+                if existing["snapshot"] != snapshot:
+                    raise ValueError("同一布局版本已保存不同内容，请重新读取。")
+                if clean_thumb and not existing.get("thumbnail_b64"):
+                    self._conn.execute("UPDATE indoor_revisions SET thumbnail_b64=? WHERE rev_id=?",
+                                       (clean_thumb, existing["rev_id"]))
+                    existing["thumbnail_b64"] = clean_thumb
+                return {k: v for k, v in existing.items() if k != "snapshot"}
             cur = self._conn.execute(
                 """
                 INSERT INTO indoor_revisions (
@@ -4017,6 +4066,7 @@ class MapStorage:
             thumb_val = str(r["thumbnail_b64"] or "") if "thumbnail_b64" in r.keys() else ""
             item: dict[str, Any] = {
                 "rev_id": int(r["rev_id"]),
+                "revision_id": int(r["rev_id"]),
                 "space_id": r["space_id"],
                 "layout_rev": int(r["layout_rev"]),
                 "actor": r["actor"],
@@ -4030,18 +4080,20 @@ class MapStorage:
             out.append(item)
         return out
 
-    def get_indoor_revision(self, space_id: str, layout_rev: int) -> dict[str, Any] | None:
+    def get_indoor_revision(
+        self, space_id: str, layout_rev: int, *, revision_id: int | None = None, unique: bool = False,
+    ) -> dict[str, Any] | None:
         sid = str(space_id or "").strip()
+        sql = "SELECT * FROM indoor_revisions WHERE space_id=? AND layout_rev=?"
+        params: list[Any] = [sid, int(layout_rev)]
+        if revision_id is not None:
+            sql += " AND rev_id=?"
+            params.append(revision_id)
         with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT * FROM indoor_revisions
-                WHERE space_id=? AND layout_rev=?
-                ORDER BY rev_id DESC
-                LIMIT 1
-                """,
-                (sid, int(layout_rev)),
-            ).fetchone()
+            rows = self._conn.execute(sql + " ORDER BY rev_id DESC LIMIT 2", params).fetchall()
+        if len(rows) > 1 and unique:
+            raise ValueError("该版本存在多份历史记录，请按记录编号重新选择。")
+        row = rows[0] if rows else None
         if row is None:
             return None
         thumb_val = str(row["thumbnail_b64"] or "") if "thumbnail_b64" in row.keys() else ""
@@ -4060,19 +4112,21 @@ class MapStorage:
     def create_indoor_proposal(self, proposal: dict[str, Any]) -> dict[str, Any]:
         now = str(proposal.get("created_at") or utc_now_iso())
         pid = str(proposal.get("proposal_id") or "").strip()
+        world = self.get_world(proposal.get("world_id"))
+        if not world:
+            raise ValueError("当前世界已经变化。")
+        owner = self._require_owner(world.role_id)
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO indoor_proposals (
-                    proposal_id, space_id, place_id, world_id, room_id, base_rev,
+                    owner_key, proposal_id, space_id, place_id, world_id, room_id, base_rev,
                     actor, narration, summary, diff_summary_json, ops_json,
                     preview_json, status, created_at, decided_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(proposal_id) DO UPDATE SET
-                    status=excluded.status,
-                    decided_at=excluded.decided_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    owner,
                     pid,
                     str(proposal.get("space_id") or ""),
                     str(proposal.get("place_id") or ""),
@@ -4121,7 +4175,10 @@ class MapStorage:
                 "SELECT * FROM indoor_proposals WHERE proposal_id=?",
                 (pid,),
             ).fetchone()
-        return self._row_to_indoor_proposal(row) if row is not None else None
+        world = self.get_world(row["world_id"]) if row else None
+        if not world or not row["owner_key"] or self.private_owner(world.role_id) != row["owner_key"]:
+            return None
+        return self._row_to_indoor_proposal(row)
 
     def list_indoor_proposals(
         self,
@@ -4129,10 +4186,15 @@ class MapStorage:
         space_id: str | None = None,
         status: str | None = "pending",
         limit: int = 20,
+        role_id: str | None = None, proposal_id: str = "",
     ) -> list[dict[str, Any]]:
         lim = max(1, min(50, int(limit)))
-        where: list[str] = []
-        args: list[Any] = []
+        where: list[str] = ["owner_key=?"]
+        args: list[Any] = [self.private_owner(role_id)]
+        if proposal_id:
+            where.append("proposal_id=?")
+            args.append(proposal_id)
+            status = None
         if space_id:
             where.append("space_id=?")
             args.append(str(space_id).strip())
@@ -4154,9 +4216,12 @@ class MapStorage:
         if not pid or st not in ("pending", "approved", "rejected"):
             return None
         now = utc_now_iso()
-        with self._lock:
+        with self.transaction():
+            existing = self.get_indoor_proposal(pid)
+            if not existing or existing["status"] != "pending":
+                return existing
             self._conn.execute(
-                "UPDATE indoor_proposals SET status=?, decided_at=? WHERE proposal_id=?",
+                "UPDATE indoor_proposals SET status=?, decided_at=? WHERE proposal_id=? AND status='pending'",
                 (st, now, pid),
             )
         return self.get_indoor_proposal(pid)

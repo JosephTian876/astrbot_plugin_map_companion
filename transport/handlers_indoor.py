@@ -147,6 +147,8 @@ async def h_indoor_proposals_list(ctx: RouterContext, req: NeutralRequest) -> Ht
                 space_id=req.q("space_id") or None,
                 status=req.q("status") or "pending",
                 role_id=req.q("role_id") or None,
+                world_id=req.q("world_id") or None,
+                proposal_id=req.q("proposal_id") or "",
             )
         )
     except Exception as exc:
@@ -155,7 +157,15 @@ async def h_indoor_proposals_list(ctx: RouterContext, req: NeutralRequest) -> Ht
 
 async def _decide(ctx: RouterContext, proposal_id: str, payload: dict[str, Any]) -> HttpResult:
     decision = str(payload.get("decision") or payload.get("action") or "").strip()
-    return ok(await ctx.service.decide_room_proposal(proposal_id, decision, role_id=payload.get("role_id") or None, scope=payload.get("scope") or "private"))
+    if payload.get("proposal_id") and proposal_id != payload["proposal_id"]:
+        return err("提案编号不一致。", 400)
+    if payload.get("scope_kind") not in (None, "private"):
+        return err("仅私人窗口可以操作装修提案。", 403)
+    return ok(await ctx.service.decide_room_proposal(
+        proposal_id, decision, role_id=payload.get("role_id"), world_id=payload.get("world_id"),
+        place_id=payload.get("place_id"), space_id=payload.get("space_id"),
+        base_rev=payload.get("base_rev"), scope=payload.get("scope") or "private",
+    ))
 
 
 @route_handler("indoor_proposal_decide")
@@ -195,11 +205,14 @@ def _limit(req: NeutralRequest, default: int) -> int:
 
 @route_handler("indoor_history_list")
 async def h_indoor_history_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可以查看装修历史。", 403)
     limit = _limit(req, 20)
     try:
         return ok(
             await asyncio.to_thread(
                 ctx.service.list_room_history,
+                world_id=req.q("world_id") or None,
                 space_id=req.q("space_id") or None,
                 role_id=req.q("role_id") or None,
                 limit=limit,
@@ -214,9 +227,15 @@ async def h_indoor_history_restore(ctx: RouterContext, req: NeutralRequest) -> H
     try:
         rev = int(req.param("rev"))
         payload = await req.json()
+        if req.qs("scope", "private") != "private" or payload.get("scope", "private") != "private":
+            return err("仅私人窗口可以恢复装修历史。", 403)
+        if "rev" in payload and payload["rev"] != rev:
+            return err("目标布局版本不一致。", 400)
         return ok(
             await ctx.service.restore_room_history(
                 rev,
+                world_id=payload.get("world_id") or req.q("world_id") or None,
+                revision_id=payload.get("revision_id", payload.get("rev_id")), base_rev=payload.get("base_rev"),
                 space_id=payload.get("space_id") or req.q("space_id") or None,
                 role_id=payload.get("role_id") or req.q("role_id") or None,
             )
@@ -231,10 +250,14 @@ async def h_indoor_history_restore(ctx: RouterContext, req: NeutralRequest) -> H
 async def h_indoor_history_restore_post(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
+        if req.qs("scope", "private") != "private" or payload.get("scope", "private") != "private":
+            return err("仅私人窗口可以恢复装修历史。", 403)
         rev = int(payload.get("rev", payload.get("layout_rev", 0)))
         return ok(
             await ctx.service.restore_room_history(
                 rev,
+                world_id=payload.get("world_id") or req.q("world_id") or None,
+                revision_id=payload.get("revision_id", payload.get("rev_id")), base_rev=payload.get("base_rev"),
                 space_id=payload.get("space_id") or None,
                 role_id=payload.get("role_id") or None,
             )
@@ -253,6 +276,8 @@ async def h_indoor_blueprint_export(ctx: RouterContext, req: NeutralRequest) -> 
         return ok(
             await asyncio.to_thread(
                 ctx.service.export_room_blueprint,
+                world_id=req.q("world_id") or None,
+                base_rev=int(req.q("base_rev")) if req.q("base_rev") is not None else None,
                 room_ids=req.q_ids("room_ids") or req.q_ids("room_id"),
                 entire_space=req.q_flag("entire_space"), include_names=req.q_flag("include_names"),
                 space_id=req.q("space_id") or None,
