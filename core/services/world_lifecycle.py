@@ -641,9 +641,13 @@ class WorldLifecycleService(WorldEditingMixin):
         llm_callable: Any = None,
     ) -> dict[str, Any]:
         """Auto-generate & persist a WorldPack v2 from connected persona or user text."""
+        if self._normalize_scope(payload) != "private":
+            raise ValueError("请在当前角色的私人窗口生成世界。")
+        role_id = str(payload.get("role_id") or self._scoped_role_id() or self._primary_role_id())
         profile = self._connected_role_profile()
-        role_id = str(payload.get("role_id") or self.config.get("default_role_id") or profile["role_id"] or DEFAULT_ROLE_ID)
-        role_name = str(payload.get("role_name") or profile["role_name"] or self.config.get("default_role_name") or DEFAULT_ROLE_NAME)
+        if role_id != self._primary_role_id() and role_id != profile.get("role_id"):
+            profile = {}
+        role_name = str(payload.get("role_name") or profile.get("role_name") or DEFAULT_ROLE_NAME)
         persona_text = str(payload.get("persona_text") or payload.get("persona") or "").strip()
         if not persona_text:
             pieces = [p for p in (profile.get("persona"), profile.get("city"), profile.get("world_hint")) if p]
@@ -651,29 +655,16 @@ class WorldLifecycleService(WorldEditingMixin):
         if not persona_text:
             raise ValueError("请输入一段伙伴设定或居住环境描述（或先连接陪伴插件以自动读取人设）。")
 
-        rollback_id = ""
-        try:
-            snap = capture_world_snapshot(
-                self,
-                role_id=role_id,
-                slot_kind="auto_pre_persona",
-                name="人设生成新世界前自动回档点",
-            )
-            rollback_id = snap["snapshot_id"]
-        except Exception:
-            rollback_id = ""
-
+        previous = await asyncio.to_thread(self.storage.get_presence, role_id)
         preferred_mode = str(payload.get("mode") or "").strip().lower() or None
         preferred_theme = str(payload.get("theme_id") or "").strip() or None
         effective_llm = llm_callable if llm_callable is not None else self._llm_callable
-        worlds_dir = (self.data_dir / "worlds").resolve()
 
         gen_result = await run_persona_world_generator(
             persona_text,
             role_name=role_name,
             role_id=role_id,
             llm_callable=effective_llm,
-            persist_dir=worlds_dir,
             presets_dir=self.presets_dir,
             preferred_mode=preferred_mode if preferred_mode in ("real", "custom") else None,
             preferred_theme=preferred_theme,
@@ -682,25 +673,38 @@ class WorldLifecycleService(WorldEditingMixin):
         bundle = gen_result["bundle"]
         if bundle.world.mode == "real":
             bundle = await self._ground_real_bundle_with_geocoder(bundle)
-            try:
-                from ..world_generator import _persist_generated_world
-                _persist_generated_world(bundle, worlds_dir)
-            except Exception:
-                pass
-        world = self._install_bundle(bundle, activate_role_id=role_id, override_role_name=role_name)
-        self.storage.save_setting("world_customized", True)
-        if world.theme_id:
-            self.config["ui_theme"] = world.theme_id
-            self.storage.save_setting("ui_theme", world.theme_id)
+
+        def install() -> tuple[World, str]:
+            rollback_id = ""
+            with stage_files(self.data_dir, bundle) as publish:
+                with self.storage.transaction():
+                    active = self.storage.get_presence(role_id)
+                    if (active.world_id if active else "") != (previous.world_id if previous else ""):
+                        raise ValueError("生成期间当前世界已变更，请重新确认。")
+                    if active:
+                        rollback_id = capture_world_snapshot(
+                            self, role_id=role_id, slot_kind="auto_pre_persona", name="生成新世界前自动回档点",
+                        )["snapshot_id"]
+                    publish()
+                    world = self._install_bundle(bundle, activate_role_id=role_id, override_role_name=role_name)
+                    self.storage.save_setting("world_customized", True)
+                    if world.theme_id:
+                        self.storage.save_setting("ui_theme", world.theme_id)
+            if world.theme_id:
+                self.config["ui_theme"] = world.theme_id
+            return world, rollback_id
+
+        world, rollback_id = await asyncio.to_thread(install)
+        saved_path = str(self.data_dir / "worlds" / f"{world.world_id}.json")
         scope = self._normalize_scope(payload)
         boot = await self.get_bootstrap(role_id=role_id, world_id=world.world_id, scope=scope)
         self._schedule_broadcast("scene_update", {"scene_snapshot": boot["scene_snapshot"], "world_id": world.world_id})
         return {
             "world": world.to_dict(),
-            "worldpack": gen_result["worldpack"],
+            "worldpack": self.worldpack_mgr.bundle_to_worldpack_v2_dict(replace(bundle, world=world)),
             "source": gen_result["source"],
-            "persisted_path": str(gen_result.get("persisted_path") or ""),
-            "saved_path": str(gen_result.get("saved_path") or ""),
+            "persisted_path": saved_path,
+            "saved_path": saved_path,
             "summary": gen_result["summary"],
             "warnings": list(gen_result.get("warnings") or []),
             "places_created": len(bundle.places),

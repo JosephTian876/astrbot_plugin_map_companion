@@ -13,15 +13,17 @@ Pure ``core/`` module (ZERO AstrBot hard dependency):
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from . import diagnostics
+from .world_import import prepare_copy, validate_topology
 from .world_models import (
     DEFAULT_CENTER_LAT,
     DEFAULT_CENTER_LNG,
@@ -31,12 +33,10 @@ from .world_models import (
     DEFAULT_VIEWBOX_W,
     VALID_FURNITURE_TYPES,
     VALID_TERRAIN_STYLES,
-    FloorSpec,
     IndoorSpace,
     PlaceNode,
     RoomSpec,
     TransitEdge,
-    World,
     new_id,
     utc_now_iso,
 )
@@ -725,7 +725,7 @@ def _synthesize_fallback_persona_world(
             role_id=role_id,
             role_name=clean_name,
             name=f"{title_prefix}{base_title}专属世界",
-            description=text[:240] if text else base.world.description,
+            description=base.world.description,
             tags=list({*base.world.tags, "persona_generated"}),
             created_at=utc_now_iso(),
             updated_at=utc_now_iso(),
@@ -776,7 +776,7 @@ def _synthesize_fallback_persona_world(
         )
 
     bundle, _ = WorldPackManager.build_world_from_prompt(
-        text or "温暖安静的专属居所与街区",
+        "温暖安静的专属居所与街区",
         role_id=role_id,
         role_name=clean_name,
     )
@@ -833,33 +833,35 @@ async def generate_world_from_persona(
                     raw_str = str(raw_res or "")
                 parsed = extract_json_object(raw_str)
 
-            # Force unique world_id and proper role identity
+            # Model IDs are only references within this document, never local storage keys.
             parsed = dict(parsed)
-            if not parsed.get("world_id") or str(parsed.get("world_id")) in _PERSONA_TEMPLATE_IDS:
-                parsed["world_id"] = new_id("world")
+            world_fields = dict(parsed["world"]) if isinstance(parsed.get("world"), Mapping) else {}
             if preferred_mode in ("real", "custom"):
-                parsed["mode"] = preferred_mode
+                world_fields["mode"] = preferred_mode
             if preferred_theme:
-                parsed["theme_id"] = preferred_theme
+                world_fields["theme_id"] = preferred_theme
+            parsed["world"] = world_fields
             parsed["schema_version"] = WORLDPACK_SCHEMA_VERSION
             bundle = WorldPackManager.parse_bundle_dict(
                 parsed,
                 override_role_id=role_id,
                 override_role_name=clean_name,
             )
-            bundle = WorldPackValidator.validate_and_repair(bundle)
+            validate_topology(bundle)
+            generated = prepare_copy(WorldPackValidator.validate_and_repair(bundle), None)
+            bundle = replace(generated, world=replace(generated.world, role_name=clean_name))
             used_llm = True
         except Exception as exc:
-            fallback_reason = str(exc)
-            warnings_list.append(f"模型返回格式降级处理：{exc}")
+            fallback_reason = type(exc).__name__
+            warnings_list.append("未能验证生成结果，已采用本地模板。")
             diagnostics.logger.warning("Persona LLM world generation fell back to deterministic builder: %s", type(exc).__name__)
             bundle = None
     elif not callable(llm_callable):
         fallback_reason = "no_llm_configured"
 
     if bundle is None:
-        bundle = _synthesize_fallback_persona_world(
-            clean_persona,
+        bundle = await asyncio.to_thread(
+            _synthesize_fallback_persona_world, clean_persona,
             clean_name,
             role_id,
             presets_dir,
@@ -876,7 +878,7 @@ async def generate_world_from_persona(
                 ),
             )
 
-    saved_path = _persist_generated_world(bundle, target_worlds_dir)
+    saved_path = await asyncio.to_thread(_persist_generated_world, bundle, target_worlds_dir) if target_worlds_dir else None
     saved_str = str(saved_path) if saved_path else ""
     return {
         "bundle": bundle,
@@ -889,7 +891,7 @@ async def generate_world_from_persona(
         "persisted_path": saved_str,
         "summary": (
             f"已根据「{clean_name}」的人设{'由智能模型定制' if used_llm else '智能匹配'}生成专属世界「{bundle.world.name}」，"
-            f"含 {len(bundle.places)} 处地点与 {len(bundle.indoor_spaces[0].rooms) if bundle.indoor_spaces else 0} 间室内格局（已永久保存，后续 0 消耗复用）。"
+            f"含 {len(bundle.places)} 处地点与 {len(bundle.indoor_spaces[0].rooms) if bundle.indoor_spaces else 0} 间室内格局。"
         ),
     }
 

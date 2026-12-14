@@ -297,6 +297,43 @@ class TestPersonaGeneratorAndCompanionProfile(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(fb["bundle"].places), 4)
         self.assertGreaterEqual(len(fb["bundle"].indoor_spaces[0].rooms), 4)
         self.assertTrue(Path(fb["saved_path"]).is_file())
+        self.assertNotIn("居住在海边灯塔与画室的自由插画师", json.dumps(fb["worldpack"], ensure_ascii=False))
+
+    async def test_repeated_model_ids_create_separate_homes_and_do_not_persist_persona(self) -> None:
+        fixed = {
+            "world_id": "from-model",
+            "world": {"world_id": "modern_apartment", "name": "书院", "mode": "custom"},
+            "places": [{"place_id": "home", "name": "阁楼", "indoor_space_id": "indoor_home"}],
+            "indoor_spaces": [{"space_id": "indoor_home", "place_id": "home", "rooms": []}],
+        }
+        ids = {}
+        service = MapCompanionService(data_dir=self.tmp_path, offline_weather_only=True)
+        try:
+            for role in ("owner_a", "owner_b"):
+                for n in range(2):
+                    result = await service.generate_world_from_persona(
+                        {"role_id": role, "persona_text": f"private-{role}"},
+                        llm_callable=lambda *_: fixed,
+                    )
+                    self.assertEqual(result["source"], "llm")
+                    world_id = result["world"]["world_id"]
+                    home = service.storage.list_indoor_spaces(world_id)[0]
+                    home.name = f"{role}-{n}"
+                    service.storage.upsert_indoor_space(home)
+                    ids[home.space_id] = (role, world_id, home.name)
+                    self.assertNotIn("private-", Path(result["saved_path"]).read_text(encoding="utf-8"))
+        finally:
+            service.close()
+        self.assertEqual(len(ids), 4)
+        self.assertEqual(len({row[1] for row in ids.values()}), 4)
+        service = MapCompanionService(data_dir=self.tmp_path, offline_weather_only=True)
+        try:
+            for space_id, (role, world_id, name) in ids.items():
+                self.assertEqual(service.storage.get_world(world_id).role_id, role)
+                self.assertEqual(service.storage.require_indoor_space(space_id, world_id).name, name)
+                self.assertEqual(service.storage.get_place(world_id, "home").indoor_space_id, space_id)
+        finally:
+            service.close()
 
     async def test_unset_user_city_and_dynamic_private_companion_role_profile(self) -> None:
         pc_data = self.tmp_path / "pc_data"

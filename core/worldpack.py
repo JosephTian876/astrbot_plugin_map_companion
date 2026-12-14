@@ -682,8 +682,13 @@ class WorldPackManager:
 
         if not isinstance(parsed, dict):
             raise ValueError("世界文件顶层必须为对象结构。")
+        version = parsed.get("schema_version", 1)
+        if isinstance(version, bool) or version not in (1, 2, "1", "2", LEGACY_SCHEMA_VERSION):
+            raise ValueError("无法识别世界包版本，请升级地图后再导入。")
         # Basic anti-XSS guard on serialized text for executable script tags
-        serialized_check = json.dumps(parsed, ensure_ascii=False)
+        serialized_check = json.dumps(parsed, ensure_ascii=False, allow_nan=False)
+        if len(serialized_check.encode()) > MAX_JSON_BYTES:
+            raise ValueError("世界文件超过 4 MB 安全大小上限。")
         if "<script" in serialized_check.lower() or "javascript:" in serialized_check.lower():
             raise ValueError("世界文件包含不安全的脚本内容，已拒绝导入。")
 
