@@ -573,7 +573,9 @@ def map_schedule_item_to_place(
 
     # 1. Explicit canonical place_id
     pid = str(item.get("place_id") or planning_meta.get("place_id") or "").strip()
-    if pid and pid in by_id:
+    if pid and pid not in by_id:
+        return None, ""
+    if pid:
         target = by_id[pid]
         resolved_rm = explicit_room_id or _resolve_room_id_for_place(target, item, spaces)
         return target, resolved_rm

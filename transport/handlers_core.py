@@ -642,14 +642,18 @@ async def skills_tools(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 
 @route_handler("itinerary_get")
 async def itinerary_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("请在私人窗口查看行程。", 403, strict=True)
     try:
-        return ok(
+        result = ok(
             await asyncio.to_thread(
                 ctx.service.get_itinerary,
                 role_id=req.q("role_id") or None,
                 world_id=req.q("world_id") or None,
             )
         )
+        result.headers["Cache-Control"] = "private, no-store"
+        return result
     except ValueError:
         return err("目标行程不可用，请重新选择。", 400)
     except Exception:

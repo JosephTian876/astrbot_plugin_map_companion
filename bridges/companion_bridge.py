@@ -525,7 +525,6 @@ class CompanionBridge:
         self._resolved_role_id: str = ""
         self._pc_to_map_role_id: dict[str, str] = {}
         self._map_to_pc_role_id: dict[str, str] = {}
-        self._last_synced_schedule_sig: dict[str, str] = {}
         self._last_reconcile_mono: float = 0.0
         self._caps: PeerCapabilities | None = None
         self._accepted_callbacks: frozenset[str] = frozenset()
@@ -718,7 +717,6 @@ class CompanionBridge:
             self.clear_caches()
             self._resolved_user_id = ""
             self._resolved_role_id = ""
-            self._last_synced_schedule_sig.clear()
             self._state_leases.clear()
             self._activity_summaries.clear()
             self._last_reconcile_mono = 0.0
@@ -1251,16 +1249,16 @@ class CompanionBridge:
             }
             if raw_rid and not sched_ev.get("role_id"):
                 sched_ev["role_id"] = raw_rid
-            items = sched_ev.get("items")
             snap: dict[str, Any] | None = None
-            if not (isinstance(items, list) and any(isinstance(it, Mapping) for it in items)):
+            if "items" not in sched_ev:
                 snap = self.get_companion_snapshot(role_id=raw_rid or map_rid)
-                snap_items = snap.get("today_calendar_items")
-                if isinstance(snap_items, list) and snap_items:
-                    sched_ev["items"] = list(snap_items)
-                elif isinstance(snap.get("active_calendar_item"), Mapping) and snap["active_calendar_item"]:
-                    sched_ev["items"] = [dict(snap["active_calendar_item"])]
-            commit_res = self.on_schedule_committed(sched_ev)
+                sched_ev = {**snap, "items": snap.get("today_calendar_items")}
+            commit_res = (
+                self._commit_calendar(sched_ev, role_id=map_rid or self.resolve_map_role_id(raw_rid), from_snapshot=True)
+                if snap is not None else self.on_schedule_committed(sched_ev)
+            )
+            if not commit_res.get("accepted") or not sched_ev.get("items") or commit_res.get("skipped"):
+                return commit_res
             try:
                 reconcile_snap = dict(snap) if isinstance(snap, Mapping) else self.get_companion_snapshot(role_id=raw_rid or map_rid)
                 if isinstance(payload.get("active_calendar_item"), Mapping) and payload["active_calendar_item"]:
@@ -2282,9 +2280,15 @@ class CompanionBridge:
                 for key in ("user_id", "role_id", "window_id", "account_id"):
                     if raw.get(key) and grant[key] != raw[key]:
                         return
-                for key in ("calendar_date", "calendar_timezone", "calendar_revision", "calendar_complete", "calendar_source"):
+                for key in self._CALENDAR_FIELDS:
                     if key in raw:
                         snap[key] = raw[key]
+                items = raw.get("today_calendar_items")
+                if "calendar_complete" in raw and (
+                    not isinstance(items, list) or len(items) > 48 or not all(isinstance(i, Mapping) for i in items)
+                ):
+                    snap["calendar_complete"] = False
+                snap["_calendar_binding"] = self._calendar_binding(grant)
             _merge_structured(raw)
             if not snap["user_id"]:
                 for key in ("user_id", "owner_user_id", "owner_qq", "qq_id", "owner_id", "target_user_id"):
@@ -2659,44 +2663,11 @@ class CompanionBridge:
 
         schedule_committed = 0
         raw_items = snap.get("today_calendar_items")
-        items: list[dict[str, Any]] = [
-            dict(it) for it in raw_items if isinstance(it, Mapping)
-        ] if isinstance(raw_items, (list, tuple)) else []
-        active_cal = snap.get("active_calendar_item")
-        if not items and isinstance(active_cal, Mapping) and active_cal:
-            items = [dict(active_cal)]
-
-        if items:
-            sig_parts = [
-                (
-                    str(it.get("id") or ""),
-                    str(it.get("title") or ""),
-                    str(it.get("start_at") or it.get("start") or ""),
-                    str(it.get("end_at") or it.get("end") or ""),
-                    str(it.get("status") or ""),
-                    str(it.get("presence") or ""),
-                )
-                for it in items
-            ]
-            sched_sig = json.dumps(sig_parts, ensure_ascii=False, sort_keys=False)
-            has_stale_auto = False
-            try:
-                _, w_cur, _, _ = self.service.resolve_active_context(role_id=map_rid)
-                auto_unfinished = [
-                    lg
-                    for lg in self.service.storage.list_itinerary_legs(
-                        w_cur.world_id, map_rid, statuses=("planned", "departed", "arrived"), limit=20
-                    )
-                    if str(lg.get("source") or "").strip().lower() == "autonomous_daily"
-                ]
-                has_stale_auto = bool(auto_unfinished)
-            except Exception:
-                has_stale_auto = False
-
-            if force or has_stale_auto or self._last_synced_schedule_sig.get(map_rid) != sched_sig:
-                commit_res = self.service.commit_schedule_items(map_rid, items)
-                schedule_committed = int(commit_res.get("planned_legs") or 0)
-                self._last_synced_schedule_sig[map_rid] = sched_sig
+        if isinstance(raw_items, list) and (raw_items or "calendar_complete" in snap):
+            result = self._commit_calendar({**snap, "items": raw_items}, role_id=map_rid, from_snapshot=True)
+            if not result.get("accepted"):
+                return {"reconciled": False, "reason": result.get("reason", "invalid_calendar")}
+            schedule_committed = result["planned_legs"]
 
         presence_res: dict[str, Any] = {}
         reconciler = getattr(self.service, "reconcile_authoritative_host_presence", None)
@@ -2798,7 +2769,6 @@ class CompanionBridge:
         self._resolved_role_id = ""
         self._pc_to_map_role_id.clear()
         self._map_to_pc_role_id.clear()
-        self._last_synced_schedule_sig.clear()
         self._last_reconcile_mono = 0.0
         api = self._host_api
         if isinstance(api, ExtensionWindow):
@@ -4054,16 +4024,43 @@ class CompanionBridge:
         return False
 
     # --------------------------------------- Callback (C): Schedule Committed
+    _CALENDAR_FIELDS = ("calendar_date", "calendar_timezone", "calendar_revision",
+                        "calendar_complete", "calendar_source")
+
+    @staticmethod
+    def _calendar_binding(grant: Mapping[str, Any]) -> str:
+        parts = [grant[key] for key in ("role_id", "window_id", "account_id", "authorization_version")]
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+    def _commit_calendar(self, event: Mapping[str, Any], *, role_id: str, from_snapshot=False):
+        api = self._host_api
+        items = event.get("items")
+        refused = {"accepted": False, "planned_legs": 0, "deduplicated": 0}
+        if not self._is_enabled_fn() or not isinstance(items, list):
+            return {**refused, "reason": "missing_calendar"}
+        fields = {key: event[key] for key in self._CALENDAR_FIELDS if key in event}
+        current = None
+        if isinstance(api, ExtensionWindow):
+            if from_snapshot:
+                grant = self._window_target(role_id=role_id)
+                if not grant or self._calendar_binding(grant) != event.get("_calendar_binding"):
+                    return {**refused, "reason": "authorization_changed"}
+            else:
+                grant = api.callback_target(event, "role_context.read")
+            if not grant or not fields or "role_context.read" not in grant["capabilities"]:
+                return {**refused, "reason": "calendar_not_authorized"}
+
+            def current():
+                return self._host_api is api and api.current(grant)
+
+        return self.service.commit_schedule_items(role_id, items, calendar=fields, still_current=current)
+
     def on_schedule_committed(self, event: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """Receive committed schedule items and deduplicate consecutive identical blocks."""
-        if not self._is_enabled_fn():
-            return {"accepted": False, "planned_legs": 0, "deduplicated": 0}
+        """Apply only changes from the authorized window, including explicit empty days."""
         self.invalidate_snapshot_cache()
         ev = dict(event or {})
-        role_id = self.service.resolve_canonical_role_id(str(ev.get("role_id") or "") or None)
-        raw_items = ev.get("items") or []
-        items = [dict(i) for i in raw_items if isinstance(i, Mapping)]
-        return self.service.commit_schedule_items(role_id, items)
+        role_id = self.resolve_map_role_id(str(ev.get("role_id") or ""))
+        return self._commit_calendar(ev, role_id=role_id)
 
     # --------------------------------------- Callback (D): Scene Visual Brief
     def get_scene_visual_brief(

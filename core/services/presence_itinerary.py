@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..living_routine import extract_structured_life_signals, synthesize_autonomous_daily_itinerary
-from ..presence_fsm import deduplicate_schedule_items
+from ..host_calendar import CalendarBatch, commit_calendar, resolve_entries
 from ..sleep_sync import (
     extract_active_episode_lock,
     has_authoritative_companion_agenda,
@@ -33,10 +33,10 @@ class PresenceItineraryMixin(MapServiceBase):
     # ---------------------------------------- Schedule & Autonomous Itinerary Support
     def _enrich_itinerary_legs(self, world_id: str, legs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         places = {p.place_id: p for p in self.storage.list_places(world_id)}
-        room_names: dict[str, str] = {}
+        room_names: dict[tuple[str, str], str] = {}
         for sp in self.storage.list_indoor_spaces(world_id):
             for rm in sp.rooms:
-                room_names[rm.room_id] = rm.name
+                room_names[(sp.place_id, rm.room_id)] = rm.name
         enriched: list[dict[str, Any]] = []
         for leg in legs:
             p = places.get(leg["place_id"])
@@ -46,7 +46,7 @@ class PresenceItineraryMixin(MapServiceBase):
                     "place_name": p.name if p else leg["place_id"],
                     "place_city": p.city if p else "",
                     "place_kind": p.kind if p else "landmark",
-                    "room_name": room_names.get(leg.get("room_id") or "", ""),
+                    "room_name": room_names.get((leg["place_id"], leg.get("room_id") or ""), ""),
                 }
             )
         return enriched
@@ -90,97 +90,40 @@ class PresenceItineraryMixin(MapServiceBase):
             "legs": self._enrich_itinerary_legs(world.world_id, legs),
         }
 
-    def commit_schedule_items(self, role_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
-        """Persist committed companion schedule blocks as executable ``itinerary_legs`` (never drops sleep/home!)."""
-        rid, world, presence, current_place = self.resolve_active_context(role_id)
-        deduped, removed = deduplicate_schedule_items(items)
-        places_list = self.storage.list_places(world.world_id)
-        indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
-        proto_router = self._resolve_routine_prototype_router()
-        now = datetime.now(timezone.utc)
-        cursor = now + timedelta(minutes=2)
-        built_legs: list[dict[str, Any]] = []
-        for idx, item in enumerate(deduped, start=1):
-            raw_status = str(item.get("status") or "").strip().lower()
-            if raw_status in ("cancelled", "canceled", "deleted"):
-                continue
-            target, mapped_room_id = map_schedule_item_to_place(
-                item,
-                world,
-                places_list,
-                indoor_spaces,
-                prototype_router=proto_router,
+    def commit_schedule_items(
+        self, role_id: str, items: list[dict[str, Any]], *, calendar=None, still_current=None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile one host calendar, without replacing manual or another date's plans."""
+        rid = self.resolve_canonical_role_id(role_id)
+        owner = self.private_owner(rid)
+        active = self.storage.get_presence(rid)
+        world = self.storage.get_world(active.world_id) if active else None
+        if not world or not owner or world.role_id != rid or not isinstance(items, list):
+            return {"accepted": False, "planned_legs": 0, "reason": "calendar_target_unavailable"}
+        place = self.storage.get_place(world.world_id, active.current_place_id)
+        if not place:
+            return {"accepted": False, "planned_legs": 0, "reason": "calendar_place_unavailable"}
+        now = now_utc or datetime.now(timezone.utc)
+        try:
+            batch = CalendarBatch.parse(
+                calendar or {}, now=now, default_timezone=place.timezone or "Asia/Shanghai",
             )
-            if target is None:
-                continue
-            raw_start = str(item.get("start") or item.get("start_at") or item.get("planned_depart_at") or "").strip()
-            depart_dt = self._parse_iso_utc(raw_start) or cursor
-            raw_end = str(item.get("planned_arrive_at") or item.get("end_at") or item.get("end") or "").strip()
-            end_dt = self._parse_iso_utc(raw_end)
-            raw_dur = item.get("minutes") or item.get("dwell_minutes") or item.get("duration_minutes")
-            if raw_dur is None and end_dt is not None and end_dt > depart_dt:
-                raw_dur = int(round((end_dt - depart_dt).total_seconds() / 60.0))
-            dwell_min = max(10, min(720, int(raw_dur or 45)))
-            mode = str(item.get("transit_mode") or "walk").strip().lower() or "walk"
-            arrive_dt = end_dt or (depart_dt + timedelta(minutes=dwell_min))
-
-            # Derive accurate leg status so past-morning items are shown as completed and never re-executed
-            if raw_status in ("completed", "done", "finished"):
-                leg_status = "completed"
-            elif raw_status == "skipped":
-                leg_status = "skipped"
-            elif raw_status in ("active", "in_progress", "ongoing", "arrived"):
-                leg_status = "arrived" if target.place_id == current_place.place_id else "planned"
-            elif end_dt is not None and end_dt <= now:
-                leg_status = "completed"
-            elif depart_dt <= now < arrive_dt and target.place_id == current_place.place_id:
-                leg_status = "arrived"
-            else:
-                leg_status = "planned"
-
-            detail_txt = str(item.get("detail") or item.get("presence") or "").strip()[:240]
-            built_legs.append(
-                {
-                    "id": str(item.get("id") or new_id("leg")),
-                    "world_id": world.world_id,
-                    "role_id": rid,
-                    "seq": idx,
-                    "place_id": target.place_id,
-                    "room_id": str(item.get("room_id") or mapped_room_id or "").strip(),
-                    "title": str(item.get("title") or f"行程安排 · {target.name}").strip()[:120],
-                    "detail": detail_txt,
-                    "transit_mode": mode,
-                    "planned_depart_at": depart_dt.isoformat(timespec="seconds"),
-                    "planned_arrive_at": arrive_dt.isoformat(timespec="seconds"),
-                    "dwell_minutes": dwell_min,
-                    "status": leg_status,
-                    "source": "companion_schedule",
-                }
+            changes = resolve_entries(
+                items, batch, world=world, places=self.storage.list_places(world.world_id),
+                spaces=self.storage.list_indoor_spaces(world.world_id), owner=owner, now=now,
+                router=self._resolve_routine_prototype_router() if items else None,
             )
-            cursor = arrive_dt + timedelta(minutes=min(15, dwell_min))
-
-        if built_legs:
-            # Supersede stale unfinished autonomous_daily fake trips whenever host schedule arrives!
-            self.storage.cancel_unfinished_autonomous_legs(world.world_id, rid)
-
-        saved = (
-            self.storage.replace_planned_itinerary_legs(
-                world.world_id,
-                rid,
-                built_legs,
-                source="companion_schedule",
+            result = commit_calendar(
+                self.storage, world, batch, changes, owner=owner, still_current=still_current,
             )
-            if built_legs
-            else []
-        )
-        if saved:
+        except (ValueError, TypeError, OverflowError) as exc:
+            return {"accepted": False, "planned_legs": 0, "reason": "invalid_calendar",
+                    "error_type": type(exc).__name__}
+        result["legs"] = self._enrich_itinerary_legs(world.world_id, result["legs"])
+        if result.get("changed"):
             self.publish_sse_event("itinerary_updated", self.get_itinerary(role_id=rid, world_id=world.world_id))
-        return {
-            "accepted": True,
-            "planned_legs": len(saved),
-            "deduplicated": removed,
-            "legs": self._enrich_itinerary_legs(world.world_id, saved),
-        }
+        return result
 
     async def plan_autonomous_itinerary(
         self,

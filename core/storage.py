@@ -58,6 +58,7 @@ from .world_models import (
     SceneMessage,
     TransitEdge,
     World,
+    new_id,
     utc_now_iso,
 )
 
@@ -71,7 +72,7 @@ PRE_SPLIT_BACKUP_SUFFIX = ".pre_split.bak"
 CACHE_TABLES: tuple[str, ...] = ("tile_cache", "route_cache")
 # Per-role state tables that gained a ``role_id TEXT NOT NULL DEFAULT ''`` column in Plan-A M2.
 ROLE_SCOPED_MIGRATED_TABLES: tuple[str, ...] = ("travel_album", "ui_prefs")
-PRIVATE_TABLES = ("photo_pins", "place_memories", "scene_messages", "art_jobs", "travel_album", "proactive_candidates", "indoor_proposals")
+PRIVATE_TABLES = ("photo_pins", "place_memories", "scene_messages", "art_jobs", "travel_album", "proactive_candidates", "indoor_proposals", "itinerary_legs")
 
 # Legacy commute postcard caption pattern (v3.4.0 idempotent backfill)
 _LEGACY_COMMUTE_CAPTION_RE = re.compile(r"^(.+?)前往(.+?)(?:\s*·\s*.*)?$")
@@ -500,6 +501,17 @@ CREATE TABLE IF NOT EXISTS scene_auto_art_state (
     last_triggered_ts REAL NOT NULL DEFAULT 0.0,
     last_signature TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS calendar_receipts (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    local_day TEXT NOT NULL,
+    zone TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY(owner_key,role_id,world_id,local_day,zone)
 );
 
 CREATE TABLE IF NOT EXISTS itinerary_legs (
@@ -1286,6 +1298,15 @@ class MapStorage:
             CREATE INDEX IF NOT EXISTS idx_itinerary_legs_world_role
                 ON itinerary_legs(world_id, role_id, seq ASC, planned_depart_at ASC)
             """
+        )
+
+        leg_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(itinerary_legs)")}
+        for name in ("owner_key", "calendar_date", "calendar_timezone", "source_event", "activity_ends_at", "arrived_at"):
+            if name not in leg_columns:
+                self._conn.execute(f"ALTER TABLE itinerary_legs ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_scoped_itinerary "
+            "ON itinerary_legs(owner_key,world_id,role_id,source,calendar_date,calendar_timezone,status)"
         )
 
         # v2.7.0 route_cache now lives in CACHE_SCHEMA_SQL (cache connection; see __init__).
@@ -3408,7 +3429,6 @@ class MapStorage:
             "created_at": str(entry.get("created_at") or utc_now_iso()),
         }
         if not rec["entry_id"]:
-            from .world_models import new_id
             rec["entry_id"] = new_id("alb")
         owner = self._require_owner(rec["role_id"])
         with self._lock:
@@ -3659,13 +3679,15 @@ class MapStorage:
             "dwell_minutes": int(row["dwell_minutes"] or 45),
             "status": str(row["status"] or "planned"),
             "source": str(row["source"] or "autonomous_daily"),
+            "activity_ends_at": row["activity_ends_at"],
+            "arrived_at": row["arrived_at"],
             "created_at": str(row["created_at"] or ""),
             "updated_at": str(row["updated_at"] or ""),
         }
 
     def upsert_itinerary_leg(self, leg: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
-        leg_id = str(leg.get("id") or f"leg_{int(time.time() * 1000)}").strip()
+        leg_id = str(leg.get("id") or new_id("leg")).strip()
         valid_statuses = ("planned", "departed", "arrived", "completed", "skipped", "cancelled")
         raw_status = str(leg.get("status") or "planned").strip().lower()
         status = raw_status if raw_status in valid_statuses else "planned"
@@ -3684,20 +3706,24 @@ class MapStorage:
             "transit_mode": str(leg.get("transit_mode") or "walk").strip().lower() or "walk",
             "planned_depart_at": str(leg.get("planned_depart_at") or now).strip(),
             "planned_arrive_at": str(leg.get("planned_arrive_at") or "").strip(),
-            "dwell_minutes": max(5, min(720, int(leg.get("dwell_minutes") or 45))),
+            "dwell_minutes": max(1, min(1440, int(leg.get("dwell_minutes") or 45))),
             "status": status,
             "source": source,
+            "activity_ends_at": str(leg.get("activity_ends_at") or ""),
+            "arrived_at": str(leg.get("arrived_at") or ""),
             "created_at": str(leg.get("created_at") or now).strip(),
             "updated_at": now,
         }
         with self._lock:
-            self._conn.execute(
+            owner = self._require_owner(rec["role_id"])
+            cursor = self._conn.execute(
                 """
                 INSERT INTO itinerary_legs (
                     id, world_id, role_id, seq, place_id, room_id, title, detail,
                     transit_mode, planned_depart_at, planned_arrive_at, dwell_minutes,
-                    status, source, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, source, created_at, updated_at, owner_key, calendar_date,
+                    calendar_timezone, source_event, activity_ends_at, arrived_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     seq=excluded.seq,
                     place_id=excluded.place_id,
@@ -3710,7 +3736,14 @@ class MapStorage:
                     dwell_minutes=excluded.dwell_minutes,
                     status=excluded.status,
                     source=excluded.source,
-                    updated_at=excluded.updated_at
+                    updated_at=excluded.updated_at,
+                    calendar_date=excluded.calendar_date,
+                    calendar_timezone=excluded.calendar_timezone,
+                    source_event=excluded.source_event,
+                    activity_ends_at=excluded.activity_ends_at,
+                    arrived_at=excluded.arrived_at
+                WHERE itinerary_legs.world_id=excluded.world_id AND itinerary_legs.role_id=excluded.role_id
+                  AND itinerary_legs.owner_key=excluded.owner_key AND itinerary_legs.source=excluded.source
                 """,
                 (
                     rec["id"],
@@ -3728,136 +3761,67 @@ class MapStorage:
                     rec["status"],
                     rec["source"],
                     rec["created_at"],
-                    rec["updated_at"],
+                    rec["updated_at"], owner, str(leg.get("calendar_date") or ""),
+                    str(leg.get("calendar_timezone") or ""), str(leg.get("source_event") or ""),
+                    rec["activity_ends_at"], rec["arrived_at"],
                 ),
             )
+            if not cursor.rowcount:
+                raise ValueError("行程编号已被其他目标占用。")
         return rec
 
     def replace_planned_itinerary_legs(
-        self,
-        world_id: str,
-        role_id: str,
-        legs: list[dict[str, Any]],
-        *,
-        source: str | None = None,
+        self, world_id: str, role_id: str, legs: list[dict[str, Any]], *,
+        source: str | None = None, since_iso: str = "", until_iso: str = "",
     ) -> list[dict[str, Any]]:
-        now = utc_now_iso()
-        wid = str(world_id or "").strip()
-        rid = str(role_id or "companion").strip() or "companion"
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                if source:
-                    self._conn.execute(
-                        """
-                        UPDATE itinerary_legs
-                        SET status='cancelled', updated_at=?
-                        WHERE world_id=? AND role_id=? AND status='planned' AND source=?
-                        """,
-                        (now, wid, rid, str(source).strip().lower()),
-                    )
-                else:
-                    self._conn.execute(
-                        """
-                        UPDATE itinerary_legs
-                        SET status='cancelled', updated_at=?
-                        WHERE world_id=? AND role_id=? AND status='planned'
-                        """,
-                        (now, wid, rid),
-                    )
-                saved: list[dict[str, Any]] = []
-                for idx, item in enumerate(legs):
-                    payload = {
-                        **dict(item),
-                        "world_id": wid,
-                        "role_id": rid,
-                        "seq": int(item.get("seq", idx + 1)),
-                        "status": str(item.get("status") or "planned"),
-                    }
-                    saved.append(self.upsert_itinerary_leg(payload))
-                self._conn.execute("COMMIT;")
-                return saved
-            except Exception:
-                self._conn.execute("ROLLBACK;")
-                raise
+        """Replace only the submitted sources and date range in the current window."""
+        sources = {source} if source else {item.get("source") or "autonomous_daily" for item in legs}
+        with self.transaction() as conn:
+            owner = self._require_owner(role_id)
+            for origin in sources:
+                conn.execute(
+                    """UPDATE itinerary_legs SET status='cancelled', updated_at=?
+                    WHERE world_id=? AND role_id=? AND owner_key=? AND status='planned' AND source=?
+                      AND (?='' OR planned_depart_at>=?) AND (?='' OR planned_depart_at<?)""",
+                    (utc_now_iso(), world_id, role_id, owner, origin, since_iso, since_iso, until_iso, until_iso),
+                )
+            return [self.upsert_itinerary_leg({
+                **item, "world_id": world_id, "role_id": role_id, "seq": item.get("seq", idx),
+                "source": source or item.get("source") or "autonomous_daily",
+            }) for idx, item in enumerate(legs, 1)]
 
     def list_itinerary_legs(
-        self,
-        world_id: str,
-        role_id: str,
-        *,
-        statuses: list[str] | tuple[str, ...] | None = None,
-        limit: int = 30,
-        since_iso: str | None = None,
+        self, world_id: str, role_id: str, *, statuses: list[str] | tuple[str, ...] | None = None,
+        limit: int = 30, since_iso: str | None = None, until_iso: str | None = None,
     ) -> list[dict[str, Any]]:
-        wid = str(world_id or "").strip()
-        rid = str(role_id or "companion").strip() or "companion"
-        lim = max(1, min(200, int(limit)))
-        since = str(since_iso or "").strip()
+        where = ["world_id=?", "role_id=?", "owner_key=?"]
+        params: list[Any] = [world_id, role_id, self.private_owner(role_id)]
+        if statuses:
+            where.append("status IN (" + ",".join("?" for _ in statuses) + ")")
+            params.extend(statuses)
+        else:
+            where.append("status<>'cancelled'")
+        if since_iso:
+            where.append("(planned_depart_at>=? OR (status IN ('departed','arrived') AND "
+                         "(status='departed' OR MAX(activity_ends_at,planned_arrive_at)>?)))")
+            params.extend((since_iso, since_iso))
+        if until_iso:
+            where.append("planned_depart_at<?")
+            params.append(until_iso)
+        order = "planned_depart_at,seq,id"
+        if not statuses:
+            order = (
+                "CASE WHEN status IN ('departed','arrived','planned') THEN 0 ELSE 1 END,"
+                "CASE WHEN status IN ('departed','arrived','planned') THEN planned_depart_at END,"
+                "planned_depart_at DESC,seq,id"
+            )
         with self._lock:
-            if statuses:
-                clean_st = [str(s).strip().lower() for s in statuses if str(s).strip()]
-                placeholders = ",".join("?" for _ in clean_st)
-                if since:
-                    rows = self._conn.execute(
-                        f"""
-                        SELECT * FROM itinerary_legs
-                        WHERE world_id=? AND role_id=? AND status IN ({placeholders})
-                          AND (planned_depart_at >= ? OR planned_arrive_at >= ?)
-                        ORDER BY planned_depart_at ASC, seq ASC
-                        LIMIT ?
-                        """,
-                        (wid, rid, *clean_st, since, since, lim),
-                    ).fetchall()
-                else:
-                    rows = self._conn.execute(
-                        f"""
-                        SELECT * FROM itinerary_legs
-                        WHERE world_id=? AND role_id=? AND status IN ({placeholders})
-                        ORDER BY planned_depart_at ASC, seq ASC
-                        LIMIT ?
-                        """,
-                        (wid, rid, *clean_st, lim),
-                    ).fetchall()
-            elif since:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM (
-                        SELECT * FROM itinerary_legs
-                        WHERE world_id=? AND role_id=? AND status != 'cancelled'
-                          AND (
-                              status IN ('departed', 'arrived', 'planned')
-                              OR planned_depart_at >= ?
-                              OR planned_arrive_at >= ?
-                          )
-                        ORDER BY
-                            CASE WHEN status IN ('departed', 'arrived', 'planned') THEN 0 ELSE 1 END ASC,
-                            planned_depart_at ASC,
-                            seq ASC
-                        LIMIT ?
-                    )
-                    ORDER BY planned_depart_at ASC, seq ASC
-                    """,
-                    (wid, rid, since, since, lim),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM (
-                        SELECT * FROM itinerary_legs
-                        WHERE world_id=? AND role_id=? AND status != 'cancelled'
-                        ORDER BY
-                            CASE WHEN status IN ('departed', 'arrived', 'planned') THEN 0 ELSE 1 END ASC,
-                            CASE WHEN status IN ('departed', 'arrived', 'planned') THEN planned_depart_at ELSE '' END ASC,
-                            planned_depart_at DESC,
-                            seq DESC
-                        LIMIT ?
-                    )
-                    ORDER BY planned_depart_at ASC, seq ASC
-                    """,
-                    (wid, rid, lim),
-                ).fetchall()
-        return [self._row_to_itinerary_leg(r) for r in rows]
+            rows = self._conn.execute(
+                f"SELECT * FROM (SELECT * FROM itinerary_legs WHERE {' AND '.join(where)} "
+                f"ORDER BY {order} LIMIT ?) ORDER BY planned_depart_at,seq,id",
+                [*params, max(1, min(200, int(limit)))],
+            ).fetchall()
+        return [self._row_to_itinerary_leg(row) for row in rows]
 
     def get_itinerary_leg(self, leg_id: str) -> dict[str, Any] | None:
         lid = str(leg_id or "").strip()
@@ -3865,7 +3829,9 @@ class MapStorage:
             return None
         with self._lock:
             row = self._conn.execute("SELECT * FROM itinerary_legs WHERE id=?", (lid,)).fetchone()
-        return self._row_to_itinerary_leg(row) if row is not None else None
+        if row is None or row["owner_key"] != self.private_owner(row["role_id"]):
+            return None
+        return self._row_to_itinerary_leg(row)
 
     def update_itinerary_leg_status(
         self,
@@ -3873,6 +3839,7 @@ class MapStorage:
         status: str,
         *,
         extra_fields: dict[str, Any] | None = None,
+        expected: str = "",
     ) -> dict[str, Any] | None:
         lid = str(leg_id or "").strip()
         if not lid:
@@ -3883,18 +3850,23 @@ class MapStorage:
             return None
         now = utc_now_iso()
         extra = dict(extra_fields or {})
-        allowed_extra = {"planned_arrive_at", "room_id", "title", "detail", "transit_mode", "dwell_minutes"}
+        allowed_extra = {"arrived_at", "planned_arrive_at", "room_id", "title", "detail", "transit_mode", "dwell_minutes"}
+        if st == "arrived":
+            extra.setdefault("arrived_at", now)
         sets = ["status=?", "updated_at=?"]
         vals: list[Any] = [st, now]
         for k, v in extra.items():
             if k in allowed_extra and v is not None:
                 sets.append(f"{k}=?")
                 vals.append(v)
-        vals.append(lid)
-        with self._lock:
-            self._conn.execute(f"UPDATE itinerary_legs SET {', '.join(sets)} WHERE id=?", vals)
-            row = self._conn.execute("SELECT * FROM itinerary_legs WHERE id=?", (lid,)).fetchone()
-        return self._row_to_itinerary_leg(row) if row is not None else None
+        with self.transaction() as conn:
+            current = self.get_itinerary_leg(lid)
+            if not current or (expected and current["status"] != expected):
+                return None
+            if current["status"] in ("cancelled", "skipped", "completed") and current["status"] != st:
+                return None
+            conn.execute(f"UPDATE itinerary_legs SET {', '.join(sets)} WHERE id=?", [*vals, lid])
+            return self.get_itinerary_leg(lid)
 
     def itinerary_revision(self, world_id: str, role_id: str) -> tuple[str, int]:
         """A cancellation claim describes the entire active plan, including rows outside the first page."""
@@ -3905,7 +3877,7 @@ class MapStorage:
         with self._lock:
             rows = self._conn.execute(
                 """SELECT * FROM itinerary_legs WHERE world_id=? AND role_id=?
-                AND status IN ('planned','departed') ORDER BY id""", (world_id, role_id),
+                AND owner_key=? AND status IN ('planned','departed') ORDER BY id""", (world_id, role_id, self.private_owner(role_id)),
             )
             count = 0
             for row in rows:
@@ -3930,18 +3902,18 @@ class MapStorage:
                     """
                     UPDATE itinerary_legs
                     SET status='cancelled', updated_at=?
-                    WHERE id=? AND world_id=? AND role_id=? AND status IN ('planned', 'departed')
+                    WHERE id=? AND world_id=? AND role_id=? AND owner_key=? AND status IN ('planned', 'departed')
                     """,
-                    (now, lid, wid, rid),
+                    (now, lid, wid, rid, self.private_owner(rid)),
                 )
             else:
                 cur = self._conn.execute(
                     """
                     UPDATE itinerary_legs
                     SET status='cancelled', updated_at=?
-                    WHERE world_id=? AND role_id=? AND status IN ('planned', 'departed')
+                    WHERE world_id=? AND role_id=? AND owner_key=? AND status IN ('planned', 'departed')
                     """,
-                    (now, wid, rid),
+                    (now, wid, rid, self.private_owner(rid)),
                 )
             return int(cur.rowcount or 0)
 
@@ -3949,6 +3921,7 @@ class MapStorage:
         self,
         world_id: str,
         role_id: str,
+        *, since_iso: str = "", until_iso: str = "",
     ) -> int:
         """Cancel unfinished ``autonomous_daily`` legs when an authoritative host schedule arrives."""
         now = utc_now_iso()
@@ -3960,10 +3933,10 @@ class MapStorage:
                 UPDATE itinerary_legs
                 SET status='cancelled', updated_at=?
                 WHERE world_id=? AND role_id=?
-                  AND source='autonomous_daily'
-                  AND status IN ('planned', 'departed', 'arrived')
+                  AND source='autonomous_daily' AND owner_key=? AND status='planned'
+                  AND (?='' OR planned_depart_at>=?) AND (?='' OR planned_depart_at<?)
                 """,
-                (now, wid, rid),
+                (now, wid, rid, self.private_owner(rid), since_iso, since_iso, until_iso, until_iso),
             )
             return int(cur.rowcount or 0)
 

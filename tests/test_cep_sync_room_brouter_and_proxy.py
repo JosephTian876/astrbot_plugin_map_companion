@@ -618,6 +618,66 @@ def test_host_weather_freshness_and_city_fallback() -> None:
 # ---------------------------------------------------------------------------
 # 4. SQLite list_itinerary_legs no-truncation fix
 # ---------------------------------------------------------------------------
+def test_calendar_complete_empty_is_scoped_and_replay_safe(tmp_path: Path) -> None:
+    from memory_fixture import private_target
+
+    svc, world, apt, park, _, _ = _make_alpine_service(tmp_path)
+    rid, wid = world.role_id, world.world_id
+    now = datetime(2026, 12, 15, 8, 0, tzinfo=timezone.utc)
+    day = dict(calendar_date="2026-12-15", calendar_timezone="Europe/Zurich", calendar_source="companion",
+               calendar_complete=True, calendar_revision=10)
+    meeting = {"title": "同名活动", "place_id": apt.place_id, "room_id": "study",
+               "start_at": "11:00", "duration_minutes": 35}
+    rows = [meeting, meeting, {**meeting, "room_id": "piano_room"},
+            {**meeting, "start_at": "13:00"}, {**meeting, "id": "outing", "place_id": park.place_id}]
+
+    def commit(items, rev, **changes):
+        return svc.commit_schedule_items(rid, items, calendar={**day, "calendar_revision": rev, **changes}, now_utc=now)
+
+    def plans():
+        return svc.storage.list_itinerary_legs(wid, rid, statuses=("planned",))
+
+    try:
+        svc.attach_hooks(memory_target_fn=private_target("first"))
+        svc.storage.upsert_itinerary_leg({
+            "world_id": wid, "role_id": rid, "id": "manual", "place_id": park.place_id, "source": "user_queue",
+            "planned_depart_at": "2026-12-15T11:10:00+00:00",
+        })
+        confirmed = commit(rows, 10)
+        assert confirmed["accepted"] and confirmed["planned_legs"] == 4 and confirmed["deduplicated"] == 1
+        assert {x["room_id"] for x in confirmed["legs"]} == {"study", "piano_room", ""}
+        assert all(x["activity_ends_at"] > x["planned_depart_at"] for x in confirmed["legs"])
+        assert len(plans()) == 5
+        assert not commit([], 9)["accepted"]
+        assert commit(rows, 10)["reason"] == "duplicate"
+        assert not commit([], 10)["accepted"]
+        assert not commit([], 11, calendar_source="other")["accepted"]
+        assert not commit([], 11, calendar_timezone="invalid")["accepted"]
+        assert not commit([], 11, calendar_complete="true")["accepted"]
+        assert not commit([], 11, calendar_complete=False)["cancelled"]
+        assert not commit([{"id": "truncated", "title": "bad"}], 12)["cancelled"]
+        assert not commit([], 13, calendar_date="2026-12-16")["cancelled"]
+        assert len(plans()) == 5
+        svc.attach_hooks(memory_target_fn=private_target("second"))
+        assert not plans() and not commit([], 20)["cancelled"]
+        assert commit(rows, 21)["planned_legs"] == 4
+        svc.attach_hooks(memory_target_fn=private_target("first"))
+        assert len(plans()) == 5
+        assert commit([], 14)["cancelled"] == 4
+        assert [r["id"] for r in plans()] == ["manual"]
+        assert not commit(rows, 13)["accepted"]
+        svc.attach_hooks(memory_target_fn=private_target("second"))
+        assert len(plans()) == 4
+        gone = commit([{"id": "outing", "status": "cancelled"}], 22, calendar_complete=False)
+        assert gone["cancelled"] == 1 and len(plans()) == 3
+        modified = commit([{**meeting, "id": "outing", "place_id": park.place_id, "start_at": "15:00"}], 23)
+        assert modified["planned_legs"] == 1 and len(plans()) == 1
+        stale = commit([{**meeting, "start_at": "07:00", "minutes": 5}], 24)
+        assert stale["legs"][0]["status"] == "skipped" and not plans()
+    finally:
+        svc.close()
+
+
 def test_list_itinerary_legs_never_truncates_today_or_upcoming_behind_old_history() -> None:
     with tempfile.TemporaryDirectory() as td:
         svc, world, apt, park, _gen, _space = _make_alpine_service(Path(td))
