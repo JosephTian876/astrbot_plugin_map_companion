@@ -483,6 +483,51 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         assert (await self.client.get(photo_url, headers={"If-None-Match": etags[photo_url]})).status == 404
         assert (await self.client.get(photo_data)).status == 404
 
+    async def test_open_timeout_is_unconfirmed_and_gzip_quality_is_honored(self) -> None:
+        import gzip
+        import threading
+        from transport.http_core import DASHBOARD, STANDALONE, NeutralRequest
+
+        assert not NeutralRequest(transport=STANDALONE).accepts_gzip()
+        assert not NeutralRequest(transport=DASHBOARD, headers={"Accept-Encoding": "gzip"}).accepts_gzip()
+
+        release = threading.Event()
+        calls = []
+        def slow_open(url):
+            calls.append(url)
+            release.wait(3)
+            return True
+
+        self.web._browser_opener = slow_open
+        requests = [asyncio.create_task(self.client.post("/api/ui/open-browser")) for _ in range(2)]
+        try:
+            await asyncio.sleep(0.04)
+            assert not any(task.done() for task in requests)
+            responses = await asyncio.gather(*requests)
+            for response in responses:
+                state = await response.json()
+                assert not state["opened"] and state["reason"] == "unconfirmed"
+            assert len(calls) == 1
+        finally:
+            release.set()
+        for path in ("/api/state", "/js/indoor-catalog.js"):
+            for header, compressed in (("gzip;q=0,*;q=1", False), ("x-gzip-test", False),
+                                       ("gzip; q=0.2, identity;q=1", False), ("gzip;q=1", True), ("*", True)):
+                reply = await self.client.get(path, headers={"Accept-Encoding": header}, auto_decompress=False)
+                body = await reply.read()
+                assert reply.status == 200 and ("gzip" == reply.headers.get("Content-Encoding")) == compressed
+                assert "Accept-Encoding" in reply.headers.get("Vary", "")
+                raw = gzip.decompress(body) if compressed else body
+                if path == "/api/state":
+                    assert json.loads(raw)["status"] == "ok"
+                else:
+                    assert raw.decode("utf-8")
+                validate = await self.client.get(path, headers={
+                    "Accept-Encoding": header, "If-None-Match": reply.headers["ETag"],
+                })
+                assert validate.status == 304
+                assert "Accept-Encoding" in validate.headers.get("Vary", "")
+
     async def test_private_media_events_replay_and_album_mutations_are_scoped(self) -> None:
         svc = self.svc
         role, world, _, place = svc.resolve_active_context()

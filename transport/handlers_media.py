@@ -348,7 +348,7 @@ async def h_ui_open_browser(ctx: RouterContext, req: NeutralRequest) -> HttpResu
     target_url = f"http://127.0.0.1:{port}/"
     # Dashboard legacy never passed the server's injected opener.
     opener = None if req.is_dashboard else getattr(ctx.server, "_browser_opener", None)
-    res = open_local_url_safely(target_url, opener=opener)
+    res = await asyncio.to_thread(open_local_url_safely, target_url, opener=opener)
     return json_result({"status": "ok", **res, "data": res}, 200)
 
 

@@ -1166,7 +1166,7 @@ async def tile_proxy(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         vary_hdr = (
             "Accept-Encoding, X-Forwarded-Prefix, X-Forwarded-Host, X-Forwarded-Proto"
             if tilejson_rewritten
-            else None
+            else "Accept-Encoding" if _is_gzip(payload) or (len(payload) > 8192 and not clean_ctype.startswith("image/")) else None
         )
         if req.if_none_match(etag):
             hdrs_304 = {"ETag": etag, "Cache-Control": cache_ctrl}
@@ -1177,21 +1177,17 @@ async def tile_proxy(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         if vary_hdr:
             headers["Vary"] = vary_hdr
         body = payload
-        accept_enc = (req.header("Accept-Encoding") or "").lower()
+        accepts_gzip = req.accepts_gzip()
         if _is_gzip(payload):
-            if "gzip" in accept_enc:
+            if accepts_gzip:
                 headers["Content-Encoding"] = "gzip"
-                if "Vary" not in headers:
-                    headers["Vary"] = "Accept-Encoding"
             else:
                 body = await asyncio.to_thread(
                     decompress_gzip_bounded, payload, MAX_PROXY_DECOMPRESSED_BYTES
                 )
-        elif "gzip" in accept_enc and len(payload) > 8192 and not clean_ctype.startswith("image/"):
+        elif accepts_gzip and len(payload) > 8192 and not clean_ctype.startswith("image/"):
             body = await asyncio.to_thread(gzip.compress, payload, 4)
             headers["Content-Encoding"] = "gzip"
-            if "Vary" not in headers:
-                headers["Vary"] = "Accept-Encoding"
         return binary(body, clean_ctype, headers=headers)
     except PermissionError as exc:
         return err(str(exc), 403)

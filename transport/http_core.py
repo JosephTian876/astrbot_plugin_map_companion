@@ -143,7 +143,7 @@ class NeutralRequest:
         headers: Mapping[str, Any] | None = None,
         content_type: str = "",
         is_multipart: bool = False,
-        json_loader: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        json_loader: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
         body_loader: Callable[[], Awaitable[bytes]] | None = None,
         multipart_loader: MultipartLoader | None = None,
         remote: str = "",
@@ -242,8 +242,24 @@ class NeutralRequest:
     def accepts_gzip(self) -> bool:
         if not self.is_standalone:
             return False
-        ae = (self.header("Accept-Encoding") or "").lower()
-        return "gzip" in ae
+        weights: dict[str, float] = {}
+        for part in (self.header("Accept-Encoding") or "").lower().split(","):
+            name, *parameters = (item.strip() for item in part.split(";"))
+            if name not in ("gzip", "identity", "*"):
+                continue
+            weight = 1.0
+            for parameter in parameters:
+                key, sep, raw = parameter.partition("=")
+                if key.strip() != "q":
+                    continue
+                try:
+                    q = float(raw) if sep else 0.0
+                except ValueError:
+                    q = 0.0
+                weight = min(weight, q if 0 <= q <= 1 else 0.0)
+            weights[name] = min(weights.get(name, 1.0), weight)
+        gzip_weight = weights.get("gzip", weights.get("*", 0.0))
+        return gzip_weight > 0 and gzip_weight >= weights.get("identity", 0.0)
 
     # ------------------------------------------------------------ Bodies
     async def json(self, *, require_object: bool = False) -> dict[str, Any]:
