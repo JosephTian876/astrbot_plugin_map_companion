@@ -104,6 +104,12 @@ def _strip_bilingual_paren(text: str) -> str:
     return re.sub(r"\s*[\(（][^)）]*[\)）]\s*", "", str(text or "")).strip()
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS client_scope_key (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    salt BLOB NOT NULL
+);
+INSERT OR IGNORE INTO client_scope_key(singleton,salt) VALUES(1,randomblob(32));
+
 CREATE TABLE IF NOT EXISTS world_presence_history (
     role_id TEXT NOT NULL,
     world_id TEXT NOT NULL,
@@ -878,6 +884,7 @@ class MapStorage:
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._migrate_private_owners()
             self._conn.executescript(SCHEMA_SQL)
+            self.client_scope_salt = self._conn.execute("SELECT salt FROM client_scope_key WHERE singleton=1").fetchone()[0]
             self._migrate_v2_columns()
             self._migrate_role_scoping()
             self._migrate_legacy_commute_album_titles_locked()

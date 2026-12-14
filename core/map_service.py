@@ -8,6 +8,8 @@ imports any AstrBot SDK module.
 from __future__ import annotations
 
 import asyncio
+import hmac
+import json
 import re
 import threading
 import weakref
@@ -392,6 +394,15 @@ class MapCompanionService(
     def private_owner(self, role_id: str | None = None) -> str | None:
         role = role_id or current_scope()[1] or self._primary_role_id()
         return record_owner(self.memory_target(role), role)
+
+    def client_scope(self, role_id: str) -> str:
+        """Opaque browser storage namespace independent of the selected world."""
+        target = self.memory_target(role_id)
+        owner = record_owner(target, role_id)
+        if not owner or not target or target.get("scope") == "group":
+            return ""
+        fields = [owner, role_id, target.get("authorization_version") or ""]
+        return hmac.digest(self.storage.client_scope_salt, json.dumps(fields).encode(), "sha256").hex()
 
     def attach_hooks(
         self,

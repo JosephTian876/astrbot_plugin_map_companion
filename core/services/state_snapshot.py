@@ -741,6 +741,7 @@ class StateSnapshotMixin(MapServiceBase):
             permissions = binding.pop("permissions", None)
             role_activities = binding.pop("activities", [])
             return {
+                "client_scope": "" if is_group else self.client_scope(rid),
                 "transfer_version": 0 if is_group else 1,
                 "edit_version": 0 if is_group else 1,
                 "media_version": 0 if is_group else 1,
@@ -879,6 +880,7 @@ class StateSnapshotMixin(MapServiceBase):
             permissions = binding.pop("permissions", None)
             role_activities = binding.pop("activities", [])
             return {
+                "client_scope": "" if is_group else self.client_scope(rid),
                 "world": public_world(world.to_dict()) if is_group else world.to_dict(),
                 "places": [public_place(p) for p in places_payload] if is_group else places_payload,
                 "wishlist": wishlist_items,

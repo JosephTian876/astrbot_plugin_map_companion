@@ -483,6 +483,24 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         assert (await self.client.get(photo_url, headers={"If-None-Match": etags[photo_url]})).status == 404
         assert (await self.client.get(photo_data)).status == 404
 
+    async def test_client_scope_is_stable_only_for_the_same_grant_and_role(self) -> None:
+        role, _, _, _ = self.svc.resolve_active_context()
+        values = {"authorization_version": "generation-one", "account_id": "synthetic-account", "window_id": "a"}
+        self.svc.attach_hooks(memory_target_fn=lambda **kw: {**private_target("first")(**kw), **values})
+        first = (await (await self.client.get("/api/bootstrap")).json())["data"]["client_scope"]
+        self.assertRegex(first, r"^[a-f0-9]{64}$")
+        self.assertEqual(first, (await (await self.client.get("/api/state")).json())["data"]["client_scope"])
+        self.assertEqual((await self.svc.get_state(scope="group"))["client_scope"], "")
+        self.assertNotEqual(self.svc.client_scope("another"), first)
+        values["window_id"] = "b"
+        self.assertNotEqual(self.svc.client_scope(role), first)
+        values.update(window_id="a", authorization_version="generation-two")
+        self.assertNotEqual(self.svc.client_scope(role), first)
+        values["authorization_version"] = "generation-one"
+        self.assertEqual(self.svc.client_scope(role), first)
+        self.svc.attach_hooks(memory_target_fn=lambda **kw: {})
+        self.assertEqual(self.svc.client_scope(role), "")
+
     async def test_user_photo_confirmation_replays_without_a_second_image_or_caption_change(self) -> None:
         role, world, _, place = self.svc.resolve_active_context()
         self.svc.attach_hooks(memory_target_fn=private_target("window_a"))
