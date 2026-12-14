@@ -444,13 +444,15 @@ async def test_world_context_writer_standalone_dedup_and_all_four_llm_tools():
             assert "distance_km" not in req_grp.system_prompt
 
             # Auto-skip (ZERO double-injection!) when private_companion bridge IS active!
-            plugin.companion_bridge._registration_id = "reg_active_mock"
-            plugin.companion_bridge._host_api = SimpleNamespace()
+            registered = SimpleNamespace(
+                register_world_provider=lambda plugin_id, **kw: "reg_active_mock",
+                unregister_world_provider=lambda reg_id: reg_id == "reg_active_mock",
+            )
+            assert plugin.companion_bridge.try_register(host_api=registered)
             req_dedup = SimpleNamespace(system_prompt="Base prompt.")
             await plugin.on_llm_request_ambient_world(priv_ev, req_dedup)
             assert req_dedup.system_prompt == "Base prompt."
-            plugin.companion_bridge._registration_id = None
-            plugin.companion_bridge._host_api = None
+            assert plugin.companion_bridge.unregister()
 
             # Tool 1: map_look_around -> returns CallToolResult(content=[TextContent, ImageContent])
             res_img = await plugin.map_look_around(priv_ev, target="room", include_image=True)
