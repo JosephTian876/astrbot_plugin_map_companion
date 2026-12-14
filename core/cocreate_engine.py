@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS cocreate_state (
 );
 
 CREATE TABLE IF NOT EXISTS cocreate_proposals (
+    owner_key TEXT NOT NULL DEFAULT '',
     proposal_id TEXT PRIMARY KEY,
     world_id TEXT NOT NULL,
     domain TEXT NOT NULL,
@@ -299,6 +300,22 @@ def _validate_unique_ids(state: Mapping[str, Any]) -> None:
                 raise ValueError("约定清单中的条目编号必须唯一。")
 
 
+def _bundle_items(patch: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    if "patches" in patch and "operations" in patch:
+        raise ValueError("组合提案只能提供一份操作列表。")
+    items = patch.get("patches", patch.get("operations", []))
+    if not isinstance(items, list):
+        raise ValueError("组合提案必须包含操作列表。")
+    items = list(items)
+    if "theme" in patch:
+        if not isinstance(patch["theme"], Mapping) or any(
+            isinstance(row, Mapping) and row.get("domain") in ("theme", "theme_overlay") for row in items
+        ):
+            raise ValueError("组合提案的主题不明确。")
+        items.append({"domain": "theme", "patch": patch["theme"]})
+    return items
+
+
 def apply_cocreate_patch(
     base_state: Mapping[str, Any],
     domain: str,
@@ -318,7 +335,7 @@ def apply_cocreate_patch(
     meta: dict[str, Any] = {}
 
     if dom == "bundle":
-        items = patch.get("patches")
+        items = _bundle_items(patch)
         if not isinstance(items, list) or not items:
             raise ValueError("bundle 领域必须包含非空 patches 数组。")
         if len(items) > 8:
@@ -535,12 +552,15 @@ class CoCreateEngine:
         with self.storage._lock:
             conn = self.storage._conn
             conn.executescript(_COCREATE_SCHEMA_SQL)
+            fields = {row[1] for row in conn.execute("PRAGMA table_info(cocreate_proposals)")}
+            if "owner_key" not in fields:
+                conn.execute("ALTER TABLE cocreate_proposals ADD COLUMN owner_key TEXT NOT NULL DEFAULT ''")
             conn.commit()
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         if callable(self._broadcast_fn):
             try:
-                self._broadcast_fn(event_type, payload)
+                self.storage.after_commit(lambda: self._broadcast_fn(event_type, payload))
             except Exception as exc:
                 diagnostics.logger.debug("CoCreate broadcast %s skipped: %s", event_type, type(exc).__name__)
 
@@ -577,21 +597,34 @@ class CoCreateEngine:
         with self.storage._lock:
             return self._get_state_locked(self.storage._conn, world_id)
 
-    def list_proposals(self, world_id: str, *, status: str = "pending", limit: int = 20) -> list[dict[str, Any]]:
+    def _proposal_owner(self, world_id: str) -> str:
+        world = self.storage.get_world(world_id)
+        if not world:
+            raise ValueError("目标世界不可用。")
+        owner = self.storage.private_owner(world.role_id)
+        if not owner:
+            raise ValueError("当前窗口没有访问此提案的权限。")
+        return owner
+
+    def list_proposals(
+        self, world_id: str, *, status: str = "pending", limit: int = 20, proposal_id: str = "",
+    ) -> list[dict[str, Any]]:
         wid = str(world_id or "").strip()
         st = str(status or "pending").strip().lower()
         with self.storage._lock:
             conn = self.storage._conn
-            if st == "all":
-                rows = conn.execute(
-                    "SELECT * FROM cocreate_proposals WHERE world_id = ? ORDER BY created_at DESC LIMIT ?",
-                    (wid, max(1, min(50, int(limit)))),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM cocreate_proposals WHERE world_id = ? AND status = ? ORDER BY created_at DESC LIMIT ?",
-                    (wid, st, max(1, min(50, int(limit)))),
-                ).fetchall()
+            filters = ["world_id=?", "owner_key=?"]
+            params = [wid, self._proposal_owner(wid)]
+            if proposal_id:
+                filters.append("proposal_id=?")
+                params.append(proposal_id)
+            elif st != "all":
+                filters.append("status=?")
+                params.append(st)
+            rows = conn.execute(
+                f"SELECT * FROM cocreate_proposals WHERE {' AND '.join(filters)} ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (*params, max(1, min(50, int(limit)))),
+            ).fetchall()
         return [self._row_to_proposal(r) for r in rows]
 
     @staticmethod
@@ -765,10 +798,11 @@ class CoCreateEngine:
                 now_iso = utc_now_iso()
                 conn.execute(
                     "INSERT INTO cocreate_proposals "
-                    "(proposal_id, world_id, domain, base_rev, actor, title, summary, narration, "
+                    "(owner_key, proposal_id, world_id, domain, base_rev, actor, title, summary, narration, "
                     " patch_json, preview_state_json, wcag_json, status, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
                     (
+                        self._proposal_owner(world_id),
                         prop_id,
                         world_id,
                         dom,
@@ -878,11 +912,14 @@ class CoCreateEngine:
                 "SELECT * FROM cocreate_proposals WHERE proposal_id = ?",
                 (str(proposal_id or "").strip(),),
             ).fetchone()
-            if row is None or (world_id and row["world_id"] != world_id):
+            if (row is None or (world_id and row["world_id"] != world_id)
+                    or row["owner_key"] != self._proposal_owner(row["world_id"])):
                 raise ValueError("未找到当前世界的共创提案。")
             prop = self._row_to_proposal(row)
             if prop["status"] != "pending":
                 return {"ok": True, "already_decided": True, "proposal": prop, "decision": prop["status"]}
+            if expected_rev is not None and expected_rev != prop["base_rev"]:
+                return {"ok": False, "conflict": True, "message": "提案基准版本已变化，请重新预览。"}
 
             now_iso = utc_now_iso()
             if dec in ("reject", "rejected", "discard"):
@@ -914,7 +951,13 @@ class CoCreateEngine:
                 _validate_unique_ids(next_state)
                 summary_txt = prop["summary"]
                 if dec == "approve_softened":
-                    if prop["domain"] not in ("theme", "theme_overlay") or not next_state.get("theme_overlay"):
+                    themed = prop["domain"] in ("theme", "theme_overlay")
+                    if prop["domain"] == "bundle":
+                        themed = any(
+                            str(item.get("domain") or "").lower() in ("theme", "theme_overlay")
+                            for item in _bundle_items(prop["patch"]) if isinstance(item, Mapping)
+                        )
+                    if not themed or not next_state.get("theme_overlay"):
                         raise ValueError("只有主题提案可以柔化后采用。")
                     next_state["theme_overlay"] = soften_theme_overlay(next_state["theme_overlay"])
                     summary_txt = "柔化后采用 · " + summary_txt
@@ -983,6 +1026,7 @@ class CoCreateEngine:
         target_rev: int,
         *,
         scope: str = "private",
+        base_rev: int | None = None,
     ) -> dict[str, Any]:
         """Losslessly restore the world co-creation state to ``target_rev`` (recording a new ledger rev)."""
         if str(scope or "private").strip().lower() == "group":
@@ -991,6 +1035,8 @@ class CoCreateEngine:
         t_rev = int(target_rev)
         with self.storage.transaction() as conn:
             cur = self._get_state_locked(conn, world_id)
+            if base_rev is not None and base_rev != cur["rev"]:
+                return {"ok": False, "conflict": True, "current_rev": cur["rev"], "message": "当前版本已变化，请重新确认。"}
             if t_rev == 1:
                 row = conn.execute(
                     "SELECT before_state_json FROM cocreate_ledger WHERE world_id = ? AND prev_rev = 1 ORDER BY id ASC LIMIT 1",

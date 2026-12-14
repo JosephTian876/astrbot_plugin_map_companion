@@ -415,7 +415,10 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         ttl_seconds: float = 300.0,
     ) -> bool:
         rid, world, _, _ = self.resolve_active_context(role_id=role_id, world_id=world_id)
-        key = (current_scope()[0], rid, world.world_id)
+        owner = self.private_owner(rid)
+        if not owner:
+            raise ValueError("窗口身份不可用。")
+        key = (owner, rid, world.world_id)
         if active is True:
             seconds = float(ttl_seconds)
             if not 10.0 <= seconds <= 3600.0:
@@ -443,7 +446,7 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         return msg
 
     def is_cobuild_session_active(self, role_id: str, world_id: str) -> bool:
-        expires = self._active_cobuild_sessions.get((current_scope()[0], role_id, world_id), 0.0)
+        expires = self._active_cobuild_sessions.get((self.private_owner(role_id), role_id, world_id), 0.0)
         return expires > time.monotonic()
 
     def _resolve_target_indoor_space(

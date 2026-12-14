@@ -879,6 +879,52 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
         svc.close()
 
 
+def test_reviewed_world_claim_softens_only_the_theme_and_guards_rollback(tmp_path: Path) -> None:
+    from core.services.role_scope import bind_memory_target
+    from memory_fixture import private_target
+
+    svc = _make_service(tmp_path)
+    try:
+        rid, world, _, _ = svc.resolve_active_context()
+        _, other, _, _ = svc.resolve_active_context("other")
+        target = dict(role_id=rid, world_id=world.world_id)
+        theme = {"name": "暖茶", "base_theme": "dusk", "tokens": {"--mc-accent": "#c06238"}}
+        reviewed = {"theme": theme, "operations": [{"domain": "sticky", "patch": {"text": "only once"}}]}
+        with bind_memory_target(private_target("owner")(role_id=rid)):
+            svc.set_cocreate_session_active(**target, active=True)
+            first = svc.submit_cocreate_draft(**target, domain="bundle", actor="bot", patch=reviewed, base_rev=1)
+            proposal = first["proposal"]
+            pid = proposal["proposal_id"]
+            for i in range(22):
+                svc.submit_cocreate_draft(**target, domain="theme", actor="bot", patch={**theme, "name": str(i)})
+            assert pid not in {row["proposal_id"] for row in svc.list_cocreate_proposals(**target)["proposals"]}
+            exact = svc.list_cocreate_proposals(**target, proposal_id=pid)["proposals"]
+            assert len(exact) == 1 and exact[0]["proposal_id"] == pid
+            with pytest.raises(ValueError):
+                svc.decide_cocreate_proposal(role_id=rid, world_id=other.world_id, proposal_id=pid, decision="approve")
+            with pytest.raises(ValueError):
+                svc.rollback_cocreate_revision(role_id=rid, world_id=other.world_id, target_rev=1, base_rev=1)
+        with bind_memory_target(private_target("another")(role_id=rid)):
+            assert not svc.is_cobuild_session_active(rid, world.world_id)
+            assert not svc.list_cocreate_proposals(**target, proposal_id=pid)["proposals"]
+            with pytest.raises(ValueError):
+                svc.decide_cocreate_proposal(**target, proposal_id=pid, decision="reject")
+        with bind_memory_target(private_target("owner")(role_id=rid)):
+            accepted = svc.decide_cocreate_proposal(**target, proposal_id=pid, decision="approve_softened",
+                                                      base_rev=1, expected_rev=1)
+            assert accepted["decision"] == "approved"
+            assert accepted["state"]["sticky_notes"] == proposal["preview_state"]["sticky_notes"]
+            repeated = svc.decide_cocreate_proposal(**target, proposal_id=pid, decision="reject", expected_rev=1)
+            assert repeated["already_decided"] and repeated["decision"] == "approved"
+            stale = svc.rollback_cocreate_revision(**target, target_rev=1, base_rev=1)
+            assert stale["conflict"] and svc.get_cocreate_overview(**target)["rev"] == 2
+            restored = svc.rollback_cocreate_revision(**target, target_rev=1, base_rev=2)
+            assert restored["rev"] == 3
+            assert svc.rollback_cocreate_revision(**target, target_rev=1, base_rev=2)["conflict"]
+    finally:
+        svc.close()
+
+
 def test_frozen_bundle_atomic_ledger_and_owner_assigned_notes(tmp_path: Path) -> None:
     svc = _make_service(tmp_path)
     try:

@@ -821,6 +821,7 @@ class MapStorage:
         self.tile_cache_max_mb = max(8, int(tile_cache_max_mb))
         self._lock = threading.RLock()
         self._tx_depth: int = 0
+        self._commit_listeners: list[Callable[[], None]] = []
         self._write_revision: int = 1
         self._last_maintenance_ts: float = time.monotonic()
         self._tile_cache_bytes: int | None = None
@@ -897,12 +898,15 @@ class MapStorage:
             outer = self._tx_depth == 0
             if outer:
                 self._conn.execute("BEGIN IMMEDIATE;")
+            checkpoint = len(self._commit_listeners)
             self._tx_depth += 1
             try:
                 yield self._conn
                 if outer:
                     self._conn.execute("COMMIT;")
+                    listeners, self._commit_listeners = self._commit_listeners, []
             except BaseException:
+                del self._commit_listeners[checkpoint:]
                 if outer:
                     try:
                         self._conn.execute("ROLLBACK;")
@@ -911,6 +915,20 @@ class MapStorage:
                 raise
             finally:
                 self._tx_depth -= 1
+        if outer:
+            for notify in listeners:
+                try:
+                    notify()
+                except Exception as exc:
+                    diagnostics.logger.warning("Map notification unavailable: %s", type(exc).__name__)
+
+    def after_commit(self, notify: Callable[[], None]) -> None:
+        """Only notify observers after the surrounding durable change is visible."""
+        with self._lock:
+            if self._tx_depth:
+                self._commit_listeners.append(notify)
+                return
+        notify()
 
     def _tuning_connections(self):
         yield "sqlite_conn", self._conn, self._lock

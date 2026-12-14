@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Mapping
+from contextlib import contextmanager
 from typing import Any
 
 from ..cocreate_engine import CoCreateEngine, get_topic_guide
@@ -46,57 +47,72 @@ class CoCreateServiceMixin:
     def get_cocreate_guide(self, topic: str = "overview") -> dict[str, Any]:
         return get_topic_guide(topic)
 
+    @contextmanager
+    def _cocreate_world(self, role_id: str | None, world_id: str | None, *, private: bool = True):
+        """Resolve a single active world under the same lock as the revision check and commit."""
+        rid = self.resolve_canonical_role_id(role_id or self._scoped_role_id())
+        owner = self.private_owner(rid) if private else None
+        with self.storage.transaction():
+            pos = self.storage.get_presence(rid)
+            world = self.storage.get_world(pos.world_id) if pos else None
+            if not world or world.role_id != rid or (world_id and world.world_id != world_id):
+                raise ValueError("当前角色或世界已切换，请刷新后重试。")
+            if private and (not owner or self.private_owner(rid) != owner):
+                raise ValueError("窗口身份已变化，请重新确认。")
+            yield rid, world
+
     @role_scoped
     def get_cocreate_overview(
         self,
         *,
         scope: str = "private",
         role_id: str | None = None,
+        world_id: str | None = None,
     ) -> dict[str, Any]:
-        rid, world, _, _ = self.resolve_active_context(role_id=role_id)
-        is_group = str(scope or "private").strip().lower() == "group"
-        cur = self.cocreate.get_state(world.world_id)
-        if is_group:
-            # Group scope sees only safe public theme/atmosphere; zero private sticky notes/proposals/ledger
+        with self._cocreate_world(role_id, world_id, private=scope == "private") as (rid, world):
+            is_group = str(scope or "private").strip().lower() == "group"
+            cur = self.cocreate.get_state(world.world_id)
+            if is_group:
+                # Group scope sees only safe public theme/atmosphere; zero private sticky notes/proposals/ledger
+                return {
+                    "world_id": world.world_id,
+                    "rev": cur["rev"],
+                    "scope": "group",
+                    "session_active": False,
+                    "state": {
+                        "theme_overlay": cur["state"].get("theme_overlay") or {},
+                        "atmosphere": cur["state"].get("atmosphere") or {},
+                        "sticky_notes": [],
+                        "story_routes": [],
+                        "widgets": [],
+                        "rules": [],
+                    },
+                    "proposals": [],
+                    "ledger": [],
+                    "mcp_enabled": False,
+                }
             return {
                 "world_id": world.world_id,
+                "world_name": world.name,
                 "rev": cur["rev"],
-                "scope": "group",
-                "session_active": False,
-                "state": {
-                    "theme_overlay": cur["state"].get("theme_overlay") or {},
-                    "atmosphere": cur["state"].get("atmosphere") or {},
-                    "sticky_notes": [],
-                    "story_routes": [],
-                    "widgets": [],
-                    "rules": [],
+                "scope": "private",
+                "session_active": self.is_cobuild_session_active(rid, world.world_id),
+                "state": cur["state"],
+                "proposals": self.cocreate.list_proposals(world.world_id, status="pending"),
+                "ledger": self.cocreate.list_ledger(world.world_id, limit=20),
+                "widget_catalog": WIDGET_CATALOG,
+                "limits": {
+                    "max_widgets": MAX_WIDGETS_PER_WORLD,
+                    "max_rules": MAX_RULES_PER_WORLD,
+                    "min_rule_cooldown_minutes": MIN_RULE_COOLDOWN_MINUTES,
                 },
-                "proposals": [],
-                "ledger": [],
-                "mcp_enabled": False,
+                "allowed_theme_tokens": sorted(ALLOWED_THEME_TOKENS),
+                "allowed_particles": sorted(ALLOWED_PARTICLE_KINDS),
+                "allowed_soundscape_tracks": sorted(ALLOWED_SOUNDSCAPE_TRACKS),
+                "allowed_triggers": sorted(ALLOWED_TRIGGERS),
+                "allowed_actions": sorted(ALLOWED_ACTIONS),
+                "mcp_enabled": bool(self.config.get("enable_mcp_server", False)),
             }
-        return {
-            "world_id": world.world_id,
-            "world_name": world.name,
-            "rev": cur["rev"],
-            "scope": "private",
-            "session_active": self.is_cobuild_session_active(rid, world.world_id),
-            "state": cur["state"],
-            "proposals": self.cocreate.list_proposals(world.world_id, status="pending"),
-            "ledger": self.cocreate.list_ledger(world.world_id, limit=20),
-            "widget_catalog": WIDGET_CATALOG,
-            "limits": {
-                "max_widgets": MAX_WIDGETS_PER_WORLD,
-                "max_rules": MAX_RULES_PER_WORLD,
-                "min_rule_cooldown_minutes": MIN_RULE_COOLDOWN_MINUTES,
-            },
-            "allowed_theme_tokens": sorted(ALLOWED_THEME_TOKENS),
-            "allowed_particles": sorted(ALLOWED_PARTICLE_KINDS),
-            "allowed_soundscape_tracks": sorted(ALLOWED_SOUNDSCAPE_TRACKS),
-            "allowed_triggers": sorted(ALLOWED_TRIGGERS),
-            "allowed_actions": sorted(ALLOWED_ACTIONS),
-            "mcp_enabled": bool(self.config.get("enable_mcp_server", False)),
-        }
 
     @role_scoped
     def set_cocreate_session_active(
@@ -105,30 +121,31 @@ class CoCreateServiceMixin:
         active: bool = True,
         ttl_seconds: float = 300.0,
         role_id: str | None = None,
+        world_id: str | None = None,
     ) -> dict[str, Any]:
-        rid, world, _, _ = self.resolve_active_context(role_id=role_id)
-        if type(active) is not bool:
-            raise ValueError("请明确开启或结束一起布置。")
-        ok_flag = self.mark_cobuild_session_active(
-            role_id=rid,
-            world_id=world.world_id,
-            active=active,
-            ttl_seconds=ttl_seconds,
-        )
-        self.record_room_interaction(
-            role_id=rid,
-            world_id=world.world_id,
-            kind="cobuild_session_start" if active else "cobuild_session_end",
-            detail="用户开启了「一起布置」双人实时共创模式" if active else "用户结束了双人实时共创模式",
-            actor="user",
-        )
-        payload = {
-            "world_id": world.world_id,
-            "active": bool(active),
-            "ttl_seconds": float(ttl_seconds) if active else 0.0,
-        }
-        self._schedule_broadcast("cocreate_session_changed", payload)
-        return {"ok": ok_flag, **payload}
+        with self._cocreate_world(role_id, world_id) as (rid, world):
+            if type(active) is not bool:
+                raise ValueError("请明确开启或结束一起布置。")
+            ok_flag = self.mark_cobuild_session_active(
+                role_id=rid,
+                world_id=world.world_id,
+                active=active,
+                ttl_seconds=ttl_seconds,
+            )
+            self.record_room_interaction(
+                role_id=rid,
+                world_id=world.world_id,
+                kind="cobuild_session_start" if active else "cobuild_session_end",
+                detail="用户开启了「一起布置」双人实时共创模式" if active else "用户结束了双人实时共创模式",
+                actor="user",
+            )
+            payload = {
+                "world_id": world.world_id,
+                "active": bool(active),
+                "ttl_seconds": float(ttl_seconds) if active else 0.0,
+            }
+            self._schedule_broadcast("cocreate_session_changed", payload)
+            return {"ok": ok_flag, **payload}
 
     @role_scoped
     def preview_cocreate_ephemeral(
@@ -138,9 +155,13 @@ class CoCreateServiceMixin:
         patch: Mapping[str, Any],
         actor: str = "user",
         role_id: str | None = None,
+        world_id: str | None = None,
+        base_rev: int | None = None,
     ) -> dict[str, Any]:
-        _, world, _, _ = self.resolve_active_context(role_id=role_id)
-        return self.cocreate.preview_ephemeral(world.world_id, domain, patch, actor=actor)
+        with self._cocreate_world(role_id, world_id) as (rid, world):
+            if base_rev is not None and base_rev != self.cocreate.get_state(world.world_id)["rev"]:
+                raise ValueError("共创版本已变化，请重新预览。")
+            return self.cocreate.preview_ephemeral(world.world_id, domain, patch, actor=actor)
 
     @role_scoped
     def submit_cocreate_draft(
@@ -155,34 +176,37 @@ class CoCreateServiceMixin:
         user_approved: bool = False,
         scope: str = "private",
         role_id: str | None = None,
+        world_id: str | None = None,
     ) -> dict[str, Any]:
-        rid, world, _, _ = self.resolve_active_context(role_id=role_id)
-        return self.cocreate.submit_draft(
-            world.world_id,
-            domain,
-            patch,
-            actor=actor,
-            base_rev=base_rev,
-            title=title,
-            narration=narration,
-            user_approved=actor == "user" and user_approved is True,
-            scope=scope,
-            active_session=self.is_cobuild_session_active(rid, world.world_id),
-        )
+        with self._cocreate_world(role_id, world_id) as (rid, world):
+            return self.cocreate.submit_draft(
+                world.world_id,
+                domain,
+                patch,
+                actor=actor,
+                base_rev=base_rev,
+                title=title,
+                narration=narration,
+                user_approved=actor == "user" and user_approved is True,
+                scope=scope,
+                active_session=self.is_cobuild_session_active(rid, world.world_id),
+            )
 
     @role_scoped
     def list_cocreate_proposals(
         self,
         *,
+        proposal_id: str = "",
         status: str = "pending",
         scope: str = "private",
         role_id: str | None = None,
+        world_id: str | None = None,
     ) -> dict[str, Any]:
-        if str(scope or "private").strip().lower() == "group":
-            return {"proposals": [], "count": 0}
-        _, world, _, _ = self.resolve_active_context(role_id=role_id)
-        items = self.cocreate.list_proposals(world.world_id, status=status)
-        return {"world_id": world.world_id, "status": status, "proposals": items, "count": len(items)}
+        with self._cocreate_world(role_id, world_id, private=scope == "private") as (rid, world):
+            if str(scope or "private").strip().lower() == "group":
+                return {"proposals": [], "count": 0}
+            items = self.cocreate.list_proposals(world.world_id, status=status, proposal_id=proposal_id)
+            return {"world_id": world.world_id, "status": status, "proposals": items, "count": len(items)}
 
     def decide_cocreate_proposal(
         self,
@@ -192,25 +216,30 @@ class CoCreateServiceMixin:
         expected_rev: int | None = None,
         scope: str = "private",
         role_id: str | None = None,
+        world_id: str | None = None,
+        base_rev: int | None = None,
     ) -> dict[str, Any]:
-        rid = self.resolve_canonical_role_id(role_id or self._scoped_role_id())
-        position = self.storage.get_presence(rid)
-        if not position:
-            raise ValueError("当前角色没有活动世界。")
-        return self.cocreate.decide_proposal(
-            proposal_id,
-            decision,
-            expected_rev=expected_rev,
-            scope=scope,
-            world_id=position.world_id,
-        )
+        with self._cocreate_world(role_id, world_id) as (rid, world):
+            if base_rev is not None and expected_rev is not None and base_rev != expected_rev:
+                raise ValueError("提案版本不一致。")
+            expected_rev = expected_rev if expected_rev is not None else base_rev
+            return self.cocreate.decide_proposal(
+                proposal_id,
+                decision,
+                expected_rev=expected_rev,
+                scope=scope,
+                world_id=world.world_id,
+            )
 
     @role_scoped
-    def list_cocreate_ledger(self, *, limit: int = 25, role_id: str | None = None) -> dict[str, Any]:
-        _, world, _, _ = self.resolve_active_context(role_id=role_id)
-        items = self.cocreate.list_ledger(world.world_id, limit=limit)
-        cur = self.cocreate.get_state(world.world_id)
-        return {"world_id": world.world_id, "rev": cur["rev"], "ledger": items, "count": len(items)}
+    def list_cocreate_ledger(
+        self, *, limit: int = 25, role_id: str | None = None,
+        world_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._cocreate_world(role_id, world_id) as (rid, world):
+            items = self.cocreate.list_ledger(world.world_id, limit=limit)
+            cur = self.cocreate.get_state(world.world_id)
+            return {"world_id": world.world_id, "rev": cur["rev"], "ledger": items, "count": len(items)}
 
     @role_scoped
     def rollback_cocreate_revision(
@@ -219,9 +248,11 @@ class CoCreateServiceMixin:
         target_rev: int,
         scope: str = "private",
         role_id: str | None = None,
+        world_id: str | None = None,
+        base_rev: int | None = None,
     ) -> dict[str, Any]:
-        _, world, _, _ = self.resolve_active_context(role_id=role_id)
-        return self.cocreate.rollback_to_revision(world.world_id, target_rev, scope=scope)
+        with self._cocreate_world(role_id, world_id) as (rid, world):
+            return self.cocreate.rollback_to_revision(world.world_id, target_rev, scope=scope, base_rev=base_rev)
 
     @role_scoped
     def export_mcbp2_blueprint(
@@ -232,6 +263,7 @@ class CoCreateServiceMixin:
         role_id: str | None = None,
         selected: frozenset[str] = frozenset(),
         base_rev: int | None = None,
+        world_id: str | None = None,
     ) -> dict[str, Any]:
         if str(scope or "private").strip().lower() == "group":
             return {
@@ -240,14 +272,10 @@ class CoCreateServiceMixin:
                 "code": "group_scope_blocked",
                 "message": "群聊模式下不可导出共创蓝图。",
             }
-        rid = self._scoped_role_id() or self._primary_role_id()
-        presence = self.storage.get_presence(rid)
-        world = self.storage.get_world(presence.world_id) if presence else None
-        if not world or world.role_id != rid:
-            raise ValueError("目标世界已变更，请刷新后重试。")
-        return self.cocreate.export_mcbp2(
-            world.world_id, title=title, selected=selected, base_rev=base_rev,
-        )
+        with self._cocreate_world(role_id, world_id) as (_, world):
+            return self.cocreate.export_mcbp2(
+                world.world_id, title=title, selected=selected, base_rev=base_rev,
+            )
 
     @role_scoped
     def import_mcbp2_blueprint(
@@ -276,14 +304,15 @@ class CoCreateServiceMixin:
         dry_run: bool = True,
         from_rule_engine: bool = False,
         role_id: str | None = None,
+        world_id: str | None = None,
     ) -> dict[str, Any]:
-        _, world, _, _ = self.resolve_active_context(role_id=role_id)
-        return self.cocreate.evaluate_world_rules(
-            world.world_id,
-            event_ctx,
-            dry_run=dry_run,
-            from_rule_engine=from_rule_engine,
-        )
+        with self._cocreate_world(role_id, world_id) as (rid, world):
+            return self.cocreate.evaluate_world_rules(
+                world.world_id,
+                event_ctx,
+                dry_run=dry_run,
+                from_rule_engine=from_rule_engine,
+            )
 
     async def execute_cocreate_action(
         self,
