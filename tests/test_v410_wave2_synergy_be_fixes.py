@@ -480,7 +480,7 @@ async def test_s1_p0_7_p1_3_p1_5_p2_1_p2_2_cep_activity_sleep_mood_snapshot_and_
         cbridge._on_cep_role_state_changed({"action": "state.write", "mood": "happy"})
         assert cbridge._mood_cache_epoch > epoch0
 
-        # (d) get_companion_snapshot gap-fills missing fields from controller fallback
+        # (d) Only an authorized public projection may fill missing schedule/outfit fields.
         class _FakeController:
             def __init__(self) -> None:
                 self._terminated = False
@@ -491,9 +491,7 @@ async def test_s1_p0_7_p1_3_p1_5_p2_1_p2_2_cep_activity_sleep_mood_snapshot_and_
                             "daily_outfit": {"summary": "白衬衫牛仔裤", "top": "白衬衫"},
                         }
                     ),
-                    calendar=SimpleNamespace(
-                        occurrences=lambda: [{"title": "午后阅读", "location": "客厅"}]
-                    ),
+                    calendar=SimpleNamespace(occurrences=lambda: pytest.fail("private calendar probe")),
                 )
                 self.session = SimpleNamespace(
                     profile=SimpleNamespace(target=SimpleNamespace(platform="aiocqhttp", user_id="u_9")),
@@ -530,6 +528,12 @@ async def test_s1_p0_7_p1_3_p1_5_p2_1_p2_2_cep_activity_sleep_mood_snapshot_and_
 
             def get_companion_snapshot(self, **kw: Any) -> dict[str, Any]:
                 return {"user_id": "u_9", "role_id": "companion"}  # streamlined snapshot missing schedule/mood
+
+            def get_active_schedule(self, **kw: Any) -> dict[str, Any]:
+                return {"active_schedule": "午后阅读"}
+
+            def get_today_outfit(self, **kw: Any) -> dict[str, Any]:
+                return {"daily_outfit": {"summary": "白衬衫牛仔裤", "top": "白衬衫"}}
 
         api = _PartialPublicAPI()
         assert cbridge.try_register(host_api=api) is True

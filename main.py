@@ -518,6 +518,9 @@ def _with_memory_target(handler):
                 except (AttributeError, TypeError, ValueError, RuntimeError):
                     target = {}
         with bind_memory_target(target):
+            bridge = getattr(self, "companion_bridge", None)
+            if target.get("scope") == "private" and getattr(bridge, "has_readonly_host", False):
+                await bridge.refresh_readonly_role(user_id=target["user_id"], window_id=target["session_id"])
             return await handler(self, event, *args, **kwargs)
     return wrapped
 
@@ -1028,14 +1031,6 @@ class MapCompanionPlugin(Star):
                 await self.avatar_bridge.sync_from_companion()
             except Exception as exc:
                 logger.debug("Post-connect avatar auto-sync skipped: %s", type(exc).__name__)
-        try:
-            await asyncio.to_thread(self.companion_bridge.sync_role_profile_from_host)
-        except Exception as exc:
-            logger.debug("Post-connect role profile sync skipped: %s", type(exc).__name__)
-        try:
-            await asyncio.to_thread(self.companion_bridge.reconcile_from_host_snapshot, force=True)
-        except Exception as exc:
-            logger.debug("Post-connect CEP v1 snapshot reconcile skipped: %s", type(exc).__name__)
 
     async def _retry_companion_bridge_loop(self) -> None:
         """Exponential-backoff sentinel (2s->5s->15s->30s) handling late load & PC hot-reload self-healing."""
@@ -1984,6 +1979,7 @@ class MapCompanionPlugin(Star):
             yield event.plain_result("已取消本次试穿提案，原世界零改动。")
 
     @filter.on_llm_request()
+    @_with_memory_target
     async def on_llm_request_ambient_world(self, event: AstrMessageEvent, req: Any) -> None:
         """Apply scope-aware map tool gating & inject standalone ambient context when bridge is inactive.
 

@@ -20,6 +20,7 @@ import inspect
 import json
 import re
 import time
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -29,6 +30,7 @@ from uuid import uuid4
 
 from . import diagnostics
 from .extension_window import COMPANION_ID, ExtensionWindow, active_star
+from .readonly_role import RoleReader
 
 try:
     from ..core.fog_of_war import (
@@ -48,6 +50,7 @@ try:
         build_scene_visual_brief_text,
         build_world_live_context,
     )
+    from ..core.services.role_scope import current_memory_target
     from ..core.world_models import DEFAULT_ROLE_NAME, utc_now_iso
     from .gateway_mount import MAP_PROXY_PREFIX, MapGatewayMount
     from .peer_probe import (
@@ -76,6 +79,7 @@ except ImportError:
         build_scene_visual_brief_text,
         build_world_live_context,
     )
+    from core.services.role_scope import current_memory_target
     from core.world_models import DEFAULT_ROLE_NAME, utc_now_iso
     from bridges.gateway_mount import MAP_PROXY_PREFIX, MapGatewayMount
     from bridges.peer_probe import (
@@ -541,6 +545,8 @@ class CompanionBridge:
         self._role_profile_cache: tuple[int, bool, float, dict[str, Any]] | None = None
         self._explicit_host_api: bool = False
         self._host_generation = 0
+        self._reader: RoleReader | None = None
+        self._connection_lock = threading.RLock()
         self._window_keys: dict[str, tuple[Any, ...]] = {}
         self._globe_telemetry_cache: dict[tuple[str, str], tuple[float, int, dict[str, Any]]] = {}
         self._globe_telemetry_ttl_s: float = 20.0
@@ -581,6 +587,8 @@ class CompanionBridge:
     def clear_caches(self) -> None:
         """Clear all short-TTL bridge caches (useful on reconnect, unregister, and tests)."""
         self._snapshot_cache_epoch += 1
+        if self._reader is not None:
+            self._reader.clear()
         self._snapshot_cache.clear()
         self.invalidate_mood_cache()
         self._role_profile_cache = None
@@ -678,8 +686,7 @@ class CompanionBridge:
                         return False
                 except Exception:
                     return False
-        ctrl = getattr(api, "controller", None)
-        if ctrl is not None and bool(getattr(ctrl, "_terminated", False)):
+        if getattr(api, "_terminated", False) is True:
             return False
         return True
 
@@ -694,8 +701,9 @@ class CompanionBridge:
             return None
         grant = api.target(role_id=role_id, user_id=user_id)
         key = tuple(grant.get(k) for k in ("authorization_version", "account_id", "role_id", "window_id"))
-        if self._window_keys.get(role_id) != key:
-            self._window_keys[role_id] = key
+        slot = grant.get("role_id") or role_id or ""
+        if self._window_keys.get(slot) != key:
+            self._window_keys[slot] = key
             self.clear_caches()
             self._resolved_user_id = ""
             self._resolved_role_id = ""
@@ -711,7 +719,11 @@ class CompanionBridge:
             return None
         if explicit is not None:
             return explicit
+        if isinstance(self._host_api, ExtensionWindow):
+            return self._host_api if self._host_api.is_active() else None
         if self._host_api is not None:
+            if not self._explicit_host_api and self._astrbot_context is not None and self._discover_host() is not self._host_api:
+                return None
             return self._host_api if self._is_host_api_alive(self._host_api) else None
         return None
 
@@ -721,6 +733,8 @@ class CompanionBridge:
             return False
         if isinstance(self._host_api, ExtensionWindow):
             return self._host_api.registered and self._host_api.is_active()
+        if self._reader is not None:
+            return self._reader.connected
         has_binding = bool(
             self._host_api is not None
             and (
@@ -1391,9 +1405,15 @@ class CompanionBridge:
             return {"ok": False, "reason": str(exc)}
 
     def try_register(self, host_api: Any | None = None) -> bool:
+        with self._connection_lock:
+            return self._register_active_host(host_api)
+
+    def _register_active_host(self, host_api: Any | None = None) -> bool:
         """Register with ``private_companion`` via CEP v1 pure opt-in hooks (with legacy fallback)."""
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return False
+        if self._reader and self._reader.active() and (host_api is None or host_api is self._host_api):
+            return self._reader.connected
         if host_api is not None:
             if self.is_connected and (
                 self._host_api is host_api or isinstance(self._host_api, ExtensionWindow) and self._host_api.matches(host_api)
@@ -1512,6 +1532,14 @@ class CompanionBridge:
             self.service.attach_hooks(memory_target_fn=self._window_target)
         self._explicit_host_api = host_api is not None
         self.clear_caches()
+        if tier0_ok:
+            generation = self._host_generation
+            self._reader = RoleReader(
+                api, primary=self.service._primary_role_id(),
+                active=lambda: self._host_generation == generation and self._available_api() is api,
+            )
+            self._reader.read("", "", "")
+            return self._reader.connected
         if legacy_ok:
             self._bind_secondary_listeners(caps, plugin_obj)
 
@@ -1672,10 +1700,38 @@ class CompanionBridge:
                 best_name = nm[:48]
         return best_name, best_prompt
 
+    @property
+    def has_readonly_host(self) -> bool:
+        return self._reader is not None and self._reader.active()
+
+    async def refresh_readonly_role(
+        self, *, user_id: str = "", role_id: str = "", window_id: str = "",
+    ) -> dict[str, Any]:
+        """A role response is meaningful only while its originating host is still current."""
+        reader = self._reader
+        if reader is None:
+            return {}
+        result = await reader.refresh(user_id, role_id, window_id)
+        if reader is not self._reader or not result:
+            return {}
+        return result
+
+    def _readonly_projection(self, user_id: str = "", role_id: str = "") -> dict[str, Any]:
+        reader = self._reader
+        target = current_memory_target() or {}
+        if not reader or target.get("scope") == "group":
+            return {}
+        return reader.read(
+            user_id or str(target.get("user_id") or ""), role_id,
+            str(target.get("window_id") or target.get("session_id") or ""),
+        )
+
     def get_connected_role_profile(self) -> dict[str, Any]:
         """Dynamically pull connected character's name, persona, city & private-chat binding."""
         api = self._available_api()
-        if api is not None and self._role_profile_cache_ttl_s > 0:
+        if isinstance(api, ExtensionWindow):
+            self._window_target()
+        if api is not None and not self._reader and self._role_profile_cache_ttl_s > 0:
             cached = self._role_profile_cache
             if (
                 cached is not None
@@ -1701,6 +1757,19 @@ class CompanionBridge:
                 "badge_label": "已自动绑定私聊会话" if self.is_connected else "",
             },
         }
+        if self._reader:
+            projected = self._readonly_projection()
+            profile.update(
+                connected=bool(projected), role_name=projected.get("role_name", ""),
+                role_id=projected.get("role_id", ""), city=projected.get("city", ""),
+                effective_role_timezone=projected.get("effective_timezone", ""),
+                timezone_mode=projected.get("timezone_mode", ""),
+                private_chat_binding={"bound": False, "platform_label": "只读", "badge_label": ""},
+            )
+            return profile
+        if isinstance(api, ExtensionWindow) and not self._window_target():
+            profile.update(connected=False, private_chat_binding={"bound": False})
+            return profile
         if api is None:
             native_name, native_prompt = self._probe_astrbot_native_persona()
             if native_name or native_prompt:
@@ -1770,152 +1839,6 @@ class CompanionBridge:
                 if not profile["effective_role_timezone"]:
                     profile["effective_role_timezone"] = str(snap_res.get("effective_role_timezone") or snap_res.get("role_timezone") or "").strip()
 
-        # 3. Read-only probe of private_companion V2 configuration_store (zero credentials touched!)
-        controller = getattr(api, "controller", None)
-        runtime = getattr(controller, "runtime", None) if controller is not None else None
-        session = (getattr(controller, "session", None) or getattr(controller, "last_session", None)) if controller is not None else None
-        if runtime is None and session is not None:
-            runtime = getattr(getattr(session, "application", None), "runtime", None)
-        target_ctx = getattr(getattr(session, "profile", None), "target", None) if session is not None else None
-        if target_ctx is not None:
-            platform = str(getattr(target_ctx, "platform", "") or getattr(getattr(target_ctx, "scope", None), "platform", "") or "").strip()
-            platform_map = {
-                "aiocqhttp": "QQ 私聊",
-                "qq_official": "QQ 私聊",
-                "telegram": "Telegram 私聊",
-                "discord": "Discord 私聊",
-                "wechat": "微信私聊",
-                "webchat": "WebChat 私聊",
-            }
-            if platform:
-                label = platform_map.get(platform.lower(), f"{platform} 私聊")
-                profile["private_chat_binding"]["platform"] = platform.lower()
-                profile["private_chat_binding"]["platform_label"] = label
-                profile["private_chat_binding"]["badge_label"] = f"已自动绑定{label}"
-                profile["private_chat_binding"]["bound"] = True
-
-        want = (
-            "role.life.timezone_mode",
-            "role.life.sleep_timezone",
-            "role.life.timezone",
-            "role.profile.name",
-            "role.profile.display_name",
-            "role.profile.nickname",
-            "role.profile.bio",
-            "role.profile.persona",
-            "role.profile.background",
-            "role.profile.city",
-            "role.profile.location",
-            "role.profile.world",
-            "role.profile.appearance_points",
-            "role.profile.timezone_mode",
-            "role.timezone_mode",
-            "schedule.timezone_mode",
-            "companion.timezone_mode",
-            "time.timezone_mode",
-            "role.profile.timezone",
-            "role.timezone",
-        )
-        placeholders = ",".join("?" for _ in want)
-        query_sql = (
-            f"SELECT field_id, value_json FROM configuration_values "
-            f"WHERE field_id IN ({placeholders}) ORDER BY revision DESC LIMIT 30"
-        )
-        rows: Any = ()
-        store = getattr(runtime, "configuration_store", None) or runtime
-        read_all = getattr(store, "read_all", None) if store is not None else None
-        if callable(read_all):
-            try:
-                rows = read_all(query_sql, want)
-            except Exception:
-                rows = ()
-
-        # Direct read-only SQLite fallback when private_companion exposes data_root without read_all
-        if not rows and controller is not None:
-            import sqlite3
-            from pathlib import Path
-
-            data_roots = []
-            for obj in (controller, runtime):
-                dr = getattr(obj, "data_root", None) if obj is not None else None
-                if dr:
-                    data_roots.append(Path(dr))
-            for dr in data_roots:
-                for cand in (dr / "configuration" / "companion-v2.sqlite3", dr / "companion-v2.sqlite3"):
-                    if not cand.is_file():
-                        continue
-                    try:
-                        conn = sqlite3.connect(f"{cand.resolve().as_uri()}?mode=ro", uri=True, timeout=1.5)
-                        conn.row_factory = sqlite3.Row
-                        try:
-                            conn.execute("PRAGMA busy_timeout=1500")
-                            rows = [dict(r) for r in conn.execute(query_sql, want).fetchall()]
-                        finally:
-                            conn.close()
-                    except Exception:
-                        rows = ()
-                    if rows:
-                        break
-                if rows:
-                    break
-
-        if rows:
-            picked: dict[str, str] = {}
-            for row in rows or ():
-                try:
-                    fid = str(row["field_id"])
-                    raw_val = row["value_json"]
-                except Exception:
-                    continue
-                if fid in picked:
-                    continue
-                try:
-                    parsed = json.loads(raw_val)
-                except Exception:
-                    parsed = str(raw_val or "")
-                val_str = str(parsed or "").strip()
-                if val_str:
-                    picked[fid] = val_str[:800]
-            if not profile["role_name"]:
-                profile["role_name"] = (
-                    picked.get("role.profile.display_name")
-                    or picked.get("role.profile.name")
-                    or picked.get("role.profile.nickname")
-                    or ""
-                )
-            if not profile["city"]:
-                profile["city"] = picked.get("role.profile.city") or picked.get("role.profile.location") or ""
-            if not profile["world_hint"]:
-                profile["world_hint"] = picked.get("role.profile.world") or ""
-            if not profile["timezone_mode"]:
-                for tz_key in (
-                    "role.life.timezone_mode",
-                    "role.profile.timezone_mode",
-                    "role.timezone_mode",
-                    "schedule.timezone_mode",
-                    "companion.timezone_mode",
-                    "time.timezone_mode",
-                ):
-                    norm = _norm_tz_mode(picked.get(tz_key))
-                    if norm:
-                        profile["timezone_mode"] = norm
-                        break
-            if not profile["effective_role_timezone"]:
-                profile["effective_role_timezone"] = (
-                    picked.get("role.life.timezone")
-                    or picked.get("role.life.sleep_timezone")
-                    or picked.get("role.profile.timezone")
-                    or picked.get("role.timezone")
-                    or ""
-                )
-            if not profile["persona_text"]:
-                parts = [
-                    picked[k]
-                    for k in ("role.profile.persona", "role.profile.bio", "role.profile.background", "role.profile.world", "role.profile.appearance_points")
-                    if k in picked
-                ]
-                profile["persona_text"] = "\n".join(parts)[:1800]
-
         if self._role_profile_cache_ttl_s > 0:
             self._role_profile_cache = (id(api), bool(self.is_connected), time.monotonic(), copy.deepcopy(profile))
         return profile
@@ -1932,6 +1855,12 @@ class CompanionBridge:
         if api is None:
             return None
 
+        if self._reader:
+            return self._readonly_projection(user_id, role_id).get("mood")
+        if isinstance(api, ExtensionWindow):
+            target = self._window_target(role_id=role_id, user_id=user_id)
+            if not target or "role_context.read" not in target["capabilities"]:
+                return None
         req_uid = str(user_id or "").strip()
         req_rid = str(role_id or "").strip()
         mood_cache_key = (id(api), req_uid, req_rid, bool(_skip_snapshot_probe), self._mood_cache_epoch)
@@ -2072,24 +2001,6 @@ class CompanionBridge:
             # A Plan-A host answered authoritatively (possibly "no mood yet"); never scrape private internals.
             return _store_mood(None)
 
-        # Legacy hosts only: read-only probe of controller -> session -> application.role_state
-        controller = getattr(api, "controller", None)
-        if controller is not None:
-            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-            app = getattr(session, "application", None) if session is not None else None
-            role_state = getattr(app, "role_state", None) if app is not None else None
-            if role_state is not None:
-                for attr in ("snapshot", "current", "get", "get_state", "latest"):
-                    fn = getattr(role_state, attr, None)
-                    if not callable(fn):
-                        continue
-                    try:
-                        raw = fn()
-                        parsed = _extract_mood(raw)
-                        if parsed is not None:
-                            return _store_mood(parsed)
-                    except Exception:
-                        continue
         return _store_mood(None)
 
     def _resolve_bound_identity(self, api: Any, *, user_id: str = "", role_id: str = "") -> tuple[str, str]:
@@ -2108,30 +2019,6 @@ class CompanionBridge:
             except Exception:
                 eff_rid = ""
 
-        controller = getattr(api, "controller", None) if api is not None else None
-        if controller is not None and (not eff_uid or not eff_rid):
-            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-            profile = getattr(session, "profile", None) if session is not None else None
-            target_ctx = getattr(profile, "target", None) if profile is not None else None
-            if not eff_rid and profile is not None:
-                for attr in ("role_id", "character_id"):
-                    cand = str(getattr(profile, attr, "") or "").strip()
-                    if cand:
-                        eff_rid = cand[:64]
-                        break
-            if target_ctx is not None and not eff_uid:
-                for attr in ("user_id", "sender_id", "owner_id", "target_id", "account_id"):
-                    cand = str(getattr(target_ctx, attr, "") or "").strip()
-                    if cand:
-                        eff_uid = cand[:64]
-                        break
-                if not eff_uid:
-                    scope_obj = getattr(target_ctx, "scope", None)
-                    for attr in ("user_id", "target_id", "owner_id"):
-                        cand = str(getattr(scope_obj, attr, "") or "").strip()
-                        if cand:
-                            eff_uid = cand[:64]
-                            break
         return eff_uid, eff_rid
 
     @staticmethod
@@ -2201,6 +2088,20 @@ class CompanionBridge:
         if api is None:
             return snap
 
+        if self._reader:
+            projected = self._readonly_projection(user_id, role_id)
+            if not projected:
+                return {**snap, "connected": False, "available": False}
+            snap.update(projected, connected=True, available=True)
+            snap["host_role_id"] = snap["role_id"]
+            snap["map_role_id"] = role_id or self._reader.primary
+            snap["is_sleeping"] = bool(extract_sleep_state(snap)["is_sleeping"])
+            return snap
+        grant = self._window_target(role_id=role_id, user_id=user_id) if isinstance(api, ExtensionWindow) else None
+        if isinstance(api, ExtensionWindow) and (not grant or "role_context.read" not in grant["capabilities"]):
+            return {**snap, "connected": False, "available": False}
+        generation = self._host_generation
+        epoch = self._snapshot_cache_epoch
         req_uid = str(user_id or "").strip()
         req_rid = str(role_id or "").strip()
         cache_key = (id(api), req_uid, req_rid)
@@ -2266,8 +2167,15 @@ class CompanionBridge:
                     snap["mood_axes"] = axes
 
         def _merge_mapping(raw: Any) -> None:
-            if not isinstance(raw, Mapping):
+            if not isinstance(raw, Mapping) or raw.get("ok") is False or raw.get("available") is False:
                 return
+            if grant:
+                for key in ("user_id", "role_id", "window_id", "account_id"):
+                    if raw.get(key) and grant[key] != raw[key]:
+                        return
+                for key in ("calendar_date", "calendar_timezone", "calendar_revision", "calendar_complete", "calendar_source"):
+                    if key in raw:
+                        snap[key] = raw[key]
             _merge_structured(raw)
             if not snap["user_id"]:
                 for key in ("user_id", "owner_user_id", "owner_qq", "qq_id", "owner_id", "target_user_id"):
@@ -2538,56 +2446,10 @@ class CompanionBridge:
             except Exception as exc:
                 diagnostics.logger.debug("Companion snapshot probe %s skipped: %s", pc.name, type(exc).__name__)
 
-        # 2. Read-only probe of V2 configuration_values for owner/user avatar & identity ONLY
-        # (NEVER probe nonexistent field_id='sleep.status'!)
-        controller = getattr(api, "controller", None)
-        if controller is not None and (not snap["user_avatar_url"] or not snap["user_id"]):
-            runtime = getattr(controller, "runtime", None)
-            if runtime is None:
-                session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-                runtime = getattr(getattr(session, "application", None), "runtime", None)
-            store = getattr(runtime, "configuration_store", None) or runtime
-            read_all = getattr(store, "read_all", None) if store is not None else None
-            if callable(read_all):
-                want = (
-                    "user.profile.avatar_url",
-                    "owner.avatar_url",
-                    "owner.user_id",
-                    "owner.qq_id",
-                )
-                placeholders = ",".join("?" for _ in want)
-                sql = (
-                    f"SELECT field_id, value_json FROM configuration_values "
-                    f"WHERE field_id IN ({placeholders}) ORDER BY revision DESC LIMIT 16"
-                )
-                try:
-                    rows = read_all(sql, want)
-                    picked: dict[str, str] = {}
-                    for row in rows or ():
-                        try:
-                            fid = str(row["field_id"])
-                            raw_val = row["value_json"]
-                        except Exception:
-                            continue
-                        if fid in picked:
-                            continue
-                        try:
-                            parsed = json.loads(raw_val)
-                        except Exception:
-                            parsed = str(raw_val or "")
-                        val_str = str(parsed or "").strip()
-                        if val_str:
-                            picked[fid] = val_str[:512]
-                    if not snap["user_avatar_url"]:
-                        snap["user_avatar_url"] = picked.get("user.profile.avatar_url") or picked.get("owner.avatar_url") or ""
-                    if not snap["user_id"]:
-                        snap["user_id"] = picked.get("owner.user_id") or picked.get("owner.qq_id") or ""
-                except Exception:
-                    pass
-
         if snap["mood"] is None:
             snap["mood"] = self.get_live_mood(
                 user_id=user_id or snap["user_id"],
+                role_id=role_id,
                 _skip_snapshot_probe=has_public_snapshot,
             )
 
@@ -2602,76 +2464,6 @@ class CompanionBridge:
                 except Exception as exc:
                     diagnostics.logger.debug("Public timezone_policy probe skipped: %s", type(exc).__name__)
 
-        # 3b. Legacy gap-filling read-only probe of controller.application internals ONLY when needed
-        # (never runs deprecated probes when public get_companion_snapshot() already populated state!)
-        has_public_live_core = has_public_snapshot and bool(
-            snap["role_state"] or snap["active_calendar_item"] or snap["today_calendar_items"] or snap["timezone_policy"]
-        )
-        needs_legacy_gap_fill = (not has_public_live_core) and (
-            not snap["active_schedule"]
-            or not snap["role_state"]
-            or not snap["today_outfit"]
-            or not snap["daily_outfit"]
-        )
-        if controller is not None and needs_legacy_gap_fill:
-            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-            app = getattr(session, "application", None) if session is not None else None
-            if app is not None:
-                role_state = getattr(app, "role_state", None)
-                if role_state is not None and not snap["role_state"]:
-                    for attr in ("snapshot", "current", "get_state", "latest"):
-                        pc = probe_callable(role_state, attr)
-                        if pc is not None and pc.can_call():
-                            try:
-                                rs = pc.call()
-                                if not discard_awaitable(rs) and isinstance(rs, Mapping):
-                                    _merge_mapping(rs)
-                                    if "energy" in rs and "energy" not in snap:
-                                        snap["energy"] = rs["energy"]
-                                    break
-                            except Exception as exc:
-                                diagnostics.logger.debug("Legacy role_state.%s probe skipped: %s", attr, type(exc).__name__)
-                cal = getattr(app, "calendar", None)
-                occ_pc = probe_callable(cal, "occurrences") if cal is not None else None
-                if occ_pc is not None and occ_pc.can_call() and not snap["active_schedule"]:
-                    try:
-                        occs = occ_pc.call()
-                        if not discard_awaitable(occs) and isinstance(occs, (list, tuple)) and occs:
-                            first = occs[0]
-                            if isinstance(first, Mapping):
-                                _merge_mapping({"active_schedule": first})
-                            else:
-                                title = str(getattr(first, "title", "") or getattr(first, "label", "") or "").strip()
-                                if title:
-                                    snap["active_schedule"] = title[:160]
-                    except Exception as exc:
-                        diagnostics.logger.debug("Legacy calendar.occurrences probe skipped: %s", type(exc).__name__)
-                if not snap["today_outfit"] or not snap["daily_outfit"]:
-                    for outfit_owner in (getattr(app, "daily_outfit", None), getattr(app, "outfit_planner", None), app):
-                        outfit_pc = probe_callable(outfit_owner, "today_outfit") if outfit_owner is not None else None
-                        if outfit_pc is not None and outfit_pc.can_call():
-                            try:
-                                res = outfit_pc.call()
-                                if discard_awaitable(res):
-                                    continue
-                                if isinstance(res, Mapping):
-                                    _merge_mapping({"today_outfit": res, "daily_outfit": res})
-                                elif isinstance(res, str) and res.strip():
-                                    snap["today_outfit"] = res.strip()[:220]
-                                elif res is not None:
-                                    txt = str(
-                                        getattr(res, "summary", "")
-                                        or getattr(res, "description", "")
-                                        or getattr(res, "prompt", "")
-                                        or ""
-                                    ).strip()
-                                    if txt:
-                                        snap["today_outfit"] = txt[:220]
-                                if snap["today_outfit"] or snap["daily_outfit"]:
-                                    break
-                            except Exception as exc:
-                                diagnostics.logger.debug("Legacy today_outfit probe skipped: %s", type(exc).__name__)
-
         # Defensive sanitization: discard accidental stringified dict/list reprs in outfit fields
         snap["today_outfit"] = sanitize_outfit_text(snap.get("today_outfit"), 220)
         if isinstance(snap.get("daily_outfit"), Mapping) and snap["daily_outfit"]:
@@ -2684,6 +2476,10 @@ class CompanionBridge:
         snap["is_sleeping"] = bool(sleep_info["is_sleeping"])
         if sleep_info["planned_wake_at"] and not snap["planned_wake_at"]:
             snap["planned_wake_at"] = sleep_info["planned_wake_at"]
+        if generation != self._host_generation or api is not self._host_api or epoch != self._snapshot_cache_epoch:
+            return {"connected": False, "available": False, "reason": "host_changed"}
+        if grant and (not api.current(grant) or not snap.get("role_id")):
+            return {"connected": False, "available": False, "reason": "authorization_changed"}
         if snap["user_id"]:
             self._resolved_user_id = snap["user_id"]
         host_returned_rid = str(snap.get("role_id") or "").strip()
@@ -2716,10 +2512,8 @@ class CompanionBridge:
             ):
                 if alt_key != cache_key:
                     self._snapshot_cache[alt_key] = (ts, copy.deepcopy(frozen))
-            if len(self._snapshot_cache) > 64:
-                self._snapshot_cache = {
-                    k: v for k, v in self._snapshot_cache.items() if (ts - v[0]) < self._snapshot_cache_ttl_s
-                }
+            while len(self._snapshot_cache) > 64:
+                self._snapshot_cache.pop(next(iter(self._snapshot_cache)), None)
 
         return snap
 
@@ -2852,6 +2646,10 @@ class CompanionBridge:
         return profile
 
     def unregister(self, *, _close_mount: bool = True) -> bool:
+        with self._connection_lock:
+            return self._unregister_host(_close_mount=_close_mount)
+
+    def _unregister_host(self, *, _close_mount: bool = True) -> bool:
         """Cleanly unregister all CEP v1 and legacy hooks during plugin termination (zero residuals)."""
         # Always detach server-side AMap proxy, presence notify hook, whisper router, and live phone overlay.
         detach = probe_callable(self.service, "attach_hooks")
@@ -2880,6 +2678,7 @@ class CompanionBridge:
         self.service.update_user_device_context(None)
         self.clear_caches()
         self._window_keys.clear()
+        self._reader = None
         self._resolved_user_id = ""
         self._resolved_role_id = ""
         self._pc_to_map_role_id.clear()

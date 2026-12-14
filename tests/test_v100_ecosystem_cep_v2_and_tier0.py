@@ -35,6 +35,72 @@ def _make_service(tmp_path: Path) -> MapCompanionService:
 
 
 @pytest.mark.asyncio
+async def test_async_readonly_role_is_scoped_coalesced_and_retired_on_reload(tmp_path: Path) -> None:
+    from core.services.role_scope import bind_memory_target
+
+    svc = _make_service(tmp_path)
+    bridge = CompanionBridge(svc)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    calls = []
+
+    async def snapshot(*, user_id, role_id, window_id):
+        calls.append((user_id, role_id, window_id))
+        started.set()
+        await gate.wait()
+        if user_id == "denied":
+            return {"ok": False, "role_name": "never shown"}
+        return {
+            "schema": "companion.role-context-snapshot.v1", "role_profile": {"name": "same name"},
+            "role_id": role_id, "user_id": user_id, "window_id": window_id,
+            "role_state": {"location": window_id, "private": "private marker"},
+            "recent_self_utterances": [{"text": "private marker"}],
+        }
+
+    try:
+        actor = SimpleNamespace(get_role_context_snapshot=snapshot)
+        assert not bridge.try_register(host_api=actor)
+        assert bridge.has_readonly_host and not bridge.is_connected
+        target = {"user_id": "one", "role_id": "role-one", "window_id": "a"}
+        operations = [asyncio.create_task(bridge.refresh_readonly_role(**target)) for _ in range(12)]
+        await asyncio.wait_for(started.wait(), 2)
+        operations[0].cancel()
+        gate.set()
+        outcomes = await asyncio.gather(*operations, return_exceptions=True)
+        assert len(calls) == 1 and bridge.is_connected and bridge.tier0_readonly_active
+        assert all(row["role_id"] == "role-one" for row in outcomes[1:])
+        assert "private marker" not in str(outcomes)
+        with bind_memory_target(target):
+            view = bridge.get_companion_snapshot(role_id="role-one")
+            assert view["role_state"]["location"] == "a"
+        with bind_memory_target({**target, "window_id": "b"}):
+            assert not bridge.get_companion_snapshot(role_id="role-one")["connected"]
+        second = await bridge.refresh_readonly_role(**{**target, "role_id": "role-two", "window_id": "b"})
+        assert second["role_state"]["location"] == "b" and second["role_id"] == "role-two"
+        assert not await bridge.refresh_readonly_role(**{**target, "user_id": "denied"})
+        gate.clear()
+        bridge._reader.timeout = 0.02
+        assert not await bridge.refresh_readonly_role(**target)
+        with bind_memory_target(target):
+            assert not bridge.get_companion_snapshot(role_id="role-one")["connected"]
+        bridge._reader.timeout = 2.0
+        started.clear()
+        stale = asyncio.create_task(bridge.refresh_readonly_role(**target))
+        await asyncio.wait_for(started.wait(), 1)
+        for index in range(20):
+            current = SimpleNamespace(
+                get_role_context_snapshot=lambda **kw: {"role_id": "role-live", "role_name": "live"},
+            )
+            assert bridge.try_register(host_api=current)
+        gate.set()
+        assert not await stale and bridge.get_companion_snapshot()["role_id"] == "role-live"
+        assert bridge._resolved_user_id == ""
+    finally:
+        bridge.unregister()
+        svc.close()
+
+
+@pytest.mark.asyncio
 async def test_private_window_rechecks_receipts_and_never_calls_the_legacy_writer(tmp_path: Path) -> None:
     from bridges.extension_window import COMPANION_ID, MAP_ID
 
