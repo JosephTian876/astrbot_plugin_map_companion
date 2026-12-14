@@ -99,6 +99,15 @@ def _strip_bilingual_paren(text: str) -> str:
     return re.sub(r"\s*[\(（][^)）]*[\)）]\s*", "", str(text or "")).strip()
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS world_imports (
+    role_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    rollback_snapshot_id TEXT NOT NULL,
+    PRIMARY KEY (role_id, request_id)
+);
+
 CREATE TABLE IF NOT EXISTS worlds (
     world_id TEXT PRIMARY KEY,
     role_id TEXT NOT NULL,

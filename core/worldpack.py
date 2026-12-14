@@ -771,8 +771,13 @@ class WorldPackManager:
 
             total_uncompressed = 0
             worldpack_member: str | None = None
+            members = set()
             for info in infos:
                 _validate_zip_member_name(info.filename)
+                normalized = info.filename.replace("\\", "/").casefold()
+                if normalized in members:
+                    raise ValueError("世界包存在同名文件。")
+                members.add(normalized)
                 # Reject symlinks (Unix mode S_IFLNK = 0o120000)
                 unix_mode = (info.external_attr >> 16) & 0o170000
                 if unix_mode == 0o120000:
@@ -782,6 +787,8 @@ class WorldPackManager:
                     raise ValueError("WorldPack uncompressed size exceeds safety limit (ZipBomb guard)")
                 lower = info.filename.lower()
                 if lower == "worldpack.json" or lower.endswith("/worldpack.json"):
+                    if worldpack_member is not None:
+                        raise ValueError("世界包中存在多份 worldpack.json。")
                     worldpack_member = info.filename
 
             if worldpack_member is None:
@@ -789,10 +796,14 @@ class WorldPackManager:
                     i.filename for i in infos
                     if i.filename.lower().endswith(".json") and "manifest" not in i.filename.lower()
                 ]
+                if len(json_candidates) > 1:
+                    raise ValueError("世界包缺少明确的世界文档。")
                 if not json_candidates:
                     raise ValueError("WorldPack archive is missing worldpack.json")
                 worldpack_member = json_candidates[0]
 
+            if zf.getinfo(worldpack_member).file_size > MAX_JSON_BYTES:
+                raise ValueError("世界文件超过 4 MB 安全大小上限。")
             raw_json = zf.read(worldpack_member)
             bundle = cls.import_worldpack_json(
                 raw_json,
@@ -805,9 +816,9 @@ class WorldPackManager:
                 if norm_name.startswith("assets/") and not info.is_dir():
                     base = Path(norm_name).name
                     if base and base.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
-                        data = zf.read(info.filename)
-                        if data and len(data) <= 8 * 1024 * 1024:
-                            embedded[base] = data
+                        if base in embedded or not 0 < info.file_size <= 8 * 1024 * 1024:
+                            raise ValueError("世界包中的底图重名、为空或过大。")
+                        embedded[base] = zf.read(info)
             bundle.embedded_assets = embedded
             return bundle
 

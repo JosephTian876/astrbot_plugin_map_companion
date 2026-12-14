@@ -252,6 +252,17 @@ class TestV23OverhaulBackendAndHttp(AioHTTPTestCase):
         with zipfile.ZipFile(io.BytesIO(base64.b64decode(zip_b64)), "r") as zf:
             names = zf.namelist()
             self.assertTrue(any(n.startswith("assets/") for n in names), f"Expected bundled custom map asset in zip, got {names}")
+        # Import into an independent data directory to rule out accidental local cache hits.
+        from bridges.scene_art.common import sanitize_and_strip_exif
+        with tempfile.TemporaryDirectory() as target:
+            copy = MapCompanionService(data_dir=target, offline_weather_only=True)
+            try:
+                restored = copy.import_worldpack({"base64": zip_b64}, cleaner=sanitize_and_strip_exif)
+                key = restored["world"]["vector_map"]["backdrop_cache_key"]
+                self.assertTrue(key.startswith("wp_"))
+                self.assertTrue((Path(target) / "map_art" / (key + ".png")).is_file())
+            finally:
+                copy.close()
 
     async def test_scene_chat_handler_and_reply_override_private_only(self) -> None:
         calls: list[dict] = []

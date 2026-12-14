@@ -786,6 +786,8 @@ async def h_world_export(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 @route_handler("world_import")
 async def h_world_import(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
+        if req.qs("scope", "private") != "private":
+            return err("仅私人窗口可以导入世界。", 403)
         payload = await req.json()
         return ok(await ctx.service.import_world_json(payload))
     except Exception as exc:

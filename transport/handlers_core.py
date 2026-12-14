@@ -874,7 +874,7 @@ async def worldpack_export(ctx: RouterContext, req: NeutralRequest) -> HttpResul
             ctx.service.export_worldpack,
             world_id=req.q("world_id") or None,
             role_id=req.q("role_id") or ctx.service._primary_role_id(),
-            fmt="bytes" if binary_zip else fmt,
+            fmt="bytes" if binary_zip else ("preview" if fmt == "preview" else "base64"),
             names=req.q_flag("include_names"),
             place_ids=req.q_ids("place_ids"),
             selected_art=req.q_ids("assets") or frozenset(),
@@ -897,8 +897,16 @@ async def worldpack_import(ctx: RouterContext, req: NeutralRequest) -> HttpResul
         ctype = req.content_type
         if not req.is_dashboard and ("zip" in ctype or "octet-stream" in ctype):
             raw_bytes = await req.read()
-            return ok(ctx.service.import_worldpack({"raw_bytes": raw_bytes, "role_id": req.q("role_id") or None}))
-        return ok(ctx.service.import_worldpack(await req.json()))
+            payload = {
+                "raw_bytes": raw_bytes, "role_id": req.q("role_id") or None,
+                "request_id": req.q("request_id"), "preview": req.q_flag("preview"),
+                "preview_hash": req.q("preview_hash"),
+            }
+        else:
+            payload = await req.json()
+        if _scope(req) != "private":
+            return err("仅私人窗口可以导入世界。", 403)
+        return ok(await asyncio.to_thread(ctx.service.import_worldpack, payload, cleaner=sanitize_and_strip_exif))
     except Exception as exc:
         return err(str(exc), 400)
 

@@ -8,11 +8,9 @@ from __future__ import annotations
 
 import base64
 import asyncio
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
 from .. import diagnostics
@@ -42,6 +40,7 @@ from ..world_generator import (
 )
 from ..worldpack import WORLDPACK_SCHEMA_VERSION, WorldBundle
 from ..world_sharing import ImageCleaner, public_template
+from ..world_import import parse_import, prepare_copy, stage_files
 from .role_scope import namespace_bundle_for_role
 from .world_editing import WorldEditingMixin
 
@@ -396,23 +395,23 @@ class WorldLifecycleService(WorldEditingMixin):
             for mem in bundle.sample_memories:
                 self.storage.add_place_memory(replace(mem, role_id=role_id, world_id=world.world_id))
 
-        # Initialize presence for this role in the installed world
-        init = dict(bundle.initial_presence or {})
-        places_by_id = {p.place_id: p for p in bundle.places}
-        start_place_id = str(init.get("current_place_id") or "")
-        start_place = places_by_id.get(start_place_id) or (bundle.places[0] if bundle.places else None)
-        if start_place is not None:
-            presence = PresenceState.from_dict(
-                {
-                    **init,
-                    "role_id": role_id,
-                    "world_id": world.world_id,
-                    "current_place_id": start_place.place_id,
-                    "current_lat": start_place.lat,
-                    "current_lng": start_place.lng,
-                }
-            )
-            self.storage.upsert_presence(presence)
+            # Initialize presence for this role in the installed world
+            init = dict(bundle.initial_presence or {})
+            places_by_id = {p.place_id: p for p in bundle.places}
+            start_place_id = str(init.get("current_place_id") or "")
+            start_place = places_by_id.get(start_place_id) or (bundle.places[0] if bundle.places else None)
+            if start_place is not None:
+                presence = PresenceState.from_dict(
+                    {
+                        **init,
+                        "role_id": role_id,
+                        "world_id": world.world_id,
+                        "current_place_id": start_place.place_id,
+                        "current_lat": start_place.lat,
+                        "current_lng": start_place.lng,
+                    }
+                )
+                self.storage.upsert_presence(presence)
         return world
 
     def _ensure_presence_for_world(self, role_id: str, world: World) -> PresenceState:
@@ -755,49 +754,15 @@ class WorldLifecycleService(WorldEditingMixin):
         return {"filename": "shared.worldpack.json", "schema_version": WORLDPACK_SCHEMA_VERSION, "worldpack": doc}
 
     async def import_world_json(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Validate and import a WorldPack v2 JSON payload (dict or JSON text)."""
-        profile = self._connected_role_profile()
-        role_id = str(payload.get("role_id") or self.config.get("default_role_id") or profile["role_id"] or DEFAULT_ROLE_ID)
-        raw_obj: Any = payload.get("worldpack") if "worldpack" in payload else payload.get("json_text")
-        if raw_obj is None:
-            raw_obj = payload.get("data")
-        if raw_obj is None and ("places" in payload or "world" in payload or "world_id" in payload):
-            raw_obj = dict(payload)
-        if raw_obj is None:
-            raise ValueError("请提供有效的世界配置文件内容。")
-        rollback_id = ""
-        try:
-            snap = capture_world_snapshot(
-                self,
-                role_id=role_id,
-                slot_kind="auto_pre_import",
-                name="导入世界配置前自动回档点",
-            )
-            rollback_id = snap["snapshot_id"]
-        except Exception:
-            rollback_id = ""
-        bundle = self.worldpack_mgr.import_world_json(raw_obj, override_role_id=role_id)
-        world = self._install_bundle(bundle, activate_role_id=role_id)
-        self.storage.save_setting("world_customized", True)
-        # Persist a JSON copy under data/worlds/ for long-term reuse
-        worlds_dir = (self.data_dir / "worlds").resolve()
-        worlds_dir.mkdir(parents=True, exist_ok=True)
-        _, clean_pack = self.worldpack_mgr.export_world_json_dict(bundle)
-        safe_id = "".join(ch for ch in world.world_id if ch.isalnum() or ch in ("_", "-"))[:48] or "imported_world"
-        (worlds_dir / f"{safe_id}.json").write_text(
-            json.dumps(clean_pack, ensure_ascii=False, indent=2),
-            encoding="utf-8",
+        result = await asyncio.to_thread(self._import_world, payload, zipped=False)
+        if result.get("preview") or result.get("deduplicated"):
+            return result
+        world = result["world"]
+        boot = await self.get_bootstrap(
+            role_id=world["role_id"], world_id=world["world_id"], scope="private",
         )
-        scope = self._normalize_scope(payload)
-        boot = await self.get_bootstrap(role_id=role_id, world_id=world.world_id, scope=scope)
-        self._schedule_broadcast("scene_update", {"scene_snapshot": boot["scene_snapshot"], "world_id": world.world_id})
-        return {
-            "world": world.to_dict(),
-            "imported_places": len(bundle.places),
-            "imported_indoor": len(bundle.indoor_spaces),
-            "rollback_snapshot_id": rollback_id,
-            "bootstrap": boot,
-        }
+        self._schedule_broadcast("scene_update", {"scene_snapshot": boot["scene_snapshot"], "world_id": world["world_id"]})
+        return {**result, "bootstrap": boot}
 
     def export_worldpack(
         self, *, world_id: str | None = None, role_id: str | None = None,
@@ -816,28 +781,58 @@ class WorldLifecycleService(WorldEditingMixin):
             return {"filename": filename, "bytes": raw_bytes}
         return {"filename": filename, "base64": base64.b64encode(raw_bytes).decode("ascii"), "size_bytes": len(raw_bytes)}
 
-    def import_worldpack(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        role_id = str(payload.get("role_id") or self.config.get("default_role_id") or DEFAULT_ROLE_ID)
-        raw_bytes = payload.get("raw_bytes")
-        if isinstance(raw_bytes, (bytes, bytearray)):
-            bundle = self.worldpack_mgr.import_worldpack_bytes(bytes(raw_bytes), override_role_id=role_id)
-        else:
-            b64 = str(payload.get("base64") or "")
-            bundle = self.worldpack_mgr.import_worldpack_base64(b64, override_role_id=role_id)
-        if bundle.embedded_assets:
-            art_dir = self.data_dir / "map_art"
-            art_dir.mkdir(parents=True, exist_ok=True)
-            for fname, data in bundle.embedded_assets.items():
-                stem = Path(fname).stem
-                ext = Path(fname).suffix.lower() or ".png"
-                clean_key = stem.removeprefix("world_map_").removeprefix("indoor_")
-                if clean_key and ext in (".png", ".jpg", ".jpeg", ".webp"):
-                    (art_dir / f"{clean_key}{ext}").write_bytes(data)
-        world = self._install_bundle(bundle, activate_role_id=role_id)
-        self.storage.save_setting("world_customized", True)
-        return {
-            "world": world.to_dict(),
+    def import_worldpack(
+        self, payload: Mapping[str, Any], *, cleaner: ImageCleaner | None = None,
+    ) -> dict[str, Any]:
+        return self._import_world(payload, zipped=True, cleaner=cleaner)
+
+    def _import_world(
+        self, payload: Mapping[str, Any], *, zipped: bool, cleaner: ImageCleaner | None = None,
+    ) -> dict[str, Any]:
+        if self._normalize_scope(payload) != "private":
+            raise ValueError("仅私人窗口可以导入世界。")
+        role_id = str(payload.get("role_id") or self._scoped_role_id() or self._primary_role_id()).strip()
+        request_id = str(payload.get("request_id") or "").strip()
+        if not role_id or len(request_id) > 128:
+            raise ValueError("角色或请求编号无效。")
+        raw, digest = parse_import(payload, role_id, zipped=zipped)
+        if payload.get("preview_hash") and payload["preview_hash"] != digest:
+            raise ValueError("待导入内容已更改，请重新预览。")
+        bundle = prepare_copy(raw, cleaner)
+        counts = {
             "imported_places": len(bundle.places),
             "imported_indoor": len(bundle.indoor_spaces),
-            "imported_assets": len(bundle.embedded_assets or {}),
+            "imported_assets": len(bundle.embedded_assets),
+            "imported_routes": len(bundle.edges),
+            "imported_samples": len(bundle.sample_logs) + len(bundle.sample_memories) + len(bundle.sample_photos),
         }
+        if payload.get("preview") is True:
+            return {**counts, "preview": True, "preview_hash": digest, "mode": "copy", "name": bundle.world.name}
+
+        with stage_files(self.data_dir, bundle) as publish:
+            with self.storage.transaction() as conn:
+                if request_id:
+                    receipt = conn.execute(
+                        "SELECT * FROM world_imports WHERE role_id=? AND request_id=?", (role_id, request_id)
+                    ).fetchone()
+                    if receipt:
+                        existing = self.storage.get_world(receipt["world_id"])
+                        if receipt["digest"] != digest or not existing or existing.role_id != role_id:
+                            raise ValueError("该请求编号已被使用，请核对已有的导入结果。")
+                        return {**counts, "deduplicated": True, "world": existing.to_dict(),
+                                "rollback_snapshot_id": receipt["rollback_snapshot_id"]}
+                rollback_id = ""
+                if self.storage.get_presence(role_id):
+                    snap = capture_world_snapshot(
+                        self, role_id=role_id, slot_kind="auto_pre_import", name="导入世界前自动回档点"
+                    )
+                    rollback_id = snap["snapshot_id"]
+                publish()
+                world = self._install_bundle(bundle, activate_role_id=role_id, override_role_name=DEFAULT_ROLE_NAME)
+                self.storage.save_setting("world_customized", True)
+                if request_id:
+                    conn.execute(
+                        "INSERT INTO world_imports (role_id,request_id,digest,world_id,rollback_snapshot_id) "
+                        "VALUES (?,?,?,?,?)", (role_id, request_id, digest, world.world_id, rollback_id),
+                    )
+        return {**counts, "world": world.to_dict(), "rollback_snapshot_id": rollback_id}
