@@ -154,7 +154,13 @@ async def _h_cocreate_blueprint_export(ctx: RouterContext, req: NeutralRequest) 
     if scope == "group":
         return err("群聊模式下不可导出共创蓝图。", 403)
     title = str(req.query.get("title") or "").strip()
-    data = await asyncio.to_thread(ctx.service.export_mcbp2_blueprint, title=title, scope=scope)
+    try:
+        data = await asyncio.to_thread(
+            ctx.service.export_mcbp2_blueprint, title=title, scope=scope, role_id=req.q("role_id"),
+            selected=req.q_ids("include") or frozenset(), base_rev=int(req.q("base_rev") or 0),
+        )
+    except ValueError as exc:
+        return err(str(exc), 400)
     if data.get("blocked"):
         return err(str(data.get("message") or "群聊模式下不可导出共创蓝图。"), 403)
     return ok(data)

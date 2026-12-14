@@ -1003,10 +1003,37 @@ class CoCreateEngine:
             "message": f"已无损回滚至版本 rev={t_rev}（当前版本 rev={next_rev}）。",
         }
 
-    def export_mcbp2(self, world_id: str, *, title: str = "") -> dict[str, Any]:
+    def export_mcbp2(
+        self, world_id: str, *, title: str = "", selected: frozenset[str] = frozenset(),
+        base_rev: int | None = None,
+    ) -> dict[str, Any]:
         cur = self.get_state(world_id)
-        code = encode_mcbp2_blueprint({**cur["state"], "title": title or "陪伴地图共创蓝图"})
-        return {"ok": True, "world_id": world_id, "rev": cur["rev"], "blueprint": code, "length": len(code)}
+        if selected and base_rev != cur["rev"]:
+            raise ValueError("共创内容已变更，请刷新预览后重新选择。")
+        state = cur["state"]
+        overlay = state.get("theme_overlay") or {}
+        if overlay:
+            overlay = validate_and_calibrate_theme_overlay({
+                **overlay, "name": overlay.get("name") if "theme_name" in selected else "共享主题"
+            })
+        public = {
+            "title": title or "陪伴地图共创蓝图",
+            "theme_overlay": overlay,
+            "atmosphere": normalize_atmosphere_config(state.get("atmosphere")),
+        }
+        known = {"theme_name"}
+        for key in ("sticky_notes", "story_routes", "widgets", "rules"):
+            public[key] = []
+            for index, item in enumerate(state.get(key) or []):
+                selector = f"{key}:{index}"
+                known.add(selector)
+                if selector in selected:
+                    public[key].append(item)
+        if selected - known:
+            raise ValueError("部分选项已不存在，请刷新后重新选择。")
+        code = encode_mcbp2_blueprint(public)
+        return {"ok": True, "world_id": world_id, "rev": cur["rev"], "blueprint": code, "length": len(code),
+                "preview": decode_mcbp2_blueprint(code)}
 
     def import_mcbp2(
         self,

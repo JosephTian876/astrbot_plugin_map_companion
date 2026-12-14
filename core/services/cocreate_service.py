@@ -220,6 +220,8 @@ class CoCreateServiceMixin:
         title: str = "",
         scope: str = "private",
         role_id: str | None = None,
+        selected: frozenset[str] = frozenset(),
+        base_rev: int | None = None,
     ) -> dict[str, Any]:
         if str(scope or "private").strip().lower() == "group":
             return {
@@ -228,8 +230,14 @@ class CoCreateServiceMixin:
                 "code": "group_scope_blocked",
                 "message": "群聊模式下不可导出共创蓝图。",
             }
-        _, world, _, _ = self.resolve_active_context(role_id=role_id)
-        return self.cocreate.export_mcbp2(world.world_id, title=title or f"{world.name} · 共创蓝图")
+        rid = self._scoped_role_id() or self._primary_role_id()
+        presence = self.storage.get_presence(rid)
+        world = self.storage.get_world(presence.world_id) if presence else None
+        if not world or world.role_id != rid:
+            raise ValueError("目标世界已变更，请刷新后重试。")
+        return self.cocreate.export_mcbp2(
+            world.world_id, title=title, selected=selected, base_rev=base_rev,
+        )
 
     @role_scoped
     def import_mcbp2_blueprint(

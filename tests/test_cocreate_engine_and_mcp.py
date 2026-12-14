@@ -601,6 +601,13 @@ async def test_optimistic_lock_zero_write_and_lossless_rollback(tmp_path: Path) 
         bp = svc.export_mcbp2_blueprint()
         assert bp["blueprint"].startswith("MCBP2:")
         decoded = decode_mcbp2_blueprint(bp["blueprint"])
+        assert not any(decoded[key] for key in ("sticky_notes", "story_routes", "widgets", "rules"))
+        assert "梅雨青瓷" not in json.dumps(decoded, ensure_ascii=False)
+        selected = frozenset({"theme_name", "widgets:0", "rules:0"})
+        with pytest.raises(ValueError):
+            svc.export_mcbp2_blueprint(selected=selected, base_rev=bp["rev"] - 1)
+        bp = svc.export_mcbp2_blueprint(selected=selected, base_rev=bp["rev"])
+        decoded = decode_mcbp2_blueprint(bp["blueprint"])
         assert decoded["theme_overlay"]["name"] == "梅雨青瓷"
         assert len(decoded["widgets"]) == 1
         assert len(decoded["rules"]) == 1
