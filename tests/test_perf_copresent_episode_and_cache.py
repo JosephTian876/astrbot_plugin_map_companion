@@ -242,6 +242,17 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
             compact = tiny.body["data"]
             assert "bootstrap" not in compact and not compact["recent_memories_pins"]
             assert compact["indoor_summary"]["room_count"] > 0
+            real_state = svc.get_state
+
+            async def moving(**kwargs):
+                result = await real_state(**kwargs)
+                svc.bump_state_revision()
+                return result
+
+            with patch.object(svc, "get_state", side_effect=moving):
+                response = await h_state(ctx, NeutralRequest(transport="standalone"))
+            assert response.status == 200 and response.body["data"]["refresh_required"]
+            assert "ETag" not in response.headers and "no-store" in response.headers["Cache-Control"]
         finally:
             svc.close()
 

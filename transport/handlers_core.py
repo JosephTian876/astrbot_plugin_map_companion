@@ -241,12 +241,19 @@ async def _encode_cached_json(
                 lifetime = min(lifetime, (expiry - datetime.now(timezone.utc)).total_seconds())
             except (ValueError, TypeError):
                 lifetime = 0.0
-    _STATE_ETAG_CACHE[cache_key] = (rev_sig, etag, time.monotonic() + lifetime)
+    if data.get("refresh_required"):
+        _STATE_ETAG_CACHE.pop(cache_key, None)
+        lifetime = 0.0
+    else:
+        _STATE_ETAG_CACHE[cache_key] = (rev_sig, etag, time.monotonic() + lifetime)
     base_headers: dict[str, str] = {
         "ETag": etag,
         "Cache-Control": "no-cache",
         "Vary": "Accept-Encoding",
     }
+    if data.get("refresh_required"):
+        base_headers.pop("ETag")
+        base_headers["Cache-Control"] = "private, no-store"
     if lifetime > 0 and req.if_none_match(etag):
         return empty(304, headers=base_headers)
     if req.accepts_gzip() and len(raw) >= _GZIP_MIN_BYTES:
@@ -288,6 +295,7 @@ async def _read_view(ctx: RouterContext, req: NeutralRequest, endpoint: str) -> 
         cached = _STATE_ETAG_CACHE.get(cache_key)
         if cached and cached[0] == initial and time.monotonic() < cached[2] and req.if_none_match(cached[1]):
             return empty(304, headers={"ETag": cached[1], "Cache-Control": "no-cache", "Vary": "Accept-Encoding"})
+        refresh_required = False
         for attempt in range(2):
             if include_boot:
                 data = await ctx.service.get_bootstrap(**args)
@@ -303,7 +311,12 @@ async def _read_view(ctx: RouterContext, req: NeutralRequest, endpoint: str) -> 
             if initial == final:
                 break
             if attempt:
-                return err("地图仍在更新，请刷新。", 409, headers={"Cache-Control": "no-store"})
+                if initial.world_id != final.world_id:
+                    return err("当前世界已切换，请重新读取。", 409, headers={"Cache-Control": "no-store"})
+                # During continuous movement, keep the original event cursor and omit the fast validator.
+                refresh_required = True
+                final, rev = initial, initial.revision
+                break
             initial = final
 
         if endpoint == "mobile-bundle":
@@ -317,6 +330,8 @@ async def _read_view(ctx: RouterContext, req: NeutralRequest, endpoint: str) -> 
                 if origin:
                     data["config"]["dashboard_origin"] = origin
         data.update(revision=rev, latest_sse_seq=final.sequence, server_boot_id=final.boot_id, weather_revision=final.weather)
+        if refresh_required:
+            data["refresh_required"] = True
         return await _encode_cached_json(
             req, data, endpoint=endpoint, cache_key=cache_key, rev_num=rev, rev_sig=final,
         )
