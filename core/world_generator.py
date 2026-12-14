@@ -15,13 +15,13 @@ from __future__ import annotations
 
 import inspect
 import json
-import logging
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from . import diagnostics
 from .world_models import (
     DEFAULT_CENTER_LAT,
     DEFAULT_CENTER_LNG,
@@ -41,8 +41,6 @@ from .world_models import (
     utc_now_iso,
 )
 from .worldpack import WORLDPACK_SCHEMA_VERSION, WorldBundle, WorldPackManager
-
-logger = logging.getLogger(__name__)
 
 CANONICAL_FURNITURE_TYPES: frozenset[str] = VALID_FURNITURE_TYPES
 
@@ -854,7 +852,7 @@ async def generate_world_from_persona(
         except Exception as exc:
             fallback_reason = str(exc)
             warnings_list.append(f"模型返回格式降级处理：{exc}")
-            logger.warning("Persona LLM world generation fell back to deterministic builder: %s", exc)
+            diagnostics.logger.warning("Persona LLM world generation fell back to deterministic builder: %s", type(exc).__name__)
             bundle = None
     elif not callable(llm_callable):
         fallback_reason = "no_llm_configured"

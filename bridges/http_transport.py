@@ -19,10 +19,11 @@ Importing ``bridges`` installs :class:`AiohttpHttpTransport` via
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 from typing import Any
 from urllib.parse import urlparse
+
+from . import diagnostics
 
 import aiohttp
 
@@ -37,8 +38,6 @@ try:
 except ImportError:  # pragma: no cover - flat test/standalone import layout
     from core import proxy_config  # type: ignore[no-redef]
     from core.proxy_config import DEFAULT_USER_AGENT, HttpTransportResponse  # type: ignore[no-redef]
-
-logger = logging.getLogger(__name__)
 
 # Shared persistent aiohttp.ClientSession pool (direct + http/https proxies) and
 # httpx.AsyncClient pool (strictly SOCKS5/SOCKS5h only, http2=False to eliminate
@@ -315,20 +314,20 @@ async def _record_pool_error(
             and last_evict is not None
             and (now_m - last_evict) < _EVICTION_COOLDOWN_SECONDS
         ):
-            logger.debug(
-                "Skipping pooled %s eviction during %.1fs cooldown for proxy=%r host=%r exc=%s (errors=%d)",
+            diagnostics.logger.debug(
+                "Skipping pooled %s eviction during %.1fs cooldown for proxied=%s host=%r exc=%s (errors=%d)",
                 pool_kind,
                 _EVICTION_COOLDOWN_SECONDS,
-                key[1],
+                bool(key[1]),
                 host_label,
                 exc_name,
                 count,
             )
             return
-        logger.warning(
-            "Evicting pooled %s client for proxy=%r host=%r exc=%s after %d consecutive error(s) (force=%s, inflight=%d)",
+        diagnostics.logger.warning(
+            "Evicting pooled %s client for proxied=%s host=%r exc=%s after %d consecutive error(s) (force=%s, inflight=%d)",
             pool_kind,
-            key[1],
+            bool(key[1]),
             host_label,
             exc_name,
             count,

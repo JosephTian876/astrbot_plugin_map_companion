@@ -18,12 +18,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import logging
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from . import diagnostics
 
 _POSITIONAL_KINDS = (
     inspect.Parameter.POSITIONAL_ONLY,
@@ -144,7 +143,7 @@ def probe_callable(owner: Any, name: str) -> PeerCallable | None:
     try:
         fn = getattr(owner, name, None)
     except Exception as exc:  # property raising on a half-initialised peer
-        logger.debug("peer attribute %s probe skipped: %s", name, exc)
+        diagnostics.logger.debug("peer attribute %s probe skipped: %s", name, type(exc).__name__)
         return None
     if not callable(fn):
         return None

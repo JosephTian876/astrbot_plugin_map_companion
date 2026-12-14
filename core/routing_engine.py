@@ -20,7 +20,6 @@ Supports:
 from __future__ import annotations
 
 import json
-import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -29,6 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from . import diagnostics
 from .coord_transform import (
     gcj02_to_wgs84,
     great_circle_points,
@@ -38,8 +38,6 @@ from .coord_transform import (
 )
 from .proxy_config import DEFAULT_PROXY_BYPASS_DOMAINS, http_get_bytes, normalize_bypass_domains
 from .world_models import PlaceNode, TransitEdge, WeatherInfo
-
-logger = logging.getLogger(__name__)
 
 # Mode parameters: (detour_multiplier, speed_kmh, fixed_buffer_min, label_zh)
 TRANSIT_MODE_SPECS: dict[str, tuple[float, float, float, str]] = {
@@ -135,7 +133,7 @@ def load_major_rail_hubs(assets_dir: str | Path | None = None) -> list[dict[str,
         raw = json.loads(path.read_text(encoding="utf-8"))
         items = [dict(item) for item in raw if isinstance(item, Mapping) and item.get("code")]
     except Exception as exc:
-        logger.debug("Failed to load major_rail_hubs.json from %s: %s", path, exc)
+        diagnostics.logger.debug("Failed to load major_rail_hubs.json from %s: %s", path, type(exc).__name__)
         items = []
     if assets_dir is None:
         _MAJOR_RAIL_HUBS_CACHE = items
@@ -256,7 +254,7 @@ def load_major_airports(assets_dir: str | Path | None = None) -> list[dict[str, 
         raw = json.loads(path.read_text(encoding="utf-8"))
         items = [dict(item) for item in raw if isinstance(item, Mapping) and item.get("iata")]
     except Exception as exc:
-        logger.debug("Failed to load major_airports.json from %s: %s", path, exc)
+        diagnostics.logger.debug("Failed to load major_airports.json from %s: %s", path, type(exc).__name__)
         items = []
     if assets_dir is None:
         _MAJOR_AIRPORTS_CACHE = items
@@ -1163,7 +1161,7 @@ class RoutingEngine:
                     self._route_cache[cache_key] = healed
                     return healed
             except Exception as exc:
-                logger.debug("SQLite route_cache lookup skipped: %s", exc)
+                diagnostics.logger.debug("SQLite route_cache lookup skipped: %s", type(exc).__name__)
         if callable(self._offline_route_provider):
             try:
                 pack_hit = self._offline_route_provider(cache_key)
@@ -1172,7 +1170,7 @@ class RoutingEngine:
                     self._route_cache[cache_key] = healed
                     return healed
             except Exception as exc:
-                logger.debug("Offline pack cached_routes lookup skipped: %s", exc)
+                diagnostics.logger.debug("Offline pack cached_routes lookup skipped: %s", type(exc).__name__)
         return None
 
     def heal_brouter_dirty_caches(self, storage: Any | None = None) -> dict[str, int]:
@@ -1301,7 +1299,7 @@ class RoutingEngine:
                     ttl_seconds=ROUTE_CACHE_TTL_SECONDS,
                 )
             except Exception as exc:
-                logger.debug("SQLite route_cache write skipped: %s", exc)
+                diagnostics.logger.debug("SQLite route_cache write skipped: %s", type(exc).__name__)
 
     @staticmethod
     def make_cache_key(o_lat: float, o_lng: float, d_lat: float, d_lng: float, mode: str) -> str:
@@ -1356,7 +1354,7 @@ class RoutingEngine:
                 )
                 return res
         except Exception as exc:
-            logger.debug("Online route segment fetch skipped (%s): %s", mode, exc)
+            diagnostics.logger.debug("Online route segment fetch skipped (%s): %s", mode, type(exc).__name__)
         return None
 
     def _compose_hub_corridor_legs(
@@ -1735,7 +1733,7 @@ class RoutingEngine:
                 "source": "osm_fossgis",
             }
         except Exception as exc:
-            logger.debug("FOSSGIS OSRM failed (%s): %s", mode, exc)
+            diagnostics.logger.debug("FOSSGIS OSRM failed (%s): %s", mode, type(exc).__name__)
             return None
 
     async def _fetch_valhalla_route(
@@ -1804,7 +1802,7 @@ class RoutingEngine:
                 "source": "valhalla_fossgis",
             }
         except Exception as exc:
-            logger.debug("FOSSGIS Valhalla failed (%s): %s", mode, exc)
+            diagnostics.logger.debug("FOSSGIS Valhalla failed (%s): %s", mode, type(exc).__name__)
             return None
 
     async def _fetch_brouter_route(
@@ -1867,7 +1865,7 @@ class RoutingEngine:
                     "source": "brouter",
                 }
             except Exception as exc:
-                logger.debug("BRouter profile %s failed (%s): %s", profile, mode, exc)
+                diagnostics.logger.debug("BRouter profile %s failed (%s): %s", profile, mode, type(exc).__name__)
         return None
 
     async def _fetch_osrm_car_fallback(
@@ -1912,7 +1910,7 @@ class RoutingEngine:
                 "source": "osrm",
             }
         except Exception as exc:
-            logger.debug("OSRM driving fallback failed: %s", exc)
+            diagnostics.logger.debug("OSRM driving fallback failed: %s", type(exc).__name__)
             return None
 
     async def _fetch_non_china_route(
@@ -2023,7 +2021,7 @@ class RoutingEngine:
                         on_edge_updated(updated)
                     warmed += 1
             except Exception as exc:
-                logger.debug("Edge pre-warm skipped (%s): %s", edge.edge_id, exc)
+                diagnostics.logger.debug("Edge pre-warm skipped (%s): %s", edge.edge_id, type(exc).__name__)
             finally:
                 self._prewarming_keys.discard(ckey)
         return warmed

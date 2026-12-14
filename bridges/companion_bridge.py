@@ -18,7 +18,6 @@ import copy
 import hashlib
 import inspect
 import json
-import logging
 import re
 import sys
 import time
@@ -28,6 +27,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
+
+from . import diagnostics
 
 try:
     from ..core.fog_of_war import (
@@ -85,8 +86,6 @@ except ImportError:
         settle_awaitable,
     )
     from bridges.scene_whisper import MapSceneWhisperRouter
-
-logger = logging.getLogger(__name__)
 
 PLUGIN_ID = "astrbot_plugin_map_companion"
 STATUS_SCHEMA = "companion.provider-status.v1"
@@ -500,7 +499,7 @@ def discover_private_companion_api() -> Any | None:
             if api is not None:
                 return api
         except Exception as exc:
-            logger.debug("private_companion API discovery probe failed: %s", exc)
+            diagnostics.logger.debug("private_companion API discovery probe failed: %s", type(exc).__name__)
     return None
 
 
@@ -627,7 +626,7 @@ class CompanionBridge:
                     if not self.service.storage.list_worlds(pc_rid):
                         remember(pc_rid, map_rid)
                 except Exception as exc:
-                    logger.debug("Persisting role_id alias %s -> %s skipped: %s", pc_rid, map_rid, exc)
+                    diagnostics.logger.debug("Persisting role_id alias %s -> %s skipped: %s", pc_rid, map_rid, type(exc).__name__)
         if not self._resolved_role_id or self._resolved_role_id == map_rid:
             self._resolved_role_id = pc_rid
         return pc_rid, map_rid
@@ -793,7 +792,7 @@ class CompanionBridge:
                 return {}
             return _json_safe_mapping(raw)
         except Exception as exc:
-            logger.debug("Host capabilities() probe skipped: %s", exc)
+            diagnostics.logger.debug("Host capabilities() probe skipped: %s", type(exc).__name__)
             return {}
 
     def host_capabilities(self) -> dict[str, Any]:
@@ -889,7 +888,7 @@ class CompanionBridge:
                     self._cep_context_token = str(tok or PLUGIN_ID)
                     registered_any = True
                 except Exception as exc:
-                    logger.warning("CEP v1 register_context_provider failed: %s", exc)
+                    diagnostics.logger.warning("CEP v1 register_context_provider failed: %s", type(exc).__name__)
 
         # Hook 2: ExtensionEventBus (6 neutral topics incl. room.state_synced)
         sub_ev = caps.get("subscribe_event")
@@ -910,7 +909,7 @@ class CompanionBridge:
                         self._cep_event_tokens.append((topic, str(sub_tok or f"{PLUGIN_ID}:{topic}")))
                         registered_any = True
                     except Exception as exc:
-                        logger.debug("CEP v1 subscribe_event(%s) failed: %s", topic, exc)
+                        diagnostics.logger.debug("CEP v1 subscribe_event(%s) failed: %s", topic, type(exc).__name__)
 
         # Hook 3: GatewayExtensionMount (/map/* & /map/ws reverse proxy owned by map_companion)
         reg_gw = caps.get("register_gateway_extension")
@@ -939,7 +938,7 @@ class CompanionBridge:
                     self._cep_gateway_token = str(gw_tok or "map")
                     registered_any = True
                 except Exception as exc:
-                    logger.warning("CEP v1 register_gateway_extension failed: %s", exc)
+                    diagnostics.logger.warning("CEP v1 register_gateway_extension failed: %s", type(exc).__name__)
 
         # Hook 4: companion_whisper() -> map-owned scene/streetview/capsule whisper router
         whisper = caps.get("companion_whisper")
@@ -996,7 +995,7 @@ class CompanionBridge:
                         self._cep_ui_card_token = str(card_tok or "map_companion")
                         registered_any = True
             except Exception as exc:
-                logger.debug("CEP v1 register_ui_extension_card failed: %s", exc)
+                diagnostics.logger.debug("CEP v1 register_ui_extension_card failed: %s", type(exc).__name__)
 
         # Hook 6 (CEP v2): companion.external-state.v1 & companion.external-proactive.v1
         if caps.get("put_external_state") is not None:
@@ -1103,7 +1102,7 @@ class CompanionBridge:
                 asyncio.run_coroutine_threadsafe(result, main_loop)
                 return {"accepted": True, "dispatched": "main_loop"}
             except Exception as exc:
-                logger.debug("CEP coroutine dispatch onto main_loop skipped: %s", exc)
+                diagnostics.logger.debug("CEP coroutine dispatch onto main_loop skipped: %s", type(exc).__name__)
         return result
 
     def _on_cep_role_state_changed(self, payload: Mapping[str, Any] | None = None) -> Any:
@@ -1157,7 +1156,7 @@ class CompanionBridge:
                 if callable(reconciler) and isinstance(reconcile_snap, Mapping):
                     reconciler(role_id=map_rid or None, snapshot=reconcile_snap)
             except Exception as exc:
-                logger.debug("Post-schedule authoritative presence reconcile skipped: %s", exc)
+                diagnostics.logger.debug("Post-schedule authoritative presence reconcile skipped: %s", type(exc).__name__)
             return {"accepted": True, **commit_res}
         is_role_state_ev = (
             kind in ("role_state", "state", "location", "busy")
@@ -1207,7 +1206,7 @@ class CompanionBridge:
                 if callable(reconciler):
                     reconciler(role_id=map_rid or None, snapshot=merged)
             except Exception as exc:
-                logger.debug("CEP v1 role_state reconcile skipped: %s", exc)
+                diagnostics.logger.debug("CEP v1 role_state reconcile skipped: %s", type(exc).__name__)
             return {"accepted": True}
         if kind == "mood":
             return {"accepted": True}
@@ -1319,7 +1318,7 @@ class CompanionBridge:
                 return {"ok": True, "token": self._cep_v2_state_token, "payload": payload}
             return {"ok": bool(res is not False), "payload": payload}
         except Exception as exc:
-            logger.debug("CEP v2 put_external_state failed: %s", exc)
+            diagnostics.logger.debug("CEP v2 put_external_state failed: %s", type(exc).__name__)
             return {"ok": False, "reason": str(exc)}
 
     def record_cep_v2_afterglow(
@@ -1369,7 +1368,7 @@ class CompanionBridge:
                     return {"ok": False, "reason": "async_requires_loop"}
             return {"ok": _peer_result_ok(res), "result": dict(res) if isinstance(res, Mapping) else res}
         except Exception as exc:
-            logger.debug("CEP v2 record_external_afterglow failed: %s", exc)
+            diagnostics.logger.debug("CEP v2 record_external_afterglow failed: %s", type(exc).__name__)
             return {"ok": False, "reason": str(exc)}
 
     def try_register(self, host_api: Any | None = None) -> bool:
@@ -1442,9 +1441,9 @@ class CompanionBridge:
                         self._accepted_callbacks = frozenset(k for k in _OPTIONAL_PROVIDER_CALLBACKS if k in accepted_kwargs)
                         legacy_ok = True
                     except Exception as exc:
-                        logger.warning("Failed to register WorldProvider with private_companion: %s", exc)
+                        diagnostics.logger.warning("Failed to register WorldProvider with private_companion: %s", type(exc).__name__)
                 else:
-                    logger.debug("register_world_provider requires unsupported params %s", sorted(missing))
+                    diagnostics.logger.debug("register_world_provider requires unsupported params %s", sorted(missing))
 
         # Tier-0 upstream vanilla private_companion readonly-snapshot fallback bridge:
         # Connects out-of-the-box for ordinary AstrBot Marketplace users running vanilla private_companion
@@ -1464,7 +1463,7 @@ class CompanionBridge:
                 tier0_ok = True
 
         if not cep_ok and not legacy_ok and not tier0_ok:
-            logger.debug("private_companion detected without CEP/WorldProvider/readonly snapshot; running standalone")
+            diagnostics.logger.debug("private_companion detected without CEP/WorldProvider/readonly snapshot; running standalone")
             return False
 
         self._host_api = api
@@ -1494,7 +1493,7 @@ class CompanionBridge:
                 # Stage II outbound cottage room-sync hook (only when the service declares it).
                 attach.call(**hook_kwargs, room_sync_fn=self.push_room_sync)
         except Exception as exc:
-            logger.debug("Companion service hook binding skipped: %s", exc)
+            diagnostics.logger.debug("Companion service hook binding skipped: %s", type(exc).__name__)
 
         # Pull initial live phone device context if phone already reported before map booted.
         initial_getter = caps.first(("get_device_context", "get_world_map_user_device_context"))
@@ -1504,13 +1503,13 @@ class CompanionBridge:
                 if isinstance(initial_ctx, Mapping) and initial_ctx.get("available"):
                     self.on_user_device_context(initial_ctx)
             except Exception as exc:
-                logger.debug("Initial user device context pull skipped: %s", exc)
+                diagnostics.logger.debug("Initial user device context pull skipped: %s", type(exc).__name__)
 
         # Dynamically pull connected character's real name & profile (zero hardcoded lore!).
         try:
             self.sync_role_profile_from_host()
         except Exception as exc:
-            logger.debug("Initial companion role profile sync skipped: %s", exc)
+            diagnostics.logger.debug("Initial companion role profile sync skipped: %s", type(exc).__name__)
 
         # On CEP v1/v2 or Tier-0 connections, immediately pull authoritative snapshot & reconcile
         # schedule + current indoor room/activity so restarts never miss events!
@@ -1518,14 +1517,14 @@ class CompanionBridge:
             try:
                 self.reconcile_from_host_snapshot(force=True)
             except Exception as exc:
-                logger.debug("Initial host snapshot reconciliation skipped: %s", exc)
+                diagnostics.logger.debug("Initial host snapshot reconciliation skipped: %s", type(exc).__name__)
         if self._cep_v2_state_active:
             try:
                 self.sync_cep_v2_external_state(scope="private")
             except Exception as exc:
-                logger.debug("Initial CEP v2 external state push skipped: %s", exc)
+                diagnostics.logger.debug("Initial CEP v2 external state push skipped: %s", type(exc).__name__)
 
-        logger.info(
+        diagnostics.logger.info(
             "Connected to private_companion (tier=%s, cep_v1=%s, cep_v2=%s, tier0=%s, legacy_reg=%s, events=%d, gateway_mount=%s, ui_card=%s)",
             self.bridge_tier,
             self._cep_mode,
@@ -1548,7 +1547,7 @@ class CompanionBridge:
                         listen.call(PLUGIN_ID, self.on_sleep_state_changed, plugin=plugin_obj) or ""
                     )
                 except Exception as exc:
-                    logger.debug("register_sleep_state_listener skipped: %s", exc)
+                    diagnostics.logger.debug("register_sleep_state_listener skipped: %s", type(exc).__name__)
         if "on_room_hint" not in self._accepted_callbacks:
             listen_hint = caps.first(("register_room_hint_listener", "register_world_hint_listener"))
             is_active = lambda: bool(self._is_enabled_fn() and self._is_ready_fn())  # noqa: E731
@@ -1565,7 +1564,7 @@ class CompanionBridge:
                         else "unregister_world_hint_listener"
                     )
                 except Exception as exc:
-                    logger.debug("%s skipped: %s", listen_hint.name, exc)
+                    diagnostics.logger.debug("%s skipped: %s", listen_hint.name, type(exc).__name__)
 
     def _probe_astrbot_native_persona(self) -> tuple[str, str]:
         """Read-only synchronous probe of AstrBot's native ``context.persona_mgr`` for standalone mode."""
@@ -1685,7 +1684,7 @@ class CompanionBridge:
             try:
                 res = pc.call(**filtered)
             except Exception as exc:
-                logger.debug("Role profile probe %s skipped: %s", pc.name, exc)
+                diagnostics.logger.debug("Role profile probe %s skipped: %s", pc.name, type(exc).__name__)
                 return None
             return None if discard_awaitable(res) else res
 
@@ -2019,7 +2018,7 @@ class CompanionBridge:
             try:
                 raw = pc.call(**filtered)
             except Exception as exc:
-                logger.debug("Live mood probe %s skipped: %s", pc.name, exc)
+                diagnostics.logger.debug("Live mood probe %s skipped: %s", pc.name, type(exc).__name__)
                 continue
             if discard_awaitable(raw):
                 continue
@@ -2100,7 +2099,7 @@ class CompanionBridge:
             wanted["role_id"] = role_id
         filtered = pc.filter_kwargs(wanted)
         if pc.missing_required(0, filtered):
-            logger.debug("Host getter %s requires unsupported params; skipped", pc.name)
+            diagnostics.logger.debug("Host getter %s requires unsupported params; skipped", pc.name)
             return None
         res = pc.call(**filtered)
         return None if discard_awaitable(res) else res
@@ -2491,7 +2490,7 @@ class CompanionBridge:
                             res = retry_res
                 _merge_mapping(res)
             except Exception as exc:
-                logger.debug("Companion snapshot probe %s skipped: %s", pc.name, exc)
+                diagnostics.logger.debug("Companion snapshot probe %s skipped: %s", pc.name, type(exc).__name__)
 
         # 2. Read-only probe of V2 configuration_values for owner/user avatar & identity ONLY
         # (NEVER probe nonexistent field_id='sleep.status'!)
@@ -2555,7 +2554,7 @@ class CompanionBridge:
                     if isinstance(tz_res, Mapping) and tz_res:
                         _merge_mapping({"timezone_policy": tz_res})
                 except Exception as exc:
-                    logger.debug("Public timezone_policy probe skipped: %s", exc)
+                    diagnostics.logger.debug("Public timezone_policy probe skipped: %s", type(exc).__name__)
 
         # 3b. Legacy gap-filling read-only probe of controller.application internals ONLY when needed
         # (never runs deprecated probes when public get_companion_snapshot() already populated state!)
@@ -2585,7 +2584,7 @@ class CompanionBridge:
                                         snap["energy"] = rs["energy"]
                                     break
                             except Exception as exc:
-                                logger.debug("Legacy role_state.%s probe skipped: %s", attr, exc)
+                                diagnostics.logger.debug("Legacy role_state.%s probe skipped: %s", attr, type(exc).__name__)
                 cal = getattr(app, "calendar", None)
                 occ_pc = probe_callable(cal, "occurrences") if cal is not None else None
                 if occ_pc is not None and occ_pc.can_call() and not snap["active_schedule"]:
@@ -2600,7 +2599,7 @@ class CompanionBridge:
                                 if title:
                                     snap["active_schedule"] = title[:160]
                     except Exception as exc:
-                        logger.debug("Legacy calendar.occurrences probe skipped: %s", exc)
+                        diagnostics.logger.debug("Legacy calendar.occurrences probe skipped: %s", type(exc).__name__)
                 if not snap["today_outfit"] or not snap["daily_outfit"]:
                     for outfit_owner in (getattr(app, "daily_outfit", None), getattr(app, "outfit_planner", None), app):
                         outfit_pc = probe_callable(outfit_owner, "today_outfit") if outfit_owner is not None else None
@@ -2625,7 +2624,7 @@ class CompanionBridge:
                                 if snap["today_outfit"] or snap["daily_outfit"]:
                                     break
                             except Exception as exc:
-                                logger.debug("Legacy today_outfit probe skipped: %s", exc)
+                                diagnostics.logger.debug("Legacy today_outfit probe skipped: %s", type(exc).__name__)
 
         # Defensive sanitization: discard accidental stringified dict/list reprs in outfit fields
         snap["today_outfit"] = sanitize_outfit_text(snap.get("today_outfit"), 220)
@@ -2760,7 +2759,7 @@ class CompanionBridge:
                 else:
                     presence_res = reconciler(role_id=map_rid, snapshot=snap) or {}
             except Exception as exc:
-                logger.debug("Authoritative host presence reconcile skipped: %s", exc)
+                diagnostics.logger.debug("Authoritative host presence reconcile skipped: %s", type(exc).__name__)
 
         return {
             "reconciled": True,
@@ -2892,14 +2891,14 @@ class CompanionBridge:
                             discard_awaitable(res_clr)
                             unregistered_any = True
                         except Exception as exc:
-                            logger.debug("clear_external_state error ignored: %s", exc)
+                            diagnostics.logger.debug("clear_external_state error ignored: %s", type(exc).__name__)
             if cep_ctx_tok:
                 unreg_ctx = caps.get("unregister_context_provider")
                 if unreg_ctx is not None and unreg_ctx.can_call(cep_ctx_tok):
                     try:
                         unregistered_any = bool(unreg_ctx.call(cep_ctx_tok)) or unregistered_any
                     except Exception as exc:
-                        logger.debug("unregister_context_provider error ignored: %s", exc)
+                        diagnostics.logger.debug("unregister_context_provider error ignored: %s", type(exc).__name__)
             if cep_ev_tokens:
                 unsub_ev = caps.get("unsubscribe_event")
                 if unsub_ev is not None:
@@ -2908,21 +2907,21 @@ class CompanionBridge:
                             try:
                                 unregistered_any = bool(unsub_ev.call(ev_tok)) or unregistered_any
                             except Exception as exc:
-                                logger.debug("unsubscribe_event error ignored: %s", exc)
+                                diagnostics.logger.debug("unsubscribe_event error ignored: %s", type(exc).__name__)
             if cep_gw_tok:
                 unreg_gw = caps.get("unregister_gateway_extension")
                 if unreg_gw is not None and unreg_gw.can_call(cep_gw_tok):
                     try:
                         unregistered_any = bool(unreg_gw.call(cep_gw_tok)) or unregistered_any
                     except Exception as exc:
-                        logger.debug("unregister_gateway_extension error ignored: %s", exc)
+                        diagnostics.logger.debug("unregister_gateway_extension error ignored: %s", type(exc).__name__)
             if cep_card_tok:
                 unreg_card = caps.get("unregister_ui_extension_card")
                 if unreg_card is not None and unreg_card.can_call(cep_card_tok):
                     try:
                         unregistered_any = bool(unreg_card.call(cep_card_tok)) or unregistered_any
                     except Exception as exc:
-                        logger.debug("unregister_ui_extension_card error ignored: %s", exc)
+                        diagnostics.logger.debug("unregister_ui_extension_card error ignored: %s", type(exc).__name__)
 
         # 2. Cleanly unregister legacy secondary listeners & WorldProvider
         for token_attr, unreg_name in (
@@ -2936,14 +2935,14 @@ class CompanionBridge:
                 try:
                     unreg_listener.call(token)
                 except Exception as exc:
-                    logger.debug("%s error ignored: %s", unreg_name, exc)
+                    diagnostics.logger.debug("%s error ignored: %s", unreg_name, type(exc).__name__)
         unreg = caps.get("unregister_world_provider") if (caps is not None and reg_id) else None
         self._caps = None
         if unreg is not None and unreg.can_call(reg_id):
             try:
                 unregistered_any = bool(unreg.call(reg_id)) or unregistered_any
             except Exception as exc:
-                logger.debug("unregister_world_provider error ignored: %s", exc)
+                diagnostics.logger.debug("unregister_world_provider error ignored: %s", type(exc).__name__)
         return unregistered_any
 
     async def aclose(self) -> bool:
@@ -3592,7 +3591,7 @@ class CompanionBridge:
                 cur_rev = int(getattr(self.service, "_state_revision", 0) or 0)
                 self._globe_telemetry_cache[key] = (time.monotonic(), cur_rev, proj)
             except Exception as exc:
-                logger.debug("Async globe telemetry cache refresh skipped: %s", exc)
+                diagnostics.logger.debug("Async globe telemetry cache refresh skipped: %s", type(exc).__name__)
             finally:
                 self._globe_refresh_tasks.pop(key, None)
 
@@ -3948,7 +3947,7 @@ class CompanionBridge:
                     "fallback": str(res.get("fallback") or "").strip(),
                 }
         except Exception as exc:
-            logger.debug("private_companion task_model_route(%s) skipped: %s", route_kind, exc)
+            diagnostics.logger.debug("private_companion task_model_route(%s) skipped: %s", route_kind, type(exc).__name__)
         return {"connected": bool(self.is_connected), "kind": route_kind, "provider": "", "fallback": ""}
 
     def push_mobile_event(
@@ -3988,7 +3987,7 @@ class CompanionBridge:
                 res = raw_fn(uid, namespace, ev, payload)
                 return int(res or 0) if not inspect.isawaitable(res) else 0
         except Exception as exc:
-            logger.debug("push_mobile_event(%s, %s) skipped: %s", namespace, ev, exc)
+            diagnostics.logger.debug("push_mobile_event(%s, %s) skipped: %s", namespace, ev, type(exc).__name__)
         return 0
 
     async def notify_host_presence_interaction(self, **event: Any) -> bool:
@@ -4029,18 +4028,18 @@ class CompanionBridge:
                     await settle_awaitable(emitter.call("world.presence_changed", payload), timeout=2.0)
                     return True
                 except Exception as exc:
-                    logger.debug("Host extension_bus %s('world.presence_changed') skipped: %s", emitter.name, exc)
+                    diagnostics.logger.debug("Host extension_bus %s('world.presence_changed') skipped: %s", emitter.name, type(exc).__name__)
 
         # Fallback: legacy read-only presence notification callbacks (NEVER push_role_state!)
         for pc in caps.available(("on_map_presence_changed", "notify_world_presence", "record_world_presence_event")):
             if not pc.can_call_with_payload(payload):
-                logger.debug("Host presence notify %s declares incompatible params; skipped", pc.name)
+                diagnostics.logger.debug("Host presence notify %s declares incompatible params; skipped", pc.name)
                 continue
             try:
                 await settle_awaitable(pc.call_with_payload(payload), timeout=2.0)
                 return True
             except Exception as exc:
-                logger.debug("Host presence notify %s skipped: %s", pc.name, exc)
+                diagnostics.logger.debug("Host presence notify %s skipped: %s", pc.name, type(exc).__name__)
 
         return False
 
@@ -4266,7 +4265,7 @@ class CompanionBridge:
                         if extracted is not None:
                             return extracted
                 except Exception as exc:
-                    logger.debug("CEP read_extension_artifact(%s) skipped: %s", aid, exc)
+                    diagnostics.logger.debug("CEP read_extension_artifact(%s) skipped: %s", aid, type(exc).__name__)
 
         # 2. Clean in-memory host native image service store probe (no SQLite scraping, no os.walk!)
         controller = getattr(api, "controller", None)
@@ -4378,7 +4377,7 @@ class CompanionBridge:
                         self.service.storage.add_photo_pin(cleaned)
                         marked_unresolvable += 1
         except Exception as exc:
-            logger.debug("Foreign photo pin backfill skipped: %s", exc)
+            diagnostics.logger.debug("Foreign photo pin backfill skipped: %s", type(exc).__name__)
         return {"repaired": repaired, "marked_unresolvable": marked_unresolvable}
 
     def on_photo_generated(self, event: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
@@ -4738,7 +4737,7 @@ class CompanionBridge:
         try:
             res = await settle_awaitable(handler.call_with_payload(normalized), timeout=3.0)
         except Exception as exc:
-            logger.debug("Spatial interaction handling skipped: %s", exc)
+            diagnostics.logger.debug("Spatial interaction handling skipped: %s", type(exc).__name__)
             return {"accepted": False, "reason": f"error:{type(exc).__name__}"}
         return dict(res) if isinstance(res, Mapping) else {"accepted": bool(res)}
 
@@ -4759,7 +4758,7 @@ class CompanionBridge:
         try:
             res = await settle_awaitable(apply.call_with_payload(doc), timeout=3.0)
         except Exception as exc:
-            logger.debug("Inbound room sync skipped: %s", exc)
+            diagnostics.logger.debug("Inbound room sync skipped: %s", type(exc).__name__)
             return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": f"error:{type(exc).__name__}"}
         out = dict(res) if isinstance(res, Mapping) else {"accepted": bool(res)}
         out.setdefault("schema", ROOM_SYNC_SCHEMA)
@@ -4836,7 +4835,7 @@ class CompanionBridge:
                 return False
             return _peer_result_ok(await settle_awaitable(patcher.call_with_payload(patch, **ids), timeout=3.0))
         except Exception as exc:
-            logger.debug("Outbound cottage room sync skipped: %s", exc)
+            diagnostics.logger.debug("Outbound cottage room sync skipped: %s", type(exc).__name__)
             return False
 
     def pull_room_sync(self, *, user_id: str = "", role_id: str = "", host_api: Any | None = None) -> dict[str, Any] | None:
@@ -4874,7 +4873,7 @@ class CompanionBridge:
                         if norm is not None:
                             return norm
             except Exception as exc:
-                logger.debug("sync_room_state('get') skipped: %s", exc)
+                diagnostics.logger.debug("sync_room_state('get') skipped: %s", type(exc).__name__)
 
         reader = caps.get("get_room_sync_state")
         if reader is not None and reader.can_call(**ids):
@@ -4885,7 +4884,7 @@ class CompanionBridge:
                     if norm is not None:
                         return norm
             except Exception as exc:
-                logger.debug("get_room_sync_state skipped: %s", exc)
+                diagnostics.logger.debug("get_room_sync_state skipped: %s", type(exc).__name__)
         getter = caps.get("get_cottage_room_layout")
         if getter is not None and getter.can_call(**ids):
             try:
@@ -4905,7 +4904,7 @@ class CompanionBridge:
                             default_origin="private_companion",
                         )
             except Exception as exc:
-                logger.debug("get_cottage_room_layout pull_room_sync skipped: %s", exc)
+                diagnostics.logger.debug("get_cottage_room_layout pull_room_sync skipped: %s", type(exc).__name__)
         return None
 
     # ---------------------------------- Callback (J): Real-Time Sleep State Push
@@ -4974,7 +4973,7 @@ class CompanionBridge:
                     return out
                 return {"delivered": bool(res), "blocked": False, "reason": "ok" if res else "not_delivered"}
             except Exception as exc:
-                logger.debug("submit_extension_media_moment(active_chat) bridge call failed: %s", exc)
+                diagnostics.logger.debug("submit_extension_media_moment(active_chat) bridge call failed: %s", type(exc).__name__)
                 return {"delivered": False, "blocked": False, "reason": f"error:{exc}"}
 
         # Legacy fallback: deliver_world_photo_to_user
@@ -5001,7 +5000,7 @@ class CompanionBridge:
                 return out
             return {"delivered": bool(res), "blocked": False, "reason": "ok" if res else "not_delivered"}
         except Exception as exc:
-            logger.debug("deliver_world_photo_to_user bridge call failed: %s", exc)
+            diagnostics.logger.debug("deliver_world_photo_to_user bridge call failed: %s", type(exc).__name__)
             return {"delivered": False, "blocked": False, "reason": f"error:{exc}"}
 
     async def submit_autonomous_photo_moment(
@@ -5082,7 +5081,7 @@ class CompanionBridge:
                     res = await settle_awaitable(pro_sig.call(sig_id, **sig_kwargs), timeout=15.0)
                     return _normalize_proactive_response(res)
                 except Exception as exc:
-                    logger.debug("CEP v2 submit_proactive_signal failed: %s", exc)
+                    diagnostics.logger.debug("CEP v2 submit_proactive_signal failed: %s", type(exc).__name__)
                     return {"submitted": False, "fallback_pin_only": True, "reason": f"error:{exc}"}
 
         # Priority 1: CEP v1 minimal primitive #2 — submit_extension_media_moment(payload, mode="proactive")
@@ -5095,7 +5094,7 @@ class CompanionBridge:
                 )
                 return _normalize_proactive_response(res)
             except Exception as exc:
-                logger.debug("submit_extension_media_moment(proactive) bridge call failed: %s", exc)
+                diagnostics.logger.debug("submit_extension_media_moment(proactive) bridge call failed: %s", type(exc).__name__)
                 return {"submitted": False, "fallback_pin_only": True, "reason": f"error:{exc}"}
 
         # Legacy fallback: submit_autonomous_photo_moment
@@ -5109,7 +5108,7 @@ class CompanionBridge:
             res = await settle_awaitable(submit.call_with_payload(req), timeout=15.0)
             return _normalize_proactive_response(res)
         except Exception as exc:
-            logger.debug("submit_autonomous_photo_moment bridge call failed: %s", exc)
+            diagnostics.logger.debug("submit_autonomous_photo_moment bridge call failed: %s", type(exc).__name__)
             return {"submitted": False, "fallback_pin_only": True, "reason": f"error:{exc}"}
 
     # ---------------------- Opt-In Cottage House Style Sync (companion.room-sync.v1)
@@ -5237,7 +5236,7 @@ class CompanionBridge:
                         "host_result": dict(res) if isinstance(res, Mapping) else {"ok": True},
                     }
                 except Exception as exc:
-                    logger.debug("Cottage sync_room_state houseStyle push skipped: %s", exc)
+                    diagnostics.logger.debug("Cottage sync_room_state houseStyle push skipped: %s", type(exc).__name__)
                     return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": str(exc)}
         patcher = caps.get("patch_cottage_room_layout") if caps is not None else None
         if patcher is None:
@@ -5276,7 +5275,7 @@ class CompanionBridge:
                 "host_result": dict(res) if isinstance(res, Mapping) else {"ok": bool(res) if res is not None else True},
             }
         except Exception as exc:
-            logger.debug("Cottage houseStyle sync skipped: %s", exc)
+            diagnostics.logger.debug("Cottage houseStyle sync skipped: %s", type(exc).__name__)
             return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": str(exc)}
 
     # ---------------------- Best-Effort External Album Registration (v2.4.2+)
@@ -5459,7 +5458,7 @@ async def invoke_external_album_image_registration(
         )
         res = await settle_awaitable(raw_res, timeout=15.0)
     except Exception as exc:
-        logger.debug("private_companion record_external_album_image best-effort call skipped: %s", exc)
+        diagnostics.logger.debug("private_companion record_external_album_image best-effort call skipped: %s", type(exc).__name__)
         return {
             "recorded": False,
             "skipped": True,

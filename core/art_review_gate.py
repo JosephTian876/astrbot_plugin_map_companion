@@ -18,19 +18,18 @@ import base64
 import inspect
 import io
 import json
-import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import diagnostics
+
 try:
     from PIL import Image
 except Exception:  # pragma: no cover - Pillow optional in minimal test envs
     Image = None  # type: ignore[assignment]
-
-logger = logging.getLogger(__name__)
 
 DEFAULT_VLM_REVIEW_TIMEOUT_S: float = 45.0
 TIER1_DECISION_PROBE_TIMEOUT_S: float = 10.0
@@ -387,7 +386,7 @@ class ArtVisionReviewGate:
                         timeout=min(self.timeout_seconds, self.tier1_timeout_seconds),
                     )
         except Exception as exc:
-            logger.debug("ArtVisionReviewGate Tier 1 decision probe fell back: %s", exc)
+            diagnostics.logger.debug("ArtVisionReviewGate Tier 1 decision probe fell back: %s", type(exc).__name__)
             return None
 
         if raw_ans is None:
@@ -549,7 +548,7 @@ class ArtVisionReviewGate:
                 )
                 used_pid = "injected_vision"
             except Exception as exc:
-                logger.debug("ArtVisionReviewGate injected vision callable failed: %s", exc)
+                diagnostics.logger.debug("ArtVisionReviewGate injected vision callable failed: %s", type(exc).__name__)
                 raw_text = ""
 
         if not raw_text:
@@ -567,7 +566,7 @@ class ArtVisionReviewGate:
                         used_pid = pid
                         break
                 except Exception as exc:
-                    logger.debug("ArtVisionReviewGate Tier 2 provider %s skipped: %s", pid, exc)
+                    diagnostics.logger.debug("ArtVisionReviewGate Tier 2 provider %s skipped: %s", pid, type(exc).__name__)
                     continue
 
         if not raw_text:
@@ -684,7 +683,7 @@ class ArtVisionReviewGate:
             try:
                 regen = await regenerate_fn(refined_prompt)
             except Exception as exc:
-                logger.debug("ArtVisionReviewGate regenerate attempt %d failed: %s", attempt, exc)
+                diagnostics.logger.debug("ArtVisionReviewGate regenerate attempt %d failed: %s", attempt, type(exc).__name__)
                 break
             if regen is None:
                 break

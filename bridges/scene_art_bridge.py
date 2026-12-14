@@ -8,7 +8,6 @@ Clean backward-compatible facade composing cohesive submodules under
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 from collections.abc import Callable
 from typing import Any
@@ -79,8 +78,6 @@ from .scene_art.common import (  # noqa: F401
 from .scene_art.generation import SceneArtGenerationMixin
 from .scene_art.media_jobs import SceneArtMediaJobsMixin
 from .scene_art.providers import SceneArtProvidersMixin
-
-logger = logging.getLogger(__name__)
 
 
 class SceneArtBridge(SceneArtProvidersMixin, SceneArtBackendsMixin, SceneArtGenerationMixin, SceneArtMediaJobsMixin):

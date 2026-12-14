@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import logging
 import time
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from .. import diagnostics
 from ..coord_transform import haversine_km
 from ..indoor_3d_schema import normalize_house_style
 from ..presence_fsm import DEFAULT_CO_PRESENT_TTL_MINUTES, compute_co_present_expires_at
@@ -37,8 +37,6 @@ from ..spatial_interaction import (
 from ..world_models import IndoorSpace, PlaceMemory, PlaceNode, new_id, utc_now_iso
 from .base import MapServiceBase
 from .role_scope import current_scope, role_scoped
-
-logger = logging.getLogger(__name__)
 
 
 def _finite_coord(raw: Any) -> float | None:
@@ -496,7 +494,7 @@ class SpatialHooksMixin(MapServiceBase):
                     res = await res
                 pushed = bool(res)
             except Exception as exc:
-                logger.debug("Outbound room_sync hook skipped: %s", exc)
+                diagnostics.logger.debug("Outbound room_sync hook skipped: %s", type(exc).__name__)
         elif payload.get("decor_style") and callable(getattr(self, "_cottage_style_sync_fn", None)):
             try:
                 res = self._cottage_style_sync_fn(payload["decor_style"])
@@ -504,6 +502,6 @@ class SpatialHooksMixin(MapServiceBase):
                     res = await res
                 pushed = bool(res)
             except Exception as exc:
-                logger.debug("Legacy cottage_style_sync fallback skipped: %s", exc)
+                diagnostics.logger.debug("Legacy cottage_style_sync fallback skipped: %s", type(exc).__name__)
 
         return {"ok": True, "pushed": pushed, "room_sync": payload}

@@ -11,16 +11,15 @@ with zero map-specific code or ``together`` coupling.
 from __future__ import annotations
 
 import inspect
-import logging
 from collections.abc import Callable, Mapping
 from typing import Any
+
+from . import diagnostics
 
 try:
     from .peer_probe import probe_callable, settle_awaitable
 except ImportError:
     from bridges.peer_probe import probe_callable, settle_awaitable
-
-logger = logging.getLogger(__name__)
 
 WHISPER_LLM_TIMEOUT_SECONDS = 90.0
 
@@ -217,7 +216,7 @@ class MapSceneWhisperRouter:
             if inspect.isawaitable(res):
                 res = await settle_awaitable(res, timeout=WHISPER_LLM_TIMEOUT_SECONDS)
         except Exception as exc:
-            logger.debug("CEP v1 companion_whisper call failed: %s", exc)
+            diagnostics.logger.debug("CEP v1 companion_whisper call failed: %s", type(exc).__name__)
             return None
 
         if isinstance(res, Mapping):

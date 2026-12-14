@@ -14,7 +14,6 @@ import asyncio
 import gzip
 import io
 import ipaddress
-import logging
 import os
 import socket
 import time
@@ -25,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple, Protocol, runtime_checkable
 from urllib.parse import urlencode, urlparse, urlsplit, urlunsplit
 
-logger = logging.getLogger(__name__)
+from . import diagnostics
 
 MAX_TILEJSON_DECOMPRESSED_BYTES: int = 1 * 1024 * 1024
 MAX_PROXY_DECOMPRESSED_BYTES: int = 8 * 1024 * 1024
@@ -383,7 +382,7 @@ async def reset_shared_http_clients() -> None:
         try:
             await reset()
         except Exception:
-            logger.debug("HTTP transport reset failed", exc_info=True)
+            diagnostics.logger.debug("HTTP transport reset failed", exc_info=True)
 
 
 async def close_shared_http_clients() -> None:
@@ -845,7 +844,7 @@ async def http_get_bytes(
             try:
                 await note(last_proxy_ref[0])
             except Exception:
-                logger.debug("HTTP transport note_timeout failed", exc_info=True)
+                diagnostics.logger.debug("HTTP transport note_timeout failed", exc_info=True)
         raise
 
 

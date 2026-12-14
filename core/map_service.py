@@ -8,7 +8,6 @@ imports any AstrBot SDK module.
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 import threading
 from collections.abc import Awaitable, Callable, Mapping
@@ -16,6 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from . import diagnostics
 from .encounter_engine import EncounterEngine
 from .geo_gateway import GeoGateway
 from .spatial_renderer import VisionSnapshotCache
@@ -80,8 +80,6 @@ from .services.common import (  # noqa: F401  (backward-compatible re-exports)
     normalize_scene_auto_cooldown,
     normalize_scene_auto_daily_limit,
 )
-
-logger = logging.getLogger(__name__)
 
 __all__ = [
     "MapCompanionService",
@@ -157,7 +155,7 @@ class MapCompanionService(
             try:
                 effective_proxy = validate_proxy_url(effective_proxy)
             except ValueError:
-                logger.warning("Ignoring invalid initial proxy_url configuration")
+                diagnostics.logger.warning("Ignoring invalid initial proxy_url configuration")
                 effective_proxy = ""
         merged_cfg["proxy_url"] = effective_proxy
         merged_cfg["http_proxy"] = effective_proxy
@@ -270,7 +268,7 @@ class MapCompanionService(
                     config=self.config,
                 )
         except Exception as exc:
-            logger.debug("Boot performance tuning apply skipped: %s", exc)
+            diagnostics.logger.debug("Boot performance tuning apply skipped: %s", type(exc).__name__)
         self.geo_gateway.set_offline_dem_provider(self.offline_packs.get_dem_tile)
         self.routing_engine.set_offline_route_provider(self.offline_packs.lookup_cached_route)
 
@@ -357,13 +355,13 @@ class MapCompanionService(
         try:
             healed = self.routing_engine.heal_brouter_dirty_caches(self.storage)
             if healed.get("route_cache_healed") or healed.get("edges_healed"):
-                logger.info(
+                diagnostics.logger.info(
                     "Self-healed BRouter transit durations (route_cache=%d, transit_edges=%d)",
                     healed.get("route_cache_healed", 0),
                     healed.get("edges_healed", 0),
                 )
         except Exception as exc:
-            logger.debug("Startup BRouter cache self-heal skipped: %s", exc)
+            diagnostics.logger.debug("Startup BRouter cache self-heal skipped: %s", type(exc).__name__)
 
     # ----------------------------------------------------- Lifecycle & Hooks
     def attach_hooks(
@@ -513,7 +511,7 @@ class MapCompanionService(
                 self._routine_embed_fn,
             )
         except Exception as exc:
-            logger.debug("Routine prototype router unavailable; failing open: %s", exc)
+            diagnostics.logger.debug("Routine prototype router unavailable; failing open: %s", type(exc).__name__)
             return None
 
     def register_cep_scene_chat_handler(self, handler: Callable[..., Awaitable[Any]] | None) -> None:
@@ -539,7 +537,7 @@ class MapCompanionService(
         if self._cep_scene_chat_handler is not None and not force:
             if handler is self._cep_scene_chat_handler:
                 return True
-            logger.debug("Ignoring external register_scene_chat_handler while CEP v1 whisper router is active")
+            diagnostics.logger.debug("Ignoring external register_scene_chat_handler while CEP v1 whisper router is active")
             return False
         self._scene_chat_handler = handler
         return True
@@ -723,7 +721,7 @@ class MapCompanionService(
         try:
             pusher(event_type, data)
         except Exception as exc:
-            logger.debug("Mobile WS event forward '%s' skipped: %s", event_type, exc)
+            diagnostics.logger.debug("Mobile WS event forward '%s' skipped: %s", event_type, type(exc).__name__)
 
     async def broadcast_event(self, event_type: str, data: dict[str, Any]) -> None:
         data = self._tag_event_scope(data)
@@ -792,7 +790,7 @@ class MapCompanionService(
                 except asyncio.CancelledError:
                     break
                 except Exception as exc:
-                    logger.debug("Background map tick warning: %s", exc)
+                    diagnostics.logger.debug("Background map tick warning: %s", type(exc).__name__)
 
         self._bg_task = asyncio.create_task(_runner(), name="map_companion_tick")
 
@@ -866,7 +864,7 @@ class MapCompanionService(
                         "effective_role_timezone": str(info.get("effective_role_timezone") or "").strip(),
                     }
             except Exception as exc:
-                logger.debug("Role profile hook fallback: %s", exc)
+                diagnostics.logger.debug("Role profile hook fallback: %s", type(exc).__name__)
         return {
             "connected": False,
             "native_persona_available": False,
@@ -888,7 +886,7 @@ class MapCompanionService(
                 if isinstance(info, Mapping):
                     return dict(info)
             except Exception as exc:
-                logger.debug("Private chat binding hook fallback: %s", exc)
+                diagnostics.logger.debug("Private chat binding hook fallback: %s", type(exc).__name__)
         return {
             "bound": False,
             "platform": "",
@@ -937,7 +935,7 @@ class MapCompanionService(
             ):
                 self.storage.delete_presence(alias_clean)
         except Exception as exc:
-            logger.debug("Orphan presence cleanup skipped for %s -> %s: %s", alias_clean, canon_clean, exc)
+            diagnostics.logger.debug("Orphan presence cleanup skipped for %s -> %s: %s", alias_clean, canon_clean, type(exc).__name__)
 
     def resolve_alias_for_canonical_role(self, canonical_rid: str | None) -> str:
         """Reverse-lookup persisted ``role_aliases``: map world ``role_id`` -> host PC ``role_id``."""

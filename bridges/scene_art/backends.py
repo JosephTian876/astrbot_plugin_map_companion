@@ -9,7 +9,6 @@ import hashlib
 import inspect
 import io
 import json
-import logging
 import os
 import re
 import tempfile
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .. import diagnostics
 from .common import *  # noqa: F401,F403
 from .common import (
     ArtVisionReviewGate,
@@ -73,8 +73,6 @@ from .common import (
     utc_now_iso,
     validate_avatar_filename,
 )
-
-logger = logging.getLogger("bridges.scene_art_bridge")
 
 
 class SceneArtBackendsMixin:
@@ -540,7 +538,7 @@ class SceneArtBackendsMixin:
                         native_mask = True
                     async with session.post(endpoint, headers=headers, data=form, proxy=eff_proxy) as resp:
                         if resp.status >= 400:
-                            logger.debug("OpenAI-compatible /images/edits status=%s", resp.status)
+                            diagnostics.logger.debug("OpenAI-compatible /images/edits status=%s", resp.status)
                             return None
                         payload = await resp.json(content_type=None)
                 else:
@@ -561,16 +559,16 @@ class SceneArtBackendsMixin:
                             body.pop("negative_prompt", None)
                             async with session.post(endpoint, headers=headers, json=body, proxy=eff_proxy) as retry_resp:
                                 if retry_resp.status >= 400:
-                                    logger.debug("OpenAI-compatible /images/generations status=%s", retry_resp.status)
+                                    diagnostics.logger.debug("OpenAI-compatible /images/generations status=%s", retry_resp.status)
                                     return None
                                 payload = await retry_resp.json(content_type=None)
                         elif resp.status >= 400:
-                            logger.debug("OpenAI-compatible /images/generations status=%s", resp.status)
+                            diagnostics.logger.debug("OpenAI-compatible /images/generations status=%s", resp.status)
                             return None
                         else:
                             payload = await resp.json(content_type=None)
         except Exception as exc:
-            logger.debug("OpenAI-compatible image request skipped: %s", exc)
+            diagnostics.logger.debug("OpenAI-compatible image request skipped: %s", type(exc).__name__)
             return None
 
         items = payload.get("data") if isinstance(payload, Mapping) else None
@@ -776,7 +774,7 @@ class SceneArtBackendsMixin:
                                 )
                                 return img_bytes, "陪伴插件场景生图接口", native_mask
                         except Exception as exc:
-                            logger.debug("Host %s skipped: %s", method_name, exc)
+                            diagnostics.logger.debug("Host %s skipped: %s", method_name, type(exc).__name__)
 
                 # 1b. Private Companion native image extension (ImageInvocation + ReferenceImage!)
                 if controller is not None:
@@ -816,7 +814,7 @@ class SceneArtBackendsMixin:
                                     if got is not None:
                                         return got
                         except Exception as exc:
-                            logger.debug("native image extension fallback: %s", exc)
+                            diagnostics.logger.debug("native image extension fallback: %s", type(exc).__name__)
 
                 # 1c. Private Companion supervised qzone_life_images (generate only when no mask/refs)
                 if controller is not None and operation == "generate" and not structure_ref and not reference_images:
@@ -853,7 +851,7 @@ class SceneArtBackendsMixin:
                             if img_bytes is not None:
                                 return img_bytes, "陪伴插件原生生图", False
                         except Exception as exc:
-                            logger.debug("qzone_life_images.generate fallback: %s", exc)
+                            diagnostics.logger.debug("qzone_life_images.generate fallback: %s", type(exc).__name__)
 
             # --- Bridge 2: astrbot_plugin_nai_image ---
             if bridge_id == "nai_image":
@@ -996,7 +994,7 @@ class SceneArtBackendsMixin:
                     if raw is not None:
                         return raw, "陪伴插件原生蒙版改图", True
                 except Exception as exc:
-                    logger.debug("native mask_edit unsupported/failed (%s); falling back to edit + feathered composite", exc)
+                    diagnostics.logger.debug("native mask_edit unsupported/failed (%s); falling back to edit + feathered composite", type(exc).__name__)
                 # Fallback to reference-edit (unmasked preservation handled by composite_masked_edit)
                 refs_edit = [r_src]
                 for i, extra in enumerate(list(reference_images)[:MAX_REFERENCE_IMAGES], start=1):
@@ -1177,7 +1175,7 @@ class SceneArtBackendsMixin:
                 return img_bytes, "NAI 生图插件", False
             return None
         except Exception as exc:
-            logger.debug("NAI plugin generation fallback: %s", exc)
+            diagnostics.logger.debug("NAI plugin generation fallback: %s", type(exc).__name__)
             return None
         finally:
             if tmp_ctx is not None:
@@ -1290,7 +1288,7 @@ class SceneArtBackendsMixin:
                     allow_replace_cache_key=allow_replace_cache_key,
                 )
             except Exception as exc:
-                logger.debug("CompanionBridge.record_external_album_image skipped: %s", exc)
+                diagnostics.logger.debug("CompanionBridge.record_external_album_image skipped: %s", type(exc).__name__)
                 return {"recorded": False, "skipped": True, "reason": "error", "error": str(exc)}
 
         plugin_ref = (

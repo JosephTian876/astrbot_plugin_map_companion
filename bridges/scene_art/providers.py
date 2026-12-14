@@ -9,7 +9,6 @@ import hashlib
 import inspect
 import io
 import json
-import logging
 import os
 import re
 import tempfile
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .. import diagnostics
 from .common import *  # noqa: F401,F403
 from .common import (
     ArtVisionReviewGate,
@@ -76,8 +76,6 @@ from .common import (
     utc_now_iso,
     validate_avatar_filename,
 )
-
-logger = logging.getLogger("bridges.scene_art_bridge")
 
 
 class SceneArtProvidersMixin:
@@ -498,7 +496,7 @@ class SceneArtProvidersMixin:
                         seen_ids.add(entry["id"])
                         text_providers.append(entry)
             except Exception as exc:
-                logger.debug("AstrBot get_all_providers skipped: %s", exc)
+                diagnostics.logger.debug("AstrBot get_all_providers skipped: %s", type(exc).__name__)
         if default_id and default_id not in seen_ids and ctx is not None:
             try:
                 def_entry = self._extract_provider_entry(ctx.get_using_provider(), default_id=default_id)
@@ -634,7 +632,7 @@ class SceneArtProvidersMixin:
                             return resp.strip(), target_pid, ""
                         return "", target_pid, "empty"
                 except Exception as exc:
-                    logger.debug("Scene prompt explicit provider %s text_chat failed: %s", target_pid, exc)
+                    diagnostics.logger.debug("Scene prompt explicit provider %s text_chat failed: %s", target_pid, type(exc).__name__)
                     return "", target_pid, "error"
             llm_gen = getattr(ctx, "llm_generate", None)
             if callable(llm_gen):
@@ -652,7 +650,7 @@ class SceneArtProvidersMixin:
                         return text.strip(), target_pid, ""
                     return "", target_pid, "empty"
                 except Exception as exc:
-                    logger.debug("Scene prompt explicit llm_generate(%s) failed: %s", target_pid, exc)
+                    diagnostics.logger.debug("Scene prompt explicit llm_generate(%s) failed: %s", target_pid, type(exc).__name__)
                     return "", target_pid, "error"
 
         # 2. Injected callable (unit tests or host-wired helper)
@@ -673,7 +671,7 @@ class SceneArtProvidersMixin:
                         return text.strip(), target_pid, ""
                     return "", target_pid, "empty"
                 except Exception as exc:
-                    logger.debug("Scene prompt LLM callable failed: %s", exc)
+                    diagnostics.logger.debug("Scene prompt LLM callable failed: %s", type(exc).__name__)
                     return "", target_pid, "error"
 
         if ctx is None:
@@ -697,7 +695,7 @@ class SceneArtProvidersMixin:
                         return resp.strip(), used_id, ""
                     return "", used_id, "empty"
             except Exception as exc:
-                logger.debug("Scene prompt AstrBot provider.text_chat failed: %s", exc)
+                diagnostics.logger.debug("Scene prompt AstrBot provider.text_chat failed: %s", type(exc).__name__)
                 return "", target_pid, "error"
         llm_gen = getattr(ctx, "llm_generate", None)
         if callable(llm_gen):
@@ -717,7 +715,7 @@ class SceneArtProvidersMixin:
                     return text.strip(), str(pid or ""), ""
                 return "", str(pid or ""), "empty"
             except Exception as exc:
-                logger.debug("Scene prompt AstrBot llm_generate failed: %s", exc)
+                diagnostics.logger.debug("Scene prompt AstrBot llm_generate failed: %s", type(exc).__name__)
                 return "", target_pid, "error"
         return "", target_pid, "unavailable"
 

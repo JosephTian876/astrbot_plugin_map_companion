@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import logging
 import os
 import re
 import shutil
@@ -44,6 +43,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import diagnostics
 from .world_models import (
     IndoorSpace,
     JourneyLog,
@@ -57,8 +57,6 @@ from .world_models import (
     World,
     utc_now_iso,
 )
-
-logger = logging.getLogger(__name__)
 
 WORLD_DB_FILENAME = "world.sqlite3"
 CACHE_DIRNAME = "cache"
@@ -594,7 +592,7 @@ def migrate_legacy_single_file_db(
 
     os.replace(tmp, world)
     _preserve_legacy_db(legacy)
-    logger.info(
+    diagnostics.logger.info(
         "Migrated legacy %s -> %s (%d durable tables, %d rows; caches dropped)",
         legacy.name,
         world.name,
@@ -638,7 +636,7 @@ def _preserve_legacy_db(legacy: Path) -> Path | None:
             shutil.copy2(legacy, bak)
             return bak
         except OSError:
-            logger.warning("Could not preserve legacy DB %s as %s", legacy, bak, exc_info=True)
+            diagnostics.logger.warning("Could not preserve legacy DB %s as %s", legacy, bak, exc_info=True)
             return None
 
 
@@ -650,7 +648,7 @@ def _relocate_legacy_disk_tile_cache(data_dir: Path, cache_dir: Path) -> None:
         try:
             os.replace(old, new)
         except OSError:
-            logger.debug("Disk tile cache relocation skipped", exc_info=True)
+            diagnostics.logger.debug("Disk tile cache relocation skipped", exc_info=True)
 
 
 def _clean_role(role_id: str | None) -> str:
@@ -824,7 +822,7 @@ class MapStorage:
                     self._conn.execute("PRAGMA optimize;")
                     result["optimized"] = True
             except Exception as exc:
-                logger.debug("Durable SQLite maintenance checkpoint skipped: %s", exc)
+                diagnostics.logger.debug("Durable SQLite maintenance checkpoint skipped: %s", type(exc).__name__)
             self._last_maintenance_ts = time.monotonic()
         if self._cache_conn is not self._conn:
             with self._cache_lock:
@@ -835,7 +833,7 @@ class MapStorage:
                     if optimize:
                         self._cache_conn.execute("PRAGMA optimize;")
                 except Exception as exc:
-                    logger.debug("Cache SQLite maintenance checkpoint skipped: %s", exc)
+                    diagnostics.logger.debug("Cache SQLite maintenance checkpoint skipped: %s", type(exc).__name__)
         return result
 
     def maybe_run_idle_maintenance(self, *, interval_seconds: float = 900.0) -> dict[str, Any] | None:
@@ -1283,7 +1281,7 @@ class MapStorage:
         except BaseException:
             self._conn.execute("ROLLBACK;")
             raise
-        logger.info("Backfilled %d legacy commute travel_album titles", len(updates))
+        diagnostics.logger.info("Backfilled %d legacy commute travel_album titles", len(updates))
         return len(updates)
 
     def migrate_legacy_commute_album_titles(self) -> int:

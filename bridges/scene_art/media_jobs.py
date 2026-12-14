@@ -9,7 +9,6 @@ import hashlib
 import inspect
 import io
 import json
-import logging
 import os
 import re
 import tempfile
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .. import diagnostics
 from .common import *  # noqa: F401,F403
 from .common import (
     ArtVisionReviewGate,
@@ -75,8 +75,6 @@ from .common import (
     utc_now_iso,
     validate_avatar_filename,
 )
-
-logger = logging.getLogger("bridges.scene_art_bridge")
 
 
 class SceneArtMediaJobsMixin:
@@ -416,7 +414,7 @@ class SceneArtMediaJobsMixin:
                     {"role_id": rid, "scope_kind": "private"}
                 )
             except Exception as exc:
-                logger.debug("Private chat sync get_live_location skipped: %s", exc)
+                diagnostics.logger.debug("Private chat sync get_live_location skipped: %s", type(exc).__name__)
 
         platform_label = str(binding.get("platform_label") or "私聊会话")
         summary = f"已同步「{snap.city} · {snap.place_name}」与当前{'同行陪伴' if snap.co_present else '场景氛围'}到{platform_label}上下文"
@@ -637,7 +635,7 @@ class SceneArtMediaJobsMixin:
                 return val, ("jev_allow" if val else "jev_skip")
             return True, "decision_allow"
         except Exception as exc:
-            logger.debug("Optional visual_shift_worthy decision gate fell back to allow: %s", exc)
+            diagnostics.logger.debug("Optional visual_shift_worthy decision gate fell back to allow: %s", type(exc).__name__)
             return True, "decision_fallback_allow"
 
     async def maybe_auto_generate_scene_art(
@@ -942,7 +940,7 @@ class SceneArtMediaJobsMixin:
             try:
                 exc = done_task.exception()
                 if exc is not None:
-                    logger.debug("Detached art job %s ended with recorded error: %s", job_id, exc)
+                    diagnostics.logger.debug("Detached art job %s ended with recorded error: %s", job_id, type(exc).__name__)
             except Exception:
                 pass
 

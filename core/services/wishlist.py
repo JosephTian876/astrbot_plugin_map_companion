@@ -6,7 +6,6 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
@@ -14,8 +13,6 @@ from typing import Any
 from ..world_models import PlaceNode, new_id, utc_now_iso
 from .base import MapServiceBase
 from .role_scope import current_scope, role_scoped
-
-logger = logging.getLogger(__name__)
 
 WISHLIST_TAG_WANT = "wishlist:want"
 WISHLIST_TAG_VISITED = "wishlist:visited"

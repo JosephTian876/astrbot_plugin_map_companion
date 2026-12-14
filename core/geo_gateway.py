@@ -10,7 +10,6 @@ import base64
 import copy
 import gzip
 import json
-import logging
 import math
 import re
 import time
@@ -22,6 +21,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urlparse, urlunparse
 from uuid import uuid4
 
+from . import diagnostics
 from .city_seeds import CURATED_CITIES as _CANONICAL_CURATED_CITIES
 from .coord_transform import gcj02_to_wgs84, haversine_km, is_in_china_mainland, wgs84_to_gcj02
 from .world_models import resolve_tile_theme_id
@@ -51,8 +51,6 @@ from .tile_cache import (
     assert_tos_cacheable,
 )
 from .world_models import PlaceNode
-
-logger = logging.getLogger(__name__)
 
 OPENFREEMAP_LIBERTY_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
 OPENFREEMAP_DARK_STYLE_URL = "https://tiles.openfreemap.org/styles/dark"
@@ -2404,7 +2402,7 @@ class GeoGateway:
                     if isinstance(tj_doc, dict) and isinstance(tj_doc.get("tiles"), list):
                         resolved_sources[src_id] = tj_doc
                 except Exception as tj_exc:
-                    logger.debug("OpenFreeMap TileJSON inline skipped for %s: %s", src_id, tj_exc)
+                    diagnostics.logger.debug("OpenFreeMap TileJSON inline skipped for %s: %s", src_id, tj_exc)
 
         return self._enhance_openfreemap_style(
             raw_style,
@@ -2437,7 +2435,7 @@ class GeoGateway:
                     style_mode="night",
                 )
             except Exception as exc:
-                logger.debug("OpenFreeMap Dark unavailable (%s); falling back to NASA Black Marble + Esri Dark Gray", exc)
+                diagnostics.logger.debug("OpenFreeMap Dark unavailable (%s); falling back to NASA Black Marble + Esri Dark Gray", type(exc).__name__)
                 return self.build_maplibre_style(theme_id=theme_id, tile_base_url=tile_base_url, map_layer_mode="night")
 
         if mode == "classic":
@@ -2449,7 +2447,7 @@ class GeoGateway:
                     style_mode="classic",
                 )
             except Exception as exc:
-                logger.debug("OpenFreeMap Bright unavailable (%s); falling back to Esri Street Map", exc)
+                diagnostics.logger.debug("OpenFreeMap Bright unavailable (%s); falling back to Esri Street Map", type(exc).__name__)
                 return self.build_maplibre_style(theme_id=theme_id, tile_base_url=tile_base_url, map_layer_mode="classic")
 
         # Flagship vector3d: load & cache OpenFreeMap Liberty style + inline its TileJSON
@@ -2461,7 +2459,7 @@ class GeoGateway:
                 style_mode="vector3d",
             )
         except Exception as exc:
-            logger.debug("OpenFreeMap 3D vector style unavailable (%s); falling back to cached OSM raster", exc)
+            diagnostics.logger.debug("OpenFreeMap 3D vector style unavailable (%s); falling back to cached OSM raster", type(exc).__name__)
             fallback = self.build_maplibre_style(
                 theme_id=theme_id,
                 tile_base_url=tile_base_url,
@@ -2807,7 +2805,7 @@ class GeoGateway:
                     _append(item)
                 pack_hits_count = len(pack_hits)
             except Exception as exc:
-                logger.debug("Offline geocoder pack search skipped: %s", exc)
+                diagnostics.logger.debug("Offline geocoder pack search skipped: %s", type(exc).__name__)
 
         # 3. Online search enrichment with 5-min LRU cache for instant repeat queries
         own_amap_key_fast = str(self.config.get("amap_js_key") or "").strip()
@@ -3005,10 +3003,10 @@ class GeoGateway:
                     return []
                 data = json.loads(raw_body.decode("utf-8"))
             except Exception as exc:
-                logger.debug("Direct AMap place/text search skipped: %s", exc)
+                diagnostics.logger.debug("Direct AMap place/text search skipped: %s", type(exc).__name__)
                 return []
             if not isinstance(data, dict) or str(data.get("status") or "") != "1":
-                logger.debug(
+                diagnostics.logger.debug(
                     "Direct AMap place/text non-OK: info=%s infocode=%s",
                     data.get("info") if isinstance(data, dict) else "",
                     data.get("infocode") if isinstance(data, dict) else "",
@@ -3098,7 +3096,7 @@ class GeoGateway:
                 return None
             data = json.loads(raw_body.decode("utf-8"))
         except Exception as exc:
-            logger.debug("Direct AMap geocode/geo skipped: %s", exc)
+            diagnostics.logger.debug("Direct AMap geocode/geo skipped: %s", type(exc).__name__)
             return None
 
         if not isinstance(data, dict) or str(data.get("status") or "") != "1":
@@ -3164,7 +3162,7 @@ class GeoGateway:
                 {"query": query, "city": city, "limit": max(1, min(12, int(limit)))},
             )
         except Exception as exc:
-            logger.debug("Server-side AMap POI proxy fallback: %s", exc)
+            diagnostics.logger.debug("Server-side AMap POI proxy fallback: %s", type(exc).__name__)
             return []
         if not isinstance(resp, dict) or not resp.get("ok"):
             return []
@@ -3633,7 +3631,7 @@ class GeoGateway:
                         }
                     )
         except Exception as exc:
-            logger.debug("Panoramax nearby lookup failed: %s", exc)
+            diagnostics.logger.debug("Panoramax nearby lookup failed: %s", type(exc).__name__)
 
         # 2. Fallback: KartaView v2 API (explicitly api.kartaview.org, never deprecated openstreetcam.org)
         if not items:
@@ -3688,7 +3686,7 @@ class GeoGateway:
                             }
                         )
             except Exception as exc:
-                logger.debug("KartaView nearby lookup failed: %s", exc)
+                diagnostics.logger.debug("KartaView nearby lookup failed: %s", type(exc).__name__)
 
         # Rank 360° equirectangular panoramas first, then nearest distance
         items.sort(key=lambda x: (0 if x.get("is_360") else 1, float(x.get("distance_m") or 99999.0)))

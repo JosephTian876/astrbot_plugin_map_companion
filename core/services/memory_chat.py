@@ -6,14 +6,13 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 
 from __future__ import annotations
 
-import logging
-
 import asyncio
 import inspect
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from .. import diagnostics
 from ..world_context_writer import (
     STANDALONE_SPATIAL_GUIDANCE,
     build_world_live_context,
@@ -36,8 +35,6 @@ from ..world_models import (
 )
 from .base import MapServiceBase
 from .role_scope import current_scope, role_scoped
-
-logger = logging.getLogger(__name__)
 
 
 class MemoryChatService(MapServiceBase):
@@ -138,7 +135,7 @@ class MemoryChatService(MapServiceBase):
                 if isinstance(res, list):
                     capsules = [dict(item) for item in res if isinstance(item, Mapping)]
             except Exception as exc:
-                logger.debug("Location memory querier fallback: %s", exc)
+                diagnostics.logger.debug("Location memory querier fallback: %s", type(exc).__name__)
                 capsules = []
         else:
             # Standalone fallback directly from local SQLite place_memories
@@ -412,7 +409,7 @@ class MemoryChatService(MapServiceBase):
                     reply_source = "scene_chat_bridge"
                     synced_to_qq = bool(sync_to_qq)
             except Exception as exc:
-                logger.debug("Optional scene_chat_handler unavailable: %s", exc)
+                diagnostics.logger.debug("Optional scene_chat_handler unavailable: %s", type(exc).__name__)
 
         # Fallback to real configured AstrBot LLM when scene_chat_handler did not answer.
         if not reply_text and callable(self._llm_callable):
@@ -431,7 +428,7 @@ class MemoryChatService(MapServiceBase):
                     reply_text = cleaned[:600]
                     reply_source = "llm"
             except Exception as exc:
-                logger.debug("Optional scene_chat LLM call failed: %s", exc)
+                diagnostics.logger.debug("Optional scene_chat LLM call failed: %s", type(exc).__name__)
 
         # Honest unavailable state: NEVER fabricate keyword canned persona dialogue!
         if not reply_text:
@@ -521,7 +518,7 @@ class MemoryChatService(MapServiceBase):
                 )
                 memory_synced = bool(emit_res.get("emitted") or emit_res.get("forwarded"))
             except Exception as exc:
-                logger.debug("Silent quick-chat memory sync skipped: %s", exc)
+                diagnostics.logger.debug("Silent quick-chat memory sync skipped: %s", type(exc).__name__)
 
         if sync_to_qq and not synced_to_qq:
             qq_sync_fn = getattr(self, "_scene_chat_qq_sync_fn", None)
@@ -533,7 +530,7 @@ class MemoryChatService(MapServiceBase):
                         sync_res = await sync_res
                     synced_to_qq = bool(isinstance(sync_res, Mapping) and sync_res.get("connected", sync_res.get("ok")))
                 except Exception as exc:
-                    logger.debug("Optional QQ chat sync skipped: %s", exc)
+                    diagnostics.logger.debug("Optional QQ chat sync skipped: %s", type(exc).__name__)
 
         if not is_group:
             self._schedule_broadcast(
@@ -672,7 +669,7 @@ class MemoryChatService(MapServiceBase):
                 }
                 self._call_memory_hook(self._memory_recorder, rec_kwargs)
             except Exception as exc:
-                logger.debug("External memory bridge write skipped: %s", exc)
+                diagnostics.logger.debug("External memory bridge write skipped: %s", type(exc).__name__)
 
         self._schedule_broadcast("memory_added", {"memory": mem.to_dict()})
         return {"memory": mem.to_dict()}
@@ -710,7 +707,7 @@ class MemoryChatService(MapServiceBase):
                         },
                     )
                 except Exception as exc:
-                    logger.debug("External memory bridge delete sync skipped: %s", exc)
+                    diagnostics.logger.debug("External memory bridge delete sync skipped: %s", type(exc).__name__)
             self._schedule_broadcast(
                 "memory_deleted",
                 {
@@ -784,7 +781,7 @@ class MemoryChatService(MapServiceBase):
                 res = self._call_memory_hook(emitter, call_kw)
                 return dict(res) if isinstance(res, Mapping) else {"emitted": bool(res)}
             except Exception as exc:
-                logger.debug("Optional memory capsule emitter skipped: %s", exc)
+                diagnostics.logger.debug("Optional memory capsule emitter skipped: %s", type(exc).__name__)
                 return {"emitted": False, "reason": "error"}
         if callable(self._memory_recorder):
             try:
@@ -805,7 +802,7 @@ class MemoryChatService(MapServiceBase):
                 )
                 return dict(res) if isinstance(res, Mapping) else {"emitted": bool(res)}
             except Exception as exc:
-                logger.debug("Optional memory recorder fallback skipped: %s", exc)
+                diagnostics.logger.debug("Optional memory recorder fallback skipped: %s", type(exc).__name__)
         return {"emitted": False, "reason": "standalone"}
 
     @role_scoped

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import logging
 import math
 import statistics
 import threading
@@ -17,6 +16,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
+from .. import diagnostics
 from ..coord_transform import bd09_to_gcj02, gcj02_to_wgs84, haversine_km, wgs84_to_gcj02
 from ..weather_service import resolve_tzinfo
 from ..world_models import DEFAULT_ROLE_ID
@@ -28,8 +28,6 @@ from .common import (
 )
 from .base import MapServiceBase
 from .role_scope import PRIMARY_SCOPE, bind_scope, current_scope, role_scoped, scoped_state_property
-
-logger = logging.getLogger(__name__)
 
 LAST_KNOWN_USER_LOCATION_SETTING_KEY = "last_known_user_location_v1"
 
@@ -186,7 +184,7 @@ class UserDeviceSyncService(MapServiceBase):
                 storage.save_setting(key, None)
             return True
         except Exception as exc:
-            logger.debug("Persist last_known_user_location_v1 skipped: %s", exc)
+            diagnostics.logger.debug("Persist last_known_user_location_v1 skipped: %s", type(exc).__name__)
             return False
 
     def _execute_device_io_for_scope(
@@ -226,7 +224,7 @@ class UserDeviceSyncService(MapServiceBase):
                         },
                     )
                 except Exception as exc:
-                    logger.debug("Deferred user_device_update broadcast skipped: %s", exc)
+                    diagnostics.logger.debug("Deferred user_device_update broadcast skipped: %s", type(exc).__name__)
 
     def flush_pending_device_io(self) -> int:
         """Synchronously drain any queued deferred device persistence/broadcasts (safe on shutdown)."""
@@ -294,7 +292,7 @@ class UserDeviceSyncService(MapServiceBase):
             except Exception as exc:
                 with self._device_io_lock():
                     self._device_io_flush_scheduled = False
-                logger.debug("Async deferred device IO flush warning: %s", exc)
+                diagnostics.logger.debug("Async deferred device IO flush warning: %s", type(exc).__name__)
 
         loop: asyncio.AbstractEventLoop | None = None
         on_running_loop = False
@@ -355,7 +353,7 @@ class UserDeviceSyncService(MapServiceBase):
             except Exception as exc:
                 with self._device_io_lock():
                     self._device_io_flush_scheduled = False
-                logger.debug("Thread deferred device IO flush warning: %s", exc)
+                diagnostics.logger.debug("Thread deferred device IO flush warning: %s", type(exc).__name__)
 
         t = threading.Thread(target=_thread_flush, name="map_device_io_flush", daemon=True)
         t.start()
@@ -378,7 +376,7 @@ class UserDeviceSyncService(MapServiceBase):
         try:
             saved = storage.get_setting(self._last_known_location_setting_key(), None)
         except Exception as exc:
-            logger.debug("Hydrate last_known_user_location_v1 skipped: %s", exc)
+            diagnostics.logger.debug("Hydrate last_known_user_location_v1 skipped: %s", type(exc).__name__)
             return None
         if not isinstance(saved, Mapping) or not saved.get("available"):
             return None
@@ -431,7 +429,7 @@ class UserDeviceSyncService(MapServiceBase):
             else:
                 return []
         except Exception as exc:
-            logger.debug("Scan of scoped last_known_user_location_v1 skipped: %s", exc)
+            diagnostics.logger.debug("Scan of scoped last_known_user_location_v1 skipped: %s", type(exc).__name__)
             return []
         out: list[tuple[str, dict[str, Any]]] = []
         for key, rec in (rows or {}).items():
@@ -1907,7 +1905,7 @@ class UserDeviceSyncService(MapServiceBase):
             try:
                 raw = self._call_with_optional_role_id(self._live_mood_fn, rid)
             except Exception as exc:
-                logger.debug("Live mood hook failed: %s", exc)
+                diagnostics.logger.debug("Live mood hook failed: %s", type(exc).__name__)
         if not isinstance(raw, Mapping) and callable(self._role_profile_fn):
             try:
                 prof = self._call_with_optional_role_id(self._role_profile_fn, rid)

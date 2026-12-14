@@ -6,8 +6,6 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 
 from __future__ import annotations
 
-import logging
-
 import asyncio
 import inspect
 import time
@@ -16,6 +14,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
+from .. import diagnostics
 from ..fog_of_war import record_visit, resolve_discovered_place_ids
 from ..presence_fsm import PresenceFSM
 from ..weather_service import compute_timezone_diff_hours, get_local_time_info
@@ -35,8 +34,6 @@ from ..world_models import (
 from .presence_routine import PresenceRoutineMixin
 from .presence_itinerary import PresenceItineraryMixin
 from .role_scope import current_scope, role_scoped
-
-logger = logging.getLogger(__name__)
 
 
 class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
@@ -278,7 +275,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                     },
                 )
             except Exception as exc:
-                logger.debug("Optional memory bridge record skipped: %s", exc)
+                diagnostics.logger.debug("Optional memory bridge record skipped: %s", type(exc).__name__)
 
     def _complete_arrival_sync(
         self,
@@ -603,7 +600,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             res = querier(**filtered_kw)
             items = await res if inspect.isawaitable(res) else res
         except Exception as exc:
-            logger.debug("Past visit hint refresh skipped: %s", exc)
+            diagnostics.logger.debug("Past visit hint refresh skipped: %s", type(exc).__name__)
             return ""
 
         expected_pid = str(place.place_id or "").strip()
@@ -1070,7 +1067,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 if inspect.isawaitable(notify_res):
                     await notify_res
             except Exception as exc:
-                logger.debug("Companion presence notify callback skipped: %s", exc)
+                diagnostics.logger.debug("Companion presence notify callback skipped: %s", type(exc).__name__)
 
         snapshot = await self._build_snapshot_async(
             world=world, presence=updated, place=target_place, scope_kind=scope
@@ -1264,7 +1261,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             if routine_res and routine_res.get("moved"):
                 progressed += 1
         except Exception as exc:
-            logger.debug("Periodic living routine sync skipped: %s", exc)
+            diagnostics.logger.debug("Periodic living routine sync skipped: %s", type(exc).__name__)
 
         # Clock-driven autonomous itinerary execution (real commutes, respects sleep lock, manual_override & co_present!)
         try:
@@ -1272,7 +1269,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             if itin_res and itin_res.get("advanced"):
                 progressed += 1
         except Exception as exc:
-            logger.debug("Periodic autonomous itinerary tick skipped: %s", exc)
+            diagnostics.logger.debug("Periodic autonomous itinerary tick skipped: %s", type(exc).__name__)
 
         # Lazy non-blocking pre-warming for active city ground edges (strictly cooldown-gated)
         try:
@@ -1283,13 +1280,13 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                     city=active_place.city or "",
                 )
         except Exception as exc:
-            logger.debug("Lazy city edge pre-warm scheduling skipped: %s", exc)
+            diagnostics.logger.debug("Lazy city edge pre-warm scheduling skipped: %s", type(exc).__name__)
 
         # Periodic idle SQLite WAL checkpoint(TRUNCATE) + PRAGMA optimize (every 15 min)
         try:
             await asyncio.to_thread(self.storage.maybe_run_idle_maintenance, interval_seconds=900.0)
         except Exception as exc:
-            logger.debug("Periodic SQLite maintenance skipped: %s", exc)
+            diagnostics.logger.debug("Periodic SQLite maintenance skipped: %s", type(exc).__name__)
         return progressed
 
     def schedule_prewarm_active_city_edges(
@@ -1343,7 +1340,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                     on_edge_updated=self.storage.upsert_edge,
                 )
             except Exception as exc:
-                logger.debug("Background edge pre-warm finished with warning: %s", exc)
+                diagnostics.logger.debug("Background edge pre-warm finished with warning: %s", type(exc).__name__)
 
         loop.create_task(_run_prewarm())
         return True
@@ -1380,7 +1377,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                     res.close()
                 except Exception:
                     pass
-            logger.debug("Host presence notify skipped: %s", exc)
+            diagnostics.logger.debug("Host presence notify skipped: %s", type(exc).__name__)
 
     @staticmethod
     def _parse_iso_utc(raw: str | None) -> datetime | None:

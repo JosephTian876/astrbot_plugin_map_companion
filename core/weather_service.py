@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -15,11 +14,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import diagnostics
 from .coord_transform import haversine_km
 from .proxy_config import DEFAULT_PROXY_BYPASS_DOMAINS, http_get_bytes, normalize_bypass_domains
 from .world_models import WeatherInfo, utc_now_iso
-
-logger = logging.getLogger(__name__)
 
 DEFAULT_CACHE_TTL_SECONDS = 30 * 60  # 30 minutes
 LOCATION_INVALIDATION_KM = 15.0
@@ -716,7 +714,7 @@ class WeatherService:
                 return None
             data = json.loads(raw_body.decode("utf-8"))
         except Exception as exc:
-            logger.debug("Open-Meteo unavailable (%s), using deterministic fallback", exc)
+            diagnostics.logger.debug("Open-Meteo unavailable (%s), using deterministic fallback", type(exc).__name__)
             return None
 
         current = data.get("current")

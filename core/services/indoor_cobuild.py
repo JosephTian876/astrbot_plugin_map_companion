@@ -7,14 +7,13 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 from __future__ import annotations
 
 import asyncio
-import logging
-
 import json
 import time
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from .. import diagnostics
 from ..indoor_3d_schema import (
     MAX_HISTORY_REVISIONS_PER_SPACE,
     apply_cobuild_operations,
@@ -31,8 +30,6 @@ from ..world_models import IndoorSpace, PlaceNode, new_id, utc_now_iso
 from .indoor_editing import IndoorEditingMixin
 from .role_scope import role_scoped
 from .spatial_hooks import SpatialHooksMixin
-
-logger = logging.getLogger(__name__)
 
 
 class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
@@ -642,12 +639,12 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
                 try:
                     cottage_sync_res = self._cottage_style_sync_fn(new_space.house_style, direction="push")
                 except Exception as exc:
-                    logger.debug("Cottage house_style sync skipped: %s", exc)
+                    diagnostics.logger.debug("Cottage house_style sync skipped: %s", type(exc).__name__)
             if callable(getattr(self, "_room_sync_fn", None)):
                 try:
                     await self.push_room_sync(role_id=rid, decor_style=new_space.house_style)
                 except Exception as exc:
-                    logger.debug("Cottage room-sync.v1 push skipped: %s", exc)
+                    diagnostics.logger.debug("Cottage room-sync.v1 push skipped: %s", type(exc).__name__)
 
         delta_payload = {
             "space_id": new_space.space_id,

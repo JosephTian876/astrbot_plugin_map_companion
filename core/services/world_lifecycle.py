@@ -6,8 +6,6 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 
 from __future__ import annotations
 
-import logging
-
 import base64
 import asyncio
 import json
@@ -17,6 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from .. import diagnostics
 from ..coord_transform import haversine_km
 from ..fog_of_war import normalize_world_familiarity, resolve_discovered_place_ids
 from ..indoor_archetypes import VENUE_FURNITURE_TYPES
@@ -44,8 +43,6 @@ from ..world_generator import (
 from ..worldpack import WORLDPACK_SCHEMA_VERSION, WorldBundle
 from .role_scope import namespace_bundle_for_role
 from .world_editing import WorldEditingMixin
-
-logger = logging.getLogger(__name__)
 
 
 class WorldLifecycleService(WorldEditingMixin):
@@ -291,7 +288,7 @@ class WorldLifecycleService(WorldEditingMixin):
                         self.storage.delete_edge(world.world_id, edge.edge_id)
                         removed += 1
         except Exception as exc:
-            logger.debug("Sanitizing bogus flight edges skipped: %s", exc)
+            diagnostics.logger.debug("Sanitizing bogus flight edges skipped: %s", type(exc).__name__)
         return removed
 
     def _ensure_bootstrapped_default(self) -> None:
@@ -308,7 +305,7 @@ class WorldLifecycleService(WorldEditingMixin):
             bundle = self.worldpack_mgr.load_preset(preset_id)
             self._install_bundle(bundle, activate_role_id=role_id)
         except Exception as exc:
-            logger.warning("Failed to load preset '%s': %s; loading default modern_apartment", preset_id, exc)
+            diagnostics.logger.warning("Failed to load preset '%s': %s; loading default modern_apartment", preset_id, type(exc).__name__)
             try:
                 bundle = self.worldpack_mgr.load_preset("modern_apartment")
             except Exception:
@@ -330,7 +327,7 @@ class WorldLifecycleService(WorldEditingMixin):
         try:
             bundle = self.worldpack_mgr.load_preset(preset_id)
         except Exception as exc:
-            logger.warning("Failed to load preset '%s' for role %s: %s; using modern_apartment", preset_id, role_id, exc)
+            diagnostics.logger.warning("Failed to load preset '%s' for role %s: %s; using modern_apartment", preset_id, role_id, type(exc).__name__)
             bundle = self.worldpack_mgr.load_preset("modern_apartment")
         scoped = namespace_bundle_for_role(bundle, role_id, role_name=DEFAULT_ROLE_NAME)
         existing = self.storage.get_world(scoped.world.world_id)

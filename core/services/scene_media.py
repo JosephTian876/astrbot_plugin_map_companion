@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import logging
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from .. import diagnostics
 from ..config_defaults import (
     normalize_autonomous_photo_cooldown_minutes,
     normalize_autonomous_photo_daily_limit,
@@ -36,8 +36,6 @@ from .common import LEGACY_FAKE_SEED_PHOTO_IDS, _extract_photo_key, _extract_sce
 from .scene_sight import SceneSightMixin
 from .role_scope import current_scope, role_scoped
 
-logger = logging.getLogger(__name__)
-
 
 class SceneMediaService(SceneSightMixin):
     """Scene & media domain: scene art, arrival photo autonomy, photo pins, unified photo wall & travel album."""
@@ -54,7 +52,7 @@ class SceneMediaService(SceneSightMixin):
                     )
                     return out
             except Exception as exc:
-                logger.debug("Scene art metadata hook failed: %s", exc)
+                diagnostics.logger.debug("Scene art metadata hook failed: %s", type(exc).__name__)
         return None
 
     def _scene_art_capabilities(self, snap: SceneSnapshot | None = None) -> dict[str, Any]:
@@ -76,7 +74,7 @@ class SceneMediaService(SceneSightMixin):
                 if isinstance(res, Mapping):
                     return {**default_caps, **dict(res)}
             except Exception as exc:
-                logger.debug("Scene art capabilities hook failed: %s", exc)
+                diagnostics.logger.debug("Scene art capabilities hook failed: %s", type(exc).__name__)
         return default_caps
 
     async def _maybe_trigger_auto_scene_art(
@@ -119,7 +117,7 @@ class SceneMediaService(SceneSightMixin):
                 res = await res
             return dict(res) if isinstance(res, Mapping) else None
         except Exception as exc:
-            logger.debug("Opt-in auto scene art trigger skipped (%s): %s", reason, exc)
+            diagnostics.logger.debug("Opt-in auto scene art trigger skipped (%s): %s", reason, type(exc).__name__)
             return None
 
     async def _on_cross_place_arrival_autonomy(
@@ -270,7 +268,7 @@ class SceneMediaService(SceneSightMixin):
                     }
                     return out
             except Exception as exc:
-                logger.debug("Autonomous photo moment host dispatch fell back to pin_only: %s", exc)
+                diagnostics.logger.debug("Autonomous photo moment host dispatch fell back to pin_only: %s", type(exc).__name__)
 
         # Graceful fallback to pin_only (if private_companion absent or mode == pin_only)
         pin_res = arrival_art_res
@@ -405,7 +403,7 @@ class SceneMediaService(SceneSightMixin):
                 if isinstance(res, list):
                     return res
             except Exception as exc:
-                logger.debug("Art jobs hook failed: %s", exc)
+                diagnostics.logger.debug("Art jobs hook failed: %s", type(exc).__name__)
         return self.storage.list_art_jobs(world_id=world_id, limit=limit)
 
     @staticmethod
@@ -510,7 +508,7 @@ class SceneMediaService(SceneSightMixin):
                             mem_dicts.append(em)
                             seen_ids.add(eid)
                 except Exception as exc:
-                    logger.debug("Scene memory_capsules load skipped: %s", exc)
+                    diagnostics.logger.debug("Scene memory_capsules load skipped: %s", type(exc).__name__)
             else:
                 try:
                     mem_res = await self.get_scene_memories(
@@ -524,7 +522,7 @@ class SceneMediaService(SceneSightMixin):
                     )
                     memory_capsules = list(mem_res.get("memories") or [])
                 except Exception as exc:
-                    logger.debug("Scene local memory_capsules load skipped: %s", exc)
+                    diagnostics.logger.debug("Scene local memory_capsules load skipped: %s", type(exc).__name__)
                 if self._memory_querier is not None:
                     try:
                         q_kw: dict[str, Any] = {
@@ -544,7 +542,7 @@ class SceneMediaService(SceneSightMixin):
                                 mem_dicts.append(dict(em))
                                 seen_ids.add(eid)
                     except Exception as exc:
-                        logger.debug("External memory query fallback: %s", exc)
+                        diagnostics.logger.debug("External memory query fallback: %s", type(exc).__name__)
         return {
             "scene_snapshot": snap_dict,
             "live_mood": self._serialize_live_mood_for_response(snap_dict),
@@ -903,7 +901,7 @@ class SceneMediaService(SceneSightMixin):
                     },
                 )
             except Exception as exc:
-                logger.debug("External photo pin update sync skipped: %s", exc)
+                diagnostics.logger.debug("External photo pin update sync skipped: %s", type(exc).__name__)
         self._schedule_broadcast("photo_pin_updated", {**pin_dict, "pin": pin_dict})
         return {"ok": True, "pin": pin_dict}
 
@@ -940,7 +938,7 @@ class SceneMediaService(SceneSightMixin):
                         },
                     )
                 except Exception as exc:
-                    logger.debug("External photo pin delete sync skipped: %s", exc)
+                    diagnostics.logger.debug("External photo pin delete sync skipped: %s", type(exc).__name__)
             self._schedule_broadcast("photo_pin_deleted", {"pin_id": pid, "photo_id": pid})
         return {"ok": deleted, "deleted": deleted, "pin_id": pid}
 

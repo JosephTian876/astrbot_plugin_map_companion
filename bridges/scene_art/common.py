@@ -35,7 +35,6 @@ import hashlib
 import inspect
 import io
 import json
-import logging
 import os
 import re
 import tempfile
@@ -93,8 +92,6 @@ from ..companion_bridge import (
     discover_private_companion_api,
     invoke_external_album_image_registration,
 )
-
-logger = logging.getLogger(__name__)
 
 MAX_PHOTO_UPLOAD_BYTES = 8 * 1024 * 1024
 MAX_BACKDROP_UPLOAD_BYTES = MAX_PHOTO_UPLOAD_BYTES

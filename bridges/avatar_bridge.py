@@ -24,7 +24,6 @@ import inspect
 import io
 import ipaddress
 import json
-import logging
 import re
 import sqlite3
 import time
@@ -32,6 +31,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+from . import diagnostics
 
 try:
     from PIL import Image, ImageOps
@@ -57,8 +58,6 @@ except ImportError:
     from core.world_models import DEFAULT_ROLE_ID, DEFAULT_ROLE_NAME, utc_now_iso
 
 from .companion_bridge import discover_private_companion_api
-
-logger = logging.getLogger(__name__)
 
 MAX_AVATAR_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MiB strict cap (character avatar)
 MAX_USER_AVATAR_UPLOAD_BYTES = 4 * 1024 * 1024  # 4 MiB strict cap (user avatar)
@@ -528,7 +527,7 @@ class CharacterAvatarBridge:
                     except Exception:
                         pass
                 except Exception as exc:
-                    logger.debug("Host avatar method %s skipped: %s", method_name, exc)
+                    diagnostics.logger.debug("Host avatar method %s skipped: %s", method_name, type(exc).__name__)
 
         controller = getattr(api, "controller", None)
         if controller is None:
@@ -836,7 +835,7 @@ class CharacterAvatarBridge:
                         if detect_avatar_image_format(raw) is not None:
                             return raw
             except Exception as exc:
-                logger.debug("together.resolve_avatar_path skipped: %s", exc)
+                diagnostics.logger.debug("together.resolve_avatar_path skipped: %s", type(exc).__name__)
         return None
 
 
@@ -1002,7 +1001,7 @@ class UserAvatarBridge:
                 if isinstance(res, dict):
                     return res
             except Exception as exc:
-                logger.debug("User avatar companion snapshot probe skipped: %s", exc)
+                diagnostics.logger.debug("User avatar companion snapshot probe skipped: %s", type(exc).__name__)
         return {}
 
     def _resolve_qq_source_url(self) -> tuple[str, bytes | None]:
@@ -1186,7 +1185,7 @@ class UserAvatarBridge:
                     if fresh_file is not None:
                         return self._read_file_and_etag(fresh_file[0], fresh_file[1])
             except Exception as exc:
-                logger.debug("User QQ avatar fetch fallback (%s): %s", source_url, exc)
+                diagnostics.logger.debug("User QQ avatar fetch fallback: %s", type(exc).__name__)
 
             # Graceful stale-cache fallback if network temporarily failed
             if cached_file is not None:

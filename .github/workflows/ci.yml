@@ -53,6 +53,30 @@ jobs:
           print(f"Marketplace manifest OK: v{v_meta} ({len(schema)} config sections)")
           PY
 
+      - name: Check the marketplace archive and logging boundary
+        run: |
+          git archive --format=zip HEAD -o "$RUNNER_TEMP/map.zip"
+          python - "$RUNNER_TEMP/map.zip" <<'PY'
+          import ast, pathlib, sys, zipfile
+
+          archive = pathlib.Path(sys.argv[1])
+          assert archive.stat().st_size <= 16_000_000, "Marketplace archive exceeds 16 MB"
+          with zipfile.ZipFile(archive) as package:
+              names = package.namelist()
+              assert {"main.py", "core/diagnostics.py", "metadata.yaml", "LICENSE"} <= set(names)
+              assert not any(p.startswith(("tests/", ".github/")) or p.endswith((".pyc", ".sqlite3")) for p in names)
+              for path in names:
+                  if not path.endswith(".py"):
+                      continue
+                  for node in ast.walk(ast.parse(package.read(path), filename=path)):
+                      if isinstance(node, ast.Import):
+                          assert all(a.name.split(".")[0] != "logging" for a in node.names), path
+                      elif isinstance(node, ast.ImportFrom):
+                          assert (node.module or "").split(".")[0] != "logging", path
+                      elif isinstance(node, ast.Call):
+                          assert getattr(node.func, "attr", "") not in {"getLogger", "basicConfig"}, path
+          PY
+
       - name: Run Python test suite
         run: pytest -p pytest_asyncio -n auto -q
 

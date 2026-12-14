@@ -9,7 +9,6 @@ import hashlib
 import inspect
 import io
 import json
-import logging
 import os
 import re
 import tempfile
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .. import diagnostics
 from .common import *  # noqa: F401,F403
 from .common import (
     ArtVisionReviewGate,
@@ -75,8 +75,6 @@ from .common import (
     utc_now_iso,
     validate_avatar_filename,
 )
-
-logger = logging.getLogger("bridges.scene_art_bridge")
 
 
 class SceneArtGenerationMixin:
@@ -658,7 +656,7 @@ class SceneArtGenerationMixin:
                         },
                     )
                 except Exception as exc:
-                    logger.debug("Arrival auto-photo capsule merge skipped: %s", exc)
+                    diagnostics.logger.debug("Arrival auto-photo capsule merge skipped: %s", type(exc).__name__)
         else:
             self.service.emit_memory_capsule(
                 role_id=rid,

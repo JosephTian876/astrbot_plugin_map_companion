@@ -7,7 +7,6 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 from __future__ import annotations
 
 import asyncio
-import logging
 import math
 
 import inspect
@@ -17,6 +16,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .. import diagnostics
 from ..coord_transform import haversine_km
 from ..living_routine import (
     classify_routine_intent,
@@ -37,8 +37,6 @@ from ..weather_service import compute_timezone_diff_hours, get_local_time_info
 from ..world_models import DEFAULT_ROLE_ID, PlaceNode, PresenceState, World, utc_now_iso
 from .base import MapServiceBase
 from .role_scope import current_scope, role_scoped
-
-logger = logging.getLogger(__name__)
 
 
 class PresenceRoutineMixin(MapServiceBase):
@@ -148,7 +146,7 @@ class PresenceRoutineMixin(MapServiceBase):
                 res = fn()
             return dict(res) if isinstance(res, Mapping) else {}
         except Exception as exc:
-            logger.debug("Companion snapshot hook skipped: %s", exc)
+            diagnostics.logger.debug("Companion snapshot hook skipped: %s", type(exc).__name__)
             return {}
 
     def _resolve_sleep_state(
@@ -602,7 +600,7 @@ class PresenceRoutineMixin(MapServiceBase):
                                 extra_fields={"room_id": target_room_id or ""},
                             )
                 except Exception as exc:
-                    logger.debug("Commute leg status update skipped: %s", exc)
+                    diagnostics.logger.debug("Commute leg status update skipped: %s", type(exc).__name__)
                 snap = self._build_snapshot_sync(
                     world=world,
                     presence=updated_commute,
@@ -934,7 +932,7 @@ class PresenceRoutineMixin(MapServiceBase):
                         "place_id": current_place.place_id,
                     }
         except Exception as exc:
-            logger.debug("Active schedule leg ownership check skipped: %s", exc)
+            diagnostics.logger.debug("Active schedule leg ownership check skipped: %s", type(exc).__name__)
 
         # Merge fresh <pc_meta> room_hint pushed from private_companion if snapshot lacks one
         pushed_entry = self._pushed_room_hints.get(rid)

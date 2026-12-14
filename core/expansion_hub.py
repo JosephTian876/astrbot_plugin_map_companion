@@ -24,7 +24,6 @@ import asyncio
 import hashlib
 import io
 import json
-import logging
 import mimetypes
 import os
 import re
@@ -42,9 +41,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from . import diagnostics
 from .proxy_config import DEFAULT_USER_AGENT, get_configured_proxy, validate_public_http_url
-
-logger = logging.getLogger(__name__)
 
 PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 MAX_IMPORT_ZIP_BYTES = 512 * 1024 * 1024  # 512 MiB
@@ -324,7 +322,7 @@ class ExpansionPackHub:
                 "storage_dir": str(st.get("storage_dir") or ""),
             }
         except Exception as exc:
-            logger.debug("Offline packs bridge summary skipped: %s", exc)
+            diagnostics.logger.debug("Offline packs bridge summary skipped: %s", type(exc).__name__)
             return {"connected": False, "installed_packs": 0, "total_bytes": 0}
 
     def resolve_source_tiers(self, pack_id: str, custom_url: str = "") -> list[dict[str, str]]:

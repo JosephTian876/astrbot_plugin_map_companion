@@ -7,13 +7,12 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 from __future__ import annotations
 
 import asyncio
-import logging
-
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+from .. import diagnostics
 from ..fog_of_war import is_place_discovered, resolve_discovered_place_ids
 from ..indoor_archetypes import VENUE_FURNITURE_TYPES
 from ..room_sync import sanitize_daily_outfit
@@ -34,8 +33,6 @@ from ..world_context_writer import format_room_atmosphere
 from ..world_generator import CANONICAL_FURNITURE_TYPES
 from .base import MapServiceBase
 from .role_scope import role_scoped
-
-logger = logging.getLogger(__name__)
 
 
 class StateSnapshotMixin(MapServiceBase):
@@ -540,7 +537,7 @@ class StateSnapshotMixin(MapServiceBase):
                 sync_doc = {**sync_doc, "user_id": ""}
             cottage_room_sync = sync_doc
         except Exception as exc:
-            logger.debug("cottage_room_sync projection skipped: %s", exc)
+            diagnostics.logger.debug("cottage_room_sync projection skipped: %s", type(exc).__name__)
 
         spatial_activity = None if is_group else self._active_spatial_activity(rid)
         reality_care = None if is_group else self._active_reality_care(rid)
@@ -592,7 +589,7 @@ class StateSnapshotMixin(MapServiceBase):
                 )
                 memory_capsules = list(mem_res.get("memories") or [])
             except Exception as exc:
-                logger.debug("Bootstrap memory_capsules load skipped: %s", exc)
+                diagnostics.logger.debug("Bootstrap memory_capsules load skipped: %s", type(exc).__name__)
 
         def _assemble_bootstrap_sync() -> dict[str, Any]:
             stage2 = self._extract_stage2_fields(
@@ -737,7 +734,7 @@ class StateSnapshotMixin(MapServiceBase):
         try:
             await self.sync_living_routine(role_id=role_id, force=False)
         except Exception as exc:
-            logger.debug("Living routine state-refresh check skipped: %s", exc)
+            diagnostics.logger.debug("Living routine state-refresh check skipped: %s", type(exc).__name__)
         is_group = (scope or "private").strip().lower() == "group"
 
         def _load_ctx_and_comp() -> tuple[str, World, PresenceState, PlaceNode, dict[str, Any]]:

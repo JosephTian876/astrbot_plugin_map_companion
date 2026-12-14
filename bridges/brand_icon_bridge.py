@@ -14,7 +14,6 @@ import binascii
 import hashlib
 import io
 import json
-import logging
 from pathlib import Path
 from typing import Any
 
@@ -36,8 +35,6 @@ from .avatar_bridge import (
     detect_avatar_image_format,
     validate_avatar_filename,
 )
-
-logger = logging.getLogger(__name__)
 
 _BRAND_BASE = "brand_icon"
 _BRAND_META = "brand_icon.meta.json"

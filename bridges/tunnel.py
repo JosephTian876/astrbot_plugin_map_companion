@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 import shutil
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from . import diagnostics
 
 _TRYCLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
 
@@ -87,7 +86,7 @@ class QuickTunnelManager:
             except asyncio.CancelledError:
                 pass
             except Exception as exc:
-                logger.debug("cloudflared log reader ended: %s", exc)
+                diagnostics.logger.debug("cloudflared log reader ended: %s", type(exc).__name__)
 
         self._reader_task = asyncio.create_task(_read_logs(), name="map_companion_tunnel_reader")
         try:
@@ -116,7 +115,7 @@ class QuickTunnelManager:
                     except asyncio.TimeoutError:
                         self._proc.kill()
             except Exception as exc:
-                logger.debug("Stopping cloudflared warning: %s", exc)
+                diagnostics.logger.debug("Stopping cloudflared warning: %s", type(exc).__name__)
             self._proc = None
 
         self._public_url = ""

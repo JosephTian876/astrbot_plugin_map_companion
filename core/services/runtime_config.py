@@ -6,14 +6,13 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 
 from __future__ import annotations
 
-import logging
-
 import asyncio
 import inspect
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from .. import diagnostics
 from .. import proxy_config
 from ..fog_of_war import normalize_world_familiarity, resolve_discovered_place_ids
 from ..config_defaults import (
@@ -61,8 +60,6 @@ from .common import (
 )
 from .state_snapshot import StateSnapshotMixin
 from .role_scope import role_scoped
-
-logger = logging.getLogger(__name__)
 
 
 class RuntimeConfigService(StateSnapshotMixin):
@@ -222,7 +219,7 @@ class RuntimeConfigService(StateSnapshotMixin):
                 if isinstance(info, dict):
                     return info
             except Exception as exc:
-                logger.debug("Brand icon metadata hook failed: %s", exc)
+                diagnostics.logger.debug("Brand icon metadata hook failed: %s", type(exc).__name__)
         return {
             "custom": False,
             "etag": "",
@@ -238,7 +235,7 @@ class RuntimeConfigService(StateSnapshotMixin):
                 if isinstance(info, dict):
                     return info
             except Exception as exc:
-                logger.debug("Avatar metadata hook failed: %s", exc)
+                diagnostics.logger.debug("Avatar metadata hook failed: %s", type(exc).__name__)
         return {
             "mode": (
                 "custom"
@@ -271,7 +268,7 @@ class RuntimeConfigService(StateSnapshotMixin):
                 if isinstance(info, dict):
                     return info
             except Exception as exc:
-                logger.debug("User avatar metadata hook failed: %s", exc)
+                diagnostics.logger.debug("User avatar metadata hook failed: %s", type(exc).__name__)
         return {
             "mode": mode,
             "source": "initials",
@@ -623,7 +620,7 @@ class RuntimeConfigService(StateSnapshotMixin):
                     if inspect.isawaitable(reset_res):
                         await reset_res
                 except Exception as exc:
-                    logger.debug("reset_shared_http_clients skipped: %s", exc)
+                    diagnostics.logger.debug("reset_shared_http_clients skipped: %s", type(exc).__name__)
         if "enable_online_routing" in changed:
             self.routing_engine.set_online_routing_enabled(bool(changed["enable_online_routing"]))
         if "amap_js_key" in changed or "amap_security_code" in changed:
@@ -657,7 +654,7 @@ class RuntimeConfigService(StateSnapshotMixin):
                     if inspect.isawaitable(res):
                         await res
                 except Exception as exc:
-                    logger.debug("LLM tool sync on settings update (%s) skipped: %s", tname, exc)
+                    diagnostics.logger.debug("LLM tool sync on settings update (%s) skipped: %s", tname, type(exc).__name__)
 
         scope = self._normalize_scope(payload)
 
@@ -839,13 +836,13 @@ class RuntimeConfigService(StateSnapshotMixin):
                 self._config_persist_fn(dict(changed))
                 return
             except Exception as exc:
-                logger.debug("Host config persist hook skipped: %s", exc)
+                diagnostics.logger.debug("Host config persist hook skipped: %s", type(exc).__name__)
         save_fn = getattr(self.config, "save_config", None)
         if callable(save_fn):
             try:
                 save_fn()
             except Exception as exc:
-                logger.debug("Config save_config() skipped: %s", exc)
+                diagnostics.logger.debug("Config save_config() skipped: %s", type(exc).__name__)
 
     # ---------------------------------------- Skill Tool Toggles (world-architect)
     def _get_persisted_disabled_llm_tools(self) -> set[str]:

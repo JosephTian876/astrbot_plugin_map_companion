@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import sys
 import tempfile
 import threading
@@ -69,7 +68,7 @@ def _make_service(tmp_path: Path, config: dict[str, Any] | None = None) -> MapCo
 
 
 @pytest.mark.asyncio
-async def test_aiohttp_eviction_identity_guard_cooldown_grace_close_and_log(caplog: pytest.LogCaptureFixture) -> None:
+async def test_aiohttp_eviction_identity_guard_cooldown_grace_close_and_log() -> None:
     http_transport._AIOHTTP_POOL.clear()
     http_transport._LAST_EVICT_AT.clear()
     http_transport._CLIENT_ERROR_STREAKS.clear()
@@ -104,7 +103,7 @@ async def test_aiohttp_eviction_identity_guard_cooldown_grace_close_and_log(capl
 
     # Active sibling in-flight triggers grace close instead of abrupt immediate close
     http_transport._INFLIGHT_COUNTS[id(sess_b)] = 1
-    with caplog.at_level(logging.WARNING, logger="bridges.http_transport"):
+    with patch.object(http_transport.diagnostics, "logger") as sink:
         await http_transport._record_pool_error(
             "aiohttp",
             key,
@@ -115,7 +114,11 @@ async def test_aiohttp_eviction_identity_guard_cooldown_grace_close_and_log(capl
         )
     assert key not in http_transport._AIOHTTP_POOL
     assert sess_b.closed is False  # Still in grace window while sibling finishes
-    assert any("tile.example.org" in rec.message and "ConnectionResetError" in rec.message for rec in caplog.records)
+    sink.warning.assert_called_once()
+    message, *args = sink.warning.call_args.args
+    rendered = message % tuple(args)
+    assert "tile.example.org" in rendered and "ConnectionResetError" in rendered
+    assert key[1] not in rendered
 
     # Cooldown suppresses immediate repeat eviction cascade on newly created session
     sess_c = _DummySession("c")

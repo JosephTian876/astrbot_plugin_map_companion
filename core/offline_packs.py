@@ -19,7 +19,6 @@ import copy
 import gzip
 import hashlib
 import json
-import logging
 import math
 import os
 import re
@@ -32,11 +31,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from . import diagnostics
 from .city_seeds import CURATED_OFFLINE_CITIES as _CANONICAL_OFFLINE_CITIES
 from .proxy_config import get_configured_proxy, http_get_bytes
 from .world_models import resolve_tile_theme_id
-
-logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Strict Open-Source / Open-Data Allowlist & Commercial TOS Guard
@@ -1171,7 +1169,7 @@ class OfflinePackManager:
             try:
                 self.storage.save_setting(key, value)
             except Exception as exc:
-                logger.warning("Failed to persist offline setting %s: %s", key, exc)
+                diagnostics.logger.warning("Failed to persist offline setting %s: %s", key, type(exc).__name__)
 
     def _resolve_storage_dir(self, raw_dir: str) -> Path:
         if raw_dir:
@@ -1180,7 +1178,7 @@ class OfflinePackManager:
                 p.mkdir(parents=True, exist_ok=True)
                 return p
             except OSError as exc:
-                logger.warning("Custom offline_packs_dir '%s' unavailable (%s); using default.", raw_dir, exc)
+                diagnostics.logger.warning("Custom offline_packs_dir '%s' unavailable (%s); using default.", raw_dir, type(exc).__name__)
         self.default_storage_dir.mkdir(parents=True, exist_ok=True)
         return self.default_storage_dir
 
@@ -1271,7 +1269,7 @@ class OfflinePackManager:
                             "hd_pack": hd_info,
                         }
                 except Exception as exc:
-                    logger.warning("Failed to load HD Natural Earth layer %s: %s", hd_path, exc)
+                    diagnostics.logger.warning("Failed to load HD Natural Earth layer %s: %s", hd_path, type(exc).__name__)
 
         return {**base, "hd_pack": hd_info}
 
@@ -1387,7 +1385,7 @@ class OfflinePackManager:
                     packs.append(info)
                     seen_ids.add(pid)
                 except Exception as exc:
-                    logger.debug("Skipping invalid managed pack %s: %s", item.name, exc)
+                    diagnostics.logger.debug("Skipping invalid managed pack %s: %s", item.name, type(exc).__name__)
 
         # 2. External mounted packs
         for pid, entry in list(self._mounted.items()):
@@ -1419,7 +1417,7 @@ class OfflinePackManager:
                 packs.append(info)
                 seen_ids.add(pid)
             except Exception as exc:
-                logger.debug("External mounted pack %s unreadable: %s", fpath, exc)
+                diagnostics.logger.debug("External mounted pack %s unreadable: %s", fpath, type(exc).__name__)
         return packs
 
     def _find_pack(self, pack_id: str) -> dict[str, Any] | None:
@@ -1579,7 +1577,7 @@ class OfflinePackManager:
         try:
             remote_hits = await geo_gateway.geo_search(clean_q, mode="city", limit=8)
         except Exception as exc:
-            logger.debug("Offline city search geo_gateway fallback failed for %r: %s", clean_q, exc)
+            diagnostics.logger.debug("Offline city search geo_gateway fallback failed: %s", type(exc).__name__)
             return local
         results: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -1877,7 +1875,7 @@ class OfflinePackManager:
                 last_err = f"{tj_url} 缺少有效 tiles 模板"
             except Exception as exc:
                 last_err = str(exc) or exc.__class__.__name__
-                logger.debug("OpenFreeMap TileJSON lookup failed for %s (%s)", tj_url, exc)
+                diagnostics.logger.debug("OpenFreeMap TileJSON lookup failed (%s)", type(exc).__name__)
 
         raise RuntimeError(
             f"无法获取开源矢量瓦片清单（已依次尝试 /planet 与 /backup_planet：{last_err or '网络不可达'}）。"
@@ -2406,7 +2404,7 @@ class OfflinePackManager:
             job["status"] = "failed"
             job["error"] = str(exc)
             job["updated_at"] = time.time()
-            logger.warning("Offline pack download job %s failed: %s", job["job_id"], exc)
+            diagnostics.logger.warning("Offline pack download job %s failed: %s", job["job_id"], type(exc).__name__)
         finally:
             self._tasks.pop(job["job_id"], None)
 

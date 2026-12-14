@@ -6,11 +6,10 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 
 from __future__ import annotations
 
-import logging
-
 from collections.abc import Mapping
 from typing import Any
 
+from .. import diagnostics
 from ..coord_transform import haversine_km
 from ..fog_of_war import is_place_discovered, resolve_discovered_place_ids
 from ..indoor_3d_schema import (
@@ -26,8 +25,6 @@ from ..spatial_renderer import (
 from ..world_models import IndoorSpace, RoomSpec
 from .base import MapServiceBase
 from .role_scope import role_scoped
-
-logger = logging.getLogger(__name__)
 
 
 class SceneSightMixin(MapServiceBase):
@@ -291,7 +288,7 @@ class SceneSightMixin(MapServiceBase):
                     scope=eff_scope,
                 )
             except Exception as exc:
-                logger.debug("look_around snapshot fallback to text-only: %s", exc)
+                diagnostics.logger.debug("look_around snapshot fallback to text-only: %s", type(exc).__name__)
 
         sight["pov"] = pov_norm
         sight["visual_source"] = image_source

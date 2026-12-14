@@ -17,29 +17,31 @@ import base64
 import copy
 import inspect
 import json
-import logging
 import re
-import sys
 import types
 from collections.abc import Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
 
-# Ensure plugin root is importable when loaded standalone or via AstrBot plugin loader.
 _PLUGIN_ROOT = Path(__file__).resolve().parent
-if str(_PLUGIN_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PLUGIN_ROOT))
+if __package__:
+    from .core import diagnostics
+else:
+    from core import diagnostics
 
 # Graceful fallback stubs when AstrBot runtime is absent (e.g., standalone / pytest).
 try:
-    from astrbot.api import logger as astrbot_logger
+    from astrbot.api import logger
     from astrbot.api.event import AstrMessageEvent, filter
     from astrbot.api.star import Context, Star, StarTools, register
 
+    diagnostics.logger = logger
     _HAS_ASTRBOT = True
-except Exception:  # pragma: no cover - standalone / unit test fallback
+except ModuleNotFoundError as exc:
+    if exc.name != "astrbot":
+        raise
     _HAS_ASTRBOT = False
-    astrbot_logger = logging.getLogger("astrbot_plugin_map_companion")
+    logger = diagnostics.logger
 
     class Context:  # type: ignore[no-redef]
         pass
@@ -159,7 +161,7 @@ except Exception:  # pragma: no cover
     QuartResponse = None
     quart_request = None
 
-try:
+if __package__:
     from .bridges.avatar_bridge import CharacterAvatarBridge, UserAvatarBridge
     from .bridges.brand_icon_bridge import BrandIconBridge
     from .bridges.companion_bridge import CompanionBridge, discover_private_companion_api
@@ -191,7 +193,7 @@ try:
         err_envelope as _err_envelope,
         ok_envelope as _ok_envelope,
     )
-except ImportError:
+else:
     from bridges.avatar_bridge import CharacterAvatarBridge, UserAvatarBridge
     from bridges.brand_icon_bridge import BrandIconBridge
     from bridges.companion_bridge import CompanionBridge, discover_private_companion_api
@@ -876,7 +878,7 @@ class MapCompanionPlugin(Star):
                         if isinstance(resp, str) and resp.strip():
                             return resp
                 except Exception as exc:
-                    astrbot_logger.debug("AstrBot configured vision provider %s fallback: %s", configured_pid, exc)
+                    logger.debug("AstrBot configured vision provider %s fallback: %s", configured_pid, type(exc).__name__)
             llm_gen = getattr(ctx, "llm_generate", None)
             if callable(llm_gen):
                 try:
@@ -890,7 +892,7 @@ class MapCompanionPlugin(Star):
                     if isinstance(text, str) and text.strip():
                         return text
                 except Exception as exc:
-                    astrbot_logger.debug("AstrBot configured vision llm_generate %s fallback: %s", configured_pid, exc)
+                    logger.debug("AstrBot configured vision llm_generate %s fallback: %s", configured_pid, type(exc).__name__)
         get_prov = getattr(ctx, "get_using_provider", None)
         if callable(get_prov):
             try:
@@ -907,7 +909,7 @@ class MapCompanionPlugin(Star):
                     if isinstance(resp, str) and resp.strip():
                         return resp
             except Exception as exc:
-                astrbot_logger.debug("AstrBot vision provider.text_chat fallback: %s", exc)
+                logger.debug("AstrBot vision provider.text_chat fallback: %s", type(exc).__name__)
         llm_gen = getattr(ctx, "llm_generate", None)
         if callable(llm_gen):
             try:
@@ -923,7 +925,7 @@ class MapCompanionPlugin(Star):
                 if isinstance(text, str) and text.strip():
                     return text
             except Exception as exc:
-                astrbot_logger.debug("AstrBot vision context.llm_generate fallback: %s", exc)
+                logger.debug("AstrBot vision context.llm_generate fallback: %s", type(exc).__name__)
         return ""
 
     async def _invoke_astrbot_llm(self, system_prompt: str, user_prompt: str) -> str:
@@ -948,7 +950,7 @@ class MapCompanionPlugin(Star):
                         if isinstance(resp, str) and resp.strip():
                             return resp
                 except Exception as exc:
-                    astrbot_logger.debug("AstrBot configured world_gen provider %s fallback: %s", configured_pid, exc)
+                    logger.debug("AstrBot configured world_gen provider %s fallback: %s", configured_pid, type(exc).__name__)
             llm_gen = getattr(ctx, "llm_generate", None)
             if callable(llm_gen):
                 try:
@@ -961,7 +963,7 @@ class MapCompanionPlugin(Star):
                     if isinstance(text, str) and text.strip():
                         return text
                 except Exception as exc:
-                    astrbot_logger.debug("AstrBot configured world_gen llm_generate %s fallback: %s", configured_pid, exc)
+                    logger.debug("AstrBot configured world_gen llm_generate %s fallback: %s", configured_pid, type(exc).__name__)
         # Preferred: AstrBot v4 provider.text_chat
         get_prov = getattr(ctx, "get_using_provider", None)
         if callable(get_prov):
@@ -975,7 +977,7 @@ class MapCompanionPlugin(Star):
                     if isinstance(resp, str) and resp.strip():
                         return resp
             except Exception as exc:
-                astrbot_logger.debug("AstrBot provider.text_chat fallback: %s", exc)
+                logger.debug("AstrBot provider.text_chat fallback: %s", type(exc).__name__)
         # Fallback: AstrBot context.llm_generate
         llm_gen = getattr(ctx, "llm_generate", None)
         if callable(llm_gen):
@@ -991,7 +993,7 @@ class MapCompanionPlugin(Star):
                 if isinstance(text, str) and text.strip():
                     return text
             except Exception as exc:
-                astrbot_logger.debug("AstrBot context.llm_generate fallback: %s", exc)
+                logger.debug("AstrBot context.llm_generate fallback: %s", type(exc).__name__)
         return ""
 
     async def _post_connect_sync_async(self) -> None:
@@ -999,15 +1001,15 @@ class MapCompanionPlugin(Star):
             try:
                 await self.avatar_bridge.sync_from_companion()
             except Exception as exc:
-                astrbot_logger.debug("Post-connect avatar auto-sync skipped: %s", exc)
+                logger.debug("Post-connect avatar auto-sync skipped: %s", type(exc).__name__)
         try:
             await asyncio.to_thread(self.companion_bridge.sync_role_profile_from_host)
         except Exception as exc:
-            astrbot_logger.debug("Post-connect role profile sync skipped: %s", exc)
+            logger.debug("Post-connect role profile sync skipped: %s", type(exc).__name__)
         try:
             await asyncio.to_thread(self.companion_bridge.reconcile_from_host_snapshot, force=True)
         except Exception as exc:
-            astrbot_logger.debug("Post-connect CEP v1 snapshot reconcile skipped: %s", exc)
+            logger.debug("Post-connect CEP v1 snapshot reconcile skipped: %s", type(exc).__name__)
 
     async def _retry_companion_bridge_loop(self) -> None:
         """Exponential-backoff sentinel (2s->5s->15s->30s) handling late load & PC hot-reload self-healing."""
@@ -1046,21 +1048,21 @@ class MapCompanionPlugin(Star):
                     except asyncio.CancelledError:
                         return
                     except Exception as exc:
-                        astrbot_logger.debug("Periodic CEP v1 snapshot reconcile skipped: %s", exc)
+                        logger.debug("Periodic CEP v1 snapshot reconcile skipped: %s", type(exc).__name__)
                 continue
             miss_streak += 1
             try:
                 rebound = await asyncio.to_thread(self.companion_bridge.try_register)
                 if rebound:
                     miss_streak = 0
-                    astrbot_logger.info(
+                    logger.info(
                         "MapCompanion connected/rebound to private_companion via background sentinel"
                     )
                     await self._post_connect_sync_async()
             except asyncio.CancelledError:
                 return
             except Exception as exc:
-                astrbot_logger.debug("CompanionBridge sentinel probe failed: %s", exc)
+                logger.debug("CompanionBridge sentinel probe failed: %s", type(exc).__name__)
 
     def _persist_plugin_config(self, changed: Mapping[str, Any]) -> None:
         """Sync runtime setting updates back to AstrBot plugin config so restarts never drift."""
@@ -1097,7 +1099,7 @@ class MapCompanionPlugin(Star):
             if callable(save_fn):
                 save_fn()
         except Exception as exc:
-            astrbot_logger.debug("Plugin config sync skipped: %s", exc)
+            logger.debug("Plugin config sync skipped: %s", type(exc).__name__)
 
     async def _sync_single_llm_tool(self, tool_name: str, enabled: bool) -> None:
         """Live activate/deactivate an AstrBot LLM tool without restart."""
@@ -1116,7 +1118,7 @@ class MapCompanionPlugin(Star):
             if asyncio.iscoroutine(res):
                 await res
         except Exception as exc:
-            astrbot_logger.debug("LLM tool %s(%s) skipped: %s", method, tool_name, exc)
+            logger.debug("LLM tool %s(%s) skipped: %s", method, tool_name, type(exc).__name__)
 
     async def _sync_all_llm_tools(self) -> None:
         disabled = set(self.service.get_disabled_llm_tools())
@@ -1308,9 +1310,9 @@ class MapCompanionPlugin(Star):
             try:
                 await self.web_server.start()
             except Exception as exc:
-                astrbot_logger.warning("MapCompanion standalone web server failed to start: %s", exc)
+                logger.warning("MapCompanion standalone web server failed to start: %s", type(exc).__name__)
         elif pure_text_boot:
-            astrbot_logger.info(
+            logger.info(
                 "MapCompanion running in pure-text render tier: skipped standalone web server, "
                 "tick=%ss, chat-first tools active",
                 int(bg_interval),
@@ -1320,7 +1322,7 @@ class MapCompanionPlugin(Star):
             try:
                 await self.tunnel_manager.start(self.web_server.base_url)
             except Exception as exc:
-                astrbot_logger.debug("Quick tunnel autostart skipped: %s", exc)
+                logger.debug("Quick tunnel autostart skipped: %s", type(exc).__name__)
 
         self.runtime_ready = True
         _ACTIVE_EXTENSION_API = self.extension_api
@@ -1340,7 +1342,7 @@ class MapCompanionPlugin(Star):
                 except asyncio.CancelledError:
                     return
                 except Exception as exc:
-                    astrbot_logger.debug("Background photo pin backfill skipped: %s", exc)
+                    logger.debug("Background photo pin backfill skipped: %s", type(exc).__name__)
 
             if self._companion_backfill_task is None or self._companion_backfill_task.done():
                 self._companion_backfill_task = asyncio.create_task(_bg_backfill())
@@ -1348,7 +1350,7 @@ class MapCompanionPlugin(Star):
             if self._companion_retry_task is None or self._companion_retry_task.done():
                 self._companion_retry_task = asyncio.create_task(self._retry_companion_bridge_loop())
 
-        astrbot_logger.info(
+        logger.info(
             "MapCompanion initialized (standalone=%s, companion_connected=%s)",
             self.web_server.base_url if self.web_server.bound_port else "disabled",
             self.companion_bridge.is_connected,
@@ -1379,7 +1381,7 @@ class MapCompanionPlugin(Star):
             try:
                 await shutdown_art()
             except Exception as exc:
-                astrbot_logger.debug("shutdown_art_jobs warning: %s", exc)
+                logger.debug("shutdown_art_jobs warning: %s", type(exc).__name__)
         await self.service.stop_background_loop()
         await self.web_server.stop()
         self.service.close()
@@ -1849,7 +1851,7 @@ class MapCompanionPlugin(Star):
                     },
                 )
             except Exception as exc:
-                astrbot_logger.debug("ViewResult fallback to plain text: %s", exc)
+                logger.debug("ViewResult fallback to plain text: %s", type(exc).__name__)
         return fallback_text
 
     def _is_chat_view_registered(self, view_name: str) -> bool:
@@ -1960,11 +1962,11 @@ class MapCompanionPlugin(Star):
         try:
             self._apply_scope_tool_gating(req, scope=scope)
         except Exception as exc:
-            astrbot_logger.debug("Scope map tool gating skipped: %s", exc)
+            logger.debug("Scope map tool gating skipped: %s", type(exc).__name__)
         try:
             self._strip_redundant_map_skill_prompt(event, req)
         except Exception as exc:
-            astrbot_logger.debug("Redundant skill prompt strip skipped: %s", exc)
+            logger.debug("Redundant skill prompt strip skipped: %s", type(exc).__name__)
         if getattr(self.companion_bridge, "host_handles_context_injection", self.companion_bridge.is_connected):
             return
         # Self-heal after PC hot-reload: if a new live PC instance is discovered, rebind asynchronously!
@@ -1987,7 +1989,7 @@ class MapCompanionPlugin(Star):
                         if getattr(self.companion_bridge, "host_handles_context_injection", True):
                             return
                 except Exception as exc:
-                    astrbot_logger.debug("Self-heal companion bridge rebind skipped: %s", exc)
+                    logger.debug("Self-heal companion bridge rebind skipped: %s", type(exc).__name__)
                 finally:
                     self._companion_rebind_inflight = False
         try:
@@ -2022,7 +2024,7 @@ class MapCompanionPlugin(Star):
                 return
             req.system_prompt = f"{existing_sys}\n\n{block}" if existing_sys else block
         except Exception as exc:
-            astrbot_logger.debug("Standalone ambient world context injection skipped: %s", exc)
+            logger.debug("Standalone ambient world context injection skipped: %s", type(exc).__name__)
 
     # ---------------- AstrBot LLM Tools (3 consolidated high-cohesion domain tools)
     @staticmethod
@@ -3118,10 +3120,6 @@ class MapCompanionPlugin(Star):
 
 
 async def _run_standalone_cli(host: str, port: int, offline: bool, data_dir: str | None = None) -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
     resolved_data_dir = Path(data_dir).expanduser().resolve() if data_dir else (_PLUGIN_ROOT / "data")
     resolved_data_dir.mkdir(parents=True, exist_ok=True)
     service = MapCompanionService(

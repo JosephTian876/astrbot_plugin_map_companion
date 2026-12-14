@@ -21,7 +21,6 @@ import asyncio
 import errno
 import hmac
 import json
-import logging
 import os
 import secrets
 import sys  # noqa: F401 - tests patch ``bridges.web_server.sys.platform`` for the headless opener
@@ -32,6 +31,8 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aiohttp import WSMsgType, web
+
+from . import diagnostics
 
 try:
     from ..core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
@@ -66,8 +67,6 @@ __all__ = [
     "resolve_standalone_port",
     "to_aiohttp_response",
 ]
-
-logger = logging.getLogger(__name__)
 
 AUTH_COOKIE_NAME = "mc_standalone_session"
 AUTH_TOKEN_HEADER = "X-Map-Companion-Token"
@@ -133,7 +132,7 @@ def load_or_create_auth_token(data_dir: Path, configured_token: str | None = Non
             if len(saved) >= 16:
                 return saved
     except OSError:
-        logger.debug("Could not read persisted standalone auth token at %s", token_path)
+        diagnostics.logger.debug("Could not read persisted standalone auth token at %s", token_path)
     token = secrets.token_urlsafe(32)
     try:
         token_path.parent.mkdir(parents=True, exist_ok=True)
@@ -143,7 +142,7 @@ def load_or_create_auth_token(data_dir: Path, configured_token: str | None = Non
         except OSError:
             pass
     except OSError:
-        logger.warning("Could not persist standalone auth token at %s; using ephemeral token", token_path)
+        diagnostics.logger.warning("Could not persist standalone auth token at %s; using ephemeral token", token_path)
     return token
 
 
@@ -760,12 +759,12 @@ class MapWebServer:
                     if sockets:
                         actual_port = int(sockets[0].getsockname()[1])
                 self.bound_port = actual_port
-                logger.info("MapCompanion standalone server listening at %s", self.base_url)
+                diagnostics.logger.info("MapCompanion standalone server listening at %s", self.base_url)
                 return actual_port
             except OSError as exc:
                 last_exc = exc
                 if exc.errno in (errno.EADDRINUSE, 10048, 98):
-                    logger.debug("Port %s busy, trying next fallback port...", candidate_port)
+                    diagnostics.logger.debug("Port %s busy, trying next fallback port...", candidate_port)
                     continue
                 raise
 

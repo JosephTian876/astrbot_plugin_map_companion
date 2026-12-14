@@ -26,7 +26,6 @@ import hashlib
 import hmac
 import inspect
 import ipaddress
-import logging
 import posixpath
 import secrets
 import time
@@ -35,14 +34,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
+from . import diagnostics
+
 try:
     import aiohttp
     from aiohttp import web
 except Exception:  # pragma: no cover - pure-python fallback
     aiohttp = None  # type: ignore[assignment]
     web = None  # type: ignore[assignment]
-
-logger = logging.getLogger(__name__)
 
 MAP_COMPANION_AUTH_TOKEN_HEADER = "X-Map-Companion-Token"
 MAP_COMPANION_AUTH_TOKEN_FILENAME = ".standalone_auth_token"
@@ -994,13 +993,13 @@ class MapGatewayMount:
             raise
         except Exception as exc:
             if prepared and stream is not None:
-                logger.debug("Map gateway proxy stream closed early (%s)", type(exc).__name__)
+                diagnostics.logger.debug("Map gateway proxy stream closed early (%s)", type(exc).__name__)
                 try:
                     await stream.write_eof()
                 except Exception:
                     pass
                 return stream
-            logger.debug("Map gateway HTTP proxy failed: %s", type(exc).__name__)
+            diagnostics.logger.debug("Map gateway HTTP proxy failed: %s", type(exc).__name__)
             return _json_error("陪伴地图服务连接失败", 503, code="map_companion_unavailable")
 
     async def handle_ws(
@@ -1046,7 +1045,7 @@ class MapGatewayMount:
                 max_msg_size=4 * 1024 * 1024,
             )
         except Exception as exc:
-            logger.debug("Map gateway WS upstream connect failed: %s", type(exc).__name__)
+            diagnostics.logger.debug("Map gateway WS upstream connect failed: %s", type(exc).__name__)
             return _json_error("陪伴地图 WebSocket 连接失败", 503, code="map_companion_unavailable")
 
         server_ws = web.WebSocketResponse(heartbeat=25.0, autoping=True, max_msg_size=4 * 1024 * 1024)

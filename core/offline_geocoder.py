@@ -9,7 +9,6 @@ installed by :class:`core.expansion_hub.ExpansionPackHub`.
 
 from __future__ import annotations
 
-import logging
 import math
 import re
 import sqlite3
@@ -17,7 +16,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from . import diagnostics
 
 GEOCODER_PACK_ID = "pack_offline_geocoder_routing_v1"
 GEOCODER_REL_PATH = Path("geocoder") / "geocoder.sqlite3"
@@ -94,7 +93,7 @@ class OfflineGeocoderPack:
             self._conn_key = key
             return conn
         except Exception as exc:
-            logger.debug("OfflineGeocoderPack failed to open %s: %s", path, exc)
+            diagnostics.logger.debug("OfflineGeocoderPack failed to open %s: %s", path, type(exc).__name__)
             self._close_locked()
             return None
 
@@ -174,7 +173,7 @@ class OfflineGeocoderPack:
                         ).fetchall()
                     )
                 except sqlite3.Error as exc:
-                    logger.debug("OfflineGeocoderPack FTS5 query skipped (%r): %s", fts_q, exc)
+                    diagnostics.logger.debug("OfflineGeocoderPack FTS5 query skipped: %s", type(exc).__name__)
                     rows = []
 
             if not rows:

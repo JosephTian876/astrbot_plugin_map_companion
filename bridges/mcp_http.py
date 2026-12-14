@@ -17,11 +17,10 @@ import asyncio
 import base64
 import hmac
 import json
-import logging
 from collections.abc import Mapping
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from . import diagnostics
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "astrbot-map-companion"
@@ -556,5 +555,5 @@ async def handle_mcp_http_request(
 
         return 200, _rpc_err(req_id, -32601, f"Method not found: {rpc_method}"), {}
     except Exception as exc:
-        logger.warning("Stateless MCP handler error (%s): %s", rpc_method, exc)
+        diagnostics.logger.warning("Stateless MCP handler error (%s): %s", rpc_method, type(exc).__name__)
         return 200, _rpc_err(req_id, -32603, f"Internal error: {exc}"), {}

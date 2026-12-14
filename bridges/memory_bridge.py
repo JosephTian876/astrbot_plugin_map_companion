@@ -14,13 +14,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
-import logging
 import sys
 import threading
 import time
 import weakref
 from collections.abc import Mapping
 from typing import Any
+
+from . import diagnostics
 
 try:
     from ..core.map_service import MapCompanionService
@@ -32,8 +33,6 @@ except ImportError:
     from core.services.role_scope import current_scope
     from core.world_models import PlaceNode
     from bridges.peer_probe import PeerCapabilities, discard_awaitable
-
-logger = logging.getLogger(__name__)
 
 SOURCE_PLUGIN_ID = "astrbot_plugin_map_companion"
 SOURCE_SURFACE = "map_companion"
@@ -135,7 +134,7 @@ def discover_memory_companion_bridge() -> Any | None:
             if bridge is not None:
                 return bridge
         except Exception as exc:
-            logger.debug("memory_companion bridge probe skipped: %s", exc)
+            diagnostics.logger.debug("memory_companion bridge probe skipped: %s", type(exc).__name__)
     return None
 
 
@@ -226,7 +225,7 @@ class MemoryBridge:
         try:
             await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=max(0.1, float(timeout)))
         except asyncio.TimeoutError:
-            logger.debug("memory_companion pending write drain timed out (%d tasks)", len(pending))
+            diagnostics.logger.debug("memory_companion pending write drain timed out (%d tasks)", len(pending))
 
     def _settle_maybe_async(self, result: Any, *, method: str = "") -> dict[str, Any]:
         """Settle sync or async peer write results honestly without silently dropping coroutines."""
@@ -243,15 +242,14 @@ class MemoryBridge:
             try:
                 res = fut.result()
                 if not self._write_result_ok(res):
-                    logger.warning(
-                        "memory_companion async write (%s) returned non-ok result: %r",
+                    diagnostics.logger.warning(
+                        "memory_companion async write (%s) returned non-ok result",
                         method or "write",
-                        res,
                     )
             except asyncio.CancelledError:
                 pass
             except Exception as exc:
-                logger.warning("memory_companion async write (%s) failed: %s", method or "write", exc)
+                diagnostics.logger.warning("memory_companion async write (%s) failed: %s", method or "write", type(exc).__name__)
             finally:
                 self.invalidate_location_cache()
 
@@ -276,14 +274,14 @@ class MemoryBridge:
                 cfut.add_done_callback(_on_done)
                 return {"ok": True, "queued": True, "reason": ""}
             except Exception as exc:
-                logger.warning("memory_companion threadsafe schedule (%s) failed: %s", method or "write", exc)
+                diagnostics.logger.warning("memory_companion threadsafe schedule (%s) failed: %s", method or "write", type(exc).__name__)
                 if inspect.iscoroutine(result):
                     result.close()
                 return {"ok": False, "queued": False, "reason": "schedule_failed"}
 
         if inspect.iscoroutine(result):
             result.close()
-        logger.warning(
+        diagnostics.logger.warning(
             "memory_companion async write (%s) dropped: no running event loop available",
             method or "write",
         )
@@ -481,7 +479,7 @@ class MemoryBridge:
                 "metadata": ev_meta,
             }
         except Exception as exc:
-            logger.debug("memory_companion record_event skipped: %s", exc)
+            diagnostics.logger.debug("memory_companion record_event skipped: %s", type(exc).__name__)
             return None
 
     @staticmethod
@@ -556,7 +554,7 @@ class MemoryBridge:
             return {"forwarded": False, "reason": "standalone", "metadata": geo_meta}
 
         if eff_scope == "group" and not env["group_id"]:
-            logger.warning("memory_companion group write blocked (missing group_id)")
+            diagnostics.logger.warning("memory_companion group write blocked (missing group_id)")
             return {"forwarded": False, "reason": "group_id_required", "metadata": geo_meta}
 
         # Real MC bridge (with record_event): ALWAYS write explicit visibility (private_pair / group public)
@@ -610,11 +608,11 @@ class MemoryBridge:
                             "metadata": geo_meta,
                         }
                     except Exception as exc:
-                        logger.debug("memory_companion record_shared_experience skipped: %s", exc)
+                        diagnostics.logger.debug("memory_companion record_shared_experience skipped: %s", type(exc).__name__)
 
         # Fail-closed: NEVER downgrade private_pair or co_present memories to bot_self / record_persona_life!
         if raw_vis == "private_pair" or co_present or env["user_id"]:
-            logger.warning("memory_companion private write blocked: no private-capable channel on peer")
+            diagnostics.logger.warning("memory_companion private write blocked: no private-capable channel on peer")
             return {"forwarded": False, "reason": "no_private_channel", "metadata": geo_meta}
 
         persona_pc = caps.get("record_persona_life")
@@ -635,7 +633,7 @@ class MemoryBridge:
                         "metadata": geo_meta,
                     }
                 except Exception as exc:
-                    logger.debug("memory_companion record_persona_life skipped: %s", exc)
+                    diagnostics.logger.debug("memory_companion record_persona_life skipped: %s", type(exc).__name__)
 
         return {"forwarded": False, "reason": "method_unavailable", "metadata": geo_meta}
 
@@ -771,7 +769,7 @@ class MemoryBridge:
             return {"emitted": False, "forwarded": False, "reason": "standalone", "metadata": capsule_meta}
 
         if eff_scope == "group" and not env["group_id"]:
-            logger.warning("memory_companion group capsule blocked (missing group_id)")
+            diagnostics.logger.warning("memory_companion group capsule blocked (missing group_id)")
             return {"emitted": False, "forwarded": False, "reason": "group_id_required", "metadata": capsule_meta}
 
         # Priority 1: Official record_capsule seam (exact #173 signature filtered via PeerCallable!)
@@ -833,7 +831,7 @@ class MemoryBridge:
                         "metadata": capsule_meta,
                     }
                 except Exception as exc:
-                    logger.debug("memory_companion record_capsule skipped: %s", exc)
+                    diagnostics.logger.debug("memory_companion record_capsule skipped: %s", type(exc).__name__)
 
         # Priority 2: Explicit-visibility record_event fallback (zero bot_self leak on older MC builds!)
         ev_res = self._try_record_event_fallback(
@@ -885,11 +883,11 @@ class MemoryBridge:
                             "metadata": capsule_meta,
                         }
                     except Exception as exc:
-                        logger.debug("memory_companion capsule shared write skipped: %s", exc)
+                        diagnostics.logger.debug("memory_companion capsule shared write skipped: %s", type(exc).__name__)
 
         # Fail-closed for private user memories: NEVER write to record_persona_life (visibility="bot_self")!
         if is_private_user_memory:
-            logger.warning(
+            diagnostics.logger.warning(
                 "memory_companion private capsule blocked (fail-closed): peer lacks record_capsule/record_event"
             )
             return {
@@ -920,7 +918,7 @@ class MemoryBridge:
                         "metadata": capsule_meta,
                     }
                 except Exception as exc:
-                    logger.debug("memory_companion capsule persona write skipped: %s", exc)
+                    diagnostics.logger.debug("memory_companion capsule persona write skipped: %s", type(exc).__name__)
 
         return {"emitted": False, "forwarded": False, "reason": "method_unavailable", "metadata": capsule_meta}
 
@@ -1009,7 +1007,7 @@ class MemoryBridge:
                 **({"reason": settled["reason"]} if settled["reason"] else {}),
             }
         except Exception as exc:
-            logger.debug("memory_companion %s skipped: %s", upd_pc.name, exc)
+            diagnostics.logger.debug("memory_companion %s skipped: %s", upd_pc.name, type(exc).__name__)
             return {"updated": False, "reason": "error", "idempotency_key": idem_key}
 
     def delete_capsule_sync(
@@ -1082,7 +1080,7 @@ class MemoryBridge:
                 **({"reason": settled["reason"]} if settled["reason"] else {}),
             }
         except Exception as exc:
-            logger.debug("memory_companion %s skipped: %s", del_pc.name, exc)
+            diagnostics.logger.debug("memory_companion %s skipped: %s", del_pc.name, type(exc).__name__)
             return {"deleted": False, "reason": "error", "idempotency_key": idem_key}
 
     def query_place_memories(
@@ -1212,7 +1210,7 @@ class MemoryBridge:
                                     seen_ids.add(mid)
                                     results.append(item)
                     except Exception as exc:
-                        logger.debug("memory_companion query_geo_memories skipped: %s", exc)
+                        diagnostics.logger.debug("memory_companion query_geo_memories skipped: %s", type(exc).__name__)
 
         # 2. Local SQLite place_memories mirror (fail-closed public whitelist + role_id isolation!)
         resolved_world_id = world_id
@@ -1573,10 +1571,10 @@ class MemoryBridge:
                         )
                     except asyncio.TimeoutError:
                         mc_degraded_error = True
-                        logger.debug("memory_companion query_geo_memories timed out after %.2fs", timeout_seconds)
+                        diagnostics.logger.debug("memory_companion query_geo_memories timed out after %.2fs", timeout_seconds)
                     except Exception as exc:
                         mc_degraded_error = True
-                        logger.debug("memory_companion query_geo_memories skipped: %s", exc)
+                        diagnostics.logger.debug("memory_companion query_geo_memories skipped: %s", type(exc).__name__)
 
                 primary_scope = "place" if c_pid else "city"
                 for row in geo_rows or []:
@@ -1629,10 +1627,10 @@ class MemoryBridge:
                                 )
                         except asyncio.TimeoutError:
                             mc_degraded_error = True
-                            logger.debug("memory_companion city geo query timed out after %.2fs", timeout_seconds)
+                            diagnostics.logger.debug("memory_companion city geo query timed out after %.2fs", timeout_seconds)
                         except Exception as exc:
                             mc_degraded_error = True
-                            logger.debug("memory_companion city geo fallback skipped: %s", exc)
+                            diagnostics.logger.debug("memory_companion city geo fallback skipped: %s", type(exc).__name__)
 
             # 2. Semantic + FTS recall via MemoryCompanionBridge.search (skipped when exact_place_only=True!)
             search_pc = caps.get("search")
@@ -1670,10 +1668,10 @@ class MemoryBridge:
                         )
                     except asyncio.TimeoutError:
                         mc_degraded_error = True
-                        logger.debug("memory_companion search timed out after %.2fs", timeout_seconds)
+                        diagnostics.logger.debug("memory_companion search timed out after %.2fs", timeout_seconds)
                     except Exception as exc:
                         mc_degraded_error = True
-                        logger.debug("memory_companion search skipped: %s", exc)
+                        diagnostics.logger.debug("memory_companion search skipped: %s", type(exc).__name__)
 
                 for row in search_rows or []:
                     _append_capsule(
@@ -1879,5 +1877,5 @@ class MemoryBridge:
             elif raw_res is not False:
                 base_resp["intent_staged"] = True
         except Exception as exc:
-            logger.debug("memory_companion set_pending_atlas_intent degraded safely: %s", exc)
+            diagnostics.logger.debug("memory_companion set_pending_atlas_intent degraded safely: %s", type(exc).__name__)
         return base_resp

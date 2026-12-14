@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from collections.abc import Mapping
 from typing import Any
 
@@ -22,8 +21,6 @@ from ..cocreate_widgets_rules import (
     WIDGET_CATALOG,
 )
 from .role_scope import role_scoped
-
-logger = logging.getLogger(__name__)
 
 
 class CoCreateServiceMixin:

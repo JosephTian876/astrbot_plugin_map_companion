@@ -6,14 +6,13 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 
 from __future__ import annotations
 
-import logging
-
 import asyncio
 import json
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from .. import diagnostics
 from ..indoor_3d_schema import MAX_HISTORY_REVISIONS_PER_SPACE, compact_space_snapshot
 from ..indoor_archetypes import maybe_upgrade_legacy_archetype_space, synthesize_archetype_indoor_space
 from ..world_snapshots import capture_world_snapshot
@@ -33,8 +32,6 @@ from ..world_models import (
 from ..world_generator import design_floorplan_rooms, extract_json_object
 from .common import AI_INDOOR_REMODEL_LLM_TIMEOUT_S
 from .base import MapServiceBase
-
-logger = logging.getLogger(__name__)
 
 
 class IndoorEditingMixin(MapServiceBase):
@@ -782,7 +779,7 @@ class IndoorEditingMixin(MapServiceBase):
             raw_reply = await asyncio.wait_for(self._llm_callable(sys_p, usr_p), timeout=remodel_timeout)
             parsed = extract_json_object(str(raw_reply or ""))
         except Exception as exc:
-            logger.debug("AI indoor remodel LLM call failed: %s", exc)
+            diagnostics.logger.debug("AI indoor remodel LLM call failed: %s", type(exc).__name__)
             return {
                 "ok": False,
                 "reason": "llm_unavailable",

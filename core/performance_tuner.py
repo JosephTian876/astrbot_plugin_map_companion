@@ -20,7 +20,6 @@ architecture of ``陪伴小屋``:
 from __future__ import annotations
 
 import ctypes
-import logging
 import os
 import platform
 import re
@@ -30,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import diagnostics
 from .render_tier import (  # noqa: F401
     CONCRETE_RENDER_TIER_IDS,
     DEFAULT_RENDER_TIER,
@@ -39,8 +39,6 @@ from .render_tier import (  # noqa: F401
     normalize_render_tier_id,
     resolve_render_tier,
 )
-
-logger = logging.getLogger(__name__)
 
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
@@ -1143,7 +1141,7 @@ def apply_server_tuning_hot(
                     "synchronous": sqlite_sync,
                 }
             except Exception as exc:
-                logger.debug("Hot-apply SQLite PRAGMA skipped on %s: %s", conn_attr, exc)
+                diagnostics.logger.debug("Hot-apply SQLite PRAGMA skipped on %s: %s", conn_attr, type(exc).__name__)
 
     # 2. Disk/SQLite tile cache max MB
     tile_mb = int(vals.get("tile_cache_mb", 200))
@@ -1160,7 +1158,7 @@ def apply_server_tuning_hot(
                 tcache.set_max_disk_mb(tile_mb)
                 applied["disk_tile_cache_mb"] = tcache.max_disk_mb
             except Exception as exc:
-                logger.debug("Hot-apply disk_cache.set_max_disk_mb skipped: %s", exc)
+                diagnostics.logger.debug("Hot-apply disk_cache.set_max_disk_mb skipped: %s", type(exc).__name__)
 
     if isinstance(config, dict):
         config["tile_cache_max_mb"] = tile_mb

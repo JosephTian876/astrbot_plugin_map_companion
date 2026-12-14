@@ -19,11 +19,11 @@ from __future__ import annotations
 
 import copy
 import json
-import logging
 import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from . import diagnostics
 from .cocreate_themes import (
     ALLOWED_PARTICLE_KINDS,
     ALLOWED_SOUNDSCAPE_TRACKS,
@@ -47,8 +47,6 @@ from .cocreate_widgets_rules import (
     validate_widget_spec,
 )
 from .world_models import new_id, utc_now_iso
-
-logger = logging.getLogger(__name__)
 
 MAX_STICKY_NOTES_PER_WORLD = 24
 MAX_STORY_ROUTES_PER_WORLD = 8
@@ -513,7 +511,7 @@ class CoCreateEngine:
             try:
                 self._broadcast_fn(event_type, payload)
             except Exception as exc:
-                logger.debug("CoCreate broadcast %s skipped: %s", event_type, exc)
+                diagnostics.logger.debug("CoCreate broadcast %s skipped: %s", event_type, type(exc).__name__)
 
     @staticmethod
     def _get_state_locked(conn: Any, world_id: str) -> dict[str, Any]:
