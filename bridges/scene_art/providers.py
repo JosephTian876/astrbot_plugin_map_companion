@@ -1128,6 +1128,7 @@ class SceneArtProvidersMixin:
         )
         info: dict[str, Any] = {
             "has_art": True,
+            "capture": dict(meta["capture"]) if isinstance(meta.get("capture"), Mapping) else {},
             "cache_key": cache_key,
             "art_key": art_key or cache_key,
             "signature": sig_parts["signature"],

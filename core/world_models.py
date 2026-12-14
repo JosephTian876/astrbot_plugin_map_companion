@@ -1565,6 +1565,8 @@ class PhotoPin:
     palette: list[str] = field(default_factory=lambda: ["#2d3b55", "#d9a96a", "#f4efe6"])
     visibility: str = "private_pair"  # "private_pair" | "public"
 
+    capture: dict[str, Any] = field(default_factory=dict)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "pin_id": self.pin_id,

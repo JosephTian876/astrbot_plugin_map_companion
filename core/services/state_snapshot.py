@@ -676,7 +676,7 @@ class StateSnapshotMixin(MapServiceBase):
                 and "world_welcome_card" not in dismissed_hints
                 and not bool(self.storage.get_setting("world_customized"))
             )
-            photo_meta_map = load_photo_pin_meta_map(self.storage)
+            photo_meta_map = load_photo_pin_meta_map(self.storage, photo_pins)
             places_by_id = {p.place_id: p for p in places}
             wishlist_items = [] if is_group else self.storage.list_wishlist_pins(world.world_id, rid)
             places_payload = self._serialize_places_with_wishlist(

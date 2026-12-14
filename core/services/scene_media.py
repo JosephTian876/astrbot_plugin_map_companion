@@ -23,12 +23,10 @@ from ..photo_autonomy import (
     enrich_photo_pin_dict,
     evaluate_arrival_photo_policy,
     evaluate_autonomous_photo_moment,
-    find_duplicate_photo_pin,
     format_photo_pin_caption,
     load_photo_pin_meta_map,
-    remove_photo_pin_meta,
     resolve_photo_pin_coords,
-    save_photo_pin_meta,
+    clean_photo_metadata,
 )
 from ..weather_service import get_local_time_info
 from ..world_models import PhotoPin, PlaceNode, SceneSnapshot, World, new_id, utc_now_iso
@@ -595,7 +593,6 @@ class SceneMediaService(SceneSightMixin):
 
         unified: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        seen_cache_keys: set[str] = set()
         seen_urls: set[str] = set()
 
         # 1. Travel Journal Album entries (generated scene illustrations)
@@ -624,18 +621,22 @@ class SceneMediaService(SceneSightMixin):
                 continue
             if eid:
                 seen_ids.add(eid)
-            if ck:
-                seen_cache_keys.add(ck)
             if img_url:
                 seen_urls.add(img_url)
+            capture = entry.get("capture") or {}
             unified.append(
                 {
                     "photo_id": eid or f"alb_{ck}",
                     "place_id": pid or (place.place_id if place else ""),
                     "place_name": pname or (place.name if place else ""),
                     "city": str(entry.get("city") or (place.city if place else "") or default_city_name),
-                    "lat": float(place.lat) if place is not None else None,
-                    "lng": float(place.lng) if place is not None else None,
+                    "lat": capture.get("lat") if capture else (float(place.lat) if place else None),
+                    "lng": capture.get("lng") if capture else (float(place.lng) if place else None),
+                    "en_route": bool(capture.get("en_route")),
+                    "position_source": capture.get("position_source", "nearby"),
+                    "journey_id": capture.get("journey_id", ""),
+                    "from_place_id": capture.get("from_place_id", ""),
+                    "to_place_id": capture.get("to_place_id", ""),
                     "image_url": img_url,
                     "photo_key": "",
                     "cache_key": str(entry.get("cache_key") or ck),
@@ -647,7 +648,6 @@ class SceneMediaService(SceneSightMixin):
             )
 
         # 2. Uploaded / companion-synced Photo Pins (respecting group privacy isolation!)
-        photo_meta_map = load_photo_pin_meta_map(self.storage)
         pins = self._filter_real_photo_pins(
             self.storage.list_photo_pins(
                 resolved_wid,
@@ -657,6 +657,8 @@ class SceneMediaService(SceneSightMixin):
                 limit=max(bounded_limit, 100),
             )
         )
+        photo_meta_map = load_photo_pin_meta_map(self.storage, pins)
+        by_art = {str(item.get("art_key") or ""): item for item in unified if item.get("art_key")}
         for pin in pins:
             if is_group and pin.visibility == "private_pair":
                 continue
@@ -671,18 +673,25 @@ class SceneMediaService(SceneSightMixin):
                 continue
             if pin.pin_id in seen_ids:
                 continue
-            if cache_key and cache_key in seen_cache_keys:
+            place = places_by_id.get(pin.place_id)
+            enriched = enrich_photo_pin_dict(
+                pin.to_dict(), meta_map=photo_meta_map, places_by_id=places_by_id,
+            )
+            art = str(enriched.get("art_key") or cache_key)
+            if art in by_art:
+                row = by_art[art]
+                row["pin_id"] = pin.pin_id
+                row["caption"] = pin.caption
+                row["created_at"] = pin.taken_at
+                if enriched.get("position_source") != "nearby":
+                    row.update({k: enriched[k] for k in (
+                        "lat", "lng", "en_route", "position_source", "journey_id", "from_place_id", "to_place_id",
+                    ) if k in enriched})
                 continue
             if img_url in seen_urls:
                 continue
             seen_ids.add(pin.pin_id)
             seen_urls.add(img_url)
-            place = places_by_id.get(pin.place_id)
-            enriched = enrich_photo_pin_dict(
-                pin.to_dict(),
-                meta_map=photo_meta_map,
-                places_by_id=places_by_id,
-            )
             unified.append(
                 {
                     "photo_id": pin.pin_id,
@@ -693,6 +702,10 @@ class SceneMediaService(SceneSightMixin):
                     "lat": enriched.get("lat"),
                     "lng": enriched.get("lng"),
                     "en_route": bool(enriched.get("en_route", False)),
+                    "position_source": enriched.get("position_source", "nearby"),
+                    "journey_id": enriched.get("journey_id", ""),
+                    "from_place_id": enriched.get("from_place_id", ""),
+                    "to_place_id": enriched.get("to_place_id", ""),
                     "image_url": img_url,
                     "photo_key": photo_key,
                     "cache_key": cache_key,
@@ -712,7 +725,9 @@ class SceneMediaService(SceneSightMixin):
         }
 
     @role_scoped
-    def pin_photo(self, payload: Mapping[str, Any], *, local_pin_id: str = "") -> dict[str, Any]:
+    def pin_photo(
+        self, payload: Mapping[str, Any], *, local_pin_id: str = "", capture: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         rid, world, presence, place = self.resolve_active_context(payload.get("role_id"), payload.get("world_id"))
         explicit_place_id = str(payload.get("place_id") or "").strip()
         target_place = (
@@ -755,20 +770,13 @@ class SceneMediaService(SceneSightMixin):
             art_key = artifact_id.split(":", 1)[1].strip()
 
         places_by_id = {p.place_id: p for p in self.storage.list_places(world.world_id)}
-        meta_map = load_photo_pin_meta_map(self.storage)
-
         # Deduplicate cleanly by art_key / sha256 so repeated scene art generations NEVER create duplicate pins!
         existing_pins = self.storage.list_photo_pins(
-            world.world_id, place_id=place_id, role_id=rid, owned=True, limit=250,
+            world.world_id, place_id=place_id, role_id=rid, owned=True, limit=1,
+            source=(art_key, sha256, artifact_id),
         )
-        dup_pin = find_duplicate_photo_pin(
-            existing_pins,
-            meta_map=meta_map,
-            art_key=art_key,
-            sha256=sha256,
-            artifact_id=artifact_id,
-        )
-        if dup_pin is not None:
+        if existing_pins:
+            dup_pin = existing_pins[0]
             updated_dup = (
                 replace(dup_pin, caption=caption)
                 if (raw_caption and raw_caption != dup_pin.caption)
@@ -776,28 +784,22 @@ class SceneMediaService(SceneSightMixin):
             )
             if updated_dup is not dup_pin:
                 self.storage.add_photo_pin(updated_dup)
-            save_photo_pin_meta(
-                self.storage,
-                updated_dup.pin_id,
-                {
-                    "lat": pin_lat,
-                    "lng": pin_lng,
-                    "en_route": en_route,
-                    "art_key": art_key,
-                    "sha256": sha256,
-                    "to_place_name": str(payload.get("to_place_name") or ""),
-                    "transit_mode": str(payload.get("transit_mode") or ""),
-                },
-            )
-            fresh_meta = load_photo_pin_meta_map(self.storage)
             dup_dict = enrich_photo_pin_dict(
                 updated_dup.to_dict(),
-                meta_map=fresh_meta,
+                meta_map=load_photo_pin_meta_map(self.storage, existing_pins),
                 places_by_id=places_by_id,
             )
             return {"pin": dup_dict, "deduplicated": True}
 
+        detail = clean_photo_metadata({
+            "art_key": art_key, "sha256": sha256,
+            "lat": pin_lat, "lng": pin_lng, "en_route": en_route,
+            "to_place_name": payload.get("to_place_name"), "transit_mode": payload.get("transit_mode"),
+            "position_source": "journey" if en_route else "selected" if explicit_place_id else "place",
+            **(capture or {}),
+        })
         pin = PhotoPin(
+            capture=detail,
             pin_id=local_pin_id or new_id("pin"),
             role_id=rid,
             world_id=world.world_id,
@@ -810,23 +812,9 @@ class SceneMediaService(SceneSightMixin):
             visibility=visibility,
         )
         self.storage.add_photo_pin(pin)
-        save_photo_pin_meta(
-            self.storage,
-            pin.pin_id,
-            {
-                "lat": pin_lat,
-                "lng": pin_lng,
-                "en_route": en_route,
-                "art_key": art_key,
-                "sha256": sha256,
-                "to_place_name": str(payload.get("to_place_name") or ""),
-                "transit_mode": str(payload.get("transit_mode") or ""),
-            },
-        )
-        fresh_meta = load_photo_pin_meta_map(self.storage)
         pin_dict = enrich_photo_pin_dict(
             pin.to_dict(),
-            meta_map=fresh_meta,
+            meta_map={pin.pin_id: pin.capture},
             places_by_id=places_by_id,
         )
         # Unify uploaded/generated photo pins onto Hook-6-pure record_capsule (skip scene_art dupes)
@@ -886,7 +874,7 @@ class SceneMediaService(SceneSightMixin):
             updated = replace(pins[0], caption=caption)
             self.storage.add_photo_pin(updated)
         places_by_id = {p.place_id: p for p in self.storage.list_places(updated.world_id)}
-        meta_map = load_photo_pin_meta_map(self.storage)
+        meta_map = load_photo_pin_meta_map(self.storage, [updated])
         pin_dict = enrich_photo_pin_dict(updated.to_dict(), meta_map=meta_map, places_by_id=places_by_id)
         updater = getattr(self, "_memory_updater", None)
         if callable(updater):
@@ -924,8 +912,6 @@ class SceneMediaService(SceneSightMixin):
         rid, world, _, _ = self.resolve_active_context(role_id, world_id, auto_advance_commute=False)
         with self.storage.transaction():
             deleted = self.storage.delete_photo_pin(pid, role_id=rid, world_id=world.world_id)
-            if deleted:
-                remove_photo_pin_meta(self.storage, pid)
         if deleted:
             deleter = getattr(self, "_memory_deleter", None)
             if callable(deleter):

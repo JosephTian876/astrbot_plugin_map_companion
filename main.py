@@ -2990,6 +2990,7 @@ class MapCompanionPlugin(Star):
         res = await self.scene_art_bridge.generate_scene_art(
             role_id=rid,
             place_id=place.place_id,
+            selected_place=False,
             force=True,
             pin_to_place=bool(pin_to_place),
             custom_note=custom_note,

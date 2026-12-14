@@ -490,8 +490,8 @@ async def h_scene_generate_art(ctx: RouterContext, req: NeutralRequest) -> HttpR
             message=job_msg,
             wait_for_completion=not async_mode,
             coro_factory=lambda: bridge.generate_scene_art(
-                role_id=payload.get("role_id"),
-                place_id=payload.get("place_id"),
+                role_id=rid, place_id=pid,
+                selected_place=payload.get("selected_place") if isinstance(payload.get("selected_place"), bool) else None,
                 force=bool(payload.get("force", False)),
                 pin_to_place=bool(payload.get("pin_to_place", True)),
                 custom_note=custom_note,

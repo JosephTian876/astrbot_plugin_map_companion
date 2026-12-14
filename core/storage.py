@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from . import diagnostics
+from .photo_autonomy import clean_photo_metadata
 from .world_models import (
     IndoorSpace,
     JourneyLog,
@@ -271,6 +272,7 @@ CREATE TABLE IF NOT EXISTS journey_logs (
 CREATE INDEX IF NOT EXISTS idx_journey_logs_world_place ON journey_logs(world_id, place_id, arrived_at DESC);
 
 CREATE TABLE IF NOT EXISTS photo_pins (
+    capture_json TEXT NOT NULL DEFAULT '{}',
     owner_key TEXT NOT NULL DEFAULT '',
     pin_id TEXT PRIMARY KEY,
     role_id TEXT NOT NULL,
@@ -400,6 +402,7 @@ CREATE INDEX IF NOT EXISTS idx_art_jobs_status ON art_jobs(status, updated_at DE
 CREATE INDEX IF NOT EXISTS idx_art_jobs_role_updated ON art_jobs(role_id, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS travel_album (
+    capture_json TEXT NOT NULL DEFAULT '{}',
     owner_key TEXT NOT NULL DEFAULT '',
     entry_id TEXT PRIMARY KEY,
     world_id TEXT NOT NULL,
@@ -1036,6 +1039,10 @@ class MapStorage:
         Tables already scoped (photo_pins, place_memories, art_jobs, scene_auto_art_state,
         journey_logs, scene_messages, itinerary_legs, world_snapshots, ...) are untouched.
         """
+        for table in ("photo_pins", "travel_album"):
+            names = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            if "capture_json" not in names:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN capture_json TEXT NOT NULL DEFAULT '{{}}'")
         edge_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(transit_edges)")}
         if "origin" not in edge_cols:
             self._conn.execute("ALTER TABLE transit_edges ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown'")
@@ -2263,8 +2270,8 @@ class MapStorage:
                 INSERT INTO photo_pins (
                     owner_key,
                     pin_id, role_id, world_id, place_id, caption, taken_at,
-                    thumb_ref, artifact_id, palette_json, visibility
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    thumb_ref, artifact_id, palette_json, visibility, capture_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(pin_id) DO UPDATE SET
                     caption=excluded.caption,
                     taken_at=excluded.taken_at,
@@ -2287,6 +2294,7 @@ class MapStorage:
                     pin.artifact_id,
                     json.dumps(pin.palette, ensure_ascii=False),
                     pin.visibility,
+                    json.dumps(clean_photo_metadata(pin.capture), ensure_ascii=False),
                 ),
             )
             if not cur.rowcount:
@@ -2301,6 +2309,7 @@ class MapStorage:
         include_private: bool = True,
         owned: bool = False,
         pin_id: str | None = None,
+        source: tuple[str, str, str] | None = None,
         limit: int = 50,
         role_id: str | None = None,
     ) -> list[PhotoPin]:
@@ -2308,6 +2317,21 @@ class MapStorage:
         if pin_id:
             clauses.append("pin_id=?")
             params.append(pin_id)
+        if source:
+            art_key, sha256, artifact_id = source
+            terms = []
+            if art_key:
+                terms.append("(artifact_id=? OR json_extract(capture_json,'$.art_key')=?)")
+                params.extend(("scene_art:" + art_key, art_key))
+            if sha256:
+                terms.append("json_extract(capture_json,'$.sha256')=?")
+                params.append(sha256.lower())
+            if artifact_id:
+                terms.append("artifact_id=?")
+                params.append(artifact_id)
+            if not terms:
+                return []
+            clauses.append("(" + " OR ".join(terms) + ")")
         clauses.append("world_id=?")
         params.append(world_id)
         if place_id:
@@ -2319,6 +2343,7 @@ class MapStorage:
             rows = self._conn.execute(sql, params).fetchall()
         return [
             PhotoPin(
+                capture=_loads(r["capture_json"], {}),
                 pin_id=r["pin_id"],
                 role_id=r["role_id"],
                 world_id=r["world_id"],
@@ -3217,6 +3242,7 @@ class MapStorage:
         keys = row.keys()
         art_key = str(row["art_key"] or "") if "art_key" in keys else ""
         return {
+            "capture": _loads(row["capture_json"], {}),
             "entry_id": row["entry_id"],
             "role_id": str(row["role_id"] or "") if "role_id" in keys else "",
             "world_id": row["world_id"],
@@ -3246,6 +3272,7 @@ class MapStorage:
         An existing entry's owner role is never rewritten on update.
         """
         rec = {
+            "capture": clean_photo_metadata(entry["capture"]) if isinstance(entry.get("capture"), dict) else {},
             "entry_id": str(entry.get("entry_id") or "").strip(),
             "role_id": _clean_role(role_id if role_id is not None else entry.get("role_id")),
             "world_id": str(entry.get("world_id") or "").strip(),
@@ -3273,8 +3300,8 @@ class MapStorage:
                     owner_key,
                     entry_id, world_id, place_id, place_name, city, room_name,
                     image_url, cache_key, art_key, caption, weather_label, mood_label,
-                    mood_summary, created_at, role_id, legacy_commute
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    mood_summary, created_at, role_id, legacy_commute, capture_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(entry_id) DO UPDATE SET
                     place_name=excluded.place_name,
                     city=excluded.city,
@@ -3307,6 +3334,7 @@ class MapStorage:
                     rec["created_at"],
                     rec["role_id"],
                     int(entry.get("legacy_commute") is True),
+                    json.dumps(rec["capture"], ensure_ascii=False),
                 ),
             )
             if not cur.rowcount:

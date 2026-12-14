@@ -65,6 +65,7 @@ try:
         find_duplicate_photo_pin,
         format_photo_pin_caption,
         load_photo_pin_meta_map,
+        photo_capture,
         resolve_photo_pin_coords,
     )
     from ...core.proxy_config import get_configured_proxy, http_get_bytes, normalize_bypass_domains, resolve_effective_proxy
@@ -82,6 +83,7 @@ except ImportError:
         find_duplicate_photo_pin,
         format_photo_pin_caption,
         load_photo_pin_meta_map,
+        photo_capture,
         resolve_photo_pin_coords,
     )
     from core.proxy_config import get_configured_proxy, http_get_bytes, normalize_bypass_domains, resolve_effective_proxy

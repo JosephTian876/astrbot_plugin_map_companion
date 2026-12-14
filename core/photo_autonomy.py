@@ -7,7 +7,7 @@ Strictly implements:
    and en-route commuting shots (``前往{to_place_name}的{mode_label}途中 · {HH:MM} · {weather}``) —
    NEVER mislabeling an en-route shot with the origin place!
 2. Real coordinate resolution (including interpolated en-route ``(lat, lng)`` during commutes)
-   and clean ``art_key``/``sha256`` deduplication metadata persisted in SQLite ``runtime_settings``.
+   and clean ``art_key``/``sha256`` deduplication metadata stored with each photograph.
 3. Objective state guards for:
    - ``auto_photo_on_arrival`` (opt-in arrival photography, default ``False``)
    - ``autonomous_photo_share_mode`` (default ``"proactive_budget"``, delegating the
@@ -33,7 +33,6 @@ from .sleep_sync import is_companion_sleeping
 from .world_models import PlaceNode, PresenceState
 
 PHOTO_PIN_META_SETTING_KEY = "photo_pin_meta_v1"
-PHOTO_PIN_META_MAX_ENTRIES = 400
 AUTONOMOUS_PHOTO_LEDGER_SETTING_KEY = "autonomous_photo_ledger_v1"
 
 TRANSIT_MODE_LABELS_ZH: dict[str, str] = {
@@ -117,12 +116,14 @@ def resolve_photo_pin_coords(
         waypoints = transit.get("waypoints")
         if isinstance(waypoints, list) and waypoints:
             try:
-                progress = max(0.0, min(1.0, float(transit.get("progress", 0.5) or 0.5)))
+                progress = max(0.0, min(1.0, float(transit.get("progress", 0.0) or 0.0)))
                 la, ln = interpolate_polyline(waypoints, progress)
                 if _is_valid_coord(la, ln):
                     return round(float(la), 6), round(float(ln), 6), True
             except Exception:
                 pass
+
+        return None, None, True
 
     if target_place is not None and _is_valid_coord(target_place.lat, target_place.lng):
         return round(float(target_place.lat), 6), round(float(target_place.lng), 6), False
@@ -180,56 +181,50 @@ def format_photo_pin_caption(
 
 
 # ============================================== Photo Pin Metadata & Dedup Store
-def load_photo_pin_meta_map(storage: Any) -> dict[str, dict[str, Any]]:
-    raw = storage.get_setting(PHOTO_PIN_META_SETTING_KEY, {})
-    if not isinstance(raw, Mapping):
-        return {}
-    out: dict[str, dict[str, Any]] = {}
-    for k, v in raw.items():
-        if isinstance(k, str) and isinstance(v, Mapping):
-            out[k] = dict(v)
-    return out
-
-
-def save_photo_pin_meta(
-    storage: Any,
-    pin_id: str,
-    meta: Mapping[str, Any],
+def photo_capture(
+    presence: PresenceState, place: PlaceNode, *, taken_at: str, selected: bool = False,
 ) -> dict[str, Any]:
-    pid = str(pin_id or "").strip()
-    if not pid:
-        return {}
-    all_meta = load_photo_pin_meta_map(storage)
+    """Capture one origin, destination and real position before any asynchronous work."""
+    lat, lng, moving = resolve_photo_pin_coords(
+        presence=presence, target_place=place, explicit_place_id=place.place_id if selected else "",
+    )
+    tr = presence.transit if moving and isinstance(presence.transit, Mapping) else {}
+    return clean_photo_metadata({
+        "lat": lat, "lng": lng, "en_route": moving, "taken_at": taken_at,
+        "position_source": "journey" if moving else "selected" if selected else "place",
+        "journey_id": tr.get("journey_id"), "from_place_id": tr.get("from_place_id"),
+        "to_place_id": tr.get("to_place_id"), "to_place_name": tr.get("to_place_name"),
+        "transit_mode": tr.get("mode"),
+    })
+
+
+def clean_photo_metadata(meta: Mapping[str, Any]) -> dict[str, Any]:
     clean: dict[str, Any] = {}
     if _is_valid_coord(meta.get("lat"), meta.get("lng")):
         clean["lat"] = round(float(meta["lat"]), 6)
         clean["lng"] = round(float(meta["lng"]), 6)
     if "en_route" in meta:
         clean["en_route"] = bool(meta["en_route"])
-    for str_key in ("art_key", "sha256", "to_place_name", "transit_mode", "source_tag"):
-        val = str(meta.get(str_key) or "").strip()
+    for key in (
+        "art_key", "sha256", "to_place_name", "transit_mode", "source_tag", "taken_at",
+        "from_place_id", "to_place_id", "journey_id", "position_source", "arrival_log_id",
+    ):
+        val = str(meta.get(key) or "").strip()
         if val:
-            clean[str_key] = val[:128]
-    if not clean:
-        return {}
-    prev = all_meta.get(pid, {})
-    merged = {**prev, **clean}
-    all_meta[pid] = merged
-    if len(all_meta) > PHOTO_PIN_META_MAX_ENTRIES:
-        keys = list(all_meta.keys())[-PHOTO_PIN_META_MAX_ENTRIES:]
-        all_meta = {k: all_meta[k] for k in keys}
-    storage.save_setting(PHOTO_PIN_META_SETTING_KEY, all_meta)
-    return merged
+            clean[key] = val[:128]
+    return clean
 
 
-def remove_photo_pin_meta(storage: Any, pin_id: str) -> None:
-    pid = str(pin_id or "").strip()
-    if not pid:
-        return
-    all_meta = load_photo_pin_meta_map(storage)
-    if pid in all_meta:
-        all_meta.pop(pid, None)
-        storage.save_setting(PHOTO_PIN_META_SETTING_KEY, all_meta)
+def load_photo_pin_meta_map(storage: Any, pins: list[Any]) -> dict[str, dict[str, Any]]:
+    """Only project already-authorized records. Read legacy metadata without rewriting it."""
+    result = {pin.pin_id: pin.capture for pin in pins if pin.capture}
+    if len(result) < len(pins):
+        legacy = storage.get_setting(PHOTO_PIN_META_SETTING_KEY, {})
+        if isinstance(legacy, Mapping):
+            for pin in pins:
+                if pin.pin_id not in result and isinstance(legacy.get(pin.pin_id), Mapping):
+                    result[pin.pin_id] = clean_photo_metadata(legacy[pin.pin_id])
+    return result
 
 
 def enrich_photo_pin_dict(
@@ -248,14 +243,16 @@ def enrich_photo_pin_dict(
             out["lng"] = round(float(meta["lng"]), 6)
         if "en_route" in meta:
             out["en_route"] = bool(meta["en_route"])
-        for str_key in ("art_key", "sha256", "to_place_name", "transit_mode"):
+        for str_key in ("art_key", "sha256", "to_place_name", "transit_mode", "position_source",
+                        "journey_id", "from_place_id", "to_place_id", "arrival_log_id"):
             if meta.get(str_key):
                 out[str_key] = str(meta[str_key])
-    if not _is_valid_coord(out.get("lat"), out.get("lng")) and places_by_id:
+    if not out.get("en_route") and not _is_valid_coord(out.get("lat"), out.get("lng")) and places_by_id:
         place = places_by_id.get(str(out.get("place_id") or "").strip())
         if place is not None and _is_valid_coord(place.lat, place.lng):
             out["lat"] = round(float(place.lat), 6)
             out["lng"] = round(float(place.lng), 6)
+            out["position_source"] = "nearby"
     out.setdefault("en_route", False)
     return out
 

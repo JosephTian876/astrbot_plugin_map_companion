@@ -122,6 +122,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         if journey_days is not None and journey_days >= 2 and plan.duration_min < journey_days * 1440.0:
             plan = replace(plan, duration_min=float(journey_days * 1440.0), total_days=journey_days)
         transit = plan.to_transit_dict(now, speed_multiplier=speed_mult, journey_days=journey_days)
+        transit["journey_id"] = new_id("trip")
         target_room_id = str(payload.get("target_room_id") or "").strip()
         if target_room_id:
             transit["target_room_id"] = target_room_id

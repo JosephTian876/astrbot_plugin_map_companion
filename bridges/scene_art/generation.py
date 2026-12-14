@@ -66,7 +66,7 @@ from .common import (
     http_get_bytes,
     invoke_external_album_image_registration,
     is_companion_sleeping,
-    load_photo_pin_meta_map,
+    photo_capture,
     normalize_bypass_domains,
     normalize_scene_auto_cooldown,
     normalize_scene_auto_daily_limit,
@@ -91,6 +91,7 @@ class SceneArtGenerationMixin:
         aspect_ratio: str = "",
         scope_kind: str = "private",
         trigger_source: str = "manual",
+        selected_place: bool | None = None,
         mode: str = "generate",
         prompt_mode: str = "blend_scene",
         negative_prompt: str = "",
@@ -157,6 +158,8 @@ class SceneArtGenerationMixin:
         sig_parts = _extract_scene_signature_parts(snap)
         cache_key = self._scene_file_key(sig_parts)
         media_target = MediaTarget.resolve(self.service, rid, world.world_id)
+        override = bool(place_id and place_id != current_place.place_id) if selected_place is None else bool(selected_place)
+        capture = photo_capture(presence, target_place, taken_at=snap.captured_at, selected=override)
 
         if not force and not clean_custom_note and not clean_prompt_override and eff_mode != "edit" and eff_prompt_mode == "blend_scene":
             existing = await self.get_scene_art_info_async(snap, include_data_url=True)
@@ -178,11 +181,9 @@ class SceneArtGenerationMixin:
                         cached_bytes = loaded[0]
                         cached_sha = hashlib.sha256(cached_bytes).hexdigest()
                         cached_art_key = str(existing.get("art_key") or cache_key)
-                        pin_lat, pin_lng, is_en_route = resolve_photo_pin_coords(
-                            presence=presence,
-                            target_place=target_place,
-                            explicit_place_id=str(place_id or ""),
-                        )
+                        original = existing.get("capture") or {}
+                        pin_lat, pin_lng = original.get("lat"), original.get("lng")
+                        is_en_route = bool(original.get("en_route"))
                         hhmm = str(snap.local_time_label or "").split(" ", 1)[0].strip()
                         factual_cap = clean_caption or format_photo_pin_caption(
                             place_name=target_place.name,
@@ -191,12 +192,14 @@ class SceneArtGenerationMixin:
                             weather_condition=str((snap.weather or {}).get("condition") or ""),
                             presence_state=presence.state,
                             transit=presence.transit if isinstance(presence.transit, Mapping) else None,
-                            explicit_place_override=bool(place_id),
+                            explicit_place_override=override,
                         )
                         transit_info = presence.transit if (is_en_route and isinstance(presence.transit, Mapping)) else {}
                         pin_out = await asyncio.to_thread(
                             self._create_photo_pin_from_bytes,
                             raw=cached_bytes,
+                            media_target=media_target, capture=original,
+                            taken_at=original.get("taken_at") or existing.get("generated_at"),
                             role_id=rid,
                             place_id=target_place.place_id,
                             caption=factual_cap,
@@ -436,7 +439,7 @@ class SceneArtGenerationMixin:
                 regenerate_fn=_regen_scene,
             )
 
-        created_iso = utc_now_iso()
+        created_iso = snap.captured_at or utc_now_iso()
         source_label = self._resolve_scene_art_source_label(
             eff_trigger,
             eff_mode,
@@ -445,6 +448,7 @@ class SceneArtGenerationMixin:
         # Immutable per-generation art file (`scene_art/art_{uuid12}.{ext}`), NEVER overwritten!
         art_key = f"art_{uuid4().hex[:12]}"
         common_meta = {
+            "capture": capture,
             "role_id": rid,
             "place_id": target_place.place_id,
             "place_name": target_place.name,
@@ -504,7 +508,7 @@ class SceneArtGenerationMixin:
         mood_summary = str(live_mood.get("mood_summary") or snap.status_line or "")
         tr_dict = (
             snap.transit
-            if (snap.status in ("commuting", "traveling") and isinstance(snap.transit, Mapping))
+            if (capture.get("en_route") and isinstance(snap.transit, Mapping))
             else None
         )
         if tr_dict is not None:
@@ -556,6 +560,7 @@ class SceneArtGenerationMixin:
             {
                 "world_id": world.world_id,
                 "place_id": album_place_id,
+                "capture": capture,
                 "place_name": album_place_name,
                 "city": album_city,
                 "room_name": album_room_name,
@@ -678,11 +683,8 @@ class SceneArtGenerationMixin:
 
         pin_out = None
         if pin_to_place:
-            pin_lat, pin_lng, is_en_route = resolve_photo_pin_coords(
-                presence=presence,
-                target_place=target_place,
-                explicit_place_id=str(place_id or ""),
-            )
+            pin_lat, pin_lng = capture.get("lat"), capture.get("lng")
+            is_en_route = bool(capture.get("en_route"))
             hhmm = str(snap.local_time_label or "").split(" ", 1)[0].strip()
             factual_cap = clean_caption or format_photo_pin_caption(
                 place_name=target_place.name,
@@ -691,12 +693,13 @@ class SceneArtGenerationMixin:
                 weather_condition=str((snap.weather or {}).get("condition") or ""),
                 presence_state=presence.state,
                 transit=presence.transit if isinstance(presence.transit, Mapping) else None,
-                explicit_place_override=bool(place_id),
+                explicit_place_override=override,
             )
             transit_info = presence.transit if (is_en_route and isinstance(presence.transit, Mapping)) else {}
             pin_out = await asyncio.to_thread(
                 self._create_photo_pin_from_bytes,
-                raw=raw_bytes, media_target=media_target,
+                raw=raw_bytes, media_target=media_target, capture=capture,
+                taken_at=created_iso,
                 role_id=rid,
                 place_id=target_place.place_id,
                 caption=factual_cap,

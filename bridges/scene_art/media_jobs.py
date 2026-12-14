@@ -89,6 +89,7 @@ class SceneArtMediaJobsMixin:
         caption: str,
         source_tag: str = "upload",
         media_target: MediaTarget | None = None,
+        capture: Mapping[str, Any] | None = None,
         artifact_id: str = "",
         taken_at: str | None = None,
         visibility: str = "private_pair",
@@ -107,16 +108,11 @@ class SceneArtMediaJobsMixin:
         if not self.service.storage.get_place(audience.world_id, place_id):
             raise ValueError("目标地点不可用。")
         existing_pins = self.service.storage.list_photo_pins(
-            audience.world_id, role_id=audience.role_id, place_id=place_id, owned=True, limit=250,
+            audience.world_id, role_id=audience.role_id, place_id=place_id, owned=True, limit=1,
+            source=(eff_art, eff_sha, artifact_id),
         )
-        dup = find_duplicate_photo_pin(
-            existing_pins,
-            meta_map=load_photo_pin_meta_map(self.service.storage),
-            art_key=eff_art,
-            sha256=eff_sha,
-            artifact_id=artifact_id,
-        )
-        if dup is not None:
+        if existing_pins:
+            dup = existing_pins[0]
             res = self.service.pin_photo(
                 {
                     "role_id": audience.role_id, "world_id": audience.world_id,
@@ -175,7 +171,7 @@ class SceneArtMediaJobsMixin:
                 "en_route": en_route,
                 "to_place_name": to_place_name,
                 "transit_mode": transit_mode,
-            }, local_pin_id=pin_id,
+            }, local_pin_id=pin_id, capture=capture,
         )
         pin = dict(res["pin"])
         p_bytes, p_mime = _make_inline_preview(
@@ -787,6 +783,7 @@ class SceneArtMediaJobsMixin:
                 res = await self.generate_scene_art(
                     role_id=rid,
                     place_id=target_place.place_id,
+                    selected_place=False,
                     force=False,
                     pin_to_place=True,
                     aspect_ratio=aspect_ratio,
