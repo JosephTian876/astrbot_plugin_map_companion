@@ -440,8 +440,9 @@ class SceneMediaService(SceneSightMixin):
             t_pl = cur_pl
             if place_id:
                 found = self.storage.get_place(w.world_id, place_id)
-                if found is not None:
-                    t_pl = found
+                if found is None or (is_group and found.kind == "wishlist"):
+                    raise ValueError("目标地点不可用，请重新选择。")
+                t_pl = found
             p_photos = self._filter_real_photo_pins(
                 self.storage.list_photo_pins(
                     w.world_id,
@@ -710,14 +711,17 @@ class SceneMediaService(SceneSightMixin):
             "world_id": resolved_wid,
         }
 
+    @role_scoped
     def pin_photo(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        rid, world, presence, place = self.resolve_active_context(payload.get("role_id"))
+        rid, world, presence, place = self.resolve_active_context(payload.get("role_id"), payload.get("world_id"))
         explicit_place_id = str(payload.get("place_id") or "").strip()
         target_place = (
             self.storage.get_place(world.world_id, explicit_place_id)
             if explicit_place_id
-            else None
-        ) or place
+            else place
+        )
+        if target_place is None:
+            raise ValueError("目标地点已变更，请刷新后重新选择。")
         place_id = target_place.place_id
 
         pin_lat, pin_lng, resolved_en_route = resolve_photo_pin_coords(
@@ -754,7 +758,9 @@ class SceneMediaService(SceneSightMixin):
         meta_map = load_photo_pin_meta_map(self.storage)
 
         # Deduplicate cleanly by art_key / sha256 so repeated scene art generations NEVER create duplicate pins!
-        existing_pins = self.storage.list_photo_pins(world.world_id, include_private=True, limit=250)
+        existing_pins = self.storage.list_photo_pins(
+            world.world_id, place_id=place_id, role_id=rid, owned=True, limit=250,
+        )
         dup_pin = find_duplicate_photo_pin(
             existing_pins,
             meta_map=meta_map,
@@ -856,6 +862,7 @@ class SceneMediaService(SceneSightMixin):
         self._schedule_broadcast("photo_pinned", {**pin_dict, "pin": pin_dict})
         return {"pin": pin_dict, "deduplicated": False}
 
+    @role_scoped
     def update_photo_pin(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Update an existing photo pin's caption inline and broadcast ``photo_pin_updated`` SSE."""
         pin_id = str(payload.get("pin_id") or payload.get("photo_id") or "").strip()
@@ -864,26 +871,20 @@ class SceneMediaService(SceneSightMixin):
             raise ValueError("pin_id is required")
         if not caption:
             raise ValueError("caption is required")
-        _, world, _, _ = self.resolve_active_context(
+        rid, world, _, _ = self.resolve_active_context(
             role_id=payload.get("role_id"),
             world_id=payload.get("world_id"),
+            auto_advance_commute=False,
         )
-        pins = self.storage.list_photo_pins(world.world_id, include_private=True, limit=500)
-        target = next((p for p in pins if p.pin_id == pin_id), None)
-        if target is None:
-            for w in self.storage.list_worlds():
-                if w.world_id == world.world_id:
-                    continue
-                target = next(
-                    (p for p in self.storage.list_photo_pins(w.world_id, include_private=True, limit=500) if p.pin_id == pin_id),
-                    None,
-                )
-                if target is not None:
-                    break
-        if target is None:
-            raise ValueError(f"未找到照片钉：{pin_id}")
-        updated = replace(target, caption=caption)
-        self.storage.add_photo_pin(updated)
+        with self.storage.transaction():
+            pins = self.storage.list_photo_pins(
+                world.world_id, role_id=rid, place_id=payload.get("place_id"),
+                pin_id=pin_id, owned=True, limit=1,
+            )
+            if not pins:
+                raise ValueError("未找到本地照片钉。")
+            updated = replace(pins[0], caption=caption)
+            self.storage.add_photo_pin(updated)
         places_by_id = {p.place_id: p for p in self.storage.list_places(updated.world_id)}
         meta_map = load_photo_pin_meta_map(self.storage)
         pin_dict = enrich_photo_pin_dict(updated.to_dict(), meta_map=meta_map, places_by_id=places_by_id)
@@ -908,6 +909,7 @@ class SceneMediaService(SceneSightMixin):
         self._schedule_broadcast("photo_pin_updated", {**pin_dict, "pin": pin_dict})
         return {"ok": True, "pin": pin_dict}
 
+    @role_scoped
     def delete_photo_pin(
         self,
         pin_id: str,
@@ -919,14 +921,11 @@ class SceneMediaService(SceneSightMixin):
         pid = str(pin_id or "").strip()
         if not pid:
             return {"ok": False, "deleted": False, "pin_id": ""}
-        deleted = False
-        conn = getattr(self.storage, "_conn", None)
-        lock = getattr(self.storage, "_lock", None)
-        if conn is not None and lock is not None:
-            with lock:
-                cur = conn.execute("DELETE FROM photo_pins WHERE pin_id=?", (pid,))
-                deleted = cur.rowcount > 0
-        remove_photo_pin_meta(self.storage, pid)
+        rid, world, _, _ = self.resolve_active_context(role_id, world_id, auto_advance_commute=False)
+        with self.storage.transaction():
+            deleted = self.storage.delete_photo_pin(pid, role_id=rid, world_id=world.world_id)
+            if deleted:
+                remove_photo_pin_meta(self.storage, pid)
         if deleted:
             deleter = getattr(self, "_memory_deleter", None)
             if callable(deleter):
@@ -935,14 +934,16 @@ class SceneMediaService(SceneSightMixin):
                         deleter,
                         {
                             "pin_id": pid,
-                            "role_id": str(role_id or ""),
-                            "world_id": str(world_id or ""),
+                            "role_id": rid,
+                            "world_id": world.world_id,
                             "user_id": current_scope()[0],
                         },
                     )
                 except Exception as exc:
                     diagnostics.logger.debug("External photo pin delete sync skipped: %s", type(exc).__name__)
-            self._schedule_broadcast("photo_pin_deleted", {"pin_id": pid, "photo_id": pid})
+            self._schedule_broadcast(
+                "photo_pin_deleted", {"pin_id": pid, "photo_id": pid, "role_id": rid, "world_id": world.world_id},
+            )
         return {"ok": deleted, "deleted": deleted, "pin_id": pid}
 
     def _album_role_id(

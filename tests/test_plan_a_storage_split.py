@@ -296,7 +296,9 @@ class TestRoleScopedStorage(unittest.TestCase):
         self.assertEqual(st.get_travel_album_entry("b1")["caption"], "B")
 
         # Upsert never re-owns an entry; cross-role delete is refused
-        st.add_travel_album_entry({"entry_id": "b1", "world_id": "w", "caption": "B-edit"}, role_id="role_a")
+        with self.assertRaises(ValueError):
+            st.add_travel_album_entry({"entry_id": "b1", "world_id": "w", "caption": "B-edit"}, role_id="role_a")
+        self.assertEqual(st.get_travel_album_entry("b1")["caption"], "B")
         self.assertEqual(st.get_travel_album_entry("b1")["role_id"], "role_b")
         self.assertFalse(st.delete_travel_album_entry("b1", role_id="role_a"))
         self.assertTrue(st.delete_travel_album_entry("b1", role_id="role_b"))
@@ -348,6 +350,31 @@ class TestRoleScopedStorage(unittest.TestCase):
         after = _counts(path)
         self.assertEqual(after, before)
         self.assertNotIn("ui_prefs__role_scoped", after)
+
+    def test_owner_migration_preserves_unknown_private_rows_and_one_verified_snapshot(self) -> None:
+        path = Path(self._tmp.name) / "legacy_owners.sqlite3"
+        old = MapStorage(path)
+        old.add_place_memory(PlaceMemory("secret", "role_a", "w", "p", "hidden", "private marker"))
+        old.add_place_memory(PlaceMemory("open", "role_a", "w", "p", "open", "public", visibility="public"))
+        old.close()
+        with sqlite3.connect(path) as conn:
+            conn.execute("ALTER TABLE place_memories DROP COLUMN owner_key")
+        for _ in range(2):
+            migrated = MapStorage(path)
+            try:
+                self.assertEqual([m.memory_id for m in migrated.list_place_memories("w")], ["open"])
+                self.assertFalse(migrated.delete_place_memory("secret"))
+                self.assertIsNone(migrated.get_place_memory("secret"))
+            finally:
+                migrated.close()
+        backups = list(path.parent.glob("legacy_owners.sqlite3.*.pre_owners.bak"))
+        self.assertEqual(len(backups), 1)
+        for db in (path, backups[0]):
+            with sqlite3.connect(db) as conn:
+                self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+                self.assertEqual(conn.execute("SELECT content FROM place_memories WHERE memory_id='secret'").fetchone()[0], "private marker")
+                fields = {row[1] for row in conn.execute("PRAGMA table_info(place_memories)")}
+                self.assertEqual("owner_key" in fields, db == path)
 
     def test_role_filtering_across_other_per_role_tables(self) -> None:
         st = self.st

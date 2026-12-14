@@ -87,7 +87,8 @@ async def test_s1_p0_1_cep_context_and_visual_brief_token_budget_and_group_zero_
         await svc.presence_action({"role_id": "companion", "action": "join"})
         _, world, _, place = svc.resolve_active_context("companion")
         svc._past_visit_hints = {
-            ("companion", world.world_id, place.place_id): ("上次一起喝了桂花拿铁", time.monotonic())
+            (svc.private_owner("companion"), "companion", world.world_id, place.place_id):
+                ("上次一起喝了桂花拿铁", time.monotonic())
         }
 
         cbridge = CompanionBridge(svc)

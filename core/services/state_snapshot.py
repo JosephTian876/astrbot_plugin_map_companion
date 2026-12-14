@@ -176,7 +176,9 @@ class StateSnapshotMixin(MapServiceBase):
             limit=20,
             include_private=(not is_group),
         )
-        messages = [] if is_group else self.storage.list_scene_messages(world.world_id, place_id=place.place_id, limit=30)
+        messages = [] if is_group else self.storage.list_scene_messages(
+            world.world_id, role_id=world.role_id, place_id=place.place_id, limit=30,
+        )
 
         live_ctx = None if is_group else self._active_user_live_context()
         user_home = None if is_group else self._user_home_dict()
@@ -857,7 +859,10 @@ class StateSnapshotMixin(MapServiceBase):
         cache = getattr(self, "_past_visit_hints", None)
         if not isinstance(cache, dict):
             return ""
-        entry = cache.get((str(role_id or ""), str(world_id or ""), str(place_id or "")))
+        owner = self.private_owner(role_id)
+        if not owner:
+            return ""
+        entry = cache.get((owner, str(role_id or ""), str(world_id or ""), str(place_id or "")))
         if not entry:
             return ""
         hint, ts = entry

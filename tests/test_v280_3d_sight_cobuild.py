@@ -677,13 +677,16 @@ async def test_sse_ring_buffer_rest_routes_and_companion_ecosystem_fusion():
                 assert meta["geo_event_kind"] == "co_build_milestone"
                 assert "tags" not in meta
                 recorded_calls: list[dict[str, Any]] = []
+                from memory_fixture import private_target
+
+                svc.attach_hooks(memory_target_fn=private_target())
                 fake_mem_bridge = SimpleNamespace(
-                    record_persona_life=lambda **kw: recorded_calls.append(kw),
+                    record_capsule=lambda **kw: recorded_calls.append(kw) or "capsule_1",
                 )
                 mbridge = MemoryBridge(svc)
                 mbridge.record_memory(
                     role_id="companion",
-                    world_id="w1",
+                    world_id=place.world_id,
                     place=place,
                     title="摆上钢琴",
                     content="一起布置好了角落",

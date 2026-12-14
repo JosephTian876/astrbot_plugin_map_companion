@@ -24,13 +24,15 @@ from .memory_cache import RecallCache
 try:
     from ..core.map_service import MapCompanionService
     from ..core.memory_recall import capsule_key, normalize_capsule, rank_capsules
-    from ..core.services.role_scope import current_memory_target, current_scope
+    from ..core.private_identity import verified_identity
+    from ..core.services.role_scope import current_scope
     from ..core.world_models import PlaceNode
     from .peer_probe import PeerCapabilities, discard_awaitable
 except ImportError:
     from core.map_service import MapCompanionService
     from core.memory_recall import capsule_key, normalize_capsule, rank_capsules
-    from core.services.role_scope import current_memory_target, current_scope
+    from core.private_identity import verified_identity
+    from core.services.role_scope import current_scope
     from core.world_models import PlaceNode
     from bridges.peer_probe import PeerCapabilities, discard_awaitable
 
@@ -70,19 +72,6 @@ _DURABLE_EVENT_KINDS: frozenset[str] = frozenset({
     "memory_seal",
     "milestone",
 })
-
-_PLACEHOLDER_IDS: frozenset[str] = frozenset({
-    "",
-    "default",
-    "self",
-    "bot",
-    "bot_self",
-    "unknown",
-    "role",
-    "none",
-    "null",
-})
-
 
 def build_geo_metadata(
     world_id: str,
@@ -290,66 +279,13 @@ class MemoryBridge:
                     receipt.update(queued=False, status="unknown", reason="schedule_failed")
         return receipt
 
-    @staticmethod
-    def _clean_identity_id(raw: Any, max_len: int = 120) -> str:
-        val = str(raw or "").strip()[:max_len]
-        if val.casefold() in _PLACEHOLDER_IDS:
-            return ""
-        return val
-
     def _resolve_mc_identity_envelope(
-        self,
-        *,
-        explicit_user_id: str = "",
-        role_id: str = "",
-        scope: str = "private",
-        group_id: str = "",
+        self, *, explicit_user_id: str = "", role_id: str = "", scope: str = "private", group_id: str = "",
     ) -> dict[str, str]:
-        """Resolve real user/bot/persona/platform/session identity (NEVER substitute role_id as user_id/persona_id)."""
-        eff_scope = "group" if str(scope or "").strip().lower() == "group" else "private"
-        scoped_uid, scoped_rid = current_scope()
-        clean_rid = str(role_id or scoped_rid or "").strip()[:120]
-        clean_gid = self._clean_identity_id(group_id, 120)
-
-        # Do not combine a previous private window with a live group or a different account.
-        target = current_memory_target()
-        if target is None:
-            lookup = getattr(self.service, "_memory_target_fn", None)
-            if callable(lookup):
-                try:
-                    target = lookup(role_id=clean_rid)
-                except Exception as exc:
-                    diagnostics.logger.debug("Memory target unavailable: %s", type(exc).__name__)
-        doc = dict(target) if isinstance(target, Mapping) else {}
-        clean = self._clean_identity_id
-        uid = clean(doc.get("user_id"))
-        bot = clean(doc.get("owner_bot_id") or doc.get("bot_id"))
-        session = str(doc.get("session_id") or doc.get("unified_msg_origin") or "").strip()
-        persona = clean(doc.get("persona_id"))
-        platform = clean(doc.get("platform"))
-        target_role = clean(doc.get("map_role_id") or doc.get("role_id"))
-        explicit = clean(explicit_user_id)
-        expected = clean_gid if eff_scope == "group" else uid
-        kind = "GroupMessage" if eff_scope == "group" else "FriendMessage"
-        parts = session.split(":", 2)
-        mismatch = (
-            any(user and user != uid for user in (explicit, scoped_uid))
-            or (doc.get("scope") and doc["scope"] != eff_scope)
-            or (target_role and target_role != clean_rid)
-            or (clean(doc.get("bot_id")) and clean(doc.get("bot_id")) != bot)
-            or clean(doc.get("group_id")) != clean_gid
-            or doc.get("authorized") is False or doc.get("available") is False
+        return verified_identity(
+            self.service.memory_target(role_id), explicit_user_id=explicit_user_id,
+            role_id=role_id, scope=scope, group_id=group_id,
         )
-        valid = (
-            not mismatch and all((platform, bot, persona, uid, clean_rid, expected))
-            and len(parts) == 3 and parts[1] == kind and parts[2] == expected
-            and parts[0].lower() not in ("", "map", "map_companion", "external", "cron", "private_companion")
-        )
-        return {
-            "user_id": uid, "role_id": clean_rid, "bot_id": bot, "owner_bot_id": bot, "platform": platform,
-            "persona_id": persona, "session_id": session, "group_id": clean_gid, "scope": eff_scope,
-            "identity_error": "" if valid else "identity_conflict" if mismatch else "missing_attribution",
-        }
 
     def _try_record_event_fallback(
         self,

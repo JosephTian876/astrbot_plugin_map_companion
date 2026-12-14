@@ -53,7 +53,8 @@ from .services.memory_chat import MemoryChatService
 from .services.runtime_config import RuntimeConfigService
 from .services.wishlist import WishlistService
 from .services.cocreate_service import CoCreateServiceMixin
-from .services.role_scope import ScopeKey, UserDeviceState, current_scope, has_bound_scope
+from .private_identity import record_owner
+from .services.role_scope import ScopeKey, UserDeviceState, current_memory_target, current_scope, has_bound_scope
 from .services.common import (  # noqa: F401  (backward-compatible re-exports)
     ACTIVITY_CATEGORY_BADGES,
     AI_INDOOR_REMODEL_LLM_TIMEOUT_S,
@@ -279,6 +280,7 @@ class MapCompanionService(
         self._memory_deleter: Callable[..., Any] | None = None
         self._memory_querier: Callable[..., list[dict[str, Any]]] | None = None
         self._memory_target_fn: Callable[..., Mapping[str, str] | None] | None = None
+        self.storage.private_owner = self.private_owner
         self._location_memory_querier: Callable[..., Any] | None = None
         self._memory_connected_fn: Callable[[], bool] = lambda: False
         self._memory_cache_invalidator: Callable[[], None] | None = None
@@ -350,7 +352,7 @@ class MapCompanionService(
         self._bg_task: asyncio.Task[Any] | None = None
         self._main_event_loop: asyncio.AbstractEventLoop | None = None
         self._stopped = False
-        self._past_visit_hints: dict[tuple[str, str, str], tuple[str, float]] = {}
+        self._past_visit_hints: dict[tuple[str, str, str, str], tuple[str, float]] = {}
 
         # Preserve unknown and user-authored entries during versioned data repairs.
         self._ensure_bootstrapped_default()
@@ -367,6 +369,22 @@ class MapCompanionService(
             diagnostics.logger.debug("Startup BRouter cache self-heal skipped: %s", type(exc).__name__)
 
     # ----------------------------------------------------- Lifecycle & Hooks
+    def memory_target(self, role_id: str | None = None) -> Mapping[str, str] | None:
+        """A bound host event supersedes the authorized private extension window."""
+        target = current_memory_target()
+        if target is not None or self._memory_target_fn is None:
+            return target
+        try:
+            result = self._memory_target_fn(role_id=role_id or self._primary_role_id())
+        except Exception as exc:
+            diagnostics.logger.debug("Private window unavailable: %s", type(exc).__name__)
+            return {}
+        return result if isinstance(result, Mapping) else {}
+
+    def private_owner(self, role_id: str | None = None) -> str | None:
+        role = role_id or current_scope()[1] or self._primary_role_id()
+        return record_owner(self.memory_target(role), role)
+
     def attach_hooks(
         self,
         *,
@@ -576,7 +594,7 @@ class MapCompanionService(
         if not isinstance(data, Mapping):
             return None
         if str(scope_kind).strip().lower() == "private":
-            return dict(data)
+            return {k: v for k, v in data.items() if k not in ("_record_owner", "scope_user_id")}
         return public_event(event_type, data)
 
     def event_filter(
@@ -592,8 +610,11 @@ class MapCompanionService(
         if not world or world.role_id != rid or (bound_role and bound_role != rid):
             raise ValueError("当前角色或世界不可用，请刷新。")
         primary_view = rid == primary and not uid and position and position.world_id == wid
+        viewer = self.private_owner(rid)
 
         def accepts(payload: Mapping[str, Any]) -> bool:
+            if "_record_owner" in payload and (not viewer or payload["_record_owner"] != viewer):
+                return False
             owner = str(payload.get("scope_user_id") or "").strip()
             if owner and owner != uid:
                 return False
@@ -668,10 +689,11 @@ class MapCompanionService(
         ):
             self.publish_sse_event(event_type, data)
 
-    @staticmethod
-    def _tag_event_scope(data: dict[str, Any]) -> dict[str, Any]:
+    def _tag_event_scope(self, data: dict[str, Any]) -> dict[str, Any]:
         """Tag events emitted inside a non-primary `(user_id, role_id)` scope so clients can filter."""
         user_id, role_key = current_scope()
+        owner = self.private_owner(str(data.get("role_id") or role_key or ""))
+        data = {**data, "_record_owner": owner}
         if not (user_id or role_key) or not isinstance(data, dict):
             return data
         return {**data, "scope_user_id": user_id, "scope_role_id": role_key}
@@ -693,7 +715,7 @@ class MapCompanionService(
         if not callable(pusher):
             return
         try:
-            pusher(event_type, data)
+            pusher(event_type, {k: v for k, v in data.items() if k != "_record_owner"})
         except Exception as exc:
             diagnostics.logger.debug("Mobile WS event forward '%s' skipped: %s", event_type, type(exc).__name__)
 

@@ -708,6 +708,8 @@ async def worlds(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 async def photos_delete(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
+        if _scope(req) != "private" or payload.get("scope", "private") != "private":
+            return err("仅限私聊窗口操作。", 403)
         pin_id = str(payload.get("pin_id") or payload.get("photo_id") or "").strip()
         res = await asyncio.to_thread(
             ctx.service.delete_photo_pin,
@@ -724,10 +726,17 @@ async def photos_delete(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 
 @route_handler("memories_delete")
 async def memories_delete(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if _scope(req) != "private":
+        return err("仅限私聊窗口操作。", 403)
     try:
-        res = await asyncio.to_thread(ctx.service.delete_memory, req.param("memory_id").strip())
-    except Exception as exc:
-        return err(str(exc), 500)
+        res = await asyncio.to_thread(
+            ctx.service.delete_memory, req.param("memory_id").strip(),
+            role_id=req.q("role_id") or None, world_id=req.q("world_id") or None,
+        )
+    except ValueError:
+        return err("未找到该本地记忆胶囊", 404)
+    except Exception:
+        return err("删除失败，请稍后重试。", 503)
     if not res.get("deleted"):
         return err("未找到该本地记忆胶囊", 404)
     return ok(res)
@@ -737,10 +746,18 @@ async def memories_delete(ctx: RouterContext, req: NeutralRequest) -> HttpResult
 async def memories_delete_post(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
+        if _scope(req) != "private" or payload.get("scope", "private") != "private":
+            return err("仅限私聊窗口操作。", 403)
         memory_id = str(payload.get("memory_id") or payload.get("id") or "").strip()
-        res = await asyncio.to_thread(ctx.service.delete_memory, memory_id)
-    except Exception as exc:
-        return err(str(exc), 500)
+        res = await asyncio.to_thread(
+            ctx.service.delete_memory, memory_id,
+            role_id=payload.get("role_id") or req.q("role_id") or None,
+            world_id=payload.get("world_id") or req.q("world_id") or None,
+        )
+    except ValueError:
+        return err("未找到该本地记忆胶囊", 404)
+    except Exception:
+        return err("删除失败，请稍后重试。", 503)
     if not res.get("deleted"):
         return err("未找到该本地记忆胶囊", 404)
     return ok(res)

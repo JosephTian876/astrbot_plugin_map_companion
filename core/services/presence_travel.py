@@ -570,7 +570,8 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
           (stripping redundant ``抵达{place.name}：`` prefix). Returns ``""`` if none match.
         """
         querier = getattr(self, "_location_memory_querier", None)
-        if not callable(querier):
+        owner = self.private_owner(role_id)
+        if not owner or not callable(querier):
             return ""
         clean_room = str(room_name or "").strip()
         clean_excl = str(exclude_log_id or "").strip()
@@ -660,7 +661,9 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         if not isinstance(cache, dict):
             cache = {}
             self._past_visit_hints = cache
-        cache[(str(role_id or ""), str(world_id or ""), expected_pid)] = (best_text, time.monotonic())
+        if self.private_owner(role_id) != owner:
+            return ""
+        cache[(owner, str(role_id or ""), str(world_id or ""), expected_pid)] = (best_text, time.monotonic())
         return best_text
 
     def _schedule_past_visit_hint_refresh(

@@ -655,6 +655,52 @@ class TestV241MemoryBridgeResilienceAndDashboardParity(unittest.IsolatedAsyncioT
         await self.mbridge.query_location_memories("晨光海滨公寓", "晨光海滨城", limit=4)
         self.assertEqual(len(good_bridge.search_calls), 2)
 
+    async def test_private_windows_cannot_read_edit_or_delete_another_owners_rows(self) -> None:
+        from core.services.role_scope import bind_memory_target
+        from core.world_models import SceneMessage
+
+        svc = self.svc
+        rid, world, _, place = svc.resolve_active_context()
+        wid = world.world_id
+        first = private_target("owner_a")(role_id=rid)
+        second = private_target("owner_b")(role_id=rid)
+        with bind_memory_target(first):
+            mem = svc.add_memory({"title": "first", "content": "private marker"})["memory"]
+            pin = svc.pin_photo({"caption": "private marker", "artifact_id": "synthetic"})["pin"]
+            svc.storage.add_scene_message(SceneMessage("message", rid, wid, place.place_id, "user", "name", "private marker", "10:00"))
+            svc.storage.add_travel_album_entry({"entry_id": "album", "world_id": wid, "caption": "private marker"}, role_id=rid)
+            svc.storage.upsert_art_job({"job_id": "job", "world_id": wid, "status": "completed", "message": "private marker"}, role_id=rid)
+            event = svc._tag_event_scope({"memory": mem})
+            assert svc.event_filter()(event)
+            assert "_record_owner" not in svc.sanitize_event_for_scope("memory_added", event)
+            assert "owner_a" not in str(mem)
+        for foreign in (second, {**first, "account_id": "another"}, {**first, "window_id": "another"},
+                        {**first, "persona_id": "another"}, {**first, "owner_bot_id": "another"}, {}):
+            with bind_memory_target(foreign):
+                assert not svc.event_filter()(event)
+                assert not svc.storage.list_scene_messages(wid)
+                assert not svc.storage.list_photo_pins(wid)
+                assert not svc.storage.list_place_memories(wid)
+                assert not svc.storage.get_art_job("job")
+                assert not svc.storage.list_art_jobs()
+                assert svc.storage.list_travel_album() == ([], 0)
+                assert not svc.storage.delete_travel_album_entry("album")
+                assert not svc.delete_memory(mem["memory_id"])["deleted"]
+                assert not svc.delete_photo_pin(pin["pin_id"])["deleted"]
+                with self.assertRaises(ValueError):
+                    svc.update_photo_pin({"pin_id": pin["pin_id"], "caption": "changed"})
+                with self.assertRaises(ValueError):
+                    svc.storage.upsert_art_job({"job_id": "job", "world_id": wid}, role_id=rid)
+                assert "private marker" not in str(await svc.get_bootstrap())
+        with bind_memory_target(first):
+            assert svc.storage.get_place_memory(mem["memory_id"]).content == "private marker"
+            assert svc.storage.get_travel_album_entry("album")["caption"] == "private marker"
+            assert svc.storage.list_scene_messages(wid)[0].text == "private marker"
+            assert svc.storage.list_photo_pins(wid)[0].caption == "private marker"
+            assert svc.storage.get_art_job("job")["message"] == "private marker"
+            assert svc.delete_photo_pin(pin["pin_id"])["deleted"]
+            assert svc.delete_memory(mem["memory_id"])["deleted"]
+
     async def test_memory_recall_cache_hard_limit_reload_and_late_delete(self) -> None:
         _, world, _, place = self.svc.resolve_active_context()
         peer = _FakeMemoryCompanionBridge(geo_items=[{"id": "remote", "content": "before edit"}])

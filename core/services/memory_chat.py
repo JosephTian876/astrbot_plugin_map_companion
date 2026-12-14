@@ -516,6 +516,7 @@ class MemoryChatService(MapServiceBase):
             "scene_snapshot": public_snapshot(snapshot_after.to_dict()) if is_group else snapshot_after.to_dict(),
         }
 
+    @role_scoped
     def add_memory(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         rid, world, presence, current_place = self.resolve_active_context(payload.get("role_id"), payload.get("world_id"))
         place_id = str(payload.get("place_id") or current_place.place_id)
@@ -575,7 +576,7 @@ class MemoryChatService(MapServiceBase):
         self.storage.add_place_memory(mem)
         past_cache = getattr(self, "_past_visit_hints", None)
         if isinstance(past_cache, dict):
-            past_cache.pop((str(rid or ""), str(world.world_id or ""), str(place.place_id or "")), None)
+            past_cache.pop((self.private_owner(rid), rid, world.world_id, place.place_id), None)
         if callable(self._memory_cache_invalidator):
             try:
                 self._memory_cache_invalidator()
@@ -642,18 +643,23 @@ class MemoryChatService(MapServiceBase):
         self._schedule_broadcast("memory_added", {"memory": mem.to_dict()})
         return {"memory": mem.to_dict()}
 
-    def delete_memory(self, memory_id: str) -> dict[str, Any]:
+    @role_scoped
+    def delete_memory(
+        self, memory_id: str, *, role_id: str | None = None, world_id: str | None = None,
+    ) -> dict[str, Any]:
         """Delete a locally sealed place memory capsule and propagate deletion to memory bridge."""
         mid = str(memory_id or "").strip()
         if not mid:
             return {"deleted": False, "memory_id": "", "reason": "missing_id"}
-        existing = self.storage.get_place_memory(mid)
-        deleted = self.storage.delete_place_memory(mid)
+        rid, world, _, _ = self.resolve_active_context(role_id, world_id, auto_advance_commute=False)
+        with self.storage.transaction():
+            existing = self.storage.get_place_memory(mid, role_id=rid, world_id=world.world_id)
+            deleted = bool(existing and self.storage.delete_place_memory(mid, role_id=rid, world_id=world.world_id))
         if deleted:
             past_cache = getattr(self, "_past_visit_hints", None)
             if isinstance(past_cache, dict) and existing is not None:
                 past_cache.pop(
-                    (str(existing.role_id or ""), str(existing.world_id or ""), str(existing.place_id or "")),
+                    (self.private_owner(rid), rid, world.world_id, existing.place_id),
                     None,
                 )
             if callable(self._memory_cache_invalidator):
