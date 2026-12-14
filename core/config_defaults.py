@@ -5,6 +5,8 @@ Pure ``core/`` module (ZERO AstrBot hard imports, ZERO keyword word-lists).
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 
 VALID_AUTONOMOUS_PHOTO_SHARE_MODES: frozenset[str] = frozenset({
@@ -35,6 +37,17 @@ PHOTO_AUTONOMY_CONFIG_DEFAULTS: dict[str, Any] = {
     "autonomous_photo_daily_limit": DEFAULT_AUTONOMOUS_PHOTO_DAILY_LIMIT,
     "autonomous_photo_cooldown_minutes": DEFAULT_AUTONOMOUS_PHOTO_COOLDOWN_MINUTES,
 }
+
+
+def standalone_data_dir(plugin_root: Path, override: str | Path | None = None) -> Path:
+    """Resolve the writable preview directory without silently moving older worlds."""
+    configured = override or os.getenv("MAP_COMPANION_DATA_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    old = plugin_root / "data"
+    if any((old / name).is_file() for name in ("world.sqlite3", "map_companion.sqlite3")):
+        raise RuntimeError("发现旧版地图数据。请先备份 data 目录，再通过 --data-dir 指定独立数据目录。")
+    return Path.home() / ".map-companion"
 
 
 # --------------------------------------------------------------------------- Standalone port

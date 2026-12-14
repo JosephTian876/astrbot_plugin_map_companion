@@ -26,8 +26,10 @@ from typing import Any
 _PLUGIN_ROOT = Path(__file__).resolve().parent
 if __package__:
     from .core import diagnostics
+    from .core.config_defaults import standalone_data_dir
 else:
     from core import diagnostics
+    from core.config_defaults import standalone_data_dir
 
 # Graceful fallback stubs when AstrBot runtime is absent (e.g., standalone / pytest).
 try:
@@ -54,17 +56,7 @@ except ModuleNotFoundError as exc:
     class StarTools:  # type: ignore[no-redef]
         @staticmethod
         def get_data_dir(plugin_name: str) -> Path:
-            import os as _os
-            import tempfile as _tempfile
-
-            env_dir = str(_os.environ.get("MAP_COMPANION_DATA_DIR") or "").strip()
-            if env_dir:
-                p = Path(env_dir).expanduser().resolve()
-            else:
-                slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(plugin_name or "astrbot_plugin_map_companion")).strip("_") or "astrbot_plugin_map_companion"
-                p = Path(_tempfile.gettempdir()) / f"{slug}_data"
-            p.mkdir(parents=True, exist_ok=True)
-            return p
+            return standalone_data_dir(_PLUGIN_ROOT)
 
     class AstrMessageEvent:  # type: ignore[no-redef]
         message_str: str = ""
@@ -516,11 +508,9 @@ class MapCompanionPlugin(Star):
         self.enabled: bool = bool(raw_cfg.get("enabled", True))
         self.runtime_ready: bool = False
 
-        try:
-            data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
-        except Exception:
-            data_dir = _PLUGIN_ROOT / "data"
-        data_dir.mkdir(parents=True, exist_ok=True)
+        data_dir = StarTools.get_data_dir(PLUGIN_NAME)
+        if not data_dir:
+            raise RuntimeError("无法获取插件数据目录，请检查 AstrBot 的插件存储配置。")
 
         self.service = MapCompanionService(
             plugin_root=_PLUGIN_ROOT,
@@ -3120,8 +3110,7 @@ class MapCompanionPlugin(Star):
 
 
 async def _run_standalone_cli(host: str, port: int, offline: bool, data_dir: str | None = None) -> None:
-    resolved_data_dir = Path(data_dir).expanduser().resolve() if data_dir else (_PLUGIN_ROOT / "data")
-    resolved_data_dir.mkdir(parents=True, exist_ok=True)
+    resolved_data_dir = standalone_data_dir(_PLUGIN_ROOT, data_dir)
     service = MapCompanionService(
         plugin_root=_PLUGIN_ROOT,
         data_dir=resolved_data_dir,

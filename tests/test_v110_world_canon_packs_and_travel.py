@@ -548,3 +548,21 @@ def test_hygiene_no_legacy_tools_version_parity_and_startools_no_repo_pollution(
             os.environ.pop("MAP_COMPANION_DATA_DIR", None)
             p2 = map_main.StarTools.get_data_dir("astrbot_plugin_map_companion")
             assert p2.resolve() != (PLUGIN_ROOT / "data").resolve()
+
+
+def test_data_dir_failure_never_writes_to_plugin_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(map_main, "_PLUGIN_ROOT", tmp_path)
+    with patch.object(map_main.StarTools, "get_data_dir", side_effect=PermissionError):
+        with pytest.raises(PermissionError):
+            map_main.MapCompanionPlugin()
+    assert not (tmp_path / "data").exists()
+
+    monkeypatch.delenv("MAP_COMPANION_DATA_DIR", raising=False)
+    (tmp_path / "data").mkdir()
+    legacy = tmp_path / "data" / "world.sqlite3"
+    legacy.write_bytes(b"original")
+    with pytest.raises(RuntimeError, match="--data-dir"):
+        map_main.standalone_data_dir(tmp_path)
+    monkeypatch.setenv("MAP_COMPANION_DATA_DIR", str(tmp_path / "env"))
+    assert map_main.standalone_data_dir(tmp_path, tmp_path / "cli") == tmp_path / "cli"
+    assert legacy.read_bytes() == b"original"

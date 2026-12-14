@@ -20,6 +20,7 @@ from .encounter_engine import EncounterEngine
 from .geo_gateway import GeoGateway
 from .spatial_renderer import VisionSnapshotCache
 from .config_defaults import (
+    standalone_data_dir,
     normalize_auto_photo_on_arrival,
     normalize_autonomous_photo_cooldown_minutes,
     normalize_autonomous_photo_daily_limit,
@@ -139,7 +140,7 @@ class MapCompanionService(
         offline_weather_only: bool = False,
     ) -> None:
         self.plugin_root = Path(plugin_root) if plugin_root else Path(__file__).resolve().parent.parent
-        self.data_dir = Path(data_dir) if data_dir else (self.plugin_root / "data")
+        self.data_dir = Path(data_dir) if data_dir else standalone_data_dir(self.plugin_root)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.assets_dir = self.plugin_root / "assets"
         self.presets_dir = self.assets_dir / "presets"
