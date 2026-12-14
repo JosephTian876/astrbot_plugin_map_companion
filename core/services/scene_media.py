@@ -396,15 +396,15 @@ class SceneMediaService(SceneSightMixin):
             },
         }
 
-    def _art_jobs_list(self, *, world_id: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
+    def _art_jobs_list(self, *, world_id: str | None = None, role_id: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
         if callable(self._art_jobs_fn):
             try:
                 res = self._art_jobs_fn(world_id=world_id, limit=limit)
                 if isinstance(res, list):
-                    return res
+                    return [job for job in res if not role_id or job.get("role_id") == role_id]
             except Exception as exc:
                 diagnostics.logger.debug("Art jobs hook failed: %s", type(exc).__name__)
-        return self.storage.list_art_jobs(world_id=world_id, limit=limit)
+        return self.storage.list_art_jobs(world_id=world_id, role_id=role_id, limit=limit)
 
     @staticmethod
     def _filter_real_photo_pins(pins: list[PhotoPin]) -> list[PhotoPin]:
@@ -464,13 +464,13 @@ class SceneMediaService(SceneSightMixin):
 
         scene_art, soundscape, capabilities, art_jobs = await asyncio.to_thread(
             lambda: (
-                self._scene_art_meta(snapshot),
+                None if is_group else self._scene_art_meta(snapshot),
                 self.get_ambient_soundscape(role_id=world.role_id, world_id=world.world_id),
-                self._scene_art_capabilities(snapshot),
-                self._art_jobs_list(world_id=world.world_id),
+                {} if is_group else self._scene_art_capabilities(snapshot),
+                [] if is_group else self._art_jobs_list(world_id=world.world_id, role_id=world.role_id),
             )
         )
-        snap_dict = snapshot.to_dict()
+        snap_dict = self._sanitize_snapshot_for_group(snapshot.to_dict()) if is_group else snapshot.to_dict()
         if scene_art and scene_art.get("has_art"):
             snap_dict["scene_art"] = scene_art
         auto_scene_art: dict[str, Any] | None = None
@@ -576,6 +576,8 @@ class SceneMediaService(SceneSightMixin):
 
         if clean_wid:
             world = self.storage.get_world(clean_wid)
+            if not world or world.role_id != (self._scoped_role_id() or self._primary_role_id()):
+                raise ValueError("请重新选择当前角色的世界。")
             resolved_wid = clean_wid
         else:
             _, world, _, _ = self.resolve_active_context(role_id=role_id)
@@ -596,7 +598,7 @@ class SceneMediaService(SceneSightMixin):
         seen_urls: set[str] = set()
 
         # 1. Travel Journal Album entries (generated scene illustrations)
-        album_entries, _ = self.storage.list_travel_album(
+        album_entries, _ = ([], 0) if is_group else self.storage.list_travel_album(
             world_id=resolved_wid,
             place_id=clean_pid or None,
             limit=max(bounded_limit, 100),
@@ -649,6 +651,7 @@ class SceneMediaService(SceneSightMixin):
             self.storage.list_photo_pins(
                 resolved_wid,
                 place_id=clean_pid or None,
+                role_id=world.role_id,
                 include_private=not is_group,
                 limit=max(bounded_limit, 100),
             )

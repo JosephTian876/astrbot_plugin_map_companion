@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import diagnostics
+from .public_scope import public_event, public_presence, public_snapshot
 from .encounter_engine import EncounterEngine
 from .geo_gateway import GeoGateway
 from .spatial_renderer import VisionSnapshotCache
@@ -561,85 +562,18 @@ class MapCompanionService(
         sse_seq = int(getattr(self.sse_hub, "latest_seq", 0) or 0)
         return db_rev + sse_seq + self._state_revision
 
-    @staticmethod
-    def _sanitize_presence_for_group(presence_dict: Mapping[str, Any]) -> dict[str, Any]:
-        out = dict(presence_dict)
-        out["co_present"] = False
-        out["co_present_expires_at"] = ""
-        out["presence_mode"] = "observing"
-        if out.get("state") == "co_present":
-            out["state"] = "staying"
-        return out
+    _sanitize_presence_for_group = staticmethod(public_presence)
+    _sanitize_snapshot_for_group = staticmethod(public_snapshot)
 
     @staticmethod
-    def _sanitize_snapshot_for_group(snap_dict: Mapping[str, Any]) -> dict[str, Any]:
-        out = dict(snap_dict)
-        out["user_live_context"] = None
-        out["distance_arc"] = None
-        out["co_present"] = False
-        out["presence_mode"] = "observing"
-        if out.get("status") == "co_present":
-            out["status"] = "staying"
-        out["recent_messages"] = []
-        raw_logs = out.get("place_logs")
-        if isinstance(raw_logs, list):
-            out["place_logs"] = [
-                dict(item)
-                for item in raw_logs
-                if isinstance(item, Mapping) and item.get("visibility") != "private_pair"
-            ]
-        return out
-
-    @classmethod
     def sanitize_event_for_scope(
-        cls,
-        event_type: str,
-        data: Mapping[str, Any],
-        *,
-        scope_kind: str = "private",
+        event_type: str, data: Mapping[str, Any], *, scope_kind: str = "private",
     ) -> dict[str, Any] | None:
-        """Sanitize or drop WebSocket broadcast frames for group-scoped listeners.
-
-        Returns ``None`` if the entire event must be dropped for ``scope_kind == "group"``.
-        """
-        if (scope_kind or "private").strip().lower() != "group":
-            return dict(data) if isinstance(data, Mapping) else {}
-        if event_type in (
-            "user_device_update",
-            "wishlist_updated",
-            "cocreate_proposal_created",
-            "cocreate_proposal_decided",
-            "cocreate_scene_delta",
-            "cocreate_session_changed",
-            "cocreate_rule_fired",
-        ):
-            return None
         if not isinstance(data, Mapping):
             return None
-        if event_type == "avatar_updated" and str(data.get("target") or "").strip().lower() == "user":
-            return None
-        if event_type == "photo_pinned":
-            pin = data.get("pin") if isinstance(data.get("pin"), Mapping) else data
-            if isinstance(pin, Mapping) and pin.get("visibility") == "private_pair":
-                return None
-        if event_type == "memory_added":
-            mem = data.get("memory") if isinstance(data.get("memory"), Mapping) else data
-            if isinstance(mem, Mapping) and mem.get("visibility") == "private_pair":
-                return None
-
-        out: dict[str, Any] = {}
-        for key, val in data.items():
-            if key in ("user_live_context", "user_home", "distance_arc", "wishlist"):
-                continue
-            if key == "reply_message" and isinstance(val, Mapping) and val.get("visibility") == "private_pair":
-                continue
-            if key == "scene_snapshot" and isinstance(val, Mapping):
-                out[key] = cls._sanitize_snapshot_for_group(val)
-            elif key == "presence" and isinstance(val, Mapping):
-                out[key] = cls._sanitize_presence_for_group(val)
-            else:
-                out[key] = val
-        return out
+        if str(scope_kind).strip().lower() == "private":
+            return dict(data)
+        return public_event(event_type, data)
 
     def subscribe_ws(self, callback: Callable[[str, dict[str, Any]], Awaitable[None]]) -> None:
         self._ws_subscribers.add(callback)

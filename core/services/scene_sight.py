@@ -216,7 +216,7 @@ class SceneSightMixin(MapServiceBase):
             if len(nearby_list) >= 8:
                 break
 
-        pins = self.storage.list_photo_pins(world.world_id, include_private=not is_group, limit=6)
+        pins = self.storage.list_photo_pins(world.world_id, role_id=rid, include_private=not is_group, limit=6)
         memories = self.storage.list_place_memories(
             world.world_id,
             place_id=target_place.place_id,
@@ -390,8 +390,8 @@ class SceneSightMixin(MapServiceBase):
             return {"mode": "memories", "place": current_place.name, "memories": mems.get("memories") or []}
 
         if eff_mode == "album":
-            album = self.list_album(world_id=world.world_id, limit=8)
-            pins = self.storage.list_photo_pins(world.world_id, include_private=not is_group, limit=8)
+            album = {} if is_group else self.list_album(world_id=world.world_id, role_id=rid, limit=8)
+            pins = self.storage.list_photo_pins(world.world_id, role_id=rid, include_private=not is_group, limit=8)
             return {
                 "mode": "album",
                 "album_entries": [

@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any
 
 from .. import diagnostics
+from ..public_scope import public_world, public_place, public_presence, public_snapshot
 from ..fog_of_war import is_place_discovered, resolve_discovered_place_ids
 from ..indoor_archetypes import VENUE_FURNITURE_TYPES
 from ..room_sync import sanitize_daily_outfit
@@ -136,6 +137,14 @@ class StateSnapshotMixin(MapServiceBase):
                 now_utc=now_utc,
             )
         )
+        if is_group:
+            presence = replace(
+                presence, co_present=False, co_present_expires_at="", presence_mode="observing",
+                activity="正在路上" if presence.state == "commuting" else "停留中", status_line="",
+                custom_mood_note="", last_slice_text="", pending_arrival_prompt=None, queued_next_place_id=None,
+            )
+            if place.kind == "wishlist":
+                place = replace(place, name="旅途中", city="", region_name="", summary="", subtitle="")
         indoor = self._resolve_indoor_for_place(world.world_id, place)
         all_places = self._visible_places(world.world_id, is_group=is_group)
         discovered_ids = resolve_discovered_place_ids(
@@ -167,7 +176,7 @@ class StateSnapshotMixin(MapServiceBase):
             limit=20,
             include_private=(not is_group),
         )
-        messages = self.storage.list_scene_messages(world.world_id, place_id=place.place_id, limit=30)
+        messages = [] if is_group else self.storage.list_scene_messages(world.world_id, place_id=place.place_id, limit=30)
 
         live_ctx = None if is_group else self._active_user_live_context()
         user_home = None if is_group else self._user_home_dict()
@@ -204,7 +213,7 @@ class StateSnapshotMixin(MapServiceBase):
             fallback_user_timezone=eff_user_tz,
             queued_next_place_name=queued_name,
             undiscovered_place_count=undiscovered_count,
-            live_mood=None if skip_host_reentry else self._resolve_live_mood(world.role_id),
+            live_mood=None if skip_host_reentry or is_group else self._resolve_live_mood(world.role_id),
             now_utc=now_utc,
             effective_timezone_override=eff_tz,
             sleep_state=sleep_state,
@@ -498,6 +507,11 @@ class StateSnapshotMixin(MapServiceBase):
         Zero keyword matching; private fields (``last_dream``, ``spatial_activity``,
         ``reality_care``) are strictly suppressed in ``group`` scope.
         """
+        if is_group:
+            # Do not query a private album or host profile just to remove it afterwards.
+            return dict.fromkeys((
+                "daily_outfit", "last_dream", "body_clock", "cottage_room_sync", "spatial_activity", "reality_care",
+            ))
         comp = (
             dict(companion_snapshot)
             if isinstance(companion_snapshot, Mapping)
@@ -536,8 +550,6 @@ class StateSnapshotMixin(MapServiceBase):
                 companion_snapshot=comp,
                 weather_override=weather,
             )
-            if is_group:
-                sync_doc = {**sync_doc, "user_id": ""}
             cottage_room_sync = sync_doc
         except Exception as exc:
             diagnostics.logger.debug("cottage_room_sync projection skipped: %s", type(exc).__name__)
@@ -617,7 +629,7 @@ class StateSnapshotMixin(MapServiceBase):
             )
             places, edges, indoor_spaces = self._visible_topology(world, is_group=is_group)
             photo_pins = self._filter_real_photo_pins(
-                self.storage.list_photo_pins(world.world_id, include_private=not is_group)
+                self.storage.list_photo_pins(world.world_id, role_id=rid, include_private=not is_group)
             )
             place_memories = self.storage.list_place_memories(
                 world.world_id,
@@ -629,15 +641,15 @@ class StateSnapshotMixin(MapServiceBase):
                 role_lng=place.lng,
                 world_mode=world.mode,
             )
-            scene_art = self._scene_art_meta(snapshot)
-            snap_dict = snapshot.to_dict()
+            scene_art = None if is_group else self._scene_art_meta(snapshot)
+            snap_dict = public_snapshot(snapshot.to_dict()) if is_group else snapshot.to_dict()
             if scene_art and scene_art.get("has_art"):
                 snap_dict["scene_art"] = scene_art
             for k, v in stage2.items():
                 if v is not None:
                     snap_dict[k] = v
             templates = self.worldpack_mgr.list_presets()
-            role_prof = self._connected_role_profile()
+            role_prof = {} if is_group else self._connected_role_profile()
             sync_fields = self._build_virtual_sync_fields(
                 world=world,
                 places=places,
@@ -649,7 +661,7 @@ class StateSnapshotMixin(MapServiceBase):
                 indoor_spaces, places=places, presence=presence, snapshot=snapshot
             )
             ui_prefs_data = self.get_ui_prefs()
-            all_worlds_list = self.storage.list_worlds(rid)
+            all_worlds_list = [world] if is_group else self.storage.list_worlds(rid)
             dismissed_hints = set(ui_prefs_data.get("dismissed_hints") or [])
             default_preset_id = str(self.config.get("default_preset") or "modern_apartment").strip()
             is_untouched_default = bool(
@@ -666,13 +678,13 @@ class StateSnapshotMixin(MapServiceBase):
                 world.world_id, rid, places=places, wishlist_items=wishlist_items, is_group=is_group
             )
             return {
-                "world": world.to_dict(),
-                "worlds": [w.to_dict() for w in all_worlds_list],
-                "places": places_payload,
+                "world": public_world(world.to_dict()) if is_group else world.to_dict(),
+                "worlds": [public_world(world.to_dict())] if is_group else [w.to_dict() for w in all_worlds_list],
+                "places": [public_place(p) for p in places_payload] if is_group else places_payload,
                 "wishlist": wishlist_items,
                 "edges": [e.to_dict() for e in edges],
-                "indoor_spaces": indoor_spaces_payload,
-                "presence": presence.to_dict(),
+                "indoor_spaces": [] if is_group else indoor_spaces_payload,
+                "presence": public_presence(presence.to_dict()) if is_group else presence.to_dict(),
                 "scene_snapshot": snap_dict,
                 "live_mood": self._serialize_live_mood_for_response(snap_dict),
                 "ambient_soundscape": self.get_ambient_soundscape(role_id=rid, world_id=world.world_id),
@@ -686,7 +698,7 @@ class StateSnapshotMixin(MapServiceBase):
                 "engine_status": engine_status,
                 "quota": self.geo_gateway.get_quota_status(),
                 "config": self._public_config(scope="group" if is_group else "private"),
-                "ui_prefs": ui_prefs_data,
+                "ui_prefs": {} if is_group else ui_prefs_data,
                 "server_boot_id": getattr(self.sse_hub, "server_boot_id", ""),
                 "welcome_needed": is_untouched_default,
                 "presets": templates,
@@ -695,7 +707,7 @@ class StateSnapshotMixin(MapServiceBase):
                 "user_home": None if is_group else self._user_home_dict(),
                 "user_live_context": None if is_group else snapshot.user_live_context,
                 "companion_connected": bool(self._companion_connected_fn()),
-                "connected_role_profile": {
+                "connected_role_profile": None if is_group else {
                     "connected": bool(role_prof["connected"]),
                     "role_id": role_prof["role_id"],
                     "role_name": role_prof["role_name"],
@@ -709,8 +721,8 @@ class StateSnapshotMixin(MapServiceBase):
                 "user_avatar": None if is_group else self._user_avatar_meta(),
                 "brand_icon": self._brand_icon_meta(),
                 "scene_art": scene_art,
-                "capabilities": self._scene_art_capabilities(snapshot),
-                "art_jobs": self._art_jobs_list(world_id=world.world_id),
+                "capabilities": {} if is_group else self._scene_art_capabilities(snapshot),
+                "art_jobs": [] if is_group else self._art_jobs_list(world_id=world.world_id, role_id=rid),
                 "tunnel": (
                     {
                         "enabled": False,
@@ -726,7 +738,7 @@ class StateSnapshotMixin(MapServiceBase):
                 "standalone_port": resolve_standalone_port(self.config),
                 "standalone_enabled": bool(self.config.get("enable_standalone_server", True)),
                 **stage2,
-                **sync_fields,
+                **({**sync_fields, "world_map_image_url": "", "indoor_floors": None} if is_group else sync_fields),
             }
 
         return await asyncio.to_thread(_assemble_bootstrap_sync)
@@ -769,8 +781,8 @@ class StateSnapshotMixin(MapServiceBase):
                 companion_snapshot=comp_snap,
                 weather=snapshot.weather,
             )
-            scene_art = self._scene_art_meta(snapshot)
-            snap_dict = snapshot.to_dict()
+            scene_art = None if is_group else self._scene_art_meta(snapshot)
+            snap_dict = public_snapshot(snapshot.to_dict()) if is_group else snapshot.to_dict()
             if scene_art and scene_art.get("has_art"):
                 snap_dict["scene_art"] = scene_art
             for k, v in stage2.items():
@@ -793,11 +805,11 @@ class StateSnapshotMixin(MapServiceBase):
                 world.world_id, rid, places=places, wishlist_items=wishlist_items, is_group=is_group
             )
             return {
-                "world": world.to_dict(),
-                "places": places_payload,
+                "world": public_world(world.to_dict()) if is_group else world.to_dict(),
+                "places": [public_place(p) for p in places_payload] if is_group else places_payload,
                 "wishlist": wishlist_items,
-                "indoor_spaces": indoor_spaces_payload,
-                "presence": presence.to_dict(),
+                "indoor_spaces": [] if is_group else indoor_spaces_payload,
+                "presence": public_presence(presence.to_dict()) if is_group else presence.to_dict(),
                 "scene_snapshot": snap_dict,
                 "live_mood": self._serialize_live_mood_for_response(snap_dict),
                 "ambient_soundscape": self.get_ambient_soundscape(role_id=world.role_id, world_id=world.world_id),
@@ -818,12 +830,12 @@ class StateSnapshotMixin(MapServiceBase):
                 "user_avatar": user_av,
                 "brand_icon": self._brand_icon_meta(),
                 "scene_art": scene_art,
-                "capabilities": self._scene_art_capabilities(snapshot),
-                "art_jobs": self._art_jobs_list(world_id=world.world_id),
-                "ui_prefs": self.get_ui_prefs(),
+                "capabilities": {} if is_group else self._scene_art_capabilities(snapshot),
+                "art_jobs": [] if is_group else self._art_jobs_list(world_id=world.world_id, role_id=rid),
+                "ui_prefs": {} if is_group else self.get_ui_prefs(),
                 "server_boot_id": getattr(self.sse_hub, "server_boot_id", ""),
                 **stage2,
-                **sync_fields,
+                **({**sync_fields, "world_map_image_url": "", "indoor_floors": None} if is_group else sync_fields),
             }
 
         return await asyncio.to_thread(_assemble_state_sync)
@@ -882,7 +894,7 @@ class StateSnapshotMixin(MapServiceBase):
         )
 
         def _assemble_summary_sync() -> dict[str, Any]:
-            snap_dict = snap.to_dict()
+            snap_dict = public_snapshot(snap.to_dict()) if is_group else snap.to_dict()
             indoor_space = self._resolve_indoor_for_place(world.world_id, place)
             active_room = (
                 indoor_space.find_room(snap.room_id)
@@ -1022,6 +1034,8 @@ class StateSnapshotMixin(MapServiceBase):
                 f"🕒 当地时间：{snap.local_time_label} · {w_cond} {w_temp}°C",
                 f"✨ 此刻状态：{snap.activity} · {snap.familiarity_label}",
             ]
+            if is_group:
+                room_atmo, recent_room_change, itinerary_items = "", "", []
             if room_atmo:
                 lines.append(f"🏡 房间氛围：{room_atmo}")
             if recent_room_change:
@@ -1069,7 +1083,7 @@ class StateSnapshotMixin(MapServiceBase):
                 },
                 "status": snap.status,
                 "activity": snap.activity,
-                "status_line": snap.status_line,
+                "status_line": snap_dict.get("status_line", ""),
                 "mood": snap.mood,
                 "mood_label": snap.mood_label,
                 "familiarity_label": snap.familiarity_label,

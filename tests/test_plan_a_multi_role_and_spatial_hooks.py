@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -425,6 +426,30 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
         state_grp = await self.svc.get_state(scope="group")
         self.assertIsNone(state_grp["last_dream"])
         self.assertNotIn("last_dream", state_grp["scene_snapshot"])
+
+    async def test_public_views_never_lookup_private_album_or_reuse_frame_after_removal(self) -> None:
+        import json
+        from core.world_models import PhotoPin
+
+        rid, world, _, current = self.svc.resolve_active_context()
+        place = next(p for p in self.svc.storage.list_places(world.world_id) if p.place_id != current.place_id)
+        pin = PhotoPin("private_pin", rid, world.world_id, place.place_id, "owner-only-caption",
+                       thumb_ref="./api/photos/image/owner-only", taken_at="2026-03-01T01:02:03+00:00")
+        self.svc.storage.add_photo_pin(pin)
+        frame = self.svc.build_room_sync_payload(role_id=rid)["travel_frame"]
+        self.assertEqual(frame["captured_at"], pin.taken_at)
+        self.assertEqual(frame["place_name"], place.name)
+        self.svc._room_sync_by_role[rid] = {"travel_frame": frame}
+        with patch.object(self.svc.storage, "list_travel_album", side_effect=AssertionError) as album:
+            for public in (
+                await self.svc.get_bootstrap(scope="group"), await self.svc.get_state(scope="group"),
+                await self.svc.check_world(mode="album", scope="group"),
+                await self.svc.get_scene(scope="group"),
+            ):
+                self.assertNotIn("owner-only", json.dumps(public))
+            album.assert_not_called()
+        self.svc.delete_photo_pin(pin.pin_id, role_id=rid, world_id=world.world_id)
+        self.assertNotIn("owner-only", json.dumps(self.svc.build_room_sync_payload(role_id=rid)))
 
     async def test_stage2_bridge_to_service_spatial_and_room_sync_roundtrip(self) -> None:
         from bridges.companion_bridge import CompanionBridge

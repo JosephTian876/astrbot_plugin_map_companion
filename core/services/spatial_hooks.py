@@ -382,17 +382,16 @@ class SpatialHooksMixin(MapServiceBase):
         except Exception:
             pass
         if not travel_frame:
-            pins = self.storage.list_photo_pins(world.world_id, include_private=True)
+            pins = self.storage.list_photo_pins(world.world_id, role_id=rid, include_private=True, limit=1)
             if pins:
                 latest_pin = pins[0]
+                photo_place = self.storage.get_place(world.world_id, latest_pin.place_id)
                 travel_frame = {
                     "photo_url": str(latest_pin.thumb_ref or ""),
                     "place_id": str(latest_pin.place_id or ""),
-                    "place_name": current_place.name if latest_pin.place_id == current_place.place_id else "",
-                    "captured_at": str(latest_pin.created_at or ""),
+                    "place_name": photo_place.name if photo_place else "",
+                    "captured_at": str(latest_pin.taken_at or ""),
                 }
-        if not travel_frame and isinstance(cached.get("travel_frame"), Mapping):
-            travel_frame = dict(cached["travel_frame"])
 
         eff_uid = str(user_id or current_scope()[0] or "").strip()
         payload = codec_build_room_sync_payload(
