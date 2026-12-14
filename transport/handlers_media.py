@@ -593,10 +593,13 @@ async def h_scene_sync_chat(ctx: RouterContext, req: NeutralRequest) -> HttpResu
         res = await ctx.scene_art_bridge.sync_scene_to_chat(
             role_id=payload.get("role_id"),
             note=str(payload.get("note") or ""),
+            **{key: payload[key] for key in ("world_id", "place_id", "room_id", "request_id") if key in payload},
         )
         return ok(res)
-    except Exception as exc:
-        return err(f"同步场景到私聊会话失败：{exc}", 400)
+    except ValueError as exc:
+        return err(str(exc), 400)
+    except Exception:
+        return err("私聊上下文暂不可用。", 503)
 
 
 # --------------------------------------------------------------------------- Photo wall

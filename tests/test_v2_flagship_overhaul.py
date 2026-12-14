@@ -540,10 +540,11 @@ class TestSceneArtBridgeAndServicePolish(unittest.IsolatedAsyncioTestCase):
 
                 # 6. Platform-agnostic private chat scene context sync (+ backward-compat alias)
                 chat_res = await sab.sync_scene_to_chat(role_id="companion")
-                self.assertTrue(chat_res["ok"])
+                self.assertFalse(chat_res["ok"])
+                self.assertEqual(chat_res["context_status"], "unavailable")
                 self.assertIn("私聊", chat_res["message"])
                 qq_res = await sab.sync_scene_to_qq(role_id="companion")
-                self.assertTrue(qq_res["ok"])
+                self.assertFalse(qq_res["context_synced"])
             finally:
                 svc.storage.close()
 
@@ -655,10 +656,10 @@ class TestV2WebServerEndpoints(AioHTTPTestCase):
         # 3. Private chat scene sync endpoint + legacy alias
         r_chat = await self.client.post("/api/scene/sync-chat", json={"role_id": "companion"})
         self.assertEqual(r_chat.status, 200)
-        self.assertTrue((await r_chat.json())["data"]["ok"])
+        self.assertEqual((await r_chat.json())["data"]["context_status"], "unavailable")
         r_qq = await self.client.post("/api/scene/sync-qq", json={"role_id": "companion"})
         self.assertEqual(r_qq.status, 200)
-        self.assertTrue((await r_qq.json())["data"]["ok"])
+        self.assertFalse((await r_qq.json())["data"]["delivered"])
 
         # 4. Tile style satellite mode via HTTP
         r_sat = await self.client.get("/api/tile-style/muji_paper?mode=satellite")

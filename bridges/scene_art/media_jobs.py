@@ -30,6 +30,7 @@ from .common import (
     IndoorSpace,
     MapCompanionService,
     MediaTarget,
+    PlaceRequest,
     PLUGIN_ID,
     PlaceNode,
     SceneSnapshot,
@@ -302,53 +303,63 @@ class SceneArtMediaJobsMixin:
 
     # ------------------------------------ Platform-Agnostic Private Chat Sync
     async def sync_scene_to_chat(
-        self,
-        *,
-        role_id: str | None = None,
-        note: str = "",
+        self, *, role_id: str | None = None, note: str = "", world_id: str = "",
+        place_id: str = "", room_id: str | None = None, request_id: str = "",
     ) -> dict[str, Any]:
-        """Push active map scene & co-presence context into private_companion for the next private chat."""
-        rid, world, presence, place = self.service.resolve_active_context(role_id=role_id)
-        snap = await self.service._build_snapshot_async(
-            world=world, presence=presence, place=place, scope_kind="private"
-        )
-        connected = bool(self._companion_bridge and getattr(self._companion_bridge, "is_connected", False))
-        binding = (
-            self._companion_bridge.get_private_chat_binding()
-            if self._companion_bridge is not None
-            and callable(getattr(self._companion_bridge, "get_private_chat_binding", None))
-            else {"bound": connected, "platform": "", "platform_label": "私聊会话", "badge_label": ""}
-        )
+        """Confirm context registration separately from message history and delivery."""
+        def _sync():
+            service, bridge = self.service, self._companion_bridge
+            target = MediaTarget.resolve(service, role_id or "")
+            if world_id and world_id != target.world_id:
+                raise ValueError("当前世界已切换，请重新确认。")
+            rid = target.role_id
+            connected = bool(bridge and getattr(bridge, "is_connected", False))
+            register = getattr(bridge, "sync_cep_v2_external_state", None)
+            with service.storage.transaction() as conn:
+                presence = service.storage.get_presence(rid)
+                if not presence or presence.world_id != target.world_id:
+                    raise ValueError("场景已变化，请重新读取。")
+                place = service.storage.get_place(target.world_id, presence.current_place_id)
+                if not place or (place_id and place_id != place.place_id):
+                    raise ValueError("当前地点已变更。")
+                if room_id is not None and room_id != (presence.room_id or ""):
+                    raise ValueError("当前房间已变化。")
+                scene = (rid, target.world_id, place.place_id, presence.room_id or "", target.owner)
+                op = PlaceRequest.prepare(service.storage, rid, "scene_context", {
+                    "request_id": request_id, "scene": scene, "note": note,
+                })
+                prior = op.previous(conn)
+                if not prior:
+                    op.commit(conn, service.storage, "pending")
+            state = prior or "unavailable"
+            if not prior:
+                if connected and callable(register):
+                    try:
+                        result = register(role_id=rid, scope="private", expected_scene=scene, note=note)
+                        state = "synced" if result.get("ok") is True else (
+                            "unknown" if result.get("scheduled") else "rejected"
+                        )
+                    except Exception as exc:
+                        diagnostics.logger.debug("Scene context not confirmed: %s", type(exc).__name__)
+                        state = "unknown"
+                op.finish_pending(service.storage, state)
+            if service.private_owner(rid) != target.owner:
+                raise ValueError("授权窗口已变化，请重新读取。")
+            success = state == "synced"
+            return {
+                "ok": success,
+                "request_id": request_id, "deduplicated": bool(prior),
+                "connected": connected, "context_synced": success,
+                "context_status": "unknown" if state == "pending" else state,
+                "delivered": False, "history_recorded": False, "delivery_status": "not_requested",
+                "world_id": target.world_id, "role_id": rid, "room_id": scene[3],
+                "place_id": place.place_id, "place_name": place.name, "city": place.city,
+                "co_present": bool(presence.co_present),
+                "message": (f"已更新私聊场景上下文「{place.name}」。" if success
+                            else "私聊场景上下文尚未确认同步。"),
+            }
 
-        live_payload = None
-        if self._companion_bridge is not None and callable(getattr(self._companion_bridge, "get_live_location", None)):
-            try:
-                live_payload = self._companion_bridge.get_live_location(
-                    {"role_id": rid, "scope_kind": "private"}
-                )
-            except Exception as exc:
-                diagnostics.logger.debug("Private chat sync get_live_location skipped: %s", type(exc).__name__)
-
-        platform_label = str(binding.get("platform_label") or "私聊会话")
-        summary = f"已同步「{snap.city} · {snap.place_name}」与当前{'同行陪伴' if snap.co_present else '场景氛围'}到{platform_label}上下文"
-        if note.strip():
-            summary += f"（附注：{note.strip()[:60]}）"
-
-        return {
-            "ok": True,
-            "connected": connected,
-            "private_chat_binding": binding,
-            "place_id": snap.place_id,
-            "place_name": snap.place_name,
-            "city": snap.city,
-            "co_present": bool(snap.co_present),
-            "prompt_context": (live_payload or {}).get("prompt_context"),
-            "message": (
-                f"{summary}，回到聊天窗口即可自然接上此刻的场景。"
-                if connected
-                else f"已在本地锁定「{snap.place_name}」场景上下文；连接陪伴插件后将自动同步到私聊会话。"
-            ),
-        }
+        return await asyncio.to_thread(_sync)
 
     # Backward-compatible alias for existing callers/tests
     async def sync_scene_to_qq(

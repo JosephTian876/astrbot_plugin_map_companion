@@ -71,3 +71,14 @@ class PlaceRequest:
                     record_id,
                 ),
             )
+
+    def finish_pending(self, storage: Any, status: str) -> None:
+        """A lost confirmation remains unknown and is never submitted a second time."""
+        if not self.request_id:
+            return
+        with storage.transaction() as conn:
+            conn.execute(
+                "UPDATE place_request_receipts SET record_id=? WHERE owner_key=? AND role_id=? "
+                "AND request_id=? AND fingerprint=? AND record_id='pending'",
+                (status, self.owner, self.role_id, self.request_id, self.fingerprint),
+            )

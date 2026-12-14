@@ -1363,6 +1363,8 @@ class CompanionBridge:
         role_id: str = "",
         ttl_seconds: int = 900,
         host_api: Any | None = None,
+        expected_scene: tuple[str, str, str, str, str] | None = None,
+        note: str = "",
     ) -> dict[str, Any]:
         """Push declarative map/room location into CEP v2 ``companion.external-state.v1``."""
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
@@ -1391,6 +1393,10 @@ class CompanionBridge:
         snap = state["snap"]
         place = state["place"]
         world = state["world"]
+        if expected_scene and expected_scene != (
+            world.role_id, world.world_id, place.place_id, snap.room_id or "", self.service.private_owner(world.role_id),
+        ):
+            return {"ok": False, "reason": "scene_changed"}
         active_room = None
         if not state["is_group"] and snap.room_id and snap.status not in ("commuting", "in_transit"):
             try:
@@ -1411,6 +1417,8 @@ class CompanionBridge:
             "revision": self.service.current_state_revision(),
             "updated_at": utc_now_iso(),
         }
+        if note and not state["is_group"]:
+            payload["facts"]["scene_note"] = note.strip()[:160]
         offered_kwargs: dict[str, Any] = {
             "user_id": eff_uid,
             "role_id": eff_rid,
@@ -1450,7 +1458,7 @@ class CompanionBridge:
             if isinstance(res, str) and res.strip():
                 self._cep_v2_state_token = res.strip()
                 return {"ok": True, "token": self._cep_v2_state_token, "payload": payload}
-            return {"ok": bool(res is not False), "payload": payload}
+            return {"ok": res is True, "payload": payload}
         except Exception as exc:
             diagnostics.logger.debug("CEP v2 put_external_state failed: %s", type(exc).__name__)
             return {"ok": False, "reason": "host_unavailable"}

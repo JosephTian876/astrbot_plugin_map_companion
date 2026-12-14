@@ -56,6 +56,7 @@ except Exception:  # pragma: no cover
 try:
     from ...core.art_review_gate import ArtVisionReviewGate
     from ...core.media_access import MediaTarget
+    from ...core.place_requests import PlaceRequest
     from ...core.map_service import (
         MapCompanionService,
         normalize_scene_auto_cooldown,
@@ -74,6 +75,7 @@ try:
 except ImportError:
     from core.art_review_gate import ArtVisionReviewGate
     from core.media_access import MediaTarget
+    from core.place_requests import PlaceRequest
     from core.map_service import (
         MapCompanionService,
         normalize_scene_auto_cooldown,

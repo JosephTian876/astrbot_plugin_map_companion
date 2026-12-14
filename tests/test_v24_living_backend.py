@@ -501,6 +501,28 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         self.svc.attach_hooks(memory_target_fn=lambda **kw: {})
         self.assertEqual(self.svc.client_scope(role), "")
 
+    async def test_context_sync_checks_the_confirmed_room_and_never_claims_delivery(self) -> None:
+        from types import SimpleNamespace
+        rid, world, position, place = self.svc.resolve_active_context()
+        calls = []
+        self.art_bridge._companion_bridge = SimpleNamespace(
+            is_connected=True, sync_cep_v2_external_state=lambda **kw: calls.append(kw) or {"ok": True},
+        )
+        payload = dict(role_id=rid, world_id=world.world_id, place_id=place.place_id, room_id=position.room_id,
+                       request_id="sync-1", note="test context")
+        path = "/api/scene/sync-chat"
+        for wrong in (dict(world_id="other"), dict(place_id="missing"), dict(room_id="missing"), dict(scope="group")):
+            self.assertIn((await self.client.post(path, json={**payload, **wrong})).status, (400, 403))
+        self.assertEqual(calls, [])
+        first = (await (await self.client.post(path, json=payload)).json())["data"]
+        replay = (await (await self.client.post(path, json=payload)).json())["data"]
+        self.assertTrue(first["context_synced"])
+        self.assertTrue(replay["deduplicated"])
+        self.assertFalse(first["delivered"] or replay["history_recorded"])
+        self.assertEqual(first["delivery_status"], "not_requested")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["expected_scene"][:3], (rid, world.world_id, place.place_id))
+
     async def test_user_photo_confirmation_replays_without_a_second_image_or_caption_change(self) -> None:
         role, world, _, place = self.svc.resolve_active_context()
         self.svc.attach_hooks(memory_target_fn=private_target("window_a"))
