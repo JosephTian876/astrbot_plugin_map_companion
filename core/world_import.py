@@ -195,7 +195,7 @@ def stage_files(root: Path, bundle: WorldBundle) -> Iterator[Callable[[], None]]
     with tempfile.TemporaryDirectory(dir=root, prefix=".world-import-") as tmp:
         for rel, data in files.items():
             (Path(tmp) / rel.name).write_bytes(data)
-        created: list[Path] = []
+        created: list[tuple[Path, os.stat_result]] = []
 
         def publish() -> None:
             for rel, data in files.items():
@@ -207,17 +207,22 @@ def stage_files(root: Path, bundle: WorldBundle) -> Iterator[Callable[[], None]]
                 ):
                     raise ValueError("无效的世界资料路径。")
                 try:
-                    os.link(Path(tmp) / rel.name, dest)
+                    source = Path(tmp) / rel.name
+                    original = source.stat()
+                    if os.name == "nt":
+                        source.rename(dest)
+                    else:
+                        os.link(source, dest)
                 except FileExistsError:
                     if dest.stat().st_size != len(data) or dest.read_bytes() != data:
                         raise ValueError("目标文件与导入内容冲突，原件已保留。")
                 else:
-                    created.append(dest)
+                    created.append((dest, original))
 
         try:
             yield publish
         except BaseException:
-            for dest in created:
-                if dest.exists() and dest.samefile(Path(tmp) / dest.name):
+            for dest, original in created:
+                if dest.exists() and os.path.samestat(dest.stat(), original):
                     dest.unlink()
             raise
