@@ -7,6 +7,8 @@ WorldPack bundles share a single schema contract.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -972,6 +974,14 @@ class IndoorSpace:
         self.roof_style = _normalize_roof_style(self.roof_style)
         self.pets = normalize_pet_entities(self.pets)
         self._sync_floors_and_rooms()
+
+    def assign_legacy_item_ids(self) -> None:
+        """Expose legacy objects with the same stable ids used in proposals until their next save."""
+        for room in self.rooms:
+            for index, item in enumerate(room.furniture):
+                if not item.get("item_id"):
+                    stable = json.dumps([self.space_id, room.room_id, index], ensure_ascii=False).encode()
+                    item["item_id"] = item.get("id") or "legacy_" + hashlib.sha256(stable).hexdigest()[:18]
 
     def _sync_floors_and_rooms(self, *, prefer_floors: bool = False) -> None:
         if self.floors and self.rooms and not prefer_floors:

@@ -742,6 +742,7 @@ class StateSnapshotMixin(MapServiceBase):
             role_activities = binding.pop("activities", [])
             return {
                 "transfer_version": 0 if is_group else 1,
+                "edit_version": 0 if is_group else 1,
                 "world": public_world(world.to_dict()) if is_group else world.to_dict(),
                 "worlds": [public_world(world.to_dict())] if is_group else [w.to_dict() for w in all_worlds_list],
                 "places": [public_place(p) for p in places_payload] if is_group else places_payload,

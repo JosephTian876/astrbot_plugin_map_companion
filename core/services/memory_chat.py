@@ -14,6 +14,7 @@ from typing import Any
 
 from .. import diagnostics
 from ..chat_receipts import ChatOperation
+from ..place_requests import PlaceRequest
 from ..memory_recall import normalize_capsule, rank_capsules
 from ..public_scope import public_world, public_place, public_snapshot
 from ..world_context_writer import (
@@ -627,19 +628,70 @@ class MemoryChatService(MapServiceBase):
             await asyncio.to_thread(receipts.record_image, log_id, art_key, status)
         return status
 
+    def _room_memory_target(self, payload, world, place) -> dict[str, Any]:
+        """Resolve both the room and the exact object from the persisted floor plan."""
+        fields = dict(payload)
+        room_id = str(payload.get("room_id") or payload.get("geo_room_id") or "").strip()
+        item_id = str(payload.get("furniture_id") or payload.get("item_id") or "").strip()
+        if payload.get("item_id") and payload["item_id"] != item_id:
+            raise ValueError("家具编号不一致。")
+        if payload.get("geo_room_id") and payload["geo_room_id"] != room_id:
+            raise ValueError("房间编号不一致。")
+        if not (room_id or item_id or payload.get("space_id") or "base_rev" in payload):
+            return fields
+        _, _, _, _, space, revision = self._room_target({
+            **payload, "role_id": world.role_id, "world_id": world.world_id, "place_id": place.place_id,
+        })
+        room = space.find_room(room_id)
+        if not room:
+            raise ValueError("目标房间不存在，请先保存并重新选择。")
+        fields.update(room_id=room.room_id, room_name=room.name, space_id=space.space_id, base_rev=revision)
+        if item_id:
+            items = [item for item in room.furniture if item.get("item_id") == item_id]
+            if len(items) != 1:
+                raise ValueError("家具已变化，请重新选择具体物件。")
+            item = items[0]
+            fields.update(furniture_id=item_id, furniture=item.get("label") or item.get("type") or "",
+                          geo_anchor_item=item_id, anchor_item=item_id)
+        return fields
+
     @role_scoped
     def add_memory(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        rid, world, presence, current_place = self.resolve_active_context(payload.get("role_id"), payload.get("world_id"))
-        place_id = str(payload.get("place_id") or current_place.place_id)
-        place = self.storage.get_place(world.world_id, place_id)
-        if place is None:
-            raise ValueError("目标地点已变更，请刷新后重新选择。")
+        rid = self.resolve_canonical_role_id(payload.get("role_id") or self._scoped_role_id())
+        request = PlaceRequest.prepare(self.storage, rid, "memory", payload)
+        with self.storage.transaction() as conn:
+            prior = request.previous(conn)
+            if prior:
+                saved = self.storage.get_place_memory(prior, role_id=rid)
+                if not saved:
+                    raise ValueError("本次封存已处理，原记录已移除。")
+                return {"memory": saved.to_dict(), "deduplicated": True, "request_id": request.request_id}
+            active = self.storage.get_presence(rid)
+            world = self.storage.get_world(active.world_id) if active else None
+            if not world or world.role_id != rid or (payload.get("world_id") and payload["world_id"] != world.world_id):
+                raise ValueError("当前世界已切换，请刷新后重试。")
+            place = self.storage.get_place(world.world_id, str(payload.get("place_id") or active.current_place_id))
+            if not place:
+                raise ValueError("目标地点已变更，请刷新后重新选择。")
+            payload = self._room_memory_target(payload, world, place)
+            mem = self._place_memory_record(payload, world, place)
+            self.storage.add_place_memory(mem)
+            request.commit(conn, self.storage, mem.memory_id)
+        if self.private_owner(rid) != request.owner:
+            raise ValueError("窗口身份已变化，请重新确认。")
+        self._publish_place_memory(payload, world, place, mem)
+        return {"memory": mem.to_dict(), "deduplicated": False, "request_id": request.request_id}
+
+    @staticmethod
+    def _place_memory_record(payload, world, place) -> PlaceMemory:
         content = str(payload.get("content") or "").strip()
         if not content:
             raise ValueError("content is required")
         title = str(payload.get("title") or "").strip() or f"{place.name} · 回忆胶囊"
         visibility = str(payload.get("visibility") or "private_pair")
 
+        if visibility not in {"private_pair", "public"}:
+            raise ValueError("回忆的可见范围无效。")
         # Strict metadata.geo_* schema (never tags!)
         geo_meta: dict[str, Any] = {
             "source_surface": "map_companion",
@@ -654,6 +706,8 @@ class MemoryChatService(MapServiceBase):
         geo_event_kind = str(payload.get("geo_event_kind") or payload.get("event_kind") or "").strip().lower()[:32]
         if room_id_val:
             geo_meta["geo_room_id"] = room_id_val
+            geo_meta["geo_space_id"] = payload["space_id"]
+            geo_meta["geo_layout_rev"] = payload["base_rev"]
         if room_name_val:
             geo_meta["geo_room_name"] = room_name_val
             geo_meta["room_name"] = room_name_val
@@ -674,9 +728,9 @@ class MemoryChatService(MapServiceBase):
             geo_meta["geo_anchor_item"] = anchor_val
             geo_meta.setdefault("anchor_item", anchor_val)
             geo_meta.setdefault("furniture", anchor_val)
-        mem = PlaceMemory(
+        return PlaceMemory(
             memory_id=new_id("mem"),
-            role_id=rid,
+            role_id=world.role_id,
             world_id=world.world_id,
             place_id=place.place_id,
             title=title,
@@ -684,7 +738,14 @@ class MemoryChatService(MapServiceBase):
             visibility=visibility,
             metadata=geo_meta,
         )
-        self.storage.add_place_memory(mem)
+
+    def _publish_place_memory(self, payload, world, place, mem: PlaceMemory) -> None:
+        rid = world.role_id
+        visibility, title, content = mem.visibility, mem.title, mem.content
+        room_id_val = mem.metadata.get("geo_room_id", "")
+        room_name_val = mem.metadata.get("geo_room_name", "")
+        geo_event_kind = mem.metadata.get("geo_event_kind", "")
+        anchor_val = mem.metadata.get("geo_anchor_item", "")
         past_cache = getattr(self, "_past_visit_hints", None)
         if isinstance(past_cache, dict):
             past_cache.pop((self.private_owner(rid), rid, world.world_id, place.place_id), None)
@@ -706,6 +767,8 @@ class MemoryChatService(MapServiceBase):
             }
             if room_id_val:
                 extra_cap_meta["geo_room_id"] = room_id_val
+                extra_cap_meta["geo_space_id"] = mem.metadata["geo_space_id"]
+                extra_cap_meta["geo_layout_rev"] = mem.metadata["geo_layout_rev"]
             if room_name_val:
                 extra_cap_meta["geo_room_name"] = room_name_val
             if anchor_val:
@@ -752,7 +815,6 @@ class MemoryChatService(MapServiceBase):
                 diagnostics.logger.debug("External memory bridge write skipped: %s", type(exc).__name__)
 
         self._schedule_broadcast("memory_added", {"memory": mem.to_dict()})
-        return {"memory": mem.to_dict()}
 
     @role_scoped
     def delete_memory(

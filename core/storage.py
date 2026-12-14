@@ -110,6 +110,15 @@ CREATE TABLE IF NOT EXISTS world_presence_history (
     PRIMARY KEY (role_id, world_id)
 );
 
+CREATE TABLE IF NOT EXISTS place_request_receipts (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    PRIMARY KEY(owner_key,role_id,request_id)
+);
+
 CREATE TABLE IF NOT EXISTS indoor_request_receipts (
     owner_key TEXT NOT NULL,
     role_id TEXT NOT NULL,
@@ -1971,6 +1980,7 @@ class MapStorage:
             }
         )
         setattr(space, "origin_kind", str(r["origin_kind"] or "") if "origin_kind" in keys else "")
+        space.assign_legacy_item_ids()
         setattr(space, "archetype", str(r["archetype"] or "") if "archetype" in keys else "")
         setattr(space, "designed_by", str(r["designed_by"] or "") if "designed_by" in keys else "")
         setattr(space, "vision_review_json", str(r["vision_review_json"] or "") if "vision_review_json" in keys else "")

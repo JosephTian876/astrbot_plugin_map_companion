@@ -744,10 +744,50 @@ class TestV241MemoryBridgeResilienceAndDashboardParity(unittest.IsolatedAsyncioT
         assert await read(place.place_id) == []
         assert len(peer.geo_calls) == 2
 
+    async def test_sealing_note_uses_saved_item_identity_and_one_local_receipt(self) -> None:
+        rid, world, _, place = self.svc.resolve_active_context()
+        store = self.svc.storage
+        room_space = store.require_indoor_space(place.indoor_space_id, world.world_id)
+        room = room_space.rooms[0]
+        room.furniture = [{"type": "lamp", "label": "灯"}, {"type": "lamp", "label": "灯"}]
+        store.upsert_indoor_space(room_space)
+        reloaded = store.get_indoor_space(room_space.space_id)
+        lamps = reloaded.rooms[0].furniture
+        self.assertNotEqual(lamps[0]["item_id"], lamps[1]["item_id"])
+        request = dict(role_id=rid, world_id=world.world_id, place_id=place.place_id,
+                       space_id=room_space.space_id, base_rev=room_space.layout_rev,
+                       room_id=room.room_id, item_id=lamps[1]["item_id"], furniture="wrong",
+                       content="memo", request_id="memo-1")
+        events = []
+        self.svc.attach_hooks(memory_capsule_emitter=lambda **kw: events.append(kw))
+        for invalid in (dict(room_id="gone"), dict(item_id="gone"), dict(world_id="gone"), dict(place_id="gone"),
+                        dict(furniture_id=lamps[0]["item_id"]), dict(base_rev=0), dict(visibility="unknown")):
+            with self.assertRaises(ValueError):
+                self.svc.add_memory({**request, **invalid})
+        sealed = await asyncio.gather(*(asyncio.to_thread(self.svc.add_memory, request) for _ in range(8)))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(sum(row["deduplicated"] for row in sealed), 7)
+        self.assertEqual(len({row["memory"]["memory_id"] for row in sealed}), 1)
+        memory = sealed[0]["memory"]
+        self.assertEqual(memory["metadata"]["furniture_id"], request["item_id"])
+        self.assertEqual(memory["metadata"]["furniture"], "灯")
+        self.assertEqual(memory["metadata"]["geo_room_name"], room.name)
+        self.assertEqual(memory["visibility"], "private_pair")
+        with self.assertRaises(ValueError):
+            self.svc.add_memory({**request, "content": "changed"})
+        self.svc.delete_memory(memory["memory_id"])
+        with self.assertRaises(ValueError):
+            self.svc.add_memory(request)
+        self.assertIsNone(store.get_place_memory(memory["memory_id"]))
+
     async def test_memory_recall_keeps_distinct_sources_and_actual_furniture(self) -> None:
         from core.memory_recall import capsule_key
 
         rid, world, _, place = self.svc.resolve_active_context()
+        room_space = self.svc.storage.require_indoor_space(place.indoor_space_id, world.world_id)
+        room_space.rooms[0].room_id = "room_a"
+        room_space.rooms[0].furniture = [{"item_id": "table_a", "type": "desk", "label": "桌子"}]
+        self.svc.storage.upsert_indoor_space(room_space)
         common = "shared opening " * 10
         local = self.svc.add_memory({
             "title": "local", "content": common + "A", "room_id": "room_a",

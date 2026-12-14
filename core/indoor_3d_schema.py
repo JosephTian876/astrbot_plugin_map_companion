@@ -15,7 +15,6 @@ from __future__ import annotations
 import base64
 import copy
 import gzip
-import hashlib
 import json
 import math
 import re
@@ -1131,15 +1130,12 @@ def _find_furniture_index(room: RoomSpec, op: Mapping[str, Any]) -> int:
     return -1
 
 
-def _hydrate_furniture(room: RoomSpec, space_id: str) -> list[dict[str, Any]]:
+def _hydrate_furniture(room: RoomSpec) -> list[dict[str, Any]]:
     hydrated = []
-    for index, item in enumerate(room.furniture):
+    for item in room.furniture:
         if not isinstance(item, Mapping):
             raise ValueError("房间中有无法识别的家具记录，请先修正。")
         original = dict(item)
-        if not (original.get("item_id") or original.get("id")):
-            stable = json.dumps([space_id, room.room_id, index], ensure_ascii=False).encode()
-            original["item_id"] = "legacy_" + hashlib.sha256(stable).hexdigest()[:18]
         normalized = normalize_furniture_item(original, room=room)
         hydrated.append({**original, **normalized})
     ids = {item["item_id"] for item in hydrated}
@@ -1178,8 +1174,9 @@ def apply_cobuild_operations(
     cloned.layout_rev = current_rev
 
     # Ensure every existing furniture item has a stable item_id
+    cloned.assign_legacy_item_ids()
     for rm in cloned.rooms:
-        rm.furniture = _hydrate_furniture(rm, space.space_id)
+        rm.furniture = _hydrate_furniture(rm)
 
     target_room = cloned.find_room(room_id) if room_id else None
     if target_room is None and room_id:
@@ -1676,8 +1673,9 @@ def ensure_space_v28_fields(space: IndoorSpace) -> IndoorSpace:
     space.wall_display_mode = normalize_wall_display_mode(getattr(space, "wall_display_mode", DEFAULT_WALL_DISPLAY_MODE))
     space.floor_stack_mode = normalize_floor_stack_mode(getattr(space, "floor_stack_mode", DEFAULT_FLOOR_STACK_MODE))
     space.roof_style = normalize_roof_style(getattr(space, "roof_style", DEFAULT_ROOF_STYLE))
+    space.assign_legacy_item_ids()
     for rm in space.rooms:
-        rm.furniture = _hydrate_furniture(rm, space.space_id)
+        rm.furniture = _hydrate_furniture(rm)
     return space
 
 
