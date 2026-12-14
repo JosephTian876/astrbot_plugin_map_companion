@@ -561,6 +561,36 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         right = await self.client.post("/api/album/delete", json={"entry_id": entry["entry_id"], "role_id": role, "world_id": world.world_id})
         assert right.status == 200 and "no-store" in right.headers["Cache-Control"]
 
+    async def test_album_seek_uses_the_selected_window_and_tiebreaks_equal_times(self) -> None:
+        svc = self.svc
+        role, world, _, place = svc.resolve_active_context()
+        svc.attach_hooks(memory_target_fn=private_target("owner"))
+        common = {"world_id": world.world_id, "place_id": place.place_id, "created_at": "2025-10-15T12:00:00Z"}
+        with svc.storage.transaction():
+            for index in range(103):
+                svc.storage.add_travel_album_entry({**common, "entry_id": f"image{index}"}, role_id=role)
+        path = f"/api/album?role_id={role}&world_id={world.world_id}"
+        async def get_page(params):
+            response = await self.client.get(path + params)
+            self.assertEqual(response.status, 200)
+            self.assertIn("no-store", response.headers["Cache-Control"])
+            return (await response.json())["data"]
+
+        first = await get_page("&limit=80")
+        self.assertEqual(first["total"], 103)
+        self.assertEqual(len(first["entries"]), 80)
+        svc.storage.add_travel_album_entry({**common, "entry_id": "later"}, role_id=role)
+        following = await get_page("&limit=80&cursor=" + first["next_cursor"])
+        self.assertEqual(following["next_cursor"], "")
+        self.assertEqual([row["entry_id"] for row in first["entries"] + following["entries"]],
+                         [f"image{i}" for i in reversed(range(103))])
+        self.assertEqual((await get_page("&entry_id=image0"))["entries"], following["entries"][-1:])
+        self.assertEqual((await get_page("&entry_id=gone"))["entries"], [])
+        self.assertEqual((await get_page("&entry_id="))["entries"], [])
+        svc.attach_hooks(memory_target_fn=private_target("another"))
+        self.assertEqual((await get_page("&entry_id=image0"))["entries"], [])
+        self.assertEqual((await self.client.get(path + "&cursor=" + first["next_cursor"])).status, 400)
+
     async def test_travel_album_auto_saves_generated_scene_art_and_supports_delete(self) -> None:
         png1 = _make_png((220, 140, 80), size=(96, 64))
         png2 = _make_png((70, 110, 200), size=(96, 64))

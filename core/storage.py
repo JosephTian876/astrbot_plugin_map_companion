@@ -1144,6 +1144,9 @@ class MapStorage:
             "CREATE INDEX IF NOT EXISTS idx_travel_album_role_created ON travel_album(role_id, created_at DESC)"
         )
         self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_album_page ON travel_album(owner_key,role_id,world_id,created_at)"
+        )
+        self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_art_jobs_role_updated ON art_jobs(role_id, updated_at DESC)"
         )
 
@@ -3466,44 +3469,54 @@ class MapStorage:
         return self._row_to_travel_album(row) if row else None
 
     def list_travel_album(
-        self,
-        *,
-        world_id: str | None = None,
-        place_id: str | None = None,
-        limit: int = 60,
-        offset: int = 0,
-        role_id: str | None = None,
+        self, *, world_id: str | None = None, place_id: str | None = None,
+        limit: int = 60, offset: int = 0, role_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        """List Travel Journal Album entries sorted newest-first.
+        entries, total, _ = self.album_page(
+            world_id=world_id, place_id=place_id, limit=limit, offset=offset, role_id=role_id,
+        )
+        return entries, total
 
-        ``role_id=None`` -> legacy (all rows). A value -> that role's rows plus legacy ``''`` rows.
-        """
+    def album_page(
+        self, *, world_id: str | None = None, place_id: str | None = None,
+        limit: int = 60, offset: int = 0, role_id: str | None = None,
+        cursor: str = "", entry_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int, str]:
+        """Seek within the authorized album using the previous page's final record."""
         lim = max(1, min(200, int(limit)))
         off = max(0, int(offset))
+        if (cursor and off) or (entry_id is not None and (cursor or off)):
+            raise ValueError("请只指定一种手账定位方式。")
         clauses, params = self._private_rows(role_id)
         if world_id:
             clauses.append("world_id=?")
-            params.append(str(world_id))
+            params.append(world_id)
         if place_id:
             clauses.append("place_id=?")
-            params.append(str(place_id))
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(place_id)
+        if entry_id is not None:
+            clauses.append("entry_id=?")
+            params.append(entry_id.strip())
+        where = " AND ".join(clauses)
         with self._lock:
-            total_row = self._conn.execute(
-                f"SELECT COUNT(*) AS cnt FROM travel_album {where_sql}",
-                params,
-            ).fetchone()
+            total = self._conn.execute(
+                f"SELECT COUNT(*) FROM travel_album WHERE {where}", params,
+            ).fetchone()[0]
+            if cursor:
+                anchor = self._conn.execute(
+                    f"SELECT created_at, rowid FROM travel_album WHERE {where} AND entry_id=?",
+                    [*params, cursor],
+                ).fetchone()
+                if not anchor:
+                    raise ValueError("手账列表已变化，请刷新后重试。")
+                where += " AND (created_at, rowid)<(?,?)"
+                params.extend(anchor)
             rows = self._conn.execute(
-                f"""
-                SELECT * FROM travel_album
-                {where_sql}
-                ORDER BY created_at DESC, rowid DESC
-                LIMIT ? OFFSET ?
-                """,
-                [*params, lim, off],
+                f"SELECT * FROM travel_album WHERE {where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
+                [*params, lim + 1, off],
             ).fetchall()
-        total = int(total_row["cnt"]) if total_row else 0
-        return [self._row_to_travel_album(r) for r in rows], total
+        next_cursor = rows[lim-1]["entry_id"] if len(rows) > lim else ""
+        return [self._row_to_travel_album(r) for r in rows[:lim]], int(total), next_cursor
 
     def delete_travel_album_entry(self, entry_id: str, *, role_id: str | None = None) -> bool:
         """Delete a Travel Journal Album entry by ID; returns True if deleted.

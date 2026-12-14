@@ -98,6 +98,7 @@ def _build_legacy_db(path: Path) -> dict[str, int]:
             DROP TABLE ui_prefs;
             ALTER TABLE ui_prefs_old RENAME TO ui_prefs;
             DROP INDEX IF EXISTS idx_travel_album_role_created;
+            DROP INDEX IF EXISTS idx_album_page;
             ALTER TABLE travel_album DROP COLUMN role_id;
             COMMIT;
             """
@@ -179,6 +180,7 @@ class TestLegacySplitMigration(unittest.TestCase):
             self.assertIn("role_id", album_cols)
             idx = {r[1] for r in conn.execute("PRAGMA index_list(travel_album)").fetchall()}
             self.assertIn("idx_travel_album_role_created", idx)
+            self.assertIn("idx_album_page", idx)
         finally:
             conn.close()
 

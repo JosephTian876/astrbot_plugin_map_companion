@@ -258,12 +258,18 @@ async def h_album_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         world_id = req.q("world_id") or None
         all_worlds = req.q_flag("all")
+        if world_id and all_worlds:
+            raise ValueError("请选择一个世界或全部世界。")
+        entry_id = req.qs("entry_id") if "entry_id" in req.query else None
+        cursor = req.qs("cursor")
         limit = int(req.q("limit") or 60)
         offset = int(req.q("offset") or 0)
         include_data = req.q_flag("data")
         res = await asyncio.to_thread(
             ctx.service.list_album, world_id=world_id, role_id=req.q("role_id") or None,
             all_worlds=all_worlds, limit=limit, offset=offset,
+            **({"entry_id": entry_id} if entry_id is not None else {}),
+            **({"cursor": cursor} if cursor else {}),
         )
         if include_data:
             entries = res.get("entries", [])

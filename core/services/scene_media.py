@@ -997,6 +997,8 @@ class SceneMediaService(SceneSightMixin):
         limit: int = 60,
         offset: int = 0,
         role_id: str | None = None,
+        entry_id: str | None = None,
+        cursor: str = "",
     ) -> dict[str, Any]:
         """Return the bound role's Travel Journal Album entries newest-first plus grouped city/date view."""
         rid = self._album_role_id(explicit_role_id=role_id)
@@ -1004,7 +1006,8 @@ class SceneMediaService(SceneSightMixin):
         if not all_worlds:
             _, world, _, _ = self.resolve_active_context(rid, world_id, auto_advance_commute=False)
             resolved_wid = world.world_id
-        entries, total = self.storage.list_travel_album(
+        entries, total, next_cursor = self.storage.album_page(
+            cursor=cursor, entry_id=entry_id,
             world_id=resolved_wid,
             limit=limit,
             offset=offset,
@@ -1029,6 +1032,7 @@ class SceneMediaService(SceneSightMixin):
             "entries": entries,
             "items": entries,
             "total": total,
+            "next_cursor": next_cursor,
             "groups": groups,
         }
 
