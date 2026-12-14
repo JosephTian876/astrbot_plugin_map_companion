@@ -327,6 +327,23 @@ async def test_quick_tunnel_disabled_guard_and_pure_python_exif_strip() -> None:
 async def test_custom_image_api_ssrf_and_offline_packs_loopback_guard(tmp_path: Path) -> None:
     svc = MapCompanionService(data_dir=tmp_path / "map_data", offline_weather_only=True)
     try:
+        main = threading.current_thread()
+
+        def invalid_dns(*args, **kwargs):
+            assert threading.current_thread() is not main
+            raise OSError("unavailable")
+
+        before = svc.storage.load_all_settings()
+        with patch("core.proxy_config.socket.getaddrinfo", side_effect=invalid_dns):
+            with pytest.raises(ValueError, match="解析失败"):
+                await svc.update_settings({"custom_image_api_url": "https://img.example/v1"})
+            with pytest.raises(ValueError, match="解析失败"):
+                await svc.expansion_hub.start_download(
+                    "pack_offline_geo_hd_v1", source_url="https://download.example/map.zip"
+                )
+        assert not svc.expansion_hub._jobs
+        assert svc.storage.load_all_settings() == before
+
         with pytest.raises(ValueError):
             await svc.update_settings({"custom_image_api_url": "http://127.0.0.1:6185/v1"})
         with pytest.raises(ValueError):

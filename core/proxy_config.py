@@ -511,15 +511,16 @@ def validate_public_http_url(
     except ValueError:
         try:
             infos = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+            if not infos:
+                raise ValueError(f"{label}域名没有可用地址，请检查网络或域名。")
             for _fam, _type, _proto, _canon, sockaddr in infos:
                 resolved_ip = str(sockaddr[0]).split("%", 1)[0]
                 if _is_non_public_ip(resolved_ip):
                     raise ValueError(f"安全拦截：{label}域名 {host} 解析到私网/回环地址 ({resolved_ip})")
         except ValueError:
             raise
-        except OSError:
-            # Offline/unresolvable DNS is handled downstream at connect time; literal checks already ran.
-            pass
+        except OSError as exc:
+            raise ValueError(f"{label}域名解析失败，请检查网络或域名。") from exc
     return clean
 
 

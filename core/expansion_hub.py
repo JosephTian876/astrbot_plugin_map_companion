@@ -813,8 +813,8 @@ class ExpansionPackHub:
         """Start or resume a background download job for ``pack_id``."""
         clean_id = validate_pack_id(pack_id)
         if str(source_url or "").strip():
-            # Reject SSRF / invalid custom URLs synchronously with HTTP 400 before spawning worker
-            self._validate_download_url(source_url, allow_private=False)
+            # Reject invalid custom URLs before publication, without resolving DNS on the loop.
+            await asyncio.to_thread(self._validate_download_url, source_url, allow_private=False)
         pause_ev = threading.Event()
         cancel_ev = threading.Event()
         with self._lock:

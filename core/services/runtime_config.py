@@ -527,7 +527,7 @@ class RuntimeConfigService(StateSnapshotMixin):
             elif key == "ui_theme":
                 validated_updates[key] = normalize_ui_theme(value, default="dawn")
             elif key == "custom_image_api_url":
-                validated_updates[key] = self._validate_custom_image_api_url(value)
+                validated_updates[key] = await asyncio.to_thread(self._validate_custom_image_api_url, value)
             elif key in ("llm_provider_scene_prompt", "llm_provider_world_gen", "vision_provider_map_analyze"):
                 validated_updates[key] = str(value or "").strip()[:120]
             elif key == "image_backend_preference":
