@@ -55,6 +55,7 @@ except Exception:  # pragma: no cover
 
 try:
     from ...core.art_review_gate import ArtVisionReviewGate
+    from ...core.media_access import MediaTarget
     from ...core.map_service import (
         MapCompanionService,
         normalize_scene_auto_cooldown,
@@ -71,6 +72,7 @@ try:
     from ...core.world_models import DEFAULT_ROLE_ID, IndoorSpace, PlaceNode, SceneSnapshot, World, utc_now_iso
 except ImportError:
     from core.art_review_gate import ArtVisionReviewGate
+    from core.media_access import MediaTarget
     from core.map_service import (
         MapCompanionService,
         normalize_scene_auto_cooldown,
@@ -341,6 +343,7 @@ def _derive_transit_phase(transit: Mapping[str, Any] | None) -> str:
 def _extract_scene_signature_parts(snapshot: SceneSnapshot | Mapping[str, Any]) -> dict[str, str]:
     """Extract canonical ``(place_id, room_id, mood_label, time_period, transit_bucket)`` parts from snapshot."""
     if isinstance(snapshot, SceneSnapshot):
+        world_id = str(snapshot.world_id or "")
         role_id = str(snapshot.role_id or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
         place_id = str(snapshot.place_id or "").strip()
         room_id = str(snapshot.room_id or "").strip()
@@ -351,6 +354,7 @@ def _extract_scene_signature_parts(snapshot: SceneSnapshot | Mapping[str, Any]) 
         status = str(snapshot.status or "staying").strip().lower()
         transit = snapshot.transit if isinstance(snapshot.transit, Mapping) else None
     else:
+        world_id = str(snapshot.get("world_id") or "")
         role_id = str(snapshot.get("role_id") or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
         place_id = str(snapshot.get("place_id") or "").strip()
         room_id = str(snapshot.get("room_id") or "").strip()
@@ -380,6 +384,7 @@ def _extract_scene_signature_parts(snapshot: SceneSnapshot | Mapping[str, Any]) 
     else:
         signature = f"{place_id}|{room_id}|{mood_label}|{time_period}"
     return {
+        "world_id": world_id,
         "role_id": role_id,
         "place_id": place_id,
         "room_id": room_id,

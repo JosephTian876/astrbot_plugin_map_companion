@@ -1371,21 +1371,15 @@ class SceneArtBackendsMixin:
         target_place = (
             await asyncio.to_thread(self.service.storage.get_place, world.world_id, place_id)
             if place_id
-            else None
-        ) or current_place
+            else current_place
+        )
+        if target_place is None:
+            return {"ok": False, "code": "place_unavailable", "message": "目标地点已变更。"}
         snap = await self.service._build_snapshot_async(
             world=world, presence=presence, place=target_place, scope_kind=eff_scope
         )
         sig_parts = _extract_scene_signature_parts(snap)
-        cache_key = _scene_cache_key(
-            rid,
-            target_place.place_id,
-            snap.solar_phase,
-            sig_parts["weather_code"],
-            room_id=sig_parts["room_id"],
-            mood_label=sig_parts["mood_label"],
-            transit_bucket=sig_parts["transit_bucket"],
-        )
+        cache_key = self._scene_file_key(sig_parts)
         caps = self.get_scene_art_capabilities(snap)
         base_found = self._load_scene_edit_base_bytes(cache_key, base_cache_key=base_cache_key)
         if base_found is None:

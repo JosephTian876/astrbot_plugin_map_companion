@@ -28,6 +28,7 @@ from .common import (
     ImageOps,
     IndoorSpace,
     MapCompanionService,
+    MediaTarget,
     PLUGIN_ID,
     PlaceNode,
     SceneSnapshot,
@@ -108,6 +109,22 @@ class SceneArtProvidersMixin:
                 return path, mime
         return None
 
+    def _scene_file_key(self, parts: Mapping[str, str]) -> str:
+        base = _scene_cache_key(
+            parts["role_id"], parts["place_id"], parts["solar_phase"], parts["weather_code"],
+            room_id=parts["room_id"], mood_label=parts["mood_label"], transit_bucket=parts["transit_bucket"],
+        )
+        owner = self.service.private_owner(parts["role_id"])
+        tag = hashlib.sha256(f'{owner}|{parts["world_id"]}'.encode()).hexdigest()[:16]
+        return f"{base}_{tag}"
+
+    def _media_kind(self, base_dir: Path) -> str:
+        if base_dir == self.scene_art_dir:
+            return "scene"
+        if base_dir == self.photo_pins_dir:
+            return "photo"
+        return ""
+
     def _write_image_by_key(
         self,
         base_dir: Path,
@@ -115,6 +132,8 @@ class SceneArtProvidersMixin:
         payload: bytes,
         *,
         meta: dict[str, Any] | None = None,
+        media_target: MediaTarget | None = None,
+        pin_id: str = "",
     ) -> tuple[str, str, str]:
         if not _SAFE_KEY_RE.fullmatch(str(key or "")):
             raise ValueError("非法图片标识")
@@ -124,6 +143,11 @@ class SceneArtProvidersMixin:
         if detected is None:
             raise ValueError("仅支持 PNG、JPEG 或 WebP 格式图片（已校验文件头魔数）。")
         mime, ext = detected
+        kind = self._media_kind(base_dir)
+        digest = hashlib.sha256(payload).hexdigest()
+        if kind:
+            audience = media_target or MediaTarget.resolve(self.service)
+            self.service.storage.register_media_file(kind, key, audience, digest, pin_id=pin_id)
         for old_ext, _ in _IMAGE_EXTS:
             old_path = self._safe_file(base_dir, f"{key}.{old_ext}")
             if old_ext != ext and old_path.exists():
@@ -132,10 +156,13 @@ class SceneArtProvidersMixin:
                 except OSError:
                     pass
         target = self._safe_file(base_dir, f"{key}.{ext}")
-        tmp = self._safe_file(base_dir, f"{key}.{ext}.tmp")
-        tmp.write_bytes(payload)
-        tmp.replace(target)
-        etag = hashlib.sha256(payload).hexdigest()[:16]
+        tmp = self._safe_file(base_dir, f"{key}.{uuid4().hex}.tmp")
+        try:
+            tmp.write_bytes(payload)
+            tmp.replace(target)
+        finally:
+            tmp.unlink(missing_ok=True)
+        etag = digest[:16]
         if meta is not None:
             doc = {**meta, "etag": etag, "mime_type": mime, "size_bytes": len(payload), "updated_at": utc_now_iso()}
             self._safe_file(base_dir, f"{key}.meta.json").write_text(
@@ -143,7 +170,17 @@ class SceneArtProvidersMixin:
             )
         return mime, ext, etag
 
-    def _read_image_by_key(self, base_dir: Path, key: str) -> tuple[bytes, str, str] | None:
+    def _read_image_by_key(
+        self, base_dir: Path, key: str, *, role_id: str = "", world_id: str = "", public: bool = False,
+    ) -> tuple[bytes, str, str] | None:
+        kind = self._media_kind(base_dir)
+        expected = ""
+        if kind:
+            expected = self.service.storage.authorize_media_file(
+                kind, key, role_id=role_id, world_id=world_id, public=public,
+            )
+            if not expected:
+                return None
         found = self._find_image_by_key(base_dir, key)
         if found is None:
             return None
@@ -157,8 +194,10 @@ class SceneArtProvidersMixin:
         detected = detect_avatar_image_format(raw)
         if detected is None:
             return None
-        etag = hashlib.sha256(raw).hexdigest()[:16]
-        return raw, (detected[0] or fallback_mime), etag
+        digest = hashlib.sha256(raw).hexdigest()
+        if expected and digest != expected:
+            return None
+        return raw, (detected[0] or fallback_mime), digest[:16]
 
     # ---------------------------------------------- Backend Discovery & Status
     def _has_custom_openai_image_api(self) -> bool:
@@ -996,15 +1035,11 @@ class SceneArtProvidersMixin:
         has_base_art: bool | None = None
         if snapshot is not None:
             sig_parts = _extract_scene_signature_parts(snapshot)
-            ck = _scene_cache_key(
-                sig_parts["role_id"],
-                sig_parts["place_id"],
-                sig_parts["solar_phase"],
-                sig_parts["weather_code"],
-                room_id=sig_parts["room_id"],
-                mood_label=sig_parts["mood_label"],
+            ck = self._scene_file_key(sig_parts)
+            has_base_art = bool(
+                self.service.storage.authorize_media_file("scene", ck)
+                and self._find_image_by_key(self.scene_art_dir, ck)
             )
-            has_base_art = self._find_image_by_key(self.scene_art_dir, ck) is not None
 
         if not providers:
             edit_reason = "当前未检测到已启用的生图后端，请先配置陪伴生图、NAI 绘图或自定义生图接口。"
@@ -1046,15 +1081,7 @@ class SceneArtProvidersMixin:
         include_data_url: bool = False,
     ) -> dict[str, Any]:
         sig_parts = _extract_scene_signature_parts(snapshot)
-        cache_key = _scene_cache_key(
-            sig_parts["role_id"],
-            sig_parts["place_id"],
-            sig_parts["solar_phase"],
-            sig_parts["weather_code"],
-            room_id=sig_parts["room_id"],
-            mood_label=sig_parts["mood_label"],
-            transit_bucket=sig_parts["transit_bucket"],
-        )
+        cache_key = self._scene_file_key(sig_parts)
         backend_avail, backend_label = self.get_backend_availability()
         loaded = self._read_image_by_key(self.scene_art_dir, cache_key)
         if loaded is None:
@@ -1075,6 +1102,7 @@ class SceneArtProvidersMixin:
             }
 
         raw, mime, etag = loaded
+        media_target = MediaTarget.resolve(self.service, sig_parts["role_id"], sig_parts["world_id"])
         meta: dict[str, Any] = {}
         try:
             meta_path = self._safe_file(self.scene_art_dir, f"{cache_key}.meta.json")
@@ -1111,8 +1139,8 @@ class SceneArtProvidersMixin:
             "height": img_h,
             "etag": etag,
             "mime_type": mime,
-            "image_url": f"./api/scene/art/{cache_key}?v={etag}",
-            "immutable_image_url": f"./api/scene/art/{art_key}?v={etag}" if art_key else f"./api/scene/art/{cache_key}?v={etag}",
+            "image_url": media_target.link(f"./api/scene/art/{cache_key}", etag),
+            "immutable_image_url": media_target.link(f"./api/scene/art/{art_key or cache_key}", etag),
             "backend_available": backend_avail,
             "backend_label": str(meta.get("backend") or backend_label),
             "generated_at": str(meta.get("updated_at") or ""),
@@ -1141,11 +1169,11 @@ class SceneArtProvidersMixin:
             include_data_url=include_data_url,
         )
 
-    def get_scene_art_bytes(self, cache_key: str) -> tuple[bytes, str, str] | None:
-        return self._read_image_by_key(self.scene_art_dir, cache_key)
+    def get_scene_art_bytes(self, cache_key: str, **scope: Any) -> tuple[bytes, str, str] | None:
+        return self._read_image_by_key(self.scene_art_dir, cache_key, **scope)
 
-    def get_scene_art_data_url(self, cache_key: str) -> dict[str, Any] | None:
-        loaded = self._read_image_by_key(self.scene_art_dir, cache_key)
+    def get_scene_art_data_url(self, cache_key: str, **scope: Any) -> dict[str, Any] | None:
+        loaded = self._read_image_by_key(self.scene_art_dir, cache_key, **scope)
         if loaded is None:
             return None
         raw, mime, etag = loaded

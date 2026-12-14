@@ -441,6 +441,48 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         self.assertEqual(j_hl["reason"], "headless")
 
     # ------------------------------------ Deliverable 4: Travel Journal Album
+    async def test_private_photo_and_scene_bytes_require_a_current_link_before_cache_validation(self) -> None:
+        svc = self.svc
+        role, world, _, place = svc.resolve_active_context()
+        _, other_world, _, _ = svc.resolve_active_context("another_role")
+        svc.attach_hooks(memory_target_fn=private_target("window_a"))
+        png = _make_png((70, 110, 200), size=(96, 64))
+        created = self.art_bridge.save_uploaded_photo_pin(
+            raw_bytes=png, filename="test.png", role_id=role, place_id=place.place_id,
+        )
+        pin = created["pin"]
+        photo_url = pin["thumb_ref"].removeprefix(".")
+        photo_data = photo_url.replace("/photos/image/", "/photos/data/")
+        self.art_bridge._write_image_by_key(self.art_bridge.scene_art_dir, "scene_test", png)
+        scene_url = "/api/scene/art/scene_test"
+        scene_data = "/api/scene/art-data/scene_test"
+        etags = {}
+        for url in (photo_url, photo_data, scene_url, scene_data):
+            reply = await self.client.get(url)
+            assert reply.status == 200, url
+            assert "no-store" in reply.headers["Cache-Control"]
+            await reply.read()
+            etag = reply.headers.get("ETag")
+            if etag:
+                etags[url] = etag
+                hit = await self.client.get(url, headers={"If-None-Match": etag})
+                assert hit.status == 304 and "no-store" in hit.headers["Cache-Control"]
+            sep = "&" if "?" in url else "?"
+            assert (await self.client.get(url + sep + "scope=group")).status in (403, 404)
+        assert len(etags) == 2
+        wrong_photo = photo_url.split("?")[0] + "?role_id=another_role&world_id=" + other_world.world_id
+        assert (await self.client.get(wrong_photo)).status == 404
+        for target in (private_target("window_b"), lambda **kw: {}):
+            svc.attach_hooks(memory_target_fn=target)
+            for url in (photo_url, photo_data, scene_url, scene_data):
+                reply = await self.client.get(url, headers={"If-None-Match": etags.get(url, "*")})
+                assert reply.status == 404 and "no-store" in reply.headers["Cache-Control"]
+        svc.attach_hooks(memory_target_fn=private_target("window_a"))
+        result = await self.client.post("/api/photos/delete", json={"pin_id": pin["pin_id"]})
+        assert result.status == 200
+        assert (await self.client.get(photo_url, headers={"If-None-Match": etags[photo_url]})).status == 404
+        assert (await self.client.get(photo_data)).status == 404
+
     async def test_private_media_events_replay_and_album_mutations_are_scoped(self) -> None:
         svc = self.svc
         role, world, _, place = svc.resolve_active_context()

@@ -285,6 +285,18 @@ CREATE TABLE IF NOT EXISTS photo_pins (
 );
 CREATE INDEX IF NOT EXISTS idx_photo_pins_world_place ON photo_pins(world_id, place_id, taken_at DESC);
 
+CREATE TABLE IF NOT EXISTS private_media_files (
+    kind TEXT NOT NULL,
+    media_key TEXT NOT NULL,
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    pin_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (kind, media_key)
+);
+CREATE INDEX IF NOT EXISTS idx_media_files_pin ON private_media_files(pin_id);
+
 CREATE TABLE IF NOT EXISTS place_memories (
     owner_key TEXT NOT NULL DEFAULT '',
     memory_id TEXT PRIMARY KEY,
@@ -2197,6 +2209,51 @@ class MapStorage:
             for r in rows
         ]
 
+    def media_file(self, kind: str, key: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM private_media_files WHERE kind=? AND media_key=?", (kind, key),
+            ).fetchone()
+
+    def register_media_file(self, kind: str, key: str, target: Any, digest: str, *, pin_id: str = "") -> None:
+        with self._lock:
+            if self.private_owner(target.role_id) != target.owner:
+                raise ValueError("当前窗口身份已变更。")
+            cur = self._conn.execute(
+                """INSERT INTO private_media_files(kind, media_key, owner_key, role_id, world_id, digest, pin_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(kind,media_key) DO UPDATE SET digest=excluded.digest, pin_id=excluded.pin_id
+                WHERE private_media_files.owner_key=excluded.owner_key AND private_media_files.role_id=excluded.role_id
+                    AND private_media_files.world_id=excluded.world_id""",
+                (kind, key, target.owner, target.role_id, target.world_id, digest, pin_id),
+            )
+            if not cur.rowcount:
+                raise ValueError("无法替换其他窗口的作品。")
+
+    def authorize_media_file(
+        self, kind: str, key: str, *, role_id: str = "", world_id: str = "", public: bool = False,
+    ) -> str | None:
+        """Return the expected content hash only for an authorized live link."""
+        with self._lock:
+            row = self.media_file(kind, key)
+            if not row or (role_id and row["role_id"] != role_id) or (world_id and row["world_id"] != world_id):
+                return None
+            world = self.get_world(row["world_id"])
+            if not world or world.role_id != row["role_id"]:
+                return None
+            owner = self.private_owner(row["role_id"])
+            if row["pin_id"]:
+                pin = self._conn.execute(
+                    """SELECT visibility FROM photo_pins
+                    WHERE pin_id=? AND role_id=? AND world_id=? AND owner_key=?""",
+                    (row["pin_id"], row["role_id"], row["world_id"], row["owner_key"]),
+                ).fetchone()
+                if not pin:
+                    return None
+                if pin["visibility"] == "public":
+                    return row["digest"]
+            return row["digest"] if not public and row["owner_key"] == owner else None
+
     # -------------------------------------------------------------- Photo Pins
     def add_photo_pin(self, pin: PhotoPin) -> PhotoPin:
         owner = self._require_owner(pin.role_id)
@@ -2282,6 +2339,8 @@ class MapStorage:
                 "DELETE FROM photo_pins WHERE pin_id=? AND owner_key=? AND role_id=? AND world_id=?",
                 (pin_id, self.private_owner(role_id), role_id, world_id),
             )
+            if result.rowcount:
+                self._conn.execute("DELETE FROM private_media_files WHERE pin_id=?", (pin_id,))
         return bool(result.rowcount)
 
     # ---------------------------------------------------------- Place Memories

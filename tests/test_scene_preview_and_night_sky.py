@@ -262,15 +262,10 @@ async def test_async_preview_and_media_routes_offload_pil_off_event_loop(tmp_pat
 
             # get_scene_art_info_async(include_data_url=True) offloads PIL & shares LRU cache with get_scene_art_data_url.
             snap_art, _ = _make_snapshot(solar_phase="night", condition="晴", temp_c=5.0)
-            info_cache_key = scene_common._scene_cache_key(
-                snap_art.role_id,
-                snap_art.place_id,
-                snap_art.solar_phase,
-                "clear",
-                room_id="",
-                mood_label=snap_art.mood_label,
-                transit_bucket="",
-            )
+            from dataclasses import replace
+            rid, world, _, _ = svc.resolve_active_context()
+            snap_art = replace(snap_art, role_id=rid, world_id=world.world_id)
+            info_cache_key = bridge._scene_file_key(scene_common._extract_scene_signature_parts(snap_art))
             bridge._write_image_by_key(bridge.scene_art_dir, info_cache_key, big_png, meta={"backend": "test"})
             tids_before_info = len(pil_tids)
             info_out = await bridge.get_scene_art_info_async(snap_art, include_data_url=True)

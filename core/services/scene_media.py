@@ -712,7 +712,7 @@ class SceneMediaService(SceneSightMixin):
         }
 
     @role_scoped
-    def pin_photo(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def pin_photo(self, payload: Mapping[str, Any], *, local_pin_id: str = "") -> dict[str, Any]:
         rid, world, presence, place = self.resolve_active_context(payload.get("role_id"), payload.get("world_id"))
         explicit_place_id = str(payload.get("place_id") or "").strip()
         target_place = (
@@ -798,7 +798,7 @@ class SceneMediaService(SceneSightMixin):
             return {"pin": dup_dict, "deduplicated": True}
 
         pin = PhotoPin(
-            pin_id=new_id("pin"),
+            pin_id=local_pin_id or new_id("pin"),
             role_id=rid,
             world_id=world.world_id,
             place_id=place_id,

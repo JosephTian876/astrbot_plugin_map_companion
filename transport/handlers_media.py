@@ -75,7 +75,19 @@ def _private_media(handler):
 
 def _image_result(req: NeutralRequest, loaded: Any, cache_control: str) -> HttpResult:
     raw, mime_type, etag = loaded[0], loaded[1], loaded[2]
-    return cached_binary(req, raw, mime_type, f'"{etag}"', cache_control=cache_control)
+    result = cached_binary(req, raw, mime_type, f'"{etag}"', cache_control=cache_control)
+    result.headers["Cache-Control"] = cache_control
+    return result
+
+
+def _image_scope(ctx: RouterContext, req: NeutralRequest) -> dict[str, Any]:
+    rid = ctx.service.resolve_canonical_role_id(req.q("role_id") or None)
+    presence = ctx.service.storage.get_presence(rid)
+    return {
+        "role_id": rid,
+        "world_id": req.q("world_id") or (presence.world_id if presence else ""),
+        "public": req.qs("scope", "private").strip().lower() != "private",
+    }
 
 
 def _upload_filename(req: NeutralRequest, upload: Upload, default: str) -> Any:
@@ -262,7 +274,9 @@ async def h_album_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
                     for entry in entries:
                         ck = str(entry.get("art_key") or entry.get("cache_key") or "").strip()
                         if ck:
-                            loaded = bridge.get_scene_art_data_url(ck)
+                            loaded = bridge.get_scene_art_data_url(
+                                ck, role_id=entry.get("role_id", ""), world_id=entry.get("world_id", ""),
+                            )
                             if isinstance(loaded, dict) and loaded.get("data_url"):
                                 entry["data_url"] = loaded["data_url"]
 
@@ -546,16 +560,16 @@ async def h_art_job_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 @route_handler("scene_art_image")
 @_private_media
 async def h_scene_art_image(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    loaded = await asyncio.to_thread(ctx.scene_art_bridge.get_scene_art_bytes, req.param("cache_key"))
+    loaded = await asyncio.to_thread(ctx.scene_art_bridge.get_scene_art_bytes, req.param("cache_key"), **_image_scope(ctx, req))
     if loaded is None:
         return err("未找到该场景画作缓存", 404)
-    return _image_result(req, loaded, "public, max-age=3600")
+    return _image_result(req, loaded, _NO_STORE)
 
 
 @route_handler("scene_art_data")
 @_private_media
 async def h_scene_art_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    data = await asyncio.to_thread(ctx.scene_art_bridge.get_scene_art_data_url, req.param("cache_key"))
+    data = await asyncio.to_thread(ctx.scene_art_bridge.get_scene_art_data_url, req.param("cache_key"), **_image_scope(ctx, req))
     if data is None:
         return err("未找到该场景画作缓存", 404)
     return ok(data)
@@ -603,10 +617,15 @@ async def h_photos_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
                         pk = str(item.get("photo_key") or "").strip()
                         ck = str(item.get("art_key") or item.get("cache_key") or "").strip()
                         loaded = None
+                        scope = {
+                            "role_id": item.get("role_id") or req.q("role_id") or "",
+                            "world_id": res.get("world_id") or "",
+                            "public": req.qs("scope", "private").strip().lower() != "private",
+                        }
                         if pk:
-                            loaded = bridge.get_photo_pin_data_url(pk)
+                            loaded = bridge.get_photo_pin_data_url(pk, **scope)
                         elif ck:
-                            loaded = bridge.get_scene_art_data_url(ck)
+                            loaded = bridge.get_scene_art_data_url(ck, **scope)
                         if isinstance(loaded, dict) and loaded.get("data_url"):
                             item["data_url"] = loaded["data_url"]
 
@@ -673,18 +692,18 @@ async def h_photos_sync_companion(ctx: RouterContext, req: NeutralRequest) -> Ht
 
 @route_handler("photo_pin_image")
 async def h_photo_pin_image(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    loaded = await asyncio.to_thread(ctx.scene_art_bridge.get_photo_pin_bytes, req.param("photo_key"))
+    loaded = await asyncio.to_thread(ctx.scene_art_bridge.get_photo_pin_bytes, req.param("photo_key"), **_image_scope(ctx, req))
     if loaded is None:
-        return err("未找到该地点照片", 404)
-    return _image_result(req, loaded, "public, max-age=3600")
+        return err("未找到该地点照片", 404, headers={"Cache-Control": _NO_STORE})
+    return _image_result(req, loaded, _NO_STORE)
 
 
 @route_handler("photo_pin_data")
 async def h_photo_pin_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    data = await asyncio.to_thread(ctx.scene_art_bridge.get_photo_pin_data_url, req.param("photo_key"))
+    data = await asyncio.to_thread(ctx.scene_art_bridge.get_photo_pin_data_url, req.param("photo_key"), **_image_scope(ctx, req))
     if data is None:
-        return err("未找到该地点照片", 404)
-    return ok(data)
+        return err("未找到该地点照片", 404, headers={"Cache-Control": _NO_STORE})
+    return json_result({"status": "ok", "data": data}, headers={"Cache-Control": _NO_STORE})
 
 
 # --------------------------------------------------------------------------- World templates / snapshots

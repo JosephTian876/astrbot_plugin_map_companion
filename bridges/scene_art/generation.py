@@ -28,6 +28,7 @@ from .common import (
     ImageOps,
     IndoorSpace,
     MapCompanionService,
+    MediaTarget,
     PLUGIN_ID,
     PlaceNode,
     SceneSnapshot,
@@ -146,21 +147,16 @@ class SceneArtGenerationMixin:
         target_place = (
             await asyncio.to_thread(self.service.storage.get_place, world.world_id, place_id)
             if place_id
-            else None
-        ) or current_place
+            else current_place
+        )
+        if target_place is None:
+            return {"ok": False, "code": "place_unavailable", "message": "目标地点已变更。"}
         snap = await self.service._build_snapshot_async(
             world=world, presence=presence, place=target_place, scope_kind=eff_scope
         )
         sig_parts = _extract_scene_signature_parts(snap)
-        cache_key = _scene_cache_key(
-            rid,
-            target_place.place_id,
-            snap.solar_phase,
-            sig_parts["weather_code"],
-            room_id=sig_parts["room_id"],
-            mood_label=sig_parts["mood_label"],
-            transit_bucket=sig_parts["transit_bucket"],
-        )
+        cache_key = self._scene_file_key(sig_parts)
+        media_target = MediaTarget.resolve(self.service, rid, world.world_id)
 
         if not force and not clean_custom_note and not clean_prompt_override and eff_mode != "edit" and eff_prompt_mode == "blend_scene":
             existing = await self.get_scene_art_info_async(snap, include_data_url=True)
@@ -480,17 +476,17 @@ class SceneArtGenerationMixin:
             self.scene_art_dir,
             art_key,
             raw_bytes,
-            meta=common_meta,
+            meta=common_meta, media_target=media_target,
         )
         # Keep {cache_key} purely as the current-stage pointer!
         self._write_image_by_key(
             self.scene_art_dir,
             cache_key,
             raw_bytes,
-            meta=common_meta,
+            meta=common_meta, media_target=media_target,
         )
         saved_image_path = self._safe_file(self.scene_art_dir, f"{art_key}.{saved_ext}")
-        immutable_art_url = f"./api/scene/art/{art_key}?v={saved_etag}"
+        immutable_art_url = media_target.link(f"./api/scene/art/{art_key}", saved_etag)
         art_info = await self.get_scene_art_info_async(snap, include_data_url=True)
         art_info["art_key"] = art_key
         art_info["immutable_image_url"] = immutable_art_url
@@ -700,7 +696,7 @@ class SceneArtGenerationMixin:
             transit_info = presence.transit if (is_en_route and isinstance(presence.transit, Mapping)) else {}
             pin_out = await asyncio.to_thread(
                 self._create_photo_pin_from_bytes,
-                raw=raw_bytes,
+                raw=raw_bytes, media_target=media_target,
                 role_id=rid,
                 place_id=target_place.place_id,
                 caption=factual_cap,
