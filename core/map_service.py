@@ -575,6 +575,41 @@ class MapCompanionService(
             return dict(data)
         return public_event(event_type, data)
 
+    def event_filter(
+        self, *, role_id: str | None = None, world_id: str | None = None,
+    ) -> Callable[[Mapping[str, Any]], bool]:
+        """Bind an event stream to one verified owner context and one active world."""
+        primary = self._primary_role_id()
+        uid, bound_role = current_scope()
+        rid = str(role_id or bound_role or primary).strip()
+        position = self.storage.get_presence(rid)
+        wid = str(world_id or (position.world_id if position else "")).strip()
+        world = self.storage.get_world(wid) if wid else None
+        if not world or world.role_id != rid or (bound_role and bound_role != rid):
+            raise ValueError("当前角色或世界不可用，请刷新。")
+        primary_view = rid == primary and not uid and position and position.world_id == wid
+
+        def accepts(payload: Mapping[str, Any]) -> bool:
+            owner = str(payload.get("scope_user_id") or "").strip()
+            if owner and owner != uid:
+                return False
+            roles = {str(payload.get(key)) for key in ("scope_role_id", "role_id") if payload.get(key)}
+            worlds = {str(payload["world_id"])} if payload.get("world_id") else set()
+            for key in ("scene_snapshot", "presence", "world", "pin", "memory", "proposal", "indoor_space"):
+                item = payload.get(key)
+                if isinstance(item, Mapping):
+                    if item.get("role_id"):
+                        roles.add(str(item["role_id"]))
+                    if item.get("world_id"):
+                        worlds.add(str(item["world_id"]))
+            if (roles and roles != {rid}) or (worlds and worlds != {wid}):
+                return False
+            if uid and not owner:
+                return False
+            return bool(worlds or (roles and position and position.world_id == wid) or primary_view)
+
+        return accepts
+
     def subscribe_ws(self, callback: Callable[[str, dict[str, Any]], Awaitable[None]]) -> None:
         self._ws_subscribers.add(callback)
         if self._main_event_loop is None or self._main_event_loop.is_closed():
@@ -590,7 +625,7 @@ class MapCompanionService(
         """Publish an event immediately to all connected SSE subscribers (non-blocking, bounded)."""
         return self.sse_hub.publish(
             event_type,
-            data,
+            self._tag_event_scope(dict(data)),
             sanitizer=lambda ev, payload, sc: self.sanitize_event_for_scope(ev, payload, scope_kind=sc),
         )
 
@@ -1033,11 +1068,15 @@ class MapCompanionService(
         since_seq: int = 0,
         scope: str = "private",
         limit: int = 64,
+        role_id: str | None = None,
+        world_id: str | None = None,
+        server_boot_id: str = "",
     ) -> dict[str, Any]:
         """Poll bounded SSE ring buffer for Dashboard iframe near-real-time co-build updates."""
-        eff_scope = "group" if str(scope or "").strip().lower() == "group" else "private"
+        eff_scope = "private" if str(scope).strip().lower() == "private" else "group"
         return self.sse_hub.poll_events(
-            since_seq=since_seq,
+            since_seq=since_seq, server_boot_id=server_boot_id,
+            accepts=self.event_filter(role_id=role_id, world_id=world_id),
             scope_kind=eff_scope,
             sanitizer=lambda ev, payload, sc: self.sanitize_event_for_scope(ev, payload, scope_kind=sc),
             limit=limit,

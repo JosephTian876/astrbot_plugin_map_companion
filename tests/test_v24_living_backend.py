@@ -670,6 +670,7 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
         for i in range(40):
             hub.publish("presence_updated", {"seq": i})
         self.assertEqual(sub.queue.qsize(), 8)
+        self.assertTrue(sub.needs_sync)
         # Oldest items dropped, newest item retained!
         items = [sub.queue.get_nowait() for _ in range(8)]
         self.assertIn(b'"seq":39', items[-1])

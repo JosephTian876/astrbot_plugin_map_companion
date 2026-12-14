@@ -785,22 +785,27 @@ class MapWebServer:
 
     # ------------------------------------------------------------ Adapter-side: WS & SSE
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws_scope = "private" if request.query.get("scope", "private") == "private" else "group"
+        try:
+            accepts = await asyncio.to_thread(
+                self.service.event_filter, role_id=request.query.get("role_id"), world_id=request.query.get("world_id"),
+            )
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
         ws = web.WebSocketResponse(heartbeat=25.0)
         await ws.prepare(request)
-        ws_scope = (request.query.get("scope") or "private").strip().lower()
-        if ws_scope != "group":
-            ws_scope = "private"
 
         async def _push(event_type: str, data: dict[str, Any]) -> None:
-            if ws.closed:
+            if ws.closed or not accepts(data):
                 return
-            if ws_scope == "group":
-                sanitized = self.service.sanitize_event_for_scope(event_type, data, scope_kind="group")
-                if sanitized is None:
-                    return
-                await ws.send_json({"type": event_type, "data": sanitized})
-            else:
-                await ws.send_json({"type": event_type, "data": data})
+            visible = self.service.sanitize_event_for_scope(event_type, data, scope_kind=ws_scope)
+            if visible is None:
+                return
+            try:
+                await ws.send_json({"type": event_type, "data": visible})
+            except (asyncio.CancelledError, Exception):
+                await ws.close(code=1013, message=b"resync required")
+                raise
 
         self.service.subscribe_ws(_push)
         try:
@@ -835,9 +840,13 @@ class MapWebServer:
 
     async def _handle_events_stream(self, request: web.Request) -> web.StreamResponse:
         """Real-time SSE stream with Last-Event-ID ring-buffer replay, 25s heartbeats, and leak-free cleanup."""
-        sse_scope = (request.query.get("scope") or "private").strip().lower()
-        if sse_scope != "group":
-            sse_scope = "private"
+        sse_scope = "private" if request.query.get("scope", "private") == "private" else "group"
+        try:
+            accepts = await asyncio.to_thread(
+                self.service.event_filter, role_id=request.query.get("role_id"), world_id=request.query.get("world_id"),
+            )
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
 
         raw_last_id = (
             request.headers.get("Last-Event-ID")
@@ -865,15 +874,17 @@ class MapWebServer:
         )
         self._apply_cors_headers(request, resp, allowed_origin=allowed_origin)
         await resp.prepare(request)
-        sanitizer = getattr(self.service, "_sanitize_sse_event", None)
+        def sanitizer(event: str, payload: dict[str, Any], scope: str):
+            return self.service.sanitize_event_for_scope(event, payload, scope_kind=scope)
         # Subscribe BEFORE replaying so live frames published during replay are never lost.
-        sub = self.service.sse_hub.subscribe(scope_kind=sse_scope)
+        sub = self.service.sse_hub.subscribe(scope_kind=sse_scope, accepts=accepts)
         replay_frames, needs_sync, replayed_max_seq = self.service.sse_hub.replay_frames_with_max_seq(
             last_event_id,
             scope_kind=sse_scope,
-            sanitizer=sanitizer if callable(sanitizer) else None,
+            sanitizer=sanitizer, accepts=accepts,
+            server_boot_id=request.query.get("server_boot_id", ""),
         )
-        latest_seq = self.service.sse_hub.latest_seq
+        latest_seq = replayed_max_seq
         boot_id = getattr(self.service.sse_hub, "server_boot_id", "")
         try:
             await resp.write(
@@ -913,6 +924,14 @@ class MapWebServer:
                     continue
                 if frame is None:
                     break
+                if sub.needs_sync:
+                    sub.needs_sync = False
+                    replayed_max_seq = self.service.sse_hub.latest_seq
+                    await resp.write(format_sse_frame(
+                        "sync_required",
+                        {"reason": "subscriber_overflow", "server_boot_id": boot_id, "latest_seq": replayed_max_seq},
+                        event_id=replayed_max_seq,
+                    ))
                 if replayed_max_seq > 0:
                     ev_seq = extract_sse_frame_seq(frame)
                     if 0 < ev_seq <= replayed_max_seq:

@@ -1049,7 +1049,11 @@ class MapGatewayMount:
             return _json_error("陪伴地图 WebSocket 连接失败", 503, code="map_companion_unavailable")
 
         server_ws = web.WebSocketResponse(heartbeat=25.0, autoping=True, max_msg_size=4 * 1024 * 1024)
-        await server_ws.prepare(request)
+        try:
+            await server_ws.prepare(request)
+        except BaseException:
+            await upstream_ws.close()
+            raise
         self._active_websockets.add(server_ws)
 
         async def _pump(src: Any, dst: Any) -> None:
@@ -1064,13 +1068,11 @@ class MapGatewayMount:
         t_up = asyncio.create_task(_pump(server_ws, upstream_ws))
         t_down = asyncio.create_task(_pump(upstream_ws, server_ws))
         try:
-            done, pending = await asyncio.wait({t_up, t_down}, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            for task in done:
-                _ = task.exception() if not task.cancelled() else None
+            await asyncio.wait({t_up, t_down}, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            for task in (t_up, t_down):
+                task.cancel()
+            await asyncio.gather(t_up, t_down, return_exceptions=True)
             self._active_websockets.discard(server_ws)
             for ws_obj in (upstream_ws, server_ws):
                 if ws_obj is not None and not getattr(ws_obj, "closed", True):

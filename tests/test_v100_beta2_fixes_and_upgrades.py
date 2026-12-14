@@ -358,6 +358,39 @@ def test_authenticated_url_rfc3986_paths_and_queries(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_sse_reset_scope_worker_dispatch_and_bounded_poll(tmp_path: Path) -> None:
+    svc = _make_service(tmp_path)
+    try:
+        hub = svc.sse_hub
+        assert hub.replay_frames_with_max_seq(55) == ([], True, 0)
+        assert svc.poll_sse_events(since_seq=55)["sync_required"]
+        role, world, _, _ = svc.resolve_active_context()
+        other, foreign, _, _ = svc.resolve_active_context("other")
+        accepts = svc.event_filter(role_id=role, world_id=world.world_id)
+        sub = hub.subscribe(scope_kind="group", accepts=accepts)
+        await asyncio.to_thread(hub.publish, "presence_updated", {"role_id": other, "world_id": foreign.world_id})
+        await asyncio.to_thread(hub.publish, "photo_pin_updated", {"role_id": role, "world_id": world.world_id,
+                                                                   "caption": "never-public", "visibility": "private_pair"})
+        for number in range(3):
+            await asyncio.to_thread(hub.publish, "presence_updated", {
+                "world_id": world.world_id, "role_id": role,
+                "scene_snapshot": {"status_line": "never-public", "snapshot_id": str(number)},
+            })
+        visible = [await asyncio.wait_for(sub.queue.get(), 1) for _ in range(3)]
+        assert sub.queue.empty() and b"never-public" not in b"".join(visible)
+        replay, sync, head = hub.replay_frames_with_max_seq(1, scope_kind="group", accepts=accepts)
+        assert not sync and replay == visible and head == 5
+        assert hub.replay_frames_with_max_seq(1, server_boot_id="retired") == ([], True, 5)
+        page = svc.poll_sse_events(since_seq=1, scope="group", limit=1)
+        assert page["count"] == 1 and page["has_more"] and page["next_seq"] == 3
+        next_page = svc.poll_sse_events(since_seq=page["next_seq"], scope="group")
+        assert [entry["seq"] for entry in next_page["events"]] == [4, 5]
+        hub.unsubscribe(sub)
+    finally:
+        svc.close()
+
+
+@pytest.mark.asyncio
 async def test_contract_c_mobile_bundle_auth_ping_and_sse_replay(tmp_path: Path) -> None:
     svc = _make_service(tmp_path)
     ws = MapWebServer(service=svc, host="127.0.0.1", port=18765)

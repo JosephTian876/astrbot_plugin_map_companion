@@ -119,7 +119,13 @@ async def events_poll(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     except (TypeError, ValueError):
         limit = 64
     scope = str(req.q("scope") or "private").strip().lower()
-    return ok(ctx.service.poll_sse_events(since_seq=since_seq, scope=scope, limit=limit))
+    try:
+        return ok(await asyncio.to_thread(
+            ctx.service.poll_sse_events, since_seq=since_seq, scope=scope, limit=limit,
+            role_id=req.q("role_id"), world_id=req.q("world_id"), server_boot_id=req.qs("server_boot_id"),
+        ))
+    except ValueError as exc:
+        return err(str(exc), 400)
 
 
 # --------------------------------------------------------------- Core state (ETag + gzip)
