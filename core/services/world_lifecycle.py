@@ -295,7 +295,7 @@ class WorldLifecycleService(WorldEditingMixin):
         role_id = str(self.config.get("default_role_id") or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
         if self.storage.list_worlds():
             if self.storage.get_presence(role_id) is None:
-                worlds = self.storage.list_worlds(role_id) or self.storage.list_worlds()
+                worlds = self.storage.list_worlds(role_id)
                 if worlds:
                     self._ensure_presence_for_world(role_id, worlds[0])
             return
@@ -411,15 +411,21 @@ class WorldLifecycleService(WorldEditingMixin):
                         "current_lng": start_place.lng,
                     }
                 )
-                self.storage.upsert_presence(presence)
+                self.storage.activate_presence(presence)
         return world
 
-    def _ensure_presence_for_world(self, role_id: str, world: World) -> PresenceState:
+    def _ensure_presence_for_world(self, role_id: str, world: World, *, preview: bool = False) -> PresenceState:
+        if role_id != world.role_id:
+            raise ValueError("目标世界不属于当前角色。")
         presence = self.storage.get_presence(role_id)
-        places = self.storage.list_places(world.world_id)
-        if presence is not None and presence.world_id == world.world_id:
-            if any(p.place_id == presence.current_place_id for p in places):
+        if presence and presence.world_id == world.world_id:
+            if self.storage.get_place(world.world_id, presence.current_place_id):
                 return presence
+        else:
+            previous = self.storage.archived_presence(role_id, world.world_id)
+            if previous and self.storage.get_place(world.world_id, previous.current_place_id):
+                return previous if preview else self.storage.activate_presence(previous)
+        places = self.storage.list_places(world.world_id)
         first = places[0] if places else PlaceNode(
             place_id=f"{world.world_id}:origin",
             world_id=world.world_id,
@@ -427,7 +433,7 @@ class WorldLifecycleService(WorldEditingMixin):
             lat=world.default_center.get("lat", 31.2304),
             lng=world.default_center.get("lng", 121.4737),
         )
-        if not places:
+        if not places and not preview:
             self.storage.upsert_place(first)
         presence = PresenceState(
             role_id=role_id,
@@ -444,11 +450,11 @@ class WorldLifecycleService(WorldEditingMixin):
             current_lat=first.lat,
             current_lng=first.lng,
         )
-        return self.storage.upsert_presence(presence)
+        return presence if preview else self.storage.activate_presence(presence)
 
     def list_worlds(self, *, role_id: str | None = None) -> dict[str, Any]:
         return {
-            "worlds": [w.to_dict() for w in self.storage.list_worlds(role_id)],
+            "worlds": [w.to_dict() for w in self.storage.list_worlds(role_id or self._scoped_role_id() or self._primary_role_id())],
             "presets": self.worldpack_mgr.list_presets(),
         }
 
@@ -457,58 +463,36 @@ class WorldLifecycleService(WorldEditingMixin):
         world_id = str(payload.get("world_id") or "").strip()
         preset_id = str(payload.get("preset_id") or payload.get("template_id") or "").strip()
 
-        rollback_id = ""
-        try:
-            snap = capture_world_snapshot(
-                self,
-                role_id=role_id,
-                slot_kind="auto_pre_switch",
-                name=f"切换世界前自动回档点 ({world_id or preset_id})",
-            )
-            rollback_id = snap["snapshot_id"]
-        except Exception:
-            rollback_id = ""
+        def switch() -> tuple[World, str]:
+            with self.storage.transaction():
+                world = self.storage.get_world(world_id) if world_id else None
+                if world_id and (world is None or world.role_id != role_id):
+                    raise ValueError("目标世界已变更，请刷新后重新选择。")
+                bundle = None
+                if world is None and preset_id:
+                    existing = self.storage.get_world(preset_id)
+                    if existing and existing.role_id == role_id:
+                        world = existing
+                    else:
+                        bundle = self.worldpack_mgr.load_preset(preset_id)
+                        if existing:
+                            bundle = namespace_bundle_for_role(bundle, role_id)
+                            world = self.storage.get_world(bundle.world.world_id)
+                if world is None and bundle is None:
+                    raise ValueError("请选择已有世界或有效模板。")
+                rollback_id = ""
+                if self.storage.get_presence(role_id):
+                    rollback_id = capture_world_snapshot(
+                        self, role_id=role_id, slot_kind="auto_pre_switch", name="切换世界前自动回档点",
+                    )["snapshot_id"]
+                if world is None:
+                    world = self._install_bundle(bundle, activate_role_id=role_id)
+                else:
+                    self._ensure_presence_for_world(role_id, world)
+                self.storage.save_setting("world_customized", True)
+                return world, rollback_id
 
-        world: World | None = self.storage.get_world(world_id) if world_id else None
-        if world is None and preset_id:
-            world = self.storage.get_world(preset_id)
-            if world is None:
-                bundle = self.worldpack_mgr.load_preset(preset_id)
-                world = self._install_bundle(bundle, activate_role_id=role_id)
-        elif world is None and world_id:
-            # Try loading as preset if not yet imported
-            bundle = self.worldpack_mgr.load_preset(world_id)
-            world = self._install_bundle(bundle, activate_role_id=role_id)
-
-        if world is None:
-            raise ValueError("Specify a valid world_id or preset_id")
-
-        self._ensure_presence_for_world(role_id, world)
-        self.storage.save_setting("world_customized", True)
-        # Align presence to this world
-        presence = self.storage.get_presence(role_id)
-        if presence is None or presence.world_id != world.world_id:
-            places = self.storage.list_places(world.world_id)
-            first = places[0]
-            indoor = self.storage.get_indoor_space(first.indoor_space_id) if first.indoor_space_id else None
-            default_room = indoor.rooms[0].room_id if (indoor and indoor.rooms) else None
-            presence = self.storage.upsert_presence(
-                PresenceState(
-                    role_id=role_id,
-                    world_id=world.world_id,
-                    current_place_id=first.place_id,
-                    room_id=default_room,
-                    state="staying",
-                    presence_mode="observing",
-                    co_present=False,
-                    mood="calm",
-                    mood_label="平静",
-                    activity=f"抵达{first.name}",
-                    status_line=first.summary or f"现在来到了{world.name}的{first.name}。",
-                    current_lat=first.lat,
-                    current_lng=first.lng,
-                )
-            )
+        world, rollback_id = await asyncio.to_thread(switch)
         scope = self._normalize_scope(payload)
         boot = await self.get_bootstrap(role_id=role_id, world_id=world.world_id, scope=scope)
         self._schedule_broadcast("scene_update", {"scene_snapshot": boot["scene_snapshot"], "world_id": world.world_id})
@@ -538,11 +522,15 @@ class WorldLifecycleService(WorldEditingMixin):
             }
         )
         with self.storage.transaction():
+            if self.storage.get_world(world.world_id):
+                raise ValueError("已存在同名世界编号，请新建副本。")
             self.storage.upsert_world(world)
             raw_places = payload.get("places") or []
             if isinstance(raw_places, list) and raw_places:
                 for item in raw_places:
                     if isinstance(item, Mapping):
+                        if item.get("world_id") and item["world_id"] != world.world_id:
+                            raise ValueError("新建地标与目标世界不匹配。")
                         self.storage.upsert_place(PlaceNode.from_dict(item, default_world_id=world.world_id))
             else:
                 default_place = PlaceNode(

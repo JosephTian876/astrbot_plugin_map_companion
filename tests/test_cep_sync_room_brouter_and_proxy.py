@@ -379,9 +379,10 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
 
             assert bridge.try_register(host_api=host) is True
 
-            # 1. Orphan presence row retired; only canonical map role_id "role_pianist" remains!
+            # 1. Only the canonical role is active. Preserve orphaned data for owner review.
             presences = svc.storage.list_presences()
             assert [p.role_id for p in presences] == ["role_pianist"]
+            assert svc.storage.get_presence(pc_role_id).current_place_id == apt.place_id
 
             # 2. Bidirectional role_id mapping resolves role_pianist <-> role-1000000001-...
             assert bridge.resolve_host_role_id("role_pianist") == pc_role_id

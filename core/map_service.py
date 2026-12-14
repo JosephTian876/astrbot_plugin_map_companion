@@ -926,17 +926,7 @@ class MapCompanionService(
         if aliases.get(alias_clean) != canon_clean:
             aliases[alias_clean] = canon_clean
             self.storage.save_setting(self._ROLE_ALIASES_SETTING_KEY, aliases)
-        # Retire stale duplicate orphan presence_state row for the aliased host role_id
-        # (ONLY when alias_clean owns zero dedicated worlds and canonical_rid already has presence).
-        try:
-            if (
-                not self.storage.list_worlds(alias_clean)
-                and self.storage.get_presence(alias_clean) is not None
-                and self.storage.get_presence(canon_clean) is not None
-            ):
-                self.storage.delete_presence(alias_clean)
-        except Exception as exc:
-            diagnostics.logger.debug("Orphan presence cleanup skipped for %s -> %s: %s", alias_clean, canon_clean, type(exc).__name__)
+        # Orphaned legacy positions remain available for owner review.
 
     def resolve_alias_for_canonical_role(self, canonical_rid: str | None) -> str:
         """Reverse-lookup persisted ``role_aliases``: map world ``role_id`` -> host PC ``role_id``."""
@@ -957,7 +947,7 @@ class MapCompanionService(
     ) -> str:
         """Resolve a requested ``role_id`` onto its canonical presence row.
 
-        * empty / WebUI default role -> primary role (or the explicit world's owner);
+        * empty / WebUI default role -> primary role;
         * the connected companion's own ``role-<hash>`` (or a single-owner opaque
           ``role-<hex>`` alias before any second role exists) -> primary role,
           bound once in ``role_aliases`` so subsequent distinct roles never collapse;
@@ -967,19 +957,7 @@ class MapCompanionService(
         default_rid = self._primary_role_id()
         req_rid = str(role_id or "").strip()
         if not req_rid or req_rid == default_rid:
-            if world_id:
-                target_world = self.storage.get_world(world_id)
-                if target_world is not None and target_world.role_id:
-                    return target_world.role_id
             return default_rid
-
-        if world_id:
-            target_world = self.storage.get_world(world_id)
-            if target_world is not None and target_world.role_id:
-                if target_world.role_id == req_rid:
-                    return req_rid
-                if not self.storage.list_worlds(req_rid):
-                    return target_world.role_id
 
         # Dedicated worlds keep independent multi-role presence isolation
         if self.storage.list_worlds(req_rid):
@@ -1061,18 +1039,16 @@ class MapCompanionService(
         world: World | None = None
         if world_id:
             world = self.storage.get_world(world_id)
-        if world is None and presence is not None:
+            if world is None or world.role_id != rid:
+                raise ValueError("目标世界已变更，请刷新后重新选择。")
+        elif presence is not None:
             world = self.storage.get_world(presence.world_id)
+            if world and world.role_id != rid:
+                world = None
         if world is None:
             worlds = self.storage.list_worlds(rid)
-            if not worlds and not is_primary:
-                world = self._bootstrap_world_for_role(rid)
-            else:
-                worlds = worlds or self.storage.list_worlds()
-                world = worlds[0] if worlds else None
-        if world is None:
-            self._ensure_bootstrapped_default()
-            world = self.storage.list_worlds()[0]
+            world = worlds[0] if worlds else self._bootstrap_world_for_role(rid)
+        preview = bool(world_id and (presence is None or presence.world_id != world.world_id))
 
         # Dynamically reflect the connected companion's real name on the primary role's placeholder world
         if is_primary and (not world.role_name or world.role_name == DEFAULT_ROLE_NAME):
@@ -1080,11 +1056,18 @@ class MapCompanionService(
             if profile["connected"] and profile["role_name"]:
                 world = replace(world, role_name=profile["role_name"])
 
-        presence = self._ensure_presence_for_world(rid, world)
+        presence = self._ensure_presence_for_world(rid, world, preview=preview)
+        if preview:
+            place = self.storage.get_place(world.world_id, presence.current_place_id)
+            if place is None:
+                raise ValueError("预览世界中没有可用的地点。")
+            return rid, world, presence, place
         # Advance live commute if needed (serialized across threads to prevent duplicate arrivals)
         if auto_advance_commute and presence.state == "commuting":
             with self._arrival_sync_lock:
                 fresh_p = self.storage.get_presence(rid) or presence
+                if fresh_p.world_id != world.world_id:
+                    raise ValueError("当前世界已切换，请刷新后重试。")
                 if fresh_p.state == "commuting" and fresh_p.transit:
                     updated, arrived = PresenceFSM.advance_commute(fresh_p)
                     if arrived:

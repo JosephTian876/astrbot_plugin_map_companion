@@ -124,6 +124,7 @@ def capture_world_snapshot(
     rid, world, presence, cur_place = service.resolve_active_context(
         role_id=role_id,
         world_id=world_id,
+        auto_advance_commute=False,
     )
     clean_kind = str(slot_kind or "manual").strip().lower()[:40] or "manual"
     bundle_dict = _serialize_active_world_bundle(service, world)
@@ -268,7 +269,7 @@ async def restore_world_snapshot(
                         "world_id": world.world_id,
                     }
                 )
-                service.storage.upsert_presence(restored_presence)
+                service.storage.activate_presence(restored_presence)
             else:
                 restored_presence = service._ensure_presence_for_world(snap["role_id"], world)
 
@@ -484,7 +485,7 @@ async def apply_world_template_safe(service: Any, payload: Mapping[str, Any]) ->
                 )
                 active_wid = prev_world.world_id
                 if move_character and first_pl is not None:
-                    service.storage.upsert_presence(PresenceState.from_dict(init_pres))
+                    service.storage.activate_presence(PresenceState.from_dict(init_pres))
                     active_wid = cloned.world.world_id
                     if payload.get("sync_theme", False) and cloned.world.theme_id:
                         service.config["ui_theme"] = cloned.world.theme_id

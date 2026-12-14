@@ -192,7 +192,7 @@ def test_upsert_place_syncs_staying_presence_edges_and_calibrate(tmp_path: Path)
                 waypoints=[[31.2304, 121.4737], [31.24, 121.49]],
             )
         )
-        svc.storage.upsert_presence(
+        svc.storage.activate_presence(
             PresenceState(
                 role_id="companion",
                 world_id="w_test",

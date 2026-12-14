@@ -151,7 +151,7 @@ def _seed_european_city_world(svc: MapCompanionService, *, role_id: str = "role_
         current_lng=home_place.lng,
         activity="在客厅看窗外",
     )
-    svc.storage.upsert_presence(presence)
+    svc.storage.activate_presence(presence)
     return world, home_place, cafe_place, home_space
 
 

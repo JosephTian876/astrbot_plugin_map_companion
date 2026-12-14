@@ -99,6 +99,13 @@ def _strip_bilingual_paren(text: str) -> str:
     return re.sub(r"\s*[\(（][^)）]*[\)）]\s*", "", str(text or "")).strip()
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS world_presence_history (
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    presence_json TEXT NOT NULL,
+    PRIMARY KEY (role_id, world_id)
+);
+
 CREATE TABLE IF NOT EXISTS world_imports (
     role_id TEXT NOT NULL,
     request_id TEXT NOT NULL,
@@ -1324,7 +1331,7 @@ class MapStorage:
         now = utc_now_iso()
         world.updated_at = now
         with self._lock:
-            self._conn.execute(
+            cursor = self._conn.execute(
                 """
                 INSERT INTO worlds (
                     world_id, role_id, role_name, name, tagline, aesthetic_hint, description, mode,
@@ -1354,6 +1361,7 @@ class MapStorage:
                     tags_json=excluded.tags_json,
                     canon_json=excluded.canon_json,
                     updated_at=excluded.updated_at
+                WHERE worlds.role_id=excluded.role_id
                 """,
                 (
                     world.world_id,
@@ -1380,6 +1388,8 @@ class MapStorage:
                     world.updated_at,
                 ),
             )
+            if not cursor.rowcount:
+                raise ValueError("世界编号已属于其他角色。")
         return world
 
     def get_world(self, world_id: str) -> World | None:
@@ -1567,7 +1577,7 @@ class MapStorage:
         else:
             eff_vr = str(raw_vr or "").strip()
         with self._lock:
-            self._conn.execute(
+            cursor = self._conn.execute(
                 """
                 INSERT INTO indoor_spaces (
                     space_id, place_id, world_id, name, subtitle,
@@ -1617,6 +1627,7 @@ class MapStorage:
                     floor_stack_mode=excluded.floor_stack_mode,
                     roof_style=excluded.roof_style,
                     pets_json=excluded.pets_json
+                WHERE indoor_spaces.world_id=excluded.world_id AND indoor_spaces.place_id=excluded.place_id
                 """,
                 (
                     space.space_id,
@@ -1665,6 +1676,8 @@ class MapStorage:
             setattr(space, "designed_by", eff_designer)
         if eff_vr:
             setattr(space, "vision_review_json", eff_vr)
+        if not cursor.rowcount:
+            raise ValueError("室内空间已属于其他世界或地标。")
         return space
 
     def update_indoor_space_meta(
@@ -1753,6 +1766,12 @@ class MapStorage:
                 (world_id,),
             ).fetchall()
         return [self._row_to_indoor_space(r) for r in rows]
+
+    def require_indoor_space(self, space_id: str, world_id: str, place_id: str | None = None) -> IndoorSpace:
+        space = self.get_indoor_space(space_id)
+        if not space or space.world_id != world_id or (place_id and place_id != space.place_id):
+            raise ValueError("室内空间与当前世界或地标不匹配，请重新选择。")
+        return space
 
     def get_indoor_space(self, space_id: str | None) -> IndoorSpace | None:
         if not space_id:
@@ -1843,9 +1862,28 @@ class MapStorage:
         return exact_match or fallback_match
 
     # ---------------------------------------------------------- Presence State
-    def upsert_presence(self, presence: PresenceState) -> PresenceState:
+    def archived_presence(self, role_id: str, world_id: str) -> PresenceState | None:
         with self._lock:
-            self._conn.execute(
+            row = self._conn.execute(
+                "SELECT presence_json FROM world_presence_history WHERE role_id=? AND world_id=?",
+                (role_id, world_id),
+            ).fetchone()
+        return PresenceState.from_dict(json.loads(row[0])) if row else None
+
+    def activate_presence(self, presence: PresenceState) -> PresenceState:
+        """Explicitly switch worlds, preserving the previous world's position and journey."""
+        with self.transaction() as conn:
+            current = self.get_presence(presence.role_id)
+            if current and current.world_id != presence.world_id:
+                conn.execute(
+                    "INSERT OR REPLACE INTO world_presence_history VALUES (?,?,?)",
+                    (current.role_id, current.world_id, json.dumps(current.to_dict(), ensure_ascii=False)),
+                )
+            return self.upsert_presence(presence, activate=True)
+
+    def upsert_presence(self, presence: PresenceState, *, activate: bool = False) -> PresenceState:
+        with self._lock:
+            cursor = self._conn.execute(
                 """
                 INSERT INTO presence_state (
                     role_id, world_id, current_place_id, room_id, state,
@@ -1875,6 +1913,7 @@ class MapStorage:
                     last_slice_text=excluded.last_slice_text,
                     last_slice_at=excluded.last_slice_at,
                     updated_at=excluded.updated_at
+                WHERE presence_state.world_id=excluded.world_id OR ?
                 """,
                 (
                     presence.role_id,
@@ -1902,8 +1941,11 @@ class MapStorage:
                     presence.last_slice_text,
                     presence.last_slice_at,
                     presence.updated_at,
+                    activate,
                 ),
             )
+            if not cursor.rowcount:
+                raise ValueError("当前世界已切换，请刷新后重试。")
         return presence
 
     @staticmethod
@@ -1947,8 +1989,12 @@ class MapStorage:
         return self._row_to_presence(r)
 
     def list_presences(self) -> list[PresenceState]:
+        """List active positions only. Keep unowned legacy rows available for review."""
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM presence_state").fetchall()
+            rows = self._conn.execute(
+                "SELECT p.* FROM presence_state p JOIN worlds w "
+                "ON w.world_id=p.world_id AND w.role_id=p.role_id"
+            ).fetchall()
         return [self._row_to_presence(r) for r in rows]
 
     def delete_presence(self, role_id: str) -> bool:
