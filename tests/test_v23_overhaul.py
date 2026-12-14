@@ -245,9 +245,17 @@ class TestV23OverhaulBackendAndHttp(AioHTTPTestCase):
             self.assertEqual(doc["initial_presence"], {})
             self.assertNotIn("role_id", doc["world"])
             self.assertFalse(any("lat" in place for place in doc["places"]))
-        r_exp = await self.client.get("/api/worldpack/export?world_id=mobile_ark&assets=world")
+        url = "/api/worldpack/export?world_id=mobile_ark&assets=world"
+        preview = (await (await self.client.get(url + "&format=preview")).json())["data"]
+        digest = preview["preview_hash"]
+        self.assertEqual(len(digest), 64)
+        rejected = await self.client.get(url + "&include_names=1&preview_hash=" + digest)
+        self.assertEqual(rejected.status, 409)
+        r_exp = await self.client.get(url + "&preview_hash=" + digest)
         self.assertEqual(r_exp.status, 200)
-        zip_b64 = (await r_exp.json())["data"]["base64"]
+        reviewed = (await r_exp.json())["data"]
+        self.assertEqual(reviewed["preview_hash"], digest)
+        zip_b64 = reviewed["base64"]
         self.assertTrue(bool(zip_b64))
         with zipfile.ZipFile(io.BytesIO(base64.b64decode(zip_b64)), "r") as zf:
             names = zf.namelist()

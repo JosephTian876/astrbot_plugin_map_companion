@@ -39,7 +39,7 @@ from ..world_generator import (
     generate_world_from_persona as run_persona_world_generator,
 )
 from ..worldpack import WORLDPACK_SCHEMA_VERSION, WorldBundle
-from ..world_sharing import ImageCleaner, public_template
+from ..world_sharing import ImageCleaner, public_template, review_digest
 from ..world_import import parse_import, prepare_copy, stage_files
 from .role_scope import namespace_bundle_for_role
 from .world_editing import WorldEditingMixin
@@ -789,12 +789,13 @@ class WorldLifecycleService(WorldEditingMixin):
             selected_art=selected_art, cleaner=cleaner,
         )
         filename = "shared.worldpack.zip"
+        public = {"filename": filename, "preview_hash": review_digest(doc, assets)}
         if fmt == "preview":
-            return {"filename": filename, "worldpack": doc, "assets": list(assets)}
+            return {**public, "worldpack": doc, "assets": list(assets)}
         raw_bytes = self.worldpack_mgr.archive_payload(doc, assets)
         if fmt == "bytes":
-            return {"filename": filename, "bytes": raw_bytes}
-        return {"filename": filename, "base64": base64.b64encode(raw_bytes).decode("ascii"), "size_bytes": len(raw_bytes)}
+            return {**public, "bytes": raw_bytes}
+        return {**public, "base64": base64.b64encode(raw_bytes).decode("ascii"), "size_bytes": len(raw_bytes)}
 
     def import_worldpack(
         self, payload: Mapping[str, Any], *, cleaner: ImageCleaner | None = None,

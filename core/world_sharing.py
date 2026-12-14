@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 from collections.abc import Callable, Mapping
@@ -152,6 +153,15 @@ def _attach_art(
             )
             return
     raise ValueError("所选底图文件不存在，请刷新后重试。")
+
+
+def review_digest(doc: Mapping[str, Any], assets: Mapping[str, bytes] | None = None) -> str:
+    material = {
+        "document": {key: value for key, value in doc.items() if key != "exported_at"},
+        "assets": {key: hashlib.sha256(raw).hexdigest() for key, raw in (assets or {}).items()},
+    }
+    encoded = json.dumps(material, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def public_template(

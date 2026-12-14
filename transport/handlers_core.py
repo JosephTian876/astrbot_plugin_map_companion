@@ -770,13 +770,16 @@ async def worldpack_export(ctx: RouterContext, req: NeutralRequest) -> HttpResul
             selected_art=req.q_ids("assets") or frozenset(),
             cleaner=sanitize_and_strip_exif,
         )
+        if req.q("preview_hash") is not None and req.q("preview_hash") != res["preview_hash"]:
+            return err("分享内容已有变化，请重新预览。", 409)
         if binary_zip:
             return binary(
                 res["bytes"],
                 "application/zip",
-                headers={"Content-Disposition": f'attachment; filename="{res["filename"]}"'},
+                headers={"Content-Disposition": f'attachment; filename="{res["filename"]}"',
+                         "Cache-Control": "private, no-store", "X-Preview-Hash": res["preview_hash"]},
             )
-        return ok(res)
+        return json_result(ok_envelope(res), headers={"Cache-Control": "private, no-store"})
     except Exception as exc:
         return err(str(exc), 400)
 
