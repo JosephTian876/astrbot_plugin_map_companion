@@ -159,6 +159,12 @@ class SceneArtGenerationMixin:
         sig_parts = _extract_scene_signature_parts(snap)
         cache_key = self._scene_file_key(sig_parts)
         media_target = MediaTarget.resolve(self.service, rid, world.world_id)
+        pin_only = eff_trigger == "auto:autonomous_photo_pin_only" or (
+            eff_trigger in ("auto:arrival_auto_photo", "auto:location_transition")
+            and self.service.config.get("autonomous_photo_share_mode") == "pin_only"
+        )
+        if pin_only:
+            save_to_companion_album = False
         if arrival_log_id and not self.service.journey_receipts.resolve(
             arrival_log_id, rid, world.world_id, target_place.place_id,
         ):
@@ -182,7 +188,10 @@ class SceneArtGenerationMixin:
                     cache_key=cache_key, place_id=target_place.place_id
                 )
                 pin_out = None
-                if pin_to_place:
+                removed = eff_trigger.startswith("auto") and self.service.storage.removed_photo_art(
+                    rid, world.world_id, str(existing.get("art_key") or cache_key),
+                )
+                if pin_to_place and not removed:
                     loaded = self._read_image_by_key(self.scene_art_dir, cache_key)
                     if loaded is not None:
                         cached_bytes = loaded[0]
@@ -222,6 +231,7 @@ class SceneArtGenerationMixin:
                 return {
                     "ok": True,
                     "cached": True,
+                    "submitted": False, "pinned": bool(pin_out), "pin_removed": bool(removed),
                     "mode": eff_mode,
                     "prompt_mode": eff_prompt_mode,
                     "scene_art": existing,
@@ -627,7 +637,7 @@ class SceneArtGenerationMixin:
             }
 
         attachment = "not_requested"
-        if arrival_log_id and eff_trigger != "auto:autonomous_photo_pin_only":
+        if arrival_log_id and not pin_only:
             attachment = await self.service.attach_arrival_photo(
                 log_id=arrival_log_id, role_id=rid, world_id=world.world_id, place=target_place,
                 art_key=art_key, cache_key=cache_key, photo_url=immutable_art_url,
@@ -700,6 +710,9 @@ class SceneArtGenerationMixin:
             "ok": True,
             "cached": False,
             "arrival_memory_status": attachment,
+            "submitted": True, "pinned": bool(pin_out),
+            "history_recorded": bool(album_entry), "companion_album_recorded": bool(companion_album.get("recorded")),
+            "private_chat_requested": False,
             "mode": eff_mode,
             "prompt_mode": eff_prompt_mode,
             "art_key": art_key,

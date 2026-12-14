@@ -704,9 +704,10 @@ class SceneArtMediaJobsMixin:
 
         # Synchronous pre-await single in-flight guard (prevents concurrent bursts firing 2 jobs!)
         inflight, existing_job_id = self.has_inflight_scene_art_job(rid)
-        if inflight or rid in self._auto_scene_art_pending_roles:
+        pending_role = self._job_role_key(rid)
+        if inflight or pending_role in self._auto_scene_art_pending_roles:
             existing_rec = (
-                self.get_art_job(existing_job_id)
+                self.get_art_job(existing_job_id, role_id=rid)
                 if existing_job_id
                 else {"job_id": "", "status": "running"}
             )
@@ -719,20 +720,46 @@ class SceneArtMediaJobsMixin:
                 "job": existing_rec,
             }
 
-        self._auto_scene_art_pending_roles.add(rid)
+        self._auto_scene_art_pending_roles.add(pending_role)
         try:
             snap = snapshot
             if snap is None:
                 snap = await self.service._build_snapshot_async(
                     world=world, presence=presence, place=target_place, scope_kind="private"
                 )
-            art_info = self.get_scene_art_info(snap, include_data_url=False)
+            art_info = await self.get_scene_art_info_async(snap, include_data_url=False)
             sig = str(art_info.get("signature") or build_scene_signature(snap))
             if art_info.get("has_art"):
+                art_key = str(art_info.get("art_key") or "")
+                pins = await asyncio.to_thread(
+                    self.service.storage.list_photo_pins, world.world_id, role_id=rid, place_id=target_place.place_id,
+                    owned=True, source=(art_key, "", ""), limit=1,
+                )
+                removed = self.service.storage.removed_photo_art(rid, world.world_id, art_key)
+                pin_id = pins[0].pin_id if pins else ""
+                if not pin_id and not removed and reason in ("arrival_auto_photo", "autonomous_photo_pin_only"):
+                    original = art_info.get("capture") or {}
+                    if not original.get("en_route"):
+                        loaded = await asyncio.to_thread(
+                            self.get_scene_art_bytes, art_key, role_id=rid, world_id=world.world_id,
+                        )
+                        if loaded:
+                            pin = await asyncio.to_thread(
+                                self._create_photo_pin_from_bytes,
+                                raw=loaded[0], role_id=rid, place_id=target_place.place_id,
+                                media_target=MediaTarget.resolve(self.service, rid, world.world_id),
+                                art_key=art_key, caption=target_place.name, source_tag="scene_art",
+                                taken_at=original.get("taken_at") or art_info.get("generated_at"),
+                                capture=original, lat=original.get("lat"), lng=original.get("lng"),
+                            )
+                            pin_id = str(pin.get("pin_id") or "")
                 return {
                     "ok": True,
                     "triggered": False,
                     "cached": True,
+                    "pinned": bool(pin_id),
+                    "pin_id": pin_id,
+                    "pin_removed": bool(removed and not pins),
                     "reason": "already_cached",
                     "cache_key": art_info.get("cache_key", ""),
                     "signature": sig,
@@ -769,7 +796,7 @@ class SceneArtMediaJobsMixin:
                 self.service.config.get("scene_auto_generate_daily_limit", 8)
             )
             eff_now = float(now_ts if now_ts is not None else self._clock_fn())
-            allowed, reserve_reason, auto_status, prev_snapshot = await asyncio.to_thread(
+            allowed, reserve_reason, auto_status, reservation = await asyncio.to_thread(
                 self.service.storage.try_reserve_scene_auto_art,
                 rid,
                 signature=sig,
@@ -799,9 +826,12 @@ class SceneArtMediaJobsMixin:
                     scope_kind="private",
                     trigger_source=f"auto:{reason}",
                 )
-                if isinstance(res, Mapping) and res.get("code") == "image_backend_unavailable":
+                if isinstance(res, Mapping):
+                    skipped = res.get("cached") or res.get("code") == "image_backend_unavailable" or (
+                        res.get("submitted") is False and res.get("may_be_billed") is False
+                    )
                     await asyncio.to_thread(
-                        self.service.storage.rollback_scene_auto_art_reservation, rid, prev_snapshot
+                        self.service.storage.settle_photo, "scene", rid, reservation, submitted=not skipped,
                     )
                 return res
 
@@ -817,7 +847,7 @@ class SceneArtMediaJobsMixin:
             )
             if submit_res.get("deduplicated"):
                 await asyncio.to_thread(
-                    self.service.storage.rollback_scene_auto_art_reservation, rid, prev_snapshot
+                    self.service.storage.rollback_scene_auto_art_reservation, rid, reservation
                 )
                 return {
                     "ok": True,
@@ -840,7 +870,7 @@ class SceneArtMediaJobsMixin:
                 "status": auto_status,
             }
         finally:
-            self._auto_scene_art_pending_roles.discard(rid)
+            self._auto_scene_art_pending_roles.discard(pending_role)
 
     def _job_role_key(self, role_id: str | None) -> str:
         role = self.service.resolve_canonical_role_id(role_id)

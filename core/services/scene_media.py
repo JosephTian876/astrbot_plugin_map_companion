@@ -198,7 +198,7 @@ class SceneMediaService(SceneSightMixin):
             self.config.get("autonomous_photo_cooldown_minutes", 120)
         )
         ledger = AutonomousPhotoBudgetLedger(self.storage)
-        reserved, reserve_reason, status, prev_rec = ledger.try_reserve(
+        reserved, reserve_reason, status, reservation = ledger.try_reserve(
             world.role_id,
             daily_limit=daily_limit,
             cooldown_minutes=cooldown_min,
@@ -249,7 +249,8 @@ class SceneMediaService(SceneSightMixin):
                 if inspect.isawaitable(res):
                     res = await res
                 res_dict = dict(res) if isinstance(res, Mapping) else {"submitted": bool(res)}
-                if res_dict.get("submitted"):
+                if res_dict.get("submitted") is True:
+                    ledger.settle(world.role_id, reservation, submitted=True)
                     out["autonomous_photo"] = {
                         "allowed": True,
                         "dispatched": True,
@@ -259,8 +260,9 @@ class SceneMediaService(SceneSightMixin):
                         "status": status,
                     }
                     return out
-                if not res_dict.get("fallback_pin_only"):
-                    ledger.rollback(world.role_id, prev_rec)
+                if res_dict.get("submitted") is not False or not res_dict.get("fallback_pin_only"):
+                    if res_dict.get("submitted") is False:
+                        ledger.rollback(world.role_id, reservation)
                     out["autonomous_photo"] = {
                         "allowed": False,
                         "dispatched": False,
@@ -270,11 +272,15 @@ class SceneMediaService(SceneSightMixin):
                     }
                     return out
             except Exception as exc:
-                diagnostics.logger.debug("Autonomous photo moment host dispatch fell back to pin_only: %s", type(exc).__name__)
+                diagnostics.logger.debug("Autonomous photo moment unconfirmed: %s", type(exc).__name__)
+                out["autonomous_photo"] = {
+                    "allowed": True, "dispatched": False, "mode": "proactive_budget", "reason": "unknown",
+                }
+                return out
 
         # Graceful fallback to pin_only (if private_companion absent or mode == pin_only)
         pin_res = arrival_art_res
-        if not (isinstance(pin_res, Mapping) and pin_res.get("triggered")):
+        if not (isinstance(pin_res, Mapping) and (pin_res.get("triggered") or pin_res.get("cached"))):
             pin_res = await self._maybe_trigger_auto_scene_art(
                 role_id=world.role_id,
                 place_id=dest_place.place_id,
@@ -284,11 +290,17 @@ class SceneMediaService(SceneSightMixin):
                 scope="private",
                 bypass_scene_auto_toggle=True,
             )
-        if not (isinstance(pin_res, Mapping) and (pin_res.get("triggered") or pin_res.get("cached"))):
-            ledger.rollback(world.role_id, prev_rec)
+        dispatched = bool(isinstance(pin_res, Mapping) and pin_res.get("triggered") and not pin_res.get("cached"))
+        ledger.settle(world.role_id, reservation, submitted=dispatched)
+        if not dispatched:
+            status = ledger.get_status(
+                world.role_id, daily_limit=daily_limit, cooldown_minutes=cooldown_min, now_ts=now_ts,
+            )
         out["autonomous_photo"] = {
             "allowed": True,
-            "dispatched": bool(isinstance(pin_res, Mapping) and (pin_res.get("triggered") or pin_res.get("cached"))),
+            "dispatched": dispatched,
+            "pinned": bool(isinstance(pin_res, Mapping) and pin_res.get("pinned")),
+            "private_chat_requested": False,
             "mode": "pin_only",
             "payload": payload,
             "art_result": pin_res,

@@ -17,9 +17,7 @@ Strictly implements:
 from __future__ import annotations
 
 import math
-import time
 from collections.abc import Mapping
-from datetime import datetime, timezone
 from typing import Any
 
 from .config_defaults import (
@@ -33,7 +31,6 @@ from .sleep_sync import is_companion_sleeping
 from .world_models import PlaceNode, PresenceState
 
 PHOTO_PIN_META_SETTING_KEY = "photo_pin_meta_v1"
-AUTONOMOUS_PHOTO_LEDGER_SETTING_KEY = "autonomous_photo_ledger_v1"
 
 TRANSIT_MODE_LABELS_ZH: dict[str, str] = {
     "walk": "步行",
@@ -314,114 +311,33 @@ def evaluate_arrival_photo_policy(
     return True, "allowed"
 
 
-def _day_key_from_ts(ts: float) -> str:
-    return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%d")
-
-
 class AutonomousPhotoBudgetLedger:
-    """Daily-cap & cooldown ledger for autonomous character photo moments (zero word-lists)."""
+    """Reserve a distinct slot for each action, so late failures cannot cancel later successes."""
 
     def __init__(self, storage: Any) -> None:
         self._storage = storage
 
-    def _load(self) -> dict[str, dict[str, Any]]:
-        raw = self._storage.get_setting(AUTONOMOUS_PHOTO_LEDGER_SETTING_KEY, {})
-        if not isinstance(raw, Mapping):
-            return {}
-        return {str(k): dict(v) for k, v in raw.items() if isinstance(v, Mapping)}
-
-    def _save(self, data: Mapping[str, Any]) -> None:
-        self._storage.save_setting(AUTONOMOUS_PHOTO_LEDGER_SETTING_KEY, dict(data))
-
     def get_status(
-        self,
-        role_id: str,
-        *,
-        daily_limit: int = 2,
-        cooldown_minutes: int = 120,
-        now_ts: float | None = None,
+        self, role_id: str, *, daily_limit: int = 2, cooldown_minutes: int = 120, now_ts: float | None = None,
     ) -> dict[str, Any]:
-        rid = str(role_id or "companion").strip() or "companion"
-        now = float(now_ts if now_ts is not None else time.time())
-        day_key = _day_key_from_ts(now)
-        cap = normalize_autonomous_photo_daily_limit(daily_limit)
-        cd_sec = normalize_autonomous_photo_cooldown_minutes(cooldown_minutes) * 60
-        rec = self._load().get(rid, {})
-        used_today = int(rec.get("daily_count") or 0) if rec.get("day_key") == day_key else 0
-        last_ts = float(rec.get("last_triggered_ts") or 0.0)
-        elapsed = (now - last_ts) if last_ts > 0.0 else float(cd_sec)
-        cd_rem = max(0, int(round(cd_sec - elapsed))) if (last_ts > 0.0 and elapsed < cd_sec) else 0
-        return {
-            "role_id": rid,
-            "day_key": day_key,
-            "daily_count": used_today,
-            "daily_limit": cap,
-            "remaining_today": max(0, cap - used_today),
-            "last_triggered_ts": last_ts,
-            "cooldown_seconds": cd_sec,
-            "cooldown_remaining_seconds": cd_rem,
-        }
+        return self._storage.photo_budget_status(
+            "moment", role_id, daily_limit=normalize_autonomous_photo_daily_limit(daily_limit),
+            cooldown_minutes=normalize_autonomous_photo_cooldown_minutes(cooldown_minutes), now_ts=now_ts,
+        )
 
     def try_reserve(
-        self,
-        role_id: str,
-        *,
-        daily_limit: int = 2,
-        cooldown_minutes: int = 120,
-        now_ts: float | None = None,
+        self, role_id: str, *, daily_limit: int = 2, cooldown_minutes: int = 120, now_ts: float | None = None,
     ) -> tuple[bool, str, dict[str, Any], dict[str, Any] | None]:
-        rid = str(role_id or "companion").strip() or "companion"
-        now = float(now_ts if now_ts is not None else time.time())
-        day_key = _day_key_from_ts(now)
-        cap = normalize_autonomous_photo_daily_limit(daily_limit)
-        cd_sec = normalize_autonomous_photo_cooldown_minutes(cooldown_minutes) * 60
+        return self._storage.reserve_photo(
+            "moment", role_id, daily_limit=normalize_autonomous_photo_daily_limit(daily_limit),
+            cooldown_minutes=normalize_autonomous_photo_cooldown_minutes(cooldown_minutes), now_ts=now_ts,
+        )
 
-        all_data = self._load()
-        prev_rec = dict(all_data[rid]) if rid in all_data else None
-        used_today = int(prev_rec.get("daily_count") or 0) if (prev_rec and prev_rec.get("day_key") == day_key) else 0
-        last_ts = float(prev_rec.get("last_triggered_ts") or 0.0) if prev_rec else 0.0
-        elapsed = (now - last_ts) if last_ts > 0.0 else float(cd_sec)
-        cd_rem = max(0, int(round(cd_sec - elapsed))) if (last_ts > 0.0 and elapsed < cd_sec) else 0
+    def settle(self, role_id: str, reservation: dict[str, Any] | None, *, submitted: bool) -> None:
+        self._storage.settle_photo("moment", role_id, reservation, submitted=submitted)
 
-        status = {
-            "role_id": rid,
-            "day_key": day_key,
-            "daily_count": used_today,
-            "daily_limit": cap,
-            "remaining_today": max(0, cap - used_today),
-            "last_triggered_ts": last_ts,
-            "cooldown_seconds": cd_sec,
-            "cooldown_remaining_seconds": cd_rem,
-        }
-        if used_today >= cap:
-            return False, "daily_limit_reached", status, None
-        if last_ts > 0.0 and elapsed < cd_sec:
-            return False, "cooldown_active", status, None
-
-        next_count = used_today + 1
-        all_data[rid] = {
-            "day_key": day_key,
-            "daily_count": next_count,
-            "last_triggered_ts": now,
-        }
-        self._save(all_data)
-        next_status = {
-            **status,
-            "daily_count": next_count,
-            "remaining_today": max(0, cap - next_count),
-            "last_triggered_ts": now,
-            "cooldown_remaining_seconds": cd_sec,
-        }
-        return True, "reserved", next_status, prev_rec
-
-    def rollback(self, role_id: str, prev_rec: dict[str, Any] | None) -> None:
-        rid = str(role_id or "companion").strip() or "companion"
-        all_data = self._load()
-        if prev_rec is None:
-            all_data.pop(rid, None)
-        else:
-            all_data[rid] = dict(prev_rec)
-        self._save(all_data)
+    def rollback(self, role_id: str, reservation: dict[str, Any] | None) -> None:
+        self.settle(role_id, reservation, submitted=False)
 
 
 def evaluate_autonomous_photo_moment(

@@ -438,6 +438,27 @@ CREATE TABLE IF NOT EXISTS travel_album (
 );
 CREATE INDEX IF NOT EXISTS idx_travel_album_world_created ON travel_album(world_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS photo_reservations (
+    reservation_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    day_key TEXT NOT NULL,
+    triggered_at REAL NOT NULL,
+    signature TEXT NOT NULL DEFAULT '',
+    confirmed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_photo_reservations_scope
+    ON photo_reservations(kind, owner_key, role_id, triggered_at DESC);
+
+CREATE TABLE IF NOT EXISTS removed_photo_art (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    art_key TEXT NOT NULL,
+    PRIMARY KEY(owner_key,role_id,world_id,art_key)
+);
+
 CREATE TABLE IF NOT EXISTS scene_auto_art_state (
     role_id TEXT PRIMARY KEY,
     day_key TEXT NOT NULL DEFAULT '',
@@ -2373,14 +2394,29 @@ class MapStorage:
         ]
 
     def delete_photo_pin(self, pin_id: str, *, role_id: str, world_id: str) -> bool:
-        with self._lock:
+        with self.transaction():
+            owner = self.private_owner(role_id)
+            self._conn.execute(
+                """INSERT OR IGNORE INTO removed_photo_art(owner_key,role_id,world_id,art_key)
+                SELECT owner_key,role_id,world_id,json_extract(capture_json,'$.art_key') FROM photo_pins
+                WHERE pin_id=? AND owner_key=? AND role_id=? AND world_id=?
+                AND COALESCE(json_extract(capture_json,'$.art_key'),'')<>''""",
+                (pin_id, owner, role_id, world_id),
+            )
             result = self._conn.execute(
                 "DELETE FROM photo_pins WHERE pin_id=? AND owner_key=? AND role_id=? AND world_id=?",
-                (pin_id, self.private_owner(role_id), role_id, world_id),
+                (pin_id, owner, role_id, world_id),
             )
             if result.rowcount:
                 self._conn.execute("DELETE FROM private_media_files WHERE pin_id=?", (pin_id,))
         return bool(result.rowcount)
+
+    def removed_photo_art(self, role_id: str, world_id: str, art_key: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                """SELECT 1 FROM removed_photo_art WHERE owner_key=? AND role_id=? AND world_id=? AND art_key=?""",
+                (self.private_owner(role_id), role_id, world_id, art_key),
+            ).fetchone() is not None
 
     # ---------------------------------------------------------- Place Memories
     def add_place_memory(self, mem: PlaceMemory) -> PlaceMemory:
@@ -3425,214 +3461,107 @@ class MapStorage:
     def _day_key_from_ts(ts: float) -> str:
         return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%d")
 
-    def get_scene_auto_art_status(
-        self,
-        role_id: str,
-        *,
-        cooldown_minutes: int = 30,
-        daily_limit: int = 8,
-        now_ts: float | None = None,
+    def photo_budget_status(
+        self, kind: str, role_id: str, *, cooldown_minutes: int, daily_limit: int, now_ts: float | None = None,
     ) -> dict[str, Any]:
-        """Read current cooldown & daily cap status for opt-in auto scene art."""
+        """Combine immutable legacy totals with individually identifiable dispatches."""
         rid = str(role_id or "companion").strip() or "companion"
         now = float(now_ts if now_ts is not None else time.time())
-        day_key = self._day_key_from_ts(now)
-        cap = max(1, min(50, int(daily_limit)))
-        cooldown_sec = max(5, min(720, int(cooldown_minutes))) * 60
+        day = self._day_key_from_ts(now)
+        owner = self.private_owner(rid)
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM scene_auto_art_state WHERE role_id=?",
-                (rid,),
-            ).fetchone()
-        if row is None:
-            return {
-                "role_id": rid,
-                "day_key": day_key,
-                "daily_count": 0,
-                "daily_limit": cap,
-                "remaining_today": cap,
-                "last_triggered_ts": 0.0,
-                "cooldown_seconds": cooldown_sec,
-                "cooldown_remaining_seconds": 0,
-                "last_signature": "",
-            }
-        stored_day = str(row["day_key"] or "")
-        used_today = int(row["daily_count"]) if stored_day == day_key else 0
-        last_ts = float(row["last_triggered_ts"] or 0.0)
-        elapsed = max(0.0, now - last_ts) if last_ts > 0.0 else float(cooldown_sec)
-        cd_rem = max(0, int(round(cooldown_sec - elapsed))) if last_ts > 0.0 and elapsed < cooldown_sec else 0
+            if kind == "scene":
+                row = self._conn.execute("SELECT * FROM scene_auto_art_state WHERE role_id=?", (rid,)).fetchone()
+                legacy = dict(row) if row else {}
+            else:
+                old = self.get_setting("autonomous_photo_ledger_v1", {})
+                legacy = old.get(rid) if isinstance(old, dict) else None
+                legacy = legacy if isinstance(legacy, dict) else {}
+            rows = self._conn.execute(
+                """SELECT triggered_at,day_key,signature FROM photo_reservations
+                WHERE kind=? AND owner_key=? AND role_id=? AND triggered_at>=?
+                ORDER BY triggered_at DESC""",
+                (kind, owner, rid, now - 172800),
+            ).fetchall()
+        used = int(legacy.get("daily_count") or 0) if legacy.get("day_key") == day else 0
+        used += sum(row["day_key"] == day for row in rows)
+        last = float(rows[0]["triggered_at"] if rows else legacy.get("last_triggered_ts") or 0)
+        seconds = cooldown_minutes * 60
         return {
-            "role_id": rid,
-            "day_key": day_key,
-            "daily_count": used_today,
-            "daily_limit": cap,
-            "remaining_today": max(0, cap - used_today),
-            "last_triggered_ts": last_ts,
-            "cooldown_seconds": cooldown_sec,
-            "cooldown_remaining_seconds": cd_rem,
-            "last_signature": str(row["last_signature"] or ""),
+            "role_id": rid, "day_key": day, "daily_count": used, "daily_limit": daily_limit,
+            "remaining_today": max(0, daily_limit - used), "last_triggered_ts": last,
+            "cooldown_seconds": seconds,
+            "cooldown_remaining_seconds": max(0, int(round(seconds - (now - last)))) if last else 0,
+            "last_signature": str(rows[0]["signature"] if rows else legacy.get("last_signature") or ""),
         }
 
-    def try_reserve_scene_auto_art(
-        self,
-        role_id: str,
-        *,
-        signature: str,
-        cooldown_minutes: int = 30,
-        daily_limit: int = 8,
-        now_ts: float | None = None,
+    def reserve_photo(
+        self, kind: str, role_id: str, *, cooldown_minutes: int, daily_limit: int,
+        now_ts: float | None = None, signature: str = "",
     ) -> tuple[bool, str, dict[str, Any], dict[str, Any] | None]:
-        """Atomically enforce cooldown & daily cap and reserve 1 auto-scene-art slot.
-
-        Returns ``(allowed, reason, status, prev_snapshot_for_rollback)``.
-        """
-        rid = str(role_id or "companion").strip() or "companion"
-        sig = str(signature or "").strip()[:240]
         now = float(now_ts if now_ts is not None else time.time())
-        day_key = self._day_key_from_ts(now)
-        cap = max(1, min(50, int(daily_limit)))
-        cooldown_sec = max(5, min(720, int(cooldown_minutes))) * 60
-        now_iso = utc_now_iso()
+        with self.transaction() as conn:
+            state = self.photo_budget_status(
+                kind, role_id, cooldown_minutes=cooldown_minutes, daily_limit=daily_limit, now_ts=now,
+            )
+            rid = state["role_id"]
+            owner = self.private_owner(rid)
+            if not owner:
+                return False, "authorization_changed", state, None
+            if not state["remaining_today"]:
+                return False, "daily_limit_reached", state, None
+            if state["last_triggered_ts"] and now - state["last_triggered_ts"] < state["cooldown_seconds"]:
+                return False, "cooldown_active", state, None
+            token = uuid.uuid4().hex
+            conn.execute(
+                """INSERT INTO photo_reservations(
+                  reservation_id,kind,owner_key,role_id,day_key,triggered_at,signature
+                ) VALUES(?,?,?,?,?,?,?)""",
+                (token, kind, owner, rid, state["day_key"], now, signature[:240]),
+            )
+            conn.execute(
+                "DELETE FROM photo_reservations WHERE kind=? AND owner_key=? AND role_id=? AND triggered_at<?",
+                (kind, owner, rid, now - 172800),
+            )
+            state.update(
+                daily_count=state["daily_count"] + 1, remaining_today=state["remaining_today"] - 1,
+                last_triggered_ts=now, cooldown_remaining_seconds=state["cooldown_seconds"],
+                last_signature=signature[:240],
+            )
+            return True, "reserved", state, {"reservation_id": token}
 
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                row = self._conn.execute(
-                    "SELECT * FROM scene_auto_art_state WHERE role_id=?",
-                    (rid,),
-                ).fetchone()
-                prev_snapshot: dict[str, Any] | None = (
-                    {
-                        "role_id": row["role_id"],
-                        "day_key": row["day_key"],
-                        "daily_count": int(row["daily_count"]),
-                        "last_triggered_ts": float(row["last_triggered_ts"]),
-                        "last_signature": str(row["last_signature"] or ""),
-                        "updated_at": str(row["updated_at"] or now_iso),
-                    }
-                    if row is not None
-                    else None
-                )
-                stored_day = str(row["day_key"] or "") if row is not None else ""
-                used_today = int(row["daily_count"]) if (row is not None and stored_day == day_key) else 0
-                last_ts = float(row["last_triggered_ts"] or 0.0) if row is not None else 0.0
-                last_sig = str(row["last_signature"] or "") if row is not None else ""
-
-                elapsed = (now - last_ts) if last_ts > 0.0 else float(cooldown_sec)
-                cd_rem = max(0, int(round(cooldown_sec - elapsed))) if (last_ts > 0.0 and elapsed < cooldown_sec) else 0
-
-                if used_today >= cap:
-                    self._conn.execute("ROLLBACK;")
-                    return (
-                        False,
-                        "daily_limit_reached",
-                        {
-                            "role_id": rid,
-                            "day_key": day_key,
-                            "daily_count": used_today,
-                            "daily_limit": cap,
-                            "remaining_today": 0,
-                            "last_triggered_ts": last_ts,
-                            "cooldown_seconds": cooldown_sec,
-                            "cooldown_remaining_seconds": cd_rem,
-                            "last_signature": last_sig,
-                        },
-                        None,
-                    )
-
-                if last_ts > 0.0 and elapsed < cooldown_sec:
-                    self._conn.execute("ROLLBACK;")
-                    return (
-                        False,
-                        "cooldown_active",
-                        {
-                            "role_id": rid,
-                            "day_key": day_key,
-                            "daily_count": used_today,
-                            "daily_limit": cap,
-                            "remaining_today": max(0, cap - used_today),
-                            "last_triggered_ts": last_ts,
-                            "cooldown_seconds": cooldown_sec,
-                            "cooldown_remaining_seconds": cd_rem,
-                            "last_signature": last_sig,
-                        },
-                        None,
-                    )
-
-                new_count = used_today + 1
-                self._conn.execute(
-                    """
-                    INSERT INTO scene_auto_art_state (
-                        role_id, day_key, daily_count, last_triggered_ts, last_signature, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(role_id) DO UPDATE SET
-                        day_key=excluded.day_key,
-                        daily_count=excluded.daily_count,
-                        last_triggered_ts=excluded.last_triggered_ts,
-                        last_signature=excluded.last_signature,
-                        updated_at=excluded.updated_at
-                    """,
-                    (rid, day_key, new_count, now, sig, now_iso),
-                )
-                self._conn.execute("COMMIT;")
-                return (
-                    True,
-                    "reserved",
-                    {
-                        "role_id": rid,
-                        "day_key": day_key,
-                        "daily_count": new_count,
-                        "daily_limit": cap,
-                        "remaining_today": max(0, cap - new_count),
-                        "last_triggered_ts": now,
-                        "cooldown_seconds": cooldown_sec,
-                        "cooldown_remaining_seconds": cooldown_sec,
-                        "last_signature": sig,
-                    },
-                    prev_snapshot,
-                )
-            except Exception:
-                self._conn.execute("ROLLBACK;")
-                raise
-
-    def rollback_scene_auto_art_reservation(
-        self,
-        role_id: str,
-        prev_snapshot: dict[str, Any] | None,
+    def settle_photo(
+        self, kind: str, role_id: str, reservation: dict[str, Any] | None, *, submitted: bool,
     ) -> None:
-        """Restore prior auto-scene-art state if a reserved job never actually ran."""
-        rid = str(role_id or "companion").strip() or "companion"
+        token = (reservation or {}).get("reservation_id")
+        if not token:
+            return
+        sql = "UPDATE photo_reservations SET confirmed=1" if submitted else "DELETE FROM photo_reservations"
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                if prev_snapshot is None:
-                    self._conn.execute("DELETE FROM scene_auto_art_state WHERE role_id=?", (rid,))
-                else:
-                    self._conn.execute(
-                        """
-                        INSERT INTO scene_auto_art_state (
-                            role_id, day_key, daily_count, last_triggered_ts, last_signature, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(role_id) DO UPDATE SET
-                            day_key=excluded.day_key,
-                            daily_count=excluded.daily_count,
-                            last_triggered_ts=excluded.last_triggered_ts,
-                            last_signature=excluded.last_signature,
-                            updated_at=excluded.updated_at
-                        """,
-                        (
-                            rid,
-                            str(prev_snapshot.get("day_key") or ""),
-                            int(prev_snapshot.get("daily_count") or 0),
-                            float(prev_snapshot.get("last_triggered_ts") or 0.0),
-                            str(prev_snapshot.get("last_signature") or ""),
-                            str(prev_snapshot.get("updated_at") or utc_now_iso()),
-                        ),
-                    )
-                self._conn.execute("COMMIT;")
-            except Exception:
-                self._conn.execute("ROLLBACK;")
-                raise
+            self._conn.execute(
+                sql + " WHERE reservation_id=? AND kind=? AND role_id=? AND confirmed=0",
+                (token, kind, str(role_id or "companion").strip() or "companion"),
+            )
+
+    def get_scene_auto_art_status(
+        self, role_id: str, *, cooldown_minutes: int = 30, daily_limit: int = 8, now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        return self.photo_budget_status(
+            "scene", role_id, cooldown_minutes=max(5, min(720, int(cooldown_minutes))),
+            daily_limit=max(1, min(50, int(daily_limit))), now_ts=now_ts,
+        )
+
+    def try_reserve_scene_auto_art(
+        self, role_id: str, *, signature: str, cooldown_minutes: int = 30,
+        daily_limit: int = 8, now_ts: float | None = None,
+    ) -> tuple[bool, str, dict[str, Any], dict[str, Any] | None]:
+        return self.reserve_photo(
+            "scene", role_id, signature=signature, cooldown_minutes=max(5, min(720, int(cooldown_minutes))),
+            daily_limit=max(1, min(50, int(daily_limit))), now_ts=now_ts,
+        )
+
+    def rollback_scene_auto_art_reservation(self, role_id: str, prev_snapshot: dict[str, Any] | None) -> None:
+        self.settle_photo("scene", role_id, prev_snapshot, submitted=False)
 
     # ---------------------------------------------------- Autonomous Itinerary Legs
     @staticmethod
