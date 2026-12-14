@@ -345,6 +345,18 @@ def test_security_sandbox_30_plus_malicious_payloads_and_wcag() -> None:
     assert contrast_ratio(eff["--mc-accent-ink"], eff["--mc-surface"]) >= 4.5
     assert contrast_ratio(eff["--mc-on-solid"], eff["--mc-accent-solid"]) >= 4.5
 
+    assert contrast_ratio("rgba(255,255,255,0)", "#000000") == 1
+    for alpha in (0, 0.02, 0.5):
+        overlay = validate_and_calibrate_theme_overlay({
+            "tokens": {"--mc-on-solid": f"rgba(255,255,255,{alpha})", "--mc-accent-solid": "#777777"},
+        })
+        for candidate in (overlay, soften_theme_overlay(overlay)):
+            colors = candidate["effective_tokens"]
+            assert colors["--mc-on-solid"].startswith("#")
+            assert contrast_ratio(colors["--mc-on-solid"], colors["--mc-accent-solid"]) >= 4.5
+    with pytest.raises(ValueError):
+        validate_and_calibrate_theme_overlay({"tokens": {"--mc-canvas": "#222222", "--mc-surface": "#bbbbbb"}})
+
     dark_unreadable = validate_and_calibrate_theme_overlay(
         {
             "name": "黑底黑字测试",
