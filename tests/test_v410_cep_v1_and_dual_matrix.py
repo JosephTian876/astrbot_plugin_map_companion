@@ -670,7 +670,9 @@ async def test_dual_matrix_zero_intrusion_full_synergy_and_hot_uninstall(tmp_pat
         assert "地点：" in host.whisper_calls[-1]["scene_hint"]
 
         r_b = await svc.scene_chat({"text": "一起去看日落吧", "sync_to_qq": True, "scope": "private"})
-        assert r_b["synced_to_qq"] is True
+        # The legacy host only confirms recording in chat history, not delivery.
+        assert r_b["history_recorded"] is True
+        assert r_b["synced_to_qq"] is False and r_b["delivery_status"] == "unknown"
         assert host.whisper_calls[-1]["sync_to_chat"] is True
 
         # S2-8: Group scope forces sync_to_chat=False and strips private fields

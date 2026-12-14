@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+from dataclasses import replace
 import json
 import sys
 import tempfile
@@ -194,6 +196,45 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
         self.assertFalse(calls[2]["payload"]["sync_to_qq"])
         self.assertIsNone(calls[2]["snapshot"]["user_live_context"])
         self.assertNotIn("SHOULD_BE_IGNORED", r_grp["reply_message"]["text"])
+        self.assertFalse(r_qq["synced_to_qq"])
+        self.assertEqual(r_qq["delivery_status"], "unknown")
+        self.assertFalse(qq_sync_notes)
+        marker = r_qq["reply_message"]["text"]
+        for public in (
+            calls[2], await self.svc.get_bootstrap(scope="group"), await self.svc.get_state(scope="group"),
+            await self.svc.build_text_summary(scope="group"), self.svc.poll_sse_events(scope="group"),
+        ):
+            self.assertNotIn(marker, json.dumps(public, ensure_ascii=False))
+
+    async def test_delayed_chat_does_not_restore_old_position_or_status(self) -> None:
+        svc = self.svc
+        rid, world, initial, place = svc.resolve_active_context()
+        waits = {text: asyncio.Event() for text in ("a", "b")}
+        entered = asyncio.Queue()
+
+        async def reply(payload, snapshot):
+            text = payload["text"]
+            entered.put_nowait(text)
+            await waits[text].wait()
+            return {"reply": f"private-{text}", "mood": "happy", "history_recorded": True}
+
+        svc.attach_hooks(scene_chat_handler=reply)
+        first = asyncio.create_task(svc.scene_chat({"text": "a"}))
+        self.assertEqual(await entered.get(), "a")
+        second = asyncio.create_task(svc.scene_chat({"text": "b"}))
+        self.assertEqual(await entered.get(), "b")
+        revised = replace(initial, queued_next_place_id="next", status_line="current", mood="calm")
+        svc.storage.upsert_presence(revised)
+        waits["b"].set()
+        self.assertTrue((await second)["history_recorded"])
+        self.assertEqual(svc.storage.get_presence(rid), revised)
+        await svc.switch_world({"preset_id": "campus_town"})
+        current = svc.storage.get_presence(rid)
+        waits["a"].set()
+        self.assertFalse((await first)["active_scene"])
+        self.assertEqual(svc.storage.get_presence(rid), current)
+        old = svc.storage.list_scene_messages(world.world_id, place_id=place.place_id)
+        self.assertTrue({"private-a", "private-b"}.issubset({message.text for message in old}))
 
     async def test_indoor_ai_remodel_honest_unavailable_and_zero_storage_mutation(self) -> None:
         _, world, _, _ = self.svc.resolve_active_context()

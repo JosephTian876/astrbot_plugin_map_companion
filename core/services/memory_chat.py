@@ -13,6 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 from .. import diagnostics
+from ..public_scope import public_world, public_place, public_snapshot
 from ..world_context_writer import (
     STANDALONE_SPATIAL_GUIDANCE,
     build_world_live_context,
@@ -280,22 +281,25 @@ class MemoryChatService(MapServiceBase):
             raise ValueError("text is required")
 
         def _resolve_chat_target_sync():
-            _, w, pres, cur_pl = self.resolve_active_context(payload.get("role_id"))
+            _, w, pres, cur_pl = self.resolve_active_context(
+                payload.get("role_id"), payload.get("world_id"), auto_advance_commute=False,
+            )
             pl = cur_pl
             req_place_id = payload.get("place_id") or payload.get("landmark_id")
             if not req_place_id and isinstance(payload.get("context"), Mapping):
                 req_place_id = payload["context"].get("landmark_id") or payload["context"].get("place_id")
             if req_place_id:
                 found = self.storage.get_place(w.world_id, str(req_place_id))
-                if found is not None:
-                    pl = found
+                if found is None or (is_group and found.kind == "wishlist"):
+                    raise ValueError("该地标不可用，请重新选择。")
+                pl = found
             return w, pres, pl
 
         world, presence, place = await asyncio.to_thread(_resolve_chat_target_sync)
 
         mode = str(payload.get("mode") or "scene").strip()[:32] or "scene"
-        sync_to_qq = bool(payload.get("sync_to_qq", False)) and (not is_group)
-        norm_context = self._normalize_quick_chat_context(payload, place=place)
+        sync_to_qq = payload.get("sync_to_qq") is True and not is_group
+        norm_context = {"surface": "scene"} if is_group else self._normalize_quick_chat_context(payload, place=place)
         snapshot_before = await self._build_snapshot_async(
             world=world, presence=presence, place=place, scope_kind=scope
         )
@@ -319,6 +323,9 @@ class MemoryChatService(MapServiceBase):
         next_mood = ""
         reply_source = ""
         synced_to_qq = False
+        history_recorded = False
+        delivery_status = "not_requested" if not sync_to_qq else "unknown"
+        refused = False
 
         if not is_group:
             override_raw = str(payload.get("reply_text_override") or "").strip()
@@ -331,7 +338,7 @@ class MemoryChatService(MapServiceBase):
         # (group snapshot_dict is already privacy-sanitized and sync_to_qq is forced False).
         if not reply_text and callable(self._scene_chat_handler):
             try:
-                handler_payload = dict(payload)
+                handler_payload = {} if is_group else dict(payload)
                 handler_payload.setdefault("role_id", world.role_id)
                 handler_payload.setdefault("world_id", world.world_id)
                 handler_payload["place_id"] = place.place_id
@@ -367,7 +374,7 @@ class MemoryChatService(MapServiceBase):
                 if is_group:
                     handler_payload.pop("reply_text_override", None)
                     handler_payload.pop("mood_override", None)
-                snapshot_dict = snapshot_before.to_dict()
+                snapshot_dict = public_snapshot(snapshot_before.to_dict()) if is_group else snapshot_before.to_dict()
                 sig = inspect.signature(self._scene_chat_handler)
                 params = list(sig.parameters.values())
                 accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
@@ -382,8 +389,8 @@ class MemoryChatService(MapServiceBase):
                         payload=handler_payload,
                         scene_snapshot=snapshot_dict,
                         role_id=world.role_id,
-                        world=world.to_dict(),
-                        place=place.to_dict(),
+                        world=public_world(world.to_dict()) if is_group else world.to_dict(),
+                        place=public_place(place.to_dict()) if is_group else place.to_dict(),
                         presence=(
                             self._sanitize_presence_for_group(presence.to_dict())
                             if is_group
@@ -398,21 +405,24 @@ class MemoryChatService(MapServiceBase):
                 if asyncio.iscoroutine(ext_res) or hasattr(ext_res, "__await__"):
                     ext_res = await ext_res
                 if isinstance(ext_res, Mapping):
-                    if ext_res.get("ok") is not False:
+                    refused = ext_res.get("ok") is False
+                    if not refused:
                         reply_text = str(ext_res.get("reply") or ext_res.get("text") or "").strip()
                         next_mood = str(ext_res.get("mood") or "").strip()
                         if reply_text:
                             reply_source = "scene_chat_bridge"
-                            synced_to_qq = bool(ext_res.get("synced_to_qq", sync_to_qq))
+                            history_recorded = ext_res.get("history_recorded") is True and not is_group
+                            synced_to_qq = sync_to_qq and (ext_res.get("delivered") is True or ext_res.get("synced_to_qq") is True)
+                            if sync_to_qq:
+                                delivery_status = "delivered" if synced_to_qq else str(ext_res.get("delivery_status") or "unknown")
                 elif isinstance(ext_res, str) and ext_res.strip():
                     reply_text = ext_res.strip()
                     reply_source = "scene_chat_bridge"
-                    synced_to_qq = bool(sync_to_qq)
             except Exception as exc:
                 diagnostics.logger.debug("Optional scene_chat_handler unavailable: %s", type(exc).__name__)
 
         # Fallback to real configured AstrBot LLM when scene_chat_handler did not answer.
-        if not reply_text and callable(self._llm_callable):
+        if not reply_text and not refused and callable(self._llm_callable):
             try:
                 sys_p, usr_p = self._build_scene_chat_llm_prompts(
                     world=world,
@@ -435,15 +445,15 @@ class MemoryChatService(MapServiceBase):
             return {
                 "ok": False,
                 "status": "unavailable",
-                "reason": "chat_bridge_unavailable",
-                "message": "当前未连接角色对话通道，请在 AstrBot 中启用对话模型或陪伴对话桥接后再试。",
+                "reason": "chat_bridge_rejected" if refused else "chat_bridge_unavailable",
+                "message": "当前会话未获授权或对话未完成。" if refused else "当前未连接角色对话通道，请检查对话模型或陪伴插件。",
                 "sync_to_qq": False,
                 "synced_to_qq": False,
                 "memory_synced": False,
                 "context": norm_context,
                 "user_message": user_msg.to_dict(),
                 "reply_message": None,
-                "scene_snapshot": snapshot_before.to_dict(),
+                "scene_snapshot": public_snapshot(snapshot_before.to_dict()) if is_group else snapshot_before.to_dict(),
             }
 
         reply_msg = SceneMessage(
@@ -459,36 +469,29 @@ class MemoryChatService(MapServiceBase):
             visibility=visibility,
         )
 
-        def _commit_chat_reply_sync() -> tuple[PresenceState, Any]:
-            cur_pres = presence
-            if not is_group:
-                with self.storage.transaction():
+        def _commit_chat_reply_sync():
+            with self.storage.transaction():
+                current = self.storage.get_presence(world.role_id)
+                same_place = bool(
+                    current and current.world_id == world.world_id and current.current_place_id == place.place_id
+                )
+                if not is_group and self.storage.get_place(world.world_id, place.place_id):
                     self.storage.add_scene_message(user_msg)
-                    if next_mood and next_mood != cur_pres.mood:
-                        cur_pres = self.storage.upsert_presence(
-                            replace(
-                                cur_pres,
-                                mood=next_mood,
-                                mood_label=MOOD_LABELS.get(next_mood, "平静"),
-                                status_line=reply_text,
-                                updated_at=utc_now_iso(),
-                            )
-                        )
-                    else:
-                        cur_pres = self.storage.upsert_presence(
-                            replace(cur_pres, status_line=reply_text, updated_at=utc_now_iso())
-                        )
                     self.storage.add_scene_message(reply_msg)
-            snap_after = self._build_snapshot_sync(
-                world=world,
-                presence=cur_pres,
-                place=place,
-                weather=WeatherInfo.from_dict(snapshot_before.weather),
-                scope_kind=scope,
-            )
-            return cur_pres, snap_after
+                    # A reply belongs to this conversation, never to the global status line.
+                    if same_place and next_mood and current == presence and next_mood != current.mood:
+                        current = self.storage.upsert_presence(replace(
+                            current, mood=next_mood, mood_label=MOOD_LABELS.get(next_mood, "平静"),
+                            updated_at=utc_now_iso(),
+                        ))
+            if not same_place:
+                return snapshot_before, False
+            return self._build_snapshot_sync(
+                world=world, presence=current, place=place,
+                weather=WeatherInfo.from_dict(snapshot_before.weather), scope_kind=scope,
+            ), True
 
-        presence, snapshot_after = await asyncio.to_thread(_commit_chat_reply_sync)
+        snapshot_after, still_here = await asyncio.to_thread(_commit_chat_reply_sync)
 
         memory_synced = False
         if not is_group and (mode == "quick_chat" or norm_context.get("surface") != "scene"):
@@ -508,6 +511,8 @@ class MemoryChatService(MapServiceBase):
                     visibility="private_pair",
                     extra_meta={
                         "quick_chat_surface": norm_context.get("surface", "scene"),
+                        "event_id": reply_msg.id,
+                        "idempotency_key": f"map_chat:{world.world_id}:{reply_msg.id}",
                         "sync_to_qq": sync_to_qq,
                         **{
                             k: v
@@ -516,26 +521,16 @@ class MemoryChatService(MapServiceBase):
                         },
                     },
                 )
-                memory_synced = bool(emit_res.get("emitted") or emit_res.get("forwarded"))
+                memory_synced = bool(not emit_res.get("queued") and (emit_res.get("emitted") or emit_res.get("forwarded")))
             except Exception as exc:
                 diagnostics.logger.debug("Silent quick-chat memory sync skipped: %s", type(exc).__name__)
 
-        if sync_to_qq and not synced_to_qq:
-            qq_sync_fn = getattr(self, "_scene_chat_qq_sync_fn", None)
-            if callable(qq_sync_fn):
-                try:
-                    sync_note = f"[{norm_context.get('landmark_name') or place.name}] 你：{text[:60]} / {world.role_name}：{reply_text[:80]}"
-                    sync_res = qq_sync_fn(role_id=world.role_id, note=sync_note)
-                    if inspect.isawaitable(sync_res):
-                        sync_res = await sync_res
-                    synced_to_qq = bool(isinstance(sync_res, Mapping) and sync_res.get("connected", sync_res.get("ok")))
-                except Exception as exc:
-                    diagnostics.logger.debug("Optional QQ chat sync skipped: %s", type(exc).__name__)
-
-        if not is_group:
+        # Never resubmit an ambiguous delivery through a second adapter.
+        if not is_group and still_here:
             self._schedule_broadcast(
                 "scene_update",
-                {"scene_snapshot": snapshot_after.to_dict(), "reply_message": reply_msg.to_dict()},
+                {"scene_snapshot": snapshot_after.to_dict(), "reply_message": reply_msg.to_dict(),
+                 "world_id": world.world_id, "role_id": world.role_id},
             )
         return {
             "ok": True,
@@ -543,11 +538,15 @@ class MemoryChatService(MapServiceBase):
             "source": reply_source,
             "sync_to_qq": sync_to_qq,
             "synced_to_qq": synced_to_qq,
+            "delivered": synced_to_qq,
+            "delivery_status": delivery_status,
+            "history_recorded": history_recorded,
+            "active_scene": still_here,
             "memory_synced": memory_synced,
             "context": norm_context,
             "user_message": user_msg.to_dict(),
             "reply_message": reply_msg.to_dict(),
-            "scene_snapshot": snapshot_after.to_dict(),
+            "scene_snapshot": public_snapshot(snapshot_after.to_dict()) if is_group else snapshot_after.to_dict(),
         }
 
     def add_memory(self, payload: Mapping[str, Any]) -> dict[str, Any]:
