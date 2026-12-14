@@ -19,6 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from .. import diagnostics
+from ..approved_artifacts import ApprovedArtifacts, ArtifactError
 from .common import *  # noqa: F401,F403
 from .common import (
     ArtVisionReviewGate,
@@ -246,152 +247,88 @@ class SceneArtMediaJobsMixin:
         """Non-blocking photo pin inline data-URL loader."""
         return await asyncio.to_thread(self.get_photo_pin_data_url, photo_key)
 
-    def _collect_companion_photos_sync(self, controller: Any, *, limit: int = 6) -> list[dict[str, Any]]:
-        """Read recent already-generated real photos from private_companion (0 API cost)."""
-        runtime = getattr(controller, "runtime", None)
-        if runtime is None:
-            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-            runtime = getattr(getattr(session, "application", None), "runtime", None)
-        if runtime is None:
-            return []
-        read_all = getattr(runtime, "read_all", None)
-        if not callable(read_all):
-            return []
-
-        raw_root = getattr(runtime, "data_root", None) or getattr(controller, "data_root", None)
-        media_root = (Path(raw_root) / "media" / "images") if isinstance(raw_root, (str, os.PathLike)) else None
-
-        found: list[dict[str, Any]] = []
-        seen_hashes: set[str] = set()
-
-        def _try_add(raw: bytes, label: str, created_at: str = "") -> None:
-            if len(found) >= limit or not raw or len(raw) > MAX_PHOTO_UPLOAD_BYTES:
-                return
-            if detect_avatar_image_format(raw) is None:
-                return
-            h = hashlib.sha256(raw).hexdigest()
-            if h in seen_hashes:
-                return
-            seen_hashes.add(h)
-            found.append({"bytes": raw, "sha256": h, "caption": label, "taken_at": created_at or utc_now_iso()})
-
-        for prefix, end, kind_label in (
-            ("daily-outfit-photo.v1:", "daily-outfit-photo.v1;", "陪伴插件 · 今日穿搭照"),
-            ("external-generated-album.v1:", "external-generated-album.v1;", "陪伴插件 · 生活相册"),
-        ):
-            if len(found) >= limit:
-                break
-            try:
-                rows = read_all(
-                    "SELECT key, value FROM runtime_metadata WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT 12",
-                    (prefix, end),
-                )
-            except Exception:
-                rows = ()
-            for row in rows or ():
-                if len(found) >= limit:
-                    break
-                try:
-                    doc = json.loads(row["value"])
-                    photo = doc.get("photo") if isinstance(doc, dict) and isinstance(doc.get("photo"), dict) else doc
-                    if not isinstance(photo, dict):
-                        continue
-                    rel_name = _safe_marker_name(photo.get("marker"))
-                    if rel_name and media_root is not None and (media_root / rel_name).is_file():
-                        _try_add(
-                            (media_root / rel_name).read_bytes(),
-                            str(photo.get("caption") or kind_label),
-                            str(photo.get("created_at") or ""),
-                        )
-                except Exception:
-                    continue
-
-        if len(found) < limit:
-            try:
-                rows = read_all(
-                    "SELECT content, descriptor_json FROM conversation_image_payloads ORDER BY rowid DESC LIMIT 16",
-                    (),
-                )
-            except Exception:
-                rows = ()
-            for row in rows or ():
-                if len(found) >= limit:
-                    break
-                try:
-                    raw_content = row["content"]
-                    marker = _safe_marker_name(raw_content)
-                    if marker and media_root is not None and (media_root / marker).is_file():
-                        _try_add((media_root / marker).read_bytes(), "陪伴插件 · 对话留影")
-                    elif isinstance(raw_content, (bytes, bytearray, memoryview)):
-                        _try_add(bytes(raw_content), "陪伴插件 · 对话留影")
-                except Exception:
-                    continue
-
-        return found
-
     async def sync_companion_photos(
-        self,
-        *,
-        role_id: str | None = None,
-        place_id: str | None = None,
-        limit: int = 6,
+        self, *, role_id: str | None = None, world_id: str | None = None,
+        place_id: str | None = None, limit: int = 6,
     ) -> dict[str, Any]:
-        """Auto-sync real already-generated photos from private_companion into map photo pins."""
-        api = self._host_api_fn()
-        controller = getattr(api, "controller", None) if api is not None else None
-        if controller is None:
-            return {
-                "ok": False,
-                "imported_count": 0,
-                "synced_count": 0,
-                "pins": [],
-                "message": "尚未检测到运行中的陪伴插件，无法同步生活照（你可以直接上传本地图片或调用生图绘制）。",
-            }
-
-        rid, world, _presence, place = await asyncio.to_thread(
-            self.service.resolve_active_context, role_id=role_id
+        """Import only completed generated artifacts bound to this approved window."""
+        return await asyncio.to_thread(
+            self._import_approved_photos, role_id, world_id, place_id, max(1, min(12, limit)),
         )
-        target_pid = str(place_id or place.place_id)
-        existing_pins = await asyncio.to_thread(
-            self.service.storage.list_photo_pins, world.world_id, include_private=True
-        )
-        existing_artifacts = {str(p.artifact_id or "") for p in existing_pins if p.artifact_id}
 
-        items = await asyncio.to_thread(self._collect_companion_photos_sync, controller, limit=max(1, min(12, limit)))
+    def _import_approved_photos(self, role_id, world_id, place_id, limit) -> dict[str, Any]:
         imported: list[dict[str, Any]] = []
-        for item in items:
-            art_key = f"companion_sha256:{item['sha256'][:24]}"
-            if art_key in existing_artifacts:
-                continue
-            existing_artifacts.add(art_key)
-            pin = await asyncio.to_thread(
-                self._create_photo_pin_from_bytes,
-                raw=item["bytes"],
-                role_id=rid,
-                place_id=target_pid,
-                caption=item["caption"],
-                source_tag="companion_sync",
-                artifact_id=art_key,
-                taken_at=item["taken_at"],
-            )
-            imported.append(pin)
+        skipped = 0
 
-        if not imported:
+        def receipt(ok: bool, reason: str, message: str) -> dict[str, Any]:
+            count = len(imported)
             return {
-                "ok": True,
-                "imported_count": 0,
-                "synced_count": 0,
-                "pins": [],
-                "message": "已检查陪伴插件相册：暂无尚未同步的新生活照。",
+                "ok": ok, "reason": reason, "imported_count": count, "synced_count": count,
+                "skipped_count": skipped, "pins": imported, "message": message,
             }
 
-        return {
-            "ok": True,
-            "imported_count": len(imported),
-            "synced_count": len(imported),
-            "pins": imported,
-            "message": f"已从陪伴插件自动同步 {len(imported)} 张真实生活照到地图照片墙！",
-        }
+        try:
+            if not self.service.config.get("enable_companion_bridge", True):
+                raise ArtifactError("bridge_disabled")
+            session = ApprovedArtifacts(self._host_api_fn(), role_id or "")
+            rid = session.grant["map_role_id"]
+            target = MediaTarget.resolve(self.service, rid, world_id or "")
+            presence = self.service.storage.get_presence(rid)
+            if not presence or presence.world_id != target.world_id:
+                raise ArtifactError("target_changed")
+            pid = str(place_id or presence.current_place_id).strip()
+            place = self.service.storage.get_place(target.world_id, pid)
+            if not place:
+                raise ArtifactError("target_changed")
+            items = session.list(limit)
+            for item in items:
+                if not session.eligible(item):
+                    skipped += 1
+                    continue
+                aid = item["artifact_id"]
+                digest = item["sha256"]
+                if self.service.storage.list_photo_pins(
+                    target.world_id, place_id=pid, role_id=rid, owned=True, limit=1, source=("", digest, aid),
+                ):
+                    continue
+                raw = session.read(aid, sha256=digest)
+                clean, _, _ = sanitize_and_strip_exif(raw)
+                session.check()
+                current = self.service.storage.get_presence(rid)
+                if (not current or current.world_id != target.world_id
+                        or not place_id and current.current_place_id != pid
+                        or self.service.storage.get_place(target.world_id, pid) != place
+                        or self.service.private_owner(rid) != target.owner):
+                    raise ArtifactError("target_changed")
+                pin = self._create_photo_pin_from_bytes(
+                    raw=clean, media_target=target, role_id=rid, place_id=pid,
+                    caption=f"{place.name} · 生活照", source_tag="companion_sync", artifact_id=aid,
+                    taken_at=item.get("created_at"), sha256=digest,
+                )
+                if not pin.get("deduplicated"):
+                    imported.append(pin)
+            session.check()
+        except ArtifactError as exc:
+            messages = {
+                "capability_denied": "请先为当前私聊窗口授权读取陪伴图库。",
+                "account_not_authorized": "请先在陪伴插件中授权当前私聊窗口。",
+                "unsupported_host": "当前陪伴版本尚未提供授权图库接口。",
+                "not_connected": "陪伴插件尚未连接。",
+                "bridge_disabled": "已关闭陪伴联动。",
+                "ambiguous_target": "有多个可用窗口，请先确认同步目标。",
+                "target_changed": "地点或世界已变化，请重新选择。",
+                "authorization_changed": "授权已变化，请刷新后重新确认。",
+            }
+            if exc.reason in ("authorization_changed", "target_changed", "account_not_authorized"):
+                imported.clear()
+            return receipt(False, exc.reason, messages.get(exc.reason, "部分作品暂时无法核实，请稍后重试。"))
+        except (ValueError, OSError):
+            return receipt(False, "invalid_artifact", "作品或地点暂时无法核实，请刷新后重试。")
+        if skipped:
+            return receipt(False, "unverified_artifacts", f"已同步 {len(imported)} 张，另有 {skipped} 项未能确认归属。")
+        if not imported:
+            return receipt(True, "no_new_photos", "已检查陪伴相册，暂无新生活照。")
+        return receipt(True, "imported", f"已同步 {len(imported)} 张生活照。")
 
     # ------------------------------------ Platform-Agnostic Private Chat Sync
     async def sync_scene_to_chat(

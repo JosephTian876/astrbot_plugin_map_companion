@@ -442,6 +442,9 @@ def test_visual_brief_excludes_image_edit_and_cosplay_and_artifact_api_only(tmp_
         cb._host_api = SimpleNamespace(
             read_extension_artifact=lambda aid: {"content": _TINY_PNG} if aid == "imgart_cep_v2" else None
         )
+        assert cb._resolve_foreign_artifact_bytes(artifact_id="imgart_cep_v2") is None
+        from approved_artifact_fixture import ArtifactHost
+        cb._host_api = ArtifactHost(svc._primary_role_id(), {"imgart_cep_v2": _TINY_PNG}).window
         assert cb._resolve_foreign_artifact_bytes(artifact_id="imgart_cep_v2") == _TINY_PNG
         assert cb._resolve_foreign_artifact_bytes(artifact_id="imgart_missing") is None
 

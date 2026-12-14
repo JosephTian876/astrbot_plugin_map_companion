@@ -668,9 +668,10 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
 
         # Expose artifact bytes via CEP read_extension_artifact (zero direct SQLite scraping!)
         img_bytes = _make_png((210, 120, 90), (80, 60))
-        cb._host_api = types.SimpleNamespace(
-            read_extension_artifact=lambda aid: img_bytes if aid == "imgart_live01" else None
-        )
+        from approved_artifact_fixture import ArtifactHost
+        host = ArtifactHost(rid, {"imgart_live01": img_bytes})
+        cb._host_api = host.window
+        self.svc.attach_hooks(memory_target_fn=cb._window_target)
 
         # 1) Live on_photo_generated resolves /artifacts/imgart_live01 into local ./api/photos/image/ph_...
         pin = cb.on_photo_generated(
@@ -680,6 +681,7 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
                 "caption": "午后晴空快照",
                 "thumb_ref": "/artifacts/imgart_live01",
                 "artifact_id": "imgart_live01",
+                "window_id": host.target["window_id"], "user_id": host.target["user_id"],
             }
         )
         self.assertIsNotNone(pin)
@@ -744,12 +746,10 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
 
         img_bytes = _make_png((95, 165, 220), (64, 48))
 
-        def _fake_read_extension_artifact(artifact_id: str) -> bytes | None:
-            if artifact_id == "imgart_pcnimg01":
-                return img_bytes
-            return None
-
-        cb._host_api = types.SimpleNamespace(read_extension_artifact=_fake_read_extension_artifact)
+        from approved_artifact_fixture import ArtifactHost
+        host = ArtifactHost(rid, {"imgart_pcnimg01": img_bytes})
+        cb._host_api = host.window
+        self.svc.attach_hooks(memory_target_fn=cb._window_target)
 
         # 1) Unknown / non-image artifact returns None cleanly (zero direct SQLite scraping!)
         self.assertIsNone(cb._resolve_foreign_artifact_bytes(artifact_id="imgart_badpath"))

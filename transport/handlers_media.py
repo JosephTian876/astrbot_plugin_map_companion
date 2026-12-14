@@ -681,13 +681,15 @@ async def h_photos_sync_companion(ctx: RouterContext, req: NeutralRequest) -> Ht
     try:
         payload = await req.json()
         res = await ctx.scene_art_bridge.sync_companion_photos(
-            role_id=payload.get("role_id"),
+            role_id=payload.get("role_id"), world_id=payload.get("world_id"),
             place_id=payload.get("place_id"),
             limit=int(payload.get("limit") or 6),
         )
         return ok(res)
-    except Exception as exc:
-        return err(f"同步陪伴生活照失败：{exc}", 400)
+    except (ValueError, TypeError):
+        return err("地点或同步数量无效。", 400)
+    except Exception:
+        return err("图库暂时无法访问，请稍后重试。", 503)
 
 
 @route_handler("photo_pin_image")

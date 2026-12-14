@@ -32,6 +32,7 @@ from uuid import uuid4
 from . import diagnostics
 from .extension_window import COMPANION_ID, ExtensionWindow, active_star
 from .readonly_role import RoleReader
+from .approved_artifacts import ApprovedArtifacts, ArtifactError
 
 try:
     from ..core.fog_of_war import (
@@ -51,6 +52,7 @@ try:
         build_scene_visual_brief_text,
         build_world_live_context,
     )
+    from ..core.media_access import MediaTarget
     from ..core.services.role_scope import current_memory_target
     from ..core.world_models import DEFAULT_ROLE_NAME, utc_now_iso
     from .gateway_mount import MAP_PROXY_PREFIX, MapGatewayMount
@@ -80,6 +82,7 @@ except ImportError:
         build_scene_visual_brief_text,
         build_world_live_context,
     )
+    from core.media_access import MediaTarget
     from core.services.role_scope import current_memory_target
     from core.world_models import DEFAULT_ROLE_NAME, utc_now_iso
     from bridges.gateway_mount import MAP_PROXY_PREFIX, MapGatewayMount
@@ -1144,9 +1147,14 @@ class CompanionBridge:
         pin_requested = merged.get("pin_to_map")
         if pin_requested is None and "pin_to_map" in extras:
             pin_requested = extras.get("pin_to_map")
-        if pin_requested is None:
+        if isinstance(self._host_api, ExtensionWindow):
+            pin_requested = payload.get("pin_to_map")
+            if any(inner.get(key) and inner[key] != payload.get(key)
+                   for key in ("window_id", "account_id", "role_id", "user_id")):
+                return {"pinned": False, "pinned_to_map": False, "reason": "identity_conflict"}
+        elif pin_requested is None:
             pin_requested = bool(self.service.config.get("auto_pin_mobile_moments", False))
-        if not bool(pin_requested):
+        if pin_requested is not True:
             return {"pinned": False, "pin_id": "", "pinned_to_map": False, "map_pin_id": "", "skipped": True}
 
         loc = merged.get("location") if isinstance(merged.get("location"), Mapping) else {}
@@ -1160,7 +1168,9 @@ class CompanionBridge:
             "caption": str(merged.get("caption") or "").strip(),
             "artifact_id": str(merged.get("moment_id") or merged.get("artifact_id") or "").strip(),
             "taken_at": str(merged.get("taken_at") or "").strip(),
-            "thumb_ref": str(merged.get("thumb_ref") or merged.get("photo_url") or merged.get("file_path") or "").strip(),
+            "thumb_ref": str(merged.get("thumb_ref") or merged.get("photo_url") or "").strip(),
+            "window_id": merged.get("window_id"), "account_id": merged.get("account_id"),
+            "world_id": merged.get("world_id") or extras.get("world_id"),
         }
         if lat is not None and lng is not None:
             event["lat"] = lat
@@ -1172,12 +1182,10 @@ class CompanionBridge:
             "image_base64",
             "base64",
             "data_url",
-            "file_path",
-            "image_path",
         ):
             if merged.get(media_key) not in (None, ""):
                 event[media_key] = merged[media_key]
-        res = self.on_photo_generated(event)
+        res = self.on_photo_generated(event, _confirmed_moment=True)
         out = dict(res) if isinstance(res, Mapping) else {"pinned": False}
         pinned = bool(out.get("pinned", False))
         pin_id = str(out.get("pin_id") or "")
@@ -2088,10 +2096,6 @@ class CompanionBridge:
             parsed = _extract_mood(raw)
             if parsed is not None:
                 return _store_mood(parsed)
-        if any(pc.name in ("get_companion_mood", "get_live_mood") for pc in public_mood_sources):
-            # A Plan-A host answered authoritatively (possibly "no mood yet"); never scrape private internals.
-            return _store_mood(None)
-
         return _store_mood(None)
 
     def _resolve_bound_identity(self, api: Any, *, user_id: str = "", role_id: str = "") -> tuple[str, str]:
@@ -2099,7 +2103,8 @@ class CompanionBridge:
         if isinstance(api, ExtensionWindow):
             target = self._window_target(role_id=role_id, user_id=user_id)
             return (target["user_id"], target["role_id"]) if target else ("", "")
-        eff_uid = str(user_id or self._resolved_user_id or "").strip()
+        event = current_memory_target() or {}
+        eff_uid = str(user_id or event.get("user_id") or self._resolved_user_id or "").strip()
         req_rid = str(role_id or "").strip()
         eff_rid = self.resolve_host_role_id(req_rid) if req_rid else self.resolve_host_role_id("")
         if not eff_rid:
@@ -4103,31 +4108,6 @@ class CompanionBridge:
         }
 
     # ------------------------------------------ Callback (E): Photo Generated
-    _PCNIMG_MARKER = b"\x00PCNIMG1/"
-    _PCNIMG_REL_RE = re.compile(r"^[0-9a-f]{2}/[0-9a-f]{64}\.(?:png|jpg|jpeg|webp|gif|bin)$")
-
-    @classmethod
-    def _resolve_pcnimg_marker(cls, raw: bytes, db_file: Path) -> bytes | None:
-        """Decode content-addressed ``\\x00PCNIMG1/<2-hex>/<64-hex>.<ext>`` offload pointers safely."""
-        if not raw or not raw.startswith(cls._PCNIMG_MARKER):
-            return None
-        try:
-            rel = raw[len(cls._PCNIMG_MARKER) :].decode("ascii", errors="strict")
-        except UnicodeDecodeError:
-            return None
-        if not cls._PCNIMG_REL_RE.match(rel):
-            return None
-        try:
-            media_root = (db_file.parent / "media" / "images").resolve()
-            target = (media_root / rel).resolve()
-            target.relative_to(media_root)
-            if not target.is_file():
-                return None
-            data = target.read_bytes()
-            return data if cls._looks_like_image_bytes(data) else None
-        except Exception:
-            return None
-
     @staticmethod
     def _extract_imgart_id(thumb_ref: str, artifact_id: str) -> str:
         aid = str(artifact_id or "").strip()
@@ -4149,30 +4129,26 @@ class CompanionBridge:
             or raw.startswith((b"GIF87a", b"GIF89a"))
         )
 
-    @staticmethod
-    def _detect_image_ext(raw: bytes) -> tuple[str, str]:
-        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-            return "image/png", "png"
-        if raw.startswith(b"\xff\xd8\xff"):
-            return "image/jpeg", "jpg"
-        if raw.startswith(b"RIFF") and b"WEBP" in raw[:16]:
-            return "image/webp", "webp"
-        return "image/png", "png"
-
     def _resolve_foreign_artifact_bytes(
-        self,
-        *,
-        artifact_id: str = "",
-        thumb_ref: str = "",
-        event: Mapping[str, Any] | None = None,
+        self, *, artifact_id: str = "", thumb_ref: str = "",
+        event: Mapping[str, Any] | None = None, confirmed_moment: bool = False,
     ) -> bytes | None:
-        """Resolve real image bytes via event payload, CEP ``read_extension_artifact``, or host in-memory store.
-
-        Strictly zero cross-plugin filesystem walking or direct host DB scraping!
-        """
+        """An artifact identifier or file path cannot independently grant media access."""
         ev = event if isinstance(event, Mapping) else {}
+        api = self._available_api()
+        if isinstance(api, ExtensionWindow) and not confirmed_moment:
+            aid = self._extract_imgart_id(thumb_ref, artifact_id)
+            if not aid:
+                return None
+            try:
+                return ApprovedArtifacts(api, ev.get("role_id") or "", ev.get("user_id") or "").read(aid)
+            except ArtifactError:
+                return None
+        if isinstance(self._host_api, ExtensionWindow) and not api:
+            return None
         raw_direct = ev.get("image_bytes") or ev.get("bytes") or ev.get("content")
-        if isinstance(raw_direct, (bytes, bytearray, memoryview)) and self._looks_like_image_bytes(bytes(raw_direct)):
+        if (isinstance(raw_direct, (bytes, bytearray, memoryview)) and len(raw_direct) <= 8 * 1024 * 1024
+                and self._looks_like_image_bytes(bytes(raw_direct))):
             return bytes(raw_direct)
 
         b64_val = str(
@@ -4182,212 +4158,97 @@ class CompanionBridge:
             or ev.get("data_url")
             or ""
         ).strip()
-        if b64_val:
+        if b64_val and len(b64_val) <= 12 * 1024 * 1024:
             try:
                 if b64_val.startswith("data:") and "," in b64_val:
                     b64_val = b64_val.split(",", 1)[1]
-                decoded = base64.b64decode(b64_val, validate=False)
+                decoded = base64.b64decode(b64_val, validate=True)
                 if self._looks_like_image_bytes(decoded):
                     return decoded
             except Exception:
                 pass
 
-        for path_key in ("file_path", "image_path", "path"):
-            fp = str(ev.get(path_key) or "").strip()
-            if fp:
-                try:
-                    p = Path(fp)
-                    if p.is_file():
-                        data = p.read_bytes()
-                        if self._looks_like_image_bytes(data):
-                            return data
-                except Exception:
-                    pass
-
-        aid = self._extract_imgart_id(thumb_ref, artifact_id)
-        if not aid:
-            return None
-
-        def _extract_bytes_from_artifact_result(art: Any) -> bytes | None:
-            if art is None:
-                return None
-            if isinstance(art, (bytes, bytearray, memoryview)):
-                raw_b = bytes(art)
-                return raw_b if self._looks_like_image_bytes(raw_b) else None
-            for b_attr in ("bytes", "content", "data", "raw_bytes"):
-                bv = art.get(b_attr) if isinstance(art, Mapping) else getattr(art, b_attr, None)
-                if isinstance(bv, (bytes, bytearray, memoryview)) and self._looks_like_image_bytes(bytes(bv)):
-                    return bytes(bv)
-            for b64_attr in ("media_base64", "image_base64", "base64", "data_url"):
-                sv = art.get(b64_attr) if isinstance(art, Mapping) else getattr(art, b64_attr, None)
-                if isinstance(sv, str) and sv.strip():
-                    try:
-                        sval = sv.strip()
-                        if sval.startswith("data:") and "," in sval:
-                            sval = sval.split(",", 1)[1]
-                        dec = base64.b64decode(sval, validate=False)
-                        if self._looks_like_image_bytes(dec):
-                            return dec
-                    except Exception:
-                        pass
-            for p_attr in ("file_path", "path", "blob_path", "storage_path"):
-                pv = art.get(p_attr) if isinstance(art, Mapping) else getattr(art, p_attr, None)
-                if pv and Path(str(pv)).is_file():
-                    try:
-                        data = Path(str(pv)).read_bytes()
-                        if self._looks_like_image_bytes(data):
-                            return data
-                    except Exception:
-                        pass
-            return None
-
-        api = self._available_api()
-        if api is None:
-            return None
-
-        # 1. Preferred CEP v2 standard artifact read API (zero internal DB coupling!)
-        caps = self._peer(api)
-        if caps is not None:
-            reader = caps.first(("read_extension_artifact", "get_extension_artifact", "read_artifact_bytes"))
-            if reader is not None and reader.can_call(aid):
-                try:
-                    raw_art = reader.call(aid)
-                    if not discard_awaitable(raw_art):
-                        extracted = _extract_bytes_from_artifact_result(raw_art)
-                        if extracted is not None:
-                            return extracted
-                except Exception as exc:
-                    diagnostics.logger.debug("CEP read_extension_artifact(%s) skipped: %s", aid, type(exc).__name__)
-
-        # 2. Clean in-memory host native image service store probe (no SQLite scraping, no os.walk!)
-        controller = getattr(api, "controller", None)
-        if controller is not None:
-            native_ext = getattr(controller, "native_extensions", None)
-            svc_getter = getattr(native_ext, "service", None) if native_ext is not None else None
-            img_owner = None
-            if callable(svc_getter):
-                try:
-                    img_owner = svc_getter("image")
-                except Exception:
-                    img_owner = None
-            if img_owner is not None:
-                store = getattr(img_owner, "store", None) or img_owner
-                for fn_name in ("read_artifact_bytes", "get_artifact_bytes"):
-                    fn = getattr(store, fn_name, None)
-                    if callable(fn):
-                        try:
-                            data = fn(aid)
-                            if isinstance(data, (bytes, bytearray, memoryview)) and self._looks_like_image_bytes(bytes(data)):
-                                return bytes(data)
-                        except Exception:
-                            pass
-                for fn_name in ("artifact", "get_artifact", "find_artifact"):
-                    fn = getattr(store, fn_name, None)
-                    if callable(fn):
-                        try:
-                            extracted = _extract_bytes_from_artifact_result(fn(aid))
-                            if extracted is not None:
-                                return extracted
-                        except Exception:
-                            pass
         return None
 
-    def _persist_local_photo_bytes(
-        self,
-        raw: bytes,
-        *,
-        place_id: str,
-        caption: str,
-        source_tag: str = "companion_artifact",
-    ) -> tuple[str, str]:
-        """Persist bytes into map_companion's local ``photo_pins`` directory; returns ``(pin_key, thumb_ref)``."""
-        bridge = self._scene_art_bridge
-        if bridge is not None and callable(getattr(bridge, "_write_image_by_key", None)) and hasattr(bridge, "photo_pins_dir"):
-            pin_key = f"ph_{uuid4().hex[:14]}"
-            _mime, _ext, etag = bridge._write_image_by_key(
-                bridge.photo_pins_dir,
-                pin_key,
-                raw,
-                meta={"source": source_tag, "place_id": place_id, "caption": caption[:160]},
-            )
-            return pin_key, f"./api/photos/image/{pin_key}?v={etag}"
-
-        photo_dir = self.service.data_dir / "photo_pins"
-        photo_dir.mkdir(parents=True, exist_ok=True)
-        pin_key = f"ph_{uuid4().hex[:14]}"
-        mime, ext = self._detect_image_ext(raw)
-        etag = hashlib.sha256(raw).hexdigest()[:12]
-        (photo_dir / f"{pin_key}.{ext}").write_bytes(raw)
-        meta = {
-            "etag": etag,
-            "mime_type": mime,
-            "ext": ext,
-            "source": source_tag,
-            "place_id": place_id,
-            "caption": caption[:160],
-            "updated_at": utc_now_iso(),
-        }
-        (photo_dir / f"{pin_key}.meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-        return pin_key, f"./api/photos/image/{pin_key}?v={etag}"
-
     def _backfill_foreign_photo_pins(self) -> dict[str, int]:
-        """Idempotently repair existing ``/artifacts/imgart_*`` rows into local servable ``./api/photos/image/ph_*``."""
-        repaired = 0
-        marked_unresolvable = 0
+        """Upgrade proven legacy references for the selected window, never scan another plugin's storage."""
+        stats = {"repaired": 0, "marked_unresolvable": 0}
+        bridge = self._scene_art_bridge
+        if bridge is None:
+            return stats
         try:
-            for world in self.service.storage.list_worlds():
-                pins = self.service.storage.list_photo_pins(world.world_id, include_private=True, limit=200)
-                for pin in pins:
-                    thumb = str(pin.thumb_ref or "").strip()
-                    aid = str(pin.artifact_id or "").strip()
-                    retry_unresolvable = (
-                        aid.startswith("unresolvable:imgart_")
-                        and not thumb.startswith("./api/photos/image/")
+            session = ApprovedArtifacts(self._available_api())
+            rid = session.grant["map_role_id"]
+            target = MediaTarget.resolve(self.service, rid)
+            pins = self.service.storage.list_photo_pins(target.world_id, role_id=rid, owned=True, limit=200)
+            for pin in pins:
+                if pin.thumb_ref.startswith("./api/photos/image/"):
+                    continue
+                aid = self._extract_imgart_id(pin.thumb_ref, pin.artifact_id.removeprefix("unresolvable:"))
+                if not aid:
+                    continue
+                try:
+                    data = session.read(aid)
+                except ArtifactError as exc:
+                    if exc.reason != "artifact_not_found":
+                        raise
+                    if not pin.artifact_id.startswith("unresolvable:"):
+                        session.check()
+                        self.service.storage.add_photo_pin(replace(pin, thumb_ref="", artifact_id=f"unresolvable:{aid}"))
+                        stats["marked_unresolvable"] += 1
+                    continue
+                key = f"ph_{uuid4().hex[:14]}"
+                session.check()
+                _, _, etag = bridge._write_image_by_key(
+                    bridge.photo_pins_dir, key, data, media_target=target, pin_id=pin.pin_id,
+                    meta={"source": "companion_backfill", "place_id": pin.place_id},
+                )
+                with self.service.storage.transaction():
+                    latest = self.service.storage.list_photo_pins(
+                        target.world_id, role_id=rid, owned=True, pin_id=pin.pin_id, limit=1,
                     )
-                    is_foreign = (
-                        thumb.startswith("/artifacts/")
-                        or (aid.startswith("imgart_") and not thumb.startswith("./api/photos/image/"))
-                        or retry_unresolvable
-                    )
-                    if not is_foreign:
+                    if latest != [pin]:
                         continue
-                    lookup_aid = aid[len("unresolvable:") :] if retry_unresolvable else aid
-                    img_bytes = self._resolve_foreign_artifact_bytes(artifact_id=lookup_aid, thumb_ref=thumb)
-                    if img_bytes:
-                        pin_key, local_ref = self._persist_local_photo_bytes(
-                            img_bytes,
-                            place_id=pin.place_id,
-                            caption=pin.caption,
-                            source_tag="companion_backfill",
-                        )
-                        fixed = replace(pin, thumb_ref=local_ref, artifact_id=f"local:{pin_key}")
-                        self.service.storage.add_photo_pin(fixed)
-                        repaired += 1
-                    elif not retry_unresolvable:
-                        clean_aid = self._extract_imgart_id(thumb, aid) or aid or pin.pin_id
-                        cleaned = replace(pin, thumb_ref="", artifact_id=f"unresolvable:{clean_aid}")
-                        self.service.storage.add_photo_pin(cleaned)
-                        marked_unresolvable += 1
-        except Exception as exc:
-            diagnostics.logger.debug("Foreign photo pin backfill skipped: %s", type(exc).__name__)
-        return {"repaired": repaired, "marked_unresolvable": marked_unresolvable}
+                    self.service.storage.add_photo_pin(replace(
+                        pin, thumb_ref=target.link(f"./api/photos/image/{key}", etag), artifact_id=f"local:{key}",
+                    ))
+                    stats["repaired"] += 1
+        except (ArtifactError, OSError, ValueError) as exc:
+            diagnostics.logger.debug("Photo migration skipped: %s", type(exc).__name__)
+        return stats
 
-    def on_photo_generated(self, event: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    def on_photo_generated(
+        self, event: Mapping[str, Any] | None = None, *, _confirmed_moment: bool = False,
+    ) -> dict[str, Any] | None:
         """Auto-pin generated photos onto the real place or en-route coordinates with accurate factual captions."""
         if not self._is_enabled_fn() or not event:
             return None
         ev = dict(event)
         scope_kind, role_id = self._extract_scope_and_role(ev)
         user_id = str(ev.get("user_id") or "").strip()
-        _, world, presence, place = self.service.resolve_active_context(role_id=role_id)
+        current = self._available_api()
+        grant = None
+        if isinstance(self._host_api, ExtensionWindow):
+            grant = current.callback_target(ev, "artifacts.read") if current else None
+            if not grant or scope_kind != "private":
+                return {"pinned": False, "reason": "capability_denied"}
+            primary = current.target()
+            role_id = primary["map_role_id"] if primary.get("window_id") == grant["window_id"] else grant["map_role_id"]
+        rid, world, presence, place = self.service.resolve_active_context(role_id=role_id)
+        if ev.get("world_id") and ev["world_id"] != world.world_id:
+            return {"pinned": False, "reason": "target_changed"}
+        if ev.get("origin") in ("received", "attachment") or ev.get("status") in ("failed", "deleted", "pending"):
+            return {"pinned": False, "reason": "not_generated"}
         visibility = "private_pair" if scope_kind == "private" else "public"
 
         explicit_place_id = str(ev.get("place_id") or "").strip()
         target_place = (
             self.service.storage.get_place(world.world_id, explicit_place_id)
             if explicit_place_id
-            else None
-        ) or place
+            else place
+        )
+        if target_place is None:
+            return {"pinned": False, "reason": "target_changed"}
         target_place_id = target_place.place_id
 
         pin_lat, pin_lng, is_en_route = resolve_photo_pin_coords(
@@ -4471,15 +4332,19 @@ class CompanionBridge:
             resolved_bytes = self._resolve_foreign_artifact_bytes(
                 artifact_id=raw_aid,
                 thumb_ref=raw_thumb,
-                event=ev,
+                event=ev, confirmed_moment=_confirmed_moment,
             )
+            if grant and not current.current(grant):
+                return {"pinned": False, "reason": "authorization_changed"}
             if resolved_bytes:
                 sha256_hex = hashlib.sha256(resolved_bytes).hexdigest()
                 bridge = self._scene_art_bridge
                 if bridge is not None and callable(getattr(bridge, "_create_photo_pin_from_bytes", None)):
                     create_kwargs: dict[str, Any] = {
                         "raw": resolved_bytes,
-                        "role_id": role_id,
+                        "role_id": rid,
+                        "media_target": MediaTarget.resolve(self.service, rid, world.world_id),
+                        "artifact_id": raw_aid,
                         "place_id": target_place_id,
                         "caption": caption,
                         "source_tag": "companion_photo_generated",
@@ -4508,38 +4373,7 @@ class CompanionBridge:
                         "thumb_ref": pin_dict.get("thumb_ref", ""),
                         "copied_local": True,
                     }
-                pin_key, local_ref = self._persist_local_photo_bytes(
-                    resolved_bytes,
-                    place_id=target_place_id,
-                    caption=caption,
-                    source_tag="companion_photo_generated",
-                )
-                pin_payload: dict[str, Any] = {
-                    "role_id": role_id,
-                    "place_id": target_place_id,
-                    "caption": caption,
-                    "thumb_ref": local_ref,
-                    "artifact_id": f"local:{pin_key}",
-                    "taken_at": taken_at,
-                    "visibility": visibility,
-                    "sha256": sha256_hex,
-                    **extra_pin_meta,
-                }
-                if user_id:
-                    pin_payload["user_id"] = user_id
-                res = self.service.pin_photo(pin_payload)
-                pin = res["pin"]
-                return {
-                    "pinned": True,
-                    "pin_id": pin["pin_id"],
-                    "place_id": pin["place_id"],
-                    "caption": pin.get("caption", caption),
-                    "lat": pin.get("lat", pin_lat),
-                    "lng": pin.get("lng", pin_lng),
-                    "en_route": bool(pin.get("en_route", is_en_route)),
-                    "thumb_ref": pin.get("thumb_ref", ""),
-                    "copied_local": True,
-                }
+                return {"pinned": False, "reason": "local_storage_unavailable"}
             # Unresolvable foreign /artifacts/* path -> never persist a guaranteed-404 thumb_ref!
             if raw_thumb.startswith("/artifacts/"):
                 return {
@@ -4554,7 +4388,7 @@ class CompanionBridge:
                     "place_id": target_place_id,
                 }
 
-        if not raw_thumb:
+        if not raw_thumb.startswith("./api/photos/image/") or grant:
             return {
                 "pinned": False,
                 "reason": "no_resolvable_media",

@@ -525,19 +525,19 @@ class TestSleepSSOTAndTimezoneAlignment(unittest.TestCase):
         bridge = CompanionBridge(self.svc)
         bridge._host_api = _FakeHost()
         bridge._registration_id = "reg_identity_check"
-        snap = bridge.get_companion_snapshot()
+        from core.services.role_scope import bind_memory_target
+        from memory_fixture import private_target
+        with bind_memory_target(private_target("user_9988")(role_id="role_sync")):
+            snap = bridge.get_companion_snapshot(role_id="role_sync")
         self.assertGreaterEqual(len(captured_calls), 1)
         self.assertEqual(captured_calls[0]["user_id"], "user_9988")
         self.assertEqual(captured_calls[0]["role_id"], "role_sync")
         self.assertTrue(snap["is_sleeping"])
         self.assertEqual(snap["effective_timezone"], "Asia/Shanghai")
-        for sql, params in queried_sql:
-            self.assertNotIn("sleep.status", sql)
-            self.assertNotIn("sleep.status", params)
+        self.assertEqual(queried_sql, [])
 
-    def test_plan_a_role_life_timezone_sql_world_live_context_and_stale_slice_gate(self) -> None:
-        """Verify all 4 Plan-A items from #891: role.life.* SQL priority, world_live_context.timezone_mode & stale slice gating."""
-        # 1. SQL fallback probes role.life.timezone_mode / role.life.sleep_timezone / role.life.timezone FIRST
+    def test_public_timezone_world_live_context_and_stale_slice_gate(self) -> None:
+        """The public timezone policy determines the display mode without private SQL probes."""
         captured_params: list[tuple[Any, ...]] = []
 
         class _FakeConfigStore:
@@ -552,17 +552,14 @@ class TestSleepSSOTAndTimezoneAlignment(unittest.TestCase):
 
         bridge = CompanionBridge(self.svc)
         bridge._host_api = types.SimpleNamespace(
+            get_timezone_policy=lambda **kw: {"timezone_mode": "follow_user", "effective_role_timezone": "Asia/Shanghai"},
             controller=types.SimpleNamespace(
                 runtime=types.SimpleNamespace(configuration_store=_FakeConfigStore())
             )
         )
         bridge._registration_id = "reg_tz_sql"
         prof = bridge.get_connected_role_profile()
-        self.assertTrue(captured_params)
-        self.assertEqual(
-            captured_params[0][:3],
-            ("role.life.timezone_mode", "role.life.sleep_timezone", "role.life.timezone"),
-        )
+        self.assertEqual(captured_params, [])
         self.assertEqual(prof["timezone_mode"], "follow_user")
         self.assertEqual(prof["effective_role_timezone"], "Asia/Shanghai")
 
