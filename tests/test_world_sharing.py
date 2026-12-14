@@ -72,7 +72,7 @@ async def test_import_is_an_idempotent_copy_and_rolls_back_failed_install(
         before = storage.get_presence(role)
         doc = service.export_world_json()["worldpack"]
         doc["world"]["world_id"] = before.world_id
-        payload = {"worldpack": doc, "request_id": "same-request"}
+        payload = {"worldpack": doc, "request_id": "same-request", "expected_world_id": before.world_id}
         preview = await service.import_world_json({**payload, "preview": True})
         assert preview["mode"] == "copy" and len(storage.list_worlds()) == 1
         payload["preview_hash"] = preview["preview_hash"]
@@ -88,11 +88,93 @@ async def test_import_is_an_idempotent_copy_and_rolls_back_failed_install(
         result = await service.import_world_json(payload)
         retry = await service.import_world_json(payload)
         assert retry["deduplicated"] and retry["world"] == result["world"]
+        with pytest.raises(ValueError, match="切换"):
+            await service.import_world_json({**payload, "request_id": "different"})
+        with pytest.raises(ValueError):
+            await service.import_world_json({**payload, "preview": "false"})
         assert result["world"]["world_id"] != before.world_id
         assert len(storage.list_worlds()) == 2
         assert len(storage.list_world_snapshots(role)) == 1
     finally:
         service.close()
+
+
+@pytest.mark.asyncio
+async def test_reviewed_save_copy_and_blueprint_use_the_selected_source_and_preserve_presence(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from aiohttp.test_utils import TestClient, TestServer
+    from bridges.web_server import MapWebServer
+    from core.cocreate_themes import encode_mcbp2_blueprint
+
+    svc = MapCompanionService(data_dir=tmp_path, offline_weather_only=True, config={"enable_online_routing": False})
+    try:
+        store = svc.storage
+        rid, world, presence, place = svc.resolve_active_context()
+        source = svc.create_world_snapshot({"name": "before rename"})
+        store.upsert_place(replace(place, name="after rename"))
+        original = {"role_id": rid, "world_id": world.world_id}
+        saved = {**original, "mode": "copy", "snapshot_id": source["snapshot_id"], "preview": True,
+                 "expected_world_id": world.world_id}
+        server = MapWebServer(svc, port=0)
+        async with TestClient(TestServer(server.app)) as client:
+            boot = (await (await client.get("/api/bootstrap")).json())["data"]
+            assert boot["transfer_version"] == 1
+            route = "/api/world/snapshots/restore"
+            before = store.write_revision
+            result = await client.post(route, json=saved)
+            assert result.status == 200, await result.text()
+            preview = (await result.json())["data"]
+            assert preview["preview"] and store.write_revision == before
+            confirmed = {**saved, "preview": False, "preview_hash": preview["preview_hash"], "request_id": "copy_save"}
+            assert (await client.post(route, json={**confirmed, "profile_name": "different"})).status == 400
+            assert (await client.post(route, json={**confirmed, "role_id": "other"})).status == 400
+            copied = (await (await client.post(route, json=confirmed)).json())["data"]
+            assert copied["profile_world"]["world_id"] != world.world_id
+            assert store.get_place(copied["world_id"], place.place_id).name == place.name
+            assert store.get_place(world.world_id, place.place_id).name == "after rename"
+            assert store.get_presence(rid) == presence
+            assert (await (await client.post(route, json=confirmed)).json())["data"]["deduplicated"]
+            assert len(store.list_worlds(rid)) == 2
+            with pytest.raises(ValueError):
+                await svc.apply_world_template({
+                    **original, "world_id": copied["world_id"], "template_id": "campus_town",
+                    "mode": "indoor_only", "target_place_id": place.place_id,
+                })
+            with pytest.raises(ValueError):
+                await svc.apply_world_template({
+                    **original, "template_id": "campus_town", "mode": "indoor_only", "base_rev": 0,
+                    "target_space_id": "", "target_place_id": place.place_id,
+                })
+            with pytest.raises(ValueError):
+                await svc.restore_world_snapshot(source["snapshot_id"], payload={"expected_world_id": copied["world_id"]})
+            assert store.get_presence(rid) == presence
+            assert store.get_place(world.world_id, place.place_id).name == "after rename"
+            route = "/api/cocreate/blueprint/import"
+            code = encode_mcbp2_blueprint({"sticky_notes": [{"text": "reviewed note"}]})
+            bp = {**original, "blueprint": code, "base_rev": 1}
+            before = store.write_revision
+            draft = (await (await client.post(route, json=bp)).json())["data"]
+            assert draft["mode"] == "copy" and draft["preview"] and store.write_revision == before
+            confirm = {**bp, "preview_hash": draft["preview_hash"], "preview": False, "request_id": "new"}
+            assert (await client.post(route, json={**confirm, "mode": "replace"})).status == 400
+            with patch.object(svc.cocreate, "commit_reviewed_blueprint", side_effect=ValueError("interrupted")):
+                assert (await client.post(route, json=confirm)).status == 400
+            assert len(store.list_worlds(rid)) == 2
+            result = await client.post(route, json=confirm)
+            assert result.status == 200, await result.text()
+            fresh = (await result.json())["data"]
+            assert fresh["state"] == draft["state"] and fresh["world_id"] != world.world_id
+            assert not svc.cocreate.get_state(world.world_id)["state"]["sticky_notes"]
+            assert svc.cocreate.get_state(fresh["world_id"])["state"]["sticky_notes"] == draft["state"]["sticky_notes"]
+            bp["mode"] = "replace"
+            draft = (await (await client.post(route, json=bp)).json())["data"]
+            overwrite = {**bp, "preview_hash": draft["preview_hash"], "preview": False, "request_id": "replace"}
+            assert (await client.post(route, json=overwrite)).status == 200
+            assert (await client.post(route, json={**overwrite, "request_id": "stale"})).status == 400
+            assert svc.cocreate.get_state(world.world_id)["rev"] == 2
+            assert store.get_presence(rid) == presence
+    finally:
+        svc.close()
 
 
 def test_private_backup_round_trip_and_corruption_leave_original_untouched(

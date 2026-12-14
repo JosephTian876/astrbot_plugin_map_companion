@@ -20,6 +20,7 @@ from ..cocreate_widgets_rules import (
     MIN_RULE_COOLDOWN_MINUTES,
     WIDGET_CATALOG,
 )
+from ..world_transfer import reviewed_transfer
 from .role_scope import role_scoped
 
 
@@ -29,6 +30,7 @@ class CoCreateServiceMixin:
     cocreate: CoCreateEngine
 
     def _init_cocreate_engine(self) -> None:
+        self._blueprint_reviews: dict[str, tuple[str, dict[str, Any]]] = {}
         self.cocreate = CoCreateEngine(
             self.storage,
             broadcast_fn=self._schedule_broadcast,
@@ -249,15 +251,22 @@ class CoCreateServiceMixin:
 
     @role_scoped
     def import_mcbp2_blueprint(
-        self,
-        *,
-        code: str,
-        actor: str = "user",
-        scope: str = "private",
-        role_id: str | None = None,
+        self, *, code: str, actor: str = "user", scope: str = "private",
+        role_id: str | None = None, world_id: str | None = None, base_rev: int | None = None,
+        mode: str = "copy", preview: bool = True, preview_hash: str = "", request_id: str = "",
+        profile_name: str = "",
     ) -> dict[str, Any]:
-        _, world, _, _ = self.resolve_active_context(role_id=role_id)
-        return self.cocreate.import_mcbp2(world.world_id, code, actor=actor, scope=scope)
+        if actor != "user" and preview is not True:
+            raise ValueError("请在地图中预览并确认导入。")
+        rid = self._scoped_role_id() or self._primary_role_id()
+        presence = self.storage.get_presence(rid)
+        wid = world_id or (presence.world_id if presence else "")
+        if preview is True and base_rev is None:
+            base_rev = self.cocreate.get_state(wid)["rev"]
+        return reviewed_transfer(self, {
+            "role_id": rid, "world_id": wid, "base_rev": base_rev, "mode": mode, "scope": scope,
+            "preview": preview, "preview_hash": preview_hash, "request_id": request_id, "profile_name": profile_name,
+        }, blueprint=code)
 
     @role_scoped
     def evaluate_cocreate_rules(

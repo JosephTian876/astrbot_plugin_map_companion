@@ -110,6 +110,18 @@ CREATE TABLE IF NOT EXISTS world_presence_history (
     PRIMARY KEY (role_id, world_id)
 );
 
+CREATE TABLE IF NOT EXISTS transfer_receipts (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    preview_hash TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY (owner_key,role_id,request_id)
+);
+
 CREATE TABLE IF NOT EXISTS world_imports (
     role_id TEXT NOT NULL,
     request_id TEXT NOT NULL,

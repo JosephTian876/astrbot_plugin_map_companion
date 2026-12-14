@@ -738,6 +738,7 @@ class StateSnapshotMixin(MapServiceBase):
                 world.world_id, rid, places=places, wishlist_items=wishlist_items, is_group=is_group
             )
             return {
+                "transfer_version": 0 if is_group else 1,
                 "world": public_world(world.to_dict()) if is_group else world.to_dict(),
                 "worlds": [public_world(world.to_dict())] if is_group else [w.to_dict() for w in all_worlds_list],
                 "places": [public_place(p) for p in places_payload] if is_group else places_payload,

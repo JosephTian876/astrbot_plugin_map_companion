@@ -207,6 +207,40 @@ def delete_world_snapshot(service: Any, snapshot_id: str, *, role_id: str | None
     return {"ok": True, "deleted": True, "snapshot_id": sid}
 
 
+def decode_saved_world(snap: Mapping[str, Any], expected_role: str) -> WorldBundle:
+    """Validate a saved topology before either copying or restoring it."""
+    bundle_dict = json.loads(snap["bundle_json"] or "{}")
+    presence_dict = json.loads(snap["presence_json"] or "{}")
+    raw_world = bundle_dict.get("world") if isinstance(bundle_dict, dict) else None
+    if not isinstance(raw_world, Mapping):
+        raise ValueError("快照数据损坏：缺少世界主记录。")
+
+    world = World.from_dict(raw_world)
+    places = [
+        PlaceNode.from_dict(p, default_world_id=world.world_id)
+        for p in (bundle_dict.get("places") or [])
+        if isinstance(p, Mapping)
+    ]
+    spaces = [
+        IndoorSpace.from_dict(s, default_world_id=world.world_id)
+        for s in (bundle_dict.get("indoor_spaces") or [])
+        if isinstance(s, Mapping)
+    ]
+    edges = [
+        TransitEdge.from_dict(e, default_world_id=world.world_id)
+        for e in (bundle_dict.get("edges") or [])
+        if isinstance(e, Mapping)
+    ]
+
+    if (world.world_id != snap["world_id"] or world.role_id != expected_role
+            or any(item.world_id != world.world_id for item in (*spaces, *places, *edges))):
+        raise ValueError("存档中的世界或角色编号不一致。")
+    validate_topology(WorldBundle(world, places, spaces, edges, {}, [], [], []))
+    if presence_dict and presence_dict.get("current_place_id") not in {p.place_id for p in places}:
+        raise ValueError("存档中的当前位置已失效。")
+    return WorldBundle(world, places, spaces, edges, presence_dict, [], [], [])
+
+
 async def restore_world_snapshot(
     service: Any,
     snapshot_id: str,
@@ -214,6 +248,7 @@ async def restore_world_snapshot(
     scope: str = "private",
     take_safety_snapshot: bool = True,
     role_id: str | None = None,
+    expected_world_id: str | None = None,
 ) -> dict[str, Any]:
     """1-click full rollback: atomically captures a safety snapshot first, then restores world + rooms + presence + theme."""
     sid = str(snapshot_id or "").strip()
@@ -228,36 +263,13 @@ async def restore_world_snapshot(
         if snap["role_id"] != expected_role or scope != "private":
             raise ValueError("未找到当前角色的私人存档。")
         safety_id = ""
-        bundle_dict = json.loads(snap["bundle_json"] or "{}")
-        presence_dict = json.loads(snap["presence_json"] or "{}")
-        raw_world = bundle_dict.get("world") if isinstance(bundle_dict, dict) else None
-        if not isinstance(raw_world, Mapping):
-            raise ValueError("快照数据损坏：缺少世界主记录。")
-
-        world = World.from_dict(raw_world)
-        places = [
-            PlaceNode.from_dict(p, default_world_id=world.world_id)
-            for p in (bundle_dict.get("places") or [])
-            if isinstance(p, Mapping)
-        ]
-        spaces = [
-            IndoorSpace.from_dict(s, default_world_id=world.world_id)
-            for s in (bundle_dict.get("indoor_spaces") or [])
-            if isinstance(s, Mapping)
-        ]
-        edges = [
-            TransitEdge.from_dict(e, default_world_id=world.world_id)
-            for e in (bundle_dict.get("edges") or [])
-            if isinstance(e, Mapping)
-        ]
-
-        if (world.world_id != snap["world_id"] or world.role_id != expected_role
-                or any(item.world_id != world.world_id for item in (*spaces, *places, *edges))):
-            raise ValueError("存档中的世界或角色编号不一致。")
-        validate_topology(WorldBundle(world, places, spaces, edges, {}, [], [], []))
-        if presence_dict and presence_dict.get("current_place_id") not in {p.place_id for p in places}:
-            raise ValueError("存档中的当前位置已失效。")
+        bundle = decode_saved_world(snap, expected_role)
+        world, places, spaces, edges = bundle.world, bundle.places, bundle.indoor_spaces, bundle.edges
+        presence_dict = bundle.initial_presence
         with service.storage.transaction():
+            current = service.storage.get_presence(expected_role)
+            if expected_world_id and (not current or current.world_id != expected_world_id):
+                raise ValueError("当前世界已切换，请重新确认回档。")
             target = service.storage.get_world(world.world_id)
             if not target or target.role_id != expected_role:
                 raise ValueError("目标世界已变更，请刷新后重新选择。")
@@ -397,7 +409,13 @@ async def apply_world_template_safe(service: Any, payload: Mapping[str, Any]) ->
     def _prepare_apply_sync():
         # Invalid templates cannot consume a slot or change a role's current world.
         template = service.worldpack_mgr.load_preset(template_id)
-        return (*service.resolve_active_context(role_id=role_id, auto_advance_commute=False), template)
+        active = service.resolve_active_context(role_id=role_id, auto_advance_commute=False)
+        expected = payload.get("expected_world_id")
+        if payload.get("template_id") or payload.get("preset_id"):
+            expected = expected or payload.get("world_id")
+        if expected and active[1].world_id != expected:
+            raise ValueError("当前世界已切换，请刷新后重新预览。")
+        return (*active, template)
 
     rid, prev_world, prev_presence, prev_place, bundle = await asyncio.to_thread(_prepare_apply_sync)
 
@@ -431,8 +449,12 @@ async def apply_world_template_safe(service: Any, payload: Mapping[str, Any]) ->
                 existing_space = service.storage.require_indoor_space(
                     target_place.indoor_space_id, prev_world.world_id, place_id,
                 )
-            if existing_space and payload.get("base_rev") is not None and int(payload["base_rev"]) != existing_space.layout_rev:
-                raise ValueError("装修已更新，请重新预览。")
+            if "target_space_id" in payload and target_space_id != (target_place.indoor_space_id or ""):
+                raise ValueError("目标空间已变更，请重新预览。")
+            if "base_rev" in payload:
+                revision = existing_space.layout_rev if existing_space else 0
+                if type(payload["base_rev"]) is not int or payload["base_rev"] != revision:
+                    raise ValueError("装修已更新，请重新预览。")
             new_space_id = existing_space.space_id if existing_space else indoor_id(prev_world.world_id, place_id)
             app_space = IndoorSpace.from_dict(
                 {

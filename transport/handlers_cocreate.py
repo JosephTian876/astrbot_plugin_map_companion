@@ -9,10 +9,8 @@ from .http_core import HttpResult, NeutralRequest, RouterContext, err, ok, route
 
 
 def _req_scope(req: NeutralRequest, body: dict[str, Any] | None = None) -> str:
-    raw = (body or {}).get("scope") if isinstance(body, dict) else None
-    if not raw:
-        raw = req.query.get("scope")
-    return "group" if str(raw or "private").strip().lower() == "group" else "private"
+    values = (req.q("scope"), (body or {}).get("scope"), (body or {}).get("scope_kind"))
+    return "private" if all(str(item or "private").strip().lower() == "private" for item in values) else "group"
 
 
 @route_handler("cocreate_state")
@@ -178,7 +176,13 @@ async def _h_cocreate_blueprint_import(ctx: RouterContext, req: NeutralRequest) 
         return err("群聊模式下不可导入蓝图。", 403)
     code = str(body.get("blueprint") or body.get("code") or "").strip()
     try:
-        data = await asyncio.to_thread(ctx.service.import_mcbp2_blueprint, code=code, scope=scope)
+        data = await asyncio.to_thread(
+            ctx.service.import_mcbp2_blueprint, code=code, scope=scope,
+            role_id=body.get("role_id"), world_id=body.get("world_id"), base_rev=body.get("base_rev"),
+            mode=body.get("mode", "copy"), preview=body.get("preview", True),
+            preview_hash=body.get("preview_hash", ""), request_id=body.get("request_id", ""),
+            profile_name=body.get("profile_name", ""),
+        )
         return ok(data)
     except ValueError as exc:
         return err(str(exc), 400)

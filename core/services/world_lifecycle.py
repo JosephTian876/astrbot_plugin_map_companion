@@ -41,6 +41,7 @@ from ..world_generator import (
 from ..worldpack import WORLDPACK_SCHEMA_VERSION, WorldBundle
 from ..world_sharing import ImageCleaner, public_template, review_digest
 from ..world_import import parse_import, prepare_copy, stage_files
+from ..world_transfer import reviewed_transfer
 from .role_scope import namespace_bundle_for_role
 from .world_editing import WorldEditingMixin
 
@@ -643,9 +644,15 @@ class WorldLifecycleService(WorldEditingMixin):
         *,
         payload: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        scope = self._normalize_scope(payload or {})
+        request = payload or {}
+        scope = self._normalize_scope(request)
+        if request.get("mode") == "copy" and scope == "private":
+            return await asyncio.to_thread(reviewed_transfer, self, request, snapshot_id=snapshot_id)
+        if request.get("mode") not in (None, "restore") or "preview" in request or "preview_hash" in request:
+            raise ValueError("请选择有效的存档恢复方式。")
         return await restore_saved_world_snapshot(
             self, snapshot_id, scope=scope, role_id=(payload or {}).get("role_id"), take_safety_snapshot=True,
+            expected_world_id=request.get("expected_world_id"),
         )
 
     def delete_world_snapshot(self, snapshot_id: str, *, role_id: str | None = None) -> dict[str, Any]:
@@ -811,7 +818,19 @@ class WorldLifecycleService(WorldEditingMixin):
         request_id = str(payload.get("request_id") or "").strip()
         if not role_id or len(request_id) > 128:
             raise ValueError("角色或请求编号无效。")
+        if "preview" in payload and type(payload["preview"]) is not bool:
+            raise ValueError("请明确选择预览或确认导入。")
+        expected = payload.get("expected_world_id")
+        owner = self.private_owner(role_id)
+        if not owner:
+            raise ValueError("窗口授权已变化，请重新预览。")
+        if expected:
+            current = self.storage.get_presence(role_id)
+            if payload.get("preview") and (not current or current.world_id != expected):
+                raise ValueError("当前世界已切换，请刷新。")
         raw, digest = parse_import(payload, role_id, zipped=zipped)
+        if expected:
+            digest = review_digest({"package": digest, "world_id": expected, "role_id": role_id, "owner": owner})
         if payload.get("preview_hash") and payload["preview_hash"] != digest:
             raise ValueError("待导入内容已更改，请重新预览。")
         bundle = prepare_copy(raw, cleaner)
@@ -838,7 +857,10 @@ class WorldLifecycleService(WorldEditingMixin):
                         return {**counts, "deduplicated": True, "world": existing.to_dict(),
                                 "rollback_snapshot_id": receipt["rollback_snapshot_id"]}
                 rollback_id = ""
-                if self.storage.get_presence(role_id):
+                current = self.storage.get_presence(role_id)
+                if owner != self.private_owner(role_id) or expected and (not current or current.world_id != expected):
+                    raise ValueError("窗口或世界已切换，请重新预览。")
+                if current:
                     snap = capture_world_snapshot(
                         self, role_id=role_id, slot_kind="auto_pre_import", name="导入世界前自动回档点"
                     )

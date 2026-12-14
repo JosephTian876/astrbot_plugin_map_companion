@@ -1069,17 +1069,17 @@ class CoCreateEngine:
         return {"ok": True, "world_id": world_id, "rev": cur["rev"], "blueprint": code, "length": len(code),
                 "preview": decode_mcbp2_blueprint(code)}
 
-    def import_mcbp2(
-        self,
-        world_id: str,
-        code: str,
-        *,
-        actor: str = "user",
-        scope: str = "private",
-    ) -> dict[str, Any]:
-        if str(scope or "private").strip().lower() == "group":
-            return {"ok": False, "blocked": True, "code": "group_scope_blocked", "message": "群聊不可导入蓝图。"}
+    @staticmethod
+    def prepare_blueprint(code: str) -> dict[str, Any]:
+        actor = "user"
         decoded = decode_mcbp2_blueprint(code)
+        for key, maximum in (
+            ("sticky_notes", MAX_STICKY_NOTES_PER_WORLD), ("story_routes", MAX_STORY_ROUTES_PER_WORLD),
+            ("widgets", MAX_WIDGETS_PER_WORLD), ("rules", MAX_RULES_PER_WORLD),
+        ):
+            rows = decoded.get(key, [])
+            if not isinstance(rows, list) or len(rows) > maximum or any(not isinstance(r, Mapping) for r in rows):
+                raise ValueError("蓝图项目格式有误或超过上限。")
         # Re-validate EVERY layer strictly before committing!
         clean_state = default_cocreate_state()
         if decoded.get("theme_overlay"):
@@ -1100,24 +1100,15 @@ class CoCreateEngine:
                 clean_state["rules"].append(validate_rule_spec(r, actor=actor))
 
         _validate_unique_ids(clean_state)
-        with self.storage.transaction() as conn:
-            cur = self._get_state_locked(conn, world_id)
-            next_rev = self._commit_state_locked(
-                conn,
-                world_id=world_id,
-                prev_rev=cur["rev"],
-                before_state=cur["state"],
-                after_state=clean_state,
-                actor=actor,
-                domain="blueprint_import",
-                summary=f"导入 MCBP2 蓝图「{sanitize_plain_text(decoded.get('title') or '蓝图', 28)}」",
-                patch={"schema": "mcbp.v2"},
-            )
-        self._emit(
-            "cocreate_scene_delta",
-            {"world_id": world_id, "rev": next_rev, "domain": "blueprint_import", "actor": actor, "state": clean_state},
+        return clean_state
+
+    def commit_reviewed_blueprint(self, conn: Any, world_id: str, state: dict[str, Any]) -> int:
+        cur = self._get_state_locked(conn, world_id)
+        return self._commit_state_locked(
+            conn, world_id=world_id, prev_rev=cur["rev"], before_state=cur["state"],
+            after_state=state, actor="user", domain="blueprint_import",
+            summary="导入已确认的共创蓝图", patch={"schema": "mcbp.v2"},
         )
-        return {"ok": True, "rev": next_rev, "state": clean_state, "message": f"已导入并校验 MCBP2 蓝图（rev={next_rev}）。"}
 
     def evaluate_world_rules(
         self,

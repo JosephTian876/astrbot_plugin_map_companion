@@ -794,6 +794,7 @@ async def worldpack_import(ctx: RouterContext, req: NeutralRequest) -> HttpResul
                 "raw_bytes": raw_bytes, "role_id": req.q("role_id") or None,
                 "request_id": req.q("request_id"), "preview": req.q_flag("preview"),
                 "preview_hash": req.q("preview_hash"),
+                "expected_world_id": req.q("expected_world_id"),
             }
         else:
             payload = await req.json()
