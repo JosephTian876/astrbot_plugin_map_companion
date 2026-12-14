@@ -205,7 +205,7 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
                 return 200, json.dumps(feats).encode("utf-8"), "application/json"
             return 404, b"", "text/plain"
 
-        with patch.object(self.svc.geo_gateway, "probe_proxy_sync", return_value=True), patch(
+        with patch.object(self.svc.geo_gateway, "probe_proxy", return_value=True), patch(
             "core.geo_gateway.http_get_bytes", side_effect=_fake_http_get
         ):
             r_city = await self.client.get("/api/geo/search?q=北京&mode=city")

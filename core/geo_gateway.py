@@ -12,6 +12,7 @@ import gzip
 import json
 import math
 import re
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
@@ -583,7 +584,10 @@ class GeoGateway:
     def __init__(self, storage: MapStorage, config: dict[str, Any]) -> None:
         self.storage = storage
         self.config = dict(config)
-        self._proxy_probe_cache: tuple[float, bool] | None = None
+        self._search_revision = 0
+        self._proxy_probe_cache: tuple[object, str, float, bool] | None = None
+        self._probe_lock = threading.Lock()
+        self._probe_tasks: dict[tuple[asyncio.AbstractEventLoop, int, str], asyncio.Task[bool]] = {}
         # Optional server-side AMap proxy callback injected by CompanionBridge (zero raw secrets!)
         self._amap_proxy: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None
         self._amap_proxy_available_fn: Callable[[], bool] = lambda: False
@@ -628,6 +632,7 @@ class GeoGateway:
         amap_proxy_available_fn: Callable[[], bool] | None = None,
     ) -> None:
         """Attach or detach host server-side AMap Web Service proxy (never exposes API keys)."""
+        self._invalidate_search()
         self._amap_proxy = amap_proxy
         if amap_proxy_available_fn is not None:
             self._amap_proxy_available_fn = amap_proxy_available_fn
@@ -651,12 +656,19 @@ class GeoGateway:
             return list(DEFAULT_PROXY_BYPASS_DOMAINS)
         return normalize_bypass_domains(raw, fallback_default=False)
 
+    def _invalidate_search(self) -> None:
+        self._search_revision += 1
+        self._search_cache.clear()
+
     def update_config(self, partial: dict[str, Any]) -> None:
         self.config.update(partial)
         if any(k in partial for k in ("proxy_url", "http_proxy", "proxy_bypass_domains")):
+            # New settings must not wait for DNS or TCP on an obsolete endpoint.
+            self._probe_lock = threading.Lock()
             self._proxy_probe_cache = None
-        if any(k in partial for k in ("amap_js_key", "amap_security_code", "china_provider")):
-            self._search_cache.clear()
+            self._invalidate_search()
+        elif any(k in partial for k in ("amap_js_key", "amap_security_code", "china_provider")):
+            self._invalidate_search()
         if "tile_cache_max_mb" in partial:
             cap_mb = max(8, min(MAX_DISK_CACHE_CAP_MB, int(partial["tile_cache_max_mb"])))
             self.storage.tile_cache_max_mb = cap_mb
@@ -668,8 +680,7 @@ class GeoGateway:
         return now.strftime("%Y-%m")
 
     # ------------------------------------------------------------ Proxy Probe
-    def probe_proxy_sync(self, *, ttl_seconds: float = 30.0) -> bool:
-        """Fast non-blocking TCP probe to check if configured or system proxy is reachable."""
+    def _probe_target(self) -> str:
         proxy_url = self._effective_proxy_url()
         if not proxy_url:
             env_proxy, mode = resolve_effective_proxy(
@@ -678,14 +689,55 @@ class GeoGateway:
                 bypass_domains=self._bypass_domains(),
             )
             proxy_url = env_proxy or "" if mode == "env" else ""
+        return proxy_url
+
+    def _cached_probe(self, proxy_url: str, ttl_seconds: float = 30.0) -> bool | None:
+        cached = self._proxy_probe_cache
+        if (cached and cached[0] is self._probe_lock and cached[1] == proxy_url
+                and time.monotonic() - cached[2] < ttl_seconds):
+            return cached[3]
+        return None
+
+    def probe_proxy_sync(self, *, ttl_seconds: float = 30.0) -> bool:
+        """Blocking probe for worker threads only. Share with concurrent status snapshots."""
+        lock = self._probe_lock
+        proxy_url = self._probe_target()
         if not proxy_url:
             return False
-        now = time.monotonic()
-        if self._proxy_probe_cache and (now - self._proxy_probe_cache[0]) < ttl_seconds:
-            return self._proxy_probe_cache[1]
-        ok = probe_proxy_tcp_sync(proxy_url, timeout=0.35)
-        self._proxy_probe_cache = (now, ok)
-        return ok
+        with lock:
+            if lock is not self._probe_lock:
+                return False
+            cached = self._cached_probe(proxy_url, ttl_seconds)
+            if cached is not None:
+                return cached
+            ok = probe_proxy_tcp_sync(proxy_url, timeout=0.35)
+            if lock is not self._probe_lock or proxy_url != self._probe_target():
+                return False
+            self._proxy_probe_cache = (lock, proxy_url, time.monotonic(), ok)
+            return ok
+
+    async def probe_proxy(self) -> bool:
+        """Share one worker per loop and settings revision, even if a caller cancels."""
+        proxy_url = self._probe_target()
+        if not proxy_url:
+            return False
+        cached = self._cached_probe(proxy_url)
+        if cached is not None:
+            return cached
+        key = (asyncio.get_running_loop(), self._search_revision, proxy_url)
+        task = self._probe_tasks.get(key)
+        if task is None:
+            task = asyncio.create_task(asyncio.to_thread(self.probe_proxy_sync))
+            self._probe_tasks[key] = task
+
+            def finished(done: asyncio.Task[bool]) -> None:
+                self._probe_tasks.pop(key, None)
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(finished)
+        reachable = await asyncio.shield(task)
+        return reachable and key[1] == self._search_revision and key[2] == self._probe_target()
 
     # ------------------------------------------------------- 4-Tier Status
     def get_quota_status(self) -> dict[str, Any]:
@@ -731,7 +783,7 @@ class GeoGateway:
         if allow_probe:
             proxy_ok = self.probe_proxy_sync()
         else:
-            proxy_ok = bool(self._proxy_probe_cache[1]) if self._proxy_probe_cache else False
+            proxy_ok = bool(self._cached_probe(self._probe_target()))
         in_china = is_in_china_mainland(role_lat, role_lng)
         own_amap_ready = bool(str(self.config.get("amap_js_key") or "").strip())
         amap_proxy_ready = self.is_amap_proxy_available()
@@ -2794,9 +2846,11 @@ class GeoGateway:
 
         # 2b. Installed offline bilingual geocoder expansion pack (pack_offline_geocoder_routing_v1, <1ms SQLite FTS5)
         pack_hits_count = 0
-        if raw_q and coord_hit is None and self.offline_geocoder.is_available():
+        if raw_q and coord_hit is None:
             try:
-                pack_hits = self.offline_geocoder.search(
+                # The search itself checks availability under its read lock.
+                pack_hits = await asyncio.to_thread(
+                    self.offline_geocoder.search,
                     raw_q,
                     limit=max(limit, 8),
                     city_only=city_only,
@@ -2813,7 +2867,13 @@ class GeoGateway:
             city_only and pack_hits_count > 0 and not own_amap_key_fast and not self.is_amap_proxy_available()
         )
         if raw_q and coord_hit is None and len(results) < limit and not skip_online_for_pack:
-            cache_key = f"{search_mode}|{q}|{city.strip().lower() if not city_only else ''}|{round(lat, 1) if (lat is not None and not city_only) else ''}|{round(lng, 1) if (lng is not None and not city_only) else ''}|{limit}"
+            revision = self._search_revision
+            cache_key = json.dumps((
+                revision, self.is_amap_proxy_available(), search_mode, q,
+                city.strip().lower() if not city_only else "",
+                round(lat, 1) if lat is not None and not city_only else None,
+                round(lng, 1) if lng is not None and not city_only else None, limit,
+            ))
             cached_online = self._get_cached_search(cache_key)
             if cached_online is not None:
                 for item in cached_online:
@@ -2846,7 +2906,7 @@ class GeoGateway:
                         )
                         online_hits.extend(amap_items)
 
-                if not online_hits and self.is_amap_proxy_available():
+                if revision == self._search_revision and not online_hits and self.is_amap_proxy_available():
                     if city_only:
                         geo_hit = await self.geocode_via_proxy(raw_q)
                         if geo_hit and geo_hit.get("lat") is not None and geo_hit.get("lng") is not None:
@@ -2871,14 +2931,15 @@ class GeoGateway:
                         online_hits.extend(amap_items)
 
                 # 3b. Nominatim (zh-CN bilingual) + Photon online enrichment when proxy reachable
-                if len(results) + len(online_hits) < limit and self.probe_proxy_sync():
+                if (revision == self._search_revision and len(results) + len(online_hits) < limit
+                        and await self.probe_proxy()):
                     nom_items = await self._search_nominatim(
                         raw_q,
                         limit=limit - len(results) - len(online_hits),
                         city_only=city_only,
                     )
                     online_hits.extend(nom_items)
-                    if len(results) + len(online_hits) < limit:
+                    if revision == self._search_revision and len(results) + len(online_hits) < limit:
                         photon_items = await self._search_photon(
                             raw_q,
                             lat=None if city_only else lat,
@@ -2891,7 +2952,7 @@ class GeoGateway:
                 if city_only:
                     online_hits = self._rank_city_results(raw_q, online_hits)
 
-                if online_hits:
+                if online_hits and revision == self._search_revision:
                     self._put_cached_search(cache_key, online_hits)
                     for item in online_hits:
                         _append(item)
