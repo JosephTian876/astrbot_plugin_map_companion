@@ -7,7 +7,10 @@ Familiarity score grows monotonically inside ``[0.0, 1.0]``.
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
+
+from .coord_transform import haversine_km
 
 from .world_models import PlaceNode
 
@@ -76,13 +79,33 @@ def is_place_discovered(
     mode = normalize_world_familiarity(world_familiarity)
     if mode == "all_known":
         return True
-    disc_set = set(discovered_place_ids or ())
+    disc_set = discovered_place_ids if isinstance(discovered_place_ids, set) else set(discovered_place_ids or ())
     if mode == "fog_explore":
         return place.fog_state == "home" or place.place_id in disc_set
     # Default: mostly_known — home/visited/discovered are clear; heard/hidden remain misted
     if place.fog_state in ("home", "visited") or place.place_id in disc_set:
         return True
     return False
+
+
+def visible_by_distance(
+    places: list[PlaceNode], current: PlaceNode, *, world_mode: str, familiarity: str,
+    discovered_place_ids, public: bool = False,
+) -> list[PlaceNode]:
+    """One visibility filter for nearby hints, scene tools and suggested routes."""
+    revealed = set(discovered_place_ids or ())
+    revealed.add(current.place_id)
+    known = [
+        p for p in places if not (public and p.kind == "wishlist")
+        and is_place_discovered(p, world_familiarity=familiarity, discovered_place_ids=revealed)
+    ]
+
+    def distance(p):
+        if world_mode == "real":
+            return haversine_km(current.lat, current.lng, p.lat, p.lng)
+        return math.hypot(current.canvas_x - p.canvas_x, current.canvas_y - p.canvas_y)
+
+    return sorted(known, key=lambda p: (distance(p), p.place_id))
 
 
 def build_anti_spoiler_hint(

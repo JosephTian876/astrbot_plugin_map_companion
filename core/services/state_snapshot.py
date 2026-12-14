@@ -14,7 +14,7 @@ from typing import Any
 
 from .. import diagnostics
 from ..public_scope import public_world, public_place, public_presence, public_snapshot
-from ..fog_of_war import is_place_discovered, resolve_discovered_place_ids
+from ..fog_of_war import is_place_discovered, resolve_discovered_place_ids, visible_by_distance
 from ..indoor_archetypes import VENUE_FURNITURE_TYPES
 from ..room_sync import sanitize_daily_outfit
 from ..weather_service import get_local_time_info, weather_for_phase, weather_info_from_host_snapshot
@@ -347,7 +347,13 @@ class StateSnapshotMixin(MapServiceBase):
     def _build_timeline(self, world: World, presence: PresenceState, *, include_private: bool = True) -> dict[str, Any]:
         logs = self.storage.list_journey_logs(world.world_id, limit=40, include_private=include_private)
         places = self._visible_places(world.world_id, is_group=not include_private)
-        if not include_private:
+        current = next((p for p in places if p.place_id == presence.current_place_id), None)
+        if current:
+            places = visible_by_distance(
+                places, current, world_mode=world.mode, familiarity=world.world_familiarity,
+                discovered_place_ids=world.discovered_place_ids, public=not include_private,
+            )
+        if not include_private or world.world_familiarity == "fog_explore":
             allowed = {p.place_id for p in places}
             logs = [log for log in logs if log.place_id in allowed]
         yesterday = [l.to_dict() for l in logs if l.day_offset < 0]
@@ -1115,7 +1121,10 @@ class StateSnapshotMixin(MapServiceBase):
                         discovered_place_ids=discovered_ids,
                     ),
                 }
-                for p in all_places[:12]
+                for p in visible_by_distance(
+                    all_places, place, world_mode=world.mode, familiarity=world.world_familiarity,
+                    discovered_place_ids=discovered_ids, public=is_group,
+                )[:12]
             ]
 
             w = snap_dict.get("weather") or {}

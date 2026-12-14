@@ -12,7 +12,7 @@ from typing import Any
 
 from .. import diagnostics
 from ..coord_transform import haversine_km
-from ..fog_of_war import is_place_discovered, resolve_discovered_place_ids
+from ..fog_of_war import is_place_discovered, resolve_discovered_place_ids, visible_by_distance
 from ..indoor_3d_schema import (
     normalize_lighting,
     normalize_palette,
@@ -127,6 +127,10 @@ class SceneSightMixin(MapServiceBase):
                 if is_group and place.kind == "wishlist":
                     raise ValueError("该地点不在公开范围。")
                 places, edges, _ = self._visible_topology(world, is_group=is_group)
+                if (world.world_familiarity=="fog_explore" and place.place_id != current.place_id
+                        and not is_place_discovered(place, world_familiarity="fog_explore",
+                                                    discovered_place_ids=world.discovered_place_ids)):
+                    raise ValueError("该地点尚未探索。")
                 space = self._resolve_indoor_for_place(world.world_id, place)
                 if room_id and (space is None or not space.find_room(room_id)):
                     raise ValueError("所选房间与地点不匹配。")
@@ -179,10 +183,11 @@ class SceneSightMixin(MapServiceBase):
             }
 
         nearby_list = []
-        for p in all_places:
+        for p in visible_by_distance(
+            all_places, target_place, world_mode=world.mode, familiarity=world.world_familiarity,
+            discovered_place_ids=discovered_ids, public=is_group,
+        ):
             if p.place_id == target_place.place_id:
-                continue
-            if not is_place_discovered(p, world_familiarity=world.world_familiarity, discovered_place_ids=discovered_ids):
                 continue
             dist_km = round(haversine_km(target_place.lat, target_place.lng, p.lat, p.lng), 2) if world.mode == "real" else None
             nearby_list.append(
@@ -392,9 +397,10 @@ class SceneSightMixin(MapServiceBase):
         )
         items = []
         q_low = str(query or "").strip().lower()
-        for p in places:
-            if not is_place_discovered(p, world_familiarity=world.world_familiarity, discovered_place_ids=discovered_ids):
-                continue
+        for p in visible_by_distance(
+            places, current_place, world_mode=world.mode, familiarity=world.world_familiarity,
+            discovered_place_ids=discovered_ids, public=is_group,
+        ):
             if q_low and q_low not in p.name.lower() and q_low not in p.city.lower() and q_low not in p.kind.lower():
                 continue
             items.append(
@@ -407,5 +413,4 @@ class SceneSightMixin(MapServiceBase):
                     "summary": (p.summary or p.subtitle)[:60],
                 }
             )
-        items.sort(key=lambda x: x["distance_km"])
         return {"mode": "nearby", "current_place": current_place.name, "landmarks": items[:10]}

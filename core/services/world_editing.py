@@ -516,53 +516,48 @@ class WorldEditingMixin(MapServiceBase):
 
     async def update_world_familiarity(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Update 3-level world exploration familiarity (`all_known` / `mostly_known` / `fog_explore`)."""
-        scope = self._normalize_scope(payload)
-        _, world, presence, current_place = self.resolve_active_context(
-            payload.get("role_id"), payload.get("world_id")
-        )
-        raw_mode = str(payload.get("world_familiarity") or payload.get("mode") or "mostly_known").strip().lower()
-        if raw_mode not in WORLD_FAMILIARITY_LABELS:
-            raise ValueError("世界熟知度无效，请选择 all_known / mostly_known / fog_explore。")
+        mode = str(payload.get("world_familiarity") or payload.get("mode") or "").strip().lower()
+        if mode not in WORLD_FAMILIARITY_LABELS:
+            raise ValueError("请选择有效的世界探索模式。")
+        reset = payload.get("reset_fog", False)
+        keep = payload.get("keep_visited", True)
+        if type(reset) is not bool or type(keep) is not bool or (reset and mode != "fog_explore"):
+            raise ValueError("请明确重置范围和是否保留已访地点。")
 
-        places = self.storage.list_places(world.world_id)
-        if bool(payload.get("reset_fog", False)) and raw_mode == "fog_explore":
-            # Keep home & current place discovered; cloak all other places until visited!
-            keep = [current_place.place_id]
-            for p in places:
-                if p.fog_state == "home" and p.place_id not in keep:
-                    keep.append(p.place_id)
-            discovered = keep
-        elif raw_mode == "all_known":
-            discovered = [p.place_id for p in places]
-        else:
-            discovered = resolve_discovered_place_ids(
-                places,
-                existing_ids=world.discovered_place_ids,
-                current_place_id=current_place.place_id,
-            )
+        def _commit():
+            with self.storage.transaction():
+                editor = WorldEdit.open(self, payload)
+                world, presence = editor.world, editor.presence
+                places = list(editor.places.values())
+                discovered = world.discovered_place_ids
+                legacy = (world.world_familiarity == "all_known" and not world.vector_map.get("fog_revision")
+                          and set(discovered) == editor.places.keys())
+                if reset or legacy:
+                    discovered = [
+                        p.place_id for p in places
+                        if p.fog_state == "home" or ((legacy or keep) and p.visit_count > 0)
+                    ]
+                progress = resolve_discovered_place_ids(
+                    places, existing_ids=discovered, current_place_id=presence.current_place_id,
+                )
+                vec = dict(world.vector_map)
+                if reset or legacy or not vec.get("fog_revision"):
+                    vec["fog_revision"] = new_id("fog")
+                updated_world = replace(
+                    world, world_familiarity=mode, discovered_place_ids=progress, vector_map=vec, updated_at=utc_now_iso(),
+                )
+                self.storage.upsert_world(updated_world)
+                rows = list(editor.edges.values())
+            result = self._world_edit_result(updated_world, presence, places, rows)
+            result["config"] = {**self._public_config(), "world_familiarity": mode}
+            result["explored_place_ids"] = progress
+            result["keep_visited"] = keep if reset else None
+            if mode == "all_known":
+                # Preserve the old visible-list response without storing temporary visibility as visits.
+                result["world"] = {**result["world"], "discovered_place_ids": list(editor.places)}
+            return result
 
-        updated_world = replace(
-            world,
-            world_familiarity=raw_mode,
-            discovered_place_ids=discovered,
-            updated_at=utc_now_iso(),
-        )
-        self.storage.upsert_world(updated_world)
-        self.config["world_familiarity"] = raw_mode
-        self.storage.save_setting("world_familiarity", raw_mode)
-
-        snapshot = await self._build_snapshot_async(
-            world=updated_world, presence=presence, place=current_place, scope_kind=scope
-        )
-        self._schedule_broadcast(
-            "scene_update",
-            {"world": updated_world.to_dict(), "scene_snapshot": snapshot.to_dict()},
-        )
-        return {
-            "world": updated_world.to_dict(),
-            "config": self._public_config(),
-            "scene_snapshot": snapshot.to_dict(),
-        }
+        return await asyncio.to_thread(_commit)
 
     def world_edit_target(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         with self.storage.transaction():

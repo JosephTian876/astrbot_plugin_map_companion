@@ -271,6 +271,36 @@ class TestV22HttpAndBridgeEndToEnd(AioHTTPTestCase):
         self.assertEqual(all_data["scene_snapshot"]["anti_spoiler_hint"], "")
         self.assertEqual(len(all_data["world"]["discovered_place_ids"]), len(places))
 
+    async def test_temporary_discovery_mode_cannot_permanently_reveal_a_place(self) -> None:
+        from dataclasses import replace
+        svc = self.svc
+        rid, world, _, here = svc.resolve_active_context()
+        nearby = next(p for p in svc.storage.list_places(world.world_id) if p.place_id != here.place_id)
+        hidden = replace(nearby, visit_count=0, fog_state="heard", name="hidden-name",
+                         lat=here.lat, lng=here.lng, canvas_x=here.canvas_x, canvas_y=here.canvas_y)
+        svc.storage.upsert_place(hidden)
+        modes = ("fog_explore", "all_known", "mostly_known", "fog_explore")
+        for index, mode in enumerate(modes):
+            result = await svc.update_world_familiarity({"mode": mode, "reset_fog": index == 0})
+            self.assertNotIn(hidden.place_id, result["explored_place_ids"])
+            self.assertNotIn(hidden.place_id, svc.storage.get_world(world.world_id).discovered_place_ids)
+            nearby = await svc.check_world(mode="nearby")
+            if mode == "all_known":
+                self.assertIn("hidden-name", str(nearby))
+            else:
+                self.assertNotIn("hidden-name", str(nearby))
+                self.assertNotIn("hidden-name", str((await svc.look_around(include_image=False))["sight"]["nearby_landmarks"]))
+                self.assertNotIn("hidden-name", str(svc.build_standalone_ambient_context()))
+                self.assertNotIn("hidden-name", str(self.bridge.get_live_location()["prompt_context"]))
+        backup = self.tmp_path / "fog"
+        svc.storage.backup_to(backup / "world.sqlite3")
+        reopened = MapCompanionService(data_dir=backup, offline_weather_only=True)
+        try:
+            self.assertNotIn("hidden-name", str(await reopened.check_world(mode="nearby")))
+            self.assertEqual(reopened.storage.get_place(world.world_id, hidden.place_id).visit_count, 0)
+        finally:
+            reopened.close()
+
     async def test_next_stop_stale_actions_failed_route_and_competing_confirmations(self) -> None:
         import asyncio
         from unittest.mock import patch
