@@ -343,6 +343,16 @@ CREATE TABLE IF NOT EXISTS scene_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_scene_messages_world ON scene_messages(world_id, created_at ASC);
 
+CREATE TABLE IF NOT EXISTS scene_chat_receipts (
+    owner_key TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    user_message_id TEXT NOT NULL DEFAULT '',
+    reply_id TEXT NOT NULL DEFAULT '',
+    status_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (owner_key, request_id)
+);
+
 CREATE TABLE IF NOT EXISTS runtime_settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,

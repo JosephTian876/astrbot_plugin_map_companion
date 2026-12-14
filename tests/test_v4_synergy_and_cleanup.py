@@ -119,7 +119,7 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
 
         def _cap_emit(**kw: Any) -> dict[str, Any]:
             cap_events.append(kw)
-            return {"emitted": True}
+            return {"emitted": True, "memory_id": "fixture_saved"}
 
         self.svc.attach_hooks(
             scene_chat_handler=_handler,
@@ -207,6 +207,78 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
             await self.svc.build_text_summary(scope="group"), self.svc.poll_sse_events(scope="group"),
         ):
             self.assertNotIn(marker, json.dumps(public, ensure_ascii=False))
+
+    async def test_quick_chat_retries_preserve_distinct_operations_and_durable_replies(self) -> None:
+        from core.services.role_scope import bind_memory_target
+
+        rid, world, _, place = self.svc.resolve_active_context()
+        delivered, remembered = [], []
+
+        async def reply(payload, snapshot):
+            delivered.append(payload["request_id"])
+            await asyncio.sleep(0)
+            return {"reply": payload["text"], "delivered": True, "history_recorded": True}
+
+        self.svc.attach_hooks(
+            scene_chat_handler=reply,
+            memory_capsule_emitter=lambda **kw: remembered.append(kw["extra_meta"]["idempotency_key"]) or {"queued": True},
+        )
+        common = "这段正文的开头相同" * 14
+        target = dict(mode="quick_chat", sync_to_qq=True, role_id=rid, world_id=world.world_id, place_id=place.place_id)
+        payloads = [dict(target, request_id=suffix, text=common + suffix) for suffix in ("A", "B")]
+        auth = private_target("owner")(role_id=rid)
+        with bind_memory_target(auth):
+            answers = await asyncio.gather(*(self.svc.scene_chat(p) for p in payloads for _ in range(10)))
+            assert all(row["delivered"] and row["history_recorded"] for row in answers)
+            assert len({row["reply_message"]["id"] for row in answers}) == 2
+            assert sum(1 for row in answers if row["deduplicated"]) == 18
+            assert len(self.svc.storage.list_scene_messages(world.world_id)) == 4
+            with self.assertRaises(ValueError):
+                await self.svc.scene_chat({**payloads[0], "text": "changed"})
+            self.svc.close()
+            self.svc = MapCompanionService(data_dir=Path(self._tmp.name) / "data", offline_weather_only=True)
+            retry = await self.svc.scene_chat(payloads[0])
+            assert retry["reply_message"] == answers[0]["reply_message"]
+        assert sorted(delivered) == ["A", "B"]
+        assert len(remembered) == len(set(remembered)) == 2
+        with bind_memory_target(private_target("another")(role_id=rid)):
+            assert not self.svc.storage.list_scene_messages(world.world_id)
+            unknown = await self.svc.scene_chat(payloads[0])
+            assert not unknown["ok"] and unknown["reply_message"] is None
+            assert (await self.svc.scene_chat(payloads[0]))["status"] == "unknown"
+
+    async def test_interrupted_or_rebound_chat_never_dispatches_twice(self) -> None:
+        calls = []
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def delayed(payload, snapshot):
+            calls.append(payload["request_id"])
+            started.set()
+            await finish.wait()
+            return {"reply": "first window", "delivered": True}
+
+        self.svc.attach_hooks(memory_target_fn=private_target("one"), scene_chat_handler=delayed)
+        payload = dict(mode="quick_chat", text="long operation", request_id="cancel", sync_to_qq=True)
+        pending = asyncio.create_task(self.svc.scene_chat(payload))
+        await asyncio.wait_for(started.wait(), 2)
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        assert (await self.svc.scene_chat(payload))["status"] == "unknown"
+        started.clear()
+        payload["request_id"] = "rebind"
+        pending = asyncio.create_task(self.svc.scene_chat(payload))
+        await asyncio.wait_for(started.wait(), 2)
+        self.svc.attach_hooks(memory_target_fn=private_target("two"))
+        finish.set()
+        with self.assertRaises(ValueError):
+            await pending
+        _, world, _, _ = self.svc.resolve_active_context()
+        assert not self.svc.storage.list_scene_messages(world.world_id)
+        self.svc.attach_hooks(memory_target_fn=private_target("one"))
+        assert (await self.svc.scene_chat(payload))["status"] == "unknown"
+        assert calls == ["cancel", "rebind"]
 
     async def test_delayed_chat_does_not_restore_old_position_or_status(self) -> None:
         svc = self.svc

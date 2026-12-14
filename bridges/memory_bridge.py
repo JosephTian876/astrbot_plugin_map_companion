@@ -127,6 +127,12 @@ def discover_memory_companion_bridge() -> Any | None:
     return None
 
 
+class WriteReceipt(dict[str, Any]):
+    """Only the public response fields are serialized. In-process callers may await completion."""
+
+    completion: asyncio.Task[None] | None = None
+
+
 class MemoryBridge:
     """Weak-coupled read/write bridge for geo-tagged memories."""
 
@@ -229,10 +235,10 @@ class MemoryBridge:
         self, result: Any, *, method: str, key: str, operation: str = "emitted",
         metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        receipt: dict[str, Any] = {
+        receipt = WriteReceipt({
             "method": method, "operation": operation, "ok": False, "queued": False, "status": "unknown",
             "idempotency_key": key, "reason": "", "emitted": False, "forwarded": False, operation: False,
-        }
+        })
         if metadata is not None:
             receipt["metadata"] = dict(metadata)
         if not inspect.isawaitable(result):
@@ -260,6 +266,7 @@ class MemoryBridge:
             loop = None
         if loop is not None:
             task = loop.create_task(finish())
+            receipt.completion = task
             self._pending_tasks.add(task)
             task.add_done_callback(self._pending_tasks.discard)
         else:

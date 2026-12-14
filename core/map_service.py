@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
+import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -280,6 +281,7 @@ class MapCompanionService(
         self._memory_deleter: Callable[..., Any] | None = None
         self._memory_querier: Callable[..., list[dict[str, Any]]] | None = None
         self._memory_target_fn: Callable[..., Mapping[str, str] | None] | None = None
+        self._chat_operations: weakref.WeakValueDictionary[tuple[Any, ...], asyncio.Lock] = weakref.WeakValueDictionary()
         self.storage.private_owner = self.private_owner
         self._location_memory_querier: Callable[..., Any] | None = None
         self._memory_connected_fn: Callable[[], bool] = lambda: False
