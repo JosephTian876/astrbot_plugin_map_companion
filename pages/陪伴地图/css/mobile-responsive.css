@@ -1449,6 +1449,27 @@
   height: 80dvh;
 }
 
+#mobile-sheet.is-obscured {
+  visibility: hidden;
+  pointer-events: none;
+}
+#btn-vn-expand { display: none; }
+:root.mc-mobile-ui #view-scene .mc-vn-reading {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+}
+:root.mc-mobile-ui #view-scene .mc-vn-reading .mc-vn-speech {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+:root.mc-mobile-ui #btn-vn-expand {
+  display: inline-flex;
+  flex-shrink: 0;
+  min-height: 34px;
+}
+
 :root.mc-mobile-ui .mc-mobile-sheet.is-hidden,
 :root[data-embed="android"] .mc-mobile-sheet.is-hidden {
   transform: translateY(112%);

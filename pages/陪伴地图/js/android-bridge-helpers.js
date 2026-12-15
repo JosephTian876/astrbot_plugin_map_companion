@@ -150,7 +150,6 @@ export function handleNativeBackStack(app, mobileUx, { doc = typeof document !==
   }
   if (app?.globalSearch?.isOpen) { app.globalSearch.close(); return true; }
   if (app?.customSceneArt?.isOpen) { app.customSceneArt.close(); return true; }
-  if (app?.photoWall?.isOpen) { app.photoWall.close(); return true; }
   for (const popId of ["mc-cottage-jump-popover", "mc-memory-jump-popover"]) {
     const p = doc.getElementById(popId);
     if (p) { p.remove?.(); return true; }
@@ -162,12 +161,13 @@ export function handleNativeBackStack(app, mobileUx, { doc = typeof document !==
     else top.classList?.remove?.("is-open");
     return true;
   }
-  if (store?.state?.workshopOpen) {
-    store.set({ workshopOpen: false }, "native_back");
-    return true;
-  }
   if (mobileUx?._activeSheetType) {
     mobileUx.closeSheet?.();
+    return true;
+  }
+  if (app?.photoWall?.isOpen) { app.photoWall.close(); return true; }
+  if (store?.state?.workshopOpen) {
+    store.set({ workshopOpen: false }, "native_back");
     return true;
   }
   const locPop = doc.getElementById("mc-mobile-locate-pop");

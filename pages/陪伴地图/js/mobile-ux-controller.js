@@ -274,6 +274,7 @@ export class MobileUxController {
     if (!mobile && this._activeSheetType) this.closeSheet();
     if (!mobile) this.mapHud?.closeSearch?.();
     if (!mobile) this.mapHud?.setHudHidden?.(false);
+    this._syncBottomChromeVisibility();
   }
 
   _bindGlobalEvents() {
@@ -290,13 +291,16 @@ export class MobileUxController {
     window.addEventListener("orientationchange", onResize, { passive: true });
 
     window.addEventListener("keydown", (ev) => {
-      if (isImeEventGuarded(ev)) return;
-      if (ev.key === "Escape") {
-        if (this._activeSheetType) this.closeSheet();
-        if (this.mapHud?.isSearchOpen) this.mapHud.closeSearch();
-        if (this.mapHud?.isHudHidden) this.mapHud.setHudHidden(false);
-      }
-    });
+      if (ev.key !== "Escape" || isImeEventGuarded(ev) || ev.defaultPrevented || !this.isMobileActive()) return;
+      if (document.querySelector("dialog[open], .mc-modal-backdrop.is-open") || this.app?.globalSearch?.isOpen) return;
+      if (this._activeSheetType) this.closeSheet();
+      else if (store.state?.workshopOpen || store.state?.photoWallOpen) return;
+      else if (this.mapHud?.isSearchOpen) this.mapHud.closeSearch();
+      else if (this.mapHud?.isHudHidden) this.mapHud.setHudHidden(false);
+      else return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    }, true);
 
     document.getElementById("settings-theme-grid")?.addEventListener("click", () => {
       this._embedThemeLocked = false;
@@ -476,12 +480,16 @@ export class MobileUxController {
       sheet.style.height = "";
       sheet.dataset.snap = snap;
       summary?.setAttribute("aria-expanded", String(snap !== "peek"));
-      if (body) body.inert = snap === "peek";
+      if (body) {
+        if (snap === "peek" && body.contains(document.activeElement)) summary?.focus({ preventScroll: true });
+        body.inert = snap === "peek";
+      }
       if (snap !== "peek") this.mapHud?.setHudHidden?.(false);
       if (this.app?.ui) this.app.ui._sheetSnap = snap;
       this._syncBottomChromeVisibility();
     };
 
+    this.collapseMainSheetToPeek = () => applySnap("peek");
     // Pointer taps already settle through the drag handler. Allow accessibility
     // services to issue an activation without generating a pointer sequence.
     summary?.addEventListener("click", (ev) => {
@@ -541,6 +549,11 @@ export class MobileUxController {
       this.bridge.triggerHaptic("light");
       applySnap(nextSnap);
     };
+    // A touch tap can synthesize a second click at the original coordinate
+    // after the panel has moved. That point may now contain a map action.
+    handle.addEventListener("touchend", ev => {
+      if (ev.cancelable && !ev.target?.closest?.("button")) ev.preventDefault();
+    }, { passive: false });
     handle.addEventListener("pointerup", endDrag, { capture: true });
     handle.addEventListener("pointercancel", endDrag, { capture: true });
   }
@@ -548,6 +561,28 @@ export class MobileUxController {
   _syncBottomChromeVisibility() {
     const bar = document.getElementById("mc-mobile-bottom-chrome");
     const sheet = document.getElementById("mobile-sheet");
+    const blocked = Boolean(this.isMobileActive() &&
+      (this._activeSheetType || store.state?.workshopOpen || store.state?.photoWallOpen));
+    const view = document.getElementById("view-map");
+    if (sheet) {
+      const wasBlocked = sheet.classList.contains("is-obscured");
+      if (blocked && !wasBlocked) {
+        this._mapFocus = document.activeElement;
+        this._mapScroll = document.getElementById("mobile-sheet-body")?.scrollTop || 0;
+      }
+      sheet.classList.toggle("is-obscured", blocked);
+      sheet.inert = blocked || sheet.classList.contains("is-hidden") || sheet.classList.contains("is-immersive-hidden");
+      if (view) view.inert = blocked;
+      if (!blocked && wasBlocked) {
+        const body = document.getElementById("mobile-sheet-body");
+        if (body) body.scrollTop = this._mapScroll;
+        const focus = this._mapFocus;
+        this._mapFocus = null;
+        if (focus?.isConnected && !document.querySelector("dialog[open], .mc-modal-backdrop.is-open")) {
+          focus.focus({ preventScroll: true });
+        }
+      }
+    }
     if (!bar) return;
     const raised = sheet && !sheet.classList.contains("is-hidden") && sheet.dataset.snap !== "peek";
     bar.classList.toggle("is-sheet-raised", Boolean(raised));
@@ -589,10 +624,15 @@ export class MobileUxController {
     const speech = document.getElementById("vn-speech-text");
     if (vnCard && speech && !speech.dataset.mobileExpandBound) {
       speech.dataset.mobileExpandBound = "1";
-      speech.addEventListener("click", () => {
+      const expand = document.getElementById("btn-vn-expand");
+      const toggleText = () => {
         if (!this.isMobileActive()) return;
-        vnCard.classList.toggle("is-expanded");
-      });
+        const open = vnCard.classList.toggle("is-expanded");
+        expand?.setAttribute("aria-expanded", String(open));
+        if (expand) expand.textContent = open ? "收起" : "展开";
+      };
+      speech.addEventListener("click", toggleText);
+      expand?.addEventListener("click", toggleText);
     }
   }
 
@@ -792,6 +832,7 @@ export class MobileUxController {
     sheet.className = "mc-m-bottom-sheet";
     sheet.setAttribute("role", "dialog");
     sheet.setAttribute("aria-modal", "true");
+    sheet.setAttribute("aria-labelledby", "mc-m-bs-title");
     sheet.hidden = true;
     sheet.innerHTML = `
       <div class="mc-m-bs-handle" aria-hidden="true"></div>
@@ -809,6 +850,7 @@ export class MobileUxController {
     if (this.app?.customSceneArt?.isOpen) {
       this.app.customSceneArt.close();
     }
+    if (!this._activeSheetType) this._sheetFocus = document.activeElement;
     this._activeSheetType = type;
     this._lastSheetSig = "";
     const backdrop = document.getElementById("mc-mobile-sheet-backdrop");
@@ -817,6 +859,8 @@ export class MobileUxController {
     this.refreshSheet({ force: true });
     backdrop.hidden = false;
     sheet.hidden = false;
+    this._syncBottomChromeVisibility();
+    sheet.querySelector("#btn-m-bs-close")?.focus({ preventScroll: true });
   }
 
   closeSheet() {
@@ -826,6 +870,11 @@ export class MobileUxController {
     const sheet = document.getElementById("mc-mobile-bottom-sheet");
     if (backdrop) backdrop.hidden = true;
     if (sheet) sheet.hidden = true;
+    this._syncBottomChromeVisibility();
+    if (this._sheetFocus?.isConnected && !document.querySelector("dialog[open], .mc-modal-backdrop.is-open")) {
+      this._sheetFocus.focus({ preventScroll: true });
+    }
+    this._sheetFocus = null;
   }
 
   _computeSheetSignature(sheetType) {
