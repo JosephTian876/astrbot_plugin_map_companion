@@ -433,6 +433,25 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
         ok_msg = await plugin.map_manage_wishlist(priv_ev, action="list")
         self.assertIn("海边灯塔", ok_msg)
 
+    async def test_visited_wish_keeps_history_and_stale_invite_cannot_depart(self) -> None:
+        svc = self.svc
+        rid, world, presence, _ = svc.resolve_active_context()
+        target = {"role_id": rid, "world_id": world.world_id}
+        before = svc.list_wishlist(**target)
+        created = svc.manage_wishlist({**target, "action": "add", "name": "book shop",
+                                       "lat": 23.2, "lng": 112.4, "note": "private-test"})
+        pid = created["pin"]["place_id"]
+        visit = svc.manage_wishlist({**target, "action": "checkin", "place_id": pid})
+        late = svc.manage_wishlist({**target, "action": "add", "place_id": pid, "note": "old"})
+        self.assertFalse(late["changed"])
+        self.assertEqual(late["pin"], visit["pin"])
+        self.assertEqual(late["world_revision"], svc.list_wishlist(**target)["world_revision"])
+        self.assertNotEqual(late["world_revision"], before["world_revision"])
+        self.assertNotIn("private-test", str(svc.poll_sse_events()))
+        with self.assertRaisesRegex(ValueError, "世界内容已更新"):
+            await svc.start_travel({**target, "to_place_id": pid, "base_world_revision": before["world_revision"]})
+        self.assertEqual(svc.storage.get_presence(rid), presence)
+
     async def test_wishlist_pending_coordinates_owner_checks_and_retryable_reads(self) -> None:
         from transport.handlers_core import wishlist_list
         from transport.http_core import NeutralRequest

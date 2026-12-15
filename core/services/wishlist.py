@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from ..world_editor import world_revision
 from ..world_models import PlaceNode, new_id, utc_now_iso
 from .base import MapServiceBase
 from .role_scope import current_scope, role_scoped
@@ -47,7 +48,9 @@ class WishlistService(MapServiceBase):
         if (scope or "private").strip().lower() == "group":
             return {"items": [], "total": 0, "want_count": 0, "visited_count": 0}
         rid, world, _, _ = self.resolve_active_context(role_id=role_id, world_id=world_id)
-        items = self.storage.list_wishlist_pins(world.world_id, rid, status=status)
+        with self.storage.transaction():
+            items = self.storage.list_wishlist_pins(world.world_id, rid, status=status)
+            revision = self._wishlist_world_revision(world.world_id)
         want_count = sum(1 for item in items if item.get("status") == "want")
         visited_count = sum(1 for item in items if item.get("status") == "visited")
         return {
@@ -57,6 +60,7 @@ class WishlistService(MapServiceBase):
             "visited_count": visited_count,
             "world_id": world.world_id,
             "role_id": rid,
+            "world_revision": revision,
         }
 
     @role_scoped
@@ -91,10 +95,13 @@ class WishlistService(MapServiceBase):
             if not active or active.world_id != world.world_id:
                 raise ValueError("世界已切换，请重新选择愿望。")
             action, pin, place, changed = self._change_wish(payload, raw_action, world.world_id, rid)
+            items = self.storage.list_wishlist_pins(world.world_id, rid)
+            pin = next((item for item in items if item["wishlist_id"] == pin.get("wishlist_id")), pin)
+            places = self._serialize_places_with_wishlist(world.world_id, rid, wishlist_items=items)
+            revision = self._wishlist_world_revision(world.world_id)
         # External effects follow a successful commit only. A retry must not write two memories.
-        items = self.storage.list_wishlist_pins(world.world_id, rid)
-        places = self._serialize_places_with_wishlist(world.world_id, rid, wishlist_items=items)
-        result = {"ok": True, "action": action, "items": items, "places": places, "changed": changed}
+        result = {"ok": True, "action": action, "items": items, "places": places, "changed": changed,
+                  "role_id": rid, "world_id": world.world_id, "world_revision": revision}
         if action == "remove":
             result.update(
                 removed=changed, wishlist_id=pin.get("wishlist_id", ""),
@@ -128,9 +135,14 @@ class WishlistService(MapServiceBase):
         if changed:
             self._schedule_broadcast("wishlist_updated", {
                 "action": action, "world_id": world.world_id, "role_id": rid,
-                "wishlist_id": pin.get("wishlist_id", ""), "wishlist": items, "places": places,
+                "world_revision": revision, "sync_required": True,
             })
         return result
+
+    def _wishlist_world_revision(self, world_id: str) -> str:
+        return world_revision(
+            self.storage.get_world(world_id), self.storage.list_places(world_id), self.storage.list_edges(world_id),
+        )
 
     def _change_wish(
         self, payload: Mapping[str, Any], action: str, world_id: str, role_id: str,
@@ -198,6 +210,9 @@ class WishlistService(MapServiceBase):
             )
         if not place and action == "checkin":
             raise ValueError("请先选定愿望对应的地点。")
+        # A retried add may arrive after another device confirmed the visit.
+        if action == "add" and existing and existing["status"] == "visited":
+            return action, existing, place, False
         status = "visited" if action == "checkin" else "want"
         note = str(payload.get("note") or "").strip()[:240] if "note" in payload else (existing or {}).get("note", "")
         if existing and existing["status"] == status and existing["note"] == note and (

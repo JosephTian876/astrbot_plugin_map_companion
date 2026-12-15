@@ -20,6 +20,7 @@ from .. import diagnostics
 from ..fog_of_war import record_visit, resolve_discovered_place_ids
 from ..presence_fsm import PresenceFSM
 from ..weather_service import compute_timezone_diff_hours, get_local_time_info
+from ..world_editor import WorldEdit
 from ..world_models import (
     DEFAULT_ROLE_ID,
     MOOD_LABELS,
@@ -84,6 +85,8 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         requested_mode = str(payload.get("mode") or "").strip() or None
 
         def _load_travel_start_sync():
+            if payload.get("base_world_revision"):
+                WorldEdit.open(self, payload)
             r_id, w, pres, orig = self.resolve_active_context(
                 payload.get("role_id"), payload.get("world_id")
             )
@@ -208,6 +211,8 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
 
         def _commit_travel_start_sync() -> None:
             with self.storage.transaction():
+                if payload.get("base_world_revision"):
+                    WorldEdit.open(self, payload)
                 current = self.storage.get_presence(rid)
                 if (not current or current.world_id != world.world_id or current.current_place_id != origin.place_id
                         or current.transit != presence.transit
