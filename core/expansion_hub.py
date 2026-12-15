@@ -30,12 +30,14 @@ import re
 import secrets
 import shutil
 import stat
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 import zipfile
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -260,15 +262,34 @@ def _single_writer(operation):
         clean = validate_pack_id(pack_id)
         with self._lock:
             ctrl = self._job_controls.get(clean)
+            if self._closing and not ctrl:
+                raise ValueError("拓展包服务已停止，请稍后重试。")
             if clean in self._writers or (ctrl and ctrl["cancel"] is not kwargs.get("cancel_event")):
                 raise ValueError("拓展包正在处理，请待当前任务结束后重试。")
             self._writers.add(clean)
+            self._idle.clear()
         try:
             return operation(self, clean, *args, **kwargs)
         finally:
             with self._lock:
                 self._writers.discard(clean)
+                if not self._writers:
+                    self._idle.set()
     return guarded
+
+
+def _open_range(opener, request, partial, digest):
+    """Accept an unsatisfied range only for a complete, verified local copy."""
+    try:
+        return opener.open(request, timeout=20.0)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code != 416 or not request.has_header("Range"):
+            raise
+    if partial.stat().st_size <= MAX_IMPORT_ZIP_BYTES and compute_sha256_file(partial) == digest:
+        return nullcontext(None)
+    request.remove_header("Range")
+    return opener.open(request, timeout=20.0)
 
 
 def _response_extent(resp, existing):
@@ -320,6 +341,8 @@ class ExpansionPackHub:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_controls: dict[str, dict[str, Any]] = {}
         self._writers: set[str] = set()
+        self._idle = threading.Event()
+        self._idle.set()
         self._closing = False
 
     def _pack_dir(self, pack_id: str) -> Path:
@@ -760,7 +783,25 @@ class ExpansionPackHub:
                 hub_self._validate_download_url(str(newurl or ""), allow_private=allow_private_urls)
                 return super().redirect_request(req, fp, code, msg, headers, newurl)
 
+        def stopped():
+            if cancel_event is not None and cancel_event.is_set():
+                return "cancelled"
+            if pause_event is not None and pause_event.is_set():
+                return "paused"
+            return ""
+
+        def finish_stop(state):
+            if state == "cancelled":
+                part_path.unlink(missing_ok=True)
+            remaining = self._partial_size(clean_id, expected_sha256)
+            with self._lock:
+                job = self._jobs.setdefault(clean_id, {"pack_id": clean_id, "sha256": expected_sha256})
+                job.update(state=state, downloaded_bytes=remaining, updated_at=time.time())
+                return {"ok": state == "paused", **job}
+
         for tier in candidates:
+            if state := stopped():
+                return finish_stop(state)
             url = self._validate_download_url(tier["url"], allow_private=allow_private_urls)
             proxy = str(tier.get("proxy") or "").strip()
             existing = part_path.stat().st_size if part_path.is_file() else 0
@@ -792,81 +833,52 @@ class ExpansionPackHub:
             opener = urllib.request.build_opener(*handlers)
             req = urllib.request.Request(url, headers=headers, method="GET")
 
+            spare = None
             try:
-                with opener.open(req, timeout=20.0) as resp:
-                    existing, total_bytes = _response_extent(resp, existing)
-                    mode = "ab" if existing else "wb"
-
-                    downloaded = existing
-                    with part_path.open(mode) as fh:
-                        while True:
-                            if cancel_event is not None and cancel_event.is_set():
-                                fh.close()
-                                try:
-                                    part_path.unlink(missing_ok=True)
-                                except OSError:
-                                    pass
-                                with self._lock:
-                                    self._jobs[clean_id]["state"] = "cancelled"
-                                return {"ok": False, "state": "cancelled", "pack_id": clean_id}
-                            if pause_event is not None and pause_event.is_set():
+                source = part_path
+                with _open_range(opener, req, part_path, expected_sha256) as resp:
+                    if resp is None:
+                        downloaded = total_bytes = existing
+                    else:
+                        offset = existing if req.has_header("Range") else 0
+                        offset, total_bytes = _response_extent(resp, offset)
+                        if existing and not offset:
+                            # Some servers ignore Range. Never truncate the previous
+                            # partial until the fresh response has passed verification.
+                            with tempfile.NamedTemporaryFile(dir=self.downloads_dir, delete=False) as tmp:
+                                spare = source = Path(tmp.name)
+                        existing = downloaded = offset
+                        with source.open("ab" if offset else "wb") as fh:
+                            while not stopped():
+                                chunk = resp.read(CHUNK_SIZE)
+                                if not chunk or stopped():
+                                    break
+                                if downloaded + len(chunk) > (total_bytes or MAX_IMPORT_ZIP_BYTES):
+                                    raise ValueError("下载体积超出预期上限")
+                                fh.write(chunk)
+                                downloaded += len(chunk)
                                 with self._lock:
                                     self._jobs[clean_id].update(
-                                        {
-                                            "state": "paused",
-                                            "downloaded_bytes": downloaded,
-                                            "total_bytes": total_bytes,
-                                            "percent": round((downloaded / total_bytes) * 100.0, 1)
-                                            if total_bytes > 0
-                                            else 0.0,
-                                            "updated_at": time.time(),
-                                        }
+                                        downloaded_bytes=downloaded,
+                                        total_bytes=total_bytes,
+                                        percent=round(downloaded / total_bytes * 100, 1) if total_bytes else 0,
+                                        updated_at=time.time(),
                                     )
-                                return {
-                                    "ok": True,
-                                    "state": "paused",
-                                    "pack_id": clean_id,
-                                    "downloaded_bytes": downloaded,
-                                    "total_bytes": total_bytes,
-                                }
-                            chunk = resp.read(CHUNK_SIZE)
-                            if not chunk:
-                                break
-                            if downloaded + len(chunk) > (total_bytes or MAX_IMPORT_ZIP_BYTES):
-                                raise ValueError("下载体积超出预期上限")
-                            fh.write(chunk)
-                            downloaded += len(chunk)
-                            with self._lock:
-                                self._jobs[clean_id].update(
-                                    {
-                                        "downloaded_bytes": downloaded,
-                                        "total_bytes": total_bytes,
-                                        "percent": round((downloaded / total_bytes) * 100.0, 1)
-                                        if total_bytes > 0
-                                        else 0.0,
-                                        "updated_at": time.time(),
-                                    }
-                                )
-
+                if state := stopped():
+                    return finish_stop(state)
                 if total_bytes and downloaded != total_bytes:
                     raise ValueError("拓展包未完整下载，已保留可续传部分。")
                 with self._lock:
                     self._jobs[clean_id]["state"] = "verifying"
                 meta = self._extract_zip_atomic(
-                    clean_id,
-                    part_path,
-                    expected_sha256=expected_sha256,
-                    source_tier=tier["tier"],
-                    filename=f"{clean_id}.zip",
+                    clean_id, source, expected_sha256=expected_sha256,
+                    source_tier=tier["tier"], filename=f"{clean_id}.zip",
                 )
                 self._remove_published_partial(part_path)
                 with self._lock:
                     self._jobs[clean_id].update(
-                        {
-                            "state": "installed",
-                            "percent": 100.0,
-                            "updated_at": time.time(),
-                        }
+                        state="installed", percent=100.0, downloaded_bytes=downloaded,
+                        resumed_from_bytes=existing, total_bytes=downloaded, updated_at=time.time(),
                     )
                 return {
                     "ok": True,
@@ -876,24 +888,19 @@ class ExpansionPackHub:
                     "capabilities": self.get_capabilities(),
                 }
             except urllib.error.HTTPError as exc:
-                if exc.code == 416 and part_path.is_file():
-                    # Already fully downloaded on disk — proceed directly to verify & extract!
-                    meta = self._extract_zip_atomic(
-                        clean_id,
-                        part_path,
-                        expected_sha256=expected_sha256,
-                        source_tier=tier["tier"],
-                        filename=f"{clean_id}.zip",
-                    )
-                    self._remove_published_partial(part_path)
-                    with self._lock:
-                        self._jobs[clean_id]["state"] = "installed"
-                    return {"ok": True, "state": "installed", "pack": meta, "capabilities": self.get_capabilities()}
+                exc.close()
                 last_error = f"{tier['label']} 返回 HTTP {exc.code}"
-            except (ValueError, _StopDownload):
+            except _StopDownload:
+                return finish_stop(stopped() or "paused")
+            except ValueError:
+                with self._lock:
+                    self._jobs[clean_id].update(state="error", updated_at=time.time())
                 raise
             except Exception as exc:
                 last_error = f"{tier['label']} 下载失败（{type(exc).__name__}）"
+            finally:
+                if spare is not None:
+                    self._remove_published_partial(spare)
 
         with self._lock:
             self._jobs[clean_id] = {
@@ -1007,10 +1014,15 @@ class ExpansionPackHub:
             for ctrl in self._job_controls.values():
                 ctrl["pause"].set()
                 tasks.append(ctrl["task"])
-        try:
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-        finally:
+        if tasks:
+            await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+        if not self._idle.is_set():
+            await asyncio.to_thread(self._idle.wait)
+
+    def resume(self) -> None:
+        with self._lock:
+            if self._closing and (self._writers or self._job_controls):
+                raise ValueError("拓展包服务还在停止中，请稍后重试。")
             self._closing = False
 
     @_single_writer

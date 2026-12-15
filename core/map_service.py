@@ -831,6 +831,7 @@ class MapCompanionService(
         if self._bg_task is not None and not self._bg_task.done():
             return
         self._stopped = False
+        self.expansion_hub.resume()
         self.geo_gateway.resume_probes()
 
         async def _runner() -> None:

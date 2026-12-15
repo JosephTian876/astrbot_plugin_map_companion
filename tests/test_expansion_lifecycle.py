@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import io
 import threading
+import urllib.error
 import zipfile
 
 import pytest
@@ -189,3 +190,117 @@ def test_manual_import_keeps_caches_and_the_source_file(tmp_path):
     assert other.read_bytes() == b"older"
     assert legacy.read_bytes() == b"unknown"
     assert same.read_bytes() == payload
+
+
+class FullResponse(io.BytesIO):
+    status = 200
+
+    def __init__(self, body, expected_size=None):
+        super().__init__(body)
+        self.headers = {"Content-Length": str(expected_size or len(body))}
+
+
+def local_download(hub, payload, **kwargs):
+    return hub.download_pack_sync(
+        PACK, source_url="http://127.0.0.1/file",
+        expected_sha256=hashlib.sha256(payload).hexdigest(),
+        allow_private_urls=True, **kwargs
+    )
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_ignored_range_keeps_prior_partial_on_failure(tmp_path, monkeypatch, invalid):
+    hub = ExpansionPackHub(data_dir=tmp_path)
+    data = archive()
+    path = hub._part_path(PACK, hashlib.sha256(data).hexdigest())
+    path.write_bytes(data[:32])
+
+    class Source:
+        def open(self, request, **kwargs):
+            assert request.get_header("Range") == "bytes=32-"
+            return FullResponse(b"x" * len(data) if invalid else data[:1], len(data))
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Source())
+    with pytest.raises(ValueError):
+        local_download(hub, data)
+    assert path.read_bytes() == data[:32]
+    assert list(hub.downloads_dir.iterdir()) == [path]
+    assert not hub._pack_dir(PACK).exists()
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_unsatisfied_range_validates_or_restarts_once(tmp_path, monkeypatch, valid):
+    hub = ExpansionPackHub(data_dir=tmp_path)
+    data = archive()
+    src = data if valid else b"x" * len(data)
+    path = hub._part_path(PACK, hashlib.sha256(data).hexdigest())
+    path.write_bytes(src)
+    offsets = []
+
+    class Source:
+        def open(self, request, **kwargs):
+            offsets.append(request.get_header("Range"))
+            if len(offsets) == 1:
+                raise urllib.error.HTTPError("local", 416, "unsatisfied", {}, None)
+            return FullResponse(data)
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Source())
+    result = local_download(hub, data)
+    assert result["state"] == "installed"
+    assert offsets == [f"bytes={len(data)}-"] + ([] if valid else [None])
+    assert not list(hub.downloads_dir.iterdir())
+    assert hub._jobs[PACK]["percent"] == 100
+
+
+@pytest.mark.parametrize("stop", ["pause", "cancel"])
+def test_stop_received_on_final_read_prevents_publish(tmp_path, monkeypatch, stop):
+    hub = ExpansionPackHub(data_dir=tmp_path)
+    data = archive()
+    stopped = threading.Event()
+
+    class Response(FullResponse):
+        def read(self, *args):
+            chunk = super().read(*args)
+            if not chunk:
+                stopped.set()
+            return chunk
+
+    class Source:
+        def open(self, *args, **kwargs):
+            return Response(data)
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Source())
+    result = local_download(hub, data, **{f"{stop}_event": stopped})
+    assert result["state"] == ("paused" if stop == "pause" else "cancelled")
+    assert not hub._pack_dir(PACK).exists()
+    assert bool(list(hub.downloads_dir.iterdir())) is (stop == "pause")
+
+
+@pytest.mark.asyncio
+async def test_close_drains_manual_import_and_requires_explicit_resume(tmp_path, monkeypatch):
+    hub = ExpansionPackHub(data_dir=tmp_path)
+    started, release = threading.Event(), threading.Event()
+    original = hub._extract_zip_atomic
+
+    def wait(*args, **kwargs):
+        started.set()
+        assert release.wait(3)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(hub, "_extract_zip_atomic", wait)
+    upload = asyncio.create_task(asyncio.to_thread(hub.import_pack_zip, PACK, archive()))
+    assert await asyncio.to_thread(started.wait, 3)
+    closing = asyncio.create_task(hub.close())
+    try:
+        await asyncio.sleep(0.03)
+        assert not closing.done()
+    finally:
+        release.set()
+        await asyncio.gather(closing, upload)
+    assert upload.result()["ok"]
+    with pytest.raises(ValueError):
+        await hub.start_download(PACK)
+    with pytest.raises(ValueError):
+        hub.uninstall_pack(PACK)
+    hub.resume()
+    assert hub.uninstall_pack(PACK)["uninstalled"]
