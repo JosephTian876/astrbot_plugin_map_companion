@@ -469,8 +469,9 @@ function renderIndoorSpaceSheet(ctx, titleEl, bodyEl) {
         document.getElementById("btn-indoor-exit")?.click();
       } else {
         const safeSel = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(sid) : sid;
-        document.querySelector(`[data-switch-space="${safeSel}"]`)?.click() ||
-          store.set({ activeIndoorSpaceId: sid, activeIndoorFloorId: null, inspectedRoomId: null }, "indoor_space");
+        const control = document.querySelector(`[data-switch-space="${safeSel}"]`);
+        if (control) control.click();
+        else store.set({ activeIndoorSpaceId: sid, activeIndoorFloorId: null, inspectedRoomId: null }, "indoor_space");
       }
     });
   });

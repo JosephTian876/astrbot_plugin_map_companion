@@ -348,9 +348,9 @@ export function mountMobileMapHud(
     bar.className = "mc-m-bottom-chrome";
     bar.innerHTML = `
       <div class="mc-m-bottom-left" id="mc-mobile-bottom-left">
-        <div class="mc-m-scale-pill" id="mc-mobile-scale-pill" aria-label="地图比例尺">
+        <div class="mc-m-scale-pill" id="mc-mobile-scale-pill" aria-label="地图比例尺" hidden>
           <span class="mc-m-scale-line" id="mc-m-scale-line"></span>
-          <span id="mc-m-scale-label">500 米</span>
+          <span id="mc-m-scale-label"></span>
         </div>
       </div>
       <button type="button" class="mc-m-compass-btn" id="mc-mobile-compass" title="点击回正北方" aria-label="回正北方" hidden>

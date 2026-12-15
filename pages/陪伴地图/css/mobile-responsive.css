@@ -1446,6 +1446,7 @@
   cursor: pointer;
 }
 
+:root.mc-mobile-ui #mc-mobile-scale-pill[hidden],
 :root.mc-mobile-ui .mc-m-compass-btn[hidden],
 :root[data-embed="android"] .mc-m-compass-btn[hidden] {
   display: none !important;

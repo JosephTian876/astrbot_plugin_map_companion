@@ -13,6 +13,7 @@
  */
 
 import { resolveUserFocusLatLng, store } from "./state-store.js";
+import { keepSheetPosition, sheetSignature, sheetTarget } from "./mobile-sheet-state.js";
 import { apiClient } from "./api-client.js";
 import { routeSseEventToApp } from "./sse-sync-client.js";
 import { mcIcon } from "./mc-icons.js";
@@ -29,9 +30,12 @@ import {
 export { createAndroidBridge };
 
 let _sheetsRendererPromise = null;
+let _sheetsLoadAttempts = 0;
 function loadMobileSheetsRenderer() {
   if (!_sheetsRendererPromise) {
-    _sheetsRendererPromise = import("./mobile-sheets-renderer.js?v=1.1.0").catch((err) => {
+    const attempt = _sheetsLoadAttempts++;
+    const src = "./mobile-sheets-renderer.js?v=1.1.0" + (attempt ? "&retry=" + attempt : "");
+    _sheetsRendererPromise = import(src).catch((err) => {
       _sheetsRendererPromise = null;
       throw err;
     });
@@ -851,6 +855,7 @@ export class MobileUxController {
       this.app.customSceneArt.close();
     }
     if (!this._activeSheetType) this._sheetFocus = document.activeElement;
+    this._sheetTarget = sheetTarget(store.state);
     this._activeSheetType = type;
     this._lastSheetSig = "";
     const backdrop = document.getElementById("mc-mobile-sheet-backdrop");
@@ -881,25 +886,20 @@ export class MobileUxController {
     this._sheetFocus = null;
   }
 
-  _computeSheetSignature(sheetType) {
-    const st = store.state || {};
-    const eng = this.app?.mapEngine;
-    const sp = store.getActiveIndoorSpace?.() || null;
-    const snap = st.scene_snapshot || {};
-    return [
-      sheetType, st.activeView, st.mapSubView, st.mapLayerMode, eng?.currentLayerMode,
-      st.showTrails, st.showFog, st.showPhotos, st.photoWallOpen, st.workshopEditMode,
-      st.indoorStudioOpen, st.indoorCalibrateMode, st.activeIndoorSpaceId, st.activeIndoorFloorId,
-      sp?.backdrop_mode, sp?.floors?.length, st.renderTier, st.selectedPlaceId,
-      eng?.measureActive, eng?.measureMode, eng?._offlineGlobeActive, eng?.cloudsEnabled, eng?.graticuleEnabled,
-      snap.place_id, snap.mood, st.config?.ui_theme, st.config?.lite_performance_mode,
-      (st.places || []).length, (st.worlds || []).length,
-    ].map((v) => String(v ?? "")).join("|");
+  _computeSheetSignature(type) {
+    return sheetSignature(type, store.state, this.app?.mapEngine || {});
+  }
+
+  _hasSheetTarget() {
+    if (this._sheetTarget === sheetTarget(store.state)) return true;
+    this.closeSheet();
+    this.app?.ui?.toast?.("当前页面、空间或权限已变，请重新打开菜单。", "warn");
+    return false;
   }
 
   refreshSheet({ force = false } = {}) {
     const sheetType = this._activeSheetType;
-    if (!sheetType) return;
+    if (!sheetType || !this._hasSheetTarget()) return;
     const titleEl = document.getElementById("mc-m-bs-title");
     const bodyEl = document.getElementById("mc-m-bs-body");
     const nextSig = this._computeSheetSignature(sheetType);
@@ -910,8 +910,8 @@ export class MobileUxController {
     const current = () => this._sheetRequest === request && this._activeSheetType === sheetType;
     loadMobileSheetsRenderer()
       .then((mod) => {
-        if (!current()) return;
-        const prevScrollTop = bodyEl.scrollTop;
+        if (!current() || !this._hasSheetTarget()) return;
+        const restore = keepSheetPosition(bodyEl);
         const liveSig = this._computeSheetSignature(sheetType);
         if (!force && this._lastSheetSig === liveSig && bodyEl && bodyEl.childElementCount > 0) return;
         mod?.renderMobileBottomSheet?.(
@@ -928,7 +928,20 @@ export class MobileUxController {
           bodyEl
         );
         this._lastSheetSig = liveSig;
-        if (bodyEl && prevScrollTop > 0) bodyEl.scrollTop = prevScrollTop;
+        for (const el of bodyEl.querySelectorAll("button")) {
+          el.addEventListener("click", event => {
+            if (!current() || !el.isConnected || !this._hasSheetTarget()) {
+              event.stopImmediatePropagation();
+              return;
+            }
+            if (this._computeSheetSignature(sheetType) !== liveSig) {
+              event.stopImmediatePropagation();
+              this.refreshSheet({ force: true });
+              this.app?.ui?.toast?.("选项已更新，请重新选择。", "warn");
+            }
+          }, { capture: true });
+        }
+        restore();
       })
       .catch(() => {
         if (!current()) return;
@@ -970,12 +983,17 @@ export class MobileUxController {
   _syncScaleAndCompass() {
     if (!this.isMobileActive()) return;
     const engine = this.app?.mapEngine;
-    const mlMap = engine?.mlMap && !engine?._webglContextLost && (engine?.activeTier !== "tier0_offline" || engine?._offlineGlobeActive) ? engine.mlMap : null;
+    const showWorld = store.state.mapSubView !== "custom" && !engine?._webglContextLost &&
+      (engine?.activeTier !== "tier0_offline" || engine?._offlineGlobeActive);
+    const mlMap = showWorld ? engine?.mlMap : null;
+    const scale = document.getElementById("mc-mobile-scale-pill");
+    const hasScale = typeof mlMap?.getZoom === "function" && Number.isFinite(mlMap.getZoom());
+    if (scale && scale.hidden === hasScale) scale.hidden = !hasScale;
     const scaleLine = document.getElementById("mc-m-scale-line");
     const scaleLabel = document.getElementById("mc-m-scale-label");
     const compassBtn = document.getElementById("mc-mobile-compass");
     const needle = document.getElementById("mc-m-compass-needle");
-    if (mlMap && typeof mlMap.getZoom === "function") {
+    if (hasScale) {
       const spec = computeMobileScaleBar(mlMap.getZoom(), mlMap.getCenter?.()?.lat || 0, 74);
       const tf = spec?.widthPx ? `scaleX(${Math.max(0.32, Math.min(1.05, spec.widthPx / 74)).toFixed(4)})` : "";
       if (scaleLine && tf && tf !== this._lastMobileScaleTf) { this._lastMobileScaleTf = tf; scaleLine.style.transform = tf; }
