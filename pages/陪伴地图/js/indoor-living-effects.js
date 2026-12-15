@@ -1,3 +1,4 @@
+import { furnitureMemoryIndex } from "./indoor-memories.js";
 /**
  * 陪伴地图 · 活态绘本室内光影、窗景天气与互动氛围引擎 (indoor-living-effects.js)
  * ----------------------------------------------------------------------------
@@ -366,29 +367,8 @@ export function buildIdleActivityPhrase(item, meta = null, ctx = null) {
 }
 
 export function matchMemoriesForFurniture(item, room, memories = []) {
-  if (!Array.isArray(memories) || !memories.length) return [];
-  const label = String(item?.label || "").trim().toLowerCase();
-  const itemType = String(item?.type || "").trim().toLowerCase();
-  const roomName = String(room?.name || "").trim().toLowerCase();
-  const exactPool = memories.filter((m) => {
-    if (!m || typeof m !== "object") return false;
-    const ms = String(m.match_scope || "place").trim().toLowerCase();
-    return ms !== "city" && ms !== "search";
-  });
-  const matched = [];
-  for (const m of exactPool) {
-    const anchor = String(m.anchor_item || m.metadata?.geo_anchor_item || m.furniture || "").trim().toLowerCase();
-    const mRoom = String(m.room_name || m.metadata?.geo_room_name || "").trim().toLowerCase();
-    const hay = `${m.title || ""} ${m.summary || ""} ${m.content || ""}`.toLowerCase();
-    const anchorHit = Boolean(anchor && ((label && (anchor.includes(label) || label.includes(anchor))) || (itemType && anchor === itemType)));
-    const labelHit = Boolean(label && hay.includes(label));
-    const roomHit = Boolean(roomName && mRoom && mRoom === roomName);
-    if (anchorHit) matched.push({ mem: m, score: 3 });
-    else if (labelHit) matched.push({ mem: m, score: 2 });
-    else if (roomHit && anchor) matched.push({ mem: m, score: 1 });
-  }
-  matched.sort((a, b) => b.score - a.score);
-  return matched.map((x) => x.mem);
+  if (!item || !room || !Array.isArray(memories)) return [];
+  return furnitureMemoryIndex([room], memories).get(item) || [];
 }
 
 /**
@@ -398,6 +378,7 @@ export function matchMemoriesForFurniture(item, room, memories = []) {
 export function renderMemoryFirefliesLayer(rooms = [], memories = [], { lite = false, reducedMotion = false } = {}) {
   if (!Array.isArray(rooms) || !rooms.length || !Array.isArray(memories) || !memories.length) return "";
   const staticMode = Boolean(lite || reducedMotion);
+  const byItem = furnitureMemoryIndex(rooms, memories);
   const dots = [];
   let totalDots = 0;
   for (const room of rooms) {
@@ -405,7 +386,7 @@ export function renderMemoryFirefliesLayer(rooms = [], memories = [], { lite = f
     for (let idx = 0; idx < furnList.length; idx += 1) {
       if (totalDots >= 36) break;
       const item = furnList[idx];
-      const anchored = matchMemoriesForFurniture(item, room, memories);
+      const anchored = byItem.get(item) || [];
       if (!anchored.length) continue;
       const cx = Number(item.x || 0) + Number(item.w || 36) * 0.5;
       const cy = Number(item.y || 0) + Number(item.h || 28) * 0.28;
@@ -459,15 +440,10 @@ export function getFurnitureInteractionMeta(item, room, memories = [], ctx = nul
   } else if (tone === "restrained" || tone === "formal") {
     whisper = `${label}收拾得一丝不苟，在室内光影下显得沉静克制。`;
   }
-  const anchoredMemories = matchMemoriesForFurniture(item, room, memories);
-  const relatedMemory = anchoredMemories[0] || (Array.isArray(memories)
-    ? memories.find((m) => {
-        const ms = String(m?.match_scope || "place").trim().toLowerCase();
-        if (ms === "city" || ms === "search") return false;
-        const txt = `${m?.title || ""} ${m?.summary || ""} ${m?.content || ""} ${m?.furniture || ""} ${m?.room_name || ""}`;
-        return (label && txt.includes(label)) || (roomName && txt.includes(roomName));
-      }) || null
-    : null);
+  const anchoredMemories = ctx?.rooms
+    ? furnitureMemoryIndex(ctx.rooms, memories).get(item) || []
+    : matchMemoriesForFurniture(item, room, memories);
+  const relatedMemory = anchoredMemories[0];
   const memBody = String(relatedMemory?.summary || relatedMemory?.content || "").slice(0, 56);
   return {
     type: alias,
@@ -749,7 +725,9 @@ export function getSolarLightingProfile(solarInput = "afternoon", opts = {}) {
 
   // Dampen harsh sunbeams slightly on rainy/overcast/foggy days while warming indoor lamps
   const beamDamp = weatherKind === "storm" ? 0.42 : overcastWeather ? 0.62 : 1.0;
-  const lampIntensity = clamp(
+  const lighting = solarInput?.lighting;
+  const brightness = Number.isFinite(lighting?.brightness) ? clamp(lighting.brightness, 0, 1) : 1;
+  const lampIntensity = lighting?.lamps_on === false ? 0 : clamp(
     overcastWeather ? Math.max(kf.lampIntensity, weatherKind === "storm" ? 0.85 : 0.66) : kf.lampIntensity,
     0,
     1
@@ -770,8 +748,10 @@ export function getSolarLightingProfile(solarInput = "afternoon", opts = {}) {
     beamStart: rgbaStr(kf.beamR, kf.beamG, kf.beamB, kf.beamA * beamDamp),
     beamEnd: rgbaStr(kf.beamR, kf.beamG, kf.beamB, 0),
     ambientOverlay: rgbaStr(kf.ambR, kf.ambG, kf.ambB, kf.ambA + (overcastWeather ? 0.04 : 0)),
-    lampHalo,
-    lampIntensity: Number(lampIntensity.toFixed(2)),
+    lighting,
+    brightness,
+    lampHalo: lighting?.lamps_on ?? lampHalo,
+    lampIntensity: Number((lampIntensity * brightness).toFixed(2)),
     vignetteOpacity: Number(vignetteOpacity.toFixed(2)),
     beamSkew,
     beamDepth,
@@ -895,6 +875,7 @@ export function renderLivingLightingOverlay(rooms = [], solarInput = "afternoon"
     <g class="mc-living-lighting" data-solar-phase="${esc(prof.phase)}" data-solar-hour="${prof.hour}" pointer-events="none">
       <rect x="0" y="0" width="${vbW}" height="${vbH}" fill="${prof.ambientOverlay}" />
       ${beams.join("")}
+      ${prof.brightness < 1 ? `<rect width="${vbW}" height="${vbH}" fill="rgb(20,24,40)" opacity="${((1 - prof.brightness) * 0.52).toFixed(3)}" />` : ""}
       <g class="mc-living-lamp-layer">${halos.join("")}</g>
       ${vignette}
     </g>
@@ -1145,7 +1126,8 @@ export function renderSideBySideUserAvatarSvg({ userAnchor, userAvatarSrc = "", 
 export function attachIndoorUserAvatarFallback(svgEl) {
   if (!svgEl) return;
   const img = svgEl.querySelector("#mc-indoor-user-avatar-img");
-  if (!img) return;
+  if (!img || img._mcFallbackBound) return;
+  img._mcFallbackBound = true;
   img.addEventListener(
     "error",
     () => {

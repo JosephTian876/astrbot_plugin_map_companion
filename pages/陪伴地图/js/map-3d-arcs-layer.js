@@ -691,6 +691,7 @@ void main() {
 export function create3dArcsCustomLayer(id = "mc-3d-parabolic-arcs", { isMobile = false } = {}) {
   const pulseIntervalMs = isMobile ? 180 : 84;
   let mapRef = null;
+  let meshKey = "", meshStyle = null;
   let glRef = null;
   let vbo = null;
   let programs = new Map();
@@ -809,6 +810,7 @@ export function create3dArcsCustomLayer(id = "mc-3d-parabolic-arcs", { isMobile 
     },
 
     onAdd(map, gl) {
+      meshKey = "";
       mapRef = map;
       glRef = gl;
       vbo = gl.createBuffer();
@@ -850,6 +852,11 @@ export function create3dArcsCustomLayer(id = "mc-3d-parabolic-arcs", { isMobile 
       const effectiveArcs = mode === "ground_xray"
         ? (Array.isArray(arcs) ? arcs.filter((a) => Boolean(a?.isDistanceArc || a?.isUserArc)) : [])
         : arcs;
+      const style = mapRef?.style;
+      const key = JSON.stringify([mode, isDarkMap, liteMode, enabled, effectiveArcs]);
+      if (meshKey === key && meshStyle === style && !sampleElevation) return;
+      meshKey = sampleElevation ? "" : key;
+      meshStyle = style;
       const built = buildParabolicArcMesh(effectiveArcs, {
         isDarkMap,
         sampleElevation,

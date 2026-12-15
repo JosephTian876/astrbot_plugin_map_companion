@@ -7,6 +7,7 @@
  * - 全向 360° 旋转/俯仰物理交互、可拖拽 360° 红色指北罗盘、统一非重叠角色图钉与照片级 3D 引导。
  */
 
+import { roleMonogram } from "./avatar-state.js";
 import { safeStorageGet, safeStorageSet } from "./state-store.js";
 import { attachCelestialStarfield } from "./celestial-starfield.js";
 import { resolveTransitModeMeta } from "./mc-icons.js";
@@ -473,7 +474,7 @@ export function buildUnifiedCharacterPinElement({
   onClick = null,
 }) {
   const shortPlace = String(placeName || "").replace(/\s*\([^)]*\)/g, "").trim();
-  const mono = String(roleName || "伴").slice(0, 1);
+  const mono = roleMonogram(roleName);
 
   const root = document.createElement("div");
   root.className = `mc-role-pin-stack${coPresent ? " is-copresent" : ""}${isTransit ? " is-transit" : ""}`;
@@ -498,10 +499,11 @@ export function buildUnifiedCharacterPinElement({
     img.alt = roleName;
     img.addEventListener("load", () => img.classList.add("is-loaded"));
     img.addEventListener("error", () => {
+      if (img.parentNode !== avatarWrap) return;
       img.remove();
       const span = document.createElement("span");
       span.className = "mc-role-pin-mono";
-      span.textContent = mono;
+      span.textContent = roleMonogram(img.alt);
       avatarWrap.appendChild(span);
     });
     img.src = cleanSrc;

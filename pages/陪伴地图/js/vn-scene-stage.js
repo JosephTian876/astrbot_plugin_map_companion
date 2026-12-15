@@ -11,10 +11,12 @@
  *   及右侧严格按 place_id 隔离的场景记录、真实地点照片与记忆胶囊抽屉。
  */
 
+import { roleMonogram } from "./avatar-state.js";
 import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
 import { ensureAndSwitchToPlaceIndoor } from "./indoor-architect-panel.js";
 import { resolveTransitModeMeta } from "./mc-icons.js";
 import { store } from "./state-store.js";
+import { mergeMemories } from "./memory-records.js";
 
 function esc(str) {
   return String(str ?? "")
@@ -401,7 +403,7 @@ export class VnSceneStage {
           const tempText = Number.isFinite(w.temperature_c) ? `${w.temperature_c}°C` : "";
           const portraitHtml = avatarSrc
             ? `<img src="${esc(avatarSrc)}" alt="${esc(roleName)}" class="mc-postcard-avatar-img" />`
-            : `<span class="mc-postcard-avatar-mono">${esc(roleName.slice(0, 1))}</span>`;
+            : `<span class="mc-postcard-avatar-mono">${esc(roleMonogram(roleName))}</span>`;
           const stampText = transitBadge
             ? `${transitBadge.modeLabel}途中 · 进度 ${transitBadge.progressPct}% · ${w.condition || ""} ${tempText}`
             : `${snap.city || ""} · ${w.condition || ""} ${tempText}`;
@@ -464,16 +466,17 @@ export class VnSceneStage {
       }
     }
     if (this.dom.presenceCta) {
+      this.dom.presenceCta.hidden = state.scope === "group";
       this.dom.presenceCta.textContent = coPresent ? "👀 回到旁观" : "🚶 过去陪伴";
       this.dom.presenceCta.dataset.nextAction = coPresent ? "observe" : "join";
     }
+    const sync = this.dom.btnSceneSync;
+    if (sync) sync.hidden = state.scope !== "private" || !state.world?.role_id || !state.world?.world_id || !snap.place_id;
     if (this.dom.chatBindBadge) {
-      const bind = state.private_chat_binding;
+      const bind = state.scope === "private" ? state.private_chat_binding : null;
       const bound = Boolean(bind?.bound);
       this.dom.chatBindBadge.hidden = !bound;
-      if (bound) {
-        this.dom.chatBindBadge.textContent = bind.badge_label || "🔗 已自动绑定私聊会话";
-      }
+      this.dom.chatBindBadge.textContent = bound ? bind.badge_label || "🔗 已绑定私聊会话" : "";
     }
 
     if (this.dom.speechText) {
@@ -575,17 +578,8 @@ export class VnSceneStage {
     }
 
     // memories tab: 融合本地地点记忆胶囊 + 「我会牢牢记住你」真实记忆桥接 (GET /api/scene/memories)
-    const localMems = (state.place_memories || []).filter((m) => m && m.place_id === placeId);
-    const liveCapsules = state.scope === "group" ? [] : Array.isArray(state.memory_capsules) ? state.memory_capsules : [];
-    const seenKeys = new Set();
-    const mems = [];
-    for (const m of [...liveCapsules, ...localMems]) {
-      if (!m) continue;
-      const key = String(m.id || m.memory_id || `${m.title || ""}|${m.content || m.summary || ""}`);
-      if (seenKeys.has(key)) continue;
-      seenKeys.add(key);
-      mems.push(m);
-    }
+    const mems = state.scope === "group" ? [] : mergeMemories(state.memory_capsules, state.place_memories)
+      .filter(memory => (memory.place_id || memory.metadata?.geo_place_id) === placeId);
     if (!mems.length) {
       this.dom.drawerBody.innerHTML = `
         <p class="mc-hint">「${esc(placeName)}」还没有封存的记忆胶囊，与伙伴在这里的对话与共同片段也会自动汇聚于此。</p>
@@ -626,7 +620,7 @@ export class VnSceneStage {
 
   _renderMiniAvatar(el, src, roleName) {
     if (!el) return;
-    const mono = String(roleName || "伴").slice(0, 1);
+    const mono = roleMonogram(roleName);
     const cleanSrc = typeof src === "string" ? src.trim() : "";
     const existingImg = el.querySelector("img.mc-avatar-img");
     if (cleanSrc && el.dataset.avatarSrc === cleanSrc && existingImg) return;

@@ -275,6 +275,23 @@ test("v3.2.0 vehicles: WebGL2 custom layer renders 4 vehicle types with ZERO idl
   assert.equal(gl.calls.lastCount, 4 * 72);
   assert.equal(layer.getStats().repaintTimerActive, false);
 
+  // Fixed progress is a snapshot. Only an actual time interval schedules motion.
+  layer.setVehicles(batch, { enabled: true, liteMode: false });
+  layer.render(gl, renderArgs);
+  assert.equal(layer.getStats().repaintTimerActive, false);
+  const now = Date.now();
+  layer.setVehicles([{ ...batch[0], startedAt: now - 1000, etaAt: now + 10000 }]);
+  layer.render(gl, renderArgs);
+  assert.equal(layer.getStats().repaintTimerActive, true);
+  layer.pause();
+  assert.equal(layer.getStats().repaintTimerActive, false);
+  layer.resume();
+  layer.render(gl, renderArgs);
+  assert.equal(layer.getStats().repaintTimerActive, true);
+  layer.setVehicles([]);
+  assert.equal(layer.getStats().repaintTimerActive, false);
+  assert.equal(layer.getStats().vertexCount, 0);
+
   // Shaders contain GLOBE & SDF vehicle silhouettes
   const vsGlobe = buildVehicleVertexShader({ define: "#define GLOBE", vertexShaderPrelude: "" });
   assert.ok(vsGlobe.includes("projectToSphere") && vsGlobe.includes("globeComputeClippingZ"));

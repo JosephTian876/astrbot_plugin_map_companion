@@ -11,7 +11,7 @@
  * 所有接口路径严格对齐 `docs/API_CONTRACT.md`。
  */
 
-import { performAndroidHapticFeedback, postAndroidChannelMessage, probeStandaloneAuthPing, resolveAppBaseDirUrl, resolveAppRelativeUrl } from "./android-bridge-helpers.js";
+import { performAndroidHapticFeedback, postAndroidChannelMessage, probeStandaloneAuthPing, resolveAppBaseDirUrl, resolveAppRelativeUrl } from "./app-transport.js";
 import {
   AI_GENERATION_API_TIMEOUT_MS,
   bindClientWsLifecycleListeners,
@@ -41,15 +41,8 @@ export {
   withRequestTimeout,
 };
 
-export function detectPageScope() {
-  if (typeof window === "undefined") return "private";
-  try {
-    const raw = new URLSearchParams(window.location.search || "").get("scope");
-    return String(raw || "").trim().toLowerCase() === "group" ? "group" : "private";
-  } catch (_) {
-    return "private";
-  }
-}
+import { detectPageScope } from "./page-scope.js";
+export { detectPageScope };
 
 export function getHostPluginBridge(win = typeof window !== "undefined" ? window : null) {
   if (!win) return null;
@@ -77,6 +70,8 @@ export function isOpaqueOriginWindow(win = typeof window !== "undefined" ? windo
 export function resolveSafeAvatarSrc(state = null, snap = null, api = null) {
   const resolved = String(state?.resolvedAvatarSrc || "").trim();
   if (resolved) return resolved;
+  // A bound response may deliberately have withdrawn the image. Ignore stale scene URLs.
+  if (state?.avatar && state?.world?.role_id) return "";
   const raw = String(
     snap?.character_layer?.avatar_url || state?.scene_snapshot?.character_layer?.avatar_url || ""
   ).trim();
@@ -145,15 +140,38 @@ function buildQuery(params = {}) {
   return str ? `?${str}` : "";
 }
 
-function unwrapEnvelope(raw) {
-  if (raw === null || raw === undefined) return raw;
-  if (typeof raw === "object") {
-    if (raw.status === "error") {
-      throw new Error(raw.message || "服务返回错误");
+function invalidReceipt() {
+  return Object.assign(new Error("未收到完整回执"), { code: "INVALID_RECEIPT" });
+}
+
+function unwrapEnvelope(raw, path, bridge) {
+  if (!raw || typeof raw !== "object") throw invalidReceipt();
+  if (raw.status === "error") throw Object.assign(new Error(raw.message || "服务返回错误"), { refused: true });
+  if (raw.status === "ok" && "data" in raw) {
+    if (raw.data && typeof raw.data === "object") return raw.data;
+    throw invalidReceipt();
+  }
+  if (path === "health" && raw.status === "ok" && raw.plugin) return raw;
+  if (/^(?:offline-geo$|offline\/natural-earth$|(?:offline\/style|tile-style)\/)/.test(path)) return raw;
+  // The Dashboard may already have unwrapped the envelope. The payload's own
+  // "data" field (tile bytes, media, etc.) belongs to that payload.
+  if (bridge && Object.keys(raw).length && !(raw.status === "ok" && Object.keys(raw).length === 1)) return raw;
+  throw invalidReceipt();
+}
+
+async function readHttpReceipt(response, binary) {
+  if (response.status === 401) throw Object.assign(new Error("登录已过期。"), { status: 401 });
+  const type = response.headers.get("content-type") || "";
+  if (response.ok && binary && (/^(?:application\/(?:zip|octet-stream)|image\/)/i.test(type) ||
+      /^attachment\b/i.test(response.headers.get("content-disposition") || ""))) return response;
+  let raw = null;
+  if (/\b(?:json|geo\+json)\b/i.test(type)) {
+    try { raw = await response.json(); } catch (error) {
+      if (error.name === "AbortError") throw error;
     }
-    if ("data" in raw && (raw.status === "ok" || Object.keys(raw).length <= 3)) {
-      return raw.data;
-    }
+  }
+  if (!response.ok) {
+    throw Object.assign(new Error(raw?.message || `请求失败 (${response.status})`), { status: response.status });
   }
   return raw;
 }
@@ -173,7 +191,8 @@ class MapCompanionApiClient {
     this._wsHeartbeatTimer = null;
     this._wsLastMessageAt = 0;
     this._ws1006Streak = 0;
-    this._authProbeInFlight = false;
+    this._requestEpoch = 0;
+    this._blockedListeners = new Set();
     this._lastAuthRefreshAt = 0;
     this._standalone401Streak = 0;
     this._authCircuitOpen = false;
@@ -184,7 +203,7 @@ class MapCompanionApiClient {
     this._directLoopbackBase = "";
   }
 
-  get isAuthCircuitOpen() { return Boolean(this._authCircuitOpen); }
+  get isAuthCircuitOpen() { return Boolean(this._authCircuitOpen || this._nativeRefreshTimer); }
   get serverBootId() { return this._serverBootId; }
 
   onServerBootIdChanged(listener) {
@@ -211,15 +230,61 @@ class MapCompanionApiClient {
   }
 
   _handleAuth401(reason = "") {
+    if (this.isAuthCircuitOpen) return false;
     const refreshed = this._notifyAndroidSessionRefresh();
-    if (!refreshed) recordAuth401Failure(this, reason);
+    if (refreshed) {
+      this._nativeRefreshTimer = setTimeout(() => {
+        this._nativeRefreshTimer = null;
+        this.tripStandaloneAuthCircuit("暂未收到手机的登录确认");
+      }, 15000);
+      this._nativeRefreshTimer?.unref?.();
+      for (const listener of this._blockedListeners) listener();
+    } else recordAuth401Failure(this, reason);
     return refreshed;
+  }
+
+  onAuthBlocked(listener) {
+    this._blockedListeners.add(listener);
+    return () => this._blockedListeners.delete(listener);
+  }
+
+  invalidateSession() {
+    this._requestEpoch++;
+    this._authProbeInFlight = null;
+    this._serverBootId = "";
+    this._standalone401Streak = 0;
   }
 
   onAuthRefreshed(listener) {
     if (typeof listener !== "function") return () => {};
     this._authRefreshedListeners.add(listener);
     return () => this._authRefreshedListeners.delete(listener);
+  }
+
+  bindSessionSignals(win = globalThis.window) {
+    if (!win || this.isDashboardHost || this._unbindSessionSignals) return;
+    let lastId, recent = false;
+    const resume = (detail = {}) => {
+      const id = detail?.request_id || detail?.event_id;
+      if (id ? id === lastId : recent) return;
+      lastId = id;
+      recent = true;
+      queueMicrotask(() => { recent = false; });
+      this.resetAuthCircuit();
+      this._wsRetryMs = WS_RETRY_MIN_MS;
+      this._ws1006Streak = 0;
+      for (const listener of this._authRefreshedListeners) listener();
+    };
+    const onEvent = event => resume(event.detail);
+    win.__MC_ON_AUTH_REFRESHED__ = resume;
+    win.addEventListener("companion:auth-refreshed", onEvent);
+    this._unbindSessionSignals = () => {
+      if (win.__MC_ON_AUTH_REFRESHED__ === resume) delete win.__MC_ON_AUTH_REFRESHED__;
+      win.removeEventListener("companion:auth-refreshed", onEvent);
+      clearTimeout(this._nativeRefreshTimer);
+      this._nativeRefreshTimer = null;
+      this._unbindSessionSignals = null;
+    };
   }
 
   performAndroidHaptic(style = "tick") { return performAndroidHapticFeedback(style); }
@@ -274,8 +339,9 @@ class MapCompanionApiClient {
 
   onHostContext(handler) {
     const bridge = getHostPluginBridge();
-    if (bridge && typeof bridge.onContext === "function" && typeof handler === "function") {
-      return bridge.onContext(handler);
+    const subscribe = bridge?.onContextChange || bridge?.onContext;
+    if (typeof subscribe === "function" && typeof handler === "function") {
+      return subscribe.call(bridge, handler);
     }
     return () => {};
   }
@@ -304,175 +370,86 @@ class MapCompanionApiClient {
     return resolveAppRelativeUrl(`api/${cleanPath}${qs}`);
   }
 
-  async _fetchWithTimeout(url, fetchInit, timeoutMs, routeLabel) {
-    const ms = Math.max(50, Number(timeoutMs) || DEFAULT_API_TIMEOUT_MS);
+  async _fetchWithTimeout(url, init, ms, consume) {
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    let timer = null;
-    if (controller) {
-      timer = setTimeout(() => {
-        try { controller.abort(); } catch (_) {}
-      }, ms);
-    }
+    const abort = () => controller?.abort();
+    init.signal?.throwIfAborted?.();
+    init.signal?.addEventListener("abort", abort, { once: true });
     try {
-      const init = controller ? { ...fetchInit, signal: controller.signal } : fetchInit;
-      const req = fetch(url, init);
-      const resp = controller ? await req : await withRequestTimeout(req, ms, routeLabel);
-      if (resp && resp.status === 401) this._handleAuth401(routeLabel);
-      else if (resp && resp.ok && this._authCircuitOpen) resetStandaloneAuthCircuit(this);
-      return resp;
-    } catch (err) {
-      if (err && (err.name === "AbortError" || err.code === "REQUEST_TIMEOUT")) {
-        const tErr = new Error(`请求超时 (${Math.round(ms / 1000)}s)${routeLabel ? ` · ${routeLabel}` : ""}`);
-        tErr.name = "TimeoutError";
-        tErr.code = "REQUEST_TIMEOUT";
-        throw tErr;
-      }
-      throw err;
+      // The same deadline covers both headers and the complete response body.
+      return await withRequestTimeout(fetch(url, { ...init, signal: controller?.signal ?? init.signal }).then(consume), ms);
+    } catch (error) {
+      if (error.code === "REQUEST_TIMEOUT") controller?.abort();
+      throw error;
     } finally {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
+      init.signal?.removeEventListener("abort", abort);
     }
   }
 
-  async get(route, params = {}, options = {}) {
-    const { cleanPath, cleanParams } = splitRouteAndParams(route, params);
-    const timeoutMs = resolveRequestTimeoutMs(cleanPath, options?.timeoutMs);
-
+  async _request(method, route, values = {}, options = {}) {
+    const { cleanPath, cleanParams } = splitRouteAndParams(route, method === "GET" ? values : {});
+    const ms = resolveRequestTimeoutMs(cleanPath, options.timeoutMs);
     const bridge = getHostPluginBridge();
-    if (bridge) {
-      const endpoint = normalizeBridgeEndpoint(cleanPath);
-      const res = await withRequestTimeout(
-        Promise.resolve().then(() => bridge.apiGet(endpoint, cleanParams)),
-        timeoutMs,
-        cleanPath
-      );
-      return unwrapEnvelope(res);
-    }
-
-    const resp = await this._fetchWithTimeout(
-      this._httpUrl(cleanPath, cleanParams),
-      {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        credentials: "same-origin",
-      },
-      timeoutMs,
-      cleanPath
-    );
-
-    const contentType = resp.headers.get("content-type") || "";
-    if (!resp.ok) {
-      let msg = `请求失败 (${resp.status})`;
-      if (contentType.includes("application/json")) {
-        try {
-          const errJson = await resp.json();
-          msg = errJson?.message || msg;
-        } catch (_) {
-          /* ignore */
-        }
+    const epoch = this._requestEpoch;
+    const probe = cleanPath === "auth/ping";
+    if (this.isAuthCircuitOpen && !probe) throw new Error("请先重新认证。");
+    if (this._scope === "group") {
+      if (["scene/chat", "scene/sync-chat", "scene/sync-qq", "ui/open-browser"].includes(cleanPath)) {
+        throw new Error("群展示不提供私聊功能。");
       }
-      throw new Error(msg);
+      cleanParams.scope = "group";
+      if (method === "POST") values = { ...values, scope: "group" };
     }
-
-    if (contentType.includes("application/json")) {
-      const json = await resp.json();
-      const unwrapped = unwrapEnvelope(json);
-      if (unwrapped && typeof unwrapped === "object" && unwrapped.server_boot_id) {
-        this.observeServerBootId(unwrapped.server_boot_id);
-      } else if (json && typeof json === "object" && json.server_boot_id) {
-        this.observeServerBootId(json.server_boot_id);
-      }
-      return unwrapped;
-    }
-    return resp;
-  }
-
-  async post(route, payload = {}, options = {}) {
-    const { cleanPath } = splitRouteAndParams(route);
-    const timeoutMs = resolveRequestTimeoutMs(cleanPath, options?.timeoutMs);
-
-    const bridge = getHostPluginBridge();
-    if (bridge) {
-      const endpoint = normalizeBridgeEndpoint(cleanPath);
-      const res = await withRequestTimeout(
-        Promise.resolve().then(() => bridge.apiPost(endpoint, payload ?? {})),
-        timeoutMs,
-        cleanPath
-      );
-      return unwrapEnvelope(res);
-    }
-
-    const resp = await this._fetchWithTimeout(
-      this._httpUrl(cleanPath),
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        credentials: "same-origin",
-        body: JSON.stringify(payload ?? {}),
-      },
-      timeoutMs,
-      cleanPath
-    );
-
-    let json = null;
+    const binary = method === "GET" && ((cleanPath === "worldpack/export" && cleanParams.format === "zip") ||
+      (cleanPath === "world/export" && cleanParams.download === "1") || options.binary === true);
     try {
-      json = await resp.json();
-    } catch (_) {
-      json = null;
-    }
-
-    if (!resp.ok) {
-      throw new Error(json?.message || `请求失败 (${resp.status})`);
-    }
-    return unwrapEnvelope(json);
-  }
-
-  async delete(route, options = {}) {
-    const { cleanPath } = splitRouteAndParams(route);
-    const timeoutMs = resolveRequestTimeoutMs(cleanPath, options?.timeoutMs);
-    const bridge = getHostPluginBridge();
-    if (bridge) {
-      if (typeof bridge.apiDelete === "function") {
+      let raw;
+      if (bridge) {
         const endpoint = normalizeBridgeEndpoint(cleanPath);
-        const res = await withRequestTimeout(
-          Promise.resolve().then(() => bridge.apiDelete(endpoint)),
-          timeoutMs,
-          cleanPath
-        );
-        return unwrapEnvelope(res);
+        const invoke = () => {
+          options.signal?.throwIfAborted?.();
+          if (method === "GET") return bridge.apiGet(endpoint, cleanParams);
+          if (method === "POST") return bridge.apiPost(endpoint, values ?? {});
+          if (typeof bridge.apiDelete === "function") return bridge.apiDelete(endpoint);
+          throw Object.assign(new Error("DELETE_UNSUPPORTED_IN_BRIDGE"), { refused: true });
+        };
+        raw = await withRequestTimeout(Promise.resolve().then(invoke), ms);
+      } else {
+        const headers = { Accept: binary ? "*/*" : "application/json" };
+        const init = { method, headers, credentials: this._customBaseUrl ? "include" : "same-origin" };
+        if (options.signal) init.signal = options.signal;
+        if (probe) init.cache = "no-store";
+        if (method === "POST") {
+          headers["Content-Type"] = "application/json";
+          init.body = JSON.stringify(values ?? {});
+        }
+        raw = await this._fetchWithTimeout(this._httpUrl(cleanPath, cleanParams), init, ms, res => readHttpReceipt(res, binary));
       }
-      // Dashboard bridge only guarantees apiGet/apiPost — caller handles fallback
-      throw new Error("DELETE_UNSUPPORTED_IN_BRIDGE");
+      options.signal?.throwIfAborted?.();
+      if (epoch !== this._requestEpoch || (this.isAuthCircuitOpen && !probe)) {
+        throw Object.assign(new Error("登录状态已变化"), { code: "STALE_SESSION" });
+      }
+      if (!bridge && binary && raw instanceof Response) return raw;
+      const payload = unwrapEnvelope(raw, cleanPath, bridge);
+      if (method !== "GET" && !Object.keys(payload).length) throw invalidReceipt();
+      if (!probe && cleanPath !== "health" && !this.isAuthCircuitOpen && payload.ok !== false &&
+          !payload.refused && !payload.conflict && payload.status !== "error") this._standalone401Streak = 0;
+      if (cleanPath === "bootstrap" || cleanPath === "state") this.observeServerBootId(payload.server_boot_id);
+      return payload;
+    } catch (error) {
+      options.signal?.throwIfAborted?.();
+      if (epoch === this._requestEpoch && error.status === 401 && !this.isAuthCircuitOpen) this._handleAuth401("登录已过期");
+      if (method !== "GET" && !error.refused && !(error.status >= 400 && error.status < 500)) {
+        throw Object.assign(new Error((error.code ? error.message : "连接中断") + "，结果待核对。", { cause: error }),
+          { code: error.code, status: error.status, unconfirmed: true });
+      }
+      throw error;
     }
-
-    const resp = await this._fetchWithTimeout(
-      this._httpUrl(cleanPath),
-      {
-        method: "DELETE",
-        headers: { Accept: "application/json" },
-        credentials: "same-origin",
-      },
-      timeoutMs,
-      cleanPath
-    );
-
-    let json = null;
-    try {
-      json = await resp.json();
-    } catch (_) {
-      json = null;
-    }
-
-    if (!resp.ok) {
-      throw new Error(json?.message || `请求失败 (${resp.status})`);
-    }
-    return unwrapEnvelope(json);
   }
+
+  get(route, params, options) { return this._request("GET", route, params, options); }
+  post(route, payload, options) { return this._request("POST", route, payload, options); }
+  delete(route, options) { return this._request("DELETE", route, {}, options); }
 
   // ==================== 契约核心接口 ====================
 
@@ -576,8 +553,8 @@ class MapCompanionApiClient {
     return this.post("avatar/sync", payload);
   }
 
-  getAvatarImageUrl(etag = "") {
-    return this._guardedHttpUrl("avatar/character", etag ? { v: etag } : {});
+  getAvatarImageUrl(etag = "", role_id = "") {
+    return role_id && etag ? this._guardedHttpUrl("avatar/character", { role_id, v: etag }) : "";
   }
 
   // ==================== v2.4.0 用户头像 / 独立浏览器 / 旅途手账 / 瓦片预热 / SSE ====================
@@ -591,9 +568,10 @@ class MapCompanionApiClient {
       try {
         const res = await this.get("avatar/user/data", params);
         if (res && typeof res === "object") return res;
-      } catch (_) {
-        /* fallback to query-param endpoint below */
+      } catch (error) {
+        if (params.refresh || ![404, 405].includes(error.status)) throw error;
       }
+      if (params.refresh) return null;
     }
     return this.get("avatar/user", { data: "1", ...params });
   }
@@ -636,23 +614,16 @@ class MapCompanionApiClient {
     return this.get("album", params);
   }
 
-  async deleteAlbumEntry(entryId) {
-    const cleanId = String(entryId || "").trim();
-    if (!cleanId) return { ok: false };
-    if (this.isDashboardHost) {
-      try {
-        return await this.post("album/delete", { entry_id: cleanId });
-      } catch (_) {
-        return await this.delete(`album/${encodeURIComponent(cleanId)}`);
-      }
-    }
+  async deleteAlbumEntry(entryId, target = {}) {
+    const entry_id = String(entryId || "").trim();
+    if (!entry_id) return { ok: false };
+    const payload = { ...target, entry_id };
+    if (this.isDashboardHost) return this.post("album/delete", payload);
     try {
-      return await this.delete(`album/${encodeURIComponent(cleanId)}`);
-    } catch (err) {
-      if (/404|405|Method Not Allowed/i.test(String(err?.message || ""))) {
-        return this.post("album/delete", { entry_id: cleanId });
-      }
-      throw err;
+      return await this.delete(`album/${encodeURIComponent(entry_id)}${buildQuery(target)}`);
+    } catch (error) {
+      if (error.status === 405) return this.post("album/delete", payload);
+      throw error;
     }
   }
 
@@ -661,6 +632,9 @@ class MapCompanionApiClient {
   }
 
   getSseStreamUrl(locationHref = typeof window !== "undefined" ? window.location?.href : "") {
+    if (this._customBaseUrl && !this.isDashboardHost) {
+      return `${this._customBaseUrl}/api/events/stream?scope=${encodeURIComponent(this._scope)}`;
+    }
     if (this._directLoopbackBase) {
       return `${this._directLoopbackBase}/api/events/stream?scope=${encodeURIComponent(this._scope)}`;
     }
@@ -696,8 +670,8 @@ class MapCompanionApiClient {
     return this.post("brand-icon/upload", payload);
   }
 
-  resetBrandIcon() {
-    return this.post("brand-icon/reset", {});
+  resetBrandIcon(payload = {}) {
+    return this.post("brand-icon/reset", payload);
   }
 
   getBrandIconImageUrl(etag = "") {
@@ -724,8 +698,8 @@ class MapCompanionApiClient {
     return this.get(`art/jobs/${encodeURIComponent(jobId)}`, params);
   }
 
-  getSceneArtData(cacheKey) {
-    return this.get(`scene/art-data/${encodeURIComponent(cacheKey)}`);
+  getSceneArtData(cacheKey, params = {}) {
+    return this.get(`scene/art-data/${encodeURIComponent(cacheKey)}`, params);
   }
 
   syncSceneToChat(payload = {}) {
@@ -763,9 +737,9 @@ class MapCompanionApiClient {
     return this.post(`world/snapshots/${encodeURIComponent(sid)}/restore`, body);
   }
 
-  deleteWorldSnapshot(snapshotId) {
+  deleteWorldSnapshot(snapshotId, params = {}) {
     const sid = String(snapshotId || "").trim();
-    return this.post("world/snapshots/delete", { snapshot_id: sid });
+    return this.post("world/snapshots/delete", { scope: this._scope, ...params, snapshot_id: sid });
   }
 
   applyWorldTemplate(payload = {}) {
@@ -909,12 +883,12 @@ class MapCompanionApiClient {
     return this.post("memories/add", payload);
   }
 
-  deleteMemory(memoryId) {
-    return this.post("memories/delete", { memory_id: memoryId });
+  deleteMemory(memoryId, params = {}) {
+    return this.post("memories/delete", { scope: this._scope, ...params, memory_id: memoryId });
   }
 
-  getProviders() {
-    return this.get("providers");
+  getProviders(params = {}) {
+    return this.get("providers", params);
   }
 
   getSkillTools() {
@@ -989,6 +963,10 @@ class MapCompanionApiClient {
     return this.post("offline/packs/download", payload);
   }
 
+  copyOfflinePackWithoutRoutes({ pack_id, content_version }) {
+    return this.post("offline/packs/copy-without-routes", { pack_id, content_version });
+  }
+
   cancelOfflineDownload(payload = {}) {
     return this.post("offline/packs/cancel", payload);
   }
@@ -1010,15 +988,15 @@ class MapCompanionApiClient {
     return this.get(`offline/style/${encodeURIComponent(theme)}`, params);
   }
 
-  getOfflineTileBase64(packId, z, x, y) {
+  getOfflineTileBase64(packId, z, x, y, version = "") {
     return this.get(
-      `offline/tiles-b64/${encodeURIComponent(packId)}/${encodeURIComponent(z)}/${encodeURIComponent(x)}/${encodeURIComponent(y)}`
+      `offline/tiles-b64/${encodeURIComponent(packId)}/${encodeURIComponent(z)}/${encodeURIComponent(x)}/${encodeURIComponent(y)}`, version ? { v: version } : {}
     );
   }
 
-  getOfflineDemBase64(z, x, y) {
+  getOfflineDemBase64(z, x, y, version = "") {
     return this.get(
-      `offline/dem-b64/${encodeURIComponent(z)}/${encodeURIComponent(x)}/${encodeURIComponent(y)}`
+      `offline/dem-b64/${encodeURIComponent(z)}/${encodeURIComponent(x)}/${encodeURIComponent(y)}`, version ? { v: version } : {}
     );
   }
 
@@ -1029,18 +1007,18 @@ class MapCompanionApiClient {
     return this.get(`tile-style/${encodeURIComponent(theme)}`, params);
   }
 
-  getTileBase64(source, z, x, y) {
+  getTileBase64(source, z, x, y, options) {
     return this.get(
-      `tiles-b64/${encodeURIComponent(source)}/${encodeURIComponent(z)}/${encodeURIComponent(x)}/${encodeURIComponent(y)}`
+      `tiles-b64/${encodeURIComponent(source)}/${encodeURIComponent(z)}/${encodeURIComponent(x)}/${encodeURIComponent(y)}`, {}, options
     );
   }
 
-  getTilesBatchBase64(requests = []) {
-    return this.post("tiles-batch-b64", { requests });
+  getTilesBatchBase64(requests = [], options) {
+    return this.post("tiles-batch-b64", { requests }, options);
   }
 
-  getTileProxyBase64(targetUrl) {
-    return this.get("tile-proxy-b64", { url: targetUrl });
+  getTileProxyBase64(targetUrl, options) {
+    return this.get("tile-proxy-b64", { url: targetUrl }, options);
   }
 
   getTileStyleUrl(theme = "muji_paper") {
@@ -1065,77 +1043,68 @@ class MapCompanionApiClient {
     return () => this._wsListeners.delete(listener);
   }
 
-  connectWs() {
-    if (this.isDashboardHost || this._authCircuitOpen) return;
+  connectWs(target = this._eventTarget || {}) {
+    if (this.isDashboardHost || this.isAuthCircuitOpen) return;
     if (typeof window === "undefined" || !("WebSocket" in window)) return;
     if (window.location.protocol !== "http:" && window.location.protocol !== "https:") return;
-    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    if (this._ws && (this._ws.readyState === WebSocket.OPEN || this._ws.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
-
+    this._eventTarget = target;
     this._wsClosed = false;
     bindClientWsLifecycleListeners(this);
-    if (!window.__MC_ON_AUTH_REFRESHED__) {
-      window.__MC_ON_AUTH_REFRESHED__ = () => {
-        resetStandaloneAuthCircuit(this);
-        this._wsRetryMs = WS_RETRY_MIN_MS;
-        this._ws1006Streak = 0;
-        if (!this._wsClosed) this.connectWs();
-        for (const fn of this._authRefreshedListeners) { try { fn(); } catch (_) {} }
-      };
-    }
-
-    const wsUrl = buildPluginWsUrl(window.location, this._scope, this._customBaseUrl);
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    if (this._ws && this._ws.readyState <= 1) return;
+    const wsUrl = buildPluginWsUrl(window.location, this._scope, this._customBaseUrl, target);
     try {
       const ws = new WebSocket(wsUrl);
       this._ws = ws;
-
+      const current = () => this._ws === ws && !this._wsClosed && !this.isAuthCircuitOpen &&
+        (typeof navigator === "undefined" || navigator.onLine !== false);
       ws.addEventListener("open", () => {
-        if (this._ws !== ws) return;
-        this._wsConnected = true;
-        this._wsRetryMs = WS_RETRY_MIN_MS;
-        this._ws1006Streak = 0;
-        resetStandaloneAuthCircuit(this);
-        startWsHeartbeat(this, ws);
-        this._emitWs({ type: "ws_status", data: { connected: true } });
+        if (!current()) return;
+        // A proxy can open a socket without forwarding any frames.
+        if (!this._wsProbeTimer) startWsHeartbeat(this, ws);
       });
-
-      ws.addEventListener("message", (evt) => {
-        if (this._ws !== ws) return;
+      ws.addEventListener("message", evt => {
+        if (!current()) return;
+        let msg;
+        try { msg = JSON.parse(evt.data); } catch (_) { return; }
+        if (!msg || typeof msg.type !== "string" || !msg.type || (msg.data?.scope && msg.data.scope !== this._scope)) return;
         this._wsLastMessageAt = Date.now();
-        try {
-          const msg = JSON.parse(evt.data);
-          const bootId = msg?.server_boot_id || msg?.data?.server_boot_id;
-          if (bootId) this.observeServerBootId(bootId);
-          if (msg && msg.type === "pong") return;
-          if (msg && msg.type) this._emitWs(msg);
-        } catch (_) {
-          /* ignore malformed frames */
+        if (!this._wsHeartbeatTimer) startWsHeartbeat(this, ws);
+        if (!this._wsConnected) {
+          this._wsConnected = true;
+          this._wsRetryMs = WS_RETRY_MIN_MS;
+          this._ws1006Streak = 0;
+          this._emitWs({ type: "ws_status", data: {
+            connected: true, latest_seq: msg.data?.latest_seq, server_boot_id: msg.data?.server_boot_id,
+          } });
         }
+        if (msg.type !== "pong" && msg.type !== "connected") this._emitWs(msg);
       });
-
-      ws.addEventListener("close", (evt) => {
-        if (this._ws !== ws) return;
-        clearWsHeartbeatTimers(this);
-        this._wsConnected = false;
-        this._emitWs({ type: "ws_status", data: { connected: false } });
-        if (evt?.code === 4401 || evt?.code === 1008) this._handleAuth401("ws_auth_close");
-        else if (evt?.code === 1006) { this._ws1006Streak += 1; void this.probeAuthPing(); }
-        this._scheduleReconnect();
-      });
-
+      ws.addEventListener("close", event => this._loseWs(ws, event));
       ws.addEventListener("error", () => {
         if (this._ws !== ws) return;
-        this._wsConnected = false;
+        this._loseWs(ws, { code: 1006 });
+        try { ws.close(); } catch (_) {}
       });
     } catch (_) {
       this._scheduleReconnect();
     }
   }
 
+  _loseWs(ws, event) {
+    if (this._ws !== ws) return;
+    this._ws = null;
+    clearWsHeartbeatTimers(this);
+    const connected = this._wsConnected;
+    this._wsConnected = false;
+    if (event?.code === 4401 || event?.code === 1008) this._handleAuth401("登录已过期");
+    else if (event?.code === 1006) { this._ws1006Streak += 1; void this.probeAuthPing(); }
+    if (connected || event?.code === 1013) this._emitWs({ type: "ws_status", data: { connected: false, code: event?.code } });
+    this._scheduleReconnect();
+  }
+
   _scheduleReconnect() {
-    if (this._wsClosed || this._authCircuitOpen) return;
+    if (this._wsClosed || this.isAuthCircuitOpen) return;
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     if (this._wsTimer) clearTimeout(this._wsTimer);
     const hiddenFactor = typeof document !== "undefined" && document.hidden ? 2 : 1;

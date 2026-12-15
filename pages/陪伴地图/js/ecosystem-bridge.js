@@ -26,7 +26,7 @@ export {
   MEMORY_PLUGIN_VIEW_HASH, PENDING_MAP_INTENT_KEY, buildCottageDashboardUrl,
   buildMemoryDashboardUrl, buildMemoryGalaxyQuery, buildMemoryGalaxyQueryObject,
   computeDreamCardLayoutMetrics, consumePendingMapIntent, openCottageQuickJumpPopover, openQuickJumpPopover,
-  parseMapDeepLink, readPendingMapIntent, readPluginViewContextQuery,
+  parseMapDeepLink, playThemeCrossfadeVeil, readPendingMapIntent, readPluginViewContextQuery,
   registerSafeStorageAdapter, resolveDashboardOrigin, resolveSafeParentOrigin,
 };
 
@@ -82,6 +82,21 @@ export function getThemeLabel(themeId) {
 function resolveKnownThemeOrNull(raw) {
   const clean = String(raw || "").trim().toLowerCase();
   return clean && (CANONICAL_SET.has(clean) || THEME_LEGACY_ALIASES[clean]) ? resolveCanonicalTheme(clean) : null;
+}
+
+export function followsCottage(config) {
+  return ["auto_follow_cottage", "auto", "follow_cottage"].includes(
+    String(config?.ui_theme_configured || config?.ui_theme || "").trim().toLowerCase()
+  );
+}
+
+export function displayTheme(state, locked = globalThis.window?.__MC_ANDROID_LOCKED_THEME__) {
+  const config = state?.config || {};
+  const fixed = resolveKnownThemeOrNull(config.ui_theme_configured);
+  const cottage = state?.liveCottageTheme || state?.companion_snapshot?.ui_theme ||
+    config.cottage_ui_theme || state?.scene_snapshot?.ui_theme;
+  return resolveCanonicalTheme(locked || state?.initialTheme ||
+    (followsCottage(config) ? cottage : fixed) || config.ui_theme || state?.world?.theme_id);
 }
 
 export function readThemeFromSearch(search = "") {
@@ -412,6 +427,11 @@ export class EcosystemBridgeController {
       this.applySyncedTheme(urlTheme, { persist: false, broadcast: false });
     }
 
+    const receiveTheme = theme => {
+      if (!followsCottage(this.store?.state?.config) || this.win.__MC_ANDROID_LOCKED_THEME__) return;
+      this._urlThemeLocked = false;
+      this.store.set({ liveCottageTheme: theme, initialTheme: null }, "cottage_theme");
+    };
     this._onMessage = (event) => {
       const data = event?.data;
       if (!data || typeof data !== "object") return;
@@ -420,8 +440,7 @@ export class EcosystemBridgeController {
       }
       const incomingTheme = extractThemeFromMessage(data);
       if (incomingTheme) {
-        this._urlThemeLocked = false;
-        this.applySyncedTheme(incomingTheme, { persist: false, broadcast: false, crossfade: true });
+        receiveTheme(incomingTheme);
         return;
       }
       const deepLink = parseMapDeepLink({ messageData: data });
@@ -431,8 +450,7 @@ export class EcosystemBridgeController {
       const detail = ev?.detail;
       const incoming = resolveKnownThemeOrNull(typeof detail === "string" ? detail : (detail?.theme ?? detail?.theme_id ?? detail?.value));
       if (!incoming) return;
-      this._urlThemeLocked = false;
-      this.applySyncedTheme(incoming, { persist: false, broadcast: false, crossfade: true });
+      receiveTheme(incoming);
     };
     this._onHashChange = () => {
       const deepLink = parseMapDeepLink({ hash: this.win.location?.hash || "", search: this.win.location?.search || "" });
@@ -479,13 +497,6 @@ export class EcosystemBridgeController {
       document.documentElement.dataset.theme = canonical;
       document.documentElement.dataset.embedTheme = isDarkTheme(canonical) ? "dark" : "light";
     }
-    const curCfgTheme = String(
-      this.store?.state?.config?.ui_theme_configured || this.store?.state?.config?.ui_theme || ""
-    ).trim().toLowerCase();
-    const keepAutoFollow = !persist && (curCfgTheme === "auto_follow_cottage" || curCfgTheme === "auto" || curCfgTheme === "follow_cottage");
-    if (this.store?.state && !keepAutoFollow && this.store.state.config?.ui_theme !== canonical) {
-      this.store.set({ config: { ...(this.store.state.config || {}), ui_theme: canonical } }, "ecosystem_theme");
-    }
     if (persist) this.app?.updateSettingsPartial?.({ ui_theme: canonical }, { silent: true });
     if (broadcast) broadcastThemeChange(canonical, { state: this.store?.state, win: this.win });
     return canonical;
@@ -508,23 +519,8 @@ export class EcosystemBridgeController {
   syncState(state = this.store?.state) {
     if (typeof document === "undefined" || !state) return;
     if (!this._urlThemeLocked) {
-      const rawCfgTheme = String(
-        state.config?.ui_theme_configured || state.config?.ui_theme || ""
-      ).trim().toLowerCase();
-      const followCottage = rawCfgTheme === "auto_follow_cottage" || rawCfgTheme === "auto" || rawCfgTheme === "follow_cottage";
-      const snapTheme = resolveKnownThemeOrNull(
-        (followCottage ? "" : state.config?.ui_theme) ||
-        state.companion_snapshot?.ui_theme ||
-        state.config?.cottage_ui_theme ||
-        state.scene_snapshot?.ui_theme ||
-        ""
-      );
-      if (snapTheme && snapTheme !== this._appliedSnapshotTheme) {
-        this._appliedSnapshotTheme = snapTheme;
-        if (document.documentElement?.dataset?.theme !== snapTheme) {
-          this.applySyncedTheme(snapTheme, { persist: false, broadcast: false });
-        }
-      }
+      const theme = displayTheme(state, this.win?.__MC_ANDROID_LOCKED_THEME__);
+      if (theme !== document.documentElement?.dataset?.theme) this.applySyncedTheme(theme, { persist: false, broadcast: false });
     }
 
     const showReturn = isCottageReturnVisible(state, { win: this.win });

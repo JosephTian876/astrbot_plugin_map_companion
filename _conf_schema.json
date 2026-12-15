@@ -371,6 +371,12 @@
         "default": 512,
         "hint": "仅缓存开源地图瓦片与卫星图（默认 512 MB、上限 1024 MB 自动平滑清理旧缓存），缩放拖动秒开不白屏，绝不缓存谷歌商业 3D。"
       },
+      "offline_tile_source": {
+        "description": "授权离线图源（可选）",
+        "type": "string",
+        "default": "",
+        "hint": "仅填写已获离线使用和批量下载许可的矢量图层地址或 TileJSON 清单。留空可使用内置底图或挂载本地地图包。"
+      },
       "offline_packs_dir": {
         "description": "离线地图包存放目录（可选，可设至数据盘节省系统盘空间）",
         "type": "string",
@@ -388,7 +394,7 @@
   "ai_art_models": {
     "description": "🖼️ AI 绘景、精绘底图与模型配置（选填）",
     "type": "object",
-    "hint": "留空时自动复用 AstrBot 默认模型与陪伴/绘图插件已有能力，无需重复配置。",
+    "hint": "留空时自动复用 AstrBot 默认模型与陪伴插件已有能力，无需重复配置。",
     "items": {
       "image_backend_preference": {
         "description": "场景生图后端偏好",
@@ -397,46 +403,20 @@
         "options": [
           "auto",
           "private_companion",
-          "nai_image",
           "openai_compatible"
         ],
         "labels": [
           "自动选择（默认）",
           "陪伴插件原生生图",
-          "绘图插件通道",
           "独立兼容生图接口"
         ],
-        "hint": "决定绘制此刻场景与地图底图时优先调用的图像后端；自动模式下按 陪伴原生 → 绘图插件 → 独立接口 依次回退。"
-      },
-      "nai_model_override": {
-        "description": "绘图模型覆盖（可选，留空跟随绘图插件配置）",
-        "type": "string",
-        "default": "",
-        "options": [
-          "",
-          "nai-diffusion-5-curated",
-          "nai-diffusion-5-full",
-          "nai-diffusion-4-5-curated",
-          "nai-diffusion-4-5-full",
-          "nai-diffusion-4-curated",
-          "nai-diffusion-4-full"
-        ],
-        "labels": [
-          "跟随绘图插件当前设置（默认）",
-          "NovelAI 5 精选版 · 清爽日常推荐",
-          "NovelAI 5 完整版 · 全量精细",
-          "NovelAI 4.5 精选版 · 清爽日常",
-          "NovelAI 4.5 完整版 · 全量精细",
-          "NovelAI 4 精选版 · 清爽经典",
-          "NovelAI 4 完整版 · 全量经典"
-        ],
-        "hint": "直连绘图插件或陪伴插件通道时可覆盖使用的模型版本；精选版偏向清爽日常，完整版支持更细粒度的标签。"
+        "hint": "自动选择使用可用的陪伴或独立图像服务。指定后仅用所选服务。"
       },
       "custom_image_api_url": {
         "description": "独立 AI 精绘底图接口地址（可选，兼容常见生图服务）",
         "type": "string",
         "default": "",
-        "hint": "留空时自动复用陪伴插件与绘图插件的现有生图能力；若单独使用，可填写公开可访问的生图服务基础地址（例如 https://api.openai.com/v1）。"
+        "hint": "留空时自动复用陪伴插件的现有生图能力；若单独使用，可填写公开可访问的生图服务基础地址（例如 https://api.openai.com/v1）。"
       },
       "custom_image_api_key": {
         "description": "独立 AI 精绘底图接口密钥（可选）",

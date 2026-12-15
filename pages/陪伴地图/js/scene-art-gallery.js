@@ -12,7 +12,7 @@
 import { apiClient } from "./api-client.js";
 import { store } from "./state-store.js";
 import { isImeEventGuarded } from "./ime-guard.js";
-import { resolveAbsoluteImageUrl } from "./android-bridge-helpers.js";
+import { requestImageDownload } from "./android-bridge-helpers.js";
 
 export const DEFAULT_FRAMING = Object.freeze({
   fit_mode: "contain",
@@ -94,6 +94,8 @@ export class SceneArtGallery {
   syncFromState(state) {
     const art = state?.scene_art || state?.scene_snapshot?.scene_art || null;
     const hasArt = Boolean(state?.resolvedSceneArtSrc || state?.scene_snapshot?.backdrop_url);
+    const src = state?.resolvedSceneArtSrc || state?.scene_snapshot?.backdrop_url;
+    if (this._lbSrc && (this._lbTarget !== store.target || src !== this._lbSrc)) this.closeFullscreenLightbox();
     const cacheKey = String(art?.cache_key || "");
     const placeId = String(state?.scene_snapshot?.place_id || "");
     const sig = `${cacheKey}|${placeId}|${JSON.stringify(art?.framing || null)}`;
@@ -246,6 +248,7 @@ export class SceneArtGallery {
     const img = this._el("scene-art-lb-img");
     const title = this._el("scene-art-lb-title");
     if (!modal || !img) return;
+    this._lbTarget = store.target;
     this._lbSrc = src;
     this._lbName = `${store.state.scene_snapshot?.place_name || "scene_art"}.png`;
     this._lbZoom = 1.0;
@@ -262,6 +265,14 @@ export class SceneArtGallery {
   }
 
   closeFullscreenLightbox() {
+    this._lbSrc = "";
+    this._lbName = "";
+    this._lbDragging = false;
+    this._lbStart = null;
+    this._lbTarget = null;
+    this._el("scene-art-lb-img")?.removeAttribute("src");
+    const title = this._el("scene-art-lb-title");
+    if (title) title.textContent = "";
     const modal = this._el("scene-art-lightbox");
     if (!modal) return;
     modal.classList.remove("is-open");
@@ -281,31 +292,11 @@ export class SceneArtGallery {
     const src = String(this._lbSrc || "").trim();
     if (!src) return false;
     const safeName = String(this._lbName || "scene_art.png").replace(/[\\/:*?"<>|]+/g, "_") || "scene_art.png";
-    const appBridge = this.app?.mobileUx?.bridge;
-    if (typeof appBridge?.downloadImage === "function" && appBridge.downloadImage(src, safeName)) {
-      return true;
-    }
-    const win = typeof window !== "undefined" ? window : null;
-    if (typeof win?.McAndroidBridge?.downloadImage === "function" && win.McAndroidBridge.downloadImage(src, safeName)) {
-      return true;
-    }
-    if (typeof win?.CompanionAndroidBridge?.downloadImage === "function") {
-      try {
-        win.CompanionAndroidBridge.downloadImage(resolveAbsoluteImageUrl(src, win), safeName);
-        return true;
-      } catch (_) {}
-    }
-    if (typeof document !== "undefined") {
-      const a = document.createElement("a");
-      a.href = src;
-      a.download = safeName;
-      a.rel = "noopener";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      return true;
-    }
-    return false;
+    if (this._lbTarget && this._lbTarget !== store.target) return false;
+    const { ok, native } = requestImageDownload(src, safeName, this.app);
+    if (!ok) this.app?.ui?.toast?.("无法发起下载，请重试。", "risk");
+    else if (!native) this.app?.ui?.toast?.("已发起下载 " + safeName);
+    return ok;
   }
 
   // ==================== 实时陪伴心情浮窗（委托给统一 MoodPopoverController） ====================

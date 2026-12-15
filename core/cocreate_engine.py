@@ -162,7 +162,7 @@ TOPIC_GUIDES: dict[str, str] = {
     ),
     "art": (
         "【场景插画与精绘底图】使用 map_room_studio(action='generate_scene_art', params_json=...) "
-        "传 custom_note/prompt_mode(blend_scene|custom_priority|raw_nai_tags)/send_to_user；"
+        "传 custom_note/prompt_mode(blend_scene|custom_priority)/send_to_user；"
         "或 map_world_edit(action='generate_illustrated_map', params_json=...) 传 target(indoor|vector) 与 style_hint。"
     ),
     "wishlist": (

@@ -31,7 +31,7 @@ This project (`astrbot_plugin_map_companion`) bundles permissive open-source fro
 ### MBTiles 1.3 Specification
 - **License**: Open Specification (CC-BY-3.0)
 - **Project**: https://github.com/mapbox/mbtiles-spec
-- **Usage**: SQLite container format used exclusively for local open-data vector offline packs sourced from OpenFreeMap / OpenStreetMap / Protomaps (`core/offline_packs.py`). Commercial services (Esri, AMap, Google) are strictly blocked from offline disk packaging.
+- **Usage**: SQLite container format for authorized local archives and already-mounted vector or raster data (`core/offline_packs.py`). Existing packs retain their data-source credits. Commercial services (Esri, AMap, Google) are strictly blocked from offline disk packaging.
 
 ---
 
@@ -48,7 +48,7 @@ This project (`astrbot_plugin_map_companion`) bundles permissive open-source fro
 | **AWS Open Data / Mapzen Terrain Tiles** (`s3.amazonaws.com/elevation-tiles-prod/terrarium/`) | Global Terrarium PNG DEM (online & optional offline z0–z10 DEM packs) | **Open Data** (SRTM / GMTED / NED / ETOPO1 public-domain elevation sources; zero key). |
 | **Bundled Global Transit Hubs** (`assets/major_rail_hubs.json`, `assets/major_airports.json`) | Curated coordinates for major high-speed rail stations and international airports powering 3D transit arcs & vehicles | **Public Domain / CC0** (clean-room curated geographic coordinates; zero proprietary routing database). |
 | **OpenStreetMap & Nominatim / Photon** | Global map tiles, vector data, bilingual geocoding | **ODbL 1.0** (*© OpenStreetMap contributors*). |
-| **OpenFreeMap** (`tiles.openfreemap.org`) | Liberty 3D / Dark / Bright vector styles & OpenMapTiles schema | **MIT / ODbL** (*© OpenFreeMap © OpenStreetMap contributors*; zero key). |
+| **OpenFreeMap** | Attribution for previously acquired local archives where applicable | **MIT / ODbL** (*© OpenFreeMap © OpenStreetMap contributors*). |
 | **FOSSGIS OSRM / Valhalla / BRouter** (`routing.openstreetmap.de`, `valhalla1.openstreetmap.de`, `brouter.de`) | Turn-by-turn pedestrian, cycling, driving, multimodal & rail street routing | **BSD-2-Clause / MIT / ODbL 1.0** (*Routing by FOSSGIS e.V. & OpenStreetMap contributors*; 30-day local cache in `cache/tiles.sqlite3`). |
 | **Wikipedia & Wikimedia Commons** (`zh.wikipedia.org`, `en.wikipedia.org`, `upload.wikimedia.org`, `thumb.wikimedia.org`) | Place summaries & landmark thumbnails | **CC-BY-SA-4.0** (*Wikipedia / Wikimedia Commons contributors*; linked directly in every Knowledge Card). |
 | **Panoramax** (`api.panoramax.xyz` & federated instances) | Open 360° street-level imagery | **CC-BY-SA-4.0 / Etalab-2.0** (author & license displayed in viewer; zero key). |

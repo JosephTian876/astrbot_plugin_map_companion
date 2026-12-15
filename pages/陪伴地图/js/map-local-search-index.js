@@ -213,6 +213,33 @@ function scoreCandidate(q, fields, hay, bonus = 0) {
   return score > 0 ? score + bonus : 0;
 }
 
+export function hasSearchCoordinates(place) {
+  const valid = (value, limit) => (typeof value === "number" || typeof value === "string" && value.trim() !== "") &&
+    Math.abs(Number(value)) <= limit;
+  return valid(place?.lat, 90) && valid(place?.lng, 180);
+}
+
+function searchKey(item) {
+  if (item.place_id) return JSON.stringify(["saved", item.world_id, item.place_id]);
+  const id = item.source_id || item.osm_id || item.id;
+  if (id) return JSON.stringify([item.source, item.osm_type, id]);
+  return JSON.stringify([normalizeSearchText(item.name), normalizeSearchText(item.address || item.display_name ||
+    [item.city, item.region_name || item.region].filter(Boolean).join(" ")), Number(item.lat), Number(item.lng)]);
+}
+
+export function distinctSearchResults(items, limit = Infinity) {
+  const seen = new Set(), results = [];
+  for (const item of items) {
+    if (!hasSearchCoordinates(item)) continue;
+    const key = searchKey(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(item);
+    if (results.length >= limit) break;
+  }
+  return results;
+}
+
 /** 统一本地极速搜索（<5ms）：已保存地标 + 世界奇观 + 120+ 全球城市（中英双语） */
 export function searchLocalGlobalPlaces(query = "", { wonders = [], places = null, limit = 6 } = {}) {
   const q = normalizeSearchText(query);
@@ -221,7 +248,7 @@ export function searchLocalGlobalPlaces(query = "", { wonders = [], places = nul
 
   const savedList = Array.isArray(places) ? places : (typeof _savedPlacesProvider === "function" ? (_savedPlacesProvider() || []) : []);
   for (const p of savedList) {
-    if (!p || !Number.isFinite(Number(p.lat)) || !Number.isFinite(Number(p.lng))) continue;
+    if (!hasSearchCoordinates(p)) continue;
     const fields = [p.name, p.city, p.region, p.country, ...(Array.isArray(p.tags) ? p.tags : [])].map(normalizeSearchText).filter(Boolean);
     const score = scoreCandidate(q, fields, fields.join(" "), 14);
     if (score > 0) {
@@ -230,9 +257,12 @@ export function searchLocalGlobalPlaces(query = "", { wonders = [], places = nul
         item: {
           id: p.place_id || p.id || normalizeSearchText(p.name),
           place_id: p.place_id || "",
+          world_id: p.world_id,
+          address: p.address || p.subtitle || "",
+          wishlist_status: p.wishlist_status,
           name: String(p.name || p.city || "已收藏地点"),
           city: String(p.city || p.name || ""),
-          region: String(p.region || p.country || "世界已收藏地标"),
+          region: String(p.region_name || p.region || p.country || "世界已收藏地标"),
           kind: String(p.kind || "landmark"),
           lat: Number(p.lat),
           lng: Number(p.lng),
@@ -262,11 +292,5 @@ export function searchLocalGlobalPlaces(query = "", { wonders = [], places = nul
   }
 
   scored.sort((a, b) => b.score - a.score);
-  const out = [];
-  for (const entry of scored) {
-    const dup = out.some((x) => Math.abs(x.lat - entry.item.lat) < 0.06 && Math.abs(x.lng - entry.item.lng) < 0.06 && x.source === entry.item.source);
-    if (!dup) out.push(entry.item);
-    if (out.length >= limit) break;
-  }
-  return out;
+  return distinctSearchResults(scored.map(entry => entry.item), limit);
 }

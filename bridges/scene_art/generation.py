@@ -39,7 +39,6 @@ from .common import (
     _INLINE_PREVIEW_CACHE,
     _IMAGE_EXTS,
     _MARKER_NAME_RE,
-    _NSFW_TAG_RE,
     _SAFE_KEY_RE,
     _TERRAIN_PROMPT_HINTS,
     _UNSAFE_MARKUP_RE,
@@ -96,7 +95,6 @@ class SceneArtGenerationMixin:
         mode: str = "generate",
         prompt_mode: str = "blend_scene",
         negative_prompt: str = "",
-        nai_model_override: str = "",
         llm_provider_id: str = "",
         refine_prompt_with_llm: bool | None = None,
         save_to_companion_album: bool = True,
@@ -124,12 +122,11 @@ class SceneArtGenerationMixin:
         eff_prompt_mode = _normalize_prompt_mode(prompt_mode)
         clean_custom_note = _normalize_custom_note(
             custom_note,
-            max_chars=MAX_PROMPT_OVERRIDE_CHARS if eff_prompt_mode == "raw_nai_tags" else MAX_CUSTOM_NOTE_CHARS,
+            max_chars=MAX_CUSTOM_NOTE_CHARS,
         )
         clean_prompt_override = str(prompt_override or "").strip()[:MAX_PROMPT_OVERRIDE_CHARS]
         clean_negative = _normalize_negative_prompt(negative_prompt)
         clean_caption = str(caption or "").strip()[:160]
-        eff_nai_model = str(nai_model_override or self.service.config.get("nai_model_override") or "").strip()
 
         raw_trigger = str(trigger_source or "manual").strip()
         if raw_trigger == "auto" or raw_trigger.startswith("auto:"):
@@ -289,16 +286,6 @@ class SceneArtGenerationMixin:
         if clean_prompt_override:
             prompt = clean_prompt_override
             refine_status = "skipped"
-        elif eff_prompt_mode == "raw_nai_tags":
-            prompt = self._compose_scene_prompt(
-                snap,
-                appearance_hint="",
-                custom_note=clean_custom_note,
-                refined_note="",
-                mode=eff_mode,
-                prompt_mode="raw_nai_tags",
-            )
-            refine_status = "skipped"
         else:
             has_explicit_llm = bool(str(llm_provider_id or "").strip())
             should_refine = (
@@ -344,7 +331,7 @@ class SceneArtGenerationMixin:
                         "llm_refine_status": refine_status,
                         "llm_refine_warning": refine_warning,
                         "llm_provider_used": used_provider_id,
-                        "suggested_actions": ["switch_prompt_llm", "use_raw_nai_tags"],
+                        "suggested_actions": ["switch_prompt_llm"],
                         "scene_art": self.get_scene_art_info(snap, include_data_url=False),
                         "message": refine_warning,
                     }
@@ -363,15 +350,9 @@ class SceneArtGenerationMixin:
                 world_canon=getattr(world, "world_canon", None),
             )
 
-        is_raw_nai = eff_prompt_mode == "raw_nai_tags"
         backend_extra: dict[str, Any] = {}
         if clean_negative:
             backend_extra["negative_prompt"] = clean_negative
-        if is_raw_nai:
-            backend_extra["prompt_format"] = "nai"
-            backend_extra["preserve_source_style"] = False
-        if eff_nai_model:
-            backend_extra["nai_model_override"] = eff_nai_model
 
         if eff_mode == "edit":
             generated = await self._invoke_image_backend(
@@ -379,7 +360,7 @@ class SceneArtGenerationMixin:
                 role_id=rid,
                 cache_key=cache_key,
                 operation="edit",
-                include_character=not is_raw_nai,
+                include_character=True,
                 reference_image_bytes=base_bytes,
                 aspect_ratio=eff_ratio,
                 **backend_extra,
@@ -390,11 +371,10 @@ class SceneArtGenerationMixin:
                 role_id=rid,
                 cache_key=cache_key,
                 operation="generate",
-                include_character=not is_raw_nai,
+                include_character=True,
                 aspect_ratio=eff_ratio,
                 **backend_extra,
             )
-        curated_nsfw_warning = self._last_backend_meta.get("curated_nsfw_warning")
         if generated is None:
             if eff_mode == "edit":
                 return {
@@ -403,7 +383,6 @@ class SceneArtGenerationMixin:
                     "mode": "edit",
                     "prompt_mode": eff_prompt_mode,
                     "llm_refine_status": refine_status,
-                    "curated_nsfw_warning": curated_nsfw_warning,
                     "scene_art": self.get_scene_art_info(snap, include_data_url=False),
                     "capabilities": self.get_scene_art_capabilities(snap),
                     "message": "当前生图后端未能完成「基于当前图微调」，请检查编图后端配置，或切换为「按需求重绘（文生图）」。",
@@ -414,14 +393,13 @@ class SceneArtGenerationMixin:
                 "mode": eff_mode,
                 "prompt_mode": eff_prompt_mode,
                 "llm_refine_status": refine_status,
-                "curated_nsfw_warning": curated_nsfw_warning,
                 "scene_art": self.get_scene_art_info(snap, include_data_url=False),
-                "message": "当前未检测到已启用的生图后端（陪伴插件原生生图 / NAI 绘图插件 / 自定义生图服务）。可先配置生图服务，或直接上传本地图片。",
+                "message": "当前未检测到已启用的生图后端（陪伴插件原生生图 / 自定义生图服务）。可先配置生图服务，或直接上传本地图片。",
             }
 
         raw_bytes, backend_name = generated
         vision_review_telemetry: dict[str, Any] | None = None
-        if eff_mode == "generate" and not is_raw_nai and self.art_review_gate is not None:
+        if eff_mode == "generate" and self.art_review_gate is not None:
             tr_info = snap.transit if (snap.status == "commuting" and isinstance(snap.transit, Mapping)) else {}
             review_ctx = {
                 "is_commuting": bool(snap.status == "commuting" and tr_info),
@@ -442,7 +420,7 @@ class SceneArtGenerationMixin:
                     role_id=rid,
                     cache_key=cache_key,
                     operation="generate",
-                    include_character=not is_raw_nai,
+                    include_character=True,
                     aspect_ratio=eff_ratio,
                     **backend_extra,
                 )
@@ -613,7 +591,7 @@ class SceneArtGenerationMixin:
             model_label = (
                 str(self.service.config.get("custom_image_model") or "").strip()
                 if "自定义" in str(backend_name)
-                else str(self._last_backend_meta.get("nai_model_used") or backend_name or "")
+                else str(backend_name or "")
             )
             companion_album = await self._register_scene_art_in_companion_album(
                 image_path=saved_image_path,
@@ -722,7 +700,6 @@ class SceneArtGenerationMixin:
             "llm_refined": used_llm_refine,
             "llm_refine_status": refine_status,
             "llm_provider_used": used_provider_id,
-            "curated_nsfw_warning": curated_nsfw_warning,
             "prompt_used": prompt,
             "save_to_companion_album": want_companion_album,
             **({"vision_review": vision_review_telemetry} if vision_review_telemetry is not None else {}),

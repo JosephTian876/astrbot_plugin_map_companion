@@ -881,11 +881,6 @@ def _is_immutable_proxy_asset(target_url: str) -> bool:
     low = (target_url or "").lower()
     if "/elevation-tiles-prod/terrarium/" in low:
         return True
-    if "tiles.openfreemap.org/" in low:
-        if low.endswith(".pbf") and ("/planet/20" in low or "/backup_planet/20" in low):
-            return True
-        if "/sprites/" in low and low.endswith((".json", ".png")):
-            return True
     return False
 
 
@@ -1073,7 +1068,7 @@ async def tile_proxy(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         return err(str(exc), 403)
     except Exception as exc:
         low_url = target_url.lower()
-        # Graceful empty sprite fallback so transient OpenFreeMap CDN blips never flood MapLibre
+        # Graceful empty sprite fallback so transient sprite CDN blips never flood MapLibre
         # with 502 + 25+ missing-icon console warnings (SSRF violations already returned 403 above!).
         if "/sprites/" in low_url and low_url.endswith(".json"):
             return binary(
@@ -1136,13 +1131,18 @@ async def tile_style(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         tile_base = standalone_tile_base(req)
     mode = str(req.q("mode") or "").strip().lower()
     if mode in ("offline", "offline_globe", "tier0_offline"):
-        style = ctx.service.offline_packs.build_offline_maplibre_style(theme_id=theme, tile_base_url=tile_base)
+        style = await asyncio.to_thread(
+            ctx.service.offline_packs.build_offline_maplibre_style, theme_id=theme, tile_base_url=tile_base
+        )
     elif mode in ("3d_buildings", "vector3d", "satellite", "sentinel2", "classic", "night", "raster"):
         style = await ctx.service.geo_gateway.build_maplibre_style_resolved(
             theme_id=theme,
             tile_base_url=tile_base,
             map_layer_mode=mode,
         )
+        if mode in ("vector3d", "3d_buildings"):
+            local = await asyncio.to_thread(ctx.service.offline_packs.building_sources, tile_base)
+            ctx.service.geo_gateway.add_local_buildings(style, local, theme)
     else:
         style = ctx.service.geo_gateway.build_maplibre_style(theme_id=theme, tile_base_url=tile_base)
     return json_result(style)

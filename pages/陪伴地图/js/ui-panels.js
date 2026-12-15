@@ -2,12 +2,15 @@
  * 陪伴地图 · 桌面侧栏、360px 移动端底部抽屉、世界工坊与全套模态窗管理 (v2 Flagship)
  */
 
-import { safeStorageRemove, store } from "./state-store.js";
-import { resolveCanonicalTheme } from "./ecosystem-bridge.js";
+import { roleMonogram } from "./avatar-state.js";
+import { closeQuickChat, toggleQuickChat } from "./quick-chat-slot.js";
+import { mergeMemories } from "./memory-records.js";
+import { resolveUserFocusLatLng, safeStorageRemove, store } from "./state-store.js";
+import { displayTheme, resolveCanonicalTheme } from "./ecosystem-bridge.js";
 import { mcIcon, resolveTransitModeMeta } from "./mc-icons.js";
 import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
 import { attachPhotoLightboxActions, hydratePin, resolvePhotoSrc } from "./photo-pin-hydrator.js";
-import { estimateGeodesicDestinationLite, formatJourneyProgress, formatRouteDurationZh, isPlaceUndiscovered, renderJourneyStatusAndQueue } from "./journey-planner.js";
+import { estimateGeodesicDestinationLite, formatJourneyProgress, formatRouteDurationZh, isPlaceUndiscovered, journeySignature, renderJourneyStatusAndQueue, stopSelection } from "./journey-planner.js";
 import { syncBrandIconDom, TopbarController } from "./topbar-controller.js";
 
 function esc(str) {
@@ -109,18 +112,38 @@ export class UiPanels {
   openModal(modalId) {
     const el = document.getElementById(modalId);
     if (!el) return;
-    if (modalId === "modal-settings" || modalId === "modal-add-photo" || modalId === "modal-add-memory") this._photoPinAppRef?.ensureSettingsMedia?.();
-    if (modalId === "modal-settings") {
-      this._photoPinAppRef?.ensureUserAvatar?.()?.then?.((u) => u?.renderSettings?.(this.state || store.state)).catch?.(() => {});
+    if (modalId === "modal-settings" && !el.classList.contains("is-open")) {
+      const app = this._photoPinAppRef;
+      const target = store.target;
+      app?.ensureSettingsMedia?.().then(() => {
+        if (el.classList.contains("is-open") && store.target === target) app.beginSettingsEdit?.();
+      });
+      if (store.target.scope !== "group") {
+        app?.ensureUserAvatar?.()?.then?.((u) => u?.renderSettings?.(this.state || store.state)).catch?.(() => {});
+      }
       if (this.state) this._renderSettingsValues(this.state, { forceForm: true });
+      app?.beginSettingsEdit?.();
     }
     el.classList.add("is-open");
     el.querySelector("input:not([type=hidden]), textarea, select, button")?.focus?.();
   }
 
-  closeModal(modalId) { document.getElementById(modalId)?.classList.remove("is-open"); }
+  closeModal(modalId) {
+    const modal = document.getElementById(modalId);
+    if (modal?._mcClose) modal._mcClose();
+    else modal?.classList.remove("is-open");
+    if (modalId === "modal-preview-gate") {
+      this._previewOrigin?.focus?.({ preventScroll: true });
+      this._previewOrigin = null;
+    }
+  }
 
-  closeAllModals() { document.querySelectorAll(".mc-modal-backdrop.is-open").forEach((m) => m.classList.remove("is-open")); }
+  closeAllModals() {
+    document.querySelectorAll(".mc-modal-backdrop.is-open").forEach(modal => {
+      if (modal.id) this.closeModal(modal.id);
+      else modal.classList.remove("is-open");
+    });
+  }
 
   _bindStaticModals() {
     document.querySelectorAll("[data-close-modal]").forEach((btn) => btn.addEventListener("click", () => this.closeModal(btn.getAttribute("data-close-modal"))));
@@ -157,7 +180,14 @@ export class UiPanels {
    * 高频 presence_tick 快速更新通道：仅就地更新 <=5 个文本/进度节点，零 .innerHTML 重建，保持 <2ms 帧耗时。
    */
   updatePresenceTick(state) {
+    const previous = this.state;
     this.state = state;
+    if (previous && journeySignature(previous) !== journeySignature(state)) {
+      this._renderSidebar(state);
+      this._renderMobileSheet(state);
+      this._renderPlacePopover(state);
+      return;
+    }
     const snap = state?.scene_snapshot;
     if (!snap || typeof document === "undefined") return;
     const setText = (id, text) => {
@@ -223,6 +253,8 @@ export class UiPanels {
     const isCoPresent = Boolean(snap.co_present);
     for (const [jId, oId] of [["btn-sidebar-join", "btn-sidebar-observe"], ["sheet-btn-join", "sheet-btn-observe"]]) {
       const jb = document.getElementById(jId), ob = document.getElementById(oId);
+      if (jb) jb.hidden = state.scope === "group";
+      if (ob) ob.hidden = state.scope === "group";
       jb?.classList.toggle("mc-btn-primary", isCoPresent); jb?.classList.toggle("is-active", isCoPresent);
       ob?.classList.toggle("mc-btn-primary", !isCoPresent); ob?.classList.toggle("is-active", !isCoPresent);
     }
@@ -244,23 +276,17 @@ export class UiPanels {
     const userCard = document.getElementById("sidebar-user-live-card");
     const fabUser = document.getElementById("fab-locate-user");
     const uHome = isGroup ? null : state.user_home || null;
-    const hasLiveLoc = Boolean(!isGroup && liveCtx?.available && liveCtx?.location?.available);
-    const hasUserPos = Boolean(!isGroup && (hasLiveLoc || (uHome && Number.isFinite(Number(uHome.lat)) && Number.isFinite(Number(uHome.lng)))));
+    const focus = resolveUserFocusLatLng(state);
     if (fabUser) {
-      fabUser.hidden = !hasUserPos;
-      const loc = liveCtx?.location || {};
-      fabUser.title = hasLiveLoc
-        ? (loc.stale && loc.stale_hint ? loc.stale_hint : `飞往手机实时定位：${loc.display_label || loc.city || "我的位置"}`)
-        : uHome?.city_configured
-          ? `飞往我的常驻城市：${uHome.city}（未共享手机实时定位）`
-          : "飞往当前默认坐标（可在设置中设定常驻城市或开启手机定位）";
+      fabUser.hidden = !focus;
+      fabUser.title = focus ? (focus.staleHint || "飞往手机实时定位 · " + focus.label) : "";
     }
     if (userCard) {
       const stayMode = String(uHome?.stay_mode || liveCtx?.location?.stay_mode || "").trim().toLowerCase();
       const isTravelingAway = stayMode === "traveling_away";
       const distHomeKm = Number(uHome?.distance_from_home_km ?? liveCtx?.location?.distance_from_home_km ?? 0);
       const homeBaseCity = String(uHome?.home_base?.city || state.config?.user_home_city || "").trim();
-      const showCard = Boolean((liveCtx && liveCtx.available) || isTravelingAway);
+      const showCard = Boolean(focus && (liveCtx?.available || isTravelingAway));
       userCard.hidden = !showCard;
       if (showCard) {
         const loc = liveCtx?.location || uHome?.current_presence || {};
@@ -351,7 +377,8 @@ export class UiPanels {
     const destList = document.getElementById("sidebar-dest-list");
     const edgeCount = document.getElementById("sidebar-edge-count");
     const outgoing = this._collectDestinations(state, snap.place_id);
-    const queuedNextId = snap.queued_next_place_id || state.presence?.queued_next_place_id || "";
+    const selection = stopSelection(state);
+    const queuedNextId = selection.expected_next_place_id;
     if (edgeCount) edgeCount.textContent = `${outgoing.length} 条路线`;
     if (destList) {
       if (!outgoing.length) {
@@ -386,7 +413,7 @@ export class UiPanels {
         destList.querySelectorAll("[data-queue-next]").forEach((btn) => {
           btn.addEventListener("click", () => {
             const pid = btn.getAttribute("data-queue-next");
-            this.callbacks.onQueueNextStop?.(queuedNextId === pid ? null : pid, { clear: queuedNextId === pid });
+            if (btn.isConnected) this.callbacks.onQueueNextStop?.(queuedNextId === pid ? null : pid, { clear: queuedNextId === pid, selection });
           });
         });
       }
@@ -428,11 +455,12 @@ export class UiPanels {
             if (pid) this.callbacks.onFocusPlaceId?.(pid);
           })
         );
+        const timelineTarget = store.target;
         tlEl.querySelectorAll("[data-timeline-postcard-idx]").forEach((btn) =>
           btn.addEventListener("click", (ev) => {
             ev.stopPropagation();
             const entry = items[Number(btn.getAttribute("data-timeline-postcard-idx"))];
-            if (entry) this.callbacks.onOpenTimelinePostcard?.(entry);
+            if (entry && btn.isConnected && timelineTarget === store.target) this.callbacks.onOpenTimelinePostcard?.(entry);
           })
         );
       }
@@ -476,7 +504,7 @@ export class UiPanels {
     const memList = document.getElementById("sidebar-memory-list");
     if (memList) {
       const liveMems = state.scope === "group" ? [] : state.memory_capsules || [];
-      const mems = [...liveMems, ...(state.place_memories || [])];
+      const mems = state.scope === "group" ? [] : mergeMemories(liveMems, state.place_memories);
       if (!mems.length) {
         memList.innerHTML = `<p class="mc-hint">暂未封存地点记忆。</p>`;
       } else {
@@ -512,8 +540,12 @@ export class UiPanels {
       state.config?.role_timezone_mode === "follow_user";
     const rawTime = String(snap.local_time_label || "").trim();
     const timeText = rawTime && followUserTz && !rawTime.includes("同频") ? `${rawTime} · 同频` : rawTime;
-    setText("sheet-place-title", (snap.place_name || "").replace(/\s*\([^)]*\)/g, ""));
-    setText("sheet-weather-line", `${snap.city || ""} · ${w.condition || ""} ${temp} · ${timeText}`);
+    const place = (snap.place_name || "").replace(/\s*\([^)]*\)/g, "");
+    const weather = `${snap.city || ""} · ${w.condition || ""} ${temp} · ${timeText}`;
+    setText("sheet-place-title", place);
+    setText("sheet-place-detail", place);
+    setText("sheet-weather-line", weather);
+    setText("sheet-weather-detail", weather);
     const sheetMood = document.getElementById("sheet-mood-badge");
     if (sheetMood) {
       const lm = snap.live_mood;
@@ -625,6 +657,10 @@ export class UiPanels {
     }
   }
 
+  closePlaceChat() {
+    closeQuickChat(document.getElementById("pop-quick-chat-slot"));
+  }
+
   _renderPlacePopover(state) {
     const pop = document.getElementById("map-place-popover");
     if (!pop) return;
@@ -632,12 +668,12 @@ export class UiPanels {
     const qcSlot = document.getElementById("pop-quick-chat-slot");
     if (!place || state.activeView !== "map") {
       pop.classList.remove("is-open");
-      if (qcSlot) { qcSlot.hidden = true; qcSlot.innerHTML = ""; }
+      closeQuickChat(qcSlot);
       this._popQcPlaceId = null;
       return;
     }
     pop.classList.add("is-open");
-    if (this._popQcPlaceId && this._popQcPlaceId !== place.place_id && qcSlot) { qcSlot.hidden = true; qcSlot.innerHTML = ""; this._popQcHandle = null; }
+    if (this._popQcPlaceId !== place.place_id) closeQuickChat(qcSlot);
     this._popQcPlaceId = place.place_id;
     document.getElementById("pop-place-name").textContent = place.name || "";
     const isGroup = state.scope === "group", isFog = isPlaceUndiscovered(place, state.world, state.showFog !== false);
@@ -648,28 +684,41 @@ export class UiPanels {
     document.getElementById("pop-place-desc").textContent = place.summary || place.visual_brief || "";
     const actions = document.getElementById("pop-place-actions");
     const isCurrent = state.scene_snapshot?.place_id === place.place_id;
-    const isQueued = (state.scene_snapshot?.queued_next_place_id || state.presence?.queued_next_place_id) === place.place_id;
+    const selection = stopSelection(state);
+    const isQueued = selection.expected_next_place_id === place.place_id;
     const hasIndoor = Boolean(place.indoor_space_id || (state.indoor_spaces || []).some((s) => s.is_mobile_base));
-    const wishBtnLabel = wishSt === "want" ? "✓ 打卡愿望" : wishSt === "visited" ? "✓ 已打卡" : "♡ 想去";
+    const wishBtnLabel = wishSt === "want" ? "✓ 打卡愿望" : wishSt === "visited" ? "✓ 已打卡 · 移出愿望" : "♡ 想去";
     const wishNextAct = wishSt === "want" ? "checkin" : wishSt === "visited" ? "remove" : "add";
     const hasCoords = Number.isFinite(Number(place.lat)) && Number.isFinite(Number(place.lng)) && state.world?.mode !== "custom";
     const isEditing = Boolean(state.workshopEditMode);
     actions.innerHTML = `${!isCurrent ? `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="pop-btn-travel">前往这里</button><button type="button" class="mc-btn mc-btn-sm ${isQueued ? "is-active" : ""}" id="pop-btn-queue-next">${isQueued ? "已预约下一站" : "预约下一站"}</button>` : `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="pop-btn-scene">此刻场景</button>`}<button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="pop-btn-quick-chat">💬 聊这里</button>${!isGroup ? `<button type="button" class="mc-btn mc-btn-sm${wishSt ? " is-active" : ""}" id="pop-btn-wishlist" data-wishlist-status="${esc(wishSt)}">${wishBtnLabel}</button>` : ""}${hasIndoor ? `<button type="button" class="mc-btn mc-btn-quiet mc-btn-sm" id="pop-btn-indoor">进屋平面</button>` : ""}<button type="button" class="mc-btn mc-btn-sm" id="pop-btn-photo">钉照片</button>${hasCoords ? `<button type="button" class="mc-btn mc-btn-sm" id="pop-btn-ext-nav">🧭 导航</button>` : ""}<button type="button" class="mc-btn mc-btn-sm ${isEditing ? "is-active" : "mc-btn-quiet"}" id="pop-btn-drag-edit" title="在地图上拖拽调整地标与居所位置">${isEditing ? "✓ 完成拖移" : "✋ 拖移位置"}</button>`;
+    if (isGroup) {
+      for (const id of ["travel", "queue-next", "wishlist", "photo", "drag-edit", "quick-chat"]) {
+        actions.querySelector("#pop-btn-" + id)?.remove();
+      }
+    }
     actions.querySelector("#pop-btn-travel")?.addEventListener("click", () => this.callbacks.onStartTravel?.(place.place_id));
-    actions.querySelector("#pop-btn-queue-next")?.addEventListener("click", () => this.callbacks.onQueueNextStop?.(isQueued ? null : place.place_id, { clear: isQueued }));
+    actions.querySelector("#pop-btn-queue-next")?.addEventListener("click", () => this.callbacks.onQueueNextStop?.(isQueued ? null : place.place_id, { clear: isQueued, selection }));
     actions.querySelector("#pop-btn-scene")?.addEventListener("click", () => this.callbacks.onSwitchView?.("scene"));
     actions.querySelector("#pop-btn-indoor")?.addEventListener("click", () => this.callbacks.onEnterIndoor?.(place));
     actions.querySelector("#pop-btn-photo")?.addEventListener("click", () => this.openAddPhotoModal(place.place_id));
-    actions.querySelector("#pop-btn-wishlist")?.addEventListener("click", () => this.callbacks.onManageWishlist?.(place, wishNextAct));
+    actions.querySelector("#pop-btn-wishlist")?.addEventListener("click", async event => {
+      const button = event.currentTarget;
+      if (chatTarget !== store.target || !button.isConnected || button.disabled) return;
+      button.disabled = true;
+      try { await this.callbacks.onManageWishlist?.(place, wishNextAct); }
+      finally { button.disabled = false; }
+    });
     actions.querySelector("#pop-btn-ext-nav")?.addEventListener("click", () => this.callbacks.onOpenExternalNavigation?.(place));
     actions.querySelector("#pop-btn-drag-edit")?.addEventListener("click", () => document.getElementById("btn-toggle-drag-edit")?.click());
-    actions.querySelector("#pop-btn-quick-chat")?.addEventListener("click", async () => {
+    const chatTarget = store.target;
+    actions.querySelector("#pop-btn-quick-chat")?.addEventListener("click", event => {
+      if (chatTarget !== store.target || !event.currentTarget.isConnected || store.state.selectedPlaceId !== place.place_id) return;
       const ctx = { surface: "landmark", landmark_id: place.place_id, landmark_name: place.name, place_name: place.name, city: place.city || "", lat: place.lat, lng: place.lng, summary: place.summary || "" };
       if (this.callbacks.onOpenQuickChat?.(ctx) || !qcSlot) return;
-      if (this._popQcHandle && !qcSlot.hidden) { this._popQcHandle.destroy(); this._popQcHandle = null; return; }
-      const mod = await import("./quick-chat-composer.js?v=1.1.0");
-      this._popQcHandle = mod.mountInlineQuickChat(qcSlot, { context: ctx, apiClient, store, placeholder: `就「${place.name}」和 TA 聊两句…`, onToast: (m, t) => this.toast(m, t) });
-      this._popQcHandle?.focus?.();
+      void toggleQuickChat(qcSlot, event.currentTarget, () => import("./quick-chat-composer.js?v=1.1.0"), {
+        context: ctx, apiClient, store, placeholder: `就「${place.name}」聊两句…`, onToast: (m, t) => this.toast(m, t),
+      });
     });
   }
 
@@ -712,15 +761,34 @@ export class UiPanels {
     const open = Boolean(state.workshopOpen);
     drawer?.classList.toggle("is-open", open);
     drawer?.setAttribute("aria-hidden", String(!open));
+    if (drawer) drawer.inert = !open;
     backdrop?.classList.toggle("is-open", open);
 
+    if (!open) return;
     const select = document.getElementById("workshop-world-select");
-    if (select) {
-      const worlds = state.worlds || [], presets = state.presets || [], curId = state.world?.world_id || "";
-      const worldOpts = worlds.map((w) => `<option value="world:${esc(w.world_id)}" ${w.world_id === curId ? "selected" : ""}>🌍 ${esc(w.name)} (${w.mode === "custom" ? "手绘" : "真实"})</option>`).join("");
-      const existingIds = new Set(worlds.map((w) => w.world_id));
-      const presetOpts = presets.filter((p) => !existingIds.has(p.preset_id)).map((p) => `<option value="preset:${esc(p.preset_id)}">✨ 预设：${esc(p.name || p.preset_id)}</option>`).join("");
-      select.innerHTML = `<optgroup label="已载入世界">${worldOpts}</optgroup>${presetOpts ? `<optgroup label="开箱预设包">${presetOpts}</optgroup>` : ""}`;
+    if (select && (this._worldOptions !== state.worlds || this._worldPresets !== state.presets || this._worldTarget !== store.target)) {
+      this._worldOptions = state.worlds;
+      this._worldPresets = state.presets;
+      this._worldTarget = store.target;
+      select.replaceChildren();
+      const worlds = state.worlds || [];
+      const add = (kind, label, rows) => {
+        if (!rows.length) return;
+        const group = document.createElement("optgroup");
+        group.label = label;
+        for (const row of rows) {
+          const id = kind === "world" ? row.world_id : row.preset_id || row.template_id;
+          if (!id) continue;
+          const option = new Option(row.name || id, id, false, kind === "world" && id === store.target.world_id);
+          option.dataset.kind = kind;
+          group.appendChild(option);
+        }
+        select.appendChild(group);
+      };
+      add("world", "已载入世界", worlds);
+      const existing = new Set(worlds.map(w => w.world_id));
+      add("preset", "开箱预设包", (state.presets || []).filter(p => !existing.has(p.preset_id || p.template_id)));
+      select.disabled = state.scope !== "private" || !!this._photoPinAppRef?._switching;
     }
 
     const dragBtn = document.getElementById("btn-toggle-drag-edit");
@@ -741,7 +809,9 @@ export class UiPanels {
     if (placeCount) placeCount.textContent = `${places.length} 处`;
     const calBtn = document.getElementById("btn-calibrate-world-places");
     if (calBtn) calBtn.hidden = state.world?.mode === "custom" || !places.length;
-    if (placeList) {
+    if (placeList && (this._workshopPlaces !== places || this._placeTarget !== store.target)) {
+      this._workshopPlaces = places;
+      const target = this._placeTarget = store.target;
       placeList.innerHTML = places
         .map(
           (p) => `
@@ -758,55 +828,15 @@ export class UiPanels {
       placeList.querySelectorAll("[data-edit-place]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const p = places.find((item) => item.place_id === btn.getAttribute("data-edit-place"));
-          if (p) this.fillPlaceForm(p);
+          if (p && target === store.target && btn.isConnected) this._photoPinAppRef?.placeEditor?.edit(p);
         });
       });
     }
   }
 
-  fillPlaceForm(place) {
-    document.getElementById("place-form-id").value = place?.place_id || "";
-    document.getElementById("place-form-name").value = place?.name || "";
-    document.getElementById("place-form-city").value = place?.city || place?.region_name || "";
-    document.getElementById("place-form-kind").value = place?.kind || "landmark";
-    const isCustom = this.state?.world?.mode === "custom";
-    document.getElementById("place-form-lat").value = isCustom
-      ? place?.canvas_x ?? 0.5
-      : place?.lat ?? "";
-    document.getElementById("place-form-lng").value = isCustom
-      ? place?.canvas_y ?? 0.5
-      : place?.lng ?? "";
-    document.getElementById("place-form-summary").value = place?.summary || "";
-    const delBtn = document.getElementById("btn-delete-place");
-    if (delBtn) delBtn.hidden = !place?.place_id;
-  }
-
-  renderPoiResults(results = []) {
-    const host = document.getElementById("poi-search-results");
-    if (!host) return;
-    if (!results.length) { host.innerHTML = `<p class="mc-hint">没有找到匹配地点，你可以直接在下方表单手动添加。</p>`; return; }
-    host.innerHTML = results.slice(0, 6).map((r, i) => `<div class="mc-dest-item"><div class="mc-dest-info"><div class="mc-dest-name">${esc(r.name || "")}</div><div class="mc-dest-meta">${esc(r.city || r.region_name || "")} · ${Number(r.lat || 0).toFixed(3)}, ${Number(r.lng || 0).toFixed(3)}</div></div><button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" data-pick-poi="${i}">填入</button></div>`).join("");
-    host.querySelectorAll("[data-pick-poi]").forEach((btn) => btn.addEventListener("click", () => {
-      const item = results[Number(btn.getAttribute("data-pick-poi"))];
-      if (!item) return;
-      if (item.place_id && (this.state?.places || []).some((p) => p.place_id === item.place_id)) { this.callbacks.onFocusPlaceId?.(item.place_id); return; }
-      const editingId = document.getElementById("place-form-id")?.value?.trim() || "";
-      const v = (id) => document.getElementById(id)?.value?.trim() || "";
-      this.fillPlaceForm({
-        ...(editingId ? { place_id: editingId } : {}),
-        name: editingId && v("place-form-name") ? v("place-form-name") : item.name,
-        city: item.city || item.region_name || "",
-        kind: editingId && v("place-form-kind") ? v("place-form-kind") : item.kind || "landmark",
-        lat: item.lat, lng: item.lng,
-        summary: editingId && v("place-form-summary") ? v("place-form-summary") : item.summary || "",
-      });
-      this.toast(editingId ? `已将「${item.name}」新坐标填入当前编辑地点` : `已将「${item.name}」填入地点表单`);
-    }));
-  }
-
   _renderAvatarNode(el, src, roleName) {
     if (!el) return;
-    const mono = String(roleName || "伴").slice(0, 1);
+    const mono = roleMonogram(roleName);
     const cleanSrc = typeof src === "string" ? src.trim() : "";
     const existingImg = el.querySelector("img.mc-avatar-img");
     if (cleanSrc && el.dataset.avatarSrc === cleanSrc && existingImg) {
@@ -815,13 +845,17 @@ export class UiPanels {
     const sig = `${cleanSrc}|${mono}`;
     if (!cleanSrc && el.dataset.avatarSig === sig && !existingImg) return;
     el.dataset.avatarSig = sig;
+    el.dataset.avatarReq = String(Number(el.dataset.avatarReq || 0) + 1);
     if (!cleanSrc) {
       delete el.dataset.avatarSrc;
       el.textContent = mono;
       return;
     }
-    const reqToken = String((Number(el.dataset.avatarReq || 0) || 0) + 1);
-    el.dataset.avatarReq = reqToken;
+    const reqToken = el.dataset.avatarReq;
+    if (existingImg) {
+      delete el.dataset.avatarSrc;
+      el.textContent = mono;
+    }
     const preloader = new Image();
     const commit = () => {
       if (el.dataset.avatarReq !== reqToken) return;
@@ -833,6 +867,7 @@ export class UiPanels {
       img.alt = roleName || "角色头像";
       img.src = cleanSrc;
       img.addEventListener("error", () => {
+        if (img.parentNode !== el || el.dataset.avatarReq !== reqToken) return;
         delete el.dataset.avatarSrc;
         el.textContent = mono;
         if (typeof document !== "undefined") document.documentElement.dataset.avatarState = "default";
@@ -874,7 +909,7 @@ export class UiPanels {
   _renderSettingsValues(state, { forceForm = false } = {}) {
     const cfg = state.config || {};
     const freezeForm = !forceForm && this.isSettingsModalOpen();
-    const activeTheme = resolveCanonicalTheme(cfg.ui_theme || state.world?.theme_id || "dawn");
+    const activeTheme = displayTheme(state);
 
     document.querySelectorAll("[data-pick-theme]").forEach((btn) => {
       btn.classList.toggle("is-active", btn.getAttribute("data-pick-theme") === activeTheme);
@@ -956,9 +991,9 @@ export class UiPanels {
         const detailName = AVATAR_SOURCE_DETAIL_ZH[avDetail] || avDetail || "陪伴插件";
         avStatus.textContent =
           avSource === "companion_sync"
-            ? `已自动同步来自${detailName}的真实头像，点「立即同步头像」可随时刷新。`
+            ? `已自动同步来自${detailName}的真实头像，点「同步成功后切为自动」可刷新。`
             : state.companion_connected
-            ? "已连接陪伴插件，暂未在角色档案中检测到头像；点「立即同步头像」重试或切换自定义上传。"
+            ? "已连接陪伴插件，暂未在角色档案中检测到头像；可重试同步或改用自定义头像。"
             : "当前未检测到陪伴插件，暂显示雅致首字徽章；连接后自动同步或可直接自定义上传。";
       }
     }
@@ -968,7 +1003,7 @@ export class UiPanels {
     if (proxyBadge) {
       const pUrl = String(cfg.proxy_url ?? cfg.http_proxy ?? "").trim();
       const reachable = Boolean(state.engine_status?.proxy_reachable);
-      if (pUrl) {
+      if (pUrl || cfg.proxy_configured) {
         proxyBadge.textContent = reachable ? "代理已就绪" : "已填代理";
         proxyBadge.className = `mc-badge ${reachable ? "mc-badge-ok" : "mc-badge-warn"}`;
       } else {
@@ -1032,32 +1067,43 @@ export class UiPanels {
     this.openModal("modal-photo-lightbox");
   }
 
-  openAddPhotoModal(defaultPlaceId = null) {
-    this._populatePlaceSelect("photo-place-select", defaultPlaceId);
-    const cap = document.getElementById("photo-caption-input"), url = document.getElementById("photo-url-input"), note = document.getElementById("photo-upload-preview-note");
-    if (cap) cap.value = "";
-    if (url) url.value = "";
-    if (note) note.textContent = "支持 PNG / JPEG / WebP（≤ 8 MB），或直接同步陪伴插件已有生活照（零额外费用）。";
-    this.openModal("modal-add-photo");
-  }
+  openAddPhotoModal(placeId) { return this._openPlaceForm("photo", placeId); }
+  openAddMemoryModal(placeId) { return this._openPlaceForm("memory", placeId); }
 
-  openAddMemoryModal(defaultPlaceId = null) {
-    this._populatePlaceSelect("memory-place-select", defaultPlaceId);
-    document.getElementById("memory-title-input").value = "";
-    document.getElementById("memory-content-input").value = "";
-    this.openModal("modal-add-memory");
+  async _openPlaceForm(kind, placeId = store.state.scene_snapshot?.place_id) {
+    const target = store.target;
+    try {
+      const mod = await import("./place-records.js?v=1.1.0");
+      if (target === store.target) mod.openPlaceForm(this._photoPinAppRef, kind, placeId, target);
+    } catch (error) {
+      this.toast(error.message || "表单暂时无法打开，请稍后重试。", "risk");
+    }
   }
 
   openPreviewGateModal() {
+    this._previewOrigin = document.activeElement;
     const mapSlot = document.getElementById("preview-gate-map-slot");
     const portraitSlot = document.getElementById("preview-gate-portrait-slot");
     const tag = document.getElementById("preview-gate-world-tag");
     if (tag) tag.textContent = this.state?.world?.name || "当前世界";
     if (mapSlot && this.state) {
       const snapState = this.state;
-      import("./custom-world-canvas.js?v=1.1.0")
-        .then((mod) => mod?.renderCustomWorldPreview?.(mapSlot, snapState))
-        .catch(() => {});
+      const target = store.target;
+      const render = async () => {
+        mapSlot.textContent = "正在准备预览…";
+        try {
+          const module = await import("./custom-world-canvas.js?v=1.1.0");
+          if (target === store.target) module.renderCustomWorldPreview(mapSlot, snapState);
+        } catch {
+          if (target !== store.target) return;
+          const retry = document.createElement("button");
+          retry.className = "mc-btn";
+          retry.textContent = "预览加载失败，重新载入";
+          retry.onclick = render;
+          mapSlot.replaceChildren(retry);
+        }
+      };
+      void render();
     }
     if (portraitSlot && this.state) {
       const snap = this.state.scene_snapshot || {};
@@ -1066,19 +1112,10 @@ export class UiPanels {
       portraitSlot.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:10px;padding:16px;text-align:center;"><div style="width:112px;height:112px;border-radius:50%;overflow:hidden;border:3px solid var(--mc-accent);background:var(--mc-accent-quiet);display:flex;align-items:center;justify-content:center;box-shadow:var(--mc-shadow);">${
         avatarSrc
           ? `<img src="${esc(avatarSrc)}" alt="${esc(roleName)}" style="width:100%;height:100%;object-fit:cover;" />`
-          : `<span style="font-family:var(--mc-font-serif);font-size:36px;font-weight:700;color:var(--mc-accent-ink);">${esc(roleName.slice(0, 1))}</span>`
+          : `<span style="font-family:var(--mc-font-serif);font-size:36px;font-weight:700;color:var(--mc-accent-ink);">${esc(roleMonogram(roleName))}</span>`
       }</div><div style="font-family:var(--mc-font-serif);font-size:15px;font-weight:600;color:var(--mc-text-strong);">${esc(roleName)}</div><span class="mc-badge mc-badge-accent">${esc(snap.mood_label || "专注")}</span></div>`;
     }
     this.openModal("modal-preview-gate");
-  }
-
-  _populatePlaceSelect(selectId, defaultPlaceId) {
-    const select = document.getElementById(selectId);
-    if (!select) return;
-    const pid = defaultPlaceId || this.state?.scene_snapshot?.place_id || "";
-    select.innerHTML = (this.state?.places || [])
-      .map((p) => `<option value="${esc(p.place_id)}" ${p.place_id === pid ? "selected" : ""}>${esc(p.name)}</option>`)
-      .join("");
   }
 
   _collectDestinations(state, currentPlaceId) {

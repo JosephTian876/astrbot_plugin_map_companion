@@ -178,6 +178,7 @@ await test("#12 In-Transit Scene Stage badge/title/progress & #13 btnSceneIndoor
     placeName: makeEl(),
     placeMeta: makeEl(),
     btnSceneIndoor: makeEl(),
+    btnSceneSync: makeEl(),
     btnGenerateArt: makeEl(),
     btnCustomArtTrigger: makeEl(),
     charLayer: makeEl(),
@@ -214,6 +215,11 @@ await test("#12 In-Transit Scene Stage badge/title/progress & #13 btnSceneIndoor
   assert.ok(dom.placeMeta.innerHTML.includes("进度 52%"));
   assert.ok(dom.presenceStatus.textContent.includes("同行旅途中"));
   assert.equal(dom.btnSceneIndoor.hidden, true);
+  assert.equal(dom.btnSceneSync.hidden, true);
+  stage.render({ ...fakeStore.state, scene_snapshot: commutingSnap });
+  assert.equal(dom.btnSceneSync.hidden, false);
+  stage.render({ ...fakeStore.state, scope: "group", scene_snapshot: commutingSnap });
+  assert.equal(dom.btnSceneSync.hidden, true);
   assert.ok(dom.drawerTitle.textContent.includes("中之岛河畔咖啡馆"));
 
   // Now staying at an indoor cafe WITHOUT floorplan yet -> btnSceneIndoor stays VISIBLE and calls /indoor/ensure!

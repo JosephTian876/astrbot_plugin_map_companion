@@ -8,6 +8,7 @@
  */
 
 import { apiClient } from "./api-client.js";
+import { bindNoteForm } from "./indoor-memories.js";
 import { store } from "./state-store.js";
 import {
   computeFurniturePopoverPixelRect,
@@ -177,40 +178,7 @@ export class IndoorPopoverController {
       const cur = getCtx();
       if (cur) this.positionPopover(pop, cur.item, cur.vb);
     });
-    noteForm?.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      const cur = getCtx();
-      const text = String(noteInput?.value || "").trim();
-      if (!cur || !text) return;
-      const saveBtn = pop.querySelector("#btn-lfp-note-save");
-      if (saveBtn) saveBtn.disabled = true;
-      try {
-        const added = await apiClient.addMemory({
-          place_id: cur.space.place_id || this.renderer.state?.scene_snapshot?.place_id || "",
-          room_id: cur.room.room_id,
-          room_name: cur.room.name,
-          anchor_item: cur.meta.label,
-          furniture: cur.meta.label,
-          title: `${cur.meta.label} · 便签`,
-          content: text,
-          geo_event_kind: "co_build_milestone",
-          visibility: this.renderer.state?.scope === "group" ? "public" : "private_pair",
-        });
-        apiClient.performAndroidHaptic("tick");
-        if (added?.memory) {
-          const nextMems = [added.memory, ...(this.renderer.state?.memory_capsules || [])];
-          store.set({ memory_capsules: nextMems }, "memory_note_added");
-        }
-        if (noteInput) noteInput.value = "";
-        if (noteForm) noteForm.hidden = true;
-        this.renderer.render(store.state);
-      } catch (_) {
-        /* handled cleanly by apiClient */
-      } finally {
-        if (saveBtn) saveBtn.disabled = false;
-      }
-    });
+    bindNoteForm(this, pop, apiClient, store);
   }
 
   _installGuards(pop) {
@@ -283,7 +251,8 @@ export class IndoorPopoverController {
       }
       return false;
     }
-    const targetKey = `${space.space_id}:${livingPopoverCtx.room.room_id}:${livingPopoverCtx.index}`;
+    const targetKey = JSON.stringify([space.world_id, space.space_id, livingPopoverCtx.room.room_id,
+      livingPopoverCtx.item.item_id || [space.layout_rev, livingPopoverCtx.index], canPinNote]);
     const notesSig = renderFurniturePopoverNotesHtml(livingPopoverCtx.meta);
     const actionSig = `${isRoleInRoom}|${roleName}|${canPinNote}`;
     this._ctx = { ...livingPopoverCtx, space, vb, isRoleInRoom, roleName };

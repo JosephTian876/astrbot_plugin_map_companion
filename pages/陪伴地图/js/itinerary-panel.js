@@ -9,6 +9,7 @@
 import { apiClient } from "./api-client.js";
 import { resolveTransitModeMeta } from "./mc-icons.js";
 import { store } from "./state-store.js";
+import { describe, reviewDialog } from "./review-dialog.js";
 
 function esc(str) {
   return String(str ?? "")
@@ -43,11 +44,16 @@ export const ITINERARY_SOURCE_META = Object.freeze({
   user_queue: "手动预约",
 });
 
-export function formatItineraryTime(isoStr) {
+export function formatItineraryTime(isoStr, timeZone = "") {
   const raw = String(isoStr || "").trim();
   if (!raw) return "--:--";
   const dt = new Date(raw);
   if (!Number.isNaN(dt.getTime())) {
+    if (timeZone) {
+      try {
+        return new Intl.DateTimeFormat("zh-CN", { timeZone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(dt);
+      } catch { return "--:--"; }
+    }
     const hh = String(dt.getHours()).padStart(2, "0");
     const mm = String(dt.getMinutes()).padStart(2, "0");
     return `${hh}:${mm}`;
@@ -60,87 +66,154 @@ export class ItineraryPanelController {
   constructor(app) {
     this.app = app;
     this.legs = [];
-    this.enabled = true;
-    this.loading = false;
+    this.target = store.target;
+    this.view = null;
+    this._read = 0;
+    this._pending = null;
     this._busy = false;
-  }
-
-  applyPayload(payload) {
-    if (!payload || typeof payload !== "object") return;
-    if (Array.isArray(payload.legs)) {
-      this.legs = payload.legs.filter((l) => l && l.status !== "cancelled");
-    }
-    if (typeof payload.autonomous_itinerary_enabled === "boolean") {
-      this.enabled = payload.autonomous_itinerary_enabled;
-    }
-    this.render();
-  }
-
-  async refresh({ silent = true } = {}) {
-    if (store.state.scope === "group") {
+    this._unsubscribe = store.subscribe(() => {
+      if (store.target === this.target) return;
+      this.target = store.target;
+      this.view = this._pending = null;
+      this._busy = this.failed = false;
+      this._read++;
       this.legs = [];
       this.render();
-      return [];
-    }
-    if (this.loading) return this.legs;
-    this.loading = true;
-    try {
-      const res = await apiClient.getItinerary({
-        role_id: store.state.world?.role_id || "",
-        world_id: store.state.world?.world_id || "",
-      });
-      this.applyPayload(res);
+      void this.refresh();
+    });
+  }
+
+  _applies(payload, target) {
+    return target === store.target && target.scope === "private" && payload?.world_id === target.world_id &&
+      payload.role_id === target.role_id && Array.isArray(payload.legs) && !!payload.plan_revision;
+  }
+
+  _show(data, target) {
+    if (!this._applies(data, target)) return false;
+    this.legs = data.legs.filter(leg => leg && leg.status !== "cancelled");
+    this.view = { target, legs: this.legs, revision: data.plan_revision,
+      count: data.cancelable_count, timezone: data.timezone, date: data.local_date,
+      tomorrow: data.tomorrow || [], enabled: data.autonomous_itinerary_enabled !== false };
+    this.failed = false;
+    this.render();
+    this.app.textCompanionPanel?.syncState?.(store.state);
+    return true;
+  }
+
+  // A push may be a partial update or an old replay. Re-read the selected
+  // plan once rather than using the revision from a delayed notification.
+  applyPayload(payload) {
+    if (payload?.role_id && payload.role_id !== this.target.role_id ||
+        payload?.world_id && payload.world_id !== this.target.world_id) return;
+    if (payload?.plan_revision && payload.plan_revision === this.view?.revision) return;
+    return this.refresh({ force: true });
+  }
+
+  async refresh({ silent = true, force = false } = {}) {
+    const target = store.target;
+    if (target.scope !== "private" || !target.world_id || !target.role_id) return [];
+    if (this._pending && !force) {
+      try { await this._pending; } catch { /* the original read reports the error */ }
       return this.legs;
-    } catch (err) {
-      if (!silent) {
-        this.app?.ui?.toast?.(err?.message || "读取自主行程失败", "warn");
+    }
+    const read = ++this._read;
+    const pending = this._pending = apiClient.getItinerary(target);
+    try {
+      const response = await pending;
+      if (read !== this._read || target !== store.target) return [];
+      if (!this._show(response, target)) throw new Error("无法确认行程版本，请刷新。");
+      return this.legs;
+    } catch (error) {
+      if (read === this._read && target === store.target) {
+        this.failed = true;
+        this.render();
+        if (!silent) this.app.ui.toast(error.message || "读取行程失败", "warn");
       }
-      return this.legs;
+      return [];
     } finally {
-      this.loading = false;
+      if (this._pending === pending) this._pending = null;
     }
   }
 
-  async planToday() {
-    if (this._busy) return;
+  async _submit(view, task) {
+    if (!view || view !== this.view || view.target !== store.target || this._busy || this.failed) return false;
     this._busy = true;
+    this._read++;
+    this._pending = null;
     this.render();
     try {
-      const res = await apiClient.planItinerary({
-        role_id: store.state.world?.role_id || "",
-        world_id: store.state.world?.world_id || "",
-      });
-      this.applyPayload(res);
-      const activeCount = this.legs.filter((l) => l.status === "planned" || l.status === "departed").length;
-      this.app?.ui?.toast?.(
-        activeCount ? `已规划今日 ${activeCount} 站自主行程，到点自动出发` : "当前时段暂无需外出行程（如深夜休息或地标不足）"
-      );
-    } catch (err) {
-      this.app?.ui?.toast?.(err?.message || "规划今日行程失败", "risk");
+      const message = await task({ ...view.target, plan_revision: view.revision });
+      if (store.target !== view.target) return false;
+      if (message) this.app.ui.toast(message);
+      await this.refresh({ force: true });
+      return true;
+    } catch (error) {
+      if (store.target === view.target) {
+        this.app.ui.toast(error.message || "行程更新失败，请重新确认。", "risk");
+        await this.refresh({ force: true });
+      }
+      return false;
     } finally {
-      this._busy = false;
-      this.render();
+      if (store.target === view.target) {
+        this._busy = false;
+        this.render();
+      }
     }
   }
 
-  async cancelLeg(legId = null) {
-    if (this._busy) return;
-    this._busy = true;
-    this.render();
-    try {
-      const res = await apiClient.cancelItinerary({
-        role_id: store.state.world?.role_id || "",
-        world_id: store.state.world?.world_id || "",
-        ...(legId ? { leg_id: legId } : {}),
-      });
-      this.applyPayload(res);
-      this.app?.ui?.toast?.(legId ? "已取消该站行程" : "已清空待出发行程");
-    } catch (err) {
-      this.app?.ui?.toast?.(err?.message || "取消行程失败", "risk");
-    } finally {
-      this._busy = false;
-      this.render();
-    }
+  planToday(view = this.view) {
+    if (store.state.itinerary_version !== 1 || !view?.enabled) return;
+    return this._submit(view, async params => {
+      const result = await apiClient.planItinerary({ ...params, action: "plan_today" });
+      if (result?.ok === false || !this._applies(result, view.target)) throw new Error(result?.message || "未能确认规划结果。");
+      if (!result.planned) {
+        const reasons = {
+          disabled: "尚未启用自主行程。",
+          sleeping: "伙伴正在休息，未添加新行程。",
+          companion_agenda_authoritative: "今日行程已由小屋日程安排。",
+          already_planned: "今天已有安排，原行程已保留。",
+        };
+        return result.message || reasons[result.reason] || "本次没有新增安排。";
+      }
+      return "已新增 " + result.added + " 站，保留 " + result.preserved + " 站，取消 " + result.cancelled + " 站。";
+    });
+  }
+
+  startLeg(id, view) {
+    if (store.state.itinerary_version !== 1 || !id || !view?.legs.some(leg => leg.id === id && leg.status === "planned")) return;
+    return this._submit(view, async params => {
+      const result = await apiClient.startTravel({ ...params, leg_id: id, action: "start_leg" });
+      if (view.target !== store.target) return;
+      if (result?.leg_id !== id || !result.presence || !result.scene_snapshot) throw new Error("行程已变化，请重新查看。");
+      store.applyLivePatch(result, "itinerary_start");
+      return "已按所选日程出发。";
+    });
+  }
+
+  cancelLeg(id, view) {
+    if (view !== this.view || !view || this.failed || this._busy || view.target !== store.target) return;
+    const single = view.legs.find(leg => leg.id === id);
+    if (id && !["planned", "departed"].includes(single?.status)) return;
+    if (!id && !(view.count > 0)) return;
+    const execute = () => this._submit(view, async params => {
+      const result = await apiClient.cancelItinerary({ ...params, action: id ? "single" : "all", ...(id ? { leg_id: id } : {}) });
+      if (!this._applies(result, view.target) || result?.cancelled !== (id ? 1 : view.count)) {
+        throw new Error(result?.message || "行程已有变化，请确认最新列表。");
+      }
+      if (store.target === view.target) await this.app.refreshState?.({ silent: true });
+      return "已取消 " + result.cancelled + " 站行程。";
+    });
+    if (id && single.status !== "departed") return execute();
+    const review = reviewDialog(id ? "取消在途行程" : "清空行程", view.target);
+    const world = store.state.world;
+    describe(review.fields, (world.role_name || world.role_id) + " · " + world.name, "strong");
+    describe(review.fields, id ? "将停止前往「" + single.place_name + "」的行程。" :
+      "将取消全部 " + view.count + " 站，包括在途和未展开的待出发安排。已完成的记录会保留。");
+    review.next("确认取消", async () => {
+      if (view !== this.view) throw new Error("列表已更新，请退出后重新确认。");
+      await execute();
+      review.dialog.close();
+    }, "正在核对行程…", true);
   }
 
   render() {
@@ -154,13 +227,13 @@ export class ItineraryPanelController {
     }
     host.hidden = false;
 
-    const activeLegs = this.legs.filter((l) => l && l.status !== "cancelled");
-    const ongoingOrUpcoming = activeLegs.filter((l) => l.status === "departed" || l.status === "arrived" || l.status === "planned");
-    const doneLegs = activeLegs.filter((l) => l.status === "completed" || l.status === "skipped");
-    const visibleLegs = ongoingOrUpcoming.length
-      ? [...doneLegs.slice(-1), ...ongoingOrUpcoming].slice(0, 6)
-      : activeLegs.slice(-6);
-    const hasPlanned = visibleLegs.some((l) => l.status === "planned" || l.status === "departed");
+    const view = this.view;
+    const activeLegs = this.legs.filter(leg => leg && leg.status !== "cancelled");
+    const ongoing = activeLegs.filter(leg => ["planned", "departed", "arrived"].includes(leg.status));
+    const done = activeLegs.filter(leg => !["planned", "departed", "arrived"].includes(leg.status));
+    const visibleLegs = [...ongoing, ...done];
+    const hasPlanned = view?.count > 0;
+    const disabled = this.failed || this._busy || !view;
     const hasSyncedSchedule = activeLegs.some((l) => l.source === "companion_schedule");
     const panelTitle = hasSyncedSchedule ? "🗓️ 今日行程安排" : "🗓️ 今日自主行程";
 
@@ -168,14 +241,16 @@ export class ItineraryPanelController {
       <div class="mc-itin-head">
         <span class="mc-itin-title">${panelTitle}</span>
         <div class="mc-itin-actions">
-          <button type="button" class="mc-btn mc-btn-xs" id="btn-itin-plan" ${this._busy ? "disabled" : ""} title="根据时间、天气与心境规划今日 2~4 站行程">✨ 规划</button>
+          <button type="button" class="mc-btn mc-btn-xs" id="btn-itin-plan" ${disabled || !view.enabled || store.state.itinerary_version !== 1 ? "disabled" : ""} title="根据时间、天气与心境规划今日 2~4 站行程">✨ 规划</button>
           ${
             hasPlanned
-              ? `<button type="button" class="mc-btn mc-btn-xs mc-btn-ghost" id="btn-itin-clear" ${this._busy ? "disabled" : ""}>清空</button>`
+              ? `<button type="button" class="mc-btn mc-btn-xs mc-btn-ghost" id="btn-itin-clear" ${disabled ? "disabled" : ""}>清空 ${view.count} 站</button>`
               : ""
           }
         </div>
       </div>
+      ${this.failed ? '<button type="button" class="mc-btn" id="btn-itin-retry">读取失败，重新加载</button>' : ""}
+      ${view?.date ? '<p class="mc-hint">' + esc(view.date) + ' · ' + esc(view.timezone || "当地时间") + '</p>' : ""}
       ${
         visibleLegs.length
           ? `<div class="mc-itin-list">
@@ -188,9 +263,9 @@ export class ItineraryPanelController {
                       : baseSt;
                   const src = ITINERARY_SOURCE_META[leg.source] || "自主行程";
                   const ico = resolveTransitModeMeta(leg.transit_mode).icon;
-                  const timeStr = formatItineraryTime(leg.planned_depart_at);
+                  const timeStr = formatItineraryTime(leg.departure_local || leg.planned_depart_at, view?.timezone);
                   const roomPart = leg.room_name ? ` · ${leg.room_name}` : "";
-                  const canCancel = leg.status === "planned";
+                  const canCancel = leg.id && ["planned", "departed"].includes(leg.status);
                   return `
                     <div class="mc-itin-leg is-${esc(leg.status || "planned")}">
                       <div class="mc-itin-leg-top">
@@ -199,7 +274,7 @@ export class ItineraryPanelController {
                         <span class="mc-badge ${st.cls}">${esc(st.label)}</span>
                         ${
                           canCancel
-                            ? `<button type="button" class="mc-itin-del" data-cancel-leg="${esc(leg.id)}" title="取消此站" aria-label="取消此站">✕</button>`
+                            ? `<button type="button" class="mc-itin-del" data-cancel-leg="${esc(leg.id)}" ${disabled ? "disabled" : ""} title="取消此站" aria-label="取消${esc(leg.place_name || leg.place_id)}">✕</button>`
                             : ""
                         }
                       </div>
@@ -216,12 +291,13 @@ export class ItineraryPanelController {
       }
     `;
 
-    host.querySelector("#btn-itin-plan")?.addEventListener("click", () => this.planToday());
-    host.querySelector("#btn-itin-clear")?.addEventListener("click", () => this.cancelLeg(null));
+    host.querySelector("#btn-itin-retry")?.addEventListener("click", () => this.refresh({ silent: false }));
+    host.querySelector("#btn-itin-plan")?.addEventListener("click", () => this.planToday(view));
+    host.querySelector("#btn-itin-clear")?.addEventListener("click", () => this.cancelLeg(null, view));
     host.querySelectorAll("[data-cancel-leg]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const lid = btn.getAttribute("data-cancel-leg");
-        if (lid) this.cancelLeg(lid);
+        if (lid) this.cancelLeg(lid, view);
       });
     });
   }

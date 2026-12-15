@@ -61,7 +61,7 @@ class SceneMediaService(SceneSightMixin):
             "scene_art_edit_supported": False,
             "scene_art_edit_has_base_art": False,
             "scene_art_edit_ready": False,
-            "scene_art_edit_reason": "当前未检测到已启用的生图后端，请先配置陪伴生图、NAI 绘图或自定义生图接口。",
+            "scene_art_edit_reason": "当前未检测到已启用的生图后端，请先配置陪伴生图或自定义生图接口。",
             "scene_art_edit_providers": [],
             "scene_art_llm_refine_available": False,
             "custom_note_max_length": 500,

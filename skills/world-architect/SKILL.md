@@ -22,7 +22,7 @@ description: 陪伴地图世界架构师（World Architect）内置技能：通�
 - `action="edit_indoor"`：多楼层户型微调，支持 `add_room`、`update_room`、`delete_room`、`add_floor`、`rename_floor`、`delete_floor`、`reorder_floors`、`move_room_floor`、`set_room_flooring`、`update_room_furniture`、`set_mobile_base`。
 - `action="design_floorplan"`：按 `mode` 设计户型，`append` 新增，`update` 按 `room_id` 修改，`rebuild` 重建。每层自动排版最多 8 间。带上当前 `world_id`、`place_id`、`space_id` 和 `base_rev`。已有户型只生成提案，等用户在房间面板确认。
 - `action="cocreate_draft"`：L1–L3 双人共创提案与时光机账本（`sub_action="help|propose|apply|rollback"`，支持 `sticky_note`、`story_route`、`theme`、`atmosphere`、`widget`、`rule`；调 `sub_action="help"` 按需拉取配方）。
-- `action="generate_scene_art"`：为此刻地点、天气、心境与着装生成场景插画（支持 `blend_scene` / `custom_priority` / `raw_nai_tags` 三种模式并自动归档旅途手账，兼容自主相片分享设置）。
+- `action="generate_scene_art"`：为此刻地点、天气、心境与着装生成场景插画（支持 `blend_scene` / `custom_priority` 两种模式并自动归档旅途手账，兼容自主相片分享设置）。
 
 ### 3. `map_world_edit`（世界构筑、地标路网与回忆封存 · 仅限私聊主人）
 - `action="apply_template"`：一键切换 **7 套零成本内置通用世界模板**（`modern_apartment`、`urban_loft`、`jiangnan_courtyard`、`campus_town`、`coastal_cottage`、`fantasy_tower`、`mobile_ark`），切换前自动保存可回档快照。

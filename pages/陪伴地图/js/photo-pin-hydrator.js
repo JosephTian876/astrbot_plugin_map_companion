@@ -9,7 +9,7 @@
  * 3. 为地图照片钉提供优雅 `onerror` 回退，彻底告别破损 `<img>` 图标。
  */
 
-import { resolvePluginAssetUrl } from "./android-bridge-helpers.js";
+import { resolvePluginAssetUrl } from "./app-transport.js";
 import { navigateToMemoryGalaxy } from "./ecosystem-bridge.js";
 import { createImeGuard } from "./ime-guard.js";
 

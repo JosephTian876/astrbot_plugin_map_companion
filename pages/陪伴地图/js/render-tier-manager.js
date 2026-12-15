@@ -315,6 +315,7 @@ export function attachRenderTierLifecycle(app, store, apiClient) {
       tuningRenderTier: bootstrapData?.performance_tuning?.render_tier || "",
       litePerformanceMode: Boolean(cfg.lite_performance_mode),
     });
+    app._explicitTier = ["query", "query_embed", "session_override", "storage"].includes(resolution.source);
     app._requestedRenderTier = resolution.requestedTier;
     app._activeRenderTier = resolution.resolvedTier;
     applyTierDomAttrs(resolution.resolvedTier, resolution.requestedTier);
@@ -341,7 +342,8 @@ export function attachRenderTierLifecycle(app, store, apiClient) {
     return resolution;
   };
 
-  app.switchRenderTier = (nextTier, { persistLocal = true, toastMessage = "" } = {}) => {
+  app.switchRenderTier = (nextTier, { persistLocal = true, toastMessage = "", fromPlan = false } = {}) => {
+    if (!fromPlan) app._explicitTier = normalizeRenderTier(nextTier, "auto") !== "auto";
     const seq = ++_switchSeq;
     const runSwitch = async () => {
       if (seq !== _switchSeq) {
@@ -371,6 +373,9 @@ export function attachRenderTierLifecycle(app, store, apiClient) {
       if (resolution.resolvedTier === "text") {
         app._renderTierWatchdog?.stop?.();
         if (app.mapEngine) {
+          app.mapEngine.setRenderTier?.("text");
+          app.mapEngine._offlineRecovery?.exitOfflineFallback?.();
+          app.mapEngine._webglRecovery?.suspend?.();
           try { app.mapEngine.tier0?.stop?.(); } catch (_) {}
           try { app.mapEngine._stopArcPulseLoop?.(); } catch (_) {}
           try { app.mapEngine._destroyCesiumViewer?.(); } catch (_) {}
@@ -386,7 +391,8 @@ export function attachRenderTierLifecycle(app, store, apiClient) {
             if (pose) app.mapEngine._pendingRebuildCameraPose = pose;
             w.pauseEngineGlActivity?.(app.mapEngine);
             w.trimEngineGpuCache?.(app.mapEngine);
-            w.teardownMapLibreInstance?.(app.mapEngine);
+            if (app.mapEngine._teardownMapLibreForRebuild) app.mapEngine._teardownMapLibreForRebuild();
+            else w.teardownMapLibreInstance?.(app.mapEngine);
           } catch (_) {}
           app._mapEngineBooted = false;
         }
@@ -435,10 +441,10 @@ export function attachRenderTierLifecycle(app, store, apiClient) {
 
   app.applyRenderTierFromPlan = (plan) => {
     if (!plan || !plan.render_tier) return;
-    if (getLocalRenderTierOverride()) return;
+    if (app._explicitTier || getLocalRenderTierOverride()) return;
     const explicit = normalizeRenderTier(plan.render_tier, "auto");
     if (CONCRETE_RENDER_TIERS.includes(explicit) && explicit !== app._activeRenderTier) {
-      app.switchRenderTier(explicit, { persistLocal: false });
+      app.switchRenderTier(explicit, { persistLocal: false, fromPlan: true });
     }
   };
 }

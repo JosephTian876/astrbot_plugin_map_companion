@@ -1,13 +1,6 @@
-/**
- * 陪伴地图 v2.4 · 跨端 / 远程移动端 WebUI「独立全屏页」3 级智能升级 + 瓦片邻域预热
- * ----------------------------------------------------------------------------
- * 1. Tier 1：依据真实 `window.location` 推导可达地址（局域网 / Tailscale / 反向代理域名 / `/map/`
- *    子路径绝不硬编码 `127.0.0.1`），尝试 `window.open(url, '_blank', 'noopener,noreferrer')`。
- * 2. Tier 2：若弹窗被拦截且 `window.location.hostname` 严格为本机回环（`127.0.0.1`/`localhost`/`::1`），
- *    调用后端安全回环接口 `POST /api/ui/open-browser` 在本机默认浏览器直达独立页。
- * 3. Tier 3：若处于远程手机 / 局域网 / 无头服务器或仍被拦截，立即切入页内影院满屏，
- *    并弹出触控友好的真实远程地址浮层 + 一键复制（含沙盒 iframe `execCommand` 兜底）。
- */
+/** Independent view, scoped address copying, and tile prefetch helpers. */
+
+import { describe, reviewDialog } from "./review-dialog.js";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
@@ -24,69 +17,56 @@ export function isMobileClient(navigatorLike = typeof navigator !== "undefined" 
   return /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|MicroMessenger/i.test(ua);
 }
 
-/**
- * 推导对当前访客（本机 / 局域网 / Tailscale / HTTPS 域名 / `/map/` 子路径）真实可达的独立全屏页 URL。
- * 绝不在非本机访问时硬编码 `127.0.0.1`。
- */
+function groupScope(search) {
+  return new URLSearchParams(search || "").getAll("scope").some(value => value.trim().toLowerCase() === "group");
+}
+
+// Build from an origin and a mount path. Never forward credentials, arbitrary
+// query strings, embedded options, or a deep link to a different viewer.
+function scopedAddress(value, scope, location) {
+  try {
+    const url = new URL(value);
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password) return "";
+    const group = scope === "group" || groupScope(location?.search) || groupScope(url.search);
+    const path = url.pathname.replace(/\/index\.html$/i, "/");
+    return url.origin + path + (group ? "?scope=group" : "");
+  } catch {
+    return "";
+  }
+}
+
 export function computeReachableStandaloneUrl({
-  location = typeof window !== "undefined" ? window.location : null,
+  location = globalThis.window?.location,
   tunnelUrl = "",
   standalonePublicUrl = "",
   standalonePort = 18768,
+  standaloneEnabled = true,
   isDashboardHost = false,
-  referrer = typeof document !== "undefined" ? document.referrer : "",
+  scope = "",
+  referrer = globalThis.document?.referrer || "",
 } = {}) {
-  const cleanTunnel = String(tunnelUrl || "").trim();
-  if (cleanTunnel && /^https?:\/\//i.test(cleanTunnel)) {
-    return cleanTunnel;
-  }
-  const cleanPublic = String(standalonePublicUrl || "").trim();
-  if (cleanPublic && /^https?:\/\//i.test(cleanPublic)) {
-    return cleanPublic;
-  }
-
-  const port = Number(standalonePort) || 18768;
+  if (!standaloneEnabled) return "";
+  const clean = value => scopedAddress(value, scope, location);
   const proto = String(location?.protocol || "").toLowerCase();
-  const host = String(location?.hostname || "").trim();
-  const curPort = String(location?.port || "").trim();
-  const pathname = String(location?.pathname || "/");
-  const isHttp = proto === "http:" || proto === "https:";
-  const hasRealHost = Boolean(host && host !== "null" && host !== "about");
-
-  // 场景 A：已在独立 Web 服务或反向代理路径（如 https://my.ts.net/map/ 或 http://192.168.1.9:18768/）
-  if (!isDashboardHost && isHttp && hasRealHost) {
-    const cleanPath = pathname.endsWith("/index.html")
-      ? pathname.slice(0, -10)
-      : pathname || "/";
-    const portSuffix = curPort ? `:${curPort}` : "";
-    const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-    return `${proto}//${formattedHost}${portSuffix}${cleanPath.startsWith("/") ? cleanPath : `/${cleanPath}`}`;
+  const host = String(location?.hostname || "");
+  const formatHost = name => name.includes(":") && !name.startsWith("[") ? "[" + name + "]" : name;
+  if (!isDashboardHost && /^https?:$/.test(proto) && host) {
+    const port = location.port ? ":" + location.port : "";
+    return clean(proto + "//" + formatHost(host) + port + (location.pathname || "/"));
   }
-
-  // 场景 B：嵌入在 AstrBot Dashboard iframe 内（可能为 about:srcdoc，优先解析真实 hostname 或 referrer）
-  let effectiveHost = hasRealHost ? host : "";
-  if (!effectiveHost && referrer) {
-    try {
-      const refUrl = new URL(referrer);
-      if (refUrl.protocol === "http:" || refUrl.protocol === "https:") {
-        effectiveHost = refUrl.hostname;
-      }
-    } catch (_) {
-      /* ignore malformed referrer */
-    }
+  for (const address of [tunnelUrl, standalonePublicUrl]) {
+    if (address && clean(address)) return clean(address);
   }
-
-  if (effectiveHost) {
-    const formattedHost =
-      effectiveHost.includes(":") && !effectiveHost.startsWith("[")
-        ? `[${effectiveHost}]`
-        : effectiveHost;
-    // 独立 aiohttp 服务原生为明文 HTTP（无自签 TLS）；当 Dashboard 经 HTTPS 反向代理访问且未配置 tunnelUrl 时，
-    // 绝不拼接必然触发 TLS 握手中止的 https://host:18768/，统一生成可达的 http://host:port/。
-    return `http://${formattedHost}:${port}/`;
+  if (!isDashboardHost) return "";
+  let origin;
+  try {
+    origin = new URL(host && /^https?:$/.test(proto) ? proto + "//" + formatHost(host) : referrer);
+  } catch {
+    return "";
   }
-
-  return `http://127.0.0.1:${port}/`;
+  const port = Number(standalonePort);
+  if (!/^https?:$/.test(origin.protocol) || !Number.isInteger(port) || port < 1 || port > 65535) return "";
+  return clean("http://" + formatHost(origin.hostname) + ":" + port + "/");
 }
 
 /**
@@ -175,6 +155,26 @@ export async function copyTextSafe(text, inputEl = null) {
   return false;
 }
 
+export function showStandaloneAddress(address, target) {
+  const review = reviewDialog("独立地图地址", target);
+  describe(review.fields, "未能直接打开新标签。可复制链接，或在浏览器中打开。");
+  const input = document.createElement("textarea");
+  input.rows = 2;
+  input.className = "mc-input";
+  input.readOnly = true;
+  input.setAttribute("aria-label", "独立地图地址");
+  input.value = address;
+  const link = document.createElement("a");
+  link.className = "mc-btn mc-btn-quiet";
+  review.fields.classList.add("mc-address-fields");
+  Object.assign(link, { href: address, target: "_blank", rel: "noopener noreferrer", textContent: "在新标签中打开" });
+  review.fields.append(input, link);
+  review.next("复制链接", async live => {
+    const ok = await copyTextSafe(address, input);
+    if (live()) review.status.textContent = ok ? "已复制地图链接。" : "请选中地址后手动复制。";
+  }, "正在复制…");
+}
+
 /**
  * 执行 3 级独立全屏页打开策略。
  */
@@ -188,58 +188,46 @@ export async function openStandaloneFullscreen({
   onShowPopover = () => {},
   onToast = () => {},
 } = {}) {
-  const targetUrl = String(url || "").trim() || computeReachableStandaloneUrl({ location });
-  const sandboxed = detectSandboxedIframe(win);
-
-  // 解析判断是否为严格本机回环（兼容 about:srcdoc 沙盒内通过 targetUrl 判定）
-  let effectiveHostname = String(location?.hostname || "").trim();
-  if (!effectiveHostname || effectiveHostname === "null" || effectiveHostname === "about") {
-    try {
-      effectiveHostname = new URL(targetUrl).hostname;
-    } catch (_) {
-      effectiveHostname = "";
-    }
+  const scope = apiClient?.scope || "";
+  const targetUrl = url === undefined ? computeReachableStandaloneUrl({ location, scope }) : scopedAddress(url, scope, location);
+  if (!targetUrl) {
+    onTheaterFullscreen(true);
+    onToast("暂时无法确认独立服务的地址，请在当前页面查看。", "warn");
+    return { tier: 3, opened: false, url: "", reason: "unavailable" };
   }
-  const loopback = isLoopbackHost(effectiveHostname);
+  const target = new URL(targetUrl);
+  const loopback = isLoopbackHost(location?.hostname) && isLoopbackHost(target.hostname);
   const mobile = isMobileClient(navigatorLike);
-
-  // Tier 1: 直接 window.open（允许弹窗的正常桌面/移动浏览器 & 已补丁 allow-popups 的 iframe）
-  let openedWin = null;
-  if (win && typeof win.open === "function") {
-    try {
-      openedWin = win.open(targetUrl, "_blank", "noopener,noreferrer");
-    } catch (_) {
-      openedWin = null;
+  // Opening an address with noopener can return null even on success. First
+  // reserve a blank tab, sever its opener, then navigate with no referrer.
+  let tab;
+  try {
+    tab = win?.open?.("about:blank", "_blank");
+    if (tab && !tab.closed) {
+      tab.opener = null;
+      const link = tab.document.createElement("a");
+      link.rel = "noreferrer noopener";
+      link.referrerPolicy = "no-referrer";
+      link.href = targetUrl;
+      link.click();
+      return { tier: 1, opened: true, url: targetUrl };
     }
+  } catch {
+    try { tab?.close?.(); } catch { /* The blocked tab may already be closed. */ }
   }
-  const tier1Success = Boolean(openedWin && !openedWin.closed);
-  if (tier1Success) {
-    onToast("已在新标签页打开独立全屏地图");
-    return { tier: 1, opened: true, url: targetUrl };
-  }
-
-  // Tier 2: 仅当严格本机回环（非手机/非远程访客）且弹窗被拦截时，尝试本机安全回环拉起浏览器
-  if (loopback && !mobile && apiClient && typeof apiClient.openLocalBrowser === "function") {
+  if (loopback && !mobile && target.pathname === "/" && !target.search && apiClient?.openLocalBrowser) {
     try {
-      const res = await apiClient.openLocalBrowser({});
-      if (res?.ok && res?.opened) {
-        onToast("已在本机默认浏览器为您打开独立全屏地图");
+      const res = await apiClient.openLocalBrowser({ scope: "private" });
+      if (scope !== (apiClient.scope || "")) return { tier: 3, opened: false, url: "", reason: "changed" };
+      if (res?.ok === true && res.opened === true) {
+        onToast("已请求本机浏览器打开地图。");
         return { tier: 2, opened: true, url: targetUrl, reason: "local_browser" };
       }
-    } catch (_) {
-      /* 后端未升级或无桌面环境，无缝降级至 Tier 3 */
-    }
+    } catch { /* Keep the original page available for copying the address. */ }
   }
-
-  // Tier 3: 远程/手机/无头或沙盒严格拦截 -> 立即启用页内影院满屏 + 展示真实可达远程地址浮层
   onTheaterFullscreen(true);
-  const reason = mobile ? "mobile" : !loopback ? "remote" : sandboxed ? "sandbox" : "blocked";
+  const reason = mobile ? "mobile" : !loopback ? "remote" : detectSandboxedIframe(win) ? "sandbox" : "blocked";
   onShowPopover(targetUrl, { reason, loopback, mobile });
-  onToast(
-    !loopback
-      ? "已展开页内满屏；可一键复制当前局域网/远程地址在浏览器独立打开"
-      : "已展开页内满屏；点右上角「复制链接」即可在浏览器新标签页独立全屏打开"
-  );
   return { tier: 3, opened: false, url: targetUrl, reason };
 }
 
@@ -264,53 +252,50 @@ export function mapLayerModeToPrefetchProvider(layerMode, zoom = null) {
   if (m === "satellite") return "esri_imagery";
   if (m === "night") {
     const z = Number(zoom);
-    return Number.isFinite(z) && z >= 9 ? "openfreemap_vector" : "nasa_black_marble";
+    return Number.isFinite(z) && z >= 9 ? null : "nasa_black_marble";
   }
   if (m === "sentinel2") return "eox_sentinel2";
-  if (m === "classic") return "osm";
-  if (m === "vector3d") return "openfreemap_vector";
-  if (m === "openfreemap" || m === "offline" || !m) return null;
   return null;
 }
 
-const SKIP_PREFETCH_PROVIDERS = new Set(["", "openfreemap", "offline"]);
+// Only listed sources may receive extra neighbour requests. Classic tiles are viewport-only.
 export const PREFETCH_PROVIDER_MAX_ZOOM = Object.freeze({
   nasa_black_marble: 8,
   eox_sentinel2: 14,
   esri_imagery: 16,
-  osm: 16,
-  openfreemap_vector: 18,
 });
 
 export function createTilePrefetcher({ apiClient, getProvider, isEnabled, debounceMs = 500 } = {}) {
   let timer = null;
   let lastSig = "";
 
+  const cancel = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
+  const enabled = () => typeof isEnabled !== "function" || isEnabled();
+  const providerAt = z => {
+    const provider = typeof getProvider === "function" ? getProvider(z) : "esri_imagery";
+    return String(provider || "").trim().toLowerCase();
+  };
+
   const trigger = (lat, lng, zoom) => {
-    if (!apiClient || typeof apiClient.prefetchTiles !== "function") return;
-    if (typeof isEnabled === "function" && !isEnabled()) return;
-    if (!Number.isFinite(Number(lat)) || !Number.isFinite(Number(lng))) return;
+    // Even an ineligible viewport supersedes the last scheduled one.
+    cancel();
+    if (typeof apiClient?.prefetchTiles !== "function" || !enabled()) return;
+    if (![lat, lng, zoom].every(value => value != null && Number.isFinite(Number(value)))) return;
     const coords = computeTileCoordsFromLatLng(lat, lng, zoom);
-    const provider = typeof getProvider === "function" ? getProvider(coords.z) : "esri_imagery";
-    const normProvider = String(provider || "").trim().toLowerCase();
-    if (SKIP_PREFETCH_PROVIDERS.has(normProvider)) return;
-    const maxZ = PREFETCH_PROVIDER_MAX_ZOOM[normProvider] ?? 16;
-    if (coords.z < 3 || coords.z > maxZ) return;
+    const normProvider = providerAt(coords.z);
+    const maxZ = PREFETCH_PROVIDER_MAX_ZOOM[normProvider];
+    if (!Number.isFinite(maxZ) || coords.z < 3 || coords.z > maxZ) return;
     const sig = `${normProvider}|${coords.z}|${coords.x}|${coords.y}`;
     if (sig === lastSig) return;
-    if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
+      if (!enabled() || normProvider !== providerAt(coords.z)) return;
       lastSig = sig;
       apiClient.prefetchTiles({ provider: normProvider, z: coords.z, x: coords.x, y: coords.y }).catch(() => {});
     }, debounceMs);
-  };
-
-  const cancel = () => {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
   };
 
   return { trigger, cancel };
@@ -318,7 +303,7 @@ export function createTilePrefetcher({ apiClient, getProvider, isEnabled, deboun
 
 // ==================== 海外底图流式加载与卡顿判定辅助（仅追踪底图源，忽略 GeoJSON/国内/离线） ====================
 
-const OVERSEAS_BASEMAP_SOURCE_IDS = new Set(["companion-basemap", "openmaptiles", "openfreemap"]);
+const OVERSEAS_BASEMAP_SOURCE_IDS = new Set(["companion-basemap", "openmaptiles"]);
 
 export function isOverseasBasemapActive({ activeTier = "", offlineGlobeActive = false, resolvedStyleMode = "", engineTierConfig = "" } = {}) {
   return activeTier === "tier1_maplibre" && !offlineGlobeActive && resolvedStyleMode !== "offline" && engineTierConfig !== "tier2_china_direct";

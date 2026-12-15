@@ -2271,7 +2271,6 @@ class MapCompanionPlugin(Star):
                 custom_note=str(params.get("custom_note") or ""),
                 prompt_mode=str(params.get("prompt_mode") or "blend_scene"),
                 negative_prompt=str(params.get("negative_prompt") or ""),
-                nai_model_override=str(params.get("nai_model_override") or ""),
                 pin_to_place=bool(params.get("pin_to_place", True)),
                 send_to_user=params.get("send_to_user") is True,
                 caption=str(params.get("caption") or ""),
@@ -3009,7 +3008,6 @@ class MapCompanionPlugin(Star):
         custom_note: str = "",
         prompt_mode: str = "blend_scene",
         negative_prompt: str = "",
-        nai_model_override: str = "",
         pin_to_place: bool = True,
         send_to_user: bool = False,
         caption: str = "",
@@ -3018,9 +3016,8 @@ class MapCompanionPlugin(Star):
 
         Args:
             custom_note(string): 额外画面愿望或氛围补充（可选），例如「雨夜窗边捧着热茶看远处的霓虹」。
-            prompt_mode(string): 重绘模式，可选 blend_scene（智能融合）、custom_priority（指令优先）、raw_nai_tags（原生 NAI 标签直通）。
+            prompt_mode(string): 重绘模式，可选 blend_scene（智能融合）、custom_priority（指令优先）。
             negative_prompt(string): 负向提示词 UC（可选）。
-            nai_model_override(string): NAI 模型覆盖（可选，如 nai-diffusion-5-curated、nai-diffusion-5-full 等 6 款模型）。
             pin_to_place(boolean): 是否自动钉入地点照片钉（默认 true）。
             send_to_user(boolean): 是否将本次拍摄的场景留影通过陪伴主插件的发图与审核通道发送给用户（默认 false）。
             caption(string): 可选的照片说明/附言（留空时自动生成准确的地点/通勤实景说明）。
@@ -3043,7 +3040,6 @@ class MapCompanionPlugin(Star):
             caption=caption,
             prompt_mode=prompt_mode,
             negative_prompt=negative_prompt,
-            nai_model_override=nai_model_override,
             scope_kind=eff_scope,
         )
         if not res.get("ok"):

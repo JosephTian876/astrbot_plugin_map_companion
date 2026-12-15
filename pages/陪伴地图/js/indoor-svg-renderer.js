@@ -22,6 +22,8 @@ import {
   bindIndoorFurnitureInteractions,
   IndoorDraftManager,
 } from "./indoor-draft-controller.js";
+import { currentDraft, saveCurrentDraft } from "./indoor-draft-session.js";
+import { locateItem, memoriesAt, openItem } from "./indoor-memories.js";
 import {
   buildIndoorStudioCallbacks,
   ensureAndSwitchToPlaceIndoor,
@@ -109,25 +111,20 @@ function isDomLiteMode() {
 }
 
 function parseViewBox(vb) {
-  if (Array.isArray(vb) && vb.length >= 4) {
-    const w = Number(vb[2]) || 640;
-    const h = Number(vb[3]) || 440;
-    return { w, h, str: `${Number(vb[0]) || 0} ${Number(vb[1]) || 0} ${w} ${h}` };
-  }
-  const parts = String(vb || "0 0 640 440").trim().split(/\s+/).map(Number);
+  const parts = Array.isArray(vb) ? vb.map(Number) : String(vb || "0 0 640 440").trim().split(/[\s,]+/).map(Number);
   const x = Number.isFinite(parts[0]) ? parts[0] : 0;
   const y = Number.isFinite(parts[1]) ? parts[1] : 0;
   const w = Number.isFinite(parts[2]) && parts[2] > 0 ? parts[2] : 640;
   const h = Number.isFinite(parts[3]) && parts[3] > 0 ? parts[3] : 440;
-  return { w, h, str: `${x} ${y} ${w} ${h}` };
+  return { x, y, w, h, str: `${x} ${y} ${w} ${h}` };
 }
 
-function roomAnchorOf(room, vbW = 640, vbH = 440) {
+function roomAnchorOf(room, { w = 640, h = 440, x = 0, y = 0 } = {}) {
   if (Array.isArray(room?.anchor) && room.anchor.length >= 2) {
     const ax = Number(room.anchor[0]);
     const ay = Number(room.anchor[1]);
     if (Number.isFinite(ax) && Number.isFinite(ay)) {
-      return { x: clamp(ax, 0.03, 0.97) * vbW, y: clamp(ay, 0.03, 0.97) * vbH };
+      return { x: x + clamp(ax, 0.03, 0.97) * w, y: y + clamp(ay, 0.03, 0.97) * h };
     }
   }
   if (room?.role_anchor && Number.isFinite(room.role_anchor.x) && Number.isFinite(room.role_anchor.y)) {
@@ -260,15 +257,14 @@ export class IndoorSvgRenderer {
     this._bubbleTimer = null;
     this._idleTargetIdx = -1;
     this._drawerExpanded = false;
-    this._aiRemodelBusy = false;
-    this._aiRemodelNotice = null;
+    this._lastDrawerKey = null;
     this._furnPopover = null;
     this._activeWalkDestRoomId = null;
   }
 
   focusFurniture(roomId, index) {
     if (!roomId || !Number.isInteger(index) || index < 0) return;
-    this._furnPopover = { roomId, index };
+    this._furnPopover = openItem(this, this._lastRenderCtx?.rooms.find(room => room.room_id === roomId), index);
     if (this.state) this.render(this.state);
   }
 
@@ -278,12 +274,9 @@ export class IndoorSvgRenderer {
     if (this.state) this.render(this.state);
   }
 
-  markDraftSaved(savedSpace) {
-    this._aiRemodelNotice = null;
-    this.draft.markSaved(savedSpace);
-  }
-
   onViewLeave() {
+    this.getSvgElement()?._mcCancelCalibration?.();
+    this.getSvgElement()?._mcCancelFurniture?.();
     this._cancelWalk();
     this._cancelIdleWander();
     this._popoverCtrl.teardownGuards();
@@ -368,7 +361,7 @@ export class IndoorSvgRenderer {
         .map((room) => {
           const isInspected = room.room_id === inspectedRoom?.room_id;
           const isRoleHere = room.room_id === roleRoom?.room_id;
-          const pt = roomAnchorOf(room, vb.w, vb.h);
+          const pt = roomAnchorOf(room, vb);
           const cleanTitle = computeSmartRoomLabelPosition(room).label;
           const pillW = Math.max(76, [...cleanTitle].length * 11 + 28);
           return `<g class="mc-indoor-room-group is-image-hotspot${isInspected ? " is-selected" : ""}${isRoleHere ? " is-role-here" : ""}" data-room-id="${esc(room.room_id)}" tabindex="0" role="button" aria-label="查看房间：${esc(cleanTitle)}">
@@ -413,7 +406,7 @@ export class IndoorSvgRenderer {
         for (const entry of sortFurnitureByZOrder(room.furniture || [])) {
           const f = entry.item;
           const idx = entry.index;
-          const markup = renderFurnitureItem(f, lightingProf.isWarmNight || lightingProf.lampHalo, {
+          const markup = renderFurnitureItem(f, lightingProf.lighting?.lamps_on ?? (lightingProf.isWarmNight || lightingProf.lampHalo), {
             roomId: room.room_id,
             index: idx,
             lite: staticMotion,
@@ -495,7 +488,7 @@ export class IndoorSvgRenderer {
     if (!calibrating) return "";
     return rooms
       .map((room) => {
-        const pt = roomAnchorOf(room, vb.w, vb.h);
+        const pt = roomAnchorOf(room, vb);
         const calLabel = truncateVisualLabel(room.name, 14);
         const pillW = estimateSvgPillWidth(calLabel, { minWidth: 72, maxWidth: 168, padX: 18 });
         return `<g class="mc-indoor-anchor-handle" data-calibrate-room="${esc(room.room_id)}" transform="translate(${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})">
@@ -535,14 +528,16 @@ export class IndoorSvgRenderer {
       return;
     }
 
-    const space = this.draft.getWorkingSpace(serverSpace);
+    const space = currentDraft(this, serverSpace, state, IndoorDraftManager);
     const isDraftDirty = this.draft.isDirty();
     const selFurn = this.draft.selectedFurniture;
-    const vb = parseViewBox(space.viewbox);
+    const vb = parseViewBox(space.viewbox || space.view_box);
     const snap = state.scene_snapshot || {};
     const weather = snap.weather || {};
     const solarPhase = snap.solar_phase || "afternoon";
+    const lighting = serverSpace.effective_lighting ?? space.lighting;
     const lightingProf = getSolarLightingProfile({
+      lighting,
       hour: parseSolarHour(snap, state),
       solarPhase,
       weatherCode: weather.code || weather.condition || "",
@@ -590,7 +585,7 @@ export class IndoorSvgRenderer {
     const avatarSrc = resolveSafeAvatarSrc(state, snap, apiClient);
     const showCityWeather = isCompanionInThisSpace || !serverSpace.place_city || !snap.city || serverSpace.place_city === snap.city;
 
-    const targetRolePos = roleOnThisFloor ? roomAnchorOf(roleRoom, vb.w, vb.h) : { x: vb.w * 0.5, y: vb.h * 0.5 };
+    const targetRolePos = roleOnThisFloor ? roomAnchorOf(roleRoom, vb) : { x: vb.w * 0.5, y: vb.h * 0.5 };
     const sameStage = this._lastSpaceId === space.space_id && this._lastFloorId === (activeFloor?.floor_id || null) && this._lastViewBoxStr === vb.str;
     const shouldAnimateWalk = Boolean(
       roleOnThisFloor && !lite && !prefersReducedMotion() && !calibrating && sameStage &&
@@ -634,13 +629,13 @@ export class IndoorSvgRenderer {
       ir: usingImageBackdrop ? (inspectedRoom?.room_id || "") : "", sf: arrangeMode ? selFurn : null,
       am: arrangeMode, cal: calibrating, lite, rm: reducedMotion, hb: Math.round(lightingProf.hour * 4) / 4,
       ck: `${clockBucket.hour}:${Math.floor(clockBucket.minute / 5)}`,
-      wk: weather.code || weather.condition || "", scw: showCityWeather,
+      wk: weather.code || weather.condition || "", scw: showCityWeather, lighting,
       occ: occSteamKey, slp: isSleeping ? 1 : 0,
       pets: declaredPetsSig, era: state?.world?.world_canon?.era || state?.world?.world_canon?.setting_genre || "",
     });
-    const firefliesCaps = state.scope === "group" || arrangeMode || usingImageBackdrop ? [] : state.memory_capsules || [];
-    const firefliesKey = `${space.space_id}|${activeFloor?.floor_id || ""}|${arrangeMode}|${usingImageBackdrop}|${lite}|${reducedMotion}|${firefliesCaps
-      .map((m) => `${m?.id || m?.memory_id || ""}:${m?.room_id || ""}:${m?.anchor_item || m?.furniture || ""}`)
+    const firefliesCaps = state.scope === "group" || arrangeMode || usingImageBackdrop ? [] : memoriesAt(state, space);
+    const firefliesKey = `${layoutRev}|${space.space_id}|${activeFloor?.floor_id || ""}|${arrangeMode}|${usingImageBackdrop}|${lite}|${reducedMotion}|${firefliesCaps
+      .map((m) => `${m?.id || m?.memory_id || ""}:${m?.room_id || ""}:${m?.furniture_id || m?.metadata?.furniture_id || m?.anchor_item || m?.furniture || ""}`)
       .join(",")}`;
     const buildFirefliesHtml = () =>
       !firefliesCaps.length
@@ -672,6 +667,10 @@ export class IndoorSvgRenderer {
       this.container.querySelector("#mc-indoor-footer-slot")
     );
 
+    if (!canIncrementalPatch || this._lastStaticKey !== staticKey) {
+      existingSvg?._mcCancelCalibration?.();
+      existingSvg?._mcCancelFurniture?.();
+    }
     if (!canIncrementalPatch) {
       this._cancelWalk();
       this._cancelIdleWander();
@@ -680,6 +679,7 @@ export class IndoorSvgRenderer {
       const live = buildLiveActorsMarkup(liveCtx);
       const calSvg = this._buildCalibrationMarkup(rooms, vb, calibrating);
       this._lastStaticKey = staticKey;
+      this._lastCalibration = calSvg;
       this._lastFirefliesKey = firefliesKey;
       this._lastLiveKey = liveKey;
       this._lastLiveVisualKey = liveVisualKey;
@@ -760,7 +760,11 @@ export class IndoorSvgRenderer {
       const calLayer = existingSvg.querySelector('[data-layer="calibration"]');
       if (calLayer) {
         const calMarkup = this._buildCalibrationMarkup(rooms, vb, calibrating);
-        if (calLayer.innerHTML !== calMarkup) calLayer.innerHTML = calMarkup;
+        if (this._lastCalibration !== calMarkup) {
+          existingSvg._mcCancelCalibration?.();
+          calLayer.innerHTML = calMarkup;
+          this._lastCalibration = calMarkup;
+        }
       }
       if (!walkAlreadyTargetingSameRoom && (this._lastLiveKey !== liveKey || shouldAnimateWalk)) {
         const coLayer = existingSvg.querySelector("#mc-indoor-copresent-layer");
@@ -858,14 +862,14 @@ export class IndoorSvgRenderer {
          </div>`
       : "";
 
-    const draftBarHtml = isDraftDirty
+    const draftBarHtml = isDraftDirty || this.draft.redoStack.length
       ? `<div class="mc-draft-bar" id="mc-indoor-draft-bar">
-           <span class="mc-draft-bar-status"><span class="mc-draft-bar-dot" aria-hidden="true"></span><span>布置预览中 · ${this.draft.changeCount} 处未保存改动</span></span>
+           <span class="mc-draft-bar-status"><span class="mc-draft-bar-dot" aria-hidden="true"></span><span>${this.draft.conflict ? "其他窗口已更新，草稿保留中" : this.draft.pending ? "正在保存…" : this.draft.changeCount + " 处未保存改动"}</span></span>
            <div class="mc-draft-bar-actions">
-             <button type="button" class="mc-btn mc-btn-sm" id="btn-indoor-draft-undo" ${this.draft.undoStack.length ? "" : "disabled"}>↩ 撤销</button>
-             <button type="button" class="mc-btn mc-btn-sm" id="btn-indoor-draft-reset">↺ 恢复默认</button>
-             <button type="button" class="mc-btn mc-btn-sm" id="btn-indoor-draft-cancel">取消</button>
-             <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-indoor-draft-save">保存修改</button>
+             <button type="button" class="mc-btn mc-btn-sm" id="btn-indoor-draft-undo" ${this.draft.undoStack.length && !this.draft.pending ? "" : "disabled"}>↩ 撤销</button>
+             <button type="button" class="mc-btn mc-btn-sm" id="btn-indoor-draft-redo" ${this.draft.redoStack.length && !this.draft.pending ? "" : "disabled"}>↪ 重做</button>
+             <button type="button" class="mc-btn mc-btn-sm" id="btn-indoor-draft-cancel" ${this.draft.pending ? "disabled" : ""}>放弃草稿</button>
+             <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-indoor-draft-save" ${!isDraftDirty || this.draft.pending || this.draft.conflict ? "disabled" : ""}>保存修改</button>
            </div>
          </div>`
       : "";
@@ -899,17 +903,13 @@ export class IndoorSvgRenderer {
     let livingPopoverHtml = "";
     let livingPopoverCtx = null;
     if (this._furnPopover && !arrangeMode && !calibrating && !usingImageBackdrop && !selectedFurnItem) {
-      const pRoom = rooms.find((r) => r.room_id === this._furnPopover.roomId);
-      const pItem = pRoom?.furniture?.[this._furnPopover.index];
-      if (pRoom && pItem) {
-        const liveCaps = state.scope === "group" ? [] : state.memory_capsules || [];
-        const placeMemories = [...liveCaps, ...(state.place_memories || []).filter((m) => !space.place_id || m.place_id === space.place_id)];
-        const meta = getFurnitureInteractionMeta(pItem, pRoom, placeMemories, {
-          canon: state?.world?.world_canon,
-          space,
-          snap,
+      const current = locateItem(this._furnPopover, rooms, space);
+      if (current) {
+        const { item: pItem, room: pRoom } = current;
+        const meta = getFurnitureInteractionMeta(pItem, pRoom, memoriesAt(state, space), {
+          canon: state?.world?.world_canon, rooms: floors.flatMap(floor => floor.rooms), space, snap,
         });
-        livingPopoverCtx = { room: pRoom, item: pItem, index: this._furnPopover.index, meta };
+        livingPopoverCtx = { ...current, meta };
         livingPopoverHtml = renderFurniturePopoverHtml({
           meta,
           item: pItem,
@@ -970,7 +970,10 @@ export class IndoorSvgRenderer {
           </div>
         </div>
         <div class="mc-action-row" style="margin-top:0;flex-shrink:0;">
-          ${inspectedRoom && !isSameAsRole ? `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-indoor-invite-room">邀伙伴来这间房</button>` : `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-indoor-join">${coPresent ? "回到旁观" : "过去陪伴"}</button>`}
+          ${inspectedRoom && !isSameAsRole ? `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-indoor-invite-room"${
+            serverSpace.rooms?.some(room => room.room_id === inspectedRoom.room_id)
+              ? ">邀伙伴来这间房" : " disabled>请先保存这间房"
+          }</button>` : `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-indoor-join">${coPresent ? "回到旁观" : "过去陪伴"}</button>`}
           <button type="button" class="mc-btn mc-btn-quiet mc-btn-sm" id="btn-indoor-goto-scene">此刻场景</button>
         </div>`;
     const footerChanged = Boolean(footerSlot && this._lastFooterHtml !== nextFooterHtml);
@@ -982,7 +985,12 @@ export class IndoorSvgRenderer {
     const drawerEl = this.container.querySelector("#mc-indoor-studio-drawer");
     if (drawerEl) {
       drawerEl.hidden = !(studioOpen && this._drawerExpanded);
-      if (studioOpen && this._drawerExpanded) {
+      const draft = this.draft;
+      const key = JSON.stringify([this._draftKey, draft.draftRevision, draft.activeStudioTab, inspectedRoom?.room_id,
+        activeFloor?.floor_id, draft.preview?.id, !!draft.previewBusy, draft.conflict]);
+      if (studioOpen && this._drawerExpanded && (drawerEl !== this._drawer || this._lastDrawerKey !== key)) {
+        this._drawer = drawerEl;
+        this._lastDrawerKey = key;
         renderIndoorStudioPanel(
           drawerEl,
           { ...state, activeIndoorSpaceId: space.space_id, inspectedRoomId: inspectedRoom?.room_id },
@@ -1028,7 +1036,7 @@ export class IndoorSvgRenderer {
           studioOpen: Boolean(this.state?.indoorStudioOpen), arrangeMode,
           onFurnitureInteract: (room, item, index) => {
             const opening = !(this._furnPopover && this._furnPopover.roomId === room.room_id && this._furnPopover.index === index);
-            this._furnPopover = opening ? { roomId: room.room_id, index } : null;
+            this._furnPopover = opening ? openItem(this, room, index) : null;
             this.render(this.state);
             if (opening) this.callbacks.onInspectFurniture?.(space, room, item);
           },
@@ -1055,10 +1063,20 @@ export class IndoorSvgRenderer {
     }
 
     if (bannersChanged) {
-      this.container.querySelector("#btn-indoor-draft-undo")?.addEventListener("click", () => { if (this.draft.undo()) this.render(this.state); });
-      this.container.querySelector("#btn-indoor-draft-reset")?.addEventListener("click", () => { this._aiRemodelNotice = null; if (this.draft.resetToDefault()) this.render(this.state); });
-      this.container.querySelector("#btn-indoor-draft-cancel")?.addEventListener("click", () => { this._aiRemodelNotice = null; this.draft.cancel(); if (ctxOf().calibrating) this.callbacks.onToggleCalibrate?.("indoor", false); this.render(this.state); });
-      this.container.querySelector("#btn-indoor-draft-save")?.addEventListener("click", () => { const payload = this.draft.buildSavePayload(); if (payload) this.callbacks.onSaveIndoorDraft?.(payload); });
+      for (const action of ["undo", "redo"]) {
+        this.container.querySelector("#btn-indoor-draft-" + action)?.addEventListener("click", () => {
+          if (!this.draft[action]()) return;
+          const view = this.draft.view;
+          if (view) this.callbacks.onSwitchFloor?.(view.floor, view.room);
+          this.render(this.state);
+        });
+      }
+      this.container.querySelector("#btn-indoor-draft-cancel")?.addEventListener("click", () => {
+        this.draft.cancel();
+        if (ctxOf().calibrating) this.callbacks.onToggleCalibrate?.("indoor", false);
+        this.render(this.state);
+      });
+      this.container.querySelector("#btn-indoor-draft-save")?.addEventListener("click", () => saveCurrentDraft(this));
       this.container.querySelector("#btn-indoor-goto-companion-space")?.addEventListener("click", (ev) => this.callbacks.onGotoCompanionSpace?.(ev.currentTarget?.getAttribute("data-target-space") || ""));
       this.container.querySelectorAll("[data-ensure-place-indoor]").forEach((btn) => {
         btn.addEventListener("click", async () => {

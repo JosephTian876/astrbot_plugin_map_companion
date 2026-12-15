@@ -1,3 +1,6 @@
+import { companionPoint } from "./transit-progress.js";
+import { roleMonogram } from "./avatar-state.js";
+import { resolveUserFocusLatLng } from "./map-layer-prefs.js";
 /**
  * Tier 0 · 100% 离线保障 3D 正射地球仪 & 风格化 2.5D 城市微缩画布引擎
  * ----------------------------------------------------------------------------
@@ -731,14 +734,11 @@ export class MapTier0Canvas {
         this._drawPillLabel(ctx, mp.x, mp.y - 10, `✦ ${arcLabel}`, pal.surface, pal.text, pal.distance);
       }
       // 用户手机实时定位图钉（地球模式，仅私聊主人可见）
-      const uLoc =
-        this.state?.scope === "group"
-          ? null
-          : (this.state?.user_live_context || this.state?.scene_snapshot?.user_live_context)?.location;
-      if (uLoc?.available && Number.isFinite(uLoc.lat) && Number.isFinite(uLoc.lng)) {
+      const uLoc = resolveUserFocusLatLng(this.state);
+      if (uLoc) {
         const up = this._projectGlobe(uLoc.lat, uLoc.lng, cx, cy, R, 0.012);
         if (up.visible) {
-          this._drawUserPin(ctx, up.x, up.y, pal, uLoc.display_label || uLoc.city || "你");
+          this._drawUserPin(ctx, up.x, up.y, pal, uLoc.statusPill || uLoc.label);
         }
       }
       ctx.restore();
@@ -940,12 +940,9 @@ export class MapTier0Canvas {
     // 角色当前位置（严格绑定后端大圆/实路坐标，绝不做线性经纬度插值偏移）
     const snap = this.state?.scene_snapshot;
     if (snap) {
-      const rawTLat = snap.transit?.current_lat;
-      const rawTLng = snap.transit?.current_lng;
-      const rLat = rawTLat !== null && rawTLat !== undefined && Number.isFinite(Number(rawTLat)) ? Number(rawTLat) : snap.latitude;
-      const rLng = rawTLng !== null && rawTLng !== undefined && Number.isFinite(Number(rawTLng)) ? Number(rawTLng) : snap.longitude;
-      if (Number.isFinite(rLat) && Number.isFinite(rLng)) {
-        const rp = this._projectCity(rLat, rLng);
+      const point = companionPoint(snap);
+      if (point) {
+        const rp = this._projectCity(point.lat, point.lng);
         this._drawRolePulse(ctx, rp.x, rp.y - 18, pal, snap.role_name || "伴");
         const jProg = formatJourneyProgress(snap.transit);
         if (jProg.active) {
@@ -955,14 +952,11 @@ export class MapTier0Canvas {
     }
 
     // 用户手机实时定位图钉（城市模式，仅私聊主人可见）
-    const uLoc =
-      this.state?.scope === "group"
-        ? null
-        : (this.state?.user_live_context || snap?.user_live_context)?.location;
-    if (uLoc?.available && Number.isFinite(uLoc.lat) && Number.isFinite(uLoc.lng)) {
+    const uLoc = resolveUserFocusLatLng(this.state);
+    if (uLoc) {
       const up = this._projectCity(uLoc.lat, uLoc.lng);
       if (up.x >= -60 && up.x <= w + 60 && up.y >= -60 && up.y <= h + 60) {
-        this._drawUserPin(ctx, up.x, up.y, pal, uLoc.display_label || uLoc.city || "你");
+        this._drawUserPin(ctx, up.x, up.y, pal, uLoc.statusPill || uLoc.label);
       }
     }
 
@@ -1106,7 +1100,7 @@ export class MapTier0Canvas {
       ctx.font = 'bold 13px "Noto Serif SC", serif';
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(String(roleName || "伴").slice(0, 1), x, y + 0.5);
+      ctx.fillText(roleMonogram(roleName), x, y + 0.5);
     }
 
     ctx.strokeStyle = "#ffffff";

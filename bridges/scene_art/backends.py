@@ -37,7 +37,6 @@ from .common import (
     _FURNITURE_EN,
     _IMAGE_EXTS,
     _MARKER_NAME_RE,
-    _NSFW_TAG_RE,
     _SAFE_KEY_RE,
     _TERRAIN_PROMPT_HINTS,
     _UNSAFE_MARKUP_RE,
@@ -259,14 +258,10 @@ class SceneArtBackendsMixin:
         eff_prompt_mode = _normalize_prompt_mode(prompt_mode)
         clean_note = _normalize_custom_note(
             custom_note,
-            max_chars=MAX_PROMPT_OVERRIDE_CHARS if eff_prompt_mode == "raw_nai_tags" else MAX_CUSTOM_NOTE_CHARS,
+            max_chars=MAX_CUSTOM_NOTE_CHARS,
         )
         clean_refined = str(refined_note or "").strip()[:480]
         effective_custom = clean_refined or clean_note
-
-        # Mode 3: Native NAI / Danbooru tag passthrough — ZERO boilerplate wrapping!
-        if eff_prompt_mode == "raw_nai_tags":
-            return clean_note[:MAX_PROMPT_OVERRIDE_CHARS]
 
         concise_en_appearance = _extract_concise_en_appearance(appearance_hint)
         # Mode 2: Custom priority — strip conflicting default SFW/boilerplate & keep ONLY concise EN appearance cues!
@@ -470,23 +465,6 @@ class SceneArtBackendsMixin:
         pieces.append(mood_part)
         return ", ".join(p for p in pieces if p)[:2000]
 
-    def _discover_nai_api(self) -> Any | None:
-        ctx = self._astrbot_context
-        if ctx is None:
-            api = self._host_api_fn()
-            ctx = getattr(getattr(api, "controller", None), "context", None)
-        getter = getattr(ctx, "get_registered_star", None) if ctx is not None else None
-        if callable(getter):
-            try:
-                meta = getter("astrbot_plugin_nai_image")
-                if meta is not None and getattr(meta, "activated", True) is True:
-                    ext_api = getattr(getattr(meta, "star_cls", None), "extension_api", None)
-                    if callable(getattr(ext_api, "generate_for_companion", None)):
-                        return ext_api
-            except Exception:
-                pass
-        return None
-
     async def _invoke_openai_compatible_image(
         self,
         prompt: str,
@@ -616,7 +594,6 @@ class SceneArtBackendsMixin:
         provider_preference: str = "",
         negative_prompt: str = "",
         prompt_format: str = "",
-        nai_model_override: str = "",
         preserve_source_style: bool = True,
     ) -> tuple[bytes, str] | None:
         """Unified 3-bridge image generation/editing dispatcher.
@@ -641,7 +618,6 @@ class SceneArtBackendsMixin:
             provider_preference=provider_preference,
             negative_prompt=negative_prompt,
             prompt_format=prompt_format,
-            nai_model_override=nai_model_override,
             preserve_source_style=preserve_source_style,
         )
         if res is None:
@@ -668,26 +644,20 @@ class SceneArtBackendsMixin:
         provider_preference: str = "",
         negative_prompt: str = "",
         prompt_format: str = "",
-        nai_model_override: str = "",
         preserve_source_style: bool = True,
     ) -> tuple[bytes, str, bool] | None:
-        self._last_backend_meta = {}
         eff_base = base_image if base_image is not None else reference_image_bytes
         cfg_pref = str(self.service.config.get("image_backend_preference") or "auto").strip().lower()
         pref = (provider_preference or ("" if cfg_pref == "auto" else cfg_pref)).strip().lower()
         clean_neg = _normalize_negative_prompt(negative_prompt)
-        eff_nai_model = str(nai_model_override or self.service.config.get("nai_model_override") or "").strip()
         api = self._host_api_fn()
         controller = getattr(api, "controller", None) if api is not None else None
         clamped_strength = max(0.25, min(0.90, float(strength)))
 
-        # Build ordered bridge execution list respecting optional user preference
-        order = ["private_companion", "nai_image", "openai_compatible"]
-        if str(prompt_format or "").strip().lower() == "nai" and not pref:
-            # Native NAI tag mode naturally prioritizes NAI plugin when no explicit backend override is set
-            order = ["nai_image", "private_companion", "openai_compatible"]
-        elif pref in order:
-            order = [pref] + [p for p in order if p != pref]
+        # A failed or retired explicit choice must never transfer a private image elsewhere.
+        order = ["private_companion", "openai_compatible"]
+        if pref and pref != "auto":
+            order = [pref] if pref in order else []
 
         for bridge_id in order:
             # --- Bridge 1: private_companion (explicit hooks -> native image extension -> qzone_life_images) ---
@@ -738,8 +708,6 @@ class SceneArtBackendsMixin:
                                     kwargs["negative"] = clean_neg
                             if prompt_format and "prompt_format" in sig.parameters:
                                 kwargs["prompt_format"] = prompt_format
-                            if eff_nai_model and "nai_model_override" in sig.parameters:
-                                kwargs["nai_model_override"] = eff_nai_model
                             # Filter kwargs to accepted parameters unless **kwargs present
                             accepts_var_kw = any(
                                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
@@ -756,8 +724,6 @@ class SceneArtBackendsMixin:
                                     kwargs.setdefault("negative_prompt", clean_neg)
                                 if prompt_format:
                                     kwargs.setdefault("prompt_format", prompt_format)
-                                if eff_nai_model:
-                                    kwargs.setdefault("nai_model_override", eff_nai_model)
                             else:
                                 kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
                             res = fn(**kwargs)
@@ -849,31 +815,7 @@ class SceneArtBackendsMixin:
                         except Exception as exc:
                             diagnostics.logger.debug("qzone_life_images.generate fallback: %s", type(exc).__name__)
 
-            # --- Bridge 2: astrbot_plugin_nai_image ---
-            if bridge_id == "nai_image":
-                nai_api = self._discover_nai_api()
-                if nai_api is not None:
-                    got = await self._run_nai_bridge(
-                        nai_api=nai_api,
-                        prompt=prompt,
-                        role_id=role_id,
-                        operation=operation,
-                        include_character=include_character,
-                        base_image=eff_base,
-                        structure_ref=structure_ref,
-                        reference_images=reference_images,
-                        strength=clamped_strength,
-                        reference_mode=reference_mode,
-                        aspect_ratio=aspect_ratio,
-                        negative_prompt=clean_neg,
-                        prompt_format=prompt_format,
-                        nai_model_override=eff_nai_model,
-                        preserve_source_style=preserve_source_style,
-                    )
-                    if got is not None:
-                        return got
-
-            # --- Bridge 3: Direct OpenAI-compatible API ---
+            # Direct compatible image API
             if bridge_id == "openai_compatible" and self._has_custom_openai_image_api():
                 got = await self._invoke_openai_compatible_image(
                     prompt,
@@ -908,20 +850,7 @@ class SceneArtBackendsMixin:
     ) -> tuple[bytes, str, bool] | None:
         subject_mode = "character" if include_character else "scene_only"
         eff_ratio, target_w, target_h = resolve_aspect_ratio_dimensions(aspect_ratio)
-        backend_obj = getattr(owner, "backend", None)
-        backend_cls = type(backend_obj).__name__ if backend_obj is not None else ""
-        backend_kind = str(getattr(backend_obj, "backend", "") or "").strip().lower()
-        # NAIImageBackend translates width/height into request["size"], dropping request["ratio"],
-        # which hits astrbot_plugin_nai_image's _coerce_size() bucketizer ("横图"=1216x832).
-        # Keeping {"aspect_ratio": eff_ratio} for NAI/OutputRoutingBackend preserves exact 64px
-        # dimensions across NAI (_COMPANION_OPENAI_RATIO_SIZES), OpenAI, SD & ComfyUI alike;
-        # non-NAI owners additionally receive explicit width/height.
-        uses_nai_router = backend_cls in ("NAIImageBackend", "OutputRoutingBackend") or backend_kind in ("nai", "auto")
-        ratio_params: dict[str, Any] = (
-            {"aspect_ratio": eff_ratio}
-            if uses_nai_router
-            else {"aspect_ratio": eff_ratio, "width": target_w, "height": target_h}
-        )
+        ratio_params = {"aspect_ratio": eff_ratio, "width": target_w, "height": target_h}
 
         def _make_ref(raw: bytes, role: str, idx: int) -> Any:
             if ref_cls is None:
@@ -1028,156 +957,6 @@ class SceneArtBackendsMixin:
         if raw is not None:
             return raw, "陪伴插件图像服务", False
         return None
-
-    async def _run_nai_bridge(
-        self,
-        *,
-        nai_api: Any,
-        prompt: str,
-        role_id: str,
-        operation: str,
-        include_character: bool,
-        base_image: bytes | None,
-        structure_ref: bytes | None,
-        reference_images: Sequence[bytes],
-        strength: float,
-        reference_mode: str,
-        aspect_ratio: str,
-        negative_prompt: str = "",
-        prompt_format: str = "",
-        nai_model_override: str = "",
-        preserve_source_style: bool = True,
-    ) -> tuple[bytes, str, bool] | None:
-        primary_ref = base_image or structure_ref
-        all_refs: list[tuple[bytes, str]] = []
-        if primary_ref is not None:
-            all_refs.append((primary_ref, "edit_source"))
-        for extra in list(reference_images)[:MAX_REFERENCE_IMAGES]:
-            all_refs.append((extra, "style" if primary_ref is not None else "scene"))
-
-        tmp_ctx = tempfile.TemporaryDirectory(prefix="mc_nai_refs_") if all_refs else None
-        try:
-            ref_paths: list[str] = []
-            ref_roles: list[str] = []
-            if tmp_ctx is not None:
-                tmp_dir = Path(tmp_ctx.name)
-                for idx, (raw, role) in enumerate(all_refs):
-                    ext = (detect_avatar_image_format(raw) or ("image/png", "png"))[1]
-                    p = tmp_dir / f"ref_{idx}.{ext}"
-                    p.write_bytes(raw)
-                    ref_paths.append(str(p))
-                    ref_roles.append(role)
-
-            is_edit_flow = bool(ref_paths) or operation in ("edit", "mask_edit")
-            eff_mode = "img2img" if primary_ref is not None else (
-                reference_mode if reference_mode in ("img2img", "vibe", "director") else "vibe"
-            )
-            eff_prompt_format = str(prompt_format or "").strip().lower()
-            is_raw_nai = eff_prompt_format == "nai"
-            eff_model = str(nai_model_override or "").strip()
-            plugin_model = self._get_nai_plugin_configured_model()
-            active_model = eff_model or plugin_model
-
-            eff_ratio, target_w, target_h = resolve_aspect_ratio_dimensions(aspect_ratio)
-            req: dict[str, Any] = {
-                "prompt_text": prompt,
-                "workflow_kind": "edit" if is_edit_flow else ("generate" if include_character else "text2img"),
-                "session_key": f"map-companion-{role_id}",
-                "character_source": "none" if is_raw_nai else ("companion" if include_character else "none"),
-                "subject_mode": (
-                    "edit_preserve"
-                    if is_edit_flow
-                    else ("scene_only" if (is_raw_nai or not include_character) else "character")
-                ),
-                "ratio": eff_ratio,
-                "width": target_w,
-                "height": target_h,
-                "allow_fallback_references": False,
-                "preserve_source_style": False if is_raw_nai else bool(preserve_source_style),
-            }
-            if is_edit_flow:
-                req["size"] = f"{target_w}x{target_h}"
-            if eff_prompt_format:
-                req["prompt_format"] = eff_prompt_format
-            clean_neg = _normalize_negative_prompt(negative_prompt)
-            if clean_neg:
-                req["negative"] = clean_neg
-                req["uc"] = clean_neg
-                req["negative_prompt"] = clean_neg
-                req["negative_mode"] = "replace" if is_raw_nai else "merge"
-            if eff_model:
-                req["model_override"] = eff_model
-                req["model"] = eff_model
-                req["nai_model_override"] = eff_model
-            if ref_paths:
-                req["reference_image_paths"] = ref_paths
-                req["reference_roles"] = ref_roles
-                req["reference_mode"] = eff_mode
-                req["strength"] = strength
-
-            # Detect *-curated model + NSFW tag mismatch proactively
-            curated_warning: dict[str, Any] | None = None
-            if active_model and "curated" in active_model.lower() and _NSFW_TAG_RE.search(prompt):
-                curated_warning = {
-                    "active": True,
-                    "code": "curated_nsfw_warning",
-                    "active_model": active_model,
-                    "recommended_model": "nai-diffusion-5-full",
-                    "message": (
-                        f"当前 NAI 模型为「{active_model}」（Curated 审查版），可能屏蔽或弱化 NSFW / explicit 标签。"
-                        "可点击下方按钮一键切换至「nai-diffusion-5-full」重绘。"
-                    ),
-                }
-
-            res = await asyncio.wait_for(nai_api.generate_for_companion(self, req), timeout=120.0)
-            if isinstance(res, Mapping):
-                res_meta = res.get("metadata") if isinstance(res.get("metadata"), Mapping) else {}
-                reported_model = str(
-                    res.get("actual_model") or res_meta.get("actual_model") or active_model
-                ).strip()
-                if reported_model:
-                    active_model = reported_model
-                raw_warn = res.get("curated_nsfw_warning") or res_meta.get("curated_nsfw_warning")
-                if raw_warn:
-                    if isinstance(raw_warn, Mapping):
-                        curated_warning = {
-                            "active": True,
-                            "code": "curated_nsfw_warning",
-                            "active_model": str(raw_warn.get("active_model") or active_model),
-                            "recommended_model": str(raw_warn.get("recommended_model") or "nai-diffusion-5-full"),
-                            "message": str(
-                                raw_warn.get("message")
-                                or "检测到 NAI Curated 模型与 NSFW 标签冲突，建议一键切换至 nai-diffusion-5-full。"
-                            ),
-                        }
-                    else:
-                        curated_warning = {
-                            "active": True,
-                            "code": "curated_nsfw_warning",
-                            "active_model": active_model,
-                            "recommended_model": "nai-diffusion-5-full",
-                            "message": str(raw_warn) if isinstance(raw_warn, str) and len(raw_warn) > 4 else (
-                                f"当前 NAI 模型为「{active_model or 'curated'}」（Curated 审查版），检测到 NSFW 标签冲突，建议一键切换至 nai-diffusion-5-full。"
-                            ),
-                        }
-            if curated_warning:
-                self._last_backend_meta["curated_nsfw_warning"] = curated_warning
-            if active_model:
-                self._last_backend_meta["nai_model_used"] = active_model
-
-            img_bytes = self._coerce_image_bytes(res)
-            if img_bytes is not None:
-                return img_bytes, "NAI 生图插件", False
-            return None
-        except Exception as exc:
-            diagnostics.logger.debug("NAI plugin generation fallback: %s", type(exc).__name__)
-            return None
-        finally:
-            if tmp_ctx is not None:
-                try:
-                    tmp_ctx.cleanup()
-                except Exception:
-                    pass
 
     @staticmethod
     def _coerce_image_bytes(obj: Any) -> bytes | None:
@@ -1418,7 +1197,6 @@ class SceneArtBackendsMixin:
         mode: str = "generate",
         prompt_mode: str = "blend_scene",
         negative_prompt: str = "",
-        nai_model_override: str = "",
         llm_provider_id: str = "",
         refine_prompt_with_llm: bool | None = None,
         scope_kind: str = "private",
@@ -1446,7 +1224,7 @@ class SceneArtBackendsMixin:
         room_visual_details = self._read_current_room_visual_details(snap)
         clean_note = _normalize_custom_note(
             custom_note,
-            max_chars=MAX_PROMPT_OVERRIDE_CHARS if eff_prompt_mode == "raw_nai_tags" else MAX_CUSTOM_NOTE_CHARS,
+            max_chars=MAX_CUSTOM_NOTE_CHARS,
         )
 
         refined_note = ""
@@ -1454,20 +1232,15 @@ class SceneArtBackendsMixin:
         refine_status = "not_needed"
         refine_warning = ""
         used_provider_id = ""
-        should_refine = False
-        if eff_prompt_mode != "raw_nai_tags":
-            should_refine = (
-                bool(clean_note)
-                if refine_prompt_with_llm is True
-                else (
-                    False
-                    if refine_prompt_with_llm is False
-                    else bool(clean_note and _CJK_RE.search(clean_note) and (self._is_llm_refine_available() or bool(str(llm_provider_id or "").strip())))
-                )
+        should_refine = bool(clean_note) and (
+            refine_prompt_with_llm is True
+            or (
+                refine_prompt_with_llm is None
+                and _CJK_RE.search(clean_note)
+                and (self._is_llm_refine_available() or bool(str(llm_provider_id or "").strip()))
             )
-            if refine_prompt_with_llm is False:
-                refine_status = "skipped"
-        else:
+        )
+        if refine_prompt_with_llm is False:
             refine_status = "skipped"
 
         override_weather = False
@@ -1505,19 +1278,6 @@ class SceneArtBackendsMixin:
         )
         caps = self.get_scene_art_capabilities(snap)
         art_info = self.get_scene_art_info(snap, include_data_url=False)
-        eff_nai_model = str(nai_model_override or self.service.config.get("nai_model_override") or self._get_nai_plugin_configured_model() or "").strip()
-        curated_warn = None
-        if eff_nai_model and "curated" in eff_nai_model.lower() and _NSFW_TAG_RE.search(f"{clean_note} {prompt}"):
-            curated_warn = {
-                "active": True,
-                "code": "curated_nsfw_warning",
-                "active_model": eff_nai_model,
-                "recommended_model": "nai-diffusion-5-full",
-                "message": (
-                    f"当前 NAI 模型为「{eff_nai_model}」（Curated 审查版），可能屏蔽 NSFW / explicit 标签。"
-                    "建议一键切换至「nai-diffusion-5-full」。"
-                ),
-            }
         return {
             "ok": True,
             "prompt": prompt,
@@ -1530,8 +1290,7 @@ class SceneArtBackendsMixin:
             "llm_refine_status": refine_status,
             "llm_refine_warning": refine_warning,
             "llm_provider_used": used_provider_id,
-            "curated_nsfw_warning": curated_warn,
-            "suggested_actions": ["switch_prompt_llm", "use_raw_nai_tags"] if refine_status in ("refused", "failed", "unavailable") else [],
+            "suggested_actions": ["switch_prompt_llm"] if refine_status in ("refused", "failed", "unavailable") else [],
             "llm_refine_available": bool(caps.get("scene_art_llm_refine_available")),
             "edit_supported": bool(caps.get("scene_art_edit_supported")),
             "edit_ready": bool(caps.get("scene_art_edit_ready")),

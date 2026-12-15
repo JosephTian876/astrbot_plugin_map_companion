@@ -8,6 +8,7 @@
  *   与断网自动降级切换。
  */
 
+import { store } from "./js/state-store.js";
 import { apiClient } from "./js/api-client.js";
 import { probeWebGLSupportCached } from "./js/webgl-probe.js";
 import { createImeGuard } from "./js/ime-guard.js";
@@ -80,17 +81,19 @@ export async function handleOfflineBridgeProtocol(rawUrl, client = apiClient) {
   if (url.startsWith("mcbridge://offline-glyphs/")) {
     return { data: new Uint8Array([0x0a, 0x00]).buffer };
   }
+  const version = new URLSearchParams(url.split("?")[1] || "").get("v");
+  const revision = version ? [version] : [];
   const demMatch = url.match(/^mcbridge:\/\/offline-dem\/(\d+)\/(\d+)\/(\d+)/i);
   if (demMatch) {
     const [, z, x, y] = demMatch;
-    const res = await client.getOfflineDemBase64?.(z, x, y);
+    const res = await client.getOfflineDemBase64?.(z, x, y, ...revision);
     if (!res || res.empty || !res.base64) return { data: new ArrayBuffer(0) };
     return { data: decodeBase64Bytes(res.base64).buffer };
   }
   const m = url.match(/^mcbridge:\/\/offline-tiles\/([^/]+)\/(\d+)\/(\d+)\/(\d+)/i);
   if (!m) return null;
   const [, packId, z, x, y] = m;
-  const res = await client.getOfflineTileBase64(decodeURIComponent(packId), z, x, y);
+  const res = await client.getOfflineTileBase64(decodeURIComponent(packId), z, x, y, ...revision);
   if (!res || res.empty || !res.base64) {
     return { data: new ArrayBuffer(0) };
   }
@@ -157,7 +160,13 @@ export async function activateOfflineGlobeMode(
   engine,
   { label = "离线 3D 地球", isFallback = false, silent = false } = {}
 ) {
-  if (!engine) return false;
+  if (!engine || engine.renderTier === "text") return false;
+  if (!isFallback) engine._offlineRecovery?.exitOfflineFallback?.();
+  const request = engine._beginStyleChange?.();
+  const { world_id, role_id } = engine.state?.world || {};
+  const valid = () => engine.renderTier !== "text" && request === engine._styleRequest &&
+    world_id === engine.state?.world?.world_id && role_id === engine.state?.world?.role_id &&
+    (!isFallback || engine.state?.config?.offline_auto_fallback !== false);
   const canWebGL =
     typeof window !== "undefined" &&
     Boolean(window.maplibregl) &&
@@ -187,6 +196,7 @@ export async function activateOfflineGlobeMode(
     styleObj = buildClientOfflineFallbackStyle(theme, geo);
   }
 
+  if (!valid()) return false;
   const meta = styleObj.metadata || {};
   const packCount = Number(meta.mc_installed_packs) || 0;
   const has3d = Boolean(meta.mc_has_3d_buildings);
@@ -198,6 +208,7 @@ export async function activateOfflineGlobeMode(
         ? label || "离线自然地球（断网自动切换）"
         : "离线自然地球（零下载可用）";
 
+  engine._offlineStyle = styleObj;
   engine.tier0?.stop?.();
   engine._showSlot?.("slot-tier1-maplibre");
   engine.activeTier = "tier0_offline";
@@ -217,9 +228,11 @@ export async function activateOfflineGlobeMode(
   }
 
   // 尚未创建 MapLibre 实例时复用引擎初始化流程（传入预解析离线样式）
-  engine._pendingOfflineStyle = styleObj;
   try {
-    await engine._activateTier1MapLibre?.({ silent: true, presetStyleObj: styleObj });
+    const activation = engine._activateTier1MapLibre?.({ silent: true, presetStyleObj: styleObj });
+    const styleRequest = engine._styleRequest;
+    await activation;
+    if (engine.renderTier === "text" || !engine.mlMap || styleRequest !== engine._styleRequest) return false;
     engine.activeTier = "tier0_offline";
     engine.resolvedStyleMode = "offline_globe";
     engine._offlineGlobeActive = true;
@@ -229,7 +242,7 @@ export async function activateOfflineGlobeMode(
     }
     return true;
   } catch (_) {
-    engine._pendingOfflineStyle = null;
+    if (engine.renderTier === "text" || engine._offlineStyle !== styleObj) return false;
     engine._offlineGlobeActive = false;
     engine._activateTier0Canvas?.(label, isFallback);
     return false;
@@ -314,7 +327,10 @@ export class OfflinePacksUiController {
     this.statusData = null;
     this.searchResults = null;
     this._pollTimer = null;
-    this._refreshInFlight = false;
+    this._refreshInFlight = null;
+    this._settings = Promise.resolve();
+    this._pendingFields = new Map();
+    this._failures = 0;
     this._activeJobIds = new Set();
     this._mounted = false;
   }
@@ -322,9 +338,29 @@ export class OfflinePacksUiController {
   mount() {
     if (!this.container || this._mounted) return;
     this._mounted = true;
+    this._destroyed = false;
     injectOfflinePanelStyles();
     this._renderSkeleton();
     this._bindEvents();
+    const modal = this.container.closest?.(".mc-modal-backdrop");
+    if (modal) {
+      this._observer = new MutationObserver(() => {
+        if (!modal.classList.contains("is-open")) this.setExpanded(false);
+      });
+      this._observer.observe(modal, { attributes: true, attributeFilter: ["class"] });
+    }
+    this._unsubscribe = store.subscribe(() => {
+      if (this._owner && store.target !== this._owner) {
+        this.setExpanded(false);
+        this.statusData = this.searchResults = this._owner = null;
+        this._activeJobIds.clear();
+        this._pendingFields.clear();
+        this._dirDirty = false;
+        this._packsKey = this._citiesKey = null;
+        this._renderSkeleton();
+        this._bindEvents();
+      }
+    });
   }
 
   _renderSkeleton() {
@@ -344,9 +380,11 @@ export class OfflinePacksUiController {
         <!-- 1. 内置自然地球状态与快速预览 -->
         <div class="mc-op-strip">
           <span id="offline-ne-status">✅ 已内置博物馆级自然地球矢量底图（零下载 · 断网可用）</span>
+          <button type="button" class="mc-btn mc-btn-sm" id="btn-offline-refresh">刷新目录</button>
           <button type="button" class="mc-btn mc-btn-sm" id="btn-offline-preview-globe">🌐 立即预览离线 3D 地球</button>
         </div>
 
+        <div role="status" class="mc-hint" id="offline-catalog-status"></div>
         <!-- 2. 存放目录配置 & 断网自动降级 -->
         <div>
           <div class="mc-op-section-title">💾 存放目录与占用空间（可设至 D 盘节省系统盘）</div>
@@ -365,7 +403,10 @@ export class OfflinePacksUiController {
 
         <!-- 3. 城市离线包（推荐城市 + 搜索任意城市 + 两档清晰度） -->
         <div>
-          <div class="mc-op-section-title">🏙️ 按城市下载离线包（纯开源开放数据 · 可选 3D 建筑）</div>
+          <div class="mc-op-section-title">🏙️ 按城市下载离线包</div>
+          <div class="mc-hint" id="offline-source-notice" role="status" hidden>
+            尚未设置授权离线图源。可在插件设置中配置已获批量下载许可的图源，也可直接挂载本地地图包或预览内置地球。
+          </div>
           <div class="mc-op-tier-tabs" id="offline-tier-selector" role="radiogroup" aria-label="城市离线包清晰度档位">
             ${OFFLINE_DETAIL_TIERS.map(
               (t) => `
@@ -382,7 +423,11 @@ export class OfflinePacksUiController {
           </div>
           <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;margin-top:6px;">
             <input type="checkbox" id="offline-include-dem-toggle" checked />
-            <span>同步缓存低分辨率 3D 地形高程 (z0–z10) 与已缓存路线（断网支持 3D 地形与海拔剖面）</span>
+            <span>同步缓存低分辨率 3D 地形高程 (z0–z10)</span>
+          </label>
+          <label class="mc-op-item-row">
+            <input type="checkbox" id="offline-include-routes-toggle" />
+            <span>仅下次城市包附带当前角色和世界的已缓存路线。包含个人地点，请谨慎分享。</span>
           </label>
           <div class="mc-op-city-grid" id="offline-recommended-cities" style="margin-top:8px;"></div>
         </div>
@@ -419,16 +464,25 @@ export class OfflinePacksUiController {
     if (!this.container) return;
     const body = this.container.querySelector("#offline-packs-panel-body");
     const btn = this.container.querySelector("#btn-toggle-offline-panel");
+    if (!this.expanded) {
+      this._refreshInFlight = this._cityRequest = null;
+      this._syncPolling(false);
+      this._refreshAgain = false;
+      if (body?.contains?.(globalThis.document?.activeElement)) btn?.focus({ preventScroll: true });
+      const include = this.container.querySelector("#offline-include-routes-toggle");
+      if (include) include.checked = false;
+    }
     if (body) body.hidden = !this.expanded;
     if (btn) {
       btn.textContent = this.expanded ? "收起面板" : "展开管理";
-      btn.setAttribute("aria-expanded", String(this.expanded));
+      btn.setAttribute?.("aria-expanded", String(this.expanded));
     }
-    if (this.expanded) this.refresh();
+    if (this.expanded) return this.refresh();
   }
 
   async previewOfflineGlobe() {
     this.app?.switchView?.("map");
+    if (this.app?.isTextRenderTier?.()) await this.app.switchRenderTier("flat");
     await activateOfflineGlobeMode(this.app?.mapEngine, { label: "离线 3D 地球", isFallback: false, silent: false });
     this.app?.ui?.closeModal?.("modal-settings");
     this.app?.ui?.toast?.("已切换至离线 3D 博物馆级地球视图");
@@ -445,29 +499,13 @@ export class OfflinePacksUiController {
       this.previewOfflineGlobe();
     });
 
-    q("btn-offline-save-dir")?.addEventListener("click", async () => {
-      const dirVal = q("offline-packs-dir-input")?.value?.trim() ?? "";
-      const fallbackVal = Boolean(q("offline-auto-fallback-toggle")?.checked);
-      try {
-        await apiClient.updateOfflineSettings({
-          offline_packs_dir: dirVal,
-          offline_auto_fallback: fallbackVal,
-        });
-        this.app?.ui?.toast?.("离线地图目录设置已保存");
-        await this.refresh();
-      } catch (err) {
-        this.app?.ui?.toast?.(err.message || "保存离线目录失败", "risk");
-      }
-    });
-
-    q("offline-auto-fallback-toggle")?.addEventListener("change", async (e) => {
-      try {
-        await apiClient.updateOfflineSettings({ offline_auto_fallback: Boolean(e.target.checked) });
-        this.app?.ui?.toast?.(e.target.checked ? "已开启断网自动切换离线 3D 地球" : "已关闭断网自动切换");
-      } catch (err) {
-        this.app?.ui?.toast?.(err.message || "更新离线设置失败", "risk");
-      }
-    });
+    const input = q("offline-packs-dir-input");
+    input?.addEventListener("input", () => { this._dirDirty = true; });
+    q("btn-offline-refresh")?.addEventListener("click", () => this.refresh());
+    q("btn-offline-save-dir")?.addEventListener("click", () =>
+      this._saveSetting("offline_packs_dir", input.value.trim()));
+    q("offline-auto-fallback-toggle")?.addEventListener("change", event =>
+      this._saveSetting("offline_auto_fallback", event.target.checked));
 
     this.container.querySelectorAll("[data-offline-tier]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -483,6 +521,7 @@ export class OfflinePacksUiController {
     });
 
     const runCitySearch = async () => {
+      const request = this._cityRequest = {};
       const query = q("offline-city-search-input")?.value?.trim() || "";
       if (!query) {
         this.searchResults = null;
@@ -510,10 +549,11 @@ export class OfflinePacksUiController {
             /* ignore optional live city fallback failure */
           }
         }
+        if (request !== this._cityRequest || q("offline-city-search-input").value.trim() !== query) return;
         this.searchResults = cities;
         this._renderCities();
       } catch (err) {
-        this.app?.ui?.toast?.(err.message || "城市查找失败", "risk");
+        if (request === this._cityRequest) this.app?.ui?.toast?.(err.message || "城市查找失败", "risk");
       }
     };
     q("btn-offline-city-search")?.addEventListener("click", runCitySearch);
@@ -529,7 +569,8 @@ export class OfflinePacksUiController {
 
     q("btn-offline-dl-global")?.addEventListener("click", async () => {
       try {
-        await apiClient.startOfflineDownload({ tier: "global_base", max_zoom: 5 });
+        const task = await apiClient.startOfflineDownload({ tier: "global_base", max_zoom: 5, include_cached_routes: false });
+        this._track(task);
         this.app?.ui?.toast?.("已开始后台下载全球矢量基础包 (z0–z5)");
         await this.refresh();
       } catch (err) {
@@ -568,42 +609,107 @@ export class OfflinePacksUiController {
     });
   }
 
+  _saveSetting(field, value) {
+    const owner = store.target;
+    const attempt = {};
+    this._pendingFields.set(field, attempt);
+    this._settings = this._settings.then(async () => {
+      if (owner !== store.target) return;
+      const current = () => owner === store.target && this._pendingFields.get(field) === attempt;
+      try {
+        const data = await apiClient.updateOfflineSettings({ [field]: value });
+        if (owner !== store.target) return;
+        if (field === "offline_auto_fallback") {
+          if (data?.offline_auto_fallback !== value) throw new Error();
+          this._confirmFallback(value);
+        } else {
+          if (typeof data?.storage_dir !== "string") throw new Error();
+          const input = this.container.querySelector("#offline-packs-dir-input");
+          if (current() && input.value.trim() === value) {
+            this._dirDirty = false;
+            input.value = data.storage_dir;
+          }
+        }
+        if (current()) this.app?.ui?.toast?.("离线设置已保存。");
+      } catch (_) {
+        if (current()) this.app?.ui?.toast?.("未能保存离线设置，请检查权限或目录后重试。", "risk");
+      } finally {
+        if (current()) {
+          this._pendingFields.delete(field);
+          if (field === "offline_auto_fallback") {
+            this.container.querySelector("#offline-auto-fallback-toggle").checked = store.state.config?.offline_auto_fallback !== false;
+          }
+          if (this.expanded) this.refresh();
+        }
+      }
+    });
+  }
+
+  _confirmFallback(value) {
+    if (typeof value === "boolean" && value !== store.state.config?.offline_auto_fallback) {
+      store.set({ config: { ...store.state.config, offline_auto_fallback: value } }, "offline_fallback");
+      if (!value) this.app?.mapEngine?._offlineRecovery?.exitOfflineFallback?.();
+    }
+  }
+
+  _track(task) {
+    if (!task?.job_id || !task.status) throw new Error("未收到下载任务编号，请刷新目录。");
+    this._activeJobIds.add(task.job_id);
+    this._renderJobs([task, ...(this.statusData?.active_jobs || []).filter(j => j.job_id !== task.job_id)]);
+  }
+
   async refresh() {
-    if (this._refreshInFlight) return;
-    this._refreshInFlight = true;
+    if (this._destroyed) return;
+    const modal = this.container?.closest?.(".mc-modal-backdrop");
+    if (modal && !modal.classList.contains("is-open")) return;
+    if (this._refreshInFlight) {
+      this._refreshAgain = this.expanded;
+      return;
+    }
+    this._syncPolling(false);
+    const owner = this._owner = store.target;
+    const request = this._refreshInFlight = {};
+    const active = () => request === this._refreshInFlight && owner === store.target;
+    const status = this.container?.querySelector("#offline-catalog-status");
+    const revision = this._settings;
     try {
-      const data = await apiClient.getOfflinePacks({
-        role_id: this.app?.store?.state?.world?.role_id,
-        world_id: this.app?.store?.state?.world?.world_id,
-      });
-      if (!data) return;
-      const prevRunning = this._activeJobIds.size;
+      const data = await apiClient.getOfflinePacks({ role_id: owner.role_id, world_id: owner.world_id });
+      if (!active() || this._refreshAgain || revision !== this._settings) return;
+      if (!Array.isArray(data?.active_jobs) || !Array.isArray(data?.packs)) throw new Error();
+      const completed = data.active_jobs.some(j => this._activeJobIds.has(j.job_id) && j.status === "completed");
+      const tracked = new Set(this._activeJobIds);
+      for (const job of data.active_jobs) {
+        if (["completed", "cancelled", "failed"].includes(job.status)) tracked.delete(job.job_id);
+        else tracked.add(job.job_id);
+      }
+      this._activeJobIds = tracked;
+      this._failures = 0;
+      if (status) status.textContent = [...tracked].some(id => !data.active_jobs.some(j => j.job_id === id))
+        ? "部分任务状态待确认，稍后会自动刷新。" : "";
       this.statusData = data;
       this._renderStatus(data);
-
-      const runningIds = new Set(
-        (data.active_jobs || [])
-          .filter((j) => j.status === "queued" || j.status === "running")
-          .map((j) => j.job_id)
-      );
-      if (prevRunning > 0 && runningIds.size < prevRunning) {
-        this._maybeReloadOfflineGlobe();
-      }
-      this._activeJobIds = runningIds;
-      this._syncPolling(runningIds.size > 0);
+      if (completed) this._maybeReloadOfflineGlobe();
     } catch (_) {
-      /* offline or endpoint unavailable */
+      if (!active()) return;
+      this._failures++;
+      if (status) status.textContent = "暂时无法读取目录，保留上次确认的状态。可手动刷新或稍后重试。";
     } finally {
-      this._refreshInFlight = false;
+      if (active()) {
+        this._refreshInFlight = null;
+        if (this._refreshAgain && this.expanded) {
+          this._refreshAgain = false;
+          void this.refresh();
+        } else this._syncPolling(this._activeJobIds.size || this._failures);
+      }
     }
   }
 
   _syncPolling(shouldPoll) {
-    if (shouldPoll && !this._pollTimer) {
-      this._pollTimer = setInterval(() => this.refresh(), POLL_INTERVAL_MS);
-    } else if (!shouldPoll && this._pollTimer) {
-      clearInterval(this._pollTimer);
-      this._pollTimer = null;
+    clearTimeout(this._pollTimer);
+    this._pollTimer = null;
+    if (shouldPoll && this.expanded) {
+      const delay = Math.min(30000, POLL_INTERVAL_MS * 2 ** this._failures);
+      this._pollTimer = setTimeout(() => this.refresh(), delay);
     }
   }
 
@@ -633,11 +739,20 @@ export class OfflinePacksUiController {
       neEl.textContent = `✅ 内置自然地球矢量底图（${ne.country_count || 177} 国界 · ${ne.city_count || 100} 城市 · ${kb} · 断网可用）`;
     }
     const dirInput = q("offline-packs-dir-input");
-    if (dirInput && document.activeElement !== dirInput) {
+    if (dirInput && !this._dirDirty && document.activeElement !== dirInput) {
       dirInput.value = data.storage_dir || "";
     }
     const fbToggle = q("offline-auto-fallback-toggle");
-    if (fbToggle) fbToggle.checked = data.offline_auto_fallback !== false;
+    if (fbToggle && !this._pendingFields.has("offline_auto_fallback")) {
+      this._confirmFallback(data.offline_auto_fallback);
+      fbToggle.checked = store.state.config?.offline_auto_fallback !== false;
+    }
+    const routes = q("offline-include-routes-toggle");
+    if (routes) {
+      const { scope, role_id, world_id } = store.target;
+      routes.disabled = scope !== "private" || !role_id || !world_id;
+      if (routes.disabled) routes.checked = false;
+    }
 
     const sizeBadge = q("offline-total-size-badge");
     if (sizeBadge) {
@@ -645,9 +760,18 @@ export class OfflinePacksUiController {
       sizeBadge.textContent = `托管占用 ${formatBytesCompact(totalBytes)}${extra}`;
     }
 
-    this._renderCities();
+    const needsSource = data.download_configured === false;
+    const notice = q("offline-source-notice");
+    if (notice) notice.hidden = !needsSource;
+    const globalPack = q("btn-offline-dl-global");
+    if (globalPack) globalPack.disabled = needsSource;
+    const citiesKey = JSON.stringify([needsSource, data.recommended_cities || []]);
+    if (citiesKey !== this._citiesKey) this._renderCities();
+    this._citiesKey = citiesKey;
     this._renderJobs(jobs);
-    this._renderInstalledPacks(packs);
+    const packsKey = JSON.stringify(packs);
+    if (packsKey !== this._packsKey) this._renderInstalledPacks(packs);
+    this._packsKey = packsKey;
   }
 
   _renderCities() {
@@ -680,6 +804,7 @@ export class OfflinePacksUiController {
       .join("");
 
     host.querySelectorAll("[data-dl-city-id]").forEach((btn) => {
+      btn.disabled = this.statusData?.download_configured === false;
       btn.addEventListener("click", async () => {
         const cityName = btn.getAttribute("data-dl-city-name") || "";
         const cityId = btn.getAttribute("data-dl-city-id") || "";
@@ -687,15 +812,22 @@ export class OfflinePacksUiController {
         const lng = Number(btn.getAttribute("data-dl-lng"));
         try {
           const includeDem = Boolean(this.container.querySelector("#offline-include-dem-toggle")?.checked);
-          await apiClient.startOfflineDownload({
+          const owner = store.target;
+          const routes = this.container.querySelector("#offline-include-routes-toggle");
+          const include = Boolean(routes?.checked && !routes.disabled && owner.scope === "private" && owner.world_id && owner.role_id);
+          if (routes) routes.checked = false;
+          const task = await apiClient.startOfflineDownload({
             tier: this.selectedTier,
             city_id: cityId,
             city_name: cityName,
             lat,
             lng,
             include_dem: includeDem,
-            include_cached_routes: true,
+            include_cached_routes: include,
+            ...(include ? { role_id: owner.role_id, world_id: owner.world_id } : {}),
           });
+          if (owner !== store.target) return;
+          this._track(task);
           const label = this.selectedTier === "city_3d" ? "精细街景 + 3D 建筑版" : "轻享城际版";
           this.app?.ui?.toast?.(`已开始后台下载「${cityName} · ${label}」`);
           await this.refresh();
@@ -790,6 +922,9 @@ export class OfflinePacksUiController {
                     ? `<button type="button" class="mc-btn mc-btn-sm" data-fly-pack-lng="${escHtml(p.center[0])}" data-fly-pack-lat="${escHtml(p.center[1])}" data-fly-pack-z="${escHtml(Math.min(14.5, Math.max(11, Number(p.max_zoom) || 12)))}">📍 查看</button>`
                     : ""
                 }
+                ${p.cached_route_count > 0 ? '<span class="mc-badge">含个人路线</span>' : ""}
+                ${p.can_copy_without_routes && p.content_version && store.target.scope === "private"
+                  ? '<button type="button" class="mc-btn mc-btn-sm" data-copy-pack="' + escHtml(p.pack_id) + '">创建不含路线的副本</button>' : ""}
                 <button type="button" class="mc-btn mc-btn-sm" data-delete-pack="${escHtml(p.pack_id)}">${delLabel}</button>
               </div>
             </div>
@@ -805,6 +940,28 @@ export class OfflinePacksUiController {
         await activateOfflineGlobeMode(this.app?.mapEngine, { label: "离线 3D 地球", isFallback: false, silent: true });
         this.app?.mapEngine?.flyTo?.(lat, lng, z);
         this.app?.ui?.closeModal?.("modal-settings");
+      });
+    });
+
+    const owner = store.target;
+    listEl.querySelectorAll("[data-copy-pack]").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const pack = packs.find(p => p.pack_id === btn.dataset.copyPack);
+        if (!pack?.content_version || !btn.isConnected || owner !== store.target || owner.scope !== "private") return;
+        btn.disabled = true;
+        try {
+          const result = await apiClient.copyOfflinePackWithoutRoutes(pack);
+          if (owner !== store.target) return;
+          if (!result?.pack_id || result.pack_id === pack.pack_id || result.source_pack_id !== pack.pack_id ||
+              result.cached_route_count !== 0) throw new Error();
+          this.app?.ui?.toast?.("已创建不含路线的副本，原件已保留。");
+        } catch (err) {
+          if (owner === store.target) this.app?.ui?.toast?.(err?.status === 409 ?
+            "原包已变更，请在更新后的目录中重新选择。" : "未确认创建副本，请检查目录后重试。", "warn");
+        } finally {
+          btn.disabled = false;
+          if (owner === store.target && this.expanded) this.refresh();
+        }
       });
     });
 
@@ -824,6 +981,10 @@ export class OfflinePacksUiController {
   }
 
   destroy() {
-    this._syncPolling(false);
+    this._mounted = false;
+    this._destroyed = true;
+    this._observer?.disconnect();
+    this._unsubscribe?.();
+    this.setExpanded(false);
   }
 }

@@ -8,6 +8,8 @@
  */
 
 import { apiClient } from "./api-client.js";
+import { reviewBlueprint } from "./blueprint-review.js";
+import { describe, reviewDialog } from "./review-dialog.js";
 
 export const ALLOWED_FRONTEND_THEME_TOKENS = Object.freeze([
   "--mc-canvas",
@@ -213,6 +215,11 @@ export class CoCreateStudioController {
     this._tryonEl = null;
     this._dockEl = null;
     this._particlesEl = null;
+    this._readId = 0;
+    this._previewId = 0;
+    this._busy = new Set();
+    this._scroll = new Map();
+    this._noteInputs = new Map();
   }
 
   mount() {
@@ -229,9 +236,15 @@ export class CoCreateStudioController {
     appRoot.appendChild(tryon);
     this._tryonEl = tryon;
 
+    const backdrop = el("div", "mc-cocreate-backdrop");
+    backdrop.setAttribute("aria-hidden", "true");
+    backdrop.addEventListener("click", () => this.close());
+    appRoot.appendChild(backdrop);
     // 2. Co-Creation Studio Drawer
     const drawer = el("aside", "mc-cocreate-drawer");
     drawer.id = "mc-cocreate-drawer";
+    drawer.inert = true;
+    drawer.setAttribute("aria-hidden", "true");
     drawer.setAttribute("aria-label", "地图共创工作室");
     appRoot.appendChild(drawer);
     this._drawerEl = drawer;
@@ -249,19 +262,72 @@ export class CoCreateStudioController {
     appRoot.appendChild(particles);
     this._particlesEl = particles;
 
-    // Auto-check hash deep-link `#cocreate-proposal=<id>`
-    this.refresh({ silent: true }).then(() => this._checkProposalDeepLink()).catch(() => {});
+    let target = this.store?.target;
+    this.store?.subscribe?.((state, _, prev) => {
+      if (this.store.target === target) return;
+      target = this.store.target;
+      if (state.authEpoch !== prev.authEpoch || target.scope !== "private" || target.role_id !== prev.world?.role_id) {
+        this._noteInputs.clear();
+        this._scroll.clear();
+      }
+      this.close();
+      this._readId++;
+      this.overview = this._view = null;
+      this.exitTryOn();
+      this._drawerEl.textContent = "";
+      this.renderWidgetDock();
+      if (target.world_id) void this.refresh({ silent: true });
+    });
+    window.addEventListener?.("hashchange", () => this._checkProposalDeepLink());
+    void this.refresh({ silent: true }).then(() => this._checkProposalDeepLink());
   }
 
-  _checkProposalDeepLink() {
+  async _checkProposalDeepLink() {
     if (typeof window === "undefined") return;
-    const hash = String(window.location?.hash || "");
-    const m = /cocreate-proposal=([a-zA-Z0-9_-]+)/.exec(hash);
-    if (!m) return;
-    const pid = m[1];
-    const proposals = this.overview?.proposals || [];
-    const hit = proposals.find((p) => p.proposal_id === pid);
+    const hash = window.location.hash || "";
+    const params = new URLSearchParams(hash.slice(1));
+    const id = params.get("cocreate-proposal");
+    const target = this.store.target;
+    if (!id || target?.scope !== "private") return;
+    const matches = item => item.proposal_id === id && (!item.status || item.status === "pending");
+    let hit = this.overview?.proposals?.find(matches);
+    if (!hit && this.store.state.edit_version === 1) {
+      try {
+        const result = await this._api.get("cocreate/proposals", { ...target, proposal_id: id });
+        if (result?.world_id === target.world_id) hit = result.proposals?.find(matches);
+      } catch (error) {
+        if (target === this.store.target && hash === window.location.hash) this.app.ui.toast(error.message || "提案加载失败，请重试。", "risk");
+        return;
+      }
+    }
+    if (target !== this.store.target || hash !== window.location.hash) return;
     if (hit) this.enterTryOn(hit);
+    else {
+      this.app.ui.toast("未找到这份待处理的提案，可能已处理或不在当前世界。", "risk");
+      await this.open("l1");
+    }
+  }
+
+  _writable() {
+    const target = this.store?.target;
+    return target?.scope === "private" && target.role_id && target.world_id &&
+      this.overview?.world_id === target.world_id && this.store.state.edit_version === 1;
+  }
+
+  async _post(path, body) {
+    const target = this.store.target;
+    if (!this._writable()) throw new Error("请在已更新的私人窗口中重新载入此世界。");
+    const result = await this._api.post(path, { ...target, base_rev: this.overview.rev, ...body });
+    if (this.store.target !== target) throw new Error("世界已切换。");
+    if (!result?.ok || result.conflict || result.blocked || result.refused ||
+        (result.world_id && result.world_id !== target.world_id)) {
+      throw new Error(result?.message || "未能确认共创结果，请刷新。");
+    }
+    if (path === "cocreate/draft" && result.applied !== true) {
+      void this.refresh({ silent: true });
+      throw new Error(result.message || "提案仍待处理，尚未应用。");
+    }
+    return result;
   }
 
   _syncBodyLayoutClasses() {
@@ -293,16 +359,29 @@ export class CoCreateStudioController {
   async open(tab = null) {
     this.mount();
     if (tab) this.activeTab = tab;
+    if (!this.isOpen) this._origin = document.activeElement;
     this.isOpen = true;
-    this._drawerEl?.classList.add("is-open");
+    this._drawerEl.inert = false;
+    this._drawerEl.setAttribute("aria-hidden", "false");
+    this._drawerEl.classList.add("is-open");
     this._syncBodyLayoutClasses();
-    await this.refresh({ silent: true });
     this.renderDrawer();
+    this._drawerEl.querySelector?.(".mc-cocreate-head button")?.focus();
+    await this.refresh();
   }
 
   close() {
     this.isOpen = false;
     this._drawerEl?.classList.remove("is-open");
+    if (this._drawerEl) {
+      if (this._drawerEl.contains?.(document.activeElement)) {
+        const origin = this._origin?.getClientRects?.().length ? this._origin : document.querySelector?.("#btn-mobile-overflow:not([hidden])") || document.getElementById("btn-topbar-overflow");
+        origin?.focus?.();
+      }
+      this._previewId++;
+      this._drawerEl.inert = true;
+      this._drawerEl.setAttribute("aria-hidden", "true");
+    }
     this._syncBodyLayoutClasses();
   }
 
@@ -312,22 +391,25 @@ export class CoCreateStudioController {
   }
 
   async refresh({ silent = false } = {}) {
+    const target = this.store.target;
+    if (!target?.world_id) return null;
+    const read = ++this._readId;
+    const current = () => read === this._readId && target === this.store.target;
     try {
-      const scope = this.store?.state?.scope || this.app?.store?.state?.scope || "private";
-      const data = await this._api.get("cocreate/state", { scope });
+      const data = await this._api.get("cocreate/state", target);
+      if (!current()) return null;
+      if (data?.world_id !== target.world_id || data.scope !== target.scope || !Number.isInteger(data.rev)) {
+        throw new Error("共创状态已变更，请重新载入。");
+      }
+      const previous = this.overview;
+      if (previous && previous.rev > data.rev) return previous;
       this.overview = data;
-      if (!this.activeProposal) {
-        this._syncLiveVisuals(data?.state);
-      }
-      this.renderWidgetDock();
+      if (!this.activeProposal && previous?.rev !== data.rev) this._syncLiveVisuals(data.state);
+      if (previous?.rev !== data.rev) this.renderWidgetDock();
       if (this.isOpen) this.renderDrawer();
-      const pending = Array.isArray(data?.proposals) ? data.proposals : [];
-      if (pending.length && !this.activeProposal && scope !== "group") {
-        this.enterTryOn(pending[0]);
-      }
       return data;
     } catch (err) {
-      if (!silent) this.app?.ui?.toast?.(err?.message || "加载共创状态失败", "warn");
+      if (current() && !silent) this.app.ui.toast(err.message || "加载共创状态失败", "warn");
       return null;
     }
   }
@@ -359,7 +441,10 @@ export class CoCreateStudioController {
   }
 
   enterTryOn(proposal) {
-    if (!proposal || typeof proposal !== "object") return;
+    if (!proposal || this._deciding || typeof proposal !== "object" || this.store?.target?.scope !== "private") return;
+    if (proposal.world_id && proposal.world_id !== this.store.target.world_id) return;
+    if (proposal.status && proposal.status !== "pending") return;
+    this._previewId++;
     this.mount();
     this.activeProposal = proposal;
     this._ephemeralThemePatch = null;
@@ -370,6 +455,7 @@ export class CoCreateStudioController {
   }
 
   exitTryOn({ restore = true } = {}) {
+    this._previewId++;
     this.activeProposal = null;
     this._ephemeralThemePatch = null;
     this._tryonEl?.classList.remove("is-visible");
@@ -390,12 +476,25 @@ export class CoCreateStudioController {
 
     this._tryonEl.appendChild(el("span", "mc-tryon-dot"));
     const copy = el("div", "mc-tryon-copy");
+    copy.tabIndex = 0;
+    copy.setAttribute("aria-label", "提案内容");
     copy.appendChild(el("div", "mc-tryon-title", `试穿预览中 · ${prop.title || "地图共创提案"}`));
     const baseSub = String(prop.summary || prop.narration || "尚未写入数据库");
     const wcagMin = prop.wcag?.wcag_min_ratio && !baseSub.includes("WCAG")
       ? ` · WCAG ${prop.wcag.wcag_min_ratio}:1`
       : "";
-    copy.appendChild(el("div", "mc-tryon-sub", `${baseSub}${wcagMin}`));
+    const detail = el("div", "mc-tryon-sub", baseSub + wcagMin);
+    copy.appendChild(detail);
+    const more = el("button", "mc-tryon-more", "展开全文");
+    more.type = "button";
+    more.setAttribute("aria-expanded", "false");
+    more.addEventListener("click", () => {
+      const expanded = more.getAttribute("aria-expanded") !== "true";
+      more.setAttribute("aria-expanded", String(expanded));
+      more.textContent = expanded ? "收起" : "展开全文";
+      detail.classList.toggle("is-expanded", expanded);
+    });
+    copy.appendChild(more);
     this._tryonEl.appendChild(copy);
 
     const actions = el("div", "mc-tryon-actions");
@@ -407,13 +506,21 @@ export class CoCreateStudioController {
     btnSoften.type = "button";
     btnSoften.addEventListener("click", () => this.softenActiveProposal());
 
-    const btnCancel = el("button", "mc-cocreate-btn is-quiet", "取消");
+    const btnCancel = el("button", "mc-cocreate-btn is-quiet", "退出预览");
     btnCancel.type = "button";
-    btnCancel.addEventListener("click", () => this.rejectActiveProposal());
+    btnCancel.addEventListener("click", () => this.exitTryOn());
 
-    actions.appendChild(btnApprove);
-    if (prop.domain === "theme" || prop.domain === "bundle") {
-      actions.appendChild(btnSoften);
+    if (this._writable()) {
+      actions.appendChild(btnApprove);
+      const theme = prop.domain === "theme" || prop.domain === "theme_overlay" ||
+        (prop.domain === "bundle" && prop.patch?.theme);
+      if (theme) actions.appendChild(btnSoften);
+      if (prop.proposal_id) {
+        const reject = el("button", "mc-cocreate-btn", "拒绝提案");
+        reject.type = "button";
+        reject.addEventListener("click", () => this.rejectActiveProposal());
+        actions.appendChild(reject);
+      }
     }
     actions.appendChild(btnCancel);
     this._tryonEl.appendChild(actions);
@@ -423,13 +530,16 @@ export class CoCreateStudioController {
   async softenActiveProposal() {
     const prop = this.activeProposal;
     if (!prop) return;
-    const baseOverlay = this._ephemeralThemePatch || prop.preview_state?.theme_overlay || prop.patch?.theme || prop.patch;
+    const baseOverlay = prop.preview_state?.theme_overlay || prop.patch?.theme || prop.patch;
     if (!baseOverlay || typeof baseOverlay !== "object") return;
     try {
-      const res = await this._api.post("cocreate/preview", {
+      const id = ++this._previewId;
+      const res = await this._post("cocreate/preview", {
         domain: "theme",
         patch: { ...baseOverlay, soften: true },
       });
+      if (id !== this._previewId || prop !== this.activeProposal) return;
+      if (res.base_rev !== prop.base_rev) throw new Error("主题已更新，请重新预览。");
       const nextOverlay = res?.preview_state?.theme_overlay;
       if (nextOverlay) {
         this._ephemeralThemePatch = nextOverlay;
@@ -442,91 +552,79 @@ export class CoCreateStudioController {
   }
 
   async _runAction(fn, fallbackMsg = "共创操作失败，请稍后重试") {
+    const target = this.store.target;
+    if (!target?.world_id) return null;
+    const key = target.world_id + "/" + fallbackMsg;
+    if (this._busy.has(key)) return null;
+    this._busy.add(key);
     try {
       return await fn();
     } catch (err) {
-      this.app?.ui?.toast?.(err?.message || fallbackMsg, "warn");
+      if (target === this.store.target) this.app.ui.toast(err.message || fallbackMsg, "warn");
       return null;
+    } finally {
+      this._busy.delete(key);
     }
   }
 
-  async approveActiveProposal() {
+  approveActiveProposal() {
+    return this._decide("approve");
+  }
+
+  rejectActiveProposal() {
+    return this._decide("reject");
+  }
+
+  async _decide(action) {
     const prop = this.activeProposal;
-    if (!prop) return;
+    if (!prop || this._deciding) return;
+    if (!prop.proposal_id && action === "reject") return this.exitTryOn();
+    this._deciding = true;
+    this._previewId++;
+    const controls = this._tryonEl?.querySelectorAll?.(".mc-tryon-actions button") || [];
+    for (const control of controls) control.disabled = true;
     try {
-      if (this._ephemeralThemePatch && (prop.domain === "theme" || prop.domain === "bundle")) {
-        // User softened or previewed a theme (standalone or inside bundle) -> commit merged overlay cleanly
-        const commitDomain = prop.domain === "bundle" ? "bundle" : "theme";
-        const commitPatch = prop.domain === "bundle"
-          ? { ...(prop.patch && typeof prop.patch === "object" ? prop.patch : {}), theme: this._ephemeralThemePatch }
-          : this._ephemeralThemePatch;
-        await this._api.post("cocreate/draft", {
-          domain: commitDomain,
-          patch: commitPatch,
-          base_rev: prop.base_rev ?? this.overview?.rev,
-          actor: "user",
-          user_approved: true,
-        });
-        if (prop.proposal_id) {
-          await this._api.post("cocreate/proposals/decide", {
-            proposal_id: prop.proposal_id,
-            decision: "reject",
+      await this._runAction(async () => {
+        let result;
+        if (!prop.proposal_id) {
+          result = await this._post("cocreate/draft", {
+            domain: "theme", patch: this._ephemeralThemePatch || prop.patch, actor: "user",
+            user_approved: true, base_rev: prop.base_rev,
           });
+        } else {
+          const decision = this._ephemeralThemePatch && action === "approve" ? "approve_softened" : action;
+          result = await this._post("cocreate/proposals/decide", {
+            proposal_id: prop.proposal_id, decision, expected_rev: prop.base_rev, base_rev: prop.base_rev,
+          });
+          if ((result.proposal && result.proposal.proposal_id !== prop.proposal_id) ||
+              !["approved", "rejected"].includes(result.decision)) {
+            throw new Error("未收到这份提案的处理结果，请刷新。");
+          }
         }
-      } else if (prop.proposal_id) {
-        await this._api.post("cocreate/proposals/decide", {
-          proposal_id: prop.proposal_id,
-          decision: "approve",
-          expected_rev: prop.base_rev,
-        });
-      }
-      this.exitTryOn({ restore: false });
-      this.app?.ui?.toast?.(`已采纳「${prop.title || "共创提案"}」并写入时光机账本`, "ok", 3200);
-      await this.refresh({ silent: true });
-    } catch (err) {
-      this.app?.ui?.toast?.(err?.message || "采纳提案失败", "warn");
-    }
-  }
-
-  async rejectActiveProposal() {
-    const prop = this.activeProposal;
-    if (!prop) {
-      this.exitTryOn({ restore: true });
-      return;
-    }
-    this.exitTryOn({ restore: true });
-    if (!prop.proposal_id) {
-      this.app?.ui?.toast?.("已取消试穿预览，原世界零改动", "info", 2400);
-      return;
-    }
-    try {
-      await this._api.post("cocreate/proposals/decide", {
-        proposal_id: prop.proposal_id,
-        decision: "reject",
-      });
-      this.app?.ui?.toast?.("已取消试穿预览，原世界零改动", "info", 2400);
-      await this.refresh({ silent: true });
-    } catch (err) {
-      this.app?.ui?.toast?.(err?.message || "取消提案失败", "warn");
+        if (prop !== this.activeProposal) return;
+        this.exitTryOn();
+        const outcome = result.decision === "rejected" ? "拒绝" : "采纳";
+        this.app.ui.toast((result.already_decided ? "其他窗口已" : "已") + outcome + "「" + prop.title + "」。");
+        await this.refresh({ silent: true });
+      }, "处理提案失败，请重试。");
+    } finally {
+      this._deciding = false;
+      for (const control of controls) control.disabled = false;
     }
   }
 
   handleSseEvent(type, payload) {
-    if (type === "cocreate_proposal_created" && payload?.proposal) {
-      this.enterTryOn(payload.proposal);
-      if (this.isOpen) this.refresh({ silent: true });
-      return;
+    const target = this.store.target;
+    if (payload?.world_id && payload.world_id !== target.world_id) return;
+    if (payload?.role_id && payload.role_id !== target.role_id) return;
+    if (type === "cocreate_proposal_decided" && this.activeProposal?.proposal_id &&
+        this.activeProposal.proposal_id === payload?.proposal_id && !this._deciding &&
+        ["approved", "rejected"].includes(payload.decision)) {
+      this.exitTryOn();
+      this.app.ui.toast(payload.decision === "approved" ? "其他窗口已采纳该提案。" : "其他窗口已拒绝该提案。");
     }
-    if (type === "cocreate_proposal_decided") {
-      if (this.activeProposal?.proposal_id === payload?.proposal_id) {
-        this.exitTryOn({ restore: payload?.decision !== "approved" });
-      }
-      this.refresh({ silent: true });
-      return;
-    }
-    if (type === "cocreate_scene_delta" || type === "cocreate_session_changed") {
-      this.refresh({ silent: true });
-      return;
+    if (["cocreate_proposal_created", "cocreate_proposal_decided", "cocreate_scene_delta", "cocreate_session_changed"].includes(type)) {
+      return this.refresh({ silent: true });
     }
     if (type === "cocreate_rule_fired" && Array.isArray(payload?.fired) && payload.fired.length) {
       const first = payload.fired[0];
@@ -542,7 +640,7 @@ export class CoCreateStudioController {
       const node = renderSafeWidgetNode(w, {
         onToggleCheck: (widgetId, itemId, done) =>
           this._runAction(async () => {
-            await this._api.post("cocreate/draft", {
+            await this._post("cocreate/draft", {
               domain: "widget",
               patch: { op: "toggle_checklist_item", widget_id: widgetId, item_id: itemId, done },
               actor: "user",
@@ -556,24 +654,36 @@ export class CoCreateStudioController {
 
   renderDrawer() {
     if (!this._drawerEl) return;
+    const ov = this.overview;
+    const key = JSON.stringify([this.store.target.world_id, this.activeTab]);
+    const previous = this._view;
+    if (previous) this._scroll.set(previous.key, previous.body.scrollTop);
+    if (previous && previous.key === key && this.activeTab === "l1" && ov && this._live) {
+      this._updateLiveTab(ov);
+      return;
+    }
+    if (previous?.key === key && this.activeTab !== "l1" && previous.overview === ov) return;
+    const focusInside = this._drawerEl.contains?.(document.activeElement);
     this._drawerEl.textContent = "";
-    const ov = this.overview || { rev: 1, state: {}, proposals: [], ledger: [], session_active: false };
-    const st = ov.state || {};
+    this._live = null;
+    const st = ov?.state || {};
 
     const head = el("div", "mc-cocreate-head");
-    head.appendChild(el("h3", "mc-cocreate-heading", `✨ 地图共创工作室 · rev.${ov.rev || 1}`));
+    this._heading = el("h3", "mc-cocreate-heading", "地图共创工作室" + (ov ? " · 版本 " + ov.rev : ""));
+    head.appendChild(this._heading);
     const closeBtn = el("button", "mc-cocreate-btn is-quiet", "✕");
     closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "关闭共创工作室");
     closeBtn.addEventListener("click", () => this.close());
     head.appendChild(closeBtn);
     this._drawerEl.appendChild(head);
 
     const tabs = el("div", "mc-cocreate-tabs");
     const tabDefs = [
-      ["l1", "L1 实时共创"],
-      ["l2", "L2 主题氛围"],
-      ["l3", "L3 积木机关"],
-      ["mcp", "MCP & 账本"],
+      ["l1", "一起布置"],
+      ["l2", "主题氛围"],
+      ["l3", "小组件"],
+      ["mcp", "变更记录"],
     ];
     for (const [id, label] of tabDefs) {
       const btn = el("button", `mc-cocreate-tab${this.activeTab === id ? " is-active" : ""}`, label);
@@ -581,92 +691,132 @@ export class CoCreateStudioController {
       btn.addEventListener("click", () => {
         this.activeTab = id;
         this.renderDrawer();
+        this._drawerEl.querySelector?.(".mc-cocreate-tab.is-active")?.focus();
       });
+      btn.setAttribute("aria-pressed", String(this.activeTab === id));
       tabs.appendChild(btn);
     }
     this._drawerEl.appendChild(tabs);
 
     const body = el("div", "mc-cocreate-body");
-    if (this.activeTab === "l1") this._renderTabL1(body, ov, st);
+    this._view = { key, overview: ov, body };
+    if (!ov) body.appendChild(el("p", "mc-hint", "正在载入当前世界…"));
+    else if (ov.scope === "group") body.appendChild(el("p", "mc-hint", "群展示仅提供公开主题。请在私人窗口中管理共创内容。"));
+    else if (this.activeTab === "l1") this._renderTabL1(body, ov);
     else if (this.activeTab === "l2") this._renderTabL2(body, st);
     else if (this.activeTab === "l3") this._renderTabL3(body, st);
     else this._renderTabMcpAndLedger(body, ov);
     this._drawerEl.appendChild(body);
+    body.scrollTop = this._scroll.get(key) || 0;
+    if (focusInside) closeBtn.focus?.();
   }
 
-  _renderTabL1(body, ov, st) {
-    // Active 5-minute live co-build session switch
-    const cardSession = el("div", "mc-cocreate-card");
-    const title = el("div", "mc-cocreate-card-title");
-    title.appendChild(el("span", "", "🤝 双人热协作模式"));
-    const pill = el(
-      "button",
-      `mc-cocreate-session-pill${ov.session_active ? " is-live" : ""}`,
-      ov.session_active ? "● 一起布置中（5 分钟）" : "✨ 开启「一起布置」"
-    );
+  _renderTabL1(body, ov) {
+    const session = el("div", "mc-cocreate-card");
+    const pill = el("button", "mc-cocreate-session-pill");
     pill.type = "button";
-    pill.addEventListener("click", () =>
-      this._runAction(async () => {
-        await this._api.post("cocreate/session", { active: !ov.session_active, ttl_seconds: 300 });
-        await this.refresh({ silent: true });
-      }, "切换双人热协作模式失败")
-    );
-    title.appendChild(pill);
-    cardSession.appendChild(title);
-    cardSession.appendChild(el("div", "mc-hint", "开启后 5 分钟内，你和伙伴可丝滑双向实时布置房间并彼此看见署名高亮。"));
-    body.appendChild(cardSession);
-
-    // Sticky notes wall
-    const cardNotes = el("div", "mc-cocreate-card");
-    cardNotes.appendChild(el("div", "mc-cocreate-card-title", `🗒️ 纸感便利贴墙（${(st.sticky_notes || []).length}）`));
+    pill.addEventListener("click", () => this._runAction(async () => {
+      const active = !this.overview.session_active;
+      const result = await this._post("cocreate/session", { active, ttl_seconds: 300 });
+      if (active !== result.active) throw new Error("尚未确认协作状态。");
+      await this.refresh();
+    }, "切换一起布置失败"));
+    session.appendChild(pill);
+    session.appendChild(el("div", "mc-hint", "开启后可与伙伴一起布置 5 分钟，期间仍需确认重大改动。"));
+    body.appendChild(session);
+    const pending = el("div", "mc-cocreate-card");
+    body.appendChild(pending);
+    const card = el("div", "mc-cocreate-card");
+    const title = el("div", "mc-cocreate-card-title");
+    card.appendChild(title);
     const row = el("div", "mc-cocreate-row");
-    const inp = el("input", "mc-cocreate-input");
-    inp.type = "text";
-    inp.placeholder = "留一张纸感小便签给 TA…";
-    const addBtn = el("button", "mc-cocreate-btn is-primary", "贴上");
-    addBtn.type = "button";
-    addBtn.addEventListener("click", () =>
-      this._runAction(async () => {
-        const txt = inp.value.trim();
-        if (!txt) return;
-        await this._api.post("cocreate/draft", {
-          domain: "sticky_note",
-          patch: { op: "add", text: txt, color_tone: "warm", anchor: "desk" },
-          actor: "user",
-        });
-        inp.value = "";
-        await this.refresh({ silent: true });
-      }, "贴上便利贴失败")
-    );
-    row.appendChild(inp);
-    row.appendChild(addBtn);
-    cardNotes.appendChild(row);
-
-    const grid = el("div", "mc-sticky-grid");
-    for (const note of (st.sticky_notes || []).slice(0, 8)) {
-      const box = el("div", "mc-sticky-item");
-      box.dataset.tone = note.color_tone || "warm";
-      box.appendChild(el("div", "mc-sticky-text", note.text || ""));
-      const meta = el("div", "mc-sticky-meta");
-      meta.appendChild(el("span", "", `${note.author === "bot" ? "TA" : "你"} · ${note.anchor || "桌角"}`));
-      const rm = el("button", "mc-cocreate-btn is-quiet", "撕下");
-      rm.type = "button";
-      rm.addEventListener("click", () =>
-        this._runAction(async () => {
-          await this._api.post("cocreate/draft", {
-            domain: "sticky_note",
-            patch: { op: "remove", note_id: note.note_id },
-            actor: "user",
-          });
-          await this.refresh({ silent: true });
-        }, "撕下便利贴失败")
-      );
-      meta.appendChild(rm);
-      box.appendChild(meta);
-      grid.appendChild(box);
+    const key = this.store.target.world_id;
+    let input = this._noteInputs.get(key);
+    if (!input) {
+      input = el("input", "mc-cocreate-input");
+      input.type = "text";
+      input.placeholder = "留一张便签…";
+      input.setAttribute("aria-label", "新便签");
+      this._noteInputs.set(key, input);
     }
-    cardNotes.appendChild(grid);
-    body.appendChild(cardNotes);
+    const add = el("button", "mc-cocreate-btn is-primary", "贴上");
+    add.type = "button";
+    add.addEventListener("click", () => this._runAction(async () => {
+      const text = input.value.trim();
+      if (!text || key !== this.store.target.world_id) return;
+      await this._post("cocreate/draft", { domain: "sticky_note", actor: "user",
+        patch: { op: "add", text, color_tone: "warm", anchor: "desk" } });
+      if (input.value.trim() === text) input.value = "";
+      await this.refresh();
+    }, "贴上便签失败"));
+    row.appendChild(input);
+    row.appendChild(add);
+    card.appendChild(row);
+    const grid = el("div", "mc-sticky-grid");
+    card.appendChild(grid);
+    body.appendChild(card);
+    this._live = { pill, pending, title, add, grid, notes: new Map() };
+    this._updateLiveTab(ov);
+  }
+
+  _updateLiveTab(ov) {
+    const { pill, pending, title, add, grid, notes } = this._live;
+    this._heading.textContent = "地图共创工作室 · 版本 " + ov.rev;
+    pill.disabled = add.disabled = !this._writable();
+    pill.className = "mc-cocreate-session-pill" + (ov.session_active ? " is-live" : "");
+    pill.textContent = ov.session_active ? "结束一起布置" : "开启一起布置";
+    const items = ov.proposals || [];
+    pending.hidden = !items.length;
+    const pendingKey = JSON.stringify(items.map(p => [p.proposal_id, p.base_rev, p.status]));
+    if (this._live.pendingKey !== pendingKey) {
+      this._live.pendingKey = pendingKey;
+      pending.textContent = "";
+      pending.appendChild(el("div", "mc-cocreate-card-title", "待处理提案 · " + items.length));
+      for (const proposal of items) {
+        const btn = el("button", "mc-cocreate-btn", "预览「" + proposal.title + "」");
+        btn.type = "button";
+        btn.addEventListener("click", () => {
+          if (btn.isConnected) this.enterTryOn(proposal);
+        });
+        pending.appendChild(btn);
+      }
+    }
+    const list = ov.state?.sticky_notes || [];
+    title.textContent = "便签墙 · " + list.length;
+    const ids = new Set(list.map(note => note.note_id));
+    for (const [id, row] of notes) {
+      if (ids.has(id)) continue;
+      row.box.remove();
+      notes.delete(id);
+    }
+    for (const note of list) {
+      const id = note.note_id;
+      let row = notes.get(id);
+      if (!row) {
+        const box = el("div", "mc-sticky-item");
+        const text = el("div", "mc-sticky-text");
+        const meta = el("div", "mc-sticky-meta");
+        const author = el("span");
+        const remove = el("button", "mc-cocreate-btn is-quiet", "撕下");
+        remove.type = "button";
+        remove.addEventListener("click", () => this._runAction(async () => {
+          if (!remove.isConnected) return;
+          await this._post("cocreate/draft", { domain: "sticky_note", actor: "user", patch: { op: "remove", note_id: id } });
+          await this.refresh();
+        }, "撕下便签失败"));
+        meta.appendChild(author);
+        meta.appendChild(remove);
+        box.appendChild(text);
+        box.appendChild(meta);
+        grid.appendChild(box);
+        row = { box, text, author, remove };
+        notes.set(id, row);
+      }
+      row.remove.disabled = !this._writable();
+      row.box.dataset.tone = note.color_tone || "warm";
+      if (row.text.textContent !== note.text) row.text.textContent = note.text || "";
+      row.author.textContent = note.author === "bot" ? "伙伴" : "你";
+    }
   }
 
   _renderTabL2(body, st) {
@@ -686,11 +836,14 @@ export class CoCreateStudioController {
       btn.type = "button";
       btn.addEventListener("click", () =>
         this._runAction(async () => {
-          const res = await this._api.post("cocreate/preview", { domain: "theme", patch });
+          const id = ++this._previewId;
+          const res = await this._post("cocreate/preview", { domain: "theme", patch });
+          if (id !== this._previewId || !this.isOpen || !btn.isConnected) return;
+          if (res.base_rev !== this.overview.rev) throw new Error("主题已更新，请重新选择。");
           this.enterTryOn({
             proposal_id: "",
             domain: "theme",
-            base_rev: this.overview?.rev || 1,
+            base_rev: res.base_rev,
             title: lbl,
             summary: (res?.diff_summary || []).join("；"),
             patch,
@@ -706,7 +859,7 @@ export class CoCreateStudioController {
     resetBtn.type = "button";
     resetBtn.addEventListener("click", () =>
       this._runAction(async () => {
-        await this._api.post("cocreate/draft", { domain: "theme", patch: { reset: true }, actor: "user" });
+        await this._post("cocreate/draft", { domain: "theme", patch: { reset: true }, actor: "user" });
         await this.refresh({ silent: true });
       }, "还原默认主题失败")
     );
@@ -714,36 +867,22 @@ export class CoCreateStudioController {
     cardTheme.appendChild(row);
     body.appendChild(cardTheme);
 
-    // MCBP2 blueprint card
-    const cardBp = el("div", "mc-cocreate-card");
-    cardBp.appendChild(el("div", "mc-cocreate-card-title", "📦 MCBP2 共创蓝图码（一键导出/导入）"));
-    const bpRow = el("div", "mc-cocreate-row");
-    const bpInput = el("input", "mc-cocreate-input");
-    bpInput.placeholder = "粘贴 MCBP2:... 蓝图码";
-    const expBtn = el("button", "mc-cocreate-btn", "导出蓝图");
-    expBtn.type = "button";
-    expBtn.addEventListener("click", () =>
-      this._runAction(async () => {
-        const res = await this._api.get("cocreate/blueprint/export");
-        bpInput.value = res?.blueprint || "";
-        this.app?.ui?.toast?.(`已生成 MCBP2 蓝图（${res?.length || 0} 字符）`, "ok", 2600);
-      }, "导出 MCBP2 蓝图失败")
-    );
-    const impBtn = el("button", "mc-cocreate-btn is-primary", "导入");
-    impBtn.type = "button";
-    impBtn.addEventListener("click", () =>
-      this._runAction(async () => {
-        if (!bpInput.value.trim()) return;
-        await this._api.post("cocreate/blueprint/import", { blueprint: bpInput.value.trim() });
-        this.app?.ui?.toast?.("已校验并导入 MCBP2 蓝图", "ok", 2600);
-        await this.refresh({ silent: true });
-      }, "导入 MCBP2 蓝图失败")
-    );
-    bpRow.appendChild(bpInput);
-    bpRow.appendChild(expBtn);
-    bpRow.appendChild(impBtn);
-    cardBp.appendChild(bpRow);
-    body.appendChild(cardBp);
+    const card = el("div", "mc-cocreate-card");
+    card.appendChild(el("div", "mc-cocreate-card-title", "📦 共创蓝图码"));
+    card.appendChild(el("p", "mc-hint", "分享前可以逐项检查内容。导入默认创建副本。"));
+    const controls = el("div", "mc-cocreate-row");
+    const overview = this.overview;
+    for (const importing of [false, true]) {
+      const button = el("button", "mc-cocreate-btn", importing ? "导入蓝图" : "分享蓝图");
+      button.type = "button";
+      button.addEventListener("click", () => {
+        if (!button.isConnected || this.overview !== overview) return;
+        reviewBlueprint({ app: this.app, api: this._api, overview, importing, onApplied: () => this.refresh() });
+      });
+      controls.appendChild(button);
+    }
+    card.appendChild(controls);
+    body.appendChild(card);
   }
 
   _renderTabL3(body, st) {
@@ -754,7 +893,7 @@ export class CoCreateStudioController {
     addPlant.type = "button";
     addPlant.addEventListener("click", () =>
       this._runAction(async () => {
-        await this._api.post("cocreate/draft", {
+        await this._post("cocreate/draft", {
           domain: "widget",
           patch: { op: "upsert", widget: { type: "desk_plant_pet", title: "窗台小绿植", config: { species: "monstera", name: "小龟背竹", stage: 2 } } },
           actor: "user",
@@ -766,7 +905,7 @@ export class CoCreateStudioController {
     addJar.type = "button";
     addJar.addEventListener("click", () =>
       this._runAction(async () => {
-        await this._api.post("cocreate/draft", {
+        await this._post("cocreate/draft", {
           domain: "widget",
           patch: { op: "upsert", widget: { type: "mood_weather_jar", title: "晴雨玻璃瓶", config: { caption: "收集每一份晴朗与细雨" } } },
           actor: "user",
@@ -784,7 +923,7 @@ export class CoCreateStudioController {
       rm.type = "button";
       rm.addEventListener("click", () =>
         this._runAction(async () => {
-          await this._api.post("cocreate/draft", { domain: "widget", patch: { op: "remove", widget_id: w.widget_id }, actor: "user" });
+          await this._post("cocreate/draft", { domain: "widget", patch: { op: "remove", widget_id: w.widget_id }, actor: "user" });
           await this.refresh({ silent: true });
         }, "移除小组件失败")
       );
@@ -802,7 +941,7 @@ export class CoCreateStudioController {
       tog.type = "button";
       tog.addEventListener("click", () =>
         this._runAction(async () => {
-          await this._api.post("cocreate/draft", { domain: "rule", patch: { op: "toggle", rule_id: r.rule_id, enabled: !r.enabled }, actor: "user" });
+          await this._post("cocreate/draft", { domain: "rule", patch: { op: "toggle", rule_id: r.rule_id, enabled: !r.enabled }, actor: "user" });
           await this.refresh({ silent: true });
         }, "切换温柔小机关状态失败")
       );
@@ -818,19 +957,31 @@ export class CoCreateStudioController {
   _renderTabMcpAndLedger(body, ov) {
     // Time-Machine Ledger
     const cardLed = el("div", "mc-cocreate-card");
-    cardLed.appendChild(el("div", "mc-cocreate-card-title", "🕰️ 全域时光机账本（一键无损回滚）"));
+    const target = this.store.target;
+    cardLed.appendChild(el("div", "mc-cocreate-card-title", (ov.world_name || "当前世界") + " · 共创版本 " + ov.rev));
+    if (!this._writable()) cardLed.appendChild(el("p", "mc-hint", "当前只能查看，更新地图服务后可恢复历史。"));
     for (const entry of (ov.ledger || []).slice(0, 10)) {
       const row = el("div", "mc-ledger-row");
       row.appendChild(el("span", "", `rev.${entry.rev} · ${entry.summary}`));
       const rb = el("button", "mc-cocreate-btn is-quiet", "回滚至此");
       rb.type = "button";
-      rb.addEventListener("click", () =>
-        this._runAction(async () => {
-          await this._api.post("cocreate/rollback", { target_rev: entry.rev });
-          this.app?.ui?.toast?.(`已无损回滚至 rev.${entry.rev}`, "ok", 2600);
-          await this.refresh({ silent: true });
-        }, "时光机回滚失败")
-      );
+      rb.disabled = !this._writable() || entry.rev === ov.rev;
+      rb.addEventListener("click", () => {
+        if (!rb.isConnected || !this._writable() || this.store.target !== target || this.overview !== ov) return;
+        const review = reviewDialog("恢复共创内容", target);
+        describe(review.fields, (ov.world_name || target.world_id) + " · 版本 " + ov.rev + " → 版本 " + entry.rev, "strong");
+        describe(review.fields, entry.summary || "所选变更");
+        describe(review.fields, "将恢复该版的主题、氛围、便签、组件、路线和规则，保留现有历史。");
+        review.next("确认恢复", async live => {
+          if (this.overview.rev !== ov.rev) throw new Error("当前版本已变化，请重新查看变更记录。");
+          const result = await this._post("cocreate/rollback", { target_rev: entry.rev, base_rev: ov.rev });
+          if (!live()) return;
+          if (result.restored_from_rev !== entry.rev || !(result.rev > ov.rev)) throw new Error("未收到有效恢复结果，请刷新。");
+          review.dialog.close();
+          this.app.ui.toast("已恢复版本 " + entry.rev + " 的内容，当前版本为 " + result.rev + "。");
+          await this.refresh();
+        }, "正在恢复…", true);
+      });
       row.appendChild(rb);
       cardLed.appendChild(row);
     }
@@ -847,7 +998,11 @@ export class CoCreateStudioController {
     btnMcp.type = "button";
     btnMcp.addEventListener("click", () =>
       this._runAction(async () => {
-        await this._api.updateSettings({ enable_mcp_server: !ov.mcp_enabled });
+        if (!this._writable() || this.store.target !== target || this.overview !== ov) return;
+        const res = await this._api.updateSettings({ ...target, enable_mcp_server: !ov.mcp_enabled,
+          base_settings_revision: this.store.state.config?.settings_revision });
+        if (target !== this.store.target) return;
+        if (res?.host_status === "pending") this.app.ui.toast("已在本机保存，宿主尚未确认。", "warn");
         await this.refresh({ silent: true });
       }, "切换对外 MCP 状态失败")
     );

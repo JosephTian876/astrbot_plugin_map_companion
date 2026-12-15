@@ -12,7 +12,7 @@
  * - 100% 沙盒 iframe 安全（零直接浏览器存储读写，完全兼容不透明源沙盒）。
  */
 
-import { store } from "./state-store.js";
+import { resolveUserFocusLatLng, store } from "./state-store.js";
 import { apiClient } from "./api-client.js";
 import { routeSseEventToApp } from "./sse-sync-client.js";
 import { mcIcon } from "./mc-icons.js";
@@ -40,9 +40,12 @@ function loadMobileSheetsRenderer() {
 }
 
 let _mapHudPromise = null;
-function loadMobileMapHud() {
+function loadMobileMapHud(retry = false) {
   if (!_mapHudPromise) {
-    _mapHudPromise = import("./mobile-map-hud.js?v=1.1.0").catch((err) => {
+    const pending = retry
+      ? import("./mobile-map-hud.js?v=1.1.0&retry=1")
+      : import("./mobile-map-hud.js?v=1.1.0");
+    _mapHudPromise = pending.catch((err) => {
       _mapHudPromise = null;
       throw err;
     });
@@ -241,24 +244,33 @@ export class MobileUxController {
     finish();
   }
 
-  _ensureMobileMapHud() {
+  _ensureMobileMapHud(retry = false) {
     if (this.mapHud || typeof document === "undefined" || !this.isMobileActive()) return;
-    loadMobileMapHud()
+    loadMobileMapHud(retry)
       .then((mod) => {
         if (this.mapHud || !this.isMobileActive()) return;
         this.mapHud = mod?.mountMobileMapHud?.(this) || null;
+        this._setHudFallback(!this.mapHud);
         this.mapHud?.syncChrome?.(store.state);
         this.app?.mapEngine?._offlineRecovery?.syncPillHost?.();
         this._syncScaleAndCompass();
         this._syncBottomChromeVisibility();
       })
-      .catch(() => {});
+      .catch(() => this._setHudFallback(!this.mapHud));
+  }
+
+  _setHudFallback(show) {
+    for (const id of ["mc-mobile-search-fallback", "btn-mobile-hud-retry"]) {
+      const el = document.getElementById(id);
+      if (el) el.hidden = !show;
+    }
   }
 
   _syncViewportClass() {
     const mobile = this.isMobileActive();
     document.documentElement.classList.toggle("mc-mobile-ui", mobile);
     if (mobile) this._ensureMobileMapHud();
+    this.app?.mapEngine?._offlineRecovery?.syncPillHost?.();
     if (!mobile && this._activeSheetType) this.closeSheet();
     if (!mobile) this.mapHud?.closeSearch?.();
     if (!mobile) this.mapHud?.setHudHidden?.(false);
@@ -335,7 +347,14 @@ export class MobileUxController {
         this.bridge.triggerHaptic("light");
         document.getElementById("btn-open-global-search")?.click();
       });
-      viewMap.appendChild(fb);
+      const retry = document.createElement("button");
+      retry.id = "btn-mobile-hud-retry";
+      retry.className = "mc-btn mc-btn-primary";
+      retry.type = "button";
+      retry.textContent = "重试加载地图工具";
+      retry.addEventListener("click", () => this._ensureMobileMapHud(true));
+      retry.hidden = fb.hidden = true;
+      viewMap.append(fb, retry);
     }
 
     if (!document.getElementById("mc-mobile-webgl-banner")) {
@@ -396,12 +415,11 @@ export class MobileUxController {
   _flyToDualCityOverview() {
     const state = store.state;
     const snap = state?.scene_snapshot;
-    const live = state?.scope === "group" ? null : state?.user_live_context || snap?.user_live_context;
-    const dArc = state?.scope === "group" ? null : snap?.distance_arc;
-    const rLat = Number(snap?.latitude);
-    const rLng = Number(snap?.longitude);
-    const uLat = live?.location?.available ? Number(live.location.lat) : Number(dArc?.user_lat);
-    const uLng = live?.location?.available ? Number(live.location.lng) : Number(dArc?.user_lng);
+    const focus = resolveUserFocusLatLng(state);
+    const rLat = snap?.latitude;
+    const rLng = snap?.longitude;
+    const uLat = focus?.lat;
+    const uLng = focus?.lng;
     const mlMap = this.app?.mapEngine?.mlMap;
 
     if (state?.mapSubView === "custom") this.app?.switchMapSubView?.("world");
@@ -449,17 +467,32 @@ export class MobileUxController {
     let lastY = 0;
     let lastTs = 0;
     let velocityY = 0;
-    const getPeekH = () => (window.innerHeight <= 500 ? 60 : 74);
+    const getPeekH = () => parseFloat(getComputedStyle(sheet).getPropertyValue("--mc-m-sheet-peek")) || 74;
+    const summary = document.getElementById("sheet-summary");
+    const body = document.getElementById("mobile-sheet-body");
 
     const applySnap = (snap) => {
       sheet.classList.remove("is-dragging");
       sheet.style.height = "";
       sheet.dataset.snap = snap;
+      summary?.setAttribute("aria-expanded", String(snap !== "peek"));
+      if (body) body.inert = snap === "peek";
       if (snap !== "peek") this.mapHud?.setHudHidden?.(false);
       if (this.app?.ui) this.app.ui._sheetSnap = snap;
       this._syncBottomChromeVisibility();
     };
 
+    // Pointer taps already settle through the drag handler. Allow accessibility
+    // services to issue an activation without generating a pointer sequence.
+    summary?.addEventListener("click", (ev) => {
+      if (ev.detail === 0) applySnap(sheet.dataset.snap === "peek" ? "full" : "peek");
+    });
+    summary?.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      applySnap(sheet.dataset.snap === "peek" ? "full" : "peek");
+    });
     handle.addEventListener(
       "pointerdown",
       (ev) => {
@@ -518,6 +551,7 @@ export class MobileUxController {
     if (!bar) return;
     const raised = sheet && !sheet.classList.contains("is-hidden") && sheet.dataset.snap !== "peek";
     bar.classList.toggle("is-sheet-raised", Boolean(raised));
+    bar.inert = Boolean(raised || this.mapHud?.isHudHidden);
   }
 
   _mountSceneMobileControls() {
@@ -682,7 +716,8 @@ export class MobileUxController {
     const getMid = (a, b) => ({ x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 });
 
     svgBox.addEventListener("pointerdown", (ev) => {
-      if (!this.isMobileActive() || svgEl.classList.contains("is-dragging-furn")) return;
+      if (!this.isMobileActive() || svgEl.classList.contains("is-dragging-furn") || svgEl._mcCalDrag ||
+          ev.target?.closest?.("[data-calibrate-room]")) return;
       if (ev.target?.closest?.("button, .mc-living-furn-popover, .mc-furn-mini-toolbar")) return;
       pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, startX: ev.clientX, startY: ev.clientY });
       if (pointers.size === 2) {
@@ -702,7 +737,7 @@ export class MobileUxController {
     });
 
     svgBox.addEventListener("pointermove", (ev) => {
-      if (!this.isMobileActive() || !pointers.has(ev.pointerId) || svgEl.classList.contains("is-dragging-furn")) return;
+      if (!this.isMobileActive() || !pointers.has(ev.pointerId) || svgEl._mcCalDrag || svgEl.classList.contains("is-dragging-furn")) return;
       const prev = pointers.get(ev.pointerId);
       pointers.set(ev.pointerId, { ...prev, x: ev.clientX, y: ev.clientY });
 
@@ -741,6 +776,7 @@ export class MobileUxController {
     };
     svgBox.addEventListener("pointerup", clearPtr);
     svgBox.addEventListener("pointercancel", clearPtr);
+    svgBox.addEventListener("lostpointercapture", clearPtr);
   }
 
   _mountSharedBottomSheet() {
@@ -946,7 +982,7 @@ export class MobileUxController {
     if (curView !== this._lastActiveView) {
       this._lastActiveView = curView;
       if (curView !== "map") {
-        this.mapHud?.closeSearch?.();
+        this.mapHud?.closeSearch?.({ restore: false });
         this.mapHud?.setHudHidden?.(false);
       }
       if (!this._suppressNextViewCallback) {
@@ -959,16 +995,12 @@ export class MobileUxController {
       if (document.documentElement.dataset.theme !== target) {
         document.documentElement.dataset.theme = target;
       }
-      if (state.config && state.config.ui_theme !== target) {
-        state.config.ui_theme = target;
-      }
     }
 
     this._bindMapEngineListeners();
     this.mapHud?.syncChrome?.(state);
 
-    const fallbackSearch = document.getElementById("mc-mobile-search-fallback");
-    if (fallbackSearch) fallbackSearch.hidden = true;
+    if (this.mapHud) this._setHudFallback(false);
 
     this._syncWebglNotice();
     this.syncMeasureBar();

@@ -8,6 +8,8 @@
  * - 100% 沙盒 iframe 安全，关闭弹窗自动回收 Blob URL 与 WebGL 上下文。
  */
 
+import { toggleQuickChat, closeQuickChat } from "./quick-chat-slot.js";
+import { store } from "./state-store.js";
 import { isImeEventGuarded } from "./ime-guard.js";
 import { resolveAppRelativeUrl } from "./api-client.js";
 
@@ -33,30 +35,27 @@ function decodeBase64ToBytes(b64) {
 
 export function ensurePannellumLoaded() {
   if (typeof window === "undefined" || typeof document === "undefined") return Promise.resolve(false);
-  if (window.pannellum && typeof window.pannellum.viewer === "function") return Promise.resolve(true);
   if (_pannellumLoadPromise) return _pannellumLoadPromise;
-
-  _pannellumLoadPromise = new Promise((resolve) => {
-    if (!document.getElementById("mc-vendor-pannellum-css")) {
-      const link = document.createElement("link");
-      link.id = "mc-vendor-pannellum-css";
-      link.rel = "stylesheet";
-      link.href = "./vendor/pannellum.css";
-      document.head.appendChild(link);
-    }
-    const existingScript = document.getElementById("mc-vendor-pannellum-js");
-    if (existingScript) {
-      resolve(Boolean(window.pannellum?.viewer));
-      return;
-    }
-    const script = document.createElement("script");
-    script.id = "mc-vendor-pannellum-js";
-    script.src = "./vendor/pannellum.js";
-    script.async = true;
-    script.onload = () => resolve(Boolean(window.pannellum?.viewer));
-    script.onerror = () => { _pannellumLoadPromise = null; resolve(false); };
-    document.head.appendChild(script);
+  const load = (id, tag, attrs) => new Promise(resolve => {
+    const prior = document.getElementById(id);
+    if (prior?.sheet || tag === "script" && window.pannellum?.viewer) return resolve(true);
+    prior?.remove();
+    const el = Object.assign(document.createElement(tag), { id, ...attrs });
+    const finish = ok => {
+      clearTimeout(timer);
+      el.onload = el.onerror = null;
+      if (!ok) el.remove();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), 10000);
+    el.onload = () => finish(tag !== "script" || Boolean(window.pannellum?.viewer));
+    el.onerror = () => finish(false);
+    document.head.appendChild(el);
   });
+  _pannellumLoadPromise = Promise.all([
+    load("mc-vendor-pannellum-css", "link", { rel: "stylesheet", href: "./vendor/pannellum.css" }),
+    load("mc-vendor-pannellum-js", "script", { async: true, src: "./vendor/pannellum.js" }),
+  ]).then(results => results.every(Boolean)).finally(() => { _pannellumLoadPromise = null; });
   return _pannellumLoadPromise;
 }
 
@@ -115,8 +114,8 @@ export async function resolveProxiedImageUrl(upstreamUrl, apiClient) {
         const blobUrl = URL.createObjectURL(blob);
         return { url: blobUrl, revoke: () => { try { URL.revokeObjectURL(blobUrl); } catch (_) {} } };
       }
-    } catch (_) { /* fall back to direct HTTPS when host not in proxy allowlist */ }
-    return { url: upstreamUrl, revoke: () => {} };
+    } catch (_) { /* Proxy failure leaves the media unavailable. */ }
+    return { url: "", revoke: () => {} };
   }
   try {
     const proxyEndpoint = resolveAppRelativeUrl(`api/tile-proxy?url=${encodeURIComponent(upstreamUrl)}`);
@@ -127,7 +126,7 @@ export async function resolveProxiedImageUrl(upstreamUrl, apiClient) {
       return { url: blobUrl, revoke: () => { try { URL.revokeObjectURL(blobUrl); } catch (_) {} } };
     }
   } catch (_) {}
-  return { url: upstreamUrl, revoke: () => {} };
+  return { url: "", revoke: () => {} };
 }
 
 // ==================== 3. Wikipedia / Wikimedia Commons 知识卡片客户端 ====================
@@ -434,15 +433,16 @@ export function normalizeKartaViewRows(doc, lat, lng) {
 export async function fetchClientStreetViewNearby({ lat, lng, radiusM = 500, apiClient = null } = {}) {
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return { found: false, items: [] };
   const rad = Math.max(100, Math.min(5000, Math.round(radiusM)));
-  const key = `${lat.toFixed(4)},${lng.toFixed(4)}|${rad}`;
+  const key = [lat.toFixed(6), lng.toFixed(6), rad].join("|");
   const cached = _svClientCache.get(key);
   if (cached && Date.now() < cached.exp) return cached.data;
 
-  let items = [];
+  let items = [], panoramaKnown = false, flatKnown = false;
   try {
     const panoUrl = `https://api.panoramax.xyz/api/search?place_position=${lng.toFixed(6)},${lat.toFixed(6)}&place_distance=0-${rad}&limit=12`;
     const doc = await fetchAllowlistedJson(panoUrl, apiClient);
     items = normalizePanoramaxFeatures(doc, lat, lng);
+    panoramaKnown = Array.isArray(doc?.features) && doc.features.length === 0;
   } catch (_) {}
 
   if (!items.length) {
@@ -452,11 +452,13 @@ export async function fetchClientStreetViewNearby({ lat, lng, radiusM = 500, api
       const kvUrl = `https://api.kartaview.org/2.0/photo/?bbTopLeft=${(lat + dLat).toFixed(6)},${(lng - dLng).toFixed(6)}&bbBottomRight=${(lat - dLat).toFixed(6)},${(lng + dLng).toFixed(6)}&ipp=8`;
       const doc = await fetchAllowlistedJson(kvUrl, apiClient);
       items = normalizeKartaViewRows(doc, lat, lng);
+      flatKnown = Array.isArray(doc?.result?.data) && doc.result.data.length === 0;
     } catch (_) {}
   }
 
   items.sort((a, b) => (a.is360 === b.is360 ? a.distanceM - b.distanceM : a.is360 ? -1 : 1));
   const result = { found: items.length > 0, items: items.slice(0, 6), radiusM: rad };
+  if (!items.length && !(panoramaKnown && flatKnown)) return { ...result, unavailable: true };
   _svClientCache.set(key, { exp: Date.now() + 15 * 60 * 1000, data: result });
   if (_svClientCache.size > 96) _svClientCache.delete(_svClientCache.keys().next().value);
   return result;
@@ -513,19 +515,23 @@ export function openPhotoLightbox(worldLayer, { src, title = "", attribution = "
 
 // ==================== 6. 零密钥 360° 交互街景弹窗（Pannellum WebGL + 平滑回退） ====================
 
+let closeCurrentStreetView = null;
+
 export function openStreetViewModal(
   worldLayer,
   { lat, lng, placeName = "", placeId = "", city = "", apiClient = null, onToast = null, onOpenQuickChat = null } = {}
 ) {
   if (!worldLayer || typeof document === "undefined") return null;
-  document.getElementById("ge-streetview-modal")?.remove();
+  closeCurrentStreetView?.();
+  const returnFocus = document.activeElement;
+  let imageSequence = 0;
 
   let activeViewer = null;
   let activeRevoke = () => {};
   let destroyed = false;
   let currentItems = [];
   let currentIdx = 0;
-  let qcHandle = null;
+  const chatTarget = store.target;
 
   const buildStreetViewChatContext = () => {
     const item = currentItems[currentIdx] || null;
@@ -548,11 +554,17 @@ export function openStreetViewModal(
       pitch: Number((Number.isFinite(rawPitch) ? rawPitch : 0).toFixed(1)),
       fov: Number((Number.isFinite(rawFov) ? rawFov : 100).toFixed(1)),
       provider: String(item?.providerLabel || ""),
+      image_id: String(item?.id || ""),
     };
   };
 
+  const destroyViewer = () => {
+    const viewer = activeViewer;
+    activeViewer = null;
+    try { viewer?.destroy?.(); } catch (_) {}
+  };
   const cleanupViewer = () => {
-    if (activeViewer) { try { activeViewer.destroy?.(); } catch (_) {} activeViewer = null; }
+    destroyViewer();
     try { activeRevoke(); } catch (_) {}
     activeRevoke = () => {};
   };
@@ -581,11 +593,19 @@ export function openStreetViewModal(
   closeBtn.type = "button"; closeBtn.className = "mc-ge-modal-close"; closeBtn.textContent = "✕";
   closeBtn.setAttribute("aria-label", "关闭街景窗口");
   const close = () => {
+    if (destroyed) return;
     destroyed = true;
+    closeCurrentStreetView = null;
+    unsubscribe();
+    imageSequence++;
+    closeQuickChat(qcSlot);
     cleanupViewer();
     window.removeEventListener("keydown", onEsc);
     overlay.remove();
+    if (returnFocus?.isConnected) returnFocus.focus?.({ preventScroll: true });
   };
+  closeCurrentStreetView = close;
+  const unsubscribe = store.subscribe(() => { if (store.target !== chatTarget) close(); });
   const onEsc = (ev) => { if (!isImeEventGuarded(ev) && ev.key === "Escape") close(); };
   closeBtn.addEventListener("click", close);
   window.addEventListener("keydown", onEsc);
@@ -608,10 +628,12 @@ export function openStreetViewModal(
   nextBtn.type = "button"; nextBtn.className = "mc-ge-sv-nav-btn"; nextBtn.textContent = "下一张 ▶"; nextBtn.disabled = true;
   const quickChatBtn = document.createElement("button");
   quickChatBtn.type = "button";
+  quickChatBtn.disabled = true;
   quickChatBtn.className = "mc-ge-sv-nav-btn mc-ge-sv-chat-btn";
   quickChatBtn.id = "btn-ge-sv-quick-chat";
   quickChatBtn.textContent = "💬 聊这处街景";
-  navWrap.append(prevBtn, counterEl, nextBtn, quickChatBtn);
+  navWrap.append(prevBtn, counterEl, nextBtn);
+  if (chatTarget.scope === "private") navWrap.appendChild(quickChatBtn);
 
   const attribEl = document.createElement("div");
   attribEl.className = "mc-ge-sv-attrib";
@@ -623,7 +645,8 @@ export function openStreetViewModal(
   qcSlot.id = "ge-sv-quick-chat-slot";
   qcSlot.hidden = true;
 
-  quickChatBtn.addEventListener("click", async () => {
+  quickChatBtn.addEventListener("click", () => {
+    if (destroyed || chatTarget !== store.target || chatTarget.scope !== "private" || !quickChatBtn.isConnected) return;
     const ctx = buildStreetViewChatContext();
     if (typeof onOpenQuickChat === "function" && onOpenQuickChat(ctx)) return;
     try {
@@ -633,20 +656,13 @@ export function openStreetViewModal(
         return;
       }
     } catch (_) {}
-    if (qcHandle && !qcSlot.hidden) {
-      qcHandle.destroy();
-      qcHandle = null;
-      return;
-    }
-    const mod = await import("./quick-chat-composer.js?v=1.1.0");
-    qcHandle = mod.mountInlineQuickChat(qcSlot, {
+    void toggleQuickChat(qcSlot, quickChatBtn, () => import("./quick-chat-composer.js?v=1.1.0"), {
       context: ctx,
       getContext: buildStreetViewChatContext,
       apiClient: apiClient || undefined,
       placeholder: `聊聊这处 360° 街景${placeName ? `（${placeName}）` : ""}…`,
       onToast,
     });
-    qcHandle?.focus?.();
   });
 
   modal.append(head, stage, qcSlot, footer);
@@ -654,7 +670,8 @@ export function openStreetViewModal(
   overlay.addEventListener("click", (ev) => { if (ev.target === overlay) close(); });
   worldLayer.appendChild(overlay);
 
-  const renderFlatFallback = (imgUrl, item) => {
+  closeBtn.focus({ preventScroll: true });
+  const renderFlatFallback = (imgUrl, item, current) => {
     stage.innerHTML = "";
     const frame = document.createElement("div");
     frame.className = "mc-ge-ambient-frame is-sv";
@@ -666,6 +683,19 @@ export function openStreetViewModal(
     if (safeCssUrl) bg.style.backgroundImage = `url("${safeCssUrl}")`;
     const img = document.createElement("img");
     img.className = "mc-ge-ambient-img";
+    const fail = () => {
+      if (!current()) return;
+      stage.innerHTML = "";
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "mc-ge-sv-nav-btn";
+      retry.textContent = "街景加载失败 · 重新加载";
+      retry.addEventListener("click", () => renderIndex(currentIdx));
+      stage.appendChild(retry);
+    };
+    if (!imgUrl) return fail();
+    img.onerror = fail;
+    img.onload = () => { if (current()) quickChatBtn.disabled = false; };
     img.src = imgUrl;
     img.alt = item.providerLabel || "开源街景照片";
     frame.append(bg, img);
@@ -674,6 +704,10 @@ export function openStreetViewModal(
 
   const renderIndex = async (idx) => {
     if (destroyed || !currentItems.length) return;
+    closeQuickChat(qcSlot);
+    const request = ++imageSequence;
+    const current = () => !destroyed && request === imageSequence && chatTarget === store.target;
+    quickChatBtn.disabled = true;
     currentIdx = ((idx % currentItems.length) + currentItems.length) % currentItems.length;
     const item = currentItems[currentIdx];
     cleanupViewer();
@@ -695,7 +729,7 @@ export function openStreetViewModal(
       item.is360 ? ensurePannellumLoaded() : Promise.resolve(false),
       resolveProxiedImageUrl(item.imageUrl, apiClient),
     ]);
-    if (destroyed) { resolved.revoke(); return; }
+    if (!current()) { resolved.revoke(); return; }
     activeRevoke = resolved.revoke;
 
     if (item.is360 && pannellumOk && window.pannellum?.viewer && resolved.url) {
@@ -718,13 +752,22 @@ export function openStreetViewModal(
           crossOrigin: "anonymous",
           strings: { loadingLabel: "正在渲染 360° 全景球面…", loadButtonLabel: "点击进入 360° 街景" },
         });
-        activeViewer.on?.("error", () => { if (!destroyed) renderFlatFallback(resolved.url, item); });
+        const viewer = activeViewer;
+        viewer.on?.("load", () => {
+          if (current() && viewer === activeViewer) quickChatBtn.disabled = false;
+        });
+        viewer.on?.("error", () => {
+          if (!current() || activeViewer !== viewer) return;
+          quickChatBtn.disabled = true;
+          destroyViewer();
+          renderFlatFallback(resolved.url, item, current);
+        });
         return;
       } catch (_) {
-        cleanupViewer();
+        destroyViewer();
       }
     }
-    renderFlatFallback(resolved.url || item.thumbUrl, item);
+    renderFlatFallback(resolved.url, item, current);
   };
 
   prevBtn.addEventListener("click", () => renderIndex(currentIdx - 1));
@@ -735,6 +778,17 @@ export function openStreetViewModal(
     const res = await fetchClientStreetViewNearby({ lat, lng, radiusM, apiClient });
     if (destroyed) return;
     currentItems = res.items || [];
+    if (res.unavailable) {
+      subEl.textContent = "街景服务暂时不可用";
+      stage.innerHTML = "";
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "mc-ge-sv-nav-btn";
+      retry.textContent = "重新查询附近街景";
+      retry.addEventListener("click", () => loadAtRadius(radiusM));
+      stage.appendChild(retry);
+      return;
+    }
     if (!currentItems.length) {
       subEl.textContent = `周边 ${radiusM} 米暂无开源街景采集记录`;
       counterEl.textContent = "0 / 0";

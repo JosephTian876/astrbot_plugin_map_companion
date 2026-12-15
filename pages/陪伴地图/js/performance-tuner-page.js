@@ -1,3 +1,4 @@
+import { panelFocus } from "./panel-focus.js";
 /**
  * 陪伴地图 v3.4.0 · 自适应性能调优面板 (Item #14 · 100% 对标陪伴小屋工艺)
  * ----------------------------------------------------------------------------
@@ -326,6 +327,7 @@ export class PerformanceTunerPage {
       pendingSwitchProfile: null,
     };
     this._clientHw = null;
+    this._version = 0;
     this._boundClick = null;
     this._boundInput = null;
     this._boundChange = null;
@@ -340,17 +342,7 @@ export class PerformanceTunerPage {
     return this._clientHw;
   }
 
-  async hydrateOnBoot() {
-    try {
-      const hw = await this._getClientHardware();
-      const data = await this.client.get("performance/tuning", hw);
-      this._ingestData(data);
-      applyClientPerformancePlan(data, this.app);
-      return data;
-    } catch (_) {
-      return null;
-    }
-  }
+  hydrateOnBoot() { return this.load({ boot: true }); }
 
   _ingestData(data) {
     if (!data || typeof data !== "object") return;
@@ -379,6 +371,8 @@ export class PerformanceTunerPage {
   }
 
   unmount() {
+    this._version++;
+    this._read = null;
     if (this.root && this._boundClick) {
       this.root.removeEventListener("click", this._boundClick);
       this.root.removeEventListener("input", this._boundInput);
@@ -387,20 +381,38 @@ export class PerformanceTunerPage {
     this.root = null;
   }
 
-  async load() {
+  load({ boot = false } = {}) {
+    if (this._read) return this._read;
+    if ((!this.root && !boot) || this.state.busy) return Promise.resolve(null);
+    const version = this._version;
     this.state.loading = !this.state.data;
     this.render();
-    try {
-      const hw = await this._getClientHardware();
-      const data = await this.client.get("performance/tuning", hw);
-      this._ingestData(data);
+    this._read = this._getClientHardware().then(hw => {
+      if (version === this._version) return this.client.get("performance/tuning", hw);
+    }).then(data => {
+      if (version !== this._version) return null;
+      if (!data?.profile) throw new Error("性能配置不完整，请重试。");
+      const dirty = this._isDirty() || this.state.pendingSwitchProfile;
+      if (dirty) {
+        this.state.data = data;
+        this.state.error = false;
+        this.state.message = "已保留待保存的微调。";
+      } else this._ingestData(data);
       applyClientPerformancePlan(data, this.app);
-    } catch (err) {
+      return data;
+    }).catch(error => {
+      if (version === this._version) {
+        this.state.error = true;
+        this.state.message = error?.message || "读取性能调优配置失败";
+      }
+      return null;
+    }).finally(() => {
+      if (version !== this._version) return;
+      this._read = null;
       this.state.loading = false;
-      this.state.error = true;
-      this.state.message = err?.message || "读取性能调优配置失败";
-    }
-    this.render();
+      this.render();
+    });
+    return this._read;
   }
 
   _baselineFor(profileId) {
@@ -439,6 +451,8 @@ export class PerformanceTunerPage {
 
   async save() {
     if (this.state.busy || !this.state.data) return;
+    this._version++;
+    this._read = null;
     this.state.busy = true;
     this.state.message = "";
     this.render();
@@ -454,11 +468,12 @@ export class PerformanceTunerPage {
       });
       this._ingestData(data);
       applyClientPerformancePlan(data, this.app);
+      this.state.message = data.clamped_fields?.length ? "设置已保存，部分参数已按设备能力调整。" : "性能设置已保存。";
       if (data?.render_tier && this.app?.switchRenderTier) {
-        this.app.switchRenderTier(data.render_tier, { persistLocal: true });
+        try { await this.app.switchRenderTier(data.render_tier, { persistLocal: true }); }
+        catch (_) { this.state.message = "设置已保存，地图档位未切换，请重新打开地图。"; }
       }
-      this.state.message = "性能配置已保存并立即热生效。";
-      this.app?.ui?.toast?.("⚡ 性能调优配置已热生效");
+      this.app?.ui?.toast?.(this.state.message);
     } catch (err) {
       this.state.error = true;
       this.state.message = err?.message || "保存性能配置失败";
@@ -470,6 +485,8 @@ export class PerformanceTunerPage {
 
   async resetFieldServer(fieldKey = "") {
     if (this.state.busy) return;
+    this._version++;
+    this._read = null;
     this.state.busy = true;
     this.render();
     try {
@@ -560,8 +577,15 @@ export class PerformanceTunerPage {
       return;
     }
     if (target.hasAttribute("data-tuning-adv-toggle")) {
-      this.state.advancedOpen = !this.state.advancedOpen;
-      this.render();
+      const open = this.state.advancedOpen = !this.state.advancedOpen;
+      const panel = target.closest(".mc-tuning-advanced-panel");
+      const body = panel.querySelector(".mc-tuning-advanced-collapse");
+      if (!open) target.focus({ preventScroll: true });
+      panel.classList.toggle("is-open", open);
+      body.inert = !open;
+      body.setAttribute("aria-hidden", String(!open));
+      target.setAttribute("aria-expanded", String(open));
+      target.lastElementChild.textContent = this._advancedLabel();
       return;
     }
     const enumKey = target.getAttribute("data-tuning-enum-key");
@@ -597,21 +621,30 @@ export class PerformanceTunerPage {
     }
     if (target.hasAttribute("data-tuning-fps-toggle")) {
       this.state.draftShowFps = !this.state.draftShowFps;
-      this.app?.fpsHud?.setVisible?.(this.state.draftShowFps);
       this.render();
     }
   }
 
+  _advancedLabel() {
+    const data = this.state.data;
+    return (this.state.advancedOpen ? "收起" : "展开") + "高级性能微调（" +
+      (data.groups?.length || 0) + " 组 · " + (data.fields?.length || 0) + " 项）";
+  }
+
   _handleInput(ev) {
+    if (this.state.busy) return;
     const el = ev.target;
     const key = el?.getAttribute?.("data-tuning-range");
     if (!key) return;
     this._setFieldDraft(key, el.value);
     const numEl = this.root?.querySelector?.(`[data-tuning-number="${key}"]`);
     if (numEl) numEl.value = el.value;
+    const save = this.root?.querySelector?.("[data-tuning-save]");
+    if (save) save.disabled = !this._isDirty();
   }
 
   _handleChange(ev) {
+    if (this.state.busy) return;
     const el = ev.target;
     if (!el) return;
     const numKey = el.getAttribute?.("data-tuning-number") || el.getAttribute?.("data-tuning-range");
@@ -717,11 +750,12 @@ export class PerformanceTunerPage {
       cli.gpu_tier_label || ""
     );
     const gpuText = formatClientGpuName(rawGpuRenderer) || gpuTierLabel || "未识别";
-    const activeBadge = ovCount > 0
-      ? `基于「${this._profileLabel(this.state.draftProfile)}」· 已微调 ${ovCount} 项`
-      : this.state.draftProfile === "auto"
-        ? `当前生效：自动推荐（${hw.recommended_profile_label || this._profileLabel(hw.recommended_profile)}）`
-        : `当前生效：${this._profileLabel(this.state.draftProfile)}`;
+    const active = d.profile === "auto"
+      ? "自动推荐（" + (hw.recommended_profile_label || this._profileLabel(hw.recommended_profile)) + "）"
+      : this._profileLabel(d.profile);
+    const activeBadge = "当前生效 · " + active +
+      (dirty ? " ｜ 待保存 · " + this._profileLabel(this.state.draftProfile) : "") +
+      (ovCount ? " · 已微调 " + ovCount + " 项" : "");
 
     const clampBanner = clamped.length
       ? `<div class="mc-tuning-clamp-banner" role="status">
@@ -778,6 +812,7 @@ export class PerformanceTunerPage {
       </section>`;
     }).join("");
 
+    const restoreFocus = panelFocus(this.root);
     this.root.innerHTML = `<div class="mc-tuning-dashboard">
       <div class="mc-tuning-hero">
         <div class="mc-tuning-hero-top">
@@ -834,13 +869,13 @@ export class PerformanceTunerPage {
         <div class="mc-tuning-advanced-header">
           <button type="button" class="mc-tuning-advanced-toggle" data-tuning-adv-toggle aria-expanded="${this.state.advancedOpen}">
             <span class="mc-tuning-chevron">▶</span>
-            <span>展开高级性能微调（3 组 · ${(d.fields || []).length} 项热生效参数）</span>
+            <span>${escHtml(this._advancedLabel())}</span>
           </button>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
             ${ovCount > 0 ? `<button type="button" class="mc-tuning-reset-link" data-tuning-reset-all>全部恢复档位默认（${ovCount}）</button>` : `<span class="mc-hint">当前全部跟随档位基线</span>`}
           </div>
         </div>
-        <div class="mc-tuning-advanced-collapse">
+        <div class="mc-tuning-advanced-collapse"${this.state.advancedOpen ? "" : " inert aria-hidden=\"true\""}>
           <div class="mc-tuning-advanced-inner">
             <div class="mc-tuning-advanced-body">${groupsHtml}</div>
           </div>
@@ -856,5 +891,6 @@ export class PerformanceTunerPage {
         </div>
       </div>
     </div>`;
+    restoreFocus();
   }
 }

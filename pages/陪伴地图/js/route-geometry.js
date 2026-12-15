@@ -9,6 +9,8 @@
  *    `bearingToCompassArrow` / `buildTetherGreatCircleCoords` / `computeStreetTetherBadge`).
  */
 
+import { companionPoint, locationPair, validNumber } from "./transit-progress.js";
+
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 const EARTH_RADIUS_KM = 6371.0088;
@@ -124,33 +126,61 @@ export function buildTetherGreatCircleCoords(fromLat, fromLng, toLat, toLng, gre
 /**
  * 将后端 `[lat, lng]`（或 `{lat, lng}`）路径点数组规范化为 GeoJSON `[lng, lat]` 坐标列。
  */
+const distanceTables = new WeakMap();
+const normalizedRoutes = new WeakMap();
+
+function rawCoordinate(point, axis) {
+  const value = Array.isArray(point) ? point[axis] :
+    axis === 0 ? point?.lat ?? point?.latitude : point?.lng ?? point?.longitude;
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return NaN;
+  return Number(value);
+}
+
+function unchanged(points, previous) {
+  if (!previous || previous.length !== points.length * 2) return false;
+  for (let i = 0; i < points.length; i++) {
+    if (previous[i * 2] !== rawCoordinate(points[i], 0) ||
+        previous[i * 2 + 1] !== rawCoordinate(points[i], 1)) return false;
+  }
+  return true;
+}
+
+export function longitudeAt(a, b, t) {
+  if (t === 0 || t === 1) return t === 0 ? a : b;
+  const delta = b - a;
+  if (Math.abs(delta) <= 180) return a + delta * t;
+  const x = a + (delta > 0 ? delta - 360 : delta + 360) * t;
+  return x < -180 ? x + 360 : x > 180 ? x - 360 : x;
+}
+
 export function normalizeWaypointsLngLat(waypoints) {
   if (!Array.isArray(waypoints) || waypoints.length < 2) return [];
+  const cached = normalizedRoutes.get(waypoints);
+  if (unchanged(waypoints, cached?.snapshot)) return cached.route;
   const out = [];
-  for (const raw of waypoints) {
-    let lat = NaN;
-    let lng = NaN;
-    if (Array.isArray(raw) && raw.length >= 2) {
-      lat = Number(raw[0]);
-      lng = Number(raw[1]);
-    } else if (raw && typeof raw === "object") {
-      lat = Number(raw.lat ?? raw.latitude);
-      lng = Number(raw.lng ?? raw.longitude);
-    }
+  const snapshot = new Float64Array(waypoints.length * 2);
+  for (let i = 0; i < waypoints.length; i++) {
+    const lat = snapshot[i * 2] = rawCoordinate(waypoints[i], 0);
+    const lng = snapshot[i * 2 + 1] = rawCoordinate(waypoints[i], 1);
     if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
       continue;
     }
     const prev = out[out.length - 1];
     if (prev && Math.abs(prev[0] - lng) < 1e-7 && Math.abs(prev[1] - lat) < 1e-7) continue;
-    out.push([Number(lng.toFixed(6)), Number(lat.toFixed(6))]);
+    out.push(Object.freeze([Number(lng.toFixed(6)), Number(lat.toFixed(6))]));
   }
-  return out.length >= 2 ? out : [];
+  // A newly routed path owns a new array, even if its edge ID is unchanged.
+  if (out.length < 2) return [];
+  distanceTables.set(out, Object.freeze(computeCumulativeDistancesKm(out)));
+  normalizedRoutes.set(waypoints, { snapshot, route: out });
+  return Object.freeze(out);
 }
 
 /**
  * 计算折线各顶点的累积测地公里数。
  */
 export function computeCumulativeDistancesKm(coordsLngLat) {
+  if (distanceTables.has(coordsLngLat)) return distanceTables.get(coordsLngLat);
   const n = Array.isArray(coordsLngLat) ? coordsLngLat.length : 0;
   if (n === 0) return [];
   const cum = new Array(n);
@@ -177,7 +207,12 @@ export function samplePolylineAlong(coordsLngLat, progress = 0) {
   if (totalKm <= 1e-9) {
     segIdx = Math.min(coordsLngLat.length - 2, Math.floor(t * (coordsLngLat.length - 1)));
   } else {
-    while (segIdx < coordsLngLat.length - 2 && cum[segIdx + 1] < targetKm) segIdx += 1;
+    let high = coordsLngLat.length - 1;
+    while (segIdx + 1 < high) {
+      const mid = (segIdx + high) >> 1;
+      if (cum[mid] < targetKm) segIdx = mid;
+      else high = mid;
+    }
   }
 
   const a = coordsLngLat[segIdx];
@@ -185,7 +220,7 @@ export function samplePolylineAlong(coordsLngLat, progress = 0) {
   const segLen = Math.max(1e-9, cum[segIdx + 1] - cum[segIdx]);
   const localT = totalKm <= 1e-9 ? t : clamp((targetKm - cum[segIdx]) / segLen, 0, 1);
 
-  const lng = a[0] + (b[0] - a[0]) * localT;
+  const lng = longitudeAt(a[0], b[0], localT);
   const lat = a[1] + (b[1] - a[1]) * localT;
   const bearingDeg = computeInitialBearingDeg(a[1], a[0], b[1], b[0]);
   const [mx0, my0] = lngLatToMerc01(a[0], a[1]);
@@ -358,6 +393,7 @@ export function computeGroundPolylineVehiclePose(
 /**
  * 同步地面/铁路通勤的「已走过实线发光段」与「前方虚线预览段」GeoJSON 数据源。
  */
+const sentRoutes = new WeakMap();
 export function syncGroundTransitSplitSources(mapRef, vehicles = [], poses = []) {
   if (!mapRef || !Array.isArray(vehicles) || !vehicles.length) return;
   const idx = vehicles.findIndex(
@@ -365,15 +401,24 @@ export function syncGroundTransitSplitSources(mapRef, vehicles = [], poses = [])
   );
   if (idx < 0 || !poses[idx]) return;
   const gv = vehicles[idx];
-  const split = splitPolylineByProgress(gv.waypointsLngLat, poses[idx].progress);
-  mapRef.getSource?.("mc-transit-traversed")?.setData?.({
+  const traversed = mapRef.getSource?.("mc-transit-traversed");
+  const remaining = mapRef.getSource?.("mc-transit-remaining");
+  const prev = sentRoutes.get(mapRef);
+  const progress = poses[idx].progress;
+  if (prev && prev.traversed === traversed && prev.remaining === remaining &&
+      prev.route === gv.waypointsLngLat && prev.progress === progress && prev.mode === gv.mode) return;
+  const split = splitPolylineByProgress(gv.waypointsLngLat, progress);
+  traversed?.setData?.({
     type: "FeatureCollection",
     features: split.traversed.length >= 2 ? [{ type: "Feature", properties: { mode: gv.mode }, geometry: { type: "LineString", coordinates: split.traversed } }] : [],
   });
-  mapRef.getSource?.("mc-transit-remaining")?.setData?.({
+  remaining?.setData?.({
     type: "FeatureCollection",
     features: split.remaining.length >= 2 ? [{ type: "Feature", properties: { mode: gv.mode }, geometry: { type: "LineString", coordinates: split.remaining } }] : [],
   });
+  if (distanceTables.has(gv.waypointsLngLat)) {
+    sentRoutes.set(mapRef, { traversed, remaining, route: gv.waypointsLngLat, progress, mode: gv.mode });
+  } else sentRoutes.delete(mapRef);
 }
 
 // ==================== 按需导航路线过滤、纯净轨迹门控与方向箭头 ====================
@@ -417,9 +462,51 @@ const NAV_MODE_LABELS = Object.freeze({
  */
 export function isCompanionTravelling(snap) {
   if (!snap || typeof snap !== "object") return false;
-  if (snap.transit && snap.transit.active !== false) return true;
+  if (snap.transit?.active === false || validNumber(snap.transit?.progress) && snap.transit.progress >= 1) return false;
+  if (snap.transit) return true;
   const status = String(snap.status || "").trim().toLowerCase();
   return status === "commuting" || status === "in_transit";
+}
+
+// A temporary route belongs to this journey only. Keep it out of the editable edges.
+export function activeRoute(state) {
+  const snap = state?.scene_snapshot;
+  const trip = snap?.transit;
+  if (!trip || !isCompanionTravelling(snap) || state.showTrails === false || trip.geographic === false) return null;
+  const multi = trip.legs?.length > 1;
+  const leg = trip.legs?.[trip.active_leg_index];
+  if (multi && !leg) return null;
+  const mode = trip.active_leg_mode || leg?.mode || trip.mode;
+  const progress = multi ? trip.active_leg_progress : trip.progress;
+  const matches = (state.edges || []).filter(edge => isEdgeOnDemandVisible(edge, { snap }).isActiveTransit);
+  const preset = matches.length === 1 ? matches[0] : null;
+  const waypoints = multi ? leg.waypoints : trip.waypoints?.length >= 2 ? trip.waypoints :
+    leg?.waypoints?.length >= 2 ? leg.waypoints : preset?.waypoints;
+  const coords = normalizeWaypointsLngLat(waypoints);
+  const byId = id => state.places?.find(place => id && place.place_id === id);
+  const origin = multi ? null : byId(trip.from_place_id);
+  const dest = multi ? null : byId(trip.to_place_id);
+  const start = coords[0], end = coords.at(-1);
+  const from = start ? locationPair(start[1], start[0]) : locationPair(origin?.lat, origin?.lng);
+  const to = end ? locationPair(end[1], end[0]) : locationPair(dest?.lat, dest?.lng);
+  if (!from || !to) return null;
+  return {
+    ...trip, edge_id: trip.edge_id || preset?.edge_id || "", mode, waypoints, coords, from, to, multi,
+    progress: validNumber(progress) && progress >= 0 && progress <= 1 ? Number(progress) : null,
+    started_at: multi ? null : trip.started_at, eta_at: multi ? null : trip.eta_at,
+  };
+}
+
+export function visibleRoutes(state, options) {
+  const current = activeRoute(state);
+  const entries = [];
+  if (state?.showTrails === false) return entries;
+  for (const edge of state?.edges || []) {
+    const vis = isEdgeOnDemandVisible(edge, options);
+    if (vis.visible && !vis.isActiveTransit) entries.push({ edge, vis });
+  }
+  if (current) entries.push({ edge: current, vis: { highlighted: true, isActiveTransit: true } });
+  return entries;
 }
 
 /**
@@ -455,14 +542,10 @@ export function isEdgeOnDemandVisible(
   const trEdgeId = String(tr?.edge_id || "");
   const trFrom = String(tr?.from_place_id || "");
   const trTo = String(tr?.to_place_id || "");
-  const matchesActiveTransit = Boolean(
-    isTrav &&
-      tr &&
-      ((trEdgeId && edgeId && trEdgeId === edgeId) ||
-        (trFrom &&
-          trTo &&
-          ((fromId === trFrom && toId === trTo) || (fromId === trTo && toId === trFrom))))
-  );
+  const sameMode = !tr?.mode || !edge.mode || tr.mode === edge.mode;
+  const sameEnds = trFrom && trTo && fromId === trFrom && toId === trTo;
+  const matchesActiveTransit = Boolean(isTrav && tr &&
+    (trEdgeId ? trEdgeId === edgeId : sameEnds && sameMode));
 
   const visible = matchesHover || matchesSelect || matchesActiveTransit;
   return {
@@ -486,11 +569,55 @@ export function isDistanceArcVisible({ hoveredRouteKey = null, snap = null, trav
 /**
  * 主人手机实时轨迹是否处于真实出行态（静息/居家漂移严格过滤）。
  */
+export function extractOwnerUserTravel(state) {
+  if (!state || state.scope === "group" || state.scope_kind === "group") return null;
+  const devCtx = state.user_device_context || null;
+  const liveCtx = state.user_live_context || state.scene_snapshot?.user_live_context || null;
+  if (devCtx?.scope_kind === "group" || liveCtx?.scope_kind === "group") return null;
+  const ctx = liveCtx?.travel ? liveCtx : devCtx || liveCtx;
+  const base = ctx?.travel;
+  if (!ctx || state.deviceSyncPending || ctx.available === false || ctx.sharing_enabled === false ||
+      ctx.location?.freshness === "revoked" || base?.cancelled || base?.canceled) return null;
+  const end = Number(ctx.location?.retained_until ?? ctx.location?.expires_at);
+  if (Number.isFinite(end) && end > 0 && end <= Date.now() / 1000) return null;
+  const flightArc = base?.flight_arc || ctx?.flight_arc || null;
+  const userTrail = base?.user_trail || ctx?.user_trail || null;
+  const tripPlan = base?.trip_plan || ctx?.trip_plan || null;
+  if (!base && !flightArc && !userTrail && !tripPlan) return null;
+  const ids = new Set([base?.plan_id, flightArc?.plan_id, tripPlan?.plan_id].filter(Boolean));
+  if (ids.size > 1 || flightArc?.active === false || !isOwnerUserTravelling({ ...base, trip_plan: tripPlan })) return null;
+  return {
+    ...(base || {}),
+    flight_arc: flightArc,
+    user_trail: userTrail,
+    trip_plan: tripPlan,
+  };
+}
+
+export function ownerVehicle(state) {
+  const travel = extractOwnerUserTravel(state);
+  const arc = travel?.flight_arc;
+  if (!arc) return null;
+  const from = locationPair(arc.from_lat ?? arc.origin_lat, arc.from_lng ?? arc.origin_lng);
+  const to = locationPair(arc.to_lat ?? arc.dest_lat, arc.to_lng ?? arc.dest_lng);
+  const progress = arc.progress ?? travel.progress;
+  if (!from || !to || !validNumber(progress) || progress < 0 || progress >= 1) return null;
+  return {
+    id: "owner:active_transit", mode: arc.mode || travel.mode || "flight",
+    fromLat: from.lat, fromLng: from.lng, toLat: to.lat, toLng: to.lng,
+    progress: Number(progress), startedAt: arc.started_at || travel.started_at,
+    etaAt: arc.eta_at || travel.eta_at, paused: travel.paused, active: true, isUser: true,
+  };
+}
+
 export function isOwnerUserTravelling(travel) {
   if (!travel || typeof travel !== "object") return false;
   const phase = String(travel.current_phase || travel.phase || "").trim().toLowerCase();
-  if (OWNER_ACTIVE_TRAVEL_PHASES.has(phase)) return true;
   const planStatus = String(travel.trip_plan?.status || "").trim().toLowerCase();
+  const ended = new Set(["cancelled", "canceled", "completed", "ended", "expired", "revoked", "arrived", "stopped"]);
+  if (travel.active === false || travel.trip_plan?.active === false || OWNER_IDLE_PHASES.has(phase) ||
+      [phase, planStatus, travel.status].some(value => ended.has(value))) return false;
+  if (OWNER_ACTIVE_TRAVEL_PHASES.has(phase)) return true;
   if (planStatus === "boarding" || planStatus === "in_transit") return true;
   const motion = String(travel.motion_state || "").trim().toLowerCase();
   if (travel.active === true && motion !== "stationary" && motion !== "idle") return true;
@@ -567,7 +694,7 @@ export function buildActiveRouteNavPillData(state, { hoveredRouteKey = null, pla
 
   if (travelling && snap?.transit) {
     const tr = snap.transit;
-    const modeKey = String(tr.mode || "walk").trim().toLowerCase();
+    const modeKey = String(tr.active_leg_mode || tr.mode || "walk").trim().toLowerCase();
     const modeLabel = NAV_MODE_LABELS[modeKey] || "通行";
     const fromPlace = pMap.get(tr.from_place_id);
     const toPlace = pMap.get(tr.to_place_id);
@@ -580,15 +707,15 @@ export function buildActiveRouteNavPillData(state, { hoveredRouteKey = null, pla
         ? Math.max(1, Math.round(totalMin * (1 - progress)))
         : null;
     const etaText = String(tr.eta_label || "").trim() || (remMinRaw !== null ? `约 ${remMinRaw} 分钟` : `${Math.round(progress * 100)}%`);
-    const curLat = Number(tr.current_lat ?? snap.latitude ?? fromPlace?.lat);
-    const curLng = Number(tr.current_lng ?? snap.longitude ?? fromPlace?.lng);
-    const toLat = Number(tr.to_lat ?? toPlace?.lat);
-    const toLng = Number(tr.to_lng ?? toPlace?.lng);
+    const current = companionPoint(snap) || locationPair(fromPlace?.lat, fromPlace?.lng);
+    const destination = locationPair(tr.to_lat, tr.to_lng) || locationPair(toPlace?.lat, toPlace?.lng);
+    const { lat: curLat, lng: curLng } = current || {};
+    const { lat: toLat, lng: toLng } = destination || {};
     const arrow =
       [curLat, curLng, toLat, toLng].every(Number.isFinite)
         ? bearingToCompassArrow(computeInitialBearingDeg(curLat, curLng, toLat, toLng), 0)
         : "→";
-    const distKm = Number.isFinite(Number(tr.distance_km))
+    const distKm = validNumber(tr.distance_km)
       ? Number(tr.distance_km)
       : [curLat, curLng, toLat, toLng].every(Number.isFinite)
         ? haversineKmGeo(curLat, curLng, toLat, toLng)
@@ -607,7 +734,7 @@ export function buildActiveRouteNavPillData(state, { hoveredRouteKey = null, pla
       modeLabel,
       arrow,
       title: `${arrow} 前往 ${destName}`,
-      meta: [modeLabel, etaText, distText].filter(Boolean).join(" · "),
+      meta: [modeLabel, etaText, distText, activeRoute(state) ? "" : "估算"].filter(Boolean).join(" · "),
       progressPct: Math.round(progress * 100),
       targetLat: Number.isFinite(toLat) ? toLat : null,
       targetLng: Number.isFinite(toLng) ? toLng : null,
@@ -668,7 +795,7 @@ export function buildActiveRouteNavPillData(state, { hoveredRouteKey = null, pla
     title: `${arrow} ${destName}`,
     meta: [modeLabel, durText, distText].filter(Boolean).join(" · "),
     progressPct: null,
-    targetLat: Number.isFinite(Number(dest.lat)) ? Number(dest.lat) : null,
-    targetLng: Number.isFinite(Number(dest.lng)) ? Number(dest.lng) : null,
+    targetLat: locationPair(dest.lat, dest.lng)?.lat ?? null,
+    targetLng: locationPair(dest.lat, dest.lng)?.lng ?? null,
   };
 }

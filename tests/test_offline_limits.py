@@ -429,3 +429,62 @@ async def test_same_city_id_distinct_regions_sources_options_and_ocean(
         assert job["status"] == "completed"
         assert job["tiles_empty"] == 1 and job["tiles_failed"] == 0
     assert all(pack["tile_count"] == 1 for pack in manager.list_installed_packs())
+
+
+@pytest.mark.asyncio
+async def test_explicit_source_or_local_globe(manager, monkeypatch):
+    plan = {k: v for k, v in REGION.items() if k != "source_url"}
+    assert manager.list_status()["download_configured"] is False
+    with pytest.raises(ValueError, match="授权离线图源"):
+        manager.start_download(plan)
+    assert not manager._tasks and not manager._jobs
+    manager.config["offline_tile_source"] = SOURCE
+    assert manager.list_status()["download_configured"] is True
+
+    async def tile(url, **kwargs):
+        assert url.startswith("http://127.0.0.1:12344/tiles/")
+        return 200, b"local", ""
+
+    monkeypatch.setattr(packs, "http_get_bytes", tile)
+    jid = manager.start_download(plan)["job_id"]
+    await manager._tasks[jid]
+    assert manager._jobs[jid]["status"] == "completed"
+    style = manager.build_offline_maplibre_style(tile_base_url="mcbridge://")
+    assert style["glyphs"].startswith("mcbridge://offline-glyphs/")
+    tiles = style["sources"]["offline-pack-0"]["tiles"]
+    assert tiles[0].startswith("mcbridge://offline-tiles/") and "?v=" in tiles[0]
+
+
+@pytest.mark.parametrize("base", ["/api/", "mcbridge://"])
+@pytest.mark.asyncio
+async def test_street_globe_buildings_use_local_versioned_tiles(manager, base, monkeypatch):
+    gateway = GeoGateway(manager.storage, {})
+    try:
+        for mode in ["satellite", "night", "classic", "sentinel2", "vector3d"]:
+            style = await gateway.build_maplibre_style_resolved(tile_base_url=base, map_layer_mode=mode)
+            assert style["projection"]["type"] == "globe"
+            assert style["sources"]["companion-basemap"]["tiles"][0].startswith(base)
+            assert not style["metadata"]["mc_has_3d_buildings"]
+        assert gateway.schedule_neighbor_prefetch("vector3d", 12, 1, 1)["scheduled"] == 0
+        sample = {
+            "pack_id": "regional", "content_version": "d" * 20, "status": "ready",
+            "is_vector": True, "has_3d_buildings": True, "tile_count": 3,
+            "min_zoom": 7, "max_zoom": 15, "bounds": [2, 4, 6, 8], "attribution": "Local",
+        }
+        src = [sample, dict(sample, status="broken"), dict(sample, is_vector=False),
+               dict(sample, tile_count=0), dict(sample, has_3d_buildings=False)]
+        monkeypatch.setattr(manager, "list_installed_packs", lambda: src)
+        gateway.add_local_buildings(style, manager.building_sources(base), "muji_paper")
+        extrusions = [layer for layer in style["layers"] if layer["type"] == "fill-extrusion"]
+        assert len(extrusions) == 1
+        layer = extrusions[0]
+        assert layer["minzoom"] == 13.5
+        assert layer["paint"]["fill-extrusion-opacity"] == 1.0
+        overlay = style["sources"][layer["source"]]
+        assert overlay["bounds"] == sample["bounds"]
+        assert overlay["attribution"] == "Local"
+        assert overlay["tiles"][0].startswith(base)
+        assert overlay["tiles"][0].endswith("?v=" + sample["content_version"])
+        assert style["metadata"]["mc_has_3d_buildings"]
+    finally:
+        await gateway.shutdown_prefetch()

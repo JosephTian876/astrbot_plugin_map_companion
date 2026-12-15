@@ -101,6 +101,7 @@ export function createOfflineRecoveryController(
   let onlineListener = null;
   let pillEl = null;
   let unsubAuth = null;
+  let attemptId = 0;
 
   const clearProbeTimer = () => {
     if (probeTimer !== null) {
@@ -129,7 +130,8 @@ export function createOfflineRecoveryController(
     const existing = doc.getElementById?.(OFFLINE_PILL_ID);
     const mobileHost = doc.getElementById?.("mc-mobile-bottom-left") || doc.getElementById?.("mc-mobile-bottom-chrome");
     const worldHost = doc.getElementById?.("map-layer-world");
-    const host = mobileHost || worldHost || doc.body;
+    const mobile = doc.documentElement?.classList?.contains("mc-mobile-ui") ?? Boolean(mobileHost);
+    const host = (mobile && mobileHost) || worldHost || doc.body;
     if (!host) return null;
 
     if (existing) {
@@ -137,8 +139,8 @@ export function createOfflineRecoveryController(
       if (existing.parentElement !== host && typeof host.appendChild === "function") {
         host.appendChild(existing);
       }
+      if (existing.hidden) setPillBusy(false);
       existing.hidden = false;
-      setPillBusy(false);
       return existing;
     }
 
@@ -146,7 +148,7 @@ export function createOfflineRecoveryController(
     btn.type = "button";
     btn.id = OFFLINE_PILL_ID;
     btn.className = "mc-offline-reconnect-pill";
-    btn.setAttribute("role", "status");
+    btn.type = "button";
     btn.setAttribute("aria-live", "polite");
     btn.title = "点击重新连接在线 3D / 卫星地球";
     const dot = doc.createElement("span");
@@ -185,7 +187,7 @@ export function createOfflineRecoveryController(
     probeTimer = schedule(() => {
       probeTimer = null;
       if (!active) return;
-      if (doc?.hidden) {
+      if (doc?.hidden || engine?._viewHidden) {
         scheduleNextProbe();
         return;
       }
@@ -198,17 +200,13 @@ export function createOfflineRecoveryController(
     if (!apiClient || typeof fetch !== "function" || apiClient.isDashboardHost) return true;
     const mode = normalizeClientMapLayerMode(targetMode, "vector3d");
     let probeUrl = "";
-    if (mode === "vector3d") {
-      probeUrl =
-        typeof apiClient._httpUrl === "function"
-          ? apiClient._httpUrl("tile-proxy", { url: "https://tiles.openfreemap.org/planet" })
-          : "";
-    } else {
+    // The active viewport provides its own connectivity signal for street maps.
+    if (mode === "vector3d" || mode === "classic") return true;
+    {
       const providerMap = {
         satellite: "esri_satellite",
         sentinel2: "eox_sentinel2",
         night: "nasa_black_marble",
-        classic: "osm",
       };
       const prov = providerMap[mode] || "esri_satellite";
       const tpl = typeof apiClient.getTileUrlTemplate === "function" ? apiClient.getTileUrlTemplate(prov) : "";
@@ -252,6 +250,7 @@ export function createOfflineRecoveryController(
   };
 
   const exitOfflineFallback = ({ resetBackoff = true } = {}) => {
+    attemptId++;
     active = false;
     inFlight = false;
     clearProbeTimer();
@@ -276,9 +275,10 @@ export function createOfflineRecoveryController(
   };
 
   const attemptOnlineRecovery = async ({ trigger = "manual" } = {}) => {
-    if (inFlight) return false;
+    if (inFlight || engine?.renderTier === "text" || engine?._viewHidden) return false;
+    const current = ++attemptId;
     const isOfflineTier = Boolean(engine?._offlineGlobeActive || engine?.activeTier === "tier0_offline");
-    if (!active && trigger !== "manual" && !isOfflineTier) return false;
+    if (trigger !== "manual" && (!active || !isOfflineTier || engine?.state?.config?.offline_auto_fallback === false)) return false;
     if (trigger === "manual") {
       autoProbeExhausted = false;
       authCircuitOpen = false;
@@ -288,8 +288,9 @@ export function createOfflineRecoveryController(
     inFlight = true;
     setPillBusy(true);
     try {
-      const targetMode = normalizeClientMapLayerMode(preferredMode || engine?.currentLayerMode, "vector3d");
+      const targetMode = normalizeClientMapLayerMode(active ? preferredMode : engine?.currentLayerMode, "vector3d");
       const healthy = await probeConnectivity({ trigger, targetMode });
+      if (current !== attemptId || engine?.renderTier === "text") return false;
       if (!healthy) {
         setPillBusy(false, trigger === "manual" ? "暂未连上 · 点此重试" : "");
         if (active) scheduleNextProbe();
@@ -298,9 +299,11 @@ export function createOfflineRecoveryController(
       engine._tileErrorCount = 0;
       engine._tileRetry?.resetAttempts?.();
       const restored = await engine.setMapLayerMode?.(targetMode, {
-        silent: trigger !== "manual",
+        silent: true,
         persistServer: false,
+        recovering: true,
       });
+      if (current !== attemptId || engine?.renderTier === "text") return false;
       const stillOffline = Boolean(
         restored === false ||
         engine?._offlineGlobeActive ||
@@ -312,25 +315,27 @@ export function createOfflineRecoveryController(
         if (active) scheduleNextProbe();
         return false;
       }
-      // Keep backoff intact until a real online tile loads; manual click resets backoff cleanly
-      awaitingTileConfirm = trigger !== "manual";
-      exitOfflineFallback({ resetBackoff: trigger === "manual" });
-      if (trigger !== "manual" && consecutiveFallbacks === 0) {
-        engine.callbacks?.onToast?.("网络已恢复，已切回在线 3D 地球", "info", 3200);
+      const confirmed = Boolean(engine._basemap?.ready);
+      awaitingTileConfirm = !confirmed && trigger !== "manual";
+      exitOfflineFallback({ resetBackoff: confirmed || trigger === "manual" });
+      if (confirmed && !engine._viewHidden) {
+        engine.callbacks?.onToast?.("已重新载入在线地图", "info", 3200);
       }
       return true;
     } catch (_) {
+      if (current !== attemptId || engine?.renderTier === "text") return false;
       mountPill();
       setPillBusy(false, trigger === "manual" ? "暂未连上 · 点此重试" : "");
       if (active) scheduleNextProbe();
       return false;
     } finally {
-      inFlight = false;
+      if (current === attemptId) inFlight = false;
     }
   };
 
   const enterAutoOfflineFallback = (layerMode = null) => {
     preferredMode = normalizeClientMapLayerMode(layerMode || engine?.currentLayerMode, "vector3d");
+    if (engine?.renderTier === "text" || engine?.state?.config?.offline_auto_fallback === false) return;
     active = true;
     if (awaitingTileConfirm) {
       consecutiveFallbacks += 1;
@@ -419,8 +424,7 @@ export function createOfflineRecoveryController(
       authCircuitOpen = false;
       authNoticeShown = false;
       if (engine) engine._tileErrorCount = 0;
-      engine?._tileRetry?.resetAttempts?.();
-      engine?._tileRetry?.healVisibleErroredTiles?.();
+      engine?._tileRetry?.healVisibleErroredTiles?.({ authRefreshed: true });
       if (active) void attemptOnlineRecovery({ trigger: "auth_refresh" });
     });
   }

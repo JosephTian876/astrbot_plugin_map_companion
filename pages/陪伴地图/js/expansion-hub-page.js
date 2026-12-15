@@ -1,3 +1,4 @@
+import { panelFocus } from "./panel-focus.js";
 /**
  * 陪伴地图 · 统一拓展包中心 (Expansion Pack Hub)
  * ----------------------------------------------------------------------------
@@ -48,6 +49,9 @@ export async function buildManualImportPayload(packId, file) {
   };
 }
 
+const PENDING_STATES = new Set(["queued", "downloading", "verifying", "pausing", "cancelling"]);
+const TRANSITION_LABEL = { queued: "排队中", verifying: "校验中", pausing: "正在暂停", cancelling: "正在取消" };
+
 export class ExpansionHubPage {
   constructor(app = null, { client = apiClient } = {}) {
     this.app = app;
@@ -62,6 +66,7 @@ export class ExpansionHubPage {
       openNoticesPackId: "",
     };
     this._pollTimer = null;
+    this._epoch = 0;
     this._boundClick = null;
     this._boundChange = null;
     this._boundDragOver = null;
@@ -89,7 +94,12 @@ export class ExpansionHubPage {
   }
 
   unmount() {
+    this._epoch++;
     this._stopPolling();
+    this._read = null;
+    this._failures = 0;
+    this.state.busyPackId = "";
+    this.state.message = "";
     if (this.root && this._boundClick) {
       this.root.removeEventListener("click", this._boundClick);
       this.root.removeEventListener("change", this._boundChange);
@@ -102,117 +112,106 @@ export class ExpansionHubPage {
 
   _stopPolling() {
     if (this._pollTimer) {
-      clearInterval(this._pollTimer);
+      clearTimeout(this._pollTimer);
       this._pollTimer = null;
     }
   }
 
   _syncPolling() {
-    const packs = this.state.catalog?.packs || [];
-    const hasActive = packs.some((p) =>
-      p.job && ["queued", "downloading", "verifying"].includes(p.job.state)
-    );
-    if (hasActive && !this._pollTimer) {
-      this._pollTimer = setInterval(() => this.refresh({ silent: true }), 1400);
-    } else if (!hasActive) {
-      this._stopPolling();
-    }
+    this._stopPolling();
+    if (!this.root || this._read || this.state.busyPackId) return;
+    const active = this.state.catalog?.packs?.some(pack => PENDING_STATES.has(pack.job?.state) || pack.job?.pending);
+    if (!active && !this._pending) return;
+    const ms = Math.min(20000, 1400 * 2 ** this._failures);
+    this._pollTimer = setTimeout(() => {
+      this._pollTimer = null;
+      if (globalThis.document?.hidden) this._syncPolling();
+      else this.refresh({ silent: true });
+    }, ms);
+    this._pollTimer.unref?.();
   }
 
-  async refresh({ silent = false } = {}) {
+  refresh({ silent = false } = {}) {
+    if (!this.root) return Promise.resolve();
+    if (this._read) return this._read;
+    const epoch = this._epoch;
+    this._stopPolling();
     if (!silent) {
       this.state.loading = !this.state.catalog;
       this.render();
     }
-    try {
-      const data = await this.client.get("packs");
+    this._read = Promise.resolve().then(() => {
+      if (epoch === this._epoch) return this.client.get("packs");
+    }).then(data => {
+      if (epoch !== this._epoch) return;
+      if (!Array.isArray(data?.packs)) throw new Error("拓展包目录不完整，请重试。");
+      this._failures = 0;
       this.state.catalog = data;
-      this.state.loading = false;
+      if (this.state.error) this.state.message = "";
       this.state.error = false;
-      this._syncPolling();
-    } catch (err) {
+      const pending = this._pending;
+      if (pending) {
+        const job = data.packs.find(pack => pack.pack_id === pending.packId)?.job;
+        if (!job?.pending && !PENDING_STATES.has(job?.state)) {
+          this._pending = null;
+          this.state.message = { paused: "下载已暂停", cancelled: "下载已取消", canceled: "下载已取消" }[job?.state] ||
+            job?.error || "任务状态已更新，请查看最新目录。";
+        }
+      }
+    }).catch(error => {
+      if (epoch !== this._epoch) return;
+      this._failures++;
+      this.state.error = true;
+      this.state.message = error?.message || "读取拓展包中心失败";
+    }).finally(() => {
+      if (epoch !== this._epoch) return;
+      this._read = null;
       this.state.loading = false;
-      this.state.error = true;
-      this.state.message = err?.message || "读取拓展包中心失败";
-    }
-    this.render();
+      this.render();
+      this._syncPolling();
+    });
+    return this._read;
   }
 
-  async startDownload(packId) {
+  async _operate(packId, operation, file) {
+    if (!this.root || this.state.busyPackId) return;
+    const epoch = this._epoch;
+    this._stopPolling();
     this.state.busyPackId = packId;
-    this.state.message = "";
-    this.render();
-    try {
-      await this.client.post("packs/download", { pack_id: packId });
-      this.app?.ui?.toast?.("⬇️ 已启动断点续传下载任务");
-      await this.refresh({ silent: true });
-    } catch (err) {
-      this.state.error = true;
-      this.state.message = err?.message || "启动下载失败，可直接拖入离线 .zip 文件安装";
-    } finally {
-      this.state.busyPackId = "";
-      this.render();
-    }
-  }
-
-  async pauseDownload(packId) {
-    try {
-      await this.client.post("packs/pause", { pack_id: packId });
-      await this.refresh({ silent: true });
-    } catch (err) {
-      this.state.message = err?.message || "暂停失败";
-      this.render();
-    }
-  }
-
-  async cancelDownload(packId) {
-    try {
-      await this.client.post("packs/cancel", { pack_id: packId });
-      await this.refresh({ silent: true });
-    } catch (err) {
-      this.state.message = err?.message || "取消失败";
-      this.render();
-    }
-  }
-
-  async importZipFile(packId, file) {
-    if (!file) return;
-    this.state.busyPackId = packId;
-    this.state.message = `正在校验 SHA-256 并原子解压 ${file.name}…`;
+    this.state.message = file ? "正在校验离线文件…" : "";
     this.state.error = false;
     this.render();
     try {
-      const payload = await buildManualImportPayload(packId, file);
-      const res = await this.client.post("packs/import", payload, { timeoutMs: 120000 });
-      this.state.message = `✅ 拓展包已离线安装完成（${formatBytesCompact(res?.pack?.size_bytes || 0)}）`;
-      this.app?.ui?.toast?.(`🧩 已安装拓展包：${res?.pack?.name || packId}`);
-      await this.refresh({ silent: true });
-    } catch (err) {
+      const payload = file ? await buildManualImportPayload(packId, file) : { pack_id: packId };
+      if (epoch !== this._epoch) return;
+      const result = await this.client.post("packs/" + operation, payload, file ? { timeoutMs: 120000 } : {});
+      if (epoch !== this._epoch) return;
+      if (result?.pending || PENDING_STATES.has(result?.job?.state)) {
+        this._pending = { packId };
+        this.state.message = "请求已收到，正在确认任务状态…";
+      } else if (operation === "import" || operation === "uninstall") {
+        this.state.message = operation === "import" ? "离线包已安装。" : "拓展包已卸载。";
+      }
+      if (this._read) await this._read;
+      if (epoch === this._epoch) await this.refresh({ silent: true });
+    } catch (error) {
+      if (epoch !== this._epoch) return;
       this.state.error = true;
-      this.state.message = err?.message || "离线导入拓展包失败";
+      this.state.message = error?.message || "操作失败，请刷新目录确认。";
     } finally {
-      this.state.busyPackId = "";
-      this.render();
+      if (epoch === this._epoch) {
+        this.state.busyPackId = "";
+        this.render();
+        this._syncPolling();
+      }
     }
   }
 
-  async uninstallPack(packId) {
-    this.state.busyPackId = packId;
-    this.state.message = "";
-    this.render();
-    try {
-      const res = await this.client.post("packs/uninstall", { pack_id: packId });
-      this.state.message = `🗑️ 已安全卸载并回收 ${formatBytesCompact(res?.reclaimed_bytes || 0)}（世界数据零影响）`;
-      this.app?.ui?.toast?.("🗑️ 拓展包已卸载并回收磁盘空间");
-      await this.refresh({ silent: true });
-    } catch (err) {
-      this.state.error = true;
-      this.state.message = err?.message || "卸载拓展包失败";
-    } finally {
-      this.state.busyPackId = "";
-      this.render();
-    }
-  }
+  startDownload(id) { return this._operate(id, "download"); }
+  pauseDownload(id) { return this._operate(id, "pause"); }
+  cancelDownload(id) { return this._operate(id, "cancel"); }
+  uninstallPack(id) { return this._operate(id, "uninstall"); }
+  importZipFile(id, file) { if (file) return this._operate(id, "import", file); }
 
   _handleClick(ev) {
     const btn = ev.target?.closest?.("button, [data-hub-pick]");
@@ -253,8 +252,11 @@ export class ExpansionHubPage {
       return;
     }
     if (btn.hasAttribute("data-hub-open-offline-geo")) {
-      document.getElementById("settings-offline-packs-section")?.scrollIntoView?.({ behavior: "smooth" });
-      this.app?.ui?.toast?.("已定位至设置面板中的「四层离线地图包管理器」");
+      const modal = this.root?.closest(".mc-modal-backdrop");
+      if (modal?.id) this.app?.ui?.closeModal?.(modal.id);
+      this.app?.ensureGlobalSearch?.().then(search => {
+        search.jumpToSettingField("settings-offline-packs-section", { expandOfflinePanel: true, focusId: "btn-toggle-offline-panel" });
+      });
     }
   }
 
@@ -293,19 +295,19 @@ export class ExpansionHubPage {
   }
 
   _renderPackCard(pack) {
-    const busy = this.state.busyPackId === pack.pack_id;
     const job = pack.job || null;
-    const isDownloading = Boolean(job && ["queued", "downloading", "verifying"].includes(job.state));
+    const isDownloading = Boolean(job?.pending || PENDING_STATES.has(job?.state));
+    const busy = Boolean(this.state.busyPackId || job?.pending || ["pausing", "cancelling"].includes(job?.state));
     const isPaused = Boolean((job && job.state === "paused") || pack.can_resume);
     const noticesOpen = this.state.openNoticesPackId === pack.pack_id;
 
-    const statusBadge = pack.installed
-      ? `<span class="mc-tuning-badge is-ok">已安装 · ${escHtml(formatBytesCompact(pack.installed_size_bytes))}</span>`
-      : isDownloading
-        ? `<span class="mc-tuning-badge is-warn">下载中 ${escHtml(job.percent || 0)}%</span>`
+    const statusBadge = isDownloading
+      ? '<span class="mc-tuning-badge is-warn">' + escHtml(TRANSITION_LABEL[job.state] || "下载中") + " " + escHtml(job.percent || 0) + "%</span>"
+      : pack.installed
+        ? '<span class="mc-tuning-badge is-ok">已安装 · ' + escHtml(formatBytesCompact(pack.installed_size_bytes)) + '</span>'
         : isPaused
-          ? `<span class="mc-tuning-badge is-warn">可断点续传 · ${escHtml(formatBytesCompact(pack.partial_bytes || job?.downloaded_bytes || 0))}</span>`
-          : `<span class="mc-tuning-badge is-subtle">未安装 · ${escHtml(pack.size_label)}</span>`;
+          ? '<span class="mc-tuning-badge is-warn">可断点续传 · ' + escHtml(formatBytesCompact(pack.partial_bytes || job?.downloaded_bytes || 0)) + '</span>'
+          : '<span class="mc-tuning-badge is-subtle">未安装 · ' + escHtml(pack.size_label) + '</span>';
 
     const progressHtml = (isDownloading || isPaused)
       ? `<div style="display:grid;gap:4px;">
@@ -352,8 +354,8 @@ export class ExpansionHubPage {
       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-top:auto;">
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
           ${isDownloading
-            ? `<button type="button" class="mc-btn mc-btn-sm" data-hub-pause="${escHtml(pack.pack_id)}">⏸ 暂停</button>
-               <button type="button" class="mc-btn mc-btn-sm" data-hub-cancel="${escHtml(pack.pack_id)}">✕ 取消</button>`
+            ? `<button type="button" class="mc-btn mc-btn-sm" data-hub-pause="${escHtml(pack.pack_id)}"${busy ? " disabled" : ""}>⏸ 暂停</button>
+               <button type="button" class="mc-btn mc-btn-sm" data-hub-cancel="${escHtml(pack.pack_id)}"${busy ? " disabled" : ""}>✕ 取消</button>`
             : `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" data-hub-download="${escHtml(pack.pack_id)}"${busy ? " disabled" : ""}>${isPaused ? "▶ 继续断点下载" : pack.installed ? "↻ 重新下载更新" : "⬇ 在线下载"}</button>`}
           ${pack.installed
             ? `<button type="button" class="mc-btn mc-btn-sm" data-hub-uninstall="${escHtml(pack.pack_id)}"${busy ? " disabled" : ""}>🗑️ 安全卸载</button>`
@@ -384,6 +386,7 @@ export class ExpansionHubPage {
       ? "三层源就绪：系统代理 → 国内镜像 → 离线 .zip"
       : "三层源就绪：国内镜像 → 官方直连 → 离线 .zip";
 
+    const restoreFocus = panelFocus(this.root);
     this.root.innerHTML = `<div class="mc-tuning-dashboard">
       <div class="mc-hub-summary">
         <div style="display:grid;gap:4px;">
@@ -403,5 +406,6 @@ export class ExpansionHubPage {
         ${(cat.packs || []).map((p) => this._renderPackCard(p)).join("")}
       </div>
     </div>`;
+    restoreFocus();
   }
 }

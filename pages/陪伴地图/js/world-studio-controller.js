@@ -12,9 +12,11 @@
 import { apiClient } from "./api-client.js";
 import { store } from "./state-store.js";
 import { arrayBufferToBase64 } from "./settings-media-controller.js";
-import { renderIndoorStudioPanel } from "./indoor-studio-editor.js";
+import { renderDirectEditor } from "./indoor-direct-editor.js";
 import { renderFamiliaritySelector } from "./journey-planner.js";
 import { WorldStudioPage } from "./world-studio-page.js";
+import { PlaceEditor } from "./place-editor.js";
+import { describe, reviewDialog } from "./review-dialog.js";
 
 function esc(str) {
   return String(str ?? "")
@@ -22,19 +24,6 @@ function esc(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
-}
-
-function downloadJsonFile(obj, filename) {
-  const text = JSON.stringify(obj, null, 2);
-  const blob = new Blob([text], { type: "application/json;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename || "worldpack.json";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /**
@@ -105,17 +94,7 @@ export function renderV22StudioWidgets(state, app) {
     });
   }
   const indoorHost = document.getElementById("workshop-indoor-studio-host");
-  if (indoorHost) {
-    renderIndoorStudioPanel(indoorHost, state, {
-      onSelectStudioRoom: (roomId, floorId) => {
-        store.set(
-          { inspectedRoomId: roomId, activeIndoorFloorId: floorId || store.state.activeIndoorFloorId },
-          "studio_room_select"
-        );
-      },
-      onIndoorMutation: (payload) => app.mutateIndoorSpace?.(payload),
-    });
-  }
+  if (indoorHost) renderDirectEditor(indoorHost, app, state);
 }
 
 /**
@@ -146,6 +125,7 @@ export function syncVectorBackdropBar(state) {
  * 在 AstrBot Dashboard 沙箱 iframe 中，通过桥接 API 将室内与矢量底图水合为 Data URL。
  */
 export async function hydrateWorldBackdrops(app, { commit = true } = {}) {
+  const target = store.target;
   const space = store.getActiveIndoorSpace();
   const vecMap = store.state.world?.vector_map || {};
   const patch = {};
@@ -174,7 +154,8 @@ export async function hydrateWorldBackdrops(app, { commit = true } = {}) {
         if (res?.data_url) patch.resolvedVectorBackdropSrc = res.data_url;
       } catch (_) {
         try {
-          const fallback = await apiClient.getWorldMapImageData({ world_id: store.state.world?.world_id });
+          if (store.target !== target) return {};
+          const fallback = await apiClient.getWorldMapImageData(target);
           if (fallback?.data_url) patch.resolvedVectorBackdropSrc = fallback.data_url;
         } catch (__) {
           /* 保持矢量兜底 */
@@ -185,6 +166,12 @@ export async function hydrateWorldBackdrops(app, { commit = true } = {}) {
     patch.resolvedVectorBackdropSrc = "";
   }
 
+  if (store.target !== target) return {};
+  const active = store.getActiveIndoorSpace();
+  if (active?.space_id !== space?.space_id || active?.backdrop_cache_key !== space?.backdrop_cache_key) {
+    delete patch.resolvedIndoorBackdropSrc;
+  }
+  if (store.state.world?.vector_map?.backdrop_cache_key !== vecMap.backdrop_cache_key) delete patch.resolvedVectorBackdropSrc;
   if (commit && Object.keys(patch).length) {
     store.set(patch, "backdrop_hydrated");
   }
@@ -193,61 +180,49 @@ export async function hydrateWorldBackdrops(app, { commit = true } = {}) {
 
 export function bindWorldStudioEvents(app) {
   const { ui } = app;
+  app.placeEditor = new PlaceEditor(app);
   app.worldStudioPage = new WorldStudioPage(app);
   app.worldStudioPage.bind();
 
-  // 0. 一键回档恢复任意世界快照（自动先拍安全备份再完整恢复世界/房间/位置/主题）
-  app.restoreWorldSnapshot = async (snapshotId) => {
-    if (!snapshotId) return;
-    try {
-      const res = await apiClient.restoreWorldSnapshot(snapshotId, { role_id: store.state.world?.role_id });
-      if (res?.bootstrap) {
-        store.applyBootstrap(res.bootstrap);
-      } else {
-        const fresh = await apiClient.bootstrap({ scope: store.state.scope });
-        store.applyBootstrap(fresh);
-      }
-      await Promise.all([app._hydrateSceneArt(true), hydrateWorldBackdrops(app)]);
-      ui.toast(`已一键回档至「${res?.world?.name || snapshotId}」`);
-    } catch (err) {
-      ui.toast(err.message || "回档失败", "risk");
+  app.restoreWorldSnapshot = async (snapshotId, target) => {
+    if (!snapshotId || store.target !== target) return;
+    const res = await apiClient.restoreWorldSnapshot(snapshotId, {
+      ...target, mode: "restore", expected_world_id: target.world_id,
+    });
+    if (target !== store.target) return;
+    if (res?.ok !== true || res.restored_snapshot_id !== snapshotId || !res.safety_snapshot_id ||
+        !res.world?.world_id || res.world.role_id !== target.role_id ||
+        res.bootstrap?.world?.world_id !== res.world.world_id || res.bootstrap.world.role_id !== target.role_id) {
+      throw new Error("未确认恢复结果，请先刷新世界。");
     }
+    store.applyBootstrap(res.bootstrap);
+    store.set({ workshopOpen: false, indoorCalibrateMode: false, vectorCalibrateMode: false }, "snapshot_restored");
+    ui.toast("已恢复「" + res.world.name + "」，原布局已保留在历史回档点。");
+    await Promise.all([app._hydrateSceneArt(true), hydrateWorldBackdrops(app)]);
   };
 
   // 1. 安全应用 7 套模板（先经沙盒只读预览与影响确认弹窗，自动拍回档点，支持 3 模式）
-  app.applyWorldTemplate = async (templateId, opts = {}) => {
-    try {
-      const mode = opts.mode || "new_profile";
-      const res = await apiClient.applyWorldTemplate({
-        template_id: templateId,
-        role_id: store.state.world?.role_id,
-        mode,
-        sync_theme: opts.sync_theme ?? mode === "switch_world",
-        ...(opts.profile_name ? { profile_name: opts.profile_name } : {}),
-        ...(opts.move_character !== undefined ? { move_character: Boolean(opts.move_character) } : {}),
-        ...(opts.target_place_id ? { target_place_id: opts.target_place_id } : {}),
-        ...(opts.keep_character_location !== undefined ? { keep_character_location: Boolean(opts.keep_character_location) } : {}),
-      });
-      if (res?.bootstrap) {
-        store.applyBootstrap(res.bootstrap);
-      } else {
-        const fresh = await apiClient.bootstrap({ scope: store.state.scope });
-        store.applyBootstrap(fresh);
-      }
-      await Promise.all([app._hydrateSceneArt(true), hydrateWorldBackdrops(app)]);
-      const msg =
-        mode === "indoor_only"
-          ? `已将模板室内户型套用到当前建筑（世界与城市未受影响）`
-          : mode === "new_profile" && !res?.character_moved
-            ? `已新建独立方案存档「${res?.profile_world?.name || templateId}」（可在「我的方案存档」随时一键切换）`
-            : `已安全应用世界方案「${res?.world?.name || templateId}」`;
-      if (mode !== "new_profile" || res?.character_moved) {
-        store.set({ workshopOpen: false, indoorCalibrateMode: false, vectorCalibrateMode: false }, "template_applied");
-      }
-      app.worldStudioPage.showRollbackToast(msg, res?.rollback_snapshot_id);
-    } catch (err) {
-      ui.toast(err.message || "应用世界模板失败", "risk");
+  app.applyWorldTemplate = async (templateId, opts, target) => {
+    if (target !== store.target || !opts?.mode) return false;
+    const res = await apiClient.applyWorldTemplate({ ...target, ...opts, template_id: templateId });
+    if (target !== store.target) return false;
+    if (res?.ok !== true || res.mode !== opts.mode || res.template_id !== templateId ||
+        !res.world?.world_id || res.world.role_id !== target.role_id ||
+        res.bootstrap?.world?.world_id !== res.world.world_id ||
+        res.bootstrap.world.role_id !== target.role_id) {
+      throw new Error("未能确认应用结果，请先刷新世界。");
     }
+    const stay = opts.mode === "new_profile" && !res.character_moved;
+    const message = stay
+      ? "已新建独立方案「" + res.profile_world.name + "」，可在「我的方案存档」中查看。"
+      : opts.mode === "indoor_only" ? "已更新所选建筑的室内布局。" : "已进入「" + res.world.name + "」。";
+    store.applyBootstrap(res.bootstrap);
+    if (!stay) {
+      store.set({ workshopOpen: false, indoorCalibrateMode: false, vectorCalibrateMode: false }, "template_applied");
+      app.worldStudioPage.showRollbackToast(message, res.rollback_snapshot_id);
+      await Promise.all([app._hydrateSceneArt(true), hydrateWorldBackdrops(app)]);
+    } else ui.toast(message);
+    return true;
   };
 
   // 2. 一键人设 → 专属世界生成
@@ -286,47 +261,6 @@ export function bindWorldStudioEvents(app) {
         btn.disabled = false;
         btn.textContent = "✨ 一键生成专属世界";
       }
-    }
-  });
-
-  // 3. 世界单文件导出与导入 (.json)
-  document.getElementById("btn-export-world-json")?.addEventListener("click", async () => {
-    try {
-      const res = await apiClient.exportWorldJson({ world_id: store.state.world?.world_id });
-      if (res?.worldpack) {
-        downloadJsonFile(res.worldpack, res.filename || "worldpack.json");
-        ui.toast(`已导出世界文件 ${res.filename || ""}`);
-      }
-    } catch (err) {
-      ui.toast(err.message || "导出世界文件失败", "risk");
-    }
-  });
-
-  document.getElementById("input-import-world-json")?.addEventListener("change", async (e) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    if (file.size > 4 * 1024 * 1024) {
-      ui.toast("世界文件超过 4 MB 大小上限。", "risk");
-      return;
-    }
-    try {
-      const text = await file.text();
-      const res = await apiClient.importWorldJson({
-        json_text: text,
-        role_id: store.state.world?.role_id,
-      });
-      if (res?.bootstrap) {
-        store.applyBootstrap(res.bootstrap);
-      } else {
-        const fresh = await apiClient.bootstrap({ world_id: res?.world?.world_id, scope: store.state.scope });
-        store.applyBootstrap(fresh);
-      }
-      await hydrateWorldBackdrops(app);
-      store.set({ workshopOpen: false }, "world_json_imported");
-      app.worldStudioPage?.showRollbackToast(`已导入世界「${res?.world?.name || file.name}」`, res?.rollback_snapshot_id);
-    } catch (err) {
-      ui.toast(err.message || "导入世界文件失败", "risk");
     }
   });
 
@@ -409,23 +343,6 @@ export function bindWorldStudioEvents(app) {
     }
   };
 
-  app.saveVectorPlaceAnchor = async (place, nx, ny) => {
-    try {
-      const res = await apiClient.updateWorldAnchors({
-        target: "vector",
-        world_id: store.state.world?.world_id,
-        anchors: [{ id: place.place_id, x: Number(nx.toFixed(4)), y: Number(ny.toFixed(4)) }],
-      });
-      const patch = {};
-      if (res?.places) patch.places = res.places;
-      if (res?.world) patch.world = res.world;
-      if (Object.keys(patch).length) store.set(patch, "anchors_saved");
-      ui.toast(`已校准「${place.name}」地标位置`);
-    } catch (err) {
-      ui.toast(err.message || "保存地标锚点失败", "risk");
-    }
-  };
-
   // 5. 手绘矢量地图 3 模式工具栏事件绑定
   document.querySelectorAll("[data-vector-backdrop-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -453,6 +370,9 @@ export function bindWorldStudioEvents(app) {
 
   // v2.3 虚拟世界地图精确编辑器 + AI 识图自动标注（草稿预览 → 显式保存）
   app.toggleVirtualWorldEditor = (forced = null) => {
+    const target = store.target;
+    const editor = app.customCanvas?.editor;
+    if (!editor || target.scope !== "private") return;
     const next = forced === null ? !app.customCanvas.editor.isOpen : Boolean(forced);
     if (next) {
       app.customCanvas.editor.enter(store.state);
@@ -469,13 +389,34 @@ export function bindWorldStudioEvents(app) {
       );
       ui.toast("已开启世界地图编辑模式：可新增/拖拽地标、连接路线，改完点「保存世界修改」");
     } else {
-      app.customCanvas.editor.exit();
-      store.set({ virtualWorldEditorOpen: false }, "vw_editor_close");
+      const close = () => {
+        app.customCanvas.cancelGesture?.();
+        editor.exit();
+        store.set({ virtualWorldEditorOpen: false }, "vw_editor_close");
+      };
+      if (editor.saving) return ui.toast("正在保存，请稍候。");
+      if (editor.isDirty()) {
+        const review = reviewDialog("结束世界编辑", target);
+        describe(review.fields, "「" + store.state.world.name + "」还有未保存的修改。");
+        const discard = describe(review.fields, "放弃这次修改", "button");
+        discard.className = "mc-btn mc-btn-danger";
+        discard.onclick = () => { review.dialog.close(); close(); };
+        review.next("保存修改", async () => {
+          if (await app.saveVirtualWorldDraft()) review.dialog.close();
+          else review.status.textContent = "保存未确认，修改已保留。";
+        }, "正在保存…", true);
+        return;
+      }
+      close();
     }
     app.customCanvas.render(store.state);
   };
 
   app.visionAnalyzeWorldMap = async () => {
+    const target = store.target;
+    const editor = app.customCanvas?.editor;
+    const revision = editor?.revision;
+    if (!editor || target.scope !== "private") return;
     const btn = document.getElementById("btn-vector-vision-analyze");
     if (btn) {
       btn.disabled = true;
@@ -486,6 +427,7 @@ export function bindWorldStudioEvents(app) {
         world_id: store.state.world?.world_id,
         role_id: store.state.world?.role_id,
       });
+      if (target !== store.target || app.customCanvas.editor !== editor || revision !== editor.revision) return;
       const visionPlaces = res?.draft?.places || res?.places || res?.nodes || [];
       if (res?.ok && Array.isArray(visionPlaces) && visionPlaces.length) {
         app.customCanvas.editor.enter(store.state);
@@ -520,19 +462,42 @@ export function bindWorldStudioEvents(app) {
   };
 
   app.saveVirtualWorldDraft = async () => {
-    const payload = app.customCanvas.editor.buildSavePayload(
-      store.state.world?.world_id,
-      store.state.world?.role_id
-    );
+    const target = store.target;
+    const canvas = app.customCanvas;
+    const editor = canvas?.editor;
+    if (!editor?.isDirty() || editor.saving || target.scope !== "private") return false;
+    if (!editor.baseRevision || editor.baseRevision !== store.state.world_revision || store.state.world_edit_version !== 1) {
+      ui.toast("当前世界版本已变化或无法确认。请核对后再保存，草稿已保留。", "warn");
+      return false;
+    }
+    for (const id of [...editor.pendingFields.keys()]) editor.applyFields(store.state, id);
+    const payload = editor.buildSavePayload(target.world_id, target.role_id);
+    if (!payload) return false;
+    const revision = editor.revision;
+    if (!await editor.confirmRemovedPlaces(store.state, target, payload)) return false;
+    if (editor !== app.customCanvas?.editor || target !== store.target || editor.revision !== revision ||
+        editor.baseRevision !== store.state.world_revision || editor.saving) return false;
+    editor.saving = true;
+    canvas.render(store.state);
     try {
-      const res = await apiClient.saveWorldEditorDraft(payload);
-      app.customCanvas.editor.exit();
-      store.applyLivePatch(res, "vw_editor_saved");
-      store.set({ virtualWorldEditorOpen: false }, "vw_editor_saved_flag");
-      app.customCanvas.render(store.state);
-      ui.toast(res?.message || "已保存世界地图修改");
-    } catch (err) {
-      ui.toast(err.message || "保存世界地图修改失败", "risk");
+      const result = await apiClient.saveWorldEditorDraft({ ...target, ...payload });
+      if (target !== store.target || canvas.editor !== editor) return false;
+      if (!store.accepts(result) || !result.world_revision || !Array.isArray(result.places) ||
+          !Array.isArray(result.edges) || result.ok === false || result.conflict ||
+          ![payload.base_world_revision, result.world_revision].includes(store.state.world_revision)) {
+        throw new Error("未能确认当前版本的保存结果。");
+      }
+      editor.acceptSave(result, revision);
+      store.applyLivePatch(result, "vw_editor_saved");
+      store.set({ virtualWorldEditorOpen: editor.isOpen }, "vw_editor_saved_flag");
+      ui.toast(editor.isOpen ? "本次修改已保存，后续调整仍留在草稿中。" : "世界地图已保存。");
+      return true;
+    } catch (error) {
+      if (target === store.target) ui.toast(error.message || "保存失败，草稿已保留。", "risk");
+      return false;
+    } finally {
+      editor.saving = false;
+      if (canvas.editor === editor && store.target === target) canvas.render(store.state);
     }
   };
 
@@ -551,72 +516,34 @@ export function bindWorldStudioEvents(app) {
   });
 
   // 6. v2.3 室内草稿一次性保存（家具拖拽 / 旋转 / 增删 / 地板 / 房间锚点统一显式落盘）
-  app.saveIndoorDraft = async (payload) => {
-    try {
-      const res = await apiClient.updateIndoorSpace({
-        role_id: store.state.world?.role_id,
-        world_id: store.state.world?.world_id,
-        scope: store.state.scope,
-        ...payload,
-      });
-      const updatedSpaces = Array.isArray(res?.indoor_spaces) ? res.indoor_spaces : store.state.indoor_spaces;
-      const savedSpace = (updatedSpaces || []).find((s) => s.space_id === payload.space_id) || null;
-      app.indoorRenderer?.markDraftSaved?.(savedSpace);
-      store.applyLivePatch(res, "indoor_draft_saved");
-      if (store.state.indoorCalibrateMode) {
-        store.set({ indoorCalibrateMode: false }, "indoor_calibrate_saved");
-      }
-      ui.toast("已保存室内空间修改");
-    } catch (err) {
-      ui.toast(err.message || "保存室内空间修改失败", "risk");
+  app.saveIndoorDraft = async (payload, draft, ticket, target) => {
+    if (store.target !== target || draft.pending !== ticket || target.scope !== "private") return;
+    if (!payload.base_rev || !payload.place_id || !payload.space_id ||
+        payload.world_id !== target.world_id || store.state.edit_version !== 1) {
+      throw new Error("请先更新地图服务并重新载入布局，草稿已保留。");
     }
+    const res = await apiClient.updateIndoorSpace({ ...target, ...payload });
+    if (store.target !== target || draft.pending !== ticket) return;
+    const saved = res?.indoor_space;
+    if (res?.conflict || res?.ok === false || !draft.finishSave(ticket, saved)) {
+      throw new Error(res?.message || "未收到完整保存结果，请核对后重试。");
+    }
+    const current = store.state.indoor_spaces.find(s => s.space_id === payload.space_id);
+    if (current && current.layout_rev < saved.layout_rev) {
+      store.applyLivePatch({ indoor_space: saved }, "indoor_draft_saved");
+    }
+    if (app.indoorRenderer?.draft === draft && store.state.indoorCalibrateMode && !draft.isDirty()) {
+      store.set({ indoorCalibrateMode: false }, "indoor_calibrate_saved");
+    }
+    ui.toast("已保存「" + saved.name + "」" + (draft.isDirty() ? "，后续修改仍在草稿中。" : "。"));
   };
 
   app.aiRemodelIndoor = async (instruction, spaceId) => {
-    try {
-      const res = await apiClient.aiRemodelIndoor({
-        role_id: store.state.world?.role_id,
-        world_id: store.state.world?.world_id,
-        space_id: spaceId,
-        instruction,
-      });
-      if (res?.ok && res?.draft_space) {
-        ui.toast(res.summary || "已生成 AI 改造预览，满意请点击「保存修改」", "info", 4200);
-        return res;
-      }
-      throw new Error(res?.message || "未能生成有效改造方案");
-    } catch (err) {
-      ui.toast(err.message || "AI 辅助改造暂不可用，可直接在「房型改造」手动调整", "warn", 4200);
-      return null;
-    }
-  };
-
-  // 6. v2.2 室内工坊（多楼层、移动基地、地板材质、推荐家具与贴墙整理）
-  app.mutateIndoorSpace = async (payload) => {
-    try {
-      const res = await apiClient.updateIndoorSpace({
-        role_id: store.state.world?.role_id,
-        world_id: store.state.world?.world_id,
-        scope: store.state.scope,
-        ...payload,
-      });
-      store.applyLivePatch(res, "indoor_updated");
-      if (payload.action === "add_floor" && payload.floor_id) {
-        store.set({ activeIndoorFloorId: String(payload.floor_id).toUpperCase() }, "indoor_floor");
-        ui.toast(`已扩建楼层「${payload.label || payload.floor_id}」`);
-      } else if (payload.action === "move_room_floor" && payload.target_floor_id) {
-        store.set({ activeIndoorFloorId: String(payload.target_floor_id).toUpperCase() }, "indoor_floor");
-        ui.toast("已将房间移动至目标楼层");
-      } else if (payload.action === "set_room_flooring") {
-        ui.toast("已更新房间地板材质");
-      } else if (payload.action === "set_mobile_base") {
-        ui.toast(payload.is_mobile_base ? `已启用移动基地：${payload.mobile_base_label || "随行居所"}` : "已恢复为固定居所");
-      } else if (payload.action === "update_room_furniture") {
-        ui.toast("软装家具布局已保存");
-      }
-    } catch (err) {
-      ui.toast(err.message || "更新室内空间失败", "risk");
-    }
+    const space = store.getActiveIndoorSpace();
+    if (store.target.scope !== "private" || !space || space.space_id !== spaceId) return;
+    return apiClient.aiRemodelIndoor({
+      ...store.target, space_id: spaceId, place_id: space.place_id, base_rev: space.layout_rev, instruction,
+    });
   };
 
   // 7. v2.2 世界熟知度与防剧透迷雾切换
@@ -638,49 +565,6 @@ export function bindWorldStudioEvents(app) {
       ui.toast(`已切换世界熟知度：${labels[mode] || mode}`);
     } catch (err) {
       ui.toast(err.message || "切换世界熟知度失败", "risk");
-    }
-  };
-
-  // 8. v2.2 预约下一站 & 到站续程提醒响应
-  app.queueNextStop = async (placeId, { clear = false } = {}) => {
-    try {
-      const res = await apiClient.queueNextStop({
-        role_id: store.state.world?.role_id,
-        world_id: store.state.world?.world_id,
-        place_id: clear ? "" : placeId,
-        clear: Boolean(clear),
-        scope: store.state.scope,
-      });
-      store.applyLivePatch(res, "queue_next_stop");
-      if (clear || !placeId) {
-        ui.toast("已取消下一站预约");
-      } else {
-        const name = res?.queued_place?.name || store.getPlaceById(placeId)?.name || placeId;
-        ui.toast(`已预约下一站「${name}」，到站后自动提醒续程`);
-      }
-    } catch (err) {
-      ui.toast(err.message || "预约下一站失败", "risk");
-    }
-  };
-
-  app.respondArrivalPrompt = async (action, nextPlaceId = "") => {
-    try {
-      const res = await apiClient.respondArrivalPrompt({
-        role_id: store.state.world?.role_id,
-        world_id: store.state.world?.world_id,
-        action,
-        next_place_id: nextPlaceId,
-        scope: store.state.scope,
-      });
-      store.applyLivePatch(res, "arrival_prompt");
-      if (action === "continue") {
-        const name = store.getPlaceById(nextPlaceId)?.name || "下一站";
-        ui.toast(`已继续启程前往「${name}」`);
-      } else {
-        ui.toast("已暂留当前地点");
-      }
-    } catch (err) {
-      ui.toast(err.message || "续程操作失败", "risk");
     }
   };
 

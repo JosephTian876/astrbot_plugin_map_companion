@@ -9,6 +9,7 @@ import { store } from "./state-store.js";
 import { OnboardingTourController, ONBOARDING_TOUR_VERSION } from "./onboarding-tour.js";
 import { PhotoWallDrawerController } from "./photo-wall-drawer.js";
 import { SkillsToolsController } from "./skills-tools-controller.js";
+import { installSceneMemories } from "./scene-memories.js";
 import { ItineraryPanelController } from "./itinerary-panel.js";
 import { normalizeRouteLineMode, ROUTE_LINE_MODE_META } from "./map-3d-arcs-layer.js";
 import { computeFogExplorationStats } from "./map-earth-tools.js";
@@ -44,6 +45,7 @@ function createV340ModalHost(id, title, onOpen, onClose) {
   backdrop.id = id;
   backdrop.setAttribute("role", "dialog");
   backdrop.setAttribute("aria-modal", "true");
+  backdrop.setAttribute("aria-label", title);
   backdrop.innerHTML = `<div class="mc-modal mc-modal-card mc-v340-modal-shell">
     <div class="mc-modal-head mc-modal-header">
       <h2>${escModalText(title)}</h2>
@@ -51,9 +53,13 @@ function createV340ModalHost(id, title, onOpen, onClose) {
     </div>
     <div class="mc-modal-body mc-v340-modal-body" data-v340-slot></div>
   </div>`;
+  let origin;
   const close = () => {
+    if (!backdrop.classList.contains("is-open")) return;
     backdrop.classList.remove("is-open");
     onClose?.();
+    if (origin?.isConnected) origin.focus?.({ preventScroll: true });
+    origin = null;
   };
   backdrop.querySelector("[data-v340-close]")?.addEventListener("click", close);
   backdrop.addEventListener("click", (ev) => {
@@ -61,10 +67,23 @@ function createV340ModalHost(id, title, onOpen, onClose) {
   });
   document.body?.appendChild?.(backdrop);
   backdrop._mcOpen = () => {
+    if (backdrop.classList.contains("is-open")) return;
+    origin = document.activeElement;
     backdrop.classList.add("is-open");
+    backdrop.querySelector("[data-v340-close]")?.focus();
     const slot = backdrop.querySelector("[data-v340-slot]");
     onOpen?.(slot);
   };
+  backdrop.addEventListener("keydown", event => {
+    if (event.key !== "Tab") return;
+    const controls = [...backdrop.querySelectorAll("button, input, select, textarea, a[href], [tabindex]")]
+      .filter(el => el.tabIndex >= 0 && !el.disabled && !el.closest("[inert]") && el.getClientRects().length);
+    const first = controls[0], last = controls.at(-1);
+    if (event.shiftKey ? event.target === first : event.target === last) {
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus();
+    }
+  });
   backdrop._mcClose = close;
   return backdrop;
 }
@@ -171,19 +190,26 @@ export function attachV241CinemaControllers(app) {
     }
   };
 
-  app.setRouteLineMode = async (rawMode, { silent = false } = {}) => {
+  let savingRouteMode = Promise.resolve();
+  app.setRouteLineMode = (rawMode, { silent = false } = {}) => {
+    const target = store.target;
     const mode = normalizeRouteLineMode(rawMode);
+    if (store.state.ui_prefs.route_line_mode === mode) return savingRouteMode;
     store.applyUiPrefs({ route_line_mode: mode }, "route_line_mode");
-    app.mapEngine?.setRouteLineMode?.(mode, { persist: false, silent: true });
-    if (!silent) {
-      const meta = ROUTE_LINE_MODE_META[mode];
-      app.ui?.toast?.(`路线样式：${meta?.label || mode}（${meta?.desc || ""}）`);
-    }
-    try {
-      await apiClient.updateUiPrefs({ route_line_mode: mode });
-    } catch (_) {
-      /* 忽略离线保存异常 */
-    }
+    if (!silent) app.ui?.toast?.("路线样式已切换为" + ROUTE_LINE_MODE_META[mode].label);
+    if (target.scope !== "private") return;
+    savingRouteMode = savingRouteMode.then(async () => {
+      if (target !== store.target || store.state.ui_prefs.route_line_mode !== mode) return;
+      let confirmed = false;
+      try {
+        const receipt = await apiClient.updateUiPrefs({ ...target, route_line_mode: mode });
+        confirmed = receipt?.route_line_mode === mode && store.accepts(receipt);
+      } catch (_) { /* The selected mode stays usable in the current page. */ }
+      if (!confirmed && target === store.target && store.state.ui_prefs.route_line_mode === mode) {
+        app.ui?.toast?.("路线样式暂未保存，仅在本页生效。", "warn");
+      }
+    });
+    return savingRouteMode;
   };
 
   app.replayOnboardingTour = () => {
@@ -209,52 +235,7 @@ export function attachV241CinemaControllers(app) {
     }
   };
 
-  app.refreshSceneMemories = async ({ placeId = null, roomId = "", furniture = "", limit = 8 } = {}) => {
-    if (store.state.scope === "group") {
-      if ((store.state.memory_capsules || []).length) {
-        store.set({ memory_capsules: [] }, "scene_memories_group");
-      }
-      return [];
-    }
-    try {
-      const res = await apiClient.getSceneMemories({
-        place_id: placeId || store.state.scene_snapshot?.place_id || "",
-        room_id: roomId || "",
-        furniture: furniture || "",
-        role_id: store.state.world?.role_id || "",
-        world_id: store.state.world?.world_id || "",
-        limit,
-      });
-      const list = Array.isArray(res?.memories) ? res.memories : Array.isArray(res?.items) ? res.items : [];
-      if (list.length || !furniture) {
-        const prev = store.state.memory_capsules || [];
-        const merged = furniture ? [...list, ...prev] : list;
-        const seen = new Set();
-        const deduped = [];
-        for (const item of merged) {
-          if (!item) continue;
-          const k = String(item.id || item.memory_id || `${item.title || ""}|${item.summary || item.content || ""}`);
-          if (seen.has(k)) continue;
-          seen.add(k);
-          deduped.push(item);
-        }
-        const nextCaps = deduped.slice(0, 16);
-        const capSig = (arr) =>
-          (arr || [])
-            .map(
-              (m) =>
-                `${m?.id || m?.memory_id || ""}|${m?.title || ""}|${m?.summary || m?.content || ""}|${m?.anchor_item || m?.furniture || ""}|${m?.room_id || ""}`
-            )
-            .join("\n");
-        if (capSig(prev) !== capSig(nextCaps)) {
-          store.set({ memory_capsules: nextCaps }, "scene_memories");
-        }
-      }
-      return list;
-    } catch (_) {
-      return store.state.memory_capsules || [];
-    }
-  };
+  installSceneMemories(app);
 
   app.hydrateV241OnBoot = async (bootstrapData = null) => {
     // 1. 若 bootstrap 未携带 ui_prefs，主动补拉 GET /api/ui/prefs

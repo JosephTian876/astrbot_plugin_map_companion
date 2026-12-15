@@ -562,7 +562,7 @@ test("Standalone fullscreen capability, HTTPS proxy popout URL, 100dvh order & s
     standalonePort: 18768,
     isDashboardHost: true,
   });
-  assert.equal(fromTunnel, "https://cozy-map.trycloudflare.com");
+  assert.equal(fromTunnel, "https://cozy-map.trycloudflare.com/");
 
   // No stale :18765 in standalone-fullscreen.js
   const sfSrc = fs.readFileSync(path.join(JS_DIR, "standalone-fullscreen.js"), "utf8");

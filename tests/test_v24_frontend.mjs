@@ -270,7 +270,11 @@ test("Living Indoor Rooms: dynamic solar lighting, window weather, doorway walk,
 
   // All 16+ core + venue furniture types have rich interaction popovers (41 in v1.1.0)
   assert.ok(Object.keys(FURNITURE_VIBE_CATALOG).length >= 16);
-  const meta = getFurnitureInteractionMeta(rooms[0].furniture[1], rooms[0], [{ title: "琴声", content: "立式钢琴弹起夜曲" }]);
+  const textOnly = { title: "琴声", content: "立式钢琴弹起夜曲" };
+  assert.equal(getFurnitureInteractionMeta(rooms[0].furniture[1], rooms[0], [textOnly]).anchoredCount, 0);
+  const meta = getFurnitureInteractionMeta(rooms[0].furniture[1], rooms[0], [
+    { ...textOnly, room_id: rooms[0].room_id, anchor_item: "立式钢琴" }
+  ]);
   assert.equal(meta.type, "piano");
   assert.ok(meta.memorySnippet.includes("琴声"));
   const popHtml = renderFurniturePopoverHtml({ meta, item: rooms[0].furniture[1], vb: { w: 640, h: 440 }, isRoleInRoom: true, roleName: "伙伴" });
@@ -318,6 +322,7 @@ test("User Avatar: StateStore modes, group-scope privacy, map pin DOM & Settings
         tagName: tag.toUpperCase(),
         children: [],
         attrs: {},
+        dataset: {},
         textContent: "",
         classList: {
           add: (c) => cls.add(c),
@@ -326,7 +331,7 @@ test("User Avatar: StateStore modes, group-scope privacy, map pin DOM & Settings
         },
         setAttribute(k, v) { this.attrs[k] = v; },
         addEventListener(ev, fn) { this[`_on_${ev}`] = fn; },
-        appendChild(ch) { this.children.push(ch); },
+        appendChild(ch) { this.children.push(ch); ch.parentNode = this; },
       };
     };
     globalThis.document = { createElement: mkNode };
@@ -483,15 +488,42 @@ await testAsync("SSE client subpath /map/ resolution, 6 live events, remote 3-ti
   });
   assert.equal(dashRemoteUrl, "http://mybox.ts.net:18768/");
 
+  const publicUrl = computeReachableStandaloneUrl({
+    location: new URL("https://test.invalid/map/index.html?scope=group&other=omit#private"),
+    tunnelUrl: "https://else.invalid/",
+  });
+  assert.equal(publicUrl, "https://test.invalid/map/?scope=group");
+  assert.equal(computeReachableStandaloneUrl({
+    location: { protocol: "about:" }, isDashboardHost: true, standaloneEnabled: false,
+  }), "");
+  let address;
+  let unsafeCalls = 0;
+  const pending = await openStandaloneFullscreen({
+    url: "http://localhost:18768/?scope=private&other=omit#private",
+    location: { hostname: "localhost", search: "?scope=group" },
+    win: { open: () => null },
+    apiClient: { openLocalBrowser: () => { unsafeCalls++; } },
+    onShowPopover: url => { address = url; },
+  });
+  assert.equal(pending.tier, 3);
+  assert.equal(unsafeCalls, 0);
+  assert.equal(address, "http://localhost:18768/?scope=group");
+
   // 3-Tier Standalone Fullscreen tests:
   // Tier 1: window.open succeeds
+  const link = { click() { this.used = true; } };
+  const tab = { closed: false, opener: {}, document: { createElement: () => link } };
   const t1 = await openStandaloneFullscreen({
     url: "https://mybox.ts.net/map/",
     location: { hostname: "mybox.ts.net" },
-    win: { self: {}, top: {}, open: () => ({ closed: false }) },
+    win: { self: {}, top: {}, open: () => tab },
   });
   assert.equal(t1.tier, 1);
   assert.equal(t1.opened, true);
+  assert.equal(link.href, "https://mybox.ts.net/map/");
+  assert.equal(link.referrerPolicy, "no-referrer");
+  assert.equal(tab.opener, null);
+  assert.equal(link.used, true);
 
   // Tier 2: popup blocked + STRICT loopback desktop -> calls POST /api/ui/open-browser
   let localApiCalled = 0;

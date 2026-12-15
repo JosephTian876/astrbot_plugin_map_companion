@@ -508,7 +508,6 @@ async def h_scene_preview_prompt(ctx: RouterContext, req: NeutralRequest) -> Htt
             mode=str(payload.get("mode") or "generate"),
             prompt_mode=str(payload.get("prompt_mode") or "blend_scene"),
             negative_prompt=str(payload.get("negative_prompt") or payload.get("uc") or ""),
-            nai_model_override=str(payload.get("nai_model_override") or ""),
             llm_provider_id=str(payload.get("llm_provider_id") or ""),
             refine_prompt_with_llm=refine_flag,
             scope_kind=scope,
@@ -539,7 +538,6 @@ async def h_scene_generate_art(ctx: RouterContext, req: NeutralRequest) -> HttpR
         prompt_mode = str(payload.get("prompt_mode") or "blend_scene").strip().lower()
         custom_note = str(payload.get("custom_note") or "")
         negative_prompt = str(payload.get("negative_prompt") or payload.get("uc") or "")
-        nai_model_override = str(payload.get("nai_model_override") or "")
         llm_provider_id = str(payload.get("llm_provider_id") or "")
         prompt_override = str(payload.get("prompt_override") or "")
         base_cache_key = str(payload.get("base_cache_key") or "")
@@ -590,7 +588,6 @@ async def h_scene_generate_art(ctx: RouterContext, req: NeutralRequest) -> HttpR
                 mode=mode,
                 prompt_mode=prompt_mode,
                 negative_prompt=negative_prompt,
-                nai_model_override=nai_model_override,
                 llm_provider_id=llm_provider_id,
                 refine_prompt_with_llm=refine_flag,
                 save_to_companion_album=save_to_companion_album,

@@ -89,12 +89,8 @@ export function getFlooringPatternFill(flooring, roomKind = "living") {
   return `url(#mc-floor-${id})`;
 }
 
-/**
- * 构建 6 套 SVG <pattern> 建筑地板纹理定义，跟随 5 套语义令牌主题自适应明暗。
- */
-export function buildFlooringPatternDefs(idPrefix = "mc-floor-") {
-  return `
-    <pattern id="${idPrefix}oak_plank" width="48" height="24" patternUnits="userSpaceOnUse">
+const FLOOR_PATTERNS = {
+  oak_plank: idPrefix => `<pattern id="${idPrefix}oak_plank" width="48" height="24" patternUnits="userSpaceOnUse">
       <rect width="48" height="24" fill="var(--mc-indoor-floor)" />
       <rect x="0" y="0" width="48" height="12" fill="var(--mc-indoor-wood)" fill-opacity="0.16" />
       <rect x="0" y="12" width="48" height="12" fill="var(--mc-indoor-wood)" fill-opacity="0.10" />
@@ -103,30 +99,30 @@ export function buildFlooringPatternDefs(idPrefix = "mc-floor-") {
       <line x1="18" y1="0" x2="18" y2="12" stroke="var(--mc-indoor-furn-stroke)" stroke-opacity="0.18" stroke-width="0.6" />
       <line x1="38" y1="12" x2="38" y2="24" stroke="var(--mc-indoor-furn-stroke)" stroke-opacity="0.18" stroke-width="0.6" />
       <path d="M4 5 Q11 4 16 6 M24 18 Q30 16.5 36 18.5" fill="none" stroke="var(--mc-indoor-wood)" stroke-opacity="0.24" stroke-width="0.6" />
-    </pattern>
-    <pattern id="${idPrefix}herringbone" width="28" height="28" patternUnits="userSpaceOnUse">
+    </pattern>`,
+  herringbone: idPrefix => `<pattern id="${idPrefix}herringbone" width="28" height="28" patternUnits="userSpaceOnUse">
       <rect width="28" height="28" fill="var(--mc-indoor-floor-alt)" />
       <path d="M0 14 L14 0 L28 14 M0 28 L14 14 L28 28" fill="none" stroke="var(--mc-indoor-wood)" stroke-opacity="0.34" stroke-width="1.1" />
       <path d="M7 7 L14 14 L21 7" fill="none" stroke="var(--mc-indoor-furn-stroke)" stroke-opacity="0.20" stroke-width="0.7" />
       <polygon points="0,14 14,0 14,7 7,14" fill="var(--mc-indoor-wood)" fill-opacity="0.14" />
       <polygon points="14,14 28,0 28,7 21,14" fill="var(--mc-indoor-wood)" fill-opacity="0.09" />
-    </pattern>
-    <pattern id="${idPrefix}slate_tile" width="36" height="36" patternUnits="userSpaceOnUse">
+    </pattern>`,
+  slate_tile: idPrefix => `<pattern id="${idPrefix}slate_tile" width="36" height="36" patternUnits="userSpaceOnUse">
       <rect width="36" height="36" fill="var(--mc-indoor-floor-alt)" />
       <rect x="0.6" y="0.6" width="16.8" height="16.8" rx="1" fill="var(--mc-map-land-stroke)" fill-opacity="0.14" stroke="var(--mc-indoor-furn-stroke)" stroke-opacity="0.22" stroke-width="0.7" />
       <rect x="18.6" y="0.6" width="16.8" height="16.8" rx="1" fill="var(--mc-map-land-stroke)" fill-opacity="0.09" stroke="var(--mc-indoor-furn-stroke)" stroke-opacity="0.22" stroke-width="0.7" />
       <rect x="9.6" y="18.6" width="16.8" height="16.8" rx="1" fill="var(--mc-map-land-stroke)" fill-opacity="0.12" stroke="var(--mc-indoor-furn-stroke)" stroke-opacity="0.22" stroke-width="0.7" />
       <line x1="0" y1="18" x2="36" y2="18" stroke="var(--mc-indoor-furn-stroke)" stroke-opacity="0.20" stroke-width="0.7" />
-    </pattern>
-    <pattern id="${idPrefix}tatami" width="44" height="22" patternUnits="userSpaceOnUse">
+    </pattern>`,
+  tatami: idPrefix => `<pattern id="${idPrefix}tatami" width="44" height="22" patternUnits="userSpaceOnUse">
       <rect width="44" height="22" fill="var(--mc-indoor-floor)" />
       <rect x="1" y="1" width="42" height="20" fill="var(--mc-indoor-plant)" fill-opacity="0.13" stroke="var(--mc-indoor-plant)" stroke-opacity="0.34" stroke-width="1.3" />
       <line x1="2" y1="5" x2="42" y2="5" stroke="var(--mc-indoor-wood)" stroke-opacity="0.16" stroke-width="0.6" />
       <line x1="2" y1="9" x2="42" y2="9" stroke="var(--mc-indoor-wood)" stroke-opacity="0.16" stroke-width="0.6" />
       <line x1="2" y1="13" x2="42" y2="13" stroke="var(--mc-indoor-wood)" stroke-opacity="0.16" stroke-width="0.6" />
       <line x1="2" y1="17" x2="42" y2="17" stroke="var(--mc-indoor-wood)" stroke-opacity="0.16" stroke-width="0.6" />
-    </pattern>
-    <pattern id="${idPrefix}terrazzo" width="40" height="40" patternUnits="userSpaceOnUse">
+    </pattern>`,
+  terrazzo: idPrefix => `<pattern id="${idPrefix}terrazzo" width="40" height="40" patternUnits="userSpaceOnUse">
       <rect width="40" height="40" fill="var(--mc-surface-soft)" />
       <polygon points="6,8 11,6 10,12" fill="var(--mc-accent)" fill-opacity="0.26" />
       <polygon points="24,10 29,9 27,15" fill="var(--mc-indoor-plant)" fill-opacity="0.26" />
@@ -134,22 +130,25 @@ export function buildFlooringPatternDefs(idPrefix = "mc-floor-") {
       <polygon points="31,27 36,25 35,31" fill="var(--mc-indoor-furn-stroke)" fill-opacity="0.22" />
       <circle cx="8" cy="32" r="1.8" fill="var(--mc-accent)" fill-opacity="0.22" />
       <circle cx="33" cy="8" r="1.4" fill="var(--mc-indoor-wood)" fill-opacity="0.28" />
-    </pattern>
-    <pattern id="${idPrefix}woven_rug" width="24" height="24" patternUnits="userSpaceOnUse">
+    </pattern>`,
+  woven_rug: idPrefix => `<pattern id="${idPrefix}woven_rug" width="24" height="24" patternUnits="userSpaceOnUse">
       <rect width="24" height="24" fill="var(--mc-indoor-fabric)" fill-opacity="0.72" />
       <path d="M12 2 L22 12 L12 22 L2 12 Z" fill="none" stroke="var(--mc-accent)" stroke-opacity="0.28" stroke-width="1" />
       <path d="M0 0 L24 24 M24 0 L0 24" stroke="var(--mc-indoor-furn-stroke)" stroke-opacity="0.10" stroke-width="0.6" />
       <circle cx="12" cy="12" r="1.8" fill="var(--mc-accent)" fill-opacity="0.26" />
-    </pattern>
-  `;
+    </pattern>`,
+};
+
+export function buildFlooringPatternDefs(idPrefix = "mc-floor-") {
+  return Object.values(FLOOR_PATTERNS).map(render => render(idPrefix)).join("");
 }
 
-export function renderFlooringSwatchSvg(flooringId) {
+export function renderFlooringSwatchSvg(flooringId, prefix = "mc-sw-") {
   const id = normalizeFlooringId(flooringId);
-  const pid = `mc-sw-${id}-`;
+  const pid = prefix;
   return `
     <svg class="mc-flooring-swatch-svg" viewBox="0 0 44 28" width="44" height="28" aria-hidden="true">
-      <defs>${buildFlooringPatternDefs(pid)}</defs>
+      <defs>${FLOOR_PATTERNS[id](pid)}</defs>
       <rect x="0.5" y="0.5" width="43" height="27" rx="4" fill="url(#${pid}${id})" stroke="var(--mc-line-firm)" stroke-width="1" />
     </svg>
   `;
@@ -447,64 +446,39 @@ export function rotateFurniturePiece(item, room) {
     h: Number(newH.toFixed(1)),
     rotation: nextRot,
   };
-  if (isOutsideDoorClearance(candidate, room, 6)) return candidate;
-  // 若旋转后触碰门扇区，则自动沿安全位置微调
-  const snapped = findSafePositionInRoom(candidate, room, []);
-  return { ...candidate, x: snapped.x, y: snapped.y };
+  if (pieceFits(candidate, room, item)) return candidate;
+  const others = (room.furniture || []).filter(other => other !== item && other.type !== "rug");
+  const snapped = findSafePositionInRoom(candidate, room, candidate.type === "rug" ? [] : others);
+  return snapped ? { ...candidate, ...snapped } : null;
+}
+
+export function pieceFits(piece, room, original = null) {
+  return piece.type === "rug" || (isOutsideDoorClearance(piece, room, 6) &&
+    !(room.furniture || []).some(other => other !== original && other.type !== "rug" && rectsOverlap(other, piece)));
 }
 
 function findSafePositionInRoom(piece, room, placedRects = []) {
   const pad = 10;
-  const rx = Number(room?.x || 0);
-  const ry = Number(room?.y || 0);
-  const rw = Math.max(60, Number(room?.w || 200));
-  const rh = Math.max(60, Number(room?.h || 160));
-  const w = Math.min(rw - pad * 2, Math.max(14, Number(piece?.w || 44)));
-  const h = Math.min(rh - pad * 2, Math.max(14, Number(piece?.h || 36)));
-  const doorRects = getDoorClearanceRects(room, 6);
-  const step = 12;
-
-  const tryPos = (x, y) => {
-    const cand = { x, y, w, h };
-    if (x < rx + pad - 0.1 || y < ry + pad - 0.1 || x + w > rx + rw - pad + 0.1 || y + h > ry + rh - pad + 0.1) {
-      return false;
-    }
-    if (!doorRects.every((dr) => !rectsOverlap(cand, dr))) return false;
-    if (!placedRects.every((pr) => !rectsOverlap(cand, pr))) return false;
-    return true;
-  };
-
-  // 优先沿四面墙贴边搜索：上墙 -> 左墙 -> 下墙 -> 右墙
-  const maxX = Math.max(rx + pad, rx + rw - pad - w);
-  const maxY = Math.max(ry + pad, ry + rh - pad - h);
-  for (let x = rx + pad; x <= maxX; x += step) {
-    if (tryPos(x, ry + pad + 18)) return { x: Number(x.toFixed(1)), y: Number((ry + pad + 18).toFixed(1)) };
+  const minX = room.x + pad, minY = room.y + pad;
+  const maxX = room.x + room.w - piece.w - pad, maxY = room.y + room.h - piece.h - pad;
+  const blockers = [...getDoorClearanceRects(room, 6), ...placedRects];
+  const xs = new Set([minX, maxX]);
+  const ys = new Set([minY + 18, minY, maxY]);
+  for (const rect of blockers) {
+    xs.add(rect.x + rect.w);
+    xs.add(rect.x - piece.w);
+    ys.add(rect.y + rect.h);
+    ys.add(rect.y - piece.h);
   }
-  for (let y = ry + pad + 18; y <= maxY; y += step) {
-    if (tryPos(rx + pad, y)) return { x: Number((rx + pad).toFixed(1)), y: Number(y.toFixed(1)) };
-  }
-  for (let x = rx + pad; x <= maxX; x += step) {
-    if (tryPos(x, maxY)) return { x: Number(x.toFixed(1)), y: Number(maxY.toFixed(1)) };
-  }
-  for (let y = ry + pad + 18; y <= maxY; y += step) {
-    if (tryPos(maxX, y)) return { x: Number(maxX.toFixed(1)), y: Number(y.toFixed(1)) };
-  }
-  // 内部网格扫描（避开门扇与已摆家具）
-  for (let y = ry + pad + 12; y <= maxY; y += step) {
-    for (let x = rx + pad; x <= maxX; x += step) {
-      if (tryPos(x, y)) return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)) };
+  for (const y of ys) {
+    if (y < minY || y > maxY) continue;
+    for (const x of xs) {
+      if (x < minX || x > maxX) continue;
+      const candidate = { ...piece, x: Number(x.toFixed(1)), y: Number(y.toFixed(1)) };
+      if (!blockers.some(rect => rectsOverlap(candidate, rect))) return { x: candidate.x, y: candidate.y };
     }
   }
-  // 最宽松回退：仅严格避开门扇避让区
-  for (let y = ry + pad; y <= maxY; y += 8) {
-    for (let x = rx + pad; x <= maxX; x += 8) {
-      const cand = { x, y, w, h };
-      if (doorRects.every((dr) => !rectsOverlap(cand, dr))) {
-        return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)) };
-      }
-    }
-  }
-  return { x: Number((rx + pad).toFixed(1)), y: Number((ry + pad).toFixed(1)) };
+  return null;
 }
 
 /**
@@ -520,6 +494,7 @@ export function addRecommendedFurnitureToRoom(room, preset) {
     .filter((f) => String(f?.type || "").toLowerCase() !== "rug")
     .map((f) => ({ x: Number(f.x), y: Number(f.y), w: Number(f.w), h: Number(f.h) }));
   const pos = findSafePositionInRoom({ w, h }, room, preset.type === "rug" ? [] : solidPlaced);
+  if (!pos || existing.length >= 40) return null;
   const nextItem = {
     type: preset.type,
     label: preset.label,
@@ -552,7 +527,8 @@ export function smartWallSnapFurniture(room) {
     .filter((f) => String(f?.type || "").toLowerCase() !== "rug")
     .sort((a, b) => Number(b.w || 0) * Number(b.h || 0) - Number(a.w || 0) * Number(a.h || 0));
 
-  const outRugs = rugs.map((rug) => {
+  const arranged = new Map();
+  for (const rug of rugs) {
     const w = Math.min(rw - pad * 2 - 8, Math.max(24, Number(rug.w || 120)));
     const h = Math.min(rh - pad * 2 - 22, Math.max(24, Number(rug.h || 80)));
     let cx = clamp(rx + (rw - w) * 0.5, rx + pad, rx + rw - pad - w);
@@ -560,25 +536,26 @@ export function smartWallSnapFurniture(room) {
     const centered = { x: cx, y: cy, w, h };
     if (!doorRects.every((dr) => !rectsOverlap(centered, dr))) {
       const safe = findSafePositionInRoom({ w, h }, room, []);
+      if (!safe) return null;
       cx = safe.x;
       cy = safe.y;
     }
-    return {
+    arranged.set(rug, {
       ...rug,
       x: Number(cx.toFixed(1)),
       y: Number(cy.toFixed(1)),
       w: Number(w.toFixed(1)),
       h: Number(h.toFixed(1)),
       rotation: Number(rug.rotation || 0) % 360,
-    };
-  });
+    });
+  }
 
   const placedSolids = [];
-  const outSolids = [];
   for (const item of solids) {
     const w = Math.min(rw - pad * 2, Math.max(14, Number(item.w || 44)));
     const h = Math.min(rh - pad * 2, Math.max(14, Number(item.h || 34)));
     const pos = findSafePositionInRoom({ w, h }, room, placedSolids);
+    if (!pos) return null;
     const finalItem = {
       ...item,
       x: pos.x,
@@ -588,10 +565,10 @@ export function smartWallSnapFurniture(room) {
       rotation: Number(item.rotation || 0) % 360,
     };
     placedSolids.push({ x: finalItem.x - 4, y: finalItem.y - 4, w: finalItem.w + 8, h: finalItem.h + 8 });
-    outSolids.push(finalItem);
+    arranged.set(item, finalItem);
   }
 
-  return [...outRugs, ...outSolids];
+  return items.map(item => arranged.get(item));
 }
 
 // ==================== 5. 室内楼层、地板与智能软装工坊面板（3 标签页右侧抽屉） ====================
@@ -673,6 +650,7 @@ export function renderIndoorStudioPanel(container, state, callbacks = {}) {
   const allRooms = floors.flatMap((fl) => (fl.rooms || []).map((r) => ({ ...r, floor_id: fl.floor_id })));
   const activeRoom =
     allRooms.find((r) => r.room_id === state?.inspectedRoomId) ||
+    allRooms.find((r) => r.floor_id === state?.activeIndoorFloorId) ||
     allRooms.find((r) => r.room_id === state?.scene_snapshot?.room_id) ||
     allRooms[0] ||
     null;
@@ -687,6 +665,7 @@ export function renderIndoorStudioPanel(container, state, callbacks = {}) {
     ? callbacks.activeTab
     : "furniture";
   const isDrawer = Boolean(callbacks.drawerMode);
+  const visible = name => !isDrawer || activeTab === name;
 
   const roomOptions = allRooms
     .map(
@@ -702,17 +681,17 @@ export function renderIndoorStudioPanel(container, state, callbacks = {}) {
     )
     .join("");
 
-  const flooringSwatchesHtml = FLOORING_MATERIALS.map((mat) => {
+  const flooringSwatchesHtml = !visible("flooring") ? "" : FLOORING_MATERIALS.map((mat) => {
     const selected = mat.id === currentFlooring;
     return `
       <button type="button" class="mc-flooring-swatch${selected ? " is-active" : ""}" data-pick-flooring="${esc(mat.id)}" title="${esc(mat.desc)}">
-        ${renderFlooringSwatchSvg(mat.id)}
+        ${renderFlooringSwatchSvg(mat.id, isDrawer ? "mc-drawer-sw-" : "mc-studio-sw-")}
         <span class="mc-flooring-swatch-name">${esc(mat.label)}</span>
       </button>
     `;
   }).join("");
 
-  const recommendChipsHtml = recommended
+  const recommendChipsHtml = !visible("furniture") ? "" : recommended
     .map(
       (rec, idx) => `
       <button type="button" class="mc-btn mc-btn-sm mc-furn-rec-chip" data-add-rec-furn="${idx}">
@@ -722,7 +701,7 @@ export function renderIndoorStudioPanel(container, state, callbacks = {}) {
     )
     .join("");
 
-  const catalogGridHtml = FURNITURE_CATALOG.map(
+  const catalogGridHtml = !visible("furniture") ? "" : FURNITURE_CATALOG.map(
     (item, idx) => `
       <button type="button" class="mc-furn-card" draggable="true" data-catalog-idx="${idx}" title="点击直接放入当前房间，或拖到左侧平面图任意位置">
         <span class="mc-furn-card-ico" aria-hidden="true">${item.icon}</span>
@@ -734,7 +713,7 @@ export function renderIndoorStudioPanel(container, state, callbacks = {}) {
     `
   ).join("");
 
-  const furnListHtml = currentFurn.length
+  const furnListHtml = visible("furniture") && currentFurn.length
     ? currentFurn
         .map(
           (item, idx) => `
@@ -759,14 +738,14 @@ export function renderIndoorStudioPanel(container, state, callbacks = {}) {
     (m) => `<option value="${esc(m.id)}" ${m.id === mobileKind ? "selected" : ""}>${esc(m.label)}</option>`
   ).join("");
 
-  const roomPickerBlock = activeRoom
+  const roomPickerBlock = isDrawer && activeRoom
     ? `<div class="mc-field" style="margin-bottom:2px;">
          <label class="mc-label">当前装修房间</label>
-         <select class="mc-select" data-role="studio-room-select">${roomOptions}</select>
+         <select class="mc-select" data-role="studio-room-select" aria-label="当前装修房间">${roomOptions}</select>
        </div>`
     : "";
 
-  const tabFurnitureHtml = activeRoom
+  const tabFurnitureHtml = visible("furniture") && activeRoom
     ? `
       ${roomPickerBlock}
       <div class="mc-indoor-studio-block">
@@ -792,13 +771,13 @@ export function renderIndoorStudioPanel(container, state, callbacks = {}) {
           <span>已摆放在「${esc(activeRoom.name)}」</span>
           <span class="mc-badge">${currentFurn.length} 件</span>
         </div>
-        <p class="mc-hint" style="margin:0;">提示：也可直接在左侧平面图上拖拽家具、单击旋转、换款或移除，最后点顶部「保存修改」生效。</p>
+        <p class="mc-hint">${isDrawer ? "家具可以拖动、旋转、换款或移除。点「保存修改」后生效。" : "这里的改动会立即保存。点击家具名称可在平面图中查看。"}</p>
         <div class="mc-furn-list">${furnListHtml}</div>
       </div>
     `
     : `<p class="mc-hint">请先在左侧平面图选择一个房间。</p>`;
 
-  const tabFlooringHtml = activeRoom
+  const tabFlooringHtml = visible("flooring") && activeRoom
     ? `
       ${roomPickerBlock}
       <div class="mc-indoor-studio-block">
@@ -806,13 +785,13 @@ export function renderIndoorStudioPanel(container, state, callbacks = {}) {
           <span>地板材质（${esc(activeRoom.name)}）</span>
           <span class="mc-badge mc-badge-accent">${esc(FLOORING_MATERIALS.find((m) => m.id === currentFlooring)?.label || "暖橡木地板")}</span>
         </div>
-        <p class="mc-hint" style="margin:0;">6 套纯矢量建筑地板纹理，点击即时预览，点顶部「保存修改」持久化。</p>
+        <p class="mc-hint">${isDrawer ? "点击预览，点「保存修改」后生效。" : "选择地板后立即保存。"}</p>
         <div class="mc-flooring-grid">${flooringSwatchesHtml}</div>
       </div>
     `
     : `<p class="mc-hint">请先选择一个房间以自定义地板材质。</p>`;
 
-  const floorManageRowsHtml = floors
+  const floorManageRowsHtml = !visible("floors") ? "" : floors
     .map(
       (fl, idx) => `
         <div class="mc-floor-manage-row">
@@ -825,7 +804,7 @@ export function renderIndoorStudioPanel(container, state, callbacks = {}) {
     )
     .join("");
 
-  const tabArchitectHtml = renderIndoorArchitectTab({
+  const tabArchitectHtml = !isDrawer || activeTab !== "architect" ? "" : renderIndoorArchitectTab({
     activeSpace,
     floors,
     allRooms,
@@ -836,7 +815,7 @@ export function renderIndoorStudioPanel(container, state, callbacks = {}) {
     aiRemodelNotice: callbacks.aiRemodelNotice || null,
   });
 
-  const tabFloorsHtml = `
+  const tabFloorsHtml = !visible("floors") ? "" : `
     <div class="mc-indoor-studio-block">
       <div class="mc-studio-subhead">
         <span>${renderInlineSvgIcon("floor", 14)} 多楼层结构管理</span>
@@ -900,263 +879,62 @@ export function renderIndoorStudioPanel(container, state, callbacks = {}) {
       <div class="mc-indoor-drawer-body">${bodyHtml}</div>
     `;
   } else {
-    container.innerHTML = `${tabFloorsHtml}${tabFlooringHtml}${tabFurnitureHtml}`;
+    container.innerHTML = `<label class="mc-field mc-studio-room-picker">当前装修房间<select class="mc-select" data-role="studio-room-select">${roomOptions}</select></label>${tabFloorsHtml}${tabFlooringHtml}${tabFurnitureHtml}`;
   }
 
-  // 抽屉开关与标签页切换
-  container.querySelector('[data-action="close-drawer"]')?.addEventListener("click", () => {
-    callbacks.onCloseDrawer?.();
-  });
-  container.querySelectorAll("[data-studio-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      callbacks.onChangeTab?.(btn.getAttribute("data-studio-tab"));
-    });
-  });
+  container._mcStudioEvents?.abort();
+  const events = container._mcStudioEvents = new AbortController();
+  const bind = (type, handler) => container.addEventListener(type, handler, { signal: events.signal });
+  if (isDrawer && activeTab === "architect") bindIndoorArchitectEvents(container, { activeSpace, activeRoom, callbacks });
 
-  // 房间/楼层/移动基地事件
-  container.querySelector('[data-role="studio-room-select"]')?.addEventListener("change", (e) => {
-    const rid = e.target.value;
-    const picked = allRooms.find((r) => r.room_id === rid);
-    if (picked) callbacks.onSelectStudioRoom?.(picked.room_id, picked.floor_id);
-  });
-
-  container.querySelectorAll("[data-rename-floor]").forEach((inp) => {
-    inp.addEventListener("change", () => {
-      const fid = inp.getAttribute("data-rename-floor");
-      const label = inp.value.trim();
-      if (!fid || !label) return;
-      if (typeof callbacks.onDraftFloorRename === "function") {
-        callbacks.onDraftFloorRename(fid, label);
-      } else {
-        callbacks.onIndoorMutation?.({ space_id: activeSpace.space_id, action: "rename_floor", floor_id: fid, label });
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-reorder-floor]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const fid = btn.getAttribute("data-reorder-floor");
-      const delta = Number(btn.getAttribute("data-delta") || 0);
-      if (!fid || !delta) return;
-      if (typeof callbacks.onDraftFloorReorder === "function") {
-        callbacks.onDraftFloorReorder(fid, delta);
-      } else {
-        const order = floors.map((f) => f.floor_id);
-        const i = order.indexOf(fid);
-        const j = i + delta;
-        if (i >= 0 && j >= 0 && j < order.length) {
-          [order[i], order[j]] = [order[j], order[i]];
-          callbacks.onIndoorMutation?.({ space_id: activeSpace.space_id, action: "reorder_floors", floor_order: order });
-        }
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-delete-floor]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const fid = btn.getAttribute("data-delete-floor");
-      if (!fid) return;
-      if (typeof callbacks.onDraftFloorDelete === "function") {
-        callbacks.onDraftFloorDelete(fid);
-      } else {
-        callbacks.onIndoorMutation?.({ space_id: activeSpace.space_id, action: "delete_floor", floor_id: fid });
-      }
-    });
-  });
-
-  container.querySelector('[data-action="add-floor"]')?.addEventListener("click", () => {
-    const input = container.querySelector('[data-role="new-floor-label"]');
-    const rawLabel = input?.value?.trim() || "";
-    const isBasement = /^b\d/i.test(rawLabel) || rawLabel.includes("地下");
-    const nextNum = floors.filter((f) => Number(f.level ?? 1) > 0).length + 1;
-    const floorId = isBasement ? "B1" : `F${nextNum}`;
-    const label = rawLabel || (isBasement ? "地下1层 · 影音储藏间" : `${nextNum}层 · 扩建空间`);
-    if (typeof callbacks.onDraftFloorAdd === "function") {
-      callbacks.onDraftFloorAdd({ floorId, label, level: isBasement ? -1 : nextNum });
-    } else {
-      callbacks.onIndoorMutation?.({
-        space_id: activeSpace.space_id,
-        action: "add_floor",
-        floor_id: floorId,
-        label,
-        level: isBasement ? -1 : nextNum,
-      });
+  bind("change", event => {
+    const control = event.target;
+    const role = control.dataset.role;
+    if (role === "studio-room-select") {
+      const room = allRooms.find(item => item.room_id === control.value);
+      if (room) callbacks.onSelectStudioRoom?.(room.room_id, room.floor_id);
+    } else if (control.dataset.renameFloor && control.value.trim()) {
+      callbacks.onDraftFloorRename?.(control.dataset.renameFloor, control.value.trim());
+    } else if (role === "mobile-base-toggle" || role === "mobile-base-kind") {
+      const enabled = container.querySelector('[data-role="mobile-base-toggle"]').checked;
+      const kind = container.querySelector('[data-role="mobile-base-kind"]').value;
+      const preset = MOBILE_BASE_PRESETS.find(item => item.id === kind);
+      callbacks.onDraftMobileBase?.({ is_mobile_base: enabled, mobile_base_kind: kind, mobile_base_label: preset?.label || "移动基地" });
     }
   });
 
-  container.querySelector('[data-action="move-room-floor"]')?.addEventListener("click", () => {
-    const targetFloorId = container.querySelector('[data-role="move-floor-select"]')?.value;
-    if (!activeRoom || !targetFloorId || targetFloorId === activeRoom.floor_id) return;
-    if (typeof callbacks.onDraftMoveRoomFloor === "function") {
-      callbacks.onDraftMoveRoomFloor(activeRoom.room_id, targetFloorId);
-    } else {
-      callbacks.onIndoorMutation?.({
-        space_id: activeSpace.space_id,
-        action: "move_room_floor",
-        room_id: activeRoom.room_id,
-        target_floor_id: targetFloorId,
-      });
+  bind("dragstart", event => {
+    const button = event.target.closest?.("[data-catalog-idx]");
+    const preset = FURNITURE_CATALOG[button?.dataset.catalogIdx];
+    if (!preset || !isDrawer) return;
+    event.dataTransfer?.setData("application/x-mc-furniture", JSON.stringify(preset));
+    event.dataTransfer?.setData("text/plain", preset.type);
+  });
+
+  bind("click", event => {
+    const control = event.target.closest?.("button");
+    if (!control || !container.contains(control) || control.disabled) return;
+    const attrs = control.dataset;
+    if (attrs.studioTab) return callbacks.onChangeTab?.(attrs.studioTab);
+    if (attrs.action === "close-drawer") return callbacks.onCloseDrawer?.();
+    if (attrs.reorderFloor) return callbacks.onDraftFloorReorder?.(attrs.reorderFloor, Number(attrs.delta));
+    if (attrs.deleteFloor) return callbacks.onDraftFloorDelete?.(attrs.deleteFloor);
+    if (attrs.action === "add-floor") {
+      const input = container.querySelector('[data-role="new-floor-label"]');
+      return callbacks.onDraftFloorAdd?.({ label: input.value.trim() });
     }
-  });
-
-  const mobileToggle = container.querySelector('[data-role="mobile-base-toggle"]');
-  const mobileSelect = container.querySelector('[data-role="mobile-base-kind"]');
-  const commitMobileBase = () => {
-    const enabled = Boolean(mobileToggle?.checked);
-    const kind = mobileSelect?.value || "campervan";
-    const preset = MOBILE_BASE_PRESETS.find((m) => m.id === kind);
-    const patch = {
-      is_mobile_base: enabled,
-      mobile_base_kind: kind,
-      mobile_base_label: preset?.label || "移动基地",
-    };
-    if (typeof callbacks.onDraftMobileBase === "function") {
-      callbacks.onDraftMobileBase(patch);
-    } else {
-      callbacks.onIndoorMutation?.({
-        space_id: activeSpace.space_id,
-        action: "set_mobile_base",
-        ...patch,
-      });
-    }
-  };
-  mobileToggle?.addEventListener("change", commitMobileBase);
-  mobileSelect?.addEventListener("change", commitMobileBase);
-
-  if (activeTab === "architect") {
-    bindIndoorArchitectEvents(container, { activeSpace, activeRoom, callbacks });
-  }
-
-  // 地板材质（支持草稿预览）
-  container.querySelectorAll("[data-pick-flooring]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (!activeRoom) return;
-      const matId = btn.getAttribute("data-pick-flooring");
-      if (typeof callbacks.onDraftFlooring === "function") {
-        callbacks.onDraftFlooring(activeRoom.room_id, matId);
-      } else {
-        callbacks.onIndoorMutation?.({
-          space_id: activeSpace.space_id,
-          action: "set_room_flooring",
-          room_id: activeRoom.room_id,
-          flooring: matId,
-        });
-      }
-    });
-  });
-
-  // 推荐芯片添加
-  container.querySelectorAll("[data-add-rec-furn]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (!activeRoom) return;
-      const idx = Number(btn.getAttribute("data-add-rec-furn"));
-      const preset = recommended[idx];
-      if (!preset) return;
-      if (typeof callbacks.onDraftAddFurniture === "function") {
-        callbacks.onDraftAddFurniture(activeRoom.room_id, preset);
-      } else {
-        const nextFurn = addRecommendedFurnitureToRoom(activeRoom, preset);
-        callbacks.onIndoorMutation?.({
-          space_id: activeSpace.space_id,
-          action: "update_room_furniture",
-          room_id: activeRoom.room_id,
-          furniture: nextFurn,
-        });
-      }
-    });
-  });
-
-  // 全部家具目录卡片：点击置入 + 原生拖拽放置到平面图
-  container.querySelectorAll("[data-catalog-idx]").forEach((btn) => {
-    const idx = Number(btn.getAttribute("data-catalog-idx"));
-    const preset = FURNITURE_CATALOG[idx];
-    if (!preset) return;
-    btn.addEventListener("click", () => {
-      if (!activeRoom) return;
-      if (typeof callbacks.onDraftAddFurniture === "function") {
-        callbacks.onDraftAddFurniture(activeRoom.room_id, preset);
-      } else {
-        const nextFurn = addRecommendedFurnitureToRoom(activeRoom, preset);
-        callbacks.onIndoorMutation?.({
-          space_id: activeSpace.space_id,
-          action: "update_room_furniture",
-          room_id: activeRoom.room_id,
-          furniture: nextFurn,
-        });
-      }
-    });
-    btn.addEventListener("dragstart", (ev) => {
-      ev.dataTransfer?.setData("application/x-mc-furniture", JSON.stringify(preset));
-      ev.dataTransfer?.setData("text/plain", preset.type);
-    });
-  });
-
-  container.querySelectorAll("[data-focus-furn]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (!activeRoom) return;
-      callbacks.onSelectFurniture?.(activeRoom.room_id, Number(btn.getAttribute("data-focus-furn")));
-    });
-  });
-
-  container.querySelectorAll("[data-rotate-furn]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (!activeRoom) return;
-      const idx = Number(btn.getAttribute("data-rotate-furn"));
-      if (typeof callbacks.onDraftRotateFurniture === "function") {
-        callbacks.onDraftRotateFurniture(activeRoom.room_id, idx);
-      } else {
-        const target = currentFurn[idx];
-        if (!target) return;
-        const rotated = rotateFurniturePiece(target, activeRoom);
-        const nextFurn = currentFurn.map((f, i) => (i === idx ? rotated : f));
-        callbacks.onIndoorMutation?.({
-          space_id: activeSpace.space_id,
-          action: "update_room_furniture",
-          room_id: activeRoom.room_id,
-          furniture: nextFurn,
-        });
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-variant-furn]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (!activeRoom) return;
-      const idx = Number(btn.getAttribute("data-variant-furn"));
-      callbacks.onDraftCycleVariant?.(activeRoom.room_id, idx);
-    });
-  });
-
-  container.querySelectorAll("[data-remove-furn]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (!activeRoom) return;
-      const idx = Number(btn.getAttribute("data-remove-furn"));
-      if (typeof callbacks.onDraftRemoveFurniture === "function") {
-        callbacks.onDraftRemoveFurniture(activeRoom.room_id, idx);
-      } else {
-        const nextFurn = currentFurn.filter((_, i) => i !== idx);
-        callbacks.onIndoorMutation?.({
-          space_id: activeSpace.space_id,
-          action: "update_room_furniture",
-          room_id: activeRoom.room_id,
-          furniture: nextFurn,
-        });
-      }
-    });
-  });
-
-  container.querySelector('[data-action="smart-wall-snap"]')?.addEventListener("click", () => {
     if (!activeRoom) return;
-    const snapped = smartWallSnapFurniture(activeRoom);
-    if (typeof callbacks.onDraftSetRoomFurniture === "function") {
-      callbacks.onDraftSetRoomFurniture(activeRoom.room_id, snapped);
-    } else {
-      callbacks.onIndoorMutation?.({
-        space_id: activeSpace.space_id,
-        action: "update_room_furniture",
-        room_id: activeRoom.room_id,
-        furniture: snapped,
-      });
-    }
+    const id = activeRoom.room_id;
+    if (attrs.action === "move-room-floor") {
+      const floorId = container.querySelector('[data-role="move-floor-select"]')?.value;
+      if (floorId && floorId !== activeRoom.floor_id) callbacks.onDraftMoveRoomFloor?.(id, floorId);
+    } else if (attrs.pickFlooring) callbacks.onDraftFlooring?.(id, attrs.pickFlooring);
+    else if (attrs.addRecFurn != null) callbacks.onDraftAddFurniture?.(id, recommended[Number(attrs.addRecFurn)]);
+    else if (attrs.catalogIdx != null) callbacks.onDraftAddFurniture?.(id, FURNITURE_CATALOG[Number(attrs.catalogIdx)]);
+    else if (attrs.focusFurn != null) callbacks.onSelectFurniture?.(id, Number(attrs.focusFurn));
+    else if (attrs.rotateFurn != null) callbacks.onDraftRotateFurniture?.(id, Number(attrs.rotateFurn));
+    else if (attrs.variantFurn != null) callbacks.onDraftCycleVariant?.(id, Number(attrs.variantFurn));
+    else if (attrs.removeFurn != null) callbacks.onDraftRemoveFurniture?.(id, Number(attrs.removeFurn));
+    else if (attrs.action === "smart-wall-snap") callbacks.onDraftSetRoomFurniture?.(id, isDrawer ? smartWallSnapFurniture(activeRoom) : null);
   });
 }

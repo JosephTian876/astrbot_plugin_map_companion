@@ -160,10 +160,9 @@ class RuntimeConfigService(StateSnapshotMixin):
             "image_backend_preference": (
                 str(self.config.get("image_backend_preference") or "auto").strip().lower()
                 if str(self.config.get("image_backend_preference") or "auto").strip().lower()
-                in ("auto", "private_companion", "nai_image", "openai_compatible")
+                in ("auto", "private_companion", "openai_compatible")
                 else "auto"
             ),
-            "nai_model_override": "" if is_group else str(self.config.get("nai_model_override") or "").strip(),
             "scene_auto_decision_gate": (
                 "off"
                 if str(self.config.get("scene_auto_decision_gate") or "auto_jev").strip().lower() == "off"
@@ -581,12 +580,9 @@ class RuntimeConfigService(StateSnapshotMixin):
                 validated_updates[key] = str(value or "").strip()[:120]
             elif key == "image_backend_preference":
                 pref_val = str(value or "auto").strip().lower()
-                if pref_val not in ("auto", "private_companion", "nai_image", "openai_compatible"):
-                    pref_val = "auto"
+                if pref_val not in ("auto", "private_companion", "openai_compatible"):
+                    raise ValueError("请选择可用的绘图服务。")
                 validated_updates[key] = pref_val
-            elif key == "nai_model_override":
-                nm_val = str(value or "").strip()[:80]
-                validated_updates[key] = nm_val
             elif key == "scene_auto_decision_gate":
                 gate_val = str(value or "auto_jev").strip().lower()
                 validated_updates[key] = "off" if gate_val in ("off", "false", "0", "disabled") else "auto_jev"

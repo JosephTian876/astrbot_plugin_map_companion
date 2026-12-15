@@ -10,6 +10,8 @@
 
 import { apiClient } from "./api-client.js";
 import { resolveTransitModeMeta } from "./mc-icons.js";
+import { checkbox, describe, reviewDialog } from "./review-dialog.js";
+import { albumDate as normalizeAlbumDate, fittedText, sliceCodePoints, wrapCanvasLines } from "./postcard-text.js";
 import { store } from "./state-store.js";
 import {
   buildJourneyGeoJson,
@@ -27,29 +29,7 @@ function esc(str) {
     .replace(/"/g, "&quot;");
 }
 
-export function normalizeAlbumDate(rawDate) {
-  const raw = String(rawDate || "").trim();
-  const isoMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (isoMatch) {
-    return {
-      dayKey: `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`,
-      stampDate: `${isoMatch[1]}.${isoMatch[2]}.${isoMatch[3]}`,
-      timeShort: raw.slice(11, 16) || "",
-    };
-  }
-  const d = raw ? new Date(raw) : new Date();
-  const valid = Number.isFinite(d.getTime()) ? d : new Date();
-  const y = valid.getFullYear();
-  const m = String(valid.getMonth() + 1).padStart(2, "0");
-  const day = String(valid.getDate()).padStart(2, "0");
-  const hh = String(valid.getHours()).padStart(2, "0");
-  const mm = String(valid.getMinutes()).padStart(2, "0");
-  return {
-    dayKey: `${y}-${m}-${day}`,
-    stampDate: `${y}.${m}.${day}`,
-    timeShort: `${hh}:${mm}`,
-  };
-}
+export { normalizeAlbumDate };
 
 /**
  * 将旅途手账条目按「城市 · 日期」分组，保持最新优先顺序。
@@ -78,7 +58,7 @@ export function resolveAlbumEntryHeadline(entry = {}) {
   const rawPlace = String(entry?.place_name || "").trim();
   const rawRoom = String(entry?.room_name || "").trim();
   const isCommute = rawPlace.startsWith(COMMUTE_TITLE_PREFIX) || Boolean(entry?.is_commute);
-  const placeLabel = (rawPlace || "此刻场景").slice(0, isCommute ? 32 : 24) || "此刻场景";
+  const placeLabel = sliceCodePoints(rawPlace || "此刻场景", isCommute ? 32 : 24) || "此刻场景";
   const roomLabel = isCommute ? "" : rawRoom;
   const headline = roomLabel ? `${placeLabel} · ${roomLabel}` : placeLabel;
   const commuteDestination = isCommute
@@ -90,7 +70,7 @@ export function resolveAlbumEntryHeadline(entry = {}) {
 export function formatPostmarkStampData(entry = {}) {
   const { stampDate } = normalizeAlbumDate(entry.created_at);
   const { placeLabel, roomLabel, headline, isCommute, commuteDestination } = resolveAlbumEntryHeadline(entry);
-  const city = String(entry.city || (isCommute ? "在途驿站" : "旅途驿站")).trim().slice(0, 12) || "旅途驿站";
+  const city = sliceCodePoints(String(entry.city || (isCommute ? "在途驿站" : "旅途驿站")).trim(), 12) || "旅途驿站";
   const weather = String(entry.weather_label || "").trim();
   const mood = String(entry.mood_label || "").trim();
   const caption = String(entry.caption || entry.mood_summary || `${placeLabel}的温柔片刻`).trim();
@@ -135,27 +115,6 @@ export function buildPostcardSpec(entry = {}) {
     },
     data: formatPostmarkStampData(entry),
   };
-}
-
-function wrapCanvasText(ctx, text, maxWidth, maxLines = 2) {
-  const chars = [...String(text || "")];
-  const lines = [];
-  let current = "";
-  for (const ch of chars) {
-    const test = current + ch;
-    if (ctx.measureText(test).width > maxWidth && current) {
-      lines.push(current);
-      current = ch;
-      if (lines.length >= maxLines) break;
-    } else {
-      current = test;
-    }
-  }
-  if (current && lines.length < maxLines) lines.push(current);
-  if (lines.length === maxLines && chars.join("").length > lines.join("").length) {
-    lines[maxLines - 1] = `${lines[maxLines - 1].slice(0, -1)}…`;
-  }
-  return lines;
 }
 
 /**
@@ -217,7 +176,7 @@ export function renderPostcardToCanvas(canvas, entry = {}, imgEl = null) {
     ctx.font = '600 32px Georgia, "Noto Serif SC", "Songti SC", serif';
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(data.placeLabel, artRect.x + artRect.w * 0.5, artRect.y + artRect.h * 0.5);
+    ctx.fillText(fittedText(ctx, data.placeLabel, artRect.w - 28), artRect.x + artRect.w * 0.5, artRect.y + artRect.h * 0.5);
   }
   ctx.restore();
 
@@ -232,10 +191,10 @@ export function renderPostcardToCanvas(canvas, entry = {}, imgEl = null) {
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
   ctx.fillStyle = palette.inkStrong;
-  const headline = String(data.headline || (data.roomLabel ? `${data.placeLabel} · ${data.roomLabel}` : data.placeLabel)).slice(0, 32);
+  const headline = String(data.headline || (data.roomLabel ? `${data.placeLabel} · ${data.roomLabel}` : data.placeLabel));
   const headlineFontPx = headline.length > 18 ? 26 : 32;
   ctx.font = `700 ${headlineFontPx}px "Noto Serif SC", "Songti SC", Georgia, serif`;
-  ctx.fillText(headline, textX, footerTop + (headlineFontPx < 32 ? 8 : 4));
+  ctx.fillText(fittedText(ctx, headline, maxTextW), textX, footerTop + (headlineFontPx < 32 ? 8 : 4));
 
   const metaBits = [data.cityLabel, data.weatherTag, data.moodTag].filter(Boolean);
   let chipX = textX;
@@ -255,7 +214,7 @@ export function renderPostcardToCanvas(canvas, entry = {}, imgEl = null) {
 
   ctx.fillStyle = palette.inkSoft;
   ctx.font = '400 20px "Noto Serif SC", "PingFang SC", serif';
-  const captionLines = wrapCanvasText(ctx, `“${data.caption}”`, maxTextW, 2);
+  const captionLines = wrapCanvasLines(ctx, `“${data.caption}”`, maxTextW, 2);
   captionLines.forEach((line, idx) => {
     ctx.fillText(line, textX, footerTop + 92 + idx * 32);
   });
@@ -294,7 +253,7 @@ export function renderPostcardToCanvas(canvas, entry = {}, imgEl = null) {
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.font = '700 18px "Noto Serif SC", "Songti SC", serif';
-  ctx.fillText(data.cityLabel.slice(0, 6), 0, -34);
+  ctx.fillText(fittedText(ctx, data.cityLabel, 102), 0, -34);
 
   ctx.font = '700 15px ui-monospace, "Cascadia Mono", Consolas, monospace';
   ctx.fillText(data.dateLabel, 0, 2);
@@ -314,81 +273,72 @@ export function renderPostcardToCanvas(canvas, entry = {}, imgEl = null) {
   }
   ctx.restore();
 
-  return spec;
+  return { ...spec, drewArtwork };
 }
 
-function loadImageForCanvas(src) {
-  return new Promise((resolve) => {
-    if (!src || typeof Image === "undefined") {
-      resolve(null);
-      return;
-    }
-    const img = new Image();
-    if (/^https?:\/\//i.test(src)) img.crossOrigin = "anonymous";
-    const timer = setTimeout(() => resolve(null), 6000);
-    img.onload = () => {
-      clearTimeout(timer);
-      resolve(img.naturalWidth > 0 ? img : null);
-    };
-    img.onerror = () => {
-      clearTimeout(timer);
-      resolve(null);
-    };
-    img.src = src;
-  });
-}
-
-function savePostcardDataUrl(dataUrl, filename) {
-  if (typeof window !== "undefined") {
-    if (window.McAndroidBridge?.downloadImage?.(dataUrl, filename)) return true;
-    if (typeof window.CompanionAndroidBridge?.downloadImage === "function") {
-      try {
-        window.CompanionAndroidBridge.downloadImage(dataUrl, filename);
-        return true;
-      } catch (_) {}
-    }
-  }
-  const a = document.createElement("a");
-  a.href = dataUrl;
-  a.download = filename;
-  a.rel = "noopener";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  return true;
-}
-
-export async function exportPostcardPng(entry, onToast = () => {}) {
-  if (typeof document === "undefined") return false;
-  const imgSrc = String(entry?.data_url || entry?.image_url || "").trim();
-  const img = await loadImageForCanvas(imgSrc);
-  const canvas = document.createElement("canvas");
-  renderPostcardToCanvas(canvas, entry, img);
-
-  const safeCity = String(entry?.city || entry?.place_name || "travel")
-    .replace(/[\\/:*?"<>|\s]+/g, "_")
-    .slice(0, 24);
-  const { dayKey } = normalizeAlbumDate(entry?.created_at);
-  const filename = `明信片_${safeCity}_${dayKey}.png`;
-
-  try {
-    const dataUrl = canvas.toDataURL("image/png");
-    savePostcardDataUrl(dataUrl, filename);
-    onToast(`已导出复古邮戳明信片：${filename}`);
-    return true;
-  } catch (_) {
-    // 若外链图片导致 canvas tainted，改用无跨域图兜底确保 100% 不报错
-    renderPostcardToCanvas(canvas, entry, null);
+export async function exportPostcardPng(rawEntry, onToast = () => {}) {
+  if (typeof document === "undefined" || !rawEntry) return false;
+  const entry = { ...rawEntry };
+  const target = store.target;
+  const current = () => target === store.target && target.scope === "private" && !store.deletedAlbumIds.has(entry.entry_id);
+  const { loadImgSafe, triggerPostcardSave } = await import("./journey-postcard.js?v=1.1.0");
+  if (!current()) return false;
+  const src = String(entry.data_url || entry.image_url || "").trim();
+  const city = String(entry.city || entry.place_name || "旅途").replace(/[\\/:*?"<>|\s]+/g, "_");
+  const day = normalizeAlbumDate(entry.created_at).dayKey;
+  function download(url, textOnly) {
+    if (!current()) return false;
+    const name = ["明信片", city, day, textOnly ? "文字版" : "原画"].join("_") + ".png";
     try {
-      const fallbackUrl = canvas.toDataURL("image/png");
-      savePostcardDataUrl(fallbackUrl, filename);
-      onToast(`已导出明信片：${filename}`);
+      const result = triggerPostcardSave(url, name);
+      if (!result?.ok) throw new Error();
+      if (!result.native) onToast("已发起下载 " + name);
       return true;
-    } catch (err) {
-      onToast(err?.message || "导出明信片失败", "risk");
+    } catch (_) {
+      onToast("未能发起下载，请重试。", "risk");
       return false;
     }
   }
+  async function artwork() {
+    const image = await loadImgSafe(src);
+    if (!current() || !image) return null;
+    try {
+      const canvas = document.createElement("canvas");
+      if (!renderPostcardToCanvas(canvas, entry, image)?.drewArtwork) return null;
+      return canvas.toDataURL("image/png");
+    } catch (_) { return null; }
+  }
+  const png = await artwork();
+  if (!current()) return false;
+  if (png) return download(png, false);
+  const prompt = reviewDialog("暂时无法读取原画", target);
+  describe(prompt.fields, "可以重试，或确认导出下方不含原画的文字版。");
+  const preview = document.createElement("canvas");
+  if (!renderPostcardToCanvas(preview, entry)) {
+    prompt.dialog.close();
+    onToast("暂时无法绘制明信片。", "risk");
+    return false;
+  }
+  preview.style.width = "100%";
+  preview.setAttribute("aria-label", "文字版明信片预览");
+  prompt.preview.append(preview);
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "mc-btn";
+  retry.textContent = "重试原画";
+  retry.addEventListener("click", () => prompt.run(async live => {
+    const retried = await artwork();
+    if (!live()) return;
+    if (!current()) throw new Error("这条手账已移除。");
+    if (!retried) throw new Error("仍无法读取原画，请稍后重试。");
+    if (download(retried, false)) prompt.dialog.close();
+  }, "正在读取原画…"));
+  prompt.fields.append(retry);
+  prompt.next("导出文字版", () => {
+    if (!current()) throw new Error("这条手账已移除。");
+    if (download(preview.toDataURL("image/png"), true)) prompt.dialog.close();
+  });
+  return false;
 }
 
 export class TravelAlbumController {
@@ -396,7 +346,8 @@ export class TravelAlbumController {
     this.app = app;
     this._cityFilter = "all";
     this._focusEntryId = null;
-    this._loading = false;
+    this._target = store.target;
+    this._request = 0;
     this._bound = false;
     this.replayController = new TravelTimelineReplayController({
       getMapEngine: () => this.app?.mapEngine || null,
@@ -435,45 +386,49 @@ export class TravelAlbumController {
     return this.replayController.start(stops, { autoPlay: true, speed: 1 });
   }
 
-  exportGpx() {
-    const stops = extractJourneyWaypoints(store.state, this._collectExportEntries());
-    if (!stops.length) {
-      this.app?.ui?.toast?.("暂无可导出的旅途坐标", "warn");
-      return null;
-    }
-    const worldName = String(store.state?.world?.name || "陪伴地图旅途").trim();
-    const xml = buildJourneyGpx11(stops, { name: worldName });
-    const dayTag = new Date().toISOString().slice(0, 10);
-    const filename = `journey_${dayTag}.gpx`;
-    triggerTextDownload(xml, filename, "application/gpx+xml;charset=utf-8");
-    this.app?.ui?.toast?.(`已导出 GPX 1.1 轨迹：${filename}（${stops.length} 个航点）`);
-    return xml;
-  }
+  exportGpx() { return this._reviewExport("gpx"); }
+  exportGeoJson() { return this._reviewExport("geojson"); }
 
-  exportGeoJson() {
+  _reviewExport(format) {
+    const target = store.target;
+    const entries = store.state.album_entries;
     const stops = extractJourneyWaypoints(store.state, this._collectExportEntries());
-    if (!stops.length) {
-      this.app?.ui?.toast?.("暂无可导出的旅途坐标", "warn");
-      return null;
+    if (target.scope !== "private" || !stops.length) {
+      this.app?.ui?.toast?.("当前筛选中没有可导出的旅途坐标。", "warn");
+      return;
     }
-    const worldName = String(store.state?.world?.name || "陪伴地图旅途").trim();
-    const fc = buildJourneyGeoJson(stops, { name: worldName });
-    const jsonText = JSON.stringify(fc, null, 2);
-    const dayTag = new Date().toISOString().slice(0, 10);
-    const filename = `journey_${dayTag}.geojson`;
-    triggerTextDownload(jsonText, filename, "application/geo+json;charset=utf-8");
-    this.app?.ui?.toast?.(`已导出 GeoJSON 路线：${filename}（${stops.length} 个足迹点）`);
-    return fc;
+    const name = store.state.world.name || "陪伴地图旅途";
+    const city = this._cityFilter === "all" ? "全部城市" : this._cityFilter;
+    const dialog = reviewDialog("导出旅途足迹", target);
+    describe(dialog.fields, name + " · " + city + " · " + stops.length + " 个地点", "strong");
+    describe(dialog.fields, "文件包含地点、经纬度和记录时间。");
+    const notes = checkbox(dialog.fields, "包含手账说明、心情和天气");
+    describe(dialog.preview, stops.map(s => s.name).join(" → "));
+    dialog.next("下载 " + format.toUpperCase(), () => {
+      if (store.state.album_entries !== entries) throw new Error("手账已更新，请关闭后重新确认。");
+      const selected = notes.checked ? stops : stops.map(s => ({ ...s, caption: "", mood: "", weather: "" }));
+      const gpx = format === "gpx";
+      const content = gpx ? buildJourneyGpx11(selected, { name }) : JSON.stringify(buildJourneyGeoJson(selected, { name }), null, 2);
+      const filename = "journey_" + new Date().toISOString().slice(0, 10) + "." + format;
+      const type = gpx ? "application/gpx+xml;charset=utf-8" : "application/geo+json;charset=utf-8";
+      if (!triggerTextDownload(content, filename, type)) throw new Error("未能发起下载，请重试。");
+      dialog.dialog.close();
+      this.app?.ui?.toast?.("已请求下载 " + filename);
+    });
   }
 
   async open({ focusEntryId = null } = {}) {
+    const target = store.target;
+    if (target.scope !== "private") return;
     this._focusEntryId = focusEntryId || null;
+    if (focusEntryId) this._cityFilter = "all";
     this.app?.ui?.openModal?.("modal-travel-album");
     this.render(store.state);
     await this.loadEntries({ silent: true });
-    if (this._focusEntryId) {
+    if (target === store.target && focusEntryId && this._focusEntryId === focusEntryId) {
       requestAnimationFrame(() => {
-        const card = document.querySelector(`[data-album-entry-id="${CSS.escape ? CSS.escape(this._focusEntryId) : this._focusEntryId}"]`);
+        if (target !== store.target || this._focusEntryId !== focusEntryId) return;
+        const card = [...document.querySelectorAll("[data-album-entry-id]")].find(el => el.dataset.albumEntryId === focusEntryId);
         if (card) {
           card.scrollIntoView({ behavior: "smooth", block: "center" });
           card.classList.add("is-highlighted");
@@ -484,46 +439,73 @@ export class TravelAlbumController {
   }
 
   async loadEntries({ silent = false } = {}) {
-    if (this._loading) return;
-    this._loading = true;
+    const target = store.target;
+    if (target.scope !== "private" || !target.role_id || !target.world_id) return;
+    const ticket = ++this._request;
+    const current = () => ticket === this._request && target === store.target;
+    const previous = store.state.album_entries;
+    this._error = "";
     try {
-      const res = await apiClient.listAlbum({
-        world_id: store.state.world?.world_id || "",
-        limit: 80,
-        ...(apiClient.isDashboardHost ? { data: "1" } : {}),
-      });
-      const list = Array.isArray(res?.entries)
-        ? res.entries
-        : Array.isArray(res?.items)
-        ? res.items
-        : Array.isArray(res)
-        ? res
-        : [];
-      store.setAlbumEntries(list, "album_loaded");
-      if (!silent) this.app?.ui?.toast?.(`已刷新旅途手账（共 ${list.length} 帧记忆）`);
-    } catch (_) {
-      if (!store.state.albumLoaded) {
-        store.setAlbumEntries(store.state.album_entries || [], "album_fallback");
+      const params = { ...target, limit: 80, ...(apiClient.isDashboardHost ? { data: "1" } : {}) };
+      const res = await apiClient.listAlbum(params);
+      if (!current()) return;
+      if (previous !== store.state.album_entries) return this.loadEntries({ silent });
+      const list = res?.entries ?? res?.items ?? res;
+      if (!Array.isArray(list) || !store.accepts(res) || (store.state.media_version && res.world_id !== target.world_id)) {
+        throw new Error("手账归属有变，请刷新。");
       }
-    } finally {
-      this._loading = false;
+      const id = this._focusEntryId;
+      if (id && res.next_cursor && !list.some(entry => entry.entry_id === id)) {
+        const result = await apiClient.listAlbum({ ...params, entry_id: id });
+        if (!current()) return;
+        if (previous !== store.state.album_entries) return this.loadEntries({ silent });
+        if (result?.world_id === target.world_id && result.entries?.length === 1 &&
+            result.entries[0].entry_id === id && store.accepts(result.entries[0])) list.push(result.entries[0]);
+      }
+      store.setAlbumEntries(list, "album_loaded");
+      if (!silent) this.app?.ui?.toast?.("已刷新旅途手账，当前列出 " + store.state.album_entries.length + " 帧记忆。");
+    } catch (_) {
+      if (!current()) return;
+      this._error = "暂时无法刷新手账，请稍后重试。";
+      if (!silent || store.state.albumLoaded) this.app?.ui?.toast?.(this._error, "risk");
       this.render(store.state);
     }
   }
 
-  async deleteEntry(entryId) {
-    if (!entryId) return;
-    try {
-      await apiClient.deleteAlbumEntry(entryId);
-      const next = (store.state.album_entries || []).filter((e) => e.entry_id !== entryId);
-      store.setAlbumEntries(next, "album_deleted");
-      this.app?.ui?.toast?.("已从旅途手账移除该记录");
-    } catch (err) {
-      this.app?.ui?.toast?.(err?.message || "删除手账记录失败", "risk");
+  deleteEntry(entryId) {
+    const target = store.target;
+    const entry = store.state.album_entries.find(row => row.entry_id === entryId);
+    if (!entry || !entryId || target.scope !== "private") return;
+    if (!store.state.media_version || !target.role_id || !target.world_id) {
+      this.app?.ui?.toast?.("请先更新地图服务并刷新手账。", "warn");
+      return;
     }
+    const dialog = reviewDialog("移除手账记录", target);
+    describe(dialog.fields, resolveAlbumEntryHeadline(entry).headline, "strong");
+    describe(dialog.fields, [entry.city, entry.created_at, entry.caption].filter(Boolean).join(" · "));
+    describe(dialog.preview, "只移除这一条手账。独立保存的照片钉会保留。");
+    dialog.next("确认移除", async () => {
+      if (!store.state.album_entries.includes(entry)) throw new Error("手账已更新，请关闭后重新确认。");
+      const result = await apiClient.deleteAlbumEntry(entryId, target);
+      if (target !== store.target) return;
+      if (result?.ok !== true || result.deleted !== true || result.entry_id !== entryId || !store.accepts(result)) {
+        throw new Error("未确认移除，请先刷新手账。");
+      }
+      store.removeAlbumEntry(entryId);
+      dialog.dialog.close();
+      this.app?.ui?.toast?.("已从旅途手账移除该记录");
+    }, "正在移除…", true);
   }
 
   render(state) {
+    if (this._target !== store.target) {
+      this._target = store.target;
+      this._cityFilter = "all";
+      this._focusEntryId = null;
+      this._error = "";
+      if (this.replayController.active) this.replayController.stop();
+      this.app?.ui?.closeModal?.("modal-travel-album");
+    }
     if (typeof document === "undefined") return;
     const modal = document.getElementById("modal-travel-album");
     if (!modal || !modal.classList.contains("is-open")) return;
@@ -557,6 +539,10 @@ export class TravelAlbumController {
     const body = document.getElementById("travel-album-body");
     if (!body) return;
 
+    if (this._error && !entries.length) {
+      body.textContent = this._error;
+      return;
+    }
     const filtered =
       this._cityFilter === "all"
         ? entries
@@ -657,6 +643,8 @@ export class TravelAlbumController {
       }, { once: true });
     });
 
+    const target = store.target;
+    const current = () => target === store.target && store.state.album_entries === entries;
     const entryMap = new Map(filtered.map((e) => [String(e.entry_id || ""), e]));
     body.querySelector("#btn-album-milestone-postcard")?.addEventListener("click", () => {
       this.openJourneyPostcard(null);
@@ -664,13 +652,13 @@ export class TravelAlbumController {
     body.querySelectorAll("[data-album-flip-postcard]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const entry = entryMap.get(btn.getAttribute("data-album-flip-postcard"));
-        if (entry) this.openJourneyPostcard(entry);
+        if (entry && current()) this.openJourneyPostcard(entry);
       });
     });
     body.querySelectorAll("[data-album-postcard]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const entry = entryMap.get(btn.getAttribute("data-album-postcard"));
-        if (!entry) return;
+        if (!entry || !current()) return;
         btn.disabled = true;
         try {
           await exportPostcardPng(entry, (m, t) => this.app?.ui?.toast?.(m, t));
@@ -682,6 +670,7 @@ export class TravelAlbumController {
 
     body.querySelectorAll("[data-album-fly]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (!current()) return;
         const pid = btn.getAttribute("data-album-fly");
         this.app?.ui?.closeModal?.("modal-travel-album");
         if (pid) this.app?.focusPlaceById?.(pid);
@@ -691,7 +680,7 @@ export class TravelAlbumController {
     body.querySelectorAll("[data-album-delete]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const id = btn.getAttribute("data-album-delete");
-        if (id) this.deleteEntry(id);
+        if (id && current()) this.deleteEntry(id);
       });
     });
   }
@@ -701,7 +690,11 @@ export class TravelAlbumController {
    */
   async openJourneyPostcard(entry = null) {
     try {
+      const scope = store.target;
+      const opening = this._opening = {};
       const mod = await import("./journey-postcard.js?v=1.1.0");
+      if (this._opening !== opening || scope !== store.target || scope.scope !== "private" ||
+          entry && (!store.accepts(entry) || store.deletedAlbumIds.has(entry.entry_id))) return null;
       const target = entry || mod.buildMilestonePostcardFromSnapshot(store.state);
       if (!target) {
         this.app?.ui?.toast?.("暂无可冲印的旅途明信片", "info");

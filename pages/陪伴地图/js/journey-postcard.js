@@ -9,6 +9,11 @@
  *   优先调用 M-1 原生 CompanionAndroidBridge.downloadImage 并避免双 Toast。
  */
 
+import { roleMonogram } from "./avatar-state.js";
+import { albumDate, fittedText, graphemes, sliceCodePoints, wrapCanvasLines } from "./postcard-text.js";
+import { store } from "./state-store.js";
+import { requestImageDownload } from "./android-bridge-helpers.js";
+import { locationPair } from "./transit-progress.js";
 import { resolveTransitModeMeta } from "./mc-icons.js";
 import { isImeEventGuarded } from "./ime-guard.js";
 
@@ -25,19 +30,7 @@ function esc(str) {
     .replace(/'/g, "&#39;");
 }
 
-function sliceCodePoints(str, maxChars) {
-  const pts = [...String(str ?? "")];
-  return pts.length > maxChars ? pts.slice(0, maxChars).join("") : pts.join("");
-}
-
-function formatStampDate(rawDate) {
-  const raw = String(rawDate || "").trim();
-  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (m) return `${m[1]}.${m[2]}.${m[3]}`;
-  const d = raw ? new Date(raw) : new Date();
-  const safe = Number.isFinite(d.getTime()) ? d : new Date();
-  return `${safe.getFullYear()}.${String(safe.getMonth() + 1).padStart(2, "0")}.${String(safe.getDate()).padStart(2, "0")}`;
-}
+export { graphemes, wrapCanvasLines };
 
 function formatCoordCompact(lat, lng) {
   if (!hasFiniteNum(lat) || !hasFiniteNum(lng)) return "";
@@ -56,7 +49,7 @@ function resolveWeatherEmoji(text) {
   if (/雾|fog|mist|haze/.test(s)) return "🌫️";
   if (/云|阴|cloud|overcast/.test(s)) return "⛅";
   if (/夜|night/.test(s)) return "🌙";
-  return "☀️";
+  return /晴|sunny|clear/.test(s) ? "☀️" : "";
 }
 
 const WEATHER_TEMP_RE = /([+-]?\d+(?:\.\d+)?)\s*(?:°\s*[cC]|℃)/;
@@ -95,7 +88,7 @@ function formatDistanceLabel(km) {
   return n >= 100 ? `${Math.round(n)} km` : `${n.toFixed(1)} km`;
 }
 
-function collectPlaceMemoryCandidates(entry, state, { placeId, city, placeName }) {
+function collectPlaceMemoryCandidates(entry, state, { placeId, city, placeName, exact }) {
   const rawCaps = Array.isArray(state?.memory_capsules) ? state.memory_capsules : [];
   const rawLocal = Array.isArray(state?.place_memories) ? state.place_memories : [];
   const norm = (s) => String(s || "").trim().toLowerCase().replace(/市$/, "");
@@ -126,6 +119,7 @@ function collectPlaceMemoryCandidates(entry, state, { placeId, city, placeName }
     const cityMatch = Boolean(targetCity && mCity && (mCity === targetCity || mCity.includes(targetCity)));
     const textMention = Boolean((targetPlace && text.toLowerCase().includes(targetPlace)) || (targetCity && text.toLowerCase().includes(targetCity)));
 
+    if (exact && (!pidMatch || mCity && targetCity && mCity !== targetCity)) return;
     if (!pidMatch && !placeMatch && !cityMatch && !textMention) return;
 
     const src = String(m.source || defaultSource || "").trim().toLowerCase();
@@ -145,7 +139,7 @@ function collectPlaceMemoryCandidates(entry, state, { placeId, city, placeName }
       title,
       text: sliceCodePoints(formatted, 220),
       source: isMc ? "memory_companion" : (src || "local"),
-      date: formatStampDate(m.created_at || m.timestamp || ""),
+      date: albumDate(m.created_at || m.timestamp).stampDate,
       score,
     });
   };
@@ -163,10 +157,12 @@ function collectPlaceMemoryCandidates(entry, state, { placeId, city, placeName }
  */
 export function buildJourneyPostcardModel(entry = {}, state = {}) {
   const isGroup = String(state?.scope || "").trim().toLowerCase() === "group";
-  const snap = state?.scene_snapshot && typeof state.scene_snapshot === "object" ? state.scene_snapshot : {};
+  const historic = entry.snapshot_source !== "current";
+  const snap = !historic && state?.scene_snapshot && typeof state.scene_snapshot === "object" ? state.scene_snapshot : {};
+  const singleCity = isGroup || historic;
   const dArc = !isGroup && snap.distance_arc && typeof snap.distance_arc === "object" ? snap.distance_arc : {};
-  const uHome = !isGroup && state?.user_home && typeof state.user_home === "object" ? state.user_home : {};
-  const uLive = !isGroup ? (state?.user_live_context || snap.user_live_context || {}) : {};
+  const uHome = !singleCity && state?.user_home && typeof state.user_home === "object" ? state.user_home : {};
+  const uLive = !singleCity ? (state?.user_live_context || snap.user_live_context || {}) : {};
 
   const roleName = String(entry.role_name || snap.role_name || state?.world?.role_name || "伙伴").trim() || "伙伴";
   const placeId = String(entry.place_id || snap.place_id || "").trim();
@@ -176,7 +172,7 @@ export function buildJourneyPostcardModel(entry = {}, state = {}) {
     entry.from_city || entry.origin_city || snap.transit?.from_place_name || (!isGroup ? (uLive?.location?.city || uHome?.city || "") : "")
   ).trim();
   const fromCity = sliceCodePoints(rawFromCity, 16);
-  const stampDate = formatStampDate(entry.created_at || snap.updated_at);
+  const { stampDate } = albumDate(entry.created_at || snap.updated_at);
 
   const transitMode = entry.transit_mode || entry.active_leg_mode || entry.mode || snap.transit?.active_leg_mode || snap.transit?.mode || "";
   const transitMeta = resolveTransitModeMeta(transitMode);
@@ -186,27 +182,29 @@ export function buildJourneyPostcardModel(entry = {}, state = {}) {
     ? Math.round(Number(entry.temperature_c))
     : (hasFiniteNum(roleWeatherObj.temperature_c) ? Math.round(Number(roleWeatherObj.temperature_c)) : null);
   const roleWeatherParsed = parseWeatherConditionAndTemp(
-    entry.weather_label || entry.weather_text || roleWeatherObj.condition || "晴",
+    entry.weather_label || entry.weather_text || roleWeatherObj.condition || "",
     roleExplicitTemp,
-    "微风"
+    ""
   );
   const roleCond = roleWeatherParsed.cond;
   const roleTempStr = roleWeatherParsed.tempStr;
 
-  const ownerCity = isGroup
+  const ownerCity = singleCity
     ? ""
     : (sliceCodePoints(String(uLive?.location?.city || dArc.user_city || uHome.city || "你的城市").trim(), 16) || "你的城市");
   const ownerWeatherObj = isGroup ? {} : (uLive?.weather || dArc.user_weather || {});
   const ownerExplicitTemp = !isGroup && hasFiniteNum(ownerWeatherObj.temperature_c) ? Math.round(Number(ownerWeatherObj.temperature_c)) : null;
-  const ownerWeatherParsed = isGroup
+  const ownerWeatherParsed = singleCity
     ? { cond: "", tempStr: "", label: "" }
     : parseWeatherConditionAndTemp(ownerWeatherObj.condition || "", ownerExplicitTemp, "");
   const ownerCond = ownerWeatherParsed.cond;
   const ownerTempStr = ownerWeatherParsed.tempStr;
 
-  const lat = hasFiniteNum(entry.lat) ? Number(entry.lat) : (hasFiniteNum(snap.latitude) ? Number(snap.latitude) : NaN);
-  const lng = hasFiniteNum(entry.lng) ? Number(entry.lng) : (hasFiniteNum(snap.longitude) ? Number(snap.longitude) : NaN);
-  const coordsText = formatCoordCompact(lat, lng);
+  const recorded = locationPair(entry.capture?.lat, entry.capture?.lng) || locationPair(entry.lat, entry.lng);
+  const place = placeId && state.places?.find?.(p => p.place_id === placeId && (!entry.city || p.city === entry.city));
+  const reference = !entry.capture?.en_route && !entry.is_commute && locationPair(place?.lat, place?.lng);
+  const point = recorded || locationPair(snap.latitude, snap.longitude) || reference;
+  const coordsText = point ? (!historic || recorded ? "" : "地标参考 ") + formatCoordCompact(point.lat, point.lng) : "";
   const distanceKm = isGroup
     ? null
     : (hasFiniteNum(entry.distance_km) ? Number(entry.distance_km) : (hasFiniteNum(dArc.distance_km) ? Number(dArc.distance_km) : null));
@@ -217,7 +215,8 @@ export function buildJourneyPostcardModel(entry = {}, state = {}) {
     120
   );
 
-  const memoryCandidates = isGroup ? [] : collectPlaceMemoryCandidates(entry, state, { placeId, city, placeName });
+  const memoryCandidates = isGroup || historic && !placeId ? [] :
+    collectPlaceMemoryCandidates(entry, state, { placeId, city, placeName, exact: historic });
   const explicitMem = String(entry.memory_summary || "").trim();
   if (!isGroup && explicitMem && !memoryCandidates.some((c) => c.text === explicitMem)) {
     memoryCandidates.unshift({ id: "entry_summary", title: "", text: sliceCodePoints(explicitMem, 220), source: "entry", date: stampDate, score: 999 });
@@ -226,7 +225,7 @@ export function buildJourneyPostcardModel(entry = {}, state = {}) {
   const memoryNote = sliceCodePoints(
     String(
       explicitMem ||
-      primaryMem?.text ||
+      (historic ? entry.caption || entry.mood_summary : "") || primaryMem?.text ||
       entry.mood_summary ||
       entry.caption ||
       snap.activity ||
@@ -238,7 +237,7 @@ export function buildJourneyPostcardModel(entry = {}, state = {}) {
   return {
     entryId: String(entry.entry_id || `milestone_${stampDate}`),
     placeId,
-    isGroup,
+    isGroup, singleCity, historic,
     roleName,
     placeName,
     city,
@@ -247,19 +246,19 @@ export function buildJourneyPostcardModel(entry = {}, state = {}) {
     coordsText,
     distanceKm,
     distanceText,
-    weatherIcon: resolveWeatherEmoji(roleCond),
-    roleWeatherLabel: roleWeatherParsed.label || "微风",
+    weatherIcon: roleCond ? resolveWeatherEmoji(roleCond) : "",
+    roleWeatherLabel: roleWeatherParsed.label || "天气未记录",
     roleTempStr: roleTempStr || "--°C",
-    roleCond: roleCond || "微风",
+    roleCond,
     ownerCity,
-    ownerWeatherLabel: isGroup ? "" : (ownerWeatherParsed.label || [ownerCond || "同步中", ownerTempStr].filter(Boolean).join(" ")),
-    ownerTempStr: isGroup ? "" : (ownerTempStr || "--°C"),
-    ownerCond: isGroup ? "" : (ownerCond || "晴"),
+    ownerWeatherLabel: singleCity ? "" : (ownerWeatherParsed.label || [ownerCond || "同步中", ownerTempStr].filter(Boolean).join(" ")),
+    ownerTempStr: singleCity ? "" : (ownerTempStr || "--°C"),
+    ownerCond: singleCity ? "" : ownerCond,
     moodLabel: String(entry.mood_label || snap.mood_label || "").trim(),
     transitMeta,
     artSrc: String(entry.data_url || entry.image_url || "").trim(),
     roleAvatarSrc: String(state?.resolvedAvatarSrc || "").trim(),
-    ownerAvatarSrc: isGroup ? "" : String(state?.resolvedUserAvatarSrc || "").trim(),
+    ownerAvatarSrc: singleCity ? "" : String(state?.resolvedUserAvatarSrc || "").trim(),
     whisper,
     memoryNote,
     memoryCandidates,
@@ -276,6 +275,7 @@ export function buildMilestonePostcardFromSnapshot(state = {}) {
   if (!snap || typeof snap !== "object") return null;
   const distKm = hasFiniteNum(snap.distance_arc?.distance_km) ? Number(snap.distance_arc.distance_km) : null;
   const entry = {
+    snapshot_source: "current",
     entry_id: `snap_${snap.place_id || "now"}`,
     place_id: snap.place_id || "",
     role_name: snap.role_name,
@@ -332,7 +332,7 @@ export function buildDualTonePostmarkSvg(model) {
   const city = esc(sliceCodePoints(model.city || "驿站", 7));
   const date = esc(model.stampDate || "");
   const sub = esc(model.distanceText || sliceCodePoints(model.coordsText, 15) || "JOURNEY");
-  const wIco = esc(model.weatherIcon || "☀️");
+  const wIco = esc(model.weatherIcon || "");
   return `<svg class="mc-jp-postmark" viewBox="0 0 120 120" aria-hidden="true">
     <g transform="rotate(-11 60 60)">
       <circle cx="60" cy="60" r="52" fill="var(--mc-veil)" stroke="var(--mc-risk)" stroke-width="2.4" />
@@ -380,53 +380,25 @@ function readThemePalette() {
   }
 }
 
-function loadImgSafe(src) {
-  return new Promise((resolve) => {
-    if (!src || typeof Image === "undefined") {
-      resolve(null);
-      return;
-    }
+export function loadImgSafe(src, signal) {
+  if (!src || signal?.aborted || typeof Image === "undefined") return Promise.resolve(null);
+  return new Promise(resolve => {
     const img = new Image();
+    const finish = value => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+      img.onload = img.onerror = null;
+      if (!value) img.removeAttribute("src");
+      resolve(value);
+    };
+    const cancel = () => finish(null);
+    const timer = setTimeout(cancel, 5000);
+    signal?.addEventListener("abort", cancel, { once: true });
     img.crossOrigin = "anonymous";
-    const t = setTimeout(() => resolve(null), 5000);
-    img.onload = () => { clearTimeout(t); resolve(img.naturalWidth > 0 ? img : null); };
-    img.onerror = () => { clearTimeout(t); resolve(null); };
+    img.onload = () => finish(img.naturalWidth > 0 ? img : null);
+    img.onerror = cancel;
     img.src = src;
   });
-}
-
-/**
- * Emoji 安全折行（基于 Unicode 码点 `[...text]` 与 Canvas `measureText`，永不腰斩四字节 Emoji）。
- */
-export function wrapCanvasLines(ctx, text, maxWidth, maxLines = 4) {
-  const chars = [...String(text || "").replace(/\r\n/g, "\n")];
-  if (!chars.length) return [];
-  const lines = [];
-  let cur = "";
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i];
-    if (ch === "\n") {
-      lines.push(cur);
-      cur = "";
-      if (lines.length >= maxLines) break;
-      continue;
-    }
-    const next = cur + ch;
-    const width = typeof ctx?.measureText === "function" ? ctx.measureText(next).width : [...next].length * 24;
-    if (cur && width > maxWidth) {
-      lines.push(cur);
-      if (lines.length >= maxLines) {
-        const lastPts = [...lines[maxLines - 1]];
-        lines[maxLines - 1] = `${lastPts.slice(0, Math.max(1, lastPts.length - 1)).join("")}…`;
-        return lines;
-      }
-      cur = ch;
-    } else {
-      cur = next;
-    }
-  }
-  if (cur && lines.length < maxLines) lines.push(cur);
-  return lines;
 }
 
 function drawCircularAvatarStamp(ctx, cx, cy, r, img, fallbackChar, pal) {
@@ -448,7 +420,7 @@ function drawCircularAvatarStamp(ctx, cx, cy, r, img, fallbackChar, pal) {
     ctx.font = `700 ${Math.round(r * 0.92)}px Georgia, "Songti SC", serif`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(sliceCodePoints(fallbackChar || "伴", 1), cx, cy + 1);
+    ctx.fillText(roleMonogram(fallbackChar), cx, cy + 1);
   }
   ctx.strokeStyle = pal.paper;
   ctx.lineWidth = 3;
@@ -477,49 +449,19 @@ function drawDualTonePostmarkCanvas(ctx, cx, cy, radius, model, pal) {
   ctx.fillStyle = pal.stamp;
   ctx.textAlign = "center";
   ctx.font = `700 ${Math.round(radius * 0.25)}px Georgia, "Songti SC", serif`;
-  ctx.fillText(`${model.weatherIcon} ${sliceCodePoints(model.city, 6)}`, 0, -radius * 0.22);
+  ctx.fillText(fittedText(ctx, [model.weatherIcon, model.city].filter(Boolean).join(" "), radius * 1.65), 0, -radius * 0.22);
   ctx.fillStyle = pal.accent;
   ctx.font = `700 ${Math.round(radius * 0.23)}px ui-monospace, monospace`;
   ctx.fillText(model.stampDate, 0, radius * 0.16);
   ctx.fillStyle = pal.stamp;
   ctx.font = `${Math.round(radius * 0.17)}px ui-monospace, monospace`;
-  ctx.fillText(sliceCodePoints(model.distanceText || model.coordsText || "POSTMARK", 16), 0, radius * 0.5);
+  ctx.fillText(fittedText(ctx, model.distanceText || model.coordsText || "POSTMARK", radius * 1.35), 0, radius * 0.5);
   ctx.restore();
 }
 
-function triggerPostcardSave(dataUrl, filename, app) {
+export function triggerPostcardSave(dataUrl, filename, app) {
   const safeName = String(filename || "journey_postcard.png").replace(/[\\/:*?"<>|\s]+/g, "_");
-  const hasNativeBridge = Boolean(
-    app?.mobileUx?.bridge?.hasNativeDownloadImage ||
-    (typeof window !== "undefined" &&
-      (typeof window.CompanionAndroidBridge?.downloadImage === "function" ||
-        typeof window.CompanionAndroidBridge?.saveOrSharePostcard === "function"))
-  );
-  if (app?.mobileUx?.bridge?.downloadImage?.(dataUrl, safeName)) {
-    return { ok: true, native: hasNativeBridge };
-  }
-  if (typeof window !== "undefined") {
-    if (window.McAndroidBridge?.downloadImage?.(dataUrl, safeName)) {
-      return { ok: true, native: hasNativeBridge };
-    }
-    if (typeof window.CompanionAndroidBridge?.downloadImage === "function") {
-      try {
-        window.CompanionAndroidBridge.downloadImage(dataUrl, safeName);
-        return { ok: true, native: true };
-      } catch (_) {}
-    }
-  }
-  if (typeof document !== "undefined") {
-    const a = document.createElement("a");
-    a.href = dataUrl;
-    a.download = safeName;
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    return { ok: true, native: false };
-  }
-  return { ok: false, native: false };
+  return requestImageDownload(dataUrl, safeName, app);
 }
 
 /**
@@ -555,7 +497,7 @@ export function renderJourneyPostcardCanvas(
 
     ctx.fillStyle = pal.accent;
     ctx.font = '700 22px ui-monospace, monospace';
-    ctx.fillText(model.isGroup ? "JOURNEY POSTCARD · 旅途手札" : "JOURNEY POSTCARD · 两城气象手札", 66, 112);
+    ctx.fillText(model.singleCity ? "JOURNEY POSTCARD · 旅途手札" : "JOURNEY POSTCARD · 两城气象手札", 66, 112);
 
     ctx.fillStyle = pal.paperSoft;
     ctx.fillRect(66, 140, 560, 108);
@@ -563,11 +505,11 @@ export function renderJourneyPostcardCanvas(
     ctx.strokeRect(66, 140, 560, 108);
     ctx.fillStyle = pal.inkStrong;
     ctx.font = '700 24px Georgia, "Songti SC", serif';
-    if (model.isGroup) {
-      ctx.fillText(`${model.roleName} · ${model.city}  ${model.roleWeatherLabel}`, 90, 202);
+    if (model.singleCity) {
+      ctx.fillText(`${model.roleName} · ${model.city}  ${model.roleWeatherLabel}`, 90, 202, 510);
     } else {
-      ctx.fillText(`你 · ${model.ownerCity}  ${model.ownerWeatherLabel}`, 90, 186);
-      ctx.fillText(`${model.roleName} · ${model.city}  ${model.roleWeatherLabel}`, 90, 226);
+      ctx.fillText(`你 · ${model.ownerCity}  ${model.ownerWeatherLabel}`, 90, 186, 510);
+      ctx.fillText(`${model.roleName} · ${model.city}  ${model.roleWeatherLabel}`, 90, 226, 510);
     }
 
     ctx.fillStyle = pal.inkStrong;
@@ -598,7 +540,7 @@ export function renderJourneyPostcardCanvas(
       ctx.beginPath(); ctx.arc(sx, py, 4.5, 0, Math.PI * 2); ctx.fill();
       ctx.beginPath(); ctx.arc(sx + sw, py, 4.5, 0, Math.PI * 2); ctx.fill();
     }
-    if (model.isGroup) {
+    if (model.singleCity) {
       drawCircularAvatarStamp(ctx, sx + 82, sy + 61, 34, roleAvatarImg, model.roleName, pal);
     } else {
       drawCircularAvatarStamp(ctx, sx + 56, sy + 61, 32, ownerAvatarImg, "你", pal);
@@ -616,7 +558,7 @@ export function renderJourneyPostcardCanvas(
     drawDualTonePostmarkCanvas(ctx, sx - 30, sy + 110, 56, model, pal);
 
     const rows = [
-      model.isGroup ? `PLACE: ${model.placeName}` : `TO: ${model.ownerCity} 的你`,
+      model.singleCity ? `PLACE: ${model.placeName}` : `TO: ${model.ownerCity} 的你`,
       `FROM: ${model.city} · ${model.placeName}`,
       `DATE: ${model.stampDate}`,
       `MODE: ${model.transitMeta?.icon || ""} ${model.transitMeta?.label || "旅途"}`,
@@ -625,7 +567,8 @@ export function renderJourneyPostcardCanvas(
     rows.forEach((line, idx) => {
       const y = 360 + idx * 82;
       ctx.fillStyle = pal.inkStrong;
-      ctx.fillText(sliceCodePoints(line, 26), W * 0.6, y);
+      const rows = wrapCanvasLines(ctx, line, W * 0.4 - 72, 2);
+      rows.forEach((row, i) => ctx.fillText(row, W * 0.6, y - (rows.length - i - 1) * 29));
       ctx.strokeStyle = pal.border;
       ctx.beginPath();
       ctx.moveTo(W * 0.6, y + 16);
@@ -660,8 +603,8 @@ export function renderJourneyPostcardCanvas(
     ctx.setLineDash([]);
     ctx.fillStyle = pal.inkStrong;
     ctx.font = '700 28px Georgia, "Songti SC", serif';
-    ctx.fillText(model.fromCity || "启程地", rx + 100, ry + 462);
-    ctx.fillText(model.city || model.placeName, rx + rw - 240, ry + 416);
+    ctx.fillText(model.fromCity || "启程地", rx + 100, ry + 462, 370);
+    ctx.fillText(model.city || model.placeName, rx + rw - 360, ry + 416, 330);
   }
   ctx.strokeStyle = pal.border;
   ctx.lineWidth = 2;
@@ -686,7 +629,7 @@ export function renderJourneyPostcardCanvas(
     model.distanceText,
     model.coordsText,
   ].filter(Boolean).join("  ·  ");
-  ctx.fillText(metaLine, 62, 782);
+  wrapCanvasLines(ctx, metaLine, W - 130, 2).forEach((line, i) => ctx.fillText(line, 62, 773 + 25 * i));
   ctx.fillStyle = pal.accent;
   ctx.font = '18px ui-monospace, monospace';
   ctx.fillText(`陪伴地图 · 时光明信片 · ${model.stampDate}`, 62, 826);
@@ -694,7 +637,7 @@ export function renderJourneyPostcardCanvas(
 }
 
 function buildAvatarStampHtml(src, fallbackLabel) {
-  const mono = esc(sliceCodePoints(fallbackLabel || "伴", 1));
+  const mono = esc(roleMonogram(fallbackLabel));
   if (src) {
     return `<span class="mc-jp-stamp-avatar" data-fallback-mono="${mono}"><img src="${esc(src)}" alt="${esc(fallbackLabel)}" /></span>`;
   }
@@ -712,9 +655,10 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
   }
 
   const prevFocus = document.activeElement;
-  const model = entry?.entryId && entry?.whisper && entry?.stampDate ? entry : buildJourneyPostcardModel(entry, state);
+  const target = store.target;
+  const model = entry?.entryId && entry?.whisper && entry?.stampDate ? { ...entry } : buildJourneyPostcardModel(entry, state);
   const candidates = Array.isArray(model.memoryCandidates) ? model.memoryCandidates : [];
-  let memIdx = 0;
+  let memIdx = candidates.findIndex(c => c.text === model.memoryNote);
 
   let backdrop = document.getElementById("mc-journey-postcard-modal");
   if (backdrop) backdrop.remove();
@@ -737,9 +681,9 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
     ? `<span class="mc-badge mc-badge-accent mc-jp-mem-src">✦ 共同回忆</span>`
     : "";
 
-  const roleCompareText = formatPostcardTempCompare(model.roleTempStr, model.roleCond);
-  const ownerCompareText = formatPostcardTempCompare(model.ownerTempStr, model.ownerCond);
-  const tempCompareHtml = model.isGroup
+  const roleCompareText = model.roleCond || model.roleTempStr !== "--°C" ? formatPostcardTempCompare(model.roleTempStr, model.roleCond) : "天气未记录";
+  const ownerCompareText = model.ownerCond || model.ownerTempStr !== "--°C" ? formatPostcardTempCompare(model.ownerTempStr, model.ownerCond) : "天气未记录";
+  const tempCompareHtml = model.singleCity
     ? `<div class="mc-jp-temp-compare is-group">
         <div>
           <div class="mc-jp-temp-city">${esc(model.roleName)} · ${esc(model.city)}</div>
@@ -788,7 +732,7 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
             <div class="mc-jp-back-grid">
               <div class="mc-jp-back-left">
                 <div class="mc-jp-back-head">
-                  <span class="mc-jp-back-kicker">${model.isGroup ? "POSTCARD · 旅途足迹" : "POSTCARD · 两城气象与回忆"}</span>
+                  <span class="mc-jp-back-kicker">${model.singleCity ? "POSTCARD · 旅途足迹" : "POSTCARD · 两城气象与回忆"}</span>
                   ${memSourceBadge}
                   ${memCycleHtml}
                   <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet mc-jp-edit-note" id="btn-jp-edit-note">✏️ 亲手题字</button>
@@ -807,12 +751,12 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
               <div class="mc-jp-back-divider" aria-hidden="true"></div>
               <div class="mc-jp-back-right">
                 <div class="mc-jp-stamp-box" aria-label="双人联名邮票">
-                  ${model.isGroup ? "" : buildAvatarStampHtml(model.ownerAvatarSrc, "你")}
+                  ${model.singleCity ? "" : buildAvatarStampHtml(model.ownerAvatarSrc, "你")}
                   ${buildAvatarStampHtml(model.roleAvatarSrc, model.roleName)}
                   <span class="mc-jp-stamp-caption">纪念邮票</span>
                 </div>
                 <div class="mc-jp-address-lines">
-                  ${model.isGroup ? "" : `<div class="mc-jp-addr-row"><span class="mc-jp-addr-label">TO</span>${esc(model.ownerCity)} 的你</div>`}
+                  ${model.singleCity ? "" : `<div class="mc-jp-addr-row"><span class="mc-jp-addr-label">TO</span>${esc(model.ownerCity)} 的你</div>`}
                   <div class="mc-jp-addr-row"><span class="mc-jp-addr-label">FROM</span>${esc(model.city)} · ${esc(model.placeName)}</div>
                   <div class="mc-jp-addr-row"><span class="mc-jp-addr-label">DATE</span>${esc(model.stampDate)}</div>
                 </div>
@@ -891,6 +835,8 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
 
   const setFlipped = (next) => {
     flipped = Boolean(next);
+    front.inert = flipped;
+    back.inert = !flipped;
     if (card) {
       card.classList.add("is-flipping");
       card.classList.toggle("is-flipped", flipped);
@@ -902,12 +848,21 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
     app?.mobileUx?.bridge?.triggerHaptic?.("light");
   };
 
+  const front = card.querySelector(".mc-jp-front");
+  const back = card.querySelector(".mc-jp-back");
+  back.inert = true;
   let closed = false;
+  const lifetime = new AbortController();
+  const unsubscribe = store.subscribe(() => {
+    if (target !== store.target || entry?.entry_id && store.deletedAlbumIds.has(entry.entry_id)) close();
+  });
   const close = () => {
     if (closed) return;
     closed = true;
+    lifetime.abort();
+    unsubscribe();
     if (flipShadowTimer) clearTimeout(flipShadowTimer);
-    document.removeEventListener("keydown", onKeyDown);
+    document.removeEventListener("keydown", onKeyDown, true);
     if (_activeClose === close) _activeClose = null;
     if (typeof window !== "undefined" && window.__MC_CLOSE_JOURNEY_POSTCARD__ === close) {
       window.__MC_CLOSE_JOURNEY_POSTCARD__ = null;
@@ -922,9 +877,18 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
 
   const onKeyDown = (ev) => {
     if (isImeEventGuarded(ev)) return;
-    if (ev.key === "Escape") close();
+    if (ev.key === "Escape") { ev.preventDefault(); ev.stopImmediatePropagation(); close(); }
+    if (ev.key === "Tab") {
+      const items = [...dialog.querySelectorAll("button, textarea, [tabindex='0']")].filter(
+        el => !el.disabled && !el.closest("[inert], [hidden]"));
+      const index = items.indexOf(document.activeElement);
+      if (items.length && (index < 0 || (ev.shiftKey ? index === 0 : index === items.length - 1))) {
+        ev.preventDefault();
+        items[ev.shiftKey ? items.length - 1 : 0].focus();
+      }
+    }
   };
-  document.addEventListener("keydown", onKeyDown);
+  document.addEventListener("keydown", onKeyDown, true);
 
   closeBtn?.addEventListener("click", close);
   backdrop.addEventListener("click", (ev) => {
@@ -933,7 +897,7 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
   flipBtn?.addEventListener("click", () => setFlipped(!flipped));
   cycleBtn?.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    if (!candidates.length) return;
+    if (!candidates.length || !noteEditorEl.hidden) return;
     memIdx = (memIdx + 1) % candidates.length;
     const chosen = candidates[memIdx];
     model.memoryNote = chosen.text;
@@ -961,7 +925,7 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
   });
   noteApplyBtn?.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    const custom = String(customNoteInput?.value || "").trim().slice(0, 160);
+    const custom = sliceCodePoints(String(customNoteInput?.value || "").trim(), 160);
     if (custom) {
       model.memoryNote = custom;
       model.memorySource = "co_create";
@@ -984,38 +948,38 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
   });
 
   saveBtn?.addEventListener("click", async () => {
+    if (flipped && !noteEditorEl.hidden) {
+      onToast("请先确认或取消题字，再保存背面。", "info");
+      customNoteInput?.focus();
+      return;
+    }
     saveBtn.disabled = true;
+    const frozen = { ...model };
+    const face = flipped ? "back" : "front";
+    const needsImage = face === "front" && Boolean(frozen.artSrc);
+    const palette = readThemePalette();
+    const live = () => !closed && target === store.target && !store.deletedAlbumIds.has(entry?.entry_id);
     try {
       const [artImg, roleAvatarImg, ownerAvatarImg] = await Promise.all([
-        flipped ? Promise.resolve(null) : loadImgSafe(model.artSrc),
-        flipped ? loadImgSafe(model.roleAvatarSrc) : Promise.resolve(null),
-        flipped && !model.isGroup ? loadImgSafe(model.ownerAvatarSrc) : Promise.resolve(null),
+        needsImage ? loadImgSafe(frozen.artSrc, lifetime.signal) : null,
+        face === "back" ? loadImgSafe(frozen.roleAvatarSrc, lifetime.signal) : null,
+        face === "back" && !frozen.singleCity ? loadImgSafe(frozen.ownerAvatarSrc, lifetime.signal) : null,
       ]);
+      if (!live()) return;
+      if (needsImage && !artImg) throw new Error("原画暂时无法读取，请重试。");
       const canvas = document.createElement("canvas");
-      renderJourneyPostcardCanvas(canvas, model, {
-        face: flipped ? "back" : "front",
-        artImg,
-        roleAvatarImg,
-        ownerAvatarImg,
-      });
-      let dataUrl = "";
-      try {
-        dataUrl = canvas.toDataURL("image/png");
-      } catch (_) {
-        renderJourneyPostcardCanvas(canvas, model, { face: flipped ? "back" : "front", artImg: null });
-        dataUrl = canvas.toDataURL("image/png");
+      if (!renderJourneyPostcardCanvas(canvas, frozen, { face, artImg, roleAvatarImg, ownerAvatarImg, palette })) {
+        throw new Error("暂时无法绘制明信片，请重试。");
       }
-      const filename = `时光明信片_${model.city}_${model.stampDate.replace(/\./g, "-")}_${flipped ? "back" : "front"}.png`;
+      const dataUrl = canvas.toDataURL("image/png");
+      const filename = ["时光明信片", frozen.city, frozen.stampDate.replace(/\./g, "-"), face].join("_") + ".png";
       const res = triggerPostcardSave(dataUrl, filename, app);
-      if (res.ok && !res.native) {
-        onToast(`已保存时光明信片：${filename}`);
-      } else if (!res.ok) {
-        onToast("保存明信片失败，请重试", "risk");
-      }
-    } catch (err) {
-      onToast(err?.message || "保存明信片失败", "risk");
+      if (res.ok && !res.native) onToast("已发起下载 " + filename);
+      else if (!res.ok) onToast("无法发起下载，请重试。", "risk");
+    } catch (_) {
+      if (live()) onToast("图片暂时无法读取或下载，请重试。", "risk");
     } finally {
-      saveBtn.disabled = false;
+      if (live()) saveBtn.disabled = false;
     }
   });
 

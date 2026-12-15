@@ -233,6 +233,7 @@ export function showManualEarthReloadBanner(
 export function teardownMapLibreInstance(engine, detachGraticuleFn = null) {
   if (!engine) return;
   if (engine._solarTimer) { clearInterval(engine._solarTimer); engine._solarTimer = null; }
+  engine._tilePrefetcher?.cancel?.();
   if (engine._shortcutsCleanup) { engine._shortcutsCleanup(); engine._shortcutsCleanup = null; }
   if (engine._touchGesturesCleanup) { engine._touchGesturesCleanup(); engine._touchGesturesCleanup = null; }
   if (engine._webglLostCleanup) { engine._webglLostCleanup(); engine._webglLostCleanup = null; }
@@ -262,7 +263,22 @@ export function createWebglRecoveryStateMachine(
   let watchdogTimer = null;
   let visibilityHandler = null;
   let rebuildTimestamps = [];
+  let epoch = 0;
   let destroyed = false;
+  let recoveringWorld = null;
+  const canRender = () => !destroyed && engine && engine.renderTier !== "text" &&
+    !engine._viewHidden && !engine._webglPaused;
+  const sameWorld = (world) => !world ||
+    (world.role_id === engine.state?.world?.role_id && world.world_id === engine.state?.world?.world_id);
+  const rememberWorld = () => {
+    const { role_id, world_id } = engine.state?.world || {};
+    recoveringWorld = { role_id, world_id };
+  };
+  const forgetCamera = () => {
+    recoveringWorld = null;
+    engine._recoveryCameraPose = null;
+    engine._pendingRebuildCameraPose = null;
+  };
 
   const getDoc = () => doc || (typeof document !== "undefined" ? document : null);
 
@@ -287,7 +303,7 @@ export function createWebglRecoveryStateMachine(
   const triggerWatchdogCheck = () => {
     clearWatchdog();
     const stillNeedsRecovery = Boolean(engine?._webglContextLost || (engine?._pendingRecoveryRestore && !engine?.mlReady));
-    if (destroyed || !stillNeedsRecovery) return;
+    if (!canRender() || !stillNeedsRecovery) return;
     if (!isVisible()) {
       const d = getDoc();
       if (d && typeof d.addEventListener === "function") {
@@ -322,7 +338,18 @@ export function createWebglRecoveryStateMachine(
   };
 
   const rebuildInstance = async ({ manual = false } = {}) => {
-    if (destroyed || !engine || engine._rebuildingMapLibre) return false;
+    if (!canRender() || !isVisible() || engine._rebuildingMapLibre) return false;
+    const generation = epoch;
+    const request = engine._styleRequest;
+    if (!sameWorld(recoveringWorld)) forgetCamera();
+    rememberWorld();
+    const world = recoveringWorld;
+    const tier = engine.renderTier;
+    const valid = () => generation === epoch && canRender() && isVisible() &&
+      tier === engine.renderTier && sameWorld(world);
+    const offline = Boolean(engine._offlineGlobeActive || engine.activeTier === "tier0_offline");
+    const offlineStyle = offline && engine._offlineStyle === engine._lastStyleObj ? engine._offlineStyle : null;
+    const { activeLabel, isFallback } = engine;
     const now = Date.now();
     if (manual) {
       rebuildTimestamps = [];
@@ -344,27 +371,57 @@ export function createWebglRecoveryStateMachine(
 
     const savedPose = engine._recoveryCameraPose || snapshotCameraPose(engine.mlMap);
     engine._recoveryCameraPose = savedPose;
+    engine._pendingRecoveryRestore = true;
 
     try {
       engine._teardownMapLibreForRebuild?.();
       if (rebuildYieldMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, rebuildYieldMs));
       }
-      if (destroyed) return false;
+      if (!valid() || request !== engine._styleRequest || engine.mlMap) {
+        if (!sameWorld(world)) forgetCamera();
+        return false;
+      }
       engine._webglContextLost = false;
       engine._pendingRecoveryRestore = true;
       engine._pendingRebuildCameraPose = savedPose;
-      await engine._activateTier1MapLibre?.({ silent: true });
+      if (offline && !offlineStyle) {
+        engine._pendingRecoveryRestore = false;
+        engine._activateTier0Canvas?.("离线手绘地球", false);
+        return false;
+      }
+      const activation = engine._activateTier1MapLibre?.({
+        silent: true, presetStyleObj: offlineStyle, canActivate: valid,
+      });
+      const styleRequest = engine._styleRequest;
+      await activation;
+      if (!valid() || engine._styleRequest !== styleRequest || !engine.mlMap) {
+        if (!sameWorld(world)) forgetCamera();
+        return false;
+      }
+      if (offline) {
+        engine.activeTier = "tier0_offline";
+        engine._offlineGlobeActive = true;
+        engine.resolvedStyleMode = "offline_globe";
+        engine._updateBadge?.(activeLabel, isFallback);
+      }
+      if (engine._pendingRecoveryRestore && !engine.mlReady) {
+        clearWatchdog();
+        watchdogTimer = setTimeout(triggerWatchdogCheck, Math.max(0, Number(watchdogMs) || 5000));
+        watchdogTimer?.unref?.();
+      }
       return true;
     } catch (_) {
       return false;
     } finally {
       engine._rebuildingMapLibre = false;
+      if (generation === epoch && canRender() && !isVisible() && !watchdogTimer) triggerWatchdogCheck();
     }
   };
 
   const onContextLost = () => {
     if (destroyed || !engine) return;
+    rememberWorld();
     engine._webglContextLost = true;
     engine.mlReady = false;
     try { getDoc()?.body?.classList?.remove?.("map-interacting"); } catch (_) {}
@@ -407,13 +464,13 @@ export function createWebglRecoveryStateMachine(
   };
 
   const onStyleLoadAfterRecovery = (map) => {
-    if (destroyed || !engine || !engine._pendingRecoveryRestore) return false;
+    if (!canRender() || !engine._pendingRecoveryRestore || engine.mlMap !== map) return false;
     clearWatchdog();
     engine._pendingRecoveryRestore = false;
     engine._triedRestoreStyleReapply = false;
     dismissManualEarthReloadBanner(getDoc());
-    const pose = engine._pendingRebuildCameraPose || engine._recoveryCameraPose;
-    engine._pendingRebuildCameraPose = null;
+    const pose = sameWorld(recoveringWorld) && (engine._pendingRebuildCameraPose || engine._recoveryCameraPose);
+    forgetCamera();
     if (pose) restoreCameraPose(map, pose);
     if (!engine._webglPaused) {
       try { engine._startSolarRefreshTimer?.(); } catch (_) {}
@@ -431,9 +488,19 @@ export function createWebglRecoveryStateMachine(
     onContextRestored,
     onStyleLoadAfterRecovery,
     rebuildInstance,
+    suspend() {
+      epoch++;
+      forgetCamera();
+      clearWatchdog();
+      engine._pendingRecoveryRestore = false;
+      engine._webglContextLost = false;
+      dismissManualEarthReloadBanner(getDoc());
+    },
     onVisibilityResume() {
-      const activeNeed = Boolean(engine?._webglContextLost || (engine?._pendingRecoveryRestore && !engine?.mlReady));
-      if (!destroyed && activeNeed && isVisible() && watchdogTimer === null) {
+      if (!canRender() || !isVisible() || engine._rebuildingMapLibre) return;
+      if (engine._pendingRecoveryRestore && engine.mlReady && engine.mlMap) return onStyleLoadAfterRecovery(engine.mlMap);
+      const activeNeed = engine._webglContextLost || engine._pendingRecoveryRestore;
+      if (activeNeed && isVisible() && watchdogTimer === null) {
         triggerWatchdogCheck();
       }
     },
@@ -463,8 +530,10 @@ export function installWindowWebglHooks(engine, win = typeof window !== "undefin
   };
   const resumeFn = () => {
     try {
+      if (engine.renderTier === "text") return { ok: true, paused: true };
       engine._webglPaused = false;
-      if (engine._webglContextLost) {
+      if (engine._viewHidden) return { ok: true, paused: true };
+      if (engine._webglContextLost || engine._pendingRecoveryRestore) {
         engine._webglRecovery?.onVisibilityResume?.();
         return { ok: true, paused: false, recovering: true };
       }

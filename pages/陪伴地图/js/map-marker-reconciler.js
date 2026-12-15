@@ -8,7 +8,8 @@
  *   真正变更时最小化原地更新 DOM，其余轮询周期实现严格 0 DOM 变更、0 remove()！
  */
 
-import { apiClient } from "./api-client.js";
+import { roleMonogram } from "./avatar-state.js";
+import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
 import { buildUnifiedCharacterPinElement } from "./map-controls-3d.js";
 import { resolveUserFocusLatLng } from "./map-layer-prefs.js";
 import { registerMapPhotoEntries } from "./map-marker-visibility.js";
@@ -233,125 +234,10 @@ export function openPhotoStackGallery(cluster, { onOpenPhoto = null, hostEl = nu
   return sheet;
 }
 
-export function formatStaleAgeShort(ageMinutes) {
-  const mins = Number(ageMinutes);
-  if (!Number.isFinite(mins) || mins <= 1) return "刚刚";
-  if (mins < 60) return `${Math.round(mins)}分钟前`;
-  if (mins < 1440) {
-    const hrs = mins / 60;
-    return hrs < 10 ? `${Number(hrs.toFixed(1))}小时前` : `${Math.round(hrs)}小时前`;
-  }
-  return `${Math.max(1, Math.round(mins / 1440))}天前`;
-}
+export { formatStaleAgeShort } from "./map-layer-prefs.js";
 
-/**
- * 解析私聊用户的 3 档地图定位状态（fresh -> stale_recent -> user_home 静态兜底），
- * 严禁在手机离线/过期时删除用户地球头像；群聊模式下严格返回 null。
- */
-export function resolveUserMarkerDisplayState(state = {}, snap = null) {
-  if (!state || state.scope === "group" || state.scope_kind === "group") return null;
-  const liveUser = state.user_live_context || state.user_device_context || snap?.user_live_context || null;
-  const uLoc = liveUser && (liveUser.available !== false || liveUser.location_source === "stale_recent") ? liveUser.location : null;
-  const cfg = state.config || {};
-  const userHome =
-    state.user_home ||
-    snap?.user_home ||
-    (Number.isFinite(Number(cfg.user_home_lat)) && Number.isFinite(Number(cfg.user_home_lng))
-      ? { lat: Number(cfg.user_home_lat), lng: Number(cfg.user_home_lng), city: cfg.user_home_city || "" }
-      : null);
-  const dArc = snap?.distance_arc || null;
-
-  const uLat = Number(uLoc?.lat);
-  const uLng = Number(uLoc?.lng);
-  if (uLoc && uLoc.available !== false && Number.isFinite(uLat) && Number.isFinite(uLng)) {
-    const isStale = Boolean(
-      uLoc.stale || uLoc.is_stale || uLoc.fresh === false || uLoc.freshness === "stale_recent" || liveUser?.location_source === "stale_recent"
-    );
-    const label = String(uLoc.display_label || uLoc.label || uLoc.city || "我的位置").trim() || "我的位置";
-    if (!isStale) {
-      return {
-        tier: "fresh",
-        lat: uLat,
-        lng: uLng,
-        label,
-        city: String(uLoc.city || "").trim(),
-        accuracyM: Number.isFinite(Number(uLoc.accuracy_m)) ? Number(uLoc.accuracy_m) : null,
-        statusPill: "",
-        staleHint: "",
-        showCanvasHint: false,
-        statusKey: "fresh",
-      };
-    }
-    const rawAgeMin = Number(uLoc.age_minutes);
-    const rawAgeSec = Number(uLoc.age_seconds);
-    const derivedAge =
-      Number.isFinite(rawAgeMin) && rawAgeMin > 0
-        ? rawAgeMin
-        : Number.isFinite(rawAgeSec) && rawAgeSec > 0
-        ? rawAgeSec / 60
-        : Number.isFinite(Number(uLoc.captured_at ?? uLoc.observed_at)) && Number(uLoc.captured_at ?? uLoc.observed_at) > 0
-        ? Math.max(1, (Date.now() / 1000 - Number(uLoc.captured_at ?? uLoc.observed_at)) / 60)
-        : 60;
-    const ageShort = formatStaleAgeShort(derivedAge);
-    return {
-      tier: "stale_recent",
-      lat: uLat,
-      lng: uLng,
-      label,
-      city: String(uLoc.city || "").trim(),
-      accuracyM: Number.isFinite(Number(uLoc.accuracy_m)) ? Number(uLoc.accuracy_m) : null,
-      ageMinutes: Math.round(derivedAge),
-      statusPill: `上次定位 · ${ageShort}`,
-      staleHint: String(uLoc.stale_hint || `上次定位：${label} · ${ageShort}，等待手机唤醒刷新`),
-      showCanvasHint: true,
-      statusKey: `stale:${Math.round(derivedAge / 15)}`,
-    };
-  }
-
-  const homeStale = Boolean(userHome?.stale || userHome?.freshness === "stale_recent" || userHome?.source === "reality_phone_stale");
-  if (userHome?.city_configured === false && !homeStale) return null;
-
-  const rawHLat = userHome?.lat ?? dArc?.user_lat;
-  const rawHLng = userHome?.lng ?? dArc?.user_lng;
-  if (rawHLat === null || rawHLat === undefined || rawHLat === "" || rawHLng === null || rawHLng === undefined || rawHLng === "") {
-    return null;
-  }
-  const hLat = Number(rawHLat);
-  const hLng = Number(rawHLng);
-  if (!Number.isFinite(hLat) || !Number.isFinite(hLng)) return null;
-
-  const isRevoked = String(userHome?.freshness || "").trim().toLowerCase() === "revoked";
-  const cityLabel = String(userHome?.display_label || userHome?.city || dArc?.user_city || "常驻城市").trim() || "常驻城市";
-  if (homeStale) {
-    const ageShort = formatStaleAgeShort(userHome?.age_minutes ?? 60);
-    return {
-      tier: "stale_recent",
-      lat: hLat,
-      lng: hLng,
-      label: cityLabel,
-      city: String(userHome?.city || "").trim(),
-      accuracyM: Number.isFinite(Number(userHome?.accuracy_m)) ? Number(userHome.accuracy_m) : null,
-      ageMinutes: Number.isFinite(Number(userHome?.age_minutes)) ? Number(userHome.age_minutes) : 60,
-      statusPill: `上次定位 · ${ageShort}`,
-      staleHint: String(userHome?.stale_hint || `上次定位：${cityLabel} · ${ageShort}`),
-      showCanvasHint: true,
-      statusKey: `stale_home:${cityLabel}`,
-    };
-  }
-  return {
-    tier: isRevoked ? "revoked" : "static",
-    lat: hLat,
-    lng: hLng,
-    label: cityLabel,
-    city: String(userHome?.city || "").trim(),
-    accuracyM: null,
-    statusPill: isRevoked ? "手机定位已暂停 · 常驻城市" : "手机定位未开启 · 常驻城市",
-    staleHint: isRevoked
-      ? `手机端已暂停共享实时定位，当前使用常驻城市（${cityLabel}）`
-      : `手机定位未开启，当前使用常驻城市（${cityLabel}）`,
-    showCanvasHint: true,
-    statusKey: `${isRevoked ? "revoked" : "offline"}:${cityLabel}`,
-  };
+export function resolveUserMarkerDisplayState(state, snap) {
+  return resolveUserFocusLatLng(state, snap);
 }
 
 function attachUserGpsStatusPill(userEl, statusText, tier) {
@@ -467,7 +353,10 @@ export function syncGpsCanvasStatusPill(displayState, { hostEl = null } = {}) {
   if (!host) return null;
   let pill = document.getElementById("ge-gps-status-pill");
   if (!displayState || !displayState.showCanvasHint) {
-    if (pill) pill.hidden = true;
+    if (pill) {
+      pill.hidden = true;
+      pill._mcGpsState = null;
+    }
     if (displayState?.tier === "fresh") _dismissedGpsHintKey = "";
     return null;
   }
@@ -524,7 +413,15 @@ export function syncGpsCanvasStatusPill(displayState, { hostEl = null } = {}) {
       : displayState.tier === "revoked"
       ? `📱 手机定位已暂停 · 常驻城市${cityText} · 说明`
       : `📱 手机定位未开启 · 常驻城市${cityText} · 说明`;
-  if (mainBtn && mainBtn.textContent !== nextLabel) mainBtn.textContent = nextLabel;
+  if (mainBtn) {
+    const compact = displayState.tier === "unconfigured" ? "设置常驻城市"
+      : displayState.tier === "stale_recent" ? "定位未更新"
+      : displayState.tier === "revoked" ? "定位已暂停" : "定位未开启";
+    const label = document.documentElement?.classList?.contains("mc-mobile-ui") ? compact : nextLabel;
+    if (mainBtn.textContent !== label) mainBtn.textContent = label;
+    mainBtn.title = nextLabel;
+    mainBtn.setAttribute("aria-label", nextLabel);
+  }
   return pill;
 }
 
@@ -555,7 +452,7 @@ export function updateUnifiedCharacterPinElement(
   root._mcOnClick = typeof onClick === "function" ? onClick : null;
 
   const shortPlace = String(placeName || "").replace(/\s*\([^)]*\)/g, "").trim();
-  const mono = String(roleName || "伴").slice(0, 1);
+  const mono = roleMonogram(roleName);
   const nextTitle = `${roleName}${shortPlace ? ` · ${shortPlace}` : ""}`;
 
   if (root.classList) {
@@ -586,6 +483,12 @@ export function updateUnifiedCharacterPinElement(
   if (avatarWrap) {
     const cleanSrc = String(avatarSrc || "").trim();
     const avatarSig = cleanSrc ? `img|${cleanSrc}` : `mono|${mono}`;
+    if (cleanSrc && avatarWrap.dataset?.avatarSig === avatarSig) {
+      const img = avatarWrap.querySelector?.("img.mc-avatar-img");
+      if (img && img.alt !== roleName) img.alt = roleName;
+      const fallback = avatarWrap.querySelector?.(".mc-role-pin-mono");
+      if (fallback && fallback.textContent !== mono) fallback.textContent = mono;
+    }
     if (avatarWrap.dataset?.avatarSig !== avatarSig) {
       if (avatarWrap.dataset) avatarWrap.dataset.avatarSig = avatarSig;
       const dot = avatarWrap.querySelector?.(".mc-role-pin-dot") || null;
@@ -606,11 +509,12 @@ export function updateUnifiedCharacterPinElement(
           img.decoding = "async";
           img.addEventListener("load", () => img.classList?.add?.("is-loaded"));
           img.addEventListener("error", () => {
+            if (img.parentNode !== avatarWrap) return;
             img.remove?.();
             if (!avatarWrap.querySelector?.(".mc-role-pin-mono")) {
               const span = document.createElement("span");
               span.className = "mc-role-pin-mono";
-              span.textContent = mono;
+              span.textContent = roleMonogram(img.alt);
               if (dot && typeof avatarWrap.insertBefore === "function") avatarWrap.insertBefore(span, dot);
               else avatarWrap.appendChild?.(span);
             }
@@ -717,6 +621,7 @@ export function reconcileUserMarker(mgr, map, { state, snap, markerClass = "mc-m
   if (!resolved) {
     closeUserGpsReconnectPopover();
     if (mgr.mlUserMarker) {
+      if (mgr._mlUserMeta?.el) mgr._mlUserMeta.el._mcOnClick = null;
       try { mgr.mlUserMarker.remove(); } catch (_) {}
       mgr.mlUserMarker = null;
     }
@@ -737,7 +642,7 @@ export function reconcileUserMarker(mgr, map, { state, snap, markerClass = "mc-m
   const uLat = resolved.lat;
   const uLng = resolved.lng;
   const onClick = () => {
-    onFlyTo?.(uLat, uLng, isFresh ? 15.2 : 13.6);
+    onFlyTo?.(uLat, uLng, resolved.zoom);
     if (!isFresh) openUserGpsReconnectPopover(resolved);
   };
 
@@ -1082,4 +987,35 @@ export function reconcilePlaceCityAndPhotoMarkers(
 
   registerMapPhotoEntries(map, photoEntries);
   return { map, landmarkEntries, cityEntries, photoEntries, photoMarkers };
+}
+
+export function syncMapMarkers(engine, map, { snap, placeMap, rolePos }) {
+  const reconciled = reconcilePlaceCityAndPhotoMarkers(
+    map,
+    engine.state,
+    placeMap,
+    { map: engine._mlMarkerMap, landmarkEntries: engine.mlLandmarkEntries, cityEntries: engine.mlCityEntries, photoEntries: engine._mlPhotoEntries },
+    {
+      onEnterIndoor: (p) => engine.callbacks.onEnterIndoor?.(p),
+      onSelectPlace: (p) => engine.callbacks.onSelectPlace?.(p),
+      onFlyTo: (la, ln, zm) => engine.flyTo(la, ln, zm),
+      onOpenPhoto: (pin) => engine.callbacks.onOpenPhoto?.(pin),
+      onMovePlace: (p, coords) => engine.callbacks.onMovePlace?.(p, coords),
+    }
+  );
+  engine._mlMarkerMap = reconciled.map;
+  engine.mlLandmarkEntries = reconciled.landmarkEntries;
+  engine.mlCityEntries = reconciled.cityEntries;
+  engine._mlPhotoEntries = reconciled.photoEntries;
+  engine.mlPhotoMarkers = reconciled.photoMarkers;
+
+  reconcileRoleMarker(engine, map, {
+    snap, rolePos, placeMap,
+    avatarSrc: resolveSafeAvatarSrc(engine.state, snap, apiClient),
+    onSelectPlace: (p) => engine.callbacks.onSelectPlace?.(p),
+  });
+  reconcileUserMarker(engine, map, {
+    state: engine.state, snap, markerClass: "mc-ml-user-marker",
+    onFlyTo: (la, ln, zm) => engine.flyTo(la, ln, zm),
+  });
 }

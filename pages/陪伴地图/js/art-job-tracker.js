@@ -186,7 +186,7 @@ export class ArtJobTracker {
       if (!fromReload) {
         if (
           job.kind === "scene_art" &&
-          (res.llm_refine_status === "refused" || res.llm_refine_status === "failed" || res.curated_nsfw_warning)
+          ["refused", "failed", "unavailable"].includes(res.llm_refine_status)
         ) {
           this.app.customSceneArt?.showActionableWarning?.(res);
         }
@@ -208,9 +208,6 @@ export class ArtJobTracker {
           }
         }
         store.applySceneArt(art, { isDashboardHost: apiClient.isDashboardHost });
-      }
-      if (res.curated_nsfw_warning && !fromReload) {
-        this.app.customSceneArt?.showActionableWarning?.(res);
       }
       if (res.pin) this.app._mergePhotoPins?.([res.pin]);
       await this.app._refreshSceneSnapshot?.();

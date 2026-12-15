@@ -108,20 +108,34 @@ export class GlobalSearchPalette {
           this.activeIndex = (this.activeIndex - 1 + this._visibleItems.length) % this._visibleItems.length;
           this._syncSelectionHighlight();
         }
-      } else if (ev.key === "Tab") {
-        ev.preventDefault();
-        const idx = SEARCH_LAYERS.findIndex((l) => l.id === this.activeLayer);
-        const dir = ev.shiftKey ? -1 : 1;
-        this.activeLayer = SEARCH_LAYERS[(idx + dir + SEARCH_LAYERS.length) % SEARCH_LAYERS.length].id;
-        this.activeIndex = 0;
-        this._render();
       } else if (ev.key === "Enter") {
         ev.preventDefault();
         const chosen = this._visibleItems[this.activeIndex];
         if (chosen) this.executeItem(chosen);
-      } else if (ev.key === "Escape") {
+      }
+    });
+    backdrop?.addEventListener("keydown", ev => {
+      if (this._imeGuard?.isGuarded(ev) || isImeComposingEvent(ev, this._isComposing)) return;
+      if (ev.key === "Escape") {
         ev.preventDefault();
+        ev.stopPropagation();
         this.close();
+      } else if (ev.key === "Tab") {
+        const controls = [...backdrop.querySelectorAll("button, input")].filter(el =>
+          !el.hidden && !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
+        const first = controls[0], last = controls.at(-1);
+        if (ev.shiftKey ? ev.target === first : ev.target === last) {
+          ev.preventDefault();
+          (ev.shiftKey ? last : first)?.focus();
+        }
+      } else if (ev.target.closest?.("[data-gs-layer]") && ["ArrowLeft", "ArrowRight"].includes(ev.key)) {
+        ev.preventDefault();
+        const idx = SEARCH_LAYERS.findIndex(layer => layer.id === this.activeLayer);
+        const dir = ev.key === "ArrowLeft" ? -1 : 1;
+        this.activeLayer = SEARCH_LAYERS[(idx + dir + SEARCH_LAYERS.length) % SEARCH_LAYERS.length].id;
+        this.activeIndex = 0;
+        this._render();
+        backdrop.querySelector("[data-gs-layer].is-active")?.focus();
       }
     });
 
@@ -141,6 +155,9 @@ export class GlobalSearchPalette {
     const input = document.getElementById("global-search-input");
     if (!backdrop) return;
 
+    if (!this.isOpen) this._origin = document.activeElement;
+    this._action = this._settingJump = null;
+    input?.setAttribute("aria-expanded", "true");
     this.isOpen = true;
     this.activeLayer = SEARCH_LAYERS.some((l) => l.id === initialLayer) ? initialLayer : "all";
     this.query = String(initialQuery || "");
@@ -153,6 +170,7 @@ export class GlobalSearchPalette {
     if (input) {
       input.value = this.query;
       requestAnimationFrame(() => {
+        if (!this.isOpen) return;
         input.focus();
         input.select?.();
       });
@@ -182,6 +200,11 @@ export class GlobalSearchPalette {
     this._isComposing = false;
     if (backdrop) {
       backdrop.classList.remove("is-open");
+      const input = document.getElementById("global-search-input");
+      input?.setAttribute("aria-expanded", "false");
+      input?.removeAttribute("aria-activedescendant");
+      if (this._origin?.isConnected) this._origin.focus?.({ preventScroll: true });
+      this._origin = null;
     }
   }
 
@@ -198,12 +221,15 @@ export class GlobalSearchPalette {
     });
     this._visibleItems = results;
     if (this.activeIndex >= results.length) this.activeIndex = 0;
+    const input = document.getElementById("global-search-input");
+    if (results.length) input?.setAttribute("aria-activedescendant", "mc-gs-item-" + this.activeIndex);
+    else input?.removeAttribute("aria-activedescendant");
 
     if (chipsHost) {
       chipsHost.innerHTML = SEARCH_LAYERS.map((layer) => {
         const count = countsByLayer[layer.id] || 0;
         const active = this.activeLayer === layer.id;
-        return `<button type="button" class="mc-gs-chip${active ? " is-active" : ""}" data-gs-layer="${layer.id}">
+        return `<button type="button" class="mc-gs-chip${active ? " is-active" : ""}" data-gs-layer="${layer.id}" aria-pressed="${active}" tabindex="${active ? 0 : -1}">
           <span aria-hidden="true">${layer.icon}</span>
           <span>${esc(layer.label)}</span>
           <span class="mc-gs-chip-count">${count}</span>
@@ -221,7 +247,7 @@ export class GlobalSearchPalette {
 
     if (statusEl) {
       statusEl.textContent = this.query
-        ? `找到 ${results.length} 项匹配 · ↑↓ 选择 · Enter 直达 · Tab 切分类`
+        ? `找到 ${results.length} 项匹配 · ↑↓ 选择 · Enter 直达 · 分类键 ← → 切换`
         : `共索引 ${this._allItems.length} 项（6 层全覆盖 · 支持中文 / 拼音首字母 / 同义词）`;
     }
 
@@ -245,7 +271,7 @@ export class GlobalSearchPalette {
       .map((item, idx) => {
         const isActive = idx === this.activeIndex;
         return `
-          <button type="button" class="mc-gs-item${isActive ? " is-active" : ""}" data-gs-idx="${idx}" role="option" aria-selected="${isActive ? "true" : "false"}">
+          <button type="button" class="mc-gs-item${isActive ? " is-active" : ""}" id="mc-gs-item-${idx}" data-gs-idx="${idx}" role="option" tabindex="-1" aria-selected="${isActive ? "true" : "false"}">
             <span class="mc-gs-item-ico" aria-hidden="true">${item.icon || "✦"}</span>
             <span class="mc-gs-item-body">
               <span class="mc-gs-item-title">${esc(item.title)}</span>
@@ -277,17 +303,33 @@ export class GlobalSearchPalette {
       const active = idx === this.activeIndex;
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-selected", active ? "true" : "false");
+      if (active) document.getElementById("global-search-input")?.setAttribute("aria-activedescendant", btn.id);
       if (active && scrollIntoView) {
         btn.scrollIntoView?.({ block: "nearest" });
       }
     });
   }
 
-  executeItem(item) {
-    if (!item || !item.action) return;
-    const act = item.action;
-    const app = this.app;
+  async executeItem(item) {
+    if (!item?.action) return;
+    const action = this._action = {};
+    const owner = store.target;
+    const { activeView, mapSubView } = store.state;
+    const current = () => this._action === action && store.target === owner &&
+      activeView === store.state.activeView && mapSubView === store.state.mapSubView;
     this.close();
+    try {
+      await this._execute(item.action, current);
+    } catch (_) {
+      if (!current()) return;
+      this.open({ initialLayer: this.activeLayer, initialQuery: this.query });
+      const status = document.getElementById("global-search-status");
+      if (status) status.textContent = "暂时无法打开，请重试。";
+    }
+  }
+
+  async _execute(act, current) {
+    const app = this.app;
 
     switch (act.type) {
       case "map_layer":
@@ -304,7 +346,10 @@ export class GlobalSearchPalette {
         });
         return;
       case "toggle_fog":
-        app?.toggleFogWithToast?.() ?? store.set({ showFog: !store.state.showFog }, "toggle_fog");
+        await app?.ensureCinemaControllers?.();
+        if (!current()) return;
+        if (typeof app?.toggleFogWithToast === "function") return app.toggleFogWithToast();
+        store.set({ showFog: !store.state.showFog }, "toggle_fog");
         return;
       case "open_photo_wall":
         app?.photoWall?.open?.();
@@ -372,8 +417,10 @@ export class GlobalSearchPalette {
         }
         return;
       case "open_skill_guide":
-        app?.worldWelcome?.openSkillGuideModal?.();
-        return;
+        await app?.ensureCinemaControllers?.();
+        if (!current()) return;
+        if (typeof app?.openSkillsGuide !== "function") throw new Error("skills");
+        return app.openSkillsGuide();
       case "open_photo":
         if (act.pin) app?.ui?.openPhotoLightbox?.(act.pin);
         return;
@@ -385,13 +432,16 @@ export class GlobalSearchPalette {
         store.set({ workshopOpen: true }, "gs_workshop");
         return;
       case "upload_map":
+      case "ai_vision": {
+        if (app?.isTextRenderTier?.()) return app.ui?.toast?.("请先切换到地图视图。", "info");
+        await Promise.all([app?.ensureCustomCanvas?.(), app?.ensureWorldStudio?.()]);
+        if (!current()) return;
+        const target = document.getElementById(act.type === "upload_map" ? "input-vector-backdrop-file" : "btn-vector-vision-analyze");
+        if (!target || target.disabled) throw new Error("custom map");
         app?.switchMapSubView?.("custom");
-        setTimeout(() => document.getElementById("input-vector-backdrop-file")?.click(), 60);
+        target.click();
         return;
-      case "ai_vision":
-        app?.switchMapSubView?.("custom");
-        setTimeout(() => document.getElementById("btn-vector-vision-analyze")?.click(), 60);
-        return;
+      }
       case "export_worldpack":
         document.getElementById("btn-export-worldpack")?.click();
         return;
@@ -403,19 +453,18 @@ export class GlobalSearchPalette {
         app?.generateSceneArt?.({ force: true });
         return;
       case "open_custom_scene_art":
-        app?.switchView?.("scene");
-        setTimeout(() => app?.customSceneArt?.open?.(), 50);
-        return;
       case "open_mood_panel":
-        app?.switchView?.("scene");
-        setTimeout(() => app?.moodPopover?.open?.(document.getElementById("btn-scene-mood-cycle")), 50);
-        return;
+      case "open_custom_mood": {
+        const artwork = act.type === "open_custom_scene_art";
+        const controller = artwork ? await app.ensureCustomSceneArt() : await app.ensureMoodPopover();
+        if (!current()) return;
+        if (!controller?.open) throw new Error("scene");
+        app.switchView("scene");
+        if (artwork) return controller.open();
+        return controller.open(document.getElementById("btn-scene-mood-cycle"), { focusCustom: act.type === "open_custom_mood" });
+      }
       case "restore_live_mood":
         app?.performPresenceAction?.("set_mood", null, null, "auto");
-        return;
-      case "open_custom_mood":
-        app?.switchView?.("scene");
-        setTimeout(() => app?.moodPopover?.open?.(document.getElementById("btn-scene-mood-cycle"), { focusCustom: true }), 50);
         return;
       case "open_standalone":
         if (document.getElementById("btn-ge-popout")) {
@@ -428,54 +477,46 @@ export class GlobalSearchPalette {
         app?.offlinePacksUi?.previewOfflineGlobe?.();
         return;
       case "open_perf_tuner":
-        Promise.resolve(app?.ensureCinemaControllers?.())
-          .then(() => {
-            if (typeof app?.openPerformanceTuner === "function") {
-              app.openPerformanceTuner();
-            } else {
-              this.jumpToSettingField("btn-open-perf-tuner");
-            }
-          })
-          .catch(() => this.jumpToSettingField("btn-open-perf-tuner"));
-        return;
-      case "open_expansion_hub":
-        Promise.resolve(app?.ensureCinemaControllers?.())
-          .then(() => {
-            if (typeof app?.openExpansionHub === "function") {
-              app.openExpansionHub();
-            } else {
-              this.jumpToSettingField("btn-open-expansion-hub");
-            }
-          })
-          .catch(() => this.jumpToSettingField("btn-open-expansion-hub"));
-        return;
+      case "open_expansion_hub": {
+        const tuner = act.type === "open_perf_tuner";
+        await app?.ensureCinemaControllers?.();
+        if (!current()) return;
+        if (tuner && app?.openPerformanceTuner) return app.openPerformanceTuner();
+        if (!tuner && app?.openExpansionHub) return app.openExpansionHub();
+        return this.jumpToSettingField(tuner ? "btn-open-perf-tuner" : "btn-open-expansion-hub");
+      }
       case "open_setting":
-        this.jumpToSettingField(act.targetId, {
+        return this.jumpToSettingField(act.targetId, {
           focusId: act.focusId || "",
           expandOfflinePanel: Boolean(act.expandOfflinePanel),
         });
-        return;
       default:
         return;
     }
   }
 
-  jumpToSettingField(targetId, opts = {}) {
+  async jumpToSettingField(targetId, opts = {}) {
     if (!targetId || typeof document === "undefined") return;
     ensurePhotoAutonomySettingsSection();
     syncPhotoAutonomySettingsControls(store.state);
     this.app?.ui?.openModal?.("modal-settings");
     this.app?.ensureCinemaControllers?.();
-    this.app?.offlinePacksUi?.refresh?.();
+    const request = this._settingJump = {};
+    const owner = store.target;
     this.app?.modelSettings?.refreshProviders?.();
     if (opts.expandOfflinePanel || targetId === "settings-offline-packs-section") {
-      this.app?.offlinePacksUi?.setExpanded?.(true);
+      const panel = await this.app?.ensureOfflinePacksUi?.();
+      if (request !== this._settingJump || owner !== store.target ||
+          !document.getElementById("modal-settings")?.classList.contains("is-open")) return;
+      panel?.setExpanded(true);
     }
     requestAnimationFrame(() => {
+      if (request !== this._settingJump || owner !== store.target) return;
       const target = (opts.focusId && document.getElementById(opts.focusId)) || document.getElementById(targetId);
-      if (!target) return;
+      if (!target) return this.app?.ui?.toast?.("未找到该设置，请从设置分类中查看。", "warn");
       const highlightBox = target.closest?.(".mc-fuse-card, .mc-field, label") || target;
-      highlightBox.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+      highlightBox.scrollIntoView?.({ behavior: reduced ? "instant" : "smooth", block: "center" });
       if (typeof target.focus === "function" && ["INPUT", "SELECT", "TEXTAREA", "BUTTON"].includes(target.tagName)) {
         try {
           target.focus({ preventScroll: true });
@@ -484,6 +525,7 @@ export class GlobalSearchPalette {
         }
       }
       document.querySelectorAll(".mc-setting-pulse").forEach((el) => el.classList.remove("mc-setting-pulse"));
+      if (reduced) return;
       highlightBox.classList.add("mc-setting-pulse");
       if (this._pulseTimer) clearTimeout(this._pulseTimer);
       this._pulseTimer = setTimeout(() => {

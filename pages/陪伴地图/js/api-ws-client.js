@@ -8,7 +8,7 @@
  * - 非 Android 独立浏览器 401 熔断与诚实重认证条，杜绝断网/失效重连风暴。
  */
 
-import { resolveAppBaseDirUrl } from "./android-bridge-helpers.js";
+import { resolveAppBaseDirUrl } from "./app-transport.js";
 
 export const WS_RETRY_MIN_MS = 1500;
 export const WS_RETRY_MAX_MS = 20000;
@@ -80,7 +80,8 @@ export function createConcurrencySemaphore(maxConcurrent = 3) {
 export function buildPluginWsUrl(
   locationObj = typeof window !== "undefined" ? window.location : null,
   scope = "private",
-  customBaseUrl = ""
+  customBaseUrl = "",
+  target = {}
 ) {
   const cleanScope = String(scope || "private").trim() || "private";
   const custom = String(customBaseUrl || "").trim();
@@ -92,6 +93,7 @@ export function buildPluginWsUrl(
       const resolved = new URL("./ws", baseDir);
       resolved.protocol = resolved.protocol === "https:" ? "wss:" : "ws:";
       resolved.searchParams.set("scope", cleanScope);
+      for (const key of ["role_id", "world_id"]) if (target[key]) resolved.searchParams.set(key, target[key]);
       return resolved.toString();
     }
   } catch (_) {
@@ -104,7 +106,9 @@ export function buildPluginWsUrl(
   if (rawPath.endsWith("/")) dir = rawPath;
   else if (/\.(?:html?|js|mjs|css)$/i.test(rawPath)) dir = rawPath.slice(0, rawPath.lastIndexOf("/") + 1) || "/";
   else dir = `${rawPath}/`;
-  return `${proto}//${host}${dir}ws?scope=${encodeURIComponent(cleanScope)}`;
+  const params = new URLSearchParams({ scope: cleanScope });
+  for (const key of ["role_id", "world_id"]) if (target[key]) params.set(key, target[key]);
+  return `${proto}//${host}${dir}ws?${params}`;
 }
 
 export function isAndroidHostEnv(win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null) {
@@ -130,16 +134,18 @@ export function showStandaloneReauthBanner(client, reason = "", doc = typeof doc
     btn.className = "mc-btn mc-btn-primary mc-btn-sm";
     btn.textContent = "重新认证";
     btn.addEventListener("click", () => {
-      resetStandaloneAuthCircuit(client, doc);
+      if (btn.disabled) return;
+      btn.disabled = true;
       if (typeof client?.probeAuthPing === "function") {
         void client.probeAuthPing().then((res) => {
           if (res?.ok) {
-            client.connectWs?.();
+            resetStandaloneAuthCircuit(client, doc);
             for (const fn of client._authRefreshedListeners || []) {
               try { fn(); } catch (_) {}
             }
-          } else if (typeof window !== "undefined" && typeof window.location?.reload === "function") {
-            window.location.reload();
+          } else {
+            btn.disabled = false;
+            showStandaloneReauthBanner(client, "暂时无法确认登录，请登录后再试", doc);
           }
         });
       }
@@ -150,9 +156,9 @@ export function showStandaloneReauthBanner(client, reason = "", doc = typeof doc
   }
   const msgEl = bar.querySelector?.(".mc-reauth-banner-msg");
   if (msgEl) {
-    msgEl.textContent = reason
-      ? `登录凭证已失效（${reason}），已暂停后台重连，请点击重新认证`
-      : "登录已过期，已暂停自动重连，请点击重新认证";
+    msgEl.textContent = reason && reason !== "登录已过期"
+      ? `${reason}。已暂停自动重连，请重新认证。`
+      : "登录已过期。已暂停自动重连，请重新认证。";
   }
   bar.hidden = false;
   return bar;
@@ -171,7 +177,11 @@ export function recordAuth401Failure(client, reason = "", { forceTrip = false, d
   }
   client._standalone401Streak = (Number(client._standalone401Streak) || 0) + 1;
   if (forceTrip || client._standalone401Streak >= STANDALONE_401_TRIP_LIMIT) {
+    if (client._authCircuitOpen) return true;
+    clearTimeout(client._nativeRefreshTimer);
+    client._nativeRefreshTimer = null;
     client._authCircuitOpen = true;
+    for (const fn of client._blockedListeners || []) fn();
     clearWsHeartbeatTimers(client);
     if (client._wsTimer) {
       clearTimeout(client._wsTimer);
@@ -186,6 +196,8 @@ export function recordAuth401Failure(client, reason = "", { forceTrip = false, d
 export function resetStandaloneAuthCircuit(client, doc = typeof document !== "undefined" ? document : null) {
   if (!client) return;
   client._standalone401Streak = 0;
+  clearTimeout(client._nativeRefreshTimer);
+  client._nativeRefreshTimer = null;
   client._authCircuitOpen = false;
   dismissStandaloneReauthBanner(doc);
 }
@@ -208,54 +220,63 @@ export function trackServerBootId(client, candidateBootId) {
 
 export function clearWsHeartbeatTimers(client) {
   if (!client) return;
+  if (client._wsProbeTimer) {
+    clearTimeout(client._wsProbeTimer);
+    client._wsProbeTimer = null;
+  }
   if (client._wsHeartbeatTimer) {
     clearInterval(client._wsHeartbeatTimer);
     client._wsHeartbeatTimer = null;
   }
 }
 
+function retireSocket(client, ws, reason) {
+  if (client._ws !== ws) return;
+  clearWsHeartbeatTimers(client);
+  client._loseWs?.(ws, { code: 4000, reason });
+  try { ws.close(4000, reason); } catch (_) { try { ws.close(); } catch (_) {} }
+}
+
 export function startWsHeartbeat(client, ws, { now = () => Date.now() } = {}) {
+  if (client._ws !== ws || client._wsClosed) return;
   clearWsHeartbeatTimers(client);
   client._wsLastMessageAt = now();
   const intervalMs = Math.max(1000, Number(client._wsHeartbeatIntervalMs) || WS_HEARTBEAT_INTERVAL_MS);
   const timeoutMs = Math.max(intervalMs + 1000, Number(client._wsPongTimeoutMs) || WS_PONG_TIMEOUT_MS);
-  client._wsHeartbeatTimer = setInterval(() => {
-    if (client._ws !== ws || client._wsClosed) {
-      clearWsHeartbeatTimers(client);
+  const timer = setInterval(() => {
+    if (client._ws !== ws || client._wsHeartbeatTimer !== timer || client._wsClosed) return;
+    if (now() - client._wsLastMessageAt >= timeoutMs || ws.readyState !== 1) {
+      retireSocket(client, ws, "heartbeat_timeout");
       return;
     }
-    const elapsed = now() - (Number(client._wsLastMessageAt) || 0);
-    if (elapsed >= timeoutMs) {
-      clearWsHeartbeatTimers(client);
-      try { ws.close(4000, "heartbeat_timeout"); } catch (_) {
-        try { ws.close(); } catch (__) {}
-      }
-      return;
-    }
-    if (ws.readyState === 1 && typeof ws.send === "function") {
-      try {
-        ws.send(JSON.stringify({ type: "ping", ts: now() }));
-      } catch (_) {}
-    }
+    try { ws.send(JSON.stringify({ type: "ping", ts: now() })); }
+    catch (_) { retireSocket(client, ws, "heartbeat_failed"); }
   }, intervalMs);
-  client._wsHeartbeatTimer?.unref?.();
+  client._wsHeartbeatTimer = timer;
+  timer?.unref?.();
 }
 
 export function probeWsOnVisibilityResume(client, { now = () => Date.now() } = {}) {
   if (!client || client._wsClosed || client._authCircuitOpen) return false;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
   const ws = client._ws;
-  if (ws && ws.readyState === 1) {
-    const elapsed = now() - (Number(client._wsLastMessageAt) || 0);
-    const timeoutMs = Math.max(5000, Number(client._wsPongTimeoutMs) || WS_PONG_TIMEOUT_MS);
-    if (elapsed >= timeoutMs) {
-      try { ws.close(4000, "visibility_stale"); } catch (_) {}
+  if (ws && ws.readyState <= 1) {
+    if (ws.readyState === 1 && now() - client._wsLastMessageAt >= (client._wsPongTimeoutMs || WS_PONG_TIMEOUT_MS)) {
+      retireSocket(client, ws, "visibility_stale");
       return true;
     }
-    if (typeof ws.send === "function") {
-      try { ws.send(JSON.stringify({ type: "ping", ts: now() })); return true; } catch (_) {}
+    if (client._wsProbeTimer) return true;
+    clearWsHeartbeatTimers(client);
+    const timer = setTimeout(() => {
+      if (client._wsProbeTimer === timer) retireSocket(client, ws, "probe_timeout");
+    }, client._wsProbeMs || 5000);
+    client._wsProbeTimer = timer;
+    timer?.unref?.();
+    if (ws.readyState === 1) {
+      try { ws.send(JSON.stringify({ type: "ping", ts: now() })); }
+      catch (_) { retireSocket(client, ws, "probe_failed"); }
     }
-    return false;
+    return true;
   }
   client._wsRetryMs = WS_RETRY_MIN_MS;
   if (client._wsTimer) { clearTimeout(client._wsTimer); client._wsTimer = null; }
@@ -266,17 +287,16 @@ export function probeWsOnVisibilityResume(client, { now = () => Date.now() } = {
 export function bindClientWsLifecycleListeners(client, win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null) {
   if (!client) return;
   if (win && !client._wsOnlineHandler && typeof win.addEventListener === "function") {
-    client._wsOnlineHandler = () => {
-      if (client._wsClosed || client._wsConnected || client._authCircuitOpen) return;
-      client._wsRetryMs = WS_RETRY_MIN_MS;
-      if (client._wsTimer) { clearTimeout(client._wsTimer); client._wsTimer = null; }
-      client.connectWs?.();
-    };
+    client._wsOnlineHandler = () => probeWsOnVisibilityResume(client);
     win.addEventListener("online", client._wsOnlineHandler);
   }
   if (win && !client._wsOfflineHandler && typeof win.addEventListener === "function") {
     client._wsOfflineHandler = () => {
       clearWsHeartbeatTimers(client);
+      if (client._wsConnected) {
+        client._wsConnected = false;
+        client._emitWs?.({ type: "ws_status", data: { connected: false } });
+      }
       if (client._wsTimer) { clearTimeout(client._wsTimer); client._wsTimer = null; }
     };
     win.addEventListener("offline", client._wsOfflineHandler);

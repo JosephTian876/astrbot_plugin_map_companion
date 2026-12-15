@@ -650,3 +650,94 @@ describe("6. Engineering Quality Gates", () => {
     }
   });
 });
+
+it("Keeps server revisions, redo, and edits made while a room save is in flight separate", () => {
+  const space = { space_id: "A", world_id: "city", place_id: "home", layout_rev: 1,
+    floors: [{ floor_id: "F1", rooms: [{ room_id: "desk", name: "书房", flooring: "oak_plank", furniture: [] }] }] };
+  const draft = new draftMod.IndoorDraftManager();
+  assert.equal(draft.stageFlooring(space, "desk", "oak_plank"), false);
+  assert.equal(draft.draftSpace, null);
+  const current = structuredClone(space);
+  current.layout_rev = 2;
+  current.floors[0].rooms[0].name = "新书房";
+  draft.stageFlooring(current, "desk", "tatami");
+  const submitted = draft.buildSavePayload();
+  assert.equal(submitted.base_rev, 2);
+  assert.equal(submitted.rooms[0].name, "新书房");
+  const ticket = draft.beginSave();
+  assert.equal(draft.beginSave(), null);
+  draft.stageFlooring(current, "desk", "herringbone");
+  const saved = { ...current, ...submitted, layout_rev: 3 };
+  assert.equal(draft.finishSave(ticket, saved), true);
+  assert.equal(draft.buildSavePayload().base_rev, 3);
+  assert.equal(draft.buildSavePayload().rooms[0].flooring, "herringbone");
+  assert.equal(draft.undo(), true);
+  assert.equal(draft.isDirty(), false);
+  assert.equal(draft.redo(), true);
+  assert.equal(draft.isDirty(), true);
+  draft.syncBaseline({ ...saved, layout_rev: 4 });
+  assert.equal(draft.conflict, true);
+  assert.equal(draft.beginSave(), null);
+  draft.cancel();
+  const newer = { ...saved, layout_rev: 4 };
+  for (let i = 0; i < 40; i++) draft.stageFlooring(newer, "desk", i % 2 ? "tatami" : "oak_plank");
+  assert.equal(draft.undoStack.length, 30);
+});
+
+it("Allocates real floor levels and places new rooms without overlap or silent replacement", async () => {
+  const { overlapsRoom, nextFloor } = await importJs("indoor-geometry.js");
+  const space = { space_id: "small", viewbox: "0 0 640 440", floors: [
+    { floor_id: "B1", label: "地下室", level: -1, rooms: [] },
+    { floor_id: "F1", level: 1, rooms: [] }, { floor_id: "F3", level: 3, rooms: [] },
+  ] };
+  assert.equal(nextFloor(space.floors).floorId, "F2");
+  const draft = new draftMod.IndoorDraftManager();
+  assert.equal(draft.stageFloorAdd(space, { label: "B2" }), "B2");
+  assert.equal(draft.draftSpace.floors.at(-1).level, -2);
+  assert.equal(draft.stageFloorAdd(space, { floorId: "B1", label: "更名" }), false);
+  assert.equal(draft.draftSpace.floors[0].label, "地下室");
+  for (let i = 1; i < 5; ++i) assert.ok(draft.stageAddRoom(space, "B2", { name: "书房" + i }));
+  const rooms = draft.draftSpace.floors.at(-1).rooms;
+  assert.equal(rooms.length, 5);
+  for (const room of rooms) assert.equal(overlapsRoom(room, rooms), false);
+  const cramped = { x: 0, y: 0, w: 100, h: 100, furniture: [{ w: 80, h: 80 }, { w: 80, h: 80 }] };
+  assert.equal(editorMod.smartWallSnapFurniture(cramped), null);
+});
+
+it("Keeps identity through furniture packing and updates the primary opening with the room", () => {
+  const main = { x: 92, y: 240, orientation: "bottom", radius: 20 };
+  const side = { x: 304, y: 140, orientation: "right", radius: 18 };
+  const room = { room_id: "R", floor_id: "F1", x: 32, y: 48, w: 272, h: 192,
+    door: main, doorways: [side, main], anchor: [.2, .3], furniture: [
+      { item_id: "l1", type: "lamp", x: 120, y: 64, w: 18, h: 18 },
+      { item_id: "s1", type: "sofa", x: 88, y: 90, w: 100, h: 40 },
+    ] };
+  const space = { space_id: "house", floors: [{ floor_id: "F1", rooms: [room] }] };
+  const draft = new draftMod.IndoorDraftManager();
+  draft.syncBaseline(space);
+  draft.selectFurniture("R", 0);
+  draft.stageUpdateRoomFurniture(space, "R", editorMod.smartWallSnapFurniture(room));
+  assert.equal(draft.draftSpace.rooms[0].furniture[draft.selectedFurniture.index].item_id, "l1");
+  draft.stageRoomUpdate(space, "R", { doorOrientation: "left" });
+  const moved = draft.draftSpace.rooms[0];
+  assert.deepEqual(moved.doorways[1], moved.door);
+  assert.deepEqual(moved.doorways[0], side);
+  draft.stageRoomUpdate(space, "R", { x: 160, y: 104 });
+  const updated = draft.draftSpace.rooms[0];
+  assert.equal(updated.door.x, 160);
+  assert.equal(updated.doorways[1].x, 160);
+  assert.equal(updated.anchor[0], .4);
+  assert.equal(updated.role_anchor.x, 256);
+});
+
+it("Projects touch positions after centering a floorplan and rejects a zero-size viewport", async () => {
+  const { screenPoint } = await importJs("svg-coordinates.js");
+  const vb = { x: 20, y: 30, w: 640, h: 440 };
+  const frame = { left: 0, top: 0, width: 320, height: 440 };
+  const svg = { getBoundingClientRect: () => frame };
+  assert.deepEqual(screenPoint(svg, vb, 160, 165), { x: 340, y: 140 });
+  frame.height = 220;
+  assert.deepEqual(screenPoint(svg, vb, 160, 55), { x: 340, y: 140 });
+  frame.height = 0;
+  assert.equal(screenPoint(svg, vb, 160, 55), null);
+});

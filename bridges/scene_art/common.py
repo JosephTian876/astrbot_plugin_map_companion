@@ -7,7 +7,7 @@ free of host/sibling plugin coupling.
 Capabilities:
 1. On-demand AI Scene Art Generation (``POST /api/scene/generate-art``):
    - Integrates with ``astrbot_plugin_private_companion`` (``qzone_life_images`` /
-     native ``image`` extension), ``astrbot_plugin_nai_image``, OR standalone
+     native ``image`` extension) or standalone
      OpenAI-compatible image APIs (Image2 / Imagen / GPT-Image / Flux / Seedream).
    - Disk-caches generated high-res illustrations under ``data/scene_art/``.
 2. Hybrid AI Illustrated Floorplan & Vector Atlas Studio:
@@ -139,16 +139,7 @@ def infer_aspect_ratio_from_size(width: int, height: int) -> str:
             best_err = err
             best_key = key
     return best_key
-SUPPORTED_PROMPT_MODES: tuple[str, ...] = ("blend_scene", "custom_priority", "raw_nai_tags")
-SUPPORTED_NAI_MODELS: tuple[dict[str, Any], ...] = (
-    {"id": "", "label": "跟随 NAI 插件设置", "curated": False, "version": "auto"},
-    {"id": "nai-diffusion-5-curated", "label": "NovelAI V5 Curated · 清爽日常推荐", "curated": True, "version": "v5"},
-    {"id": "nai-diffusion-5-full", "label": "NovelAI V5 Full · 全量精细", "curated": False, "version": "v5"},
-    {"id": "nai-diffusion-4-5-curated", "label": "NovelAI V4.5 Curated · 清爽日常", "curated": True, "version": "v4.5"},
-    {"id": "nai-diffusion-4-5-full", "label": "NovelAI V4.5 Full · 全量精细", "curated": False, "version": "v4.5"},
-    {"id": "nai-diffusion-4-curated", "label": "NovelAI V4 Curated · 清爽经典", "curated": True, "version": "v4"},
-    {"id": "nai-diffusion-4-full", "label": "NovelAI V4 Full · 全量经典", "curated": False, "version": "v4"},
-)
+SUPPORTED_PROMPT_MODES: tuple[str, ...] = ("blend_scene", "custom_priority")
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{4,96}$")
 _MARKER_NAME_RE = re.compile(r"^[0-9a-f]{64}\.(?:png|jpg|webp|gif|bin)$")
 _UNSAFE_MARKUP_RE = re.compile(rb"<\s*(?:svg|html|script|!doctype|\?xml)\b", re.IGNORECASE)

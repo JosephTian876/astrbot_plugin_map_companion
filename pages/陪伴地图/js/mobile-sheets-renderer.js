@@ -289,7 +289,8 @@ function renderOverflowSheet(ctx, titleEl, bodyEl) {
   titleEl.innerHTML = `${mcIcon("menu")}<span>更多功能</span>`;
   const rows = [
     { id: "album", ico: mcIcon("mail"), label: "旅途手账画册", sub: "复古邮戳明信片" },
-    { id: "workshop", ico: mcIcon("wrench"), label: "世界工坊", sub: "模板、建城与编辑" },
+    { id: "workshop", ico: mcIcon("wrench"), label: "世界工坊", sub: "存档、编辑与分享" },
+    { id: "cocreate", ico: mcIcon("edit"), label: "地图共创", sub: "提案、主题与便签" },
     { id: "settings", ico: mcIcon("settings"), label: "外观与地图设置", sub: "主题、头像与模式" },
     { id: "offline", ico: mcIcon("box"), label: "离线地图包管理", sub: "断网 3D 地球" },
     { id: "standalone", ico: mcIcon("popout"), label: "独立全屏页", sub: "浏览器全屏体验" },
@@ -316,6 +317,7 @@ function renderOverflowSheet(ctx, titleEl, bodyEl) {
       ctx.closeSheet();
       if (id === "album") document.getElementById("btn-open-album")?.click();
       else if (id === "workshop") document.getElementById("btn-open-workshop")?.click();
+      else if (id === "cocreate") ctx.app.cocreateStudio.open();
       else if (id === "settings") document.getElementById("btn-open-settings")?.click();
       else if (id === "offline") ctx.openOfflineManager();
       else if (id === "standalone") ctx.app?.openStandalonePage?.();

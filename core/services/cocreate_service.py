@@ -467,7 +467,6 @@ class CoCreateServiceMixin:
                     caption=str(patch.get("caption") or ""),
                     prompt_mode=str(patch.get("prompt_mode") or "blend_scene"),
                     negative_prompt=str(patch.get("negative_prompt") or ""),
-                    nai_model_override=str(patch.get("nai_model_override") or ""),
                     scope_kind=scope,
                 )
             return {"ok": False, "message": f"未知的 world_studio 领域：{dom}，请先调 action='help' 查看配方。"}

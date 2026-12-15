@@ -124,8 +124,10 @@ export function openSearchGuideModal({ context = "global", onClose = null } = {}
     </div>
   `;
 
+  const origin = document.activeElement;
   const handleClose = () => {
     closeSearchGuideModal();
+    if (origin?.isConnected) origin.focus?.({ preventScroll: true });
     onClose?.();
   };
 
@@ -139,6 +141,14 @@ export function openSearchGuideModal({ context = "global", onClose = null } = {}
   if (typeof window !== "undefined") {
     const onKeyDown = (ev) => {
       if (isImeEventGuarded(ev)) return;
+      if (ev.key === "Tab") {
+        const buttons = [...card.querySelectorAll("button, a[href]")];
+        const first = buttons[0], last = buttons.at(-1);
+        if (ev.shiftKey ? ev.target === first : ev.target === last) {
+          ev.preventDefault();
+          (ev.shiftKey ? last : first)?.focus();
+        }
+      }
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation?.();

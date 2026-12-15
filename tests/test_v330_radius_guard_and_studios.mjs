@@ -400,3 +400,22 @@ test("v3.3.0 strict invariants: ALL JS <=1200L, new studios <=900L, node --check
     }
   }
 });
+
+test("Only the latest template preview can be applied, including after a failed or delayed selection", async t => {
+  const { WorldStudioPage } = await import("../pages/陪伴地图/js/world-studio-page.js");
+  const { apiClient } = await import("../pages/陪伴地图/js/api-client.js");
+  const studio = new WorldStudioPage({});
+  const pending = new Map();
+  t.mock.method(apiClient, "previewWorldTemplate", id => new Promise(resolve => pending.set(id, resolve)));
+  const previous = studio.previewTemplate("first");
+  const latest = studio.previewTemplate("second");
+  pending.get("second")({ template_id: "second", summary: {} });
+  await latest;
+  pending.get("first")({ template_id: "first", summary: {} });
+  await previous;
+  assert.equal(studio._previewData.template_id, "second");
+  const invalid = studio.previewTemplate("third");
+  pending.get("third")({ template_id: "first", summary: {} });
+  await invalid;
+  assert.equal(studio._previewData, null);
+});

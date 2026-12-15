@@ -4,7 +4,7 @@ Pure ``core/`` module: ZERO AstrBot imports.
 
 Strictly open-data & TOS-compliant:
 - Tier 0: Built-in Natural Earth 110m vector bundle (Public Domain / CC0, <= 450 KB)
-- Tier 1: Global open vector base pack (z0-z5/z6 from OpenFreeMap / Protomaps -> local .mbtiles)
+- Tier 1: Explicitly licensed global vector base packs in local .mbtiles files.
 - Tier 2: City-scoped vector packs (``city_light`` z0-z12, ``city_3d`` z0-z15 with 3D buildings)
 - Tier 3: Zero-RAM-load local ``.pmtiles`` v3 (RFC 7233 HTTP 206 Range + Hilbert tile reader)
           and local ``.mbtiles`` external mounting (strictly unmount-only on delete!)
@@ -43,16 +43,7 @@ from .world_models import resolve_tile_theme_id
 # Strict Open-Source / Open-Data Allowlist & Commercial TOS Guard
 # ---------------------------------------------------------------------------
 
-OPENFREEMAP_TILEJSON_URL = "https://tiles.openfreemap.org/planet"
-OPENFREEMAP_BACKUP_TILEJSON_URL = "https://tiles.openfreemap.org/backup_planet"
-OPENFREEMAP_TILEJSON_URLS: tuple[str, ...] = (
-    OPENFREEMAP_TILEJSON_URL,
-    OPENFREEMAP_BACKUP_TILEJSON_URL,
-)
-_DEAD_UNVERSIONED_OFM_TEMPLATE = "https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf"
-
 ALLOWED_OFFLINE_TILE_HOSTS: frozenset[str] = frozenset({
-    "tiles.openfreemap.org",
     "build.protomaps.com",
     "data.protomaps.com",
     "maps.protomaps.com",
@@ -104,18 +95,18 @@ OFFLINE_TIERS: tuple[dict[str, Any], ...] = (
         "id": "global_base",
         "tier": 1,
         "name": "全球矢量基础离线包",
-        "license": "OpenFreeMap (MIT / ODbL)",
+        "license": "按授权图源许可",
         "min_zoom": 0,
         "max_zoom": 5,
         "zoom_range": "z0–z5",
         "est_size_label": "约 15–35 MB",
-        "description": "开源 OpenFreeMap 全球矢量路网、水系与行政边界，全球任意区域断网流畅缩放。",
+        "description": "使用授权的矢量图源，保存全球路网、水系与行政边界。",
     },
     {
         "id": "city_light",
         "tier": 2,
         "name": "轻享城际版",
-        "license": "OpenFreeMap (MIT / ODbL)",
+        "license": "按授权图源许可",
         "min_zoom": 0,
         "max_zoom": 12,
         "zoom_range": "z0–z12",
@@ -126,7 +117,7 @@ OFFLINE_TIERS: tuple[dict[str, Any], ...] = (
         "id": "city_3d",
         "tier": 2,
         "name": "精细街景 + 3D 建筑版",
-        "license": "OpenFreeMap (MIT / ODbL)",
+        "license": "按授权图源许可",
         "min_zoom": 0,
         "max_zoom": 15,
         "zoom_range": "z0–z15",
@@ -896,7 +887,7 @@ def _archive_attribution(template: str) -> str:
         return "Elevation © Mapzen / AWS Open Data"
     if host in ("127.0.0.1", "localhost", "::1"):
         return "Local map data"
-    return "© OpenFreeMap © OpenStreetMap contributors (MIT / ODbL)"
+    return "© OpenStreetMap contributors (ODbL)"
 
 
 async def _stage_io(worker, *args, finish_on_cancel=False):
@@ -1179,7 +1170,6 @@ class OfflinePackManager:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._transfer_slots = asyncio.Semaphore(MAX_DOWNLOAD_CONCURRENCY)
-        self._resolved_ofm_template: tuple[float, str, int] | None = None
         self._last_world_cities: list[dict[str, Any]] = []
 
         # Load persisted settings
@@ -1779,6 +1769,7 @@ class OfflinePackManager:
         return {
             "packs": packs,
             "active_jobs": copy.deepcopy(active_jobs + recent),
+            "download_configured": bool(str(self.config.get("offline_tile_source") or "").strip()),
             "storage_dir": str(self.storage_dir),
             "default_storage_dir": str(self.default_storage_dir),
             "total_bytes": total_bytes,
@@ -2093,19 +2084,12 @@ class OfflinePackManager:
     async def _resolve_tile_template(
         self, source_url: str | None = None, *, manifest_hash=None,
     ) -> tuple[str, int]:
-        """Resolve an open vector tile template & its upstream maxzoom.
-
-        NEVER falls back to the dead 0-byte ``/planet/{z}/{x}/{y}.pbf`` URL:
-        tries ``/planet`` then ``/backup_planet`` TileJSON and fails fast with
-        a clear Chinese error if unreachable.
-        """
+        """Resolve the explicitly selected template or its TileJSON document."""
         proxy_url = get_configured_proxy(self.config)
         bypass_domains = self.config.get("proxy_bypass_domains")
 
         if source_url:
             clean = assert_offline_source_allowed(source_url, allow_localhost=self.allow_localhost_download)
-            if clean.rstrip("/") == _DEAD_UNVERSIONED_OFM_TEMPLATE:
-                raise RuntimeError("该 OpenFreeMap 未带版本号的 /planet/{z}/{x}/{y}.pbf 路径已失效，请通过 TileJSON 自动解析。")
             if "{z}" in clean and "{x}" in clean and "{y}" in clean:
                 return clean, 15
             # Treat as TileJSON URL
@@ -2122,47 +2106,11 @@ class OfflinePackManager:
             if not tiles or not isinstance(tiles[0], str):
                 raise RuntimeError("开源瓦片清单缺少 tiles 模板")
             tpl = assert_offline_source_allowed(tiles[0], allow_localhost=self.allow_localhost_download)
-            if tpl.rstrip("/") == _DEAD_UNVERSIONED_OFM_TEMPLATE:
-                raise RuntimeError("开源瓦片清单返回了已失效的空瓦片模板，请稍后重试。")
             if manifest_hash is not None:
                 manifest_hash.update(raw)
             return tpl, int(doc.get("maxzoom", 14))
 
-        now = time.time()
-        if self._resolved_ofm_template and (now - self._resolved_ofm_template[0]) < 1800:
-            return self._resolved_ofm_template[1], self._resolved_ofm_template[2]
-
-        last_err: str = ""
-        for tj_url in OPENFREEMAP_TILEJSON_URLS:
-            try:
-                status, raw, _ctype = await http_get_bytes(
-                    tj_url,
-                    proxy_url=proxy_url,
-                    bypass_domains=bypass_domains,
-                    timeout_seconds=15.0,
-                )
-                if status != 200:
-                    last_err = f"{tj_url} 返回 HTTP {status}"
-                    continue
-                doc = json.loads(raw.decode("utf-8"))
-                tiles = doc.get("tiles") or []
-                if tiles and isinstance(tiles[0], str):
-                    tpl = assert_offline_source_allowed(tiles[0], allow_localhost=self.allow_localhost_download)
-                    if tpl.rstrip("/") == _DEAD_UNVERSIONED_OFM_TEMPLATE:
-                        last_err = f"{tj_url} 返回已失效的 0 字节模板"
-                        continue
-                    up_max_z = int(doc.get("maxzoom") or 14)
-                    self._resolved_ofm_template = (now, tpl, up_max_z)
-                    return tpl, up_max_z
-                last_err = f"{tj_url} 缺少有效 tiles 模板"
-            except Exception as exc:
-                last_err = str(exc) or exc.__class__.__name__
-                diagnostics.logger.debug("OpenFreeMap TileJSON lookup failed (%s)", type(exc).__name__)
-
-        raise RuntimeError(
-            f"无法获取开源矢量瓦片清单（已依次尝试 /planet 与 /backup_planet：{last_err or '网络不可达'}）。"
-            "请检查网络或代理设置后重试。"
-        )
+        raise ValueError("未设置授权离线图源。仍可挂载本地地图包。")
 
     def start_download(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Launch a detached background ``asyncio.Task`` downloading an open offline pack."""
@@ -2170,9 +2118,10 @@ class OfflinePackManager:
         if tier not in ("global_base", "city_light", "city_3d"):
             raise ValueError("无效的离线包档位：仅支持 global_base / city_light / city_3d。")
 
-        source_url = str(payload.get("source_url") or "").strip() or None
-        if source_url:
-            assert_offline_source_allowed(source_url, allow_localhost=self.allow_localhost_download)
+        source_url = str(payload.get("source_url") or self.config.get("offline_tile_source") or "").strip()
+        if not source_url:
+            raise ValueError("未设置授权离线图源。仍可挂载本地地图包。")
+        assert_offline_source_allowed(source_url, allow_localhost=self.allow_localhost_download)
 
         city_name = str(payload.get("city_name") or payload.get("name") or "").strip()
         city_id = str(payload.get("city_id") or "").strip()
@@ -2805,6 +2754,36 @@ class OfflinePackManager:
             self._invalidate_catalog()
 
     # ------------------------------------------------- Offline 3D Globe Style
+    @staticmethod
+    def _pack_source(pack, base):
+        pid = pack["pack_id"]
+        prefix = "mcbridge://offline-tiles" if base.startswith("mcbridge://") else f"{base.rstrip('/')}/offline/tiles"
+        url = f"{prefix}/{pid}/{{z}}/{{x}}/{{y}}"
+        if pack.get("content_version"):
+            url += "?v=" + pack["content_version"]
+        min_z = max(0, int(pack.get("min_zoom") or 0))
+        max_z = max(min_z, int(pack["max_zoom"] if pack.get("max_zoom") is not None else 14))
+        source = {
+            "tiles": [url],
+            "bounds": pack.get("bounds") or [-180.0, -85.0511, 180.0, 85.0511],
+            "minzoom": min_z,
+            "maxzoom": max_z,
+        }
+        if pack.get("is_vector"):
+            source.update(type="vector", attribution=pack.get("attribution") or "© OpenStreetMap contributors")
+        else:
+            source.update(type="raster", tileSize=256, attribution=pack.get("attribution") or "Local Offline Raster Pack")
+        return source
+
+    def building_sources(self, base):
+        """Expose only local versioned tile routes, never archive paths or saved routes."""
+        return [
+            self._pack_source(pack, base)
+            for pack in self.list_installed_packs()
+            if pack.get("status") == "ready" and pack.get("tile_count") != 0
+            and pack.get("is_vector") and pack.get("has_3d_buildings")
+        ]
+
     def build_offline_maplibre_style(
         self,
         *,
@@ -2821,7 +2800,7 @@ class OfflinePackManager:
         eff_theme = resolve_tile_theme_id(theme_id)
         pal = OFFLINE_THEME_PALETTES.get(eff_theme, OFFLINE_THEME_PALETTES["muji_paper"])
         ne = self.get_natural_earth()
-        base = tile_base_url.rstrip("/")
+        base = "mcbridge://" if tile_base_url.startswith("mcbridge://") else tile_base_url.rstrip("/")
         if base.startswith("mcbridge://"):
             glyphs_url = "mcbridge://offline-glyphs/{fontstack}/{range}.pbf"
         else:
@@ -2942,29 +2921,12 @@ class OfflinePackManager:
         for idx, pack in enumerate(installed):
             if pack.get("tile_count") == 0:
                 continue
-            pid = pack["pack_id"]
             src_id = f"offline-pack-{idx}"
-            if base.startswith("mcbridge://"):
-                tile_url = f"mcbridge://offline-tiles/{pid}/{{z}}/{{x}}/{{y}}"
-            else:
-                tile_url = f"{base}/offline/tiles/{pid}/{{z}}/{{x}}/{{y}}"
-
-            min_z = max(0, int(pack.get("min_zoom") or 0))
-            if pack.get("content_version"):
-                tile_url += "?v=" + pack["content_version"]
-            max_z = max(min_z, int(pack["max_zoom"] if pack.get("max_zoom") is not None else 14))
-            bounds = pack.get("bounds") or [-180.0, -85.0511, 180.0, 85.0511]
+            source = sources[src_id] = self._pack_source(pack, base)
+            min_z, max_z = source["minzoom"], source["maxzoom"]
             pack_max_zoom = max(pack_max_zoom, float(min(19.5, max_z + 5.0)))
 
             if pack.get("is_vector"):
-                sources[src_id] = {
-                    "type": "vector",
-                    "tiles": [tile_url],
-                    "minzoom": min_z,
-                    "maxzoom": max_z,
-                    "bounds": bounds,
-                    "attribution": pack.get("attribution") or "© OpenFreeMap © OpenStreetMap contributors",
-                }
                 layers.extend([
                     {
                         "id": f"{src_id}-landuse",
@@ -3137,15 +3099,6 @@ class OfflinePackManager:
                 if max_z >= 13 or pack.get("has_3d_buildings"):
                     has_3d_buildings = True
             else:
-                sources[src_id] = {
-                    "type": "raster",
-                    "tiles": [tile_url],
-                    "tileSize": 256,
-                    "minzoom": min_z,
-                    "maxzoom": max_z,
-                    "bounds": bounds,
-                    "attribution": pack.get("attribution") or "Local Offline Raster Pack",
-                }
                 layers.append({
                     "id": f"{src_id}-raster",
                     "type": "raster",

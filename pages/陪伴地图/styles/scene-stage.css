@@ -1764,7 +1764,7 @@
 }
 
 /* ============================================================================
-   v2.5.0 · 3 档提示词模式、就地提示词 LLM 选择、可操作警告条与 NAI UC 扩展
+   重绘方式、提示词模型选择与警告
    ============================================================================ */
 
 .mc-custom-mode-seg-3 {
@@ -1884,20 +1884,9 @@
   filter: brightness(1.06);
 }
 
-.mc-custom-nai-extras {
+.mc-custom-negative {
   padding: 9px 10px;
   border-radius: var(--mc-r-sm);
   background: var(--mc-surface-soft);
   border: 1px dashed var(--mc-line-firm);
-}
-
-.mc-custom-nai-extras[hidden] {
-  display: none;
-}
-
-.mc-custom-nai-model-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 6px;
 }

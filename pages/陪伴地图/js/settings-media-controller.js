@@ -7,8 +7,11 @@
  */
 
 import { apiClient } from "./api-client.js";
+import { bindSettingsForm } from "./settings-persistence.js";
+import { writeAvatar, receiveAvatarMode } from "./avatar-requests.js";
+import { avatarBelongsTo } from "./avatar-state.js";
 import { store } from "./state-store.js";
-import { broadcastThemeChange, getThemeLabel, resolveCanonicalTheme } from "./ecosystem-bridge.js";
+import { broadcastThemeChange, displayTheme, followsCottage, getThemeLabel, playThemeCrossfadeVeil, resolveCanonicalTheme } from "./ecosystem-bridge.js";
 
 export function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -103,8 +106,9 @@ export function syncPhotoAutonomySettingsControls(state = {}) {
 export function openSettingsModal(app, sectionId = null) {
   const ui = app?.ui;
   ensurePhotoAutonomySettingsSection();
-  syncPhotoAutonomySettingsControls(store.state);
+  if (!ui.isSettingsModalOpen()) syncPhotoAutonomySettingsControls(store.state);
   ui?.openModal?.("modal-settings");
+  if (store.target.scope !== "private") return;
   app?.ensureUserAvatar?.()?.then?.((u) => u?.renderSettings?.(store.state)).catch?.(() => {});
   app?.ensureCinemaControllers?.();
   app?.offlinePacksUi?.refresh?.();
@@ -123,146 +127,11 @@ export function bindSettingsAndMediaEvents(app) {
   if (ui) ui._photoPinAppRef = app;
   ensurePhotoAutonomySettingsSection();
   syncPhotoAutonomySettingsControls(store.state);
+  bindSettingsForm(app);
   store.subscribe?.((nextState, reason) => {
+    if (ui.isSettingsModalOpen()) return;
     if (reason === "bootstrap" || reason === "settings_updated" || reason === "settings_update" || reason === "config") {
       syncPhotoAutonomySettingsControls(nextState);
-    }
-  });
-
-  // ==================== 升级版地点照片钉（AI 绘制 / 上传本地照片 / 同步陪伴生活照 / HTTPS 链接） ====================
-  document.getElementById("btn-add-photo")?.addEventListener("click", () => ui.openAddPhotoModal());
-
-  document.getElementById("btn-photo-generate-ai")?.addEventListener("click", async () => {
-    const btn = document.getElementById("btn-photo-generate-ai");
-    const placeId = document.getElementById("photo-place-select")?.value;
-    const caption = document.getElementById("photo-caption-input")?.value?.trim() || "";
-    if (btn) btn.disabled = true;
-    try {
-      const ok = await app.generateSceneArt({
-        force: false,
-        placeId,
-        pinToPlace: true,
-        caption,
-      });
-      if (ok) ui.closeModal("modal-add-photo");
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  });
-
-  document.getElementById("btn-photo-upload-local")?.addEventListener("click", () => {
-    document.getElementById("photo-local-file")?.click();
-  });
-
-  document.getElementById("photo-local-file")?.addEventListener("change", async (e) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    if (file.size > 8 * 1024 * 1024) {
-      ui.toast("照片超过 8 MB 大小上限，请压缩后再上传。", "risk");
-      return;
-    }
-    const placeId = document.getElementById("photo-place-select")?.value || store.state.scene_snapshot?.place_id;
-    const caption = document.getElementById("photo-caption-input")?.value?.trim() || "";
-    const note = document.getElementById("photo-upload-preview-note");
-    if (note) note.textContent = `正在上传「${file.name}」…`;
-    try {
-      const buf = await file.arrayBuffer();
-      const base64 = arrayBufferToBase64(buf);
-      const res = await apiClient.uploadPhotoPin({
-        base64,
-        filename: file.name,
-        role_id: store.state.world?.role_id,
-        place_id: placeId,
-        caption,
-        data: apiClient.isDashboardHost,
-      });
-      if (res?.pin) app._mergePhotoPins([res.pin]);
-      ui.closeModal("modal-add-photo");
-      ui.toast(res?.message || "本地实景照片已钉在地图上");
-    } catch (err) {
-      if (note) note.textContent = err.message || "上传照片失败";
-      ui.toast(err.message || "上传照片失败", "risk");
-    }
-  });
-
-  document.getElementById("btn-photo-sync-companion")?.addEventListener("click", async () => {
-    const btn = document.getElementById("btn-photo-sync-companion");
-    const placeId = document.getElementById("photo-place-select")?.value || store.state.scene_snapshot?.place_id;
-    if (btn) btn.disabled = true;
-    try {
-      const res = await apiClient.syncCompanionPhotos({
-        role_id: store.state.world?.role_id,
-        place_id: placeId,
-      });
-      if (Array.isArray(res?.pins) && res.pins.length) {
-        app._mergePhotoPins(res.pins);
-        ui.closeModal("modal-add-photo");
-      }
-      const count = res?.synced_count ?? res?.imported_count ?? 0;
-      ui.toast(
-        res?.message || (count ? `已同步 ${count} 张生活照` : "暂未发现新的陪伴生活照"),
-        count ? "info" : "warn"
-      );
-    } catch (err) {
-      ui.toast(err.message || "同步陪伴生活照失败", "risk");
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  });
-
-  document.getElementById("add-photo-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const place_id = document.getElementById("photo-place-select").value;
-    const caption = document.getElementById("photo-caption-input").value.trim();
-    const thumb_ref = document.getElementById("photo-url-input").value.trim();
-    if (!place_id || !caption) return;
-    if (!thumb_ref) {
-      ui.toast("请先点击上方按钮上传本地图片、调用生图绘制，或填写 HTTPS 图片链接。", "warn");
-      return;
-    }
-    try {
-      const res = await apiClient.pinPhoto({
-        role_id: store.state.world?.role_id,
-        place_id,
-        caption,
-        thumb_ref,
-        visibility: "private_pair",
-      });
-      if (res?.pin) app._mergePhotoPins([res.pin]);
-      ui.closeModal("modal-add-photo");
-      ui.toast("照片已钉在地图上");
-    } catch (err) {
-      ui.toast(err.message || "添加照片钉失败", "risk");
-    }
-  });
-
-  // ==================== 地点记忆胶囊 ====================
-  document.getElementById("btn-add-memory")?.addEventListener("click", () => ui.openAddMemoryModal());
-  document.getElementById("add-memory-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const place_id = document.getElementById("memory-place-select").value;
-    const title = document.getElementById("memory-title-input").value.trim();
-    const content = document.getElementById("memory-content-input").value.trim();
-    if (!place_id || !content) return;
-    try {
-      const res = await apiClient.addMemory({
-        role_id: store.state.world?.role_id,
-        place_id,
-        title: title || "地点记忆",
-        content,
-        visibility: "private_pair",
-      });
-      if (res?.memory) {
-        store.set(
-          { place_memories: [res.memory, ...(store.state.place_memories || [])] },
-          "memory_added"
-        );
-      }
-      ui.closeModal("modal-add-memory");
-      ui.toast("地点记忆胶囊已封存");
-    } catch (err) {
-      ui.toast(err.message || "封存记忆失败", "risk");
     }
   });
 
@@ -273,96 +142,89 @@ export function bindSettingsAndMediaEvents(app) {
   document.getElementById("btn-brand-icon")?.addEventListener("click", () => openSettings("settings-brand-icon-section"));
   document.getElementById("sidebar-role-avatar")?.addEventListener("click", () => openSettings("settings-avatar-section"));
 
-  // ==================== 左上角插件图标上传与重置 ====================
-  document.getElementById("btn-upload-brand-icon")?.addEventListener("click", () => {
-    document.getElementById("settings-brand-icon-file")?.click();
-  });
-  document.getElementById("settings-brand-icon-file")?.addEventListener("change", async (e) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      ui.toast("插件图标超过 5 MB 大小上限，请压缩后再上传。", "risk");
-      return;
-    }
+  const write = (kind, action, target = store.target) => writeAvatar(kind, target, async current => {
     try {
-      const buf = await file.arrayBuffer();
-      const base64 = arrayBufferToBase64(buf);
-      const res = await apiClient.uploadBrandIcon({ base64, filename: file.name });
-      if (res?.brand_icon) {
-        store.applyBrandIcon(res.brand_icon, { isDashboardHost: apiClient.isDashboardHost });
+      await action(current, target);
+    } catch (error) {
+      if (current()) ui.toast(error.message || "图片操作失败，请重试。", "risk");
+    }
+  });
+
+  for (const [kind, name] of [["role", "avatar"], ["brand", "brand-icon"]]) {
+    const input = document.getElementById("settings-" + name + "-file");
+    let recipient;
+    document.getElementById("btn-upload-" + name)?.addEventListener("click", () => {
+      recipient = store.target;
+      input.click();
+    });
+    input?.addEventListener("change", () => {
+      const file = input.files?.[0];
+      input.value = "";
+      if (!file || recipient !== store.target) return;
+      if (file.size > 5 * 1024 * 1024) return ui.toast("请选择不超过 5 MB 的图片。", "risk");
+      write(kind, async (active, target) => {
+        const buffer = await file.arrayBuffer();
+        if (!active()) return;
+        const payload = { ...target, client_scope: store.state.client_scope || "", base64: arrayBufferToBase64(buffer), filename: file.name };
+        const result = kind === "role" ? await apiClient.uploadAvatar({ ...payload, switch_to_custom: true }) :
+          await apiClient.uploadBrandIcon(payload);
+        if (!active()) return;
+        const info = kind === "role" ? result?.avatar : result?.brand_icon;
+        if (!result?.ok || !store.accepts(result) || !info?.etag || !(kind === "role"
+          ? store.accepts(info) && avatarBelongsTo(info, target.role_id) && info.has_image && info.mode === "custom" : info.custom)) {
+          throw new Error("未收到有效图片回执，请刷新核对。");
+        }
+        if (kind === "role") {
+          receiveAvatarMode(app, result, "character_avatar_mode", "custom");
+          store.applyAvatar(result.avatar, { isDashboardHost: apiClient.isDashboardHost });
+          document.getElementById("settings-avatar-mode").value = "custom";
+        } else store.applyBrandIcon(result.brand_icon, { isDashboardHost: apiClient.isDashboardHost });
+        ui.toast(kind === "role" && result.cleanup_pending
+          ? "已更新角色头像并切换全局模式，旧文件暂时无法清理。"
+          : result.message || "图片已保存。");
+      }, recipient);
+    });
+  }
+
+  document.getElementById("btn-reset-brand-icon")?.addEventListener("click", () => write("brand", async active => {
+    const result = await apiClient.resetBrandIcon({ ...store.target, client_scope: store.state.client_scope || "" });
+    if (!active()) return;
+    if (!result?.ok || !store.accepts(result) || result.brand_icon?.custom !== false) throw new Error("未确认恢复默认图标。");
+    store.applyBrandIcon(result.brand_icon, { isDashboardHost: apiClient.isDashboardHost });
+    ui.toast(result.message || "已恢复默认插件图标。");
+  }));
+
+  document.getElementById("settings-avatar-mode")?.addEventListener("change", event => {
+    const mode = event.target.value === "custom" ? "custom" : "auto_sync";
+    write("role", async active => {
+      const saved = await app.updateSettingsPartial({ character_avatar_mode: mode }, { silent: true });
+      if (!active()) return;
+      if (!saved || store.state.config?.character_avatar_mode !== mode) {
+        event.target.value = store.state.config?.character_avatar_mode || "auto_sync";
+        return;
       }
-      ui.toast(res?.message || "插件图标已更换并开启无闪烁缓存");
-    } catch (err) {
-      ui.toast(err.message || "上传插件图标失败", "risk");
-    }
+      if (!app.settingsSession?.hostPending) ui.toast(mode === "auto_sync" ? "已切换为自动同步角色头像。" : "已切换为自定义头像。");
+    });
   });
-  document.getElementById("btn-reset-brand-icon")?.addEventListener("click", async () => {
-    try {
-      const res = await apiClient.resetBrandIcon();
-      store.applyBrandIcon(res?.brand_icon || { custom: false }, { isDashboardHost: apiClient.isDashboardHost });
-      ui.toast(res?.message || "已恢复默认插件图标");
-    } catch (err) {
-      ui.toast(err.message || "恢复默认图标失败", "risk");
-    }
-  });
-
-  // ==================== 角色头像模式与上传同步 ====================
-  document.getElementById("settings-avatar-mode")?.addEventListener("change", async (e) => {
-    const mode = e.target.value === "custom" ? "custom" : "auto_sync";
-    await app.updateSettingsPartial({ character_avatar_mode: mode }, { silent: true });
-    ui.toast(mode === "auto_sync" ? "已切换为自动同步陪伴插件角色头像" : "已切换为自定义头像模式");
-  });
-
-  document.getElementById("btn-upload-avatar")?.addEventListener("click", () => {
-    document.getElementById("settings-avatar-file")?.click();
-  });
-
-  document.getElementById("settings-avatar-file")?.addEventListener("change", async (e) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      ui.toast("头像图片超过 5 MB 大小上限，请压缩后再上传。", "risk");
+  document.getElementById("btn-sync-avatar")?.addEventListener("click", () => write("role", async (active, target) => {
+    const result = await apiClient.syncAvatar({ ...target, client_scope: store.state.client_scope || "", switch_to_auto_sync: true });
+    if (!active()) return;
+    if (result?.removed && store.accepts(result) && store.accepts(result.avatar) && avatarBelongsTo(result.avatar, target.role_id)) {
+      store.applyAvatar(result.avatar, { isDashboardHost: apiClient.isDashboardHost });
+      ui.toast(result.cleanup_pending
+        ? "已取消使用这位角色的同步头像，旧文件暂时无法清理。"
+        : "这位角色的同步头像已移除。", "info");
       return;
     }
-    try {
-      const buf = await file.arrayBuffer();
-      const base64 = arrayBufferToBase64(buf);
-      const res = await apiClient.uploadAvatar({
-        base64,
-        filename: file.name,
-        role_id: store.state.world?.role_id,
-        switch_to_custom: true,
-      });
-      if (res?.config) store.applyLivePatch({ config: res.config }, "avatar_config");
-      if (res?.avatar) store.applyAvatar(res.avatar, { isDashboardHost: apiClient.isDashboardHost });
-      ui.toast(res?.message || "自定义角色头像已上传生效");
-    } catch (err) {
-      ui.toast(err.message || "头像上传失败", "risk");
+    if (!result?.ok || !store.accepts(result) || !result.synced || !store.accepts(result.avatar) || !avatarBelongsTo(result.avatar, target.role_id) ||
+        !result.avatar.has_image || !result.avatar.etag || result.avatar.mode !== "auto_sync") {
+      throw new Error("暂未确认这位角色的头像，保留原设置。");
     }
-  });
-
-  document.getElementById("btn-sync-avatar")?.addEventListener("click", async () => {
-    const btn = document.getElementById("btn-sync-avatar");
-    if (btn) btn.disabled = true;
-    try {
-      const res = await apiClient.syncAvatar({
-        role_id: store.state.world?.role_id,
-        switch_to_auto_sync: true,
-      });
-      if (res?.config) store.applyLivePatch({ config: res.config }, "avatar_config");
-      if (res?.avatar) store.applyAvatar(res.avatar, { isDashboardHost: apiClient.isDashboardHost });
-      ui.toast(
-        res?.message || (res?.synced ? "已同步陪伴小屋角色头像" : "暂未找到可同步的角色头像"),
-        res?.synced ? "info" : "warn"
-      );
-    } catch (err) {
-      ui.toast(err.message || "同步角色头像失败", "risk");
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  });
+    receiveAvatarMode(app, result, "character_avatar_mode", "auto_sync");
+    store.applyAvatar(result.avatar, { isDashboardHost: apiClient.isDashboardHost });
+    document.getElementById("settings-avatar-mode").value = "auto_sync";
+    ui.toast(result.cleanup_pending ? "头像已同步，旧文件暂时无法清理。" : "已同步角色头像。");
+  }));
 
   // ==================== 系统代理测试 / 主题切换 / 谷歌 3D 熔断测试 / 保存并应用 ====================
   document.getElementById("btn-test-proxy")?.addEventListener("click", async () => {
@@ -385,72 +247,33 @@ export function bindSettingsAndMediaEvents(app) {
     }
   });
 
-  document.querySelectorAll("[data-pick-theme]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const theme = resolveCanonicalTheme(btn.getAttribute("data-pick-theme"), "dawn");
-      const followCb = document.getElementById("settings-auto-follow-cottage");
-      if (followCb) followCb.checked = false;
-      const prevTheme = resolveCanonicalTheme(
-        document.documentElement?.dataset?.theme || store.state.config?.ui_theme || "dawn",
-        "dawn"
-      );
-      if (app.ecosystemBridge?.applySyncedTheme) {
-        app.ecosystemBridge.applySyncedTheme(theme, { persist: false, broadcast: true, crossfade: true });
-      } else {
-        document.documentElement.dataset.theme = theme;
-        broadcastThemeChange(theme, { state: store.state });
-      }
-      app.mobileUx?.bridge?.triggerHaptic?.("light");
-      ui.toast(`已切换主题：${getThemeLabel(theme)}`);
-      try {
-        const ok = await app.updateSettingsPartial({ ui_theme: theme }, { silent: true, suppressErrorToast: true });
-        if (ok === false) throw new Error("主题保存失败");
-      } catch (_) {
-        if (prevTheme && prevTheme !== theme) {
-          if (app.ecosystemBridge?.applySyncedTheme) {
-            app.ecosystemBridge.applySyncedTheme(prevTheme, { persist: false, broadcast: true, crossfade: false });
-          } else {
-            document.documentElement.dataset.theme = prevTheme;
-            broadcastThemeChange(prevTheme, { state: store.state });
-          }
-        }
-        ui.toast(`主题保存失败，已回滚至「${getThemeLabel(prevTheme)}」`, "risk", 3400);
-      }
-    });
-  });
+  const follow = document.getElementById("settings-auto-follow-cottage");
+  let themeRequest = 0;
+  async function saveTheme(preference) {
+    const target = store.target;
+    const token = ++themeRequest;
+    const before = displayTheme(store.state);
+    const ok = await app.updateSettingsPartial({ ui_theme: preference }, { silent: true });
+    if (target !== store.target || token !== themeRequest) return;
+    if (follow) follow.checked = followsCottage(store.state.config);
+    if (!ok) return;
+    if (app.ecosystemBridge) app.ecosystemBridge._urlThemeLocked = false;
+    store.set({ initialTheme: null }, "theme_saved");
+    const effective = displayTheme(store.state);
+    playThemeCrossfadeVeil(before, effective);
+    if (!followsCottage(store.state.config)) broadcastThemeChange(effective, { state: store.state });
+    app.mobileUx?.bridge?.triggerHaptic?.("light");
+    if (!app.settingsSession?.hostPending) ui.toast(follow?.checked ? "已跟随小屋主题。" : "已切换到「" + getThemeLabel(effective) + "」。");
+  }
 
-  document.getElementById("settings-auto-follow-cottage")?.addEventListener("change", async (e) => {
-    const follow = Boolean(e.target?.checked);
-    const nextUiTheme = follow
-      ? "auto_follow_cottage"
-      : resolveCanonicalTheme(document.documentElement?.dataset?.theme || store.state.config?.ui_theme || "dawn", "dawn");
-    const ok = await app.updateSettingsPartial({ ui_theme: nextUiTheme }, { silent: true, suppressErrorToast: true });
-    if (ok === false) {
-      if (e.target) e.target.checked = !follow;
-      ui.toast("保存主题跟随策略失败，请稍后重试", "risk");
-      return;
-    }
-    if (follow) {
-      const synced =
-        store.state.companion_snapshot?.ui_theme ||
-        store.state.config?.cottage_ui_theme ||
-        store.state.scene_snapshot?.ui_theme;
-      if (synced && app.ecosystemBridge?.applySyncedTheme) {
-        app.ecosystemBridge.applySyncedTheme(synced, { persist: false, broadcast: false, crossfade: true });
-      }
-      ui.toast("已开启：自动跟随陪伴小屋主题");
-    } else {
-      ui.toast(`已固定为当前主题：${getThemeLabel(nextUiTheme)}`);
-    }
+  document.querySelectorAll("[data-pick-theme]").forEach(btn => {
+    btn.addEventListener("click", () => saveTheme(resolveCanonicalTheme(btn.getAttribute("data-pick-theme"))));
   });
+  follow?.addEventListener("change", () => saveTheme(follow.checked ? "auto_follow_cottage" : displayTheme(store.state)));
 
   document.getElementById("btn-test-google3d")?.addEventListener("click", async () => {
     const engine = app.mapEngine || (await app.ensureMapEngine?.());
     await engine?.switchTier?.("tier3_cesium_google", { silent: false });
-  });
-
-  document.getElementById("settings-route-line-mode")?.addEventListener("change", async (e) => {
-    await app.setRouteLineMode?.(e.target.value, { silent: false });
   });
 
   document.getElementById("btn-replay-onboarding-tour")?.addEventListener("click", () => {
@@ -484,104 +307,14 @@ export function bindSettingsAndMediaEvents(app) {
       },
       { reloadEngine: true, silent: true }
     );
-    app.setRouteLineMode?.("arc_3d", { silent: true });
     if (ok) {
+      if (app.settingsSession) {
+        app.settingsSession.config = store.state.config;
+        app.settingsSession.changed.clear();
+      }
       ui.syncSettingsForm?.(store.state);
       syncPhotoAutonomySettingsControls(store.state);
-      ui.toast("已恢复默认设置并生效");
-    }
-  });
-
-  document.getElementById("settings-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const tier = document.getElementById("settings-engine-tier").value;
-    const defaultMapStyle = document.getElementById("settings-default-map-style")?.value || "3d_buildings";
-    const routeLineMode = document.getElementById("settings-route-line-mode")?.value || "arc_3d";
-    const realism = Number(document.getElementById("settings-realism").value);
-    const worldFamiliarity = document.getElementById("settings-world-familiarity")?.value || "mostly_known";
-    const city = document.getElementById("settings-home-city").value.trim();
-    const tz = document.getElementById("settings-home-tz").value.trim();
-    const roleTzMode = document.getElementById("settings-role-tz-mode")?.value || "follow_user";
-    const lat = parseFloat(document.getElementById("settings-home-lat").value);
-    const lng = parseFloat(document.getElementById("settings-home-lng").value);
-    const autoArt = Boolean(document.getElementById("settings-auto-scene-art")?.checked);
-    const rawAutoCd = parseInt(document.getElementById("settings-scene-auto-cooldown")?.value ?? "30", 10);
-    const autoCooldown = Number.isFinite(rawAutoCd) ? Math.max(5, Math.min(720, rawAutoCd)) : 30;
-    const rawAutoDaily = parseInt(document.getElementById("settings-scene-auto-daily-limit")?.value ?? "8", 10);
-    const autoDailyLimit = Number.isFinite(rawAutoDaily) ? Math.max(1, Math.min(50, rawAutoDaily)) : 8;
-    const autoPhotoOnArrival = Boolean(document.getElementById("settings-auto-photo-on-arrival")?.checked);
-    const rawShareMode = String(document.getElementById("settings-autonomous-photo-share-mode")?.value || "proactive_budget").trim().toLowerCase();
-    const autonomousPhotoShareMode = ["off", "pin_only", "proactive_budget"].includes(rawShareMode) ? rawShareMode : "proactive_budget";
-    const rawAutoPhotoDaily = parseInt(document.getElementById("settings-autonomous-photo-daily-limit")?.value ?? "2", 10);
-    const autonomousPhotoDailyLimit = Number.isFinite(rawAutoPhotoDaily) ? Math.max(1, Math.min(20, rawAutoPhotoDaily)) : 2;
-    const rawAutoPhotoCd = parseInt(document.getElementById("settings-autonomous-photo-cooldown")?.value ?? "120", 10);
-    const autonomousPhotoCooldown = Number.isFinite(rawAutoPhotoCd) ? Math.max(10, Math.min(1440, rawAutoPhotoCd)) : 120;
-    const lite = Boolean(document.getElementById("settings-lite-mode")?.checked);
-    const proxyUrl = document.getElementById("settings-proxy-url")?.value?.trim() ?? "";
-    const proxyBypassRaw = document.getElementById("settings-proxy-bypass")?.value ?? "";
-    const proxyBypass = proxyBypassRaw
-      .split(/[,，;\n]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const avatarMode = document.getElementById("settings-avatar-mode")?.value || "auto_sync";
-    const avatarUrl = document.getElementById("settings-avatar-url")?.value?.trim() ?? "";
-    const userAvatarMode = document.getElementById("settings-user-avatar-mode")?.value || "auto_qq";
-    const customImgUrl = document.getElementById("settings-custom-image-url")?.value?.trim() ?? "";
-    const customImgKey = document.getElementById("settings-custom-image-key")?.value?.trim() ?? "";
-    const customImgModel = document.getElementById("settings-custom-image-model")?.value?.trim() ?? "";
-
-    const modelCtrl = (await app.ensureModelSettings?.()) || app.modelSettings;
-    const modelPatch = modelCtrl?.collectSettingsPatch?.() || {};
-    const submitBtn = e.target?.querySelector?.('button[type="submit"]') || document.querySelector('#settings-form button[type="submit"]');
-    const origLabel = submitBtn?.textContent || "";
-    if (submitBtn) {
-      submitBtn.disabled = true;
-      submitBtn.textContent = "保存中…";
-    }
-    try {
-      const saved = await app.updateSettingsPartial(
-        {
-          map_engine_tier: tier,
-          default_map_style: defaultMapStyle,
-          route_line_mode: routeLineMode,
-          commute_realism_level: realism,
-          world_familiarity: worldFamiliarity,
-          user_home_city: city,
-          user_home_timezone: tz || "Asia/Shanghai",
-          role_timezone_mode: roleTzMode,
-          ...(Number.isFinite(lat) ? { user_home_lat: lat } : {}),
-          ...(Number.isFinite(lng) ? { user_home_lng: lng } : {}),
-          proxy_url: proxyUrl,
-          proxy_bypass_domains: proxyBypass,
-          character_avatar_mode: avatarMode,
-          character_avatar_url: avatarUrl,
-          user_avatar_mode: userAvatarMode,
-          custom_image_api_url: customImgUrl,
-          ...(customImgKey ? { custom_image_api_key: customImgKey } : {}),
-          custom_image_model: customImgModel,
-          ...modelPatch,
-          scene_auto_generate: autoArt,
-          scene_auto_generate_cooldown_minutes: autoCooldown,
-          scene_auto_generate_daily_limit: autoDailyLimit,
-          auto_generate_scene_art: autoArt,
-          auto_photo_on_arrival: autoPhotoOnArrival,
-          autonomous_photo_share_mode: autonomousPhotoShareMode,
-          autonomous_photo_daily_limit: autonomousPhotoDailyLimit,
-          autonomous_photo_cooldown_minutes: autonomousPhotoCooldown,
-          lite_performance_mode: lite,
-        },
-        { reloadEngine: true, backgroundReload: true }
-      );
-      if (saved) {
-        ui.syncSettingsForm?.(store.state);
-        syncPhotoAutonomySettingsControls(store.state);
-        ui.closeModal("modal-settings");
-      }
-    } finally {
-      if (submitBtn) {
-        submitBtn.disabled = false;
-        if (origLabel) submitBtn.textContent = origLabel;
-      }
+      if (!app.settingsSession?.hostPending) ui.toast("已恢复默认设置。");
     }
   });
 }

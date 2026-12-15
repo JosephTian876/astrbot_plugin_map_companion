@@ -240,7 +240,8 @@ export function renderIndoorArchitectTab({
              ? `<ul class="mc-arch-ai-list">${aiRemodelNotice.changes.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>`
              : ""
          }
-         <div class="mc-hint" style="margin:4px 0 0;">预览仅暂存在草稿中，满意请点击上方「💾 保存修改」，不满意可「↩ 撤销」或「取消」。</div>
+         <div class="mc-hint">${aiRemodelNotice.stale ? "布局已变化，此预览仅供比较。请重新生成。" : "预览尚未应用，加入草稿后仍可撤销。"}</div>
+         <button type="button" class="mc-btn mc-btn-sm" data-action="arch-apply-preview" ${aiRemodelNotice.stale ? "disabled" : ""}>应用预览</button>
        </div>`
     : "";
 
@@ -304,7 +305,7 @@ export function renderIndoorArchitectTab({
         <span>✨ 一句话 AI 辅助改造户型</span>
         <span class="mc-badge mc-badge-accent">草稿预览</span>
       </div>
-      <textarea class="mc-input mc-arch-ai-input" rows="2" data-role="arch-ai-prompt" placeholder="例如：二楼加一间和风茶室，把书房改成带三角钢琴的琴房，地面换人字拼木"></textarea>
+      <textarea class="mc-input mc-arch-ai-input" rows="2" data-role="arch-ai-prompt" aria-label="改造要求" placeholder="例如：二楼加一间和风茶室，把书房改成带三角钢琴的琴房，地面换人字拼木"></textarea>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
         <span class="mc-hint" style="margin:0;">生成后仅预览，点「💾 保存修改」才生效</span>
         <button type="button" class="mc-btn mc-btn-sm mc-btn-primary" data-action="arch-ai-remodel" ${aiRemodelBusy ? "disabled" : ""}>
@@ -376,6 +377,13 @@ export function bindIndoorArchitectEvents(container, { activeSpace, activeRoom, 
     callbacks.onDraftAddRoom?.(floorId, { name, kind });
   });
 
+  const prompt = container.querySelector('[data-role="arch-ai-prompt"]');
+  if (prompt) {
+    prompt.value = callbacks.aiPrompt || "";
+    prompt.addEventListener("input", () => callbacks.onPromptInput?.(prompt.value));
+  }
+  container.querySelector('[data-action="arch-apply-preview"]')?.addEventListener("click", () => callbacks.onApplyPreview?.());
+
   // ✨ 一句话 AI 辅助改造户型（纯 Draft Preview）
   container.querySelector('[data-action="arch-ai-remodel"]')?.addEventListener("click", () => {
     const promptEl = container.querySelector('[data-role="arch-ai-prompt"]');
@@ -392,13 +400,25 @@ export function bindIndoorArchitectEvents(container, { activeSpace, activeRoom, 
  * 组装室内工坊右侧抽屉与草稿控制器的全部回调（软装 / 地板 / 房型改造 / 楼层 / AI 预览）。
  */
 export function buildIndoorStudioCallbacks(renderer, serverSpace, workingSpace) {
-  const rerender = () => renderer.render(renderer.state);
+  const draft = renderer.draft;
+  const current = () => draft === renderer.draft && renderer.state.activeView === "indoor";
+  const rerender = () => { if (current()) renderer.render(renderer.state); };
   return {
     drawerMode: true,
     workingSpace,
     activeTab: renderer.draft.activeStudioTab,
-    aiRemodelBusy: Boolean(renderer._aiRemodelBusy),
-    aiRemodelNotice: renderer._aiRemodelNotice || null,
+    aiRemodelBusy: Boolean(draft.previewBusy),
+    aiRemodelNotice: draft.preview && { ...draft.preview, stale: draft.preview.revision !== draft.draftRevision || draft.conflict },
+    aiPrompt: draft.prompt,
+    onPromptInput: value => { draft.prompt = value; },
+    onApplyPreview: () => {
+      const preview = draft.preview;
+      if (!current() || !preview || preview.revision !== draft.draftRevision || draft.conflict) return;
+      if (draft.stageApplyAiRemodelDraft(serverSpace, preview.layout)) {
+        draft.preview = null;
+        rerender();
+      }
+    },
     onCloseDrawer: () => renderer.callbacks.onToggleIndoorStudio?.(false),
     onChangeTab: (tab) => {
       renderer.draft.activeStudioTab = tab;
@@ -474,20 +494,26 @@ export function buildIndoorStudioCallbacks(renderer, serverSpace, workingSpace) 
       if (renderer.draft.stageMobileBase(serverSpace, patch)) rerender();
     },
     onAiRemodelRequest: async (instruction, spaceId) => {
-      if (renderer._aiRemodelBusy || typeof renderer.callbacks.onAiRemodelIndoor !== "function") return;
-      renderer._aiRemodelBusy = true;
+      if (!current() || draft.previewBusy || !renderer.callbacks.onAiRemodelIndoor) return;
+      const revision = draft.draftRevision;
+      const id = (draft.previewRequest || 0) + 1;
+      draft.previewRequest = id;
+      draft.previewBusy = true;
+      draft.preview = null;
       rerender();
       try {
-        const res = await renderer.callbacks.onAiRemodelIndoor(instruction, spaceId);
-        if (res?.ok && res?.draft_space) {
-          renderer.draft.stageApplyAiRemodelDraft(serverSpace, res.draft_space);
-          renderer._aiRemodelNotice = { summary: res.summary, changes: res.changes || [] };
+        const result = await renderer.callbacks.onAiRemodelIndoor(instruction, spaceId);
+        if (!current() || id !== draft.previewRequest || draft.spaceId !== spaceId) return;
+        if (!result?.ok || !result.preview_only || !result.draft_space) {
+          throw new Error(result?.message || "未能生成改造预览，请重试。");
         }
+        draft.preview = { id, revision, layout: result.draft_space, summary: result.summary, changes: result.changes || [] };
+      } catch (error) {
+        if (current()) renderer.callbacks.onToast?.(error.message || "改造预览失败", "risk");
       } finally {
-        renderer._aiRemodelBusy = false;
+        if (draft.previewRequest === id) draft.previewBusy = false;
         rerender();
       }
     },
-    onIndoorMutation: (payload) => renderer.callbacks.onIndoorMutation?.(payload),
   };
 }

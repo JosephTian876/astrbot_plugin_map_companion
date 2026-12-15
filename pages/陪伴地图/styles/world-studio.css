@@ -191,7 +191,7 @@
 
 .mc-indoor-anchor-handle {
   cursor: grab;
-  transition: transform 120ms ease;
+  touch-action: none;
 }
 
 .mc-indoor-anchor-handle:active {
@@ -1850,4 +1850,125 @@
     max-height: var(--mc-dream-max-height, min(42dvh, 220px));
     padding: 10px 12px;
   }
+}
+
+/* World and blueprint reviews use native modal focus handling. */
+.mc-ws-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.mc-ws-short { display: none; }
+.mc-ws-pane[data-ws-studio-pane="sharing"] {
+  max-width: 38em;
+  margin-block: 0;
+  overflow-wrap: anywhere;
+}
+.mc-transfer-card > p { margin: 6px 0 14px; line-height: 1.4; }
+.mc-transfer-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.mc-transfer-options .mc-btn { white-space: normal; min-height: 44px; padding-inline: 6px; }
+.mc-transfer-card .mc-hint { font-size: var(--mc-text-sm); color: var(--mc-text); }
+.mc-workshop-drawer .mc-drawer-body { overscroll-behavior: contain; scroll-padding-block: 14px; }
+.mc-workshop-drawer .mc-ws-pane { flex: none; }
+.mc-transfer-help summary { min-height: 44px; }
+@media (max-width: 1060px) {
+  .mc-ws-short { display: inline; }
+  .mc-ws-full, .mc-workshop-drawer .mc-drawer-head .mc-hint { display: none; }
+  .mc-workshop-drawer .mc-drawer-head { padding: 10px 12px; gap: 8px; }
+  .mc-workshop-drawer .mc-drawer-head h2 { font-size: var(--mc-text-base); }
+  .mc-workshop-drawer .mc-ws-actions .mc-btn { min-height: 44px; min-width: 44px; }
+  .mc-ws-studio-tabs { order: 2; display: grid; width: 100%; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .mc-ws-studio-tab { justify-content: center; min-height: 44px; padding: 6px 3px; }
+  .mc-workshop-drawer .mc-drawer-body { padding: 12px 12px max(24px, env(safe-area-inset-bottom)); }
+}
+@media (max-width: 460px), (max-height: 500px) {
+  .mc-workshop-drawer .mc-drawer-head > div:first-child { margin-right: auto; }
+  .mc-workshop-drawer .mc-drawer-head { justify-content: flex-end; }
+  .mc-workshop-drawer .mc-ws-actions { order: 1; }
+  .mc-workshop-drawer .mc-ws-studio-tabs { width: 100%; }
+  .mc-workshop-drawer .mc-drawer-head { gap: 6px; }
+}
+
+.mc-transfer-file { position: relative; cursor: pointer; overflow: hidden; }
+.mc-transfer-file input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.mc-transfer-file:focus-within { outline: 2px solid var(--mc-accent); outline-offset: 2px; }
+.mc-transfer-help { margin-top: 10px; font-size: var(--mc-text-sm); overflow-wrap: anywhere; }
+.mc-transfer-help summary, .mc-review summary { cursor: pointer; padding-block: 8px; }
+.mc-review {
+  width: min(32rem, calc(100% - 24px));
+  max-width: none;
+  max-height: min(88dvh, 52rem);
+  padding: 0;
+  margin: auto;
+  border: 1px solid var(--mc-line-firm);
+  border-radius: var(--mc-r-stage);
+  background: var(--mc-surface);
+  box-shadow: var(--mc-shadow-lift);
+  color: var(--mc-text);
+  font-size: var(--mc-text-base);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.mc-review[open] { display: flex; flex-direction: column; }
+.mc-review::backdrop { background: rgba(16, 15, 13, .62); }
+.mc-review-content { padding: var(--mc-pad); overflow-y: auto; overscroll-behavior: contain; }
+.mc-review h2 {
+  color: var(--mc-text-strong);
+  font: 600 var(--mc-text-xl)/1.4 var(--mc-heading-font);
+  margin-bottom: 14px;
+}
+.mc-review p { margin: 8px 0 0; }
+.mc-review fieldset, .mc-review-preview:not(:empty) {
+  min-width: 0;
+  padding: 10px 14px;
+  margin: 14px 0 6px;
+  border: 1px solid var(--mc-line);
+  border-radius: var(--mc-r-subcard);
+}
+.mc-review-preview:not(:empty) { background: var(--mc-surface-soft); }
+.mc-review label { min-height: 44px; display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.mc-address-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.mc-address-fields textarea.mc-input {
+  height: auto;
+  field-sizing: content;
+  max-block-size: 8em;
+  overflow-wrap: anywhere;
+  resize: vertical;
+  white-space: pre-wrap;
+}
+.mc-address-fields :is(.mc-btn, .mc-input) { min-block-size: 44px; min-width: 0; }
+.mc-address-fields .mc-btn { white-space: normal; }
+.mc-review input[type=checkbox] { flex: 0 0 auto; width: 18px; height: 18px; accent-color: var(--mc-accent-solid); }
+.mc-review pre { white-space: pre-wrap; font-size: var(--mc-text-sm); overflow-wrap: anywhere; }
+.mc-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: flex-end;
+  padding: 12px var(--mc-pad);
+  border-top: 1px solid var(--mc-line);
+}
+.mc-review-actions .mc-btn { min-height: 44px; white-space: normal; }
+@media (max-height: 420px) {
+  .mc-review[open] { display: block; }
+}
+
+@media (max-width: 480px) {
+  .mc-review { max-height: calc(100dvh - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
+  .mc-review-content { padding: 16px 14px; scroll-padding-block: 14px; }
+  .mc-workshop-drawer .mc-card-head, .mc-workshop-drawer .mc-template-card-head { flex-wrap: wrap; }
+  .mc-workshop-drawer .mc-badge, .mc-workshop-drawer .mc-btn { white-space: normal; }
+  .mc-workshop-drawer .mc-template-grid { grid-template-columns: minmax(0, 1fr); }
+  .mc-workshop-drawer .mc-ws-gallery-split, .mc-workshop-drawer .mc-ws-studio-grid-2 { grid-template-columns: minmax(0, 1fr); }
+  .mc-ws-gallery-split > *, .mc-ws-studio-grid-2 > * { min-width: 0; }
+  .mc-workshop-drawer .mc-card { min-width: 0; overflow-wrap: anywhere; }
+  .mc-workshop-drawer .mc-ws-actions { gap: 5px; }
+  .mc-workshop-drawer .mc-ws-actions button { padding: 4px 8px; }
+  .mc-workshop-drawer .mc-persona-status-row { flex-wrap: wrap; }
+  .mc-workshop-drawer .mc-persona-status-row > * { min-width: 0; width: 100%; }
+  .mc-review-preview strong { font-size: var(--mc-text-sm); font-weight: 600; }
+  .mc-review h2 { font-size: var(--mc-text-lg); margin-bottom: 6px; }
+  .mc-review-fields > strong { font-size: var(--mc-text-sm); font-weight: 500; }
+  .mc-review-fields p { font-size: var(--mc-text-sm); line-height: 1.5; }
+  .mc-review fieldset { padding: 4px 10px 8px; margin-top: 10px; }
+  .mc-review label { font-size: var(--mc-text-sm); }
+  .mc-review-actions { flex: none; padding: 10px 12px; gap: 8px; }
+  .mc-review-actions .mc-btn { padding: 6px 10px; }
 }

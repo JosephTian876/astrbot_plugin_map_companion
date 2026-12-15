@@ -91,7 +91,7 @@ ALLOWED_PROXY_SCHEMES: frozenset[str] = frozenset({
     "socks5h",
 })
 
-# Strict SSRF-safe allowlist for Tier-1 MapLibre / OSM / OpenFreeMap / Esri Satellite, Dark Gray & Labels /
+# Strict SSRF-safe allowlist for Tier-1 MapLibre / OSM / Esri Satellite, Dark Gray & Labels /
 # AWS Open Terrarium DEM / NASA GIBS / EOX Sentinel-2 / Tianditu / Wikipedia / Panoramax / KartaView.
 # NEVER includes CARTO (requires API key) or Google commercial 3D / Photorealistic / StreetView / Cesium commercial mesh endpoints.
 ALLOWED_TILE_STYLE_PROXY_HOSTS: frozenset[str] = frozenset({
@@ -99,7 +99,6 @@ ALLOWED_TILE_STYLE_PROXY_HOSTS: frozenset[str] = frozenset({
     "a.tile.openstreetmap.org",
     "b.tile.openstreetmap.org",
     "c.tile.openstreetmap.org",
-    "tiles.openfreemap.org",
     "server.arcgisonline.com",
     "services.arcgisonline.com",
     "s3.amazonaws.com",

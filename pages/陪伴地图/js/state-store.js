@@ -7,9 +7,15 @@
  * 3. `applyBootstrap` 与局部更新均通知订阅器并同步 DOM 主题与轻量化属性。
  */
 
-import { readThemeFromSearch, registerSafeStorageAdapter, resolveCanonicalTheme } from "./ecosystem-bridge.js";
+import { displayTheme, readThemeFromSearch, registerSafeStorageAdapter, resolveCanonicalTheme } from "./ecosystem-bridge.js";
 import { normalizeClientMapLayerMode, resolveInitialMapLayerMode, resolveUserFocusLatLng } from "./map-layer-prefs.js";
+import { detectPageScope } from "./page-scope.js";
+import { mergeTransitDelta } from "./transit-progress.js";
+import { memoryVisible, mergeMemories } from "./memory-records.js";
+import { normalizeAvatar, userAvatarPatch } from "./avatar-state.js";
 export { resolveUserFocusLatLng };
+
+const dashboard = () => typeof window !== "undefined" && Boolean(window.AstrBotPluginView || window.AstrBotPluginPage);
 
 function normalizeTheme(themeId) {
   return resolveCanonicalTheme(themeId, "dawn");
@@ -28,16 +34,6 @@ export function normalizeTimelinePayload(raw, fallback = []) {
     }
   }
   return out;
-}
-
-function detectInitialScope() {
-  if (typeof window === "undefined") return "private";
-  try {
-    const raw = new URLSearchParams(window.location.search || "").get("scope");
-    return String(raw || "").trim().toLowerCase() === "group" ? "group" : "private";
-  } catch (_) {
-    return "private";
-  }
 }
 
 function sanitizeSnapshotForGroup(snap) {
@@ -65,29 +61,67 @@ const BRAND_ICON_CACHE_MAX_LEN = 280000;
 // where even reading the `window.localStorage` property getter throws `DOMException (SecurityError)`.
 // Route 100% of storage accesses through this safe helper with in-memory Map fallback.
 const _memStorageFallback = new Map();
+const personalKeys = new Set([AVATAR_CACHE_KEY, BRAND_ICON_CACHE_KEY, "mc_quick_chat_sync_to_qq_v1",
+  "mc_seen_completed_art_jobs_v1", "mc_scene_art_aspect_ratio_v1", "mc_ge_orbit_hint_dismissed_v1"]);
+const sessionKeys = new Set(["mc_ge_recent_searches_v1"]);
+let storageScope = "";
+
+function selectStorageScope(scope, changed) {
+  if (changed) for (const key of sessionKeys) _memStorageFallback.delete(key);
+  if (scope !== storageScope || (changed && !scope)) {
+    for (const key of personalKeys) _memStorageFallback.delete(privateKey(key));
+  }
+  storageScope = scope;
+}
+
+function privateKey(key) {
+  return personalKeys.has(key) && storageScope ? key + ":" + storageScope : key;
+}
+
+function persistent(key) {
+  return !sessionKeys.has(key) && (!personalKeys.has(key) || Boolean(storageScope));
+}
+
+export function observeScopedPreference(key, handler) {
+  if (typeof window === "undefined" || !window.addEventListener) return () => {};
+  const listener = event => {
+    const name = privateKey(key);
+    if (!persistent(key) || (event.key !== null && event.key !== name)) return;
+    _memStorageFallback.delete(name);
+    handler();
+  };
+  window.addEventListener("storage", listener);
+  return () => window.removeEventListener("storage", listener);
+}
 
 export function safeStorageGet(key) {
-  if (typeof window !== "undefined") {
+  const disk = persistent(key);
+  key = privateKey(key);
+  // Only values not written to disk belong in the fallback. A deleted key in
+  // another tab must not resurrect an earlier choice here.
+  if (_memStorageFallback.has(key)) return _memStorageFallback.get(key);
+  if (disk && typeof window !== "undefined") {
     try {
-      const store = window.localStorage;
-      if (store) {
-        const v = store.getItem(key);
-        if (v !== null && v !== undefined) return v;
-      }
+      return window.localStorage?.getItem(key) ?? null;
     } catch (_) {
       /* sandboxed iframe without allow-same-origin */
     }
   }
-  return _memStorageFallback.has(key) ? _memStorageFallback.get(key) : null;
+  return null;
 }
 
 export function safeStorageSet(key, value) {
+  const disk = persistent(key);
+  key = privateKey(key);
   const str = String(value ?? "");
   _memStorageFallback.set(key, str);
-  if (typeof window !== "undefined") {
+  if (disk && typeof window !== "undefined") {
     try {
       const store = window.localStorage;
-      if (store) store.setItem(key, str);
+      if (store) {
+        store.setItem(key, str);
+        _memStorageFallback.delete(key);
+      }
     } catch (_) {
       /* sandboxed iframe or quota exceeded — in-memory fallback remains active */
     }
@@ -95,123 +129,76 @@ export function safeStorageSet(key, value) {
 }
 
 export function safeStorageRemove(key) {
+  const disk = persistent(key);
+  key = privateKey(key);
   _memStorageFallback.delete(key);
-  if (typeof window !== "undefined") {
+  if (disk && typeof window !== "undefined") {
     try {
       const store = window.localStorage;
       if (store) store.removeItem(key);
     } catch (_) {
-      /* sandboxed iframe without allow-same-origin */
+      _memStorageFallback.set(key, null);
     }
   }
 }
 
 registerSafeStorageAdapter({ getItem: safeStorageGet, removeItem: safeStorageRemove });
 
-function readCachedBrandIcon() {
-  if (typeof window === "undefined") return null;
-  if (window.__MC_BRAND_ICON_CACHE__ && typeof window.__MC_BRAND_ICON_CACHE__ === "object") {
-    return window.__MC_BRAND_ICON_CACHE__;
-  }
+function cachedPicture(key, etag) {
+  if (!etag || !storageScope) return "";
   try {
-    const raw = safeStorageGet(BRAND_ICON_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (parsed && (parsed.state === "custom" || parsed.state === "default")) return parsed;
-  } catch (_) {
-    /* ignore malformed cache */
-  }
-  return null;
+    const entry = JSON.parse(safeStorageGet(key));
+    return entry?.etag === etag && /^data:image\/(png|webp|jpeg);base64,/i.test(entry.src) ? entry.src : "";
+  } catch { return ""; }
 }
 
-export function persistBrandIconCache(entry) {
-  if (typeof window === "undefined") return;
-  try {
-    if (!entry) return;
-    if (entry.state === "custom" && typeof entry.src === "string" && entry.src && entry.src.length <= BRAND_ICON_CACHE_MAX_LEN) {
-      const payload = { state: "custom", src: entry.src, etag: String(entry.etag || ""), updatedAt: Date.now() };
-      window.__MC_BRAND_ICON_CACHE__ = payload;
-      safeStorageSet(BRAND_ICON_CACHE_KEY, JSON.stringify(payload));
-    } else if (entry.state === "default") {
-      const payload = { state: "default", src: "", etag: "", updatedAt: Date.now() };
-      window.__MC_BRAND_ICON_CACHE__ = payload;
-      safeStorageSet(BRAND_ICON_CACHE_KEY, JSON.stringify(payload));
-    }
-  } catch (_) {
-    /* ignore */
-  }
+function savePicture(key, entry, limit) {
+  if (!entry || !storageScope || entry.state === "loading") return;
+  if (entry.etag && entry.src?.startsWith("data:image/") && entry.src.length <= limit) {
+    safeStorageSet(key, JSON.stringify({ etag: entry.etag, src: entry.src }));
+  } else safeStorageRemove(key);
 }
 
-export function clearBrandIconCache() {
-  if (typeof window === "undefined") return;
-  try {
-    delete window.__MC_BRAND_ICON_CACHE__;
-    safeStorageRemove(BRAND_ICON_CACHE_KEY);
-  } catch (_) {
-    /* ignore */
+export function persistBrandIconCache(entry) { savePicture(BRAND_ICON_CACHE_KEY, entry, BRAND_ICON_CACHE_MAX_LEN); }
+export function persistAvatarCache(entry) { savePicture(AVATAR_CACHE_KEY, entry, AVATAR_CACHE_MAX_LEN); }
+export function clearAvatarCache() { safeStorageRemove(AVATAR_CACHE_KEY); }
+export function clearBrandIconCache() { safeStorageRemove(BRAND_ICON_CACHE_KEY); }
+
+export function mergeUiPrefs(prev = {}, raw = {}, { partial = false } = {}) {
+  const next = { ...prev };
+  const oldHints = raw.reset_hints ? [] : prev.dismissed_hints || [];
+  const incoming = Array.isArray(raw.dismissed_hints) ? raw.dismissed_hints : null;
+  const hints = incoming ? (partial ? [...oldHints, ...incoming] : incoming) : oldHints;
+  next.dismissed_hints = [...new Set(hints.map(id => String(id || "").trim()).filter(Boolean))];
+  next.onboarding_completed = typeof raw.onboarding_completed === "boolean" ? raw.onboarding_completed : !!prev.onboarding_completed;
+  next.onboarding_version = Math.max(0, Number(raw.onboarding_version ?? prev.onboarding_version) || 0);
+  const mode = raw.route_line_mode ?? prev.route_line_mode;
+  next.route_line_mode = ["arc_3d", "ground_xray", "hover_only"].includes(mode) ? mode : "arc_3d";
+  if ("map_layer_mode" in raw) {
+    const layer = normalizeClientMapLayerMode(raw.map_layer_mode, null);
+    if (layer) next.map_layer_mode = layer;
+    else delete next.map_layer_mode;
   }
+  if ("scene_art_aspect_ratio" in raw) {
+    const ratio = raw.scene_art_aspect_ratio;
+    if (["16:9", "3:2", "4:3", "1:1", "3:4"].includes(ratio)) next.scene_art_aspect_ratio = ratio;
+    else delete next.scene_art_aspect_ratio;
+  }
+  return next;
 }
 
-function readCachedAvatar() {
-  if (typeof window === "undefined") return null;
-  if (window.__MC_AVATAR_CACHE__ && typeof window.__MC_AVATAR_CACHE__ === "object") {
-    return window.__MC_AVATAR_CACHE__;
-  }
-  try {
-    const raw = safeStorageGet(AVATAR_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (parsed && (parsed.state === "custom" || parsed.state === "default")) return parsed;
-  } catch (_) {
-    /* ignore malformed cache */
-  }
-  return null;
-}
-
-export function persistAvatarCache(entry) {
-  if (typeof window === "undefined") return;
-  try {
-    if (!entry || entry.state === "loading") return;
-    if (entry.state === "custom" && typeof entry.src === "string" && entry.src && entry.src.length <= AVATAR_CACHE_MAX_LEN) {
-      const payload = { state: "custom", src: entry.src, etag: String(entry.etag || ""), updatedAt: Date.now() };
-      window.__MC_AVATAR_CACHE__ = payload;
-      safeStorageSet(AVATAR_CACHE_KEY, JSON.stringify(payload));
-    } else if (entry.state === "default") {
-      const payload = { state: "default", src: "", etag: "", updatedAt: Date.now() };
-      window.__MC_AVATAR_CACHE__ = payload;
-      safeStorageSet(AVATAR_CACHE_KEY, JSON.stringify(payload));
-    }
-  } catch (_) {
-    /* ignore */
-  }
-}
-
-export function clearAvatarCache() {
-  if (typeof window === "undefined") return;
-  try {
-    delete window.__MC_AVATAR_CACHE__;
-    safeStorageRemove(AVATAR_CACHE_KEY);
-  } catch (_) {
-    /* ignore */
-  }
+function mirrorHints(prefs) {
+  if (prefs.dismissed_hints.includes("drag_tilt_hint")) safeStorageSet("mc_ge_orbit_hint_dismissed_v1", "1");
+  else safeStorageRemove("mc_ge_orbit_hint_dismissed_v1");
 }
 
 class StateStore {
   constructor() {
     this._listeners = new Set();
-    const initialScope = detectInitialScope();
-    const cachedAvatar = readCachedAvatar();
-    const cachedBrand = readCachedBrandIcon();
-    const initialAvatarState =
-      cachedAvatar?.state === "custom" && cachedAvatar.src
-        ? "custom"
-        : cachedAvatar?.state === "default"
-        ? "default"
-        : "loading";
-    const initialBrandState =
-      cachedBrand?.state === "custom" && cachedBrand.src ? "custom" : "default";
+    const initialScope = detectPageScope();
     this._state = {
       scope: initialScope,
+      transfer_version: 0,
       // 后端全量状态
       world: null,
       worlds: [],
@@ -272,6 +259,7 @@ class StateStore {
         route_line_mode: "arc_3d",
       },
       memory_capsules: [],
+      pendingSceneRatio: null,
       wishlist: [],
       unified_photos: [],
       photoWallOpen: false,
@@ -280,8 +268,8 @@ class StateStore {
         mode: "auto_sync",
         source: "monogram",
         source_detail: "",
-        has_image: Boolean(cachedAvatar?.state === "custom" && cachedAvatar.src),
-        etag: String(cachedAvatar?.etag || ""),
+        has_image: false,
+        etag: "",
         mime_type: "",
         image_url: "",
         data_url: "",
@@ -289,8 +277,8 @@ class StateStore {
         custom_upload_exists: false,
         synced_available: false,
       },
-      avatarState: initialAvatarState,
-      resolvedAvatarSrc: cachedAvatar?.state === "custom" ? String(cachedAvatar.src || "") : "",
+      avatarState: "loading",
+      resolvedAvatarSrc: "",
       user_avatar: {
         mode: "auto_qq",
         source: "initials",
@@ -304,17 +292,14 @@ class StateStore {
       albumLoaded: false,
       sseConnected: false,
       brand_icon: {
-        custom: Boolean(cachedBrand?.state === "custom" && cachedBrand.src),
-        etag: String(cachedBrand?.etag || ""),
+        custom: false,
+        etag: "",
         mime_type: "image/png",
         image_url: "./assets/plugin-icon.png",
-        data_url: cachedBrand?.state === "custom" ? String(cachedBrand.src || "") : "",
+        data_url: "",
       },
-      brandIconState: initialBrandState,
-      resolvedBrandIconSrc:
-        cachedBrand?.state === "custom" && cachedBrand.src
-          ? String(cachedBrand.src)
-          : "./assets/plugin-icon.png",
+      brandIconState: "default",
+      resolvedBrandIconSrc: "./assets/plugin-icon.png",
       scene_art: null,
       capabilities: {
         scene_art_available: false,
@@ -379,6 +364,9 @@ class StateStore {
       placeLogsOverride: null,
       isLoading: true,
     };
+    this._defaults = this._state;
+    this.target = Object.freeze({ scope: initialScope });
+    this.deletedAlbumIds = new Set();
   }
 
   get state() {
@@ -394,6 +382,46 @@ class StateStore {
     const prev = this._state;
     const patch = partial && typeof partial === "object" ? partial : {};
     this._state = { ...prev, ...patch };
+    // Keep the original request target across updates, but retire it even on A → B → A.
+    const { scope, world } = this._state;
+    const { role_id, world_id } = world || {};
+    if (this.target.scope !== scope || this.target.role_id !== role_id ||
+        this.target.world_id !== world_id || prev.authEpoch !== this._state.authEpoch) {
+      const key = scope === "private" ? String(this._state.client_scope || "") : "";
+      selectStorageScope(key, true);
+      this.target = Object.freeze({ scope, role_id, world_id });
+      this.deletedAlbumIds.clear();
+      if (!Array.isArray(patch.album_entries)) Object.assign(this._state, { album_entries: [], albumLoaded: false });
+    }
+    if (Array.isArray(patch.album_entries)) {
+      const seen = new Set(this.deletedAlbumIds);
+      this._state.album_entries = scope === "group" ? [] : patch.album_entries.filter(entry => {
+        if (!entry?.entry_id || seen.has(entry.entry_id) || !this.accepts(entry)) return false;
+        seen.add(entry.entry_id);
+        return true;
+      });
+    }
+    for (const key of ["place_memories", "memory_capsules", "inspectedMemories"]) {
+      if (Array.isArray(patch[key]) && patch[key].length) {
+        this._state[key] = mergeMemories(patch[key]).filter(row => memoryVisible(row, this.target));
+      }
+    }
+    if ("user_home" in patch || "user_live_context" in patch || "deviceSyncPending" in patch) {
+      clearTimeout(this._locationTimer);
+      const focus = resolveUserFocusLatLng(this._state);
+      if (!focus && this._state.scene_snapshot?.distance_arc) {
+        this._state.scene_snapshot = { ...this._state.scene_snapshot, distance_arc: null };
+      }
+      if (focus?.nextChange && typeof window !== "undefined") {
+        const delay = Math.min(2147483647, Math.max(1, Math.ceil(focus.nextChange * 1000 - Date.now())));
+        this._locationTimer = setTimeout(() => {
+          const next = resolveUserFocusLatLng(this._state);
+          if (!next || next.tier === "static") this.clearDeviceLocation(false);
+          else this.set({ user_live_context: this._state.user_live_context }, "location_expired");
+        }, delay);
+        this._locationTimer.unref?.();
+      }
+    }
     this._syncDomAttributes();
     this._notify(reason, prev, new Set(Object.keys(patch)));
   }
@@ -401,11 +429,7 @@ class StateStore {
   _syncDomAttributes() {
     if (typeof document === "undefined") return;
     const root = document.documentElement;
-    const isAndroidEmbed = root.dataset.embed === "android" || (typeof window !== "undefined" && Boolean(window.__MC_ANDROID_LOCKED_THEME__));
-    const lockedAndroidTheme = isAndroidEmbed
-      ? (typeof window !== "undefined" && (window.__MC_ANDROID_LOCKED_THEME__ || readThemeFromSearch(window.location?.search || ""))) || null
-      : null;
-    const theme = normalizeTheme(lockedAndroidTheme || this._state.config?.ui_theme || this._state.world?.theme_id || "muji_paper");
+    const theme = displayTheme(this._state);
     if (root.dataset.theme !== theme) root.dataset.theme = theme;
     root.dataset.lite = this._state.config?.lite_performance_mode ? "true" : "false";
     const avState = this._state.avatarState || "loading";
@@ -447,34 +471,24 @@ class StateStore {
     this._syncDomAttributes();
   }
 
-  _resolveAvatarPatch(avatarInfo, { isDashboardHost = false } = {}) {
-    if (!avatarInfo || typeof avatarInfo !== "object") return {};
-    const prev = this._state.avatar || {};
-    const sameEtag = Boolean(avatarInfo.etag && avatarInfo.etag === prev.etag);
-    const merged = {
-      ...prev, ...avatarInfo,
-      data_url: typeof avatarInfo.data_url === "string" ? avatarInfo.data_url : sameEtag ? prev.data_url || "" : "",
-    };
-    let resolvedSrc = "";
-    if (merged.has_image) {
-      if (merged.data_url) resolvedSrc = merged.data_url;
-      else if (merged.source === "custom_url" && merged.image_url) resolvedSrc = merged.image_url;
-      else if (!isDashboardHost && merged.image_url) resolvedSrc = merged.image_url;
-      else if (sameEtag && this._state.resolvedAvatarSrc) resolvedSrc = this._state.resolvedAvatarSrc;
-    }
+  _resolveAvatarPatch(avatarInfo, { isDashboardHost = dashboard(), prior = this._state, world = prior.world,
+    snapshot = prior.scene_snapshot, bootstrap = false, client = prior.client_scope || "" } = {}) {
+    const info = this._state.scope === "group" ? null : avatarInfo;
+    const { resolved, ...merged } = normalizeAvatar(info || { has_image: false }, prior.avatar,
+      world?.role_id, { dashboard: isDashboardHost, client });
+    const cacheTag = merged.etag && JSON.stringify([world?.role_id, merged.source_version, merged.etag]);
+    const resolvedSrc = resolved || (bootstrap && merged.has_image ? cachedPicture(AVATAR_CACHE_KEY, cacheTag) : "");
     const nextAvatarState = merged.has_image ? (resolvedSrc ? "custom" : "loading") : "default";
-    if (nextAvatarState === "custom" && resolvedSrc) persistAvatarCache({ state: "custom", src: resolvedSrc, etag: merged.etag });
+    if (nextAvatarState === "custom" && resolvedSrc) persistAvatarCache({ state: "custom", src: resolvedSrc, etag: cacheTag });
     else if (nextAvatarState === "default") persistAvatarCache({ state: "default", src: "", etag: "" });
-    const nextSnap = this._state.scene_snapshot
-      ? {
-          ...this._state.scene_snapshot,
-          character_layer: {
-            ...(this._state.scene_snapshot.character_layer || {}),
-            avatar_url: resolvedSrc, avatar_source: merged.source || "monogram",
-            avatar_mode: merged.mode || "auto_sync", avatar_etag: merged.etag || "", avatar_has_image: Boolean(merged.has_image),
-          },
-        }
-      : this._state.scene_snapshot;
+    const nextSnap = snapshot && {
+      ...snapshot,
+      character_layer: {
+        ...snapshot.character_layer,
+        avatar_url: resolvedSrc, avatar_source: merged.source || "monogram",
+        avatar_mode: merged.mode, avatar_etag: merged.etag || "", avatar_has_image: merged.has_image,
+      },
+    };
     return { avatar: merged, avatarState: nextAvatarState, resolvedAvatarSrc: resolvedSrc, scene_snapshot: nextSnap };
   }
 
@@ -531,30 +545,21 @@ class StateStore {
     this.set(this._resolveSceneArtPatch(artInfo, opts), "scene_art");
   }
 
-  _resolveUserAvatarPatch(info, { isDashboardHost = false } = {}) {
-    if (!info || typeof info !== "object") return {};
+  _resolveUserAvatarPatch(info, { isDashboardHost = dashboard() } = {}) {
     if (this._state.scope === "group") return { resolvedUserAvatarSrc: "" };
-    const prev = this._state.user_avatar || {};
-    const mode = ["auto_qq", "custom", "initials"].includes(info.mode) ? info.mode : prev.mode || this._state.config?.user_avatar_mode || "auto_qq";
-    const sameEtag = Boolean(info.etag && info.etag === prev.etag);
-    const merged = {
-      ...prev, ...info, mode,
-      data_url: typeof info.data_url === "string" ? info.data_url : sameEtag ? prev.data_url || "" : "",
-    };
-    let resolvedSrc = "";
-    if (mode !== "initials") {
-      if (merged.data_url) resolvedSrc = merged.data_url;
-      else if (!isDashboardHost && merged.image_url) resolvedSrc = merged.image_url;
-      else if (!isDashboardHost && merged.has_image !== false) {
-        resolvedSrc = merged.etag ? `./api/avatar/user?v=${encodeURIComponent(merged.etag)}` : "./api/avatar/user";
-      } else if (sameEtag && this._state.resolvedUserAvatarSrc) resolvedSrc = this._state.resolvedUserAvatarSrc;
-    }
-    return { user_avatar: merged, resolvedUserAvatarSrc: resolvedSrc, config: { ...this._state.config, user_avatar_mode: mode } };
+    return userAvatarPatch({ user_avatar: info }, this._state.user_avatar, this._state.config,
+      this.target.role_id, isDashboardHost, this._state.client_scope || "");
   }
 
   applyUserAvatar(info, opts = {}) {
     const patch = this._resolveUserAvatarPatch(info, opts);
     if (Object.keys(patch).length) this.set(patch, "user_avatar");
+  }
+
+  removeAlbumEntry(id) {
+    if (!id || this.deletedAlbumIds.has(id)) return;
+    this.deletedAlbumIds.add(id);
+    this.setAlbumEntries(this._state.album_entries, "album_deleted");
   }
 
   setAlbumEntries(entries = [], reason = "album") {
@@ -564,44 +569,13 @@ class StateStore {
 
   applyUiPrefs(rawPrefs = {}, reason = "ui_prefs") {
     if (!rawPrefs || typeof rawPrefs !== "object") return;
-    const prev = this._state.ui_prefs || {
-      dismissed_hints: [],
-      onboarding_completed: false,
-      onboarding_version: 0,
-      route_line_mode: "arc_3d",
-    };
-    const resetHints = Boolean(rawPrefs.reset_hints);
-    const prevHints = resetHints ? [] : Array.isArray(prev.dismissed_hints) ? prev.dismissed_hints : [];
-    const incomingHints = Array.isArray(rawPrefs.dismissed_hints) ? rawPrefs.dismissed_hints : [];
-    const mergedHints = [...new Set([...prevHints, ...incomingHints].map((h) => String(h || "").trim()).filter(Boolean))];
-    const rawRouteMode = String(rawPrefs.route_line_mode || prev.route_line_mode || this._state.config?.route_line_mode || "arc_3d").trim();
-    const routeMode = ["arc_3d", "ground_xray", "hover_only"].includes(rawRouteMode) ? rawRouteMode : "arc_3d";
-    const prefLayer = normalizeClientMapLayerMode(rawPrefs.map_layer_mode ?? prev.map_layer_mode, null);
-    const nextPrefs = {
-      dismissed_hints: mergedHints,
-      onboarding_completed:
-        typeof rawPrefs.onboarding_completed === "boolean"
-          ? rawPrefs.onboarding_completed
-          : Boolean(prev.onboarding_completed),
-      onboarding_version: Number.isFinite(Number(rawPrefs.onboarding_version))
-        ? Math.max(Number(prev.onboarding_version || 0), Number(rawPrefs.onboarding_version))
-        : Number(prev.onboarding_version || 0),
-      route_line_mode: routeMode,
-      ...(prefLayer ? { map_layer_mode: prefLayer } : {}),
-    };
-    if (nextPrefs.dismissed_hints.includes("drag_tilt_hint")) {
-      safeStorageSet("mc_ge_orbit_hint_dismissed_v1", "1");
-    } else if (resetHints) {
-      safeStorageRemove("mc_ge_orbit_hint_dismissed_v1");
-    }
-    this.set(
-      {
-        ui_prefs: nextPrefs,
-        config: { ...this._state.config, route_line_mode: routeMode, ...(prefLayer ? { map_layer_mode: prefLayer } : {}) },
-        ...(prefLayer ? { mapLayerMode: prefLayer } : {}),
-      },
-      reason
-    );
+    const partial = !["ui_prefs_sse", "ui_prefs_boot", "ui_prefs_confirmed"].includes(reason);
+    const ui_prefs = mergeUiPrefs(this._state.ui_prefs, rawPrefs, { partial });
+    mirrorHints(ui_prefs);
+    const config = { ...this._state.config, route_line_mode: ui_prefs.route_line_mode };
+    const layer = "map_layer_mode" in rawPrefs && ui_prefs.map_layer_mode;
+    if (layer) config.map_layer_mode = layer;
+    this.set({ ui_prefs, config, ...(layer ? { mapLayerMode: layer } : {}) }, reason);
   }
 
   isHintDismissed(hintId = "drag_tilt_hint") {
@@ -615,46 +589,81 @@ class StateStore {
 
   setScope(scope) {
     const norm = String(scope || "").trim().toLowerCase() === "group" ? "group" : "private";
-    if (norm === "group") {
-      this.set(
-        {
-          scope: "group",
-          user_live_context: null,
-          user_home: null,
-          resolvedUserAvatarSrc: "",
-          last_dream: null,
-          spatial_activity: null,
-          reality_care: null,
-          scene_snapshot: sanitizeSnapshotForGroup(this._state.scene_snapshot),
-        },
-        "scope_change"
-      );
-    } else {
-      this.set({ scope: "private" }, "scope_change");
-    }
+    if (norm === this._state.scope) return;
+    this.clearSession(norm);
+  }
+
+  clearDeviceLocation(pending = true) {
+    const { scene_snapshot: snap, user_home: home } = this._state;
+    const base = pending ? null : home?.home_base || null;
+    this.set({
+      deviceSyncPending: pending, user_live_context: null, user_device_context: null,
+      user_home: base, user_travel_state: null, user_trip_plan: null,
+      scene_snapshot: snap && { ...snap, user_live_context: null, user_home: base, distance_arc: null },
+    }, "user_device_update");
+  }
+
+  clearSession(scope = this._state.scope) {
+    selectStorageScope("", true);
+    this.set({
+      ...this._defaults, scope, authEpoch: (this._state.authEpoch || 0) + 1, client_scope: "",
+      world_revision: "", world_edit_version: 0, edit_version: 0, media_version: 0, itinerary_version: 0,
+      providerCatalog: null, inspectedMemories: [], companion_permissions: null, role_activities: [],
+      deviceSyncPending: false, user_device_context: null, spatial_activity: null,
+      companion_snapshot: null, user_home: null, user_travel_state: null, user_trip_plan: null,
+      liveCottageTheme: null, initialTheme: null, world_map_image_url: "",
+      renderTier: this._state.renderTier, requestedRenderTier: this._state.requestedRenderTier,
+    }, "scope_change");
+  }
+
+  accepts(data) {
+    if (!data || typeof data !== "object") return false;
+    const { role_id, world_id, scope } = this.target;
+    if (data.scope && data.scope !== scope) return false;
+    if ("client_scope" in data && String(data.client_scope || "") !== this._state.client_scope) return false;
+    return [data, data.world, data.presence, data.scene_snapshot, data.indoor_space].every(row =>
+      !row || ((!row.world_id || !world_id || row.world_id === world_id) &&
+        (!row.role_id || !role_id || row.role_id === role_id)));
   }
 
   applyBootstrap(data) {
     if (!data || typeof data !== "object") return;
+    if (data.scope && data.scope !== this._state.scope) return false;
     const isGroup = this._state.scope === "group";
     const world = data.world || this._state.world;
-    const places = Array.isArray(data.places) ? data.places : this._state.places;
-    const edges = Array.isArray(data.edges) ? data.edges : this._state.edges;
+    if ([data.presence, data.scene_snapshot].some(record => record &&
+        ((world?.world_id && record.world_id && record.world_id !== world.world_id) ||
+         (world?.role_id && record.role_id && record.role_id !== world.role_id)))) return false;
+    const previous = this._state;
+    const client = isGroup ? "" : String(data.client_scope || "");
+    const userChanged = client !== (previous.client_scope || "") || world?.role_id !== previous.world?.role_id;
+    const changed = userChanged || world?.world_id !== previous.world?.world_id;
+    selectStorageScope(client, changed);
+    const prior = changed ? this._defaults : previous;
+    const authEpoch = (previous.authEpoch || 0) + Number(userChanged);
+    const reset = changed ? {
+      ...this._defaults, scope: previous.scope, renderTier: previous.renderTier, requestedRenderTier: previous.requestedRenderTier,
+      workshopOpen: !userChanged && previous.workshopOpen, providerCatalog: null, inspectedMemories: [],
+      virtualWorldEditorOpen: false, liveCottageTheme: null, art_jobs: [], activeArtJobs: [], selectedPlaceId: null,
+      companion_snapshot: null, world_map_image_url: "", placeLogsOverride: null, user_travel_state: null,
+    } : {};
+    const places = Array.isArray(data.places) ? data.places : prior.places;
+    const edges = Array.isArray(data.edges) ? data.edges : prior.edges;
     const indoor_spaces = Array.isArray(data.indoor_spaces)
       ? data.indoor_spaces
-      : this._state.indoor_spaces;
-    const rawPresence = data.presence || this._state.presence;
+      : prior.indoor_spaces;
+    const rawPresence = data.presence || prior.presence;
     const presence =
       isGroup && rawPresence
         ? { ...rawPresence, co_present: false, presence_mode: "observing" }
         : rawPresence;
-    const rawSnapshot = data.scene_snapshot || this._state.scene_snapshot;
+    const rawSnapshot = data.scene_snapshot || prior.scene_snapshot;
     const scene_snapshot = isGroup ? sanitizeSnapshotForGroup(rawSnapshot) : rawSnapshot;
     const config = {
-      ...this._state.config,
+      ...prior.config,
       ...(data.config || {}),
     };
-    const isInitialBootstrap = Boolean(this._state.isLoading);
+    const isInitialBootstrap = Boolean(previous.isLoading);
     const urlThemeOverride =
       typeof window !== "undefined" ? readThemeFromSearch(window.location?.search || "") : null;
     if (urlThemeOverride && isInitialBootstrap) {
@@ -678,8 +687,8 @@ class StateStore {
       defaultMapStyle: defaultStyle,
       configLayerMode: config.map_layer_mode,
     });
-    let nextSubView = this._state.mapSubView;
-    let nextLayerMode = this._state.mapLayerMode || "vector3d";
+    let nextSubView = prior.mapSubView;
+    let nextLayerMode = prior.mapLayerMode || "vector3d";
     if (world?.mode === "custom") {
       nextSubView = nextSubView === "indoor" ? "indoor" : "custom";
     } else if (isInitialBootstrap) {
@@ -698,37 +707,54 @@ class StateStore {
       indoor_spaces[0]?.space_id ||
       null;
 
-    const recentMessages = Array.isArray(scene_snapshot?.recent_messages)
-      ? scene_snapshot.recent_messages
-      : this._state.chatMessages;
+    const recentMessages = Array.isArray(scene_snapshot?.recent_messages) ? scene_snapshot.recent_messages : [];
+    const ui_prefs = mergeUiPrefs({ ...prior.ui_prefs, route_line_mode: config.route_line_mode }, data.ui_prefs || {});
+    config.route_line_mode = ui_prefs.route_line_mode;
+    if (ui_prefs.map_layer_mode) config.map_layer_mode = ui_prefs.map_layer_mode;
+    mirrorHints(ui_prefs);
+    const keepView = !changed && previous.activeView === "indoor" &&
+      indoor_spaces.some(space => space.space_id === previous.activeIndoorSpaceId);
+    const cachedBrand = cachedPicture(BRAND_ICON_CACHE_KEY, data.brand_icon?.etag);
 
     this.set(
       {
-        world,
-        worlds: Array.isArray(data.worlds) ? data.worlds : this._state.worlds,
-        presets: Array.isArray(data.presets) ? data.presets : this._state.presets,
+        ...reset, authEpoch, client_scope: client, world,
+        world_revision: data.world_revision ?? "",
+        revision: data.revision, server_boot_id: data.server_boot_id, latest_sse_seq: data.latest_sse_seq ?? 0,
+        role_activities: isGroup ? [] : data.role_activities || [],
+        world_edit_version: data.world_edit_version ?? 0,
+        initialTheme: isInitialBootstrap ? urlThemeOverride : null,
+        liveCottageTheme: null,
+        transfer_version: data.transfer_version ?? 0,
+        edit_version: data.edit_version ?? 0,
+        media_version: data.media_version ?? 0,
+        itinerary_version: data.itinerary_version ?? 0,
+        companion_permissions: isGroup ? null : data.companion_permissions ?? null,
+        worlds: Array.isArray(data.worlds) ? data.worlds : prior.worlds,
+        presets: Array.isArray(data.presets) ? data.presets : prior.presets,
         places,
-        wishlist: isGroup ? [] : (Array.isArray(data.wishlist) ? data.wishlist : this._state.wishlist),
+        wishlist: isGroup ? [] : (Array.isArray(data.wishlist) ? data.wishlist : prior.wishlist),
         edges,
         indoor_spaces,
         presence,
         scene_snapshot,
-        timeline: normalizeTimelinePayload(data.timeline, this._state.timeline),
-        ...(Number.isFinite(Number(data.standalone_port)) ? { standalone_port: Number(data.standalone_port) } : {}),
-        ...(typeof data.standalone_enabled === "boolean" ? { standalone_enabled: data.standalone_enabled } : {}),
-        photo_pins: Array.isArray(data.photo_pins) ? data.photo_pins : this._state.photo_pins,
-        place_memories: Array.isArray(data.place_memories)
-          ? data.place_memories
-          : this._state.place_memories,
+        timeline: normalizeTimelinePayload(data.timeline, prior.timeline),
+        standalone_port: Number(data.standalone_port) || undefined,
+        standalone_enabled: data.standalone_enabled ?? data.config?.standalone_enabled,
+        standalone_available: (data.standalone_available ?? data.config?.standalone_available) === true,
+        dashboard_origin: data.dashboard_origin || "",
+        photo_pins: Array.isArray(data.photo_pins) ? data.photo_pins.filter(pin => !isGroup || pin.visibility === "public") : prior.photo_pins,
+        place_memories: !isGroup && Array.isArray(data.place_memories) ? data.place_memories : [],
         engine_status: {
-          ...this._state.engine_status,
+          ...prior.engine_status,
           ...(data.engine_status || {}),
         },
         quota: {
-          ...this._state.quota,
+          ...prior.quota,
           ...(data.quota || {}),
         },
         config,
+        deviceSyncPending: false,
         user_home: isGroup
           ? null
           : data.user_home || {
@@ -741,128 +767,36 @@ class StateStore {
             },
         user_live_context: isGroup
           ? null
-          : data.user_live_context ?? scene_snapshot?.user_live_context ?? null,
+          : "user_live_context" in data ? data.user_live_context : scene_snapshot?.user_live_context ?? null,
         companion_connected: Boolean(data.companion_connected),
-        daily_outfit: data.daily_outfit ?? scene_snapshot?.daily_outfit ?? this._state.daily_outfit ?? null,
-        body_clock: data.body_clock ?? scene_snapshot?.body_clock ?? this._state.body_clock ?? null,
-        cottage_room_sync: data.cottage_room_sync ?? scene_snapshot?.cottage_room_sync ?? this._state.cottage_room_sync ?? null,
-        last_dream: isGroup ? null : (data.last_dream ?? scene_snapshot?.last_dream ?? this._state.last_dream ?? null),
-        spatial_activity: isGroup ? null : (data.spatial_activity ?? scene_snapshot?.spatial_activity ?? this._state.spatial_activity ?? null),
-        reality_care: isGroup ? null : (data.reality_care ?? scene_snapshot?.reality_care ?? this._state.reality_care ?? null),
-        connected_role_profile: data.connected_role_profile ?? this._state.connected_role_profile,
+        daily_outfit: data.daily_outfit ?? scene_snapshot?.daily_outfit ?? prior.daily_outfit ?? null,
+        body_clock: data.body_clock ?? scene_snapshot?.body_clock ?? prior.body_clock ?? null,
+        cottage_room_sync: data.cottage_room_sync ?? scene_snapshot?.cottage_room_sync ?? prior.cottage_room_sync ?? null,
+        last_dream: isGroup ? null : (data.last_dream ?? scene_snapshot?.last_dream ?? prior.last_dream ?? null),
+        spatial_activity: isGroup ? null : ("spatial_activity" in data ? data.spatial_activity : scene_snapshot?.spatial_activity ?? null),
+        reality_care: isGroup ? null : (data.reality_care ?? scene_snapshot?.reality_care ?? prior.reality_care ?? null),
+        connected_role_profile: data.connected_role_profile ?? prior.connected_role_profile,
         private_chat_binding: isGroup
           ? null
-          : data.private_chat_binding ?? this._state.private_chat_binding,
-        ...(data.avatar
-          ? (() => {
-              const sameEtag = Boolean(data.avatar.etag && data.avatar.etag === this._state.avatar?.etag);
-              const nextResolved = data.avatar.has_image
-                ? data.avatar.data_url
-                  ? data.avatar.data_url
-                  : data.avatar.source === "custom_url"
-                  ? data.avatar.image_url || ""
-                  : sameEtag && this._state.resolvedAvatarSrc
-                  ? this._state.resolvedAvatarSrc
-                  : ""
-                : "";
-              const nextAvState = data.avatar.has_image
-                ? nextResolved
-                  ? "custom"
-                  : "loading"
-                : "default";
-              if (nextAvState === "custom" && nextResolved) {
-                persistAvatarCache({ state: "custom", src: nextResolved, etag: data.avatar.etag });
-              } else if (nextAvState === "default") {
-                persistAvatarCache({ state: "default", src: "", etag: "" });
-              }
-              return {
-                avatar: { ...this._state.avatar, ...data.avatar },
-                avatarState: nextAvState,
-                resolvedAvatarSrc: nextResolved,
-              };
-            })()
-          : {}),
-        tunnel: data.tunnel ?? this._state.tunnel,
-        brand_icon: data.brand_icon ? { ...this._state.brand_icon, ...data.brand_icon } : this._state.brand_icon,
-        scene_art: data.scene_art ?? scene_snapshot?.scene_art ?? this._state.scene_art,
+          : data.private_chat_binding ?? null,
+        ...("avatar" in data ? this._resolveAvatarPatch(data.avatar, {
+          prior, world, client, snapshot: scene_snapshot, bootstrap: true,
+        }) : {}),
+        tunnel: data.tunnel ?? prior.tunnel,
+        brand_icon: data.brand_icon ? { ...prior.brand_icon, ...data.brand_icon } : prior.brand_icon,
+        ...(cachedBrand && data.brand_icon?.custom ? { resolvedBrandIconSrc: cachedBrand, brandIconState: "custom" } : {}),
+        scene_art: isGroup ? null : data.scene_art ?? scene_snapshot?.scene_art ?? null,
+        art_jobs: isGroup ? [] : data.art_jobs || [],
+        ...(!data.scene_art?.has_art && !scene_snapshot?.scene_art?.has_art ? { resolvedSceneArtSrc: "" } : {}),
         capabilities:
           data.capabilities && typeof data.capabilities === "object"
-            ? { ...this._state.capabilities, ...data.capabilities }
-            : this._state.capabilities,
-        ...(() => {
-          if (isGroup) return { resolvedUserAvatarSrc: "" };
-          const rawMode = data.user_avatar_mode || data.user_avatar?.mode || config.user_avatar_mode || "auto_qq";
-          const uMode = ["auto_qq", "custom", "initials"].includes(rawMode) ? rawMode : "auto_qq";
-          const uUrl = String(data.user_avatar_url || data.user_avatar?.image_url || "").trim();
-          const uData = String(data.user_avatar?.data_url || "").trim();
-          const uEtag = String(data.user_avatar?.etag || "").trim();
-          const isBridgeEnv =
-            typeof window !== "undefined" && Boolean(window.AstrBotPluginView || window.AstrBotPluginPage);
-          const uObj = {
-            ...this._state.user_avatar,
-            ...(data.user_avatar && typeof data.user_avatar === "object" ? data.user_avatar : {}),
-            mode: uMode,
-            image_url: uUrl || this._state.user_avatar?.image_url || "",
-            ...(uData ? { data_url: uData } : {}),
-            ...(uEtag ? { etag: uEtag } : {}),
-          };
-          const safeUrl = isBridgeEnv && uUrl && !uUrl.startsWith("data:") ? "" : uUrl;
-          const nextUserSrc =
-            uMode === "initials" ? "" : uData || safeUrl || this._state.resolvedUserAvatarSrc || "";
-          return {
-            config: { ...config, user_avatar_mode: uMode },
-            user_avatar: uObj,
-            resolvedUserAvatarSrc: nextUserSrc,
-          };
-        })(),
-        ...(() => {
-          const incomingPrefs = data.ui_prefs && typeof data.ui_prefs === "object" ? data.ui_prefs : {};
-          const prevPrefs = this._state.ui_prefs || {};
-          const rawRouteMode = String(
-            incomingPrefs.route_line_mode || config.route_line_mode || prevPrefs.route_line_mode || "arc_3d"
-          ).trim();
-          const routeMode = ["arc_3d", "ground_xray", "hover_only"].includes(rawRouteMode) ? rawRouteMode : "arc_3d";
-          const hints = [
-            ...new Set(
-              [
-                ...(Array.isArray(prevPrefs.dismissed_hints) ? prevPrefs.dismissed_hints : []),
-                ...(Array.isArray(incomingPrefs.dismissed_hints) ? incomingPrefs.dismissed_hints : []),
-              ]
-                .map((h) => String(h || "").trim())
-                .filter(Boolean)
-            ),
-          ];
-          if (hints.includes("drag_tilt_hint")) safeStorageSet("mc_ge_orbit_hint_dismissed_v1", "1");
-          const bootPrefLayer = normalizeClientMapLayerMode(incomingPrefs.map_layer_mode ?? prevPrefs.map_layer_mode, null);
-          return {
-            config: {
-              ...config,
-              user_avatar_mode:
-                !isGroup
-                  ? (["auto_qq", "custom", "initials"].includes(
-                      data.user_avatar_mode || data.user_avatar?.mode || config.user_avatar_mode || "auto_qq"
-                    )
-                      ? data.user_avatar_mode || data.user_avatar?.mode || config.user_avatar_mode || "auto_qq"
-                      : "auto_qq")
-                  : config.user_avatar_mode,
-              route_line_mode: routeMode,
-              ...(bootPrefLayer ? { map_layer_mode: bootPrefLayer } : {}),
-            },
-            ui_prefs: {
-              dismissed_hints: hints,
-              onboarding_completed:
-                typeof incomingPrefs.onboarding_completed === "boolean"
-                  ? incomingPrefs.onboarding_completed
-                  : Boolean(prevPrefs.onboarding_completed),
-              onboarding_version: Number(incomingPrefs.onboarding_version ?? prevPrefs.onboarding_version ?? 0) || 0,
-              route_line_mode: routeMode,
-              ...(bootPrefLayer ? { map_layer_mode: bootPrefLayer } : {}),
-            },
-          };
-        })(),
-        ...(Array.isArray(data.memory_capsules)
-          ? { memory_capsules: isGroup ? [] : data.memory_capsules }
-          : {}),
+            ? { ...prior.capabilities, ...data.capabilities }
+            : prior.capabilities,
+        ...(isGroup ? { resolvedUserAvatarSrc: "" } :
+          userAvatarPatch(data, prior.user_avatar, config, world?.role_id, dashboard(), client)),
+        ui_prefs,
+        memory_capsules: !isGroup && Array.isArray(data.memory_capsules) ? data.memory_capsules : [],
+        inspectedMemories: [],
         ...(Array.isArray(data.album_entries)
           ? { album_entries: data.album_entries, albumLoaded: true }
           : Array.isArray(data.album)
@@ -870,37 +804,39 @@ class StateStore {
           : {}),
         mapLayerMode: nextLayerMode,
         mapSubView: nextSubView,
-        activeIndoorSpaceId,
-        activeIndoorFloorId: scene_snapshot?.floor_id || this._state.activeIndoorFloorId || null,
-        selectedRoomId: scene_snapshot?.room_id || presence?.room_id || this._state.selectedRoomId,
-        inspectedRoomId: this._state.inspectedRoomId || scene_snapshot?.room_id || presence?.room_id || null,
+        activeIndoorSpaceId: keepView ? previous.activeIndoorSpaceId : activeIndoorSpaceId,
+        activeIndoorFloorId: keepView ? previous.activeIndoorFloorId : scene_snapshot?.floor_id || null,
+        selectedRoomId: scene_snapshot?.room_id || presence?.room_id || prior.selectedRoomId,
+        inspectedRoomId: prior.inspectedRoomId || scene_snapshot?.room_id || presence?.room_id || null,
         chatMessages: isGroup ? [] : recentMessages,
         welcome_needed: Boolean(!isGroup && data.welcome_needed),
         isLoading: false,
       },
       "bootstrap"
     );
+    return true;
   }
 
   applyLivePatch(data, reason = "live") {
-    if (!data || typeof data !== "object") return;
+    if (!this.accepts(data)) return false;
     const isGroup = this._state.scope === "group";
     if (isGroup && reason === "user_device_update") return;
     const patch = {};
+    for (const key of ["revision", "server_boot_id", "latest_sse_seq", "world_revision", "role_activities", "companion_permissions"]) {
+      if (key in data && !(isGroup && ["role_activities", "companion_permissions"].includes(key))) patch[key] = data[key];
+    }
+    if (Array.isArray(data.edges)) patch.edges = data.edges;
+    if (Array.isArray(data.worlds)) patch.worlds = data.worlds;
     if (data.presence) {
       let nextP = isGroup
         ? { ...data.presence, co_present: false, presence_mode: "observing" }
         : data.presence;
       const prevP = this._state.presence;
       const prevTr = prevP?.transit || this._state.scene_snapshot?.transit;
-      const tpObj = data.transit_progress && typeof data.transit_progress === "object" ? data.transit_progress : null;
       if (prevP && !("transit" in nextP)) {
-        nextP = {
-          ...prevP,
-          ...nextP,
-          ...(prevTr && tpObj ? { transit: { ...prevTr, ...tpObj } } : {}),
-        };
-      } else if (nextP.transit && prevTr && !nextP.transit.waypoints && prevTr.waypoints && prevTr.edge_id === nextP.transit.edge_id) {
+        nextP = { ...prevP, ...nextP };
+      } else if (nextP.transit && prevTr && !nextP.transit.waypoints && prevTr.waypoints &&
+                 prevTr.edge_id === nextP.transit.edge_id && prevTr.journey_id === nextP.transit.journey_id) {
         nextP = { ...nextP, transit: { ...prevTr, ...nextP.transit } };
       }
       patch.presence = nextP;
@@ -909,6 +845,9 @@ class StateStore {
       const nextSnap = isGroup
         ? sanitizeSnapshotForGroup(data.scene_snapshot)
         : data.scene_snapshot;
+      if (nextSnap.place_id !== this._state.scene_snapshot?.place_id || nextSnap.room_id !== this._state.scene_snapshot?.room_id) {
+        patch.memory_capsules = patch.inspectedMemories = [];
+      }
       patch.scene_snapshot = nextSnap;
       if (isGroup) {
         patch.user_live_context = null;
@@ -916,16 +855,17 @@ class StateStore {
       } else if ("user_live_context" in nextSnap) {
         patch.user_live_context = nextSnap.user_live_context ?? null;
       }
-      if (!isGroup && Array.isArray(nextSnap.recent_messages) && nextSnap.recent_messages.length) {
+      if (!isGroup && Array.isArray(nextSnap.recent_messages)) {
         patch.chatMessages = nextSnap.recent_messages;
       }
-      if (nextSnap.indoor_space_id) {
+      const viewingLayout = this._state.activeView === "indoor" || this._state.workshopOpen;
+      if (!viewingLayout && nextSnap.indoor_space_id) {
         patch.activeIndoorSpaceId = nextSnap.indoor_space_id;
       }
       if (nextSnap.room_id) {
         patch.selectedRoomId = nextSnap.room_id;
       }
-      if (nextSnap.floor_id) {
+      if (!viewingLayout && nextSnap.floor_id) {
         patch.activeIndoorFloorId = nextSnap.floor_id;
       }
     } else if ((data.presence || data.transit_progress) && this._state.scene_snapshot) {
@@ -937,22 +877,25 @@ class StateStore {
         ? { progress: Number(data.transit_progress) }
         : null;
       const prevSnap = this._state.scene_snapshot;
-      const mergedTransit = p.transit
-        ? { ...(prevSnap.transit || {}), ...p.transit, ...(tp || {}) }
-        : tp
-        ? { ...(prevSnap.transit || {}), ...tp }
-        : prevSnap.transit;
-      const nextLat = Number.isFinite(Number(tp?.lat)) ? Number(tp.lat) : Number.isFinite(Number(p.current_lat)) ? Number(p.current_lat) : prevSnap.latitude;
-      const nextLng = Number.isFinite(Number(tp?.lng)) ? Number(tp.lng) : Number.isFinite(Number(p.current_lng)) ? Number(p.current_lng) : prevSnap.longitude;
+      const { transit: mergedTransit, point } = mergeTransitDelta(prevSnap, data.presence || {}, tp);
+      if (tp || patch.presence) {
+        patch.presence = {
+          ...(patch.presence || this._state.presence), transit: mergedTransit,
+          ...(point ? { current_lat: point.lat, current_lng: point.lng } : {}),
+        };
+      }
       const nextStatus = tp?.status || p.state || prevSnap.status;
       const mergedSnap = {
         ...prevSnap,
-        latitude: nextLat,
-        longitude: nextLng,
+        latitude: point?.lat ?? null,
+        longitude: point?.lng ?? null,
         status: isGroup && nextStatus === "co_present" ? "staying" : nextStatus,
         ...(p.activity !== undefined ? { activity: p.activity } : {}),
         ...(p.status_line !== undefined ? { status_line: p.status_line } : {}),
         ...(p.room_id !== undefined ? { room_id: p.room_id } : {}),
+        ...(p.queued_next_place_id !== undefined ? { queued_next_place_id: p.queued_next_place_id } : {}),
+        ...(p.queue_revision !== undefined ? { queue_revision: p.queue_revision } : {}),
+        ...(p.pending_arrival_prompt !== undefined ? { pending_arrival_prompt: p.pending_arrival_prompt } : {}),
         ...(mergedTransit !== undefined ? { transit: mergedTransit } : {}),
         ...(typeof p.co_present === "boolean" ? { co_present: isGroup ? false : p.co_present } : {}),
       };
@@ -961,7 +904,7 @@ class StateStore {
     if (!isGroup && "user_live_context" in data) {
       patch.user_live_context = data.user_live_context ?? null;
     }
-    if (!isGroup && data.user_home) {
+    if (!isGroup && "user_home" in data) {
       patch.user_home = data.user_home;
     }
     if (isGroup) {
@@ -986,76 +929,37 @@ class StateStore {
     if (!isGroup && "last_dream" in data) patch.last_dream = data.last_dream ?? null;
     if (!isGroup && "spatial_activity" in data) patch.spatial_activity = data.spatial_activity ?? null;
     if (!isGroup && "reality_care" in data) patch.reality_care = data.reality_care ?? null;
-    if (!isGroup && data.private_chat_binding) {
+    if (!isGroup && "private_chat_binding" in data) {
       patch.private_chat_binding = data.private_chat_binding;
     }
     if (data.world && typeof data.world === "object") {
       patch.world = { ...(this._state.world || {}), ...data.world };
     }
-    if (Array.isArray(data.indoor_spaces)) {
-      patch.indoor_spaces = data.indoor_spaces;
-    } else if (data.indoor_space && typeof data.indoor_space === "object") {
+    if (!isGroup && Array.isArray(data.indoor_spaces)) {
+      const current = new Map(this._state.indoor_spaces.map(space => [space.space_id, space]));
+      patch.indoor_spaces = data.indoor_spaces.map(space => {
+        const known = current.get(space.space_id);
+        return known && known.layout_rev > space.layout_rev ? known : space;
+      });
+    } else if (!isGroup && data.indoor_space && typeof data.indoor_space === "object") {
       const list = this._state.indoor_spaces || [];
       const exists = list.some((s) => s.space_id === data.indoor_space.space_id);
       patch.indoor_spaces = exists
-        ? list.map((s) => (s.space_id === data.indoor_space.space_id ? data.indoor_space : s))
+        ? list.map(s => s.space_id === data.indoor_space.space_id && !(s.layout_rev > data.indoor_space.layout_rev) ? data.indoor_space : s)
         : [data.indoor_space, ...list];
     }
     if (Array.isArray(data.places)) {
       patch.places = data.places;
-    }
-    if (data.avatar && typeof data.avatar === "object") {
-      const prevAv = this._state.avatar || {};
-      const sameEtag = Boolean(data.avatar.etag && data.avatar.etag === prevAv.etag);
-      patch.avatar = {
-        ...prevAv,
-        ...data.avatar,
-        data_url:
-          typeof data.avatar.data_url === "string"
-            ? data.avatar.data_url
-            : sameEtag
-            ? prevAv.data_url || ""
-            : "",
-      };
-      if (!data.avatar.has_image) {
-        patch.resolvedAvatarSrc = "";
-      } else if (patch.avatar.data_url) {
-        patch.resolvedAvatarSrc = patch.avatar.data_url;
-      } else if (data.avatar.source === "custom_url" && data.avatar.image_url) {
-        patch.resolvedAvatarSrc = data.avatar.image_url;
+      if (this._state.selectedPlaceId && !data.places.some(place => place.place_id === this._state.selectedPlaceId)) {
+        patch.selectedPlaceId = null;
       }
     }
-    if (!isGroup && ("user_avatar_mode" in data || "user_avatar_url" in data || data.user_avatar || data.config?.user_avatar_mode)) {
-      const prevU = this._state.user_avatar || {};
-      const incomingU = data.user_avatar && typeof data.user_avatar === "object" ? data.user_avatar : null;
-      const nextModeRaw =
-        data.user_avatar_mode || incomingU?.mode || data.config?.user_avatar_mode || prevU.mode || "auto_qq";
-      const nextMode = ["auto_qq", "custom", "initials"].includes(nextModeRaw) ? nextModeRaw : "auto_qq";
-      const incomingEtag = String(incomingU?.etag || "").trim();
-      const prevEtag = String(prevU.etag || "").trim();
-      const etagChanged = Boolean(incomingEtag && prevEtag && incomingEtag !== prevEtag);
-      const nextUrl = String(data.user_avatar_url ?? incomingU?.image_url ?? prevU.image_url ?? "").trim();
-      const incomingData = typeof incomingU?.data_url === "string" ? incomingU.data_url.trim() : "";
-      const hasImageFalse = incomingU?.has_image === false;
-      const preservedData = hasImageFalse ? "" : incomingData || (!etagChanged ? String(prevU.data_url || "").trim() : "");
-      const isBridgeEnv =
-        typeof window !== "undefined" && Boolean(window.AstrBotPluginView || window.AstrBotPluginPage);
-      const prevResolved = String(this._state.resolvedUserAvatarSrc || "").trim();
-      const isRelApi = Boolean(nextUrl && !nextUrl.startsWith("data:") && !/^https?:\/\//i.test(nextUrl));
-      const safeUrl =
-        hasImageFalse || (isBridgeEnv && nextUrl && !nextUrl.startsWith("data:")) || (prevResolved.startsWith("data:image/") && isRelApi)
-          ? ""
-          : nextUrl;
-      patch.user_avatar = {
-        ...prevU,
-        ...(incomingU || {}),
-        mode: nextMode,
-        image_url: nextUrl,
-        ...(preservedData ? { data_url: preservedData } : hasImageFalse || etagChanged ? { data_url: "" } : {}),
-      };
-      patch.config = { ...(patch.config || this._state.config), user_avatar_mode: nextMode };
-      patch.resolvedUserAvatarSrc =
-        nextMode === "initials" || hasImageFalse ? "" : preservedData || safeUrl || prevResolved || "";
+    if ("avatar" in data) {
+      Object.assign(patch, this._resolveAvatarPatch(data.avatar, { snapshot: patch.scene_snapshot || this._state.scene_snapshot }));
+    }
+    if (!isGroup && ("user_avatar_mode" in data || "user_avatar_url" in data || "user_avatar" in data || data.config?.user_avatar_mode)) {
+      Object.assign(patch, userAvatarPatch(data, this._state.user_avatar, patch.config || this._state.config,
+        this.target.role_id, dashboard(), this._state.client_scope || ""));
     }
     if (Array.isArray(data.album_entries)) {
       patch.album_entries = data.album_entries;
@@ -1068,42 +972,20 @@ class StateStore {
       patch.memory_capsules = isGroup ? [] : data.memory_capsules;
     }
     if (data.ui_prefs && typeof data.ui_prefs === "object") {
-      const prevP = this._state.ui_prefs || {};
-      const rm = String(data.ui_prefs.route_line_mode || prevP.route_line_mode || "arc_3d").trim();
-      const validRm = ["arc_3d", "ground_xray", "hover_only"].includes(rm) ? rm : "arc_3d";
-      const mergedHints = [
-        ...new Set(
-          [
-            ...(Array.isArray(prevP.dismissed_hints) ? prevP.dismissed_hints : []),
-            ...(Array.isArray(data.ui_prefs.dismissed_hints) ? data.ui_prefs.dismissed_hints : []),
-          ].filter(Boolean)
-        ),
-      ];
-      const incomingLayer = normalizeClientMapLayerMode(data.ui_prefs.map_layer_mode, null);
-      const nextMapLayer = incomingLayer || normalizeClientMapLayerMode(prevP.map_layer_mode, null);
-      patch.ui_prefs = {
-        dismissed_hints: mergedHints,
-        onboarding_completed:
-          typeof data.ui_prefs.onboarding_completed === "boolean"
-            ? data.ui_prefs.onboarding_completed
-            : Boolean(prevP.onboarding_completed),
-        onboarding_version: Number(data.ui_prefs.onboarding_version ?? prevP.onboarding_version ?? 0) || 0,
-        route_line_mode: validRm,
-        ...(nextMapLayer ? { map_layer_mode: nextMapLayer } : {}),
-      };
-      patch.config = { ...(patch.config || this._state.config), route_line_mode: validRm, ...(nextMapLayer ? { map_layer_mode: nextMapLayer } : {}) };
-      if (incomingLayer) patch.mapLayerMode = incomingLayer;
+      const prefs = patch.ui_prefs = mergeUiPrefs(this._state.ui_prefs, data.ui_prefs);
+      mirrorHints(prefs);
+      patch.config = { ...(patch.config || this._state.config), route_line_mode: prefs.route_line_mode };
+      if (prefs.map_layer_mode && "map_layer_mode" in data.ui_prefs) {
+        patch.mapLayerMode = patch.config.map_layer_mode = prefs.map_layer_mode;
+      }
     }
     this.set(patch, reason);
+    return true;
   }
 
   // ==================== 单一真相源选择器 ====================
 
-  getTheme() {
-    return normalizeTheme(
-      this._state.config?.ui_theme || this._state.world?.theme_id || "muji_paper"
-    );
-  }
+  getTheme() { return displayTheme(this._state); }
 
   getPlaceById(placeId) {
     if (!placeId) return null;
@@ -1129,27 +1011,10 @@ class StateStore {
   }
 
   getActiveIndoorSpace() {
-    const snap = this._state.scene_snapshot;
-    if (this._state.activeIndoorSpaceId) {
-      const byId = this._state.indoor_spaces.find(
-        (s) => s.space_id === this._state.activeIndoorSpaceId
-      );
-      if (byId) return byId;
-    }
-    if (snap?.indoor_space_id) {
-      const bySnap = this._state.indoor_spaces.find(
-        (s) => s.space_id === snap.indoor_space_id
-      );
-      if (bySnap) return bySnap;
-    }
-    const cur = this.getCurrentPlace();
-    if (cur?.indoor_space_id) {
-      const byCur = this._state.indoor_spaces.find(
-        (s) => s.space_id === cur.indoor_space_id
-      );
-      if (byCur) return byCur;
-    }
-    return this._state.indoor_spaces[0] || null;
+    const { indoor_spaces, activeIndoorSpaceId, scene_snapshot } = this._state;
+    const find = (id) => id && indoor_spaces.find(s => s.space_id === id);
+    return find(activeIndoorSpaceId) || find(scene_snapshot?.indoor_space_id)
+      || find(this.getCurrentPlace()?.indoor_space_id) || indoor_spaces[0] || null;
   }
 
   /**

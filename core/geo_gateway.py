@@ -42,7 +42,6 @@ from .proxy_config import (
     validate_photorealistic_3d_config,
 )
 from .storage import MapStorage
-from .style_optimizer import consolidate_transportation_layers
 from .tile_cache import (
     DEFAULT_DISK_CACHE_MAX_MB,
     MAX_DISK_CACHE_CAP_MB,
@@ -51,10 +50,6 @@ from .tile_cache import (
     assert_tos_cacheable,
 )
 from .world_models import PlaceNode
-
-OPENFREEMAP_LIBERTY_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
-OPENFREEMAP_DARK_STYLE_URL = "https://tiles.openfreemap.org/styles/dark"
-OPENFREEMAP_BRIGHT_STYLE_URL = "https://tiles.openfreemap.org/styles/bright"
 
 PHOTOREALISTIC_3D_SETUP_STEPS: tuple[dict[str, str], ...] = (
     {
@@ -601,7 +596,6 @@ class GeoGateway:
             max(8, int(self.config.get("tile_cache_max_mb", DEFAULT_DISK_CACHE_MAX_MB))),
         )
         self.disk_cache = DiskMemoryTileCache(cache_dir, max_disk_mb=max_disk_mb)
-        self._active_openfreemap_tile_template: str = ""
         self._inflight: dict[str, asyncio.Future[tuple[bytes, str]]] = {}
         self._search_cache: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
         self._wiki_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
@@ -1190,11 +1184,8 @@ class GeoGateway:
         - Enforces per-provider cooldown & 10s sliding window rate limit.
         """
         raw_provider = str(provider or "").strip()
-        low_provider = raw_provider.lower()
-        if low_provider in ("openfreemap_vector", "vector3d"):
-            return self._schedule_openfreemap_vector_prefetch(
-                z, x, y, wait_for_completion=wait_for_completion
-            )
+        if raw_provider.lower() == "vector3d":
+            raw_provider = "osm"
         if raw_provider == "terrain":
             raw_provider = "aws_terrarium"
         elif raw_provider == "esri_imagery":
@@ -1319,135 +1310,6 @@ class GeoGateway:
                 pass
         return summary
 
-    def _schedule_openfreemap_vector_prefetch(
-        self,
-        z: int,
-        x: int,
-        y: int,
-        *,
-        wait_for_completion: bool = False,
-    ) -> dict[str, Any] | Awaitable[dict[str, Any]]:
-        """Rate-limited 1-ring neighborhood `.pbf` prefetch for OpenFreeMap vector3d/night tiles."""
-        zi, xi, yi = int(z), int(x), int(y)
-        if zi < 0 or zi > 20 or xi < 0 or yi < 0 or xi >= (1 << zi) or yi >= (1 << zi):
-            raise ValueError(f"Tile coordinates out of range: z={zi}, x={xi}, y={yi}")
-        template = str(self._active_openfreemap_tile_template or "").strip()
-        if not template or "{z}" not in template or "{x}" not in template or "{y}" not in template:
-            res_skip: dict[str, Any] = {
-                "ok": True,
-                "provider": "openfreemap_vector",
-                "z": zi,
-                "x": xi,
-                "y": yi,
-                "scheduled": 0,
-                "prefetched": 0,
-                "already_cached": 0,
-                "neighbors_checked": 0,
-                "skipped": True,
-                "reason": "no_active_template",
-                "rate_limited": False,
-                "persist_disk": True,
-            }
-            if wait_for_completion:
-                async def _noop_skip() -> dict[str, Any]:
-                    return res_skip
-                return _noop_skip()
-            return res_skip
-
-        # OpenFreeMap vector tiles clamp at maxzoom=14; overzoomed z15..18 map cleanly to their z14 parent tile.
-        eff_z = min(zi, 14)
-        shift = zi - eff_z
-        eff_x = xi >> shift
-        eff_y = yi >> shift
-        neighbors = self.compute_neighbor_tiles(
-            eff_z, eff_x, eff_y, max_z=14, max_neighbors=self._prefetch_max_neighbors
-        )
-
-        now = time.monotonic()
-        self._prefetch_window_hits = [ts for ts in self._prefetch_window_hits if (now - ts) < 10.0]
-        last_src = self._prefetch_last_by_source.get("openfreemap_vector", -1e9)
-        if (
-            (now - last_src) < self._prefetch_min_interval_sec
-            or len(self._prefetch_window_hits) >= self._prefetch_max_per_10s
-        ):
-            res_rl: dict[str, Any] = {
-                "ok": True,
-                "provider": "openfreemap_vector",
-                "z": eff_z,
-                "x": eff_x,
-                "y": eff_y,
-                "scheduled": 0,
-                "prefetched": 0,
-                "already_cached": 0,
-                "neighbors_checked": len(neighbors),
-                "rate_limited": True,
-                "persist_disk": True,
-            }
-            if wait_for_completion:
-                async def _noop_rl() -> dict[str, Any]:
-                    return res_rl
-                return _noop_rl()
-            return res_rl
-
-        to_fetch_urls: list[str] = []
-        already_cached = 0
-        for nz, nx, ny in neighbors:
-            u = template.replace("{z}", str(nz)).replace("{x}", str(nx)).replace("{y}", str(ny))
-            if self.disk_cache.get_mem(f"proxy:{u}") is not None:
-                already_cached += 1
-                continue
-            to_fetch_urls.append(u)
-
-        self._prefetch_last_by_source["openfreemap_vector"] = now
-        self._prefetch_window_hits.append(now)
-
-        summary: dict[str, Any] = {
-            "ok": True,
-            "provider": "openfreemap_vector",
-            "z": eff_z,
-            "x": eff_x,
-            "y": eff_y,
-            "scheduled": len(to_fetch_urls),
-            "prefetched": len(to_fetch_urls),
-            "already_cached": already_cached,
-            "neighbors_checked": len(neighbors),
-            "rate_limited": False,
-            "persist_disk": True,
-        }
-
-        async def _warm_vec_batch() -> dict[str, Any]:
-            if not to_fetch_urls:
-                return summary
-            sem = asyncio.Semaphore(4)
-            warmed = 0
-
-            async def _warm_one(url: str) -> None:
-                nonlocal warmed
-                async with sem:
-                    try:
-                        await self.fetch_allowlisted_proxy_url(url)
-                        warmed += 1
-                    except Exception:
-                        pass
-
-            await asyncio.gather(*(_warm_one(u) for u in to_fetch_urls))
-            return {**summary, "prefetched": warmed}
-
-        if wait_for_completion:
-            return _warm_vec_batch()
-        if to_fetch_urls:
-            try:
-                loop = asyncio.get_running_loop()
-                task: asyncio.Task[Any] = loop.create_task(
-                    _warm_vec_batch(),
-                    name=f"map_prefetch_ofm_{eff_z}_{eff_x}_{eff_y}",
-                )
-                self._prefetch_tasks.add(task)
-                task.add_done_callback(self._prefetch_tasks.discard)
-            except RuntimeError:
-                pass
-        return summary
-
     async def shutdown_prefetch(self) -> None:
         """Cancel any in-flight background tile prefetch tasks and flush pending disk writes cleanly."""
         tasks = list(self._prefetch_tasks)
@@ -1532,7 +1394,6 @@ class GeoGateway:
             parsed_clean = urlparse(clean_url)
             low_u = clean_url.lower()
             host = (parsed_clean.hostname or "").lower()
-            clean_path = (parsed_clean.path or "").rstrip("/").lower()
             is_esri = host.endswith("arcgisonline.com")
             is_ephemeral = (
                 is_esri
@@ -1541,18 +1402,7 @@ class GeoGateway:
                 or ("gibs.earthdata.nasa.gov" in host and ("imerg_" in low_u or "modis_" in low_u))
             )
             is_wiki = host.endswith("wikipedia.org") or host.endswith("wikimedia.org")
-            is_planet_tilejson = host == "tiles.openfreemap.org" and clean_path in ("/planet", "/backup_planet")
-            # Immutable versioned sprite JSON/PNGs (e.g. /sprites/ofm_f384/ofm.json) stay cached 7 days,
-            # preventing 30-min JSON expiry skew against 7-day PNG cache!
-            is_meta = (
-                not is_sprite_asset
-                and (
-                    is_planet_tilejson
-                    or clean_url.endswith("/liberty")
-                    or clean_url.endswith(".json")
-                    or "/styles/" in clean_url
-                )
-            )
+            is_meta = not is_sprite_asset and (clean_url.endswith(".json") or "/styles/" in clean_url)
             if is_esri:
                 ttl = 1800
             elif is_ephemeral:
@@ -2156,349 +2006,35 @@ class GeoGateway:
             "layers": layers,
         }
 
-    def _enhance_openfreemap_style(
-        self,
-        raw_style: dict[str, Any],
-        *,
-        theme_id: str,
-        tile_base_url: str,
-        resolved_sources: dict[str, dict[str, Any]] | None = None,
-        style_mode: str = "vector3d",
-    ) -> dict[str, Any]:
-        """Rewrite OpenFreeMap style (Liberty/Dark/Bright) for local cached proxy, 3D Globe, Terrarium DEM, NASA Night & 3D buildings."""
-        eff_theme = resolve_tile_theme_id(theme_id)
-        tokens = THEME_STYLE_TOKENS.get(eff_theme, THEME_STYLE_TOKENS["muji_paper"])
-        is_night = style_mode == "night"
-        is_classic = style_mode == "classic"
-        style = copy.deepcopy(raw_style)
-        style["projection"] = {"type": "globe"}
-        style["sky"] = self._build_sky_config(theme_id, satellite=False, night=is_night)
-        style["light"] = {
-            "anchor": "viewport",
-            "color": "#a8c7fa" if (is_night or eff_theme == "starlight_blueprint") else "#f7f1e6",
-            "intensity": 0.28 if is_night else 0.32,
-            "position": [1.2, 210, 42],
-        }
-
-        # Rewrite top-level sprite & glyphs through our SSRF-safe cached proxy
-        if isinstance(style.get("sprite"), str) and style["sprite"].startswith("https://"):
-            style["sprite"] = self._proxy_url_for(style["sprite"], tile_base_url)
-        elif isinstance(style.get("sprite"), list):
-            for entry in style["sprite"]:
-                if isinstance(entry, dict) and isinstance(entry.get("url"), str) and entry["url"].startswith("https://"):
-                    entry["url"] = self._proxy_url_for(entry["url"], tile_base_url)
-        if isinstance(style.get("glyphs"), str) and style["glyphs"].startswith("https://"):
-            style["glyphs"] = self._proxy_url_for(style["glyphs"], tile_base_url)
-
-        # Rewrite vector sources + inline TileJSON tiles + clamp maxzoom=14 for razor-sharp overzoom!
-        sources = style.get("sources")
-        if not isinstance(sources, dict):
-            sources = {}
-            style["sources"] = sources
-        vector_source_id = "openmaptiles"
-        for src_id, src_def in list(sources.items()):
-            if not isinstance(src_def, dict):
-                continue
-            if src_def.get("type") == "vector":
-                vector_source_id = src_id
-            if resolved_sources and src_id in resolved_sources:
-                tilejson = resolved_sources[src_id]
-                merged = {k: v for k, v in src_def.items() if k != "url"}
-                if isinstance(tilejson.get("tiles"), list):
-                    for raw_u in tilejson["tiles"]:
-                        if (
-                            isinstance(raw_u, str)
-                            and raw_u.startswith("https://tiles.openfreemap.org/")
-                            and "{z}" in raw_u
-                            and raw_u.lower().endswith(".pbf")
-                        ):
-                            self._active_openfreemap_tile_template = raw_u
-                            break
-                    merged["tiles"] = [
-                        self._proxy_url_for(u, tile_base_url) for u in tilejson["tiles"] if isinstance(u, str)
-                    ]
-                if tilejson.get("attribution"):
-                    merged["attribution"] = tilejson["attribution"]
-                if isinstance(tilejson.get("bounds"), list):
-                    merged["bounds"] = tilejson["bounds"]
-                merged["minzoom"] = int(tilejson.get("minzoom", merged.get("minzoom", 0)))
-                merged["maxzoom"] = min(14, int(tilejson.get("maxzoom", merged.get("maxzoom", 14))))
-                sources[src_id] = merged
-            else:
-                if isinstance(src_def.get("url"), str) and src_def["url"].startswith("https://"):
-                    src_def["url"] = self._proxy_url_for(src_def["url"], tile_base_url)
-                if isinstance(src_def.get("tiles"), list):
-                    for raw_u in src_def["tiles"]:
-                        if (
-                            isinstance(raw_u, str)
-                            and raw_u.startswith("https://tiles.openfreemap.org/")
-                            and "{z}" in raw_u
-                            and raw_u.lower().endswith(".pbf")
-                        ):
-                            self._active_openfreemap_tile_template = raw_u
-                            break
-                    src_def["tiles"] = [
-                        self._proxy_url_for(u, tile_base_url) for u in src_def["tiles"] if isinstance(u, str)
-                    ]
-                if src_def.get("type") == "vector":
-                    src_def["maxzoom"] = min(14, int(src_def.get("maxzoom", 14)))
-
-        # Attach FREE AWS Terrarium 3D terrain & hillshade DEM sources
-        sources.update(self._build_terrain_dem_sources(tile_base_url))
-
-        layers = style.get("layers")
-        if not isinstance(layers, list):
-            layers = []
-            style["layers"] = layers
-
-        # For Night mode: layer real NASA VIIRS Black Marble city lights (z0-z8) smoothly over OpenFreeMap Dark vector cartography (z8-z19)
-        if is_night:
-            sources["nasa-black-marble"] = {
-                "type": "raster",
-                "tiles": [self._tile_template_for("nasa_black_marble", tile_base_url)],
-                "tileSize": 256,
-                "minzoom": 0,
-                "maxzoom": 8,
-                "attribution": ALLOWED_OPEN_TILE_SOURCES["nasa_black_marble"]["attribution"],
-            }
-            bm_insert_idx = next(
-                (i for i, lyr in enumerate(layers) if isinstance(lyr, dict) and lyr.get("type") == "symbol"),
-                len(layers),
-            )
-            layers.insert(
-                bm_insert_idx,
-                {
-                    "id": "nasa-black-marble-layer",
-                    "type": "raster",
-                    "source": "nasa-black-marble",
-                    "minzoom": 0,
-                    "maxzoom": 13,
-                    "paint": {
-                        "raster-fade-duration": 80,
-                        "raster-opacity": ["interpolate", ["linear"], ["zoom"], 0, 1.0, 7.0, 0.94, 9.2, 0.14, 11.5, 0.0],
-                        "raster-contrast": 0.12,
-                        "raster-brightness-max": 0.96,
-                    },
-                },
-            )
-
-        # Remove pale-white Natural Earth shaded raster overlay on vector3d so global view stays rich, crisp & never whitewashes!
-        if style_mode == "vector3d":
-            layers[:] = [
-                lyr for lyr in layers
-                if not (isinstance(lyr, dict) and str(lyr.get("id") or "").lower() in ("natural_earth", "ne2_shaded"))
-            ]
-            sources.pop("ne2_shaded", None)
-
-        # Insert subtle terrain hillshade above background/landcover and below roads/buildings (off by default on flat vector3d cities to keep streets crisp & save DEM bandwidth)
-        if not any(isinstance(lyr, dict) and lyr.get("id") == "world-terrain-hillshade" for lyr in layers):
-            insert_idx = min(2, len(layers))
-            for idx, lyr in enumerate(layers):
-                if isinstance(lyr, dict) and lyr.get("type") in ("line", "fill-extrusion", "symbol"):
-                    insert_idx = idx
-                    break
-            hs_layer = self._build_hillshade_layer(
-                exaggeration=0.15 if style_mode == "vector3d" else 0.18,
-                night=(is_night or theme_id == "starlight_blueprint"),
-            )
-            if style_mode == "vector3d":
-                hs_layer["minzoom"] = 6
-                hs_layer["maxzoom"] = 12
-            layers.insert(insert_idx, hs_layer)
-
-        bldg_paint = {
-            "fill-extrusion-color": [
-                "interpolate",
-                ["linear"],
-                ["coalesce", ["get", "render_height"], ["get", "height"], 12],
-                0,
-                "#182338" if is_night else tokens["building_base"],
-                25,
-                "#2a3f63" if is_night else tokens["building_mid"],
-                80,
-                "#4d6b99" if is_night else tokens["building_tall"],
-            ],
-            "fill-extrusion-height": [
-                "interpolate",
-                ["linear"],
-                ["zoom"],
-                13.5,
-                0,
-                14.5,
-                ["coalesce", ["get", "render_height"], ["get", "height"], 12],
-            ],
-            "fill-extrusion-base": [
-                "interpolate",
-                ["linear"],
-                ["zoom"],
-                13.5,
-                0,
-                14.5,
-                ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0],
-            ],
-            "fill-extrusion-opacity": 1.0,
-            "fill-extrusion-vertical-gradient": True,
-        }
-
-        has_extrusion = False
-        # Clean single-language Simplified Chinese label expression: prefers name:zh-Hans,
-        # and cleanly strips duplicate Traditional/regional suffixes after "/", ";", "／", or "；".
-        zh_text_field = [
-            "let",
-            "raw",
-            [
-                "coalesce",
-                ["get", "name:zh-Hans"],
-                ["get", "name:zh"],
-                ["get", "name_zh"],
-                ["get", "name:latin"],
-                ["get", "name"],
-                "",
-            ],
-            [
-                "let",
-                "s1",
-                [
-                    "case",
-                    [">=", ["index-of", "/", ["var", "raw"]], 0],
-                    ["slice", ["var", "raw"], 0, ["index-of", "/", ["var", "raw"]]],
-                    ["var", "raw"],
-                ],
-                [
-                    "let",
-                    "s2",
-                    [
-                        "case",
-                        [">=", ["index-of", ";", ["var", "s1"]], 0],
-                        ["slice", ["var", "s1"], 0, ["index-of", ";", ["var", "s1"]]],
-                        ["var", "s1"],
+    @staticmethod
+    def add_local_buildings(style, sources, theme_id):
+        """Add building geometry from mounted city archives to the street globe."""
+        if not sources:
+            return
+        tokens = THEME_STYLE_TOKENS.get(resolve_tile_theme_id(theme_id), THEME_STYLE_TOKENS["muji_paper"])
+        height = ["to-number", ["get", "render_height"], ["get", "height"], 12]
+        floor = ["to-number", ["get", "render_min_height"], ["get", "min_height"], 0]
+        for index, source in enumerate(sources):
+            key = f"local-city-{index}"
+            style["sources"][key] = source
+            style["layers"].append({
+                "id": f"{key}-building-3d",
+                "type": "fill-extrusion",
+                "source": key,
+                "source-layer": "building",
+                "minzoom": 13.5,
+                "filter": ["!=", ["get", "hide_3d"], True],
+                "paint": {
+                    "fill-extrusion-opacity": 1.0,
+                    "fill-extrusion-height": ["interpolate", ["linear"], ["zoom"], 13.5, 0, 14.5, height],
+                    "fill-extrusion-base": ["interpolate", ["linear"], ["zoom"], 13.5, 0, 14.5, floor],
+                    "fill-extrusion-color": [
+                        "interpolate", ["linear"], height,
+                        0, tokens["building_base"], 28, tokens["building_mid"], 85, tokens["building_tall"],
                     ],
-                    [
-                        "case",
-                        [">=", ["index-of", "；", ["var", "s2"]], 0],
-                        ["slice", ["var", "s2"], 0, ["index-of", "；", ["var", "s2"]]],
-                        [
-                            "case",
-                            [">=", ["index-of", "／", ["var", "s2"]], 0],
-                            ["slice", ["var", "s2"], 0, ["index-of", "／", ["var", "s2"]]],
-                            ["var", "s2"],
-                        ],
-                    ],
-                ],
-            ],
-        ]
-        for layer in layers:
-            if not isinstance(layer, dict):
-                continue
-            lid = str(layer.get("id") or "").lower()
-            ltype = layer.get("type")
-            if ltype == "fill-extrusion":
-                has_extrusion = True
-                layer["minzoom"] = max(float(layer.get("minzoom", 13.5)), 13.5)
-                layer["paint"] = {**(layer.get("paint") or {}), **bldg_paint}
-            elif ltype == "symbol":
-                layout = layer.get("layout")
-                if isinstance(layout, dict) and "text-field" in layout:
-                    tf_text = json.dumps(layout["text-field"], ensure_ascii=False)
-                    if "name" in tf_text:
-                        layout["text-field"] = zh_text_field
-            elif ltype == "background":
-                if is_night:
-                    layer["paint"] = {**(layer.get("paint") or {}), "background-color": "#060b16"}
-                elif theme_id == "starlight_blueprint":
-                    layer["paint"] = {**(layer.get("paint") or {}), "background-color": "#0d1626"}
-                elif style_mode == "vector3d":
-                    # Crisp parchment land tone for refined Google-Earth-grade cartographic contrast
-                    layer["paint"] = {**(layer.get("paint") or {}), "background-color": "#ebe6da"}
-            elif style_mode == "vector3d" and ltype == "fill" and "water" in lid and theme_id != "starlight_blueprint":
-                # Zoom-interpolated luminous cerulean ocean (#2b6cb0 -> #3b82c4 -> #6ca6d6)
-                paint = dict(layer.get("paint") or {})
-                if "fill-color" in paint:
-                    paint["fill-color"] = [
-                        "interpolate",
-                        ["linear"],
-                        ["zoom"],
-                        0,
-                        "#2b6cb0",
-                        4,
-                        "#3b82c4",
-                        10,
-                        "#6ca6d6",
-                    ]
-                    layer["paint"] = paint
-
-        if not has_extrusion and not is_classic:
-            label_idx = next(
-                (i for i, lyr in enumerate(layers) if isinstance(lyr, dict) and lyr.get("type") == "symbol"),
-                len(layers),
-            )
-            layers.insert(
-                label_idx,
-                {
-                    "id": "building-3d",
-                    "type": "fill-extrusion",
-                    "source": vector_source_id,
-                    "source-layer": "building",
-                    "minzoom": 13.5,
-                    "filter": ["!=", ["get", "hide_3d"], True],
-                    "paint": bldg_paint,
                 },
-            )
-
-        layers[:] = consolidate_transportation_layers(layers)
-
-        meta = dict(style.get("metadata") or {})
-        meta.update(
-            {
-                "mc_style_mode": style_mode,
-                "mc_max_zoom": 19.5 if style_mode == "vector3d" else 19.0,
-                "mc_source_maxzoom": 14,
-                "mc_has_3d_buildings": not is_classic,
-                "mc_has_terrain": True,
-                "mc_terrain_source": "world-terrain-dem",
-                "mc_terrain_exaggeration": 1.35,
-                "mc_has_labels_overlay": False,
-                "mc_labels_layers": [],
-                "mc_has_nasa_black_marble": is_night,
-            }
-        )
-        style["metadata"] = meta
-        return style
-
-    async def _resolve_openfreemap_variant(
-        self,
-        style_url: str,
-        *,
-        theme_id: str,
-        tile_base_url: str,
-        style_mode: str,
-    ) -> dict[str, Any]:
-        raw_bytes, _ctype = await self.fetch_allowlisted_proxy_url(style_url)
-        raw_style = json.loads(raw_bytes.decode("utf-8"))
-        if not isinstance(raw_style, dict) or not raw_style.get("version"):
-            raise ValueError("Invalid OpenFreeMap style document")
-
-        resolved_sources: dict[str, dict[str, Any]] = {}
-        for src_id, src_def in (raw_style.get("sources") or {}).items():
-            if not isinstance(src_def, dict):
-                continue
-            src_url = src_def.get("url")
-            if isinstance(src_url, str) and src_url.startswith("https://"):
-                try:
-                    tj_bytes, _ = await self.fetch_allowlisted_proxy_url(src_url)
-                    tj_doc = json.loads(tj_bytes.decode("utf-8"))
-                    if isinstance(tj_doc, dict) and isinstance(tj_doc.get("tiles"), list):
-                        resolved_sources[src_id] = tj_doc
-                except Exception as tj_exc:
-                    diagnostics.logger.debug("OpenFreeMap TileJSON inline skipped for %s: %s", src_id, tj_exc)
-
-        return self._enhance_openfreemap_style(
-            raw_style,
-            theme_id=theme_id,
-            tile_base_url=tile_base_url,
-            resolved_sources=resolved_sources,
-            style_mode=style_mode,
-        )
+            })
+        style["metadata"].update(mc_has_3d_buildings=True, mc_style_mode="vector3d")
 
     async def build_maplibre_style_resolved(
         self,
@@ -2507,54 +2043,13 @@ class GeoGateway:
         *,
         map_layer_mode: str = "vector3d",
     ) -> dict[str, Any]:
-        """Resolve flagship 3D Vector (OpenFreeMap Liberty), Zero-Key Night Globe (NASA VIIRS + OpenFreeMap Dark), Esri Satellite+Terrain, EOX Sentinel-2, or Classic."""
+        """Build the requested style locally without probing an external style server."""
         mode = (map_layer_mode or "vector3d").strip().lower()
-        if mode == "3d_buildings":
-            mode = "vector3d"
-        if mode in ("satellite", "sentinel2", "raster"):
-            return self.build_maplibre_style(theme_id=theme_id, tile_base_url=tile_base_url, map_layer_mode=mode)
-
-        if mode == "night":
-            try:
-                return await self._resolve_openfreemap_variant(
-                    OPENFREEMAP_DARK_STYLE_URL,
-                    theme_id=theme_id,
-                    tile_base_url=tile_base_url,
-                    style_mode="night",
-                )
-            except Exception as exc:
-                diagnostics.logger.debug("OpenFreeMap Dark unavailable (%s); falling back to NASA Black Marble + Esri Dark Gray", type(exc).__name__)
-                return self.build_maplibre_style(theme_id=theme_id, tile_base_url=tile_base_url, map_layer_mode="night")
-
-        if mode == "classic":
-            try:
-                return await self._resolve_openfreemap_variant(
-                    OPENFREEMAP_BRIGHT_STYLE_URL,
-                    theme_id=theme_id,
-                    tile_base_url=tile_base_url,
-                    style_mode="classic",
-                )
-            except Exception as exc:
-                diagnostics.logger.debug("OpenFreeMap Bright unavailable (%s); falling back to Esri Street Map", type(exc).__name__)
-                return self.build_maplibre_style(theme_id=theme_id, tile_base_url=tile_base_url, map_layer_mode="classic")
-
-        # Flagship vector3d: load & cache OpenFreeMap Liberty style + inline its TileJSON
-        try:
-            return await self._resolve_openfreemap_variant(
-                OPENFREEMAP_LIBERTY_STYLE_URL,
-                theme_id=theme_id,
-                tile_base_url=tile_base_url,
-                style_mode="vector3d",
-            )
-        except Exception as exc:
-            diagnostics.logger.debug("OpenFreeMap 3D vector style unavailable (%s); falling back to cached OSM raster", type(exc).__name__)
-            fallback = self.build_maplibre_style(
-                theme_id=theme_id,
-                tile_base_url=tile_base_url,
-                map_layer_mode="raster",
-            )
-            fallback.setdefault("metadata", {})["mc_style_mode"] = "raster_fallback"
-            return fallback
+        if mode in {"vector3d", "3d_buildings"}:
+            style = self.build_maplibre_style(theme_id, tile_base_url, map_layer_mode="raster")
+            style["metadata"]["mc_style_mode"] = "raster_fallback"
+            return style
+        return self.build_maplibre_style(theme_id, tile_base_url, map_layer_mode=mode)
 
     # --------------------------------------- Google 3D Session + 800 Hard Fuse
     def request_google_3d_session(

@@ -135,7 +135,7 @@ export function getStyleThumbSvg(mode = "vector3d", idPrefix = "") {
 
 /** 严格平衡的 2×2 底图样式网格（告别别扭的 2-1-2 拉伸行！） */
 export const LAYER_MODE_CARDS_2X2 = Object.freeze([
-  { id: "vector3d", label: "3D 建筑", sub: "立体街区" },
+  { id: "vector3d", label: "3D 建筑", sub: "本地街区" },
   { id: "satellite", label: "卫星实景", sub: "高清影像" },
   { id: "night", label: "实景夜景", sub: "星海夜幕" },
   { id: "sentinel2", label: "无云 S2", sub: "自然地貌" },

@@ -39,7 +39,6 @@ from .common import (
     _INLINE_PREVIEW_CACHE,
     _IMAGE_EXTS,
     _MARKER_NAME_RE,
-    _NSFW_TAG_RE,
     _SAFE_KEY_RE,
     _TERRAIN_PROMPT_HINTS,
     _UNSAFE_MARKUP_RE,
@@ -345,78 +344,7 @@ class SceneArtProvidersMixin:
                 pass
         return "", "astrbot_default"
 
-    def _get_nai_plugin_configured_model(self) -> str:
-        """Safely inspect installed nai_image plugin's active model name (secret-free)."""
-        nai_api = self._discover_nai_api()
-        if nai_api is None:
-            return ""
-
-        def _clean(val: Any) -> str:
-            s = str(val or "").strip()
-            return "" if not s or s == "未配置" else s
-
-        def _ordered_keys(mode: str, use_openai: Any) -> tuple[str, ...]:
-            m = mode.strip().lower()
-            if m == "openai" or use_openai is True:
-                return ("openai_api_model", "novelai_api_model", "openai_model", "model", "nai_model")
-            if m == "direct" or use_openai is False:
-                return ("model", "novelai_api_model", "openai_api_model", "openai_model", "nai_model")
-            return ("openai_api_model", "novelai_api_model", "openai_model", "model", "nai_model")
-
-        status_fn = getattr(nai_api, "status", None)
-        if callable(status_fn):
-            try:
-                st = status_fn()
-                if isinstance(st, Mapping):
-                    for k in ("default_model", "active_model", "effective_model"):
-                        val = _clean(st.get(k))
-                        if val:
-                            return val
-                    st_mode = str(st.get("call_mode") or st.get("api_mode") or "")
-                    st_use_openai = st.get("use_openai_api")
-                    for k in _ordered_keys(st_mode, st_use_openai):
-                        val = _clean(st.get(k))
-                        if val:
-                            return val
-            except Exception:
-                pass
-
-        plugin = getattr(nai_api, "_plugin", None)
-        targets = [plugin, nai_api] if plugin is not None else [nai_api]
-        for target in targets:
-            slot_fn = getattr(target, "_slot_model", None)
-            if callable(slot_fn):
-                try:
-                    slot_val = _clean(slot_fn())
-                    if slot_val:
-                        return slot_val
-                except Exception:
-                    pass
-            cfg = getattr(target, "config", None)
-            cfg_map = cfg if isinstance(cfg, Mapping) else {}
-            raw_mode = str(
-                getattr(target, "call_mode", "")
-                or getattr(target, "api_mode", "")
-                or cfg_map.get("call_mode")
-                or cfg_map.get("api_mode")
-                or ""
-            )
-            use_openai = getattr(target, "use_openai_api", None)
-            if use_openai is None and "use_openai_api" in cfg_map:
-                use_openai = cfg_map.get("use_openai_api")
-            keys = _ordered_keys(raw_mode, use_openai)
-            for attr in keys:
-                val = _clean(getattr(target, attr, ""))
-                if val:
-                    return val
-            for k in keys:
-                val = _clean(cfg_map.get(k))
-                if val:
-                    return val
-
-        return ""
-
-    def _get_companion_image_backend_info(self, *, nai_default_model: str = "") -> tuple[str, str]:
+    def _get_companion_image_backend_info(self) -> tuple[str, str]:
         """Secret-free inspection of private_companion's active image backend & model."""
         api = self._host_api_fn()
         if api is None:
@@ -507,10 +435,6 @@ class SceneArtProvidersMixin:
                 except Exception:
                     pass
 
-        if backend in ("nai_image", "novelai"):
-            backend = "nai"
-        if backend == "nai" and not model and nai_default_model:
-            model = nai_default_model
         return backend, model
 
     def list_available_providers(self) -> dict[str, Any]:
@@ -549,29 +473,20 @@ class SceneArtProvidersMixin:
         available_ids = [str(p.get("id") or "") for p in image_backends if p.get("id")]
         companion_route = self.get_companion_task_model_route("image.prompt_authoring")
         eff_pid, eff_source = self.resolve_scene_prompt_provider()
-        nai_plugin_model = self._get_nai_plugin_configured_model()
-        comp_img_backend, comp_img_model = self._get_companion_image_backend_info(
-            nai_default_model=nai_plugin_model
-        )
+        comp_img_backend, comp_img_model = self._get_companion_image_backend_info()
         custom_img_model = str(self.service.config.get("custom_image_model") or "").strip()
         pref = str(self.service.config.get("image_backend_preference") or "auto").strip().lower()
-        nai_override = str(self.service.config.get("nai_model_override") or "").strip()
 
         # Compute live active_resolved_backend & active_resolved_model
-        if pref in available_ids:
-            resolved_backend = pref
+        if pref and pref != "auto":
+            resolved_backend = pref if pref in available_ids else ""
         elif available_ids:
             resolved_backend = available_ids[0]
         else:
             resolved_backend = ""
 
-        if resolved_backend == "nai_image":
-            resolved_model = nai_override or nai_plugin_model
-        elif resolved_backend == "private_companion":
-            if comp_img_backend == "nai":
-                resolved_model = nai_override or comp_img_model or nai_plugin_model
-            else:
-                resolved_model = comp_img_model
+        if resolved_backend == "private_companion":
+            resolved_model = comp_img_model
         elif resolved_backend == "openai_compatible":
             resolved_model = custom_img_model
         else:
@@ -583,10 +498,6 @@ class SceneArtProvidersMixin:
             "default_text_provider_id": default_id,
             "image_backends": image_backends,
             "image_backend_available": bool(caps.get("available")),
-            "nai_plugin_model": nai_plugin_model,
-            "nai_default_model": nai_plugin_model,
-            "nai_models": [dict(m) for m in SUPPORTED_NAI_MODELS if m.get("id")],
-            "nai_model_options": [dict(m) for m in SUPPORTED_NAI_MODELS],
             "companion_image_backend": comp_img_backend,
             "companion_image_model": comp_img_model,
             "custom_image_model": custom_img_model,
@@ -602,7 +513,6 @@ class SceneArtProvidersMixin:
                 "llm_provider_world_gen": str(self.service.config.get("llm_provider_world_gen") or "").strip(),
                 "vision_provider_map_analyze": str(self.service.config.get("vision_provider_map_analyze") or "").strip(),
                 "image_backend_preference": pref,
-                "nai_model_override": nai_override,
                 "custom_image_model": custom_img_model,
             },
         }
@@ -797,23 +707,13 @@ class SceneArtProvidersMixin:
                 "provider_id": resolved_pid,
                 "provider_source": pid_source,
             }
-        if eff_pm == "raw_nai_tags":
-            return {
-                "refined": "",
-                "used_llm": False,
-                "status": "skipped",
-                "warning": "",
-                "provider_id": resolved_pid,
-                "provider_source": pid_source,
-            }
         if not self._is_llm_refine_available() and not resolved_pid:
             return {
                 "refined": "",
                 "used_llm": False,
                 "status": "unavailable",
                 "warning": (
-                    "未检测到可用的提示词润色模型。请在下方选择 AstrBot 文本模型，"
-                    "或切换为「原生 NAI / Danbooru 标签直通」直接输入英文标签。"
+                    "未检测到可用的提示词润色模型。请在下方选择 AstrBot 文本模型。"
                 ),
                 "provider_id": "",
                 "provider_source": "none",
@@ -877,7 +777,6 @@ class SceneArtProvidersMixin:
                 "overrides_framing": False,
                 "warning": (
                     "当前提示词润色模型拒绝了该中文描述，已拦截本次生图（未发送原始中文，也未复用旧缓存图）。"
-                    "请在下方一键切换其他提示词模型，或切至「原生 NAI / Danbooru 标签直通」直接输入英文标签。"
                 ),
                 "provider_id": effective_pid,
                 "provider_source": pid_source,
@@ -893,7 +792,6 @@ class SceneArtProvidersMixin:
                 "overrides_framing": False,
                 "warning": (
                     "提示词润色模型调用失败或未能产出有效英文视觉提示词，已拦截本次生图（未发送原始中文，也未复用旧缓存图）。"
-                    "可一键切换其他提示词模型重试，或改用「原生 NAI / Danbooru 标签直通」。"
                 ),
                 "provider_id": effective_pid,
                 "provider_source": pid_source,
@@ -908,8 +806,7 @@ class SceneArtProvidersMixin:
                 "overrides_lighting": False,
                 "overrides_framing": False,
                 "warning": (
-                    "提示词润色模型仅返回了中文而未转译为英文视觉标签，已拦截本次生图以避免 NAI 忽略中文描述。"
-                    "请切换其他提示词模型，或切至「原生 NAI / Danbooru 标签直通」直接填写英文标签。"
+                    "提示词润色模型未返回有效的英文视觉提示词，已停止本次生图。"
                 ),
                 "provider_id": effective_pid,
                 "provider_source": pid_source,
@@ -946,7 +843,7 @@ class SceneArtProvidersMixin:
         return str(res.get("refined") or ""), bool(res.get("used_llm"))
 
     def get_studio_capabilities(self) -> dict[str, Any]:
-        """Return detailed availability across all 3 image provider bridges."""
+        """Return the available image services and their advertised capabilities."""
         providers: list[dict[str, Any]] = []
         api = self._host_api_fn()
         controller = getattr(api, "controller", None) if api is not None else None
@@ -994,16 +891,6 @@ class SceneArtProvidersMixin:
                     "supports_mask_edit": pc_supports_edit,
                 }
             )
-        if self._discover_nai_api() is not None:
-            providers.append(
-                {
-                    "id": "nai_image",
-                    "label": "NAI 绘图插件",
-                    "supports_edit": True,
-                    "supports_reference": True,
-                    "supports_mask_edit": True,
-                }
-            )
         if self._has_custom_openai_image_api():
             providers.append(
                 {
@@ -1042,9 +929,9 @@ class SceneArtProvidersMixin:
             )
 
         if not providers:
-            edit_reason = "当前未检测到已启用的生图后端，请先配置陪伴生图、NAI 绘图或自定义生图接口。"
+            edit_reason = "当前未检测到已启用的生图后端，请先配置陪伴生图或自定义生图接口。"
         elif not edit_supported:
-            edit_reason = "当前生图后端仅支持文生图，暂不支持基于当前图微调（请启用陪伴原生图像扩展、NAI 绘图或自定义生图服务）。"
+            edit_reason = "当前生图后端仅支持文生图，暂不支持基于当前图微调（请启用陪伴原生图像扩展或自定义生图服务）。"
         elif snapshot is not None and not has_base_art:
             edit_reason = "当前地点尚未生成场景底图，请先生成一幅场景图后再基于当前图微调。"
         else:
@@ -1064,9 +951,6 @@ class SceneArtProvidersMixin:
             "negative_prompt_max_length": MAX_NEGATIVE_PROMPT_CHARS,
             "supported_aspect_ratios": list(SUPPORTED_SCENE_ASPECT_RATIOS),
             "supported_prompt_modes": list(SUPPORTED_PROMPT_MODES),
-            "nai_available": any(p.get("id") == "nai_image" for p in providers),
-            "nai_plugin_model": self._get_nai_plugin_configured_model(),
-            "nai_model_options": [dict(m) for m in SUPPORTED_NAI_MODELS],
         }
 
     def get_backend_availability(self) -> tuple[bool, str]:

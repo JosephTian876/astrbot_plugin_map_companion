@@ -83,6 +83,7 @@ describe("Class 5 Fix 4 — MemoryCapsuleModal Dashboard Opaque Iframe 404 Guard
     //    First render MUST contain zero <img src="./api/...">; then bridge getSceneArtData resolves data_url.
     const bridgeCalls = [];
     const htmlRenders = [];
+    const art = { set innerHTML(value) { htmlRenders.push(String(value)); }, querySelector: () => null };
     const fakeBody = {
       _html: "",
       set innerHTML(v) {
@@ -92,7 +93,7 @@ describe("Class 5 Fix 4 — MemoryCapsuleModal Dashboard Opaque Iframe 404 Guard
       get innerHTML() {
         return this._html;
       },
-      querySelector: () => null,
+      querySelector: selector => selector === ".mc-mem-art-slot" ? art : null,
     };
     const fakeTitle = { textContent: "" };
     const prevDoc = globalThis.document;
@@ -128,7 +129,8 @@ describe("Class 5 Fix 4 — MemoryCapsuleModal Dashboard Opaque Iframe 404 Guard
       else globalThis.document = prevDoc;
     }
 
-    assert.equal(htmlRenders.length, 2, "Should render once without <img> and once after data_url hydration");
+    assert.equal(htmlRenders.length, 2, "Render the body once, then update only the art slot");
+    assert.ok(!htmlRenders[1].includes("mem-quick-chat-slot"), "Refreshing an image must preserve the chat composer");
     assert.ok(!htmlRenders[0].includes("<img"), "Initial Dashboard render must NOT emit any <img> tag before hydration");
     assert.ok(!htmlRenders[0].includes("./api/"), "Initial Dashboard render must NEVER emit ./api/ URLs");
     assert.ok(htmlRenders[1].includes('src="data:image/png;base64,AAA="'), "Hydrated render must show resolved data_url");

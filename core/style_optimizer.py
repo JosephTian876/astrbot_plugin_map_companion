@@ -2,8 +2,8 @@
 
 Pure ``core/`` module: stdlib-only (ZERO AstrBot / aiohttp / httpx / bridges imports).
 
-Consolidates contiguous fragmented ``transportation:line`` layers (such as OpenFreeMap
-Liberty's 58 separate road casing/fill sub-layers) into compact ``match`` + top-level
+Consolidates contiguous fragmented ``transportation:line`` layers into compact
+``match`` + top-level
 ``interpolate`` layers while preserving:
 - Exact painter's Z-order via contiguous run grouping + ``line-sort-key``;
 - Exact mathematically identical ``line-width`` curves at every zoom level (exponential

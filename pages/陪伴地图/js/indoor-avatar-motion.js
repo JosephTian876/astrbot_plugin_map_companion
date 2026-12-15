@@ -6,6 +6,7 @@
  * - 独立维护 live-actors 图层 DOM，确保高频状态刷新绝不打断进行中的步行动画
  */
 
+import { roleMonogram } from "./avatar-state.js";
 import { renderSideBySideUserAvatarSvg } from "./indoor-living-effects.js";
 
 function esc(str) {
@@ -149,7 +150,7 @@ export function buildLiveActorsMarkup({
   const namePillW = estimateSvgPillWidth(displayRoleName, { minWidth: 60, maxWidth: 148, padX: 16 });
   const avatarInnerSvg = avatarSrc
     ? `<image href="${esc(avatarSrc)}" x="-16" y="-16" width="32" height="32" preserveAspectRatio="xMidYMid slice" clip-path="url(#mc-indoor-avatar-clip)" />`
-    : `<text text-anchor="middle" dy="4.5" fill="var(--mc-on-solid)" font-size="12" font-weight="700" font-family="var(--mc-font-serif)">${esc(String(roleName).slice(0, 1))}</text>`;
+    : `<text text-anchor="middle" dy="4.5" fill="var(--mc-on-solid)" font-size="12" font-weight="700" font-family="var(--mc-font-serif)">${esc(roleMonogram(roleName))}</text>`;
 
   const coLineHtml =
     roleOnThisFloor && coPresent && !calibrating && state.scope !== "group"

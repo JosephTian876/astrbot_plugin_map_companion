@@ -7,6 +7,24 @@
  * - 全部使用内联矢量 SVG 图标，杜绝 Windows 缺字方块 □
  */
 
+export function stopSelection(state) {
+  const snap = state.scene_snapshot || {};
+  const presence = state.presence || {};
+  const prompt = snap.pending_arrival_prompt;
+  return {
+    queue_revision: snap.queue_revision ?? presence.queue_revision ?? "",
+    expected_next_place_id: snap.queued_next_place_id ?? presence.queued_next_place_id ?? "",
+    journey_id: snap.transit?.journey_id || presence.transit?.journey_id || prompt?.journey_id || "",
+    ...(prompt?.prompt_revision ? { prompt_revision: prompt.prompt_revision } : {}),
+  };
+}
+
+export function journeySignature(state) {
+  const snap = state.scene_snapshot || {};
+  return JSON.stringify([state.scope, state.world?.role_id, state.world?.world_id, snap.place_id,
+    snap.status, snap.transit?.to_place_id, snap.transit?.active_leg_mode, stopSelection(state)]);
+}
+
 function esc(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
@@ -176,10 +194,13 @@ export function renderJourneyStatusAndQueue(state, callbacks = {}) {
   }
 
   // 2. 到站自动续程提示卡片（已抵达 <目的地>，是否继续前往预约的下一站 <下一站>？）
+  const selection = stopSelection(state);
+  const signature = journeySignature(state);
   const promptHost = document.getElementById("sidebar-arrival-prompt");
   const prompt = snap.pending_arrival_prompt;
-  if (promptHost) {
-    if (prompt && prompt.next_place_id) {
+  if (promptHost && promptHost._mcJourney !== signature) {
+    promptHost._mcJourney = signature;
+    if (state.scope !== "group" && prompt?.next_place_id) {
       const msg =
         prompt.message ||
         `已抵达 ${prompt.arrived_place_name || snap.place_name || "目的地"}，是否继续前往预约的下一站 ${prompt.next_place_name || "下一站"}？`;
@@ -197,10 +218,10 @@ export function renderJourneyStatusAndQueue(state, callbacks = {}) {
         </div>
       `;
       promptHost.querySelector('[data-arrival-action="continue"]')?.addEventListener("click", () => {
-        callbacks.onRespondArrivalPrompt?.("continue", prompt.next_place_id);
+        callbacks.onRespondArrivalPrompt?.("continue", prompt.next_place_id, selection);
       });
       promptHost.querySelector('[data-arrival-action="dismiss"]')?.addEventListener("click", () => {
-        callbacks.onRespondArrivalPrompt?.("dismiss", prompt.next_place_id);
+        callbacks.onRespondArrivalPrompt?.("dismiss", prompt.next_place_id, selection);
       });
     } else {
       promptHost.hidden = true;
@@ -210,12 +231,13 @@ export function renderJourneyStatusAndQueue(state, callbacks = {}) {
 
   // 3. 已预约下一站状态条（在途或停留时均可预约与取消）
   const queueHost = document.getElementById("sidebar-queued-next-card");
-  const queuedId = snap.queued_next_place_id || state?.presence?.queued_next_place_id || "";
-  if (queueHost) {
-    if (queuedId && !(prompt && prompt.next_place_id)) {
+  const queuedId = selection.expected_next_place_id;
+  if (queueHost && queueHost._mcJourney !== signature) {
+    queueHost._mcJourney = signature;
+    if (state.scope !== "group" && queuedId && !(prompt && prompt.next_place_id)) {
       const queuedPlace = places.find((p) => p.place_id === queuedId);
       const qName = snap.queued_next_place_name || queuedPlace?.name || queuedId;
-      const isCommuting = snap.presence_state === "commuting";
+      const isCommuting = Boolean(snap.transit || snap.presence_state === "commuting");
       queueHost.hidden = false;
       queueHost.innerHTML = `
         <div class="mc-queued-next-card">
@@ -235,10 +257,10 @@ export function renderJourneyStatusAndQueue(state, callbacks = {}) {
         </div>
       `;
       queueHost.querySelector("[data-queue-depart]")?.addEventListener("click", () => {
-        callbacks.onStartTravel?.(queuedId);
+        callbacks.onQueueNextStop?.(queuedId, { depart: true, selection });
       });
       queueHost.querySelector("[data-queue-clear]")?.addEventListener("click", () => {
-        callbacks.onQueueNextStop?.(null, { clear: true });
+        callbacks.onQueueNextStop?.(null, { clear: true, selection });
       });
     } else {
       queueHost.hidden = true;

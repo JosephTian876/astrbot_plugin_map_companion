@@ -10,6 +10,7 @@
  * 3. 无极点空洞 WebGL2 球面晨昏线与探索迷雾层同步。
  */
 
+import { companionPoint } from "./transit-progress.js";
 import { computeSolarSkyAndLight, haversineDistanceKm } from "./map-controls-3d.js";
 import { create3dArcsCustomLayer, normalizeRouteLineMode } from "./map-3d-arcs-layer.js";
 import { create3dTransitVehiclesLayer, extractActiveTransitVehicles } from "./map-3d-transit-vehicles.js";
@@ -24,7 +25,7 @@ import {
   computeStreetTetherBadge,
   isCompanionTravelling,
   isDistanceArcVisible,
-  isEdgeOnDemandVisible,
+  activeRoute, visibleRoutes, extractOwnerUserTravel,
   isGroundTransitMode,
   isOwnerUserTravelling,
   normalizeWaypointsLngLat,
@@ -75,18 +76,10 @@ export const AERIAL_LONG_HAUL_FRAMING = Object.freeze({
 
 export function resolveCompanionCoords(snap) {
   if (!snap) return null;
-  const rawTLat = snap.transit?.current_lat;
-  const rawTLng = snap.transit?.current_lng;
-  const tLat = rawTLat === null || rawTLat === undefined ? NaN : Number(rawTLat);
-  const tLng = rawTLng === null || rawTLng === undefined ? NaN : Number(rawTLng);
-  const sLat = snap.latitude === null || snap.latitude === undefined ? NaN : Number(snap.latitude);
-  const sLng = snap.longitude === null || snap.longitude === undefined ? NaN : Number(snap.longitude);
-  const lat = Number.isFinite(tLat) ? tLat : Number.isFinite(sLat) ? sLat : NaN;
-  const lng = Number.isFinite(tLng) ? tLng : Number.isFinite(sLng) ? sLng : NaN;
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  const point = companionPoint(snap);
+  if (!point) return null;
   return {
-    lat,
-    lng,
+    ...point,
     isTransit: Boolean(snap.transit && Number.isFinite(Number(snap.transit.progress))),
   };
 }
@@ -445,23 +438,7 @@ export async function dispatchMcBridgeProtocolRequest(params, { apiClient, semap
   });
 }
 
-export function extractOwnerUserTravel(state) {
-  if (!state || state.scope === "group" || state.scope_kind === "group") return null;
-  const devCtx = state.user_device_context || null;
-  const liveCtx = state.user_live_context || state.scene_snapshot?.user_live_context || null;
-  if (devCtx?.scope_kind === "group" || liveCtx?.scope_kind === "group") return null;
-  const base = devCtx?.travel || liveCtx?.travel || null;
-  const flightArc = base?.flight_arc || devCtx?.flight_arc || liveCtx?.flight_arc || null;
-  const userTrail = base?.user_trail || devCtx?.user_trail || liveCtx?.user_trail || null;
-  const tripPlan = base?.trip_plan || devCtx?.trip_plan || liveCtx?.trip_plan || null;
-  if (!base && !flightArc && !userTrail && !tripPlan) return null;
-  return {
-    ...(base || {}),
-    flight_arc: flightArc,
-    user_trail: userTrail,
-    trip_plan: tripPlan,
-  };
-}
+export { extractOwnerUserTravel };
 
 export function buildUserTrailGeoJson(state) {
   const empty = { type: "FeatureCollection", features: [] };
@@ -610,13 +587,9 @@ export function syncRouteLineModeAnd3dArcs(
   const places = state?.places || [];
   const placeMap = new Map(places.map((p) => [p.place_id, p]));
 
-  const visibleEdgeEntries = [];
-  if (showTrails) {
-    for (const edge of edges) {
-      const vis = isEdgeOnDemandVisible(edge, { hoveredRouteKey: hoverKey, selectedPlaceId: selectedId, snap, travelling });
-      if (vis.visible) visibleEdgeEntries.push({ edge, vis });
-    }
-  }
+  const visibleEdgeEntries = visibleRoutes(state, {
+    hoveredRouteKey: hoverKey, selectedPlaceId: selectedId, snap, travelling,
+  });
 
   // 1. 仅对当前按需激活的路线（悬停 / 选中 / 活跃通勤）显示贴地矢量线与穿墙虚线；静息态严格零杂线
   const useNativeGroundXray = mode === "ground_xray" && showTrails && visibleEdgeEntries.length > 0;
@@ -653,25 +626,12 @@ export function syncRouteLineModeAnd3dArcs(
   }
 
   // 1c. 地面/铁路活跃通勤：真实折线按进度拆分为「已走过暖金流光段」+「前方虚线预览段」+ 方向 V 形箭头
-  const tr = showTrails ? snap?.transit : null;
+  const tr = activeRoute(state);
   let trTraversed = [];
   let trRemaining = [];
   const chevronLines = [];
-  if (tr && isGroundTransitMode(tr.mode) && tr.active !== false) {
-    let trCoords = normalizeWaypointsLngLat(tr.waypoints);
-    if (trCoords.length < 2) {
-      const matchEdge = edges.find(
-        (e) => (tr.edge_id && e.edge_id === tr.edge_id) || (e.from_place_id === tr.from_place_id && e.to_place_id === tr.to_place_id)
-      );
-      trCoords = normalizeWaypointsLngLat(matchEdge?.waypoints);
-    }
-    if (trCoords.length < 2) {
-      const a = placeMap.get(tr.from_place_id);
-      const b = placeMap.get(tr.to_place_id);
-      if (a && b && Number.isFinite(Number(a.lat)) && Number.isFinite(Number(b.lat))) {
-        trCoords = [[Number(a.lng), Number(a.lat)], [Number(b.lng), Number(b.lat)]];
-      }
-    }
+  if (tr && isGroundTransitMode(tr.mode) && tr.progress !== null) {
+    const trCoords = tr.coords;
     if (trCoords.length >= 2) {
       chevronLines.push(trCoords);
       const split = splitPolylineByProgress(trCoords, Number(tr.progress) || 0);
@@ -750,9 +710,9 @@ export function syncRouteLineModeAnd3dArcs(
   if (showTrails) {
     if (mode !== "ground_xray") {
       for (const { edge, vis } of visibleEdgeEntries) {
-        const a = placeMap.get(edge.from_place_id);
-        const b = placeMap.get(edge.to_place_id);
-        if (!a || !b || !Number.isFinite(a.lat) || !Number.isFinite(b.lat)) continue;
+        const a = edge.from || placeMap.get(edge.from_place_id);
+        const b = edge.to || placeMap.get(edge.to_place_id);
+        if (![a?.lat, a?.lng, b?.lat, b?.lng].every(Number.isFinite)) continue;
 
         // 地面/铁路边若已拥有真实街道/铁道折线 (≥3 点)，由原生贴地矢量线承接，仅航班与跨洲大圆走 3D 抛物光弧
         if (mode !== "hover_only" && isGroundTransitMode(edge.mode) && normalizeWaypointsLngLat(edge.waypoints).length >= 3) {

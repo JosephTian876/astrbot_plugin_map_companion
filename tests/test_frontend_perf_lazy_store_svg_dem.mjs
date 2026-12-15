@@ -318,3 +318,39 @@ test("MapEngineManager deduplicates duplicate world-hillshade-dem onto single wo
   assert.equal(hs.source, "world-terrain-dem", "Hillshade layer must share world-terrain-dem");
   assert.ok(hs.minzoom >= 6, "Hillshade layer minzoom must stay >= 6");
 });
+
+test("Changing world or private window clears old records, media and preferences before subscribers run", async () => {
+  const module = await import("../pages/陪伴地图/js/state-store.js");
+  const state = new module.store.constructor();
+  const one = { world_id: "one", role_id: "r" };
+  const place = { place_id: "same" };
+  state.applyBootstrap({
+    world: one, client_scope: "window_a", places: [place],
+    scene_snapshot: { ...one, ...place, recent_messages: [{ text: "private" }] },
+    ui_prefs: { dismissed_hints: ["drag_tilt_hint"], scene_art_aspect_ratio: "4:3" },
+    memory_capsules: [{ memory_id: "M" }], album_entries: [{ entry_id: "A" }],
+  });
+  const original = state.target;
+  state.set({ selectedPlaceId: "same", resolvedSceneArtSrc: "previous", inspectedRoomId: "old" });
+  state.applyLivePatch({ ui_prefs: { map_layer_mode: "satellite" } });
+  assert.equal(state.state.ui_prefs.scene_art_aspect_ratio, "4:3");
+  state.applyUiPrefs({ dismissed_hints: [] }, "ui_prefs_sse");
+  assert.equal(state.isHintDismissed("drag_tilt_hint"), false);
+  assert.equal(state.applyLivePatch({ role_id: "another", memory_capsules: [] }), false);
+  assert.equal(state.state.memory_capsules.length, 1);
+  state.applyBootstrap({ world: { ...one, world_id: "two" }, client_scope: "window_a", places: [place] });
+  assert.notEqual(state.target, original);
+  assert.equal(state.state.selectedPlaceId, null);
+  assert.equal(state.state.inspectedRoomId, null);
+  assert.equal(state.state.resolvedSceneArtSrc, "");
+  assert.deepEqual(state.state.chatMessages, []);
+  assert.deepEqual(state.state.memory_capsules, []);
+  assert.deepEqual(state.state.album_entries, []);
+  state.applyBootstrap({ world: one, client_scope: "window_a" });
+  assert.notEqual(state.target, original);
+  module.safeStorageSet("mc_quick_chat_sync_to_qq_v1", "1");
+  const sameWorld = state.target;
+  state.applyBootstrap({ world: one, client_scope: "window_b" });
+  assert.notEqual(state.target, sameWorld);
+  assert.equal(module.safeStorageGet("mc_quick_chat_sync_to_qq_v1"), null);
+});
