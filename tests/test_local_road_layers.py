@@ -70,3 +70,18 @@ def test_precision_in_curve_knots_and_opacity():
     assert width[1] == ["exponential", 1.200003]
     assert {8.000001, 8.000002, 12.000001} <= set(width[3::2])
     assert "line-opacity" in line["paint"]
+
+
+def test_distinct_colors_keep_the_original_uniforms():
+    first = road("primary", ["!=", "ramp", 1])
+    second = road("secondary", ["==", "ramp", 1])
+    second["paint"]["line-color"] = "#3a74ac"
+    assert consolidate_transportation_layers([first, second]) == [first, second]
+
+
+def test_constant_width_is_not_rounded():
+    first = road("primary", ["!=", "ramp", 1])
+    second = road("secondary", ["==", "ramp", 1])
+    second["paint"]["line-width"] = 1.000001
+    [merged] = consolidate_transportation_layers([first, second])
+    assert 1.000001 in merged["paint"]["line-width"]

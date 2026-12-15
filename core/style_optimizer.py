@@ -488,7 +488,7 @@ def _merge_run(run: list[dict[str, Any]], merged_idx: int) -> dict[str, Any]:
     non_const_curves = [c["width_curve"] for c in run if c["width_curve"][0] != "const"]
     if not non_const_curves:
         w_pairs = [
-            (k, round(c["width_curve"][2][0][1], 5))
+            (k, c["width_curve"][2][0][1])
             for c in run
             for k in _discriminator_keys(c["classes"], c["ramp_mode"], include_ramp)
         ]
@@ -542,11 +542,15 @@ def _merge_run(run: list[dict[str, Any]], merged_idx: int) -> dict[str, Any]:
     return out_layer
 
 
-def consolidate_transportation_layers(layers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def consolidate_transportation_layers(
+    layers: list[dict[str, Any]], *, feature_colors: bool = False,
+) -> list[dict[str, Any]]:
     """Losslessly consolidate contiguous compatible ``transportation:line`` layers.
 
     Merge only equal visibility intervals. A width ramp cannot reproduce a hard
     visibility boundary, even if adjacent conditions use the same color.
+    Keep the original color uniforms by default. Switching to per-feature
+    attributes can change antialiased edge pixels on WebGL renderers.
     """
     if not layers:
         return layers
@@ -596,6 +600,7 @@ def consolidate_transportation_layers(layers: list[dict[str, Any]]) -> list[dict
             cand["shared_keys"],
             cand["layout_key"],
             cand["opacity_expr_key"],
+            None if feature_colors else _canon(cand["layer"]["paint"]["line-color"]),
             cand["minzoom"],
             cand["maxzoom"],
         )

@@ -187,7 +187,10 @@ def test_style_consolidate_transportation_lossless() -> None:
     for layer in orig_trans:
         if "line-dasharray" not in layer["paint"]:
             layer["minzoom"] = 5
-    merged_layers = consolidate_transportation_layers(orig_layers)
+    # The per-feature representation has the same style math, but the
+    # renderer can round antialiased colors differently from uniform colors.
+    assert len(consolidate_transportation_layers(orig_layers)) > 10
+    merged_layers = consolidate_transportation_layers(orig_layers, feature_colors=True)
     merged_trans = [l for l in merged_layers if l.get("type") == "line" and l.get("source-layer") == "transportation"]
     # 54 solid road layers -> 6 batches (tunnel/surface/bridge × casing/fill) + 4 dashed = 10 total!
     assert len(merged_trans) <= 14, f"Expected <=14 transportation:line layers, got {len(merged_trans)}"
