@@ -291,3 +291,66 @@ def test_invalid_or_failed_setting_keeps_effective_value(manager, monkeypatch):
     with pytest.raises(RuntimeError):
         manager.update_settings({"offline_auto_fallback": False})
     assert manager.offline_auto_fallback
+
+
+@pytest.mark.asyncio
+async def test_publication_registry_failure_retains_a_resumable_stage(
+    manager, monkeypatch
+):
+    calls = []
+    save = manager._save_setting
+
+    async def fetch(url, **kwargs):
+        calls.append(url)
+        return 200, b"data", ""
+
+    def broken(key, data):
+        if key == "offline_owned_v1":
+            raise RuntimeError("registration failed")
+        return save(key, data)
+
+    monkeypatch.setattr(packs, "http_get_bytes", fetch)
+    monkeypatch.setattr(manager, "_save_setting", broken)
+    jid = manager.start_download(REGION)["job_id"]
+    await manager._tasks[jid]
+    assert manager._jobs[jid]["status"] == "failed"
+    assert not manager.list_installed_packs()
+    assert len(manager._partials) == 1
+    monkeypatch.setattr(manager, "_save_setting", save)
+    calls.clear()
+    retried = manager.start_download(REGION)["job_id"]
+    await manager._tasks[retried]
+    assert manager._jobs[retried]["status"] == "completed"
+    assert not calls and not manager._partials
+    (target,) = manager.list_installed_packs()
+    assert target["managed"]
+    assert manager.delete_or_unmount_pack(target["pack_id"])["deleted"]
+
+
+@pytest.mark.asyncio
+async def test_publication_does_not_claim_a_replaced_stage(manager, monkeypatch):
+    publish = manager._publish_pack
+    paths = []
+
+    async def fetch(*args, **kwargs):
+        return 200, b"data", ""
+
+    def swapped(stage, target):
+        paths.append(stage)
+        stage.rename(stage.with_suffix(".retained"))
+        stage.write_bytes(b"personal")
+        publish(stage, target)
+
+    monkeypatch.setattr(packs, "http_get_bytes", fetch)
+    monkeypatch.setattr(manager, "_publish_pack", swapped)
+    jid = manager.start_download(REGION)["job_id"]
+    await manager._tasks[jid]
+    assert manager._jobs[jid]["status"] == "failed"
+    assert not manager.list_installed_packs()
+    assert not manager._owned
+    assert paths[0].read_bytes() == b"personal"
+    monkeypatch.setattr(manager, "_publish_pack", publish)
+    jid = manager.start_download(REGION)["job_id"]
+    await manager._tasks[jid]
+    assert manager._jobs[jid]["status"] == "completed"
+    assert paths[0].read_bytes() == b"personal"

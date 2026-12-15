@@ -2326,7 +2326,6 @@ class OfflinePackManager:
                 path = Path(saved["path"])
                 if (path.parent == directory and path.is_file() and not path.is_symlink()
                         and self._file_identity(path) == saved["identity"]):
-                    self._remember_staging(fingerprint, None)
                     return path
             with tempfile.NamedTemporaryFile(dir=directory, prefix=".mc_", suffix=".part", delete=False) as stage:
                 return Path(stage.name)
@@ -2345,15 +2344,39 @@ class OfflinePackManager:
         with self._catalog_lock:
             if target.parent != self.storage_dir:
                 raise RuntimeError("离线目录已切换，原目录中的暂存件已保留。")
-            if os.name == "nt":
-                staged.rename(target)
-            else:
-                os.link(staged, target)
-                staged.unlink()
-            owned = {**self._owned, str(target): self._file_identity(target)}
+            if target.exists() or target.is_symlink():
+                raise FileExistsError("目标文件已存在，未覆盖。")
+            # The staging file and the destination are on the same filesystem.
+            # Persist its identity before publication so a failed registry write
+            # cannot leave a visible but unregistered archive.
+            key = next((k for k, entry in self._partials.items() if entry.get("path") == str(staged)), None)
+            identity = self._file_identity(staged)
+            if staged.is_symlink() or (key and self._partials[key]["identity"] != identity):
+                raise PermissionError("离线暂存文件已变更，原件已保留。")
+            owned = {**self._owned, str(target): identity}
             self._save_setting("offline_owned_v1", owned)
+            try:
+                if staged.is_symlink() or self._file_identity(staged) != identity:
+                    raise PermissionError("离线暂存文件已变更，原件已保留。")
+                if os.name == "nt":
+                    staged.rename(target)
+                else:
+                    os.link(staged, target)
+            except OSError:
+                self._save_setting("offline_owned_v1", self._owned)
+                raise
             self._owned = owned
             self._invalidate_catalog()
+            if os.name != "nt":
+                try:
+                    staged.unlink()
+                except OSError as exc:
+                    diagnostics.logger.warning("Archive staging link retained: %s", type(exc).__name__)
+            if key:
+                try:
+                    self._remember_staging(key, None)
+                except RuntimeError:
+                    diagnostics.logger.warning("Published archive retained a stale checkpoint")
 
     async def _run_download_job(
         self,
@@ -2382,14 +2405,24 @@ class OfflinePackManager:
         conn: sqlite3.Connection | None = None
         resume_key = ""
         resumed = False
+        staged_file = None
+
+        def same_stage():
+            return (part_path is not None and part_path.is_file() and not part_path.is_symlink()
+                    and self._file_identity(part_path)[:2] == staged_file)
+
+        def checkpoint():
+            if not same_stage():
+                raise PermissionError("离线暂存文件已变更，原件已保留。")
+            self._remember_staging(resume_key, part_path)
 
         def close_staging():
             if conn is not None:
                 conn.close()
-            if not part_path or not part_path.exists():
+            if not same_stage() or conn is None:
                 return
             if resumed or job["bytes_downloaded"]:
-                self._remember_staging(resume_key, part_path)
+                checkpoint()
             else:
                 part_path.unlink(missing_ok=True)
 
@@ -2412,8 +2445,9 @@ class OfflinePackManager:
             ).hexdigest()
 
             def _open_and_scan_staging():
-                nonlocal conn, part_path, resumed
+                nonlocal conn, part_path, resumed, staged_file
                 part_path = self._begin_staging(directory, resume_key)
+                staged_file = self._file_identity(part_path)[:2]
                 resumed = part_path.stat().st_size > 0
                 conn = sqlite3.connect(str(part_path), timeout=30.0, check_same_thread=False)
                 c = conn
@@ -2471,6 +2505,8 @@ class OfflinePackManager:
                     (str(job["bytes_downloaded"]),),
                 )
                 c.commit()
+                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                checkpoint()
 
             async def _fetch_one(z: int, x: int, y: int, batch_proxy: str, batch_bypass: Any) -> None:
                 nonlocal consecutive_failures, attempted_tiles, tiles_written, abort_reason
@@ -2698,6 +2734,7 @@ class OfflinePackManager:
                 c.execute("PRAGMA journal_mode=DELETE")
                 c.commit()
                 c.close()
+                checkpoint()
 
             await _stage_io(_finalize_staging, conn)
             conn = None
