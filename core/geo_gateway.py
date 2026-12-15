@@ -1211,8 +1211,8 @@ class GeoGateway:
         persist_disk = self._should_persist_source_to_disk(normalized)
 
         zi = int(z)
-        if zi > max_z:
-            return {
+        if normalized == "osm" or zi > max_z:
+            skipped = {
                 "ok": True,
                 "provider": normalized,
                 "z": zi,
@@ -1223,11 +1223,14 @@ class GeoGateway:
                 "already_cached": 0,
                 "neighbors_checked": 0,
                 "skipped": True,
-                "reason": "zoom_out_of_range",
+                "reason": "viewport_only" if normalized == "osm" else "zoom_out_of_range",
                 "maxzoom": max_z,
                 "rate_limited": False,
                 "persist_disk": persist_disk,
             }
+            if wait_for_completion:
+                return asyncio.sleep(0, result=skipped)
+            return skipped
 
         neighbors = self.compute_neighbor_tiles(
             z, x, y, max_z=max_z, max_neighbors=self._prefetch_max_neighbors

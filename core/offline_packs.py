@@ -51,10 +51,6 @@ _DEAD_UNVERSIONED_OFM_TEMPLATE = "https://tiles.openfreemap.org/planet/{z}/{x}/{
 
 ALLOWED_OFFLINE_TILE_HOSTS: frozenset[str] = frozenset({
     "tiles.openfreemap.org",
-    "tile.openstreetmap.org",
-    "a.tile.openstreetmap.org",
-    "b.tile.openstreetmap.org",
-    "c.tile.openstreetmap.org",
     "build.protomaps.com",
     "data.protomaps.com",
     "maps.protomaps.com",
@@ -87,6 +83,7 @@ FORBIDDEN_OFFLINE_SOURCE_SUBSTRINGS: tuple[str, ...] = (
 
 DEFAULT_DOWNLOAD_CONCURRENCY = 4
 MAX_DOWNLOAD_CONCURRENCY = 4
+MAX_BASE_TILES = 3000
 MAX_RANGE_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB cap per HTTP 206 response chunk
 
 # Tier definitions presented to the UI
@@ -161,7 +158,7 @@ def assert_offline_source_allowed(url: str, *, allow_localhost: bool = False) ->
         if bad in low:
             raise PermissionError(
                 f"许可与合规拦截：严禁将商业闭源地图服务（命中 '{bad}'）下载或归档至本地离线包。"
-                "仅允许 Natural Earth / OpenFreeMap / OpenStreetMap / Protomaps 等开源开放数据源。"
+                "请使用明确允许离线下载的来源或挂载本地档案。"
             )
     parsed = urlparse(clean)
     scheme = (parsed.scheme or "").lower()
@@ -173,7 +170,7 @@ def assert_offline_source_allowed(url: str, *, allow_localhost: bool = False) ->
         return clean
     if scheme != "https" or host not in ALLOWED_OFFLINE_TILE_HOSTS:
         raise PermissionError(
-            f"离线包下载源 '{host or clean}' 不在开源开放数据白名单内（仅允许 OpenFreeMap / OpenStreetMap / Protomaps / AWS Terrarium DEM）。"
+            "此来源不支持离线下载。公共 OSM 图块仅供在线浏览，可挂载已有的本地地图档案。"
         )
     return clean
 
@@ -895,19 +892,27 @@ def enumerate_bbox_tiles(
     *,
     core_bbox: list[float] | None = None,
     core_start_zoom: int = 13,
-    max_tiles_cap: int = 25000,
+    max_tiles_cap: int = MAX_BASE_TILES,
+    allow_partial: bool = False,
 ) -> list[tuple[int, int, int]]:
-    """Generate ordered ``(z, x, y)`` tile coordinates for a bounding box."""
+    """Plan a whole region, permitting partial coverage only for optional layers."""
     west, south, east, north = bbox
+    if not (-180 <= west <= east <= 180 and -90 <= south <= north <= 90):
+        raise ValueError("请检查离线区域的经纬度和范围顺序。")
+    if not 0 <= min_zoom <= max_zoom <= 15:
+        raise ValueError("离线包缩放范围须介于 0 到 15 之间，最小值不得大于最大值。")
     coords: list[tuple[int, int, int]] = []
     for z in range(max(0, int(min_zoom)), max(0, int(max_zoom)) + 1):
         w, s, e, n = (core_bbox if (core_bbox is not None and z >= core_start_zoom) else (west, south, east, north))
         x0, y0 = lonlat_to_tile(w, n, z)
         x1, y1 = lonlat_to_tile(e, s, z)
+        count = (abs(x1 - x0) + 1) * (abs(y1 - y0) + 1)
+        if not allow_partial and len(coords) + count > max_tiles_cap:
+            raise ValueError(f"所选区域超过 {max_tiles_cap} 张图块，请缩小范围或降低最高缩放级别。")
         for x in range(min(x0, x1), max(x0, x1) + 1):
             for y in range(min(y0, y1), max(y0, y1) + 1):
                 coords.append((z, x, y))
-                if len(coords) >= max_tiles_cap:
+                if allow_partial and len(coords) >= max_tiles_cap:
                     return coords
     return coords
 
@@ -1144,6 +1149,7 @@ class OfflinePackManager:
         self._mbtiles_readers: dict[str, MBTilesReader] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._transfer_slots = asyncio.Semaphore(MAX_DOWNLOAD_CONCURRENCY)
         self._resolved_ofm_template: tuple[float, str, int] | None = None
         self._last_world_cities: list[dict[str, Any]] = []
 
@@ -2027,9 +2033,9 @@ class OfflinePackManager:
                 c_lat, c_lng = float(hit["lat"]), float(hit["lng"])
                 bbox = hit["bbox"]
 
-            min_zoom = max(0, int(payload.get("min_zoom", 0)))
+            min_zoom = int(payload.get("min_zoom", 0))
             default_max_z = 12 if tier == "city_light" else 15
-            max_zoom = max(min_zoom, min(15, int(payload.get("max_zoom", default_max_z))))
+            max_zoom = int(payload.get("max_zoom", default_max_z))
             core_bbox = city_bbox_from_center(c_lat, c_lng, 9.5) if tier == "city_3d" else None
             if raw_bbox and tier == "city_3d":
                 # Keep custom bbox tight if explicitly provided
@@ -2052,6 +2058,9 @@ class OfflinePackManager:
         dem_source_url = str(payload.get("dem_source_url") or "").strip() or None
         if dem_source_url:
             assert_offline_source_allowed(dem_source_url, allow_localhost=self.allow_localhost_download)
+        concurrency = min(MAX_DOWNLOAD_CONCURRENCY, max(1, int(payload.get("concurrency", DEFAULT_DOWNLOAD_CONCURRENCY))))
+        # Reject excessive plans before registering a job, touching disk or resolving the source.
+        coords = enumerate_bbox_tiles(bbox, min_zoom, max_zoom, core_bbox=core_bbox)
         identity = [str(self.storage_dir), tier, bbox, min_zoom, max_zoom, source_url, include_dem,
                     dem_max_zoom, dem_source_url, include_cached_routes, payload.get("world_id"), payload.get("role_id")]
         fingerprint = hashlib.sha256(json.dumps(identity, allow_nan=False).encode()).hexdigest()[:24]
@@ -2087,20 +2096,19 @@ class OfflinePackManager:
             "updated_at": now,
             "error": "",
         }
-        self._jobs[job_id] = job
-
         loop = asyncio.get_running_loop()
+        self._jobs[job_id] = job
         task = loop.create_task(
             self._run_download_job(
                 job=job,
                 tier=tier,
                 bbox=bbox,
-                core_bbox=core_bbox,
+                coords=coords,
                 min_zoom=min_zoom,
                 max_zoom=max_zoom,
                 center=center,
                 source_url=source_url,
-                concurrency=min(MAX_DOWNLOAD_CONCURRENCY, max(1, int(payload.get("concurrency", DEFAULT_DOWNLOAD_CONCURRENCY)))),
+                concurrency=concurrency,
                 include_dem=include_dem,
                 dem_max_zoom=dem_max_zoom,
                 dem_source_url=dem_source_url,
@@ -2183,7 +2191,7 @@ class OfflinePackManager:
         job: dict[str, Any],
         tier: str,
         bbox: list[float],
-        core_bbox: list[float] | None,
+        coords: list[tuple[int, int, int]],
         min_zoom: int,
         max_zoom: int,
         center: list[Any],
@@ -2208,13 +2216,10 @@ class OfflinePackManager:
             job["updated_at"] = time.time()
             tile_tpl, upstream_max_z = await self._resolve_tile_template(source_url)
             eff_max_z = min(max_zoom, upstream_max_z)
-            coords = enumerate_bbox_tiles(
-                bbox,
-                min_zoom,
-                eff_max_z,
-                core_bbox=core_bbox,
-                core_start_zoom=13,
-            )
+            if eff_max_z < min_zoom:
+                raise ValueError("所选缩放范围没有可用图块。")
+            if eff_max_z < max_zoom:
+                coords = [tile for tile in coords if tile[0] <= eff_max_z]
             job["max_zoom"] = eff_max_z
             job["tiles_total"] = len(coords)
             job["updated_at"] = time.time()
@@ -2287,7 +2292,7 @@ class OfflinePackManager:
                     return
                 url = tile_tpl.format(z=z, x=x, y=y)
                 assert_offline_source_allowed(url, allow_localhost=self.allow_localhost_download)
-                async with sem:
+                async with sem, self._transfer_slots:
                     if abort_reason is not None:
                         return
                     payload_bytes: bytes | None = None
@@ -2392,6 +2397,7 @@ class OfflinePackManager:
                     OFFLINE_DEM_MIN_ZOOM,
                     eff_dem_max_z,
                     max_tiles_cap=OFFLINE_DEM_MAX_TILES,
+                    allow_partial=True,
                 )
                 job["dem_tiles_total"] = len(dem_coords)
                 dem_rows: list[tuple[int, int, int, bytes]] = []
@@ -2404,7 +2410,7 @@ class OfflinePackManager:
                         return
                     durl = dem_tpl.format(z=dz, x=dx, y=dy)
                     assert_offline_source_allowed(durl, allow_localhost=self.allow_localhost_download)
-                    async with sem:
+                    async with sem, self._transfer_slots:
                         if dem_bytes >= OFFLINE_DEM_MAX_BYTES:
                             return
                         try:
@@ -2590,8 +2596,10 @@ class OfflinePackManager:
                 pass
             except Exception:
                 pass
-        job["status"] = "cancelled"
-        job["updated_at"] = time.time()
+        if job["status"] in ("queued", "running"):
+            job["status"] = "cancelled"
+            job["updated_at"] = time.time()
+        self._tasks.pop(clean_id, None)
         return copy.deepcopy(job)
 
     async def close(self) -> None:

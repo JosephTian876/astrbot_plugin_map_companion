@@ -194,7 +194,8 @@ def test_pmtiles_v3_roundtrip_hilbert_and_byte_range():
 def test_strict_oss_tos_guard_blocks_commercial_sources():
     # Allowed open sources
     assert assert_offline_source_allowed("https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf")
-    assert assert_offline_source_allowed("https://tile.openstreetmap.org/{z}/{x}/{y}.png")
+    with pytest.raises(PermissionError):
+        assert_offline_source_allowed("https://tile.openstreetmap.org/{z}/{x}/{y}.png")
     assert assert_offline_source_allowed("https://build.protomaps.com/20261122.pmtiles")
 
     # Unconditionally blocked commercial sources (Esri, AMap, Google, Tianditu, Mapbox, random HTTP)
