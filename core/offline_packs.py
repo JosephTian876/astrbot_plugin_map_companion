@@ -1741,11 +1741,15 @@ class OfflinePackManager:
         packs = self.list_installed_packs()
         total_bytes = sum(int(p.get("size_bytes") or 0) for p in packs if p.get("managed"))
         mounted_bytes = sum(int(p.get("size_bytes") or 0) for p in packs if p.get("external"))
-        active_jobs = [copy.deepcopy(j) for j in self._jobs.values()]
-        active_jobs.sort(key=lambda j: float(j.get("updated_at") or 0.0), reverse=True)
+        # Worker threads may read status while the event loop registers another job.
+        jobs = [j.copy() for j in self._jobs.copy().values()]
+        jobs.sort(key=lambda j: float(j.get("updated_at") or 0.0), reverse=True)
+        ended = {"completed", "failed", "cancelled"}
+        active_jobs = [j for j in jobs if j.get("status") not in ended]
+        recent = [j for j in jobs if j.get("status") in ended][:12]
         return {
             "packs": packs,
-            "active_jobs": active_jobs[:12],
+            "active_jobs": copy.deepcopy(active_jobs + recent),
             "storage_dir": str(self.storage_dir),
             "default_storage_dir": str(self.default_storage_dir),
             "total_bytes": total_bytes,
@@ -1758,6 +1762,8 @@ class OfflinePackManager:
 
     # ------------------------------------------------------- Settings Update
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if "offline_auto_fallback" in payload and type(payload["offline_auto_fallback"]) is not bool:
+            raise ValueError("请使用明确的离线回退开关值。")
         if "offline_packs_dir" in payload:
             raw_dir = str(payload.get("offline_packs_dir") or "").strip()
             target_dir = self.default_storage_dir if not raw_dir else Path(os.path.expanduser(raw_dir)).resolve()
@@ -1774,9 +1780,10 @@ class OfflinePackManager:
                 self._invalidate_catalog()
 
         if "offline_auto_fallback" in payload:
-            self.offline_auto_fallback = bool(payload["offline_auto_fallback"])
-            self.config["offline_auto_fallback"] = self.offline_auto_fallback
-            self._save_setting(self.SETTINGS_FALLBACK_KEY, self.offline_auto_fallback)
+            with self._catalog_lock:
+                self._save_setting(self.SETTINGS_FALLBACK_KEY, payload["offline_auto_fallback"])
+                self.offline_auto_fallback = payload["offline_auto_fallback"]
+                self.config["offline_auto_fallback"] = self.offline_auto_fallback
 
         return {
             "storage_dir": str(self.storage_dir),

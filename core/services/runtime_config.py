@@ -111,6 +111,7 @@ class RuntimeConfigService(StateSnapshotMixin):
                 else str(self.config.get("default_role_name", DEFAULT_ROLE_NAME))
             ),
             "map_engine_tier": str(self.config.get("map_engine_tier", "auto")),
+            "offline_auto_fallback": self.offline_packs.offline_auto_fallback,
             "default_map_style": (
                 str(self.config.get("default_map_style") or "3d_buildings").strip().lower()
                 if str(self.config.get("default_map_style") or "3d_buildings").strip().lower()

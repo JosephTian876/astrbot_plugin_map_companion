@@ -26,9 +26,13 @@ def manager(tmp_path):
 
 
 SOURCE = "http://127.0.0.1:12344/tiles/{z}/{x}/{y}"
-REGION = dict(
-    tier="city_light", bbox=[10, 10, 11, 11], min_zoom=0, max_zoom=1, source_url=SOURCE
-)
+REGION = {
+    "tier": "city_light",
+    "bbox": [10, 10, 11, 11],
+    "min_zoom": 0,
+    "max_zoom": 1,
+    "source_url": SOURCE,
+}
 
 
 @pytest.mark.parametrize("prefix", ["", "a.", "b.", "c."])
@@ -75,10 +79,10 @@ def test_tile_range_limit_is_exact():
 @pytest.mark.parametrize(
     "bad",
     [
-        dict(concurrency="no"),
-        dict(min_zoom=16),
-        dict(tier="global_base", max_zoom=6),
-        dict(bbox=[12, 10, 11, 11]),
+        {"concurrency": "no"},
+        {"min_zoom": 16},
+        {"tier": "global_base", "max_zoom": 6},
+        {"bbox": [12, 10, 11, 11]},
     ],
 )
 async def test_invalid_plan_has_no_side_effects(manager, bad):
@@ -233,3 +237,57 @@ async def test_close_before_first_turn_marks_cancelled(manager):
     await manager.close()
     assert not manager._tasks
     assert manager._jobs[jid]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_status_keeps_every_active_download_and_recent_results(manager):
+    try:
+        jobs = [
+            manager.start_download({**REGION, "bbox": [i, 10, i + 1, 11]})
+            for i in range(13)
+        ]
+        for i in range(16):
+            manager._jobs[str(i)] = {
+                "job_id": str(i),
+                "updated_at": i,
+                "status": "failed",
+            }
+        listed = manager.list_status()["active_jobs"]
+        assert {j["job_id"] for j in listed if j["status"] == "queued"} == {
+            j["job_id"] for j in jobs
+        }
+        assert [j["job_id"] for j in listed if j["status"] == "failed"] == [
+            str(i) for i in range(15, 3, -1)
+        ]
+        listed[0]["status"] = "cancelled"
+        assert manager._jobs[listed[0]["job_id"]]["status"] != "cancelled"
+    finally:
+        await manager.close()
+
+
+def test_fallback_is_read_from_effective_manager_across_restart(tmp_path):
+    from core.map_service import MapCompanionService
+
+    for initial in (True, False):
+        service = MapCompanionService(data_dir=tmp_path, offline_weather_only=True)
+        try:
+            assert service._public_config()["offline_auto_fallback"] is initial
+            service.offline_packs.update_settings({"offline_auto_fallback": False})
+            assert service._public_config()["offline_auto_fallback"] is False
+            assert service.offline_packs.list_status()["offline_auto_fallback"] is False
+        finally:
+            service.close()
+
+
+def test_invalid_or_failed_setting_keeps_effective_value(manager, monkeypatch):
+    assert manager.offline_auto_fallback
+    with pytest.raises(ValueError):
+        manager.update_settings({"offline_auto_fallback": "false"})
+
+    def fail(*args):
+        raise RuntimeError("full")
+
+    monkeypatch.setattr(manager, "_save_setting", fail)
+    with pytest.raises(RuntimeError):
+        manager.update_settings({"offline_auto_fallback": False})
+    assert manager.offline_auto_fallback
