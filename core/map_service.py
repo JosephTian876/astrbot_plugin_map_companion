@@ -261,6 +261,7 @@ class MapCompanionService(
         )
         self.expansion_hub = ExpansionPackHub(
             data_dir=self.data_dir,
+            geocoder=self.geo_gateway.offline_geocoder,
             config=self.config,
             offline_packs=self.offline_packs,
         )

@@ -1227,7 +1227,7 @@ async def performance_tuning_reset(ctx: RouterContext, req: NeutralRequest) -> H
 @route_handler("packs_list")
 async def packs_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        return ok(ctx.service.list_expansion_packs())
+        return ok(await asyncio.to_thread(ctx.service.list_expansion_packs))
     except Exception as exc:
         return err(f"读取拓展包目录失败：{exc}", 500)
 
@@ -1235,7 +1235,7 @@ async def packs_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 @route_handler("packs_capabilities")
 async def packs_capabilities(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        return ok(ctx.service.get_expansion_capabilities())
+        return ok(await asyncio.to_thread(ctx.service.get_expansion_capabilities))
     except Exception as exc:
         return err(f"读取拓展包能力状态失败：{exc}", 500)
 

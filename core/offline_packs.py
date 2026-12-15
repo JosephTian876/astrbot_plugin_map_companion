@@ -743,12 +743,13 @@ def inspect_mbtiles(file_path: str | Path) -> dict[str, Any]:
         fmt = str(meta.get("format") or "pbf").strip().lower()
         is_vector = fmt in ("pbf", "mvt", "application/x-protobuf", "")
         dem_tile_count = 0
-        dem_max_zoom = 0
+        dem_min_zoom = dem_max_zoom = 0
         if "dem_tiles" in tables:
-            drow = conn.execute("SELECT COUNT(*), COALESCE(MAX(zoom_level), 0) FROM dem_tiles").fetchone()
+            drow = conn.execute("SELECT COUNT(*), MAX(zoom_level), MIN(zoom_level) FROM dem_tiles").fetchone()
             if drow:
                 dem_tile_count = int(drow[0] or 0)
                 dem_max_zoom = int(drow[1] or 0)
+                dem_min_zoom = int(drow[2] or 0)
         cached_route_count = 0
         if "cached_routes" in tables:
             rrow = conn.execute("SELECT COUNT(*) FROM cached_routes").fetchone()
@@ -772,6 +773,7 @@ def inspect_mbtiles(file_path: str | Path) -> dict[str, Any]:
             "has_dem": dem_tile_count > 0,
             "dem_tile_count": dem_tile_count,
             "dem_max_zoom": dem_max_zoom,
+            "dem_min_zoom": dem_min_zoom,
             "cached_route_count": cached_route_count,
         }
     finally:
@@ -1136,6 +1138,7 @@ class OfflinePackManager:
         self._natural_earth_path = self.plugin_root / "data" / "natural_earth_110m.json"
         self._legacy_offline_geo_path = self.plugin_root / "assets" / "offline_world_geo.json"
         self._natural_earth_cache: dict[str, Any] | None = None
+        self._hd_layers: dict[str, tuple[list[Any], int]] = {}
 
         self._pmtiles_readers: dict[str, PMTilesReader] = {}
         self._mbtiles_readers: dict[str, MBTilesReader] = {}
@@ -1226,18 +1229,47 @@ class OfflinePackManager:
         for key, fallback_rel in default_map.items():
             meta = raw_layers.get(key) if isinstance(raw_layers.get(key), dict) else {}
             rel = str(meta.get("path") or fallback_rel).replace("\\", "/")
-            fpath = self.data_dir / "packs" / pack_id / rel
-            if fpath.is_file():
+            try:
+                fpath = (geo_dir.parent / rel).resolve()
+                if not fpath.is_relative_to(geo_dir.resolve()) or not fpath.is_file():
+                    continue
+                if fpath.suffix.lower() != ".geojson":
+                    continue
+                identity = self._file_identity(fpath)
+                marker = [str(fpath), *identity]
+                cached = self._hd_layers.get(key)
+                if cached and cached[0] == marker:
+                    count = cached[1]
+                else:
+                    with fpath.open(encoding="utf8") as stream:
+                        data = json.load(stream)
+                    features = data.get("features") if isinstance(data, dict) else None
+                    count = len(features) if (isinstance(features, list)
+                        and data.get("type") == "FeatureCollection" and all(
+                            isinstance(feature, dict) and feature.get("type") == "Feature"
+                            and isinstance(feature.get("geometry"), dict)
+                            and feature["geometry"].get("coordinates") for feature in features
+                        )) else 0
+                    del data, features
+                    self._hd_layers[key] = (marker, count)
+                if not count:
+                    continue
+                version = hashlib.blake2s(repr(marker).encode(), digest_size=10).hexdigest()
+                rel = fpath.relative_to(geo_dir.parent.resolve()).as_posix()
                 layers[key] = {
                     "path": rel,
-                    "url": f"./api/packs/{pack_id}/files/{rel}",
+                    "url": f"./api/packs/{pack_id}/files/{rel}?v={version}",
+                    "content_version": version,
                     "scale": str(meta.get("scale") or "1:10m"),
-                    "bytes": int(meta.get("bytes") or fpath.stat().st_size),
-                    "feature_count": int(meta.get("feature_count") or 0),
+                    "bytes": identity[2],
+                    "feature_count": count,
                 }
+            except (OSError, ValueError, RecursionError):
+                continue
         return {
             "installed": bool(layers),
             "pack_id": pack_id,
+            "content_version": hashlib.blake2s(repr(layers).encode(), digest_size=10).hexdigest() if layers else "",
             "scale": "1:10m" if layers else "1:110m",
             "layers": layers,
         }
@@ -1394,6 +1426,7 @@ class OfflinePackManager:
                 "has_dem": bool(info.get("has_dem")),
                 "dem_tile_count": int(info.get("dem_tile_count") or 0),
                 "dem_max_zoom": int(info.get("dem_max_zoom") or 0),
+                "dem_min_zoom": int(info.get("dem_min_zoom") or 0),
                 "cached_route_count": int(info.get("cached_route_count") or 0),
                 "attribution": info["attribution"],
                 "tier": info.get("tier") or ("local_mount" if not managed else "city_light"),
@@ -2705,12 +2738,13 @@ class OfflinePackManager:
         # Sort so broader/global packs render first and higher-detail city packs layer cleanly on top
         installed.sort(key=lambda p: (int(p.get("max_zoom") or 0), -int(p.get("size_bytes") or 0)))
 
-        has_vector_pack = False
         has_3d_buildings = False
-        pack_max_zoom = 8.0
+        pack_max_zoom = 10.0
         zh_expr = _build_zh_label_expr()
 
         for idx, pack in enumerate(installed):
+            if pack.get("tile_count") == 0:
+                continue
             pid = pack["pack_id"]
             src_id = f"offline-pack-{idx}"
             if base.startswith("mcbridge://"):
@@ -2726,7 +2760,6 @@ class OfflinePackManager:
             pack_max_zoom = max(pack_max_zoom, float(min(19.5, max_z + 5.0)))
 
             if pack.get("is_vector"):
-                has_vector_pack = True
                 sources[src_id] = {
                     "type": "vector",
                     "tiles": [tile_url],
@@ -3019,7 +3052,8 @@ class OfflinePackManager:
         # v3.2.0: if any installed regional pack includes low-res Terrarium DEM tiles (z0..z10), attach offline 3D terrain!
         dem_packs = [p for p in installed if p.get("has_dem")]
         has_offline_dem = len(dem_packs) > 0
-        dem_max_z = max((int(p.get("dem_max_zoom") or 10) for p in dem_packs), default=0)
+        dem_max_z = max((int(p.get("dem_max_zoom") or 0) for p in dem_packs), default=0)
+        dem_min_z = min((int(p.get("dem_min_zoom") or 0) for p in dem_packs), default=0)
         if has_offline_dem:
             dem_tile_url = (
                 "mcbridge://offline-dem/{z}/{x}/{y}"
@@ -3031,7 +3065,7 @@ class OfflinePackManager:
                 "tiles": [dem_tile_url],
                 "tileSize": 256,
                 "encoding": "terrarium",
-                "minzoom": 5,
+                "minzoom": max(0, min(dem_min_z, dem_max_z, OFFLINE_DEM_MAX_ZOOM)),
                 "maxzoom": min(OFFLINE_DEM_MAX_ZOOM, max(0, dem_max_z)),
                 "attribution": "Elevation © Mapzen / AWS Open Data (Offline Bundled Terrarium)",
             }
@@ -3042,7 +3076,7 @@ class OfflinePackManager:
             "metadata": {
                 "mc_style_mode": "offline_globe",
                 "mc_offline": True,
-                "mc_max_zoom": pack_max_zoom if has_vector_pack else 10.0,
+                "mc_max_zoom": pack_max_zoom,
                 "mc_has_3d_buildings": has_3d_buildings,
                 "mc_has_terrain": has_offline_dem,
                 "mc_dem_max_zoom": dem_max_z,

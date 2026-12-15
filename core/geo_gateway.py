@@ -2722,7 +2722,7 @@ class GeoGateway:
 
             aliases = [
                 cls._normalize_city_token(str(item.get(key) or "").lower())
-                for key in ("en_name", "en", "zh_name", "ja_name")
+                for key in ("en_name", "en", "zh_name", "ja_name", "asciiname", "matched_alias")
             ]
             score = 0
             if not q_norm:
@@ -2803,11 +2803,12 @@ class GeoGateway:
 
         def _append(item: dict[str, Any]) -> None:
             norm_name = self._normalize_city_token(str(item.get("name") or "")) if city_only else str(item.get("name") or "").lower()
-            key = (
-                f"{norm_name}::{round(float(item.get('lat', 0.0)), 1)}::{round(float(item.get('lng', 0.0)), 1)}"
-                if city_only
-                else f"{str(item.get('name', '')).lower()}::{str(item.get('city', '')).lower()}::{round(float(item.get('lat', 0.0)), 3)}"
-            )
+            stable_id = item.get("geonameid") or item.get("place_id")
+            if stable_id:
+                key = f"{item.get('source')}::{stable_id}"
+            else:
+                key = (f"{norm_name}::{round(float(item.get('lat', 0.0)), 4)}::"
+                       f"{round(float(item.get('lng', 0.0)), 4)}")
             if key in seen_names:
                 return
             seen_names.add(key)
@@ -2865,9 +2866,12 @@ class GeoGateway:
                     limit=max(limit, 8),
                     city_only=city_only,
                 )
+                if city_only:
+                    pack_hits = self._rank_city_results(raw_q, pack_hits)
+                before = len(results)
                 for item in pack_hits:
                     _append(item)
-                pack_hits_count = len(pack_hits)
+                pack_hits_count = len(results) - before
             except Exception as exc:
                 diagnostics.logger.debug("Offline geocoder pack search skipped: %s", type(exc).__name__)
 

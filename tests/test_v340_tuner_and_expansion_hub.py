@@ -219,6 +219,23 @@ def test_performance_tuner_service_persistence_and_hot_apply() -> None:
 # 3. Unified Expansion Pack Hub (SHA-256, Zip-Slip, Range Resume, Safe Uninstall)
 # =====================================================================
 
+def _mini_geocoder_bytes() -> bytes:
+    import sqlite3
+
+    db = sqlite3.connect(":memory:")
+    try:
+        db.executescript("""
+            CREATE TABLE countries (iso TEXT, country TEXT);
+            CREATE TABLE places (geonameid INTEGER, name TEXT, zh_name TEXT, ja_name TEXT, asciiname TEXT,
+                                 lat REAL, lon REAL, feature_code TEXT, country_code TEXT, population INTEGER,
+                                 timezone TEXT);
+            INSERT INTO places VALUES (1, 'Test', '测试', 'テスト', 'Test', 0, 0, 'PPL', '', 1, 'UTC');
+        """)
+        return db.serialize()
+    finally:
+        db.close()
+
+
 def test_expansion_hub_security_tamper_zipslip_symlink_and_safe_uninstall() -> None:
     with tempfile.TemporaryDirectory() as td:
         data_dir = Path(td)
@@ -239,8 +256,16 @@ def test_expansion_hub_security_tamper_zipslip_symlink_and_safe_uninstall() -> N
             "pack_offline_geocoder_routing_v1",
         }
 
+        doc_only = _make_zip_bytes({"geocoder/places.json": b'{"version":1}', "routing/readme.txt": b"MIT"})
+        installed = hub.import_pack_zip("pack_offline_geocoder_routing_v1", doc_only)
+        assert not installed["capabilities"]["capabilities"]["offline_bilingual_geocoder"]
+        item = next(p for p in hub.list_catalog()["packs"] if p["pack_id"] == "pack_offline_geocoder_routing_v1")
+        assert item["installed"] and not item["usable"] and item["unavailable_reason"]
+        hub.uninstall_pack("pack_offline_geocoder_routing_v1")
+
         good_zip = _make_zip_bytes(
             {
+                "geocoder/geocoder.sqlite3": _mini_geocoder_bytes(),
                 "geocoder/places.json": b'{"version":1}',
                 "routing/readme.txt": b"MIT/CC0",
             }
@@ -400,7 +425,10 @@ async def test_v340_http_routes_end_to_end() -> None:
                 assert r_packs.status == 200
                 assert len((await r_packs.json())["data"]["packs"]) == 2
 
-                pack_zip = _make_zip_bytes({"geocoder/cities.json": b'{"ok":true}'})
+                pack_zip = _make_zip_bytes({
+                    "geocoder/cities.json": b'{"ok":true}',
+                    "geocoder/geocoder.sqlite3": _mini_geocoder_bytes(),
+                })
                 r_imp = await client.post(
                     "/api/packs/import",
                     json={

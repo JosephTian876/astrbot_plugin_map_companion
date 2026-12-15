@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import diagnostics
+from .weather_service import resolve_tzinfo
 
 GEOCODER_PACK_ID = "pack_offline_geocoder_routing_v1"
 GEOCODER_REL_PATH = Path("geocoder") / "geocoder.sqlite3"
@@ -41,7 +42,7 @@ class OfflineGeocoderPack:
         self._packs_root: Path | None = Path(packs_root).resolve() if packs_root else None
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
-        self._conn_key: tuple[str, float, int] | None = None
+        self._conn_key: tuple[str, int, int, int] | None = None
 
     def set_packs_root(self, packs_root: str | Path | None) -> None:
         with self._lock:
@@ -55,7 +56,8 @@ class OfflineGeocoderPack:
         return candidate if candidate.is_file() else None
 
     def is_available(self) -> bool:
-        return self.db_path() is not None
+        with self._lock:
+            return self._get_conn_locked() is not None
 
     def close(self) -> None:
         with self._lock:
@@ -77,7 +79,7 @@ class OfflineGeocoderPack:
             return None
         try:
             st = path.stat()
-            key = (str(path), st.st_mtime, st.st_size)
+            key = (str(path), st.st_mtime_ns, st.st_size, st.st_ino)
         except OSError:
             self._close_locked()
             return None
@@ -85,11 +87,23 @@ class OfflineGeocoderPack:
             return self._conn
         self._close_locked()
         try:
-            uri = f"file:{path.as_posix()}?mode=ro"
+            uri = f"{path.as_uri()}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=2.0)
+            self._conn = conn
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only = ON")
-            self._conn = conn
+            # Probe the actual fallback query shape once per database revision.
+            first = conn.execute("""
+                SELECT p.geonameid, p.name, p.zh_name, p.ja_name, p.asciiname,
+                       p.lat, p.lon, p.feature_code, p.country_code, p.population,
+                       p.timezone, c.country
+                FROM places p LEFT JOIN countries c ON c.iso = p.country_code
+                WHERE p.lat BETWEEN -90 AND 90 AND p.lon BETWEEN -180 AND 180
+                LIMIT 1
+            """).fetchone()
+            if not first:
+                self._close_locked()
+                return None
             self._conn_key = key
             return conn
         except Exception as exc:
@@ -118,11 +132,16 @@ class OfflineGeocoderPack:
         region = country_name or cc
         fcode = str(row["feature_code"] or "").strip().upper()
         kind = "city" if fcode.startswith(_CITY_FEATURE_PREFIXES) else "landmark"
+        tz = str(row["timezone"] or "").strip()
+        if tz and resolve_tzinfo(tz)[1] != tz:
+            tz = ""
         return {
             "source": "offline_geocoder_pack",
             "geonameid": int(row["geonameid"]),
             "name": display_name,
             "en_name": en_name,
+            "ja_name": ja_name,
+            "asciiname": str(row["asciiname"] or "") if "asciiname" in row.keys() else "",
             "zh_name": zh_name,
             "city": display_name,
             "region": region,
@@ -130,7 +149,9 @@ class OfflineGeocoderPack:
             "kind": kind,
             "lat": round(float(row["lat"]), 6),
             "lng": round(float(row["lon"]), 6),
-            "timezone": str(row["timezone"] or "").strip() or "UTC",
+            "timezone": tz,
+            "timezone_known": bool(tz),
+            "timezone_source": "geocoder" if tz else "unknown",
             "population": int(row["population"] or 0),
             "indoor_or_outdoor": "outdoor",
         }
@@ -146,6 +167,8 @@ class OfflineGeocoderPack:
         clean = str(query or "").strip()
         if not clean:
             return []
+        if city_only and len(clean) > 1:
+            clean = clean.removesuffix("市")
         cap = max(1, min(30, int(limit or 10)))
         fts_q = self._build_fts_query(clean)
 
@@ -159,17 +182,18 @@ class OfflineGeocoderPack:
                     rows = list(
                         conn.execute(
                             """
-                            SELECT p.geonameid, p.name, p.zh_name, p.ja_name, p.lat, p.lon,
+                            SELECT p.geonameid, p.name, p.zh_name, p.ja_name, p.asciiname, p.lat, p.lon,
                                    p.feature_code, p.country_code, p.population, p.timezone,
                                    COALESCE(c.country, '') AS country_name
                             FROM places_fts f
                             JOIN places p ON p.geonameid = f.rowid
                             LEFT JOIN countries c ON c.iso = p.country_code
                             WHERE places_fts MATCH ?
+                              AND (? = 0 OR p.feature_code LIKE 'PPL%' OR p.feature_code LIKE 'ADM%')
                             ORDER BY p.population DESC
                             LIMIT ?
                             """,
-                            (fts_q, cap * 2),
+                            (fts_q, int(city_only), cap * 2),
                         ).fetchall()
                     )
                 except sqlite3.Error as exc:
@@ -182,16 +206,17 @@ class OfflineGeocoderPack:
                     rows = list(
                         conn.execute(
                             """
-                            SELECT p.geonameid, p.name, p.zh_name, p.ja_name, p.lat, p.lon,
+                            SELECT p.geonameid, p.name, p.zh_name, p.ja_name, p.asciiname, p.lat, p.lon,
                                    p.feature_code, p.country_code, p.population, p.timezone,
                                    COALESCE(c.country, '') AS country_name
                             FROM places p
                             LEFT JOIN countries c ON c.iso = p.country_code
-                            WHERE p.zh_name LIKE ? OR p.asciiname LIKE ? OR p.name LIKE ?
+                            WHERE (p.zh_name LIKE ? OR p.asciiname LIKE ? OR p.name LIKE ? OR p.ja_name LIKE ?)
+                              AND (? = 0 OR p.feature_code LIKE 'PPL%' OR p.feature_code LIKE 'ADM%')
                             ORDER BY p.population DESC
                             LIMIT ?
                             """,
-                            (like_pat, like_pat, like_pat, cap * 2),
+                            (like_pat, like_pat, like_pat, like_pat, int(city_only), cap * 2),
                         ).fetchall()
                     )
                 except sqlite3.Error:
@@ -202,6 +227,10 @@ class OfflineGeocoderPack:
             item = self._row_to_item(r)
             if city_only and item["kind"] != "city":
                 continue
+            item["matched_alias"] = next(
+                (item[field] for field in ("zh_name", "en_name", "ja_name", "asciiname")
+                 if clean.casefold() in item[field].casefold()), ""
+            )
             results.append(item)
             if len(results) >= cap:
                 break
@@ -227,7 +256,7 @@ class OfflineGeocoderPack:
             try:
                 rows = conn.execute(
                     """
-                    SELECT p.geonameid, p.name, p.zh_name, p.ja_name, p.lat, p.lon,
+                    SELECT p.geonameid, p.name, p.zh_name, p.ja_name, p.asciiname, p.lat, p.lon,
                            p.feature_code, p.country_code, p.population, p.timezone,
                            COALESCE(c.country, '') AS country_name
                     FROM places_rtree r

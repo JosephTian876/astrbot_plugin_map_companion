@@ -232,6 +232,69 @@ async def test_choice_2a_offline_geocoder_and_hd_geo_packs_truly_wired(tmp_path:
         assert hd_geo["metadata"]["scale"] == "1:10m"
         assert len(hd_geo["features"]) == 1
         assert hd_geo["features"][0]["properties"]["NAME"] == "Austria"
+        assert svc.get_expansion_capabilities()["capabilities"]["offline_hd_vectors"]
+        version = base_geo["hd_pack"]["content_version"]
+        layer = hd_geo_dir / "ne_10m_admin_0_countries.geojson"
+        sample_hd["features"][0]["properties"]["NAME"] = "Changed"
+        layer.write_text(json.dumps(sample_hd), encoding="utf8")
+        replacement = svc.get_offline_geo(prefer_hd=True)
+        assert version != replacement["hd_pack"]["content_version"]
+        assert replacement["features"][0]["properties"]["NAME"] == "Changed"
+        layer.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf8")
+        assert not svc.get_expansion_capabilities()["capabilities"]["offline_hd_vectors"]
+        layer.write_bytes(b"broken")
+        assert not svc.get_offline_geo(prefer_hd=True)["hd_pack"]["installed"]
+    finally:
+        svc.close()
+
+
+@pytest.mark.asyncio
+async def test_geocoder_capabilities_and_multilingual_results_follow_database(tmp_path: Path) -> None:
+    svc = _make_service(tmp_path)
+    try:
+        root = svc.data_dir / "packs"
+        db = _create_mini_geocoder_db(root)
+        for indexed in (True, False):
+            if not indexed:
+                svc.geo_gateway.offline_geocoder.close()
+                conn = sqlite3.connect(db)
+                conn.execute("DROP TABLE places_fts")
+                conn.commit()
+                conn.close()
+            caps = svc.get_expansion_capabilities()["capabilities"]
+            assert caps["offline_bilingual_geocoder"]
+            assert not caps["offline_regional_routing"]
+            for query in ("Zurich", "苏黎世", "チューリッヒ", "苏黎世市"):
+                hits = await svc.geo_gateway.search_poi(query, mode="city", purpose="suggest")
+                hit = next(row for row in hits if row.get("geonameid") == 2657896)
+                assert hit["name"] == "苏黎世" and hit["matched_alias"] == query.removesuffix("市")
+                assert hit["timezone"] == "Europe/Zurich" and hit["timezone_known"]
+        svc.geo_gateway.offline_geocoder.close()
+        db.write_bytes(b"broken")
+        assert not svc.geo_gateway.offline_geocoder.is_available()
+        assert not svc.get_expansion_capabilities()["capabilities"]["offline_bilingual_geocoder"]
+        assert not await svc.geo_gateway.search_poi("チューリッヒ", mode="city", purpose="suggest")
+    finally:
+        svc.close()
+
+
+def test_capabilities_and_zoom_depend_on_real_layers(tmp_path: Path, monkeypatch) -> None:
+    svc = _make_service(tmp_path)
+    try:
+        packs = [{"pack_id": "image", "kind": "mbtiles", "status": "ready", "is_vector": False,
+                  "max_zoom": 16, "min_zoom": 0, "tile_count": 1}]
+        monkeypatch.setattr(svc.offline_packs, "list_installed_packs", lambda: packs)
+        monkeypatch.setattr(svc.offline_packs, "list_status", lambda: {"packs": packs})
+        caps = svc.get_expansion_capabilities()["capabilities"]
+        assert not caps["offline_geo_hd_terrain"] and not caps["pmtiles_v3_streaming"]
+        style = svc.offline_packs.build_offline_maplibre_style()
+        assert style["metadata"]["mc_max_zoom"] >= 16
+        packs[0].update(max_zoom=0, has_dem=True, dem_min_zoom=0, dem_max_zoom=0, dem_tile_count=1)
+        style = svc.offline_packs.build_offline_maplibre_style()
+        assert style["sources"]["offline-pack-0"]["maxzoom"] == 0
+        dem = style["sources"]["world-terrain-dem"]
+        assert dem["minzoom"] == dem["maxzoom"] == 0
+        assert svc.get_expansion_capabilities()["capabilities"]["offline_geo_hd_terrain"]
     finally:
         svc.close()
 

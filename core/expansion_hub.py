@@ -42,6 +42,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from . import diagnostics
+from .offline_geocoder import GEOCODER_PACK_ID, OfflineGeocoderPack
 from .proxy_config import DEFAULT_USER_AGENT, get_configured_proxy, validate_public_http_url
 
 PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
@@ -260,6 +261,7 @@ class ExpansionPackHub:
         data_dir: str | Path,
         config: Mapping[str, Any] | None = None,
         offline_packs: Any = None,
+        geocoder: OfflineGeocoderPack | None = None,
     ) -> None:
         self.data_dir = Path(data_dir).resolve()
         self.packs_dir = (self.data_dir / "packs").resolve()
@@ -268,6 +270,7 @@ class ExpansionPackHub:
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
         self.config = config if isinstance(config, Mapping) else {}
         self.offline_packs = offline_packs
+        self._geocoder = geocoder
 
         self._lock = threading.RLock()
         self._publish_lock = threading.Lock()
@@ -315,11 +318,15 @@ class ExpansionPackHub:
         try:
             st = self.offline_packs.list_status()
             packs = st.get("packs") or []
-            installed = [p for p in packs if isinstance(p, dict) and p.get("status") != "missing"]
+            installed = [p for p in packs if isinstance(p, dict) and p.get("status") == "ready"]
             total = sum(int(p.get("size_bytes") or 0) for p in installed)
             return {
                 "connected": True,
                 "installed_packs": len(installed),
+                "terrain": any(p.get("has_dem") and p.get("dem_tile_count") for p in installed),
+                "pmtiles": any(p.get("kind") == "pmtiles" and p.get("tile_count") != 0 for p in installed),
+                "buildings": any(p.get("has_3d_buildings") and p.get("tile_count") != 0 for p in installed),
+                "cached_routes": any(p.get("cached_route_count", 0) for p in installed),
                 "total_bytes": total,
                 "storage_dir": str(st.get("storage_dir") or ""),
             }
@@ -342,6 +349,24 @@ class ExpansionPackHub:
             tiers.append({"tier": "proxy", "label": "官方源直连", "url": spec.proxy_url_template, "proxy": ""})
         tiers.append({"tier": "manual_zip", "label": "100% 离线手动拖入 .zip 导入", "url": "", "proxy": ""})
         return tiers
+
+    def _readiness(self, pack_id: str, installed: bool) -> dict[str, Any]:
+        """Report only data that can be consumed by an installed reader."""
+        ready = False
+        reason = "not_installed"
+        if installed and pack_id == GEOCODER_PACK_ID:
+            reader = self._geocoder or OfflineGeocoderPack(self.packs_dir)
+            try:
+                ready = reader.is_available()
+            finally:
+                if self._geocoder is None:
+                    reader.close()
+            reason = "" if ready else "missing_or_invalid_geocoder"
+        elif installed:
+            info = self.offline_packs.get_hd_geo_pack_info() if self.offline_packs else {}
+            ready = bool(info.get("layers"))
+            reason = "" if ready else "missing_or_invalid_hd_layers"
+        return {"usable": ready, "unavailable_reason": reason}
 
     def list_catalog(self) -> dict[str, Any]:
         """List all 5 AAA packs with live install state, resumable .part progress, and disk stats."""
@@ -372,6 +397,7 @@ class ExpansionPackHub:
             item.update(
                 {
                     "installed": installed,
+                    **self._readiness(spec.pack_id, installed),
                     "installed_version": str((meta or {}).get("version") or ""),
                     "installed_at": str((meta or {}).get("installed_at") or ""),
                     "installed_sha256": str((meta or {}).get("sha256") or ""),
@@ -403,21 +429,26 @@ class ExpansionPackHub:
 
     def get_capabilities(self) -> dict[str, Any]:
         """Return unlocked runtime capability flags across installed packs (and offline_packs bridge)."""
-        installed_ids: list[str] = []
-        flags: dict[str, bool] = {}
+        installed_ids = []
+        readiness = {}
         for spec in EXPANSION_PACK_CATALOG:
-            is_inst = self._read_pack_meta(spec.pack_id) is not None
-            if is_inst:
+            installed = self._pack_dir(spec.pack_id).is_dir()
+            if installed:
                 installed_ids.append(spec.pack_id)
-            for cap in spec.capabilities:
-                flags[cap] = flags.get(cap, False) or is_inst
-
+            readiness[spec.pack_id] = self._readiness(spec.pack_id, installed)
         offline_summary = self._offline_packs_bridge_summary()
-        if offline_summary.get("installed_packs", 0) > 0:
-            flags["offline_geo_hd_terrain"] = True
-            flags["pmtiles_v3_streaming"] = True
-
+        flags = {
+            "offline_bilingual_geocoder": readiness[GEOCODER_PACK_ID]["usable"],
+            "offline_hd_vectors": readiness["pack_offline_geo_hd_v1"]["usable"],
+            "offline_geo_hd_terrain": bool(offline_summary.get("terrain")),
+            "offline_city_3d_buildings": bool(offline_summary.get("buildings")),
+            "pmtiles_v3_streaming": bool(offline_summary.get("pmtiles")),
+            "offline_cached_routes": bool(offline_summary.get("cached_routes")),
+            "offline_route_estimates": True,
+            "offline_regional_routing": False,
+        }
         return {
+            "pack_status": readiness,
             "installed_pack_ids": installed_ids,
             "capabilities": flags,
             "offline_packs_bridge": offline_summary,
@@ -529,6 +560,8 @@ class ExpansionPackHub:
 
             # Keep the last working copy even if the rollback rename itself fails.
             with self._publish_lock:
+                if clean_id == GEOCODER_PACK_ID and self._geocoder is not None:
+                    self._geocoder.close()
                 swapped_old = target_dir.exists()
                 if swapped_old:
                     os.replace(target_dir, backup_dir)
@@ -875,6 +908,8 @@ class ExpansionPackHub:
         """1-click safe uninstall reclaiming 100% of pack disk space without touching world.sqlite3 or custom_avatars/."""
         clean_id = validate_pack_id(pack_id)
         self.cancel_download(clean_id)
+        if clean_id == GEOCODER_PACK_ID and self._geocoder is not None:
+            self._geocoder.close()
         target_dir = self._pack_dir(clean_id)
         reclaimed = 0
         existed = target_dir.is_dir()
