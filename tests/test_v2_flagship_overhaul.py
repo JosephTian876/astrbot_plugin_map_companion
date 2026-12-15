@@ -1,8 +1,8 @@
 """v2 Flagship Overhaul regression & integration tests for astrbot_plugin_map_companion.
 
 Covers:
-1. Strict `role.profile.avatar_data_url` FIRST priority in `CharacterAvatarBridge`
-   (direct read-only SQLite fallback), beating `panel_brand_icon`, `together`, and `reference_assets`.
+1. Only an authorized public profile supplies a role avatar. Private SQLite rows, brand icons
+   and reference assets cannot override the host response or fill a missing image.
 2. `BrandIconBridge` custom top-left icon upload, magic-byte validation,
    SVG/oversize rejection, reset to built-in `logo.png`, and HTTP routes + 304 ETag.
 3. `DiskMemoryTileCache` persistence, LRU eviction, HARD TOS guard blocking Google 3D,
@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock, patch
 from aiohttp.test_utils import AioHTTPTestCase
 from PIL import Image
 
+from avatar_host_fixture import AvatarHost
 from bridges.avatar_bridge import CharacterAvatarBridge
 from bridges.brand_icon_bridge import BrandIconBridge
 from bridges.scene_art_bridge import SceneArtBridge
@@ -112,7 +113,9 @@ class TestRoleProfileAvatarPriority(unittest.IsolatedAsyncioTestCase):
                     data_root=pc_data,
                     runtime=SimpleNamespace(data_root=pc_data),
                 )
-                fake_host = SimpleNamespace(controller=fake_controller)
+                host = AvatarHost(PNG_RED)
+                host.controller = fake_controller
+                fake_host = host.window
                 ab = CharacterAvatarBridge(
                     svc,
                     host_api_fn=lambda: fake_host,
@@ -134,7 +137,7 @@ class TestRoleProfileAvatarPriority(unittest.IsolatedAsyncioTestCase):
             finally:
                 svc.storage.close()
 
-    async def test_fallback_to_brand_icon_before_reference_asset(self):
+    async def test_reject_unscoped_brand_icon_and_reference_asset(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data_dir = root / "map_data"
@@ -160,8 +163,9 @@ class TestRoleProfileAvatarPriority(unittest.IsolatedAsyncioTestCase):
                 )
 
                 res = await ab.sync_from_companion(role_id="companion")
-                self.assertTrue(res["synced"])
-                self.assertIn("面板图标", res["avatar"]["source_detail"])
+                self.assertFalse(res["synced"])
+                self.assertEqual(res["avatar"]["source"], "monogram")
+                self.assertIsNone(ab.get_avatar_bytes())
             finally:
                 svc.storage.close()
 

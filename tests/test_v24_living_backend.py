@@ -363,7 +363,9 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         r_custom = await self.client.get("/api/avatar/user")
         self.assertEqual(r_custom.status, 200)
         self.assertEqual(r_custom.content_type, "image/webp")
-        self.assertEqual(await r_custom.read(), webp_bytes)
+        display = await r_custom.read()
+        self.assertEqual(display, self.user_avatar_bridge.store.render(webp_bytes).data)
+        self.assertEqual(display, base64.b64decode(up_data["data_url"].split(",", 1)[1]))
 
         # 8. Upload valid PNG via multipart/form-data
         png_bytes = _make_png((30, 180, 120))
@@ -937,10 +939,10 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         self.assertEqual(len(self.qq_fetch_calls), 1)
 
         # Expire TTL manually & simulate upstream outage -> graceful stale cache fallback!
-        meta_path = self.user_avatar_bridge._safe_path("user_qq_cache.meta.json")
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        slot = "user-cache-" + self.user_avatar_bridge._source().owner
+        meta = self.user_avatar_bridge.store.meta(slot)
         meta["fetched_at"] = 0.0
-        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        self.svc.storage.save_setting("display_image:" + slot, meta)
 
         self.qq_avatar_bytes = b""  # upstream returns 404
         r2 = await self.client.get("/api/avatar/user")

@@ -759,6 +759,7 @@ class StateSnapshotMixin(MapServiceBase):
             binding = {} if is_group else self._private_chat_binding_info()
             permissions = binding.pop("permissions", None)
             role_activities = binding.pop("activities", [])
+            user_av = None if is_group else self._user_avatar_meta(rid)
             return {
                 "client_scope": "" if is_group else self.client_scope(rid),
                 "world_revision": "" if is_group else world_revision(world, places, edges),
@@ -812,8 +813,8 @@ class StateSnapshotMixin(MapServiceBase):
                 "role_activities": role_activities,
                 "avatar": None if is_group else self._avatar_meta(role_id=world.role_id, role_name=world.role_name),
                 "user_avatar_mode": self._user_avatar_mode(),
-                "user_avatar_url": "" if is_group else str(self._user_avatar_meta().get("user_avatar_url") or ""),
-                "user_avatar": None if is_group else self._user_avatar_meta(),
+                "user_avatar_url": str((user_av or {}).get("user_avatar_url") or ""),
+                "user_avatar": user_av,
                 "brand_icon": self._brand_icon_meta(),
                 "scene_art": scene_art,
                 "capabilities": {} if is_group else self._scene_art_capabilities(snapshot),
@@ -897,7 +898,6 @@ class StateSnapshotMixin(MapServiceBase):
                 indoor_spaces, places=places, presence=presence, snapshot=snapshot,
                 activity=stage2["spatial_activity"],
             )
-            user_av = None if is_group else self._user_avatar_meta()
             wishlist_items = [] if is_group else self.storage.list_wishlist_pins(world.world_id, rid)
             places_payload = self._serialize_places_with_wishlist(
                 world.world_id, rid, places=places, wishlist_items=wishlist_items, is_group=is_group
@@ -905,6 +905,7 @@ class StateSnapshotMixin(MapServiceBase):
             binding = {} if is_group else self._private_chat_binding_info()
             permissions = binding.pop("permissions", None)
             role_activities = binding.pop("activities", [])
+            user_av = None if is_group else self._user_avatar_meta(rid)
             return {
                 "client_scope": "" if is_group else self.client_scope(rid),
                 "world_revision": "" if is_group else world_revision(world, places, edges),

@@ -21,6 +21,10 @@ from typing import Any
 from unittest.mock import patch
 
 import aiohttp
+import io
+from PIL import Image
+
+from avatar_host_fixture import AvatarHost
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -45,10 +49,15 @@ from core.proxy_config import (
     validate_proxy_url,
 )
 
-# Minimal valid magic-byte payloads for PNG, JPEG, and WebP
-VALID_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + b"\x00" * 32
-VALID_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01" + b"\x00" * 32
-VALID_WEBP = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 32
+def _picture(fmt):
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), "red").save(buf, format=fmt, quality=90)
+    return buf.getvalue()
+
+
+VALID_PNG = _picture("PNG")
+VALID_JPEG = _picture("JPEG")
+VALID_WEBP = _picture("WEBP")
 
 
 def _astrbot_normalize_plugin_endpoint(endpoint: str) -> str:
@@ -395,7 +404,9 @@ class TestAstrBotBridgeAvatarAndRetry(unittest.IsolatedAsyncioTestCase):
         # Add non-identity first, then identity second -> identity MUST win!
         rt.add_reference(asset_id="ref_outfit", role="outfit", payload=VALID_JPEG, position=0)
         rt.add_reference(asset_id="ref_identity", role="identity", payload=VALID_PNG, position=1)
-        host_v2 = _MockCompanionHostWithAvatar(runtime=rt)
+        granted = AvatarHost(VALID_PNG)
+        granted.controller = _MockCompanionHostWithAvatar(runtime=rt).controller
+        host_v2 = granted.window
 
         avatar_bridge = CharacterAvatarBridge(
             service,
@@ -413,7 +424,7 @@ class TestAstrBotBridgeAvatarAndRetry(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(info0["source"], "monogram")
             self.assertFalse(info0["has_image"])
 
-            # 2. Auto-sync pulls identity PNG portrait from private_companion V2 runtime!
+            # 2. Only the authorized role profile can provide an image.
             sync_res = await avatar_bridge.sync_from_companion()
             self.assertTrue(sync_res["ok"])
             self.assertTrue(sync_res["synced"])
@@ -421,14 +432,16 @@ class TestAstrBotBridgeAvatarAndRetry(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sync_res["avatar"]["mime_type"], "image/png")
             self.assertTrue(sync_res["avatar"]["data_url"].startswith("data:image/png;base64,"))
 
-            # 3. Verify fallback to together cached QQ avatar when V2 references are empty
+            # 3. The unrelated cache cannot replace the authorized image.
             tog_dir = self.tmp_path / "together_cache"
             tog_dir.mkdir(parents=True, exist_ok=True)
             (tog_dir / "qq-123456.jpg").write_bytes(VALID_JPEG)
             host_tog = _MockCompanionHostWithAvatar(runtime=None, together=_MockTogetherService(tog_dir))
             tog_res = await avatar_bridge.sync_from_companion(host_api=host_tog)
-            self.assertTrue(tog_res["ok"])
-            self.assertEqual(tog_res["avatar"]["mime_type"], "image/jpeg")
+            self.assertFalse(tog_res["ok"])
+            self.assertEqual(tog_res["avatar"]["mime_type"], "image/png")
+            granted.image = VALID_JPEG
+            self.assertTrue((await avatar_bridge.sync_from_companion())["ok"])
 
             # 4. HTTP endpoints: avatar serving, ETag 304, SSRF tile-proxy 403, invalid upload 400
             async with aiohttp.ClientSession() as client:
@@ -539,10 +552,10 @@ class TestAstrBotBridgeAvatarAndRetry(unittest.IsolatedAsyncioTestCase):
 
                 self.assertTrue(plugin.companion_bridge.is_connected)
                 self.assertEqual(len(late_host.registered), 1)
-                # Avatar should also auto-sync upon late connection!
+                # Registration without a role identity grant must never expose private assets.
                 av = plugin.avatar_bridge.get_avatar_info()
-                self.assertEqual(av["source"], "companion_sync")
-                self.assertTrue(av["has_image"])
+                self.assertEqual(av["source"], "monogram")
+                self.assertFalse(av["has_image"])
             finally:
                 await plugin.terminate()
                 rt.close()

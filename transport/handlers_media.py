@@ -122,6 +122,31 @@ def resolve_active_world_map_art_key(service: Any, world_id: str | None = None, 
 
 
 # --------------------------------------------------------------------------- Character avatar
+def _avatar_read(handler):
+    @_private_media
+    @functools.wraps(handler)
+    async def guarded(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+        role = req.q("role_id")
+        scope, world = req.q("client_scope"), req.q("world_id")
+        if scope is None and not world:
+            return await handler(ctx, req)
+
+        def current():
+            rid = role or ctx.service._primary_role_id()
+            if scope is not None and scope != ctx.service.client_scope(rid):
+                return False
+            presence = ctx.service.storage.get_presence(rid) if world else None
+            return not world or (presence and presence.world_id == world)
+
+        if await asyncio.to_thread(current):
+            result = await handler(ctx, req)
+            if await asyncio.to_thread(current):
+                return result
+        return err("授权或世界已变化，请刷新后重试。", 409, strict=True)
+
+    return guarded
+
+
 def _avatar_conflict(req: NeutralRequest, etag: str) -> HttpResult | None:
     if req.q("v") and req.q("v") != etag:
         return err("头像已更新，请刷新后重试。", 409, strict=True)
@@ -129,7 +154,7 @@ def _avatar_conflict(req: NeutralRequest, etag: str) -> HttpResult | None:
 
 
 @route_handler("avatar_character")
-@_private_media
+@_avatar_read
 async def h_avatar_character(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     role_id = req.q("role_id") or None
     loaded = await asyncio.to_thread(ctx.avatar_bridge.get_avatar_bytes, role_id=role_id)
@@ -146,13 +171,13 @@ async def _character_info(ctx: RouterContext, req: NeutralRequest, *, inline: bo
 
 
 @route_handler("avatar_info")
-@_private_media
+@_avatar_read
 async def h_avatar_info(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     return await _character_info(ctx, req, inline=False)
 
 
 @route_handler("avatar_data")
-@_private_media
+@_avatar_read
 async def h_avatar_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     return await _character_info(ctx, req, inline=True)
 
@@ -169,27 +194,33 @@ async def h_avatar_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult
                 return err(_MISSING_FILE_MSG, 400)
             role_id = _field(upload, "role_id", req.q("role_id") or None)
             return ok(
-                ctx.avatar_bridge.save_uploaded_avatar(
+                await asyncio.to_thread(
+                    ctx.avatar_bridge.save_uploaded_avatar,
                     raw_bytes=upload.data if upload.found else None,
                     filename=_upload_filename(req, upload, "avatar"),
                     role_id=role_id,
+                    world_id=_field(upload, "world_id", req.q("world_id") or ""),
+                    client_scope=_field(upload, "client_scope", req.q("client_scope")),
                     switch_to_custom=True,
                 )
             )
         payload = await req.json()
         return ok(
-            ctx.avatar_bridge.save_uploaded_avatar(
+            await asyncio.to_thread(
+                ctx.avatar_bridge.save_uploaded_avatar,
                 base64_str=payload.get("base64"),
                 data_url=payload.get("data_url"),
                 filename=payload.get("filename"),
                 role_id=payload.get("role_id"),
+                world_id=payload.get("world_id", ""),
+                client_scope=payload.get("client_scope"),
                 switch_to_custom=bool(payload.get("switch_to_custom", True)),
             )
         )
     except ValueError as exc:
         return err(str(exc), 400)
-    except Exception as exc:
-        return err(f"上传头像失败：{exc}", 400)
+    except Exception:
+        return err("上传头像失败，请刷新后检查。", 400)
 
 
 @route_handler("avatar_sync")
@@ -199,11 +230,13 @@ async def h_avatar_sync(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         payload = await req.json()
         res = await ctx.avatar_bridge.sync_from_companion(
             role_id=payload.get("role_id"),
+            world_id=payload.get("world_id", ""),
+            client_scope=payload.get("client_scope"),
             switch_to_auto_sync=bool(payload.get("switch_to_auto_sync", False)),
         )
         return ok(res)
-    except Exception as exc:
-        return err(f"同步角色头像失败：{exc}", 400)
+    except Exception:
+        return err("同步角色头像失败，请刷新后检查。", 400)
 
 
 # --------------------------------------------------------------------------- User avatar
@@ -223,14 +256,22 @@ async def _avatar_user_upload(ctx: RouterContext, req: NeutralRequest) -> HttpRe
                 if upload.found:
                     filename = upload.filename or filename
             return ok(
-                ctx.user_avatar_bridge.save_uploaded_user_avatar(
+                await asyncio.to_thread(
+                    ctx.user_avatar_bridge.save_uploaded_user_avatar,
+                    role_id=_field(upload, "role_id", req.q("role_id") or None),
+                    world_id=_field(upload, "world_id", req.q("world_id") or ""),
+                    client_scope=_field(upload, "client_scope", req.q("client_scope")),
                     raw_bytes=upload.data if upload.found else None,
                     filename=filename,
                 )
             )
         payload = await req.json()
         return ok(
-            ctx.user_avatar_bridge.save_uploaded_user_avatar(
+            await asyncio.to_thread(
+                ctx.user_avatar_bridge.save_uploaded_user_avatar,
+                role_id=payload.get("role_id"),
+                world_id=payload.get("world_id", ""),
+                client_scope=payload.get("client_scope"),
                 base64_str=payload.get("base64"),
                 data_url=payload.get("data_url"),
                 filename=payload.get("filename"),
@@ -238,22 +279,18 @@ async def _avatar_user_upload(ctx: RouterContext, req: NeutralRequest) -> HttpRe
         )
     except ValueError as exc:
         return err(str(exc), 400)
-    except Exception as exc:
-        return err(f"上传用户头像失败：{exc}", 400)
+    except Exception:
+        return err("上传用户头像失败，请刷新后检查。", 400)
 
 
 @route_handler("avatar_user")
-@_private_media
+@_avatar_read
 async def h_avatar_user(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     if req.method == "POST":
         return await _avatar_user_upload(ctx, req)
-    bridge = ctx.user_avatar_bridge
     if req.q_flag("data"):
-        return ok(await bridge.get_user_avatar_info_async(include_data_url=True))
-    if req.is_dashboard:
-        loaded = await bridge.ensure_user_avatar_bytes()
-    else:
-        loaded = await bridge.ensure_user_avatar_bytes(force_refresh=req.q_flag("refresh"))
+        return await _user_data(ctx, req)
+    loaded = await ctx.user_avatar_bridge.ensure_user_avatar_bytes(**_user_params(req))
     if loaded is None:
         if str(req.q("fallback") or "").strip().lower() == "svg":
             return binary(
@@ -264,13 +301,26 @@ async def h_avatar_user(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         if req.is_dashboard:
             return binary(_DASHBOARD_USER_AVATAR_404, "application/json", 404)
         return err("当前未配置用户头像或已设为文字徽标模式", 404)
-    return _image_result(req, loaded, _NO_STORE)
+    return _avatar_conflict(req, loaded[2]) or _image_result(req, loaded, _NO_STORE)
+
+
+def _user_params(req: NeutralRequest) -> dict[str, Any]:
+    return {
+        "role_id": req.q("role_id") or None,
+        "force_refresh": req.q_flag("refresh"),
+        "expected_source": req.q("source_version") or "",
+    }
+
+
+async def _user_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    info = await ctx.user_avatar_bridge.get_user_avatar_info_async(**_user_params(req))
+    return _avatar_conflict(req, info.get("etag", "")) or ok(info)
 
 
 @route_handler("avatar_user_data")
-@_private_media
+@_avatar_read
 async def h_avatar_user_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    return ok(await ctx.user_avatar_bridge.get_user_avatar_info_async(include_data_url=True))
+    return await _user_data(ctx, req)
 
 
 # --------------------------------------------------------------------------- Album
@@ -395,10 +445,11 @@ async def h_brand_icon_image(ctx: RouterContext, req: NeutralRequest) -> HttpRes
     loaded = await asyncio.to_thread(ctx.brand_icon_bridge.get_icon_bytes)
     if loaded is None:
         return err("插件图标资源不可用", 404)
-    return _image_result(req, loaded, "public, max-age=60")
+    return _avatar_conflict(req, loaded[2]) or _image_result(req, loaded, "public, max-age=60")
 
 
 @route_handler("brand_icon_upload")
+@_private_media
 async def h_brand_icon_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         if req.is_multipart:
@@ -410,6 +461,7 @@ async def h_brand_icon_upload(ctx: RouterContext, req: NeutralRequest) -> HttpRe
             return ok(
                 await asyncio.to_thread(
                     ctx.brand_icon_bridge.save_uploaded_icon,
+                    target=upload.fields,
                     raw_bytes=upload.data if upload.found else None,
                     filename=_upload_filename(req, upload, "brand_icon"),
                 )
@@ -418,6 +470,7 @@ async def h_brand_icon_upload(ctx: RouterContext, req: NeutralRequest) -> HttpRe
         return ok(
             await asyncio.to_thread(
                 ctx.brand_icon_bridge.save_uploaded_icon,
+                target=payload,
                 base64_str=payload.get("base64"),
                 data_url=payload.get("data_url"),
                 filename=payload.get("filename"),
@@ -425,16 +478,19 @@ async def h_brand_icon_upload(ctx: RouterContext, req: NeutralRequest) -> HttpRe
         )
     except ValueError as exc:
         return err(str(exc), 400)
-    except Exception as exc:
-        return err(f"上传插件图标失败：{exc}", 400)
+    except Exception:
+        return err("上传插件图标失败，请刷新后检查。", 400)
 
 
 @route_handler("brand_icon_reset")
+@_private_media
 async def h_brand_icon_reset(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        return ok(ctx.brand_icon_bridge.reset_to_default())
-    except Exception as exc:
-        return err(f"恢复默认图标失败：{exc}", 400)
+        return ok(await asyncio.to_thread(ctx.brand_icon_bridge.reset_to_default, target=await req.json()))
+    except ValueError as exc:
+        return err(str(exc), 400)
+    except Exception:
+        return err("恢复默认图标失败，请刷新后检查。", 400)
 
 
 # --------------------------------------------------------------------------- Scene art

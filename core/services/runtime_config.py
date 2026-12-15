@@ -266,11 +266,11 @@ class RuntimeConfigService(StateSnapshotMixin):
             return "auto_qq"
         return raw if raw in ("auto_qq", "custom", "initials") else "auto_qq"
 
-    def _user_avatar_meta(self) -> dict[str, Any]:
+    def _user_avatar_meta(self, role_id: str | None = None) -> dict[str, Any]:
         mode = self._user_avatar_mode()
         if callable(self._user_avatar_info_fn):
             try:
-                info = self._user_avatar_info_fn(include_data_url=False)
+                info = self._user_avatar_info_fn(include_data_url=False, role_id=role_id)
                 if isinstance(info, dict):
                     return info
             except Exception as exc:
@@ -757,14 +757,15 @@ class RuntimeConfigService(StateSnapshotMixin):
             allow_probe=network_changed,
         )
         is_group = scope == "group"
-        user_av = None if is_group else self._user_avatar_meta()
-        char_av = self._avatar_meta(role_id=world.role_id, role_name=world.role_name)
+        user_av = None if is_group else await asyncio.to_thread(self._user_avatar_meta, world.role_id)
+        char_av = await asyncio.to_thread(self._avatar_meta, role_id=world.role_id, role_name=world.role_name)
         if "user_avatar_mode" in changed:
-            u_meta = self._user_avatar_meta()
+            u_meta = user_av or {}
             self.publish_sse_event(
                 "avatar_updated",
                 {
                     "target": "user",
+                    "role_id": world.role_id,
                     "user_avatar_mode": self._user_avatar_mode(),
                     "user_avatar_url": str(u_meta.get("user_avatar_url") or ""),
                     "etag": str(u_meta.get("etag") or ""),
@@ -780,7 +781,7 @@ class RuntimeConfigService(StateSnapshotMixin):
                     "mode": str(char_av.get("mode") or "auto_sync"),
                     "etag": str(char_av.get("etag") or ""),
                     "has_image": bool(char_av.get("has_image")),
-                    "avatar": char_av,
+                    "sync_required": True,
                 },
             )
         config = await asyncio.to_thread(self._config_for_world, world, scope)
