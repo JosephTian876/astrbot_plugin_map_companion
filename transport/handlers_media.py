@@ -122,26 +122,43 @@ def resolve_active_world_map_art_key(service: Any, world_id: str | None = None, 
 
 
 # --------------------------------------------------------------------------- Character avatar
+def _avatar_conflict(req: NeutralRequest, etag: str) -> HttpResult | None:
+    if req.q("v") and req.q("v") != etag:
+        return err("头像已更新，请刷新后重试。", 409, strict=True)
+    return None
+
+
 @route_handler("avatar_character")
+@_private_media
 async def h_avatar_character(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     role_id = req.q("role_id") or None
-    loaded = ctx.avatar_bridge.get_avatar_bytes(role_id=role_id)
+    loaded = await asyncio.to_thread(ctx.avatar_bridge.get_avatar_bytes, role_id=role_id)
     if loaded is None:
         return err("当前未配置本地或已同步的角色头像", 404)
-    return _image_result(req, loaded, _NO_STORE)
+    return _avatar_conflict(req, loaded[2]) or _image_result(req, loaded, _NO_STORE)
+
+
+async def _character_info(ctx: RouterContext, req: NeutralRequest, *, inline: bool) -> HttpResult:
+    info = await asyncio.to_thread(
+        ctx.avatar_bridge.get_avatar_info, role_id=req.q("role_id") or None, include_data_url=inline
+    )
+    return _avatar_conflict(req, info.get("etag", "")) or ok(info)
 
 
 @route_handler("avatar_info")
+@_private_media
 async def h_avatar_info(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    return ok(ctx.avatar_bridge.get_avatar_info(role_id=req.q("role_id") or None, include_data_url=False))
+    return await _character_info(ctx, req, inline=False)
 
 
 @route_handler("avatar_data")
+@_private_media
 async def h_avatar_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    return ok(ctx.avatar_bridge.get_avatar_info(role_id=req.q("role_id") or None, include_data_url=True))
+    return await _character_info(ctx, req, inline=True)
 
 
 @route_handler("avatar_upload")
+@_private_media
 async def h_avatar_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         if req.is_multipart:
@@ -176,6 +193,7 @@ async def h_avatar_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult
 
 
 @route_handler("avatar_sync")
+@_private_media
 async def h_avatar_sync(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()

@@ -30,7 +30,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from . import diagnostics
 
@@ -47,7 +47,7 @@ try:
         http_get_bytes,
         normalize_bypass_domains,
     )
-    from ..core.world_models import DEFAULT_ROLE_ID, DEFAULT_ROLE_NAME, utc_now_iso
+    from ..core.world_models import DEFAULT_ROLE_NAME, utc_now_iso
 except ImportError:
     from core.map_service import MapCompanionService
     from core.proxy_config import (
@@ -55,7 +55,7 @@ except ImportError:
         http_get_bytes,
         normalize_bypass_domains,
     )
-    from core.world_models import DEFAULT_ROLE_ID, DEFAULT_ROLE_NAME, utc_now_iso
+    from core.world_models import DEFAULT_ROLE_NAME, utc_now_iso
 
 from .companion_bridge import discover_private_companion_api
 
@@ -180,13 +180,15 @@ class CharacterAvatarBridge:
         return candidate
 
     def _active_role(self, role_id: str | None = None, role_name: str | None = None) -> tuple[str, str]:
-        try:
-            rid, world, _, _ = self.service.resolve_active_context(role_id=role_id)
-            return rid, (role_name or world.role_name or str(self.service.config.get("default_role_name") or DEFAULT_ROLE_NAME))
-        except Exception:
-            rid = str(role_id or self.service.config.get("default_role_id") or DEFAULT_ROLE_ID)
-            rname = str(role_name or self.service.config.get("default_role_name") or DEFAULT_ROLE_NAME)
-            return rid, rname
+        # A GET must never create a world, register an alias or settle a trip.
+        rid = str(role_id or "").strip() or self.service._scoped_role_id() or self.service._primary_role_id()
+        presence = self.service.storage.get_presence(rid)
+        if not presence:
+            rid = self.service._role_aliases().get(rid, rid)
+            presence = self.service.storage.get_presence(rid)
+        world = self.service.storage.get_world(presence.world_id) if presence and not role_name else None
+        name = world.role_name if world and world.role_id == rid else ""
+        return rid, str(role_name or name or self.service.config.get("default_role_name") or DEFAULT_ROLE_NAME)
 
     def _find_stored_file(self, prefix: str, role_id: str) -> tuple[Path, str] | None:
         slug = sanitize_role_slug(role_id)
@@ -321,7 +323,7 @@ class CharacterAvatarBridge:
                         has_image=True,
                         etag=etag,
                         mime_type=mime,
-                        image_url=f"./api/avatar/character?v={etag}",
+                        image_url="./api/avatar/character?" + urlencode({"role_id": rid, "v": etag}),
                     )
                     if include_data_url:
                         info["data_url"] = self._to_data_url(raw, mime, etag)
@@ -357,7 +359,7 @@ class CharacterAvatarBridge:
                     has_image=True,
                     etag=etag,
                     mime_type=mime,
-                    image_url=f"./api/avatar/character?v={etag}",
+                    image_url="./api/avatar/character?" + urlencode({"role_id": rid, "v": etag}),
                 )
                 if include_data_url:
                     info["data_url"] = self._to_data_url(raw, mime, etag)
