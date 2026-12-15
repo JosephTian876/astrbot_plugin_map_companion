@@ -178,7 +178,15 @@ def test_style_consolidate_transportation_lossless() -> None:
     orig_layers = _build_liberty_58_road_layers()
     orig_trans = [l for l in orig_layers if l.get("type") == "line" and l.get("source-layer") == "transportation"]
     assert len(orig_trans) == 58
+    # Adjacent layers use distinct visibility thresholds. Interpolating between
+    # those boundaries leaks roads into the previous zoom interval.
+    assert consolidate_transportation_layers(orig_layers) == orig_layers
 
+    # Exercise the same 58 layers with a common visible interval. Preserve
+    # the original dashed-layer, batch-count, painter order and curve tests.
+    for layer in orig_trans:
+        if "line-dasharray" not in layer["paint"]:
+            layer["minzoom"] = 5
     merged_layers = consolidate_transportation_layers(orig_layers)
     merged_trans = [l for l in merged_layers if l.get("type") == "line" and l.get("source-layer") == "transportation"]
     # 54 solid road layers -> 6 batches (tunnel/surface/bridge × casing/fill) + 4 dashed = 10 total!
