@@ -180,6 +180,7 @@ if __package__:
     )
     from .core.performance_tuner import normalize_render_tier_id
     from .transport import http_router
+    from .transport.pack_upload import dashboard_parts, spool_pack
     from .transport.http_core import (
         DASHBOARD,
         HttpResult,
@@ -212,6 +213,7 @@ else:
     )
     from core.performance_tuner import normalize_render_tier_id
     from transport import http_router
+    from transport.pack_upload import dashboard_parts, spool_pack
     from transport.http_core import (
         DASHBOARD,
         HttpResult,
@@ -400,11 +402,15 @@ async def _dashboard_read_multipart(
     raw_req: Any,
     file_fields: tuple[str, ...],
     max_bytes: int | None,
+    *,
+    spool_dir: Path | None = None,
 ) -> Upload:
     """Extract uploaded file + form fields from AstrBot/Quart request into a neutral ``Upload``."""
     upload = Upload()
     if raw_req is None:
         return upload
+    if spool_dir is not None:
+        return await spool_pack(dashboard_parts(raw_req), file_fields, max_bytes, Path(spool_dir))
     form_attr = getattr(raw_req, "form", None)
     if form_attr is not None:
         try:
@@ -783,7 +789,9 @@ class MapCompanionPlugin(Star):
             content_type=ctype,
             is_multipart=ctype.startswith("multipart/") and has_files,
             json_loader=lambda: _dashboard_json(raw_req),
-            multipart_loader=lambda fields, max_bytes: _dashboard_read_multipart(raw_req, fields, max_bytes),
+            multipart_loader=lambda fields, max_bytes, spool_dir=None: _dashboard_read_multipart(
+                raw_req, fields, max_bytes, spool_dir=spool_dir
+            ),
             remote=remote,
             host=host_hdr,
             raw=raw_req,

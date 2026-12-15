@@ -290,10 +290,10 @@ class NeutralRequest:
         if spool_dir is not None:
             try:
                 sig = inspect.signature(self._multipart_loader)
-                if "spool_dir" in sig.parameters:
-                    return await self._multipart_loader(tuple(file_fields), max_bytes, spool_dir=spool_dir)
             except (TypeError, ValueError):
-                pass
+                sig = None
+            if sig is not None and "spool_dir" in sig.parameters:
+                return await self._multipart_loader(tuple(file_fields), max_bytes, spool_dir=spool_dir)
         return await self._multipart_loader(tuple(file_fields), max_bytes)
 
 

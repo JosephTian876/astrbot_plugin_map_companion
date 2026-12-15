@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from .pack_upload import MAX_IMPORT_ZIP_BYTES, upload_io
 from .http_core import (
     DASHBOARD_TILE_BASE,
     HttpResult,
@@ -1278,17 +1279,17 @@ async def packs_import(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         if req.is_multipart:
             spool_dir = getattr(ctx.service.expansion_hub, "downloads_dir", None)
-            upload = await req.multipart(("file", "pack"), 512 * 1024 * 1024, spool_dir=spool_dir)
-            if upload.too_large:
-                return err("拓展包压缩文件超过 512 MB 上限", 400)
+            upload = await req.multipart(("file", "pack"), MAX_IMPORT_ZIP_BYTES, spool_dir=spool_dir)
             spool_path = upload.spool_path
+            if upload.too_large:
+                return err("拓展包压缩文件超过 512 MiB 上限或表单过大", 413)
             if not upload.found or (spool_path is None and not upload.data):
                 return err("未找到上传的拓展包 .zip 文件", 400)
             pack_id = str(upload.fields.get("pack_id") or req.q("pack_id") or "").strip()
             expected_sha = str(upload.fields.get("sha256") or req.q("sha256") or "").strip()
             filename = upload.filename or f"{pack_id}.zip"
             if spool_path is not None:
-                res = await asyncio.to_thread(
+                res = await upload_io(
                     ctx.service.import_expansion_pack_file,
                     pack_id=pack_id,
                     zip_path=spool_path,
@@ -1313,14 +1314,11 @@ async def packs_import(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         return ok(res)
     except ValueError as exc:
         return err(str(exc), 400)
-    except Exception as exc:
-        return err(f"离线导入拓展包失败：{exc}", 400)
+    except Exception:
+        return err("离线导入拓展包失败，请检查文件和可用磁盘空间。", 400)
     finally:
         if spool_path is not None:
-            try:
-                spool_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            await upload_io(spool_path.unlink, missing_ok=True)
 
 
 @route_handler("packs_uninstall")

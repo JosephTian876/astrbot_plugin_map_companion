@@ -39,12 +39,14 @@ try:
     from ..core.map_service import MapCompanionService
     from ..core.sse_hub import DEFAULT_HEARTBEAT_SECONDS, extract_sse_frame_seq, format_sse_comment, format_sse_frame
     from ..transport.http_core import STANDALONE, HttpResult, NeutralRequest, RouterContext, Upload
+    from ..transport.pack_upload import MAX_IMPORT_BODY_BYTES, spool_pack
     from ..transport.loopback import is_strict_loopback_request, open_local_url_safely
 except ImportError:
     from core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
     from core.map_service import MapCompanionService
     from core.sse_hub import DEFAULT_HEARTBEAT_SECONDS, extract_sse_frame_seq, format_sse_comment, format_sse_frame
     from transport.http_core import STANDALONE, HttpResult, NeutralRequest, RouterContext, Upload
+    from transport.pack_upload import MAX_IMPORT_BODY_BYTES, spool_pack
     from transport.loopback import is_strict_loopback_request, open_local_url_safely
 
 from .avatar_bridge import CharacterAvatarBridge, UserAvatarBridge
@@ -211,35 +213,22 @@ async def _read_multipart(
     spool_dir: Path | None = None,
 ) -> Upload:
     """Stream multipart parts: text parts -> ``fields``; file part chunk-capped (spooled to disk when ``spool_dir`` set)."""
-    upload = Upload()
+    if spool_dir is not None and (getattr(request, "content_length", None) or 0) > MAX_IMPORT_BODY_BYTES:
+        return Upload(too_large=True)
     reader = await request.multipart()
+    if spool_dir is not None:
+        async def parts():
+            async for part in reader:
+                if not callable(getattr(part, "read_chunk", None)):
+                    raise ValueError("拓展包不接受嵌套表单")
+                yield part.name, part.filename, part.read_chunk
+
+        return await spool_pack(parts(), file_fields, max_bytes, Path(spool_dir))
+    upload = Upload()
     async for part in reader:
         if part.name in file_fields:
             upload.found = True
             upload.filename = part.filename
-            if spool_dir is not None:
-                sdir = Path(spool_dir)
-                sdir.mkdir(parents=True, exist_ok=True)
-                spool_file = sdir / f".upload_{secrets.token_hex(8)}.zip.upload"
-                total = 0
-                try:
-                    with spool_file.open("wb") as fh:
-                        while True:
-                            chunk = await part.read_chunk(65536)
-                            if not chunk:
-                                break
-                            total += len(chunk)
-                            if max_bytes is not None and total > max_bytes:
-                                upload.too_large = True
-                                fh.close()
-                                spool_file.unlink(missing_ok=True)
-                                return upload
-                            fh.write(chunk)
-                except Exception:
-                    spool_file.unlink(missing_ok=True)
-                    raise
-                upload.spool_path = spool_file
-                continue
             if max_bytes is None:
                 upload.data = await part.read(decode=False)
                 continue

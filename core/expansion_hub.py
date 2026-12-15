@@ -270,13 +270,15 @@ class ExpansionPackHub:
         self.offline_packs = offline_packs
 
         self._lock = threading.RLock()
+        self._publish_lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_controls: dict[str, dict[str, Any]] = {}
 
     def _pack_dir(self, pack_id: str) -> Path:
         clean = validate_pack_id(pack_id)
-        target = (self.packs_dir / clean).resolve()
-        if target.parent != self.packs_dir:
+        expected = self.packs_dir / clean
+        target = expected.resolve()
+        if target.parent != self.packs_dir or target != expected:
             raise ValueError("拓展包路径越界")
         return target
 
@@ -439,23 +441,19 @@ class ExpansionPackHub:
         if isinstance(zip_source, Path):
             actual_sha = compute_sha256_file(zip_source)
             archive_size = zip_source.stat().st_size
-            zf_ctx: Any = zipfile.ZipFile(zip_source, "r")
+            archive = zip_source
         else:
             if len(zip_source) > MAX_IMPORT_ZIP_BYTES:
                 raise ValueError(f"压缩包体积超过上限 ({MAX_IMPORT_ZIP_BYTES // (1024 * 1024)} MB)")
             actual_sha = compute_sha256_bytes(zip_source)
             archive_size = len(zip_source)
-            zf_ctx = zipfile.ZipFile(io.BytesIO(zip_source), "r")
+            archive = io.BytesIO(zip_source)
 
         require_sha = source_tier != "manual_zip"
         want_sha = str(expected_sha256 or (spec.expected_sha256 if require_sha else "") or "").strip().lower()
         if require_sha and not want_sha:
-            if isinstance(zf_ctx, zipfile.ZipFile):
-                zf_ctx.close()
             raise ValueError("安全拦截：拓展包缺少 SHA-256 校验值，已拒绝在线安装")
         if want_sha and actual_sha.lower() != want_sha:
-            if isinstance(zf_ctx, zipfile.ZipFile):
-                zf_ctx.close()
             raise ValueError(
                 f"SHA-256 校验失败，已拒绝安装被篡改或损坏的拓展包（期望 {want_sha[:12]}…，实际 {actual_sha[:12]}…）"
             )
@@ -470,7 +468,7 @@ class ExpansionPackHub:
         total_actual_written = 0
 
         try:
-            with zf_ctx as zf:
+            with zipfile.ZipFile(archive, 'r') as zf:
                 infos = zf.infolist()
                 if len(infos) > MAX_ARCHIVE_FILES:
                     raise ValueError(f"压缩包内文件数超出安全上限 ({MAX_ARCHIVE_FILES})")
@@ -529,20 +527,19 @@ class ExpansionPackHub:
                 encoding="utf-8",
             )
 
-            # Atomic swap into final <packs_dir>/<pack_id>
-            swapped_old = False
-            try:
-                if target_dir.exists():
-                    os.replace(str(target_dir), str(backup_dir))
-                    swapped_old = True
-                os.replace(str(staging_dir), str(target_dir))
-            except Exception:
-                if swapped_old and backup_dir.exists() and not target_dir.exists():
-                    os.replace(str(backup_dir), str(target_dir))
-                raise
-            finally:
-                if backup_dir.exists():
-                    shutil.rmtree(backup_dir, ignore_errors=True)
+            # Keep the last working copy even if the rollback rename itself fails.
+            with self._publish_lock:
+                swapped_old = target_dir.exists()
+                if swapped_old:
+                    os.replace(target_dir, backup_dir)
+                try:
+                    os.replace(staging_dir, target_dir)
+                except OSError:
+                    if swapped_old and not target_dir.exists():
+                        os.replace(backup_dir, target_dir)
+                    raise
+            if swapped_old:
+                shutil.rmtree(backup_dir, ignore_errors=True)
 
             # Clean up any leftover .zip.part
             part = self._part_path(clean_id)
