@@ -43,10 +43,12 @@ from .http_core import (
 try:
     from ..bridges.scene_art.common import sanitize_and_strip_exif
     from ..core.config_defaults import resolve_standalone_port
+    from ..core.coord_transform import checked_lat_lng
     from ..core.proxy_config import MAX_PROXY_DECOMPRESSED_BYTES, decompress_gzip_bounded
 except ImportError:  # pragma: no cover - flat sys.path layout (tests / standalone)
     from bridges.scene_art.common import sanitize_and_strip_exif
     from core.config_defaults import resolve_standalone_port
+    from core.coord_transform import checked_lat_lng
     from core.proxy_config import MAX_PROXY_DECOMPRESSED_BYTES, decompress_gzip_bounded
 
 
@@ -696,7 +698,7 @@ async def poi_search(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 
 
 def _lat_lng(req: NeutralRequest) -> tuple[float, float]:
-    return float(req.q("lat") or 0.0), float(req.q("lng") or 0.0)
+    return checked_lat_lng(req.q("lat"), req.q("lng"))
 
 
 @route_handler("geo_wiki_summary")
@@ -709,11 +711,9 @@ async def geo_wiki_summary(ctx: RouterContext, req: NeutralRequest) -> HttpResul
     wiki_title = str(req.q("wiki_title") or "").strip()
     wiki_en_title = str(req.q("wiki_en_title") or "").strip()
     try:
-        radius = int(req.q("radius") or 10000)
-    except ValueError as exc:
-        if req.is_dashboard:  # legacy Dashboard rejected malformed radius instead of defaulting
-            return err(str(exc), 400)
-        radius = 10000
+        radius = int(req.q("radius", 10000))
+    except (TypeError, ValueError, OverflowError):
+        return err("搜索半径必须为整数。", 400)
     try:
         wiki_kwargs: dict[str, Any] = {"query": query, "radius_m": radius}
         if wiki_title:
@@ -722,8 +722,8 @@ async def geo_wiki_summary(ctx: RouterContext, req: NeutralRequest) -> HttpResul
             wiki_kwargs["wiki_en_title"] = wiki_en_title
         data = await ctx.service.geo_gateway.fetch_wiki_knowledge_card(lat, lng, **wiki_kwargs)
         return ok(data)
-    except Exception as exc:
-        return err(f"百科知识卡片暂不可用：{exc}", 502)
+    except Exception:
+        return err("百科知识卡片暂不可用，请稍后重试。", 502)
 
 
 @route_handler("geo_streetview")
@@ -733,15 +733,13 @@ async def geo_streetview(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     except ValueError:
         return err("经纬度参数格式无效", 400)
     try:
-        radius = int(req.q("radius") or 400)
-    except ValueError as exc:
-        if req.is_dashboard:
-            return err(str(exc), 400)
-        radius = 400
+        radius = int(req.q("radius", 400))
+    except (TypeError, ValueError, OverflowError):
+        return err("搜索半径必须为整数。", 400)
     try:
         return ok(await ctx.service.geo_gateway.fetch_streetview_nearby(lat, lng, radius_m=radius))
-    except Exception as exc:
-        return err(f"开源街景查询暂不可用：{exc}", 502)
+    except Exception:
+        return err("开源街景查询暂不可用，请稍后重试。", 502)
 
 
 @route_handler("geo_solar")

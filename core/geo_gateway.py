@@ -23,7 +23,7 @@ from uuid import uuid4
 
 from . import diagnostics
 from .city_seeds import CURATED_CITIES as _CANONICAL_CURATED_CITIES
-from .coord_transform import gcj02_to_wgs84, haversine_km, is_in_china_mainland, wgs84_to_gcj02
+from .coord_transform import checked_lat_lng, gcj02_to_wgs84, haversine_km, is_in_china_mainland, wgs84_to_gcj02
 from .world_models import resolve_tile_theme_id
 from .proxy_config import (
     ALLOWED_TILE_STYLE_PROXY_HOSTS,
@@ -339,13 +339,9 @@ def _extract_wiki_page_coords(page: Mapping[str, Any]) -> tuple[float, float] | 
     if not isinstance(first, Mapping):
         return None
     try:
-        plat = float(first["lat"])
-        plng = float(first["lon"])
-    except (KeyError, TypeError, ValueError):
+        return checked_lat_lng(first["lat"], first["lon"])
+    except (KeyError, ValueError):
         return None
-    if not (math.isfinite(plat) and math.isfinite(plng)):
-        return None
-    return plat, plng
 
 
 def _wiki_title_overlap_score(title: str, query: str) -> float:
@@ -412,7 +408,7 @@ def select_best_wiki_page(
                 dist_km = haversine_km(float(lat), float(lng), p_coords[0], p_coords[1])
                 if mode in ("search", "geosearch") and dist_km > float(max_distance_km):
                     continue
-            elif mode == "search":
+            elif mode == "search" or (mode == "geosearch" and "coordinates" in page):
                 # Strict Haversine guard: reject missing-coord search hits when lat/lng are provided
                 continue
 
@@ -3545,13 +3541,12 @@ class GeoGateway:
           5) Coordinate-verified ``en`` search (extracted English query, ``<= 60 km``)
           6) Ranked ``en`` geosearch (``ggsradius=10000``, ``ggslimit=5``, disaster-filtered)
         """
-        lat_f, lng_f = float(lat), float(lng)
-        rlat = round(lat_f, 3)
-        rlng = round(lng_f, 3)
+        lat_f, lng_f = checked_lat_lng(lat, lng)
+        rad = max(200, min(10000, int(radius_m)))
         clean_q = str(query or "").strip()
         clean_wt = str(wiki_title or "").strip()
         clean_wet = str(wiki_en_title or "").strip()
-        cache_key = f"{rlat:.3f},{rlng:.3f}|{clean_q.lower()}|{clean_wt.lower()}|{clean_wet.lower()}"
+        cache_key = json.dumps([lat_f, lng_f, rad, clean_q, clean_wt, clean_wet], ensure_ascii=False)
         now = time.monotonic()
         hit = self._wiki_cache.get(cache_key)
         if hit is not None and now < hit[0]:
@@ -3559,7 +3554,7 @@ class GeoGateway:
             return copy.deepcopy(hit[1])
 
         wiki_ua = WIKIMEDIA_USER_AGENT
-        rad = max(200, min(10000, int(radius_m)))
+        failed = False
         zh_query, en_query = split_bilingual_wiki_query(clean_q)
 
         async def _query_wiki(
@@ -3569,6 +3564,7 @@ class GeoGateway:
             search_text: str = "",
             exact_title: str = "",
         ) -> dict[str, Any] | None:
+            nonlocal failed
             endpoint = f"https://{lang}.wikipedia.org/w/api.php"
             params: dict[str, Any] = {
                 "action": "query",
@@ -3613,11 +3609,17 @@ class GeoGateway:
                     max_bytes=512 * 1024,
                 )
                 if status != 200:
-                    return None
+                    raise OSError("Wikipedia unavailable")
                 doc = json.loads(raw.decode("utf-8"))
-            except Exception:
+                if "error" in doc or not isinstance(doc.get("query"), Mapping):
+                    raise ValueError("Invalid Wikipedia response")
+                pages = doc["query"].get("pages", {})
+                if not isinstance(pages, Mapping):
+                    raise ValueError("Invalid Wikipedia pages")
+            except Exception as exc:
+                failed = True
+                diagnostics.logger.debug("Wikipedia lookup failed: %s", type(exc).__name__)
                 return None
-            pages = (doc.get("query") or {}).get("pages")
             page = select_best_wiki_page(
                 pages if isinstance(pages, Mapping) else {},
                 lat=lat_f,
@@ -3625,7 +3627,7 @@ class GeoGateway:
                 raw_query=clean_q,
                 target_query=exact_title or search_text or clean_q,
                 mode=mode,
-                max_distance_km=MAX_WIKI_SEARCH_DISTANCE_KM,
+                max_distance_km=rad / 1000.0 if mode == "geosearch" else MAX_WIKI_SEARCH_DISTANCE_KM,
             )
             if not page or not page.get("title"):
                 return None
@@ -3633,6 +3635,7 @@ class GeoGateway:
             title_str = str(page.get("title") or "").strip()
             return {
                 "found": True,
+                "mode": mode,
                 "lang": lang,
                 "title": title_str,
                 "extract": str(page.get("extract") or "").strip(),
@@ -3659,8 +3662,11 @@ class GeoGateway:
         if card is None:
             card = await _query_wiki("en", mode="geosearch", search_text=en_query)
 
+        if card is None and failed:
+            raise OSError("Wikipedia unavailable")
         result = card or {
             "found": False,
+            "mode": "none",
             "lang": "zh",
             "title": clean_q or "",
             "extract": "",
@@ -3670,6 +3676,7 @@ class GeoGateway:
             "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
             "attribution": "Wikipedia / Wikimedia Commons (CC-BY-SA-4.0)",
         }
+        result["radius_m"] = rad
         self._wiki_cache[cache_key] = (now + (24 * 3600 if result["found"] else 600), copy.deepcopy(result))
         self._wiki_cache.move_to_end(cache_key)
         while len(self._wiki_cache) > 256:
@@ -3684,9 +3691,10 @@ class GeoGateway:
         radius_m: int = 400,
     ) -> dict[str, Any]:
         """Fetch zero-key open 360° street-level imagery from Panoramax (preferring fov=360) with KartaView fallback."""
-        lat_f, lng_f = float(lat), float(lng)
+        lat_f, lng_f = checked_lat_lng(lat, lng)
         rad = max(50, min(5000, int(radius_m)))
-        cache_key = f"{round(lat_f, 4):.4f},{round(lng_f, 4):.4f}|{rad}"
+        cache_key = f"{lat_f},{lng_f}|{rad}"
+        failed = False
         now = time.monotonic()
         hit = self._streetview_cache.get(cache_key)
         if hit is not None and now < hit[0]:
@@ -3709,51 +3717,61 @@ class GeoGateway:
                 timeout_seconds=6.0,
                 max_bytes=1024 * 1024,
             )
-            if status == 200:
-                doc = json.loads(raw.decode("utf-8"))
-                for feat in doc.get("features") or []:
-                    if not isinstance(feat, dict):
-                        continue
-                    props = feat.get("properties") or {}
-                    assets = feat.get("assets") or {}
-                    coords = (feat.get("geometry") or {}).get("coordinates") or []
-                    if len(coords) < 2:
-                        continue
-                    p_lng, p_lat = float(coords[0]), float(coords[1])
-                    orient = props.get("pers:interior_orientation") or {}
-                    fov = int(orient.get("field_of_view") or 0)
-                    sd_url = str((assets.get("sd") or {}).get("href") or "")
-                    hd_url = str((assets.get("hd") or {}).get("href") or "")
-                    thumb_url = str((assets.get("thumb") or {}).get("href") or "")
-                    img_url = sd_url or hd_url or thumb_url
-                    if not img_url:
-                        continue
-                    providers = feat.get("providers") or []
-                    author = next(
-                        (str(p.get("name") or "") for p in providers if isinstance(p, dict) and p.get("name")),
-                        "Panoramax Contributor",
-                    )
-                    lic = str(props.get("license") or "CC-BY-SA-4.0")
-                    items.append(
-                        {
-                            "id": str(feat.get("id") or ""),
-                            "provider": "panoramax",
-                            "is_360": fov >= 350,
-                            "field_of_view": fov or 90,
-                            "image_url": img_url,
-                            "hd_url": hd_url or img_url,
-                            "thumb_url": thumb_url or img_url,
-                            "azimuth_deg": float(props.get("view:azimuth") or 0.0),
-                            "captured_at": str(props.get("datetime") or ""),
-                            "author": author,
-                            "license": lic,
-                            "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-                            "lat": round(p_lat, 6),
-                            "lng": round(p_lng, 6),
-                            "distance_m": round(haversine_km(lat_f, lng_f, p_lat, p_lng) * 1000.0, 1),
-                        }
-                    )
+            if status != 200:
+                raise OSError("Panoramax unavailable")
+            doc = json.loads(raw.decode("utf-8"))
+            if "error" in doc or not isinstance(doc.get("features"), list):
+                raise ValueError("Invalid Panoramax response")
+            for feat in doc["features"]:
+                if not isinstance(feat, dict):
+                    continue
+                props = feat.get("properties") or {}
+                assets = feat.get("assets") or {}
+                coords = (feat.get("geometry") or {}).get("coordinates") or []
+                if len(coords) < 2:
+                    continue
+                try:
+                    p_lat, p_lng = checked_lat_lng(coords[1], coords[0])
+                except ValueError:
+                    continue
+                distance = haversine_km(lat_f, lng_f, p_lat, p_lng) * 1000.0
+                if distance > rad:
+                    continue
+                orient = props.get("pers:interior_orientation") or {}
+                fov = int(orient.get("field_of_view") or 0)
+                sd_url = str((assets.get("sd") or {}).get("href") or "")
+                hd_url = str((assets.get("hd") or {}).get("href") or "")
+                thumb_url = str((assets.get("thumb") or {}).get("href") or "")
+                img_url = sd_url or hd_url or thumb_url
+                if not img_url:
+                    continue
+                providers = feat.get("providers") or []
+                author = next(
+                    (str(p.get("name") or "") for p in providers if isinstance(p, dict) and p.get("name")),
+                    "Panoramax Contributor",
+                )
+                lic = str(props.get("license") or "CC-BY-SA-4.0")
+                items.append(
+                    {
+                        "id": str(feat.get("id") or ""),
+                        "provider": "panoramax",
+                        "is_360": fov >= 350,
+                        "field_of_view": fov or 90,
+                        "image_url": img_url,
+                        "hd_url": hd_url or img_url,
+                        "thumb_url": thumb_url or img_url,
+                        "azimuth_deg": float(props.get("view:azimuth") or 0.0),
+                        "captured_at": str(props.get("datetime") or ""),
+                        "author": author,
+                        "license": lic,
+                        "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+                        "lat": round(p_lat, 6),
+                        "lng": round(p_lng, 6),
+                        "distance_m": round(distance, 1),
+                    }
+                )
         except Exception as exc:
+            failed = True
             diagnostics.logger.debug("Panoramax nearby lookup failed: %s", type(exc).__name__)
 
         # 2. Fallback: KartaView v2 API (explicitly api.kartaview.org, never deprecated openstreetcam.org)
@@ -3773,46 +3791,54 @@ class GeoGateway:
                     timeout_seconds=6.0,
                     max_bytes=1024 * 1024,
                 )
-                if status == 200:
-                    doc = json.loads(raw.decode("utf-8"))
-                    rows = (doc.get("result") or {}).get("data") or []
-                    for row in rows:
-                        if not isinstance(row, dict):
-                            continue
-                        try:
-                            p_lat = float(row["lat"])
-                            p_lng = float(row["lng"])
-                        except (KeyError, TypeError, ValueError):
-                            continue
-                        img_url = str(row.get("fileurlProc") or row.get("fileurlLTh") or "").strip()
-                        if not img_url:
-                            continue
-                        proj = str(row.get("projection") or "").upper()
-                        fov = int(row.get("fieldOfView") or (360 if "SPHERE" in proj or "EQUI" in proj else 90))
-                        items.append(
-                            {
-                                "id": str(row.get("id") or ""),
-                                "provider": "kartaview",
-                                "is_360": fov >= 350 or "SPHERE" in proj or "EQUI" in proj,
-                                "field_of_view": fov,
-                                "image_url": img_url,
-                                "hd_url": img_url,
-                                "thumb_url": str(row.get("fileurlLTh") or img_url),
-                                "azimuth_deg": float(row.get("heading") or 0.0),
-                                "captured_at": str(row.get("shotDate") or ""),
-                                "author": str(row.get("username") or "KartaView Contributor"),
-                                "license": "CC-BY-SA-4.0",
-                                "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-                                "lat": round(p_lat, 6),
-                                "lng": round(p_lng, 6),
-                                "distance_m": round(haversine_km(lat_f, lng_f, p_lat, p_lng) * 1000.0, 1),
-                            }
-                        )
+                if status != 200:
+                    raise OSError("KartaView unavailable")
+                doc = json.loads(raw.decode("utf-8"))
+                rows = (doc.get("result") or {}).get("data")
+                if "error" in doc or not isinstance(rows, list):
+                    raise ValueError("Invalid KartaView response")
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        p_lat, p_lng = checked_lat_lng(row["lat"], row["lng"])
+                    except (KeyError, ValueError):
+                        continue
+                    distance = haversine_km(lat_f, lng_f, p_lat, p_lng) * 1000.0
+                    if distance > rad:
+                        continue
+                    img_url = str(row.get("fileurlProc") or row.get("fileurlLTh") or "").strip()
+                    if not img_url:
+                        continue
+                    proj = str(row.get("projection") or "").upper()
+                    fov = int(row.get("fieldOfView") or (360 if "SPHERE" in proj or "EQUI" in proj else 90))
+                    items.append(
+                        {
+                            "id": str(row.get("id") or ""),
+                            "provider": "kartaview",
+                            "is_360": fov >= 350 or "SPHERE" in proj or "EQUI" in proj,
+                            "field_of_view": fov,
+                            "image_url": img_url,
+                            "hd_url": img_url,
+                            "thumb_url": str(row.get("fileurlLTh") or img_url),
+                            "azimuth_deg": float(row.get("heading") or 0.0),
+                            "captured_at": str(row.get("shotDate") or ""),
+                            "author": str(row.get("username") or "KartaView Contributor"),
+                            "license": "CC-BY-SA-4.0",
+                            "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+                            "lat": round(p_lat, 6),
+                            "lng": round(p_lng, 6),
+                            "distance_m": round(distance, 1),
+                        }
+                    )
             except Exception as exc:
+                failed = True
                 diagnostics.logger.debug("KartaView nearby lookup failed: %s", type(exc).__name__)
 
         # Rank 360° equirectangular panoramas first, then nearest distance
-        items.sort(key=lambda x: (0 if x.get("is_360") else 1, float(x.get("distance_m") or 99999.0)))
+        items.sort(key=lambda x: (0 if x.get("is_360") else 1, x["distance_m"]))
+        if not items and failed:
+            raise OSError("Street view unavailable")
         best = items[0] if items else None
         result: dict[str, Any] = {
             "found": best is not None,

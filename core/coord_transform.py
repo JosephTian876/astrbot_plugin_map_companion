@@ -162,6 +162,18 @@ def bd09_to_gcj02(lat: float, lng: float) -> tuple[float, float]:
     return (gcj_lat, gcj_lng)
 
 
+def checked_lat_lng(lat: object, lng: object) -> tuple[float, float]:
+    """Reject missing, non-finite and out-of-range coordinates without losing zero."""
+    try:
+        point = float(lat), float(lng)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("经纬度参数格式无效") from None
+    if (isinstance(lat, bool) or isinstance(lng, bool)
+            or not (-90 <= point[0] <= 90 and -180 <= point[1] <= 180)):
+        raise ValueError("经纬度参数格式无效")
+    return point
+
+
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     """Compute great-circle distance in kilometers between two WGS-84 points."""
     phi1 = math.radians(lat1)
