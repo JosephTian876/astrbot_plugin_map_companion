@@ -354,3 +354,78 @@ async def test_publication_does_not_claim_a_replaced_stage(manager, monkeypatch)
     await manager._tasks[jid]
     assert manager._jobs[jid]["status"] == "completed"
     assert paths[0].read_bytes() == b"personal"
+
+
+@pytest.mark.asyncio
+async def test_same_template_new_manifest_revision_and_zero_zoom(manager, monkeypatch):
+    requested = []
+    version = 1
+
+    async def fetch(url, **kwargs):
+        if url.endswith("manifest"):
+            if version == 0:
+                return 503, b"", ""
+            doc = {
+                "tiles": [SOURCE],
+                "version": version,
+                "maxzoom": 0 if version == 3 else 1,
+            }
+            return 200, packs.json.dumps(doc).encode(), ""
+        requested.append(url)
+        if version == 1 and len(requested) > 1:
+            return 502, b"", ""
+        return 200, b"local", ""
+
+    async def run():
+        requested.clear()
+        jid = manager.start_download(
+            {**REGION, "source_url": "http://127.0.0.1/manifest", "concurrency": 1}
+        )["job_id"]
+        await manager._tasks[jid]
+        return manager._jobs[jid]
+
+    monkeypatch.setattr(packs, "http_get_bytes", fetch)
+    assert (await run())["status"] == "failed"
+    (checkpoint,) = manager._partials.values()
+    before = Path(checkpoint["path"]).read_bytes()
+    version = 0
+    assert (await run())["status"] == "failed"
+    assert Path(checkpoint["path"]).read_bytes() == before
+    version = 2
+    assert (await run())["status"] == "completed"
+    assert len(requested) == 2
+    assert Path(checkpoint["path"]).read_bytes() == before
+    version = 3
+    final = await run()
+    assert final["status"] == "completed"
+    assert len(requested) == 1 and final["max_zoom"] == 0
+
+
+@pytest.mark.asyncio
+async def test_same_city_id_distinct_regions_sources_options_and_ocean(
+    manager, monkeypatch
+):
+    async def fetch(url, **kwargs):
+        if "/1/" in url:
+            return 204, b"", ""
+        return 200, b"base", ""
+
+    monkeypatch.setattr(packs, "http_get_bytes", fetch)
+    plan = {**REGION, "city_id": "city_1"}
+    jobs = [
+        manager.start_download({**plan, **adjust})
+        for adjust in (
+            {},
+            {"bbox": [15, 15, 16, 16]},
+            {"source_url": SOURCE.replace("tiles", "diff")},
+            {"include_cached_routes": True},
+        )
+    ]
+    assert manager.start_download(plan)["job_id"] == jobs[0]["job_id"]
+    assert len({x["pack_id"] for x in jobs}) == 4
+    await asyncio.gather(*manager._tasks.values())
+    assert len(manager.list_installed_packs()) == 4
+    for job in manager._jobs.values():
+        assert job["status"] == "completed"
+        assert job["tiles_empty"] == 1 and job["tiles_failed"] == 0
+    assert all(pack["tile_count"] == 1 for pack in manager.list_installed_packs())

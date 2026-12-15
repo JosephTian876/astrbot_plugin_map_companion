@@ -2090,7 +2090,9 @@ class OfflinePackManager:
         return fpath
 
     # ---------------------------------------------------- Background Downloader
-    async def _resolve_tile_template(self, source_url: str | None = None) -> tuple[str, int]:
+    async def _resolve_tile_template(
+        self, source_url: str | None = None, *, manifest_hash=None,
+    ) -> tuple[str, int]:
         """Resolve an open vector tile template & its upstream maxzoom.
 
         NEVER falls back to the dead 0-byte ``/planet/{z}/{x}/{y}.pbf`` URL:
@@ -2122,7 +2124,9 @@ class OfflinePackManager:
             tpl = assert_offline_source_allowed(tiles[0], allow_localhost=self.allow_localhost_download)
             if tpl.rstrip("/") == _DEAD_UNVERSIONED_OFM_TEMPLATE:
                 raise RuntimeError("开源瓦片清单返回了已失效的空瓦片模板，请稍后重试。")
-            return tpl, int(doc.get("maxzoom") or 14)
+            if manifest_hash is not None:
+                manifest_hash.update(raw)
+            return tpl, int(doc.get("maxzoom", 14))
 
         now = time.time()
         if self._resolved_ofm_template and (now - self._resolved_ofm_template[0]) < 1800:
@@ -2260,6 +2264,7 @@ class OfflinePackManager:
             "tiles_done": 0,
             "tiles_total": 0,
             "tiles_failed": 0,
+            "tiles_empty": 0,
             "bytes_downloaded": 0,
             "percent": 0.0,
             "started_at": now,
@@ -2429,7 +2434,8 @@ class OfflinePackManager:
         try:
             job["status"] = "running"
             job["updated_at"] = time.time()
-            tile_tpl, upstream_max_z = await self._resolve_tile_template(source_url)
+            plan_hash = hashlib.sha256()
+            tile_tpl, upstream_max_z = await self._resolve_tile_template(source_url, manifest_hash=plan_hash)
             eff_max_z = min(max_zoom, upstream_max_z)
             if eff_max_z < min_zoom:
                 raise ValueError("所选缩放范围没有可用图块。")
@@ -2440,9 +2446,8 @@ class OfflinePackManager:
             job["updated_at"] = time.time()
 
             # Keep mutable manifests from attaching a new revision to earlier tile rows.
-            resume_key = hashlib.sha256(
-                json.dumps([job["fingerprint"], tile_tpl, eff_max_z]).encode()
-            ).hexdigest()
+            plan_hash.update(json.dumps([job["fingerprint"], tile_tpl, eff_max_z]).encode())
+            resume_key = plan_hash.hexdigest()
 
             def _open_and_scan_staging():
                 nonlocal conn, part_path, resumed, staged_file
@@ -2567,6 +2572,8 @@ class OfflinePackManager:
                                 tiles_written += 1
                                 pending_batch.append((z, x, tms_y, payload_bytes))
                                 job["bytes_downloaded"] += charged
+                            else:
+                                job["tiles_empty"] += 1
                         job["tiles_done"] += 1
                         job["percent"] = round((job["tiles_done"] / max(1, job["tiles_total"])) * 100.0, 1)
                         job["updated_at"] = time.time()
@@ -2722,6 +2729,8 @@ class OfflinePackManager:
                 ("mc_dem_maxzoom", str(eff_dem_max_z if dem_written > 0 else 0)),
                 ("mc_dem_tile_count", str(dem_written)),
                 ("mc_cached_route_count", str(bundled_routes)),
+                ("mc_download_plan", resume_key),
+                ("mc_empty_tile_count", str(job["tiles_empty"])),
             ]
 
             def _finalize_staging(c: sqlite3.Connection) -> None:
