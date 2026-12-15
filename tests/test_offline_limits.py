@@ -15,21 +15,28 @@ def manager(tmp_path):
     store = MapStorage(tmp_path / "map.db")
     try:
         yield packs.OfflinePackManager(
-            plugin_root=Path(__file__).resolve().parents[1], data_dir=tmp_path,
-            storage=store, config={}, allow_localhost_download=True,
+            plugin_root=Path(__file__).resolve().parents[1],
+            data_dir=tmp_path,
+            storage=store,
+            config={},
+            allow_localhost_download=True,
         )
     finally:
         store.close()
 
 
 SOURCE = "http://127.0.0.1:12344/tiles/{z}/{x}/{y}"
-REGION = dict(tier="city_light", bbox=[10, 10, 11, 11], min_zoom=0, max_zoom=1, source_url=SOURCE)
+REGION = dict(
+    tier="city_light", bbox=[10, 10, 11, 11], min_zoom=0, max_zoom=1, source_url=SOURCE
+)
 
 
 @pytest.mark.parametrize("prefix", ["", "a.", "b.", "c."])
 def test_public_osm_is_never_an_offline_source(prefix):
     with pytest.raises(PermissionError):
-        packs.assert_offline_source_allowed(f"https://{prefix}tile.openstreetmap.org/1/0/0.png")
+        packs.assert_offline_source_allowed(
+            f"https://{prefix}tile.openstreetmap.org/1/0/0.png"
+        )
 
 
 @pytest.mark.asyncio
@@ -43,7 +50,9 @@ async def test_public_osm_is_viewport_only(manager, monkeypatch):
 
     monkeypatch.setattr("core.geo_gateway.http_get_bytes", tile)
     try:
-        result = await gateway.schedule_neighbor_prefetch(" OSM ", 5, 6, 7, wait_for_completion=True)
+        result = await gateway.schedule_neighbor_prefetch(
+            " OSM ", 5, 6, 7, wait_for_completion=True
+        )
         assert not called and not gateway._prefetch_tasks
         assert result["skipped"] and result["scheduled"] == 0
         assert gateway.schedule_neighbor_prefetch("osm", 5, 6, 7) == result
@@ -63,8 +72,15 @@ def test_tile_range_limit_is_exact():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", [dict(concurrency="no"), dict(min_zoom=16),
-    dict(tier="global_base", max_zoom=6), dict(bbox=[12, 10, 11, 11])])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        dict(concurrency="no"),
+        dict(min_zoom=16),
+        dict(tier="global_base", max_zoom=6),
+        dict(bbox=[12, 10, 11, 11]),
+    ],
+)
 async def test_invalid_plan_has_no_side_effects(manager, bad):
     try:
         with pytest.raises(ValueError):
@@ -84,6 +100,7 @@ async def test_never_cancel_a_published_archive(manager, monkeypatch):
     await manager._tasks[jid]
     assert (await manager.cancel_download(jid))["status"] == "completed"
     assert len(manager.list_installed_packs()) == 1
+    assert manager.list_installed_packs()[0]["attribution"] == "Local map data"
 
 
 @pytest.mark.asyncio
@@ -113,3 +130,106 @@ async def test_local_transfer_slots_are_shared(manager, monkeypatch):
     await asyncio.gather(*manager._tasks.values())
     assert all(job["status"] == "completed" for job in manager._jobs.values())
     assert 1 < peak <= 4
+
+
+@pytest.mark.asyncio
+async def test_resume_respects_previous_bytes_and_keeps_prior_stage(
+    manager, monkeypatch
+):
+    called = 0
+
+    async def fetch(url, **kwargs):
+        nonlocal called
+        called += 1
+        if 2 <= called <= 4:
+            return 500, b"", ""
+        return 200, b"\x89PNG" + b"x" * 26, "image/png"
+
+    monkeypatch.setattr(packs, "MAX_BASE_BYTES", 50, raising=False)
+    monkeypatch.setattr(packs, "http_get_bytes", fetch)
+
+    async def run():
+        jid = manager.start_download({**REGION, "concurrency": 1})["job_id"]
+        await manager._tasks[jid]
+        return manager._jobs[jid]
+
+    first = await run()
+    assert first["status"] == "failed" and first["bytes_downloaded"] == 30
+    second = await run()
+    assert second["status"] == "failed" and second["bytes_downloaded"] == 30
+    assert not manager.list_installed_packs()
+    monkeypatch.setattr(packs, "MAX_BASE_BYTES", 60)
+    final = await run()
+    assert final["status"] == "completed" and final["bytes_downloaded"] == 60
+    assert called == 6
+
+
+@pytest.mark.asyncio
+async def test_changed_manifest_never_merges_previous_bytes(manager, monkeypatch):
+    requested = []
+    version = "one"
+
+    async def fetch(url, **kwargs):
+        if url.endswith("manifest"):
+            return (
+                200,
+                packs.json.dumps(
+                    {"tiles": [SOURCE.replace("tiles", version)]}
+                ).encode(),
+                "",
+            )
+        requested.append(url)
+        if version == "one" and len(requested) > 1:
+            return 500, b"", ""
+        return 200, b"x", ""
+
+    monkeypatch.setattr(packs, "http_get_bytes", fetch)
+    spec = {**REGION, "source_url": "http://localhost/manifest", "concurrency": 1}
+    jid = manager.start_download(spec)["job_id"]
+    await manager._tasks[jid]
+    assert manager._jobs[jid]["status"] == "failed"
+    version = "two"
+    requested.clear()
+    jid = manager.start_download(spec)["job_id"]
+    await manager._tasks[jid]
+    assert len(requested) == 2 and all("/two/" in url for url in requested)
+    assert manager._jobs[jid]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_atomic_publish_waits_for_outcome(manager, monkeypatch):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+    actual = manager._publish_pack
+
+    def publish(*args):
+        started.set()
+        assert release.wait(5)
+        actual(*args)
+
+    async def fetch(url, **kwargs):
+        return 200, b"test", ""
+
+    monkeypatch.setattr(packs, "http_get_bytes", fetch)
+    monkeypatch.setattr(manager, "_publish_pack", publish)
+    jid = manager.start_download(REGION)["job_id"]
+    assert await asyncio.to_thread(started.wait, 5)
+    cancellation = asyncio.create_task(manager.cancel_download(jid))
+    try:
+        await asyncio.sleep(0.05)
+        early = cancellation.done()
+    finally:
+        release.set()
+    result = await cancellation
+    await asyncio.sleep(0.1)
+    assert not early and result["status"] == "completed"
+    assert len(manager.list_installed_packs()) == 1
+
+
+@pytest.mark.asyncio
+async def test_close_before_first_turn_marks_cancelled(manager):
+    jid = manager.start_download(REGION)["job_id"]
+    await manager.close()
+    assert not manager._tasks
+    assert manager._jobs[jid]["status"] == "cancelled"

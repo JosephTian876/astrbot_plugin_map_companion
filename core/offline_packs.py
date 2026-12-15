@@ -84,6 +84,7 @@ FORBIDDEN_OFFLINE_SOURCE_SUBSTRINGS: tuple[str, ...] = (
 DEFAULT_DOWNLOAD_CONCURRENCY = 4
 MAX_DOWNLOAD_CONCURRENCY = 4
 MAX_BASE_TILES = 3000
+MAX_BASE_BYTES = 50_000_000
 MAX_RANGE_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB cap per HTTP 206 response chunk
 
 # Tier definitions presented to the UI
@@ -883,6 +884,32 @@ def city_bbox_from_center(lat: float, lng: float, radius_km: float = 22.0) -> li
         round(min(179.9, lng + d_lng), 5),
         round(min(84.5, lat + d_lat), 5),
     ]
+
+
+def _archive_attribution(template: str) -> str:
+    host = urlparse(template).hostname or ""
+    if host.endswith(".protomaps.com"):
+        return "© Protomaps © OpenStreetMap contributors"
+    if host == AWS_TERRARIUM_DEM_HOST:
+        return "Elevation © Mapzen / AWS Open Data"
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return "Local map data"
+    return "© OpenFreeMap © OpenStreetMap contributors (MIT / ODbL)"
+
+
+async def _stage_io(worker, *args, finish_on_cancel=False):
+    """Drain the file operation before anyone closes SQLite or moves its files."""
+    task = asyncio.create_task(asyncio.to_thread(worker, *args))
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    result = task.result()
+    if cancelled and not finish_on_cancel:
+        raise asyncio.CancelledError
+    return result
 
 
 def enumerate_bbox_tiles(
@@ -2065,7 +2092,7 @@ class OfflinePackManager:
                     dem_max_zoom, dem_source_url, include_cached_routes, payload.get("world_id"), payload.get("role_id")]
         fingerprint = hashlib.sha256(json.dumps(identity, allow_nan=False).encode()).hexdigest()[:24]
         for existing in self._jobs.values():
-            if existing.get("fingerprint") == fingerprint and existing.get("status") in ("queued", "running"):
+            if existing.get("fingerprint") == fingerprint and existing["job_id"] in self._tasks:
                 return copy.deepcopy(existing)
         pack_slug = f"{pack_slug[:42]}_{fingerprint[:12]}_{uuid.uuid4().hex[:10]}"
         job_id = f"dl_{pack_slug}"
@@ -2208,10 +2235,22 @@ class OfflinePackManager:
         pack_id = job["pack_id"]
         directory = directory or self.storage_dir
         final_path = directory / f"{pack_id}.mbtiles"
-        part_path = None
+        part_path: Path | None = None
         conn: sqlite3.Connection | None = None
+        resume_key = ""
+        resumed = False
+
+        def close_staging():
+            if conn is not None:
+                conn.close()
+            if not part_path or not part_path.exists():
+                return
+            if resumed or job["bytes_downloaded"]:
+                self._remember_staging(resume_key, part_path)
+            else:
+                part_path.unlink(missing_ok=True)
+
         try:
-            part_path = self._begin_staging(directory, job["fingerprint"])
             job["status"] = "running"
             job["updated_at"] = time.time()
             tile_tpl, upstream_max_z = await self._resolve_tile_template(source_url)
@@ -2224,18 +2263,17 @@ class OfflinePackManager:
             job["tiles_total"] = len(coords)
             job["updated_at"] = time.time()
 
-            # Initialize resumable SQLite staging container (.mbtiles.part) off the event loop
-            staging_conns: list[sqlite3.Connection] = []
-            cancel_flag = threading.Event()
+            # Keep mutable manifests from attaching a new revision to earlier tile rows.
+            resume_key = hashlib.sha256(
+                json.dumps([job["fingerprint"], tile_tpl, eff_max_z]).encode()
+            ).hexdigest()
 
-            def _open_and_scan_staging() -> tuple[sqlite3.Connection | None, set[tuple[int, int, int]]]:
-                if cancel_flag.is_set():
-                    return None, set()
-                c = sqlite3.connect(str(part_path), timeout=30.0, check_same_thread=False)
-                staging_conns.append(c)
-                if cancel_flag.is_set():
-                    c.close()
-                    return None, set()
+            def _open_and_scan_staging():
+                nonlocal conn, part_path, resumed
+                part_path = self._begin_staging(directory, resume_key)
+                resumed = part_path.stat().st_size > 0
+                conn = sqlite3.connect(str(part_path), timeout=30.0, check_same_thread=False)
+                c = conn
                 c.execute("PRAGMA journal_mode=WAL")
                 c.execute("PRAGMA synchronous=NORMAL")
                 c.execute("CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value TEXT)")
@@ -2244,19 +2282,20 @@ class OfflinePackManager:
                     "zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB, "
                     "PRIMARY KEY (zoom_level, tile_column, tile_row))"
                 )
+                # These optional tables are rebuilt from the current selection at finalization.
+                c.execute("DROP TABLE IF EXISTS cached_routes")
+                c.execute("DROP TABLE IF EXISTS dem_tiles")
                 c.commit()
-                rows = {
-                    (int(r[0]), int(r[1]), int(r[2]))
-                    for r in c.execute("SELECT zoom_level, tile_column, tile_row FROM tiles").fetchall()
-                }
-                if cancel_flag.is_set():
-                    c.close()
-                    return None, set()
-                return c, rows
+                existing = c.execute(
+                    "SELECT zoom_level, tile_column, tile_row, length(tile_data) FROM tiles"
+                ).fetchall()
+                saved = c.execute("SELECT value FROM metadata WHERE name='mc_base_bytes'").fetchone()
+                total = max(int(saved[0]) if saved else 0, sum(row[3] for row in existing))
+                return {row[:3] for row in existing}, total
 
-            conn, existing_rows = await asyncio.to_thread(_open_and_scan_staging)
-            if conn is None:
-                raise asyncio.CancelledError()
+            existing_rows, job["bytes_downloaded"] = await _stage_io(_open_and_scan_staging)
+            if job["bytes_downloaded"] > MAX_BASE_BYTES:
+                raise ValueError("暂存底图超过 50 MB，请缩小下载范围。")
 
             pending: list[tuple[int, int, int]] = []
             already_done = 0
@@ -2284,6 +2323,10 @@ class OfflinePackManager:
                     "INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)",
                     rows,
                 )
+                c.execute(
+                    "INSERT OR REPLACE INTO metadata VALUES ('mc_base_bytes', ?)",
+                    (str(job["bytes_downloaded"]),),
+                )
                 c.commit()
 
             async def _fetch_one(z: int, x: int, y: int, batch_proxy: str, batch_bypass: Any) -> None:
@@ -2296,8 +2339,13 @@ class OfflinePackManager:
                     if abort_reason is not None:
                         return
                     payload_bytes: bytes | None = None
+                    charged = 0
                     for attempt in range(3):
                         if abort_reason is not None:
+                            return
+                        remaining = MAX_BASE_BYTES - job["bytes_downloaded"]
+                        if remaining <= 0:
+                            abort_reason = "底图已达到 50 MB 上限，请缩小下载范围。"
                             return
                         try:
                             status, raw, _ctype = await http_get_bytes(
@@ -2305,12 +2353,15 @@ class OfflinePackManager:
                                 proxy_url=batch_proxy,
                                 bypass_domains=batch_bypass,
                                 timeout_seconds=20.0,
+                                max_bytes=min(remaining, 10 * 1024 * 1024),
                             )
                             if status == 200 and raw:
+                                charged = len(raw)
                                 # MBTiles 1.3 requires gzip-compressed PBF vector tiles
                                 if not (len(raw) >= 2 and raw[:2] == b"\x1f\x8b") and not raw.startswith(b"\x89PNG"):
                                     raw = gzip.compress(raw, compresslevel=6)
                                 payload_bytes = raw
+                                charged = max(charged, len(raw))
                                 break
                             if status in (204, 404):
                                 # Empty ocean/tile in vector tileset is normal
@@ -2323,7 +2374,6 @@ class OfflinePackManager:
                                 await asyncio.sleep(0.25 * (attempt + 1))
 
                     tms_y = (1 << z) - 1 - y
-                    batch_to_flush: list[tuple[int, int, int, bytes]] | None = None
                     async with write_lock:
                         attempted_tiles += 1
                         if payload_bytes is None:
@@ -2332,12 +2382,12 @@ class OfflinePackManager:
                         else:
                             consecutive_failures = 0
                             if payload_bytes:
+                                if job["bytes_downloaded"] + charged > MAX_BASE_BYTES:
+                                    abort_reason = "底图超过 50 MB 上限，请缩小下载范围。"
+                                    return
                                 tiles_written += 1
                                 pending_batch.append((z, x, tms_y, payload_bytes))
-                                job["bytes_downloaded"] += len(payload_bytes)
-                            if len(pending_batch) >= 32:
-                                batch_to_flush = list(pending_batch)
-                                pending_batch.clear()
+                                job["bytes_downloaded"] += charged
                         job["tiles_done"] += 1
                         job["percent"] = round((job["tiles_done"] / max(1, job["tiles_total"])) * 100.0, 1)
                         job["updated_at"] = time.time()
@@ -2354,9 +2404,6 @@ class OfflinePackManager:
                                     "已自动中止下载。请检查代理连通性或数据源状态。"
                                 )
 
-                        if batch_to_flush and conn is not None:
-                            await asyncio.to_thread(_flush_batch_sync, conn, batch_to_flush)
-
             # Process in bounded chunks, re-reading live proxy config per batch
             chunk_size = 32
             for i in range(0, len(pending), chunk_size):
@@ -2365,13 +2412,16 @@ class OfflinePackManager:
                 batch_proxy = get_configured_proxy(self.config)
                 batch_bypass = self.config.get("proxy_bypass_domains")
                 batch_coords = pending[i : i + chunk_size]
-                await asyncio.gather(*(_fetch_one(z, x, y, batch_proxy, batch_bypass) for z, x, y in batch_coords))
-                if abort_reason is not None:
-                    break
-
-            if pending_batch and conn is not None:
-                await asyncio.to_thread(_flush_batch_sync, conn, list(pending_batch))
-                pending_batch.clear()
+                results = await asyncio.gather(
+                    *(_fetch_one(z, x, y, batch_proxy, batch_bypass) for z, x, y in batch_coords),
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+                if pending_batch:
+                    await _stage_io(_flush_batch_sync, conn, pending_batch)
+                    pending_batch.clear()
 
             if abort_reason is not None:
                 raise RuntimeError(abort_reason)
@@ -2452,12 +2502,12 @@ class OfflinePackManager:
                         )
                     c.commit()
 
-                await asyncio.to_thread(_write_dem_sync, conn, dem_rows)
+                await _stage_io(_write_dem_sync, conn, dem_rows)
 
             # Optional v3.2.0: snapshot cached SQLite OSRM/OSM routes inside this regional bbox
             bundled_routes = 0
             if include_cached_routes and conn is not None and self.storage is not None and callable(getattr(self.storage, "list_cached_routes", None)):
-                matched_routes = await asyncio.to_thread(self._regional_routes, role_id, world_id, bbox)
+                matched_routes = await _stage_io(self._regional_routes, role_id, world_id, bbox)
                 if matched_routes:
                     def _write_routes_sync(c: sqlite3.Connection, rows: list[tuple[Any, ...]]) -> None:
                         c.execute(
@@ -2471,7 +2521,7 @@ class OfflinePackManager:
                         )
                         c.commit()
 
-                    await asyncio.to_thread(_write_routes_sync, conn, matched_routes)
+                    await _stage_io(_write_routes_sync, conn, matched_routes)
                     bundled_routes = len(matched_routes)
                     job["cached_routes_bundled"] = bundled_routes
 
@@ -2486,7 +2536,7 @@ class OfflinePackManager:
                 ("center", f"{center[0]},{center[1]},{center[2]}"),
                 ("minzoom", str(min_zoom)),
                 ("maxzoom", str(eff_max_z)),
-                ("attribution", "© OpenFreeMap © OpenStreetMap contributors (MIT / ODbL)"),
+                ("attribution", _archive_attribution(tile_tpl)),
                 ("mc_tier", tier),
                 ("mc_city", job.get("city_name") or ""),
                 ("mc_has_dem", "1" if dem_written > 0 else "0"),
@@ -2506,73 +2556,31 @@ class OfflinePackManager:
                 c.commit()
                 c.close()
 
-            if conn is not None:
-                c_ref = conn
-                conn = None
-                await asyncio.to_thread(_finalize_staging, c_ref)
-
-            await asyncio.to_thread(self._publish_pack, part_path, final_path)
-            # Clean up any stray WAL/SHM sidecar files
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(str(part_path) + suffix)
-                if sidecar.exists():
-                    sidecar.unlink(missing_ok=True)
-
+            await _stage_io(_finalize_staging, conn)
+            conn = None
+            # Once publication starts, its actual outcome determines the terminal state.
+            await _stage_io(self._publish_pack, part_path, final_path, finish_on_cancel=True)
             job["status"] = "completed"
             job["percent"] = 100.0
             job["size_bytes"] = final_path.stat().st_size
             job["updated_at"] = time.time()
         except asyncio.CancelledError:
-            if "cancel_flag" in locals():
-                cancel_flag.set()
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                conn = None
-            for stray_c in locals().get("staging_conns") or ():
-                try:
-                    stray_c.close()
-                except Exception:
-                    pass
             job["status"] = "cancelled"
             job["updated_at"] = time.time()
-            # Clean up partial staging file on cancel
-            for _attempt in range(3):
-                try:
-                    part_path.unlink(missing_ok=True)
-                    for suffix in ("-wal", "-shm"):
-                        Path(str(part_path) + suffix).unlink(missing_ok=True)
-                    break
-                except OSError:
-                    await asyncio.sleep(0.03)
             raise
         except Exception as exc:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                conn = None
-            if part_path and part_path.exists() and (job.get("bytes_downloaded") or locals().get("already_done")):
-                try:
-                    self._remember_staging(job["fingerprint"], part_path)
-                except (OSError, RuntimeError) as failure:
-                    diagnostics.logger.warning("Offline staging registration failed: %s", type(failure).__name__)
-            elif part_path and part_path.exists():
-                try:
-                    part_path.unlink(missing_ok=True)
-                    for suffix in ("-wal", "-shm"):
-                        Path(str(part_path) + suffix).unlink(missing_ok=True)
-                except OSError:
-                    pass
             job["status"] = "failed"
             job["error"] = str(exc)
             job["updated_at"] = time.time()
             diagnostics.logger.warning("Offline pack download job %s failed: %s", job["job_id"], type(exc).__name__)
         finally:
-            self._tasks.pop(job["job_id"], None)
+            try:
+                if job["status"] != "completed":
+                    await _stage_io(close_staging, finish_on_cancel=True)
+            except (OSError, RuntimeError, sqlite3.Error) as failure:
+                diagnostics.logger.warning("Offline staging cleanup failed: %s", type(failure).__name__)
+            finally:
+                self._tasks.pop(job["job_id"], None)
 
     async def cancel_download(self, job_id: str) -> dict[str, Any]:
         clean_id = str(job_id or "").strip()
@@ -2603,15 +2611,7 @@ class OfflinePackManager:
         return copy.deepcopy(job)
 
     async def close(self) -> None:
-        for task in list(self._tasks.values()):
-            if not task.done():
-                task.cancel()
-        for task in list(self._tasks.values()):
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
-        self._tasks.clear()
+        await asyncio.gather(*(self.cancel_download(jid) for jid in tuple(self._tasks)))
         self._pmtiles_readers.clear()
         self._mbtiles_readers.clear()
 
