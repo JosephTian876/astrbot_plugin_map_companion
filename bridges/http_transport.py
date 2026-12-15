@@ -49,6 +49,7 @@ _LAST_EVICT_AT: dict[tuple[str, tuple[int, str]], float] = {}
 _EVICT_LOCKS: dict[tuple[str, tuple[int, str]], asyncio.Lock] = {}
 _INFLIGHT_COUNTS: dict[int, int] = {}
 _PENDING_GRACE_TASKS: set[asyncio.Task[Any]] = set()
+_POOL_GENERATION = 0
 _MAX_CONSECUTIVE_POOL_ERRORS = 5
 _EVICTION_COOLDOWN_SECONDS = 5.0
 _GRACE_CLOSE_TIMEOUT_SECONDS = 2.0
@@ -93,10 +94,10 @@ def _check_proxy_circuit(pool_key: tuple[int, str]) -> bool:
         return False
     now = time.monotonic()
     if now < open_until:
-        raise RuntimeError(f"Proxy circuit open for {pool_key[1]!r}; fast-failing during cooldown")
+        raise RuntimeError("Proxy circuit open during cooldown")
     # Cooldown elapsed: allow a single half-open probe
     if pool_key in _PROXY_CIRCUIT_HALF_OPEN_PROBE:
-        raise RuntimeError(f"Proxy circuit half-open probe in progress for {pool_key[1]!r}")
+        raise RuntimeError("Proxy circuit half-open probe in progress")
     _PROXY_CIRCUIT_HALF_OPEN_PROBE.add(pool_key)
     return True
 
@@ -154,20 +155,30 @@ async def _close_client_safely(pool_kind: str, client_obj: Any) -> None:
     try:
         if pool_kind == "httpx":
             if not getattr(client_obj, "is_closed", False):
-                await client_obj.aclose()
+                await asyncio.wait_for(client_obj.aclose(), _GRACE_CLOSE_TIMEOUT_SECONDS)
         elif not getattr(client_obj, "closed", False):
-            await client_obj.close()
-    except Exception:
-        pass
+            await asyncio.wait_for(client_obj.close(), _GRACE_CLOSE_TIMEOUT_SECONDS)
+    except Exception as exc:
+        diagnostics.logger.warning("Failed to close %s client (%s)", pool_kind, type(exc).__name__)
 
 
 async def _grace_close_client(pool_kind: str, client_obj: Any) -> None:
     """Wait briefly for sibling in-flight requests to drain before closing an evicted client."""
     cid = id(client_obj)
     deadline = time.monotonic() + _GRACE_CLOSE_TIMEOUT_SECONDS
-    while _INFLIGHT_COUNTS.get(cid, 0) > 0 and time.monotonic() < deadline:
-        await asyncio.sleep(_GRACE_CLOSE_POLL_SECONDS)
-    await _close_client_safely(pool_kind, client_obj)
+    try:
+        while _INFLIGHT_COUNTS.get(cid, 0) > 0 and time.monotonic() < deadline:
+            await asyncio.sleep(_GRACE_CLOSE_POLL_SECONDS)
+    finally:
+        await _close_client_safely(pool_kind, client_obj)
+
+
+def _retire_client(pool_kind: str, client_obj: Any) -> asyncio.Task[None]:
+    """Transfer ownership before yielding, including when the caller is cancelled."""
+    task = asyncio.create_task(_grace_close_client(pool_kind, client_obj))
+    _PENDING_GRACE_TASKS.add(task)
+    task.add_done_callback(_PENDING_GRACE_TASKS.discard)
+    return task
 
 
 def _is_socks(proxy: str | None) -> bool:
@@ -194,11 +205,11 @@ def _get_shared_httpx_client(effective_proxy: str | None) -> Any | None:
     if client is not None and not getattr(client, "is_closed", False):
         return client
 
-    # Prune closed/stale pool entries from finished event loops
+    # A different event loop can still have active requests.
     if len(_HTTPX_POOL) >= 16:
         for stale_key in list(_HTTPX_POOL.keys()):
             stale = _HTTPX_POOL.get(stale_key)
-            if stale is None or getattr(stale, "is_closed", False) or stale_key[0] != id(loop):
+            if stale is None or getattr(stale, "is_closed", False):
                 _HTTPX_POOL.pop(stale_key, None)
                 _CLIENT_ERROR_STREAKS.pop(("httpx", stale_key), None)
 
@@ -234,7 +245,7 @@ def _get_shared_aiohttp_session(effective_proxy: str | None = None) -> aiohttp.C
     if len(_AIOHTTP_POOL) >= 16:
         for stale_key in list(_AIOHTTP_POOL.keys()):
             stale = _AIOHTTP_POOL.get(stale_key)
-            if stale is None or stale.closed or stale_key[0] != loop_id:
+            if stale is None or stale.closed:
                 _AIOHTTP_POOL.pop(stale_key, None)
                 _CLIENT_ERROR_STREAKS.pop(("aiohttp", stale_key), None)
     is_proxied = bool(effective_proxy)
@@ -273,15 +284,9 @@ async def _evict_pooled_client(
     _LAST_EVICT_AT[(pool_kind, key)] = time.monotonic()
     if evicted is None:
         return False
+    closing = _retire_client(pool_kind, evicted)
     if _INFLIGHT_COUNTS.get(id(evicted), 0) <= 0:
-        await _close_client_safely(pool_kind, evicted)
-    else:
-        try:
-            task = asyncio.get_running_loop().create_task(_grace_close_client(pool_kind, evicted))
-            _PENDING_GRACE_TASKS.add(task)
-            task.add_done_callback(_PENDING_GRACE_TASKS.discard)
-        except RuntimeError:
-            await _close_client_safely(pool_kind, evicted)
+        await asyncio.shield(closing)
     return True
 
 
@@ -343,32 +348,27 @@ def _record_pool_success(pool_kind: str, key: tuple[int, str]) -> None:
 
 async def reset_pools() -> None:
     """Evict and gracefully close all pooled ``aiohttp.ClientSession`` & ``httpx.AsyncClient`` instances."""
+    global _POOL_GENERATION
+    _POOL_GENERATION += 1
+    for kind, pool in (("httpx", _HTTPX_POOL), ("aiohttp", _AIOHTTP_POOL)):
+        for key, client in list(pool.items()):
+            if pool.get(key) is client:
+                del pool[key]
+                _retire_client(kind, client)
     _CLIENT_ERROR_STREAKS.clear()
     _LAST_EVICT_AT.clear()
     _EVICT_LOCKS.clear()
-    _INFLIGHT_COUNTS.clear()
     _PROXY_SEMAPHORES.clear()
     _PROXY_HOST_SEMAPHORES.clear()
     _PROXY_CONN_FAIL_STREAKS.clear()
     _PROXY_CIRCUIT_OPEN_UNTIL.clear()
     _PROXY_CIRCUIT_HALF_OPEN_PROBE.clear()
-    pending = list(_PENDING_GRACE_TASKS)
-    _PENDING_GRACE_TASKS.clear()
-    for task in pending:
-        if not task.done():
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
-    clients = list(_HTTPX_POOL.values())
-    _HTTPX_POOL.clear()
-    for client in clients:
-        await _close_client_safely("httpx", client)
-    sessions = list(_AIOHTTP_POOL.values())
-    _AIOHTTP_POOL.clear()
-    for sess in sessions:
-        await _close_client_safely("aiohttp", sess)
+    # A previous eviction may have detached a client that still has requests.
+    # Snapshot before yielding so later generations never join this reset.
+    loop = asyncio.get_running_loop()
+    pending = [task for task in _PENDING_GRACE_TASKS.copy() if task.get_loop() is loop]
+    if pending:
+        await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
 
 
 async def _read_aiohttp(resp: Any, max_bytes: int) -> bytes:
@@ -401,9 +401,13 @@ class AiohttpHttpTransport:
         req_timeout = max(0.25, float(timeout_seconds))
         pool_key = (_loop_id(), str(proxy or ""))
         host = _extract_host(url)
+        generation = _POOL_GENERATION
 
         if _is_socks(proxy):
-            client = _get_shared_httpx_client(proxy)
+            try:
+                client = _get_shared_httpx_client(proxy)
+            except Exception as exc:
+                raise RuntimeError(f"SOCKS5 代理连接不可用 ({type(exc).__name__})") from None
             if client is None:
                 raise RuntimeError("当前运行环境缺少 httpx/socksio，无法使用 SOCKS5 代理，请改用 HTTP 代理。")
             client_timeout = httpx.Timeout(req_timeout, connect=min(req_timeout, 5.0))
@@ -427,7 +431,8 @@ class AiohttpHttpTransport:
                             raise RuntimeError("响应体积超出安全上限")
                         chunks.append(chunk)
                     ctype = resp.headers.get("content-type") or "application/octet-stream"
-                    _record_pool_success("httpx", pool_key)
+                    if _HTTPX_POOL.get(pool_key) is client:
+                        _record_pool_success("httpx", pool_key)
                     return HttpTransportResponse(status_code, b"".join(chunks), ctype, location)
             except BaseException as exc:
                 _dec_inflight(cid)
@@ -452,67 +457,61 @@ class AiohttpHttpTransport:
             sock_connect=min(5.0, req_timeout),
             sock_read=req_timeout,
         )
-        shared_aio = _get_shared_aiohttp_session(proxy)
-        if shared_aio is not None:
-            is_proxied = bool(proxy)
-            if is_proxied:
-                _check_proxy_circuit(pool_key)
+        try:
+            shared_aio = _get_shared_aiohttp_session(proxy)
+        except Exception as exc:
+            raise RuntimeError(f"HTTP 连接不可用 ({type(exc).__name__})") from None
+        if shared_aio is None:
+            raise RuntimeError("HTTP 连接不可用")
+        is_proxied = bool(proxy)
+        acquired = _AIOHTTP_POOL.get(pool_key)
 
-            async def _do_aio_fetch() -> HttpTransportResponse:
-                cid = _inc_inflight(shared_aio)
-                try:
-                    async with shared_aio.get(
-                        url,
-                        params=params,
-                        headers=headers,
-                        proxy=proxy,
-                        allow_redirects=False,
-                        auto_decompress=auto_decompress,
-                        timeout=aio_timeout,
-                    ) as resp:
-                        status_code = int(resp.status)
-                        location = str(resp.headers.get("Location") or "").strip()
-                        body = await _read_aiohttp(resp, max_bytes)
-                        ctype = resp.headers.get("Content-Type") or "application/octet-stream"
+        async def _do_aio_fetch() -> HttpTransportResponse:
+            cid = _inc_inflight(shared_aio)
+            try:
+                async with shared_aio.get(
+                    url,
+                    params=params,
+                    headers=headers,
+                    proxy=proxy,
+                    allow_redirects=False,
+                    auto_decompress=auto_decompress,
+                    timeout=aio_timeout,
+                ) as resp:
+                    status_code = int(resp.status)
+                    location = str(resp.headers.get("Location") or "").strip()
+                    body = await _read_aiohttp(resp, max_bytes)
+                    ctype = resp.headers.get("Content-Type") or "application/octet-stream"
+                    if _AIOHTTP_POOL.get(pool_key) is shared_aio:
                         _record_pool_success("aiohttp", pool_key)
                         if is_proxied:
                             _record_proxy_circuit_success(pool_key)
-                        return HttpTransportResponse(status_code, body, ctype, location)
-                except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                    return HttpTransportResponse(status_code, body, ctype, location)
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                _dec_inflight(cid)
+                cid = 0
+                if is_proxied and _AIOHTTP_POOL.get(pool_key) is shared_aio:
+                    _record_proxy_circuit_failure(pool_key, exc)
+                await _record_pool_error(
+                    "aiohttp", pool_key, client_obj=shared_aio, host=host, exc=exc
+                )
+                raise
+            finally:
+                if cid:
                     _dec_inflight(cid)
-                    cid = 0
-                    if is_proxied:
-                        _record_proxy_circuit_failure(pool_key, exc)
-                    await _record_pool_error(
-                        "aiohttp", pool_key, client_obj=shared_aio, host=host, exc=exc
-                    )
-                    raise
-                finally:
-                    if cid:
-                        _dec_inflight(cid)
 
-            if is_proxied:
-                psem, hsem = _get_proxy_semaphores(pool_key[0], str(proxy or ""), host)
+        if is_proxied:
+            psem, hsem = _get_proxy_semaphores(pool_key[0], str(proxy or ""), host)
+            async with psem, hsem:
+                if generation != _POOL_GENERATION or _AIOHTTP_POOL.get(pool_key) is not acquired:
+                    raise RuntimeError("HTTP pool reset while waiting for a connection")
+                probe = _check_proxy_circuit(pool_key)
                 try:
-                    async with psem, hsem:
-                        return await _do_aio_fetch()
+                    return await _do_aio_fetch()
                 finally:
-                    _PROXY_CIRCUIT_HALF_OPEN_PROBE.discard(pool_key)
-            return await _do_aio_fetch()
-
-        async with aiohttp.ClientSession(timeout=aio_timeout, headers=headers, trust_env=False) as session:
-            async with session.get(
-                url,
-                params=params,
-                proxy=proxy,
-                allow_redirects=False,
-                auto_decompress=auto_decompress,
-            ) as resp:
-                status_code = int(resp.status)
-                location = str(resp.headers.get("Location") or "").strip()
-                body = await _read_aiohttp(resp, max_bytes)
-                ctype = resp.headers.get("Content-Type") or "application/octet-stream"
-                return HttpTransportResponse(status_code, body, ctype, location)
+                    if probe and generation == _POOL_GENERATION:
+                        _PROXY_CIRCUIT_HALF_OPEN_PROBE.discard(pool_key)
+        return await _do_aio_fetch()
 
     async def note_timeout(self, proxy: str | None) -> None:
         """Record an outer ``wait_for`` timeout against the pooled client that was in use."""
