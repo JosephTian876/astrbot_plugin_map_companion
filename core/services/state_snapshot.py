@@ -133,7 +133,9 @@ class StateSnapshotMixin(MapServiceBase):
         )
         eff_tz = self._resolve_role_display_timezone(place, snapshot=comp_snap)
         eff_now_ts = now_utc.timestamp() if isinstance(now_utc, datetime) else None
-        sleep_state = self._resolve_sleep_state(world.role_id, snapshot=comp_snap, now_ts=eff_now_ts)
+        sleep_state = self._resolve_sleep_state(
+            world.role_id, snapshot=comp_snap, now_ts=eff_now_ts, observe_only=True,
+        )
         w_info = (
             weather
             or self._resolve_host_weather_if_fresh(

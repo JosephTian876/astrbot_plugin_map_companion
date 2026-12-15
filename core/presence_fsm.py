@@ -699,7 +699,10 @@ def build_scene_snapshot(
         or str(presence.state or "").strip().lower() == "sleeping"
         or str(presence.activity or "").strip() == "安静睡眠中"
     )
-    if presence.state == "commuting":
+    pending_sleep = bool(sleep_state and sleep_state.get("pending"))
+    if pending_sleep:
+        status_str = "sleep_sync_pending"
+    elif presence.state == "commuting":
         status_str = "commuting"
     elif is_sleeping_now:
         status_str = "sleeping"
@@ -807,8 +810,8 @@ def build_scene_snapshot(
         mood=effective_mood,
         mood_label=effective_mood_label,
         custom_mood_note=effective_custom_note,
-        activity=presence.activity,
-        status_line=effective_status_line,
+        activity="作息待同步" if pending_sleep else presence.activity,
+        status_line="作息待同步" if pending_sleep else effective_status_line,
         familiarity_score=place.familiarity_score,
         visit_count=place.visit_count,
         familiarity_label=fam_label,

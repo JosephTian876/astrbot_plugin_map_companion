@@ -22,7 +22,6 @@ from ..sleep_sync import (
     has_authoritative_companion_agenda,
     has_authoritative_host_living_state,
     is_within_unscheduled_daytime_gap,
-    map_schedule_item_to_place,
 )
 from ..weather_service import get_local_time_info
 from ..world_models import new_id, utc_now_iso
@@ -174,6 +173,8 @@ class PresenceItineraryMixin(MapServiceBase):
 
         # HARD SLEEP INVARIANT: while sleeping, plan_autonomous_itinerary NEVER plans outings!
         sleep_info = self._resolve_sleep_state(rid, snapshot=comp_snap, now_ts=now.timestamp())
+        if sleep_info.get("pending"):
+            return {"planned": False, "reason": "sleep_sync_pending"}
         if sleep_info["is_sleeping"]:
             cur = await asyncio.to_thread(self.get_itinerary, role_id=rid, world_id=world.world_id)
             return {
@@ -580,6 +581,8 @@ class PresenceItineraryMixin(MapServiceBase):
         )
         # HARD SLEEP INVARIANT: freeze ALL non-home departures while sleeping!
         sleep_info = self._resolve_sleep_state(rid, snapshot=comp_snap, now_ts=now.timestamp())
+        if sleep_info.get("pending"):
+            return {"advanced": False, "reason": "sleep_sync_pending"}
         if sleep_info["is_sleeping"]:
             return {
                 "advanced": False,

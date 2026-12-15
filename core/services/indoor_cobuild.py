@@ -14,7 +14,6 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
-from .. import diagnostics
 from ..indoor_3d_schema import (
     MAX_HISTORY_REVISIONS_PER_SPACE,
     apply_cobuild_operations,
@@ -29,7 +28,7 @@ from ..living_routine import classify_routine_intent, resolve_routine_target
 from ..storage import normalize_revision_thumbnail_b64
 from ..world_models import IndoorSpace, PlaceNode, World, new_id, utc_now_iso
 from .indoor_editing import IndoorEditingMixin
-from .role_scope import current_scope, role_scoped
+from .role_scope import role_scoped
 from .spatial_hooks import SpatialHooksMixin
 
 
@@ -270,6 +269,13 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         hint_surprise = str(nested.get("surprise") or "").strip()[:80]
         room_category = str(raw.get("room_category") or nested.get("room_category") or "").strip().lower()
         outing_kind = str(raw.get("outing_kind") or nested.get("outing_kind") or "").strip().lower()
+
+        if hint_room or room_category or outing_kind:
+            sleep = self._resolve_sleep_state(rid, observe_only=True)
+            if (sleep.get("pending") or sleep["is_sleeping"] or presence.activity == "安静睡眠中"
+                    or presence.state == "commuting" or presence.transit or presence.co_present
+                    or self.living_routine.is_manual_override_active(rid)):
+                return {"accepted": False, "moved": False, "reason": "movement_guarded"}
 
         clean_hint = {
             "room": hint_room,

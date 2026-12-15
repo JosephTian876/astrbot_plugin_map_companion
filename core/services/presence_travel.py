@@ -222,6 +222,10 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                         or not self.storage.get_place(world.world_id, destination.place_id)
                         or (authority and self.journey_receipts.authority(rid) != authority)):
                     raise ValueError("出发地点、账号或行程已经变化，请刷新后重新规划。")
+                if is_autonomous and (
+                    current != presence or self.living_routine.is_manual_override_active(rid)
+                ):
+                    raise ValueError("位置或手动操作已变更，已取消本次自动出发。")
                 if _leg and current != presence:
                     raise ValueError("当前位置已变化，请重新确认行程。")
                 self._persist_departure(

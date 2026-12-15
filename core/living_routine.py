@@ -1449,7 +1449,6 @@ class LivingRoutineEngine:
         self.check_interval_seconds = max(0.0, float(check_interval_seconds))
         self._manual_override_until: dict[str, float] = {}
         self._last_checked_at: dict[str, float] = {}
-        self._last_applied_fingerprint: dict[str, str] = {}
         self._last_indoor_stroll_at: dict[str, float] = {}
 
     def should_stroll_indoor(
@@ -1531,14 +1530,9 @@ class LivingRoutineEngine:
             target.place.place_id == current_place.place_id
             and target_room_id == current_room_id
         )
-        if same_location:
-            self._last_applied_fingerprint[rid] = intent.fingerprint
-            return None
-        if self._last_applied_fingerprint.get(rid) == intent.fingerprint:
-            return None
-
-        self._last_applied_fingerprint[rid] = intent.fingerprint
-        return target
+        # Only the actual committed position proves completion. A failed move can retry,
+        # and a revised destination remains eligible even when the title did not change.
+        return None if same_location else target
 
 
 # ============================================== Autonomous Daily Itinerary Planner

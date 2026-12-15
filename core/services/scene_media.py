@@ -179,6 +179,10 @@ class SceneMediaService(SceneSightMixin):
             or binding.get("bound")
             or callable(self._autonomous_photo_moment_fn)
         )
+        sleep = self._resolve_sleep_state(world.role_id, snapshot=comp_snap, now_ts=now_ts, observe_only=True)
+        if sleep.get("pending") or sleep["is_sleeping"]:
+            out["autonomous_photo"] = {"allowed": False, "reason": "sleep_sync_pending" if sleep.get("pending") else "sleeping"}
+            return out
         gate = evaluate_autonomous_photo_moment(
             config=self.config,
             storage=self.storage,

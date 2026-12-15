@@ -30,6 +30,7 @@ from ..spatial_sessions import release_expired
 from ..sleep_sync import (
     extract_active_episode_lock,
     extract_sleep_state,
+    parse_iso_timestamp,
     format_wake_time_local,
     has_authoritative_host_living_state,
     resolve_authoritative_home_bedroom,
@@ -134,56 +135,38 @@ class PresenceRoutineMixin(MapServiceBase):
         *,
         snapshot: Mapping[str, Any] | None = None,
         now_ts: float | None = None,
+        observe_only: bool = False,
     ) -> dict[str, Any]:
-        """Resolve authoritative sleep state combining live snapshot and real-time pushed sleep lock."""
+        """A projection must never turn its own display into a new host confirmation."""
         rid = str(role_id or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
-        if isinstance(snapshot, Mapping) and snapshot:
-            state = extract_sleep_state(snapshot, now_ts=now_ts)
-            if state["is_sleeping"]:
-                self._active_sleep_by_role[rid] = dict(state)
-                return state
-            pushed_existing = self._active_sleep_by_role.get(rid)
-            is_realtime_push = bool(
-                isinstance(pushed_existing, Mapping)
-                and pushed_existing.get("source") == "push_on_sleep_state_changed"
-            )
-            ase = snapshot.get("active_sleep_execution")
-            explicitly_awake = bool(
-                (isinstance(ase, Mapping) and ase.get("resting") is False)
-                or snapshot.get("is_sleeping") is False
-                or str(snapshot.get("sleep_status") or "").strip().lower() in ("awake", "finished", "ended", "interrupted")
-            )
-            # Clear cached snapshot sleep whenever a newer snapshot is not sleeping;
-            # clear real-time pushed sleep when host explicitly signals awake.
-            if (not is_realtime_push) or explicitly_awake:
-                self._active_sleep_by_role.pop(rid, None)
-                return state
-
-        pushed = self._active_sleep_by_role.get(rid)
-        if isinstance(pushed, Mapping) and pushed.get("is_sleeping"):
-            # Re-verify against now_ts if a planned_wake_at was explicitly recorded and already expired
-            rechecked = extract_sleep_state(
-                {
-                    "active_sleep_execution": {
-                        "resting": True,
-                        "kind": pushed.get("kind") or "sleep",
-                        "started_at": pushed.get("started_at") or "",
-                        "planned_wake_at": pushed.get("planned_wake_at") or "",
-                        "reason": pushed.get("reason") or "pushed_sleep_state",
-                    }
-                },
-                now_ts=now_ts,
-            )
-            if rechecked["is_sleeping"]:
-                return rechecked
-        return {
-            "is_sleeping": False,
-            "source": "",
-            "kind": "",
-            "started_at": "",
-            "planned_wake_at": "",
-            "reason": "",
-        }
+        now = time.time() if now_ts is None else now_ts
+        raw = snapshot or {}
+        state = extract_sleep_state(raw, now_ts=now)
+        cached = self._active_sleep_by_role.get(rid, {})
+        execution = raw.get("active_sleep_execution")
+        clock = raw.get("body_clock")
+        awake = (
+            isinstance(execution, Mapping) and execution.get("resting") is False
+            or isinstance(clock, Mapping) and clock.get("state") == "awake"
+            or raw.get("is_sleeping") is False and raw.get("sleep_confirmed", True) is True
+            or str(raw.get("sleep_status") or "").lower() in ("awake", "finished", "ended", "interrupted")
+        )
+        if state["is_sleeping"] or awake:
+            if not observe_only:
+                if state["is_sleeping"]:
+                    if cached.get("source") != "push_on_sleep_state_changed":
+                        self._active_sleep_by_role[rid] = {**state, "confirmed_at": now}
+                else:
+                    self._active_sleep_by_role.pop(rid, None)
+            return state
+        if not cached:
+            return state
+        wake = parse_iso_timestamp(cached.get("planned_wake_at"))
+        confirmed = cached.get("confirmed_at") or now
+        if now >= (wake or confirmed + 12 * 3600):
+            return {**cached, "is_sleeping": False, "pending": True, "reason": "sleep_sync_pending",
+                    "check_after": now + 60}
+        return dict(cached)
 
     def _resolve_role_display_timezone(
         self,
@@ -254,6 +237,7 @@ class PresenceRoutineMixin(MapServiceBase):
             sleep_info = {
                 "is_sleeping": True,
                 "source": "push_on_sleep_state_changed",
+                "confirmed_at": time.time(),
                 "kind": kind_str,
                 "started_at": started_at,
                 "planned_wake_at": planned_wake_at,
@@ -378,6 +362,8 @@ class PresenceRoutineMixin(MapServiceBase):
 
         # Hard sleep invariant first (never overwritten by daytime routine)
         sleep_info = self._resolve_sleep_state(rid, snapshot=comp_snap, now_ts=now_ts)
+        if sleep_info.get("pending"):
+            return {"updated": False, "reason": "sleep_sync_pending"}
         if sleep_info["is_sleeping"]:
             places = self.storage.list_places(world.world_id)
             indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
@@ -589,7 +575,6 @@ class PresenceRoutineMixin(MapServiceBase):
                     self._persist_departure(
                         world, updated_commute, target_place, leg, scope="private", authority=authority, now_utc=now_utc,
                     )
-                self.living_routine._last_applied_fingerprint[rid] = intent.fingerprint
                 snap = self._build_snapshot_sync(
                     world=world,
                     presence=updated_commute,
@@ -671,7 +656,6 @@ class PresenceRoutineMixin(MapServiceBase):
                     extra_fields={"room_id": target_room_id or "", "arrived_at": eff_now.isoformat(timespec="seconds")},
                 )
             self.storage.upsert_presence(updated)
-        self.living_routine._last_applied_fingerprint[rid] = intent.fingerprint
 
         snap = self._build_snapshot_sync(
             world=world,
@@ -755,6 +739,8 @@ class PresenceRoutineMixin(MapServiceBase):
         # (matching push apply_sleep_state_change — supersedes co_present/manual_override!)
         # with status="sleeping" + planned_wake_at, and disable organic_indoor_stroll!
         sleep_info = self._resolve_sleep_state(rid, snapshot=comp_snap, now_ts=now_ts)
+        if sleep_info.get("pending"):
+            return {"checked": True, "moved": False, "reason": "sleep_sync_pending"}
         if sleep_info["is_sleeping"]:
             places, indoor_spaces = await asyncio.to_thread(
                 lambda: (
@@ -1149,7 +1135,15 @@ class PresenceRoutineMixin(MapServiceBase):
             transit=None,
             updated_at=utc_now_iso(),
         )
-        await asyncio.to_thread(self.storage.upsert_presence, updated)
+        def commit_indoor():
+            with self.storage.transaction():
+                if self.storage.get_presence(rid) != presence or self.living_routine.is_manual_override_active(rid):
+                    return False
+                self.storage.upsert_presence(updated)
+                return True
+
+        if not await asyncio.to_thread(commit_indoor):
+            return {"checked": True, "moved": False, "reason": "presence_changed"}
         snapshot = await self._build_snapshot_async(
             world=world,
             presence=updated,

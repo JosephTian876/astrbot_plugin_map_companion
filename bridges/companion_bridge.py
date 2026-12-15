@@ -2159,6 +2159,7 @@ class CompanionBridge:
             "schedule_slot_id": "",
             "sleep_status": "",
             "is_sleeping": False,
+            "sleep_confirmed": False,
             "active_sleep_execution": None,
             "life_lease": None,
             "active_episode": None,
@@ -2483,6 +2484,9 @@ class CompanionBridge:
                 ).strip()
                 if pw:
                     snap["planned_wake_at"] = pw
+            if any(type(source.get(field)) is bool for source in (raw_sleep or {}, raw)
+                   for field in ("is_sleeping", "sleeping")):
+                snap["sleep_confirmed"] = True
             if not snap["is_sleeping"] and bool(
                 (raw_sleep.get("is_sleeping") if raw_sleep else False)
                 or raw.get("is_sleeping")

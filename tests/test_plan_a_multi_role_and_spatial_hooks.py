@@ -326,6 +326,31 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await svc.on_presence_interaction({**event, "phase": "end"}))["ok"])
         self.assertEqual(manual, svc.storage.get_indoor_space(space.space_id))
 
+    async def test_sleep_push_cannot_be_overwritten_by_projection_or_an_incomplete_snapshot(self):
+        from datetime import datetime, timedelta, timezone
+
+        svc = self.svc
+        rid, _, _, _ = svc.resolve_active_context()
+        wake = datetime.now(timezone.utc) + timedelta(hours=2)
+        svc.apply_sleep_state_change({"role_id": rid, "is_sleeping": True, "planned_wake_at": wake.isoformat()})
+        state = dict(svc._active_sleep_by_role[rid])
+        self.assertEqual(state["source"], "push_on_sleep_state_changed")
+        await svc.get_state(role_id=rid)
+        self.assertEqual(state, svc._active_sleep_by_role[rid])
+        self.assertTrue(svc._resolve_sleep_state(rid, snapshot={"mood": "calm"})["is_sleeping"])
+        self.assertTrue(svc._resolve_sleep_state(
+            rid, snapshot={"is_sleeping": False, "sleep_confirmed": False},
+        )["is_sleeping"])
+        before = svc.storage.get_presence(rid)
+        self.assertFalse(svc.apply_room_hint({"role_id": rid, "room": "study"})["accepted"])
+        self.assertEqual(before, svc.storage.get_presence(rid))
+        late = wake + timedelta(seconds=10)
+        pending = await svc.sync_living_routine(role_id=rid, force=True, now_utc=late, snapshot_override={})
+        self.assertEqual(pending["reason"], "sleep_sync_pending")
+        self.assertEqual(before, svc.storage.get_presence(rid))
+        self.assertTrue(svc.apply_sleep_state_change({"role_id": rid, "is_sleeping": False})["accepted"])
+        self.assertFalse(svc._resolve_sleep_state(rid)["is_sleeping"])
+
     async def test_sleep_cannot_borrow_another_places_room(self) -> None:
         from dataclasses import replace
         from core.sleep_sync import resolve_authoritative_home_bedroom
