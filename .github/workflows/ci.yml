@@ -57,7 +57,7 @@ jobs:
         run: |
           git archive --format=zip HEAD -o "$RUNNER_TEMP/map.zip"
           python - "$RUNNER_TEMP/map.zip" <<'PY'
-          import ast, pathlib, sys, zipfile
+          import ast, hashlib, pathlib, sys, zipfile
 
           archive = pathlib.Path(sys.argv[1])
           assert archive.stat().st_size <= 16_000_000, "Marketplace archive exceeds 16 MB"
@@ -65,6 +65,18 @@ jobs:
               names = package.namelist()
               assert {"main.py", "core/diagnostics.py", "metadata.yaml", "LICENSE"} <= set(names)
               assert not any(p.startswith(("tests/", ".github/")) or p.endswith((".pyc", ".sqlite3")) for p in names)
+              notices = package.read("THIRD_PARTY_NOTICES.md").decode("utf-8")
+              expected = {
+                  "licenses/maplibre-gl-js-5.24.1-LICENSE.txt": "ee5fc05a0677eaf69601d2c7db0d9ecd6cc27c3abc1d0733bc9ed34707cf8ef2",
+                  "licenses/pannellum-2.5.7-COPYING.txt": "e20b384f83f8f580d69e32d2419e093d777830689b3ab48cafbe4284b6ebc3c1",
+                  "pages/陪伴地图/vendor/maplibre-gl.js": "a9c9e2aa36d4d5b63b131f27c1272f1a28883eeecc0eddd1e0dbfae4033bc7c9",
+                  "pages/陪伴地图/vendor/maplibre-gl.css": "ab1e70d59ec40465bae7e7030da2f3ccf28133fd502e62bd598eefbadfd7a732",
+                  "pages/陪伴地图/vendor/pannellum.js": "51b8df674333612adbd807b6f47940d4d7aa07317d949d3f1314f84de965fc3c",
+                  "pages/陪伴地图/vendor/pannellum.css": "da0906e704524cca414ce6160c7be218048dcdd0c13fafa84184f6ea0b084785",
+              }
+              for path, digest in expected.items():
+                  assert path in notices, f"Missing attribution link for {path}"
+                  assert hashlib.sha256(package.read(path)).hexdigest() == digest, path
               for path in names:
                   if not path.endswith(".py"):
                       continue

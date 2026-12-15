@@ -648,14 +648,20 @@ def test_hygiene_no_legacy_tools_version_parity_and_startools_no_repo_pollution(
     # 1. Version parity across metadata.yaml, pyproject.toml, main.py, proxy_config.py, index.html
     meta = yaml.safe_load((PLUGIN_ROOT / "metadata.yaml").read_text(encoding="utf-8"))
     ver = str(meta["version"])
-    assert ver == "1.1.0"
+    assert re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", ver)
+    assert tuple(map(int, ver.split("."))) >= (1, 1, 0)
     assert f'version = "{ver}"' in (PLUGIN_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert map_main.PLUGIN_VERSION == ver
     assert ver in DEFAULT_USER_AGENT
     html = (PLUGIN_ROOT / "pages" / "陪伴地图" / "index.html").read_text(encoding="utf-8")
     assert f'<meta name="mc-asset-version" content="{ver}" />' in html
-    assert "?v=1.0.0" not in html
     assert f"?v={ver}" in html
+    page = PLUGIN_ROOT / "pages" / "陪伴地图"
+    for file in page.rglob("*"):
+        if file.suffix not in {".html", ".js", ".css", ".mjs"} or "vendor" in file.parts:
+            continue
+        versions = re.findall(r"\?v=([0-9]+\.[0-9]+\.[0-9]+)", file.read_text(encoding="utf-8"))
+        assert all(value == ver for value in versions), file.relative_to(page)
 
     # 2. Zero deleted legacy tool names in TOPIC_GUIDES & SKILL.md
     legacy_deleted = (

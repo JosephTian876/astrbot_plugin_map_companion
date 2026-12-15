@@ -6,17 +6,17 @@ This project (`astrbot_plugin_map_companion`) bundles permissive open-source fro
 
 ## 1. Vendored Open-Source Software Libraries
 
-### MapLibre GL JS `v5.24.1` (LTS)
+### MapLibre GL JS `v5.24.1`
 - **License**: BSD-3-Clause
 - **Project**: https://github.com/maplibre/maplibre-gl-js
 - **Local Vendor Files**: `pages/陪伴地图/vendor/maplibre-gl.js`, `pages/陪伴地图/vendor/maplibre-gl.css`
-- **Copyright**: Copyright (c) MapLibre contributors. All rights reserved.
+- [Full license and notices for MapLibre, Mapbox and other contributors](licenses/maplibre-gl-js-5.24.1-LICENSE.txt) from the maplibre-gl 5.24.1 distribution.
 
 ### Pannellum `v2.5.7`
 - **License**: MIT
 - **Project**: https://github.com/mpetroff/pannellum
 - **Local Vendor Files**: `pages/陪伴地图/vendor/pannellum.js`, `pages/陪伴地图/vendor/pannellum.css`
-- **Copyright**: Copyright (c) Matthew Petroff.
+- [Full license and copyright notice for Matthew Petroff](licenses/pannellum-2.5.7-COPYING.txt) from the pannellum 2.5.7 distribution.
 
 ### CesiumJS (Optional Runtime Mode)
 - **License**: Apache-2.0
