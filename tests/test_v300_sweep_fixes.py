@@ -234,12 +234,14 @@ async def test_art_review_gate_45s_vlm_and_10s_tier1_timeouts(monkeypatch: pytes
 
     # Tier-2 AstrBot VLM provider.text_chat uses 45.0s
     class _FakeVLM:
+        provider_config = {"id": "selected_vlm", "modalities": ["image"]}
+
         async def text_chat(self, prompt: str = "", image_urls: list[str] | None = None, **kwargs: Any) -> Any:
             return SimpleNamespace(completion_text=json.dumps({"verdict": "pass", "issues": [], "prompt_patch": ""}))
 
-    fake_ctx = SimpleNamespace(get_all_providers=lambda: [_FakeVLM()])
+    fake_ctx = SimpleNamespace(get_provider_by_id=lambda pid: _FakeVLM() if pid == "selected_vlm" else None)
     gate_t2_ctx = ArtVisionReviewGate(
-        config_getter=lambda: {"enable_art_vision_review": True},
+        config_getter=lambda: {"enable_art_vision_review": True, "vision_provider_map_analyze": "selected_vlm"},
         astrbot_context_getter=lambda: fake_ctx,
     )
     res_t2b = await gate_t2_ctx.review_image(png, target="scene", context_meta={"place_name": "书房"})

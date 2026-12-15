@@ -912,6 +912,7 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
 
         class _FakeVLM:
             id = "mock_vlm"
+            provider_config = {"id": "mock_vlm", "modalities": ["image"]}
 
             async def text_chat(self, prompt: str, image_urls: list[str] | None = None, **kwargs: Any) -> Any:
                 nonlocal vlm_calls

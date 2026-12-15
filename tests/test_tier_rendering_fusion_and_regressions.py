@@ -5,6 +5,7 @@ anti-drift GPS/timezone accuracy, Hook 6 memory sync, and live log regression fi
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
@@ -533,6 +535,7 @@ async def test_ecosystem_zero_config_models_theme_sleep_calendar_kv_cache_and_ho
     class _FakeProv:
         def __init__(self, pid: str) -> None:
             self.pid = pid
+            self.provider_config = {"id": pid, "modalities": ["image"]}
 
         async def text_chat(self, **kwargs: Any) -> Any:
             called_pids.append(self.pid)
@@ -560,8 +563,10 @@ async def test_ecosystem_zero_config_models_theme_sleep_calendar_kv_cache_and_ho
         astrbot_context_getter=lambda: fake_ctx,
         task_model_route_getter=plugin.companion_bridge.get_task_model_route,
     )
+    sample = io.BytesIO()
+    Image.new("RGB", (8, 8), "green").save(sample, format="PNG")
     review_res = await gate.review_image(
-        b"\xff\xd8\xff\xd9",
+        sample.getvalue(),
         target="scene",
         context_meta={"place_name": "海滨咖啡馆"},
     )
