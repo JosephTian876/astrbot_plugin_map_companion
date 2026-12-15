@@ -430,6 +430,12 @@
         "default": "",
         "hint": "例如 gpt-image-1、imagen-3.0-generate-002 或你的生图服务模型名；留空使用服务端默认模型。"
       },
+      "routine_title_embedding_provider": {
+        "description": "允许指定向量服务分类私人日程标题",
+        "type": "string",
+        "default": "",
+        "hint": "留空仅在本机判断。填入 AstrBot 向量服务 ID 即允许在已授权的私人窗口中，把无法按结构化字段判断的日程标题（最多 120 字）及内置分类例句交给此服务。远端服务会收到这些文本。不会另发地点、详情、状态或人设，服务不可用时不切换。"
+      },
       "llm_provider_scene_prompt": {
         "description": "场景提示词润色与翻译模型（留空自动复用）",
         "type": "string",

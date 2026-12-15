@@ -159,6 +159,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "custom_image_api_url": "",
     "custom_image_api_key": "",
     "custom_image_model": "",
+    "routine_title_embedding_provider": "",
     "llm_provider_scene_prompt": "",
     "llm_provider_world_gen": "",
     "vision_provider_map_analyze": "",

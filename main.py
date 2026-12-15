@@ -20,7 +20,7 @@ import inspect
 import json
 import re
 import types
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -623,7 +623,7 @@ class MapCompanionPlugin(Star):
             room_sync_fn=self.companion_bridge.push_room_sync if bridge_enabled else None,
             autonomous_photo_moment_fn=self.companion_bridge.submit_autonomous_photo_moment if bridge_enabled else None,
             mobile_event_pusher=self.companion_bridge.push_mobile_event if bridge_enabled else None,
-            embed_fn=self._make_prototype_embed_fn(),
+            routine_provider=self._routine_title_provider,
         )
         self.web_server = MapWebServer(
             self.service,
@@ -647,83 +647,13 @@ class MapCompanionPlugin(Star):
         self._companion_rebind_inflight: bool = False
         self._companion_retry_interval: float = 2.0
         self._companion_retry_max_attempts: int = 30
-        self._embed_cache: dict[str, tuple[float, ...]] = {}
-        self._embed_main_loop: asyncio.AbstractEventLoop | None = None
         self._register_dashboard_routes()
 
-    def _make_prototype_embed_fn(self) -> Any:
-        """Create a cached, fail-open sync embedding callable backed by AstrBot's EmbeddingProvider."""
-
-        def _embed_sync(texts: Sequence[str]) -> list[list[float]]:
-            clean_texts = [str(t or "").strip() for t in texts]
-            if not clean_texts:
-                return []
-            ctx = getattr(self, "context", None)
-            if ctx is None:
-                return []
-            get_all = getattr(ctx, "get_all_embedding_providers", None)
-            providers: list[Any] = []
-            if callable(get_all):
-                try:
-                    raw_provs = get_all()
-                    if isinstance(raw_provs, (list, tuple)):
-                        providers = [p for p in raw_provs if p is not None]
-                except Exception:
-                    providers = []
-            if not providers:
-                return []
-            provider = providers[0]
-            missing: list[str] = [t for t in dict.fromkeys(clean_texts) if t and t not in self._embed_cache]
-            if missing:
-                async def _fetch_batch() -> list[list[float]]:
-                    batch_fn = getattr(provider, "get_embeddings", None)
-                    if callable(batch_fn):
-                        res = await batch_fn(missing)
-                        return [list(v) for v in (res or [])]
-                    single_fn = getattr(provider, "get_embedding", None)
-                    if callable(single_fn):
-                        out: list[list[float]] = []
-                        for item in missing:
-                            out.append(list(await single_fn(item)))
-                        return out
-                    return []
-
-                vecs: list[list[float]] = []
-                loop = self._embed_main_loop or getattr(self.service, "_main_event_loop", None)
-                try:
-                    running = asyncio.get_running_loop()
-                except RuntimeError:
-                    running = None
-                if running is None and loop is not None and not loop.is_closed() and loop.is_running():
-                    try:
-                        fut = asyncio.run_coroutine_threadsafe(_fetch_batch(), loop)
-                        vecs = fut.result(timeout=4.0)
-                    except Exception:
-                        return []
-                elif running is None:
-                    try:
-                        vecs = asyncio.run(asyncio.wait_for(_fetch_batch(), timeout=4.0))
-                    except Exception:
-                        return []
-                else:
-                    return []
-                if len(vecs) != len(missing):
-                    return []
-                for text_key, vec in zip(missing, vecs):
-                    if not vec:
-                        return []
-                    if len(self._embed_cache) >= 256:
-                        self._embed_cache.pop(next(iter(self._embed_cache)), None)
-                    self._embed_cache[text_key] = tuple(float(x) for x in vec)
-            result: list[list[float]] = []
-            for t in clean_texts:
-                cached = self._embed_cache.get(t)
-                if not cached:
-                    return []
-                result.append(list(cached))
-            return result
-
-        return _embed_sync
+    def _routine_title_provider(self) -> tuple[str, Any] | None:
+        name = str(self.service.config.get("routine_title_embedding_provider") or "").strip()
+        if not name or self.service.config.get("enable_companion_bridge") is not True:
+            return None
+        return name, self.context.get_provider_by_id(name)
 
     # --------------------------------- Plugin-level Companion Callback Forwarders
     def on_presence_interaction(self, event: Mapping[str, Any] | None = None) -> Any:
@@ -1365,11 +1295,6 @@ class MapCompanionPlugin(Star):
 
         self.runtime_ready = True
         _ACTIVE_EXTENSION_API = self.extension_api
-        try:
-            self._embed_main_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self._embed_main_loop = None
-
         if bool(self.service.config.get("enable_companion_bridge", True)):
             connected = await asyncio.to_thread(self.companion_bridge.try_register)
             if connected:

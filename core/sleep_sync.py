@@ -23,8 +23,7 @@ from .routine_constants import (
     CANONICAL_INDOOR_CATEGORIES,
     CANONICAL_OUTDOOR_CATEGORIES,
     OUTING_KIND_TO_PLACE_KINDS,
-    infer_indoor_category_from_text,
-    infer_outdoor_kind_from_text,
+    infer_routine_categories,
     normalize_room_category,
     resolve_room_in_space,
 )
@@ -651,7 +650,8 @@ def map_schedule_item_to_place(
                     return p, explicit_room_id or _resolve_room_id_for_place(p, item, spaces)
 
     # 6. Neutral CEP v1 calendar item semantic resolution (title / presence / detail, zero map hardcoding in host)
-    title_str = str(item.get("title") or "").strip()
+    raw_title = item.get("title")
+    title_str = raw_title.strip() if isinstance(raw_title, str) else ""
     presence_str = str(item.get("presence") or "").strip()
     detail_str = str(item.get("detail") or "").strip()
     if title_str or presence_str or detail_str:
@@ -671,18 +671,8 @@ def map_schedule_item_to_place(
 
         home_place, bedroom = resolve_authoritative_home_bedroom(world, spaces, places)
         # 6b. Check indoor room semantic match FIRST when title/location signals indoor routine
-        indoor_cat = infer_indoor_category_from_text(
-            place_hint,
-            title_str,
-            presence_str,
-            detail_str,
-            prototype_router=prototype_router,
-        )
-        outdoor_kind = infer_outdoor_kind_from_text(
-            place_hint,
-            title_str,
-            presence_str,
-            detail_str,
+        indoor_cat, outdoor_kind = infer_routine_categories(
+            title_str, place_hint, presence_str, detail_str,
             prototype_router=prototype_router,
         )
         if outdoor_kind and not indoor_cat:

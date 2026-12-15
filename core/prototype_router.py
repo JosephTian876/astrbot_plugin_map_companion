@@ -18,7 +18,9 @@ prototype routing and MIT semantic-router / Apache-2.0 SetFit concepts):
 from __future__ import annotations
 
 import math
+import threading
 import time
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -638,10 +640,11 @@ ROUTINE_INTENT_PROTOTYPE_ROUTES: tuple[PrototypeRoute, ...] = (
 
 
 class PrototypeRouterCache:
-    """Thread-safe-enough in-process cache mapping ``(bank_key, embedder_id)`` -> router."""
+    """Share explicitly injected synchronous routers without retaining their owners."""
 
     def __init__(self) -> None:
-        self._cache: dict[tuple[str, int, float], SemanticPrototypeRouter] = {}
+        self._cache: weakref.WeakValueDictionary[tuple, SemanticPrototypeRouter] = weakref.WeakValueDictionary()
+        self._lock = threading.RLock()
 
     def get_or_build(
         self,
@@ -651,20 +654,20 @@ class PrototypeRouterCache:
         *,
         default_threshold: float = DEFAULT_PROTOTYPE_THRESHOLD,
     ) -> SemanticPrototypeRouter:
-        key = (str(bank_key), id(embed_fn), round(float(default_threshold), 4))
-        existing = self._cache.get(key)
-        if existing is not None:
-            return existing
-        built = SemanticPrototypeRouter.from_embedder(
-            routes,
-            embed_fn,
-            default_threshold=default_threshold,
-        )
-        self._cache[key] = built
-        return built
+        key = (str(bank_key), id(embed_fn), repr(routes), float(default_threshold))
+        with self._lock:
+            existing = self._cache.get(key)
+            if existing is not None:
+                return existing
+            built = SemanticPrototypeRouter.from_embedder(
+                routes, embed_fn, default_threshold=default_threshold,
+            )
+            self._cache[key] = built
+            return built
 
     def clear(self) -> None:
-        self._cache.clear()
+        with self._lock:
+            self._cache.clear()
 
 
 _ROUTER_CACHE = PrototypeRouterCache()

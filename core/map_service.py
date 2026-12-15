@@ -354,6 +354,7 @@ class MapCompanionService(
         self._cottage_style_sync_fn: Callable[..., Any] | None = None
         self._room_sync_fn: Callable[..., Any] | None = None
         self._mobile_event_pusher: Callable[..., Any] | None = None
+        self._routine_semantics = None
         self._routine_prototype_router: Any | None = None
         self._routine_embed_fn: Callable[..., Any] | None = None
         self._spatial_lock = threading.Lock()
@@ -450,6 +451,7 @@ class MapCompanionService(
         autonomous_photo_moment_fn: Any = _UNSET,
         mobile_event_pusher: Any = _UNSET,
         prototype_router: Any = _UNSET,
+        routine_provider: Any = _UNSET,
         embed_fn: Any = _UNSET,
     ) -> None:
         if memory_recorder is not None:
@@ -520,6 +522,12 @@ class MapCompanionService(
             self._autonomous_photo_moment_fn = autonomous_photo_moment_fn
         if mobile_event_pusher is not _UNSET:
             self._mobile_event_pusher = mobile_event_pusher
+        if routine_provider is not _UNSET:
+            from .routine_semantics import RoutineSemantics
+
+            if self._routine_semantics:
+                self._routine_semantics.close()
+            self._routine_semantics = RoutineSemantics(routine_provider) if routine_provider else None
         if prototype_router is not _UNSET:
             self._routine_prototype_router = prototype_router
         if embed_fn is not _UNSET:
@@ -542,12 +550,48 @@ class MapCompanionService(
                 amap_proxy_available_fn=avail_cb,
             )
 
-    def _resolve_routine_prototype_router(self) -> Any | None:
+    def _title_scope(self, role_id: str) -> str:
+        lookup = self._memory_target_fn
+        if not lookup or self._stopped or self.config.get("enable_companion_bridge") is not True:
+            return ""
+        try:
+            fresh = lookup(role_id=role_id)
+            if (not fresh or fresh.get("authorized") is not True or fresh.get("scope") != "private"
+                    or not all(fresh.get(k) for k in ("authorization_version", "account_id", "window_id"))
+                    or "role_context.read" not in (fresh.get("capabilities") or ())):
+                return ""
+            scope = self._window_scope(role_id, fresh, record_owner(fresh, role_id))
+            bound = current_memory_target()
+            if bound and self._window_scope(role_id, bound, record_owner(bound, role_id)) != scope:
+                return ""
+            return scope
+        except Exception as exc:
+            diagnostics.logger.debug("Routine window not available: %s", type(exc).__name__)
+            return ""
+
+    def uses_title_semantics(self) -> bool:
+        return bool(self._routine_semantics and str(
+            self.config.get("routine_title_embedding_provider") or ""
+        ).strip())
+
+    def _resolve_routine_prototype_router(self, role_id="", *, still_current=None) -> Any | None:
         """Return optional embedding prototype router for zero-lexicon routine intent routing (Fail-Open)."""
         if self._routine_prototype_router is not None:
             return self._routine_prototype_router
         if self._routine_embed_fn is None:
-            return None
+            if not role_id or not self.uses_title_semantics():
+                return None
+            from .routine_semantics import CalendarTitleRouter
+
+            scope = self._title_scope(role_id)
+            if not scope:
+                return None
+
+            def allowed():
+                return ((not still_current or still_current())
+                        and self._title_scope(role_id) == scope)
+
+            return CalendarTitleRouter(self._routine_semantics, self._main_event_loop, scope, allowed)
         try:
             from .prototype_router import (
                 ROUTINE_INTENT_PROTOTYPE_ROUTES,
@@ -876,6 +920,9 @@ class MapCompanionService(
 
     def close(self) -> None:
         self._stopped = True
+        if self._routine_semantics:
+            self._routine_semantics.close()
+        self._routine_embed_fn = self._routine_prototype_router = None
         flush_fn = getattr(self, "flush_pending_device_io", None)
         if callable(flush_fn):
             try:

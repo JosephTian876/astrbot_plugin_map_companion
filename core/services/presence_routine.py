@@ -436,12 +436,17 @@ class PresenceRoutineMixin(MapServiceBase):
         places = self.storage.list_places(world.world_id)
         indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
         structured_signals = extract_structured_life_signals(comp_snap)
-        proto_router = self._resolve_routine_prototype_router()
+        proto_router = self._resolve_routine_prototype_router(rid)
         intent = classify_routine_intent(
             comp_snap,
             structured=structured_signals,
             prototype_router=proto_router,
         )
+        if getattr(proto_router, "queried", False) and (
+            not proto_router.allowed() or self.storage.get_presence(rid) != presence
+            or self.living_routine.is_manual_override_active(rid)
+        ):
+            return {"updated": False, "reason": "routine_context_changed"}
         if intent is None or not intent.from_host_live:
             return {"updated": False, "reason": "no_host_live_intent"}
 
@@ -923,7 +928,22 @@ class PresenceRoutineMixin(MapServiceBase):
             )
         )
         structured_signals = extract_structured_life_signals(comp_snap)
-        proto_router = self._resolve_routine_prototype_router()
+        proto_router = self._resolve_routine_prototype_router(rid)
+        live_intent = None
+        if (presence.state != "commuting" and not presence.co_present
+                and not self.living_routine.is_manual_override_active(rid)):
+            if proto_router is None:
+                live_intent = classify_routine_intent(comp_snap, structured=structured_signals)
+            else:
+                live_intent = await asyncio.to_thread(
+                    classify_routine_intent, comp_snap, structured=structured_signals,
+                    prototype_router=proto_router,
+                )
+                if getattr(proto_router, "queried", False) and (
+                    not proto_router.allowed()
+                    or await asyncio.to_thread(self.storage.get_presence, rid) != presence
+                ):
+                    return {"checked": True, "moved": False, "reason": "routine_context_changed"}
         decision = self.living_routine.evaluate(
             role_id=rid,
             snapshot=comp_snap,
@@ -934,8 +954,8 @@ class PresenceRoutineMixin(MapServiceBase):
             current_place=current_place,
             current_room_id=presence.room_id,
             structured=structured_signals,
-            prototype_router=proto_router,
-        )
+            prepared_intent=live_intent,
+        ) if live_intent else None
         if decision is None:
             # If already in the exact target place & room, still refresh stale generic activity/status_line
             # from authoritative host active_calendar_item / role_state.busy!
@@ -945,11 +965,6 @@ class PresenceRoutineMixin(MapServiceBase):
                 and not presence.co_present
                 and not self.living_routine.is_manual_override_active(rid)
             ):
-                live_intent = classify_routine_intent(
-                    comp_snap,
-                    structured=structured_signals,
-                    prototype_router=proto_router,
-                )
                 if live_intent is not None and live_intent.from_host_live:
                     next_act = (live_intent.label or presence.activity)[:80]
                     next_line = (live_intent.status_line or presence.status_line)[:160]

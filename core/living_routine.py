@@ -25,8 +25,7 @@ from .routine_constants import (
     OUTING_KIND_TO_PLACE_KINDS,
     SPATIAL_ROOM_ALIASES,
     SPATIAL_ROOM_FURNITURE,
-    infer_indoor_category_from_text,
-    infer_outdoor_kind_from_text,
+    infer_routine_categories,
     normalize_room_category,
     resolve_room_in_space,
 )
@@ -608,7 +607,8 @@ def _extract_host_live_context(
     busy = str(rs.get("busy") or snapshot.get("role_state_busy") or "").strip()
     rs_presence = str(rs.get("presence") or "").strip()
     cal_id = str(act_cal.get("id") or act_cal.get("slot_id") or "").strip()
-    cal_title = str(act_cal.get("title") or "").strip()
+    raw_title = act_cal.get("title")
+    cal_title = raw_title.strip() if isinstance(raw_title, str) else ""
     cal_detail = str(act_cal.get("detail") or "").strip()
     cal_presence = str(act_cal.get("presence") or rs_presence or "").strip()
     mood_summary = str(rs.get("mood_summary") or "").strip()
@@ -922,25 +922,9 @@ def classify_routine_intent(
         h_busy = host_ctx["busy"]
         h_slot = host_ctx["cal_id"] or slot_id
 
-        inferred_indoor = infer_indoor_category_from_text(
-            h_loc,
-            h_title,
-            h_presence,
-            h_detail,
-            h_busy,
-            prototype_router=prototype_router,
-            query_vector=query_vector,
-        )
-        inferred_outdoor = (
-            ""
-            if inferred_indoor
-            else infer_outdoor_kind_from_text(
-                h_loc,
-                h_title,
-                h_presence,
-                prototype_router=prototype_router,
-                query_vector=query_vector,
-            )
+        inferred_indoor, inferred_outdoor = infer_routine_categories(
+            h_title, h_loc, h_presence, h_detail, h_busy,
+            prototype_router=prototype_router, query_vector=query_vector,
         )
 
         if inferred_indoor:
@@ -1498,6 +1482,7 @@ class LivingRoutineEngine:
         now: float | None = None,
         structured: StructuredLifeSignals | None = None,
         prototype_router: SemanticPrototypeRouter | None = None,
+        prepared_intent: RoutineIntent | None = None,
     ) -> RoutineTarget | None:
         """Return a ``RoutineTarget`` if a smooth automatic move should occur, else ``None``."""
         rid = str(role_id or "default").strip() or "default"
@@ -1506,7 +1491,7 @@ class LivingRoutineEngine:
         if self.is_manual_override_active(rid, now=now):
             return None
 
-        intent = classify_routine_intent(
+        intent = prepared_intent or classify_routine_intent(
             snapshot,
             structured=structured,
             prototype_router=prototype_router,

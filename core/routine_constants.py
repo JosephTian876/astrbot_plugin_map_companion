@@ -210,6 +210,27 @@ def infer_outdoor_kind_from_text(
     return ""
 
 
+def infer_routine_categories(
+    title: str, *context: str,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Sequence[float] | None = None,
+) -> tuple[str, str]:
+    """Check exact local signals first. Only the title may leave this scope."""
+    indoor = infer_indoor_category_from_text(title, *context)
+    outdoor = "" if indoor else infer_outdoor_kind_from_text(title, *context)
+    if indoor or outdoor or prototype_router is None:
+        return indoor, outdoor
+    if query_vector is not None:
+        match = prototype_router.match_vector(query_vector)
+    elif title:
+        match = prototype_router.match_text(title[:120])
+    else:
+        return "", ""
+    if not match:
+        return "", ""
+    return infer_indoor_category_from_text(match.route), infer_outdoor_kind_from_text(match.route)
+
+
 def _room_name_tokens(room: Any) -> list[str]:
     """Return lowercase matching tokens for a ``RoomSpec`` (full name + slash-delimited segments + id)."""
     tokens: list[str] = []

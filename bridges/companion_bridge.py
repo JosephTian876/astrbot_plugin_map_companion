@@ -1207,10 +1207,25 @@ class CompanionBridge:
                 diagnostics.logger.debug("CEP coroutine dispatch onto main_loop skipped: %s", type(exc).__name__)
         return result
 
+    def _needs_calendar_worker(self) -> bool:
+        enabled = getattr(self.service, "uses_title_semantics", None)
+        if not callable(enabled) or not enabled():
+            return False
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return True
+
     def _on_cep_role_state_changed(self, payload: Mapping[str, Any] | None = None) -> Any:
         """CEP v1 ``role.state_changed`` subscriber (sleep, room_hint, room_sync, schedule, role_state, mood)."""
         if not self._is_enabled_fn() or not isinstance(payload, Mapping):
             return {"accepted": False}
+        if self._needs_calendar_worker() and not (
+            payload.get("kind") in ("sleep", "room_hint", "room_sync", "mood")
+            or payload.get("schema") == ROOM_SYNC_SCHEMA
+        ):
+            return asyncio.to_thread(self._on_cep_role_state_changed, dict(payload))
         self.invalidate_snapshot_cache()
         raw_rid = str(payload.get("role_id") or "").strip()
         map_rid = ""
@@ -4051,8 +4066,10 @@ class CompanionBridge:
 
         return self.service.commit_schedule_items(role_id, items, calendar=fields, still_current=current)
 
-    def on_schedule_committed(self, event: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    def on_schedule_committed(self, event: Mapping[str, Any] | None = None) -> Any:
         """Apply only changes from the authorized window, including explicit empty days."""
+        if self._needs_calendar_worker():
+            return asyncio.to_thread(self.on_schedule_committed, dict(event or {}))
         self.invalidate_snapshot_cache()
         ev = dict(event or {})
         role_id = self.resolve_map_role_id(str(ev.get("role_id") or ""))

@@ -123,7 +123,7 @@ class PresenceItineraryMixin(MapServiceBase):
             changes = resolve_entries(
                 items, batch, world=world, places=self.storage.list_places(world.world_id),
                 spaces=self.storage.list_indoor_spaces(world.world_id), owner=owner, now=now,
-                router=self._resolve_routine_prototype_router() if items else None,
+                router=self._resolve_routine_prototype_router(rid, still_current=still_current) if items else None,
             )
             result = commit_calendar(
                 self.storage, world, batch, changes, owner=owner, still_current=still_current,
