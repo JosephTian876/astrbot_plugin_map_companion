@@ -1300,14 +1300,11 @@
 }
 :root.mc-mobile-ui #view-map.is-compact-tools .mc-role-pin-pill {
   position: absolute;
-  top: calc(100% + 4px);
+  top: calc(100% + var(--mc-label-y, 4px));
+  translate: var(--mc-label-x, 0px) 0;
   width: max-content;
   max-width: calc(100vw - 44px);
   margin: 0;
-}
-:root.mc-mobile-ui #view-map.is-compact-tools .mc-role-pin-pill.is-above {
-  top: auto;
-  bottom: calc(100% + 4px);
 }
 :root.mc-mobile-ui #view-map.is-compact-tools .mc-role-pin-pill.is-obscured {
   visibility: hidden;

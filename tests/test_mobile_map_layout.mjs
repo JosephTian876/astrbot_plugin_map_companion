@@ -15,7 +15,9 @@ test("map modes respond to measured glyph widths independently of the root font 
 
 test("compact labels avoid the toolbar, credits and viewport without moving the map anchor", () => {
   const classes = new Map();
+  const offsets = new Map();
   const label = {
+    style: { setProperty: (key, value) => offsets.set(key, value) },
     offsetWidth: 162, offsetHeight: 40,
     classList: { toggle: (key, on) => classes.set(key, on) },
   };
@@ -38,10 +40,12 @@ test("compact labels avoid the toolbar, credits and viewport without moving the 
     getElement: () => ({ offsetHeight: 56, querySelector: () => label }),
   });
   assert.equal(at(160, 178).at(-1).top, 182);
-  assert.equal(classes.get("is-above"), false);
+  assert.equal(offsets.get("--mc-label-y"), "4px");
   assert.equal(at(160, 215).at(-1).top, 115);
-  assert.equal(classes.get("is-above"), true);
+  assert.equal(offsets.get("--mc-label-y"), "-100px");
   at(28, 178);
+  assert.equal(offsets.get("--mc-label-x"), "115px");
+  at(28, 48);
   assert.equal(classes.get("is-obscured"), true);
   at(160, 178);
   assert.equal(classes.get("is-obscured"), false);

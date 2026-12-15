@@ -62,16 +62,20 @@ export function mobileMarkerObstacles(map, roleMarker) {
     const { x, y } = map.project(roleMarker.getLngLat());
     const half = label.offsetWidth / 2;
     const height = label.offsetHeight;
-    const left = x - half, right = x + half;
-    const fits = top => left >= 2 && right <= edge - 2 && top >= 2 && rects.every(r =>
-      top + height + 2 <= r.top || top >= r.bottom + 2 || right + 2 <= r.left || left >= r.right + 2);
-    const above = y - root.offsetHeight - 4 - height;
-    const below = y + 4;
-    const top = fits(above) ? above : below;
-    const visible = fits(top);
-    label.classList.toggle("is-above", top === above);
-    label.classList.toggle("is-obscured", !visible);
-    if (visible) rects.push({ left, right, top, bottom: top + height });
+    const positions = [
+      [x, y - root.offsetHeight - 4 - height], [x, y + 4],
+      [x + half + 34, y - 28 - height / 2], [x - half - 34, y - 28 - height / 2],
+    ];
+    const fit = positions.find(([cx, top]) =>
+      cx - half >= 2 && cx + half <= edge - 2 && top >= 2 && rects.every(r =>
+        top + height + 2 <= r.top || top >= r.bottom + 2 || cx + half + 2 <= r.left || cx - half >= r.right + 2));
+    label.classList.toggle("is-obscured", !fit);
+    if (!fit) return rects;
+    const [cx, top] = fit;
+    const left = cx - half, right = cx + half;
+    label.style.setProperty("--mc-label-x", (cx - x) + "px");
+    label.style.setProperty("--mc-label-y", (top - y) + "px");
+    rects.push({ left, right, top, bottom: top + height });
   }
   return rects;
 }
