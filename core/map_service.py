@@ -312,6 +312,8 @@ class MapCompanionService(
         # Owner-private live state (phone GPS, trails, flight arc, trip plan, manual mood override)
         # strictly isolated per ``(user_id, role_id)`` scope — see ``core/services/role_scope.py``.
         self._user_device_states: dict[ScopeKey, UserDeviceState] = {}
+        self._device_update_lock = threading.RLock()
+        self._pending_device_io_lock = threading.Lock()
         self._last_mood_signature: dict[str, tuple[str, str]] = {}
         self._private_chat_binding_fn: Callable[[], dict[str, Any]] = lambda: {
             "bound": False,
@@ -717,6 +719,11 @@ class MapCompanionService(
 
     def _event_payload(self, event_type: str, data: dict[str, Any]) -> dict[str, Any]:
         """Keep private bytes, captions and prompts out of event queues and replay history."""
+        if event_type == "user_device_update":
+            # Replay carries only a refresh signal. Coordinates can be revoked before delivery.
+            scene = data.get("scene_snapshot") or {}
+            data = {"role_id": scene.get("role_id") or self._scoped_role_id() or self._primary_role_id(),
+                    "world_id": scene.get("world_id"), "sync_required": True}
         field = self._PRIVATE_EVENTS.get(event_type)
         if field:
             record = data.get(field)

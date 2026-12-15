@@ -85,6 +85,106 @@ class TestOwnerLiveLocationView(unittest.IsolatedAsyncioTestCase):
         live = state.get("user_live_context") or {}
         return (live.get("location") or {}).get("city")
 
+    async def test_reset_rejects_delayed_write_and_drops_all_trip_fields(self) -> None:
+        from core.services.role_scope import bind_scope
+
+        svc = self.svc
+        fix = {**_phone_snapshot(42.0, 128.0, "Away"), "user_id": OWNER_UID}
+        fix["wifi_anchor"] = {"kind": "office", "label": "away"}
+        svc.update_user_device_context(fix, defer_io=True)
+        scope = (OWNER_UID, "")
+        queued = svc._pending_device_io_map().pop(scope)
+        with bind_scope(*scope):
+            returned = svc.confirm_user_returned_home()
+            self.assertTrue(returned["returned_home"])
+            for row in (returned, returned["scene_snapshot"]):
+                for field in ("travel", "trip_plan", "user_trail", "flight_arc", "wifi_anchor", "hud_badges"):
+                    self.assertFalse((row.get("user_live_context") or {}).get(field), field)
+            svc._execute_device_io_for_scope(scope, queued)
+            self.assertIsNone(svc.storage.get_setting(svc._last_known_location_setting_key()))
+            svc.update_user_device_context(fix)
+            self.assertIsNone(svc.storage.get_setting(svc._last_known_location_setting_key()))
+        svc.close()
+        self.svc = self._make_service()
+        self.assertIsNone(self._city(await self.svc.get_state(user_id=OWNER_UID)))
+
+    async def test_per_role_revocation_survives_shared_location_and_restart(self) -> None:
+        self._sync_owner()
+        svc = self.svc
+        role = "secondary"
+        svc.resolve_active_context(role)
+        args = {"user_id": OWNER_UID, "role_id": role}
+        old = _phone_snapshot(44, 128, "old")
+        svc.update_user_device_context({"available": False, "reason": "revoked"}, **args)
+        self.assertIsNone(self._city(await svc.get_state(**args)))
+        svc.close()
+        self.svc = svc = self._make_service()
+        self.assertIsNone(self._city(await svc.get_state(**args)))
+        svc.update_user_device_context(old, **args)
+        self.assertIsNone(self._city(await svc.get_state(**args)))
+        self.assertEqual(self._city(await svc.get_state(user_id=OWNER_UID)), "大阪")
+
+    async def test_late_sample_cannot_move_position_or_trigger_weather(self) -> None:
+        from unittest.mock import patch
+
+        svc = self.svc
+        now = time.time()
+        old = _phone_snapshot(43.001234, 128.002345, "old", ts=now)
+        old["location"]["captured_at"] = now - 3600
+        with patch.object(svc.weather_service, "get_weather", wraps=svc.weather_service.get_weather) as weather:
+            svc.update_user_device_context(old, user_id=OWNER_UID)
+            stale = await svc.get_state(user_id=OWNER_UID)
+            self.assertTrue(stale["user_live_context"]["location"]["stale"])
+            self.assertFalse(any("user_live" in c.kwargs.get("cache_key", "") for c in weather.call_args_list))
+        self._sync_owner()
+        svc.update_user_device_context(old, user_id=OWNER_UID)
+        self.assertEqual(self._city(await svc.get_state(user_id=OWNER_UID)), "大阪")
+
+    async def test_failed_clear_is_hidden_until_retry_and_never_replayed(self) -> None:
+        from unittest.mock import patch
+
+        svc = self.svc
+        svc.update_user_device_context(_phone_snapshot(34, 128, "private-fix"))
+        with patch.object(svc.storage, "delete_setting", side_effect=OSError("disk")):
+            with self.assertRaisesRegex(RuntimeError, "清理未完成"):
+                svc.confirm_user_returned_home()
+        self.assertIsNone(self._city(await svc.get_state()))
+        self.assertNotIn("private-fix", str(svc.poll_sse_events()))
+        svc.close()
+        self.svc = svc = self._make_service()
+        self.assertIsNone(self._city(await svc.get_state()))
+        self.assertFalse(svc.update_user_device_context(_phone_snapshot(35, 128, "new"))["accepted"])
+        self.assertTrue(svc.confirm_user_returned_home()["returned_home"])
+        self.assertIsNone(svc.storage.get_setting(svc._last_known_location_setting_key()))
+        self.assertTrue(svc.update_user_device_context(_phone_snapshot(35, 128, "new"))["accepted"])
+
+    async def test_only_reauthorized_target_can_resume_after_revocation(self) -> None:
+        svc = self.svc
+        rid, world, _, _ = svc.resolve_active_context()
+        target = dict(user_id=OWNER_UID, bot_id="bot-x", platform="local",
+                      session_id=f"local:FriendMessage:{OWNER_UID}", persona_id="persona-x",
+                      map_role_id=rid, authorization_version="one", account_id="alpha", window_id="A",
+                      capabilities=["device_context.read"])
+        svc.attach_hooks(memory_target_fn=lambda **_: target)
+
+        def send(payload):
+            return svc.update_user_device_context(payload, user_id=OWNER_UID, role_id=rid,
+                                                  verified_grant=svc.client_scope(rid))
+
+        self.assertTrue(svc.client_scope(rid))
+        self.assertTrue(send(_phone_snapshot(31, 130, "first"))["accepted"])
+        self.assertEqual(self._city(await svc.get_state()), "first")
+        target["capabilities"] = []
+        self.assertIsNone(self._city(await svc.get_state()))
+        target["capabilities"] = ["device_context.read"]
+        self.assertTrue(send({"available": False, "reason": "revoked"})["accepted"])
+        self.assertFalse(send(_phone_snapshot(32, 130, "old"))["accepted"])
+        target["authorization_version"] = "two"
+        self.assertTrue(send(_phone_snapshot(33, 130, "new"))["accepted"])
+        self.assertEqual(self._city(await svc.get_state()), "new")
+        target["window_id"] = "B"
+        self.assertIsNone(self._city(await svc.get_state()))
+
     # (a) explicit user_id -> that user's scope
     async def test_explicit_user_id_returns_that_users_live_context(self) -> None:
         self._sync_owner()

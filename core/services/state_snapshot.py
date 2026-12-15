@@ -37,6 +37,11 @@ from .base import MapServiceBase
 from .role_scope import role_scoped
 
 
+def _weather_location(context):
+    location = (context or {}).get("location") or {}
+    return location.get("available") and not location.get("stale") and location.get("freshness") == "fresh"
+
+
 class StateSnapshotMixin(MapServiceBase):
     """Runtime sub-helper: snapshot, timeline, virtual sync fields, bootstrap & live state assembly."""
 
@@ -199,12 +204,13 @@ class StateSnapshotMixin(MapServiceBase):
             or self.config.get("user_home_timezone")
             or "Asia/Shanghai"
         )
-        u_weather = user_weather
-        if not compact and not is_group and u_weather is None and isinstance(live_ctx, dict) and (live_ctx.get("location") or {}).get("available"):
+        eligible = _weather_location(live_ctx)
+        u_weather = user_weather if eligible else None
+        if not compact and not is_group and u_weather is None and eligible:
             u_loc = live_ctx["location"]
             u_weather = self.weather_service.get_weather_sync(
-                lat=float(u_loc["lat"]),
-                lng=float(u_loc["lng"]),
+                lat=round(float(u_loc["lat"]), 2),
+                lng=round(float(u_loc["lng"]), 2),
                 tz_name=eff_user_tz,
                 city=str(u_loc.get("city") or ""),
                 world_mode="real",
@@ -292,11 +298,11 @@ class StateSnapshotMixin(MapServiceBase):
                 or self.config.get("user_home_timezone")
                 or "Asia/Shanghai"
             )
-            if isinstance(live_ctx, dict) and (live_ctx.get("location") or {}).get("available"):
+            if _weather_location(live_ctx):
                 u_loc = live_ctx["location"]
                 user_weather_coro = self.weather_service.get_weather(
-                    lat=float(u_loc["lat"]),
-                    lng=float(u_loc["lng"]),
+                    lat=round(float(u_loc["lat"]), 2),
+                    lng=round(float(u_loc["lng"]), 2),
                     tz_name=eff_user_tz,
                     city=str(u_loc.get("city") or ""),
                     world_mode="real",

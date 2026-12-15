@@ -48,6 +48,10 @@ class UserDeviceState:
     live_user_context: dict[str, Any] | None = None
     last_known_user_location: dict[str, Any] | None = None
     last_location_revoked: bool = False
+    location_reset_at: float = 0
+    location_generation: int = 0
+    location_grant: str = ""
+    cleanup_pending: bool = False
     user_travel_trail: list[dict[str, Any]] = field(default_factory=list)
     user_flight_arc: dict[str, Any] | None = None
     user_trip_plan: dict[str, Any] | None = None

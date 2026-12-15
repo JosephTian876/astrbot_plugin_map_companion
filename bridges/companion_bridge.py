@@ -4558,7 +4558,26 @@ class CompanionBridge:
         if not self._is_enabled_fn():
             return {"accepted": False, "reason": "map_companion_disabled"}
         self.invalidate_snapshot_cache()
-        return self.service.update_user_device_context(snapshot, defer_io=True)
+        api = self._host_api
+        if not isinstance(api, ExtensionWindow):
+            return self.service.update_user_device_context(snapshot, defer_io=True)
+        if not isinstance(snapshot, Mapping):
+            return {"accepted": False, "reason": "missing_attribution"}
+        request = dict(snapshot)
+        if not request.get("window_id") and request.get("ok") is True:
+            active = api.target(user_id=str(request.get("user_id") or ""))
+            if active.get("ok"):
+                request["window_id"] = active["window_id"]
+        grant = api.callback_target(request, "device_context.read")
+        if not grant:
+            return {"accepted": False, "reason": "authorization_changed"}
+        rid = self.resolve_map_role_id(grant["map_role_id"])
+        binding = self.service.client_scope(rid)
+        if not binding or not api.current(grant):
+            return {"accepted": False, "reason": "authorization_changed"}
+        return self.service.update_user_device_context(
+            snapshot, user_id=grant["user_id"], role_id=rid, defer_io=True, verified_grant=binding,
+        )
 
     # ---------------------------------- Callback (I): Structured <pc_meta> Room Hint
     def on_room_hint(self, event: Mapping[str, Any] | None = None) -> dict[str, Any]:
