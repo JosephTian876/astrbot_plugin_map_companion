@@ -327,6 +327,10 @@ class MapWebServer:
         port = self.bound_port or self.preferred_port
         return f"http://{display_host}:{port}"
 
+    @property
+    def ready_base_url(self) -> str:
+        return self.base_url if self._site is not None and self.bound_port else ""
+
     def authenticated_url(self, target_url: str | None = None) -> str:
         """Return a shareable RFC 3986 URL containing the standalone auth token query parameter."""
         raw = str(target_url or self.base_url).strip()
@@ -764,15 +768,15 @@ class MapWebServer:
         )
 
     async def stop(self) -> None:
+        self.bound_port = None
+        await self.tunnel_manager.stop()
         self.service.sse_hub.close_all()
         await self.service.geo_gateway.shutdown_prefetch()
         await self.service.offline_packs.close()
-        await self.tunnel_manager.stop()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
             self._site = None
-        self.bound_port = None
 
     # ------------------------------------------------------------ Adapter-side: WS & SSE
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:

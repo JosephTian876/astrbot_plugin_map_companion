@@ -1375,7 +1375,10 @@ async def tunnel_status(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 
 @route_handler("tunnel_start")
 async def tunnel_start(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    return ok(await ctx.tunnel_manager.start(ctx.base_url))
+    local_url = ctx.server.ready_base_url
+    if not local_url:
+        return err("独立地图服务尚未启动", status=503, strict=True)
+    return ok(await ctx.tunnel_manager.start(local_url))
 
 
 @route_handler("tunnel_stop")

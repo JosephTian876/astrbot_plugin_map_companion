@@ -1357,9 +1357,9 @@ class MapCompanionPlugin(Star):
                 int(bg_interval),
             )
 
-        if not pure_text_boot and bool(self.service.config.get("enable_quick_tunnel", False)) and self.web_server.bound_port:
+        if not pure_text_boot and bool(self.service.config.get("enable_quick_tunnel", False)) and self.web_server.ready_base_url:
             try:
-                await self.tunnel_manager.start(self.web_server.base_url)
+                await self.tunnel_manager.start(self.web_server.ready_base_url)
             except Exception as exc:
                 logger.debug("Quick tunnel autostart skipped: %s", type(exc).__name__)
 
