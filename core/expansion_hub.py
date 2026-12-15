@@ -37,6 +37,7 @@ import urllib.request
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -252,6 +253,48 @@ def _dir_size_and_files(root: Path) -> tuple[int, int]:
     return total, count
 
 
+def _single_writer(operation):
+    """Serialize mutations of one pack while allowing independent packs to proceed."""
+    @wraps(operation)
+    def guarded(self, pack_id, *args, **kwargs):
+        clean = validate_pack_id(pack_id)
+        with self._lock:
+            ctrl = self._job_controls.get(clean)
+            if clean in self._writers or (ctrl and ctrl["cancel"] is not kwargs.get("cancel_event")):
+                raise ValueError("拓展包正在处理，请待当前任务结束后重试。")
+            self._writers.add(clean)
+        try:
+            return operation(self, clean, *args, **kwargs)
+        finally:
+            with self._lock:
+                self._writers.discard(clean)
+    return guarded
+
+
+def _response_extent(resp, existing):
+    """Validate response offsets before opening or modifying a partial archive."""
+    status = int(getattr(resp, "status", 200) or 200)
+    size = int(resp.headers.get("Content-Length") or 0)
+    if status == 206:
+        interval = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", resp.headers.get("Content-Range") or "")
+        if not interval:
+            raise ValueError("续传响应缺少分段范围，已保留暂存包。")
+        start, end, total = map(int, interval.groups())
+        if start != existing or end < start or end + 1 != total or (size and size != total - start):
+            raise ValueError("续传范围不一致，已保留暂存包。")
+    elif status == 200:
+        existing, total = 0, size
+    else:
+        raise ValueError("下载响应异常，已保留暂存包。")
+    if not 0 <= total <= MAX_IMPORT_ZIP_BYTES:
+        raise ValueError("拓展包体积超过允许范围。")
+    return existing, total
+
+
+class _StopDownload(Exception):
+    pass
+
+
 class ExpansionPackHub:
     """Pure-core expansion pack catalog, resumable Range downloader, offline importer & file server."""
 
@@ -276,6 +319,8 @@ class ExpansionPackHub:
         self._publish_lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_controls: dict[str, dict[str, Any]] = {}
+        self._writers: set[str] = set()
+        self._closing = False
 
     def _pack_dir(self, pack_id: str) -> Path:
         clean = validate_pack_id(pack_id)
@@ -560,6 +605,12 @@ class ExpansionPackHub:
 
             # Keep the last working copy even if the rollback rename itself fails.
             with self._publish_lock:
+                with self._lock:
+                    ctrl = self._job_controls.get(clean_id)
+                    if ctrl:
+                        if ctrl["cancel"].is_set() or ctrl["pause"].is_set():
+                            raise _StopDownload()
+                        ctrl["publishing"] = True
                 if clean_id == GEOCODER_PACK_ID and self._geocoder is not None:
                     self._geocoder.close()
                 swapped_old = target_dir.exists()
@@ -586,6 +637,7 @@ class ExpansionPackHub:
             shutil.rmtree(staging_dir, ignore_errors=True)
             raise
 
+    @_single_writer
     def import_pack_zip(
         self,
         pack_id: str,
@@ -613,6 +665,7 @@ class ExpansionPackHub:
             "capabilities": self.get_capabilities(),
         }
 
+    @_single_writer
     def import_pack_file(
         self,
         pack_id: str,
@@ -651,6 +704,7 @@ class ExpansionPackHub:
             raise ValueError(f"非法的拓展包下载地址：{url!r}")
         return validate_public_http_url(clean, label="拓展包下载地址", allow_private=allow_private)
 
+    @_single_writer
     def download_pack_sync(
         self,
         pack_id: str,
@@ -671,7 +725,7 @@ class ExpansionPackHub:
         eff_sha = str(expected_sha256 or "").strip().lower()
         if not eff_sha and not custom_src and spec is not None:
             eff_sha = str(spec.expected_sha256 or "").strip().lower()
-        if not eff_sha:
+        if not re.fullmatch(r"[0-9a-f]{64}", eff_sha):
             raise ValueError("在线下载扩展包必须提供有效的 SHA-256 校验值（sha256_required_for_online_download）。")
         expected_sha256 = eff_sha
         tiers = self.resolve_source_tiers(clean_id, custom_url=source_url)
@@ -723,15 +777,8 @@ class ExpansionPackHub:
 
             try:
                 with opener.open(req, timeout=20.0) as resp:
-                    status = int(getattr(resp, "status", 200) or 200)
-                    content_len = int(resp.headers.get("Content-Length") or 0)
-                    if status == 206:
-                        mode = "ab"
-                        total_bytes = existing + content_len if content_len > 0 else 0
-                    else:
-                        mode = "wb"
-                        existing = 0
-                        total_bytes = content_len
+                    existing, total_bytes = _response_extent(resp, existing)
+                    mode = "ab" if existing else "wb"
 
                     downloaded = existing
                     with part_path.open(mode) as fh:
@@ -768,10 +815,10 @@ class ExpansionPackHub:
                             chunk = resp.read(CHUNK_SIZE)
                             if not chunk:
                                 break
+                            if downloaded + len(chunk) > (total_bytes or MAX_IMPORT_ZIP_BYTES):
+                                raise ValueError("下载体积超出预期上限")
                             fh.write(chunk)
                             downloaded += len(chunk)
-                            if downloaded > MAX_IMPORT_ZIP_BYTES:
-                                raise ValueError("下载体积超出安全上限")
                             with self._lock:
                                 self._jobs[clean_id].update(
                                     {
@@ -784,6 +831,8 @@ class ExpansionPackHub:
                                     }
                                 )
 
+                if total_bytes and downloaded != total_bytes:
+                    raise ValueError("拓展包未完整下载，已保留可续传部分。")
                 with self._lock:
                     self._jobs[clean_id]["state"] = "verifying"
                 meta = self._extract_zip_atomic(
@@ -822,10 +871,10 @@ class ExpansionPackHub:
                         self._jobs[clean_id]["state"] = "installed"
                     return {"ok": True, "state": "installed", "pack": meta, "capabilities": self.get_capabilities()}
                 last_error = f"{tier['label']} 返回 HTTP {exc.code}"
-            except ValueError:
+            except (ValueError, _StopDownload):
                 raise
             except Exception as exc:
-                last_error = f"{tier['label']} 失败：{exc}"
+                last_error = f"{tier['label']} 下载失败（{type(exc).__name__}）"
 
         with self._lock:
             self._jobs[clean_id] = {
@@ -851,9 +900,13 @@ class ExpansionPackHub:
         pause_ev = threading.Event()
         cancel_ev = threading.Event()
         with self._lock:
+            if self._closing:
+                raise ValueError("拓展包服务正在停止，请稍后重试。")
             existing_ctrl = self._job_controls.get(clean_id)
             if existing_ctrl and existing_ctrl.get("task") and not existing_ctrl["task"].done():
                 return {"ok": True, "already_running": True, "job": dict(self._jobs.get(clean_id) or {})}
+            if clean_id in self._writers:
+                raise ValueError("拓展包正在处理，请稍后重试。")
             self._jobs[clean_id] = {
                 "pack_id": clean_id,
                 "state": "queued",
@@ -865,49 +918,80 @@ class ExpansionPackHub:
                 "error": "",
                 "updated_at": time.time(),
             }
-            task = asyncio.create_task(
-                asyncio.to_thread(
-                    self.download_pack_sync,
-                    clean_id,
-                    source_url=source_url,
-                    expected_sha256=expected_sha256,
-                    pause_event=pause_ev,
-                    cancel_event=cancel_ev,
-                )
-            )
+            task = asyncio.create_task(self._run_download(
+                clean_id, source_url=source_url, expected_sha256=expected_sha256,
+                pause_event=pause_ev, cancel_event=cancel_ev,
+            ))
             self._job_controls[clean_id] = {"pause": pause_ev, "cancel": cancel_ev, "task": task}
         return {"ok": True, "job": dict(self._jobs[clean_id])}
 
-    def pause_download(self, pack_id: str) -> dict[str, Any]:
-        clean_id = validate_pack_id(pack_id)
+    async def _run_download(self, pack_id, **options):
+        """Keep the worker registered until the blocking thread has actually returned."""
+        worker = asyncio.create_task(asyncio.to_thread(self.download_pack_sync, pack_id, **options))
+        state = "error"
+        try:
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    options["pause_event"].set()
+            state = worker.result()["state"]
+        except _StopDownload:
+            state = "cancelled" if options["cancel_event"].is_set() else "paused"
+        except Exception as exc:
+            diagnostics.logger.warning("Expansion job failed: %s", type(exc).__name__)
+        finally:
+            if state != "installed" and options["cancel_event"].is_set():
+                try:
+                    await asyncio.to_thread(self._part_path(pack_id).unlink, missing_ok=True)
+                    state = "cancelled"
+                except OSError:
+                    state = "error"
+            with self._lock:
+                self._jobs[pack_id].update(
+                    state=state, updated_at=time.time(),
+                    error="拓展包下载或校验失败，请检查来源、文件和磁盘空间。" if state == "error" else "",
+                )
+                self._job_controls.pop(pack_id, None)
+
+    def _request_stop(self, pack_id: str, action: str) -> dict[str, Any]:
+        clean = validate_pack_id(pack_id)
         with self._lock:
-            ctrl = self._job_controls.get(clean_id)
-            if ctrl and ctrl.get("pause"):
-                ctrl["pause"].set()
-            job = self._jobs.get(clean_id)
-            if job:
-                job["state"] = "paused"
-            return {"ok": True, "pack_id": clean_id, "job": dict(job or {"state": "paused"})}
+            ctrl = self._job_controls.get(clean)
+            job = self._jobs.get(clean, {})
+            if ctrl and not ctrl.get("publishing"):
+                ctrl[action].set()
+                job["state"] = "cancelling" if ctrl["cancel"].is_set() else "pausing"
+            return {
+                "ok": True, "pack_id": clean, "job": dict(job),
+                "pending": bool(ctrl), "cancelled": job.get("state") == "cancelled",
+            }
+
+    def pause_download(self, pack_id: str) -> dict[str, Any]:
+        return self._request_stop(pack_id, "pause")
 
     def cancel_download(self, pack_id: str) -> dict[str, Any]:
-        clean_id = validate_pack_id(pack_id)
-        with self._lock:
-            ctrl = self._job_controls.get(clean_id)
-            if ctrl and ctrl.get("cancel"):
-                ctrl["cancel"].set()
-            self._jobs.pop(clean_id, None)
-        part = self._part_path(clean_id)
-        if part.is_file():
-            try:
-                part.unlink()
-            except OSError:
-                pass
-        return {"ok": True, "pack_id": clean_id, "cancelled": True}
+        return self._request_stop(pack_id, "cancel")
 
+    async def close(self) -> None:
+        with self._lock:
+            self._closing = True
+            tasks = []
+            for ctrl in self._job_controls.values():
+                ctrl["pause"].set()
+                tasks.append(ctrl["task"])
+        try:
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            self._closing = False
+
+    @_single_writer
     def uninstall_pack(self, pack_id: str) -> dict[str, Any]:
         """1-click safe uninstall reclaiming 100% of pack disk space without touching world.sqlite3 or custom_avatars/."""
         clean_id = validate_pack_id(pack_id)
-        self.cancel_download(clean_id)
+        with self._lock:
+            self._jobs.pop(clean_id, None)
         if clean_id == GEOCODER_PACK_ID and self._geocoder is not None:
             self._geocoder.close()
         target_dir = self._pack_dir(clean_id)

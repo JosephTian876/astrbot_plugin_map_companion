@@ -866,6 +866,7 @@ class MapCompanionService(
             except Exception:
                 pass
         self.sse_hub.close_all()
+        await self.expansion_hub.close()
         await self.geo_gateway.shutdown_probes()
         self.geo_gateway.offline_geocoder.close()
         await self.geo_gateway.shutdown_prefetch()
