@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass
@@ -103,7 +104,7 @@ def render_image(data: bytes, *, limit: int, size: int) -> DisplayImage:
 
 
 class ImageStore:
-    """Only a committed pointer is visible. A crash during staging leaves an unreferenced file."""
+    """Commit file references and retirements together. Never sweep unknown files."""
 
     def __init__(self, service, *, limit: int, size: int) -> None:
         self.service = service
@@ -111,6 +112,11 @@ class ImageStore:
         self.root.mkdir(exist_ok=True)
         self.limit, self.size = limit, size
         self.storage = service.storage
+        with service._settings_lock:
+            for key, record in self.storage.list_settings_by_prefix(
+                "display_cleanup:"
+            ).items():
+                self._retire(key, record)
 
     def digest(self, *parts) -> str:
         value = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode()
@@ -180,15 +186,41 @@ class ImageStore:
         except (OSError, ValueError):
             return None, {}
 
-    def _cleanup(self, path: Path | None) -> bool:
-        if path is None:
-            return True
+    def _retire(self, key: str, record: dict, *, allow_empty: bool = False) -> bool:
+        """Drop a retired file only while its identity and sole ownership are proven."""
+        if not isinstance(record, dict):
+            return False
         try:
-            path.unlink(missing_ok=True)
-            return True
-        except OSError as exc:
+            with self.service._settings_lock:
+                slot = str(record.get("slot", ""))
+                path = self._file(slot, record)
+                if not path or key != "display_cleanup:" + path.name:
+                    return False
+                if path.exists():
+                    live = self.storage.list_settings_by_prefix("display_image:")
+                    if any(
+                        not isinstance(item, dict) or item.get("file") == path.name
+                        for item in live.values()
+                    ):
+                        return False
+                    info = path.stat()
+                    if (
+                        not path.is_file()
+                        or info.st_size > 5 * 1024 * 1024
+                        or record.get("identity") != [info.st_dev, info.st_ino]
+                        or (
+                            not (allow_empty and info.st_size == 0)
+                            and hashlib.sha256(path.read_bytes()).hexdigest()
+                            != record.get("sha256")
+                        )
+                    ):
+                        return False
+                    path.unlink()
+                self.storage.delete_setting(key)
+                return True
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             diagnostics.logger.warning(
-                "Old display image retained: %s", type(exc).__name__
+                "Display image cleanup pending: %s", type(exc).__name__
             )
             return False
 
@@ -204,41 +236,62 @@ class ImageStore:
     ) -> bool:
         if not owner:
             raise ValueError("无法确认头像归属，请刷新后重试。")
-        new_path = None
         meta = {
             "owner": owner,
             "updated_at": utc_now_iso(),
             "source_version": source_version,
         }
-        try:
-            if image:
-                path = self._path(f"{slot}-{uuid4().hex}.{image.ext}")
-                with path.open("xb") as output:
-                    new_path = path
-                    output.write(image.data)
-                    output.flush()
-                    os.fsync(output.fileno())
-                if path.read_bytes() != image.data:
-                    raise OSError("Incomplete display image")
-                meta.update(
-                    file=path.name,
-                    sha256=hashlib.sha256(image.data).hexdigest(),
-                    fetched_at=time.time(),
-                )
-            with self.service._settings_lock:
+        staged = None
+        retired = None
+        with self.service._settings_lock:
+            try:
+                if image:
+                    path = self._path(f"{slot}-{uuid4().hex}.{image.ext}")
+                    with path.open("xb") as output:
+                        info = os.fstat(output.fileno())
+                        meta.update(
+                            file=path.name,
+                            identity=[info.st_dev, info.st_ino],
+                            sha256=hashlib.sha256(image.data).hexdigest(),
+                            fetched_at=time.time(),
+                        )
+                        staged = (
+                            "display_cleanup:" + path.name,
+                            {"slot": slot, **meta},
+                        )
+                        self.storage.save_setting(*staged)
+                        output.write(image.data)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    if path.read_bytes() != image.data:
+                        raise OSError("Incomplete display image")
                 if check and not check():
                     raise ValueError("头像来源或选择已变化，请刷新后重试。")
                 with self.storage.transaction():
-                    old = self._file(slot, self.meta(slot))
+                    previous = self.meta(slot)
+                    old = self._file(slot, previous)
+                    if old and old.exists():
+                        if "identity" not in previous:
+                            info = old.stat()
+                            previous["identity"] = [info.st_dev, info.st_ino]
+                        retired = (
+                            "display_cleanup:" + old.name,
+                            {"slot": slot, **previous},
+                        )
+                        self.storage.save_setting(*retired)
                     self.storage.save_setting("display_image:" + slot, meta)
                     if mode:
                         key, value = mode
                         revision = int(self.storage.get_setting("settings_revision", 0))
                         self.storage.save_setting(key, value)
                         self.storage.save_setting("settings_revision", revision + 1)
-                if mode:
-                    self.service.config[key] = value
-        except BaseException:
-            self._cleanup(new_path)
-            raise
-        return self._cleanup(old)
+                    if staged:
+                        self.storage.delete_setting(staged[0])
+            except BaseException:
+                if staged:
+                    # A failed reservation may leave our exclusively created empty file.
+                    self._retire(*staged, allow_empty=True)
+                raise
+            if mode:
+                self.service.config[key] = value
+        return not retired or self._retire(*retired)

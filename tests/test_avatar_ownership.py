@@ -416,3 +416,71 @@ def test_saved_image_and_mode_survive_restart_after_failed_replacement(tmp_path)
         assert len(list((tmp_path / "avatars").iterdir())) == 1
     finally:
         restart.close()
+
+
+def test_reopen_retries_only_recorded_retired_images(tmp_path):
+    from bridges.brand_icon_bridge import BrandIconBridge
+
+    svc = MapCompanionService(data_dir=tmp_path, offline_weather_only=True)
+    try:
+        brand = BrandIconBridge(svc)
+        brand.save_uploaded_icon(raw_bytes=picture("blue"))
+        old = brand.store.root / brand.store.meta("brand_icon")["file"]
+        unknown = old.with_name("brand_icon-" + "0" * 32 + ".png")
+        unknown.write_bytes(old.read_bytes())
+        with patch("pathlib.Path.unlink", side_effect=PermissionError("locked")):
+            result = brand.save_uploaded_icon(raw_bytes=picture("red"))
+            assert result["cleanup_pending"]
+        assert old.exists()
+    finally:
+        svc.close()
+    svc = MapCompanionService(data_dir=tmp_path, offline_weather_only=True)
+    try:
+        restored = BrandIconBridge(svc)
+        assert restored.get_icon_info()["etag"] == result["brand_icon"]["etag"]
+        assert not old.exists()
+        assert unknown.exists()
+        assert not svc.storage.list_settings_by_prefix("display_cleanup:")
+    finally:
+        svc.close()
+
+
+def test_retired_pointer_is_not_permission_to_delete_a_replacement(service):
+    from bridges.brand_icon_bridge import BrandIconBridge
+
+    brand = BrandIconBridge(service)
+    brand.save_uploaded_icon(raw_bytes=picture())
+    old = brand.store.root / brand.store.meta("brand_icon")["file"]
+    replacement = picture("blue")
+    old.write_bytes(replacement)
+    assert brand.reset_to_default()["cleanup_pending"]
+    BrandIconBridge(service)
+    assert old.read_bytes() == replacement
+
+
+def test_recovery_does_not_remove_shared_image(service):
+    from bridges.brand_icon_bridge import BrandIconBridge
+
+    brand = BrandIconBridge(service)
+    brand.save_uploaded_icon(raw_bytes=picture())
+    meta = brand.store.meta("brand_icon")
+    old = brand.store.root / meta["file"]
+    service.storage.save_setting("display_image:other", meta)
+    assert brand.reset_to_default()["cleanup_pending"]
+    BrandIconBridge(service)
+    assert old.exists()
+    service.storage.delete_setting("display_image:other")
+    BrandIconBridge(service)
+    assert not old.exists()
+
+
+def test_failed_journal_reservation_does_not_leave_empty_image(service):
+    from bridges.brand_icon_bridge import BrandIconBridge
+
+    brand = BrandIconBridge(service)
+    with (
+        patch.object(service.storage, "save_setting", side_effect=OSError("full")),
+        pytest.raises(OSError),
+    ):
+        brand.save_uploaded_icon(raw_bytes=picture())
+    assert not list(brand.store.root.iterdir())
