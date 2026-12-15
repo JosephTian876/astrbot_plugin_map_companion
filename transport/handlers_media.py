@@ -966,10 +966,22 @@ async def h_world_import(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 
 
 # --------------------------------------------------------------------------- World backdrops
+def _backdrop_options(payload, **aliases):
+    """Normalize legacy field names before creating an asynchronous job."""
+    data = dict(payload)
+    for name, alias in aliases.items():
+        if alias not in data:
+            continue
+        if name in data and data[name] != data[alias]:
+            raise ValueError(f"{name} 与 {alias} 冲突，请只填写其中一项。")
+        data[name] = data.pop(alias)
+    return data
+
+
 @route_handler("world_backdrop_generate")
 async def h_world_backdrop_generate(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        payload = await req.json()
+        payload = _backdrop_options(await req.json(), reference_images="ref_images", strength="ref_strength")
         bridge = ctx.scene_art_bridge
         target = str(payload.get("target") or "indoor").strip().lower()
         refs = payload.get("reference_images") or []
@@ -1024,7 +1036,7 @@ async def h_world_backdrop_generate(ctx: RouterContext, req: NeutralRequest) -> 
 @route_handler("world_backdrop_edit")
 async def h_world_backdrop_edit(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        payload = await req.json()
+        payload = _backdrop_options(await req.json(), reference_images="ref_images", strength="edit_strength")
         bridge = ctx.scene_art_bridge
         target = str(payload.get("target") or "indoor").strip().lower()
         async_mode = bool(payload.get("async_mode") or payload.get("background"))
@@ -1093,7 +1105,7 @@ async def h_world_backdrop_upload(ctx: RouterContext, req: NeutralRequest) -> Ht
 @route_handler("world_backdrop_mode")
 async def h_world_backdrop_mode(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        payload = await req.json()
+        payload = _backdrop_options(await req.json(), backdrop_mode="mode")
         return ok(
             ctx.service.update_backdrop_state(
                 target=str(payload.get("target") or "indoor"),

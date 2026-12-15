@@ -1242,8 +1242,7 @@ class SceneArtGenerationMixin:
 
         Accepts ``mask_data_url`` (white = repaint, black = keep) + ``edit_prompt`` +
         optional ``base_image_data_url`` (falls back to currently active backdrop on disk).
-        Guarantees 100% unmasked-region pixel preservation via feathered Pillow compositing
-        whenever the selected provider does not natively support binary mask inpainting.
+        Validate the selection before dispatch and always composite locally on the original pixels.
         """
         clean_edit = (edit_prompt or "").strip()
         if not clean_edit:
@@ -1256,11 +1255,24 @@ class SceneArtGenerationMixin:
         )
         tgt = (target or "indoor").strip().lower()
 
+        audience = MediaTarget.resolve(self.service, rid, world.world_id)
+
+        def verify_target():
+            if MediaTarget.resolve(self.service, rid) != audience:
+                raise ValueError("当前角色或世界已变化，请重新选择底图。")
+            if space:
+                current = self.service.storage.require_indoor_space(space.space_id, world.world_id, space.place_id)
+                if current.to_dict() != space.to_dict():
+                    raise ValueError("当前户型或底图已变化，请重新涂抹选区。")
+            else:
+                latest = self.service.storage.get_world(world.world_id)
+                if not latest or latest.vector_map != world.vector_map:
+                    raise ValueError("当前地图已变化，请重新涂抹选区。")
+
         # Resolve base image bytes: explicit data URL OR currently active cached/custom backdrop on disk
         base_bytes: bytes | None = None
         if base_image_data_url and str(base_image_data_url).strip():
-            raw_base = decode_image_input(data_url=str(base_image_data_url).strip())
-            base_bytes, _, _ = sanitize_and_strip_exif(raw_base)
+            base_bytes = decode_image_input(data_url=str(base_image_data_url).strip())
         else:
             existing_key = (
                 (space.backdrop_cache_key or space.ai_backdrop_key or space.custom_backdrop_key)
@@ -1280,10 +1292,11 @@ class SceneArtGenerationMixin:
             raise ValueError("当前没有可供局部改图的底图，请先生成 AI 底图、上传底图，或提供底图快照。")
 
         raw_mask = decode_image_input(data_url=str(mask_data_url).strip())
-        mask_bytes, _, _ = sanitize_and_strip_exif(raw_mask)
+        base_bytes, mask_bytes, _ = await asyncio.to_thread(normalize_mask_pair, base_bytes, raw_mask)
         parsed_refs = self._parse_reference_list(reference_images)
 
-        region_hint = describe_mask_region(mask_bytes)
+        region_hint = await asyncio.to_thread(describe_mask_region, mask_bytes)
+        await asyncio.to_thread(verify_target)
         kind_desc = "top-down 2D architectural floorplan" if tgt == "indoor" else "top-down 2D illustrated pictorial map"
         full_prompt = (
             f"Localized inpainting edit on this {kind_desc}: ONLY modify {region_hint} according to this instruction: "
@@ -1316,11 +1329,13 @@ class SceneArtGenerationMixin:
             }
 
         final_bytes, backend_name = generated
-        clean_final, _, _ = sanitize_and_strip_exif(final_bytes)
+        clean_final = await asyncio.to_thread(composite_masked_edit, base_bytes, final_bytes, mask_bytes)
+        await asyncio.to_thread(verify_target)
         mime, _ext, etag = self._write_image_by_key(
             self.map_art_dir,
             art_key,
             clean_final,
+            media_target=audience,
             meta={
                 "target": tgt,
                 "target_id": target_id,
@@ -1347,7 +1362,7 @@ class SceneArtGenerationMixin:
             space_id=space.space_id if space is not None else None,
             world_id=world.world_id,
         )
-        return await self._make_art_response_async(
+        response = await self._make_art_response_async(
             art_key=art_key,
             raw_bytes=clean_final,
             mime=mime,
@@ -1359,8 +1374,9 @@ class SceneArtGenerationMixin:
             prompt_preview=clean_edit,
             state_update=state_upd,
             version=ver,
-            message=f"已完成局部蒙版改图（{backend_name}），未涂抹区域已完整保留！",
+            message=f"已完成局部蒙版改图（{backend_name}），选区外像素已保留。",
         )
+        return {**response, "composited": True}
 
     def save_uploaded_backdrop(
         self,

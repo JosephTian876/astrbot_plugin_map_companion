@@ -621,9 +621,7 @@ class SceneArtBackendsMixin:
     ) -> tuple[bytes, str] | None:
         """Unified 3-bridge image generation/editing dispatcher.
 
-        Returns ``(image_bytes, backend_label)`` (already mask-composited if
-        ``operation == "mask_edit"`` and the chosen provider did not natively
-        execute binary mask inpainting).
+        Returns the provider output. The editor verifies and composites all masks locally.
         """
         eff_base = base_image if base_image is not None else reference_image_bytes
         res = await self._invoke_image_backend_detailed(
@@ -648,9 +646,7 @@ class SceneArtBackendsMixin:
         )
         if res is None:
             return None
-        img_bytes, backend_label, native_mask_applied = res
-        if operation == "mask_edit" and eff_base is not None and mask_bytes is not None and not native_mask_applied:
-            img_bytes = composite_masked_edit(eff_base, img_bytes, mask_bytes, feather_px=10)
+        img_bytes, backend_label, _ = res
         return img_bytes, backend_label
 
     async def _invoke_image_backend_detailed(
@@ -985,9 +981,8 @@ class SceneArtBackendsMixin:
 
         # Mask-edit path: first try native binary mask_edit (exact 2 refs, NO aspect_ratio), then fallback to edit!
         if operation == "mask_edit" and base_image is not None and mask_bytes is not None and ref_cls is not None:
-            norm_base, norm_mask, _ = normalize_mask_pair(base_image, mask_bytes)
-            r_src = _make_ref(norm_base, "edit_source", 0)
-            r_msk = _make_ref(norm_mask, "edit_mask", 1)
+            r_src = _make_ref(base_image, "edit_source", 0)
+            r_msk = _make_ref(mask_bytes, "edit_mask", 1)
             if r_src is not None and r_msk is not None:
                 try:
                     raw = await _execute_once("mask_edit", (r_src, r_msk), {})

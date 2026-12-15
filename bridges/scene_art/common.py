@@ -819,6 +819,19 @@ def describe_mask_region(mask_bytes: bytes) -> str:
         return "the marked region"
 
 
+def _binary_selection(raw, size):
+    """Use the visible white region. Transparent white cannot authorize an edit."""
+    rgba = raw.convert("RGBA")
+    gray = rgba.convert("L")
+    mask = Image.composite(gray, Image.new("L", gray.size), rgba.getchannel("A"))
+    if mask.size != size:
+        mask = mask.resize(size, resample=getattr(Image, "Resampling", Image).NEAREST)
+    selected = mask.point(lambda pixel: 255 if pixel >= 128 else 0)
+    if selected.getbbox() is None:
+        raise ValueError("蒙版没有有效选区，请先涂抹要修改的区域。")
+    return selected
+
+
 def composite_masked_edit(
     base_bytes: bytes,
     edited_bytes: bytes,
@@ -833,36 +846,26 @@ def composite_masked_edit(
     unmasked regions).
     """
     if Image is None:
-        return edited_bytes
+        raise ValueError("缺少图片处理组件，无法验证选区。原图已保留。")
     with Image.open(io.BytesIO(base_bytes)) as base_raw, Image.open(
         io.BytesIO(edited_bytes)
     ) as edited_raw, Image.open(io.BytesIO(mask_bytes)) as mask_raw:
         if ImageOps is not None:
             base_raw = ImageOps.exif_transpose(base_raw)
             edited_raw = ImageOps.exif_transpose(edited_raw)
-        base_img = base_raw.convert("RGB")
+        mode = "RGBA" if "A" in base_raw.getbands() or "transparency" in base_raw.info else "RGB"
+        base_img = base_raw.convert(mode)
         target_size = base_img.size
-        edited_img = edited_raw.convert("RGB")
+        edited_img = edited_raw.convert(mode)
         if edited_img.size != target_size:
             resample = getattr(Image, "Resampling", Image).LANCZOS
             edited_img = edited_img.resize(target_size, resample=resample)
 
-        mask_l = mask_raw.convert("L")
-        if mask_l.size != target_size:
-            resample = getattr(Image, "Resampling", Image).BILINEAR
-            mask_l = mask_l.resize(target_size, resample=resample)
-
-        # Threshold raw binary mask so unmasked (0) regions remain strictly untouched
-        raw_binary = mask_l.point(lambda p: 255 if p >= 128 else 0)
+        raw_binary = _binary_selection(mask_raw, target_size)
         eff_feather = 0 if min(target_size) < 32 else min(int(feather_px), max(1, min(target_size) // 24))
         if eff_feather > 0 and ImageFilter is not None:
             blurred = raw_binary.filter(ImageFilter.GaussianBlur(radius=eff_feather))
-            # Clamp alpha to 0 wherever original mask was 0 -> guarantees 100% untouched unmasked pixels
-            # while feathering smoothly inside the masked edge!
-            raw_px = raw_binary.tobytes()
-            blur_px = blurred.tobytes()
-            clamped = bytes(b if r > 0 else 0 for r, b in zip(raw_px, blur_px))
-            alpha_mask = Image.frombytes("L", target_size, clamped)
+            alpha_mask = Image.composite(blurred, Image.new("L", target_size), raw_binary)
         else:
             alpha_mask = raw_binary
 
@@ -873,24 +876,29 @@ def composite_masked_edit(
 
 
 def normalize_mask_pair(base_bytes: bytes, mask_bytes: bytes) -> tuple[bytes, bytes, tuple[int, int]]:
-    """Normalize base image (RGB PNG) and binary mask (L PNG) to identical dimensions."""
+    """Decode once to the original oriented pixels and a binary, matching-size selection."""
     if Image is None:
-        return base_bytes, mask_bytes, (0, 0)
-    with Image.open(io.BytesIO(base_bytes)) as base_raw, Image.open(io.BytesIO(mask_bytes)) as mask_raw:
-        if ImageOps is not None:
-            base_raw = ImageOps.exif_transpose(base_raw)
-        base_rgb = base_raw.convert("RGB")
-        size = base_rgb.size
-        mask_l = mask_raw.convert("L")
-        if mask_l.size != size:
-            resample = getattr(Image, "Resampling", Image).BILINEAR
-            mask_l = mask_l.resize(size, resample=resample)
-        mask_bin = mask_l.point(lambda p: 255 if p >= 128 else 0)
-        b_out = io.BytesIO()
-        base_rgb.save(b_out, format="PNG")
-        m_out = io.BytesIO()
-        mask_bin.save(m_out, format="PNG")
-        return b_out.getvalue(), m_out.getvalue(), size
+        raise ValueError("缺少图片处理组件，无法验证选区。原图已保留。")
+    for raw in (base_bytes, mask_bytes):
+        if len(raw) > MAX_PHOTO_UPLOAD_BYTES or not detect_avatar_image_format(raw):
+            raise ValueError("原图或蒙版文件过大或格式无效。")
+    try:
+        with Image.open(io.BytesIO(base_bytes)) as base_raw, Image.open(io.BytesIO(mask_bytes)) as mask_raw:
+            if ImageOps is not None:
+                base_raw = ImageOps.exif_transpose(base_raw)
+                mask_raw = ImageOps.exif_transpose(mask_raw)
+            mode = "RGBA" if "A" in base_raw.getbands() or "transparency" in base_raw.info else "RGB"
+            base = base_raw.convert(mode)
+            base.info.clear()
+            mask = _binary_selection(mask_raw, base.size)
+            b_out, m_out = io.BytesIO(), io.BytesIO()
+            base.save(b_out, format="PNG")
+            mask.save(m_out, format="PNG")
+            if max(b_out.tell(), m_out.tell()) > MAX_PHOTO_UPLOAD_BYTES:
+                raise ValueError("转换后的原图或蒙版超过 8 MB，请缩小图片。")
+            return b_out.getvalue(), m_out.getvalue(), base.size
+    except OSError as exc:
+        raise ValueError("无法读取原图或蒙版，请检查文件。") from exc
 
 
 def _parse_viewbox_dims(viewbox: Any) -> tuple[float, float]:
