@@ -285,8 +285,9 @@ async def test_openfreemap_planet_tilejson_ttl_capped_at_1800s_and_dead_source_r
                     assert data == fake_tj
                     assert "json" in ctype
                     digest = gw.disk_cache._digest(f"proxy:{url}")
-                    _, meta_path = gw.disk_cache._paths_for_digest(digest)
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    record, _ = gw.disk_cache._paths_for_digest(digest)
+                    with record.open("rb") as stream:
+                        meta = json.loads(stream.readline(2048))
                     ttl = meta["expires_at"] - meta["stored_at"]
                     assert 1700 <= ttl <= 1805, f"Expected <=1800s TTL for {url}, got {ttl}"
         finally:
