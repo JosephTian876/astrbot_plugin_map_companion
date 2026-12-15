@@ -490,7 +490,15 @@ async def _run_offline_packs_http_api_end_to_end():
                 mb_pack_id = mb_info["pack_id"]
 
             # 5. Serve tiles from mounted PMTiles (gzip MVT) & MBTiles (PNG raster)
-            async with cli.get(f"{base}/api/offline/tiles/{pm_pack_id}/0/0/0", auto_decompress=False) as r:
+            tile_url = f"{base}/api/offline/tiles/{pm_pack_id}/0/0/0"
+            async with cli.get(tile_url, auto_decompress=False) as r:
+                assert r.status == 200
+                assert "no-cache" in r.headers["Cache-Control"]
+                assert await r.read() == gz_mvt
+            async with cli.get(tile_url + "?v=old", auto_decompress=False) as r:
+                assert r.status == 204
+                assert "no-store" in r.headers["Cache-Control"]
+            async with cli.get(tile_url + "?v=" + pm_info["content_version"], auto_decompress=False) as r:
                 assert r.status == 200
                 assert r.headers.get("Content-Encoding") == "gzip"
                 assert "max-age=604800" in (r.headers.get("Cache-Control") or "")

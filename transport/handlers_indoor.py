@@ -464,7 +464,7 @@ async def h_offline_tile(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         return err("Invalid tile coordinates", 400)
     try:
         payload, content_type, is_gzip = await asyncio.to_thread(ctx.service.offline_packs.get_tile, pack_id, z, x, y, req.q("v") or "")
-        versioned = req.q("v") or pack_id.startswith("mount_")
+        versioned = req.q("v")
         policy = "private, max-age=604800" if versioned else "private, no-cache"
         headers = {"Cache-Control": policy, "X-Content-Type-Options": "nosniff"}
         if is_gzip:
@@ -472,7 +472,7 @@ async def h_offline_tile(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         return binary(payload, content_type, headers=headers)
     except FileNotFoundError:
         if req.is_dashboard:
-            return binary(b"", "application/x-protobuf", 204)
+            return binary(b"", "application/x-protobuf", 204, headers={"Cache-Control": "no-store"})
         return empty(204, headers={"Cache-Control": "no-store"})
     except Exception as exc:
         return err(f"Offline tile read failed: {exc}", 500)
@@ -507,14 +507,14 @@ async def h_offline_dem_tile(ctx: RouterContext, req: NeutralRequest) -> HttpRes
     except ValueError:
         return err("Invalid DEM tile coordinates", 400)
     try:
-        hit = await asyncio.to_thread(ctx.service.offline_packs.get_dem_tile, z, x, y)
+        hit = await asyncio.to_thread(ctx.service.offline_packs.get_dem_tile, z, x, y, version=req.q("v") or "")
     except Exception as exc:
         if not req.is_dashboard:
             raise  # legacy standalone did not catch lookup failures
         return err(str(exc), 500)
     if hit is None:
         if req.is_dashboard:
-            return binary(b"", "image/png", 204)
+            return binary(b"", "image/png", 204, headers={"Cache-Control": "no-store"})
         return empty(204, headers={"Cache-Control": "no-store"})
     payload, ctype = hit
     return binary(payload, ctype, headers={"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"})
@@ -527,7 +527,7 @@ async def h_offline_dem_tile_b64(ctx: RouterContext, req: NeutralRequest) -> Htt
     except ValueError:
         return err("Invalid DEM tile coordinates", 400)
     try:
-        hit = await asyncio.to_thread(ctx.service.offline_packs.get_dem_tile, z, x, y)
+        hit = await asyncio.to_thread(ctx.service.offline_packs.get_dem_tile, z, x, y, version=req.q("v") or "")
     except Exception as exc:
         if not req.is_dashboard:
             raise  # legacy standalone did not catch lookup failures

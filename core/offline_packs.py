@@ -28,6 +28,7 @@ import threading
 import tempfile
 import uuid
 import time
+from concurrent.futures import Future
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -792,7 +793,7 @@ class MBTilesReader:
         tms_y = (1 << z) - 1 - y
         if tms_y < 0 or x < 0:
             return None
-        conn = sqlite3.connect(f"file:{self.path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
         try:
             row = conn.execute(
                 "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 1",
@@ -813,7 +814,7 @@ class MBTilesReader:
         tms_y = (1 << z) - 1 - y
         if tms_y < 0 or x < 0:
             return None
-        conn = sqlite3.connect(f"file:{self.path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
         try:
             row = conn.execute(
                 "SELECT tile_data FROM dem_tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 1",
@@ -834,7 +835,7 @@ class MBTilesReader:
         key = str(cache_key or "").strip()
         if not key:
             return None
-        conn = sqlite3.connect(f"file:{self.path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
         try:
             row = conn.execute(
                 "SELECT mode, waypoints_json, distance_km, duration_min, source FROM cached_routes WHERE cache_key=? LIMIT 1",
@@ -1193,6 +1194,10 @@ class OfflinePackManager:
 
         self._catalog_lock = threading.RLock()
         self._inspections = {}
+        self._snapshot: tuple[dict[str, Any], ...] | None = None
+        self._directory_stamp = None
+        self._inflight: dict[tuple[Any, ...], Future] = {}
+        self._read_slots = threading.BoundedSemaphore(4)
         self._owned = self._load_setting("offline_owned_v1") or {}
         self._partials = self._load_setting("offline_partial_v1") or {}
         self._hidden = set(self._load_setting("offline_hidden_v1") or ())
@@ -1232,9 +1237,6 @@ class OfflinePackManager:
             for entry in raw:
                 if isinstance(entry, dict) and entry.get("pack_id") and entry.get("file_path"):
                     self._mounted[str(entry["pack_id"])] = dict(entry)
-
-    def _save_mounted_registry(self) -> None:
-        self._save_setting(self.SETTINGS_MOUNTED_KEY, list(self._mounted.values()))
 
     # ---------------------------------------------------- Tier 0 Natural Earth & HD 1:10m Pack
     def get_hd_geo_pack_info(self) -> dict[str, Any]:
@@ -1393,6 +1395,7 @@ class OfflinePackManager:
                 and not path.is_symlink() and self._owned.get(str(path)) == self._file_identity(path))
 
     def _invalidate_catalog(self) -> None:
+        self._snapshot = None
         self._inspections.clear()
         self._mbtiles_readers.clear()
         self._pmtiles_readers.clear()
@@ -1480,9 +1483,35 @@ class OfflinePackManager:
             }
         raise ValueError("仅支持挂载 .pmtiles（v3 规范）或 .mbtiles（SQLite 瓦片包）离线地图文件。")
 
-    def list_installed_packs(self) -> list[dict[str, Any]]:
+    def _same_file(self, pack_id):
+        cached = self._inspections.get(pack_id)
+        if not cached:
+            return False
+        path, identity = cached[0][:2]
+        try:
+            return self._file_identity(Path(path)) == identity
+        except OSError:
+            return False
+
+    def _catalog(self):
+        """Retain a private snapshot while directory and archive identities match."""
         with self._catalog_lock:
-            return self._scan_catalog()
+            stamp = self._file_identity(self.storage_dir) if self.storage_dir.is_dir() else None
+            if (self._snapshot is not None and self._directory_stamp == stamp
+                    and all(self._same_file(p["pack_id"]) for p in self._snapshot)):
+                return self._snapshot
+            entries = tuple(self._scan_catalog())
+            present = {p["pack_id"] for p in entries if p["status"] == "ready"}
+            for stale in self._inspections.keys() - present:
+                self._inspections.pop(stale)
+                self._pmtiles_readers.pop(stale, None)
+                self._mbtiles_readers.pop(stale, None)
+            self._snapshot = entries
+            self._directory_stamp = stamp
+            return entries
+
+    def list_installed_packs(self) -> list[dict[str, Any]]:
+        return [copy.deepcopy(p) for p in self._catalog()]
 
     def _scan_catalog(self):
         packs: list[dict[str, Any]] = []
@@ -1793,6 +1822,10 @@ class OfflinePackManager:
 
     # ---------------------------------------------------- External Mount / Delete
     def mount_local_pack(self, file_path: str, *, name: str | None = None) -> dict[str, Any]:
+        with self._catalog_lock:
+            return self._mount_local_pack(file_path, name=name)
+
+    def _mount_local_pack(self, file_path: str, *, name: str | None = None) -> dict[str, Any]:
         raw = str(file_path or "").strip().strip('"').strip("'")
         if not raw:
             raise ValueError("请输入本地 .pmtiles 或 .mbtiles 文件路径。")
@@ -1809,15 +1842,19 @@ class OfflinePackManager:
             return self._inspect_pack_file(path, pack_id=path.stem, managed=True)
         pack_id = self._pack_id_for_path(path, "mount")
         info = self._inspect_pack_file(path, pack_id=pack_id, managed=False, display_name=(name or "").strip() or None)
-        self._mounted[pack_id] = {
+        updated = self._mounted.copy()
+        updated[pack_id] = {
             "pack_id": pack_id,
             "file_path": str(path),
             "name": info["name"],
             "kind": info["kind"],
             "mounted_at": time.time(),
         }
-        self._save_mounted_registry()
-        self._invalidate_catalog()
+        try:
+            self._save_setting(self.SETTINGS_MOUNTED_KEY, list(updated.values()))
+            self._mounted = updated
+        finally:
+            self._invalidate_catalog()
         return info
 
     @staticmethod
@@ -1881,6 +1918,10 @@ class OfflinePackManager:
         return {"pack_id": target.stem, "source_pack_id": pack["pack_id"], "cached_route_count": 0}
 
     def delete_or_unmount_pack(self, pack_id: str) -> dict[str, Any]:
+        with self._catalog_lock:
+            return self._delete_or_unmount_pack(pack_id)
+
+    def _delete_or_unmount_pack(self, pack_id: str) -> dict[str, Any]:
         clean_id = str(pack_id or "").strip()
         if not clean_id:
             raise ValueError("缺少 pack_id 参数。")
@@ -1941,60 +1982,77 @@ class OfflinePackManager:
         }
 
     # ---------------------------------------------------- Tile & Range Serving
+    def _read_tile(self, reader, layer, z, x, y):
+        """Share one disk operation per reader generation, layer and coordinate."""
+        key = (reader, layer, z, x, y)
+        with self._catalog_lock:
+            result = self._inflight.get(key)
+            if result is None:
+                self._inflight[key] = result = Future()
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            return result.result()
+        try:
+            with self._read_slots:
+                data = reader.get_dem_tile(z, x, y) if layer == "dem" else reader.get_tile(z, x, y)
+            result.set_result(data)
+            return data
+        except BaseException as exc:
+            result.set_exception(exc)
+            raise
+        finally:
+            with self._catalog_lock:
+                self._inflight.pop(key, None)
+
     def get_tile(self, pack_id: str, z: int, x: int, y: int, version: str = "") -> tuple[bytes, str, bool]:
         clean_id = str(pack_id or "").strip()
         with self._catalog_lock:
+            if not self._same_file(clean_id):
+                self._catalog()
             cached = self._inspections.get(clean_id)
-            if cached and self._file_identity(Path(cached[0][0])) != cached[0][1]:
-                self._invalidate_catalog()
-                cached = None
-            reader_pm = self._pmtiles_readers.get(clean_id)
-            reader_mb = self._mbtiles_readers.get(clean_id)
-        if not cached or (reader_pm is None and reader_mb is None):
-            pack = self._find_pack(clean_id)
-            if pack is None:
-                raise FileNotFoundError(f"未找到离线地图包：{clean_id}")
-            reader_pm = self._pmtiles_readers.get(clean_id)
-            reader_mb = self._mbtiles_readers.get(clean_id)
-
-        if version and self._inspections.get(clean_id, (None, {}))[1].get("content_version") != version:
-            raise FileNotFoundError("离线地图已变更，请刷新。")
-        res: tuple[bytes, str, bool] | None = None
-        if reader_pm is not None:
-            res = reader_pm.get_tile(z, x, y)
-        elif reader_mb is not None:
-            res = reader_mb.get_tile(z, x, y)
+            reader = self._pmtiles_readers.get(clean_id) or self._mbtiles_readers.get(clean_id)
+            if not cached or not reader or (version and cached[1].get("content_version") != version):
+                raise FileNotFoundError("离线地图已变更，请刷新。")
+        res = self._read_tile(reader, "base", z, x, y)
         with self._catalog_lock:
-            if reader_pm is not self._pmtiles_readers.get(clean_id) or reader_mb is not self._mbtiles_readers.get(clean_id):
+            if cached is not self._inspections.get(clean_id) or not self._same_file(clean_id):
                 raise FileNotFoundError("离线地图已切换，请刷新。")
         if res is None:
             raise FileNotFoundError(f"离线包 {clean_id} 中不存在瓦片 ({z}/{x}/{y})")
         return res
 
+    @staticmethod
+    def _dem_version(packs):
+        layers = [(p["pack_id"], p["content_version"]) for p in packs if p.get("has_dem")]
+        return hashlib.blake2s(repr(layers).encode(), digest_size=10).hexdigest()
+
     def get_dem_tile(
-        self,
-        z: int,
-        x: int,
-        y: int,
-        *,
-        pack_id: str | None = None,
+        self, z: int, x: int, y: int, *, pack_id: str | None = None, version: str = "",
     ) -> tuple[bytes, str] | None:
-        """Serve a bundled low-res Terrarium DEM tile (z0..z10) from installed regional MBTiles packs."""
+        """Read a DEM tile only if its contributing archives still match the style."""
         if z < OFFLINE_DEM_MIN_ZOOM or z > OFFLINE_DEM_MAX_ZOOM:
             return None
-        packs = self.list_installed_packs()
-        for pack in packs:
-            if pack.get("status") != "ready" or pack.get("kind") != "mbtiles" or not pack.get("has_dem"):
+        snapshot = self._catalog()
+        if version and self._dem_version(snapshot) != version:
+            return None
+        for pack in snapshot:
+            if not pack.get("has_dem"):
                 continue
-            pid = str(pack["pack_id"])
+            pid = pack["pack_id"]
             if pack_id and pid != str(pack_id).strip():
                 continue
-            reader_mb = self._mbtiles_readers.get(pid)
-            if reader_mb is None:
-                continue
-            hit = reader_mb.get_dem_tile(z, x, y)
+            with self._catalog_lock:
+                reader = self._mbtiles_readers.get(pid)
+                if self._snapshot is not snapshot or reader is None:
+                    return None
+            hit = self._read_tile(reader, "dem", z, x, y)
             if hit is not None:
-                return hit
+                with self._catalog_lock:
+                    if self._snapshot is snapshot and self._same_file(pid):
+                        return hit
+                return None
         return None
 
     def lookup_cached_route(self, cache_key: str) -> dict[str, Any] | None:
@@ -2002,15 +2060,21 @@ class OfflinePackManager:
         key = str(cache_key or "").strip()
         if not key:
             return None
-        for pack in self.list_installed_packs():
-            if pack.get("status") != "ready" or pack.get("kind") != "mbtiles" or not pack.get("cached_route_count"):
+        snapshot = self._catalog()
+        for pack in snapshot:
+            if not pack.get("cached_route_count"):
                 continue
-            reader_mb = self._mbtiles_readers.get(str(pack["pack_id"]))
-            if reader_mb is None:
-                continue
+            pid = pack["pack_id"]
+            with self._catalog_lock:
+                reader_mb = self._mbtiles_readers.get(pid)
+                if self._snapshot is not snapshot or reader_mb is None:
+                    return None
             hit = reader_mb.get_cached_route(key)
             if hit is not None:
-                return hit
+                with self._catalog_lock:
+                    if self._snapshot is snapshot and self._same_file(pid):
+                        return hit
+                return None
         return None
 
     def get_pmtiles_file(self, pack_id: str) -> Path:
@@ -2691,8 +2755,8 @@ class OfflinePackManager:
 
     async def close(self) -> None:
         await asyncio.gather(*(self.cancel_download(jid) for jid in tuple(self._tasks)))
-        self._pmtiles_readers.clear()
-        self._mbtiles_readers.clear()
+        with self._catalog_lock:
+            self._invalidate_catalog()
 
     # ------------------------------------------------- Offline 3D Globe Style
     def build_offline_maplibre_style(
@@ -3147,6 +3211,7 @@ class OfflinePackManager:
                 if base.startswith("mcbridge://")
                 else f"{base}/offline/dem/{{z}}/{{x}}/{{y}}"
             )
+            dem_tile_url += "?v=" + self._dem_version(dem_packs)
             sources["world-terrain-dem"] = {
                 "type": "raster-dem",
                 "tiles": [dem_tile_url],
