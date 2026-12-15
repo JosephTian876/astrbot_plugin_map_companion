@@ -28,6 +28,7 @@ import threading
 import tempfile
 import uuid
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -695,7 +696,7 @@ def inspect_mbtiles(file_path: str | Path) -> dict[str, Any]:
     if magic != SQLITE_MAGIC:
         raise ValueError("无效的 MBTiles 文件：不是合法的 SQLite 3 数据库。")
 
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
     try:
         tables = {
             row[0].lower()
@@ -1375,7 +1376,17 @@ class OfflinePackManager:
     @staticmethod
     def _file_identity(path: Path) -> list[int]:
         info = path.stat()
-        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+        stamp = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+        if path.suffix.lower() == ".mbtiles":
+            # The main file may stay unchanged across committed WAL transactions.
+            try:
+                wal = path.with_name(path.name + "-wal").stat()
+            except FileNotFoundError:
+                pass
+            else:
+                if wal.st_size:
+                    stamp.extend((wal.st_dev, wal.st_ino, wal.st_size, wal.st_mtime_ns))
+        return stamp
 
     def _owns(self, path: Path) -> bool:
         return (path.parent == self.storage_dir and path.resolve() == path
@@ -1397,6 +1408,7 @@ class OfflinePackManager:
         self._inspections.pop(pack_id, None)
         info = self._inspect_uncached(file_path, pack_id=pack_id, managed=managed, display_name=display_name)
         info["content_version"] = hashlib.blake2s(repr(key[:2]).encode(), digest_size=10).hexdigest()
+        info["can_copy_without_routes"] = info["kind"] == "mbtiles" and info["cached_route_count"] > 0
         self._inspections[pack_id] = (key, copy.deepcopy(info))
         return info
 
@@ -1800,6 +1812,66 @@ class OfflinePackManager:
         self._save_mounted_registry()
         self._invalidate_catalog()
         return info
+
+    @staticmethod
+    def _copy_map_layers(source: Path, staged: Path, name: str) -> None:
+        """Build a fresh SQLite file so no deleted route pages or auxiliary tables survive."""
+        with (
+            closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)) as src,
+            closing(sqlite3.connect(staged)) as dest,
+            dest,
+        ):
+            src.execute("BEGIN")
+            tables = {row[0].lower() for row in src.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+            )}
+            metadata = {"name": f"{name} · 无路线副本", "mc_cached_route_count": "0"}
+            if "metadata" in tables:
+                metadata.update(src.execute(
+                    "SELECT name, value FROM metadata WHERE name IN ("
+                    "'attribution', 'format', 'bounds', 'center', 'minzoom', 'maxzoom', "
+                    "'version', 'type', 'mc_tier', 'mc_city', 'mc_has_dem', 'mc_dem_maxzoom', "
+                    "'mc_dem_tile_count', 'mc_base_bytes')"
+                ))
+            dest.execute("CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT)")
+            dest.executemany("INSERT INTO metadata VALUES (?, ?)", metadata.items())
+            for layer in ("tiles", "dem_tiles"):
+                if layer == "dem_tiles" and layer not in tables:
+                    continue
+                dest.execute(
+                    f"CREATE TABLE {layer} (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, "
+                    "tile_data BLOB, PRIMARY KEY (zoom_level, tile_column, tile_row))"
+                )
+                rows = src.execute(f"SELECT zoom_level, tile_column, tile_row, tile_data FROM {layer}")
+                dest.executemany(f"INSERT INTO {layer} VALUES (?, ?, ?, ?)", rows)
+
+    def copy_without_routes(self, pack_id: str, content_version: str) -> dict[str, Any]:
+        """Publish a map-only copy without changing the selected local archive."""
+        if not pack_id or not content_version:
+            raise ValueError("请选择带路线的地图包并确认其版本。")
+        with self._catalog_lock:
+            pack = self._find_pack(pack_id)
+            if not pack or pack.get("content_version") != content_version:
+                raise FileNotFoundError("地图包已变更，请刷新后重试。")
+            if not pack.get("can_copy_without_routes"):
+                raise ValueError("所选地图包没有可移除的缓存路线。")
+            source = Path(pack["file_path"])
+            directory = self.storage_dir
+
+        target = directory / f"map_only_{uuid.uuid4().hex}.mbtiles"
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".mc_copy_", suffix=".part", delete=False) as tmp:
+            staged = Path(tmp.name)
+        try:
+            self._copy_map_layers(source, staged, pack["name"])
+            with self._catalog_lock:
+                current = self._find_pack(pack_id)
+                if (not current or current.get("content_version") != content_version
+                        or self.storage_dir != directory or current["file_path"] != str(source)):
+                    raise FileNotFoundError("原地图包或目录已变更，请刷新后重试。")
+                self._publish_pack(staged, target)
+        finally:
+            staged.unlink(missing_ok=True)
+        return {"pack_id": target.stem, "source_pack_id": pack["pack_id"], "cached_route_count": 0}
 
     def delete_or_unmount_pack(self, pack_id: str) -> dict[str, Any]:
         clean_id = str(pack_id or "").strip()

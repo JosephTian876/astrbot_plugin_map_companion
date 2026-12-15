@@ -330,7 +330,8 @@ async def h_offline_packs_download(ctx: RouterContext, req: NeutralRequest) -> H
     try:
         payload = await req.json()
         allow_routes = payload.get("include_cached_routes") is True
-        if allow_routes and (payload.get("scope") == "group" or not payload.get("role_id") or not payload.get("world_id")):
+        scope = str(payload.get("scope") or "private").strip().lower()
+        if allow_routes and (scope != "private" or not payload.get("role_id") or not payload.get("world_id")):
             raise ValueError("附带路线前请在私有地图中选定角色和世界。")
         return ok(ctx.service.offline_packs.start_download(payload))
     except PermissionError as exc:
@@ -339,6 +340,23 @@ async def h_offline_packs_download(ctx: RouterContext, req: NeutralRequest) -> H
         return err(str(exc), 400)
     except Exception as exc:
         return err(f"启动离线包下载失败：{exc}", 500)
+
+
+@route_handler("offline_packs_copy_without_routes")
+async def h_offline_packs_copy_without_routes(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    try:
+        payload = await req.json()
+        return ok(await asyncio.to_thread(
+            ctx.service.offline_packs.copy_without_routes,
+            str(payload.get("pack_id") or "").strip(),
+            str(payload.get("content_version") or "").strip(),
+        ))
+    except FileNotFoundError:
+        return err("原地图包或目录已变更，请刷新后重试。", 409, strict=True)
+    except ValueError as exc:
+        return err(str(exc), 400)
+    except Exception:
+        return err("无法生成无路线副本，请检查原地图及存储空间。原件已保留。", 500)
 
 
 @route_handler("offline_packs_cancel")
