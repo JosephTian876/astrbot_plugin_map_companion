@@ -9,7 +9,7 @@ export function selectModeLabels({ width, actions, count, full, short }) {
   return width - 2 >= (short + 6) * count ? "stack" : "icons";
 }
 
-export function watchMobileMapLayout(doc, win) {
+export function watchMobileMapLayout(doc, win, onLayout) {
   const get = id => doc.getElementById(id);
   const view = get("view-map");
   const bar = get("mc-m-mode-bar");
@@ -25,6 +25,7 @@ export function watchMobileMapLayout(doc, win) {
   const card = get("world-welcome-card");
   const toggle = get("btn-welcome-toggle");
   const maxWidth = labels => Math.max(...labels.map(el => el.offsetWidth));
+  let nextFrame;
   const sync = () => {
     if (!bar.clientWidth) return;
     const mode = selectModeLabels({
@@ -32,15 +33,22 @@ export function watchMobileMapLayout(doc, win) {
       full: maxWidth(full), short: maxWidth(short),
     });
     const compact = title?.offsetHeight > 24;
-    const railStart = bar.offsetTop + bar.offsetHeight + 6 + (mode === "stack" ? actions.offsetHeight + 6 : 0);
+    const quickTop = bar.offsetTop + bar.offsetHeight + 6;
+    const railStart = quickTop + (mode === "stack" ? actions.offsetHeight + 6 : 0);
     const peek = parseFloat(win.getComputedStyle(view).getPropertyValue("--mc-m-sheet-peek")) || 74;
     const bottomSpace = Math.max(38, bottom.offsetHeight);
     const railRoom = view.clientHeight - peek - bottomSpace - 16 - railStart;
+    view.classList.toggle("is-compact-tools", bar.clientWidth <= 460 && (compact || railRoom < 202));
     view.dataset.modeLabels = mode;
     view.dataset.railLayout = railRoom >= 388 ? "single" : railRoom >= 222 ? "double" : "short";
+    view.style.setProperty("--mc-m-quick-top", quickTop + "px");
     view.style.setProperty("--mc-m-tools-top", railStart + "px");
     view.style.setProperty("--mc-m-bottom-space", bottomSpace + "px");
     get("mobile-sheet")?.classList.toggle("is-large-type", compact);
+    if (onLayout) {
+      win.cancelAnimationFrame(nextFrame);
+      nextFrame = win.requestAnimationFrame(onLayout);
+    }
     if (right && mood && details) {
       if (compact && mood.parentElement !== details) details.append(mood);
       else if (!compact && mood.parentElement !== right) right.prepend(mood);
@@ -63,11 +71,12 @@ export function watchMobileMapLayout(doc, win) {
   toggle?.addEventListener("click", onToggle);
   card?.addEventListener("keydown", onKey);
   const observer = new win.ResizeObserver(sync);
-  for (const el of [view, bar, actions, ...short, ...full, title, bottom]) {
+  for (const el of [view, bar, actions, ...short, ...full, title, bottom, card, get("ge-gps-status-pill")]) {
     if (el) observer.observe(el);
   }
   return () => {
     observer.disconnect();
+    win.cancelAnimationFrame(nextFrame);
     toggle?.removeEventListener("click", onToggle);
     card?.removeEventListener("keydown", onKey);
   };

@@ -1273,6 +1273,70 @@
   #view-map[data-rail-layout="short"] [data-m-rail-group="more"] { grid-area: 2 / 3; }
 }
 
+#btn-m-quick-map { display: none; }
+:root.mc-mobile-ui #view-map.is-compact-tools { --mc-m-rail-space: 0px; }
+:root.mc-mobile-ui #view-map.is-compact-tools :is(.mc-m-mode-bar, .mc-m-mode-pills, .mc-m-mode-pill) {
+  height: 44px;
+}
+:root.mc-mobile-ui #view-map.is-compact-tools :is(.mc-m-mode-ico-btn, .mc-m-compass-btn) {
+  width: 44px;
+  height: 44px;
+}
+:root.mc-mobile-ui #view-map.is-compact-tools :is(#mc-mobile-map-rail, #world-welcome-card, #ge-gps-status-pill) {
+  display: none;
+}
+:root.mc-mobile-ui:not([data-render-tier="text"]) #view-map.is-compact-tools:not(.is-m-search-open, .is-m-hud-hidden) #btn-m-quick-map {
+  display: inline-flex;
+  position: absolute;
+  top: var(--mc-m-quick-top);
+  left: var(--mc-m-left);
+  z-index: 25;
+  min-height: 44px;
+  padding: 4px 10px;
+  border-radius: var(--mc-r-pill);
+  background: var(--mc-veil-strong);
+  color: var(--mc-text-strong);
+  font-size: 12px;
+}
+:root.mc-mobile-ui #view-map.is-compact-tools .mc-role-pin-pill {
+  position: absolute;
+  top: calc(100% + 4px);
+  width: max-content;
+  max-width: calc(100vw - 44px);
+  margin: 0;
+}
+:root.mc-mobile-ui #view-map.is-compact-tools .mc-role-pin-pill.is-above {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+:root.mc-mobile-ui #view-map.is-compact-tools .mc-role-pin-pill.is-obscured {
+  visibility: hidden;
+}
+:root.mc-mobile-ui #view-map.is-compact-tools .mc-ml-pin { min-height: 44px; }
+.mc-m-quick-map {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.mc-m-quick-map strong, .mc-m-quick-map [data-quick-map^="btn-welcome-"] {
+  grid-column: 1 / -1;
+}
+.mc-m-quick-map strong { margin-top: 6px; }
+.mc-m-quick-map button {
+  height: auto;
+  min-height: 48px;
+  padding: 8px;
+  font-size: 13px;
+  line-height: 1.3;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mc-m-quick-map button[aria-pressed="true"] {
+  background: var(--mc-accent-quiet);
+  color: var(--mc-accent-ink);
+  border-color: var(--mc-accent);
+}
+
 /* Keep all four button groups above the compass at each actual map height. */
 :root.mc-mobile-ui #mc-mobile-map-rail {
   top: var(--mc-m-tools-top, 58px);
@@ -2641,8 +2705,9 @@
 }
 
 .mc-m-bs-close {
-  width: 30px;
-  height: 30px;
+  flex: none;
+  width: 44px;
+  height: 44px;
   border-radius: var(--mc-r-md);
   border: 0;
   background: var(--mc-surface-sunken);

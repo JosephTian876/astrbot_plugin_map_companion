@@ -77,7 +77,7 @@ export function mountMobileMapHud(
     if (hudHidden === flag) return;
     hudHidden = flag;
     if (flag && searchOpen) setSearchOpen(false);
-    for (const id of ["mc-m-mode-bar", "mc-mobile-map-rail", "mc-mobile-bottom-chrome"]) {
+    for (const id of ["mc-m-mode-bar", "mc-mobile-map-rail", "mc-mobile-bottom-chrome", "btn-m-quick-map"]) {
       const el = doc.getElementById(id);
       if (!el) continue;
       if (flag && el.contains?.(doc.activeElement)) doc.activeElement?.blur?.();
@@ -208,6 +208,17 @@ export function mountMobileMapHud(
   }
 
   // 2. 右侧拇指顺手分组浮钮轨 (0 backdrop-filter)
+  if (!doc.getElementById("btn-m-quick-map")) {
+    const quick = doc.createElement("button");
+    quick.id = "btn-m-quick-map";
+    quick.type = "button";
+    quick.className = "mc-btn";
+    quick.setAttribute("aria-haspopup", "dialog");
+    quick.setAttribute("aria-label", "地图工具与设置");
+    quick.textContent = "工具";
+    quick.addEventListener("click", () => ctrl.openSheet?.("quick-map"));
+    viewMap.appendChild(quick);
+  }
   let rail = doc.getElementById("mc-mobile-map-rail");
   if (!rail || !rail.querySelector?.("#btn-m-rail-tools")) {
     if (!rail) {
@@ -561,7 +572,7 @@ export function mountMobileMapHud(
   };
   viewMap.addEventListener("mc-search-detach", onSearchDetach);
   _cleanups.push(() => viewMap.removeEventListener("mc-search-detach", onSearchDetach));
-  _cleanups.push(watchMobileMapLayout(doc, win));
+  _cleanups.push(watchMobileMapLayout(doc, win, () => ctrl.app?.mapEngine?.refreshMarkerVisibility?.()));
 
   const destroy = () => {
     if (userLocLongTimer !== null) {

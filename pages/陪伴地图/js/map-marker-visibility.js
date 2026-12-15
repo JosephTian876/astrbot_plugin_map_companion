@@ -32,6 +32,50 @@ export function syncMarkerAttachment(map, item, shouldBeVisible) {
   }
 }
 
+// Called only during marker reconciliation, after resize or when the camera
+// settles. Read the fixed controls once, never each individual landmark.
+export function mobileMarkerObstacles(map, roleMarker) {
+  const host = map.getContainer?.();
+  const view = host?.closest?.("#view-map");
+  if (!view || !host.clientWidth) return [];
+  const bounds = host.getBoundingClientRect();
+  const rects = [];
+  for (const el of view.querySelectorAll([
+    "#mc-m-mode-bar", ".mc-m-mode-actions", "#btn-m-quick-map", "#mc-mobile-map-rail",
+    "#ge-gps-status-pill", "#world-welcome-card", ".mc-map-credits", "#mc-mobile-bottom-chrome",
+  ].join(","))) {
+    const r = el.getBoundingClientRect();
+    if (r.width && r.height) rects.push({
+      left: r.left - bounds.left, right: r.right - bounds.left,
+      top: r.top - bounds.top, bottom: r.bottom - bounds.top,
+    });
+  }
+  const edge = bounds.width;
+  rects.push(
+    { left: -Infinity, right: -8, top: -Infinity, bottom: Infinity },
+    { left: edge + 8, right: Infinity, top: -Infinity, bottom: Infinity },
+    { left: 0, right: edge, top: bounds.height - 56, bottom: Infinity },
+  );
+  const root = roleMarker?.getElement?.();
+  const label = root?.querySelector?.(".mc-role-pin-pill");
+  if (label && view.classList.contains("is-compact-tools")) {
+    const { x, y } = map.project(roleMarker.getLngLat());
+    const half = label.offsetWidth / 2;
+    const height = label.offsetHeight;
+    const left = x - half, right = x + half;
+    const fits = top => left >= 2 && right <= edge - 2 && top >= 2 && rects.every(r =>
+      top + height + 2 <= r.top || top >= r.bottom + 2 || right + 2 <= r.left || left >= r.right + 2);
+    const above = y - root.offsetHeight - 4 - height;
+    const below = y + 4;
+    const top = fits(above) ? above : below;
+    const visible = fits(top);
+    label.classList.toggle("is-above", top === above);
+    label.classList.toggle("is-obscured", !visible);
+    if (visible) rects.push({ left, right, top, bottom: top + height });
+  }
+  return rects;
+}
+
 /**
  * 照片栈按缩放分级展示：
  * - z < 6.5（全球视角）：隐藏并退队；

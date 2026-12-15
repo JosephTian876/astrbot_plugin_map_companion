@@ -856,6 +856,10 @@ export class MobileUxController {
     const backdrop = document.getElementById("mc-mobile-sheet-backdrop");
     const sheet = document.getElementById("mc-mobile-bottom-sheet");
     if (!backdrop || !sheet) return;
+    const body = sheet.querySelector("#mc-m-bs-body");
+    body.replaceChildren();
+    body.scrollTop = 0;
+    sheet.querySelector("#mc-m-bs-title").textContent = "正在加载…";
     this.refreshSheet({ force: true });
     backdrop.hidden = false;
     sheet.hidden = false;
@@ -902,10 +906,12 @@ export class MobileUxController {
     if (!force && this._lastSheetSig === nextSig && bodyEl && bodyEl.childElementCount > 0) {
       return;
     }
-    const prevScrollTop = bodyEl ? Number(bodyEl.scrollTop || 0) : 0;
+    const request = this._sheetRequest = {};
+    const current = () => this._sheetRequest === request && this._activeSheetType === sheetType;
     loadMobileSheetsRenderer()
       .then((mod) => {
-        if (this._activeSheetType !== sheetType) return;
+        if (!current()) return;
+        const prevScrollTop = bodyEl.scrollTop;
         const liveSig = this._computeSheetSignature(sheetType);
         if (!force && this._lastSheetSig === liveSig && bodyEl && bodyEl.childElementCount > 0) return;
         mod?.renderMobileBottomSheet?.(
@@ -924,7 +930,15 @@ export class MobileUxController {
         this._lastSheetSig = liveSig;
         if (bodyEl && prevScrollTop > 0) bodyEl.scrollTop = prevScrollTop;
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!current()) return;
+        titleEl.textContent = "暂时无法打开菜单";
+        const retry = document.createElement("button");
+        retry.className = "mc-btn";
+        retry.textContent = "重试";
+        retry.addEventListener("click", () => this.openSheet(sheetType));
+        bodyEl.replaceChildren(retry);
+      });
   }
 
   async openOfflineManager() {

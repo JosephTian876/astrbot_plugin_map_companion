@@ -14,6 +14,7 @@ import { resolveTransitModeMeta } from "./mc-icons.js";
 import {
   applyPhotoStackZoomVisibility,
   getRegisteredMapPhotoEntries,
+  mobileMarkerObstacles,
   registerMapPhotoEntries,
   syncMarkerAttachment,
 } from "./map-marker-visibility.js";
@@ -1073,7 +1074,7 @@ export function applyZoomMarkerVisibility(map, landmarkEntries = [], cityEntries
           (document.documentElement?.classList?.contains?.("mc-mobile-ui") || document.documentElement?.dataset?.embed === "android"))
       );
 
-  const occupied = [];
+  const occupied = canProject && isMobile ? mobileMarkerObstacles(map, opts.roleMarker) : [];
   if (canProject) {
     const pushPinnedBox = (marker, w, h, anchorCenter = false) => {
       const ll = marker?.getLngLat?.();
@@ -1111,8 +1112,8 @@ export function applyZoomMarkerVisibility(map, landmarkEntries = [], cityEntries
       const isHome = Boolean(item?.place?.indoor_space_id);
       return {
         x: pt.x, y: pt.y,
-        width: clamp(shownText.length * (isMobile ? 13 : 12) + (isMobile ? 36 : 30), isMobile ? 76 : 64, isMobile ? 188 : 164),
-        height: isMobile ? 34 : 28,
+        width: clamp(shownText.length * (isMobile ? 22 : 12) + (isMobile ? 28 : 30), isMobile ? 76 : 64, isMobile ? 156 : 164),
+        height: isMobile ? 44 : 28,
         priority: (isSelected ? 1000 : 0) + (isHome ? 200 : 0) + (item?.place?.fog_state === "visited" ? 50 : 0),
       };
     });

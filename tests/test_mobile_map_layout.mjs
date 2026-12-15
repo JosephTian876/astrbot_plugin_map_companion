@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mobileMarkerObstacles } from "../pages/陪伴地图/js/map-marker-visibility.js";
 import { selectModeLabels } from "../pages/陪伴地图/js/mobile-map-layout.js";
 import { createOfflineRecoveryController } from "../pages/陪伴地图/js/map-resilience.js";
 
@@ -10,6 +11,40 @@ test("map modes respond to measured glyph widths independently of the root font 
   assert.equal(selectModeLabels(zoomed), "stack");
   assert.equal(selectModeLabels({ ...zoomed, short: 55 }), "icons");
   assert.equal(selectModeLabels({ ...zoomed, width: 800 }), "full");
+});
+
+test("compact labels avoid the toolbar, credits and viewport without moving the map anchor", () => {
+  const classes = new Map();
+  const label = {
+    offsetWidth: 162, offsetHeight: 40,
+    classList: { toggle: (key, on) => classes.set(key, on) },
+  };
+  const host = {
+    clientWidth: 320,
+    getBoundingClientRect: () => ({ top: 122, left: 0, width: 320, height: 415 }),
+    closest: () => ({
+      classList: { contains: name => name === "is-compact-tools" },
+      querySelectorAll: () => [[6, 100], [232, 305]].map(([top, bottom]) => ({
+        getBoundingClientRect: () => ({
+          top: top + 122, bottom: bottom + 122, left: 10, right: 310, width: 300, height: bottom - top,
+        }),
+      })),
+    }),
+  };
+  const at = (x, y) => mobileMarkerObstacles({
+    getContainer: () => host, project: () => ({ x, y }),
+  }, {
+    getLngLat: () => ({}),
+    getElement: () => ({ offsetHeight: 56, querySelector: () => label }),
+  });
+  assert.equal(at(160, 178).at(-1).top, 182);
+  assert.equal(classes.get("is-above"), false);
+  assert.equal(at(160, 215).at(-1).top, 115);
+  assert.equal(classes.get("is-above"), true);
+  at(28, 178);
+  assert.equal(classes.get("is-obscured"), true);
+  at(160, 178);
+  assert.equal(classes.get("is-obscured"), false);
 });
 
 test("resizing a busy offline map moves its only retry button without resetting the request", async () => {

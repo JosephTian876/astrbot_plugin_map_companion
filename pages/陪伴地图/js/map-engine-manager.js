@@ -404,7 +404,7 @@ export class MapEngineManager {
           const zBucket = zoom < 10.5 ? Math.floor(zoom * 2) : -1;
           if (showLandmarks !== this._lastShowLandmarks || (zoom < 10.5 && zBucket !== this._lastMarkerZoomBucket)) {
             this._lastShowLandmarks = showLandmarks; this._lastMarkerZoomBucket = zBucket;
-            applyZoomMarkerVisibility(map, this.mlLandmarkEntries, this.mlCityEntries, { roleMarker: this.mlRoleMarker, userMarker: this.mlUserMarker, selectedPlaceId: this.state?.selectedPlaceId, editMode: Boolean(this.state?.workshopEditMode) });
+            this.refreshMarkerVisibility(map);
           }
         },
       });
@@ -486,7 +486,7 @@ export class MapEngineManager {
         const perfV = this._perfTuningValues || (typeof window !== "undefined" ? window.__MC_PERF_TUNING__?.values : null); if (perfV) this.applyPerformanceTuning(perfV, this._perfTuningSnapshot);
         this._syncHud();
         this._lastShowLandmarks = null; this._lastMarkerZoomBucket = null;
-        applyZoomMarkerVisibility(map, this.mlLandmarkEntries, this.mlCityEntries, { roleMarker: this.mlRoleMarker, userMarker: this.mlUserMarker, selectedPlaceId: this.state?.selectedPlaceId, editMode: Boolean(this.state?.workshopEditMode) });
+        this.refreshMarkerVisibility(map);
         this._dismissBootVeil(false);
         this._webglRecovery?.onStyleLoadAfterRecovery?.(map);
       });
@@ -1036,6 +1036,14 @@ export class MapEngineManager {
     this._mlRoleMeta = null; this._mlUserMeta = null;
   }
 
+  refreshMarkerVisibility(map = this.mlMap) {
+    if (!map || map !== this.mlMap || this._webglContextLost) return;
+    applyZoomMarkerVisibility(map, this.mlLandmarkEntries, this.mlCityEntries, {
+      roleMarker: this.mlRoleMarker, userMarker: this.mlUserMarker,
+      selectedPlaceId: this.state?.selectedPlaceId, editMode: Boolean(this.state?.workshopEditMode),
+    });
+  }
+
   _syncMapLibreOverlays() {
     const map = this.mlMap;
     if (!map || !this.mlReady || this._webglContextLost || !isMapStyleAlive(map) || !this.state) return;
@@ -1054,7 +1062,7 @@ export class MapEngineManager {
     elevateCompanionOverlayLayers(map, { routeLineMode: this.routeLineMode });
 
     syncMapMarkers(this, map, { snap, placeMap, rolePos: resolveCompanionCoords(snap) });
-    applyZoomMarkerVisibility(map, this.mlLandmarkEntries, this.mlCityEntries, { roleMarker: this.mlRoleMarker, userMarker: this.mlUserMarker, selectedPlaceId: this.state?.selectedPlaceId, editMode: Boolean(this.state?.workshopEditMode) });
+    this.refreshMarkerVisibility(map);
   }
 
   // ==================== 国内直连 & 照片级 3D 实景 ====================

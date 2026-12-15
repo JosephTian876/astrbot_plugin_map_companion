@@ -43,6 +43,7 @@ function renderFullBleedThumb(modeId) {
 
 export function renderMobileBottomSheet(ctx, type, titleEl, bodyEl) {
   if (!type || !titleEl || !bodyEl) return;
+  if (type === "quick-map") return renderQuickMap(ctx, titleEl, bodyEl);
   if (type === "layers") return renderLayersSheet(ctx, titleEl, bodyEl);
   if (type === "tools") return renderToolsSheet(ctx, titleEl, bodyEl);
   if (type === "overflow") return renderOverflowSheet(ctx, titleEl, bodyEl);
@@ -152,6 +153,61 @@ function renderLayersSheet(ctx, titleEl, bodyEl) {
       ctx.refreshSheet();
     });
   });
+}
+
+// The regular controls remain the single source of action, availability and
+// pressed state. The compact menu adds text labels and a dual-city shortcut.
+function renderQuickMap(ctx, titleEl, bodyEl) {
+  titleEl.textContent = "地图工具";
+  bodyEl.replaceChildren();
+  const grid = document.createElement("div");
+  grid.className = "mc-m-quick-map";
+  bodyEl.appendChild(grid);
+  const action = (id, text, fallback) => {
+    const source = document.getElementById(id);
+    if (!fallback && (!source || source.hidden)) return;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "mc-btn";
+    button.dataset.quickMap = id;
+    button.textContent = text || source.textContent;
+    button.disabled = Boolean(source?.disabled);
+    const pressed = source?.getAttribute("aria-pressed");
+    if (pressed != null) button.setAttribute("aria-pressed", pressed);
+    button.addEventListener("click", () => {
+      if (!fallback && (!source.isConnected || source.disabled || source.hidden)) return;
+      ctx.closeSheet();
+      if (fallback) fallback();
+      else source.click();
+    });
+    grid.appendChild(button);
+  };
+  action("btn-m-rail-zoom-in", "放大");
+  action("btn-m-rail-zoom-out", "缩小");
+  action("btn-m-rail-locate-role", "定位伙伴");
+  action("btn-m-rail-locate-user", "我的位置");
+  if (store.state.scope !== "group") action("dual-city", "双城全景", () => ctx.app.mobileUx?._flyToDualCityOverview?.());
+  action("btn-m-rail-indoor", "进屋");
+  action("btn-m-rail-trails", "足迹");
+  action("btn-m-rail-fog", "迷雾");
+  action("btn-m-rail-photos", "照片墙");
+  action("btn-m-rail-tilt", "立体视角");
+  action("btn-m-rail-tools", "更多工具");
+  const gps = document.getElementById("ge-gps-status-pill");
+  if (gps && !gps.hidden && store.state.mapSubView !== "custom") {
+    action("btn-ge-gps-status-help");
+    action("btn-ge-gps-status-dismiss", "暂不提示定位");
+  }
+  const welcome = document.getElementById("world-welcome-card");
+  if (welcome && !welcome.hidden) {
+    const title = document.createElement("strong");
+    title.textContent = "设定世界";
+    grid.appendChild(title);
+    action("btn-welcome-from-persona", "从已连接人设自动生成");
+    action("btn-welcome-real-city", "选择真实城市");
+    action("btn-welcome-pick-template", "选择世界模板");
+    action("btn-welcome-dismiss", "跳过设定");
+  }
 }
 
 function renderToolsSheet(ctx, titleEl, bodyEl) {
