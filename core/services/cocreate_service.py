@@ -405,19 +405,26 @@ class CoCreateServiceMixin:
                 res = await self.build_world_from_prompt(patch)
                 return {"ok": True, "summary": res.get("summary") or f"已创建新世界「{(res.get('world') or {}).get('name', '')}」"}
             if dom == "indoor_layout":
-                res = await self.update_indoor_space(patch)
-                sp = res.get("indoor_space") or {}
-                return {"ok": True, "space_name": sp.get("name", ""), "room_count": len(sp.get("rooms") or [])}
-            if dom == "design_floorplan":
+                res = await self.update_indoor_space(patch, _tool=True)
+            elif dom == "design_floorplan":
                 res = await self.design_indoor_floorplan(
-                    space_name=str(patch.get("space_name") or "新室内空间"),
+                    space_name=str(patch.get("space_name") or ""),
+                    mode=str(patch.get("mode") or "append"),
+                    space_id=patch.get("space_id"),
+                    world_id=patch.get("world_id"),
+                    base_rev=patch.get("base_rev", params.get("base_rev")),
                     rooms_spec=patch.get("rooms_json") or patch.get("rooms") or "[]",
                     description=str(patch.get("description") or ""),
                     place_id=str(patch.get("place_id") or "").strip() or None,
                     place_name=str(patch.get("place_name") or "").strip() or None,
                     designed_by="character",
                 )
-                return {"ok": True, "space_name": res["indoor_space"]["name"], "room_count": res["room_count"]}
+            if dom in {"indoor_layout", "design_floorplan"}:
+                return {
+                    "ok": True, "space_name": res["indoor_space"]["name"], "room_count": res["room_count"],
+                    "applied": res["applied"], "preview_only": res["preview_only"], "message": res.get("message", ""),
+                    "proposal_id": (res.get("pending_proposal") or {}).get("proposal_id", ""),
+                }
             if dom == "add_landmark":
                 res = await self.add_landmark(
                     name=str(patch.get("name") or ""),

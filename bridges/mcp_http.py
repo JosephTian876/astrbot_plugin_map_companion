@@ -260,11 +260,15 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
                     res = await service.plan_itinerary({**target, "legs": legs, "source": "mcp"})
             return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
         if act == "edit_indoor":
-            res = await service.update_indoor_space(merged)
+            res = await service.update_indoor_space(merged, _tool=True)
             return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
         if act == "design_floorplan":
             res = await service.design_indoor_floorplan(
-                space_name=str(merged.get("space_name") or merged.get("name") or "室内空间"),
+                space_name=str(merged.get("space_name") or merged.get("name") or ""),
+                mode=str(merged.get("mode") or "append"),
+                world_id=merged.get("world_id"),
+                space_id=merged.get("space_id"),
+                base_rev=merged.get("base_rev"),
                 rooms_spec=merged.get("rooms_json", merged.get("rooms", "[]")),
                 description=str(merged.get("description") or ""),
                 place_id=str(merged.get("place_id") or "").strip() or None,

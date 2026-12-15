@@ -772,11 +772,17 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
             return {"ok": True, "already_decided": True, "decision": prop["status"], "proposal": prop}
         result = None
         if prop["status"] == "pending":
-            result = await self.cobuild_indoor_room({
-                "role_id": role_id, "world_id": prop["world_id"], "space_id": prop["space_id"],
-                "room_id": prop["room_id"], "operations": prop["ops"], "actor": prop["actor"],
-                "narration": prop["narration"],
-            }, _proposal=prop)
+            if prop["ops"] and prop["ops"][0].get("op") == "design_floorplan":
+                result = await self.update_indoor_space({
+                    "action": "design_floorplan", "role_id": role_id, "world_id": prop["world_id"],
+                    "space_id": prop["space_id"], "place_id": prop["place_id"],
+                }, _proposal=prop)
+            else:
+                result = await self.cobuild_indoor_room({
+                    "role_id": role_id, "world_id": prop["world_id"], "space_id": prop["space_id"],
+                    "room_id": prop["room_id"], "operations": prop["ops"], "actor": prop["actor"],
+                    "narration": prop["narration"],
+                }, _proposal=prop)
             if not result.get("applied"):
                 return {**result, "decision": "pending", "proposal_id": proposal_id}
             prop = await asyncio.to_thread(self.storage.get_indoor_proposal, proposal_id)

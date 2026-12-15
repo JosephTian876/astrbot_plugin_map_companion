@@ -149,7 +149,7 @@ TOPIC_GUIDES: dict[str, str] = {
     "floorplan": (
         "【户型与多楼层改造】使用 map_room_studio(action='edit_indoor', params_json=...) "
         "执行 add_room/update_room/delete_room/add_floor/rename_floor/set_room_flooring/update_room_furniture/set_mobile_base，"
-        "或 map_room_studio(action='design_floorplan', params_json=...) 整体设计多房间平面（640×440 安全区，8px 网格对齐）。"
+        "或 map_room_studio(action='design_floorplan', params_json=...) 设计多房间平面。mode=append 新增，update 按 room_id 修改，rebuild 重建。已有布局先预览，等用户批准。"
     ),
     "world": (
         "【建世界/切模板/地标路网】使用 map_world_edit："

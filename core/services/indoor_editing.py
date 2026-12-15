@@ -13,6 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 from .. import diagnostics
+from ..floorplan import describe_changes, layout_signature
 from ..indoor_3d_schema import MAX_HISTORY_REVISIONS_PER_SPACE, compact_space_snapshot
 from ..indoor_archetypes import maybe_upgrade_legacy_archetype_space, synthesize_archetype_indoor_space
 from ..indoor_drafts import apply_draft, apply_room_patch, check_layout_revision, clean_furniture, fit_starter_room
@@ -251,88 +252,54 @@ class IndoorEditingMixin(MapServiceBase):
         place_id: str | None = None,
         place_name: str | None = None,
         designed_by: str = "character",
+        space_id: str | None = None,
+        base_rev: int | None = None,
+        mode: str = "append",
     ) -> dict[str, Any]:
-        """Build or update an indoor floorplan dynamically (used by AI LLM tool & Studio)."""
-        parsed_rooms: Any = rooms_spec
-        if isinstance(rooms_spec, str):
-            parsed_rooms = json.loads(rooms_spec)
-        if not isinstance(parsed_rooms, list) or not parsed_rooms:
-            raise ValueError("房间布局不能为空，请提供至少 1 个房间。")
+        """Create a new layout or propose a versioned change to an existing one."""
+        return await self.update_indoor_space({
+            "action": "design_floorplan", "mode": mode, "space_name": space_name, "rooms": rooms_spec,
+            "description": description, "place_id": place_id, "place_name": place_name,
+            "role_id": role_id, "world_id": world_id, "space_id": space_id,
+            **({"base_rev": base_rev} if base_rev is not None else {}),
+        }, _tool=True)
 
-        def _design_sync():
-            _, w, pres, cur_pl = self.resolve_active_context(role_id=role_id, world_id=world_id)
-            t_place = self._resolve_place_by_id_or_name(
-                w.world_id,
-                place_id=place_id,
-                place_name=place_name,
-                fallback=cur_pl,
-            ) or cur_pl
-            existing_space = (
-                self.storage.require_indoor_space(t_place.indoor_space_id, w.world_id, t_place.place_id) if t_place.indoor_space_id else None
-            )
-            sp = design_floorplan_rooms(
-                space_name=space_name or (existing_space.name if existing_space else t_place.name),
-                rooms_input=parsed_rooms,
-                description=description or (existing_space.subtitle if existing_space else ""),
-                existing_space=existing_space,
-                world_id=w.world_id,
-                place_id=t_place.place_id,
-                theme=w.theme_id,
-            )
-            with self.storage.transaction():
-                self.storage.upsert_indoor_space(
-                    sp,
-                    origin_kind="llm_designed",
-                    designed_by=str(designed_by or "character"),
-                )
-                if t_place.indoor_space_id != sp.space_id:
-                    t_place = replace(t_place, indoor_space_id=sp.space_id, indoor_or_outdoor="indoor")
-                    self.storage.upsert_place(t_place)
-                if pres.current_place_id == t_place.place_id and sp.rooms:
-                    pres = self.storage.upsert_presence(
-                        replace(
-                            pres,
-                            room_id=sp.rooms[0].room_id,
-                            status_line=sp.rooms[0].ambient_text or f"来到了全新布置的{sp.name}。",
-                            updated_at=utc_now_iso(),
-                        )
-                    )
-            return w, pres, t_place, sp
-
-        world, presence, target_place, space = await asyncio.to_thread(_design_sync)
-        actual_place = await asyncio.to_thread(self.storage.get_place, world.world_id, presence.current_place_id)
-        snap = await self._build_snapshot_async(world=world, presence=presence, place=actual_place)
-        places, all_spaces = await asyncio.to_thread(
-            lambda: (self.storage.list_places(world.world_id), self.storage.list_indoor_spaces(world.world_id))
-        )
-        enriched_spaces = self._serialize_indoor_spaces_with_presence(
-            all_spaces, places=places, presence=presence, snapshot=snap
-        )
-        enriched_target = next(
-            (s for s in enriched_spaces if s["space_id"] == space.space_id),
-            {
-                **space.to_dict(),
-                "origin_kind": "llm_designed",
-                "archetype": str(getattr(space, "archetype", "") or ""),
-                "designed_by": str(designed_by or "character"),
-            },
-        )
-        self._schedule_broadcast(
-            "scene_update",
-            {
-                "scene_snapshot": snap.to_dict(),
-                "indoor_space": enriched_target,
-                "indoor_spaces": enriched_spaces,
-                "places": [p.to_dict() for p in places],
-            },
-        )
+    def _propose_layout(self, target, before, draft, mode):
+        changes = describe_changes(before, draft)
+        if not changes and before.to_dict() == draft.to_dict():
+            raise ValueError("本次设计没有改变当前布局。")
+        draft.layout_rev = before.layout_rev + 1
+        label = {
+            "append": f"新增 {len(draft.rooms) - len(before.rooms)} 间房",
+            "update": "修改房间", "rebuild": "整屋重建",
+        }.get(mode, "调整户型")
+        summary = f"「{draft.name}」{label}，房间 {len(before.rooms)} → {len(draft.rooms)} 间"
+        proposal = self.storage.create_indoor_proposal({
+            "proposal_id": new_id("prop"), "space_id": before.space_id, "place_id": target.place_id,
+            "world_id": before.world_id, "room_id": before.rooms[0].room_id if before.rooms else "",
+            "base_rev": before.layout_rev, "actor": "bot", "summary": summary,
+            "diff_summary": changes or [summary], "narration": "请核对户型预览，批准后才会修改。",
+            "ops": [{"op": "design_floorplan", "mode": mode, "base_signature": layout_signature(before, target)}],
+            "preview_space": draft.to_dict(),
+        })
         return {
-            "indoor_space": enriched_target,
-            "indoor_spaces": enriched_spaces,
-            "place_id": target_place.place_id,
-            "place_name": target_place.name,
-            "room_count": len(space.rooms),
+            "ok": True, "applied": False, "preview_only": True, "pending_proposal": proposal,
+            "world_id": before.world_id, "place_id": target.place_id, "place_name": target.name,
+            "space_id": before.space_id, "layout_rev": before.layout_rev, "room_count": len(draft.rooms),
+            "indoor_space": {**proposal["preview_space"], "designed_by": "character"},
+            "message": f"已生成预览，尚未应用。{summary}。请在室内装修提案中确认。",
         }
+
+    def _approved_layout(self, proposal, current, target):
+        latest = self.storage.get_indoor_proposal(proposal["proposal_id"])
+        if (latest != proposal or latest["status"] != "pending" or latest["base_rev"] != current.layout_rev
+                or latest["ops"][0].get("base_signature") != layout_signature(current, target)):
+            return None
+        draft = IndoorSpace.from_dict(latest["preview_space"])
+        if ((draft.space_id, draft.world_id, draft.place_id, draft.layout_rev)
+                != (current.space_id, current.world_id, current.place_id, current.layout_rev + 1)):
+            raise ValueError("提案与目标不一致，请重新预览。")
+        return draft
 
     def _room_target(
         self, payload: Mapping[str, Any], *, allow_empty: bool = False, navigation: bool = False,
@@ -552,19 +519,40 @@ class IndoorEditingMixin(MapServiceBase):
             raise ValueError(f"不支持的室内工坊操作：{action or 'empty'}")
 
     @role_scoped
-    async def update_indoor_space(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    async def update_indoor_space(
+        self, payload: Mapping[str, Any], *, _tool: bool = False, _proposal: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Validate and persist the selected layout, its history and current room together."""
         scope = self._normalize_scope(payload)
         action = str(payload.get("action") or ("save_draft" if "floors" in payload else "")).strip().lower()
-        create = action == "save_draft" and str(payload.get("base_rev")) == "0" and bool(payload.get("place_id"))
+        design = _tool and action == "design_floorplan"
+        create = design or (action == "save_draft" and str(payload.get("base_rev")) == "0" and bool(payload.get("place_id")))
 
         def _save_and_list_sync():
             with self.storage.transaction():
                 world, active, current, target, space, revision = self._room_target(payload, allow_empty=create)
                 previous = compact_space_snapshot(space) if revision else None
-                self._edit_layout(space, action, payload)
+                if _proposal:
+                    space = self._approved_layout(_proposal, space, target)
+                    if space is None:
+                        return {"ok": False, "applied": False, "conflict": True, "current_rev": revision,
+                                "message": "提案或户型已变化，请重新预览。"}
+                elif design:
+                    space = design_floorplan_rooms(
+                        str(payload.get("space_name") or ("" if revision else target.name)), payload["rooms"],
+                        description=str(payload.get("description") or ""), existing_space=space if revision else None,
+                        world_id=world.world_id, place_id=target.place_id, theme=world.theme_id,
+                        mode=str(payload.get("mode") or "append").strip().lower(),
+                    )
+                else:
+                    self._edit_layout(space, action, payload)
+                if _tool:
+                    space.assign_legacy_item_ids()
+                if _tool and previous:
+                    mode = str(payload.get("mode") or "append").strip().lower() if design else action
+                    return self._propose_layout(target, IndoorSpace.from_dict(previous), space, mode)
                 rollback_id = ""
-                if revision and action == "save_draft" and "floors" in payload:
+                if revision and (_proposal or (action == "save_draft" and "floors" in payload)):
                     snap = capture_world_snapshot(
                         self, role_id=world.role_id, world_id=world.world_id, slot_kind="auto_pre_remodel",
                         name=f"保存「{space.name}」前自动回档点",
@@ -576,15 +564,23 @@ class IndoorEditingMixin(MapServiceBase):
                         summary="编辑前布局", max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
                     )
                 space.layout_rev = revision + 1
-                self.storage.upsert_indoor_space(space, designed_by="user")
+                self.storage.upsert_indoor_space(
+                    space, designed_by="character" if _proposal or _tool else "user",
+                    origin_kind="llm_designed" if _tool and not revision else None,
+                )
                 if not revision:
                     target = replace(target, indoor_space_id=space.space_id, indoor_or_outdoor="indoor")
                     self.storage.upsert_place(target)
                 self.storage.save_indoor_revision(
                     space_id=space.space_id, layout_rev=space.layout_rev, snapshot=compact_space_snapshot(space),
-                    summary="保存户型编辑", max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
+                    summary=_proposal["summary"] if _proposal else "保存户型编辑",
+                    actor="bot" if _proposal or _tool else "user", max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
                     thumbnail_b64=normalize_revision_thumbnail_b64(payload.get("thumbnail_b64")),
                 )
+                if _proposal:
+                    decided = self.storage.update_indoor_proposal_status(_proposal["proposal_id"], "approved")
+                    if not decided or decided["status"] != "approved":
+                        raise ValueError("提案状态已变化，未更新布局。")
                 if current.place_id == target.place_id:
                     current = target
                     if not active.transit and not space.find_room(active.room_id) and space.rooms:
@@ -593,9 +589,17 @@ class IndoorEditingMixin(MapServiceBase):
                         )
                 spaces = self.storage.list_indoor_spaces(world.world_id)
                 places = self.storage.list_places(world.world_id)
-                return world, active, current, space, rollback_id, spaces, places
+                return world, active, current, target, space, rollback_id, spaces, places
 
-        world, presence, current_place, space, rollback_id, all_spaces, places = await asyncio.to_thread(_save_and_list_sync)
+        result = await asyncio.to_thread(_save_and_list_sync)
+        if isinstance(result, dict):
+            if proposal := result.get("pending_proposal"):
+                self._schedule_broadcast("room_proposal_created", {
+                    "space_id": proposal["space_id"], "room_id": proposal["room_id"],
+                    "proposal": proposal, "actor": "bot", "narration": proposal["narration"],
+                })
+            return result
+        world, presence, current_place, target, space, rollback_id, all_spaces, places = result
         snapshot = await self._build_snapshot_async(
             world=world, presence=presence, place=current_place, scope_kind=scope
         )
@@ -626,6 +630,8 @@ class IndoorEditingMixin(MapServiceBase):
             "place_id": space.place_id,
             "space_id": space.space_id,
             "layout_rev": space.layout_rev,
+            "ok": True, "applied": True, "preview_only": False,
+            "room_count": len(space.rooms), "place_name": target.name,
             "rollback_snapshot_id": rollback_id,
             "indoor_space": enriched_cur,
             "indoor_spaces": enriched_spaces,

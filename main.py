@@ -2171,11 +2171,11 @@ class MapCompanionPlugin(Star):
 
         Args:
             action(string): move|plan_itinerary|cobuild|edit_indoor|design_floorplan|cocreate_draft|generate_scene_art。
-            params_json(string): 动作 JSON 参数（move:place_name/room_name/transit_mode；cobuild:operations/style_mode；cocreate_draft:sub_action/domain/patch_json/topic/base_rev/title；generate_scene_art:custom_note/prompt_mode/send_to_user）。
+            params_json(string): 动作 JSON 参数（move:place_name/room_name/transit_mode；cobuild:operations/style_mode；design_floorplan:mode/rooms/space_id/base_rev；cocreate_draft:sub_action/domain/patch_json/topic/base_rev/title；generate_scene_art:custom_note/prompt_mode/send_to_user）。
             place_id(string): 目标地标 ID（留空当前）。
             room_id(string): 目标房间 ID（留空当前）。
             narration(string): 温馨旁白（可选）。
-            user_approved(boolean): 用户明确同意大改时传 true。
+            user_approved(boolean): 保留兼容字段，不能替代房间面板中的用户确认。
         """
         blocked = self._disabled_tool_message("map_room_studio") or self._group_scope_blocked_message(
             event, "map_room_studio"
@@ -2240,7 +2240,11 @@ class MapCompanionPlugin(Star):
             rooms_str = rooms_raw if isinstance(rooms_raw, str) else json.dumps(rooms_raw, ensure_ascii=False)
             return await self.map_design_floorplan(
                 event,
-                space_name=str(params.get("space_name") or params.get("name") or "室内空间"),
+                space_name=str(params.get("space_name") or params.get("name") or ""),
+                mode=str(params.get("mode") or "append"),
+                space_id=str(params.get("space_id") or ""),
+                world_id=str(params.get("world_id") or ""),
+                base_rev=params.get("base_rev"),
                 rooms_json=rooms_str,
                 description=str(params.get("description") or ""),
                 place_id=eff_place_id,
@@ -2657,9 +2661,11 @@ class MapCompanionPlugin(Star):
         if place_name and str(place_name).strip():
             payload["place_name"] = str(place_name).strip()
         try:
-            res = await self.service.update_indoor_space(payload)
+            res = await self.service.update_indoor_space(payload, _tool=True)
         except (ValueError, KeyError, RuntimeError) as exc:
             return f"室内户型改造失败：{exc}"
+        if res.get("preview_only"):
+            return res["message"]
         sp = res.get("indoor_space") or {}
         floors = sp.get("floors") or []
         rooms = sp.get("rooms") or []
@@ -2676,10 +2682,18 @@ class MapCompanionPlugin(Star):
         description: str = "",
         place_id: str = "",
         place_name: str = "",
+        mode: str = "append",
+        space_id: str = "",
+        world_id: str = "",
+        base_rev: int | None = None,
     ) -> str:
         """为伙伴当前所在地点或指定地标设计/改建室内户型与房间布局（如公寓、咖啡馆、音乐厅、书店或酒店套房），自动排版不重叠并生成模块化家具。
 
         Args:
+            mode(string): append 新增，update 按 room_id 修改，rebuild 重建。已有户型须在房间面板批准。
+            space_id(string): 已选户型编号。
+            world_id(string): 已选世界编号。
+            base_rev(integer): 已选户型版本。
             space_name(string): 室内空间名称，例如「京都木屋一户建」或「街角咖啡馆 · 靠窗雅座」。
             rooms_json(string): 房间列表配置字符串，每项包含 name、kind、icon、furniture（如 sofa/bed/desk/bookshelf/dining_table/kitchen_counter/armchair/plant/rug/piano/easel/tea_table/alchemy_desk/telescope/lamp/window/coffee_bar/round_table/stage/display_shelf/bench）及可选 bounds 与 doorways。
             description(string): 空间副标题或氛围描述，可选。
@@ -2695,6 +2709,10 @@ class MapCompanionPlugin(Star):
             res = await self.service.design_indoor_floorplan(
                 space_name=space_name,
                 rooms_spec=rooms_json,
+                mode=mode,
+                space_id=space_id,
+                world_id=world_id,
+                base_rev=base_rev,
                 description=description,
                 place_id=str(place_id or "").strip() or None,
                 place_name=str(place_name or "").strip() or None,
@@ -2702,6 +2720,8 @@ class MapCompanionPlugin(Star):
             )
         except (ValueError, KeyError, RuntimeError) as exc:
             return f"设计室内平面图失败：{exc}"
+        if res.get("preview_only"):
+            return res["message"]
         return (
             f"已完成「{res['indoor_space']['name']}」室内平面图设计，共包含 {res['room_count']} 个房间，"
             f"已绑定至地标「{res['place_name']}」并同步展示在室内平面图页面。"
