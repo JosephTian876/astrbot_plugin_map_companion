@@ -19,7 +19,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .coord_transform import compute_cumulative_ratios, haversine_km, interpolate_polyline
+from .coord_transform import haversine_km
+from .transit_leg import project_active_leg
 from .fog_of_war import build_anti_spoiler_hint, format_familiarity_label
 from .weather_service import compute_timezone_diff_hours, get_local_time_info
 from .world_models import (
@@ -220,17 +221,11 @@ class PresenceFSM:
                     f"预计 {hrs} 小时抵达" if mins == 0 else f"预计 {hrs} 小时 {mins} 分抵达"
                 )
 
-        waypoints = transit.get("waypoints") or []
         lat, lng = presence.current_lat, presence.current_lng
-        if waypoints:
-            geographic = transit.get("geographic", transit.get("mode") != "custom")
-            ratios = transit.get("cumulative_ratios")
-            if not isinstance(ratios, list) or len(ratios) != len(waypoints):
-                ratios = compute_cumulative_ratios(waypoints, geographic=geographic)
-                transit["cumulative_ratios"] = ratios
-            lat, lng = interpolate_polyline(
-                waypoints, progress, cumulative_ratios=ratios, geographic=geographic,
-            )
+        active_leg = project_active_leg(transit, progress)
+        position = transit.get("active_leg_position")
+        if position:
+            lat, lng = position["y"], position["x"]
             transit["current_lat"] = lat
             transit["current_lng"] = lng
 
@@ -238,40 +233,21 @@ class PresenceFSM:
         t_mode = str(transit.get("mode") or "walk").strip().lower()
         phase_key = "en_route"
         phase_label = "行进中"
-        legs = transit.get("legs")
-        if isinstance(legs, list) and legs:
-            # Resolve active leg based on cumulative distance/duration share
-            total_dur = sum(max(1.0, float(lg.get("duration_min") or 1.0)) for lg in legs if isinstance(lg, Mapping))
-            cursor = 0.0
-            active_leg: Mapping[str, Any] | None = None
-            for lg in legs:
-                if not isinstance(lg, Mapping):
-                    continue
-                span = max(1.0, float(lg.get("duration_min") or 1.0)) / max(1.0, total_dur)
-                if progress <= cursor + span + 1e-6:
-                    active_leg = lg
-                    leg_t = (progress - cursor) / max(1e-6, span)
-                    break
-                cursor += span
-            else:
-                active_leg = legs[-1] if isinstance(legs[-1], Mapping) else None
-                leg_t = 1.0
-            if active_leg is not None:
-                pk = str(active_leg.get("phase_kind") or "").strip().lower()
-                lm = str(active_leg.get("mode") or t_mode).strip().lower()
-                if pk == "flight" or lm == "flight":
-                    if leg_t < 0.14:
-                        phase_key, phase_label = "boarding", "登机起飞"
-                    elif leg_t > 0.86:
-                        phase_key, phase_label = "landing", "准备降落"
-                    else:
-                        phase_key, phase_label = "cruise", "巡航中"
-                elif pk == "rail" or lm in ("rail", "subway", "tram"):
-                    phase_key, phase_label = "en_route", f"{active_leg.get('label') or '轨道交通'}接驳中"
+        if active_leg is not None:
+            leg_t = transit["active_leg_progress"]
+            pk = str(active_leg.get("phase_kind") or "").strip().lower()
+            lm = str(active_leg.get("mode") or t_mode).strip().lower()
+            if pk == "flight" or lm == "flight":
+                if leg_t < 0.14:
+                    phase_key, phase_label = "boarding", "登机起飞"
+                elif leg_t > 0.86:
+                    phase_key, phase_label = "landing", "准备降落"
                 else:
-                    phase_key, phase_label = "en_route", f"{active_leg.get('label') or '地面接驳'}中"
-                transit["active_leg_mode"] = lm
-                transit["active_leg_label"] = str(active_leg.get("label") or "")
+                    phase_key, phase_label = "cruise", "巡航中"
+            elif pk == "rail" or lm in ("rail", "subway", "tram"):
+                phase_key, phase_label = "en_route", f"{active_leg.get('label') or '轨道交通'}接驳中"
+            else:
+                phase_key, phase_label = "en_route", f"{active_leg.get('label') or '地面接驳'}中"
         elif t_mode == "flight":
             if progress < 0.12:
                 phase_key, phase_label = "boarding", "登机起飞"

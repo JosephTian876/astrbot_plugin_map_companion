@@ -16,6 +16,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
+from ..transit_leg import LEG_FIELDS
 from .. import diagnostics
 from ..fog_of_war import record_visit, resolve_discovered_place_ids
 from ..presence_fsm import PresenceFSM
@@ -1400,6 +1401,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                         "world_id": world.world_id,
                         "presence": p_compact,
                         "transit_progress": {
+                            **{key: tr.get(key) for key in LEG_FIELDS},
                             "journey_id": str(tr.get("journey_id") or ""),
                             "itinerary_leg_id": str(tr.get("itinerary_leg_id") or ""),
                             "queue_revision": updated.queue_revision,

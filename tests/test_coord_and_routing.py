@@ -55,6 +55,41 @@ class TestCoordTransform(unittest.TestCase):
         assert resolve_photo_pin_coords(presence=half, target_place=None) == (10.0, half.current_lng, True)
         assert half.transit["cumulative_ratios"] == [0.0, 1.0]
 
+    def test_leg_mode_position_and_progress_follow_durations(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from core.presence_fsm import PresenceFSM
+        from core.routing_engine import RouteLeg, RoutePlan
+        from core.world_models import PresenceState
+
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        plan = RoutePlan(
+            "edge", "a", "b", "B", "flight", "飞机", 101, 60, 60, 1, False,
+            waypoints=[[0, 0], [0, 1], [0, 101]],
+            legs=[
+                RouteLeg("walk", "步行", "A", "X", 1, 30, [[0, 0], [0, 1]]),
+                RouteLeg("flight", "飞行", "X", "B", 100, 30, [[0, 1], [0, 101]]),
+            ],
+        )
+        transit = plan.to_transit_dict(start)
+        assert transit["active_leg_mode"] == "walk"
+        assert transit["active_leg_position"] == {"x": 0, "y": 0}
+        presence = PresenceState(role_id="r", world_id="w", current_place_id="a",
+                                 state="commuting", transit=transit)
+        for minute, idx, fraction, lng in ((15, 0, .5, .5), (30, 1, 0, 1),
+                                           (45, 1, .5, 51), (60, 1, 1, 101)):
+            now = start + timedelta(minutes=minute)
+            updated, done = PresenceFSM.advance_commute(presence, now_utc=now)
+            projected = updated.transit
+            assert projected["active_leg_mode"] == plan.legs[idx].mode
+            assert projected["active_leg_label"] == plan.legs[idx].label
+            assert projected["active_leg_index"] == idx
+            assert projected["active_leg_progress"] == fraction
+            assert projected["active_leg_position"] == {"x": lng, "y": 0}
+            assert updated.current_lng == lng and done == (minute == 60)
+        transit["legs"][1]["waypoints"] = []
+        updated, _ = PresenceFSM.advance_commute(presence, now_utc=start + timedelta(minutes=45))
+        assert updated.transit["active_leg_position"] is None
+
     def test_china_mainland_detection(self) -> None:
         self.assertTrue(is_in_china_mainland(39.9042, 116.4074))   # Beijing
         self.assertTrue(is_in_china_mainland(31.2304, 121.4737))   # Shanghai

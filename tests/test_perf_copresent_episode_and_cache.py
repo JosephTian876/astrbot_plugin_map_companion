@@ -377,6 +377,11 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
                 self.assertIn("transit_progress", delta)
                 self.assertEqual(delta["transit_progress"]["journey_id"],
                                  svc.storage.get_presence(world.role_id).transit["journey_id"])
+                from core.transit_leg import LEG_FIELDS
+                for field in LEG_FIELDS:
+                    self.assertIn(field, delta["transit_progress"])
+                    self.assertEqual(delta["transit_progress"][field],
+                                     svc.storage.get_presence(world.role_id).transit[field])
                 self.assertNotIn("scene_snapshot", delta)
                 self.assertLess(len(json.dumps(delta, ensure_ascii=False).encode("utf-8")), 2048)
                 sse_events = svc.poll_sse_events(since_seq=before_seq, scope="private").get("events") or []

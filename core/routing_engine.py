@@ -32,6 +32,7 @@ from typing import Any
 from urllib.parse import quote
 
 from . import diagnostics
+from .transit_leg import project_active_leg
 from .coord_transform import (
     compute_cumulative_ratios,
     gcj02_to_wgs84,
@@ -482,9 +483,10 @@ class RoutePlan:
             else:
                 journey_progress_label = f"预计 {RoutingEngine.format_duration_zh(eta_minutes)}抵达"
             route_estimate_label = f"路线预估 {RoutingEngine.format_duration_zh(self.duration_min)}"
-        initial_phase = "boarding" if self.mode == "flight" else "en_route"
-        initial_phase_label = "登机起飞" if self.mode == "flight" else "出发中"
-        return {
+        phase_mode = self.legs[0].mode if self.legs else self.mode
+        initial_phase = "boarding" if phase_mode == "flight" else "en_route"
+        initial_phase_label = "登机起飞" if phase_mode == "flight" else "出发中"
+        transit = {
             "edge_id": self.edge_id,
             "mode": self.mode,
             "mode_label": self.mode_label,
@@ -522,6 +524,8 @@ class RoutePlan:
             "speed_multiplier": mult,
             "source": self.source,
         }
+        project_active_leg(transit, 0.0)
+        return transit
 
 
 def _extract_weather_code_temp(
