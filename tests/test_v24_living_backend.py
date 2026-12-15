@@ -1114,10 +1114,15 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
             )
             self.assertFalse(r_dup["moved"])
 
-            # 3. Study schedule -> moves into study room
+            # 3. A schedule alone cannot confirm waking. The same schedule must
+            # move into the study once the companion confirms that sleep ended.
+            study = {"room_category": "study", "active_schedule": "看书学习写日记", "schedule_slot_id": "s2"}
+            unconfirmed = await self.svc.sync_living_routine(force=True, snapshot_override=study)
+            self.assertFalse(unconfirmed["moved"])
+            self.assertEqual(unconfirmed["status"], "sleeping")
             r_study = await self.svc.sync_living_routine(
                 force=True,
-                snapshot_override={"room_category": "study", "active_schedule": "看书学习写日记", "schedule_slot_id": "s2"},
+                snapshot_override={**study, "is_sleeping": False, "sleep_confirmed": True},
             )
             self.assertTrue(r_study["moved"])
             self.assertIn("书", r_study["room_name"])
@@ -1161,7 +1166,8 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
             self.svc.living_routine._manual_override_until.clear()
             r_cop = await self.svc.sync_living_routine(
                 force=True,
-                snapshot_override={"room_category": "kitchen", "active_schedule": "去厨房做饭", "schedule_slot_id": "s6"},
+                snapshot_override={"room_category": "kitchen", "active_schedule": "去厨房做饭", "schedule_slot_id": "s6",
+                                   "is_sleeping": False, "sleep_confirmed": True},
             )
             self.assertFalse(r_cop["moved"])
 
