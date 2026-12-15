@@ -8,7 +8,7 @@ import zipfile
 
 import pytest
 
-from core.expansion_hub import ExpansionPackHub, GEOCODER_PACK_ID
+from core.expansion_hub import GEOCODER_PACK_ID, ExpansionPackHub
 
 PACK = GEOCODER_PACK_ID
 
@@ -96,16 +96,19 @@ async def test_shutdown_waits_for_worker_pause(tmp_path, monkeypatch):
 
 def test_malformed_range_never_contaminates_partial(tmp_path, monkeypatch):
     hub = ExpansionPackHub(data_dir=tmp_path)
-    partial = hub._part_path(PACK)
     content = archive()
+    partial = hub._part_path(PACK, hashlib.sha256(content).hexdigest())
     partial.write_bytes(content[:14])
 
     class Response(io.BytesIO):
         status = 206
-        headers = {
-            "Content-Length": str(len(content) - 14),
-            "Content-Range": f"bytes 0-{len(content) - 1}/{len(content)}",
-        }
+
+        def __init__(self, body):
+            super().__init__(body)
+            self.headers = {
+                "Content-Length": str(len(content) - 14),
+                "Content-Range": f"bytes 0-{len(content) - 1}/{len(content)}",
+            }
 
     class Source:
         def open(self, *args, **kwargs):
@@ -121,3 +124,68 @@ def test_malformed_range_never_contaminates_partial(tmp_path, monkeypatch):
         )
     assert partial.read_bytes() == content[:14]
     assert not hub._pack_dir(PACK).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["queued", "paused", "error"])
+async def test_cancel_only_removes_the_registered_digest(tmp_path, monkeypatch, end):
+    hub = ExpansionPackHub(data_dir=tmp_path)
+    old = hub._part_path(PACK, "a" * 64)
+    selected = hub._part_path(PACK, "b" * 64)
+    legacy = hub.downloads_dir / f"{PACK}.zip.part"
+    for part in (old, selected, legacy):
+        part.write_bytes(part.name.encode())
+
+    def finish(*args, **kwargs):
+        if end == "error":
+            raise ValueError("offline")
+        return {"state": "paused"}
+
+    monkeypatch.setattr(hub, "download_pack_sync", finish)
+    await hub.start_download(PACK, expected_sha256="a" * 64)
+    await hub._job_controls[PACK]["task"]
+    result = await hub.start_download(PACK, expected_sha256="B" * 64)
+    assert result["job"]["downloaded_bytes"] == selected.stat().st_size
+    task = hub._job_controls[PACK]["task"]
+    if end == "queued":
+        assert hub.cancel_download(PACK)["pending"]
+        await task
+    else:
+        await task
+        assert hub._jobs[PACK]["state"] == end
+        assert hub.cancel_download(PACK)["cancelled"]
+    assert hub._jobs[PACK]["state"] == "cancelled"
+    assert not selected.exists()
+    for part in (old, legacy):
+        assert part.read_bytes() == part.name.encode()
+
+
+@pytest.mark.asyncio
+async def test_bad_digest_cannot_publish_a_download_job(tmp_path, monkeypatch):
+    hub = ExpansionPackHub(data_dir=tmp_path)
+    monkeypatch.setattr(hub, "_validate_download_url", lambda url, **kwargs: url)
+    monkeypatch.setattr(hub, "download_pack_sync", lambda *a, **k: {"state": "error"})
+    try:
+        for opts in ({"expected_sha256": "bad"}, {"source_url": "http://127.0.0.1/file"}):
+            with pytest.raises(ValueError, match="sha256_required"):
+                await hub.start_download(PACK, **opts)
+            assert not hub._jobs
+            assert not hub._job_controls
+    finally:
+        await hub.close()
+
+
+def test_manual_import_keeps_caches_and_the_source_file(tmp_path):
+    hub = ExpansionPackHub(data_dir=tmp_path)
+    payload = archive()
+    other = hub._part_path(PACK)
+    legacy = hub.downloads_dir / f"{PACK}.zip.part"
+    same = hub._part_path(PACK, hashlib.sha256(payload).hexdigest())
+    other.write_bytes(b"older")
+    legacy.write_bytes(b"unknown")
+    same.write_bytes(payload)
+    assert hub.import_pack_zip(PACK, payload)["ok"]
+    assert hub.import_pack_file(PACK, same)["ok"]
+    assert other.read_bytes() == b"older"
+    assert legacy.read_bytes() == b"unknown"
+    assert same.read_bytes() == payload

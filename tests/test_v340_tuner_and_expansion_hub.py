@@ -366,7 +366,7 @@ def test_expansion_hub_http_range_resume_on_part_file() -> None:
             hub = ExpansionPackHub(data_dir=td)
             # Pre-seed half-downloaded .zip.part to test RFC 7233 HTTP 206 Range resume!
             half = len(payload) // 2
-            part_file = Path(td) / "packs" / ".downloads" / "pack_offline_geocoder_routing_v1.zip.part"
+            part_file = hub._part_path("pack_offline_geocoder_routing_v1", expected_sha)
             part_file.write_bytes(payload[:half])
 
             url = f"http://127.0.0.1:{srv.server_address[1]}/pack_offline_geocoder_routing_v1.zip"

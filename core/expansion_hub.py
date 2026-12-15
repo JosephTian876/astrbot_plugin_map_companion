@@ -330,9 +330,23 @@ class ExpansionPackHub:
             raise ValueError("拓展包路径越界")
         return target
 
-    def _part_path(self, pack_id: str) -> Path:
+    def _part_path(self, pack_id: str, sha: str = "") -> Path:
         clean = validate_pack_id(pack_id)
-        return (self.downloads_dir / f"{clean}.zip.part").resolve()
+        digest = sha or PACK_CATALOG_BY_ID[clean].expected_sha256
+        if not re.fullmatch(r"[0-9a-f]{64}", digest or ""):
+            raise ValueError("缺少暂存包版本信息。")
+        # A digest identifies the same archive across approved mirrors. Legacy
+        # files without a digest stay untouched, including on a manual import.
+        path = self.downloads_dir / f"{clean}.{digest}.zip.part"
+        if path.resolve() != path or path.is_symlink():
+            raise ValueError("拓展包暂存路径异常，已保留原文件。")
+        return path
+
+    def _partial_size(self, pack_id: str, sha: str = "") -> int:
+        try:
+            return self._part_path(pack_id, sha).stat().st_size
+        except (FileNotFoundError, ValueError):
+            return 0
 
     def _read_pack_meta(self, pack_id: str) -> dict[str, Any] | None:
         pdir = self._pack_dir(pack_id)
@@ -427,9 +441,8 @@ class ExpansionPackHub:
         for spec in EXPANSION_PACK_CATALOG:
             item = spec.to_catalog_dict()
             meta = self._read_pack_meta(spec.pack_id)
-            part = self._part_path(spec.pack_id)
-            part_bytes = part.stat().st_size if part.is_file() else 0
             job = jobs_snapshot.get(spec.pack_id)
+            part_bytes = self._partial_size(spec.pack_id, (job or {}).get("sha256", ""))
 
             installed = meta is not None
             if installed:
@@ -450,7 +463,7 @@ class ExpansionPackHub:
                     "installed_size_bytes": sz,
                     "installed_file_count": int((meta or {}).get("file_count") or 0),
                     "partial_bytes": part_bytes,
-                    "can_resume": part_bytes > 0 and not installed,
+                    "can_resume": part_bytes > 0 and (not job or job["state"] in ("paused", "error")),
                     "job": job,
                     "resolved_tiers": [
                         {"tier": source["tier"], "label": source["label"], "uses_proxy": bool(source["proxy"])}
@@ -625,13 +638,6 @@ class ExpansionPackHub:
             if swapped_old:
                 shutil.rmtree(backup_dir, ignore_errors=True)
 
-            # Clean up any leftover .zip.part
-            part = self._part_path(clean_id)
-            if part.is_file():
-                try:
-                    part.unlink()
-                except OSError:
-                    pass
             return meta
         except Exception:
             shutil.rmtree(staging_dir, ignore_errors=True)
@@ -704,6 +710,22 @@ class ExpansionPackHub:
             raise ValueError(f"非法的拓展包下载地址：{url!r}")
         return validate_public_http_url(clean, label="拓展包下载地址", allow_private=allow_private)
 
+    @staticmethod
+    def _download_digest(pack_id: str, source_url: str, sha: str) -> str:
+        digest = str(sha or "").strip().lower()
+        if not digest and not source_url:
+            digest = PACK_CATALOG_BY_ID[pack_id].expected_sha256
+        if not re.fullmatch(r"[0-9a-f]{64}", digest or ""):
+            raise ValueError("在线下载扩展包必须提供有效的 SHA-256 校验值（sha256_required_for_online_download）。")
+        return digest
+
+    @staticmethod
+    def _remove_published_partial(part_path: Path) -> None:
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError as exc:
+            diagnostics.logger.warning("Verified expansion copy retained: %s", type(exc).__name__)
+
     @_single_writer
     def download_pack_sync(
         self,
@@ -721,19 +743,13 @@ class ExpansionPackHub:
         if custom_src:
             # Validate custom source_url eagerly BEFORE mutating state or contacting network
             self._validate_download_url(custom_src, allow_private=allow_private_urls)
-        spec = PACK_CATALOG_BY_ID.get(clean_id)
-        eff_sha = str(expected_sha256 or "").strip().lower()
-        if not eff_sha and not custom_src and spec is not None:
-            eff_sha = str(spec.expected_sha256 or "").strip().lower()
-        if not re.fullmatch(r"[0-9a-f]{64}", eff_sha):
-            raise ValueError("在线下载扩展包必须提供有效的 SHA-256 校验值（sha256_required_for_online_download）。")
-        expected_sha256 = eff_sha
-        tiers = self.resolve_source_tiers(clean_id, custom_url=source_url)
+        expected_sha256 = self._download_digest(clean_id, custom_src, expected_sha256)
+        tiers = self.resolve_source_tiers(clean_id, custom_url=custom_src)
         candidates = [t for t in tiers if t.get("url")]
         if not candidates:
             raise RuntimeError("当前无可用的在线下载源，请直接拖入离线 .zip 文件完成安装。")
 
-        part_path = self._part_path(clean_id)
+        part_path = self._part_path(clean_id, expected_sha256)
         part_path.parent.mkdir(parents=True, exist_ok=True)
         last_error = ""
 
@@ -753,6 +769,7 @@ class ExpansionPackHub:
                 self._jobs[clean_id] = {
                     "pack_id": clean_id,
                     "state": "downloading",
+                    "sha256": expected_sha256,
                     "source_tier": tier["tier"],
                     "source_label": tier["label"],
                     "downloaded_bytes": existing,
@@ -842,6 +859,7 @@ class ExpansionPackHub:
                     source_tier=tier["tier"],
                     filename=f"{clean_id}.zip",
                 )
+                self._remove_published_partial(part_path)
                 with self._lock:
                     self._jobs[clean_id].update(
                         {
@@ -867,6 +885,7 @@ class ExpansionPackHub:
                         source_tier=tier["tier"],
                         filename=f"{clean_id}.zip",
                     )
+                    self._remove_published_partial(part_path)
                     with self._lock:
                         self._jobs[clean_id]["state"] = "installed"
                     return {"ok": True, "state": "installed", "pack": meta, "capabilities": self.get_capabilities()}
@@ -880,6 +899,7 @@ class ExpansionPackHub:
             self._jobs[clean_id] = {
                 "pack_id": clean_id,
                 "state": "error",
+                "sha256": expected_sha256,
                 "error": last_error or "所有在线下载源均不可达，可切换手动拖入 .zip 离线安装。",
                 "updated_at": time.time(),
             }
@@ -897,6 +917,7 @@ class ExpansionPackHub:
         if str(source_url or "").strip():
             # Reject invalid custom URLs before publication, without resolving DNS on the loop.
             await asyncio.to_thread(self._validate_download_url, source_url, allow_private=False)
+        digest = self._download_digest(clean_id, str(source_url or "").strip(), expected_sha256)
         pause_ev = threading.Event()
         cancel_ev = threading.Event()
         with self._lock:
@@ -910,16 +931,15 @@ class ExpansionPackHub:
             self._jobs[clean_id] = {
                 "pack_id": clean_id,
                 "state": "queued",
-                "downloaded_bytes": self._part_path(clean_id).stat().st_size
-                if self._part_path(clean_id).is_file()
-                else 0,
+                "sha256": digest,
+                "downloaded_bytes": self._partial_size(clean_id, digest),
                 "total_bytes": 0,
                 "percent": 0.0,
                 "error": "",
                 "updated_at": time.time(),
             }
             task = asyncio.create_task(self._run_download(
-                clean_id, source_url=source_url, expected_sha256=expected_sha256,
+                clean_id, source_url=source_url, expected_sha256=digest,
                 pause_event=pause_ev, cancel_event=cancel_ev,
             ))
             self._job_controls[clean_id] = {"pause": pause_ev, "cancel": cancel_ev, "task": task}
@@ -943,9 +963,10 @@ class ExpansionPackHub:
         finally:
             if state != "installed" and options["cancel_event"].is_set():
                 try:
-                    await asyncio.to_thread(self._part_path(pack_id).unlink, missing_ok=True)
+                    part = self._part_path(pack_id, options["expected_sha256"])
+                    await asyncio.to_thread(part.unlink, missing_ok=True)
                     state = "cancelled"
-                except OSError:
+                except (ValueError, OSError):
                     state = "error"
             with self._lock:
                 self._jobs[pack_id].update(
@@ -959,6 +980,12 @@ class ExpansionPackHub:
         with self._lock:
             ctrl = self._job_controls.get(clean)
             job = self._jobs.get(clean, {})
+            if not ctrl and action == "cancel" and job.get("state") in ("paused", "error"):
+                if clean in self._writers:
+                    raise ValueError("拓展包还在处理，请稍后重试。")
+                if job.get("sha256"):
+                    self._part_path(clean, job["sha256"]).unlink(missing_ok=True)
+                job.update(state="cancelled", updated_at=time.time())
             if ctrl and not ctrl.get("publishing"):
                 ctrl[action].set()
                 job["state"] = "cancelling" if ctrl["cancel"].is_set() else "pausing"
