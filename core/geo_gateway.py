@@ -585,6 +585,7 @@ class GeoGateway:
         self.storage = storage
         self.config = dict(config)
         self._search_revision = 0
+        self._probes_stopped = False
         self._nominatim_gate = threading.Lock()
         self._next_nominatim = 0.0
         self._proxy_probe_cache: tuple[object, str, float, bool] | None = None
@@ -683,6 +684,8 @@ class GeoGateway:
 
     # ------------------------------------------------------------ Proxy Probe
     def _probe_target(self) -> str:
+        if self._probes_stopped:
+            return ""
         proxy_url = self._effective_proxy_url()
         if not proxy_url:
             env_proxy, mode = resolve_effective_proxy(
@@ -738,8 +741,41 @@ class GeoGateway:
                     done.exception()
 
             task.add_done_callback(finished)
-        reachable = await asyncio.shield(task)
+        try:
+            reachable = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled() and not asyncio.current_task().cancelling():
+                return False
+            raise
         return reachable and key[1] == self._search_revision and key[2] == self._probe_target()
+
+    def resume_probes(self) -> None:
+        self._probes_stopped = False
+
+    async def shutdown_probes(self) -> None:
+        """Invalidate pending results before draining workers on their owning loop."""
+        self._probes_stopped = True
+        self._invalidate_search()
+        self._probe_lock = threading.Lock()
+        self._proxy_probe_cache = None
+        current = asyncio.get_running_loop()
+        local = []
+        for (loop, _, _), task in self._probe_tasks.copy().items():
+            if loop is current:
+                local.append(task)
+            elif not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(task.cancel)
+                except RuntimeError:
+                    if not loop.is_closed():
+                        raise
+        if local:
+            # System DNS can outlive its caller. A detached worker cannot publish
+            # results across the lock generation or touch plugin storage.
+            _, pending = await asyncio.wait(local, timeout=2.0)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*local, return_exceptions=True)
 
     # ------------------------------------------------------- 4-Tier Status
     def get_quota_status(self) -> dict[str, Any]:

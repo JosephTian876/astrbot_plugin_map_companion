@@ -495,6 +495,32 @@ class TestGoogleEarthStylesAndChineseSearch(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await self.gw.probe_proxy())
             self.assertEqual(len(calls), 2)
 
+    async def test_shutdown_drains_proxy_and_rejects_late_success(self) -> None:
+        loop = asyncio.get_running_loop()
+        started, release = asyncio.Event(), threading.Event()
+
+        def probe(*args, **kwargs):
+            loop.call_soon_threadsafe(started.set)
+            return release.wait(3)
+
+        self.gw.update_config({"proxy_url": "http://slow.example:8080"})
+        with patch("core.geo_gateway.probe_proxy_tcp_sync", side_effect=probe) as worker:
+            waiter = asyncio.create_task(self.gw.probe_proxy())
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                draining = asyncio.create_task(self.gw.shutdown_probes())
+                await asyncio.sleep(0)
+                self.assertFalse(await self.gw.probe_proxy())
+            finally:
+                release.set()
+            await draining
+            self.assertFalse(await waiter)
+            self.assertFalse(self.gw._probe_tasks)
+            self.assertIsNone(self.gw._proxy_probe_cache)
+            self.gw.resume_probes()
+            self.assertTrue(await self.gw.probe_proxy())
+            self.assertEqual(worker.call_count, 2)
+
     async def test_coordinate_parsing_chinese_nominatim_and_search_cache(self) -> None:
         # Decimal & DMS coordinate parsing
         c_dec = parse_coordinate_query("47.3769, 8.5417")

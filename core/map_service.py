@@ -831,6 +831,7 @@ class MapCompanionService(
         if self._bg_task is not None and not self._bg_task.done():
             return
         self._stopped = False
+        self.geo_gateway.resume_probes()
 
         async def _runner() -> None:
             while not self._stopped:
@@ -865,6 +866,7 @@ class MapCompanionService(
             except Exception:
                 pass
         self.sse_hub.close_all()
+        await self.geo_gateway.shutdown_probes()
         self.geo_gateway.offline_geocoder.close()
         await self.geo_gateway.shutdown_prefetch()
         await self.offline_packs.close()
