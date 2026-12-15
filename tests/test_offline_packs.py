@@ -29,7 +29,6 @@ from aiohttp import web
 from bridges.web_server import MapWebServer
 from core.map_service import MapCompanionService
 from core.offline_packs import (
-    MBTilesReader,
     OfflinePackManager,
     PMTilesReader,
     assert_offline_source_allowed,
@@ -267,6 +266,103 @@ def test_offline_maplibre_style_all_5_themes_and_3d_buildings():
 # ---------------------------------------------------------------------------
 # 5. End-to-End HTTP Server Tests: MBTiles, PMTiles Range 206, Download, Cancel, Mount/Unmount, Settings
 # ---------------------------------------------------------------------------
+
+def test_custom_directory_never_takes_ownership_of_existing_archives(tmp_path: Path):
+
+    manager = OfflinePackManager(plugin_root=REPO_ROOT, data_dir=tmp_path, storage=None, config={})
+    folder = tmp_path / "existing"
+    source = _create_sample_mbtiles(folder / "personal.mbtiles", tiles={(0, 0, 0): b"one"})
+    probe = folder / ".mc_write_probe"
+    probe.write_bytes(b"reserved")
+    original = source.read_bytes()
+    manager.update_settings({"offline_packs_dir": str(folder)})
+    assert probe.read_bytes() == b"reserved"
+    detected, = manager.list_installed_packs()
+    assert not detected["managed"]
+    mounted = manager.mount_local_pack(str(source))
+    assert len(manager.list_installed_packs()) == 1
+    assert manager.delete_or_unmount_pack(mounted["pack_id"])["file_preserved"]
+    assert not manager.list_installed_packs()
+    assert source.read_bytes() == original
+
+
+def test_directory_switch_and_external_replacement_bypass_no_ownership_checks(tmp_path: Path):
+    from unittest.mock import patch
+    from core.storage import MapStorage
+
+    storage = MapStorage(tmp_path / "world.sqlite3")
+    options = dict(plugin_root=REPO_ROOT, data_dir=tmp_path, storage=storage, config={})
+    manager = OfflinePackManager(**options)
+    try:
+        first, second = tmp_path / "first", tmp_path / "second"
+        target = first / "same.mbtiles"
+        stage = _create_sample_mbtiles(first / "stage.part", tiles={(0, 0, 0): b"one"})
+        _create_sample_mbtiles(second / "same.mbtiles", tiles={(0, 0, 0): b"two"})
+        manager.update_settings({"offline_packs_dir": str(first)})
+        manager._publish_pack(stage, target)
+        manager = OfflinePackManager(**options)
+        row, = manager.list_installed_packs()
+        assert row["managed"]
+        with patch.object(manager, "_inspect_uncached", side_effect=AssertionError):
+            for _ in range(12):
+                assert manager.get_tile("same", 0, 0, 0)[0] == b"one"
+                assert manager.list_installed_packs() == [row]
+        manager.update_settings({"offline_packs_dir": str(second)})
+        assert manager.get_tile("same", 0, 0, 0)[0] == b"two"
+        assert manager.list_installed_packs()[0]["content_version"] != row["content_version"]
+        manager.update_settings({"offline_packs_dir": str(first)})
+        copy = _create_sample_mbtiles(first / "copy.part", tiles={(0, 0, 0): b"three"})
+        with pytest.raises(FileExistsError):
+            manager._publish_pack(copy, target)
+        copy.replace(target)
+        original = target.read_bytes()
+        assert manager.delete_or_unmount_pack("same")["file_preserved"]
+        assert target.read_bytes() == original
+    finally:
+        storage.close()
+
+
+@pytest.mark.asyncio
+async def test_region_download_resumes_only_matching_source_and_never_implies_routes(tmp_path: Path, monkeypatch):
+    from core.storage import MapStorage
+
+    storage = MapStorage(tmp_path / "world.sqlite3")
+    options = dict(plugin_root=REPO_ROOT, data_dir=tmp_path, storage=storage, config={}, allow_localhost_download=True)
+    manager = OfflinePackManager(**options)
+    request = dict(tier="city_light", city_id="same", bbox=[10, 10, 11, 11], min_zoom=0, max_zoom=1,
+                   source_url="http://127.0.0.1:12344/mock/{z}/{x}/{y}")
+    calls = []
+
+    async def fetch(url, **kwargs):
+        calls.append(url)
+        return (500, b"", "") if 2 <= len(calls) <= 4 else (200, b"data", "application/x-protobuf")
+
+    monkeypatch.setattr("core.offline_packs.http_get_bytes", fetch)
+    try:
+        with pytest.raises(ValueError):
+            manager.start_download({**request, "include_cached_routes": "false"})
+        task = manager.start_download(request)
+        await manager._tasks[task["job_id"]]
+        assert manager._jobs[task["job_id"]]["status"] == "failed"
+        assert not manager.list_installed_packs()
+        manager = OfflinePackManager(**options)
+        initial = len(calls)
+        next_job = manager.start_download(request)
+        await manager._tasks[next_job["job_id"]]
+        assert len(calls) - initial == 1
+        assert manager._jobs[next_job["job_id"]]["status"] == "completed"
+        changed = manager.start_download({**request, "bbox": [30, 30, 31, 31]})
+        assert changed["fingerprint"] != task["fingerprint"]
+        await manager._tasks[changed["job_id"]]
+        for pack in manager.list_installed_packs():
+            db = sqlite3.connect(pack["file_path"])
+            try:
+                assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='cached_routes'").fetchone()
+            finally:
+                db.close()
+    finally:
+        storage.close()
+
 
 def test_offline_packs_http_api_end_to_end():
     asyncio.run(_run_offline_packs_http_api_end_to_end())

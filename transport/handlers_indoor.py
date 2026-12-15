@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 from typing import Any
 
 from .http_core import (
@@ -22,11 +21,9 @@ from .http_core import (
     RouterContext,
     binary,
     body_call,
-    cached_binary,
     empty,
     err,
     file_result,
-    json_error_bytes,
     json_result,
     ok,
     route_handler,
@@ -303,7 +300,8 @@ route_handler("companion_room_hint")(
 async def h_offline_packs_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         return ok(
-            ctx.service.get_offline_packs_status(
+            await asyncio.to_thread(
+                ctx.service.get_offline_packs_status,
                 role_id=req.q("role_id") or None,
                 world_id=req.q("world_id") or None,
             )
@@ -322,7 +320,7 @@ async def h_offline_cities_search(ctx: RouterContext, req: NeutralRequest) -> Ht
         role_id = req.q("role_id") or None
         world_id = req.q("world_id") or None
     svc = ctx.service
-    world_cities = svc._collect_active_world_cities(role_id=role_id, world_id=world_id)
+    world_cities = await asyncio.to_thread(svc._collect_active_world_cities, role_id=role_id, world_id=world_id)
     cities = await svc.offline_packs.search_cities_async(query, geo_gateway=svc.geo_gateway, world_cities=world_cities)
     return ok({"cities": cities})
 
@@ -331,6 +329,9 @@ async def h_offline_cities_search(ctx: RouterContext, req: NeutralRequest) -> Ht
 async def h_offline_packs_download(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
+        allow_routes = payload.get("include_cached_routes") is True
+        if allow_routes and (payload.get("scope") == "group" or not payload.get("role_id") or not payload.get("world_id")):
+            raise ValueError("附带路线前请在私有地图中选定角色和世界。")
         return ok(ctx.service.offline_packs.start_download(payload))
     except PermissionError as exc:
         return err(str(exc), 403)
@@ -362,7 +363,7 @@ async def h_offline_packs_mount(ctx: RouterContext, req: NeutralRequest) -> Http
                 return err("安全限制：仅允许从本机回环地址挂载服务器本地离线地图文件。", 403)
         payload = await req.json()
         file_path = str(payload.get("path") or payload.get("file_path") or "").strip()
-        return ok(ctx.service.offline_packs.mount_local_pack(file_path, name=payload.get("name")))
+        return ok(await asyncio.to_thread(ctx.service.offline_packs.mount_local_pack, file_path, name=payload.get("name")))
     except FileNotFoundError as exc:
         return err(str(exc), 404)
     except ValueError as exc:
@@ -385,7 +386,7 @@ async def h_offline_packs_delete(ctx: RouterContext, req: NeutralRequest) -> Htt
             if not pack_id:
                 payload = await req.json()
                 pack_id = str(payload.get("pack_id") or "").strip()
-        return ok(ctx.service.offline_packs.delete_or_unmount_pack(pack_id))
+        return ok(await asyncio.to_thread(ctx.service.offline_packs.delete_or_unmount_pack, pack_id))
     except FileNotFoundError as exc:
         return err(str(exc), 404)
     except PermissionError as exc:
@@ -403,7 +404,7 @@ async def h_offline_settings(ctx: RouterContext, req: NeutralRequest) -> HttpRes
             if not is_strict_loopback_request(req.remote, req.host, req.headers):
                 return err("安全限制：仅允许从本机回环地址修改离线地图目录设置。", 403)
         payload = await req.json()
-        return ok(ctx.service.offline_packs.update_settings(payload))
+        return ok(await asyncio.to_thread(ctx.service.offline_packs.update_settings, payload))
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
@@ -427,7 +428,9 @@ async def h_offline_style(ctx: RouterContext, req: NeutralRequest) -> HttpResult
     else:
         bridge = (req.q("bridge") or "") in TRUTHY
         tile_base = "mcbridge://" if bridge else standalone_tile_base(req)
-    return json_result(ctx.service.offline_packs.build_offline_maplibre_style(theme_id=theme, tile_base_url=tile_base))
+    return json_result(await asyncio.to_thread(
+        ctx.service.offline_packs.build_offline_maplibre_style, theme_id=theme, tile_base_url=tile_base,
+    ))
 
 
 def _tile_xyz(req: NeutralRequest) -> tuple[int, int, int]:
@@ -442,15 +445,17 @@ async def h_offline_tile(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     except ValueError:
         return err("Invalid tile coordinates", 400)
     try:
-        payload, content_type, is_gzip = ctx.service.offline_packs.get_tile(pack_id, z, x, y)
-        headers = {"Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff"}
+        payload, content_type, is_gzip = await asyncio.to_thread(ctx.service.offline_packs.get_tile, pack_id, z, x, y, req.q("v") or "")
+        versioned = req.q("v") or pack_id.startswith("mount_")
+        policy = "private, max-age=604800" if versioned else "private, no-cache"
+        headers = {"Cache-Control": policy, "X-Content-Type-Options": "nosniff"}
         if is_gzip:
             headers["Content-Encoding"] = "gzip"
         return binary(payload, content_type, headers=headers)
     except FileNotFoundError:
         if req.is_dashboard:
             return binary(b"", "application/x-protobuf", 204)
-        return empty(204, headers={"Cache-Control": "public, max-age=3600"})
+        return empty(204, headers={"Cache-Control": "no-store"})
     except Exception as exc:
         return err(f"Offline tile read failed: {exc}", 500)
 
@@ -463,7 +468,7 @@ async def h_offline_tile_b64(ctx: RouterContext, req: NeutralRequest) -> HttpRes
     except ValueError:
         return err("Invalid tile coordinates", 400)
     try:
-        payload, content_type, is_gzip = ctx.service.offline_packs.get_tile(pack_id, z, x, y)
+        payload, content_type, is_gzip = await asyncio.to_thread(ctx.service.offline_packs.get_tile, pack_id, z, x, y, req.q("v") or "")
         return ok(
             {
                 "content_type": content_type,
@@ -484,7 +489,7 @@ async def h_offline_dem_tile(ctx: RouterContext, req: NeutralRequest) -> HttpRes
     except ValueError:
         return err("Invalid DEM tile coordinates", 400)
     try:
-        hit = ctx.service.offline_packs.get_dem_tile(z, x, y)
+        hit = await asyncio.to_thread(ctx.service.offline_packs.get_dem_tile, z, x, y)
     except Exception as exc:
         if not req.is_dashboard:
             raise  # legacy standalone did not catch lookup failures
@@ -492,9 +497,9 @@ async def h_offline_dem_tile(ctx: RouterContext, req: NeutralRequest) -> HttpRes
     if hit is None:
         if req.is_dashboard:
             return binary(b"", "image/png", 204)
-        return empty(204, headers={"Cache-Control": "public, max-age=3600"})
+        return empty(204, headers={"Cache-Control": "no-store"})
     payload, ctype = hit
-    return binary(payload, ctype, headers={"Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff"})
+    return binary(payload, ctype, headers={"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"})
 
 
 @route_handler("offline_dem_tile_b64")
@@ -504,7 +509,7 @@ async def h_offline_dem_tile_b64(ctx: RouterContext, req: NeutralRequest) -> Htt
     except ValueError:
         return err("Invalid DEM tile coordinates", 400)
     try:
-        hit = ctx.service.offline_packs.get_dem_tile(z, x, y)
+        hit = await asyncio.to_thread(ctx.service.offline_packs.get_dem_tile, z, x, y)
     except Exception as exc:
         if not req.is_dashboard:
             raise  # legacy standalone did not catch lookup failures
@@ -518,7 +523,7 @@ async def h_offline_dem_tile_b64(ctx: RouterContext, req: NeutralRequest) -> Htt
 @route_handler("offline_pmtiles")
 async def h_offline_pmtiles(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        fpath = ctx.service.offline_packs.get_pmtiles_file(req.param("pack_id"))
+        fpath = await asyncio.to_thread(ctx.service.offline_packs.get_pmtiles_file, req.param("pack_id"))
     except FileNotFoundError as exc:
         return err(str(exc), 404)
     except ValueError as exc:

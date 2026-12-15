@@ -25,8 +25,9 @@ import re
 import sqlite3
 import struct
 import threading
+import tempfile
+import uuid
 import time
-import zlib
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -1153,13 +1154,19 @@ class OfflinePackManager:
             saved_fb = config.get("offline_auto_fallback", True)
         self.offline_auto_fallback: bool = bool(saved_fb)
 
+        self._catalog_lock = threading.RLock()
+        self._inspections = {}
+        self._owned = self._load_setting("offline_owned_v1") or {}
+        self._partials = self._load_setting("offline_partial_v1") or {}
+        self._hidden = set(self._load_setting("offline_hidden_v1") or ())
         self._mounted: dict[str, dict[str, Any]] = {}
         self._load_mounted_registry()
 
     def _load_setting(self, key: str) -> Any:
-        if self.storage is not None and hasattr(self.storage, "load_setting"):
+        getter = getattr(self.storage, "get_setting", None) or getattr(self.storage, "load_setting", None)
+        if getter:
             try:
-                return self.storage.load_setting(key)
+                return getter(key)
             except Exception:
                 return None
         return None
@@ -1169,7 +1176,7 @@ class OfflinePackManager:
             try:
                 self.storage.save_setting(key, value)
             except Exception as exc:
-                diagnostics.logger.warning("Failed to persist offline setting %s: %s", key, type(exc).__name__)
+                raise RuntimeError("离线地图登记失败，原文件已保留。") from exc
 
     def _resolve_storage_dir(self, raw_dir: str) -> Path:
         if raw_dir:
@@ -1295,11 +1302,40 @@ class OfflinePackManager:
     # ----------------------------------------------------- Pack Inspection
     @staticmethod
     def _pack_id_for_path(file_path: Path, prefix: str = "pack") -> str:
-        digest = hashlib.blake2b(str(file_path.resolve()).encode("utf-8"), digest_size=6).hexdigest()
+        stamp = (str(file_path.resolve()), OfflinePackManager._file_identity(file_path))
+        digest = hashlib.blake2b(repr(stamp).encode(), digest_size=8).hexdigest()
         slug = re.sub(r"[^a-z0-9_-]+", "_", file_path.stem.lower()).strip("_")[:28] or "map"
         return f"{prefix}_{slug}_{digest}"
 
-    def _inspect_pack_file(
+    @staticmethod
+    def _file_identity(path: Path) -> list[int]:
+        info = path.stat()
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+    def _owns(self, path: Path) -> bool:
+        return (path.parent == self.storage_dir and path.resolve() == path
+                and not path.is_symlink() and self._owned.get(str(path)) == self._file_identity(path))
+
+    def _invalidate_catalog(self) -> None:
+        self._inspections.clear()
+        self._mbtiles_readers.clear()
+        self._pmtiles_readers.clear()
+
+    def _inspect_pack_file(self, file_path, *, pack_id, managed, display_name=None):
+        identity = self._file_identity(file_path)
+        key = (str(file_path), identity, managed, display_name)
+        cached = self._inspections.get(pack_id)
+        if cached and cached[0] == key:
+            return copy.deepcopy(cached[1])
+        self._mbtiles_readers.pop(pack_id, None)
+        self._pmtiles_readers.pop(pack_id, None)
+        self._inspections.pop(pack_id, None)
+        info = self._inspect_uncached(file_path, pack_id=pack_id, managed=managed, display_name=display_name)
+        info["content_version"] = hashlib.blake2s(repr(key[:2]).encode(), digest_size=10).hexdigest()
+        self._inspections[pack_id] = (key, copy.deepcopy(info))
+        return info
+
+    def _inspect_uncached(
         self,
         file_path: Path,
         *,
@@ -1367,10 +1403,15 @@ class OfflinePackManager:
         raise ValueError("仅支持挂载 .pmtiles（v3 规范）或 .mbtiles（SQLite 瓦片包）离线地图文件。")
 
     def list_installed_packs(self) -> list[dict[str, Any]]:
+        with self._catalog_lock:
+            return self._scan_catalog()
+
+    def _scan_catalog(self):
         packs: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
+        mounted = {str(Path(x["file_path"]).resolve()) for x in self._mounted.values()}
 
-        # 1. Scan managed offline_packs directory
+        # Discovery does not confer ownership.
         if self.storage_dir.is_dir():
             for item in sorted(self.storage_dir.iterdir()):
                 if not item.is_file():
@@ -1381,7 +1422,9 @@ class OfflinePackManager:
                 if pid in seen_ids:
                     pid = self._pack_id_for_path(item, "managed")
                 try:
-                    info = self._inspect_pack_file(item, pack_id=pid, managed=True)
+                    if str(item.resolve()) in mounted or str(item.resolve()) in self._hidden:
+                        continue
+                    info = self._inspect_pack_file(item, pack_id=pid, managed=self._owns(item))
                     packs.append(info)
                     seen_ids.add(pid)
                 except Exception as exc:
@@ -1642,14 +1685,15 @@ class OfflinePackManager:
             target_dir = self.default_storage_dir if not raw_dir else Path(os.path.expanduser(raw_dir)).resolve()
             try:
                 target_dir.mkdir(parents=True, exist_ok=True)
-                probe = target_dir / ".mc_write_probe"
-                probe.write_text("ok", encoding="utf-8")
-                probe.unlink(missing_ok=True)
+                with tempfile.NamedTemporaryFile(dir=target_dir, prefix=".mc_probe_") as probe:
+                    probe.write(b"ok")
             except OSError as exc:
                 raise ValueError(f"无法创建或写入离线地图目录 '{target_dir}'：{exc}") from exc
-            self.storage_dir = target_dir
-            self.config["offline_packs_dir"] = str(target_dir) if raw_dir else ""
-            self._save_setting(self.SETTINGS_DIR_KEY, str(target_dir) if raw_dir else "")
+            with self._catalog_lock:
+                self._save_setting(self.SETTINGS_DIR_KEY, str(target_dir) if raw_dir else "")
+                self.storage_dir = target_dir
+                self.config["offline_packs_dir"] = str(target_dir) if raw_dir else ""
+                self._invalidate_catalog()
 
         if "offline_auto_fallback" in payload:
             self.offline_auto_fallback = bool(payload["offline_auto_fallback"])
@@ -1676,6 +1720,8 @@ class OfflinePackManager:
         if ext not in (".pmtiles", ".mbtiles"):
             raise ValueError("不支持的文件格式：仅支持有效的 .pmtiles（v3）或 .mbtiles 离线地图文件。")
 
+        if self._owns(path):
+            return self._inspect_pack_file(path, pack_id=path.stem, managed=True)
         pack_id = self._pack_id_for_path(path, "mount")
         info = self._inspect_pack_file(path, pack_id=pack_id, managed=False, display_name=(name or "").strip() or None)
         self._mounted[pack_id] = {
@@ -1686,6 +1732,7 @@ class OfflinePackManager:
             "mounted_at": time.time(),
         }
         self._save_mounted_registry()
+        self._invalidate_catalog()
         return info
 
     def delete_or_unmount_pack(self, pack_id: str) -> dict[str, Any]:
@@ -1695,10 +1742,13 @@ class OfflinePackManager:
 
         # 1. Externally mounted pack -> UNMOUNT ONLY, NEVER delete host file on disk!
         if clean_id in self._mounted:
-            entry = self._mounted.pop(clean_id)
-            self._save_mounted_registry()
-            self._pmtiles_readers.pop(clean_id, None)
-            self._mbtiles_readers.pop(clean_id, None)
+            entry = self._mounted[clean_id]
+            hidden = self._hidden | {entry["file_path"]}
+            self._save_setting("offline_hidden_v1", sorted(hidden))
+            self._save_setting(self.SETTINGS_MOUNTED_KEY, [v for k, v in self._mounted.items() if k != clean_id])
+            self._hidden = hidden
+            self._mounted.pop(clean_id)
+            self._invalidate_catalog()
             return {
                 "pack_id": clean_id,
                 "deleted": False,
@@ -1713,7 +1763,12 @@ class OfflinePackManager:
         if target is None:
             raise FileNotFoundError(f"未找到离线地图包：{clean_id}")
         if not target.get("managed"):
-            raise PermissionError("安全保护：拒绝删除非托管外部文件。")
+            hidden = self._hidden | {str(Path(target["file_path"]).resolve())}
+            self._save_setting("offline_hidden_v1", sorted(hidden))
+            self._hidden = hidden
+            self._invalidate_catalog()
+            return {"pack_id": clean_id, "deleted": False, "unmounted": True, "file_preserved": True,
+                    "message": "已移出列表，原地图文件已保留。"}
 
         fpath = Path(target["file_path"]).resolve()
         try:
@@ -1721,13 +1776,17 @@ class OfflinePackManager:
         except ValueError as exc:
             raise PermissionError("安全保护：目标文件不在托管离线包目录内。") from exc
 
-        self._pmtiles_readers.pop(clean_id, None)
-        self._mbtiles_readers.pop(clean_id, None)
-        if fpath.is_file():
+        with self._catalog_lock:
+            if not self._owns(fpath):
+                raise PermissionError("地图文件已变更，请重新确认。")
+            remaining = {k: v for k, v in self._owned.items() if k != str(fpath)}
+            self._save_setting("offline_owned_v1", remaining)
+            original = self._owned[str(fpath)]
+            self._owned = remaining
+            self._invalidate_catalog()
+            if fpath.is_symlink() or original != self._file_identity(fpath):
+                raise PermissionError("地图文件已变更，原文件已保留。")
             fpath.unlink()
-        part = fpath.with_suffix(fpath.suffix + ".part")
-        if part.is_file():
-            part.unlink(missing_ok=True)
         return {
             "pack_id": clean_id,
             "deleted": True,
@@ -1737,22 +1796,32 @@ class OfflinePackManager:
         }
 
     # ---------------------------------------------------- Tile & Range Serving
-    def get_tile(self, pack_id: str, z: int, x: int, y: int) -> tuple[bytes, str, bool]:
+    def get_tile(self, pack_id: str, z: int, x: int, y: int, version: str = "") -> tuple[bytes, str, bool]:
         clean_id = str(pack_id or "").strip()
-        reader_pm = self._pmtiles_readers.get(clean_id)
-        reader_mb = self._mbtiles_readers.get(clean_id)
-        if reader_pm is None and reader_mb is None:
+        with self._catalog_lock:
+            cached = self._inspections.get(clean_id)
+            if cached and self._file_identity(Path(cached[0][0])) != cached[0][1]:
+                self._invalidate_catalog()
+                cached = None
+            reader_pm = self._pmtiles_readers.get(clean_id)
+            reader_mb = self._mbtiles_readers.get(clean_id)
+        if not cached or (reader_pm is None and reader_mb is None):
             pack = self._find_pack(clean_id)
             if pack is None:
                 raise FileNotFoundError(f"未找到离线地图包：{clean_id}")
             reader_pm = self._pmtiles_readers.get(clean_id)
             reader_mb = self._mbtiles_readers.get(clean_id)
 
+        if version and self._inspections.get(clean_id, (None, {}))[1].get("content_version") != version:
+            raise FileNotFoundError("离线地图已变更，请刷新。")
         res: tuple[bytes, str, bool] | None = None
         if reader_pm is not None:
             res = reader_pm.get_tile(z, x, y)
         elif reader_mb is not None:
             res = reader_mb.get_tile(z, x, y)
+        with self._catalog_lock:
+            if reader_pm is not self._pmtiles_readers.get(clean_id) or reader_mb is not self._mbtiles_readers.get(clean_id):
+                raise FileNotFoundError("离线地图已切换，请刷新。")
         if res is None:
             raise FileNotFoundError(f"离线包 {clean_id} 中不存在瓦片 ({z}/{x}/{y})")
         return res
@@ -1940,23 +2009,30 @@ class OfflinePackManager:
             display_name = f"{city_name or base_slug} · {tier_zh}"
             center = [round(c_lng, 5), round(c_lat, 5), min(13, max_zoom)]
 
-        # Reject duplicate active job for same pack_id
-        for existing in self._jobs.values():
-            if existing.get("pack_id") == pack_slug and existing.get("status") in ("queued", "running"):
-                return copy.deepcopy(existing)
-
-        include_dem = bool(payload.get("include_dem", payload.get("bundle_dem", False)))
+        include_dem = payload.get("include_dem", payload.get("bundle_dem", False))
+        include_cached_routes = payload.get("include_cached_routes", False)
+        if type(include_dem) is not bool or type(include_cached_routes) is not bool:
+            raise ValueError("地形和路线选项必须是布尔值。")
+        if tier == "global_base":
+            include_cached_routes = False
         dem_max_zoom = max(OFFLINE_DEM_MIN_ZOOM, min(OFFLINE_DEM_MAX_ZOOM, int(payload.get("dem_max_zoom", OFFLINE_DEM_MAX_ZOOM))))
         dem_source_url = str(payload.get("dem_source_url") or "").strip() or None
         if dem_source_url:
             assert_offline_source_allowed(dem_source_url, allow_localhost=self.allow_localhost_download)
-        include_cached_routes = bool(payload.get("include_cached_routes", True))
-
-        job_id = f"dl_{pack_slug}_{int(time.time() * 1000) % 1000000}"
+        identity = [str(self.storage_dir), tier, bbox, min_zoom, max_zoom, source_url, include_dem,
+                    dem_max_zoom, dem_source_url, include_cached_routes, payload.get("world_id"), payload.get("role_id")]
+        fingerprint = hashlib.sha256(json.dumps(identity, allow_nan=False).encode()).hexdigest()[:24]
+        for existing in self._jobs.values():
+            if existing.get("fingerprint") == fingerprint and existing.get("status") in ("queued", "running"):
+                return copy.deepcopy(existing)
+        pack_slug = f"{pack_slug[:42]}_{fingerprint[:12]}_{uuid.uuid4().hex[:10]}"
+        job_id = f"dl_{pack_slug}"
         now = time.time()
         job: dict[str, Any] = {
             "job_id": job_id,
             "pack_id": pack_slug,
+            "fingerprint": fingerprint,
+            "include_cached_routes": include_cached_routes,
             "name": display_name,
             "city_name": city_name,
             "tier": tier,
@@ -1996,10 +2072,77 @@ class OfflinePackManager:
                 dem_max_zoom=dem_max_zoom,
                 dem_source_url=dem_source_url,
                 include_cached_routes=include_cached_routes,
+                directory=self.storage_dir,
+                role_id=payload.get("role_id"), world_id=payload.get("world_id"),
             )
         )
         self._tasks[job_id] = task
         return copy.deepcopy(job)
+
+    def _regional_routes(self, role_id, world_id, bbox):
+        """Accept only complete in-region geometry confirmed by the selected world."""
+        allowed = None
+        if role_id or world_id:
+            world = self.storage.get_world(world_id)
+            presence = self.storage.get_presence(role_id)
+            if not world or world.role_id != role_id or not presence or presence.world_id != world_id:
+                raise ValueError("已切换地图，无法附带所选路线。")
+            places = {p.place_id for p in self.storage.list_places(world_id)}
+            allowed = {(edge.mode, tuple(map(tuple, edge.waypoints))) for edge in self.storage.list_edges(world_id)
+                       if edge.from_place_id in places and edge.to_place_id in places}
+        elif self.storage.list_worlds():
+            return []
+        west, south, east, north = bbox
+        routes = []
+        for rec in self.storage.list_cached_routes(limit=256):
+            points = rec.get("waypoints") or []
+            if len(points) < 2:
+                continue
+            if allowed is not None and (rec["mode"], tuple(map(tuple, points))) not in allowed:
+                continue
+            if all(south <= float(lat) <= north and west <= float(lng) <= east for lat, lng in points):
+                routes.append((
+                    str(rec["cache_key"]), str(rec["mode"]), json.dumps(points, ensure_ascii=False),
+                    float(rec.get("distance_km") or 0), float(rec.get("duration_min") or 0),
+                    str(rec.get("source") or "offline_pack_route"), float(rec.get("created_at") or time.time()),
+                ))
+        return routes
+
+    def _begin_staging(self, directory: Path, fingerprint: str) -> Path:
+        with self._catalog_lock:
+            saved = self._partials.get(fingerprint)
+            if saved:
+                path = Path(saved["path"])
+                if (path.parent == directory and path.is_file() and not path.is_symlink()
+                        and self._file_identity(path) == saved["identity"]):
+                    self._remember_staging(fingerprint, None)
+                    return path
+            with tempfile.NamedTemporaryFile(dir=directory, prefix=".mc_", suffix=".part", delete=False) as stage:
+                return Path(stage.name)
+
+    def _remember_staging(self, fingerprint, path):
+        with self._catalog_lock:
+            updates = dict(self._partials)
+            if path is None:
+                updates.pop(fingerprint, None)
+            else:
+                updates[fingerprint] = {"path": str(path), "identity": self._file_identity(path)}
+            self._save_setting("offline_partial_v1", updates)
+            self._partials = updates
+
+    def _publish_pack(self, staged: Path, target: Path) -> None:
+        with self._catalog_lock:
+            if target.parent != self.storage_dir:
+                raise RuntimeError("离线目录已切换，原目录中的暂存件已保留。")
+            if os.name == "nt":
+                staged.rename(target)
+            else:
+                os.link(staged, target)
+                staged.unlink()
+            owned = {**self._owned, str(target): self._file_identity(target)}
+            self._save_setting("offline_owned_v1", owned)
+            self._owned = owned
+            self._invalidate_catalog()
 
     async def _run_download_job(
         self,
@@ -2016,15 +2159,18 @@ class OfflinePackManager:
         include_dem: bool = False,
         dem_max_zoom: int = OFFLINE_DEM_MAX_ZOOM,
         dem_source_url: str | None = None,
-        include_cached_routes: bool = True,
+        include_cached_routes: bool = False,
+        directory: Path | None = None,
+        role_id: str | None = None,
+        world_id: str | None = None,
     ) -> None:
         pack_id = job["pack_id"]
-        self.storage_dir.mkdir(parents=True, exist_ok=True)
-        final_path = self.storage_dir / f"{pack_id}.mbtiles"
-        part_path = self.storage_dir / f"{pack_id}.mbtiles.part"
-
+        directory = directory or self.storage_dir
+        final_path = directory / f"{pack_id}.mbtiles"
+        part_path = None
         conn: sqlite3.Connection | None = None
         try:
+            part_path = self._begin_staging(directory, job["fingerprint"])
             job["status"] = "running"
             job["updated_at"] = time.time()
             tile_tpl, upstream_max_z = await self._resolve_tile_template(source_url)
@@ -2191,6 +2337,8 @@ class OfflinePackManager:
 
             if abort_reason is not None:
                 raise RuntimeError(abort_reason)
+            if job["tiles_failed"]:
+                raise RuntimeError("部分图块下载失败，已保留可续传的进度。")
 
             total_valid_tiles = already_done + tiles_written
             if total_valid_tiles <= 0:
@@ -2270,31 +2418,7 @@ class OfflinePackManager:
             # Optional v3.2.0: snapshot cached SQLite OSRM/OSM routes inside this regional bbox
             bundled_routes = 0
             if include_cached_routes and conn is not None and self.storage is not None and callable(getattr(self.storage, "list_cached_routes", None)):
-                west, south, east, north = bbox
-                pad_deg = 0.25
-                matched_routes: list[tuple[str, str, str, float, float, str, float]] = []
-                try:
-                    for rec in self.storage.list_cached_routes(limit=256):
-                        wps = rec.get("waypoints") or []
-                        if len(wps) < 2:
-                            continue
-                        p0, p1 = wps[0], wps[-1]
-                        in_box = (
-                            (south - pad_deg <= float(p0[0]) <= north + pad_deg and west - pad_deg <= float(p0[1]) <= east + pad_deg)
-                            or (south - pad_deg <= float(p1[0]) <= north + pad_deg and west - pad_deg <= float(p1[1]) <= east + pad_deg)
-                        )
-                        if in_box:
-                            matched_routes.append((
-                                str(rec["cache_key"]),
-                                str(rec.get("mode") or "walk"),
-                                json.dumps(wps, ensure_ascii=False),
-                                float(rec.get("distance_km") or 0.0),
-                                float(rec.get("duration_min") or 0.0),
-                                str(rec.get("source") or "offline_pack_route"),
-                                float(rec.get("created_at") or time.time()),
-                            ))
-                except Exception:
-                    matched_routes = []
+                matched_routes = await asyncio.to_thread(self._regional_routes, role_id, world_id, bbox)
                 if matched_routes:
                     def _write_routes_sync(c: sqlite3.Connection, rows: list[tuple[Any, ...]]) -> None:
                         c.execute(
@@ -2348,9 +2472,7 @@ class OfflinePackManager:
                 conn = None
                 await asyncio.to_thread(_finalize_staging, c_ref)
 
-            # Remove any stale cached reader for this pack_id before atomic rename
-            self._mbtiles_readers.pop(pack_id, None)
-            os.replace(part_path, final_path)
+            await asyncio.to_thread(self._publish_pack, part_path, final_path)
             # Clean up any stray WAL/SHM sidecar files
             for suffix in ("-wal", "-shm"):
                 sidecar = Path(str(part_path) + suffix)
@@ -2385,7 +2507,7 @@ class OfflinePackManager:
                         Path(str(part_path) + suffix).unlink(missing_ok=True)
                     break
                 except OSError:
-                    time.sleep(0.03)
+                    await asyncio.sleep(0.03)
             raise
         except Exception as exc:
             if conn is not None:
@@ -2394,7 +2516,12 @@ class OfflinePackManager:
                 except Exception:
                     pass
                 conn = None
-            if int(job.get("bytes_downloaded") or 0) <= 0 and part_path.exists():
+            if part_path and part_path.exists() and (job.get("bytes_downloaded") or locals().get("already_done")):
+                try:
+                    self._remember_staging(job["fingerprint"], part_path)
+                except (OSError, RuntimeError) as failure:
+                    diagnostics.logger.warning("Offline staging registration failed: %s", type(failure).__name__)
+            elif part_path and part_path.exists():
                 try:
                     part_path.unlink(missing_ok=True)
                     for suffix in ("-wal", "-shm"):
@@ -2592,7 +2719,9 @@ class OfflinePackManager:
                 tile_url = f"{base}/offline/tiles/{pid}/{{z}}/{{x}}/{{y}}"
 
             min_z = max(0, int(pack.get("min_zoom") or 0))
-            max_z = max(min_z, int(pack.get("max_zoom") or 14))
+            if pack.get("content_version"):
+                tile_url += "?v=" + pack["content_version"]
+            max_z = max(min_z, int(pack["max_zoom"] if pack.get("max_zoom") is not None else 14))
             bounds = pack.get("bounds") or [-180.0, -85.0511, 180.0, 85.0511]
             pack_max_zoom = max(pack_max_zoom, float(min(19.5, max_z + 5.0)))
 
