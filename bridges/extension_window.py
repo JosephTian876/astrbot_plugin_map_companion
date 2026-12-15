@@ -178,6 +178,12 @@ class ExtensionWindow:
             for source in (actual, raw, event)
         ):
             return None
+        # A host callback may carry its canonical role even for the default map
+        # world. Only translate it after matching every field of the live grant.
+        if grant["map_role_id"] != self._primary_role:
+            primary = self.target()
+            if primary.get("ok") and all(primary[k] == grant[k] for k in (*_IDENTITY, "capabilities")):
+                return primary
         return grant
 
     def activities(self, role_id: str = "") -> list[dict[str, Any]]:

@@ -353,8 +353,8 @@ class MapCompanionService(
         self._mobile_event_pusher: Callable[..., Any] | None = None
         self._routine_prototype_router: Any | None = None
         self._routine_embed_fn: Callable[..., Any] | None = None
-        self._spatial_activities: dict[ScopeKey, dict[str, Any]] = {}
-        self._reality_care_by_scope: dict[ScopeKey, dict[str, Any]] = {}
+        self._spatial_lock = threading.Lock()
+        self._spatial_activities: dict[tuple[str, str, str], dict[str, Any]] = {}
 
         # WebSocket subscribers: set of async callbacks ``(event_type, data) -> Awaitable[None]``
         self._ws_subscribers: set[Callable[[str, dict[str, Any]], Awaitable[None]]] = set()

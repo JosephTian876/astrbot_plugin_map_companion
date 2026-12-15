@@ -314,15 +314,22 @@ def normalize_spatial_interaction(raw: Mapping[str, Any] | None) -> dict[str, An
     raw_detail = raw.get("detail")
     detail_text = _clean_text(raw_detail, 240) if isinstance(raw_detail, str) else ""
     detail_map = _json_safe_mapping(raw_detail) if isinstance(raw_detail, Mapping) else {}
-    observed_at = _clean_text(raw.get("observed_at") or raw.get("at"), 64)
+    observed_at = _clean_text(raw.get("occurred_at") or raw.get("observed_at") or raw.get("at"), 64)
     activity = _clean_text(
-        raw.get("activity") or raw.get("game_type") or raw.get("kind") or raw.get("game") or raw.get("event") or raw.get("action"),
+        raw.get("game_type") or raw.get("activity") or raw.get("kind") or raw.get("game") or raw.get("event") or raw.get("action"),
         48,
     ).lower()
     if ":" in activity and activity.startswith("native_v2:"):
         activity = activity.split(":", 1)[1]
     phase = _clean_text(raw.get("phase") or raw.get("state"), 24).lower()
-    raw_kind = _clean_text(raw.get("kind"), 48).lower()
+    raw_kind = _clean_text(raw.get("kind") or raw.get("event"), 48).lower()
+    if extension == "together" and (not raw.get("activity") or activity.startswith("together_")):
+        mode = str(raw.get("mode") or "").strip().lower()
+        activity = {"call": "voice_call", "video_call": "video_call", "watch": "watch_party"}.get(
+            mode, "watch_party" if raw_kind.startswith("together_") else activity
+        )
+    if not phase and raw.get("active") is False:
+        phase = "end"
     if not phase and raw_kind:
         if raw_kind.endswith(("_created", "_started", "_joined", "_opened")):
             phase = "start"
@@ -332,25 +339,30 @@ def normalize_spatial_interaction(raw: Mapping[str, Any] | None) -> dict[str, An
             phase = "update"
     out: dict[str, Any] = {
         "schema": SPATIAL_INTERACTION_SCHEMA,
-        "source": extension or src_field or "together",
-        "extension": extension or src_field or "together",
+        "source": extension or src_field,
+        "extension": extension or src_field,
         "action": _clean_text(raw.get("action"), 48).lower(),
         "kind": raw_kind or activity,
         "activity": activity,
         "user_id": _clean_text(raw.get("user_id"), 160),
-        "role_id": _clean_text(raw.get("role_id"), 120),
+        "role_id": _clean_text(raw.get("role_id"), 160),
         "scope_kind": _clean_text(raw.get("scope_kind") or raw.get("scope") or "private", 16).lower(),
         "at": observed_at,
         "observed_at": observed_at,
-        "active": bool(raw.get("active", phase != "end")),
         "label": _clean_text(raw.get("label") or raw.get("title") or detail_text, 120),
         "detail": detail_map if detail_map else detail_text,
     }
     if phase:
         out["phase"] = phase
+    if "active" in raw or phase in ("start", "update", "end"):
+        out["active"] = raw.get("active", phase != "end")
+    if "revision" in raw:
+        out["revision"] = raw["revision"]
+    if "world_id" in raw:
+        out["world_id"] = raw["world_id"]
     if "co_present" in raw:
         out["co_present"] = bool(raw.get("co_present"))
-    elif out["source"] in ("together", "game") and out["active"]:
+    elif out["source"] in ("together", "game") and out.get("active", True):
         out["co_present"] = True
     for opt_key, lim in (
         ("mode", 32),
@@ -358,14 +370,16 @@ def normalize_spatial_interaction(raw: Mapping[str, Any] | None) -> dict[str, An
         ("room_hint", 64),
         ("tag", 64),
         ("hotkey_id", 64),
-        ("session_id", 96),
-        ("match_id", 96),
+        ("session_id", 161),
+        ("match_id", 161),
         ("game", 48),
         ("game_type", 64),
     ):
         val = _clean_text(raw.get(opt_key), lim)
         if val:
             out[opt_key] = val
+    if extension == "game" and not (out.get("session_id") or out.get("match_id")) and schema == CEP_ACTIVITY_SCHEMA:
+        out["session_id"] = _clean_text(raw.get("room_id"), 161)
     for map_key in ("weather", "mood", "result", "location"):
         if isinstance(raw.get(map_key), Mapping):
             out[map_key] = _json_safe_mapping(raw[map_key])
@@ -1304,16 +1318,10 @@ class CompanionBridge:
         """CEP v1 ``activity.interaction`` subscriber for neutral companion activities."""
         if not self._is_enabled_fn() or not isinstance(payload, Mapping):
             return None
-        enriched = dict(payload)
-        inferred_ext = _infer_spatial_extension(enriched)
-        if inferred_ext:
-            enriched.setdefault("extension", inferred_ext)
-            enriched.setdefault("source", inferred_ext)
-            enriched.setdefault("schema", SPATIAL_INTERACTION_SCHEMA)
-        elif str(enriched.get("schema") or "").strip() == CEP_ACTIVITY_SCHEMA:
-            enriched.setdefault("extension", "together")
-            enriched.setdefault("source", "together")
-        return self._dispatch_cep_result(self.on_presence_interaction(enriched))
+        if not payload.get("window_id") and not (payload.get("role_id") and payload.get("user_id")):
+            return {"accepted": False, "reason": "missing_attribution"}
+        self.invalidate_snapshot_cache()
+        return self._dispatch_cep_result(self.on_spatial_interaction(payload))
 
     def _on_cep_media_generated(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
         """CEP v1 ``media.generated`` subscriber for generated scene/companion images."""
@@ -3279,12 +3287,12 @@ class CompanionBridge:
         # Event-driven TTL delta slot (omitted completely when idle -> 0 extra tokens)
         if not is_group:
             delta_text = ""
+            act_fn = getattr(self.service, "_active_spatial_activity", None)
+            active_act = act_fn(world.role_id, world.world_id) if callable(act_fn) else None
             recent_rc = str(prompt_ctx.pop("recent_room_change", "") or "").strip()
             if recent_rc:
                 delta_text = _truncate_chars(recent_rc, 24)
             else:
-                act_fn = getattr(self.service, "_active_spatial_activity", None)
-                active_act = act_fn(world.role_id) if callable(act_fn) else None
                 if isinstance(active_act, Mapping) and active_act.get("active"):
                     src_tag = str(active_act.get("source") or "").strip()
                     act_lbl = str(active_act.get("label") or active_act.get("activity") or src_tag).strip()
@@ -3294,13 +3302,12 @@ class CompanionBridge:
                 prompt_ctx["delta"] = delta_text
 
             # Dual-city weather contrast cue when |ΔT| >= 8°C (private-only)
-            care_fn = getattr(self.service, "_active_reality_care", None)
-            care = care_fn(world.role_id) if callable(care_fn) else None
+            care = (active_act or {}).get("weather_care")
             if isinstance(care, Mapping):
-                t_delta = care.get("temp_delta_c")
+                t_delta = care.get("delta_temperature_c")
                 if isinstance(t_delta, (int, float)) and abs(float(t_delta)) >= 8.0:
-                    u_cond = str(care.get("user_condition") or "").strip()
-                    u_temp = care.get("user_temp_c")
+                    u_cond = str(care.get("user_weather_label") or "").strip()
+                    u_temp = care.get("user_temperature_c")
                     if u_cond and isinstance(u_temp, (int, float)):
                         prompt_ctx["wx_gap"] = _truncate_chars(f"{u_cond} {int(round(float(u_temp)))}°C", 14)
 
@@ -4573,8 +4580,20 @@ class CompanionBridge:
         normalized = normalize_spatial_interaction(event)
         if normalized is None:
             return {"accepted": False, "reason": "not_spatial_interaction"}
-        if normalized["scope_kind"] == "group":
+        if (normalized["scope_kind"] != "private" or event.get("group_id")
+                or event.get("scope", "private") != "private"):
             return {"accepted": False, "reason": "private_scope_required"}
+        api = self._host_api
+        if isinstance(api, ExtensionWindow):
+            grant = api.callback_target(event, "role_activities.read")
+            if not grant or event.get("authorization_version", grant["authorization_version"]) != grant["authorization_version"]:
+                return {"accepted": False, "reason": "authorization_changed"}
+            normalized.update(role_id=self.resolve_map_role_id(grant["map_role_id"]), user_id=grant["user_id"])
+            return await self.service.on_presence_interaction(
+                normalized, still_current=lambda: self._host_api is api and api.current(grant),
+            )
+        if event.get("schema") == CEP_ACTIVITY_SCHEMA and not (normalized["user_id"] and normalized["role_id"]):
+            return {"accepted": False, "reason": "missing_attribution"}
         handler = probe_callable(self.service, "on_presence_interaction")
         if handler is None or not handler.can_call_with_payload(normalized):
             return {"accepted": False, "reason": "service_handler_absent"}

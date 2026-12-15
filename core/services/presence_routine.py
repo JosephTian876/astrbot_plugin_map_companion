@@ -26,6 +26,7 @@ from ..living_routine import (
     resolve_routine_target,
 )
 from ..presence_fsm import DEFAULT_CO_PRESENT_TTL_MINUTES, is_co_present_expired
+from ..spatial_sessions import release_expired
 from ..sleep_sync import (
     extract_active_episode_lock,
     extract_sleep_state,
@@ -37,7 +38,7 @@ from ..sleep_sync import (
 from ..weather_service import compute_timezone_diff_hours, get_local_time_info
 from ..world_models import DEFAULT_ROLE_ID, PlaceNode, PresenceState, World, new_id, utc_now_iso
 from .base import MapServiceBase
-from .role_scope import current_scope, role_scoped
+from .role_scope import role_scoped
 
 
 class PresenceRoutineMixin(MapServiceBase):
@@ -71,51 +72,28 @@ class PresenceRoutineMixin(MapServiceBase):
         ):
             return presence, False
 
-        place_name = current_place.name if current_place is not None else ""
-        cur_act = str(presence.activity or "")
-        scope_key = current_scope()
-        prev_spatial = self._spatial_activities.get(scope_key)
-        prev_chip = str(prev_spatial.get("chip_label") or "") if isinstance(prev_spatial, Mapping) else ""
-        # Clear stale spatial activity entries bound to this role/scope
-        drop_keys = [
-            k
-            for k in list(self._spatial_activities.keys())
-            if k == scope_key or (isinstance(k, tuple) and len(k) >= 2 and k[1] == self.scope_role_key(presence.role_id))
-        ]
-        for k in drop_keys:
-            self._spatial_activities.pop(k, None)
-
-        if (
-            (prev_chip and cur_act == prev_chip)
-            or cur_act.startswith("正在shared_watch")
-            or cur_act.startswith("正在一起")
-            or cur_act.startswith("对弈中")
-        ):
-            next_activity = f"在{place_name}安静休整"[:80] if place_name else "安静待在原地"
-        else:
-            next_activity = presence.activity
-
-        next_state = "staying" if presence.state == "co_present" else presence.state
-        released = replace(
-            presence,
-            state=next_state,
-            presence_mode="observing",
-            co_present=False,
-            co_present_expires_at="",
-            activity=next_activity,
-            updated_at=eff_now.isoformat(timespec="seconds"),
-        )
-        self.storage.upsert_presence(released)
-        self.publish_sse_event(
-            "presence_updated",
-            {
-                "role_id": released.role_id,
-                "world_id": released.world_id,
-                "co_present": False,
-                "reason": "co_present_ttl_expired",
-                "presence": released.to_dict(),
-            },
-        )
+        # A newer heartbeat, world switch or user action wins over an old tick.
+        with self._spatial_lock:
+            with self.storage.transaction() as conn:
+                latest = self.storage.get_presence(presence.role_id)
+                if latest != presence:
+                    return latest or presence, False
+                key = release_expired(conn, presence)
+                legacy = not key and not presence.co_present_expires_at and presence.activity.startswith("正在shared_watch")
+                released = replace(
+                    presence, state="staying" if presence.state == "co_present" else presence.state,
+                    presence_mode="observing", co_present=False, co_present_expires_at="",
+                    activity="安静待在原地" if legacy else presence.activity,
+                    updated_at=eff_now.isoformat(),
+                )
+                self.storage.upsert_presence(released)
+            if key:
+                self._spatial_activities.pop(key, None)
+            self._schedule_broadcast("presence_updated", {
+                "role_id": released.role_id, "world_id": released.world_id,
+                "co_present": False, "reason": "co_present_ttl_expired",
+                "presence": released.to_dict(), "spatial_activity": None, "reality_care": None,
+            })
         return released, True
 
     def _effective_timezone_mode(self) -> str:
@@ -284,7 +262,7 @@ class PresenceRoutineMixin(MapServiceBase):
             self._active_sleep_by_role[rid] = sleep_info
             home_place, bedroom = resolve_authoritative_home_bedroom(world, indoor_spaces, places)
             target_place = home_place or current_place
-            target_room_id = bedroom.room_id if bedroom is not None else presence.room_id
+            target_room_id = bedroom.room_id if bedroom is not None else None
             room_name = bedroom.name if bedroom is not None else ""
             cached_snap = self._get_companion_snapshot_safe(role_id=rid)
             tz_snap = {
@@ -405,7 +383,7 @@ class PresenceRoutineMixin(MapServiceBase):
             indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
             home_place, bedroom = resolve_authoritative_home_bedroom(world, indoor_spaces, places)
             target_place = home_place or current_place
-            target_room_id = bedroom.room_id if bedroom is not None else presence.room_id
+            target_room_id = bedroom.room_id if bedroom is not None else None
             if (
                 presence.current_place_id == target_place.place_id
                 and presence.room_id == target_room_id
@@ -786,7 +764,7 @@ class PresenceRoutineMixin(MapServiceBase):
             )
             home_place, bedroom = resolve_authoritative_home_bedroom(world, indoor_spaces, places)
             target_place = home_place or current_place
-            target_room_id = bedroom.room_id if bedroom is not None else presence.room_id
+            target_room_id = bedroom.room_id if bedroom is not None else None
             room_name = bedroom.name if bedroom is not None else ""
             planned_wake_at = str(sleep_info.get("planned_wake_at") or "").strip()
 

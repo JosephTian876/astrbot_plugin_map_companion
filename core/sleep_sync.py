@@ -29,6 +29,7 @@ from .routine_constants import (
     resolve_room_in_space,
 )
 from .weather_service import get_local_time_info, resolve_tzinfo
+from .world_editor import primary_home
 from .world_models import IndoorSpace, PlaceNode, RoomSpec, World
 
 # Canonical structured enum sets ONLY (no free-text prose keyword lists!)
@@ -453,34 +454,15 @@ def resolve_authoritative_home_bedroom(
     Checks ONLY structured attributes (``place.kind == "home"``, ``place.fog_state == "home"``,
     ``room.kind == "bedroom"``, ``room.room_id == "bedroom"``, furniture ``type == "bed"``).
     """
-    home_id = (world.vector_map.get("home_place_id") or "") if world else ""
+    home_id = primary_home(world, places) if world else ""
     home_place = next((p for p in places if p.place_id == home_id), None)
-    for p in places:
-        if home_place:
-            break
-        if (p.kind or "").strip().lower() == "home" or (p.fog_state or "").strip().lower() == "home":
-            home_place = p
-            break
-    if home_place is None:
-        for p in places:
-            if p.indoor_space_id:
-                home_place = p
-                break
-    if home_place is None and places:
-        home_place = places[0]
-
-    space_by_id = {sp.space_id: sp for sp in spaces}
-    target_space: IndoorSpace | None = None
-    if home_place is not None and home_place.indoor_space_id:
-        target_space = space_by_id.get(home_place.indoor_space_id)
-    if target_space is None and spaces:
-        if home_place is not None:
-            target_space = next(
-                (sp for sp in spaces if sp.place_id == home_place.place_id),
-                None,
-            )
-        if target_space is None and not places:
-            target_space = spaces[0]
+    if not home_place or not home_place.indoor_space_id:
+        return home_place, None
+    target_space = next(
+        (sp for sp in spaces if sp.space_id == home_place.indoor_space_id
+         and sp.world_id == world.world_id and sp.place_id == home_place.place_id),
+        None,
+    )
 
     bedroom: RoomSpec | None = None
     if target_space is not None and target_space.rooms:

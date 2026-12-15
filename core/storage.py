@@ -269,6 +269,22 @@ CREATE TABLE IF NOT EXISTS transit_edges (
 
 CREATE INDEX IF NOT EXISTS idx_transit_edges_world_id ON transit_edges(world_id);
 
+CREATE TABLE IF NOT EXISTS spatial_sessions (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    session_key TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    observed REAL NOT NULL,
+    expires_at TEXT NOT NULL,
+    controlling INTEGER NOT NULL,
+    ended INTEGER NOT NULL,
+    PRIMARY KEY(owner_key,role_id,world_id,session_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_active_spatial_control
+    ON spatial_sessions(role_id,world_id) WHERE controlling=1;
+CREATE INDEX IF NOT EXISTS idx_spatial_latest ON spatial_sessions(role_id,world_id,observed);
+
 CREATE TABLE IF NOT EXISTS presence_state (
     role_id TEXT PRIMARY KEY,
     world_id TEXT NOT NULL,

@@ -13,7 +13,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(PLUGIN_ROOT) not in sys.path:
@@ -389,6 +388,8 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
             svc.storage.close()
 
     async def test_copresent_ttl_auto_release_unfreezes_itinerary_legs(self) -> None:
+        from dataclasses import replace
+
         svc = _make_service(self._tmp.name, config={"co_present_ttl_minutes": 90})
         try:
             world = svc.storage.list_worlds()[0]
@@ -443,7 +444,9 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
                 updated_at=_iso_offset(0),
             )
             self.assertFalse(is_co_present_expired(fresh_p, default_ttl_minutes=90.0))
-            svc.storage.upsert_presence(fresh_p)
+            svc.storage.upsert_presence(replace(fresh_p, activity="安静休整"))
+            session = {"source": "together", "role_id": world.role_id, "activity": "shared_watch", "session_id": "fresh"}
+            self.assertTrue((await svc.on_presence_interaction({**session, "phase": "start"}))["accepted"])
             svc.storage.upsert_itinerary_leg(
                 {
                     "id": "leg_hold_1",
@@ -461,9 +464,7 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
             self.assertFalse(held.get("advanced"))
             self.assertIn(held.get("reason"), ("guarded", "co_present_paused"))
 
-            await svc.on_presence_interaction(
-                {"source": "together", "phase": "end", "role_id": world.role_id, "activity": "shared_watch"}
-            )
+            self.assertTrue((await svc.on_presence_interaction({**session, "phase": "end"}))["accepted"])
             after_end = svc.storage.get_presence(world.role_id)
             self.assertFalse(after_end.co_present)
             self.assertEqual(after_end.co_present_expires_at, "")

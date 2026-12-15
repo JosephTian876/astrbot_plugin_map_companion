@@ -588,8 +588,8 @@ class StateSnapshotMixin(MapServiceBase):
         except Exception as exc:
             diagnostics.logger.debug("cottage_room_sync projection skipped: %s", type(exc).__name__)
 
-        spatial_activity = None if is_group else self._active_spatial_activity(rid)
-        reality_care = None if is_group else self._active_reality_care(rid)
+        spatial_activity = self._active_spatial_activity(rid, world_id)
+        reality_care = (spatial_activity or {}).get("weather_care")
 
         return {
             "daily_outfit": daily_outfit,
@@ -728,7 +728,8 @@ class StateSnapshotMixin(MapServiceBase):
                 presence=presence,
             )
             indoor_spaces_payload = self._serialize_indoor_spaces_with_presence(
-                indoor_spaces, places=places, presence=presence, snapshot=snapshot
+                indoor_spaces, places=places, presence=presence, snapshot=snapshot,
+                activity=stage2["spatial_activity"],
             )
             ui_prefs_data = self.get_ui_prefs()
             all_worlds_list = [world] if is_group else self.storage.list_worlds(rid)
@@ -885,7 +886,8 @@ class StateSnapshotMixin(MapServiceBase):
                 presence=presence,
             )
             indoor_spaces_payload = self._serialize_indoor_spaces_with_presence(
-                indoor_spaces, places=places, presence=presence, snapshot=snapshot
+                indoor_spaces, places=places, presence=presence, snapshot=snapshot,
+                activity=stage2["spatial_activity"],
             )
             user_av = None if is_group else self._user_avatar_meta()
             wishlist_items = [] if is_group else self.storage.list_wishlist_pins(world.world_id, rid)

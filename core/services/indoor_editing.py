@@ -93,6 +93,7 @@ class IndoorEditingMixin(MapServiceBase):
         places: list[PlaceNode],
         presence: PresenceState,
         snapshot: SceneSnapshot,
+        activity: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Serialize every IndoorSpace with strict per-space/floor/room ``companion_present`` booleans."""
         is_commuting = presence.state == "commuting" or bool(presence.transit)
@@ -116,6 +117,10 @@ class IndoorEditingMixin(MapServiceBase):
             )
             sp_place = places_by_id.get(sp.place_id)
             d["companion_present"] = sp_present
+            if (sp_present and activity and activity.get("lighting")
+                    and activity["space_id"] == sp.space_id and activity["layout_rev"] == sp.layout_rev
+                    and activity["room_id"] == eff_room_id):
+                d["effective_lighting"] = {**sp.lighting, **activity["lighting"]}
             d["place_city"] = sp_place.city if sp_place else ""
             d["place_name"] = sp_place.name if sp_place else ""
             d["origin_kind"] = str(getattr(sp, "origin_kind", "") or "seeded")
