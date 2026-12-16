@@ -322,11 +322,11 @@ test("R02-17: submitAiWorldBuilder guards unmatched city, deduplicates in-flight
   // Case 3: Inline res.bootstrap short-circuits redundant bootstrap request
   createCalls = 0; bootCalls = 0;
   const directRes = await submitAiWorldBuilder(fakeApp, {
-    store: fakeStore, buttonEl: btn, prompt: "维也纳旧城", mode: "real", theme_id: "dawn",
+    store: fakeStore, buttonEl: btn, prompt: "苏黎世旧城", mode: "real", theme_id: "dawn",
     apiClient: {
       buildWorldFromPrompt: async () => {
         createCalls += 1;
-        return { world: { world_id: "w_direct", name: "维也纳" }, bootstrap: { world: { world_id: "w_direct", name: "维也纳" } } };
+        return { world: { world_id: "w_direct", name: "苏黎世" }, bootstrap: { world: { world_id: "w_direct", name: "苏黎世" } } };
       },
       bootstrap: async () => { bootCalls += 1; return {}; },
     },
@@ -349,7 +349,7 @@ test("R02-19: Monogram stays outside facing flip, long room name truncates with 
   const { roleAvatarHtml } = buildLiveActorsMarkup({
     roleOnThisFloor: true, coPresent: false, calibrating: false, isSleeping: false,
     state: { scope: "private" }, startPos: { x: 100, y: 80 }, userAnchor: { x: 130, y: 80 },
-    roleRoom: { room_id: "r1" }, roleName: "和纱", avatarSrc: "", userAvatarSrc: "", userAvatarMode: "auto_qq",
+    roleRoom: { room_id: "r1" }, roleName: "林夏", avatarSrc: "", userAvatarSrc: "", userAvatarMode: "auto_qq",
     lite: false, reducedMotion: false,
   });
   const facingEnd = roleAvatarHtml.indexOf("</g>", roleAvatarHtml.indexOf('id="mc-indoor-role-facing"'));

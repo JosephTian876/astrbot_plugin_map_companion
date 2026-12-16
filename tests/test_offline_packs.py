@@ -192,8 +192,9 @@ def test_pmtiles_v3_roundtrip_hilbert_and_byte_range():
 # ---------------------------------------------------------------------------
 
 def test_strict_oss_tos_guard_blocks_commercial_sources():
-    # Allowed open sources
-    assert assert_offline_source_allowed("https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf")
+    # Allowed open sources (licensed Protomaps archives + AWS Terrarium DEM; public OSM & OpenFreeMap blocked)
+    with pytest.raises(PermissionError):
+        assert_offline_source_allowed("https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf")
     with pytest.raises(PermissionError):
         assert_offline_source_allowed("https://tile.openstreetmap.org/{z}/{x}/{y}.png")
     assert assert_offline_source_allowed("https://build.protomaps.com/20261122.pmtiles")

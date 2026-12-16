@@ -122,9 +122,11 @@ class TestV340TrackBPostcardsNavAndLinks(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-        nai = _FakeNaiPlugin(self.data_dir)
-        bridge = SceneArtBridge(self.service, host_api_fn=lambda: None)
-        bridge._discover_nai_api = lambda: nai  # type: ignore[method-assign]
+        class _FakeImageHost:
+            async def generate_world_scene_image(self, **kwargs: Any) -> bytes:
+                return _make_png()
+
+        bridge = SceneArtBridge(self.service, host_api_fn=lambda: _FakeImageHost())
         res = await bridge.generate_scene_art(
             role_id=world.role_id,
             place_id=origin.place_id,

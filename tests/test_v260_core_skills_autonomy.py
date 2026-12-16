@@ -30,7 +30,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from bridges.companion_bridge import CompanionBridge  # noqa: E402
-from bridges.scene_art_bridge import SUPPORTED_NAI_MODELS, SceneArtBridge  # noqa: E402
+from bridges.scene_art_bridge import SceneArtBridge  # noqa: E402
 from bridges.web_server import MapWebServer  # noqa: E402
 from core.geo_gateway import GeoGateway  # noqa: E402
 from core.living_routine import synthesize_autonomous_daily_itinerary  # noqa: E402
@@ -89,29 +89,9 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
             self.assertEqual(style["sky"]["atmosphere-blend"], 0)
 
     async def test_item7_all_6_nai_models_and_rich_providers_metadata(self) -> None:
-        expected_ids = {
-            "nai-diffusion-5-curated",
-            "nai-diffusion-5-full",
-            "nai-diffusion-4-5-curated",
-            "nai-diffusion-4-5-full",
-            "nai-diffusion-4-curated",
-            "nai-diffusion-4-full",
-        }
-        actual_ids = {m["id"] for m in SUPPORTED_NAI_MODELS if m["id"]}
-        self.assertEqual(actual_ids, expected_ids)
-        curated_ids = {m["id"] for m in SUPPORTED_NAI_MODELS if m.get("curated")}
-        self.assertEqual(
-            curated_ids,
-            {"nai-diffusion-5-curated", "nai-diffusion-4-5-curated", "nai-diffusion-4-curated"},
-        )
-
-        # Mock NAI plugin & companion native image extension using NAI underneath
-        class _FakeNaiApi:
-            def status(self) -> dict[str, Any]:
-                return {"default_model": "nai-diffusion-5-curated"}
-
+        # Mock companion native image extension + generic OpenAI-compatible image model metadata
         class _FakeImageExt:
-            config = {"output": {"backend": "nai"}, "operation_routes": {"generate": ["nai"]}}
+            config = {"output": {"backend": "gemini"}, "operation_routes": {"generate": ["gemini"]}}
 
         class _FakeNativeExt:
             def service(self, name: str) -> Any:
@@ -124,17 +104,12 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
             controller = _FakeController()
 
         self.web_server.scene_art_bridge._host_api_fn = lambda: _FakeHostApi()
-        with patch.object(self.web_server.scene_art_bridge, "_discover_nai_api", return_value=_FakeNaiApi()):
-            resp = await self.client.get("/api/providers")
-            self.assertEqual(resp.status, 200)
-            body = (await resp.json())["data"]
-            self.assertEqual(body["nai_default_model"], "nai-diffusion-5-curated")
-            self.assertEqual(len(body["nai_models"]), 6)
-            self.assertEqual(body["companion_image_backend"], "nai")
-            self.assertEqual(body["companion_image_model"], "nai-diffusion-5-curated")
-            self.assertEqual(body["custom_image_model"], "gpt-image-1")
-            self.assertEqual(body["active_resolved_backend"], "private_companion")
-            self.assertEqual(body["active_resolved_model"], "nai-diffusion-5-curated")
+        resp = await self.client.get("/api/providers")
+        self.assertEqual(resp.status, 200)
+        body = (await resp.json())["data"]
+        self.assertEqual(body["companion_image_backend"], "gemini")
+        self.assertEqual(body["custom_image_model"], "gpt-image-1")
+        self.assertEqual(body["active_resolved_backend"], "private_companion")
 
     async def test_item8_settings_dual_persistence_and_city_only_geocoding(self) -> None:
         # 1. Updating user_home_city persists in both SQLite runtime_settings AND host config hook
@@ -607,17 +582,33 @@ class TestV260CoreBackendHttp(AioHTTPTestCase):
         )
         self.assertEqual(sleep_legs, [])
 
-        # 3. Itinerary REST APIs: plan -> get -> cancel
-        r_plan = await self.client.post("/api/itinerary/plan", json={})
-        self.assertEqual(r_plan.status, 200)
-        d_plan = (await r_plan.json())["data"]
-        self.assertTrue(d_plan["planned"])
-        self.assertGreaterEqual(len(d_plan["legs"]), 2)
+        # 3. Itinerary REST APIs: plan -> get -> cancel (pin clock to 10:00 today Asia/Shanghai so midnight/23:xx runs stay deterministic)
+        from core.weather_service import get_local_time_info as _real_time_info
+        _midday_utc = (
+            _real_time_info("Asia/Shanghai")["local_dt"]
+            .replace(hour=10, minute=0, second=0, microsecond=0)
+            .astimezone(timezone.utc)
+        )
 
-        r_get = await self.client.get("/api/itinerary")
-        self.assertEqual(r_get.status, 200)
-        current = (await r_get.json())["data"]
-        self.assertGreaterEqual(len(current["legs"]), 2)
+        class _FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return _midday_utc.astimezone(tz) if tz is not None else _midday_utc.replace(tzinfo=None)
+
+        with patch("core.services.presence_itinerary.datetime", _FixedDatetime), patch(
+            "core.services.presence_itinerary.get_local_time_info",
+            side_effect=lambda tz, now_utc=None: _real_time_info(tz, _midday_utc),
+        ):
+            r_plan = await self.client.post("/api/itinerary/plan", json={})
+            self.assertEqual(r_plan.status, 200)
+            d_plan = (await r_plan.json())["data"]
+            self.assertTrue(d_plan["planned"])
+            self.assertGreaterEqual(len(d_plan["legs"]), 2)
+
+            r_get = await self.client.get("/api/itinerary")
+            self.assertEqual(r_get.status, 200)
+            current = (await r_get.json())["data"]
+            self.assertGreaterEqual(len(current["legs"]), 2)
 
         r_cancel = await self.client.post("/api/itinerary/cancel", json={})
         self.assertEqual(r_cancel.status, 400)

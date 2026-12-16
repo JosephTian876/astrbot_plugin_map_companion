@@ -462,7 +462,8 @@ test("[P1-6] Modern Android high-DPR (2.0x) & cache (192) & workerCount (2) unbi
 
 test("[Hardening P0-2 & P2-2] WS ui_prefs_updated routing, zero echo & debounce cancel + resolveInitialMapLayerMode reuse", () => {
   const appSrc = fs.readFileSync(path.join(JS_DIR, "app.js"), "utf8");
-  assert.match(appSrc, /msg\.type\s*===\s*"ui_prefs_updated"/, "app.js onWsEvent must route ui_prefs_updated");
+  assert.match(appSrc, /onWsEvent\(message => routeSseEventToApp\(this, store, message\)\)/, "WS must use the same event handler as SSE");
+  assert.ok(sseMod.SSE_EVENT_TYPES.includes("ui_prefs_updated"));
 
   const engSrc = fs.readFileSync(path.join(JS_DIR, "map-engine-manager.js"), "utf8");
   assert.ok(engSrc.includes("resolveInitialMapLayerMode("), "map-engine-manager.js must reuse resolveInitialMapLayerMode()");
@@ -574,14 +575,19 @@ test("[Hardening P1-1 & P1-6] Offline probe exponential backoff without flapping
   // 3) Even when style succeeds but 14 tiles fail before any online tile loads, backoff must NOT reset to 0!
   upstreamOk = true;
   fakeEngine.activeTier = "tier1_maplibre";
+  fakeEngine._offlineGlobeActive = true;
   fakeEngine.mlMap = {};
-  fakeEngine.setMapLayerMode = async () => true;
+  fakeEngine.setMapLayerMode = async () => {
+    fakeEngine._offlineGlobeActive = false;
+    return true;
+  };
   scheduled.length = 0;
   ctrl.enterAutoOfflineFallback("satellite");
   // Trigger probe 1 -> switches online awaiting tile confirm -> immediate fallback before tile loads
   scheduled[0].fn();
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(ctrl.isOfflineFallbackActive, false);
+  fakeEngine._offlineGlobeActive = true;
   ctrl.enterAutoOfflineFallback("satellite");
   assert.ok(ctrl.probeAttemptCount >= 1, "Fallback before tile confirmation must preserve escalated backoff");
   assert.equal(scheduled[scheduled.length - 1].ms, 60000);

@@ -297,11 +297,11 @@ class TestProxyConfigAndSSRF(unittest.TestCase):
         )
 
     def test_ssrf_safe_tile_proxy_allowlist_blocks_internal_and_commercial_urls(self) -> None:
-        # Allowed open-source tile/style endpoints (ZERO CARTO!)
+        # Allowed open-source tile/style endpoints (ZERO CARTO / ZERO unallowlisted OpenFreeMap!)
         for good in (
             "https://tile.openstreetmap.org/12/2234/1420.png",
-            "https://tiles.openfreemap.org/styles/liberty",
-            "https://tiles.openfreemap.org/styles/dark",
+            "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2020_3857/default/g/4/5/8.jpg",
+            "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Black_Marble/default/2016-01-01/GoogleMapsCompatible_Level8/4/5/8.png",
             "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/4/5/8",
         ):
             ok, reason = is_ssrf_safe_proxy_target(good)
@@ -309,6 +309,7 @@ class TestProxyConfigAndSSRF(unittest.TestCase):
 
         # Blocked SSRF / internal / metadata / non-HTTPS / CARTO / non-allowlisted / Google commercial TOS
         for bad in (
+            "https://tiles.openfreemap.org/styles/liberty",
             "https://a.basemaps.cartocdn.com/rastertiles/voyager/4/8/5.png",
             "http://127.0.0.1:6185/api/config",
             "https://127.0.0.1/secret",

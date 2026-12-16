@@ -293,15 +293,15 @@ await testAsync("Deliverable 4: layer-popover-art.js uses preserveAspectRatio sl
     assert.match(pref, /preserveAspectRatio="xMidYMid slice"/);
   }
 
-  // 4b. OpenFreeMap vector3d prefetches via openfreemap_vector (HTTP 200); legacy openfreemap / offline skip cleanly
-  assert.equal(mapLayerModeToPrefetchProvider("vector3d"), "openfreemap_vector");
+  // 4b. Vector3d / classic / openfreemap / offline skip extra neighbor prefetch; allowed raster modes prefetch cleanly
+  assert.equal(mapLayerModeToPrefetchProvider("vector3d"), null);
   assert.equal(mapLayerModeToPrefetchProvider("openfreemap"), null);
   assert.equal(mapLayerModeToPrefetchProvider("offline"), null);
   assert.equal(mapLayerModeToPrefetchProvider("satellite"), "esri_imagery");
   assert.equal(mapLayerModeToPrefetchProvider("night"), "nasa_black_marble");
-  assert.equal(mapLayerModeToPrefetchProvider("night", 12), "openfreemap_vector");
+  assert.equal(mapLayerModeToPrefetchProvider("night", 12), null);
   assert.equal(mapLayerModeToPrefetchProvider("sentinel2"), "eox_sentinel2");
-  assert.equal(mapLayerModeToPrefetchProvider("classic"), "osm");
+  assert.equal(mapLayerModeToPrefetchProvider("classic"), null);
 
   const calls = [];
   const skipPrefetcher = createTilePrefetcher({
@@ -321,17 +321,17 @@ await testAsync("Deliverable 4: layer-popover-art.js uses preserveAspectRatio sl
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(calls.length, 0, "legacy openfreemap/offline MUST skip /api/tiles/prefetch (0 HTTP 400 noise)");
 
-  // Vector3D prefetches cleanly via openfreemap_vector
-  const vecPrefetcher = createTilePrefetcher({
+  // Sentinel-2 prefetches cleanly via eox_sentinel2
+  const s2Prefetcher = createTilePrefetcher({
     apiClient: { prefetchTiles: async (p) => { calls.push(p); return { ok: true }; } },
-    getProvider: (z) => mapLayerModeToPrefetchProvider("vector3d", z),
+    getProvider: (z) => mapLayerModeToPrefetchProvider("sentinel2", z),
     isEnabled: () => true,
     debounceMs: 10,
   });
-  vecPrefetcher.trigger(47.3769, 8.5417, 13);
+  s2Prefetcher.trigger(47.3769, 8.5417, 13);
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].provider, "openfreemap_vector");
+  assert.equal(calls[0].provider, "eox_sentinel2");
 
   // Raster satellite still prefetches cleanly
   const satPrefetcher = createTilePrefetcher({

@@ -295,22 +295,15 @@ class TestTileCacheAnd3DGeoGateway(unittest.IsolatedAsyncioTestCase):
                         return (json.dumps(fake_tilejson).encode("utf-8"), "application/json")
                     raise RuntimeError("unexpected")
 
-                with patch.object(gw, "fetch_allowlisted_proxy_url", side_effect=fake_fetch):
-                    style = await gw.build_maplibre_style_resolved(
-                        "muji_paper",
-                        tile_base_url="mcbridge://tiles",
-                        map_layer_mode="vector3d",
-                    )
-                self.assertEqual(style["metadata"]["mc_style_mode"], "vector3d")
+                style = await gw.build_maplibre_style_resolved(
+                    "muji_paper",
+                    tile_base_url="mcbridge://tiles",
+                    map_layer_mode="vector3d",
+                )
+                self.assertEqual(style["metadata"]["mc_style_mode"], "raster_fallback")
                 self.assertEqual(style["projection"]["type"], "globe")
                 self.assertIn("sky", style)
-                src = style["sources"]["openmaptiles"]
-                self.assertEqual(src["maxzoom"], 14)
-                self.assertTrue(src["tiles"][0].startswith("mcbridge://proxy?url="))
-                self.assertTrue(style["glyphs"].startswith("mcbridge://proxy?url="))
-                self.assertTrue(
-                    any(l.get("id") == "building-3d" and l.get("type") == "fill-extrusion" for l in style["layers"])
-                )
+                self.assertIn("companion-basemap", style["sources"])
 
                 sat = await gw.build_maplibre_style_resolved(
                     "starlight_blueprint",

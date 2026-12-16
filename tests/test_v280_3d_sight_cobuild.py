@@ -713,11 +713,12 @@ async def test_sse_ring_buffer_rest_routes_and_companion_ecosystem_fusion():
                 preview = await art_bridge.preview_scene_prompt(prompt_mode="blend_scene", refine_prompt_with_llm=False)
                 assert "米白色针织开衫" in preview["prompt"]
                 assert "room interior details:" in preview["prompt"]
-                # Raw NAI tags stays 100% pure (no outfit/room prose injected!)
-                raw_prev = await art_bridge.preview_scene_prompt(
-                    custom_note="1girl, solo, window", prompt_mode="raw_nai_tags", refine_prompt_with_llm=False
+                # custom_priority focuses tightly on user visual direction without boilerplate bloat
+                pri_prev = await art_bridge.preview_scene_prompt(
+                    custom_note="close-up portrait by warm lamp window", prompt_mode="custom_priority", refine_prompt_with_llm=False
                 )
-                assert raw_prev["prompt"] == "1girl, solo, window"
+                assert "close-up portrait by warm lamp window" in pri_prev["prompt"]
+                assert pri_prev["prompt_mode"] == "custom_priority"
 
                 # (d) MemoryBridge writes geo_room_id / geo_room_name / geo_event_kind strictly in metadata (never tags!)
                 place = svc.resolve_active_context()[3]

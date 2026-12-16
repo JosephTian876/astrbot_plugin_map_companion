@@ -454,8 +454,13 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
             assert boot["last_dream"]["mood"] == "余韵悠长"
 
             # 8. role.state_changed(kind="schedule") carrying BOTH nested schedule dict AND top-level items!
-            new_ev_start = (now + timedelta(hours=3)).isoformat(timespec="seconds")
-            new_ev_end = (now + timedelta(hours=4)).isoformat(timespec="seconds")
+            # Clamp inside current local day so late-night runs (e.g. 23:45) never spill past midnight
+            shanghai_local = get_local_time_info("Asia/Shanghai")["local_dt"]
+            day_end_utc = shanghai_local.replace(hour=23, minute=55, second=0, microsecond=0).astimezone(timezone.utc)
+            ev_end_dt = min(day_end_utc, now + timedelta(hours=4))
+            ev_start_dt = min(ev_end_dt - timedelta(minutes=10), now + timedelta(hours=3))
+            new_ev_start = ev_start_dt.isoformat(timespec="seconds")
+            new_ev_end = ev_end_dt.isoformat(timespec="seconds")
             host.emit(
                 "role.state_changed",
                 {
@@ -707,9 +712,10 @@ def test_list_itinerary_legs_never_truncates_today_or_upcoming_behind_old_histor
                 .replace(hour=0, minute=0, second=0, microsecond=0)
                 .astimezone(timezone.utc)
             )
-            today_done_dt = max(local_today_start + timedelta(minutes=1), now - timedelta(hours=2))
-            today_active_dt = max(today_done_dt + timedelta(minutes=1), now - timedelta(minutes=15))
-            today_next_dt = max(today_active_dt + timedelta(minutes=1), now + timedelta(hours=1))
+            local_today_end = local_today_start + timedelta(hours=23, minutes=58)
+            today_next_dt = min(local_today_end, max(local_today_start + timedelta(minutes=3), now + timedelta(hours=1)))
+            today_active_dt = min(today_next_dt - timedelta(minutes=1), max(local_today_start + timedelta(minutes=2), now - timedelta(minutes=15)))
+            today_done_dt = min(today_active_dt - timedelta(minutes=1), max(local_today_start + timedelta(minutes=1), now - timedelta(hours=2)))
             for lid, dt, st in (
                 ("today_done", today_done_dt, "completed"),
                 ("today_active", today_active_dt, "arrived"),
@@ -883,7 +889,7 @@ async def test_sprite_proxy_retry_fallback_and_hillshade_distinct_source() -> No
                     return 502, b"bad gateway", "text/plain"
                 return 200, b'{"bus":{"width":16,"height":16,"x":0,"y":0}}', "application/json"
 
-            sprite_url = "https://tiles.openfreemap.org/sprites/ofm_f384/ofm.json"
+            sprite_url = "https://tiles.maps.eox.at/wmts/1.0.0/sprites/ofm_f384/ofm.json"
             with patch("core.geo_gateway.http_get_bytes", side_effect=flaky_sprite):
                 body, ctype = await gw.fetch_allowlisted_proxy_url(sprite_url)
             assert attempts["n"] == 2
@@ -899,7 +905,7 @@ async def test_sprite_proxy_retry_fallback_and_hillshade_distinct_source() -> No
                 transport=STANDALONE,
                 method="GET",
                 raw_path="/api/tile-proxy.json",
-                query={"url": "https://tiles.openfreemap.org/sprites/ofm_f384/ofm_outage"},
+                query={"url": "https://tiles.maps.eox.at/wmts/1.0.0/sprites/ofm_f384/ofm_outage"},
                 path_params={"suffix": ".json"},
             )
             with patch("core.geo_gateway.http_get_bytes", side_effect=RuntimeError("network down")):

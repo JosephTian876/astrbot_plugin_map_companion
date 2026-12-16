@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { buildPluginWsUrl } from "../pages/陪伴地图/js/api-ws-client.js";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
@@ -682,15 +683,21 @@ test("Phone-map bridge: HTML, CSS, JS markers and runtime StateStore live phone 
   assert.ok(html.includes("settings-amap-proxy-note"));
   assert.ok(mapCss.includes(".mc-ml-user-marker"));
   assert.ok(mapCss.includes(".mc-mobile-user-strip"));
-  assert.ok(appJs.includes('"user_device_update"'));
+  assert.match(appJs, /onWsEvent\(message => routeSseEventToApp\(this, store, message\)\)/);
+  const router = fs.readFileSync(path.join(JS_DIR, "sse-sync-client.js"), "utf8");
+  assert.ok(router.includes('type === "user_device_update"'));
   assert.ok(!appJs.includes('scope: "private"'));
-  const apiJs = fs.readFileSync(path.join(JS_DIR, "api-client.js"), "utf8");
-  const apiWsJs = fs.readFileSync(path.join(JS_DIR, "api-ws-client.js"), "utf8");
-  assert.ok((apiJs + "\n" + apiWsJs).includes("ws?scope="));
+  const target = { role_id: "r/one", world_id: "w:1" };
+  for (const scope of ["group", "private"]) {
+    const url = new URL(buildPluginWsUrl(new URL("https://test.invalid/map/"), scope, "", target));
+    assert.equal(url.pathname, "/map/ws");
+    assert.deepEqual(Object.fromEntries(url.searchParams), { scope, ...target });
+  }
   assert.ok(uiJs.includes("sidebar-weather-compare"));
   assert.ok(uiJs.includes("mobile-user-live-strip"));
   assert.ok(engJs.includes("amap_proxy_available"));
-  assert.ok(engJs.includes("mc-ml-user-marker"));
+  const reconcilerJs = fs.readFileSync(path.join(JS_DIR, "map-marker-reconciler.js"), "utf8");
+  assert.ok(reconcilerJs.includes("mc-ml-user-marker"));
   assert.ok(tier0Js.includes("_drawUserPin"));
 
   store.setScope("private");
@@ -884,10 +891,12 @@ test("Proxy settings, Character Avatar & Custom Brand Icon Zero-FOUC StateStore 
   assert.ok(vnJs.includes("_renderMiniAvatar"));
   assert.ok(appJs.includes("onHostContext"));
 
-  // Zero-FOUC caches for BOTH avatar and brand icon
+  // Zero-FOUC caches for BOTH avatar and brand icon (scoped after server identity confirmation)
   assert.ok(html.includes('data-avatar-state="loading"'));
-  assert.ok(html.includes("mc_char_avatar_v1"));
-  assert.ok(html.includes("mc_brand_icon_v1"));
+  assert.doesNotMatch(html, /getItem\(["']mc_(?:char_avatar|brand_icon)_v1/);
+  const scopedStore = fs.readFileSync(path.join(JS_DIR, "state-store.js"), "utf8");
+  assert.ok(scopedStore.includes("mc_char_avatar_v1") && scopedStore.includes("mc_brand_icon_v1"));
+  assert.ok(scopedStore.includes("client_scope"), "A server-confirmed identity must precede private avatar caching");
   const layoutCss = fs.readFileSync(path.join(STYLES_DIR, "layout.css"), "utf8");
   const uiJs = fs.readFileSync(path.join(JS_DIR, "ui-panels.js"), "utf8");
   assert.ok(layoutCss.includes('[data-avatar-state="loading"]'));
@@ -945,8 +954,7 @@ test("Sandboxed iframe (sandbox='allow-scripts' without allow-same-origin) Secur
     }
   }
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
-  assert.ok(/try\s*\{[\s\S]*localStorage[\s\S]*\}\s*catch/.test(html),
-    "index.html pre-paint localStorage read must be wrapped inside try/catch");
+  assert.doesNotMatch(html, /\blocalStorage\b/, "Pre-paint code must not read storage before the active window is known");
 
   // 2. Runtime simulation: window.localStorage getter itself throws SecurityError (exact Chromium sandbox behavior!)
   const prevWin = globalThis.window;

@@ -25,7 +25,6 @@ from bridges.memory_bridge import VALID_GEO_EVENT_KINDS, MemoryBridge
 from bridges.scene_art_bridge import (
     MAX_BACKDROP_HISTORY,
     SCENE_PROMPT_LLM_TIMEOUT_S,
-    SUPPORTED_NAI_MODELS,
     SceneArtBridge,
     build_scene_signature,
 )
@@ -490,7 +489,6 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
         # 1. SceneArtBridge facade parity & clean submodule layout
         self.assertEqual(SCENE_PROMPT_LLM_TIMEOUT_S, 90.0)
         self.assertEqual(MAX_BACKDROP_HISTORY, 8)
-        self.assertTrue(len(SUPPORTED_NAI_MODELS) >= 6)
         self.assertTrue(callable(build_scene_signature))
         bridge = SceneArtBridge(self.svc)
         for method in (

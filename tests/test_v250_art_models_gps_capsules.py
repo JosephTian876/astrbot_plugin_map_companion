@@ -54,39 +54,21 @@ def _make_png_bytes(idx: int) -> bytes:
 
 
 class FakeNaiPlugin:
-    """Captures exact request passed to `generate_for_companion`."""
+    """Generic companion image host mock capturing exact scene-art requests."""
 
-    def __init__(self, *, model_name: str = "nai-diffusion-4-5-full") -> None:
+    def __init__(self, *, model_name: str = "companion-img-v2") -> None:
         self.config = {"model": model_name, "api_key": "SUPER_SECRET_NAI_KEY_999"}
         self.calls: list[dict] = []
         self._counter = 0
 
-    async def generate_for_companion(self, owner: object, req: dict, **kwargs):
+    async def generate_world_scene_image(self, **kwargs):
         self._counter += 1
-        rec = {"owner": owner, "req": dict(req), "kwargs": dict(kwargs)}
-        self.calls.append(rec)
-        out_dir = Path(tempfile.gettempdir()) / "mc_v250_fake_nai"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        img_path = out_dir / f"gen_{self._counter}_{id(self)}.png"
-        img_path.write_bytes(_make_png_bytes(self._counter))
-        effective_model = str(req.get("model") or self.config.get("model") or "")
-        prompt_text = str(req.get("prompt_text") or "").lower()
-        res = {
-            "ok": True,
-            "path": str(img_path),
-            "model": effective_model,
-            "provider": "nai_image",
+        self.calls.append({"req": dict(kwargs)})
+        return {
+            "image_bytes": _make_png_bytes(self._counter),
+            "provider_id": "private_companion",
+            "model_id": str(self.config.get("model") or "companion-img-v2"),
         }
-        if "curated" in effective_model.lower() and any(
-            tok in prompt_text for tok in ("nsfw", "explicit", "nude", "rating:explicit")
-        ):
-            res["curated_nsfw_warning"] = {
-                "active": True,
-                "model": effective_model,
-                "recommended_model": "nai-diffusion-5-full",
-                "message": "Curated model suppresses explicit tags.",
-            }
-        return res
 
 
 class FakeProvider:
@@ -162,15 +144,12 @@ def _make_bridge(
     astrbot_context: Any = None,
     companion_bridge: Any = None,
 ) -> SceneArtBridge:
-    bridge = SceneArtBridge(
+    return SceneArtBridge(
         service,
-        host_api_fn=lambda: None,
+        host_api_fn=(lambda: nai) if nai is not None else (lambda: None),
         astrbot_context=astrbot_context,
         companion_bridge=companion_bridge,
     )
-    if nai is not None:
-        bridge._discover_nai_api = lambda: nai  # type: ignore[method-assign]
-    return bridge
 
 
 class TestV250ArtModelsGpsCapsules(unittest.IsolatedAsyncioTestCase):
@@ -279,30 +258,22 @@ class TestV250ArtModelsGpsCapsules(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("balanced wide framing", prompt_pri.lower())
         self.assertNotIn("这是一个极其冗长的中文人设", prompt_pri)
 
-        # 2) raw_nai_tags: ZERO boilerplate wrapping + UC + prompt_format="nai" + nai_model_override + preserve_source_style=False
-        raw_tags = "1girl, solo, rating:explicit, nsfw, 1.2::dramatic chiaroscuro lighting::, bedroom"
+        # 2) custom_priority forwards negative_prompt (UC) cleanly to generic image backend
         uc_tags = "lowres, bad anatomy, bad hands, blurry, text, watermark"
-        gen_raw = await bridge.generate_scene_art(
+        gen_pri = await bridge.generate_scene_art(
             role_id=world.role_id,
             place_id=presence.current_place_id,
             force=True,
-            custom_note=raw_tags,
-            prompt_mode="raw_nai_tags",
+            custom_note="dramatic rooftop neon rain, close-up portrait, wet hair",
+            prompt_mode="custom_priority",
             negative_prompt=uc_tags,
-            nai_model_override="nai-diffusion-5-full",
             refine_prompt_with_llm=False,
         )
-        self.assertTrue(gen_raw["ok"], gen_raw)
+        self.assertTrue(gen_pri["ok"], gen_pri)
         self.assertEqual(len(nai.calls), 1)
         sent_req = nai.calls[0]["req"]
-        self.assertEqual(sent_req["prompt_text"], raw_tags)
-        self.assertEqual(sent_req["prompt_format"], "nai")
-        self.assertEqual(sent_req["negative"], uc_tags)
-        self.assertEqual(sent_req["uc"], uc_tags)
-        self.assertEqual(sent_req["negative_mode"], "replace")
-        self.assertEqual(sent_req["model_override"], "nai-diffusion-5-full")
-        self.assertEqual(sent_req["model"], "nai-diffusion-5-full")
-        self.assertFalse(sent_req["preserve_source_style"])
+        self.assertIn("dramatic rooftop neon rain", sent_req["prompt"])
+        self.assertEqual(sent_req["negative_prompt"], uc_tags)
 
     async def test_llm_refusal_and_failure_block_raw_cjk_and_curated_nsfw_warning(self) -> None:
         refusal_provider = FakeProvider(
@@ -351,20 +322,17 @@ class TestV250ArtModelsGpsCapsules(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_failed["code"], "llm_refine_failed")
         self.assertEqual(len(nai_curated.calls), 0)
 
-        # 3) Curated NAI model + NSFW tags in raw_nai_tags -> surfaces actionable curated_nsfw_warning!
-        res_curated = await bridge.generate_scene_art(
+        # 3) Explicit non-LLM generation with English custom_priority succeeds cleanly
+        res_ok = await bridge.generate_scene_art(
             role_id=world.role_id,
             place_id=presence.current_place_id,
             force=True,
-            custom_note="1girl, solo, rating:explicit, nsfw, warm lamp light",
-            prompt_mode="raw_nai_tags",
+            custom_note="warm lamp light, cozy evening study",
+            prompt_mode="custom_priority",
             refine_prompt_with_llm=False,
         )
-        self.assertTrue(res_curated["ok"])
-        warn = res_curated.get("curated_nsfw_warning")
-        self.assertIsInstance(warn, dict)
-        self.assertTrue(warn["active"])
-        self.assertEqual(warn["recommended_model"], "nai-diffusion-5-full")
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(len(nai_curated.calls), 1)
 
     # ------------------------------------------------------------ Item #12 & #18
     async def test_providers_secret_free_and_four_tier_prompt_llm_precedence(self) -> None:
@@ -655,7 +623,7 @@ class TestV250ArtModelsGpsCapsules(unittest.IsolatedAsyncioTestCase):
         self.assertIn("7 套", text)
         self.assertIn("map_world_edit", text)
         self.assertIn("apply_template", text)
-        self.assertIn("raw_nai_tags", text)
+        self.assertIn("custom_priority", text)
         self.assertIn("GET /api/providers", text)
 
         # Fresh default world reports welcome_needed=True
@@ -667,64 +635,20 @@ class TestV250ArtModelsGpsCapsules(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res["bootstrap"]["welcome_needed"])
 
     async def test_nai_plugin_configured_model_resolves_active_openai_and_status_default(self) -> None:
-        # 1) Live nai_image CompanionAPI shape: status()['default_model'] + openai_api_model beat legacy model
-        nai_status_live = SimpleNamespace(
-            _plugin=SimpleNamespace(
-                call_mode="openai",
-                model="nai-diffusion-4-5-full",
-                openai_api_model="nai-diffusion-5-full",
-            ),
-            status=lambda: {
-                "call_mode": "openai",
-                "default_model": "nai-diffusion-5-full",
-            },
-        )
-        b1 = _make_bridge(self.service, nai=nai_status_live)
-        self.assertEqual(b1.list_available_providers()["nai_plugin_model"], "nai-diffusion-5-full")
+        # Generic image backend catalog resolves private_companion vs openai_compatible cleanly without NAI coupling
+        b1 = _make_bridge(self.service, nai=FakeNaiPlugin())
+        cat1 = b1.list_available_providers()
+        self.assertEqual(cat1["active_resolved_backend"], "private_companion")
+        self.assertNotIn("nai_plugin_model", cat1)
 
-        # 2) Without status(), plugin in openai mode picks openai_api_model over legacy model
-        nai_openai_plugin = SimpleNamespace(
-            _plugin=SimpleNamespace(
-                call_mode="openai",
-                model="nai-diffusion-4-5-full",
-                openai_api_model="nai-diffusion-5-full",
-            )
-        )
-        b2 = _make_bridge(self.service, nai=nai_openai_plugin)
-        self.assertEqual(b2.list_available_providers()["nai_plugin_model"], "nai-diffusion-5-full")
-
-        # 3) Plugin in direct mode respects direct model over openai_api_model
-        nai_direct_plugin = SimpleNamespace(
-            _plugin=SimpleNamespace(
-                call_mode="direct",
-                model="nai-diffusion-4-5-full",
-                openai_api_model="nai-diffusion-5-full",
-            )
-        )
-        b3 = _make_bridge(self.service, nai=nai_direct_plugin)
-        self.assertEqual(b3.list_available_providers()["nai_plugin_model"], "nai-diffusion-4-5-full")
-
-        # 4) Config dict with novelai_api_model / openai_api_model beats legacy model
-        nai_cfg_only = SimpleNamespace(
-            config={
-                "model": "nai-diffusion-4-5-full",
-                "novelai_api_model": "nai-diffusion-5-full",
-                "api_mode": "openai",
-            }
-        )
-        b4 = _make_bridge(self.service, nai=nai_cfg_only)
-        self.assertEqual(b4.list_available_providers()["nai_plugin_model"], "nai-diffusion-5-full")
-
-        # 5) Config dict with use_openai_api=False prefers direct model
-        nai_cfg_direct = SimpleNamespace(
-            config={
-                "model": "nai-diffusion-4-5-full",
-                "openai_api_model": "nai-diffusion-5-full",
-                "use_openai_api": False,
-            }
-        )
-        b5 = _make_bridge(self.service, nai=nai_cfg_direct)
-        self.assertEqual(b5.list_available_providers()["nai_plugin_model"], "nai-diffusion-4-5-full")
+        self.service.config["custom_image_api_url"] = "https://api.example.invalid/v1"
+        self.service.config["custom_image_api_key"] = "sk-test-key"
+        self.service.config["custom_image_model"] = "gpt-image-1"
+        self.service.config["image_backend_preference"] = "openai_compatible"
+        b2 = _make_bridge(self.service, nai=FakeNaiPlugin())
+        cat2 = b2.list_available_providers()
+        self.assertEqual(cat2["active_resolved_backend"], "openai_compatible")
+        self.assertEqual(cat2["active_resolved_model"], "gpt-image-1")
 
 
 class TestV250HttpEndpoints(AioHTTPTestCase):
@@ -758,7 +682,7 @@ class TestV250HttpEndpoints(AioHTTPTestCase):
         data = body["data"] if "data" in body else body
         self.assertEqual(len(data["text_providers"]), 1)
         self.assertEqual(data["text_providers"][0]["id"], "p_main")
-        self.assertEqual(data["nai_plugin_model"], "nai-diffusion-5-full")
+        self.assertEqual(data["active_resolved_backend"], "private_companion")
         self.assertNotIn("sk-TOP-SECRET", json.dumps(body))
 
         # 2) Generate 2 scene artworks via SceneArtBridge and verify /api/album?data=1 hydrates 2 unique data_urls

@@ -28,35 +28,17 @@ def test_vector3d_google_earth_palette_hillshade_and_atmosphere() -> None:
             assert gw._build_sky_config("muji_paper", satellite=True, night=False)["atmosphere-blend"] == 0
             assert gw._build_sky_config("muji_paper", satellite=False, night=True)["atmosphere-blend"] == 0
 
-            mock_ofm_style = {
-                "version": 8,
-                "sources": {"openmaptiles": {"type": "vector", "url": "https://tiles.openfreemap.org/planet"}},
-                "layers": [
-                    {"id": "background", "type": "background", "paint": {"background-color": "#ffffff"}},
-                    {"id": "water", "type": "fill", "source": "openmaptiles", "source-layer": "water", "paint": {"fill-color": "#a0c8f0"}},
-                    {"id": "natural_earth", "type": "raster", "source": "ne2_shaded"},
-                    {"id": "place_label", "type": "symbol", "source": "openmaptiles", "layout": {"text-field": "{name}"}},
-                ],
-            }
-            styled = gw._enhance_openfreemap_style(
-                mock_ofm_style,
+            styled = gw.build_maplibre_style(
                 theme_id="muji_paper",
                 tile_base_url="/api",
-                style_mode="vector3d",
+                map_layer_mode="satellite",
             )
-
-            bg_layer = next(l for l in styled["layers"] if l.get("type") == "background")
-            assert bg_layer["paint"]["background-color"] == "#ebe6da"
-
-            water_layer = next(l for l in styled["layers"] if l.get("id") == "water")
-            water_color = water_layer["paint"]["fill-color"]
-            assert isinstance(water_color, list) and water_color[0] == "interpolate"
-            assert "#2b6cb0" in water_color and "#3b82c4" in water_color and "#6ca6d6" in water_color
-
+            assert styled["sources"]["world-terrain-dem"]["maxzoom"] == 12
+            assert styled["sources"]["world-hillshade-dem"]["maxzoom"] == 11
             hs_layer = next(l for l in styled["layers"] if l.get("id") == "world-terrain-hillshade")
             assert hs_layer["minzoom"] == 6
-            assert hs_layer["maxzoom"] == 12
-            assert pytest.approx(hs_layer["paint"]["hillshade-exaggeration"], abs=1e-6) == 0.15
+            assert hs_layer["maxzoom"] == 16
+            assert hs_layer["paint"]["hillshade-exaggeration"] > 0
         finally:
             storage.close()
 

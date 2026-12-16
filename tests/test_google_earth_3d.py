@@ -446,20 +446,10 @@ class TestGoogleEarthStylesAndChineseSearch(unittest.IsolatedAsyncioTestCase):
         for needle in ("5.24.1", "BSD-3-Clause", "Pannellum", "MIT", "NASA GIBS", "EOX", "CC-BY-4.0", "CC-BY-SA-4.0", "Panoramax", "KartaView", "Esri"):
             self.assertIn(needle, notices)
 
-        # 3. Vector3D rewrites symbol text-field to Chinese name:zh priority + attaches Terrarium DEM
-        fake_liberty = {
-            "version": 8,
-            "name": "Liberty",
-            "sources": {"openmaptiles": {"type": "vector", "tiles": ["https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf"]}},
-            "layers": [
-                {"id": "background", "type": "background", "paint": {"background-color": "#fff"}},
-                {"id": "label_country", "type": "symbol", "source": "openmaptiles", "layout": {"text-field": "{name:latin}"}},
-            ],
-        }
-        enhanced = self.gw._enhance_openfreemap_style(fake_liberty, theme_id="classical_copper", tile_base_url="/api")
-        self.assertIn("world-terrain-dem", enhanced["sources"])
-        sym = next(l for l in enhanced["layers"] if l["id"] == "label_country")
-        self.assertIn("name:zh", json.dumps(sym["layout"]["text-field"]))
+        # 3. Local MapLibre style attaches Terrarium DEM cleanly without external OpenFreeMap probing
+        styled = self.gw.build_maplibre_style(theme_id="classical_copper", tile_base_url="/api", map_layer_mode="satellite")
+        self.assertIn("world-terrain-dem", styled["sources"])
+        self.assertIn("world-hillshade-dem", styled["sources"])
 
     async def test_search_shares_worker_probe_and_ignores_obsolete_success(self) -> None:
         loop = asyncio.get_running_loop()

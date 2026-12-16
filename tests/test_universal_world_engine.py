@@ -780,45 +780,31 @@ class TestNaiBridgeAndAstrBotLlmTools(unittest.IsolatedAsyncioTestCase):
     async def test_nai_bridge_receives_ref_paths_and_strict_no_fallback_refs(self) -> None:
         captured: list[dict[str, Any]] = []
 
-        class _MockNaiExtApi:
-            async def generate_for_companion(self, caller: Any, req: dict[str, Any]) -> bytes:
-                # Verify temp files exist while inside call
-                paths = req.get("reference_image_paths") or []
-                for p in paths:
-                    assert Path(p).is_file(), f"Missing NAI temp ref file {p}"
-                captured.append(dict(req))
+        class _MockCompanionImageHost:
+            async def edit_world_image(self, *, strength: float = 0.6, **kwargs: Any) -> bytes:
+                captured.append({"strength": strength, **kwargs})
                 return _make_png((80, 140, 220), size=(64, 64))
 
-        fake_ctx = types.SimpleNamespace(
-            get_registered_star=lambda name: (
-                types.SimpleNamespace(
-                    activated=True,
-                    star_cls=types.SimpleNamespace(extension_api=_MockNaiExtApi()),
-                )
-                if name == "astrbot_plugin_nai_image"
-                else None
-            )
-        )
         svc = MapCompanionService(
             plugin_root=ROOT,
-            data_dir=self.tmp_path / "nai_data",
+            data_dir=self.tmp_path / "generic_img_data",
             config={},
             offline_weather_only=True,
         )
         try:
-            sab = SceneArtBridge(svc, astrbot_context=fake_ctx)
+            sab = SceneArtBridge(svc, host_api_fn=lambda: _MockCompanionImageHost())
             res = await sab.generate_illustrated_floorplan(
                 style_hint="水彩平面",
                 reference_images=[_data_url(_make_png((200, 100, 50), size=(32, 32)))],
                 structure_ref_data_url=_data_url(_make_png((250, 250, 250), size=(64, 64))),
                 strength=0.60,
             )
-            self.assertTrue(res["ok"])
+            self.assertTrue(res["ok"], res)
             self.assertEqual(len(captured), 1)
             req = captured[0]
-            self.assertEqual(req["workflow_kind"], "edit")
-            self.assertFalse(req["allow_fallback_references"])
-            self.assertEqual(len(req["reference_image_paths"]), 2)
+            self.assertEqual(req["operation"], "edit")
+            self.assertIsNotNone(req.get("structure_ref"))
+            self.assertEqual(len(req.get("reference_images") or ()), 1)
             self.assertAlmostEqual(req["strength"], 0.60, places=2)
         finally:
             svc.close()

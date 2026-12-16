@@ -129,23 +129,23 @@ test("R13-09: VnSceneStage._renderMiniAvatar invalidates slow decode when switch
       appendChild(node) { node.parentNode = this; this._child = node; },
     };
     const stage = Object.create(VnSceneStage.prototype);
-    stage._renderMiniAvatar(el, "data:image/png;base64,OLD", "冬马");
+    stage._renderMiniAvatar(el, "data:image/png;base64,OLD", "林夏");
     // Switch back to monogram while OLD is still decoding
-    stage._renderMiniAvatar(el, "", "冬马");
-    assert.equal(el.textContent, "冬");
+    stage._renderMiniAvatar(el, "", "林夏");
+    assert.equal(el.textContent, "林");
     // Slow OLD decode resolves -> must NOT overwrite monogram
     resolveDecode();
     await new Promise((r) => setTimeout(r, 10));
-    assert.equal(el.textContent, "冬");
+    assert.equal(el.textContent, "林");
     assert.equal(el._child, null);
 
     // Load NEW image, then fire stale error on detached old node -> must NOT clear NEW
-    stage._renderMiniAvatar(el, "data:image/png;base64,NEW", "冬马");
+    stage._renderMiniAvatar(el, "data:image/png;base64,NEW", "林夏");
     resolveDecode();
     await new Promise((r) => setTimeout(r, 10));
     assert.ok(el._child);
     const firstImg = el._child;
-    stage._renderMiniAvatar(el, "data:image/png;base64,NEW2", "冬马");
+    stage._renderMiniAvatar(el, "data:image/png;base64,NEW2", "林夏");
     resolveDecode();
     await new Promise((r) => setTimeout(r, 10));
     firstImg.parentNode = null;
