@@ -95,6 +95,10 @@ export function applyPhotoStackZoomVisibility(map, zoom, explicitEntries = null)
   if (!photoEntries.length) return;
   const showPhotos = zoom >= 6.5;
   const compactDot = zoom < 15.0;
+  if (!showPhotos && typeof document !== "undefined" && typeof document.getElementById === "function") {
+    const sheet = document.getElementById("mc-photo-stack-sheet");
+    if (sheet) { try { sheet._mcCleanup?.(); } catch (_) {} sheet.remove?.(); }
+  }
   for (const item of photoEntries) {
     const el = item?.wrapEl || item?.el;
     el?.classList?.toggle?.("is-zoom-hidden", !showPhotos);

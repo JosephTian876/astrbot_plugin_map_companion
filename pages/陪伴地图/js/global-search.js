@@ -166,6 +166,7 @@ export class GlobalSearchPalette {
 
     backdrop.classList.add("is-open");
     backdrop.removeAttribute("hidden");
+    this._bindVisualViewportHeight(backdrop);
     this._ensureHelpButton(backdrop, document.getElementById("btn-global-search-close"));
     if (input) {
       input.value = this.query;
@@ -194,10 +195,38 @@ export class GlobalSearchPalette {
     else row.appendChild(helpBtn);
   }
 
+  _bindVisualViewportHeight(backdrop) {
+    this._unbindVisualViewportHeight(backdrop);
+    if (typeof window === "undefined" || !window.visualViewport || !backdrop?.style) return;
+    const vv = window.visualViewport;
+    const sync = () => {
+      if (!this.isOpen) return;
+      const layoutH = Number(window.innerHeight) || 0;
+      const visH = Number(vv.height) || 0;
+      if (layoutH > 0 && visH > 0 && layoutH - visH >= 80) {
+        backdrop.style.setProperty("--mc-gs-avail-h", `${Math.max(160, Math.floor(visH))}px`);
+      } else {
+        backdrop.style.removeProperty("--mc-gs-avail-h");
+      }
+    };
+    this._vvSync = sync;
+    vv.addEventListener?.("resize", sync);
+    sync();
+  }
+
+  _unbindVisualViewportHeight(backdrop) {
+    if (this._vvSync && typeof window !== "undefined" && window.visualViewport) {
+      window.visualViewport.removeEventListener?.("resize", this._vvSync);
+    }
+    this._vvSync = null;
+    backdrop?.style?.removeProperty?.("--mc-gs-avail-h");
+  }
+
   close() {
     const backdrop = typeof document !== "undefined" ? document.getElementById("modal-global-search") : null;
     this.isOpen = false;
     this._isComposing = false;
+    this._unbindVisualViewportHeight(backdrop);
     if (backdrop) {
       backdrop.classList.remove("is-open");
       const input = document.getElementById("global-search-input");

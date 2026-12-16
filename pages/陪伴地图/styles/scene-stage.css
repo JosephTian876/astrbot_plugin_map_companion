@@ -965,7 +965,13 @@
 .mc-scene-stage.is-crop-adjusting .mc-vn-dialogue-dock {
   opacity: 0;
   pointer-events: none;
+  visibility: hidden;
   transform: translateY(6px);
+}
+.mc-scene-stage.is-pure-art .mc-scene-topbar *,
+.mc-scene-stage.is-pure-art .mc-vn-dialogue-dock *,
+.mc-scene-stage.is-crop-adjusting .mc-vn-dialogue-dock * {
+  pointer-events: none !important;
 }
 
 .mc-scene-pure-exit {

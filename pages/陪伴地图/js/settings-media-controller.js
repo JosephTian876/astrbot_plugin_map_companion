@@ -115,7 +115,9 @@ export function openSettingsModal(app, sectionId = null) {
   app?.modelSettings?.refreshProviders?.();
   if (sectionId) {
     requestAnimationFrame(() => {
-      document.getElementById(sectionId)?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      if (!ui?.isSettingsModalOpen?.()) return;
+      const reduced = Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+      document.getElementById(sectionId)?.scrollIntoView?.({ behavior: reduced ? "auto" : "smooth", block: "center" });
     });
   }
 }

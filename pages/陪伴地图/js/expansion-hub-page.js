@@ -191,6 +191,9 @@ export class ExpansionHubPage {
         this.state.message = "请求已收到，正在确认任务状态…";
       } else if (operation === "import" || operation === "uninstall") {
         this.state.message = operation === "import" ? "离线包已安装。" : "拓展包已卸载。";
+        if (packId === "pack_offline_geo_hd_v1") {
+          void this.app?.mapEngine?.refreshOfflineGeoPack?.();
+        }
       }
       if (this._read) await this._read;
       if (epoch === this._epoch) await this.refresh({ silent: true });

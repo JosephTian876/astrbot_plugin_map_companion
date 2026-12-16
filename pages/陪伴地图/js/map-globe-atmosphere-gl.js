@@ -364,9 +364,9 @@ export function createGlobeAtmosphereLayer(id = "mc-globe-atmosphere-gl", { latB
       return { ready, visible, intensity, analyticalDraws, fallbackDraws, skippedUpdates, lastMode };
     },
 
-    updateAtmosphere({ subsolarLat = 0, subsolarLng = 0, visible: vis = true, intensity: inten = 1.0 } = {}) {
-      const nextLat = Number.isFinite(subsolarLat) ? subsolarLat : 0;
-      const nextLng = Number.isFinite(subsolarLng) ? subsolarLng : 0;
+    updateAtmosphere({ subsolarLat = undefined, subsolarLng = undefined, visible: vis = true, intensity: inten = 1.0 } = {}) {
+      const nextLat = Number.isFinite(subsolarLat) ? subsolarLat : (hasAtmoState ? lastLat : 0);
+      const nextLng = Number.isFinite(subsolarLng) ? subsolarLng : (hasAtmoState ? lastLng : 0);
       const nextVis = Boolean(vis);
       const nextInten = clamp(Number(inten) || 1.0, 0.2, 1.5);
       if (
@@ -389,18 +389,22 @@ export function createGlobeAtmosphereLayer(id = "mc-globe-atmosphere-gl", { latB
       return true;
     },
 
-    onAdd(map, gl) {
-      mapRef = map;
+    _ensureFallbackMesh(gl) {
+      if (meshProg && vbo && ibo) return true;
+      let nextProg = null, nextVbo = null, nextIbo = null;
       try {
-        meshProg = compileAtmosphereProgram(gl, ATMOSPHERE_VS, ATMOSPHERE_FS);
+        nextProg = compileAtmosphereProgram(gl, ATMOSPHERE_VS, ATMOSPHERE_FS);
         const mesh = buildSphereMeshBuffers(meshLat, meshLon);
-        indexCount = mesh.indexCount;
-        vbo = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        nextVbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, nextVbo);
         gl.bufferData(gl.ARRAY_BUFFER, mesh.positions, gl.STATIC_DRAW);
-        ibo = gl.createBuffer();
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+        nextIbo = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, nextIbo);
         gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
+        meshProg = nextProg;
+        vbo = nextVbo;
+        ibo = nextIbo;
+        indexCount = mesh.indexCount;
         meshLocs = {
           a_spherePos: gl.getAttribLocation(meshProg, "a_spherePos"),
           u_projection_matrix: gl.getUniformLocation(meshProg, "u_projection_matrix"),
@@ -410,28 +414,41 @@ export function createGlobeAtmosphereLayer(id = "mc-globe-atmosphere-gl", { latB
           u_transition: gl.getUniformLocation(meshProg, "u_transition"),
           u_intensity: gl.getUniformLocation(meshProg, "u_intensity"),
         };
+        return true;
+      } catch (_) {
+        for (const b of [nextVbo, nextIbo]) { if (b) { try { gl.deleteBuffer(b); } catch (_) {} } }
+        if (nextProg) { try { gl.deleteProgram(nextProg); } catch (_) {} }
+        return false;
+      }
+    },
 
-        try {
-          rayProg = compileAtmosphereProgram(gl, ATMOSPHERE_RAY_VS, ATMOSPHERE_RAY_FS);
-          triVbo = gl.createBuffer();
-          gl.bindBuffer(gl.ARRAY_BUFFER, triVbo);
-          gl.bufferData(gl.ARRAY_BUFFER, FULLSCREEN_TRI_NDC, gl.STATIC_DRAW);
-          rayLocs = {
-            a_ndc: gl.getAttribLocation(rayProg, "a_ndc"),
-            u_inv_projection_matrix: gl.getUniformLocation(rayProg, "u_inv_projection_matrix"),
-            u_camPos: gl.getUniformLocation(rayProg, "u_camPos"),
-            u_sunDir: gl.getUniformLocation(rayProg, "u_sunDir"),
-            u_zoomFade: gl.getUniformLocation(rayProg, "u_zoomFade"),
-            u_transition: gl.getUniformLocation(rayProg, "u_transition"),
-            u_intensity: gl.getUniformLocation(rayProg, "u_intensity"),
-          };
-        } catch (_) {
-          rayProg = null;
-          triVbo = null;
-        }
+    onAdd(map, gl) {
+      mapRef = map;
+      ready = false;
+      let nextRay = null, nextTri = null;
+      try {
+        nextRay = compileAtmosphereProgram(gl, ATMOSPHERE_RAY_VS, ATMOSPHERE_RAY_FS);
+        nextTri = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, nextTri);
+        gl.bufferData(gl.ARRAY_BUFFER, FULLSCREEN_TRI_NDC, gl.STATIC_DRAW);
+        rayProg = nextRay;
+        triVbo = nextTri;
+        rayLocs = {
+          a_ndc: gl.getAttribLocation(rayProg, "a_ndc"),
+          u_inv_projection_matrix: gl.getUniformLocation(rayProg, "u_inv_projection_matrix"),
+          u_camPos: gl.getUniformLocation(rayProg, "u_camPos"),
+          u_sunDir: gl.getUniformLocation(rayProg, "u_sunDir"),
+          u_zoomFade: gl.getUniformLocation(rayProg, "u_zoomFade"),
+          u_transition: gl.getUniformLocation(rayProg, "u_transition"),
+          u_intensity: gl.getUniformLocation(rayProg, "u_intensity"),
+        };
         ready = true;
       } catch (_) {
-        ready = false;
+        if (nextTri) { try { gl.deleteBuffer(nextTri); } catch (_) {} }
+        if (nextRay) { try { gl.deleteProgram(nextRay); } catch (_) {} }
+        rayProg = null;
+        triVbo = null;
+        ready = this._ensureFallbackMesh(gl);
       }
     },
 
@@ -491,7 +508,7 @@ export function createGlobeAtmosphereLayer(id = "mc-globe-atmosphere-gl", { latB
         return;
       }
 
-      if (!meshProg || !vbo || !ibo) return;
+      if (!this._ensureFallbackMesh(gl)) return;
       gl.useProgram(meshProg);
       if (meshLocs.u_projection_matrix) gl.uniformMatrix4fv(meshLocs.u_projection_matrix, false, proj.mainMatrix);
       if (meshLocs.u_projection_clipping_plane && proj.clippingPlane) {

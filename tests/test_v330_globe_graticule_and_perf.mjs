@@ -199,8 +199,9 @@ describe("v3.3.0 Item #1: Globe MSAA, Continuous Rayleigh Limb & Premultiplied B
     const mAtmo = createMockWebGl2();
     const aLayer = atmoMod.createGlobeAtmosphereLayer("atmo_v330");
     aLayer.onAdd({ getZoom: () => 2, triggerRepaint() {} }, mAtmo.gl);
-    assert.equal(mAtmo.uploadedCounts[0], 96 * 192 * 6, "Atmosphere mesh must be refined to (96, 192)");
+    assert.equal(mAtmo.uploadedCounts.length, 0, "Atmosphere onAdd must not eagerly upload fallback sphere mesh when analytical ray program succeeds");
     aLayer.render(mAtmo.gl, { defaultProjectionData: { mainMatrix: new Float32Array(16), clippingPlane: new Float32Array([0, 0, 1, -0.35]), projectionTransition: 1.0 } });
+    assert.equal(mAtmo.uploadedCounts[0], 96 * 192 * 6, "Atmosphere fallback mesh must upload (96, 192) on demand when fallback runs");
     assert.deepEqual(mAtmo.blendSeparateCalls[0], [mAtmo.gl.ONE, mAtmo.gl.ONE_MINUS_SRC_ALPHA, mAtmo.gl.ONE, mAtmo.gl.ONE_MINUS_SRC_ALPHA]);
 
     // Terminator shader: R = 1.0001, (64, 128) sphere, smoothstep(0.02, 0.16, ndotv), premultiplied blend
@@ -211,8 +212,9 @@ describe("v3.3.0 Item #1: Globe MSAA, Continuous Rayleigh Limb & Premultiplied B
     const mTerm = createMockWebGl2();
     const tLayer = termMod.createSphericalTerminatorLayer("term_v330");
     tLayer.onAdd({ getZoom: () => 2, triggerRepaint() {} }, mTerm.gl);
-    assert.equal(mTerm.uploadedCounts[0], 64 * 128 * 6, "Terminator mesh must be refined to (64, 128)");
+    assert.equal(mTerm.uploadedCounts.length, 0, "Terminator onAdd must not eagerly upload fallback sphere mesh when analytical ray program succeeds");
     tLayer.render(mTerm.gl, { defaultProjectionData: { mainMatrix: new Float32Array(16), clippingPlane: new Float32Array([0, 0, 1, -0.35]), projectionTransition: 1.0 } });
+    assert.equal(mTerm.uploadedCounts[0], 64 * 128 * 6, "Terminator fallback mesh must upload (64, 128) on demand when fallback runs");
     assert.deepEqual(mTerm.blendSeparateCalls[0], [mTerm.gl.ONE, mTerm.gl.ONE_MINUS_SRC_ALPHA, mTerm.gl.ONE, mTerm.gl.ONE_MINUS_SRC_ALPHA]);
 
     // sky["atmosphere-blend"] === 0 preserved

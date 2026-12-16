@@ -819,7 +819,7 @@ export function buildAllSixLayerItems(state = {}) {
   const workshopCommands = [
     { id: "work:indoor_studio", title: "软装与户型工坊", subtitle: "进入室内平面并打开地板材质、家具与多楼层改造工坊", icon: "🪑", keywords: ["软装", "户型", "家具工坊", "装修", "studio"], action: { type: "open_indoor_studio" } },
     { id: "work:world_workshop", title: "世界工坊", subtitle: "切换 7 套通用世界模板、人设生世界与管理地标", icon: "🛠️", keywords: ["世界工坊", "模板", "工坊", "workshop"], action: { type: "open_workshop" } },
-    { id: "work:builtin_skill", title: "内置技能 · world-architect", subtitle: "查看中文内置 Agent Skill 规范、5 个对话建世界工具与 7 套模板速查", icon: "🧩", keywords: ["skill", "skills", "技能", "内置技能", "agent skill", "world-architect", "架构师", "对话工具"], action: { type: "open_skill_guide" } },
+    { id: "work:builtin_skill", title: "内置技能 · world-architect", subtitle: "查看中文内置 Agent Skill 规范、3 个地图域对话工具与 7 套模板速查", icon: "🧩", keywords: ["skill", "skills", "技能", "内置技能", "agent skill", "world-architect", "架构师", "对话工具"], action: { type: "open_skill_guide" } },
     { id: "work:upload_map", title: "上传地图 / 自传底图", subtitle: "上传本地地图图片作为手绘世界自定义底图", icon: "🖼️", keywords: ["上传地图", "自传底图", "upload"], action: { type: "upload_map" } },
     { id: "work:ai_vision", title: "AI 识图自动标注", subtitle: "用多模态视觉模型自动识别地图地标与路线", icon: "✨", keywords: ["ai识图", "识图", "自动标注", "vision"], action: { type: "ai_vision" } },
     { id: "work:export_worldpack", title: "导出世界包", subtitle: "选择地点和底图，预览后下载公开模板", icon: "📦", keywords: ["导出世界包", "导出", "压缩包", "worldpack"], action: { type: "export_worldpack" } },

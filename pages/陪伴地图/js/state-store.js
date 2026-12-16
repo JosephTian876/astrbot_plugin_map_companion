@@ -192,6 +192,17 @@ function mirrorHints(prefs) {
   else safeStorageRemove("mc_ge_orbit_hint_dismissed_v1");
 }
 
+export function sameSceneArt(prev, next, prevPlace = "", nextPlace = "") {
+  if (!prev || !next || !prev.has_art || !next.has_art) return false;
+  if (!(prev.art_key || prev.cache_key) || !(next.art_key || next.cache_key)) return false;
+  if ((prev.art_key || next.art_key) && prev.art_key !== next.art_key) return false;
+  if ((prev.cache_key || next.cache_key) && prev.cache_key !== next.cache_key) return false;
+  if (!prev.etag || !next.etag || prev.etag !== next.etag) return false;
+  const p0 = String(prev.place_id || prevPlace || "");
+  const p1 = String(next.place_id || nextPlace || "");
+  return !(p0 && p1 && p0 !== p1);
+}
+
 class StateStore {
   constructor() {
     this._listeners = new Set();
@@ -430,7 +441,12 @@ class StateStore {
     if (typeof document === "undefined") return;
     const root = document.documentElement;
     const theme = displayTheme(this._state);
-    if (root.dataset.theme !== theme) root.dataset.theme = theme;
+    // Keep active CoCreate try-on overlay intact across ordinary live polls while tracking latest confirmed baseline
+    if (root.dataset.mcOverlayActive === "true") {
+      root.dataset.mcPreOverlayTheme = theme;
+    } else if (root.dataset.theme !== theme) {
+      root.dataset.theme = theme;
+    }
     root.dataset.lite = this._state.config?.lite_performance_mode ? "true" : "false";
     const avState = this._state.avatarState || "loading";
     if (root.dataset.avatarState !== avState) root.dataset.avatarState = avState;
@@ -524,25 +540,39 @@ class StateStore {
     if (Object.keys(patch).length) this.set(patch, "brand_icon");
   }
 
-  _resolveSceneArtPatch(artInfo, { isDashboardHost = false } = {}) {
-    const prev = this._state.scene_art || {};
-    if (!artInfo || typeof artInfo !== "object") return { scene_art: null, resolvedSceneArtSrc: "" };
-    const sameEtag = Boolean(artInfo.etag && artInfo.etag === prev.etag);
-    const merged = {
-      ...prev, ...artInfo,
-      data_url: typeof artInfo.data_url === "string" ? artInfo.data_url : sameEtag ? prev.data_url || "" : "",
-    };
+  _resolveSceneArtPatch(artInfo, {
+    isDashboardHost = dashboard(),
+    prev = this._state.scene_art,
+    prevSrc = this._state.resolvedSceneArtSrc,
+    prevPlace = this._state.scene_snapshot?.place_id,
+    nextPlace = prevPlace,
+    scopeChanged = false,
+  } = {}) {
+    if (this._state.scope === "group" || !artInfo || typeof artInfo !== "object") {
+      return { scene_art: null, resolvedSceneArtSrc: "" };
+    }
+    const { role_id, world_id, scope } = this.target;
+    if ((artInfo.role_id && role_id && artInfo.role_id !== role_id) ||
+        (artInfo.world_id && world_id && artInfo.world_id !== world_id) ||
+        (artInfo.scope && artInfo.scope !== scope)) {
+      return {};
+    }
+    const same = !scopeChanged && sameSceneArt(prev, artInfo, prevPlace, nextPlace);
+    const merged = same
+      ? { ...prev, ...artInfo, data_url: typeof artInfo.data_url === "string" ? artInfo.data_url : prev.data_url || "" }
+      : { ...artInfo, data_url: typeof artInfo.data_url === "string" ? artInfo.data_url : "" };
     let resolvedSrc = "";
     if (merged.has_art) {
       if (merged.data_url) resolvedSrc = merged.data_url;
       else if (!isDashboardHost && merged.image_url) resolvedSrc = merged.image_url;
-      else if (sameEtag && this._state.resolvedSceneArtSrc) resolvedSrc = this._state.resolvedSceneArtSrc;
+      else if (same && prevSrc) resolvedSrc = prevSrc;
     }
     return { scene_art: merged, resolvedSceneArtSrc: resolvedSrc };
   }
 
   applySceneArt(artInfo, opts = {}) {
-    this.set(this._resolveSceneArtPatch(artInfo, opts), "scene_art");
+    const patch = this._resolveSceneArtPatch(artInfo, opts);
+    if (Object.keys(patch).length) this.set(patch, "scene_art");
   }
 
   _resolveUserAvatarPatch(info, { isDashboardHost = dashboard() } = {}) {
@@ -559,7 +589,12 @@ class StateStore {
   removeAlbumEntry(id) {
     if (!id || this.deletedAlbumIds.has(id)) return;
     this.deletedAlbumIds.add(id);
-    this.setAlbumEntries(this._state.album_entries, "album_deleted");
+    const key = String(id);
+    const nextUnified = (this._state.unified_photos || []).filter(
+      (u) => u && String(u.entry_id || "") !== key && String(u.photo_id || "") !== key && String(u.photo_id || "") !== `album:${key}`
+    );
+    const clean = Array.isArray(this._state.album_entries) ? this._state.album_entries.filter((e) => e && typeof e === "object") : [];
+    this.set({ album_entries: clean, albumLoaded: true, unified_photos: nextUnified }, "album_deleted");
   }
 
   setAlbumEntries(entries = [], reason = "album") {
@@ -612,6 +647,7 @@ class StateStore {
       deviceSyncPending: false, user_device_context: null, spatial_activity: null,
       companion_snapshot: null, user_home: null, user_travel_state: null, user_trip_plan: null,
       liveCottageTheme: null, initialTheme: null, world_map_image_url: "",
+      unified_photos: [], photo_pins: [], album_entries: [], albumLoaded: false,
       renderTier: this._state.renderTier, requestedRenderTier: this._state.requestedRenderTier,
     }, "scope_change");
   }
@@ -646,6 +682,7 @@ class StateStore {
       workshopOpen: !userChanged && previous.workshopOpen, providerCatalog: null, inspectedMemories: [],
       virtualWorldEditorOpen: false, liveCottageTheme: null, art_jobs: [], activeArtJobs: [], selectedPlaceId: null,
       companion_snapshot: null, world_map_image_url: "", placeLogsOverride: null, user_travel_state: null,
+      unified_photos: [], photo_pins: [], album_entries: [], albumLoaded: false,
     } : {};
     const places = Array.isArray(data.places) ? data.places : prior.places;
     const edges = Array.isArray(data.edges) ? data.edges : prior.edges;
@@ -785,9 +822,17 @@ class StateStore {
         tunnel: data.tunnel ?? prior.tunnel,
         brand_icon: data.brand_icon ? { ...prior.brand_icon, ...data.brand_icon } : prior.brand_icon,
         ...(cachedBrand && data.brand_icon?.custom ? { resolvedBrandIconSrc: cachedBrand, brandIconState: "custom" } : {}),
-        scene_art: isGroup ? null : data.scene_art ?? scene_snapshot?.scene_art ?? null,
+        ...(isGroup
+          ? { scene_art: null, resolvedSceneArtSrc: "" }
+          : this._resolveSceneArtPatch(data.scene_art ?? scene_snapshot?.scene_art ?? null, {
+              isDashboardHost: dashboard(),
+              prev: prior.scene_art,
+              prevSrc: prior.resolvedSceneArtSrc,
+              prevPlace: previous.scene_snapshot?.place_id,
+              nextPlace: scene_snapshot?.place_id,
+              scopeChanged: changed,
+            })),
         art_jobs: isGroup ? [] : data.art_jobs || [],
-        ...(!data.scene_art?.has_art && !scene_snapshot?.scene_art?.has_art ? { resolvedSceneArtSrc: "" } : {}),
         capabilities:
           data.capabilities && typeof data.capabilities === "object"
             ? { ...prior.capabilities, ...data.capabilities }
@@ -797,7 +842,9 @@ class StateStore {
         ui_prefs,
         memory_capsules: !isGroup && Array.isArray(data.memory_capsules) ? data.memory_capsules : [],
         inspectedMemories: [],
-        ...(Array.isArray(data.album_entries)
+        ...(isGroup
+          ? { album_entries: [], albumLoaded: false, unified_photos: [] }
+          : Array.isArray(data.album_entries)
           ? { album_entries: data.album_entries, albumLoaded: true }
           : Array.isArray(data.album)
           ? { album_entries: data.album, albumLoaded: true }
@@ -919,8 +966,19 @@ class StateStore {
     if (data.timeline !== undefined && data.timeline !== null) patch.timeline = normalizeTimelinePayload(data.timeline, this._state.timeline);
     if (data.config) patch.config = { ...this._state.config, ...data.config };
     if (data.brand_icon && typeof data.brand_icon === "object") patch.brand_icon = { ...this._state.brand_icon, ...data.brand_icon };
-    if ("scene_art" in data) patch.scene_art = data.scene_art;
-    else if (data.scene_snapshot?.scene_art) patch.scene_art = data.scene_snapshot.scene_art;
+    const nextSnapPlace = patch.scene_snapshot?.place_id ?? this._state.scene_snapshot?.place_id;
+    const placeMoved = Boolean(patch.scene_snapshot && patch.scene_snapshot.place_id !== this._state.scene_snapshot?.place_id);
+    if (isGroup) {
+      patch.scene_art = null;
+      patch.resolvedSceneArtSrc = "";
+    } else if ("scene_art" in data) {
+      Object.assign(patch, this._resolveSceneArtPatch(data.scene_art, { prevPlace: this._state.scene_snapshot?.place_id, nextPlace: nextSnapPlace }));
+    } else if (data.scene_snapshot && "scene_art" in data.scene_snapshot) {
+      Object.assign(patch, this._resolveSceneArtPatch(data.scene_snapshot.scene_art, { prevPlace: this._state.scene_snapshot?.place_id, nextPlace: nextSnapPlace }));
+    } else if (placeMoved) {
+      patch.scene_art = null;
+      patch.resolvedSceneArtSrc = "";
+    }
     if (data.capabilities && typeof data.capabilities === "object") patch.capabilities = { ...this._state.capabilities, ...data.capabilities };
     if (typeof data.companion_connected === "boolean") patch.companion_connected = data.companion_connected;
     if ("daily_outfit" in data) patch.daily_outfit = data.daily_outfit ?? null;

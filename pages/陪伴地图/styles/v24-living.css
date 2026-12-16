@@ -78,6 +78,7 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
   body .mc-gs-modal { max-height: 100%; }
   body .mc-gs-results { min-height: 0; }
   body .mc-gs-input-row { padding-block: 6px; }
+  body .mc-gs-status { white-space: normal; overflow-wrap: anywhere; }
 }
 
 @media (max-width: 420px) {
@@ -97,7 +98,7 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
 
 .mc-gs-modal {
   width: min(680px, 100%);
-  max-height: min(640px, calc(100dvh - 96px));
+  max-height: min(640px, calc(var(--mc-gs-avail-h, 100dvh) - 24px));
   display: flex;
   flex-direction: column;
   background: var(--mc-surface);
@@ -194,8 +195,8 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
 }
 
 .mc-gs-results {
-  flex: 1;
-  min-height: 160px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   padding: 8px;
   display: flex;
@@ -1191,8 +1192,10 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
 
 .mc-tour-card {
   position: fixed;
-  max-width: calc(100vw - 20px);
-  padding: 16px 16px 14px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 16px);
+  overflow: hidden;
+  padding: 14px 16px;
   border-radius: var(--radius-card);
   background: var(--mc-surface-raised);
   color: var(--mc-text);
@@ -1200,14 +1203,24 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
   box-shadow: var(--mc-shadow-lift);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   transition: left 220ms var(--mc-ease), top 220ms var(--mc-ease);
 }
 
 .mc-tour-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+}
+
+.mc-tour-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
 

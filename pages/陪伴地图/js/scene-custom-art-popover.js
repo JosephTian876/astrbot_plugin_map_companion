@@ -64,6 +64,28 @@ export function resolvePreferredSceneAspectRatio(state = {}, stageEl = null, sav
 /**
  * 纯函数：统一构造 `/api/scene/generate-art` 请求体（保持 app.js 简洁紧凑）。
  */
+function prefersReducedMotion() {
+  try {
+    return Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+  } catch (_) {
+    return false;
+  }
+}
+
+export function resolveSceneArtBaseIdentity(state = {}) {
+  const art = state?.scene_art || state?.scene_snapshot?.scene_art || {};
+  const snap = state?.scene_snapshot || {};
+  const roleId = String(state?.world?.role_id || "").trim();
+  const worldId = String(state?.world?.world_id || "").trim();
+  const scope = String(state?.scope || "private").trim();
+  const placeId = String(snap.place_id || art.place_id || "").trim();
+  const artKey = String(art.art_key || "").trim();
+  const cacheKey = String(art.cache_key || "").trim();
+  const etag = String(art.etag || "").trim();
+  const key = [roleId, worldId, scope, placeId, artKey || cacheKey || etag || "none"].join("|");
+  return { key, role_id: roleId, world_id: worldId, scope, place_id: placeId, art_key: artKey, cache_key: cacheKey, etag };
+}
+
 export function buildSceneArtRequestPayload(opts = {}, state = {}, stageEl = null, isDashboardHost = false) {
   const {
     force = false,
@@ -81,6 +103,9 @@ export function buildSceneArtRequestPayload(opts = {}, state = {}, stageEl = nul
     refinePromptWithLlm = null,
     promptOverride = "",
     triggerSource = "",
+    baseArtKey = "",
+    baseCacheKey = "",
+    baseEtag = "",
   } = opts || {};
   const persistedRatio = safeStorageGet(SCENE_ART_RATIO_STORAGE_KEY);
   const effRatio = SCENE_ART_ASPECT_RATIOS.includes(aspectRatio)
@@ -88,6 +113,8 @@ export function buildSceneArtRequestPayload(opts = {}, state = {}, stageEl = nul
     : resolvePreferredSceneAspectRatio(state, stageEl, persistedRatio);
   const effPromptMode = SCENE_PROMPT_MODES.includes(promptMode) ? promptMode : "blend_scene";
   const maxNoteLen = MAX_CUSTOM_NOTE_LEN;
+  const effMode = mode === "edit" ? "edit" : "generate";
+  const artMeta = state?.scene_art || state?.scene_snapshot?.scene_art || {};
   const payload = {
     role_id: state?.world?.role_id,
     place_id: placeId || state?.scene_snapshot?.place_id,
@@ -97,7 +124,7 @@ export function buildSceneArtRequestPayload(opts = {}, state = {}, stageEl = nul
     aspect_ratio: effRatio,
     async_mode: true,
     scope: state?.scope || "private",
-    mode: mode === "edit" ? "edit" : "generate",
+    mode: effMode,
     prompt_mode: effPromptMode,
     save_to_companion_album: Boolean(saveToCompanionAlbum),
     data: Boolean(isDashboardHost),
@@ -111,6 +138,12 @@ export function buildSceneArtRequestPayload(opts = {}, state = {}, stageEl = nul
   }
   if (String(promptOverride || "").trim()) payload.prompt_override = String(promptOverride).trim();
   if (String(triggerSource || "").trim()) payload.trigger_source = String(triggerSource).trim();
+  const effBaseArtKey = String(baseArtKey || (effMode === "edit" ? artMeta.art_key : "") || "").trim();
+  const effBaseCacheKey = String(baseCacheKey || (effMode === "edit" ? artMeta.cache_key : "") || "").trim();
+  const effBaseEtag = String(baseEtag || (effMode === "edit" ? artMeta.etag : "") || "").trim();
+  if (effBaseArtKey) payload.base_art_key = effBaseArtKey;
+  if (effBaseCacheKey) payload.base_cache_key = effBaseCacheKey;
+  if (effBaseEtag) payload.base_etag = effBaseEtag;
   return payload;
 }
 
@@ -128,6 +161,28 @@ export function isChipActiveInNote(note, chip) {
 /**
  * 纯函数：点击快捷标签时，优雅追加或移除对应片段（中文顿号分隔，严格不超过 500 字）。
  */
+export function tryToggleChipInNote(note, chip, maxLen = MAX_CUSTOM_NOTE_LEN) {
+  const raw = String(note || "").trim();
+  const text = String(chip?.text || chip?.label || "").trim();
+  const label = String(chip?.label || "").trim();
+  if (!text) return { value: raw, overflow: false, maxLen };
+
+  const sepRe = /[、，,\s]+$/;
+  const leadRe = /^[、，,\s]+/;
+  const cleanJoin = (s) =>
+    s
+      .replace(/[、，,]{2,}/g, "、")
+      .replace(/^[、，,\s]+|[、，,\s]+$/g, "")
+      .trim();
+
+  if (raw.includes(text)) return { value: cleanJoin(raw.replace(text, "")), overflow: false, maxLen };
+  if (label && raw.includes(label)) return { value: cleanJoin(raw.replace(label, "")), overflow: false, maxLen };
+  const base = raw.replace(sepRe, "");
+  const next = base ? `${base}、${text.replace(leadRe, "")}` : text;
+  if (next.length > maxLen) return { value: raw, overflow: true, maxLen };
+  return { value: next, overflow: false, maxLen };
+}
+
 export function toggleChipInNote(note, chip, maxLen = MAX_CUSTOM_NOTE_LEN) {
   const raw = String(note || "").trim();
   const text = String(chip?.text || chip?.label || "").trim();
@@ -165,15 +220,18 @@ export function computeEditModeAvailability(state) {
       state?.scene_snapshot?.backdrop_url
   );
   const backendSupported = Boolean(caps.scene_art_edit_supported);
-  const available = hasBaseArt && backendSupported;
+  const backendReady = typeof caps.scene_art_edit_ready === "boolean" ? caps.scene_art_edit_ready : true;
+  const available = hasBaseArt && backendSupported && backendReady;
 
   let reason = "";
   if (!hasBaseArt) {
     reason = "当前地点尚未生成场景底图，请先生成一幅场景图后再基于当前图微调。";
-  } else if (!backendSupported) {
+  } else if (!backendSupported || !backendReady) {
     reason =
       String(caps.scene_art_edit_reason || "").trim() ||
-      "当前生图后端暂不支持基于当前图微调，请使用「按需求重绘（文生图）」。";
+      (!backendReady
+        ? "当前场景底图尚未就绪（原图暂不可用于编图），请稍候或手动切换为「按需求重绘」。"
+        : "当前生图后端暂不支持基于当前图微调，请使用「按需求重绘（文生图）」。");
   } else {
     reason =
       String(caps.scene_art_edit_reason || "").trim() ||
@@ -184,6 +242,7 @@ export function computeEditModeAvailability(state) {
     available,
     hasBaseArt,
     backendSupported,
+    backendReady,
     reason,
     llmRefineAvailable: Boolean(caps.scene_art_llm_refine_available),
   };
@@ -204,14 +263,78 @@ export class SceneCustomArtPopover {
     this._llmTouchedByUser = false;
     this._promptManuallyEdited = false;
     this._previewLoading = false;
+    this._previewStale = false;
     this._previewReqId = 0;
     this._isComposing = false;
     this._docBound = false;
+    this._destroyed = false;
+    this._sceneIdentityKey = "";
+    this._drafts = new Map();
 
     this._onDocKeyDown = (e) => this._handleDocKeyDown(e);
     this._onDocPointerDown = (e) => this._handleDocPointerDown(e);
 
     this._bindEvents();
+  }
+
+  _activeNoteLimit() {
+    return MAX_CUSTOM_NOTE_LEN;
+  }
+
+  _invalidatePreview() {
+    this._previewReqId += 1;
+    this._previewLoading = false;
+    if (!this._promptManuallyEdited && this._el("scene-custom-prompt-override")?.value?.trim()) {
+      this._previewStale = true;
+    }
+    this._syncPromptBadge();
+  }
+
+  _captureDraft() {
+    return {
+      note: String(this._el("scene-custom-note")?.value || ""),
+      negative: String(this._el("scene-custom-negative-prompt")?.value || ""),
+      caption: String(this._el("scene-custom-caption")?.value || ""),
+      override: String(this._el("scene-custom-prompt-override")?.value || ""),
+      promptManuallyEdited: this._promptManuallyEdited,
+      mode: this.mode,
+      promptMode: this.promptMode,
+    };
+  }
+
+  _applyDraft(draft = null) {
+    const d = draft || { note: "", negative: "", caption: "", override: "", promptManuallyEdited: false, mode: "generate", promptMode: this.promptMode };
+    const noteEl = this._el("scene-custom-note");
+    const negEl = this._el("scene-custom-negative-prompt");
+    const capEl = this._el("scene-custom-caption");
+    const ovEl = this._el("scene-custom-prompt-override");
+    if (noteEl) noteEl.value = d.note || "";
+    if (negEl) negEl.value = d.negative || "";
+    if (capEl) capEl.value = d.caption || "";
+    if (ovEl) ovEl.value = d.override || "";
+    this._promptManuallyEdited = Boolean(d.promptManuallyEdited);
+    this._previewStale = false;
+    this.mode = d.mode === "edit" ? "edit" : "generate";
+    if (SCENE_PROMPT_MODES.includes(d.promptMode)) this.promptMode = d.promptMode;
+  }
+
+  _syncSceneDraftScope(state) {
+    const ident = resolveSceneArtBaseIdentity(state);
+    if (!this._sceneIdentityKey) {
+      this._sceneIdentityKey = ident.key;
+      return ident;
+    }
+    if (ident.key !== this._sceneIdentityKey) {
+      this._drafts.set(this._sceneIdentityKey, this._captureDraft());
+      if (this._drafts.size > 24) this._drafts.delete(this._drafts.keys().next().value);
+      this._sceneIdentityKey = ident.key;
+      this._previewReqId += 1;
+      this._previewLoading = false;
+      this._clearWarningBanner();
+      this._clearInlineMsg();
+      this._applyDraft(this._drafts.get(ident.key) || null);
+    }
+    return ident;
   }
 
   _el(id) {
@@ -240,11 +363,13 @@ export class SceneCustomArtPopover {
         this._syncNoteUi();
       });
       noteEl.addEventListener("input", () => {
-        const cap = MAX_CUSTOM_NOTE_LEN;
+        const cap = this._activeNoteLimit();
         if (noteEl.value.length > cap) {
-          noteEl.value = noteEl.value.slice(0, cap);
+          this._showInlineMsg(`当前内容 ${noteEl.value.length} 字，超出本模式 ${cap} 字上限，请精简后再提交。`);
+        } else {
+          this._clearInlineMsg();
         }
-        this._clearInlineMsg();
+        this._invalidatePreview();
         this._syncNoteUi();
       });
       noteEl.addEventListener("keydown", (e) => this._handleSubmitShortcut(e));
@@ -270,13 +395,17 @@ export class SceneCustomArtPopover {
           const cid = btn.getAttribute("data-quick-chip");
           const chip = QUICK_SCENE_ART_CHIPS.find((c) => c.id === cid);
           if (!chip || !noteEl) return;
-          noteEl.value = toggleChipInNote(noteEl.value, chip, MAX_CUSTOM_NOTE_LEN);
+          const cap = this._activeNoteLimit();
+          const next = tryToggleChipInNote(noteEl.value, chip, cap);
+          if (next.overflow) {
+            this._showInlineMsg(`已接近 ${cap} 字上限，无法完整加入「${chip.label}」，已保留原有内容。`);
+            return;
+          }
+          noteEl.value = next.value;
           this._clearInlineMsg();
+          this._invalidatePreview();
           this._syncNoteUi();
           noteEl.focus();
-          if (this._isAdvancedOpen() && !this._promptManuallyEdited) {
-            this.loadPromptPreview();
-          }
         });
       });
     }
@@ -287,9 +416,7 @@ export class SceneCustomArtPopover {
         btn.addEventListener("click", () => {
           const next = String(btn.getAttribute("data-prompt-mode") || "blend_scene");
           this.setPromptMode(next);
-          if (this._isAdvancedOpen() && !this._promptManuallyEdited) {
-            this.loadPromptPreview();
-          }
+          this._invalidatePreview();
         });
       });
     }
@@ -298,9 +425,7 @@ export class SceneCustomArtPopover {
     this._el("scene-custom-llm-provider")?.addEventListener("change", (e) => {
       this.selectedLlmProvider = String(e.target.value || "").trim();
       this._clearWarningBanner();
-      if (this._isAdvancedOpen() && !this._promptManuallyEdited) {
-        this.loadPromptPreview();
-      }
+      this._invalidatePreview();
     });
     this._el("btn-scene-llm-set-default")?.addEventListener("click", async () => {
       const pid = String(this._el("scene-custom-llm-provider")?.value || "").trim();
@@ -326,6 +451,7 @@ export class SceneCustomArtPopover {
       createImeGuard(negEl);
       negEl.addEventListener("compositionstart", () => { this._isComposing = true; });
       negEl.addEventListener("compositionend", () => { this._isComposing = false; });
+      negEl.addEventListener("input", () => this._invalidatePreview());
       negEl.addEventListener("keydown", (e) => this._handleSubmitShortcut(e));
     }
 
@@ -337,9 +463,8 @@ export class SceneCustomArtPopover {
           if (btn.disabled) return;
           const nextMode = btn.getAttribute("data-scene-art-mode") === "edit" ? "edit" : "generate";
           this.setMode(nextMode);
-          if (this._isAdvancedOpen() && !this._promptManuallyEdited) {
-            this.loadPromptPreview();
-          }
+          this._clearInlineMsg();
+          this._invalidatePreview();
         });
       });
     }
@@ -364,9 +489,7 @@ export class SceneCustomArtPopover {
     this._el("scene-custom-llm-refine")?.addEventListener("change", (e) => {
       this._llmTouchedByUser = true;
       this.refineWithLlm = Boolean(e.target.checked);
-      if (this._isAdvancedOpen() && !this._promptManuallyEdited) {
-        this.loadPromptPreview();
-      }
+      this._invalidatePreview();
     });
 
     // Collapsible advanced prompt preview
@@ -468,8 +591,8 @@ export class SceneCustomArtPopover {
   /**
    * 展示提示词润色失败或拒绝的原因。
    */
-  showActionableWarning(res = {}) {
-    if (typeof document === "undefined" || !res) return;
+  showActionableWarning(res = {}, { autoOpen = false } = {}) {
+    if (typeof document === "undefined" || !res || this._destroyed) return;
     const banner = this._el("scene-custom-art-warning-banner");
     if (!banner) return;
 
@@ -481,8 +604,10 @@ export class SceneCustomArtPopover {
       return;
     }
 
+    // 面板已关闭或已销毁时绝不主动重新弹出，仅在面板开启或明确允许自动打开时展示内嵌横幅
     if (!this.isOpen) {
-      this.open();
+      if (autoOpen) this.open();
+      else return;
     }
 
     if (isRefineIssue) {
@@ -498,7 +623,7 @@ export class SceneCustomArtPopover {
       banner.querySelector("#btn-warn-switch-llm")?.addEventListener("click", () => {
         const sel = this._el("scene-custom-llm-provider");
         if (sel && sel.options.length > 1) {
-          sel.scrollIntoView?.({ behavior: "smooth", block: "center" });
+          sel.scrollIntoView?.({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
           sel.focus();
         } else {
           this.close();
@@ -517,12 +642,17 @@ export class SceneCustomArtPopover {
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-pressed", String(active));
     });
+    const cap = this._activeNoteLimit();
     const noteEl = this._el("scene-custom-note");
     if (noteEl) {
-      noteEl.maxLength = MAX_CUSTOM_NOTE_LEN;
+      // 不静默截断既有草稿：仅超限时给出明确提示，由用户自行精简
+      noteEl.maxLength = Math.max(cap, noteEl.value.length);
       noteEl.placeholder = this.promptMode === "custom_priority"
         ? "用户指令优先：剥离默认日常宽景样板词，仅保留角色外观与你的精确画面要求…"
         : "例如：换成黄昏逆光、窗外飘细雪、镜头拉远一点露出整架钢琴…";
+      if (noteEl.value.length > cap) {
+        this._showInlineMsg(`当前内容 ${noteEl.value.length} 字，超出该模式 ${cap} 字上限（已保留原文，请精简后再提交）。`);
+      }
     }
     const llmCb = this._el("scene-custom-llm-refine");
     if (llmCb) llmCb.checked = Boolean(this.refineWithLlm);
@@ -589,8 +719,7 @@ export class SceneCustomArtPopover {
     });
 
     if (mode === "edit" || mode === "generate") {
-      const avail = computeEditModeAvailability(store.state);
-      this.setMode(mode === "edit" && avail.available ? "edit" : "generate");
+      this.setMode(mode);
     }
 
     this.app?.mobileUx?.closeSheet?.();
@@ -623,6 +752,8 @@ export class SceneCustomArtPopover {
     const trigger = this._el("btn-scene-custom-art-trigger");
     this.isOpen = false;
     this._isComposing = false;
+    this._previewReqId += 1;
+    this._previewLoading = false;
     document.documentElement.classList.remove("mc-custom-art-open");
     if (trigger) trigger.setAttribute("aria-expanded", "false");
     if (pop) {
@@ -700,6 +831,9 @@ export class SceneCustomArtPopover {
       } else if (this._promptManuallyEdited) {
         badge.textContent = "已手改";
         badge.classList.add("is-edited");
+      } else if (this._previewStale) {
+        badge.textContent = "预览待刷新";
+        badge.classList.remove("is-edited");
       } else {
         badge.textContent = "自动拼接";
         badge.classList.remove("is-edited");
@@ -710,6 +844,8 @@ export class SceneCustomArtPopover {
 
   syncFromState(state) {
     if (typeof document === "undefined" || !state) return;
+
+    this._syncSceneDraftScope(state);
 
     // Close smoothly if user left Scene view
     if (this.isOpen && state.activeView !== "scene") {
@@ -733,13 +869,12 @@ export class SceneCustomArtPopover {
       editBtn.classList.toggle("is-disabled", !editInfo.available);
       editBtn.title = editInfo.reason;
     }
-    if (!editInfo.available && this.mode === "edit") {
-      this.setMode("generate");
-    } else {
-      this.setMode(this.mode);
-    }
+    // 保留用户的编图意图，不静默切回文生图导致误触发整图重绘
+    this.setMode(this.mode);
     if (editHint) {
-      editHint.textContent = editInfo.reason;
+      editHint.textContent = !editInfo.available && this.mode === "edit"
+        ? `${editInfo.reason} 若需全新绘制，请手动切换至「按需求重绘」。`
+        : editInfo.reason;
       editHint.classList.toggle("is-ready", editInfo.available);
     }
 
@@ -794,30 +929,37 @@ export class SceneCustomArtPopover {
 
   async loadPromptPreview() {
     const overrideEl = this._el("scene-custom-prompt-override");
-    if (!overrideEl) return;
+    if (!overrideEl || !this.isOpen || this._destroyed) return;
     const reqId = ++this._previewReqId;
+    const ident = resolveSceneArtBaseIdentity(store.state);
     this._previewLoading = true;
+    this._previewStale = false;
     this._syncPromptBadge();
     try {
       const note = String(this._el("scene-custom-note")?.value || "").trim();
       const negPrompt = String(this._el("scene-custom-negative-prompt")?.value || "").trim();
       const res = await apiClient.previewScenePrompt({
-        role_id: store.state.world?.role_id,
-        place_id: store.state.scene_snapshot?.place_id,
+        role_id: ident.role_id || store.state.world?.role_id,
+        world_id: ident.world_id || store.state.world?.world_id,
+        place_id: ident.place_id || store.state.scene_snapshot?.place_id,
         custom_note: note,
         mode: this.mode,
         prompt_mode: this.promptMode,
         negative_prompt: negPrompt,
         llm_provider_id: this.selectedLlmProvider || "",
         refine_prompt_with_llm: this.refineWithLlm,
+        ...(this.mode === "edit" && ident.art_key ? { base_art_key: ident.art_key } : {}),
+        ...(this.mode === "edit" && ident.cache_key ? { base_cache_key: ident.cache_key } : {}),
+        ...(this.mode === "edit" && ident.etag ? { base_etag: ident.etag } : {}),
       });
-      if (reqId !== this._previewReqId) return;
+      if (reqId !== this._previewReqId || !this.isOpen || this._destroyed) return;
+      if (resolveSceneArtBaseIdentity(store.state).key !== ident.key) return;
       if (
         res?.llm_refine_status === "refused" ||
         res?.llm_refine_status === "failed" ||
         res?.llm_refine_status === "unavailable"
       ) {
-        this.showActionableWarning(res);
+        this.showActionableWarning(res, { autoOpen: false });
       } else {
         this._clearWarningBanner();
       }
@@ -825,7 +967,7 @@ export class SceneCustomArtPopover {
         overrideEl.value = res.prompt;
       }
     } catch (err) {
-      if (reqId === this._previewReqId) {
+      if (reqId === this._previewReqId && this.isOpen && !this._destroyed) {
         this._showInlineMsg(err?.message || "加载提示词预览失败，可直接开始绘景。");
       }
     } finally {
@@ -840,20 +982,27 @@ export class SceneCustomArtPopover {
     if (store.state.sceneArtGenerating || this.app?.artJobTracker?.hasActiveSceneJob?.()) {
       return false;
     }
-    const maxLen = MAX_CUSTOM_NOTE_LEN;
-    const customNote = String(this._el("scene-custom-note")?.value || "").trim().slice(0, maxLen);
+    const maxLen = this._activeNoteLimit();
+    const rawNote = String(this._el("scene-custom-note")?.value || "").trim();
+    if (rawNote.length > maxLen) {
+      this._showInlineMsg(`当前内容 ${rawNote.length} 字，超出本模式 ${maxLen} 字上限，请精简后再提交。`);
+      this._el("scene-custom-note")?.focus();
+      return false;
+    }
+    const customNote = rawNote;
     const negativePrompt = String(this._el("scene-custom-negative-prompt")?.value || "").trim().slice(0, 1200);
     const caption = String(this._el("scene-custom-caption")?.value || "").trim().slice(0, 80);
     const promptOverride = this._promptManuallyEdited
       ? String(this._el("scene-custom-prompt-override")?.value || "").trim()
       : "";
 
+    const ident = resolveSceneArtBaseIdentity(store.state);
     const editInfo = computeEditModeAvailability(store.state);
     const effMode = this.mode === "edit" ? "edit" : "generate";
 
     if (effMode === "edit") {
       if (!editInfo.available) {
-        this._showInlineMsg(editInfo.reason);
+        this._showInlineMsg(`${editInfo.reason} 若需全新重绘，请手动切换为「按需求重绘」。`);
         return false;
       }
       if (!customNote && !promptOverride) {
@@ -877,6 +1026,11 @@ export class SceneCustomArtPopover {
 
     return this.app.generateSceneArt({
       force: true,
+      placeId: ident.place_id || store.state.scene_snapshot?.place_id,
+      expectedIdentityKey: ident.key,
+      baseArtKey: effMode === "edit" ? ident.art_key : "",
+      baseCacheKey: effMode === "edit" ? ident.cache_key : "",
+      baseEtag: effMode === "edit" ? ident.etag : "",
       pinToPlace: true,
       customNote,
       negativePrompt,
@@ -893,6 +1047,7 @@ export class SceneCustomArtPopover {
   }
 
   destroy() {
+    this._destroyed = true;
     this.close();
   }
 }

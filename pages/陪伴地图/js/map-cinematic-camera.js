@@ -63,9 +63,21 @@ export function stepCriticallyDampedSpring(
   return { position: nextPos, velocity: nextVel };
 }
 
+const SPRING_EASE_END = 1 - Math.exp(-6.5) * (1 + 6.5 * 0.42);
+
 export function springEaseOut(t) {
   const x = Math.max(0, Math.min(1, Number(t) || 0));
-  return 1 - Math.exp(-6.5 * x) * (1 + 6.5 * x * 0.42);
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  return (1 - Math.exp(-6.5 * x) * (1 + 6.5 * x * 0.42)) / SPRING_EASE_END;
+}
+
+function prefersReducedMotion() {
+  try {
+    return Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+  } catch (_) {
+    return false;
+  }
 }
 
 export const AERIAL_LONG_HAUL_FRAMING = Object.freeze({
@@ -160,20 +172,23 @@ export class CinematicCameraController {
     this._orbitRaf = null;
     this._lastTs = 0;
     this._pendingMoveEnd = null;
+    this._pendingMap = null;
+    this._flightToken = 0;
+    this._flightCancelled = false;
     this._cancelCleanups = [];
+  }
+
+  cancelFlightAndOrbit() {
+    this._flightToken += 1;
+    this._flightCancelled = true;
+    this.stopOrbit();
   }
 
   attachUserCancelListeners(map) {
     this.detachUserCancelListeners();
     const canvas = map?.getCanvas?.();
     if (!canvas) return;
-    const cancelAll = () => {
-      if (this.orbiting) this.stopOrbit();
-      if (this._pendingMoveEnd) {
-        try { map.off?.("moveend", this._pendingMoveEnd); } catch (_) {}
-        this._pendingMoveEnd = null;
-      }
-    };
+    const cancelAll = () => this.cancelFlightAndOrbit();
     const events = ["pointerdown", "wheel", "touchstart"];
     for (const ev of events) {
       canvas.addEventListener(ev, cancelAll, { passive: true });
@@ -189,11 +204,12 @@ export class CinematicCameraController {
   }
 
   _clearPendingArrival() {
-    const map = this._getMap?.();
+    const map = this._pendingMap || this._getMap?.();
     if (this._pendingMoveEnd && map) {
       try { map.off?.("moveend", this._pendingMoveEnd); } catch (_) {}
     }
     this._pendingMoveEnd = null;
+    this._pendingMap = null;
   }
 
   stopOrbit() {
@@ -263,6 +279,9 @@ export class CinematicCameraController {
     const map = this._getMap?.();
     if (!map || !Number.isFinite(lat) || !Number.isFinite(lng)) return null;
     this.stopOrbit();
+    const token = ++this._flightToken;
+    this._flightCancelled = false;
+    const reduced = prefersReducedMotion();
     const state = this._getState?.();
     const cur = map.getCenter?.();
     const distKm = cur && Number.isFinite(cur.lat) ? haversineDistanceKm(cur.lat, cur.lng, lat, lng) : 0;
@@ -282,20 +301,26 @@ export class CinematicCameraController {
       minZoom: map.getMinZoom?.() ?? 1.3,
       padding: extra.padding ?? resolveDefaultMapCameraPadding(zoom),
     });
-    try {
-      map.flyTo?.(opts);
-    } catch (_) {}
+    if (reduced) opts.duration = 0;
 
-    if (typeof extra.onArrive === "function") {
+    if (typeof extra.onArrive === "function" && !reduced) {
       const cb = () => {
-        if (this._pendingMoveEnd === cb) {
+        if (this._pendingMoveEnd === cb && this._flightToken === token && !this._flightCancelled && this._getMap?.() === map) {
           this._pendingMoveEnd = null;
+          this._pendingMap = null;
           extra.onArrive();
         }
       };
       this._pendingMoveEnd = cb;
+      this._pendingMap = map;
       map.once?.("moveend", cb);
     }
+
+    try {
+      if (reduced && typeof map.jumpTo === "function") map.jumpTo({ center: opts.center, zoom: opts.zoom, pitch: opts.pitch, bearing: opts.bearing, padding: opts.padding });
+      else map.flyTo?.(opts);
+    } catch (_) {}
+
     return opts;
   }
 

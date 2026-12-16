@@ -4,14 +4,14 @@
  */
 
 import { apiClient, detectPageScope } from "./api-client.js";
-import { store, resolveUserFocusLatLng } from "./state-store.js";
+import { store, resolveUserFocusLatLng, sameSceneArt } from "./state-store.js";
 import { syncSceneToChat } from "./scene-context.js";
 import { UiPanels } from "./ui-panels.js";
 import { readAvatar } from "./avatar-requests.js";
 import { avatarBelongsTo, sameAvatarVersion } from "./avatar-state.js";
 import { setupAdaptiveRealtimeSync, routeSseEventToApp } from "./sse-sync-client.js";
 import { attachRenderTierLifecycle } from "./render-tier-manager.js";
-import { hydratePhotoPins } from "./photo-pin-hydrator.js";
+const hydratePhotoPins = (...a) => import("./photo-pin-hydrator.js?v=1.1.0").then((m) => m.hydratePhotoPins(...a));
 import { EcosystemBridgeController } from "./ecosystem-bridge.js";
 import { attachLazyControllers } from "./lazy-controllers.js";
 import { ensureGlobalImeTracking, isImeEventGuarded } from "./ime-guard.js";
@@ -261,9 +261,14 @@ class MapCompanionApp {
 
   async _hydrateSceneArt(force = false, { commit = true } = {}) {
     const art = store.state.scene_art, isHost = apiClient.isDashboardHost;
-    const target = store.target;
+    const target = store.target, placeId = store.state.scene_snapshot?.place_id || "";
+    const sameCurrent = () => store.target === target &&
+      (store.state.scene_snapshot?.place_id || "") === placeId &&
+      (!art ? !store.state.scene_art?.has_art : sameSceneArt(art, store.state.scene_art, placeId, placeId) ||
+        (art.art_key && art.art_key === store.state.scene_art?.art_key) ||
+        (!art.art_key && !store.state.scene_art?.art_key && art.cache_key === store.state.scene_art?.cache_key && art.etag === store.state.scene_art?.etag));
     const done = (payload) => {
-      if (store.target !== target || art?.cache_key !== store.state.scene_art?.cache_key) return null;
+      if (!sameCurrent()) return null;
       if (!commit) return { scene_art: payload };
       store.applySceneArt(payload, { isDashboardHost: isHost });
       return null;
@@ -273,10 +278,11 @@ class MapCompanionApp {
       return null;
     }
     if (!isHost) return done(art);
-    if ((!force && art.data_url && store.state.resolvedSceneArtSrc) || !art.cache_key) return null;
+    const lookupKey = art.art_key || art.cache_key;
+    if ((!force && art.data_url && store.state.resolvedSceneArtSrc) || !lookupKey) return null;
     try {
-      const res = await apiClient.getSceneArtData(art.cache_key);
-      if (res) return done(res);
+      const res = await apiClient.getSceneArtData(lookupKey, { role_id: target.role_id, world_id: target.world_id });
+      if (res) return done({ ...art, ...res });
     } catch (_) {}
     return null;
   }
@@ -347,7 +353,8 @@ class MapCompanionApp {
         if (moved || store.state.avatar?.etag !== prevEtag || !sameAvatarVersion(before.avatar, store.state.avatar)) media.push(this._hydrateAvatar(true));
         if (moved || store.state.brand_icon?.etag !== prevBrandEtag) media.push(this._hydrateBrandIcon(true));
         if (store.state.scope !== "group" && (moved || store.state.user_avatar?.etag !== prevUserAvEtag || !sameAvatarVersion(before.user_avatar, store.state.user_avatar))) media.push(this.userAvatar.refresh(true));
-        if (moved || before.scene_art?.cache_key !== store.state.scene_art?.cache_key) media.push(this._hydrateSceneArt(true));
+        if (moved || !sameSceneArt(before.scene_art, store.state.scene_art, before.scene_snapshot?.place_id, store.state.scene_snapshot?.place_id) ||
+            (store.state.scene_art?.has_art && !store.state.resolvedSceneArtSrc)) media.push(this._hydrateSceneArt(true));
         if (read.full) media.push(this.hydrateWorldBackdrops(), hydratePhotoPins(apiClient, store));
         const refreshed = store.target;
         await Promise.all(media);
@@ -431,6 +438,10 @@ class MapCompanionApp {
     }
     if (view !== "indoor" && store.state.activeView === "indoor") {
       this.indoorStudio?.onViewLeave?.();
+    }
+    if (view !== "map") {
+      this.onboardingTour?.cancelAutoStart?.();
+      this.mapEngine?.cinematicCam?.cancelFlightAndOrbit?.();
     }
     store.set({ activeView: view }, "view_switch");
     if (view === "map") {
@@ -764,10 +775,21 @@ class MapCompanionApp {
     const placeId = opts.placeId || store.state.scene_snapshot?.place_id;
     if (target.scope !== "private" || !store.getPlaceById(placeId)) return false;
     if (store.state.sceneArtGenerating || this.artJobTracker?.hasActiveSceneJob?.()) return false;
+    const submitToken = this.artJobTracker?.beginSubmission?.("scene_art", target);
     store.set({ sceneArtGenerating: true }, "scene_art_loading");
     try {
       await this.ensureCustomSceneArt();
       if (target !== store.target || !store.getPlaceById(placeId)) return false;
+      if (opts.mode === "edit") {
+        const liveArt = store.state.scene_art || store.state.scene_snapshot?.scene_art || {};
+        const livePlace = store.state.scene_snapshot?.place_id || "";
+        const sameBase = (!opts.baseArtKey || !liveArt.art_key || liveArt.art_key === opts.baseArtKey) &&
+          (!opts.baseCacheKey || !liveArt.cache_key || liveArt.cache_key === opts.baseCacheKey);
+        if (livePlace !== placeId || !sameBase) {
+          if (!silentFail) this.ui.toast("当前场景或底图已切换，已取消本次编图微调，请确认新画面后再试。", "warn");
+          return false;
+        }
+      }
       const buildPayload = this._buildSceneArtRequestPayload;
       const req = typeof buildPayload === "function"
         ? buildPayload(opts, store.state, document.getElementById("scene-stage"), apiClient.isDashboardHost)
@@ -775,8 +797,13 @@ class MapCompanionApp {
       const res = await apiClient.generateSceneArt({ ...req, ...target, place_id: placeId, selected_place: opts.selectedPlace === true });
       if (target !== store.target) return false;
       if (res?.async && res?.job) {
-        this.artJobTracker.trackJob(res.job);
-        if (!silentFail) this.ui.toast(res.message || "已转入后台绘制，切换插件或刷新页面也不会丢失结果");
+        const job = { ...res.job, role_id: res.job.role_id || target.role_id, world_id: res.job.world_id || target.world_id, scope: res.job.scope || target.scope };
+        const tracked = await this.artJobTracker.trackJob(job);
+        if (!silentFail) {
+          this.ui.toast(tracked === false
+            ? `任务已受理（${job.job_id}），追踪模块暂不可用，请稍后刷新查询，无需重复提交。`
+            : res.message || "已转入后台绘制，切换插件或刷新页面也不会丢失结果", tracked === false ? "warn" : undefined);
+        }
         return true;
       }
       const artPayload = res?.scene_art || res;
@@ -796,6 +823,7 @@ class MapCompanionApp {
       if (!silentFail) this.ui.toast(err.message || "调用生图绘制场景失败", "risk");
       return false;
     } finally {
+      this.artJobTracker?.endSubmission?.(submitToken);
       if (target === store.target && !this.artJobTracker?.hasActiveSceneJob?.()) store.set({ sceneArtGenerating: false }, "scene_art_done");
     }
   }
@@ -1030,41 +1058,18 @@ class MapCompanionApp {
       document.getElementById("btn-toggle-drag-edit")?.click();
     });
 
-    // 对话建世界模态窗
+    // 对话建世界模态窗（按需加载 world-transfer.js 中的安全提交器：去重、回执短路、建后载入失败仅重试读取）
     document.getElementById("btn-open-ai-builder")?.addEventListener("click", () => {
       store.set({ workshopOpen: false }, "workshop_toggle");
       this.ui.openModal("modal-ai-builder");
     });
     document.getElementById("ai-builder-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const btn = document.getElementById("btn-submit-ai-builder");
-      const prompt = document.getElementById("ai-builder-prompt").value.trim();
-      const mode = document.getElementById("ai-builder-mode").value;
-      const theme_id = document.getElementById("ai-builder-theme").value;
-      if (!prompt) return;
-      btn.disabled = true;
-      btn.textContent = "正在构建世界…";
       try {
-        const res = await apiClient.buildWorldFromPrompt({
-          prompt,
-          mode,
-          theme_id,
-          role_id: store.state.world?.role_id,
-        });
-        const newWorldId = res?.world?.world_id;
-        const fresh = await apiClient.bootstrap({
-          world_id: newWorldId,
-          role_id: store.state.world?.role_id,
-          scope: store.state.scope,
-        });
-        store.applyBootstrap(fresh);
-        this.ui.closeModal("modal-ai-builder");
-        this.ui.toast(res?.summary || `新世界「${res?.world?.name || ""}」已就绪！`);
+        const { submitAiWorldBuilder } = await import("./world-transfer.js?v=1.1.0");
+        await submitAiWorldBuilder(this);
       } catch (err) {
-        this.ui.toast(err.message || "创建世界失败", "risk");
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "生成并进入世界";
+        this.ui.toast(err?.message || "创建世界失败", "risk");
       }
     });
 

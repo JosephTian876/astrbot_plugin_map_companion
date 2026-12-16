@@ -9,12 +9,17 @@ import { resolveUserFocusLatLng, safeStorageRemove, store } from "./state-store.
 import { displayTheme, resolveCanonicalTheme } from "./ecosystem-bridge.js";
 import { mcIcon, resolveTransitModeMeta } from "./mc-icons.js";
 import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
-import { attachPhotoLightboxActions, hydratePin, resolvePhotoSrc } from "./photo-pin-hydrator.js";
 import { estimateGeodesicDestinationLite, formatJourneyProgress, formatRouteDurationZh, isPlaceUndiscovered, journeySignature, renderJourneyStatusAndQueue, stopSelection } from "./journey-planner.js";
 import { syncBrandIconDom, TopbarController } from "./topbar-controller.js";
 
-function esc(str) {
-  return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+function esc(str) { return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+function quickPhotoSrc(pin) {
+  if (!pin || typeof pin !== "object") return "";
+  if (typeof window !== "undefined" && window.MapCompanionPhotoHydrator?.resolvePhotoSrc) return window.MapCompanionPhotoHydrator.resolvePhotoSrc(pin, apiClient);
+  if (typeof pin.data_url === "string" && pin.data_url.startsWith("data:image/")) return pin.data_url;
+  const raw = String(pin.thumb_ref || "").trim();
+  if (!raw || raw.startsWith("companion_media:") || apiClient.isDashboardHost) return "";
+  return raw.startsWith("./") || raw.startsWith("/") || raw.startsWith("http") ? apiClient.resolveAssetUrl(raw) : "";
 }
 
 const REALISM_COPY = {
@@ -471,32 +476,15 @@ export class UiPanels {
     if (photoStrip) {
       const pins = (state.photo_pins || []).filter((p) => p && (p.thumb_ref || p.data_url));
       if (!pins.length) {
-        photoStrip.innerHTML = `
-          <div class="mc-empty-gallery">
-            <div class="mc-empty-gallery-icon">📷</div>
-            <p class="mc-hint">还没有真实照片钉，点「＋ 钉一张」可调用生图绘制、上传本地照片或同步陪伴生活照。</p>
-          </div>
-        `;
+        photoStrip.innerHTML = `<div class="mc-empty-gallery"><div class="mc-empty-gallery-icon">📷</div><p class="mc-hint">还没有真实照片钉，点「＋ 钉一张」可调用生图绘制、上传本地照片或同步陪伴生活照。</p></div>`;
       } else {
-        photoStrip.innerHTML = pins
-          .slice(0, 6)
-          .map((pin) => {
-            const imgSrc = resolvePhotoSrc(pin, apiClient);
-            const thumbBody = imgSrc
-              ? `<img class="mc-polaroid-img" src="${esc(imgSrc)}" alt="${esc(pin.caption || "")}" />`
-              : `<span class="mc-polaroid-fallback" aria-hidden="true">📷</span>`;
-            return `<button type="button" class="mc-polaroid-mini" data-pin-id="${esc(pin.pin_id)}"><div class="mc-polaroid-thumb">${thumbBody}<span class="mc-polaroid-date">${esc(String(pin.taken_at || "").slice(5, 10))}</span></div><div class="mc-polaroid-caption">${esc(pin.caption || "")}</div></button>`;
-          })
-          .join("");
-        photoStrip.querySelectorAll("img.mc-polaroid-img").forEach((img) => {
-          img.addEventListener("error", () => { img.hidden = true; }, { once: true });
-        });
-        photoStrip.querySelectorAll("[data-pin-id]").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            const pin = pins.find((p) => p.pin_id === btn.getAttribute("data-pin-id"));
-            if (pin) this.openPhotoLightbox(pin);
-          });
-        });
+        photoStrip.innerHTML = pins.slice(0, 6).map((pin) => {
+          const imgSrc = quickPhotoSrc(pin);
+          const thumbBody = imgSrc ? `<img class="mc-polaroid-img" src="${esc(imgSrc)}" alt="${esc(pin.caption || "")}" />` : `<span class="mc-polaroid-fallback" aria-hidden="true">📷</span>`;
+          return `<button type="button" class="mc-polaroid-mini" data-pin-id="${esc(pin.pin_id)}"><div class="mc-polaroid-thumb">${thumbBody}<span class="mc-polaroid-date">${esc(String(pin.taken_at || "").slice(5, 10))}</span></div><div class="mc-polaroid-caption">${esc(pin.caption || "")}</div></button>`;
+        }).join("");
+        photoStrip.querySelectorAll("img.mc-polaroid-img").forEach((img) => img.addEventListener("error", () => { img.hidden = true; }, { once: true }));
+        photoStrip.querySelectorAll("[data-pin-id]").forEach((btn) => btn.addEventListener("click", () => { const p = pins.find((x) => x.pin_id === btn.getAttribute("data-pin-id")); if (p) this.openPhotoLightbox(p); }));
       }
     }
 
@@ -668,11 +656,13 @@ export class UiPanels {
     const qcSlot = document.getElementById("pop-quick-chat-slot");
     if (!place || state.activeView !== "map") {
       pop.classList.remove("is-open");
+      pop.inert = true;
       closeQuickChat(qcSlot);
       this._popQcPlaceId = null;
       return;
     }
     pop.classList.add("is-open");
+    pop.inert = false;
     if (this._popQcPlaceId !== place.place_id) closeQuickChat(qcSlot);
     this._popQcPlaceId = place.place_id;
     document.getElementById("pop-place-name").textContent = place.name || "";
@@ -1053,17 +1043,25 @@ export class UiPanels {
   openPhotoLightbox(pin) {
     const body = document.getElementById("photo-lightbox-body");
     if (!body || !pin) return;
+    const openSeq = String((this._photoLightboxOpenSeq = (this._photoLightboxOpenSeq || 0) + 1));
+    if (body.dataset) { body.dataset.lightboxSeq = openSeq; body.dataset.lightboxPinId = String(pin.pin_id || pin.photo_id || ""); }
     const placeName = (this.state?.places || []).find((p) => p.place_id === pin.place_id)?.name || pin.place_id;
-    const imgSrc = resolvePhotoSrc(pin, apiClient);
+    const imgSrc = quickPhotoSrc(pin);
     const fbHtml = `<div class="mc-photo-fallback" style="text-align:center;padding:24px;${imgSrc ? "display:none;" : ""}"><div style="font-size:28px;margin-bottom:6px;">📷</div><div style="font-family:var(--mc-font-serif);font-size:16px;">${esc(placeName)}</div></div>`;
-    body.innerHTML = `<div style="border-radius:var(--mc-r-md);overflow:hidden;aspect-ratio:16/10;background:var(--mc-surface-sunken);display:flex;align-items:center;justify-content:center;color:var(--mc-text-soft);position:relative;"><img id="photo-lightbox-img" ${imgSrc ? `src="${esc(imgSrc)}"` : "hidden"} alt="${esc(pin.caption || "")}" style="width:100%;height:100%;object-fit:cover;" />${fbHtml}</div><p style="font-family:var(--mc-font-serif);font-size:16px;color:var(--mc-text-strong);">“${esc(pin.caption || "")}”</p><div class="mc-hint">📍 ${esc(placeName)} · 拍摄于 ${esc(String(pin.taken_at || "").replace("T", " ").slice(0, 16))}</div>`;
+    body.innerHTML = `<div style="border-radius:var(--mc-r-md);overflow:hidden;aspect-ratio:16/10;background:var(--mc-surface-sunken);display:flex;align-items:center;justify-content:center;color:var(--mc-text-soft);position:relative;"><img id="photo-lightbox-img" ${imgSrc ? `src="${esc(imgSrc)}"` : "hidden"} alt="${esc(pin.caption || "")}" style="width:100%;height:100%;object-fit:cover;" />${fbHtml}</div><p data-lightbox-caption style="font-family:var(--mc-font-serif);font-size:16px;color:var(--mc-text-strong);">“${esc(pin.caption || "")}”</p><div class="mc-hint">📍 ${esc(placeName)} · 拍摄于 ${esc(String(pin.taken_at || "").replace("T", " ").slice(0, 16))}</div>`;
     const imgEl = body.querySelector("#photo-lightbox-img");
-    if (imgEl) imgEl.onerror = () => { imgEl.hidden = true; const fb = body.querySelector(".mc-photo-fallback"); if (fb) fb.style.display = "block"; };
-    const hydratorFn = (typeof window !== "undefined" && window.MapCompanionPhotoHydrator?.hydratePin) || hydratePin;
-    if ((!imgSrc || !pin.data_url) && typeof hydratorFn === "function") {
-      Promise.resolve(hydratorFn(pin, apiClient)).then((u) => { if (u && imgEl) { imgEl.hidden = false; imgEl.src = u; const fb = body.querySelector(".mc-photo-fallback"); if (fb) fb.style.display = "none"; } }).catch(() => {});
+    if (imgEl) imgEl.onerror = () => { if (body.dataset?.lightboxSeq !== openSeq) return; imgEl.hidden = true; const fb = body.querySelector(".mc-photo-fallback"); if (fb) fb.style.display = "block"; };
+    if (!imgSrc || !pin.data_url) {
+      const hydP = typeof window !== "undefined" && window.MapCompanionPhotoHydrator?.hydratePin ? Promise.resolve(window.MapCompanionPhotoHydrator.hydratePin(pin, apiClient)) : import("./photo-pin-hydrator.js?v=1.1.0").then((m) => m.hydratePin(pin, apiClient));
+      hydP.then((u) => { if (u && imgEl && body.dataset?.lightboxSeq === openSeq) { imgEl.hidden = false; imgEl.src = u; const fb = body.querySelector(".mc-photo-fallback"); if (fb) fb.style.display = "none"; } }).catch(() => {});
     }
-    attachPhotoLightboxActions(body, pin, { apiClient, store, app: this._photoPinAppRef, onClose: () => this.closeModal("modal-photo-lightbox") });
+    import("./photo-lightbox-actions.js?v=1.1.0")
+      .then(({ attachPhotoLightboxActions }) => {
+        if (body.dataset?.lightboxSeq === openSeq) {
+          attachPhotoLightboxActions(body, pin, { apiClient, store, app: this._photoPinAppRef, onClose: () => this.closeModal("modal-photo-lightbox"), openSeq });
+        }
+      })
+      .catch(() => {});
     this.openModal("modal-photo-lightbox");
   }
 

@@ -153,7 +153,7 @@ function buildSingleCrossSpineLabels({ center, zoom, step, lats, lngs, minLat, m
       if (op > 0) {
         labels.push({
           type: "Feature",
-          properties: { kind: "lat_spine", axis: "lat", deg: poleLat > 0 ? 90 : -90, label: poleLat > 0 ? "90°N" : "90°S", opacity: op },
+          properties: { kind: "lat_spine", axis: "lat", deg: poleLat > 0 ? 90 : -90, label: poleLat > 0 ? "↑ 90°N" : "↓ 90°S", opacity: op },
           geometry: { type: "Point", coordinates: [cLng, poleLat] },
         });
       }
@@ -207,12 +207,13 @@ export function buildDynamicGraticuleData({ zoom = 2, stepDeg = null, center = {
 
   const totalLngSpan = lngRanges.reduce((acc, [a, b]) => acc + Math.max(0, b - a), 0);
   const totalLatSpan = Math.max(step, maxLat - minLat);
-  const approxLines = lats.length + lngs.length + GOLD_REFERENCE_PARALLELS.length;
+  const refInSpan = GOLD_REFERENCE_PARALLELS.filter((r) => !clipped || (r.lat >= minLat - 1e-4 && r.lat <= maxLat + 1e-4)).length;
+  const totalSegments = lats.length * lngRanges.length + lngs.length + refInSpan * lngRanges.length;
   const ptsPerLine = clipped
-    ? Math.max(4, Math.min(28, Math.floor(MAX_CLIPPED_VERTICES / Math.max(1, approxLines))))
-    : Math.max(18, Math.min(64, Math.floor(1800 / Math.max(1, approxLines))));
-  const sampleLng = Math.max(step * 0.25, totalLngSpan / Math.max(2, ptsPerLine - 1));
-  const sampleLat = Math.max(step * 0.25, totalLatSpan / Math.max(2, ptsPerLine - 1));
+    ? Math.max(2, Math.min(28, Math.floor((MAX_CLIPPED_VERTICES - 1) / Math.max(1, totalSegments))))
+    : Math.max(18, Math.min(64, Math.floor(1800 / Math.max(1, totalSegments))));
+  const sampleLng = Math.max(step * 0.25, totalLngSpan / Math.max(1, ptsPerLine - 1));
+  const sampleLat = Math.max(step * 0.25, totalLatSpan / Math.max(1, ptsPerLine - 1));
 
   const lineFeatures = [];
   for (const lat of lats) {
@@ -249,6 +250,20 @@ export function buildDynamicGraticuleData({ zoom = 2, stepDeg = null, center = {
 
   let vertexCount = 0;
   for (const f of lineFeatures) vertexCount += f.geometry.coordinates.length;
+  if (clipped && vertexCount >= MAX_CLIPPED_VERTICES) {
+    const maxPts = Math.max(2, Math.floor((MAX_CLIPPED_VERTICES - 1) / Math.max(1, lineFeatures.length)));
+    vertexCount = 0;
+    for (const f of lineFeatures) {
+      const c = f.geometry.coordinates;
+      if (c.length > maxPts) {
+        const reduced = [c[0]];
+        for (let i = 1; i < maxPts - 1; i += 1) reduced.push(c[Math.round((i * (c.length - 1)) / (maxPts - 1))]);
+        reduced.push(c[c.length - 1]);
+        f.geometry.coordinates = reduced;
+      }
+      vertexCount += f.geometry.coordinates.length;
+    }
+  }
   const labelFeatures = buildSingleCrossSpineLabels({ center, zoom: z, step, lats, lngs, minLat, maxLat, clipped });
 
   return {
@@ -292,12 +307,14 @@ function detectStyleFontStack(map) {
 
 function hydrateSpriteImagesForLabels(map, labelFc, cacheSet) {
   if (!map || typeof map.addImage !== "function" || typeof document === "undefined" || typeof document.createElement !== "function") return;
+  const activeIds = new Set();
   for (const f of labelFc?.features || []) {
     const txt = String(f?.properties?.label || "");
     if (!txt) continue;
     const isSpec = f.properties.kind === "reference" || f.properties.kind === "prime";
     const iconId = `mc-grat-lbl:${isSpec ? "s:" : ""}${txt}`;
     f.properties.iconId = iconId;
+    activeIds.add(iconId);
     if (cacheSet.has(iconId) || map.hasImage?.(iconId)) continue;
     const dpr = 2, fs = isSpec ? 11.5 : 10.5;
     const font = `${isSpec ? "600" : "500"} ${fs * dpr}px "Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif`;
@@ -311,6 +328,11 @@ function hydrateSpriteImagesForLabels(map, labelFc, cacheSet) {
     ctx.fillStyle = "#c4ccd4"; ctx.fillText(txt, c.width * 0.5, c.height * 0.5);
     try { map.addImage(iconId, ctx.getImageData(0, 0, c.width, c.height), { pixelRatio: dpr }); cacheSet.add(iconId); } catch (_) {}
   }
+  for (const oldId of Array.from(cacheSet)) {
+    if (activeIds.has(oldId)) continue;
+    try { map.removeImage?.(oldId); } catch (_) {}
+    cacheSet.delete(oldId);
+  }
 }
 
 export function detachGraticuleOverlay(map) {
@@ -319,6 +341,8 @@ export function detachGraticuleOverlay(map) {
   try { map.off?.("move", ctrl.onMove); } catch (_) {}
   try { map.off?.("moveend", ctrl.onMoveEnd); } catch (_) {}
   try { map.off?.("zoomend", ctrl.onMoveEnd); } catch (_) {}
+  for (const id of ctrl.spriteCache || []) { try { map.removeImage?.(id); } catch (_) {} }
+  ctrl.spriteCache?.clear?.();
   _mapControllers.delete(map);
 }
 
@@ -337,14 +361,23 @@ export function syncGraticuleOverlayLayers(map, visible, existingMarkers = [], o
   const useSpriteLabels = fontStack === null && typeof document !== "undefined" && typeof map.addImage === "function";
 
   let ctrl = _mapControllers.get(map);
-  if (!ctrl) ctrl = { useSpriteLabels, lastStep: null, lastMoveTs: 0, spriteCache: new Set(), onMove: null, onMoveEnd: null };
+  if (!ctrl) ctrl = { useSpriteLabels, lastStep: null, lastMoveTs: 0, lastValidBounds: null, spriteCache: new Set(), onMove: null, onMoveEnd: null };
   ctrl.useSpriteLabels = useSpriteLabels;
   if (!map.getLayer?.("mc-graticule-labels-symbol")) ctrl.spriteCache.clear();
 
+  const resolveBoundsForZoom = (z) => {
+    if (z < 4) return { ok: true, bounds: null };
+    const b = extractSafeBounds(map);
+    if (b) { ctrl.lastValidBounds = b; return { ok: true, bounds: b }; }
+    return ctrl.lastValidBounds ? { ok: true, bounds: ctrl.lastValidBounds } : { ok: false, bounds: null };
+  };
+
   const updateData = (linesToo = true) => {
     const zoom = Number(map.getZoom?.() ?? 2), center = map.getCenter?.() || { lat: 20, lng: 0 };
+    const bState = resolveBoundsForZoom(zoom);
+    if (!bState.ok) return null;
     const nextStep = resolveGraticuleStepDeg(zoom);
-    const data = buildDynamicGraticuleData({ zoom, stepDeg: nextStep, center, bounds: zoom >= 4 ? extractSafeBounds(map) : null });
+    const data = buildDynamicGraticuleData({ zoom, stepDeg: nextStep, center, bounds: bState.bounds });
     if (ctrl.useSpriteLabels) hydrateSpriteImagesForLabels(map, data.labels, ctrl.spriteCache);
     if (linesToo || ctrl.lastStep !== nextStep || zoom >= 4) {
       ctrl.lastStep = nextStep;
@@ -354,8 +387,10 @@ export function syncGraticuleOverlayLayers(map, visible, existingMarkers = [], o
     return data;
   };
 
-  const z0 = Number(map.getZoom?.() ?? 2);
-  const initData = buildDynamicGraticuleData({ zoom: z0, center: map.getCenter?.() || { lat: 20, lng: 0 }, bounds: z0 >= 4 ? extractSafeBounds(map) : null });
+  const z0 = Number(map.getZoom?.() ?? 2), b0 = resolveBoundsForZoom(z0);
+  const initData = b0.ok
+    ? buildDynamicGraticuleData({ zoom: z0, center: map.getCenter?.() || { lat: 20, lng: 0 }, bounds: b0.bounds })
+    : { stepDeg: resolveGraticuleStepDeg(z0), vertexCount: 0, lines: { type: "FeatureCollection", features: [] }, labels: { type: "FeatureCollection", features: [] } };
   ctrl.lastStep = initData.stepDeg;
   if (useSpriteLabels) hydrateSpriteImagesForLabels(map, initData.labels, ctrl.spriteCache);
 

@@ -51,6 +51,7 @@ import {
   renderStorybookRoomLabel,
   renderStorybookWindows,
   renderWallLayer,
+  syncStorybookRoomRibbonStates,
 } from "./indoor-wall-layer.js";
 import {
   ALL_FURNITURE_TYPES,
@@ -751,6 +752,7 @@ export class IndoorSvgRenderer {
           const hl = g.querySelector?.(".mc-room-highlight");
           if (hl) hl.setAttribute?.("opacity", sel ? "0.09" : "0");
         });
+        syncStorybookRoomRibbonStates(existingSvg, roleRid, inspRid);
       }
       if (this._lastFirefliesKey !== firefliesKey) {
         const ffLayer = existingSvg.querySelector('[data-layer="memory-fireflies"]');
@@ -782,7 +784,7 @@ export class IndoorSvgRenderer {
           if (existingRoleEl) {
             const tx = `translate(${startPos.x.toFixed(1)}, ${startPos.y.toFixed(1)})`;
             existingRoleEl.setAttribute?.("transform", tx);
-            if (existingRoleEl.style) existingRoleEl.style.transform = `translate(${startPos.x.toFixed(1)}px, ${startPos.y.toFixed(1)}px)`;
+            if (existingRoleEl.style?.transform) existingRoleEl.style.transform = "";
             existingRoleEl.setAttribute?.("data-role-room", roleRoom?.room_id || "");
           }
           if (existingUserEl) {

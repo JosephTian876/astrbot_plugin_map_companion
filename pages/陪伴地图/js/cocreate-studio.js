@@ -72,7 +72,8 @@ export function applySafeThemeOverlay(overlay, rootEl = typeof document !== "und
     return 0;
   }
   const baseTheme = String(overlay.base_theme || "").trim().toLowerCase();
-  if (rootEl.dataset && CANONICAL_BASE_THEMES.has(baseTheme)) {
+  const hasBase = Boolean(rootEl.dataset && CANONICAL_BASE_THEMES.has(baseTheme));
+  if (hasBase) {
     if (!("mcPreOverlayTheme" in rootEl.dataset)) {
       rootEl.dataset.mcPreOverlayTheme = String(rootEl.dataset.theme || "dawn");
     }
@@ -81,40 +82,51 @@ export function applySafeThemeOverlay(overlay, rootEl = typeof document !== "und
   const tokens = overlay.effective_tokens && typeof overlay.effective_tokens === "object"
     ? overlay.effective_tokens
     : overlay.tokens;
-  if (!tokens || typeof tokens !== "object") return 0;
   let count = 0;
   const applied = Object.create(null);
-  for (const [key, val] of Object.entries(tokens)) {
-    if (!ALLOWED_TOKEN_SET.has(key)) continue;
-    const clean = String(val || "").trim();
-    if (!SAFE_COLOR_RE.test(clean)) continue;
-    rootEl.style.setProperty(key, clean);
-    applied[key] = clean;
-    count += 1;
+  try {
+    if (tokens && typeof tokens === "object") {
+      for (const [key, val] of Object.entries(tokens)) {
+        if (!ALLOWED_TOKEN_SET.has(key)) continue;
+        const clean = String(val || "").trim();
+        if (!SAFE_COLOR_RE.test(clean)) continue;
+        rootEl.style.setProperty(key, clean);
+        applied[key] = clean;
+        count += 1;
+      }
+    }
+    // Auto-derive glass veil & crisp border tokens if surface/text overridden without explicit veil/line
+    const surfRgb = parseColorRgb(applied["--mc-surface"] || applied["--mc-surface-raised"] || applied["--mc-canvas"]);
+    if (surfRgb && applied["--mc-surface"]) {
+      if (!applied["--mc-veil"]) {
+        rootEl.style.setProperty("--mc-veil", `rgba(${surfRgb[0]}, ${surfRgb[1]}, ${surfRgb[2]}, 0.88)`);
+        count += 1;
+      }
+      if (!applied["--mc-veil-strong"]) {
+        rootEl.style.setProperty("--mc-veil-strong", `rgba(${surfRgb[0]}, ${surfRgb[1]}, ${surfRgb[2]}, 0.96)`);
+        count += 1;
+      }
+    }
+    const textRgb = parseColorRgb(applied["--mc-text"] || applied["--mc-text-strong"]);
+    if (textRgb && applied["--mc-text"]) {
+      if (!applied["--mc-line"]) {
+        rootEl.style.setProperty("--mc-line", `rgba(${textRgb[0]}, ${textRgb[1]}, ${textRgb[2]}, 0.14)`);
+        count += 1;
+      }
+      if (!applied["--mc-line-firm"]) {
+        rootEl.style.setProperty("--mc-line-firm", `rgba(${textRgb[0]}, ${textRgb[1]}, ${textRgb[2]}, 0.24)`);
+        count += 1;
+      }
+    }
+  } catch (_) {
+    clearSafeThemeOverlay(rootEl);
+    return 0;
   }
-  // Auto-derive glass veil & crisp border tokens if surface/text overridden without explicit veil/line
-  const surfRgb = parseColorRgb(applied["--mc-surface"] || applied["--mc-surface-raised"] || applied["--mc-canvas"]);
-  if (surfRgb && applied["--mc-surface"]) {
-    if (!applied["--mc-veil"]) {
-      rootEl.style.setProperty("--mc-veil", `rgba(${surfRgb[0]}, ${surfRgb[1]}, ${surfRgb[2]}, 0.88)`);
-      count += 1;
-    }
-    if (!applied["--mc-veil-strong"]) {
-      rootEl.style.setProperty("--mc-veil-strong", `rgba(${surfRgb[0]}, ${surfRgb[1]}, ${surfRgb[2]}, 0.96)`);
-      count += 1;
-    }
+  if (!hasBase && count === 0) {
+    clearSafeThemeOverlay(rootEl);
+    return 0;
   }
-  const textRgb = parseColorRgb(applied["--mc-text"] || applied["--mc-text-strong"]);
-  if (textRgb && applied["--mc-text"]) {
-    if (!applied["--mc-line"]) {
-      rootEl.style.setProperty("--mc-line", `rgba(${textRgb[0]}, ${textRgb[1]}, ${textRgb[2]}, 0.14)`);
-      count += 1;
-    }
-    if (!applied["--mc-line-firm"]) {
-      rootEl.style.setProperty("--mc-line-firm", `rgba(${textRgb[0]}, ${textRgb[1]}, ${textRgb[2]}, 0.24)`);
-      count += 1;
-    }
-  }
+  if (rootEl.dataset) rootEl.dataset.mcOverlayActive = "true";
   return count;
 }
 
@@ -123,9 +135,12 @@ export function clearSafeThemeOverlay(rootEl = typeof document !== "undefined" ?
   for (const tok of ALLOWED_FRONTEND_THEME_TOKENS) {
     rootEl.style.removeProperty(tok);
   }
-  if (rootEl.dataset && "mcPreOverlayTheme" in rootEl.dataset) {
-    rootEl.dataset.theme = rootEl.dataset.mcPreOverlayTheme;
-    delete rootEl.dataset.mcPreOverlayTheme;
+  if (rootEl.dataset) {
+    delete rootEl.dataset.mcOverlayActive;
+    if ("mcPreOverlayTheme" in rootEl.dataset) {
+      rootEl.dataset.theme = rootEl.dataset.mcPreOverlayTheme;
+      delete rootEl.dataset.mcPreOverlayTheme;
+    }
   }
 }
 

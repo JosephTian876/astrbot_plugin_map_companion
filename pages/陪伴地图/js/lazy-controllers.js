@@ -355,7 +355,9 @@ export function attachLazyControllers(app) {
       return inst;
     });
   app.moodPopover = {
-    toggle: (el) => app.ensureMoodPopover().then((c) => c.toggle?.(el)),
+    toggle: (el, opts) => app.ensureMoodPopover().then((c) => c.toggle?.(el, opts)),
+    open: (el, opts) => app.ensureMoodPopover().then((c) => c.open?.(el, opts)),
+    close: () => loaded.moodPopover?.close?.(),
     syncIfOpen: () => loaded.moodPopover?.syncIfOpen?.(),
   };
 
@@ -376,27 +378,61 @@ export function attachLazyControllers(app) {
     showActionableWarning: (res) => app.ensureCustomSceneArt().then((c) => c.showActionableWarning?.(res)),
   };
 
+  const pendingSubs = new Map(), pendingJobs = new Map();
+  let nextSub = 0, trackerOff = false;
+  const sameScope = (e) => {
+    const c = store.target, t = e?.target || e;
+    return !t || ((!t.role_id || !c.role_id || t.role_id === c.role_id) && (!t.world_id || !c.world_id || t.world_id === c.world_id) && (!t.scope || t.scope === c.scope));
+  };
+  const hasPending = (sc) => [...pendingSubs.values()].some((s) => (s.kind === "scene_art") === sc && sameScope(s)) ||
+    [...pendingJobs.values()].some((j) => (j.kind === "scene_art") === sc && (!j.status || j.status === "running" || j.status === "queued") && sameScope(j));
+  const syncPending = () => store.set({ sceneArtGenerating: hasPending(true), backdropGenerating: hasPending(false), activeArtJobs: [...pendingJobs.values()].filter(sameScope) }, "art_jobs_pending");
+
   app.ensureArtJobTracker = () =>
     loadOnce("artJobTracker", async () => {
       const { ArtJobTracker } = await import("./art-job-tracker.js?v=1.1.0");
       const inst = new ArtJobTracker(app, {
-        onBackdropReady: async (a) => {
-          await a.hydrateWorldBackdrops?.();
-          await a.artStudio?._prepareMaskBase?.();
-          await a.artStudio?._loadHistory?.();
-        },
+        onBackdropReady: async (a, job, res) => { await a.hydrateWorldBackdrops?.(); await a.artStudio?.onBackdropJobReady?.(job, res); },
       });
+      if (trackerOff) { inst.destroy(); return inst; }
+      for (const [tk, s] of pendingSubs) inst.adoptSubmission?.(tk, s);
+      pendingSubs.clear();
+      const queued = [...pendingJobs.values()];
+      pendingJobs.clear();
       app.artJobTracker = inst;
+      for (const j of queued) inst.trackJob(j);
       return inst;
     });
   app.artJobTracker = {
-    hydrateFromBootstrap: (jobs) => {
-      if (Array.isArray(jobs) && jobs.length) return app.ensureArtJobTracker().then((t) => t.hydrateFromBootstrap?.(jobs));
-      return undefined;
+    beginSubmission: (kind, target = store.target) => {
+      if (loaded.artJobTracker) return loaded.artJobTracker.beginSubmission(kind, target);
+      const tk = `sub_${++nextSub}`;
+      pendingSubs.set(tk, { kind, target }); syncPending(); return tk;
     },
-    handleWsJobEvent: (job) => app.ensureArtJobTracker().then((t) => t.handleWsJobEvent?.(job)),
-    trackJob: (job) => app.ensureArtJobTracker().then((t) => t.trackJob?.(job)),
-    hasActiveSceneJob: () => Boolean(loaded.artJobTracker?.hasActiveSceneJob?.()),
+    endSubmission: (tk) => { if (!tk) return; if (loaded.artJobTracker) return loaded.artJobTracker.endSubmission(tk); if (pendingSubs.delete(tk)) syncPending(); },
+    hydrateFromBootstrap: (jobs) => (!trackerOff && Array.isArray(jobs) && jobs.length) ? app.ensureArtJobTracker().then((t) => t.hydrateFromBootstrap?.(jobs)).catch(() => false) : undefined,
+    handleWsJobEvent: (job) => (!trackerOff && job?.job_id) ? app.ensureArtJobTracker().then((t) => t.handleWsJobEvent?.(job)).catch(() => false) : undefined,
+    trackJob: async (job) => {
+      if (trackerOff || !job?.job_id) return false;
+      if (loaded.artJobTracker) { loaded.artJobTracker.trackJob(job); return true; }
+      const entry = { status: "running", ...job };
+      pendingJobs.set(job.job_id, entry); syncPending();
+      try {
+        const t = await app.ensureArtJobTracker();
+        if (trackerOff) return false;
+        if (pendingJobs.delete(job.job_id)) t.trackJob(entry);
+        return true;
+      } catch (_) { syncPending(); return false; }
+    },
+    queryPendingJob: async (id) => {
+      if (loaded.artJobTracker) return loaded.artJobTracker.queryJob?.(id);
+      const job = (await apiClient.getArtJob(id, { data: apiClient.isDashboardHost ? 1 : 0, ...store.target }))?.job || null;
+      if (job && job.status !== "running" && job.status !== "queued") { pendingJobs.delete(id); syncPending(); }
+      return job;
+    },
+    hasActiveSceneJob: () => Boolean(loaded.artJobTracker ? loaded.artJobTracker.hasActiveSceneJob?.() : hasPending(true)),
+    hasActiveBackdropJob: () => Boolean(loaded.artJobTracker ? loaded.artJobTracker.hasActiveBackdropJob?.() : hasPending(false)),
+    destroy: () => { trackerOff = true; pendingSubs.clear(); pendingJobs.clear(); loaded.artJobTracker?.destroy?.(); },
   };
 
   app.ensureWorldStudio = () =>
@@ -554,10 +590,8 @@ export function attachLazyControllers(app) {
     }
     for (const id of ["sidebar-mood-badge", "sheet-mood-badge", "vn-mood-pill"]) {
       document.getElementById(id)?.addEventListener("click", (e) => {
-        if (!loaded.moodPopover) {
-          e.stopPropagation();
-          app.moodPopover.toggle(e.currentTarget);
-        }
+        e.stopPropagation();
+        app.moodPopover.toggle(e.currentTarget);
       });
     }
     for (const id of ["btn-open-skills", "btn-workshop-open-skills"]) {

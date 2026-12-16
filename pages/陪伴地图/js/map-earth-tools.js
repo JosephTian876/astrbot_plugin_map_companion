@@ -749,7 +749,8 @@ export function computeFogExplorationStats(state) {
 export function buildFogOfWarGeoJson(state) {
   const veilFeatures = [];
   const haloFeatures = [];
-  if (!state?.showFog) return { veilFeatures, haloFeatures };
+  const familiarity = String(state?.world?.world_familiarity || "").trim().toLowerCase();
+  if (!state?.showFog || familiarity === "all_known") return { veilFeatures, haloFeatures };
 
   const places = (state?.places || []).filter((p) => p && Number.isFinite(Number(p.lat)) && Number.isFinite(Number(p.lng)));
   if (!places.length) return { veilFeatures, haloFeatures };
@@ -770,32 +771,46 @@ export function buildFogOfWarGeoJson(state) {
     }
   }
 
-  // 合并相交的已点亮圆环，确保所有孔洞严格不相交（零三角剖分伪影）
+  // 先按近似坐标去重，再完整合并所有相交圆环（支持跨越日界线，彻底消除 40 次上限截断与自交孔洞）
   const distKm = (a, b) => {
     const dLat = (b.lat - a.lat) * DEG2RAD;
-    const dLng = (b.lng - a.lng) * DEG2RAD;
+    let dLngDeg = b.lng - a.lng;
+    if (dLngDeg > 180) dLngDeg -= 360;
+    if (dLngDeg < -180) dLngDeg += 360;
+    const dLng = dLngDeg * DEG2RAD;
     const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * DEG2RAD) * Math.cos(b.lat * DEG2RAD) * Math.sin(dLng / 2) ** 2;
     return EARTH_RADIUS_KM * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(Math.max(0, 1 - h)));
   };
-  let merged = litCircles.map((c) => ({ ...c }));
+  const dedup = new Map();
+  for (const c of litCircles) {
+    const k = `${Math.round(c.lat * 2000)}:${Math.round(c.lng * 2000)}`;
+    const prev = dedup.get(k);
+    if (!prev || c.radiusKm > prev.radiusKm) dedup.set(k, { ...c, weight: (prev?.weight || 0) + 1 });
+    else prev.weight += 1;
+  }
+  const merged = [...dedup.values()];
   let changed = true;
+  const maxPasses = Math.max(64, merged.length * 4);
   let guard = 0;
-  while (changed && guard < 40) {
+  while (changed && guard < maxPasses) {
     changed = false;
     guard += 1;
-    outer: for (let i = 0; i < merged.length; i += 1) {
-      for (let j = i + 1; j < merged.length; j += 1) {
+    for (let i = 0; i < merged.length; i += 1) {
+      for (let j = merged.length - 1; j > i; j -= 1) {
         const d = distKm(merged[i], merged[j]);
         if (d < merged[i].radiusKm + merged[j].radiusKm + 0.14) {
           const rNew = Math.min(18, Math.max(merged[i].radiusKm, merged[j].radiusKm, (d + merged[i].radiusKm + merged[j].radiusKm) * 0.52));
+          let lngB = merged[j].lng;
+          if (lngB - merged[i].lng > 180) lngB -= 360;
+          if (lngB - merged[i].lng < -180) lngB += 360;
+          const midLng = ((((merged[i].lng + lngB) * 0.5) + 540) % 360) - 180;
           merged[i] = {
             lat: (merged[i].lat + merged[j].lat) * 0.5,
-            lng: (merged[i].lng + merged[j].lng) * 0.5,
+            lng: midLng,
             radiusKm: rNew,
           };
           merged.splice(j, 1);
           changed = true;
-          break outer;
         }
       }
     }

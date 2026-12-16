@@ -45,12 +45,16 @@ export class WorldWelcomeCardController {
     if (this._bound || typeof document === "undefined") return;
     this._bound = true;
 
+    const scrollBehavior = () =>
+      Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) ? "auto" : "smooth";
+
     document.getElementById("btn-welcome-from-persona")?.addEventListener("click", () => {
       this.dismiss({ persist: false });
       store.set({ workshopOpen: true }, "welcome_persona");
       requestAnimationFrame(() => {
+        if (!store.state.workshopOpen) return;
         const input = document.getElementById("persona-world-input");
-        input?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+        input?.scrollIntoView?.({ behavior: scrollBehavior(), block: "center" });
         input?.focus?.();
       });
     });
@@ -58,7 +62,13 @@ export class WorldWelcomeCardController {
     document.getElementById("btn-welcome-real-city")?.addEventListener("click", () => {
       this.dismiss({ persist: false });
       this.app?.ui?.openModal?.("modal-ai-builder");
+      const modeSel = document.getElementById("ai-builder-mode");
+      if (modeSel) {
+        modeSel.value = "real";
+        modeSel.dispatchEvent?.(new Event("change"));
+      }
       requestAnimationFrame(() => {
+        if (!document.getElementById("modal-ai-builder")?.classList?.contains?.("is-open")) return;
         const promptEl = document.getElementById("ai-builder-prompt");
         if (promptEl && !promptEl.value.trim()) {
           promptEl.placeholder = "例如：帮我在京都鸭川边建一间温馨町屋，周围有咖啡馆、旧书店与哲学之道…";
@@ -71,7 +81,8 @@ export class WorldWelcomeCardController {
       this.dismiss({ persist: false });
       store.set({ workshopOpen: true }, "welcome_templates");
       requestAnimationFrame(() => {
-        document.getElementById("workshop-template-grid")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+        if (!store.state.workshopOpen) return;
+        document.getElementById("workshop-template-grid")?.scrollIntoView?.({ behavior: scrollBehavior(), block: "start" });
       });
     });
 

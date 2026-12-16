@@ -292,7 +292,9 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
         ctx.closeSheet();
         ctx.app?.ui?.openModal?.("modal-settings");
         setTimeout(() => {
-          document.getElementById("settings-engine-tier")?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+          if (!document.getElementById("modal-settings")?.classList?.contains?.("is-open")) return;
+          const reduced = Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+          document.getElementById("settings-engine-tier")?.scrollIntoView?.({ behavior: reduced ? "auto" : "smooth", block: "center" });
         }, 120);
         return;
       }

@@ -430,7 +430,8 @@ export class TravelAlbumController {
         if (target !== store.target || this._focusEntryId !== focusEntryId) return;
         const card = [...document.querySelectorAll("[data-album-entry-id]")].find(el => el.dataset.albumEntryId === focusEntryId);
         if (card) {
-          card.scrollIntoView({ behavior: "smooth", block: "center" });
+          const reduced = Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+          card.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
           card.classList.add("is-highlighted");
           setTimeout(() => card.classList.remove("is-highlighted"), 2000);
         }

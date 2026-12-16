@@ -36,7 +36,7 @@ import {
   isOverseasBasemapActive, mapLayerModeToPrefetchProvider,
 } from "./standalone-fullscreen.js";
 import { updateUserPinElement } from "./user-avatar-controller.js";
-import { syncMapMarkers, reconcileRoleMarker } from "./map-marker-reconciler.js";
+import { closePhotoStackGallery, syncMapMarkers, reconcileRoleMarker } from "./map-marker-reconciler.js";
 import { activateOfflineGlobeMode, handleOfflineBridgeProtocol } from "../offline-packs-ui.js";
 import { normalizeRouteLineMode } from "./map-3d-arcs-layer.js";
 import { computeGlobeFramingOptions } from "./map-globe-atmosphere-gl.js";
@@ -166,7 +166,7 @@ export class MapEngineManager {
 
   setMapVisible(visible) {
     this._viewHidden = !visible;
-    if (!visible) { this._tilePrefetcher.cancel(); if (this._offlineRecovery?.isOfflineFallbackActive) this._basemap?.finish?.(false); }
+    if (!visible) { this.cinematicCam?.cancelFlightAndOrbit?.(); this._tilePrefetcher.cancel(); if (this._offlineRecovery?.isOfflineFallbackActive) this._basemap?.finish?.(false); }
     else this._webglRecovery?.onVisibilityResume?.();
   }
 
@@ -206,6 +206,7 @@ export class MapEngineManager {
     await this.switchTier(state?.config?.map_engine_tier || "auto", { silent: true });
   }
   setRenderTier(nextTier = "full") {
+    this.cinematicCam?.cancelFlightAndOrbit?.();
     if (nextTier === "text") this._beginStyleChange();
     this.renderTier = normalizeRenderTier(nextTier);
     this.tier0?.setRenderTier?.(this.renderTier);
@@ -271,6 +272,13 @@ export class MapEngineManager {
     this._stopArcPulseLoop(); this._showSlot("slot-tier0-canvas");
     this.tier0?.setState(this.state); this.tier0?.start(); this._updateBadge(label, isFallback);
     this._dismissBootVeil(true);
+  }
+  async refreshOfflineGeoPack() {
+    if (this.renderTier === "text") return;
+    try {
+      const geo = await apiClient.getOfflineGeo();
+      if (geo) { this.tier0?.invalidateHdGeoPack?.(geo); registerNaturalEarthCities(geo); }
+    } catch (_) {}
   }
   _activateTier0(label = "离线手绘地球", isFallback = false) {
     return activateOfflineGlobeMode(this, { label, isFallback, silent: true });
@@ -396,7 +404,9 @@ export class MapEngineManager {
       this.mlControls = attachGoogleEarthControls(map, this.dom.slotTier1, {
         liteMode: isLite,
         useInlineStarfieldGl: !isFlat,
+        disableStarfield: isFlat,
         getStarfieldLayer: () => this.starfieldGlLayer,
+        onManualCameraStart: () => this.cinematicCam?.cancelFlightAndOrbit?.(),
         isHintDismissed: (hintId) => Boolean(this.callbacks.isHintDismissed?.(hintId)),
         onDismissHint: (hintId) => this.callbacks.onDismissHint?.(hintId),
         onCameraChange: ({ zoom }) => {
@@ -421,6 +431,7 @@ export class MapEngineManager {
         onOpenStreetViewAt: (item) => this.openStreetViewAt(item?.lat, item?.lng, item?.name || "", item?.place_id || "", item?.city || ""),
         onOpenStreetViewCenter: () => { const c = map.getCenter?.(); this.openStreetViewAt(c?.lat, c?.lng, "当前视野"); },
         onToggleAutoOrbit: () => this.toggleAutoOrbit(),
+        onManualCameraStart: () => this.cinematicCam?.cancelFlightAndOrbit?.(),
         onFeelingLucky: () => this.flyToRandomWonder(),
         onSelectLayerMode: (m) => this.setMapLayerMode(m),
         onSelectRouteLineMode: (rm) => this.setRouteLineMode(rm),
@@ -583,6 +594,7 @@ export class MapEngineManager {
     if (!skipFly) this.flyTo(lat, lng, Number(item.zoom) || zoomByKind[item.kind] || 14.2);
 
     this._clearSearchMarker();
+    closePhotoStackGallery();
     if (this.mlMap && typeof window !== "undefined" && window.maplibregl) {
       const pinEl = document.createElement("div");
       pinEl.className = "mc-ge-search-pin";
@@ -1166,6 +1178,7 @@ export class MapEngineManager {
     this._webglRecovery?.destroy?.(); this._webglHooksCleanup?.();
     this.tier0?.stop(); this.cinematicCam.destroy(); this._stopArcPulseLoop(); removeNavEtaPillDom();
     this._clearSearchMarker();
+    closePhotoStackGallery();
     this.closePhotorealistic3dGuide(); this._destroyCesiumViewer(); this._detachEnginePerf();
     teardownMapLibreInstance(this, detachGraticuleOverlay);
   }

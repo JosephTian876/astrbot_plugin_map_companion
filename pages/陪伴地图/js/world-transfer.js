@@ -187,3 +187,112 @@ function previewImport(app, review, target, zipped, file) {
   next("重试预览", load);
   review.run(load);
 }
+
+/**
+ * AI 对话建世界提交流程（R02-17）：
+ * - 防重入去重；优先使用创建回执自带的 `bootstrap` 资料；
+ * - 若世界已创建但二次 bootstrap 失败，暂存 `pending` 世界 ID，再次提交仅重试读取，绝不重复建世界；
+ * - 若用户选择了真实城市模式但服务端未匹配到城市，保留弹窗并提示纠正或显式确认后再切手绘。
+ */
+export async function submitAiWorldBuilder(app, deps = {}) {
+  const api = deps.apiClient || apiClient;
+  const st = deps.store || store;
+  const doc = deps.document || (typeof document !== "undefined" ? document : null);
+  const btn = deps.buttonEl || doc?.getElementById?.("btn-submit-ai-builder") || null;
+  const promptEl = deps.promptEl || doc?.getElementById?.("ai-builder-prompt") || null;
+  const modeEl = deps.modeEl || doc?.getElementById?.("ai-builder-mode") || null;
+  const themeEl = deps.themeEl || doc?.getElementById?.("ai-builder-theme") || null;
+
+  const prompt = String(deps.prompt ?? promptEl?.value ?? "").trim();
+  const mode = String(deps.mode ?? modeEl?.value ?? "custom").trim() || "custom";
+  const theme_id = String(deps.theme_id ?? themeEl?.value ?? "").trim();
+  if (!prompt) return { ok: false, reason: "empty" };
+
+  if (!app._aiBuilderState) app._aiBuilderState = { busy: false, pending: null };
+  const ctrl = app._aiBuilderState;
+  if (ctrl.busy) return { ok: false, reason: "busy" };
+
+  const role_id = st.state?.world?.role_id;
+  const scope = st.state?.scope;
+  const reqKey = `${role_id || ""}|${scope || ""}|${mode}|${theme_id}|${prompt}`;
+  if (ctrl.pending && ctrl.pending.key !== reqKey) ctrl.pending = null;
+
+  const setBtn = (disabled, text) => {
+    if (!btn) return;
+    btn.disabled = disabled;
+    if (text !== undefined) btn.textContent = text;
+  };
+  const finishBootstrap = (fresh, summary, worldName) => {
+    st.applyBootstrap?.(fresh);
+    ctrl.pending = null;
+    app?.ui?.closeModal?.("modal-ai-builder");
+    app?.ui?.toast?.(summary || `新世界「${worldName || fresh?.world?.name || ""}」已就绪！`);
+    setBtn(false, "生成并进入世界");
+    return { ok: true, world_id: fresh?.world?.world_id || null };
+  };
+
+  ctrl.busy = true;
+  const isRetryLoad = Boolean(ctrl.pending && ctrl.pending.world_id);
+  setBtn(true, isRetryLoad ? "正在重新载入新世界…" : "正在构建世界…");
+  try {
+    if (isRetryLoad) {
+      const p = ctrl.pending;
+      const fresh = await api.bootstrap({ world_id: p.world_id, role_id: p.role_id, scope: p.scope });
+      return finishBootstrap(fresh, p.summary, p.world_name);
+    }
+
+    const res = await api.buildWorldFromPrompt({
+      prompt,
+      mode,
+      theme_id,
+      role_id,
+      confirm_custom_fallback: Boolean(deps.confirmCustomFallback),
+    });
+
+    if (res?.needs_confirmation || (mode === "real" && res?.city_matched === false && !res?.world?.world_id)) {
+      const sugg = Array.isArray(res?.suggestions) && res.suggestions.length
+        ? `（可选：${res.suggestions.slice(0, 4).map((s) => (typeof s === "string" ? s : s?.name || s?.city || "")).filter(Boolean).join(" / ")}）`
+        : "";
+      app?.ui?.toast?.(
+        res?.message || `未识别到匹配的真实城市${sugg}，请修正地名或手动切换为手绘模式后再确认。`,
+        "warn"
+      );
+      setBtn(false, "生成并进入世界");
+      return { ok: false, reason: "city_unmatched", suggestions: res?.suggestions || [] };
+    }
+
+    if (res?.bootstrap && res.bootstrap.world?.world_id) {
+      return finishBootstrap(res.bootstrap, res?.summary, res?.world?.name);
+    }
+
+    const newWorldId = res?.world?.world_id;
+    if (!newWorldId) {
+      throw new Error(res?.message || "创建世界未返回有效世界标识，请重试。");
+    }
+    ctrl.pending = {
+      key: reqKey,
+      world_id: newWorldId,
+      role_id,
+      scope,
+      summary: res?.summary || "",
+      world_name: res?.world?.name || "",
+    };
+    try {
+      const fresh = await api.bootstrap({ world_id: newWorldId, role_id, scope });
+      return finishBootstrap(fresh, res?.summary, res?.world?.name);
+    } catch (bootErr) {
+      app?.ui?.toast?.(
+        `新世界「${res?.world?.name || ""}」已创建，但载入失败：${bootErr?.message || "网络异常"}。请直接重试载入，不会重复创建。`,
+        "warn"
+      );
+      setBtn(false, "重新载入新世界");
+      return { ok: false, reason: "bootstrap_failed", world_id: newWorldId };
+    }
+  } catch (err) {
+    app?.ui?.toast?.(err?.message || "创建世界失败", "risk");
+    setBtn(false, ctrl.pending ? "重新载入新世界" : "生成并进入世界");
+    return { ok: false, reason: "create_failed", error: err };
+  } finally {
+    ctrl.busy = false;
+  }
+}

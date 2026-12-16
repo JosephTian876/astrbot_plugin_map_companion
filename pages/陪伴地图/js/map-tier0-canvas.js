@@ -1,26 +1,15 @@
+/** Tier 0 · 100% 离线保障 3D 正射地球仪 & 风格化 2.5D 城市微缩画布引擎（纯 Canvas2D） */
 import { companionPoint } from "./transit-progress.js";
 import { roleMonogram } from "./avatar-state.js";
 import { resolveUserFocusLatLng } from "./map-layer-prefs.js";
-/**
- * Tier 0 · 100% 离线保障 3D 正射地球仪 & 风格化 2.5D 城市微缩画布引擎
- * ----------------------------------------------------------------------------
- * - 零外部 CDN / 零 WebGL 强依赖，纯 Canvas2D 60fps 渲染。
- * - 自动读取当前 5 套主题 CSS 变量，与「陪伴小屋」纸感木作视觉无缝融合。
- * - 缩放 < 4.8：正射 3D 旋转地球仪（拖拽旋转、滚轮缩放、实时昼夜晨昏线、星光跨洲航班大圆弧线、
- *   真实距离与时差弧线）。
- * - 缩放 >= 4.8：平滑过渡为 2.5D 风格化城市微缩图（立体地标投影、电车/地铁曲线、
- *   角色动态通勤位移、拍立得照片钉、认知迷雾云团、实时雨雪粒子）。
- */
-
 import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
 import { formatJourneyProgress, isPlaceUndiscovered } from "./journey-planner.js";
 import { attachTier0PlaceDrag, createMultiTouchController } from "./map-mobile-gestures.js";
 import { isDistanceArcVisible, isEdgeOnDemandVisible } from "./route-geometry.js";
+import { clusterPhotoPinsByLocation } from "./map-marker-reconciler.js";
 
 const DEG = Math.PI / 180;
 const RAD = 180 / Math.PI;
-
-// 内置兜底简化大陆轮廓（即使 /api/offline-geo 断连也能立绘地球）
 const _poly = (id, name, coords) => ({ properties: { id, name }, geometry: { type: "Polygon", coordinates: [coords] } });
 const FALLBACK_CONTINENTS = {
   type: "FeatureCollection",
@@ -36,49 +25,25 @@ const FALLBACK_CONTINENTS = {
     _poly("australia", "大洋洲", [[114, -22], [131, -12], [142.5, -10.8], [153.5, -28], [149.5, -37.5], [125, -33.5], [114, -22]]),
   ],
   cities: [
-    { name: "苏黎世", lat: 47.3769, lng: 8.5417 },
-    { name: "上海", lat: 31.2304, lng: 121.4737 },
-    { name: "新加坡", lat: 1.3521, lng: 103.8198 },
-    { name: "巴黎", lat: 48.8566, lng: 2.3522 },
+    { name: "苏黎世", lat: 47.3769, lng: 8.5417 }, { name: "上海", lat: 31.2304, lng: 121.4737 },
+    { name: "新加坡", lat: 1.3521, lng: 103.8198 }, { name: "巴黎", lat: 48.8566, lng: 2.3522 },
   ],
 };
 
-function clamp(v, lo, hi) {
-  return Math.max(lo, Math.min(hi, v));
-}
-
-function latLngToVec3(lat, lng) {
-  const phi = lat * DEG;
-  const lam = lng * DEG;
-  const cp = Math.cos(phi);
-  return [cp * Math.cos(lam), Math.sin(phi), cp * Math.sin(lam)];
-}
-
-function vec3ToLatLng(v) {
-  const lat = Math.asin(clamp(v[1], -1, 1)) * RAD;
-  const lng = Math.atan2(v[2], v[0]) * RAD;
-  return [lat, lng];
-}
-
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+function latLngToVec3(lat, lng) { const phi = lat * DEG, lam = lng * DEG, cp = Math.cos(phi); return [cp * Math.cos(lam), Math.sin(phi), cp * Math.sin(lam)]; }
+function vec3ToLatLng(v) { return [Math.asin(clamp(v[1], -1, 1)) * RAD, Math.atan2(v[2], v[0]) * RAD]; }
 function slerpPoints(lat1, lng1, lat2, lng2, steps = 36) {
-  const a = latLngToVec3(lat1, lng1);
-  const b = latLngToVec3(lat2, lng2);
-  const dot = clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1, 1);
-  const omega = Math.acos(dot);
+  const a = latLngToVec3(lat1, lng1), b = latLngToVec3(lat2, lng2);
+  const omega = Math.acos(clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1, 1));
   const pts = [];
   for (let i = 0; i <= steps; i++) {
     const t = i / steps;
     let x, y, z;
-    if (omega < 1e-4) {
-      x = a[0] + (b[0] - a[0]) * t;
-      y = a[1] + (b[1] - a[1]) * t;
-      z = a[2] + (b[2] - a[2]) * t;
-    } else {
-      const s0 = Math.sin((1 - t) * omega) / Math.sin(omega);
-      const s1 = Math.sin(t * omega) / Math.sin(omega);
-      x = s0 * a[0] + s1 * b[0];
-      y = s0 * a[1] + s1 * b[1];
-      z = s0 * a[2] + s1 * b[2];
+    if (omega < 1e-4) { x = a[0] + (b[0] - a[0]) * t; y = a[1] + (b[1] - a[1]) * t; z = a[2] + (b[2] - a[2]) * t; }
+    else {
+      const s0 = Math.sin((1 - t) * omega) / Math.sin(omega), s1 = Math.sin(t * omega) / Math.sin(omega);
+      x = s0 * a[0] + s1 * b[0]; y = s0 * a[1] + s1 * b[1]; z = s0 * a[2] + s1 * b[2];
     }
     const len = Math.hypot(x, y, z) || 1;
     const [lat, lng] = vec3ToLatLng([x / len, y / len, z / len]);
@@ -94,9 +59,8 @@ export class MapTier0Canvas {
     this.callbacks = callbacks;
 
     this.geoData = FALLBACK_CONTINENTS;
-    this._hdLayers = { countries: null, rivers: null, lakes: null };
-    this._hdLoading = false;
-    this._hdLoadedPackId = "";
+    this._hdLayers = { countries: null, coastline: null, rivers: null, lakes: null };
+    this._hdLoading = false; this._hdLoadedPackId = ""; this._hdPackMeta = null; this._hdSeq = 0;
     this.state = null;
 
     // 视图摄像机参数（zoom < 4.8 为 3D 地球仪，>= 4.8 为 2.5D 城市微缩图）
@@ -114,43 +78,56 @@ export class MapTier0Canvas {
     this._bindEvents(); this._initParticles();
   }
 
+  invalidateHdGeoPack(nextGeo = null) {
+    this._hdSeq += 1; this._hdLoading = false; this._hdLoadedPackId = "";
+    this._hdLayers = { countries: null, coastline: null, rivers: null, lakes: null };
+    if (nextGeo) this.setGeoData(nextGeo);
+  }
+
   setGeoData(geo) {
-    if (geo && Array.isArray(geo.features) && geo.features.length) {
-      this.geoData = geo;
-      if (geo.hd_pack?.installed && geo.hd_pack.layers) {
-        this._maybeLoadHdGeoPack(geo.hd_pack);
-      }
-    }
+    if (!geo || !Array.isArray(geo.features) || !geo.features.length) return;
+    this.geoData = geo;
+    this._hdPackMeta = geo.hd_pack?.installed && geo.hd_pack.layers ? geo.hd_pack : null;
+    if (!this._hdPackMeta) { this.invalidateHdGeoPack(); return; }
+    // R16-17: Never prefetch HD Tier-0 layers during online WebGL boot or text tier; load only when Tier-0 is active
+    if (this._active && this.renderTier !== "text") this._maybeLoadHdGeoPack(this._hdPackMeta);
   }
 
   async _maybeLoadHdGeoPack(hdPack) {
+    if (!this._active || this.renderTier === "text" || typeof fetch !== "function") return;
     const pid = String(hdPack?.pack_id || "pack_offline_geo_hd_v1");
-    if (this._hdLoading || this._hdLoadedPackId === pid || typeof fetch !== "function") return;
-    this._hdLoading = true;
+    const ver = String(hdPack?.content_version || hdPack?.version || hdPack?.updated_at || "");
+    const cacheKey = `${pid}:${ver}`;
+    if ((this._hdLoading && this._hdLoadingKey === cacheKey) || this._hdLoadedPackId === cacheKey) return;
+    const seq = ++this._hdSeq;
+    this._hdLoading = true; this._hdLoadingKey = cacheKey;
+    const withVer = (u) => (!u || !ver ? u : `${u}${u.includes("?") ? "&" : "?"}v=${encodeURIComponent(ver)}`);
     const loadJson = async (url) => {
       if (!url) return null;
       try {
-        const res = await fetch(url, { credentials: "same-origin" });
+        const res = await fetch(withVer(url), { credentials: "same-origin" });
         if (!res.ok) return null;
         const doc = await res.json();
         return doc && Array.isArray(doc.features) ? doc.features : null;
-      } catch (_) {
-        return null;
-      }
+      } catch (_) { return null; }
     };
+    const isPoly = (f) => f?.geometry?.type === "Polygon" || f?.geometry?.type === "MultiPolygon";
+    const isLine = (f) => f?.geometry?.type === "LineString" || f?.geometry?.type === "MultiLineString";
     try {
       const L = hdPack.layers || {};
-      const [countries, lakes, rivers] = await Promise.all([
-        loadJson(L.countries?.url || L.coastline?.url),
-        loadJson(L.lakes?.url),
-        loadJson(L.rivers?.url),
+      const [rawCountries, rawCoast, lakes, rivers] = await Promise.all([
+        loadJson(L.countries?.url), loadJson(L.coastline?.url), loadJson(L.lakes?.url), loadJson(L.rivers?.url),
       ]);
-      if (countries?.length) this._hdLayers.countries = countries;
-      if (lakes?.length) this._hdLayers.lakes = lakes;
-      if (rivers?.length) this._hdLayers.rivers = rivers;
-      this._hdLoadedPackId = pid;
+      if (seq !== this._hdSeq || !this._active || this.renderTier === "text") return;
+      const polys = (rawCountries || []).filter(isPoly);
+      const coastLines = [...(rawCoast || []).filter(isLine), ...(rawCountries || []).filter(isLine)];
+      this._hdLayers.countries = polys.length ? polys : null;
+      this._hdLayers.coastline = coastLines.length ? coastLines : null;
+      this._hdLayers.lakes = lakes?.length ? lakes.filter(isPoly) : null;
+      this._hdLayers.rivers = rivers?.length ? rivers.filter(isLine) : null;
+      if (polys.length || coastLines.length || lakes?.length || rivers?.length) this._hdLoadedPackId = cacheKey;
     } finally {
-      this._hdLoading = false;
+      if (seq === this._hdSeq) { this._hdLoading = false; this._hdLoadingKey = ""; }
     }
   }
 
@@ -171,6 +148,7 @@ export class MapTier0Canvas {
   start() {
     if (this._active) return;
     this._active = true;
+    if (this._hdPackMeta && this.renderTier !== "text") this._maybeLoadHdGeoPack(this._hdPackMeta);
     if (!this._gestureCleanup) this._bindEvents();
     this.resize();
     window.addEventListener("resize", this._boundResize);
@@ -479,8 +457,8 @@ export class MapTier0Canvas {
       ctx.stroke();
     }
 
-    // 陆地多边形（优先使用已安装的 1:10m 高清拓展包，未安装时回退 110m Natural Earth）
-    const features = this._hdLayers.countries || this.geoData?.features || [];
+    // 陆地多边形（仅接收真实 Polygon/MultiPolygon；纯线 coastline 叠加描边，绝不顶掉陆地底色）
+    const features = (this._hdLayers.countries?.length ? this._hdLayers.countries : null) || this.geoData?.features || [];
     const stride = this._hdLayers.countries ? (this.zoom < 2.4 ? 4 : this.zoom < 3.6 ? 2 : 1) : 1;
     ctx.fillStyle = pal.land;
     ctx.strokeStyle = pal.landStroke;
@@ -501,6 +479,21 @@ export class MapTier0Canvas {
           }
         }
         if (anyVisible) { ctx.closePath(); ctx.fill(); ctx.stroke(); }
+      }
+    }
+    if (this._hdLayers.coastline?.length) {
+      ctx.strokeStyle = pal.landStroke; ctx.lineWidth = 0.9;
+      for (const f of this._hdLayers.coastline) {
+        const g = f.geometry;
+        const lines = g?.type === "LineString" ? [g.coordinates] : g?.type === "MultiLineString" ? g.coordinates : [];
+        for (const line of lines) {
+          ctx.beginPath(); let started = false;
+          for (let i = 0; i < line.length; i += stride) {
+            const p = this._projectGlobe(line[i][1], line[i][0], cx, cy, R);
+            if (p.depth > -0.1) { if (!started) { ctx.moveTo(p.x, p.y); started = true; } else ctx.lineTo(p.x, p.y); } else started = false;
+          }
+          ctx.stroke();
+        }
       }
     }
     // 已安装 HD 拓展包时叠加 1:10m 湖泊与主要河流矢量层
@@ -916,12 +909,13 @@ export class MapTier0Canvas {
       this._hitTargets.push({ type: "place", place, x: p.x, y: p.y - 4, r: 26 });
     }
 
-    // 拍立得照片钉标记（仅显示真实实景照片）
+    // 拍立得照片钉标记（与立体地图共用同一按拍摄点聚合与归属过滤结果）
     if (this.state?.showPhotos !== false) {
-      for (const pin of (this.state?.photo_pins || []).filter((p) => p && (p.thumb_ref || p.data_url))) {
-        const place = placeMap.get(pin.place_id);
-        if (!place || !Number.isFinite(place.lat)) continue;
-        const p = this._projectCity(place.lat, place.lng);
+      const stacks = clusterPhotoPinsByLocation(this.state?.photo_pins || [], this.state?.unified_photos || [], placeMap, {
+        target: { role_id: String(this.state?.world?.role_id || ""), world_id: String(this.state?.world?.world_id || ""), scope: String(this.state?.scope || "private") },
+      });
+      for (const st of stacks) {
+        const p = this._projectCity(st.lat, st.lng);
         const px = p.x + 24;
         const py = p.y - 26;
         ctx.save();
@@ -933,7 +927,7 @@ export class MapTier0Canvas {
         ctx.fillStyle = pal.accent;
         ctx.fillRect(px - 8, py - 10, 16, 14);
         ctx.restore();
-        this._hitTargets.push({ type: "photo", photo: pin, x: px, y: py, r: 16 });
+        this._hitTargets.push({ type: "photo", photo: st.cover, stack: st, x: px, y: py, r: 16 });
       }
     }
 

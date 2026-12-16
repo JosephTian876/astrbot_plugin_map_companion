@@ -309,8 +309,24 @@ export function computeSmartRoomLabelPosition(room) {
   const rw = Math.max(60, Number(room?.w || 160));
   const rh = Math.max(60, Number(room?.h || 120));
   const cleanName = String(room?.name || "房间").replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]/gu, "").trim() || "房间";
-  const charCount = [...cleanName].length;
-  const idealW = Math.min(rw - 16, Math.max(68, charCount * 11.5 + 30));
+  const charWidth = (ch) => (ch.codePointAt(0) > 0x2e7f ? 11.2 : 6.6);
+  const chars = [...cleanName];
+  const fullTextW = chars.reduce((acc, ch) => acc + charWidth(ch), 0);
+  const idealW = Math.min(rw - 16, Math.max(68, fullTextW + 30));
+  const availTextW = Math.max(22, idealW - 28);
+  let displayLabel = cleanName;
+  if (fullTextW > availTextW + 1) {
+    let used = 0;
+    let out = "";
+    const budget = Math.max(12, availTextW - 9);
+    for (const ch of chars) {
+      const cw = charWidth(ch);
+      if (out && used + cw > budget) break;
+      out += ch;
+      used += cw;
+    }
+    displayLabel = (out || chars[0] || "房") + "…";
+  }
   const pillH = 21;
   const doorRects = getDoorClearanceRects(room, 4);
 
@@ -341,7 +357,8 @@ export function computeSmartRoomLabelPosition(room) {
     y: Number(chosen.y.toFixed(1)),
     w: Number(idealW.toFixed(1)),
     h: pillH,
-    label: cleanName,
+    label: displayLabel,
+    fullLabel: cleanName,
   };
 }
 

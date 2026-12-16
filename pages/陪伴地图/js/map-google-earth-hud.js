@@ -772,7 +772,12 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   const pitchSlider = document.createElement("input");
   pitchSlider.type = "range"; pitchSlider.min = "0"; pitchSlider.max = "80"; pitchSlider.value = "56";
   pitchSlider.className = "mc-ge-cp-slider"; pitchSlider.id = "ge-slider-pitch";
-  on(pitchSlider, "input", () => { map.jumpTo?.({ pitch: Number(pitchSlider.value) }); });
+  on(pitchSlider, "input", () => {
+    callbacks.onManualCameraStart?.();
+    const p = Number(pitchSlider.value);
+    pitchLbl.textContent = `倾斜 ${Math.round(p)}°`;
+    map.jumpTo?.({ pitch: p });
+  });
   pitchRow.append(pitchLbl, pitchSlider);
 
   const bearRow = mk("label", "mc-ge-cp-row");
@@ -780,7 +785,12 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   const bearSlider = document.createElement("input");
   bearSlider.type = "range"; bearSlider.min = "0"; bearSlider.max = "359"; bearSlider.value = "0";
   bearSlider.className = "mc-ge-cp-slider"; bearSlider.id = "ge-slider-bearing";
-  on(bearSlider, "input", () => { map.jumpTo?.({ bearing: Number(bearSlider.value) }); });
+  on(bearSlider, "input", () => {
+    callbacks.onManualCameraStart?.();
+    const b = Number(bearSlider.value);
+    bearLbl.textContent = `方向 ${Math.round(b)}°`;
+    map.jumpTo?.({ bearing: b });
+  });
   bearRow.append(bearLbl, bearSlider);
 
   const cpTip = mk("div", "mc-ge-cp-tip", "技巧：按住 Shift+左键或右键自由倾斜 · 双击罗盘回正北方");
@@ -827,12 +837,28 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     compassPopover.style.top = `${pos.top}px`;
   };
   on(window, "resize", positionCompassPopover, { passive: true });
+  const syncCompassSliders = () => {
+    const p = Math.round(Math.max(0, Math.min(80, Number(map.getPitch?.() ?? 0))));
+    const b = ((Math.round(Number(map.getBearing?.() ?? 0)) % 360) + 360) % 360;
+    pitchSlider.value = String(p);
+    pitchLbl.textContent = `倾斜 ${p}°`;
+    bearSlider.value = String(b);
+    bearLbl.textContent = `方向 ${b}°`;
+  };
   cleanups.push(bindCompassDialInteraction(compassDial, map, {
+    onManualStart: () => callbacks.onManualCameraStart?.(),
     onSingleClick: () => {
       compassPopover.hidden = !compassPopover.hidden;
-      if (!compassPopover.hidden) positionCompassPopover();
+      if (!compassPopover.hidden) {
+        syncCompassSliders();
+        positionCompassPopover();
+      }
     },
-    onDoubleClick: () => { compassPopover.hidden = true; callbacks.onResetNorth?.(); },
+    onDoubleClick: () => {
+      callbacks.onManualCameraStart?.();
+      compassPopover.hidden = true;
+      callbacks.onResetNorth?.();
+    },
   }));
 
   const zoomPill = mk("div", "mc-ge-zoom-pill");

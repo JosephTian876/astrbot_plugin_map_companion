@@ -10,17 +10,34 @@
  */
 
 import { resolvePluginAssetUrl } from "./app-transport.js";
-import { navigateToMemoryGalaxy } from "./ecosystem-bridge.js";
-import { createImeGuard } from "./ime-guard.js";
 
 const PHOTO_KEY_RE = /(?:^|\/)api\/photos\/image\/([a-zA-Z0-9._-]+)/i;
 const FOREIGN_ARTIFACT_RE = /^\/?artifacts\/imgart_/i;
+const MAX_HYDRATED_CACHE = 120;
 
 const _hydratedUrlCache = new Map();
 
-export function clearPhotoHydratorCache() {
-  _hydratedUrlCache.clear();
+function _cacheSet(k, v) {
+  if (!k || !v) return;
+  _hydratedUrlCache.delete(k); _hydratedUrlCache.set(k, v);
+  while (_hydratedUrlCache.size > MAX_HYDRATED_CACHE) _hydratedUrlCache.delete(_hydratedUrlCache.keys().next().value);
 }
+function _scopePrefix(p, t = null) {
+  const r = String(p?.role_id || t?.role_id || ""), w = String(p?.world_id || t?.world_id || ""), s = String(p?.scope || t?.scope || "");
+  return r || w || s ? `${s}|${r}|${w}|` : "";
+}
+function _pinArtVersionKey(p) {
+  const pk = extractPhotoKey(p); if (pk) return `pk:${pk}`;
+  const ak = String(p?.art_key || "").trim(); if (ak) return `ak:${ak}`;
+  const ck = String(p?.cache_key || "").trim(), et = String(p?.etag || "").trim();
+  return ck ? `ck:${ck}${et ? `:${et}` : ""}` : "";
+}
+export function parseCoordPair(lat, lng) {
+  if (lat === null || lat === undefined || lat === "" || lng === null || lng === undefined || lng === "") return null;
+  const la = Number(lat), ln = Number(lng);
+  return Number.isFinite(la) && Number.isFinite(ln) && la >= -90 && la <= 90 && ln >= -180 && ln <= 180 ? { lat: la, lng: ln } : null;
+}
+export function clearPhotoHydratorCache() { _hydratedUrlCache.clear(); }
 
 export function extractPhotoKey(pin) {
   if (!pin || typeof pin !== "object") return "";
@@ -39,15 +56,24 @@ export function isUnservableForeignArtifactRef(ref) {
   return FOREIGN_ARTIFACT_RE.test(String(ref || "").trim());
 }
 
-export function resolvePhotoSrc(pin, apiClientObj = null) {
+export function resolvePhotoSrc(pin, apiClientObj = null, target = null) {
   if (!pin || typeof pin !== "object") return "";
   const directData = String(pin.data_url || "").trim();
   if (directData) return directData;
 
+  const pfx = _scopePrefix(pin, target);
+  const verKey = _pinArtVersionKey(pin);
   const pinId = String(pin.pin_id || pin.photo_id || "").trim();
   const photoKey = extractPhotoKey(pin);
-  if (pinId && _hydratedUrlCache.has(pinId)) return _hydratedUrlCache.get(pinId);
-  if (photoKey && _hydratedUrlCache.has(photoKey)) return _hydratedUrlCache.get(photoKey);
+  if (verKey) {
+    if (pfx && _hydratedUrlCache.has(pfx + verKey)) return _hydratedUrlCache.get(pfx + verKey);
+    if (!pfx && _hydratedUrlCache.has(verKey)) return _hydratedUrlCache.get(verKey);
+  }
+  if (pinId && !String(pin.art_key || "").trim()) {
+    if (pfx && _hydratedUrlCache.has(`${pfx}id:${pinId}`)) return _hydratedUrlCache.get(`${pfx}id:${pinId}`);
+    if (!pfx && _hydratedUrlCache.has(`id:${pinId}`)) return _hydratedUrlCache.get(`id:${pinId}`);
+  }
+  if (photoKey && !pfx && _hydratedUrlCache.has(`pk:${photoKey}`)) return _hydratedUrlCache.get(`pk:${photoKey}`);
 
   const rawRef = String(pin.thumb_ref || pin.image_url || "").trim();
   if (!rawRef || isUnservableForeignArtifactRef(rawRef)) return "";
@@ -63,12 +89,38 @@ export function resolvePhotoSrc(pin, apiClientObj = null) {
   return rawRef;
 }
 
-function _cacheResolved(pin, dataUrl) {
+function _cacheResolved(pin, dataUrl, target = null) {
   if (!dataUrl) return;
+  const pfx = _scopePrefix(pin, target);
+  const verKey = _pinArtVersionKey(pin);
   const pinId = String(pin?.pin_id || pin?.photo_id || "").trim();
-  const photoKey = extractPhotoKey(pin);
-  if (pinId) _hydratedUrlCache.set(pinId, dataUrl);
-  if (photoKey) _hydratedUrlCache.set(photoKey, dataUrl);
+  if (verKey) {
+    _cacheSet(pfx + verKey, dataUrl);
+    if (!pfx) _cacheSet(verKey, dataUrl);
+  }
+  if (pinId && !String(pin?.art_key || "").trim()) {
+    _cacheSet(`${pfx}id:${pinId}`, dataUrl);
+  }
+}
+
+function _sameScopeTarget(storeObj, snapTarget) {
+  if (!snapTarget) return true;
+  if (storeObj?.target && snapTarget.ref) return storeObj.target === snapTarget.ref;
+  const w = storeObj?.state?.world || {};
+  return String(w.role_id || "") === snapTarget.role_id &&
+    String(w.world_id || "") === snapTarget.world_id &&
+    String(storeObj?.state?.scope || "private") === snapTarget.scope;
+}
+
+function _pinIdentitySig(pin) {
+  return [
+    String(pin?.pin_id || pin?.photo_id || ""),
+    extractPhotoKey(pin),
+    String(pin?.art_key || ""),
+    String(pin?.cache_key || ""),
+    String(pin?.etag || ""),
+    String(pin?.thumb_ref || pin?.image_url || ""),
+  ].join("|");
 }
 
 export async function hydratePhotoPins(apiClientObj, storeObj, { force = false, maxIndividual = 16, commit = true } = {}) {
@@ -76,6 +128,12 @@ export async function hydratePhotoPins(apiClientObj, storeObj, { force = false, 
   const pins = Array.isArray(storeObj.state.photo_pins) ? storeObj.state.photo_pins : [];
   if (!pins.length) return { hydrated: 0, total: 0 };
 
+  const snapTarget = {
+    ref: storeObj.target || null,
+    role_id: String(storeObj.state.world?.role_id || ""),
+    world_id: String(storeObj.state.world?.world_id || ""),
+    scope: String(storeObj.state.scope || "private"),
+  };
   const isSandbox = Boolean(apiClientObj.isDashboardHost);
   const needsHydration = (pin) => {
     if (!pin || typeof pin !== "object") return false;
@@ -87,101 +145,123 @@ export async function hydratePhotoPins(apiClientObj, storeObj, { force = false, 
 
   const targets = pins.filter(needsHydration);
   if (!targets.length) return { hydrated: 0, total: pins.length };
+  const origSigById = new Map();
+  for (const p of targets) {
+    const id = String(p.pin_id || p.photo_id || "").trim();
+    if (id) origSigById.set(id, _pinIdentitySig(p));
+  }
 
   const dataById = new Map();
-  const dataByKey = new Map();
+  const dataByVer = new Map();
 
-  // 1. 优先通过一次 listUnifiedPhotos({ data: "1" }) 批量水合，极大节省沙盒桥接往返次数
+  // 1. 优先通过一次 listUnifiedPhotos({ data: "1" }) 批量水合
   if (typeof apiClientObj.listUnifiedPhotos === "function") {
     try {
       const res = await apiClientObj.listUnifiedPhotos({
         data: "1",
-        role_id: storeObj.state.world?.role_id,
-        world_id: storeObj.state.world?.world_id,
+        role_id: snapTarget.role_id || undefined,
+        world_id: snapTarget.world_id || undefined,
       });
+      if (!_sameScopeTarget(storeObj, snapTarget)) return { hydrated: 0, total: 0, photo_pins: null };
       const items = Array.isArray(res?.photos) ? res.photos : Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
       for (const item of items) {
         const dUrl = String(item?.data_url || "").trim();
         if (!dUrl) continue;
+        if ((item.world_id && snapTarget.world_id && item.world_id !== snapTarget.world_id) ||
+            (item.role_id && snapTarget.role_id && item.role_id !== snapTarget.role_id)) continue;
+        const vk = _pinArtVersionKey(item);
+        if (vk) dataByVer.set(vk, dUrl);
         for (const id of [item.pin_id, item.photo_id]) {
           const cid = String(id || "").trim();
-          if (cid) dataById.set(cid, dUrl);
+          if (cid) dataById.set(cid, { url: dUrl, art_key: String(item.art_key || "") });
         }
-        const pk = extractPhotoKey(item);
-        if (pk) dataByKey.set(pk, dUrl);
-        if (item.cache_key) dataByKey.set(`art:${item.cache_key}`, dUrl);
       }
     } catch (_) {
       /* 批量接口失败时静默降级至单张拉取 */
     }
   }
 
-  // 2. 对仍缺少 data_url 的照片钉按 photo_key / cache_key 逐个补齐
+  // 2. 对仍缺少 data_url 的照片钉按 photo_key / art_key（绝不拿可变 cache_key 替代指定 art_key）逐个补齐
   let individualBudget = Math.max(0, Number(maxIndividual) || 0);
+  const reqParams = { role_id: snapTarget.role_id || undefined, world_id: snapTarget.world_id || undefined };
   for (const pin of targets) {
+    if (!_sameScopeTarget(storeObj, snapTarget)) return { hydrated: 0, total: 0, photo_pins: null };
     const pinId = String(pin.pin_id || pin.photo_id || "").trim();
     const pk = extractPhotoKey(pin);
-    const artKey = pin.cache_key ? `art:${pin.cache_key}` : "";
-    if (
-      (pinId && (dataById.has(pinId) || _hydratedUrlCache.has(pinId))) ||
-      (pk && (dataByKey.has(pk) || _hydratedUrlCache.has(pk))) ||
-      (artKey && dataByKey.has(artKey))
-    ) {
+    const ak = String(pin.art_key || "").trim();
+    const vk = _pinArtVersionKey(pin);
+    const idHit = pinId ? dataById.get(pinId) : null;
+    if ((vk && dataByVer.has(vk)) || (idHit && (!ak || !idHit.art_key || idHit.art_key === ak))) {
       continue;
     }
     if (individualBudget <= 0) break;
     individualBudget -= 1;
     try {
       if (pk && typeof apiClientObj.getPhotoPinData === "function") {
-        const res = await apiClientObj.getPhotoPinData(pk);
+        const res = await apiClientObj.getPhotoPinData(pk, reqParams);
         if (res?.data_url) {
-          dataByKey.set(pk, res.data_url);
-          if (pinId) dataById.set(pinId, res.data_url);
+          if (vk) dataByVer.set(vk, res.data_url);
+          if (pinId) dataById.set(pinId, { url: res.data_url, art_key: ak });
         }
-      } else if (pin.cache_key && typeof apiClientObj.getSceneArtData === "function") {
-        const res = await apiClientObj.getSceneArtData(pin.cache_key);
+      } else if (ak && typeof apiClientObj.getSceneArtData === "function") {
+        const res = await apiClientObj.getSceneArtData(ak, reqParams);
         if (res?.data_url) {
-          dataByKey.set(artKey, res.data_url);
-          if (pinId) dataById.set(pinId, res.data_url);
+          dataByVer.set(`ak:${ak}`, res.data_url);
+          if (pinId) dataById.set(pinId, { url: res.data_url, art_key: ak });
+        }
+      } else if (!ak && pin.cache_key && typeof apiClientObj.getSceneArtData === "function") {
+        const res = await apiClientObj.getSceneArtData(pin.cache_key, reqParams);
+        if (res?.data_url) {
+          if (vk) dataByVer.set(vk, res.data_url);
+          if (pinId) dataById.set(pinId, { url: res.data_url, art_key: "" });
         }
       }
     } catch (_) {
-      /* 忽略单张缺失或过期文件 */
+      /* 无原作时不自动借用可变当前图 */
     }
   }
 
-  // 3. 写回 store.state.photo_pins，让地图图钉、侧栏卡片与灯箱立即共享 data_url
+  if (!_sameScopeTarget(storeObj, snapTarget)) return { hydrated: 0, total: 0, photo_pins: null };
+
+  // 3. 仅合并到当前仍存在且原作版本一致的项，保留最新说明、删除与排序
+  const livePins = Array.isArray(storeObj.state.photo_pins) ? storeObj.state.photo_pins : [];
   let hydrated = 0;
-  const nextPins = pins.map((pin) => {
+  const nextPins = livePins.map((pin) => {
     if (!pin || typeof pin !== "object") return pin;
     const pinId = String(pin.pin_id || pin.photo_id || "").trim();
-    const pk = extractPhotoKey(pin);
-    const artKey = pin.cache_key ? `art:${pin.cache_key}` : "";
+    if (pinId && origSigById.has(pinId) && origSigById.get(pinId) !== _pinIdentitySig(pin)) {
+      return pin;
+    }
+    const ak = String(pin.art_key || "").trim();
+    const vk = _pinArtVersionKey(pin);
+    const idHit = pinId ? dataById.get(pinId) : null;
+    const idUrl = idHit && (!ak || !idHit.art_key || idHit.art_key === ak) ? idHit.url : "";
     const found =
-      (pinId && dataById.get(pinId)) ||
-      (pk && dataByKey.get(pk)) ||
-      (artKey && dataByKey.get(artKey)) ||
-      (pinId && _hydratedUrlCache.get(pinId)) ||
-      (pk && _hydratedUrlCache.get(pk)) ||
+      (vk && dataByVer.get(vk)) ||
+      idUrl ||
+      resolvePhotoSrc({ ...pin, data_url: "" }, apiClientObj, snapTarget) ||
       "";
-    if (found && found !== pin.data_url) {
-      _cacheResolved(pin, found);
+    if (found && found.startsWith("data:") && found !== pin.data_url) {
+      _cacheResolved(pin, found, snapTarget);
       hydrated += 1;
       return { ...pin, data_url: found };
     }
-    if (pin.data_url) _cacheResolved(pin, pin.data_url);
+    if (pin.data_url) _cacheResolved(pin, pin.data_url, snapTarget);
     return pin;
   });
 
   if (commit && hydrated > 0 && typeof storeObj.set === "function") {
     storeObj.set({ photo_pins: nextPins }, "photo_pins_hydrated");
   }
-  return { hydrated, total: pins.length, photo_pins: hydrated > 0 ? nextPins : null };
+  return { hydrated, total: livePins.length, photo_pins: hydrated > 0 ? nextPins : null };
 }
 
-export function attachPhotoPinErrorFallback(imgEl, wrapEl, pin, { apiClient = null } = {}) {
+export function attachPhotoPinErrorFallback(imgEl, wrapEl, pinOrRef, { apiClient = null } = {}) {
   if (!imgEl || !wrapEl) return;
-  const showFallbackGlyph = () => {
+  const getPin = typeof pinOrRef === "function" ? pinOrRef : pinOrRef?.getPin ? pinOrRef.getPin : () => pinOrRef;
+  const getGen = pinOrRef?.getGen ? pinOrRef.getGen : () => 0;
+  const showFallbackGlyph = (gen) => {
+    if (getGen() !== gen) return;
     if (!wrapEl.classList?.contains?.("is-photo-fallback")) {
       wrapEl.classList?.add?.("is-photo-fallback");
       imgEl.style && (imgEl.style.display = "none");
@@ -194,15 +274,22 @@ export function attachPhotoPinErrorFallback(imgEl, wrapEl, pin, { apiClient = nu
       }
     }
   };
-  let retried = false;
+  let lastRetriedKey = "";
   imgEl.addEventListener("error", async () => {
-    const pk = extractPhotoKey(pin);
-    if (!retried && pk && typeof apiClient?.getPhotoPinData === "function") {
-      retried = true;
+    const gen = getGen();
+    const curPin = getPin();
+    const pk = extractPhotoKey(curPin);
+    const retryKey = `${gen}|${pk}`;
+    if (pk && retryKey !== lastRetriedKey && typeof apiClient?.getPhotoPinData === "function") {
+      lastRetriedKey = retryKey;
       try {
-        const res = await apiClient.getPhotoPinData(pk);
+        const res = await apiClient.getPhotoPinData(pk, { role_id: curPin?.role_id, world_id: curPin?.world_id });
+        if (getGen() !== gen) return;
         if (res?.data_url) {
-          _cacheResolved(pin, res.data_url);
+          _cacheResolved(curPin, res.data_url);
+          wrapEl.classList?.remove?.("is-photo-fallback");
+          wrapEl.querySelector?.(".mc-ml-photo-fallback")?.remove?.();
+          if (imgEl.style) imgEl.style.display = "";
           imgEl.src = res.data_url;
           return;
         }
@@ -210,8 +297,16 @@ export function attachPhotoPinErrorFallback(imgEl, wrapEl, pin, { apiClient = nu
         /* fall through to graceful glyph */
       }
     }
-    showFallbackGlyph();
+    showFallbackGlyph(gen);
   });
+}
+
+async function _fetchSinglePinData(client, pin, reqParams) {
+  const pk = extractPhotoKey(pin), ak = String(pin?.art_key || "").trim();
+  if (pk && typeof client?.getPhotoPinData === "function") return (await client.getPhotoPinData(pk, reqParams))?.data_url || "";
+  if (ak && typeof client?.getSceneArtData === "function") return (await client.getSceneArtData(ak, reqParams))?.data_url || "";
+  if (!ak && pin?.cache_key && typeof client?.getSceneArtData === "function") return (await client.getSceneArtData(pin.cache_key, reqParams))?.data_url || "";
+  return "";
 }
 
 export async function hydratePin(pin, apiClientObj = null) {
@@ -219,42 +314,20 @@ export async function hydratePin(pin, apiClientObj = null) {
   const resolved = resolvePhotoSrc(pin, apiClientObj);
   if (resolved) return resolved;
   const client = apiClientObj || (typeof window !== "undefined" ? window.__MC_API_CLIENT__ : null);
-  const pk = extractPhotoKey(pin);
   try {
-    if (pk && typeof client?.getPhotoPinData === "function") {
-      const res = await client.getPhotoPinData(pk);
-      if (res?.data_url) {
-        _cacheResolved(pin, res.data_url);
-        pin.data_url = res.data_url;
-        return res.data_url;
-      }
-    } else if (pin.cache_key && typeof client?.getSceneArtData === "function") {
-      const res = await client.getSceneArtData(pin.cache_key);
-      if (res?.data_url) {
-        _cacheResolved(pin, res.data_url);
-        pin.data_url = res.data_url;
-        return res.data_url;
-      }
-    }
-  } catch (_) {
-    /* 忽略单张过期或不可达资源，回退至优雅占位符 */
-  }
+    const url = await _fetchSinglePinData(client, pin, { role_id: pin.role_id || undefined, world_id: pin.world_id || undefined });
+    if (url) { _cacheResolved(pin, url); pin.data_url = url; return url; }
+  } catch (_) {}
   return "";
 }
 
 export function resolvePhotoPinCoords(pin, places = []) {
   if (!pin || typeof pin !== "object") return null;
-  const rawLat = Number(pin.lat);
-  const rawLng = Number(pin.lng);
-  if (Number.isFinite(rawLat) && Number.isFinite(rawLng) && (rawLat !== 0 || rawLng !== 0)) {
-    return { lat: rawLat, lng: rawLng, enRoute: Boolean(pin.en_route) };
-  }
+  const own = parseCoordPair(pin.lat, pin.lng);
+  if (own) return { lat: own.lat, lng: own.lng, enRoute: Boolean(pin.en_route) };
   const place = Array.isArray(places) ? places.find((p) => p && p.place_id === pin.place_id) : null;
-  const pLat = Number(place?.lat);
-  const pLng = Number(place?.lng);
-  if (Number.isFinite(pLat) && Number.isFinite(pLng) && (pLat !== 0 || pLng !== 0)) {
-    return { lat: pLat, lng: pLng, enRoute: false };
-  }
+  const pCoord = parseCoordPair(place?.lat, place?.lng);
+  if (pCoord) return { lat: pCoord.lat, lng: pCoord.lng, enRoute: false };
   return null;
 }
 
@@ -273,189 +346,12 @@ export function flyToPhotoPin(pin, app, state = null) {
   return Boolean(flew !== false);
 }
 
-export function attachPhotoLightboxActions(bodyEl, pin, { apiClient = null, store = null, app = null, onClose = null } = {}) {
-  if (!bodyEl || !pin || typeof document === "undefined") return;
-  const state = store?.state || app?.ui?.state || null;
-  const coords = resolvePhotoPinCoords(pin, state?.places || []);
-  const pinId = String(pin.pin_id || "").trim();
-  const canMutate = Boolean(pinId && pin.source !== "album");
-
-  const bar = document.createElement("div");
-  bar.className = "mc-photo-lightbox-actions";
-  bar.style.display = "flex";
-  bar.style.flexWrap = "wrap";
-  bar.style.alignItems = "center";
-  bar.style.gap = "8px";
-  bar.style.marginTop = "12px";
-
-  if (coords && app) {
-    const flyBtn = document.createElement("button");
-    flyBtn.type = "button";
-    flyBtn.className = "mc-btn mc-btn-sm mc-btn-primary";
-    flyBtn.textContent = coords.enRoute ? "📍 飞往途中拍摄点" : "📍 飞往拍摄地点";
-    flyBtn.addEventListener("click", () => {
-      onClose?.();
-      flyToPhotoPin(pin, app, state);
-    });
-    bar.appendChild(flyBtn);
-  }
-
-  if (canMutate && apiClient) {
-    const editBtn = document.createElement("button");
-    editBtn.type = "button";
-    editBtn.className = "mc-btn mc-btn-sm";
-    editBtn.textContent = "✏️ 编辑说明";
-    const delBtn = document.createElement("button");
-    delBtn.type = "button";
-    delBtn.className = "mc-btn mc-btn-sm mc-btn-ghost";
-    delBtn.textContent = "🗑️ 删除";
-
-    let editRow = null;
-    editBtn.addEventListener("click", () => {
-      if (editRow) {
-        editRow.remove();
-        editRow = null;
-        return;
-      }
-      editRow = document.createElement("div");
-      editRow.style.display = "flex";
-      editRow.style.gap = "6px";
-      editRow.style.width = "100%";
-      editRow.style.marginTop = "6px";
-      const input = document.createElement("input");
-      input.type = "text";
-      input.className = "mc-input";
-      input.maxLength = 160;
-      input.value = String(pin.caption || "");
-      input.style.flex = "1";
-      const saveBtn = document.createElement("button");
-      saveBtn.type = "button";
-      saveBtn.className = "mc-btn mc-btn-sm mc-btn-primary";
-      saveBtn.textContent = "保存";
-      saveBtn.addEventListener("click", async () => {
-        const nextCaption = input.value.trim();
-        if (!nextCaption) return;
-        saveBtn.disabled = true;
-        try {
-          const res = await apiClient.post("photos/update", {
-            pin_id: pinId,
-            caption: nextCaption,
-            role_id: state?.world?.role_id,
-            world_id: state?.world?.world_id,
-          });
-          const updatedPin = res?.pin || { ...pin, caption: nextCaption };
-          pin.caption = updatedPin.caption;
-          const capEl = bodyEl.querySelector("p");
-          if (capEl) capEl.textContent = `“${updatedPin.caption}”`;
-          if (store?.state) {
-            const nextPins = (store.state.photo_pins || []).map((p) =>
-              p && p.pin_id === pinId ? { ...p, ...updatedPin } : p
-            );
-            const nextUnified = (store.state.unified_photos || []).map((u) =>
-              u && (u.pin_id === pinId || u.photo_id === pinId) ? { ...u, caption: updatedPin.caption } : u
-            );
-            store.set({ photo_pins: nextPins, unified_photos: nextUnified }, "photo_pin_updated");
-          }
-          editRow?.remove();
-          editRow = null;
-          app?.ui?.toast?.("照片说明已更新");
-        } catch (err) {
-          app?.ui?.toast?.(err?.message || "更新照片说明失败", "risk");
-        } finally {
-          saveBtn.disabled = false;
-        }
-      });
-      editRow.appendChild(input);
-      editRow.appendChild(saveBtn);
-      bar.appendChild(editRow);
-      const imeGuard = createImeGuard(input);
-      input.addEventListener("keydown", (ev) => {
-        if (imeGuard.isGuarded(ev)) return;
-        if (ev.key === "Enter") {
-          ev.preventDefault();
-          saveBtn.click();
-        } else if (ev.key === "Escape") {
-          ev.preventDefault();
-          ev.stopPropagation();
-          editRow?.remove();
-          editRow = null;
-        }
-      });
-      input.focus();
-    });
-
-    let confirmDelete = false;
-    delBtn.addEventListener("click", async () => {
-      if (!confirmDelete) {
-        confirmDelete = true;
-        delBtn.textContent = "确认删除？";
-        return;
-      }
-      delBtn.disabled = true;
-      try {
-        await apiClient.post("photos/delete", {
-          pin_id: pinId,
-          role_id: state?.world?.role_id,
-          world_id: state?.world?.world_id,
-        });
-        if (store?.state) {
-          const nextPins = (store.state.photo_pins || []).filter((p) => p && p.pin_id !== pinId);
-          const nextUnified = (store.state.unified_photos || []).filter(
-            (u) => u && u.pin_id !== pinId && u.photo_id !== pinId
-          );
-          store.set({ photo_pins: nextPins, unified_photos: nextUnified }, "photo_pin_deleted");
-        }
-        onClose?.();
-        app?.ui?.toast?.("已删除该地点照片钉");
-      } catch (err) {
-        confirmDelete = false;
-        delBtn.textContent = "🗑️ 删除";
-        delBtn.disabled = false;
-        app?.ui?.toast?.(err?.message || "删除照片钉失败", "risk");
-      }
-    });
-
-    bar.appendChild(editBtn);
-    bar.appendChild(delBtn);
-  }
-
-  const placeId = String(pin.place_id || "").trim();
-  const placeName = String(
-    pin.place_name || (state?.places || []).find((p) => p && p.place_id === placeId)?.name || ""
-  ).trim();
-  if (placeId || pin.memory_id) {
-    const galaxyBtn = document.createElement("button");
-    galaxyBtn.type = "button";
-    galaxyBtn.id = "btn-photo-memory-galaxy";
-    galaxyBtn.className = "mc-btn mc-btn-sm mc-btn-quiet";
-    galaxyBtn.textContent = "✦ 在星图中查看";
-    galaxyBtn.title = "在记忆星图中查看与此照片地点相连的记忆节点";
-    galaxyBtn.addEventListener("click", () => {
-      navigateToMemoryGalaxy(
-        {
-          geo_place_id: placeId,
-          place_name: placeName,
-          memory_id: String(pin.memory_id || "").trim(),
-          world_id: String(state?.world?.world_id || "").trim(),
-        },
-        { state, apiClient, onToast: (m, t, d) => app?.ui?.toast?.(m, t, d) }
-      );
-    });
-    bar.appendChild(galaxyBtn);
-  }
-
-  if (bar.childElementCount > 0) {
-    bodyEl.appendChild(bar);
-  }
-}
-
 export const MapCompanionPhotoHydrator = Object.freeze({
   hydratePhotoPins,
   hydratePin,
   resolvePhotoSrc,
   resolvePhotoPinCoords,
   flyToPhotoPin,
-  attachPhotoLightboxActions,
   extractPhotoKey,
   isUnservableForeignArtifactRef,
   attachPhotoPinErrorFallback,

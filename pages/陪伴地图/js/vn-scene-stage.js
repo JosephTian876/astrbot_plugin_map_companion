@@ -302,7 +302,7 @@ export class VnSceneStage {
     this.dom.stage.dataset.indoor = indoorFlag;
     this.dom.stage.dataset.commuting = isCommuting ? "true" : "false";
 
-    const artSrc = state.resolvedSceneArtSrc || snap.backdrop_url || "";
+    const artSrc = state.resolvedSceneArtSrc || (state.scene_art?.has_art === false ? "" : snap.backdrop_url) || "";
     const hasAiArt = Boolean(artSrc);
     const generating = Boolean(state.sceneArtGenerating);
     this.dom.stage.classList.toggle("has-scene-art", hasAiArt);
@@ -392,22 +392,22 @@ export class VnSceneStage {
     const avatarSrc = resolveSafeAvatarSrc(state, snap, apiClient);
 
     if (this.dom.charLayer) {
-      const transitSig = transitBadge ? `${transitBadge.title}|${transitBadge.progressPct}` : "";
-      const sig = `${hasAiArt ? "art" : "postcard"}|${generating ? "gen" : "idle"}|${roleName}|${avatarSrc}|${snap.place_id || ""}|${snap.local_time_label || ""}|${transitSig}`;
-      if (this.dom.charLayer.dataset.sig !== sig) {
-        this.dom.charLayer.dataset.sig = sig;
+      const w = snap.weather || {};
+      const tempText = Number.isFinite(w.temperature_c) ? `${w.temperature_c}°C` : "";
+      const stampText = transitBadge
+        ? `${transitBadge.modeLabel}途中 · 进度 ${transitBadge.progressPct}% · ${w.condition || ""} ${tempText}`
+        : `${snap.city || ""} · ${w.condition || ""} ${tempText}`;
+      const cardTitle = transitBadge ? transitBadge.displayTitle : snap.place_name || "";
+      const quoteText = `“${snap.status_line || snap.activity || "微风安静地拂过这里。"}”`;
+      const structSig = `${hasAiArt ? "art" : "postcard"}|${generating ? "gen" : "idle"}|${roleName}|${avatarSrc}|${snap.role_id || ""}|${snap.place_id || ""}`;
+      if (this.dom.charLayer.dataset.sig !== structSig) {
+        this.dom.charLayer.dataset.sig = structSig;
         if (hasAiArt) {
           this.dom.charLayer.innerHTML = `<div class="mc-live2d-mount" data-live2d-slot="${esc(snap.role_id || "default")}" hidden></div>`;
         } else {
-          const w = snap.weather || {};
-          const tempText = Number.isFinite(w.temperature_c) ? `${w.temperature_c}°C` : "";
           const portraitHtml = avatarSrc
             ? `<img src="${esc(avatarSrc)}" alt="${esc(roleName)}" class="mc-postcard-avatar-img" />`
             : `<span class="mc-postcard-avatar-mono">${esc(roleMonogram(roleName))}</span>`;
-          const stampText = transitBadge
-            ? `${transitBadge.modeLabel}途中 · 进度 ${transitBadge.progressPct}% · ${w.condition || ""} ${tempText}`
-            : `${snap.city || ""} · ${w.condition || ""} ${tempText}`;
-          const cardTitle = transitBadge ? transitBadge.displayTitle : snap.place_name || "";
 
           this.dom.charLayer.innerHTML = `
             <div class="mc-live2d-mount" data-live2d-slot="${esc(snap.role_id || "default")}" hidden></div>
@@ -417,7 +417,7 @@ export class VnSceneStage {
                 <div class="mc-postcard-meta">
                   <div class="mc-postcard-stamp">${esc(stampText)}</div>
                   <div class="mc-postcard-place">${esc(cardTitle)}</div>
-                  <p class="mc-postcard-quote">“${esc(snap.status_line || snap.activity || "微风安静地拂过这里。")}”</p>
+                  <p class="mc-postcard-quote">${esc(quoteText)}</p>
                   <div class="mc-postcard-cta-row">
                     <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-postcard-generate-art" ${generating ? "disabled" : ""}>
                       ${generating ? "✨ 正在调用生图绘制…" : "✨ 调用生图绘制此刻场景"}
@@ -437,6 +437,13 @@ export class VnSceneStage {
             .querySelector("#btn-postcard-custom-art")
             ?.addEventListener("click", () => this.callbacks.onOpenCustomSceneArt?.());
         }
+      } else if (!hasAiArt) {
+        const stampEl = this.dom.charLayer.querySelector?.(".mc-postcard-stamp");
+        const placeEl = this.dom.charLayer.querySelector?.(".mc-postcard-place");
+        const quoteEl = this.dom.charLayer.querySelector?.(".mc-postcard-quote");
+        if (stampEl && stampEl.textContent !== stampText) stampEl.textContent = stampText;
+        if (placeEl && placeEl.textContent !== cardTitle) placeEl.textContent = cardTitle;
+        if (quoteEl && quoteEl.textContent !== quoteText) quoteEl.textContent = quoteText;
       }
     }
 
@@ -627,13 +634,17 @@ export class VnSceneStage {
     const sig = `${cleanSrc}|${mono}`;
     if (!cleanSrc && el.dataset.avatarSig === sig && !existingImg) return;
     el.dataset.avatarSig = sig;
+    const reqToken = String((Number(el.dataset.avatarReq || 0) || 0) + 1);
+    el.dataset.avatarReq = reqToken;
     if (!cleanSrc) {
       delete el.dataset.avatarSrc;
       el.textContent = mono;
       return;
     }
-    const reqToken = String((Number(el.dataset.avatarReq || 0) || 0) + 1);
-    el.dataset.avatarReq = reqToken;
+    if (existingImg) {
+      delete el.dataset.avatarSrc;
+      el.textContent = mono;
+    }
     const preloader = new Image();
     const commit = () => {
       if (el.dataset.avatarReq !== reqToken) return;
@@ -644,6 +655,7 @@ export class VnSceneStage {
       img.alt = roleName || "角色头像";
       img.src = cleanSrc;
       img.addEventListener("error", () => {
+        if (img.parentNode !== el || el.dataset.avatarReq !== reqToken) return;
         delete el.dataset.avatarSrc;
         el.textContent = mono;
       });

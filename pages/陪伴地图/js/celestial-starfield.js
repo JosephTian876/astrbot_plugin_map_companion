@@ -504,7 +504,7 @@ export function attachCelestialStarfield(worldLayerEl, { liteMode = false } = {}
   let ctx2d = glRenderer ? null : canvas.getContext?.("2d", { alpha: true });
   if (!glRenderer && !ctx2d) return noop;
 
-  const backend = glRenderer ? "webgl2" : "2d";
+  let backend = glRenderer ? "webgl2" : "2d";
 
   let active = false;
   let isLite = Boolean(liteMode);
@@ -616,10 +616,40 @@ export function attachCelestialStarfield(worldLayerEl, { liteMode = false } = {}
     ev?.preventDefault?.();
   };
   const onContextRestored = () => {
-    if (glRenderer) {
+    if (glRenderer || backend === "webgl2") {
+      try { glRenderer?.dispose?.(); } catch (_) {}
       glRenderer = initWebGl2Starfield(canvas);
-      if (!glRenderer) {
-        try { ctx2d = canvas.getContext?.("2d") || null; } catch (_) { ctx2d = null; }
+      if (glRenderer) {
+        backend = "webgl2";
+      } else {
+        try { ctx2d = canvas.getContext?.("2d", { alpha: true }) || null; } catch (_) { ctx2d = null; }
+        // Per HTML Canvas spec, a canvas bound to WebGL cannot also yield a 2D context;
+        // swap in a fresh 2D fallback canvas and release the dead WebGL canvas cleanly.
+        if (!ctx2d && typeof document !== "undefined" && typeof document.createElement === "function") {
+          const fresh = document.createElement("canvas");
+          fresh.className = "mc-cosmos-stars-canvas";
+          fresh.setAttribute?.("aria-hidden", "true");
+          const freshCtx = (() => { try { return fresh.getContext?.("2d", { alpha: true }) || null; } catch (_) { return null; } })();
+          if (freshCtx) {
+            try {
+              canvas.removeEventListener?.("webglcontextlost", onContextLost);
+              canvas.removeEventListener?.("webglcontextrestored", onContextRestored);
+            } catch (_) {}
+            if (canvas.parentNode?.replaceChild) canvas.parentNode.replaceChild(fresh, canvas);
+            else {
+              canvas.remove?.();
+              worldLayerEl.prepend?.(fresh);
+            }
+            canvas.width = 0;
+            canvas.height = 0;
+            canvas = fresh;
+            ctx2d = freshCtx;
+            width = 0;
+            height = 0;
+            lastVisible = null;
+            lastOpacityStr = "";
+          }
+        }
         backend = ctx2d ? "2d" : "none";
       }
       lastSig = "";

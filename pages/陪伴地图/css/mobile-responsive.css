@@ -108,7 +108,7 @@
   #view-map #ge-nav-cluster,
   #view-map .mc-map-fab-stack,
   #view-map .mc-ge-orbit-toast,
-  #view-map .mc-place-popover {
+  #view-map .mc-place-popover:not(.is-open) {
     display: none !important;
   }
 }
@@ -319,7 +319,7 @@
 :root.mc-mobile-ui #view-map #ge-nav-cluster,
 :root.mc-mobile-ui #view-map .mc-map-fab-stack,
 :root.mc-mobile-ui #view-map .mc-ge-orbit-toast,
-:root.mc-mobile-ui #view-map .mc-place-popover,
+:root.mc-mobile-ui #view-map .mc-place-popover:not(.is-open),
 :root.mc-mobile-ui #view-map .mc-vector-backdrop-bar,
 :root.mc-mobile-ui #view-map .mc-custom-zoom-controls,
 :root[data-embed="android"] #view-map .mc-map-top-controls,
@@ -329,10 +329,66 @@
 :root[data-embed="android"] #view-map #ge-nav-cluster,
 :root[data-embed="android"] #view-map .mc-map-fab-stack,
 :root[data-embed="android"] #view-map .mc-ge-orbit-toast,
-:root[data-embed="android"] #view-map .mc-place-popover,
+:root[data-embed="android"] #view-map .mc-place-popover:not(.is-open),
 :root[data-embed="android"] #view-map .mc-vector-backdrop-bar,
 :root[data-embed="android"] #view-map .mc-custom-zoom-controls {
   display: none !important;
+}
+
+/* 移动端 & Android 嵌入：点选地图图钉后弹出清晰可触控的地点操作浮卡，置于底抽屉预览栏之上 */
+:root.mc-mobile-ui body:not(.mc-replay-active) #view-map .mc-place-popover.is-open,
+:root[data-embed="android"] body:not(.mc-replay-active) #view-map .mc-place-popover.is-open {
+  display: flex;
+  position: absolute;
+  left: var(--mc-m-left, 10px);
+  right: var(--mc-m-right, 10px);
+  bottom: calc(var(--mc-m-sheet-peek, 74px) + 8px + env(safe-area-inset-bottom, 0px));
+  width: auto;
+  max-width: min(440px, calc(100% - var(--mc-m-left, 10px) - var(--mc-m-right, 10px)));
+  max-height: min(62vh, calc(100% - var(--mc-m-sheet-peek, 74px) - 56px));
+  margin-inline: auto;
+  padding: 12px 13px;
+  border-radius: var(--mc-r-panel);
+  z-index: calc(var(--mc-z-sheet, 45) + 2);
+  box-sizing: border-box;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+:root[data-embed="android"] body:not(.mc-replay-active) #view-map .mc-place-popover.is-open {
+  bottom: calc(var(--mc-m-sheet-peek, 74px) + 8px);
+}
+:root.mc-mobile-ui #view-map .mc-place-popover.is-open .mc-place-pop-title,
+:root[data-embed="android"] #view-map .mc-place-popover.is-open .mc-place-pop-title,
+:root.mc-mobile-ui #view-map .mc-place-popover.is-open .mc-place-pop-sub,
+:root[data-embed="android"] #view-map .mc-place-popover.is-open .mc-place-pop-sub,
+:root.mc-mobile-ui #view-map .mc-place-popover.is-open .mc-place-pop-desc,
+:root[data-embed="android"] #view-map .mc-place-popover.is-open .mc-place-pop-desc {
+  overflow-wrap: anywhere;
+}
+:root.mc-mobile-ui #view-map .mc-place-popover.is-open #btn-close-popover,
+:root[data-embed="android"] #view-map .mc-place-popover.is-open #btn-close-popover {
+  min-width: 44px;
+  min-height: 44px;
+  flex-shrink: 0;
+}
+:root.mc-mobile-ui #view-map .mc-place-popover.is-open .mc-action-row,
+:root[data-embed="android"] #view-map .mc-place-popover.is-open .mc-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+:root.mc-mobile-ui #view-map .mc-place-popover.is-open .mc-action-row .mc-btn,
+:root[data-embed="android"] #view-map .mc-place-popover.is-open .mc-action-row .mc-btn {
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: var(--mc-r-control);
+}
+@media (max-height: 360px) {
+  :root.mc-mobile-ui body:not(.mc-replay-active) #view-map .mc-place-popover.is-open,
+  :root[data-embed="android"] body:not(.mc-replay-active) #view-map .mc-place-popover.is-open {
+    bottom: 8px;
+    max-height: calc(100% - 16px);
+  }
 }
 
 #view-map .mc-map-load-choices {

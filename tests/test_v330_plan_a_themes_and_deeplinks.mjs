@@ -406,7 +406,8 @@ test("Plan A Deep Links: Cottage return, Memory Galaxy outbound & inbound round-
 
   // Verify outbound 「在星图中查看」 wired across place popover, photo lightbox & memory capsule modal
   const bridgeSrc = fs.readFileSync(path.join(JS_ROOT, "ecosystem-bridge.js"), "utf8");
-  const photoSrc = fs.readFileSync(path.join(JS_ROOT, "photo-pin-hydrator.js"), "utf8");
+  const photoSrc = fs.readFileSync(path.join(JS_ROOT, "photo-pin-hydrator.js"), "utf8") + "\n" +
+    fs.readFileSync(path.join(JS_ROOT, "photo-lightbox-actions.js"), "utf8");
   const memModalSrc = fs.readFileSync(path.join(JS_ROOT, "memory-capsule-modal.js"), "utf8");
   assert.ok(bridgeSrc.includes("pop-btn-memory-galaxy") && bridgeSrc.includes("在星图中查看"));
   assert.ok(photoSrc.includes("btn-photo-memory-galaxy") && photoSrc.includes("在星图中查看"));

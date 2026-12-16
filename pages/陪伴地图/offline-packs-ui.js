@@ -483,9 +483,17 @@ export class OfflinePacksUiController {
   async previewOfflineGlobe() {
     this.app?.switchView?.("map");
     if (this.app?.isTextRenderTier?.()) await this.app.switchRenderTier("flat");
-    await activateOfflineGlobeMode(this.app?.mapEngine, { label: "离线 3D 地球", isFallback: false, silent: false });
+    const engine = this.app?.mapEngine;
+    const ok = await activateOfflineGlobeMode(engine, { label: "离线 3D 地球", isFallback: false, silent: false });
     this.app?.ui?.closeModal?.("modal-settings");
-    this.app?.ui?.toast?.("已切换至离线 3D 博物馆级地球视图");
+    if (ok && engine?._offlineGlobeActive) {
+      this.app?.ui?.toast?.("已切换至离线 3D 博物馆级地球视图");
+    } else if (engine?.activeTier === "tier0_offline") {
+      this.app?.ui?.toast?.("当前环境使用离线手绘 2D 地球视图（未启用 3D 渲染）", "warn");
+    } else {
+      this.app?.ui?.toast?.("暂无法切换至离线地球视图，请稍后重试。", "risk");
+    }
+    return ok;
   }
 
   _bindEvents() {

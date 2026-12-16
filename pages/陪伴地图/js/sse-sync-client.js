@@ -1148,6 +1148,7 @@ export function setupAdaptiveRealtimeSync(app, store, apiClient) {
     app._offWs?.();
     if (typeof app._offContext === "function") app._offContext();
     apiClient._unbindSessionSignals?.();
+    app.artJobTracker?.destroy?.();
     app.mapEngine?.destroy?.();
     app.mobileUx?.mapHud?.destroy?.();
     app.mobileMapHud?.destroy?.();

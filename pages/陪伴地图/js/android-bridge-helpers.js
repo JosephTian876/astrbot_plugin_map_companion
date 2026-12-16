@@ -66,6 +66,16 @@ export function registerNativeDownloadResultHandler(app, win = typeof window !==
   return handler;
 }
 
+export const NATIVE_INLINE_THEME_TOKENS = Object.freeze([
+  "--mc-accent", "--mc-accent-solid", "--mc-accent-soft", "--mc-accent-quiet", "--mc-surface",
+]);
+
+export function clearNativeInlineThemeTokens(root = typeof document !== "undefined" ? document.documentElement : null) {
+  const style = root?.style;
+  if (!style || typeof style.removeProperty !== "function") return;
+  for (const k of NATIVE_INLINE_THEME_TOKENS) style.removeProperty(k);
+}
+
 export function applyNativeThemeAndPalette(
   app,
   mobileUx,
@@ -90,19 +100,15 @@ export function applyNativeThemeAndPalette(
         app.ecosystemBridge.applySyncedTheme(resolved, { persist: false, broadcast: false, crossfade: true });
       } else {
         root.dataset.theme = resolved;
-        if (store?.state && store.state.config?.ui_theme !== resolved) {
-          store.set({ config: { ...(store.state.config || {}), ui_theme: resolved } }, "ecosystem_theme");
-        }
       }
     }
   }
   const style = root.style;
   if (style && typeof style.setProperty === "function") {
     if (palette === null || palette?.reset === true) {
-      for (const k of ["--mc-accent", "--mc-accent-solid", "--mc-accent-soft", "--mc-accent-quiet", "--mc-surface"]) {
-        style.removeProperty?.(k);
-      }
+      clearNativeInlineThemeTokens(root);
     } else if (palette && typeof palette === "object") {
+      clearNativeInlineThemeTokens(root);
       const accent = sanitizeNativeCssColor(palette.accent || palette.accentHex || "");
       const accentSoft = sanitizeNativeCssColor(palette.accentSoft || palette.accent_soft || "");
       const surface = sanitizeNativeCssColor(palette.surface || palette.surfaceHex || "");

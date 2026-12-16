@@ -104,6 +104,8 @@
         "./js/map-3d-arcs-layer.js": "./js/map-3d-arcs-layer.js?v=1.1.0",
         "./js/map-3d-transit-vehicles.js": "./js/map-3d-transit-vehicles.js?v=1.1.0",
         "./js/map-art-studio.js": "./js/map-art-studio.js?v=1.1.0",
+        "./js/map-attribution.js": "./js/map-attribution.js?v=1.1.0",
+        "./js/map-basemap-events.js": "./js/map-basemap-events.js?v=1.1.0",
         "./js/map-cinematic-camera.js": "./js/map-cinematic-camera.js?v=1.1.0",
         "./js/map-controls-3d.js": "./js/map-controls-3d.js?v=1.1.0",
         "./js/map-earth-tools.js": "./js/map-earth-tools.js?v=1.1.0",
@@ -116,6 +118,7 @@
         "./js/map-google-earth-hud.js": "./js/map-google-earth-hud.js?v=1.1.0",
         "./js/map-graticule-ge.js": "./js/map-graticule-ge.js?v=1.1.0",
         "./js/map-layer-prefs.js": "./js/map-layer-prefs.js?v=1.1.0",
+        "./js/map-load-choices.js": "./js/map-load-choices.js?v=1.1.0",
         "./js/earth-hud-metrics.js": "./js/earth-hud-metrics.js?v=1.1.0",
         "./js/search-place-actions.js": "./js/search-place-actions.js?v=1.1.0",
         "./js/map-local-search-index.js": "./js/map-local-search-index.js?v=1.1.0",
@@ -127,21 +130,26 @@
         "./js/map-streetview-modal.js": "./js/map-streetview-modal.js?v=1.1.0",
         "./js/map-synergy-hud.js": "./js/map-synergy-hud.js?v=1.1.0",
         "./js/map-tier0-canvas.js": "./js/map-tier0-canvas.js?v=1.1.0",
+        "./js/map-tile-errors.js": "./js/map-tile-errors.js?v=1.1.0",
         "./js/map-tile-transport.js": "./js/map-tile-transport.js?v=1.1.0",
         "./js/mc-icons.js": "./js/mc-icons.js?v=1.1.0",
         "./js/memory-capsule-modal.js": "./js/memory-capsule-modal.js?v=1.1.0",
         "./js/mobile-map-layout.js": "./js/mobile-map-layout.js?v=1.1.0",
         "./js/mobile-map-hud.js": "./js/mobile-map-hud.js?v=1.1.0",
+        "./js/mobile-sheet-state.js": "./js/mobile-sheet-state.js?v=1.1.0",
         "./js/mobile-sheets-renderer.js": "./js/mobile-sheets-renderer.js?v=1.1.0",
         "./js/mobile-ux-controller.js": "./js/mobile-ux-controller.js?v=1.1.0",
         "./js/model-settings-panel.js": "./js/model-settings-panel.js?v=1.1.0",
         "./js/mood-popover.js": "./js/mood-popover.js?v=1.1.0",
         "./js/onboarding-tour.js": "./js/onboarding-tour.js?v=1.1.0",
+        "./js/panel-focus.js": "./js/panel-focus.js?v=1.1.0",
         "./js/performance-tuner-page.js": "./js/performance-tuner-page.js?v=1.1.0",
         "./js/place-editor.js": "./js/place-editor.js?v=1.1.0",
         "./js/place-records.js": "./js/place-records.js?v=1.1.0",
+        "./js/photo-lightbox-actions.js": "./js/photo-lightbox-actions.js?v=1.1.0",
         "./js/photo-pin-hydrator.js": "./js/photo-pin-hydrator.js?v=1.1.0",
         "./js/photo-wall-drawer.js": "./js/photo-wall-drawer.js?v=1.1.0",
+        "./js/postcard-text.js": "./js/postcard-text.js?v=1.1.0",
         "./js/quick-chat-slot.js": "./js/quick-chat-slot.js?v=1.1.0",
         "./js/quick-chat-composer.js": "./js/quick-chat-composer.js?v=1.1.0",
         "./js/render-tier-manager.js": "./js/render-tier-manager.js?v=1.1.0",
@@ -311,7 +319,7 @@
                 (function () {
                   var c = window.__MC_AVATAR_CACHE__;
                   var face = document.getElementById("sidebar-role-avatar-face");
-                  if (c && c.state === "custom" && c.src && face) {
+                  if (c && c.state === "custom" && c.src && c.role_id && c.client_scope && face) {
                     var img = document.createElement("img");
                     img.className = "mc-avatar-img is-loaded";
                     img.alt = "伙伴头像";
@@ -959,7 +967,7 @@
           <button type="button" class="mc-ws-studio-tab" role="tab" aria-selected="false" data-ws-studio-tab="sharing"><span class="mc-ws-full">📦 分享与导入</span><span class="mc-ws-short">分享</span></button>
         </div>
         <div class="mc-ws-actions">
-          <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-workshop-open-skills" title="查看并逐项开关全部 15 个内置地图对话技能工具"><span class="mc-ws-full">🧩 内置技能</span><span class="mc-ws-short">技能</span></button>
+          <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-workshop-open-skills" title="查看并按需开关内置地图对话技能工具"><span class="mc-ws-full">🧩 内置技能</span><span class="mc-ws-short">技能</span></button>
           <button type="button" class="mc-btn mc-btn-sm" id="btn-close-workshop" aria-label="关闭世界与家装工坊">✕<span class="mc-ws-full">返回地图</span></button>
         </div>
       </div>
@@ -988,7 +996,7 @@
 
           <section class="mc-card">
             <div class="mc-card-head">
-              <h3 class="mc-card-title">⏪ 历史回档点（自动保留最近 20 次变更前快照）</h3>
+              <h3 class="mc-card-title">⏪ 历史回档点（变更前自动留存的近期快照）</h3>
               <span class="mc-badge">恢复前自动保存</span>
             </div>
             <div class="mc-ws-slot-grid" id="ws-auto-rollback-grid"></div>
@@ -1884,6 +1892,7 @@
             </div>
             <span class="mc-hint" id="art-studio-provider-hint">自动连接已配置的生图服务，结果永久保存在本地。</span>
           </div>
+          <div class="mc-hint" id="art-studio-new-version-bar" role="status" aria-live="polite" hidden style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-radius:var(--mc-r-sm);background:var(--mc-surface-sunken);"></div>
 
           <!-- 面板 1：参考图生图 + 当前矢量结构参考 -->
           <div class="mc-studio-panel" id="art-studio-panel-generate">
@@ -1894,17 +1903,8 @@
 
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
               <input type="checkbox" id="art-studio-use-structure" checked />
-              <span class="mc-label" id="art-studio-struct-label">📐 以当前矢量布局为结构参考（让房间与地标精准落在原有锚点上）</span>
+              <span class="mc-label" id="art-studio-struct-label">📐 以当前矢量布局为结构参考（不含照片、头像与文字）</span>
             </label>
-
-            <div class="mc-field">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-                <span class="mc-label">风格 / 布局参考图（可选，最多 3 张）</span>
-                <button type="button" class="mc-btn mc-btn-sm" id="btn-art-studio-add-ref">＋ 添加参考图</button>
-                <input type="file" id="input-art-studio-ref-file" accept="image/png,image/jpeg,image/webp" multiple hidden />
-              </div>
-              <div class="mc-ref-thumbs" id="art-studio-ref-thumbs"></div>
-            </div>
 
             <div class="mc-field">
               <label class="mc-label" for="art-studio-strength">参考重绘强度（越低越贴近原布局结构，越高创意变化越丰富）</label>
@@ -1917,6 +1917,16 @@
             <div class="mc-action-row" style="margin-top:0;">
               <button type="button" class="mc-btn mc-btn-primary" id="btn-art-studio-generate">✨ 开始生成 AI 精绘底图</button>
             </div>
+          </div>
+
+          <!-- 共享可见参考素材区（生成页与蒙版页共用） -->
+          <div class="mc-field" id="art-studio-shared-refs">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+              <span class="mc-label">本次提交参考素材（底图 / 结构图 / 最多 3 张参考图）</span>
+              <button type="button" class="mc-btn mc-btn-sm" id="btn-art-studio-add-ref">＋ 添加参考图</button>
+              <input type="file" id="input-art-studio-ref-file" accept="image/png,image/jpeg,image/webp" multiple hidden />
+            </div>
+            <div class="mc-ref-thumbs" id="art-studio-ref-thumbs"></div>
           </div>
 
           <!-- 面板 2：交互式局部蒙版涂抹改图 -->

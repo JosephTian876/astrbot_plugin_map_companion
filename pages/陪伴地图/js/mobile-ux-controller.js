@@ -915,8 +915,12 @@ export class MobileUxController {
     await this.app?.ensureOfflinePacksUi?.();
     const toggleBtn = document.getElementById("btn-toggle-offline-panel");
     if (toggleBtn && toggleBtn.getAttribute("aria-expanded") !== "true") toggleBtn.click();
-    setTimeout(() => {
-      document.getElementById("settings-offline-packs-section")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    if (this._offlineScrollTimer) clearTimeout(this._offlineScrollTimer);
+    this._offlineScrollTimer = setTimeout(() => {
+      this._offlineScrollTimer = null;
+      if (!document.getElementById("modal-settings")?.classList?.contains?.("is-open")) return;
+      const reduced = Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+      document.getElementById("settings-offline-packs-section")?.scrollIntoView?.({ behavior: reduced ? "auto" : "smooth", block: "start" });
     }, 140);
   }
 
