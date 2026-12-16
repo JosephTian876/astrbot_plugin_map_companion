@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextvars
 import hashlib
 import inspect
 import io
@@ -103,6 +104,11 @@ MAX_PHOTO_UPLOAD_BYTES = 8 * 1024 * 1024
 MAX_BACKDROP_UPLOAD_BYTES = MAX_PHOTO_UPLOAD_BYTES
 MAX_BACKDROP_HISTORY = 8
 MAX_REFERENCE_IMAGES = 3
+SUPPORTED_REFERENCE_MIME_TYPES: tuple[str, ...] = ("image/png", "image/jpeg", "image/webp")
+_IMAGE_TASK_RECEIPT: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "mc_image_task_receipt",
+    default=None,
+)
 MAX_CUSTOM_NOTE_CHARS = 500
 MAX_PROMPT_OVERRIDE_CHARS = 2200
 MAX_NEGATIVE_PROMPT_CHARS = 1200

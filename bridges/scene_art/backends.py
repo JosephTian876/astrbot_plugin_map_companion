@@ -31,11 +31,13 @@ from .common import (
     PLUGIN_ID,
     PlaceNode,
     SceneSnapshot,
+    SUPPORTED_REFERENCE_MIME_TYPES,
     World,
     _ASCII_LETTER_RE,
     _CJK_RE,
     _FURNITURE_EN,
     _IMAGE_EXTS,
+    _IMAGE_TASK_RECEIPT,
     _MARKER_NAME_RE,
     _SAFE_KEY_RE,
     _TERRAIN_PROMPT_HINTS,
@@ -465,6 +467,36 @@ class SceneArtBackendsMixin:
         pieces.append(mood_part)
         return ", ".join(p for p in pieces if p)[:2000]
 
+    @staticmethod
+    def _record_task_receipt(
+        *,
+        provider_id: str,
+        model_id: str,
+        operation_key: str,
+        reference_count_sent: int = 0,
+        reference_mime_types: Sequence[str] = (),
+    ) -> None:
+        bucket = _IMAGE_TASK_RECEIPT.get()
+        if bucket is not None:
+            bucket["provider_id"] = str(provider_id or "")
+            bucket["model_id"] = str(model_id or "")
+            bucket["operation_key"] = str(operation_key or "")
+            bucket["reference_count_sent"] = int(reference_count_sent)
+            bucket["reference_mime_types"] = list(reference_mime_types)
+
+    @staticmethod
+    def _allows_cross_provider_fallback(res: Any) -> bool:
+        """Allow falling back to another image provider ONLY when explicitly unsubmitted, unbilled and retryable."""
+        if not isinstance(res, Mapping):
+            return False
+        if res.get("refused") is True:
+            return False
+        if res.get("submitted") is not False:
+            return False
+        if res.get("may_be_billed") is not False:
+            return False
+        return res.get("retryable") is True
+
     async def _invoke_openai_compatible_image(
         self,
         prompt: str,
@@ -483,6 +515,12 @@ class SceneArtBackendsMixin:
         if not base_url or not api_key:
             return None
 
+        refs = list(reference_images or ())
+        if base_image is not None and refs:
+            raise ValueError("自定义兼容生图接口在提供底图或结构参考时不支持额外风格参考图（参考图上限为 0）。")
+        if base_image is None and len(refs) > 1:
+            raise ValueError("自定义兼容生图接口单次最多支持 1 张参考图，请减少参考图数量或改用支持多参考图的服务。")
+
         try:
             import aiohttp
         except Exception:
@@ -494,9 +532,10 @@ class SceneArtBackendsMixin:
         bypass = normalize_bypass_domains(self.service.config.get("proxy_bypass_domains"))
         headers = {"Authorization": f"Bearer {api_key}"}
 
-        is_edit = operation in ("edit", "mask_edit") and (base_image is not None or bool(reference_images))
+        is_edit = operation in ("edit", "mask_edit") and (base_image is not None or bool(refs))
         endpoint = f"{base_url}/images/edits" if is_edit else f"{base_url}/images/generations"
         eff_proxy, _ = resolve_effective_proxy(endpoint, proxy_url=proxy_url, bypass_domains=bypass)
+        sent_mimes: list[str] = []
 
         timeout = aiohttp.ClientTimeout(total=120.0)
         try:
@@ -508,8 +547,13 @@ class SceneArtBackendsMixin:
                         form.add_field("model", model)
                     form.add_field("size", size)
                     form.add_field("response_format", "b64_json")
-                    src = base_image or reference_images[0]
-                    form.add_field("image", src, filename="source.png", content_type="image/png")
+                    src = base_image if base_image is not None else refs[0]
+                    fmt_info = detect_avatar_image_format(src)
+                    if not fmt_info or fmt_info[0] not in SUPPORTED_REFERENCE_MIME_TYPES:
+                        raise ValueError("参考图格式不受支持，仅支持 PNG、JPEG 或 WebP 图片。")
+                    src_mime, src_ext = fmt_info
+                    sent_mimes.append(src_mime)
+                    form.add_field("image", src, filename=f"source.{src_ext}", content_type=src_mime)
                     native_mask = False
                     if operation == "mask_edit" and mask_bytes is not None:
                         form.add_field("mask", mask_bytes, filename="mask.png", content_type="image/png")
@@ -545,6 +589,8 @@ class SceneArtBackendsMixin:
                             return None
                         else:
                             payload = await resp.json(content_type=None)
+        except ValueError:
+            raise
         except Exception as exc:
             diagnostics.logger.debug("OpenAI-compatible image request skipped: %s", type(exc).__name__)
             return None
@@ -553,10 +599,18 @@ class SceneArtBackendsMixin:
         if not isinstance(items, list) or not items:
             return None
         first = items[0] if isinstance(items[0], Mapping) else {}
+        op_key = f"oai-{operation}-{uuid4().hex[:8]}"
         if first.get("b64_json"):
             try:
                 raw = base64.b64decode(str(first["b64_json"]))
                 if detect_avatar_image_format(raw):
+                    self._record_task_receipt(
+                        provider_id="openai_compatible",
+                        model_id=model or "default",
+                        operation_key=op_key,
+                        reference_count_sent=len(sent_mimes),
+                        reference_mime_types=sent_mimes,
+                    )
                     return raw, f"自定义生图服务 ({model or 'default'})", native_mask
             except Exception:
                 return None
@@ -570,6 +624,13 @@ class SceneArtBackendsMixin:
                     max_bytes=MAX_PHOTO_UPLOAD_BYTES,
                 )
                 if status == 200 and detect_avatar_image_format(raw):
+                    self._record_task_receipt(
+                        provider_id="openai_compatible",
+                        model_id=model or "default",
+                        operation_key=op_key,
+                        reference_count_sent=len(sent_mimes),
+                        reference_mime_types=sent_mimes,
+                    )
                     return raw, f"自定义生图服务 ({model or 'default'})", native_mask
             except Exception:
                 return None
@@ -662,6 +723,7 @@ class SceneArtBackendsMixin:
         for bridge_id in order:
             # --- Bridge 1: private_companion (explicit hooks -> native image extension -> qzone_life_images) ---
             if bridge_id == "private_companion":
+                stop_cross_fallback = False
                 # 1a. Explicit host methods (supports custom adapters & unit tests)
                 if api is not None:
                     hook_names = (
@@ -720,6 +782,10 @@ class SceneArtBackendsMixin:
                                 if eff_base is not None:
                                     kwargs.setdefault("base_image", eff_base)
                                     kwargs.setdefault("reference_image_bytes", eff_base)
+                                if reference_images:
+                                    kwargs.setdefault("reference_images", list(reference_images))
+                                if structure_ref is not None:
+                                    kwargs.setdefault("structure_ref", structure_ref)
                                 if clean_neg:
                                     kwargs.setdefault("negative_prompt", clean_neg)
                                 if prompt_format:
@@ -734,9 +800,49 @@ class SceneArtBackendsMixin:
                                 native_mask = bool(
                                     isinstance(res, Mapping) and res.get("native_mask_applied", False)
                                 )
+                                sent_refs = [
+                                    r for r in (eff_base, structure_ref, *reference_images)
+                                    if isinstance(r, (bytes, bytearray, memoryview))
+                                ]
+                                sent_mimes = [
+                                    (detect_avatar_image_format(bytes(r)) or ("image/png", "png"))[0]
+                                    for r in sent_refs
+                                ]
+                                prov_id = (
+                                    str(res.get("provider_id") or "").strip()
+                                    if isinstance(res, Mapping)
+                                    else ""
+                                ) or "private_companion"
+                                mod_id = (
+                                    str(res.get("model_id") or res.get("model") or "").strip()
+                                    if isinstance(res, Mapping)
+                                    else ""
+                                ) or "陪伴插件场景生图接口"
+                                op_key = (
+                                    str(res.get("operation_key") or "").strip()
+                                    if isinstance(res, Mapping)
+                                    else ""
+                                ) or f"pc-hook-{cache_key}-{uuid4().hex[:8]}"
+                                self._record_task_receipt(
+                                    provider_id=prov_id,
+                                    model_id=mod_id,
+                                    operation_key=op_key,
+                                    reference_count_sent=len(sent_mimes),
+                                    reference_mime_types=sent_mimes,
+                                )
                                 return img_bytes, "陪伴插件场景生图接口", native_mask
+                            if isinstance(res, Mapping) and not self._allows_cross_provider_fallback(res):
+                                stop_cross_fallback = True
+                                break
+                        except (asyncio.TimeoutError, TimeoutError, PermissionError) as exc:
+                            diagnostics.logger.debug("Host %s stopped fallback: %s", method_name, type(exc).__name__)
+                            stop_cross_fallback = True
+                            break
                         except Exception as exc:
                             diagnostics.logger.debug("Host %s skipped: %s", method_name, type(exc).__name__)
+
+                if stop_cross_fallback:
+                    return None
 
                 # 1b. Private Companion native image extension (ImageInvocation + ReferenceImage!)
                 if controller is not None:
@@ -775,6 +881,9 @@ class SceneArtBackendsMixin:
                                     )
                                     if got is not None:
                                         return got
+                        except (asyncio.TimeoutError, TimeoutError, PermissionError) as exc:
+                            diagnostics.logger.debug("native image extension stopped fallback: %s", type(exc).__name__)
+                            return None
                         except Exception as exc:
                             diagnostics.logger.debug("native image extension fallback: %s", type(exc).__name__)
 
@@ -811,7 +920,19 @@ class SceneArtBackendsMixin:
                             )
                             img_bytes = self._coerce_image_bytes(generated)
                             if img_bytes is not None:
+                                self._record_task_receipt(
+                                    provider_id="private_companion",
+                                    model_id="qzone_life_images",
+                                    operation_key=op_key,
+                                    reference_count_sent=0,
+                                    reference_mime_types=(),
+                                )
                                 return img_bytes, "陪伴插件原生生图", False
+                            if isinstance(generated, Mapping) and not self._allows_cross_provider_fallback(generated):
+                                return None
+                        except (asyncio.TimeoutError, TimeoutError, PermissionError) as exc:
+                            diagnostics.logger.debug("qzone_life_images.generate stopped fallback: %s", type(exc).__name__)
+                            return None
                         except Exception as exc:
                             diagnostics.logger.debug("qzone_life_images.generate fallback: %s", type(exc).__name__)
 
@@ -883,7 +1004,12 @@ class SceneArtBackendsMixin:
             except TypeError:
                 return ref_cls(ref_id, role, mime, raw)
 
-        async def _execute_once(op_name: str, refs: tuple[Any, ...], params: dict[str, Any]) -> bytes | None:
+        async def _execute_once(
+            op_name: str,
+            refs: tuple[Any, ...],
+            params: dict[str, Any],
+            ref_mimes: Sequence[str] = (),
+        ) -> bytes | None:
             op_key = f"map-{op_name}-{cache_key}-{uuid4().hex[:8]}"
             inv = inv_cls(
                 f"map-companion-{role_id}",
@@ -900,32 +1026,50 @@ class SceneArtBackendsMixin:
                 kwargs["references"] = refs
             op_res = await asyncio.wait_for(owner.execute(inv, **kwargs), timeout=120.0)
             if isinstance(op_res, dict) and op_res.get("state") == "succeeded":
-                artifacts = (op_res.get("receipt") or {}).get("artifacts") or []
+                receipt = op_res.get("receipt") or {}
+                artifacts = receipt.get("artifacts") or []
                 if artifacts:
                     art_id = artifacts[0].get("artifact_id")
                     if art_id and hasattr(owner, "store"):
                         _meta, raw = owner.store.artifact(op_res["scope"], art_id)
-                        return self._coerce_image_bytes(raw)
+                        coerced = self._coerce_image_bytes(raw)
+                        if coerced is not None:
+                            self._record_task_receipt(
+                                provider_id="private_companion",
+                                model_id=str(receipt.get("model_id") or receipt.get("model") or f"native:{op_name}"),
+                                operation_key=op_key,
+                                reference_count_sent=len(ref_mimes),
+                                reference_mime_types=ref_mimes,
+                            )
+                        return coerced
+            elif isinstance(op_res, Mapping) and not self._allows_cross_provider_fallback(op_res):
+                if op_res.get("submitted") is True or op_res.get("may_be_billed") is True or op_res.get("refused") is True:
+                    raise PermissionError("native_image_dispatch_not_retryable")
             return None
 
         # Mask-edit path: first try native binary mask_edit (exact 2 refs, NO aspect_ratio), then fallback to edit!
         if operation == "mask_edit" and base_image is not None and mask_bytes is not None and ref_cls is not None:
             r_src = _make_ref(base_image, "edit_source", 0)
             r_msk = _make_ref(mask_bytes, "edit_mask", 1)
+            src_mime = (detect_avatar_image_format(base_image) or ("image/png", "png"))[0]
             if r_src is not None and r_msk is not None:
                 try:
-                    raw = await _execute_once("mask_edit", (r_src, r_msk), {})
+                    raw = await _execute_once("mask_edit", (r_src, r_msk), {}, (src_mime,))
                     if raw is not None:
                         return raw, "陪伴插件原生蒙版改图", True
+                except (asyncio.TimeoutError, TimeoutError, PermissionError):
+                    raise
                 except Exception as exc:
                     diagnostics.logger.debug("native mask_edit unsupported/failed (%s); falling back to edit + feathered composite", type(exc).__name__)
                 # Fallback to reference-edit (unmasked preservation handled by composite_masked_edit)
                 refs_edit = [r_src]
+                mimes_edit = [src_mime]
                 for i, extra in enumerate(list(reference_images)[:MAX_REFERENCE_IMAGES], start=1):
                     rr = _make_ref(extra, "style", i)
                     if rr is not None:
                         refs_edit.append(rr)
-                raw = await _execute_once("edit", tuple(refs_edit), {})
+                        mimes_edit.append((detect_avatar_image_format(extra) or ("image/png", "png"))[0])
+                raw = await _execute_once("edit", tuple(refs_edit), {}, mimes_edit)
                 if raw is not None:
                     return raw, "陪伴插件参考改图", False
             return None
@@ -934,17 +1078,20 @@ class SceneArtBackendsMixin:
         has_refs = bool(base_image or structure_ref or reference_images)
         if has_refs and ref_cls is not None:
             refs_list: list[Any] = []
+            mimes_list: list[str] = []
             primary = base_image or structure_ref
             if primary is not None:
                 r0 = _make_ref(primary, "edit_source", 0)
                 if r0 is not None:
                     refs_list.append(r0)
+                    mimes_list.append((detect_avatar_image_format(primary) or ("image/png", "png"))[0])
             for idx, extra in enumerate(list(reference_images)[:MAX_REFERENCE_IMAGES], start=1):
                 r_ex = _make_ref(extra, "style" if primary is not None else "scene", idx)
                 if r_ex is not None:
                     refs_list.append(r_ex)
+                    mimes_list.append((detect_avatar_image_format(extra) or ("image/png", "png"))[0])
             if refs_list:
-                raw = await _execute_once("edit", tuple(refs_list), dict(ratio_params))
+                raw = await _execute_once("edit", tuple(refs_list), dict(ratio_params), mimes_list)
                 if raw is not None:
                     return raw, "陪伴插件参考生图", False
             if operation == "edit":
@@ -953,7 +1100,7 @@ class SceneArtBackendsMixin:
         if operation in ("edit", "mask_edit"):
             return None
 
-        raw = await _execute_once("generate", (), dict(ratio_params))
+        raw = await _execute_once("generate", (), dict(ratio_params), ())
         if raw is not None:
             return raw, "陪伴插件图像服务", False
         return None

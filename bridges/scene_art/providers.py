@@ -32,6 +32,7 @@ from .common import (
     PLUGIN_ID,
     PlaceNode,
     SceneSnapshot,
+    SUPPORTED_REFERENCE_MIME_TYPES,
     World,
     _ASCII_LETTER_RE,
     _CJK_RE,
@@ -203,6 +204,18 @@ class SceneArtProvidersMixin:
         url = str(self.service.config.get("custom_image_api_url") or "").strip()
         key = str(self.service.config.get("custom_image_api_key") or "").strip()
         return bool(url and key)
+
+    @staticmethod
+    def _callable_supports_multi_refs(fn: Any) -> bool:
+        if not callable(fn):
+            return False
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            return True
+        return "reference_images" in sig.parameters
 
     @staticmethod
     def _callable_supports_edit_kwargs(fn: Any) -> bool:
@@ -880,15 +893,28 @@ class SceneArtProvidersMixin:
                 )
             )
         )
+        has_host_multi_ref_hook = bool(
+            api is not None
+            and any(
+                self._callable_supports_multi_refs(getattr(api, m, None))
+                for m in ("edit_world_image", "generate_world_scene_image", "generate_scene_image")
+            )
+        )
         if has_native_image or has_life_images or has_host_hook:
             pc_supports_edit = bool(has_native_image or has_host_edit_hook)
+            pc_multi_refs = bool(has_native_image or has_host_multi_ref_hook)
+            pc_max_refs = MAX_REFERENCE_IMAGES if pc_multi_refs else (1 if pc_supports_edit else 0)
+            pc_max_style_with_base = MAX_REFERENCE_IMAGES if pc_multi_refs else 0
             providers.append(
                 {
                     "id": "private_companion",
                     "label": "陪伴插件原生生图",
                     "supports_edit": pc_supports_edit,
-                    "supports_reference": pc_supports_edit,
+                    "supports_reference": pc_max_refs > 0,
                     "supports_mask_edit": pc_supports_edit,
+                    "max_reference_images": pc_max_refs,
+                    "max_style_references_with_base": pc_max_style_with_base,
+                    "supported_reference_types": list(SUPPORTED_REFERENCE_MIME_TYPES) if pc_max_refs > 0 else [],
                 }
             )
         if self._has_custom_openai_image_api():
@@ -899,13 +925,22 @@ class SceneArtProvidersMixin:
                     "supports_edit": True,
                     "supports_reference": True,
                     "supports_mask_edit": True,
+                    "max_reference_images": 1,
+                    "max_style_references_with_base": 0,
+                    "supported_reference_types": list(SUPPORTED_REFERENCE_MIME_TYPES),
                 }
             )
+        top_max_refs = (
+            max((int(p.get("max_reference_images") or 0) for p in providers), default=0)
+            if providers
+            else MAX_REFERENCE_IMAGES
+        )
         return {
             "available": bool(providers),
             "providers": providers,
             "default_label": providers[0]["label"] if providers else "未检测到已启用的生图服务",
-            "max_reference_images": MAX_REFERENCE_IMAGES,
+            "max_reference_images": top_max_refs,
+            "supported_reference_types": list(SUPPORTED_REFERENCE_MIME_TYPES),
             "max_history": MAX_BACKDROP_HISTORY,
         }
 
