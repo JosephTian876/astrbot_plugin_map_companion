@@ -11,6 +11,7 @@ aiohttp/httpx transport at runtime; when none is installed, a pure-stdlib
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import gzip
 import io
 import ipaddress
@@ -28,6 +29,16 @@ from . import diagnostics
 
 MAX_TILEJSON_DECOMPRESSED_BYTES: int = 1 * 1024 * 1024
 MAX_PROXY_DECOMPRESSED_BYTES: int = 8 * 1024 * 1024
+
+_HTTP_REQUEST_SCOPE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "mc_http_request_scope",
+    default=None,
+)
+
+
+def get_active_http_request_scope() -> dict[str, Any] | None:
+    """Return the active per-request scope dict for timeout attribution, if inside ``http_get_bytes``."""
+    return _HTTP_REQUEST_SCOPE.get()
 
 
 class GzipSizeLimitError(ValueError):
@@ -786,6 +797,14 @@ async def http_get_bytes(
 
     transport = get_http_transport()
     last_proxy_ref: list[str | None] = []
+    req_scope: dict[str, Any] = {
+        "entered_network": False,
+        "client": None,
+        "pool_kind": "",
+        "pool_key": None,
+        "host": "",
+    }
+    scope_token = _HTTP_REQUEST_SCOPE.set(req_scope)
 
     async def _execute_get() -> tuple[int, bytes, str]:
         current_url = url
@@ -846,6 +865,8 @@ async def http_get_bytes(
             except Exception:
                 diagnostics.logger.debug("HTTP transport note_timeout failed", exc_info=True)
         raise
+    finally:
+        _HTTP_REQUEST_SCOPE.reset(scope_token)
 
 
 async def test_proxy_connectivity(
