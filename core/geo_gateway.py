@@ -23,6 +23,7 @@ from uuid import uuid4
 
 from . import diagnostics
 from .city_seeds import CURATED_CITIES as _CANONICAL_CURATED_CITIES
+from .weather_service import is_valid_timezone
 from .coord_transform import checked_lat_lng, gcj02_to_wgs84, haversine_km, is_in_china_mainland, wgs84_to_gcj02
 from .world_models import resolve_tile_theme_id
 from .proxy_config import (
@@ -2329,21 +2330,40 @@ class GeoGateway:
         q_norm = self._normalize_city_token(q)
         results: list[dict[str, Any]] = []
         seen_names: set[str] = set()
+        seen_city_buckets: dict[tuple[str, int, int], dict[str, Any]] = {}
 
         def _append(item: dict[str, Any]) -> None:
             norm_name = self._normalize_city_token(str(item.get("name") or "")) if city_only else str(item.get("name") or "").lower()
+            lat_f = float(item.get("lat", 0.0))
+            lng_f = float(item.get("lng", 0.0))
             stable_id = item.get("geonameid") or item.get("place_id")
             if stable_id:
                 key = f"{item.get('source')}::{stable_id}"
             else:
-                key = (f"{norm_name}::{round(float(item.get('lat', 0.0)), 4)}::"
-                       f"{round(float(item.get('lng', 0.0)), 4)}")
+                key = f"{norm_name}::{round(lat_f, 4)}::{round(lng_f, 4)}"
             if key in seen_names:
                 return
+            if city_only and norm_name:
+                bucket = (norm_name, round(lat_f * 5), round(lng_f * 5))
+                existing = seen_city_buckets.get(bucket)
+                if existing is not None:
+                    # Enrich existing cross-source city match without duplicating the same city.
+                    if existing.get("source") == "city_atlas" and item.get("source") == "offline_geocoder_pack":
+                        existing["source"] = "offline_geocoder_pack"
+                    for field in ("en_name", "ja_name", "zh_name", "asciiname", "matched_alias", "geonameid", "country_code", "population"):
+                        if not existing.get(field) and item.get(field):
+                            existing[field] = item[field]
+                    if not existing.get("timezone_known") and item.get("timezone_known") and item.get("timezone"):
+                        existing["timezone"] = item["timezone"]
+                        existing["timezone_known"] = True
+                        existing["timezone_source"] = item.get("timezone_source") or "geocoder"
+                    seen_names.add(key)
+                    return
+                seen_city_buckets[bucket] = item
             seen_names.add(key)
             if lat is not None and lng is not None and not city_only:
                 item["distance_km"] = round(
-                    haversine_km(lat, lng, float(item["lat"]), float(item["lng"])), 2
+                    haversine_km(lat, lng, lat_f, lng_f), 2
                 )
             results.append(item)
 
@@ -2357,12 +2377,21 @@ class GeoGateway:
             for item in self._CURATED_CITIES:
                 hay = " ".join(str(item.get(k) or "") for k in ("name", "city", "region", "en", "en_name", "ja_name")).lower()
                 if not q_norm or q_norm in hay or q in hay:
-                    _append({"source": "city_atlas", "kind": "city", "indoor_or_outdoor": "outdoor", **item})
+                    tz_ok = is_valid_timezone(item.get("timezone"))
+                    _append({
+                        "source": "city_atlas",
+                        "kind": "city",
+                        "indoor_or_outdoor": "outdoor",
+                        "timezone_known": tz_ok,
+                        "timezone_source": "preset" if tz_ok else "unknown",
+                        **item,
+                    })
         else:
             # 1. Active world places
             for p in local_places or []:
                 hay = f"{p.name} {p.city} {p.region_name} {p.subtitle} {p.summary} {p.kind}".lower()
                 if not q or q in hay:
+                    tz_ok = is_valid_timezone(p.timezone)
                     _append(
                         {
                             "source": "world",
@@ -2374,6 +2403,8 @@ class GeoGateway:
                             "lat": p.lat,
                             "lng": p.lng,
                             "timezone": p.timezone,
+                            "timezone_known": tz_ok,
+                            "timezone_source": "world" if tz_ok else "unknown",
                             "indoor_or_outdoor": p.indoor_or_outdoor,
                         }
                     )
@@ -2382,7 +2413,13 @@ class GeoGateway:
             for item in CURATED_PLACEBOOK:
                 hay = f"{item['name']} {item['city']} {item['region']} {item['kind']}".lower()
                 if not q or q in hay:
-                    _append({"source": "placebook", **item})
+                    tz_ok = is_valid_timezone(item.get("timezone"))
+                    _append({
+                        "source": "placebook",
+                        "timezone_known": tz_ok,
+                        "timezone_source": "preset" if tz_ok else "unknown",
+                        **item,
+                    })
 
         # 2b. Installed offline bilingual geocoder expansion pack (pack_offline_geocoder_routing_v1, <1ms SQLite FTS5)
         pack_hits_count = 0
@@ -2440,6 +2477,8 @@ class GeoGateway:
                                     "lat": geo_hit["lat"],
                                     "lng": geo_hit["lng"],
                                     "timezone": "Asia/Shanghai",
+                                    "timezone_known": True,
+                                    "timezone_source": "amap",
                                     "indoor_or_outdoor": "outdoor",
                                 }
                             )
@@ -2464,6 +2503,8 @@ class GeoGateway:
                                     "lat": geo_hit["lat"],
                                     "lng": geo_hit["lng"],
                                     "timezone": "Asia/Shanghai",
+                                    "timezone_known": True,
+                                    "timezone_source": "amap",
                                     "indoor_or_outdoor": "outdoor",
                                 }
                             )
@@ -2926,6 +2967,7 @@ class GeoGateway:
                     "lng": round(float(coords[0]), 6),
                     "timezone": "",
                     "timezone_known": False,
+                    "timezone_source": "unknown",
                     "indoor_or_outdoor": "outdoor",
                 }
             )
@@ -3010,6 +3052,7 @@ class GeoGateway:
                     "lng": round(lng_val, 6),
                     "timezone": "",
                     "timezone_known": False,
+                    "timezone_source": "unknown",
                     "indoor_or_outdoor": "outdoor",
                 }
             )

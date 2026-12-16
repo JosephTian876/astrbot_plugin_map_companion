@@ -750,7 +750,7 @@ def inspect_mbtiles(file_path: str | Path) -> dict[str, Any]:
             "file_size": file_size,
             "name": meta.get("name") or path.stem,
             "description": meta.get("description") or "",
-            "attribution": meta.get("attribution") or "© OpenFreeMap © OpenStreetMap contributors",
+            "attribution": meta.get("attribution") or "Local Offline Map Archive",
             "format": fmt or "pbf",
             "is_vector": is_vector,
             "min_zoom": min_z,
@@ -1396,12 +1396,15 @@ class OfflinePackManager:
         cached = self._inspections.get(pack_id)
         if cached and cached[0] == key:
             return copy.deepcopy(cached[1])
-        self._mbtiles_readers.pop(pack_id, None)
-        self._pmtiles_readers.pop(pack_id, None)
-        self._inspections.pop(pack_id, None)
-        info = self._inspect_uncached(file_path, pack_id=pack_id, managed=managed, display_name=display_name)
+        info, reader = self._inspect_uncached(file_path, pack_id=pack_id, managed=managed, display_name=display_name)
         info["content_version"] = hashlib.blake2s(repr(key[:2]).encode(), digest_size=10).hexdigest()
-        info["can_copy_without_routes"] = info["kind"] == "mbtiles" and info["cached_route_count"] > 0
+        info["can_copy_without_routes"] = info["kind"] == "mbtiles" and int(info.get("cached_route_count") or 0) > 0
+        if info["kind"] == "pmtiles":
+            self._pmtiles_readers[pack_id] = reader
+            self._mbtiles_readers.pop(pack_id, None)
+        else:
+            self._mbtiles_readers[pack_id] = reader
+            self._pmtiles_readers.pop(pack_id, None)
         self._inspections[pack_id] = (key, copy.deepcopy(info))
         return info
 
@@ -1412,65 +1415,80 @@ class OfflinePackManager:
         pack_id: str,
         managed: bool,
         display_name: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], PMTilesReader | MBTilesReader]:
         ext = file_path.suffix.lower()
         if ext == ".pmtiles":
             reader = PMTilesReader(file_path)
             meta = reader.read_metadata()
             hdr = reader.header
-            self._pmtiles_readers[pack_id] = reader
-            return {
-                "pack_id": pack_id,
-                "name": display_name or str(meta.get("name") or file_path.stem),
-                "kind": "pmtiles",
-                "format": hdr["format"],
-                "is_vector": hdr["is_vector"],
-                "managed": managed,
-                "external": not managed,
-                "file_path": str(file_path.resolve()),
-                "file_name": file_path.name,
-                "size_bytes": hdr["file_size"],
-                "min_zoom": hdr["min_zoom"],
-                "max_zoom": hdr["max_zoom"],
-                "bounds": hdr["bounds"],
-                "center": hdr["center"],
-                "tile_count": hdr["addressed_tiles_count"],
-                "has_3d_buildings": hdr["is_vector"] and hdr["max_zoom"] >= 13,
-                "attribution": str(meta.get("attribution") or "© Protomaps © OpenStreetMap contributors"),
-                "tier": "local_mount" if not managed else "managed_pmtiles",
-                "status": "ready",
-            }
+            usable = int(hdr["addressed_tiles_count"] or 0) > 0
+            return (
+                {
+                    "pack_id": pack_id,
+                    "name": display_name or str(meta.get("name") or file_path.stem),
+                    "kind": "pmtiles",
+                    "format": hdr["format"],
+                    "is_vector": hdr["is_vector"],
+                    "managed": managed,
+                    "external": not managed,
+                    "file_path": str(file_path.resolve()),
+                    "file_name": file_path.name,
+                    "size_bytes": hdr["file_size"],
+                    "min_zoom": hdr["min_zoom"],
+                    "max_zoom": hdr["max_zoom"],
+                    "bounds": hdr["bounds"],
+                    "center": hdr["center"],
+                    "tile_count": hdr["addressed_tiles_count"],
+                    "has_3d_buildings": hdr["is_vector"] and hdr["max_zoom"] >= 13,
+                    "has_dem": False,
+                    "dem_tile_count": 0,
+                    "dem_max_zoom": 0,
+                    "dem_min_zoom": 0,
+                    "cached_route_count": 0,
+                    "attribution": str(meta.get("attribution") or "© Protomaps © OpenStreetMap contributors"),
+                    "tier": "local_mount" if not managed else "managed_pmtiles",
+                    "status": "ready",
+                    "usable": usable,
+                    "unavailable_reason": "" if usable else "empty_archive",
+                },
+                reader,
+            )
         if ext == ".mbtiles":
             reader_mb = MBTilesReader(file_path)
             info = reader_mb.info
-            self._mbtiles_readers[pack_id] = reader_mb
-            return {
-                "pack_id": pack_id,
-                "name": display_name or str(info["name"] or file_path.stem),
-                "kind": "mbtiles",
-                "format": info["format"],
-                "is_vector": info["is_vector"],
-                "managed": managed,
-                "external": not managed,
-                "file_path": str(file_path.resolve()),
-                "file_name": file_path.name,
-                "size_bytes": info["file_size"],
-                "min_zoom": info["min_zoom"],
-                "max_zoom": info["max_zoom"],
-                "bounds": info["bounds"],
-                "center": info["center"],
-                "tile_count": info["tile_count"],
-                "has_3d_buildings": bool(info.get("has_3d_buildings")),
-                "has_dem": bool(info.get("has_dem")),
-                "dem_tile_count": int(info.get("dem_tile_count") or 0),
-                "dem_max_zoom": int(info.get("dem_max_zoom") or 0),
-                "dem_min_zoom": int(info.get("dem_min_zoom") or 0),
-                "cached_route_count": int(info.get("cached_route_count") or 0),
-                "attribution": info["attribution"],
-                "tier": info.get("tier") or ("local_mount" if not managed else "city_light"),
-                "city_name": info.get("city_name") or "",
-                "status": "ready",
-            }
+            usable = int(info["tile_count"] or 0) > 0 or bool(info.get("has_dem"))
+            return (
+                {
+                    "pack_id": pack_id,
+                    "name": display_name or str(info["name"] or file_path.stem),
+                    "kind": "mbtiles",
+                    "format": info["format"],
+                    "is_vector": info["is_vector"],
+                    "managed": managed,
+                    "external": not managed,
+                    "file_path": str(file_path.resolve()),
+                    "file_name": file_path.name,
+                    "size_bytes": info["file_size"],
+                    "min_zoom": info["min_zoom"],
+                    "max_zoom": info["max_zoom"],
+                    "bounds": info["bounds"],
+                    "center": info["center"],
+                    "tile_count": info["tile_count"],
+                    "has_3d_buildings": bool(info.get("has_3d_buildings")),
+                    "has_dem": bool(info.get("has_dem")),
+                    "dem_tile_count": int(info.get("dem_tile_count") or 0),
+                    "dem_max_zoom": int(info.get("dem_max_zoom") or 0),
+                    "dem_min_zoom": int(info.get("dem_min_zoom") or 0),
+                    "cached_route_count": int(info.get("cached_route_count") or 0),
+                    "attribution": info["attribution"],
+                    "tier": info.get("tier") or ("local_mount" if not managed else "city_light"),
+                    "city_name": info.get("city_name") or "",
+                    "status": "ready",
+                    "usable": usable,
+                    "unavailable_reason": "" if usable else "empty_archive",
+                },
+                reader_mb,
+            )
         raise ValueError("仅支持挂载 .pmtiles（v3 规范）或 .mbtiles（SQLite 瓦片包）离线地图文件。")
 
     def _same_file(self, pack_id):
@@ -1486,11 +1504,29 @@ class OfflinePackManager:
     def _catalog(self):
         """Retain a private snapshot while directory and archive identities match."""
         with self._catalog_lock:
-            stamp = self._file_identity(self.storage_dir) if self.storage_dir.is_dir() else None
+            try:
+                stamp = self._file_identity(self.storage_dir) if self.storage_dir.is_dir() else None
+            except OSError as exc:
+                if self._snapshot is not None:
+                    diagnostics.logger.warning(
+                        "Offline pack directory unreadable (%s); retaining last confirmed snapshot",
+                        type(exc).__name__,
+                    )
+                    return self._snapshot
+                raise
             if (self._snapshot is not None and self._directory_stamp == stamp
                     and all(self._same_file(p["pack_id"]) for p in self._snapshot)):
                 return self._snapshot
-            entries = tuple(self._scan_catalog())
+            try:
+                entries = tuple(self._scan_catalog())
+            except OSError as exc:
+                if self._snapshot is not None:
+                    diagnostics.logger.warning(
+                        "Offline pack catalog scan failed (%s); retaining last confirmed snapshot",
+                        type(exc).__name__,
+                    )
+                    return self._snapshot
+                raise
             present = {p["pack_id"] for p in entries if p["status"] == "ready"}
             for stale in self._inspections.keys() - present:
                 self._inspections.pop(stale)
@@ -1543,6 +1579,13 @@ class OfflinePackManager:
                     "file_name": fpath.name,
                     "size_bytes": 0,
                     "status": "missing",
+                    "usable": False,
+                    "unavailable_reason": "file_missing",
+                    "has_dem": False,
+                    "dem_tile_count": 0,
+                    "dem_max_zoom": 0,
+                    "dem_min_zoom": 0,
+                    "cached_route_count": 0,
                     "tier": "local_mount",
                 })
                 seen_ids.add(pid)
@@ -2016,7 +2059,7 @@ class OfflinePackManager:
 
     @staticmethod
     def _dem_version(packs):
-        layers = [(p["pack_id"], p["content_version"]) for p in packs if p.get("has_dem")]
+        layers = [(p["pack_id"], p.get("content_version", "")) for p in packs if p.get("has_dem")]
         return hashlib.blake2s(repr(layers).encode(), digest_size=10).hexdigest()
 
     def get_dem_tile(
@@ -2068,13 +2111,15 @@ class OfflinePackManager:
                 return None
         return None
 
-    def get_pmtiles_file(self, pack_id: str) -> Path:
+    def get_pmtiles_file(self, pack_id: str, version: str = "") -> Path:
         clean_id = str(pack_id or "").strip()
         pack = self._find_pack(clean_id)
         if pack is None:
             raise FileNotFoundError(f"未找到 PMTiles 地图包：{clean_id}")
         if pack.get("kind") != "pmtiles":
             raise ValueError("该离线包不是 PMTiles 格式。")
+        if version and pack.get("content_version") != version:
+            raise FileNotFoundError("离线地图已变更，请刷新。")
         fpath = Path(pack["file_path"])
         if not fpath.is_file():
             raise FileNotFoundError(f"PMTiles 文件已丢失：{fpath}")

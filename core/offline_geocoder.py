@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import diagnostics
-from .weather_service import resolve_tzinfo
+from .weather_service import is_valid_timezone
 
 GEOCODER_PACK_ID = "pack_offline_geocoder_routing_v1"
 GEOCODER_REL_PATH = Path("geocoder") / "geocoder.sqlite3"
@@ -133,7 +133,7 @@ class OfflineGeocoderPack:
         fcode = str(row["feature_code"] or "").strip().upper()
         kind = "city" if fcode.startswith(_CITY_FEATURE_PREFIXES) else "landmark"
         tz = str(row["timezone"] or "").strip()
-        if tz and resolve_tzinfo(tz)[1] != tz:
+        if tz and not is_valid_timezone(tz):
             tz = ""
         return {
             "source": "offline_geocoder_pack",
@@ -167,7 +167,7 @@ class OfflineGeocoderPack:
         clean = str(query or "").strip()
         if not clean:
             return []
-        if city_only and len(clean) > 1:
+        if city_only and len(clean) > 2:
             clean = clean.removesuffix("市")
         cap = max(1, min(30, int(limit or 10)))
         fts_q = self._build_fts_query(clean)

@@ -18,7 +18,7 @@ from typing import Any
 
 from .. import diagnostics
 from ..coord_transform import bd09_to_gcj02, gcj02_to_wgs84, haversine_km, wgs84_to_gcj02
-from ..weather_service import resolve_tzinfo
+from ..weather_service import is_valid_timezone
 from ..world_models import DEFAULT_ROLE_ID
 from .common import (
     PRECISION_LABELS_ZH,
@@ -1908,12 +1908,12 @@ class UserDeviceSyncService(MapServiceBase):
         for cand in candidates:
             if not cand or len(cand) > 64:
                 continue
-            try:
-                if resolve_tzinfo(cand)[1] == cand:
-                    return cand
-            except Exception:
-                continue
-        return str(fallback_tz or "Asia/Shanghai").strip() or "Asia/Shanghai"
+            if is_valid_timezone(cand):
+                return cand
+        fb = str(fallback_tz or "").strip()
+        if is_valid_timezone(fb):
+            return fb
+        return "Asia/Shanghai"
 
     def _scope_user_home_dict(self) -> dict[str, Any]:
         home_base = self._build_home_base_dict()

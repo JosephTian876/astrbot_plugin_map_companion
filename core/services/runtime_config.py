@@ -1104,9 +1104,14 @@ class RuntimeConfigService(StateSnapshotMixin):
                 raise
             self.config.update(candidate)
             host_status = self._persist_host_config({"render_tier": plan.render_tier})
+        sync_warnings: list[str] = []
+        if host_status == "pending":
+            sync_warnings.append("性能设置已保存到本地，但尚未同步到宿主配置，重启后请核对渲染档位（render_tier）。")
         result = plan.to_payload()
         result.update(
-            applied_server=applied, host_status=host_status,
+            applied_server=applied,
+            host_status=host_status,
+            sync_warnings=sync_warnings,
             reload_required=(prev["render_tier"] == "text") != (plan.render_tier == "text"),
         )
         self.publish_sse_event("performance_tuning_updated", {

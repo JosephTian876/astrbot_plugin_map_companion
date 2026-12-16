@@ -120,7 +120,7 @@ PROFILE_CATALOG: tuple[TuningProfileMeta, ...] = (
         badge="日常主力",
         summary="画质、光影与显存占用黄金折中，3D 地球建筑、室内漫游与多窗口浏览稳定顺滑。",
         recommended_for="4–12 GB 日常笔记本 / 主流核显与入门独显",
-        preview_render="1.5x DPR · 60 FPS · 3D 建筑",
+        preview_render="2.0x DPR · 60 FPS · 3D 建筑",
         preview_indoor="1024 柔和阴影 · 抗锯齿开",
         preview_cache="200 MB 瓦片 · 32 MB 主库",
     ),

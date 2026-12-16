@@ -1197,7 +1197,8 @@ async def performance_tuning_update(ctx: RouterContext, req: NeutralRequest) -> 
     try:
         payload = await req.json()
         result = await asyncio.to_thread(ctx.service.update_performance_tuning, payload)
-        result["sync_warnings"] = await ctx.service.sync_tool_availability()
+        tool_warnings = await ctx.service.sync_tool_availability()
+        result["sync_warnings"] = [*(result.get("sync_warnings") or []), *(tool_warnings or [])]
         return ok(result)
     except ValueError as exc:
         return err(str(exc), 400)
@@ -1214,7 +1215,8 @@ async def performance_tuning_reset(ctx: RouterContext, req: NeutralRequest) -> H
             field_key=str(payload.get("field") or payload.get("key") or "").strip(),
             client_hardware=payload.get("client_hardware"),
         )
-        result["sync_warnings"] = await ctx.service.sync_tool_availability()
+        tool_warnings = await ctx.service.sync_tool_availability()
+        result["sync_warnings"] = [*(result.get("sync_warnings") or []), *(tool_warnings or [])]
         return ok(result)
     except ValueError as exc:
         return err(str(exc), 400)

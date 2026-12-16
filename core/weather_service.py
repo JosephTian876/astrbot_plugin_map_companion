@@ -445,6 +445,20 @@ def weather_info_from_host_snapshot(
     )
 
 
+def is_valid_timezone(tz_name: str | None) -> bool:
+    """Return True iff *tz_name* is a known valid IANA timezone (without silently falling back)."""
+    name = str(tz_name or "").strip()
+    if not name or len(name) > 64 or any(ch.isspace() for ch in name):
+        return False
+    try:
+        ZoneInfo(name)
+        return True
+    except ZoneInfoNotFoundError:
+        return name in _FALLBACK_TZ_OFFSETS
+    except (KeyError, ValueError):
+        return False
+
+
 def resolve_tzinfo(tz_name: str | None) -> tuple[timezone | ZoneInfo, str]:
     """Resolve an IANA timezone cleanly with Windows-safe fallback."""
     name = (tz_name or "Asia/Shanghai").strip() or "Asia/Shanghai"

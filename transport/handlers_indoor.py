@@ -540,12 +540,13 @@ async def h_offline_dem_tile_b64(ctx: RouterContext, req: NeutralRequest) -> Htt
 
 @route_handler("offline_pmtiles")
 async def h_offline_pmtiles(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    version = req.q("v") or ""
     try:
-        fpath = await asyncio.to_thread(ctx.service.offline_packs.get_pmtiles_file, req.param("pack_id"))
+        fpath = await asyncio.to_thread(ctx.service.offline_packs.get_pmtiles_file, req.param("pack_id"), version)
     except FileNotFoundError as exc:
-        return err(str(exc), 404)
+        return err(str(exc), 404, headers={"Cache-Control": "no-store"})
     except ValueError as exc:
-        return err(str(exc), 400)
+        return err(str(exc), 400, headers={"Cache-Control": "no-store"})
     except Exception as exc:
         if not req.is_dashboard:
             raise  # legacy standalone did not catch other failures
@@ -554,10 +555,11 @@ async def h_offline_pmtiles(ctx: RouterContext, req: NeutralRequest) -> HttpResu
     st = fpath.stat()
     file_size = st.st_size
     etag = f'"{file_size:x}-{int(st.st_mtime_ns):x}"'
+    cache_policy = "private, max-age=604800" if version else "private, no-cache"
     base_headers = {
         "Accept-Ranges": "bytes",
         "ETag": etag,
-        "Cache-Control": "public, max-age=604800",
+        "Cache-Control": cache_policy,
         "X-Content-Type-Options": "nosniff",
     }
     if req.method == "HEAD":
