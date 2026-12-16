@@ -218,6 +218,15 @@ export function bindSettingsAndMediaEvents(app) {
         : "这位角色的同步头像已移除。", "info");
       return;
     }
+    if (!result?.ok && store.accepts(result) && store.accepts(result.avatar) &&
+        avatarBelongsTo(result.avatar, target.role_id) && result.avatar.has_image === false) {
+      store.applyAvatar(result.avatar, { isDashboardHost: apiClient.isDashboardHost });
+      const revoked = ["identity_unavailable", "capability_denied", "permission_denied", "unauthorized"].includes(String(result.reason || ""));
+      ui.toast(revoked
+        ? "角色身份授权已撤销，已隐藏原同步头像并恢复首字徽章。"
+        : "该角色当前无可用头像，已恢复首字徽章。", "warn");
+      return;
+    }
     if (!result?.ok || !store.accepts(result) || !result.synced || !store.accepts(result.avatar) || !avatarBelongsTo(result.avatar, target.role_id) ||
         !result.avatar.has_image || !result.avatar.etag || result.avatar.mode !== "auto_sync") {
       throw new Error("暂未确认这位角色的头像，保留原设置。");
