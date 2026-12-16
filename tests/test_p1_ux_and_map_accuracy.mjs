@@ -573,6 +573,27 @@ test("R15-10: Antimeridian cities use circular mean lng, distant same-name citie
     }));
     const col = resolveScreenSpaceMarkerCollisions(dense, { pad: 8, allowCluster: true });
     assert.equal(col.visible.has(199), true, "Highest priority marker must stay visible");
+
+    // Mobile half-plane +/-Infinity obstacles (from mobileMarkerObstacles) & oversized boxes must NOT loop or OOM!
+    const mobileHalfPlanes = [
+      { left: -Infinity, right: -8, top: -Infinity, bottom: Infinity },
+      { left: 368, right: Infinity, top: -Infinity, bottom: Infinity },
+      { left: 0, right: 360, top: 704, bottom: Infinity },
+      { left: -20000, right: -1000, top: -20000, bottom: 20000 },
+    ];
+    const mobCol = resolveScreenSpaceMarkerCollisions(
+      [
+        { x: 180, y: 240, width: 90, height: 28, priority: 100 }, // inside safe viewport -> visible
+        { x: -30, y: 240, width: 90, height: 28, priority: 90 },  // left off-screen half-plane -> hidden
+        { x: 180, y: 730, width: 90, height: 28, priority: 80 },  // bottom half-plane -> hidden
+        { x: Number.NaN, y: 200, width: 90, height: 28, priority: 70 }, // non-finite coords -> skipped safely
+      ],
+      { occupiedRects: mobileHalfPlanes, pad: 8, allowCluster: false }
+    );
+    assert.equal(mobCol.visible.has(0), true, "In-viewport mobile marker must remain visible with +/-Infinity obstacles");
+    assert.equal(mobCol.visible.has(1), false, "Left half-plane obstacle must hide off-screen marker");
+    assert.equal(mobCol.visible.has(2), false, "Bottom half-plane obstacle must hide bottom-occluded marker");
+    assert.equal(mobCol.visible.has(3), false, "Non-finite marker coordinates must be ignored safely");
   } finally {
     globalThis.window = prevWin;
     globalThis.document = prevDoc;
@@ -586,9 +607,9 @@ test("R15-10: Antimeridian cities use circular mean lng, distant same-name citie
 test("R17-10: tokens.css Android embed default yields to explicit contrast/canonical themes, inline native palette clears cleanly, and search CSS allows short viewport shrink", () => {
   const tokensCss = fs.readFileSync(path.join(PAGE_DIR, "styles", "tokens.css"), "utf8");
   assert.ok(
-    tokensCss.includes(':where(:root[data-embed="android"][data-embed-theme="light"])') &&
-    tokensCss.includes(':where(:root[data-embed="android"][data-embed-theme="dark"])'),
-    "Android embed botanical rule must use zero-specificity :where() so explicit canonical/contrast themes always win"
+    tokensCss.includes(':root:where([data-embed="android"][data-embed-theme="light"])') &&
+    tokensCss.includes(':root:where([data-embed="android"][data-embed-theme="dark"])'),
+    "Android embed botanical rule must have (0,1,0) specificity via :root:where(...) to beat :root default while yielding to explicit [data-theme]"
   );
   const v24Css = fs.readFileSync(path.join(PAGE_DIR, "styles", "v24-living.css"), "utf8");
   assert.equal(/\.mc-gs-results\s*\{[^}]*min-height:\s*160px/i.test(v24Css), false, ".mc-gs-results must shrink below 160px on short/keyboard viewports");
