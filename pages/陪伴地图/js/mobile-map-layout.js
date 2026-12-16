@@ -71,7 +71,7 @@ export function watchMobileMapLayout(doc, win, onLayout) {
   toggle?.addEventListener("click", onToggle);
   card?.addEventListener("keydown", onKey);
   const observer = new win.ResizeObserver(sync);
-  for (const el of [view, bar, actions, ...short, ...full, title, bottom, card, get("ge-gps-status-pill")]) {
+  for (const el of [view, bar, actions, ...short, ...full, title, bottom, card, get("ge-gps-status-pill"), get("mc-sync-note")]) {
     if (el) observer.observe(el);
   }
   return () => {

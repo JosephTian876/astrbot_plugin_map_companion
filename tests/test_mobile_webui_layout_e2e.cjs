@@ -475,10 +475,14 @@ async function auditLayoutInFrame(frame, { tab, viewportName, minIndoorHeightPx 
         ],
         indoor: [
           ["topbar", ".mc-topbar"],
-          ["indoor-bar", "#mc-mobile-indoor-bar"],
-          ["indoor-space-btn", "#btn-m-indoor-space"],
-          ["indoor-floor-btn", "#btn-m-indoor-floor"],
-          ["indoor-ws-btn", "#btn-m-indoor-workshop"],
+          ["indoor-bar", "#indoor-mode-header"],
+          ["indoor-space-btn", "#indoor-header-space-select"],
+          ["indoor-floor-btn", "#indoor-mode-header [data-i3d-floor]"],
+          ["indoor-ws-btn", "#btn-indoor-toggle-studio"],
+          ["indoor-more-btn", "#btn-indoor-more-btn"],
+          ["indoor-exit-btn", "#btn-indoor-exit"],
+          ["indoor-menu-btn", "#btn-embed-indoor-menu"],
+          ["indoor-details-btn", ".mc-m-indoor-peek-handle"],
           ["indoor-svg-box", ".mc-indoor-svg-box"],
           ["indoor-footer", ".mc-indoor-footer"],
         ],
@@ -516,6 +520,10 @@ async function auditLayoutInFrame(frame, { tab, viewportName, minIndoorHeightPx 
         "indoor-bar|indoor-space-btn",
         "indoor-bar|indoor-floor-btn",
         "indoor-bar|indoor-ws-btn",
+        "indoor-bar|indoor-more-btn",
+        "indoor-bar|indoor-exit-btn",
+        "indoor-bar|indoor-menu-btn",
+        "indoor-footer|indoor-details-btn",
       ]);
       const collisions = [];
       for (let i = 0; i < boxes.length; i++) {
@@ -815,11 +823,20 @@ async function runSuite() {
           // Tab 3: Indoor Floorplan
           await page.click('.mc-triad-btn[data-view="indoor"]');
           await page.waitForFunction(
-            () => Boolean(document.querySelector("#indoor-svg > *")),
+            () => Boolean(document.querySelector("#mc-indoor-svg [data-room-id]")),
             null,
             { timeout: 4000 }
-          ).catch(() => {});
+          );
           await page.waitForTimeout(200);
+          assert.equal(await page.locator("#mc-mobile-indoor-bar").count(), 0);
+          for (const id of ["indoor-mode-header", "btn-indoor-toggle-studio", "btn-indoor-more-btn", "btn-indoor-exit"]) {
+            assert.equal(await page.locator("#" + id).isVisible(), true, cfg.name + " missing " + id);
+          }
+          const details = page.locator(".mc-m-indoor-peek-handle");
+          await details.tap();
+          assert.equal(await details.getAttribute("aria-expanded"), "true");
+          await details.press("Enter");
+          assert.equal(await details.getAttribute("aria-expanded"), "false");
           const mIndoor = await auditLayoutInFrame(page.mainFrame(), { tab: "indoor", viewportName: cfg.name });
           assert.ok(mIndoor.scrollW <= mIndoor.vw, `${cfg.name} indoor horizontal overflow: ${mIndoor.scrollW} > ${mIndoor.vw}`);
           assert.deepEqual(mIndoor.clipped, [], `${cfg.name} indoor clipped: ${JSON.stringify(mIndoor.clipped)}`);

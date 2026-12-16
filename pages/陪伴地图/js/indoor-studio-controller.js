@@ -7,6 +7,7 @@
  * - 预留可选扩展舞台挂载接口（`attachStage`），支持后续由拓展包按需注入增强视图
  */
 
+import { mcIcon } from "./mc-icons.js";
 import { apiClient } from "./api-client.js";
 import { reviewBlueprint } from "./blueprint-review.js";
 import { describe, reviewDialog } from "./review-dialog.js";
@@ -400,9 +401,10 @@ export class IndoorStudioController {
         ${mobileTagHtml}
       </div>
       <div class="mc-indoor-mode-right">
-        <button type="button" class="mc-btn mc-btn-sm ${studioOpen ? "mc-btn-primary" : "mc-btn-quiet"}" id="btn-indoor-toggle-studio" data-arrange-toggle="true" aria-pressed="${studioOpen ? "true" : "false"}" title="${studioOpen ? "退出布置模式，回到纯净浏览视图" : "进入布置小家模式，拖拽摆放家具与更换款式"}">${studioOpen ? "完成布置" : "布置小家"}</button>
+        <button type="button" class="mc-btn mc-btn-sm ${studioOpen ? "mc-btn-primary" : "mc-btn-quiet"}" id="btn-indoor-toggle-studio" data-arrange-toggle="true" aria-label="${studioOpen ? "完成布置" : "布置小家"}" aria-pressed="${studioOpen ? "true" : "false"}" title="${studioOpen ? "退出布置模式，回到纯净浏览视图" : "进入布置小家模式，拖拽摆放家具与更换款式"}">${studioOpen ? '完成<span class="mc-indoor-label-extra">布置</span>' : '布置<span class="mc-indoor-label-extra">小家</span>'}</button>
         <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet${this._moreMenuOpen ? " is-active" : ""}" id="btn-indoor-more-btn" aria-haspopup="menu" aria-expanded="${this._moreMenuOpen ? "true" : "false"}" title="底图模式、精绘改图、锚点微调、进化史与蓝图">⋯ 更多</button>
-        <button type="button" class="mc-btn mc-btn-sm" id="btn-indoor-exit" title="返回户外地图">走出屋外</button>
+        <button type="button" class="mc-embed-menu-btn" id="btn-embed-indoor-menu" aria-label="更多菜单" title="手账、工坊、设置与离线包">${mcIcon("menu")}</button>
+        <button type="button" class="mc-btn mc-btn-sm" id="btn-indoor-exit" title="返回户外地图" aria-label="走出屋外">走出<span class="mc-indoor-label-extra">屋外</span></button>
       </div>
     `;
 
@@ -428,6 +430,11 @@ export class IndoorStudioController {
     header.querySelector("#btn-indoor-more-btn")?.addEventListener("click", (e) => {
       e.stopPropagation();
       this.toggleMorePopover(space, state);
+    });
+    header.querySelector("#btn-embed-indoor-menu")?.addEventListener("click", () => {
+      this._closeMorePopover();
+      this.app?.mobileUx?.bridge?.triggerHaptic?.("light");
+      this.app?.mobileUx?.openSheet?.("overflow");
     });
     header.querySelector("#btn-indoor-exit")?.addEventListener("click", () => {
       this._closeMorePopover();
@@ -532,9 +539,11 @@ export class IndoorStudioController {
     this._moreMenuOpen = true;
     this._renderMorePopoverContent(space || this._getActiveSpace(state), state);
     pop.hidden = false;
+    pop.scrollTop = 0;
     const moreBtn = this._el("btn-indoor-more-btn");
     moreBtn?.setAttribute("aria-expanded", "true");
     moreBtn?.classList.add("is-active");
+    pop.querySelector(".mc-more-seg-btn.is-active")?.focus?.({ preventScroll: true });
 
     if (!this._outsideMoreClickHandler && typeof document !== "undefined") {
       this._outsideMoreClickHandler = (ev) => {
@@ -551,7 +560,10 @@ export class IndoorStudioController {
   _closeMorePopover() {
     this._moreMenuOpen = false;
     const pop = this._el("indoor-more-popover");
-    if (pop) pop.hidden = true;
+    if (pop) {
+      if (pop.contains?.(document.activeElement)) this._el("btn-indoor-more-btn")?.focus?.({ preventScroll: true });
+      pop.hidden = true;
+    }
     const moreBtn = this._el("btn-indoor-more-btn");
     moreBtn?.setAttribute("aria-expanded", "false");
     moreBtn?.classList.remove("is-active");

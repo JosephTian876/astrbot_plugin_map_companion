@@ -40,10 +40,13 @@ export function mobileMarkerObstacles(map, roleMarker) {
   if (!view || !host.clientWidth) return [];
   const bounds = host.getBoundingClientRect();
   const rects = [];
-  for (const el of view.querySelectorAll([
+  const obstacles = [...view.querySelectorAll([
     "#mc-m-mode-bar", ".mc-m-mode-actions", "#btn-m-quick-map", "#mc-mobile-map-rail",
     "#ge-gps-status-pill", "#world-welcome-card", ".mc-map-credits", "#mc-mobile-bottom-chrome",
-  ].join(","))) {
+  ].join(","))];
+  const reconnect = view.ownerDocument?.getElementById("mc-sync-note");
+  if (reconnect && !reconnect.hidden) obstacles.push(reconnect);
+  for (const el of obstacles) {
     const r = el.getBoundingClientRect();
     if (r.width && r.height) rects.push({
       left: r.left - bounds.left, right: r.right - bounds.left,
@@ -64,7 +67,8 @@ export function mobileMarkerObstacles(map, roleMarker) {
     const height = label.offsetHeight;
     const positions = [
       [x, y - root.offsetHeight - 4 - height], [x, y + 4],
-      [x + half + 34, y - 28 - height / 2], [x - half - 34, y - 28 - height / 2],
+      [x + half + 34, Math.max(2, y - 28 - height / 2)], [x - half - 34, Math.max(2, y - 28 - height / 2)],
+      [x - half - 34, y - height / 2], [x + half + 34, y - height / 2],
     ];
     const fit = positions.find(([cx, top]) =>
       cx - half >= 2 && cx + half <= edge - 2 && top >= 2 && rects.every(r =>

@@ -1061,6 +1061,7 @@ export function setupAdaptiveRealtimeSync(app, store, apiClient) {
     if (!button.hidden) {
       const time = lastUpdate && !app._sessionPaused ? new Date(lastUpdate).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
       button.textContent = time ? `上次更新 ${time} · 重新连接` : "暂未连上地图 · 点此重试";
+      button.title = button.textContent;
     }
   };
   app._switchMapTarget = () => {

@@ -182,6 +182,18 @@ function renderQuickMap(ctx, titleEl, bodyEl) {
     });
     grid.appendChild(button);
   };
+  const modes = document.getElementById("mc-m-mode-pills");
+  if (modes && !modes.offsetWidth) {
+    for (const mode of modes.querySelectorAll("[data-m-mode]")) {
+      action(mode.id, mode.getAttribute("aria-label"));
+    }
+    const scale = document.getElementById("mc-m-scale-label");
+    if (scale?.textContent && !scale.offsetWidth && !scale.closest("[hidden]")) {
+      const reading = document.createElement("strong");
+      reading.textContent = "地图比例尺  " + scale.textContent;
+      grid.appendChild(reading);
+    }
+  }
   action("btn-m-rail-zoom-in", "放大");
   action("btn-m-rail-zoom-out", "缩小");
   action("btn-m-rail-locate-role", "定位伙伴");

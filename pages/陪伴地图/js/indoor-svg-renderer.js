@@ -710,7 +710,7 @@ export class IndoorSvgRenderer {
               <div id="mc-indoor-overlays-slot"></div>
               <div id="mc-arrange-pill-slot"></div>
             </div>
-            <div class="mc-indoor-footer" id="mc-indoor-footer-slot"></div>
+            <div class="mc-indoor-footer"><div id="mc-indoor-footer-slot"></div></div>
           </div>
           <aside id="mc-indoor-studio-drawer" class="mc-indoor-studio-drawer" ${studioOpen && this._drawerExpanded ? "" : "hidden"} aria-label="软装与地板工坊右侧抽屉"></aside>
         </div>
@@ -965,7 +965,7 @@ export class IndoorSvgRenderer {
               ${!isCompanionInThisSpace ? "空置房间 · 无人在此" : isSameAsRole ? `${esc(roleName)}正在这里` : roleOnThisFloor ? "查看房间中" : `${esc(roleName)}在 ${esc(shortFloorTabLabel(floors.find((f) => f.floor_id === roleFloorId)))}`}
             </span>
           </div>
-          <div class="mc-indoor-room-desc">
+          <div class="mc-indoor-room-desc" id="mc-indoor-room-details">
             ${esc(inspectedRoom?.ambient_text || (isCompanionInThisSpace ? snap.status_line : "这间房此刻安静空置着，你可以先调整软装或改造户型。") || "")}${furnSummary ? `（内有：${esc(furnSummary)}）` : ""}
           </div>
         </div>

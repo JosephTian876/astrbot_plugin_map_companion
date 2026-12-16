@@ -655,56 +655,6 @@ export class MobileUxController {
     const card = root?.querySelector(".mc-indoor-stage-card");
     if (!card) return;
 
-    const state = store.state;
-    const spaces = state?.indoor_spaces || [];
-    const space =
-      spaces.find((s) => s.space_id === state?.activeIndoorSpaceId) ||
-      spaces.find((s) => s.place_id === state?.scene_snapshot?.place_id) ||
-      spaces[0] ||
-      null;
-    const floors = Array.isArray(space?.floors) && space.floors.length ? space.floors : [{ floor_id: "F1", label: "1层" }];
-    const activeFloor = floors.find((f) => f.floor_id === state?.activeIndoorFloorId) || floors[0];
-    const shortFloor = String(activeFloor?.label || "1层").split(/[·\s]/)[0] || "1层";
-
-    if (!card.querySelector("#mc-mobile-indoor-bar")) {
-      const bar = document.createElement("div");
-      bar.id = "mc-mobile-indoor-bar";
-      bar.className = "mc-m-indoor-bar";
-      bar.innerHTML = `
-        <button type="button" class="mc-m-indoor-space-btn" id="btn-m-indoor-space" aria-label="切换室内空间">
-          <span class="mc-m-indoor-space-label">${mcIcon("home")} ${esc(space?.name || "室内空间")}</span>
-          <span aria-hidden="true">▾</span>
-        </button>
-        <button type="button" class="mc-m-indoor-floor-btn" id="btn-m-indoor-floor" aria-label="切换楼层"${floors.length <= 1 ? " hidden" : ""}>
-          <span>${esc(shortFloor)}</span><span aria-hidden="true">▾</span>
-        </button>
-        <button type="button" class="mc-m-indoor-ws-btn ${state?.indoorStudioOpen ? "is-active" : ""}" id="btn-m-indoor-workshop" aria-label="室内工坊">
-          <span>${mcIcon("wrench")} 工坊</span>
-        </button>
-        <button type="button" class="mc-embed-menu-btn" id="btn-embed-indoor-menu" aria-label="更多菜单" title="手账、工坊、设置与离线包">${mcIcon("menu")}</button>
-      `;
-      bar.querySelector("#btn-embed-indoor-menu")?.addEventListener("click", () => {
-        this.bridge.triggerHaptic("light");
-        this.openSheet("overflow");
-      });
-      bar.querySelector("#btn-m-indoor-space")?.addEventListener("click", () => {
-        this.bridge.triggerHaptic("light");
-        this.openSheet("indoor-space");
-      });
-      bar.querySelector("#btn-m-indoor-floor")?.addEventListener("click", () => {
-        this.bridge.triggerHaptic("light");
-        this.openSheet("indoor-floor");
-      });
-      bar.querySelector("#btn-m-indoor-workshop")?.addEventListener("click", () => {
-        this.bridge.triggerHaptic("light");
-        this.openSheet("indoor-workshop");
-      });
-      card.insertBefore(bar, card.firstChild);
-    } else {
-      const mFloorBtn = card.querySelector("#btn-m-indoor-floor");
-      if (mFloorBtn) mFloorBtn.hidden = floors.length <= 1;
-    }
-
     const svgBox = card.querySelector(".mc-indoor-svg-box");
     const svgEl = svgBox?.querySelector("#mc-indoor-svg") || svgBox?.querySelector("svg");
     if (svgBox && svgEl) {
@@ -736,7 +686,13 @@ export class MobileUxController {
       handleBtn.type = "button";
       handleBtn.className = "mc-m-indoor-peek-handle";
       handleBtn.setAttribute("aria-label", "展开或收起房间详情");
-      handleBtn.addEventListener("click", () => footer.classList.toggle("is-expanded"));
+      handleBtn.setAttribute("aria-expanded", "false");
+      handleBtn.setAttribute("aria-controls", "mc-indoor-room-details");
+      handleBtn.addEventListener("click", () => {
+        const open = footer.classList.toggle("is-expanded");
+        handleBtn.setAttribute("aria-expanded", String(open));
+        footer.scrollTop = 0;
+      });
       footer.insertBefore(handleBtn, footer.firstChild);
     }
   }

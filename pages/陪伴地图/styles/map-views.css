@@ -1099,6 +1099,11 @@
   100% { opacity: 0; transform: scale(0.5); }
 }
 
+/* 移动端的展开按钮留在外层，更新房间时只替换正文。 */
+#mc-indoor-footer-slot {
+  display: contents;
+}
+
 .mc-indoor-footer {
   flex-shrink: 0;
   padding: 12px 16px;

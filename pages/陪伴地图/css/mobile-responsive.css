@@ -20,7 +20,6 @@
 .mc-m-search-fallback,
 .mc-m-webgl-banner,
 .mc-m-measure-bar,
-.mc-m-indoor-bar,
 .mc-m-indoor-fit-btn,
 .mc-m-indoor-peek-handle,
 .mc-m-sheet-backdrop,
@@ -1288,8 +1287,8 @@
 :root.mc-mobile-ui:not([data-render-tier="text"]) #view-map.is-compact-tools:not(.is-m-search-open, .is-m-hud-hidden) #btn-m-quick-map {
   display: inline-flex;
   position: absolute;
-  top: var(--mc-m-quick-top);
-  left: var(--mc-m-left);
+  top: var(--mc-m-quick-offset, var(--mc-m-quick-top));
+  left: var(--mc-m-quick-left, var(--mc-m-left));
   z-index: 25;
   min-height: 44px;
   padding: 4px 10px;
@@ -1461,6 +1460,68 @@
   padding-block: 2px;
   white-space: normal;
   line-height: 1.3;
+}
+
+/* 短横屏将底图选项收入工具面板，地图中央留给图钉。 */
+@media (min-width: 420px) and (max-height: 300px) {
+  :root.mc-mobile-ui #view-map.is-compact-tools {
+    --mc-m-floor: calc(var(--mc-m-sheet-peek) + 3px);
+    --mc-m-credits-bottom: var(--mc-m-floor);
+    --mc-m-rail-space: 48px;
+  }
+  :root.mc-mobile-ui:not([data-revalidating]):has(#view-map.is-active) #mc-sync-note:not([hidden]) {
+    position: fixed;
+    z-index: 20;
+    top: 2px;
+    left: max(4px, env(safe-area-inset-left, 0px));
+    width: auto;
+    min-width: 44px;
+    font-size: 0;
+    padding: 4px;
+    border: 1px solid var(--mc-line);
+    border-radius: var(--mc-r-control);
+  }
+  :root.mc-mobile-ui:not([data-revalidating]):has(#view-map.is-active) #mc-sync-note::before {
+    content: "重连";
+    font-size: 12px;
+  }
+  #view-map:has(.maplibregl-compact-show) #mc-mobile-bottom-left { visibility: hidden; }
+  #view-map.is-compact-tools #mc-m-mode-pills { display: none; }
+  #view-map.is-compact-tools #mc-m-mode-bar { left: auto; top: 2px; }
+  #view-map.is-compact-tools .mc-m-mode-actions { position: static; }
+  #view-map.is-compact-tools #btn-m-quick-map {
+    --mc-m-quick-offset: 2px;
+    --mc-m-quick-left: auto;
+    right: calc(var(--mc-m-right) + 104px);
+  }
+  #view-map.is-compact-tools #mc-mobile-bottom-chrome {
+    left: auto;
+    width: max-content;
+  }
+  #view-map.is-compact-tools #mc-mobile-bottom-left {
+    position: fixed;
+    left: var(--mc-m-left);
+    bottom: calc(var(--mc-m-floor) + var(--mc-credit-height, 38px) + 4px);
+  }
+  #view-map.is-compact-tools .mc-map-credits .maplibregl-ctrl-attrib-inner {
+    max-height: max(42px, 25vh);
+    z-index: 40;
+    padding: 3px 6px;
+  }
+}
+@media (min-width: 420px) and (max-height: 253px) {
+  #view-map.is-compact-tools #mc-mobile-scale-pill { display: none; }
+}
+@media (min-width: 420px) and (max-height: 170px) {
+  #view-map.is-compact-tools .mc-role-pin-avatar {
+    width: 38px;
+    height: 38px;
+  }
+  #view-map.is-compact-tools #mc-mobile-bottom-chrome { bottom: var(--mc-m-sheet-peek); }
+  :root.mc-mobile-ui:not([data-revalidating]):has(.maplibregl-compact-show) #mc-sync-note { visibility: hidden; }
+  #mc-mobile-bottom-sheet .mc-m-bs-handle { display: none; }
+  #mc-mobile-bottom-sheet .mc-m-bs-head { padding-block: 1px; }
+  #mc-mobile-bottom-sheet .mc-m-bs-body { padding-block: 3px; }
 }
 
 /* 三档丝滑拖拽 Apple-Maps Bottom Sheet (peek 70px / half 46dvh / full 82dvh) */
@@ -2266,7 +2327,7 @@
 }
 
 /* ============================================================================
-   4. Tab 3 — 室内平面 (FLOORPLAN-FIRST! 保证 SVG 画布 >= 55% 视口高度)
+   4. Tab 3 — 室内平面
    ============================================================================ */
 :root.mc-mobile-ui .mc-indoor-wrap,
 :root[data-embed="android"] .mc-indoor-wrap {
@@ -2293,7 +2354,7 @@
   box-shadow: none;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow-y: auto;
 }
 
 /* 隐藏桌面端三层堆叠工具条，释放 > 220px 垂直空间给室内平面画布 */
@@ -2306,89 +2367,68 @@
   display: none !important;
 }
 
-/* 单行精炼移动端室内顶栏 (46px) */
-:root.mc-mobile-ui .mc-m-indoor-bar,
-:root[data-embed="android"] .mc-m-indoor-bar {
+/* 室内工具由同一个顶栏管理。楼层多时只横滑当前行。 */
+:root.mc-mobile-ui #indoor-mode-header {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 46px;
-  padding: 0 10px;
-  flex: 0 0 auto;
-  background: var(--mc-surface);
-  border-bottom: 1px solid var(--mc-line);
-  z-index: 6;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  padding: 4px 8px;
+  gap: 4px 8px;
+  max-height: max(110px, 32dvh);
+  overflow-y: auto;
 }
-
-:root.mc-mobile-ui .mc-m-indoor-space-btn,
-:root[data-embed="android"] .mc-m-indoor-space-btn {
-  flex: 1 1 auto;
+:root.mc-mobile-ui #indoor-mode-header :is(.mc-indoor-mode-left, .mc-indoor-mode-right) {
   min-width: 0;
-  height: 34px;
-  padding: 0 10px;
-  border-radius: var(--mc-r-md);
-  border: 1px solid var(--mc-line-firm);
-  background: var(--mc-surface-soft);
-  color: var(--mc-text-strong);
-  font-size: 12.5px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 5px;
-  cursor: pointer;
+  max-width: 100%;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 6px;
+  mask-image: none;
+  padding: 0;
 }
-
-:root.mc-mobile-ui .mc-m-indoor-space-label,
-:root[data-embed="android"] .mc-m-indoor-space-label {
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-floor-track {
+  flex: none;
+  flex-wrap: nowrap;
+}
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-mode-right {
+  flex: 1 0 auto;
+  justify-content: safe flex-end;
+}
+:root.mc-mobile-ui #indoor-mode-header :is(button, select) {
+  flex-shrink: 0;
+  min-height: 44px;
+  min-width: 44px;
+  height: auto;
+  white-space: nowrap;
+}
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-space-select {
+  max-width: min(224px, 50vw) !important;
+}
+@media (max-width: 380px) {
+  :root.mc-mobile-ui #indoor-mode-header .mc-indoor-label-extra {
+    display: none;
+  }
+}
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-mode-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-:root.mc-mobile-ui .mc-m-indoor-floor-btn,
-:root[data-embed="android"] .mc-m-indoor-floor-btn {
-  flex: 0 0 auto;
-  height: 34px;
-  padding: 0 10px;
-  border-radius: var(--mc-r-md);
-  border: 1px solid var(--mc-accent);
-  background: var(--mc-accent-quiet);
-  color: var(--mc-accent-ink);
-  font-size: 12px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
-  cursor: pointer;
+:root.mc-mobile-ui #indoor-more-popover {
+  max-height: calc(100% - 64px);
+  right: 12px;
+  overflow-y: auto;
 }
-
-:root.mc-mobile-ui .mc-m-indoor-ws-btn,
-:root[data-embed="android"] .mc-m-indoor-ws-btn {
-  flex: 0 0 auto;
-  height: 34px;
-  padding: 0 10px;
-  border-radius: var(--mc-r-md);
-  border: 1px solid var(--mc-line-firm);
-  background: var(--mc-surface-soft);
-  color: var(--mc-text-strong);
-  font-size: 12px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
-  cursor: pointer;
+:root.mc-mobile-ui #indoor-more-popover :is(.mc-more-seg-btn, .mc-more-pop-item) {
+  min-height: 44px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  flex-wrap: wrap;
 }
-
-:root.mc-mobile-ui .mc-m-indoor-ws-btn.is-active,
-:root[data-embed="android"] .mc-m-indoor-ws-btn.is-active {
-  background: var(--mc-accent-solid);
-  border-color: var(--mc-accent-solid);
-  color: var(--mc-on-solid);
+:root.mc-mobile-ui #indoor-more-popover .mc-more-pop-hint {
+  white-space: normal;
 }
-
 :root.mc-mobile-ui .mc-unoccupied-banner,
 :root[data-embed="android"] .mc-unoccupied-banner {
   padding: 8px 12px;
@@ -2436,11 +2476,11 @@
   flex: 0 1 auto;
 }
 
-/* 核心交互 SVG 平面图画布（严格保证 >= 55dvh 高度，支持双指捏合缩放与单指平移） */
+/* 扣除工具、提示和底栏后，剩余空间留给平面图。 */
 :root.mc-mobile-ui .mc-indoor-svg-box,
 :root[data-embed="android"] .mc-indoor-svg-box {
-  flex: 1 1 auto !important;
-  min-height: 55dvh !important;
+  flex: 1 1 0 !important;
+  min-height: 132px !important;
   padding: 6px;
   position: relative;
   overflow: hidden;
@@ -2479,7 +2519,7 @@
   cursor: pointer;
 }
 
-/* 彻底根治 .mc-indoor-ambient { flex-basis: 240px } 导致的 260px 空白压缩灾难! */
+/* 详情过高时单独滚动，避免挤压画布和操作按钮。 */
 :root.mc-mobile-ui .mc-indoor-footer,
 :root[data-embed="android"] .mc-indoor-footer {
   flex: 0 0 auto !important;
@@ -2501,6 +2541,7 @@
   justify-content: center;
   width: 100%;
   padding: 2px 0 3px;
+  min-height: 32px;
   border: 0;
   background: transparent;
   cursor: pointer;
@@ -2517,9 +2558,10 @@
 
 :root.mc-mobile-ui .mc-indoor-ambient,
 :root[data-embed="android"] .mc-indoor-ambient {
-  flex: 0 1 auto !important;
+  flex: none !important;
   min-width: 0;
   gap: 3px;
+  overflow-wrap: anywhere;
 }
 
 :root.mc-mobile-ui .mc-indoor-room-headline,
@@ -2529,6 +2571,20 @@
   gap: 6px;
 }
 
+:root.mc-mobile-ui .mc-indoor-room-headline .mc-badge {
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: block;
+  white-space: nowrap;
+}
+:root.mc-mobile-ui .mc-indoor-footer.is-expanded .mc-indoor-room-headline {
+  flex-wrap: wrap;
+}
+:root.mc-mobile-ui .mc-indoor-footer.is-expanded .mc-indoor-room-headline :is(strong, .mc-badge) {
+  max-width: 100%;
+  white-space: normal;
+}
 :root.mc-mobile-ui .mc-indoor-room-headline strong,
 :root[data-embed="android"] .mc-indoor-room-headline strong {
   white-space: nowrap;
@@ -2552,19 +2608,21 @@
   -webkit-line-clamp: unset;
 }
 
-:root.mc-mobile-ui .mc-indoor-footer > .mc-action-row,
-:root[data-embed="android"] .mc-indoor-footer > .mc-action-row {
+:root.mc-mobile-ui #mc-indoor-footer-slot > .mc-action-row,
+:root[data-embed="android"] #mc-indoor-footer-slot > .mc-action-row {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
   gap: 7px;
   margin-top: 1px;
 }
 
-:root.mc-mobile-ui .mc-indoor-footer > .mc-action-row .mc-btn,
-:root[data-embed="android"] .mc-indoor-footer > .mc-action-row .mc-btn {
-  min-height: 34px;
-  padding: 5px 12px;
+:root.mc-mobile-ui #mc-indoor-footer-slot > .mc-action-row .mc-btn,
+:root[data-embed="android"] #mc-indoor-footer-slot > .mc-action-row .mc-btn {
+  min-height: 44px;
+  padding: 5px 5px;
   font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
   border-radius: var(--mc-r-md);
 }
 
@@ -3128,22 +3186,6 @@
     font-size: 12px;
   }
 
-  /* 横屏室内平面：超薄 38px 顶栏 + 58px 底栏 -> 画布占比 > 62%! */
-  :root.mc-mobile-ui .mc-m-indoor-bar,
-  :root[data-embed="android"] .mc-m-indoor-bar {
-    height: 38px;
-  }
-
-  :root.mc-mobile-ui .mc-m-indoor-space-btn,
-  :root.mc-mobile-ui .mc-m-indoor-floor-btn,
-  :root.mc-mobile-ui .mc-m-indoor-ws-btn,
-  :root[data-embed="android"] .mc-m-indoor-space-btn,
-  :root[data-embed="android"] .mc-m-indoor-floor-btn,
-  :root[data-embed="android"] .mc-m-indoor-ws-btn {
-    height: 28px;
-    font-size: 11.5px;
-  }
-
   :root.mc-mobile-ui .mc-indoor-mode-header,
   :root[data-embed="android"] .mc-indoor-mode-header {
     padding: 3px 10px;
@@ -3179,35 +3221,27 @@
 
   :root.mc-mobile-ui .mc-indoor-svg-box,
   :root[data-embed="android"] .mc-indoor-svg-box {
-    min-height: 51dvh !important;
+    min-height: 108px !important;
     padding: 4px;
   }
 
   :root.mc-mobile-ui .mc-indoor-footer,
   :root[data-embed="android"] .mc-indoor-footer {
-    padding: 4px 12px 6px !important;
-    flex-direction: row !important;
-    align-items: center !important;
-    justify-content: space-between;
+    padding: 2px 8px calc(4px + env(safe-area-inset-bottom, 0px)) !important;
+    gap: 2px !important;
+  }
+}
+
+@media (max-height: 500px) and (min-width: 600px) {
+  :root.mc-mobile-ui .mc-indoor-footer {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) minmax(0, auto);
+    align-items: start !important;
     gap: 10px !important;
   }
 
-  :root.mc-mobile-ui .mc-m-indoor-peek-handle,
-  :root[data-embed="android"] .mc-m-indoor-peek-handle {
-    display: none !important;
-  }
-
-  :root.mc-mobile-ui .mc-indoor-footer > .mc-action-row,
-  :root[data-embed="android"] .mc-indoor-footer > .mc-action-row {
-    display: inline-flex;
-    flex-shrink: 0;
-  }
-
-  :root.mc-mobile-ui .mc-indoor-footer > .mc-action-row .mc-btn,
-  :root[data-embed="android"] .mc-indoor-footer > .mc-action-row .mc-btn {
-    min-height: 30px;
-    padding: 4px 10px;
-    font-size: 11.5px;
+  :root.mc-mobile-ui .mc-m-indoor-peek-handle {
+    min-height: 44px;
   }
 }
 
