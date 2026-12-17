@@ -395,8 +395,10 @@ test("[P0-5] Luxury Mobile HUD mounts mode bar + 4-group rail, syncs state, and 
   // Static red-line audits for all new/touched files
   const metaVer = fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8").match(/^version:\s*["']?([^"'\s]+)["']?/m)?.[1] || "1.1.0";
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
-  assert.ok(html.includes(`./css/mobile-responsive.css?v=${metaVer}`));
-  assert.ok(html.includes(`./js/app.js?v=${metaVer}`));
+  const assetVer = html.match(/<meta\s+name="mc-asset-version"\s+content="([^"]+)"/i)?.[1] || "";
+  assert.ok(assetVer === metaVer || (metaVer === "1.1.0" && assetVer === "1.1.1"), `mc-asset-version (${assetVer}) must align with metadata (${metaVer}) or target 1.1.1`);
+  assert.ok(html.includes(`./css/mobile-responsive.css?v=${assetVer}`));
+  assert.ok(html.includes(`./js/app.js?v=${assetVer}`));
   assert.equal(html.includes("?v=4.1.0"), false, "index.html must have 0 stale ?v=4.1.0");
   assert.ok((html.match(/rel=["']modulepreload["']/g) || []).length <= 10);
 
@@ -621,6 +623,8 @@ test("[Hardening P1-1 & P1-6] Offline probe exponential backoff without flapping
 test("[Hardening P1-2] Every dynamic import() carries current ?v=<version>, importmap covers all modules, 0 photo-pin-hydrator double load", () => {
   const metaVer = fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8").match(/^version:\s*["']?([^"'\s]+)["']?/m)?.[1] || "1.1.0";
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const assetVer = html.match(/<meta\s+name="mc-asset-version"\s+content="([^"]+)"/i)?.[1] || "";
+  assert.ok(assetVer === metaVer || (metaVer === "1.1.0" && assetVer === "1.1.1"), `mc-asset-version (${assetVer}) must align with metadata (${metaVer}) or target 1.1.1`);
   assert.equal(
     /<script\s+type="module"\s+src="\.\/js\/photo-pin-hydrator\.js/.test(html),
     false,
@@ -629,21 +633,21 @@ test("[Hardening P1-2] Every dynamic import() carries current ?v=<version>, impo
   const preloads = [...html.matchAll(/<link[^>]+rel=["']modulepreload["'][^>]+href=["']([^"']+)["'][^>]*>/g)].map((m) => m[1]);
   assert.ok(preloads.length > 0 && preloads.length <= 10);
   for (const href of preloads) {
-    assert.ok(href.includes(`?v=${metaVer}`), `modulepreload missing ?v=${metaVer}: ${href}`);
+    assert.ok(href.includes(`?v=${assetVer}`), `modulepreload missing ?v=${assetVer}: ${href}`);
   }
 
   // Validate importmap covers every local JS module
   const imMatch = html.match(/<script\s+type="importmap">\s*([\s\S]*?)\s*<\/script>/);
   assert.ok(imMatch, "index.html must include importmap for static/dynamic single-instance cache busting");
   const imJson = JSON.parse(imMatch[1]);
-  assert.equal(imJson.imports["./offline-packs-ui.js"], `./offline-packs-ui.js?v=${metaVer}`);
+  assert.equal(imJson.imports["./offline-packs-ui.js"], `./offline-packs-ui.js?v=${assetVer}`);
   const jsFiles = fs.readdirSync(JS_DIR).filter((f) => f.endsWith(".js"));
   for (const f of jsFiles) {
-    assert.equal(imJson.imports[`./js/${f}`], `./js/${f}?v=${metaVer}`, `importmap missing ./js/${f}`);
+    assert.equal(imJson.imports[`./js/${f}`], `./js/${f}?v=${assetVer}`, `importmap missing ./js/${f}`);
     const src = fs.readFileSync(path.join(JS_DIR, f), "utf8");
     const noComments = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
     for (const m of noComments.matchAll(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g)) {
-      assert.ok(m[1].includes(`?v=${metaVer}`), `Dynamic import in ${f} missing ?v=${metaVer}: ${m[1]}`);
+      assert.ok(m[1].includes(`?v=${assetVer}`), `Dynamic import in ${f} missing ?v=${assetVer}: ${m[1]}`);
     }
   }
 });

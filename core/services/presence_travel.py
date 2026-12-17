@@ -1497,25 +1497,12 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
 
         async def _run_prewarm() -> None:
             try:
-                places, cur_edges = await asyncio.to_thread(
-                    lambda: (self.storage.list_places(wid), self.storage.list_edges(wid))
-                )
+                places, cur_edges = await asyncio.to_thread(self._load_places_and_edges_sync, wid)
                 old = {edge.edge_id: edge for edge in cur_edges}
                 coordinates = {place.place_id: (place.lat, place.lng) for place in places}
 
                 def fill_if_current(updated: TransitEdge) -> None:
-                    if self._stopped or not self.routing_engine.enable_online_routing:
-                        return
-                    with self.storage.transaction():
-                        current = next((edge for edge in self.storage.list_edges(wid) if edge.edge_id == updated.edge_id), None)
-                        if not current or current != old.get(updated.edge_id):
-                            return
-                        for pid in (current.from_place_id, current.to_place_id):
-                            place = self.storage.get_place(wid, pid)
-                            if not place or coordinates.get(pid) != (place.lat, place.lng):
-                                return
-                        if not self._stopped and self.routing_engine.enable_online_routing:
-                            self.storage.upsert_edge(updated)
+                    self._persist_prewarmed_edge_sync(wid, old, coordinates, updated)
 
                 async with asyncio.timeout(30):
                     await self.routing_engine.prewarm_edges_async(
@@ -1528,6 +1515,29 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
         return True
+
+    def _load_places_and_edges_sync(self, world_id: str) -> tuple[list[PlaceNode], list[TransitEdge]]:
+        return self.storage.list_places(world_id), self.storage.list_edges(world_id)
+
+    def _persist_prewarmed_edge_sync(
+        self,
+        wid: str,
+        old: Mapping[str, TransitEdge],
+        coordinates: Mapping[str, tuple[float, float]],
+        updated: TransitEdge,
+    ) -> None:
+        if self._stopped or not self.routing_engine.enable_online_routing:
+            return
+        with self.storage.transaction():
+            current = next((edge for edge in self.storage.list_edges(wid) if edge.edge_id == updated.edge_id), None)
+            if not current or current != old.get(updated.edge_id):
+                return
+            for pid in (current.from_place_id, current.to_place_id):
+                place = self.storage.get_place(wid, pid)
+                if not place or coordinates.get(pid) != (place.lat, place.lng):
+                    return
+            if not self._stopped and self.routing_engine.enable_online_routing:
+                self.storage.upsert_edge(updated)
 
     def _schedule_host_presence_notify(self, **event: Any) -> None:
         cb = self._presence_notify_fn

@@ -10,6 +10,15 @@
  *   Layer 6 (settings) : 全部设置项（单一真相源注册表 — 100% 覆盖设置弹窗，零死链！）
  */
 
+import {
+  HOST_SCHEMA_SETTINGS_CATALOG,
+  LOCAL_REGISTRY_SCHEMA_KEYS,
+  mergeRemoteSettingsCatalog,
+  resolveSettingByConfigPath,
+} from "./settings-schema-catalog.js";
+
+export { HOST_SCHEMA_SETTINGS_CATALOG, LOCAL_REGISTRY_SCHEMA_KEYS, resolveSettingByConfigPath };
+
 export const SEARCH_LAYERS = Object.freeze([
   { id: "all", label: "全部", icon: "✦" },
   { id: "view", label: "地图与视角", icon: "🗺️" },
@@ -592,13 +601,16 @@ export function scoreSearchItem(item, rawQuery) {
   const title = normText(item.title);
   const sub = normText(item.subtitle);
   const kwText = normText((item.keywords || []).join(" "));
-  const combined = `${title} ${sub} ${kwText}`;
+  const schemaKey = normText(item.schemaKey);
+  const schemaLeaf = schemaKey.includes(".") ? schemaKey.split(".").pop() : schemaKey;
+  const combined = `${title} ${sub} ${kwText} ${schemaKey}`;
   const pyTitle = item._pyTitle || (item._pyTitle = toPinyinMeta(title));
   const pyKw = item._pyKw || (item._pyKw = toPinyinMeta(`${title} ${kwText}`));
 
   let totalScore = 0;
   for (const term of terms) {
     let best = 0;
+    if (schemaKey && (schemaKey === term || schemaLeaf === term)) best = Math.max(best, 118);
     if (title === term) best = Math.max(best, 120);
     else if (title.startsWith(term)) best = Math.max(best, 96);
     else if (title.includes(term)) best = Math.max(best, 80);
@@ -656,7 +668,7 @@ export function scoreSearchItem(item, rawQuery) {
 /**
  * 依据当前实时状态构建完整 6 层全局搜索条目集合。
  */
-export function buildAllSixLayerItems(state = {}) {
+export function buildAllSixLayerItems(state = {}, opts = {}) {
   const items = [];
   const snap = state?.scene_snapshot || {};
   const places = Array.isArray(state?.places) ? state.places : [];
@@ -838,16 +850,24 @@ export function buildAllSixLayerItems(state = {}) {
   ];
   for (const cmd of workshopCommands) items.push({ ...cmd, layer: "workshop" });
 
-  // ==================== Layer 6: 全部设置项（单一真相源） ====================
+  // ==================== Layer 6: 全部设置项（100% 覆盖 _conf_schema.json + 设置弹窗） ====================
+  const seenSchemaKeys = new Set();
   for (const s of SETTINGS_SEARCH_REGISTRY) {
+    const schemaKey = s.schemaKey || LOCAL_REGISTRY_SCHEMA_KEYS[s.id] || "";
+    const schemaLeaf = schemaKey.includes(".") ? schemaKey.split(".").pop() : schemaKey;
+    if (schemaKey) seenSchemaKeys.add(schemaKey);
+    const kws = Array.isArray(s.keywords) ? [...s.keywords] : [];
+    if (schemaKey && !kws.includes(schemaKey)) kws.push(schemaKey);
+    if (schemaLeaf && !kws.includes(schemaLeaf)) kws.push(schemaLeaf);
     items.push({
       id: s.id,
       layer: "settings",
       icon: s.icon || "⚙️",
       title: s.title,
       subtitle: s.subtitle,
-      keywords: s.keywords,
+      keywords: kws,
       targetId: s.targetId,
+      ...(schemaKey ? { schemaKey } : {}),
       action: s.action || {
         type: "open_setting",
         targetId: s.targetId,
@@ -855,6 +875,30 @@ export function buildAllSixLayerItems(state = {}) {
         ...(s.expandOfflinePanel ? { expandOfflinePanel: true } : {}),
       },
     });
+  }
+  for (const h of HOST_SCHEMA_SETTINGS_CATALOG) {
+    if (!h?.schemaKey || seenSchemaKeys.has(h.schemaKey)) continue;
+    seenSchemaKeys.add(h.schemaKey);
+    items.push({
+      id: h.id,
+      layer: "settings",
+      icon: h.icon || "⚙️",
+      title: h.title,
+      subtitle: `${h.subtitle}（插件配置 · ${h.groupLabel}）`,
+      keywords: h.keywords,
+      schemaKey: h.schemaKey,
+      hostConfigOnly: !h.action,
+      action: h.action || {
+        type: "open_host_config",
+        schemaKey: h.schemaKey,
+        groupLabel: h.groupLabel,
+        title: h.title,
+      },
+    });
+  }
+  const remoteCatalog = opts?.remoteSettingsCatalog || state?.settings_search_catalog || [];
+  for (const r of mergeRemoteSettingsCatalog(remoteCatalog, seenSchemaKeys)) {
+    items.push(r);
   }
 
   return items;

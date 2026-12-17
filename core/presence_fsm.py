@@ -422,7 +422,8 @@ def build_distance_arc(
     transit: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute geodesic distance arc and timezone diff label (supports live phone GPS)."""
-    dist_km = int(round(haversine_km(user_lat, user_lng, current_lat, current_lng)))
+    coords_configured = bool(abs(float(user_lat)) > 1e-6 or abs(float(user_lng)) > 1e-6)
+    dist_km: int | None = int(round(haversine_km(user_lat, user_lng, current_lat, current_lng))) if coords_configured else None
     tz_mode = "role_city" if str(role_timezone_mode or "").strip().lower() == "role_city" else "follow_user"
     is_commuting = isinstance(transit, Mapping) and bool(
         transit.get("to_place_id") or transit.get("to_place_name") or transit.get("mode")
@@ -465,7 +466,10 @@ def build_distance_arc(
     compact_origin = (user_city or "").strip() or display_origin
     if len(compact_origin) > 10:
         compact_origin = compact_origin[:10].rstrip()
-    if dist_km <= 3 and same_city:
+    if dist_km is None:
+        label = f"{display_origin} ↔ {target_city} · {tz_part}"
+        compact_label = f"{compact_origin} ↔ {target_city} · {tz_part}"
+    elif dist_km <= 3 and same_city:
         label = f"{display_origin} · 同城相伴 · {tz_part}"
         compact_label = f"{compact_origin} · 同城相伴 · {tz_part}"
     else:
@@ -477,6 +481,7 @@ def build_distance_arc(
         "user_label": display_origin,
         "user_lat": round(float(user_lat), 6),
         "user_lng": round(float(user_lng), 6),
+        "coords_configured": coords_configured,
         "target_city": target_city,
         "target_lat": round(float(current_lat), 6),
         "target_lng": round(float(current_lng), 6),
@@ -630,8 +635,8 @@ def build_scene_snapshot(
             }
         distance_arc = build_distance_arc(
             user_city=str(user_home.get("city") or "你的城市"),
-            user_lat=float(user_home.get("lat", 31.2304)),
-            user_lng=float(user_home.get("lng", 121.4737)),
+            user_lat=float(user_home.get("lat") or 0.0),
+            user_lng=float(user_home.get("lng") or 0.0),
             user_timezone=str(user_home.get("timezone") or "Asia/Shanghai"),
             target_place=place,
             current_lat=lat,

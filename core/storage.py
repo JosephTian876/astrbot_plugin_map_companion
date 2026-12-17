@@ -45,6 +45,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .config_defaults import DEFAULT_TILE_CACHE_MAX_MB
 from . import diagnostics
 from .photo_autonomy import clean_photo_metadata
 from .world_models import (
@@ -873,7 +874,7 @@ class MapStorage:
         self,
         db_path: str | Path,
         *,
-        tile_cache_max_mb: int = 256,
+        tile_cache_max_mb: int = DEFAULT_TILE_CACHE_MAX_MB,
         cache_db_path: str | Path | None = None,
     ) -> None:
         """Open the durable DB at ``db_path``.
@@ -1075,7 +1076,7 @@ class MapStorage:
         cls,
         data_dir: str | Path,
         *,
-        tile_cache_max_mb: int = 256,
+        tile_cache_max_mb: int = DEFAULT_TILE_CACHE_MAX_MB,
     ) -> MapStorage:
         """Open the durable/disposable split layout under ``data_dir``.
 

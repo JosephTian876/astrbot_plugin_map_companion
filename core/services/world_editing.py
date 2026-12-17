@@ -101,30 +101,36 @@ class WorldEditingMixin(MapServiceBase):
             })
             return {**result, "target": "indoor", "updated_count": len(anchor_map)}
 
-        _, world, presence, current_place = await asyncio.to_thread(
-            self.resolve_active_context, payload.get("role_id"), payload.get("world_id")
+        def _save_vector_anchors_sync() -> tuple[World, PresenceState, PlaceNode, list[PlaceNode], int]:
+            with self.storage.transaction():
+                _, world, presence, current_place = self.resolve_active_context(
+                    payload.get("role_id"), payload.get("world_id")
+                )
+                places = self.storage.list_places(world.world_id)
+                updated_places: list[PlaceNode] = []
+                changed_count = 0
+                vector_anchors: dict[str, list[float]] = dict(
+                    world.vector_map.get("anchors") if isinstance(world.vector_map.get("anchors"), Mapping) else {}
+                )
+                for place in places:
+                    if place.place_id in anchor_map:
+                        cx, cy = anchor_map[place.place_id]
+                        p_new = replace(place, canvas_x=cx, canvas_y=cy)
+                        self.storage.upsert_place(p_new)
+                        updated_places.append(p_new)
+                        vector_anchors[place.place_id] = [cx, cy]
+                        changed_count += 1
+                    else:
+                        updated_places.append(place)
+                vec_map = dict(world.vector_map or {})
+                vec_map["anchors"] = vector_anchors
+                updated_world = replace(world, vector_map=vec_map)
+                self.storage.upsert_world(updated_world)
+                return updated_world, presence, current_place, updated_places, changed_count
+
+        updated_world, presence, current_place, updated_places, changed_count = await asyncio.to_thread(
+            _save_vector_anchors_sync
         )
-        # target == "vector"
-        places = self.storage.list_places(world.world_id)
-        updated_places: list[PlaceNode] = []
-        changed_count = 0
-        vector_anchors: dict[str, list[float]] = dict(
-            world.vector_map.get("anchors") if isinstance(world.vector_map.get("anchors"), Mapping) else {}
-        )
-        for place in places:
-            if place.place_id in anchor_map:
-                cx, cy = anchor_map[place.place_id]
-                p_new = replace(place, canvas_x=cx, canvas_y=cy)
-                self.storage.upsert_place(p_new)
-                updated_places.append(p_new)
-                vector_anchors[place.place_id] = [cx, cy]
-                changed_count += 1
-            else:
-                updated_places.append(place)
-        vec_map = dict(world.vector_map or {})
-        vec_map["anchors"] = vector_anchors
-        updated_world = replace(world, vector_map=vec_map)
-        self.storage.upsert_world(updated_world)
         snap = await self._build_snapshot_async(world=updated_world, presence=presence, place=current_place)
         self._schedule_broadcast(
             "scene_update",
@@ -282,8 +288,11 @@ class WorldEditingMixin(MapServiceBase):
         clean_name = (name or "").strip()
         if not clean_name:
             raise ValueError("地标名称不能为空。")
-        _, world, presence, current_place = self.resolve_active_context(world_id=world_id)
-        existing_places = self.storage.list_places(world.world_id)
+        def _load_landmark_context_sync() -> tuple[World, PresenceState, PlaceNode, list[PlaceNode]]:
+            _, w, pres, cur = self.resolve_active_context(world_id=world_id)
+            return w, pres, cur, self.storage.list_places(w.world_id)
+
+        world, presence, current_place, existing_places = await asyncio.to_thread(_load_landmark_context_sync)
 
         eff_city = (city or "").strip() or current_place.city or (
             (world.default_city or {}).get("name") if isinstance(world.default_city, Mapping) else ""
@@ -343,10 +352,7 @@ class WorldEditingMixin(MapServiceBase):
             backdrop_key=cat_clean if cat_clean in ("cafe", "park", "bookstore", "airport") else "landmark",
             summary=(description or "").strip() or f"新增地标 · {clean_name}",
         )
-        self.storage.upsert_place(place)
-
-        # Auto-connect to nearest existing place
-        edge_dict = None
+        edge: TransitEdge | None = None
         if existing_places:
             nearest = min(
                 existing_places,
@@ -365,8 +371,15 @@ class WorldEditingMixin(MapServiceBase):
                 duration_min=dur,
                 distance_km=round(dist_km, 2),
             )
-            self.storage.upsert_edge(edge)
-            edge_dict = edge.to_dict()
+
+        def _persist_landmark_sync() -> None:
+            with self.storage.transaction():
+                self.storage.upsert_place(place)
+                if edge is not None:
+                    self.storage.upsert_edge(edge)
+
+        await asyncio.to_thread(_persist_landmark_sync)
+        edge_dict = edge.to_dict() if edge is not None else None
 
         snap = await self._build_snapshot_async(world=world, presence=presence, place=current_place)
         self._schedule_broadcast(

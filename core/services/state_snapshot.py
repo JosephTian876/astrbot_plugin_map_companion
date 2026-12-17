@@ -313,6 +313,8 @@ class StateSnapshotMixin(MapServiceBase):
             place_name=place.name,
             place_id=place.place_id,
             place_timezone=place.timezone,
+            place_lat=place.lat,
+            place_lng=place.lng,
             home_city=home_city_name,
             is_home_city=is_home_city,
             tz_name=eff_tz,

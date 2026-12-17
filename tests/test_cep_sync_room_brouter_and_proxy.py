@@ -602,8 +602,13 @@ def test_host_weather_freshness_and_city_fallback() -> None:
     )
     assert w_tz is not None and w_tz.temperature_c == -3.0
 
-    # Expired (>15 min) -> None (falls back to Open-Meteo)
-    stale = {**fresh_zurich, "observed_at": (now - timedelta(minutes=22)).isoformat()}
+    # 22 min old host weather is STILL valid within 90 min host window (no premature fallback to MD5 fake snow!)
+    still_valid = {**fresh_zurich, "observed_at": (now - timedelta(minutes=22)).isoformat()}
+    w_22 = weather_info_from_host_snapshot(still_valid, place_city="苏黎世", tz_name="Asia/Shanghai", now_utc=now)
+    assert w_22 is not None and w_22.temperature_c == -3.0
+
+    # Expired (>90 min) -> None (falls back to Open-Meteo)
+    stale = {**fresh_zurich, "observed_at": (now - timedelta(minutes=95)).isoformat()}
     assert weather_info_from_host_snapshot(stale, place_city="苏黎世", tz_name="Asia/Shanghai", now_utc=now) is None
 
     # City mismatch (Zurich weather when visiting Geneva) -> None (falls back to Open-Meteo)

@@ -17,6 +17,7 @@ import json
 import mimetypes
 import re
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -32,6 +33,7 @@ from .http_core import (
     empty,
     err,
     file_result,
+    internal_error,
     json_result,
     ok,
     ok_envelope,
@@ -146,8 +148,52 @@ class _ViewVersion(NamedTuple):
     context: tuple[Any, ...]
 
 
-_STATE_ETAG_CACHE: dict[tuple[Any, ...], tuple[_ViewVersion, str, float]] = {}
-_STATIC_GZIP_CACHE: dict[tuple[str, int, int], bytes] = {}
+_STATE_ETAG_CACHE_MAX_ENTRIES = 128
+_STATIC_GZIP_CACHE_MAX_ENTRIES = 128
+_STATIC_GZIP_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_STATE_ETAG_CACHE: OrderedDict[tuple[Any, ...], tuple[_ViewVersion, str, float]] = OrderedDict()
+_STATIC_GZIP_CACHE: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+_STATIC_GZIP_CACHE_BYTES: int = 0
+
+
+def _etag_cache_get(key: tuple[Any, ...]) -> tuple[_ViewVersion, str, float] | None:
+    hit = _STATE_ETAG_CACHE.get(key)
+    if hit is not None:
+        _STATE_ETAG_CACHE.move_to_end(key)
+    return hit
+
+
+def _etag_cache_put(key: tuple[Any, ...], value: tuple[_ViewVersion, str, float]) -> None:
+    _STATE_ETAG_CACHE[key] = value
+    _STATE_ETAG_CACHE.move_to_end(key)
+    while len(_STATE_ETAG_CACHE) > _STATE_ETAG_CACHE_MAX_ENTRIES:
+        _STATE_ETAG_CACHE.popitem(last=False)
+
+
+def _static_gzip_cache_get(key: tuple[str, int, int]) -> bytes | None:
+    hit = _STATIC_GZIP_CACHE.get(key)
+    if hit is not None:
+        _STATIC_GZIP_CACHE.move_to_end(key)
+    return hit
+
+
+def _static_gzip_cache_put(key: tuple[str, int, int], data: bytes) -> None:
+    global _STATIC_GZIP_CACHE_BYTES
+    size = len(data)
+    if size > _STATIC_GZIP_CACHE_MAX_BYTES:
+        return
+    prev = _STATIC_GZIP_CACHE.pop(key, None)
+    if prev is not None:
+        _STATIC_GZIP_CACHE_BYTES = max(0, _STATIC_GZIP_CACHE_BYTES - len(prev))
+    _STATIC_GZIP_CACHE[key] = data
+    _STATIC_GZIP_CACHE.move_to_end(key)
+    _STATIC_GZIP_CACHE_BYTES += size
+    while (
+        len(_STATIC_GZIP_CACHE) > _STATIC_GZIP_CACHE_MAX_ENTRIES
+        or _STATIC_GZIP_CACHE_BYTES > _STATIC_GZIP_CACHE_MAX_BYTES
+    ) and _STATIC_GZIP_CACHE:
+        _, evicted = _STATIC_GZIP_CACHE.popitem(last=False)
+        _STATIC_GZIP_CACHE_BYTES = max(0, _STATIC_GZIP_CACHE_BYTES - len(evicted))
 _IMMUTABLE_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
 _COMPRESSIBLE_STATIC_EXTS: frozenset[str] = frozenset({".html", ".js", ".mjs", ".css", ".json", ".svg"})
 _VERSIONABLE_STATIC_EXTS: frozenset[str] = frozenset(
@@ -235,8 +281,6 @@ async def _encode_cached_json(
     raw = await asyncio.to_thread(_json_bytes, envelope)
     digest = hashlib.sha256(repr(rev_sig[:4]).encode() + raw).hexdigest()[:20]
     etag = f'"mc-{endpoint}-r{rev_num}-{digest}"'
-    if len(_STATE_ETAG_CACHE) >= 128:
-        _STATE_ETAG_CACHE.clear()
     lifetime = 15.0
     snap = data.get("scene_snapshot") or data.get("snapshot") or {}
     for weather in (snap.get("weather"), snap.get("user_weather")):
@@ -250,7 +294,7 @@ async def _encode_cached_json(
         _STATE_ETAG_CACHE.pop(cache_key, None)
         lifetime = 0.0
     else:
-        _STATE_ETAG_CACHE[cache_key] = (rev_sig, etag, time.monotonic() + lifetime)
+        _etag_cache_put(cache_key, (rev_sig, etag, time.monotonic() + lifetime))
     base_headers: dict[str, str] = {
         "ETag": etag,
         "Cache-Control": "no-cache",
@@ -298,7 +342,7 @@ async def _read_view(ctx: RouterContext, req: NeutralRequest, endpoint: str) -> 
         rev, initial = await version()
         if not initial.owner:
             return err("窗口授权已失效，请重新连接。", 403, strict=True)
-        cached = _STATE_ETAG_CACHE.get(cache_key)
+        cached = _etag_cache_get(cache_key)
         if cached and cached[0] == initial and time.monotonic() < cached[2] and req.if_none_match(cached[1]):
             return empty(304, headers={"ETag": cached[1], "Cache-Control": "no-cache", "Vary": "Accept-Encoding"})
         refresh_required = False
@@ -479,7 +523,7 @@ async def scene(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             )
         )
     except Exception as exc:
-        return err(str(exc), 500)
+        return internal_error("route:scene", exc, "读取此刻场景失败，请稍后重试。")
 
 
 @route_handler("companion_text_summary")
@@ -494,7 +538,7 @@ async def companion_text_summary(ctx: RouterContext, req: NeutralRequest) -> Htt
             )
         )
     except Exception as exc:
-        return err(f"生成纯文字陪伴摘要失败：{exc}", 500)
+        return internal_error("route:companion_text_summary", exc, "生成纯文字陪伴摘要失败，请稍后重试。")
 
 
 @route_handler("scene_memories")
@@ -521,6 +565,85 @@ async def scene_memories(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         return err("目标地点已变更，请刷新后重新选择。", 400)
     except Exception:
         return err("暂时无法读取地点记忆，请稍后重试。", 503)
+
+
+_SCHEMA_SEARCH_CACHE: tuple[str, int, dict[str, Any]] | None = None
+
+
+def _build_settings_search_catalog(schema_path: Path) -> dict[str, Any]:
+    """Build a secret-free, value-free global settings search catalog directly from ``_conf_schema.json``."""
+    global _SCHEMA_SEARCH_CACHE
+    try:
+        st = schema_path.stat()
+        cache_key = (str(schema_path), int(st.st_mtime_ns))
+    except OSError:
+        return {"plugin_id": "astrbot_plugin_map_companion", "config_view": "陪伴地图", "sections": [], "entries": [], "count": 0}
+    if _SCHEMA_SEARCH_CACHE is not None and _SCHEMA_SEARCH_CACHE[:2] == cache_key:
+        return _SCHEMA_SEARCH_CACHE[2]
+
+    raw = json.loads(schema_path.read_text(encoding="utf-8"))
+    sections: list[dict[str, Any]] = []
+    entries: list[dict[str, Any]] = []
+    for sec_key, sec_meta in raw.items():
+        if not isinstance(sec_meta, dict) or sec_meta.get("type") != "object":
+            continue
+        sec_title = str(sec_meta.get("description") or sec_key)
+        sec_view = str(sec_meta.get("config_view") or "陪伴地图")
+        sections.append({
+            "key": sec_key,
+            "title": sec_title,
+            "hint": str(sec_meta.get("hint") or ""),
+            "config_view": sec_view,
+        })
+        items = sec_meta.get("items")
+        if not isinstance(items, dict):
+            continue
+        for leaf_key, meta in items.items():
+            if not isinstance(meta, dict):
+                continue
+            schema_key = f"{sec_key}.{leaf_key}"
+            aliases = [
+                str(a).strip()
+                for a in (meta.get("search_aliases") or [])
+                if isinstance(a, str) and a.strip()
+            ]
+            entries.append({
+                "section": sec_key,
+                "section_title": sec_title,
+                "key": leaf_key,
+                "schema_key": schema_key,
+                "path": schema_key,
+                "description": str(meta.get("description") or leaf_key),
+                "hint": str(meta.get("hint") or ""),
+                "type": str(meta.get("type") or "string"),
+                "options": list(meta.get("options") or []),
+                "labels": [str(lb) for lb in (meta.get("labels") or [])],
+                "config_view": str(meta.get("config_view") or sec_view),
+                "deep_link": f"?config_path={schema_key}",
+                "search_aliases": aliases,
+            })
+    catalog = {
+        "plugin_id": "astrbot_plugin_map_companion",
+        "config_view": "陪伴地图",
+        "sections": sections,
+        "entries": entries,
+        "count": len(entries),
+    }
+    _SCHEMA_SEARCH_CACHE = (cache_key[0], cache_key[1], catalog)
+    return catalog
+
+
+@route_handler("settings_search_catalog")
+async def settings_search_catalog(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    """Return full schema-derived settings search catalog (declarations & aliases only, zero secrets/values)."""
+    plugin_root = Path(getattr(ctx.service, "plugin_root", Path(__file__).resolve().parent.parent))
+    schema_path = plugin_root / "_conf_schema.json"
+    try:
+        catalog = await asyncio.to_thread(_build_settings_search_catalog, schema_path)
+        return ok(catalog)
+    except Exception as exc:
+        diagnostics.logger.warning("Settings search catalog unavailable: %s", type(exc).__name__)
+        return err("设置搜索索引暂时不可用，请稍后重试。", 500)
 
 
 @route_handler("companion_sync")
@@ -1223,7 +1346,7 @@ async def performance_tuning_get(ctx: RouterContext, req: NeutralRequest) -> Htt
     try:
         return ok(await asyncio.to_thread(ctx.service.get_performance_tuning, client_hardware=_client_hw_from_query(req)))
     except Exception as exc:
-        return err(f"读取性能调优配置失败：{exc}", 500)
+        return internal_error("route:performance_tuning_get", exc, "读取性能调优配置失败，请稍后重试。")
 
 
 @route_handler("performance_tuning_update")
@@ -1237,7 +1360,7 @@ async def performance_tuning_update(ctx: RouterContext, req: NeutralRequest) -> 
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
-        return err(f"保存性能调优配置失败：{exc}", 500)
+        return internal_error("route:performance_tuning_update", exc, "保存性能调优配置失败，请稍后重试。")
 
 
 @route_handler("performance_tuning_reset")
@@ -1255,7 +1378,7 @@ async def performance_tuning_reset(ctx: RouterContext, req: NeutralRequest) -> H
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
-        return err(f"恢复性能默认配置失败：{exc}", 500)
+        return internal_error("route:performance_tuning_reset", exc, "恢复性能默认配置失败，请稍后重试。")
 
 
 @route_handler("packs_list")
@@ -1263,7 +1386,7 @@ async def packs_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         return ok(await asyncio.to_thread(ctx.service.list_expansion_packs))
     except Exception as exc:
-        return err(f"读取拓展包目录失败：{exc}", 500)
+        return internal_error("route:packs_list", exc, "读取拓展包目录失败，请稍后重试。")
 
 
 @route_handler("packs_capabilities")
@@ -1271,7 +1394,7 @@ async def packs_capabilities(ctx: RouterContext, req: NeutralRequest) -> HttpRes
     try:
         return ok(await asyncio.to_thread(ctx.service.get_expansion_capabilities))
     except Exception as exc:
-        return err(f"读取拓展包能力状态失败：{exc}", 500)
+        return internal_error("route:packs_capabilities", exc, "读取拓展包能力状态失败，请稍后重试。")
 
 
 @route_handler("packs_download")
@@ -1400,7 +1523,7 @@ async def packs_file_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     except FileNotFoundError as exc:
         return err(str(exc), 404)
     except Exception as exc:
-        return err(f"读取拓展包文件失败：{exc}", 500)
+        return internal_error("route:packs_file_get", exc, "读取拓展包文件失败，请稍后重试。")
 
 
 # --------------------------------------------------------------- Quick Tunnel
@@ -1482,13 +1605,11 @@ async def static_file(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         st = candidate.stat()
         if 1024 <= st.st_size <= 2_500_000:
             gz_key = (str(candidate), st.st_size, int(st.st_mtime_ns))
-            gz_bytes = _STATIC_GZIP_CACHE.get(gz_key)
+            gz_bytes = _static_gzip_cache_get(gz_key)
             if gz_bytes is None:
                 raw_bytes = await asyncio.to_thread(candidate.read_bytes)
                 gz_bytes = await asyncio.to_thread(gzip.compress, raw_bytes, 6)
-                if len(_STATIC_GZIP_CACHE) >= 128:
-                    _STATIC_GZIP_CACHE.clear()
-                _STATIC_GZIP_CACHE[gz_key] = gz_bytes
+                _static_gzip_cache_put(gz_key, gz_bytes)
             headers["Content-Encoding"] = "gzip"
             return binary(gz_bytes, ctype or "application/octet-stream", headers=headers)
     if ctype:

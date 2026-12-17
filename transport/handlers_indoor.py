@@ -24,6 +24,7 @@ from .http_core import (
     empty,
     err,
     file_result,
+    internal_error,
     json_result,
     ok,
     route_handler,
@@ -104,7 +105,7 @@ async def h_vision_snapshot(ctx: RouterContext, req: NeutralRequest) -> HttpResu
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
-        return err(f"缓存实时画面快照失败：{exc}", 500)
+        return internal_error("route:vision_snapshot", exc, "缓存实时画面快照失败，请稍后重试。")
 
 
 # --------------------------------------------------------------------------- Co-build (indoor)
@@ -130,7 +131,7 @@ async def h_indoor_cobuild(ctx: RouterContext, req: NeutralRequest) -> HttpResul
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
-        return err(f"原子共创房间失败：{exc}", 500)
+        return internal_error("route:indoor_cobuild", exc, "原子共创房间失败，请稍后重试。")
 
 
 # --------------------------------------------------------------------------- Proposals / history / blueprints
@@ -176,7 +177,7 @@ async def h_indoor_proposal_decide(ctx: RouterContext, req: NeutralRequest) -> H
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
-        return err(str(exc), 500)
+        return internal_error("route:indoor_proposal_decide", exc, "处理装修提案失败，请稍后重试。")
 
 
 @route_handler("indoor_proposal_decide_post")
@@ -190,7 +191,7 @@ async def h_indoor_proposal_decide_post(ctx: RouterContext, req: NeutralRequest)
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
-        return err(str(exc), 500)
+        return internal_error("route:indoor_proposal_decide_post", exc, "处理装修提案失败，请稍后重试。")
 
 
 def _limit(req: NeutralRequest, default: int) -> int:
@@ -240,7 +241,7 @@ async def h_indoor_history_restore(ctx: RouterContext, req: NeutralRequest) -> H
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
-        return err(str(exc), 500)
+        return internal_error("route:indoor_history_restore", exc, "恢复装修历史失败，请稍后重试。")
 
 
 @route_handler("indoor_history_restore_post")
@@ -262,7 +263,7 @@ async def h_indoor_history_restore_post(ctx: RouterContext, req: NeutralRequest)
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
-        return err(str(exc), 500)
+        return internal_error("route:indoor_history_restore_post", exc, "恢复装修历史失败，请稍后重试。")
 
 
 @route_handler("indoor_blueprint_export")
@@ -307,7 +308,7 @@ async def h_offline_packs_list(ctx: RouterContext, req: NeutralRequest) -> HttpR
             )
         )
     except Exception as exc:
-        return err(str(exc), 500)
+        return internal_error("route:offline_packs_list", exc, "读取离线地图包状态失败，请稍后重试。")
 
 
 @route_handler("offline_cities_search")
@@ -339,7 +340,7 @@ async def h_offline_packs_download(ctx: RouterContext, req: NeutralRequest) -> H
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
-        return err(f"启动离线包下载失败：{exc}", 500)
+        return internal_error("route:offline_packs_download", exc, "启动离线包下载失败，请稍后重试。")
 
 
 @route_handler("offline_packs_copy_without_routes")
@@ -426,7 +427,7 @@ async def h_offline_settings(ctx: RouterContext, req: NeutralRequest) -> HttpRes
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
-        return err(str(exc), 500)
+        return internal_error("route:offline_packs_settings", exc, "保存离线地图设置失败，请稍后重试。")
 
 
 @route_handler("offline_natural_earth")
@@ -475,7 +476,7 @@ async def h_offline_tile(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             return binary(b"", "application/x-protobuf", 204, headers={"Cache-Control": "no-store"})
         return empty(204, headers={"Cache-Control": "no-store"})
     except Exception as exc:
-        return err(f"Offline tile read failed: {exc}", 500)
+        return internal_error("route:offline_tile", exc, "读取离线瓦片失败，请稍后重试。")
 
 
 @route_handler("offline_tile_b64")
@@ -497,7 +498,7 @@ async def h_offline_tile_b64(ctx: RouterContext, req: NeutralRequest) -> HttpRes
     except FileNotFoundError:
         return ok({"empty": True, "content_type": "application/x-protobuf", "base64": ""})
     except Exception as exc:
-        return err(str(exc), 500)
+        return internal_error("route:offline_tile_b64", exc, "读取离线瓦片失败，请稍后重试。")
 
 
 @route_handler("offline_dem_tile")
@@ -511,7 +512,7 @@ async def h_offline_dem_tile(ctx: RouterContext, req: NeutralRequest) -> HttpRes
     except Exception as exc:
         if not req.is_dashboard:
             raise  # legacy standalone did not catch lookup failures
-        return err(str(exc), 500)
+        return internal_error("route:offline_dem_tile", exc, "读取离线地形瓦片失败，请稍后重试。")
     if hit is None:
         if req.is_dashboard:
             return binary(b"", "image/png", 204, headers={"Cache-Control": "no-store"})
@@ -531,7 +532,7 @@ async def h_offline_dem_tile_b64(ctx: RouterContext, req: NeutralRequest) -> Htt
     except Exception as exc:
         if not req.is_dashboard:
             raise  # legacy standalone did not catch lookup failures
-        return err(str(exc), 500)
+        return internal_error("route:offline_dem_tile_b64", exc, "读取离线地形瓦片失败，请稍后重试。")
     if hit is None:
         return ok({"empty": True, "content_type": "image/png", "base64": ""})
     payload, ctype = hit
@@ -550,7 +551,7 @@ async def h_offline_pmtiles(ctx: RouterContext, req: NeutralRequest) -> HttpResu
     except Exception as exc:
         if not req.is_dashboard:
             raise  # legacy standalone did not catch other failures
-        return err(str(exc), 500)
+        return internal_error("route:offline_pmtiles", exc, "读取离线地图包文件失败，请稍后重试。")
 
     st = fpath.stat()
     file_size = st.st_size

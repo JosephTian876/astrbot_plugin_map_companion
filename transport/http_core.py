@@ -30,6 +30,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+try:
+    from ..core import diagnostics
+except ImportError:  # pragma: no cover - flat sys.path layout
+    from core import diagnostics
+
 PLUGIN_NAME = "astrbot_plugin_map_companion"
 STANDALONE = "standalone"
 DASHBOARD = "dashboard"
@@ -72,6 +77,19 @@ def ok(data: Any) -> HttpResult:
 
 def err(message: str, status: int = 400, *, strict: bool = False, headers: dict[str, str] | None = None) -> HttpResult:
     return HttpResult("json", err_envelope(message), status=status, headers=dict(headers or {}), strict_status=strict)
+
+
+def internal_error(
+    context: str,
+    exc: Exception,
+    message: str = "服务暂时不可用，请稍后重试。",
+    *,
+    status: int = 500,
+    headers: dict[str, str] | None = None,
+) -> HttpResult:
+    """Log detailed failure server-side and return a redacted 500 message (never echo paths/SQL)."""
+    diagnostics.logger.warning("%s failed (%s)", context, type(exc).__name__)
+    return err(message, status, headers=headers)
 
 
 def json_result(
@@ -423,6 +441,9 @@ def body_call(
                 return err(str(exc), value_error_status)
             return err(f"{prefix}{exc}", status)
         except Exception as exc:
+            if status >= 500:
+                safe_msg = f"{prefix}服务暂时不可用，请稍后重试。" if prefix else "操作暂时不可用，请稍后重试。"
+                return internal_error(f"body_call:{method}", exc, safe_msg, status=status)
             return err(f"{prefix}{exc}", status)
 
     _handler.__name__ = f"body_call_{method}"

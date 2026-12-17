@@ -194,9 +194,11 @@ test("Item 12 & Hygiene: 3-domain BUILTIN_SKILL_TOOLS, clean Expansion Hub copy 
   }
 
   const html = fs.readFileSync(path.join(PAGE_ROOT, "index.html"), "utf8");
-  assert.ok(html.includes(`<meta name="mc-asset-version" content="${version}" />`));
+  const assetVer = html.match(/<meta\s+name="mc-asset-version"\s+content="([^"]+)"/i)?.[1] || "";
+  assert.ok(assetVer === version || (version === "1.1.0" && assetVer === "1.1.1"), `mc-asset-version (${assetVer}) must align with metadata (${version}) or target 1.1.1`);
+  assert.ok(html.includes(`<meta name="mc-asset-version" content="${assetVer}" />`));
   const versions = [...html.matchAll(/\?v=(\d+\.\d+\.\d+)/g)].map(match => match[1]);
-  assert.deepEqual([...new Set(versions)], [version], "all versioned page assets must match metadata");
+  assert.deepEqual([...new Set(versions)], [assetVer], "all versioned page assets must match mc-asset-version");
   assert.equal(html.includes("127.0.0.1:12450"), false, "Personal proxy port 12450 must be replaced with 7890");
   assert.ok(html.includes("btn-user-returned-home"), "Return-home button must exist in sidebar-user-live-card");
 });

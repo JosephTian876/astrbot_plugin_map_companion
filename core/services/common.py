@@ -6,7 +6,14 @@ from collections.abc import Mapping
 import re
 from typing import Any
 
-from ..config_defaults import DEFAULT_STANDALONE_PORT, PHOTO_AUTONOMY_CONFIG_DEFAULTS
+from ..config_defaults import (
+    DEFAULT_STANDALONE_PORT,
+    DEFAULT_TILE_CACHE_MAX_MB,
+    DEFAULT_UI_THEME,
+    DEFAULT_USER_HOME_LAT,
+    DEFAULT_USER_HOME_LNG,
+    PHOTO_AUTONOMY_CONFIG_DEFAULTS,
+)
 from ..proxy_config import DEFAULT_PROXY_BYPASS_DOMAINS
 from ..world_models import DEFAULT_ROLE_ID, DEFAULT_ROLE_NAME
 
@@ -142,11 +149,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "render_tier": "auto",
     "commute_realism_level": 1,
     "world_familiarity": "mostly_known",
-    "ui_theme": "dawn",
+    "ui_theme": DEFAULT_UI_THEME,
     "companion_dashboard_url": "",
     "user_home_city": "",
-    "user_home_lat": 31.2304,
-    "user_home_lng": 121.4737,
+    "user_home_lat": DEFAULT_USER_HOME_LAT,
+    "user_home_lng": DEFAULT_USER_HOME_LNG,
     "user_home_timezone": "Asia/Shanghai",
     "owner_user_ids": [],
     "role_timezone_mode": "follow_user",
@@ -176,7 +183,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "standalone_port": DEFAULT_STANDALONE_PORT,
     "enable_quick_tunnel": False,
     "enable_companion_bridge": True,
-    "tile_cache_max_mb": 512,
+    "tile_cache_max_mb": DEFAULT_TILE_CACHE_MAX_MB,
     "lite_performance_mode": False,
     "scene_auto_generate": False,
     "scene_auto_generate_cooldown_minutes": 30,

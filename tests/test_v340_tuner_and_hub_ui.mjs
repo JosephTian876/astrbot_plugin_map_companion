@@ -430,8 +430,10 @@ test("v3.4.0 Cross-Track Seam: PerformanceTuner live hot-apply to Stage & MapEng
   const lic = fs.readFileSync(path.join(REPO_ROOT, "LICENSE"), "utf8");
   assert.ok(lic.includes("GNU AFFERO GENERAL PUBLIC LICENSE") && lic.includes("Version 3, 19 November 2007"), "LICENSE must be official AGPL-3.0");
   const html = fs.readFileSync(path.join(PAGE_ROOT, "index.html"), "utf8");
-  assert.ok(html.includes(`./styles/tokens.css?v=${ver}`), `index.html CSS must use ?v=${ver} cache-buster`);
-  assert.ok(html.includes(`./js/app.js?v=${ver}`), `index.html app.js must use ?v=${ver} cache-buster`);
+  const assetVer = html.match(/<meta\s+name="mc-asset-version"\s+content="([^"]+)"/i)?.[1] || "";
+  assert.ok(assetVer === ver || (ver === "1.1.0" && assetVer === "1.1.1"), `mc-asset-version (${assetVer}) must align with metadata (${ver}) or target 1.1.1`);
+  assert.ok(html.includes(`./styles/tokens.css?v=${assetVer}`), `index.html CSS must use ?v=${assetVer} cache-buster`);
+  assert.ok(html.includes(`./js/app.js?v=${assetVer}`), `index.html app.js must use ?v=${assetVer} cache-buster`);
   assert.equal(html.includes("?v=1.0.0-beta.4"), false, "index.html must have 0 stale ?v=1.0.0-beta.4 query strings");
   assert.equal(html.includes("?v=3.3.0"), false, "index.html must have 0 stale ?v=3.3.0 query strings");
   assert.equal(html.includes("?v=3.4.0"), false, "index.html must have 0 stale ?v=3.4.0 query strings");

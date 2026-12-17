@@ -1137,6 +1137,23 @@ class MapCompanionPlugin(Star):
     _GROUP_GATED_CORE_TOOL_SET: frozenset[str] = frozenset(GROUP_GATED_CORE_TOOLS)
     _GROUP_GATED_AUTHORING_TOOL_SET: frozenset[str] = frozenset(GROUP_GATED_AUTHORING_TOOLS)
 
+    _GROUP_ACTION_ALIASES: dict[str, str] = {
+        "map_move_to_place": "map_move_to_place",
+        "move": "map_move_to_place",
+        "移动": "map_move_to_place",
+        "前往地标": "map_move_to_place",
+        "移动与切换地点": "map_move_to_place",
+        "map_plan_itinerary": "map_plan_itinerary",
+        "plan_itinerary": "map_plan_itinerary",
+        "规划行程": "map_plan_itinerary",
+        "规划日常行程": "map_plan_itinerary",
+        "map_generate_scene_art": "map_generate_scene_art",
+        "generate_scene_art": "map_generate_scene_art",
+        "绘景": "map_generate_scene_art",
+        "绘图": "map_generate_scene_art",
+        "绘制此刻场景": "map_generate_scene_art",
+    }
+
     def _allowed_group_actions(self, event: Any) -> frozenset[str]:
         cfg = self.service.config
         if cfg.get("allow_group_world_mutations") is not True or event is None:
@@ -1152,8 +1169,17 @@ class MapCompanionPlugin(Star):
             return frozenset()
         if group_id not in {str(item).strip() for item in allowed}:
             return frozenset()
+        normalized: set[str] = set()
+        for raw_item in actions:
+            token = str(raw_item or "").strip()
+            if not token:
+                continue
+            head = token.split("（", 1)[0].split("(", 1)[0].strip()
+            canonical = self._GROUP_ACTION_ALIASES.get(token) or self._GROUP_ACTION_ALIASES.get(head)
+            if canonical:
+                normalized.add(canonical)
         return frozenset(name for name in ("map_move_to_place", "map_plan_itinerary", "map_generate_scene_art")
-                         if name in actions and not self.service.is_llm_tool_disabled(name))
+                         if name in normalized and not self.service.is_llm_tool_disabled(name))
 
     def _disabled_tool_message(self, tool_name: str) -> str | None:
         if not getattr(self, "enabled", True) or not self.service.config.get("enabled", True):

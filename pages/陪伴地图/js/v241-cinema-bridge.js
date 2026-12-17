@@ -20,7 +20,7 @@ import { ExpansionHubPage } from "./expansion-hub-page.js";
 function ensureExpansionTunerStylesheet() {
   if (typeof document === "undefined") return;
   if (document.getElementById("mc-v340-expansion-tuner-css")) return;
-  const assetVer = document.querySelector?.('meta[name="mc-asset-version"]')?.content || "1.1.0";
+  const assetVer = document.querySelector?.('meta[name="mc-asset-version"]')?.content || "1.1.1";
   const link = document.createElement("link");
   link.id = "mc-v340-expansion-tuner-css";
   link.rel = "stylesheet";

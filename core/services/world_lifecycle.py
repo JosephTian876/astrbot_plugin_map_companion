@@ -594,8 +594,13 @@ class WorldLifecycleService(WorldEditingMixin):
             role_id=role_id,
             role_name=role_name,
         )
-        world = self._install_bundle(bundle, activate_role_id=role_id, override_role_name=role_name)
-        self.storage.save_setting("world_customized", True)
+        def _install_prompt_world_sync() -> World:
+            with self.storage.transaction():
+                installed = self._install_bundle(bundle, activate_role_id=role_id, override_role_name=role_name)
+                self.storage.save_setting("world_customized", True)
+                return installed
+
+        world = await asyncio.to_thread(_install_prompt_world_sync)
         scope = self._normalize_scope(payload)
         boot = await self.get_bootstrap(role_id=role_id, world_id=world.world_id, scope=scope)
         self._schedule_broadcast("scene_update", {"scene_snapshot": boot["scene_snapshot"], "world_id": world.world_id})

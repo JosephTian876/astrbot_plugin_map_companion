@@ -1,10 +1,4 @@
-/**
- * 陪伴地图 · 顶部栏状态渲染与桌面 ⋯ 溢出菜单控制器 (topbar-controller.js)
- * ----------------------------------------------------------------------------
- * 1. 分段渲染顶部实时状态胶囊（城市可省略 + 天气/气温与当地时钟永不挤压截断 + 完整 tooltip）。
- * 2. 管理桌面端 ⋯ 溢出收纳菜单（手账 / 工坊 / 内置技能），点击选项、外部空白或 Esc 自动收起。
- * 3. 同步品牌图标、三视图导航高亮与精简距离胶囊，保持顶部栏在 1024px–1920px 下清爽零截断。
- */
+// Topbar live status, 4-state linkage pill & desktop overflow menu controller.
 
 import { isImeEventGuarded } from "./ime-guard.js";
 import { formatLiveClockHHMM, formatUnifiedTemp, resolveLinkageStatus, resolveWeatherSourceMeta } from "./linkage-core.js";
@@ -250,20 +244,8 @@ export class TopbarController {
       const srcNote = parts.weatherSourceLabel ? ` · 天气来源：${parts.weatherSourceLabel}` : "";
       let realLocalClock = "";
       if (isFollowMode && typeof Intl !== "undefined") {
-        const curPlace = (state.places || []).find((p) => p?.place_id === snap.place_id);
-        const cityTz = curPlace?.timezone || "";
-        if (cityTz && cityTz !== snap.timezone) {
-          try {
-            realLocalClock = new Intl.DateTimeFormat("zh-CN", {
-              timeZone: cityTz,
-              hour: "2-digit",
-              minute: "2-digit",
-              hour12: false,
-            }).format(new Date());
-          } catch (_) {
-            realLocalClock = "";
-          }
-        }
+        const cityTz = (state.places || []).find((p) => p?.place_id === snap.place_id)?.timezone || "";
+        if (cityTz && cityTz !== snap.timezone) realLocalClock = formatLiveClockHHMM(cityTz);
       }
       const followNote = isFollowMode
         ? ` · 作息同频你的时区${realLocalClock ? `（${parts.city || "当地"}真实时刻 ${realLocalClock}）` : "（保留当地风景与天气）"}`

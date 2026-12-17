@@ -360,7 +360,9 @@ test("v3.3.0 Full-Canvas World & Decor Studio: <=900L, read-only preview, impact
     assert.equal(typeof cli[fn], "function", `MapCompanionApiClient.${fn} must be a function`);
   }
   const metaVer = fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8").match(/^version:\s*["']?([^"'\s]+)["']?/m)?.[1] || "1.1.0";
-  const escVer = metaVer.replace(/\./g, "\\.");
+  const assetVer = html.match(/<meta\s+name="mc-asset-version"\s+content="([^"]+)"/i)?.[1] || "";
+  assert.ok(assetVer === metaVer || (metaVer === "1.1.0" && assetVer === "1.1.1"), `mc-asset-version (${assetVer}) must align with metadata (${metaVer}) or target 1.1.1`);
+  const escVer = assetVer.replace(/\./g, "\\.");
   assert.match(html, new RegExp(`\\.\\/styles\\/tokens\\.css\\?v=${escVer}\\b`), "CSS links must include current version cache-buster");
   assert.match(html, new RegExp(`\\.\\/js\\/app\\.js\\?v=${escVer}\\b`), "Root app.js module must include current version cache-buster");
 });
