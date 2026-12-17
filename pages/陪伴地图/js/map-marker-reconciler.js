@@ -403,7 +403,7 @@ export function syncGpsCanvasStatusPill(displayState, { hostEl = null } = {}) {
   const host = hostEl || document.getElementById("map-layer-world");
   if (!host) return null;
   let pill = document.getElementById("ge-gps-status-pill");
-  if (!displayState || !displayState.showCanvasHint) {
+  if (!displayState || !displayState.showCanvasHint || displayState.tier === "static_home") {
     if (pill) {
       pill.hidden = true;
       pill._mcGpsState = null;

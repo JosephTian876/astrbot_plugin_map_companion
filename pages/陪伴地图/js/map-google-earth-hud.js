@@ -28,6 +28,14 @@ import { closeUserGpsReconnectPopover } from "./map-marker-reconciler.js";
 import { createSearchHelpButton, openSearchGuideModal } from "./search-guide-modal.js";
 import { attachKnowledgeCardSynergyActions } from "./map-synergy-hud.js";
 import { createSolarBadgeUpdater, createStreamProgressController, sampleElevationMeters } from "./map-engine-perf.js";
+import {
+  appendQuickViewActionsToLayerPopover,
+  bindFabLayersPopover,
+  buildStandaloneAddressPopover,
+  mountCompactToolsMoreCluster,
+  mountViewportSolarPopover,
+  syncMapDarkBasemapClass,
+} from "./map-hud-declutter.js";
 
 const EXPANDED_KEY = "mc_ge_expanded_v1";
 const RECENT_SEARCH_KEY = "mc_ge_recent_searches_v1";
@@ -416,55 +424,16 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   solarBadge.append(solarTextEl, solarToggleBtn);
   const updateSolarBadge = createSolarBadgeUpdater({ solarBadge, solarTextEl, solarToggleBtn, mk, mkIco });
 
-  topRight.append(vpRow, solarBadge);
+  const vpMenu = mountViewportSolarPopover(topRight, { vpRow, solarBadge, on });
   worldLayer.appendChild(topRight);
   nodes.push(topRight);
 
   let isExpanded = safeStorageGet(EXPANDED_KEY) === "1";
   let isTheaterFullscreen = false;
 
-  // 独立全屏页地址弹层（解决 AstrBot <iframe sandbox="allow-scripts"> 静默拦截 window.open）
-  const standalonePopover = mk("div", "mc-ge-standalone-popover");
-  standalonePopover.id = "ge-standalone-popover";
-  standalonePopover.hidden = true;
-  standalonePopover.setAttribute("role", "dialog");
-  standalonePopover.setAttribute("aria-label", "独立全屏页地址");
-
-  const spHead = mk("div", "mc-ge-sp-head");
-  spHead.appendChild(mk("strong", "mc-ge-sp-title", "↗ 独立全屏地图地址"));
-  const spClose = mk("button", "mc-ge-sp-close", "✕");
-  spClose.type = "button";
-  spClose.setAttribute("aria-label", "关闭独立全屏地址弹窗");
-  on(spClose, "click", () => { standalonePopover.hidden = true; btnPopout.focus(); });
-  spHead.appendChild(spClose);
-
-  const spUrlRow = mk("div", "mc-ge-sp-url-row");
-  const spUrlInput = document.createElement("input");
-  spUrlInput.type = "text";
-  spUrlInput.readOnly = true;
-  spUrlInput.className = "mc-ge-sp-input";
-  spUrlInput.id = "ge-standalone-url-input";
-  spUrlInput.setAttribute("aria-label", "独立全屏页链接");
-  const spCopyBtn = mkIco("button", "mc-ge-sp-copy-btn", "clipboard", "复制链接");
-  spCopyBtn.type = "button";
-  spCopyBtn.id = "btn-ge-copy-standalone";
-  spUrlRow.append(spUrlInput, spCopyBtn);
-
-  const spFoot = mk("div", "mc-ge-sp-foot");
-  const spHint = mk(
-    "span",
-    "mc-ge-sp-hint",
-    "当前已自动展开沉浸满屏；如浏览器拦截弹窗，请一键复制链接到新标签页打开。"
-  );
-  const spDirectLink = document.createElement("a");
-  spDirectLink.className = "mc-ge-sp-link";
-  spDirectLink.id = "link-ge-standalone-direct";
-  spDirectLink.target = "_blank";
-  spDirectLink.rel = "noopener noreferrer";
-  spDirectLink.textContent = "新标签打开 ↗";
-  spFoot.append(spHint, spDirectLink);
-  standalonePopover.append(spHead, spUrlRow, spFoot);
-  topRight.appendChild(standalonePopover);
+  const { standalonePopover, openStandalonePopover, checkAddress } = buildStandaloneAddressPopover(topRight, {
+    btnPopout, callbacks, copyTextSafe, on,
+  });
 
   // 影院满屏退出悬浮胶囊（始终可见于 100vw×100vh 满屏态）
   const theaterExitBtn = mk("button", "mc-ge-theater-exit", "✕ 退出满屏");
@@ -491,49 +460,10 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     document.getElementById("mc-app")?.classList?.toggle("mc-globe-expanded", isExpanded);
     btnExpand.classList.toggle("is-active", isExpanded);
     btnExpand.textContent = isExpanded ? "◨ 恢复侧栏" : "◧ 沉浸大图";
-    if (!isExpanded && isTheaterFullscreen) {
-      setTheaterFullscreen(false);
-    }
+    if (!isExpanded && isTheaterFullscreen) setTheaterFullscreen(false);
     setTimeout(() => { try { map.resize?.(); } catch (_) {} }, 140);
   };
   if (isExpanded) setExpanded(true);
-
-  const openStandalonePopover = url => {
-    spUrlInput.value = url;
-    spDirectLink.href = url;
-    spHint.textContent = "浏览器未打开新标签。可复制此地址，或直接打开链接。";
-    standalonePopover.hidden = false;
-    spCopyBtn.focus();
-    spCopyBtn.innerHTML = mcIconLabel("clipboard", "复制链接");
-    spCopyBtn.classList.remove("is-copied");
-  };
-
-  function checkAddress() {
-    if (spUrlInput.value && spUrlInput.value === callbacks.getStandaloneUrl?.()) return true;
-    spUrlInput.value = "";
-    spDirectLink.removeAttribute("href");
-    standalonePopover.hidden = true;
-    return false;
-  }
-  on(spDirectLink, "click", event => { if (!checkAddress()) event.preventDefault(); });
-  on(spCopyBtn, "click", async () => {
-    if (!checkAddress()) return;
-    const url = spUrlInput.value;
-    const ok = await copyTextSafe(url, spUrlInput);
-    if (ok) {
-      spCopyBtn.textContent = "✓ 已复制";
-      spCopyBtn.classList.add("is-copied");
-      callbacks.onToast?.("已复制独立地图链接。");
-      setTimeout(() => {
-        spCopyBtn.innerHTML = mcIconLabel("clipboard", "复制链接");
-        spCopyBtn.classList.remove("is-copied");
-      }, 2200);
-    } else {
-      spUrlInput.focus();
-      spUrlInput.select();
-      callbacks.onToast?.("已选中链接，请按 Ctrl+C 复制后在浏览器新标签页打开", "warn");
-    }
-  });
 
   on(theaterExitBtn, "click", () => {
     setTheaterFullscreen(false);
@@ -640,7 +570,7 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     modeBtns.set(card.id, b);
   }
 
-  // 紧凑次级底图快捷条（经典政区 / 离线自然地球）
+  // 紧凑次级底图快捷条（经典政区 / 离线自然地球 + 矢量手绘 / 全球视角直达）
   const secondaryRow = mk("div", "mc-ge-lp-secondary");
   for (const sec of LAYER_SECONDARY_MODES) {
     const sb = mkIco("button", "mc-ge-lp-sec-btn", sec.icon, sec.label);
@@ -653,6 +583,11 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     secondaryRow.appendChild(sb);
     modeBtns.set(sec.id, sb);
   }
+  appendQuickViewActionsToLayerPopover(secondaryRow, {
+    onOpenCustomVector: () => { setLayerPopover(false); document.getElementById("btn-sub-custom")?.click?.(); },
+    onFlyToGlobe: () => { setLayerPopover(false); document.getElementById("btn-globe-overview")?.click?.(); },
+    on,
+  });
 
   // 路线连线样式 3 档分段控件（3D 凌空光弧 / 贴地透视 / 悬停升弧）
   const routeModeWrap = mk("div", "mc-ge-lp-section");
@@ -815,7 +750,7 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   compassDial.type = "button"; compassDial.id = "btn-ge-hud-compass";
   compassDial.innerHTML = `<svg viewBox="0 0 36 36" width="26" height="26" id="ge-hud-compass-needle" aria-hidden="true">
     <circle cx="18" cy="18" r="15.5" fill="none" stroke="currentColor" stroke-opacity="0.24" stroke-width="1.2"/>
-    <polygon points="18,4 22.2,18 18,14.8 13.8,18" fill="#e5484d"/>
+    <polygon points="18,4 22.2,18 18,14.8 13.8,18" fill="var(--mc-risk)"/>
     <polygon points="18,32 22.2,18 18,21.2 13.8,18" fill="currentColor" opacity="0.62"/>
     <circle cx="18" cy="18" r="2.2" fill="currentColor"/>
   </svg>`;
@@ -878,17 +813,15 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     "is-help-btn"
   );
 
-  cluster.append(btnPegman, btnOrbit, btnLucky, btnMeasure, btnLocUser, btnLocRole, btnTilt3d, compassDial, zoomPill, btnHelp);
-
-  // 底部遥测条（含实时瓦片流加载进度环 0%-100%、可切单位比例尺、相机高度、实时海拔、可切 DMS/十进制坐标）
+  // 底部遥测条（默认精简比例尺，点击「⋯ → 展开坐标信息」可看完整相机高度/海拔/坐标）
   const telemetry = mk("div", "mc-ge-telemetry-bar");
   telemetry.id = "ge-telemetry-bar";
 
   const streamWrap = mk("span", "mc-ge-stream-wrap");
-  streamWrap.id = "ge-stream-ring"; streamWrap.title = "实时瓦片流加载进度";
+  streamWrap.id = "ge-stream-ring"; streamWrap.title = "实时底图加载进度";
   streamWrap.innerHTML = `<svg class="mc-ge-stream-svg" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
-    <circle cx="10" cy="10" r="7.5" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="2.2"/>
-    <circle id="ge-stream-arc" cx="10" cy="10" r="7.5" fill="none" stroke="#64e3ff" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="47.12" stroke-dashoffset="0" transform="rotate(-90 10 10)"/>
+    <circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="2.2"/>
+    <circle id="ge-stream-arc" cx="10" cy="10" r="7.5" fill="none" stroke="var(--mc-hud-accent)" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="47.12" stroke-dashoffset="0" transform="rotate(-90 10 10)"/>
   </svg><span class="mc-ge-stream-pct" id="ge-stream-pct">100%</span>`;
 
   const scaleWrap = mk("button", "mc-ge-scale-wrap is-clickable");
@@ -921,6 +854,21 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
 
   telemetry.append(streamWrap, scaleWrap, altEl, elevEl, dmsEl);
   rightHud.append(measureBanner, cluster, telemetry);
+  const toolsMore = mountCompactToolsMoreCluster(cluster, rightHud, {
+    primaryControls: [btnTilt3d, compassDial, zoomPill],
+    overflowItems: [
+      { el: btnPegman, label: "360° 街景" },
+      { el: btnOrbit, label: "环绕巡航" },
+      { el: btnLucky, label: "手气不错" },
+      { el: btnMeasure, label: "测距面积" },
+      { el: btnLocUser, label: "飞往我的位置" },
+      { el: btnLocRole, label: "飞往伙伴" },
+      { el: btnHelp, label: "快捷键引导" },
+    ],
+    telemetry,
+    on,
+  });
+  bindFabLayersPopover({ on });
   worldLayer.append(rightHud, compassPopover);
   nodes.push(rightHud, compassPopover);
 
@@ -1087,18 +1035,20 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   updateTelemetry();
 
   const syncHudState = ({
-    layerMode = "vector3d", detailPreset = "explore", routeLineMode = "arc_3d", offlineActive = false,
+    layerMode = "vector3d", resolvedStyleMode = "", detailPreset = "explore", routeLineMode = "arc_3d", offlineActive = false,
     terrainEnabled = true, terrainDegraded = false,
     labelsEnabled = true, satBuildingsEnabled = true, cloudsEnabled = false, graticuleEnabled = false,
     realDayNight = true, autoOrbiting = false,
   } = {}) => {
+    const isRasterFallback = !offlineActive && resolvedStyleMode === "raster_fallback";
+    syncMapDarkBasemapClass(worldLayer, { layerMode, offlineActive });
     document.getElementById("btn-layer-satellite")?.classList.toggle("is-active", !offlineActive && layerMode === "satellite");
-    document.getElementById("btn-layer-vector3d")?.classList.toggle("is-active", !offlineActive && layerMode === "vector3d");
+    document.getElementById("btn-layer-vector3d")?.classList.toggle("is-active", !offlineActive && layerMode === "vector3d" && !isRasterFallback);
     btnTopNight?.classList.toggle("is-active", !offlineActive && layerMode === "night");
 
     if (!standalonePopover.hidden) checkAddress();
     const activeVisualMode = offlineActive ? "offline" : layerMode;
-    for (const [k, b] of modeBtns.entries()) b.classList.toggle("is-active", k === activeVisualMode);
+    for (const [k, b] of modeBtns.entries()) b.classList.toggle("is-active", k === activeVisualMode && !(k === "vector3d" && isRasterFallback));
     for (const [k, b] of presetBtns.entries()) b.classList.toggle("is-active", k === detailPreset);
     for (const [k, b] of routeModeBtns.entries()) {
       const isAct = k === routeLineMode;
@@ -1106,12 +1056,12 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
       b.setAttribute("aria-checked", isAct ? "true" : "false");
     }
 
-    thumbCard.className = `mc-ge-thumb-card thumb-${activeVisualMode}`;
+    thumbCard.className = `mc-ge-thumb-card thumb-${activeVisualMode}${isRasterFallback ? " is-raster-fallback" : ""}`;
     if (thumbPreview.dataset.artMode !== activeVisualMode) {
       thumbPreview.dataset.artMode = activeVisualMode;
       thumbPreview.innerHTML = getStyleThumbSvg(activeVisualMode, `thumb_${activeVisualMode}`);
     }
-    thumbBadge.textContent = LAYER_THUMB_LABELS[activeVisualMode] || LAYER_THUMB_LABELS.vector3d;
+    thumbBadge.textContent = isRasterFallback ? "平面底图" : (LAYER_THUMB_LABELS[activeVisualMode] || LAYER_THUMB_LABELS.vector3d);
 
     btnLpTerrain.classList.toggle("is-active", Boolean(terrainEnabled && !terrainDegraded));
     btnLpTerrain.innerHTML = mcIconLabel("mountain", terrainDegraded ? "地形暂不可用" : "3D 山脉地形");
@@ -1123,6 +1073,8 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     btnOrbit.classList.toggle("is-active", Boolean(autoOrbiting));
     solarToggleBtn.textContent = realDayNight ? "真实昼夜" : "常亮清晰";
     solarToggleBtn.classList.toggle("is-bright", !realDayNight);
+    if (vpMenu?.trigger && vpMenu.popover?.hidden) vpMenu.trigger.classList.toggle("is-active", isExpanded || isTheaterFullscreen);
+    if (toolsMore?.btnMore && toolsMore.popover?.hidden) toolsMore.btnMore.classList.toggle("is-active", Boolean(autoOrbiting || btnMeasure.classList.contains("is-active")));
   };
 
   let elevProfileHandle = null, lastMeasure = null, lastPill = null;
@@ -1183,7 +1135,8 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
       resetSearch();
       closeUserGpsReconnectPopover();
       document.getElementById("ge-gps-status-pill")?.remove?.();
-      worldLayer.classList.remove("has-ge-hud");
+      worldLayer.classList.remove("has-ge-hud", "is-dark-basemap");
+      if (worldLayer.dataset) delete worldLayer.dataset.mapSurface;
       document.body?.classList?.remove("mc-globe-expanded", "mc-theater-fullscreen");
       document.getElementById("mc-app")?.classList?.remove("mc-globe-expanded", "mc-theater-fullscreen");
       for (const fn of cleanups) { try { fn(); } catch (_) {} }

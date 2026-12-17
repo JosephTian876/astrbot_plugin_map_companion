@@ -120,32 +120,39 @@
   --mc-dur-base: 240ms;
   --mc-dur-slow: 420ms;
 
-  /* 3D 地球深空与场景暗幕专用语义令牌 */
+  /* 3D 地球深空与场景暗幕 + 6 主题自适应磨砂纸感玻璃 HUD 语义令牌（浅色主题同源暖白纸感，仅暗底图/深色主题切深色磨砂） */
   --mc-space-bg: #03060f;
   --mc-space-radial: radial-gradient(circle at 50% 50%, #0d1b36 0%, #060e1f 56%, #02050c 100%);
   --mc-stage-dark-bg: #141820;
-  --mc-hud-surface: #091122;
-  --mc-hud-surface-deep: #070d1a;
-  --mc-hud-surface-sunken: #060a14;
-  --mc-hud-border-dark: #0e1a2e;
-  --mc-hud-text: #f4f7ff;
-  --mc-hud-text-strong: #ffffff;
-  --mc-hud-text-soft: #dbe8ff;
-  --mc-hud-text-muted: #c4ccd4;
-  --mc-hud-accent: #84d0ff;
-  --mc-hud-accent-bright: #9be0ff;
-  --mc-hud-accent-soft: #ccebff;
-  --mc-hud-accent-cyan: #64e3ff;
-  --mc-hud-accent-solid: #2e84f2;
-  --mc-hud-accent-solid-hover: #4093ff;
-  --mc-hud-accent-grad: linear-gradient(135deg, #2d8cff, #47b5ff);
-  --mc-hud-ok: #2f9e66;
-  --mc-hud-ok-soft: #a9f5d0;
-  --mc-hud-warm: #ffe29a;
-  --mc-hud-gold: #ffd479;
-  --mc-hud-risk-soft: #ffd8d4;
+  --mc-hud-surface: var(--mc-surface-raised);
+  --mc-hud-surface-deep: var(--mc-surface);
+  --mc-hud-surface-sunken: var(--mc-surface-sunken);
+  --mc-hud-glass-bg: color-mix(in srgb, var(--mc-surface-raised) 86%, transparent);
+  --mc-hud-glass-bg-strong: color-mix(in srgb, var(--mc-surface-raised) 94%, transparent);
+  --mc-hud-glass-hover: color-mix(in srgb, var(--mc-accent-quiet) 72%, var(--mc-surface-raised));
+  --mc-hud-glass-border: var(--mc-line-firm);
+  --mc-hud-glass-border-subtle: var(--mc-line);
+  --mc-hud-glass-shadow: var(--mc-shadow-lift, var(--mc-shadow));
+  --mc-hud-border-dark: var(--mc-line-firm);
+  --mc-hud-text: var(--mc-text);
+  --mc-hud-text-strong: var(--mc-text-strong);
+  --mc-hud-text-soft: var(--mc-text-soft);
+  --mc-hud-text-muted: var(--mc-text-faint);
+  --mc-hud-accent: var(--mc-accent);
+  --mc-hud-accent-bright: var(--mc-accent-ink);
+  --mc-hud-accent-soft: var(--mc-accent-ink);
+  --mc-hud-accent-cyan: var(--mc-accent);
+  --mc-hud-accent-solid: var(--mc-accent-solid);
+  --mc-hud-accent-solid-hover: var(--mc-accent-solid-hover);
+  --mc-hud-on-accent: var(--mc-on-solid);
+  --mc-hud-accent-grad: linear-gradient(135deg, var(--mc-accent-solid), var(--mc-accent));
+  --mc-hud-ok: var(--mc-ok);
+  --mc-hud-ok-soft: var(--mc-ok-ink);
+  --mc-hud-warm: var(--mc-warn-ink);
+  --mc-hud-gold: var(--mc-warn);
+  --mc-hud-risk-soft: var(--mc-risk-ink);
   --mc-hud-paper-ink: #f7f4ec;
-  --mc-hud-text-shadow: 0 0 3px #141920, 0 1px 2px #141920;
+  --mc-hud-text-shadow: 0 1px 2px rgba(255, 255, 255, 0.72);
 
   /* 晴雨天光共鸣带 (Dual-City Sky & Weather Resonance Ribbon) 天光语义令牌（全 6 主题 × 8 天象 WCAG AA >= 5.3:1） */
   --mc-sky-dawn: #6d93b0;
@@ -1089,6 +1096,37 @@ p {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* 深色主题 & 暗色底图（卫星/夜景/太空）平滑切深色磨砂玻璃 HUD，主色仍遵循当前主题令牌 */
+:root[data-theme="night"], :root[data-theme="walnut"], :root[data-theme="starlight_blueprint"],
+:root[data-theme="midnight_ink"], :root[data-theme="dark"], :root[data-theme="walnut_study"],
+:root[data-theme="botanical_dark"], :root:where([data-embed="android"][data-embed-theme="dark"]),
+#map-layer-world.is-dark-basemap, #map-layer-world.is-globe-space {
+  --mc-hud-surface: #121a2a; --mc-hud-surface-deep: #0d1422; --mc-hud-surface-sunken: #0a101b;
+  --mc-hud-glass-bg: rgba(16, 23, 38, 0.84); --mc-hud-glass-bg-strong: rgba(16, 23, 38, 0.94);
+  --mc-hud-glass-hover: rgba(255, 255, 255, 0.14); --mc-hud-glass-border: rgba(255, 255, 255, 0.18);
+  --mc-hud-glass-border-subtle: rgba(255, 255, 255, 0.1); --mc-hud-border-dark: rgba(255, 255, 255, 0.2);
+  --mc-hud-glass-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+  --mc-hud-text: #eef3fb; --mc-hud-text-strong: #ffffff; --mc-hud-text-soft: #cad7ec; --mc-hud-text-muted: #9eb0cc;
+  --mc-hud-accent-bright: #e4f0ff; --mc-hud-accent-soft: #d5e6fc;
+  --mc-hud-ok-soft: #9ce6bf; --mc-hud-warm: #f7d894; --mc-hud-gold: #efc366; --mc-hud-risk-soft: #ffd4d0;
+  --mc-hud-text-shadow: 0 0 3px #141920, 0 1px 2px #141920;
+}
+/* 无障碍减透明：将磨砂玻璃提升至高不透明度（0.95+）并关闭模糊 */
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --mc-hud-glass-bg: color-mix(in srgb, var(--mc-surface-raised) 96%, transparent);
+    --mc-hud-glass-bg-strong: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
+    --mc-veil: color-mix(in srgb, var(--mc-surface) 95%, transparent);
+    --mc-veil-strong: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
+  }
+  :root[data-theme="night"], :root[data-theme="walnut"], :root[data-theme="starlight_blueprint"],
+  :root[data-theme="midnight_ink"], :root[data-theme="dark"], :root[data-theme="walnut_study"],
+  #map-layer-world.is-dark-basemap, #map-layer-world.is-globe-space {
+    --mc-hud-glass-bg: rgba(16, 23, 38, 0.95);
+    --mc-hud-glass-bg-strong: rgba(16, 23, 38, 0.98);
   }
 }
 

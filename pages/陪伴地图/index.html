@@ -118,6 +118,7 @@
         "./js/map-globe-atmosphere-gl.js": "./js/map-globe-atmosphere-gl.js?v=1.1.0",
         "./js/map-globe-terminator-gl.js": "./js/map-globe-terminator-gl.js?v=1.1.0",
         "./js/map-google-earth-hud.js": "./js/map-google-earth-hud.js?v=1.1.0",
+        "./js/map-hud-declutter.js": "./js/map-hud-declutter.js?v=1.1.0",
         "./js/map-graticule-ge.js": "./js/map-graticule-ge.js?v=1.1.0",
         "./js/map-layer-prefs.js": "./js/map-layer-prefs.js?v=1.1.0",
         "./js/map-load-choices.js": "./js/map-load-choices.js?v=1.1.0",
@@ -590,13 +591,18 @@
             </div>
           </section>
 
-          <!-- 右下悬浮微控按钮 -->
+          <!-- 右侧精简悬浮微控栏（4 键：定位TA / 我的位置 / 图层抽屉[足迹·迷雾·照片] / 拖移） -->
           <div class="mc-map-fab-stack" aria-label="地图快捷控制">
             <button type="button" class="mc-fab-btn" id="fab-locate" title="将视角平滑定位到角色当前位置"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/></svg> 定位TA</button>
             <button type="button" class="mc-fab-btn" id="fab-locate-user" hidden title="将视角平滑飞往你的手机实时定位"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><rect x="6.5" y="3" width="11" height="18" rx="2"/><path d="M10.5 17.8h3"/></svg> 我的位置</button>
-            <button type="button" class="mc-fab-btn is-active" id="fab-trails" title="显示或隐藏交通足迹弧线"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><circle cx="5.5" cy="18" r="2"/><circle cx="18.5" cy="6" r="2"/><path d="M7.5 18h4a3.5 3.5 0 0 0 0-7h-1a3.5 3.5 0 0 1 0-7h6"/></svg> 足迹</button>
-            <button type="button" class="mc-fab-btn is-active" id="fab-fog" title="切换认知迷雾覆盖"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M4 9h14M6 13h14M3.5 17h12"/></svg> 迷雾</button>
-            <button type="button" class="mc-fab-btn is-active" id="fab-photos" title="显示或隐藏地点照片钉"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M4 8.5h3l1.6-2.5h6.8L17 8.5h3a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18v-8A1.5 1.5 0 0 1 4 8.5Z"/><circle cx="12" cy="13.8" r="3.2"/></svg> 照片</button>
+            <div class="mc-fab-layers-wrap" id="fab-layers-wrap">
+              <button type="button" class="mc-fab-btn" id="fab-layers-toggle" aria-haspopup="dialog" aria-expanded="false" aria-controls="fab-layers-popover" title="切换足迹、迷雾与照片钉图层"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><polygon points="12 3.5 3.5 8 12 12.5 20.5 8 12 3.5"/><path d="M3.5 12.5 12 17l8.5-4.5"/><path d="M3.5 17 12 21.5 20.5 17"/></svg> 图层</button>
+              <div class="mc-fab-layers-popover" id="fab-layers-popover" role="dialog" aria-label="地图覆盖层开关" hidden>
+                <button type="button" class="mc-fab-btn is-active" id="fab-trails" title="显示或隐藏交通足迹弧线"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><circle cx="5.5" cy="18" r="2"/><circle cx="18.5" cy="6" r="2"/><path d="M7.5 18h4a3.5 3.5 0 0 0 0-7h-1a3.5 3.5 0 0 1 0-7h6"/></svg> 足迹</button>
+                <button type="button" class="mc-fab-btn is-active" id="fab-fog" title="切换认知迷雾覆盖"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M4 9h14M6 13h14M3.5 17h12"/></svg> 迷雾</button>
+                <button type="button" class="mc-fab-btn is-active" id="fab-photos" title="显示或隐藏地点照片钉"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M4 8.5h3l1.6-2.5h6.8L17 8.5h3a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18v-8A1.5 1.5 0 0 1 4 8.5Z"/><circle cx="12" cy="13.8" r="3.2"/></svg> 照片</button>
+              </div>
+            </div>
             <button type="button" class="mc-fab-btn" id="fab-drag-edit" title="开启或退出地标与居所拖拽编辑"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M12 3v18M3 12h18M8 7l4-4 4 4M8 17l4 4 4-4M7 8l-4 4 4 4M17 8l4 4-4 4"/></svg> 拖移</button>
             <button type="button" class="mc-fab-btn mc-fab-indoor" id="fab-indoor" hidden title="推门进入当前地点的室内空间"><svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><path d="M3.5 10.8 12 4l8.5 6.8"/><path d="M5.5 9.8V19.5a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V9.8"/><path d="M9.8 20.5v-5.8h4.4v5.8"/></svg> 进入空间</button>
           </div>
@@ -1411,7 +1417,7 @@
             <div id="mc-v340-launcher-bar" class="mc-v340-launcher-bar">
               <button type="button" class="mc-v340-launcher-btn" id="btn-open-perf-tuner">
                 <strong>⚡ 性能调优 &amp; FPS 浮窗</strong>
-                <span>硬件体检 · 五档预设（balanced / 3D 建筑 / DPR·HiDPI / 渲染档位）· 14 项热生效</span>
+                <span>硬件体检 · 五档画质预设（自动 / 平衡 / 立体建筑 / 清晰度与渲染档位）· 14 项即时生效</span>
               </button>
               <button type="button" class="mc-v340-launcher-btn" id="btn-open-expansion-hub">
                 <strong>🧩 拓展包中心</strong>
@@ -1724,7 +1730,7 @@
               </label>
               <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-top: 4px;">
                 <input type="checkbox" id="settings-enable-online-routing" checked />
-                <span class="mc-label">启用真实街道与公交路径规划（OSM / 高德 + 本地 30 天缓存，跨城自动机场联运）</span>
+                <span class="mc-label">启用真实街道与公交路径规划（公开路网 / 高德 + 本地 30 天缓存，跨城自动机场联运）</span>
               </label>
             </div>
 
@@ -1842,7 +1848,7 @@
               <input type="checkbox" id="settings-lite-mode" />
               <span class="mc-label">开启低功耗省电渲染模式（降低画布倍率与连续粒子动画，适合旧手机省电）</span>
             </label>
-            <div class="mc-hint" style="margin-top: -4px;">如需五档性能预设（自动 / 省电 / 平衡推荐 / 高性能 / 兼容）、3D 建筑、HiDPI/DPR 分辨率、渲染档位或实时 FPS 浮窗，请点顶部「⚡ 性能调优 &amp; FPS 浮窗」。</div>
+            <div class="mc-hint" style="margin-top: -4px;">如需五档性能预设（自动 / 省电 / 平衡推荐 / 高性能 / 兼容）、3D 建筑、高清清晰度、渲染档位或实时帧率浮窗，请点顶部「⚡ 性能调优 &amp; 帧率浮窗」。</div>
           </div>
           <div class="mc-modal-foot mc-modal-footer">
             <button type="button" class="mc-btn mc-btn-ghost" id="btn-settings-reset-defaults" style="margin-right: auto;">恢复默认</button>

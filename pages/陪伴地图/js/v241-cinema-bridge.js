@@ -99,8 +99,8 @@ function mountV340SettingsLauncherBar(app) {
     bar.className = "mc-v340-launcher-bar";
     bar.innerHTML = `
     <button type="button" class="mc-v340-launcher-btn" id="btn-open-perf-tuner">
-      <strong>⚡ 性能调优 &amp; FPS 浮窗</strong>
-      <span>硬件体检 · 五档预设（balanced / 3D 建筑 / DPR·HiDPI / 渲染档位）· 14 项热生效</span>
+      <strong>⚡ 性能调优 &amp; 帧率浮窗</strong>
+      <span>硬件体检 · 五档画质预设（自动 / 平衡 / 立体建筑 / 清晰度与渲染档位）· 14 项即时生效</span>
     </button>
     <button type="button" class="mc-v340-launcher-btn" id="btn-open-expansion-hub">
       <strong>🧩 拓展包中心</strong>
