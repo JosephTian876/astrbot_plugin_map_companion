@@ -28,6 +28,8 @@ from .http_core import (
     json_result,
     ok,
     route_handler,
+    safe_handler_error,
+    sanitize_user_error,
     standalone_tile_base,
 )
 
@@ -63,7 +65,7 @@ async def h_indoor_ensure(ctx: RouterContext, req: NeutralRequest) -> HttpResult
             )
         )
     except Exception as exc:
-        return err(str(exc), 400)
+        return safe_handler_error("route:indoor_ensure", exc, "准备室内空间失败，请稍后重试。")
 
 
 route_handler("indoor_update")(body_call("update_indoor_space"))
@@ -150,7 +152,7 @@ async def h_indoor_proposals_list(ctx: RouterContext, req: NeutralRequest) -> Ht
             )
         )
     except Exception as exc:
-        return err(str(exc), 400)
+        return safe_handler_error("route:indoor_proposals_list", exc, "读取装修提案失败，请稍后重试。")
 
 
 async def _decide(ctx: RouterContext, proposal_id: str, payload: dict[str, Any]) -> HttpResult:
@@ -217,7 +219,7 @@ async def h_indoor_history_list(ctx: RouterContext, req: NeutralRequest) -> Http
             )
         )
     except Exception as exc:
-        return err(str(exc), 400)
+        return safe_handler_error("route:indoor_history_list", exc, "读取装修历史失败，请稍后重试。")
 
 
 @route_handler("indoor_history_restore")
@@ -283,7 +285,7 @@ async def h_indoor_blueprint_export(ctx: RouterContext, req: NeutralRequest) -> 
             )
         )
     except Exception as exc:
-        return err(str(exc), 400)
+        return safe_handler_error("route:indoor_blueprint_export", exc, "导出户型蓝图失败，请稍后重试。")
 
 
 route_handler("indoor_blueprint_import")(body_call("import_room_blueprint", status=500, value_error_status=400))
@@ -366,10 +368,10 @@ async def h_offline_packs_cancel(ctx: RouterContext, req: NeutralRequest) -> Htt
         payload = await req.json()
         job_id = str(payload.get("job_id") or payload.get("pack_id") or "").strip()
         return ok(await ctx.service.offline_packs.cancel_download(job_id))
-    except FileNotFoundError as exc:
-        return err(str(exc), 404)
+    except FileNotFoundError:
+        return err("未找到该离线下载任务。", 404)
     except Exception as exc:
-        return err(str(exc), 400)
+        return safe_handler_error("route:offline_packs_cancel", exc, "取消离线地图下载失败，请稍后重试。")
 
 
 @route_handler("offline_packs_mount")
@@ -383,12 +385,12 @@ async def h_offline_packs_mount(ctx: RouterContext, req: NeutralRequest) -> Http
         payload = await req.json()
         file_path = str(payload.get("path") or payload.get("file_path") or "").strip()
         return ok(await asyncio.to_thread(ctx.service.offline_packs.mount_local_pack, file_path, name=payload.get("name")))
-    except FileNotFoundError as exc:
-        return err(str(exc), 404)
+    except FileNotFoundError:
+        return err("未找到指定的本地离线地图文件。", 404)
     except ValueError as exc:
-        return err(str(exc), 400)
+        return err(sanitize_user_error(exc), 400)
     except Exception as exc:
-        return err(f"挂载本地离线地图失败：{exc}", 400)
+        return internal_error("route:offline_packs_mount", exc, "挂载本地离线地图失败，请稍后重试。")
 
 
 @route_handler("offline_packs_delete", "offline_packs_delete_post")
@@ -406,12 +408,12 @@ async def h_offline_packs_delete(ctx: RouterContext, req: NeutralRequest) -> Htt
                 payload = await req.json()
                 pack_id = str(payload.get("pack_id") or "").strip()
         return ok(await asyncio.to_thread(ctx.service.offline_packs.delete_or_unmount_pack, pack_id))
-    except FileNotFoundError as exc:
-        return err(str(exc), 404)
+    except FileNotFoundError:
+        return err("未找到指定的离线地图包。", 404)
     except PermissionError as exc:
-        return err(str(exc), 403)
+        return err(sanitize_user_error(exc, "无权删除该离线地图包。"), 403)
     except Exception as exc:
-        return err(str(exc), 400)
+        return safe_handler_error("route:offline_packs_delete", exc, "删除离线地图包失败，请稍后重试。")
 
 
 @route_handler("offline_settings")
@@ -544,10 +546,10 @@ async def h_offline_pmtiles(ctx: RouterContext, req: NeutralRequest) -> HttpResu
     version = req.q("v") or ""
     try:
         fpath = await asyncio.to_thread(ctx.service.offline_packs.get_pmtiles_file, req.param("pack_id"), version)
-    except FileNotFoundError as exc:
-        return err(str(exc), 404, headers={"Cache-Control": "no-store"})
+    except FileNotFoundError:
+        return err("未找到指定的离线地图包文件。", 404, headers={"Cache-Control": "no-store"})
     except ValueError as exc:
-        return err(str(exc), 400, headers={"Cache-Control": "no-store"})
+        return err(sanitize_user_error(exc), 400, headers={"Cache-Control": "no-store"})
     except Exception as exc:
         if not req.is_dashboard:
             raise  # legacy standalone did not catch other failures

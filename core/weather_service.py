@@ -5,6 +5,7 @@ IANA ZoneInfo local time, timezone diff calculation, and solar phase engine.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import time
@@ -761,6 +762,9 @@ class WeatherService:
         self._cache: dict[str, _WeatherCacheEntry] = {}
         self._last_real_cache: dict[str, tuple[float, float, WeatherInfo]] = {}
         self._weather_lock = threading.RLock()
+        self._inflight: dict[tuple[int, int, int, int], asyncio.Task[tuple[WeatherInfo | None, float]]] = {}
+        self._rate_limit_streak: int = 0
+        self._backoff_until_utc: datetime | None = None
         self._revision = 0
         self._generation = 0
 
@@ -789,6 +793,8 @@ class WeatherService:
         with self._weather_lock:
             self._cache.clear()
             self._last_real_cache.clear()
+            self._rate_limit_streak = 0
+            self._backoff_until_utc = None
             self._revision += 1
             self._generation += 1
 
@@ -829,9 +835,12 @@ class WeatherService:
 
     def _store(
         self, key: str, lat: float, lng: float, weather: WeatherInfo,
-        now: datetime, generation: int, *, retry_soon: bool = False,
+        now: datetime, generation: int, *, retry_soon: bool = False, retry_after_seconds: float = 0.0,
     ) -> WeatherInfo:
-        lifetime = min(self.ttl_seconds, 60) if retry_soon else self.ttl_seconds
+        if retry_after_seconds > 0:
+            lifetime = min(self.ttl_seconds, max(60.0, float(retry_after_seconds)))
+        else:
+            lifetime = min(self.ttl_seconds, 60) if retry_soon else self.ttl_seconds
         observed = _parse_observed_utc(weather.fetched_at) if weather.source != "fallback" else now
         deadline = min(now, observed or now) + timedelta(seconds=lifetime)
         stored = replace(
@@ -914,7 +923,21 @@ class WeatherService:
                 return weather_for_phase(cached, solar_phase)
 
         online = world_mode != "custom" and not self.offline_only
-        fetched = await self._fetch_open_meteo(lat, lng, solar_phase) if online else None
+        fetched: WeatherInfo | None = None
+        retry_after_s = 0.0
+        if online:
+            with self._weather_lock:
+                remaining_backoff = (
+                    (self._backoff_until_utc - now).total_seconds()
+                    if self._backoff_until_utc is not None
+                    else 0.0
+                )
+            if not force_refresh and remaining_backoff > 0:
+                retry_after_s = remaining_backoff
+            else:
+                fetched, retry_after_s = await self._fetch_open_meteo_coalesced(
+                    lat, lng, solar_phase, generation=generation, now=now
+                )
         observed = _parse_observed_utc(fetched.fetched_at) if fetched else None
         is_fresh_real = bool(
             fetched is not None
@@ -942,8 +965,74 @@ class WeatherService:
                 )
                 retry_soon = online
         return self._store(
-            cache_key, lat, lng, fetched, now, generation, retry_soon=retry_soon,
+            cache_key, lat, lng, fetched, now, generation,
+            retry_soon=retry_soon, retry_after_seconds=retry_after_s,
         )
+
+    async def _fetch_open_meteo_coalesced(
+        self,
+        lat: float,
+        lng: float,
+        solar_phase: str,
+        *,
+        generation: int,
+        now: datetime | None = None,
+    ) -> tuple[WeatherInfo | None, float]:
+        """Single-flight coalesce concurrent Open-Meteo requests for the same location bucket."""
+        loop = asyncio.get_running_loop()
+        bucket_key = (id(loop), generation, int(round(lat * 100.0)), int(round(lng * 100.0)))
+        with self._weather_lock:
+            task = self._inflight.get(bucket_key)
+            if task is None or task.done():
+                task = loop.create_task(self._fetch_open_meteo_with_backoff(lat, lng, solar_phase, now=now))
+                self._inflight[bucket_key] = task
+
+                def _cleanup(done: asyncio.Task[Any]) -> None:
+                    with self._weather_lock:
+                        if self._inflight.get(bucket_key) is done:
+                            self._inflight.pop(bucket_key, None)
+                    if not done.cancelled():
+                        try:
+                            done.exception()
+                        except Exception:
+                            pass
+
+                task.add_done_callback(_cleanup)
+        try:
+            weather, retry_after_s = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled() and not asyncio.current_task().cancelling():
+                return None, 0.0
+            raise
+        if weather is not None:
+            return weather_for_phase(weather, solar_phase), retry_after_s
+        return None, retry_after_s
+
+    async def _fetch_open_meteo_with_backoff(
+        self,
+        lat: float,
+        lng: float,
+        solar_phase: str,
+        *,
+        now: datetime | None = None,
+    ) -> tuple[WeatherInfo | None, float]:
+        self._last_http_retry_after = 0.0
+        self._active_fetch_now = now
+        try:
+            weather = await self._fetch_open_meteo(lat, lng, solar_phase)
+        finally:
+            self._active_fetch_now = None
+        return weather, float(getattr(self, "_last_http_retry_after", 0.0) or 0.0)
+
+    def _record_rate_limit_backoff(self, retry_after_hint: float = 0.0, *, now: datetime | None = None) -> float:
+        schedule = (120.0, 300.0, 900.0)
+        ref_now = now or datetime.now(timezone.utc)
+        with self._weather_lock:
+            self._rate_limit_streak += 1
+            base = schedule[min(self._rate_limit_streak - 1, len(schedule) - 1)]
+            cooldown = min(3600.0, max(base, float(retry_after_hint or 0.0)))
+            self._backoff_until_utc = ref_now + timedelta(seconds=cooldown)
+            return cooldown
 
     async def _fetch_open_meteo(
         self,
@@ -965,8 +1054,27 @@ class WeatherService:
                 timeout_seconds=OPEN_METEO_TIMEOUT_SECONDS,
                 max_bytes=256 * 1024,
             )
+            if status in (429, 503):
+                hint_s = 0.0
+                try:
+                    maybe_doc = json.loads(raw_body.decode("utf-8", errors="ignore")) if raw_body else None
+                    if isinstance(maybe_doc, dict) and maybe_doc.get("retry_after") is not None:
+                        hint_s = float(maybe_doc["retry_after"])
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    hint_s = 0.0
+                if status == 429 or hint_s > 0:
+                    self._last_http_retry_after = self._record_rate_limit_backoff(
+                        hint_s, now=getattr(self, "_active_fetch_now", None)
+                    )
+                    diagnostics.logger.debug(
+                        "Open-Meteo throttled (HTTP %s); backing off %.0fs", status, self._last_http_retry_after
+                    )
+                return None
             if status != 200:
                 return None
+            with self._weather_lock:
+                self._rate_limit_streak = 0
+                self._backoff_until_utc = None
             data = json.loads(raw_body.decode("utf-8"))
         except Exception as exc:
             diagnostics.logger.debug("Open-Meteo unavailable (%s), using deterministic fallback", type(exc).__name__)

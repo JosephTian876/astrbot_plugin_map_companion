@@ -24,7 +24,7 @@ from . import diagnostics
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "astrbot-map-companion"
-MCP_SERVER_VERSION = "1.1.0-m3"
+MCP_SERVER_VERSION = "1.1.0"
 
 # Canonical 3 high-cohesion domain tools exposed over external MCP (sorted alphabetically for deterministic caching)
 MCP_CORE_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
@@ -593,4 +593,4 @@ async def handle_mcp_http_request(
         return 200, _rpc_err(req_id, -32601, f"Method not found: {rpc_method}"), {}
     except Exception as exc:
         diagnostics.logger.warning("Stateless MCP handler error (%s): %s", rpc_method, type(exc).__name__)
-        return 200, _rpc_err(req_id, -32603, f"Internal error: {exc}"), {}
+        return 200, _rpc_err(req_id, -32603, "Internal server error"), {}

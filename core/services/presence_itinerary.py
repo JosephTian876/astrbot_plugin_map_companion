@@ -239,7 +239,21 @@ class PresenceItineraryMixin(MapServiceBase):
         owner = self.private_owner(rid)
         if not owner:
             raise ValueError("当前窗口不可用，请重新连接。")
-        key = (owner, rid, world.world_id, day.date().isoformat(), info["timezone"])
+        today_iso = day.date().isoformat()
+        key = (owner, rid, world.world_id, today_iso, info["timezone"])
+        if len(self._daily_plan_locks) > 64:
+            stale_keys = [
+                lk
+                for lk, lock_obj in list(self._daily_plan_locks.items())
+                if isinstance(lk, tuple)
+                and len(lk) == 2
+                and isinstance(lk[1], tuple)
+                and len(lk[1]) >= 4
+                and str(lk[1][3]) < today_iso
+                and not lock_obj.locked()
+            ]
+            for lk in stale_keys:
+                self._daily_plan_locks.pop(lk, None)
         gate = self._daily_plan_locks.setdefault((asyncio.get_running_loop(), key), asyncio.Lock())
         async with gate:
             def _read_state():

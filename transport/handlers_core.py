@@ -38,6 +38,8 @@ from .http_core import (
     ok,
     ok_envelope,
     route_handler,
+    safe_handler_error,
+    sanitize_user_error,
     standalone_tile_base,
     text_result,
 )
@@ -109,8 +111,6 @@ async def health(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         {
             "status": "ok",
             "plugin": "astrbot_plugin_map_companion",
-            "port": ctx.bound_port or ctx.preferred_port,
-            "tunnel": ctx.tunnel_manager.status(),
         }
     )
 
@@ -728,7 +728,7 @@ async def memory_atlas_jump(ctx: RouterContext, req: NeutralRequest) -> HttpResu
             "query": query,
         })
     except Exception as exc:
-        return err(f"准备记忆星图跳转失败：{exc}", 400)
+        return safe_handler_error("route:memory_atlas_jump", exc, "准备记忆星图跳转失败，请稍后重试。", prefix="准备记忆星图跳转失败：")
 
 
 @route_handler("worlds")
@@ -754,7 +754,7 @@ async def photos_delete(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             return err("未找到该地点照片钉", 404)
         return ok(res)
     except Exception as exc:
-        return err(str(exc), 400)
+        return safe_handler_error("route:photos_delete", exc, "删除地点照片钉失败，请稍后重试。")
 
 
 @route_handler("memories_delete")
@@ -802,7 +802,7 @@ async def providers(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         return ok(ctx.scene_art_bridge.list_available_providers())
     except Exception as exc:
-        return err(f"查询可用模型列表失败：{exc}", 400)
+        return safe_handler_error("route:providers", exc, "查询可用模型列表失败，请稍后重试。", prefix="查询可用模型列表失败：")
 
 
 @route_handler("skills_tools")
@@ -810,7 +810,7 @@ async def skills_tools(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         return ok(ctx.service.get_skill_tools_status())
     except Exception as exc:
-        return err(f"查询内置技能工具列表失败：{exc}", 400)
+        return safe_handler_error("route:skills_tools", exc, "查询内置技能工具列表失败，请稍后重试。", prefix="查询内置技能工具列表失败：")
 
 
 @route_handler("itinerary_get")
@@ -851,7 +851,7 @@ async def poi_search(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             )
         )
     except Exception as exc:
-        return err(str(exc), 400)
+        return safe_handler_error("route:poi_search", exc, "地理搜索暂不可用，请稍后重试。")
 
 
 def _lat_lng(req: NeutralRequest) -> tuple[float, float]:
@@ -912,7 +912,7 @@ async def geo_solar(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         except Exception as exc:
             if not req.is_dashboard:
                 raise
-            return err(str(exc), 400)
+            return safe_handler_error("route:geo_solar", exc, "计算太阳高度角失败，请稍后重试。")
     return ok(compute_subsolar_point())
 
 
@@ -922,7 +922,7 @@ async def google3d_session(ctx: RouterContext, req: NeutralRequest) -> HttpResul
         payload = await req.json()
         return ok(ctx.service.request_google3d_session(force_new=bool(payload.get("force_new", False))))
     except Exception as exc:
-        return err(str(exc), 400)
+        return safe_handler_error("route:google3d_session", exc, "获取 3D 地图会话失败，请稍后重试。")
 
 
 # --------------------------------------------------------------- WorldPack & offline GeoJSON
@@ -954,7 +954,7 @@ async def worldpack_export(ctx: RouterContext, req: NeutralRequest) -> HttpResul
             )
         return json_result(ok_envelope(res), headers={"Cache-Control": "private, no-store"})
     except Exception as exc:
-        return err(str(exc), 400)
+        return safe_handler_error("route:worldpack_export", exc, "导出世界包失败，请稍后重试。")
 
 
 @route_handler("worldpack_import")
@@ -975,7 +975,7 @@ async def worldpack_import(ctx: RouterContext, req: NeutralRequest) -> HttpResul
             return err("仅私人窗口可以导入世界。", 403)
         return ok(await asyncio.to_thread(ctx.service.import_worldpack, payload, cleaner=sanitize_and_strip_exif))
     except Exception as exc:
-        return err(str(exc), 400)
+        return safe_handler_error("route:worldpack_import", exc, "导入世界包失败，请稍后重试。")
 
 
 @route_handler("wishlist_list")
@@ -1013,7 +1013,7 @@ async def user_return_home(ctx: RouterContext, req: NeutralRequest) -> HttpResul
         )
         return ok(res)
     except Exception as exc:
-        return err(str(exc), 400)
+        return safe_handler_error("route:user_return_home", exc, "确认回到主城失败，请稍后重试。")
 
 
 # --------------------------------------------------------------- Tiles & proxies
@@ -1077,11 +1077,11 @@ async def tile(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             headers={"ETag": etag, "Cache-Control": cache_ctrl, "X-Content-Type-Options": "nosniff"},
         )
     except PermissionError as exc:
-        return err(str(exc), 403)
-    except FileNotFoundError as exc:
-        return err(str(exc), 404)
+        return err(sanitize_user_error(exc, "禁止代理目标瓦片地址"), 403)
+    except FileNotFoundError:
+        return err("未找到目标瓦片资源", 404)
     except Exception as exc:
-        return err(f"Tile proxy unavailable: {exc}", 502)
+        return internal_error("route:tile", exc, "上游瓦片服务暂不可用，请稍后重试。", status=502)
 
 
 @route_handler("tile_b64")
@@ -1100,11 +1100,11 @@ async def tile_b64(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             }
         )
     except PermissionError as exc:
-        return err(str(exc), 403)
-    except FileNotFoundError as exc:
-        return err(str(exc), 404)
+        return err(sanitize_user_error(exc, "禁止代理目标瓦片地址"), 403)
+    except FileNotFoundError:
+        return err("未找到目标瓦片资源", 404)
     except Exception as exc:
-        return err(f"Tile proxy unavailable: {exc}", 502)
+        return internal_error("route:tile_b64", exc, "上游瓦片服务暂不可用，请稍后重试。", status=502)
 
 
 @route_handler("tiles_batch_b64")
@@ -1114,11 +1114,11 @@ async def tiles_batch_b64(ctx: RouterContext, req: NeutralRequest) -> HttpResult
         body = await req.json()
         return ok(await ctx.service.geo_gateway.fetch_tiles_batch_b64(body.get("requests")))
     except ValueError as exc:
-        return err(str(exc), 400)
+        return err(sanitize_user_error(exc), 400)
     except PermissionError as exc:
-        return err(str(exc), 403)
+        return err(sanitize_user_error(exc, "禁止代理目标瓦片地址"), 403)
     except Exception as exc:
-        return err(f"批量瓦片拉取失败：{exc}", 502)
+        return internal_error("route:tiles_batch_b64", exc, "批量瓦片拉取暂不可用，请稍后重试。", status=502)
 
 
 @route_handler("tiles_prefetch")
@@ -1137,11 +1137,11 @@ async def tiles_prefetch(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             return err("瓦片坐标参数 z/x/y 无效", 400)
         return ok(ctx.service.geo_gateway.schedule_neighbor_prefetch(provider, z, x, y))
     except PermissionError as exc:
-        return err(str(exc), 403)
+        return err(sanitize_user_error(exc, "禁止预热目标瓦片源"), 403)
     except ValueError as exc:
-        return err(str(exc), 400)
+        return err(sanitize_user_error(exc), 400)
     except Exception as exc:
-        return err(f"瓦片预热调度失败：{exc}", 400)
+        return internal_error("route:tiles_prefetch", exc, "瓦片预热调度失败，请稍后重试。")
 
 
 _EMPTY_SPRITE_PNG = base64.b64decode(
@@ -1227,7 +1227,7 @@ async def tile_proxy(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             headers["Content-Encoding"] = "gzip"
         return binary(body, clean_ctype, headers=headers)
     except PermissionError as exc:
-        return err(str(exc), 403)
+        return err(sanitize_user_error(exc, "禁止代理目标地址"), 403)
     except Exception as exc:
         low_url = target_url.lower()
         # Graceful empty sprite fallback so transient sprite CDN blips never flood MapLibre
@@ -1252,7 +1252,7 @@ async def tile_proxy(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
                     "X-MC-Fallback": "empty-sprite",
                 },
             )
-        return err(f"Tile/style proxy unavailable: {exc}", 502)
+        return internal_error("route:tile_proxy", exc, "瓦片或样式代理暂不可用，请稍后重试。", status=502)
 
 
 @route_handler("tile_proxy_b64")
@@ -1278,9 +1278,9 @@ async def tile_proxy_b64(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             }
         )
     except PermissionError as exc:
-        return err(str(exc), 403)
+        return err(sanitize_user_error(exc, "禁止代理目标地址"), 403)
     except Exception as exc:
-        return err(f"Tile/style proxy unavailable: {exc}", 502)
+        return internal_error("route:tile_proxy_b64", exc, "瓦片或样式代理暂不可用，请稍后重试。", status=502)
 
 
 @route_handler("tile_style")
@@ -1409,9 +1409,9 @@ async def packs_download(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         payload = await req.json()
         return ok(await ctx.service.start_expansion_pack_download(payload))
     except ValueError as exc:
-        return err(str(exc), 400)
+        return err(sanitize_user_error(exc), 400)
     except Exception as exc:
-        return err(f"启动拓展包下载失败：{exc}", 400)
+        return internal_error("route:packs_download", exc, "启动拓展包下载失败，请稍后重试。")
 
 
 @route_handler("packs_pause")
@@ -1420,9 +1420,9 @@ async def packs_pause(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         payload = await req.json()
         return ok(ctx.service.pause_expansion_pack_download(payload))
     except ValueError as exc:
-        return err(str(exc), 400)
+        return err(sanitize_user_error(exc), 400)
     except Exception as exc:
-        return err(f"暂停拓展包下载失败：{exc}", 400)
+        return internal_error("route:packs_pause", exc, "暂停拓展包下载失败，请稍后重试。")
 
 
 @route_handler("packs_cancel")
@@ -1431,9 +1431,9 @@ async def packs_cancel(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         payload = await req.json()
         return ok(ctx.service.cancel_expansion_pack_download(payload))
     except ValueError as exc:
-        return err(str(exc), 400)
+        return err(sanitize_user_error(exc), 400)
     except Exception as exc:
-        return err(f"取消拓展包下载失败：{exc}", 400)
+        return internal_error("route:packs_cancel", exc, "取消拓展包下载失败，请稍后重试。")
 
 
 @route_handler("packs_import")
@@ -1490,9 +1490,9 @@ async def packs_uninstall(ctx: RouterContext, req: NeutralRequest) -> HttpResult
         pack_id = req.param("pack_id").strip()
         return ok(await asyncio.to_thread(ctx.service.uninstall_expansion_pack, pack_id))
     except ValueError as exc:
-        return err(str(exc), 400)
+        return err(sanitize_user_error(exc), 400)
     except Exception as exc:
-        return err(f"卸载拓展包失败：{exc}", 400)
+        return internal_error("route:packs_uninstall", exc, "卸载拓展包失败，请稍后重试。")
 
 
 @route_handler("packs_uninstall_post")
@@ -1502,9 +1502,9 @@ async def packs_uninstall_post(ctx: RouterContext, req: NeutralRequest) -> HttpR
         pack_id = str(payload.get("pack_id") or "").strip()
         return ok(await asyncio.to_thread(ctx.service.uninstall_expansion_pack, pack_id))
     except ValueError as exc:
-        return err(str(exc), 400)
+        return err(sanitize_user_error(exc), 400)
     except Exception as exc:
-        return err(f"卸载拓展包失败：{exc}", 400)
+        return internal_error("route:packs_uninstall_post", exc, "卸载拓展包失败，请稍后重试。")
 
 
 @route_handler("packs_file_get")
@@ -1523,11 +1523,11 @@ async def packs_file_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             return empty(304, headers=headers)
         return file_result(fpath, headers=headers)
     except PermissionError as exc:
-        return err(str(exc), 403)
+        return err(sanitize_user_error(exc, "无权访问该拓展包文件"), 403)
     except ValueError as exc:
-        return err(str(exc), 400)
-    except FileNotFoundError as exc:
-        return err(str(exc), 404)
+        return err(sanitize_user_error(exc), 400)
+    except FileNotFoundError:
+        return err("未找到请求的拓展包文件", 404)
     except Exception as exc:
         return internal_error("route:packs_file_get", exc, "读取拓展包文件失败，请稍后重试。")
 

@@ -14,6 +14,7 @@ from dataclasses import replace
 from typing import Any
 
 from .. import diagnostics
+from ..config_defaults import DEFAULT_UI_THEME
 from ..coord_transform import haversine_km
 from ..fog_of_war import normalize_world_familiarity, resolve_discovered_place_ids
 from ..indoor_archetypes import VENUE_FURNITURE_TYPES
@@ -537,7 +538,7 @@ class WorldLifecycleService(WorldEditingMixin):
                 "description": payload.get("description") or "",
                 "aesthetic_hint": payload.get("aesthetic_hint") or "",
                 "mode": mode if mode in ("real", "custom") else "custom",
-                "theme_id": payload.get("theme_id") or str(self.config.get("ui_theme", "muji_paper")),
+                "theme_id": payload.get("theme_id") or str(self.config.get("ui_theme", DEFAULT_UI_THEME)),
                 "default_center": payload.get("default_center") or {"lat": 31.2304, "lng": 121.4737, "zoom": 13.0},
                 "default_city": payload.get("default_city") or {},
                 "vector_map": payload.get("vector_map") or {},
@@ -576,6 +577,8 @@ class WorldLifecycleService(WorldEditingMixin):
                 )
                 self.storage.upsert_place(default_place)
             self.storage.save_setting("world_customized", True)
+            if payload.get("theme_id"):
+                self.storage.save_setting(f"world_settings:{world.world_id}", {"ui_theme": True})
         return {"world": world.to_dict()}
 
     async def build_world_from_prompt(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -724,10 +727,8 @@ class WorldLifecycleService(WorldEditingMixin):
                     publish()
                     world = self._install_bundle(bundle, activate_role_id=role_id, override_role_name=role_name)
                     self.storage.save_setting("world_customized", True)
-                    if world.theme_id:
-                        self.storage.save_setting("ui_theme", world.theme_id)
-            if world.theme_id:
-                self.config["ui_theme"] = world.theme_id
+                    if preferred_theme and world.theme_id:
+                        self.storage.save_setting(f"world_settings:{world.world_id}", {"ui_theme": True})
             return world, rollback_id
 
         world, rollback_id = await asyncio.to_thread(install)

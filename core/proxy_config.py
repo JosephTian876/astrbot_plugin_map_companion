@@ -16,6 +16,7 @@ import gzip
 import io
 import ipaddress
 import os
+import posixpath
 import socket
 import time
 import urllib.error
@@ -23,7 +24,7 @@ import urllib.request
 import zlib
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple, Protocol, runtime_checkable
-from urllib.parse import urlencode, urlparse, urlsplit, urlunsplit
+from urllib.parse import unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 from . import diagnostics
 
@@ -483,13 +484,16 @@ def normalize_bypass_domains(raw: Any, *, fallback_default: bool = True) -> list
 
 
 def _is_non_public_ip(host: str) -> bool:
-    raw = host.strip().strip("[]")
+    raw = host.strip().strip("[]").split("%", 1)[0]
     try:
         ip = ipaddress.ip_address(raw)
     except ValueError:
         return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
     return bool(
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -689,12 +693,32 @@ def is_ssrf_safe_proxy_target(
         return False, f"域名「{host}」不在开源地图瓦片/样式安全白名单内"
 
     raw_path = parsed.path or ""
-    if ".." in raw_path.split("/"):
+    if "\\" in raw_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        return False, "SSRF 安全策略禁止代理包含非法路径字符的地址"
+    decoded_path = raw_path
+    for _ in range(5):
+        next_path = unquote(decoded_path)
+        if next_path == decoded_path:
+            break
+        decoded_path = next_path
+    if "\\" in decoded_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded_path):
+        return False, "SSRF 安全策略禁止代理包含非法路径字符的地址"
+    raw_segments = raw_path.split("/")
+    decoded_segments = decoded_path.split("/")
+    if any(seg in (".", "..") for seg in raw_segments) or any(seg in (".", "..") for seg in decoded_segments):
         return False, "SSRF 安全策略禁止代理包含路径遍历的地址"
+    norm_path = posixpath.normpath(decoded_path or "/")
+    if decoded_path.endswith("/") and not norm_path.endswith("/"):
+        norm_path += "/"
     required_prefixes = ALLOWED_PROXY_HOST_PATH_PREFIXES.get(host)
     if required_prefixes:
-        low_path = raw_path.lower()
-        if not any(low_path.startswith(prefix) for prefix in required_prefixes):
+        low_raw = raw_path.lower()
+        low_decoded = decoded_path.lower()
+        low_norm = norm_path.lower()
+        if not any(
+            low_raw.startswith(prefix) and low_decoded.startswith(prefix) and low_norm.startswith(prefix)
+            for prefix in required_prefixes
+        ):
             return False, f"域名「{host}」仅允许代理公开地图高程/注记路径，已拦截越界请求"
     return True, ""
 
