@@ -151,7 +151,7 @@ def _seed_european_city_world(svc: MapCompanionService, *, role_id: str = "role_
         current_lng=home_place.lng,
         activity="在客厅看窗外",
     )
-    svc.storage.upsert_presence(presence)
+    svc.storage.activate_presence(presence)
     return world, home_place, cafe_place, home_space
 
 
@@ -525,19 +525,19 @@ class TestSleepSSOTAndTimezoneAlignment(unittest.TestCase):
         bridge = CompanionBridge(self.svc)
         bridge._host_api = _FakeHost()
         bridge._registration_id = "reg_identity_check"
-        snap = bridge.get_companion_snapshot()
+        from core.services.role_scope import bind_memory_target
+        from memory_fixture import private_target
+        with bind_memory_target(private_target("user_9988")(role_id="role_sync")):
+            snap = bridge.get_companion_snapshot(role_id="role_sync")
         self.assertGreaterEqual(len(captured_calls), 1)
         self.assertEqual(captured_calls[0]["user_id"], "user_9988")
         self.assertEqual(captured_calls[0]["role_id"], "role_sync")
         self.assertTrue(snap["is_sleeping"])
         self.assertEqual(snap["effective_timezone"], "Asia/Shanghai")
-        for sql, params in queried_sql:
-            self.assertNotIn("sleep.status", sql)
-            self.assertNotIn("sleep.status", params)
+        self.assertEqual(queried_sql, [])
 
-    def test_plan_a_role_life_timezone_sql_world_live_context_and_stale_slice_gate(self) -> None:
-        """Verify all 4 Plan-A items from #891: role.life.* SQL priority, world_live_context.timezone_mode & stale slice gating."""
-        # 1. SQL fallback probes role.life.timezone_mode / role.life.sleep_timezone / role.life.timezone FIRST
+    def test_public_timezone_world_live_context_and_stale_slice_gate(self) -> None:
+        """The public timezone policy determines the display mode without private SQL probes."""
         captured_params: list[tuple[Any, ...]] = []
 
         class _FakeConfigStore:
@@ -552,17 +552,14 @@ class TestSleepSSOTAndTimezoneAlignment(unittest.TestCase):
 
         bridge = CompanionBridge(self.svc)
         bridge._host_api = types.SimpleNamespace(
+            get_timezone_policy=lambda **kw: {"timezone_mode": "follow_user", "effective_role_timezone": "Asia/Shanghai"},
             controller=types.SimpleNamespace(
                 runtime=types.SimpleNamespace(configuration_store=_FakeConfigStore())
             )
         )
         bridge._registration_id = "reg_tz_sql"
         prof = bridge.get_connected_role_profile()
-        self.assertTrue(captured_params)
-        self.assertEqual(
-            captured_params[0][:3],
-            ("role.life.timezone_mode", "role.life.sleep_timezone", "role.life.timezone"),
-        )
+        self.assertEqual(captured_params, [])
         self.assertEqual(prof["timezone_mode"], "follow_user")
         self.assertEqual(prof["effective_role_timezone"], "Asia/Shanghai")
 
@@ -707,6 +704,62 @@ class TestPhotoPinSyncCaptionsAndAutonomy(unittest.TestCase):
         self.assertEqual(upd["pin"]["caption"], "手冲咖啡与阳光窗边")
         del_res = self.svc.delete_photo_pin(pin_id, role_id="role_sync")
         self.assertTrue(del_res["deleted"])
+
+    def test_photo_taken_in_transit_keeps_its_location_after_arrival_and_restart(self) -> None:
+        from dataclasses import replace
+        from core.world_models import PhotoPin
+
+        origin = self.svc.storage.get_presence("role_sync")
+        now = datetime.now(timezone.utc)
+        tr = {
+            "journey_id": "trip_a", "mode": "walk", "from_place_id": self.home_place.place_id,
+            "to_place_id": self.cafe_place.place_id, "to_place_name": self.cafe_place.name,
+            "started_at": (now - timedelta(minutes=1)).isoformat(),
+            "eta_at": (now + timedelta(minutes=9)).isoformat(),
+            "current_lat": 47.374, "current_lng": 8.542, "progress": 0.1,
+        }
+        moving = replace(origin, state="commuting", transit=tr, current_lat=47.374, current_lng=8.542)
+        self.svc.storage.upsert_presence(moving)
+
+        async def arrive_before_image(*args, **kwargs):
+            self.svc.storage.upsert_presence(replace(origin, current_place_id=self.cafe_place.place_id))
+            return PNG_A, "fixture"
+
+        self.sbridge._invoke_image_backend = arrive_before_image
+        result = asyncio.run(self.sbridge.generate_scene_art(
+            role_id="role_sync", place_id=self.home_place.place_id, force=True,
+            trigger_source="auto:scene_opened", save_to_companion_album=False,
+        ))
+        pin, entry = result["pin"], result["album_entry"]
+        assert pin["en_route"] and pin["lat"] == 47.374 and pin["lng"] == 8.542
+        assert pin["taken_at"] == entry["created_at"]
+        assert pin["journey_id"] == entry["capture"]["journey_id"] == "trip_a"
+        assert entry["place_id"] == self.cafe_place.place_id
+        assert entry["capture"]["from_place_id"] == self.home_place.place_id
+        wall = self.svc.list_unified_photos(role_id="role_sync")
+        assert wall["total"] == 1
+        assert wall["photos"][0]["lat"] == 47.374 and wall["photos"][0]["en_route"]
+        with self.svc.storage.transaction():
+            for idx in range(410):
+                self.svc.storage.add_photo_pin(PhotoPin(
+                    pin_id=f"extra_{idx}", role_id="role_sync", world_id=self.world.world_id,
+                    place_id=self.home_place.place_id, caption=str(idx), capture={"lat": 12.0, "lng": 34.0},
+                ))
+        self.svc.close()
+        self.svc = MapCompanionService(
+            data_dir=Path(self._tmp.name), config={"default_role_id": "role_sync"}, offline_weather_only=True,
+        )
+        stored = self.svc.storage.list_photo_pins(
+            self.world.world_id, role_id="role_sync", pin_id=pin["pin_id"],
+        )[0]
+        assert stored.capture["lat"] == 47.374 and stored.capture["journey_id"] == "trip_a"
+        assert self.svc.storage.get_travel_album_entry(entry["entry_id"])["capture"]["lat"] == 47.374
+        again = self.svc.pin_photo({
+            "role_id": "role_sync", "world_id": self.world.world_id, "place_id": self.home_place.place_id,
+            "art_key": pin["art_key"], "lat": 1, "lng": 2,
+        })
+        assert again["deduplicated"] and again["pin"]["pin_id"] == pin["pin_id"]
+        assert again["pin"]["lat"] == 47.374 and again["pin"]["en_route"]
 
     def test_scene_art_default_pin_to_place_dedup_and_sse(self) -> None:
         """Manual & arrival scene art default pin_to_place=True, dedup by art_key/sha256, and emit photo_pinned SSE."""

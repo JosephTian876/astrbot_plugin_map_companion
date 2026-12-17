@@ -2,8 +2,8 @@
 
 Pure ``core/`` module: stdlib-only (ZERO AstrBot / aiohttp / httpx / bridges imports).
 
-Consolidates contiguous fragmented ``transportation:line`` layers (such as OpenFreeMap
-Liberty's 58 separate road casing/fill sub-layers) into compact ``match`` + top-level
+Consolidates contiguous fragmented ``transportation:line`` layers into compact
+``match`` + top-level
 ``interpolate`` layers while preserving:
 - Exact painter's Z-order via contiguous run grouping + ``line-sort-key``;
 - Exact mathematically identical ``line-width`` curves at every zoom level (exponential
@@ -23,6 +23,17 @@ _CANON_JSON_KW = {"sort_keys": True, "separators": (",", ":"), "ensure_ascii": F
 
 def _canon(obj: Any) -> str:
     return json.dumps(obj, **_CANON_JSON_KW)
+
+
+def _numeric_ramp_predicate(pred: list[Any]) -> bool:
+    # Only numeric equality and its exact complement share a discriminator.
+    # All other tests remain intact in the shared predicate list.
+    return (
+        len(pred) == 3
+        and pred[0] in ("==", "!=")
+        and type(pred[2]) in (int, float)
+        and pred[2] == 1
+    )
 
 
 def _extract_class_and_ramp(
@@ -68,28 +79,11 @@ def _extract_class_and_ramp(
                     continue
                 return None
 
-            if lhs == "ramp":
-                if op == "==" and len(pred) == 3 and pred[2] in (1, True, "1"):
-                    if ramp_mode not in ("any", "1"):
-                        return None
-                    ramp_mode = "1"
-                    continue
-                if op == "!=" and len(pred) == 3 and pred[2] in (1, True, "1"):
-                    if ramp_mode not in ("any", "0"):
-                        return None
-                    ramp_mode = "0"
-                    continue
-                if op == "==" and len(pred) == 3 and pred[2] in (0, False, "0"):
-                    if ramp_mode not in ("any", "0"):
-                        return None
-                    ramp_mode = "0"
-                    continue
-                if op == "!has" and len(pred) == 2:
-                    if ramp_mode not in ("any", "0"):
-                        return None
-                    ramp_mode = "0"
-                    continue
-                return None
+            if lhs == "ramp" and _numeric_ramp_predicate(pred):
+                if ramp_mode != "any":
+                    return None
+                ramp_mode = "1" if op == "==" else "0"
+                continue
 
             shared_preds.append(pred)
             continue
@@ -144,24 +138,11 @@ def _extract_class_and_ramp(
             if lhs == ["get", "class"]:
                 return None
 
-            # Expression ramp predicates
-            if lhs == ["get", "ramp"]:
-                if op == "==" and len(pred) == 3 and pred[2] in (1, True, "1"):
-                    if ramp_mode not in ("any", "1"):
-                        return None
-                    ramp_mode = "1"
-                    continue
-                if op == "!=" and len(pred) == 3 and pred[2] in (1, True, "1"):
-                    if ramp_mode not in ("any", "0"):
-                        return None
-                    ramp_mode = "0"
-                    continue
-                if op == "==" and len(pred) == 3 and pred[2] in (0, False, "0"):
-                    if ramp_mode not in ("any", "0"):
-                        return None
-                    ramp_mode = "0"
-                    continue
-                return None
+            if lhs == ["get", "ramp"] and _numeric_ramp_predicate(pred):
+                if ramp_mode != "any":
+                    return None
+                ramp_mode = "1" if op == "==" else "0"
+                continue
 
             shared_preds.append(pred)
             continue
@@ -181,6 +162,8 @@ def _parse_numeric_zoom_curve(raw: Any) -> tuple[str, float, tuple[tuple[float, 
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         return ("const", 1.0, ((0.0, float(raw)),))
     if isinstance(raw, dict):
+        if set(raw) - {"base", "stops"} or type(raw.get("base", 1)) not in (int, float):
+            return None
         stops_raw = raw.get("stops")
         if not isinstance(stops_raw, list) or not stops_raw:
             return None
@@ -200,8 +183,8 @@ def _parse_numeric_zoom_curve(raw: Any) -> tuple[str, float, tuple[tuple[float, 
             ):
                 return None
             stops.append((float(z), float(v)))
-        kind = "linear" if abs(base - 1.0) < 1e-6 else "exp"
-        return (kind, 1.0 if kind == "linear" else round(base, 4), tuple(stops))
+        kind = "linear" if base == 1.0 else "exp"
+        return (kind, 1.0 if kind == "linear" else base, tuple(stops))
     if isinstance(raw, list) and len(raw) >= 5 and raw[0] == "interpolate" and raw[2] == ["zoom"]:
         interp = raw[1]
         if interp == ["linear"]:
@@ -214,8 +197,8 @@ def _parse_numeric_zoom_curve(raw: Any) -> tuple[str, float, tuple[tuple[float, 
             and not isinstance(interp[1], bool)
             and float(interp[1]) > 0
         ):
-            base = round(float(interp[1]), 4)
-            kind = "linear" if abs(base - 1.0) < 1e-6 else "exp"
+            base = float(interp[1])
+            kind = "linear" if base == 1.0 else "exp"
             if kind == "linear":
                 base = 1.0
         else:
@@ -253,7 +236,7 @@ def eval_zoom_curve(curve_kind: str, base: float, stops: tuple[tuple[float, floa
             span = z1 - z0
             if span <= 0:
                 return v1
-            if curve_kind == "linear" or abs(base - 1.0) < 1e-6:
+            if curve_kind == "linear" or base == 1.0:
                 t = (zoom - z0) / span
             else:
                 denom = (base ** span) - 1.0
@@ -267,11 +250,13 @@ def _parse_color_spec(raw: Any) -> tuple[str, Any, tuple[float, ...]] | None:
     if isinstance(raw, str) and raw:
         return ("const", raw, ())
     if isinstance(raw, dict):
+        if set(raw) - {"base", "stops"} or type(raw.get("base", 1)) not in (int, float):
+            return None
         stops_raw = raw.get("stops")
         if not isinstance(stops_raw, list) or not stops_raw:
             return None
         base = float(raw.get("base", 1.0))
-        if abs(base - 1.0) > 1e-6:
+        if base != 1.0:
             return None
         pairs: list[tuple[float, str]] = []
         for pair in stops_raw:
@@ -280,7 +265,7 @@ def _parse_color_spec(raw: Any) -> tuple[str, Any, tuple[float, ...]] | None:
             z, col = pair
             if isinstance(z, bool) or not isinstance(z, (int, float)) or not isinstance(col, str) or not col:
                 return None
-            pairs.append((round(float(z), 4), col))
+            pairs.append((float(z), col))
         return ("zoom_linear", tuple(pairs), tuple(z for z, _ in pairs))
     if (
         isinstance(raw, list)
@@ -295,7 +280,7 @@ def _parse_color_spec(raw: Any) -> tuple[str, Any, tuple[float, ...]] | None:
             z, col = raw[i], raw[i + 1]
             if isinstance(z, bool) or not isinstance(z, (int, float)) or not isinstance(col, str) or not col:
                 return None
-            pairs.append((round(float(z), 4), col))
+            pairs.append((float(z), col))
         return ("zoom_linear", tuple(pairs), tuple(z for z, _ in pairs))
     return None
 
@@ -334,6 +319,12 @@ def _extract_candidate(layer: Any) -> dict[str, Any] | None:
         return None
     flavor, classes, ramp_mode, shared_keys, shared_preds = parsed_filter
 
+    if set(layer) - {"id", "type", "source", "source-layer", "filter", "layout", "paint", "minzoom", "maxzoom"}:
+        return None
+    if not isinstance(layer.get("layout", {}), dict):
+        return None
+    if any(type(layer.get(key, 0)) not in (float, int) for key in ("minzoom", "maxzoom")):
+        return None
     layout = dict(layer.get("layout") or {})
     if "line-sort-key" in layout:
         return None
@@ -452,10 +443,9 @@ def _merge_run(run: list[dict[str, Any]], merged_idx: int) -> dict[str, Any]:
                 branches.append(["all", ["==", "ramp", 1], cp1])
             union_pred: list[Any] = branches[0] if len(branches) == 1 else ["any", *branches]
         else:
-            matched_keys = list(
-                dict.fromkeys(k for c in run for k in _discriminator_keys(c["classes"], c["ramp_mode"], True))
-            )
-            union_pred = ["match", key_expr, matched_keys, True, False]
+            # Original typed filters reject numeric class values before any string conversion.
+            union_pred = ["any", *(copy.deepcopy(c["layer"]["filter"]) for c in run)]
+            shared_preds = []
         merged_filter = ["all", *shared_preds, union_pred] if shared_preds else union_pred
 
     # 2. Painter's Z-order rank (later original layers always paint on top)
@@ -494,11 +484,11 @@ def _merge_run(run: list[dict[str, Any]], merged_idx: int) -> dict[str, Any]:
         merged_color = color_expr
 
     # 3. Exact zoom-hoisted line-width expression (MapLibre spec: ["zoom"] strictly at top level!)
-    group_minzoom = min(c["minzoom"] for c in run)
+    group_minzoom = first["minzoom"]
     non_const_curves = [c["width_curve"] for c in run if c["width_curve"][0] != "const"]
-    if not non_const_curves and all(abs(c["minzoom"] - group_minzoom) < 1e-6 for c in run):
+    if not non_const_curves:
         w_pairs = [
-            (k, round(c["width_curve"][2][0][1], 5))
+            (k, c["width_curve"][2][0][1])
             for c in run
             for k in _discriminator_keys(c["classes"], c["ramp_mode"], include_ramp)
         ]
@@ -507,17 +497,7 @@ def _merge_run(run: list[dict[str, Any]], merged_idx: int) -> dict[str, Any]:
         interp_kind, interp_base = ("linear", 1.0)
         if non_const_curves:
             interp_kind, interp_base = non_const_curves[0][0], non_const_curves[0][1]
-        knots_set: set[float] = set()
-        for c in run:
-            for z, _ in c["width_curve"][2]:
-                if z >= c["minzoom"]:
-                    knots_set.add(round(z, 4))
-            if c["minzoom"] > group_minzoom:
-                knots_set.add(round(max(0.0, c["minzoom"] - 0.01), 4))
-                knots_set.add(round(c["minzoom"], 4))
-            else:
-                knots_set.add(round(c["minzoom"], 4))
-        knots = sorted(knots_set)
+        knots = sorted({z for _, _, stops in non_const_curves for z, _ in stops})
         if len(knots) == 1:
             knots.append(knots[0] + 1.0)
         interp_spec: list[Any] = ["linear"] if interp_kind == "linear" else ["exponential", interp_base]
@@ -525,11 +505,8 @@ def _merge_run(run: list[dict[str, Any]], merged_idx: int) -> dict[str, Any]:
         for kz in knots:
             z_pairs: list[tuple[str, float]] = []
             for c in run:
-                if kz < c["minzoom"] - 1e-6:
-                    val = 0.0
-                else:
-                    ck, cb, cstops = c["width_curve"]
-                    val = round(eval_zoom_curve(ck, cb, cstops, kz), 5)
+                ck, cb, cstops = c["width_curve"]
+                val = eval_zoom_curve(ck, cb, cstops, kz)
                 for k in _discriminator_keys(c["classes"], c["ramp_mode"], include_ramp):
                     z_pairs.append((k, val))
             width_expr.append(kz)
@@ -544,7 +521,7 @@ def _merge_run(run: list[dict[str, Any]], merged_idx: int) -> dict[str, Any]:
         "line-width": merged_width,
     }
     if first["opacity_is_const"]:
-        if any(abs(op - 1.0) > 1e-6 for _, op in opacity_pairs):
+        if any(op != 1.0 for _, op in opacity_pairs):
             merged_paint["line-opacity"] = _build_match_expr(key_expr, opacity_pairs, 1.0)
     else:
         merged_paint["line-opacity"] = copy.deepcopy(first["opacity_raw"])
@@ -565,11 +542,15 @@ def _merge_run(run: list[dict[str, Any]], merged_idx: int) -> dict[str, Any]:
     return out_layer
 
 
-def consolidate_transportation_layers(layers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def consolidate_transportation_layers(
+    layers: list[dict[str, Any]], *, feature_colors: bool = False,
+) -> list[dict[str, Any]]:
     """Losslessly consolidate contiguous compatible ``transportation:line`` layers.
 
-    Reduces fragmented road sub-layers (e.g. 58 -> ~12-16) with zero visual difference,
-    strictly preserving Z-order, color/width curves, minzoom bounds, and dashed layers.
+    Merge only equal visibility intervals. A width ramp cannot reproduce a hard
+    visibility boundary, even if adjacent conditions use the same color.
+    Keep the original color uniforms by default. Switching to per-feature
+    attributes can change antialiased edge pixels on WebGL renderers.
     """
     if not layers:
         return layers
@@ -619,6 +600,8 @@ def consolidate_transportation_layers(layers: list[dict[str, Any]]) -> list[dict
             cand["shared_keys"],
             cand["layout_key"],
             cand["opacity_expr_key"],
+            None if feature_colors else _canon(cand["layer"]["paint"]["line-color"]),
+            cand["minzoom"],
             cand["maxzoom"],
         )
         ck, cb, _ = cand["width_curve"]

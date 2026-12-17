@@ -6,14 +6,17 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 
 from __future__ import annotations
 
-import logging
-
 import asyncio
 import inspect
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from .. import diagnostics
+from ..chat_receipts import ChatOperation
+from ..place_requests import PlaceRequest
+from ..memory_recall import normalize_capsule, rank_capsules
+from ..public_scope import public_world, public_place, public_snapshot
 from ..world_context_writer import (
     STANDALONE_SPATIAL_GUIDANCE,
     build_world_live_context,
@@ -26,7 +29,6 @@ from ..world_models import (
     MOOD_LABELS,
     PlaceMemory,
     PlaceNode,
-    PresenceState,
     SceneMessage,
     SceneSnapshot,
     WeatherInfo,
@@ -36,8 +38,6 @@ from ..world_models import (
 )
 from .base import MapServiceBase
 from .role_scope import current_scope, role_scoped
-
-logger = logging.getLogger(__name__)
 
 
 class MemoryChatService(MapServiceBase):
@@ -53,6 +53,7 @@ class MemoryChatService(MapServiceBase):
         place_id: str | None = None,
         room_id: str | None = None,
         furniture: str = "",
+        furniture_id: str = "",
         limit: int = 8,
         scope: str = "private",
         user_id: str | None = None,
@@ -74,12 +75,13 @@ class MemoryChatService(MapServiceBase):
         eff_uid = str(user_id or current_scope()[0] or "").strip()[:64]
 
         def _resolve_mem_target_sync():
-            r_id, w, pres, cur_pl = self.resolve_active_context(role_id, world_id)
+            r_id, w, pres, cur_pl = self.resolve_active_context(role_id, world_id, auto_advance_commute=False)
             t_place = cur_pl
             if place_id:
                 found = self.storage.get_place(w.world_id, str(place_id).strip())
-                if found is not None:
-                    t_place = found
+                if found is None:
+                    raise ValueError("目标地点已变更，请刷新后重新选择。")
+                t_place = found
             in_sp = self._resolve_indoor_for_place(w.world_id, t_place)
             return r_id, w, pres, cur_pl, t_place, in_sp
 
@@ -99,87 +101,50 @@ class MemoryChatService(MapServiceBase):
             for rm in indoor_space.rooms:
                 if rm.room_id == clean_room_id or rm.name == clean_room_id:
                     resolved_room_name = rm.name
+                    clean_room_id = rm.room_id
                     break
-        if not resolved_room_name and clean_room_id:
-            resolved_room_name = clean_room_id
+        if not resolved_room_name:
+            clean_room_id = ""
 
         clean_furniture = str(furniture or "").strip()[:60]
         bounded_limit = max(1, min(30, int(limit or 8)))
 
+        target = {
+            "room_id": clean_room_id,
+            "room_name": resolved_room_name,
+            "furniture_id": str(furniture_id or "").strip()[:120],
+            "furniture_name": clean_furniture,
+            "limit": bounded_limit,
+        }
         capsules: list[dict[str, Any]] = []
         querier = self._location_memory_querier
         if callable(querier):
             try:
-                q_kwargs: dict[str, Any] = {
-                    "room_name": resolved_room_name,
-                    "furniture_name": clean_furniture,
-                    "limit": bounded_limit,
-                    "role_id": rid,
-                    "world_id": world.world_id,
-                    "place_id": target_place.place_id,
-                    "scope_kind": norm_scope,
-                }
-                if eff_uid:
-                    try:
-                        q_sig = inspect.signature(querier)
-                        if "user_id" in q_sig.parameters or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD for p in q_sig.parameters.values()
-                        ):
-                            q_kwargs["user_id"] = eff_uid
-                    except (TypeError, ValueError):
-                        pass
-                res = querier(
-                    target_place.name,
-                    resolved_city,
-                    **q_kwargs,
-                )
-                if inspect.isawaitable(res):
-                    res = await res
+                result = self._call_memory_hook(querier, {
+                    "place_name": target_place.name, "city": resolved_city, **target,
+                    "role_id": rid, "world_id": world.world_id, "place_id": target_place.place_id,
+                    "scope_kind": norm_scope, "user_id": eff_uid,
+                })
+                res = await result if inspect.isawaitable(result) else result
                 if isinstance(res, list):
                     capsules = [dict(item) for item in res if isinstance(item, Mapping)]
             except Exception as exc:
-                logger.debug("Location memory querier fallback: %s", exc)
-                capsules = []
-        else:
-            # Standalone fallback directly from local SQLite place_memories
-            local_mems = await asyncio.to_thread(
-                self.storage.list_place_memories,
-                world.world_id,
-                place_id=target_place.place_id,
-                include_private=True,
-                limit=bounded_limit,
-                role_id=rid,
+                diagnostics.logger.debug("Location memory querier fallback: %s", type(exc).__name__)
+        if not capsules:
+            memories = await asyncio.to_thread(
+                self.storage.list_place_memories, world.world_id, place_id=target_place.place_id,
+                include_private=True, limit=max(16, bounded_limit * 2), role_id=rid,
+                room_id=clean_room_id, room_name=resolved_room_name,
+                furniture_id=target["furniture_id"], furniture=clean_furniture,
             )
-            for mem in local_mems:
-                md = mem.metadata if isinstance(mem.metadata, dict) else {}
-                body = " ".join(str(mem.content or "").split()).strip()
-                if not body:
-                    continue
-                capsules.append(
-                    {
-                        "id": mem.memory_id,
-                        "memory_id": mem.memory_id,
-                        "title": str(mem.title or f"{target_place.name} · 记忆胶囊")[:80],
-                        "summary": body[:119] + "…" if len(body) > 120 else body,
-                        "content": body[:2000],
-                        "place_id": str(md.get("geo_place_id") or mem.place_id or target_place.place_id)[:120],
-                        "world_id": str(md.get("geo_world_id") or mem.world_id or world.world_id)[:120],
-                        "place_name": str(md.get("geo_place_name") or target_place.name)[:80],
-                        "city": str(md.get("geo_city") or resolved_city)[:60],
-                        "room_name": str(md.get("room_name") or resolved_room_name)[:60],
-                        "furniture": str(md.get("furniture") or clean_furniture)[:60],
-                        "emotion": str(md.get("emotion") or md.get("mood_label") or "")[:40],
-                        "created_at": mem.created_at,
-                        "visibility": str(mem.visibility or "private_pair"),
-                        "source": "local",
-                        "can_delete": True,
-                        "image_url": str(md.get("image_url") or "")[:512],
-                        "art_key": str(md.get("art_key") or "")[:120],
-                        "cache_key": str(md.get("cache_key") or "")[:120],
-                        "album_entry_id": str(md.get("album_entry_id") or "")[:120],
-                        "metadata": dict(md),
-                    }
+            for memory in memories:
+                row = normalize_capsule(
+                    memory.to_dict(), source="local", fallback_place_name=target_place.name,
+                    fallback_city=resolved_city,
                 )
+                if row:
+                    capsules.append(row)
+            capsules = rank_capsules(capsules, **target)
 
         return {
             "memories": capsules[:bounded_limit],
@@ -189,7 +154,9 @@ class MemoryChatService(MapServiceBase):
             "place_name": target_place.name,
             "city": resolved_city,
             "room_name": resolved_room_name,
+            "room_id": clean_room_id,
             "furniture": clean_furniture,
+            "furniture_id": target["furniture_id"],
         }
 
     @staticmethod
@@ -276,6 +243,19 @@ class MemoryChatService(MapServiceBase):
 
     @role_scoped
     async def scene_chat(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        request_id = str(payload.get("request_id") or "").strip()
+        owner = self.private_owner(payload.get("role_id"))
+        if not request_id or self._normalize_scope(payload) != "private":
+            return await self._scene_chat(payload, "", owner)
+        if len(request_id) > 128:
+            raise ValueError("请求编号过长。")
+        # Serialize only retries of this operation, never unrelated chats or different windows.
+        key = (asyncio.get_running_loop(), owner, request_id)
+        lock = self._chat_operations.setdefault(key, asyncio.Lock())
+        async with lock:
+            return await self._scene_chat(payload, request_id, owner)
+
+    async def _scene_chat(self, payload: Mapping[str, Any], request_id: str, owner: str | None) -> dict[str, Any]:
         scope = self._normalize_scope(payload)
         is_group = scope == "group"
         text = str(payload.get("text") or "").strip()
@@ -283,27 +263,41 @@ class MemoryChatService(MapServiceBase):
             raise ValueError("text is required")
 
         def _resolve_chat_target_sync():
-            _, w, pres, cur_pl = self.resolve_active_context(payload.get("role_id"))
+            _, w, pres, cur_pl = self.resolve_active_context(
+                payload.get("role_id"), payload.get("world_id"), auto_advance_commute=False,
+            )
             pl = cur_pl
             req_place_id = payload.get("place_id") or payload.get("landmark_id")
             if not req_place_id and isinstance(payload.get("context"), Mapping):
                 req_place_id = payload["context"].get("landmark_id") or payload["context"].get("place_id")
             if req_place_id:
                 found = self.storage.get_place(w.world_id, str(req_place_id))
-                if found is not None:
-                    pl = found
+                if found is None or (is_group and found.kind == "wishlist"):
+                    raise ValueError("该地标不可用，请重新选择。")
+                pl = found
             return w, pres, pl
 
         world, presence, place = await asyncio.to_thread(_resolve_chat_target_sync)
 
         mode = str(payload.get("mode") or "scene").strip()[:32] or "scene"
-        sync_to_qq = bool(payload.get("sync_to_qq", False)) and (not is_group)
-        norm_context = self._normalize_quick_chat_context(payload, place=place)
+        sync_to_qq = payload.get("sync_to_qq") is True and not is_group
+        norm_context = {"surface": "scene"} if is_group else self._normalize_quick_chat_context(payload, place=place)
         snapshot_before = await self._build_snapshot_async(
             world=world, presence=presence, place=place, scope_kind=scope
         )
         local_hhmm = snapshot_before.local_time_label[:5] if snapshot_before.local_time_label else utc_now_iso()[11:16]
         visibility = "public" if is_group else "private_pair"
+        if not is_group and (not owner or self.private_owner(world.role_id) != owner):
+            raise ValueError("会话不可用，请重新连接。")
+        operation = None
+        if request_id:
+            operation = ChatOperation.create(
+                owner, world.role_id, world.world_id, place.place_id, request_id,
+                [text, mode, sync_to_qq, norm_context, payload.get("reply_text_override"), payload.get("mood_override")],
+            )
+            earlier = await asyncio.to_thread(operation.reserve, self.storage)
+            if earlier is not None:
+                return {**earlier, "context": norm_context, "scene_snapshot": snapshot_before.to_dict()}
 
         user_msg = SceneMessage(
             id=new_id("msg"),
@@ -318,10 +312,14 @@ class MemoryChatService(MapServiceBase):
             visibility=visibility,
         )
 
+        request_id = request_id or user_msg.id
         reply_text = ""
         next_mood = ""
         reply_source = ""
         synced_to_qq = False
+        history_recorded = False
+        delivery_status = "not_requested" if not sync_to_qq else "unknown"
+        refused = False
 
         if not is_group:
             override_raw = str(payload.get("reply_text_override") or "").strip()
@@ -334,10 +332,11 @@ class MemoryChatService(MapServiceBase):
         # (group snapshot_dict is already privacy-sanitized and sync_to_qq is forced False).
         if not reply_text and callable(self._scene_chat_handler):
             try:
-                handler_payload = dict(payload)
+                handler_payload = {} if is_group else dict(payload)
                 handler_payload.setdefault("role_id", world.role_id)
                 handler_payload.setdefault("world_id", world.world_id)
                 handler_payload["place_id"] = place.place_id
+                handler_payload["request_id"] = request_id
                 handler_payload["text"] = text
                 handler_payload["mode"] = mode
                 handler_payload["scope"] = scope
@@ -370,7 +369,7 @@ class MemoryChatService(MapServiceBase):
                 if is_group:
                     handler_payload.pop("reply_text_override", None)
                     handler_payload.pop("mood_override", None)
-                snapshot_dict = snapshot_before.to_dict()
+                snapshot_dict = public_snapshot(snapshot_before.to_dict()) if is_group else snapshot_before.to_dict()
                 sig = inspect.signature(self._scene_chat_handler)
                 params = list(sig.parameters.values())
                 accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
@@ -385,8 +384,8 @@ class MemoryChatService(MapServiceBase):
                         payload=handler_payload,
                         scene_snapshot=snapshot_dict,
                         role_id=world.role_id,
-                        world=world.to_dict(),
-                        place=place.to_dict(),
+                        world=public_world(world.to_dict()) if is_group else world.to_dict(),
+                        place=public_place(place.to_dict()) if is_group else place.to_dict(),
                         presence=(
                             self._sanitize_presence_for_group(presence.to_dict())
                             if is_group
@@ -401,21 +400,24 @@ class MemoryChatService(MapServiceBase):
                 if asyncio.iscoroutine(ext_res) or hasattr(ext_res, "__await__"):
                     ext_res = await ext_res
                 if isinstance(ext_res, Mapping):
-                    if ext_res.get("ok") is not False:
+                    refused = ext_res.get("ok") is False
+                    if not refused:
                         reply_text = str(ext_res.get("reply") or ext_res.get("text") or "").strip()
                         next_mood = str(ext_res.get("mood") or "").strip()
                         if reply_text:
                             reply_source = "scene_chat_bridge"
-                            synced_to_qq = bool(ext_res.get("synced_to_qq", sync_to_qq))
+                            history_recorded = ext_res.get("history_recorded") is True and not is_group
+                            synced_to_qq = sync_to_qq and (ext_res.get("delivered") is True or ext_res.get("synced_to_qq") is True)
+                            if sync_to_qq:
+                                delivery_status = "delivered" if synced_to_qq else str(ext_res.get("delivery_status") or "unknown")
                 elif isinstance(ext_res, str) and ext_res.strip():
                     reply_text = ext_res.strip()
                     reply_source = "scene_chat_bridge"
-                    synced_to_qq = bool(sync_to_qq)
             except Exception as exc:
-                logger.debug("Optional scene_chat_handler unavailable: %s", exc)
+                diagnostics.logger.debug("Optional scene_chat_handler unavailable: %s", type(exc).__name__)
 
         # Fallback to real configured AstrBot LLM when scene_chat_handler did not answer.
-        if not reply_text and callable(self._llm_callable):
+        if not reply_text and not refused and callable(self._llm_callable):
             try:
                 sys_p, usr_p = self._build_scene_chat_llm_prompts(
                     world=world,
@@ -431,22 +433,23 @@ class MemoryChatService(MapServiceBase):
                     reply_text = cleaned[:600]
                     reply_source = "llm"
             except Exception as exc:
-                logger.debug("Optional scene_chat LLM call failed: %s", exc)
+                diagnostics.logger.debug("Optional scene_chat LLM call failed: %s", type(exc).__name__)
 
         # Honest unavailable state: NEVER fabricate keyword canned persona dialogue!
         if not reply_text:
             return {
+                "request_id": request_id,
                 "ok": False,
                 "status": "unavailable",
-                "reason": "chat_bridge_unavailable",
-                "message": "当前未连接角色对话通道，请在 AstrBot 中启用对话模型或陪伴对话桥接后再试。",
+                "reason": "chat_bridge_rejected" if refused else "chat_bridge_unavailable",
+                "message": "当前会话未获授权或对话未完成。" if refused else "当前未连接角色对话通道，请检查对话模型或陪伴插件。",
                 "sync_to_qq": False,
                 "synced_to_qq": False,
                 "memory_synced": False,
                 "context": norm_context,
                 "user_message": user_msg.to_dict(),
                 "reply_message": None,
-                "scene_snapshot": snapshot_before.to_dict(),
+                "scene_snapshot": public_snapshot(snapshot_before.to_dict()) if is_group else snapshot_before.to_dict(),
             }
 
         reply_msg = SceneMessage(
@@ -462,38 +465,42 @@ class MemoryChatService(MapServiceBase):
             visibility=visibility,
         )
 
-        def _commit_chat_reply_sync() -> tuple[PresenceState, Any]:
-            cur_pres = presence
-            if not is_group:
-                with self.storage.transaction():
+        def _commit_chat_reply_sync():
+            with self.storage.transaction():
+                if not is_group and self.private_owner(world.role_id) != owner:
+                    raise ValueError("会话已切换，请刷新。")
+                current = self.storage.get_presence(world.role_id)
+                same_place = bool(
+                    current and current.world_id == world.world_id and current.current_place_id == place.place_id
+                )
+                if not is_group and self.storage.get_place(world.world_id, place.place_id):
                     self.storage.add_scene_message(user_msg)
-                    if next_mood and next_mood != cur_pres.mood:
-                        cur_pres = self.storage.upsert_presence(
-                            replace(
-                                cur_pres,
-                                mood=next_mood,
-                                mood_label=MOOD_LABELS.get(next_mood, "平静"),
-                                status_line=reply_text,
-                                updated_at=utc_now_iso(),
-                            )
-                        )
-                    else:
-                        cur_pres = self.storage.upsert_presence(
-                            replace(cur_pres, status_line=reply_text, updated_at=utc_now_iso())
-                        )
                     self.storage.add_scene_message(reply_msg)
-            snap_after = self._build_snapshot_sync(
-                world=world,
-                presence=cur_pres,
-                place=place,
-                weather=WeatherInfo.from_dict(snapshot_before.weather),
-                scope_kind=scope,
-            )
-            return cur_pres, snap_after
+                    if operation:
+                        operation.finish(
+                            self.storage, user_msg.id, reply_msg.id,
+                            source=reply_source, history_recorded=history_recorded,
+                            delivery_status=delivery_status, delivered=synced_to_qq,
+                            synced_to_qq=synced_to_qq, sync_to_qq=sync_to_qq,
+                        )
+                    # A reply belongs to this conversation, never to the global status line.
+                    if same_place and next_mood and current == presence and next_mood != current.mood:
+                        current = self.storage.upsert_presence(replace(
+                            current, mood=next_mood, mood_label=MOOD_LABELS.get(next_mood, "平静"),
+                            updated_at=utc_now_iso(),
+                        ))
+            if not same_place:
+                return snapshot_before, False
+            return self._build_snapshot_sync(
+                world=world, presence=current, place=place,
+                weather=WeatherInfo.from_dict(snapshot_before.weather), scope_kind=scope,
+            ), True
 
-        presence, snapshot_after = await asyncio.to_thread(_commit_chat_reply_sync)
+        snapshot_after, still_here = await asyncio.to_thread(_commit_chat_reply_sync)
+        if not is_group and self.private_owner(world.role_id) != owner:
+            raise ValueError("会话已切换，请刷新。")
 
-        memory_synced = False
+        memory_status = "not_requested"
         if not is_group and (mode == "quick_chat" or norm_context.get("surface") != "scene"):
             try:
                 cap_title = f"{norm_context.get('landmark_name') or place.name} · 地图随聊"
@@ -511,6 +518,8 @@ class MemoryChatService(MapServiceBase):
                     visibility="private_pair",
                     extra_meta={
                         "quick_chat_surface": norm_context.get("surface", "scene"),
+                        "event_id": reply_msg.id,
+                        "idempotency_key": f"map_chat:{world.world_id}:{request_id if operation else reply_msg.id}",
                         "sync_to_qq": sync_to_qq,
                         **{
                             k: v
@@ -519,50 +528,170 @@ class MemoryChatService(MapServiceBase):
                         },
                     },
                 )
-                memory_synced = bool(emit_res.get("emitted") or emit_res.get("forwarded"))
+                memory_status = self._memory_status(emit_res)
+                if operation:
+                    pending = getattr(emit_res, "completion", None)
+                    if pending is not None and not pending.done():
+                        async def save_receipt():
+                            try:
+                                await asyncio.shield(pending)
+                                await asyncio.to_thread(operation.memory_status, self.storage, self._memory_status(emit_res))
+                            except Exception as exc:
+                                diagnostics.logger.warning("Memory receipt unavailable: %s", type(exc).__name__)
+
+                        self._track_bg_task(asyncio.create_task(save_receipt()))
+                    else:
+                        await asyncio.to_thread(operation.memory_status, self.storage, memory_status)
             except Exception as exc:
-                logger.debug("Silent quick-chat memory sync skipped: %s", exc)
+                memory_status = "unknown"
+                diagnostics.logger.debug("Silent quick-chat memory sync skipped: %s", type(exc).__name__)
 
-        if sync_to_qq and not synced_to_qq:
-            qq_sync_fn = getattr(self, "_scene_chat_qq_sync_fn", None)
-            if callable(qq_sync_fn):
-                try:
-                    sync_note = f"[{norm_context.get('landmark_name') or place.name}] 你：{text[:60]} / {world.role_name}：{reply_text[:80]}"
-                    sync_res = qq_sync_fn(role_id=world.role_id, note=sync_note)
-                    if inspect.isawaitable(sync_res):
-                        sync_res = await sync_res
-                    synced_to_qq = bool(isinstance(sync_res, Mapping) and sync_res.get("connected", sync_res.get("ok")))
-                except Exception as exc:
-                    logger.debug("Optional QQ chat sync skipped: %s", exc)
-
-        if not is_group:
+        # Never resubmit an ambiguous delivery through a second adapter.
+        if not is_group and still_here:
             self._schedule_broadcast(
                 "scene_update",
-                {"scene_snapshot": snapshot_after.to_dict(), "reply_message": reply_msg.to_dict()},
+                {"scene_snapshot": snapshot_after.to_dict(), "reply_message": reply_msg.to_dict(),
+                 "world_id": world.world_id, "role_id": world.role_id},
             )
         return {
             "ok": True,
             "status": "ok",
+            "request_id": request_id,
+            "deduplicated": False,
             "source": reply_source,
             "sync_to_qq": sync_to_qq,
             "synced_to_qq": synced_to_qq,
-            "memory_synced": memory_synced,
+            "delivered": synced_to_qq,
+            "delivery_status": delivery_status,
+            "history_recorded": history_recorded,
+            "active_scene": still_here,
+            "memory_synced": memory_status in ("recorded", "deduplicated"),
+            "memory_status": memory_status,
             "context": norm_context,
             "user_message": user_msg.to_dict(),
             "reply_message": reply_msg.to_dict(),
-            "scene_snapshot": snapshot_after.to_dict(),
+            "scene_snapshot": public_snapshot(snapshot_after.to_dict()) if is_group else snapshot_after.to_dict(),
         }
 
+    @staticmethod
+    def _memory_status(receipt: Mapping[str, Any]) -> str:
+        if receipt.get("queued"):
+            return "queued"
+        if receipt.get("memory_id") and receipt.get("emitted") is True:
+            return "deduplicated" if receipt.get("status") == "deduplicated" else "recorded"
+        if receipt.get("reason") in ("standalone", "bridge_disabled"):
+            return "local"
+        return "rejected" if receipt.get("status") == "rejected" else "unknown"
+
+    async def attach_arrival_photo(
+        self, *, log_id: str, role_id: str, world_id: str, place: PlaceNode,
+        art_key: str, cache_key: str, photo_url: str, album_entry_id: str,
+    ) -> str:
+        """Attach immutable artwork to exactly one confirmed arrival without changing its prose."""
+        receipts = self.journey_receipts
+        updater = self._memory_updater
+        receipt = await asyncio.to_thread(receipts.resolve, log_id, role_id, world_id, place.place_id)
+        if not receipt or not callable(updater) or not self.config.get("enable_companion_bridge", True):
+            return "unavailable"
+        if not receipt["memory_id"]:
+            return receipt["memory_status"]
+        if receipt["art_key"] == art_key:
+            return receipt["photo_status"]
+        if not receipts.claim_image(receipt, art_key):
+            return "already_linked"
+        status = "unknown"
+        try:
+            if receipts.authority(role_id) == receipt["authority"]:
+                result = self._call_memory_hook(updater, {
+                    "memory_id": receipt["memory_id"], "idempotency_key": f"cap_arr_{log_id}",
+                    "role_id": role_id, "world_id": world_id, "place": place,
+                    "extra_meta": {
+                        "arrival_log_id": log_id, "album_entry_id": album_entry_id, "art_key": art_key,
+                        "cache_key": cache_key, "image_url": photo_url, "photo_url": photo_url,
+                    },
+                })
+                if inspect.isawaitable(result):
+                    result = await result
+                completion = getattr(result, "completion", None)
+                if completion is not None:
+                    await asyncio.shield(completion)
+                if isinstance(result, Mapping):
+                    if result.get("updated") is True:
+                        status = "updated"
+                    elif result.get("status") == "rejected":
+                        status = "rejected"
+            else:
+                status = "authorization_changed"
+        except Exception as exc:
+            diagnostics.logger.warning("Arrival image link unconfirmed: %s", type(exc).__name__)
+        finally:
+            await asyncio.to_thread(receipts.record_image, log_id, art_key, status)
+        return status
+
+    def _room_memory_target(self, payload, world, place) -> dict[str, Any]:
+        """Resolve both the room and the exact object from the persisted floor plan."""
+        fields = dict(payload)
+        room_id = str(payload.get("room_id") or payload.get("geo_room_id") or "").strip()
+        item_id = str(payload.get("furniture_id") or payload.get("item_id") or "").strip()
+        if payload.get("item_id") and payload["item_id"] != item_id:
+            raise ValueError("家具编号不一致。")
+        if payload.get("geo_room_id") and payload["geo_room_id"] != room_id:
+            raise ValueError("房间编号不一致。")
+        if not (room_id or item_id or payload.get("space_id") or "base_rev" in payload):
+            return fields
+        _, _, _, _, space, revision = self._room_target({
+            **payload, "role_id": world.role_id, "world_id": world.world_id, "place_id": place.place_id,
+        })
+        room = space.find_room(room_id)
+        if not room:
+            raise ValueError("目标房间不存在，请先保存并重新选择。")
+        fields.update(room_id=room.room_id, room_name=room.name, space_id=space.space_id, base_rev=revision)
+        if item_id:
+            items = [item for item in room.furniture if item.get("item_id") == item_id]
+            if len(items) != 1:
+                raise ValueError("家具已变化，请重新选择具体物件。")
+            item = items[0]
+            fields.update(furniture_id=item_id, furniture=item.get("label") or item.get("type") or "",
+                          geo_anchor_item=item_id, anchor_item=item_id)
+        return fields
+
+    @role_scoped
     def add_memory(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        rid, world, presence, current_place = self.resolve_active_context(payload.get("role_id"))
-        place_id = str(payload.get("place_id") or current_place.place_id)
-        place = self.storage.get_place(world.world_id, place_id) or current_place
+        rid = self.resolve_canonical_role_id(payload.get("role_id") or self._scoped_role_id())
+        request = PlaceRequest.prepare(self.storage, rid, "memory", payload)
+        with self.storage.transaction() as conn:
+            prior = request.previous(conn)
+            if prior:
+                saved = self.storage.get_place_memory(prior, role_id=rid)
+                if not saved:
+                    raise ValueError("本次封存已处理，原记录已移除。")
+                return {"memory": saved.to_dict(), "deduplicated": True, "request_id": request.request_id}
+            active = self.storage.get_presence(rid)
+            world = self.storage.get_world(active.world_id) if active else None
+            if not world or world.role_id != rid or (payload.get("world_id") and payload["world_id"] != world.world_id):
+                raise ValueError("当前世界已切换，请刷新后重试。")
+            place = self.storage.get_place(world.world_id, str(payload.get("place_id") or active.current_place_id))
+            if not place:
+                raise ValueError("目标地点已变更，请刷新后重新选择。")
+            payload = self._room_memory_target(payload, world, place)
+            mem = self._place_memory_record(payload, world, place)
+            self.storage.add_place_memory(mem)
+            request.commit(conn, self.storage, mem.memory_id)
+        if self.private_owner(rid) != request.owner:
+            raise ValueError("窗口身份已变化，请重新确认。")
+        self._publish_place_memory(payload, world, place, mem)
+        return {"memory": mem.to_dict(), "deduplicated": False, "request_id": request.request_id}
+
+    @staticmethod
+    def _place_memory_record(payload, world, place) -> PlaceMemory:
         content = str(payload.get("content") or "").strip()
         if not content:
             raise ValueError("content is required")
         title = str(payload.get("title") or "").strip() or f"{place.name} · 回忆胶囊"
         visibility = str(payload.get("visibility") or "private_pair")
 
+        if visibility not in {"private_pair", "public"}:
+            raise ValueError("回忆的可见范围无效。")
         # Strict metadata.geo_* schema (never tags!)
         geo_meta: dict[str, Any] = {
             "source_surface": "map_companion",
@@ -577,12 +706,14 @@ class MemoryChatService(MapServiceBase):
         geo_event_kind = str(payload.get("geo_event_kind") or payload.get("event_kind") or "").strip().lower()[:32]
         if room_id_val:
             geo_meta["geo_room_id"] = room_id_val
+            geo_meta["geo_space_id"] = payload["space_id"]
+            geo_meta["geo_layout_rev"] = payload["base_rev"]
         if room_name_val:
             geo_meta["geo_room_name"] = room_name_val
             geo_meta["room_name"] = room_name_val
         if geo_event_kind in ("footprint", "room_build", "photo_pin", "co_build_milestone", "wishlist"):
             geo_meta["geo_event_kind"] = geo_event_kind
-        for opt_key in ("furniture", "emotion", "anchor_item"):
+        for opt_key in ("furniture", "furniture_id", "emotion", "anchor_item"):
             opt_val = str(payload.get(opt_key) or "").strip()[:60]
             if opt_val:
                 geo_meta[opt_key] = opt_val
@@ -597,9 +728,9 @@ class MemoryChatService(MapServiceBase):
             geo_meta["geo_anchor_item"] = anchor_val
             geo_meta.setdefault("anchor_item", anchor_val)
             geo_meta.setdefault("furniture", anchor_val)
-        mem = PlaceMemory(
+        return PlaceMemory(
             memory_id=new_id("mem"),
-            role_id=rid,
+            role_id=world.role_id,
             world_id=world.world_id,
             place_id=place.place_id,
             title=title,
@@ -607,10 +738,17 @@ class MemoryChatService(MapServiceBase):
             visibility=visibility,
             metadata=geo_meta,
         )
-        self.storage.add_place_memory(mem)
+
+    def _publish_place_memory(self, payload, world, place, mem: PlaceMemory) -> None:
+        rid = world.role_id
+        visibility, title, content = mem.visibility, mem.title, mem.content
+        room_id_val = mem.metadata.get("geo_room_id", "")
+        room_name_val = mem.metadata.get("geo_room_name", "")
+        geo_event_kind = mem.metadata.get("geo_event_kind", "")
+        anchor_val = mem.metadata.get("geo_anchor_item", "")
         past_cache = getattr(self, "_past_visit_hints", None)
         if isinstance(past_cache, dict):
-            past_cache.pop((str(rid or ""), str(world.world_id or ""), str(place.place_id or "")), None)
+            past_cache.pop((self.private_owner(rid), rid, world.world_id, place.place_id), None)
         if callable(self._memory_cache_invalidator):
             try:
                 self._memory_cache_invalidator()
@@ -629,12 +767,14 @@ class MemoryChatService(MapServiceBase):
             }
             if room_id_val:
                 extra_cap_meta["geo_room_id"] = room_id_val
+                extra_cap_meta["geo_space_id"] = mem.metadata["geo_space_id"]
+                extra_cap_meta["geo_layout_rev"] = mem.metadata["geo_layout_rev"]
             if room_name_val:
                 extra_cap_meta["geo_room_name"] = room_name_val
             if anchor_val:
                 extra_cap_meta["geo_anchor_item"] = anchor_val
                 extra_cap_meta["anchor_item"] = anchor_val
-            for opt_k in ("furniture", "emotion", "mood", "photo_url"):
+            for opt_k in ("furniture", "furniture_id", "emotion", "mood", "photo_url"):
                 opt_v = str(payload.get(opt_k) or "").strip()
                 if opt_v:
                     extra_cap_meta[opt_k] = opt_v[:256]
@@ -672,23 +812,27 @@ class MemoryChatService(MapServiceBase):
                 }
                 self._call_memory_hook(self._memory_recorder, rec_kwargs)
             except Exception as exc:
-                logger.debug("External memory bridge write skipped: %s", exc)
+                diagnostics.logger.debug("External memory bridge write skipped: %s", type(exc).__name__)
 
         self._schedule_broadcast("memory_added", {"memory": mem.to_dict()})
-        return {"memory": mem.to_dict()}
 
-    def delete_memory(self, memory_id: str) -> dict[str, Any]:
+    @role_scoped
+    def delete_memory(
+        self, memory_id: str, *, role_id: str | None = None, world_id: str | None = None,
+    ) -> dict[str, Any]:
         """Delete a locally sealed place memory capsule and propagate deletion to memory bridge."""
         mid = str(memory_id or "").strip()
         if not mid:
             return {"deleted": False, "memory_id": "", "reason": "missing_id"}
-        existing = self.storage.get_place_memory(mid)
-        deleted = self.storage.delete_place_memory(mid)
+        rid, world, _, _ = self.resolve_active_context(role_id, world_id, auto_advance_commute=False)
+        with self.storage.transaction():
+            existing = self.storage.get_place_memory(mid, role_id=rid, world_id=world.world_id)
+            deleted = bool(existing and self.storage.delete_place_memory(mid, role_id=rid, world_id=world.world_id))
         if deleted:
             past_cache = getattr(self, "_past_visit_hints", None)
             if isinstance(past_cache, dict) and existing is not None:
                 past_cache.pop(
-                    (str(existing.role_id or ""), str(existing.world_id or ""), str(existing.place_id or "")),
+                    (self.private_owner(rid), rid, world.world_id, existing.place_id),
                     None,
                 )
             if callable(self._memory_cache_invalidator):
@@ -710,7 +854,7 @@ class MemoryChatService(MapServiceBase):
                         },
                     )
                 except Exception as exc:
-                    logger.debug("External memory bridge delete sync skipped: %s", exc)
+                    diagnostics.logger.debug("External memory bridge delete sync skipped: %s", type(exc).__name__)
             self._schedule_broadcast(
                 "memory_deleted",
                 {
@@ -782,9 +926,11 @@ class MemoryChatService(MapServiceBase):
                 if importance is not None:
                     call_kw["importance"] = float(importance)
                 res = self._call_memory_hook(emitter, call_kw)
+                if isinstance(res, dict):
+                    return res
                 return dict(res) if isinstance(res, Mapping) else {"emitted": bool(res)}
             except Exception as exc:
-                logger.debug("Optional memory capsule emitter skipped: %s", exc)
+                diagnostics.logger.debug("Optional memory capsule emitter skipped: %s", type(exc).__name__)
                 return {"emitted": False, "reason": "error"}
         if callable(self._memory_recorder):
             try:
@@ -805,7 +951,7 @@ class MemoryChatService(MapServiceBase):
                 )
                 return dict(res) if isinstance(res, Mapping) else {"emitted": bool(res)}
             except Exception as exc:
-                logger.debug("Optional memory recorder fallback skipped: %s", exc)
+                diagnostics.logger.debug("Optional memory recorder fallback skipped: %s", type(exc).__name__)
         return {"emitted": False, "reason": "standalone"}
 
     @role_scoped

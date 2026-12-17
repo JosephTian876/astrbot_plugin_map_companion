@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+from dataclasses import replace
 import json
 import sys
 import tempfile
@@ -10,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -17,11 +20,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from memory_fixture import private_target  # noqa: E402
 from bridges.memory_bridge import VALID_GEO_EVENT_KINDS, MemoryBridge
 from bridges.scene_art_bridge import (
     MAX_BACKDROP_HISTORY,
     SCENE_PROMPT_LLM_TIMEOUT_S,
-    SUPPORTED_NAI_MODELS,
     SceneArtBridge,
     build_scene_signature,
 )
@@ -57,6 +60,7 @@ class _RecordingMemoryHost:
         lng: float = 0.0,
         source_surface: str = "",
         scope: str = "private",
+        visibility: str = "",
         idempotency_key: str = "",
     ) -> dict[str, Any]:
         self.capsule_calls.append(
@@ -70,7 +74,7 @@ class _RecordingMemoryHost:
                 "geo_place_name": geo_place_name,
             }
         )
-        return {"ok": True, "id": "cap_rec_1"}
+        return {"ok": True, "memory_id": "cap_rec_1"}
 
 
 class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
@@ -114,7 +118,7 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
 
         def _cap_emit(**kw: Any) -> dict[str, Any]:
             cap_events.append(kw)
-            return {"emitted": True}
+            return {"emitted": True, "memory_id": "fixture_saved"}
 
         self.svc.attach_hooks(
             scene_chat_handler=_handler,
@@ -193,6 +197,117 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
         self.assertFalse(calls[2]["payload"]["sync_to_qq"])
         self.assertIsNone(calls[2]["snapshot"]["user_live_context"])
         self.assertNotIn("SHOULD_BE_IGNORED", r_grp["reply_message"]["text"])
+        self.assertFalse(r_qq["synced_to_qq"])
+        self.assertEqual(r_qq["delivery_status"], "unknown")
+        self.assertFalse(qq_sync_notes)
+        marker = r_qq["reply_message"]["text"]
+        for public in (
+            calls[2], await self.svc.get_bootstrap(scope="group"), await self.svc.get_state(scope="group"),
+            await self.svc.build_text_summary(scope="group"), self.svc.poll_sse_events(scope="group"),
+        ):
+            self.assertNotIn(marker, json.dumps(public, ensure_ascii=False))
+
+    async def test_quick_chat_retries_preserve_distinct_operations_and_durable_replies(self) -> None:
+        from core.services.role_scope import bind_memory_target
+
+        rid, world, _, place = self.svc.resolve_active_context()
+        delivered, remembered = [], []
+
+        async def reply(payload, snapshot):
+            delivered.append(payload["request_id"])
+            await asyncio.sleep(0)
+            return {"reply": payload["text"], "delivered": True, "history_recorded": True}
+
+        self.svc.attach_hooks(
+            scene_chat_handler=reply,
+            memory_capsule_emitter=lambda **kw: remembered.append(kw["extra_meta"]["idempotency_key"]) or {"queued": True},
+        )
+        common = "这段正文的开头相同" * 14
+        target = dict(mode="quick_chat", sync_to_qq=True, role_id=rid, world_id=world.world_id, place_id=place.place_id)
+        payloads = [dict(target, request_id=suffix, text=common + suffix) for suffix in ("A", "B")]
+        auth = private_target("owner")(role_id=rid)
+        with bind_memory_target(auth):
+            answers = await asyncio.gather(*(self.svc.scene_chat(p) for p in payloads for _ in range(10)))
+            assert all(row["delivered"] and row["history_recorded"] for row in answers)
+            assert len({row["reply_message"]["id"] for row in answers}) == 2
+            assert sum(1 for row in answers if row["deduplicated"]) == 18
+            assert len(self.svc.storage.list_scene_messages(world.world_id)) == 4
+            with self.assertRaises(ValueError):
+                await self.svc.scene_chat({**payloads[0], "text": "changed"})
+            self.svc.close()
+            self.svc = MapCompanionService(data_dir=Path(self._tmp.name) / "data", offline_weather_only=True)
+            retry = await self.svc.scene_chat(payloads[0])
+            assert retry["reply_message"] == answers[0]["reply_message"]
+        assert sorted(delivered) == ["A", "B"]
+        assert len(remembered) == len(set(remembered)) == 2
+        with bind_memory_target(private_target("another")(role_id=rid)):
+            assert not self.svc.storage.list_scene_messages(world.world_id)
+            unknown = await self.svc.scene_chat(payloads[0])
+            assert not unknown["ok"] and unknown["reply_message"] is None
+            assert (await self.svc.scene_chat(payloads[0]))["status"] == "unknown"
+
+    async def test_interrupted_or_rebound_chat_never_dispatches_twice(self) -> None:
+        calls = []
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def delayed(payload, snapshot):
+            calls.append(payload["request_id"])
+            started.set()
+            await finish.wait()
+            return {"reply": "first window", "delivered": True}
+
+        self.svc.attach_hooks(memory_target_fn=private_target("one"), scene_chat_handler=delayed)
+        payload = dict(mode="quick_chat", text="long operation", request_id="cancel", sync_to_qq=True)
+        pending = asyncio.create_task(self.svc.scene_chat(payload))
+        await asyncio.wait_for(started.wait(), 2)
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        assert (await self.svc.scene_chat(payload))["status"] == "unknown"
+        started.clear()
+        payload["request_id"] = "rebind"
+        pending = asyncio.create_task(self.svc.scene_chat(payload))
+        await asyncio.wait_for(started.wait(), 2)
+        self.svc.attach_hooks(memory_target_fn=private_target("two"))
+        finish.set()
+        with self.assertRaises(ValueError):
+            await pending
+        _, world, _, _ = self.svc.resolve_active_context()
+        assert not self.svc.storage.list_scene_messages(world.world_id)
+        self.svc.attach_hooks(memory_target_fn=private_target("one"))
+        assert (await self.svc.scene_chat(payload))["status"] == "unknown"
+        assert calls == ["cancel", "rebind"]
+
+    async def test_delayed_chat_does_not_restore_old_position_or_status(self) -> None:
+        svc = self.svc
+        rid, world, initial, place = svc.resolve_active_context()
+        waits = {text: asyncio.Event() for text in ("a", "b")}
+        entered = asyncio.Queue()
+
+        async def reply(payload, snapshot):
+            text = payload["text"]
+            entered.put_nowait(text)
+            await waits[text].wait()
+            return {"reply": f"private-{text}", "mood": "happy", "history_recorded": True}
+
+        svc.attach_hooks(scene_chat_handler=reply)
+        first = asyncio.create_task(svc.scene_chat({"text": "a"}))
+        self.assertEqual(await entered.get(), "a")
+        second = asyncio.create_task(svc.scene_chat({"text": "b"}))
+        self.assertEqual(await entered.get(), "b")
+        revised = replace(initial, queued_next_place_id="next", status_line="current", mood="calm")
+        svc.storage.upsert_presence(revised)
+        waits["b"].set()
+        self.assertTrue((await second)["history_recorded"])
+        self.assertEqual(svc.storage.get_presence(rid), revised)
+        await svc.switch_world({"preset_id": "campus_town"})
+        current = svc.storage.get_presence(rid)
+        waits["a"].set()
+        self.assertFalse((await first)["active_scene"])
+        self.assertEqual(svc.storage.get_presence(rid), current)
+        old = svc.storage.list_scene_messages(world.world_id, place_id=place.place_id)
+        self.assertTrue({"private-a", "private-b"}.issubset({message.text for message in old}))
 
     async def test_indoor_ai_remodel_honest_unavailable_and_zero_storage_mutation(self) -> None:
         _, world, _, _ = self.svc.resolve_active_context()
@@ -237,7 +352,7 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
         host = _RecordingMemoryHost()
         mem_bridge = MemoryBridge(self.svc)
         mem_bridge.get_external_bridge = lambda: host
-        self.svc.attach_hooks(memory_capsule_emitter=mem_bridge.emit_capsule)
+        self.svc.attach_hooks(memory_target_fn=private_target(), memory_capsule_emitter=mem_bridge.emit_capsule)
 
         web = MapWebServer(self.svc, host="127.0.0.1", port=0)
         async with TestClient(TestServer(web._build_app())) as client:
@@ -252,6 +367,12 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
             self.assertEqual(d_add["pin"]["status"], "want")
             self.assertEqual(d_add["place"]["kind"], "wishlist")
             self.assertEqual(d_add["place"]["wishlist_status"], "want")
+            self.assertNotIn("春天一起看樱花", d_add["place"]["summary"])
+            self.assertNotIn("春天一起看樱花", d_add["place"]["description"])
+            for data in (await self.svc.get_bootstrap(scope="group"), await self.svc.get_state(scope="group"),
+                         self.svc.export_world_json(names=True)):
+                self.assertNotIn("春天一起看樱花", json.dumps(data, ensure_ascii=False))
+                self.assertNotIn("京都哲学之道", json.dumps(data, ensure_ascii=False))
             self.assertEqual(len(host.capsule_calls), 1)
             self.assertEqual(host.capsule_calls[0]["geo_event_kind"], "wishlist")
             self.assertEqual(host.capsule_calls[0]["metadata"]["geo_event_kind"], "wishlist")
@@ -268,6 +389,9 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
             self.assertEqual(d_chk["place"]["wishlist_status"], "visited")
             self.assertEqual(len(host.capsule_calls), 2)
             self.assertEqual(host.capsule_calls[1]["geo_event_kind"], "wishlist")
+            repeated = self.svc.manage_wishlist({"action": "checkin", "wishlist_id": wish_id})
+            self.assertFalse(repeated["changed"])
+            self.assertEqual(len(host.capsule_calls), 2)
 
             # 3. GET /api/wishlist returns persisted pins in private, empty in group
             r_list = await client.get("/api/wishlist")
@@ -293,7 +417,7 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
         standalone_bridge = MemoryBridge(self.svc)
         standalone_bridge.get_external_bridge = lambda: None
         self.svc.attach_hooks(memory_capsule_emitter=standalone_bridge.emit_capsule)
-        res_sa = self.svc.manage_wishlist({"action": "add", "name": "海边灯塔"})
+        res_sa = self.svc.manage_wishlist({"action": "add", "name": "海边灯塔", "lat": 0, "lng": 0})
         self.assertTrue(res_sa["ok"])
         self.assertEqual(res_sa["geo_bridge"]["reason"], "standalone")
 
@@ -302,17 +426,69 @@ class TestMapSynergyAndCleanup(IsolatedAsyncioTestCase):
         plugin = object.__new__(map_main.MapCompanionPlugin)
         plugin.service = self.svc
         grp_ev = SimpleNamespace(is_private_chat=lambda: False)
-        priv_ev = SimpleNamespace(is_private_chat=lambda: True)
+        priv_ev = SimpleNamespace(is_private_chat=lambda: True, is_admin=lambda: True)
         blocked_msg = await plugin.map_manage_wishlist(grp_ev, action="add", place_name="群聊拦截测试")
         self.assertIn("仅在私聊", blocked_msg)
         ok_msg = await plugin.map_manage_wishlist(priv_ev, action="list")
         self.assertIn("海边灯塔", ok_msg)
 
+    async def test_visited_wish_keeps_history_and_stale_invite_cannot_depart(self) -> None:
+        svc = self.svc
+        rid, world, presence, _ = svc.resolve_active_context()
+        target = {"role_id": rid, "world_id": world.world_id}
+        before = svc.list_wishlist(**target)
+        created = svc.manage_wishlist({**target, "action": "add", "name": "book shop",
+                                       "lat": 23.2, "lng": 112.4, "note": "private-test"})
+        pid = created["pin"]["place_id"]
+        visit = svc.manage_wishlist({**target, "action": "checkin", "place_id": pid})
+        late = svc.manage_wishlist({**target, "action": "add", "place_id": pid, "note": "old"})
+        self.assertFalse(late["changed"])
+        self.assertEqual(late["pin"], visit["pin"])
+        self.assertEqual(late["world_revision"], svc.list_wishlist(**target)["world_revision"])
+        self.assertNotEqual(late["world_revision"], before["world_revision"])
+        self.assertNotIn("private-test", str(svc.poll_sse_events()))
+        with self.assertRaisesRegex(ValueError, "世界内容已更新"):
+            await svc.start_travel({**target, "to_place_id": pid, "base_world_revision": before["world_revision"]})
+        self.assertEqual(svc.storage.get_presence(rid), presence)
+
+    async def test_wishlist_pending_coordinates_owner_checks_and_retryable_reads(self) -> None:
+        from transport.handlers_core import wishlist_list
+        from transport.http_core import NeutralRequest
+
+        svc = self.svc
+        _, world, _, _ = svc.resolve_active_context()
+        before = svc.storage.list_places(world.world_id)
+        pending = svc.manage_wishlist({"name": "书店", "city": "甲"})["pin"]
+        self.assertTrue(pending["location_pending"])
+        self.assertIsNone(pending["lat"])
+        self.assertEqual(before, svc.storage.list_places(world.world_id))
+        with self.assertRaises(ValueError):
+            svc.manage_wishlist({"name": "书店", "city": "乙", "lat": 0})
+        with patch.object(svc.storage, "upsert_wishlist_pin", side_effect=OSError):
+            with self.assertRaises(OSError):
+                svc.manage_wishlist({"name": "书店", "city": "乙", "lat": 0, "lng": 0})
+        self.assertEqual(before, svc.storage.list_places(world.world_id))
+        located = svc.manage_wishlist({"name": "书店", "city": "乙", "lat": 0, "lng": 0})["pin"]
+        self.assertNotEqual(pending["wishlist_id"], located["wishlist_id"])
+        self.assertEqual((located["lat"], located["lng"]), (0, 0))
+        for params in ({"name": "书店"}, {"wishlist_id": "missing", "name": "书店"},
+                       {"wishlist_id": located["wishlist_id"], "role_id": "other"}):
+            with self.assertRaises(ValueError):
+                svc.manage_wishlist({"action": "remove", **params})
+        for transport in ("standalone", "dashboard"):
+            req = NeutralRequest(transport=transport)
+            with patch.object(svc, "list_wishlist", side_effect=OSError("internal")):
+                response = await wishlist_list(SimpleNamespace(service=svc), req)
+                self.assertEqual(response.status, 503)
+                self.assertIn("重试", response.body["message"])
+                self.assertNotIn("internal", response.body["message"])
+            recovered = await wishlist_list(SimpleNamespace(service=svc), req)
+            self.assertEqual(recovered.body["data"]["total"], 2)
+
     def test_modular_scene_art_facade_and_deduplicated_tables(self) -> None:
         # 1. SceneArtBridge facade parity & clean submodule layout
         self.assertEqual(SCENE_PROMPT_LLM_TIMEOUT_S, 90.0)
         self.assertEqual(MAX_BACKDROP_HISTORY, 8)
-        self.assertTrue(len(SUPPORTED_NAI_MODELS) >= 6)
         self.assertTrue(callable(build_scene_signature))
         bridge = SceneArtBridge(self.svc)
         for method in (

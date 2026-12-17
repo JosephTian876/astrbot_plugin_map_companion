@@ -2,7 +2,7 @@
 
 Pure ``core/`` module: ZERO AstrBot imports.
 Provides sub-2ms lock-free RAM hits on zoom/pan while keeping disk usage strictly bounded
-(default 512 MiB, cap 1024 MiB), performing disk unlinks strictly OUTSIDE all locks,
+(default 512 MiB, cap 1024 MiB), keeping disk I/O outside both LRU metadata locks,
 offloading cold-tile disk persistence to a bounded background queue, precomputing ETags
 once per payload, and unconditionally blocking commercial 3D / Google tiles.
 """
@@ -11,13 +11,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import os
+import re
+import tempfile
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
+
+from .tile_record import MAX_SINGLE_ENTRY_BYTES, read_record, write_record
 
 # STRICT TOS COMPLIANCE GUARD: commercial 3D / Google tiles MUST NEVER be cached.
 FORBIDDEN_CACHE_SUBSTRINGS: tuple[str, ...] = (
@@ -32,7 +35,7 @@ FORBIDDEN_CACHE_SUBSTRINGS: tuple[str, ...] = (
 DEFAULT_DISK_CACHE_MAX_MB = 512
 MAX_DISK_CACHE_CAP_MB = 1024
 DEFAULT_MEM_CACHE_MAX_MB = 128
-MAX_SINGLE_ENTRY_BYTES = 4 * 1024 * 1024
+MAX_PENDING_DISK_BYTES = 32 * 1024 * 1024
 MAX_PENDING_DISK_WRITES = 256
 DISK_EVICT_LOW_WATER_RATIO = 0.90
 
@@ -87,12 +90,20 @@ class DiskMemoryTileCache:
         self._mem_bytes = 0
         self._hits = 0
         self._misses = 0
-        self._writes_since_prune = 0
         self._disk_index: OrderedDict[str, int] = OrderedDict()
         self._disk_bytes = 0
+        self._disk_delete_failures = 0
+        self._cleanup: dict[Path, int] = {}
+        self._retry_eviction: set[str] = set()
+        # Serialize cold work for a key without blocking the event loop or RAM reads.
+        self._shard_locks = [threading.Lock() for _ in range(64)]
 
         # Bounded background disk persistence queue (keeps NTFS writes off the HTTP response critical path)
         self._pending_lock = threading.Lock()
+        self._pending_bytes = 0
+        self._pending_peak = 0
+        self._pending_limit = min(MAX_PENDING_DISK_BYTES, self._max_mem_bytes)
+        self._dropped_writes = 0
         self._pending_disk_writes: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
         self._bg_writer_tasks: dict[int, asyncio.Task[Any]] = {}
 
@@ -118,28 +129,51 @@ class DiskMemoryTileCache:
 
     def _paths_for_digest(self, digest: str) -> tuple[Path, Path]:
         shard = self.cache_dir / digest[:2]
-        return shard / f"{digest}.bin", shard / f"{digest}.meta"
+        # The previous reader cannot interpret a record with embedded metadata.
+        return shard / f"{digest}.tile.bin", shard / f"{digest}.meta"
+
+    def _shard_lock(self, digest: str) -> threading.Lock:
+        return self._shard_locks[int(digest[:2], 16) % len(self._shard_locks)]
+
+    def _discard_fragment(self, path: Path, size: int) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            with self._disk_lock:
+                self._disk_delete_failures += 1
+                self._cleanup[path] = size
+        else:
+            with self._disk_lock:
+                self._cleanup.pop(path, None)
 
     def _scan_disk_index(self) -> None:
         entries: list[tuple[float, str, int]] = []
         try:
             for shard in self.cache_dir.iterdir():
-                if not shard.is_dir():
+                if not re.fullmatch("[a-f0-9]{2}", shard.name) or shard.is_symlink() or not shard.is_dir():
                     continue
                 for item in shard.iterdir():
-                    if item.suffix != ".bin" or not item.is_file():
+                    digest = item.name[:64]
+                    if not digest.startswith(shard.name) or not re.fullmatch("[a-f0-9]{64}", digest):
+                        continue
+                    if item.is_symlink() or not item.is_file():
                         continue
                     try:
                         st = item.stat()
-                        entries.append((st.st_mtime, item.stem, st.st_size))
                     except OSError:
                         continue
+                    tail = item.name[64:]
+                    if tail == ".tile.bin":
+                        entries.append((st.st_mtime, digest, st.st_size))
+                    elif tail in (".bin", ".meta", ".bin.tmp", ".meta.tmp") or (
+                        re.fullmatch(r"\.tile\.[a-z0-9_]+\.tmp", tail)
+                        and st.st_mtime < time.time() - 3600
+                    ):
+                        self._discard_fragment(item, st.st_size)
         except OSError:
-            return
+            pass
         entries.sort(key=lambda t: t[0])
         with self._disk_lock:
-            self._disk_index.clear()
-            self._disk_bytes = 0
             for _mtime, digest, size in entries:
                 self._disk_index[digest] = size
                 self._disk_bytes += size
@@ -163,85 +197,69 @@ class DiskMemoryTileCache:
         """Fetch ``(payload, content_type)`` from memory or disk LRU (< 2ms on RAM hit)."""
         assert_tos_cacheable(cache_key)
         digest = self._digest(cache_key)
-        now = time.time()
-
         mem_hit = self._get_mem_entry(digest)
         if mem_hit is not None:
             return mem_hit[0], mem_hit[1]
 
-        bin_path, meta_path = self._paths_for_digest(digest)
-        if not bin_path.is_file():
-            with self._mem_lock:
-                self._misses += 1
-            return None
-
-        try:
-            meta: dict[str, Any] = {}
-            if meta_path.is_file():
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            expires_at = float(meta.get("expires_at") or 0.0)
-            if expires_at > 0 and expires_at <= now:
+        path, _ = self._paths_for_digest(digest)
+        with self._shard_lock(digest):
+            try:
+                payload, ctype, expires_at = read_record(path, digest)
+            except FileNotFoundError:
+                with self._disk_lock:
+                    self._disk_bytes -= self._disk_index.pop(digest, 0)
+                    self._retry_eviction.discard(digest)
+            except (ValueError, OverflowError, RecursionError):
                 self._unlink_digest(digest)
-                with self._mem_lock:
-                    self._misses += 1
-                return None
-            payload = bin_path.read_bytes()
-            if not payload or len(payload) > MAX_SINGLE_ENTRY_BYTES:
-                self._unlink_digest(digest)
-                with self._mem_lock:
-                    self._misses += 1
-                return None
-            ctype = str(meta.get("content_type") or "application/octet-stream")
-        except Exception:
-            with self._mem_lock:
-                self._misses += 1
-            return None
-
-        etag = compute_tile_etag(payload)
-        with self._disk_lock:
-            if digest in self._disk_index:
-                self._disk_index.move_to_end(digest)
+            except OSError:
+                # A transient filesystem error need not invalidate a good record.
+                pass
             else:
-                self._disk_index[digest] = len(payload)
-                self._disk_bytes += len(payload)
+                etag = compute_tile_etag(payload)
+                with self._disk_lock:
+                    if digest in self._disk_index:
+                        self._disk_index.move_to_end(digest)
+                with self._mem_lock:
+                    self._hits += 1
+                    if digest not in self._mem:
+                        self._put_mem_locked(digest, payload, ctype, expires_at, etag)
+                return payload, ctype
         with self._mem_lock:
-            self._hits += 1
-            self._put_mem_locked(digest, payload, ctype, expires_at, etag)
-        return payload, ctype
+            self._misses += 1
+        return None
 
     def _write_disk_entry(self, digest: str, payload: bytes, ctype: str, expires_at: float) -> None:
-        """Atomically persist one entry to disk and evict victims strictly OUTSIDE locks."""
-        bin_path, meta_path = self._paths_for_digest(digest)
-        bin_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_bin = bin_path.with_suffix(".bin.tmp")
-        tmp_meta = meta_path.with_suffix(".meta.tmp")
-        meta_doc = {
-            "content_type": ctype,
-            "size_bytes": len(payload),
-            "expires_at": expires_at,
-            "stored_at": time.time(),
-        }
-        try:
-            tmp_bin.write_bytes(payload)
-            os.replace(tmp_bin, bin_path)
-            tmp_meta.write_text(json.dumps(meta_doc, separators=(",", ":")), encoding="utf-8")
-            os.replace(tmp_meta, meta_path)
-        except OSError:
-            tmp_bin.unlink(missing_ok=True)
-            tmp_meta.unlink(missing_ok=True)
-            return
+        path, _ = self._paths_for_digest(digest)
+        tmp: Path | None = None
+        with self._shard_lock(digest):
+            with self._mem_lock:
+                current = self._mem.get(digest)
+                if current and (current[0] is not payload or current[1:3] != (ctype, expires_at)):
+                    return
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    dir=path.parent, prefix=f"{digest}.tile.", suffix=".tmp", delete=False
+                ) as stream:
+                    tmp = Path(stream.name)
+                    size = write_record(stream, digest, payload, ctype, expires_at)
+                os.replace(tmp, path)
+            except (OSError, ValueError):
+                if tmp:
+                    try:
+                        self._discard_fragment(tmp, tmp.stat().st_size)
+                    except OSError:
+                        pass
+                with self._pending_lock:
+                    self._dropped_writes += 1
+                return
 
-        victims: list[str] = []
-        with self._disk_lock:
-            old_size = self._disk_index.pop(digest, 0)
-            self._disk_bytes = max(0, self._disk_bytes - old_size) + len(payload)
-            self._disk_index[digest] = len(payload)
-            self._writes_since_prune += 1
-            if self._disk_bytes > self._max_disk_bytes or self._writes_since_prune >= 64:
-                self._writes_since_prune = 0
+            with self._disk_lock:
+                self._retry_eviction.discard(digest)
+                self._disk_bytes += size - self._disk_index.pop(digest, 0)
+                self._disk_index[digest] = size
                 victims = self._collect_eviction_victims_locked()
-        if victims:
-            self._unlink_victims_unlocked(victims)
+        self._unlink_victims_unlocked(victims)
 
     def put_mem(
         self,
@@ -343,11 +361,22 @@ class DiskMemoryTileCache:
             return
         digest, ctype, expires_at, _etag = stored
         with self._pending_lock:
-            self._pending_disk_writes.pop(digest, None)
+            previous = self._pending_disk_writes.pop(digest, None)
+            if previous:
+                self._pending_bytes -= len(previous[0])
             self._pending_disk_writes[digest] = (payload, ctype, expires_at)
-            while len(self._pending_disk_writes) > MAX_PENDING_DISK_WRITES:
-                self._pending_disk_writes.popitem(last=False)
+            self._pending_bytes += len(payload)
+            while (len(self._pending_disk_writes) > MAX_PENDING_DISK_WRITES
+                   or self._pending_bytes > self._pending_limit):
+                self._pop_pending_locked()
+                self._dropped_writes += 1
+            self._pending_peak = max(self._pending_peak, self._pending_bytes)
         self._ensure_background_writer()
+
+    def _pop_pending_locked(self) -> tuple[str, tuple[bytes, str, float]]:
+        digest, entry = self._pending_disk_writes.popitem(last=False)
+        self._pending_bytes -= len(entry[0])
+        return digest, entry
 
     def _ensure_background_writer(self) -> None:
         try:
@@ -367,7 +396,7 @@ class DiskMemoryTileCache:
                     with self._pending_lock:
                         if not self._pending_disk_writes:
                             return
-                        digest, (payload, ctype, expires_at) = self._pending_disk_writes.popitem(last=False)
+                        digest, (payload, ctype, expires_at) = self._pop_pending_locked()
                     try:
                         await asyncio.to_thread(self._write_disk_entry, digest, payload, ctype, expires_at)
                     except Exception:
@@ -387,7 +416,7 @@ class DiskMemoryTileCache:
             with self._pending_lock:
                 if not self._pending_disk_writes:
                     return
-                digest, (payload, ctype, expires_at) = self._pending_disk_writes.popitem(last=False)
+                digest, (payload, ctype, expires_at) = self._pop_pending_locked()
             try:
                 self._write_disk_entry(digest, payload, ctype, expires_at)
             except Exception:
@@ -418,9 +447,9 @@ class DiskMemoryTileCache:
             await asyncio.sleep(0.005)
 
     def _put_mem_locked(self, digest: str, payload: bytes, ctype: str, expires_at: float, etag: str) -> None:
+        self._remove_mem_locked(digest)
         if len(payload) > self._max_mem_bytes // 2:
             return
-        self._remove_mem_locked(digest)
         self._mem[digest] = (payload, ctype, expires_at, etag)
         self._mem_bytes += len(payload)
         while self._mem_bytes > self._max_mem_bytes and self._mem:
@@ -433,74 +462,55 @@ class DiskMemoryTileCache:
             self._mem_bytes = max(0, self._mem_bytes - len(prev[0]))
 
     def _unlink_digest(self, digest: str) -> None:
-        bin_path, meta_path = self._paths_for_digest(digest)
+        path, _ = self._paths_for_digest(digest)
         try:
-            bin_path.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
         except OSError:
-            pass
-        try:
-            meta_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            with self._disk_lock:
+                self._disk_delete_failures += 1
+                if digest in self._disk_index:
+                    self._retry_eviction.add(digest)
+                    self._disk_index.move_to_end(digest)
+            return
         with self._disk_lock:
-            old_size = self._disk_index.pop(digest, 0)
-            self._disk_bytes = max(0, self._disk_bytes - old_size)
-        with self._mem_lock:
-            self._remove_mem_locked(digest)
+            self._retry_eviction.discard(digest)
+            self._disk_bytes -= self._disk_index.pop(digest, 0)
 
     def _collect_eviction_victims_locked(self) -> list[str]:
-        """Pop LRU victims from metadata inside ``_disk_lock`` ONLY; callers unlink OUTSIDE all locks."""
-        if self._disk_bytes <= self._max_disk_bytes:
-            return []
-        target = (
-            int(self._max_disk_bytes * DISK_EVICT_LOW_WATER_RATIO)
-            if self._max_disk_bytes >= 1024 * 1024
-            else self._max_disk_bytes
-        )
-        victims: list[str] = []
-        while self._disk_bytes > target and self._disk_index:
-            victim_digest, victim_size = self._disk_index.popitem(last=False)
-            self._disk_bytes = max(0, self._disk_bytes - victim_size)
-            victims.append(victim_digest)
+        """Plan evictions. Deduct bytes only after a successful unlink."""
+        projected = self._disk_bytes + sum(self._cleanup.values())
+        if projected <= self._max_disk_bytes:
+            return list(self._retry_eviction)
+        target = (int(self._max_disk_bytes * DISK_EVICT_LOW_WATER_RATIO)
+                  if self._max_disk_bytes >= 1024 * 1024 else self._max_disk_bytes)
+        victims = list(self._retry_eviction)
+        for digest, size in self._disk_index.items():
+            if digest in self._retry_eviction:
+                continue
+            victims.append(digest)
+            projected -= size
+            if projected <= target:
+                break
         return victims
 
     def _unlink_victims_unlocked(self, victims: list[str]) -> None:
-        if not victims:
-            return
-        with self._mem_lock:
-            for digest in victims:
-                self._remove_mem_locked(digest)
+        with self._disk_lock:
+            fragments = list(self._cleanup.items())
+        for path, size in fragments:
+            self._discard_fragment(path, size)
         for digest in victims:
-            bin_path, meta_path = self._paths_for_digest(digest)
-            try:
-                bin_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            try:
-                meta_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-    def _evict_disk_locked(self) -> None:
-        """Backward-compatible helper: collects victims under lock and unlinks outside."""
-        victims = self._collect_eviction_victims_locked()
-        if victims:
-            # Note: callers holding _disk_lock should prefer _collect_eviction_victims_locked + _unlink_victims_unlocked.
-            for digest in victims:
-                bin_path, meta_path = self._paths_for_digest(digest)
-                try:
-                    bin_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                try:
-                    meta_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            with self._shard_lock(digest):
+                with self._disk_lock:
+                    if digest not in self._retry_eviction:
+                        if next(iter(self._disk_index), None) != digest:
+                            continue
+                self._unlink_digest(digest)
 
     def stats(self) -> dict[str, Any]:
         with self._disk_lock:
             disk_entries = len(self._disk_index)
-            disk_bytes = self._disk_bytes
+            disk_bytes = self._disk_bytes + sum(self._cleanup.values())
+            failures = self._disk_delete_failures
             max_disk_mb = self.max_disk_mb
         with self._mem_lock:
             mem_entries = len(self._mem)
@@ -508,9 +518,21 @@ class DiskMemoryTileCache:
             max_mem_mb = self.max_mem_mb
             hits = self._hits
             misses = self._misses
+        with self._pending_lock:
+            pending = len(self._pending_disk_writes)
+            pending_bytes = self._pending_bytes
+            pending_peak = self._pending_peak
+            dropped = self._dropped_writes
         total_req = hits + misses
         return {
             "disk_entries": disk_entries,
+            "disk_bytes": disk_bytes,
+            "disk_delete_failures": failures,
+            "pending_disk_writes": pending,
+            "pending_disk_bytes": pending_bytes,
+            "pending_disk_peak_bytes": pending_peak,
+            "max_pending_disk_bytes": self._pending_limit,
+            "dropped_disk_writes": dropped,
             "disk_mb": round(disk_bytes / (1024 * 1024), 2),
             "max_disk_mb": max_disk_mb,
             "mem_entries": mem_entries,

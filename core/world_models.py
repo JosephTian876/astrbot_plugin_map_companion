@@ -7,6 +7,9 @@ WorldPack bundles share a single schema contract.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -134,6 +137,35 @@ DEFAULT_CENTER_LAT = 36.0671
 DEFAULT_CENTER_LNG = 120.3826
 DEFAULT_VIEWBOX_W = 640.0
 DEFAULT_VIEWBOX_H = 440.0
+
+
+@dataclass(frozen=True)
+class IndoorCanvas:
+    """Coordinate conversion for a floor plan, including non-zero SVG origins."""
+
+    x: float = 0.0
+    y: float = 0.0
+    width: float = DEFAULT_VIEWBOX_W
+    height: float = DEFAULT_VIEWBOX_H
+
+    @classmethod
+    def parse(cls, value: str, *, strict: bool = False) -> IndoorCanvas:
+        try:
+            x, y, width, height = map(float, str(value).replace(",", " ").split())
+            if width > 0 and height > 0 and all(map(math.isfinite, (x, y, x + width, y + height))):
+                return cls(x, y, width, height)
+        except ValueError:
+            pass
+        if strict:
+            raise ValueError("户型画布范围无效，请先修复画布。")
+        return cls()
+
+    def normalized(self, x: float, y: float) -> list[float]:
+        return [round((x - self.x) / self.width, 6), round((y - self.y) / self.height, 6)]
+
+    def point(self, x: float, y: float) -> dict[str, float]:
+        return {"x": round(self.x + x * self.width, 2), "y": round(self.y + y * self.height, 2)}
+
 
 VALID_BACKDROP_MODES = frozenset({"vector", "ai_art", "custom_image"})
 VALID_TERRAIN_STYLES = frozenset({"coastal", "courtyard", "urban", "campus", "fantasy", "atelier"})
@@ -466,6 +498,8 @@ def _normalize_vector_map(raw: Any) -> dict[str, Any]:
         "terrain_style": _normalize_terrain_style(src.get("terrain_style")),
         "routes": routes,
         "anchors": anchors,
+        "home_place_id": _safe_str(src.get("home_place_id"), ""),
+        "fog_revision": _safe_str(src.get("fog_revision"), ""),
     })
     return base
 
@@ -526,6 +560,7 @@ class World:
             "default_center": dict(self.default_center),
             "default_city": dict(self.default_city),
             "vector_map": _normalize_vector_map(self.vector_map),
+            "home_place_id": str(self.vector_map.get("home_place_id") or ""),
             "world_familiarity": _normalize_world_familiarity(self.world_familiarity),
             "discovered_place_ids": list(dict.fromkeys(str(p) for p in self.discovered_place_ids if str(p).strip())),
             "tags": list(self.tags),
@@ -730,11 +765,9 @@ class RoomSpec:
     palette: dict[str, str] = field(default_factory=dict)
     lighting: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, canvas: IndoorCanvas = IndoorCanvas()) -> dict[str, Any]:
         ra_x = float(self.role_anchor.get("x", self.x + self.w * 0.45))
         ra_y = float(self.role_anchor.get("y", self.y + self.h * 0.55))
-        ax = round(max(0.02, min(0.98, ra_x / DEFAULT_VIEWBOX_W)), 4)
-        ay = round(max(0.02, min(0.98, ra_y / DEFAULT_VIEWBOX_H)), 4)
         doorways = [dict(d) for d in self.doorways] if self.doorways else ([dict(self.door)] if self.door else [])
         primary_door = dict(self.door) if self.door else (dict(doorways[0]) if doorways else {})
         out: dict[str, Any] = {
@@ -757,7 +790,7 @@ class RoomSpec:
             "ambient_text": self.ambient_text,
             "role_anchor": {"x": round(ra_x, 2), "y": round(ra_y, 2)},
             "user_anchor": dict(self.user_anchor),
-            "anchor": [ax, ay],
+            "anchor": canvas.normalized(ra_x, ra_y),
         }
         if self.wall_material:
             out["wall_material"] = str(self.wall_material)
@@ -768,7 +801,7 @@ class RoomSpec:
         return out
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> RoomSpec:
+    def from_dict(cls, data: Mapping[str, Any], *, canvas: IndoorCanvas = IndoorCanvas()) -> RoomSpec:
         bounds = data.get("bounds")
         if isinstance(bounds, (list, tuple)) and len(bounds) >= 4:
             x = _safe_float(bounds[0], 40.0)
@@ -790,8 +823,8 @@ class RoomSpec:
             ax_in = _safe_float(anchor_raw[0], (x + w * 0.45) / DEFAULT_VIEWBOX_W)
             ay_in = _safe_float(anchor_raw[1], (y + h * 0.55) / DEFAULT_VIEWBOX_H)
             if 0.0 <= ax_in <= 1.0 and 0.0 <= ay_in <= 1.0:
-                ra_x = ax_in * DEFAULT_VIEWBOX_W
-                ra_y = ay_in * DEFAULT_VIEWBOX_H
+                ra_x = canvas.x + ax_in * canvas.width
+                ra_y = canvas.y + ay_in * canvas.height
             else:
                 ra_x, ra_y = ax_in, ay_in
         else:
@@ -822,10 +855,7 @@ class RoomSpec:
             "hallway": "🚪",
         }
         icon = _safe_str(data.get("icon"), default_icons.get(kind, "🏠"))
-        norm_anchor = [
-            round(max(0.02, min(0.98, ra_x / DEFAULT_VIEWBOX_W)), 4),
-            round(max(0.02, min(0.98, ra_y / DEFAULT_VIEWBOX_H)), 4),
-        ]
+        norm_anchor = canvas.normalized(ra_x, ra_y)
         furn_list: list[dict[str, Any]] = []
         for item in _safe_list(data.get("furniture")):
             if isinstance(item, Mapping):
@@ -870,22 +900,23 @@ class FloorSpec:
     level: int = 1
     rooms: list[RoomSpec] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, canvas: IndoorCanvas = IndoorCanvas()) -> dict[str, Any]:
         return {
             "floor_id": _normalize_floor_id(self.floor_id),
             "label": self.label or _default_floor_label(self.floor_id),
             "level": int(self.level),
-            "rooms": [room.to_dict() for room in self.rooms],
+            "rooms": [room.to_dict(canvas=canvas) for room in self.rooms],
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any], *, default_index: int = 1) -> FloorSpec:
+    def from_dict(cls, data: Mapping[str, Any], *, default_index: int = 1,
+                  canvas: IndoorCanvas = IndoorCanvas()) -> FloorSpec:
         fid = _normalize_floor_id(data.get("floor_id") or data.get("id") or f"F{default_index}")
         level = _safe_int(data.get("level"), _infer_floor_level(fid, default_index))
         label = _safe_str(data.get("label") or data.get("name"), _default_floor_label(fid))
         rooms: list[RoomSpec] = []
         for item in _safe_list(data.get("rooms")):
-            room = item if isinstance(item, RoomSpec) else RoomSpec.from_dict(_safe_dict(item))
+            room = item if isinstance(item, RoomSpec) else RoomSpec.from_dict(_safe_dict(item), canvas=canvas)
             room.floor_id = fid
             rooms.append(room)
         return cls(floor_id=fid, label=label, level=level, rooms=rooms)
@@ -946,6 +977,14 @@ class IndoorSpace:
         self.roof_style = _normalize_roof_style(self.roof_style)
         self.pets = normalize_pet_entities(self.pets)
         self._sync_floors_and_rooms()
+
+    def assign_legacy_item_ids(self) -> None:
+        """Expose legacy objects with the same stable ids used in proposals until their next save."""
+        for room in self.rooms:
+            for index, item in enumerate(room.furniture):
+                if not item.get("item_id"):
+                    stable = json.dumps([self.space_id, room.room_id, index], ensure_ascii=False).encode()
+                    item["item_id"] = item.get("id") or "legacy_" + hashlib.sha256(stable).hexdigest()[:18]
 
     def _sync_floors_and_rooms(self, *, prefer_floors: bool = False) -> None:
         if self.floors and self.rooms and not prefer_floors:
@@ -1014,6 +1053,7 @@ class IndoorSpace:
 
     def to_dict(self) -> dict[str, Any]:
         self._sync_floors_and_rooms()
+        canvas = IndoorCanvas.parse(self.viewbox)
         mode = _normalize_backdrop_mode(self.backdrop_mode)
         active_url = (
             self.ai_backdrop_url or self.backdrop_image_url
@@ -1058,20 +1098,21 @@ class IndoorSpace:
             "roof_style": _normalize_roof_style(self.roof_style),
             "pets": normalize_pet_entities(self.pets),
             "floor_count": max(1, len(self.floors)) if self.rooms else len(self.floors),
-            "floors": [fl.to_dict() for fl in self.floors],
-            "rooms": [room.to_dict() for room in self.rooms],
+            "floors": [fl.to_dict(canvas=canvas) for fl in self.floors],
+            "rooms": [room.to_dict(canvas=canvas) for room in self.rooms],
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], default_world_id: str = "") -> IndoorSpace:
+        canvas = IndoorCanvas.parse(str(data.get("viewbox") or ""))
         raw_floors = _safe_list(data.get("floors"))
         floors: list[FloorSpec] = [
-            item if isinstance(item, FloorSpec) else FloorSpec.from_dict(_safe_dict(item), default_index=idx)
+            item if isinstance(item, FloorSpec) else FloorSpec.from_dict(_safe_dict(item), default_index=idx, canvas=canvas)
             for idx, item in enumerate(raw_floors, 1)
             if isinstance(item, (FloorSpec, Mapping))
         ]
         rooms = [
-            item if isinstance(item, RoomSpec) else RoomSpec.from_dict(_safe_dict(item))
+            item if isinstance(item, RoomSpec) else RoomSpec.from_dict(_safe_dict(item), canvas=canvas)
             for item in _safe_list(data.get("rooms"))
             if isinstance(item, (RoomSpec, Mapping))
         ]
@@ -1200,6 +1241,7 @@ class TransitEdge:
     distance_km: float = 0.0
     waypoints: list[list[float]] = field(default_factory=list)
     bidirectional: bool = True
+    origin: str = "unknown"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1213,6 +1255,7 @@ class TransitEdge:
             "distance_km": round(float(self.distance_km), 2),
             "waypoints": [list(pt) for pt in self.waypoints],
             "bidirectional": bool(self.bidirectional),
+            "origin": self.origin,
         }
 
     @classmethod
@@ -1237,6 +1280,7 @@ class TransitEdge:
             distance_km=max(0.0, _safe_float(data.get("distance_km"), 0.0)),
             waypoints=waypoints,
             bidirectional=bool(data.get("bidirectional", True)),
+            origin=str(data.get("origin") or "unknown"),
         )
 
 
@@ -1310,6 +1354,7 @@ class WeatherInfo:
     fetched_at: str = field(default_factory=utc_now_iso)
     weather_code: int | None = None
     adverse_level: int | None = None
+    valid_until: str = ""
 
     def __post_init__(self) -> None:
         if self.weather_code is not None and not isinstance(self.weather_code, bool):
@@ -1338,6 +1383,9 @@ class WeatherInfo:
             "icon": self.icon,
             "solar_phase": self.solar_phase,
             "source": self.source,
+            "fetched_at": self.fetched_at,
+            "valid_until": self.valid_until,
+            "estimated": self.source == "fallback",
             "adverse_level": int(self.adverse_level if self.adverse_level is not None else 0),
         }
         if self.weather_code is not None:
@@ -1376,6 +1424,7 @@ class WeatherInfo:
             solar_phase=_safe_str(data.get("solar_phase"), "afternoon"),
             source=_safe_str(data.get("source"), "fallback"),
             fetched_at=_safe_str(data.get("fetched_at")) or utc_now_iso(),
+            valid_until=_safe_str(data.get("valid_until")),
             weather_code=wc,
             adverse_level=adv,
         )
@@ -1412,6 +1461,7 @@ class PresenceState:
     current_lat: float = 0.0
     current_lng: float = 0.0
     transit: dict[str, Any] | None = None
+    queue_revision: str = ""
     queued_next_place_id: str | None = None
     pending_arrival_prompt: dict[str, Any] | None = None
     last_slice_text: str = ""
@@ -1436,6 +1486,7 @@ class PresenceState:
             "current_lat": round(float(self.current_lat), 6),
             "current_lng": round(float(self.current_lng), 6),
             "transit": dict(self.transit) if isinstance(self.transit, Mapping) else None,
+            "queue_revision": self.queue_revision,
             "queued_next_place_id": self.queued_next_place_id,
             "pending_arrival_prompt": (
                 dict(self.pending_arrival_prompt) if isinstance(self.pending_arrival_prompt, Mapping) else None
@@ -1481,6 +1532,7 @@ class PresenceState:
             current_lat=_safe_float(data.get("current_lat"), 0.0),
             current_lng=_safe_float(data.get("current_lng"), 0.0),
             transit=transit,
+            queue_revision=str(data.get("queue_revision") or ""),
             queued_next_place_id=queued_next,
             pending_arrival_prompt=pending_prompt,
             last_slice_text=_safe_str(data.get("last_slice_text"), ""),
@@ -1561,6 +1613,8 @@ class PhotoPin:
     artifact_id: str = ""
     palette: list[str] = field(default_factory=lambda: ["#2d3b55", "#d9a96a", "#f4efe6"])
     visibility: str = "private_pair"  # "private_pair" | "public"
+
+    capture: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1789,6 +1843,7 @@ class SceneSnapshot:
     world_familiarity: str = "mostly_known"
     discovered_place_ids: list[str] = field(default_factory=list)
     anti_spoiler_hint: str = ""
+    queue_revision: str = ""
     queued_next_place_id: str | None = None
     queued_next_place_name: str | None = None
     pending_arrival_prompt: dict[str, Any] | None = None
@@ -1840,6 +1895,7 @@ class SceneSnapshot:
             "backdrop_url": self.backdrop_url,
             "character_layer": dict(self.character_layer),
             "transit": dict(self.transit) if isinstance(self.transit, Mapping) else None,
+            "queue_revision": self.queue_revision,
             "queued_next_place_id": self.queued_next_place_id,
             "queued_next_place_name": self.queued_next_place_name,
             "pending_arrival_prompt": (
@@ -1897,6 +1953,7 @@ class SceneSnapshot:
             backdrop_url=_safe_str(data.get("backdrop_url"), ""),
             character_layer=_safe_dict(data.get("character_layer")),
             transit=_safe_dict(data.get("transit")) if isinstance(data.get("transit"), Mapping) else None,
+            queue_revision=str(data.get("queue_revision") or ""),
             queued_next_place_id=data.get("queued_next_place_id"),
             queued_next_place_name=data.get("queued_next_place_name"),
             pending_arrival_prompt=(

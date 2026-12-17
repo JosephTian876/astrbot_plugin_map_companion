@@ -173,6 +173,7 @@ export function syncNavEtaPillDom(state, { hoveredRouteKey = null, onFlyTo = nul
     el.appendChild(titleSpan);
     el.appendChild(metaSpan);
     el.addEventListener("click", () => {
+      if (el.disabled) return;
       const lat = Number(el.dataset.targetLat);
       const lng = Number(el.dataset.targetLng);
       if (Number.isFinite(lat) && Number.isFinite(lng)) {
@@ -191,6 +192,7 @@ export function syncNavEtaPillDom(state, { hoveredRouteKey = null, onFlyTo = nul
     if (titleNode) titleNode.textContent = data.title;
     if (metaNode) metaNode.textContent = data.meta;
     el.dataset.kind = data.kind;
+    el.disabled = !Number.isFinite(data.targetLat) || !Number.isFinite(data.targetLng);
     el.dataset.targetLat = data.targetLat !== null ? String(data.targetLat) : "";
     el.dataset.targetLng = data.targetLng !== null ? String(data.targetLng) : "";
     el.title = `${data.title}${data.meta ? ` · ${data.meta}` : ""}`;

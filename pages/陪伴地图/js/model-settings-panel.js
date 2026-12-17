@@ -2,10 +2,7 @@
  * 陪伴地图 v2.6 · 「🧠 模型配置」面板 + 常驻城市智能联想地理编码 (ModelSettingsPanel)
  * ----------------------------------------------------------------------------
  * - 对接 `GET /api/providers`（零密钥暴露）：实时拉取 AstrBot 文本/多模态模型列表、
- *   已检测生图后端、6 款 NAI Curated/Full 模型、陪伴插件原生生图通道及任务路由。
- * - 左侧「场景生图后端偏好」切换时，右侧模型控件实时响应式切换：
- *   - `nai_image`: 展示全部 6 款 NAI Curated / Full 模型覆盖与当前插件默认模型
- *   - `private_companion`: 检测陪伴原生生图通道（走 NAI 时展示状态+6款覆盖；其他后端时展示实际路由）
+ *   已检测的生图通道及任务路由。
  *   - `openai_compatible`: 切换为「独立生图接口模型」输入并与独立接口卡片双向同步
  *   - `auto`: 展示当前自动路由链徽标与对应生图模型控件
  * - 「你所在的城市」使用 `mode="city"` 城市级地理编码，彻底过滤异地餐馆/街道 POI 噪音。
@@ -22,19 +19,8 @@ function esc(str) {
     .replace(/"/g, "&quot;");
 }
 
-export const DEFAULT_NAI_MODEL_OPTIONS = Object.freeze([
-  { id: "", label: "跟随 NAI 插件设置", curated: false, version: "auto" },
-  { id: "nai-diffusion-5-curated", label: "NovelAI V5 Curated · 清爽日常推荐", curated: true, version: "v5" },
-  { id: "nai-diffusion-5-full", label: "NovelAI V5 Full · 全量精细", curated: false, version: "v5" },
-  { id: "nai-diffusion-4-5-curated", label: "NovelAI V4.5 Curated · 清爽日常", curated: true, version: "v4.5" },
-  { id: "nai-diffusion-4-5-full", label: "NovelAI V4.5 Full · 全量精细", curated: false, version: "v4.5" },
-  { id: "nai-diffusion-4-curated", label: "NovelAI V4 Curated · 清爽经典", curated: true, version: "v4" },
-  { id: "nai-diffusion-4-full", label: "NovelAI V4 Full · 全量经典", curated: false, version: "v4" },
-]);
-
 const BACKEND_LABELS_ZH = Object.freeze({
   private_companion: "陪伴插件原生生图",
-  nai_image: "NAI 绘图插件",
   openai_compatible: "独立 OpenAI 兼容接口",
 });
 
@@ -157,7 +143,7 @@ export function buildProviderOptionList(providers = [], defaultLabel = "跟随 A
   }
   const cur = String(currentVal || "").trim();
   if (cur && !seen.has(cur)) {
-    list.push({ value: cur, label: `${cur}（已配置）` });
+    list.push({ value: cur, label: `${cur}（原配置，当前未检测到）` });
   }
   return list;
 }
@@ -166,34 +152,17 @@ export function buildProviderOptionList(providers = [], defaultLabel = "跟随 A
  * 纯函数：根据左侧「场景生图后端偏好」实时推导右侧模型控件形态与提示文案。
  */
 export function resolveImageModelControlState(backendPref = "auto", catalog = {}, config = {}) {
-  const pref = ["auto", "private_companion", "nai_image", "openai_compatible"].includes(backendPref)
+  const pref = ["auto", "private_companion", "openai_compatible"].includes(backendPref)
     ? backendPref
     : "auto";
   const cat = catalog && typeof catalog === "object" ? catalog : {};
   const cfg = config && typeof config === "object" ? config : {};
   const backends = Array.isArray(cat.image_backends) ? cat.image_backends : [];
   const availIds = backends.map((b) => String(b?.id || "")).filter(Boolean);
-  const naiDefault = String(cat.nai_default_model || cat.nai_plugin_model || "").trim();
   const compBackend = String(cat.companion_image_backend || "").trim().toLowerCase();
-  const compModel = String(cat.companion_image_model || (compBackend === "nai" ? naiDefault : "")).trim();
+  const compModel = String(cat.companion_image_model || "").trim();
   const customModel = String(cfg.custom_image_model || cat.custom_image_model || "").trim();
   const hasCompanion = availIds.includes("private_companion");
-  const compUsesNai = compBackend === "nai" || (hasCompanion && !compBackend && Boolean(naiDefault) && availIds.includes("nai_image"));
-
-  if (pref === "nai_image") {
-    return {
-      pref,
-      resolvedBackend: "nai_image",
-      controlType: "nai_select",
-      label: "NAI 绘图模型（可选覆盖）",
-      followDefaultLabel: naiDefault ? `跟随 NAI 插件设置 · 当前：${naiDefault}` : "跟随 NAI 插件设置",
-      showNaiSelect: true,
-      showCustomInput: false,
-      statusText: naiDefault ? `🎨 NAI 插件当前默认模型：${naiDefault}` : "",
-      routeSummary: naiDefault ? `当前使用 NAI 绘图插件（默认：${naiDefault}）` : "当前使用 NAI 绘图插件",
-    };
-  }
-
   if (pref === "openai_compatible") {
     return {
       pref,
@@ -201,29 +170,13 @@ export function resolveImageModelControlState(backendPref = "auto", catalog = {}
       controlType: "custom_input",
       label: "独立生图接口模型",
       followDefaultLabel: "",
-      showNaiSelect: false,
       showCustomInput: true,
-      statusText: "已与下方「独立生图接口」模型名称同步，无需选择 NAI 模型。",
+      statusText: "已与下方独立生图接口的模型名称同步。",
       routeSummary: customModel ? `当前使用独立生图接口（模型：${customModel}）` : "当前使用独立 OpenAI 兼容生图接口",
     };
   }
 
   if (pref === "private_companion") {
-    if (compUsesNai) {
-      return {
-        pref,
-        resolvedBackend: "private_companion",
-        controlType: "nai_select",
-        label: "陪伴原生生图路由",
-        followDefaultLabel: compModel
-          ? `跟随陪伴默认（NAI · ${compModel}）`
-          : "跟随陪伴默认（NAI 通道）",
-        showNaiSelect: true,
-        showCustomInput: false,
-        statusText: `🔗 陪伴插件当前走 NAI 通道${compModel ? `（${compModel}）` : ""}，可按需覆盖模型版本。`,
-        routeSummary: `陪伴插件原生生图 → NAI 通道${compModel ? `（${compModel}）` : ""}`,
-      };
-    }
     const detail = compBackend
       ? `陪伴插件当前生图通道：${compBackend}${compModel ? ` · ${compModel}` : ""}`
       : hasCompanion
@@ -235,7 +188,6 @@ export function resolveImageModelControlState(backendPref = "auto", catalog = {}
       controlType: "readonly_status",
       label: "陪伴原生生图路由",
       followDefaultLabel: "",
-      showNaiSelect: false,
       showCustomInput: false,
       statusText: detail,
       routeSummary: detail,
@@ -243,10 +195,7 @@ export function resolveImageModelControlState(backendPref = "auto", catalog = {}
   }
 
   // auto mode: inspect live resolved chain
-  const resolved =
-    String(cat.active_resolved_backend || "").trim() ||
-    availIds[0] ||
-    (naiDefault ? "nai_image" : customModel ? "openai_compatible" : "");
+  const resolved = String(cat.active_resolved_backend || "").trim();
   const resolvedZh = BACKEND_LABELS_ZH[resolved] || "未检测到生图后端";
 
   if (resolved === "openai_compatible") {
@@ -256,14 +205,13 @@ export function resolveImageModelControlState(backendPref = "auto", catalog = {}
       controlType: "custom_input",
       label: "独立生图接口模型（当前自动命中）",
       followDefaultLabel: "",
-      showNaiSelect: false,
       showCustomInput: true,
       statusText: `当前自动路由：${resolvedZh}${customModel ? ` · ${customModel}` : ""}`,
       routeSummary: `当前自动路由：${resolvedZh}${customModel ? ` · ${customModel}` : ""}`,
     };
   }
 
-  if (resolved === "private_companion" && !compUsesNai) {
+  if (resolved === "private_companion") {
     const modelTxt = compModel || (compBackend ? `${compBackend} 默认` : "由陪伴插件托管");
     return {
       pref: "auto",
@@ -271,28 +219,20 @@ export function resolveImageModelControlState(backendPref = "auto", catalog = {}
       controlType: "readonly_status",
       label: "当前自动生图路由",
       followDefaultLabel: "",
-      showNaiSelect: false,
       showCustomInput: false,
       statusText: `当前自动路由：${resolvedZh}（${modelTxt}）`,
       routeSummary: `当前自动路由：${resolvedZh}（${modelTxt}）`,
     };
   }
 
-  const activeNai = compUsesNai && resolved === "private_companion" ? compModel || naiDefault : naiDefault;
-  const chainDesc =
-    resolved === "private_companion" && compUsesNai
-      ? `陪伴原生（NAI 通道）${activeNai ? ` · ${activeNai}` : ""}`
-      : `${resolvedZh}${activeNai ? ` · ${activeNai}` : ""}`;
   return {
-    pref: "auto",
-    resolvedBackend: resolved || "nai_image",
-    controlType: "nai_select",
-    label: "NAI 绘图模型（可选覆盖）",
-    followDefaultLabel: activeNai ? `跟随 NAI 插件设置 · 当前：${activeNai}` : "跟随 NAI 插件设置",
-    showNaiSelect: true,
+    pref,
+    resolvedBackend: "",
+    controlType: "status",
+    label: "可用生图服务",
     showCustomInput: false,
-    statusText: `当前自动路由：${chainDesc}`,
-    routeSummary: `当前自动路由：${chainDesc}`,
+    statusText: "暂无可用的生图服务。",
+    routeSummary: "暂无可用的生图服务。",
   };
 }
 
@@ -382,7 +322,7 @@ export class ModelSettingsPanel {
 
     const imgPrefEl = document.getElementById("settings-image-backend-pref");
     imgPrefEl?.addEventListener("change", () => {
-      this.syncImageModelControl(imgPrefEl.value);
+      this.syncFromState(store.state, { preserveDirty: true });
     });
 
     const inlineCustomEl = document.getElementById("settings-image-model-custom-inline");
@@ -402,12 +342,14 @@ export class ModelSettingsPanel {
   }
 
   async refreshProviders({ toastOnDone = false } = {}) {
-    if (this._loading) return this.catalog;
-    this._loading = true;
+    const target = store.target;
+    if (this._loading === target || target.scope !== "private") return this.catalog;
+    this._loading = target;
     const btn = document.getElementById("btn-refresh-providers");
     if (btn) btn.disabled = true;
     try {
-      const res = await apiClient.getProviders();
+      const res = await apiClient.getProviders(target);
+      if (target !== store.target) return null;
       if (res && typeof res === "object") {
         this.catalog = res;
         store.set({ providerCatalog: res }, "providers_loaded");
@@ -426,8 +368,10 @@ export class ModelSettingsPanel {
       }
       return this.catalog;
     } finally {
-      this._loading = false;
-      if (btn) btn.disabled = false;
+      if (this._loading === target) {
+        this._loading = null;
+        if (btn) btn.disabled = false;
+      }
     }
   }
 
@@ -443,41 +387,12 @@ export class ModelSettingsPanel {
     const ctrl = resolveImageModelControlState(pref, cat, { ...cfg, custom_image_model: customModelVal });
 
     const labelEl = document.getElementById("settings-image-model-label");
-    const naiSel = document.getElementById("settings-nai-model-override");
     const inlineCustom = document.getElementById("settings-image-model-custom-inline");
     const statusEl = document.getElementById("settings-image-model-status");
 
     if (labelEl) {
       labelEl.textContent = ctrl.label;
-      labelEl.setAttribute(
-        "for",
-        ctrl.showCustomInput ? "settings-image-model-custom-inline" : "settings-nai-model-override"
-      );
-    }
-
-    if (naiSel) {
-      const prevDomVal = naiSel.value;
-      const curNai = String(
-        prefOverride !== null ? prevDomVal : prevDomVal || cfg.nai_model_override || ""
-      ).trim();
-      const opts =
-        Array.isArray(cat.nai_model_options) && cat.nai_model_options.length
-          ? cat.nai_model_options
-          : DEFAULT_NAI_MODEL_OPTIONS;
-      naiSel.innerHTML = opts
-        .map((m) => {
-          const lbl = m.id === "" ? ctrl.followDefaultLabel || m.label : m.label;
-          return `<option value="${esc(m.id)}">${esc(lbl)}</option>`;
-        })
-        .join("");
-      if (curNai && ![...naiSel.options].some((o) => o.value === curNai)) {
-        const extra = document.createElement("option");
-        extra.value = curNai;
-        extra.textContent = `${curNai}（已配置）`;
-        naiSel.appendChild(extra);
-      }
-      naiSel.value = curNai;
-      naiSel.hidden = !ctrl.showNaiSelect;
+      labelEl.setAttribute("for", ctrl.showCustomInput ? "settings-image-model-custom-inline" : "settings-image-backend-pref");
     }
 
     if (inlineCustom) {
@@ -535,10 +450,6 @@ export class ModelSettingsPanel {
     if (imgPrefEl && !preserveDirty) {
       imgPrefEl.value = cfg.image_backend_preference || "auto";
     }
-    const naiSel = document.getElementById("settings-nai-model-override");
-    if (naiSel && !preserveDirty) {
-      naiSel.value = String(cfg.nai_model_override || "").trim();
-    }
     const vrEl = document.getElementById("settings-enable-art-vision-review");
     if (vrEl && !preserveDirty) {
       vrEl.checked = cfg.enable_art_vision_review !== false;
@@ -547,7 +458,8 @@ export class ModelSettingsPanel {
     if (routeEl && !preserveDirty) {
       routeEl.checked = cfg.enable_online_routing !== false;
     }
-    const ctrl = this.syncImageModelControl(preserveDirty ? imgPrefEl?.value ?? null : cfg.image_backend_preference || "auto", state);
+    const preference = preserveDirty ? imgPrefEl?.value ?? "auto" : cfg.image_backend_preference || "auto";
+    const ctrl = this.syncImageModelControl(preference, state);
 
     const badge = document.getElementById("settings-model-config-badge");
     if (badge) {
@@ -559,12 +471,19 @@ export class ModelSettingsPanel {
 
     const routeNote = document.getElementById("settings-model-route-note");
     if (routeNote) {
-      if (route.connected && route.provider) {
-        routeNote.textContent = `🔗 已检测到陪伴插件任务模型路由 (image.prompt_authoring)：${route.provider}${route.fallback ? `（备选：${route.fallback}）` : ""}；${ctrl?.routeSummary || "留空将自动遵循该路由"}。`;
-      } else if (ctrl?.routeSummary) {
-        routeNote.textContent = `🎨 ${ctrl.routeSummary}；留空项将自动遵循默认设置，无需重复填写密钥。`;
-      } else {
-        routeNote.textContent = "留空项将自动遵循陪伴插件任务路由与 AstrBot 默认模型；无需重复填写 API Key。";
+      const saved = cfg.image_backend_preference || "auto";
+      const pending = preference !== saved;
+      const available = (cat.image_backends || []).some(item => item.id === preference);
+      const text = preference === "auto"
+        ? (ctrl.resolvedBackend && !pending ? ctrl.routeSummary : "自动选择，实际通道以服务确认为准。")
+        : available ? "已检测到" + (BACKEND_LABELS_ZH[preference] || preference)
+        : "当前未检测到所选通道，可保留原配置。";
+      routeNote.textContent = (pending ? "待保存 · " : "已保存 · ") + text +
+        (route.connected && route.provider ? " 文本模型跟随 " + route.provider + "。" : "");
+      const detail = document.getElementById("settings-image-model-status");
+      if (detail && (pending || !available)) {
+        detail.textContent = routeNote.textContent;
+        detail.hidden = false;
       }
     }
   }
@@ -592,7 +511,6 @@ export class ModelSettingsPanel {
       llm_provider_world_gen: val("settings-llm-world-gen", ""),
       vision_provider_map_analyze: val("settings-vision-map-analyze", ""),
       image_backend_preference: pref,
-      nai_model_override: val("settings-nai-model-override", ""),
       custom_image_model: customModel,
       ...(vrEl ? { enable_art_vision_review: Boolean(vrEl.checked) } : {}),
       ...(routeEl ? { enable_online_routing: Boolean(routeEl.checked) } : {}),
@@ -600,122 +518,169 @@ export class ModelSettingsPanel {
   }
 
   // ==================== 我的常驻城市实时联想地理编码 ====================
+  cancelCitySearch() {
+    this._cityReqId++;
+    clearTimeout(this._cityTimer);
+    this._cityTimer = null;
+    this._cityReading = false;
+    this._cityItems = [];
+    this._cityActive = -1;
+    const list = document.getElementById("settings-home-city-suggestions");
+    if (list) { list.hidden = true; list.replaceChildren(); }
+    const city = document.getElementById("settings-home-city");
+    city?.setAttribute("aria-expanded", "false");
+    city?.removeAttribute("aria-activedescendant");
+  }
+
+  resetCity() {
+    this.cancelCitySearch();
+    this._cityPending = false;
+    document.getElementById("settings-home-confirm").hidden = true;
+    document.getElementById("settings-home-status").textContent = "";
+  }
+
+  validateCity() {
+    if (!this._cityPending) return true;
+    const confirm = document.getElementById("settings-home-confirm");
+    confirm.scrollIntoView({ block: "center" });
+    confirm.focus();
+    this.app.ui.toast("请先选择城市建议，或核对并确认自填坐标和时区。", "warn");
+    return false;
+  }
+
   _bindCityAutocomplete() {
     const input = document.getElementById("settings-home-city");
-    const listEl = document.getElementById("settings-home-city-suggestions");
-    if (!input || !listEl) return;
-
-    const closeList = () => {
-      listEl.hidden = true;
-      listEl.innerHTML = "";
+    const list = document.getElementById("settings-home-city-suggestions");
+    if (!input || !list) return;
+    const lat = document.getElementById("settings-home-lat");
+    const lng = document.getElementById("settings-home-lng");
+    const tz = document.getElementById("settings-home-tz");
+    const status = document.getElementById("settings-home-status");
+    const confirm = document.getElementById("settings-home-confirm");
+    const pending = reason => {
+      this._cityPending = true;
+      status.textContent = reason;
+      confirm.hidden = false;
     };
-
-    const applyCityChoice = (item) => {
+    const commit = () => {
+      this._cityPending = false;
+      confirm.hidden = true;
+      this.cancelCitySearch();
+      for (const field of [input, lat, lng, tz]) field.dispatchEvent(new Event("change", { bubbles: true }));
+      status.textContent = "已确认 " + input.value.trim() + " · " + tz.value.trim() + "，保存后生效。";
+    };
+    const accept = item => {
       if (!item) return;
-      const cleanName = String(item.name || item.city || "").trim();
-      input.value = cleanName;
-      const latEl = document.getElementById("settings-home-lat");
-      const lngEl = document.getElementById("settings-home-lng");
-      const tzEl = document.getElementById("settings-home-tz");
-      if (latEl && Number.isFinite(Number(item.lat))) latEl.value = Number(item.lat).toFixed(4);
-      if (lngEl && Number.isFinite(Number(item.lng))) lngEl.value = Number(item.lng).toFixed(4);
-      if (tzEl) {
-        tzEl.value = item.timezone || inferTimezoneFromCoords(Number(item.lat), Number(item.lng), cleanName);
+      input.value = item.name || item.city;
+      lat.value = String(item.lat);
+      lng.value = String(item.lng);
+      if (item.timezone && item.timezone_known !== false) {
+        tz.value = item.timezone;
+        commit();
+      } else {
+        this.cancelCitySearch();
+        pending("此地点的时区尚未确认，请核对下方时区。");
+        tz.focus();
       }
-      closeList();
-      this.app?.ui?.toast?.(`已自动填充「${cleanName}」的经纬度与时区`);
     };
-
-    const renderSuggestions = (items) => {
-      if (!items.length) {
-        closeList();
+    confirm.addEventListener("click", () => {
+      if (!input.value.trim() || !lat.value.trim() || !lng.value.trim() ||
+          !lat.checkValidity() || !lng.checkValidity() || !tz.value.trim()) {
+        status.textContent = "请填写城市、有效经纬度和时区。";
         return;
       }
-      listEl.innerHTML = items
-        .slice(0, 7)
-        .map(
-          (it, idx) => `
-          <button type="button" class="mc-city-suggest-item" data-city-idx="${idx}">
-            <span class="mc-city-suggest-name">📍 ${esc(it.name || it.city)}</span>
-            <span class="mc-city-suggest-meta">${esc(it.region || it.subtitle || "")} · ${Number(it.lat).toFixed(2)}, ${Number(it.lng).toFixed(2)}</span>
-          </button>
-        `
-        )
-        .join("");
-      listEl.hidden = false;
-      listEl.querySelectorAll("[data-city-idx]").forEach((btn) => {
-        btn.addEventListener("pointerdown", (ev) => {
-          ev.preventDefault();
-          const chosen = items[Number(btn.getAttribute("data-city-idx"))];
-          applyCityChoice(chosen);
-        });
-      });
-    };
-
-    const queryCities = async (q) => {
-      const clean = String(q || "").trim();
-      if (!clean) {
-        renderSuggestions(QUICK_CITY_PRESETS.slice(0, 8));
-        return;
-      }
-      const normQ = clean.replace(/市$/, "").toLowerCase();
-      const presetHits = QUICK_CITY_PRESETS.filter((c) => {
-        const cn = c.name.toLowerCase();
-        const cr = c.region.toLowerCase();
-        return cn.includes(normQ) || normQ.includes(cn) || cr.includes(normQ);
-      });
-      if (presetHits.length) {
-        renderSuggestions(presetHits);
-      }
-      const reqId = ++this._cityReqId;
       try {
-        const res = await apiClient.searchPoi({ q: clean, mode: "city" });
-        if (reqId !== this._cityReqId) return;
-        const remote = (res?.results || [])
-          .filter((r) => {
-            if (!r || !Number.isFinite(Number(r.lat)) || !Number.isFinite(Number(r.lng))) return false;
-            const kind = String(r.kind || "").trim().toLowerCase();
-            if (kind && NON_CITY_POI_KINDS.has(kind)) return false;
-            const candidateName = String(r.name || r.city || "").trim().toLowerCase();
-            if (!candidateName) return false;
-            const normCand = candidateName.replace(/市$/, "");
-            return normCand.includes(normQ) || normQ.includes(normCand) || String(r.region || "").toLowerCase().includes(normQ);
-          })
-          .map((r) => {
-            const label = String(r.name || r.city || "").trim();
-            return {
-              name: label,
-              city: String(r.city || label).trim(),
-              region: r.region || r.subtitle || "",
-              lat: Number(r.lat),
-              lng: Number(r.lng),
-              timezone: r.timezone || inferTimezoneFromCoords(Number(r.lat), Number(r.lng), label),
-            };
-          });
-        const merged = [];
+        new Intl.DateTimeFormat("zh-CN", { timeZone: tz.value.trim() });
+      } catch {
+        status.textContent = "未识别这个时区，请使用有效的地区时区名称。";
+        return;
+      }
+      commit();
+    });
+    for (const field of [lat, lng, tz]) field.addEventListener("input", () => pending("位置或时区已修改，请核对后确认。"));
+
+    const render = suggestions => {
+      this._cityActive = -1;
+      this._cityItems = suggestions.slice(0, 7);
+      input.removeAttribute("aria-activedescendant");
+      input.setAttribute("aria-expanded", String(this._cityItems.length > 0));
+      list.hidden = !this._cityItems.length;
+      list.replaceChildren();
+      this._cityItems.forEach((item, i) => {
+        const option = document.createElement("button");
+        option.type = "button";
+        option.id = "mc-city-option-" + i;
+        option.setAttribute("role", "option");
+        option.className = "mc-city-suggest-item";
+        option.textContent = [item.name || item.city, item.region || item.subtitle,
+          Number(item.lat).toFixed(3) + ", " + Number(item.lng).toFixed(3)].filter(Boolean).join(" · ");
+        option.addEventListener("click", () => accept(item));
+        list.appendChild(option);
+      });
+    };
+    const suggest = async () => {
+      this._cityTimer = null;
+      const target = store.target;
+      const id = this._cityReqId;
+      const q = input.value.trim();
+      if (!q || target.scope !== "private") return;
+      const norm = q.replace(/市$/, "").toLowerCase();
+      const local = QUICK_CITY_PRESETS.filter(item => [item.name, item.region].some(s => s.toLowerCase().includes(norm)));
+      render(local);
+      this._cityReading = true;
+      try {
+        const result = await apiClient.searchPoi({ ...target, q, mode: "city", purpose: "suggest" });
+        if (id !== this._cityReqId || target !== store.target || input.value.trim() !== q || list.contains(document.activeElement)) return;
         const seen = new Set();
-        for (const cand of [...presetHits, ...remote]) {
-          const normKey = String(cand.name || "").replace(/市$/, "").trim().toLowerCase();
-          const key = `${normKey}|${cand.lat.toFixed(1)}|${cand.lng.toFixed(1)}`;
-          if (!cand.name || seen.has(key)) continue;
+        render([...local, ...(result?.results || [])].filter(item => {
+          if ((!item?.name && !item?.city) || [item.lat, item.lng].some(n => n == null || n === "" || !Number.isFinite(Number(n))) ||
+              NON_CITY_POI_KINDS.has(String(item.kind || "").toLowerCase())) return false;
+          const key = JSON.stringify([item.name || item.city, item.region, Number(item.lat), Number(item.lng)]);
+          if (seen.has(key)) return false;
           seen.add(key);
-          merged.push(cand);
-        }
-        renderSuggestions(merged);
-      } catch (_) {
-        if (reqId === this._cityReqId && !presetHits.length) closeList();
+          return true;
+        }));
+      } catch {
+        if (id === this._cityReqId && !local.length) pending("暂时无法联想城市，可以手动填写坐标和时区。");
+      } finally {
+        if (id === this._cityReqId) this._cityReading = false;
       }
     };
-
-    input.addEventListener("focus", () => {
-      queryCities(input.value);
+    const schedule = event => {
+      this.cancelCitySearch();
+      pending("地名已修改，请选择建议或核对下方坐标和时区。");
+      if (!event.isComposing && input.value.trim()) this._cityTimer = setTimeout(suggest, 240);
+    };
+    input.addEventListener("input", schedule);
+    input.addEventListener("compositionstart", () => this.cancelCitySearch());
+    input.addEventListener("compositionend", schedule);
+    input.addEventListener("focus", () => { if (!input.value && !input.disabled) render(QUICK_CITY_PRESETS); });
+    input.addEventListener("keydown", event => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape" && (!list.hidden || this._cityTimer || this._cityReading)) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.cancelCitySearch();
+        return;
+      }
+      if (!this._cityItems?.length) return;
+      if (event.key === "Enter" && this._cityActive >= 0) {
+        event.preventDefault();
+        accept(this._cityItems[this._cityActive]);
+      } else if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+        event.preventDefault();
+        const n = this._cityItems.length;
+        this._cityActive = (this._cityActive + (event.key === "ArrowDown" ? 1 : -1) + n) % n;
+        for (const [i, option] of Array.from(list.children).entries()) option.setAttribute("aria-selected", String(i === this._cityActive));
+        const active = list.children[this._cityActive];
+        input.setAttribute("aria-activedescendant", active.id);
+        active.scrollIntoView({ block: "nearest" });
+      }
     });
-    input.addEventListener("input", () => {
-      clearTimeout(this._cityTimer);
-      this._cityTimer = setTimeout(() => queryCities(input.value), 240);
-    });
-    input.addEventListener("blur", () => {
-      setTimeout(closeList, 160);
-    });
+    const leave = event => {
+      if (event.relatedTarget !== input && !list.contains(event.relatedTarget)) this.cancelCitySearch();
+    };
+    input.addEventListener("focusout", leave);
+    list.addEventListener("focusout", leave);
   }
 }

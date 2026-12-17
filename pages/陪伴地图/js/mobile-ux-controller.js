@@ -12,7 +12,8 @@
  * - 100% 沙盒 iframe 安全（零直接浏览器存储读写，完全兼容不透明源沙盒）。
  */
 
-import { store } from "./state-store.js";
+import { resolveUserFocusLatLng, store } from "./state-store.js";
+import { keepSheetPosition, sheetSignature, sheetTarget } from "./mobile-sheet-state.js";
 import { apiClient } from "./api-client.js";
 import { routeSseEventToApp } from "./sse-sync-client.js";
 import { mcIcon } from "./mc-icons.js";
@@ -29,9 +30,12 @@ import {
 export { createAndroidBridge };
 
 let _sheetsRendererPromise = null;
+let _sheetsLoadAttempts = 0;
 function loadMobileSheetsRenderer() {
   if (!_sheetsRendererPromise) {
-    _sheetsRendererPromise = import("./mobile-sheets-renderer.js?v=1.1.0").catch((err) => {
+    const attempt = _sheetsLoadAttempts++;
+    const src = "./mobile-sheets-renderer.js?v=1.1.0" + (attempt ? "&retry=" + attempt : "");
+    _sheetsRendererPromise = import(src).catch((err) => {
       _sheetsRendererPromise = null;
       throw err;
     });
@@ -40,9 +44,12 @@ function loadMobileSheetsRenderer() {
 }
 
 let _mapHudPromise = null;
-function loadMobileMapHud() {
+function loadMobileMapHud(retry = false) {
   if (!_mapHudPromise) {
-    _mapHudPromise = import("./mobile-map-hud.js?v=1.1.0").catch((err) => {
+    const pending = retry
+      ? import("./mobile-map-hud.js?v=1.1.0&retry=1")
+      : import("./mobile-map-hud.js?v=1.1.0");
+    _mapHudPromise = pending.catch((err) => {
       _mapHudPromise = null;
       throw err;
     });
@@ -241,27 +248,37 @@ export class MobileUxController {
     finish();
   }
 
-  _ensureMobileMapHud() {
+  _ensureMobileMapHud(retry = false) {
     if (this.mapHud || typeof document === "undefined" || !this.isMobileActive()) return;
-    loadMobileMapHud()
+    loadMobileMapHud(retry)
       .then((mod) => {
         if (this.mapHud || !this.isMobileActive()) return;
         this.mapHud = mod?.mountMobileMapHud?.(this) || null;
+        this._setHudFallback(!this.mapHud);
         this.mapHud?.syncChrome?.(store.state);
         this.app?.mapEngine?._offlineRecovery?.syncPillHost?.();
         this._syncScaleAndCompass();
         this._syncBottomChromeVisibility();
       })
-      .catch(() => {});
+      .catch(() => this._setHudFallback(!this.mapHud));
+  }
+
+  _setHudFallback(show) {
+    for (const id of ["mc-mobile-search-fallback", "btn-mobile-hud-retry"]) {
+      const el = document.getElementById(id);
+      if (el) el.hidden = !show;
+    }
   }
 
   _syncViewportClass() {
     const mobile = this.isMobileActive();
     document.documentElement.classList.toggle("mc-mobile-ui", mobile);
     if (mobile) this._ensureMobileMapHud();
+    this.app?.mapEngine?._offlineRecovery?.syncPillHost?.();
     if (!mobile && this._activeSheetType) this.closeSheet();
     if (!mobile) this.mapHud?.closeSearch?.();
     if (!mobile) this.mapHud?.setHudHidden?.(false);
+    this._syncBottomChromeVisibility();
   }
 
   _bindGlobalEvents() {
@@ -278,13 +295,16 @@ export class MobileUxController {
     window.addEventListener("orientationchange", onResize, { passive: true });
 
     window.addEventListener("keydown", (ev) => {
-      if (isImeEventGuarded(ev)) return;
-      if (ev.key === "Escape") {
-        if (this._activeSheetType) this.closeSheet();
-        if (this.mapHud?.isSearchOpen) this.mapHud.closeSearch();
-        if (this.mapHud?.isHudHidden) this.mapHud.setHudHidden(false);
-      }
-    });
+      if (ev.key !== "Escape" || isImeEventGuarded(ev) || ev.defaultPrevented || !this.isMobileActive()) return;
+      if (document.querySelector("dialog[open], .mc-modal-backdrop.is-open") || this.app?.globalSearch?.isOpen) return;
+      if (this._activeSheetType) this.closeSheet();
+      else if (store.state?.workshopOpen || store.state?.photoWallOpen) return;
+      else if (this.mapHud?.isSearchOpen) this.mapHud.closeSearch();
+      else if (this.mapHud?.isHudHidden) this.mapHud.setHudHidden(false);
+      else return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    }, true);
 
     document.getElementById("settings-theme-grid")?.addEventListener("click", () => {
       this._embedThemeLocked = false;
@@ -335,7 +355,14 @@ export class MobileUxController {
         this.bridge.triggerHaptic("light");
         document.getElementById("btn-open-global-search")?.click();
       });
-      viewMap.appendChild(fb);
+      const retry = document.createElement("button");
+      retry.id = "btn-mobile-hud-retry";
+      retry.className = "mc-btn mc-btn-primary";
+      retry.type = "button";
+      retry.textContent = "重试加载地图工具";
+      retry.addEventListener("click", () => this._ensureMobileMapHud(true));
+      retry.hidden = fb.hidden = true;
+      viewMap.append(fb, retry);
     }
 
     if (!document.getElementById("mc-mobile-webgl-banner")) {
@@ -396,12 +423,11 @@ export class MobileUxController {
   _flyToDualCityOverview() {
     const state = store.state;
     const snap = state?.scene_snapshot;
-    const live = state?.scope === "group" ? null : state?.user_live_context || snap?.user_live_context;
-    const dArc = state?.scope === "group" ? null : snap?.distance_arc;
-    const rLat = Number(snap?.latitude);
-    const rLng = Number(snap?.longitude);
-    const uLat = live?.location?.available ? Number(live.location.lat) : Number(dArc?.user_lat);
-    const uLng = live?.location?.available ? Number(live.location.lng) : Number(dArc?.user_lng);
+    const focus = resolveUserFocusLatLng(state);
+    const rLat = snap?.latitude;
+    const rLng = snap?.longitude;
+    const uLat = focus?.lat;
+    const uLng = focus?.lng;
     const mlMap = this.app?.mapEngine?.mlMap;
 
     if (state?.mapSubView === "custom") this.app?.switchMapSubView?.("world");
@@ -449,17 +475,36 @@ export class MobileUxController {
     let lastY = 0;
     let lastTs = 0;
     let velocityY = 0;
-    const getPeekH = () => (window.innerHeight <= 500 ? 60 : 74);
+    const getPeekH = () => parseFloat(getComputedStyle(sheet).getPropertyValue("--mc-m-sheet-peek")) || 74;
+    const summary = document.getElementById("sheet-summary");
+    const body = document.getElementById("mobile-sheet-body");
 
     const applySnap = (snap) => {
       sheet.classList.remove("is-dragging");
       sheet.style.height = "";
       sheet.dataset.snap = snap;
+      summary?.setAttribute("aria-expanded", String(snap !== "peek"));
+      if (body) {
+        if (snap === "peek" && body.contains(document.activeElement)) summary?.focus({ preventScroll: true });
+        body.inert = snap === "peek";
+      }
       if (snap !== "peek") this.mapHud?.setHudHidden?.(false);
       if (this.app?.ui) this.app.ui._sheetSnap = snap;
       this._syncBottomChromeVisibility();
     };
 
+    this.collapseMainSheetToPeek = () => applySnap("peek");
+    // Pointer taps already settle through the drag handler. Allow accessibility
+    // services to issue an activation without generating a pointer sequence.
+    summary?.addEventListener("click", (ev) => {
+      if (ev.detail === 0) applySnap(sheet.dataset.snap === "peek" ? "full" : "peek");
+    });
+    summary?.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      applySnap(sheet.dataset.snap === "peek" ? "full" : "peek");
+    });
     handle.addEventListener(
       "pointerdown",
       (ev) => {
@@ -508,6 +553,11 @@ export class MobileUxController {
       this.bridge.triggerHaptic("light");
       applySnap(nextSnap);
     };
+    // A touch tap can synthesize a second click at the original coordinate
+    // after the panel has moved. That point may now contain a map action.
+    handle.addEventListener("touchend", ev => {
+      if (ev.cancelable && !ev.target?.closest?.("button")) ev.preventDefault();
+    }, { passive: false });
     handle.addEventListener("pointerup", endDrag, { capture: true });
     handle.addEventListener("pointercancel", endDrag, { capture: true });
   }
@@ -515,9 +565,32 @@ export class MobileUxController {
   _syncBottomChromeVisibility() {
     const bar = document.getElementById("mc-mobile-bottom-chrome");
     const sheet = document.getElementById("mobile-sheet");
+    const blocked = Boolean(this.isMobileActive() &&
+      (this._activeSheetType || store.state?.workshopOpen || store.state?.photoWallOpen));
+    const view = document.getElementById("view-map");
+    if (sheet) {
+      const wasBlocked = sheet.classList.contains("is-obscured");
+      if (blocked && !wasBlocked) {
+        this._mapFocus = document.activeElement;
+        this._mapScroll = document.getElementById("mobile-sheet-body")?.scrollTop || 0;
+      }
+      sheet.classList.toggle("is-obscured", blocked);
+      sheet.inert = blocked || sheet.classList.contains("is-hidden") || sheet.classList.contains("is-immersive-hidden");
+      if (view) view.inert = blocked;
+      if (!blocked && wasBlocked) {
+        const body = document.getElementById("mobile-sheet-body");
+        if (body) body.scrollTop = this._mapScroll;
+        const focus = this._mapFocus;
+        this._mapFocus = null;
+        if (focus?.isConnected && !document.querySelector("dialog[open], .mc-modal-backdrop.is-open")) {
+          focus.focus({ preventScroll: true });
+        }
+      }
+    }
     if (!bar) return;
     const raised = sheet && !sheet.classList.contains("is-hidden") && sheet.dataset.snap !== "peek";
     bar.classList.toggle("is-sheet-raised", Boolean(raised));
+    bar.inert = Boolean(raised || this.mapHud?.isHudHidden);
   }
 
   _mountSceneMobileControls() {
@@ -555,10 +628,15 @@ export class MobileUxController {
     const speech = document.getElementById("vn-speech-text");
     if (vnCard && speech && !speech.dataset.mobileExpandBound) {
       speech.dataset.mobileExpandBound = "1";
-      speech.addEventListener("click", () => {
+      const expand = document.getElementById("btn-vn-expand");
+      const toggleText = () => {
         if (!this.isMobileActive()) return;
-        vnCard.classList.toggle("is-expanded");
-      });
+        const open = vnCard.classList.toggle("is-expanded");
+        expand?.setAttribute("aria-expanded", String(open));
+        if (expand) expand.textContent = open ? "收起" : "展开";
+      };
+      speech.addEventListener("click", toggleText);
+      expand?.addEventListener("click", toggleText);
     }
   }
 
@@ -576,56 +654,6 @@ export class MobileUxController {
     const root = document.getElementById("indoor-renderer-root");
     const card = root?.querySelector(".mc-indoor-stage-card");
     if (!card) return;
-
-    const state = store.state;
-    const spaces = state?.indoor_spaces || [];
-    const space =
-      spaces.find((s) => s.space_id === state?.activeIndoorSpaceId) ||
-      spaces.find((s) => s.place_id === state?.scene_snapshot?.place_id) ||
-      spaces[0] ||
-      null;
-    const floors = Array.isArray(space?.floors) && space.floors.length ? space.floors : [{ floor_id: "F1", label: "1层" }];
-    const activeFloor = floors.find((f) => f.floor_id === state?.activeIndoorFloorId) || floors[0];
-    const shortFloor = String(activeFloor?.label || "1层").split(/[·\s]/)[0] || "1层";
-
-    if (!card.querySelector("#mc-mobile-indoor-bar")) {
-      const bar = document.createElement("div");
-      bar.id = "mc-mobile-indoor-bar";
-      bar.className = "mc-m-indoor-bar";
-      bar.innerHTML = `
-        <button type="button" class="mc-m-indoor-space-btn" id="btn-m-indoor-space" aria-label="切换室内空间">
-          <span class="mc-m-indoor-space-label">${mcIcon("home")} ${esc(space?.name || "室内空间")}</span>
-          <span aria-hidden="true">▾</span>
-        </button>
-        <button type="button" class="mc-m-indoor-floor-btn" id="btn-m-indoor-floor" aria-label="切换楼层"${floors.length <= 1 ? " hidden" : ""}>
-          <span>${esc(shortFloor)}</span><span aria-hidden="true">▾</span>
-        </button>
-        <button type="button" class="mc-m-indoor-ws-btn ${state?.indoorStudioOpen ? "is-active" : ""}" id="btn-m-indoor-workshop" aria-label="室内工坊">
-          <span>${mcIcon("wrench")} 工坊</span>
-        </button>
-        <button type="button" class="mc-embed-menu-btn" id="btn-embed-indoor-menu" aria-label="更多菜单" title="手账、工坊、设置与离线包">${mcIcon("menu")}</button>
-      `;
-      bar.querySelector("#btn-embed-indoor-menu")?.addEventListener("click", () => {
-        this.bridge.triggerHaptic("light");
-        this.openSheet("overflow");
-      });
-      bar.querySelector("#btn-m-indoor-space")?.addEventListener("click", () => {
-        this.bridge.triggerHaptic("light");
-        this.openSheet("indoor-space");
-      });
-      bar.querySelector("#btn-m-indoor-floor")?.addEventListener("click", () => {
-        this.bridge.triggerHaptic("light");
-        this.openSheet("indoor-floor");
-      });
-      bar.querySelector("#btn-m-indoor-workshop")?.addEventListener("click", () => {
-        this.bridge.triggerHaptic("light");
-        this.openSheet("indoor-workshop");
-      });
-      card.insertBefore(bar, card.firstChild);
-    } else {
-      const mFloorBtn = card.querySelector("#btn-m-indoor-floor");
-      if (mFloorBtn) mFloorBtn.hidden = floors.length <= 1;
-    }
 
     const svgBox = card.querySelector(".mc-indoor-svg-box");
     const svgEl = svgBox?.querySelector("#mc-indoor-svg") || svgBox?.querySelector("svg");
@@ -658,7 +686,13 @@ export class MobileUxController {
       handleBtn.type = "button";
       handleBtn.className = "mc-m-indoor-peek-handle";
       handleBtn.setAttribute("aria-label", "展开或收起房间详情");
-      handleBtn.addEventListener("click", () => footer.classList.toggle("is-expanded"));
+      handleBtn.setAttribute("aria-expanded", "false");
+      handleBtn.setAttribute("aria-controls", "mc-indoor-room-details");
+      handleBtn.addEventListener("click", () => {
+        const open = footer.classList.toggle("is-expanded");
+        handleBtn.setAttribute("aria-expanded", String(open));
+        footer.scrollTop = 0;
+      });
       footer.insertBefore(handleBtn, footer.firstChild);
     }
   }
@@ -682,7 +716,8 @@ export class MobileUxController {
     const getMid = (a, b) => ({ x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 });
 
     svgBox.addEventListener("pointerdown", (ev) => {
-      if (!this.isMobileActive() || svgEl.classList.contains("is-dragging-furn")) return;
+      if (!this.isMobileActive() || svgEl.classList.contains("is-dragging-furn") || svgEl._mcCalDrag ||
+          ev.target?.closest?.("[data-calibrate-room]")) return;
       if (ev.target?.closest?.("button, .mc-living-furn-popover, .mc-furn-mini-toolbar")) return;
       pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, startX: ev.clientX, startY: ev.clientY });
       if (pointers.size === 2) {
@@ -702,7 +737,7 @@ export class MobileUxController {
     });
 
     svgBox.addEventListener("pointermove", (ev) => {
-      if (!this.isMobileActive() || !pointers.has(ev.pointerId) || svgEl.classList.contains("is-dragging-furn")) return;
+      if (!this.isMobileActive() || !pointers.has(ev.pointerId) || svgEl._mcCalDrag || svgEl.classList.contains("is-dragging-furn")) return;
       const prev = pointers.get(ev.pointerId);
       pointers.set(ev.pointerId, { ...prev, x: ev.clientX, y: ev.clientY });
 
@@ -741,6 +776,7 @@ export class MobileUxController {
     };
     svgBox.addEventListener("pointerup", clearPtr);
     svgBox.addEventListener("pointercancel", clearPtr);
+    svgBox.addEventListener("lostpointercapture", clearPtr);
   }
 
   _mountSharedBottomSheet() {
@@ -756,6 +792,7 @@ export class MobileUxController {
     sheet.className = "mc-m-bottom-sheet";
     sheet.setAttribute("role", "dialog");
     sheet.setAttribute("aria-modal", "true");
+    sheet.setAttribute("aria-labelledby", "mc-m-bs-title");
     sheet.hidden = true;
     sheet.innerHTML = `
       <div class="mc-m-bs-handle" aria-hidden="true"></div>
@@ -773,14 +810,22 @@ export class MobileUxController {
     if (this.app?.customSceneArt?.isOpen) {
       this.app.customSceneArt.close();
     }
+    if (!this._activeSheetType) this._sheetFocus = document.activeElement;
+    this._sheetTarget = sheetTarget(store.state);
     this._activeSheetType = type;
     this._lastSheetSig = "";
     const backdrop = document.getElementById("mc-mobile-sheet-backdrop");
     const sheet = document.getElementById("mc-mobile-bottom-sheet");
     if (!backdrop || !sheet) return;
+    const body = sheet.querySelector("#mc-m-bs-body");
+    body.replaceChildren();
+    body.scrollTop = 0;
+    sheet.querySelector("#mc-m-bs-title").textContent = "正在加载…";
     this.refreshSheet({ force: true });
     backdrop.hidden = false;
     sheet.hidden = false;
+    this._syncBottomChromeVisibility();
+    sheet.querySelector("#btn-m-bs-close")?.focus({ preventScroll: true });
   }
 
   closeSheet() {
@@ -790,37 +835,39 @@ export class MobileUxController {
     const sheet = document.getElementById("mc-mobile-bottom-sheet");
     if (backdrop) backdrop.hidden = true;
     if (sheet) sheet.hidden = true;
+    this._syncBottomChromeVisibility();
+    if (this._sheetFocus?.isConnected && !document.querySelector("dialog[open], .mc-modal-backdrop.is-open")) {
+      this._sheetFocus.focus({ preventScroll: true });
+    }
+    this._sheetFocus = null;
   }
 
-  _computeSheetSignature(sheetType) {
-    const st = store.state || {};
-    const eng = this.app?.mapEngine;
-    const sp = store.getActiveIndoorSpace?.() || null;
-    const snap = st.scene_snapshot || {};
-    return [
-      sheetType, st.activeView, st.mapSubView, st.mapLayerMode, eng?.currentLayerMode,
-      st.showTrails, st.showFog, st.showPhotos, st.photoWallOpen, st.workshopEditMode,
-      st.indoorStudioOpen, st.indoorCalibrateMode, st.activeIndoorSpaceId, st.activeIndoorFloorId,
-      sp?.backdrop_mode, sp?.floors?.length, st.renderTier, st.selectedPlaceId,
-      eng?.measureActive, eng?.measureMode, eng?._offlineGlobeActive, eng?.cloudsEnabled, eng?.graticuleEnabled,
-      snap.place_id, snap.mood, st.config?.ui_theme, st.config?.lite_performance_mode,
-      (st.places || []).length, (st.worlds || []).length,
-    ].map((v) => String(v ?? "")).join("|");
+  _computeSheetSignature(type) {
+    return sheetSignature(type, store.state, this.app?.mapEngine || {});
+  }
+
+  _hasSheetTarget() {
+    if (this._sheetTarget === sheetTarget(store.state)) return true;
+    this.closeSheet();
+    this.app?.ui?.toast?.("当前页面、空间或权限已变，请重新打开菜单。", "warn");
+    return false;
   }
 
   refreshSheet({ force = false } = {}) {
     const sheetType = this._activeSheetType;
-    if (!sheetType) return;
+    if (!sheetType || !this._hasSheetTarget()) return;
     const titleEl = document.getElementById("mc-m-bs-title");
     const bodyEl = document.getElementById("mc-m-bs-body");
     const nextSig = this._computeSheetSignature(sheetType);
     if (!force && this._lastSheetSig === nextSig && bodyEl && bodyEl.childElementCount > 0) {
       return;
     }
-    const prevScrollTop = bodyEl ? Number(bodyEl.scrollTop || 0) : 0;
+    const request = this._sheetRequest = {};
+    const current = () => this._sheetRequest === request && this._activeSheetType === sheetType;
     loadMobileSheetsRenderer()
       .then((mod) => {
-        if (this._activeSheetType !== sheetType) return;
+        if (!current() || !this._hasSheetTarget()) return;
+        const restore = keepSheetPosition(bodyEl);
         const liveSig = this._computeSheetSignature(sheetType);
         if (!force && this._lastSheetSig === liveSig && bodyEl && bodyEl.childElementCount > 0) return;
         mod?.renderMobileBottomSheet?.(
@@ -837,9 +884,30 @@ export class MobileUxController {
           bodyEl
         );
         this._lastSheetSig = liveSig;
-        if (bodyEl && prevScrollTop > 0) bodyEl.scrollTop = prevScrollTop;
+        for (const el of bodyEl.querySelectorAll("button")) {
+          el.addEventListener("click", event => {
+            if (!current() || !el.isConnected || !this._hasSheetTarget()) {
+              event.stopImmediatePropagation();
+              return;
+            }
+            if (this._computeSheetSignature(sheetType) !== liveSig) {
+              event.stopImmediatePropagation();
+              this.refreshSheet({ force: true });
+              this.app?.ui?.toast?.("选项已更新，请重新选择。", "warn");
+            }
+          }, { capture: true });
+        }
+        restore();
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!current()) return;
+        titleEl.textContent = "暂时无法打开菜单";
+        const retry = document.createElement("button");
+        retry.className = "mc-btn";
+        retry.textContent = "重试";
+        retry.addEventListener("click", () => this.openSheet(sheetType));
+        bodyEl.replaceChildren(retry);
+      });
   }
 
   async openOfflineManager() {
@@ -847,8 +915,12 @@ export class MobileUxController {
     await this.app?.ensureOfflinePacksUi?.();
     const toggleBtn = document.getElementById("btn-toggle-offline-panel");
     if (toggleBtn && toggleBtn.getAttribute("aria-expanded") !== "true") toggleBtn.click();
-    setTimeout(() => {
-      document.getElementById("settings-offline-packs-section")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    if (this._offlineScrollTimer) clearTimeout(this._offlineScrollTimer);
+    this._offlineScrollTimer = setTimeout(() => {
+      this._offlineScrollTimer = null;
+      if (!document.getElementById("modal-settings")?.classList?.contains?.("is-open")) return;
+      const reduced = Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+      document.getElementById("settings-offline-packs-section")?.scrollIntoView?.({ behavior: reduced ? "auto" : "smooth", block: "start" });
     }, 140);
   }
 
@@ -871,12 +943,17 @@ export class MobileUxController {
   _syncScaleAndCompass() {
     if (!this.isMobileActive()) return;
     const engine = this.app?.mapEngine;
-    const mlMap = engine?.mlMap && !engine?._webglContextLost && (engine?.activeTier !== "tier0_offline" || engine?._offlineGlobeActive) ? engine.mlMap : null;
+    const showWorld = store.state.mapSubView !== "custom" && !engine?._webglContextLost &&
+      (engine?.activeTier !== "tier0_offline" || engine?._offlineGlobeActive);
+    const mlMap = showWorld ? engine?.mlMap : null;
+    const scale = document.getElementById("mc-mobile-scale-pill");
+    const hasScale = typeof mlMap?.getZoom === "function" && Number.isFinite(mlMap.getZoom());
+    if (scale && scale.hidden === hasScale) scale.hidden = !hasScale;
     const scaleLine = document.getElementById("mc-m-scale-line");
     const scaleLabel = document.getElementById("mc-m-scale-label");
     const compassBtn = document.getElementById("mc-mobile-compass");
     const needle = document.getElementById("mc-m-compass-needle");
-    if (mlMap && typeof mlMap.getZoom === "function") {
+    if (hasScale) {
       const spec = computeMobileScaleBar(mlMap.getZoom(), mlMap.getCenter?.()?.lat || 0, 74);
       const tf = spec?.widthPx ? `scaleX(${Math.max(0.32, Math.min(1.05, spec.widthPx / 74)).toFixed(4)})` : "";
       if (scaleLine && tf && tf !== this._lastMobileScaleTf) { this._lastMobileScaleTf = tf; scaleLine.style.transform = tf; }
@@ -946,7 +1023,7 @@ export class MobileUxController {
     if (curView !== this._lastActiveView) {
       this._lastActiveView = curView;
       if (curView !== "map") {
-        this.mapHud?.closeSearch?.();
+        this.mapHud?.closeSearch?.({ restore: false });
         this.mapHud?.setHudHidden?.(false);
       }
       if (!this._suppressNextViewCallback) {
@@ -959,16 +1036,12 @@ export class MobileUxController {
       if (document.documentElement.dataset.theme !== target) {
         document.documentElement.dataset.theme = target;
       }
-      if (state.config && state.config.ui_theme !== target) {
-        state.config.ui_theme = target;
-      }
     }
 
     this._bindMapEngineListeners();
     this.mapHud?.syncChrome?.(state);
 
-    const fallbackSearch = document.getElementById("mc-mobile-search-fallback");
-    if (fallbackSearch) fallbackSearch.hidden = true;
+    if (this.mapHud) this._setHudFallback(false);
 
     this._syncWebglNotice();
     this.syncMeasureBar();

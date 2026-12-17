@@ -10,6 +10,7 @@
 import {
   addRecommendedFurnitureToRoom,
   getDoorClearanceRects,
+  pieceFits,
   rectsOverlap,
   rotateFurniturePiece,
 } from "./indoor-studio-editor.js";
@@ -18,40 +19,11 @@ function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
 }
 
-function deepClone(obj) {
-  if (!obj) return null;
-  try {
-    return structuredClone(obj);
-  } catch (_) {
-    return JSON.parse(JSON.stringify(obj));
-  }
-}
+import { IndoorDraftSession, cloneLayout as deepClone } from "./indoor-draft-session.js";
+import { availableRoom, layoutBounds, nextFloor, overlapsRoom, redirectDoor, relocateRoom } from "./indoor-geometry.js";
+import { screenPoint } from "./svg-coordinates.js";
 
-export function parseSpaceViewBoxBounds(space) {
-  const vb = space?.viewbox;
-  let w = 640;
-  let h = 440;
-  if (Array.isArray(vb) && vb.length >= 4) {
-    w = Number(vb[2]) || 640;
-    h = Number(vb[3]) || 440;
-  } else if (typeof vb === "string" && vb.trim()) {
-    const parts = vb.trim().split(/\s+/).map(Number);
-    if (Number.isFinite(parts[2]) && parts[2] > 0) w = parts[2];
-    if (Number.isFinite(parts[3]) && parts[3] > 0) h = parts[3];
-  }
-  const rooms = Array.isArray(space?.floors) && space.floors.length
-    ? space.floors.flatMap((fl) => (Array.isArray(fl?.rooms) ? fl.rooms : []))
-    : Array.isArray(space?.rooms)
-    ? space.rooms
-    : [];
-  for (const r of rooms) {
-    const rx2 = Number(r?.x || 0) + Number(r?.w || 0) + 24;
-    const ry2 = Number(r?.y || 0) + Number(r?.h || 0) + 32;
-    if (Number.isFinite(rx2)) w = Math.max(w, rx2);
-    if (Number.isFinite(ry2)) h = Math.max(h, ry2);
-  }
-  return { w: Math.max(360, Math.round(w)), h: Math.max(260, Math.round(h)) };
-}
+export const parseSpaceViewBoxBounds = layoutBounds;
 
 const VARIANT_CYCLE = ["classic", "linen", "walnut", "botanical"];
 
@@ -253,80 +225,7 @@ export function computeMagneticSnapGuides(
   return { x: safe.x, y: safe.y, guides };
 }
 
-export class IndoorDraftManager {
-  constructor() {
-    this.spaceId = null;
-    this.baselineSpace = null;
-    this.draftSpace = null;
-    this.undoStack = [];
-    this.redoStack = [];
-    this.changeCount = 0;
-    this.draftRevision = 0;
-    this.selectedFurniture = null; // { roomId, index }
-    this.activeStudioTab = "furniture"; // "furniture" | "flooring" | "floors"
-  }
-
-  _bumpMutation() {
-    this.changeCount += 1;
-    this.draftRevision += 1;
-    this.redoStack = [];
-  }
-
-  syncBaseline(serverSpace) {
-    if (!serverSpace) {
-      this.resetAll();
-      return;
-    }
-    if (this.spaceId !== serverSpace.space_id) {
-      this.spaceId = serverSpace.space_id;
-      this.baselineSpace = deepClone(serverSpace);
-      this.draftSpace = null;
-      this.undoStack = [];
-      this.redoStack = [];
-      this.changeCount = 0;
-      this.draftRevision += 1;
-      this.selectedFurniture = null;
-      return;
-    }
-    if (!this.isDirty()) {
-      this.baselineSpace = deepClone(serverSpace);
-    }
-  }
-
-  resetAll() {
-    this.spaceId = null;
-    this.baselineSpace = null;
-    this.draftSpace = null;
-    this.undoStack = [];
-    this.redoStack = [];
-    this.changeCount = 0;
-    this.draftRevision += 1;
-    this.selectedFurniture = null;
-  }
-
-  isDirty() {
-    return Boolean(this.draftSpace && this.changeCount > 0);
-  }
-
-  getWorkingSpace(serverSpace) {
-    this.syncBaseline(serverSpace);
-    return this.isDirty() && this.draftSpace ? this.draftSpace : serverSpace;
-  }
-
-  _ensureDraft(serverSpace) {
-    this.syncBaseline(serverSpace);
-    if (!this.draftSpace) {
-      this.draftSpace = deepClone(serverSpace);
-    }
-    this.undoStack.push({
-      space: deepClone(this.draftSpace),
-      changeCount: this.changeCount,
-      selectedFurniture: this.selectedFurniture ? { ...this.selectedFurniture } : null,
-    });
-    if (this.undoStack.length > 30) this.undoStack.shift();
-    return this.draftSpace;
-  }
-
+export class IndoorDraftManager extends IndoorDraftSession {
   selectFurniture(roomId, index) {
     if (!roomId || !Number.isInteger(index) || index < 0) {
       this.selectedFurniture = null;
@@ -343,16 +242,18 @@ export class IndoorDraftManager {
     const draft = this._ensureDraft(serverSpace);
     const room = findRoomInSpace(draft, roomId);
     if (!room || !Array.isArray(room.furniture) || !room.furniture[index]) {
-      this.undoStack.pop();
+      this._discardMutation();
       return null;
     }
     const item = room.furniture[index];
     const clamped = clampFurniturePositionInRoom(item, room, targetX, targetY);
     if (Math.abs(clamped.x - Number(item.x || 0)) < 0.2 && Math.abs(clamped.y - Number(item.y || 0)) < 0.2) {
-      this.undoStack.pop();
+      this._discardMutation();
       return item;
     }
-    room.furniture[index] = { ...item, x: clamped.x, y: clamped.y };
+    const replacement = { ...item, x: clamped.x, y: clamped.y };
+    if (!pieceFits(replacement, room, item)) return this._discardMutation("这里挡住了门或其他家具，请换个位置。");
+    room.furniture[index] = replacement;
     syncFlatRoomsFromFloors(draft);
     this._bumpMutation();
     this.selectedFurniture = { roomId, index };
@@ -363,10 +264,12 @@ export class IndoorDraftManager {
     const draft = this._ensureDraft(serverSpace);
     const room = findRoomInSpace(draft, roomId);
     if (!room || !Array.isArray(room.furniture) || !room.furniture[index]) {
-      this.undoStack.pop();
+      this._discardMutation();
       return null;
     }
-    room.furniture[index] = rotateFurniturePiece(room.furniture[index], room);
+    const rotated = rotateFurniturePiece(room.furniture[index], room);
+    if (!rotated) return this._discardMutation("没有足够空间旋转，请先移开周围的家具。");
+    room.furniture[index] = rotated;
     syncFlatRoomsFromFloors(draft);
     this._bumpMutation();
     this.selectedFurniture = { roomId, index };
@@ -377,7 +280,7 @@ export class IndoorDraftManager {
     const draft = this._ensureDraft(serverSpace);
     const room = findRoomInSpace(draft, roomId);
     if (!room || !Array.isArray(room.furniture) || !room.furniture[index]) {
-      this.undoStack.pop();
+      this._discardMutation();
       return null;
     }
     const item = room.furniture[index];
@@ -395,7 +298,7 @@ export class IndoorDraftManager {
     const draft = this._ensureDraft(serverSpace);
     const room = findRoomInSpace(draft, roomId);
     if (!room || !Array.isArray(room.furniture) || !room.furniture[index]) {
-      this.undoStack.pop();
+      this._discardMutation();
       return false;
     }
     room.furniture.splice(index, 1);
@@ -409,10 +312,11 @@ export class IndoorDraftManager {
     const draft = this._ensureDraft(serverSpace);
     const room = findRoomInSpace(draft, roomId);
     if (!room || !preset) {
-      this.undoStack.pop();
+      this._discardMutation();
       return null;
     }
     const existing = Array.isArray(room.furniture) ? room.furniture : [];
+    if (existing.length >= 40) return this._discardMutation("每个房间最多可放 40 件家具。");
     let nextFurn;
     let selectedIndex;
     if (dropPt && Number.isFinite(dropPt.x) && Number.isFinite(dropPt.y)) {
@@ -435,6 +339,7 @@ export class IndoorDraftManager {
         h: Number(h.toFixed(1)),
         rotation: 0,
       };
+      if (!pieceFits(item, room)) return this._discardMutation("这里没有合适的空位，请换个位置。");
       if (preset.type === "rug") {
         nextFurn = [item, ...existing];
         selectedIndex = 0;
@@ -444,6 +349,7 @@ export class IndoorDraftManager {
       }
     } else {
       nextFurn = addRecommendedFurnitureToRoom(room, preset);
+      if (!nextFurn) return this._discardMutation("房间空间不足，请先调整已有家具。");
       selectedIndex = preset.type === "rug" ? 0 : nextFurn.length - 1;
     }
     room.furniture = nextFurn;
@@ -456,9 +362,12 @@ export class IndoorDraftManager {
   stageUpdateRoomFurniture(serverSpace, roomId, furnitureList) {
     const draft = this._ensureDraft(serverSpace);
     const room = findRoomInSpace(draft, roomId);
-    if (!room || !Array.isArray(furnitureList)) {
-      this.undoStack.pop();
-      return false;
+    if (!room || !Array.isArray(furnitureList)) return this._discardMutation("无法安全摆放所有家具，保留原布局。");
+    const selected = this.selectedFurniture;
+    if (selected?.roomId === roomId) {
+      const old = room.furniture[selected.index];
+      const index = old?.item_id ? furnitureList.findIndex(item => item.item_id === old.item_id) : -1;
+      this.selectedFurniture = index >= 0 ? { roomId, index } : null;
     }
     room.furniture = deepClone(furnitureList);
     syncFlatRoomsFromFloors(draft);
@@ -470,11 +379,11 @@ export class IndoorDraftManager {
     const draft = this._ensureDraft(serverSpace);
     const room = findRoomInSpace(draft, roomId);
     if (!room || !flooringId) {
-      this.undoStack.pop();
+      this._discardMutation();
       return false;
     }
     if (room.flooring === flooringId) {
-      this.undoStack.pop();
+      this._discardMutation();
       return false;
     }
     room.flooring = flooringId;
@@ -487,10 +396,13 @@ export class IndoorDraftManager {
     const draft = this._ensureDraft(serverSpace);
     const room = findRoomInSpace(draft, roomId);
     if (!room) {
-      this.undoStack.pop();
+      this._discardMutation();
       return false;
     }
-    room.anchor = [Number(clamp(nx, 0.04, 0.96).toFixed(4)), Number(clamp(ny, 0.04, 0.96).toFixed(4))];
+    if (![nx, ny].every(n => Number.isFinite(n) && n >= 0 && n <= 1)) return this._discardMutation();
+    const bounds = layoutBounds(draft);
+    room.anchor = [Number(clamp(nx, 0.04, 0.96).toFixed(5)), Number(clamp(ny, 0.04, 0.96).toFixed(5))];
+    room.role_anchor = { x: bounds.x + bounds.w * room.anchor[0], y: bounds.y + bounds.h * room.anchor[1] };
     syncFlatRoomsFromFloors(draft);
     this._bumpMutation();
     return true;
@@ -499,25 +411,17 @@ export class IndoorDraftManager {
   stageAddRoom(serverSpace, floorId, spec = {}) {
     const draft = this._ensureDraft(serverSpace);
     const floors = Array.isArray(draft.floors) && draft.floors.length ? draft.floors : [];
-    let targetFloor = floors.find((f) => f.floor_id === floorId) || floors[0];
+    let targetFloor = floors.find((f) => f.floor_id === floorId);
+    if (floors.length && !targetFloor) return this._discardMutation("目标楼层已变化，请重新选择。");
     if (!targetFloor) {
       targetFloor = { floor_id: floorId || "F1", label: "1层", level: 1, rooms: [] };
       draft.floors = [targetFloor];
     }
     const existing = Array.isArray(targetFloor.rooms) ? targetFloor.rooms : [];
     const bounds = parseSpaceViewBoxBounds(draft);
-    const marginX = 32;
-    const marginTop = 48;
-    const gap = 8;
-    const availW = Math.max(240, bounds.w - marginX * 2);
-    const availH = Math.max(180, bounds.h - marginTop - 32);
-    const rw = Math.max(120, Math.round((availW - gap) * 0.5 / 8) * 8);
-    const rh = Math.max(104, Math.round((availH - gap) * 0.5 / 8) * 8);
-    const idx = existing.length;
-    const col = idx % 2;
-    const row = Math.floor(idx / 2) % 2;
-    const rx = Math.round((marginX + col * (rw + gap)) / 8) * 8;
-    const ry = Math.round((marginTop + row * (rh + gap)) / 8) * 8;
+    const placement = availableRoom(existing, bounds);
+    if (!placement) return this._discardMutation("这层没有足够的空位。请先调整房间尺寸，或选择其他楼层。");
+    const { x: rx, y: ry, w: rw, h: rh } = placement;
     const roomName = String(spec.name || "新建房间").trim().slice(0, 28) || "新建房间";
     const roomKind = String(spec.kind || "living").trim().toLowerCase() || "living";
     const roomFlooring = String(spec.flooring || "oak_plank").trim().toLowerCase() || "oak_plank";
@@ -533,7 +437,7 @@ export class IndoorDraftManager {
       w: rw,
       h: rh,
       door: { x: rx + rw * 0.5, y: ry + rh, orientation: "bottom", radius: 26 },
-      windows: [{ x: rx + 64, y: ry, w: 112, side: "top" }],
+      windows: [{ x: rx + rw * 0.2, y: ry, w: rw * 0.6, side: "top" }],
       furniture: [],
       ambient_text: `新布置好的${roomName}，可随时拖拽家具或更换地板材质。`,
       role_anchor: { x: rx + rw * 0.5, y: ry + rh * 0.54 },
@@ -549,7 +453,7 @@ export class IndoorDraftManager {
     const draft = this._ensureDraft(serverSpace);
     const room = findRoomInSpace(draft, roomId);
     if (!room) {
-      this.undoStack.pop();
+      this._discardMutation();
       return false;
     }
     let changed = false;
@@ -568,47 +472,27 @@ export class IndoorDraftManager {
     if (["x", "y", "w", "h"].some((k) => Number.isFinite(Number(patch[k])))) {
       const snap8 = (v) => Math.round(Number(v) / 8) * 8;
       const bounds = parseSpaceViewBoxBounds(draft);
-      const maxRight = Math.max(240, bounds.w - 24);
-      const maxBottom = Math.max(180, bounds.h - 32);
-      const nx = clamp(snap8(patch.x ?? room.x), 24, Math.max(24, maxRight - 80));
-      const ny = clamp(snap8(patch.y ?? room.y), 40, Math.max(40, maxBottom - 72));
-      const nw = clamp(snap8(patch.w ?? room.w), 80, Math.max(80, maxRight - nx));
-      const nh = clamp(snap8(patch.h ?? room.h), 72, Math.max(72, maxBottom - ny));
-      if (nx !== room.x || ny !== room.y || nw !== room.w || nh !== room.h) {
-        room.x = nx;
-        room.y = ny;
-        room.w = nw;
-        room.h = nh;
-        room.role_anchor = { x: Number((nx + nw * 0.5).toFixed(1)), y: Number((ny + nh * 0.54).toFixed(1)) };
-        room.furniture = (room.furniture || []).map((f) => {
-          const fw = Math.min(Number(f.w || 36), Math.max(18, nw - 12));
-          const fh = Math.min(Number(f.h || 28), Math.max(18, nh - 12));
-          const clamped = clampFurniturePositionInRoom({ ...f, w: fw, h: fh }, room, f.x, f.y);
-          return { ...f, w: fw, h: fh, x: clamped.x, y: clamped.y };
-        });
+      const maxRight = bounds.x + bounds.w - 24;
+      const maxBottom = bounds.y + bounds.h - 32;
+      const x = clamp(snap8(patch.x ?? room.x), bounds.x + 24, maxRight - 80);
+      const y = clamp(snap8(patch.y ?? room.y), bounds.y + 40, maxBottom - 72);
+      const w = clamp(snap8(patch.w ?? room.w), 80, maxRight - x);
+      const h = clamp(snap8(patch.h ?? room.h), 72, maxBottom - y);
+      if (x !== room.x || y !== room.y || w !== room.w || h !== room.h) {
+        const others = draft.floors?.find(f => f.rooms?.includes(room))?.rooms || draft.rooms || [];
+        if (overlapsRoom({ x, y, w, h, room_id: roomId }, others)) {
+          return this._discardMutation("这里和其他房间重叠，请调整位置或尺寸。");
+        }
+        relocateRoom(room, { x, y, w, h }, bounds);
         changed = true;
       }
     }
     if (typeof patch.doorOrientation === "string" && ["top", "bottom", "left", "right"].includes(patch.doorOrientation)) {
-      const ori = patch.doorOrientation;
-      const rx = Number(room.x || 32);
-      const ry = Number(room.y || 48);
-      const rw = Number(room.w || 220);
-      const rh = Number(room.h || 160);
-      const radius = Number(room.door?.radius || 26);
-      const doorPos =
-        ori === "top"
-          ? { x: rx + rw * 0.5, y: ry }
-          : ori === "bottom"
-          ? { x: rx + rw * 0.5, y: ry + rh }
-          : ori === "left"
-          ? { x: rx, y: ry + rh * 0.5 }
-          : { x: rx + rw, y: ry + rh * 0.5 };
-      room.door = { x: Number(doorPos.x.toFixed(1)), y: Number(doorPos.y.toFixed(1)), orientation: ori, radius };
+      redirectDoor(room, patch.doorOrientation);
       changed = true;
     }
     if (!changed) {
-      this.undoStack.pop();
+      this._discardMutation();
       return false;
     }
     syncFlatRoomsFromFloors(draft);
@@ -620,7 +504,7 @@ export class IndoorDraftManager {
     const draft = this._ensureDraft(serverSpace);
     const total = (draft.floors || []).reduce((acc, fl) => acc + (fl.rooms || []).length, 0);
     if (total <= 1) {
-      this.undoStack.pop();
+      this._discardMutation();
       return null;
     }
     let removed = false;
@@ -630,7 +514,7 @@ export class IndoorDraftManager {
       if (fl.rooms.length < before) removed = true;
     }
     if (!removed) {
-      this.undoStack.pop();
+      this._discardMutation();
       return null;
     }
     if (this.selectedFurniture?.roomId === roomId) this.selectedFurniture = null;
@@ -642,18 +526,17 @@ export class IndoorDraftManager {
   stageFloorAdd(serverSpace, { floorId, label, level, seedRoom = true } = {}) {
     const draft = this._ensureDraft(serverSpace);
     const floors = Array.isArray(draft.floors) ? draft.floors : [];
-    const nextNum = floors.filter((f) => Number(f.level ?? 1) > 0).length + 1;
-    const rawLabel = String(label || "").trim();
-    const isBasement = /^b\d/i.test(rawLabel) || rawLabel.includes("地下");
-    let fid = String(floorId || (isBasement ? "B1" : `F${nextNum}`)).trim().toUpperCase();
-    while (floors.some((f) => f.floor_id === fid)) {
-      fid = `${fid}_${floors.length + 1}`;
+    const allocated = nextFloor(floors, label || "");
+    const fid = String(floorId || allocated.floorId).trim().toUpperCase();
+    const flLabel = String(label || allocated.label).trim();
+    const flLevel = Number.isInteger(level) ? level : allocated.level;
+    if (floors.some(f => f.floor_id === fid || f.label === flLabel || Number(f.level) === flLevel)) {
+      return this._discardMutation("该楼层编号、序号或名称已存在，请重新选择。");
     }
-    const flLabel = rawLabel || (isBasement ? "地下1层 · 影音储藏间" : `${nextNum}层 · 扩建空间`);
-    const flLevel = Number.isFinite(Number(level)) ? Number(level) : isBasement ? -1 : nextNum;
-    const vb = parseSpaceViewBoxBounds(draft);
-    const rwStarter = Math.max(240, Math.round((vb.w - 96) / 8) * 8);
-    const rhStarter = Math.max(180, Math.round((vb.h - 104) / 8) * 8);
+    const vb = layoutBounds(draft);
+    const starter = availableRoom([], vb);
+    if (seedRoom && !starter) return this._discardMutation("画布不足以放置新房间，请先调整画布。");
+    const { x = 0, y = 0, w: rwStarter = 0, h: rhStarter = 0 } = starter || {};
     const starterRooms = seedRoom
       ? [
           {
@@ -662,19 +545,18 @@ export class IndoorDraftManager {
             kind: "living",
             floor_id: fid,
             flooring: "oak_plank",
-            x: 48,
-            y: 56,
+            x, y,
             w: rwStarter,
             h: rhStarter,
-            door: { x: 48 + Math.round(rwStarter * 0.48), y: 56 + rhStarter, orientation: "bottom", radius: 28 },
-            windows: [{ x: 48 + Math.round(rwStarter * 0.22), y: 56, w: Math.min(220, Math.round(rwStarter * 0.42)), side: "top" }],
+            door: { x: x + Math.round(rwStarter * 0.48), y: y + rhStarter, orientation: "bottom", radius: 22 },
+            windows: [{ x: x + rwStarter * 0.22, y, w: rwStarter * 0.44, side: "top" }],
             furniture: [
-              { type: "rug", label: "亚麻编织毯", x: 48 + Math.round(rwStarter * 0.28), y: 56 + Math.round(rhStarter * 0.34), w: 180, h: 110, rotation: 0 },
-              { type: "sofa", label: "暖调布艺沙发", x: 48 + Math.round(rwStarter * 0.31), y: 56 + Math.round(rhStarter * 0.16), w: 148, h: 40, rotation: 0 },
+              { type: "rug", label: "亚麻编织毯", x: x + rwStarter * 0.24, y: y + rhStarter * 0.32, w: rwStarter * 0.52, h: rhStarter * 0.34, rotation: 0 },
+              { type: "sofa", label: "暖调布艺沙发", x: x + rwStarter * 0.18, y: y + rhStarter * 0.16, w: rwStarter * 0.64, h: rhStarter * 0.22, rotation: 0 },
             ],
             ambient_text: `全新扩建的${flLabel}空间，随时可以自由搭配地板材质与软装家具。`,
-            role_anchor: { x: 48 + Math.round(rwStarter * 0.45), y: 56 + Math.round(rhStarter * 0.48) },
-            user_anchor: { x: 48 + Math.round(rwStarter * 0.58), y: 56 + Math.round(rhStarter * 0.52) },
+            role_anchor: { x: x + rwStarter * 0.45, y: y + rhStarter * 0.48 },
+            user_anchor: { x: x + rwStarter * 0.58, y: y + rhStarter * 0.52 },
           },
         ]
       : [];
@@ -690,7 +572,7 @@ export class IndoorDraftManager {
     const draft = this._ensureDraft(serverSpace);
     const fl = (draft.floors || []).find((f) => f.floor_id === floorId);
     if (!fl || fl.label === clean) {
-      this.undoStack.pop();
+      this._discardMutation();
       return false;
     }
     fl.label = clean;
@@ -703,20 +585,24 @@ export class IndoorDraftManager {
     const draft = this._ensureDraft(serverSpace);
     const floors = Array.isArray(draft.floors) ? draft.floors : [];
     if (floors.length <= 1) {
-      this.undoStack.pop();
+      this._discardMutation();
       return null;
     }
     const target = floors.find((f) => f.floor_id === floorId);
     if (!target) {
-      this.undoStack.pop();
+      this._discardMutation();
       return null;
     }
     const remaining = floors.filter((f) => f.floor_id !== floorId);
     const dest = remaining[0];
-    dest.rooms = [
-      ...(dest.rooms || []),
-      ...(target.rooms || []).map((r) => ({ ...r, floor_id: dest.floor_id })),
-    ];
+    dest.rooms ||= [];
+    for (const room of target.rooms || []) {
+      const box = availableRoom(dest.rooms, layoutBounds(draft), room);
+      if (!box) return this._discardMutation("其他楼层没有足够空间接收这些房间，请先调整布局。");
+      relocateRoom(room, box, layoutBounds(draft));
+      room.floor_id = dest.floor_id;
+      dest.rooms.push(room);
+    }
     draft.floors = remaining;
     syncFlatRoomsFromFloors(draft);
     this._bumpMutation();
@@ -729,7 +615,7 @@ export class IndoorDraftManager {
     const idx = floors.findIndex((f) => f.floor_id === floorId);
     const nextIdx = idx + (delta < 0 ? -1 : 1);
     if (idx < 0 || nextIdx < 0 || nextIdx >= floors.length) {
-      this.undoStack.pop();
+      this._discardMutation();
       return false;
     }
     const [moved] = floors.splice(idx, 1);
@@ -744,7 +630,7 @@ export class IndoorDraftManager {
     const draft = this._ensureDraft(serverSpace);
     const dest = (draft.floors || []).find((f) => f.floor_id === targetFloorId);
     if (!dest) {
-      this.undoStack.pop();
+      this._discardMutation();
       return false;
     }
     let found = null;
@@ -757,8 +643,13 @@ export class IndoorDraftManager {
       }
     }
     if (!found) {
-      this.undoStack.pop();
+      this._discardMutation();
       return false;
+    }
+    if (overlapsRoom(found, dest.rooms || [])) {
+      const box = availableRoom(dest.rooms || [], layoutBounds(draft), found);
+      if (!box) return this._discardMutation("目标楼层空间不足，请先调整布局。");
+      relocateRoom(found, box, layoutBounds(draft));
     }
     found.floor_id = dest.floor_id;
     dest.rooms = [...(dest.rooms || []), found];
@@ -793,57 +684,6 @@ export class IndoorDraftManager {
     return true;
   }
 
-  undo() {
-    if (!this.undoStack.length) return false;
-    this.redoStack.push({
-      space: deepClone(this.draftSpace),
-      changeCount: this.changeCount,
-      selectedFurniture: this.selectedFurniture ? { ...this.selectedFurniture } : null,
-    });
-    if (this.redoStack.length > 30) this.redoStack.shift();
-    const prev = this.undoStack.pop();
-    this.draftSpace = prev.space;
-    this.changeCount = prev.changeCount;
-    this.selectedFurniture = prev.selectedFurniture;
-    if (this.changeCount <= 0) {
-      this.draftSpace = null;
-      this.changeCount = 0;
-    }
-    this.draftRevision += 1;
-    return true;
-  }
-
-  redo() {
-    if (!this.redoStack.length) return false;
-    this.undoStack.push({
-      space: deepClone(this.draftSpace || this.baselineSpace),
-      changeCount: this.changeCount,
-      selectedFurniture: this.selectedFurniture ? { ...this.selectedFurniture } : null,
-    });
-    if (this.undoStack.length > 30) this.undoStack.shift();
-    const next = this.redoStack.pop();
-    this.draftSpace = next.space;
-    this.changeCount = next.changeCount;
-    this.selectedFurniture = next.selectedFurniture;
-    this.draftRevision += 1;
-    return true;
-  }
-
-  resetToDefault() {
-    if (!this.baselineSpace) return false;
-    this.draftSpace = null;
-    this.undoStack = [];
-    this.redoStack = [];
-    this.changeCount = 0;
-    this.draftRevision += 1;
-    this.selectedFurniture = null;
-    return true;
-  }
-
-  cancel() {
-    return this.resetToDefault();
-  }
-
   buildSavePayload() {
     if (!this.isDirty() || !this.draftSpace) return null;
     const floorsPayload = Array.isArray(this.draftSpace.floors) && this.draftSpace.floors.length
@@ -855,44 +695,27 @@ export class IndoorDraftManager {
       ? this.draftSpace.rooms
       : [];
 
-    const roomsPayload = allRooms.map((r) => ({
-      room_id: r.room_id,
-      name: r.name,
-      kind: r.kind,
-      x: r.x,
-      y: r.y,
-      w: r.w,
-      h: r.h,
-      door: r.door || undefined,
-      windows: Array.isArray(r.windows) ? r.windows : undefined,
-      ambient_text: r.ambient_text,
-      flooring: r.flooring || undefined,
-      furniture: Array.isArray(r.furniture) ? r.furniture : [],
-      ...(Array.isArray(r.anchor) && r.anchor.length >= 2 ? { anchor: r.anchor } : {}),
-    }));
+    for (const room of allRooms) {
+      if (room.furniture?.length > 40) {
+        this.onWarning?.("「" + room.name + "」的家具超过 40 件，请减少后再保存。");
+        return null;
+      }
+    }
 
     return {
       space_id: this.draftSpace.space_id,
+      place_id: this.baselineSpace.place_id,
+      world_id: this.baselineSpace.world_id,
+      base_rev: this.baselineSpace.layout_rev,
       action: "save_draft",
       ...(floorsPayload ? { floors: floorsPayload } : {}),
-      rooms: roomsPayload,
+      rooms: floorsPayload ? allRooms : deepClone(allRooms),
       is_mobile_base: Boolean(this.draftSpace.is_mobile_base),
       mobile_base_kind: this.draftSpace.mobile_base_kind || "fixed",
       mobile_base_label: this.draftSpace.mobile_base_label || "",
     };
   }
 
-  markSaved(savedSpace) {
-    if (savedSpace) {
-      this.spaceId = savedSpace.space_id;
-      this.baselineSpace = deepClone(savedSpace);
-    }
-    this.draftSpace = null;
-    this.undoStack = [];
-    this.redoStack = [];
-    this.changeCount = 0;
-    this.draftRevision += 1;
-  }
 }
 
 /**
@@ -934,16 +757,7 @@ export function bindIndoorFurnitureInteractions({
       .join("");
   };
 
-  const clientToSvg = (clientX, clientY) => {
-    const rect = svg.getBoundingClientRect();
-    const scale = Math.min(rect.width / vb.w, rect.height / vb.h) || 1;
-    const offsetX = rect.left + (rect.width - vb.w * scale) * 0.5;
-    const offsetY = rect.top + (rect.height - vb.h * scale) * 0.5;
-    return {
-      x: (clientX - offsetX) / scale,
-      y: (clientY - offsetY) / scale,
-    };
-  };
+  const clientToSvg = (x, y) => screenPoint(svg, vb, x, y);
 
   if (!svg._mcDropBound) {
     svg._mcDropBound = true;
@@ -959,10 +773,8 @@ export function bindIndoorFurnitureInteractions({
       try {
         const preset = JSON.parse(raw);
         const pt = ctx.clientToSvg(ev.clientX, ev.clientY);
-        const targetRoom =
-          ctx.rooms.find((r) => pt.x >= r.x && pt.x <= r.x + r.w && pt.y >= r.y && pt.y <= r.y + r.h) ||
-          ctx.inspectedRoom ||
-          ctx.rooms[0];
+        if (!pt) return;
+        const targetRoom = ctx.rooms.find(r => pt.x >= r.x && pt.x <= r.x + r.w && pt.y >= r.y && pt.y <= r.y + r.h);
         if (targetRoom && ctx.draft.stageAddFurniture(ctx.serverSpace, targetRoom.room_id, preset, pt)) {
           ctx.onRerender?.();
         }
@@ -991,7 +803,7 @@ export function bindIndoorFurnitureInteractions({
     if (el._mcFurnPointerBound) return;
     el._mcFurnPointerBound = true;
     el.addEventListener("pointerdown", (ev) => {
-      if (ev.button !== 0) return;
+      if (ev.button !== 0 || svg._mcActiveDrag || svg._mcCalDrag) return;
       const ctx = svg._mcFurnCtx;
       if (!ctx) return;
       ev.preventDefault();
@@ -1002,8 +814,10 @@ export function bindIndoorFurnitureInteractions({
       const item = room?.furniture?.[index];
       if (!room || !item) return;
       const startPt = ctx.clientToSvg(ev.clientX, ev.clientY);
+      if (!startPt) return;
       const otherItems = (room.furniture || []).filter((_, idx) => idx !== index);
       drag = {
+        pointerId: ev.pointerId,
         el,
         roomId,
         index,
@@ -1034,12 +848,13 @@ export function bindIndoorFurnitureInteractions({
     svg.addEventListener("pointermove", (ev) => {
       const curDrag = svg._mcActiveDrag;
       const ctx = svg._mcFurnCtx;
-      if (!curDrag || !ctx || !ctx.canDrag) return;
+      if (!curDrag || curDrag.pointerId !== ev.pointerId || !ctx?.canDrag) return;
       if (Math.hypot(ev.clientX - curDrag.startClientX, ev.clientY - curDrag.startClientY) > 3) {
         curDrag.moved = true;
       }
       if (!curDrag.moved) return;
       const pt = ctx.clientToSvg(ev.clientX, ev.clientY);
+      if (!pt) return;
       const snapped = computeMagneticSnapGuides(
         curDrag.item,
         curDrag.room,
@@ -1056,10 +871,10 @@ export function bindIndoorFurnitureInteractions({
       ctx.renderGuides(snapped.guides);
     });
 
-    const finishDrag = () => {
+    const finishDrag = ev => {
       const curDrag = svg._mcActiveDrag;
       const ctx = svg._mcFurnCtx;
-      if (!curDrag || !ctx) return;
+      if (!curDrag || curDrag.pointerId !== ev.pointerId || !ctx) return;
       svg._mcActiveDrag = null;
       curDrag.el.classList.remove("is-dragging");
       svg.classList.remove("is-dragging-furn");
@@ -1077,16 +892,18 @@ export function bindIndoorFurnitureInteractions({
     };
 
     svg.addEventListener("pointerup", finishDrag);
-    svg.addEventListener("pointercancel", () => {
+    svg._mcCancelFurniture = ev => {
       const curDrag = svg._mcActiveDrag;
       const ctx = svg._mcFurnCtx;
-      if (!curDrag) return;
+      if (!curDrag || (ev && curDrag.pointerId !== ev.pointerId)) return;
       svg._mcActiveDrag = null;
       curDrag.el.classList.remove("is-dragging");
       svg.classList.remove("is-dragging-furn");
       curDrag.el.removeAttribute("transform");
       ctx?.clearGuides?.();
-    });
+    };
+    svg.addEventListener("pointercancel", svg._mcCancelFurniture);
+    svg.addEventListener("lostpointercapture", svg._mcCancelFurniture);
   }
 }
 
@@ -1096,54 +913,56 @@ export function bindIndoorFurnitureInteractions({
 export function bindIndoorCalibrationDrag({ svg, vb, serverSpace, draft, onRerender }) {
   if (!svg || !draft) return;
 
-  const toNorm = (clientX, clientY) => {
-    const rect = svg.getBoundingClientRect();
-    const nx = clamp((clientX - rect.left) / Math.max(1, rect.width), 0.04, 0.96);
-    const ny = clamp((clientY - rect.top) / Math.max(1, rect.height), 0.04, 0.96);
-    return { nx, ny, sx: nx * vb.w, sy: ny * vb.h };
+  svg._mcCalCtx = { serverSpace, draft, onRerender, vb };
+  if (svg._mcCalEventsBound) return;
+  svg._mcCalEventsBound = true;
+  const release = event => {
+    const drag = svg._mcCalDrag;
+    if (!drag || (event && drag.pointerId !== event.pointerId)) return;
+    svg._mcCalDrag = null;
+    drag.handle.setAttribute("transform", drag.original);
+    if (svg.hasPointerCapture?.(drag.pointerId)) svg.releasePointerCapture(drag.pointerId);
+    return drag;
   };
-
-  svg._mcCalCtx = { toNorm, serverSpace, draft, onRerender };
-
-  svg.querySelectorAll("[data-calibrate-room]").forEach((handle) => {
-    if (handle._mcCalBound) return;
-    handle._mcCalBound = true;
-    handle.addEventListener("pointerdown", (e) => {
-      e.preventDefault();
-      svg._mcCalDrag = {
-        activeRoomId: handle.getAttribute("data-calibrate-room"),
-        activeHandle: handle,
-        lastNorm: null,
-      };
-      svg.setPointerCapture?.(e.pointerId);
-    });
+  svg._mcCancelCalibration = release;
+  svg.addEventListener("pointerdown", event => {
+    const handle = event.target?.closest?.("[data-calibrate-room]");
+    if (!handle || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (svg._mcCalDrag || svg._mcActiveDrag) return;
+    const { vb } = svg._mcCalCtx;
+    if (!screenPoint(svg, vb, event.clientX, event.clientY)) return;
+    svg._mcCalDrag = {
+      pointerId: event.pointerId, handle, roomId: handle.getAttribute("data-calibrate-room"),
+      original: handle.getAttribute("transform"),
+    };
+    svg.setPointerCapture?.(event.pointerId);
   });
-
-  if (!svg._mcCalEventsBound) {
-    svg._mcCalEventsBound = true;
-    svg.addEventListener("pointermove", (e) => {
-      const d = svg._mcCalDrag;
-      const ctx = svg._mcCalCtx;
-      if (!d?.activeRoomId || !d?.activeHandle || !ctx) return;
-      const pt = ctx.toNorm(e.clientX, e.clientY);
-      d.lastNorm = pt;
-      d.activeHandle.setAttribute("transform", `translate(${pt.sx.toFixed(1)}, ${pt.sy.toFixed(1)})`);
-    });
-
-    svg.addEventListener("pointerup", () => {
-      const d = svg._mcCalDrag;
-      const ctx = svg._mcCalCtx;
-      if (!d?.activeRoomId || !ctx) return;
-      const rid = d.activeRoomId;
-      const norm = d.lastNorm;
-      svg._mcCalDrag = null;
-      if (norm && ctx.draft.stageAnchorMove(ctx.serverSpace, rid, norm.nx, norm.ny)) {
-        ctx.onRerender?.();
-      }
-    });
-
-    svg.addEventListener("pointercancel", () => {
-      svg._mcCalDrag = null;
-    });
-  }
+  svg.addEventListener("pointermove", event => {
+    const drag = svg._mcCalDrag;
+    if (drag?.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    const { vb } = svg._mcCalCtx;
+    const point = screenPoint(svg, vb, event.clientX, event.clientY);
+    if (!point) return release(event);
+    const x = vb.x || 0, y = vb.y || 0;
+    const nx = (point.x - x) / vb.w, ny = (point.y - y) / vb.h;
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) {
+      drag.preview = null;
+      drag.handle.setAttribute("transform", drag.original);
+      return;
+    }
+    drag.preview = { x: clamp(nx, 0.04, 0.96), y: clamp(ny, 0.04, 0.96) };
+    const sx = x + drag.preview.x * vb.w, sy = y + drag.preview.y * vb.h;
+    drag.handle.setAttribute("transform", "translate(" + sx.toFixed(1) + ", " + sy.toFixed(1) + ")");
+  });
+  svg.addEventListener("pointerup", event => {
+    const drag = release(event);
+    if (!drag?.preview) return;
+    const { serverSpace, draft, onRerender } = svg._mcCalCtx;
+    if (draft.stageAnchorMove(serverSpace, drag.roomId, drag.preview.x, drag.preview.y)) onRerender?.();
+  });
+  svg.addEventListener("pointercancel", release);
+  svg.addEventListener("lostpointercapture", release);
 }

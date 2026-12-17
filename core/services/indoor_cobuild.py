@@ -7,8 +7,7 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 from __future__ import annotations
 
 import asyncio
-import logging
-
+import hashlib
 import json
 import time
 from collections.abc import Mapping
@@ -27,12 +26,10 @@ from ..indoor_3d_schema import (
 )
 from ..living_routine import classify_routine_intent, resolve_routine_target
 from ..storage import normalize_revision_thumbnail_b64
-from ..world_models import IndoorSpace, PlaceNode, new_id, utc_now_iso
+from ..world_models import IndoorSpace, PlaceNode, World, new_id, utc_now_iso
 from .indoor_editing import IndoorEditingMixin
 from .role_scope import role_scoped
 from .spatial_hooks import SpatialHooksMixin
-
-logger = logging.getLogger(__name__)
 
 
 class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
@@ -78,10 +75,6 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         else:
             msg = f"{actor_zh}刚{rm_seg}整理了布置"
         self._recent_room_changes[(rid, world.world_id)] = (msg, time.monotonic())
-        if clean_kind == "cobuild_session_start":
-            self._active_cobuild_sessions[(rid, world.world_id)] = time.monotonic() + 300.0
-        elif clean_kind == "cobuild_session_end":
-            self._active_cobuild_sessions.pop((rid, world.world_id), None)
         return msg
 
     @role_scoped
@@ -277,6 +270,13 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         room_category = str(raw.get("room_category") or nested.get("room_category") or "").strip().lower()
         outing_kind = str(raw.get("outing_kind") or nested.get("outing_kind") or "").strip().lower()
 
+        if hint_room or room_category or outing_kind:
+            sleep = self._resolve_sleep_state(rid, observe_only=True)
+            if (sleep.get("pending") or sleep["is_sleeping"] or presence.activity == "安静睡眠中"
+                    or presence.state == "commuting" or presence.transit or presence.co_present
+                    or self.living_routine.is_manual_override_active(rid)):
+                return {"accepted": False, "moved": False, "reason": "movement_guarded"}
+
         clean_hint = {
             "room": hint_room,
             "mood": hint_mood,
@@ -421,11 +421,18 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         ttl_seconds: float = 300.0,
     ) -> bool:
         rid, world, _, _ = self.resolve_active_context(role_id=role_id, world_id=world_id)
-        if active:
-            self._active_cobuild_sessions[(rid, world.world_id)] = time.monotonic() + max(10.0, float(ttl_seconds))
-            return True
-        self._active_cobuild_sessions.pop((rid, world.world_id), None)
-        return False
+        owner = self.private_owner(rid)
+        if not owner:
+            raise ValueError("窗口身份不可用。")
+        key = (owner, rid, world.world_id)
+        if active is True:
+            seconds = float(ttl_seconds)
+            if not 10.0 <= seconds <= 3600.0:
+                raise ValueError("共创会话有效期必须在 10 至 3600 秒之间。")
+            self._active_cobuild_sessions[key] = time.monotonic() + seconds
+        else:
+            self._active_cobuild_sessions.pop(key, None)
+        return True
 
     def get_recent_room_change(
         self,
@@ -434,7 +441,7 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         *,
         max_age_seconds: float = 1800.0,
     ) -> str:
-        rid, world, _, _ = self.resolve_active_context(role_id=role_id, world_id=world_id)
+        rid, world, _, _ = self.resolve_active_context(role_id=role_id, world_id=world_id, auto_advance_commute=False)
         entry = self._recent_room_changes.get((rid, world.world_id))
         if not entry:
             return ""
@@ -445,7 +452,7 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         return msg
 
     def is_cobuild_session_active(self, role_id: str, world_id: str) -> bool:
-        expires = self._active_cobuild_sessions.get((role_id, world_id), 0.0)
+        expires = self._active_cobuild_sessions.get((self.private_owner(role_id), role_id, world_id), 0.0)
         return expires > time.monotonic()
 
     def _resolve_target_indoor_space(
@@ -459,10 +466,13 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         place_name: str | None = None,
     ) -> tuple[IndoorSpace, PlaceNode]:
         sid = str(space_id or "").strip()
-        space = self.storage.get_indoor_space(sid) if sid else None
-        if space is not None:
-            space = self._maybe_upgrade_legacy_archetype_space(space) or space
+        space = self.storage.require_indoor_space(sid, world_id, place_id) if sid else None
         target_place = current_place
+        if space is not None:
+            target_place = self.storage.get_place(world_id, space.place_id)
+            if target_place is None:
+                raise ValueError("该室内空间的地标已不存在。")
+            space = self._maybe_upgrade_legacy_archetype_space(space, place=target_place) or space
         if space is None and (place_id or place_name):
             found_p = self._resolve_place_by_id_or_name(
                 world_id,
@@ -485,7 +495,9 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         return space, target_place
 
     @role_scoped
-    async def cobuild_indoor_room(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    async def cobuild_indoor_room(
+        self, payload: Mapping[str, Any], *, _proposal: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Atomic non-destructive co-build endpoint & LLM tool backend with autonomy gate & history."""
         rid, world, presence, current_place = self.resolve_active_context(
             payload.get("role_id"), payload.get("world_id")
@@ -507,8 +519,8 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
                 raise ValueError(f"operations_json 解析失败：{exc}") from exc
         if isinstance(raw_ops, Mapping):
             raw_ops = [dict(raw_ops)]
-        if not isinstance(raw_ops, list) or not raw_ops:
-            raise ValueError("operations 必须是非空操作数组。")
+        if not isinstance(raw_ops, list) or not raw_ops or not all(isinstance(op, Mapping) for op in raw_ops):
+            raise ValueError("operations 必须是非空操作对象数组。")
         ops: list[dict[str, Any]] = [dict(o) for o in raw_ops if isinstance(o, Mapping)]
 
         # Optional shorthand style_mode -> append set_room_style op
@@ -520,36 +532,42 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
                 ops.append({"op": "set_room_style", "house_style": style_mode})
 
         actor = "bot" if str(payload.get("actor") or "user").strip().lower() == "bot" else "user"
-        room_id = str(payload.get("room_id") or presence.room_id or (space.rooms[0].room_id if space.rooms else "")).strip()
-        target_room = space.find_room(room_id) or (space.rooms[0] if space.rooms else None)
+        here = presence.room_id if presence.current_place_id == target_place.place_id else None
+        room_id = str(payload.get("room_id") or here or (space.rooms[0].room_id if space.rooms else "")).strip()
+        target_room = space.find_room(room_id)
+        if target_room is None:
+            raise ValueError("目标房间已变更，请重新选择。")
         narration = str(payload.get("narration") or "").strip()[:240]
         base_rev = int(payload["base_rev"]) if payload.get("base_rev") not in (None, "") else None
-        user_approved = bool(payload.get("user_approved", False))
+        user_approved = _proposal is not None
+        if _proposal is not None:
+            if int(_proposal["base_rev"]) != space.layout_rev:
+                return {"ok": False, "applied": False, "conflict": True, "current_rev": space.layout_rev,
+                        "message": "提案基于旧版布局，请重新预览。"}
+            new_space = IndoorSpace.from_dict(_proposal["preview_space"])
+            if ((new_space.space_id, new_space.world_id, new_space.place_id, new_space.layout_rev)
+                    != (space.space_id, space.world_id, space.place_id, space.layout_rev + 1)):
+                raise ValueError("提案预览与目标不一致，请重新提交。")
+            applied = {
+                "room_id": room_id, "room_name": target_room.name, "space": new_space,
+                "applied_ops": ops, "diff_summary": _proposal["diff_summary"],
+                "highlight_item_ids": [op["item"]["item_id"] for op in ops
+                                       if isinstance(op.get("item"), Mapping) and op["item"].get("item_id")],
+            }
+        else:
+            applied = apply_cobuild_operations(space, ops, room_id=room_id, actor=actor, base_rev=base_rev)
+            if not applied.get("ok"):
+                return applied
+            new_space = applied["space"]
 
-        # Autonomy gate for Bot edits
+        session = self.is_cobuild_session_active(rid, world.world_id)
         decision = classify_cobuild_autonomy(
-            ops,
-            actor=actor,
-            user_approved=user_approved,
-            active_cobuild_session=bool(payload.get("active_cobuild_session", False))
-            or self.is_cobuild_session_active(rid, world.world_id),
-            allow_bot_micro_surprises=bool(self.config.get("allow_bot_micro_surprises", True)),
-            require_approval_for_major_room_edits=bool(self.config.get("require_approval_for_major_room_edits", True)),
+            applied["applied_ops"], actor=actor, user_approved=user_approved,
+            active_cobuild_session=session,
+            allow_bot_micro_surprises=self.config.get("allow_bot_micro_surprises", True) is True,
+            require_approval_for_major_room_edits=self.config.get("require_approval_for_major_room_edits", True) is not False,
             target_room=target_room,
         )
-
-        # Apply onto a candidate clone first (checks base_rev conflicts + produces preview)
-        applied = apply_cobuild_operations(
-            space,
-            ops,
-            room_id=room_id,
-            actor=actor,
-            base_rev=base_rev,
-        )
-        if not applied.get("ok"):
-            return applied
-
-        new_space: IndoorSpace = applied["space"]
         if decision.requires_proposal:
             prop_id = new_id("prop")
             summary_txt = "；".join(applied["diff_summary"][:4]) or "房间结构/大件改造提案"
@@ -566,7 +584,7 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
                     "narration": narration or decision.reason,
                     "summary": summary_txt,
                     "diff_summary": applied["diff_summary"],
-                    "ops": ops,
+                    "ops": applied["applied_ops"],
                     "preview_space": new_space.to_dict(),
                     "status": "pending",
                 },
@@ -600,9 +618,20 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
             or ""
         )
 
-        def _commit_cobuild_sync() -> None:
+        def _commit_cobuild_sync():
             with self.storage.transaction():
-                if not self.storage.list_indoor_revisions(space.space_id, limit=1):
+                active = self.storage.get_presence(rid)
+                current = self.storage.require_indoor_space(space.space_id, world.world_id, target_place.place_id)
+                if not active or active.world_id != world.world_id or current.layout_rev != prev_rev:
+                    return {"ok": False, "applied": False, "conflict": True, "current_rev": current.layout_rev,
+                            "message": "世界或房间已更新，请重新确认。"}
+                if _proposal:
+                    latest = self.storage.get_indoor_proposal(_proposal["proposal_id"])
+                    if not latest or latest["status"] != "pending" or latest["preview_space"] != _proposal["preview_space"]:
+                        return {"ok": False, "applied": False, "conflict": True, "message": "提案已变化，请刷新。"}
+                if actor == "bot" and session and not user_approved and not self.is_cobuild_session_active(rid, world.world_id):
+                    return {"ok": False, "applied": False, "conflict": True, "message": "共创会话已结束，请重新确认。"}
+                if not self.storage.get_indoor_revision(space.space_id, prev_rev):
                     self.storage.save_indoor_revision(
                         space_id=space.space_id,
                         layout_rev=prev_rev,
@@ -623,7 +652,15 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
                     max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
                 )
 
-        await asyncio.to_thread(_commit_cobuild_sync)
+                if _proposal:
+                    decided = self.storage.update_indoor_proposal_status(_proposal["proposal_id"], "approved")
+                    if not decided or decided["status"] != "approved":
+                        raise ValueError("提案状态已变化，未更新布局。")
+            return None
+
+        conflict = await asyncio.to_thread(_commit_cobuild_sync)
+        if conflict:
+            return conflict
 
         # Record recent room change so Bot/User notice naturally
         self.record_room_interaction(
@@ -635,19 +672,12 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
             actor=actor,
         )
 
-        # Opt-in Cottage houseStyle & companion.room-sync.v1 sync when house_style changed
         cottage_sync_res = None
         if new_space.house_style and new_space.house_style != space.house_style:
-            if callable(self._cottage_style_sync_fn):
-                try:
-                    cottage_sync_res = self._cottage_style_sync_fn(new_space.house_style, direction="push")
-                except Exception as exc:
-                    logger.debug("Cottage house_style sync skipped: %s", exc)
-            if callable(getattr(self, "_room_sync_fn", None)):
-                try:
-                    await self.push_room_sync(role_id=rid, decor_style=new_space.house_style)
-                except Exception as exc:
-                    logger.debug("Cottage room-sync.v1 push skipped: %s", exc)
+            home, _ = await asyncio.to_thread(self._find_home_indoor_space, world.world_id, current_place)
+            if home and home.space_id == new_space.space_id:
+                cottage_sync_res = await self.push_room_sync(role_id=rid, decor_style=new_space.house_style)
+                cottage_sync_res.pop("room_sync", None)
 
         delta_payload = {
             "space_id": new_space.space_id,
@@ -684,85 +714,97 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
             **({"cottage_sync": cottage_sync_res} if cottage_sync_res is not None else {}),
         }
 
+    def _existing_room_space(self, role_id: str | None, space_id: str | None, world_id: str | None = None) -> IndoorSpace | None:
+        """Resolve existing state only. History and sharing never synthesize a new room."""
+        rid = self.resolve_canonical_role_id(role_id or self._scoped_role_id())
+        position = self.storage.get_presence(rid)
+        world = self.storage.get_world(position.world_id) if position else None
+        if world_id and (not world or world.world_id != world_id):
+            raise ValueError("当前世界已切换，请刷新后重新选择。")
+        if not world or world.role_id != rid or not self.private_owner(rid):
+            return None
+        if space_id:
+            return self.storage.require_indoor_space(space_id, world.world_id)
+        place = self.storage.get_place(world.world_id, position.current_place_id)
+        if place and place.indoor_space_id:
+            return self.storage.require_indoor_space(place.indoor_space_id, world.world_id, place.place_id)
+        return next((sp for sp in self.storage.list_indoor_spaces(world.world_id) if sp.is_mobile_base), None)
+
     def list_room_proposals(
-        self,
-        *,
-        space_id: str | None = None,
-        status: str = "pending",
-        role_id: str | None = None,
+        self, *, space_id: str | None = None, status: str = "pending",
+        role_id: str | None = None, scope: str = "private", world_id: str | None = None, proposal_id: str = "",
     ) -> dict[str, Any]:
-        sid = str(space_id or "").strip() or None
-        if not sid:
-            rid, world, _, current_place = self.resolve_active_context(role_id=role_id)
-            sp = self._resolve_indoor_for_place(world.world_id, current_place)
-            sid = sp.space_id if sp else None
-        proposals = self.storage.list_indoor_proposals(space_id=sid, status=status)
-        return {"space_id": sid or "", "status": status, "proposals": proposals, "count": len(proposals)}
+        space = self._existing_room_space(role_id, space_id, world_id) if scope == "private" else None
+        proposals = self.storage.list_indoor_proposals(
+            space_id=space.space_id, status=status, role_id=role_id, proposal_id=proposal_id,
+        ) if space else []
+        return {"space_id": space.space_id if space else "", "world_id": space.world_id if space else "", "status": status,
+                "proposals": proposals, "count": len(proposals)}
 
     async def decide_room_proposal(
-        self,
-        proposal_id: str,
-        decision: str,
-        *,
-        role_id: str | None = None,
+        self, proposal_id: str, decision: str, *, role_id: str | None = None, scope: str = "private",
+        world_id: str | None = None, place_id: str | None = None, space_id: str | None = None,
+        base_rev: int | None = None,
     ) -> dict[str, Any]:
-        prop = await asyncio.to_thread(self.storage.get_indoor_proposal, proposal_id)
-        if prop is None:
-            raise ValueError(f"未找到装修提案：{proposal_id}")
         dec = str(decision or "").strip().lower()
-        if dec not in ("approve", "approved", "reject", "rejected"):
-            raise ValueError("decision 必须为 approve 或 reject。")
-        if prop["status"] != "pending":
-            return {"ok": True, "already_decided": True, "proposal": prop}
+        if dec not in ("approve", "approved", "reject", "rejected") or scope != "private":
+            raise ValueError("请在私人窗口选择批准或拒绝。")
 
-        if dec in ("reject", "rejected"):
-            updated = await asyncio.to_thread(self.storage.update_indoor_proposal_status, proposal_id, "rejected")
-            self._schedule_broadcast(
-                "room_proposal_decided",
-                {"proposal_id": proposal_id, "decision": "rejected", "space_id": prop["space_id"], "proposal": updated},
-            )
-            return {"ok": True, "decision": "rejected", "proposal": updated}
+        def load_and_reject():
+            with self.storage.transaction():
+                prop = self.storage.get_indoor_proposal(proposal_id)
+                if not prop:
+                    raise ValueError("未找到装修提案。")
+                if ((space_id and space_id != prop["space_id"]) or (place_id and place_id != prop["place_id"])
+                        or (base_rev is not None and (type(base_rev) is not int or prop["base_rev"] != base_rev))):
+                    raise ValueError("提案与当前目标或版本不一致。")
+                space = self._existing_room_space(role_id, prop["space_id"], world_id)
+                if not space or space.world_id != prop["world_id"] or space.place_id != prop["place_id"]:
+                    raise ValueError("当前世界或空间已切换，请重新选择。")
+                if prop["status"] != "pending":
+                    return prop, True
+                if dec in ("reject", "rejected"):
+                    return self.storage.update_indoor_proposal_status(proposal_id, "rejected"), False
+                return prop, False
 
-        # Approve -> apply stored ops with user_approved=True onto current space!
-        res = await self.cobuild_indoor_room(
-            {
-                "role_id": role_id,
-                "world_id": prop.get("world_id") or None,
-                "space_id": prop["space_id"],
-                "room_id": prop.get("room_id") or "",
-                "operations": prop["ops"],
-                "actor": prop.get("actor") or "bot",
-                "narration": prop.get("narration") or prop.get("summary") or "用户已批准改造提案",
-                "user_approved": True,
-            }
-        )
-        updated = await asyncio.to_thread(self.storage.update_indoor_proposal_status, proposal_id, "approved")
-        self._schedule_broadcast(
-            "room_proposal_decided",
-            {
-                "proposal_id": proposal_id,
-                "decision": "approved",
-                "space_id": prop["space_id"],
-                "layout_rev": res.get("layout_rev"),
-                "proposal": updated,
-            },
-        )
-        return {"ok": bool(res.get("ok", True)), "decision": "approved", "proposal": updated, "result": res}
+        prop, already = await asyncio.to_thread(load_and_reject)
+        if already:
+            return {"ok": True, "already_decided": True, "decision": prop["status"], "proposal": prop}
+        result = None
+        if prop["status"] == "pending":
+            if prop["ops"] and prop["ops"][0].get("op") == "design_floorplan":
+                result = await self.update_indoor_space({
+                    "action": "design_floorplan", "role_id": role_id, "world_id": prop["world_id"],
+                    "space_id": prop["space_id"], "place_id": prop["place_id"],
+                }, _proposal=prop)
+            else:
+                result = await self.cobuild_indoor_room({
+                    "role_id": role_id, "world_id": prop["world_id"], "space_id": prop["space_id"],
+                    "room_id": prop["room_id"], "operations": prop["ops"], "actor": prop["actor"],
+                    "narration": prop["narration"],
+                }, _proposal=prop)
+            if not result.get("applied"):
+                return {**result, "decision": "pending", "proposal_id": proposal_id}
+            prop = await asyncio.to_thread(self.storage.get_indoor_proposal, proposal_id)
+        self._schedule_broadcast("room_proposal_decided", {
+            "world_id": prop["world_id"], "space_id": prop["space_id"], "proposal_id": proposal_id,
+            "decision": prop["status"], "proposal": prop,
+        })
+        return {"ok": True, "decision": prop["status"], "proposal": prop, "result": result}
 
     def list_room_history(
         self,
         *,
         space_id: str | None = None,
-        role_id: str | None = None,
+        role_id: str | None = None, world_id: str | None = None,
         limit: int = MAX_HISTORY_REVISIONS_PER_SPACE,
     ) -> dict[str, Any]:
-        rid, world, _, current_place = self.resolve_active_context(role_id=role_id)
-        space, _ = self._resolve_target_indoor_space(
-            world_id=world.world_id, role_id=rid, current_place=current_place, space_id=space_id
-        )
+        space = self._existing_room_space(role_id, space_id, world_id)
+        if not space:
+            return {"space_id": "", "current_rev": 0, "revisions": [], "count": 0}
         revs = self.storage.list_indoor_revisions(space.space_id, limit=limit, include_snapshot=False)
         return {
-            "space_id": space.space_id,
+            "space_id": space.space_id, "world_id": space.world_id, "place_id": space.place_id,
             "current_rev": max(1, int(space.layout_rev or 1)),
             "revisions": revs,
             "count": len(revs),
@@ -773,34 +815,56 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         target_rev: int,
         *,
         space_id: str | None = None,
-        role_id: str | None = None,
+        role_id: str | None = None, world_id: str | None = None,
+        revision_id: int | None = None, base_rev: int | None = None,
     ) -> dict[str, Any]:
-        def _restore_sync() -> IndoorSpace:
-            rid, world, _, current_place = self.resolve_active_context(role_id=role_id)
-            space, _ = self._resolve_target_indoor_space(
-                world_id=world.world_id, role_id=rid, current_place=current_place, space_id=space_id
+        def _restore_sync() -> tuple[IndoorSpace, int]:
+            space = self._existing_room_space(role_id, space_id, world_id)
+            if not space:
+                raise ValueError("没有可还原的室内空间。")
+            if base_rev is not None and (type(base_rev) is not int or base_rev != space.layout_rev):
+                raise ValueError("户型已更新，请重新选择恢复目标。")
+            if revision_id is not None and (type(revision_id) is not int or revision_id < 1 or base_rev is None):
+                raise ValueError("请确认历史记录编号及当前布局版本。")
+            rev_doc = self.storage.get_indoor_revision(
+                space.space_id, int(target_rev), revision_id=revision_id, unique=True,
             )
-            rev_doc = self.storage.get_indoor_revision(space.space_id, int(target_rev))
             if rev_doc is None or not isinstance(rev_doc.get("snapshot"), Mapping):
                 raise ValueError(f"未找到版本号为 rev={target_rev} 的历史快照。")
+            snap = rev_doc["snapshot"]
+            if any(snap.get(k) and snap[k] != getattr(space, k) for k in ("world_id", "space_id", "place_id")):
+                raise ValueError("历史记录不属于目标空间。")
 
-            restored_sp = IndoorSpace.from_dict(rev_doc["snapshot"], default_world_id=world.world_id)
+            restored_sp = IndoorSpace.from_dict(rev_doc["snapshot"], default_world_id=space.world_id)
             restored_sp.space_id = space.space_id
             restored_sp.place_id = space.place_id
             restored_sp.world_id = space.world_id
             restored_sp.layout_rev = max(1, int(space.layout_rev or 1)) + 1
             ensure_space_v28_fields(restored_sp)
             with self.storage.transaction():
-                # Save current state before restoring so restore itself is undoable
-                self.storage.save_indoor_revision(
-                    space_id=space.space_id,
-                    layout_rev=max(1, int(space.layout_rev or 1)),
-                    snapshot=compact_space_snapshot(space),
-                    actor="user",
-                    summary=f"恢复到 rev={target_rev} 前自动备份",
-                    max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
+                current = self._existing_room_space(role_id, space.space_id)
+                if not current or current.layout_rev != space.layout_rev:
+                    raise ValueError("户型已更新，请重新选择恢复目标。")
+                exact = self.storage.get_indoor_revision(
+                    space.space_id, target_rev, revision_id=rev_doc["rev_id"], unique=True,
                 )
+                if exact != rev_doc:
+                    raise ValueError("历史记录已更新，请刷新。")
+                if not self.storage.get_indoor_revision(space.space_id, space.layout_rev):
+                    self.storage.save_indoor_revision(
+                        space_id=space.space_id, layout_rev=space.layout_rev,
+                        snapshot=compact_space_snapshot(space), actor="user",
+                        summary=f"恢复到 rev={target_rev} 前自动备份", max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
+                    )
                 self.storage.upsert_indoor_space(restored_sp)
+                world = self.storage.get_world(restored_sp.world_id)
+                active = self.storage.get_presence(world.role_id) if world else None
+                if (active and active.world_id == restored_sp.world_id
+                        and active.current_place_id == restored_sp.place_id
+                        and active.room_id and not restored_sp.find_room(active.room_id)):
+                    self.storage.upsert_presence(replace(
+                        active, room_id=restored_sp.rooms[0].room_id if restored_sp.rooms else None,
+                    ))
                 self.storage.save_indoor_revision(
                     space_id=restored_sp.space_id,
                     layout_rev=restored_sp.layout_rev,
@@ -809,66 +873,135 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
                     summary=f"已恢复至历史版本 rev={target_rev}",
                     max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
                 )
-            return restored_sp
+            return restored_sp, rev_doc["rev_id"]
 
-        restored = await asyncio.to_thread(_restore_sync)
+        restored, source_id = await asyncio.to_thread(_restore_sync)
         self._schedule_broadcast(
             "indoor_layout_updated",
             {"space_id": restored.space_id, "layout_rev": restored.layout_rev, "restored_from_rev": int(target_rev), "indoor_space": restored.to_dict()},
         )
         return {
             "ok": True,
-            "restored_from_rev": int(target_rev),
+            "restored_from_rev": int(target_rev), "revision_id": source_id,
+            "world_id": restored.world_id, "space_id": restored.space_id,
             "layout_rev": restored.layout_rev,
             "indoor_space": restored.to_dict(),
         }
 
     def export_room_blueprint(
-        self,
-        *,
-        space_id: str | None = None,
-        role_id: str | None = None,
+        self, *, space_id: str | None = None, role_id: str | None = None,
+        world_id: str | None = None, base_rev: int | None = None,
+        room_ids: frozenset[str] | None = None, entire_space: bool = False, include_names: bool = False,
     ) -> dict[str, Any]:
-        rid, world, _, current_place = self.resolve_active_context(role_id=role_id)
-        space, _ = self._resolve_target_indoor_space(
-            world_id=world.world_id, role_id=rid, current_place=current_place, space_id=space_id
-        )
-        return codec_export_room_blueprint(space)
+        space = self._existing_room_space(role_id, space_id, world_id)
+        if not space:
+            raise ValueError("当前地点没有可分享的户型。")
+        if base_rev is not None and (type(base_rev) is not int or base_rev != space.layout_rev):
+            raise ValueError("户型已更新，请重新选择要分享的房间。")
+        if room_ids is None and not entire_space:
+            rid = self.resolve_canonical_role_id(role_id or self._scoped_role_id())
+            active = self.storage.get_presence(rid)
+            if not active or active.current_place_id != space.place_id or not active.room_id:
+                raise ValueError("请先选择要分享的房间。")
+            room_ids = frozenset({active.room_id})
+        return {
+            **codec_export_room_blueprint(space, room_ids=room_ids, include_names=include_names),
+            "world_id": space.world_id, "space_id": space.space_id, "base_rev": space.layout_rev,
+        }
 
     async def import_room_blueprint(self, payload: Mapping[str, Any] | str) -> dict[str, Any]:
-        role_id = payload.get("role_id") if isinstance(payload, Mapping) else None
-        space_id = str(payload.get("space_id") or "").strip() if isinstance(payload, Mapping) else ""
+        request = payload if isinstance(payload, Mapping) else {}
+        if self._normalize_scope(request) != "private":
+            raise ValueError("仅私人窗口可以导入蓝图。")
+        mode = str(request.get("mode") or "copy")
+        if mode not in ("copy", "replace"):
+            raise ValueError("请选择导入副本或替换当前空间。")
 
-        def _import_sync() -> IndoorSpace:
-            rid, world, _, current_place = self.resolve_active_context(role_id=role_id)
-            space, _ = self._resolve_target_indoor_space(
-                world_id=world.world_id, role_id=rid, current_place=current_place, space_id=space_id or None
-            )
-            imp = codec_import_room_blueprint(payload, target_space=space)
+        def install() -> dict[str, Any]:
+            rid = self.resolve_canonical_role_id(request.get("role_id") or self._scoped_role_id())
+            owner = self.private_owner(rid)
+            request_id = str(request.get("request_id") or "").strip() if request.get("confirm") is True else ""
+            source = request.get("compact_code") or request.get("blueprint") or payload
+            intent = hashlib.sha256(json.dumps(
+                ["blueprint", mode, rid, request.get("world_id"), request.get("space_id"),
+                 request.get("base_rev"), request.get("preview_hash"), source], sort_keys=True,
+            ).encode()).hexdigest()
+
+            def replay():
+                receipt = self.storage.indoor_request(rid, request_id, intent)
+                if not receipt:
+                    return None
+                original = self.storage.require_indoor_space(receipt["space_id"], receipt["world_id"])
+                return {
+                    **receipt, "ok": True, "preview": False, "mode": mode, "role_id": rid,
+                    "deduplicated": True, "indoor_space": original.to_dict(),
+                }
+
+            existing = replay()
+            if existing:
+                return existing
+            space = self._existing_room_space(rid, request.get("space_id"), request.get("world_id"))
+            if not space or (request.get("world_id") and request["world_id"] != space.world_id):
+                raise ValueError("当前世界或空间已变更，请重新选择。")
+            base = space if mode == "replace" else IndoorSpace(space_id="", place_id="")
+            imported = codec_import_room_blueprint(payload, target_space=base)
+            fingerprint = hashlib.sha256(json.dumps(
+                [mode, owner, rid, space.world_id, space.space_id, space.layout_rev, source],
+                sort_keys=True, ensure_ascii=False,
+            ).encode()).hexdigest()
+            preview = {
+                "ok": True, "preview": True, "mode": mode, "world_id": space.world_id, "space_id": space.space_id,
+                "preview_hash": fingerprint,
+                "base_rev": space.layout_rev, "room_count": len(imported.rooms), "floor_count": len(imported.floors),
+                "replaced_rooms": len(space.rooms) if mode == "replace" else 0,
+            }
+            if request.get("confirm") is not True:
+                return preview
+            if (request.get("space_id") != space.space_id or request.get("world_id") != space.world_id
+                    or request.get("base_rev") != space.layout_rev or request.get("preview_hash") != fingerprint):
+                raise ValueError("请先重新预览当前版本。")
             with self.storage.transaction():
-                # Save undo snapshot first
+                existing = replay()
+                if existing:
+                    return existing
+                if not owner or owner != self.private_owner(rid):
+                    raise ValueError("窗口已切换。")
+                current = self._existing_room_space(rid, space.space_id, space.world_id)
+                if not current or current.layout_rev != space.layout_rev:
+                    raise ValueError("装修已变更，请重新预览。")
+                if mode == "copy":
+                    world_id = new_id("world")
+                    imported.world_id = world_id
+                    imported.space_id = new_id("indoor")
+                    imported.place_id = new_id("home")
+                    imported.layout_rev = 1
+                    self.storage.upsert_world(World(world_id=world_id, role_id=rid, mode="custom", name=imported.name))
+                    self.storage.upsert_place(PlaceNode(
+                        place_id=imported.place_id, world_id=world_id, name=imported.name,
+                        indoor_space_id=imported.space_id, kind="home", indoor_or_outdoor="indoor",
+                    ))
+                else:
+                    if not self.storage.get_indoor_revision(space.space_id, space.layout_rev):
+                        self.storage.save_indoor_revision(
+                            space_id=space.space_id, layout_rev=space.layout_rev,
+                            snapshot=compact_space_snapshot(space), actor="user", summary="导入蓝图前备份",
+                        )
+                    active = self.storage.get_presence(rid)
+                    if active.current_place_id == space.place_id and not imported.find_room(active.room_id):
+                        self.storage.upsert_presence(replace(active, room_id=imported.rooms[0].room_id))
+                self.storage.upsert_indoor_space(imported)
                 self.storage.save_indoor_revision(
-                    space_id=space.space_id,
-                    layout_rev=max(1, int(space.layout_rev or 1)),
-                    snapshot=compact_space_snapshot(space),
-                    actor="user",
-                    summary="导入蓝图前自动备份",
-                    max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
+                    space_id=imported.space_id, layout_rev=imported.layout_rev,
+                    snapshot=compact_space_snapshot(imported), actor="user", summary="导入户型蓝图",
                 )
-                self.storage.upsert_indoor_space(imp)
-                self.storage.save_indoor_revision(
-                    space_id=imp.space_id,
-                    layout_rev=imp.layout_rev,
-                    snapshot=compact_space_snapshot(imp),
-                    actor="user",
-                    summary=f"导入房间蓝图「{imp.name}」",
-                    max_keep=MAX_HISTORY_REVISIONS_PER_SPACE,
-                )
-            return imp
+                self.storage.indoor_request(rid, request_id, intent, committed=imported)
+            return {
+                "ok": True, "preview": False, "mode": mode, "role_id": rid,
+                "world_id": imported.world_id, "space_id": imported.space_id,
+                "layout_rev": imported.layout_rev, "indoor_space": imported.to_dict(),
+            }
 
-        imported = await asyncio.to_thread(_import_sync)
-        self._schedule_broadcast(
-            "indoor_layout_updated",
-            {"space_id": imported.space_id, "layout_rev": imported.layout_rev, "indoor_space": imported.to_dict()},
-        )
-        return {"ok": True, "layout_rev": imported.layout_rev, "indoor_space": imported.to_dict()}
+        result = await asyncio.to_thread(install)
+        if not result["preview"] and not result.get("deduplicated"):
+            self._schedule_broadcast("indoor_layout_updated" if mode == "replace" else "world_updated", result)
+        return result

@@ -70,6 +70,7 @@ export function attachLazyControllers(app) {
           onDismissHint: (id) => app.dismissHint?.(id),
           onRouteLineModeChange: (m, opts) => app.setRouteLineMode?.(m, opts),
           onReplayTour: () => app.replayOnboardingTour?.(),
+          onUseText: () => app.switchRenderTier("text"),
           onPreviewOfflineGlobe: () => app.offlinePacksUi?.previewOfflineGlobe?.(),
           onManageWishlist: (item, act) => app.manageWishlist?.(item, act),
           onOpenQuickChat: (ctx) => app.mobileUx?.bridge?.openQuickChat?.(ctx) || false,
@@ -102,9 +103,16 @@ export function attachLazyControllers(app) {
           const next = forced === null ? !store.state.indoorStudioOpen : Boolean(forced);
           store.set({ indoorStudioOpen: next }, "toggle_indoor_studio");
         },
-        onIndoorMutation: (payload) => app.ensureWorldStudio().then(() => app.mutateIndoorSpace?.(payload)),
-        onSaveIndoorDraft: (payload) => app.ensureWorldStudio().then(() => app.saveIndoorDraft?.(payload)),
-        onAiRemodelIndoor: (instruction, spaceId) => app.ensureWorldStudio().then(() => app.aiRemodelIndoor?.(instruction, spaceId)),
+        onToast: (message, tone) => app.ui.toast(message, tone),
+        onSaveIndoorDraft: (payload, draft, ticket) => {
+          const target = store.target;
+          return app.ensureWorldStudio().then(() => app.saveIndoorDraft(payload, draft, ticket, target));
+        },
+        onAiRemodelIndoor: async (instruction, spaceId) => {
+          const target = store.target;
+          await app.ensureWorldStudio();
+          if (target === store.target) return app.aiRemodelIndoor(instruction, spaceId);
+        },
         onGotoCompanionSpace: (spaceId) => {
           if (spaceId) {
             store.set({ activeIndoorSpaceId: spaceId, activeIndoorFloorId: null, inspectedRoomId: null }, "indoor_goto_companion");
@@ -119,9 +127,10 @@ export function attachLazyControllers(app) {
           if (meta?.whisper) app.ui.toast(`「${meta.label}」${meta.whisper}`, "info", 4200);
         },
         onInspectFurniture: (space, room, item) => {
-          app.ensureCinemaControllers().then(() =>
-            app.refreshSceneMemories?.({ placeId: space?.place_id, roomId: room?.room_id, furniture: item?.label || item?.type || "", limit: 6 })
-          );
+          app.refreshSceneMemories({
+            placeId: space.place_id, spaceId: space.space_id, roomId: room.room_id,
+            furnitureId: item.item_id, furniture: item.label || item.type || "", limit: 6,
+          });
         },
         onOpenScene: () => app.switchView("scene"),
         onChangeBackdropMode: (target, mode, space) => app.ensureWorldStudio().then(() => app.changeBackdropMode?.(target, mode, space)),
@@ -145,13 +154,14 @@ export function attachLazyControllers(app) {
           onEnterIndoor: (place) => app.enterIndoorForPlace(place),
           onOpenPhoto: (pin) => app.ui.openPhotoLightbox(pin),
           onMovePlace: (place, cx, cy) => app.saveMovedPlace(place, cx, cy),
-          onCalibratePlaceAnchor: (place, cx, cy) => app.ensureWorldStudio().then(() => app.saveVectorPlaceAnchor?.(place, cx, cy)),
+          onCalibratePlaceAnchor: (place, cx, cy) => app.saveMovedPlace(place, cx, cy),
           onConnectPlace: (place) => app.handleConnectPlaceClick(place),
           onSaveWorldEditor: () => app.ensureWorldStudio().then(() => app.saveVirtualWorldDraft?.()),
-          onCancelWorldEditor: () => {
-            store.set({ virtualWorldEditorOpen: false }, "vw_editor_cancel");
-            c.render(store.state);
-          },
+          onCancelWorldEditor: () => app.toggleVirtualWorldEditor?.(false),
+        }, {
+          bar: document.getElementById("virtual-world-draft-bar"),
+          pin: document.getElementById("virtual-world-pin-popover"),
+          zoom: document.getElementById("custom-zoom-pct"),
         }
       );
       app.customCanvas = c;
@@ -177,6 +187,7 @@ export function attachLazyControllers(app) {
           moodPill: document.getElementById("vn-mood-pill"),
           presenceStatus: document.getElementById("vn-presence-status"),
           presenceCta: document.getElementById("btn-vn-presence-cta"),
+          btnSceneSync: document.getElementById("btn-scene-sync-qq"),
           chatBindBadge: document.getElementById("vn-chat-bind-badge"),
           speechText: document.getElementById("vn-speech-text"),
           drawer: document.getElementById("scene-drawer"),
@@ -188,6 +199,15 @@ export function attachLazyControllers(app) {
           onOpenPhoto: (pin) => app.ui.openPhotoLightbox(pin),
           onOpenAddPhoto: (pid) => app.ui.openAddPhotoModal(pid),
           onOpenAddMemory: (pid) => app.ui.openAddMemoryModal(pid),
+          onSyncCompanionPhotos: async placeId => {
+            const target = store.target;
+            try {
+              const mod = await import("./place-records.js?v=1.1.0");
+              if (target === store.target) await mod.syncCompanionPhotos(app, target, placeId);
+            } catch (error) {
+              if (target === store.target) app.ui.toast(error.message || "同步失败，请稍后重试。", "risk");
+            }
+          },
           onGenerateSceneArt: (opts) => app.generateSceneArt(opts),
           onOpenCustomSceneArt: (opts) => app.customSceneArt?.open?.(opts),
           onOpenMemoryDetail: (mem) => app.memoryModal?.open?.(mem),
@@ -255,6 +275,12 @@ export function attachLazyControllers(app) {
   app.travelAlbum = {
     bindEvents: () => {},
     open: (...a) => app.ensureTravelAlbum().then((c) => c.open?.(...a)),
+    async openJourneyPostcard(entry) {
+      const target = store.target;
+      const album = await app.ensureTravelAlbum();
+      if (target === store.target) return album.openJourneyPostcard(entry);
+      return null;
+    },
     loadEntries: (...a) => (loaded.travelAlbum ? loaded.travelAlbum.loadEntries?.(...a) : undefined),
     render: (st) => loaded.travelAlbum?.render?.(st),
   };
@@ -285,6 +311,7 @@ export function attachLazyControllers(app) {
   app.offlinePacksUi = {
     mount: () => {},
     refresh: (...a) => app.ensureOfflinePacksUi().then((c) => c.refresh?.(...a)),
+    setExpanded: (...a) => app.ensureOfflinePacksUi().then(c => c.setExpanded(...a)),
     previewOfflineGlobe: (...a) => app.ensureOfflinePacksUi().then((c) => c.previewOfflineGlobe?.(...a)),
   };
 
@@ -311,7 +338,11 @@ export function attachLazyControllers(app) {
       return inst;
     });
   app.memoryModal = {
-    open: (mem) => app.ensureMemoryModal().then((c) => c.open?.(mem)),
+    open: async mem => {
+      const target = store.target;
+      const modal = await app.ensureMemoryModal();
+      if (target === store.target) return modal.open(mem);
+    },
   };
 
   // ==================== 次级浮窗、工坊与生态桥按需加载 ====================
@@ -324,7 +355,9 @@ export function attachLazyControllers(app) {
       return inst;
     });
   app.moodPopover = {
-    toggle: (el) => app.ensureMoodPopover().then((c) => c.toggle?.(el)),
+    toggle: (el, opts) => app.ensureMoodPopover().then((c) => c.toggle?.(el, opts)),
+    open: (el, opts) => app.ensureMoodPopover().then((c) => c.open?.(el, opts)),
+    close: () => loaded.moodPopover?.close?.(),
     syncIfOpen: () => loaded.moodPopover?.syncIfOpen?.(),
   };
 
@@ -345,27 +378,61 @@ export function attachLazyControllers(app) {
     showActionableWarning: (res) => app.ensureCustomSceneArt().then((c) => c.showActionableWarning?.(res)),
   };
 
+  const pendingSubs = new Map(), pendingJobs = new Map();
+  let nextSub = 0, trackerOff = false;
+  const sameScope = (e) => {
+    const c = store.target, t = e?.target || e;
+    return !t || ((!t.role_id || !c.role_id || t.role_id === c.role_id) && (!t.world_id || !c.world_id || t.world_id === c.world_id) && (!t.scope || t.scope === c.scope));
+  };
+  const hasPending = (sc) => [...pendingSubs.values()].some((s) => (s.kind === "scene_art") === sc && sameScope(s)) ||
+    [...pendingJobs.values()].some((j) => (j.kind === "scene_art") === sc && (!j.status || j.status === "running" || j.status === "queued") && sameScope(j));
+  const syncPending = () => store.set({ sceneArtGenerating: hasPending(true), backdropGenerating: hasPending(false), activeArtJobs: [...pendingJobs.values()].filter(sameScope) }, "art_jobs_pending");
+
   app.ensureArtJobTracker = () =>
     loadOnce("artJobTracker", async () => {
       const { ArtJobTracker } = await import("./art-job-tracker.js?v=1.1.0");
       const inst = new ArtJobTracker(app, {
-        onBackdropReady: async (a) => {
-          await a.hydrateWorldBackdrops?.();
-          await a.artStudio?._prepareMaskBase?.();
-          await a.artStudio?._loadHistory?.();
-        },
+        onBackdropReady: async (a, job, res) => { await a.hydrateWorldBackdrops?.(); await a.artStudio?.onBackdropJobReady?.(job, res); },
       });
+      if (trackerOff) { inst.destroy(); return inst; }
+      for (const [tk, s] of pendingSubs) inst.adoptSubmission?.(tk, s);
+      pendingSubs.clear();
+      const queued = [...pendingJobs.values()];
+      pendingJobs.clear();
       app.artJobTracker = inst;
+      for (const j of queued) inst.trackJob(j);
       return inst;
     });
   app.artJobTracker = {
-    hydrateFromBootstrap: (jobs) => {
-      if (Array.isArray(jobs) && jobs.length) return app.ensureArtJobTracker().then((t) => t.hydrateFromBootstrap?.(jobs));
-      return undefined;
+    beginSubmission: (kind, target = store.target) => {
+      if (loaded.artJobTracker) return loaded.artJobTracker.beginSubmission(kind, target);
+      const tk = `sub_${++nextSub}`;
+      pendingSubs.set(tk, { kind, target }); syncPending(); return tk;
     },
-    handleWsJobEvent: (job) => app.ensureArtJobTracker().then((t) => t.handleWsJobEvent?.(job)),
-    trackJob: (job) => app.ensureArtJobTracker().then((t) => t.trackJob?.(job)),
-    hasActiveSceneJob: () => Boolean(loaded.artJobTracker?.hasActiveSceneJob?.()),
+    endSubmission: (tk) => { if (!tk) return; if (loaded.artJobTracker) return loaded.artJobTracker.endSubmission(tk); if (pendingSubs.delete(tk)) syncPending(); },
+    hydrateFromBootstrap: (jobs) => (!trackerOff && Array.isArray(jobs) && jobs.length) ? app.ensureArtJobTracker().then((t) => t.hydrateFromBootstrap?.(jobs)).catch(() => false) : undefined,
+    handleWsJobEvent: (job) => (!trackerOff && job?.job_id) ? app.ensureArtJobTracker().then((t) => t.handleWsJobEvent?.(job)).catch(() => false) : undefined,
+    trackJob: async (job) => {
+      if (trackerOff || !job?.job_id) return false;
+      if (loaded.artJobTracker) { loaded.artJobTracker.trackJob(job); return true; }
+      const entry = { status: "running", ...job };
+      pendingJobs.set(job.job_id, entry); syncPending();
+      try {
+        const t = await app.ensureArtJobTracker();
+        if (trackerOff) return false;
+        if (pendingJobs.delete(job.job_id)) t.trackJob(entry);
+        return true;
+      } catch (_) { syncPending(); return false; }
+    },
+    queryPendingJob: async (id) => {
+      if (loaded.artJobTracker) return loaded.artJobTracker.queryJob?.(id);
+      const job = (await apiClient.getArtJob(id, { data: apiClient.isDashboardHost ? 1 : 0, ...store.target }))?.job || null;
+      if (job && job.status !== "running" && job.status !== "queued") { pendingJobs.delete(id); syncPending(); }
+      return job;
+    },
+    hasActiveSceneJob: () => Boolean(loaded.artJobTracker ? loaded.artJobTracker.hasActiveSceneJob?.() : hasPending(true)),
+    hasActiveBackdropJob: () => Boolean(loaded.artJobTracker ? loaded.artJobTracker.hasActiveBackdropJob?.() : hasPending(false)),
+    destroy: () => { trackerOff = true; pendingSubs.clear(); pendingJobs.clear(); loaded.artJobTracker?.destroy?.(); },
   };
 
   app.ensureWorldStudio = () =>
@@ -378,8 +445,9 @@ export function attachLazyControllers(app) {
   app.renderWorldStudioIfOpen = (state) => {
     if (state.workshopOpen) {
       app.ensureWorldStudio().then((mod) => {
-        mod.renderTemplateSwitcherGrid(state, (tid) => app.worldStudioPage?.previewTemplate?.(tid) || app.applyWorldTemplate?.(tid));
-        mod.renderV22StudioWidgets(state, app);
+        if (!store.state.workshopOpen) return;
+        mod.renderTemplateSwitcherGrid(store.state, tid => app.worldStudioPage.previewTemplate(tid));
+        mod.renderV22StudioWidgets(store.state, app);
       });
     }
     if (state.mapSubView === "custom" && loaded.worldStudio) {
@@ -415,7 +483,11 @@ export function attachLazyControllers(app) {
   app.setRouteLineMode = (m, opts) => app.ensureCinemaControllers().then(() => app.setRouteLineMode?.(m, opts));
   app.replayOnboardingTour = () => app.ensureCinemaControllers().then(() => app.replayOnboardingTour?.());
   app.toggleFogWithToast = () => app.ensureCinemaControllers().then(() => app.toggleFogWithToast?.());
-  app.refreshSceneMemories = (opts) => app.ensureCinemaControllers().then(() => app.refreshSceneMemories?.(opts));
+  app.refreshSceneMemories = async opts => {
+    const target = store.target;
+    await app.ensureCinemaControllers();
+    if (store.target === target) return app.refreshSceneMemories(opts);
+  };
   app.photoWall = {
     get isOpen() { return Boolean(loaded.cinema && app._realPhotoWall?.isOpen); },
     toggle: () => app.ensureCinemaControllers().then(() => app.photoWall?.toggle?.()),
@@ -488,16 +560,8 @@ export function attachLazyControllers(app) {
         }
       });
     }
-    document.getElementById("btn-add-photo")?.addEventListener("click", () => {
-      if (!loaded.settingsMedia) {
-        app.ensureSettingsMedia().then(() => app.ui?.openAddPhotoModal?.());
-      }
-    });
-    document.getElementById("btn-add-memory")?.addEventListener("click", () => {
-      if (!loaded.settingsMedia) {
-        app.ensureSettingsMedia().then(() => app.ui?.openAddMemoryModal?.());
-      }
-    });
+    document.getElementById("btn-add-photo")?.addEventListener("click", () => app.ui.openAddPhotoModal());
+    document.getElementById("btn-add-memory")?.addEventListener("click", () => app.ui.openAddMemoryModal());
     document.getElementById("btn-open-global-search")?.addEventListener("click", () => {
       if (!loaded.globalSearch) app.globalSearch.open();
     });
@@ -526,10 +590,8 @@ export function attachLazyControllers(app) {
     }
     for (const id of ["sidebar-mood-badge", "sheet-mood-badge", "vn-mood-pill"]) {
       document.getElementById(id)?.addEventListener("click", (e) => {
-        if (!loaded.moodPopover) {
-          e.stopPropagation();
-          app.moodPopover.toggle(e.currentTarget);
-        }
+        e.stopPropagation();
+        app.moodPopover.toggle(e.currentTarget);
       });
     }
     for (const id of ["btn-open-skills", "btn-workshop-open-skills"]) {

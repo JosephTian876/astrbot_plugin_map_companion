@@ -8,9 +8,12 @@
  * - 丝滑交互：指针锚定滚轮缩放 ([0.65x, 4.5x])、惯性拖拽平移、双击放大、双指捏合缩放。
  */
 
+import { roleMonogram } from "./avatar-state.js";
 import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
 import { formatJourneyProgress, isPlaceUndiscovered } from "./journey-planner.js";
 import { VirtualWorldEditor } from "./virtual-world-editor.js";
+import { bindCustomInput } from "./custom-world-input.js";
+import { screenPoint } from "./svg-coordinates.js";
 
 const VB_W = 960;
 const VB_H = 620;
@@ -265,7 +268,16 @@ export function buildTerrainSvg(terrainStyle = "coastal") {
 }
 
 export class CustomWorldCanvas {
-  constructor(svgEl, bannerEl, callbacks = {}) {
+  constructor(svgEl, bannerEl, callbacks = {}, controls = null) {
+    this.controls = controls;
+    if (controls?.bar && typeof ResizeObserver !== "undefined") {
+      this._barSize = new ResizeObserver(() => {
+        const height = controls.bar.offsetHeight;
+        if (height) controls.bar.parentElement?.style?.setProperty("--mc-editor-bar-h", height + "px");
+      });
+      this._barSize.observe(controls.bar);
+    }
+    this._drafts = new Map();
     this.svg = svgEl;
     this.banner = bannerEl;
     this.callbacks = callbacks;
@@ -285,18 +297,35 @@ export class CustomWorldCanvas {
     this._targetTy = 0;
     this._animRaf = null;
 
-    this._panning = false;
-    this._draggingPlace = null;
-    this._dragStart = { x: 0, y: 0 };
-    this._dragMoved = false;
-    this._velX = 0;
-    this._velY = 0;
-    this._lastMoveTs = 0;
-    this._pinchPointers = new Map();
-    this._pinchStartDist = 0;
-    this._pinchStartScale = 1;
+    if (this.controls) bindCustomInput(this, MIN_SCALE, MAX_SCALE);
+  }
 
-    this._bindInteractions();
+  reducedMotion() {
+    return this.state?.config?.lite_performance_mode || globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ||
+      ["off", "low"].includes(globalThis.document?.documentElement?.dataset?.motion);
+  }
+
+  pointFor(place) {
+    const list = this.editor.getWorkingPlaces(this.state);
+    return placeToCanvasXY(place, list.indexOf(place), list.length, this.vbW, this.vbH);
+  }
+
+  syncTarget(state) {
+    const key = JSON.stringify([state.authEpoch, state.world?.role_id, state.world?.world_id, state.scope]);
+    if (key === this._target) return;
+    this.cancelGesture?.();
+    this.cancelSmoothLoop();
+    if (state.authEpoch !== this.state?.authEpoch || state.scope !== this.state?.scope || state.world?.role_id !== this.state?.world?.role_id) this._drafts.clear();
+    else if (this._target && this.editor.isDirty()) this._drafts.set(this._target, this.editor);
+    this._target = key;
+    this._lastFrame = null;
+    this._backdropAspectMap.clear();
+    this._probedBackdropSrc = "";
+    this.editor = this._drafts.get(key) || new VirtualWorldEditor();
+    this.editor._barKey = this.editor._panelKey = null;
+    this._drafts.delete(key);
+    this.scale = this._targetScale = 1;
+    this.tx = this._targetTx = this.ty = this._targetTy = 0;
   }
 
   getSvgElement() {
@@ -309,7 +338,7 @@ export class CustomWorldCanvas {
     this._probedBackdropSrc = src;
     const img = new Image();
     img.onload = () => {
-      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      if (this._probedBackdropSrc === src && img.naturalWidth > 0 && img.naturalHeight > 0 && this.svg.isConnected) {
         this._backdropAspectMap.set(src, img.naturalWidth / img.naturalHeight);
         if (this.state) this.render(this.state);
       }
@@ -320,16 +349,23 @@ export class CustomWorldCanvas {
   _applyViewportAttr() {
     const vp = this.svg?.querySelector("#custom-world-viewport");
     if (vp) {
-      vp.setAttribute(
-        "transform",
+      vp.setAttribute("transform",
         `translate(${this.tx.toFixed(2)}, ${this.ty.toFixed(2)}) scale(${this.scale.toFixed(4)})`
       );
     }
-    const pctEl = typeof document !== "undefined" ? document.getElementById("custom-zoom-pct") : null;
+    const pctEl = this.controls?.zoom;
     if (pctEl) pctEl.textContent = `${Math.round(this.scale * 100)}%`;
   }
 
   _ensureSmoothLoop() {
+    if (this.reducedMotion()) {
+      this.cancelSmoothLoop();
+      this.scale = this._targetScale;
+      this.tx = this._targetTx;
+      this.ty = this._targetTy;
+      this._applyViewportAttr();
+      return;
+    }
     if (this._animRaf) return;
     const step = () => {
       const ds = this._targetScale - this.scale;
@@ -361,17 +397,17 @@ export class CustomWorldCanvas {
   }
 
   destroy() {
+    this.cancelGesture?.();
     this.cancelSmoothLoop();
+    this._drafts.clear();
+    this._barSize?.disconnect();
   }
 
   zoomAtClientPoint(clientX, clientY, factor) {
     if (!this.svg) return;
-    const rect = this.svg.getBoundingClientRect();
-    const scaleFit = Math.min(rect.width / this.vbW, rect.height / this.vbH) || 1;
-    const offX = rect.left + (rect.width - this.vbW * scaleFit) * 0.5;
-    const offY = rect.top + (rect.height - this.vbH * scaleFit) * 0.5;
-    const sx = (clientX - offX) / scaleFit;
-    const sy = (clientY - offY) / scaleFit;
+    const point = screenPoint(this.svg, { w: this.vbW, h: this.vbH }, clientX, clientY);
+    if (!point) return;
+    const { x: sx, y: sy } = point;
     const nextScale = clamp(this._targetScale * factor, MIN_SCALE, MAX_SCALE);
     const ratio = nextScale / this._targetScale;
     this._targetTx = sx - (sx - this._targetTx) * ratio;
@@ -394,6 +430,9 @@ export class CustomWorldCanvas {
   }
 
   render(state) {
+    this.syncTarget(state);
+    if (this.state?.workshopEditMode !== state.workshopEditMode ||
+        this.state?.vectorCalibrateMode !== state.vectorCalibrateMode) this.cancelGesture?.();
     this.state = state;
     if (!this.svg) return;
 
@@ -449,6 +488,21 @@ export class CustomWorldCanvas {
     const snap = state.scene_snapshot;
     const curPlaceId = editorOpen ? this.editor.currentPlaceId || snap?.place_id : snap?.place_id;
     const selectedId = editorOpen ? this.editor.selectedPlaceId : state.selectedPlaceId;
+    const key = [places, edges, editing, calibrating, connectingFrom, editorOpen, selectedId, curPlaceId,
+      this.editor.revision, this.editor.tool, state.showPhotos, state.photo_pins, state.showTrails,
+      state.showFog, state.world?.world_familiarity, terrainStyle, backdropSrc, this.vbW, this.vbH];
+    const same = this._lastFrame && key.every((item, i) => this._lastFrame[i] === item);
+    this._lastFrame = key;
+    const avatar = this._renderAvatar(snap, state, posMap, calibrating);
+    if (same && this.svg.querySelector(".mc-custom-live")) {
+      if (avatar !== this._avatar) this.svg.querySelector(".mc-custom-live").innerHTML = avatar;
+      this._avatar = avatar;
+      this._renderControls();
+      return;
+    }
+    this.cancelGesture?.();
+    this._avatar = avatar;
+
 
     const backdropSvg = usingImageBackdrop
       ? `<g class="mc-custom-image-backdrop" pointer-events="none">
@@ -555,6 +609,38 @@ export class CustomWorldCanvas {
         .join("");
     }
 
+    this.svg.innerHTML = `
+      <defs>
+        <clipPath id="mc-custom-avatar-clip">
+          <circle cx="0" cy="0" r="17" />
+        </clipPath>
+      </defs>
+      <g id="custom-world-viewport" transform="translate(${this.tx.toFixed(2)}, ${this.ty.toFixed(2)}) scale(${this.scale.toFixed(4)})">
+        ${backdropSvg}
+        <g class="mc-custom-edges">${edgesSvg}</g>
+        <g class="mc-custom-nodes">${nodesSvg}</g>
+        <g class="mc-custom-photos">${photosSvg}</g>
+        <g class="mc-custom-live">${avatar}</g>
+      </g>
+    `;
+
+    if (!this.controls) {
+      const ids = new Map();
+      for (const element of this.svg.querySelectorAll("[id]")) {
+        ids.set(element.id, "preview-" + element.id);
+        element.id = ids.get(element.id);
+      }
+      for (const element of this.svg.querySelectorAll("[clip-path], [fill], [stroke]")) {
+        for (const attr of ["clip-path", "fill", "stroke"]) {
+          const match = element.getAttribute(attr)?.match(/^url\(#([\w-]+)\)$/);
+          if (match && ids.has(match[1])) element.setAttribute(attr, "url(#" + ids.get(match[1]) + ")");
+        }
+      }
+    }
+    this._renderControls();
+  }
+
+  _renderAvatar(snap, state, posMap, calibrating) {
     // 4. 伙伴统一圆形实景头像
     let roleSvg = "";
     if (snap && !calibrating) {
@@ -575,12 +661,12 @@ export class CustomWorldCanvas {
         ry = p.y - 34;
       }
       if (rx !== null) {
-        const lite = Boolean(state.config?.lite_performance_mode);
+        const lite = this.reducedMotion() || !this.controls;
         const roleName = snap.role_name || state.world?.role_name || "你的伙伴";
         const avatarSrc = resolveSafeAvatarSrc(state, snap, apiClient);
         const avatarInner = avatarSrc
           ? `<image href="${esc(avatarSrc)}" x="-17" y="-17" width="34" height="34" preserveAspectRatio="xMidYMid slice" clip-path="url(#mc-custom-avatar-clip)" />`
-          : `<text text-anchor="middle" dy="4.5" fill="#ffffff" font-size="12.5" font-weight="700" font-family="var(--mc-font-serif)">${esc(String(roleName).slice(0, 1))}</text>`;
+          : `<text text-anchor="middle" dy="4.5" fill="#ffffff" font-size="12.5" font-weight="700" font-family="var(--mc-font-serif)">${esc(roleMonogram(roleName))}</text>`;
         const journey = formatJourneyProgress(snap.transit);
         const journeyPillSvg = journey.active
           ? (() => {
@@ -609,47 +695,19 @@ export class CustomWorldCanvas {
       }
     }
 
-    const crosshairSvg =
-      editorOpen && this.editor.dragReadout
-        ? (() => {
-            const dr = this.editor.dragReadout;
-            return `
-              <g pointer-events="none">
-                <line x1="${dr.x.toFixed(1)}" y1="0" x2="${dr.x.toFixed(1)}" y2="${this.vbH}" stroke="var(--mc-accent)" stroke-width="1" stroke-dasharray="4 4" opacity="0.7" />
-                <line x1="0" y1="${dr.y.toFixed(1)}" x2="${this.vbW}" y2="${dr.y.toFixed(1)}" stroke="var(--mc-accent)" stroke-width="1" stroke-dasharray="4 4" opacity="0.7" />
-                <rect x="${(dr.x + 12).toFixed(1)}" y="${(dr.y - 28).toFixed(1)}" width="112" height="20" rx="6" fill="rgba(16,22,36,0.9)" />
-                <text x="${(dr.x + 18).toFixed(1)}" y="${(dr.y - 14.5).toFixed(1)}" fill="#ffe29a" font-size="10.5" font-family="var(--mc-font-mono)">${(dr.normX * 100).toFixed(1)}%, ${(dr.normY * 100).toFixed(1)}%</text>
-              </g>
-            `;
-          })()
-        : "";
+    return roleSvg;
+  }
 
-    this.svg.innerHTML = `
-      <defs>
-        <clipPath id="mc-custom-avatar-clip">
-          <circle cx="0" cy="0" r="17" />
-        </clipPath>
-      </defs>
-      <g id="custom-world-viewport" transform="translate(${this.tx.toFixed(2)}, ${this.ty.toFixed(2)}) scale(${this.scale.toFixed(4)})">
-        ${backdropSvg}
-        <g class="mc-custom-edges">${edgesSvg}</g>
-        <g class="mc-custom-nodes">${nodesSvg}</g>
-        <g class="mc-custom-photos">${photosSvg}</g>
-        ${roleSvg}
-        ${crosshairSvg}
-      </g>
-    `;
-
-    const pctEl = typeof document !== "undefined" ? document.getElementById("custom-zoom-pct") : null;
-    if (pctEl) pctEl.textContent = `${Math.round(this.scale * 100)}%`;
-
-    if (typeof document !== "undefined") {
-      this.editor.renderDraftBar(document.getElementById("virtual-world-draft-bar"), {
+  _renderControls() {
+    if (this.controls) {
+      const pctEl = this.controls.zoom;
+      if (pctEl) pctEl.textContent = Math.round(this.scale * 100) + "%";
+      this.editor.renderDraftBar(this.controls.bar, {
         onChange: () => this.render(this.state),
         onCancel: () => this.callbacks.onCancelWorldEditor?.(),
         onSave: () => this.callbacks.onSaveWorldEditor?.(),
       });
-      this.editor.renderPinPopover(document.getElementById("virtual-world-pin-popover"), this.state, {
+      this.editor.renderPinPopover(this.controls.pin, this.state, {
         onChange: () => this.render(this.state),
       });
     }
@@ -667,255 +725,6 @@ export class CustomWorldCanvas {
     this._ensureSmoothLoop();
   }
 
-  _clientToWorld(clientX, clientY) {
-    const rect = this.svg.getBoundingClientRect();
-    const scaleFit = Math.min(rect.width / this.vbW, rect.height / this.vbH) || 1;
-    const offX = rect.left + (rect.width - this.vbW * scaleFit) * 0.5;
-    const offY = rect.top + (rect.height - this.vbH * scaleFit) * 0.5;
-    const sx = (clientX - offX) / scaleFit;
-    const sy = (clientY - offY) / scaleFit;
-    return {
-      x: (sx - this.tx) / this.scale,
-      y: (sy - this.ty) / this.scale,
-    };
-  }
-
-  _bindInteractions() {
-    if (!this.svg) return;
-
-    this.svg.addEventListener("pointerdown", (e) => {
-      this._pinchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (this._pinchPointers.size === 2) {
-        const pts = [...this._pinchPointers.values()];
-        this._pinchStartDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1;
-        this._pinchStartScale = this._targetScale;
-        this._pinchLastMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
-        this._panning = false;
-        this._dragMoved = true;
-        return;
-      }
-
-      const nodeEl = e.target.closest?.("[data-place-id]");
-      const photoEl = e.target.closest?.("[data-photo-id]");
-      if (photoEl) {
-        const pid = photoEl.getAttribute("data-photo-id");
-        const pin = (this.state?.photo_pins || []).find((p) => p.pin_id === pid);
-        if (pin) this.callbacks.onOpenPhoto?.(pin);
-        return;
-      }
-
-      this._dragStart = { x: e.clientX, y: e.clientY };
-      this._dragMoved = false;
-      this._velX = 0;
-      this._velY = 0;
-      this._lastMoveTs = performance.now();
-
-      if (nodeEl && (this.editor.isOpen || this.state?.workshopEditMode || this.state?.vectorCalibrateMode)) {
-        if (this.editor.isOpen && this.editor.tool === "add_route") {
-          return;
-        }
-        const placeId = nodeEl.getAttribute("data-place-id");
-        const workingPlaces = this.editor.getWorkingPlaces(this.state);
-        const foundIdx = workingPlaces.findIndex((p) => p.place_id === placeId);
-        this._draggingPlace = foundIdx >= 0 ? workingPlaces[foundIdx] : null;
-        this._draggingNodeEl = nodeEl;
-        this._draggingOrigPos = this._draggingPlace
-          ? placeToCanvasXY(this._draggingPlace, foundIdx, workingPlaces.length, this.vbW, this.vbH)
-          : null;
-        this.svg.setPointerCapture?.(e.pointerId);
-        return;
-      }
-
-      this._panning = true;
-      this.svg.setPointerCapture?.(e.pointerId);
-    });
-
-    this.svg.addEventListener("pointermove", (e) => {
-      if (this._pinchPointers.has(e.pointerId)) {
-        this._pinchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      }
-      if (this._pinchPointers.size === 2) {
-        const pts = [...this._pinchPointers.values()];
-        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-        const midX = (pts[0].x + pts[1].x) * 0.5;
-        const midY = (pts[0].y + pts[1].y) * 0.5;
-        if (this._pinchLastMid) {
-          const rect = this.svg.getBoundingClientRect();
-          const panStepX = ((midX - this._pinchLastMid.x) / Math.max(1, rect.width)) * this.vbW;
-          const panStepY = ((midY - this._pinchLastMid.y) / Math.max(1, rect.height)) * this.vbH;
-          this.tx += panStepX;
-          this.ty += panStepY;
-          this._targetTx = this.tx;
-          this._targetTy = this.ty;
-        }
-        this._pinchLastMid = { x: midX, y: midY };
-        const desired = clamp(this._pinchStartScale * (dist / this._pinchStartDist), MIN_SCALE, MAX_SCALE);
-        this.zoomAtClientPoint(midX, midY, desired / this._targetScale);
-        return;
-      }
-
-      const dx = e.clientX - this._dragStart.x;
-      const dy = e.clientY - this._dragStart.y;
-      if (Math.hypot(dx, dy) > 4) this._dragMoved = true;
-
-      if (this._draggingPlace) {
-        const pt = this._clientToWorld(e.clientX, e.clientY);
-        const normX = clamp(pt.x / this.vbW, 0.04, 0.96);
-        const normY = clamp(pt.y / this.vbH, 0.05, 0.95);
-        const targetX = normX * this.vbW;
-        const targetY = normY * this.vbH;
-        this._draggingPlace = {
-          ...this._draggingPlace,
-          canvas_x: normX,
-          canvas_y: normY,
-        };
-        if (this.editor.isOpen) {
-          this.editor.dragReadout = { x: targetX, y: targetY, normX, normY };
-          this.editor.draftPlaces = (this.editor.draftPlaces || []).map((p) =>
-            p.place_id === this._draggingPlace.place_id ? this._draggingPlace : p
-          );
-        }
-        // Lightweight per-frame GPU transform update on dragged <g> instead of rewriting svg.innerHTML every frame
-        if (this._draggingNodeEl && typeof this._draggingNodeEl.setAttribute === "function") {
-          this._draggingNodeEl.setAttribute("transform", `translate(${targetX.toFixed(1)}, ${targetY.toFixed(1)})`);
-        }
-        return;
-      }
-
-      if (this._panning) {
-        const rect = this.svg.getBoundingClientRect();
-        const stepX = (dx / Math.max(1, rect.width)) * this.vbW;
-        const stepY = (dy / Math.max(1, rect.height)) * this.vbH;
-        const now = performance.now();
-        const dt = Math.max(8, now - this._lastMoveTs);
-        this._velX = stepX / dt;
-        this._velY = stepY / dt;
-        this._lastMoveTs = now;
-
-        this.tx += stepX;
-        this.ty += stepY;
-        this._targetTx = this.tx;
-        this._targetTy = this.ty;
-        this._dragStart = { x: e.clientX, y: e.clientY };
-        this._applyViewportAttr();
-      }
-    });
-
-    const finishPointer = (e) => {
-      const wasMulti = this._pinchPointers.size >= 2;
-      this._pinchPointers.delete(e.pointerId);
-      if (wasMulti && this._pinchPointers.size === 1) {
-        const rem = [...this._pinchPointers.values()][0];
-        this._pinchLastMid = null;
-        this._dragStart = { x: rem.x, y: rem.y };
-        this._dragMoved = true;
-        this._panning = true;
-        this._velX = 0;
-        this._velY = 0;
-        this._lastMoveTs = performance.now();
-        return;
-      }
-      if (this._pinchPointers.size < 2) this._pinchLastMid = null;
-      if (this._draggingPlace) {
-        const moved = this._draggingPlace;
-        this._draggingPlace = null;
-        this._draggingNodeEl = null;
-        this._draggingOrigPos = null;
-        this.editor.dragReadout = null;
-        if (this.editor.isOpen) {
-          if (this._dragMoved) {
-            this.editor.stageMovePin(this.state, moved.place_id, moved.canvas_x, moved.canvas_y);
-          } else {
-            this.editor.selectedPlaceId = moved.place_id;
-          }
-          this.render(this.state);
-          return;
-        }
-        if (this._dragMoved) {
-          if (this.state?.vectorCalibrateMode && this.callbacks.onCalibratePlaceAnchor) {
-            this.callbacks.onCalibratePlaceAnchor(moved, moved.canvas_x, moved.canvas_y);
-          } else {
-            this.callbacks.onMovePlace?.(moved, moved.canvas_x, moved.canvas_y);
-          }
-        }
-        return;
-      }
-
-      if (this._panning) {
-        this._panning = false;
-        if (this._dragMoved && (Math.abs(this._velX) > 0.06 || Math.abs(this._velY) > 0.06)) {
-          this._targetTx = this.tx + clamp(this._velX * 95, -180, 180);
-          this._targetTy = this.ty + clamp(this._velY * 95, -180, 180);
-          this._ensureSmoothLoop();
-        }
-      }
-
-      if (!this._dragMoved) {
-        const nodeEl = e.target.closest?.("[data-place-id]");
-        if (this.editor.isOpen) {
-          if (nodeEl) {
-            const placeId = nodeEl.getAttribute("data-place-id");
-            if (this.editor.tool === "add_route") {
-              if (!this.editor.routeFromId) {
-                this.editor.routeFromId = placeId;
-              } else if (this.editor.routeFromId === placeId) {
-                this.editor.routeFromId = null;
-              } else {
-                this.editor.stageToggleRoute(this.state, this.editor.routeFromId, placeId);
-                this.editor.routeFromId = null;
-              }
-              this.render(this.state);
-              return;
-            }
-            this.editor.selectedPlaceId = placeId;
-            this.render(this.state);
-            return;
-          }
-          if (this.editor.tool === "add_pin") {
-            const pt = this._clientToWorld(e.clientX, e.clientY);
-            this.editor.stageAddPin(this.state, pt.x / this.vbW, pt.y / this.vbH);
-            this.render(this.state);
-            return;
-          }
-        }
-        if (nodeEl) {
-          const placeId = nodeEl.getAttribute("data-place-id");
-          const place = (this.state?.places || []).find((p) => p.place_id === placeId);
-          if (!place) return;
-          if (this.state?.connectingFromPlaceId) {
-            this.callbacks.onConnectPlace?.(place);
-          } else if (place.indoor_space_id && this.state?.selectedPlaceId === place.place_id) {
-            this.callbacks.onEnterIndoor?.(place);
-          } else {
-            this.callbacks.onSelectPlace?.(place);
-          }
-        }
-      }
-    };
-
-    this.svg.addEventListener("pointerup", finishPointer);
-    this.svg.addEventListener("pointercancel", (e) => {
-      this._pinchPointers.delete(e.pointerId);
-      this._panning = false;
-      this._draggingPlace = null;
-    });
-
-    this.svg.addEventListener(
-      "wheel",
-      (e) => {
-        e.preventDefault();
-        const factor = Math.exp(-e.deltaY * 0.0018);
-        this.zoomAtClientPoint(e.clientX, e.clientY, factor);
-      },
-      { passive: false }
-    );
-
-    this.svg.addEventListener("dblclick", (e) => {
-      if (e.target.closest?.("[data-place-id]")) return;
-      e.preventDefault();
-      this.zoomAtClientPoint(e.clientX, e.clientY, 1.45);
-    });
-  }
 }
 
 export function renderCustomWorldPreview(container, state) {

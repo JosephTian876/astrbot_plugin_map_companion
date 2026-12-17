@@ -19,11 +19,11 @@ from __future__ import annotations
 
 import copy
 import json
-import logging
 import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from . import diagnostics
 from .cocreate_themes import (
     ALLOWED_PARTICLE_KINDS,
     ALLOWED_SOUNDSCAPE_TRACKS,
@@ -48,8 +48,6 @@ from .cocreate_widgets_rules import (
 )
 from .world_models import new_id, utc_now_iso
 
-logger = logging.getLogger(__name__)
-
 MAX_STICKY_NOTES_PER_WORLD = 24
 MAX_STORY_ROUTES_PER_WORLD = 8
 MAX_LEDGER_REVISIONS_PER_WORLD = 40
@@ -63,6 +61,7 @@ CREATE TABLE IF NOT EXISTS cocreate_state (
 );
 
 CREATE TABLE IF NOT EXISTS cocreate_proposals (
+    owner_key TEXT NOT NULL DEFAULT '',
     proposal_id TEXT PRIMARY KEY,
     world_id TEXT NOT NULL,
     domain TEXT NOT NULL,
@@ -150,7 +149,7 @@ TOPIC_GUIDES: dict[str, str] = {
     "floorplan": (
         "【户型与多楼层改造】使用 map_room_studio(action='edit_indoor', params_json=...) "
         "执行 add_room/update_room/delete_room/add_floor/rename_floor/set_room_flooring/update_room_furniture/set_mobile_base，"
-        "或 map_room_studio(action='design_floorplan', params_json=...) 整体设计多房间平面（640×440 安全区，8px 网格对齐）。"
+        "或 map_room_studio(action='design_floorplan', params_json=...) 设计多房间平面。mode=append 新增，update 按 room_id 修改，rebuild 重建。已有布局先预览，等用户批准。"
     ),
     "world": (
         "【建世界/切模板/地标路网】使用 map_world_edit："
@@ -163,7 +162,7 @@ TOPIC_GUIDES: dict[str, str] = {
     ),
     "art": (
         "【场景插画与精绘底图】使用 map_room_studio(action='generate_scene_art', params_json=...) "
-        "传 custom_note/prompt_mode(blend_scene|custom_priority|raw_nai_tags)/send_to_user；"
+        "传 custom_note/prompt_mode(blend_scene|custom_priority)/send_to_user；"
         "或 map_world_edit(action='generate_illustrated_map', params_json=...) 传 target(indoor|vector) 与 style_hint。"
     ),
     "wishlist": (
@@ -239,7 +238,7 @@ def _validate_sticky_note(raw: Mapping[str, Any], *, actor: str) -> dict[str, An
         "room_id": sanitize_plain_text(raw.get("room_id") or "", 32),
         "place_id": sanitize_plain_text(raw.get("place_id") or "", 40),
         "color_tone": tone,
-        "author": "bot" if str(raw.get("author") or actor).strip().lower() == "bot" else "user",
+        "author": "bot" if actor == "bot" else "user",
         "created_at": str(raw.get("created_at") or utc_now_iso()),
     }
 
@@ -287,6 +286,36 @@ def _validate_story_route(raw: Mapping[str, Any], *, actor: str) -> dict[str, An
     }
 
 
+def _validate_unique_ids(state: Mapping[str, Any]) -> None:
+    for key, field in (("sticky_notes", "note_id"), ("story_routes", "route_id"),
+                       ("widgets", "widget_id"), ("rules", "rule_id")):
+        rows = state.get(key) or []
+        ids = [row.get(field) for row in rows]
+        if not all(ids) or len(ids) != len(set(ids)):
+            raise ValueError(f"{key} 存在缺失或重复的编号。")
+    for widget in state.get("widgets") or []:
+        if widget.get("type") == "co_checklist_card":
+            ids = [item.get("id") for item in widget["config"]["items"]]
+            if not all(ids) or len(ids) != len(set(ids)):
+                raise ValueError("约定清单中的条目编号必须唯一。")
+
+
+def _bundle_items(patch: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    if "patches" in patch and "operations" in patch:
+        raise ValueError("组合提案只能提供一份操作列表。")
+    items = patch.get("patches", patch.get("operations", []))
+    if not isinstance(items, list):
+        raise ValueError("组合提案必须包含操作列表。")
+    items = list(items)
+    if "theme" in patch:
+        if not isinstance(patch["theme"], Mapping) or any(
+            isinstance(row, Mapping) and row.get("domain") in ("theme", "theme_overlay") for row in items
+        ):
+            raise ValueError("组合提案的主题不明确。")
+        items.append({"domain": "theme", "patch": patch["theme"]})
+    return items
+
+
 def apply_cocreate_patch(
     base_state: Mapping[str, Any],
     domain: str,
@@ -306,7 +335,7 @@ def apply_cocreate_patch(
     meta: dict[str, Any] = {}
 
     if dom == "bundle":
-        items = patch.get("patches")
+        items = _bundle_items(patch)
         if not isinstance(items, list) or not items:
             raise ValueError("bundle 领域必须包含非空 patches 数组。")
         if len(items) > 8:
@@ -335,10 +364,23 @@ def apply_cocreate_patch(
                 raise ValueError(f"未找到便利贴：{nid}")
             diffs.append(f"撕下便利贴 {nid}")
         else:
-            note = _validate_sticky_note(patch.get("note") if isinstance(patch.get("note"), Mapping) else patch, actor=actor)
-            notes = [n for n in notes if n.get("note_id") != note["note_id"]]
+            source = patch.get("note") if isinstance(patch.get("note"), Mapping) else patch
+            if op == "add":
+                if len(notes) >= MAX_STICKY_NOTES_PER_WORLD:
+                    raise ValueError("便利贴已满，请先明确移除一张。")
+                note = _validate_sticky_note({**source, "note_id": new_id("note"), "created_at": utc_now_iso()}, actor=actor)
+            elif op in ("update", "replace"):
+                nid = str(source.get("note_id") or patch.get("note_id") or "")
+                existing = [n for n in notes if n.get("note_id") == nid]
+                if len(existing) != 1:
+                    raise ValueError("请重新选择一张可编辑的便利贴。")
+                old = existing[0]
+                note = _validate_sticky_note({**old, **source, "note_id": nid,
+                                              "created_at": old["created_at"]}, actor=old["author"])
+                notes.remove(old)
+            else:
+                raise ValueError("不支持的便利贴操作。")
             notes.insert(0, note)
-            notes = notes[:MAX_STICKY_NOTES_PER_WORLD]
             diffs.append(f"贴上纸感便利贴「{note['text'][:18]}」")
         state["sticky_notes"] = notes
         return state, diffs, meta
@@ -431,6 +473,10 @@ def apply_cocreate_patch(
                 if w.get("widget_id") == wid and w.get("type") == "co_checklist_card":
                     for it in (w.get("config") or {}).get("items") or []:
                         if it.get("id") == item_id:
+                            if matched:
+                                raise ValueError("清单项编号不唯一，请重新选择。")
+                            if "done" in patch and type(patch["done"]) is not bool:
+                                raise ValueError("勾选状态无效。")
                             it["done"] = not bool(it.get("done", False)) if "done" not in patch else bool(patch["done"])
                             matched = True
                             diffs.append(f"更新约定清单「{it.get('text', '')[:16]}」")
@@ -506,14 +552,17 @@ class CoCreateEngine:
         with self.storage._lock:
             conn = self.storage._conn
             conn.executescript(_COCREATE_SCHEMA_SQL)
+            fields = {row[1] for row in conn.execute("PRAGMA table_info(cocreate_proposals)")}
+            if "owner_key" not in fields:
+                conn.execute("ALTER TABLE cocreate_proposals ADD COLUMN owner_key TEXT NOT NULL DEFAULT ''")
             conn.commit()
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         if callable(self._broadcast_fn):
             try:
-                self._broadcast_fn(event_type, payload)
+                self.storage.after_commit(lambda: self._broadcast_fn(event_type, payload))
             except Exception as exc:
-                logger.debug("CoCreate broadcast %s skipped: %s", event_type, exc)
+                diagnostics.logger.debug("CoCreate broadcast %s skipped: %s", event_type, type(exc).__name__)
 
     @staticmethod
     def _get_state_locked(conn: Any, world_id: str) -> dict[str, Any]:
@@ -548,21 +597,34 @@ class CoCreateEngine:
         with self.storage._lock:
             return self._get_state_locked(self.storage._conn, world_id)
 
-    def list_proposals(self, world_id: str, *, status: str = "pending", limit: int = 20) -> list[dict[str, Any]]:
+    def _proposal_owner(self, world_id: str) -> str:
+        world = self.storage.get_world(world_id)
+        if not world:
+            raise ValueError("目标世界不可用。")
+        owner = self.storage.private_owner(world.role_id)
+        if not owner:
+            raise ValueError("当前窗口没有访问此提案的权限。")
+        return owner
+
+    def list_proposals(
+        self, world_id: str, *, status: str = "pending", limit: int = 20, proposal_id: str = "",
+    ) -> list[dict[str, Any]]:
         wid = str(world_id or "").strip()
         st = str(status or "pending").strip().lower()
         with self.storage._lock:
             conn = self.storage._conn
-            if st == "all":
-                rows = conn.execute(
-                    "SELECT * FROM cocreate_proposals WHERE world_id = ? ORDER BY created_at DESC LIMIT ?",
-                    (wid, max(1, min(50, int(limit)))),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM cocreate_proposals WHERE world_id = ? AND status = ? ORDER BY created_at DESC LIMIT ?",
-                    (wid, st, max(1, min(50, int(limit)))),
-                ).fetchall()
+            filters = ["world_id=?", "owner_key=?"]
+            params = [wid, self._proposal_owner(wid)]
+            if proposal_id:
+                filters.append("proposal_id=?")
+                params.append(proposal_id)
+            elif st != "all":
+                filters.append("status=?")
+                params.append(st)
+            rows = conn.execute(
+                f"SELECT * FROM cocreate_proposals WHERE {' AND '.join(filters)} ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (*params, max(1, min(50, int(limit)))),
+            ).fetchall()
         return [self._row_to_proposal(r) for r in rows]
 
     @staticmethod
@@ -648,6 +710,7 @@ class CoCreateEngine:
         summary: str,
         patch: Mapping[str, Any],
     ) -> int:
+        _validate_unique_ids(after_state)
         next_rev = prev_rev + 1
         now_iso = utc_now_iso()
         after_json = json.dumps(after_state, ensure_ascii=False, separators=(",", ":"))
@@ -705,15 +768,13 @@ class CoCreateEngine:
         # unless user explicitly approved; single L1 sticky note qualifies as harmless micro-surprise.
         is_green_lane = (
             eff_actor == "user"
-            or bool(user_approved)
             or (dom in ("sticky_note", "sticky") and (allow_micro or active_session) and str(patch.get("op") or "add") == "add")
         )
 
         # Single atomic critical section: read cur_rev -> verify optimistic lock -> patch -> commit (0 TOCTOU!)
         proposal: dict[str, Any] | None = None
         next_rev: int = 1
-        with self.storage._lock:
-            conn = self.storage._conn
+        with self.storage.transaction() as conn:
             cur = self._get_state_locked(conn, world_id)
             cur_rev = cur["rev"]
             if base_rev is not None and int(base_rev) != cur_rev:
@@ -727,7 +788,8 @@ class CoCreateEngine:
                 }
 
             next_state, diffs, meta = apply_cocreate_patch(cur["state"], dom, patch, actor=eff_actor)
-            summary_txt = "；".join(diffs[:4]) or f"{dom} 共创更新"
+            _validate_unique_ids(next_state)
+            summary_txt = "；".join(diffs) or f"{dom} 共创更新"
             clean_title = sanitize_plain_text(title or summary_txt, 48) or "地图共创提案"
             clean_narration = sanitize_plain_text(narration or summary_txt, 160)
 
@@ -736,10 +798,11 @@ class CoCreateEngine:
                 now_iso = utc_now_iso()
                 conn.execute(
                     "INSERT INTO cocreate_proposals "
-                    "(proposal_id, world_id, domain, base_rev, actor, title, summary, narration, "
+                    "(owner_key, proposal_id, world_id, domain, base_rev, actor, title, summary, narration, "
                     " patch_json, preview_state_json, wcag_json, status, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
                     (
+                        self._proposal_owner(world_id),
                         prop_id,
                         world_id,
                         dom,
@@ -754,7 +817,6 @@ class CoCreateEngine:
                         now_iso,
                     ),
                 )
-                conn.commit()
                 proposal = {
                     "proposal_id": prop_id,
                     "world_id": world_id,
@@ -783,7 +845,6 @@ class CoCreateEngine:
                     summary=summary_txt,
                     patch=patch,
                 )
-                conn.commit()
 
         if proposal is not None:
             self._emit("cocreate_proposal_created", {"world_id": world_id, "proposal": proposal})
@@ -834,28 +895,31 @@ class CoCreateEngine:
         *,
         expected_rev: int | None = None,
         scope: str = "private",
+        world_id: str | None = None,
     ) -> dict[str, Any]:
         """Approve or reject a staged proposal. Rejecting makes ZERO mutations to cocreate_state/ledger."""
         if str(scope or "private").strip().lower() == "group":
             return {"ok": False, "blocked": True, "code": "group_scope_blocked", "message": "群聊不可审批共创提案。"}
 
         dec = str(decision or "").strip().lower()
-        if dec not in ("approve", "approved", "reject", "rejected", "discard"):
+        if dec not in ("approve", "approved", "approve_softened", "reject", "rejected", "discard"):
             raise ValueError("decision 必须是 approve 或 reject。")
 
         # Single atomic critical section: check proposal pending -> check rev -> apply -> commit (0 TOCTOU!)
         rejected_result: dict[str, Any] | None = None
-        with self.storage._lock:
-            conn = self.storage._conn
+        with self.storage.transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM cocreate_proposals WHERE proposal_id = ?",
                 (str(proposal_id or "").strip(),),
             ).fetchone()
-            if row is None:
-                raise ValueError(f"未找到共创提案：{proposal_id}")
+            if (row is None or (world_id and row["world_id"] != world_id)
+                    or row["owner_key"] != self._proposal_owner(row["world_id"])):
+                raise ValueError("未找到当前世界的共创提案。")
             prop = self._row_to_proposal(row)
             if prop["status"] != "pending":
-                return {"ok": True, "already_decided": True, "proposal": prop}
+                return {"ok": True, "already_decided": True, "proposal": prop, "decision": prop["status"]}
+            if expected_rev is not None and expected_rev != prop["base_rev"]:
+                return {"ok": False, "conflict": True, "message": "提案基准版本已变化，请重新预览。"}
 
             now_iso = utc_now_iso()
             if dec in ("reject", "rejected", "discard"):
@@ -863,14 +927,13 @@ class CoCreateEngine:
                     "UPDATE cocreate_proposals SET status = 'rejected', decided_at = ? WHERE proposal_id = ?",
                     (now_iso, prop["proposal_id"]),
                 )
-                conn.commit()
                 prop["status"] = "rejected"
                 prop["decided_at"] = now_iso
                 rejected_result = {"ok": True, "decision": "rejected", "proposal": prop, "db_state_mutated": False}
             else:
                 cur = self._get_state_locked(conn, prop["world_id"])
-                check_rev = expected_rev if expected_rev is not None else prop["base_rev"]
-                if int(check_rev) != cur["rev"]:
+                check_rev = prop["base_rev"]
+                if int(check_rev) != cur["rev"] or (expected_rev is not None and expected_rev != check_rev):
                     return {
                         "ok": False,
                         "conflict": True,
@@ -880,10 +943,25 @@ class CoCreateEngine:
                         "message": f"版本已变更（当前 rev={cur['rev']}，提案基于 rev={check_rev}），为防覆盖请重新预览后再合并。",
                     }
 
-                next_state, diffs, meta = apply_cocreate_patch(
-                    cur["state"], prop["domain"], prop["patch"], actor=prop["actor"]
-                )
-                summary_txt = "；".join(diffs[:4]) or prop["summary"]
+                # Commit the validated preview exactly once. Reapplying the original patch
+                # would generate different identifiers, authors or creation timestamps.
+                next_state = copy.deepcopy(prop["preview_state"])
+                if set(next_state) != set(default_cocreate_state()):
+                    raise ValueError("提案预览不完整，请重新生成。")
+                _validate_unique_ids(next_state)
+                summary_txt = prop["summary"]
+                if dec == "approve_softened":
+                    themed = prop["domain"] in ("theme", "theme_overlay")
+                    if prop["domain"] == "bundle":
+                        themed = any(
+                            str(item.get("domain") or "").lower() in ("theme", "theme_overlay")
+                            for item in _bundle_items(prop["patch"]) if isinstance(item, Mapping)
+                        )
+                    if not themed or not next_state.get("theme_overlay"):
+                        raise ValueError("只有主题提案可以柔化后采用。")
+                    next_state["theme_overlay"] = soften_theme_overlay(next_state["theme_overlay"])
+                    summary_txt = "柔化后采用 · " + summary_txt
+                meta = {"wcag": prop["wcag"]} if prop["wcag"] else {}
                 next_rev = self._commit_state_locked(
                     conn,
                     world_id=prop["world_id"],
@@ -899,7 +977,6 @@ class CoCreateEngine:
                     "UPDATE cocreate_proposals SET status = 'approved', decided_at = ? WHERE proposal_id = ?",
                     (now_iso, prop["proposal_id"]),
                 )
-                conn.commit()
                 prop["status"] = "approved"
                 prop["decided_at"] = now_iso
 
@@ -949,15 +1026,17 @@ class CoCreateEngine:
         target_rev: int,
         *,
         scope: str = "private",
+        base_rev: int | None = None,
     ) -> dict[str, Any]:
         """Losslessly restore the world co-creation state to ``target_rev`` (recording a new ledger rev)."""
         if str(scope or "private").strip().lower() == "group":
             return {"ok": False, "blocked": True, "code": "group_scope_blocked", "message": "群聊不可回滚世界状态。"}
 
         t_rev = int(target_rev)
-        with self.storage._lock:
-            conn = self.storage._conn
+        with self.storage.transaction() as conn:
             cur = self._get_state_locked(conn, world_id)
+            if base_rev is not None and base_rev != cur["rev"]:
+                return {"ok": False, "conflict": True, "current_rev": cur["rev"], "message": "当前版本已变化，请重新确认。"}
             if t_rev == 1:
                 row = conn.execute(
                     "SELECT before_state_json FROM cocreate_ledger WHERE world_id = ? AND prev_rev = 1 ORDER BY id ASC LIMIT 1",
@@ -984,7 +1063,6 @@ class CoCreateEngine:
                 summary=f"时光机无损回滚至 rev={t_rev}",
                 patch={"rollback_to_rev": t_rev},
             )
-            conn.commit()
 
         self._emit(
             "cocreate_scene_delta",
@@ -1005,22 +1083,49 @@ class CoCreateEngine:
             "message": f"已无损回滚至版本 rev={t_rev}（当前版本 rev={next_rev}）。",
         }
 
-    def export_mcbp2(self, world_id: str, *, title: str = "") -> dict[str, Any]:
-        cur = self.get_state(world_id)
-        code = encode_mcbp2_blueprint({**cur["state"], "title": title or "陪伴地图共创蓝图"})
-        return {"ok": True, "world_id": world_id, "rev": cur["rev"], "blueprint": code, "length": len(code)}
-
-    def import_mcbp2(
-        self,
-        world_id: str,
-        code: str,
-        *,
-        actor: str = "user",
-        scope: str = "private",
+    def export_mcbp2(
+        self, world_id: str, *, title: str = "", selected: frozenset[str] = frozenset(),
+        base_rev: int | None = None,
     ) -> dict[str, Any]:
-        if str(scope or "private").strip().lower() == "group":
-            return {"ok": False, "blocked": True, "code": "group_scope_blocked", "message": "群聊不可导入蓝图。"}
+        cur = self.get_state(world_id)
+        if selected and base_rev != cur["rev"]:
+            raise ValueError("共创内容已变更，请刷新预览后重新选择。")
+        state = cur["state"]
+        overlay = state.get("theme_overlay") or {}
+        if overlay:
+            overlay = validate_and_calibrate_theme_overlay({
+                **overlay, "name": overlay.get("name") if "theme_name" in selected else "共享主题"
+            })
+        public = {
+            "title": title or "陪伴地图共创蓝图",
+            "theme_overlay": overlay,
+            "atmosphere": normalize_atmosphere_config(state.get("atmosphere")),
+        }
+        known = {"theme_name"}
+        for key in ("sticky_notes", "story_routes", "widgets", "rules"):
+            public[key] = []
+            for index, item in enumerate(state.get(key) or []):
+                selector = f"{key}:{index}"
+                known.add(selector)
+                if selector in selected:
+                    public[key].append(item)
+        if selected - known:
+            raise ValueError("部分选项已不存在，请刷新后重新选择。")
+        code = encode_mcbp2_blueprint(public)
+        return {"ok": True, "world_id": world_id, "rev": cur["rev"], "blueprint": code, "length": len(code),
+                "preview": decode_mcbp2_blueprint(code)}
+
+    @staticmethod
+    def prepare_blueprint(code: str) -> dict[str, Any]:
+        actor = "user"
         decoded = decode_mcbp2_blueprint(code)
+        for key, maximum in (
+            ("sticky_notes", MAX_STICKY_NOTES_PER_WORLD), ("story_routes", MAX_STORY_ROUTES_PER_WORLD),
+            ("widgets", MAX_WIDGETS_PER_WORLD), ("rules", MAX_RULES_PER_WORLD),
+        ):
+            rows = decoded.get(key, [])
+            if not isinstance(rows, list) or len(rows) > maximum or any(not isinstance(r, Mapping) for r in rows):
+                raise ValueError("蓝图项目格式有误或超过上限。")
         # Re-validate EVERY layer strictly before committing!
         clean_state = default_cocreate_state()
         if decoded.get("theme_overlay"):
@@ -1040,26 +1145,16 @@ class CoCreateEngine:
             if isinstance(r, Mapping):
                 clean_state["rules"].append(validate_rule_spec(r, actor=actor))
 
-        cur = self.get_state(world_id)
-        with self.storage._lock:
-            conn = self.storage._conn
-            next_rev = self._commit_state_locked(
-                conn,
-                world_id=world_id,
-                prev_rev=cur["rev"],
-                before_state=cur["state"],
-                after_state=clean_state,
-                actor=actor,
-                domain="blueprint_import",
-                summary=f"导入 MCBP2 蓝图「{sanitize_plain_text(decoded.get('title') or '蓝图', 28)}」",
-                patch={"schema": "mcbp.v2"},
-            )
-            conn.commit()
-        self._emit(
-            "cocreate_scene_delta",
-            {"world_id": world_id, "rev": next_rev, "domain": "blueprint_import", "actor": actor, "state": clean_state},
+        _validate_unique_ids(clean_state)
+        return clean_state
+
+    def commit_reviewed_blueprint(self, conn: Any, world_id: str, state: dict[str, Any]) -> int:
+        cur = self._get_state_locked(conn, world_id)
+        return self._commit_state_locked(
+            conn, world_id=world_id, prev_rev=cur["rev"], before_state=cur["state"],
+            after_state=state, actor="user", domain="blueprint_import",
+            summary="导入已确认的共创蓝图", patch={"schema": "mcbp.v2"},
         )
-        return {"ok": True, "rev": next_rev, "state": clean_state, "message": f"已导入并校验 MCBP2 蓝图（rev={next_rev}）。"}
 
     def evaluate_world_rules(
         self,
@@ -1083,6 +1178,5 @@ class CoCreateEngine:
                     "UPDATE cocreate_state SET state_json = ?, updated_at = ? WHERE world_id = ?",
                     (json.dumps(updated, ensure_ascii=False, separators=(",", ":")), utc_now_iso(), world_id),
                 )
-                conn.commit()
             self._emit("cocreate_rule_fired", {"world_id": world_id, "fired": fired})
         return {"ok": True, "world_id": world_id, "dry_run": bool(dry_run), "fired": fired}

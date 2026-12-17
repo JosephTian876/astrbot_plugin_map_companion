@@ -11,7 +11,6 @@ import { fileURLToPath } from "node:url";
 
 import { store } from "../pages/陪伴地图/js/state-store.js";
 import {
-  DEFAULT_NAI_MODEL_OPTIONS,
   QUICK_CITY_PRESETS,
   resolveImageModelControlState,
 } from "../pages/陪伴地图/js/model-settings-panel.js";
@@ -148,60 +147,45 @@ test("Item #6: applyLivePatch preserves hydrated QQ data_url across 6.5s polls &
   assert.ok(appJs.includes("prevUserAvEtag") && appJs.includes("userAvatar.refresh(true)"));
 });
 
-test("Item #7: All 6 NAI curated+full models & backend-reactive right-side model controls", () => {
-  const modelIds = DEFAULT_NAI_MODEL_OPTIONS.map((m) => m.id).filter(Boolean);
-  assert.deepEqual(modelIds, [
-    "nai-diffusion-5-curated",
-    "nai-diffusion-5-full",
-    "nai-diffusion-4-5-curated",
-    "nai-diffusion-4-5-full",
-    "nai-diffusion-4-curated",
-    "nai-diffusion-4-full",
-  ]);
-
-  const catWithCompanionNai = {
-    image_backends: [{ id: "private_companion" }, { id: "nai_image" }, { id: "openai_compatible" }],
-    nai_default_model: "nai-diffusion-5-curated",
-    companion_image_backend: "nai",
-    companion_image_model: "nai-diffusion-5-curated",
+test("Item #7: Generic image service routing & backend-reactive right-side model controls", () => {
+  const catWithCompanion = {
+    image_backends: [{ id: "private_companion" }, { id: "openai_compatible" }],
+    companion_image_backend: "gemini",
+    companion_image_model: "imagen-3",
     custom_image_model: "gpt-image-1",
     active_resolved_backend: "private_companion",
   };
 
-  const ctrlNai = resolveImageModelControlState("nai_image", catWithCompanionNai, {});
-  assert.equal(ctrlNai.showNaiSelect, true);
-  assert.equal(ctrlNai.showCustomInput, false);
-  assert.ok(ctrlNai.followDefaultLabel.includes("nai-diffusion-5-curated"));
+  const ctrlComp = resolveImageModelControlState("private_companion", catWithCompanion, {});
+  assert.equal(ctrlComp.showCustomInput, false);
+  assert.equal(ctrlComp.controlType, "readonly_status");
+  assert.ok(ctrlComp.statusText.includes("gemini"));
 
-  const ctrlCompNai = resolveImageModelControlState("private_companion", catWithCompanionNai, {});
-  assert.equal(ctrlCompNai.showNaiSelect, true);
-  assert.ok(ctrlCompNai.statusText.includes("NAI 通道"));
-
-  const ctrlCompOther = resolveImageModelControlState(
-    "private_companion",
-    { ...catWithCompanionNai, companion_image_backend: "gemini", companion_image_model: "imagen-3" },
-    {}
-  );
-  assert.equal(ctrlCompOther.showNaiSelect, false);
-  assert.equal(ctrlCompOther.controlType, "readonly_status");
-  assert.ok(ctrlCompOther.statusText.includes("gemini"));
-
-  const ctrlOpenai = resolveImageModelControlState("openai_compatible", catWithCompanionNai, {
+  const ctrlOpenai = resolveImageModelControlState("openai_compatible", catWithCompanion, {
     custom_image_model: "gpt-image-1",
   });
-  assert.equal(ctrlOpenai.showNaiSelect, false);
   assert.equal(ctrlOpenai.showCustomInput, true);
   assert.equal(ctrlOpenai.label, "独立生图接口模型");
 
-  const ctrlAuto = resolveImageModelControlState("auto", catWithCompanionNai, {});
+  const ctrlAuto = resolveImageModelControlState("auto", catWithCompanion, {});
+  assert.equal(ctrlAuto.controlType, "readonly_status");
   assert.ok(ctrlAuto.statusText.includes("当前自动路由"));
 
+  const ctrlAutoCustom = resolveImageModelControlState(
+    "auto",
+    { ...catWithCompanion, active_resolved_backend: "openai_compatible" },
+    { custom_image_model: "gpt-image-1" }
+  );
+  assert.equal(ctrlAutoCustom.showCustomInput, true);
+
+  const ctrlNone = resolveImageModelControlState("auto", { image_backends: [] }, {});
+  assert.equal(ctrlNone.controlType, "status");
+  assert.equal(ctrlNone.showCustomInput, false);
+
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
-  for (const id of modelIds) {
-    assert.ok(html.includes(`value="${id}"`), `index.html missing option ${id}`);
-  }
   assert.ok(html.includes('id="settings-image-model-label"'));
   assert.ok(html.includes('id="settings-image-model-custom-inline"'));
+  assert.ok(html.includes('id="settings-image-model-status"'));
 });
 
 test("Item #8: Settings modal poll-freeze, mode=city autocomplete & GPS fallback hint", () => {

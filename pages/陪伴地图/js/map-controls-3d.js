@@ -7,12 +7,14 @@
  * - 全向 360° 旋转/俯仰物理交互、可拖拽 360° 红色指北罗盘、统一非重叠角色图钉与照片级 3D 引导。
  */
 
+import { roleMonogram } from "./avatar-state.js";
 import { safeStorageGet, safeStorageSet } from "./state-store.js";
 import { attachCelestialStarfield } from "./celestial-starfield.js";
 import { resolveTransitModeMeta } from "./mc-icons.js";
 import {
   applyPhotoStackZoomVisibility,
   getRegisteredMapPhotoEntries,
+  mobileMarkerObstacles,
   registerMapPhotoEntries,
   syncMarkerAttachment,
 } from "./map-marker-visibility.js";
@@ -473,7 +475,7 @@ export function buildUnifiedCharacterPinElement({
   onClick = null,
 }) {
   const shortPlace = String(placeName || "").replace(/\s*\([^)]*\)/g, "").trim();
-  const mono = String(roleName || "伴").slice(0, 1);
+  const mono = roleMonogram(roleName);
 
   const root = document.createElement("div");
   root.className = `mc-role-pin-stack${coPresent ? " is-copresent" : ""}${isTransit ? " is-transit" : ""}`;
@@ -498,10 +500,11 @@ export function buildUnifiedCharacterPinElement({
     img.alt = roleName;
     img.addEventListener("load", () => img.classList.add("is-loaded"));
     img.addEventListener("error", () => {
+      if (img.parentNode !== avatarWrap) return;
       img.remove();
       const span = document.createElement("span");
       span.className = "mc-role-pin-mono";
-      span.textContent = mono;
+      span.textContent = roleMonogram(img.alt);
       avatarWrap.appendChild(span);
     });
     img.src = cleanSrc;
@@ -648,11 +651,11 @@ export async function mountCesiumPhotorealisticGlobe({
 
 // ==================== 6. Google-Earth 360° 轨道交互、可拖拽罗盘与首次提示 ====================
 
-export function bindCompassDialInteraction(compassBtn, map, { onSingleClick = null, onDoubleClick = null } = {}) {
+export function bindCompassDialInteraction(compassBtn, map, { onSingleClick = null, onDoubleClick = null, onManualStart = null } = {}) {
   if (!compassBtn || typeof window === "undefined") return () => {};
   compassBtn.classList.add("is-draggable-dial");
   compassBtn.title = "拖动罗盘环旋转 360° · 单击展开俯仰/方向滑块 · 双击回正北方（保留倾斜）";
-  let dialDrag = false, dialMoved = false, startAngle = 0, startBearing = 0, sx = 0, sy = 0, dialCx = 0, dialCy = 0;
+  let dialDrag = false, dialMoved = false, dialPid = null, startAngle = 0, startBearing = 0, sx = 0, sy = 0, dialCx = 0, dialCy = 0;
   let clickTimer = null, dialRaf = null, pendingDialBearing = null;
   const dialAngle = (ev) => Math.atan2(ev.clientY - dialCy, ev.clientX - dialCx) * RAD2DEG;
   const flushDial = () => {
@@ -665,30 +668,30 @@ export function bindCompassDialInteraction(compassBtn, map, { onSingleClick = nu
     if (ev.button !== 0) return;
     const r = compassBtn.getBoundingClientRect?.() || { left: 0, top: 0, width: 0, height: 0 };
     dialCx = r.left + r.width * 0.5; dialCy = r.top + r.height * 0.5;
-    dialDrag = true; dialMoved = false; sx = ev.clientX; sy = ev.clientY;
+    dialDrag = true; dialMoved = false; dialPid = ev.pointerId ?? null; sx = ev.clientX; sy = ev.clientY;
     startAngle = dialAngle(ev); startBearing = map.getBearing();
     compassBtn.classList.add("is-spinning");
     try { compassBtn.setPointerCapture?.(ev.pointerId); } catch (_) {}
   };
   const onMove = (ev) => {
-    if (!dialDrag) return;
-    if (Math.hypot(ev.clientX - sx, ev.clientY - sy) > 4) dialMoved = true;
+    if (!dialDrag || (dialPid !== null && ev.pointerId !== undefined && ev.pointerId !== dialPid)) return;
+    if (!dialMoved && Math.hypot(ev.clientX - sx, ev.clientY - sy) > 4) { dialMoved = true; onManualStart?.(); }
     if (!dialMoved) return;
     pendingDialBearing = startBearing - (dialAngle(ev) - startAngle);
-    if (typeof requestAnimationFrame === "function") {
-      if (!dialRaf) dialRaf = requestAnimationFrame(flushDial);
-    } else flushDial();
+    if (typeof requestAnimationFrame === "function") { if (!dialRaf) dialRaf = requestAnimationFrame(flushDial); }
+    else flushDial();
   };
-  const onUp = () => {
-    if (!dialDrag) return;
+  const endDial = (ev, cancelled = false) => {
+    if (!dialDrag || (ev && dialPid !== null && ev.pointerId !== undefined && ev.pointerId !== dialPid)) return;
     if (dialRaf && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(dialRaf); dialRaf = null; }
-    flushDial();
-    dialDrag = false; compassBtn.classList.remove("is-spinning");
-    if (dialMoved) {
-      compassBtn.dataset.suppressClick = "1";
-      setTimeout(() => { delete compassBtn.dataset.suppressClick; }, 80);
-    }
+    if (!cancelled) flushDial(); else pendingDialBearing = null;
+    try { if (dialPid !== null) compassBtn.releasePointerCapture?.(dialPid); } catch (_) {}
+    dialDrag = false; dialPid = null; compassBtn.classList.remove("is-spinning");
+    if (dialMoved && !cancelled) { compassBtn.dataset.suppressClick = "1"; setTimeout(() => { delete compassBtn.dataset.suppressClick; }, 80); }
   };
+  const onUp = (ev) => endDial(ev, false);
+  const onCancel = (ev) => endDial(ev, true);
+  const onBlur = () => endDial(null, true);
   const onClickCap = (ev) => {
     if (compassBtn.dataset.suppressClick === "1") {
       ev.preventDefault(); ev.stopImmediatePropagation();
@@ -713,7 +716,8 @@ export function bindCompassDialInteraction(compassBtn, map, { onSingleClick = nu
   compassBtn.addEventListener("click", onClickCap, true);
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
-  window.addEventListener("pointercancel", onUp);
+  window.addEventListener("pointercancel", onCancel);
+  window.addEventListener("blur", onBlur);
   return () => {
     clearTimeout(clickTimer);
     if (dialRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(dialRaf);
@@ -721,7 +725,8 @@ export function bindCompassDialInteraction(compassBtn, map, { onSingleClick = nu
     compassBtn.removeEventListener("click", onClickCap, true);
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
-    window.removeEventListener("pointercancel", onUp);
+    window.removeEventListener("pointercancel", onCancel);
+    window.removeEventListener("blur", onBlur);
   };
 }
 
@@ -812,6 +817,7 @@ export function attachGoogleEarthControls(map, containerEl, callbacks = {}) {
   const onPointerDown = (ev) => {
     if (!isCustomOrbitEvent(ev)) return;
     ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation?.();
+    callbacks.onManualCameraStart?.();
     try { map.stop?.(); } catch (_) {}
     refreshOrbitGeom();
     orbitActive = true; activePointerId = ev.pointerId ?? null;
@@ -820,7 +826,7 @@ export function attachGoogleEarthControls(map, containerEl, callbacks = {}) {
     try { if (ev.pointerId !== undefined) canvasContainer?.setPointerCapture?.(ev.pointerId); } catch (_) {}
   };
   const onPointerMove = (ev) => {
-    if (!orbitActive) return;
+    if (!orbitActive || (activePointerId !== null && ev.pointerId !== undefined && ev.pointerId !== activePointerId)) return;
     ev.preventDefault();
     const curPt = toCanvasPt(ev);
     const { bearingDelta, pitchDelta } = computeNativeOrbitDragDeltas(lastPt, curPt, cachedCenterPt);
@@ -830,18 +836,17 @@ export function attachGoogleEarthControls(map, containerEl, callbacks = {}) {
     inertiaSamples.push({ t: now, db: bearingDelta, dp: pitchDelta });
     while (inertiaSamples.length > 1 && now - inertiaSamples[0].t > 110) inertiaSamples.shift();
     pendingB += bearingDelta; pendingP += pitchDelta;
-    if (typeof requestAnimationFrame === "function") {
-      if (!orbitRaf) orbitRaf = requestAnimationFrame(flushOrbitFrame);
-    } else flushOrbitFrame();
+    if (typeof requestAnimationFrame === "function") { if (!orbitRaf) orbitRaf = requestAnimationFrame(flushOrbitFrame); }
+    else flushOrbitFrame();
   };
-  const endOrbit = () => {
-    if (!orbitActive) return;
+  const endOrbit = (ev, allowInertia = true) => {
+    if (!orbitActive || (ev && activePointerId !== null && ev.pointerId !== undefined && ev.pointerId !== activePointerId)) return;
     if (orbitRaf && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(orbitRaf); orbitRaf = null; }
-    flushOrbitFrame();
+    if (allowInertia) flushOrbitFrame(); else { pendingB = 0; pendingP = 0; }
     orbitActive = false; canvasContainer?.classList?.remove("is-orbiting");
     try { if (activePointerId !== null) canvasContainer?.releasePointerCapture?.(activePointerId); } catch (_) {}
     activePointerId = null;
-    if (inertiaSamples.length >= 2 && typeof map.easeTo === "function") {
+    if (allowInertia && inertiaSamples.length >= 2 && typeof map.easeTo === "function") {
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
       const recent = inertiaSamples.filter((s) => now - s.t <= 90);
       const last = recent[recent.length - 1], first = recent[0];
@@ -854,46 +859,42 @@ export function attachGoogleEarthControls(map, containerEl, callbacks = {}) {
           const maxPitch = typeof map.getMaxPitch === "function" ? Number(map.getMaxPitch()) || 80 : 80;
           const extraB = clamp(vB * 220, -42, 42), extraP = clamp(vP * 140, -14, 14);
           const dur = Math.round(clamp(260 + Math.abs(vB) * 180, 260, 560));
-          map.easeTo({
-            bearing: map.getBearing() + extraB,
-            pitch: clamp(map.getPitch() + extraP, 0, maxPitch),
-            duration: dur,
-            easing: (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -7 * t)),
-          });
+          map.easeTo({ bearing: map.getBearing() + extraB, pitch: clamp(map.getPitch() + extraP, 0, maxPitch), duration: dur, easing: (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -7 * t)) });
         }
       }
     }
     inertiaSamples = [];
   };
+  const onPointerUp = (ev) => endOrbit(ev, true);
+  const onPointerCancel = (ev) => endOrbit(ev, false);
+  const onWindowBlur = () => endOrbit(null, false);
 
   if (typeof window !== "undefined") {
     canvasContainer?.addEventListener?.("mousedown", onMouseDownCap, true);
     canvasContainer?.addEventListener?.("pointerdown", onPointerDown, true);
     window.addEventListener("pointermove", onPointerMove);
-    window.addEventListener("pointerup", endOrbit);
-    window.addEventListener("pointercancel", endOrbit);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerCancel);
+    window.addEventListener("blur", onWindowBlur);
     cleanups.push(() => {
       if (orbitRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(orbitRaf);
       canvasContainer?.removeEventListener?.("mousedown", onMouseDownCap, true);
       canvasContainer?.removeEventListener?.("pointerdown", onPointerDown, true);
       window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", endOrbit);
-      window.removeEventListener("pointercancel", endOrbit);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerCancel);
+      window.removeEventListener("blur", onWindowBlur);
     });
   }
 
-  // 3. 绑定原生指南针拖拽旋转 + 银河星海（单 WebGL2 上下文内联 CustomLayer 优先，零副画布上下文）
   const compassBtn = typeof document !== "undefined" ? document.getElementById("btn-ge-compass") : null;
-  cleanups.push(bindCompassDialInteraction(compassBtn, map));
-  const starfield = callbacks.useInlineStarfieldGl
-    ? {
-        updateCamera() {},
-        setActive: (flag) => callbacks.getStarfieldLayer?.()?.setActive?.(flag),
-        setLite: (flag) => callbacks.getStarfieldLayer?.()?.setLite?.(flag),
-        destroy() {},
-      }
+  cleanups.push(bindCompassDialInteraction(compassBtn, map, { onManualStart: callbacks.onManualCameraStart }));
+  const starfield = callbacks.disableStarfield
+    ? { updateCamera() {}, setActive() {}, setLite() {}, destroy() {} }
+    : callbacks.useInlineStarfieldGl
+    ? { updateCamera() {}, setActive: (flag) => callbacks.getStarfieldLayer?.()?.setActive?.(flag), setLite: (flag) => callbacks.getStarfieldLayer?.()?.setLite?.(flag), destroy() {} }
     : attachCosmosStarfield(worldLayer, { liteMode: Boolean(callbacks.liteMode) });
-  if (callbacks.useInlineStarfieldGl) worldLayer?.querySelector?.(".mc-cosmos-stars-canvas")?.remove?.();
+  if (callbacks.useInlineStarfieldGl || callbacks.disableStarfield) worldLayer?.querySelector?.(".mc-cosmos-stars-canvas")?.remove?.();
   cleanups.push(() => starfield.destroy());
 
   // 4. 首次访问可关闭的操作提示（双向同步后端 ui_prefs.dismissed_hints + safeStorage 镜像，沙盒 iframe 永不复现！）
@@ -987,7 +988,7 @@ export function attachGoogleEarthControls(map, containerEl, callbacks = {}) {
   return {
     syncCameraUi: flushCameraUi,
     setLiteMode: (flag) => starfield.setLite(flag),
-    setStarfieldActive: (flag) => starfield.setActive(flag),
+    setStarfieldActive: (flag) => { lastShowCosmos = null; starfield.setActive(flag); },
     syncHintVisibility: (dismissed) => {
       if (dismissed && toastNode) {
         toastNode.remove();
@@ -1016,43 +1017,42 @@ function rectsOverlapPadded(a, b, pad = 8) {
  * - 碰撞的邻近城市自动折叠进最近的已显示城市并累计 `+N` 徽章，彻底消除欧洲/同区城市胶囊堆叠！
  */
 export function resolveScreenSpaceMarkerCollisions(items = [], { occupiedRects = [], pad = 8, allowCluster = true } = {}) {
-  const placed = occupiedRects.map((r) => ({ ...r, anchorIdx: -1 }));
-  const sorted = items
-    .map((item, idx) => ({ ...item, _idx: idx }))
-    .sort((a, b) => (b.priority || 0) - (a.priority || 0));
-
-  const visible = new Set();
-  const clusters = new Map(); // anchorIdx -> Array<foldedItem>
-
+  const CELL = 160, MAX_CELLS = 64, grid = new Map(), globalObs = [];
+  const finiteBox = (b) => Number.isFinite(b.left) && Number.isFinite(b.right) && Number.isFinite(b.top) && Number.isFinite(b.bottom);
+  const addBox = (box) => {
+    if (!box || Number.isNaN(box.left) || Number.isNaN(box.right) || Number.isNaN(box.top) || Number.isNaN(box.bottom)) return;
+    if (!finiteBox(box)) { globalObs.push(box); return; }
+    const x0 = Math.floor((box.left - pad) / CELL), x1 = Math.floor((box.right + pad) / CELL);
+    const y0 = Math.floor((box.top - pad) / CELL), y1 = Math.floor((box.bottom + pad) / CELL);
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) > MAX_CELLS) { globalObs.push(box); return; }
+    for (let cx = x0; cx <= x1; cx++) for (let cy = y0; cy <= y1; cy++) {
+      const k = `${cx},${cy}`; let list = grid.get(k);
+      if (!list) { list = []; grid.set(k, list); }
+      list.push(box);
+    }
+  };
+  for (const r of occupiedRects) addBox({ ...r, anchorIdx: -1 });
+  const sorted = items.map((item, idx) => ({ ...item, _idx: idx })).sort((a, b) => (b.priority || 0) - (a.priority || 0));
+  const visible = new Set(), clusters = new Map();
   for (const item of sorted) {
-    const w = Math.max(44, Number(item.width) || 74);
-    const h = Math.max(22, Number(item.height) || 26);
-    const rect = {
-      left: item.x - w * 0.5,
-      right: item.x + w * 0.5,
-      top: item.y - h,
-      bottom: item.y,
+    if (!Number.isFinite(item?.x) || !Number.isFinite(item?.y)) continue;
+    const w = Math.max(44, Number.isFinite(Number(item.width)) ? Number(item.width) : 74);
+    const h = Math.max(22, Number.isFinite(Number(item.height)) ? Number(item.height) : 26);
+    const rect = { left: item.x - w * 0.5, right: item.x + w * 0.5, top: item.y - h, bottom: item.y };
+    let hitAnchor = -1, collided = false;
+    const testList = (list) => {
+      for (const p of list) if (rectsOverlapPadded(rect, p, pad)) { collided = true; if (p.anchorIdx >= 0 && hitAnchor < 0) hitAnchor = p.anchorIdx; return true; }
+      return false;
     };
-
-    let hitAnchor = -1;
-    let collided = false;
-    for (const p of placed) {
-      if (rectsOverlapPadded(rect, p, pad)) {
-        collided = true;
-        if (p.anchorIdx >= 0 && hitAnchor < 0) hitAnchor = p.anchorIdx;
-        break;
-      }
+    if (!testList(globalObs)) {
+      const x0 = Math.floor((rect.left - pad) / CELL), x1 = Math.floor((rect.right + pad) / CELL);
+      const y0 = Math.floor((rect.top - pad) / CELL), y1 = Math.floor((rect.bottom + pad) / CELL);
+      if ((x1 - x0 + 1) * (y1 - y0 + 1) > MAX_CELLS) { for (const b of grid.values()) if (testList(b)) break; }
+      else { outer: for (let cx = x0; cx <= x1; cx++) for (let cy = y0; cy <= y1; cy++) { const b = grid.get(`${cx},${cy}`); if (b && testList(b)) break outer; } }
     }
-
-    if (!collided) {
-      visible.add(item._idx);
-      placed.push({ ...rect, anchorIdx: item._idx });
-    } else if (allowCluster && hitAnchor >= 0) {
-      if (!clusters.has(hitAnchor)) clusters.set(hitAnchor, []);
-      clusters.get(hitAnchor).push(item);
-    }
+    if (!collided) { visible.add(item._idx); addBox({ ...rect, anchorIdx: item._idx }); }
+    else if (allowCluster && hitAnchor >= 0) { if (!clusters.has(hitAnchor)) clusters.set(hitAnchor, []); clusters.get(hitAnchor).push(item); }
   }
-
   return { visible, clusters };
 }
 
@@ -1071,7 +1071,7 @@ export function applyZoomMarkerVisibility(map, landmarkEntries = [], cityEntries
           (document.documentElement?.classList?.contains?.("mc-mobile-ui") || document.documentElement?.dataset?.embed === "android"))
       );
 
-  const occupied = [];
+  const occupied = canProject && isMobile ? mobileMarkerObstacles(map, opts.roleMarker) : [];
   if (canProject) {
     const pushPinnedBox = (marker, w, h, anchorCenter = false) => {
       const ll = marker?.getLngLat?.();
@@ -1109,8 +1109,8 @@ export function applyZoomMarkerVisibility(map, landmarkEntries = [], cityEntries
       const isHome = Boolean(item?.place?.indoor_space_id);
       return {
         x: pt.x, y: pt.y,
-        width: clamp(shownText.length * (isMobile ? 13 : 12) + (isMobile ? 36 : 30), isMobile ? 76 : 64, isMobile ? 188 : 164),
-        height: isMobile ? 34 : 28,
+        width: clamp(shownText.length * (isMobile ? 22 : 12) + (isMobile ? 28 : 30), isMobile ? 76 : 64, isMobile ? 156 : 164),
+        height: isMobile ? 44 : 28,
         priority: (isSelected ? 1000 : 0) + (isHome ? 200 : 0) + (item?.place?.fog_state === "visited" ? 50 : 0),
       };
     });
@@ -1144,7 +1144,7 @@ export function applyZoomMarkerVisibility(map, landmarkEntries = [], cityEntries
       const name = String(item?.city || item?.pillEl?.dataset?.baseCity || item?.pillEl?.textContent || "");
       return {
         x: pt.x, y: pt.y,
-        width: clamp(name.length * 12 + 34, 62, 146), height: isMobile ? 32 : 28,
+        width: clamp(name.length * 12 + 44, 66, 164), height: isMobile ? 32 : 28,
         priority: (Number(item?.count) || 1) * 10,
         city: name,
       };

@@ -10,6 +10,8 @@
  * - 统一草稿预览 → 撤销 / 取消 / 显式保存（POST /api/world/editor/save）。
  */
 
+import { describe, reviewDialog } from "./review-dialog.js";
+
 function esc(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
@@ -46,6 +48,8 @@ const PLACE_KINDS = Object.freeze([
 export class VirtualWorldEditor {
   constructor() {
     this.isOpen = false;
+    this.revision = 0;
+    this.pendingFields = new Map();
     this.tool = "select"; // "select" | "add_pin" | "add_route"
     this.routeFromId = null;
     this.selectedPlaceId = null;
@@ -61,18 +65,28 @@ export class VirtualWorldEditor {
   }
 
   isDirty() {
-    return Boolean(this.isOpen && this.changeCount > 0);
+    return Boolean(this.isOpen && (this.changeCount > 0 || this.pendingFields.size));
   }
 
   enter(state) {
     const wid = state?.world?.world_id || "";
     if (!this.isOpen || this.worldId !== wid) {
       this.worldId = wid;
+      this.roleId = state.world?.role_id;
+      this.baseRevision = state.world_revision;
+      this.pendingFields.clear();
+      this.revision++;
+      this.saving = false;
+      this._barKey = this._panelKey = null;
       this.draftPlaces = deepClone(state?.places || []);
       this.draftEdges = deepClone(state?.edges || []);
-      this.homePlaceId =
-        (this.draftPlaces.find((p) => p.indoor_space_id || p.kind === "home") || {}).place_id || "";
-      this.currentPlaceId = state?.scene_snapshot?.place_id || state?.presence?.current_place_id || "";
+      this.homePlaceId = state.world?.home_place_id || state.home_place_id ||
+        this.draftPlaces.find(p => p.kind === "home" || p.indoor_space_id)?.place_id || "";
+      this.baseCurrentPlace = state.scene_snapshot?.place_id || state.presence?.current_place_id || "";
+      this.baseHome = this.homePlaceId;
+      this.originalEdges = state.edges || [];
+      this.basePlaces = state.places || [];
+      this.currentPlaceId = "";
       this.undoStack = [];
       this.changeCount = 0;
       this.visionSummary = "";
@@ -84,6 +98,9 @@ export class VirtualWorldEditor {
 
   exit() {
     this.isOpen = false;
+    this.pendingFields.clear();
+    this.revision++;
+    this._barKey = this._panelKey = null;
     this.tool = "select";
     this.routeFromId = null;
     this.selectedPlaceId = null;
@@ -97,6 +114,7 @@ export class VirtualWorldEditor {
 
   _ensureDraft(state) {
     if (!this.isOpen) this.enter(state);
+    this.revision++;
     this.undoStack.push({
       places: deepClone(this.draftPlaces || []),
       edges: deepClone(this.draftEdges || []),
@@ -186,8 +204,8 @@ export class VirtualWorldEditor {
     if (typeof patch.region_name === "string") next.region_name = patch.region_name.trim();
     if (typeof patch.summary === "string") next.summary = patch.summary.trim();
     if (typeof patch.fog_state === "string") {
-      next.fog_state = patch.fog_state === "undiscovered" ? "undiscovered" : "discovered";
-      next.discovered = next.fog_state !== "undiscovered";
+      next.fog_state = patch.fog_state === "undiscovered" ? "heard" : "visited";
+      next.discovered = next.fog_state === "visited";
     }
     if (patch.setAsHome) {
       this.homePlaceId = placeId;
@@ -203,16 +221,17 @@ export class VirtualWorldEditor {
 
   stageDeletePin(state, placeId) {
     this._ensureDraft(state);
-    if ((this.draftPlaces || []).length <= 1) {
+    if ((this.draftPlaces || []).length <= 1 || !this.draftPlaces.some(p => p.place_id === placeId)) {
       this.undoStack.pop();
       return false;
     }
+    this.pendingFields.delete(placeId);
     this.draftPlaces = this.draftPlaces.filter((p) => p.place_id !== placeId);
     this.draftEdges = (this.draftEdges || []).filter(
       (e) => e.from_place_id !== placeId && e.to_place_id !== placeId
     );
     if (this.selectedPlaceId === placeId) this.selectedPlaceId = null;
-    if (this.homePlaceId === placeId) this.homePlaceId = this.draftPlaces[0]?.place_id || "";
+    if (this.homePlaceId === placeId) this.homePlaceId = "";
     if (this.currentPlaceId === placeId) this.currentPlaceId = this.draftPlaces[0]?.place_id || "";
     this.changeCount += 1;
     return true;
@@ -224,7 +243,7 @@ export class VirtualWorldEditor {
     const matchIdx = (this.draftEdges || []).findIndex(
       (e) =>
         (e.from_place_id === fromId && e.to_place_id === toId) ||
-        (e.from_place_id === toId && e.to_place_id === fromId)
+        (e.bidirectional === true && e.from_place_id === toId && e.to_place_id === fromId)
     );
     if (matchIdx >= 0) {
       this.draftEdges.splice(matchIdx, 1);
@@ -240,7 +259,7 @@ export class VirtualWorldEditor {
       world_id: this.worldId,
       from_place_id: fromId,
       to_place_id: toId,
-      mode,
+      mode, origin: "manual", bidirectional: true,
       duration_min: durationMin,
       label: mode === "rail" ? "巡航路线" : "探索路线",
     };
@@ -258,7 +277,6 @@ export class VirtualWorldEditor {
       : [];
     if (!rawList.length) return false;
     this._ensureDraft(state);
-    const existingIndoor = (state?.places || []).find((p) => p.indoor_space_id)?.indoor_space_id || null;
     const mappedNodes = rawList.map((n, idx) => ({
       place_id: String(n.place_id || `vision_${idx + 1}`),
       world_id: this.worldId,
@@ -271,7 +289,6 @@ export class VirtualWorldEditor {
       canvas_y: clamp(Number(n.canvas_y ?? n.y_pct ?? 0.5), 0.05, 0.95),
       fog_state: idx === 0 ? "home" : String(n.fog_state || "visited"),
       discovered: idx === 0 || (String(n.fog_state || "visited") !== "heard" && String(n.fog_state || "visited") !== "undiscovered"),
-      ...(idx === 0 && existingIndoor ? { indoor_space_id: existingIndoor } : {}),
     }));
     const validIds = new Set(mappedNodes.map((n) => n.place_id));
     const rawRoutes = Array.isArray(draftObj?.routes) ? draftObj.routes : [];
@@ -291,7 +308,7 @@ export class VirtualWorldEditor {
     this.draftEdges = mappedRoutes;
     const recHome = String(draftObj?.recommended_home_id || "");
     this.homePlaceId = validIds.has(recHome) ? recHome : mappedNodes[0]?.place_id || "";
-    this.currentPlaceId = this.homePlaceId;
+    this.currentPlaceId = "";
     this.selectedPlaceId = this.homePlaceId || null;
     this.visionSummary = String(proposal?.message || draftObj?.summary || `AI 已识别 ${mappedNodes.length} 处地标与 ${mappedRoutes.length} 条路线`);
     this.changeCount += 1;
@@ -299,7 +316,8 @@ export class VirtualWorldEditor {
   }
 
   undo() {
-    if (!this.undoStack.length) return false;
+    if (!this.undoStack.length || this.saving) return false;
+    this.revision++;
     const prev = this.undoStack.pop();
     this.draftPlaces = prev.places;
     this.draftEdges = prev.edges;
@@ -311,14 +329,97 @@ export class VirtualWorldEditor {
   }
 
   buildSavePayload(worldId, roleId) {
+    if (!this.isOpen || (worldId && worldId !== this.worldId) || (this.roleId && roleId !== this.roleId)) return null;
+    const routeChanged = JSON.stringify(this.draftEdges) !== JSON.stringify(this.originalEdges);
+    const base = new Map(this.basePlaces.map(place => [place.place_id, place]));
+    const fog = this.draftPlaces.filter(place => base.has(place.place_id) && base.get(place.place_id).fog_state !== place.fog_state)
+      .map(place => [place.place_id, place.fog_state]);
     return {
-      world_id: worldId || this.worldId,
-      role_id: roleId || undefined,
-      places: deepClone(this.draftPlaces || []),
-      edges: deepClone(this.draftEdges || []),
-      home_place_id: this.homePlaceId || undefined,
-      current_place_id: this.currentPlaceId || undefined,
+      world_id: this.worldId, role_id: roleId || this.roleId, base_world_revision: this.baseRevision,
+      places: deepClone(this.draftPlaces),
+      ...(routeChanged ? { edges: deepClone(this.draftEdges) } : {}),
+      ...(fog.length ? { fog_changes: Object.fromEntries(fog) } : {}),
+      ...(this.homePlaceId !== this.baseHome ? { home_place_id: this.homePlaceId } : {}),
+      ...(this.currentPlaceId ? { current_place_id: this.currentPlaceId, expected_current_place_id: this.baseCurrentPlace } : {}),
     };
+  }
+
+  async confirmRemovedPlaces(state, target, payload) {
+    const kept = new Set(payload.places.map(place => place.place_id));
+    const removed = this.basePlaces.filter(place => !kept.has(place.place_id));
+    if (!removed.length) return true;
+    const review = reviewDialog("确认地标变更", target);
+    describe(review.fields, "从「" + state.world.name + "」移除 " + removed.length + " 个地标。", "strong");
+    describe(review.fields, removed.map(place => place.name).join("、"));
+    const destination = (caption, selected) => {
+      const label = describe(review.fields, caption, "label");
+      const select = describe(label, "", "select");
+      select.className = "mc-select";
+      select.add(new Option("请选择保留的地点", ""));
+      for (const place of payload.places) select.add(new Option(place.name, place.place_id, false, place.place_id === selected));
+      return select;
+    };
+    const home = this.baseHome && !kept.has(this.baseHome) ? destination("选择新的基地", payload.home_place_id) : null;
+    const links = (state.indoor_spaces || []).filter(space => !kept.has(space.place_id)).map(space => [
+      space.space_id, destination("保留「" + space.name + "」的地点", space.place_id === this.baseHome ? payload.home_place_id : null),
+    ]);
+    const active = state.scene_snapshot?.place_id;
+    const move = active && !kept.has(active) ? destination("伙伴的新位置", payload.current_place_id) : null;
+    return new Promise(resolve => {
+      review.dialog.addEventListener("close", () => resolve(false), { once: true });
+      review.next("确认并保存", () => {
+        const values = links.map(([, select]) => select.value);
+        if (values.some(value => !value) || new Set(values).size !== values.length || (move && !move.value) || (home && !home.value)) {
+          throw new Error("请为每个空间选择不同的保留地点，并确认伙伴位置。");
+        }
+        if (home) payload.home_place_id = home.value;
+        if (links.length) payload.space_links = Object.fromEntries(links.map(([id, select]) => [id, select.value]));
+        if (move) {
+          payload.current_place_id = move.value;
+          payload.expected_current_place_id = active;
+        }
+        resolve(true);
+        review.dialog.close();
+      });
+    });
+  }
+
+  applyFields(state, id, extra = {}) {
+    const patch = this.pendingFields.get(id) || {};
+    if (!Object.keys(patch).length && !Object.keys(extra).length) return;
+    this.stageUpdatePin(state, id, { ...patch, ...extra });
+    this.pendingFields.delete(id);
+    this._panelKey = null;
+  }
+
+  confirmSelection(state, nextId, accept) {
+    const previous = this.selectedPlaceId;
+    if (!previous || previous === nextId || !this.pendingFields.has(previous)) return accept();
+    const review = reviewDialog("要保留未应用的属性吗？");
+    describe(review.fields, "可以加入当前草稿，稍后再一起保存。");
+    const discard = describe(review.fields, "放弃这次输入", "button");
+    discard.className = "mc-btn";
+    discard.onclick = () => {
+      this.pendingFields.delete(previous);
+      this._panelKey = null;
+      review.dialog.close();
+      accept();
+    };
+    review.next("加入草稿", () => {
+      this.applyFields(state, previous);
+      review.dialog.close();
+      accept();
+    });
+  }
+
+  acceptSave(receipt, revision) {
+    if (this.revision === revision) return this.exit();
+    this.baseRevision = receipt.world_revision;
+    this.basePlaces = receipt.places;
+    this.originalEdges = receipt.edges;
+    this.baseCurrentPlace = receipt.presence?.current_place_id || this.baseCurrentPlace;
+    this.undoStack = [];
+    this.changeCount = 1;
   }
 
   renderDraftBar(barEl, callbacks = {}) {
@@ -328,6 +429,10 @@ export class VirtualWorldEditor {
       barEl.innerHTML = "";
       return;
     }
+    const key = JSON.stringify([this.worldId, this.tool, this.routeFromId, this.changeCount,
+      this.undoStack.length, this.pendingFields.size, this.saving, this.visionSummary]);
+    if (!barEl.hidden && this._barKey === key) return;
+    this._barKey = key;
     barEl.hidden = false;
     const statusText = this.visionSummary
       ? `✨ ${this.visionSummary}（待确认保存）`
@@ -337,7 +442,7 @@ export class VirtualWorldEditor {
       ? this.routeFromId
         ? "🔗 已选起点，请点击终点地标连接/断开路线"
         : "🔗 请依次点击两个地标连接或断开路线"
-      : `✏️ 编辑预览中 · ${this.changeCount} 处未保存改动（拖拽地标调位，单击编辑属性）`;
+      : `✏️ 草稿 · ${this.changeCount + this.pendingFields.size} 处未保存（拖动调位，点击编辑）`;
 
     barEl.innerHTML = `
       <span class="mc-draft-bar-status">
@@ -350,7 +455,7 @@ export class VirtualWorldEditor {
         <button type="button" class="mc-btn mc-btn-sm ${this.tool === "add_route" ? "mc-btn-primary" : ""}" data-vw-tool="add_route">🔗 连路线</button>
         <button type="button" class="mc-btn mc-btn-sm" id="btn-vw-undo" ${this.undoStack.length ? "" : "disabled"}>↩ 撤销</button>
         <button type="button" class="mc-btn mc-btn-sm" id="btn-vw-cancel">取消</button>
-        <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-vw-save" ${this.changeCount > 0 ? "" : "disabled"}>💾 保存世界修改</button>
+        <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-vw-save" ${this.isDirty() && !this.saving ? "" : "disabled"}>💾 保存世界修改</button>
       </div>
     `;
 
@@ -364,7 +469,6 @@ export class VirtualWorldEditor {
       if (this.undo()) callbacks.onChange?.();
     });
     barEl.querySelector("#btn-vw-cancel")?.addEventListener("click", () => {
-      this.exit();
       callbacks.onCancel?.();
     });
     barEl.querySelector("#btn-vw-save")?.addEventListener("click", () => {
@@ -385,10 +489,19 @@ export class VirtualWorldEditor {
       popEl.innerHTML = "";
       return;
     }
+    const key = [pin.place_id, this.homePlaceId, this.currentPlaceId, this.worldId].join("\n");
+    const coords = "位置 · X " + (Number(pin.canvas_x ?? 0.5) * 100).toFixed(1) +
+      "% · Y " + (Number(pin.canvas_y ?? 0.5) * 100).toFixed(1) + "%";
+    if (this._panelKey === key && !popEl.hidden) {
+      const line = popEl.querySelector(".mc-vw-pin-coords");
+      if (line && line.textContent !== coords) line.textContent = coords;
+      return;
+    }
+    this._panelKey = key;
     popEl.hidden = false;
     const isHome = pin.place_id === this.homePlaceId;
-    const isCurrent = pin.place_id === this.currentPlaceId;
-    const fogVal = pin.fog_state === "undiscovered" || pin.discovered === false ? "undiscovered" : "discovered";
+    const isCurrent = pin.place_id === (this.currentPlaceId || state.scene_snapshot?.place_id);
+    const fogVal = ["undiscovered", "heard", "hidden"].includes(pin.fog_state) || pin.discovered === false ? "undiscovered" : "discovered";
     const kindOpts = PLACE_KINDS.map(
       ([k, lbl]) => `<option value="${esc(k)}" ${pin.kind === k ? "selected" : ""}>${esc(lbl)}</option>`
     ).join("");
@@ -398,7 +511,7 @@ export class VirtualWorldEditor {
         <h4 class="mc-vw-pin-title">📍 编辑地标属性</h4>
         <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" id="btn-vw-pin-close" aria-label="关闭属性浮卡">✕</button>
       </div>
-      <div class="mc-vw-pin-coords">坐标：X ${(Number(pin.canvas_x || 0.5) * 100).toFixed(1)}% · Y ${(Number(pin.canvas_y || 0.5) * 100).toFixed(1)}%</div>
+      <div class="mc-vw-pin-coords">${esc(coords)}</div>
       <div class="mc-field">
         <label class="mc-label" for="vw-pin-name">地标名称</label>
         <input type="text" class="mc-input mc-input-sm" id="vw-pin-name" value="${esc(pin.name || "")}" />
@@ -432,27 +545,43 @@ export class VirtualWorldEditor {
       </div>
     `;
 
-    const collectAndApply = (extra = {}) => {
-      this.stageUpdatePin(state, pin.place_id, {
-        name: popEl.querySelector("#vw-pin-name")?.value || pin.name,
-        kind: popEl.querySelector("#vw-pin-kind")?.value || pin.kind,
-        fog_state: popEl.querySelector("#vw-pin-fog")?.value || fogVal,
-        region_name: popEl.querySelector("#vw-pin-region")?.value ?? "",
-        summary: popEl.querySelector("#vw-pin-summary")?.value ?? "",
-        ...extra,
+    const fields = { name: "name", kind: "kind", fog: "fog_state", region: "region_name", summary: "summary" };
+    for (const [id, name] of Object.entries(fields)) {
+      const control = popEl.querySelector("#vw-pin-" + id);
+      const entered = this.pendingFields.get(pin.place_id)?.[name];
+      if (entered != null) control.value = entered;
+      control.addEventListener("input", () => {
+        const patch = this.pendingFields.get(pin.place_id) || {};
+        const dirty = this.isDirty();
+        patch[name] = control.value;
+        this.pendingFields.set(pin.place_id, patch);
+        this.revision++;
+        if (!dirty) callbacks.onChange?.();
       });
+    }
+    const collectAndApply = (extra = {}) => {
+      this.applyFields(state, pin.place_id, extra);
       callbacks.onChange?.();
     };
-
     popEl.querySelector("#btn-vw-pin-close")?.addEventListener("click", () => {
-      this.selectedPlaceId = null;
-      callbacks.onChange?.();
+      this.confirmSelection(state, null, () => {
+        this.selectedPlaceId = null;
+        callbacks.onChange?.();
+      });
     });
     popEl.querySelector("#btn-vw-pin-apply")?.addEventListener("click", () => collectAndApply());
     popEl.querySelector("#btn-vw-pin-home")?.addEventListener("click", () => collectAndApply({ setAsHome: true }));
     popEl.querySelector("#btn-vw-pin-current")?.addEventListener("click", () => collectAndApply({ setAsCurrent: true }));
     popEl.querySelector("#btn-vw-pin-delete")?.addEventListener("click", () => {
-      if (this.stageDeletePin(state, pin.place_id)) callbacks.onChange?.();
+      const review = reviewDialog("从草稿中移除地点");
+      const edges = this.draftEdges.filter(edge => [edge.from_place_id, edge.to_place_id].includes(pin.place_id));
+      describe(review.fields, pin.name + " · " + edges.length + " 条相连路线。", "strong");
+      if (isCurrent) describe(review.fields, "伙伴目前在这里，请先选择其他位置。");
+      if (!isCurrent) review.next("移除地点", () => {
+        if (!this.stageDeletePin(state, pin.place_id)) throw new Error("世界里至少需要保留一个地点。");
+        review.dialog.close();
+        callbacks.onChange?.();
+      });
     });
   }
 }

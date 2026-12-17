@@ -9,6 +9,9 @@
  * - 100% 通过 safeStorage* 访问持久化状态（沙盒 iframe 零 SecurityError）。
  */
 
+import { createSearchPlaceActions } from "./search-place-actions.js";
+import { distinctSearchResults } from "./map-local-search-index.js";
+import { closeQuickChat } from "./quick-chat-slot.js";
 import { safeStorageGet, safeStorageSet } from "./state-store.js";
 import { bindCompassDialInteraction } from "./map-controls-3d.js";
 import { buildElevationProfileSvg, computeCompassPopoverPosition, computeScaleBarByUnit, DETAIL_PRESET_CONFIGS, formatAltitudeByUnit, formatAreaByUnit, formatCoordByMode, formatDistanceByUnit, formatElevationByUnit, openShortcutsModal } from "./map-earth-tools.js";
@@ -24,7 +27,7 @@ import { createImeGuard, isImeEventGuarded } from "./ime-guard.js";
 import { closeUserGpsReconnectPopover } from "./map-marker-reconciler.js";
 import { createSearchHelpButton, openSearchGuideModal } from "./search-guide-modal.js";
 import { attachKnowledgeCardSynergyActions } from "./map-synergy-hud.js";
-import { createSolarBadgeUpdater, createStreamProgressController } from "./map-engine-perf.js";
+import { createSolarBadgeUpdater, createStreamProgressController, sampleElevationMeters } from "./map-engine-perf.js";
 
 const EXPANDED_KEY = "mc_ge_expanded_v1";
 const RECENT_SEARCH_KEY = "mc_ge_recent_searches_v1";
@@ -37,84 +40,8 @@ const KIND_ICONS = {
   home: "home", coordinate: "compass", landmark: "building",
 };
 
-// ==================== 1. 兼容旧导出：纯数学遥测、DMS 坐标、比例尺与测距计算 ====================
-
-export function formatDmsCoord(lat, lng) {
-  return formatCoordByMode(lat, lng, "dms");
-}
-
-function clampLat(lat) {
-  return Math.max(-85, Math.min(85, Number.isFinite(lat) ? lat : 0));
-}
-
-export function computeCameraAltitudeMeters(zoom, lat = 0, viewportHeightPx = 720, fovDeg = 36.87) {
-  const z = Number.isFinite(zoom) ? zoom : 2;
-  const cosLat = Math.max(0.08, Math.cos((clampLat(lat) * Math.PI) / 180));
-  const metersPerPx = (78271.51696 * cosLat) / Math.pow(2, z);
-  const halfHeightM = metersPerPx * Math.max(200, viewportHeightPx) * 0.5;
-  const tanHalfFov = Math.tan(((fovDeg * 0.5) * Math.PI) / 180);
-  return Math.max(15, Math.round(halfHeightM / Math.max(0.1, tanHalfFov)));
-}
-
-export function formatCameraAltitudeZh(meters) {
-  return formatAltitudeByUnit(meters, "metric");
-}
-
-export function formatDistanceZh(km) {
-  return formatDistanceByUnit(km, "metric");
-}
-
-export function computeScaleBarSpec(zoom, lat = 0, maxWidthPx = 108) {
-  return computeScaleBarByUnit(zoom, lat, maxWidthPx, "metric");
-}
-
-export function parseClientCoordinateQuery(raw) {
-  const text = String(raw || "").trim();
-  if (!text) return null;
-  const dmsRe = /^\s*(\d{1,2})\s*[°度]\s*(\d{1,2})\s*[′'分]\s*(\d{1,2}(?:\.\d+)?)\s*[″"秒]?\s*([NnSs])\s*[,，;\s]+\s*(\d{1,3})\s*[°度]\s*(\d{1,2})\s*[′'分]\s*(\d{1,2}(?:\.\d+)?)\s*[″"秒]?\s*([EeWw])\s*$/;
-  const decRe = /^\s*([+-]?\d{1,2}(?:\.\d+)?)\s*°?\s*([NnSs])?\s*[,，;\s]+\s*([+-]?\d{1,3}(?:\.\d+)?)\s*°?\s*([EeWw])?\s*$/;
-  let lat, lng;
-  const md = text.match(dmsRe);
-  if (md) {
-    lat = Number(md[1]) + Number(md[2]) / 60 + Number(md[3]) / 3600;
-    lng = Number(md[5]) + Number(md[6]) / 60 + Number(md[7]) / 3600;
-    if (md[4].toUpperCase() === "S") lat = -lat;
-    if (md[8].toUpperCase() === "W") lng = -lng;
-  } else {
-    const m = text.match(decRe);
-    if (!m) return null;
-    lat = Number(m[1]); lng = Number(m[3]);
-    if (m[2]?.toUpperCase() === "S") lat = -Math.abs(lat);
-    if (m[2]?.toUpperCase() === "N") lat = Math.abs(lat);
-    if (m[4]?.toUpperCase() === "W") lng = -Math.abs(lng);
-    if (m[4]?.toUpperCase() === "E") lng = Math.abs(lng);
-  }
-  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
-  return {
-    source: "coordinates",
-    name: `坐标 ${formatDmsCoord(lat, lng)}`,
-    city: "经纬度直达",
-    region: "全球坐标",
-    kind: "coordinate",
-    lat: Number(lat.toFixed(6)),
-    lng: Number(lng.toFixed(6)),
-  };
-}
-
-export function computeGeodesicPathDistanceKm(points = [], haversineFn = null) {
-  if (!Array.isArray(points) || points.length < 2) return 0;
-  const dist = typeof haversineFn === "function"
-    ? haversineFn
-    : (lat1, lng1, lat2, lng2) => {
-        const r = Math.PI / 180;
-        const dLat = (lat2 - lat1) * r, dLng = (lng2 - lng1) * r;
-        const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * r) * Math.cos(lat2 * r) * Math.sin(dLng / 2) ** 2;
-        return 6371.0 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
-      };
-  let total = 0;
-  for (let i = 1; i < points.length; i += 1) total += dist(points[i - 1].lat, points[i - 1].lng, points[i].lat, points[i].lng);
-  return total;
-}
+import { computeCameraAltitudeMeters, parseClientCoordinateQuery } from "./earth-hud-metrics.js";
+export * from "./earth-hud-metrics.js";
 
 function readRecentSearches() {
   try {
@@ -125,10 +52,7 @@ function readRecentSearches() {
 
 function saveRecentSearch(item) {
   if (!item?.name || !Number.isFinite(Number(item.lat)) || !Number.isFinite(Number(item.lng))) return;
-  const next = [
-    { name: item.name, city: item.city || "", region: item.region || "", kind: item.kind || "landmark", lat: Number(item.lat), lng: Number(item.lng) },
-    ...readRecentSearches().filter((x) => x.name !== item.name),
-  ].slice(0, 5);
+  const next = distinctSearchResults([item, ...readRecentSearches()], 5);
   safeStorageSet(RECENT_SEARCH_KEY, JSON.stringify(next));
 }
 
@@ -200,6 +124,53 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
 
   let searchTimer = null, lastSearchToken = 0, lastResults = [];
   let activeCardItem = null;
+  let owner = callbacks.store?.target;
+  const cancelSearch = () => {
+    clearTimeout(searchTimer);
+    ++lastSearchToken;
+    lastResults = [];
+    dropdown.hidden = true;
+    dropdown.innerHTML = "";
+  };
+  const closeCard = () => {
+    closeQuickChat(knowledgeCard.querySelector("#ge-kc-quick-chat-slot"));
+    activeCardItem = null;
+    knowledgeCard.hidden = true;
+    knowledgeCard.innerHTML = "";
+    wikiSlotEl = kcHeroSlotEl = null;
+    callbacks.onClearSearchPin?.();
+  };
+  const resetSearch = () => {
+    cancelSearch();
+    closeCard();
+    searchInput.value = "";
+    clearSearchBtn.hidden = true;
+  };
+  if (callbacks.store?.subscribe) cleanups.push(callbacks.store.subscribe(() => {
+    if (owner !== callbacks.store.target) {
+      owner = callbacks.store.target;
+      resetSearch();
+    }
+  }));
+
+  const selectResult = item => {
+    cancelSearch();
+    searchInput.value = item.name || "";
+    clearSearchBtn.hidden = !searchInput.value;
+    saveRecentSearch(item);
+    callbacks.onSelectSearchResult?.(item);
+  };
+  on(dropdown, "click", event => {
+    const button = event.target.closest("button");
+    if (!button || !dropdown.contains(button)) return;
+    if (button.id === "btn-ge-dropdown-lucky") {
+      cancelSearch();
+      callbacks.onFeelingLucky?.();
+    } else {
+      const item = lastResults[Number(button.dataset.result)];
+      if (item) selectResult(item);
+    }
+  });
 
   const appendLuckyFooter = () => {
     const luckyBtn = mk("button", "mc-ge-search-lucky");
@@ -208,7 +179,6 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
       mkIco("span", "mc-ge-search-item-ico", "dice"),
       mk("span", "mc-ge-search-lucky-text", "手气不错 · 随机飞往世界奇观"),
     );
-    on(luckyBtn, "click", () => { dropdown.hidden = true; callbacks.onFeelingLucky?.(); });
     dropdown.appendChild(luckyBtn);
   };
 
@@ -216,26 +186,20 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     lastResults = items;
     dropdown.innerHTML = "";
     if (heading && items.length) dropdown.appendChild(mk("div", "mc-ge-search-group-hdr", heading));
-    for (const item of items.slice(0, 7)) {
+    for (const [index, item] of items.slice(0, 7).entries()) {
       const row = mk("button", "mc-ge-search-item");
       row.type = "button";
       const icon = mkIco("span", "mc-ge-search-item-ico", KIND_ICONS[item.kind] || "pin");
       const meta = mk("span", "mc-ge-search-item-meta");
       const title = mk("strong", "mc-ge-search-item-title", item.name || "未知地点");
-      const subParts = [item.city, item.region].filter(Boolean);
+      const subParts = [item.city, item.address || item.region || item.region_name || item.display_name].filter(Boolean);
       const sub = mk("span", "mc-ge-search-item-sub", subParts.join(" · ") || "全球坐标");
       meta.append(title, sub);
       row.append(icon, meta);
       if (Number.isFinite(item.distance_km)) {
         row.appendChild(mk("span", "mc-ge-search-item-dist", formatDistanceByUnit(item.distance_km, unitSystem)));
       }
-      on(row, "click", () => {
-        dropdown.hidden = true;
-        searchInput.value = item.name || "";
-        clearSearchBtn.hidden = !searchInput.value;
-        saveRecentSearch(item);
-        callbacks.onSelectSearchResult?.(item);
-      });
+      row.dataset.result = String(index);
       dropdown.appendChild(row);
     }
     appendLuckyFooter();
@@ -267,6 +231,7 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
 
   const searchImeGuard = createImeGuard(searchInput);
   on(searchInput, "compositionend", () => {
+    cancelSearch();
     const val = searchInput.value;
     clearSearchBtn.hidden = !val;
     if (val.trim()) { clearTimeout(searchTimer); searchTimer = setTimeout(() => runSearch(val), 180); }
@@ -275,8 +240,9 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     if (!searchInput.value.trim()) renderDropdown(readRecentSearches(), { heading: "近期搜索" });
   });
   on(searchInput, "input", (ev) => {
+    cancelSearch();
+    if (activeCardItem) closeCard();
     if (searchImeGuard.isComposing() || ev?.isComposing || ev?.keyCode === 229) return;
-    clearTimeout(searchTimer);
     const val = searchInput.value;
     const q = val.trim();
     clearSearchBtn.hidden = !val;
@@ -291,31 +257,28 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     if (ev.key === "Enter") {
       ev.preventDefault();
       if (!dropdown.hidden && lastResults.length) {
-        dropdown.hidden = true;
-        saveRecentSearch(lastResults[0]);
-        callbacks.onSelectSearchResult?.(lastResults[0]);
+        selectResult(lastResults[0]);
       } else {
         runSearch(searchInput.value);
       }
     } else if (ev.key === "Escape") {
-      dropdown.hidden = true; searchInput.blur();
+      cancelSearch(); searchInput.blur();
     }
   });
-  on(clearSearchBtn, "click", () => {
-    searchInput.value = ""; clearSearchBtn.hidden = true;
-    dropdown.hidden = true; knowledgeCard.hidden = true;
-    callbacks.onClearSearchPin?.();
-  });
+  on(clearSearchBtn, "click", resetSearch);
   on(document, "click", (ev) => {
-    if (!searchShell.contains(ev.target)) dropdown.hidden = true;
+    if (!searchShell.contains(ev.target) && (searchTimer || !dropdown.hidden)) cancelSearch();
   });
 
   let wikiSlotEl = null;
   let kcHeroSlotEl = null;
 
   const showKnowledgeCard = (item, extra = {}) => {
-    if (!item) { activeCardItem = null; knowledgeCard.hidden = true; return; }
+    closeQuickChat(knowledgeCard.querySelector("#ge-kc-quick-chat-slot"));
+    if (!item) { closeCard(); return; }
+    cancelSearch();
     activeCardItem = item;
+    knowledgeCard.scrollTop = 0;
     knowledgeCard.innerHTML = "";
 
     kcHeroSlotEl = mk("div", "mc-ge-kc-hero-slot");
@@ -329,8 +292,8 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     titleBox.append(h4, sub);
     const closeBtn = mk("button", "mc-ge-kc-close", "✕");
     closeBtn.type = "button"; closeBtn.setAttribute("aria-label", "关闭地点知识卡片");
-    on(closeBtn, "click", () => { activeCardItem = null; knowledgeCard.hidden = true; callbacks.onClearSearchPin?.(); });
-    head.append(titleBox, closeBtn);
+    closeBtn.addEventListener("click", closeCard);
+    head.append(titleBox);
 
     wikiSlotEl = mk("div", "mc-ge-kc-wiki");
     if (extra.blurb) {
@@ -349,29 +312,48 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     }
 
     const actions = mk("div", "mc-ge-kc-actions");
-    const btnInvite = mkIco("button", "mc-ge-kc-btn is-primary", "plane", "邀伙伴去这里");
-    btnInvite.type = "button"; on(btnInvite, "click", () => callbacks.onInviteToPlace?.(item));
+    const place = createSearchPlaceActions(item, callbacks, () => closeBtn.isConnected && !knowledgeCard.hidden);
+    const btnInvite = mkIco("button", "mc-ge-kc-btn is-primary", "footprints", "邀伙伴去这里");
+    btnInvite.type = "button";
     const btnStreetView = mkIco("button", "mc-ge-kc-btn is-sv", "walk", "360° 街景");
     btnStreetView.type = "button"; btnStreetView.id = "btn-ge-kc-streetview";
-    on(btnStreetView, "click", () => callbacks.onOpenStreetViewAt?.(item));
+    btnStreetView.addEventListener("click", () => callbacks.onOpenStreetViewAt?.(place.saved || item));
     const btnBookmark = mkIco("button", "mc-ge-kc-btn", "pin", "收藏地标");
-    btnBookmark.type = "button"; on(btnBookmark, "click", () => callbacks.onSaveLandmark?.(item));
+    btnBookmark.type = "button";
+    const syncBookmark = () => {
+      if (!place.saved) return;
+      btnBookmark.disabled = true;
+      btnBookmark.innerHTML = mcIconLabel("pin", "已收藏");
+    };
+    const act = async action => {
+      btnInvite.disabled = btnBookmark.disabled = true;
+      try { return await place.run(action); }
+      finally {
+        btnInvite.disabled = btnBookmark.disabled = false;
+        syncBookmark();
+      }
+    };
+    syncBookmark();
+    btnInvite.addEventListener("click", () => act("invite"));
+    btnBookmark.addEventListener("click", () => act("save"));
     const btnMeasure = mkIco("button", "mc-ge-kc-btn", "ruler", "测距");
-    btnMeasure.type = "button"; on(btnMeasure, "click", () => callbacks.onMeasureToPlace?.(item));
+    btnMeasure.type = "button"; btnMeasure.addEventListener("click", () => callbacks.onMeasureToPlace?.(item));
     const btnKcHelp = mk("button", "mc-ge-kc-btn is-help", "? 使用说明");
     btnKcHelp.type = "button"; btnKcHelp.id = "btn-ge-kc-help";
-    on(btnKcHelp, "click", () => openSearchGuideModal({ context: "search_result_card" }));
-    actions.append(btnInvite, btnStreetView, btnBookmark, btnMeasure, btnKcHelp);
-    knowledgeCard.append(kcHeroSlotEl, head, wikiSlotEl, metrics, actions);
-    attachKnowledgeCardSynergyActions(knowledgeCard, actions, item, {
-      onManageWishlist: callbacks.onManageWishlist, onOpenQuickChat: callbacks.onOpenQuickChat,
+    btnKcHelp.addEventListener("click", () => openSearchGuideModal({ context: "search_result_card" }));
+    if (!place.enabled) actions.append(btnStreetView, btnMeasure, btnKcHelp);
+    else actions.append(btnInvite, btnStreetView, btnBookmark, btnMeasure, btnKcHelp);
+    knowledgeCard.append(closeBtn, kcHeroSlotEl, head, wikiSlotEl, metrics, actions);
+    attachKnowledgeCardSynergyActions(knowledgeCard, actions, place.saved || item, {
+      onManageWishlist: place.enabled && callbacks.onManageWishlist ? (_, action) => act(action) : null,
+      onOpenQuickChat: callbacks.onOpenQuickChat,
       apiClient: callbacks.apiClient, store: callbacks.store, onToast: callbacks.onToast,
     });
     knowledgeCard.hidden = false;
   };
 
   const updateKnowledgeCardWiki = (item, wiki, resolvedPhotoUrl = "") => {
-    if (!activeCardItem || !item || activeCardItem.name !== item.name || !wikiSlotEl) return;
+    if (!item || activeCardItem !== item || !wikiSlotEl) return;
     if (resolvedPhotoUrl && kcHeroSlotEl) {
       kcHeroSlotEl.innerHTML = "";
       const frame = mk("button", "mc-ge-kc-ambient-btn");
@@ -385,7 +367,7 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
       img.className = "mc-ge-ambient-img"; img.src = resolvedPhotoUrl; img.alt = wiki?.title || item.name || "地标实景";
       const badge = mkIco("span", "mc-ge-kc-hero-badge", "search", "维基影像");
       frame.append(bg, img, badge);
-      on(frame, "click", () => openPhotoLightbox(worldLayer, {
+      frame.addEventListener("click", () => openPhotoLightbox(worldLayer, {
         src: resolvedPhotoUrl,
         title: wiki?.title || item.name || "",
         attribution: "Wikipedia / Wikimedia Commons (CC-BY-SA-4.0)",
@@ -453,7 +435,7 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   const spClose = mk("button", "mc-ge-sp-close", "✕");
   spClose.type = "button";
   spClose.setAttribute("aria-label", "关闭独立全屏地址弹窗");
-  on(spClose, "click", () => { standalonePopover.hidden = true; });
+  on(spClose, "click", () => { standalonePopover.hidden = true; btnPopout.focus(); });
   spHead.appendChild(spClose);
 
   const spUrlRow = mk("div", "mc-ge-sp-url-row");
@@ -516,25 +498,32 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   };
   if (isExpanded) setExpanded(true);
 
-  const openStandalonePopover = (url, meta = {}) => {
+  const openStandalonePopover = url => {
     spUrlInput.value = url;
     spDirectLink.href = url;
-    spHint.textContent =
-      meta?.reason === "remote" || meta?.reason === "mobile"
-        ? "已启用页内沉浸满屏；当前为远程/移动端访问，可一键复制此可达地址在浏览器独立打开。"
-        : "当前已自动展开沉浸满屏；如浏览器拦截弹窗，请一键复制链接到新标签页打开。";
+    spHint.textContent = "浏览器未打开新标签。可复制此地址，或直接打开链接。";
     standalonePopover.hidden = false;
+    spCopyBtn.focus();
     spCopyBtn.innerHTML = mcIconLabel("clipboard", "复制链接");
     spCopyBtn.classList.remove("is-copied");
   };
 
+  function checkAddress() {
+    if (spUrlInput.value && spUrlInput.value === callbacks.getStandaloneUrl?.()) return true;
+    spUrlInput.value = "";
+    spDirectLink.removeAttribute("href");
+    standalonePopover.hidden = true;
+    return false;
+  }
+  on(spDirectLink, "click", event => { if (!checkAddress()) event.preventDefault(); });
   on(spCopyBtn, "click", async () => {
-    const url = spUrlInput.value || callbacks.getStandaloneUrl?.() || "";
+    if (!checkAddress()) return;
+    const url = spUrlInput.value;
     const ok = await copyTextSafe(url, spUrlInput);
     if (ok) {
       spCopyBtn.textContent = "✓ 已复制";
       spCopyBtn.classList.add("is-copied");
-      callbacks.onToast?.(`已复制独立全屏链接：${url}`);
+      callbacks.onToast?.("已复制独立地图链接。");
       setTimeout(() => {
         spCopyBtn.innerHTML = mcIconLabel("clipboard", "复制链接");
         spCopyBtn.classList.remove("is-copied");
@@ -589,8 +578,9 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
         setExpanded(flag);
         setTheaterFullscreen(flag);
       },
-      onShowPopover: (targetUrl, meta) => {
-        openStandalonePopover(targetUrl, meta);
+      onShowPopover: targetUrl => {
+        if (targetUrl !== callbacks.getStandaloneUrl?.()) return;
+        openStandalonePopover(targetUrl);
         btnPopout.classList.add("is-highlighted");
       },
       onToast: (m, t) => callbacks.onToast?.(m, t),
@@ -782,7 +772,12 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   const pitchSlider = document.createElement("input");
   pitchSlider.type = "range"; pitchSlider.min = "0"; pitchSlider.max = "80"; pitchSlider.value = "56";
   pitchSlider.className = "mc-ge-cp-slider"; pitchSlider.id = "ge-slider-pitch";
-  on(pitchSlider, "input", () => { map.jumpTo?.({ pitch: Number(pitchSlider.value) }); });
+  on(pitchSlider, "input", () => {
+    callbacks.onManualCameraStart?.();
+    const p = Number(pitchSlider.value);
+    pitchLbl.textContent = `倾斜 ${Math.round(p)}°`;
+    map.jumpTo?.({ pitch: p });
+  });
   pitchRow.append(pitchLbl, pitchSlider);
 
   const bearRow = mk("label", "mc-ge-cp-row");
@@ -790,7 +785,12 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   const bearSlider = document.createElement("input");
   bearSlider.type = "range"; bearSlider.min = "0"; bearSlider.max = "359"; bearSlider.value = "0";
   bearSlider.className = "mc-ge-cp-slider"; bearSlider.id = "ge-slider-bearing";
-  on(bearSlider, "input", () => { map.jumpTo?.({ bearing: Number(bearSlider.value) }); });
+  on(bearSlider, "input", () => {
+    callbacks.onManualCameraStart?.();
+    const b = Number(bearSlider.value);
+    bearLbl.textContent = `方向 ${Math.round(b)}°`;
+    map.jumpTo?.({ bearing: b });
+  });
   bearRow.append(bearLbl, bearSlider);
 
   const cpTip = mk("div", "mc-ge-cp-tip", "技巧：按住 Shift+左键或右键自由倾斜 · 双击罗盘回正北方");
@@ -837,12 +837,28 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     compassPopover.style.top = `${pos.top}px`;
   };
   on(window, "resize", positionCompassPopover, { passive: true });
+  const syncCompassSliders = () => {
+    const p = Math.round(Math.max(0, Math.min(80, Number(map.getPitch?.() ?? 0))));
+    const b = ((Math.round(Number(map.getBearing?.() ?? 0)) % 360) + 360) % 360;
+    pitchSlider.value = String(p);
+    pitchLbl.textContent = `倾斜 ${p}°`;
+    bearSlider.value = String(b);
+    bearLbl.textContent = `方向 ${b}°`;
+  };
   cleanups.push(bindCompassDialInteraction(compassDial, map, {
+    onManualStart: () => callbacks.onManualCameraStart?.(),
     onSingleClick: () => {
       compassPopover.hidden = !compassPopover.hidden;
-      if (!compassPopover.hidden) positionCompassPopover();
+      if (!compassPopover.hidden) {
+        syncCompassSliders();
+        positionCompassPopover();
+      }
     },
-    onDoubleClick: () => { compassPopover.hidden = true; callbacks.onResetNorth?.(); },
+    onDoubleClick: () => {
+      callbacks.onManualCameraStart?.();
+      compassPopover.hidden = true;
+      callbacks.onResetNorth?.();
+    },
   }));
 
   const zoomPill = mk("div", "mc-ge-zoom-pill");
@@ -891,7 +907,10 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   on(scaleWrap, "click", () => {
     unitSystem = unitSystem === "metric" ? "imperial" : "metric";
     safeStorageSet(UNIT_SYS_KEY, unitSystem);
-    updateTelemetry();
+    updateTelemetry(false);
+    if (lastMeasure) refreshMeasureLabels(lastMeasure);
+    if (lastPill) updateMeasureCursorPill(lastPill);
+    elevProfileHandle?.setUnits?.(unitSystem);
     callbacks.onToast?.(unitSystem === "metric" ? "已切换为公制单位（公里 / 米 / 平方公里）" : "已切换为英制单位（英里 / 英尺 / 平方英里）");
   });
   on(dmsEl, "click", () => {
@@ -953,23 +972,13 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   cleanups.push(streamCtrl.cleanup);
   const updateStreamProgress = streamCtrl.update;
 
-  const queryElevationSafe = (lat, lng) => {
-    try {
-      if (typeof map.queryTerrainElevation === "function") {
-        const val = map.queryTerrainElevation([lng, lat], { exaggerated: false });
-        if (Number.isFinite(val)) return val;
-      }
-    } catch (_) {}
-    return null;
-  };
-
   const setText = (el, v) => { if (el && el.textContent !== v) el.textContent = v; };
   const syncNeedle = () => {
     if (!hudNeedle) return;
     const tf = `rotate(${(-(map.getBearing?.() ?? 0)).toFixed(1)}deg)`;
     if (tf !== lastNeedleTf) { lastNeedleTf = tf; hudNeedle.style.transform = tf; }
   };
-  const updateTelemetry = () => {
+  const updateTelemetry = (query = true) => {
     const center = map.getCenter?.() || { lat: 0, lng: 0 };
     const z = map.getZoom?.() ?? 2;
     const bearing = map.getBearing?.() ?? 0;
@@ -1005,8 +1014,7 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     setText(dmsEl, formatCoordByMode(pt.lat, pt.lng, coordFormat));
     // 拖拽缩放期跳过同步地形海拔查询，避免每帧卡顿；停止后在 moveend 精确刷新
     if (!isMapMoving) {
-      const eVal = queryElevationSafe(pt.lat, pt.lng);
-      if (Number.isFinite(eVal)) lastElevM = eVal;
+      if (query) lastElevM = sampleElevationMeters(map, pt.lng, pt.lat);
       setText(elevEl, formatElevationByUnit(lastElevM, unitSystem));
     }
   };
@@ -1025,7 +1033,12 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     });
   };
 
-  const onMapMoveStart = () => { isMapMoving = true; };
+  const onMapMoveStart = () => {
+    isMapMoving = true;
+    lastCursor = null;
+    lastElevM = null;
+    setText(elevEl, formatElevationByUnit(null));
+  };
   const onMapMoveEnd = () => { isMapMoving = false; scheduleTelemetry(); };
 
   const flushMouseMove = () => {
@@ -1043,11 +1056,8 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     if (!isMapMoving) {
       if (now - lastElevQueryTs >= 120) {
         lastElevQueryTs = now;
-        const eVal = queryElevationSafe(lastCursor.lat, lastCursor.lng);
-        if (Number.isFinite(eVal)) {
-          lastElevM = eVal;
-          setText(elevEl, formatElevationByUnit(eVal, unitSystem));
-        }
+        lastElevM = sampleElevationMeters(map, lastCursor.lng, lastCursor.lat);
+        setText(elevEl, formatElevationByUnit(lastElevM, unitSystem));
       }
     }
     callbacks.onCursorMove?.(ev);
@@ -1086,6 +1096,7 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     document.getElementById("btn-layer-vector3d")?.classList.toggle("is-active", !offlineActive && layerMode === "vector3d");
     btnTopNight?.classList.toggle("is-active", !offlineActive && layerMode === "night");
 
+    if (!standalonePopover.hidden) checkAddress();
     const activeVisualMode = offlineActive ? "offline" : layerMode;
     for (const [k, b] of modeBtns.entries()) b.classList.toggle("is-active", k === activeVisualMode);
     for (const [k, b] of presetBtns.entries()) b.classList.toggle("is-active", k === detailPreset);
@@ -1114,11 +1125,11 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     solarToggleBtn.classList.toggle("is-bright", !realDayNight);
   };
 
-  let elevProfileHandle = null;
-  const updateMeasureState = ({ active = false, points = [], totalKm = 0, perimeterKm = 0, areaKm2 = 0, elevationSamples = [] } = {}) => {
+  let elevProfileHandle = null, lastMeasure = null, lastPill = null;
+  const refreshMeasureLabels = ({ active = false, points = [], totalKm = 0, perimeterKm = 0, areaKm2 = 0 }) => {
     btnMeasure.classList.toggle("is-active", active);
     measureBanner.hidden = !active && points.length === 0;
-    if (!active) cursorMeasurePill.hidden = true;
+    if (!active) { lastPill = null; cursorMeasurePill.hidden = true; }
     const msg =
       points.length === 0 ? "点击地球添加测距点（≥3 点自动计算闭合面积与周长）"
       : points.length === 1 ? "已定起点，移动光标查看实时段距并继续点选"
@@ -1126,6 +1137,11 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
         ? `折线 ${formatDistanceByUnit(totalKm, unitSystem)} · 周长 ${formatDistanceByUnit(perimeterKm, unitSystem)} · 面积 ${formatAreaByUnit(areaKm2, unitSystem)}`
         : `总测距：${formatDistanceByUnit(totalKm, unitSystem)}（${points.length} 点）`;
     measureText.innerHTML = mcIconLabel("ruler", msg);
+  };
+  const updateMeasureState = (state = {}) => {
+    const { points = [], totalKm = 0, elevationSamples = [] } = state;
+    lastMeasure = state;
+    refreshMeasureLabels(state);
 
     elevProfileHandle?.destroy?.();
     elevProfileHandle = points.length >= 2
@@ -1134,7 +1150,9 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     if (!elevProfileHandle) { measureProfileWrap.innerHTML = ""; measureProfileWrap.hidden = true; }
   };
 
-  const updateMeasureCursorPill = ({ visible = false, x = 0, y = 0, segKm = 0 } = {}) => {
+  const updateMeasureCursorPill = (pill = {}) => {
+    const { visible = false, x = 0, y = 0, segKm = 0 } = pill;
+    lastPill = pill;
     if (!visible || segKm <= 0) { cursorMeasurePill.hidden = true; return; }
     cursorMeasurePill.textContent = `当前段: ${formatDistanceByUnit(segKm, unitSystem)}`;
     cursorMeasurePill.style.left = `${Math.round(x + 14)}px`;
@@ -1158,9 +1176,11 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     updateStreamProgress,
     toggleBaseMapPopover,
     setExpanded,
+    cancelSearch,
     destroy() {
+      searchShell.dispatchEvent?.(new Event("mc-search-detach", { bubbles: true }));
       elevProfileHandle?.destroy?.();
-      clearTimeout(searchTimer);
+      resetSearch();
       closeUserGpsReconnectPopover();
       document.getElementById("ge-gps-status-pill")?.remove?.();
       worldLayer.classList.remove("has-ge-hud");

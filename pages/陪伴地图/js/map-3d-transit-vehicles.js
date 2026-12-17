@@ -12,8 +12,10 @@ import {
   computeZoomAdaptivePeakCap, haversineKmFast, lngLatToMercator01, normalizeRouteLineMode, shiftMercatorMatrixRTE,
 } from "./map-3d-arcs-layer.js";
 import {
-  computeGroundPolylineVehiclePose, isGroundTransitMode, normalizeWaypointsLngLat, syncGroundTransitSplitSources,
+  activeRoute, ownerVehicle, computeGroundPolylineVehiclePose,
+  isGroundTransitMode, normalizeWaypointsLngLat, syncGroundTransitSplitSources,
 } from "./route-geometry.js";
+
 
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
@@ -158,51 +160,22 @@ export function computeVehicleArcPose(
 export function extractActiveTransitVehicles(state, arcs = []) {
   if (!state || state.showTrails === false) return [];
   const vehicles = [];
-  const placeMap = new Map((Array.isArray(state.places) ? state.places : []).map((p) => [p.place_id, p]));
-  const tr = state.scene_snapshot?.transit;
-
-  if (tr && typeof tr === "object") {
-    const rawProg = Number(tr.progress);
-    const active = tr.active !== false && (!Number.isFinite(rawProg) || rawProg < 0.999);
-    let waypointsLngLat = normalizeWaypointsLngLat(tr.waypoints);
-    if (waypointsLngLat.length < 2) {
-      const mEdge = (Array.isArray(state.edges) ? state.edges : []).find((e) => (tr.edge_id && e.edge_id === tr.edge_id) || (e.from_place_id === tr.from_place_id && e.to_place_id === tr.to_place_id));
-      waypointsLngLat = normalizeWaypointsLngLat(mEdge?.waypoints);
-    }
-    let fromLat = NaN, fromLng = NaN, toLat = NaN, toLng = NaN;
-    if (waypointsLngLat.length >= 2) { [fromLng, fromLat] = waypointsLngLat[0]; [toLng, toLat] = waypointsLngLat[waypointsLngLat.length - 1]; }
-    else { const a = placeMap.get(tr.from_place_id), b = placeMap.get(tr.to_place_id); if (a && b) [fromLat, fromLng, toLat, toLng] = [Number(a.lat), Number(a.lng), Number(b.lat), Number(b.lng)]; }
-    if (active && [fromLat, fromLng, toLat, toLng].every(Number.isFinite)) {
-      const modeStr = String(tr.mode || "walk"), kind = normalizeVehicleKind(modeStr), groundFollowing = isGroundTransitMode(modeStr) && waypointsLngLat.length >= 2;
-      vehicles.push({
-        id: `companion:${tr.edge_id || tr.to_place_id || "transit"}`, kind, mode: modeStr, fromLat, fromLng, toLat, toLng,
-        waypointsLngLat: groundFollowing ? waypointsLngLat : [], groundFollowing,
-        distanceKm: Number.isFinite(Number(tr.distance_km)) ? Number(tr.distance_km) : haversineKmFast(fromLat, fromLng, toLat, toLng),
-        progress: Number.isFinite(rawProg) ? clamp(rawProg, 0, 1) : 0.05, startedAt: tr.started_at || null, etaAt: tr.eta_at || null, active: true, isUser: false,
-        colorStart: kind === "aircraft" ? "#ffe39a" : kind === "hsr" ? "#ffd27d" : kind === "ship" ? "#8ce8ff" : "#f7c47a",
-      });
-    }
+  const tr = activeRoute(state);
+  if (tr && tr.progress !== null && tr.progress < 1) {
+    const kind = normalizeVehicleKind(tr.mode);
+    const groundFollowing = isGroundTransitMode(tr.mode) && tr.coords.length >= 2;
+    vehicles.push({
+      id: "companion:" + (tr.journey_id || tr.edge_id || tr.to_place_id || "transit"),
+      kind, mode: tr.mode, fromLat: tr.from.lat, fromLng: tr.from.lng, toLat: tr.to.lat, toLng: tr.to.lng,
+      waypointsLngLat: groundFollowing ? tr.coords : [], groundFollowing,
+      distanceKm: tr.multi ? undefined : tr.distance_km,
+      progress: tr.progress, startedAt: tr.started_at, etaAt: tr.eta_at,
+      staticProgress: tr.multi, paused: tr.paused, active: true, isUser: false,
+      colorStart: kind === "aircraft" ? "#ffe39a" : kind === "hsr" ? "#ffd27d" : kind === "ship" ? "#8ce8ff" : "#f7c47a",
+    });
   }
-  if (state.scope !== "group" && state.scope_kind !== "group") {
-    const devT = state.user_device_context?.travel || state.user_live_context?.travel || null;
-    const uArc = devT?.flight_arc || state.user_device_context?.flight_arc || state.user_live_context?.flight_arc || null;
-    const ph = String(devT?.current_phase || devT?.phase || "").trim().toLowerCase();
-    if (uArc && ["in_flight", "in_transit", "commuting", "departed", "boarding"].includes(ph)) {
-      const fLa = Number(uArc.from_lat ?? uArc.origin_lat), fLn = Number(uArc.from_lng ?? uArc.origin_lng);
-      const tLa = Number(uArc.to_lat ?? uArc.dest_lat), tLn = Number(uArc.to_lng ?? uArc.dest_lng);
-      const uProg = Number(uArc.progress ?? devT?.progress ?? 0.35);
-      if ([fLa, fLn, tLa, tLn].every(Number.isFinite) && uProg < 0.999) {
-        const mode = String(uArc.mode || devT?.mode || "flight");
-        vehicles.push({ id: "owner:active_transit", kind: normalizeVehicleKind(mode), mode, fromLat: fLa, fromLng: fLn, toLat: tLa, toLng: tLn, distanceKm: haversineKmFast(fLa, fLn, tLa, tLn), progress: clamp(uProg, 0, 1), startedAt: uArc.started_at || devT?.started_at || null, etaAt: uArc.eta_at || devT?.eta_at || null, active: true, isUser: true, colorStart: "#7ce8ff" });
-      }
-    }
-  }
-  for (const arc of Array.isArray(arcs) ? arcs : []) {
-    if (!arc?.activeTransit) continue;
-    const prog = Number(arc.progress);
-    if ((Number.isFinite(prog) && prog >= 0.999) || ![arc.fromLat, arc.fromLng, arc.toLat, arc.toLng].every(Number.isFinite)) continue;
-    vehicles.push({ id: String(arc.id || `arc_${vehicles.length}`), kind: normalizeVehicleKind(arc.mode), mode: String(arc.mode || "flight"), fromLat: Number(arc.fromLat), fromLng: Number(arc.fromLng), toLat: Number(arc.toLat), toLng: Number(arc.toLng), progress: Number.isFinite(prog) ? clamp(prog, 0, 1) : 0.5, startedAt: arc.startedAt || null, etaAt: arc.etaAt || null, active: true, isUser: Boolean(arc.isUserArc), colorStart: arc.colorStart || "#ffe39a" });
-  }
+  const owner = ownerVehicle(state);
+  if (owner) vehicles.push({ ...owner, kind: normalizeVehicleKind(owner.mode), colorStart: "#7ce8ff" });
   return vehicles;
 }
 
@@ -212,6 +185,7 @@ export function buildTransitVehiclesMesh(
 ) {
   const poses = [];
   for (const v of Array.isArray(vehicles) ? vehicles : []) {
+    if (v.mode === "walk" || v.mode === "bike") continue;
     const pose = computeVehicleArcPose(v, { nowMs, camAltM, maxArchM, sampleElevation, contrailSteps: 10 });
     if (pose) poses.push({ pose, raw: v });
   }
@@ -372,9 +346,15 @@ export function create3dTransitVehiclesLayer(id = "mc-3d-transit-vehicles", { is
     return built;
   };
 
+  const timedMotion = () => vehicles.some(v => {
+    const start = parseTsMs(v.startedAt ?? v.started_at);
+    const end = parseTsMs(v.etaAt ?? v.eta_at);
+    return !v.paused && !v.staticProgress && v.active !== false && start <= Date.now() && Date.now() < end;
+  });
+
   const scheduleIfMoving = (delayOverride = null) => {
     // ZERO 60fps idle repaint burn when no active transit is moving!
-    if (repaintTimer !== null || paused || !mapRef || !enabled || movingCount <= 0 || liteMode || prefersReduced()) return;
+    if (repaintTimer !== null || paused || !mapRef || !enabled || movingCount <= 0 || liteMode || prefersReduced() || !timedMotion()) return;
     if (typeof document !== "undefined" && document.hidden) return;
     const waitMs = Number.isFinite(Number(delayOverride)) && Number(delayOverride) > 0 ? Number(delayOverride) : stepIntervalMs;
     repaintTimer = setTimeout(() => {
@@ -383,9 +363,16 @@ export function create3dTransitVehiclesLayer(id = "mc-3d-transit-vehicles", { is
       // 缩放/拖拽/飞越期间延后重调度，杜绝交互结束瞬间永久停帧
       if (mapRef.isMoving?.()) { scheduleIfMoving(120); return; }
       rebuildMesh(Date.now());
-      if (movingCount > 0) mapRef.triggerRepaint?.();
+      mapRef.triggerRepaint?.();
     }, waitMs);
     repaintTimer?.unref?.();
+  };
+  const onVisibility = () => {
+    clearTimer();
+    if (!document.hidden && !paused && enabled && !liteMode && vehicles.length) {
+      rebuildMesh();
+      mapRef?.triggerRepaint?.();
+    }
   };
   const onMoveEndWake = () => {
     if (!paused && enabled && movingCount > 0 && !liteMode) scheduleIfMoving();
@@ -415,9 +402,16 @@ export function create3dTransitVehiclesLayer(id = "mc-3d-transit-vehicles", { is
     id, type: "custom", renderingMode: "3d",
     pause() { paused = true; clearTimer(); },
     resume() { paused = false; if (enabled && movingCount > 0 && !liteMode) { rebuildMesh(Date.now()); mapRef?.triggerRepaint?.(); } },
-    onAdd(map, gl) { mapRef = map; vbo = gl.createBuffer(); dirtyBuffer = pendingVertices.length > 0; map?.on?.("moveend", onMoveEndWake); },
+    onAdd(map, gl) {
+      mapRef = map;
+      vbo = gl.createBuffer();
+      dirtyBuffer = pendingVertices.length > 0;
+      map?.on?.("moveend", onMoveEndWake);
+      if (typeof document !== "undefined") document.addEventListener?.("visibilitychange", onVisibility);
+    },
     onRemove(_map, gl) {
       clearTimer(); mapRef?.off?.("moveend", onMoveEndWake);
+      if (typeof document !== "undefined") document.removeEventListener?.("visibilitychange", onVisibility);
       if (vbo) { try { gl.deleteBuffer(vbo); } catch (_) {} vbo = null; }
       for (const e of programs.values()) if (e?.prog) { try { gl.deleteProgram(e.prog); } catch (_) {} }
       programs.clear(); mapRef = null;
@@ -427,9 +421,10 @@ export function create3dTransitVehiclesLayer(id = "mc-3d-transit-vehicles", { is
       if ("isDarkMap" in opts) isDarkMap = Boolean(opts.isDarkMap);
       if ("liteMode" in opts) liteMode = Boolean(opts.liteMode);
       if ("enabled" in opts) enabled = Boolean(opts.enabled);
+      const hadVehicles = vehicleCount > 0;
       vehicles = Array.isArray(nextVehicles) ? nextVehicles : [];
       clearTimer(); rebuildMesh(opts.nowMs ?? Date.now());
-      if (enabled && vehicleCount > 0) mapRef?.triggerRepaint?.();
+      if (hadVehicles || enabled && vehicleCount > 0) mapRef?.triggerRepaint?.();
     },
     getStats() { return { vehicleCount, movingCount, vertexCount, enabled, mode, repaintTimerActive: repaintTimer !== null }; },
     render(gl, args) {

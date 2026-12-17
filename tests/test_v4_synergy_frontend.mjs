@@ -161,11 +161,12 @@ test("Quick Chat Composer: Mode A default sync_to_qq=false, safeStorage persiste
         sendSceneChat: async (p) => {
           sent.push(p);
           return sent.length === 1
-            ? { ok: false, status: "unavailable", message: "当前未连接角色对话通道" }
-            : { ok: true, sync_to_qq: p.sync_to_qq, synced_to_qq: p.sync_to_qq, reply_message: { name: "小星", text: "我也记得那天的海风" } };
+            ? { ok: false, request_id: p.request_id, status: "unavailable", message: "当前未连接角色对话通道" }
+            : { ok: true, request_id: p.request_id, sync_to_qq: p.sync_to_qq, synced_to_qq: p.sync_to_qq, delivered: true, delivery_status: "delivered", reply_message: { name: "小星", text: "我也记得那天的海风" } };
         },
       },
-      store: { state: { scope: "private", world: { role_id: "r1" }, scene_snapshot: { place_id: "p1" } } },
+      store: { state: { scope: "private", world: { role_id: "r1", world_id: "w1" }, scene_snapshot: { place_id: "p1" },
+        client_scope: "one", private_chat_binding: { bound: true } } },
     });
     assert.equal(ctrl.getSyncToQq(), false);
     const input = host.querySelector(".mc-qc-input");
@@ -176,6 +177,9 @@ test("Quick Chat Composer: Mode A default sync_to_qq=false, safeStorage persiste
     input.value = "你还记得吗";
     await form.dispatchEvent({ type: "submit", preventDefault() {} });
     assert.equal(sent[0].sync_to_qq, false);
+    assert.ok(sent[0].request_id);
+    assert.equal(sent[0].world_id, "w1");
+    assert.equal(input.value, "你还记得吗");
     const feed = host.querySelector(".mc-qc-feed");
     assert.ok(feed.children.some((c) => c.className.includes("is-unavailable")));
 
@@ -187,9 +191,65 @@ test("Quick Chat Composer: Mode A default sync_to_qq=false, safeStorage persiste
     await form.dispatchEvent({ type: "submit", preventDefault() {} });
     assert.equal(sent[1].sync_to_qq, true);
     assert.ok(feed.children.some((c) => c.className.includes("is-role")));
+    assert.equal(input.value, "");
+    assert.notEqual(sent[1].request_id, sent[0].request_id);
+    ctrl.destroy();
   } finally {
     globalThis.document = prevDoc;
     safeStorageRemove(QUICK_CHAT_SYNC_QQ_STORAGE_KEY);
+  }
+});
+
+test("Quick chat retires stale handlers, scopes drafts and retries only the original operation", async () => {
+  const previousDocument = globalThis.document;
+  globalThis.document = { createElement: makeFakeEl };
+  const host = makeFakeEl();
+  const target = { scope: "private", world_id: "w", role_id: "r" };
+  const store = { state: { scope: "private", world: target, scene_snapshot: { place_id: "a" } }, target };
+  const requests = [];
+  let replies = 0, applied = 0;
+  store.applyLivePatch = () => applied++;
+  const mount = id => mountInlineQuickChat(host, {
+    store, context: { landmark_id: id }, onReply: () => replies++,
+    apiClient: { sendSceneChat: payload => new Promise(resolve => requests.push({ payload, resolve })) },
+  });
+  const submit = () => host.querySelector(".mc-qc-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  const text = () => host.querySelector(".mc-qc-input");
+  let controller;
+  try {
+    controller = mount("a");
+    text().value = "甲地草稿";
+    const old = submit();
+    await submit();
+    assert.equal(requests.length, 1);
+    controller = mount("b");
+    assert.equal(text().value, "");
+    text().value = "乙地草稿";
+    await text().dispatchEvent({ type: "input" });
+    const receipt = { ok: true, request_id: requests[0].payload.request_id, active_scene: true,
+      reply_message: { text: "旧消息", place_id: "a" }, scene_snapshot: { place_id: "a" } };
+    requests[0].resolve(receipt);
+    await old;
+    assert.equal(text().value, "乙地草稿");
+    assert.equal(applied + replies, 0);
+    controller.setContext({ landmark_id: "a" });
+    assert.equal(text().value, "甲地草稿");
+    assert.equal(requests.length, 1);
+    const retry = submit();
+    assert.deepEqual(requests[1].payload, requests[0].payload);
+    requests[1].resolve({ ...receipt, deduplicated: true });
+    await retry;
+    assert.equal(applied, 0);
+    assert.equal(replies, 1);
+    assert.equal(text().value, "");
+    controller.setContext({ landmark_id: "b" });
+    assert.equal(text().value, "乙地草稿");
+    store.state = { ...store.state, scope: "group" };
+    await submit();
+    assert.equal(requests.length, 2);
+  } finally {
+    controller?.destroy();
+    globalThis.document = previousDocument;
   }
 });
 

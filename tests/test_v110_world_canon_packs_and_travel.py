@@ -232,6 +232,69 @@ async def test_choice_2a_offline_geocoder_and_hd_geo_packs_truly_wired(tmp_path:
         assert hd_geo["metadata"]["scale"] == "1:10m"
         assert len(hd_geo["features"]) == 1
         assert hd_geo["features"][0]["properties"]["NAME"] == "Austria"
+        assert svc.get_expansion_capabilities()["capabilities"]["offline_hd_vectors"]
+        version = base_geo["hd_pack"]["content_version"]
+        layer = hd_geo_dir / "ne_10m_admin_0_countries.geojson"
+        sample_hd["features"][0]["properties"]["NAME"] = "Changed"
+        layer.write_text(json.dumps(sample_hd), encoding="utf8")
+        replacement = svc.get_offline_geo(prefer_hd=True)
+        assert version != replacement["hd_pack"]["content_version"]
+        assert replacement["features"][0]["properties"]["NAME"] == "Changed"
+        layer.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf8")
+        assert not svc.get_expansion_capabilities()["capabilities"]["offline_hd_vectors"]
+        layer.write_bytes(b"broken")
+        assert not svc.get_offline_geo(prefer_hd=True)["hd_pack"]["installed"]
+    finally:
+        svc.close()
+
+
+@pytest.mark.asyncio
+async def test_geocoder_capabilities_and_multilingual_results_follow_database(tmp_path: Path) -> None:
+    svc = _make_service(tmp_path)
+    try:
+        root = svc.data_dir / "packs"
+        db = _create_mini_geocoder_db(root)
+        for indexed in (True, False):
+            if not indexed:
+                svc.geo_gateway.offline_geocoder.close()
+                conn = sqlite3.connect(db)
+                conn.execute("DROP TABLE places_fts")
+                conn.commit()
+                conn.close()
+            caps = svc.get_expansion_capabilities()["capabilities"]
+            assert caps["offline_bilingual_geocoder"]
+            assert not caps["offline_regional_routing"]
+            for query in ("Zurich", "苏黎世", "チューリッヒ", "苏黎世市"):
+                hits = await svc.geo_gateway.search_poi(query, mode="city", purpose="suggest")
+                hit = next(row for row in hits if row.get("geonameid") == 2657896)
+                assert hit["name"] == "苏黎世" and hit["matched_alias"] == query.removesuffix("市")
+                assert hit["timezone"] == "Europe/Zurich" and hit["timezone_known"]
+        svc.geo_gateway.offline_geocoder.close()
+        db.write_bytes(b"broken")
+        assert not svc.geo_gateway.offline_geocoder.is_available()
+        assert not svc.get_expansion_capabilities()["capabilities"]["offline_bilingual_geocoder"]
+        assert not await svc.geo_gateway.search_poi("チューリッヒ", mode="city", purpose="suggest")
+    finally:
+        svc.close()
+
+
+def test_capabilities_and_zoom_depend_on_real_layers(tmp_path: Path, monkeypatch) -> None:
+    svc = _make_service(tmp_path)
+    try:
+        packs = [{"pack_id": "image", "kind": "mbtiles", "status": "ready", "is_vector": False,
+                  "max_zoom": 16, "min_zoom": 0, "tile_count": 1}]
+        monkeypatch.setattr(svc.offline_packs, "list_installed_packs", lambda: packs)
+        monkeypatch.setattr(svc.offline_packs, "list_status", lambda: {"packs": packs})
+        caps = svc.get_expansion_capabilities()["capabilities"]
+        assert not caps["offline_geo_hd_terrain"] and not caps["pmtiles_v3_streaming"]
+        style = svc.offline_packs.build_offline_maplibre_style()
+        assert style["metadata"]["mc_max_zoom"] >= 16
+        packs[0].update(max_zoom=0, has_dem=True, dem_min_zoom=0, dem_max_zoom=0, dem_tile_count=1)
+        style = svc.offline_packs.build_offline_maplibre_style()
+        assert style["sources"]["offline-pack-0"]["maxzoom"] == 0
+        dem = style["sources"]["world-terrain-dem"]
+        assert dem["minzoom"] == dem["maxzoom"] == 0
+        assert svc.get_expansion_capabilities()["capabilities"]["offline_geo_hd_terrain"]
     finally:
         svc.close()
 
@@ -313,6 +376,86 @@ async def test_standalone_astrbot_native_persona_and_mobile_ark_fallback(tmp_pat
 # =====================================================================
 # 3. Item 4: Home = 南京市 vs Traveling in 成都 + Android WS + Hygiene
 # =====================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["manual", "tick"])
+async def test_private_arrival_checks_original_window_across_restart(tmp_path: Path, finish: str) -> None:
+    from dataclasses import replace
+    from memory_fixture import private_target
+
+    events = []
+    for case in ("private", "group", "revoked", "rebound", "old", "changed_grant"):
+        path = tmp_path / case
+        svc = _make_service(path, {"enable_companion_bridge": True})
+        try:
+            rid, world, _, place = svc.resolve_active_context()
+            target = next(p for p in svc.storage.list_places(world.world_id) if p.place_id != place.place_id)
+            svc.attach_hooks(memory_target_fn=private_target("one"))
+            await svc.start_travel({"to_place_id": target.place_id, "scope": "group" if case == "group" else "private"})
+            presence = svc.storage.get_presence(rid)
+            transit = dict(presence.transit)
+            assert transit.get("journey_id")
+            if case == "old":
+                transit.pop("journey_id")
+            if finish == "tick":
+                transit["eta_at"] = "2001-01-01T00:00:00+00:00"
+            svc.storage.upsert_presence(replace(presence, transit=transit))
+            svc.close()
+            svc = _make_service(path, {
+                "scene_auto_generate": True, "auto_photo_on_arrival": True, "enable_companion_bridge": True,
+            })
+            window = private_target("two" if case == "rebound" else "one")(role_id=rid)
+            if case == "revoked":
+                window = {}
+            if case == "changed_grant":
+                window["authorization_version"] = "changed"
+            svc.attach_hooks(
+                memory_target_fn=lambda **kw: window,
+                memory_capsule_emitter=lambda **kw: events.append(("memory", kw)) or {"emitted": True, "memory_id": "saved"},
+                scene_auto_art_trigger_fn=lambda **kw: events.append(("image", kw)) or {"triggered": True},
+                autonomous_photo_moment_fn=lambda **kw: events.append(("share", kw)) or {"ok": True},
+            )
+            events.clear()
+            if finish == "tick":
+                await svc.tick()
+            else:
+                await svc.arrive_travel({})
+            final = svc.storage.get_presence(rid)
+            assert final.current_place_id == target.place_id and not final.transit, case
+            if case != "private":
+                assert events == [], case
+                continue
+            log_id = next(data["extra_meta"]["arrival_log_id"] for kind, data in events if kind == "memory")
+            assert any(kind == "image" and data["arrival_log_id"] == log_id for kind, data in events)
+            saved = svc.journey_receipts.resolve(log_id, rid, world.world_id, target.place_id)
+            assert saved["memory_id"] == "saved"
+            first = saved["journey_id"]
+            for stop in (place, target):
+                await svc.start_travel({"to_place_id": stop.place_id})
+                await svc.arrive_travel({})
+            next_log = [data["extra_meta"]["arrival_log_id"] for kind, data in events if kind == "memory"][-1]
+            assert log_id != next_log
+            svc.close()
+            svc = _make_service(path, {"enable_companion_bridge": True})
+            svc.attach_hooks(memory_target_fn=private_target("one"))
+            assert svc.journey_receipts.arrival_log(first, rid, world.world_id, target.place_id) == log_id
+            updates = []
+            svc.attach_hooks(memory_updater=lambda **kw: updates.append(kw) or {"updated": True})
+            photo = dict(log_id=log_id, role_id=rid, world_id=world.world_id, place=target, art_key="photo",
+                         cache_key="cache", photo_url="./api/photos/image/photo", album_entry_id="entry")
+            with patch("core.services.presence_travel.time", SimpleNamespace(monotonic=lambda: 89.0)):
+                assert await svc.attach_arrival_photo(**photo) == "updated"
+            with patch("core.services.presence_travel.time", SimpleNamespace(monotonic=lambda: 91.0)):
+                assert await svc.attach_arrival_photo(**photo) == "updated"
+            assert len(updates) == 1 and "content" not in updates[0] and "title" not in updates[0]
+            assert updates[0]["extra_meta"]["arrival_log_id"] == log_id
+            assert not svc.journey_receipts.resolve(next_log, rid, world.world_id, target.place_id)["art_key"]
+            assert await svc.attach_arrival_photo(**{**photo, "place": place}) == "unavailable"
+            assert await svc.attach_arrival_photo(**{**photo, "art_key": "another"}) == "already_linked"
+            assert len(updates) == 1
+        finally:
+            svc.close()
 
 
 def test_home_base_vs_traveling_away_stale_travel_and_return_home(tmp_path: Path) -> None:
@@ -485,6 +628,11 @@ def test_android_ws_push_mobile_event_forwarding(tmp_path: Path) -> None:
         bridge._host_api = _FakeHost()
         svc.attach_hooks(mobile_event_pusher=bridge.push_mobile_event)
 
+        svc._schedule_broadcast("photo_pinned", {"pin_id": "disabled", "scope_user_id": "fixture-owner"})
+        assert not pushed
+        svc.config["enable_companion_bridge"] = True
+        svc._schedule_broadcast("photo_pinned", {"pin_id": "unknown"})
+        assert not pushed
         svc._schedule_broadcast("indoor_layout_updated", {"space_id": "indoor:1", "scope_user_id": "1538054427"})
         svc._schedule_broadcast("photo_pinned", {"pin_id": "pin_1", "scope_user_id": "1538054427"})
         svc._schedule_broadcast("unrelated_ping", {"ok": True})
@@ -500,14 +648,20 @@ def test_hygiene_no_legacy_tools_version_parity_and_startools_no_repo_pollution(
     # 1. Version parity across metadata.yaml, pyproject.toml, main.py, proxy_config.py, index.html
     meta = yaml.safe_load((PLUGIN_ROOT / "metadata.yaml").read_text(encoding="utf-8"))
     ver = str(meta["version"])
-    assert ver == "1.1.0"
+    assert re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", ver)
+    assert tuple(map(int, ver.split("."))) >= (1, 1, 0)
     assert f'version = "{ver}"' in (PLUGIN_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert map_main.PLUGIN_VERSION == ver
     assert ver in DEFAULT_USER_AGENT
     html = (PLUGIN_ROOT / "pages" / "陪伴地图" / "index.html").read_text(encoding="utf-8")
     assert f'<meta name="mc-asset-version" content="{ver}" />' in html
-    assert "?v=1.0.0" not in html
     assert f"?v={ver}" in html
+    page = PLUGIN_ROOT / "pages" / "陪伴地图"
+    for file in page.rglob("*"):
+        if file.suffix not in {".html", ".js", ".css", ".mjs"} or "vendor" in file.parts:
+            continue
+        versions = re.findall(r"\?v=([0-9]+\.[0-9]+\.[0-9]+)", file.read_text(encoding="utf-8"))
+        assert all(value == ver for value in versions), file.relative_to(page)
 
     # 2. Zero deleted legacy tool names in TOPIC_GUIDES & SKILL.md
     legacy_deleted = (
@@ -548,3 +702,21 @@ def test_hygiene_no_legacy_tools_version_parity_and_startools_no_repo_pollution(
             os.environ.pop("MAP_COMPANION_DATA_DIR", None)
             p2 = map_main.StarTools.get_data_dir("astrbot_plugin_map_companion")
             assert p2.resolve() != (PLUGIN_ROOT / "data").resolve()
+
+
+def test_data_dir_failure_never_writes_to_plugin_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(map_main, "_PLUGIN_ROOT", tmp_path)
+    with patch.object(map_main.StarTools, "get_data_dir", side_effect=PermissionError):
+        with pytest.raises(PermissionError):
+            map_main.MapCompanionPlugin()
+    assert not (tmp_path / "data").exists()
+
+    monkeypatch.delenv("MAP_COMPANION_DATA_DIR", raising=False)
+    (tmp_path / "data").mkdir()
+    legacy = tmp_path / "data" / "world.sqlite3"
+    legacy.write_bytes(b"original")
+    with pytest.raises(RuntimeError, match="--data-dir"):
+        map_main.standalone_data_dir(tmp_path)
+    monkeypatch.setenv("MAP_COMPANION_DATA_DIR", str(tmp_path / "env"))
+    assert map_main.standalone_data_dir(tmp_path, tmp_path / "cli") == tmp_path / "cli"
+    assert legacy.read_bytes() == b"original"

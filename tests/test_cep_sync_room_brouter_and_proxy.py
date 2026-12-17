@@ -379,9 +379,10 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
 
             assert bridge.try_register(host_api=host) is True
 
-            # 1. Orphan presence row retired; only canonical map role_id "role_pianist" remains!
+            # 1. Only the canonical role is active. Preserve orphaned data for owner review.
             presences = svc.storage.list_presences()
             assert [p.role_id for p in presences] == ["role_pianist"]
+            assert svc.storage.get_presence(pc_role_id).current_place_id == apt.place_id
 
             # 2. Bidirectional role_id mapping resolves role_pianist <-> role-1000000001-...
             assert bridge.resolve_host_role_id("role_pianist") == pc_role_id
@@ -453,8 +454,13 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
             assert boot["last_dream"]["mood"] == "余韵悠长"
 
             # 8. role.state_changed(kind="schedule") carrying BOTH nested schedule dict AND top-level items!
-            new_ev_start = (now + timedelta(hours=3)).isoformat(timespec="seconds")
-            new_ev_end = (now + timedelta(hours=4)).isoformat(timespec="seconds")
+            # Clamp inside current local day so late-night runs (e.g. 23:45) never spill past midnight
+            shanghai_local = get_local_time_info("Asia/Shanghai")["local_dt"]
+            day_end_utc = shanghai_local.replace(hour=23, minute=55, second=0, microsecond=0).astimezone(timezone.utc)
+            ev_end_dt = min(day_end_utc, now + timedelta(hours=4))
+            ev_start_dt = min(ev_end_dt - timedelta(minutes=10), now + timedelta(hours=3))
+            new_ev_start = ev_start_dt.isoformat(timespec="seconds")
+            new_ev_end = ev_end_dt.isoformat(timespec="seconds")
             host.emit(
                 "role.state_changed",
                 {
@@ -486,6 +492,78 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
 # ---------------------------------------------------------------------------
 # 3. Host weather freshness, universal timezone/bilingual matching & city-mismatch fallback
 # ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_weather_preserves_observation_until_its_actual_expiry(tmp_path: Path) -> None:
+    import asyncio
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from core.weather_service import WeatherService
+    from core.world_models import WeatherInfo
+
+    now = datetime(2026, 12, 7, 17, 50, tzinfo=timezone.utc)
+    observation = {
+        "temperature_c": 0, "humidity_pct": 0, "wind_kph": 0, "weather_code": 67,
+        "observed_at": (now - timedelta(minutes=89)).isoformat(), "location_name": "Zurich",
+    }
+    assert weather_info_from_host_snapshot(
+        observation, place_city="日内瓦", place_id="zurich:one", place_timezone="Europe/Zurich",
+        now_utc=now, max_age_seconds=5400,
+    ) is None
+    svc = MapCompanionService(data_dir=tmp_path, config={"enable_online_routing": False}, offline_weather_only=True)
+    try:
+        rid, world, _, p = svc.resolve_active_context()
+        world = replace(world, mode="real")
+        place = replace(p, city="苏黎世")
+        target = dict(world=world, place=place, eff_tz="Europe/Zurich", allow_cached_host=True)
+        cold = svc._resolve_host_weather_if_fresh(**target, companion_snapshot={"weather": observation}, now_utc=now)
+        assert cold.weather_code == 67 and cold.wind_kph == cold.humidity_pct == 0
+        assert svc._resolve_host_weather_if_fresh(**target, now_utc=now).fetched_at == cold.fetched_at
+        for elapsed in (60, 120):
+            assert svc._resolve_host_weather_if_fresh(**target, now_utc=now + timedelta(seconds=elapsed)) is None
+        assert svc._resolve_live_user_timezone({"device": {"timezone": "bad/zone"}}, "Europe/Paris") == "Europe/Paris"
+
+        clear = WeatherInfo(source="open-meteo", fetched_at=now.isoformat())
+        rain = replace(clear, code="rain", fetched_at=(now + timedelta(minutes=2)).isoformat())
+        svc._record_weather_shift(world, place, clear)
+        svc._record_weather_shift(replace(world, world_id="elsewhere"), place, rain)
+        with patch.object(svc.storage, "add_proactive_candidate", side_effect=RuntimeError("disk")):
+            with pytest.raises(RuntimeError):
+                svc._record_weather_shift(world, place, rain)
+        with patch.object(svc.storage, "add_proactive_candidate") as save:
+            await asyncio.gather(*(asyncio.to_thread(svc._record_weather_shift, world, place, rain) for _ in range(8)))
+            assert save.call_count == 1
+    finally:
+        svc.close()
+
+    service = WeatherService(ttl_seconds=3600)
+    opts = dict(lat=45.0, lng=5.0, tz_name="UTC", city="fixture")
+    raw = dict(temperature_2m=0, relative_humidity_2m=0, wind_speed_10m=0, time=now.isoformat(), weather_code=67)
+    payload = json.dumps({"current": raw}).encode()
+    fake = AsyncMock(side_effect=[
+        (503, b"", ""), (200, payload, "application/json"), (200, b'{"current":{"weather_code":67}}', ""),
+    ])
+    with patch("core.weather_service.http_get_bytes", fake):
+        assert (await service.get_weather(**opts, now_utc=now)).source == "fallback"
+        assert (await service.get_weather(**opts, now_utc=now + timedelta(seconds=59))).source == "fallback"
+        recovered = await service.get_weather(**opts, now_utc=now + timedelta(seconds=61))
+        warm = await service.get_weather(**opts, now_utc=now + timedelta(minutes=3))
+        sync = service.get_weather_sync(**opts, now_utc=now + timedelta(minutes=3))
+        assert recovered.source == "open-meteo" and warm.weather_code == sync.weather_code == 67
+        assert warm.fetched_at == recovered.fetched_at == sync.fetched_at
+        assert warm.adverse_level == sync.adverse_level == recovered.adverse_level and warm.wind_kph == 0
+        assert (await service.get_weather(**opts, now_utc=now + timedelta(minutes=4), force_refresh=True)).source == "fallback"
+        assert fake.await_count == 3
+
+    service = WeatherService(ttl_seconds=12 * 3600)
+    day = now.replace(hour=12)
+    clear = WeatherInfo(source="open-meteo", weather_code=0, icon="sun", fetched_at=day.isoformat())
+    with patch.object(service, "_fetch_open_meteo", AsyncMock(return_value=clear)):
+        assert (await service.get_weather(**opts, now_utc=day)).icon == "sun"
+        late = await service.get_weather(**opts, now_utc=day.replace(hour=22))
+        assert late.icon == "moon" and late.weather_code == 0
+        assert service.get_weather_sync(**opts, now_utc=day.replace(hour=22)).icon == "moon"
+
+
 def test_host_weather_freshness_and_city_fallback() -> None:
     now = datetime(2026, 12, 7, 7, 0, 0, tzinfo=timezone.utc)
     fresh_zurich = {
@@ -512,7 +590,7 @@ def test_host_weather_freshness_and_city_fallback() -> None:
     assert w_ok.code == "partly_cloudy"
     assert w_ok.source == "host:qweather"
 
-    # Universal IANA timezone bilingual match (works for ANY city via place_timezone without hardcoding!)
+    # Verified multilingual alias, independent of the display timezone.
     fresh_lisbon = {**fresh_zurich, "location_name": "Lisbon"}
     w_tz = weather_info_from_host_snapshot(
         fresh_lisbon,
@@ -545,6 +623,66 @@ def test_host_weather_freshness_and_city_fallback() -> None:
 # ---------------------------------------------------------------------------
 # 4. SQLite list_itinerary_legs no-truncation fix
 # ---------------------------------------------------------------------------
+def test_calendar_complete_empty_is_scoped_and_replay_safe(tmp_path: Path) -> None:
+    from memory_fixture import private_target
+
+    svc, world, apt, park, _, _ = _make_alpine_service(tmp_path)
+    rid, wid = world.role_id, world.world_id
+    now = datetime(2026, 12, 15, 8, 0, tzinfo=timezone.utc)
+    day = dict(calendar_date="2026-12-15", calendar_timezone="Europe/Zurich", calendar_source="companion",
+               calendar_complete=True, calendar_revision=10)
+    meeting = {"title": "同名活动", "place_id": apt.place_id, "room_id": "study",
+               "start_at": "11:00", "duration_minutes": 35}
+    rows = [meeting, meeting, {**meeting, "room_id": "piano_room"},
+            {**meeting, "start_at": "13:00"}, {**meeting, "id": "outing", "place_id": park.place_id}]
+
+    def commit(items, rev, **changes):
+        return svc.commit_schedule_items(rid, items, calendar={**day, "calendar_revision": rev, **changes}, now_utc=now)
+
+    def plans():
+        return svc.storage.list_itinerary_legs(wid, rid, statuses=("planned",))
+
+    try:
+        svc.attach_hooks(memory_target_fn=private_target("first"))
+        svc.storage.upsert_itinerary_leg({
+            "world_id": wid, "role_id": rid, "id": "manual", "place_id": park.place_id, "source": "user_queue",
+            "planned_depart_at": "2026-12-15T11:10:00+00:00",
+        })
+        confirmed = commit(rows, 10)
+        assert confirmed["accepted"] and confirmed["planned_legs"] == 4 and confirmed["deduplicated"] == 1
+        assert {x["room_id"] for x in confirmed["legs"]} == {"study", "piano_room", ""}
+        assert all(x["activity_ends_at"] > x["planned_depart_at"] for x in confirmed["legs"])
+        assert len(plans()) == 5
+        assert not commit([], 9)["accepted"]
+        assert commit(rows, 10)["reason"] == "duplicate"
+        assert not commit([], 10)["accepted"]
+        assert not commit([], 11, calendar_source="other")["accepted"]
+        assert not commit([], 11, calendar_timezone="invalid")["accepted"]
+        assert not commit([], 11, calendar_complete="true")["accepted"]
+        assert not commit([], 11, calendar_complete=False)["cancelled"]
+        assert not commit([{"id": "truncated", "title": "bad"}], 12)["cancelled"]
+        assert not commit([], 13, calendar_date="2026-12-16")["cancelled"]
+        assert len(plans()) == 5
+        svc.attach_hooks(memory_target_fn=private_target("second"))
+        assert not plans() and not commit([], 20)["cancelled"]
+        assert commit(rows, 21)["planned_legs"] == 4
+        svc.attach_hooks(memory_target_fn=private_target("first"))
+        assert len(plans()) == 5
+        assert commit([], 14)["cancelled"] == 4
+        assert [r["id"] for r in plans()] == ["manual"]
+        assert not commit(rows, 13)["accepted"]
+        svc.attach_hooks(memory_target_fn=private_target("second"))
+        assert len(plans()) == 4
+        gone = commit([{"id": "outing", "status": "cancelled"}], 22, calendar_complete=False)
+        assert gone["cancelled"] == 1 and len(plans()) == 3
+        modified = commit([{**meeting, "id": "outing", "place_id": park.place_id, "start_at": "15:00"}], 23)
+        assert modified["planned_legs"] == 1 and len(plans()) == 1
+        stale = commit([{**meeting, "start_at": "07:00", "minutes": 5}], 24)
+        assert stale["legs"][0]["status"] == "skipped" and not plans()
+    finally:
+        svc.close()
+
+
 def test_list_itinerary_legs_never_truncates_today_or_upcoming_behind_old_history() -> None:
     with tempfile.TemporaryDirectory() as td:
         svc, world, apt, park, _gen, _space = _make_alpine_service(Path(td))
@@ -574,9 +712,10 @@ def test_list_itinerary_legs_never_truncates_today_or_upcoming_behind_old_histor
                 .replace(hour=0, minute=0, second=0, microsecond=0)
                 .astimezone(timezone.utc)
             )
-            today_done_dt = max(local_today_start + timedelta(minutes=1), now - timedelta(hours=2))
-            today_active_dt = max(today_done_dt + timedelta(minutes=1), now - timedelta(minutes=15))
-            today_next_dt = max(today_active_dt + timedelta(minutes=1), now + timedelta(hours=1))
+            local_today_end = local_today_start + timedelta(hours=23, minutes=58)
+            today_next_dt = min(local_today_end, max(local_today_start + timedelta(minutes=3), now + timedelta(hours=1)))
+            today_active_dt = min(today_next_dt - timedelta(minutes=1), max(local_today_start + timedelta(minutes=2), now - timedelta(minutes=15)))
+            today_done_dt = min(today_active_dt - timedelta(minutes=1), max(local_today_start + timedelta(minutes=1), now - timedelta(hours=2)))
             for lid, dt, st in (
                 ("today_done", today_done_dt, "completed"),
                 ("today_active", today_active_dt, "arrived"),
@@ -677,6 +816,7 @@ async def test_brouter_rail_and_tram_duration_recompute_and_dirty_cache_self_hea
             svc.storage.upsert_edge(
                 TransitEdge(
                     edge_id="edge:zurich:apartment->geneva:festival_hall:rail",
+                    origin="brouter_v1",
                     world_id=world.world_id,
                     from_place_id=apt.place_id,
                     to_place_id=geneva.place_id,
@@ -690,6 +830,7 @@ async def test_brouter_rail_and_tram_duration_recompute_and_dirty_cache_self_hea
             svc.storage.upsert_edge(
                 TransitEdge(
                     edge_id="edge:zurich:apartment->zurich:tonhalle:tram",
+                    origin="brouter_v1",
                     world_id=world.world_id,
                     from_place_id=apt.place_id,
                     to_place_id="zurich:tonhalle",
@@ -700,13 +841,23 @@ async def test_brouter_rail_and_tram_duration_recompute_and_dirty_cache_self_hea
                     waypoints=[[47.3769, 8.5417], [47.3660, 8.5380]],
                 )
             )
+            for source in ("manual", "unknown", "imported"):
+                svc.storage.upsert_edge(TransitEdge(
+                    edge_id=f"hand_{source}", world_id=world.world_id, origin=source,
+                    from_place_id=geneva.place_id, to_place_id=apt.place_id,
+                    mode="rail", distance_km=45.0, duration_min=60.0,
+                ))
+            expiry = svc.storage.get_cached_route(ckey_rail)["expires_at"]
             res = router.heal_brouter_dirty_caches(svc.storage)
             assert res["route_cache_healed"] >= 1
             assert res["edges_healed"] >= 2
 
             healed_rc = svc.storage.get_cached_route(ckey_rail)
             assert healed_rc is not None and 148.0 <= healed_rc["duration_min"] <= 155.0
+            assert healed_rc["expires_at"] == expiry
             edges_by_id = {e.edge_id: e for e in svc.storage.list_edges(world.world_id)}
+            for source in ("manual", "unknown", "imported"):
+                assert edges_by_id[f"hand_{source}"].duration_min == 60.0
             assert 148.0 <= edges_by_id["edge:zurich:apartment->geneva:festival_hall:rail"].duration_min <= 155.0
             assert 26.0 <= edges_by_id["edge:zurich:apartment->zurich:tonhalle:tram"].duration_min <= 31.0
         finally:
@@ -738,7 +889,7 @@ async def test_sprite_proxy_retry_fallback_and_hillshade_distinct_source() -> No
                     return 502, b"bad gateway", "text/plain"
                 return 200, b'{"bus":{"width":16,"height":16,"x":0,"y":0}}', "application/json"
 
-            sprite_url = "https://tiles.openfreemap.org/sprites/ofm_f384/ofm.json"
+            sprite_url = "https://tiles.maps.eox.at/wmts/1.0.0/sprites/ofm_f384/ofm.json"
             with patch("core.geo_gateway.http_get_bytes", side_effect=flaky_sprite):
                 body, ctype = await gw.fetch_allowlisted_proxy_url(sprite_url)
             assert attempts["n"] == 2
@@ -754,7 +905,7 @@ async def test_sprite_proxy_retry_fallback_and_hillshade_distinct_source() -> No
                 transport=STANDALONE,
                 method="GET",
                 raw_path="/api/tile-proxy.json",
-                query={"url": "https://tiles.openfreemap.org/sprites/ofm_f384/ofm_outage"},
+                query={"url": "https://tiles.maps.eox.at/wmts/1.0.0/sprites/ofm_f384/ofm_outage"},
                 path_params={"suffix": ".json"},
             )
             with patch("core.geo_gateway.http_get_bytes", side_effect=RuntimeError("network down")):

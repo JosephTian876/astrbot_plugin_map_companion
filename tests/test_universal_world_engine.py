@@ -297,6 +297,43 @@ class TestPersonaGeneratorAndCompanionProfile(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(fb["bundle"].places), 4)
         self.assertGreaterEqual(len(fb["bundle"].indoor_spaces[0].rooms), 4)
         self.assertTrue(Path(fb["saved_path"]).is_file())
+        self.assertNotIn("居住在海边灯塔与画室的自由插画师", json.dumps(fb["worldpack"], ensure_ascii=False))
+
+    async def test_repeated_model_ids_create_separate_homes_and_do_not_persist_persona(self) -> None:
+        fixed = {
+            "world_id": "from-model",
+            "world": {"world_id": "modern_apartment", "name": "书院", "mode": "custom"},
+            "places": [{"place_id": "home", "name": "阁楼", "indoor_space_id": "indoor_home"}],
+            "indoor_spaces": [{"space_id": "indoor_home", "place_id": "home", "rooms": []}],
+        }
+        ids = {}
+        service = MapCompanionService(data_dir=self.tmp_path, offline_weather_only=True)
+        try:
+            for role in ("owner_a", "owner_b"):
+                for n in range(2):
+                    result = await service.generate_world_from_persona(
+                        {"role_id": role, "persona_text": f"private-{role}"},
+                        llm_callable=lambda *_: fixed,
+                    )
+                    self.assertEqual(result["source"], "llm")
+                    world_id = result["world"]["world_id"]
+                    home = service.storage.list_indoor_spaces(world_id)[0]
+                    home.name = f"{role}-{n}"
+                    service.storage.upsert_indoor_space(home)
+                    ids[home.space_id] = (role, world_id, home.name)
+                    self.assertNotIn("private-", Path(result["saved_path"]).read_text(encoding="utf-8"))
+        finally:
+            service.close()
+        self.assertEqual(len(ids), 4)
+        self.assertEqual(len({row[1] for row in ids.values()}), 4)
+        service = MapCompanionService(data_dir=self.tmp_path, offline_weather_only=True)
+        try:
+            for space_id, (role, world_id, name) in ids.items():
+                self.assertEqual(service.storage.get_world(world_id).role_id, role)
+                self.assertEqual(service.storage.require_indoor_space(space_id, world_id).name, name)
+                self.assertEqual(service.storage.get_place(world_id, "home").indoor_space_id, space_id)
+        finally:
+            service.close()
 
     async def test_unset_user_city_and_dynamic_private_companion_role_profile(self) -> None:
         pc_data = self.tmp_path / "pc_data"
@@ -309,7 +346,7 @@ class TestPersonaGeneratorAndCompanionProfile(unittest.IsolatedAsyncioTestCase):
             )
             conn.execute(
                 "INSERT INTO configuration_values VALUES (?, ?, ?, ?)",
-                ("role:default", "role.profile.name", json.dumps("林清浅", ensure_ascii=False), 1),
+                ("role:default", "role.profile.name", json.dumps("private database marker", ensure_ascii=False), 1),
             )
             conn.execute(
                 "INSERT INTO configuration_values VALUES (?, ?, ?, ?)",
@@ -342,6 +379,10 @@ class TestPersonaGeneratorAndCompanionProfile(unittest.IsolatedAsyncioTestCase):
                 display_name="Telegram 私聊",
             )
             fake_host = types.SimpleNamespace(
+                get_role_profile=lambda **kwargs: {
+                    "name": "林清浅", "persona": "住在江南水乡的茶艺师", "city": "苏州",
+                    "private_chat_binding": {"bound": True, "platform": "telegram", "platform_label": "Telegram 私聊"},
+                },
                 controller=types.SimpleNamespace(
                     data_root=pc_data,
                     runtime=types.SimpleNamespace(data_root=pc_data),
@@ -739,45 +780,31 @@ class TestNaiBridgeAndAstrBotLlmTools(unittest.IsolatedAsyncioTestCase):
     async def test_nai_bridge_receives_ref_paths_and_strict_no_fallback_refs(self) -> None:
         captured: list[dict[str, Any]] = []
 
-        class _MockNaiExtApi:
-            async def generate_for_companion(self, caller: Any, req: dict[str, Any]) -> bytes:
-                # Verify temp files exist while inside call
-                paths = req.get("reference_image_paths") or []
-                for p in paths:
-                    assert Path(p).is_file(), f"Missing NAI temp ref file {p}"
-                captured.append(dict(req))
+        class _MockCompanionImageHost:
+            async def edit_world_image(self, *, strength: float = 0.6, **kwargs: Any) -> bytes:
+                captured.append({"strength": strength, **kwargs})
                 return _make_png((80, 140, 220), size=(64, 64))
 
-        fake_ctx = types.SimpleNamespace(
-            get_registered_star=lambda name: (
-                types.SimpleNamespace(
-                    activated=True,
-                    star_cls=types.SimpleNamespace(extension_api=_MockNaiExtApi()),
-                )
-                if name == "astrbot_plugin_nai_image"
-                else None
-            )
-        )
         svc = MapCompanionService(
             plugin_root=ROOT,
-            data_dir=self.tmp_path / "nai_data",
+            data_dir=self.tmp_path / "generic_img_data",
             config={},
             offline_weather_only=True,
         )
         try:
-            sab = SceneArtBridge(svc, astrbot_context=fake_ctx)
+            sab = SceneArtBridge(svc, host_api_fn=lambda: _MockCompanionImageHost())
             res = await sab.generate_illustrated_floorplan(
                 style_hint="水彩平面",
                 reference_images=[_data_url(_make_png((200, 100, 50), size=(32, 32)))],
                 structure_ref_data_url=_data_url(_make_png((250, 250, 250), size=(64, 64))),
                 strength=0.60,
             )
-            self.assertTrue(res["ok"])
+            self.assertTrue(res["ok"], res)
             self.assertEqual(len(captured), 1)
             req = captured[0]
-            self.assertEqual(req["workflow_kind"], "edit")
-            self.assertFalse(req["allow_fallback_references"])
-            self.assertEqual(len(req["reference_image_paths"]), 2)
+            self.assertEqual(req["operation"], "edit")
+            self.assertIsNotNone(req.get("structure_ref"))
+            self.assertEqual(len(req.get("reference_images") or ()), 1)
             self.assertAlmostEqual(req["strength"], 0.60, places=2)
         finally:
             svc.close()
@@ -822,7 +849,7 @@ class TestNaiBridgeAndAstrBotLlmTools(unittest.IsolatedAsyncioTestCase):
             ):
                 self.assertIn(expected, route_paths, f"Missing Dashboard route {expected}")
 
-            dummy_ev = types.SimpleNamespace(message_str="")
+            dummy_ev = types.SimpleNamespace(message_str="", is_private_chat=lambda: True, is_admin=lambda: True)
 
             # Tool 1: map_apply_world_template
             out1 = await plugin.map_apply_world_template(dummy_ev, "fantasy_tower")

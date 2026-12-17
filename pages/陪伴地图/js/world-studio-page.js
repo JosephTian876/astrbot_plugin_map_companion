@@ -1,7 +1,7 @@
 /**
  * 陪伴地图 v3.3.0 · 全画布「世界与家装工坊」工作台 (world-studio-page.js)
  * ----------------------------------------------------------------------------
- * 1. 三大宽敞分区：我的方案存档 | 世界模板画廊 | 户型与软装工坊
+ * 1. 方案存档、模板画廊、户型工坊与分享导入
  * 2. 零破坏沙盒预览：点击任意世界模板卡片仅调用只读 GET /api/world/templates/{id}/preview，
  *    右侧渲染交互式 2D 地标路线示意与房间清单，绝不写入 SQLite
  * 3. 显式影响摘要确认弹窗：清晰展示 3 种安全应用模式（默认新建独立方案存档 / 仅套用室内户型 / 切换活跃世界）
@@ -10,6 +10,7 @@
 
 import { apiClient } from "./api-client.js";
 import { store } from "./state-store.js";
+import { describe, requestId, reviewDialog } from "./review-dialog.js";
 
 function esc(str) {
   return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -94,8 +95,9 @@ export class WorldStudioPage {
     this._bound = false;
     this._activeTab = "templates"; // saves | templates | builder
     this._previewData = null;
-    this._previewLoading = false;
-    this._snapshots = { manual_slots: [], auto_snapshots: [] };
+    this._previewId = 0;
+    this._confirmation = null;
+    this._pages = new Map();
     this._selectedApplyMode = "new_profile";
   }
 
@@ -107,7 +109,7 @@ export class WorldStudioPage {
     if (this._bound || typeof document === "undefined") return;
     this._bound = true;
 
-    // 3-tab Studio switching
+    // Studio navigation
     document.querySelectorAll("[data-ws-studio-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this.setTab(btn.getAttribute("data-ws-studio-tab") || "templates");
@@ -122,27 +124,53 @@ export class WorldStudioPage {
       const btn = this._el("btn-ws-save-slot");
       const name = nameIn?.value?.trim() || `${store.state.world?.name || "当前世界"} · 方案`;
       const note = noteIn?.value?.trim() || "";
+      const target = store.target;
+      if (btn?.disabled || !this._canManage(target)) return;
       if (btn) btn.disabled = true;
       try {
-        await apiClient.createWorldSnapshot({
-          role_id: store.state.world?.role_id,
-          world_id: store.state.world?.world_id,
+        const saved = await apiClient.createWorldSnapshot({
+          ...target,
           slot_kind: "manual",
           name,
           note,
         });
-        if (nameIn) nameIn.value = "";
-        if (noteIn) noteIn.value = "";
+        if (target !== store.target) return;
+        if (!saved?.snapshot_id || saved.world_id !== target.world_id || saved.role_id !== target.role_id) {
+          throw new Error("没有收到有效存档，请刷新列表。");
+        }
+        if (nameIn?.value.trim() === name) nameIn.value = "";
+        if (noteIn?.value.trim() === note) noteIn.value = "";
         this.app.ui?.toast?.(`已保存方案存档「${name}」`);
         await this.refreshSnapshots();
       } catch (err) {
-        this.app.ui?.toast?.(err.message || "保存方案存档失败", "risk");
+        if (target === store.target) this.app.ui.toast(err.message || "保存方案存档失败", "risk");
       } finally {
         if (btn) btn.disabled = false;
       }
     });
 
     this._el("btn-ws-refresh-snapshots")?.addEventListener("click", () => this.refreshSnapshots());
+
+    const reset = () => {
+      this._previewId++;
+      this._previewLoading = false;
+      this._previewData = this._confirmation = null;
+      this._el("ws-template-sandbox-pane")?.replaceChildren();
+      this.app.ui?.closeModal("modal-world-apply-confirm");
+    };
+    let target = store.target;
+    store.subscribe((state, _, previous) => {
+      if (store.target !== target || (previous.workshopOpen && !state.workshopOpen)) reset();
+      if (store.target !== target) {
+        this._pages.clear();
+        this._el("ws-manual-slots-grid")?.replaceChildren();
+        this._el("ws-auto-rollback-grid")?.replaceChildren();
+        this._el("ws-save-slot-form")?.reset();
+        this._rollbackToast?.remove();
+        target = store.target;
+        if (state.workshopOpen && this._activeTab === "saves") void this.refreshSnapshots();
+      }
+    });
 
     // Confirm Dialog bindings
     const modal = this._el("modal-world-apply-confirm");
@@ -152,6 +180,7 @@ export class WorldStudioPage {
         this._selectApplyMode(mode);
       });
     });
+    modal?.addEventListener("change", () => this._updateImpact());
     this._el("btn-confirm-apply-template")?.addEventListener("click", () => this._executeConfirmedApply());
     modal?.querySelectorAll("[data-close-modal='modal-world-apply-confirm']").forEach((b) => {
       b.addEventListener("click", () => modal.classList.remove("is-open"));
@@ -159,8 +188,10 @@ export class WorldStudioPage {
   }
 
   setTab(tab) {
-    const clean = ["saves", "templates", "builder"].includes(tab) ? tab : "templates";
+    const clean = ["saves", "templates", "builder", "sharing"].includes(tab) ? tab : "templates";
+    const changed = clean !== this._activeTab;
     this._activeTab = clean;
+    if (changed) this._el("workshop-drawer")?.querySelector(".mc-drawer-body")?.scrollTo(0, 0);
     document.querySelectorAll("[data-ws-studio-tab]").forEach((btn) => {
       const on = btn.getAttribute("data-ws-studio-tab") === clean;
       btn.classList.toggle("is-active", on);
@@ -175,8 +206,7 @@ export class WorldStudioPage {
   async onStudioOpened() {
     this.bind();
     this.setTab(this._activeTab);
-    await this.refreshSnapshots();
-    if (!this._previewData) {
+    if (!this._previewData && !this._previewLoading) {
       const firstTid = store.state.presets?.[0]?.template_id || store.state.presets?.[0]?.preset_id;
       if (firstTid) this.previewTemplate(firstTid);
     }
@@ -186,22 +216,26 @@ export class WorldStudioPage {
    * 100% READ-ONLY template sandbox preview (ZERO SQLite writes!)
    */
   async previewTemplate(templateId) {
-    if (!templateId) return;
+    if (!templateId || this._applying) return;
+    const id = ++this._previewId;
+    this._previewData = null;
     this._previewLoading = true;
     const pane = this._el("ws-template-sandbox-pane");
     if (pane) pane.innerHTML = `<p class="mc-hint">正在只读加载模板「${esc(templateId)}」沙盒预览…</p>`;
     // Highlight selected card in template grid
-    document.querySelectorAll("#workshop-template-grid [data-apply-template]").forEach((card) => {
+    globalThis.document?.querySelectorAll("#workshop-template-grid [data-apply-template]").forEach((card) => {
       card.classList.toggle("is-previewing", card.getAttribute("data-apply-template") === templateId);
     });
     try {
       const data = await apiClient.previewWorldTemplate(templateId);
+      if (id !== this._previewId) return;
+      if (data?.template_id !== templateId || !data.summary) throw new Error("模板已变化，请重新选择。");
       this._previewData = data;
       this._renderSandboxPreview(data);
     } catch (err) {
-      if (pane) pane.innerHTML = `<p class="mc-hint">加载模板预览失败：${esc(err.message || "未知错误")}</p>`;
+      if (id === this._previewId && pane) pane.innerHTML = `<p class="mc-hint">加载模板预览失败：${esc(err.message || "未知错误")}</p>`;
     } finally {
-      this._previewLoading = false;
+      if (id === this._previewId) this._previewLoading = false;
     }
   }
 
@@ -241,7 +275,7 @@ export class WorldStudioPage {
           ${rooms.length ? rooms.map((r) => `<span class="mc-badge">${esc(r.name)} (${esc(r.flooring || "oak")})</span>`).join("") : `<span class="mc-hint">随地标动态生成室内空间</span>`}
         </div>
       </div>
-      <p class="mc-hint">浏览模板不会写入数据库；点击下方按钮后可在影响确认框选择「新建独立方案」「仅套用室内户型」或「切换世界」，且应用前自动保存回档点。</p>
+      <p class="mc-hint">预览不会更改世界。确认前可以选择新建独立方案、仅更新户型或切换世界。</p>
       <div class="mc-action-row" style="margin-top:4px;">
         <button type="button" class="mc-btn mc-btn-primary" id="btn-ws-open-apply-confirm" style="width:100%;">✨ 应用此方案…</button>
       </div>
@@ -255,31 +289,60 @@ export class WorldStudioPage {
   openApplyConfirmDialog(previewData = null) {
     const data = previewData || this._previewData;
     const modal = this._el("modal-world-apply-confirm");
-    if (!modal || !data) return;
-    const sum = data.summary || {};
-    const curWorld = store.state.world?.name || "当前世界";
-    const curPlace = store.state.scene_snapshot?.place_name || "当前位置";
-    const summaryEl = this._el("ws-apply-impact-summary");
-    if (summaryEl) {
-      summaryEl.innerHTML = `
-        <strong>变更摘要：</strong>当前处于「${esc(curWorld)} · ${esc(curPlace)}」，即将套用模板「${esc(sum.world_name || data.template_id)}」（${Number(sum.place_count || 0)} 处地标、${Number(sum.room_count || 0)} 间房）。<br/>
-        <span style="color:var(--mc-ok-ink);">🛡️ 安全保障：应用前将自动生成完整回档点（保留最近 20 个），应用后可随时一键回档！</span>
-      `;
+    if (!modal || !data || data !== this._previewData || this._applying) return;
+    const target = store.target;
+    if (target.scope !== "private" || !target.role_id || !target.world_id || store.state.transfer_version !== 1) {
+      this.app.ui.toast("当前仅可浏览。请确认地图服务已更新，并在私人窗口中操作。", "risk");
+      return;
     }
+    const sum = data.summary || {};
+    const { world, places, indoor_spaces } = store.state;
+    const buildings = new Map();
+    for (const place of places) {
+      if (place.kind === "wishlist") continue;
+      const space = indoor_spaces.find(s => s.space_id === place.indoor_space_id && s.place_id === place.place_id);
+      if (place.indoor_space_id && (!space || !(space.layout_rev >= 1))) continue;
+      buildings.set(place.place_id, {
+        target_place_id: place.place_id, target_space_id: space?.space_id || "", base_rev: space?.layout_rev || 0,
+      });
+    }
+    this._confirmation = { data, target, buildings, updated: world.updated_at };
+    this._el("ws-apply-move-char").checked = false;
+    this._el("ws-apply-keep-loc").checked = false;
     const nameInput = this._el("ws-apply-profile-name");
     if (nameInput) nameInput.value = `${sum.world_name || data.template_id} · 方案`;
 
     // Populate target building select for indoor_only mode
     const placeSel = this._el("ws-apply-indoor-target");
     if (placeSel) {
-      const places = store.state.places || [];
+      const places = store.state.places.filter(place => buildings.has(place.place_id));
       const curPid = store.state.scene_snapshot?.place_id || "";
       placeSel.innerHTML = places
         .map((p) => `<option value="${esc(p.place_id)}"${p.place_id === curPid ? " selected" : ""}>${esc(p.name)}</option>`)
         .join("");
     }
     this._selectApplyMode("new_profile");
-    modal.classList.add("is-open");
+    this.app.ui.openModal("modal-world-apply-confirm");
+  }
+
+  _updateImpact() {
+    if (!this._confirmation) return;
+    const { data, buildings } = this._confirmation;
+    const target = this._el("ws-apply-indoor-target");
+    const building = buildings.get(target.value);
+    const move = this._el("ws-apply-move-char").checked;
+    const keep = this._el("ws-apply-keep-loc").checked;
+    const mode = this._selectedApplyMode;
+    const impact = mode === "indoor_only"
+      ? (building ? (building.base_rev ? "替换" : "新建") + "「" + target.selectedOptions[0].textContent + "」的室内布局，保留伙伴位置和主题。" : "没有可用的建筑，请刷新后重新预览。")
+      : mode === "switch_world"
+        ? "进入模板对应的世界并切换主题。" + (keep ? "沿用当前坐标和状态。" : "使用目标世界的位置和状态。")
+        : move ? "新建独立方案，带伙伴前往新世界并切换主题。" : "新建独立方案，保留当前世界、伙伴位置和主题。";
+    const current = store.state.world;
+    const summary = this._el("ws-apply-impact-summary");
+    summary.textContent = (current.role_name || current.role_id) + " · " + current.name + " → " +
+      (data.summary.world_name || data.template_id) + "。" + impact;
+    this._el("btn-confirm-apply-template").disabled = this._applying || (mode === "indoor_only" && !building);
   }
 
   _selectApplyMode(mode) {
@@ -297,148 +360,196 @@ export class WorldStudioPage {
     if (newBox) newBox.hidden = mode !== "new_profile";
     if (indBox) indBox.hidden = mode !== "indoor_only";
     if (swBox) swBox.hidden = mode !== "switch_world";
+    this._updateImpact();
   }
 
   async _executeConfirmedApply() {
-    const data = this._previewData;
-    if (!data?.template_id) return;
-    const btn = this._el("btn-confirm-apply-template");
-    if (btn) { btn.disabled = true; btn.textContent = "正在安全应用…"; }
-    try {
-      const mode = this._selectedApplyMode || "new_profile";
-      const opts = { mode };
-      if (mode === "new_profile") {
-        opts.profile_name = this._el("ws-apply-profile-name")?.value?.trim() || "";
-        opts.move_character = Boolean(this._el("ws-apply-move-char")?.checked);
-        opts.sync_theme = opts.move_character;
-      } else if (mode === "indoor_only") {
-        opts.target_place_id = this._el("ws-apply-indoor-target")?.value || "";
-      } else if (mode === "switch_world") {
-        opts.keep_character_location = Boolean(this._el("ws-apply-keep-loc")?.checked);
-        opts.sync_theme = true;
+    const confirmation = this._confirmation;
+    const modal = this._el("modal-world-apply-confirm");
+    if (!confirmation || this._applying || !modal?.classList.contains("is-open")) return;
+    const { data, target, updated, buildings } = confirmation;
+    const mode = this._selectedApplyMode;
+    const opts = { mode };
+    if (mode === "new_profile") {
+      opts.profile_name = this._el("ws-apply-profile-name").value.trim();
+      opts.move_character = this._el("ws-apply-move-char").checked;
+      opts.sync_theme = opts.move_character;
+    } else if (mode === "indoor_only") {
+      const building = buildings.get(this._el("ws-apply-indoor-target").value);
+      if (!building) return;
+      const current = store.getIndoorSpaceForPlace(building.target_place_id);
+      if ((current?.space_id || "") !== building.target_space_id || (current?.layout_rev || 0) !== building.base_rev) {
+        return this.app.ui.toast("布局已更新，请重新预览。", "risk");
       }
-      this._el("modal-world-apply-confirm")?.classList?.remove("is-open");
-      await this.app.applyWorldTemplate?.(data.template_id, opts);
-      await this.refreshSnapshots();
-    } finally {
-      if (btn) { btn.disabled = false; btn.textContent = "✨ 确认应用此方案"; }
+      Object.assign(opts, building);
+    } else if (mode === "switch_world") {
+      opts.keep_character_location = this._el("ws-apply-keep-loc").checked;
+      opts.sync_theme = true;
     }
+    if (target !== store.target || store.state.world?.updated_at !== updated) {
+      return this.app.ui.toast("世界已更改，请重新预览。", "risk");
+    }
+    const btn = this._el("btn-confirm-apply-template");
+    this._applying = btn.disabled = true;
+    modal.querySelector(".mc-modal-body").inert = true;
+    btn.textContent = "正在应用…";
+    try {
+      const applied = await this.app.applyWorldTemplate(data.template_id, opts, target);
+      if (!applied || this._confirmation !== confirmation) return;
+      this.app.ui.closeModal(modal.id);
+      this._confirmation = null;
+      if (this._activeTab === "saves") await this.refreshSnapshots();
+    } catch (error) {
+      if (target === store.target) this.app.ui.toast(error.message || "应用失败，请重试。", "risk");
+    } finally {
+      this._applying = btn.disabled = false;
+      modal.querySelector(".mc-modal-body").inert = false;
+      btn.textContent = "确认应用此方案";
+    }
+  }
+
+  _canManage(target) {
+    return target.scope === "private" && target.world_id && target.role_id && store.state.transfer_version === 1;
   }
 
   async refreshSnapshots() {
+    const target = store.target;
+    const allowed = this._canManage(target);
+    const save = this._el("btn-ws-save-slot");
+    if (save) save.disabled = !allowed;
+    if (!allowed) {
+      this._el("ws-manual-slots-grid").textContent = "请在已更新服务的私人窗口中管理存档。";
+      this._el("ws-auto-rollback-grid").replaceChildren();
+      return;
+    }
+    await Promise.all(["manual", "auto"].map(kind => this._loadPage(kind, target)));
+  }
+
+  async _loadPage(kind, target, cursor = "") {
+    if (target !== store.target) return;
+    const host = this._el(kind === "manual" ? "ws-manual-slots-grid" : "ws-auto-rollback-grid");
+    if (!host) return;
+    const previous = this._pages.get(kind);
+    const page = { rows: previous?.rows || [], cursor };
+    this._pages.set(kind, page);
+    const live = () => store.target === target && this._pages.get(kind) === page;
+    host.setAttribute("aria-busy", "true");
     try {
-      const res = await apiClient.listWorldSnapshots({
-        role_id: store.state.world?.role_id,
-        limit: 60,
-      });
-      this._snapshots = {
-        manual_slots: Array.isArray(res?.manual_slots) ? res.manual_slots : [],
-        auto_snapshots: Array.isArray(res?.auto_snapshots) ? res.auto_snapshots : [],
+      const data = await apiClient.listWorldSnapshots({ ...target, slot_kind: kind, cursor, limit: 12 });
+      if (!live()) return;
+      const rows = data?.snapshots;
+      if (!Array.isArray(rows) || rows.some(row => !row.snapshot_id || row.role_id !== target.role_id) ||
+          (data.has_more && (!data.next_cursor || data.next_cursor === cursor))) {
+        throw new Error("未收到可确认的存档列表，请刷新。");
+      }
+      page.rows = cursor ? [...page.rows, ...rows] : rows;
+      host.replaceChildren();
+      if (!page.rows.length) describe(host, kind === "manual" ? "还没有命名存档。可以在上方保存当前方案。" : "还没有自动回档点。");
+      for (const item of page.rows) this._renderSlot(host, item, kind, target);
+      if (data.has_more) {
+        const btn = describe(host, "继续加载（已显示 " + page.rows.length + " / " + data.total + "）", "button");
+        btn.className = "mc-btn mc-ws-more";
+        btn.onclick = () => {
+          btn.disabled = true;
+          this._loadPage(kind, target, data.next_cursor);
+        };
+      }
+      if (cursor) host.children[previous.rows.length]?.querySelector("button")?.focus();
+    } catch (error) {
+      if (!live()) return;
+      host.querySelector(".mc-ws-more")?.remove();
+      const retry = describe(host, "加载失败，重新获取", "button");
+      retry.className = "mc-btn mc-ws-more";
+      retry.onclick = () => this._loadPage(kind, target);
+      this.app.ui.toast(error.message || "存档列表暂不可用", "risk");
+    } finally {
+      if (live()) host.removeAttribute("aria-busy");
+    }
+  }
+
+  _renderSlot(host, item, kind, target) {
+    const card = describe(host, "", "article");
+    card.className = "mc-ws-slot-card" + (kind === "auto" ? " is-auto" : "");
+    describe(card, item.name || item.world_name, "strong");
+    const counts = (item.world_name || "") + " · " + item.place_count + " 处地标 · " + item.room_count + " 间房";
+    describe(card, item.damaged ? "内容损坏，已保留原存档。" : counts).className = "mc-hint";
+    if (item.note && kind === "manual") describe(card, item.note);
+    const location = item.current_place_name ? " · " + item.current_place_name : "";
+    describe(card, fmtTime(item.created_at) + location).className = "mc-hint";
+    const actions = describe(card, "", "div");
+    actions.className = "mc-ws-slot-actions";
+    const button = (type, caption, style, action) => {
+      const control = describe(actions, caption, "button");
+      control.type = "button";
+      control.className = "mc-btn mc-btn-sm " + style;
+      control.setAttribute("data-ws-" + type, item.snapshot_id);
+      control.setAttribute("aria-label", caption + "「" + (item.name || item.world_name) + "」");
+      control.onclick = () => {
+        if (control.isConnected && target === store.target && this._canManage(target)) action();
       };
-      this._renderSnapshotsPane();
-    } catch (_) {
-      /* ignore transient offline error */
+    };
+    if (!item.damaged) {
+      button("restore", "恢复", "mc-btn-primary", () => this._confirmRestore(item, target));
+      button("clone", "复制", "", () => this._copySlot(item, target));
     }
+    button("delete", "删除", "mc-btn-danger", () => this._deleteSlot(item, target));
   }
 
-  _renderSnapshotsPane() {
-    const manualHost = this._el("ws-manual-slots-grid");
-    const autoHost = this._el("ws-auto-rollback-grid");
-    if (manualHost) {
-      const list = this._snapshots.manual_slots;
-      manualHost.innerHTML = list.length
-        ? list
-            .map(
-              (s) => `
-            <div class="mc-ws-slot-card">
-              <div class="mc-card-head" style="margin-bottom:0;">
-                <strong style="font-size:13.5px;color:var(--mc-text-strong);">${esc(s.name || s.world_name)}</strong>
-                <span class="mc-badge mc-badge-accent">${s.world_mode === "custom" ? "手绘" : "实景"}</span>
-              </div>
-              <div class="mc-hint">${esc(s.world_name)} · ${Number(s.place_count || 0)} 地标 · ${Number(s.room_count || 0)} 间房${s.current_place_name ? ` · 位于「${esc(s.current_place_name)}」` : ""}</div>
-              ${s.note ? `<p class="mc-hint" style="color:var(--mc-text);">${esc(s.note)}</p>` : ""}
-              <div class="mc-hint">保存于 ${esc(fmtTime(s.created_at))} · 主题 ${esc(s.ui_theme || "muji_paper")}</div>
-              <div class="mc-ws-slot-actions">
-                <button type="button" class="mc-btn mc-btn-xs mc-btn-primary" data-ws-restore="${esc(s.snapshot_id)}">🔄 一键切换</button>
-                <button type="button" class="mc-btn mc-btn-xs" data-ws-clone="${esc(s.snapshot_id)}" data-ws-clone-name="${esc(s.name || s.world_name)}">📋 复制</button>
-                <button type="button" class="mc-btn mc-btn-xs mc-btn-danger" data-ws-delete="${esc(s.snapshot_id)}">删除</button>
-              </div>
-            </div>`
-            )
-            .join("")
-        : `<p class="mc-hint">尚未保存命名方案。在上方填写方案名点击「保存当前方案」，即可随时多世界无损切换。</p>`;
-      this._bindSnapshotButtons(manualHost);
-    }
-
-    if (autoHost) {
-      const list = this._snapshots.auto_snapshots;
-      autoHost.innerHTML = list.length
-        ? list
-            .map(
-              (s) => `
-            <div class="mc-ws-slot-card is-auto">
-              <div class="mc-card-head" style="margin-bottom:0;">
-                <strong style="font-size:13px;color:var(--mc-text-strong);">${esc(s.name || s.world_name)}</strong>
-                <span class="mc-badge">${esc(fmtTime(s.created_at))}</span>
-              </div>
-              <div class="mc-hint">${esc(s.world_name)} · ${Number(s.place_count || 0)} 地标 · ${Number(s.room_count || 0)} 间房${s.current_place_name ? ` · 伙伴在「${esc(s.current_place_name)}」` : ""}</div>
-              <div class="mc-ws-slot-actions">
-                <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet" data-ws-restore="${esc(s.snapshot_id)}">↩ 回档至此</button>
-                <button type="button" class="mc-btn mc-btn-xs mc-btn-ghost" data-ws-delete="${esc(s.snapshot_id)}">移除</button>
-              </div>
-            </div>`
-            )
-            .join("")
-        : `<p class="mc-hint">暂无自动回档点；每次套用模板、人设生成或导入世界前会自动保留最近 20 个回档点。</p>`;
-      this._bindSnapshotButtons(autoHost);
-    }
+  _confirmRestore(item, target) {
+    const review = reviewDialog("恢复世界存档", target);
+    describe(review.fields, item.name || item.world_name, "strong");
+    describe(review.fields, "将恢复存档中的世界布局、位置和主题，并切换至该世界。覆盖前会保存目标世界的回档点。");
+    if (item.created_at) describe(review.fields, fmtTime(item.created_at) + " · " + item.world_name);
+    review.next("恢复并进入", async live => {
+      await this.app.restoreWorldSnapshot(item.snapshot_id, target);
+      if (live()) review.dialog.close();
+    }, "正在恢复…", true);
   }
 
-  _bindSnapshotButtons(container) {
-    container.querySelectorAll("[data-ws-restore]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const sid = btn.getAttribute("data-ws-restore");
-        if (!sid) return;
-        btn.disabled = true;
-        try {
-          await this.app.restoreWorldSnapshot?.(sid);
-          await this.refreshSnapshots();
-        } finally {
-          btn.disabled = false;
+  _deleteSlot(item, target) {
+    const review = reviewDialog("删除存档", target);
+    describe(review.fields, "删除「" + (item.name || item.world_name) + "」？", "strong");
+    describe(review.fields, fmtTime(item.created_at) + " · 仅删除此存档，当前世界会保留。删除后无法恢复该存档。");
+    review.next("删除此存档", async live => {
+      const result = await apiClient.deleteWorldSnapshot(item.snapshot_id, target);
+      if (!live()) return;
+      if (result?.deleted !== true || result.snapshot_id !== item.snapshot_id) throw new Error("未确认删除，请刷新列表。");
+      review.dialog.close();
+      this.app.ui.toast("已删除所选存档。");
+      await this.refreshSnapshots();
+    }, "正在删除…", true);
+  }
+
+  _copySlot(item, target) {
+    const review = reviewDialog("复制存档", target);
+    describe(review.fields, "来源 · " + (item.name || item.world_name) + " · " + fmtTime(item.created_at), "strong");
+    const payload = {
+      ...target, mode: "copy", world_id: item.world_id, expected_world_id: target.world_id,
+      profile_name: (item.name || item.world_name || "世界方案") + " · 副本",
+    };
+    const send = args => apiClient.restoreWorldSnapshot(item.snapshot_id, { ...payload, ...args });
+    const load = async live => {
+      const data = await send({ preview: true });
+      if (!live()) return;
+      if (!data?.preview || !data.preview_hash || data.world_id !== item.world_id || data.mode !== "copy") {
+        throw new Error("无法确认存档来源，请刷新。");
+      }
+      describe(review.preview, "新建「" + data.name + "」，保留当前世界与位置。");
+      describe(review.preview, data.place_count + " 处地标 · " + data.room_count + " 间房 · " + data.route_count + " 条路线");
+      const confirmation = { preview: false, preview_hash: data.preview_hash, request_id: requestId() };
+      review.next("创建副本", async current => {
+        const result = await send(confirmation);
+        if (!current()) return;
+        if (!result?.profile_snapshot_id || result.character_moved !== false || !result.profile_world?.world_id) {
+          throw new Error("未收到副本回执，请先刷新列表。");
         }
-      });
-    });
-    container.querySelectorAll("[data-ws-clone]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const baseName = btn.getAttribute("data-ws-clone-name") || "世界方案";
-        try {
-          await apiClient.createWorldSnapshot({
-            role_id: store.state.world?.role_id,
-            world_id: store.state.world?.world_id,
-            slot_kind: "manual",
-            name: `${baseName} · 副本`,
-            note: "从方案列表快速复制",
-          });
-          this.app.ui?.toast?.(`已创建方案副本「${baseName} · 副本」`);
-          await this.refreshSnapshots();
-        } catch (err) {
-          this.app.ui?.toast?.(err.message || "复制方案失败", "risk");
-        }
-      });
-    });
-    container.querySelectorAll("[data-ws-delete]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const sid = btn.getAttribute("data-ws-delete");
-        if (!sid) return;
-        try {
-          await apiClient.deleteWorldSnapshot(sid);
-          this.app.ui?.toast?.("已删除该方案快照");
-          await this.refreshSnapshots();
-        } catch (err) {
-          this.app.ui?.toast?.(err.message || "删除方案失败", "risk");
-        }
-      });
-    });
+        review.dialog.close();
+        this.app.ui.toast("已创建「" + result.profile_world.name + "」。");
+        await this.refreshSnapshots();
+      }, "正在复制…", true);
+    };
+    review.next("重新预览", load);
+    review.run(load);
   }
 
   /**
@@ -450,7 +561,9 @@ export class WorldStudioPage {
       this.app.ui?.toast?.(message);
       return;
     }
-    const toast = document.createElement("div");
+    const target = store.target;
+    this._rollbackToast?.remove();
+    const toast = this._rollbackToast = document.createElement("div");
     toast.className = "mc-toast";
     toast.innerHTML = `
       <div class="mc-toast-action-bar">
@@ -462,7 +575,9 @@ export class WorldStudioPage {
     toast.querySelector("[data-instant-rollback]")?.addEventListener("click", async (e) => {
       clearTimeout(timer);
       e.currentTarget.disabled = true;
-      await this.app.restoreWorldSnapshot?.(rollbackSnapshotId);
+      if (target === store.target && this._canManage(target)) {
+        this._confirmRestore({ snapshot_id: rollbackSnapshotId, name: "操作前的自动回档点" }, target);
+      }
       toast.remove();
     });
     stack.appendChild(toast);

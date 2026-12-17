@@ -376,10 +376,10 @@ test("P2-1 & P2-2: Google Earth C1 dragPan inertia monotonicity, vector3d prefet
   }
   assert.ok(gestures.resolveDragPanInertia(2).deceleration < gestures.resolveDragPanInertia(15).deceleration);
 
-  // Prefetch routing enables vector3d & city-zoom night OpenFreeMap .pbf warming while skipping offline
-  assert.equal(standalone.mapLayerModeToPrefetchProvider("vector3d", 14), "openfreemap_vector");
+  // Prefetch routing skips vector3d/openfreemap/offline and warms allowed raster tiers (NASA Black Marble / EOX / Esri)
+  assert.equal(standalone.mapLayerModeToPrefetchProvider("vector3d", 14), null);
   assert.equal(standalone.mapLayerModeToPrefetchProvider("night", 5), "nasa_black_marble");
-  assert.equal(standalone.mapLayerModeToPrefetchProvider("night", 14), "openfreemap_vector");
+  assert.equal(standalone.mapLayerModeToPrefetchProvider("night", 14), null);
   assert.equal(standalone.mapLayerModeToPrefetchProvider("offline", 14), null);
 
   // Strict syntax & <= 1,200L module health checks

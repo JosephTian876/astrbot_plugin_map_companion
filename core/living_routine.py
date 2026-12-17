@@ -25,13 +25,12 @@ from .routine_constants import (
     OUTING_KIND_TO_PLACE_KINDS,
     SPATIAL_ROOM_ALIASES,
     SPATIAL_ROOM_FURNITURE,
-    infer_indoor_category_from_text,
-    infer_outdoor_kind_from_text,
+    infer_routine_categories,
     normalize_room_category,
     resolve_room_in_space,
 )
 from .sleep_sync import is_companion_sleeping
-from .weather_service import normalize_wmo_weather_code, wmo_adverse_level
+from .weather_service import get_local_time_info, normalize_wmo_weather_code, wmo_adverse_level
 from .world_models import IndoorSpace, PlaceNode, RoomSpec, WeatherInfo, new_id
 
 DEFAULT_MANUAL_COOLDOWN_SECONDS = 1800.0  # 30 minutes: never fight recent manual user actions
@@ -608,7 +607,8 @@ def _extract_host_live_context(
     busy = str(rs.get("busy") or snapshot.get("role_state_busy") or "").strip()
     rs_presence = str(rs.get("presence") or "").strip()
     cal_id = str(act_cal.get("id") or act_cal.get("slot_id") or "").strip()
-    cal_title = str(act_cal.get("title") or "").strip()
+    raw_title = act_cal.get("title")
+    cal_title = raw_title.strip() if isinstance(raw_title, str) else ""
     cal_detail = str(act_cal.get("detail") or "").strip()
     cal_presence = str(act_cal.get("presence") or rs_presence or "").strip()
     mood_summary = str(rs.get("mood_summary") or "").strip()
@@ -922,25 +922,9 @@ def classify_routine_intent(
         h_busy = host_ctx["busy"]
         h_slot = host_ctx["cal_id"] or slot_id
 
-        inferred_indoor = infer_indoor_category_from_text(
-            h_loc,
-            h_title,
-            h_presence,
-            h_detail,
-            h_busy,
-            prototype_router=prototype_router,
-            query_vector=query_vector,
-        )
-        inferred_outdoor = (
-            ""
-            if inferred_indoor
-            else infer_outdoor_kind_from_text(
-                h_loc,
-                h_title,
-                h_presence,
-                prototype_router=prototype_router,
-                query_vector=query_vector,
-            )
+        inferred_indoor, inferred_outdoor = infer_routine_categories(
+            h_title, h_loc, h_presence, h_detail, h_busy,
+            prototype_router=prototype_router, query_vector=query_vector,
         )
 
         if inferred_indoor:
@@ -1449,9 +1433,7 @@ class LivingRoutineEngine:
         self.check_interval_seconds = max(0.0, float(check_interval_seconds))
         self._manual_override_until: dict[str, float] = {}
         self._last_checked_at: dict[str, float] = {}
-        self._last_applied_fingerprint: dict[str, str] = {}
         self._last_indoor_stroll_at: dict[str, float] = {}
-        self._last_auto_plan_day: dict[str, str] = {}
 
     def should_stroll_indoor(
         self,
@@ -1466,14 +1448,6 @@ class LivingRoutineEngine:
             return False
         self._last_indoor_stroll_at[rid] = ts
         return True
-
-    def mark_auto_plan_day(self, role_id: str, day_key: str) -> None:
-        rid = str(role_id or "default").strip() or "default"
-        self._last_auto_plan_day[rid] = str(day_key or "")
-
-    def already_auto_planned_day(self, role_id: str, day_key: str) -> bool:
-        rid = str(role_id or "default").strip() or "default"
-        return bool(day_key) and self._last_auto_plan_day.get(rid) == day_key
 
     def mark_manual_override(self, role_id: str, *, cooldown_seconds: float | None = None) -> None:
         """Record a manual user interaction so routine sync will not override the user."""
@@ -1508,6 +1482,7 @@ class LivingRoutineEngine:
         now: float | None = None,
         structured: StructuredLifeSignals | None = None,
         prototype_router: SemanticPrototypeRouter | None = None,
+        prepared_intent: RoutineIntent | None = None,
     ) -> RoutineTarget | None:
         """Return a ``RoutineTarget`` if a smooth automatic move should occur, else ``None``."""
         rid = str(role_id or "default").strip() or "default"
@@ -1516,7 +1491,7 @@ class LivingRoutineEngine:
         if self.is_manual_override_active(rid, now=now):
             return None
 
-        intent = classify_routine_intent(
+        intent = prepared_intent or classify_routine_intent(
             snapshot,
             structured=structured,
             prototype_router=prototype_router,
@@ -1540,14 +1515,9 @@ class LivingRoutineEngine:
             target.place.place_id == current_place.place_id
             and target_room_id == current_room_id
         )
-        if same_location:
-            self._last_applied_fingerprint[rid] = intent.fingerprint
-            return None
-        if self._last_applied_fingerprint.get(rid) == intent.fingerprint:
-            return None
-
-        self._last_applied_fingerprint[rid] = intent.fingerprint
-        return target
+        # Only the actual committed position proves completion. A failed move can retry,
+        # and a revised destination remains eligible even when the title did not change.
+        return None if same_location else target
 
 
 # ============================================== Autonomous Daily Itinerary Planner
@@ -1778,6 +1748,7 @@ def synthesize_autonomous_daily_itinerary(
     companion_snapshot: Mapping[str, Any] | None = None,
     max_stops: int = 4,
     allow_upcoming_day_if_night: bool = False,
+    role_timezone: str = "",
     structured: StructuredLifeSignals | None = None,
 ) -> list[dict[str, Any]]:
     """Synthesize a natural 2-4 stop daily itinerary from world landmarks, time, weather & mood (0 LLM calls)."""
@@ -1808,7 +1779,8 @@ def synthesize_autonomous_daily_itinerary(
     space_by_id = {sp.space_id: sp for sp in indoor_spaces}
     adverse = _is_weather_adverse(weather, structured=use_structured)
     mood_txt, energy = _extract_mood_energy(mood, snap, structured=structured)
-    day_seed = int(now.strftime("%Y%m%d"))
+    local = get_local_time_info(role_timezone or current_place.timezone, now)["local_dt"]
+    day_seed = int(local.strftime("%Y%m%d"))
 
     # Resolve local shelter/home within same-city or <=35km (never auto-fly home across continents!)
     local_home = (
@@ -1856,8 +1828,11 @@ def synthesize_autonomous_daily_itinerary(
             ]
         return []
     if allow_upcoming_day_if_night and (hour >= 23 or hour < 6):
-        hours_until_morning = (9 - hour) if hour < 6 else (33 - hour)
-        start_delay_minutes = max(60, hours_until_morning * 60)
+        morning = local.replace(hour=9, minute=0, second=0, microsecond=0)
+        if hour >= 23:
+            morning += timedelta(days=1)
+        day_seed = int(morning.strftime("%Y%m%d"))
+        start_delay_minutes = max(60, (morning.astimezone(timezone.utc) - now).total_seconds() / 60)
         hour = 9
 
     # Strict same-city or <=35km guardrail: NEVER schedule cross-city flights for daily autonomous outings!
@@ -1917,7 +1892,7 @@ def synthesize_autonomous_daily_itinerary(
             or (home_place is not None and target.place_id == home_place.place_id)
         )
         dwell = 90 if is_return_home else (65 if energy < 0.45 else 45)
-        est_local_hour = (hour + int((depart_at - now).total_seconds() // 3600)) % 24
+        est_local_hour = get_local_time_info(target.timezone or role_timezone, arrive_at)["local_hour"]
         sp = space_by_id.get(target.indoor_space_id or "")
         room = _pick_room_for_hour(sp, est_local_hour, is_sleeping=False, mood_text=mood_txt, structured=structured)
         title = (

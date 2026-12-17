@@ -159,11 +159,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "custom_image_api_url": "",
     "custom_image_api_key": "",
     "custom_image_model": "",
+    "routine_title_embedding_provider": "",
     "llm_provider_scene_prompt": "",
     "llm_provider_world_gen": "",
     "vision_provider_map_analyze": "",
     "image_backend_preference": "auto",
-    "nai_model_override": "",
     "scene_auto_decision_gate": "auto_jev",
     "china_provider": "amap",
     "amap_js_key": "",
@@ -186,6 +186,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "default_map_style": "3d_buildings",
     "route_line_mode": "arc_3d",
     "map_layer_mode": "vector3d",
+    "offline_tile_source": "",
     "offline_packs_dir": "",
     "offline_auto_fallback": True,
     "llm_tool_preset": "companion",
@@ -199,6 +200,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "require_approval_for_major_room_edits": True,
     "sync_cottage_house_style": True,
     "allow_group_world_mutations": False,
+    "group_mutation_ids": [],
+    "group_mutation_actions": [],
 }
 
 # Collapsible section keys used by AstrBot Marketplace `_conf_schema.json` ("type": "object").
@@ -327,6 +330,19 @@ def normalize_disabled_llm_tools(raw_tools: Any) -> list[str]:
     return sorted(disabled)
 
 
+def disabled_actions(raw_tools: Any) -> set[str]:
+    """Keep individually disabled legacy actions when their domain remains enabled."""
+    if not isinstance(raw_tools, (tuple, list, set)):
+        return set()
+    domains = set(normalize_disabled_llm_tools(raw_tools))
+    return {name for item in raw_tools if (name := str(item).strip()) in LEGACY_LLM_TOOL_TO_DOMAIN
+            and LEGACY_LLM_TOOL_TO_DOMAIN[name] not in domains}
+
+
+def persisted_tool_restrictions(raw_tools: Any) -> list[str]:
+    return sorted(set(normalize_disabled_llm_tools(raw_tools)) | disabled_actions(raw_tools))
+
+
 def resolve_canonical_llm_tool_name(tool_name: str) -> str:
     """Resolve either a canonical 3-tool name or a legacy 16-tool alias to its domain tool."""
     clean = str(tool_name or "").strip()
@@ -376,7 +392,6 @@ UPDATABLE_SETTING_KEYS: frozenset[str] = frozenset({
     "llm_provider_world_gen",
     "vision_provider_map_analyze",
     "image_backend_preference",
-    "nai_model_override",
     "scene_auto_decision_gate",
     "tile_cache_max_mb",
     "default_role_name",

@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -41,6 +42,38 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.svc.config["standalone_port"], 18768)
 
     # ---------------------------------------- M2 complete multi-role isolation
+    async def test_inactive_world_preview_cannot_switch_roles_and_positions_survive_restart(self) -> None:
+        from dataclasses import replace
+        from core.indoor_archetypes import indoor_id
+
+        rid, original, first, _ = self.svc.resolve_active_context()
+        first = self.svc.storage.upsert_presence(replace(first, custom_mood_note="owner-only"))
+        profile = await self.svc.apply_world_template({"template_id": "campus_town", "mode": "new_profile"})
+        target = profile["profile_world"]["world_id"]
+        _, _, preview, _ = self.svc.resolve_active_context(rid, target)
+        self.assertEqual(preview.world_id, target)
+        self.assertEqual(self.svc.storage.get_presence(rid), first)
+        with self.assertRaises(ValueError):
+            self.svc.storage.upsert_presence(preview)
+        with self.assertRaises(ValueError):
+            self.svc.resolve_active_context("different-owner", target)
+        with self.assertRaises(ValueError):
+            self.svc.resolve_active_context(rid, "removed-world")
+        with self.assertRaises(ValueError):
+            self.svc.storage.upsert_world(replace(original, role_id="different-owner"))
+        space = self.svc.storage.list_indoor_spaces(original.world_id)[0]
+        with self.assertRaises(ValueError):
+            await self.svc.update_indoor_space({"world_id": target, "space_id": space.space_id, "action": "add_floor"})
+        with self.assertRaises(ValueError):
+            self.svc.storage.upsert_indoor_space(replace(space, world_id=target))
+        self.assertEqual(len({indoor_id(w, p) for w in ("一", "二") for p in ("图书馆", "咖啡馆")}), 4)
+        await self.svc.switch_world({"world_id": target})
+        self.svc.close()
+        self.svc = MapCompanionService(data_dir=self.data_dir, offline_weather_only=True)
+        self.assertEqual(self.svc.resolve_active_context()[1].world_id, target)
+        await self.svc.switch_world({"world_id": original.world_id})
+        self.assertEqual(self.svc.storage.get_presence(rid).custom_mood_note, "owner-only")
+
     async def test_m2_parallel_roles_a_and_b_zero_cross_contamination(self) -> None:
         # 1. Worlds & canonical role resolution: zero single-owner collapsing onto "companion"
         rid_a, world_a, pres_a, place_a = self.svc.resolve_active_context(role_id="role_alpha")
@@ -196,6 +229,183 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prefs_b["route_line_mode"], "hover_only")
 
     # ---------------------------------------- Stage II spatial interaction hooks
+    async def test_ordered_session_end_is_atomic_and_replay_safe(self) -> None:
+        import asyncio
+        from bridges.companion_bridge import CompanionBridge, CEP_ACTIVITY_SCHEMA
+
+        svc = self.svc
+        bridge = CompanionBridge(svc)
+        rid, world, _, _ = svc.resolve_active_context("role_alpha")
+        _, other, original, _ = svc.resolve_active_context("role_beta")
+        other_rooms = svc.storage.list_indoor_spaces(other.world_id)
+        old = {"schema": CEP_ACTIVITY_SCHEMA, "source": "together", "user_id": "u", "mode": "call",
+               "event": "together_room_created", "role_id": rid, "revision": 1, "session_id": "old"}
+        first = await bridge.on_spatial_interaction(old)
+        self.assertEqual(first["spatial_activity"]["kind"], "voice_call")
+        self.assertEqual(first["spatial_activity"]["label"], "语音通话中")
+        game = {"schema": CEP_ACTIVITY_SCHEMA, "source": "game", "role_id": rid, "user_id": "u",
+                "event": "game_room_created", "game_type": "gomoku", "match_id": "new", "revision": 1}
+        started = await bridge.on_spatial_interaction(game)
+        self.assertEqual(started["spatial_activity"]["game_name"], "五子棋")
+        current = svc.storage.get_presence(rid)
+        for bad in (
+            {**old, "phase": "end", "revision": 2}, {**old, "phase": "update", "revision": 3},
+            {**game, "phase": "unexpected", "revision": 2}, {**game, "active": "false"},
+            {**game, "phase": "end", "revision": 1}, {**game, "phase": "end", "revision": -1},
+            {**game, "phase": "end", "revision": 2, "user_id": "other"},
+            {**game, "role_id": ""}, {**game, "user_id": ""}, {**game, "scope": "group"},
+            {**game, "world_id": other.world_id}, {**game, "match_id": ""},
+            {**game, "role_id": "unknown"}, {**game, "revision": 2},
+        ):
+            self.assertFalse((await bridge.on_spatial_interaction(bad))["accepted"], bad)
+            self.assertEqual(current, svc.storage.get_presence(rid))
+        self.assertIsNone(svc.storage.get_presence("unknown"))
+        self.assertEqual(svc.storage.get_presence(other.role_id), original)
+        self.assertEqual(svc.storage.list_indoor_spaces(other.world_id), other_rooms)
+        self.assertIsNone((await svc.get_state(role_id=rid, user_id="other"))["spatial_activity"])
+        held = await svc.get_state(role_id=rid, user_id="u")
+        self.assertEqual(held["spatial_activity"]["session_id"], "new")
+        self.assertEqual(held["scene_snapshot"]["spatial_activity"], held["spatial_activity"])
+        finish = {**game, "active": False, "revision": 2, "result": {"moves": 7}}
+        with patch.object(svc.storage, "add_place_memory", side_effect=OSError("disk")):
+            self.assertFalse((await bridge.on_spatial_interaction(finish))["accepted"])
+        self.assertEqual(svc.storage.get_presence(rid), current)
+        replies = await asyncio.gather(*(bridge.on_spatial_interaction(finish) for _ in range(8)))
+        self.assertEqual(sum(x["accepted"] for x in replies), 1)
+        self.assertFalse(svc.storage.get_presence(rid).co_present)
+        self.assertIsNone((await svc.get_state(role_id=rid, user_id="u"))["spatial_activity"])
+        svc.close()
+        self.svc = MapCompanionService(plugin_root=ROOT, data_dir=self.data_dir,
+                                       config={"enable_online_routing": False}, offline_weather_only=True)
+        reopened = CompanionBridge(self.svc)
+        for replay in (game, finish):
+            self.assertFalse((await reopened.on_spatial_interaction(replay))["accepted"])
+        matches = [m for m in self.svc.storage.list_place_memories(world.world_id, role_id=rid)
+                   if m.metadata.get("source") == "game"]
+        self.assertEqual(len(matches), 1)
+        self.assertNotIn("session_id", matches[0].metadata)
+
+    async def test_activity_only_lights_the_linked_room_until_redecorated(self) -> None:
+        from dataclasses import replace
+
+        svc = self.svc
+        rid, world, original, home = svc.resolve_active_context()
+        space = svc.storage.get_indoor_space(home.indoor_space_id)
+        start = {"source": "together", "role_id": rid, "activity": "watch_party", "session_id": "home"}
+        self.assertTrue((await svc.on_presence_interaction(start))["lighting_applied"])
+        self.assertEqual(space, svc.storage.get_indoor_space(space.space_id))
+        state = await svc.get_state(role_id=rid)
+        rendered = next(s for s in state["indoor_spaces"] if s["space_id"] == space.space_id)
+        self.assertEqual(rendered["effective_lighting"]["preset"], "screening")
+        self.assertEqual(rendered["lighting"], space.lighting)
+        manual = replace(space, lighting={"brightness": 0.81}, layout_rev=space.layout_rev + 1)
+        svc.storage.upsert_indoor_space(manual)
+        state = await svc.get_state(role_id=rid)
+        self.assertEqual(state["spatial_activity"]["lighting"], {})
+        self.assertFalse(any(s.get("effective_lighting") for s in state["indoor_spaces"]))
+        self.assertTrue((await svc.on_presence_interaction({**start, "active": False}))["ok"])
+        self.assertEqual(manual, svc.storage.get_indoor_space(space.space_id))
+        outdoor = next(p for p in svc.storage.list_places(world.world_id) if not p.indoor_space_id)
+        for index, before in enumerate((
+            replace(original, current_place_id=outdoor.place_id, room_id=None),
+            replace(original, state="commuting", transit={"from_place_id": home.place_id}, room_id=None),
+            replace(original, room_id=None),
+        )):
+            if index == 2:
+                svc.storage.upsert_place(replace(home, indoor_space_id=""))
+            svc.storage.upsert_presence(before)
+            event = {**start, "session_id": f"away-{index}"}
+            result = await svc.on_presence_interaction(event)
+            self.assertTrue(result["accepted"])
+            self.assertFalse(result["lighting_applied"])
+            self.assertFalse(result["spatial_activity"]["room_id"])
+            self.assertFalse(result["spatial_activity"]["furniture_label"])
+            updated = svc.storage.get_presence(rid)
+            for field in ("room_id", "current_place_id", "state", "transit", "activity"):
+                self.assertEqual(getattr(before, field), getattr(updated, field))
+            self.assertTrue((await svc.on_presence_interaction({**event, "phase": "end"}))["ok"])
+        self.assertEqual(manual, svc.storage.get_indoor_space(space.space_id))
+
+    async def test_sleep_push_cannot_be_overwritten_by_projection_or_an_incomplete_snapshot(self):
+        from datetime import datetime, timedelta, timezone
+
+        svc = self.svc
+        rid, _, _, _ = svc.resolve_active_context()
+        wake = datetime.now(timezone.utc) + timedelta(hours=2)
+        svc.apply_sleep_state_change({"role_id": rid, "is_sleeping": True, "planned_wake_at": wake.isoformat()})
+        state = dict(svc._active_sleep_by_role[rid])
+        self.assertEqual(state["source"], "push_on_sleep_state_changed")
+        await svc.get_state(role_id=rid)
+        self.assertEqual(state, svc._active_sleep_by_role[rid])
+        self.assertTrue(svc._resolve_sleep_state(rid, snapshot={"mood": "calm"})["is_sleeping"])
+        self.assertTrue(svc._resolve_sleep_state(
+            rid, snapshot={"is_sleeping": False, "sleep_confirmed": False},
+        )["is_sleeping"])
+        before = svc.storage.get_presence(rid)
+        self.assertFalse(svc.apply_room_hint({"role_id": rid, "room": "study"})["accepted"])
+        self.assertEqual(before, svc.storage.get_presence(rid))
+        late = wake + timedelta(seconds=10)
+        pending = await svc.sync_living_routine(role_id=rid, force=True, now_utc=late, snapshot_override={})
+        self.assertEqual(pending["reason"], "sleep_sync_pending")
+        self.assertEqual(before, svc.storage.get_presence(rid))
+        self.assertTrue(svc.apply_sleep_state_change({"role_id": rid, "is_sleeping": False})["accepted"])
+        self.assertFalse(svc._resolve_sleep_state(rid)["is_sleeping"])
+
+    async def test_sleep_cannot_borrow_another_places_room(self) -> None:
+        from dataclasses import replace
+        from core.sleep_sync import resolve_authoritative_home_bedroom
+
+        svc = self.svc
+        rid, world, state, home = svc.resolve_active_context()
+        space = svc.storage.get_indoor_space(home.indoor_space_id)
+        other = next(p for p in svc.storage.list_places(world.world_id) if p.place_id != home.place_id)
+        misplaced = replace(space, place_id=other.place_id)
+        for invalid in (misplaced, replace(space, world_id="elsewhere")):
+            self.assertEqual(resolve_authoritative_home_bedroom(world, [invalid], [home]), (home, None))
+        svc.storage.upsert_place(replace(home, indoor_space_id=""))
+        svc.storage.upsert_presence(replace(state, current_place_id=other.place_id, room_id="old"))
+        changed = svc.apply_sleep_state_change({"role_id": rid, "is_sleeping": True})
+        self.assertEqual(changed["place_id"], home.place_id)
+        self.assertFalse(changed["room_id"])
+        self.assertFalse(svc.storage.get_presence(rid).room_id)
+
+    async def test_expiry_checks_exact_latest_session_across_users_and_roles(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from core.services.role_scope import bind_scope
+
+        svc = self.svc
+        rid, world, _, _ = svc.resolve_active_context()
+        beta, second, _, _ = svc.resolve_active_context("role_beta")
+        one = {"source": "game", "role_id": rid, "user_id": "one", "session_id": "g", "revision": 1}
+        two = {**one, "user_id": "two"}
+        other = {**one, "role_id": beta}
+        for event in (one, other):
+            self.assertTrue((await svc.on_presence_interaction(event))["accepted"])
+        old = svc.storage.get_presence(rid)
+        other_before = svc.storage.get_presence(beta)
+        self.assertTrue((await svc.on_presence_interaction({**one, "revision": 2, "phase": "update"}))["accepted"])
+        future = datetime.now(timezone.utc) + timedelta(hours=13)
+        renewed, expired = svc._maybe_expire_stale_co_present(old, now_utc=future)
+        self.assertFalse(expired)
+        self.assertNotEqual(old.updated_at, renewed.updated_at)
+        self.assertTrue((await svc.on_presence_interaction(two))["accepted"])
+        self.assertFalse(svc._maybe_expire_stale_co_present(renewed, now_utc=future)[1])
+        latest = svc.storage.get_presence(rid)
+        with patch.object(svc.storage, "upsert_presence", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                svc._maybe_expire_stale_co_present(latest, now_utc=future)
+        self.assertTrue(svc._maybe_expire_stale_co_present(latest, now_utc=future)[1])
+        with bind_scope("two", ""):
+            self.assertIsNone(svc._active_spatial_activity(rid, world.world_id))
+        with bind_scope("one", ""):
+            self.assertIsNotNone(svc._active_spatial_activity(rid, world.world_id))
+            self.assertIsNotNone(svc._active_spatial_activity(beta, second.world_id))
+        self.assertEqual(svc.storage.get_presence(beta), other_before)
+        self.assertTrue(svc._maybe_expire_stale_co_present(other_before, now_utc=future)[1])
+        with bind_scope("one", ""):
+            self.assertIsNone(svc._active_spatial_activity(beta, second.world_id))
+            self.assertIsNotNone(svc._active_spatial_activity(rid, world.world_id))
+
     async def test_stage2_on_presence_interaction_all_four_sources(self) -> None:
         emitted_capsules: list[dict] = []
         self.svc.attach_hooks(
@@ -340,8 +550,9 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(doc["schema"], ROOM_SYNC_SCHEMA)
         self.assertEqual(doc["origin"], "map_companion")
         self.assertEqual(doc["decor_style"], "cabin")
-        self.assertIn("window", doc)
-        self.assertEqual(doc["wardrobe"]["outfit_id"], "outfit_2026_12_04")
+        self.assertIn("window", push_res["room_sync"])
+        self.assertEqual(push_res["room_sync"]["wardrobe"]["outfit_id"], "outfit_2026_12_04")
+        self.assertFalse({"window", "wardrobe", "travel_frame", "furniture", "room_layout"}.intersection(doc))
 
         # Inbound echo from map_companion is skipped cleanly
         echo = await self.svc.apply_room_sync(doc)
@@ -358,6 +569,7 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
             {
                 "schema": ROOM_SYNC_SCHEMA,
                 "origin": "private_companion",
+                "revision": 1,
                 "decor_style": "loft",
                 "window": {
                     "weather_code": "rain",
@@ -378,6 +590,8 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(inbound["style_changed"])
         home_sp_after = self.svc.storage.get_indoor_space(home_sp_before.space_id)
         self.assertEqual(home_sp_after.house_style, "loft")
+        self.assertEqual(home_sp_after.lighting, home_sp_before.lighting)
+        self.assertEqual(home_sp_after.layout_rev, home_sp_before.layout_rev + 1)
         self.assertEqual(len(home_sp_after.rooms), room_count_before)
 
         # /api/state surfaces daily_outfit, last_dream, body_clock, cottage_room_sync in private scope
@@ -393,6 +607,67 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
         state_grp = await self.svc.get_state(scope="group")
         self.assertIsNone(state_grp["last_dream"])
         self.assertNotIn("last_dream", state_grp["scene_snapshot"])
+
+    async def test_public_views_never_lookup_private_album_or_reuse_frame_after_removal(self) -> None:
+        import json
+        from core.world_models import PhotoPin
+
+        rid, world, _, current = self.svc.resolve_active_context()
+        place = next(p for p in self.svc.storage.list_places(world.world_id) if p.place_id != current.place_id)
+        pin = PhotoPin("private_pin", rid, world.world_id, place.place_id, "owner-only-caption",
+                       thumb_ref="./api/photos/image/owner-only", taken_at="2026-03-01T01:02:03+00:00")
+        self.svc.storage.add_photo_pin(pin)
+        frame = self.svc.build_room_sync_payload(role_id=rid)["travel_frame"]
+        self.assertEqual(frame["captured_at"], pin.taken_at)
+        self.assertEqual(frame["place_name"], place.name)
+        self.svc._room_sync_by_role = {rid: {"travel_frame": frame}}
+        with patch.object(self.svc.storage, "list_travel_album", side_effect=AssertionError) as album:
+            for public in (
+                await self.svc.get_bootstrap(scope="group"), await self.svc.get_state(scope="group"),
+                await self.svc.check_world(mode="album", scope="group"),
+                await self.svc.get_scene(scope="group"),
+            ):
+                self.assertNotIn("owner-only", json.dumps(public))
+            album.assert_not_called()
+        self.svc.delete_photo_pin(pin.pin_id, role_id=rid, world_id=world.world_id)
+        self.assertNotIn("owner-only", json.dumps(self.svc.build_room_sync_payload(role_id=rid)))
+
+    async def test_cottage_needs_new_revision_ignores_echo_and_sends_style_only(self) -> None:
+        from bridges.companion_bridge import CompanionBridge, normalize_room_sync_payload
+
+        svc = self.svc
+        bridge = CompanionBridge(svc)
+        rid, world, _, place = svc.resolve_active_context()
+        stored = svc.storage.get_indoor_space(place.indoor_space_id)
+        received = []
+        svc.attach_hooks(room_sync_fn=lambda item: received.append(item) or {"synced": False})
+        request = {"schema": ROOM_SYNC_SCHEMA, "role_id": rid, "world_id": world.world_id,
+                   "space_id": stored.space_id, "origin": "private_companion", "decor_style": "cabin",
+                   "revision": 8, "window": {"lighting": {"brightness": 0.27, "lamps_on": False}},
+                   "travel_frame": {}, "wardrobe": {}}
+        doc = normalize_room_sync_payload(request)
+        self.assertEqual(doc["window"]["lighting"]["brightness"], 0.27)
+        self.assertFalse(doc["window"]["lighting"]["lamps_on"])
+        self.assertEqual(doc["travel_frame"], {})
+        self.assertEqual(doc["revision"], 8)
+        svc.config["sync_cottage_house_style"] = False
+        self.assertFalse((await bridge.on_room_sync(request))["accepted"])
+        self.assertFalse((await svc.apply_room_sync(request))["applied"])
+        self.assertEqual((await svc.push_room_sync(decor_style="cabin"))["sync_status"], "local")
+        self.assertEqual(received, [])
+        self.assertEqual(svc.storage.get_indoor_space(stored.space_id).layout_rev, stored.layout_rev)
+        svc.config["sync_cottage_house_style"] = True
+        self.assertTrue((await bridge.on_room_sync(request))["applied"])
+        for patch in ({"revision": 7}, {"revision": 8}, {"revision": None}, {"origin": "map_companion"},
+                      {"space_id": "gone", "revision": 9}):
+            self.assertFalse((await bridge.on_room_sync({**request, **patch}))["applied"])
+        after = svc.storage.get_indoor_space(stored.space_id)
+        self.assertEqual(after.layout_rev, stored.layout_rev + 1)
+        self.assertEqual(after.lighting, stored.lighting)
+        self.assertTrue(svc.storage.get_indoor_revision(stored.space_id, after.layout_rev))
+        self.assertEqual((await svc.push_room_sync(decor_style="loft"))["sync_status"], "pending")
+        self.assertEqual(len(received), 1)
+        self.assertFalse({"wardrobe", "travel_frame", "lighting", "window", "room_layout"}.intersection(received[0]))
 
     async def test_stage2_bridge_to_service_spatial_and_room_sync_roundtrip(self) -> None:
         from bridges.companion_bridge import CompanionBridge
@@ -428,6 +703,7 @@ class TestPlanAMultiRoleAndSpatialHooks(unittest.IsolatedAsyncioTestCase):
             {
                 "schema": ROOM_SYNC_SCHEMA,
                 "origin": "private_companion",
+                "revision": 1,
                 "decor_style": "washitsu",
                 "window": {"weather_code": "snow", "weather_label": "细雪", "solar_phase": "evening"},
             }

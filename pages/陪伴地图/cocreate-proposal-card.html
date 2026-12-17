@@ -18,7 +18,8 @@
       border: 1px solid var(--mc-line-firm);
       border-radius: var(--mc-r-panel);
       padding: 14px 16px;
-      box-shadow: var(--mc-shadow);
+      box-shadow: var(--mc-shadow-lift);
+      overflow-wrap: anywhere;
     }
     .mc-card-head {
       display: flex;
@@ -64,6 +65,7 @@
       color: var(--mc-text-strong);
       border-radius: var(--mc-r-control);
       padding: 6px 12px;
+      min-height: 44px;
       font-size: var(--mc-text-xs);
       cursor: pointer;
     }
@@ -90,16 +92,18 @@
     <p class="mc-card-summary" id="prop-summary">打开陪伴地图可实时试穿预览。</p>
     <p class="mc-card-status" id="prop-status" aria-live="polite"></p>
     <div class="mc-card-actions">
-      <button type="button" class="mc-card-btn mc-card-btn-primary" id="btn-approve">采纳合并</button>
-      <button type="button" class="mc-card-btn" id="btn-soften">再柔和点</button>
-      <button type="button" class="mc-card-btn" id="btn-reject">取消</button>
-      <a class="mc-card-link" id="prop-link" target="_blank" rel="noopener">在地图中试穿 →</a>
+      <button type="button" class="mc-card-btn mc-card-btn-primary" id="btn-approve" disabled>采纳合并</button>
+      <button type="button" class="mc-card-btn" id="btn-soften" disabled>再柔和点</button>
+      <button type="button" class="mc-card-btn" id="btn-reject" disabled>拒绝提案</button>
+      <a class="mc-card-link" id="prop-link" target="_blank" rel="noopener noreferrer" hidden>在地图中试穿 →</a>
     </div>
   </div>
   <script>
     (function () {
       var currentData = {};
       var busy = false;
+      var resolved = false;
+      const groupView = new URLSearchParams(location.search).get("scope") === "group";
       var bridge = window.AstrBotPluginView || window.AstrBotPluginPage || null;
 
       function setText(id, val) {
@@ -111,12 +115,18 @@
         busy = Boolean(flag);
         ["btn-approve", "btn-soften", "btn-reject"].forEach(function (id) {
           var b = document.getElementById(id);
-          if (b) b.disabled = busy;
+          if (b) b.disabled = busy || resolved || groupView || currentData.scope === "group" || !currentData.proposal_id;
         });
       }
 
       function renderData(data) {
-        currentData = (data && typeof data === "object") ? data : {};
+        currentData = Object.assign({}, data && typeof data === "object" ? data : {});
+        resolved = false;
+        setButtonsDisabled(false);
+        setText("prop-status", "");
+        if (["approved", "rejected"].includes(currentData.decision || currentData.status)) {
+          showDecision({ decision: currentData.decision || currentData.status, already_decided: true });
+        }
         setText("prop-title", currentData.title || "地图共创试穿提案");
         setText("prop-domain", currentData.domain || "cocreate");
         var wcag = currentData.wcag && currentData.wcag.wcag_min_ratio
@@ -129,46 +139,85 @@
           softenBtn.hidden = dom !== "theme" && dom !== "bundle";
         }
         var link = document.getElementById("prop-link");
-        if (link && currentData.preview_url) {
-          var rawUrl = String(currentData.preview_url).trim();
-          if (/^(?:https?:\/\/|\/|#)/i.test(rawUrl)) link.href = rawUrl;
+        link.removeAttribute("href");
+        link.hidden = true;
+        if (!groupView && currentData.scope !== "group" && currentData.preview_url && currentData.proposal_id) {
+          const destination = new URL("./", window.location.href);
+          destination.hash = "cocreate-proposal=" + encodeURIComponent(currentData.proposal_id);
+          link.href = destination.href;
+          link.hidden = false;
         }
       }
 
+      function showDecision(result) {
+        if (result?.conflict || result?.refused || result?.blocked || result?.ok === false) {
+          throw new Error(result.message || "提案已变化，请重新查看。");
+        }
+        if (result?.proposal?.proposal_id && result.proposal.proposal_id !== currentData.proposal_id) {
+          throw new Error("收到的提案编号不匹配，请刷新。");
+        }
+        if (!["approved", "rejected"].includes(result?.decision)) {
+          setText("prop-status", "尚未确认处理结果，请在地图中核对。");
+          return;
+        }
+        resolved = true;
+        setText("prop-status", (result.already_decided ? "此提案此前已" : "本次已") +
+          (result.decision === "approved" ? "采纳。" : "拒绝。"));
+        setButtonsDisabled(false);
+      }
+
+      async function readResult(response) {
+        const body = await response.json();
+        if (!response.ok || body.status !== "ok" || !body.data) throw new Error(body.message || "未收到确认。");
+        return body.data;
+      }
+
       async function dispatchAction(actionId) {
-        if (busy) return;
-        var payload = {
-          proposal_id: String(currentData.proposal_id || ""),
-          expected_revision: Number(currentData.expected_revision || 1)
-        };
+        if (busy || resolved || groupView || currentData.scope === "group" || !currentData.proposal_id) return;
+        const card = currentData;
+        const id = String(card.proposal_id);
+        const expected = Number(card.expected_revision ?? card.base_rev);
+        if (actionId !== "soften" && (!Number.isInteger(expected) || expected < 1)) {
+          setText("prop-status", "缺少提案版本，请在地图中重新查看。");
+          return;
+        }
         setButtonsDisabled(true);
-        setText("prop-status", "正在提交操作…");
+        setText("prop-status", "正在核对提案…");
         try {
-          if (bridge && bridge.view && typeof bridge.view.action === "function") {
-            await bridge.view.action(actionId, payload);
-            setText("prop-status", actionId === "approve" ? "已提交采纳合并。" : actionId === "soften" ? "已请求柔化预览。" : "已取消本次提案。");
-            return;
-          }
-          // Standalone fallback outside AstrBot ChatUI iframe
-          if (actionId === "approve" || actionId === "reject") {
-            var res = await fetch("./api/cocreate/proposals/decide", {
+          if (bridge?.view && typeof bridge.view.action === "function") {
+            const reply = await bridge.view.action(actionId, { proposal_id: id, expected_revision: expected });
+            if (card !== currentData) return;
+            if (actionId !== "soften") showDecision(reply?.data ?? reply);
+            else setText("prop-status", "已请求柔化预览，请在地图中查看。");
+          } else if (actionId !== "soften") {
+            const boot = await readResult(await fetch("./api/bootstrap?scope=private"));
+            const target = boot.world;
+            if (card !== currentData) return;
+            if (boot.edit_version !== 1 || !target?.role_id || !target.world_id ||
+                (card.world_id && target.world_id !== card.world_id) ||
+                (card.role_id && target.role_id !== card.role_id)) {
+              throw new Error("请在原地图窗口核对提案。");
+            }
+            const params = { role_id: target.role_id, world_id: target.world_id, proposal_id: id, scope: "private" };
+            const matches = await readResult(await fetch("./api/cocreate/proposals?" + new URLSearchParams(params)));
+            if (card !== currentData) return;
+            const proposal = matches.proposals?.find(item => item.proposal_id === id);
+            if (matches.world_id !== target.world_id || proposal?.base_rev !== expected) {
+              throw new Error("这份提案已失效或已处理，请在地图中核对。");
+            }
+            const result = await readResult(await fetch("./api/cocreate/proposals/decide", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                proposal_id: payload.proposal_id,
-                decision: actionId,
-                expected_rev: payload.expected_revision
-              })
-            });
-            if (!res.ok) throw new Error("请求失败 (" + res.status + ")");
-            setText("prop-status", actionId === "approve" ? "已采纳并写入时光机账本。" : "已取消提案，原世界零改动。");
+              body: JSON.stringify({ ...params, decision: actionId, expected_rev: expected, base_rev: expected })
+            }));
+            if (card === currentData) showDecision(result);
           } else {
-            setText("prop-status", "请点击右侧「在地图中试穿」体验实时柔化调色。");
+            setText("prop-status", "请在地图中预览柔化效果。");
           }
-        } catch (err) {
-          setText("prop-status", (err && err.message) ? err.message : "操作失败，请稍后重试。");
+        } catch (error) {
+          if (card === currentData) setText("prop-status", error.message || "操作失败，请稍后重试。");
         } finally {
-          setButtonsDisabled(false);
+          if (card === currentData) setButtonsDisabled(false);
         }
       }
 
@@ -196,7 +245,7 @@
               proposal_id: sp.get("proposal_id"),
               title: sp.get("title") || "地图共创试穿提案",
               domain: sp.get("domain") || "theme",
-              expected_revision: Number(sp.get("expected_revision") || 1),
+              expected_revision: Number(sp.get("expected_revision")),
               preview_url: "./#cocreate-proposal=" + encodeURIComponent(sp.get("proposal_id"))
             });
           }

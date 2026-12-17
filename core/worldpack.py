@@ -418,11 +418,14 @@ class WorldPackManager:
         if not path.exists():
             raise FileNotFoundError(f"Template '{preset_id}' not found in {self.presets_dir}")
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return self.parse_bundle_dict(
+        bundle = self.parse_bundle_dict(
             raw,
             override_role_id=override_role_id,
             override_role_name=override_role_name,
         )
+        for edge in bundle.edges:
+            edge.origin = "preset"
+        return bundle
 
     @staticmethod
     def bundle_to_worldpack_v2_dict(bundle: WorldBundle) -> dict[str, Any]:
@@ -682,8 +685,13 @@ class WorldPackManager:
 
         if not isinstance(parsed, dict):
             raise ValueError("世界文件顶层必须为对象结构。")
+        version = parsed.get("schema_version", 1)
+        if isinstance(version, bool) or version not in (1, 2, "1", "2", LEGACY_SCHEMA_VERSION):
+            raise ValueError("无法识别世界包版本，请升级地图后再导入。")
         # Basic anti-XSS guard on serialized text for executable script tags
-        serialized_check = json.dumps(parsed, ensure_ascii=False)
+        serialized_check = json.dumps(parsed, ensure_ascii=False, allow_nan=False)
+        if len(serialized_check.encode()) > MAX_JSON_BYTES:
+            raise ValueError("世界文件超过 4 MB 安全大小上限。")
         if "<script" in serialized_check.lower() or "javascript:" in serialized_check.lower():
             raise ValueError("世界文件包含不安全的脚本内容，已拒绝导入。")
 
@@ -702,28 +710,40 @@ class WorldPackManager:
         safe_slug = re.sub(r"[^A-Za-z0-9_\-]", "_", bundle.world.world_id).strip("_") or "world"
         filename = f"{safe_slug}.worldpack.zip"
         payload = cls.bundle_to_worldpack_v2_dict(bundle)
+        return filename, cls.archive_payload(payload, bundle.embedded_assets)
+
+    @staticmethod
+    def archive_payload(payload: Mapping[str, Any], assets: Mapping[str, bytes]) -> bytes:
+        """Archive exactly the supplied document, without reading any live world state."""
         manifest = {
             "schema_version": WORLDPACK_SCHEMA_VERSION,
-            "world_id": bundle.world.world_id,
-            "name": bundle.world.name,
-            "tagline": bundle.world.tagline,
-            "mode": bundle.world.mode,
-            "place_count": len(bundle.places),
-            "indoor_count": len(bundle.indoor_spaces),
+            "world_id": payload["world_id"],
+            "name": payload["name"],
+            "tagline": payload.get("tagline", ""),
+            "mode": payload["world"]["mode"],
+            "place_count": len(payload["places"]),
+            "indoor_count": len(payload["indoor_spaces"]),
             "exported_at": payload["exported_at"],
         }
 
+        document = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+        if len(document) > MAX_JSON_BYTES or len(assets) + 2 > MAX_ZIP_ENTRIES:
+            raise ValueError("世界包超过可导入的结构或附件数量上限。")
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-            zf.writestr("worldpack.json", json.dumps(payload, ensure_ascii=False, indent=2))
-            for asset_name, asset_bytes in (bundle.embedded_assets or {}).items():
+            zf.writestr("worldpack.json", document)
+            for asset_name, asset_bytes in assets.items():
                 if not asset_bytes:
                     continue
                 safe_name = re.sub(r"[^A-Za-z0-9._\-]", "_", Path(asset_name).name)
                 if safe_name and not safe_name.startswith("."):
                     zf.writestr(f"assets/{safe_name}", bytes(asset_bytes))
-        return filename, buf.getvalue()
+            if sum(item.file_size for item in zf.infolist()) > MAX_UNZIPPED_BYTES:
+                raise ValueError("世界包解压内容过大，请减少所选图片。")
+        if buf.tell() > MAX_ZIP_BYTES:
+            raise ValueError("世界包压缩后超过 20 MB，请减少所选图片。")
+        return buf.getvalue()
 
     @classmethod
     def import_worldpack_bytes(
@@ -759,8 +779,13 @@ class WorldPackManager:
 
             total_uncompressed = 0
             worldpack_member: str | None = None
+            members = set()
             for info in infos:
                 _validate_zip_member_name(info.filename)
+                normalized = info.filename.replace("\\", "/").casefold()
+                if normalized in members:
+                    raise ValueError("世界包存在同名文件。")
+                members.add(normalized)
                 # Reject symlinks (Unix mode S_IFLNK = 0o120000)
                 unix_mode = (info.external_attr >> 16) & 0o170000
                 if unix_mode == 0o120000:
@@ -770,6 +795,8 @@ class WorldPackManager:
                     raise ValueError("WorldPack uncompressed size exceeds safety limit (ZipBomb guard)")
                 lower = info.filename.lower()
                 if lower == "worldpack.json" or lower.endswith("/worldpack.json"):
+                    if worldpack_member is not None:
+                        raise ValueError("世界包中存在多份 worldpack.json。")
                     worldpack_member = info.filename
 
             if worldpack_member is None:
@@ -777,10 +804,14 @@ class WorldPackManager:
                     i.filename for i in infos
                     if i.filename.lower().endswith(".json") and "manifest" not in i.filename.lower()
                 ]
+                if len(json_candidates) > 1:
+                    raise ValueError("世界包缺少明确的世界文档。")
                 if not json_candidates:
                     raise ValueError("WorldPack archive is missing worldpack.json")
                 worldpack_member = json_candidates[0]
 
+            if zf.getinfo(worldpack_member).file_size > MAX_JSON_BYTES:
+                raise ValueError("世界文件超过 4 MB 安全大小上限。")
             raw_json = zf.read(worldpack_member)
             bundle = cls.import_worldpack_json(
                 raw_json,
@@ -793,9 +824,9 @@ class WorldPackManager:
                 if norm_name.startswith("assets/") and not info.is_dir():
                     base = Path(norm_name).name
                     if base and base.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
-                        data = zf.read(info.filename)
-                        if data and len(data) <= 8 * 1024 * 1024:
-                            embedded[base] = data
+                        if base in embedded or not 0 < info.file_size <= 8 * 1024 * 1024:
+                            raise ValueError("世界包中的底图重名、为空或过大。")
+                        embedded[base] = zf.read(info)
             bundle.embedded_assets = embedded
             return bundle
 
@@ -999,17 +1030,8 @@ class WorldPackManager:
                         summary=f"由自然语言描述添加的{extra['city']}远行站点。",
                     )
                 )
-                edges.append(
-                    TransitEdge(
-                        edge_id=f"edge:{home_id}->{epid}:flight",
-                        world_id=world_id,
-                        from_place_id=home_id,
-                        to_place_id=epid,
-                        mode="flight",
-                        label=f"直飞航线 {primary['city']} → {extra['city']}",
-                        duration_min=180.0,
-                    )
-                )
+                # The travel planner can include ground transfers. Do not invent a direct
+                # flight from a residence to a city centre in permanent world topology.
         else:
             archetype_id = str(world_archetype or "").strip().lower()
             if archetype_id not in _CUSTOM_ARCHETYPES_BY_ID:

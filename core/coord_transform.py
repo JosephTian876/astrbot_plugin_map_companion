@@ -1,12 +1,13 @@
 """Pure-math geodesy, China datum transforms (WGS-84 / GCJ-02 / BD-09),
 great-circle interpolation, and polyline progress helpers.
 
-Zero external dependencies — stdlib ``math`` only.
+Standard library only.
 """
 
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections.abc import Sequence
 
 EARTH_RADIUS_KM = 6371.0088
@@ -161,6 +162,18 @@ def bd09_to_gcj02(lat: float, lng: float) -> tuple[float, float]:
     return (gcj_lat, gcj_lng)
 
 
+def checked_lat_lng(lat: object, lng: object) -> tuple[float, float]:
+    """Reject missing, non-finite and out-of-range coordinates without losing zero."""
+    try:
+        point = float(lat), float(lng)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("经纬度参数格式无效") from None
+    if (isinstance(lat, bool) or isinstance(lng, bool)
+            or not (-90 <= point[0] <= 90 and -180 <= point[1] <= 180)):
+        raise ValueError("经纬度参数格式无效")
+    return point
+
+
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     """Compute great-circle distance in kilometers between two WGS-84 points."""
     phi1 = math.radians(lat1)
@@ -217,7 +230,7 @@ def great_circle_points(
     if sin_omega < 1e-7:
         for i in range(n + 1):
             f = i / n
-            points.append((lat1 + (lat2 - lat1) * f, lng1 + (lng2 - lng1) * f))
+            points.append((lat1 + (lat2 - lat1) * f, _short_longitude(lng1, lng2, f)))
         return points
 
     for i in range(n + 1):
@@ -233,47 +246,53 @@ def great_circle_points(
     return points
 
 
-def interpolate_polyline(
-    points: Sequence[Sequence[float]],
-    progress: float,
-) -> tuple[float, float]:
-    """Interpolate a (lat, lng) position along a polyline at ``progress`` in [0, 1]."""
-    if not points:
-        return (0.0, 0.0)
-    if len(points) == 1:
-        return (float(points[0][0]), float(points[0][1]))
+def _short_longitude(start: float, end: float, fraction: float) -> float:
+    if fraction <= 0:
+        return start
+    if fraction >= 1:
+        return end
+    delta = (end - start + 180.0) % 360.0 - 180.0
+    return (start + delta * fraction + 180.0) % 360.0 - 180.0
 
-    t = max(0.0, min(1.0, float(progress)))
-    if t <= 0.0:
-        return (float(points[0][0]), float(points[0][1]))
-    if t >= 1.0:
-        return (float(points[-1][0]), float(points[-1][1]))
 
-    seg_lengths: list[float] = []
-    total = 0.0
-    for idx in range(len(points) - 1):
-        p0 = points[idx]
-        p1 = points[idx + 1]
-        d = haversine_km(float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1]))
-        if d <= 0.0:
-            d = math.hypot(float(p1[0]) - float(p0[0]), float(p1[1]) - float(p0[1]))
-        seg_lengths.append(d)
-        total += d
-
+def compute_cumulative_ratios(
+    waypoints: Sequence[Sequence[float]], *, geographic: bool = True,
+) -> list[float]:
+    """Build one normalized distance index per route. Custom worlds are planar."""
+    if len(waypoints) < 2:
+        return [0.0] if waypoints else []
+    lengths = [0.0]
+    for previous, point in zip(waypoints, waypoints[1:]):
+        a, b = float(previous[0]), float(previous[1])
+        c, d = float(point[0]), float(point[1])
+        distance = haversine_km(a, b, c, d) if geographic else math.hypot(c - a, d - b)
+        lengths.append(lengths[-1] + distance)
+    total = lengths[-1]
     if total <= 1e-12:
-        return (float(points[-1][0]), float(points[-1][1]))
+        return [i / (len(lengths) - 1) for i in range(len(lengths))]
+    return [value / total for value in lengths]
 
-    target = total * t
-    accum = 0.0
-    for idx, seg_len in enumerate(seg_lengths):
-        if accum + seg_len >= target or idx == len(seg_lengths) - 1:
-            local = 0.0 if seg_len <= 1e-12 else (target - accum) / seg_len
-            local = max(0.0, min(1.0, local))
-            p0 = points[idx]
-            p1 = points[idx + 1]
-            lat = float(p0[0]) + (float(p1[0]) - float(p0[0])) * local
-            lng = float(p0[1]) + (float(p1[1]) - float(p0[1])) * local
-            return (round(lat, 6), round(lng, 6))
-        accum += seg_len
 
-    return (float(points[-1][0]), float(points[-1][1]))
+def interpolate_polyline(
+    points: Sequence[Sequence[float]], progress: float, *,
+    cumulative_ratios: Sequence[float] | None = None, geographic: bool = True,
+) -> tuple[float, float]:
+    """Locate a position in a route's immutable distance index, skipping zero-length spans."""
+    if not points:
+        return 0.0, 0.0
+    t = max(0.0, min(1.0, float(progress)))
+    if t <= 0 or len(points) == 1:
+        return float(points[0][0]), float(points[0][1])
+    if t >= 1:
+        return float(points[-1][0]), float(points[-1][1])
+    ratios = cumulative_ratios
+    if not ratios or len(ratios) != len(points) or ratios[0] != 0 or ratios[-1] != 1:
+        ratios = compute_cumulative_ratios(points, geographic=geographic)
+    end = max(1, min(len(points) - 1, bisect_right(ratios, t)))
+    start = end - 1
+    span = ratios[end] - ratios[start]
+    f = min(1.0, max(0.0, (t - ratios[start]) / span)) if span > 0 else 0.0
+    a, b = float(points[start][0]), float(points[start][1])
+    c, d = float(points[end][0]), float(points[end][1])
+    lng = _short_longitude(b, d, f) if geographic else b + (d - b) * f
+    return round(a + (c - a) * f, 6), round(lng, 6)

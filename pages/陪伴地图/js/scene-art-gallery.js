@@ -12,7 +12,7 @@
 import { apiClient } from "./api-client.js";
 import { store } from "./state-store.js";
 import { isImeEventGuarded } from "./ime-guard.js";
-import { resolveAbsoluteImageUrl } from "./android-bridge-helpers.js";
+import { requestImageDownload } from "./android-bridge-helpers.js";
 
 export const DEFAULT_FRAMING = Object.freeze({
   fit_mode: "contain",
@@ -62,12 +62,44 @@ export function detectStageAspectRatio(stageEl) {
   return "3:4";
 }
 
+function artworkTarget(state) {
+  const art = state?.scene_art || state?.scene_snapshot?.scene_art || null;
+  const role_id = String(state?.world?.role_id || "");
+  const world_id = String(state?.world?.world_id || "");
+  const scope = String(state?.scope || "private");
+  const place_id = String(state?.scene_snapshot?.place_id || art?.place_id || "");
+  const art_key = String(art?.art_key || "");
+  const cache_key = String(art?.cache_key || "");
+  const etag = String(art?.etag || "");
+  const src = String(state?.resolvedSceneArtSrc || (art?.has_art === false ? "" : state?.scene_snapshot?.backdrop_url) || "");
+  const has_art = Boolean(art?.has_art || src);
+  const id = art_key || cache_key || src;
+  const key = has_art ? [role_id, world_id, scope, place_id, art_key, cache_key, etag, id].join("|") : "";
+  return { role_id, world_id, scope, place_id, art_key, cache_key, etag, has_art, key };
+}
+
+function responseMatchesTarget(res, target) {
+  if (!res || typeof res !== "object") return true;
+  for (const field of ["role_id", "world_id", "scope", "place_id", "art_key", "cache_key"]) {
+    if (res[field] && target[field] && String(res[field]) !== target[field]) return false;
+  }
+  return true;
+}
+
 export class SceneArtGallery {
   constructor(app) {
     this.app = app;
     this.framing = { ...DEFAULT_FRAMING };
     this._savedFraming = { ...DEFAULT_FRAMING };
     this._lastFramingKey = "";
+    this._lastArtworkKey = "";
+    this._cropTarget = null;
+    this._cropOrigin = null;
+    this._editSeq = 0;
+    this._drafts = new Map();
+    this._persistQueue = [];
+    this._persisting = false;
+    this._activeCropSave = null;
     this.cropAdjusting = false;
     this.pureArtMode = false;
 
@@ -91,29 +123,51 @@ export class SceneArtGallery {
     return typeof document !== "undefined" ? document.getElementById(id) : null;
   }
 
+  _hasPendingFor(key) {
+    return Boolean(
+      (this._activePersist && this._activePersist.target.key === key) ||
+      this._persistQueue.some((item) => item.target.key === key)
+    );
+  }
+
   syncFromState(state) {
     const art = state?.scene_art || state?.scene_snapshot?.scene_art || null;
-    const hasArt = Boolean(state?.resolvedSceneArtSrc || state?.scene_snapshot?.backdrop_url);
-    const cacheKey = String(art?.cache_key || "");
-    const placeId = String(state?.scene_snapshot?.place_id || "");
-    const sig = `${cacheKey}|${placeId}|${JSON.stringify(art?.framing || null)}`;
+    const target = artworkTarget(state);
+    const src = state?.resolvedSceneArtSrc || (art?.has_art === false ? "" : state?.scene_snapshot?.backdrop_url) || "";
+    const hasArt = Boolean(src);
+    if (this._lbSrc && (this._lbTarget !== store.target || src !== this._lbSrc)) this.closeFullscreenLightbox();
+    const sig = `${target.key}|${JSON.stringify(art?.framing || null)}`;
 
-    if (!this.cropAdjusting && sig !== this._lastFramingKey) {
-      this._lastFramingKey = sig;
-      if (art?.framing) {
-        this.framing = normalizeFraming(art.framing);
-        this._savedFraming = { ...this.framing };
+    if (target.key !== this._lastArtworkKey) {
+      if (this.cropAdjusting && this._cropTarget?.key) {
+        this._drafts.set(this._cropTarget.key, { ...this.framing });
       }
+      this.cropAdjusting = false;
+      this._cropTarget = null;
+      this._cropOrigin = null;
+      this._cropDragging = false;
+      this._cropDragStart = null;
+      this._lastArtworkKey = target.key;
+      this._editSeq += 1;
+      this.framing = art?.framing ? normalizeFraming(art.framing) : { ...DEFAULT_FRAMING };
+      this._savedFraming = { ...this.framing };
+      this._lastFramingKey = sig;
+    } else if (!this.cropAdjusting && !this._hasPendingFor(target.key) && sig !== this._lastFramingKey) {
+      this._lastFramingKey = sig;
+      this.framing = art?.framing ? normalizeFraming(art.framing) : { ...DEFAULT_FRAMING };
+      this._savedFraming = { ...this.framing };
     }
 
     const stage = this._el("scene-stage");
+    const pureActive = Boolean(this.pureArtMode && hasArt);
     if (stage) {
       stage.dataset.artFit = this.framing.fit_mode;
       stage.style.setProperty("--art-fx", `${this.framing.focal_x}%`);
       stage.style.setProperty("--art-fy", `${this.framing.focal_y}%`);
       stage.style.setProperty("--art-zoom", String(this.framing.fit_mode === "cover" ? this.framing.zoom : 1.0));
       stage.classList.toggle("is-crop-adjusting", this.cropAdjusting);
-      stage.classList.toggle("is-pure-art", this.pureArtMode && hasArt);
+      stage.classList.toggle("is-pure-art", pureActive);
+      this._syncStageOverlayAccessibility(stage, pureActive);
     }
 
     const fitGroup = this._el("scene-art-fit-group");
@@ -137,6 +191,25 @@ export class SceneArtGallery {
     this._syncCropHud();
   }
 
+  _syncStageOverlayAccessibility(stage, pureActive) {
+    if (!stage) return;
+    const setHiddenTree = (node, hidden) => {
+      if (!node) return;
+      node.inert = Boolean(hidden);
+      if (hidden) node.setAttribute?.("aria-hidden", "true");
+      else node.removeAttribute?.("aria-hidden");
+    };
+    setHiddenTree(stage.querySelector?.(".mc-scene-topbar"), pureActive);
+    setHiddenTree(stage.querySelector?.(".mc-vn-dialogue-dock"), pureActive || this.cropAdjusting);
+  }
+
+  _restoreFocus(targetEl, fallbackId) {
+    const el = targetEl && targetEl.isConnected !== false ? targetEl : this._el(fallbackId);
+    if (el && !el.hidden && !el.disabled) {
+      try { el.focus?.({ preventScroll: true }); } catch (_) {}
+    }
+  }
+
   _syncCropHud() {
     const overlay = this._el("scene-crop-overlay");
     const bar = this._el("scene-crop-bar");
@@ -157,36 +230,60 @@ export class SceneArtGallery {
     }
   }
 
-  async setFitMode(mode, { persist = true } = {}) {
+  setFitMode(mode, { persist = true } = {}) {
+    if (artworkTarget(store.state).key !== this._lastArtworkKey) {
+      this.syncFromState(store.state);
+    }
+    const target = artworkTarget(store.state);
     const clean = mode === "cover" ? "cover" : "contain";
     if (clean === "contain" && this.cropAdjusting) {
       this.cropAdjusting = false;
+      this._cropTarget = null;
+      this._cropOrigin = null;
     }
-    this.framing = { ...this.framing, fit_mode: clean };
-    this._savedFraming = { ...this.framing };
+    const seq = ++this._editSeq;
+    const nextFraming = normalizeFraming({ ...this.framing, fit_mode: clean });
+    this.framing = nextFraming;
     this.syncFromState(store.state);
-    if (persist) {
-      await this._persistFraming({ silent: true });
+    if (!persist || !target.has_art || target.scope === "group") {
+      return Promise.resolve(true);
     }
+    return this._enqueuePersist({ target, framing: nextFraming, seq, silent: true, isCropSave: false });
   }
 
   enterCropAdjust() {
-    if (this.framing.fit_mode !== "cover") {
-      this.framing = { ...this.framing, fit_mode: "cover" };
+    if (artworkTarget(store.state).key !== this._lastArtworkKey) {
+      this.syncFromState(store.state);
     }
-    this._savedFraming = { ...this.framing };
+    const target = artworkTarget(store.state);
+    if (!target.has_art || target.scope === "group") return;
+    this._cropOrigin = { ...this._savedFraming };
+    this._cropTarget = target;
+    this._editSeq += 1;
+    const draft = this._drafts.get(target.key);
+    const base = draft ? normalizeFraming(draft) : this.framing;
+    this.framing = base.fit_mode === "cover" ? { ...base } : { ...base, fit_mode: "cover" };
     this.cropAdjusting = true;
     this.pureArtMode = false;
+    this._cropReturnFocus = typeof document !== "undefined" ? document.activeElement : null;
     this.syncFromState(store.state);
+    this._el("btn-scene-crop-save")?.focus?.({ preventScroll: true });
   }
 
   cancelCropAdjust() {
-    this.framing = { ...this._savedFraming };
+    if (this._cropTarget?.key) this._drafts.delete(this._cropTarget.key);
+    this.framing = { ...(this._cropOrigin || this._savedFraming) };
     this.cropAdjusting = false;
+    this._cropTarget = null;
+    this._cropOrigin = null;
+    this._editSeq += 1;
     this.syncFromState(store.state);
+    this._restoreFocus(this._cropReturnFocus, "btn-scene-crop-adjust");
+    this._cropReturnFocus = null;
   }
 
   resetCropDefault() {
+    this._editSeq += 1;
     this.framing = {
       fit_mode: "cover",
       focal_x: DEFAULT_FRAMING.focal_x,
@@ -196,47 +293,144 @@ export class SceneArtGallery {
     this.syncFromState(store.state);
   }
 
-  async saveCropAdjust() {
-    const ok = await this._persistFraming({ silent: false });
-    if (ok) {
-      this._savedFraming = { ...this.framing };
+  saveCropAdjust() {
+    const live = artworkTarget(store.state);
+    const target = this._cropTarget;
+    if (!target || !target.key || target.key !== live.key) {
+      if (target?.key) this._drafts.set(target.key, { ...this.framing });
       this.cropAdjusting = false;
+      this._cropTarget = null;
+      this._cropOrigin = null;
       this.syncFromState(store.state);
+      this.app?.ui?.toast?.("当前画作已切换，原构图未应用到新画面，请重新确认。", "warn");
+      return Promise.resolve(false);
     }
+    if (target.scope === "group") return Promise.resolve(false);
+    const framing = normalizeFraming(this.framing);
+    const sig = `${target.key}|${this._editSeq}|${JSON.stringify(framing)}`;
+    if (this._activeCropSave && this._activeCropSave.sig === sig) {
+      return this._activeCropSave.promise;
+    }
+    const seq = this._editSeq;
+    const promise = this._enqueuePersist({ target, framing, seq, silent: false, isCropSave: true });
+    this._activeCropSave = { sig, promise };
+    promise.finally(() => {
+      if (this._activeCropSave?.promise === promise) this._activeCropSave = null;
+    });
+    return promise;
   }
 
-  async _persistFraming({ silent = false } = {}) {
-    const art = store.state.scene_art || store.state.scene_snapshot?.scene_art || {};
-    const placeId = store.state.scene_snapshot?.place_id || "";
-    try {
-      const res = await apiClient.saveSceneArtFraming({
-        cache_key: art.cache_key || "",
-        place_id: placeId,
-        fit_mode: this.framing.fit_mode,
-        focal_x: this.framing.focal_x,
-        focal_y: this.framing.focal_y,
-        zoom: this.framing.zoom,
-      });
-      if (res?.framing) {
-        this.framing = normalizeFraming(res.framing);
-        if (store.state.scene_art) {
-          store.set({ scene_art: { ...store.state.scene_art, framing: this.framing } }, "scene_framing");
-        }
+  _enqueuePersist(task) {
+    return new Promise((resolve) => {
+      const entry = { ...task, resolve };
+      if (!this._persisting) {
+        this._runPersist(entry);
+      } else {
+        this._persistQueue.push(entry);
       }
-      if (!silent) this.app.ui?.toast("构图焦点已保存");
-      return true;
-    } catch (err) {
-      if (!silent) this.app.ui?.toast(err.message || "保存构图失败", "risk");
-      return false;
+    });
+  }
+
+  _runPersist(entry) {
+    this._persisting = true;
+    this._activePersist = entry;
+    const { target, framing, seq, silent, isCropSave } = entry;
+    if (artworkTarget(store.state).key !== target.key) {
+      this._finishPersist(entry, false);
+      return;
     }
+    const payload = {
+      role_id: target.role_id,
+      world_id: target.world_id,
+      scope: target.scope,
+      place_id: target.place_id,
+      art_key: target.art_key,
+      cache_key: target.cache_key,
+      etag: target.etag,
+      fit_mode: framing.fit_mode,
+      focal_x: framing.focal_x,
+      focal_y: framing.focal_y,
+      zoom: framing.zoom,
+    };
+    let reqPromise;
+    try {
+      reqPromise = Promise.resolve(apiClient.saveSceneArtFraming(payload));
+    } catch (err) {
+      reqPromise = Promise.reject(err);
+    }
+    reqPromise.then(
+      (res) => {
+        let ok = false;
+        const stillSameArt = artworkTarget(store.state).key === target.key;
+        const validReceipt = Boolean(res && res.ok !== false && !res.refused && responseMatchesTarget(res, target));
+        if (validReceipt && stillSameArt) {
+          const confirmed = res.framing ? normalizeFraming(res.framing) : framing;
+          this._savedFraming = { ...confirmed };
+          const hasNewerQueued = this._persistQueue.some((item) => item.target.key === target.key);
+          if (this._editSeq === seq && !hasNewerQueued) {
+            this.framing = { ...confirmed };
+            this._drafts.delete(target.key);
+            if (isCropSave) {
+              this.cropAdjusting = false;
+              this._cropTarget = null;
+              this._cropOrigin = null;
+              this._restoreFocus(this._cropReturnFocus, "btn-scene-crop-adjust");
+              this._cropReturnFocus = null;
+            }
+            if (store.state.scene_art) {
+              store.set({ scene_art: { ...store.state.scene_art, framing: confirmed } }, "scene_framing");
+            }
+            this._lastFramingKey = `${target.key}|${JSON.stringify(confirmed)}`;
+            this.syncFromState(store.state);
+            if (!silent) this.app.ui?.toast?.("构图焦点已保存");
+          }
+          ok = true;
+        } else if (!validReceipt && stillSameArt && this._editSeq === seq) {
+          this.app.ui?.toast?.(res?.message || "保存构图未获确认，请重试。", "risk");
+        }
+        this._finishPersist(entry, ok);
+      },
+      (err) => {
+        const stillSameArt = artworkTarget(store.state).key === target.key;
+        if (stillSameArt && this._editSeq === seq) {
+          this.app.ui?.toast?.(err?.message || "保存构图失败，可重试。", "risk");
+        }
+        this._finishPersist(entry, false);
+      }
+    );
+  }
+
+  _finishPersist(entry, ok) {
+    this._persisting = false;
+    this._activePersist = null;
+    while (this._persistQueue.length > 0) {
+      const next = this._persistQueue.shift();
+      if (artworkTarget(store.state).key !== next.target.key) {
+        next.resolve(false);
+        continue;
+      }
+      this._runPersist(next);
+      break;
+    }
+    entry.resolve(ok);
   }
 
   togglePureArt(forced = null) {
     const hasArt = Boolean(store.state.resolvedSceneArtSrc || store.state.scene_snapshot?.backdrop_url);
-    if (!hasArt) return;
+    if (!hasArt && forced !== false) return;
+    const prev = this.pureArtMode;
     this.pureArtMode = forced === null ? !this.pureArtMode : Boolean(forced);
-    if (this.pureArtMode) this.cropAdjusting = false;
+    if (this.pureArtMode) {
+      if (!prev) this._pureArtReturnFocus = typeof document !== "undefined" ? document.activeElement : null;
+      this.cropAdjusting = false;
+    }
     this.syncFromState(store.state);
+    if (this.pureArtMode && !prev) {
+      this._el("btn-scene-pure-exit")?.focus?.({ preventScroll: true });
+    } else if (!this.pureArtMode && prev) {
+      this._restoreFocus(this._pureArtReturnFocus, "btn-scene-pure-art");
+      this._pureArtReturnFocus = null;
+    }
   }
 
   openFullscreenLightbox() {
@@ -246,6 +440,7 @@ export class SceneArtGallery {
     const img = this._el("scene-art-lb-img");
     const title = this._el("scene-art-lb-title");
     if (!modal || !img) return;
+    this._lbTarget = store.target;
     this._lbSrc = src;
     this._lbName = `${store.state.scene_snapshot?.place_name || "scene_art"}.png`;
     this._lbZoom = 1.0;
@@ -262,6 +457,14 @@ export class SceneArtGallery {
   }
 
   closeFullscreenLightbox() {
+    this._lbSrc = "";
+    this._lbName = "";
+    this._lbDragging = false;
+    this._lbStart = null;
+    this._lbTarget = null;
+    this._el("scene-art-lb-img")?.removeAttribute("src");
+    const title = this._el("scene-art-lb-title");
+    if (title) title.textContent = "";
     const modal = this._el("scene-art-lightbox");
     if (!modal) return;
     modal.classList.remove("is-open");
@@ -281,31 +484,11 @@ export class SceneArtGallery {
     const src = String(this._lbSrc || "").trim();
     if (!src) return false;
     const safeName = String(this._lbName || "scene_art.png").replace(/[\\/:*?"<>|]+/g, "_") || "scene_art.png";
-    const appBridge = this.app?.mobileUx?.bridge;
-    if (typeof appBridge?.downloadImage === "function" && appBridge.downloadImage(src, safeName)) {
-      return true;
-    }
-    const win = typeof window !== "undefined" ? window : null;
-    if (typeof win?.McAndroidBridge?.downloadImage === "function" && win.McAndroidBridge.downloadImage(src, safeName)) {
-      return true;
-    }
-    if (typeof win?.CompanionAndroidBridge?.downloadImage === "function") {
-      try {
-        win.CompanionAndroidBridge.downloadImage(resolveAbsoluteImageUrl(src, win), safeName);
-        return true;
-      } catch (_) {}
-    }
-    if (typeof document !== "undefined") {
-      const a = document.createElement("a");
-      a.href = src;
-      a.download = safeName;
-      a.rel = "noopener";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      return true;
-    }
-    return false;
+    if (this._lbTarget && this._lbTarget !== store.target) return false;
+    const { ok, native } = requestImageDownload(src, safeName, this.app);
+    if (!ok) this.app?.ui?.toast?.("无法发起下载，请重试。", "risk");
+    else if (!native) this.app?.ui?.toast?.("已发起下载 " + safeName);
+    return ok;
   }
 
   // ==================== 实时陪伴心情浮窗（委托给统一 MoodPopoverController） ====================
@@ -427,13 +610,7 @@ export class SceneArtGallery {
       lbCanvas.addEventListener("pointercancel", stopLb);
     }
 
-    // Mood badge clicks -> toggle unified MoodPopoverController
-    for (const id of ["sidebar-mood-badge", "vn-mood-pill", "sheet-mood-badge"]) {
-      this._el(id)?.addEventListener("click", (e) => {
-        e.stopPropagation();
-        this.app?.moodPopover?.toggle?.(e.currentTarget);
-      });
-    }
+    // Mood badge clicks are bound once in lazy-controllers.js to prevent double-toggle races.
 
     // Close pure art / lightbox on Escape (outside-click for mood popover is handled by MoodPopoverController)
     document.addEventListener("keydown", (e) => {

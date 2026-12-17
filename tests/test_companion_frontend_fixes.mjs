@@ -454,9 +454,8 @@ test("Discoverability: Ctrl+K indexes Perf Tuner, Expansion Hub, Photo Autonomy 
   });
   const perfItem = items.find((x) => x.id === "setting:perf_tuner");
   const hubItem = items.find((x) => x.id === "setting:expansion_hub");
-  palette.executeItem(perfItem);
-  palette.executeItem(hubItem);
-  await new Promise((r) => setTimeout(r, 15));
+  await palette.executeItem(perfItem);
+  await palette.executeItem(hubItem);
   assert.equal(perfOpened, 1, "Executing setting:perf_tuner must open Performance Tuner directly");
   assert.equal(hubOpened, 1, "Executing setting:expansion_hub must open Expansion Hub directly");
 

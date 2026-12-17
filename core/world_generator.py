@@ -13,15 +13,19 @@ Pure ``core/`` module (ZERO AstrBot hard dependency):
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
-import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from . import diagnostics
+from .floorplan import connect_floor, patch_items, relocate_items
+from .indoor_drafts import apply_room_patch, clean_furniture
+from .world_import import prepare_copy, validate_topology
 from .world_models import (
     DEFAULT_CENTER_LAT,
     DEFAULT_CENTER_LNG,
@@ -31,18 +35,15 @@ from .world_models import (
     DEFAULT_VIEWBOX_W,
     VALID_FURNITURE_TYPES,
     VALID_TERRAIN_STYLES,
-    FloorSpec,
+    IndoorCanvas,
     IndoorSpace,
     PlaceNode,
     RoomSpec,
     TransitEdge,
-    World,
     new_id,
     utc_now_iso,
 )
 from .worldpack import WORLDPACK_SCHEMA_VERSION, WorldBundle, WorldPackManager
-
-logger = logging.getLogger(__name__)
 
 CANONICAL_FURNITURE_TYPES: frozenset[str] = VALID_FURNITURE_TYPES
 
@@ -245,7 +246,9 @@ def _rooms_have_overlap_or_out_of_bounds(rooms: list[RoomSpec]) -> bool:
     return False
 
 
-def auto_pack_floorplan_rooms(rooms: list[RoomSpec]) -> list[RoomSpec]:
+def auto_pack_floorplan_rooms(
+    rooms: list[RoomSpec], *, canvas: IndoorCanvas = IndoorCanvas(), preserve: frozenset[str] = frozenset(),
+) -> list[RoomSpec]:
     """Pack 1..8 rooms per floor into a crisp, non-overlapping 2-row architectural grid inside 640x440."""
     if not rooms:
         return []
@@ -257,9 +260,11 @@ def auto_pack_floorplan_rooms(rooms: list[RoomSpec]) -> list[RoomSpec]:
     if len(floor_groups) > 1:
         packed_all: list[RoomSpec] = []
         for fl_rooms in floor_groups.values():
-            packed_all.extend(auto_pack_floorplan_rooms(fl_rooms))
+            packed_all.extend(auto_pack_floorplan_rooms(fl_rooms, canvas=canvas, preserve=preserve))
         return packed_all
     count = len(rooms)
+    if count > 8:
+        raise ValueError("自动排版每层最多 8 间，原户型已保留。请减少房间或另选楼层。")
     origin_x, origin_y = 36.0, 46.0
     total_w, total_h = 568.0, 356.0
 
@@ -300,84 +305,26 @@ def auto_pack_floorplan_rooms(rooms: list[RoomSpec]) -> list[RoomSpec]:
 
     packed: list[RoomSpec] = []
     for idx, (room, (rx, ry, rw, rh)) in enumerate(zip(rooms, layout)):
-        # Auto-assign doorways to ensure full graph connectivity between adjacent rooms
-        doorways = []
-        if idx < (count + 1) // 2:
-            if idx < ((count + 1) // 2) - 1:
-                doorways.append({
-                    "x": rx + rw,
-                    "y": round(ry + rh * 0.45),
-                    "orientation": "right",
-                    "radius": 26,
-                    "to_room_id": rooms[idx + 1].room_id,
-                })
-            elif idx > 0:
-                doorways.append({
-                    "x": rx,
-                    "y": round(ry + rh * 0.45),
-                    "orientation": "left",
-                    "radius": 24,
-                    "to_room_id": rooms[idx - 1].room_id,
-                })
-            if count > 2 and idx == 0:
-                doorways.append({
-                    "x": round(rx + rw * 0.5),
-                    "y": ry + rh,
-                    "orientation": "bottom",
-                    "radius": 26,
-                    "to_room_id": rooms[(count + 1) // 2].room_id,
-                })
-            windows = [{"x": round(rx + rw * 0.18), "y": ry, "w": round(min(132.0, rw * 0.62)), "side": "top"}]
-            if rx + rw >= origin_x + total_w - 2:
-                windows.append({"x": rx + rw, "y": round(ry + 24), "w": round(min(150.0, rh - 48)), "side": "right"})
+        sx, sy = canvas.width / DEFAULT_VIEWBOX_W, canvas.height / DEFAULT_VIEWBOX_H
+        rx, ry = canvas.x + rx * sx, canvas.y + ry * sy
+        rw, rh = rw * sx, rh * sy
+        top = count <= 2 or idx < (count + 1) // 2
+        windows = [{"x": rx + rw * 0.18, "y": ry if top else ry + rh,
+                    "w": min(132 * sx, rw * 0.62), "side": "top" if top else "bottom"}]
+        if room.room_id in preserve:
+            furniture = relocate_items(room, rx, ry, rw, rh)
         else:
-            bot_idx = idx - ((count + 1) // 2)
-            bot_n = count - ((count + 1) // 2)
-            if bot_idx < bot_n - 1:
-                doorways.append({
-                    "x": rx + rw,
-                    "y": round(ry + rh * 0.42),
-                    "orientation": "right",
-                    "radius": 26,
-                    "to_room_id": rooms[idx + 1].room_id,
-                })
-            else:
-                doorways.append({
-                    "x": round(rx + rw - 52),
-                    "y": ry + rh,
-                    "orientation": "bottom",
-                    "radius": 26,
-                    "to_room_id": "exterior",
-                })
-            windows = [{"x": round(rx + rw * 0.2), "y": ry + rh, "w": round(min(114.0, rw * 0.52)), "side": "bottom"}]
-
-        furniture = _normalize_room_furniture(room.furniture, room.kind, rx, ry, rw, rh)
+            furniture = _normalize_room_furniture(room.furniture, room.kind, rx, ry, rw, rh)
         ra_x = round(rx + rw * 0.48, 1)
         ra_y = round(ry + rh * 0.58, 1)
-        ua_x = round(min(rx + rw - 24.0, ra_x + 42.0), 1)
-        ua_y = round(min(ry + rh - 22.0, ra_y + 16.0), 1)
-        packed.append(
-            RoomSpec(
-                room_id=room.room_id,
-                name=room.name,
-                kind=room.kind,
-                icon=room.icon,
-                floor_id=getattr(room, "floor_id", "F1") or "F1",
-                flooring=getattr(room, "flooring", "oak_plank") or "oak_plank",
-                x=rx,
-                y=ry,
-                w=rw,
-                h=rh,
-                door=doorways[0] if doorways else {},
-                doorways=doorways,
-                windows=windows,
-                furniture=furniture,
-                ambient_text=room.ambient_text or f"安静舒适的{room.name}，柔和光线在室内的角落缓缓流动。",
-                role_anchor={"x": ra_x, "y": ra_y},
-                user_anchor={"x": ua_x, "y": ua_y},
-                anchor=[round(ra_x / DEFAULT_VIEWBOX_W, 4), round(ra_y / DEFAULT_VIEWBOX_H, 4)],
-            )
-        )
+        packed.append(replace(
+            room, x=rx, y=ry, w=rw, h=rh, door={}, doorways=[], windows=windows, furniture=furniture,
+            ambient_text=room.ambient_text or f"安静舒适的{room.name}，柔和光线在室内的角落缓缓流动。",
+            role_anchor={"x": ra_x, "y": ra_y},
+            user_anchor={"x": min(rx + rw - 16, ra_x + 42), "y": min(ry + rh - 16, ra_y + 16)},
+            anchor=canvas.normalized(ra_x, ra_y),
+        ))
+    connect_floor(packed, canvas)
     return packed
 
 
@@ -424,7 +371,7 @@ def _normalize_room_furniture(
         (rx + rw - 38, ry + 26),
         (rx + rw - 38, ry + rh - 38),
     ]
-    for idx, item in enumerate(raw_items[:8]):
+    for idx, item in enumerate(raw_items):
         raw_type = str(item.get("type") or "desk").strip().lower()
         ftype = FURNITURE_ALIASES.get(raw_type, raw_type if raw_type in VALID_FURNITURE_TYPES else "desk")
         dw, dh = default_sizes.get(ftype, (40.0, 40.0))
@@ -445,6 +392,7 @@ def _normalize_room_furniture(
         fx = max(rx + 8.0, min(fx, rx + rw - fw - 8.0))
         fy = max(ry + 24.0, min(fy, ry + rh - fh - 8.0))
         entry = {
+            **{key: item[key] for key in ("id", "item_id") if key in item},
             "type": ftype,
             "label": str(item.get("label") or ftype)[:24],
             "x": round(fx, 1),
@@ -727,7 +675,7 @@ def _synthesize_fallback_persona_world(
             role_id=role_id,
             role_name=clean_name,
             name=f"{title_prefix}{base_title}专属世界",
-            description=text[:240] if text else base.world.description,
+            description=base.world.description,
             tags=list({*base.world.tags, "persona_generated"}),
             created_at=utc_now_iso(),
             updated_at=utc_now_iso(),
@@ -778,7 +726,7 @@ def _synthesize_fallback_persona_world(
         )
 
     bundle, _ = WorldPackManager.build_world_from_prompt(
-        text or "温暖安静的专属居所与街区",
+        "温暖安静的专属居所与街区",
         role_id=role_id,
         role_name=clean_name,
     )
@@ -835,33 +783,35 @@ async def generate_world_from_persona(
                     raw_str = str(raw_res or "")
                 parsed = extract_json_object(raw_str)
 
-            # Force unique world_id and proper role identity
+            # Model IDs are only references within this document, never local storage keys.
             parsed = dict(parsed)
-            if not parsed.get("world_id") or str(parsed.get("world_id")) in _PERSONA_TEMPLATE_IDS:
-                parsed["world_id"] = new_id("world")
+            world_fields = dict(parsed["world"]) if isinstance(parsed.get("world"), Mapping) else {}
             if preferred_mode in ("real", "custom"):
-                parsed["mode"] = preferred_mode
+                world_fields["mode"] = preferred_mode
             if preferred_theme:
-                parsed["theme_id"] = preferred_theme
+                world_fields["theme_id"] = preferred_theme
+            parsed["world"] = world_fields
             parsed["schema_version"] = WORLDPACK_SCHEMA_VERSION
             bundle = WorldPackManager.parse_bundle_dict(
                 parsed,
                 override_role_id=role_id,
                 override_role_name=clean_name,
             )
-            bundle = WorldPackValidator.validate_and_repair(bundle)
+            validate_topology(bundle)
+            generated = prepare_copy(WorldPackValidator.validate_and_repair(bundle), None)
+            bundle = replace(generated, world=replace(generated.world, role_name=clean_name))
             used_llm = True
         except Exception as exc:
-            fallback_reason = str(exc)
-            warnings_list.append(f"模型返回格式降级处理：{exc}")
-            logger.warning("Persona LLM world generation fell back to deterministic builder: %s", exc)
+            fallback_reason = type(exc).__name__
+            warnings_list.append("未能验证生成结果，已采用本地模板。")
+            diagnostics.logger.warning("Persona LLM world generation fell back to deterministic builder: %s", type(exc).__name__)
             bundle = None
     elif not callable(llm_callable):
         fallback_reason = "no_llm_configured"
 
     if bundle is None:
-        bundle = _synthesize_fallback_persona_world(
-            clean_persona,
+        bundle = await asyncio.to_thread(
+            _synthesize_fallback_persona_world, clean_persona,
             clean_name,
             role_id,
             presets_dir,
@@ -878,7 +828,7 @@ async def generate_world_from_persona(
                 ),
             )
 
-    saved_path = _persist_generated_world(bundle, target_worlds_dir)
+    saved_path = await asyncio.to_thread(_persist_generated_world, bundle, target_worlds_dir) if target_worlds_dir else None
     saved_str = str(saved_path) if saved_path else ""
     return {
         "bundle": bundle,
@@ -891,7 +841,7 @@ async def generate_world_from_persona(
         "persisted_path": saved_str,
         "summary": (
             f"已根据「{clean_name}」的人设{'由智能模型定制' if used_llm else '智能匹配'}生成专属世界「{bundle.world.name}」，"
-            f"含 {len(bundle.places)} 处地点与 {len(bundle.indoor_spaces[0].rooms) if bundle.indoor_spaces else 0} 间室内格局（已永久保存，后续 0 消耗复用）。"
+            f"含 {len(bundle.places)} 处地点与 {len(bundle.indoor_spaces[0].rooms) if bundle.indoor_spaces else 0} 间室内格局。"
         ),
     }
 
@@ -905,7 +855,7 @@ def design_floorplan_rooms(
     world_id: str = "",
     place_id: str = "",
     theme: str = "muji_paper",
-    append_if_single: bool = True,
+    mode: str = "append",
 ) -> IndoorSpace:
     """Create or update an ``IndoorSpace`` from natural-language/LLM room specs with auto layout."""
     if isinstance(rooms_input, str):
@@ -927,44 +877,84 @@ def design_floorplan_rooms(
     else:
         raise ValueError("rooms_json 格式无效。")
 
-    new_rooms = [RoomSpec.from_dict(dict(item)) for item in raw_list if isinstance(item, Mapping)]
-    if not new_rooms:
-        raise ValueError("请至少提供 1 个有效房间。")
-
-    # If caller passes 1-2 new rooms on an existing floorplan with unique names, merge gracefully!
-    if existing_space is not None and append_if_single and len(new_rooms) <= 2:
-        existing_ids = {r.room_id for r in existing_space.rooms}
-        existing_names = {r.name for r in existing_space.rooms}
-        if not any(r.room_id in existing_ids or r.name in existing_names for r in new_rooms) and len(existing_space.rooms) + len(new_rooms) <= 8:
-            merged_rooms = auto_pack_floorplan_rooms([*existing_space.rooms, *new_rooms])
-            return replace(
-                existing_space,
-                name=(space_name or existing_space.name).strip(),
-                subtitle=(description or existing_space.subtitle).strip(),
-                rooms=merged_rooms,
-            )
-
-    if _rooms_have_overlap_or_out_of_bounds(new_rooms):
-        final_rooms = auto_pack_floorplan_rooms(new_rooms)
+    if not raw_list or not all(isinstance(item, Mapping) for item in raw_list):
+        raise ValueError("请提供非空的房间对象列表。")
+    if mode not in {"append", "update", "rebuild"}:
+        raise ValueError("请选择新增 append、修改 update 或重建 rebuild。")
+    if mode == "update" and not existing_space:
+        raise ValueError("当前地点没有可修改的室内空间。")
+    if existing_space:
+        draft = IndoorSpace.from_dict(existing_space.to_dict())
     else:
-        final_rooms = [
-            replace(
-                r,
-                furniture=_normalize_room_furniture(r.furniture, r.kind, r.x, r.y, r.w, r.h),
-                door=r.door or (r.doorways[0] if r.doorways else {"x": r.x + r.w, "y": round(r.y + r.h * 0.45), "orientation": "right", "radius": 26}),
-                doorways=r.doorways or [r.door or {"x": r.x + r.w, "y": round(r.y + r.h * 0.45), "orientation": "right", "radius": 26}],
-            )
-            for r in new_rooms
-        ]
+        draft = IndoorSpace(space_id=new_id("indoor"), place_id=place_id, world_id=world_id,
+                            name="定制室内空间", theme=theme)
+    draft.name = space_name.strip() or draft.name
+    draft.subtitle = description.strip() or draft.subtitle
+    canvas = IndoorCanvas.parse(draft.viewbox, strict=True)
+    existing = {room.room_id: room for room in draft.rooms}
+    selected: set[str] = set()
+    affected: set[str] = set()
+    automatic: set[str] = set()
+    manual: set[str] = set()
+    default_floor = draft.floors[0].floor_id if draft.floors else "F1"
+    if mode == "rebuild":
+        draft.rooms, draft.floors = [], []
 
-    return IndoorSpace(
-        space_id=existing_space.space_id if existing_space else new_id("indoor"),
-        place_id=place_id or (existing_space.place_id if existing_space else ""),
-        world_id=world_id or (existing_space.world_id if existing_space else ""),
-        name=(space_name or (existing_space.name if existing_space else "定制室内空间")).strip(),
-        subtitle=(description or (existing_space.subtitle if existing_space else f"定制 {len(final_rooms)} 室格局")).strip(),
-        theme=existing_space.theme if existing_space else theme,
-        exterior_label=existing_space.exterior_label if existing_space else "窗外风景",
-        backdrop_mode="vector",
-        rooms=final_rooms,
-    )
+    for raw in raw_list:
+        patch = dict(raw)
+        rid = str(patch.get("room_id") or patch.get("id") or "").strip()
+        name = str(patch.get("name") or "").strip()
+        if patch.get("id") and rid != str(patch["id"]).strip():
+            raise ValueError("房间编号不一致，请重新选择。")
+        matching = [r.room_id for r in existing.values() if r.name.strip().casefold() == name.casefold()]
+        if mode == "append" and (rid in existing or matching):
+            choices = [rid] if rid in existing else matching
+            raise ValueError(f"已有同名或同编号房间。修改请用 update 并指定 room_id（{'、'.join(choices)}）。")
+        if mode == "update" and not rid:
+            if len(matching) != 1:
+                raise ValueError(f"请指定唯一的 room_id（{'、'.join(matching) or '未找到房间'}）。")
+            rid = matching[0]
+        if rid in selected:
+            raise ValueError("房间编号重复，未更改户型。")
+        previous = existing.get(rid)
+        if mode == "update" and previous is None:
+            raise ValueError("指定房间已变更，请重新选择。")
+        if "furniture" in patch:
+            if not isinstance(patch["furniture"], list):
+                raise ValueError("家具必须为列表。")
+            patch["furniture"] = [{"type": obj} if isinstance(obj, str) else obj for obj in patch["furniture"]]
+        explicit = "bounds" in patch or any(k in patch for k in "xywh")
+        if previous:
+            room = previous
+            if mode == "update" and patch.get("floor_id", room.floor_id) != room.floor_id:
+                raise ValueError("目标楼层不一致，请重新选择房间。")
+            if mode == "update" and "furniture" in patch:
+                patch["furniture"] = patch_items(room, patch["furniture"])
+            apply_room_patch(room, patch, canvas)
+        else:
+            if not name:
+                raise ValueError("新增房间需要填写名称。")
+            room = RoomSpec.from_dict({"room_id": rid, "floor_id": patch.get("floor_id") or default_floor,
+                                       "name": name, "kind": patch.get("kind")}, canvas=canvas)
+            apply_room_patch(room, {k: v for k, v in patch.items() if k != "furniture"}, canvas)
+            if "furniture" in patch:
+                room.furniture = clean_furniture(room, patch["furniture"])
+        selected.add(room.room_id)
+        if mode != "update":
+            fid = str(patch.get("floor_id") or room.floor_id).strip()
+            floor = draft.find_floor(fid) or draft.add_floor(fid)
+            room.floor_id = floor.floor_id
+            floor.rooms.append(room)
+            draft._sync_floors_and_rooms(prefer_floors=True)
+            (manual if explicit else automatic).add(room.floor_id)
+        if mode != "update" or explicit or {"door", "doorways"} & patch.keys():
+            affected.add(room.floor_id)
+    if manual & automatic:
+        raise ValueError("同一楼层请为每间新增房间指定范围，或全部使用自动排版。")
+    for floor in draft.floors:
+        if floor.floor_id in automatic:
+            floor.rooms = auto_pack_floorplan_rooms(floor.rooms, canvas=canvas, preserve=frozenset(existing))
+        elif floor.floor_id in affected:
+            connect_floor(floor.rooms, canvas)
+    draft._sync_floors_and_rooms(prefer_floors=True)
+    return draft

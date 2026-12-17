@@ -118,6 +118,35 @@ class TestV23OverhaulBackendAndHttp(AioHTTPTestCase):
                 for s in spaces
             ))
 
+    async def test_full_draft_preserves_unedited_room_and_door_connections(self) -> None:
+        async def home():
+            data = (await (await self.client.get("/api/bootstrap")).json())["data"]
+            return next(s for s in data["indoor_spaces"] if s["place_id"] == "apt:home")
+
+        space = await home()
+        before = space["rooms"][0]
+        self.assertEqual(before["doorways"][0]["to_room_id"], "study_room")
+        space["floors"][0]["rooms"][1]["flooring"] = "tatami"
+        rooms = [{k: room[k] for k in ("room_id", "door", "flooring", "furniture", "windows", "anchor")}
+                 for floor in space["floors"] for room in floor["rooms"]]
+        response = await self.client.post("/api/indoor/update", json={
+            "space_id": space["space_id"], "action": "save_draft", "base_rev": space["layout_rev"],
+            "floors": space["floors"], "rooms": rooms,
+        })
+        self.assertEqual(response.status, 200)
+        saved = await home()
+        self.assertEqual(saved["rooms"][1]["flooring"], "tatami")
+        self.assertEqual(saved["rooms"][0], before)
+        self.assertEqual(saved["floors"][0]["rooms"][0], before)
+        moved = {**before["door"], "y": before["door"]["y"] + 4}
+        edited = await self.svc.update_indoor_space({
+            "space_id": space["space_id"], "action": "update_room", "base_rev": saved["layout_rev"],
+            "room_id": before["room_id"], "door": moved,
+        })
+        doors = edited["indoor_space"]["rooms"][0]["doorways"]
+        self.assertEqual(doors[0], {**before["doorways"][0], **moved})
+        self.assertEqual(doors[1:], before["doorways"][1:])
+
     async def test_indoor_save_draft_persists_furniture_flooring_and_anchors(self) -> None:
         r_boot = await self.client.get("/api/bootstrap")
         boot = (await r_boot.json())["data"]
@@ -151,6 +180,110 @@ class TestV23OverhaulBackendAndHttp(AioHTTPTestCase):
         self.assertEqual(target.furniture[0]["rotation"], 90)
         self.assertAlmostEqual(target.furniture[0]["x"], 120.5, places=1)
         self.assertAlmostEqual(target.anchor[0], 0.42, places=3)
+
+    async def test_world_editor_preserves_visits_and_binds_one_primary_residence(self) -> None:
+        from dataclasses import replace
+
+        svc = self.svc
+        rid, world, initial, home = svc.resolve_active_context()
+        store = svc.storage
+        candidates = [p for p in store.list_places(world.world_id) if p.place_id != home.place_id]
+        venue, new_home, other = candidates[:3]
+        svc.ensure_place_indoor_space(venue.place_id)
+        original_room = store.get_indoor_space(home.indoor_space_id)
+        venue = store.get_place(world.world_id, venue.place_id)
+        before = await svc.get_bootstrap()
+        self.assertEqual([x["place_id"] for x in before["nodes"] if x["is_home"]], [home.place_id])
+        change = dict(role_id=rid, world_id=world.world_id, base_world_revision=before["world_revision"],
+                      backdrop_revision=before["backdrop_revision"], expected_current_place_id=initial.current_place_id)
+        store.upsert_place(replace(venue, visit_count=777, familiarity_score=0.9, fog_state="visited"))
+        self.assertEqual((await svc.get_state())["world_revision"], before["world_revision"])
+        nodes = before["places"]
+        request = {**change, "places": nodes, "home_place_id": new_home.place_id,
+                   "space_links": {home.indoor_space_id: new_home.place_id},
+                   "fog_changes": {other.place_id: "hidden"}}
+        for bad in (dict(base_world_revision="old"), dict(role_id="wrong"), dict(world_id="wrong"),
+                    dict(backdrop_revision="old"), dict(expected_current_place_id="elsewhere"),
+                    dict(places=nodes + [nodes[0]]), dict(space_links={home.indoor_space_id: venue.place_id})):
+            with self.assertRaises(ValueError):
+                await svc.save_world_editor_draft({**request, **bad})
+        with patch.object(store, "rebind_indoor_space", side_effect=OSError("no space")):
+            with self.assertRaises(OSError):
+                await svc.save_world_editor_draft(request)
+        self.assertEqual(store.get_indoor_space(home.indoor_space_id).place_id, home.place_id)
+        self.assertEqual((await svc.get_bootstrap())["world_revision"], before["world_revision"])
+        saved = await svc.save_world_editor_draft(request)
+        self.assertTrue(saved["rollback_snapshot_id"])
+        current = await svc.get_state()
+        self.assertEqual(current["world_revision"], saved["world_revision"])
+        self.assertEqual(current["world"]["home_place_id"], new_home.place_id)
+        self.assertEqual([p["place_id"] for p in current["nodes"] if p["is_home"]], [new_home.place_id])
+        self.assertEqual(store.get_place(world.world_id, venue.place_id).visit_count, 777)
+        self.assertEqual(store.get_place(world.world_id, venue.place_id).indoor_space_id, venue.indoor_space_id)
+        self.assertEqual(store.get_place(world.world_id, home.place_id).kind, home.kind)
+        self.assertFalse(store.get_place(world.world_id, home.place_id).indoor_space_id)
+        self.assertEqual(store.get_place(world.world_id, new_home.place_id).indoor_space_id, home.indoor_space_id)
+        moved = store.get_indoor_space(home.indoor_space_id)
+        self.assertEqual((moved.place_id, moved.layout_rev), (new_home.place_id, original_room.layout_rev + 1))
+        self.assertNotIn(other.place_id, current["world"]["discovered_place_ids"])
+        with self.assertRaises(ValueError):
+            await svc.save_world_editor_draft(request)
+        with self.assertRaises(ValueError):
+            await svc.switch_world({"role_id": rid, "expected_world_id": "wrong", "world_id": world.world_id})
+
+    async def test_late_world_vision_result_stays_with_its_original_backdrop(self) -> None:
+        import asyncio
+
+        svc = self.svc
+        started, release = asyncio.Event(), asyncio.Event()
+        async def analyze(system_prompt, user_prompt, images):
+            started.set()
+            await release.wait()
+            return json.dumps({
+                "recommended_home_id": "second",
+                "places": [{"id": "first", "name": "旧住所", "kind": "home"},
+                           {"id": "second", "name": "新基地", "kind": "home"}],
+            })
+
+        svc.attach_hooks(vision_llm_callable=analyze)
+        selection = svc.world_edit_target({})
+        request = asyncio.create_task(svc.analyze_world_map_vision(
+            selection, image_ref="data:image/png;base64," + base64.b64encode(_make_png()).decode(),
+        ))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        svc.update_backdrop_state(target="vector", backdrop_mode="custom_image", backdrop_cache_key="new-key")
+        release.set()
+        late = await request
+        self.assertTrue(late["stale"])
+        self.assertFalse(late["ok"])
+        self.assertEqual(late["draft"]["backdrop_revision"], selection["backdrop_revision"])
+        self.assertEqual([p["is_home"] for p in late["draft"]["places"]], [False, True])
+        self.assertTrue(late["affected_spaces"])
+        with self.assertRaises(ValueError):
+            await svc.save_world_editor_draft(late["draft"])
+
+    async def test_world_edit_does_not_create_lost_targets_or_merge_reverse_routes(self) -> None:
+        svc = self.svc
+        boot = await svc.get_bootstrap()
+        rid, world, _, place = svc.resolve_active_context()
+        other = next(p for p in svc.storage.list_places(world.world_id) if p.place_id != place.place_id)
+        operation = dict(role_id=rid, world_id=world.world_id, base_world_revision=boot["world_revision"])
+        for invalid in (dict(action="update", place_id="gone", name="ghost"),
+                        dict(action="create", place_id=place.place_id, name="collision")):
+            with self.assertRaises(ValueError):
+                svc.upsert_place({**operation, **invalid})
+        edge = dict(from_place_id=place.place_id, to_place_id=other.place_id,
+                    bidirectional=False, mode="walk", edge_id="one", duration_min=9)
+        reverse = {**edge, "from_place_id": other.place_id, "to_place_id": place.place_id, "edge_id": "two"}
+        with self.assertRaises(ValueError):
+            svc.upsert_edge({**operation, **edge, "to_place_id": "gone"})
+        applied = await svc.save_world_editor_draft({**operation, "places": boot["places"], "edges": [edge, reverse]})
+        self.assertEqual({(e["edge_id"], e["origin"], e["bidirectional"]) for e in applied["edges"]},
+                         {("one", "manual", False), ("two", "manual", False)})
+        self.assertIsNone(svc.storage.get_place(world.world_id, "gone"))
+        old = await self.client.post("/api/world/editor/save", json={"world_id": world.world_id,
+                                                                   "places": boot["places"]})
+        self.assertEqual(old.status, 400)
 
     async def test_uploaded_world_map_endpoints_vision_draft_editor_save_and_worldpack_zip(self) -> None:
         # 1. Switch to custom world & upload custom map image
@@ -222,6 +355,9 @@ class TestV23OverhaulBackendAndHttp(AioHTTPTestCase):
             "/api/world/editor/save",
             json={
                 "world_id": "mobile_ark",
+                "role_id": draft["role_id"],
+                "base_world_revision": draft["base_world_revision"],
+                "backdrop_revision": draft["backdrop_revision"],
                 "places": draft["places"],
                 "edges": draft["routes"],
                 "home_place_id": draft["places"][0]["place_id"],
@@ -237,12 +373,40 @@ class TestV23OverhaulBackendAndHttp(AioHTTPTestCase):
         # 6. .worldpack.zip export bundles embedded custom backdrop asset and restores cleanly
         r_exp = await self.client.get("/api/worldpack/export?world_id=mobile_ark&format=base64")
         self.assertEqual(r_exp.status, 200)
-        zip_b64 = (await r_exp.json())["data"]["base64"]
-        self.assertTrue(bool(zip_b64))
         import zipfile
+        public = (await r_exp.json())["data"]["base64"]
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(public))) as zf:
+            self.assertEqual(set(zf.namelist()), {"manifest.json", "worldpack.json"})
+            doc = json.loads(zf.read("worldpack.json"))
+            self.assertEqual(doc["initial_presence"], {})
+            self.assertNotIn("role_id", doc["world"])
+            self.assertFalse(any("lat" in place for place in doc["places"]))
+        url = "/api/worldpack/export?world_id=mobile_ark&assets=world"
+        preview = (await (await self.client.get(url + "&format=preview")).json())["data"]
+        digest = preview["preview_hash"]
+        self.assertEqual(len(digest), 64)
+        rejected = await self.client.get(url + "&include_names=1&preview_hash=" + digest)
+        self.assertEqual(rejected.status, 409)
+        r_exp = await self.client.get(url + "&preview_hash=" + digest)
+        self.assertEqual(r_exp.status, 200)
+        reviewed = (await r_exp.json())["data"]
+        self.assertEqual(reviewed["preview_hash"], digest)
+        zip_b64 = reviewed["base64"]
+        self.assertTrue(bool(zip_b64))
         with zipfile.ZipFile(io.BytesIO(base64.b64decode(zip_b64)), "r") as zf:
             names = zf.namelist()
             self.assertTrue(any(n.startswith("assets/") for n in names), f"Expected bundled custom map asset in zip, got {names}")
+        # Import into an independent data directory to rule out accidental local cache hits.
+        from bridges.scene_art.common import sanitize_and_strip_exif
+        with tempfile.TemporaryDirectory() as target:
+            copy = MapCompanionService(data_dir=target, offline_weather_only=True)
+            try:
+                restored = copy.import_worldpack({"base64": zip_b64}, cleaner=sanitize_and_strip_exif)
+                key = restored["world"]["vector_map"]["backdrop_cache_key"]
+                self.assertTrue(key.startswith("wp_"))
+                self.assertTrue((Path(target) / "map_art" / (key + ".png")).is_file())
+            finally:
+                copy.close()
 
     async def test_scene_chat_handler_and_reply_override_private_only(self) -> None:
         calls: list[dict] = []

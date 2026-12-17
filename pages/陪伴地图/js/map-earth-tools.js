@@ -5,11 +5,12 @@
  * - 严格中立全球地标目录，零任何硬编码私人设定。
  */
 
+import { sampleElevationMeters } from "./map-engine-perf.js";
 import { isPlaceUndiscovered } from "./journey-planner.js";
 import { apiClient } from "./api-client.js";
 import { attachPhotoPinErrorFallback, resolvePhotoSrc } from "./photo-pin-hydrator.js";
 import { registerLocalPlacesProvider, registerNaturalEarthCities, searchLocalGlobalPlaces } from "./map-local-search-index.js";
-import { buildTetherGreatCircleCoords, isCompanionTravelling, isDistanceArcVisible, isEdgeOnDemandVisible, isGroundTransitMode, normalizeWaypointsLngLat, splitPolylineByProgress } from "./route-geometry.js";
+import { buildTetherGreatCircleCoords, isCompanionTravelling, isDistanceArcVisible, visibleRoutes, activeRoute, isGroundTransitMode, normalizeWaypointsLngLat, splitPolylineByProgress } from "./route-geometry.js";
 export { registerLocalPlacesProvider, registerNaturalEarthCities };
 export { buildInteractiveElevationProfile, computeElevationProfileData, interpolateElevationSampleAtRatio, mountInteractiveElevationProfile } from "./map-elevation-replay.js";
 export {
@@ -79,7 +80,7 @@ export function formatAltitudeByUnit(meters, unitSystem = "metric") {
 }
 
 export function formatElevationByUnit(meters, unitSystem = "metric") {
-  if (!Number.isFinite(meters)) return "海拔: --";
+  if (!Number.isFinite(meters)) return "暂无海拔";
   if (Math.abs(meters) <= 1) return "海平面";
   if (meters < -1) {
     const depthM = Math.abs(meters);
@@ -460,7 +461,7 @@ export function syncWeatherOverlayLayers(map, visible, tpl) {
 }
 
 export function sampleTerrainElevationPath(map, points = [], greatCircleFn = null, maxSamples = 24) {
-  if (!map || typeof map.queryTerrainElevation !== "function" || !Array.isArray(points) || points.length < 2) return [];
+  if (!map || !Array.isArray(points) || points.length < 2) return [];
   const allCoords = [];
   for (let i = 1; i < points.length; i += 1) {
     const a = points[i - 1], b = points[i];
@@ -468,20 +469,13 @@ export function sampleTerrainElevationPath(map, points = [], greatCircleFn = nul
     for (let j = i === 1 ? 0 : 1; j < seg.length; j += 1) allCoords.push(seg[j]);
   }
   if (allCoords.length < 2) return [];
-  const stride = Math.max(1, Math.floor(allCoords.length / maxSamples));
+  const count = Math.max(2, Math.min(allCoords.length, Math.floor(maxSamples)));
   const samples = [];
-  for (let i = 0; i < allCoords.length; i += stride) {
-    const [lng, lat] = allCoords[i];
-    try {
-      const elev = map.queryTerrainElevation([lng, lat], { exaggerated: false });
-      if (Number.isFinite(elev)) samples.push({ lat, lng, elevM: elev });
-    } catch (_) {}
+  for (let i = 0; i < count; ++i) {
+    const [lng, lat] = allCoords[Math.round(i * (allCoords.length - 1) / (count - 1))];
+    const elevM = sampleElevationMeters(map, lng, lat);
+    samples.push({ lat, lng, elevM });
   }
-  const last = allCoords[allCoords.length - 1];
-  try {
-    const elev = map.queryTerrainElevation(last, { exaggerated: false });
-    if (Number.isFinite(elev)) samples.push({ lat: last[1], lng: last[0], elevM: elev });
-  } catch (_) {}
   return samples;
 }
 
@@ -755,7 +749,8 @@ export function computeFogExplorationStats(state) {
 export function buildFogOfWarGeoJson(state) {
   const veilFeatures = [];
   const haloFeatures = [];
-  if (!state?.showFog) return { veilFeatures, haloFeatures };
+  const familiarity = String(state?.world?.world_familiarity || "").trim().toLowerCase();
+  if (!state?.showFog || familiarity === "all_known") return { veilFeatures, haloFeatures };
 
   const places = (state?.places || []).filter((p) => p && Number.isFinite(Number(p.lat)) && Number.isFinite(Number(p.lng)));
   if (!places.length) return { veilFeatures, haloFeatures };
@@ -776,32 +771,46 @@ export function buildFogOfWarGeoJson(state) {
     }
   }
 
-  // 合并相交的已点亮圆环，确保所有孔洞严格不相交（零三角剖分伪影）
+  // 先按近似坐标去重，再完整合并所有相交圆环（支持跨越日界线，彻底消除 40 次上限截断与自交孔洞）
   const distKm = (a, b) => {
     const dLat = (b.lat - a.lat) * DEG2RAD;
-    const dLng = (b.lng - a.lng) * DEG2RAD;
+    let dLngDeg = b.lng - a.lng;
+    if (dLngDeg > 180) dLngDeg -= 360;
+    if (dLngDeg < -180) dLngDeg += 360;
+    const dLng = dLngDeg * DEG2RAD;
     const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * DEG2RAD) * Math.cos(b.lat * DEG2RAD) * Math.sin(dLng / 2) ** 2;
     return EARTH_RADIUS_KM * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(Math.max(0, 1 - h)));
   };
-  let merged = litCircles.map((c) => ({ ...c }));
+  const dedup = new Map();
+  for (const c of litCircles) {
+    const k = `${Math.round(c.lat * 2000)}:${Math.round(c.lng * 2000)}`;
+    const prev = dedup.get(k);
+    if (!prev || c.radiusKm > prev.radiusKm) dedup.set(k, { ...c, weight: (prev?.weight || 0) + 1 });
+    else prev.weight += 1;
+  }
+  const merged = [...dedup.values()];
   let changed = true;
+  const maxPasses = Math.max(64, merged.length * 4);
   let guard = 0;
-  while (changed && guard < 40) {
+  while (changed && guard < maxPasses) {
     changed = false;
     guard += 1;
-    outer: for (let i = 0; i < merged.length; i += 1) {
-      for (let j = i + 1; j < merged.length; j += 1) {
+    for (let i = 0; i < merged.length; i += 1) {
+      for (let j = merged.length - 1; j > i; j -= 1) {
         const d = distKm(merged[i], merged[j]);
         if (d < merged[i].radiusKm + merged[j].radiusKm + 0.14) {
           const rNew = Math.min(18, Math.max(merged[i].radiusKm, merged[j].radiusKm, (d + merged[i].radiusKm + merged[j].radiusKm) * 0.52));
+          let lngB = merged[j].lng;
+          if (lngB - merged[i].lng > 180) lngB -= 360;
+          if (lngB - merged[i].lng < -180) lngB += 360;
+          const midLng = ((((merged[i].lng + lngB) * 0.5) + 540) % 360) - 180;
           merged[i] = {
             lat: (merged[i].lat + merged[j].lat) * 0.5,
-            lng: (merged[i].lng + merged[j].lng) * 0.5,
+            lng: midLng,
             radiusKm: rNew,
           };
           merged.splice(j, 1);
           changed = true;
-          break outer;
         }
       }
     }
@@ -860,11 +869,9 @@ export function buildStateOverlayGeoJson(state, greatCircleFn, { hoveredRouteKey
   const selectedPlaceId = state?.selectedPlaceId || null;
   const edgeFeatures = [];
   if (state?.showTrails !== false) {
-    for (const edge of state?.edges || []) {
-      const vis = isEdgeOnDemandVisible(edge, { hoveredRouteKey, selectedPlaceId, snap, travelling });
-      if (!vis.visible) continue;
-      const a = placeMap.get(edge.from_place_id), b = placeMap.get(edge.to_place_id);
-      if (!a || !b || !Number.isFinite(a.lat) || !Number.isFinite(b.lat)) continue;
+    for (const { edge, vis } of visibleRoutes(state, { hoveredRouteKey, selectedPlaceId, snap, travelling })) {
+      const a = edge.from || placeMap.get(edge.from_place_id), b = edge.to || placeMap.get(edge.to_place_id);
+      if (![a?.lat, a?.lng, b?.lat, b?.lng].every(Number.isFinite)) continue;
       const realCoords = normalizeWaypointsLngLat(edge.waypoints);
       const hasRealWaypoints = realCoords.length >= 3;
       const coords = realCoords.length >= 2 ? realCoords : greatCircleFn(a.lat, a.lng, b.lat, b.lng, 36);
@@ -886,15 +893,9 @@ export function buildStateOverlayGeoJson(state, greatCircleFn, { hoveredRouteKey
   }
   const transitTraversedFeatures = [];
   const transitRemainingFeatures = [];
-  const tr = state?.showTrails !== false ? snap?.transit : null;
-  if (tr && isGroundTransitMode(tr.mode)) {
-    let trCoords = normalizeWaypointsLngLat(tr.waypoints);
-    if (trCoords.length < 2) {
-      const matchEdge = (state?.edges || []).find(
-        (e) => (tr.edge_id && e.edge_id === tr.edge_id) || (e.from_place_id === tr.from_place_id && e.to_place_id === tr.to_place_id)
-      );
-      trCoords = normalizeWaypointsLngLat(matchEdge?.waypoints);
-    }
+  const tr = activeRoute(state);
+  if (tr && isGroundTransitMode(tr.mode) && tr.progress !== null) {
+    const trCoords = tr.coords;
     if (trCoords.length >= 2) {
       const split = splitPolylineByProgress(trCoords, Number(tr.progress) || 0);
       if (split.traversed.length >= 2) {
@@ -1054,48 +1055,6 @@ export function attachFallbackLabelsLayer(map, { layerMode = "satellite", labels
     } catch (_) {}
   }
   elevateCompanionOverlayLayers(map);
-}
-
-export async function saveSearchedLandmarkAction(apiClient, state, item, onToast) {
-  try {
-    await apiClient.upsertPlace({
-      world_id: state?.world?.world_id,
-      place: {
-        name: item.name || "探索地标", city: item.city || "", region_name: item.region || "",
-        kind: ["mountain", "ocean", "coordinate"].includes(item.kind) ? "landmark" : item.kind || "landmark",
-        lat: Number(item.lat), lng: Number(item.lng), timezone: item.timezone || "UTC",
-        summary: `${item.region || ""} ${item.city || ""} 探索收藏地标`.trim(),
-      },
-    });
-    onToast?.(`已将「${item.name}」收藏为当前世界地标`);
-  } catch (err) {
-    onToast?.(err?.message || "收藏地标失败", "warn");
-  }
-}
-
-export async function inviteToSearchedPlaceAction(apiClient, state, item, onToast) {
-  try {
-    let targetPlaceId = item.place_id || "";
-    if (!targetPlaceId) {
-      const saved = await apiClient.upsertPlace({
-        world_id: state?.world?.world_id,
-        place: {
-          name: item.name || "探索目的地", city: item.city || "", region_name: item.region || "",
-          kind: "landmark", lat: Number(item.lat), lng: Number(item.lng), timezone: item.timezone || "UTC",
-          summary: `通过全球搜索前往「${item.name || "目的地"}」`,
-        },
-      });
-      targetPlaceId = saved?.place?.place_id || "";
-    }
-    if (targetPlaceId) {
-      await apiClient.startTravel({ role_id: state?.world?.role_id, world_id: state?.world?.world_id, to_place_id: targetPlaceId, mode: "flight" });
-      onToast?.(`已邀伙伴启程飞往「${item.name}」`);
-    } else {
-      onToast?.(`已飞往「${item.name}」`);
-    }
-  } catch (err) {
-    onToast?.(err?.message || "发起行程失败，已飞往该坐标", "warn");
-  }
 }
 
 export function computeCompassPopoverPosition({

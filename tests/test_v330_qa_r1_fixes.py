@@ -12,6 +12,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import tempfile
 import unittest
@@ -295,6 +296,10 @@ class TestV330QaR1Fixes(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(host.snapshot_calls, before)
 
         # 3. get_connected_role_profile hits 45s TTL cache (and supports explicit invalidation)
+        pending_bg = list(getattr(self.svc, "_bg_tasks", ()))
+        if pending_bg:
+            await asyncio.gather(*pending_bg, return_exceptions=True)
+        self.svc.flush_pending_device_io()
         bridge.invalidate_role_profile_cache()
         before_snap = host.snapshot_calls
         p1 = bridge.get_connected_role_profile()

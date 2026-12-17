@@ -12,6 +12,7 @@
  * 5. `setSourceDataIfChanged`：GeoJSON 内容指纹脏检，数据不变时零 `setData()` Worker 往返。
  */
 
+import { canRetryTile } from "./map-tile-errors.js";
 import { probeWebGLSupportCached } from "./webgl-probe.js";
 import { resolveDragPanInertia } from "./map-mobile-gestures.js";
 
@@ -170,7 +171,7 @@ export function sampleCachedDemElevationMeters(map, lng, lat, sourceId = "world-
     const pos = lngLatToTilePixel(lng, lat, can.z, dim);
     if (pos.x !== can.x || pos.y !== can.y) continue;
     try {
-      const v = Number(tile.dem.get(pos.px, pos.py));
+      const v = tile.dem.get(pos.px, pos.py);
       if (Number.isFinite(v) && v > -12000 && v < 10000) {
         bestZ = can.z;
         bestVal = v;
@@ -180,23 +181,30 @@ export function sampleCachedDemElevationMeters(map, lng, lat, sourceId = "world-
   return bestVal;
 }
 
-/** 同步采样当前视口 5 点无夸张高程极差（m）；优先 `queryTerrainElevation`，地形关闭态直读已缓存 DEM 瓦片。 */
-export function sampleViewportElevationRelief(map, { sourceId = "world-terrain-dem" } = {}) {
-  const pts = buildViewportReliefSamplePoints(map);
-  if (!pts.length) return null;
-  const hasLiveTerrain = Boolean(map?.getTerrain?.());
-  const vals = [];
-  for (const pt of pts) {
-    let v = null;
-    if (hasLiveTerrain && typeof map.queryTerrainElevation === "function") {
-      try {
-        const q = map.queryTerrainElevation(pt, { exaggerated: false });
-        if (Number.isFinite(Number(q))) v = Number(q);
-      } catch (_) {}
+// Bundled MapLibre multiplies its terrain query by the mesh exaggeration.
+// Direct DEM pixels are already metres and must never be divided again.
+export function sampleElevationMeters(map, lng, lat, defaultSource = "world-terrain-dem") {
+  if (!Number.isFinite(lng) || !Number.isFinite(lat) || Math.abs(lat) > 90) return null;
+  let source = defaultSource;
+  try {
+    const terrain = map?.getTerrain?.();
+    source = terrain?.source || defaultSource;
+    const scale = Number(terrain?.exaggeration ?? 1);
+    if ((terrain || typeof map.getTerrain !== "function") && Number.isFinite(scale) && scale > 0) {
+      const value = map.queryTerrainElevation?.([lng, lat]);
+      if (Number.isFinite(value)) {
+        // MapLibre also returns zero for an unpopulated terrain tile.
+        if (value !== 0 || !map.terrain?.tileManager) return value / scale;
+      }
     }
-    if (v === null) v = sampleCachedDemElevationMeters(map, pt[0], pt[1], sourceId);
-    if (v !== null && Number.isFinite(v)) vals.push(v);
-  }
+  } catch (_) { /* Style transition: try the active source's decoded tiles. */ }
+  try { return sampleCachedDemElevationMeters(map, lng, lat, source); }
+  catch (_) { return null; }
+}
+
+export function sampleViewportElevationRelief(map, { sourceId = "world-terrain-dem" } = {}) {
+  const vals = buildViewportReliefSamplePoints(map)
+    .map(([lng, lat]) => sampleElevationMeters(map, lng, lat, sourceId)).filter(Number.isFinite);
   if (vals.length < 3) return null;
   let minM = Infinity;
   let maxM = -Infinity;
@@ -207,27 +215,34 @@ export function sampleViewportElevationRelief(map, { sourceId = "world-terrain-d
   return { reliefM: Number((maxM - minM).toFixed(2)), minM, maxM, samples: vals.length };
 }
 
-const _terrariumProbeCache = new Map();
-const _terrariumProbeInflight = new Map();
+const terrainProbes = new WeakMap();
 
-function viewportReliefCellKey(map) {
-  const c = map?.getCenter?.();
-  if (!c || !Number.isFinite(Number(c.lat)) || !Number.isFinite(Number(c.lng))) return "";
-  const t = lngLatToTilePixel(Number(c.lng), Number(c.lat), TERRAIN_PROBE_ZOOM, 256);
-  return `${t.z}/${t.x}/${t.y}`;
+function currentTerrainProbe(map) {
+  const source = map.getSource?.("world-terrain-dem");
+  const style = map.style;
+  const src = source?.tiles ? source : map.getStyle?.()?.sources?.["world-terrain-dem"];
+  const template = src?.tiles?.[0];
+  if (!template || src.encoding !== "terrarium" || !/^https?:\/\//i.test(template)) return null;
+  let context = terrainProbes.get(map);
+  if (context?.source !== source || context?.style !== style || context?.template !== template) {
+    context = { source, style, template, cache: new Map(), pending: new Map() };
+    terrainProbes.set(map, context);
+  }
+  return context;
 }
 
-async function probeViewportReliefAsync(map, cellKey, { sourceId = "world-terrain-dem" } = {}) {
-  if (!cellKey || typeof fetch !== "function") return null;
-  if (_terrariumProbeCache.has(cellKey)) return _terrariumProbeCache.get(cellKey);
-  if (_terrariumProbeInflight.has(cellKey)) return _terrariumProbeInflight.get(cellKey);
-  const src = map?.getStyle?.()?.sources?.[sourceId];
-  const tpl = Array.isArray(src?.tiles) ? src.tiles[0] : "";
-  if (!tpl || !/^https?:\/\//i.test(tpl)) return null;
-  const pts = buildViewportReliefSamplePoints(map);
-  if (!pts.length) return null;
-  const [zStr, xStr, yStr] = cellKey.split("/");
-  const url = tpl.replace("{z}", zStr).replace("{x}", xStr).replace("{y}", yStr);
+function viewportReliefCellKey(points) {
+  return points.map(([lng, lat]) => {
+    const p = lngLatToTilePixel(lng, lat, TERRAIN_PROBE_ZOOM, 256);
+    return [p.x, p.y, p.px, p.py].join("/");
+  }).join("|");
+}
+
+async function readTerrainTile(context, tile) {
+  const { template, cache, pending } = context;
+  const url = template.replace("{z}", tile.z).replace("{x}", tile.x).replace("{y}", tile.y);
+  if (cache.has(url)) return cache.get(url);
+  if (pending.has(url)) return pending.get(url);
   const task = (async () => {
     try {
       const resp = await fetch(url, { credentials: "same-origin" });
@@ -249,29 +264,36 @@ async function probeViewportReliefAsync(map, cellKey, { sourceId = "world-terrai
         if (!ctx) return null;
         ctx.drawImage(bmp, 0, 0, w, h);
         const data = ctx.getImageData(0, 0, w, h).data;
-        const vals = [];
-        for (const [lng, lat] of pts) {
-          const tp = lngLatToTilePixel(lng, lat, TERRAIN_PROBE_ZOOM, w);
-          const px = tp.x === Number(xStr) ? tp.px : clamp(tp.x < Number(xStr) ? 0 : w - 1, 0, w - 1);
-          const py = tp.y === Number(yStr) ? tp.py : clamp(tp.y < Number(yStr) ? 0 : h - 1, 0, h - 1);
-          const idx = (py * w + px) * 4;
-          vals.push(decodeTerrariumRgbMeters(data[idx], data[idx + 1], data[idx + 2]));
-        }
-        const reliefM = Number((Math.max(...vals) - Math.min(...vals)).toFixed(2));
-        if (_terrariumProbeCache.size >= 32) _terrariumProbeCache.delete(_terrariumProbeCache.keys().next().value);
-        _terrariumProbeCache.set(cellKey, reliefM);
-        return reliefM;
+        const decoded = { data, w, h };
+        if (cache.size >= 12) cache.delete(cache.keys().next().value);
+        cache.set(url, decoded);
+        return decoded;
       } finally {
         bmp.close?.();
       }
     } catch (_) {
       return null;
     } finally {
-      _terrariumProbeInflight.delete(cellKey);
+      pending.delete(url);
     }
   })();
-  _terrariumProbeInflight.set(cellKey, task);
+  pending.set(url, task);
   return task;
+}
+
+async function probeViewportReliefAsync(context, points) {
+  const center = lngLatToTilePixel(...points[0], TERRAIN_PROBE_ZOOM);
+  const tile = await readTerrainTile(context, center);
+  if (!tile || tile.w !== tile.h) return null;
+  const vals = [];
+  for (const [lng, lat] of points) {
+    const p = lngLatToTilePixel(lng, lat, center.z, tile.w);
+    if (p.x !== center.x || p.y !== center.y) continue;
+    const idx = (p.py * tile.w + p.px) * 4;
+    const { data } = tile;
+    if (data[idx + 3]) vals.push(decodeTerrariumRgbMeters(data[idx], data[idx + 1], data[idx + 2]));
+  }
+  return vals.length < 3 ? null : Math.max(...vals) - Math.min(...vals);
 }
 
 /** Google Earth 级单遍不透明 3D 建筑材质色阶（零半透双遍 Depth+Blend 开销，卫星/夜景依旧精致通透）。 */
@@ -366,8 +388,7 @@ export function createErroredTileRetryController(map, {
   cancel = (id) => clearTimeout(id),
 } = {}) {
   if (!map) return null;
-  const attempts = new Map();
-  const timers = new Map();
+  const retries = new Map();
   let destroyed = false;
 
   const getTileManager = (srcId) => map.style?.tileManagers?.[srcId] || map.style?.sourceCaches?.[srcId] || null;
@@ -381,104 +402,104 @@ export function createErroredTileRetryController(map, {
     const tm = getTileManager(srcId);
     return tm?.getSource?.()?.type === "vector";
   };
-  const isPermanentStatus = (err) => {
-    const s = Number(err?.status ?? err?.statusCode);
-    if (s === 400 || s === 401 || s === 403 || s === 404) return true;
-    const msg = String(err?.message || "");
-    return /\b(400|401|403|404)\b/i.test(msg);
+  const forget = entry => {
+    if (!entry) return;
+    if (entry.timer != null) cancel(entry.timer);
+    retries.delete(entry.key);
   };
-  const reloadTileInPlace = (srcId, rawKey) => {
-    if (destroyed) return false;
-    const tm = getTileManager(srcId);
-    if (!tm || typeof tm._reloadTile !== "function") return false;
-    const inView = tm._inViewTiles;
-    const lookupKey = inView?.getTileById?.(rawKey) ? rawKey : (inView?.getTileById?.(Number(rawKey)) ? Number(rawKey) : rawKey);
-    const tile = inView?.getTileById?.(lookupKey);
-    if (!tile || tile.state === "loaded" || tile.state === "loading") return false;
+  const resetAttempts = () => {
+    for (const entry of retries.values()) forget(entry);
+  };
+  const visibleKey = entry => {
+    if (destroyed || retries.get(entry.key) !== entry || getTileManager(entry.source) !== entry.manager) return null;
+    const tiles = entry.manager?._inViewTiles;
+    for (const key of [entry.id, Number(entry.id)]) {
+      if (tiles?.getTileById?.(key) === entry.tile) return key;
+    }
+    return null;
+  };
+  const reload = entry => {
+    const id = visibleKey(entry);
+    if (id === null || entry.tile.state === "loaded") {
+      if (retries.get(entry.key) === entry) forget(entry);
+      return false;
+    }
+    if (entry.tile.state !== "errored" && entry.tile.state !== "unloaded") return false;
     try {
-      tm._reloadTile(lookupKey, "reloading");
+      entry.manager._reloadTile(id, "reloading");
       map.triggerRepaint?.();
       return true;
     } catch (_) {
       return false;
     }
   };
-  const scheduleRetry = (srcId, rawKey) => {
-    if (destroyed || !srcId || !rawKey) return false;
-    const mapKey = `${srcId}:${rawKey}`;
-    if (timers.has(mapKey)) return true;
-    const prev = attempts.get(mapKey) || 0;
-    if (prev >= maxRetries) return false;
-    const nextAttempt = prev + 1;
-    attempts.set(mapKey, nextAttempt);
-    const delay = Math.max(0, baseDelayMs * Math.pow(2, prev));
-    const tid = schedule(() => {
-      timers.delete(mapKey);
-      reloadTileInPlace(srcId, rawKey);
+  const scheduleRetry = (ev, auth = false) => {
+    if (destroyed || !ev?.tile) return false;
+    const source = String(ev.sourceId || "");
+    const id = tileKeyOf(ev.tile);
+    const manager = getTileManager(source);
+    if (!source || !id || !manager || (!auth && !isTrackedSource(source))) return false;
+    const key = source + ":" + id;
+    let entry = retries.get(key);
+    if (entry && (entry.manager !== manager || entry.tile !== ev.tile)) {
+      if (visibleKey(entry) !== null) return false;
+      forget(entry);
+      entry = null;
+    }
+    if (!auth && !canRetryTile(ev.error)) {
+      forget(entry);
+      return false;
+    }
+    if (entry?.timer != null) return true;
+    if (!entry) {
+      entry = { key, source, id, manager, tile: ev.tile, count: 0 };
+      retries.set(key, entry);
+    }
+    if (entry.count >= maxRetries) return false;
+    const delay = Math.max(0, baseDelayMs * Math.pow(2, entry.count++));
+    entry.auth = auth;
+    entry.timer = schedule(() => {
+      entry.timer = null;
+      reload(entry);
     }, delay);
-    timers.set(mapKey, tid);
     return true;
   };
 
   return {
-    onTileError(ev) {
-      if (destroyed || !ev?.tile) return false;
-      const srcId = String(ev.sourceId || "");
-      if (!isTrackedSource(srcId) || isPermanentStatus(ev.error)) return false;
-      const key = tileKeyOf(ev.tile);
-      return scheduleRetry(srcId, key);
-    },
-    scheduleAuthRetry(ev) {
-      if (destroyed || !ev?.tile) return false;
-      const srcId = String(ev.sourceId || "");
-      const key = tileKeyOf(ev.tile);
-      if (!srcId || !key) return false;
-      return scheduleRetry(srcId, key);
-    },
-    resetAttempts() {
-      attempts.clear();
-    },
+    onTileError: ev => scheduleRetry(ev),
+    scheduleAuthRetry: ev => scheduleRetry(ev, true),
+    resetAttempts,
     onTileLoaded(ev) {
-      const srcId = String(ev?.sourceId || "");
-      const key = tileKeyOf(ev?.tile);
-      if (!srcId || !key) return;
-      const mapKey = `${srcId}:${key}`;
-      if (ev?.tile?.state === "loaded") {
-        attempts.delete(mapKey);
-        if (timers.has(mapKey)) { try { cancel(timers.get(mapKey)); } catch (_) {} timers.delete(mapKey); }
-      }
+      if (ev?.tile?.state !== "loaded") return;
+      const entry = retries.get(ev.sourceId + ":" + tileKeyOf(ev.tile));
+      if (entry?.tile === ev.tile) forget(entry);
     },
-    healVisibleErroredTiles() {
+    healVisibleErroredTiles({ authRefreshed = false } = {}) {
       if (destroyed) return 0;
-      const managers = map.style?.tileManagers || map.style?.sourceCaches;
-      if (!managers || typeof managers !== "object") return 0;
       let healed = 0;
-      for (const [srcId, tm] of Object.entries(managers)) {
-        if (!tm || !isTrackedSource(srcId) || typeof tm._reloadTile !== "function") continue;
-        const ids = tm._inViewTiles?.getAllIds?.();
-        if (!ids) continue;
-        for (const id of ids) {
-          const tile = tm._inViewTiles.getTileById?.(id);
-          if (!tile) continue;
-          if (tile.state === "errored" || tile.state === "unloaded") {
-            const mapKey = `${srcId}:${String(id)}`;
-            if (timers.has(mapKey)) continue;
-            const prev = attempts.get(mapKey) || 0;
-            if (prev >= maxRetries) continue;
-            attempts.set(mapKey, prev + 1);
-            if (reloadTileInPlace(srcId, id)) healed += 1;
-          }
+      // Missing tiles without an error event may be permanent 404s. Only revisit known failures.
+      for (const entry of [...retries.values()]) {
+        if (visibleKey(entry) === null || entry.tile.state === "loaded") {
+          forget(entry);
+          continue;
+        }
+        if (entry.auth && authRefreshed) {
+          forget(entry);
+          scheduleRetry({ sourceId: entry.source, tile: entry.tile }, true);
+          continue;
+        }
+        if (entry.auth || entry.timer != null || entry.count >= maxRetries) continue;
+        if (reload(entry)) {
+          entry.count++;
+          healed++;
         }
       }
       return healed;
     },
-    getAttemptCount: (srcId, key) => attempts.get(`${srcId}:${key}`) || 0,
+    getAttemptCount: (source, id) => retries.get(source + ":" + id)?.count || 0,
     destroy() {
-      if (destroyed) return;
       destroyed = true;
-      for (const tid of timers.values()) { try { cancel(tid); } catch (_) {} }
-      timers.clear();
-      attempts.clear();
+      resetAttempts();
     },
   };
 }
@@ -820,28 +841,33 @@ export function applyTerrainStateForEngine(engine, map, { isMapStyleAlive }) {
   const terrainAllowed = Boolean(engine.terrainEnabled && !engine.terrainDegraded && map.getSource("world-terrain-dem"));
   let localReliefM = null;
   if (terrainAllowed && engine.renderTier !== "flat" && !engine.forceTerrainMesh && z >= TERRAIN_CITY_RELIEF_CHECK_ZOOM) {
-    const cellKey = viewportReliefCellKey(map);
     const sampled = sampleViewportElevationRelief(map);
+    const context = sampled ? null : currentTerrainProbe(map);
     if (sampled) {
-      engine._lastViewportReliefM = sampled.reliefM;
-      engine._lastReliefCellKey = cellKey;
       localReliefM = sampled.reliefM;
-    } else if (cellKey && engine._lastReliefCellKey === cellKey && Number.isFinite(engine._lastViewportReliefM)) {
-      localReliefM = engine._lastViewportReliefM;
-    } else if (cellKey && _terrariumProbeCache.has(cellKey)) {
-      localReliefM = _terrariumProbeCache.get(cellKey);
-      engine._lastViewportReliefM = localReliefM;
-      engine._lastReliefCellKey = cellKey;
-    } else if (cellKey) {
-      engine._lastViewportReliefM = null;
-      engine._lastReliefCellKey = cellKey;
-      probeViewportReliefAsync(map, cellKey).then((val) => {
-        if (val === null || map !== engine.mlMap || engine._lastReliefCellKey !== cellKey) return;
-        engine._lastViewportReliefM = val;
-        engine._applyTerrainState?.();
-      }).catch(() => {});
-    }
-  }
+      engine._reliefProbe = null;
+    } else if (context && typeof fetch === "function") {
+      const points = buildViewportReliefSamplePoints(map);
+      const key = viewportReliefCellKey(points);
+      const prev = engine._reliefProbe;
+      if (prev?.context === context && prev.key === key) {
+        localReliefM = prev.value;
+      } else if (key) {
+        const probe = { context, key, value: null };
+        engine._reliefProbe = probe;
+        probeViewportReliefAsync(context, points).then(val => {
+          if (engine._reliefProbe !== probe || engine.mlMap !== map) return;
+          if (val === null || !isMapStyleAlive(map) || currentTerrainProbe(map) !== context ||
+              viewportReliefCellKey(buildViewportReliefSamplePoints(map)) !== key) {
+            engine._reliefProbe = null;
+            return;
+          }
+          probe.value = val;
+          engine._applyTerrainState?.();
+        }).catch(() => { if (engine._reliefProbe === probe) engine._reliefProbe = null; });
+      }
+    } else engine._reliefProbe = null;
+  } else engine._reliefProbe = null;
   const meshActive =
     terrainAllowed &&
     engine.renderTier !== "flat" &&

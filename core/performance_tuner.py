@@ -20,7 +20,6 @@ architecture of ``陪伴小屋``:
 from __future__ import annotations
 
 import ctypes
-import logging
 import os
 import platform
 import re
@@ -39,8 +38,6 @@ from .render_tier import (  # noqa: F401
     normalize_render_tier_id,
     resolve_render_tier,
 )
-
-logger = logging.getLogger(__name__)
 
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
@@ -123,7 +120,7 @@ PROFILE_CATALOG: tuple[TuningProfileMeta, ...] = (
         badge="日常主力",
         summary="画质、光影与显存占用黄金折中，3D 地球建筑、室内漫游与多窗口浏览稳定顺滑。",
         recommended_for="4–12 GB 日常笔记本 / 主流核显与入门独显",
-        preview_render="1.5x DPR · 60 FPS · 3D 建筑",
+        preview_render="2.0x DPR · 60 FPS · 3D 建筑",
         preview_indoor="1024 柔和阴影 · 抗锯齿开",
         preview_cache="200 MB 瓦片 · 32 MB 主库",
     ),
@@ -1125,42 +1122,17 @@ def apply_server_tuning_hot(
         sqlite_sync = "NORMAL"
 
     if storage is not None:
-        for conn_attr in ("_conn", "_cache_conn"):
-            conn = getattr(storage, conn_attr, None)
-            if conn is None:
-                continue
-            try:
-                lock = getattr(storage, "_lock", None)
-                if lock is not None:
-                    with lock:
-                        conn.execute(f"PRAGMA cache_size = -{sqlite_mb * 1024}")
-                        conn.execute(f"PRAGMA synchronous = {sqlite_sync}")
-                else:
-                    conn.execute(f"PRAGMA cache_size = -{sqlite_mb * 1024}")
-                    conn.execute(f"PRAGMA synchronous = {sqlite_sync}")
-                applied[f"sqlite_{conn_attr.strip('_')}"] = {
-                    "cache_mb": sqlite_mb,
-                    "synchronous": sqlite_sync,
-                }
-            except Exception as exc:
-                logger.debug("Hot-apply SQLite PRAGMA skipped on %s: %s", conn_attr, exc)
+        applied.update(storage.apply_database_tuning(sqlite_mb, sqlite_sync))
 
-    # 2. Disk/SQLite tile cache max MB
     tile_mb = int(vals.get("tile_cache_mb", 200))
-    if storage is not None and hasattr(storage, "tile_cache_max_mb"):
-        try:
-            storage.tile_cache_max_mb = tile_mb
-            applied["storage_tile_cache_mb"] = tile_mb
-        except Exception:
-            pass
     if geo_gateway is not None:
         tcache = getattr(geo_gateway, "disk_cache", None) or getattr(geo_gateway, "tile_cache", None)
-        if tcache is not None and hasattr(tcache, "set_max_disk_mb"):
-            try:
-                tcache.set_max_disk_mb(tile_mb)
-                applied["disk_tile_cache_mb"] = tcache.max_disk_mb
-            except Exception as exc:
-                logger.debug("Hot-apply disk_cache.set_max_disk_mb skipped: %s", exc)
+        if tcache is not None:
+            tcache.set_max_disk_mb(tile_mb)
+            applied["disk_tile_cache_mb"] = tcache.max_disk_mb
+    if storage is not None:
+        storage.tile_cache_max_mb = tile_mb
+        applied["storage_tile_cache_mb"] = tile_mb
 
     if isinstance(config, dict):
         config["tile_cache_max_mb"] = tile_mb

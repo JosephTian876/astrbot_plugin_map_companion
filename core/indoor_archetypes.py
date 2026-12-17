@@ -7,6 +7,7 @@ multi-room SVG floorplan instantly without spending any LLM tokens.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any
 
@@ -969,6 +970,12 @@ def _archetype_rooms(arch: str, place_title: str, city: str, brief: str) -> tupl
     return f"暖光日常居所 · {loc_tag}{brief_suffix}", f"窗外 · {city or place_title}", rooms
 
 
+def indoor_id(world_id: str, place_id: str) -> str:
+    """Derive a stable ID from untruncated Unicode identifiers in both scopes."""
+    identity = f"{len(world_id)}:{world_id}{place_id}".encode()
+    return "indoor:" + hashlib.sha256(identity).hexdigest()[:24]
+
+
 def synthesize_archetype_indoor_space(
     place: PlaceNode,
     *,
@@ -993,8 +1000,7 @@ def synthesize_archetype_indoor_space(
     title = _clean_place_title(place.name)
     subtitle, exterior_label, rooms = _archetype_rooms(arch, title, place.city or "", place.visual_brief or "")
 
-    safe_slug = re.sub(r"[^a-zA-Z0-9_]+", "_", str(place.place_id or "place")).strip("_")[:48] or "place"
-    space_id = f"indoor:{safe_slug}"
+    space_id = indoor_id(str(world_id or place.world_id or ""), place.place_id)
     style_key = ARCHETYPE_STYLE_MAP.get(arch, "warm_apartment")
     style_preset = VENUE_STYLE_PRESETS.get(style_key, VENUE_STYLE_PRESETS["warm_apartment"])
     floor_mats = dict(style_preset.get("floor_materials") or {})

@@ -334,7 +334,7 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
         self.svc.storage.upsert_place(zrh_cafe)
         self.svc.storage.upsert_place(osa_cafe)
 
-        # Seed a legacy bogus synthesized flight edge directly into DB and verify sanitizer deletes it
+        # An unmarked legacy flight must be preserved. Only the planner's own transient edge can be pruned.
         bogus = TransitEdge(
             edge_id="edge:zrh:cafe_test->osa:cafe_test:flight",
             world_id=world.world_id,
@@ -345,6 +345,10 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
             duration_min=660,
             distance_km=9200.0,
         )
+        self.svc.storage.upsert_edge(bogus)
+        self.assertEqual(self.svc._sanitize_bogus_flight_edges(), 0)
+        self.assertIsNotNone(self.svc.storage.find_edge(world.world_id, zrh_cafe.place_id, osa_cafe.place_id))
+        bogus.origin = "planned"
         self.svc.storage.upsert_edge(bogus)
         removed = self.svc._sanitize_bogus_flight_edges()
         self.assertGreaterEqual(removed, 1)
@@ -664,9 +668,10 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
 
         # Expose artifact bytes via CEP read_extension_artifact (zero direct SQLite scraping!)
         img_bytes = _make_png((210, 120, 90), (80, 60))
-        cb._host_api = types.SimpleNamespace(
-            read_extension_artifact=lambda aid: img_bytes if aid == "imgart_live01" else None
-        )
+        from approved_artifact_fixture import ArtifactHost
+        host = ArtifactHost(rid, {"imgart_live01": img_bytes})
+        cb._host_api = host.window
+        self.svc.attach_hooks(memory_target_fn=cb._window_target)
 
         # 1) Live on_photo_generated resolves /artifacts/imgart_live01 into local ./api/photos/image/ph_...
         pin = cb.on_photo_generated(
@@ -676,6 +681,7 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
                 "caption": "午后晴空快照",
                 "thumb_ref": "/artifacts/imgart_live01",
                 "artifact_id": "imgart_live01",
+                "window_id": host.target["window_id"], "user_id": host.target["user_id"],
             }
         )
         self.assertIsNotNone(pin)
@@ -740,12 +746,10 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
 
         img_bytes = _make_png((95, 165, 220), (64, 48))
 
-        def _fake_read_extension_artifact(artifact_id: str) -> bytes | None:
-            if artifact_id == "imgart_pcnimg01":
-                return img_bytes
-            return None
-
-        cb._host_api = types.SimpleNamespace(read_extension_artifact=_fake_read_extension_artifact)
+        from approved_artifact_fixture import ArtifactHost
+        host = ArtifactHost(rid, {"imgart_pcnimg01": img_bytes})
+        cb._host_api = host.window
+        self.svc.attach_hooks(memory_target_fn=cb._window_target)
 
         # 1) Unknown / non-image artifact returns None cleanly (zero direct SQLite scraping!)
         self.assertIsNone(cb._resolve_foreign_artifact_bytes(artifact_id="imgart_badpath"))
@@ -908,6 +912,7 @@ class TestV270ScheduleRoutineAndNavigation(unittest.IsolatedAsyncioTestCase):
 
         class _FakeVLM:
             id = "mock_vlm"
+            provider_config = {"id": "mock_vlm", "modalities": ["image"]}
 
             async def text_chat(self, prompt: str, image_urls: list[str] | None = None, **kwargs: Any) -> Any:
                 nonlocal vlm_calls

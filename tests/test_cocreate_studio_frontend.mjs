@@ -256,14 +256,14 @@ test("renderSafeWidgetNode renders all 5 whitelisted widgets safely with zero ra
   });
 });
 
-test("CoCreateStudioController Try-On Bar lifecycle: preview, soften, zero-write reject & approve", async () => {
+test("CoCreateStudioController Try-On Bar lifecycle: preview, exit without a write, reject and approve softened", async () => {
   await withFakeDocument(async ({ rootEl }) => {
     const calls = [];
     const mockApi = {
       async get(path) {
         calls.push({ method: "GET", path });
         return {
-          rev: 2,
+          rev: 2, world_id: "garden", scope: "private",
           state: {
             theme_overlay: { enabled: true, name: "原主题", effective_tokens: { "--mc-canvas": "#f7f3ea" } },
             widgets: [],
@@ -278,9 +278,12 @@ test("CoCreateStudioController Try-On Bar lifecycle: preview, soften, zero-write
       },
       async post(path, body) {
         calls.push({ method: "POST", path, body });
+        if (path === "cocreate/proposals/decide") {
+          return { ok: true, decision: body.decision === "reject" ? "rejected" : "approved" };
+        }
         if (path === "cocreate/preview") {
           return {
-            ok: true,
+            ok: true, base_rev: 2,
             preview_state: {
               theme_overlay: {
                 enabled: true,
@@ -297,7 +300,7 @@ test("CoCreateStudioController Try-On Bar lifecycle: preview, soften, zero-write
     const toasts = [];
     const ctrl = new CoCreateStudioController(
       { ui: { toast: (m) => toasts.push(m) } },
-      { state: { scope: "private" } },
+      { target: { scope: "private", role_id: "role", world_id: "garden" }, state: { scope: "private", edit_version: 1 } },
       mockApi
     );
     ctrl.mount();
@@ -307,8 +310,7 @@ test("CoCreateStudioController Try-On Bar lifecycle: preview, soften, zero-write
     // 1. Open drawer + SSE proposal arrives -> body avoidance classes toggle & Try-On Bar applies preview
     await ctrl.open("l2");
     assert.ok(globalThis.document.body.classList.contains("mc-cocreate-drawer-open"));
-    ctrl.handleSseEvent("cocreate_proposal_created", {
-      proposal: {
+    const proposal = {
         proposal_id: "prop_live_1",
         domain: "theme",
         base_rev: 2,
@@ -318,8 +320,16 @@ test("CoCreateStudioController Try-On Bar lifecycle: preview, soften, zero-write
           theme_overlay: { enabled: true, effective_tokens: { "--mc-canvas": "#e6f0f2" } },
         },
         wcag: { wcag_min_ratio: 5.4 },
-      },
-    });
+    };
+    await ctrl.handleSseEvent("cocreate_proposal_created", { proposal });
+    assert.equal(ctrl.activeProposal, null);
+    ctrl.enterTryOn(proposal);
+    await ctrl.handleSseEvent("cocreate_proposal_created", { proposal: { ...proposal, proposal_id: "late" } });
+    assert.equal(ctrl.activeProposal.proposal_id, "prop_live_1");
+    const beforeExit = calls.length;
+    ctrl.exitTryOn();
+    assert.equal(calls.length, beforeExit);
+    ctrl.enterTryOn(proposal);
     assert.equal(rootEl.style.getPropertyValue("--mc-canvas"), "#e6f0f2");
     assert.ok(ctrl._tryonEl.classList.contains("is-visible"));
     assert.ok(globalThis.document.body.classList.contains("mc-tryon-active"));
@@ -368,10 +378,13 @@ test("CoCreateStudioController Try-On Bar lifecycle: preview, soften, zero-write
     });
     await ctrl.softenActiveProposal();
     await ctrl.approveActiveProposal();
-    assert.ok(
-      calls.some((c) => c.path === "cocreate/draft" && c.body?.domain === "bundle" && c.body?.patch?.theme?.name === "柔化版"),
-      "Softened bundle approval must commit merged bundle with softened theme"
-    );
+    const commit = calls.filter(c => c.body?.proposal_id === "prop_bundle_1");
+    assert.equal(commit.length, 1);
+    assert.equal(commit[0].path, "cocreate/proposals/decide");
+    assert.equal(commit[0].body.decision, "approve_softened");
+    assert.equal(commit[0].body.world_id, "garden");
+    assert.equal(commit[0].body.base_rev, 2);
+    assert.equal(calls.filter(c => c.path === "cocreate/draft").length, 0);
 
     const errRes = await ctrl._runAction(async () => { throw new Error("网络异常"); }, "默认兜底提示");
     assert.equal(errRes, null);

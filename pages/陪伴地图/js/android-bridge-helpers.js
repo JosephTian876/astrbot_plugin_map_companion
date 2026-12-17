@@ -11,6 +11,11 @@
 import { isDarkTheme, resolveCanonicalTheme } from "./ecosystem-bridge.js";
 export { isDarkTheme, resolveCanonicalTheme };
 import { store } from "./state-store.js";
+import { postAndroidChannelMessage, resolvePluginAssetUrl } from "./app-transport.js";
+export {
+  performAndroidHapticFeedback, postAndroidChannelMessage, probeStandaloneAuthPing,
+  resolveAppBaseDirUrl, resolveAppRelativeUrl, resolvePluginAssetUrl,
+} from "./app-transport.js";
 
 const SAFE_CSS_COLOR_RE = /^(?:#[0-9a-fA-F]{3,8}|(?:oklch|oklab|rgb|rgba|hsl|hsla|lch|lab|color-mix)\([0-9a-zA-Z%,.\s/+-]{1,96}\))$/;
 const SUPPORTED_NATIVE_EVENT_TYPES = new Set([
@@ -29,65 +34,9 @@ const SUPPORTED_NATIVE_EVENT_TYPES = new Set([
   "sync_required",
 ]);
 
-export function postAndroidChannelMessage(action, fields = {}, win = typeof window !== "undefined" ? window : null) {
-  const ch = win?.CompanionAndroidChannel;
-  if (!ch || typeof ch.postMessage !== "function") return false;
-  const cleanAction = String(action || "").trim().toLowerCase();
-  if (!cleanAction) return false;
-  try {
-    ch.postMessage(JSON.stringify({ action: cleanAction, type: cleanAction, ...(fields && typeof fields === "object" ? fields : {}) }));
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-
 export function sanitizeNativeCssColor(raw) {
   const clean = String(raw || "").trim();
   return SAFE_CSS_COLOR_RE.test(clean) ? clean : "";
-}
-
-export function resolveAppBaseDirUrl(locationObj = typeof window !== "undefined" ? window.location : null) {
-  if (!locationObj) return "";
-  const href = String(locationObj.href || "").trim();
-  if (!href || /^(?:about:|blob:|data:|null$)/i.test(href)) return "";
-  try {
-    const parsed = new URL(href);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
-    const p = parsed.pathname || "/";
-    let dirPath;
-    if (p.endsWith("/")) dirPath = p;
-    else if (/\.(?:html?|js|mjs|css|json|png|jpe?g|webp|svg|ico)$/i.test(p)) dirPath = p.slice(0, p.lastIndexOf("/") + 1) || "/";
-    else dirPath = `${p}/`;
-    return `${parsed.origin}${dirPath}`;
-  } catch (_) {
-    return "";
-  }
-}
-
-export function resolveAppRelativeUrl(relPath, locationObj = typeof window !== "undefined" ? window.location : null) {
-  const clean = String(relPath || "").replace(/^\.?\//, "");
-  const base = resolveAppBaseDirUrl(locationObj);
-  return base ? `${base}${clean}` : `./${clean}`;
-}
-
-export function resolvePluginAssetUrl(rawUrl, win = typeof window !== "undefined" ? window : null) {
-  const safeUrl = String(rawUrl || "").trim();
-  if (!safeUrl) return "";
-  if (/^(?:data:|blob:|https?:\/\/)/i.test(safeUrl)) return safeUrl;
-  const baseHref = resolveAppBaseDirUrl(win?.location) || String(win?.location?.href || "").trim();
-  if (/^https?:\/\//i.test(baseHref)) {
-    try {
-      const baseParsed = new URL(baseHref);
-      const basePrefix = baseParsed.pathname.replace(/\/+$/, "");
-      // Preserve /map/ reverse-proxy mount prefix for leading /api/... or /assets/... paths
-      if (basePrefix && /^\/(?:api|assets)\//i.test(safeUrl) && !safeUrl.startsWith(`${basePrefix}/`)) {
-        return new URL(safeUrl.replace(/^\/+/, ""), baseHref).href;
-      }
-      return new URL(safeUrl, baseHref).href;
-    } catch (_) {}
-  }
-  return safeUrl;
 }
 
 export function resolveAbsoluteImageUrl(rawUrl, win = typeof window !== "undefined" ? window : null) {
@@ -96,24 +45,35 @@ export function resolveAbsoluteImageUrl(rawUrl, win = typeof window !== "undefin
 
 export function registerNativeDownloadResultHandler(app, win = typeof window !== "undefined" ? window : null) {
   if (!win) return null;
-  const handler = (result, message = "") => {
-    const ok =
-      typeof result === "boolean"
-        ? result
-        : result && typeof result === "object"
-          ? Boolean(result.ok ?? result.success ?? !result.error)
-          : String(result || "").toLowerCase() === "ok" || Boolean(result);
-    const customMsg =
-      (typeof message === "string" && message.trim()) ||
-      (result && typeof result === "object" && String(result.message || result.reason || "").trim()) ||
-      "";
-    const text = customMsg || (ok ? "已保存到系统相册" : "图片保存失败，请稍后重试");
+  const handler = (result, message = "", status = "") => {
+    const info = result && typeof result === "object" ? result : null;
+    const flag = info ? info.ok ?? info.success : result;
+    const accepted = flag === true || flag === "ok" || flag === "true";
+    const failed = flag === false || flag === "false" || Boolean(info?.error);
+    const state = status || info?.status || (failed ? "failed" : accepted ? "saved" : "");
+    const ok = accepted && !failed && (state === "saved" || state === "local");
+    const rejected = state === "failed" || state === "rejected";
+    const detail = [message, info?.message, info?.reason, info?.error]
+      .find(value => typeof value === "string" && value.trim());
+    let text = "未确认图片保存结果，请查看本机文件。";
+    if (ok) text = detail || (state === "local" ? "已保存到应用目录，尚未确认加入相册。" : "已保存到系统相册");
+    if (rejected) text = (!accepted && detail) || (state === "rejected" ? "图片保存请求被拒绝。" : "图片保存失败，请重试。");
+    // Native owns vibration and drops callbacks for retired documents.
     app?.ui?.toast?.(text, ok ? "info" : "risk", ok ? 2800 : 3800);
-    if (ok) app?.mobileUx?.bridge?.triggerHaptic?.("medium");
     return ok;
   };
   win.__MC_ON_DOWNLOAD_RESULT__ = handler;
   return handler;
+}
+
+export const NATIVE_INLINE_THEME_TOKENS = Object.freeze([
+  "--mc-accent", "--mc-accent-solid", "--mc-accent-soft", "--mc-accent-quiet", "--mc-surface",
+]);
+
+export function clearNativeInlineThemeTokens(root = typeof document !== "undefined" ? document.documentElement : null) {
+  const style = root?.style;
+  if (!style || typeof style.removeProperty !== "function") return;
+  for (const k of NATIVE_INLINE_THEME_TOKENS) style.removeProperty(k);
 }
 
 export function applyNativeThemeAndPalette(
@@ -140,19 +100,15 @@ export function applyNativeThemeAndPalette(
         app.ecosystemBridge.applySyncedTheme(resolved, { persist: false, broadcast: false, crossfade: true });
       } else {
         root.dataset.theme = resolved;
-        if (store?.state && store.state.config?.ui_theme !== resolved) {
-          store.set({ config: { ...(store.state.config || {}), ui_theme: resolved } }, "ecosystem_theme");
-        }
       }
     }
   }
   const style = root.style;
   if (style && typeof style.setProperty === "function") {
     if (palette === null || palette?.reset === true) {
-      for (const k of ["--mc-accent", "--mc-accent-solid", "--mc-accent-soft", "--mc-accent-quiet", "--mc-surface"]) {
-        style.removeProperty?.(k);
-      }
+      clearNativeInlineThemeTokens(root);
     } else if (palette && typeof palette === "object") {
+      clearNativeInlineThemeTokens(root);
       const accent = sanitizeNativeCssColor(palette.accent || palette.accentHex || "");
       const accentSoft = sanitizeNativeCssColor(palette.accentSoft || palette.accent_soft || "");
       const surface = sanitizeNativeCssColor(palette.surface || palette.surfaceHex || "");
@@ -200,7 +156,6 @@ export function handleNativeBackStack(app, mobileUx, { doc = typeof document !==
   }
   if (app?.globalSearch?.isOpen) { app.globalSearch.close(); return true; }
   if (app?.customSceneArt?.isOpen) { app.customSceneArt.close(); return true; }
-  if (app?.photoWall?.isOpen) { app.photoWall.close(); return true; }
   for (const popId of ["mc-cottage-jump-popover", "mc-memory-jump-popover"]) {
     const p = doc.getElementById(popId);
     if (p) { p.remove?.(); return true; }
@@ -212,12 +167,13 @@ export function handleNativeBackStack(app, mobileUx, { doc = typeof document !==
     else top.classList?.remove?.("is-open");
     return true;
   }
-  if (store?.state?.workshopOpen) {
-    store.set({ workshopOpen: false }, "native_back");
-    return true;
-  }
   if (mobileUx?._activeSheetType) {
     mobileUx.closeSheet?.();
+    return true;
+  }
+  if (app?.photoWall?.isOpen) { app.photoWall.close(); return true; }
+  if (store?.state?.workshopOpen) {
+    store.set({ workshopOpen: false }, "native_back");
     return true;
   }
   const locPop = doc.getElementById("mc-mobile-locate-pop");
@@ -254,27 +210,6 @@ export function handleNativeBackStack(app, mobileUx, { doc = typeof document !==
       }
       return true;
     }
-  }
-  return false;
-}
-
-export function performAndroidHapticFeedback(style = "tick") {
-  if (typeof window === "undefined") return false;
-  const cleanStyle = String(style || "tick");
-  if (postAndroidChannelMessage("haptic", { style: cleanStyle }, window)) return true;
-  const bridge = window.CompanionAndroidBridge;
-  if (!bridge) return false;
-  try {
-    if (typeof bridge.performHaptic === "function") {
-      bridge.performHaptic(cleanStyle);
-      return true;
-    }
-    if (typeof bridge.triggerHaptic === "function") {
-      bridge.triggerHaptic(cleanStyle);
-      return true;
-    }
-  } catch (_) {
-    /* ignore non-Android or unsupported haptic */
   }
   return false;
 }
@@ -385,6 +320,11 @@ export function registerAndroidNativeHooks(
     } catch (_) {}
     apiClient?.setCustomBaseUrl?.(resolvedBase);
     apiClient?.resetAuthCircuit?.();
+    if (app?._validateMapSession) {
+      app._validateMapSession();
+      mobileUx?.syncMapChrome?.();
+      return { ok: true, baseUrl: resolvedBase };
+    }
     if (!apiClient?.isDashboardHost) {
       apiClient?.disconnectWs?.();
       apiClient?.connectWs?.();
@@ -427,6 +367,26 @@ export function registerAndroidNativeHooks(
   };
 }
 
+// A native void return accepts the request. Never send a second copy after a refusal.
+export function requestImageDownload(src, filename, app, win = typeof window !== "undefined" ? window : null) {
+  const bridge = [app?.mobileUx?.bridge, win?.McAndroidBridge].find(b => typeof b?.downloadImage === "function")
+    || createAndroidBridge(app, win);
+  const native = bridge.hasNativeDownloadImage !== false;
+  try {
+    return { ok: bridge.downloadImage(src, filename) !== false, native };
+  } catch (_) {
+    return { ok: false, native };
+  }
+}
+
+function clickDownload(url, filename) {
+  if (!url || typeof document === "undefined") return false;
+  const link = Object.assign(document.createElement("a"), { href: url, download: filename, rel: "noopener" });
+  document.body.appendChild(link);
+  try { link.click(); } finally { link.remove(); }
+  return true;
+}
+
 export function createAndroidBridge(app, win = typeof window !== "undefined" ? window : null) {
   const nativeBridge = () => (win && win.CompanionAndroidBridge) || null;
   const savePostcardImpl = (dataUrl, filename = "companion-postcard.png") => {
@@ -434,20 +394,13 @@ export function createAndroidBridge(app, win = typeof window !== "undefined" ? w
       const nb = nativeBridge();
       const safeUrl = String(dataUrl || "");
       const safeName = String(filename || "companion-postcard.png");
-      if (safeUrl && postAndroidChannelMessage("save_or_share_postcard", { dataUrl: safeUrl, title: safeName, filename: safeName }, win)) {
-        return true;
+      if (!safeUrl) return false;
+      if (typeof win?.CompanionAndroidChannel?.postMessage === "function") {
+        return postAndroidChannelMessage("save_or_share_postcard", { dataUrl: safeUrl, title: safeName, filename: safeName }, win);
       }
-      if (nb && typeof nb.saveOrSharePostcard === "function") { nb.saveOrSharePostcard(safeUrl, safeName); return true; }
-      if (nb && typeof nb.savePostcardPng === "function") { nb.savePostcardPng(safeUrl, safeName); return true; }
-      if (typeof document !== "undefined" && safeUrl) {
-        const a = document.createElement("a");
-        a.href = safeUrl;
-        a.download = safeName;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        return true;
-      }
+      if (typeof nb?.saveOrSharePostcard === "function") return nb.saveOrSharePostcard(safeUrl, safeName) !== false;
+      if (typeof nb?.savePostcardPng === "function") return nb.savePostcardPng(safeUrl, safeName) !== false;
+      return clickDownload(safeUrl, safeName);
     } catch (_) {}
     return false;
   };
@@ -456,8 +409,9 @@ export function createAndroidBridge(app, win = typeof window !== "undefined" ? w
     get hasNativeDownloadImage() {
       const nb = nativeBridge();
       return Boolean(
-        win?.CompanionAndroidChannel?.postMessage ||
-          (nb && (typeof nb.downloadImage === "function" || typeof nb.saveOrSharePostcard === "function"))
+        typeof win?.CompanionAndroidChannel?.postMessage === "function" ||
+        typeof nb?.downloadImage === "function" || typeof nb?.saveOrSharePostcard === "function" ||
+        typeof nb?.savePostcardPng === "function"
       );
     },
     triggerHaptic(style = "light") {
@@ -480,13 +434,13 @@ export function createAndroidBridge(app, win = typeof window !== "undefined" ? w
       const safeName = String(filename || "scene_art.png").replace(/[\\/:*?"<>|]+/g, "_") || "scene_art.png";
       if (!safeUrl) return false;
       try {
-        if (postAndroidChannelMessage("download_image", { url: safeUrl, filename: safeName }, win)) return true;
+        if (typeof win?.CompanionAndroidChannel?.postMessage === "function") {
+          return postAndroidChannelMessage("download_image", { url: safeUrl, filename: safeName }, win);
+        }
         const nb = nativeBridge();
-        if (nb && typeof nb.downloadImage === "function") { nb.downloadImage(safeUrl, safeName); return true; }
+        if (typeof nb?.downloadImage === "function") return nb.downloadImage(safeUrl, safeName) !== false;
         if (safeUrl.startsWith("data:")) return savePostcardImpl(safeUrl, safeName);
-        if (typeof document === "undefined") return false;
-        const a = Object.assign(document.createElement("a"), { href: safeUrl, download: safeName, rel: "noopener" });
-        document.body.appendChild(a); a.click(); a.remove(); return true;
+        return clickDownload(safeUrl, safeName);
       } catch (_) { return false; }
     },
     openNativeSubView(target = "") {
@@ -599,30 +553,4 @@ export function createAndroidBridge(app, win = typeof window !== "undefined" ? w
       } catch (_) {}
     },
   };
-}
-
-export async function probeStandaloneAuthPing(client) {
-  if (!client || client.isDashboardHost || client._authProbeInFlight) return { ok: true, status: 200 };
-  if (typeof fetch !== "function") return { ok: true, status: 200 };
-  if (typeof navigator !== "undefined" && navigator.onLine === false) return { ok: true, status: 0 };
-  client._authProbeInFlight = true;
-  try {
-    const url = client._httpUrl("auth/ping", { scope: client._scope });
-    const resp = await client._fetchWithTimeout(
-      url,
-      { method: "GET", credentials: "include", cache: "no-store" },
-      5000,
-      "auth/ping"
-    );
-    if (resp && resp.status === 401) {
-      if (typeof client._handleAuth401 === "function") client._handleAuth401("auth_ping");
-      else client._notifyAndroidSessionRefresh();
-      return { ok: false, status: 401 };
-    }
-    return { ok: Boolean(resp && resp.ok), status: resp?.status || 0 };
-  } catch (_) {
-    return { ok: false, status: 0 };
-  } finally {
-    client._authProbeInFlight = false;
-  }
 }

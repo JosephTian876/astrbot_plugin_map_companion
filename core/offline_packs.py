@@ -4,7 +4,7 @@ Pure ``core/`` module: ZERO AstrBot imports.
 
 Strictly open-data & TOS-compliant:
 - Tier 0: Built-in Natural Earth 110m vector bundle (Public Domain / CC0, <= 450 KB)
-- Tier 1: Global open vector base pack (z0-z5/z6 from OpenFreeMap / Protomaps -> local .mbtiles)
+- Tier 1: Explicitly licensed global vector base packs in local .mbtiles files.
 - Tier 2: City-scoped vector packs (``city_light`` z0-z12, ``city_3d`` z0-z15 with 3D buildings)
 - Tier 3: Zero-RAM-load local ``.pmtiles`` v3 (RFC 7233 HTTP 206 Range + Hilbert tile reader)
           and local ``.mbtiles`` external mounting (strictly unmount-only on delete!)
@@ -19,43 +19,31 @@ import copy
 import gzip
 import hashlib
 import json
-import logging
 import math
 import os
 import re
 import sqlite3
 import struct
 import threading
+import tempfile
+import uuid
 import time
-import zlib
+from concurrent.futures import Future
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from . import diagnostics
 from .city_seeds import CURATED_OFFLINE_CITIES as _CANONICAL_OFFLINE_CITIES
 from .proxy_config import get_configured_proxy, http_get_bytes
 from .world_models import resolve_tile_theme_id
-
-logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Strict Open-Source / Open-Data Allowlist & Commercial TOS Guard
 # ---------------------------------------------------------------------------
 
-OPENFREEMAP_TILEJSON_URL = "https://tiles.openfreemap.org/planet"
-OPENFREEMAP_BACKUP_TILEJSON_URL = "https://tiles.openfreemap.org/backup_planet"
-OPENFREEMAP_TILEJSON_URLS: tuple[str, ...] = (
-    OPENFREEMAP_TILEJSON_URL,
-    OPENFREEMAP_BACKUP_TILEJSON_URL,
-)
-_DEAD_UNVERSIONED_OFM_TEMPLATE = "https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf"
-
 ALLOWED_OFFLINE_TILE_HOSTS: frozenset[str] = frozenset({
-    "tiles.openfreemap.org",
-    "tile.openstreetmap.org",
-    "a.tile.openstreetmap.org",
-    "b.tile.openstreetmap.org",
-    "c.tile.openstreetmap.org",
     "build.protomaps.com",
     "data.protomaps.com",
     "maps.protomaps.com",
@@ -88,6 +76,8 @@ FORBIDDEN_OFFLINE_SOURCE_SUBSTRINGS: tuple[str, ...] = (
 
 DEFAULT_DOWNLOAD_CONCURRENCY = 4
 MAX_DOWNLOAD_CONCURRENCY = 4
+MAX_BASE_TILES = 3000
+MAX_BASE_BYTES = 50_000_000
 MAX_RANGE_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB cap per HTTP 206 response chunk
 
 # Tier definitions presented to the UI
@@ -105,18 +95,18 @@ OFFLINE_TIERS: tuple[dict[str, Any], ...] = (
         "id": "global_base",
         "tier": 1,
         "name": "全球矢量基础离线包",
-        "license": "OpenFreeMap (MIT / ODbL)",
+        "license": "按授权图源许可",
         "min_zoom": 0,
         "max_zoom": 5,
         "zoom_range": "z0–z5",
         "est_size_label": "约 15–35 MB",
-        "description": "开源 OpenFreeMap 全球矢量路网、水系与行政边界，全球任意区域断网流畅缩放。",
+        "description": "使用授权的矢量图源，保存全球路网、水系与行政边界。",
     },
     {
         "id": "city_light",
         "tier": 2,
         "name": "轻享城际版",
-        "license": "OpenFreeMap (MIT / ODbL)",
+        "license": "按授权图源许可",
         "min_zoom": 0,
         "max_zoom": 12,
         "zoom_range": "z0–z12",
@@ -127,7 +117,7 @@ OFFLINE_TIERS: tuple[dict[str, Any], ...] = (
         "id": "city_3d",
         "tier": 2,
         "name": "精细街景 + 3D 建筑版",
-        "license": "OpenFreeMap (MIT / ODbL)",
+        "license": "按授权图源许可",
         "min_zoom": 0,
         "max_zoom": 15,
         "zoom_range": "z0–z15",
@@ -162,7 +152,7 @@ def assert_offline_source_allowed(url: str, *, allow_localhost: bool = False) ->
         if bad in low:
             raise PermissionError(
                 f"许可与合规拦截：严禁将商业闭源地图服务（命中 '{bad}'）下载或归档至本地离线包。"
-                "仅允许 Natural Earth / OpenFreeMap / OpenStreetMap / Protomaps 等开源开放数据源。"
+                "请使用明确允许离线下载的来源或挂载本地档案。"
             )
     parsed = urlparse(clean)
     scheme = (parsed.scheme or "").lower()
@@ -174,7 +164,7 @@ def assert_offline_source_allowed(url: str, *, allow_localhost: bool = False) ->
         return clean
     if scheme != "https" or host not in ALLOWED_OFFLINE_TILE_HOSTS:
         raise PermissionError(
-            f"离线包下载源 '{host or clean}' 不在开源开放数据白名单内（仅允许 OpenFreeMap / OpenStreetMap / Protomaps / AWS Terrarium DEM）。"
+            "此来源不支持离线下载。公共 OSM 图块仅供在线浏览，可挂载已有的本地地图档案。"
         )
     return clean
 
@@ -698,7 +688,7 @@ def inspect_mbtiles(file_path: str | Path) -> dict[str, Any]:
     if magic != SQLITE_MAGIC:
         raise ValueError("无效的 MBTiles 文件：不是合法的 SQLite 3 数据库。")
 
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
     try:
         tables = {
             row[0].lower()
@@ -744,12 +734,13 @@ def inspect_mbtiles(file_path: str | Path) -> dict[str, Any]:
         fmt = str(meta.get("format") or "pbf").strip().lower()
         is_vector = fmt in ("pbf", "mvt", "application/x-protobuf", "")
         dem_tile_count = 0
-        dem_max_zoom = 0
+        dem_min_zoom = dem_max_zoom = 0
         if "dem_tiles" in tables:
-            drow = conn.execute("SELECT COUNT(*), COALESCE(MAX(zoom_level), 0) FROM dem_tiles").fetchone()
+            drow = conn.execute("SELECT COUNT(*), MAX(zoom_level), MIN(zoom_level) FROM dem_tiles").fetchone()
             if drow:
                 dem_tile_count = int(drow[0] or 0)
                 dem_max_zoom = int(drow[1] or 0)
+                dem_min_zoom = int(drow[2] or 0)
         cached_route_count = 0
         if "cached_routes" in tables:
             rrow = conn.execute("SELECT COUNT(*) FROM cached_routes").fetchone()
@@ -759,7 +750,7 @@ def inspect_mbtiles(file_path: str | Path) -> dict[str, Any]:
             "file_size": file_size,
             "name": meta.get("name") or path.stem,
             "description": meta.get("description") or "",
-            "attribution": meta.get("attribution") or "© OpenFreeMap © OpenStreetMap contributors",
+            "attribution": meta.get("attribution") or "Local Offline Map Archive",
             "format": fmt or "pbf",
             "is_vector": is_vector,
             "min_zoom": min_z,
@@ -773,6 +764,7 @@ def inspect_mbtiles(file_path: str | Path) -> dict[str, Any]:
             "has_dem": dem_tile_count > 0,
             "dem_tile_count": dem_tile_count,
             "dem_max_zoom": dem_max_zoom,
+            "dem_min_zoom": dem_min_zoom,
             "cached_route_count": cached_route_count,
         }
     finally:
@@ -792,7 +784,7 @@ class MBTilesReader:
         tms_y = (1 << z) - 1 - y
         if tms_y < 0 or x < 0:
             return None
-        conn = sqlite3.connect(f"file:{self.path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
         try:
             row = conn.execute(
                 "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 1",
@@ -813,7 +805,7 @@ class MBTilesReader:
         tms_y = (1 << z) - 1 - y
         if tms_y < 0 or x < 0:
             return None
-        conn = sqlite3.connect(f"file:{self.path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
         try:
             row = conn.execute(
                 "SELECT tile_data FROM dem_tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 1",
@@ -834,7 +826,7 @@ class MBTilesReader:
         key = str(cache_key or "").strip()
         if not key:
             return None
-        conn = sqlite3.connect(f"file:{self.path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
         try:
             row = conn.execute(
                 "SELECT mode, waypoints_json, distance_km, duration_min, source FROM cached_routes WHERE cache_key=? LIMIT 1",
@@ -887,6 +879,32 @@ def city_bbox_from_center(lat: float, lng: float, radius_km: float = 22.0) -> li
     ]
 
 
+def _archive_attribution(template: str) -> str:
+    host = urlparse(template).hostname or ""
+    if host.endswith(".protomaps.com"):
+        return "© Protomaps © OpenStreetMap contributors"
+    if host == AWS_TERRARIUM_DEM_HOST:
+        return "Elevation © Mapzen / AWS Open Data"
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return "Local map data"
+    return "© OpenStreetMap contributors (ODbL)"
+
+
+async def _stage_io(worker, *args, finish_on_cancel=False):
+    """Drain the file operation before anyone closes SQLite or moves its files."""
+    task = asyncio.create_task(asyncio.to_thread(worker, *args))
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    result = task.result()
+    if cancelled and not finish_on_cancel:
+        raise asyncio.CancelledError
+    return result
+
+
 def enumerate_bbox_tiles(
     bbox: list[float],
     min_zoom: int,
@@ -894,19 +912,27 @@ def enumerate_bbox_tiles(
     *,
     core_bbox: list[float] | None = None,
     core_start_zoom: int = 13,
-    max_tiles_cap: int = 25000,
+    max_tiles_cap: int = MAX_BASE_TILES,
+    allow_partial: bool = False,
 ) -> list[tuple[int, int, int]]:
-    """Generate ordered ``(z, x, y)`` tile coordinates for a bounding box."""
+    """Plan a whole region, permitting partial coverage only for optional layers."""
     west, south, east, north = bbox
+    if not (-180 <= west <= east <= 180 and -90 <= south <= north <= 90):
+        raise ValueError("请检查离线区域的经纬度和范围顺序。")
+    if not 0 <= min_zoom <= max_zoom <= 15:
+        raise ValueError("离线包缩放范围须介于 0 到 15 之间，最小值不得大于最大值。")
     coords: list[tuple[int, int, int]] = []
     for z in range(max(0, int(min_zoom)), max(0, int(max_zoom)) + 1):
         w, s, e, n = (core_bbox if (core_bbox is not None and z >= core_start_zoom) else (west, south, east, north))
         x0, y0 = lonlat_to_tile(w, n, z)
         x1, y1 = lonlat_to_tile(e, s, z)
+        count = (abs(x1 - x0) + 1) * (abs(y1 - y0) + 1)
+        if not allow_partial and len(coords) + count > max_tiles_cap:
+            raise ValueError(f"所选区域超过 {max_tiles_cap} 张图块，请缩小范围或降低最高缩放级别。")
         for x in range(min(x0, x1), max(x0, x1) + 1):
             for y in range(min(y0, y1), max(y0, y1) + 1):
                 coords.append((z, x, y))
-                if len(coords) >= max_tiles_cap:
+                if allow_partial and len(coords) >= max_tiles_cap:
                     return coords
     return coords
 
@@ -1137,12 +1163,13 @@ class OfflinePackManager:
         self._natural_earth_path = self.plugin_root / "data" / "natural_earth_110m.json"
         self._legacy_offline_geo_path = self.plugin_root / "assets" / "offline_world_geo.json"
         self._natural_earth_cache: dict[str, Any] | None = None
+        self._hd_layers: dict[str, tuple[list[Any], int]] = {}
 
         self._pmtiles_readers: dict[str, PMTilesReader] = {}
         self._mbtiles_readers: dict[str, MBTilesReader] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
-        self._resolved_ofm_template: tuple[float, str, int] | None = None
+        self._transfer_slots = asyncio.Semaphore(MAX_DOWNLOAD_CONCURRENCY)
         self._last_world_cities: list[dict[str, Any]] = []
 
         # Load persisted settings
@@ -1155,13 +1182,23 @@ class OfflinePackManager:
             saved_fb = config.get("offline_auto_fallback", True)
         self.offline_auto_fallback: bool = bool(saved_fb)
 
+        self._catalog_lock = threading.RLock()
+        self._inspections = {}
+        self._snapshot: tuple[dict[str, Any], ...] | None = None
+        self._directory_stamp = None
+        self._inflight: dict[tuple[Any, ...], Future] = {}
+        self._read_slots = threading.BoundedSemaphore(4)
+        self._owned = self._load_setting("offline_owned_v1") or {}
+        self._partials = self._load_setting("offline_partial_v1") or {}
+        self._hidden = set(self._load_setting("offline_hidden_v1") or ())
         self._mounted: dict[str, dict[str, Any]] = {}
         self._load_mounted_registry()
 
     def _load_setting(self, key: str) -> Any:
-        if self.storage is not None and hasattr(self.storage, "load_setting"):
+        getter = getattr(self.storage, "get_setting", None) or getattr(self.storage, "load_setting", None)
+        if getter:
             try:
-                return self.storage.load_setting(key)
+                return getter(key)
             except Exception:
                 return None
         return None
@@ -1171,7 +1208,7 @@ class OfflinePackManager:
             try:
                 self.storage.save_setting(key, value)
             except Exception as exc:
-                logger.warning("Failed to persist offline setting %s: %s", key, exc)
+                raise RuntimeError("离线地图登记失败，原文件已保留。") from exc
 
     def _resolve_storage_dir(self, raw_dir: str) -> Path:
         if raw_dir:
@@ -1180,7 +1217,7 @@ class OfflinePackManager:
                 p.mkdir(parents=True, exist_ok=True)
                 return p
             except OSError as exc:
-                logger.warning("Custom offline_packs_dir '%s' unavailable (%s); using default.", raw_dir, exc)
+                diagnostics.logger.warning("Custom offline_packs_dir '%s' unavailable (%s); using default.", raw_dir, type(exc).__name__)
         self.default_storage_dir.mkdir(parents=True, exist_ok=True)
         return self.default_storage_dir
 
@@ -1190,9 +1227,6 @@ class OfflinePackManager:
             for entry in raw:
                 if isinstance(entry, dict) and entry.get("pack_id") and entry.get("file_path"):
                     self._mounted[str(entry["pack_id"])] = dict(entry)
-
-    def _save_mounted_registry(self) -> None:
-        self._save_setting(self.SETTINGS_MOUNTED_KEY, list(self._mounted.values()))
 
     # ---------------------------------------------------- Tier 0 Natural Earth & HD 1:10m Pack
     def get_hd_geo_pack_info(self) -> dict[str, Any]:
@@ -1221,18 +1255,47 @@ class OfflinePackManager:
         for key, fallback_rel in default_map.items():
             meta = raw_layers.get(key) if isinstance(raw_layers.get(key), dict) else {}
             rel = str(meta.get("path") or fallback_rel).replace("\\", "/")
-            fpath = self.data_dir / "packs" / pack_id / rel
-            if fpath.is_file():
+            try:
+                fpath = (geo_dir.parent / rel).resolve()
+                if not fpath.is_relative_to(geo_dir.resolve()) or not fpath.is_file():
+                    continue
+                if fpath.suffix.lower() != ".geojson":
+                    continue
+                identity = self._file_identity(fpath)
+                marker = [str(fpath), *identity]
+                cached = self._hd_layers.get(key)
+                if cached and cached[0] == marker:
+                    count = cached[1]
+                else:
+                    with fpath.open(encoding="utf8") as stream:
+                        data = json.load(stream)
+                    features = data.get("features") if isinstance(data, dict) else None
+                    count = len(features) if (isinstance(features, list)
+                        and data.get("type") == "FeatureCollection" and all(
+                            isinstance(feature, dict) and feature.get("type") == "Feature"
+                            and isinstance(feature.get("geometry"), dict)
+                            and feature["geometry"].get("coordinates") for feature in features
+                        )) else 0
+                    del data, features
+                    self._hd_layers[key] = (marker, count)
+                if not count:
+                    continue
+                version = hashlib.blake2s(repr(marker).encode(), digest_size=10).hexdigest()
+                rel = fpath.relative_to(geo_dir.parent.resolve()).as_posix()
                 layers[key] = {
                     "path": rel,
-                    "url": f"./api/packs/{pack_id}/files/{rel}",
+                    "url": f"./api/packs/{pack_id}/files/{rel}?v={version}",
+                    "content_version": version,
                     "scale": str(meta.get("scale") or "1:10m"),
-                    "bytes": int(meta.get("bytes") or fpath.stat().st_size),
-                    "feature_count": int(meta.get("feature_count") or 0),
+                    "bytes": identity[2],
+                    "feature_count": count,
                 }
+            except (OSError, ValueError, RecursionError):
+                continue
         return {
             "installed": bool(layers),
             "pack_id": pack_id,
+            "content_version": hashlib.blake2s(repr(layers).encode(), digest_size=10).hexdigest() if layers else "",
             "scale": "1:10m" if layers else "1:110m",
             "layers": layers,
         }
@@ -1271,7 +1334,7 @@ class OfflinePackManager:
                             "hd_pack": hd_info,
                         }
                 except Exception as exc:
-                    logger.warning("Failed to load HD Natural Earth layer %s: %s", hd_path, exc)
+                    diagnostics.logger.warning("Failed to load HD Natural Earth layer %s: %s", hd_path, type(exc).__name__)
 
         return {**base, "hd_pack": hd_info}
 
@@ -1297,82 +1360,191 @@ class OfflinePackManager:
     # ----------------------------------------------------- Pack Inspection
     @staticmethod
     def _pack_id_for_path(file_path: Path, prefix: str = "pack") -> str:
-        digest = hashlib.blake2b(str(file_path.resolve()).encode("utf-8"), digest_size=6).hexdigest()
+        stamp = (str(file_path.resolve()), OfflinePackManager._file_identity(file_path))
+        digest = hashlib.blake2b(repr(stamp).encode(), digest_size=8).hexdigest()
         slug = re.sub(r"[^a-z0-9_-]+", "_", file_path.stem.lower()).strip("_")[:28] or "map"
         return f"{prefix}_{slug}_{digest}"
 
-    def _inspect_pack_file(
+    @staticmethod
+    def _file_identity(path: Path) -> list[int]:
+        info = path.stat()
+        stamp = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+        if path.suffix.lower() == ".mbtiles":
+            # The main file may stay unchanged across committed WAL transactions.
+            try:
+                wal = path.with_name(path.name + "-wal").stat()
+            except FileNotFoundError:
+                pass
+            else:
+                if wal.st_size:
+                    stamp.extend((wal.st_dev, wal.st_ino, wal.st_size, wal.st_mtime_ns))
+        return stamp
+
+    def _owns(self, path: Path) -> bool:
+        return (path.parent == self.storage_dir and path.resolve() == path
+                and not path.is_symlink() and self._owned.get(str(path)) == self._file_identity(path))
+
+    def _invalidate_catalog(self) -> None:
+        self._snapshot = None
+        self._inspections.clear()
+        self._mbtiles_readers.clear()
+        self._pmtiles_readers.clear()
+
+    def _inspect_pack_file(self, file_path, *, pack_id, managed, display_name=None):
+        identity = self._file_identity(file_path)
+        key = (str(file_path), identity, managed, display_name)
+        cached = self._inspections.get(pack_id)
+        if cached and cached[0] == key:
+            return copy.deepcopy(cached[1])
+        info, reader = self._inspect_uncached(file_path, pack_id=pack_id, managed=managed, display_name=display_name)
+        info["content_version"] = hashlib.blake2s(repr(key[:2]).encode(), digest_size=10).hexdigest()
+        info["can_copy_without_routes"] = info["kind"] == "mbtiles" and int(info.get("cached_route_count") or 0) > 0
+        if info["kind"] == "pmtiles":
+            self._pmtiles_readers[pack_id] = reader
+            self._mbtiles_readers.pop(pack_id, None)
+        else:
+            self._mbtiles_readers[pack_id] = reader
+            self._pmtiles_readers.pop(pack_id, None)
+        self._inspections[pack_id] = (key, copy.deepcopy(info))
+        return info
+
+    def _inspect_uncached(
         self,
         file_path: Path,
         *,
         pack_id: str,
         managed: bool,
         display_name: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], PMTilesReader | MBTilesReader]:
         ext = file_path.suffix.lower()
         if ext == ".pmtiles":
             reader = PMTilesReader(file_path)
             meta = reader.read_metadata()
             hdr = reader.header
-            self._pmtiles_readers[pack_id] = reader
-            return {
-                "pack_id": pack_id,
-                "name": display_name or str(meta.get("name") or file_path.stem),
-                "kind": "pmtiles",
-                "format": hdr["format"],
-                "is_vector": hdr["is_vector"],
-                "managed": managed,
-                "external": not managed,
-                "file_path": str(file_path.resolve()),
-                "file_name": file_path.name,
-                "size_bytes": hdr["file_size"],
-                "min_zoom": hdr["min_zoom"],
-                "max_zoom": hdr["max_zoom"],
-                "bounds": hdr["bounds"],
-                "center": hdr["center"],
-                "tile_count": hdr["addressed_tiles_count"],
-                "has_3d_buildings": hdr["is_vector"] and hdr["max_zoom"] >= 13,
-                "attribution": str(meta.get("attribution") or "© Protomaps © OpenStreetMap contributors"),
-                "tier": "local_mount" if not managed else "managed_pmtiles",
-                "status": "ready",
-            }
+            usable = int(hdr["addressed_tiles_count"] or 0) > 0
+            return (
+                {
+                    "pack_id": pack_id,
+                    "name": display_name or str(meta.get("name") or file_path.stem),
+                    "kind": "pmtiles",
+                    "format": hdr["format"],
+                    "is_vector": hdr["is_vector"],
+                    "managed": managed,
+                    "external": not managed,
+                    "file_path": str(file_path.resolve()),
+                    "file_name": file_path.name,
+                    "size_bytes": hdr["file_size"],
+                    "min_zoom": hdr["min_zoom"],
+                    "max_zoom": hdr["max_zoom"],
+                    "bounds": hdr["bounds"],
+                    "center": hdr["center"],
+                    "tile_count": hdr["addressed_tiles_count"],
+                    "has_3d_buildings": hdr["is_vector"] and hdr["max_zoom"] >= 13,
+                    "has_dem": False,
+                    "dem_tile_count": 0,
+                    "dem_max_zoom": 0,
+                    "dem_min_zoom": 0,
+                    "cached_route_count": 0,
+                    "attribution": str(meta.get("attribution") or "© Protomaps © OpenStreetMap contributors"),
+                    "tier": "local_mount" if not managed else "managed_pmtiles",
+                    "status": "ready",
+                    "usable": usable,
+                    "unavailable_reason": "" if usable else "empty_archive",
+                },
+                reader,
+            )
         if ext == ".mbtiles":
             reader_mb = MBTilesReader(file_path)
             info = reader_mb.info
-            self._mbtiles_readers[pack_id] = reader_mb
-            return {
-                "pack_id": pack_id,
-                "name": display_name or str(info["name"] or file_path.stem),
-                "kind": "mbtiles",
-                "format": info["format"],
-                "is_vector": info["is_vector"],
-                "managed": managed,
-                "external": not managed,
-                "file_path": str(file_path.resolve()),
-                "file_name": file_path.name,
-                "size_bytes": info["file_size"],
-                "min_zoom": info["min_zoom"],
-                "max_zoom": info["max_zoom"],
-                "bounds": info["bounds"],
-                "center": info["center"],
-                "tile_count": info["tile_count"],
-                "has_3d_buildings": bool(info.get("has_3d_buildings")),
-                "has_dem": bool(info.get("has_dem")),
-                "dem_tile_count": int(info.get("dem_tile_count") or 0),
-                "dem_max_zoom": int(info.get("dem_max_zoom") or 0),
-                "cached_route_count": int(info.get("cached_route_count") or 0),
-                "attribution": info["attribution"],
-                "tier": info.get("tier") or ("local_mount" if not managed else "city_light"),
-                "city_name": info.get("city_name") or "",
-                "status": "ready",
-            }
+            usable = int(info["tile_count"] or 0) > 0 or bool(info.get("has_dem"))
+            return (
+                {
+                    "pack_id": pack_id,
+                    "name": display_name or str(info["name"] or file_path.stem),
+                    "kind": "mbtiles",
+                    "format": info["format"],
+                    "is_vector": info["is_vector"],
+                    "managed": managed,
+                    "external": not managed,
+                    "file_path": str(file_path.resolve()),
+                    "file_name": file_path.name,
+                    "size_bytes": info["file_size"],
+                    "min_zoom": info["min_zoom"],
+                    "max_zoom": info["max_zoom"],
+                    "bounds": info["bounds"],
+                    "center": info["center"],
+                    "tile_count": info["tile_count"],
+                    "has_3d_buildings": bool(info.get("has_3d_buildings")),
+                    "has_dem": bool(info.get("has_dem")),
+                    "dem_tile_count": int(info.get("dem_tile_count") or 0),
+                    "dem_max_zoom": int(info.get("dem_max_zoom") or 0),
+                    "dem_min_zoom": int(info.get("dem_min_zoom") or 0),
+                    "cached_route_count": int(info.get("cached_route_count") or 0),
+                    "attribution": info["attribution"],
+                    "tier": info.get("tier") or ("local_mount" if not managed else "city_light"),
+                    "city_name": info.get("city_name") or "",
+                    "status": "ready",
+                    "usable": usable,
+                    "unavailable_reason": "" if usable else "empty_archive",
+                },
+                reader_mb,
+            )
         raise ValueError("仅支持挂载 .pmtiles（v3 规范）或 .mbtiles（SQLite 瓦片包）离线地图文件。")
 
+    def _same_file(self, pack_id):
+        cached = self._inspections.get(pack_id)
+        if not cached:
+            return False
+        path, identity = cached[0][:2]
+        try:
+            return self._file_identity(Path(path)) == identity
+        except OSError:
+            return False
+
+    def _catalog(self):
+        """Retain a private snapshot while directory and archive identities match."""
+        with self._catalog_lock:
+            try:
+                stamp = self._file_identity(self.storage_dir) if self.storage_dir.is_dir() else None
+            except OSError as exc:
+                if self._snapshot is not None:
+                    diagnostics.logger.warning(
+                        "Offline pack directory unreadable (%s); retaining last confirmed snapshot",
+                        type(exc).__name__,
+                    )
+                    return self._snapshot
+                raise
+            if (self._snapshot is not None and self._directory_stamp == stamp
+                    and all(self._same_file(p["pack_id"]) for p in self._snapshot)):
+                return self._snapshot
+            try:
+                entries = tuple(self._scan_catalog())
+            except OSError as exc:
+                if self._snapshot is not None:
+                    diagnostics.logger.warning(
+                        "Offline pack catalog scan failed (%s); retaining last confirmed snapshot",
+                        type(exc).__name__,
+                    )
+                    return self._snapshot
+                raise
+            present = {p["pack_id"] for p in entries if p["status"] == "ready"}
+            for stale in self._inspections.keys() - present:
+                self._inspections.pop(stale)
+                self._pmtiles_readers.pop(stale, None)
+                self._mbtiles_readers.pop(stale, None)
+            self._snapshot = entries
+            self._directory_stamp = stamp
+            return entries
+
     def list_installed_packs(self) -> list[dict[str, Any]]:
+        return [copy.deepcopy(p) for p in self._catalog()]
+
+    def _scan_catalog(self):
         packs: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
+        mounted = {str(Path(x["file_path"]).resolve()) for x in self._mounted.values()}
 
-        # 1. Scan managed offline_packs directory
+        # Discovery does not confer ownership.
         if self.storage_dir.is_dir():
             for item in sorted(self.storage_dir.iterdir()):
                 if not item.is_file():
@@ -1383,11 +1555,13 @@ class OfflinePackManager:
                 if pid in seen_ids:
                     pid = self._pack_id_for_path(item, "managed")
                 try:
-                    info = self._inspect_pack_file(item, pack_id=pid, managed=True)
+                    if str(item.resolve()) in mounted or str(item.resolve()) in self._hidden:
+                        continue
+                    info = self._inspect_pack_file(item, pack_id=pid, managed=self._owns(item))
                     packs.append(info)
                     seen_ids.add(pid)
                 except Exception as exc:
-                    logger.debug("Skipping invalid managed pack %s: %s", item.name, exc)
+                    diagnostics.logger.debug("Skipping invalid managed pack %s: %s", item.name, type(exc).__name__)
 
         # 2. External mounted packs
         for pid, entry in list(self._mounted.items()):
@@ -1405,6 +1579,13 @@ class OfflinePackManager:
                     "file_name": fpath.name,
                     "size_bytes": 0,
                     "status": "missing",
+                    "usable": False,
+                    "unavailable_reason": "file_missing",
+                    "has_dem": False,
+                    "dem_tile_count": 0,
+                    "dem_max_zoom": 0,
+                    "dem_min_zoom": 0,
+                    "cached_route_count": 0,
                     "tier": "local_mount",
                 })
                 seen_ids.add(pid)
@@ -1419,7 +1600,7 @@ class OfflinePackManager:
                 packs.append(info)
                 seen_ids.add(pid)
             except Exception as exc:
-                logger.debug("External mounted pack %s unreadable: %s", fpath, exc)
+                diagnostics.logger.debug("External mounted pack %s unreadable: %s", fpath, type(exc).__name__)
         return packs
 
     def _find_pack(self, pack_id: str) -> dict[str, Any] | None:
@@ -1577,9 +1758,9 @@ class OfflinePackManager:
         if local or not clean_q or geo_gateway is None or not hasattr(geo_gateway, "geo_search"):
             return local
         try:
-            remote_hits = await geo_gateway.geo_search(clean_q, mode="city", limit=8)
+            remote_hits = await geo_gateway.geo_search(clean_q, mode="city", limit=8, purpose="suggest")
         except Exception as exc:
-            logger.debug("Offline city search geo_gateway fallback failed for %r: %s", clean_q, exc)
+            diagnostics.logger.debug("Offline city search geo_gateway fallback failed: %s", type(exc).__name__)
             return local
         results: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -1622,11 +1803,16 @@ class OfflinePackManager:
         packs = self.list_installed_packs()
         total_bytes = sum(int(p.get("size_bytes") or 0) for p in packs if p.get("managed"))
         mounted_bytes = sum(int(p.get("size_bytes") or 0) for p in packs if p.get("external"))
-        active_jobs = [copy.deepcopy(j) for j in self._jobs.values()]
-        active_jobs.sort(key=lambda j: float(j.get("updated_at") or 0.0), reverse=True)
+        # Worker threads may read status while the event loop registers another job.
+        jobs = [j.copy() for j in self._jobs.copy().values()]
+        jobs.sort(key=lambda j: float(j.get("updated_at") or 0.0), reverse=True)
+        ended = {"completed", "failed", "cancelled"}
+        active_jobs = [j for j in jobs if j.get("status") not in ended]
+        recent = [j for j in jobs if j.get("status") in ended][:12]
         return {
             "packs": packs,
-            "active_jobs": active_jobs[:12],
+            "active_jobs": copy.deepcopy(active_jobs + recent),
+            "download_configured": bool(str(self.config.get("offline_tile_source") or "").strip()),
             "storage_dir": str(self.storage_dir),
             "default_storage_dir": str(self.default_storage_dir),
             "total_bytes": total_bytes,
@@ -1639,24 +1825,28 @@ class OfflinePackManager:
 
     # ------------------------------------------------------- Settings Update
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if "offline_auto_fallback" in payload and type(payload["offline_auto_fallback"]) is not bool:
+            raise ValueError("请使用明确的离线回退开关值。")
         if "offline_packs_dir" in payload:
             raw_dir = str(payload.get("offline_packs_dir") or "").strip()
             target_dir = self.default_storage_dir if not raw_dir else Path(os.path.expanduser(raw_dir)).resolve()
             try:
                 target_dir.mkdir(parents=True, exist_ok=True)
-                probe = target_dir / ".mc_write_probe"
-                probe.write_text("ok", encoding="utf-8")
-                probe.unlink(missing_ok=True)
+                with tempfile.NamedTemporaryFile(dir=target_dir, prefix=".mc_probe_") as probe:
+                    probe.write(b"ok")
             except OSError as exc:
                 raise ValueError(f"无法创建或写入离线地图目录 '{target_dir}'：{exc}") from exc
-            self.storage_dir = target_dir
-            self.config["offline_packs_dir"] = str(target_dir) if raw_dir else ""
-            self._save_setting(self.SETTINGS_DIR_KEY, str(target_dir) if raw_dir else "")
+            with self._catalog_lock:
+                self._save_setting(self.SETTINGS_DIR_KEY, str(target_dir) if raw_dir else "")
+                self.storage_dir = target_dir
+                self.config["offline_packs_dir"] = str(target_dir) if raw_dir else ""
+                self._invalidate_catalog()
 
         if "offline_auto_fallback" in payload:
-            self.offline_auto_fallback = bool(payload["offline_auto_fallback"])
-            self.config["offline_auto_fallback"] = self.offline_auto_fallback
-            self._save_setting(self.SETTINGS_FALLBACK_KEY, self.offline_auto_fallback)
+            with self._catalog_lock:
+                self._save_setting(self.SETTINGS_FALLBACK_KEY, payload["offline_auto_fallback"])
+                self.offline_auto_fallback = payload["offline_auto_fallback"]
+                self.config["offline_auto_fallback"] = self.offline_auto_fallback
 
         return {
             "storage_dir": str(self.storage_dir),
@@ -1666,6 +1856,10 @@ class OfflinePackManager:
 
     # ---------------------------------------------------- External Mount / Delete
     def mount_local_pack(self, file_path: str, *, name: str | None = None) -> dict[str, Any]:
+        with self._catalog_lock:
+            return self._mount_local_pack(file_path, name=name)
+
+    def _mount_local_pack(self, file_path: str, *, name: str | None = None) -> dict[str, Any]:
         raw = str(file_path or "").strip().strip('"').strip("'")
         if not raw:
             raise ValueError("请输入本地 .pmtiles 或 .mbtiles 文件路径。")
@@ -1678,29 +1872,103 @@ class OfflinePackManager:
         if ext not in (".pmtiles", ".mbtiles"):
             raise ValueError("不支持的文件格式：仅支持有效的 .pmtiles（v3）或 .mbtiles 离线地图文件。")
 
+        if self._owns(path):
+            return self._inspect_pack_file(path, pack_id=path.stem, managed=True)
         pack_id = self._pack_id_for_path(path, "mount")
         info = self._inspect_pack_file(path, pack_id=pack_id, managed=False, display_name=(name or "").strip() or None)
-        self._mounted[pack_id] = {
+        updated = self._mounted.copy()
+        updated[pack_id] = {
             "pack_id": pack_id,
             "file_path": str(path),
             "name": info["name"],
             "kind": info["kind"],
             "mounted_at": time.time(),
         }
-        self._save_mounted_registry()
+        try:
+            self._save_setting(self.SETTINGS_MOUNTED_KEY, list(updated.values()))
+            self._mounted = updated
+        finally:
+            self._invalidate_catalog()
         return info
 
+    @staticmethod
+    def _copy_map_layers(source: Path, staged: Path, name: str) -> None:
+        """Build a fresh SQLite file so no deleted route pages or auxiliary tables survive."""
+        with (
+            closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)) as src,
+            closing(sqlite3.connect(staged)) as dest,
+            dest,
+        ):
+            src.execute("BEGIN")
+            tables = {row[0].lower() for row in src.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+            )}
+            metadata = {"name": f"{name} · 无路线副本", "mc_cached_route_count": "0"}
+            if "metadata" in tables:
+                metadata.update(src.execute(
+                    "SELECT name, value FROM metadata WHERE name IN ("
+                    "'attribution', 'format', 'bounds', 'center', 'minzoom', 'maxzoom', "
+                    "'version', 'type', 'mc_tier', 'mc_city', 'mc_has_dem', 'mc_dem_maxzoom', "
+                    "'mc_dem_tile_count', 'mc_base_bytes')"
+                ))
+            dest.execute("CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT)")
+            dest.executemany("INSERT INTO metadata VALUES (?, ?)", metadata.items())
+            for layer in ("tiles", "dem_tiles"):
+                if layer == "dem_tiles" and layer not in tables:
+                    continue
+                dest.execute(
+                    f"CREATE TABLE {layer} (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, "
+                    "tile_data BLOB, PRIMARY KEY (zoom_level, tile_column, tile_row))"
+                )
+                rows = src.execute(f"SELECT zoom_level, tile_column, tile_row, tile_data FROM {layer}")
+                dest.executemany(f"INSERT INTO {layer} VALUES (?, ?, ?, ?)", rows)
+
+    def copy_without_routes(self, pack_id: str, content_version: str) -> dict[str, Any]:
+        """Publish a map-only copy without changing the selected local archive."""
+        if not pack_id or not content_version:
+            raise ValueError("请选择带路线的地图包并确认其版本。")
+        with self._catalog_lock:
+            pack = self._find_pack(pack_id)
+            if not pack or pack.get("content_version") != content_version:
+                raise FileNotFoundError("地图包已变更，请刷新后重试。")
+            if not pack.get("can_copy_without_routes"):
+                raise ValueError("所选地图包没有可移除的缓存路线。")
+            source = Path(pack["file_path"])
+            directory = self.storage_dir
+
+        target = directory / f"map_only_{uuid.uuid4().hex}.mbtiles"
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".mc_copy_", suffix=".part", delete=False) as tmp:
+            staged = Path(tmp.name)
+        try:
+            self._copy_map_layers(source, staged, pack["name"])
+            with self._catalog_lock:
+                current = self._find_pack(pack_id)
+                if (not current or current.get("content_version") != content_version
+                        or self.storage_dir != directory or current["file_path"] != str(source)):
+                    raise FileNotFoundError("原地图包或目录已变更，请刷新后重试。")
+                self._publish_pack(staged, target)
+        finally:
+            staged.unlink(missing_ok=True)
+        return {"pack_id": target.stem, "source_pack_id": pack["pack_id"], "cached_route_count": 0}
+
     def delete_or_unmount_pack(self, pack_id: str) -> dict[str, Any]:
+        with self._catalog_lock:
+            return self._delete_or_unmount_pack(pack_id)
+
+    def _delete_or_unmount_pack(self, pack_id: str) -> dict[str, Any]:
         clean_id = str(pack_id or "").strip()
         if not clean_id:
             raise ValueError("缺少 pack_id 参数。")
 
         # 1. Externally mounted pack -> UNMOUNT ONLY, NEVER delete host file on disk!
         if clean_id in self._mounted:
-            entry = self._mounted.pop(clean_id)
-            self._save_mounted_registry()
-            self._pmtiles_readers.pop(clean_id, None)
-            self._mbtiles_readers.pop(clean_id, None)
+            entry = self._mounted[clean_id]
+            hidden = self._hidden | {entry["file_path"]}
+            self._save_setting("offline_hidden_v1", sorted(hidden))
+            self._save_setting(self.SETTINGS_MOUNTED_KEY, [v for k, v in self._mounted.items() if k != clean_id])
+            self._hidden = hidden
+            self._mounted.pop(clean_id)
+            self._invalidate_catalog()
             return {
                 "pack_id": clean_id,
                 "deleted": False,
@@ -1715,7 +1983,12 @@ class OfflinePackManager:
         if target is None:
             raise FileNotFoundError(f"未找到离线地图包：{clean_id}")
         if not target.get("managed"):
-            raise PermissionError("安全保护：拒绝删除非托管外部文件。")
+            hidden = self._hidden | {str(Path(target["file_path"]).resolve())}
+            self._save_setting("offline_hidden_v1", sorted(hidden))
+            self._hidden = hidden
+            self._invalidate_catalog()
+            return {"pack_id": clean_id, "deleted": False, "unmounted": True, "file_preserved": True,
+                    "message": "已移出列表，原地图文件已保留。"}
 
         fpath = Path(target["file_path"]).resolve()
         try:
@@ -1723,13 +1996,17 @@ class OfflinePackManager:
         except ValueError as exc:
             raise PermissionError("安全保护：目标文件不在托管离线包目录内。") from exc
 
-        self._pmtiles_readers.pop(clean_id, None)
-        self._mbtiles_readers.pop(clean_id, None)
-        if fpath.is_file():
+        with self._catalog_lock:
+            if not self._owns(fpath):
+                raise PermissionError("地图文件已变更，请重新确认。")
+            remaining = {k: v for k, v in self._owned.items() if k != str(fpath)}
+            self._save_setting("offline_owned_v1", remaining)
+            original = self._owned[str(fpath)]
+            self._owned = remaining
+            self._invalidate_catalog()
+            if fpath.is_symlink() or original != self._file_identity(fpath):
+                raise PermissionError("地图文件已变更，原文件已保留。")
             fpath.unlink()
-        part = fpath.with_suffix(fpath.suffix + ".part")
-        if part.is_file():
-            part.unlink(missing_ok=True)
         return {
             "pack_id": clean_id,
             "deleted": True,
@@ -1739,50 +2016,77 @@ class OfflinePackManager:
         }
 
     # ---------------------------------------------------- Tile & Range Serving
-    def get_tile(self, pack_id: str, z: int, x: int, y: int) -> tuple[bytes, str, bool]:
-        clean_id = str(pack_id or "").strip()
-        reader_pm = self._pmtiles_readers.get(clean_id)
-        reader_mb = self._mbtiles_readers.get(clean_id)
-        if reader_pm is None and reader_mb is None:
-            pack = self._find_pack(clean_id)
-            if pack is None:
-                raise FileNotFoundError(f"未找到离线地图包：{clean_id}")
-            reader_pm = self._pmtiles_readers.get(clean_id)
-            reader_mb = self._mbtiles_readers.get(clean_id)
+    def _read_tile(self, reader, layer, z, x, y):
+        """Share one disk operation per reader generation, layer and coordinate."""
+        key = (reader, layer, z, x, y)
+        with self._catalog_lock:
+            result = self._inflight.get(key)
+            if result is None:
+                self._inflight[key] = result = Future()
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            return result.result()
+        try:
+            with self._read_slots:
+                data = reader.get_dem_tile(z, x, y) if layer == "dem" else reader.get_tile(z, x, y)
+            result.set_result(data)
+            return data
+        except BaseException as exc:
+            result.set_exception(exc)
+            raise
+        finally:
+            with self._catalog_lock:
+                self._inflight.pop(key, None)
 
-        res: tuple[bytes, str, bool] | None = None
-        if reader_pm is not None:
-            res = reader_pm.get_tile(z, x, y)
-        elif reader_mb is not None:
-            res = reader_mb.get_tile(z, x, y)
+    def get_tile(self, pack_id: str, z: int, x: int, y: int, version: str = "") -> tuple[bytes, str, bool]:
+        clean_id = str(pack_id or "").strip()
+        with self._catalog_lock:
+            if not self._same_file(clean_id):
+                self._catalog()
+            cached = self._inspections.get(clean_id)
+            reader = self._pmtiles_readers.get(clean_id) or self._mbtiles_readers.get(clean_id)
+            if not cached or not reader or (version and cached[1].get("content_version") != version):
+                raise FileNotFoundError("离线地图已变更，请刷新。")
+        res = self._read_tile(reader, "base", z, x, y)
+        with self._catalog_lock:
+            if cached is not self._inspections.get(clean_id) or not self._same_file(clean_id):
+                raise FileNotFoundError("离线地图已切换，请刷新。")
         if res is None:
             raise FileNotFoundError(f"离线包 {clean_id} 中不存在瓦片 ({z}/{x}/{y})")
         return res
 
+    @staticmethod
+    def _dem_version(packs):
+        layers = [(p["pack_id"], p.get("content_version", "")) for p in packs if p.get("has_dem")]
+        return hashlib.blake2s(repr(layers).encode(), digest_size=10).hexdigest()
+
     def get_dem_tile(
-        self,
-        z: int,
-        x: int,
-        y: int,
-        *,
-        pack_id: str | None = None,
+        self, z: int, x: int, y: int, *, pack_id: str | None = None, version: str = "",
     ) -> tuple[bytes, str] | None:
-        """Serve a bundled low-res Terrarium DEM tile (z0..z10) from installed regional MBTiles packs."""
+        """Read a DEM tile only if its contributing archives still match the style."""
         if z < OFFLINE_DEM_MIN_ZOOM or z > OFFLINE_DEM_MAX_ZOOM:
             return None
-        packs = self.list_installed_packs()
-        for pack in packs:
-            if pack.get("status") != "ready" or pack.get("kind") != "mbtiles" or not pack.get("has_dem"):
+        snapshot = self._catalog()
+        if version and self._dem_version(snapshot) != version:
+            return None
+        for pack in snapshot:
+            if not pack.get("has_dem"):
                 continue
-            pid = str(pack["pack_id"])
+            pid = pack["pack_id"]
             if pack_id and pid != str(pack_id).strip():
                 continue
-            reader_mb = self._mbtiles_readers.get(pid)
-            if reader_mb is None:
-                continue
-            hit = reader_mb.get_dem_tile(z, x, y)
+            with self._catalog_lock:
+                reader = self._mbtiles_readers.get(pid)
+                if self._snapshot is not snapshot or reader is None:
+                    return None
+            hit = self._read_tile(reader, "dem", z, x, y)
             if hit is not None:
-                return hit
+                with self._catalog_lock:
+                    if self._snapshot is snapshot and self._same_file(pid):
+                        return hit
+                return None
         return None
 
     def lookup_cached_route(self, cache_key: str) -> dict[str, Any] | None:
@@ -1790,44 +2094,47 @@ class OfflinePackManager:
         key = str(cache_key or "").strip()
         if not key:
             return None
-        for pack in self.list_installed_packs():
-            if pack.get("status") != "ready" or pack.get("kind") != "mbtiles" or not pack.get("cached_route_count"):
+        snapshot = self._catalog()
+        for pack in snapshot:
+            if not pack.get("cached_route_count"):
                 continue
-            reader_mb = self._mbtiles_readers.get(str(pack["pack_id"]))
-            if reader_mb is None:
-                continue
+            pid = pack["pack_id"]
+            with self._catalog_lock:
+                reader_mb = self._mbtiles_readers.get(pid)
+                if self._snapshot is not snapshot or reader_mb is None:
+                    return None
             hit = reader_mb.get_cached_route(key)
             if hit is not None:
-                return hit
+                with self._catalog_lock:
+                    if self._snapshot is snapshot and self._same_file(pid):
+                        return hit
+                return None
         return None
 
-    def get_pmtiles_file(self, pack_id: str) -> Path:
+    def get_pmtiles_file(self, pack_id: str, version: str = "") -> Path:
         clean_id = str(pack_id or "").strip()
         pack = self._find_pack(clean_id)
         if pack is None:
             raise FileNotFoundError(f"未找到 PMTiles 地图包：{clean_id}")
         if pack.get("kind") != "pmtiles":
             raise ValueError("该离线包不是 PMTiles 格式。")
+        if version and pack.get("content_version") != version:
+            raise FileNotFoundError("离线地图已变更，请刷新。")
         fpath = Path(pack["file_path"])
         if not fpath.is_file():
             raise FileNotFoundError(f"PMTiles 文件已丢失：{fpath}")
         return fpath
 
     # ---------------------------------------------------- Background Downloader
-    async def _resolve_tile_template(self, source_url: str | None = None) -> tuple[str, int]:
-        """Resolve an open vector tile template & its upstream maxzoom.
-
-        NEVER falls back to the dead 0-byte ``/planet/{z}/{x}/{y}.pbf`` URL:
-        tries ``/planet`` then ``/backup_planet`` TileJSON and fails fast with
-        a clear Chinese error if unreachable.
-        """
+    async def _resolve_tile_template(
+        self, source_url: str | None = None, *, manifest_hash=None,
+    ) -> tuple[str, int]:
+        """Resolve the explicitly selected template or its TileJSON document."""
         proxy_url = get_configured_proxy(self.config)
         bypass_domains = self.config.get("proxy_bypass_domains")
 
         if source_url:
             clean = assert_offline_source_allowed(source_url, allow_localhost=self.allow_localhost_download)
-            if clean.rstrip("/") == _DEAD_UNVERSIONED_OFM_TEMPLATE:
-                raise RuntimeError("该 OpenFreeMap 未带版本号的 /planet/{z}/{x}/{y}.pbf 路径已失效，请通过 TileJSON 自动解析。")
             if "{z}" in clean and "{x}" in clean and "{y}" in clean:
                 return clean, 15
             # Treat as TileJSON URL
@@ -1844,45 +2151,11 @@ class OfflinePackManager:
             if not tiles or not isinstance(tiles[0], str):
                 raise RuntimeError("开源瓦片清单缺少 tiles 模板")
             tpl = assert_offline_source_allowed(tiles[0], allow_localhost=self.allow_localhost_download)
-            if tpl.rstrip("/") == _DEAD_UNVERSIONED_OFM_TEMPLATE:
-                raise RuntimeError("开源瓦片清单返回了已失效的空瓦片模板，请稍后重试。")
-            return tpl, int(doc.get("maxzoom") or 14)
+            if manifest_hash is not None:
+                manifest_hash.update(raw)
+            return tpl, int(doc.get("maxzoom", 14))
 
-        now = time.time()
-        if self._resolved_ofm_template and (now - self._resolved_ofm_template[0]) < 1800:
-            return self._resolved_ofm_template[1], self._resolved_ofm_template[2]
-
-        last_err: str = ""
-        for tj_url in OPENFREEMAP_TILEJSON_URLS:
-            try:
-                status, raw, _ctype = await http_get_bytes(
-                    tj_url,
-                    proxy_url=proxy_url,
-                    bypass_domains=bypass_domains,
-                    timeout_seconds=15.0,
-                )
-                if status != 200:
-                    last_err = f"{tj_url} 返回 HTTP {status}"
-                    continue
-                doc = json.loads(raw.decode("utf-8"))
-                tiles = doc.get("tiles") or []
-                if tiles and isinstance(tiles[0], str):
-                    tpl = assert_offline_source_allowed(tiles[0], allow_localhost=self.allow_localhost_download)
-                    if tpl.rstrip("/") == _DEAD_UNVERSIONED_OFM_TEMPLATE:
-                        last_err = f"{tj_url} 返回已失效的 0 字节模板"
-                        continue
-                    up_max_z = int(doc.get("maxzoom") or 14)
-                    self._resolved_ofm_template = (now, tpl, up_max_z)
-                    return tpl, up_max_z
-                last_err = f"{tj_url} 缺少有效 tiles 模板"
-            except Exception as exc:
-                last_err = str(exc) or exc.__class__.__name__
-                logger.debug("OpenFreeMap TileJSON lookup failed for %s (%s)", tj_url, exc)
-
-        raise RuntimeError(
-            f"无法获取开源矢量瓦片清单（已依次尝试 /planet 与 /backup_planet：{last_err or '网络不可达'}）。"
-            "请检查网络或代理设置后重试。"
-        )
+        raise ValueError("未设置授权离线图源。仍可挂载本地地图包。")
 
     def start_download(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Launch a detached background ``asyncio.Task`` downloading an open offline pack."""
@@ -1890,9 +2163,10 @@ class OfflinePackManager:
         if tier not in ("global_base", "city_light", "city_3d"):
             raise ValueError("无效的离线包档位：仅支持 global_base / city_light / city_3d。")
 
-        source_url = str(payload.get("source_url") or "").strip() or None
-        if source_url:
-            assert_offline_source_allowed(source_url, allow_localhost=self.allow_localhost_download)
+        source_url = str(payload.get("source_url") or self.config.get("offline_tile_source") or "").strip()
+        if not source_url:
+            raise ValueError("未设置授权离线图源。仍可挂载本地地图包。")
+        assert_offline_source_allowed(source_url, allow_localhost=self.allow_localhost_download)
 
         city_name = str(payload.get("city_name") or payload.get("name") or "").strip()
         city_id = str(payload.get("city_id") or "").strip()
@@ -1927,9 +2201,9 @@ class OfflinePackManager:
                 c_lat, c_lng = float(hit["lat"]), float(hit["lng"])
                 bbox = hit["bbox"]
 
-            min_zoom = max(0, int(payload.get("min_zoom", 0)))
+            min_zoom = int(payload.get("min_zoom", 0))
             default_max_z = 12 if tier == "city_light" else 15
-            max_zoom = max(min_zoom, min(15, int(payload.get("max_zoom", default_max_z))))
+            max_zoom = int(payload.get("max_zoom", default_max_z))
             core_bbox = city_bbox_from_center(c_lat, c_lng, 9.5) if tier == "city_3d" else None
             if raw_bbox and tier == "city_3d":
                 # Keep custom bbox tight if explicitly provided
@@ -1942,23 +2216,33 @@ class OfflinePackManager:
             display_name = f"{city_name or base_slug} · {tier_zh}"
             center = [round(c_lng, 5), round(c_lat, 5), min(13, max_zoom)]
 
-        # Reject duplicate active job for same pack_id
-        for existing in self._jobs.values():
-            if existing.get("pack_id") == pack_slug and existing.get("status") in ("queued", "running"):
-                return copy.deepcopy(existing)
-
-        include_dem = bool(payload.get("include_dem", payload.get("bundle_dem", False)))
+        include_dem = payload.get("include_dem", payload.get("bundle_dem", False))
+        include_cached_routes = payload.get("include_cached_routes", False)
+        if type(include_dem) is not bool or type(include_cached_routes) is not bool:
+            raise ValueError("地形和路线选项必须是布尔值。")
+        if tier == "global_base":
+            include_cached_routes = False
         dem_max_zoom = max(OFFLINE_DEM_MIN_ZOOM, min(OFFLINE_DEM_MAX_ZOOM, int(payload.get("dem_max_zoom", OFFLINE_DEM_MAX_ZOOM))))
         dem_source_url = str(payload.get("dem_source_url") or "").strip() or None
         if dem_source_url:
             assert_offline_source_allowed(dem_source_url, allow_localhost=self.allow_localhost_download)
-        include_cached_routes = bool(payload.get("include_cached_routes", True))
-
-        job_id = f"dl_{pack_slug}_{int(time.time() * 1000) % 1000000}"
+        concurrency = min(MAX_DOWNLOAD_CONCURRENCY, max(1, int(payload.get("concurrency", DEFAULT_DOWNLOAD_CONCURRENCY))))
+        # Reject excessive plans before registering a job, touching disk or resolving the source.
+        coords = enumerate_bbox_tiles(bbox, min_zoom, max_zoom, core_bbox=core_bbox)
+        identity = [str(self.storage_dir), tier, bbox, min_zoom, max_zoom, source_url, include_dem,
+                    dem_max_zoom, dem_source_url, include_cached_routes, payload.get("world_id"), payload.get("role_id")]
+        fingerprint = hashlib.sha256(json.dumps(identity, allow_nan=False).encode()).hexdigest()[:24]
+        for existing in self._jobs.values():
+            if existing.get("fingerprint") == fingerprint and existing["job_id"] in self._tasks:
+                return copy.deepcopy(existing)
+        pack_slug = f"{pack_slug[:42]}_{fingerprint[:12]}_{uuid.uuid4().hex[:10]}"
+        job_id = f"dl_{pack_slug}"
         now = time.time()
         job: dict[str, Any] = {
             "job_id": job_id,
             "pack_id": pack_slug,
+            "fingerprint": fingerprint,
+            "include_cached_routes": include_cached_routes,
             "name": display_name,
             "city_name": city_name,
             "tier": tier,
@@ -1974,34 +2258,124 @@ class OfflinePackManager:
             "tiles_done": 0,
             "tiles_total": 0,
             "tiles_failed": 0,
+            "tiles_empty": 0,
             "bytes_downloaded": 0,
             "percent": 0.0,
             "started_at": now,
             "updated_at": now,
             "error": "",
         }
-        self._jobs[job_id] = job
-
         loop = asyncio.get_running_loop()
+        self._jobs[job_id] = job
         task = loop.create_task(
             self._run_download_job(
                 job=job,
                 tier=tier,
                 bbox=bbox,
-                core_bbox=core_bbox,
+                coords=coords,
                 min_zoom=min_zoom,
                 max_zoom=max_zoom,
                 center=center,
                 source_url=source_url,
-                concurrency=min(MAX_DOWNLOAD_CONCURRENCY, max(1, int(payload.get("concurrency", DEFAULT_DOWNLOAD_CONCURRENCY)))),
+                concurrency=concurrency,
                 include_dem=include_dem,
                 dem_max_zoom=dem_max_zoom,
                 dem_source_url=dem_source_url,
                 include_cached_routes=include_cached_routes,
+                directory=self.storage_dir,
+                role_id=payload.get("role_id"), world_id=payload.get("world_id"),
             )
         )
         self._tasks[job_id] = task
         return copy.deepcopy(job)
+
+    def _regional_routes(self, role_id, world_id, bbox):
+        """Accept only complete in-region geometry confirmed by the selected world."""
+        allowed = None
+        if role_id or world_id:
+            world = self.storage.get_world(world_id)
+            presence = self.storage.get_presence(role_id)
+            if not world or world.role_id != role_id or not presence or presence.world_id != world_id:
+                raise ValueError("已切换地图，无法附带所选路线。")
+            places = {p.place_id for p in self.storage.list_places(world_id)}
+            allowed = {(edge.mode, tuple(map(tuple, edge.waypoints))) for edge in self.storage.list_edges(world_id)
+                       if edge.from_place_id in places and edge.to_place_id in places}
+        elif self.storage.list_worlds():
+            return []
+        west, south, east, north = bbox
+        routes = []
+        for rec in self.storage.list_cached_routes(limit=256):
+            points = rec.get("waypoints") or []
+            if len(points) < 2:
+                continue
+            if allowed is not None and (rec["mode"], tuple(map(tuple, points))) not in allowed:
+                continue
+            if all(south <= float(lat) <= north and west <= float(lng) <= east for lat, lng in points):
+                routes.append((
+                    str(rec["cache_key"]), str(rec["mode"]), json.dumps(points, ensure_ascii=False),
+                    float(rec.get("distance_km") or 0), float(rec.get("duration_min") or 0),
+                    str(rec.get("source") or "offline_pack_route"), float(rec.get("created_at") or time.time()),
+                ))
+        return routes
+
+    def _begin_staging(self, directory: Path, fingerprint: str) -> Path:
+        with self._catalog_lock:
+            saved = self._partials.get(fingerprint)
+            if saved:
+                path = Path(saved["path"])
+                if (path.parent == directory and path.is_file() and not path.is_symlink()
+                        and self._file_identity(path) == saved["identity"]):
+                    return path
+            with tempfile.NamedTemporaryFile(dir=directory, prefix=".mc_", suffix=".part", delete=False) as stage:
+                return Path(stage.name)
+
+    def _remember_staging(self, fingerprint, path):
+        with self._catalog_lock:
+            updates = dict(self._partials)
+            if path is None:
+                updates.pop(fingerprint, None)
+            else:
+                updates[fingerprint] = {"path": str(path), "identity": self._file_identity(path)}
+            self._save_setting("offline_partial_v1", updates)
+            self._partials = updates
+
+    def _publish_pack(self, staged: Path, target: Path) -> None:
+        with self._catalog_lock:
+            if target.parent != self.storage_dir:
+                raise RuntimeError("离线目录已切换，原目录中的暂存件已保留。")
+            if target.exists() or target.is_symlink():
+                raise FileExistsError("目标文件已存在，未覆盖。")
+            # The staging file and the destination are on the same filesystem.
+            # Persist its identity before publication so a failed registry write
+            # cannot leave a visible but unregistered archive.
+            key = next((k for k, entry in self._partials.items() if entry.get("path") == str(staged)), None)
+            identity = self._file_identity(staged)
+            if staged.is_symlink() or (key and self._partials[key]["identity"] != identity):
+                raise PermissionError("离线暂存文件已变更，原件已保留。")
+            owned = {**self._owned, str(target): identity}
+            self._save_setting("offline_owned_v1", owned)
+            try:
+                if staged.is_symlink() or self._file_identity(staged) != identity:
+                    raise PermissionError("离线暂存文件已变更，原件已保留。")
+                if os.name == "nt":
+                    staged.rename(target)
+                else:
+                    os.link(staged, target)
+            except OSError:
+                self._save_setting("offline_owned_v1", self._owned)
+                raise
+            self._owned = owned
+            self._invalidate_catalog()
+            if os.name != "nt":
+                try:
+                    staged.unlink()
+                except OSError as exc:
+                    diagnostics.logger.warning("Archive staging link retained: %s", type(exc).__name__)
+            if key:
+                try:
+                    self._remember_staging(key, None)
+                except RuntimeError:
+                    diagnostics.logger.warning("Published archive retained a stale checkpoint")
 
     async def _run_download_job(
         self,
@@ -2009,7 +2383,7 @@ class OfflinePackManager:
         job: dict[str, Any],
         tier: str,
         bbox: list[float],
-        core_bbox: list[float] | None,
+        coords: list[tuple[int, int, int]],
         min_zoom: int,
         max_zoom: int,
         center: list[Any],
@@ -2018,42 +2392,64 @@ class OfflinePackManager:
         include_dem: bool = False,
         dem_max_zoom: int = OFFLINE_DEM_MAX_ZOOM,
         dem_source_url: str | None = None,
-        include_cached_routes: bool = True,
+        include_cached_routes: bool = False,
+        directory: Path | None = None,
+        role_id: str | None = None,
+        world_id: str | None = None,
     ) -> None:
         pack_id = job["pack_id"]
-        self.storage_dir.mkdir(parents=True, exist_ok=True)
-        final_path = self.storage_dir / f"{pack_id}.mbtiles"
-        part_path = self.storage_dir / f"{pack_id}.mbtiles.part"
-
+        directory = directory or self.storage_dir
+        final_path = directory / f"{pack_id}.mbtiles"
+        part_path: Path | None = None
         conn: sqlite3.Connection | None = None
+        resume_key = ""
+        resumed = False
+        staged_file = None
+
+        def same_stage():
+            return (part_path is not None and part_path.is_file() and not part_path.is_symlink()
+                    and self._file_identity(part_path)[:2] == staged_file)
+
+        def checkpoint():
+            if not same_stage():
+                raise PermissionError("离线暂存文件已变更，原件已保留。")
+            self._remember_staging(resume_key, part_path)
+
+        def close_staging():
+            if conn is not None:
+                conn.close()
+            if not same_stage() or conn is None:
+                return
+            if resumed or job["bytes_downloaded"]:
+                checkpoint()
+            else:
+                part_path.unlink(missing_ok=True)
+
         try:
             job["status"] = "running"
             job["updated_at"] = time.time()
-            tile_tpl, upstream_max_z = await self._resolve_tile_template(source_url)
+            plan_hash = hashlib.sha256()
+            tile_tpl, upstream_max_z = await self._resolve_tile_template(source_url, manifest_hash=plan_hash)
             eff_max_z = min(max_zoom, upstream_max_z)
-            coords = enumerate_bbox_tiles(
-                bbox,
-                min_zoom,
-                eff_max_z,
-                core_bbox=core_bbox,
-                core_start_zoom=13,
-            )
+            if eff_max_z < min_zoom:
+                raise ValueError("所选缩放范围没有可用图块。")
+            if eff_max_z < max_zoom:
+                coords = [tile for tile in coords if tile[0] <= eff_max_z]
             job["max_zoom"] = eff_max_z
             job["tiles_total"] = len(coords)
             job["updated_at"] = time.time()
 
-            # Initialize resumable SQLite staging container (.mbtiles.part) off the event loop
-            staging_conns: list[sqlite3.Connection] = []
-            cancel_flag = threading.Event()
+            # Keep mutable manifests from attaching a new revision to earlier tile rows.
+            plan_hash.update(json.dumps([job["fingerprint"], tile_tpl, eff_max_z]).encode())
+            resume_key = plan_hash.hexdigest()
 
-            def _open_and_scan_staging() -> tuple[sqlite3.Connection | None, set[tuple[int, int, int]]]:
-                if cancel_flag.is_set():
-                    return None, set()
-                c = sqlite3.connect(str(part_path), timeout=30.0, check_same_thread=False)
-                staging_conns.append(c)
-                if cancel_flag.is_set():
-                    c.close()
-                    return None, set()
+            def _open_and_scan_staging():
+                nonlocal conn, part_path, resumed, staged_file
+                part_path = self._begin_staging(directory, resume_key)
+                staged_file = self._file_identity(part_path)[:2]
+                resumed = part_path.stat().st_size > 0
+                conn = sqlite3.connect(str(part_path), timeout=30.0, check_same_thread=False)
+                c = conn
                 c.execute("PRAGMA journal_mode=WAL")
                 c.execute("PRAGMA synchronous=NORMAL")
                 c.execute("CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value TEXT)")
@@ -2062,19 +2458,20 @@ class OfflinePackManager:
                     "zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB, "
                     "PRIMARY KEY (zoom_level, tile_column, tile_row))"
                 )
+                # These optional tables are rebuilt from the current selection at finalization.
+                c.execute("DROP TABLE IF EXISTS cached_routes")
+                c.execute("DROP TABLE IF EXISTS dem_tiles")
                 c.commit()
-                rows = {
-                    (int(r[0]), int(r[1]), int(r[2]))
-                    for r in c.execute("SELECT zoom_level, tile_column, tile_row FROM tiles").fetchall()
-                }
-                if cancel_flag.is_set():
-                    c.close()
-                    return None, set()
-                return c, rows
+                existing = c.execute(
+                    "SELECT zoom_level, tile_column, tile_row, length(tile_data) FROM tiles"
+                ).fetchall()
+                saved = c.execute("SELECT value FROM metadata WHERE name='mc_base_bytes'").fetchone()
+                total = max(int(saved[0]) if saved else 0, sum(row[3] for row in existing))
+                return {row[:3] for row in existing}, total
 
-            conn, existing_rows = await asyncio.to_thread(_open_and_scan_staging)
-            if conn is None:
-                raise asyncio.CancelledError()
+            existing_rows, job["bytes_downloaded"] = await _stage_io(_open_and_scan_staging)
+            if job["bytes_downloaded"] > MAX_BASE_BYTES:
+                raise ValueError("暂存底图超过 50 MB，请缩小下载范围。")
 
             pending: list[tuple[int, int, int]] = []
             already_done = 0
@@ -2102,7 +2499,13 @@ class OfflinePackManager:
                     "INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)",
                     rows,
                 )
+                c.execute(
+                    "INSERT OR REPLACE INTO metadata VALUES ('mc_base_bytes', ?)",
+                    (str(job["bytes_downloaded"]),),
+                )
                 c.commit()
+                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                checkpoint()
 
             async def _fetch_one(z: int, x: int, y: int, batch_proxy: str, batch_bypass: Any) -> None:
                 nonlocal consecutive_failures, attempted_tiles, tiles_written, abort_reason
@@ -2110,12 +2513,17 @@ class OfflinePackManager:
                     return
                 url = tile_tpl.format(z=z, x=x, y=y)
                 assert_offline_source_allowed(url, allow_localhost=self.allow_localhost_download)
-                async with sem:
+                async with sem, self._transfer_slots:
                     if abort_reason is not None:
                         return
                     payload_bytes: bytes | None = None
+                    charged = 0
                     for attempt in range(3):
                         if abort_reason is not None:
+                            return
+                        remaining = MAX_BASE_BYTES - job["bytes_downloaded"]
+                        if remaining <= 0:
+                            abort_reason = "底图已达到 50 MB 上限，请缩小下载范围。"
                             return
                         try:
                             status, raw, _ctype = await http_get_bytes(
@@ -2123,12 +2531,15 @@ class OfflinePackManager:
                                 proxy_url=batch_proxy,
                                 bypass_domains=batch_bypass,
                                 timeout_seconds=20.0,
+                                max_bytes=min(remaining, 10 * 1024 * 1024),
                             )
                             if status == 200 and raw:
+                                charged = len(raw)
                                 # MBTiles 1.3 requires gzip-compressed PBF vector tiles
                                 if not (len(raw) >= 2 and raw[:2] == b"\x1f\x8b") and not raw.startswith(b"\x89PNG"):
                                     raw = gzip.compress(raw, compresslevel=6)
                                 payload_bytes = raw
+                                charged = max(charged, len(raw))
                                 break
                             if status in (204, 404):
                                 # Empty ocean/tile in vector tileset is normal
@@ -2141,7 +2552,6 @@ class OfflinePackManager:
                                 await asyncio.sleep(0.25 * (attempt + 1))
 
                     tms_y = (1 << z) - 1 - y
-                    batch_to_flush: list[tuple[int, int, int, bytes]] | None = None
                     async with write_lock:
                         attempted_tiles += 1
                         if payload_bytes is None:
@@ -2150,12 +2560,14 @@ class OfflinePackManager:
                         else:
                             consecutive_failures = 0
                             if payload_bytes:
+                                if job["bytes_downloaded"] + charged > MAX_BASE_BYTES:
+                                    abort_reason = "底图超过 50 MB 上限，请缩小下载范围。"
+                                    return
                                 tiles_written += 1
                                 pending_batch.append((z, x, tms_y, payload_bytes))
-                                job["bytes_downloaded"] += len(payload_bytes)
-                            if len(pending_batch) >= 32:
-                                batch_to_flush = list(pending_batch)
-                                pending_batch.clear()
+                                job["bytes_downloaded"] += charged
+                            else:
+                                job["tiles_empty"] += 1
                         job["tiles_done"] += 1
                         job["percent"] = round((job["tiles_done"] / max(1, job["tiles_total"])) * 100.0, 1)
                         job["updated_at"] = time.time()
@@ -2172,9 +2584,6 @@ class OfflinePackManager:
                                     "已自动中止下载。请检查代理连通性或数据源状态。"
                                 )
 
-                        if batch_to_flush and conn is not None:
-                            await asyncio.to_thread(_flush_batch_sync, conn, batch_to_flush)
-
             # Process in bounded chunks, re-reading live proxy config per batch
             chunk_size = 32
             for i in range(0, len(pending), chunk_size):
@@ -2183,16 +2592,21 @@ class OfflinePackManager:
                 batch_proxy = get_configured_proxy(self.config)
                 batch_bypass = self.config.get("proxy_bypass_domains")
                 batch_coords = pending[i : i + chunk_size]
-                await asyncio.gather(*(_fetch_one(z, x, y, batch_proxy, batch_bypass) for z, x, y in batch_coords))
-                if abort_reason is not None:
-                    break
-
-            if pending_batch and conn is not None:
-                await asyncio.to_thread(_flush_batch_sync, conn, list(pending_batch))
-                pending_batch.clear()
+                results = await asyncio.gather(
+                    *(_fetch_one(z, x, y, batch_proxy, batch_bypass) for z, x, y in batch_coords),
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+                if pending_batch:
+                    await _stage_io(_flush_batch_sync, conn, pending_batch)
+                    pending_batch.clear()
 
             if abort_reason is not None:
                 raise RuntimeError(abort_reason)
+            if job["tiles_failed"]:
+                raise RuntimeError("部分图块下载失败，已保留可续传的进度。")
 
             total_valid_tiles = already_done + tiles_written
             if total_valid_tiles <= 0:
@@ -2213,6 +2627,7 @@ class OfflinePackManager:
                     OFFLINE_DEM_MIN_ZOOM,
                     eff_dem_max_z,
                     max_tiles_cap=OFFLINE_DEM_MAX_TILES,
+                    allow_partial=True,
                 )
                 job["dem_tiles_total"] = len(dem_coords)
                 dem_rows: list[tuple[int, int, int, bytes]] = []
@@ -2225,7 +2640,7 @@ class OfflinePackManager:
                         return
                     durl = dem_tpl.format(z=dz, x=dx, y=dy)
                     assert_offline_source_allowed(durl, allow_localhost=self.allow_localhost_download)
-                    async with sem:
+                    async with sem, self._transfer_slots:
                         if dem_bytes >= OFFLINE_DEM_MAX_BYTES:
                             return
                         try:
@@ -2267,36 +2682,12 @@ class OfflinePackManager:
                         )
                     c.commit()
 
-                await asyncio.to_thread(_write_dem_sync, conn, dem_rows)
+                await _stage_io(_write_dem_sync, conn, dem_rows)
 
             # Optional v3.2.0: snapshot cached SQLite OSRM/OSM routes inside this regional bbox
             bundled_routes = 0
             if include_cached_routes and conn is not None and self.storage is not None and callable(getattr(self.storage, "list_cached_routes", None)):
-                west, south, east, north = bbox
-                pad_deg = 0.25
-                matched_routes: list[tuple[str, str, str, float, float, str, float]] = []
-                try:
-                    for rec in self.storage.list_cached_routes(limit=256):
-                        wps = rec.get("waypoints") or []
-                        if len(wps) < 2:
-                            continue
-                        p0, p1 = wps[0], wps[-1]
-                        in_box = (
-                            (south - pad_deg <= float(p0[0]) <= north + pad_deg and west - pad_deg <= float(p0[1]) <= east + pad_deg)
-                            or (south - pad_deg <= float(p1[0]) <= north + pad_deg and west - pad_deg <= float(p1[1]) <= east + pad_deg)
-                        )
-                        if in_box:
-                            matched_routes.append((
-                                str(rec["cache_key"]),
-                                str(rec.get("mode") or "walk"),
-                                json.dumps(wps, ensure_ascii=False),
-                                float(rec.get("distance_km") or 0.0),
-                                float(rec.get("duration_min") or 0.0),
-                                str(rec.get("source") or "offline_pack_route"),
-                                float(rec.get("created_at") or time.time()),
-                            ))
-                except Exception:
-                    matched_routes = []
+                matched_routes = await _stage_io(self._regional_routes, role_id, world_id, bbox)
                 if matched_routes:
                     def _write_routes_sync(c: sqlite3.Connection, rows: list[tuple[Any, ...]]) -> None:
                         c.execute(
@@ -2310,7 +2701,7 @@ class OfflinePackManager:
                         )
                         c.commit()
 
-                    await asyncio.to_thread(_write_routes_sync, conn, matched_routes)
+                    await _stage_io(_write_routes_sync, conn, matched_routes)
                     bundled_routes = len(matched_routes)
                     job["cached_routes_bundled"] = bundled_routes
 
@@ -2325,13 +2716,15 @@ class OfflinePackManager:
                 ("center", f"{center[0]},{center[1]},{center[2]}"),
                 ("minzoom", str(min_zoom)),
                 ("maxzoom", str(eff_max_z)),
-                ("attribution", "© OpenFreeMap © OpenStreetMap contributors (MIT / ODbL)"),
+                ("attribution", _archive_attribution(tile_tpl)),
                 ("mc_tier", tier),
                 ("mc_city", job.get("city_name") or ""),
                 ("mc_has_dem", "1" if dem_written > 0 else "0"),
                 ("mc_dem_maxzoom", str(eff_dem_max_z if dem_written > 0 else 0)),
                 ("mc_dem_tile_count", str(dem_written)),
                 ("mc_cached_route_count", str(bundled_routes)),
+                ("mc_download_plan", resume_key),
+                ("mc_empty_tile_count", str(job["tiles_empty"])),
             ]
 
             def _finalize_staging(c: sqlite3.Connection) -> None:
@@ -2344,71 +2737,33 @@ class OfflinePackManager:
                 c.execute("PRAGMA journal_mode=DELETE")
                 c.commit()
                 c.close()
+                checkpoint()
 
-            if conn is not None:
-                c_ref = conn
-                conn = None
-                await asyncio.to_thread(_finalize_staging, c_ref)
-
-            # Remove any stale cached reader for this pack_id before atomic rename
-            self._mbtiles_readers.pop(pack_id, None)
-            os.replace(part_path, final_path)
-            # Clean up any stray WAL/SHM sidecar files
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(str(part_path) + suffix)
-                if sidecar.exists():
-                    sidecar.unlink(missing_ok=True)
-
+            await _stage_io(_finalize_staging, conn)
+            conn = None
+            # Once publication starts, its actual outcome determines the terminal state.
+            await _stage_io(self._publish_pack, part_path, final_path, finish_on_cancel=True)
             job["status"] = "completed"
             job["percent"] = 100.0
             job["size_bytes"] = final_path.stat().st_size
             job["updated_at"] = time.time()
         except asyncio.CancelledError:
-            if "cancel_flag" in locals():
-                cancel_flag.set()
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                conn = None
-            for stray_c in locals().get("staging_conns") or ():
-                try:
-                    stray_c.close()
-                except Exception:
-                    pass
             job["status"] = "cancelled"
             job["updated_at"] = time.time()
-            # Clean up partial staging file on cancel
-            for _attempt in range(3):
-                try:
-                    part_path.unlink(missing_ok=True)
-                    for suffix in ("-wal", "-shm"):
-                        Path(str(part_path) + suffix).unlink(missing_ok=True)
-                    break
-                except OSError:
-                    time.sleep(0.03)
             raise
         except Exception as exc:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                conn = None
-            if int(job.get("bytes_downloaded") or 0) <= 0 and part_path.exists():
-                try:
-                    part_path.unlink(missing_ok=True)
-                    for suffix in ("-wal", "-shm"):
-                        Path(str(part_path) + suffix).unlink(missing_ok=True)
-                except OSError:
-                    pass
             job["status"] = "failed"
             job["error"] = str(exc)
             job["updated_at"] = time.time()
-            logger.warning("Offline pack download job %s failed: %s", job["job_id"], exc)
+            diagnostics.logger.warning("Offline pack download job %s failed: %s", job["job_id"], type(exc).__name__)
         finally:
-            self._tasks.pop(job["job_id"], None)
+            try:
+                if job["status"] != "completed":
+                    await _stage_io(close_staging, finish_on_cancel=True)
+            except (OSError, RuntimeError, sqlite3.Error) as failure:
+                diagnostics.logger.warning("Offline staging cleanup failed: %s", type(failure).__name__)
+            finally:
+                self._tasks.pop(job["job_id"], None)
 
     async def cancel_download(self, job_id: str) -> dict[str, Any]:
         clean_id = str(job_id or "").strip()
@@ -2432,24 +2787,48 @@ class OfflinePackManager:
                 pass
             except Exception:
                 pass
-        job["status"] = "cancelled"
-        job["updated_at"] = time.time()
+        if job["status"] in ("queued", "running"):
+            job["status"] = "cancelled"
+            job["updated_at"] = time.time()
+        self._tasks.pop(clean_id, None)
         return copy.deepcopy(job)
 
     async def close(self) -> None:
-        for task in list(self._tasks.values()):
-            if not task.done():
-                task.cancel()
-        for task in list(self._tasks.values()):
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
-        self._tasks.clear()
-        self._pmtiles_readers.clear()
-        self._mbtiles_readers.clear()
+        await asyncio.gather(*(self.cancel_download(jid) for jid in tuple(self._tasks)))
+        with self._catalog_lock:
+            self._invalidate_catalog()
 
     # ------------------------------------------------- Offline 3D Globe Style
+    @staticmethod
+    def _pack_source(pack, base):
+        pid = pack["pack_id"]
+        prefix = "mcbridge://offline-tiles" if base.startswith("mcbridge://") else f"{base.rstrip('/')}/offline/tiles"
+        url = f"{prefix}/{pid}/{{z}}/{{x}}/{{y}}"
+        if pack.get("content_version"):
+            url += "?v=" + pack["content_version"]
+        min_z = max(0, int(pack.get("min_zoom") or 0))
+        max_z = max(min_z, int(pack["max_zoom"] if pack.get("max_zoom") is not None else 14))
+        source = {
+            "tiles": [url],
+            "bounds": pack.get("bounds") or [-180.0, -85.0511, 180.0, 85.0511],
+            "minzoom": min_z,
+            "maxzoom": max_z,
+        }
+        if pack.get("is_vector"):
+            source.update(type="vector", attribution=pack.get("attribution") or "© OpenStreetMap contributors")
+        else:
+            source.update(type="raster", tileSize=256, attribution=pack.get("attribution") or "Local Offline Raster Pack")
+        return source
+
+    def building_sources(self, base):
+        """Expose only local versioned tile routes, never archive paths or saved routes."""
+        return [
+            self._pack_source(pack, base)
+            for pack in self.list_installed_packs()
+            if pack.get("status") == "ready" and pack.get("tile_count") != 0
+            and pack.get("is_vector") and pack.get("has_3d_buildings")
+        ]
+
     def build_offline_maplibre_style(
         self,
         *,
@@ -2466,7 +2845,7 @@ class OfflinePackManager:
         eff_theme = resolve_tile_theme_id(theme_id)
         pal = OFFLINE_THEME_PALETTES.get(eff_theme, OFFLINE_THEME_PALETTES["muji_paper"])
         ne = self.get_natural_earth()
-        base = tile_base_url.rstrip("/")
+        base = "mcbridge://" if tile_base_url.startswith("mcbridge://") else tile_base_url.rstrip("/")
         if base.startswith("mcbridge://"):
             glyphs_url = "mcbridge://offline-glyphs/{fontstack}/{range}.pbf"
         else:
@@ -2580,34 +2959,19 @@ class OfflinePackManager:
         # Sort so broader/global packs render first and higher-detail city packs layer cleanly on top
         installed.sort(key=lambda p: (int(p.get("max_zoom") or 0), -int(p.get("size_bytes") or 0)))
 
-        has_vector_pack = False
         has_3d_buildings = False
-        pack_max_zoom = 8.0
+        pack_max_zoom = 10.0
         zh_expr = _build_zh_label_expr()
 
         for idx, pack in enumerate(installed):
-            pid = pack["pack_id"]
+            if pack.get("tile_count") == 0:
+                continue
             src_id = f"offline-pack-{idx}"
-            if base.startswith("mcbridge://"):
-                tile_url = f"mcbridge://offline-tiles/{pid}/{{z}}/{{x}}/{{y}}"
-            else:
-                tile_url = f"{base}/offline/tiles/{pid}/{{z}}/{{x}}/{{y}}"
-
-            min_z = max(0, int(pack.get("min_zoom") or 0))
-            max_z = max(min_z, int(pack.get("max_zoom") or 14))
-            bounds = pack.get("bounds") or [-180.0, -85.0511, 180.0, 85.0511]
+            source = sources[src_id] = self._pack_source(pack, base)
+            min_z, max_z = source["minzoom"], source["maxzoom"]
             pack_max_zoom = max(pack_max_zoom, float(min(19.5, max_z + 5.0)))
 
             if pack.get("is_vector"):
-                has_vector_pack = True
-                sources[src_id] = {
-                    "type": "vector",
-                    "tiles": [tile_url],
-                    "minzoom": min_z,
-                    "maxzoom": max_z,
-                    "bounds": bounds,
-                    "attribution": pack.get("attribution") or "© OpenFreeMap © OpenStreetMap contributors",
-                }
                 layers.extend([
                     {
                         "id": f"{src_id}-landuse",
@@ -2780,15 +3144,6 @@ class OfflinePackManager:
                 if max_z >= 13 or pack.get("has_3d_buildings"):
                     has_3d_buildings = True
             else:
-                sources[src_id] = {
-                    "type": "raster",
-                    "tiles": [tile_url],
-                    "tileSize": 256,
-                    "minzoom": min_z,
-                    "maxzoom": max_z,
-                    "bounds": bounds,
-                    "attribution": pack.get("attribution") or "Local Offline Raster Pack",
-                }
                 layers.append({
                     "id": f"{src_id}-raster",
                     "type": "raster",
@@ -2892,19 +3247,21 @@ class OfflinePackManager:
         # v3.2.0: if any installed regional pack includes low-res Terrarium DEM tiles (z0..z10), attach offline 3D terrain!
         dem_packs = [p for p in installed if p.get("has_dem")]
         has_offline_dem = len(dem_packs) > 0
-        dem_max_z = max((int(p.get("dem_max_zoom") or 10) for p in dem_packs), default=0)
+        dem_max_z = max((int(p.get("dem_max_zoom") or 0) for p in dem_packs), default=0)
+        dem_min_z = min((int(p.get("dem_min_zoom") or 0) for p in dem_packs), default=0)
         if has_offline_dem:
             dem_tile_url = (
                 "mcbridge://offline-dem/{z}/{x}/{y}"
                 if base.startswith("mcbridge://")
                 else f"{base}/offline/dem/{{z}}/{{x}}/{{y}}"
             )
+            dem_tile_url += "?v=" + self._dem_version(dem_packs)
             sources["world-terrain-dem"] = {
                 "type": "raster-dem",
                 "tiles": [dem_tile_url],
                 "tileSize": 256,
                 "encoding": "terrarium",
-                "minzoom": 5,
+                "minzoom": max(0, min(dem_min_z, dem_max_z, OFFLINE_DEM_MAX_ZOOM)),
                 "maxzoom": min(OFFLINE_DEM_MAX_ZOOM, max(0, dem_max_z)),
                 "attribution": "Elevation © Mapzen / AWS Open Data (Offline Bundled Terrarium)",
             }
@@ -2915,7 +3272,7 @@ class OfflinePackManager:
             "metadata": {
                 "mc_style_mode": "offline_globe",
                 "mc_offline": True,
-                "mc_max_zoom": pack_max_zoom if has_vector_pack else 10.0,
+                "mc_max_zoom": pack_max_zoom,
                 "mc_has_3d_buildings": has_3d_buildings,
                 "mc_has_terrain": has_offline_dem,
                 "mc_dem_max_zoom": dem_max_z,

@@ -10,6 +10,8 @@
  *    - 若旧后端返回 404/405 自动永久降级至单瓦片回退，零破坏兼容。
  */
 
+import { canRetryTile, tileAbortError, tileStatus } from "./map-tile-errors.js";
+export { isTransientTileFailure } from "./map-tile-errors.js";
 import { createConcurrencySemaphore } from "./api-client.js";
 import { probeWebGLSupportCached } from "./webgl-probe.js";
 
@@ -147,15 +149,17 @@ function decodeProtocolResult(b64, contentType, paramType) {
   return { data: buf };
 }
 
-export function isTransientTileFailure(status, errorMsg = "") {
-  const code = Number(status);
-  if (Number.isFinite(code) && code > 0) {
-    if (code === 400 || code === 401 || code === 403 || code === 404) return false;
-    if (code === 408 || code === 429 || code >= 500) return true;
-  }
-  const msg = String(errorMsg || "");
-  if (/\b(400|401|403|404)\b|forbidden|invalid bridge|not found/i.test(msg)) return false;
-  return /50[0234]|429|408|timeout|timed out|abort|network|failed|unavailable|empty bridge|reset|econn/i.test(msg) || !code;
+function waitForRetry(ms, signal) {
+  if (signal?.aborted) return Promise.reject(tileAbortError());
+  if (!ms) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const abort = () => { clearTimeout(timer); reject(tileAbortError()); };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
 }
 
 /**
@@ -187,6 +191,7 @@ export function createMcBridgeBatchDispatcher({
   const dispatchSingle = async (params) => {
     const rawUrl = String(params?.url || "");
     return fallbackSem.run(async () => {
+      if (params.signal?.aborted) throw tileAbortError();
       const proxyMatch = rawUrl.match(/^mcbridge:\/\/proxy((?:@2x)?\.(?:json|png))?\?(.*)$/i);
       if (proxyMatch) {
         const suffix = proxyMatch[1] || "";
@@ -198,75 +203,90 @@ export function createMcBridgeBatchDispatcher({
           : upstream;
         if (suffix && !decoded.toLowerCase().endsWith(suffix.toLowerCase())) decoded += suffix;
         if (!decoded.startsWith("https://")) throw new Error(`Invalid bridge proxy URL: ${rawUrl}`);
-        const res = await apiClient.getTileProxyBase64(decoded);
+        const res = await apiClient.getTileProxyBase64(decoded, { signal: params.signal });
         if (!res?.base64) throw new Error("Empty bridge proxy payload");
         return decodeProtocolResult(res.base64, res.content_type, params?.type);
       }
       const m = rawUrl.match(/^mcbridge:\/\/tiles\/([^/]+)\/(\d+)\/(\d+)\/(\d+)/i);
       if (!m) throw new Error(`Invalid bridge tile URL: ${rawUrl}`);
-      const res = await apiClient.getTileBase64(decodeURIComponent(m[1]), m[2], m[3], m[4]);
+      const res = await apiClient.getTileBase64(decodeURIComponent(m[1]), m[2], m[3], m[4], { signal: params.signal });
       if (!res?.base64) throw new Error("Empty bridge tile payload");
       return { data: decodeBridgeBase64(res.base64) };
     });
   };
 
-  const dispatchSingleWithRetry = async (params, initialAttempts = tileRetries) => {
-    let lastErr = null;
-    for (let attempt = 0; attempt <= initialAttempts; attempt += 1) {
-      if (attempt > 0 && retryDelayBase > 0) {
-        await new Promise((r) => setTimeout(r, retryDelayBase * attempt));
-      }
+  const dispatchSingleWithRetry = async (params, attempt = 0) => {
+    for (;;) {
+      await waitForRetry(retryDelayBase * attempt, params.signal);
       try {
         return await dispatchSingle(params);
-      } catch (err) {
-        lastErr = err;
-        if (!isTransientTileFailure(err?.status, err?.message)) break;
+      } catch (error) {
+        if (!canRetryTile(error)) throw error;
+        if (attempt++ >= tileRetries) throw Object.assign(error, { retryExhausted: true });
       }
     }
-    throw lastErr;
   };
 
-  const executeBatch = (jobs) => {
-    batchSem.run(async () => {
-      const reqPayload = jobs.map((j) => ({ id: j.id, path: j.path }));
-      let resp = null;
+  const resolveItem = (job, item, attempt) => {
+    if (job.done) return;
+    if (item?.ok && item.b64) {
       try {
-        resp = await apiClient.getTilesBatchBase64(reqPayload);
-      } catch (err) {
-        const msg = String(err?.message || "");
-        if (/404|405|not found|method not allowed/i.test(msg)) {
-          batchSupported = false;
+        job.resolve(decodeProtocolResult(item.b64, item.content_type, job.params.type));
+      } catch (error) {
+        job.reject(error);
+      }
+      return;
+    }
+    const error = Object.assign(new Error(item?.error || "Missing batch tile"), {
+      status: Number(item?.status) || 0, origin: "provider",
+    });
+    if (canRetryTile(error) && attempt < tileRetries) {
+      dispatchSingleWithRetry(job.params, attempt + 1).then(job.resolve, job.reject);
+    } else {
+      error.retryExhausted = attempt >= tileRetries;
+      job.reject(error);
+    }
+  };
+
+  const executeBatch = jobs => {
+    const shared = new AbortController();
+    // Consumers may go away independently while the request waits for a slot.
+    for (const job of jobs) job.onCancel = () => {
+      if (jobs.every(j => j.done)) shared.abort();
+    };
+    batchSem.run(async () => {
+      for (let attempt = 0; ; attempt++) {
+        await waitForRetry(attempt * retryDelayBase, shared.signal);
+        const live = jobs.filter(j => !j.done);
+        if (!live.length) return;
+        if (!batchSupported) {
+          for (const job of live) dispatchSingleWithRetry(job.params).then(job.resolve, job.reject);
+          return;
         }
-        await Promise.all(
-          jobs.map((j) => dispatchSingleWithRetry(j.params).then(j.resolve, j.reject))
-        );
-        return;
-      }
-
-      const items = Array.isArray(resp?.items) ? resp.items : null;
-      if (!items) {
-        batchSupported = false;
-        await Promise.all(
-          jobs.map((j) => dispatchSingleWithRetry(j.params).then(j.resolve, j.reject))
-        );
-        return;
-      }
-
-      const byId = new Map(items.map((it) => [String(it?.id ?? ""), it]));
-      for (const job of jobs) {
-        const item = byId.get(job.id);
-        if (item?.ok && item.b64) {
-          try {
-            job.resolve(decodeProtocolResult(item.b64, item.content_type, job.params?.type));
-          } catch (decodeErr) {
-            job.reject(decodeErr);
+        let response;
+        try {
+          const payload = live.map(({id, path}) => ({id, path}));
+          response = await apiClient.getTilesBatchBase64(payload, { signal: shared.signal });
+        } catch (error) {
+          if (shared.signal.aborted || error.name === "AbortError") throw error;
+          if ([404, 405].includes(tileStatus(error))) {
+            batchSupported = false;
+            for (const job of live) {
+              if (!job.done) dispatchSingleWithRetry(job.params, attempt).then(job.resolve, job.reject);
+            }
+            return;
           }
-        } else if (tileRetries > 0 && isTransientTileFailure(item?.status, item?.error)) {
-          dispatchSingleWithRetry(job.params, tileRetries - 1).then(job.resolve, job.reject);
-        } else {
-          job.reject(new Error(item?.error || `Batch tile failed (${item?.status || 502})`));
+          if (!canRetryTile(error)) throw error;
+          if (attempt >= tileRetries) throw Object.assign(error, { retryExhausted: true });
+          continue;
         }
+        if (!Array.isArray(response?.items)) throw new Error("Invalid tile batch response");
+        const byId = new Map(response.items.map(item => [String(item?.id), item]));
+        for (const job of live) resolveItem(job, byId.get(job.id), attempt);
+        return;
       }
+    }).catch(error => {
+      for (const job of jobs) job.reject(error);
     });
   };
 
@@ -291,22 +311,40 @@ export function createMcBridgeBatchDispatcher({
     flush,
     dispatch(params) {
       const rawUrl = String(params?.url || "");
+      if (params?.signal?.aborted) return Promise.reject(tileAbortError());
       if (rawUrl.startsWith("mcbridge://offline-")) {
         if (typeof handleOfflineBridgeProtocol === "function") {
           return handleOfflineBridgeProtocol(rawUrl, apiClient);
         }
         return Promise.reject(new Error(`Offline bridge handler missing: ${rawUrl}`));
       }
-      if (!batchSupported || typeof apiClient?.getTilesBatchBase64 !== "function") {
-        return dispatchSingle(params);
-      }
-      const batchPath = mcBridgeUrlToBatchPath(rawUrl);
-      if (!batchPath) {
-        return dispatchSingle(params);
-      }
+      const path = mcBridgeUrlToBatchPath(rawUrl);
       return new Promise((resolve, reject) => {
-        seq += 1;
-        pending.push({ id: `b${seq}`, path: batchPath, params, resolve, reject });
+        const job = { id: "b" + (++seq), path, params, done: false };
+        const finish = callback => value => {
+          if (job.done) return;
+          job.done = true;
+          params.signal?.removeEventListener("abort", cancel);
+          callback(value);
+        };
+        job.resolve = finish(resolve);
+        job.reject = finish(reject);
+        const cancel = () => {
+          job.reject(tileAbortError());
+          const index = pending.indexOf(job);
+          if (index >= 0) pending.splice(index, 1);
+          if (!pending.length && flushTimer !== null) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+          }
+          job.onCancel?.();
+        };
+        params.signal?.addEventListener("abort", cancel, { once: true });
+        if (!path || !batchSupported || typeof apiClient?.getTilesBatchBase64 !== "function") {
+          dispatchSingleWithRetry(params).then(job.resolve, job.reject);
+          return;
+        }
+        pending.push(job);
         if (pending.length >= maxItems) {
           flush();
         } else if (flushTimer === null) {
@@ -430,6 +468,12 @@ export function normalizeStyleTileUrls(styleObj, useBridge = false, directBaseUr
       if (!src || typeof src !== "object") continue;
       if (typeof src.url === "string") src.url = rw(src.url);
       if (Array.isArray(src.tiles)) src.tiles = src.tiles.map(rw);
+      // Versioned archives have their own zoom range. Online caps can make small DEMs
+      // invalid and would drop high-resolution local streets.
+      const archived = Array.isArray(src.tiles) && src.tiles.length && src.tiles.every((tile) =>
+        /^mcbridge:\/\/offline-(?:tiles|dem)\//.test(tile) || /\/offline\/(?:tiles|dem)\//.test(tile)
+      );
+      if (archived) continue;
       if (src.type === "raster" && (!Number.isFinite(src.maxzoom) || src.maxzoom > 18)) src.maxzoom = 18;
       else if (src.type === "raster-dem") {
         if (srcId === "world-hillshade-dem") {

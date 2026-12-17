@@ -43,6 +43,7 @@ function renderFullBleedThumb(modeId) {
 
 export function renderMobileBottomSheet(ctx, type, titleEl, bodyEl) {
   if (!type || !titleEl || !bodyEl) return;
+  if (type === "quick-map") return renderQuickMap(ctx, titleEl, bodyEl);
   if (type === "layers") return renderLayersSheet(ctx, titleEl, bodyEl);
   if (type === "tools") return renderToolsSheet(ctx, titleEl, bodyEl);
   if (type === "overflow") return renderOverflowSheet(ctx, titleEl, bodyEl);
@@ -154,6 +155,73 @@ function renderLayersSheet(ctx, titleEl, bodyEl) {
   });
 }
 
+// The regular controls remain the single source of action, availability and
+// pressed state. The compact menu adds text labels and a dual-city shortcut.
+function renderQuickMap(ctx, titleEl, bodyEl) {
+  titleEl.textContent = "地图工具";
+  bodyEl.replaceChildren();
+  const grid = document.createElement("div");
+  grid.className = "mc-m-quick-map";
+  bodyEl.appendChild(grid);
+  const action = (id, text, fallback) => {
+    const source = document.getElementById(id);
+    if (!fallback && (!source || source.hidden)) return;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "mc-btn";
+    button.dataset.quickMap = id;
+    button.textContent = text || source.textContent;
+    button.disabled = Boolean(source?.disabled);
+    const pressed = source?.getAttribute("aria-pressed");
+    if (pressed != null) button.setAttribute("aria-pressed", pressed);
+    button.addEventListener("click", () => {
+      if (!fallback && (!source.isConnected || source.disabled || source.hidden)) return;
+      ctx.closeSheet();
+      if (fallback) fallback();
+      else source.click();
+    });
+    grid.appendChild(button);
+  };
+  const modes = document.getElementById("mc-m-mode-pills");
+  if (modes && !modes.offsetWidth) {
+    for (const mode of modes.querySelectorAll("[data-m-mode]")) {
+      action(mode.id, mode.getAttribute("aria-label"));
+    }
+    const scale = document.getElementById("mc-m-scale-label");
+    if (scale?.textContent && !scale.offsetWidth && !scale.closest("[hidden]")) {
+      const reading = document.createElement("strong");
+      reading.textContent = "地图比例尺  " + scale.textContent;
+      grid.appendChild(reading);
+    }
+  }
+  action("btn-m-rail-zoom-in", "放大");
+  action("btn-m-rail-zoom-out", "缩小");
+  action("btn-m-rail-locate-role", "定位伙伴");
+  action("btn-m-rail-locate-user", "我的位置");
+  if (store.state.scope !== "group") action("dual-city", "双城全景", () => ctx.app.mobileUx?._flyToDualCityOverview?.());
+  action("btn-m-rail-indoor", "进屋");
+  action("btn-m-rail-trails", "足迹");
+  action("btn-m-rail-fog", "迷雾");
+  action("btn-m-rail-photos", "照片墙");
+  action("btn-m-rail-tilt", "立体视角");
+  action("btn-m-rail-tools", "更多工具");
+  const gps = document.getElementById("ge-gps-status-pill");
+  if (gps && !gps.hidden && store.state.mapSubView !== "custom") {
+    action("btn-ge-gps-status-help");
+    action("btn-ge-gps-status-dismiss", "暂不提示定位");
+  }
+  const welcome = document.getElementById("world-welcome-card");
+  if (welcome && !welcome.hidden) {
+    const title = document.createElement("strong");
+    title.textContent = "设定世界";
+    grid.appendChild(title);
+    action("btn-welcome-from-persona", "从已连接人设自动生成");
+    action("btn-welcome-real-city", "选择真实城市");
+    action("btn-welcome-pick-template", "选择世界模板");
+    action("btn-welcome-dismiss", "跳过设定");
+  }
+}
+
 function renderToolsSheet(ctx, titleEl, bodyEl) {
   const state = store.state;
   const engine = ctx.app?.mapEngine;
@@ -224,7 +292,9 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
         ctx.closeSheet();
         ctx.app?.ui?.openModal?.("modal-settings");
         setTimeout(() => {
-          document.getElementById("settings-engine-tier")?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+          if (!document.getElementById("modal-settings")?.classList?.contains?.("is-open")) return;
+          const reduced = Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+          document.getElementById("settings-engine-tier")?.scrollIntoView?.({ behavior: reduced ? "auto" : "smooth", block: "center" });
         }, 120);
         return;
       }
@@ -289,7 +359,8 @@ function renderOverflowSheet(ctx, titleEl, bodyEl) {
   titleEl.innerHTML = `${mcIcon("menu")}<span>更多功能</span>`;
   const rows = [
     { id: "album", ico: mcIcon("mail"), label: "旅途手账画册", sub: "复古邮戳明信片" },
-    { id: "workshop", ico: mcIcon("wrench"), label: "世界工坊", sub: "模板、建城与编辑" },
+    { id: "workshop", ico: mcIcon("wrench"), label: "世界工坊", sub: "存档、编辑与分享" },
+    { id: "cocreate", ico: mcIcon("edit"), label: "地图共创", sub: "提案、主题与便签" },
     { id: "settings", ico: mcIcon("settings"), label: "外观与地图设置", sub: "主题、头像与模式" },
     { id: "offline", ico: mcIcon("box"), label: "离线地图包管理", sub: "断网 3D 地球" },
     { id: "standalone", ico: mcIcon("popout"), label: "独立全屏页", sub: "浏览器全屏体验" },
@@ -316,6 +387,7 @@ function renderOverflowSheet(ctx, titleEl, bodyEl) {
       ctx.closeSheet();
       if (id === "album") document.getElementById("btn-open-album")?.click();
       else if (id === "workshop") document.getElementById("btn-open-workshop")?.click();
+      else if (id === "cocreate") ctx.app.cocreateStudio.open();
       else if (id === "settings") document.getElementById("btn-open-settings")?.click();
       else if (id === "offline") ctx.openOfflineManager();
       else if (id === "standalone") ctx.app?.openStandalonePage?.();
@@ -411,8 +483,9 @@ function renderIndoorSpaceSheet(ctx, titleEl, bodyEl) {
         document.getElementById("btn-indoor-exit")?.click();
       } else {
         const safeSel = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(sid) : sid;
-        document.querySelector(`[data-switch-space="${safeSel}"]`)?.click() ||
-          store.set({ activeIndoorSpaceId: sid, activeIndoorFloorId: null, inspectedRoomId: null }, "indoor_space");
+        const control = document.querySelector(`[data-switch-space="${safeSel}"]`);
+        if (control) control.click();
+        else store.set({ activeIndoorSpaceId: sid, activeIndoorFloorId: null, inspectedRoomId: null }, "indoor_space");
       }
     });
   });

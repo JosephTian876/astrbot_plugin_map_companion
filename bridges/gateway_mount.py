@@ -26,7 +26,6 @@ import hashlib
 import hmac
 import inspect
 import ipaddress
-import logging
 import posixpath
 import secrets
 import time
@@ -35,14 +34,19 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
+from . import diagnostics
+
+try:
+    from ..transport.pack_upload import MAX_IMPORT_BODY_BYTES
+except ImportError:
+    from transport.pack_upload import MAX_IMPORT_BODY_BYTES
+
 try:
     import aiohttp
     from aiohttp import web
 except Exception:  # pragma: no cover - pure-python fallback
     aiohttp = None  # type: ignore[assignment]
     web = None  # type: ignore[assignment]
-
-logger = logging.getLogger(__name__)
 
 MAP_COMPANION_AUTH_TOKEN_HEADER = "X-Map-Companion-Token"
 MAP_COMPANION_AUTH_TOKEN_FILENAME = ".standalone_auth_token"
@@ -53,7 +57,7 @@ MAP_PROXY_COOKIE_TTL_SECONDS = 24 * 60 * 60
 MAP_PROXY_COOKIE_VERSION = "v1"
 MAP_PROXY_STREAM_CHUNK_BYTES = 64 * 1024
 MAP_PROXY_MAX_BODY_BYTES = 24 * 1024 * 1024
-MAP_PROXY_PACK_IMPORT_MAX_BODY_BYTES = 512 * 1024 * 1024
+MAP_PROXY_PACK_IMPORT_MAX_BODY_BYTES = MAX_IMPORT_BODY_BYTES
 
 MAP_PROXY_ALLOWED_EXACT: frozenset[str] = frozenset({
     "/",
@@ -101,6 +105,7 @@ MAP_PROXY_UPSTREAM_REQUEST_HEADERS: tuple[str, ...] = (
     "If-None-Match",
     "If-Modified-Since",
     "Accept",
+    "Accept-Encoding",
     "Content-Type",
     "User-Agent",
     "Last-Event-ID",
@@ -376,6 +381,8 @@ def build_map_proxy_upstream_headers(
             val = _sanitize_header_value(req_headers.get(key))
             if val:
                 headers[key] = val
+        # The proxy streams encoded bytes unchanged. Do not negotiate on the client's behalf.
+        headers.setdefault("Accept-Encoding", "identity")
 
     external_scheme = detect_external_scheme(aio_request)
     external_host = detect_external_host(aio_request)
@@ -918,6 +925,7 @@ class MapGatewayMount:
         is_sse_path = sub_raw in ("/events/stream", "/api/events/stream")
 
         body: Any = None
+        too_large = False
         if getattr(request, "can_read_body", False):
             cl = getattr(request, "content_length", None)
             if cl is not None and cl > body_cap:
@@ -925,12 +933,14 @@ class MapGatewayMount:
             if is_pack_import and getattr(request, "content", None) is not None:
                 # Stream large offline pack uploads chunk-by-chunk to upstream without buffering in RAM
                 async def _bounded_body_stream():
+                    nonlocal too_large
                     seen = 0
                     async for chunk in request.content.iter_chunked(MAP_PROXY_STREAM_CHUNK_BYTES):
                         if not chunk:
                             continue
                         seen += len(chunk)
                         if seen > body_cap:
+                            too_large = True
                             raise ValueError("payload_too_large")
                         yield chunk
 
@@ -965,7 +975,7 @@ class MapGatewayMount:
                     fallback_content_type=response.content_type or "",
                 )
                 stream = web.StreamResponse(status=response.status, reason=response.reason, headers=resp_headers)
-                if cookie_to_set is not None and response.status < 400:
+                if cookie_to_set is not None and 200 <= response.status < 300:
                     cookie_val, cookie_max_age = cookie_to_set
                     stream.set_cookie(
                         MAP_PROXY_COOKIE_NAME,
@@ -993,14 +1003,16 @@ class MapGatewayMount:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if too_large and not prepared:
+                return _json_error("请求体过大", 413, code="payload_too_large")
             if prepared and stream is not None:
-                logger.debug("Map gateway proxy stream closed early (%s)", type(exc).__name__)
+                diagnostics.logger.debug("Map gateway proxy stream closed early (%s)", type(exc).__name__)
                 try:
                     await stream.write_eof()
                 except Exception:
                     pass
                 return stream
-            logger.debug("Map gateway HTTP proxy failed: %s", type(exc).__name__)
+            diagnostics.logger.debug("Map gateway HTTP proxy failed: %s", type(exc).__name__)
             return _json_error("陪伴地图服务连接失败", 503, code="map_companion_unavailable")
 
     async def handle_ws(
@@ -1046,11 +1058,15 @@ class MapGatewayMount:
                 max_msg_size=4 * 1024 * 1024,
             )
         except Exception as exc:
-            logger.debug("Map gateway WS upstream connect failed: %s", type(exc).__name__)
+            diagnostics.logger.debug("Map gateway WS upstream connect failed: %s", type(exc).__name__)
             return _json_error("陪伴地图 WebSocket 连接失败", 503, code="map_companion_unavailable")
 
         server_ws = web.WebSocketResponse(heartbeat=25.0, autoping=True, max_msg_size=4 * 1024 * 1024)
-        await server_ws.prepare(request)
+        try:
+            await server_ws.prepare(request)
+        except BaseException:
+            await upstream_ws.close()
+            raise
         self._active_websockets.add(server_ws)
 
         async def _pump(src: Any, dst: Any) -> None:
@@ -1065,13 +1081,11 @@ class MapGatewayMount:
         t_up = asyncio.create_task(_pump(server_ws, upstream_ws))
         t_down = asyncio.create_task(_pump(upstream_ws, server_ws))
         try:
-            done, pending = await asyncio.wait({t_up, t_down}, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            for task in done:
-                _ = task.exception() if not task.cancelled() else None
+            await asyncio.wait({t_up, t_down}, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            for task in (t_up, t_down):
+                task.cancel()
+            await asyncio.gather(t_up, t_down, return_exceptions=True)
             self._active_websockets.discard(server_ws)
             for ws_obj in (upstream_ws, server_ws):
                 if ws_obj is not None and not getattr(ws_obj, "closed", True):

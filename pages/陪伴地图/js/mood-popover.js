@@ -70,6 +70,9 @@ export class MoodPopoverController {
     this.app = app;
     this._anchorEl = null;
     this._bound = false;
+    this._reqSeq = 0;
+    this._draftVer = 0;
+    this._draftDirty = false;
     this._bindGlobalDismiss();
   }
 
@@ -100,7 +103,7 @@ export class MoodPopoverController {
     });
     document.addEventListener("keydown", (ev) => {
       if (isImeEventGuarded(ev)) return;
-      if (ev.key === "Escape" && this.isOpen) this.close();
+      if (ev.key === "Escape" && this.isOpen) this.close({ restoreFocus: true });
     });
   }
 
@@ -112,10 +115,15 @@ export class MoodPopoverController {
     this.open(anchorEl, opts);
   }
 
-  close() {
+  close({ restoreFocus = false } = {}) {
     const pop = this._el();
+    const prevAnchor = this._anchorEl;
     if (pop) pop.hidden = true;
     this._anchorEl = null;
+    this._draftDirty = false;
+    if (restoreFocus && prevAnchor && prevAnchor.isConnected !== false) {
+      try { prevAnchor.focus?.({ preventScroll: true }); } catch (_) {}
+    }
   }
 
   open(anchorEl = null, { focusCustom = false } = {}) {
@@ -154,9 +162,10 @@ export class MoodPopoverController {
 
   syncIfOpen() {
     if (!this.isOpen) return;
-    // Avoid clobbering active typing inside custom inputs
+    // Avoid clobbering active typing or unsubmitted custom mood edits
     const active = typeof document !== "undefined" ? document.activeElement : null;
     const pop = this._el();
+    if (this._draftDirty) return;
     if (active && pop && pop.contains(active) && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
       return;
     }
@@ -277,10 +286,11 @@ export class MoodPopoverController {
           placeholder="表情与氛围补充（≤80字，可选，直通场景生图）"
           aria-label="自定义表情氛围补充"
         />
+        <div class="mc-mood-pop-hint" id="mc-mood-feedback" role="status" aria-live="polite" hidden></div>
       </form>
     `;
 
-    pop.querySelector("#btn-close-mood-pop")?.addEventListener("click", () => this.close());
+    pop.querySelector("#btn-close-mood-pop")?.addEventListener("click", () => this.close({ restoreFocus: true }));
     pop.querySelector("#btn-mood-restore-sync")?.addEventListener("click", async (ev) => {
       ev.stopPropagation();
       await this.restoreLiveMood();
@@ -296,6 +306,14 @@ export class MoodPopoverController {
     const customForm = pop.querySelector("#form-custom-mood");
     const customLabelInp = pop.querySelector("#input-custom-mood-label");
     const customNoteInp = pop.querySelector("#input-custom-mood-note");
+    const markDraftDirty = () => {
+      this._draftVer += 1;
+      this._draftDirty = true;
+      const fb = pop.querySelector("#mc-mood-feedback");
+      if (fb) fb.hidden = true;
+    };
+    customLabelInp?.addEventListener("input", markDraftDirty);
+    customNoteInp?.addEventListener("input", markDraftDirty);
     const labelIme = createImeGuard(customLabelInp);
     const noteIme = createImeGuard(customNoteInp);
     const guardEnterIme = (guard) => (ev) => {
@@ -319,24 +337,75 @@ export class MoodPopoverController {
         mood: "custom",
         moodLabel: label || activeLabel || "自定义",
         moodNote: note,
+        isCustomForm: true,
       });
     });
   }
 
-  async restoreLiveMood() {
-    this.close();
-    await this.app?.performPresenceAction?.("set_mood", null, null, "auto");
+  _setFeedback(msg) {
+    const fb = this._el()?.querySelector?.("#mc-mood-feedback");
+    if (!fb) return;
+    if (!msg) {
+      fb.hidden = true;
+      fb.textContent = "";
+    } else {
+      fb.hidden = false;
+      fb.textContent = String(msg);
+    }
   }
 
-  async applyMood({ mood = "calm", moodLabel = "", moodNote = "" } = {}) {
-    await this.app?.performPresenceAction?.("set_mood", null, null, mood, {
-      mood_label: moodLabel || undefined,
-      mood_note: moodNote || "",
-    });
-    if (this.isOpen) {
-      this.render();
-      const pop = this._el();
-      if (pop) this._positionPopover(pop, this._anchorEl);
+  async restoreLiveMood() {
+    const seq = ++this._reqSeq;
+    const btn = this._el()?.querySelector?.("#btn-mood-restore-sync");
+    if (btn) btn.disabled = true;
+    let res = null;
+    try {
+      res = await this.app?.performPresenceAction?.("set_mood", null, null, "auto");
+    } catch (_) {
+      res = null;
     }
+    if (seq !== this._reqSeq) return false;
+    if (res && res.ok !== false) {
+      this._draftDirty = false;
+      this.close({ restoreFocus: true });
+      return true;
+    }
+    if (btn) btn.disabled = false;
+    this._setFeedback("恢复实时同步未获确认，请重试。");
+    return false;
+  }
+
+  async applyMood({ mood = "calm", moodLabel = "", moodNote = "", isCustomForm = false } = {}) {
+    const seq = ++this._reqSeq;
+    const draftVerAtSend = this._draftVer;
+    const pop = this._el();
+    const submitBtn = pop?.querySelector?.("#btn-apply-custom-mood");
+    if (submitBtn && isCustomForm) submitBtn.disabled = true;
+    let res = null;
+    try {
+      res = await this.app?.performPresenceAction?.("set_mood", null, null, mood, {
+        mood_label: moodLabel || undefined,
+        mood_note: moodNote || "",
+      });
+    } catch (_) {
+      res = null;
+    }
+    if (seq !== this._reqSeq) return false;
+    if (submitBtn && isCustomForm) submitBtn.disabled = false;
+    if (!res || res.ok === false) {
+      // Preserve user's custom label, note, and cursor on failure
+      if (isCustomForm) this._draftDirty = true;
+      this._setFeedback("神态保存失败，已保留你的输入，可重新提交。");
+      return false;
+    }
+    if (this._draftVer === draftVerAtSend) {
+      this._draftDirty = false;
+      if (this.isOpen) {
+        this.render();
+        const curPop = this._el();
+        if (curPop) this._positionPopover(curPop, this._anchorEl);
+      }
+    }
+    return true;
   }
 }

@@ -9,6 +9,7 @@
  */
 
 import { safeStorageGet, safeStorageSet } from "./state-store.js";
+import { isImeEventGuarded } from "./ime-guard.js";
 
 export const ONBOARDING_TOUR_VERSION = 1;
 const TOUR_LOCAL_DONE_KEY = "mc_onboarding_tour_done_v1";
@@ -102,18 +103,20 @@ export function computeSpotlightPopoverRect({
   margin = 14,
   gap = 14,
 } = {}) {
-  const vw = Math.max(320, Number(viewportWidth) || 1440);
-  const vh = Math.max(360, Number(viewportHeight) || 900);
-  const safeMargin = vw <= 480 ? 10 : margin;
-  const maxW = Math.max(260, vw - safeMargin * 2);
+  const vw = Math.max(240, Number(viewportWidth) || 1440);
+  const vh = Math.max(120, Number(viewportHeight) || 900);
+  const safeMargin = vh <= 360 ? 8 : vw <= 480 ? 10 : margin;
+  const maxW = Math.max(200, vw - safeMargin * 2);
+  const maxH = Math.max(100, vh - safeMargin * 2);
   const pw = Math.min(Number(popoverWidth) || 340, maxW);
-  const ph = Math.min(Number(popoverHeight) || 236, Math.max(180, vh - safeMargin * 2));
+  const ph = Math.min(Number(popoverHeight) || 236, maxH);
 
   if (!targetRect || !isRectVisibleInViewport(targetRect, vw, vh)) {
     return {
-      left: Math.round((vw - pw) * 0.5),
-      top: Math.round((vh - ph) * 0.5),
+      left: Math.round(clamp((vw - pw) * 0.5, safeMargin, Math.max(safeMargin, vw - pw - safeMargin))),
+      top: Math.round(clamp((vh - ph) * 0.5, safeMargin, Math.max(safeMargin, vh - ph - safeMargin))),
       width: Math.round(pw),
+      maxHeight: Math.round(maxH),
       placement: "center",
       spotlight: null,
     };
@@ -184,6 +187,7 @@ export function computeSpotlightPopoverRect({
     left: Math.round(left),
     top: Math.round(top),
     width: Math.round(pw),
+    maxHeight: Math.round(maxH),
     placement: chosen,
     spotlight: spot,
   };
@@ -202,8 +206,37 @@ export class OnboardingTourController {
     this._boundKeyDown = null;
     this._boundResize = null;
     this._autoStarted = false;
+    this._autoStartTimer = null;
+    this._originEl = null;
     this._deferredForWelcome = false;
     this._deferredPrefs = null;
+  }
+
+  _canAutoStartNow() {
+    if (this._isWelcomeCardBlocking()) return false;
+    if (this.app?.isTextRenderTier?.()) return false;
+    if (typeof document === "undefined") return true;
+    const docEl = document.documentElement;
+    if (docEl?.dataset?.renderTier === "text" || docEl?.classList?.contains?.("mc-tier-text")) return false;
+    const mapView = document.getElementById("view-map");
+    if (mapView && (mapView.hidden || mapView.classList?.contains?.("is-hidden"))) return false;
+    const active = document.activeElement;
+    if (active && (/^(INPUT|TEXTAREA|SELECT)$/.test(String(active.tagName || "")) || active.isContentEditable)) return false;
+    if (
+      document.querySelector?.(".mc-modal-backdrop.is-open") ||
+      document.querySelector?.("#modal-global-search.is-open") ||
+      document.getElementById("mc-search-guide-modal")
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  cancelAutoStart() {
+    if (this._autoStartTimer) {
+      clearTimeout(this._autoStartTimer);
+      this._autoStartTimer = null;
+    }
   }
 
   _isWelcomeCardBlocking() {
@@ -243,16 +276,18 @@ export class OnboardingTourController {
       this._autoStarted = true;
       return false;
     }
-    if (this._isWelcomeCardBlocking()) {
+    if (!this._canAutoStartNow()) {
       this._deferredForWelcome = true;
       this._deferredPrefs = uiPrefs;
       return false;
     }
     this._autoStarted = true;
     this._deferredForWelcome = false;
+    this.cancelAutoStart();
     // Slight delay so initial layout, map HUD and topbar pills finish mounting cleanly
-    setTimeout(() => {
-      if (this._isWelcomeCardBlocking()) {
+    this._autoStartTimer = setTimeout(() => {
+      this._autoStartTimer = null;
+      if (!this._canAutoStartNow()) {
         this._autoStarted = false;
         this._deferredForWelcome = true;
         this._deferredPrefs = uiPrefs;
@@ -262,6 +297,7 @@ export class OnboardingTourController {
         this.start(0);
       }
     }, 680);
+    this._autoStartTimer?.unref?.();
     return true;
   }
 
@@ -271,17 +307,23 @@ export class OnboardingTourController {
     const prefs = this.app?.getUiPrefs?.() || this._deferredPrefs;
     if (this.isCompleted(prefs)) return false;
     this._autoStarted = true;
-    setTimeout(() => {
-      if (!this.active && !this._isWelcomeCardBlocking() && !this.isCompleted(this.app?.getUiPrefs?.() || prefs)) {
+    this.cancelAutoStart();
+    this._autoStartTimer = setTimeout(() => {
+      this._autoStartTimer = null;
+      if (!this.active && this._canAutoStartNow() && !this.isCompleted(this.app?.getUiPrefs?.() || prefs)) {
         this.start(0);
       }
     }, 320);
+    this._autoStartTimer?.unref?.();
     return true;
   }
 
   start(startIdx = 0) {
     if (typeof document === "undefined") return false;
-    this.stop({ persist: false });
+    this.cancelAutoStart();
+    const prevOrigin = document.activeElement;
+    this.stop({ persist: false, restoreFocus: false });
+    this._originEl = prevOrigin && prevOrigin !== document.body ? prevOrigin : null;
     this.active = true;
     this.stepIndex = clamp(Number(startIdx) || 0, 0, this.steps.length - 1);
     this._mountDom();
@@ -321,7 +363,8 @@ export class OnboardingTourController {
     }
   }
 
-  stop({ persist = false } = {}) {
+  stop({ persist = false, restoreFocus = true } = {}) {
+    this.cancelAutoStart();
     this.active = false;
     if (persist) {
       safeStorageSet(TOUR_LOCAL_DONE_KEY, "1");
@@ -339,6 +382,10 @@ export class OnboardingTourController {
       this._root = null;
       this._spotlightEl = null;
       this._cardEl = null;
+    }
+    if (restoreFocus && this._originEl?.isConnected) {
+      this._originEl.focus?.({ preventScroll: true });
+      this._originEl = null;
     }
   }
 
@@ -388,12 +435,12 @@ export class OnboardingTourController {
     this._cardEl = card;
 
     this._boundKeyDown = (ev) => {
-      if (!this.active) return;
+      if (!this.active || isImeEventGuarded(ev)) return;
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
         this.finish({ skipped: true });
-      } else if (ev.key === "ArrowRight" || ev.key === "Enter") {
+      } else if (ev.key === "ArrowRight") {
         ev.preventDefault();
         ev.stopPropagation();
         this.next();
@@ -401,6 +448,14 @@ export class OnboardingTourController {
         ev.preventDefault();
         ev.stopPropagation();
         this.prev();
+      } else if (ev.key === "Tab" && this._cardEl) {
+        const focusables = [...this._cardEl.querySelectorAll("button:not([disabled]), [tabindex]:not([tabindex='-1'])")];
+        if (!focusables.length) return;
+        const first = focusables[0], last = focusables[focusables.length - 1];
+        if (ev.shiftKey ? ev.target === first || !this._cardEl.contains(ev.target) : ev.target === last || !this._cardEl.contains(ev.target)) {
+          ev.preventDefault();
+          (ev.shiftKey ? last : first)?.focus?.();
+        }
       }
     };
     this._boundResize = () => {
@@ -488,12 +543,16 @@ export class OnboardingTourController {
     nav.append(btnPrev, btnNext);
     foot.append(btnSkip, nav);
 
-    this._cardEl.append(head, body);
-    if (step.tip) this._cardEl.appendChild(tip);
-    this._cardEl.append(dots, foot);
+    const scrollWrap = document.createElement("div");
+    scrollWrap.className = "mc-tour-scroll";
+    scrollWrap.appendChild(body);
+    if (step.tip) scrollWrap.appendChild(tip);
+
+    this._cardEl.append(head, scrollWrap, dots, foot);
 
     this._positionCurrentStep();
-    requestAnimationFrame(() => this._positionCurrentStep());
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => this._positionCurrentStep());
+    btnNext.focus?.({ preventScroll: true });
   }
 
   _positionCurrentStep() {
@@ -503,11 +562,14 @@ export class OnboardingTourController {
     const targetRect = targetEl ? targetEl.getBoundingClientRect() : null;
     const vw = window.innerWidth || 1440;
     const vh = window.innerHeight || 900;
-    const targetW = Math.min(368, Math.max(260, vw - (vw <= 480 ? 20 : 28)));
+    const margin = vw <= 480 || vh <= 360 ? 8 : 14;
+    const targetW = Math.min(368, Math.max(200, vw - margin * 2));
+    const maxH = Math.max(100, vh - margin * 2);
     this._cardEl.style.width = `${targetW}px`;
+    this._cardEl.style.maxHeight = `${maxH}px`;
     const cardRect = this._cardEl.getBoundingClientRect();
     const measuredW = targetW;
-    const measuredH = cardRect.height > 80 ? cardRect.height : 244;
+    const measuredH = Math.min(maxH, cardRect.height > 80 ? cardRect.height : 244);
 
     const layout = computeSpotlightPopoverRect({
       targetRect,
@@ -521,6 +583,7 @@ export class OnboardingTourController {
     this._cardEl.style.left = `${layout.left}px`;
     this._cardEl.style.top = `${layout.top}px`;
     this._cardEl.style.width = `${layout.width}px`;
+    this._cardEl.style.maxHeight = `${layout.maxHeight}px`;
     this._cardEl.dataset.placement = layout.placement;
 
     if (layout.spotlight) {

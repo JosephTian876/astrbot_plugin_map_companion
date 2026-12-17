@@ -9,7 +9,6 @@ import hashlib
 import inspect
 import io
 import json
-import logging
 import os
 import re
 import tempfile
@@ -19,6 +18,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .. import diagnostics
+from ..approved_artifacts import ApprovedArtifacts, ArtifactError
 from .common import *  # noqa: F401,F403
 from .common import (
     ArtVisionReviewGate,
@@ -28,6 +29,8 @@ from .common import (
     ImageOps,
     IndoorSpace,
     MapCompanionService,
+    MediaTarget,
+    PlaceRequest,
     PLUGIN_ID,
     PlaceNode,
     SceneSnapshot,
@@ -38,7 +41,6 @@ from .common import (
     _INLINE_PREVIEW_CACHE,
     _IMAGE_EXTS,
     _MARKER_NAME_RE,
-    _NSFW_TAG_RE,
     _SAFE_KEY_RE,
     _TERRAIN_PROMPT_HINTS,
     _UNSAFE_MARKUP_RE,
@@ -76,8 +78,6 @@ from .common import (
     validate_avatar_filename,
 )
 
-logger = logging.getLogger("bridges.scene_art_bridge")
-
 
 class SceneArtMediaJobsMixin:
     # --------------------------------- Local Photo Pin Upload & Companion Sync
@@ -89,6 +89,8 @@ class SceneArtMediaJobsMixin:
         place_id: str,
         caption: str,
         source_tag: str = "upload",
+        media_target: MediaTarget | None = None,
+        capture: Mapping[str, Any] | None = None,
         artifact_id: str = "",
         taken_at: str | None = None,
         visibility: str = "private_pair",
@@ -100,85 +102,58 @@ class SceneArtMediaJobsMixin:
         to_place_name: str = "",
         transit_mode: str = "",
         user_id: str = "",
+        request_id: str = "",
     ) -> dict[str, Any]:
-        eff_sha = str(sha256 or "").strip().lower() or hashlib.sha256(raw).hexdigest()
+        digest = hashlib.sha256(raw).hexdigest()
+        eff_sha = str(sha256 or "").strip().lower() or digest
         eff_art = str(art_key or "").strip()
-        _, world, _, _ = self.service.resolve_active_context(role_id=role_id)
-        existing_pins = self.service.storage.list_photo_pins(world.world_id, include_private=True, limit=250)
-        dup = find_duplicate_photo_pin(
-            existing_pins,
-            meta_map=load_photo_pin_meta_map(self.service.storage),
-            art_key=eff_art,
-            sha256=eff_sha,
-            artifact_id=artifact_id,
-        )
-        if dup is not None:
-            res = self.service.pin_photo(
-                {
-                    "role_id": role_id,
-                    "place_id": place_id,
-                    "caption": caption,
-                    "thumb_ref": dup.thumb_ref,
-                    "artifact_id": dup.artifact_id or artifact_id,
-                    "taken_at": taken_at or dup.taken_at,
-                    "visibility": dup.visibility,
-                    "art_key": eff_art,
-                    "sha256": eff_sha,
-                    "lat": lat,
-                    "lng": lng,
-                    "en_route": en_route,
-                    "to_place_name": to_place_name,
-                    "transit_mode": transit_mode,
-                    **({"user_id": user_id} if user_id else {}),
-                }
-            )
-            pin = dict(res["pin"])
-            mime = detect_avatar_image_format(raw)[0] if detect_avatar_image_format(raw) else "image/png"
-            p_bytes, p_mime = _make_inline_preview(
-                raw,
-                mime,
-                max_dim=720,
-                cache_key=f"photo_pin:{eff_sha[:16]}",
-                etag=f"{eff_sha[:16]}:{len(raw)}",
-            )
-            pin["data_url"] = f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}"
-            pin["deduplicated"] = True
-            return pin
-
+        audience = media_target or MediaTarget.resolve(self.service, role_id or "")
         pin_key = f"ph_{uuid4().hex[:14]}"
-        mime, _ext, etag = self._write_image_by_key(
-            self.photo_pins_dir,
-            pin_key,
-            raw,
-            meta={"source": source_tag, "place_id": place_id, "caption": caption[:160], "art_key": eff_art, "sha256": eff_sha},
-        )
-        res = self.service.pin_photo(
-            {
-                "role_id": role_id,
-                **({"user_id": user_id} if user_id else {}),
-                "place_id": place_id,
-                "caption": caption,
-                "thumb_ref": f"./api/photos/image/{pin_key}?v={etag}",
-                "artifact_id": artifact_id or (f"scene_art:{eff_art}" if eff_art else f"local:{pin_key}"),
-                "taken_at": taken_at or utc_now_iso(),
-                "visibility": "public" if str(visibility or "").strip().lower() == "public" else "private_pair",
-                "art_key": eff_art,
-                "sha256": eff_sha,
-                "lat": lat,
-                "lng": lng,
-                "en_route": en_route,
-                "to_place_name": to_place_name,
-                "transit_mode": transit_mode,
-            }
-        )
-        pin = dict(res["pin"])
+        pin_id = f"pin_{uuid4().hex[:12]}"
+        etag = digest[:16]
+        detected = detect_avatar_image_format(raw)
+        if not detected:
+            raise ValueError("照片格式无效。")
+        mime, ext = detected
+        started = False
+
+        def _install() -> None:
+            nonlocal started
+            started = True
+            self._write_image_by_key(
+                self.photo_pins_dir, pin_key, raw, media_target=audience, pin_id=pin_id,
+                meta={"source": source_tag, "place_id": place_id, "art_key": eff_art, "sha256": eff_sha},
+            )
+
+        try:
+            result = self.service.pin_photo(
+                {
+                    "role_id": audience.role_id, "world_id": audience.world_id,
+                    "request_id": request_id, "place_id": place_id,
+                    **({"user_id": user_id} if user_id else {}),
+                    "caption": caption,
+                    "thumb_ref": audience.link(f"./api/photos/image/{pin_key}", etag),
+                    "artifact_id": artifact_id or (f"scene_art:{eff_art}" if eff_art else f"local:{pin_key}"),
+                    "taken_at": taken_at or utc_now_iso(), "visibility": visibility,
+                    "art_key": eff_art, "sha256": eff_sha,
+                    "lat": lat, "lng": lng, "en_route": en_route,
+                    "to_place_name": to_place_name, "transit_mode": transit_mode,
+                },
+                local_pin_id=pin_id, capture=capture, install=_install, source_owner=audience.owner,
+            )
+        except Exception:
+            if started and not self.service.storage.media_file("photo", pin_key):
+                for suffix in (ext, "meta.json"):
+                    self._safe_file(self.photo_pins_dir, f"{pin_key}.{suffix}").unlink(missing_ok=True)
+            raise
+        pin = dict(result["pin"])
+        if result["deduplicated"]:
+            pin["deduplicated"] = True
         p_bytes, p_mime = _make_inline_preview(
-            raw,
-            mime,
-            max_dim=720,
-            cache_key=f"photo_pin:{pin_key}",
-            etag=f"{etag}:{len(raw)}",
+            raw, mime, max_dim=720, cache_key=f"photo_pin:{audience.owner}:{etag}", etag=f"{etag}:{len(raw)}",
         )
+        if self.service.private_owner(audience.role_id) != audience.owner:
+            raise ValueError("授权窗口已变化，请重新查看照片墙。")
         pin["data_url"] = f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}"
         return pin
 
@@ -190,37 +165,37 @@ class SceneArtMediaJobsMixin:
         data_url: str | None = None,
         filename: str | None = None,
         role_id: str | None = None,
+        world_id: str | None = None,
         place_id: str | None = None,
+        request_id: str = "",
         caption: str = "",
     ) -> dict[str, Any]:
+        target = MediaTarget.resolve(self.service, role_id or "")
+        if world_id and world_id != target.world_id:
+            raise ValueError("目标世界已变更，请重新确认。")
+        presence = self.service.storage.get_presence(target.role_id)
+        if not presence or presence.world_id != target.world_id:
+            raise ValueError("当前角色尚未选择世界。")
+        place = self.service.storage.get_place(target.world_id, place_id or presence.current_place_id)
+        if not place:
+            raise ValueError("目标地点不可用。")
         decoded = decode_image_input(
-            raw_bytes=raw_bytes,
-            base64_str=base64_str,
-            data_url=data_url,
-            filename=filename,
+            raw_bytes=raw_bytes, base64_str=base64_str, data_url=data_url, filename=filename,
         )
         clean_bytes, _, _ = sanitize_and_strip_exif(decoded, filename=filename)
-        rid, world, _presence, place = self.service.resolve_active_context(role_id=role_id)
-        target_pid = str(place_id or place.place_id)
-        target_place = self.service.storage.get_place(world.world_id, target_pid) or place
-        cap = (caption or "").strip() or f"在{target_place.name}留下的照片"
         pin = self._create_photo_pin_from_bytes(
-            raw=clean_bytes,
-            role_id=rid,
-            place_id=target_place.place_id,
-            caption=cap,
-            source_tag="user_upload",
-            lat=target_place.lat,
-            lng=target_place.lng,
-            en_route=False,
+            raw=clean_bytes, media_target=target, request_id=request_id, role_id=target.role_id,
+            place_id=place.place_id, caption=(caption or "").strip() or f"在{place.name}留下的照片",
+            source_tag="user_upload", lat=place.lat, lng=place.lng, en_route=False,
         )
-        return {"ok": True, "pin": pin, "message": "照片已上传并钉在地图上。"}
+        return {"ok": True, "pin": pin, "request_id": request_id,
+                "deduplicated": bool(pin.get("deduplicated")), "message": "照片已钉在地图上。"}
 
-    def get_photo_pin_bytes(self, photo_key: str) -> tuple[bytes, str, str] | None:
-        return self._read_image_by_key(self.photo_pins_dir, photo_key)
+    def get_photo_pin_bytes(self, photo_key: str, **scope: Any) -> tuple[bytes, str, str] | None:
+        return self._read_image_by_key(self.photo_pins_dir, photo_key, **scope)
 
-    def get_photo_pin_data_url(self, photo_key: str) -> dict[str, Any] | None:
-        loaded = self._read_image_by_key(self.photo_pins_dir, photo_key)
+    def get_photo_pin_data_url(self, photo_key: str, **scope: Any) -> dict[str, Any] | None:
+        loaded = self._read_image_by_key(self.photo_pins_dir, photo_key, **scope)
         if loaded is None:
             return None
         raw, mime, etag = loaded
@@ -242,202 +217,148 @@ class SceneArtMediaJobsMixin:
         """Non-blocking photo pin inline data-URL loader."""
         return await asyncio.to_thread(self.get_photo_pin_data_url, photo_key)
 
-    def _collect_companion_photos_sync(self, controller: Any, *, limit: int = 6) -> list[dict[str, Any]]:
-        """Read recent already-generated real photos from private_companion (0 API cost)."""
-        runtime = getattr(controller, "runtime", None)
-        if runtime is None:
-            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-            runtime = getattr(getattr(session, "application", None), "runtime", None)
-        if runtime is None:
-            return []
-        read_all = getattr(runtime, "read_all", None)
-        if not callable(read_all):
-            return []
-
-        raw_root = getattr(runtime, "data_root", None) or getattr(controller, "data_root", None)
-        media_root = (Path(raw_root) / "media" / "images") if isinstance(raw_root, (str, os.PathLike)) else None
-
-        found: list[dict[str, Any]] = []
-        seen_hashes: set[str] = set()
-
-        def _try_add(raw: bytes, label: str, created_at: str = "") -> None:
-            if len(found) >= limit or not raw or len(raw) > MAX_PHOTO_UPLOAD_BYTES:
-                return
-            if detect_avatar_image_format(raw) is None:
-                return
-            h = hashlib.sha256(raw).hexdigest()
-            if h in seen_hashes:
-                return
-            seen_hashes.add(h)
-            found.append({"bytes": raw, "sha256": h, "caption": label, "taken_at": created_at or utc_now_iso()})
-
-        for prefix, end, kind_label in (
-            ("daily-outfit-photo.v1:", "daily-outfit-photo.v1;", "陪伴插件 · 今日穿搭照"),
-            ("external-generated-album.v1:", "external-generated-album.v1;", "陪伴插件 · 生活相册"),
-        ):
-            if len(found) >= limit:
-                break
-            try:
-                rows = read_all(
-                    "SELECT key, value FROM runtime_metadata WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT 12",
-                    (prefix, end),
-                )
-            except Exception:
-                rows = ()
-            for row in rows or ():
-                if len(found) >= limit:
-                    break
-                try:
-                    doc = json.loads(row["value"])
-                    photo = doc.get("photo") if isinstance(doc, dict) and isinstance(doc.get("photo"), dict) else doc
-                    if not isinstance(photo, dict):
-                        continue
-                    rel_name = _safe_marker_name(photo.get("marker"))
-                    if rel_name and media_root is not None and (media_root / rel_name).is_file():
-                        _try_add(
-                            (media_root / rel_name).read_bytes(),
-                            str(photo.get("caption") or kind_label),
-                            str(photo.get("created_at") or ""),
-                        )
-                except Exception:
-                    continue
-
-        if len(found) < limit:
-            try:
-                rows = read_all(
-                    "SELECT content, descriptor_json FROM conversation_image_payloads ORDER BY rowid DESC LIMIT 16",
-                    (),
-                )
-            except Exception:
-                rows = ()
-            for row in rows or ():
-                if len(found) >= limit:
-                    break
-                try:
-                    raw_content = row["content"]
-                    marker = _safe_marker_name(raw_content)
-                    if marker and media_root is not None and (media_root / marker).is_file():
-                        _try_add((media_root / marker).read_bytes(), "陪伴插件 · 对话留影")
-                    elif isinstance(raw_content, (bytes, bytearray, memoryview)):
-                        _try_add(bytes(raw_content), "陪伴插件 · 对话留影")
-                except Exception:
-                    continue
-
-        return found
-
     async def sync_companion_photos(
-        self,
-        *,
-        role_id: str | None = None,
-        place_id: str | None = None,
-        limit: int = 6,
+        self, *, role_id: str | None = None, world_id: str | None = None,
+        place_id: str | None = None, limit: int = 6,
     ) -> dict[str, Any]:
-        """Auto-sync real already-generated photos from private_companion into map photo pins."""
-        api = self._host_api_fn()
-        controller = getattr(api, "controller", None) if api is not None else None
-        if controller is None:
-            return {
-                "ok": False,
-                "imported_count": 0,
-                "synced_count": 0,
-                "pins": [],
-                "message": "尚未检测到运行中的陪伴插件，无法同步生活照（你可以直接上传本地图片或调用生图绘制）。",
-            }
-
-        rid, world, _presence, place = await asyncio.to_thread(
-            self.service.resolve_active_context, role_id=role_id
+        """Import only completed generated artifacts bound to this approved window."""
+        return await asyncio.to_thread(
+            self._import_approved_photos, role_id, world_id, place_id, max(1, min(12, limit)),
         )
-        target_pid = str(place_id or place.place_id)
-        existing_pins = await asyncio.to_thread(
-            self.service.storage.list_photo_pins, world.world_id, include_private=True
-        )
-        existing_artifacts = {str(p.artifact_id or "") for p in existing_pins if p.artifact_id}
 
-        items = await asyncio.to_thread(self._collect_companion_photos_sync, controller, limit=max(1, min(12, limit)))
+    def _import_approved_photos(self, role_id, world_id, place_id, limit) -> dict[str, Any]:
         imported: list[dict[str, Any]] = []
-        for item in items:
-            art_key = f"companion_sha256:{item['sha256'][:24]}"
-            if art_key in existing_artifacts:
-                continue
-            existing_artifacts.add(art_key)
-            pin = await asyncio.to_thread(
-                self._create_photo_pin_from_bytes,
-                raw=item["bytes"],
-                role_id=rid,
-                place_id=target_pid,
-                caption=item["caption"],
-                source_tag="companion_sync",
-                artifact_id=art_key,
-                taken_at=item["taken_at"],
-            )
-            imported.append(pin)
+        skipped = 0
 
-        if not imported:
+        def receipt(ok: bool, reason: str, message: str) -> dict[str, Any]:
+            count = len(imported)
             return {
-                "ok": True,
-                "imported_count": 0,
-                "synced_count": 0,
-                "pins": [],
-                "message": "已检查陪伴插件相册：暂无尚未同步的新生活照。",
+                "ok": ok, "reason": reason, "imported_count": count, "synced_count": count,
+                "skipped_count": skipped, "pins": imported, "message": message,
             }
 
-        return {
-            "ok": True,
-            "imported_count": len(imported),
-            "synced_count": len(imported),
-            "pins": imported,
-            "message": f"已从陪伴插件自动同步 {len(imported)} 张真实生活照到地图照片墙！",
-        }
+        try:
+            if not self.service.config.get("enable_companion_bridge", True):
+                raise ArtifactError("bridge_disabled")
+            session = ApprovedArtifacts(self._host_api_fn(), role_id or "")
+            rid = session.grant["map_role_id"]
+            target = MediaTarget.resolve(self.service, rid, world_id or "")
+            presence = self.service.storage.get_presence(rid)
+            if not presence or presence.world_id != target.world_id:
+                raise ArtifactError("target_changed")
+            pid = str(place_id or presence.current_place_id).strip()
+            place = self.service.storage.get_place(target.world_id, pid)
+            if not place:
+                raise ArtifactError("target_changed")
+            items = session.list(limit)
+            for item in items:
+                if not session.eligible(item):
+                    skipped += 1
+                    continue
+                aid = item["artifact_id"]
+                digest = item["sha256"]
+                if self.service.storage.list_photo_pins(
+                    target.world_id, place_id=pid, role_id=rid, owned=True, limit=1, source=("", digest, aid),
+                ):
+                    continue
+                raw = session.read(aid, sha256=digest)
+                clean, _, _ = sanitize_and_strip_exif(raw)
+                session.check()
+                current = self.service.storage.get_presence(rid)
+                if (not current or current.world_id != target.world_id
+                        or not place_id and current.current_place_id != pid
+                        or self.service.storage.get_place(target.world_id, pid) != place
+                        or self.service.private_owner(rid) != target.owner):
+                    raise ArtifactError("target_changed")
+                pin = self._create_photo_pin_from_bytes(
+                    raw=clean, media_target=target, role_id=rid, place_id=pid,
+                    caption=f"{place.name} · 生活照", source_tag="companion_sync", artifact_id=aid,
+                    taken_at=item.get("created_at"), sha256=digest,
+                )
+                if not pin.get("deduplicated"):
+                    imported.append(pin)
+            session.check()
+        except ArtifactError as exc:
+            messages = {
+                "capability_denied": "请先为当前私聊窗口授权读取陪伴图库。",
+                "account_not_authorized": "请先在陪伴插件中授权当前私聊窗口。",
+                "unsupported_host": "当前陪伴版本尚未提供授权图库接口。",
+                "not_connected": "陪伴插件尚未连接。",
+                "bridge_disabled": "已关闭陪伴联动。",
+                "ambiguous_target": "有多个可用窗口，请先确认同步目标。",
+                "target_changed": "地点或世界已变化，请重新选择。",
+                "authorization_changed": "授权已变化，请刷新后重新确认。",
+            }
+            if exc.reason in ("authorization_changed", "target_changed", "account_not_authorized"):
+                imported.clear()
+            return receipt(False, exc.reason, messages.get(exc.reason, "部分作品暂时无法核实，请稍后重试。"))
+        except (ValueError, OSError):
+            return receipt(False, "invalid_artifact", "作品或地点暂时无法核实，请刷新后重试。")
+        if skipped:
+            return receipt(False, "unverified_artifacts", f"已同步 {len(imported)} 张，另有 {skipped} 项未能确认归属。")
+        if not imported:
+            return receipt(True, "no_new_photos", "已检查陪伴相册，暂无新生活照。")
+        return receipt(True, "imported", f"已同步 {len(imported)} 张生活照。")
 
     # ------------------------------------ Platform-Agnostic Private Chat Sync
     async def sync_scene_to_chat(
-        self,
-        *,
-        role_id: str | None = None,
-        note: str = "",
+        self, *, role_id: str | None = None, note: str = "", world_id: str = "",
+        place_id: str = "", room_id: str | None = None, request_id: str = "",
     ) -> dict[str, Any]:
-        """Push active map scene & co-presence context into private_companion for the next private chat."""
-        rid, world, presence, place = self.service.resolve_active_context(role_id=role_id)
-        snap = await self.service._build_snapshot_async(
-            world=world, presence=presence, place=place, scope_kind="private"
-        )
-        connected = bool(self._companion_bridge and getattr(self._companion_bridge, "is_connected", False))
-        binding = (
-            self._companion_bridge.get_private_chat_binding()
-            if self._companion_bridge is not None
-            and callable(getattr(self._companion_bridge, "get_private_chat_binding", None))
-            else {"bound": connected, "platform": "", "platform_label": "私聊会话", "badge_label": ""}
-        )
+        """Confirm context registration separately from message history and delivery."""
+        def _sync():
+            service, bridge = self.service, self._companion_bridge
+            target = MediaTarget.resolve(service, role_id or "")
+            if world_id and world_id != target.world_id:
+                raise ValueError("当前世界已切换，请重新确认。")
+            rid = target.role_id
+            connected = bool(bridge and getattr(bridge, "is_connected", False))
+            register = getattr(bridge, "sync_cep_v2_external_state", None)
+            with service.storage.transaction() as conn:
+                presence = service.storage.get_presence(rid)
+                if not presence or presence.world_id != target.world_id:
+                    raise ValueError("场景已变化，请重新读取。")
+                place = service.storage.get_place(target.world_id, presence.current_place_id)
+                if not place or (place_id and place_id != place.place_id):
+                    raise ValueError("当前地点已变更。")
+                if room_id is not None and room_id != (presence.room_id or ""):
+                    raise ValueError("当前房间已变化。")
+                scene = (rid, target.world_id, place.place_id, presence.room_id or "", target.owner)
+                op = PlaceRequest.prepare(service.storage, rid, "scene_context", {
+                    "request_id": request_id, "scene": scene, "note": note,
+                })
+                prior = op.previous(conn)
+                if not prior:
+                    op.commit(conn, service.storage, "pending")
+            state = prior or "unavailable"
+            if not prior:
+                if connected and callable(register):
+                    try:
+                        result = register(role_id=rid, scope="private", expected_scene=scene, note=note)
+                        state = "synced" if result.get("ok") is True else (
+                            "unknown" if result.get("scheduled") else "rejected"
+                        )
+                    except Exception as exc:
+                        diagnostics.logger.debug("Scene context not confirmed: %s", type(exc).__name__)
+                        state = "unknown"
+                op.finish_pending(service.storage, state)
+            if service.private_owner(rid) != target.owner:
+                raise ValueError("授权窗口已变化，请重新读取。")
+            success = state == "synced"
+            return {
+                "ok": success,
+                "request_id": request_id, "deduplicated": bool(prior),
+                "connected": connected, "context_synced": success,
+                "context_status": "unknown" if state == "pending" else state,
+                "delivered": False, "history_recorded": False, "delivery_status": "not_requested",
+                "world_id": target.world_id, "role_id": rid, "room_id": scene[3],
+                "place_id": place.place_id, "place_name": place.name, "city": place.city,
+                "co_present": bool(presence.co_present),
+                "message": (f"已更新私聊场景上下文「{place.name}」。" if success
+                            else "私聊场景上下文尚未确认同步。"),
+            }
 
-        live_payload = None
-        if self._companion_bridge is not None and callable(getattr(self._companion_bridge, "get_live_location", None)):
-            try:
-                live_payload = self._companion_bridge.get_live_location(
-                    {"role_id": rid, "scope_kind": "private"}
-                )
-            except Exception as exc:
-                logger.debug("Private chat sync get_live_location skipped: %s", exc)
-
-        platform_label = str(binding.get("platform_label") or "私聊会话")
-        summary = f"已同步「{snap.city} · {snap.place_name}」与当前{'同行陪伴' if snap.co_present else '场景氛围'}到{platform_label}上下文"
-        if note.strip():
-            summary += f"（附注：{note.strip()[:60]}）"
-
-        return {
-            "ok": True,
-            "connected": connected,
-            "private_chat_binding": binding,
-            "place_id": snap.place_id,
-            "place_name": snap.place_name,
-            "city": snap.city,
-            "co_present": bool(snap.co_present),
-            "prompt_context": (live_payload or {}).get("prompt_context"),
-            "message": (
-                f"{summary}，回到聊天窗口即可自然接上此刻的场景。"
-                if connected
-                else f"已在本地锁定「{snap.place_name}」场景上下文；连接陪伴插件后将自动同步到私聊会话。"
-            ),
-        }
+        return await asyncio.to_thread(_sync)
 
     # Backward-compatible alias for existing callers/tests
     async def sync_scene_to_qq(
@@ -492,9 +413,13 @@ class SceneArtMediaJobsMixin:
         out["result"] = res
         return out
 
-    def get_art_job(self, job_id: str, *, include_data_url: bool = False) -> dict[str, Any] | None:
-        job = self.service.storage.get_art_job(job_id)
-        if job is None:
+    def get_art_job(
+        self, job_id: str, *, include_data_url: bool = False,
+        role_id: str | None = None, world_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        rid = self.service.resolve_canonical_role_id(role_id)
+        job = self.service.storage.get_art_job(job_id, role_id=rid)
+        if not job or (world_id and job["world_id"] != world_id):
             return None
         return self._hydrate_job_result(job, include_data_url=include_data_url)
 
@@ -506,10 +431,12 @@ class SceneArtMediaJobsMixin:
         self,
         *,
         world_id: str | None = None,
+        role_id: str | None = None,
         limit: int = 12,
         include_data_url: bool = False,
     ) -> list[dict[str, Any]]:
-        rows = self.service.storage.list_art_jobs(world_id=world_id, limit=limit)
+        rid = self.service.resolve_canonical_role_id(role_id)
+        rows = self.service.storage.list_art_jobs(role_id=rid, world_id=world_id, limit=limit)
         return [self._hydrate_job_result(r, include_data_url=include_data_url) for r in rows]
 
     async def list_art_jobs_async(
@@ -529,7 +456,7 @@ class SceneArtMediaJobsMixin:
 
     def has_inflight_scene_art_job(self, role_id: str | None = None) -> tuple[bool, str | None]:
         """Return ``(is_inflight, job_id)`` for any active ``scene_art`` job for ``role_id``."""
-        role_key = str(role_id or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
+        role_key = self._job_role_key(role_id)
         job_id = self._inflight_scene_art_by_role.get(role_key)
         if job_id and job_id in self._art_job_tasks:
             task = self._art_job_tasks[job_id]
@@ -637,7 +564,7 @@ class SceneArtMediaJobsMixin:
                 return val, ("jev_allow" if val else "jev_skip")
             return True, "decision_allow"
         except Exception as exc:
-            logger.debug("Optional visual_shift_worthy decision gate fell back to allow: %s", exc)
+            diagnostics.logger.debug("Optional visual_shift_worthy decision gate fell back to allow: %s", type(exc).__name__)
             return True, "decision_fallback_allow"
 
     async def maybe_auto_generate_scene_art(
@@ -651,6 +578,7 @@ class SceneArtMediaJobsMixin:
         aspect_ratio: str = "",
         now_ts: float | None = None,
         bypass_toggle: bool = False,
+        arrival_log_id: str = "",
     ) -> dict[str, Any]:
         """Opt-in, non-blocking background auto-generator for 「此刻场景」 artwork.
 
@@ -683,13 +611,20 @@ class SceneArtMediaJobsMixin:
             await asyncio.to_thread(self.service.storage.get_place, world.world_id, place_id)
             if place_id
             else None
-        ) or current_place
+        )
+        if not place_id:
+            target_place = current_place
+        if target_place is None or (arrival_log_id and not await asyncio.to_thread(
+            self.service.journey_receipts.resolve, arrival_log_id, rid, world.world_id, target_place.place_id,
+        )):
+            return {"ok": False, "triggered": False, "reason": "target_changed"}
 
         # Synchronous pre-await single in-flight guard (prevents concurrent bursts firing 2 jobs!)
         inflight, existing_job_id = self.has_inflight_scene_art_job(rid)
-        if inflight or rid in self._auto_scene_art_pending_roles:
+        pending_role = self._job_role_key(rid)
+        if inflight or pending_role in self._auto_scene_art_pending_roles:
             existing_rec = (
-                self.get_art_job(existing_job_id)
+                self.get_art_job(existing_job_id, role_id=rid)
                 if existing_job_id
                 else {"job_id": "", "status": "running"}
             )
@@ -702,20 +637,46 @@ class SceneArtMediaJobsMixin:
                 "job": existing_rec,
             }
 
-        self._auto_scene_art_pending_roles.add(rid)
+        self._auto_scene_art_pending_roles.add(pending_role)
         try:
             snap = snapshot
             if snap is None:
                 snap = await self.service._build_snapshot_async(
                     world=world, presence=presence, place=target_place, scope_kind="private"
                 )
-            art_info = self.get_scene_art_info(snap, include_data_url=False)
+            art_info = await self.get_scene_art_info_async(snap, include_data_url=False)
             sig = str(art_info.get("signature") or build_scene_signature(snap))
             if art_info.get("has_art"):
+                art_key = str(art_info.get("art_key") or "")
+                pins = await asyncio.to_thread(
+                    self.service.storage.list_photo_pins, world.world_id, role_id=rid, place_id=target_place.place_id,
+                    owned=True, source=(art_key, "", ""), limit=1,
+                )
+                removed = await asyncio.to_thread(self.service.storage.removed_photo_art, rid, world.world_id, art_key)
+                pin_id = pins[0].pin_id if pins else ""
+                if not pin_id and not removed and reason in ("arrival_auto_photo", "autonomous_photo_pin_only"):
+                    original = art_info.get("capture") or {}
+                    if not original.get("en_route"):
+                        loaded = await asyncio.to_thread(
+                            self.get_scene_art_bytes, art_key, role_id=rid, world_id=world.world_id,
+                        )
+                        if loaded:
+                            pin = await asyncio.to_thread(
+                                self._create_photo_pin_from_bytes,
+                                raw=loaded[0], role_id=rid, place_id=target_place.place_id,
+                                media_target=await asyncio.to_thread(MediaTarget.resolve, self.service, rid, world.world_id),
+                                art_key=art_key, caption=target_place.name, source_tag="scene_art",
+                                taken_at=original.get("taken_at") or art_info.get("generated_at"),
+                                capture=original, lat=original.get("lat"), lng=original.get("lng"),
+                            )
+                            pin_id = str(pin.get("pin_id") or "")
                 return {
                     "ok": True,
                     "triggered": False,
                     "cached": True,
+                    "pinned": bool(pin_id),
+                    "pin_id": pin_id,
+                    "pin_removed": bool(removed and not pins),
                     "reason": "already_cached",
                     "cache_key": art_info.get("cache_key", ""),
                     "signature": sig,
@@ -752,7 +713,7 @@ class SceneArtMediaJobsMixin:
                 self.service.config.get("scene_auto_generate_daily_limit", 8)
             )
             eff_now = float(now_ts if now_ts is not None else self._clock_fn())
-            allowed, reserve_reason, auto_status, prev_snapshot = await asyncio.to_thread(
+            allowed, reserve_reason, auto_status, reservation = await asyncio.to_thread(
                 self.service.storage.try_reserve_scene_auto_art,
                 rid,
                 signature=sig,
@@ -773,15 +734,21 @@ class SceneArtMediaJobsMixin:
                 res = await self.generate_scene_art(
                     role_id=rid,
                     place_id=target_place.place_id,
+                    selected_place=False,
+                    arrival_log_id=arrival_log_id,
+                    save_to_companion_album=reason != "autonomous_photo_pin_only",
                     force=False,
                     pin_to_place=True,
                     aspect_ratio=aspect_ratio,
                     scope_kind="private",
                     trigger_source=f"auto:{reason}",
                 )
-                if isinstance(res, Mapping) and res.get("code") == "image_backend_unavailable":
+                if isinstance(res, Mapping):
+                    skipped = res.get("cached") or res.get("code") == "image_backend_unavailable" or (
+                        res.get("submitted") is False and res.get("may_be_billed") is False
+                    )
                     await asyncio.to_thread(
-                        self.service.storage.rollback_scene_auto_art_reservation, rid, prev_snapshot
+                        self.service.storage.settle_photo, "scene", rid, reservation, submitted=not skipped,
                     )
                 return res
 
@@ -797,7 +764,7 @@ class SceneArtMediaJobsMixin:
             )
             if submit_res.get("deduplicated"):
                 await asyncio.to_thread(
-                    self.service.storage.rollback_scene_auto_art_reservation, rid, prev_snapshot
+                    self.service.storage.rollback_scene_auto_art_reservation, rid, reservation
                 )
                 return {
                     "ok": True,
@@ -820,7 +787,14 @@ class SceneArtMediaJobsMixin:
                 "status": auto_status,
             }
         finally:
-            self._auto_scene_art_pending_roles.discard(rid)
+            self._auto_scene_art_pending_roles.discard(pending_role)
+
+    def _job_role_key(self, role_id: str | None) -> str:
+        role = self.service.resolve_canonical_role_id(role_id)
+        owner = self.service.private_owner(role)
+        if not owner:
+            raise ValueError("当前窗口身份不可用。")
+        return f"{owner}:{role}"
 
     async def submit_art_job(
         self,
@@ -836,8 +810,9 @@ class SceneArtMediaJobsMixin:
         wait_for_completion: bool = False,
     ) -> dict[str, Any]:
         """Run AI art generation in a detached background task that survives client disconnects."""
-        role_key = str(role_id or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
-        dedup_key = f"{kind}|{world_id}|{place_id}|{space_id}|{target}"
+        role_id = self.service.resolve_canonical_role_id(role_id)
+        role_key = self._job_role_key(role_id)
+        dedup_key = f"{role_key}|{kind}|{world_id}|{place_id}|{space_id}|{target}"
         existing_job_id = self._art_job_keys.get(dedup_key)
         if not existing_job_id and kind == "scene_art":
             # Enforce strict single in-flight scene_art job per role (never 2 at once!)
@@ -848,7 +823,7 @@ class SceneArtMediaJobsMixin:
                 if wait_for_completion:
                     res = await asyncio.shield(existing_task)
                     return {**res, "job_id": existing_job_id}
-                existing_rec = self.get_art_job(existing_job_id) or {"job_id": existing_job_id, "status": "running"}
+                existing_rec = self.get_art_job(existing_job_id, role_id=role_id) or {"job_id": existing_job_id, "status": "running"}
                 return {
                     "ok": True,
                     "accepted": True,
@@ -906,14 +881,15 @@ class SceneArtMediaJobsMixin:
                 return {"ok": ok, "job_id": job_id, "job_status": rec["status"]}
             except Exception as exc:
                 fail_at = utc_now_iso()
+                diagnostics.logger.warning("Map art job failed: %s", type(exc).__name__)
                 rec = await asyncio.to_thread(
                     self.service.storage.upsert_art_job,
                     {
                         **initial,
                         "status": "failed",
-                        "message": f"绘制失败：{exc}",
+                        "message": "绘制暂时未完成，请查看任务状态。",
                         "result": {},
-                        "error": str(exc),
+                        "error": type(exc).__name__,
                         "updated_at": fail_at,
                         "completed_at": fail_at,
                     },
@@ -942,7 +918,7 @@ class SceneArtMediaJobsMixin:
             try:
                 exc = done_task.exception()
                 if exc is not None:
-                    logger.debug("Detached art job %s ended with recorded error: %s", job_id, exc)
+                    diagnostics.logger.debug("Detached art job %s ended with recorded error: %s", job_id, type(exc).__name__)
             except Exception:
                 pass
 

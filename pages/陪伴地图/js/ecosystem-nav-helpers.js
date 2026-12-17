@@ -172,6 +172,38 @@ export function resolveSafeParentOrigin(
   return "*";
 }
 
+function extractDashboardBasePath(urlObj) {
+  if (!urlObj) return "";
+  let p = String(urlObj.pathname || "").replace(/\/+$/, "");
+  if (!p || p === "/" || isMapProxyPath(p)) return "";
+  // 若配置的是完整插件页地址，剥离尾部插件/页面片段只保留控制台部署子目录
+  p = p.replace(/\/(?:plugin-view|pages)(?:\/.*)?$/i, "");
+  return p === "/" ? "" : p;
+}
+
+export function resolveDashboardBaseUrl(
+  state = {},
+  { win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null } = {}
+) {
+  const configured = parseHttpUrl(
+    state?.dashboard_origin ||
+      state?.config?.dashboard_origin ||
+      state?.config?.companion_dashboard_url ||
+      state?.companion_dashboard_url ||
+      ""
+  );
+  if (configured) return `${configured.origin}${extractDashboardBasePath(configured)}`;
+
+  const ref = parseHttpUrl(win?.document?.referrer || doc?.referrer || "");
+  const winOrigin = parseHttpUrl(win?.location?.origin || "")?.origin || "";
+  if (ref && (!winOrigin || ref.origin !== winOrigin) && !isMapProxyPath(ref.pathname)) {
+    return `${ref.origin}${extractDashboardBasePath(ref)}`;
+  }
+
+  const origin = resolveDashboardOrigin(state, { win, doc });
+  return origin || "";
+}
+
 export function buildCottageDashboardUrl(
   state = {},
   { win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null } = {}
@@ -179,12 +211,19 @@ export function buildCottageDashboardUrl(
   const rawCfg = String(state?.config?.companion_dashboard_url || state?.companion_dashboard_url || "").trim();
   const parsedCfg = parseHttpUrl(rawCfg);
   if (parsedCfg) {
-    const hasSpecificTarget =
-      (parsedCfg.pathname && parsedCfg.pathname !== "/") || Boolean(parsedCfg.hash) || Boolean(parsedCfg.search);
-    return hasSpecificTarget ? rawCfg : `${parsedCfg.origin}${COTTAGE_PLUGIN_VIEW_HASH}`;
+    const hasPath = Boolean(parsedCfg.pathname && parsedCfg.pathname !== "/");
+    const endsWithSlash = hasPath && parsedCfg.pathname.endsWith("/");
+    const isExplicitPluginTarget =
+      Boolean(parsedCfg.hash) ||
+      Boolean(parsedCfg.search) ||
+      /\/(?:plugin-view|pages)\//i.test(parsedCfg.pathname || "") ||
+      (hasPath && !endsWithSlash);
+    if (isExplicitPluginTarget) return rawCfg;
+    const base = `${parsedCfg.origin}${extractDashboardBasePath(parsedCfg)}`;
+    return `${base}${COTTAGE_PLUGIN_VIEW_HASH}`;
   }
-  const origin = resolveDashboardOrigin(state, { win, doc });
-  return origin ? `${origin}${COTTAGE_PLUGIN_VIEW_HASH}` : "";
+  const base = resolveDashboardBaseUrl(state, { win, doc });
+  return base ? `${base}${COTTAGE_PLUGIN_VIEW_HASH}` : "";
 }
 
 export function buildMemoryGalaxyQueryObject({ geo_place_id = "", place_name = "", memory_id = "", world_id = "" } = {}) {
@@ -213,9 +252,9 @@ export function buildMemoryDashboardUrl(
   state = {},
   { win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null } = {}
 ) {
-  const origin = resolveDashboardOrigin(state, { win, doc });
+  const base = resolveDashboardBaseUrl(state, { win, doc });
   const qs = buildMemoryGalaxyQuery(queryParams);
-  return origin ? `${origin}${MEMORY_PLUGIN_VIEW_HASH}${qs}` : "";
+  return base ? `${base}${MEMORY_PLUGIN_VIEW_HASH}${qs}` : "";
 }
 
 export function openQuickJumpPopover(
@@ -358,14 +397,21 @@ export function dispatchThreeContextNavigation({
   // Context 2: Embedded inside parent iframe (e.g., Cottage iframe)
   if (win?.parent && win.parent !== win && typeof win.parent.postMessage === "function") {
     const targetOrigin = resolveSafeParentOrigin(state, { win, doc });
+    const reqId = `mc_nav_${++_navReqSeq}_${Date.now()}`;
+    const popId = String(popoverMeta?.id || pluginName || "nav");
+    _latestNavReqByPopover.set(popId, reqId);
+    const outPayload = payload && typeof payload === "object" ? { ...payload, request_id: reqId } : payload;
     let acked = false;
     if (typeof win.addEventListener === "function" && Number(ackTimeoutMs) > 0) {
       const onAck = (ev) => {
+        if (ev?.source !== undefined && ev.source !== null && ev.source !== win.parent) return;
         if (typeof ev?.origin === "string" && ev.origin !== "" && !isAllowedMessageOrigin(ev.origin, state, { win, doc, source: ev.source })) {
           return;
         }
         const d = ev?.data;
-        if (d && (ackTypes.includes(d.type) || (d.type === "companion:ack" && d.ack_for === payload?.type))) {
+        if (!d || typeof d !== "object") return;
+        if (d.request_id && d.request_id !== reqId) return;
+        if (ackTypes.includes(d.type) || (d.type === "companion:ack" && d.ack_for === payload?.type)) {
           acked = true;
           win.removeEventListener?.("message", onAck);
         }
@@ -373,13 +419,15 @@ export function dispatchThreeContextNavigation({
       win.addEventListener("message", onAck);
       const t = setTimeout(() => {
         win.removeEventListener?.("message", onAck);
-        if (!acked) showFallback(fullUrl, "未收到宿主页面响应，可点击下方链接或复制地址打开：");
+        if (!acked && _latestNavReqByPopover.get(popId) === reqId) {
+          showFallback(fullUrl, "未收到宿主页面响应，可点击下方链接或复制地址打开：");
+        }
       }, Number(ackTimeoutMs));
       t?.unref?.();
     }
     try {
-      win.parent.postMessage(payload, targetOrigin);
-      return { dispatched: true, standalone: false, context: "cottage_iframe", url: fullUrl, targetOrigin, payload };
+      win.parent.postMessage(outPayload, targetOrigin);
+      return { dispatched: true, standalone: false, context: "cottage_iframe", url: fullUrl, targetOrigin, payload: outPayload, requestId: reqId };
     } catch (_) {}
   }
 
@@ -467,6 +515,8 @@ export const PENDING_MAP_INTENT_KEY = "pending_map_intent";
 export const DEFAULT_PENDING_MAP_INTENT_TTL_MS = 120000;
 
 let _safeStorageAdapter = null;
+let _navReqSeq = 0;
+const _latestNavReqByPopover = new Map();
 
 export function registerSafeStorageAdapter(adapter) {
   if (adapter && typeof adapter.getItem === "function") _safeStorageAdapter = adapter;
@@ -495,11 +545,34 @@ export function readPluginViewContextQuery(win = typeof window !== "undefined" ?
   }
 }
 
+export function clearPendingMapIntent({ storage = null, expectedScope = "", expectedRoleId = "", onlyBeforeMs = null } = {}) {
+  const stores = [];
+  if (storage && typeof storage.getItem === "function") stores.push(storage);
+  if (_safeStorageAdapter && !stores.includes(_safeStorageAdapter)) stores.push(_safeStorageAdapter);
+  for (const st of stores) {
+    try {
+      const raw = st.getItem(PENDING_MAP_INTENT_KEY);
+      if (!raw) continue;
+      if (expectedScope || expectedRoleId || Number.isFinite(onlyBeforeMs)) {
+        const parsed = JSON.parse(raw);
+        if (expectedScope && parsed?.scope && parsed.scope !== expectedScope) continue;
+        if (expectedRoleId && parsed?.role_id && parsed.role_id !== expectedRoleId) continue;
+        if (Number.isFinite(onlyBeforeMs) && Number.isFinite(Number(parsed?.created_at)) && Number(parsed.created_at) > onlyBeforeMs) continue;
+      }
+      st.removeItem?.(PENDING_MAP_INTENT_KEY);
+    } catch (_) {
+      try { st.removeItem?.(PENDING_MAP_INTENT_KEY); } catch (_e) {}
+    }
+  }
+}
+
 export function readPendingMapIntent({
   storage = null,
   nowMs = Date.now(),
   ttlMs = DEFAULT_PENDING_MAP_INTENT_TTL_MS,
   consume = false,
+  expectedScope = "",
+  expectedRoleId = "",
 } = {}) {
   const effNow = Number.isFinite(nowMs) ? Number(nowMs) : Date.now();
   const effTtl = Number.isFinite(Number(ttlMs)) ? Math.max(5000, Math.min(600000, Number(ttlMs))) : DEFAULT_PENDING_MAP_INTENT_TTL_MS;
@@ -518,12 +591,18 @@ export function readPendingMapIntent({
     if (!parsed || typeof parsed !== "object") continue;
     const exp = Number(parsed.expires_at);
     const createdAt = Number(parsed.created_at);
-    const expired = (Number.isFinite(exp) && exp > 0 && effNow > exp)
-      || (!Number.isFinite(exp) && Number.isFinite(createdAt) && createdAt > 0 && (effNow - createdAt) > effTtl);
+    const hasExp = Number.isFinite(exp) && exp > 0;
+    const hasCreated = Number.isFinite(createdAt) && createdAt > 0;
+    // 起止时间均缺失时无法确认有效期，拒绝自动跳转并清理
+    const expired = (!hasExp && !hasCreated)
+      || (hasExp && effNow > exp)
+      || (!hasExp && hasCreated && (effNow - createdAt) > effTtl);
     if (expired) {
       try { st.removeItem?.(PENDING_MAP_INTENT_KEY); } catch (_e) {}
       continue;
     }
+    if (expectedScope && parsed.scope && parsed.scope !== expectedScope) continue;
+    if (expectedRoleId && parsed.role_id && parsed.role_id !== expectedRoleId) continue;
     if (consume) { try { st.removeItem?.(PENDING_MAP_INTENT_KEY); } catch (_e) {} }
     return parsed;
   }

@@ -1,3 +1,5 @@
+import { resolveUserFocusLatLng } from "./map-layer-prefs.js";
+import { toggleQuickChat } from "./quick-chat-slot.js";
 /**
  * 陪伴地图 · 「晴雨天光共鸣带」(Dual-City Sky & Weather Resonance Ribbon)
  * ----------------------------------------------------------------------------
@@ -22,6 +24,7 @@ function esc(str) {
  * 轻量纯前端太阳高度角估算（度，-90..+90），基于标准太阳赤纬与时角公式，零外部依赖。
  */
 export function computeSolarElevationDeg(lat, lng, nowDate = new Date()) {
+  if (!hasFiniteNum(lat) || !hasFiniteNum(lng)) return null;
   const nLat = Number(lat);
   const nLng = Number(lng);
   if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return null;
@@ -187,12 +190,13 @@ function formatHHMM(tzName, nowDate = new Date()) {
 export function detectSkyResonanceMoment(model = {}, state = {}) {
   const snap = state?.scene_snapshot || {};
   const uTravel = state?.user_live_context?.travel || snap?.user_live_context?.travel || {};
-  const justLanded = Boolean(
-    snap.just_arrived ||
-    snap.arrival_just_completed ||
-    String(uTravel.current_phase || "").toLowerCase() === "arrived" ||
-    String(snap.status || "").toLowerCase() === "arrived"
-  );
+  const justLanded = snap.just_arrived || snap.arrival_just_completed || snap.status === "arrived";
+  if (!justLanded && uTravel.current_phase === "arrived") {
+    return {
+      kind: "just_landed", icon: "🛬", label: "我已抵达 · 报平安",
+      promptHint: "我刚平安抵达" + (model.ownerCity || "") + "，和伙伴聊聊此刻的感受",
+    };
+  }
   if (justLanded) {
     return {
       kind: "just_landed",
@@ -245,7 +249,8 @@ export function buildSkyResonanceRibbonModel(state = {}, nowDate = new Date()) {
   const uHome = state.user_home && typeof state.user_home === "object" ? state.user_home : {};
   const uLive = state.user_live_context || snap.user_live_context || {};
 
-  const ownerCity = String(uLive?.location?.city || dArc.user_city || uHome.city || "").trim();
+  const focus = resolveUserFocusLatLng(state);
+  const ownerCity = String(focus?.city || (uHome.city_configured !== false && uHome.freshness !== "revoked" && !uHome.source ? uHome.city : "") || "").trim();
   const roleCity = String(snap.city || snap.place_name || "").trim();
   if (!ownerCity && !roleCity) return null;
 
@@ -272,8 +277,8 @@ export function buildSkyResonanceRibbonModel(state = {}, nowDate = new Date()) {
   const ownerTemp = hasFiniteNum(uw.temperature_c) ? Number(uw.temperature_c) : null;
   const roleTemp = hasFiniteNum(rw.temperature_c) ? Number(rw.temperature_c) : null;
 
-  const ownerLat = uLive?.location?.lat ?? dArc.user_lat ?? uHome.lat ?? null;
-  const ownerLng = uLive?.location?.lng ?? dArc.user_lng ?? uHome.lng ?? null;
+  const ownerLat = focus?.lat;
+  const ownerLng = focus?.lng;
   const roleLat = snap.latitude ?? null;
   const roleLng = snap.longitude ?? null;
 
@@ -359,8 +364,6 @@ export function renderSkyResonanceRibbon(
     ? `<span class="mc-sky-ribbon-badge" data-resonance-kind="${esc(model.resonance.kind)}">${esc(model.resonance.icon)} ${esc(model.resonance.label)}</span>`
     : "";
 
-  const prevQcOpen = Boolean(containerEl.querySelector(".mc-sky-ribbon-qc-slot")?.children?.length);
-
   let wrap = containerEl.querySelector(".mc-sky-ribbon-wrap");
   if (!wrap) {
     containerEl.innerHTML = `<div class="mc-sky-ribbon-wrap">
@@ -431,9 +434,11 @@ export function renderSkyResonanceRibbon(
   }
 
   btn._mcSkyModel = model;
+  btn._mcSkyTarget = store?.target;
   if (!btn._mcSkyBound) {
     btn._mcSkyBound = true;
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
+      if (!btn.isConnected || (store && (btn._mcSkyTarget !== store.target || store.state.scope !== "private"))) return;
       if (typeof window !== "undefined") window.McAndroidBridge?.triggerHaptic?.("light");
       const m = btn._mcSkyModel || model;
       const summary = m.resonance
@@ -457,28 +462,16 @@ export function renderSkyResonanceRibbon(
         }
       }
       if (!qcSlot) return;
-      if (qcSlot._mcQcHandle) {
-        qcSlot._mcQcHandle.destroy?.();
-        qcSlot._mcQcHandle = null;
-        return;
-      }
-      try {
-        const mod = await import("./quick-chat-composer.js?v=1.1.0");
-        qcSlot._mcQcHandle = mod.mountInlineQuickChat(qcSlot, {
-          context: ctx,
-          apiClient,
-          store,
-          onToast,
-          placeholder: m.resonance
-            ? `${m.resonance.icon} 趁着「${m.resonance.label}」和${m.roleName}说一句…`
-            : `和${m.roleName}聊聊两座城此刻的天色…`,
-        });
-      } catch (_) {}
+      void toggleQuickChat(qcSlot, btn, () => import("./quick-chat-composer.js?v=1.1.0"), {
+        context: ctx,
+        apiClient: apiClient || undefined,
+        store,
+        onToast,
+        placeholder: m.resonance
+          ? `${m.resonance.icon} 趁着「${m.resonance.label}」和${m.roleName}说一句…`
+          : `和${m.roleName}聊聊两座城此刻的天色…`,
+      });
     });
-  }
-
-  if (prevQcOpen && qcSlot) {
-    // Preserve active inline composer across background state ticks
   }
   return model;
 }

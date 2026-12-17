@@ -7,7 +7,6 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 from __future__ import annotations
 
 import asyncio
-import logging
 import math
 
 import inspect
@@ -17,7 +16,9 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .. import diagnostics
 from ..coord_transform import haversine_km
+from ..host_calendar import active_occurrence
 from ..living_routine import (
     classify_routine_intent,
     extract_structured_life_signals,
@@ -25,20 +26,20 @@ from ..living_routine import (
     resolve_routine_target,
 )
 from ..presence_fsm import DEFAULT_CO_PRESENT_TTL_MINUTES, is_co_present_expired
+from ..spatial_sessions import release_expired
 from ..sleep_sync import (
     extract_active_episode_lock,
     extract_sleep_state,
+    parse_iso_timestamp,
     format_wake_time_local,
     has_authoritative_host_living_state,
     resolve_authoritative_home_bedroom,
     resolve_authoritative_timezone,
 )
 from ..weather_service import compute_timezone_diff_hours, get_local_time_info
-from ..world_models import DEFAULT_ROLE_ID, PlaceNode, PresenceState, World, utc_now_iso
+from ..world_models import DEFAULT_ROLE_ID, PlaceNode, PresenceState, World, new_id, utc_now_iso
 from .base import MapServiceBase
-from .role_scope import current_scope, role_scoped
-
-logger = logging.getLogger(__name__)
+from .role_scope import role_scoped
 
 
 class PresenceRoutineMixin(MapServiceBase):
@@ -72,51 +73,28 @@ class PresenceRoutineMixin(MapServiceBase):
         ):
             return presence, False
 
-        place_name = current_place.name if current_place is not None else ""
-        cur_act = str(presence.activity or "")
-        scope_key = current_scope()
-        prev_spatial = self._spatial_activities.get(scope_key)
-        prev_chip = str(prev_spatial.get("chip_label") or "") if isinstance(prev_spatial, Mapping) else ""
-        # Clear stale spatial activity entries bound to this role/scope
-        drop_keys = [
-            k
-            for k in list(self._spatial_activities.keys())
-            if k == scope_key or (isinstance(k, tuple) and len(k) >= 2 and k[1] == self.scope_role_key(presence.role_id))
-        ]
-        for k in drop_keys:
-            self._spatial_activities.pop(k, None)
-
-        if (
-            (prev_chip and cur_act == prev_chip)
-            or cur_act.startswith("正在shared_watch")
-            or cur_act.startswith("正在一起")
-            or cur_act.startswith("对弈中")
-        ):
-            next_activity = f"在{place_name}安静休整"[:80] if place_name else "安静待在原地"
-        else:
-            next_activity = presence.activity
-
-        next_state = "staying" if presence.state == "co_present" else presence.state
-        released = replace(
-            presence,
-            state=next_state,
-            presence_mode="observing",
-            co_present=False,
-            co_present_expires_at="",
-            activity=next_activity,
-            updated_at=eff_now.isoformat(timespec="seconds"),
-        )
-        self.storage.upsert_presence(released)
-        self.publish_sse_event(
-            "presence_updated",
-            {
-                "role_id": released.role_id,
-                "world_id": released.world_id,
-                "co_present": False,
-                "reason": "co_present_ttl_expired",
-                "presence": released.to_dict(),
-            },
-        )
+        # A newer heartbeat, world switch or user action wins over an old tick.
+        with self._spatial_lock:
+            with self.storage.transaction() as conn:
+                latest = self.storage.get_presence(presence.role_id)
+                if latest != presence:
+                    return latest or presence, False
+                key = release_expired(conn, presence)
+                legacy = not key and not presence.co_present_expires_at and presence.activity.startswith("正在shared_watch")
+                released = replace(
+                    presence, state="staying" if presence.state == "co_present" else presence.state,
+                    presence_mode="observing", co_present=False, co_present_expires_at="",
+                    activity="安静待在原地" if legacy else presence.activity,
+                    updated_at=eff_now.isoformat(),
+                )
+                self.storage.upsert_presence(released)
+            if key:
+                self._spatial_activities.pop(key, None)
+            self._schedule_broadcast("presence_updated", {
+                "role_id": released.role_id, "world_id": released.world_id,
+                "co_present": False, "reason": "co_present_ttl_expired",
+                "presence": released.to_dict(), "spatial_activity": None, "reality_care": None,
+            })
         return released, True
 
     def _effective_timezone_mode(self) -> str:
@@ -148,7 +126,7 @@ class PresenceRoutineMixin(MapServiceBase):
                 res = fn()
             return dict(res) if isinstance(res, Mapping) else {}
         except Exception as exc:
-            logger.debug("Companion snapshot hook skipped: %s", exc)
+            diagnostics.logger.debug("Companion snapshot hook skipped: %s", type(exc).__name__)
             return {}
 
     def _resolve_sleep_state(
@@ -157,56 +135,38 @@ class PresenceRoutineMixin(MapServiceBase):
         *,
         snapshot: Mapping[str, Any] | None = None,
         now_ts: float | None = None,
+        observe_only: bool = False,
     ) -> dict[str, Any]:
-        """Resolve authoritative sleep state combining live snapshot and real-time pushed sleep lock."""
+        """A projection must never turn its own display into a new host confirmation."""
         rid = str(role_id or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
-        if isinstance(snapshot, Mapping) and snapshot:
-            state = extract_sleep_state(snapshot, now_ts=now_ts)
-            if state["is_sleeping"]:
-                self._active_sleep_by_role[rid] = dict(state)
-                return state
-            pushed_existing = self._active_sleep_by_role.get(rid)
-            is_realtime_push = bool(
-                isinstance(pushed_existing, Mapping)
-                and pushed_existing.get("source") == "push_on_sleep_state_changed"
-            )
-            ase = snapshot.get("active_sleep_execution")
-            explicitly_awake = bool(
-                (isinstance(ase, Mapping) and ase.get("resting") is False)
-                or snapshot.get("is_sleeping") is False
-                or str(snapshot.get("sleep_status") or "").strip().lower() in ("awake", "finished", "ended", "interrupted")
-            )
-            # Clear cached snapshot sleep whenever a newer snapshot is not sleeping;
-            # clear real-time pushed sleep when host explicitly signals awake.
-            if (not is_realtime_push) or explicitly_awake:
-                self._active_sleep_by_role.pop(rid, None)
-                return state
-
-        pushed = self._active_sleep_by_role.get(rid)
-        if isinstance(pushed, Mapping) and pushed.get("is_sleeping"):
-            # Re-verify against now_ts if a planned_wake_at was explicitly recorded and already expired
-            rechecked = extract_sleep_state(
-                {
-                    "active_sleep_execution": {
-                        "resting": True,
-                        "kind": pushed.get("kind") or "sleep",
-                        "started_at": pushed.get("started_at") or "",
-                        "planned_wake_at": pushed.get("planned_wake_at") or "",
-                        "reason": pushed.get("reason") or "pushed_sleep_state",
-                    }
-                },
-                now_ts=now_ts,
-            )
-            if rechecked["is_sleeping"]:
-                return rechecked
-        return {
-            "is_sleeping": False,
-            "source": "",
-            "kind": "",
-            "started_at": "",
-            "planned_wake_at": "",
-            "reason": "",
-        }
+        now = time.time() if now_ts is None else now_ts
+        raw = snapshot or {}
+        state = extract_sleep_state(raw, now_ts=now)
+        cached = self._active_sleep_by_role.get(rid, {})
+        execution = raw.get("active_sleep_execution")
+        clock = raw.get("body_clock")
+        awake = (
+            isinstance(execution, Mapping) and execution.get("resting") is False
+            or isinstance(clock, Mapping) and clock.get("state") == "awake"
+            or raw.get("is_sleeping") is False and raw.get("sleep_confirmed", True) is True
+            or str(raw.get("sleep_status") or "").lower() in ("awake", "finished", "ended", "interrupted")
+        )
+        if state["is_sleeping"] or awake:
+            if not observe_only:
+                if state["is_sleeping"]:
+                    if cached.get("source") != "push_on_sleep_state_changed":
+                        self._active_sleep_by_role[rid] = {**state, "confirmed_at": now}
+                else:
+                    self._active_sleep_by_role.pop(rid, None)
+            return state
+        if not cached:
+            return state
+        wake = parse_iso_timestamp(cached.get("planned_wake_at"))
+        confirmed = cached.get("confirmed_at") or now
+        if now >= (wake or confirmed + 12 * 3600):
+            return {**cached, "is_sleeping": False, "pending": True, "reason": "sleep_sync_pending",
+                    "check_after": now + 60}
+        return dict(cached)
 
     def _resolve_role_display_timezone(
         self,
@@ -277,6 +237,7 @@ class PresenceRoutineMixin(MapServiceBase):
             sleep_info = {
                 "is_sleeping": True,
                 "source": "push_on_sleep_state_changed",
+                "confirmed_at": time.time(),
                 "kind": kind_str,
                 "started_at": started_at,
                 "planned_wake_at": planned_wake_at,
@@ -285,7 +246,7 @@ class PresenceRoutineMixin(MapServiceBase):
             self._active_sleep_by_role[rid] = sleep_info
             home_place, bedroom = resolve_authoritative_home_bedroom(world, indoor_spaces, places)
             target_place = home_place or current_place
-            target_room_id = bedroom.room_id if bedroom is not None else presence.room_id
+            target_room_id = bedroom.room_id if bedroom is not None else None
             room_name = bedroom.name if bedroom is not None else ""
             cached_snap = self._get_companion_snapshot_safe(role_id=rid)
             tz_snap = {
@@ -399,20 +360,16 @@ class PresenceRoutineMixin(MapServiceBase):
         if not comp_snap:
             return {"updated": False, "reason": "no_snapshot"}
 
-        if has_authoritative_host_living_state(comp_snap):
-            try:
-                self.storage.cancel_unfinished_autonomous_legs(world.world_id, rid)
-            except Exception:
-                pass
-
         # Hard sleep invariant first (never overwritten by daytime routine)
         sleep_info = self._resolve_sleep_state(rid, snapshot=comp_snap, now_ts=now_ts)
+        if sleep_info.get("pending"):
+            return {"updated": False, "reason": "sleep_sync_pending"}
         if sleep_info["is_sleeping"]:
             places = self.storage.list_places(world.world_id)
             indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
             home_place, bedroom = resolve_authoritative_home_bedroom(world, indoor_spaces, places)
             target_place = home_place or current_place
-            target_room_id = bedroom.room_id if bedroom is not None else presence.room_id
+            target_room_id = bedroom.room_id if bedroom is not None else None
             if (
                 presence.current_place_id == target_place.place_id
                 and presence.room_id == target_room_id
@@ -471,15 +428,25 @@ class PresenceRoutineMixin(MapServiceBase):
         if not has_authoritative_host_living_state(comp_snap):
             return {"updated": False, "reason": "no_authoritative_host_state"}
 
+        try:
+            leg = active_occurrence(self.storage, world, comp_snap, eff_now)
+        except (ValueError, TypeError, OverflowError):
+            return {"updated": False, "reason": "invalid_or_expired_schedule"}
+        authority = self.journey_receipts.authority(rid)
         places = self.storage.list_places(world.world_id)
         indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
         structured_signals = extract_structured_life_signals(comp_snap)
-        proto_router = self._resolve_routine_prototype_router()
+        proto_router = self._resolve_routine_prototype_router(rid)
         intent = classify_routine_intent(
             comp_snap,
             structured=structured_signals,
             prototype_router=proto_router,
         )
+        if getattr(proto_router, "queried", False) and (
+            not proto_router.allowed() or self.storage.get_presence(rid) != presence
+            or self.living_routine.is_manual_override_active(rid)
+        ):
+            return {"updated": False, "reason": "routine_context_changed"}
         if intent is None or not intent.from_host_live:
             return {"updated": False, "reason": "no_host_live_intent"}
 
@@ -496,6 +463,24 @@ class PresenceRoutineMixin(MapServiceBase):
 
         target_place = target.place
         target_room = target.room
+        if leg:
+            target_place = next((p for p in places if p.place_id == leg["place_id"]), None)
+            if not target_place:
+                return {"updated": False, "reason": "place_missing"}
+            space = next((s for s in indoor_spaces if s.space_id == target_place.indoor_space_id
+                          and s.place_id == target_place.place_id), None)
+            target_room = space.find_room(leg["room_id"]) if space else None
+            if leg["status"] == "departed" or presence.transit:
+                return {"updated": False, "reason": "already_commuting"}
+            if leg["status"] == "arrived" and presence.current_place_id != target_place.place_id:
+                return {"updated": False, "reason": "already_synced"}
+            if target_place.place_id != current_place.place_id and not allow_commute:
+                # On startup only an independently confirmed live position can establish
+                # an arrival. An appointment alone never teleports the role.
+                state = comp_snap.get("role_state")
+                if (not isinstance(state, Mapping) or not state.get("location")
+                        or target.place.place_id != target_place.place_id):
+                    return {"updated": False, "reason": "awaiting_schedule_departure"}
         target_room_id = target_room.room_id if target_room is not None else None
         room_name = target_room.name if target_room is not None else ""
 
@@ -568,6 +553,7 @@ class PresenceRoutineMixin(MapServiceBase):
                     persona_tags=world.tags,
                 )
                 transit = plan.to_transit_dict(eff_now)
+                transit["journey_id"] = new_id("trip")
                 transit["is_autonomous"] = True
                 if target_room_id:
                     transit["target_room_id"] = target_room_id
@@ -588,21 +574,12 @@ class PresenceRoutineMixin(MapServiceBase):
                     current_lng=current_place.lng,
                     updated_at=eff_now.isoformat(timespec="seconds"),
                 )
-                self.storage.upsert_presence(updated_commute)
-                self.living_routine._last_applied_fingerprint[rid] = intent.fingerprint
-                try:
-                    act_cal = comp_snap.get("active_calendar_item")
-                    act_cal_id = str(act_cal.get("id") or "").strip() if isinstance(act_cal, Mapping) else ""
-                    if act_cal_id:
-                        existing_leg = self.storage.get_itinerary_leg(act_cal_id)
-                        if existing_leg is not None and existing_leg.get("status") in ("planned", "departed"):
-                            self.storage.update_itinerary_leg_status(
-                                act_cal_id,
-                                "departed",
-                                extra_fields={"room_id": target_room_id or ""},
-                            )
-                except Exception as exc:
-                    logger.debug("Commute leg status update skipped: %s", exc)
+                with self.storage.transaction():
+                    if self.storage.get_presence(rid) != presence or self.journey_receipts.authority(rid) != authority:
+                        return {"updated": False, "reason": "target_changed"}
+                    self._persist_departure(
+                        world, updated_commute, target_place, leg, scope="private", authority=authority, now_utc=now_utc,
+                    )
                 snap = self._build_snapshot_sync(
                     world=world,
                     presence=updated_commute,
@@ -654,7 +631,7 @@ class PresenceRoutineMixin(MapServiceBase):
             or (presence.activity or "") != activity_label
             or (presence.status_line or "") != status_line
         )
-        if not changed:
+        if not changed and not (leg and leg["status"] == "planned"):
             return {
                 "updated": False,
                 "reason": "already_synced",
@@ -674,23 +651,16 @@ class PresenceRoutineMixin(MapServiceBase):
             current_lng=target_place.lng,
             updated_at=utc_now_iso(),
         )
-        self.storage.upsert_presence(updated)
-        self.living_routine._last_applied_fingerprint[rid] = intent.fingerprint
-
-        # Keep matching active companion_schedule leg marked arrived at this place/room
-        try:
-            act_cal = comp_snap.get("active_calendar_item")
-            act_cal_id = str(act_cal.get("id") or "").strip() if isinstance(act_cal, Mapping) else ""
-            if act_cal_id:
-                existing_leg = self.storage.get_itinerary_leg(act_cal_id)
-                if existing_leg is not None and existing_leg.get("status") in ("planned", "departed", "arrived"):
-                    self.storage.update_itinerary_leg_status(
-                        act_cal_id,
-                        "arrived",
-                        extra_fields={"room_id": target_room_id or ""},
-                    )
-        except Exception:
-            pass
+        with self.storage.transaction():
+            if self.storage.get_presence(rid) != presence or self.journey_receipts.authority(rid) != authority:
+                return {"updated": False, "reason": "target_changed"}
+            if leg and leg["status"] == "planned":
+                self._check_departure_leg(leg, world, eff_now)
+                self.storage.update_itinerary_leg_status(
+                    leg["id"], "arrived", expected="planned",
+                    extra_fields={"room_id": target_room_id or "", "arrived_at": eff_now.isoformat(timespec="seconds")},
+                )
+            self.storage.upsert_presence(updated)
 
         snap = self._build_snapshot_sync(
             world=world,
@@ -774,6 +744,8 @@ class PresenceRoutineMixin(MapServiceBase):
         # (matching push apply_sleep_state_change — supersedes co_present/manual_override!)
         # with status="sleeping" + planned_wake_at, and disable organic_indoor_stroll!
         sleep_info = self._resolve_sleep_state(rid, snapshot=comp_snap, now_ts=now_ts)
+        if sleep_info.get("pending"):
+            return {"checked": True, "moved": False, "reason": "sleep_sync_pending"}
         if sleep_info["is_sleeping"]:
             places, indoor_spaces = await asyncio.to_thread(
                 lambda: (
@@ -783,7 +755,7 @@ class PresenceRoutineMixin(MapServiceBase):
             )
             home_place, bedroom = resolve_authoritative_home_bedroom(world, indoor_spaces, places)
             target_place = home_place or current_place
-            target_room_id = bedroom.room_id if bedroom is not None else presence.room_id
+            target_room_id = bedroom.room_id if bedroom is not None else None
             room_name = bedroom.name if bedroom is not None else ""
             planned_wake_at = str(sleep_info.get("planned_wake_at") or "").strip()
 
@@ -923,9 +895,10 @@ class PresenceRoutineMixin(MapServiceBase):
                 if host_owns_live:
                     # Allow host live role_state.location / active_calendar_item room resolution to run!
                     continue
-                ref_dt = self._parse_iso_utc(aleg.get("updated_at") or aleg.get("planned_arrive_at"))
+                end = self._parse_iso_utc(aleg.get("activity_ends_at"))
+                ref_dt = self._parse_iso_utc(aleg.get("arrived_at") or aleg.get("planned_arrive_at"))
                 dwell_min = max(5, int(aleg.get("dwell_minutes") or 45))
-                if ref_dt is None or eff_now < ref_dt + timedelta(minutes=dwell_min):
+                if (end and eff_now < end) or (not end and (not ref_dt or eff_now < ref_dt + timedelta(minutes=dwell_min))):
                     return {
                         "checked": True,
                         "moved": False,
@@ -934,7 +907,7 @@ class PresenceRoutineMixin(MapServiceBase):
                         "place_id": current_place.place_id,
                     }
         except Exception as exc:
-            logger.debug("Active schedule leg ownership check skipped: %s", exc)
+            diagnostics.logger.debug("Active schedule leg ownership check skipped: %s", type(exc).__name__)
 
         # Merge fresh <pc_meta> room_hint pushed from private_companion if snapshot lacks one
         pushed_entry = self._pushed_room_hints.get(rid)
@@ -955,7 +928,22 @@ class PresenceRoutineMixin(MapServiceBase):
             )
         )
         structured_signals = extract_structured_life_signals(comp_snap)
-        proto_router = self._resolve_routine_prototype_router()
+        proto_router = self._resolve_routine_prototype_router(rid)
+        live_intent = None
+        if (presence.state != "commuting" and not presence.co_present
+                and not self.living_routine.is_manual_override_active(rid)):
+            if proto_router is None:
+                live_intent = classify_routine_intent(comp_snap, structured=structured_signals)
+            else:
+                live_intent = await asyncio.to_thread(
+                    classify_routine_intent, comp_snap, structured=structured_signals,
+                    prototype_router=proto_router,
+                )
+                if getattr(proto_router, "queried", False) and (
+                    not proto_router.allowed()
+                    or await asyncio.to_thread(self.storage.get_presence, rid) != presence
+                ):
+                    return {"checked": True, "moved": False, "reason": "routine_context_changed"}
         decision = self.living_routine.evaluate(
             role_id=rid,
             snapshot=comp_snap,
@@ -966,8 +954,8 @@ class PresenceRoutineMixin(MapServiceBase):
             current_place=current_place,
             current_room_id=presence.room_id,
             structured=structured_signals,
-            prototype_router=proto_router,
-        )
+            prepared_intent=live_intent,
+        ) if live_intent else None
         if decision is None:
             # If already in the exact target place & room, still refresh stale generic activity/status_line
             # from authoritative host active_calendar_item / role_state.busy!
@@ -977,11 +965,6 @@ class PresenceRoutineMixin(MapServiceBase):
                 and not presence.co_present
                 and not self.living_routine.is_manual_override_active(rid)
             ):
-                live_intent = classify_routine_intent(
-                    comp_snap,
-                    structured=structured_signals,
-                    prototype_router=proto_router,
-                )
                 if live_intent is not None and live_intent.from_host_live:
                     next_act = (live_intent.label or presence.activity)[:80]
                     next_line = (live_intent.status_line or presence.status_line)[:160]
@@ -1167,7 +1150,15 @@ class PresenceRoutineMixin(MapServiceBase):
             transit=None,
             updated_at=utc_now_iso(),
         )
-        await asyncio.to_thread(self.storage.upsert_presence, updated)
+        def commit_indoor():
+            with self.storage.transaction():
+                if self.storage.get_presence(rid) != presence or self.living_routine.is_manual_override_active(rid):
+                    return False
+                self.storage.upsert_presence(updated)
+                return True
+
+        if not await asyncio.to_thread(commit_indoor):
+            return {"checked": True, "moved": False, "reason": "presence_changed"}
         snapshot = await self._build_snapshot_async(
             world=world,
             presence=updated,

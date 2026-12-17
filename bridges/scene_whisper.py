@@ -11,16 +11,15 @@ with zero map-specific code or ``together`` coupling.
 from __future__ import annotations
 
 import inspect
-import logging
 from collections.abc import Callable, Mapping
 from typing import Any
 
-try:
-    from .peer_probe import probe_callable, settle_awaitable
-except ImportError:
-    from bridges.peer_probe import probe_callable, settle_awaitable
+from . import diagnostics
 
-logger = logging.getLogger(__name__)
+try:
+    from .peer_probe import settle_awaitable
+except ImportError:
+    from bridges.peer_probe import settle_awaitable
 
 WHISPER_LLM_TIMEOUT_SECONDS = 90.0
 
@@ -204,6 +203,7 @@ class MapSceneWhisperRouter:
             "scene_hint": scene_hint,
             "scope": scope,
             "sync_to_chat": sync_to_chat,
+            "request_id": _clean(raw.get("request_id"), 128),
             "role_id": role_id,
             "extra": extra,
         }
@@ -217,8 +217,8 @@ class MapSceneWhisperRouter:
             if inspect.isawaitable(res):
                 res = await settle_awaitable(res, timeout=WHISPER_LLM_TIMEOUT_SECONDS)
         except Exception as exc:
-            logger.debug("CEP v1 companion_whisper call failed: %s", exc)
-            return None
+            diagnostics.logger.debug("CEP v1 companion_whisper call failed: %s", type(exc).__name__)
+            return {"ok": False, "error": "delivery_unknown"}
 
         if isinstance(res, Mapping):
             if res.get("ok") is False:
@@ -226,13 +226,19 @@ class MapSceneWhisperRouter:
             reply = _clean(res.get("reply") or res.get("text"), 800)
             if not reply:
                 return None
-            synced = bool(res.get("synced_to_chat", res.get("synced_to_qq", sync_to_chat))) and not is_group
+            synced = sync_to_chat and not is_group and (res.get("delivered") is True or res.get("synced_to_qq") is True)
+            recorded = not is_group and (res.get("history_recorded") is True or res.get("synced_to_chat") is True)
             return {
                 "ok": True,
                 "reply": reply,
                 "mood": _clean(res.get("mood"), 40),
                 "synced_to_qq": synced,
-                "synced_to_chat": synced,
+                "synced_to_chat": recorded,
+                "history_recorded": recorded,
+                "delivered": synced,
+                "delivery_status": "delivered" if synced else (
+                    "failed" if res.get("delivery_status") == "failed" else "unknown"
+                ) if sync_to_chat else "not_requested",
                 "source": "cep_companion_whisper",
             }
         if isinstance(res, str) and res.strip():
@@ -240,8 +246,8 @@ class MapSceneWhisperRouter:
                 "ok": True,
                 "reply": res.strip()[:800],
                 "mood": "",
-                "synced_to_qq": bool(sync_to_chat and not is_group),
-                "synced_to_chat": bool(sync_to_chat and not is_group),
+                "synced_to_qq": False,
+                "synced_to_chat": False,
                 "source": "cep_companion_whisper",
             }
         return None

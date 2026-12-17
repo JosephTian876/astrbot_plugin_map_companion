@@ -1,43 +1,23 @@
-"""Safe Character Avatar Manager & Auto-Sync Bridge for ``astrbot_plugin_map_companion``.
-
-Strictly lives in ``bridges/`` (outside ``core/``) so ``core/`` remains 100%
-free of host/sibling plugin coupling.
-
-Precedence order:
-1. ``character_avatar_mode == "custom"`` -> user's uploaded local avatar first,
-   then configured ``character_avatar_url`` (validated ``http://`` / ``https://``).
-2. ``character_avatar_mode == "auto_sync"`` (default) -> auto-synced avatar from
-   ``astrbot_plugin_private_companion`` in strict priority:
-   (a) ``role.profile.avatar_data_url`` (陪伴小屋 → 自我 → 角色档案头像 — FIRST priority!),
-   (b) companion ``panel_brand_icon`` / native ``together`` cached Bot avatar,
-   (c) ``reference_assets`` portrait ONLY as last fallback!
-3. Graceful fallback -> ``source = "monogram"`` (frontend renders stylized monogram).
-"""
+"""Private user pictures and role-scoped, authorized character avatars."""
 
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 import hashlib
 import inspect
-import io
 import ipaddress
-import json
-import logging
 import re
-import sqlite3
 import time
+import threading
+from dataclasses import dataclass
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
-try:
-    from PIL import Image, ImageOps
-except Exception:  # pragma: no cover - optional thumbnail resize
-    Image = None  # type: ignore[assignment]
-    ImageOps = None  # type: ignore[assignment]
+from . import diagnostics
+
+from .avatar_store import ImageStore, decode_upload
+from .extension_window import ExtensionWindow
 
 try:
     from ..core.map_service import MapCompanionService
@@ -45,32 +25,26 @@ try:
         get_configured_proxy,
         http_get_bytes,
         normalize_bypass_domains,
+        validate_public_http_url,
     )
-    from ..core.world_models import DEFAULT_ROLE_ID, DEFAULT_ROLE_NAME, utc_now_iso
+    from ..core.world_models import DEFAULT_ROLE_NAME
 except ImportError:
     from core.map_service import MapCompanionService
     from core.proxy_config import (
         get_configured_proxy,
         http_get_bytes,
         normalize_bypass_domains,
+        validate_public_http_url,
     )
-    from core.world_models import DEFAULT_ROLE_ID, DEFAULT_ROLE_NAME, utc_now_iso
+    from core.world_models import DEFAULT_ROLE_NAME
 
 from .companion_bridge import discover_private_companion_api
-
-logger = logging.getLogger(__name__)
 
 MAX_AVATAR_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MiB strict cap (character avatar)
 MAX_USER_AVATAR_UPLOAD_BYTES = 4 * 1024 * 1024  # 4 MiB strict cap (user avatar)
 USER_AVATAR_CACHE_TTL_SECONDS = 3600.0  # 1 hour TTL for cached QQ avatar
 _SAFE_ROLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
 _QQ_DIGITS_RE = re.compile(r"^[1-9][0-9]{4,14}$")
-_DATA_URL_RE = re.compile(r"^data:([^;,]+);base64,(.+)$", re.DOTALL | re.IGNORECASE)
-_IMAGE_EXTS: tuple[tuple[str, str], ...] = (
-    ("png", "image/png"),
-    ("jpg", "image/jpeg"),
-    ("webp", "image/webp"),
-)
 USER_INITIALS_SVG: bytes = (
     b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">'
     b'<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
@@ -120,10 +94,14 @@ def validate_custom_avatar_url(raw: str | None) -> str:
     text = str(raw).strip()
     if not text:
         return ""
-    if len(text) > 1024 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+    if len(text) > 1024 or any(
+        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text
+    ):
         raise ValueError("自定义头像链接格式无效：不能包含空格或控制字符。")
     parsed = urlparse(text)
-    if (parsed.scheme or "").lower() not in ("http", "https") or not (parsed.hostname or "").strip():
+    if (parsed.scheme or "").lower() not in ("http", "https") or not (
+        parsed.hostname or ""
+    ).strip():
         raise ValueError("自定义头像链接仅支持 http:// 或 https:// 地址。")
     return text
 
@@ -133,31 +111,72 @@ def sanitize_role_slug(role_id: str | None) -> str:
     raw = str(role_id or "default").strip()
     if _SAFE_ROLE_RE.fullmatch(raw):
         return raw
-    return "role_" + hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    return (
+        "role_" + hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    )
 
 
-def _make_inline_thumbnail(data: bytes, mime_type: str, *, max_dim: int = 384) -> tuple[bytes, str]:
-    """Downscale very large avatars for fast iframe bridge data URLs while keeping crisp retina quality."""
-    if len(data) <= 220 * 1024 or Image is None:
-        return data, mime_type
-    try:
-        with Image.open(io.BytesIO(data)) as img:
-            if ImageOps is not None:
-                img = ImageOps.exif_transpose(img)
-            img.thumbnail((max_dim, max_dim))
-            out = io.BytesIO()
-            has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
-            if has_alpha:
-                img.convert("RGBA").save(out, format="PNG", optimize=True)
-                return out.getvalue(), "image/png"
-            img.convert("RGB").save(out, format="JPEG", quality=86, optimize=True)
-            return out.getvalue(), "image/jpeg"
-    except Exception:
-        return data, mime_type
+def _role_id(service, role_id: str | None) -> str:
+    # Looking up a picture must never register an alias, create a world or settle a trip.
+    rid = (
+        str(role_id or "").strip()
+        or service._scoped_role_id()
+        or service._primary_role_id()
+    )
+    if not service.storage.get_presence(rid):
+        rid = service._role_aliases().get(rid, rid)
+    return rid
+
+
+def _binding(service, rid, world_id="", client_scope=None):
+    current = service.client_scope(rid)
+    if client_scope is not None and current != client_scope:
+        raise ValueError("授权窗口已变化，请刷新后重试。")
+    if world_id:
+        presence = service.storage.get_presence(rid)
+        if not presence or presence.world_id != world_id:
+            raise ValueError("世界已切换，请刷新后重试。")
+    return current
+
+
+def _source_key(store, grant) -> str:
+    return store.digest(
+        *(
+            grant.get(k)
+            for k in (
+                "platform",
+                "owner_bot_id",
+                "account_id",
+                "role_id",
+                "user_id",
+                "window_id",
+                "authorization_version",
+            )
+        )
+    )
+
+
+async def _download(service, fetch, url, limit):
+    clean = validate_safe_public_avatar_url(url)
+    if not clean:
+        return None
+    if fetch is http_get_bytes:
+        await asyncio.to_thread(validate_public_http_url, clean)
+    status, data, _ = await fetch(
+        clean,
+        proxy_url=get_configured_proxy(service.config),
+        bypass_domains=normalize_bypass_domains(
+            service.config.get("proxy_bypass_domains"), fallback_default=False
+        ),
+        timeout_seconds=6.0,
+        max_bytes=limit,
+        allow_allowlisted_redirects=False,
+    )
+    return data if status == 200 else None
 
 
 class CharacterAvatarBridge:
-    """Manages custom uploads, custom URLs, and safe auto-sync from ``private_companion``."""
+    """Only a live, authorized public identity can supply a synchronized avatar."""
 
     def __init__(
         self,
@@ -169,117 +188,51 @@ class CharacterAvatarBridge:
         self.service = service
         self._host_api_fn = host_api_fn or discover_private_companion_api
         self._companion_connected_fn = companion_connected_fn or (lambda: False)
-        self.avatars_dir = (self.service.data_dir / "avatars").resolve()
-        self.avatars_dir.mkdir(parents=True, exist_ok=True)
-        self._inline_cache: dict[str, tuple[str, str]] = {}  # etag -> (mime, data_url)
-
-    def _safe_avatar_path(self, name: str) -> Path:
-        if ".." in name or "/" in name or "\\" in name or "\x00" in name:
-            raise ValueError("非法头像文件路径")
-        candidate = (self.avatars_dir / name).resolve()
-        candidate.relative_to(self.avatars_dir)
-        return candidate
-
-    def _active_role(self, role_id: str | None = None, role_name: str | None = None) -> tuple[str, str]:
-        try:
-            rid, world, _, _ = self.service.resolve_active_context(role_id=role_id)
-            return rid, (role_name or world.role_name or str(self.service.config.get("default_role_name") or DEFAULT_ROLE_NAME))
-        except Exception:
-            rid = str(role_id or self.service.config.get("default_role_id") or DEFAULT_ROLE_ID)
-            rname = str(role_name or self.service.config.get("default_role_name") or DEFAULT_ROLE_NAME)
-            return rid, rname
-
-    def _find_stored_file(self, prefix: str, role_id: str) -> tuple[Path, str] | None:
-        slug = sanitize_role_slug(role_id)
-        for ext, mime in _IMAGE_EXTS:
-            path = self._safe_avatar_path(f"{prefix}_{slug}.{ext}")
-            if path.is_file():
-                return path, mime
-        return None
-
-    def _write_stored_file(
-        self,
-        prefix: str,
-        role_id: str,
-        data: bytes,
-        *,
-        source_detail: str = "",
-    ) -> dict[str, Any]:
-        if not data or len(data) > MAX_AVATAR_UPLOAD_BYTES:
-            raise ValueError(
-                f"头像文件为空或超过 {MAX_AVATAR_UPLOAD_BYTES // (1024 * 1024)} MB 大小上限。"
-            )
-        detected = detect_avatar_image_format(data)
-        if detected is None:
-            raise ValueError("仅支持 PNG、JPEG 或 WebP 格式的图片文件（已校验文件头魔数）。")
-        mime_type, ext = detected
-        slug = sanitize_role_slug(role_id)
-
-        # Clean old extensions for the same prefix/role
-        for old_ext, _ in _IMAGE_EXTS:
-            old_path = self._safe_avatar_path(f"{prefix}_{slug}.{old_ext}")
-            if old_ext != ext and old_path.exists():
-                try:
-                    old_path.unlink()
-                except OSError:
-                    pass
-
-        target = self._safe_avatar_path(f"{prefix}_{slug}.{ext}")
-        tmp = self._safe_avatar_path(f"{prefix}_{slug}.{ext}.tmp")
-        tmp.write_bytes(data)
-        tmp.replace(target)
-
-        etag = hashlib.sha256(data).hexdigest()[:16]
-        meta_path = self._safe_avatar_path(f"{prefix}_{slug}.meta.json")
-        meta = {
-            "etag": etag,
-            "mime_type": mime_type,
-            "size_bytes": len(data),
-            "source_detail": source_detail,
-            "updated_at": utc_now_iso(),
-        }
-        meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-        self._inline_cache.pop(etag, None)
-        return meta
-
-    def _read_file_and_etag(self, path: Path, fallback_mime: str) -> tuple[bytes, str, str] | None:
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            return None
-        if not raw or len(raw) > MAX_AVATAR_UPLOAD_BYTES:
-            return None
-        detected = detect_avatar_image_format(raw)
-        if detected is None:
-            return None
-        mime_type = detected[0] or fallback_mime
-        etag = hashlib.sha256(raw).hexdigest()[:16]
-        return raw, mime_type, etag
+        self.store = ImageStore(service, limit=MAX_AVATAR_UPLOAD_BYTES, size=384)
+        self.avatars_dir = self.store.root
+        self._lock = threading.RLock()
+        self._generation = {}
 
     def _avatar_mode(self) -> str:
-        raw = str(self.service.config.get("character_avatar_mode") or "auto_sync").strip().lower()
+        raw = (
+            str(self.service.config.get("character_avatar_mode") or "").strip().lower()
+        )
         return "custom" if raw == "custom" else "auto_sync"
 
     def _custom_url(self) -> str:
-        raw = str(self.service.config.get("character_avatar_url") or "").strip()
         try:
-            return validate_custom_avatar_url(raw)
+            return validate_custom_avatar_url(
+                self.service.config.get("character_avatar_url")
+            )
         except ValueError:
             return ""
 
-    def _to_data_url(self, raw: bytes, mime_type: str, etag: str) -> str:
-        cached = self._inline_cache.get(etag)
-        if cached is not None:
-            return cached[1]
-        thumb_bytes, thumb_mime = _make_inline_thumbnail(raw, mime_type)
-        b64 = base64.b64encode(thumb_bytes).decode("ascii")
-        data_url = f"data:{thumb_mime};base64,{b64}"
-        if len(self._inline_cache) > 16:
-            self._inline_cache.clear()
-        self._inline_cache[etag] = (thumb_mime, data_url)
-        return data_url
+    def _grant(self, rid, api):
+        if not isinstance(api, ExtensionWindow) or not self.service.config.get(
+            "enable_companion_bridge", True
+        ):
+            return None
+        grant = api.target(role_id=rid)
+        if (
+            grant.get("ok")
+            and grant.get("map_role_id") == rid
+            and "role_identity.read" in grant["capabilities"]
+        ):
+            return grant
+        return None
 
-    # ------------------------------------------------- Read & Resolve Chain
+    def _read(self, rid: str, mode: str):
+        slot = self.store.digest("character", rid)
+        if mode == "custom":
+            scope = self.service.client_scope(rid)
+            key = self.store.digest(slot, scope)
+            legacy = "" if scope else "custom_" + sanitize_role_slug(rid)
+            return self.store.read("custom-" + key, owner=key, legacy=legacy)
+        grant = self._grant(rid, self._host_api_fn())
+        if grant is None:
+            return None, {}
+        return self.store.read("synced-" + slot, owner=_source_key(self.store, grant))
+
     def get_avatar_info(
         self,
         *,
@@ -287,100 +240,90 @@ class CharacterAvatarBridge:
         role_name: str | None = None,
         include_data_url: bool = False,
     ) -> dict[str, Any]:
-        """Resolve current character avatar metadata following the strict precedence chain."""
-        rid, rname = self._active_role(role_id, role_name)
+        rid = _role_id(self.service, role_id)
+        if not role_name:
+            presence = self.service.storage.get_presence(rid)
+            world = (
+                self.service.storage.get_world(presence.world_id) if presence else None
+            )
+            role_name = world.role_name if world and world.role_id == rid else ""
+        scope = self.service.client_scope(rid)
         mode = self._avatar_mode()
-        custom_url = self._custom_url()
-        custom_file = self._find_stored_file("custom", rid)
-        synced_file = self._find_stored_file("synced", rid)
-
-        info: dict[str, Any] = {
+        url = self._custom_url()
+        image, meta = self._read(rid, mode)
+        info = {
             "role_id": rid,
-            "role_name": rname,
+            "client_scope": scope,
+            "role_name": role_name
+            or str(self.service.config.get("default_role_name") or DEFAULT_ROLE_NAME),
             "mode": mode,
+            "mode_scope": "global",
             "source": "monogram",
             "has_image": False,
             "etag": "",
             "mime_type": "",
             "image_url": "",
-            "custom_url": custom_url,
-            "custom_upload_exists": custom_file is not None,
-            "synced_available": synced_file is not None,
+            "source_version": "",
+            "custom_url": url,
             "companion_connected": bool(self._companion_connected_fn()),
+            "custom_upload_exists": bool(image)
+            if mode == "custom"
+            else bool(self._read(rid, "custom")[0]),
+            "synced_available": bool(image)
+            if mode == "auto_sync"
+            else bool(self._read(rid, "auto_sync")[0]),
         }
         if include_data_url:
-            info["data_url"] = ""
-
-        # Precedence 1: custom mode -> uploaded local file, then validated custom URL
-        if mode == "custom":
-            if custom_file is not None:
-                loaded = self._read_file_and_etag(custom_file[0], custom_file[1])
-                if loaded is not None:
-                    raw, mime, etag = loaded
-                    info.update(
-                        source="custom_upload",
-                        has_image=True,
-                        etag=etag,
-                        mime_type=mime,
-                        image_url=f"./api/avatar/character?v={etag}",
-                    )
-                    if include_data_url:
-                        info["data_url"] = self._to_data_url(raw, mime, etag)
-                    return info
-            if custom_url:
-                etag = hashlib.sha256(custom_url.encode("utf-8")).hexdigest()[:16]
-                info.update(
-                    source="custom_url",
-                    has_image=True,
-                    etag=etag,
-                    mime_type="",
-                    image_url=custom_url,
-                )
-                return info
-            return info
-
-        # Precedence 2: auto_sync mode (default) -> synced avatar from private_companion
-        if synced_file is not None:
-            loaded = self._read_file_and_etag(synced_file[0], synced_file[1])
-            if loaded is not None:
-                raw, mime, etag = loaded
-                source_detail = ""
-                try:
-                    meta_path = self._safe_avatar_path(f"synced_{sanitize_role_slug(rid)}.meta.json")
-                    if meta_path.is_file():
-                        meta_doc = json.loads(meta_path.read_text(encoding="utf-8"))
-                        source_detail = str(meta_doc.get("source_detail") or "")
-                except Exception:
-                    source_detail = ""
-                info.update(
-                    source="companion_sync",
-                    source_detail=source_detail,
-                    has_image=True,
-                    etag=etag,
-                    mime_type=mime,
-                    image_url=f"./api/avatar/character?v={etag}",
-                )
-                if include_data_url:
-                    info["data_url"] = self._to_data_url(raw, mime, etag)
-                return info
-
-        # Precedence 3: graceful stylized monogram fallback
+            info["data_url"] = image.inline() if image else ""
+        if image:
+            info.update(
+                source="custom_upload" if mode == "custom" else "companion_sync",
+                source_detail="本地上传"
+                if mode == "custom"
+                else "陪伴小屋公开角色档案",
+                has_image=True,
+                etag=image.etag,
+                mime_type=image.mime,
+                source_version=meta.get("source_version")
+                or self.store.digest(rid, mode, image.etag),
+                image_url="./api/avatar/character?"
+                + urlencode({"role_id": rid, "v": image.etag}),
+            )
+        elif mode == "custom" and url:
+            info.update(
+                source="custom_url",
+                has_image=True,
+                image_url=url,
+                etag=hashlib.sha256(url.encode()).hexdigest()[:16],
+                source_version=self.store.digest(rid, url),
+            )
         return info
 
-    def get_avatar_bytes(self, *, role_id: str | None = None) -> tuple[bytes, str, str] | None:
-        """Return ``(bytes, mime_type, etag)`` for the currently active local avatar, or None."""
-        rid, _ = self._active_role(role_id)
-        mode = self._avatar_mode()
-        target_file = (
-            self._find_stored_file("custom", rid)
-            if mode == "custom"
-            else self._find_stored_file("synced", rid)
+    def get_avatar_bytes(
+        self, *, role_id: str | None = None
+    ) -> tuple[bytes, str, str] | None:
+        rid = _role_id(self.service, role_id)
+        scope = self.service.client_scope(rid)
+        image, _ = self._read(rid, self._avatar_mode())
+        return (
+            image.binary()
+            if image and scope == self.service.client_scope(rid)
+            else None
         )
-        if target_file is None:
-            return None
-        return self._read_file_and_etag(target_file[0], target_file[1])
 
-    # ------------------------------------------------------- Custom Upload
+    def _notify(self, info):
+        self.service.publish_sse_event(
+            "avatar_updated",
+            {
+                "target": "character",
+                "role_id": info["role_id"],
+                "mode": info["mode"],
+                "etag": info["etag"],
+                "has_image": info["has_image"],
+                "sync_required": True,
+            },
+        )
+
     def save_uploaded_avatar(
         self,
         *,
@@ -390,454 +333,193 @@ class CharacterAvatarBridge:
         filename: str | None = None,
         role_id: str | None = None,
         switch_to_custom: bool = True,
+        world_id: str = "",
+        client_scope: str | None = None,
     ) -> dict[str, Any]:
-        """Validate and save a user-uploaded avatar (PNG/JPEG/WebP, <= 5 MB, 0 path traversal)."""
+        rid = _role_id(self.service, role_id)
+        scope = _binding(self.service, rid, world_id, client_scope)
         validate_avatar_filename(filename)
-        payload = raw_bytes
-        if payload is None:
-            raw_b64 = ""
-            if data_url:
-                m = _DATA_URL_RE.match(str(data_url).strip())
-                if not m:
-                    raise ValueError("上传图片数据格式无效，请重新选择 PNG / JPEG / WebP 图片。")
-                raw_b64 = m.group(2)
-            elif base64_str:
-                raw_b64 = str(base64_str).strip()
-            if not raw_b64:
-                raise ValueError("未收到图片内容，请选择一张本地图片后重试。")
-            # Guard memory BEFORE decoding base64
-            max_b64_len = ((MAX_AVATAR_UPLOAD_BYTES + 2) // 3) * 4 + 1024
-            if len(raw_b64) > max_b64_len:
-                raise ValueError("头像图片超过 5 MB 大小上限，请压缩后再上传。")
-            try:
-                payload = base64.b64decode(raw_b64, validate=True)
-            except (binascii.Error, ValueError) as exc:
-                raise ValueError("图片 Base64 编码无效，请重新选择图片。") from exc
+        payload = decode_upload(raw_bytes, base64_str, data_url, limit=self.store.limit)
+        with self._lock:
+            image = self.store.render(payload)
+            key = self.store.digest(self.store.digest("character", rid), scope)
+            clean = self.store.commit(
+                "custom-" + key,
+                image,
+                owner=key,
+                check=lambda: _binding(self.service, rid, world_id, scope) == scope,
+                mode=("character_avatar_mode", "custom") if switch_to_custom else None,
+            )
+            self._generation.pop(rid, None)
+            info = self.get_avatar_info(role_id=rid, include_data_url=True)
+            if info["mode"] == "custom":
+                if info["etag"] != image.etag:
+                    raise ValueError("角色头像已变化，请刷新后重试。")
+                self._notify(info)
+            return {
+                "ok": True,
+                "avatar": info,
+                "config": self.service._public_config(),
+                "cleanup_pending": not clean,
+                "message": "已保存角色头像并切换全局头像模式。"
+                if switch_to_custom
+                else "已保存角色头像，保持当前模式。",
+            }
 
-        rid, rname = self._active_role(role_id)
-        self._write_stored_file("custom", rid, payload, source_detail="user_upload")
-
-        if switch_to_custom:
-            self.service.config["character_avatar_mode"] = "custom"
-            self.service.storage.save_setting("character_avatar_mode", "custom")
-
-        info = self.get_avatar_info(role_id=rid, role_name=rname, include_data_url=True)
-        self.service.publish_sse_event(
-            "avatar_updated",
-            {
-                "target": "character",
-                "role_id": rid,
-                "mode": info.get("mode", "custom"),
-                "etag": info.get("etag", ""),
-                "has_image": bool(info.get("has_image")),
-                "avatar": {k: v for k, v in info.items() if k != "data_url"},
-            },
-        )
-        return {
-            "ok": True,
-            "avatar": info,
-            "config": self.service._public_config(),
-            "message": "自定义角色头像已保存并生效。",
-        }
-
-    # --------------------------------- Auto-Sync from private_companion V2
     async def sync_from_companion(
         self,
         *,
         role_id: str | None = None,
         host_api: Any | None = None,
         switch_to_auto_sync: bool = False,
+        world_id: str = "",
+        client_scope: str | None = None,
     ) -> dict[str, Any]:
-        """Pull and cache the character avatar from ``astrbot_plugin_private_companion``."""
-        rid, rname = self._active_role(role_id)
-        if switch_to_auto_sync:
-            self.service.config["character_avatar_mode"] = "auto_sync"
-            self.service.storage.save_setting("character_avatar_mode", "auto_sync")
-
         api = host_api or self._host_api_fn()
-        if api is None:
-            info = self.get_avatar_info(role_id=rid, role_name=rname, include_data_url=True)
+        rid = await asyncio.to_thread(_role_id, self.service, role_id)
+        scope = await asyncio.to_thread(
+            _binding, self.service, rid, world_id, client_scope
+        )
+        nonce = object()
+
+        def begin():
+            grant = self._grant(rid, api)
+            if not grant:
+                return None
+            with self._lock:
+                self._generation[rid] = nonce
+                return (
+                    grant,
+                    self._avatar_mode(),
+                    self.service.storage.get_setting("settings_revision", 0),
+                )
+
+        def failed(reason):
             return {
                 "ok": False,
                 "synced": False,
-                "avatar": info,
+                "reason": reason,
+                "avatar": self.get_avatar_info(role_id=rid, include_data_url=True),
                 "config": self.service._public_config(),
-                "message": "尚未检测到运行中的「我会永远陪着你 V2」插件，当前保持默认首字徽章或本地缓存。",
+                "message": "未获得当前角色的公开头像，已保持原有选择。",
             }
 
-        extracted = await self._extract_avatar_from_host(api, role_id=rid)
-        if extracted is None:
-            info = self.get_avatar_info(role_id=rid, role_name=rname, include_data_url=True)
-            return {
-                "ok": False,
-                "synced": False,
-                "avatar": info,
-                "config": self.service._public_config(),
-                "message": "已连接陪伴插件，但尚未检测到可用的角色参考图或 Bot 头像（可先在陪伴小屋上传形象参考图，或在此上传自定义头像）。",
-            }
+        start = await asyncio.to_thread(begin)
+        if not start:
+            return await asyncio.to_thread(failed, "identity_unavailable")
+        grant, original_mode, revision = start
+        owner = _source_key(self.store, grant)
 
-        raw_bytes, source_detail = extracted
-        self._write_stored_file("synced", rid, raw_bytes, source_detail=source_detail)
-        info = self.get_avatar_info(role_id=rid, role_name=rname, include_data_url=True)
-        self.service.publish_sse_event(
-            "avatar_updated",
-            {
-                "target": "character",
-                "role_id": rid,
-                "mode": info.get("mode", "auto_sync"),
-                "etag": info.get("etag", ""),
-                "has_image": bool(info.get("has_image")),
-                "avatar": {k: v for k, v in info.items() if k != "data_url"},
-            },
-        )
-        return {
-            "ok": True,
-            "synced": True,
-            "source_detail": source_detail,
-            "avatar": info,
-            "config": self.service._public_config(),
-            "message": f"已从陪伴插件同步最新角色头像（{source_detail}）。",
-        }
-
-    async def _extract_avatar_from_host(self, api: Any, *, role_id: str) -> tuple[bytes, str] | None:
-        """Safely probe ``private_companion`` for character avatar bytes in strict priority:
-
-        1. ``role.profile.avatar_data_url`` (陪伴小屋 → 自我 → 角色档案头像 — FIRST priority!)
-        2. Companion ``panel_brand_icon`` / native ``together`` cached Bot avatar
-        3. ``reference_assets`` portrait ONLY as last fallback!
-        """
-        # 0. Explicit helper method if host API exposes one
-        for method_name in ("get_character_avatar", "get_role_avatar"):
-            fn = getattr(api, method_name, None)
-            if callable(fn):
-                try:
-                    res = fn(role_id=role_id)
-                    if inspect.isawaitable(res):
-                        res = await res
-                    parsed = self._coerce_avatar_payload(res)
-                    if parsed is not None:
-                        return parsed, "陪伴插件角色接口"
-                except TypeError:
-                    try:
-                        res = fn()
-                        if inspect.isawaitable(res):
-                            res = await res
-                        parsed = self._coerce_avatar_payload(res)
-                        if parsed is not None:
-                            return parsed, "陪伴插件角色接口"
-                    except Exception:
-                        pass
-                except Exception as exc:
-                    logger.debug("Host avatar method %s skipped: %s", method_name, exc)
-
-        controller = getattr(api, "controller", None)
-        if controller is None:
-            return None
-
-        # 1. FIRST PRIORITY: 陪伴小屋「自我 → 角色档案」真实头像 (role.profile.avatar_data_url)
-        try:
-            profile_bytes = await asyncio.to_thread(
-                self._read_v2_role_profile_avatar_sync, controller, role_id
+        def current():
+            return (
+                self._generation.get(rid) is nonce
+                and self._avatar_mode() == original_mode
+                and _binding(self.service, rid, world_id, scope) == scope
+                and self.service.storage.get_setting("settings_revision", 0) == revision
+                and self._host_api_fn() is api
+                and self._grant(rid, api) == grant
             )
-        except Exception:
-            profile_bytes = self._read_v2_role_profile_avatar_sync(controller, role_id)
-        if profile_bytes is not None:
-            return profile_bytes, "陪伴小屋角色档案头像"
 
-        # 2a. SECOND PRIORITY: Companion panel_brand_icon (if customized)
+        def save(raw, removed, version):
+            image = self.store.render(raw) if raw and not removed else None
+            if not image and not removed:
+                return failed("avatar_unavailable")
+            slot = "synced-" + self.store.digest("character", rid)
+            with self._lock:
+                clean = self.store.commit(
+                    slot,
+                    image,
+                    owner=owner,
+                    check=current,
+                    mode=("character_avatar_mode", "auto_sync")
+                    if switch_to_auto_sync and image
+                    else None,
+                    source_version=self.store.digest(
+                        owner, version, image.etag if image else ""
+                    ),
+                )
+                info = self.get_avatar_info(role_id=rid, include_data_url=True)
+                if info["mode"] == "auto_sync":
+                    if info["etag"] != (image.etag if image else ""):
+                        return failed("identity_changed")
+                    self._notify(info)
+                if removed:
+                    return {
+                        **failed("avatar_removed"),
+                        "removed": True,
+                        "cleanup_pending": not clean,
+                    }
+                return {
+                    "ok": True,
+                    "synced": True,
+                    "source_detail": "陪伴小屋公开角色档案",
+                    "avatar": info,
+                    "cleanup_pending": not clean,
+                    "config": self.service._public_config(),
+                    "message": "已同步当前角色公开头像。"
+                    if info["mode"] == "auto_sync"
+                    else "已同步角色头像，当前仍使用自定义图。",
+                }
+
         try:
-            brand_bytes = await asyncio.to_thread(self._read_companion_brand_icon_sync, controller)
-        except Exception:
-            brand_bytes = None
-        if brand_bytes is not None:
-            return brand_bytes, "陪伴小屋面板图标"
-
-        # 2b. SECOND PRIORITY: Native ``together`` extension cached/resolved Bot avatar
-        together_bytes = await self._read_together_avatar(controller)
-        if together_bytes is not None:
-            return together_bytes, "陪伴插件 Bot 头像"
-
-        # 3. LAST FALLBACK: V2 SQLite reference_assets portrait
-        try:
-            ref_bytes = await asyncio.to_thread(self._read_v2_reference_portrait_sync, controller)
-        except Exception:
-            ref_bytes = self._read_v2_reference_portrait_sync(controller)
-        if ref_bytes is not None:
-            return ref_bytes, "陪伴小屋形象参考图"
-
-        return None
-
-    @staticmethod
-    def _decode_avatar_data_url(raw_val: Any) -> bytes | None:
-        if not isinstance(raw_val, str):
-            return None
-        text = raw_val.strip()
-        if not text:
-            return None
-        # Unwrap JSON-encoded string if value_json was stored as '"data:image/..."'
-        if text.startswith('"') and text.endswith('"'):
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, str):
-                    text = parsed.strip()
-            except Exception:
-                pass
-        m = _DATA_URL_RE.match(text)
-        if not m:
-            return None
-        try:
-            raw = base64.b64decode(m.group(2), validate=True)
-        except Exception:
-            return None
-        if not (12 <= len(raw) <= MAX_AVATAR_UPLOAD_BYTES):
-            return None
-        return raw if detect_avatar_image_format(raw) is not None else None
-
-    @classmethod
-    def _query_role_profile_avatar_from_reader(
-        cls,
-        read_all_fn: Callable[[str, tuple[Any, ...]], Any],
-        role_id: str,
-    ) -> bytes | None:
-        sql = (
-            "SELECT target_key, value_json, revision "
-            "FROM configuration_values "
-            "WHERE field_id IN ('role.profile.avatar_data_url', 'role_profile.settings.avatar_data_url') "
-            "  AND value_json IS NOT NULL "
-            "  AND value_json != '' "
-            "  AND value_json != '\"\"' "
-            "ORDER BY revision DESC "
-            "LIMIT 16"
-        )
-        try:
-            rows = read_all_fn(sql, ())
-        except Exception:
-            return None
-        if not rows:
-            return None
-
-        role_needle = str(role_id or "").strip().lower()
-        fallback_bytes: bytes | None = None
-        for row in rows:
-            try:
-                target_key = str(row["target_key"] or "").lower()
-                val_json = row["value_json"]
-            except Exception:
-                target_key = str(row.get("target_key") or "").lower() if isinstance(row, dict) else ""
-                val_json = row.get("value_json") if isinstance(row, dict) else None
-            decoded = cls._decode_avatar_data_url(val_json)
-            if decoded is None:
-                continue
-            if role_needle and role_needle in target_key:
-                return decoded
-            if fallback_bytes is None:
-                fallback_bytes = decoded
-        return fallback_bytes
-
-    @classmethod
-    def _read_v2_role_profile_avatar_sync(cls, controller: Any, role_id: str = "") -> bytes | None:
-        """Read ``role.profile.avatar_data_url`` from V2 side configuration store or main SQLite DB."""
-        runtime = getattr(controller, "runtime", None)
-        if runtime is None:
-            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-            runtime = getattr(getattr(session, "application", None), "runtime", None)
-
-        # 1. Check live runtime.configuration_store FIRST (V2 side store configuration/companion-v2.sqlite3),
-        #    then live main runtime store (legacy/unmigrated installations).
-        stores: list[Any] = []
-        if runtime is not None:
-            cfg_store = getattr(runtime, "configuration_store", None)
-            if cfg_store is not None:
-                stores.append(cfg_store)
-            if runtime not in stores:
-                stores.append(runtime)
-        for store in stores:
-            read_all = getattr(store, "read_all", None)
-            if callable(read_all):
-                found = cls._query_role_profile_avatar_from_reader(read_all, role_id)
-                if found is not None:
-                    return found
-
-        # 2. Direct read-only SQLite fallback if controller/runtime exposes data_root
-        raw_root = getattr(controller, "data_root", None) or getattr(runtime, "data_root", None)
-        if isinstance(raw_root, (str, Path)):
-            root = Path(raw_root)
-            db_candidates = (
-                root / "configuration" / "companion-v2.sqlite3",
-                root / "companion-v2.sqlite3",
+            result = await api.get_role_public_identity(
+                role_id=rid,
+                account_id=grant["account_id"],
+                window_id=grant["window_id"],
+                user_id=grant["user_id"],
+                authorization_version=grant["authorization_version"],
             )
-            for db_path in db_candidates:
-                if not db_path.is_file():
-                    continue
-                conn = None
-                try:
-                    conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=1.5)
-                    conn.row_factory = sqlite3.Row
-                    found = cls._query_role_profile_avatar_from_reader(
-                        lambda sql, params: conn.execute(sql, params).fetchall(),
-                        role_id,
+            if (
+                not isinstance(result, dict)
+                or result.get("ok") is not True
+                or result.get("available") is not True
+                or result.get("role_id") != grant["role_id"]
+                or any(
+                    result.get(k) and result[k] != grant[k]
+                    for k in (
+                        "account_id",
+                        "window_id",
+                        "user_id",
+                        "authorization_version",
                     )
-                    if found is not None:
-                        return found
-                except Exception:
-                    continue
-                finally:
-                    if conn is not None:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-        return None
-
-    @staticmethod
-    def _read_companion_brand_icon_sync(controller: Any) -> bytes | None:
-        """Read customized companion ``panel_brand_icon.*`` from ``private_companion`` data_root."""
-        runtime = getattr(controller, "runtime", None)
-        raw_root = getattr(controller, "data_root", None) or getattr(runtime, "data_root", None)
-        if not isinstance(raw_root, (str, Path)):
-            return None
-        root = Path(raw_root)
-        if not root.is_dir():
-            return None
-        for ext in ("png", "jpg", "webp"):
-            candidate = root / f"panel_brand_icon.{ext}"
-            try:
-                if candidate.is_file() and not candidate.is_symlink() and candidate.stat().st_size <= MAX_AVATAR_UPLOAD_BYTES:
-                    raw = candidate.read_bytes()
-                    if detect_avatar_image_format(raw) is not None:
-                        return raw
-            except OSError:
-                continue
-        return None
-
-    @staticmethod
-    def _coerce_avatar_payload(res: Any) -> bytes | None:
-        if isinstance(res, (bytes, bytearray)):
-            raw = bytes(res)
-            return raw if (len(raw) <= MAX_AVATAR_UPLOAD_BYTES and detect_avatar_image_format(raw)) else None
-        if isinstance(res, Path):
-            if res.is_file() and res.stat().st_size <= MAX_AVATAR_UPLOAD_BYTES:
-                raw = res.read_bytes()
-                return raw if detect_avatar_image_format(raw) else None
-            return None
-        if isinstance(res, dict):
-            if isinstance(res.get("bytes"), (bytes, bytearray)):
-                return CharacterAvatarBridge._coerce_avatar_payload(res["bytes"])
-            if isinstance(res.get("path"), (str, Path)):
-                p = Path(res["path"])
-                return CharacterAvatarBridge._coerce_avatar_payload(p)
-            if isinstance(res.get("data_url"), str):
-                m = _DATA_URL_RE.match(res["data_url"].strip())
-                if m:
-                    try:
-                        raw = base64.b64decode(m.group(2), validate=True)
-                        return CharacterAvatarBridge._coerce_avatar_payload(raw)
-                    except Exception:
-                        return None
-        return None
-
-    @staticmethod
-    def _read_v2_reference_portrait_sync(controller: Any) -> bytes | None:
-        """Read the highest-priority active identity/character reference portrait from V2 runtime."""
-        runtime = getattr(controller, "runtime", None)
-        if runtime is None:
-            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-            runtime = getattr(getattr(session, "application", None), "runtime", None)
-        if runtime is None:
-            return None
-        read_all = getattr(runtime, "read_all", None)
-        if not callable(read_all):
-            return None
-        try:
-            rows = read_all(
-                """
-                SELECT a.owner_key, a.asset_id, a.role, a.media_ref, a.content_hash,
-                       p.content AS payload_bytes
-                FROM reference_assets a
-                LEFT JOIN reference_asset_payloads p
-                  ON p.owner_key = a.owner_key AND p.asset_id = a.asset_id
-                WHERE a.state = 'active' AND a.kind = 'reference_image'
-                ORDER BY CASE WHEN a.role = 'identity' THEN 0 ELSE 1 END,
-                         a.position ASC, a.created_at ASC
-                LIMIT 8
-                """,
-                (),
+                )
+            ):
+                return await asyncio.to_thread(failed, "identity_changed")
+            removed = result.get("avatar_removed") is True
+            raw = None
+            if result.get("avatar_data_url") and not removed:
+                raw = await asyncio.to_thread(
+                    decode_upload,
+                    None,
+                    None,
+                    result["avatar_data_url"],
+                    limit=1024 * 1024,
+                )
+                version = str(result.get("avatar_version") or "")
+                if len(version) == 64 and hashlib.sha256(raw).hexdigest() != version:
+                    return await asyncio.to_thread(failed, "avatar_version_changed")
+            elif (
+                not removed
+                and result.get("avatar_url")
+                and all(
+                    result.get(k) == grant[k]
+                    for k in ("account_id", "window_id", "authorization_version")
+                )
+            ):
+                # Older hosts may return a URL keyed only by role. Never assume
+                # that address is also bound to the currently authorized account.
+                raw = await _download(
+                    self.service, http_get_bytes, result["avatar_url"], self.store.limit
+                )
+            return await asyncio.to_thread(
+                save, raw, removed, str(result.get("avatar_version") or "")
             )
-        except Exception:
-            return None
-
-        for row in rows or ():
-            try:
-                payload = row["payload_bytes"]
-            except Exception:
-                payload = row.get("payload_bytes") if isinstance(row, dict) else None
-            if isinstance(payload, memoryview):
-                payload = payload.tobytes()
-            if isinstance(payload, (bytes, bytearray)) and 12 <= len(payload) <= MAX_AVATAR_UPLOAD_BYTES:
-                raw = bytes(payload)
-                if detect_avatar_image_format(raw) is not None:
-                    return raw
-            # Fallback: check local media_ref path if present and readable
-            try:
-                media_ref = row["media_ref"]
-            except Exception:
-                media_ref = row.get("media_ref") if isinstance(row, dict) else ""
-            if isinstance(media_ref, str) and media_ref.strip():
-                p = Path(media_ref.strip())
-                if p.is_file():
-                    try:
-                        if p.stat().st_size <= MAX_AVATAR_UPLOAD_BYTES:
-                            raw = p.read_bytes()
-                            if detect_avatar_image_format(raw) is not None:
-                                return raw
-                    except OSError:
-                        pass
-        return None
-
-    @staticmethod
-    async def _read_together_avatar(controller: Any) -> bytes | None:
-        """Read the synced Bot QQ avatar from ``private_companion``'s ``together`` extension."""
-        native_extensions = getattr(controller, "native_extensions", None)
-        getter = getattr(native_extensions, "service", None) if native_extensions is not None else None
-        if not callable(getter):
-            return None
-        try:
-            together = getter("together")
-        except Exception:
-            return None
-        if together is None:
-            return None
-
-        # Prefer already-cached QQ raster avatars first (instant, zero network wait)
-        cache_dir = getattr(together, "_avatar_cache_dir", None)
-        if isinstance(cache_dir, (str, Path)):
-            cdir = Path(cache_dir)
-            if cdir.is_dir():
-                for candidate in sorted(cdir.glob("qq-*"), key=lambda p: p.stat().st_mtime, reverse=True):
-                    if candidate.is_file() and candidate.stat().st_size <= MAX_AVATAR_UPLOAD_BYTES:
-                        raw = candidate.read_bytes()
-                        if detect_avatar_image_format(raw) is not None:
-                            return raw
-
-        resolver = getattr(together, "resolve_avatar_path", None)
-        if callable(resolver):
-            try:
-                resolved = resolver()
-                if inspect.isawaitable(resolved):
-                    resolved = await asyncio.wait_for(resolved, timeout=4.0)
-                if isinstance(resolved, (str, Path)):
-                    p = Path(resolved)
-                    if (
-                        p.is_file()
-                        and p.name != "default-avatar.svg"
-                        and p.stat().st_size <= MAX_AVATAR_UPLOAD_BYTES
-                    ):
-                        raw = p.read_bytes()
-                        if detect_avatar_image_format(raw) is not None:
-                            return raw
-            except Exception as exc:
-                logger.debug("together.resolve_avatar_path skipped: %s", exc)
-        return None
+        except Exception as exc:
+            diagnostics.logger.debug("Avatar sync unavailable: %s", type(exc).__name__)
+            return await asyncio.to_thread(failed, "sync_failed")
+        finally:
+            if self._generation.get(rid) is nonce:
+                self._generation.pop(rid, None)
 
 
 def normalize_user_avatar_mode(raw: Any) -> str:
@@ -855,7 +537,14 @@ def validate_safe_public_avatar_url(raw: str | None) -> str:
         return ""
     parsed = urlparse(cleaned)
     host = (parsed.hostname or "").strip().lower()
-    if not host or host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal"):
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("头像地址不能包含凭据。")
+    if (
+        not host
+        or host in ("localhost", "localhost.localdomain")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
         raise ValueError("拒绝访问本地或内网地址作为用户头像。")
     try:
         ip_obj = ipaddress.ip_address(host.strip("[]"))
@@ -874,18 +563,24 @@ def validate_safe_public_avatar_url(raw: str | None) -> str:
     return cleaned
 
 
-class UserAvatarBridge:
-    """Manages User ("你") avatar: Auto-Sync QQ (via CompanionBridge snapshot) / Custom Upload / Initials.
+@dataclass(frozen=True)
+class UserSource:
+    role_id: str
+    mode: str
+    owner: str
+    version: str
+    url: str = ""
+    inline: bytes | None = None
 
-    ZERO hardcoded QQ IDs, strict 4 MiB + PNG/JPEG/WebP magic-byte validation,
-    local ETag/TTL caching, proxy-aware remote fetch, and SSE ``avatar_updated`` emission.
-    """
+
+class UserAvatarBridge:
+    """Keep the account, authorized window, source and mode together through publication."""
 
     def __init__(
         self,
         service: MapCompanionService,
         *,
-        companion_snapshot_fn: Callable[[], dict[str, Any] | None] | None = None,
+        companion_snapshot_fn: Callable[..., dict[str, Any] | None] | None = None,
         http_fetcher: Callable[..., Any] | None = None,
         cache_ttl_seconds: float = USER_AVATAR_CACHE_TTL_SECONDS,
     ) -> None:
@@ -893,157 +588,117 @@ class UserAvatarBridge:
         self._companion_snapshot_fn = companion_snapshot_fn
         self._http_fetcher = http_fetcher or http_get_bytes
         self.cache_ttl_seconds = max(30.0, float(cache_ttl_seconds))
-        self.avatars_dir = (self.service.data_dir / "avatars").resolve()
-        self.avatars_dir.mkdir(parents=True, exist_ok=True)
-        self._inline_cache: dict[str, tuple[str, str]] = {}
+        self.store = ImageStore(service, limit=MAX_USER_AVATAR_UPLOAD_BYTES, size=256)
+        self.avatars_dir = self.store.root
         self._fetch_lock = asyncio.Lock()
-
-    def _safe_path(self, name: str) -> Path:
-        if ".." in name or "/" in name or "\\" in name or "\x00" in name:
-            raise ValueError("非法用户头像文件路径")
-        candidate = (self.avatars_dir / name).resolve()
-        candidate.relative_to(self.avatars_dir)
-        return candidate
+        self._write_lock = threading.RLock()
+        self._last_refresh: tuple[str, int, str] | None = None
+        self._refresh_count = 0
 
     def get_mode(self) -> str:
-        return normalize_user_avatar_mode(self.service.config.get("user_avatar_mode", "auto_qq"))
-
-    def _find_file(self, prefix: str) -> tuple[Path, str] | None:
-        for ext, mime in _IMAGE_EXTS:
-            path = self._safe_path(f"{prefix}.{ext}")
-            if path.is_file():
-                return path, mime
-        return None
-
-    def _read_meta(self, prefix: str) -> dict[str, Any]:
-        meta_path = self._safe_path(f"{prefix}.meta.json")
-        if not meta_path.is_file():
-            return {}
-        try:
-            data = json.loads(meta_path.read_text(encoding="utf-8"))
-            return dict(data) if isinstance(data, dict) else {}
-        except Exception:
-            return {}
-
-    def _write_file(
-        self,
-        prefix: str,
-        data: bytes,
-        *,
-        source_url: str = "",
-        source_detail: str = "",
-    ) -> dict[str, Any]:
-        if not data or len(data) > MAX_USER_AVATAR_UPLOAD_BYTES:
-            raise ValueError(
-                f"用户头像为空或超过 {MAX_USER_AVATAR_UPLOAD_BYTES // (1024 * 1024)} MB 大小上限。"
-            )
-        detected = detect_avatar_image_format(data)
-        if detected is None:
-            raise ValueError("仅支持 PNG、JPEG 或 WebP 格式的图片文件（已校验文件头魔数）。")
-        mime_type, ext = detected
-        for old_ext, _ in _IMAGE_EXTS:
-            old_path = self._safe_path(f"{prefix}.{old_ext}")
-            if old_ext != ext and old_path.exists():
-                try:
-                    old_path.unlink()
-                except OSError:
-                    pass
-        target = self._safe_path(f"{prefix}.{ext}")
-        tmp = self._safe_path(f"{prefix}.{ext}.tmp")
-        tmp.write_bytes(data)
-        tmp.replace(target)
-        etag = hashlib.sha256(data).hexdigest()[:16]
-        meta = {
-            "etag": etag,
-            "mime_type": mime_type,
-            "size_bytes": len(data),
-            "source_url": source_url,
-            "source_detail": source_detail,
-            "fetched_at": time.time(),
-            "updated_at": utc_now_iso(),
-        }
-        self._safe_path(f"{prefix}.meta.json").write_text(
-            json.dumps(meta, ensure_ascii=False), encoding="utf-8"
+        return normalize_user_avatar_mode(
+            self.service.config.get("user_avatar_mode", "auto_qq")
         )
-        self._inline_cache.pop(etag, None)
-        return meta
 
-    def _read_file_and_etag(self, path: Path, fallback_mime: str) -> tuple[bytes, str, str] | None:
+    def _snapshot(self, rid):
+        fn = self._companion_snapshot_fn or getattr(
+            self.service, "_companion_snapshot_fn", None
+        )
+        if not callable(fn):
+            return {}
         try:
-            raw = path.read_bytes()
-        except OSError:
-            return None
-        if not raw or len(raw) > MAX_USER_AVATAR_UPLOAD_BYTES:
-            return None
-        detected = detect_avatar_image_format(raw)
-        if detected is None:
-            return None
-        mime_type = detected[0] or fallback_mime
-        etag = hashlib.sha256(raw).hexdigest()[:16]
-        return raw, mime_type, etag
+            params = inspect.signature(fn).parameters
+            if "role_id" in params:
+                snap = fn(role_id=rid)
+            elif rid == self.service._primary_role_id():
+                snap = fn()
+            else:
+                return {}
+            return snap if isinstance(snap, dict) else {}
+        except Exception as exc:
+            diagnostics.logger.debug(
+                "Avatar identity unavailable: %s", type(exc).__name__
+            )
+            return {}
 
-    def _to_data_url(self, raw: bytes, mime_type: str, etag: str) -> str:
-        cached = self._inline_cache.get(etag)
-        if cached is not None:
-            return cached[1]
-        thumb_bytes, thumb_mime = _make_inline_thumbnail(raw, mime_type, max_dim=256)
-        b64 = base64.b64encode(thumb_bytes).decode("ascii")
-        data_url = f"data:{thumb_mime};base64,{b64}"
-        if len(self._inline_cache) > 8:
-            self._inline_cache.clear()
-        self._inline_cache[etag] = (thumb_mime, data_url)
-        return data_url
-
-    def _resolve_companion_snapshot(self) -> dict[str, Any]:
-        fn = self._companion_snapshot_fn or getattr(self.service, "_companion_snapshot_fn", None)
-        if callable(fn):
-            try:
-                res = fn()
-                if isinstance(res, dict):
-                    return res
-            except Exception as exc:
-                logger.debug("User avatar companion snapshot probe skipped: %s", exc)
-        return {}
-
-    def _resolve_qq_source_url(self) -> tuple[str, bytes | None]:
-        """Dynamically resolve user's QQ avatar URL or inline bytes from CompanionBridge (0 hardcoded IDs!)."""
-        snap = self._resolve_companion_snapshot()
-        if not snap:
-            return "", None
-
-        # Check optional inline data_url / bytes first
-        raw_inline = snap.get("user_avatar_bytes")
-        if isinstance(raw_inline, (bytes, bytearray)) and 12 <= len(raw_inline) <= MAX_USER_AVATAR_UPLOAD_BYTES:
-            if detect_avatar_image_format(bytes(raw_inline)) is not None:
-                return "inline:snapshot", bytes(raw_inline)
-        inline_data_url = str(snap.get("user_avatar_data_url") or "").strip()
-        if inline_data_url:
-            decoded = CharacterAvatarBridge._decode_avatar_data_url(inline_data_url)
-            if decoded is not None and len(decoded) <= MAX_USER_AVATAR_UPLOAD_BYTES:
-                return "inline:snapshot", decoded
-
-        direct_url = str(snap.get("user_avatar_url") or "").strip()
-        if direct_url:
-            try:
-                return validate_safe_public_avatar_url(direct_url), None
-            except ValueError:
-                pass
-
-        raw_uid = str(snap.get("user_id") or "").strip()
-        if _QQ_DIGITS_RE.fullmatch(raw_uid):
-            return f"https://q1.qlogo.cn/g?b=qq&nk={raw_uid}&s=640", None
-        return "", None
-
-    def get_user_avatar_info(self, *, include_data_url: bool = False) -> dict[str, Any]:
-        """Synchronous metadata resolution for ``/api/bootstrap`` and ``/api/state``."""
+    def _source(self, role_id=None):
+        rid = _role_id(self.service, role_id)
         mode = self.get_mode()
-        custom_file = self._find_file("user_custom")
-        qq_file = self._find_file("user_qq_cache")
-        qq_url, qq_inline = self._resolve_qq_source_url()
-        qq_available = bool(qq_file is not None or qq_url or qq_inline is not None)
+        missing = UserSource(rid, mode, "", "")
+        target = self.service.memory_target(rid)
+        snap = self._snapshot(rid)
+        uid = str(snap.get("user_id") or "").strip()
+        if target is not None:
+            if (
+                not target
+                or target.get("scope") == "group"
+                or not target.get("user_id")
+                or target.get("map_role_id", rid) != rid
+                or any(
+                    snap.get(k) and snap[k] != target.get(k)
+                    for k in ("user_id", "account_id", "window_id")
+                )
+                or snap.get("map_role_id")
+                and snap["map_role_id"] != rid
+            ):
+                return missing
+            owner = self.store.digest(rid, _source_key(self.store, target))
+        elif uid:
+            owner = self.store.digest(rid, _source_key(self.store, snap))
+        else:
+            owner = self.store.digest(rid, "standalone", self.service.client_scope(rid))
+        if (
+            not uid
+            or snap.get("connected") is False
+            or snap.get("available") is False
+            or snap.get("scope") == "group"
+            or snap.get("group_id")
+        ):
+            return UserSource(rid, mode, owner, "")
+        try:
+            inline = None
+            url = ""
+            if snap.get("user_avatar_bytes") or snap.get("user_avatar_data_url"):
+                inline = decode_upload(
+                    snap.get("user_avatar_bytes"),
+                    None,
+                    snap.get("user_avatar_data_url"),
+                    limit=self.store.limit,
+                )
+            elif snap.get("user_avatar_url"):
+                url = validate_safe_public_avatar_url(snap["user_avatar_url"])
+            elif _QQ_DIGITS_RE.fullmatch(uid):
+                url = f"https://q1.qlogo.cn/g?b=qq&nk={uid}&s=640"
+            if url or inline:
+                source = url or hashlib.sha256(inline).hexdigest()
+                version = self.store.digest(
+                    owner, source, snap.get("user_avatar_version") or ""
+                )
+                return UserSource(rid, mode, owner, version, url, inline)
+        except (ValueError, TypeError):
+            pass
+        return UserSource(rid, mode, owner, "")
 
-        info: dict[str, Any] = {
+    def _cached(self, source):
+        if not source.owner:
+            return None, {}
+        if source.mode == "custom":
+            return self.store.read("user-custom-" + source.owner, owner=source.owner)
+        if source.mode == "auto_qq" and source.version:
+            return self.store.read("user-cache-" + source.owner, owner=source.version)
+        return None, {}
+
+    def _info(self, source, image, *, inline):
+        mode = source.mode
+        custom = mode == "custom"
+        version = (
+            self.store.digest(source.owner, "custom")
+            if custom and source.owner
+            else source.version
+        )
+        info = {
             "mode": mode,
+            "mode_scope": "global",
             "source": "initials",
             "has_image": False,
             "etag": "",
@@ -1051,155 +706,154 @@ class UserAvatarBridge:
             "image_url": "",
             "user_avatar_mode": mode,
             "user_avatar_url": "",
-            "custom_upload_exists": custom_file is not None,
-            "qq_available": qq_available,
+            "qq_available": bool(source.version),
+            "role_id": source.role_id,
+            "client_scope": self.service.client_scope(source.role_id),
+            "source_version": version if mode != "initials" else "",
+            "custom_upload_exists": bool(image)
+            if custom
+            else bool(
+                source.owner
+                and self.store.meta("user-custom-" + source.owner).get("file")
+            ),
         }
-        if include_data_url:
-            info["data_url"] = ""
-
-        if mode == "initials":
-            return info
-
-        if mode == "custom":
-            if custom_file is not None:
-                loaded = self._read_file_and_etag(custom_file[0], custom_file[1])
-                if loaded is not None:
-                    raw, mime, etag = loaded
-                    url = f"./api/avatar/user?v={etag}"
-                    info.update(
-                        source="custom_upload",
-                        has_image=True,
-                        etag=etag,
-                        mime_type=mime,
-                        image_url=url,
-                        user_avatar_url=url,
-                    )
-                    if include_data_url:
-                        info["data_url"] = self._to_data_url(raw, mime, etag)
-                    return info
-            return info
-
-        # mode == "auto_qq"
-        if qq_file is not None:
-            loaded = self._read_file_and_etag(qq_file[0], qq_file[1])
-            if loaded is not None:
-                raw, mime, etag = loaded
-                url = f"./api/avatar/user?v={etag}"
-                info.update(
-                    source="auto_qq",
-                    has_image=True,
-                    etag=etag,
-                    mime_type=mime,
-                    image_url=url,
-                    user_avatar_url=url,
-                )
-                if include_data_url:
-                    info["data_url"] = self._to_data_url(raw, mime, etag)
-                return info
-
-        if qq_url or qq_inline is not None:
-            # Lazily fetched on first GET /api/avatar/user
+        if inline:
+            info["data_url"] = image.inline() if image else ""
+        if image or (mode == "auto_qq" and source.version):
+            args = {"v": image.etag} if image else {}
+            args.update(role_id=source.role_id, source_version=version)
+            url = "./api/avatar/user?" + urlencode(args)
             info.update(
+                image_url=url,
+                user_avatar_url=url,
                 source="auto_qq_pending",
                 has_image=True,
-                image_url="./api/avatar/user",
-                user_avatar_url="./api/avatar/user",
             )
-            return info
-
+            if image:
+                info.update(
+                    source="custom_upload" if custom else "auto_qq",
+                    etag=image.etag,
+                    mime_type=image.mime,
+                )
         return info
 
+    def get_user_avatar_info(
+        self, *, include_data_url: bool = False, role_id=None
+    ) -> dict[str, Any]:
+        source = self._source(role_id)
+        image, _ = self._cached(source)
+        return self._info(source, image, inline=include_data_url)
+
+    async def _resolve(self, *, force_refresh=False, role_id=None, expected_source=""):
+        started = self._refresh_count
+        source = await asyncio.to_thread(self._source, role_id)
+        if expected_source:
+            current = (
+                self.store.digest(source.owner, "custom")
+                if source.mode == "custom"
+                else source.version
+            )
+            if expected_source != current:
+                return source, None, "unavailable"
+        async with self._fetch_lock:
+            if source != await asyncio.to_thread(self._source, role_id):
+                return source, None, "unavailable"
+            cached, meta = await asyncio.to_thread(self._cached, source)
+            if source.mode != "auto_qq" or not source.version:
+                return source, cached, "unchanged" if cached else "unavailable"
+            recent = self._last_refresh
+            if recent and recent[0] == source.version and recent[1] > started:
+                return source, cached, recent[2]
+            if (
+                cached
+                and not force_refresh
+                and 0
+                <= time.time() - meta.get("fetched_at", 0)
+                < self.cache_ttl_seconds
+            ):
+                return source, cached, "unchanged"
+
+            def publish(data):
+                image = self.store.render(data)
+                self.store.commit(
+                    "user-cache-" + source.owner,
+                    image,
+                    owner=source.version,
+                    check=lambda: source == self._source(role_id),
+                )
+                return image
+
+            try:
+                raw = source.inline or await _download(
+                    self.service, self._http_fetcher, source.url, self.store.limit
+                )
+                image = await asyncio.to_thread(publish, raw) if raw else None
+            except Exception as exc:
+                diagnostics.logger.debug(
+                    "Avatar refresh unavailable: %s", type(exc).__name__
+                )
+                image = None
+            if source != await asyncio.to_thread(self._source, role_id):
+                return source, None, "unavailable"
+            if image:
+                status = (
+                    "unchanged" if cached and cached.etag == image.etag else "updated"
+                )
+            else:
+                status = "stale" if cached else "failed"
+            self._refresh_count += 1
+            self._last_refresh = (source.version, self._refresh_count, status)
+            return source, image or cached, status
+
     async def ensure_user_avatar_bytes(
+        self, *, force_refresh=False, role_id=None, expected_source=""
+    ):
+        source, image, _ = await self._resolve(
+            force_refresh=force_refresh,
+            role_id=role_id,
+            expected_source=expected_source,
+        )
+        if image and source == await asyncio.to_thread(self._source, role_id):
+            return image.binary()
+        return None
+
+    async def get_user_avatar_info_async(
         self,
         *,
-        force_refresh: bool = False,
-    ) -> tuple[bytes, str, str] | None:
-        """Resolve & (if auto_qq) fetch/cache user avatar bytes with ETag/TTL."""
-        mode = self.get_mode()
-        if mode == "initials":
-            return None
-
-        if mode == "custom":
-            custom_file = self._find_file("user_custom")
-            if custom_file is None:
-                return None
-            return self._read_file_and_etag(custom_file[0], custom_file[1])
-
-        # mode == "auto_qq"
-        source_url, inline_bytes = self._resolve_qq_source_url()
-        cached_file = self._find_file("user_qq_cache")
-        cached_meta = self._read_meta("user_qq_cache")
-
-        if inline_bytes is not None:
-            self._write_file("user_qq_cache", inline_bytes, source_url=source_url, source_detail="companion_snapshot")
-            refreshed = self._find_file("user_qq_cache")
-            return self._read_file_and_etag(refreshed[0], refreshed[1]) if refreshed else None
-
-        # Serve warm cache if fresh and matching source_url
-        if not force_refresh and cached_file is not None:
-            fetched_at = float(cached_meta.get("fetched_at") or 0.0)
-            cached_src = str(cached_meta.get("source_url") or "")
-            is_fresh = (time.time() - fetched_at) < self.cache_ttl_seconds
-            if is_fresh and (not source_url or cached_src == source_url):
-                loaded = self._read_file_and_etag(cached_file[0], cached_file[1])
-                if loaded is not None:
-                    return loaded
-
-        if not source_url:
-            if cached_file is not None:
-                return self._read_file_and_etag(cached_file[0], cached_file[1])
-            return None
-
-        async with self._fetch_lock:
-            # Re-check cache after acquiring lock
-            cached_file = self._find_file("user_qq_cache")
-            cached_meta = self._read_meta("user_qq_cache")
-            if not force_refresh and cached_file is not None:
-                fetched_at = float(cached_meta.get("fetched_at") or 0.0)
-                if (time.time() - fetched_at) < self.cache_ttl_seconds and str(cached_meta.get("source_url") or "") == source_url:
-                    loaded = self._read_file_and_etag(cached_file[0], cached_file[1])
-                    if loaded is not None:
-                        return loaded
-
-            proxy_url = get_configured_proxy(self.service.config)
-            bypass = normalize_bypass_domains(
-                self.service.config.get("proxy_bypass_domains"),
-                fallback_default=False,
+        include_data_url=True,
+        force_refresh=False,
+        role_id=None,
+        expected_source="",
+    ):
+        source, image, status = await self._resolve(
+            force_refresh=force_refresh,
+            role_id=role_id,
+            expected_source=expected_source,
+        )
+        info = await asyncio.to_thread(
+            self._info, source, image, inline=include_data_url
+        )
+        if status == "unavailable" or source != await asyncio.to_thread(
+            self._source, role_id
+        ):
+            status = "unavailable"
+            info.update(
+                source="initials",
+                has_image=False,
+                etag="",
+                data_url="",
+                mime_type="",
+                image_url="",
+                user_avatar_url="",
+                source_version="",
             )
-            try:
-                status, payload, _ctype = await self._http_fetcher(
-                    source_url,
-                    proxy_url=proxy_url,
-                    bypass_domains=bypass,
-                    timeout_seconds=6.0,
-                    max_bytes=MAX_USER_AVATAR_UPLOAD_BYTES,
-                    allow_allowlisted_redirects=False,
-                )
-                if status == 200 and payload and detect_avatar_image_format(payload) is not None:
-                    self._write_file(
-                        "user_qq_cache",
-                        payload,
-                        source_url=source_url,
-                        source_detail="qq_auto_sync",
-                    )
-                    fresh_file = self._find_file("user_qq_cache")
-                    if fresh_file is not None:
-                        return self._read_file_and_etag(fresh_file[0], fresh_file[1])
-            except Exception as exc:
-                logger.debug("User QQ avatar fetch fallback (%s): %s", source_url, exc)
-
-            # Graceful stale-cache fallback if network temporarily failed
-            if cached_file is not None:
-                return self._read_file_and_etag(cached_file[0], cached_file[1])
-            return None
-
-    async def get_user_avatar_info_async(self, *, include_data_url: bool = True) -> dict[str, Any]:
-        """Async metadata + optional data_url resolution (warms QQ cache if auto_qq)."""
-        mode = self.get_mode()
-        if mode == "auto_qq":
-            await self.ensure_user_avatar_bytes()
-        info = self.get_user_avatar_info(include_data_url=include_data_url)
-        return {"ok": True, **info}
+        if status == "failed":
+            info.update(has_image=False, image_url="", user_avatar_url="")
+        return {
+            "ok": status not in ("failed", "unavailable"),
+            "refresh_status": status,
+            **info,
+        }
 
     def save_uploaded_user_avatar(
         self,
@@ -1208,53 +862,60 @@ class UserAvatarBridge:
         base64_str: str | None = None,
         data_url: str | None = None,
         filename: str | None = None,
+        role_id: str | None = None,
+        world_id: str = "",
+        client_scope: str | None = None,
     ) -> dict[str, Any]:
-        """Validate & save custom user avatar (PNG/JPEG/WebP, <= 4 MiB), switch mode to custom, emit SSE."""
         validate_avatar_filename(filename)
-        payload = raw_bytes
-        if payload is None:
-            raw_b64 = ""
-            if data_url:
-                m = _DATA_URL_RE.match(str(data_url).strip())
-                if not m:
-                    raise ValueError("上传图片数据格式无效，请重新选择 PNG / JPEG / WebP 图片。")
-                raw_b64 = m.group(2)
-            elif base64_str:
-                raw_b64 = str(base64_str).strip()
-            if not raw_b64:
-                raise ValueError("未收到图片内容，请选择一张本地图片后重试。")
-            max_b64_len = ((MAX_USER_AVATAR_UPLOAD_BYTES + 2) // 3) * 4 + 1024
-            if len(raw_b64) > max_b64_len:
-                raise ValueError("用户头像超过 4 MB 大小上限，请压缩后再上传。")
-            try:
-                payload = base64.b64decode(raw_b64, validate=True)
-            except (binascii.Error, ValueError) as exc:
-                raise ValueError("图片 Base64 编码无效，请重新选择图片。") from exc
-
-        self._write_file("user_custom", payload, source_detail="user_upload")
-        self.service.config["user_avatar_mode"] = "custom"
-        self.service.storage.save_setting("user_avatar_mode", "custom")
-
-        info = self.get_user_avatar_info(include_data_url=True)
-        self.service.publish_sse_event(
-            "avatar_updated",
-            {
-                "target": "user",
-                "user_avatar_mode": "custom",
-                "user_avatar_url": info["user_avatar_url"],
-                "etag": info["etag"],
-                "has_image": bool(info["has_image"]),
-            },
-        )
-        return {
-            "ok": True,
-            "user_avatar_mode": "custom",
-            "user_avatar_url": info["user_avatar_url"],
-            "etag": info["etag"],
-            "mime_type": info["mime_type"],
-            "has_image": bool(info["has_image"]),
-            "data_url": info.get("data_url", ""),
-            "user_avatar": info,
-            "config": self.service._public_config(),
-            "message": "自定义用户头像已保存并生效。",
-        }
+        source = self._source(role_id)
+        scope = _binding(self.service, source.role_id, world_id, client_scope)
+        payload = decode_upload(raw_bytes, base64_str, data_url, limit=self.store.limit)
+        with self._write_lock:
+            image = self.store.render(payload)
+            clean = self.store.commit(
+                "user-custom-" + source.owner,
+                image,
+                owner=source.owner,
+                mode=("user_avatar_mode", "custom"),
+                check=lambda: (
+                    source == self._source(role_id)
+                    and _binding(self.service, source.role_id, world_id, scope) == scope
+                ),
+            )
+            info = self.get_user_avatar_info(
+                include_data_url=True, role_id=source.role_id
+            )
+            if info["etag"] != image.etag or info["mode"] != "custom":
+                raise ValueError("用户头像已变化，请刷新后重试。")
+            self.service.publish_sse_event(
+                "avatar_updated",
+                {
+                    "target": "user",
+                    "role_id": source.role_id,
+                    "user_avatar_mode": "custom",
+                    "etag": info["etag"],
+                    "has_image": True,
+                    "sync_required": True,
+                },
+            )
+            return {
+                "ok": True,
+                "user_avatar": info,
+                "cleanup_pending": not clean,
+                **{
+                    k: info[k]
+                    for k in (
+                        "role_id",
+                        "client_scope",
+                        "user_avatar_mode",
+                        "user_avatar_url",
+                        "etag",
+                        "mime_type",
+                        "source_version",
+                        "has_image",
+                        "data_url",
+                    )
+                },
+                "config": self.service._public_config(),
+                "message": "已保存用户头像并切换全局头像模式。",
+            }

@@ -263,6 +263,8 @@ ROUTES: tuple[RouteSpec, ...] = (
     _r("/offline/packs", "GET", "offline_packs_list", "List installed offline map packs and active download jobs"),
     _r("/offline/cities", "GET", "offline_cities_search", "Search offline city catalog for pack downloads"),
     _r("/offline/packs/download", "POST", "offline_packs_download", "Start background open vector offline pack download"),
+    _r("/offline/packs/copy-without-routes", "POST", "offline_packs_copy_without_routes",
+       "Create a new local map archive without cached routes"),
     _r("/offline/packs/cancel", "POST", "offline_packs_cancel", "Cancel running offline pack download job"),
     _r("/offline/packs/mount", "POST", "offline_packs_mount", "Mount external local .pmtiles or .mbtiles archive"),
     _r("/offline/packs/{pack_id}", "DELETE", "offline_packs_delete",

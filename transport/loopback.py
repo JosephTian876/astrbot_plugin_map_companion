@@ -15,6 +15,8 @@ from typing import Any
 
 _LOOPBACK_REMOTES: frozenset[str] = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_OPEN_LOCK = threading.Lock()
+_OPENING: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
 
 
 def _extract_host_without_port(host_header: str | None) -> str:
@@ -75,23 +77,32 @@ def open_local_url_safely(
         if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
             return {"ok": False, "opened": False, "reason": "headless"}
 
-    result_box: dict[str, Any] = {"done": False, "opened": True, "error": None}
     open_fn = opener or webbrowser.open_new_tab
 
     def _worker() -> None:
         try:
-            res = open_fn(target_url)
-            result_box["opened"] = bool(res) if res is not None else True
-        except Exception as exc:
+            result_box["opened"] = open_fn(target_url)
+        except Exception:
             result_box["opened"] = False
-            result_box["error"] = str(exc)
         finally:
-            result_box["done"] = True
+            with _OPEN_LOCK:
+                _OPENING.pop(target_url, None)
+                done.set()
 
-    t = threading.Thread(target=_worker, name="map_open_local_browser", daemon=True)
-    t.start()
-    t.join(timeout=max(0.05, float(wait_seconds)))
-
-    if result_box["done"] and (result_box["error"] is not None or not result_box["opened"]):
+    with _OPEN_LOCK:
+        pending = _OPENING.get(target_url)
+        if pending is None:
+            done, result_box = threading.Event(), {}
+            _OPENING[target_url] = done, result_box
+            try:
+                threading.Thread(target=_worker, name="map_open_local_browser", daemon=True).start()
+            except RuntimeError:
+                _OPENING.pop(target_url, None)
+                return {"ok": False, "opened": False, "reason": "headless"}
+        else:
+            done, result_box = pending
+    if not done.wait(max(0.05, float(wait_seconds))) or result_box.get("opened") is None:
+        return {"ok": False, "opened": False, "reason": "unconfirmed", "url": target_url}
+    if not result_box["opened"]:
         return {"ok": False, "opened": False, "reason": "headless"}
     return {"ok": True, "opened": True, "reason": "opened", "url": target_url}

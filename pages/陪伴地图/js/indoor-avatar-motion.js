@@ -6,6 +6,7 @@
  * - 独立维护 live-actors 图层 DOM，确保高频状态刷新绝不打断进行中的步行动画
  */
 
+import { roleMonogram } from "./avatar-state.js";
 import { renderSideBySideUserAvatarSvg } from "./indoor-living-effects.js";
 
 function esc(str) {
@@ -147,9 +148,13 @@ export function buildLiveActorsMarkup({
   const staticMotion = Boolean(lite || reducedMotion);
   const displayRoleName = truncateVisualLabel(roleName, 12);
   const namePillW = estimateSvgPillWidth(displayRoleName, { minWidth: 60, maxWidth: 148, padX: 16 });
-  const avatarInnerSvg = avatarSrc
+  const avatarImgSvg = avatarSrc
     ? `<image href="${esc(avatarSrc)}" x="-16" y="-16" width="32" height="32" preserveAspectRatio="xMidYMid slice" clip-path="url(#mc-indoor-avatar-clip)" />`
-    : `<text text-anchor="middle" dy="4.5" fill="var(--mc-on-solid)" font-size="12" font-weight="700" font-family="var(--mc-font-serif)">${esc(String(roleName).slice(0, 1))}</text>`;
+    : "";
+  // 文字单字首字母独立于朝向翻转组之外，防止向左行走时 scale(-1, 1) 把文字镜像颠倒
+  const avatarMonogramSvg = avatarSrc
+    ? ""
+    : `<text class="mc-indoor-role-monogram" text-anchor="middle" dy="4.5" fill="var(--mc-on-solid)" font-size="12" font-weight="700" font-family="var(--mc-font-serif)">${esc(roleMonogram(roleName))}</text>`;
 
   const coLineHtml =
     roleOnThisFloor && coPresent && !calibrating && state.scope !== "group"
@@ -173,8 +178,9 @@ export function buildLiveActorsMarkup({
              </circle>
              <g id="mc-indoor-role-facing" transform="scale(1, 1)">
                <circle r="16.5" fill="var(--mc-accent-solid)" stroke="var(--mc-surface-raised)" stroke-width="2.6" />
-               ${avatarInnerSvg}
+               ${avatarImgSvg}
              </g>
+             ${avatarMonogramSvg}
              ${sleepZzzHtml}
              <rect x="${(-namePillW * 0.5).toFixed(1)}" y="19" width="${namePillW.toFixed(1)}" height="16" rx="8" fill="var(--mc-surface-raised)" stroke="var(--mc-accent)" stroke-width="1" />
              <text text-anchor="middle" y="30.5" fill="var(--mc-text-strong)" font-size="9.5" font-weight="600">${esc(displayRoleName)}</text>
@@ -190,7 +196,7 @@ export function buildLiveActorsMarkup({
   return { coLineHtml, roleAvatarHtml, userAvatarHtml };
 }
 
-export function runCompanionWalkAnimation(renderer, pathPts, { speedPxPerSec = 90, onArrive = null } = {}) {
+export function runCompanionWalkAnimation(renderer, pathPts, { speedPxPerSec = 90, reducedMotion = false, onArrive = null } = {}) {
   const svg = renderer.getSvgElement();
   const avatarGroup = svg?.querySelector("#mc-indoor-role-avatar");
   const bodyGroup = svg?.querySelector("#mc-indoor-role-body");
@@ -198,6 +204,23 @@ export function runCompanionWalkAnimation(renderer, pathPts, { speedPxPerSec = 9
   const stepsLayer = svg?.querySelector("#mc-indoor-footsteps");
   const coLine = svg?.querySelector("#mc-indoor-copresent-line");
   if (!avatarGroup || !Array.isArray(pathPts) || pathPts.length < 2) {
+    onArrive?.();
+    return;
+  }
+  const sysReduced = Boolean(
+    reducedMotion ||
+    (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches)
+  );
+  if (sysReduced) {
+    const end = pathPts[pathPts.length - 1];
+    avatarGroup.setAttribute("transform", `translate(${end.x.toFixed(1)}, ${end.y.toFixed(1)})`);
+    if (avatarGroup.style?.transform) avatarGroup.style.transform = "";
+    if (bodyGroup) bodyGroup.setAttribute("transform", "translate(0, 0)");
+    if (coLine) {
+      coLine.setAttribute("x1", end.x.toFixed(1));
+      coLine.setAttribute("y1", end.y.toFixed(1));
+    }
+    renderer._lastRolePos = { x: end.x, y: end.y };
     onArrive?.();
     return;
   }

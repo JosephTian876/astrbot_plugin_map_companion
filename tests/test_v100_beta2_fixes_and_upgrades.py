@@ -28,6 +28,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 import main as map_main
 from bridges.companion_bridge import CompanionBridge, estimate_compact_tokens
+from memory_fixture import private_target  # noqa: E402
 from bridges.memory_bridge import MemoryBridge
 from bridges.web_server import MapWebServer
 from core.map_service import MapCompanionService
@@ -318,6 +319,7 @@ async def test_past_visit_hint_zero_cross_place_contamination_and_ranking(tmp_pa
                     ]
                 return []
 
+        svc.attach_hooks(memory_target_fn=private_target())
         fake_mc = _FakeExternalMC()
         mb.get_external_bridge = lambda: fake_mc  # type: ignore[method-assign]
         # Non-exact browse gets city item tagged match_scope="city" (not fabricating apartment name!)
@@ -353,6 +355,39 @@ def test_authenticated_url_rfc3986_paths_and_queries(tmp_path: Path) -> None:
         assert ws.authenticated_url("https://map.example.com/index.html") == f"https://map.example.com/index.html?token={tok}"
         assert ws.authenticated_url("https://map.example.com/index.html?view=indoor") == f"https://map.example.com/index.html?view=indoor&token={tok}"
         assert ws.authenticated_url("https://map.example.com/?token=old&view=scene#top") == f"https://map.example.com/?view=scene&token={tok}#top"
+    finally:
+        svc.close()
+
+
+@pytest.mark.asyncio
+async def test_sse_reset_scope_worker_dispatch_and_bounded_poll(tmp_path: Path) -> None:
+    svc = _make_service(tmp_path)
+    try:
+        hub = svc.sse_hub
+        assert hub.replay_frames_with_max_seq(55) == ([], True, 0)
+        assert svc.poll_sse_events(since_seq=55)["sync_required"]
+        role, world, _, _ = svc.resolve_active_context()
+        other, foreign, _, _ = svc.resolve_active_context("other")
+        accepts = svc.event_filter(role_id=role, world_id=world.world_id)
+        sub = hub.subscribe(scope_kind="group", accepts=accepts)
+        await asyncio.to_thread(hub.publish, "presence_updated", {"role_id": other, "world_id": foreign.world_id})
+        await asyncio.to_thread(hub.publish, "photo_pin_updated", {"role_id": role, "world_id": world.world_id,
+                                                                   "caption": "never-public", "visibility": "private_pair"})
+        for number in range(3):
+            await asyncio.to_thread(hub.publish, "presence_updated", {
+                "world_id": world.world_id, "role_id": role,
+                "scene_snapshot": {"status_line": "never-public", "snapshot_id": str(number)},
+            })
+        visible = [await asyncio.wait_for(sub.queue.get(), 1) for _ in range(3)]
+        assert sub.queue.empty() and b"never-public" not in b"".join(visible)
+        replay, sync, head = hub.replay_frames_with_max_seq(1, scope_kind="group", accepts=accepts)
+        assert not sync and replay == visible and head == 5
+        assert hub.replay_frames_with_max_seq(1, server_boot_id="retired") == ([], True, 5)
+        page = svc.poll_sse_events(since_seq=1, scope="group", limit=1)
+        assert page["count"] == 1 and page["has_more"] and page["next_seq"] == 3
+        next_page = svc.poll_sse_events(since_seq=page["next_seq"], scope="group")
+        assert [entry["seq"] for entry in next_page["events"]] == [4, 5]
+        hub.unsubscribe(sub)
     finally:
         svc.close()
 

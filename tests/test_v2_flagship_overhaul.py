@@ -1,8 +1,8 @@
 """v2 Flagship Overhaul regression & integration tests for astrbot_plugin_map_companion.
 
 Covers:
-1. Strict `role.profile.avatar_data_url` FIRST priority in `CharacterAvatarBridge`
-   (direct read-only SQLite fallback), beating `panel_brand_icon`, `together`, and `reference_assets`.
+1. Only an authorized public profile supplies a role avatar. Private SQLite rows, brand icons
+   and reference assets cannot override the host response or fill a missing image.
 2. `BrandIconBridge` custom top-left icon upload, magic-byte validation,
    SVG/oversize rejection, reset to built-in `logo.png`, and HTTP routes + 304 ETag.
 3. `DiskMemoryTileCache` persistence, LRU eviction, HARD TOS guard blocking Google 3D,
@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock, patch
 from aiohttp.test_utils import AioHTTPTestCase
 from PIL import Image
 
+from avatar_host_fixture import AvatarHost
 from bridges.avatar_bridge import CharacterAvatarBridge
 from bridges.brand_icon_bridge import BrandIconBridge
 from bridges.scene_art_bridge import SceneArtBridge
@@ -112,7 +113,9 @@ class TestRoleProfileAvatarPriority(unittest.IsolatedAsyncioTestCase):
                     data_root=pc_data,
                     runtime=SimpleNamespace(data_root=pc_data),
                 )
-                fake_host = SimpleNamespace(controller=fake_controller)
+                host = AvatarHost(PNG_RED)
+                host.controller = fake_controller
+                fake_host = host.window
                 ab = CharacterAvatarBridge(
                     svc,
                     host_api_fn=lambda: fake_host,
@@ -134,7 +137,7 @@ class TestRoleProfileAvatarPriority(unittest.IsolatedAsyncioTestCase):
             finally:
                 svc.storage.close()
 
-    async def test_fallback_to_brand_icon_before_reference_asset(self):
+    async def test_reject_unscoped_brand_icon_and_reference_asset(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data_dir = root / "map_data"
@@ -160,8 +163,9 @@ class TestRoleProfileAvatarPriority(unittest.IsolatedAsyncioTestCase):
                 )
 
                 res = await ab.sync_from_companion(role_id="companion")
-                self.assertTrue(res["synced"])
-                self.assertIn("面板图标", res["avatar"]["source_detail"])
+                self.assertFalse(res["synced"])
+                self.assertEqual(res["avatar"]["source"], "monogram")
+                self.assertIsNone(ab.get_avatar_bytes())
             finally:
                 svc.storage.close()
 
@@ -291,22 +295,15 @@ class TestTileCacheAnd3DGeoGateway(unittest.IsolatedAsyncioTestCase):
                         return (json.dumps(fake_tilejson).encode("utf-8"), "application/json")
                     raise RuntimeError("unexpected")
 
-                with patch.object(gw, "fetch_allowlisted_proxy_url", side_effect=fake_fetch):
-                    style = await gw.build_maplibre_style_resolved(
-                        "muji_paper",
-                        tile_base_url="mcbridge://tiles",
-                        map_layer_mode="vector3d",
-                    )
-                self.assertEqual(style["metadata"]["mc_style_mode"], "vector3d")
+                style = await gw.build_maplibre_style_resolved(
+                    "muji_paper",
+                    tile_base_url="mcbridge://tiles",
+                    map_layer_mode="vector3d",
+                )
+                self.assertEqual(style["metadata"]["mc_style_mode"], "raster_fallback")
                 self.assertEqual(style["projection"]["type"], "globe")
                 self.assertIn("sky", style)
-                src = style["sources"]["openmaptiles"]
-                self.assertEqual(src["maxzoom"], 14)
-                self.assertTrue(src["tiles"][0].startswith("mcbridge://proxy?url="))
-                self.assertTrue(style["glyphs"].startswith("mcbridge://proxy?url="))
-                self.assertTrue(
-                    any(l.get("id") == "building-3d" and l.get("type") == "fill-extrusion" for l in style["layers"])
-                )
+                self.assertIn("companion-basemap", style["sources"])
 
                 sat = await gw.build_maplibre_style_resolved(
                     "starlight_blueprint",
@@ -355,6 +352,64 @@ class TestTileCacheAnd3DGeoGateway(unittest.IsolatedAsyncioTestCase):
 
 
 class TestSceneArtBridgeAndServicePolish(unittest.IsolatedAsyncioTestCase):
+    async def test_gallery_authorization_cannot_fall_back_to_files_or_another_window(self):
+        from approved_artifact_fixture import ArtifactHost
+        with tempfile.TemporaryDirectory() as td:
+            svc = MapCompanionService(data_dir=Path(td), offline_weather_only=True)
+            try:
+                rid, world, _, place = svc.resolve_active_context()
+                host = ArtifactHost(rid, {"approved": PNG_BLUE, "second": PNG_GREEN})
+                svc.attach_hooks(memory_target_fn=lambda **kw: host.window.target(**kw))
+                sab = SceneArtBridge(svc, host_api_fn=lambda: host.window)
+                original = host.items[0]
+                target = dict(role_id=rid, world_id=world.world_id, place_id=place.place_id)
+                host.items = [
+                    {**original, "user_id": "other"}, {**original, "window_id": "other"},
+                    {**original, "role_id": "other"}, {**original, "origin": "received"},
+                    {**original, "status": "failed"}, {**original, "artifact_id": "../file"},
+                ]
+                denied = await sab.sync_companion_photos(**target)
+                assert not denied["ok"] and denied["reason"] == "unverified_artifacts"
+                assert not host.read and not svc.storage.list_photo_pins(world.world_id)
+                host.items = [original]
+                host.target["capabilities"] = []
+                denied = await sab.sync_companion_photos(**target)
+                assert denied["reason"] == "capability_denied" and not host.read
+                host.target["capabilities"] = ["artifacts.read"]
+                bad = await sab.sync_companion_photos(**{**target, "place_id": "missing"})
+                assert bad["reason"] == "target_changed" and not host.read
+                read = host.read_extension_artifact
+                def revoked(key, **auth):
+                    raw = read(key, **auth)
+                    host.target["authorization_version"] = "two"
+                    return raw
+                host.read_extension_artifact = revoked
+                rejected = await sab.sync_companion_photos(**target)
+                assert rejected["reason"] == "authorization_changed"
+                assert not svc.storage.list_photo_pins(world.world_id)
+                host.read_extension_artifact = read
+                confirmed = await sab.sync_companion_photos(**target)
+                assert confirmed["ok"] and confirmed["synced_count"] == 1
+                assert confirmed["pins"][0]["place_id"] == place.place_id
+                host.items = []
+                assert (await sab.sync_companion_photos(**target))["reason"] == "no_new_photos"
+                from bridges.companion_bridge import CompanionBridge
+                cb = CompanionBridge(svc, scene_art_bridge=sab)
+                cb._host_api = host.window
+                fields = {k:host.target[k] for k in ("role_id", "user_id", "window_id", "account_id")}
+                event = {**fields, "place_id": place.place_id, "moment_id": "m1", "image_bytes": PNG_GREEN}
+                for invalid in (None, False, "true", 1):
+                    assert not cb._on_cep_moment_created({**event, "pin_to_map": invalid})["pinned"]
+                conflict = {**event, "pin_to_map": True, "payload": {"user_id": "foreign"}}
+                assert not cb._on_cep_moment_created(conflict)["pinned"]
+                posted = cb._on_cep_moment_created({**event, "pin_to_map": True})
+                assert posted["pinned_to_map"] and posted["map_pin_id"]
+                host.target["window_id"] = "new-window"
+                assert not svc.storage.list_photo_pins(world.world_id)
+                assert not svc.storage.list_place_memories(world.world_id)
+            finally:
+                svc.close()
+
     async def test_scene_art_generate_cache_companion_photo_sync_and_upload(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -395,12 +450,7 @@ class TestSceneArtBridgeAndServicePolish(unittest.IsolatedAsyncioTestCase):
                 conn.close()
 
             def _fake_read_all(sql: str, params=()):
-                c = sqlite3.connect(f"file:{v2_db}?mode=ro", uri=True)
-                c.row_factory = sqlite3.Row
-                try:
-                    return [dict(r) for r in c.execute(sql, params).fetchall()]
-                finally:
-                    c.close()
+                raise AssertionError("A gallery sync cannot read another plugin's database")
 
             gen_calls = []
 
@@ -447,11 +497,19 @@ class TestSceneArtBridgeAndServicePolish(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(gen_calls), 1)
 
                 # 3. Companion life-photo auto-sync + deduplication
+                unsupported = await sab.sync_companion_photos(role_id="companion")
+                self.assertFalse(unsupported["ok"])
+                self.assertEqual(unsupported["reason"], "unsupported_host")
+                from approved_artifact_fixture import ArtifactHost
+                host = ArtifactHost("companion", {"approved": PNG_BLUE})
+                sab._host_api_fn = lambda: host.window
                 sync1 = await sab.sync_companion_photos(role_id="companion")
                 self.assertTrue(sync1["ok"])
                 self.assertEqual(sync1["synced_count"], 1)
                 sync2 = await sab.sync_companion_photos(role_id="companion")
                 self.assertEqual(sync2["synced_count"], 0, "Repeated sync must deduplicate already-synced photos")
+                self.assertEqual(host.read, ["approved"])
+                sab._host_api_fn = lambda: fake_host
 
                 # 4. Local photo upload (valid PNG & reject SVG)
                 up = sab.save_uploaded_photo_pin(
@@ -479,10 +537,11 @@ class TestSceneArtBridgeAndServicePolish(unittest.IsolatedAsyncioTestCase):
 
                 # 6. Platform-agnostic private chat scene context sync (+ backward-compat alias)
                 chat_res = await sab.sync_scene_to_chat(role_id="companion")
-                self.assertTrue(chat_res["ok"])
+                self.assertFalse(chat_res["ok"])
+                self.assertEqual(chat_res["context_status"], "unavailable")
                 self.assertIn("私聊", chat_res["message"])
                 qq_res = await sab.sync_scene_to_qq(role_id="companion")
-                self.assertTrue(qq_res["ok"])
+                self.assertFalse(qq_res["context_synced"])
             finally:
                 svc.storage.close()
 
@@ -594,10 +653,10 @@ class TestV2WebServerEndpoints(AioHTTPTestCase):
         # 3. Private chat scene sync endpoint + legacy alias
         r_chat = await self.client.post("/api/scene/sync-chat", json={"role_id": "companion"})
         self.assertEqual(r_chat.status, 200)
-        self.assertTrue((await r_chat.json())["data"]["ok"])
+        self.assertEqual((await r_chat.json())["data"]["context_status"], "unavailable")
         r_qq = await self.client.post("/api/scene/sync-qq", json={"role_id": "companion"})
         self.assertEqual(r_qq.status, 200)
-        self.assertTrue((await r_qq.json())["data"]["ok"])
+        self.assertFalse((await r_qq.json())["data"]["delivered"])
 
         # 4. Tile style satellite mode via HTTP
         r_sat = await self.client.get("/api/tile-style/muji_paper?mode=satellite")

@@ -141,20 +141,20 @@ class TestMobileMapServerHttp(AioHTTPTestCase):
     async def test_p0_3_tilejson_proxy_rewrites_allowlisted_urls_with_prefix_and_blocks_ssrf(self) -> None:
         upstream_tilejson = {
             "tilejson": "3.0.0",
-            "name": "OpenFreeMap Planet",
+            "name": "EOX Open TileJSON",
             "tiles": [
-                "https://tiles.openfreemap.org/planet/20260401_001001_pt/{z}/{x}/{y}.pbf",
+                "https://tiles.maps.eox.at/wmts/1.0.0/planet/20260401_001001_pt/{z}/{x}/{y}.pbf",
                 "https://evil.attacker.example/tiles/{z}/{x}/{y}.pbf",
                 "http://127.0.0.1:8080/internal/{z}/{x}/{y}.pbf",
                 "https://169.254.169.254/latest/meta-data/{z}/{x}/{y}",
             ],
-            "glyphs": "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
-            "sprite": "https://tiles.openfreemap.org/sprites/ofm_f384/ofm",
+            "glyphs": "https://tiles.maps.eox.at/wmts/1.0.0/fonts/{fontstack}/{range}.pbf",
+            "sprite": "https://tiles.maps.eox.at/wmts/1.0.0/sprites/ofm_f384/ofm",
             "sources": {
                 "extra": {
                     "type": "vector",
-                    "url": "https://tiles.openfreemap.org/planet",
-                    "tiles": ["https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf"],
+                    "url": "https://tiles.maps.eox.at/wmts/1.0.0/planet",
+                    "tiles": ["https://tiles.maps.eox.at/wmts/1.0.0/planet/{z}/{x}/{y}.pbf"],
                 },
                 "untrusted": {
                     "type": "vector",
@@ -172,7 +172,7 @@ class TestMobileMapServerHttp(AioHTTPTestCase):
         ):
             # 1) Accessed via gateway reverse proxy (/map prefix)
             resp_map = await self.client.get(
-                "/api/tile-proxy?url=https://tiles.openfreemap.org/planet",
+                "/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/planet",
                 headers={
                     "X-Forwarded-Proto": "http",
                     "X-Forwarded-Host": "100.64.0.9:6322",
@@ -184,7 +184,7 @@ class TestMobileMapServerHttp(AioHTTPTestCase):
             body_map = await resp_map.json()
             self.assertEqual(
                 body_map["tiles"][0],
-                "http://100.64.0.9:6322/map/api/tile-proxy?url=https://tiles.openfreemap.org/planet/20260401_001001_pt/{z}/{x}/{y}.pbf",
+                "http://100.64.0.9:6322/map/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/planet/20260401_001001_pt/{z}/{x}/{y}.pbf",
             )
             # Strict SSRF guard: non-allowlisted / loopback / metadata URLs MUST NOT be rewritten to /tile-proxy!
             self.assertEqual(body_map["tiles"][1], "https://evil.attacker.example/tiles/{z}/{x}/{y}.pbf")
@@ -192,38 +192,38 @@ class TestMobileMapServerHttp(AioHTTPTestCase):
             self.assertEqual(body_map["tiles"][3], "https://169.254.169.254/latest/meta-data/{z}/{x}/{y}")
             self.assertEqual(
                 body_map["glyphs"],
-                "http://100.64.0.9:6322/map/api/tile-proxy?url=https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
+                "http://100.64.0.9:6322/map/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/fonts/{fontstack}/{range}.pbf",
             )
             self.assertEqual(
                 body_map["sprite"],
-                "http://100.64.0.9:6322/map/api/tile-proxy?url=https://tiles.openfreemap.org/sprites/ofm_f384/ofm",
+                "http://100.64.0.9:6322/map/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/sprites/ofm_f384/ofm",
             )
             self.assertEqual(
                 body_map["sources"]["extra"]["url"],
-                "http://100.64.0.9:6322/map/api/tile-proxy?url=https://tiles.openfreemap.org/planet",
+                "http://100.64.0.9:6322/map/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/planet",
             )
             self.assertEqual(body_map["sources"]["untrusted"]["url"], "https://not-allowlisted.example/planet")
 
             # 2) Accessed directly at root (no /map prefix) gets distinct ETag and root URL
             resp_root = await self.client.get(
-                "/api/tile-proxy?url=https://tiles.openfreemap.org/planet",
+                "/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/planet",
                 headers={"Accept-Encoding": "identity"},
             )
             self.assertEqual(resp_root.status, 200)
             body_root = await resp_root.json()
-            self.assertIn("/api/tile-proxy?url=https://tiles.openfreemap.org/planet/20260401_001001_pt/{z}/{x}/{y}.pbf", body_root["tiles"][0])
+            self.assertIn("/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/planet/20260401_001001_pt/{z}/{x}/{y}.pbf", body_root["tiles"][0])
             self.assertNotIn("/map/api/", body_root["tiles"][0])
             self.assertNotEqual(resp_map.headers.get("ETag"), resp_root.headers.get("ETag"))
 
             # 3) Batch bridge proxy rewrites to mcbridge://proxy?url=...
             batch_res = await self.svc.geo_gateway.fetch_tiles_batch_b64(
-                [{"id": "tj1", "path": "/api/tile-proxy?url=https://tiles.openfreemap.org/planet"}]
+                [{"id": "tj1", "path": "/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/planet"}]
             )
             self.assertTrue(batch_res["items"][0]["ok"])
             import base64
 
             decoded_batch = json.loads(base64.b64decode(batch_res["items"][0]["b64"]).decode("utf-8"))
-            self.assertTrue(decoded_batch["tiles"][0].startswith("mcbridge://proxy?url=https://tiles.openfreemap.org/"))
+            self.assertTrue(decoded_batch["tiles"][0].startswith("mcbridge://proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/"))
             self.assertEqual(decoded_batch["tiles"][1], "https://evil.attacker.example/tiles/{z}/{x}/{y}.pbf")
 
         # 4) Direct SSRF attempts to /api/tile-proxy still strictly return HTTP 403
@@ -342,7 +342,7 @@ class TestMobileMapServerHttp(AioHTTPTestCase):
             "transport.handlers_core.decompress_gzip_bounded"
         ) as spy_hc_decomp:
             r_pbf = await self.client.get(
-                "/api/tile-proxy?url=https://tiles.openfreemap.org/planet/14/1/2.pbf",
+                "/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/planet/14/1/2.pbf",
                 headers={"Accept-Encoding": "gzip"},
             )
             self.assertEqual(r_pbf.status, 200)
@@ -354,8 +354,8 @@ class TestMobileMapServerHttp(AioHTTPTestCase):
         qs_tilejson = {
             "tilejson": "3.0.0",
             "tiles": [
-                "https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf?fmt=mvt&ver=2#frag",
-                "https://tiles.openfreemap.org/api/tile-proxy?url=https://tiles.openfreemap.org/planet",
+                "https://tiles.maps.eox.at/wmts/1.0.0/planet/{z}/{x}/{y}.pbf?fmt=mvt&ver=2#frag",
+                "https://tiles.maps.eox.at/wmts/1.0.0/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/planet",
             ],
         }
         raw_qs = json.dumps(qs_tilejson).encode("utf-8")
@@ -363,18 +363,18 @@ class TestMobileMapServerHttp(AioHTTPTestCase):
             raw_qs,
             "application/json",
             "http://100.64.0.9:6322/map/api",
-            source_url="https://tiles.openfreemap.org/planet",
+            source_url="https://tiles.maps.eox.at/wmts/1.0.0/planet",
         )
         self.assertTrue(changed)
         parsed_qs = json.loads(out_qs.decode("utf-8"))
         self.assertEqual(
             parsed_qs["tiles"][0],
-            "http://100.64.0.9:6322/map/api/tile-proxy?url=https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf?fmt=mvt%26ver=2%23frag",
+            "http://100.64.0.9:6322/map/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/planet/{z}/{x}/{y}.pbf?fmt=mvt%26ver=2%23frag",
         )
         # Already proxied URL MUST NOT be double-wrapped
         self.assertEqual(
             parsed_qs["tiles"][1],
-            "https://tiles.openfreemap.org/api/tile-proxy?url=https://tiles.openfreemap.org/planet",
+            "https://tiles.maps.eox.at/wmts/1.0.0/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/planet",
         )
 
         # Conditional 304 on rewritten TileJSON preserves Vary header (RFC 9110)
@@ -384,7 +384,7 @@ class TestMobileMapServerHttp(AioHTTPTestCase):
             new=AsyncMock(return_value=(raw_qs, "application/json")),
         ):
             r_first = await self.client.get(
-                "/api/tile-proxy?url=https://tiles.openfreemap.org/planet",
+                "/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/planet",
                 headers={
                     "X-Forwarded-Proto": "http",
                     "X-Forwarded-Host": "100.64.0.9:6322",
@@ -398,7 +398,7 @@ class TestMobileMapServerHttp(AioHTTPTestCase):
             self.assertIn("X-Forwarded-Prefix", r_first.headers.get("Vary", ""))
 
             r_304 = await self.client.get(
-                "/api/tile-proxy?url=https://tiles.openfreemap.org/planet",
+                "/api/tile-proxy?url=https://tiles.maps.eox.at/wmts/1.0.0/planet",
                 headers={
                     "X-Forwarded-Proto": "http",
                     "X-Forwarded-Host": "100.64.0.9:6322",
@@ -410,6 +410,48 @@ class TestMobileMapServerHttp(AioHTTPTestCase):
             self.assertIn("X-Forwarded-Prefix", r_304.headers.get("Vary", ""))
 
     # ------------------------------------------------- Hardening P0-2: WS + SSE dual broadcast for ui_prefs_updated
+    async def test_atomic_preferences_role_isolation_and_host_retry(self) -> None:
+        from unittest.mock import patch
+
+        svc = self.svc
+        initial = svc.get_ui_prefs()
+        with self.assertRaises(ValueError):
+            svc.update_ui_prefs({"dismiss_hint": "first", "map_layer_mode": "invalid"})
+        self.assertEqual(svc.get_ui_prefs(), initial)
+        await asyncio.gather(*(asyncio.to_thread(svc.update_ui_prefs, {"dismiss_hint": key}) for key in ("a", "b")))
+        self.assertTrue({"a", "b"}.issubset(svc.get_ui_prefs()["dismissed_hints"]))
+
+        rid, current, _, _ = svc.resolve_active_context()
+        other, target, _, _ = svc.resolve_active_context("other")
+        settings = {"role_id": other, "world_id": target.world_id, "ui_theme": "walnut", "route_line_mode": "ground_xray"}
+        saved = await svc.update_settings(settings)
+        self.assertEqual(saved["world"]["world_id"], target.world_id)
+        self.assertEqual(saved["ui_prefs"]["route_line_mode"], "ground_xray")
+        self.assertEqual(svc.storage.get_world(current.world_id), current)
+        self.assertNotEqual(svc.get_ui_prefs(role_id=rid)["route_line_mode"], "ground_xray")
+        with self.assertRaises(ValueError):
+            await svc.update_settings({**settings, "role_id": rid})
+        previous = dict(svc.config)
+        stored = svc.storage.load_all_settings()
+        with patch.object(svc.storage, "save_setting", side_effect=OSError("write failed")):
+            with self.assertRaises(OSError):
+                await svc.update_settings({"ui_theme": "night"})
+        self.assertEqual(svc.config, previous)
+        self.assertEqual(svc.storage.load_all_settings(), stored)
+
+        svc.attach_hooks(config_persist_fn=lambda _: False)
+        pending = await svc.update_settings({"ui_theme": "night"})
+        self.assertEqual(pending["host_status"], "pending")
+        self.assertIn("ui_theme", svc.storage.get_setting("host_config_pending"))
+        with self.assertRaises(ValueError):
+            await svc.update_settings({"base_settings_revision": saved["settings_revision"], "ui_theme": "dawn"})
+        attempts = []
+        svc.attach_hooks(config_persist_fn=attempts.append)
+        done = await svc.update_settings({})
+        self.assertEqual(done["host_status"], "confirmed")
+        self.assertEqual(attempts, [{"ui_theme": "night"}])
+        self.assertEqual(svc.storage.get_setting("host_config_pending"), [])
+
     async def test_hardening_p0_2_ui_prefs_updated_broadcasts_to_both_ws_and_sse(self) -> None:
         ws_events: list[tuple[str, dict]] = []
 

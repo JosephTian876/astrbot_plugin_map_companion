@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import sys
@@ -17,6 +18,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -163,6 +165,26 @@ class TestV330WorldSnapshotsAndCafe(unittest.IsolatedAsyncioTestCase):
             d_miss = await client.delete(f"/api/world/snapshots/{s1['snapshot_id']}")
             self.assertEqual(d_miss.status, 400)
 
+    def test_snapshot_pagination_counts_older_manual_saves_and_isolates_corruption(self) -> None:
+        rid, world, _, _ = self.svc.resolve_active_context()
+        for n in range(66):
+            self.svc.storage.insert_world_snapshot(
+                snapshot_id=f"save-{n:02}", role_id=rid, world_id=world.world_id,
+                slot_kind="manual" if n < 64 else "auto_pre_switch", name="saved", note="",
+                bundle_json='{"world":{},"places":[],"indoor_spaces":[]}' if n != 42 else "{",
+                presence_json="{}", ui_theme="dawn", created_at=123.0,
+            )
+        page = self.svc.list_world_snapshots(role_id=rid)
+        assert page["total"] == 66 and page["has_more"]
+        assert sum(bool(item["damaged"]) for item in page["snapshots"]) == 1
+        assert all("bundle_json" not in item for item in page["snapshots"])
+        following = self.svc.list_world_snapshots(role_id=rid, cursor=page["next_cursor"])
+        assert len(following["manual_slots"]) == 6 and not following["has_more"]
+        assert following["manual_slots"][-1]["snapshot_id"] == "save-00"
+        assert self.svc.list_world_snapshots(role_id=rid, slot_kind="manual")["total"] == 64
+        with self.assertRaises(ValueError):
+            self.svc.list_world_snapshots(role_id="other", cursor=page["next_cursor"])
+
     # 3. Safe apply_world_template 3 Modes + Full 1-Click Rollback
     async def test_safe_apply_modes_and_full_one_click_rollback(self) -> None:
         init_boot = await self.svc.get_bootstrap(role_id="role_v330")
@@ -286,6 +308,42 @@ class TestV330WorldSnapshotsAndCafe(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.svc.config["ui_theme"], "muji_paper")
 
     # 4. Auto-Snapshot 20-Slot Ring Buffer + Mutation Hooks
+    async def test_restore_protects_target_and_never_reuses_a_layout_revision(self) -> None:
+        svc = self.svc
+        storage = svc.storage
+        _, world, _, _ = svc.resolve_active_context()
+        saved = svc.create_world_snapshot({"name": "original"})
+        space = storage.list_indoor_spaces(world.world_id)[0]
+        space.layout_rev += 7
+        space.name = "another layout"
+        storage.upsert_indoor_space(space)
+        await svc.apply_world_template({"template_id": "campus_town", "mode": "switch_world"})
+        storage.save_setting("ui_theme", "dawn")
+        svc.config["ui_theme"] = "dawn"
+        before = _db_fingerprint(storage.db_path)
+        for method in ("insert_world_snapshot", "save_setting"):
+            with patch.object(storage, method, side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    await svc.restore_world_snapshot(saved["snapshot_id"])
+            self.assertEqual(_db_fingerprint(storage.db_path), before)
+            self.assertEqual(svc.config["ui_theme"], "dawn")
+        result = await svc.restore_world_snapshot(saved["snapshot_id"])
+        safety = storage.get_world_snapshot(result["safety_snapshot_id"])
+        self.assertEqual(safety["world_id"], world.world_id)
+        self.assertIn("another layout", safety["bundle_json"])
+        first = storage.get_indoor_space(space.space_id)
+        self.assertGreater(first.layout_rev, space.layout_rev)
+        await svc.restore_world_snapshot(saved["snapshot_id"])
+        second = storage.get_indoor_space(space.space_id)
+        self.assertGreater(second.layout_rev, first.layout_rev)
+        self.assertIsNotNone(storage.get_indoor_revision(space.space_id, second.layout_rev))
+        before = _db_fingerprint(storage.db_path)
+        with self.assertRaises(FileNotFoundError):
+            await svc.apply_world_template({"template_id": "missing"})
+        with self.assertRaises(ValueError):
+            await svc.apply_world_template({"template_id": "campus_town", "mode": "indoor_only", "target_place_id": "missing"})
+        self.assertEqual(_db_fingerprint(storage.db_path), before)
+
     async def test_auto_snapshot_ring_buffer_and_mutation_hooks(self) -> None:
         await self.svc.get_bootstrap(role_id="role_v330")
         manual = self.svc.create_world_snapshot({"role_id": "role_v330", "name": "永久手动存档", "note": "keep"})
@@ -333,11 +391,97 @@ class TestV330WorldSnapshotsAndCafe(unittest.IsolatedAsyncioTestCase):
             }, ensure_ascii=False)
 
         self.svc._llm_callable = _fake_remodel_llm
+        before = _db_fingerprint(self.svc.storage.db_path)
         remodel = await self.svc.ai_remodel_indoor_space(
             {"role_id": "role_v330", "prompt": "暖木色书房配大落地窗与地毯"}
         )
         self.assertTrue(remodel.get("ok"))
-        self.assertTrue(remodel.get("rollback_snapshot_id"))
+        self.assertFalse(remodel.get("rollback_snapshot_id"))
+        self.assertEqual(before, _db_fingerprint(self.svc.storage.db_path))
+        target = {k: remodel[k] for k in ("role_id", "world_id", "place_id", "space_id", "base_rev")}
+        saved = await self.svc.update_indoor_space({
+            **target, "action": "save_draft", "floors": remodel["draft_space"]["floors"],
+        })
+        self.assertTrue(saved.get("rollback_snapshot_id"))
+        self.assertEqual(saved["layout_rev"], target["base_rev"] + 1)
+
+    async def test_confirmed_editor_layout_uses_its_canvas_and_rejects_partial_writes(self) -> None:
+        rid, world, _, place = self.svc.resolve_active_context()
+        storage = self.svc.storage
+        space = storage.require_indoor_space(place.indoor_space_id, world.world_id, place.place_id)
+        space.viewbox = "100 -20 1200 800"
+        storage.upsert_indoor_space(space)
+        target = dict(role_id=rid, world_id=world.world_id, place_id=place.place_id,
+                      space_id=space.space_id, base_rev=space.layout_rev)
+        room = space.rooms[0].to_dict()
+        room.update(x=740, y=210, w=480, h=460, anchor=[0.8, 0.6],
+                    windows=[{"x": 760 + 45 * i, "y": 210, "w": 25} for i in range(7)],
+                    furniture=[{"item_id": f"lamp-{i}", "type": "lamp", "variant": i, "x": 760 + i % 8 * 40,
+                                "y": 230 + i // 8 * 40, "w": 20, "h": 20} for i in range(40)])
+        change = {**target, "action": "save_draft", "floors": [{"floor_id": "F1", "rooms": [room]}],
+                  "rooms": [room]}
+        before = _db_fingerprint(storage.db_path)
+        for invalid in (
+            {**change, "base_rev": 0}, {**change, "world_id": "gone"}, {**change, "role_id": "other"},
+            {**change, "rooms": [{**room, "furniture": room["furniture"] + [{"type": "lamp"}]}]},
+            {**change, "rooms": [{**room, "x": float("nan")}]}, {**change, "rooms": [{"room_id": "gone"}]},
+            {**target, "action": "add_floor", "floor_id": "F1", "label": "overwrite"},
+        ):
+            with self.assertRaises(ValueError):
+                await self.svc.update_indoor_space(invalid)
+        for method in ("insert_world_snapshot", "save_indoor_revision", "upsert_indoor_space"):
+            with patch.object(storage, method, side_effect=OSError("disk")):
+                with self.assertRaises(OSError):
+                    await self.svc.update_indoor_space(change)
+        self.assertEqual(before, _db_fingerprint(storage.db_path))
+        saved = await self.svc.update_indoor_space(change)
+        loaded = storage.get_indoor_space(space.space_id).to_dict()
+        for result in (loaded["rooms"][0], loaded["floors"][0]["rooms"][0], saved["indoor_space"]["rooms"][0]):
+            self.assertEqual(result["bounds"], [740, 210, 480, 460])
+            self.assertEqual(result["anchor"], [0.8, 0.6])
+            self.assertEqual(result["role_anchor"], {"x": 1060, "y": 460})
+            self.assertEqual(result["windows"], room["windows"])
+            self.assertEqual([item["variant"] for item in result["furniture"]], list(range(40)))
+        self.assertEqual(loaded["layout_rev"], space.layout_rev + 1)
+        self.assertTrue(storage.get_indoor_revision(space.space_id, space.layout_rev))
+        self.assertTrue(storage.get_indoor_revision(space.space_id, loaded["layout_rev"]))
+        with self.assertRaises(ValueError):
+            await self.svc.update_indoor_space(change)
+        restored = await self.svc.update_world_anchors({
+            **target, "base_rev": loaded["layout_rev"], "target": "indoor",
+            "anchors": {room["room_id"]: [0.69, 0.5]},
+        })
+        self.assertEqual(restored["indoor_space"]["rooms"][0]["role_anchor"], {"x": 928, "y": 380})
+        self.assertEqual(restored["layout_rev"], loaded["layout_rev"] + 1)
+
+    async def test_room_invitation_requires_saved_room_and_replays_once(self) -> None:
+        rid, world, position, place = self.svc.resolve_active_context()
+        storage = self.svc.storage
+        space = storage.require_indoor_space(place.indoor_space_id, world.world_id, place.place_id)
+        room_id = next(room.room_id for room in space.rooms if room.room_id != position.room_id)
+        request = dict(role_id=rid, world_id=world.world_id, place_id=place.place_id,
+                       space_id=space.space_id, base_rev=space.layout_rev, action="enter_room",
+                       room_id=room_id, request_id="invite-once")
+        before = _db_fingerprint(storage.db_path)
+        for stale in (dict(room_id="new-draft"), dict(base_rev=0), dict(space_id="missing"),
+                      dict(place_id="missing"), dict(world_id="missing")):
+            with self.assertRaises(ValueError):
+                await self.svc.presence_action({**request, **stale})
+        self.assertEqual(before, _db_fingerprint(storage.db_path))
+        with patch.object(self.svc, "_maybe_trigger_auto_scene_art", return_value=None) as trigger:
+            results = await asyncio.gather(*(self.svc.presence_action(request) for _ in range(8)))
+            self.assertEqual(trigger.await_count, 1)
+        self.assertEqual(sum(bool(x["deduplicated"]) for x in results), 7)
+        for result in results:
+            self.assertEqual(result["presence"]["room_id"], room_id)
+            self.assertEqual(result["scene_snapshot"]["room_id"], room_id)
+        other = next(room.room_id for room in space.rooms if room.room_id != room_id)
+        with self.assertRaises(ValueError):
+            await self.svc.presence_action({**request, "room_id": other})
+        await self.svc.presence_action({**request, "room_id": other, "request_id": "next"})
+        with self.assertRaises(ValueError):
+            await self.svc.presence_action(request)
+        self.assertEqual(storage.get_presence(rid).room_id, other)
 
     # 5. Static Cache-Control: no-cache + ETag/304 & AstrBot Bridge Routes
     async def test_static_cache_headers_and_snapshot_bridge_routes(self) -> None:

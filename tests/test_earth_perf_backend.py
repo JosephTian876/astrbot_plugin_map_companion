@@ -178,8 +178,19 @@ def test_style_consolidate_transportation_lossless() -> None:
     orig_layers = _build_liberty_58_road_layers()
     orig_trans = [l for l in orig_layers if l.get("type") == "line" and l.get("source-layer") == "transportation"]
     assert len(orig_trans) == 58
+    # Adjacent layers use distinct visibility thresholds. Interpolating between
+    # those boundaries leaks roads into the previous zoom interval.
+    assert consolidate_transportation_layers(orig_layers) == orig_layers
 
-    merged_layers = consolidate_transportation_layers(orig_layers)
+    # Exercise the same 58 layers with a common visible interval. Preserve
+    # the original dashed-layer, batch-count, painter order and curve tests.
+    for layer in orig_trans:
+        if "line-dasharray" not in layer["paint"]:
+            layer["minzoom"] = 5
+    # The per-feature representation has the same style math, but the
+    # renderer can round antialiased colors differently from uniform colors.
+    assert len(consolidate_transportation_layers(orig_layers)) > 10
+    merged_layers = consolidate_transportation_layers(orig_layers, feature_colors=True)
     merged_trans = [l for l in merged_layers if l.get("type") == "line" and l.get("source-layer") == "transportation"]
     # 54 solid road layers -> 6 batches (tunnel/surface/bridge × casing/fill) + 4 dashed = 10 total!
     assert len(merged_trans) <= 14, f"Expected <=14 transportation:line layers, got {len(merged_trans)}"
@@ -313,8 +324,8 @@ async def test_tile_etag_cached_and_immutable_header() -> None:
         storage = MapStorage(tmp / "map.sqlite3")
         gw = GeoGateway(storage, {})
         try:
-            pbf_url = "https://tiles.openfreemap.org/planet/20261122_124456_pt/14/8934/5681.pbf"
-            gw.disk_cache.put_mem(f"proxy:{pbf_url}", b"PBF-BYTES-0123456789", "application/x-protobuf", ttl_seconds=3600)
+            pbf_url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/14/8934/5681.png"
+            gw.disk_cache.put_mem(f"terrain:proxy:{pbf_url}", b"PBF-BYTES-0123456789", "image/png", ttl_seconds=3600)
             gw.disk_cache.put_mem("terrain:aws_terrarium:10:536:358", b"DEM-PNG-BYTES", "image/png", ttl_seconds=3600)
             gw.disk_cache.put_mem("esri_satellite:10:536:358", b"JPG-BYTES", "image/jpeg", ttl_seconds=1800)
 
@@ -359,49 +370,25 @@ async def test_tile_etag_cached_and_immutable_header() -> None:
 
 @pytest.mark.asyncio
 async def test_openfreemap_vector_neighbor_prefetch() -> None:
+    from core.style_optimizer import consolidate_transportation_layers
+
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         storage = MapStorage(tmp / "map.sqlite3")
         gw = GeoGateway(storage, {})
         try:
-            # Before any OpenFreeMap style resolves a template -> graceful HTTP 200 skip (0 errors)
-            skip_res = gw.schedule_neighbor_prefetch("openfreemap_vector", 15, 17868, 11362)
-            assert skip_res["ok"] is True
-            assert skip_res["skipped"] is True
-            assert skip_res["scheduled"] == 0
+            # openfreemap_vector is intentionally excluded from remote neighbor prefetch allowlist
+            with pytest.raises(PermissionError):
+                gw.schedule_neighbor_prefetch("openfreemap_vector", 15, 17868, 11362)
 
-            # Enhance style captures versioned .pbf template automatically AND consolidates road layers
-            raw_style = {
-                "version": 8,
-                "sources": {
-                    "openmaptiles": {
-                        "type": "vector",
-                        "tiles": ["https://tiles.openfreemap.org/planet/20261122_124456_pt/{z}/{x}/{y}.pbf"],
-                    }
-                },
-                "layers": _build_liberty_58_road_layers(),
-            }
-            enhanced = gw._enhance_openfreemap_style(raw_style, theme_id="muji_paper", tile_base_url="/api", style_mode="vector3d")
-            assert gw._active_openfreemap_tile_template == "https://tiles.openfreemap.org/planet/20261122_124456_pt/{z}/{x}/{y}.pbf"
-            trans_after = [l for l in enhanced["layers"] if l.get("type") == "line" and l.get("source-layer") == "transportation"]
+            # Road layer consolidator remains active for local vector styles with common zoom interval
+            road_layers = _build_liberty_58_road_layers()
+            for layer in road_layers:
+                if layer.get("type") == "line" and "line-dasharray" not in (layer.get("paint") or {}):
+                    layer["minzoom"] = 5
+            consolidated = consolidate_transportation_layers(road_layers, feature_colors=True)
+            trans_after = [l for l in consolidated if l.get("type") == "line" and l.get("source-layer") == "transportation"]
             assert len(trans_after) <= 14
-
-            # z=15 clamps to z=14 parent (x >> 1, y >> 1) and warms all 8 1-ring .pbf neighbors
-            fetched_urls: list[str] = []
-
-            async def _fake_pbf(url: str, **_kw: Any):
-                fetched_urls.append(url)
-                return (200, b"PBF-NEIGHBOR", "application/x-protobuf")
-
-            with patch("core.geo_gateway.http_get_bytes", side_effect=_fake_pbf):
-                res = await gw.schedule_neighbor_prefetch("openfreemap_vector", 15, 17868, 11362, wait_for_completion=True)
-            assert res["ok"] is True
-            assert res["z"] == 14
-            assert res["x"] == 8934
-            assert res["y"] == 5681
-            assert res["prefetched"] == 8
-            assert len(fetched_urls) == 8
-            assert all("/planet/20261122_124456_pt/14/" in u for u in fetched_urls)
         finally:
             await gw.shutdown_prefetch()
             storage.close()

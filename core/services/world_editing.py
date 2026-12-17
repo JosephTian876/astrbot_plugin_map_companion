@@ -6,15 +6,17 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 
 from __future__ import annotations
 
+import asyncio
 import math
-import re
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
 from ..coord_transform import haversine_km
 from ..fog_of_war import WORLD_FAMILIARITY_LABELS, resolve_discovered_place_ids
-from ..world_models import PlaceNode, RoomSpec, TransitEdge, new_id, utc_now_iso
+from ..world_models import PlaceNode, TransitEdge, new_id, utc_now_iso
+from ..world_editor import WorldEdit, backdrop_revision, edge_from_patch, primary_home, world_revision
+from ..world_snapshots import capture_world_snapshot
 from ..world_vision import analyze_world_map_with_vision
 from .base import MapServiceBase
 
@@ -33,31 +35,26 @@ class WorldEditingMixin(MapServiceBase):
         pid = str(place_id or "").strip()
         if pid:
             found = self.storage.get_place(world_id, pid)
-            if found is not None:
-                return found
-        pname = str(place_name or "").strip().lower()
-        if pname:
-            clean_q = re.sub(r"\s*[\(（][^)）]*[\)）]\s*", "", pname).strip()
-            places = self.storage.list_places(world_id)
-            for p in places:
-                pn = str(p.name or "").strip().lower()
-                pb = re.sub(r"\s*[\(（][^)）]*[\)）]\s*", "", pn).strip()
-                if pname == pn or (clean_q and clean_q == pb):
-                    return p
-            for p in places:
-                pn = str(p.name or "").strip().lower()
-                if pname in pn or (clean_q and clean_q in pn):
-                    return p
-        return fallback
+            if found is None:
+                raise ValueError("目标地标已变更，请重新选择。")
+            return found
+        name = str(place_name or "").strip().casefold()
+        if not name:
+            return fallback
+        places = self.storage.list_places(world_id)
+        exact = [place for place in places if place.name.strip().casefold() == name]
+        matches = exact or [place for place in places if name in place.name.casefold()]
+        if not matches and fallback is None:
+            return None
+        if len(matches) != 1:
+            raise ValueError("没有唯一匹配的地标，请按地点编号重新选择。")
+        return matches[0]
 
     async def update_world_anchors(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Persist interactively dragged room anchors (indoor) or landmark pins (vector map)."""
         target = str(payload.get("target") or "indoor").strip().lower()
         if target not in ("indoor", "vector"):
             raise ValueError("target 仅支持 indoor 或 vector。")
-        _, world, presence, current_place = self.resolve_active_context(
-            payload.get("role_id"), payload.get("world_id")
-        )
         raw_anchors = payload.get("anchors")
         if not isinstance(raw_anchors, (list, Mapping)) or not raw_anchors:
             raise ValueError("请提供要保存的锚点坐标列表。")
@@ -94,48 +91,19 @@ class WorldEditingMixin(MapServiceBase):
                 )
 
         if target == "indoor":
-            space_id = str(payload.get("space_id") or current_place.indoor_space_id or "").strip()
-            space = self.storage.get_indoor_space(space_id) if space_id else None
-            if space is None:
-                spaces = self.storage.list_indoor_spaces(world.world_id)
-                space = spaces[0] if spaces else None
-            if space is None:
-                raise ValueError("当前世界尚未配置室内空间，无法校准房间锚点。")
-            vb_parts = str(space.viewbox or "0 0 640 440").strip().split()
-            vb_w = float(vb_parts[2]) if len(vb_parts) >= 4 else 640.0
-            vb_h = float(vb_parts[3]) if len(vb_parts) >= 4 else 440.0
-            updated_rooms: list[RoomSpec] = []
-            changed_count = 0
-            for room in space.rooms:
-                if room.room_id in anchor_map:
-                    ax, ay = anchor_map[room.room_id]
-                    ra_x = round(ax * vb_w, 2)
-                    ra_y = round(ay * vb_h, 2)
-                    updated_rooms.append(
-                        replace(
-                            room,
-                            anchor=[ax, ay],
-                            role_anchor={"x": ra_x, "y": ra_y},
-                        )
-                    )
-                    changed_count += 1
-                else:
-                    updated_rooms.append(room)
-            updated_space = replace(space, rooms=updated_rooms)
-            self.storage.upsert_indoor_space(updated_space)
-            all_spaces = self.storage.list_indoor_spaces(world.world_id)
-            snap = await self._build_snapshot_async(world=world, presence=presence, place=current_place)
-            self._schedule_broadcast(
-                "scene_update",
-                {"scene_snapshot": snap.to_dict(), "indoor_space": updated_space.to_dict()},
-            )
-            return {
-                "target": "indoor",
-                "updated_count": changed_count,
-                "indoor_space": updated_space.to_dict(),
-                "indoor_spaces": [s.to_dict() for s in all_spaces],
-            }
+            if not anchor_map:
+                raise ValueError("请指定要保存定位点的房间。")
+            result = await self.update_indoor_space({
+                **{key: payload[key] for key in ("world_id", "role_id", "place_id", "space_id", "scope", "base_rev")
+                   if key in payload},
+                "action": "save_draft",
+                "rooms": [{"room_id": key, "anchor": point} for key, point in anchor_map.items()],
+            })
+            return {**result, "target": "indoor", "updated_count": len(anchor_map)}
 
+        _, world, presence, current_place = await asyncio.to_thread(
+            self.resolve_active_context, payload.get("role_id"), payload.get("world_id")
+        )
         # target == "vector"
         places = self.storage.list_places(world.world_id)
         updated_places: list[PlaceNode] = []
@@ -198,7 +166,7 @@ class WorldEditingMixin(MapServiceBase):
 
         if tgt == "indoor":
             sid = (space_id or current_place.indoor_space_id or "").strip()
-            space = self.storage.get_indoor_space(sid) if sid else None
+            space = self.storage.require_indoor_space(sid, world.world_id) if sid else None
             if space is None:
                 spaces = self.storage.list_indoor_spaces(world.world_id)
                 space = spaces[0] if spaces else None
@@ -333,7 +301,7 @@ class WorldEditingMixin(MapServiceBase):
                     lat=float(current_place.lat),
                     lng=float(current_place.lng),
                     limit=2,
-                    mode="all",
+                    mode="all", purpose="calibrate",
                 )
                 for h in hits:
                     if str(h.get("source") or "") in ("amap_direct", "amap_server_proxy", "nominatim", "photon"):
@@ -411,409 +379,234 @@ class WorldEditingMixin(MapServiceBase):
             "world_id": world.world_id,
         }
 
-    def upsert_place(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        world_id = str(payload.get("world_id") or "").strip()
-        role_id_hint = payload.get("role_id")
-        if not world_id:
-            _, world, _, _ = self.resolve_active_context(role_id_hint)
-            world_id = world.world_id
-        place_raw = payload.get("place") if isinstance(payload.get("place"), Mapping) else payload
-        pid = str(place_raw.get("place_id") or place_raw.get("id") or "").strip()
-        prev = self.storage.get_place(world_id, pid) if pid else None
-        merged_raw = {**prev.to_dict(), **dict(place_raw)} if prev is not None else dict(place_raw)
-        place = PlaceNode.from_dict(merged_raw, default_world_id=world_id)
-        coords_moved = prev is not None and (
-            abs(float(prev.lat) - float(place.lat)) > 1e-7
-            or abs(float(prev.lng) - float(place.lng)) > 1e-7
-        )
-        if coords_moved and "approx_coord" in place.tags:
-            place = replace(place, tags=[t for t in place.tags if t != "approx_coord"])
-        self.storage.upsert_place(place)
+    def _persist_world_edit(self, editor: WorldEdit, payload):
+        world, active, nodes, edges, links = editor.prepare(payload)
+        wid = world.world_id
+        removed = editor.places.keys() - nodes.keys()
+        removed_routes = editor.edges.keys() - edges.keys()
+        recovery = ""
+        if removed or removed_routes or links:
+            recovery = capture_world_snapshot(
+                self, role_id=world.role_id, world_id=wid, slot_kind="auto_pre_world_edit",
+                name=f"编辑「{world.name}」前自动回档点",
+            )["snapshot_id"]
+        moved = set()
+        for pid, node in nodes.items():
+            old = editor.places.get(pid)
+            if old == node:
+                continue
+            if old and (old.lat, old.lng) != (node.lat, node.lng):
+                moved.add(pid)
+            self.storage.upsert_place(node)
+        for sid, pid in links.items():
+            old = editor.spaces[sid]
+            if old.place_id != pid:
+                self.storage.rebind_indoor_space(old, pid)
+        for pid in removed:
+            self.storage.delete_place(wid, pid)
+        for eid in removed_routes:
+            self.storage.delete_edge(wid, eid)
+        for eid, edge in edges.items():
+            if edge.origin in ("planned", "preset") and moved.intersection((edge.from_place_id, edge.to_place_id)):
+                start, end = nodes[edge.from_place_id], nodes[edge.to_place_id]
+                km = round(haversine_km(start.lat, start.lng, end.lat, end.lng), 2)
+                duration = self.routing_engine.estimate_duration_min(km, edge.mode)
+                edge = replace(edge, distance_km=km, duration_min=round(duration, 1), waypoints=[])
+                edges[eid] = edge
+            if editor.edges.get(eid) != edge:
+                self.storage.upsert_edge(edge)
+        self.storage.upsert_world(world)
+        if active != editor.presence:
+            self.storage.upsert_presence(active)
+        return world, active, list(nodes.values()), list(edges.values()), recovery
 
-        canvas_moved = prev is not None and (
-            abs(float(prev.canvas_x) - float(place.canvas_x)) > 1e-5
-            or abs(float(prev.canvas_y) - float(place.canvas_y)) > 1e-5
-        )
-        # Optional user_home cascade when explicitly requested on a home place edit
-        if (
-            coords_moved
-            and bool(payload.get("sync_user_home"))
-            and (place.kind == "home" or bool(place.indoor_space_id))
-        ):
-            self.config["user_home_lat"] = round(float(place.lat), 6)
-            self.config["user_home_lng"] = round(float(place.lng), 6)
-            self.storage.save_setting("user_home_lat", self.config["user_home_lat"])
-            self.storage.save_setting("user_home_lng", self.config["user_home_lng"])
-            if place.city:
-                self.config["user_home_city"] = place.city
-                self.storage.save_setting("user_home_city", place.city)
-        edges = self.storage.list_edges(world_id)
-        if coords_moved and edges:
-            places_by_id = {p.place_id: p for p in self.storage.list_places(world_id)}
-            updated_edges: list[TransitEdge] = []
-            for edge in edges:
-                if edge.from_place_id == place.place_id or edge.to_place_id == place.place_id:
-                    p_from = places_by_id.get(edge.from_place_id)
-                    p_to = places_by_id.get(edge.to_place_id)
-                    if p_from is not None and p_to is not None:
-                        dist_km = round(haversine_km(p_from.lat, p_from.lng, p_to.lat, p_to.lng), 2)
-                        dur_min = round(
-                            self.routing_engine.estimate_duration_min(dist_km, edge.mode),
-                            1,
-                        )
-                        edge = replace(
-                            edge,
-                            distance_km=dist_km,
-                            duration_min=dur_min,
-                            waypoints=[],
-                        )
-                        self.storage.upsert_edge(edge)
-                updated_edges.append(edge)
-            edges = updated_edges
-
-        out: dict[str, Any] = {
-            "place": place.to_dict(),
-            "edges": [e.to_dict() for e in edges],
+    def _world_edit_result(self, world, active, places, edges, recovery="", **extra):
+        current = next(p for p in places if p.place_id == active.current_place_id)
+        snapshot = self._build_snapshot_sync(world=world, presence=active, place=current, scope_kind="private")
+        revision = world_revision(world, places, edges)
+        result = {
+            "world": {**world.to_dict(), "home_place_id": primary_home(world, places)},
+            "role_id": world.role_id, "world_id": world.world_id, "world_revision": revision,
+            "backdrop_revision": backdrop_revision(world), "rollback_snapshot_id": recovery,
+            "places": [p.to_dict() for p in places], "edges": [e.to_dict() for e in edges],
+            "presence": active.to_dict(), "scene_snapshot": snapshot.to_dict(),
+            **self._build_virtual_sync_fields(
+                world=world, places=places, edges=edges,
+                indoor_spaces=self.storage.list_indoor_spaces(world.world_id), presence=active,
+            ),
+            **extra,
         }
-        if coords_moved or canvas_moved or prev is None:
-            try:
-                _rid, world, presence, cur_place = self.resolve_active_context(role_id_hint, world_id)
-                if (
-                    coords_moved
-                    and presence.world_id == world_id
-                    and presence.current_place_id == place.place_id
-                    and presence.state != "commuting"
-                ):
-                    presence = self.storage.upsert_presence(
-                        replace(
-                            presence,
-                            current_lat=place.lat,
-                            current_lng=place.lng,
-                            updated_at=utc_now_iso(),
-                        )
-                    )
-                    cur_place = place
-                snap = self._build_snapshot_sync(
-                    world=world,
-                    presence=presence,
-                    place=cur_place,
-                    scope_kind=self._normalize_scope(payload),
-                )
-                all_places = [p.to_dict() for p in self.storage.list_places(world_id)]
-                snap_dict = snap.to_dict()
-                pres_dict = presence.to_dict()
-                out["presence"] = pres_dict
-                out["scene_snapshot"] = snap_dict
-                out["places"] = all_places
-                self._schedule_broadcast(
-                    "scene_update",
-                    {
-                        "scene_snapshot": snap_dict,
-                        "presence": pres_dict,
-                        "places": all_places,
-                        "edges": out["edges"],
-                    },
-                )
-            except Exception:
-                pass
-        return out
+        self._schedule_broadcast("scene_update", result)
+        self._schedule_broadcast("world_updated", {
+            "role_id": world.role_id, "world_id": world.world_id, "world_revision": revision,
+        })
+        return result
+
+    def upsert_place(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        raw = payload.get("place", payload)
+        if not isinstance(raw, Mapping):
+            raise ValueError("地标格式无效。")
+        action = str(payload.get("action") or "upsert")
+        if action not in ("create", "update", "upsert"):
+            raise ValueError("请选择新增或修改地标。")
+        pid = str(raw.get("place_id") or raw.get("id") or "").strip() or new_id("place")
+        if "sync_user_home" in payload and type(payload["sync_user_home"]) is not bool:
+            raise ValueError("请明确是否同步用户居所。")
+        with self.storage.transaction():
+            editor = WorldEdit.open(self, payload)
+            old = editor.places.get(pid)
+            if action == "create" and old:
+                raise ValueError("地标编号已存在，不能覆盖。")
+            if action == "update" and not old:
+                raise ValueError("原地标已移除，请重新选择。")
+            if not old and not str(raw.get("name") or "").strip():
+                raise ValueError("请填写地标名称。")
+            places = [{"place_id": key} if key != pid else {**raw, "place_id": pid} for key in editor.places]
+            if not old:
+                places.append({**raw, "place_id": pid})
+            change = {**payload, "places": places}
+            if "fog_state" in raw and old and raw["fog_state"] != old.fog_state:
+                change["fog_changes"] = {pid: raw["fog_state"]}
+            saved = self._persist_world_edit(editor, change)
+            place = next(p for p in saved[2] if p.place_id == pid)
+            if payload.get("sync_user_home") and (place.kind == "home" or pid == primary_home(saved[0], saved[2])):
+                fields = {"user_home_lat": round(place.lat, 6), "user_home_lng": round(place.lng, 6)}
+                if place.city:
+                    fields["user_home_city"] = place.city
+                for key, value in fields.items():
+                    self.storage.save_setting(key, value)
+                self.storage.after_commit(lambda: self.config.update(fields))
+        return self._world_edit_result(*saved, place=place.to_dict())
 
     def delete_place(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        world_id = str(payload.get("world_id") or "").strip()
-        role_id_hint = payload.get("role_id")
-        place_id = str(payload.get("place_id") or "").strip()
-        if not world_id:
-            _, world, _, _ = self.resolve_active_context(role_id_hint)
-            world_id = world.world_id
-        if not place_id:
-            raise ValueError("place_id is required")
-        deleted = self.storage.delete_place(world_id, place_id)
-        out: dict[str, Any] = {"deleted": bool(deleted), "place_id": place_id}
-        if deleted:
-            try:
-                _rid, world, presence, _ = self.resolve_active_context(role_id_hint, world_id)
-                remaining = self.storage.list_places(world_id)
-                if presence.world_id == world_id and presence.current_place_id == place_id:
-                    fallback = next(
-                        (p for p in remaining if p.kind == "home" or p.indoor_space_id),
-                        remaining[0] if remaining else None,
-                    )
-                    if fallback is not None:
-                        presence = self.storage.upsert_presence(
-                            replace(
-                                presence,
-                                current_place_id=fallback.place_id,
-                                current_lat=fallback.lat,
-                                current_lng=fallback.lng,
-                                current_room_id=None,
-                                updated_at=utc_now_iso(),
-                            )
-                        )
-                    else:
-                        presence = self.storage.upsert_presence(
-                            replace(
-                                presence,
-                                current_place_id="",
-                                current_room_id=None,
-                                updated_at=utc_now_iso(),
-                            )
-                        )
-                    out["presence"] = presence.to_dict()
-                out["places"] = [p.to_dict() for p in remaining]
-                out["edges"] = [e.to_dict() for e in self.storage.list_edges(world_id)]
-                self._schedule_broadcast(
-                    "scene_update",
-                    {"places": out["places"], "edges": out["edges"], **({"presence": out["presence"]} if "presence" in out else {})},
-                )
-            except Exception:
-                pass
-        return out
+        pid = str(payload.get("place_id") or "").strip()
+        if not pid:
+            raise ValueError("请指定要删除的地标。")
+        with self.storage.transaction():
+            editor = WorldEdit.open(self, payload)
+            if pid not in editor.places:
+                return {"deleted": False, "place_id": pid, "world_revision": editor.revision}
+            places = [{"place_id": key} for key in editor.places if key != pid]
+            options = {**payload, "places": places}
+            if pid == editor.presence.current_place_id and not payload.get("current_place_id") and places:
+                remaining = [editor.places[x["place_id"]] for x in places]
+                options["current_place_id"] = primary_home(editor.world, remaining) or remaining[0].place_id
+            saved = self._persist_world_edit(editor, options)
+        return self._world_edit_result(*saved, deleted=True, place_id=pid)
 
     def upsert_edge(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        world_id = str(payload.get("world_id") or "").strip()
-        if not world_id:
-            _, world, _, _ = self.resolve_active_context(payload.get("role_id"))
-            world_id = world.world_id
-        from_id = str(payload.get("from_place_id") or "").strip()
-        to_id = str(payload.get("to_place_id") or "").strip()
-        if not from_id or not to_id:
-            raise ValueError("from_place_id and to_place_id are required")
-        p_from = self.storage.get_place(world_id, from_id)
-        p_to = self.storage.get_place(world_id, to_id)
-        dist_km = haversine_km(p_from.lat, p_from.lng, p_to.lat, p_to.lng) if (p_from and p_to) else 0.0
-        mode = str(payload.get("mode") or self.routing_engine.infer_mode(dist_km))
-        dur = payload.get("duration_min")
-        duration_min = float(dur) if dur is not None else self.routing_engine.estimate_duration_min(dist_km, mode)
-        edge = TransitEdge.from_dict(
-            {
-                **dict(payload),
-                "world_id": world_id,
-                "mode": mode,
-                "duration_min": duration_min,
-                "distance_km": round(dist_km, 2),
-            },
-            default_world_id=world_id,
+        raw = payload.get("edge", payload)
+        if not isinstance(raw, Mapping):
+            raise ValueError("路线格式无效。")
+        with self.storage.transaction():
+            editor = WorldEdit.open(self, payload)
+            prior = editor.edges.get(raw.get("edge_id"))
+            if payload.get("action") == "create" and prior:
+                raise ValueError("路线编号已存在。")
+            if payload.get("action") == "update" and not prior:
+                raise ValueError("原路线已移除。")
+            edge = edge_from_patch(raw, editor.world, editor.places, prior, routing=self.routing_engine)
+            if payload.get("action") == "create" and edge.edge_id in editor.edges:
+                raise ValueError("路线编号已存在。")
+            self.storage.upsert_edge(edge)
+            editor.edges[edge.edge_id] = edge
+        return self._world_edit_result(
+            editor.world, editor.presence, list(editor.places.values()), list(editor.edges.values()), edge=edge.to_dict(),
         )
-        self.storage.upsert_edge(edge)
-        return {"edge": edge.to_dict()}
 
     async def update_world_familiarity(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Update 3-level world exploration familiarity (`all_known` / `mostly_known` / `fog_explore`)."""
-        scope = self._normalize_scope(payload)
-        _, world, presence, current_place = self.resolve_active_context(
-            payload.get("role_id"), payload.get("world_id")
-        )
-        raw_mode = str(payload.get("world_familiarity") or payload.get("mode") or "mostly_known").strip().lower()
-        if raw_mode not in WORLD_FAMILIARITY_LABELS:
-            raise ValueError("世界熟知度无效，请选择 all_known / mostly_known / fog_explore。")
+        mode = str(payload.get("world_familiarity") or payload.get("mode") or "").strip().lower()
+        if mode not in WORLD_FAMILIARITY_LABELS:
+            raise ValueError("请选择有效的世界探索模式。")
+        reset = payload.get("reset_fog", False)
+        keep = payload.get("keep_visited", True)
+        if type(reset) is not bool or type(keep) is not bool or (reset and mode != "fog_explore"):
+            raise ValueError("请明确重置范围和是否保留已访地点。")
 
-        places = self.storage.list_places(world.world_id)
-        if bool(payload.get("reset_fog", False)) and raw_mode == "fog_explore":
-            # Keep home & current place discovered; cloak all other places until visited!
-            keep = [current_place.place_id]
-            for p in places:
-                if p.fog_state == "home" and p.place_id not in keep:
-                    keep.append(p.place_id)
-            discovered = keep
-        elif raw_mode == "all_known":
-            discovered = [p.place_id for p in places]
-        else:
-            discovered = resolve_discovered_place_ids(
-                places,
-                existing_ids=world.discovered_place_ids,
-                current_place_id=current_place.place_id,
-            )
+        def _commit():
+            with self.storage.transaction():
+                editor = WorldEdit.open(self, payload)
+                world, presence = editor.world, editor.presence
+                places = list(editor.places.values())
+                discovered = world.discovered_place_ids
+                legacy = (world.world_familiarity == "all_known" and not world.vector_map.get("fog_revision")
+                          and set(discovered) == editor.places.keys())
+                if reset or legacy:
+                    discovered = [
+                        p.place_id for p in places
+                        if p.fog_state == "home" or ((legacy or keep) and p.visit_count > 0)
+                    ]
+                progress = resolve_discovered_place_ids(
+                    places, existing_ids=discovered, current_place_id=presence.current_place_id,
+                )
+                vec = dict(world.vector_map)
+                if reset or legacy or not vec.get("fog_revision"):
+                    vec["fog_revision"] = new_id("fog")
+                updated_world = replace(
+                    world, world_familiarity=mode, discovered_place_ids=progress, vector_map=vec, updated_at=utc_now_iso(),
+                )
+                self.storage.upsert_world(updated_world)
+                rows = list(editor.edges.values())
+            result = self._world_edit_result(updated_world, presence, places, rows)
+            result["config"] = {**self._public_config(), "world_familiarity": mode}
+            result["explored_place_ids"] = progress
+            result["keep_visited"] = keep if reset else None
+            if mode == "all_known":
+                # Preserve the old visible-list response without storing temporary visibility as visits.
+                result["world"] = {**result["world"], "discovered_place_ids": list(editor.places)}
+            return result
 
-        updated_world = replace(
-            world,
-            world_familiarity=raw_mode,
-            discovered_place_ids=discovered,
-            updated_at=utc_now_iso(),
-        )
-        self.storage.upsert_world(updated_world)
-        self.config["world_familiarity"] = raw_mode
-        self.storage.save_setting("world_familiarity", raw_mode)
+        return await asyncio.to_thread(_commit)
 
-        snapshot = await self._build_snapshot_async(
-            world=updated_world, presence=presence, place=current_place, scope_kind=scope
-        )
-        self._schedule_broadcast(
-            "scene_update",
-            {"world": updated_world.to_dict(), "scene_snapshot": snapshot.to_dict()},
-        )
-        return {
-            "world": updated_world.to_dict(),
-            "config": self._public_config(),
-            "scene_snapshot": snapshot.to_dict(),
-        }
+    def world_edit_target(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        with self.storage.transaction():
+            editor = WorldEdit.open(self, payload)
+            return {
+                "role_id": editor.world.role_id, "world_id": editor.world.world_id,
+                "world_name": editor.world.name, "base_world_revision": editor.revision,
+                "backdrop_revision": backdrop_revision(editor.world),
+                "expected_current_place_id": editor.presence.current_place_id,
+                "affected_spaces": [
+                    {"space_id": sp.space_id, "place_id": sp.place_id, "name": sp.name,
+                     "is_mobile_base": sp.is_mobile_base} for sp in editor.spaces.values()
+                ],
+                "existing_place_ids": list(editor.places), "existing_edge_ids": list(editor.edges),
+            }
 
     async def analyze_world_map_vision(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        image_ref: str = "",
+        self, payload: Mapping[str, Any], *, image_ref: str = "",
     ) -> dict[str, Any]:
-        """Run optional Vision LLM enrichment on an uploaded custom world map (Draft Preview only)."""
-        _, world, _, _ = self.resolve_active_context(payload.get("role_id"), payload.get("world_id"))
-        role_prof = self._connected_role_profile()
-        persona_hint = str(payload.get("persona_hint") or role_prof.get("persona") or "").strip()
-        user_context = str(payload.get("context") or payload.get("prompt") or "").strip()
-        return await analyze_world_map_with_vision(
-            image_ref=image_ref,
-            world_id=world.world_id,
-            world_name=str(payload.get("world_name") or world.name),
-            user_context=user_context,
-            persona_hint=persona_hint,
+        """Keep late results available only for comparison with the exact source."""
+        selected = await asyncio.to_thread(self.world_edit_target, payload)
+        owner = self.private_owner(selected["role_id"])
+        result = await analyze_world_map_with_vision(
+            image_ref=image_ref, world_id=selected["world_id"],
+            world_name=str(payload.get("world_name") or selected["world_name"]),
+            user_context=str(payload.get("context") or payload.get("prompt") or "").strip(),
+            persona_hint=str(payload.get("persona_hint") or "").strip(),
             vision_llm_callable=self._vision_llm_callable,
         )
+        if not result.get("ok"):
+            return result
+        if self.private_owner(selected["role_id"]) != owner:
+            raise ValueError("授权窗口已变化，请重新预览。")
+        draft = result["draft"]
+        removed = set(selected.pop("existing_place_ids")) - {p["place_id"] for p in draft["places"]}
+        removed_edges = set(selected.pop("existing_edge_ids")) - {e["edge_id"] for e in draft["routes"]}
+        try:
+            await asyncio.to_thread(self.world_edit_target, selected)
+        except ValueError:
+            result.update(ok=False, stale=True, message="目标世界或底图已变化，草稿仅供对照。")
+        return {**result, **selected, "draft": {**draft, **selected},
+                "removed_place_ids": sorted(removed), "removed_edge_ids": sorted(removed_edges)}
 
     async def save_world_editor_draft(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Atomically persist custom/virtual world map editor draft (places, coordinates, routes, home/current)."""
-        scope = self._normalize_scope(payload)
-        rid, world, presence, current_place = self.resolve_active_context(
-            payload.get("role_id"), payload.get("world_id")
-        )
-        raw_places = payload.get("places")
-        if not isinstance(raw_places, list) or not raw_places:
-            raise ValueError("请至少保留一个世界地标。")
-
-        existing_places = {p.place_id: p for p in self.storage.list_places(world.world_id)}
-        indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
-        default_indoor_id = indoor_spaces[0].space_id if indoor_spaces else ""
-
-        kept_ids: set[str] = set()
-        vector_anchors: dict[str, list[float]] = {}
-        next_places: list[PlaceNode] = []
-        home_place_id = str(payload.get("home_place_id") or "").strip()
-        current_target_id = str(payload.get("current_place_id") or "").strip()
-
-        with self.storage.transaction():
-            for idx, rp in enumerate(raw_places[:60], 1):
-                if not isinstance(rp, Mapping):
-                    continue
-                pid = str(rp.get("place_id") or rp.get("id") or f"{world.world_id}:spot_{idx}_{new_id('p')[-4:]}").strip()
-                name = str(rp.get("name") or f"地标 {idx}").strip()[:40]
-                prev = existing_places.get(pid)
-                cx = round(max(0.03, min(0.97, float(rp.get("x_pct", rp.get("canvas_x", prev.canvas_x if prev else 0.5))))), 4)
-                cy = round(max(0.03, min(0.97, float(rp.get("y_pct", rp.get("canvas_y", prev.canvas_y if prev else 0.5))))), 4)
-                kind = str(rp.get("kind") or (prev.kind if prev else "landmark")).strip().lower()
-                is_home = bool(rp.get("is_home")) or pid == home_place_id or kind == "home"
-                fog_state = str(rp.get("fog_state") or ("home" if is_home else (prev.fog_state if prev else "visited"))).strip().lower()
-                if fog_state not in ("home", "visited", "heard", "hidden"):
-                    fog_state = "visited"
-                indoor_id = str(rp.get("indoor_space_id") or (prev.indoor_space_id if prev else "") or (default_indoor_id if is_home else ""))
-                city = str(rp.get("city") or (prev.city if prev else world.default_city.get("name", ""))).strip()[:32]
-                summary = str(rp.get("summary") or (prev.summary if prev else "")).strip()[:160]
-                subtitle = str(rp.get("subtitle") or rp.get("weather_vibe") or (prev.subtitle if prev else "")).strip()[:64]
-                node = PlaceNode(
-                    place_id=pid,
-                    world_id=world.world_id,
-                    region_name=str(rp.get("region_name") or city or (prev.region_name if prev else "")),
-                    city=city,
-                    name=name,
-                    subtitle=subtitle,
-                    kind="home" if is_home else kind,
-                    indoor_or_outdoor=str(rp.get("indoor_or_outdoor") or (prev.indoor_or_outdoor if prev else ("indoor" if is_home else "outdoor"))),
-                    lat=float(rp.get("lat", prev.lat if prev else world.default_center.get("lat", 31.2304))),
-                    lng=float(rp.get("lng", prev.lng if prev else world.default_center.get("lng", 121.4737))),
-                    canvas_x=cx,
-                    canvas_y=cy,
-                    timezone=str(rp.get("timezone") or (prev.timezone if prev else "Asia/Shanghai")),
-                    familiarity_score=1.0 if fog_state == "home" else (0.7 if fog_state == "visited" else 0.15),
-                    visit_count=prev.visit_count if prev else (3 if fog_state in ("home", "visited") else 0),
-                    fog_state=fog_state,
-                    indoor_space_id=indoor_id or None,
-                    backdrop_key=str(rp.get("backdrop_key") or (prev.backdrop_key if prev else "urban_terrace")),
-                    visual_brief=str(rp.get("visual_brief") or (prev.visual_brief if prev else summary)),
-                    summary=summary or f"{name} · 世界探索地标",
-                )
-                self.storage.upsert_place(node)
-                next_places.append(node)
-                kept_ids.add(pid)
-                vector_anchors[pid] = [cx, cy]
-
-            # Delete removed places cleanly
-            for old_pid in list(existing_places.keys()):
-                if old_pid not in kept_ids:
-                    self.storage.delete_place(world.world_id, old_pid)
-
-            # Replace edges atomically when routes or edges are provided
-            raw_routes = payload.get("routes") if isinstance(payload.get("routes"), list) else payload.get("edges")
-            if isinstance(raw_routes, list):
-                for old_edge in self.storage.list_edges(world.world_id):
-                    self.storage.delete_edge(world.world_id, old_edge.edge_id)
-                seen_e: set[tuple[str, str]] = set()
-                for r in raw_routes[:80]:
-                    if not isinstance(r, Mapping):
-                        continue
-                    src = str(r.get("from_place_id") or r.get("from") or "").strip()
-                    dst = str(r.get("to_place_id") or r.get("to") or "").strip()
-                    if not src or not dst or src == dst or src not in kept_ids or dst not in kept_ids:
-                        continue
-                    pair = (min(src, dst), max(src, dst))
-                    if pair in seen_e:
-                        continue
-                    seen_e.add(pair)
-                    eid = str(r.get("edge_id") or f"edge:{src}->{dst}").strip()
-                    mode = str(r.get("mode") or "rail").strip().lower()
-                    dur = max(1.0, min(600.0, float(r.get("duration_min", r.get("duration_minutes", 25.0)))))
-                    label = str(r.get("label") or "").strip()[:36] or "城际航线"
-                    self.storage.upsert_edge(
-                        TransitEdge(
-                            edge_id=eid,
-                            world_id=world.world_id,
-                            from_place_id=src,
-                            to_place_id=dst,
-                            mode=mode,
-                            label=label,
-                            duration_min=round(dur, 1),
-                        )
-                    )
-
-            vec_map = dict(world.vector_map or {})
-            vec_map["anchors"] = vector_anchors
-            next_world_name = str(payload.get("world_name") or world.name).strip()[:48] or world.name
-            next_tagline = str(payload.get("tagline") or world.tagline).strip()[:80]
-            updated_world = replace(
-                world,
-                name=next_world_name,
-                tagline=next_tagline,
-                vector_map=vec_map,
-                discovered_place_ids=resolve_discovered_place_ids(
-                    next_places,
-                    existing_ids=world.discovered_place_ids,
-                    current_place_id=current_target_id or presence.current_place_id,
-                ),
-            )
-            self.storage.upsert_world(updated_world)
-
-            next_cur_id = current_target_id if current_target_id in kept_ids else (
-                presence.current_place_id if presence.current_place_id in kept_ids else next_places[0].place_id
-            )
-            if next_cur_id != presence.current_place_id:
-                presence = self.storage.upsert_presence(
-                    replace(presence, current_place_id=next_cur_id, updated_at=utc_now_iso())
-                )
-        cur_place_obj = next((p for p in next_places if p.place_id == next_cur_id), next_places[0])
-        edges_now = self.storage.list_edges(world.world_id)
-        indoor_now = self.storage.list_indoor_spaces(world.world_id)
-        snapshot = await self._build_snapshot_async(
-            world=updated_world, presence=presence, place=cur_place_obj, scope_kind=scope
-        )
-        sync_fields = self._build_virtual_sync_fields(
-            world=updated_world,
-            places=next_places,
-            edges=edges_now,
-            indoor_spaces=indoor_now,
-            presence=presence,
-        )
-        out = {
-            "world": updated_world.to_dict(),
-            "places": [p.to_dict() for p in next_places],
-            "edges": [e.to_dict() for e in edges_now],
-            "presence": presence.to_dict(),
-            "scene_snapshot": snapshot.to_dict(),
-            **sync_fields,
-        }
-        self._schedule_broadcast("scene_update", out)
-        return out
+        def _commit():
+            with self.storage.transaction():
+                if not payload.get("world_id") or not payload.get("base_world_revision"):
+                    raise ValueError("草稿缺少世界或版本信息，请先打开当前世界进行对照。")
+                editor = WorldEdit.open(self, payload)
+                saved = self._persist_world_edit(editor, payload)
+            return self._world_edit_result(*saved)
+        return await asyncio.to_thread(_commit)

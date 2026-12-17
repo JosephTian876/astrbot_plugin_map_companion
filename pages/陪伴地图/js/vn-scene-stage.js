@@ -11,10 +11,12 @@
  *   及右侧严格按 place_id 隔离的场景记录、真实地点照片与记忆胶囊抽屉。
  */
 
+import { roleMonogram } from "./avatar-state.js";
 import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
 import { ensureAndSwitchToPlaceIndoor } from "./indoor-architect-panel.js";
 import { resolveTransitModeMeta } from "./mc-icons.js";
 import { store } from "./state-store.js";
+import { mergeMemories } from "./memory-records.js";
 
 function esc(str) {
   return String(str ?? "")
@@ -300,7 +302,7 @@ export class VnSceneStage {
     this.dom.stage.dataset.indoor = indoorFlag;
     this.dom.stage.dataset.commuting = isCommuting ? "true" : "false";
 
-    const artSrc = state.resolvedSceneArtSrc || snap.backdrop_url || "";
+    const artSrc = state.resolvedSceneArtSrc || (state.scene_art?.has_art === false ? "" : snap.backdrop_url) || "";
     const hasAiArt = Boolean(artSrc);
     const generating = Boolean(state.sceneArtGenerating);
     this.dom.stage.classList.toggle("has-scene-art", hasAiArt);
@@ -390,22 +392,22 @@ export class VnSceneStage {
     const avatarSrc = resolveSafeAvatarSrc(state, snap, apiClient);
 
     if (this.dom.charLayer) {
-      const transitSig = transitBadge ? `${transitBadge.title}|${transitBadge.progressPct}` : "";
-      const sig = `${hasAiArt ? "art" : "postcard"}|${generating ? "gen" : "idle"}|${roleName}|${avatarSrc}|${snap.place_id || ""}|${snap.local_time_label || ""}|${transitSig}`;
-      if (this.dom.charLayer.dataset.sig !== sig) {
-        this.dom.charLayer.dataset.sig = sig;
+      const w = snap.weather || {};
+      const tempText = Number.isFinite(w.temperature_c) ? `${w.temperature_c}°C` : "";
+      const stampText = transitBadge
+        ? `${transitBadge.modeLabel}途中 · 进度 ${transitBadge.progressPct}% · ${w.condition || ""} ${tempText}`
+        : `${snap.city || ""} · ${w.condition || ""} ${tempText}`;
+      const cardTitle = transitBadge ? transitBadge.displayTitle : snap.place_name || "";
+      const quoteText = `“${snap.status_line || snap.activity || "微风安静地拂过这里。"}”`;
+      const structSig = `${hasAiArt ? "art" : "postcard"}|${generating ? "gen" : "idle"}|${roleName}|${avatarSrc}|${snap.role_id || ""}|${snap.place_id || ""}`;
+      if (this.dom.charLayer.dataset.sig !== structSig) {
+        this.dom.charLayer.dataset.sig = structSig;
         if (hasAiArt) {
           this.dom.charLayer.innerHTML = `<div class="mc-live2d-mount" data-live2d-slot="${esc(snap.role_id || "default")}" hidden></div>`;
         } else {
-          const w = snap.weather || {};
-          const tempText = Number.isFinite(w.temperature_c) ? `${w.temperature_c}°C` : "";
           const portraitHtml = avatarSrc
             ? `<img src="${esc(avatarSrc)}" alt="${esc(roleName)}" class="mc-postcard-avatar-img" />`
-            : `<span class="mc-postcard-avatar-mono">${esc(roleName.slice(0, 1))}</span>`;
-          const stampText = transitBadge
-            ? `${transitBadge.modeLabel}途中 · 进度 ${transitBadge.progressPct}% · ${w.condition || ""} ${tempText}`
-            : `${snap.city || ""} · ${w.condition || ""} ${tempText}`;
-          const cardTitle = transitBadge ? transitBadge.displayTitle : snap.place_name || "";
+            : `<span class="mc-postcard-avatar-mono">${esc(roleMonogram(roleName))}</span>`;
 
           this.dom.charLayer.innerHTML = `
             <div class="mc-live2d-mount" data-live2d-slot="${esc(snap.role_id || "default")}" hidden></div>
@@ -415,7 +417,7 @@ export class VnSceneStage {
                 <div class="mc-postcard-meta">
                   <div class="mc-postcard-stamp">${esc(stampText)}</div>
                   <div class="mc-postcard-place">${esc(cardTitle)}</div>
-                  <p class="mc-postcard-quote">“${esc(snap.status_line || snap.activity || "微风安静地拂过这里。")}”</p>
+                  <p class="mc-postcard-quote">${esc(quoteText)}</p>
                   <div class="mc-postcard-cta-row">
                     <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-postcard-generate-art" ${generating ? "disabled" : ""}>
                       ${generating ? "✨ 正在调用生图绘制…" : "✨ 调用生图绘制此刻场景"}
@@ -435,6 +437,13 @@ export class VnSceneStage {
             .querySelector("#btn-postcard-custom-art")
             ?.addEventListener("click", () => this.callbacks.onOpenCustomSceneArt?.());
         }
+      } else if (!hasAiArt) {
+        const stampEl = this.dom.charLayer.querySelector?.(".mc-postcard-stamp");
+        const placeEl = this.dom.charLayer.querySelector?.(".mc-postcard-place");
+        const quoteEl = this.dom.charLayer.querySelector?.(".mc-postcard-quote");
+        if (stampEl && stampEl.textContent !== stampText) stampEl.textContent = stampText;
+        if (placeEl && placeEl.textContent !== cardTitle) placeEl.textContent = cardTitle;
+        if (quoteEl && quoteEl.textContent !== quoteText) quoteEl.textContent = quoteText;
       }
     }
 
@@ -464,16 +473,17 @@ export class VnSceneStage {
       }
     }
     if (this.dom.presenceCta) {
+      this.dom.presenceCta.hidden = state.scope === "group";
       this.dom.presenceCta.textContent = coPresent ? "👀 回到旁观" : "🚶 过去陪伴";
       this.dom.presenceCta.dataset.nextAction = coPresent ? "observe" : "join";
     }
+    const sync = this.dom.btnSceneSync;
+    if (sync) sync.hidden = state.scope !== "private" || !state.world?.role_id || !state.world?.world_id || !snap.place_id;
     if (this.dom.chatBindBadge) {
-      const bind = state.private_chat_binding;
+      const bind = state.scope === "private" ? state.private_chat_binding : null;
       const bound = Boolean(bind?.bound);
       this.dom.chatBindBadge.hidden = !bound;
-      if (bound) {
-        this.dom.chatBindBadge.textContent = bind.badge_label || "🔗 已自动绑定私聊会话";
-      }
+      this.dom.chatBindBadge.textContent = bound ? bind.badge_label || "🔗 已绑定私聊会话" : "";
     }
 
     if (this.dom.speechText) {
@@ -575,17 +585,8 @@ export class VnSceneStage {
     }
 
     // memories tab: 融合本地地点记忆胶囊 + 「我会牢牢记住你」真实记忆桥接 (GET /api/scene/memories)
-    const localMems = (state.place_memories || []).filter((m) => m && m.place_id === placeId);
-    const liveCapsules = state.scope === "group" ? [] : Array.isArray(state.memory_capsules) ? state.memory_capsules : [];
-    const seenKeys = new Set();
-    const mems = [];
-    for (const m of [...liveCapsules, ...localMems]) {
-      if (!m) continue;
-      const key = String(m.id || m.memory_id || `${m.title || ""}|${m.content || m.summary || ""}`);
-      if (seenKeys.has(key)) continue;
-      seenKeys.add(key);
-      mems.push(m);
-    }
+    const mems = state.scope === "group" ? [] : mergeMemories(state.memory_capsules, state.place_memories)
+      .filter(memory => (memory.place_id || memory.metadata?.geo_place_id) === placeId);
     if (!mems.length) {
       this.dom.drawerBody.innerHTML = `
         <p class="mc-hint">「${esc(placeName)}」还没有封存的记忆胶囊，与伙伴在这里的对话与共同片段也会自动汇聚于此。</p>
@@ -626,20 +627,24 @@ export class VnSceneStage {
 
   _renderMiniAvatar(el, src, roleName) {
     if (!el) return;
-    const mono = String(roleName || "伴").slice(0, 1);
+    const mono = roleMonogram(roleName);
     const cleanSrc = typeof src === "string" ? src.trim() : "";
     const existingImg = el.querySelector("img.mc-avatar-img");
     if (cleanSrc && el.dataset.avatarSrc === cleanSrc && existingImg) return;
     const sig = `${cleanSrc}|${mono}`;
     if (!cleanSrc && el.dataset.avatarSig === sig && !existingImg) return;
     el.dataset.avatarSig = sig;
+    const reqToken = String((Number(el.dataset.avatarReq || 0) || 0) + 1);
+    el.dataset.avatarReq = reqToken;
     if (!cleanSrc) {
       delete el.dataset.avatarSrc;
       el.textContent = mono;
       return;
     }
-    const reqToken = String((Number(el.dataset.avatarReq || 0) || 0) + 1);
-    el.dataset.avatarReq = reqToken;
+    if (existingImg) {
+      delete el.dataset.avatarSrc;
+      el.textContent = mono;
+    }
     const preloader = new Image();
     const commit = () => {
       if (el.dataset.avatarReq !== reqToken) return;
@@ -650,6 +655,7 @@ export class VnSceneStage {
       img.alt = roleName || "角色头像";
       img.src = cleanSrc;
       img.addEventListener("error", () => {
+        if (img.parentNode !== el || el.dataset.avatarReq !== reqToken) return;
         delete el.dataset.avatarSrc;
         el.textContent = mono;
       });

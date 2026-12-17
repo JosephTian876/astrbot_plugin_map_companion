@@ -902,3 +902,12 @@
   border-color: var(--mc-accent);
   background: color-mix(in srgb, var(--mc-accent-quiet) 45%, var(--mc-surface-raised));
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-v340-modal-shell *,
+  .mc-v340-modal-shell *::before,
+  .mc-v340-modal-shell *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

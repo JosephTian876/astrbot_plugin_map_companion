@@ -32,6 +32,58 @@ export function syncMarkerAttachment(map, item, shouldBeVisible) {
   }
 }
 
+// Called only during marker reconciliation, after resize or when the camera
+// settles. Read the fixed controls once, never each individual landmark.
+export function mobileMarkerObstacles(map, roleMarker) {
+  const host = map.getContainer?.();
+  const view = host?.closest?.("#view-map");
+  if (!view || !host.clientWidth) return [];
+  const bounds = host.getBoundingClientRect();
+  const rects = [];
+  const obstacles = [...view.querySelectorAll([
+    "#mc-m-mode-bar", ".mc-m-mode-actions", "#btn-m-quick-map", "#mc-mobile-map-rail",
+    "#ge-gps-status-pill", "#world-welcome-card", ".mc-map-credits", "#mc-mobile-bottom-chrome",
+  ].join(","))];
+  const reconnect = view.ownerDocument?.getElementById("mc-sync-note");
+  if (reconnect && !reconnect.hidden) obstacles.push(reconnect);
+  for (const el of obstacles) {
+    const r = el.getBoundingClientRect();
+    if (r.width && r.height) rects.push({
+      left: r.left - bounds.left, right: r.right - bounds.left,
+      top: r.top - bounds.top, bottom: r.bottom - bounds.top,
+    });
+  }
+  const edge = bounds.width;
+  rects.push(
+    { left: -Infinity, right: -8, top: -Infinity, bottom: Infinity },
+    { left: edge + 8, right: Infinity, top: -Infinity, bottom: Infinity },
+    { left: 0, right: edge, top: bounds.height - 56, bottom: Infinity },
+  );
+  const root = roleMarker?.getElement?.();
+  const label = root?.querySelector?.(".mc-role-pin-pill");
+  if (label && view.classList.contains("is-compact-tools")) {
+    const { x, y } = map.project(roleMarker.getLngLat());
+    const half = label.offsetWidth / 2;
+    const height = label.offsetHeight;
+    const positions = [
+      [x, y - root.offsetHeight - 4 - height], [x, y + 4],
+      [x + half + 34, Math.max(2, y - 28 - height / 2)], [x - half - 34, Math.max(2, y - 28 - height / 2)],
+      [x - half - 34, y - height / 2], [x + half + 34, y - height / 2],
+    ];
+    const fit = positions.find(([cx, top]) =>
+      cx - half >= 2 && cx + half <= edge - 2 && top >= 2 && rects.every(r =>
+        top + height + 2 <= r.top || top >= r.bottom + 2 || cx + half + 2 <= r.left || cx - half >= r.right + 2));
+    label.classList.toggle("is-obscured", !fit);
+    if (!fit) return rects;
+    const [cx, top] = fit;
+    const left = cx - half, right = cx + half;
+    label.style.setProperty("--mc-label-x", (cx - x) + "px");
+    label.style.setProperty("--mc-label-y", (top - y) + "px");
+    rects.push({ left, right, top, bottom: top + height });
+  }
+  return rects;
+}
+
 /**
  * 照片栈按缩放分级展示：
  * - z < 6.5（全球视角）：隐藏并退队；
@@ -43,6 +95,10 @@ export function applyPhotoStackZoomVisibility(map, zoom, explicitEntries = null)
   if (!photoEntries.length) return;
   const showPhotos = zoom >= 6.5;
   const compactDot = zoom < 15.0;
+  if (!showPhotos && typeof document !== "undefined" && typeof document.getElementById === "function") {
+    const sheet = document.getElementById("mc-photo-stack-sheet");
+    if (sheet) { try { sheet._mcCleanup?.(); } catch (_) {} sheet.remove?.(); }
+  }
   for (const item of photoEntries) {
     const el = item?.wrapEl || item?.el;
     el?.classList?.toggle?.("is-zoom-hidden", !showPhotos);

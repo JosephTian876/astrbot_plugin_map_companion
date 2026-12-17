@@ -246,37 +246,55 @@ export class TextCompanionPanel {
     this.el = null;
     this.host = null;
     this.mounted = false;
+    this._read = this._summary = this._lastStateSig = this._rendered = null;
   }
 
   async refreshSummary() {
     if (!this.apiClient || typeof this.apiClient.getTextSummary !== "function") return null;
     const st = this.store?.state || {};
+    const target = this.store?.target;
+    const token = this._read = {};
+    const live = () => this.mounted && this._read === token && this.store?.target === target;
+    this._lastStateSig = this._signature(st);
     try {
       const data = await this.apiClient.getTextSummary({
         scope: st.scope || "private",
         role_id: st.world?.role_id || "",
         world_id: st.world?.world_id || "",
       });
-      if (data && typeof data === "object") {
-        this._summary = data;
-        if (this.mounted) this.render(this.store?.state || {});
-      }
+      if (!live()) return null;
+      if (!data || typeof data !== "object" || (data.world_id && data.world_id !== st.world?.world_id) ||
+          (data.role_id && data.role_id !== st.world?.role_id) || (data.scope && data.scope !== st.scope) ||
+          (data.place_id && data.place_id !== st.scene_snapshot?.place_id)) throw new Error("地点已变化。");
+      this._summary = data;
+      this._loadError = false;
+      this.render(this.store?.state || {});
       return data;
-    } catch (_) {
+    } catch {
+      if (live()) {
+        this._loadError = true;
+        this.render(this.store?.state || {});
+      }
       return null;
     }
+  }
+
+  _signature(st) {
+    const snap = st.scene_snapshot || {};
+    return JSON.stringify([st.authEpoch, st.scope, st.world?.role_id, st.world?.world_id, snap.place_id, snap.room_id, snap.status]);
   }
 
   syncState(state = null) {
     if (!this.mounted) return;
     const st = state || this.store?.state || {};
-    this.render(st);
-    const snap = st.scene_snapshot || {};
-    const sig = `${snap.place_id || ""}|${snap.room_id || ""}|${snap.status || ""}|${st.scope || "private"}`;
+    const sig = this._signature(st);
     if (sig !== this._lastStateSig) {
       this._lastStateSig = sig;
-      if (this._summary) this.refreshSummary().catch(() => {});
+      this._summary = this._read = null;
+      this._loadError = false;
+      void this.refreshSummary();
     }
+    this.render(st);
   }
 
   _buildViewModel(state = {}) {
@@ -284,17 +302,15 @@ export class TextCompanionPanel {
     const snap = state.scene_snapshot || {};
     const isGroup = String(state.scope || sum.scope || "private").toLowerCase() === "group";
     const weather = snap.weather || sum.weather || {};
-    const transit = snap.status === "commuting" ? snap.transit || sum.transit : sum.transit || null;
+    const transit = ["commuting", "in_transit"].includes(snap.status) ? snap.transit || sum.transit : null;
 
-    const rooms = Array.isArray(sum.rooms) && sum.rooms.length
-      ? sum.rooms
-      : (state.indoor_spaces?.[0]?.rooms || []).map((rm) => ({
-          room_id: rm.room_id,
-          name: rm.name,
-          is_current: snap.status !== "commuting" && rm.room_id === snap.room_id,
-          furniture_count: Array.isArray(rm.furniture) ? rm.furniture.length : 0,
-        }));
-
+    const currentSpace = state.indoor_spaces?.find(space => space.place_id === snap.place_id &&
+      (!snap.indoor_space_id || snap.indoor_space_id === space.space_id));
+    const rooms = isGroup ? [] : (currentSpace?.rooms || []).map(room => ({
+      room_id: room.room_id, name: room.name,
+      is_current: !transit && room.room_id === snap.room_id,
+      furniture_count: room.furniture?.length || 0,
+    }));
     return {
       isGroup,
       roleName: snap.role_name || sum.role_name || state.world?.role_name || "你的伙伴",
@@ -302,8 +318,8 @@ export class TextCompanionPanel {
       placeName: snap.place_name || sum.place_name || "当前地点",
       cityLabel: snap.city || snap.region || sum.city || sum.region || "",
       roomName: snap.status === "commuting" ? "" : (snap.room_name || sum.room_name || ""),
-      roomAtmosphere: sum.room_atmosphere || "",
-      recentRoomChange: sum.recent_room_change || "",
+      roomAtmosphere: isGroup ? "" : sum.room_atmosphere || "",
+      recentRoomChange: isGroup ? "" : sum.recent_room_change || "",
       localTime: snap.local_time_label || sum.local_time_label || "",
       weatherText: `${weather.condition || "晴朗"} ${Number.isFinite(Number(weather.temperature_c)) ? `${Math.round(Number(weather.temperature_c))}°C` : ""}`.trim(),
       solarPhase: snap.solar_phase || sum.solar_phase || "",
@@ -314,8 +330,9 @@ export class TextCompanionPanel {
       distanceLabel: isGroup ? "" : String(snap.distance_arc?.label || sum.distance_arc?.label || ""),
       pastVisitHint: isGroup ? "" : String(sum.past_visit_hint || ""),
       transit: transit && typeof transit === "object" ? transit : null,
-      itinerary: Array.isArray(sum.itinerary) ? sum.itinerary : (Array.isArray(state.itinerary) ? state.itinerary : []),
-      recentDiary: Array.isArray(sum.recent_diary) ? sum.recent_diary : [],
+      itinerary: isGroup ? [] : this.app?.itineraryPanel?.view?.legs || sum.itinerary || state.itinerary || [],
+      currentSpace,
+      recentDiary: !isGroup && Array.isArray(sum.recent_diary) ? sum.recent_diary : [],
       recentAlbum: isGroup ? [] : (Array.isArray(sum.recent_album) ? sum.recent_album : []),
       rooms,
       places: Array.isArray(sum.places) && sum.places.length ? sum.places : (state.places || []),
@@ -344,12 +361,20 @@ export class TextCompanionPanel {
         </section>`
       : "";
 
+    const plan = this.app?.itineraryPanel?.view;
+    const linked = plan?.target && plan.target === this.store.target && state.itinerary_version === 1;
+    this._plan = linked ? plan : null;
     const itineraryHtml = vm.itinerary.length
-      ? `<ul class="mc-tcp-list">${vm.itinerary.slice(0, 5).map((it) =>
-          `<li class="mc-tcp-item"><span><strong>${escHtml(it.place_name || it.title || "行程")}</strong>${it.scheduled_time ? ` · ${escHtml(it.scheduled_time)}` : ""}</span>${it.place_id ? `<button type="button" class="mc-btn mc-btn-sm" data-tcp-travel="${escHtml(it.place_id)}">出发</button>` : ""}</li>`
-        ).join("")}</ul>`
-      : `<p class="mc-tcp-sub">今日暂无待执行行程，可在下方选择地点随时启程。</p>`;
-
+      ? '<ul class="mc-tcp-list">' + vm.itinerary.map(item => {
+          const name = [item.place_name || item.title, item.room_name].filter(Boolean).map(escHtml).join(" · ");
+          const depart = linked && item.status === "planned" && item.id && !this.app.itineraryPanel.failed;
+          return '<li class="mc-tcp-item"><span><strong>' + name + '</strong> ' + escHtml(item.scheduled_time || "") +
+            '</span>' + (depart ? '<button type="button" class="mc-btn mc-btn-sm" data-tcp-leg="' +
+            escHtml(item.id) + '">按计划出发</button>' : "") + '</li>';
+        }).join("") + '</ul>'
+      : '<p class="mc-tcp-sub">当前没有待出发的安排。</p>';
+    this._roomTarget = this.store?.target;
+    this._roomSpace = vm.currentSpace;
     const roomsHtml = vm.rooms.length
       ? `<div class="mc-tcp-pills">${vm.rooms.slice(0, 10).map((rm) =>
           `<button type="button" class="mc-btn mc-btn-sm${rm.is_current ? " mc-btn-primary" : ""}" data-tcp-room="${escHtml(rm.room_id)}">${rm.is_current ? "● " : ""}${escHtml(rm.name)}（${escHtml(rm.furniture_count ?? 0)}）</button>`
@@ -367,7 +392,8 @@ export class TextCompanionPanel {
         ).join("")}</ul>`
       : `<p class="mc-tcp-sub">还没有记录下近期日记或留影。</p>`;
 
-    this.el.innerHTML = `<div class="mc-tcp-shell">
+    const html = `<div class="mc-tcp-shell">
+      ${this._loadError ? '<p class="mc-tcp-sub" role="status">摘要暂时无法更新，请点「刷新动态」重试。</p>' : ""}
       <header class="mc-tcp-card">
         <div class="mc-tcp-head">
           <div>
@@ -388,21 +414,24 @@ export class TextCompanionPanel {
         ${vm.roomAtmosphere ? `<p class="mc-tcp-sub" style="margin-top:0.5rem;">🏡 房间氛围：${escHtml(vm.roomAtmosphere)}</p>` : ""}
         ${vm.recentRoomChange ? `<p class="mc-tcp-sub">🪄 最近改动：${escHtml(vm.recentRoomChange)}</p>` : ""}
         <div class="mc-tcp-actions" style="margin-top:0.85rem;">
-          <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" data-tcp-action="join">同行</button>
-          <button type="button" class="mc-btn mc-btn-sm" data-tcp-action="observe">旁观</button>
+          ${vm.isGroup ? "" : `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" data-tcp-action="join">同行</button>
+          <button type="button" class="mc-btn mc-btn-sm" data-tcp-action="observe">旁观</button>`}
           <button type="button" class="mc-btn mc-btn-sm" data-tcp-action="scene">此刻场景</button>
           <button type="button" class="mc-btn mc-btn-sm" data-tcp-action="refresh">刷新动态</button>
         </div>
       </header>
       ${vm.isGroup ? "" : '<div id="mc-tcp-sky-ribbon-slot" class="mc-tcp-sky-ribbon-slot"></div>'}
       ${transitHtml}
-      <div class="mc-tcp-grid">
+      ${vm.isGroup ? "" : `<div class="mc-tcp-grid">
         <section class="mc-tcp-card"><h3 class="mc-tcp-section-title">🗓️ 今日行程</h3>${itineraryHtml}</section>
         <section class="mc-tcp-card"><h3 class="mc-tcp-section-title">🏡 房间动态</h3>${roomsHtml}</section>
       </div>
-      <section class="mc-tcp-card"><h3 class="mc-tcp-section-title">📓 近期日记与足迹</h3>${diaryHtml}</section>
+      <section class="mc-tcp-card"><h3 class="mc-tcp-section-title">📓 近期日记与足迹</h3>${diaryHtml}</section>`}
     </div>`;
 
+    if (html === this._rendered) return;
+    this._rendered = html;
+    this.el.innerHTML = html;
     if (!vm.isGroup) {
       const ribbonHost = this.el.querySelector?.("#mc-tcp-sky-ribbon-slot");
       if (ribbonHost) {
@@ -418,7 +447,12 @@ export class TextCompanionPanel {
 
   _handleClick(ev) {
     const btn = ev.target?.closest?.("button");
-    if (!btn) return;
+    if (!btn || btn.isConnected === false || this._roomTarget !== this.store?.target) return;
+    const leg = btn.getAttribute("data-tcp-leg");
+    if (leg) {
+      this.app.itineraryPanel?.startLeg(leg, this._plan);
+      return;
+    }
     const tier = btn.getAttribute("data-tcp-tier");
     if (tier) {
       this.onSwitchTier?.(tier);
@@ -431,7 +465,10 @@ export class TextCompanionPanel {
     }
     const roomId = btn.getAttribute("data-tcp-room");
     if (roomId) {
-      this.app?.performPresenceAction?.("enter_room", this.store?.state?.scene_snapshot?.place_id, roomId);
+      if (btn.isConnected && this._roomTarget === this.store?.target &&
+          this.store?.state?.scene_snapshot?.place_id === this._roomSpace?.place_id) {
+        this.app?.inviteToIndoorRoom?.(roomId, this._roomSpace);
+      }
       return;
     }
     const action = btn.getAttribute("data-tcp-action");
@@ -439,6 +476,9 @@ export class TextCompanionPanel {
     else if (action === "observe") this.app?.performPresenceAction?.("observe");
     else if (action === "arrive") this.app?.arriveTravel?.();
     else if (action === "scene") this.app?.switchView?.("scene");
-    else if (action === "refresh") this.refreshSummary();
+    else if (action === "refresh") {
+      this.refreshSummary();
+      this.app?.itineraryPanel?.refresh({ silent: false });
+    }
   }
 }

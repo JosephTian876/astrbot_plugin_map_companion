@@ -8,35 +8,32 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
+from .. import diagnostics
 from ..config_defaults import (
     normalize_autonomous_photo_cooldown_minutes,
     normalize_autonomous_photo_daily_limit,
 )
+from ..place_requests import PlaceRequest
 from ..photo_autonomy import (
     AutonomousPhotoBudgetLedger,
     build_autonomous_photo_moment_payload,
     enrich_photo_pin_dict,
     evaluate_arrival_photo_policy,
     evaluate_autonomous_photo_moment,
-    find_duplicate_photo_pin,
     format_photo_pin_caption,
     load_photo_pin_meta_map,
-    remove_photo_pin_meta,
     resolve_photo_pin_coords,
-    save_photo_pin_meta,
+    clean_photo_metadata,
 )
 from ..weather_service import get_local_time_info
 from ..world_models import PhotoPin, PlaceNode, SceneSnapshot, World, new_id, utc_now_iso
 from .common import LEGACY_FAKE_SEED_PHOTO_IDS, _extract_photo_key, _extract_scene_art_cache_key
 from .scene_sight import SceneSightMixin
 from .role_scope import current_scope, role_scoped
-
-logger = logging.getLogger(__name__)
 
 
 class SceneMediaService(SceneSightMixin):
@@ -54,7 +51,7 @@ class SceneMediaService(SceneSightMixin):
                     )
                     return out
             except Exception as exc:
-                logger.debug("Scene art metadata hook failed: %s", exc)
+                diagnostics.logger.debug("Scene art metadata hook failed: %s", type(exc).__name__)
         return None
 
     def _scene_art_capabilities(self, snap: SceneSnapshot | None = None) -> dict[str, Any]:
@@ -64,7 +61,7 @@ class SceneMediaService(SceneSightMixin):
             "scene_art_edit_supported": False,
             "scene_art_edit_has_base_art": False,
             "scene_art_edit_ready": False,
-            "scene_art_edit_reason": "当前未检测到已启用的生图后端，请先配置陪伴生图、NAI 绘图或自定义生图接口。",
+            "scene_art_edit_reason": "当前未检测到已启用的生图后端，请先配置陪伴生图或自定义生图接口。",
             "scene_art_edit_providers": [],
             "scene_art_llm_refine_available": False,
             "custom_note_max_length": 500,
@@ -76,7 +73,7 @@ class SceneMediaService(SceneSightMixin):
                 if isinstance(res, Mapping):
                     return {**default_caps, **dict(res)}
             except Exception as exc:
-                logger.debug("Scene art capabilities hook failed: %s", exc)
+                diagnostics.logger.debug("Scene art capabilities hook failed: %s", type(exc).__name__)
         return default_caps
 
     async def _maybe_trigger_auto_scene_art(
@@ -88,6 +85,7 @@ class SceneMediaService(SceneSightMixin):
         reason: str = "scene_opened",
         scope: str = "private",
         bypass_scene_auto_toggle: bool = False,
+        arrival_log_id: str = "",
     ) -> dict[str, Any] | None:
         """Best-effort non-blocking opt-in auto scene art trigger (strictly private scope)."""
         if str(scope or "private").strip().lower() != "private":
@@ -108,18 +106,15 @@ class SceneMediaService(SceneSightMixin):
                 "scope": scope,
             }
             if bypass_scene_auto_toggle:
-                try:
-                    sig = inspect.signature(trigger_fn)
-                    if "bypass_toggle" in sig.parameters:
-                        call_kwargs["bypass_toggle"] = True
-                except (TypeError, ValueError):
-                    pass
-            res = trigger_fn(**call_kwargs)
+                call_kwargs["bypass_toggle"] = True
+            if arrival_log_id:
+                call_kwargs["arrival_log_id"] = arrival_log_id
+            res = self._call_memory_hook(trigger_fn, call_kwargs)
             if inspect.isawaitable(res):
                 res = await res
             return dict(res) if isinstance(res, Mapping) else None
         except Exception as exc:
-            logger.debug("Opt-in auto scene art trigger skipped (%s): %s", reason, exc)
+            diagnostics.logger.debug("Opt-in auto scene art trigger skipped (%s): %s", reason, type(exc).__name__)
             return None
 
     async def _on_cross_place_arrival_autonomy(
@@ -132,6 +127,7 @@ class SceneMediaService(SceneSightMixin):
         scope: str = "private",
         companion_snapshot: Mapping[str, Any] | None = None,
         now_ts: float | None = None,
+        arrival_log_id: str = "",
     ) -> dict[str, Any]:
         """Handle ``auto_photo_on_arrival`` and proactive autonomous photo sharing (``autonomous_photo_share_mode``).
 
@@ -141,6 +137,10 @@ class SceneMediaService(SceneSightMixin):
         eff_scope = str(scope or "private").strip().lower()
         if eff_scope != "private":
             return {"arrival_photo": {"triggered": False, "reason": "group_scope_disallowed"}}
+        if arrival_log_id and not self.journey_receipts.resolve(
+            arrival_log_id, world.role_id, world.world_id, dest_place.place_id,
+        ):
+            return {"arrival_photo": {"triggered": False, "reason": "authorization_changed"}}
         comp_snap = (
             dict(companion_snapshot)
             if isinstance(companion_snapshot, Mapping)
@@ -164,6 +164,7 @@ class SceneMediaService(SceneSightMixin):
                 place_id=dest_place.place_id,
                 snapshot=snapshot,
                 reason="arrival_auto_photo",
+                arrival_log_id=arrival_log_id,
                 scope="private",
                 bypass_scene_auto_toggle=True,
             )
@@ -178,6 +179,10 @@ class SceneMediaService(SceneSightMixin):
             or binding.get("bound")
             or callable(self._autonomous_photo_moment_fn)
         )
+        sleep = self._resolve_sleep_state(world.role_id, snapshot=comp_snap, now_ts=now_ts, observe_only=True)
+        if sleep.get("pending") or sleep["is_sleeping"]:
+            out["autonomous_photo"] = {"allowed": False, "reason": "sleep_sync_pending" if sleep.get("pending") else "sleeping"}
+            return out
         gate = evaluate_autonomous_photo_moment(
             config=self.config,
             storage=self.storage,
@@ -198,7 +203,7 @@ class SceneMediaService(SceneSightMixin):
             self.config.get("autonomous_photo_cooldown_minutes", 120)
         )
         ledger = AutonomousPhotoBudgetLedger(self.storage)
-        reserved, reserve_reason, status, prev_rec = ledger.try_reserve(
+        reserved, reserve_reason, status, reservation = ledger.try_reserve(
             world.role_id,
             daily_limit=daily_limit,
             cooldown_minutes=cooldown_min,
@@ -249,7 +254,8 @@ class SceneMediaService(SceneSightMixin):
                 if inspect.isawaitable(res):
                     res = await res
                 res_dict = dict(res) if isinstance(res, Mapping) else {"submitted": bool(res)}
-                if res_dict.get("submitted"):
+                if res_dict.get("submitted") is True:
+                    ledger.settle(world.role_id, reservation, submitted=True)
                     out["autonomous_photo"] = {
                         "allowed": True,
                         "dispatched": True,
@@ -259,8 +265,9 @@ class SceneMediaService(SceneSightMixin):
                         "status": status,
                     }
                     return out
-                if not res_dict.get("fallback_pin_only"):
-                    ledger.rollback(world.role_id, prev_rec)
+                if res_dict.get("submitted") is not False or not res_dict.get("fallback_pin_only"):
+                    if res_dict.get("submitted") is False:
+                        ledger.rollback(world.role_id, reservation)
                     out["autonomous_photo"] = {
                         "allowed": False,
                         "dispatched": False,
@@ -270,24 +277,35 @@ class SceneMediaService(SceneSightMixin):
                     }
                     return out
             except Exception as exc:
-                logger.debug("Autonomous photo moment host dispatch fell back to pin_only: %s", exc)
+                diagnostics.logger.debug("Autonomous photo moment unconfirmed: %s", type(exc).__name__)
+                out["autonomous_photo"] = {
+                    "allowed": True, "dispatched": False, "mode": "proactive_budget", "reason": "unknown",
+                }
+                return out
 
         # Graceful fallback to pin_only (if private_companion absent or mode == pin_only)
         pin_res = arrival_art_res
-        if not (isinstance(pin_res, Mapping) and pin_res.get("triggered")):
+        if not (isinstance(pin_res, Mapping) and (pin_res.get("triggered") or pin_res.get("cached"))):
             pin_res = await self._maybe_trigger_auto_scene_art(
                 role_id=world.role_id,
                 place_id=dest_place.place_id,
                 snapshot=snapshot,
                 reason="autonomous_photo_pin_only",
+                arrival_log_id=arrival_log_id,
                 scope="private",
                 bypass_scene_auto_toggle=True,
             )
-        if not (isinstance(pin_res, Mapping) and (pin_res.get("triggered") or pin_res.get("cached"))):
-            ledger.rollback(world.role_id, prev_rec)
+        dispatched = bool(isinstance(pin_res, Mapping) and pin_res.get("triggered") and not pin_res.get("cached"))
+        ledger.settle(world.role_id, reservation, submitted=dispatched)
+        if not dispatched:
+            status = ledger.get_status(
+                world.role_id, daily_limit=daily_limit, cooldown_minutes=cooldown_min, now_ts=now_ts,
+            )
         out["autonomous_photo"] = {
             "allowed": True,
-            "dispatched": bool(isinstance(pin_res, Mapping) and (pin_res.get("triggered") or pin_res.get("cached"))),
+            "dispatched": dispatched,
+            "pinned": bool(isinstance(pin_res, Mapping) and pin_res.get("pinned")),
+            "private_chat_requested": False,
             "mode": "pin_only",
             "payload": payload,
             "art_result": pin_res,
@@ -398,15 +416,15 @@ class SceneMediaService(SceneSightMixin):
             },
         }
 
-    def _art_jobs_list(self, *, world_id: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
+    def _art_jobs_list(self, *, world_id: str | None = None, role_id: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
         if callable(self._art_jobs_fn):
             try:
-                res = self._art_jobs_fn(world_id=world_id, limit=limit)
+                res = self._art_jobs_fn(world_id=world_id, role_id=role_id, limit=limit)
                 if isinstance(res, list):
-                    return res
+                    return [job for job in res if not role_id or job.get("role_id") == role_id]
             except Exception as exc:
-                logger.debug("Art jobs hook failed: %s", exc)
-        return self.storage.list_art_jobs(world_id=world_id, limit=limit)
+                diagnostics.logger.debug("Art jobs hook failed: %s", type(exc).__name__)
+        return self.storage.list_art_jobs(world_id=world_id, role_id=role_id, limit=limit)
 
     @staticmethod
     def _filter_real_photo_pins(pins: list[PhotoPin]) -> list[PhotoPin]:
@@ -442,8 +460,9 @@ class SceneMediaService(SceneSightMixin):
             t_pl = cur_pl
             if place_id:
                 found = self.storage.get_place(w.world_id, place_id)
-                if found is not None:
-                    t_pl = found
+                if found is None or (is_group and found.kind == "wishlist"):
+                    raise ValueError("目标地点不可用，请重新选择。")
+                t_pl = found
             p_photos = self._filter_real_photo_pins(
                 self.storage.list_photo_pins(
                     w.world_id,
@@ -466,13 +485,13 @@ class SceneMediaService(SceneSightMixin):
 
         scene_art, soundscape, capabilities, art_jobs = await asyncio.to_thread(
             lambda: (
-                self._scene_art_meta(snapshot),
+                None if is_group else self._scene_art_meta(snapshot),
                 self.get_ambient_soundscape(role_id=world.role_id, world_id=world.world_id),
-                self._scene_art_capabilities(snapshot),
-                self._art_jobs_list(world_id=world.world_id),
+                {} if is_group else self._scene_art_capabilities(snapshot),
+                [] if is_group else self._art_jobs_list(world_id=world.world_id, role_id=world.role_id),
             )
         )
-        snap_dict = snapshot.to_dict()
+        snap_dict = self._sanitize_snapshot_for_group(snapshot.to_dict()) if is_group else snapshot.to_dict()
         if scene_art and scene_art.get("has_art"):
             snap_dict["scene_art"] = scene_art
         auto_scene_art: dict[str, Any] | None = None
@@ -510,7 +529,7 @@ class SceneMediaService(SceneSightMixin):
                             mem_dicts.append(em)
                             seen_ids.add(eid)
                 except Exception as exc:
-                    logger.debug("Scene memory_capsules load skipped: %s", exc)
+                    diagnostics.logger.debug("Scene memory_capsules load skipped: %s", type(exc).__name__)
             else:
                 try:
                     mem_res = await self.get_scene_memories(
@@ -524,7 +543,7 @@ class SceneMediaService(SceneSightMixin):
                     )
                     memory_capsules = list(mem_res.get("memories") or [])
                 except Exception as exc:
-                    logger.debug("Scene local memory_capsules load skipped: %s", exc)
+                    diagnostics.logger.debug("Scene local memory_capsules load skipped: %s", type(exc).__name__)
                 if self._memory_querier is not None:
                     try:
                         q_kw: dict[str, Any] = {
@@ -544,7 +563,7 @@ class SceneMediaService(SceneSightMixin):
                                 mem_dicts.append(dict(em))
                                 seen_ids.add(eid)
                     except Exception as exc:
-                        logger.debug("External memory query fallback: %s", exc)
+                        diagnostics.logger.debug("External memory query fallback: %s", type(exc).__name__)
         return {
             "scene_snapshot": snap_dict,
             "live_mood": self._serialize_live_mood_for_response(snap_dict),
@@ -578,6 +597,8 @@ class SceneMediaService(SceneSightMixin):
 
         if clean_wid:
             world = self.storage.get_world(clean_wid)
+            if not world or world.role_id != (self._scoped_role_id() or self._primary_role_id()):
+                return {"photos": [], "total": 0, "world_id": clean_wid, "reason": "world_unavailable"}
             resolved_wid = clean_wid
         else:
             _, world, _, _ = self.resolve_active_context(role_id=role_id)
@@ -594,11 +615,10 @@ class SceneMediaService(SceneSightMixin):
 
         unified: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        seen_cache_keys: set[str] = set()
         seen_urls: set[str] = set()
 
         # 1. Travel Journal Album entries (generated scene illustrations)
-        album_entries, _ = self.storage.list_travel_album(
+        album_entries, _ = ([], 0) if is_group else self.storage.list_travel_album(
             world_id=resolved_wid,
             place_id=clean_pid or None,
             limit=max(bounded_limit, 100),
@@ -623,18 +643,22 @@ class SceneMediaService(SceneSightMixin):
                 continue
             if eid:
                 seen_ids.add(eid)
-            if ck:
-                seen_cache_keys.add(ck)
             if img_url:
                 seen_urls.add(img_url)
+            capture = entry.get("capture") or {}
             unified.append(
                 {
                     "photo_id": eid or f"alb_{ck}",
                     "place_id": pid or (place.place_id if place else ""),
                     "place_name": pname or (place.name if place else ""),
                     "city": str(entry.get("city") or (place.city if place else "") or default_city_name),
-                    "lat": float(place.lat) if place is not None else None,
-                    "lng": float(place.lng) if place is not None else None,
+                    "lat": capture.get("lat") if capture else (float(place.lat) if place else None),
+                    "lng": capture.get("lng") if capture else (float(place.lng) if place else None),
+                    "en_route": bool(capture.get("en_route")),
+                    "position_source": capture.get("position_source", "nearby"),
+                    "journey_id": capture.get("journey_id", ""),
+                    "from_place_id": capture.get("from_place_id", ""),
+                    "to_place_id": capture.get("to_place_id", ""),
                     "image_url": img_url,
                     "photo_key": "",
                     "cache_key": str(entry.get("cache_key") or ck),
@@ -646,15 +670,17 @@ class SceneMediaService(SceneSightMixin):
             )
 
         # 2. Uploaded / companion-synced Photo Pins (respecting group privacy isolation!)
-        photo_meta_map = load_photo_pin_meta_map(self.storage)
         pins = self._filter_real_photo_pins(
             self.storage.list_photo_pins(
                 resolved_wid,
                 place_id=clean_pid or None,
+                role_id=world.role_id,
                 include_private=not is_group,
                 limit=max(bounded_limit, 100),
             )
         )
+        photo_meta_map = load_photo_pin_meta_map(self.storage, pins)
+        by_art = {str(item.get("art_key") or ""): item for item in unified if item.get("art_key")}
         for pin in pins:
             if is_group and pin.visibility == "private_pair":
                 continue
@@ -669,18 +695,25 @@ class SceneMediaService(SceneSightMixin):
                 continue
             if pin.pin_id in seen_ids:
                 continue
-            if cache_key and cache_key in seen_cache_keys:
+            place = places_by_id.get(pin.place_id)
+            enriched = enrich_photo_pin_dict(
+                pin.to_dict(), meta_map=photo_meta_map, places_by_id=places_by_id,
+            )
+            art = str(enriched.get("art_key") or cache_key)
+            if art in by_art:
+                row = by_art[art]
+                row["pin_id"] = pin.pin_id
+                row["caption"] = pin.caption
+                row["created_at"] = pin.taken_at
+                if enriched.get("position_source") != "nearby":
+                    row.update({k: enriched[k] for k in (
+                        "lat", "lng", "en_route", "position_source", "journey_id", "from_place_id", "to_place_id",
+                    ) if k in enriched})
                 continue
             if img_url in seen_urls:
                 continue
             seen_ids.add(pin.pin_id)
             seen_urls.add(img_url)
-            place = places_by_id.get(pin.place_id)
-            enriched = enrich_photo_pin_dict(
-                pin.to_dict(),
-                meta_map=photo_meta_map,
-                places_by_id=places_by_id,
-            )
             unified.append(
                 {
                     "photo_id": pin.pin_id,
@@ -691,6 +724,10 @@ class SceneMediaService(SceneSightMixin):
                     "lat": enriched.get("lat"),
                     "lng": enriched.get("lng"),
                     "en_route": bool(enriched.get("en_route", False)),
+                    "position_source": enriched.get("position_source", "nearby"),
+                    "journey_id": enriched.get("journey_id", ""),
+                    "from_place_id": enriched.get("from_place_id", ""),
+                    "to_place_id": enriched.get("to_place_id", ""),
                     "image_url": img_url,
                     "photo_key": photo_key,
                     "cache_key": cache_key,
@@ -709,14 +746,61 @@ class SceneMediaService(SceneSightMixin):
             "world_id": resolved_wid,
         }
 
-    def pin_photo(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        rid, world, presence, place = self.resolve_active_context(payload.get("role_id"))
+    @role_scoped
+    def pin_photo(
+        self, payload: Mapping[str, Any], *, local_pin_id: str = "", capture: Mapping[str, Any] | None = None,
+        install: Callable[[], None] | None = None, source_owner: str = "",
+    ) -> dict[str, Any]:
+        """Claim the target and source before publishing a pin or saving its private image."""
+        rid = self.resolve_canonical_role_id(payload.get("role_id") or self._scoped_role_id())
+        intent = dict(payload)
+        if local_pin_id:
+            # Upload paths and timestamps are created locally and change on retries.
+            for key in ("thumb_ref", "taken_at", "artifact_id"):
+                intent.pop(key, None)
+        operation = PlaceRequest.prepare(self.storage, rid, "photo", intent)
+        if source_owner and source_owner != operation.owner:
+            raise ValueError("授权窗口已变更，请重新选择照片。")
+        if payload.get("visibility", "private_pair") not in ("private_pair", "public"):
+            raise ValueError("照片的可见范围无效。")
+        with self.storage.transaction() as conn:
+            active = self.storage.get_presence(rid)
+            if not active or (payload.get("world_id") and active.world_id != payload["world_id"]):
+                raise ValueError("当前世界已切换，请重新确认。")
+            world = self.storage.get_world(active.world_id)
+            if not world or world.role_id != rid:
+                raise ValueError("当前角色的世界不可用。")
+            prior = operation.previous(conn)
+            if prior:
+                pins = self.storage.list_photo_pins(
+                    world.world_id, role_id=rid, pin_id=prior, place_id=payload.get("place_id"), owned=True, limit=1,
+                )
+                if not pins:
+                    raise ValueError("本次钉图已处理，原照片钉已移除。")
+                pin = pins[0]
+                dedup = True
+            else:
+                pin, dedup = self._store_photo_pin(
+                    payload, world, active, local_pin_id=local_pin_id, capture=capture, install=install,
+                )
+                operation.commit(conn, self.storage, pin.pin_id)
+            target = self.storage.get_place(world.world_id, pin.place_id)
+            pin_dict = enrich_photo_pin_dict(
+                pin.to_dict(), meta_map=load_photo_pin_meta_map(self.storage, [pin]),
+                places_by_id={pin.place_id: target} if target else {},
+            )
+            if not dedup:
+                self.storage.after_commit(lambda: self._publish_photo_pin(
+                    payload, target, pin, pin_dict, operation.owner,
+                ))
+        return {"pin": pin_dict, "deduplicated": dedup, "request_id": operation.request_id}
+
+    def _store_photo_pin(self, payload, world, presence, *, local_pin_id, capture, install):
+        rid = world.role_id
         explicit_place_id = str(payload.get("place_id") or "").strip()
-        target_place = (
-            self.storage.get_place(world.world_id, explicit_place_id)
-            if explicit_place_id
-            else None
-        ) or place
+        target_place = self.storage.get_place(world.world_id, explicit_place_id or presence.current_place_id)
+        if target_place is None:
+            raise ValueError("目标地点已变更，请刷新后重新选择。")
         place_id = target_place.place_id
 
         pin_lat, pin_lng, resolved_en_route = resolve_photo_pin_coords(
@@ -749,19 +833,13 @@ class SceneMediaService(SceneSightMixin):
         if not art_key and artifact_id.startswith("scene_art:"):
             art_key = artifact_id.split(":", 1)[1].strip()
 
-        places_by_id = {p.place_id: p for p in self.storage.list_places(world.world_id)}
-        meta_map = load_photo_pin_meta_map(self.storage)
-
         # Deduplicate cleanly by art_key / sha256 so repeated scene art generations NEVER create duplicate pins!
-        existing_pins = self.storage.list_photo_pins(world.world_id, include_private=True, limit=250)
-        dup_pin = find_duplicate_photo_pin(
-            existing_pins,
-            meta_map=meta_map,
-            art_key=art_key,
-            sha256=sha256,
-            artifact_id=artifact_id,
+        existing_pins = self.storage.list_photo_pins(
+            world.world_id, place_id=place_id, role_id=rid, owned=True, limit=1,
+            source=(art_key, sha256, artifact_id),
         )
-        if dup_pin is not None:
+        if existing_pins:
+            dup_pin = existing_pins[0]
             updated_dup = (
                 replace(dup_pin, caption=caption)
                 if (raw_caption and raw_caption != dup_pin.caption)
@@ -769,29 +847,18 @@ class SceneMediaService(SceneSightMixin):
             )
             if updated_dup is not dup_pin:
                 self.storage.add_photo_pin(updated_dup)
-            save_photo_pin_meta(
-                self.storage,
-                updated_dup.pin_id,
-                {
-                    "lat": pin_lat,
-                    "lng": pin_lng,
-                    "en_route": en_route,
-                    "art_key": art_key,
-                    "sha256": sha256,
-                    "to_place_name": str(payload.get("to_place_name") or ""),
-                    "transit_mode": str(payload.get("transit_mode") or ""),
-                },
-            )
-            fresh_meta = load_photo_pin_meta_map(self.storage)
-            dup_dict = enrich_photo_pin_dict(
-                updated_dup.to_dict(),
-                meta_map=fresh_meta,
-                places_by_id=places_by_id,
-            )
-            return {"pin": dup_dict, "deduplicated": True}
+            return updated_dup, True
 
+        detail = clean_photo_metadata({
+            "art_key": art_key, "sha256": sha256,
+            "lat": pin_lat, "lng": pin_lng, "en_route": en_route,
+            "to_place_name": payload.get("to_place_name"), "transit_mode": payload.get("transit_mode"),
+            "position_source": "journey" if en_route else "selected" if explicit_place_id else "place",
+            **(capture or {}),
+        })
         pin = PhotoPin(
-            pin_id=new_id("pin"),
+            capture=detail,
+            pin_id=local_pin_id or new_id("pin"),
             role_id=rid,
             world_id=world.world_id,
             place_id=place_id,
@@ -802,28 +869,15 @@ class SceneMediaService(SceneSightMixin):
             palette=list(payload.get("palette")) if isinstance(payload.get("palette"), list) else ["#2d3b55", "#d9a96a", "#f4efe6"],
             visibility=visibility,
         )
+        if install:
+            install()
         self.storage.add_photo_pin(pin)
-        save_photo_pin_meta(
-            self.storage,
-            pin.pin_id,
-            {
-                "lat": pin_lat,
-                "lng": pin_lng,
-                "en_route": en_route,
-                "art_key": art_key,
-                "sha256": sha256,
-                "to_place_name": str(payload.get("to_place_name") or ""),
-                "transit_mode": str(payload.get("transit_mode") or ""),
-            },
-        )
-        fresh_meta = load_photo_pin_meta_map(self.storage)
-        pin_dict = enrich_photo_pin_dict(
-            pin.to_dict(),
-            meta_map=fresh_meta,
-            places_by_id=places_by_id,
-        )
-        # Unify uploaded/generated photo pins onto Hook-6-pure record_capsule (skip scene_art dupes)
-        target_place = places_by_id.get(place_id)
+        return pin, False
+
+    def _publish_photo_pin(self, payload, target_place, pin: PhotoPin, pin_dict, owner: str) -> None:
+        if self.private_owner(pin.role_id) != owner:
+            return
+        visibility, caption, artifact_id = pin.visibility, pin.caption, pin.artifact_id
         if (
             target_place is not None
             and not bool(payload.get("skip_memory_capsule", False))
@@ -833,8 +887,8 @@ class SceneMediaService(SceneSightMixin):
             pin_scope = str(payload.get("scope") or ("group" if visibility == "public" else "private")).strip().lower()
             pin_gid = str(payload.get("group_id") or "").strip()[:120]
             self.emit_memory_capsule(
-                role_id=rid,
-                world_id=world.world_id,
+                role_id=pin.role_id,
+                world_id=pin.world_id,
                 place=target_place,
                 event_kind="photo_pin",
                 title=f"{target_place.name} · 旅途留影",
@@ -847,14 +901,14 @@ class SceneMediaService(SceneSightMixin):
                 extra_meta={
                     "pin_id": pin.pin_id,
                     "photo_url": str(pin.thumb_ref or "")[:512],
-                    "sha256": sha256,
+                    "sha256": pin.capture.get("sha256", ""),
                     "geo_event_kind": "photo_pin",
                 },
             )
         # Emit both nested "pin" and flat pin fields so SSE AND WS listeners update <1s seamlessly!
         self._schedule_broadcast("photo_pinned", {**pin_dict, "pin": pin_dict})
-        return {"pin": pin_dict, "deduplicated": False}
 
+    @role_scoped
     def update_photo_pin(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Update an existing photo pin's caption inline and broadcast ``photo_pin_updated`` SSE."""
         pin_id = str(payload.get("pin_id") or payload.get("photo_id") or "").strip()
@@ -863,28 +917,22 @@ class SceneMediaService(SceneSightMixin):
             raise ValueError("pin_id is required")
         if not caption:
             raise ValueError("caption is required")
-        _, world, _, _ = self.resolve_active_context(
+        rid, world, _, _ = self.resolve_active_context(
             role_id=payload.get("role_id"),
             world_id=payload.get("world_id"),
+            auto_advance_commute=False,
         )
-        pins = self.storage.list_photo_pins(world.world_id, include_private=True, limit=500)
-        target = next((p for p in pins if p.pin_id == pin_id), None)
-        if target is None:
-            for w in self.storage.list_worlds():
-                if w.world_id == world.world_id:
-                    continue
-                target = next(
-                    (p for p in self.storage.list_photo_pins(w.world_id, include_private=True, limit=500) if p.pin_id == pin_id),
-                    None,
-                )
-                if target is not None:
-                    break
-        if target is None:
-            raise ValueError(f"未找到照片钉：{pin_id}")
-        updated = replace(target, caption=caption)
-        self.storage.add_photo_pin(updated)
+        with self.storage.transaction():
+            pins = self.storage.list_photo_pins(
+                world.world_id, role_id=rid, place_id=payload.get("place_id"),
+                pin_id=pin_id, owned=True, limit=1,
+            )
+            if not pins:
+                raise ValueError("未找到本地照片钉。")
+            updated = replace(pins[0], caption=caption)
+            self.storage.add_photo_pin(updated)
         places_by_id = {p.place_id: p for p in self.storage.list_places(updated.world_id)}
-        meta_map = load_photo_pin_meta_map(self.storage)
+        meta_map = load_photo_pin_meta_map(self.storage, [updated])
         pin_dict = enrich_photo_pin_dict(updated.to_dict(), meta_map=meta_map, places_by_id=places_by_id)
         updater = getattr(self, "_memory_updater", None)
         if callable(updater):
@@ -903,10 +951,11 @@ class SceneMediaService(SceneSightMixin):
                     },
                 )
             except Exception as exc:
-                logger.debug("External photo pin update sync skipped: %s", exc)
+                diagnostics.logger.debug("External photo pin update sync skipped: %s", type(exc).__name__)
         self._schedule_broadcast("photo_pin_updated", {**pin_dict, "pin": pin_dict})
         return {"ok": True, "pin": pin_dict}
 
+    @role_scoped
     def delete_photo_pin(
         self,
         pin_id: str,
@@ -918,14 +967,9 @@ class SceneMediaService(SceneSightMixin):
         pid = str(pin_id or "").strip()
         if not pid:
             return {"ok": False, "deleted": False, "pin_id": ""}
-        deleted = False
-        conn = getattr(self.storage, "_conn", None)
-        lock = getattr(self.storage, "_lock", None)
-        if conn is not None and lock is not None:
-            with lock:
-                cur = conn.execute("DELETE FROM photo_pins WHERE pin_id=?", (pid,))
-                deleted = cur.rowcount > 0
-        remove_photo_pin_meta(self.storage, pid)
+        rid, world, _, _ = self.resolve_active_context(role_id, world_id, auto_advance_commute=False)
+        with self.storage.transaction():
+            deleted = self.storage.delete_photo_pin(pid, role_id=rid, world_id=world.world_id)
         if deleted:
             deleter = getattr(self, "_memory_deleter", None)
             if callable(deleter):
@@ -934,14 +978,16 @@ class SceneMediaService(SceneSightMixin):
                         deleter,
                         {
                             "pin_id": pid,
-                            "role_id": str(role_id or ""),
-                            "world_id": str(world_id or ""),
+                            "role_id": rid,
+                            "world_id": world.world_id,
                             "user_id": current_scope()[0],
                         },
                     )
                 except Exception as exc:
-                    logger.debug("External photo pin delete sync skipped: %s", exc)
-            self._schedule_broadcast("photo_pin_deleted", {"pin_id": pid, "photo_id": pid})
+                    diagnostics.logger.debug("External photo pin delete sync skipped: %s", type(exc).__name__)
+            self._schedule_broadcast(
+                "photo_pin_deleted", {"pin_id": pid, "photo_id": pid, "role_id": rid, "world_id": world.world_id},
+            )
         return {"ok": deleted, "deleted": deleted, "pin_id": pid}
 
     def _album_role_id(
@@ -977,7 +1023,10 @@ class SceneMediaService(SceneSightMixin):
             explicit_role_id=role_id or str(data.get("role_id") or "") or None,
         )
         saved = self.storage.add_travel_album_entry(data, role_id=eff_rid)
-        self.publish_sse_event("album_updated", {"action": "added", "entry": saved})
+        self.publish_sse_event("album_updated", {
+            "action": "added", "entry_id": saved["entry_id"],
+            "world_id": saved["world_id"], "role_id": eff_rid,
+        })
         return saved
 
     @role_scoped
@@ -989,20 +1038,21 @@ class SceneMediaService(SceneSightMixin):
         limit: int = 60,
         offset: int = 0,
         role_id: str | None = None,
+        entry_id: str | None = None,
+        cursor: str = "",
     ) -> dict[str, Any]:
         """Return the bound role's Travel Journal Album entries newest-first plus grouped city/date view."""
-        resolved_wid: str | None = None
+        rid = self._album_role_id(explicit_role_id=role_id)
+        resolved_wid = None
         if not all_worlds:
-            if world_id:
-                resolved_wid = str(world_id).strip()
-            else:
-                _, world, _, _ = self.resolve_active_context(role_id=role_id)
-                resolved_wid = world.world_id
-        entries, total = self.storage.list_travel_album(
+            _, world, _, _ = self.resolve_active_context(rid, world_id, auto_advance_commute=False)
+            resolved_wid = world.world_id
+        entries, total, next_cursor = self.storage.album_page(
+            cursor=cursor, entry_id=entry_id,
             world_id=resolved_wid,
             limit=limit,
             offset=offset,
-            role_id=self._album_role_id(resolved_wid, explicit_role_id=role_id),
+            role_id=rid,
         )
         groups_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
         group_order: list[tuple[str, str]] = []
@@ -1023,16 +1073,26 @@ class SceneMediaService(SceneSightMixin):
             "entries": entries,
             "items": entries,
             "total": total,
+            "next_cursor": next_cursor,
             "groups": groups,
         }
 
     @role_scoped
-    def delete_album_entry(self, entry_id: str, *, role_id: str | None = None) -> dict[str, Any]:
+    def delete_album_entry(
+        self, entry_id: str, *, role_id: str | None = None, world_id: str | None = None,
+    ) -> dict[str, Any]:
         """Delete a Travel Journal Album entry and emit ``album_updated``."""
         eid = str(entry_id or "").strip()
         if not eid:
             return {"ok": False, "deleted": False, "entry_id": ""}
-        deleted = self.storage.delete_travel_album_entry(eid, role_id=self._album_role_id(explicit_role_id=role_id))
+        rid = self._album_role_id(explicit_role_id=role_id)
+        with self.storage.transaction():
+            entry = self.storage.get_travel_album_entry(eid, role_id=rid)
+            if not entry or (world_id and entry["world_id"] != world_id) or entry["role_id"] != rid:
+                return {"ok": False, "deleted": False, "entry_id": eid}
+            deleted = self.storage.delete_travel_album_entry(eid, role_id=rid)
         if deleted:
-            self.publish_sse_event("album_updated", {"action": "deleted", "entry_id": eid})
+            self.publish_sse_event("album_updated", {
+                "action": "deleted", "entry_id": eid, "world_id": entry["world_id"], "role_id": rid,
+            })
         return {"ok": deleted, "deleted": deleted, "entry_id": eid}

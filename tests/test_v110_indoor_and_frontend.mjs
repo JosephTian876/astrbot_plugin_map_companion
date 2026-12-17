@@ -172,7 +172,7 @@ test("Item 17: Real-time clock hands, ancient/fantasy clock omission, sleeping Z
   assert.ok(metaEspresso.whisper.includes("咖啡") || metaEspresso.vibe.includes("吧台"));
 });
 
-test("Item 12 & Hygiene: 3-domain BUILTIN_SKILL_TOOLS, clean Expansion Hub copy & unified ?v=1.1.0", () => {
+test("Item 12 & Hygiene: 3-domain BUILTIN_SKILL_TOOLS, clean Expansion Hub copy and matching release versions", () => {
   assert.deepEqual(
     skillsMod.BUILTIN_SKILL_TOOLS.map((t) => t.name),
     ["map_observe", "map_room_studio", "map_world_edit"]
@@ -184,11 +184,19 @@ test("Item 12 & Hygiene: 3-domain BUILTIN_SKILL_TOOLS, clean Expansion Hub copy 
   const verMatch = metaYaml.match(/^version:\s*["']?([^"'\r\n]+)["']?/m);
   assert.ok(verMatch);
   const version = verMatch[1].trim();
-  assert.equal(version, "1.1.0");
+  assert.match(version, /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/);
+  const [major, minor] = version.split(".").map(Number);
+  assert.ok(major > 1 || (major === 1 && minor >= 1), "Indoor features require v1.1.0 or newer");
+  for (const [file, field] of [["main.py", "PLUGIN_VERSION"], ["pyproject.toml", "version"]]) {
+    const contents = fs.readFileSync(path.join(REPO_ROOT, file), "utf8");
+    const declared = contents.split(/\r?\n/).find(row => row.startsWith(field + " ="));
+    assert.equal(declared?.split(/["']/)[1], version, file);
+  }
 
   const html = fs.readFileSync(path.join(PAGE_ROOT, "index.html"), "utf8");
   assert.ok(html.includes(`<meta name="mc-asset-version" content="${version}" />`));
-  assert.equal(html.includes("?v=1.0.0"), false, "index.html must have 0 stale ?v=1.0.0");
+  const versions = [...html.matchAll(/\?v=(\d+\.\d+\.\d+)/g)].map(match => match[1]);
+  assert.deepEqual([...new Set(versions)], [version], "all versioned page assets must match metadata");
   assert.equal(html.includes("127.0.0.1:12450"), false, "Personal proxy port 12450 must be replaced with 7890");
   assert.ok(html.includes("btn-user-returned-home"), "Return-home button must exist in sidebar-user-live-card");
 });

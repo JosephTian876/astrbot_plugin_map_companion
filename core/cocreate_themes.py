@@ -340,8 +340,10 @@ def relative_luminance(rgb: tuple[int, int, int]) -> float:
 
 
 def contrast_ratio(fg_hex: str, bg_hex: str) -> float:
-    fr, fg, fb, _ = parse_safe_color(fg_hex)
+    fr, fg, fb, alpha = parse_safe_color(fg_hex)
     br, bg, bb, _ = parse_safe_color(bg_hex)
+    if alpha < 1:
+        fr, fg, fb = _blend_rgb((br, bg, bb), (fr, fg, fb), alpha)
     l1 = relative_luminance((fr, fg, fb))
     l2 = relative_luminance((br, bg, bb))
     hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
@@ -410,8 +412,9 @@ def validate_and_calibrate_theme_overlay(raw_overlay: Mapping[str, Any]) -> dict
         if key not in ALLOWED_THEME_TOKENS:
             raise ValueError(f"不允许修改非白名单主题令牌：{key[:40]}")
         r, g, b, a = parse_safe_color(v)
-        # Canonicalize opaque colors to #rrggbb so contrast math & serialization stay deterministic
-        cleaned_overrides[key] = rgb_to_hex(r, g, b) if a >= 0.999 else f"rgba({r},{g},{b},{round(a, 3)})"
+        # Text and the root canvas must remain opaque. Translucent surfaces retain their alpha.
+        opaque = key == "--mc-canvas" or any(fg == key for fg, _ in WCAG_CONTRAST_PAIRS)
+        cleaned_overrides[key] = rgb_to_hex(r, g, b) if opaque or a >= 0.999 else f"rgba({r},{g},{b},{round(a, 3)})"
 
     effective = {**base_palette, **cleaned_overrides}
     # Auto-derive glass veil & border tokens from effective surface/text whenever surface was customized
@@ -453,6 +456,19 @@ def validate_and_calibrate_theme_overlay(raw_overlay: Mapping[str, Any]) -> dict
                     "ratio_after": ratio_after,
                 })
 
+    # A shared foreground has to work on every paired surface at once. Resolve
+    # opposing surfaces together or reject the draft without changing the active theme.
+    for foreground in dict.fromkeys(fg for fg, _ in WCAG_CONTRAST_PAIRS):
+        backgrounds = [_flatten_on_canvas(effective[bg]) for fg, bg in WCAG_CONTRAST_PAIRS if fg == foreground]
+        candidate = effective[foreground]
+        if all(contrast_ratio(candidate, bg) >= WCAG_AA_MIN_RATIO for bg in backgrounds):
+            continue
+        alternatives = [rgb_to_hex(level, level, level) for level in range(256)]
+        best = max(alternatives, key=lambda ink: min(contrast_ratio(ink, bg) for bg in backgrounds))
+        if min(contrast_ratio(best, bg) for bg in backgrounds) < WCAG_AA_MIN_RATIO:
+            raise ValueError("不同背景无法共用可读的文字颜色，请先调整背景明暗。")
+        effective[foreground] = cleaned_overrides[foreground] = best
+
     # Re-derive subtle border tokens from final calibrated text color when text changed and lines not explicit
     if "--mc-text" in cleaned_overrides:
         tr, tg, tb, _ = parse_safe_color(effective["--mc-text"])
@@ -465,7 +481,10 @@ def validate_and_calibrate_theme_overlay(raw_overlay: Mapping[str, Any]) -> dict
     for fg_tok, bg_tok in WCAG_CONTRAST_PAIRS:
         r_fg = _flatten_on_canvas(effective[fg_tok])
         r_bg = _flatten_on_canvas(effective[bg_tok])
-        wcag_report[f"{fg_tok} / {bg_tok}"] = round(contrast_ratio(r_fg, r_bg), 2)
+        ratio = contrast_ratio(r_fg, r_bg)
+        if ratio < WCAG_AA_MIN_RATIO:
+            raise ValueError("主题文字对比度不足，请重新预览。")
+        wcag_report[f"{fg_tok} / {bg_tok}"] = round(ratio, 2)
 
     name = sanitize_plain_text(raw_overlay.get("name") or f"共创主题 · {norm_base}", 40) or f"共创主题 · {norm_base}"
     paper_grain = raw_overlay.get("paper_grain", 0.25)

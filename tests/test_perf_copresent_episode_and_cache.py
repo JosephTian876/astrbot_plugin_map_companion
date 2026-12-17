@@ -13,7 +13,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(PLUGIN_ROOT) not in sys.path:
@@ -187,6 +186,75 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
         finally:
             svc.storage.close()
 
+    async def test_mobile_snapshot_retries_changed_context_and_omits_heavy_reads(self) -> None:
+        from dataclasses import replace
+        from unittest.mock import patch
+        from memory_fixture import private_target
+        from transport.handlers_core import mobile_bundle
+
+        svc = _make_service(self._tmp.name)
+        try:
+            ctx = RouterContext(SimpleNamespace(service=svc, bound_port=18768))
+            rid, world, initial, place = svc.resolve_active_context()
+            target = next(p for p in svc.storage.list_places(world.world_id) if p.place_id != place.place_id)
+            svc.attach_hooks(memory_target_fn=private_target("first"))
+            request = NeutralRequest(transport="standalone", query={"include_bootstrap": "1"})
+            started, release = asyncio.Event(), asyncio.Event()
+            calls = []
+
+            async def pause(*args, **kwargs):
+                calls.append(kwargs["place_id"])
+                if len(calls) == 1:
+                    started.set()
+                    await release.wait()
+                return [{"id": kwargs["place_id"], "title": kwargs["place_id"]}]
+
+            svc.attach_hooks(location_memory_querier=pause)
+            pending = asyncio.create_task(mobile_bundle(ctx, request))
+            await asyncio.wait_for(started.wait(), 3)
+            svc.storage.upsert_presence(replace(initial, current_place_id=target.place_id, room_id=None))
+            release.set()
+            response = await pending
+            assert response.status == 200
+            result = response.body["data"]
+            assert result["bootstrap"]["scene_snapshot"] == result["snapshot"]
+            assert result["snapshot"]["place_id"] == target.place_id
+            assert result["recent_memories_pins"][0]["id"] == target.place_id
+            assert calls == [place.place_id, target.place_id]
+            assert result["latest_sse_seq"] == svc.sse_hub.latest_seq
+            check = NeutralRequest(transport="standalone", query=request.query, headers={"If-None-Match": response.headers["ETag"]})
+            assert (await mobile_bundle(ctx, check)).status == 304
+            assert len(calls) == 2
+            svc.attach_hooks(memory_target_fn=lambda **kw: {})
+            assert (await mobile_bundle(ctx, check)).status == 403
+            svc.attach_hooks(memory_target_fn=private_target("second"))
+            assert (await mobile_bundle(ctx, check)).status == 200
+            svc.storage.upsert_presence(initial)
+            lite = NeutralRequest(transport="standalone", query={"lite": "1", "include_bootstrap": "1"})
+            with patch.object(svc, "get_bootstrap", side_effect=AssertionError("full bootstrap")), \
+                    patch.object(svc, "get_state", side_effect=AssertionError("full state")), \
+                    patch.object(svc.storage, "list_scene_messages", side_effect=AssertionError("messages")), \
+                    patch.object(svc.storage, "list_journey_logs", side_effect=AssertionError("journal")), \
+                    patch.object(svc, "get_scene_memories", side_effect=AssertionError("memory")):
+                tiny = await mobile_bundle(ctx, lite)
+            assert tiny.status == 200
+            compact = tiny.body["data"]
+            assert "bootstrap" not in compact and not compact["recent_memories_pins"]
+            assert compact["indoor_summary"]["room_count"] > 0
+            real_state = svc.get_state
+
+            async def moving(**kwargs):
+                result = await real_state(**kwargs)
+                svc.bump_state_revision()
+                return result
+
+            with patch.object(svc, "get_state", side_effect=moving):
+                response = await h_state(ctx, NeutralRequest(transport="standalone"))
+            assert response.status == 200 and response.body["data"]["refresh_required"]
+            assert "ETag" not in response.headers and "no-store" in response.headers["Cache-Control"]
+        finally:
+            svc.close()
+
     async def test_etag_304_gzip_immutable_static_and_compact_presence_tick(self) -> None:
         svc = _make_service(self._tmp.name)
         try:
@@ -307,14 +375,26 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
                 delta = tick_ws[-1]
                 self.assertIn("presence", delta)
                 self.assertIn("transit_progress", delta)
+                self.assertEqual(delta["transit_progress"]["journey_id"],
+                                 svc.storage.get_presence(world.role_id).transit["journey_id"])
+                from core.transit_leg import LEG_FIELDS
+                for field in LEG_FIELDS:
+                    self.assertIn(field, delta["transit_progress"])
+                    self.assertEqual(delta["transit_progress"][field],
+                                     svc.storage.get_presence(world.role_id).transit[field])
                 self.assertNotIn("scene_snapshot", delta)
                 self.assertLess(len(json.dumps(delta, ensure_ascii=False).encode("utf-8")), 2048)
                 sse_events = svc.poll_sse_events(since_seq=before_seq, scope="private").get("events") or []
-                self.assertTrue(any(e.get("type") == "presence_tick" for e in sse_events))
+                ticks = [e for e in sse_events if e.get("type") == "presence_tick"]
+                self.assertEqual(len(ticks), 1)
+                self.assertEqual(ticks[0]["seq"], delta["seq"])
+                self.assertEqual(ticks[0]["data"]["event_id"], delta["event_id"])
         finally:
             svc.storage.close()
 
     async def test_copresent_ttl_auto_release_unfreezes_itinerary_legs(self) -> None:
+        from dataclasses import replace
+
         svc = _make_service(self._tmp.name, config={"co_present_ttl_minutes": 90})
         try:
             world = svc.storage.list_worlds()[0]
@@ -369,7 +449,9 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
                 updated_at=_iso_offset(0),
             )
             self.assertFalse(is_co_present_expired(fresh_p, default_ttl_minutes=90.0))
-            svc.storage.upsert_presence(fresh_p)
+            svc.storage.upsert_presence(replace(fresh_p, activity="安静休整"))
+            session = {"source": "together", "role_id": world.role_id, "activity": "shared_watch", "session_id": "fresh"}
+            self.assertTrue((await svc.on_presence_interaction({**session, "phase": "start"}))["accepted"])
             svc.storage.upsert_itinerary_leg(
                 {
                     "id": "leg_hold_1",
@@ -387,9 +469,7 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
             self.assertFalse(held.get("advanced"))
             self.assertIn(held.get("reason"), ("guarded", "co_present_paused"))
 
-            await svc.on_presence_interaction(
-                {"source": "together", "phase": "end", "role_id": world.role_id, "activity": "shared_watch"}
-            )
+            self.assertTrue((await svc.on_presence_interaction({**session, "phase": "end"}))["accepted"])
             after_end = svc.storage.get_presence(world.role_id)
             self.assertFalse(after_end.co_present)
             self.assertEqual(after_end.co_present_expires_at, "")

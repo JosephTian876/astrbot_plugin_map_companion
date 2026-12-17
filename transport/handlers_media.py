@@ -11,6 +11,7 @@ ZERO aiohttp / quart / starlette imports.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 from typing import Any
 
@@ -51,9 +52,42 @@ _DASHBOARD_USER_AVATAR_404 = b'{"status":"error","message":"user avatar unavaila
 
 
 # --------------------------------------------------------------------------- helpers
+_NO_STORE = "private, no-store"
+
+
+def _private_media(handler):
+    """Deny group views before accessing private storage or rendering a preview."""
+    @functools.wraps(handler)
+    async def guarded(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+        scope = req.qs("scope", "private").strip().lower()
+        if scope != "private":
+            return err("仅限私聊窗口操作。", 403, strict=True, headers={"Cache-Control": _NO_STORE})
+        if req.method == "POST" and not req.is_multipart:
+            payload = await req.json()
+            if any(payload.get(k) not in (None, "", "private") for k in ("scope", "scope_kind")):
+                return err("仅限私聊窗口操作。", 403, strict=True, headers={"Cache-Control": _NO_STORE})
+        result = await handler(ctx, req)
+        result.headers["Cache-Control"] = _NO_STORE
+        return result
+
+    return guarded
+
+
 def _image_result(req: NeutralRequest, loaded: Any, cache_control: str) -> HttpResult:
     raw, mime_type, etag = loaded[0], loaded[1], loaded[2]
-    return cached_binary(req, raw, mime_type, f'"{etag}"', cache_control=cache_control)
+    result = cached_binary(req, raw, mime_type, f'"{etag}"', cache_control=cache_control)
+    result.headers["Cache-Control"] = cache_control
+    return result
+
+
+def _image_scope(ctx: RouterContext, req: NeutralRequest) -> dict[str, Any]:
+    rid = ctx.service.resolve_canonical_role_id(req.q("role_id") or None)
+    presence = ctx.service.storage.get_presence(rid)
+    return {
+        "role_id": rid,
+        "world_id": req.q("world_id") or (presence.world_id if presence else ""),
+        "public": req.qs("scope", "private").strip().lower() != "private",
+    }
 
 
 def _upload_filename(req: NeutralRequest, upload: Upload, default: str) -> Any:
@@ -71,7 +105,11 @@ def _field(upload: Upload, name: str, fallback: Any) -> Any:
 
 
 def resolve_active_world_map_art_key(service: Any, world_id: str | None = None, role_id: str | None = None) -> str:
-    _, world, _, _ = service.resolve_active_context(role_id=role_id, world_id=world_id)
+    rid = service.resolve_canonical_role_id(role_id)
+    active = service.storage.get_presence(rid)
+    world = service.storage.get_world(world_id or (active.world_id if active else ""))
+    if not world or world.role_id != rid:
+        return ""
     vec = world.vector_map if isinstance(world.vector_map, dict) else {}
     if str(vec.get("backdrop_mode") or "vector").strip().lower() == "vector":
         return ""
@@ -84,26 +122,68 @@ def resolve_active_world_map_art_key(service: Any, world_id: str | None = None, 
 
 
 # --------------------------------------------------------------------------- Character avatar
+def _avatar_read(handler):
+    @_private_media
+    @functools.wraps(handler)
+    async def guarded(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+        role = req.q("role_id")
+        scope, world = req.q("client_scope"), req.q("world_id")
+        if scope is None and not world:
+            return await handler(ctx, req)
+
+        def current():
+            rid = role or ctx.service._primary_role_id()
+            if scope is not None and scope != ctx.service.client_scope(rid):
+                return False
+            presence = ctx.service.storage.get_presence(rid) if world else None
+            return not world or (presence and presence.world_id == world)
+
+        if await asyncio.to_thread(current):
+            result = await handler(ctx, req)
+            if await asyncio.to_thread(current):
+                return result
+        return err("授权或世界已变化，请刷新后重试。", 409, strict=True)
+
+    return guarded
+
+
+def _avatar_conflict(req: NeutralRequest, etag: str) -> HttpResult | None:
+    if req.q("v") and req.q("v") != etag:
+        return err("头像已更新，请刷新后重试。", 409, strict=True)
+    return None
+
+
 @route_handler("avatar_character")
+@_avatar_read
 async def h_avatar_character(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     role_id = req.q("role_id") or None
-    loaded = ctx.avatar_bridge.get_avatar_bytes(role_id=role_id)
+    loaded = await asyncio.to_thread(ctx.avatar_bridge.get_avatar_bytes, role_id=role_id)
     if loaded is None:
         return err("当前未配置本地或已同步的角色头像", 404)
-    return _image_result(req, loaded, "public, max-age=60")
+    return _avatar_conflict(req, loaded[2]) or _image_result(req, loaded, _NO_STORE)
+
+
+async def _character_info(ctx: RouterContext, req: NeutralRequest, *, inline: bool) -> HttpResult:
+    info = await asyncio.to_thread(
+        ctx.avatar_bridge.get_avatar_info, role_id=req.q("role_id") or None, include_data_url=inline
+    )
+    return _avatar_conflict(req, info.get("etag", "")) or ok(info)
 
 
 @route_handler("avatar_info")
+@_avatar_read
 async def h_avatar_info(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    return ok(ctx.avatar_bridge.get_avatar_info(role_id=req.q("role_id") or None, include_data_url=False))
+    return await _character_info(ctx, req, inline=False)
 
 
 @route_handler("avatar_data")
+@_avatar_read
 async def h_avatar_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    return ok(ctx.avatar_bridge.get_avatar_info(role_id=req.q("role_id") or None, include_data_url=True))
+    return await _character_info(ctx, req, inline=True)
 
 
 @route_handler("avatar_upload")
+@_private_media
 async def h_avatar_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         if req.is_multipart:
@@ -114,40 +194,49 @@ async def h_avatar_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult
                 return err(_MISSING_FILE_MSG, 400)
             role_id = _field(upload, "role_id", req.q("role_id") or None)
             return ok(
-                ctx.avatar_bridge.save_uploaded_avatar(
+                await asyncio.to_thread(
+                    ctx.avatar_bridge.save_uploaded_avatar,
                     raw_bytes=upload.data if upload.found else None,
                     filename=_upload_filename(req, upload, "avatar"),
                     role_id=role_id,
+                    world_id=_field(upload, "world_id", req.q("world_id") or ""),
+                    client_scope=_field(upload, "client_scope", req.q("client_scope")),
                     switch_to_custom=True,
                 )
             )
         payload = await req.json()
         return ok(
-            ctx.avatar_bridge.save_uploaded_avatar(
+            await asyncio.to_thread(
+                ctx.avatar_bridge.save_uploaded_avatar,
                 base64_str=payload.get("base64"),
                 data_url=payload.get("data_url"),
                 filename=payload.get("filename"),
                 role_id=payload.get("role_id"),
+                world_id=payload.get("world_id", ""),
+                client_scope=payload.get("client_scope"),
                 switch_to_custom=bool(payload.get("switch_to_custom", True)),
             )
         )
     except ValueError as exc:
         return err(str(exc), 400)
-    except Exception as exc:
-        return err(f"上传头像失败：{exc}", 400)
+    except Exception:
+        return err("上传头像失败，请刷新后检查。", 400)
 
 
 @route_handler("avatar_sync")
+@_private_media
 async def h_avatar_sync(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
         res = await ctx.avatar_bridge.sync_from_companion(
             role_id=payload.get("role_id"),
+            world_id=payload.get("world_id", ""),
+            client_scope=payload.get("client_scope"),
             switch_to_auto_sync=bool(payload.get("switch_to_auto_sync", False)),
         )
         return ok(res)
-    except Exception as exc:
-        return err(f"同步角色头像失败：{exc}", 400)
+    except Exception:
+        return err("同步角色头像失败，请刷新后检查。", 400)
 
 
 # --------------------------------------------------------------------------- User avatar
@@ -167,14 +256,22 @@ async def _avatar_user_upload(ctx: RouterContext, req: NeutralRequest) -> HttpRe
                 if upload.found:
                     filename = upload.filename or filename
             return ok(
-                ctx.user_avatar_bridge.save_uploaded_user_avatar(
+                await asyncio.to_thread(
+                    ctx.user_avatar_bridge.save_uploaded_user_avatar,
+                    role_id=_field(upload, "role_id", req.q("role_id") or None),
+                    world_id=_field(upload, "world_id", req.q("world_id") or ""),
+                    client_scope=_field(upload, "client_scope", req.q("client_scope")),
                     raw_bytes=upload.data if upload.found else None,
                     filename=filename,
                 )
             )
         payload = await req.json()
         return ok(
-            ctx.user_avatar_bridge.save_uploaded_user_avatar(
+            await asyncio.to_thread(
+                ctx.user_avatar_bridge.save_uploaded_user_avatar,
+                role_id=payload.get("role_id"),
+                world_id=payload.get("world_id", ""),
+                client_scope=payload.get("client_scope"),
                 base64_str=payload.get("base64"),
                 data_url=payload.get("data_url"),
                 filename=payload.get("filename"),
@@ -182,21 +279,18 @@ async def _avatar_user_upload(ctx: RouterContext, req: NeutralRequest) -> HttpRe
         )
     except ValueError as exc:
         return err(str(exc), 400)
-    except Exception as exc:
-        return err(f"上传用户头像失败：{exc}", 400)
+    except Exception:
+        return err("上传用户头像失败，请刷新后检查。", 400)
 
 
 @route_handler("avatar_user")
+@_avatar_read
 async def h_avatar_user(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     if req.method == "POST":
         return await _avatar_user_upload(ctx, req)
-    bridge = ctx.user_avatar_bridge
     if req.q_flag("data"):
-        return ok(await bridge.get_user_avatar_info_async(include_data_url=True))
-    if req.is_dashboard:
-        loaded = await bridge.ensure_user_avatar_bytes()
-    else:
-        loaded = await bridge.ensure_user_avatar_bytes(force_refresh=req.q_flag("refresh"))
+        return await _user_data(ctx, req)
+    loaded = await ctx.user_avatar_bridge.ensure_user_avatar_bytes(**_user_params(req))
     if loaded is None:
         if str(req.q("fallback") or "").strip().lower() == "svg":
             return binary(
@@ -207,24 +301,48 @@ async def h_avatar_user(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         if req.is_dashboard:
             return binary(_DASHBOARD_USER_AVATAR_404, "application/json", 404)
         return err("当前未配置用户头像或已设为文字徽标模式", 404)
-    return _image_result(req, loaded, "public, max-age=300")
+    return _avatar_conflict(req, loaded[2]) or _image_result(req, loaded, _NO_STORE)
+
+
+def _user_params(req: NeutralRequest) -> dict[str, Any]:
+    return {
+        "role_id": req.q("role_id") or None,
+        "force_refresh": req.q_flag("refresh"),
+        "expected_source": req.q("source_version") or "",
+    }
+
+
+async def _user_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    info = await ctx.user_avatar_bridge.get_user_avatar_info_async(**_user_params(req))
+    return _avatar_conflict(req, info.get("etag", "")) or ok(info)
 
 
 @route_handler("avatar_user_data")
+@_avatar_read
 async def h_avatar_user_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    return ok(await ctx.user_avatar_bridge.get_user_avatar_info_async(include_data_url=True))
+    return await _user_data(ctx, req)
 
 
 # --------------------------------------------------------------------------- Album
 @route_handler("album_list")
+@_private_media
 async def h_album_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         world_id = req.q("world_id") or None
         all_worlds = req.q_flag("all")
+        if world_id and all_worlds:
+            raise ValueError("请选择一个世界或全部世界。")
+        entry_id = req.qs("entry_id") if "entry_id" in req.query else None
+        cursor = req.qs("cursor")
         limit = int(req.q("limit") or 60)
         offset = int(req.q("offset") or 0)
         include_data = req.q_flag("data")
-        res = ctx.service.list_album(world_id=world_id, all_worlds=all_worlds, limit=limit, offset=offset)
+        res = await asyncio.to_thread(
+            ctx.service.list_album, world_id=world_id, role_id=req.q("role_id") or None,
+            all_worlds=all_worlds, limit=limit, offset=offset,
+            **({"entry_id": entry_id} if entry_id is not None else {}),
+            **({"cursor": cursor} if cursor else {}),
+        )
         if include_data:
             entries = res.get("entries", [])
             if entries:
@@ -234,32 +352,43 @@ async def h_album_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
                     for entry in entries:
                         ck = str(entry.get("art_key") or entry.get("cache_key") or "").strip()
                         if ck:
-                            loaded = bridge.get_scene_art_data_url(ck)
+                            loaded = bridge.get_scene_art_data_url(
+                                ck, role_id=entry.get("role_id", ""), world_id=entry.get("world_id", ""),
+                            )
                             if isinstance(loaded, dict) and loaded.get("data_url"):
                                 entry["data_url"] = loaded["data_url"]
 
                 await asyncio.to_thread(_hydrate_album)
         return ok(res)
-    except Exception as exc:
-        return err(f"查询旅途手账失败：{exc}", 400)
+    except Exception:
+        return err("旅途手账暂时不可用，请刷新后重试。", 400)
 
 
 @route_handler("album_delete")
+@_private_media
 async def h_album_delete(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     entry_id = req.param("entry_id")
     if not req.is_dashboard:
         entry_id = entry_id.strip()
-    res = ctx.service.delete_album_entry(entry_id)
+    res = await asyncio.to_thread(
+        ctx.service.delete_album_entry, entry_id, role_id=req.q("role_id") or None,
+        world_id=req.q("world_id") or None,
+    )
     if not res.get("deleted"):
         return err("未找到该旅途手账记录", 404)
     return ok(res)
 
 
 @route_handler("album_delete_post")
+@_private_media
 async def h_album_delete_post(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     payload = await req.json()
     entry_id = str(payload.get("entry_id") or "").strip()
-    res = await asyncio.to_thread(ctx.service.delete_album_entry, entry_id)
+    res = await asyncio.to_thread(
+        ctx.service.delete_album_entry, entry_id,
+        role_id=payload.get("role_id") or req.q("role_id") or None,
+        world_id=payload.get("world_id") or req.q("world_id") or None,
+    )
     if not res.get("deleted"):
         return err("未找到该旅途手账记录", 404)
     return ok(res)
@@ -281,6 +410,7 @@ async def h_ui_prefs(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 
 
 @route_handler("ui_open_browser")
+@_private_media
 async def h_ui_open_browser(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     """Strictly loopback-only desktop browser opener (zero user-supplied URL, remote & headless safe)."""
     hdrs: Any = req.headers
@@ -293,11 +423,14 @@ async def h_ui_open_browser(ctx: RouterContext, req: NeutralRequest) -> HttpResu
     if not is_strict_loopback_request(req.remote, host_hdr, hdrs):
         res = {"ok": False, "opened": False, "reason": "remote_client"}
         return json_result({"status": "ok", **res, "data": res}, 200)
-    port = ctx.bound_port or ctx.preferred_port
+    port = ctx.bound_port
+    if not port or getattr(ctx.server, "host", "") not in ("127.0.0.1", "localhost", "0.0.0.0"):
+        res = {"ok": False, "opened": False, "reason": "standalone_unavailable"}
+        return json_result({"status": "ok", **res, "data": res}, 200)
     target_url = f"http://127.0.0.1:{port}/"
     # Dashboard legacy never passed the server's injected opener.
     opener = None if req.is_dashboard else getattr(ctx.server, "_browser_opener", None)
-    res = open_local_url_safely(target_url, opener=opener)
+    res = await asyncio.to_thread(open_local_url_safely, target_url, opener=opener)
     return json_result({"status": "ok", **res, "data": res}, 200)
 
 
@@ -312,10 +445,11 @@ async def h_brand_icon_image(ctx: RouterContext, req: NeutralRequest) -> HttpRes
     loaded = await asyncio.to_thread(ctx.brand_icon_bridge.get_icon_bytes)
     if loaded is None:
         return err("插件图标资源不可用", 404)
-    return _image_result(req, loaded, "public, max-age=60")
+    return _avatar_conflict(req, loaded[2]) or _image_result(req, loaded, "public, max-age=60")
 
 
 @route_handler("brand_icon_upload")
+@_private_media
 async def h_brand_icon_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         if req.is_multipart:
@@ -327,6 +461,7 @@ async def h_brand_icon_upload(ctx: RouterContext, req: NeutralRequest) -> HttpRe
             return ok(
                 await asyncio.to_thread(
                     ctx.brand_icon_bridge.save_uploaded_icon,
+                    target=upload.fields,
                     raw_bytes=upload.data if upload.found else None,
                     filename=_upload_filename(req, upload, "brand_icon"),
                 )
@@ -335,6 +470,7 @@ async def h_brand_icon_upload(ctx: RouterContext, req: NeutralRequest) -> HttpRe
         return ok(
             await asyncio.to_thread(
                 ctx.brand_icon_bridge.save_uploaded_icon,
+                target=payload,
                 base64_str=payload.get("base64"),
                 data_url=payload.get("data_url"),
                 filename=payload.get("filename"),
@@ -342,16 +478,19 @@ async def h_brand_icon_upload(ctx: RouterContext, req: NeutralRequest) -> HttpRe
         )
     except ValueError as exc:
         return err(str(exc), 400)
-    except Exception as exc:
-        return err(f"上传插件图标失败：{exc}", 400)
+    except Exception:
+        return err("上传插件图标失败，请刷新后检查。", 400)
 
 
 @route_handler("brand_icon_reset")
+@_private_media
 async def h_brand_icon_reset(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        return ok(ctx.brand_icon_bridge.reset_to_default())
-    except Exception as exc:
-        return err(f"恢复默认图标失败：{exc}", 400)
+        return ok(await asyncio.to_thread(ctx.brand_icon_bridge.reset_to_default, target=await req.json()))
+    except ValueError as exc:
+        return err(str(exc), 400)
+    except Exception:
+        return err("恢复默认图标失败，请刷新后检查。", 400)
 
 
 # --------------------------------------------------------------------------- Scene art
@@ -369,7 +508,6 @@ async def h_scene_preview_prompt(ctx: RouterContext, req: NeutralRequest) -> Htt
             mode=str(payload.get("mode") or "generate"),
             prompt_mode=str(payload.get("prompt_mode") or "blend_scene"),
             negative_prompt=str(payload.get("negative_prompt") or payload.get("uc") or ""),
-            nai_model_override=str(payload.get("nai_model_override") or ""),
             llm_provider_id=str(payload.get("llm_provider_id") or ""),
             refine_prompt_with_llm=refine_flag,
             scope_kind=scope,
@@ -400,7 +538,6 @@ async def h_scene_generate_art(ctx: RouterContext, req: NeutralRequest) -> HttpR
         prompt_mode = str(payload.get("prompt_mode") or "blend_scene").strip().lower()
         custom_note = str(payload.get("custom_note") or "")
         negative_prompt = str(payload.get("negative_prompt") or payload.get("uc") or "")
-        nai_model_override = str(payload.get("nai_model_override") or "")
         llm_provider_id = str(payload.get("llm_provider_id") or "")
         prompt_override = str(payload.get("prompt_override") or "")
         base_cache_key = str(payload.get("base_cache_key") or "")
@@ -439,8 +576,8 @@ async def h_scene_generate_art(ctx: RouterContext, req: NeutralRequest) -> HttpR
             message=job_msg,
             wait_for_completion=not async_mode,
             coro_factory=lambda: bridge.generate_scene_art(
-                role_id=payload.get("role_id"),
-                place_id=payload.get("place_id"),
+                role_id=rid, place_id=pid,
+                selected_place=payload.get("selected_place") if isinstance(payload.get("selected_place"), bool) else None,
                 force=bool(payload.get("force", False)),
                 pin_to_place=bool(payload.get("pin_to_place", True)),
                 custom_note=custom_note,
@@ -451,7 +588,6 @@ async def h_scene_generate_art(ctx: RouterContext, req: NeutralRequest) -> HttpR
                 mode=mode,
                 prompt_mode=prompt_mode,
                 negative_prompt=negative_prompt,
-                nai_model_override=nai_model_override,
                 llm_provider_id=llm_provider_id,
                 refine_prompt_with_llm=refine_flag,
                 save_to_companion_album=save_to_companion_album,
@@ -465,6 +601,7 @@ async def h_scene_generate_art(ctx: RouterContext, req: NeutralRequest) -> HttpR
 
 
 @route_handler("scene_art_framing")
+@_private_media
 async def h_scene_art_framing(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
@@ -474,6 +611,7 @@ async def h_scene_art_framing(ctx: RouterContext, req: NeutralRequest) -> HttpRe
 
 
 @route_handler("art_jobs_list")
+@_private_media
 async def h_art_jobs_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         world_id = req.q("world_id") or None
@@ -481,7 +619,7 @@ async def h_art_jobs_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult
         inc_data = req.q_flag("data")
         jobs = await asyncio.to_thread(
             ctx.scene_art_bridge.list_art_jobs,
-            world_id=world_id,
+            world_id=world_id, role_id=req.q("role_id") or None,
             limit=limit,
             include_data_url=inc_data,
         )
@@ -491,11 +629,12 @@ async def h_art_jobs_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult
 
 
 @route_handler("art_job_get")
+@_private_media
 async def h_art_job_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     job_id = req.param("job_id")
     job = await asyncio.to_thread(
         ctx.scene_art_bridge.get_art_job,
-        job_id,
+        job_id, role_id=req.q("role_id") or None, world_id=req.q("world_id") or None,
         include_data_url=req.q_flag("data"),
     )
     if job is None:
@@ -504,51 +643,52 @@ async def h_art_job_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 
 
 @route_handler("scene_art_image")
+@_private_media
 async def h_scene_art_image(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    loaded = await asyncio.to_thread(ctx.scene_art_bridge.get_scene_art_bytes, req.param("cache_key"))
+    loaded = await asyncio.to_thread(ctx.scene_art_bridge.get_scene_art_bytes, req.param("cache_key"), **_image_scope(ctx, req))
     if loaded is None:
         return err("未找到该场景画作缓存", 404)
-    return _image_result(req, loaded, "public, max-age=3600")
+    return _image_result(req, loaded, _NO_STORE)
 
 
 @route_handler("scene_art_data")
+@_private_media
 async def h_scene_art_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    data = await asyncio.to_thread(ctx.scene_art_bridge.get_scene_art_data_url, req.param("cache_key"))
+    data = await asyncio.to_thread(ctx.scene_art_bridge.get_scene_art_data_url, req.param("cache_key"), **_image_scope(ctx, req))
     if data is None:
         return err("未找到该场景画作缓存", 404)
     return ok(data)
 
 
 @route_handler("scene_sync_chat")
+@_private_media
 async def h_scene_sync_chat(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
         res = await ctx.scene_art_bridge.sync_scene_to_chat(
             role_id=payload.get("role_id"),
             note=str(payload.get("note") or ""),
+            **{key: payload[key] for key in ("world_id", "place_id", "room_id", "request_id") if key in payload},
         )
         return ok(res)
-    except Exception as exc:
-        return err(f"同步场景到私聊会话失败：{exc}", 400)
+    except ValueError as exc:
+        return err(str(exc), 400)
+    except Exception:
+        return err("私聊上下文暂不可用。", 503)
 
 
 # --------------------------------------------------------------------------- Photo wall
 @route_handler("photos_list")
 async def h_photos_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        if req.is_dashboard and ctx.plugin is not None:
-            cb = getattr(ctx.plugin, "companion_bridge", None)
-        else:
-            cb = getattr(ctx.scene_art_bridge, "_companion_bridge", None)
-        if cb is not None and callable(getattr(cb, "_backfill_foreign_photo_pins", None)):
-            cb._backfill_foreign_photo_pins()
         raw_limit = req.q("limit")
         try:
             limit = int(raw_limit) if raw_limit else 80
         except (TypeError, ValueError):
             limit = 80
         include_data = req.q_flag("data")
-        res = ctx.service.list_unified_photos(
+        res = await asyncio.to_thread(
+            ctx.service.list_unified_photos,
             world_id=req.q("world_id") or None,
             place_id=req.q("place_id") or None,
             role_id=req.q("role_id") or None,
@@ -565,20 +705,28 @@ async def h_photos_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
                         pk = str(item.get("photo_key") or "").strip()
                         ck = str(item.get("art_key") or item.get("cache_key") or "").strip()
                         loaded = None
+                        scope = {
+                            "role_id": item.get("role_id") or req.q("role_id") or "",
+                            "world_id": res.get("world_id") or "",
+                            "public": req.qs("scope", "private").strip().lower() != "private",
+                        }
                         if pk:
-                            loaded = bridge.get_photo_pin_data_url(pk)
+                            loaded = bridge.get_photo_pin_data_url(pk, **scope)
                         elif ck:
-                            loaded = bridge.get_scene_art_data_url(ck)
+                            loaded = bridge.get_scene_art_data_url(ck, **scope)
                         if isinstance(loaded, dict) and loaded.get("data_url"):
                             item["data_url"] = loaded["data_url"]
 
                 await asyncio.to_thread(_hydrate_photos)
-        return ok(res)
+        result = ok(res)
+        result.headers["Cache-Control"] = _NO_STORE
+        return result
     except Exception as exc:
         return err(f"查询地点照片墙失败：{exc}", 400)
 
 
 @route_handler("photos_upload")
+@_private_media
 async def h_photos_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         # Dashboard legacy handler was JSON-only (never parsed multipart).
@@ -586,6 +734,8 @@ async def h_photos_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult
             upload = await req.multipart(("file",), MAX_PHOTO_UPLOAD_BYTES)
             if upload.too_large:
                 return err("照片超过 8 MB 大小上限，请压缩后再上传。", 400)
+            if any(upload.fields.get(k) not in ("private", "", None) for k in ("scope", "scope_kind")):
+                return err("仅限私聊窗口操作。", 403, strict=True, headers={"Cache-Control": _NO_STORE})
             caption = str(upload.fields.get("caption") or "").strip() if "caption" in upload.fields else ""
             return ok(
                 await asyncio.to_thread(
@@ -594,6 +744,8 @@ async def h_photos_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult
                     filename=upload.filename or "photo",
                     role_id=_field(upload, "role_id", req.q("role_id") or None),
                     place_id=_field(upload, "place_id", req.q("place_id") or None),
+                    world_id=_field(upload, "world_id", req.q("world_id") or None),
+                    request_id=_field(upload, "request_id", req.q("request_id") or ""),
                     caption=caption,
                 )
             )
@@ -605,44 +757,48 @@ async def h_photos_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult
                 data_url=payload.get("data_url"),
                 filename=payload.get("filename"),
                 role_id=payload.get("role_id"),
-                place_id=payload.get("place_id"),
+                place_id=payload.get("place_id"), world_id=payload.get("world_id"),
+                request_id=str(payload.get("request_id") or ""),
                 caption=str(payload.get("caption") or ""),
             )
         )
     except ValueError as exc:
         return err(str(exc), 400)
-    except Exception as exc:
-        return err(f"上传地点照片失败：{exc}", 400)
+    except Exception:
+        return err("暂时无法保存照片，请稍后重试。", 503)
 
 
 @route_handler("photos_sync_companion")
+@_private_media
 async def h_photos_sync_companion(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
         res = await ctx.scene_art_bridge.sync_companion_photos(
-            role_id=payload.get("role_id"),
+            role_id=payload.get("role_id"), world_id=payload.get("world_id"),
             place_id=payload.get("place_id"),
             limit=int(payload.get("limit") or 6),
         )
         return ok(res)
-    except Exception as exc:
-        return err(f"同步陪伴生活照失败：{exc}", 400)
+    except (ValueError, TypeError):
+        return err("地点或同步数量无效。", 400)
+    except Exception:
+        return err("图库暂时无法访问，请稍后重试。", 503)
 
 
 @route_handler("photo_pin_image")
 async def h_photo_pin_image(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    loaded = await asyncio.to_thread(ctx.scene_art_bridge.get_photo_pin_bytes, req.param("photo_key"))
+    loaded = await asyncio.to_thread(ctx.scene_art_bridge.get_photo_pin_bytes, req.param("photo_key"), **_image_scope(ctx, req))
     if loaded is None:
-        return err("未找到该地点照片", 404)
-    return _image_result(req, loaded, "public, max-age=3600")
+        return err("未找到该地点照片", 404, headers={"Cache-Control": _NO_STORE})
+    return _image_result(req, loaded, _NO_STORE)
 
 
 @route_handler("photo_pin_data")
 async def h_photo_pin_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    data = await asyncio.to_thread(ctx.scene_art_bridge.get_photo_pin_data_url, req.param("photo_key"))
+    data = await asyncio.to_thread(ctx.scene_art_bridge.get_photo_pin_data_url, req.param("photo_key"), **_image_scope(ctx, req))
     if data is None:
-        return err("未找到该地点照片", 404)
-    return ok(data)
+        return err("未找到该地点照片", 404, headers={"Cache-Control": _NO_STORE})
+    return json_result({"status": "ok", "data": data}, headers={"Cache-Control": _NO_STORE})
 
 
 # --------------------------------------------------------------------------- World templates / snapshots
@@ -669,16 +825,18 @@ async def h_world_template_preview(ctx: RouterContext, req: NeutralRequest) -> H
 
 @route_handler("world_snapshots_list")
 async def h_world_snapshots_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可操作存档。", 403)
     try:
         try:
             limit = int(req.q("limit") or 60)
         except (TypeError, ValueError):
             limit = 60
         return ok(
-            ctx.service.list_world_snapshots(
+            await asyncio.to_thread(ctx.service.list_world_snapshots,
                 role_id=req.q("role_id") or None,
                 slot_kind=req.q("slot_kind") or None,
-                limit=limit,
+                limit=limit, cursor=req.qs("cursor"),
             )
         )
     except Exception as exc:
@@ -687,9 +845,11 @@ async def h_world_snapshots_list(ctx: RouterContext, req: NeutralRequest) -> Htt
 
 @route_handler("world_snapshots_create")
 async def h_world_snapshots_create(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可操作存档。", 403)
     try:
         payload = await req.json()
-        return ok(ctx.service.create_world_snapshot(payload))
+        return ok(await asyncio.to_thread(ctx.service.create_world_snapshot, payload))
     except Exception as exc:
         return err(str(exc), 400)
 
@@ -701,6 +861,8 @@ def _path_snapshot_id(req: NeutralRequest) -> str:
 
 @route_handler("world_snapshot_restore")
 async def h_world_snapshot_restore(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可操作存档。", 403)
     try:
         sid = _path_snapshot_id(req)
         payload = await req.json()
@@ -711,6 +873,8 @@ async def h_world_snapshot_restore(ctx: RouterContext, req: NeutralRequest) -> H
 
 @route_handler("world_snapshot_restore_post")
 async def h_world_snapshot_restore_post(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可操作存档。", 403)
     try:
         payload = await req.json()
         sid = str(payload.get("snapshot_id") or "").strip()
@@ -721,18 +885,22 @@ async def h_world_snapshot_restore_post(ctx: RouterContext, req: NeutralRequest)
 
 @route_handler("world_snapshot_delete")
 async def h_world_snapshot_delete(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可操作存档。", 403)
     try:
-        return ok(ctx.service.delete_world_snapshot(_path_snapshot_id(req)))
+        return ok(await asyncio.to_thread(ctx.service.delete_world_snapshot, _path_snapshot_id(req), role_id=req.q("role_id")))
     except Exception as exc:
         return err(str(exc), 400)
 
 
 @route_handler("world_snapshot_delete_post")
 async def h_world_snapshot_delete_post(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可操作存档。", 403)
     try:
         payload = await req.json()
         sid = str(payload.get("snapshot_id") or "").strip()
-        return ok(ctx.service.delete_world_snapshot(sid))
+        return ok(await asyncio.to_thread(ctx.service.delete_world_snapshot, sid, role_id=payload.get("role_id") or req.q("role_id")))
     except Exception as exc:
         return err(str(exc), 400)
 
@@ -758,7 +926,15 @@ async def h_world_generate_from_persona(ctx: RouterContext, req: NeutralRequest)
 @route_handler("world_export")
 async def h_world_export(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        exported = ctx.service.export_world_json(world_id=req.q("world_id") or None)
+        if req.qs("scope", "private") != "private":
+            return err("仅私人窗口可以导出世界模板。", 403)
+        exported = await asyncio.to_thread(
+            ctx.service.export_world_json,
+            world_id=req.q("world_id") or None,
+            role_id=req.q("role_id") or ctx.service._primary_role_id(),
+            names=req.q_flag("include_names"),
+            place_ids=req.q_ids("place_ids"),
+        )
         # Dashboard legacy handler had no ``download`` attachment mode.
         if not req.is_dashboard and req.q_flag("download"):
             body = json.dumps(exported["worldpack"], ensure_ascii=False, indent=2).encode("utf-8")
@@ -778,6 +954,8 @@ async def h_world_export(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 @route_handler("world_import")
 async def h_world_import(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
+        if req.qs("scope", "private") != "private":
+            return err("仅私人窗口可以导入世界。", 403)
         payload = await req.json()
         return ok(await ctx.service.import_world_json(payload))
     except Exception as exc:
@@ -785,10 +963,22 @@ async def h_world_import(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 
 
 # --------------------------------------------------------------------------- World backdrops
+def _backdrop_options(payload, **aliases):
+    """Normalize legacy field names before creating an asynchronous job."""
+    data = dict(payload)
+    for name, alias in aliases.items():
+        if alias not in data:
+            continue
+        if name in data and data[name] != data[alias]:
+            raise ValueError(f"{name} 与 {alias} 冲突，请只填写其中一项。")
+        data[name] = data.pop(alias)
+    return data
+
+
 @route_handler("world_backdrop_generate")
 async def h_world_backdrop_generate(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        payload = await req.json()
+        payload = _backdrop_options(await req.json(), reference_images="ref_images", strength="ref_strength")
         bridge = ctx.scene_art_bridge
         target = str(payload.get("target") or "indoor").strip().lower()
         refs = payload.get("reference_images") or []
@@ -843,7 +1033,7 @@ async def h_world_backdrop_generate(ctx: RouterContext, req: NeutralRequest) -> 
 @route_handler("world_backdrop_edit")
 async def h_world_backdrop_edit(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        payload = await req.json()
+        payload = _backdrop_options(await req.json(), reference_images="ref_images", strength="edit_strength")
         bridge = ctx.scene_art_bridge
         target = str(payload.get("target") or "indoor").strip().lower()
         async_mode = bool(payload.get("async_mode") or payload.get("background"))
@@ -912,7 +1102,7 @@ async def h_world_backdrop_upload(ctx: RouterContext, req: NeutralRequest) -> Ht
 @route_handler("world_backdrop_mode")
 async def h_world_backdrop_mode(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        payload = await req.json()
+        payload = _backdrop_options(await req.json(), backdrop_mode="mode")
         return ok(
             ctx.service.update_backdrop_state(
                 target=str(payload.get("target") or "indoor"),
@@ -962,6 +1152,7 @@ async def h_world_backdrop_revert(ctx: RouterContext, req: NeutralRequest) -> Ht
 
 # --------------------------------------------------------------------------- World art / map image
 @route_handler("world_art_image")
+@_private_media
 async def h_world_art_image(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     loaded = await asyncio.to_thread(ctx.scene_art_bridge.get_map_art_bytes, req.param("art_key"))
     if loaded is None:
@@ -970,6 +1161,7 @@ async def h_world_art_image(ctx: RouterContext, req: NeutralRequest) -> HttpResu
 
 
 @route_handler("world_art_data")
+@_private_media
 async def h_world_art_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     data = await asyncio.to_thread(ctx.scene_art_bridge.get_map_art_data_url, req.param("art_key"))
     if data is None:
@@ -978,6 +1170,7 @@ async def h_world_art_data(ctx: RouterContext, req: NeutralRequest) -> HttpResul
 
 
 @route_handler("world_map_image")
+@_private_media
 async def h_world_map_image(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     art_key = resolve_active_world_map_art_key(
         ctx.service, world_id=req.q("world_id") or None, role_id=req.q("role_id") or None
@@ -991,6 +1184,7 @@ async def h_world_map_image(ctx: RouterContext, req: NeutralRequest) -> HttpResu
 
 
 @route_handler("world_map_image_data")
+@_private_media
 async def h_world_map_image_data(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     art_key = resolve_active_world_map_art_key(
         ctx.service, world_id=req.q("world_id") or None, role_id=req.q("role_id") or None
@@ -1004,24 +1198,30 @@ async def h_world_map_image_data(ctx: RouterContext, req: NeutralRequest) -> Htt
 
 
 @route_handler("world_vision_analyze")
+@_private_media
 async def h_world_vision_analyze(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
+        target = await asyncio.to_thread(ctx.service.world_edit_target, payload)
+        payload = {**target, **payload}
         image_ref = str(payload.get("data_url") or "").strip()
         if not image_ref:
-            art_key = resolve_active_world_map_art_key(
-                ctx.service, world_id=payload.get("world_id"), role_id=payload.get("role_id")
+            art_key = await asyncio.to_thread(
+                resolve_active_world_map_art_key, ctx.service, world_id=payload.get("world_id"), role_id=payload.get("role_id")
             )
             if art_key:
                 art_data = await asyncio.to_thread(ctx.scene_art_bridge.get_map_art_data_url, art_key)
                 if isinstance(art_data, dict):
                     image_ref = str(art_data.get("data_url") or "")
         return ok(await ctx.service.analyze_world_map_vision(payload, image_ref=image_ref))
-    except Exception as exc:
-        return err(f"AI 识图分析失败：{exc}", 400)
+    except ValueError as exc:
+        return err(str(exc), 400)
+    except Exception:
+        return err("暂时无法识别当前地图。", 503)
 
 
 @route_handler("world_editor_save")
+@_private_media
 async def h_world_editor_save(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()

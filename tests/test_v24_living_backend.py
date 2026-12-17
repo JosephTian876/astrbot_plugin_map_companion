@@ -45,6 +45,7 @@ from bridges.avatar_bridge import (  # noqa: E402
     validate_safe_public_avatar_url,
 )
 from bridges.companion_bridge import CompanionBridge  # noqa: E402
+from memory_fixture import private_target  # noqa: E402
 from bridges.memory_bridge import MemoryBridge  # noqa: E402
 from bridges.scene_art_bridge import SceneArtBridge  # noqa: E402
 from bridges.web_server import (  # noqa: E402
@@ -362,7 +363,9 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         r_custom = await self.client.get("/api/avatar/user")
         self.assertEqual(r_custom.status, 200)
         self.assertEqual(r_custom.content_type, "image/webp")
-        self.assertEqual(await r_custom.read(), webp_bytes)
+        display = await r_custom.read()
+        self.assertEqual(display, self.user_avatar_bridge.store.render(webp_bytes).data)
+        self.assertEqual(display, base64.b64decode(up_data["data_url"].split(",", 1)[1]))
 
         # 8. Upload valid PNG via multipart/form-data
         png_bytes = _make_png((30, 180, 120))
@@ -418,6 +421,26 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
             self.assertEqual(j_lan["reason"], "remote_client")
         self.assertEqual(self.opened_urls, [])
 
+        # Dashboard can outlive the listener. Never use a preferred port in this case.
+        from transport.handlers_core import bootstrap
+        from transport.http_core import DASHBOARD, NeutralRequest, RouterContext
+
+        req = NeutralRequest(transport=DASHBOARD)
+        ctx = RouterContext(self.web)
+        state = (await bootstrap(ctx, req)).body["data"]
+        self.assertTrue(state["standalone_enabled"])
+        self.assertFalse(state["standalone_available"])
+        unbound = await self.client.post("/api/ui/open-browser", json={})
+        self.assertEqual((await unbound.json())["reason"], "standalone_unavailable")
+        self.web.bound_port = self.client.server.port
+        state = (await bootstrap(ctx, req)).body["data"]
+        self.assertTrue(state["standalone_available"])
+        self.assertEqual(state["standalone_port"], self.client.server.port)
+        for suffix in ("?scope=group", ""):
+            reply = await self.client.post("/api/ui/open-browser" + suffix, json={} if suffix else {"scope": "group"})
+            self.assertEqual(reply.status, 403)
+        self.assertEqual(self.opened_urls, [])
+
         # 3. Strict loopback opens ONLY server's own http://127.0.0.1:<port>/ (ignores user URL!)
         r_ok = await self.client.post(
             "/api/ui/open-browser",
@@ -428,7 +451,7 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         self.assertTrue(j_ok["ok"])
         self.assertTrue(j_ok["opened"])
         self.assertEqual(j_ok["reason"], "opened")
-        self.assertEqual(self.opened_urls, ["http://127.0.0.1:18765/"])
+        self.assertEqual(self.opened_urls, [f"http://127.0.0.1:{self.client.server.port}/"])
 
         # 4. Headless / browser error returns clean reason="headless"
         self.opener_behavior["mode"] = "error"
@@ -440,6 +463,309 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         self.assertEqual(j_hl["reason"], "headless")
 
     # ------------------------------------ Deliverable 4: Travel Journal Album
+    async def test_private_photo_and_scene_bytes_require_a_current_link_before_cache_validation(self) -> None:
+        svc = self.svc
+        role, world, _, place = svc.resolve_active_context()
+        _, other_world, _, _ = svc.resolve_active_context("another_role")
+        svc.attach_hooks(memory_target_fn=private_target("window_a"))
+        png = _make_png((70, 110, 200), size=(96, 64))
+        created = self.art_bridge.save_uploaded_photo_pin(
+            raw_bytes=png, filename="test.png", role_id=role, place_id=place.place_id,
+        )
+        pin = created["pin"]
+        photo_url = pin["thumb_ref"].removeprefix(".")
+        photo_data = photo_url.replace("/photos/image/", "/photos/data/")
+        self.art_bridge._write_image_by_key(self.art_bridge.scene_art_dir, "scene_test", png)
+        scene_url = "/api/scene/art/scene_test"
+        scene_data = "/api/scene/art-data/scene_test"
+        etags = {}
+        for url in (photo_url, photo_data, scene_url, scene_data):
+            reply = await self.client.get(url)
+            assert reply.status == 200, url
+            assert "no-store" in reply.headers["Cache-Control"]
+            await reply.read()
+            etag = reply.headers.get("ETag")
+            if etag:
+                etags[url] = etag
+                hit = await self.client.get(url, headers={"If-None-Match": etag})
+                assert hit.status == 304 and "no-store" in hit.headers["Cache-Control"]
+            sep = "&" if "?" in url else "?"
+            assert (await self.client.get(url + sep + "scope=group")).status in (403, 404)
+        assert len(etags) == 2
+        wrong_photo = photo_url.split("?")[0] + "?role_id=another_role&world_id=" + other_world.world_id
+        assert (await self.client.get(wrong_photo)).status == 404
+        for target in (private_target("window_b"), lambda **kw: {}):
+            svc.attach_hooks(memory_target_fn=target)
+            for url in (photo_url, photo_data, scene_url, scene_data):
+                reply = await self.client.get(url, headers={"If-None-Match": etags.get(url, "*")})
+                assert reply.status == 404 and "no-store" in reply.headers["Cache-Control"]
+        svc.attach_hooks(memory_target_fn=private_target("window_a"))
+        result = await self.client.post("/api/photos/delete", json={"pin_id": pin["pin_id"]})
+        assert result.status == 200
+        assert (await self.client.get(photo_url, headers={"If-None-Match": etags[photo_url]})).status == 404
+        assert (await self.client.get(photo_data)).status == 404
+
+    async def test_client_scope_is_stable_only_for_the_same_grant_and_role(self) -> None:
+        role, _, _, _ = self.svc.resolve_active_context()
+        values = {"authorization_version": "generation-one", "account_id": "synthetic-account", "window_id": "a"}
+        self.svc.attach_hooks(memory_target_fn=lambda **kw: {**private_target("first")(**kw), **values})
+        first = (await (await self.client.get("/api/bootstrap")).json())["data"]["client_scope"]
+        self.assertRegex(first, r"^[a-f0-9]{64}$")
+        for expected, params in ((first, {"role_id": role}), ("", {"scope": "group"}), ("", {"role_id": "gone"})):
+            ping = await self.client.get("/api/auth/ping", params=params)
+            self.assertIn("no-store", ping.headers["Cache-Control"])
+            self.assertEqual((await ping.json())["data"]["client_scope"], expected)
+        self.assertEqual(first, (await (await self.client.get("/api/state")).json())["data"]["client_scope"])
+        self.assertEqual((await self.svc.get_state(scope="group"))["client_scope"], "")
+        self.assertNotEqual(self.svc.client_scope("another"), first)
+        values["window_id"] = "b"
+        self.assertNotEqual(self.svc.client_scope(role), first)
+        values.update(window_id="a", authorization_version="generation-two")
+        self.assertNotEqual(self.svc.client_scope(role), first)
+        values["authorization_version"] = "generation-one"
+        self.assertEqual(self.svc.client_scope(role), first)
+        self.svc.attach_hooks(memory_target_fn=lambda **kw: {})
+        self.assertEqual(self.svc.client_scope(role), "")
+
+    async def test_context_sync_checks_the_confirmed_room_and_never_claims_delivery(self) -> None:
+        from types import SimpleNamespace
+        rid, world, position, place = self.svc.resolve_active_context()
+        calls = []
+        self.art_bridge._companion_bridge = SimpleNamespace(
+            is_connected=True, sync_cep_v2_external_state=lambda **kw: calls.append(kw) or {"ok": True},
+        )
+        payload = dict(role_id=rid, world_id=world.world_id, place_id=place.place_id, room_id=position.room_id,
+                       request_id="sync-1", note="test context")
+        path = "/api/scene/sync-chat"
+        for wrong in (dict(world_id="other"), dict(place_id="missing"), dict(room_id="missing"), dict(scope="group")):
+            self.assertIn((await self.client.post(path, json={**payload, **wrong})).status, (400, 403))
+        self.assertEqual(calls, [])
+        first = (await (await self.client.post(path, json=payload)).json())["data"]
+        replay = (await (await self.client.post(path, json=payload)).json())["data"]
+        self.assertTrue(first["context_synced"])
+        self.assertTrue(replay["deduplicated"])
+        self.assertFalse(first["delivered"] or replay["history_recorded"])
+        self.assertEqual(first["delivery_status"], "not_requested")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["expected_scene"][:3], (rid, world.world_id, place.place_id))
+
+    async def test_user_photo_confirmation_replays_without_a_second_image_or_caption_change(self) -> None:
+        role, world, _, place = self.svc.resolve_active_context()
+        self.svc.attach_hooks(memory_target_fn=private_target("window_a"))
+        payload = {"role_id": role, "world_id": world.world_id, "place_id": place.place_id,
+                   "request_id": "upload-once", "scope": "private", "filename": "lamp.png",
+                   "base64": base64.b64encode(_make_png((100, 101, 102))).decode(), "caption": "before"}
+        directory = self.art_bridge.photo_pins_dir
+        initial = set(directory.iterdir())
+        with patch.object(self.svc.storage, "add_photo_pin", side_effect=OSError("interrupted")):
+            self.assertEqual((await self.client.post("/api/photos/upload", json=payload)).status, 503)
+        self.assertEqual(initial, set(directory.iterdir()))
+        for bad in (dict(world_id="wrong"), dict(place_id="gone"), dict(scope="group")):
+            reply = await self.client.post("/api/photos/upload", json={**payload, **bad})
+            self.assertIn(reply.status, (400, 403))
+        self.assertEqual(initial, set(directory.iterdir()))
+
+        async def upload():
+            reply = await self.client.post("/api/photos/upload", json=payload)
+            self.assertEqual(reply.status, 200)
+            self.assertIn("no-store", reply.headers["Cache-Control"])
+            return (await reply.json())["data"]
+
+        responses = await asyncio.gather(*(upload() for _ in range(6)))
+        self.assertEqual(len({r["pin"]["pin_id"] for r in responses}), 1)
+        self.assertEqual(sum(r["deduplicated"] for r in responses), 5)
+        self.assertEqual(len(set(directory.iterdir()) - initial), 2)
+        pin_id = responses[0]["pin"]["pin_id"]
+        self.svc.update_photo_pin({"pin_id": pin_id, "caption": "after"})
+        self.assertEqual((await upload())["pin"]["caption"], "after")
+        changed = await self.client.post("/api/photos/upload", json={**payload, "caption": "overwrite"})
+        self.assertEqual(changed.status, 400)
+        self.svc.delete_photo_pin(pin_id)
+        self.assertEqual((await self.client.post("/api/photos/upload", json=payload)).status, 400)
+        link = {key: payload[key] for key in ("world_id", "role_id", "place_id", "scope")}
+        link.update(request_id="link-once", thumb_ref="https://example.invalid/image.png")
+        results = [await (await self.client.post("/api/photos/pin", json=link)).json() for _ in range(2)]
+        self.assertTrue(results[1]["data"]["deduplicated"])
+        self.assertEqual(results[0]["data"]["pin"]["pin_id"], results[1]["data"]["pin"]["pin_id"])
+
+    async def test_open_timeout_is_unconfirmed_and_gzip_quality_is_honored(self) -> None:
+        import gzip
+        import threading
+        from transport.http_core import DASHBOARD, STANDALONE, NeutralRequest
+
+        assert not NeutralRequest(transport=STANDALONE).accepts_gzip()
+        assert not NeutralRequest(transport=DASHBOARD, headers={"Accept-Encoding": "gzip"}).accepts_gzip()
+
+        release = threading.Event()
+        calls = []
+        def slow_open(url):
+            calls.append(url)
+            release.wait(3)
+            return True
+
+        self.web._browser_opener = slow_open
+        self.web.bound_port = self.client.server.port
+        requests = [asyncio.create_task(self.client.post("/api/ui/open-browser")) for _ in range(2)]
+        try:
+            await asyncio.sleep(0.04)
+            assert not any(task.done() for task in requests)
+            responses = await asyncio.gather(*requests)
+            for response in responses:
+                state = await response.json()
+                assert not state["opened"] and state["reason"] == "unconfirmed"
+            assert len(calls) == 1
+        finally:
+            release.set()
+        # A change of the minute is a legitimate cache miss. Test both phases explicitly.
+        import time
+        with patch("transport.handlers_core.time", wraps=time) as clock:
+            clock.time.return_value = 1_800_000_000
+            for path in ("/api/state", "/js/indoor-catalog.js"):
+                for header, compressed in (("gzip;q=0,*;q=1", False), ("x-gzip-test", False),
+                                           ("gzip; q=0.2, identity;q=1", False), ("gzip;q=1", True), ("*", True)):
+                    reply = await self.client.get(path, headers={"Accept-Encoding": header}, auto_decompress=False)
+                    body = await reply.read()
+                    assert reply.status == 200 and ("gzip" == reply.headers.get("Content-Encoding")) == compressed
+                    assert "Accept-Encoding" in reply.headers.get("Vary", "")
+                    raw = gzip.decompress(body) if compressed else body
+                    if path == "/api/state":
+                        assert json.loads(raw)["status"] == "ok"
+                    else:
+                        assert raw.decode("utf-8")
+                    validate = await self.client.get(path, headers={
+                        "Accept-Encoding": header, "If-None-Match": reply.headers["ETag"],
+                    })
+                    assert validate.status == 304
+                    assert "Accept-Encoding" in validate.headers.get("Vary", "")
+
+            current = await self.client.get("/api/state")
+            clock.time.return_value += 60
+            next_minute = await self.client.get("/api/state", headers={"If-None-Match": current.headers["ETag"]})
+            self.assertEqual(next_minute.status, 200)
+
+    async def test_slow_ws_closes_and_prompt_subscriber_receives_single_notice(self) -> None:
+        from aiohttp import web
+        original = web.WebSocketResponse.send_json
+        sockets = []
+
+        async def send_one(ws, data, *args, **kwargs):
+            if data["type"] == "connected":
+                sockets.append(ws)
+            if sockets and ws is sockets[0] and data["type"] == "world_updated":
+                await asyncio.Event().wait()
+            return await original(ws, data, *args, **kwargs)
+
+        with patch.object(web.WebSocketResponse, "send_json", send_one):
+            async with self.client.ws_connect("/ws") as slow, self.client.ws_connect("/ws") as quick:
+                await slow.receive_json()
+                await quick.receive_json()
+                await slow.send_str("ping")
+                self.assertEqual((await slow.receive_json())["type"], "pong")
+                push = asyncio.create_task(self.svc.broadcast_event("world_updated", {"revision": 42}))
+                notice = await quick.receive_json(timeout=1.5)
+                self.assertEqual(notice["data"]["revision"], 42)
+                self.assertFalse(push.done())
+                closed = await slow.receive(timeout=5)
+                self.assertEqual(closed.type, aiohttp.WSMsgType.CLOSE)
+                self.assertEqual(closed.data, 1013)
+                await asyncio.wait_for(push, timeout=2)
+                self.assertEqual(len(self.svc._ws_subscribers), 1)
+                await quick.send_str("ping")
+                self.assertEqual((await quick.receive_json())["type"], "pong")
+
+    async def test_ws_and_sse_share_one_event_id_and_resync_the_previous_world(self) -> None:
+        svc = self.svc
+        rid, world, _, _ = svc.resolve_active_context()
+        auth = {"authorization_version": "first"}
+        svc.attach_hooks(memory_target_fn=lambda **kw: {**private_target("owner")(**kw), **auth})
+        original = dict(role_id=rid, world_id=world.world_id)
+        initial = svc.event_filter(**original)
+        async with self.client.ws_connect("/ws", params=original) as ws:
+            greeting = await ws.receive_json(timeout=3)
+            start = greeting["data"]["latest_seq"]
+            self.assertEqual(start, svc.sse_hub.latest_seq)
+            svc.add_memory({**original, "content": "private note"})
+            frame = await ws.receive_json(timeout=3)
+            events = svc.poll_sse_events(**original, since_seq=start)["events"]
+            self.assertEqual(len(events), 1)
+            self.assertEqual(frame["event_id"], events[0]["data"]["event_id"])
+            self.assertEqual(frame["seq"], events[0]["seq"])
+            self.assertEqual(frame["kind"], events[0]["type"])
+            self.assertNotIn("private note", str(frame))
+            self.assertNotIn("_window_scope", str(frame))
+            result = await svc.switch_world({"role_id": rid, "preset_id": "mobile_ark"})
+            resync = await ws.receive_json(timeout=3)
+            self.assertEqual(resync["type"], "sync_required")
+            self.assertEqual(resync["data"]["reason"], "active_world_changed")
+            self.assertEqual(resync["data"]["world_id"], world.world_id)
+            self.assertNotIn(result["world"]["world_id"], str(resync))
+            auth["authorization_version"] = "second"
+            self.assertFalse(initial({"role_id": rid, "world_id": world.world_id}))
+            self.assertEqual(svc.poll_sse_events(**original, since_seq=start)["events"], [])
+
+    async def test_private_media_events_replay_and_album_mutations_are_scoped(self) -> None:
+        svc = self.svc
+        role, world, _, place = svc.resolve_active_context()
+        other, other_world, _, _ = svc.resolve_active_context("other_role")
+        svc.attach_hooks(memory_target_fn=private_target("owner"))
+        accepts = svc.event_filter(role_id=role, world_id=world.world_id)
+        marker = "synthetic private text"
+        start = svc.sse_hub.latest_seq
+        entry = svc.record_album_entry({"world_id": world.world_id, "place_id": place.place_id, "caption": marker})
+        pin = svc.pin_photo({"role_id": role, "caption": marker, "artifact_id": "synthetic"})["pin"]
+        svc.update_photo_pin({"pin_id": pin["pin_id"], "caption": marker + " edited"})
+        svc.publish_sse_event("art_job_updated", {"job": {
+            "job_id": "job_one", "role_id": role, "world_id": world.world_id, "result": {"prompt": marker},
+        }})
+        notices = svc.poll_sse_events(since_seq=start)
+        assert notices["count"] == 4
+        assert marker not in str(notices) and "_record_owner" not in str(notices)
+        assert "job_one" in str(notices) and entry["entry_id"] in str(notices)
+        assert not svc.poll_sse_events(since_seq=start, scope="group")["count"]
+        assert not svc.poll_sse_events(since_seq=start, role_id=other, world_id=other_world.world_id)["count"]
+        assert (await self.client.get("/api/album?scope=group&data=1")).status == 403
+        assert (await self.client.get("/api/art/jobs?scope=group&data=1")).status == 403
+        wrong = await self.client.post("/api/album/delete", json={"entry_id": entry["entry_id"], "world_id": other_world.world_id})
+        assert wrong.status == 404
+        svc.attach_hooks(memory_target_fn=private_target("another"))
+        assert not svc.poll_sse_events(since_seq=start)["count"]
+        assert not svc.sse_hub.replay_frames_with_max_seq(start, accepts=accepts)[0]
+        assert (await self.client.delete("/api/album/" + entry["entry_id"])).status == 404
+        assert (await (await self.client.get("/api/album")).json())["data"]["total"] == 0
+        svc.attach_hooks(memory_target_fn=private_target("owner"))
+        right = await self.client.post("/api/album/delete", json={"entry_id": entry["entry_id"], "role_id": role, "world_id": world.world_id})
+        assert right.status == 200 and "no-store" in right.headers["Cache-Control"]
+
+    async def test_album_seek_uses_the_selected_window_and_tiebreaks_equal_times(self) -> None:
+        svc = self.svc
+        role, world, _, place = svc.resolve_active_context()
+        svc.attach_hooks(memory_target_fn=private_target("owner"))
+        common = {"world_id": world.world_id, "place_id": place.place_id, "created_at": "2025-10-15T12:00:00Z"}
+        with svc.storage.transaction():
+            for index in range(103):
+                svc.storage.add_travel_album_entry({**common, "entry_id": f"image{index}"}, role_id=role)
+        path = f"/api/album?role_id={role}&world_id={world.world_id}"
+        async def get_page(params):
+            response = await self.client.get(path + params)
+            self.assertEqual(response.status, 200)
+            self.assertIn("no-store", response.headers["Cache-Control"])
+            return (await response.json())["data"]
+
+        first = await get_page("&limit=80")
+        self.assertEqual(first["total"], 103)
+        self.assertEqual(len(first["entries"]), 80)
+        svc.storage.add_travel_album_entry({**common, "entry_id": "later"}, role_id=role)
+        following = await get_page("&limit=80&cursor=" + first["next_cursor"])
+        self.assertEqual(following["next_cursor"], "")
+        self.assertEqual([row["entry_id"] for row in first["entries"] + following["entries"]],
+                         [f"image{i}" for i in reversed(range(103))])
+        self.assertEqual((await get_page("&entry_id=image0"))["entries"], following["entries"][-1:])
+        self.assertEqual((await get_page("&entry_id=gone"))["entries"], [])
+        self.assertEqual((await get_page("&entry_id="))["entries"], [])
+        svc.attach_hooks(memory_target_fn=private_target("another"))
+        self.assertEqual((await get_page("&entry_id=image0"))["entries"], [])
+        self.assertEqual((await self.client.get(path + "&cursor=" + first["next_cursor"])).status, 400)
+
     async def test_travel_album_auto_saves_generated_scene_art_and_supports_delete(self) -> None:
         png1 = _make_png((220, 140, 80), size=(96, 64))
         png2 = _make_png((70, 110, 200), size=(96, 64))
@@ -560,6 +886,7 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
 
         mem_bridge = MemoryBridge(self.svc)
         self.svc.attach_hooks(
+            memory_target_fn=private_target(),
             memory_capsule_emitter=lambda **kw: mem_bridge.emit_capsule(
                 external_bridge=_FakeExternalMem(), **kw
             )
@@ -612,10 +939,10 @@ class TestV24LivingBackendHttp(AioHTTPTestCase):
         self.assertEqual(len(self.qq_fetch_calls), 1)
 
         # Expire TTL manually & simulate upstream outage -> graceful stale cache fallback!
-        meta_path = self.user_avatar_bridge._safe_path("user_qq_cache.meta.json")
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        slot = "user-cache-" + self.user_avatar_bridge._source().owner
+        meta = self.user_avatar_bridge.store.meta(slot)
         meta["fetched_at"] = 0.0
-        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        self.svc.storage.save_setting("display_image:" + slot, meta)
 
         self.qq_avatar_bytes = b""  # upstream returns 404
         r2 = await self.client.get("/api/avatar/user")
@@ -670,6 +997,7 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
         for i in range(40):
             hub.publish("presence_updated", {"seq": i})
         self.assertEqual(sub.queue.qsize(), 8)
+        self.assertTrue(sub.needs_sync)
         # Oldest items dropped, newest item retained!
         items = [sub.queue.get_nowait() for _ in range(8)]
         self.assertIn(b'"seq":39', items[-1])
@@ -701,6 +1029,7 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
                 captured.append(kwargs)
                 return "cap_1"
 
+        self.svc.attach_hooks(memory_target_fn=private_target())
         res_ok = mem_bridge.emit_capsule(
             role_id=world.role_id,
             world_id=world.world_id,
@@ -785,10 +1114,15 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
             )
             self.assertFalse(r_dup["moved"])
 
-            # 3. Study schedule -> moves into study room
+            # 3. A schedule alone cannot confirm waking. The same schedule must
+            # move into the study once the companion confirms that sleep ended.
+            study = {"room_category": "study", "active_schedule": "看书学习写日记", "schedule_slot_id": "s2"}
+            unconfirmed = await self.svc.sync_living_routine(force=True, snapshot_override=study)
+            self.assertFalse(unconfirmed["moved"])
+            self.assertEqual(unconfirmed["status"], "sleeping")
             r_study = await self.svc.sync_living_routine(
                 force=True,
-                snapshot_override={"room_category": "study", "active_schedule": "看书学习写日记", "schedule_slot_id": "s2"},
+                snapshot_override={**study, "is_sleeping": False, "sleep_confirmed": True},
             )
             self.assertTrue(r_study["moved"])
             self.assertIn("书", r_study["room_name"])
@@ -832,7 +1166,8 @@ class TestV24CapsuleRoutineAndSecurityUnits(unittest.TestCase):
             self.svc.living_routine._manual_override_until.clear()
             r_cop = await self.svc.sync_living_routine(
                 force=True,
-                snapshot_override={"room_category": "kitchen", "active_schedule": "去厨房做饭", "schedule_slot_id": "s6"},
+                snapshot_override={"room_category": "kitchen", "active_schedule": "去厨房做饭", "schedule_slot_id": "s6",
+                                   "is_sleeping": False, "sleep_confirmed": True},
             )
             self.assertFalse(r_cop["moved"])
 

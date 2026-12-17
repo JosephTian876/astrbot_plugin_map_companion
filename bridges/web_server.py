@@ -21,7 +21,6 @@ import asyncio
 import errno
 import hmac
 import json
-import logging
 import os
 import secrets
 import sys  # noqa: F401 - tests patch ``bridges.web_server.sys.platform`` for the headless opener
@@ -33,17 +32,21 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aiohttp import WSMsgType, web
 
+from . import diagnostics
+
 try:
     from ..core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
     from ..core.map_service import MapCompanionService
     from ..core.sse_hub import DEFAULT_HEARTBEAT_SECONDS, extract_sse_frame_seq, format_sse_comment, format_sse_frame
     from ..transport.http_core import STANDALONE, HttpResult, NeutralRequest, RouterContext, Upload
+    from ..transport.pack_upload import MAX_IMPORT_BODY_BYTES, spool_pack
     from ..transport.loopback import is_strict_loopback_request, open_local_url_safely
 except ImportError:
     from core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
     from core.map_service import MapCompanionService
     from core.sse_hub import DEFAULT_HEARTBEAT_SECONDS, extract_sse_frame_seq, format_sse_comment, format_sse_frame
     from transport.http_core import STANDALONE, HttpResult, NeutralRequest, RouterContext, Upload
+    from transport.pack_upload import MAX_IMPORT_BODY_BYTES, spool_pack
     from transport.loopback import is_strict_loopback_request, open_local_url_safely
 
 from .avatar_bridge import CharacterAvatarBridge, UserAvatarBridge
@@ -66,8 +69,6 @@ __all__ = [
     "resolve_standalone_port",
     "to_aiohttp_response",
 ]
-
-logger = logging.getLogger(__name__)
 
 AUTH_COOKIE_NAME = "mc_standalone_session"
 AUTH_TOKEN_HEADER = "X-Map-Companion-Token"
@@ -133,7 +134,7 @@ def load_or_create_auth_token(data_dir: Path, configured_token: str | None = Non
             if len(saved) >= 16:
                 return saved
     except OSError:
-        logger.debug("Could not read persisted standalone auth token at %s", token_path)
+        diagnostics.logger.debug("Could not read persisted standalone auth token at %s", token_path)
     token = secrets.token_urlsafe(32)
     try:
         token_path.parent.mkdir(parents=True, exist_ok=True)
@@ -143,7 +144,7 @@ def load_or_create_auth_token(data_dir: Path, configured_token: str | None = Non
         except OSError:
             pass
     except OSError:
-        logger.warning("Could not persist standalone auth token at %s; using ephemeral token", token_path)
+        diagnostics.logger.warning("Could not persist standalone auth token at %s; using ephemeral token", token_path)
     return token
 
 
@@ -212,35 +213,22 @@ async def _read_multipart(
     spool_dir: Path | None = None,
 ) -> Upload:
     """Stream multipart parts: text parts -> ``fields``; file part chunk-capped (spooled to disk when ``spool_dir`` set)."""
-    upload = Upload()
+    if spool_dir is not None and (getattr(request, "content_length", None) or 0) > MAX_IMPORT_BODY_BYTES:
+        return Upload(too_large=True)
     reader = await request.multipart()
+    if spool_dir is not None:
+        async def parts():
+            async for part in reader:
+                if not callable(getattr(part, "read_chunk", None)):
+                    raise ValueError("拓展包不接受嵌套表单")
+                yield part.name, part.filename, part.read_chunk
+
+        return await spool_pack(parts(), file_fields, max_bytes, Path(spool_dir))
+    upload = Upload()
     async for part in reader:
         if part.name in file_fields:
             upload.found = True
             upload.filename = part.filename
-            if spool_dir is not None:
-                sdir = Path(spool_dir)
-                sdir.mkdir(parents=True, exist_ok=True)
-                spool_file = sdir / f".upload_{secrets.token_hex(8)}.zip.upload"
-                total = 0
-                try:
-                    with spool_file.open("wb") as fh:
-                        while True:
-                            chunk = await part.read_chunk(65536)
-                            if not chunk:
-                                break
-                            total += len(chunk)
-                            if max_bytes is not None and total > max_bytes:
-                                upload.too_large = True
-                                fh.close()
-                                spool_file.unlink(missing_ok=True)
-                                return upload
-                            fh.write(chunk)
-                except Exception:
-                    spool_file.unlink(missing_ok=True)
-                    raise
-                upload.spool_path = spool_file
-                continue
             if max_bytes is None:
                 upload.data = await part.read(decode=False)
                 continue
@@ -338,6 +326,10 @@ class MapWebServer:
         display_host = "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host
         port = self.bound_port or self.preferred_port
         return f"http://{display_host}:{port}"
+
+    @property
+    def ready_base_url(self) -> str:
+        return self.base_url if self._site is not None and self.bound_port else ""
 
     def authenticated_url(self, target_url: str | None = None) -> str:
         """Return a shareable RFC 3986 URL containing the standalone auth token query parameter."""
@@ -699,12 +691,14 @@ class MapWebServer:
         )
 
     @staticmethod
-    async def _read_json(request: web.Request) -> dict[str, Any]:
+    async def _read_json(request: web.Request) -> dict[str, Any] | None:
         try:
             data = await request.json()
-            out = data if isinstance(data, dict) else {}
-        except Exception:
-            out = {}
+            if not isinstance(data, dict):
+                return None
+            out = data
+        except (ValueError, TypeError, UnicodeError):
+            return None
         query_scope = (request.query.get("scope") or "").strip().lower()
         if query_scope and "scope" not in out and "scope_kind" not in out:
             out["scope"] = query_scope
@@ -760,12 +754,12 @@ class MapWebServer:
                     if sockets:
                         actual_port = int(sockets[0].getsockname()[1])
                 self.bound_port = actual_port
-                logger.info("MapCompanion standalone server listening at %s", self.base_url)
+                diagnostics.logger.info("MapCompanion standalone server listening at %s", self.base_url)
                 return actual_port
             except OSError as exc:
                 last_exc = exc
                 if exc.errno in (errno.EADDRINUSE, 10048, 98):
-                    logger.debug("Port %s busy, trying next fallback port...", candidate_port)
+                    diagnostics.logger.debug("Port %s busy, trying next fallback port...", candidate_port)
                     continue
                 raise
 
@@ -774,34 +768,42 @@ class MapWebServer:
         )
 
     async def stop(self) -> None:
+        self.bound_port = None
+        await self.tunnel_manager.stop()
         self.service.sse_hub.close_all()
         await self.service.geo_gateway.shutdown_prefetch()
         await self.service.offline_packs.close()
-        await self.tunnel_manager.stop()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
             self._site = None
-        self.bound_port = None
 
     # ------------------------------------------------------------ Adapter-side: WS & SSE
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws_scope = "private" if request.query.get("scope", "private") == "private" else "group"
+        try:
+            accepts = await asyncio.to_thread(
+                self.service.event_filter, role_id=request.query.get("role_id"), world_id=request.query.get("world_id"),
+            )
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
         ws = web.WebSocketResponse(heartbeat=25.0)
         await ws.prepare(request)
-        ws_scope = (request.query.get("scope") or "private").strip().lower()
-        if ws_scope != "group":
-            ws_scope = "private"
 
         async def _push(event_type: str, data: dict[str, Any]) -> None:
-            if ws.closed:
+            if ws.closed or not accepts(data):
                 return
-            if ws_scope == "group":
-                sanitized = self.service.sanitize_event_for_scope(event_type, data, scope_kind="group")
-                if sanitized is None:
-                    return
-                await ws.send_json({"type": event_type, "data": sanitized})
-            else:
-                await ws.send_json({"type": event_type, "data": data})
+            visible = self.service.sanitize_event_for_scope(event_type, data, scope_kind=ws_scope)
+            if visible is None:
+                return
+            try:
+                await ws.send_json({
+                    "type": event_type, "data": visible, "kind": data.get("event_kind", event_type),
+                    "event_id": data.get("event_id"), "seq": data.get("seq"),
+                })
+            except (asyncio.CancelledError, Exception):
+                await ws.close(code=1013, message=b"resync required")
+                raise
 
         self.service.subscribe_ws(_push)
         try:
@@ -813,6 +815,7 @@ class MapWebServer:
                         "url": self.base_url,
                         "scope": ws_scope,
                         "server_boot_id": getattr(self.service.sse_hub, "server_boot_id", ""),
+                        "latest_seq": self.service.sse_hub.latest_seq,
                     },
                 }
             )
@@ -836,9 +839,13 @@ class MapWebServer:
 
     async def _handle_events_stream(self, request: web.Request) -> web.StreamResponse:
         """Real-time SSE stream with Last-Event-ID ring-buffer replay, 25s heartbeats, and leak-free cleanup."""
-        sse_scope = (request.query.get("scope") or "private").strip().lower()
-        if sse_scope != "group":
-            sse_scope = "private"
+        sse_scope = "private" if request.query.get("scope", "private") == "private" else "group"
+        try:
+            accepts = await asyncio.to_thread(
+                self.service.event_filter, role_id=request.query.get("role_id"), world_id=request.query.get("world_id"),
+            )
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
 
         raw_last_id = (
             request.headers.get("Last-Event-ID")
@@ -866,15 +873,17 @@ class MapWebServer:
         )
         self._apply_cors_headers(request, resp, allowed_origin=allowed_origin)
         await resp.prepare(request)
-        sanitizer = getattr(self.service, "_sanitize_sse_event", None)
+        def sanitizer(event: str, payload: dict[str, Any], scope: str):
+            return self.service.sanitize_event_for_scope(event, payload, scope_kind=scope)
         # Subscribe BEFORE replaying so live frames published during replay are never lost.
-        sub = self.service.sse_hub.subscribe(scope_kind=sse_scope)
+        sub = self.service.sse_hub.subscribe(scope_kind=sse_scope, accepts=accepts)
         replay_frames, needs_sync, replayed_max_seq = self.service.sse_hub.replay_frames_with_max_seq(
             last_event_id,
             scope_kind=sse_scope,
-            sanitizer=sanitizer if callable(sanitizer) else None,
+            sanitizer=sanitizer, accepts=accepts,
+            server_boot_id=request.query.get("server_boot_id", ""),
         )
-        latest_seq = self.service.sse_hub.latest_seq
+        latest_seq = replayed_max_seq
         boot_id = getattr(self.service.sse_hub, "server_boot_id", "")
         try:
             await resp.write(
@@ -914,6 +923,14 @@ class MapWebServer:
                     continue
                 if frame is None:
                     break
+                if sub.needs_sync:
+                    sub.needs_sync = False
+                    replayed_max_seq = self.service.sse_hub.latest_seq
+                    await resp.write(format_sse_frame(
+                        "sync_required",
+                        {"reason": "subscriber_overflow", "server_boot_id": boot_id, "latest_seq": replayed_max_seq},
+                        event_id=replayed_max_seq,
+                    ))
                 if replayed_max_seq > 0:
                     ev_seq = extract_sse_frame_seq(frame)
                     if 0 < ev_seq <= replayed_max_seq:

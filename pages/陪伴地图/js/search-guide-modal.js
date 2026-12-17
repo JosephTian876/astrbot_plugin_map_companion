@@ -7,28 +7,31 @@
  */
 
 import { isImeEventGuarded } from "./ime-guard.js";
+import { BUILTIN_SKILL_TOOLS } from "./skills-tools-controller.js";
+
+const DOMAIN_TOOL_COUNT = BUILTIN_SKILL_TOOLS.length;
 
 export const SEARCH_GUIDE_SECTIONS = Object.freeze([
   {
     id: "search_syntax",
     icon: "🔍",
-    title: "搜索与直达语法",
+    title: "地球搜索框 vs Ctrl + K 全局搜索",
     tips: [
-      { keys: "Ctrl + K", text: "随时唤起 6 层全局搜索，支持地标、室内房间、家具、手账与设置项；按 Tab 切换分类。" },
-      { keys: "地标 / 拼音", text: "输入中文城市、景点名或拼音首字母（如 sz / wxdq / qqtx），中文输入法选词回车安全不误触。" },
-      { keys: "经纬度直达", text: "直接粘贴十进制坐标（如 47.3769, 8.5417）或度分秒坐标（如 31°13'49\"N 121°28'25\"E）秒速飞抵。" },
-      { keys: "房间直达", text: "输入房间名（如 书房 / 露台）或家具名，可直接切入对应 3D 室内楼层并高亮定位。" },
+      { keys: "地球搜索框", text: "地图左上角搜索栏用于查找全球城市、地标名称或经纬度坐标（如 47.3769, 8.5417 或 31°13'49\"N 121°28'25\"E）。" },
+      { keys: "Ctrl + K", text: "随时唤起 6 层全局命令面板，检索当前世界地标、室内房间、家具、旅途手账与设置项；在分类标签上按 ← / → 切换分类。" },
+      { keys: "拼音 / 中文", text: "支持中文地名与拼音首字母（如 sz / wxdq / qqtx），中文输入法选词按回车安全不误触。" },
+      { keys: "房间定位", text: "在 Ctrl + K 中输入房间名（如 书房 / 露台）或家具名，可直接切入对应 2D 室内平面楼层并打开详情。" },
     ],
   },
   {
     id: "walkthrough_keys",
-    icon: "🎮",
-    title: "3D 室内漫游与地球视角快捷键",
+    icon: "🧭",
+    title: "3D 地球视角与 2D 室内平面操作",
     tips: [
-      { keys: "WASD / Shift", text: "在 3D 室内漫游中前后左右自由走动，按住 Shift 轻快小跑。" },
-      { keys: "Alt / V / E", text: "按 Alt 切换自由环视视角，按 V 切换第一人称与俯视视角，按 E 互动台灯、黑胶与记忆相框。" },
-      { keys: "N / U / O / X", text: "3D 地球视角下：N 回正北、U 垂直俯视、O 切换立体倾斜、X 飞向深空俯瞰完整蓝星。" },
-      { keys: "Esc / ?", text: "Esc 退出漫游或关闭浮层，地球界面按 ? 可随时打开完整快捷键速查表。" },
+      { keys: "N / U / O / X", text: "3D 地球视角下：N 回正北、U 垂直俯视、O 切换立体倾斜、X 飞向太空俯瞰完整蓝星。" },
+      { keys: "右键 / Shift+拖", text: "3D 地球上按住鼠标右键、中键或 Shift + 左键拖动可 360° 自由旋转与俯仰；双击罗盘回正北方。" },
+      { keys: "2D 室内平面", text: "点击顶部「室内空间」或按数字键 3 进入多楼层平面图：轻点房间/家具查看互动记忆，打开「布置小家」可拖拽软装。" },
+      { keys: "Esc / ?", text: "Esc 逐层关闭当前浮层或搜索面板，地图界面按 ? 可打开快捷键速查与新手引导入口。" },
     ],
   },
   {
@@ -36,19 +39,19 @@ export const SEARCH_GUIDE_SECTIONS = Object.freeze([
     icon: "🚆",
     title: "伙伴真实出行与定位状态",
     tips: [
-      { keys: "真实路网动画", text: "步行、骑行、驾车与铁路通勤沿真实街道与铁道分段高亮推进；航班与跨洲连线呈 3D 轨道光弧。" },
-      { keys: "街道连线罗盘", text: "缩放至 200 米街道级时，跨洲光弧自动衔接贴地指向射线与方向罗盘徽标，点击可直飞远端。" },
-      { keys: "离线定位重连", text: "手机定位暂离线时会温和保留上次定位与离线提示，点击头像可查看 Tailscale 检查与「立即上报定位」指引。" },
+      { keys: "真实路网动画", text: "步行、骑行、驾车与铁路通勤沿街道与铁道分段推进；航班与跨洲连线呈 3D 轨道光弧。" },
+      { keys: "街道连线罗盘", text: "缩放至街道级时，跨洲光弧自动衔接贴地指向射线与方向罗盘徽标，点击可直飞远端。" },
+      { keys: "离线定位重连", text: "手机定位暂离线时会保留上次定位与状态说明，点击定位状态条或头像可查看排查与「立即上报定位」指引。" },
     ],
   },
   {
     id: "snapshots_rollback",
     icon: "🕰️",
-    title: "方案存档与一键安全回档",
+    title: "方案存档、回档与内置技能",
     tips: [
-      { keys: "进化史快照", text: "每次重要户型改造、多图 3D 重建或小镇共创都会自动留存轻量化历史快照与缩略图。" },
-      { keys: "一键回档", text: "不满意新布局时，打开 3D 装修工坊「进化史时间轴」即可一键回退至任意历史版本，零数据丢失。" },
-      { keys: "内置技能开关", text: "可在顶部「🧩 内置技能」面板按需逐项开启或关闭全部 15 个对话地图工具（即时生效，无需重启）。" },
+      { keys: "世界方案存档", text: "在「世界工坊 → 我的方案存档」可手动保存当前世界地点与室内布局快照，变更前也会自动留存近期回档点。" },
+      { keys: "按快照回档", text: "如需撤回较新改动，可在「我的方案存档」或共创工作室「时光机」中预览并恢复至已保存的历史快照版本。" },
+      { keys: "内置技能开关", text: `可在「世界工坊 → 🧩 内置技能」面板查看并按需启停全部 ${DOMAIN_TOOL_COUNT} 个对话地图域工具（以服务端确认为准）。` },
     ],
   },
 ]);
@@ -113,7 +116,7 @@ export function openSearchGuideModal({ context = "global", onClose = null } = {}
     <div class="mc-sg-head">
       <div class="mc-sg-title-wrap">
         <span class="mc-sg-badge">使用说明 · 新手速查</span>
-        <h3 class="mc-sg-title">陪伴地图搜索、3D 漫游与回档指南</h3>
+        <h3 class="mc-sg-title">陪伴地图搜索、地球视角与回档指南</h3>
       </div>
       <button type="button" class="mc-sg-close" id="btn-search-guide-close" aria-label="关闭使用说明">✕</button>
     </div>
@@ -124,8 +127,10 @@ export function openSearchGuideModal({ context = "global", onClose = null } = {}
     </div>
   `;
 
+  const origin = document.activeElement;
   const handleClose = () => {
     closeSearchGuideModal();
+    if (origin?.isConnected) origin.focus?.({ preventScroll: true });
     onClose?.();
   };
 
@@ -139,6 +144,14 @@ export function openSearchGuideModal({ context = "global", onClose = null } = {}
   if (typeof window !== "undefined") {
     const onKeyDown = (ev) => {
       if (isImeEventGuarded(ev)) return;
+      if (ev.key === "Tab") {
+        const buttons = [...card.querySelectorAll("button, a[href]")];
+        const first = buttons[0], last = buttons.at(-1);
+        if (ev.shiftKey ? ev.target === first : ev.target === last) {
+          ev.preventDefault();
+          (ev.shiftKey ? last : first)?.focus();
+        }
+      }
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation?.();

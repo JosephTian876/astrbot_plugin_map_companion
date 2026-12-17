@@ -13,17 +13,16 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import logging
 import time
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .. import diagnostics
 from ..coord_transform import haversine_km
-from ..indoor_3d_schema import normalize_house_style
-from ..presence_fsm import DEFAULT_CO_PRESENT_TTL_MINUTES, compute_co_present_expires_at
+from ..spatial_sessions import SessionEvent, activity_scope
 from ..room_sync import (
-    ROOM_SYNC_SCHEMA,
     build_room_sync_payload as codec_build_room_sync_payload,
     normalize_room_sync_payload,
 )
@@ -34,11 +33,10 @@ from ..spatial_interaction import (
     normalize_presence_interaction,
     resolve_spatial_room,
 )
-from ..world_models import IndoorSpace, PlaceMemory, PlaceNode, new_id, utc_now_iso
+from ..world_editor import primary_home
+from ..world_models import IndoorSpace, PlaceMemory, PlaceNode, new_id
 from .base import MapServiceBase
 from .role_scope import current_scope, role_scoped
-
-logger = logging.getLogger(__name__)
 
 
 def _finite_coord(raw: Any) -> float | None:
@@ -53,265 +51,187 @@ class SpatialHooksMixin(MapServiceBase):
     """Structured native-extension spatial hooks & ``companion.room-sync.v1`` orchestration."""
 
     def _find_home_indoor_space(self, world_id: str, fallback_place: PlaceNode) -> tuple[IndoorSpace | None, PlaceNode]:
-        """Resolve the primary home indoor space (falling back to the current place's space)."""
+        """Only the home linked in both directions may receive a cottage style."""
+        world = self.storage.get_world(world_id)
         places = self.storage.list_places(world_id)
-        spaces = self.storage.list_indoor_spaces(world_id)
-        by_id = {s.space_id: s for s in spaces}
-        by_place = {s.place_id: s for s in spaces}
-        home_place = next((p for p in places if str(p.kind or "").lower() == "home"), fallback_place)
-        for p in (home_place, fallback_place):
-            sp = by_id.get(p.indoor_space_id or "") or by_place.get(p.place_id)
-            if sp is not None:
-                return sp, p
-        return (spaces[0], home_place) if spaces else (None, home_place)
+        selected = primary_home(world, places) if world else ""
+        home = next((p for p in places if p.place_id == selected), None)
+        if not home or not home.indoor_space_id:
+            return None, home or fallback_place
+        space = self.storage.get_indoor_space(home.indoor_space_id)
+        if not space or space.world_id != world_id or space.place_id != home.place_id:
+            return None, home
+        return space, home
 
-    def _active_spatial_activity(self, role_id: str | None = None) -> dict[str, Any] | None:
-        """Return active structured ``spatial_activity`` for the bound scope (or None)."""
-        key = current_scope()
-        act = self._spatial_activities.get(key)
-        if act is None and role_id:
-            act = self._spatial_activities.get(("", self.scope_role_key(role_id)))
-        return dict(act) if isinstance(act, Mapping) and act.get("active", True) else None
+    def _active_spatial_activity(self, role_id: str, world_id: str | None):
+        """Project the session onto the *current* room, never onto a stale layout."""
+        if not self._spatial_activities:
+            return None
+        presence = self.storage.get_presence(role_id)
+        if not presence or (world_id and world_id != presence.world_id):
+            return None
+        key = activity_scope(self, role_id, presence.world_id)
+        doc = self._spatial_activities.get(key)
+        if not doc or datetime.fromisoformat(doc["expires_at"]) <= datetime.now(timezone.utc):
+            return None
+        if doc["space_id"]:
+            space = self.storage.get_indoor_space(doc["space_id"])
+            if (presence.state == "commuting" or presence.transit
+                    or doc["place_id"] != presence.current_place_id
+                    or doc["room_id"] != presence.room_id or not space
+                    or space.world_id != presence.world_id or space.layout_rev != doc["layout_rev"]
+                    or not space.find_room(doc["room_id"])):
+                return dict(doc, lighting={}, space_id="", room_id="", room_name="",
+                            anchor_furniture="", furniture_label="", chip_label=doc["label"])
+        return dict(doc)
 
-    def _active_reality_care(self, role_id: str | None = None) -> dict[str, Any] | None:
-        key = current_scope()
-        care = self._reality_care_by_scope.get(key)
-        if care is None and role_id:
-            care = self._reality_care_by_scope.get(("", self.scope_role_key(role_id)))
-        return dict(care) if isinstance(care, Mapping) else None
+    def _weather_care_for_interaction(self, event, world, place):
+        location = event.location
+        live = self._active_user_live_context() or {}
+        fallback = live.get("location") or {} if not location else {}
+        lat = _finite_coord(location.get("lat", location.get("latitude", fallback.get("lat"))))
+        lng = _finite_coord(location.get("lng", location.get("longitude", fallback.get("lng"))))
+        distance = None
+        if lat is not None and abs(lat) <= 90 and lng is not None and world.mode == "real":
+            distance = haversine_km(lat, lng, place.lat, place.lng)
+        tz = self._resolve_role_display_timezone(place)
+        weather = self.weather_service.get_weather_sync(
+            lat=place.lat, lng=place.lng, tz_name=tz, city=place.city or place.name,
+            world_mode=world.mode, cache_key=f"{world.role_id}:{world.world_id}:{place.place_id}:{tz}",
+        )
+        return compute_weather_delta_care(
+            user_weather=event.weather, role_weather=weather.to_dict(),
+            user_city=str(location.get("city") or location.get("district") or fallback.get("city") or ""),
+            role_city=place.city or place.name, distance_km=distance,
+        )
+
+    def _spatial_room(self, interaction, presence, place):
+        if not interaction.is_active or presence.state == "commuting" or presence.transit:
+            return None, None, ""
+        space = self._resolve_indoor_for_place(presence.world_id, place)
+        if space:
+            if interaction.source == "live":
+                room = space.find_room(presence.room_id) if presence.room_id else None
+                if room:
+                    return space, room, ""
+            matched = resolve_spatial_room(interaction.profile, (space,))
+            if matched:
+                return matched
+        return None, None, ""
 
     @role_scoped
-    async def on_presence_interaction(self, event: Mapping[str, Any] | None) -> dict[str, Any]:
-        """Handle structured spatial events from companion native extensions (0 word-lists).
-
-        Supported ``source`` values:
-        - ``together``: move/hint living-room sofa + cozy screening lighting + ``co_present``
-        - ``game``: move/hint tea/game table + emit mini memory capsule on match ``end``
-        - ``live``: sync room ambient lighting & mood cue
-        - ``reality``: compute user-vs-role weather delta care & trigger ``co_present`` when co-located
-        """
+    async def on_presence_interaction(self, event: Mapping[str, Any] | None, *, still_current=None) -> dict[str, Any]:
         interaction = normalize_presence_interaction(event)
         if interaction is None:
             return {"ok": False, "accepted": False, "reason": "unsupported_event"}
-
-        rid, world, presence, current_place = await asyncio.to_thread(
-            self.resolve_active_context,
-            role_id=interaction.role_id or None,
-        )
-        scope_key = current_scope()
-        spaces = await asyncio.to_thread(self.storage.list_indoor_spaces, world.world_id)
-        matched = resolve_spatial_room(interaction.profile, spaces)
-        target_space = matched[0] if matched else None
-        target_room = matched[1] if matched else None
-        anchor = matched[2] if matched else ""
-
-        weather_care: dict[str, Any] | None = None
-        co_present_target: bool | None = interaction.profile.co_present if interaction.is_active else False
-        mood_updated = False
-        capsule_result: dict[str, Any] | None = None
-
-        if interaction.source == "reality":
-            loc = interaction.location
-            u_lat = _finite_coord(loc.get("lat", loc.get("latitude")))
-            u_lng = _finite_coord(loc.get("lng", loc.get("longitude")))
-            u_city = str(loc.get("city") or loc.get("district") or "").strip()
-            if not u_city and isinstance(self._live_user_context, Mapping):
-                u_loc = self._live_user_context.get("location")
-                if isinstance(u_loc, Mapping):
-                    u_city = str(u_loc.get("city") or "").strip()
-                    if u_lat is None:
-                        u_lat = _finite_coord(u_loc.get("lat"))
-                    if u_lng is None:
-                        u_lng = _finite_coord(u_loc.get("lng"))
-            dist_km: float | None = None
-            if u_lat is not None and u_lng is not None and (current_place.lat or current_place.lng):
-                dist_km = haversine_km(u_lat, u_lng, current_place.lat, current_place.lng)
-            role_tz = self._resolve_role_display_timezone(current_place)
-            role_weather = self.weather_service.get_weather_sync(
-                lat=current_place.lat,
-                lng=current_place.lng,
-                tz_name=role_tz,
-                city=current_place.city or current_place.name,
-                world_mode=world.mode,
-            )
-            weather_care = compute_weather_delta_care(
-                user_weather=interaction.weather,
-                role_weather=role_weather.to_dict(),
-                user_city=u_city,
-                role_city=current_place.city or current_place.name,
-                distance_km=dist_km,
-            )
-            self._reality_care_by_scope[scope_key] = dict(weather_care)
-            co_present_target = bool(weather_care["same_city"]) if interaction.is_active else False
-
-        elif interaction.source == "live":
-            co_present_target = None  # live interaction never overrides existing co_present flag
-            mood_in = interaction.mood
-            if mood_in:
-                m_key = str(mood_in.get("mood") or presence.mood or "calm").strip()[:32]
-                m_label = str(mood_in.get("mood_label") or mood_in.get("label") or presence.mood_label or m_key).strip()[:24]
-                mood_doc = {
-                    "synced": True,
-                    "source": "companion_live_extension",
-                    "mood": m_key,
-                    "mood_label": m_label,
-                    "mood_summary": str(mood_in.get("summary") or "")[:120],
-                    "mood_axes": dict(mood_in.get("axes") or mood_in.get("mood_axes") or {})
-                    if isinstance(mood_in.get("axes") or mood_in.get("mood_axes"), Mapping)
-                    else {},
-                    "updated_at": interaction.occurred_at,
-                    "manual_override": False,
-                }
-                self._pushed_mood_hints[rid] = (mood_doc, time.monotonic())
-                mood_updated = True
-                self.publish_sse_event("mood_updated", {"role_id": rid, **mood_doc})
-
-        elif interaction.source == "game" and interaction.phase == "end":
-            cap = build_match_capsule(interaction)
-            if cap is not None:
-                title, content, meta = cap
-                mem = PlaceMemory(
-                    memory_id=new_id("mem"),
-                    role_id=rid,
-                    world_id=world.world_id,
-                    place_id=current_place.place_id,
-                    title=title,
-                    content=content,
-                    visibility="private_pair",
-                    created_at=interaction.occurred_at,
-                    metadata={**meta, "mood": presence.mood, "tags": ["game", interaction.activity or "match"]},
+        result, match = await asyncio.to_thread(self._apply_interaction, interaction, event, still_current)
+        if match:
+            mem, place = match
+            receipt = {"emitted": False, "reason": "authorization_changed"}
+            if not still_current or still_current():
+                receipt = self.emit_memory_capsule(
+                    role_id=mem.role_id, world_id=mem.world_id, place=place, event_kind="game_match_end",
+                    title=mem.title, content=mem.content, co_present=True, user_id=interaction.user_id,
+                    scope="private", visibility=mem.visibility, extra_meta={**mem.metadata, "memory_id": mem.memory_id},
                 )
-                await asyncio.to_thread(self.storage.add_place_memory, mem)
-                capsule_result = self.emit_memory_capsule(
-                    role_id=rid,
-                    world_id=world.world_id,
-                    place=current_place,
-                    event_kind="game_match_end",
-                    title=title,
-                    content=content,
-                    co_present=True,
-                    user_id=str(event.get("user_id") or current_scope()[0] or "").strip()[:64],
-                    scope="private",
-                    visibility="private_pair",
-                    extra_meta=meta,
+            result["capsule"] = {**receipt, "memory_id": mem.memory_id}
+        return result
+
+    def _apply_interaction(self, event, raw, still_current):
+        def reject(reason):
+            return {"ok": False, "accepted": False, "reason": reason}, None
+
+        if not event.role_id and (self._memory_target_fn or len(self.storage.list_presences()) != 1):
+            return reject("missing_attribution")
+        rid = self._scoped_role_id() or self._primary_role_id()
+        match = None
+        with self._spatial_lock:
+            with self.storage.transaction() as conn:
+                presence = self.storage.get_presence(rid)
+                if not presence or (raw.get("world_id") and raw["world_id"] != presence.world_id):
+                    return reject("target_unavailable")
+                wid = presence.world_id
+                world = self.storage.get_world(wid)
+                place = self.storage.get_place(wid, presence.current_place_id)
+                if not world or world.role_id != rid or not place:
+                    return reject("target_unavailable")
+                key = activity_scope(self, rid, wid)
+                session = SessionEvent.parse(key, event, raw)
+                if not session or (still_current and not still_current()):
+                    return reject("invalid_session")
+                old = self._spatial_activities.get(key)
+                if (event.source in ("live", "reality") and presence.co_present
+                        and (not old or old["source"] != event.source)):
+                    return reject("activity_in_progress")
+                now = datetime.now(timezone.utc)
+                expires = (now + timedelta(minutes=self._co_present_ttl_minutes())).isoformat()
+                if not session.claim(conn, expires):
+                    return reject("stale_session")
+                space, room, anchor = self._spatial_room(event, presence, place)
+                weather = None
+                together = event.is_active and event.profile.co_present
+                if event.source == "reality" and event.is_active:
+                    weather = self._weather_care_for_interaction(event, world, place)
+                    together = weather["same_city"]
+                if not event.activity and old and old["source"] == event.source:
+                    event = replace(event, activity=old["activity"])
+                activity = build_spatial_activity(
+                    event, room=room, place_id=place.place_id, anchor=anchor,
+                    co_present=together, weather_care=weather,
                 )
-                capsule_result["memory_id"] = mem.memory_id
-
-        activity_doc = build_spatial_activity(
-            interaction,
-            room=target_room,
-            place_id=current_place.place_id,
-            anchor=anchor,
-            co_present=co_present_target if co_present_target is not None else presence.co_present,
-            weather_care=weather_care,
-        )
-
-        # Update indoor space lighting cue non-destructively when active lighting preset applies
-        lighting_applied = False
-        if interaction.is_active and interaction.profile.lighting:
-            space_for_light = target_space or self._find_home_indoor_space(world.world_id, current_place)[0]
-            if space_for_light is not None:
-                merged_light = dict(space_for_light.lighting or {})
-                merged_light.update(dict(interaction.profile.lighting))
-                updated_space = replace(space_for_light, lighting=merged_light)
-                await asyncio.to_thread(self.storage.upsert_indoor_space, updated_space)
-                lighting_applied = True
-
-        # Update presence room & co_present state (with heartbeat TTL + explicit session-end release!)
-        next_room_id = presence.room_id
-        if interaction.is_active and target_room is not None and presence.state != "commuting":
-            next_room_id = target_room.room_id
-
-        ttl_min = (
-            self._co_present_ttl_minutes()
-            if callable(getattr(self, "_co_present_ttl_minutes", None))
-            else DEFAULT_CO_PRESENT_TTL_MINUTES
-        )
-        next_state = presence.state
-        if interaction.is_active:
-            self._spatial_activities[scope_key] = activity_doc
-            next_co_present = presence.co_present if co_present_target is None else bool(co_present_target)
-            next_mode = "co_present" if next_co_present else presence.presence_mode
-            next_expires = (
-                compute_co_present_expires_at(ttl_minutes=ttl_min)
-                if next_co_present
-                else ""
-            )
-            next_activity = activity_doc["chip_label"][:80] or presence.activity
-        else:
-            prev_act = self._spatial_activities.get(scope_key)
-            prev_chip = str(prev_act.get("chip_label") or "") if isinstance(prev_act, Mapping) else ""
-            if isinstance(prev_act, Mapping) and prev_act.get("source") == interaction.source:
-                self._spatial_activities.pop(scope_key, None)
-            next_co_present = False if interaction.source in ("together", "game", "reality") else presence.co_present
-            next_mode = "observing" if not next_co_present else presence.presence_mode
-            if not next_co_present and next_state == "co_present":
-                next_state = "staying"
-            next_expires = "" if not next_co_present else getattr(presence, "co_present_expires_at", "")
-            # Clear stale session activity text (e.g. "正在shared_watch · 客厅沙发") on explicit session end
-            cur_act = str(presence.activity or "")
-            if not next_co_present and (
-                (prev_chip and cur_act == prev_chip)
-                or (interaction.activity and interaction.activity in cur_act)
-                or cur_act.startswith("正在shared_watch")
-            ):
-                next_activity = f"在{current_place.name}安静休整"[:80]
+                activity.update(
+                    role_id=rid, world_id=wid, space_id=space.space_id if space else "",
+                    layout_rev=space.layout_rev if space else 0, revision=session.revision, expires_at=expires,
+                )
+                updated = self.storage.upsert_presence(replace(
+                    presence, state="staying" if not together and presence.state == "co_present" else presence.state,
+                    room_id=room.room_id if room else presence.room_id, co_present=together,
+                    co_present_expires_at=expires if together else "",
+                    presence_mode="co_present" if together else "observing" if presence.co_present else presence.presence_mode,
+                    updated_at=now.isoformat(),
+                ))
+                cap = build_match_capsule(event)
+                if cap:
+                    title, content, meta = cap
+                    memory = PlaceMemory(
+                        memory_id=new_id("mem"), role_id=rid, world_id=wid, place_id=place.place_id,
+                        title=title, content=content, visibility="private_pair", created_at=event.occurred_at,
+                        metadata={**meta, "mood": presence.mood, "tags": ["game", event.activity or "match"]},
+                    )
+                    self.storage.add_place_memory(memory)
+                    match = (memory, place)
+            if event.is_active:
+                self._spatial_activities[key] = activity
             else:
-                next_activity = presence.activity
+                self._spatial_activities.pop(key, None)
+            mood_updated = event.is_active and event.source == "live" and bool(event.mood)
+            if mood_updated:
+                self._update_live_mood(rid, event, presence)
+            self._schedule_broadcast("spatial_activity", {
+                "role_id": rid, "world_id": wid, "presence": updated.to_dict(),
+                "spatial_activity": activity if event.is_active else None, "reality_care": weather,
+            })
+            return {
+                "ok": True, "accepted": True, "role_id": rid, "world_id": wid,
+                "source": event.source, "phase": event.phase, "co_present": updated.co_present,
+                "room_id": updated.room_id, "anchor_furniture": anchor,
+                "lighting_applied": bool(activity["lighting"]), "mood_updated": mood_updated,
+                "weather_care": weather, "capsule": None, "spatial_activity": activity,
+            }, match
 
-        updated_presence = await asyncio.to_thread(
-            self.storage.upsert_presence,
-            replace(
-                presence,
-                state=next_state,
-                room_id=next_room_id,
-                co_present=next_co_present,
-                co_present_expires_at=next_expires,
-                presence_mode=next_mode,
-                activity=next_activity,
-                updated_at=utc_now_iso(),
-            ),
-        )
-        snap = await asyncio.to_thread(
-            self._build_snapshot_sync,
-            world=world,
-            presence=updated_presence,
-            place=current_place,
-            scope_kind="private",
-        )
-        sse_payload: dict[str, Any] = {
-            "role_id": rid,
-            "world_id": world.world_id,
-            "spatial_activity": activity_doc if interaction.is_active else None,
-            "presence": updated_presence.to_dict(),
-            "scene_snapshot": snap.to_dict(),
+    def _update_live_mood(self, rid, event, presence):
+        mood = event.mood
+        key = str(mood.get("mood") or presence.mood or "calm").strip()[:32]
+        axes = mood.get("axes") or mood.get("mood_axes")
+        doc = {
+            "synced": True, "source": "companion_live_extension", "mood": key,
+            "mood_label": str(mood.get("mood_label") or mood.get("label") or presence.mood_label or key).strip()[:24],
+            "mood_summary": str(mood.get("summary") or "")[:120],
+            "mood_axes": dict(axes) if isinstance(axes, Mapping) else {},
+            "updated_at": event.occurred_at, "manual_override": False,
         }
-        if weather_care is not None:
-            sse_payload["reality_care"] = dict(weather_care)
-        self.publish_sse_event("spatial_activity", sse_payload)
-        ws_payload: dict[str, Any] = {
-            "presence": updated_presence.to_dict(),
-            "spatial_activity": activity_doc if interaction.is_active else None,
-            "scene_snapshot": snap.to_dict(),
-        }
-        if weather_care is not None:
-            ws_payload["reality_care"] = dict(weather_care)
-        self._schedule_broadcast("scene_update", ws_payload)
-        return {
-            "ok": True,
-            "accepted": True,
-            "role_id": rid,
-            "source": interaction.source,
-            "phase": interaction.phase,
-            "co_present": updated_presence.co_present,
-            "room_id": updated_presence.room_id,
-            "anchor_furniture": anchor,
-            "lighting_applied": lighting_applied,
-            "mood_updated": mood_updated,
-            "weather_care": weather_care,
-            "capsule": capsule_result,
-            "spatial_activity": activity_doc,
-        }
+        self._pushed_mood_hints[rid] = (doc, time.monotonic())
+        self.publish_sse_event("mood_updated", {"role_id": rid, "world_id": presence.world_id, **doc})
 
     # ---------------------------------------------- companion.room-sync.v1
     @role_scoped
@@ -319,6 +239,7 @@ class SpatialHooksMixin(MapServiceBase):
         self,
         *,
         role_id: str | None = None,
+        world_id: str | None = None,
         user_id: str = "",
         origin: str = "map_companion",
         decor_style: str = "",
@@ -326,7 +247,9 @@ class SpatialHooksMixin(MapServiceBase):
         weather_override: Any = None,
     ) -> dict[str, Any]:
         """Construct the canonical ``companion.room-sync.v1`` state for this role."""
-        rid, world, presence, current_place = self.resolve_active_context(role_id=role_id)
+        rid, world, presence, current_place = self.resolve_active_context(
+            role_id=role_id, world_id=world_id, auto_advance_commute=False,
+        )
         space, home_place = self._find_home_indoor_space(world.world_id, current_place)
         comp_snap = (
             dict(companion_snapshot)
@@ -362,9 +285,7 @@ class SpatialHooksMixin(MapServiceBase):
             if isinstance(weather, Mapping)
             else str(getattr(weather, "solar_phase", "") or "")
         )
-        cached = self._room_sync_by_role.get(rid) or {}
-
-        wardrobe = comp_snap.get("daily_outfit") or cached.get("wardrobe") or {}
+        wardrobe = comp_snap.get("daily_outfit") or {}
         travel_frame: dict[str, Any] = {}
         try:
             album_entries, _ = self.storage.list_travel_album(
@@ -384,17 +305,16 @@ class SpatialHooksMixin(MapServiceBase):
         except Exception:
             pass
         if not travel_frame:
-            pins = self.storage.list_photo_pins(world.world_id, include_private=True)
+            pins = self.storage.list_photo_pins(world.world_id, role_id=rid, include_private=True, limit=1)
             if pins:
                 latest_pin = pins[0]
+                photo_place = self.storage.get_place(world.world_id, latest_pin.place_id)
                 travel_frame = {
                     "photo_url": str(latest_pin.thumb_ref or ""),
                     "place_id": str(latest_pin.place_id or ""),
-                    "place_name": current_place.name if latest_pin.place_id == current_place.place_id else "",
-                    "captured_at": str(latest_pin.created_at or ""),
+                    "place_name": photo_place.name if photo_place else "",
+                    "captured_at": str(latest_pin.taken_at or ""),
                 }
-        if not travel_frame and isinstance(cached.get("travel_frame"), Mapping):
-            travel_frame = dict(cached["travel_frame"])
 
         eff_uid = str(user_id or current_scope()[0] or "").strip()
         payload = codec_build_room_sync_payload(
@@ -402,108 +322,109 @@ class SpatialHooksMixin(MapServiceBase):
             user_id=eff_uid,
             origin=origin,
             space=space,
-            decor_style=decor_style or str(cached.get("decor_style") or ""),
+            decor_style=decor_style,
             weather=weather,
             solar_phase=solar_phase,
             wardrobe=wardrobe if isinstance(wardrobe, Mapping) else {},
             travel_frame=travel_frame,
             place=home_place,
         )
-        # Refresh cached window weather so stale weather (e.g. offline snow_light) never lingers!
-        if isinstance(cached, dict) and cached and isinstance(payload.get("window"), Mapping):
-            self._room_sync_by_role[rid] = {**cached, "window": dict(payload["window"])}
+        payload.update(world_id=world.world_id, space_id=space.space_id if space else "")
         return payload
+
+    def _cottage_enabled(self) -> bool:
+        return bool(self.config.get("sync_cottage_house_style") is True
+                    and self.config.get("enable_companion_bridge") is True)
 
     @role_scoped
     async def apply_room_sync(
-        self,
-        payload: Mapping[str, Any] | None,
-        *,
-        skip_self_origin: bool = True,
+        self, payload: Mapping[str, Any] | None, *, skip_self_origin: bool = True, still_current=None,
     ) -> dict[str, Any]:
-        """Apply an inbound ``companion.room-sync.v1`` sync document non-destructively."""
+        """An authorized style update never imports album, wardrobe, lighting or station content."""
+        denied = {"ok": False, "accepted": False, "applied": False}
+        if not self._cottage_enabled():
+            return {**denied, "reason": "room_sync_disabled"}
+        if self._normalize_scope(payload) != "private":
+            return {**denied, "reason": "private_scope_required"}
         doc = normalize_room_sync_payload(payload)
         if doc is None:
-            return {"ok": False, "applied": False, "reason": "invalid_schema"}
-        if skip_self_origin and doc.get("origin") == "map_companion":
-            return {"ok": True, "applied": False, "reason": "self_origin_skipped", "room_sync": doc}
+            return {**denied, "reason": "invalid_schema"}
+        if skip_self_origin and (doc.get("origin") == "map_companion"
+                                 or doc.get("source_plugin") == "astrbot_plugin_map_companion"):
+            return {"ok": True, "applied": False, "reason": "self_origin_skipped"}
+        if not doc["revision"] or not any(key in payload for key in ("house_style", "houseStyle", "decor_style")):
+            return {**denied, "reason": "revision_required"}
 
-        rid, world, presence, current_place = self.resolve_active_context(
-            role_id=doc.get("role_id") or None,
-        )
-        space, _ = self._find_home_indoor_space(world.world_id, current_place)
-        style_changed = False
-        lighting_changed = False
+        def commit():
+            rid = self.resolve_canonical_role_id(doc.get("role_id") or self._scoped_role_id())
+            owner = self.private_owner(rid)
+            if not owner or (still_current and not still_current()):
+                return {**denied, "reason": "authorization_changed"}
+            with self.storage.transaction():
+                active = self.storage.get_presence(rid)
+                if not active or (doc.get("world_id") and active.world_id != doc["world_id"]):
+                    return {**denied, "reason": "world_changed"}
+                current = self.storage.get_place(active.world_id, active.current_place_id)
+                space, _ = self._find_home_indoor_space(active.world_id, current)
+                if not space or (doc.get("space_id") and space.space_id != doc["space_id"]):
+                    return {**denied, "reason": "home_unavailable"}
+                key = f"cottage_revision:{owner}:{rid}:{active.world_id}:{space.space_id}"
+                prior = int(self.storage.get_setting(key, 0))
+                if doc["revision"] <= prior:
+                    return {**denied, "reason": "stale_revision"}
+                style = doc["decor_style"]
+                changed = style != space.house_style
+                if changed:
+                    if not self.storage.get_indoor_revision(space.space_id, space.layout_rev):
+                        self.storage.save_indoor_revision(
+                            space_id=space.space_id, layout_rev=space.layout_rev,
+                            snapshot=space.to_dict(), summary="小屋同步前布局",
+                        )
+                    space.house_style = style
+                    space.layout_rev += 1
+                    self.storage.upsert_indoor_space(space)
+                    self.storage.save_indoor_revision(
+                        space_id=space.space_id, layout_rev=space.layout_rev,
+                        snapshot=space.to_dict(), summary="同步小屋外观",
+                    )
+                self.storage.save_setting(key, doc["revision"])
+                if not self._cottage_enabled() or self.private_owner(rid) != owner or (still_current and not still_current()):
+                    raise ValueError("小屋同步权限已变化。")
+                notice = {"role_id": rid, "world_id": active.world_id, "space_id": space.space_id,
+                          "revision": doc["revision"], "layout_rev": space.layout_rev}
+                if changed:
+                    self.storage.after_commit(lambda: self._schedule_broadcast("indoor_layout_updated", notice))
+                return {"ok": True, "accepted": True, "applied": changed, "style_changed": changed,
+                        "lighting_changed": False, "sync_status": "confirmed", **notice}
 
-        if space is not None:
-            updates: dict[str, Any] = {}
-            if doc.get("decor_style"):
-                clean_style = normalize_house_style(doc["decor_style"])
-                if clean_style and clean_style != space.house_style:
-                    updates["house_style"] = clean_style
-                    style_changed = True
-            win_light = (doc.get("window") or {}).get("lighting")
-            if isinstance(win_light, Mapping) and win_light:
-                merged_light = dict(space.lighting or {})
-                merged_light.update(dict(win_light))
-                updates["lighting"] = merged_light
-                lighting_changed = True
-            if updates:
-                self.storage.upsert_indoor_space(replace(space, **updates))
-
-        merged_cache = dict(self._room_sync_by_role.get(rid) or {})
-        for k in ("decor_style", "window", "wardrobe", "travel_frame", "updated_at", "origin"):
-            if doc.get(k):
-                merged_cache[k] = doc[k]
-        merged_cache["schema"] = ROOM_SYNC_SCHEMA
-        merged_cache["role_id"] = rid
-        self._room_sync_by_role[rid] = merged_cache
-
-        self.publish_sse_event("room_sync_updated", {"role_id": rid, "room_sync": merged_cache})
-        return {
-            "ok": True,
-            "applied": True,
-            "role_id": rid,
-            "style_changed": style_changed,
-            "lighting_changed": lighting_changed,
-            "room_sync": merged_cache,
-        }
+        return await asyncio.to_thread(commit)
 
     @role_scoped
     async def push_room_sync(
-        self,
-        *,
-        role_id: str | None = None,
-        user_id: str = "",
-        decor_style: str = "",
+        self, *, role_id: str | None = None, user_id: str = "", decor_style: str = "",
     ) -> dict[str, Any]:
-        """Build ``companion.room-sync.v1`` and push it outbound to «陪伴小屋»."""
-        payload = self.build_room_sync_payload(
-            role_id=role_id,
-            user_id=user_id,
-            origin="map_companion",
+        if not self._cottage_enabled():
+            return {"ok": True, "pushed": False, "sync_status": "local", "reason": "room_sync_disabled"}
+        payload = await asyncio.to_thread(
+            self.build_room_sync_payload, role_id=role_id, user_id=user_id, origin="map_companion",
             decor_style=decor_style,
         )
-        rid = payload["role_id"]
-        self._room_sync_by_role[rid] = dict(payload)
-
-        pushed = False
+        style = {k: payload[k] for k in ("schema", "role_id", "user_id", "origin", "decor_style", "updated_at")}
         hook = getattr(self, "_room_sync_fn", None)
-        if callable(hook):
+        fallback = getattr(self, "_cottage_style_sync_fn", None)
+        state = "local"
+        if style["decor_style"] and self._cottage_enabled() and (callable(hook) or callable(fallback)):
+            state = "pending"
             try:
-                res = hook(payload)
-                if inspect.isawaitable(res):
-                    res = await res
-                pushed = bool(res)
+                if callable(hook):
+                    receipt = hook(style)
+                else:
+                    receipt = await asyncio.to_thread(fallback, style["decor_style"], direction="push")
+                if inspect.isawaitable(receipt):
+                    receipt = await receipt
+                if receipt is True or (isinstance(receipt, Mapping) and receipt.get("synced") is True):
+                    state = "confirmed"
             except Exception as exc:
-                logger.debug("Outbound room_sync hook skipped: %s", exc)
-        elif payload.get("decor_style") and callable(getattr(self, "_cottage_style_sync_fn", None)):
-            try:
-                res = self._cottage_style_sync_fn(payload["decor_style"])
-                if inspect.isawaitable(res):
-                    res = await res
-                pushed = bool(res)
-            except Exception as exc:
-                logger.debug("Legacy cottage_style_sync fallback skipped: %s", exc)
-
-        return {"ok": True, "pushed": pushed, "room_sync": payload}
+                diagnostics.logger.debug("Cottage style not confirmed: %s", type(exc).__name__)
+        return {"ok": True, "pushed": state=="confirmed", "synced": state=="confirmed",
+                "sync_status": state, "room_sync": payload}

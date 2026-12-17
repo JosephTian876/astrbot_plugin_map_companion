@@ -57,7 +57,7 @@ test("Idea #7 Journey Postcard: model, milestone synthesis, SVG route arc & dual
 
   const model = buildJourneyPostcardModel(
     {
-      entry_id: "e_01",
+      entry_id: "e_01", snapshot_source: "current",
       city: "海湾镇",
       place_name: "海湾灯塔",
       transit_mode: "cycling",

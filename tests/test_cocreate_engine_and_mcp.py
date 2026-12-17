@@ -345,6 +345,18 @@ def test_security_sandbox_30_plus_malicious_payloads_and_wcag() -> None:
     assert contrast_ratio(eff["--mc-accent-ink"], eff["--mc-surface"]) >= 4.5
     assert contrast_ratio(eff["--mc-on-solid"], eff["--mc-accent-solid"]) >= 4.5
 
+    assert contrast_ratio("rgba(255,255,255,0)", "#000000") == 1
+    for alpha in (0, 0.02, 0.5):
+        overlay = validate_and_calibrate_theme_overlay({
+            "tokens": {"--mc-on-solid": f"rgba(255,255,255,{alpha})", "--mc-accent-solid": "#777777"},
+        })
+        for candidate in (overlay, soften_theme_overlay(overlay)):
+            colors = candidate["effective_tokens"]
+            assert colors["--mc-on-solid"].startswith("#")
+            assert contrast_ratio(colors["--mc-on-solid"], colors["--mc-accent-solid"]) >= 4.5
+    with pytest.raises(ValueError):
+        validate_and_calibrate_theme_overlay({"tokens": {"--mc-canvas": "#222222", "--mc-surface": "#bbbbbb"}})
+
     dark_unreadable = validate_and_calibrate_theme_overlay(
         {
             "name": "黑底黑字测试",
@@ -601,6 +613,13 @@ async def test_optimistic_lock_zero_write_and_lossless_rollback(tmp_path: Path) 
         bp = svc.export_mcbp2_blueprint()
         assert bp["blueprint"].startswith("MCBP2:")
         decoded = decode_mcbp2_blueprint(bp["blueprint"])
+        assert not any(decoded[key] for key in ("sticky_notes", "story_routes", "widgets", "rules"))
+        assert "梅雨青瓷" not in json.dumps(decoded, ensure_ascii=False)
+        selected = frozenset({"theme_name", "widgets:0", "rules:0"})
+        with pytest.raises(ValueError):
+            svc.export_mcbp2_blueprint(selected=selected, base_rev=bp["rev"] - 1)
+        bp = svc.export_mcbp2_blueprint(selected=selected, base_rev=bp["rev"])
+        decoded = decode_mcbp2_blueprint(bp["blueprint"])
         assert decoded["theme_overlay"]["name"] == "梅雨青瓷"
         assert len(decoded["widgets"]) == 1
         assert len(decoded["rules"]) == 1
@@ -714,6 +733,7 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
             # WebChat client supporting UI interaction -> ViewResult
             webchat_ev = SimpleNamespace(
                 is_private_chat=lambda: True,
+                is_admin=lambda: True,
                 platform_meta=SimpleNamespace(support_ui_interaction=True),
             )
             with patch.object(plugin, "_is_chat_view_registered", return_value=True):
@@ -721,19 +741,29 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
             assert isinstance(vr, _FakeViewResult)
             assert vr.kwargs["name"] == "cocreate_proposal_card"
             assert vr.kwargs["data"]["proposal_id"] == prop_res["proposal"]["proposal_id"]
+            assert vr.kwargs["data"]["role_id"] == prop_res["role_id"]
+            assert vr.kwargs["data"]["world_id"] == prop_res["proposal"]["world_id"]
             assert "expected_revision" in vr.kwargs["data"]
 
             # QQ client (no UI interaction) -> plain text + #cocreate-proposal=<id> deep link
             qq_ev = SimpleNamespace(
                 is_private_chat=lambda: True,
+                is_admin=lambda: True,
                 platform_meta=SimpleNamespace(support_ui_interaction=False),
             )
             txt = plugin._build_proposal_tool_response(qq_ev, prop_res)
             assert isinstance(txt, str)
             assert f"#cocreate-proposal={prop_res['proposal']['proposal_id']}" in txt
+            assert f"&role_id={prop_res['role_id']}&world_id={prop_res['world_id']}" in txt
 
             # 3. Group-scope tool invocation blocked 100%
             grp_ev = SimpleNamespace(is_private_chat=lambda: False, get_group_id=lambda: "grp_123")
+            plugin.web_server = SimpleNamespace(bound_port=80)
+            with patch.object(plugin.web_server, "issue_one_time_entry_url", create=True) as issue:
+                for denied in (grp_ev, SimpleNamespace(is_private_chat=lambda: True), None):
+                    result = plugin._build_proposal_tool_response(denied, prop_res)
+                    assert "私人窗口" in result and prop_res["proposal"]["proposal_id"] not in result
+                issue.assert_not_called()
             grp_tool_out = await plugin.map_cocreate_draft(grp_ev, action="propose", domain="theme", patch_json="{}")
             assert "私聊" in str(grp_tool_out) or "关闭" in str(grp_tool_out)
         finally:
@@ -841,6 +871,13 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
         assert stale_out and "版本" in stale_out[0]
 
         cur_rev_for_ui = svc.get_cocreate_overview()["rev"]
+        # The client's latest revision cannot make an older proposal current.
+        stale = svc.decide_cocreate_proposal(proposal_id=pid_live, decision="approve", expected_rev=cur_rev_for_ui)
+        assert stale["conflict"]
+        refreshed = svc.submit_cocreate_draft(
+            domain="theme", patch={"tokens": {"--mc-accent": "#c86d3b"}}, actor="bot", base_rev=cur_rev_for_ui,
+        )
+        pid_live = refreshed["proposal"]["proposal_id"]
         ok_ui_ev = SimpleNamespace(
             is_private_chat=lambda: True,
             is_admin=lambda: True,
@@ -849,6 +886,95 @@ async def test_sse_latency_viewresult_and_group_isolation(tmp_path: Path) -> Non
         )
         ok_out = [m async for m in plugin.on_cocreate_ui_action(ok_ui_ev)]
         assert ok_out and "已采纳" in ok_out[0]
+    finally:
+        svc.close()
+
+
+def test_reviewed_world_claim_softens_only_the_theme_and_guards_rollback(tmp_path: Path) -> None:
+    from core.services.role_scope import bind_memory_target
+    from memory_fixture import private_target
+
+    svc = _make_service(tmp_path)
+    try:
+        rid, world, _, _ = svc.resolve_active_context()
+        _, other, _, _ = svc.resolve_active_context("other")
+        target = dict(role_id=rid, world_id=world.world_id)
+        theme = {"name": "暖茶", "base_theme": "dusk", "tokens": {"--mc-accent": "#c06238"}}
+        reviewed = {"theme": theme, "operations": [{"domain": "sticky", "patch": {"text": "only once"}}]}
+        with bind_memory_target(private_target("owner")(role_id=rid)):
+            svc.set_cocreate_session_active(**target, active=True)
+            first = svc.submit_cocreate_draft(**target, domain="bundle", actor="bot", patch=reviewed, base_rev=1)
+            proposal = first["proposal"]
+            pid = proposal["proposal_id"]
+            for i in range(22):
+                svc.submit_cocreate_draft(**target, domain="theme", actor="bot", patch={**theme, "name": str(i)})
+            assert pid not in {row["proposal_id"] for row in svc.list_cocreate_proposals(**target)["proposals"]}
+            exact = svc.list_cocreate_proposals(**target, proposal_id=pid)["proposals"]
+            assert len(exact) == 1 and exact[0]["proposal_id"] == pid
+            with pytest.raises(ValueError):
+                svc.decide_cocreate_proposal(role_id=rid, world_id=other.world_id, proposal_id=pid, decision="approve")
+            with pytest.raises(ValueError):
+                svc.rollback_cocreate_revision(role_id=rid, world_id=other.world_id, target_rev=1, base_rev=1)
+        with bind_memory_target(private_target("another")(role_id=rid)):
+            assert not svc.is_cobuild_session_active(rid, world.world_id)
+            assert not svc.list_cocreate_proposals(**target, proposal_id=pid)["proposals"]
+            with pytest.raises(ValueError):
+                svc.decide_cocreate_proposal(**target, proposal_id=pid, decision="reject")
+        with bind_memory_target(private_target("owner")(role_id=rid)):
+            accepted = svc.decide_cocreate_proposal(**target, proposal_id=pid, decision="approve_softened",
+                                                      base_rev=1, expected_rev=1)
+            assert accepted["decision"] == "approved"
+            assert accepted["state"]["sticky_notes"] == proposal["preview_state"]["sticky_notes"]
+            repeated = svc.decide_cocreate_proposal(**target, proposal_id=pid, decision="reject", expected_rev=1)
+            assert repeated["already_decided"] and repeated["decision"] == "approved"
+            stale = svc.rollback_cocreate_revision(**target, target_rev=1, base_rev=1)
+            assert stale["conflict"] and svc.get_cocreate_overview(**target)["rev"] == 2
+            restored = svc.rollback_cocreate_revision(**target, target_rev=1, base_rev=2)
+            assert restored["rev"] == 3
+            assert svc.rollback_cocreate_revision(**target, target_rev=1, base_rev=2)["conflict"]
+    finally:
+        svc.close()
+
+
+def test_frozen_bundle_atomic_ledger_and_owner_assigned_notes(tmp_path: Path) -> None:
+    svc = _make_service(tmp_path)
+    try:
+        rid, world, _, _ = svc.resolve_active_context()
+        with patch("core.services.indoor_cobuild.time.monotonic", return_value=10):
+            svc.set_cocreate_session_active(ttl_seconds=30)
+        with patch("core.services.indoor_cobuild.time.monotonic", return_value=41):
+            assert not svc.is_cobuild_session_active(rid, world.world_id)
+        first = svc.submit_cocreate_draft(
+            domain="sticky", actor="user", patch={"text": "原件", "author": "bot", "note_id": "fixed"},
+        )["state"]["sticky_notes"][0]
+        assert first["note_id"] != "fixed" and first["author"] == "user"
+        bundle = {"patches": [
+            {"domain": "sticky", "patch": {"text": f"新便签 {n}", "note_id": first["note_id"]}} for n in range(8)
+        ]}
+        proposed = svc.submit_cocreate_draft(domain="bundle", actor="bot", patch=bundle, user_approved=True)
+        proposal = proposed["proposal"]
+        pid = proposal["proposal_id"]
+        with svc.storage.transaction() as conn:
+            conn.execute("CREATE TEMP TRIGGER fail_ledger BEFORE INSERT ON cocreate_ledger BEGIN SELECT RAISE(ABORT, 'test'); END")
+        import sqlite3
+        with pytest.raises(sqlite3.IntegrityError):
+            svc.decide_cocreate_proposal(proposal_id=pid, decision="approve")
+        assert svc.get_cocreate_overview()["state"]["sticky_notes"] == [first]
+        assert svc.list_cocreate_proposals()["count"] == 1
+        with svc.storage.transaction() as conn:
+            conn.execute("DROP TRIGGER fail_ledger")
+        approved = svc.decide_cocreate_proposal(proposal_id=pid, decision="approve")
+        assert approved["state"] == proposal["preview_state"]
+        assert len(approved["state"]["sticky_notes"]) == 9
+        for n in range(15):
+            svc.submit_cocreate_draft(domain="sticky", actor="user", patch={"text": str(n)})
+        with pytest.raises(ValueError):
+            svc.submit_cocreate_draft(domain="sticky", actor="bot", patch={"text": "overflow"})
+        assert first in svc.get_cocreate_overview()["state"]["sticky_notes"]
+        with pytest.raises(ValueError):
+            validate_widget_spec({"type": "co_checklist_card", "config": {"items": [
+                {"id": "a" * 25, "text": "one"}, {"id": "a" * 24 + "b", "text": "two"},
+            ]}})
     finally:
         svc.close()
 
@@ -881,6 +1007,14 @@ async def test_optional_stateless_mcp_zero_sdk_and_strict_auth(tmp_path: Path) -
 
         with patch.dict(sys.modules, {"mcp": None, "mcp.types": None, "mcp.server": None}):
             async with TestClient(TestServer(server_on.app)) as client:
+                from bridges.mcp_http import _dispatch_tool_call
+
+                rid, world, before, place = svc_on.resolve_active_context()
+                space = svc_on._resolve_indoor_for_place(world.world_id, place)
+                stale = {"place_id": "missing", "place_name": place.name, "room_id": space.rooms[-1].room_id}
+                for tool in ("map_room_studio", "map_move_to_place"):
+                    assert (await _dispatch_tool_call(svc_on, tool, stale))["isError"]
+                    assert svc_on.storage.get_presence(rid) == before
                 # 2a. Missing auth EVEN on loopback 127.0.0.1 -> 401
                 r_no_auth = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
                 assert r_no_auth.status == 401

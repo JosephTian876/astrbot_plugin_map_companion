@@ -191,8 +191,11 @@ export function normalizeFilmstripRevisions(revisions = [], localThumbs = {}) {
   return revisions.map((r) => {
     const rev = Number(r.layout_rev || 1);
     const thumb = String(r.thumbnail_b64 || localThumbs[String(rev)] || "").trim();
-    const safeThumb = thumb.startsWith("data:image/") ? thumb : "";
+    const valid = thumb.length <= 96 * 1024 && /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/i.test(thumb);
+    const safeThumb = valid ? thumb : "";
     return {
+      revision_id: r.revision_id ?? r.rev_id,
+      space_id: r.space_id,
       layout_rev: rev,
       actor: r.actor === "bot" ? "bot" : "user",
       summary: String(r.summary || "布局快照"),

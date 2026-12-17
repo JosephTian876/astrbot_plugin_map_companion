@@ -17,11 +17,10 @@ import asyncio
 import base64
 import hmac
 import json
-import logging
 from collections.abc import Mapping
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from . import diagnostics
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "astrbot-map-companion"
@@ -160,6 +159,17 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
     """Execute one canonical 3-domain tool (or backward-compatible legacy alias) in owner scope."""
     tool_name = str(name or "").strip()
     params = dict(args or {})
+    act = str(params.get("action") or "").strip().lower()
+    action_tool = tool_name
+    if tool_name == "map_observe":
+        action_tool = "map_look_around" if act in ("", "look", "look_around") else "map_check_world"
+    elif tool_name == "map_room_studio":
+        action_tool = {"move": "map_move_to_place", "cobuild": "map_cobuild_room",
+                       "edit_indoor": "map_edit_indoor_layout"}.get(act, "map_" + act)
+    elif tool_name == "map_world_edit":
+        action_tool = "map_apply_world_template" if act == "apply_template" else "map_" + (act or "pin_memory")
+    if service.is_llm_tool_disabled(tool_name) or service.is_llm_tool_disabled(action_tool):
+        return {"isError": True, "content": [{"type": "text", "text": "此地图操作已关闭。"}]}
 
     def _parse_params_json(raw: Any) -> dict[str, Any]:
         if isinstance(raw, Mapping):
@@ -202,8 +212,16 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
     if tool_name == "map_room_studio":
         act = str(params.get("action") or "move").strip().lower()
         sub = _parse_params_json(params.get("params_json"))
+        if act == "plan_itinerary" and "params_json" in params:
+            raw = params.get("params_json")
+            try:
+                parsed = raw if isinstance(raw, Mapping) else json.loads(raw)
+            except (ValueError, TypeError):
+                parsed = None
+            if not isinstance(parsed, Mapping):
+                return {"isError": True, "content": [{"type": "text", "text": "行程参数必须是对象。"}]}
         merged = {**sub}
-        for k in ("place_id", "room_id", "narration", "user_approved"):
+        for k in ("place_id", "place_name", "room_id", "room_name", "narration", "user_approved"):
             if params.get(k) not in (None, ""):
                 merged.setdefault(k, params[k])
         if act == "move":
@@ -221,18 +239,36 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
             draft_params.setdefault("action", "help")
             return await _dispatch_tool_call(service, "map_cocreate_draft", draft_params)
         if act == "plan_itinerary":
-            if bool(merged.get("clear_only", False)):
-                res = await asyncio.to_thread(service.cancel_itinerary, {})
+            if "clear_only" in merged and type(merged["clear_only"]) is not bool:
+                return {"isError": True, "content": [{"type": "text", "text": "请明确确认是否清空计划。"}]}
+            if merged.get("clear_only") is True or "leg_id" in merged:
+                clear = merged.get("clear_only") is True
+                if (clear and "leg_id" in merged) or merged.get("legs_json", merged.get("legs")) not in (None, "", "[]", []):
+                    return {"isError": True, "content": [{"type": "text", "text": "请单独指定取消范围。"}]}
+                try:
+                    res = await asyncio.to_thread(service.cancel_itinerary, {
+                        **merged, "action": "all" if clear else "single",
+                    })
+                except ValueError as exc:
+                    return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             else:
                 legs = merged.get("legs_json", merged.get("legs", "[]"))
-                res = await service.plan_itinerary({"legs": legs, "source": "mcp"})
+                target = {k: merged[k] for k in ("role_id", "world_id", "request_id", "plan_revision") if k in merged}
+                if legs in (None, "", "[]", []):
+                    res = await service.plan_itinerary({**target, "action": "suggest"})
+                else:
+                    res = await service.plan_itinerary({**target, "legs": legs, "source": "mcp"})
             return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
         if act == "edit_indoor":
-            res = await service.update_indoor_space(merged)
+            res = await service.update_indoor_space(merged, _tool=True)
             return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
         if act == "design_floorplan":
             res = await service.design_indoor_floorplan(
-                space_name=str(merged.get("space_name") or merged.get("name") or "室内空间"),
+                space_name=str(merged.get("space_name") or merged.get("name") or ""),
+                mode=str(merged.get("mode") or "append"),
+                world_id=merged.get("world_id"),
+                space_id=merged.get("space_id"),
+                base_rev=merged.get("base_rev"),
                 rooms_spec=merged.get("rooms_json", merged.get("rooms", "[]")),
                 description=str(merged.get("description") or ""),
                 place_id=str(merged.get("place_id") or "").strip() or None,
@@ -252,7 +288,7 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
         if act == "pin_memory":
             return await _dispatch_tool_call(service, "map_pin_memory", merged)
         if act == "apply_template":
-            res = await service.apply_world_template({"template_id": str(merged.get("template_id") or "")})
+            res = await service.apply_world_template({"template_id": str(merged.get("template_id") or ""), "mode": "new_profile", "move_character": True})
             return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
         if act == "create_world":
             res = await service.build_world_from_prompt(merged)
@@ -330,7 +366,7 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
             "room_id": str(params.get("room_id") or "").strip(),
             "place_id": str(params.get("place_id") or "").strip(),
             "narration": str(params.get("narration") or "").strip(),
-            "user_approved": bool(params.get("user_approved", False)),
+            "user_approved": False,
             "actor": "bot",
             "scope": "private",
         })
@@ -340,15 +376,14 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
         }
 
     if tool_name == "map_move_to_place":
-        rid, world, _, current_place = await asyncio.to_thread(service.resolve_active_context)
-        places = await asyncio.to_thread(service.storage.list_places, world.world_id)
-        pid = str(params.get("place_id") or "").strip()
-        pname = str(params.get("place_name") or "").strip().lower()
-        target = next((p for p in places if pid and p.place_id == pid), None)
-        if target is None and pname:
-            target = next((p for p in places if p.name.strip().lower() == pname), None) or next(
-                (p for p in places if pname in p.name.strip().lower()), None
+        rid, world, _, current_place = await asyncio.to_thread(service.resolve_active_context, auto_advance_commute=False)
+        try:
+            target = await asyncio.to_thread(
+                service._resolve_place_by_id_or_name, world.world_id,
+                place_id=params.get("place_id"), place_name=params.get("place_name"), fallback=current_place,
             )
+        except ValueError as exc:
+            return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
         if target is not None and target.place_id != current_place.place_id:
             res = await service.start_travel({
                 "role_id": rid,
@@ -368,8 +403,9 @@ async def _dispatch_tool_call(service: Any, name: str, args: Mapping[str, Any]) 
         desired = None
         if indoor and indoor.rooms:
             desired = next((r for r in indoor.rooms if rm_id and r.room_id == rm_id), None)
-            if desired is None and rm_name:
-                desired = next((r for r in indoor.rooms if rm_name in r.name.strip().lower()), None)
+            if not rm_id and rm_name:
+                matches = [r for r in indoor.rooms if rm_name in r.name.strip().lower()]
+                desired = matches[0] if len(matches) == 1 else None
         if desired is not None:
             res = await service.presence_action({
                 "role_id": rid,
@@ -556,5 +592,5 @@ async def handle_mcp_http_request(
 
         return 200, _rpc_err(req_id, -32601, f"Method not found: {rpc_method}"), {}
     except Exception as exc:
-        logger.warning("Stateless MCP handler error (%s): %s", rpc_method, exc)
+        diagnostics.logger.warning("Stateless MCP handler error (%s): %s", rpc_method, type(exc).__name__)
         return 200, _rpc_err(req_id, -32603, f"Internal error: {exc}"), {}

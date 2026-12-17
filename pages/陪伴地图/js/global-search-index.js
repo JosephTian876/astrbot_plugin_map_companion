@@ -177,6 +177,13 @@ export const SETTINGS_SEARCH_REGISTRY = Object.freeze([
     keywords: ["系统代理", "代理地址", "http代理", "socks5", "梯子", "网络加速", "proxy"],
   },
   {
+    id: "setting:clear_proxy",
+    targetId: "settings-clear-proxy",
+    title: "清除已保存的代理地址",
+    subtitle: "已有代理时可以勾选，保存后清除",
+    keywords: ["移除代理", "删除代理", "clear_proxy"],
+  },
+  {
     id: "setting:proxy_bypass",
     targetId: "settings-proxy-bypass",
     title: "代理直连白名单",
@@ -222,15 +229,8 @@ export const SETTINGS_SEARCH_REGISTRY = Object.freeze([
     id: "setting:image_backend_pref",
     targetId: "settings-image-backend-pref",
     title: "场景生图后端偏好",
-    subtitle: "选择自动回退 / 陪伴原生生图 / NAI 绘图插件 / 独立 OpenAI 兼容接口",
-    keywords: ["生图后端", "绘图后端", "nai", "image_backend_preference", "backend"],
-  },
-  {
-    id: "setting:nai_model_override",
-    targetId: "settings-nai-model-override",
-    title: "NAI 绘图模型覆盖",
-    subtitle: "直连 NAI 插件时可选覆盖为 nai-diffusion-5-full / 4-5-full / 4-full",
-    keywords: ["nai模型", "nai-diffusion-5-full", "curated", "full", "nai_model_override"],
+    subtitle: "选择自动、陪伴原生生图或独立兼容接口",
+    keywords: ["生图后端", "绘图后端", "image_backend_preference"],
   },
   {
     id: "setting:custom_image_url",
@@ -259,6 +259,13 @@ export const SETTINGS_SEARCH_REGISTRY = Object.freeze([
     title: "你所在的城市",
     subtitle: "设置你所在城市用于显示跨城距离与时差弧线",
     keywords: ["所在城市", "我的城市", "距离弧线", "city"],
+  },
+  {
+    id: "setting:home_confirm",
+    targetId: "settings-home-confirm",
+    title: "确认自填坐标和时区",
+    subtitle: "手动填写常驻城市时核对位置",
+    keywords: ["手填城市", "确认坐标"],
   },
   {
     id: "setting:home_tz",
@@ -660,7 +667,7 @@ export function buildAllSixLayerItems(state = {}) {
 
   // ==================== Layer 1: 地图与视角 ====================
   const viewCommands = [
-    { id: "view:vector3d", title: "3D 建筑", subtitle: "切换到 3D 地球与立体城市建筑模式", icon: "🏛️", keywords: ["3d", "建筑", "立体", "vector3d"], action: { type: "map_layer", mode: "vector3d" } },
+    { id: "view:vector3d", title: "3D 建筑", subtitle: "切换到 3D 地球，使用本地城市包的建筑图层", icon: "🏛️", keywords: ["3d", "建筑", "立体", "vector3d"], action: { type: "map_layer", mode: "vector3d" } },
     { id: "view:satellite", title: "卫星地球", subtitle: "切换到全球高清真实卫星地球视图", icon: "🛰️", keywords: ["卫星", "实景", "satellite"], action: { type: "map_layer", mode: "satellite" } },
     { id: "view:night", title: "实景夜景", subtitle: "切换到 NASA 黑大理石夜景与深色街景", icon: "🌙", keywords: ["夜景", "夜晚", "night", "nasa"], action: { type: "map_layer", mode: "night" } },
     { id: "view:custom", title: "矢量手绘", subtitle: "切换到手绘插画矢量图集与自定义世界地图", icon: "🌿", keywords: ["手绘", "矢量", "插画", "custom"], action: { type: "map_sub", sub: "custom" } },
@@ -812,10 +819,10 @@ export function buildAllSixLayerItems(state = {}) {
   const workshopCommands = [
     { id: "work:indoor_studio", title: "软装与户型工坊", subtitle: "进入室内平面并打开地板材质、家具与多楼层改造工坊", icon: "🪑", keywords: ["软装", "户型", "家具工坊", "装修", "studio"], action: { type: "open_indoor_studio" } },
     { id: "work:world_workshop", title: "世界工坊", subtitle: "切换 7 套通用世界模板、人设生世界与管理地标", icon: "🛠️", keywords: ["世界工坊", "模板", "工坊", "workshop"], action: { type: "open_workshop" } },
-    { id: "work:builtin_skill", title: "内置技能 · world-architect", subtitle: "查看中文内置 Agent Skill 规范、5 个对话建世界工具与 7 套模板速查", icon: "🧩", keywords: ["skill", "skills", "技能", "内置技能", "agent skill", "world-architect", "架构师", "对话工具"], action: { type: "open_skill_guide" } },
+    { id: "work:builtin_skill", title: "内置技能 · world-architect", subtitle: "查看中文内置 Agent Skill 规范、3 个地图域对话工具与 7 套模板速查", icon: "🧩", keywords: ["skill", "skills", "技能", "内置技能", "agent skill", "world-architect", "架构师", "对话工具"], action: { type: "open_skill_guide" } },
     { id: "work:upload_map", title: "上传地图 / 自传底图", subtitle: "上传本地地图图片作为手绘世界自定义底图", icon: "🖼️", keywords: ["上传地图", "自传底图", "upload"], action: { type: "upload_map" } },
     { id: "work:ai_vision", title: "AI 识图自动标注", subtitle: "用多模态视觉模型自动识别地图地标与路线", icon: "✨", keywords: ["ai识图", "识图", "自动标注", "vision"], action: { type: "ai_vision" } },
-    { id: "work:export_worldpack", title: "导出世界包", subtitle: "打包导出当前完整世界压缩包分享给朋友", icon: "📦", keywords: ["导出世界包", "导出", "压缩包", "worldpack"], action: { type: "export_worldpack" } },
+    { id: "work:export_worldpack", title: "导出世界包", subtitle: "选择地点和底图，预览后下载公开模板", icon: "📦", keywords: ["导出世界包", "导出", "压缩包", "worldpack"], action: { type: "export_worldpack" } },
     { id: "work:join_companion", title: "过去陪伴", subtitle: "轻轻走到伙伴身旁开启并肩同行陪伴状态", icon: "🚶", keywords: ["过去陪伴", "陪伴", "并肩", "join"], action: { type: "join_companion" } },
     { id: "work:regen_scene", title: "重新绘景", subtitle: "立即为当前地点与天气重新绘制此刻场景插画", icon: "🎨", keywords: ["重新绘景", "生成场景图", "绘景", "scene_art"], action: { type: "regenerate_scene_art" } },
     { id: "work:custom_regen_scene", title: "定制重绘此刻场景", subtitle: "自定义画面需求、快捷氛围标签、基于当前图编图微调、预览提示词并可选收录到陪伴「产出图库」", icon: "✨", keywords: ["定制重绘", "定制重绘此刻场景", "画面提示词", "提示词预览", "编图微调", "基于当前图微调", "收录到产出图库", "产出图库", "自定义重绘", "custom_scene_art", "edit_scene"], action: { type: "open_custom_scene_art" } },

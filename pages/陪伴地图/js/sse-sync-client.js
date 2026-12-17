@@ -1,18 +1,21 @@
 /**
- * 陪伴地图 v2.8 · 轻量级实时 SSE 订阅器 + Dashboard 自适应事件轮询桥
- * ----------------------------------------------------------------------------
- * - 严格尊重反向代理子路径（如 `/map/`），自动拼接 `./api/events/stream`；
- *   在 Dashboard 沙盒内优先探测本机直连 `:18768` SSE，不可达时无缝切换至
- *   1.5s 自适应 `/page/events/poll?since_seq=N`（空闲/切出室内视图自动退避，后台静默暂停）。
- * - 订阅全部 16 类服务端标准实时事件：
- *   `presence_updated`, `mood_updated`, `art_job_updated`, `avatar_updated`,
- *   `album_updated`, `routine_moved`, `room_cobuild_delta`, `room_proposal_created`,
- *   `room_proposal_decided`, `indoor_layout_updated`, `world_updated`,
- *   `photo_pinned`, `memory_added`, `memory_deleted`, `itinerary_updated`, `user_device_update`。
+ * 独立页按当前身份订阅 WebSocket 和 SSE。面板先轮询授权桥接，
+ * 仅在回环服务确认相同窗口后切换到直连 SSE。
+ * 各通道共享已送达序号，切换世界、恢复页面和认证续期均重建订阅。
  */
+
+import { progressDecision } from "./transit-progress.js";
+import { applyMemoryChange, memoryKey } from "./memory-records.js";
 
 export const SSE_EVENT_TYPES = Object.freeze([
   "presence_updated",
+  "presence_update",
+  "scene_update",
+  "backdrop_update",
+  "quota_update",
+  "wishlist_updated",
+  "location_enriched",
+  "art_job_update",
   "presence_tick",
   "mood_updated",
   "art_job_updated",
@@ -40,6 +43,7 @@ export const SSE_EVENT_TYPES = Object.freeze([
   "room_sync_updated",
   "ui_prefs_updated",
   "sync_required",
+  "resync_required",
   "cocreate_proposal_created",
   "cocreate_proposal_decided",
   "cocreate_scene_delta",
@@ -101,7 +105,7 @@ function safeParseJson(raw) {
   try {
     return JSON.parse(trimmed);
   } catch (_) {
-    return { raw: trimmed };
+    return null;
   }
 }
 
@@ -111,6 +115,9 @@ export class SseSyncClient {
     onEvent,
     onStatusChange,
     onAuthProbe = null,
+    onHandshake = null,
+    onBootIdChanged = null,
+    isAuthBlocked = () => false,
     EventSourceImpl = typeof EventSource !== "undefined" ? EventSource : null,
     enabled = true,
   } = {}) {
@@ -118,8 +125,9 @@ export class SseSyncClient {
     this._onEvent = onEvent;
     this._onStatusChange = onStatusChange;
     this._onAuthProbe = typeof onAuthProbe === "function" ? onAuthProbe : null;
-    this._onBootIdChanged = typeof arguments[0]?.onBootIdChanged === "function" ? arguments[0].onBootIdChanged : null;
-    this._isAuthBlocked = typeof arguments[0]?.isAuthBlocked === "function" ? arguments[0].isAuthBlocked : () => false;
+    this._onHandshake = onHandshake;
+    this._onBootIdChanged = onBootIdChanged;
+    this._isAuthBlocked = isAuthBlocked;
     this._EventSource = EventSourceImpl;
     this._enabled = Boolean(enabled);
     this._es = null;
@@ -128,7 +136,6 @@ export class SseSyncClient {
     this._pausedByWs = false;
     this._retryMs = RETRY_MIN_MS;
     this._retryTimer = null;
-    this._boundUnload = null;
     this._boundOnline = null;
     this._boundOffline = null;
     this._boundVis = null;
@@ -167,24 +174,16 @@ export class SseSyncClient {
     return false;
   }
 
-  _recordEventId(ev, data) {
-    const rawId = ev?.lastEventId ?? data?.latest_seq;
-    const parsed = Number(rawId);
-    if (Number.isFinite(parsed) && parsed > this._lastEventId) {
-      this._lastEventId = Math.floor(parsed);
-    }
+  advanceCursor(value) {
+    const seq = Number(value);
+    if (Number.isSafeInteger(seq) && seq > this._lastEventId) this._lastEventId = seq;
   }
 
   _appendLastEventId(url) {
-    if (!url || this._lastEventId <= 0) return url;
-    try {
-      const parsed = new URL(url, typeof window !== "undefined" ? window.location?.href : "http://127.0.0.1/");
-      parsed.searchParams.set("last_event_id", String(this._lastEventId));
-      return parsed.toString();
-    } catch (_) {
-      const sep = url.includes("?") ? "&" : "?";
-      return `${url}${sep}last_event_id=${this._lastEventId}`;
-    }
+    const params = new URLSearchParams();
+    if (this._lastEventId > 0) params.set("last_event_id", this._lastEventId);
+    if (this._serverBootId) params.set("server_boot_id", this._serverBootId);
+    return params.size ? url + (url.includes("?") ? "&" : "?") + params : url;
   }
 
   _shouldUseCredentials(url) {
@@ -215,10 +214,6 @@ export class SseSyncClient {
     this._pausedByWs = true;
     this._clearTimer();
     this._closeSourceOnly();
-    if (this._connected) {
-      this._connected = false;
-      this._onStatusChange?.(false);
-    }
   }
 
   resumeAfterWs() {
@@ -230,11 +225,39 @@ export class SseSyncClient {
     }
   }
 
+  _bindLifecycle() {
+    if (typeof window !== "undefined" && !this._boundOnline && typeof window.addEventListener === "function") {
+      this._boundOnline = () => {
+        if (this._closed || this._pausedByWs || this._connected || !this._enabled || this._isAuthBlocked()) return;
+        this._retryMs = RETRY_MIN_MS;
+        this._clearTimer();
+        this.connect();
+      };
+      window.addEventListener("online", this._boundOnline);
+    }
+    if (typeof window !== "undefined" && !this._boundOffline && typeof window.addEventListener === "function") {
+      this._boundOffline = () => { this._clearTimer(); this._closeSourceOnly(); };
+      window.addEventListener("offline", this._boundOffline);
+    }
+    if (typeof document !== "undefined" && !this._boundVis && typeof document.addEventListener === "function") {
+      this._boundVis = () => {
+        if (!document.hidden && !this._closed && !this._pausedByWs && !this._connected && this._enabled && !this._isAuthBlocked()) {
+          this._retryMs = RETRY_MIN_MS;
+          this._clearTimer();
+          this.connect();
+        }
+      };
+      document.addEventListener("visibilitychange", this._boundVis);
+    }
+  }
+
   connect() {
+    if (this._enabled && !this._closed) this._bindLifecycle();
     if (!this._enabled || this._closed || this._pausedByWs || this._isAuthBlocked()) return false;
     if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
     if (!this._EventSource) return false;
     if (this._es && this._es.readyState !== 2) return true;
+    if (this._es) this._closeSourceOnly();
 
     const baseUrl = typeof this._urlProvider === "function" ? this._urlProvider() : "";
     if (!baseUrl) return false;
@@ -256,39 +279,29 @@ export class SseSyncClient {
       es.addEventListener("connected", (ev) => {
         if (this._es !== es) return;
         const data = safeParseJson(ev?.data);
-        this._checkBootId(data);
-        this._recordEventId(ev, data);
+        if (!data || this._checkBootId(data)) return;
+        // latest_seq is the head of the queue, not the last delivered replay.
+        this._onHandshake?.(data);
+        if (!data.replayed) this.advanceCursor(ev?.lastEventId || data.latest_seq);
       });
 
-      const dispatchNamed = (eventType) => (ev) => {
+      const dispatch = name => ev => {
         if (this._es !== es) return;
-        const data = safeParseJson(ev?.data);
-        this._checkBootId(data);
-        this._recordEventId(ev, data);
-        this._onEvent?.({ type: eventType, data });
+        const raw = safeParseJson(ev?.data);
+        const data = name ? raw : raw?.data ?? raw;
+        const type = name || raw?.type;
+        if (!type || !data || typeof data !== "object" || this._checkBootId(data)) return;
+        const seq = Number(ev?.lastEventId || raw?.seq) || 0;
+        if (type !== "sync_required" && seq && seq <= this._lastEventId) return;
+        this._onEvent?.({ type, data, seq });
+        this.advanceCursor(seq);
       };
-
-      for (const evtName of SSE_EVENT_TYPES) {
-        es.addEventListener(evtName, dispatchNamed(evtName));
-      }
-
-      es.addEventListener("message", (ev) => {
-        if (this._es !== es) return;
-        const payload = safeParseJson(ev?.data);
-        const inner = payload?.data ?? payload;
-        this._checkBootId(inner);
-        this._recordEventId(ev, inner);
-        if (payload && typeof payload === "object" && typeof payload.type === "string") {
-          this._onEvent?.({ type: payload.type, data: inner });
-        }
-      });
+      for (const name of SSE_EVENT_TYPES) es.addEventListener(name, dispatch(name));
+      es.addEventListener("message", dispatch());
 
       es.addEventListener("error", () => {
         if (this._es !== es) return;
-        const wasConnected = this._connected;
-        this._connected = false;
         this._errorStreak += 1;
-        if (wasConnected) this._onStatusChange?.(false);
         this._closeSourceOnly();
         if (this._isAuthBlocked()) return;
         const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
@@ -303,33 +316,6 @@ export class SseSyncClient {
         if (!isOffline && !this._isAuthBlocked()) this._scheduleReconnect();
       });
 
-      if (typeof window !== "undefined" && !this._boundUnload) {
-        this._boundUnload = () => this.disconnect();
-        window.addEventListener("beforeunload", this._boundUnload);
-      }
-      if (typeof window !== "undefined" && !this._boundOnline && typeof window.addEventListener === "function") {
-        this._boundOnline = () => {
-          if (this._closed || this._pausedByWs || this._connected || !this._enabled || this._isAuthBlocked()) return;
-          this._retryMs = RETRY_MIN_MS;
-          this._clearTimer();
-          this.connect();
-        };
-        window.addEventListener("online", this._boundOnline);
-      }
-      if (typeof window !== "undefined" && !this._boundOffline && typeof window.addEventListener === "function") {
-        this._boundOffline = () => { this._clearTimer(); this._closeSourceOnly(); };
-        window.addEventListener("offline", this._boundOffline);
-      }
-      if (typeof document !== "undefined" && !this._boundVis && typeof document.addEventListener === "function") {
-        this._boundVis = () => {
-          if (!document.hidden && !this._closed && !this._pausedByWs && !this._connected && this._enabled && !this._isAuthBlocked()) {
-            this._retryMs = RETRY_MIN_MS;
-            this._clearTimer();
-            this.connect();
-          }
-        };
-        document.addEventListener("visibilitychange", this._boundVis);
-      }
       return true;
     } catch (_) {
       this._scheduleReconnect();
@@ -338,6 +324,8 @@ export class SseSyncClient {
   }
 
   _closeSourceOnly() {
+    const connected = this._connected;
+    this._connected = false;
     if (this._es) {
       const oldEs = this._es;
       this._es = null;
@@ -347,6 +335,7 @@ export class SseSyncClient {
         /* ignore */
       }
     }
+    if (connected) this._onStatusChange?.(false);
   }
 
   _clearTimer() {
@@ -375,14 +364,6 @@ export class SseSyncClient {
     this._pausedByWs = false;
     this._clearTimer();
     this._closeSourceOnly();
-    if (this._connected) {
-      this._connected = false;
-      this._onStatusChange?.(false);
-    }
-    if (typeof window !== "undefined" && this._boundUnload) {
-      window.removeEventListener("beforeunload", this._boundUnload);
-      this._boundUnload = null;
-    }
     if (typeof window !== "undefined" && this._boundOnline) {
       window.removeEventListener("online", this._boundOnline);
       this._boundOnline = null;
@@ -405,6 +386,27 @@ export function routeSseEventToApp(app, store, msg) {
   if (!msg || !msg.type) return;
   const { type, data } = msg;
   const payload = data && typeof data === "object" ? data : {};
+  if (type === "ws_status" || (payload.role_id && store.target?.role_id && payload.role_id !== store.target.role_id)) return;
+  if (store.accepts && !store.accepts(payload)) {
+    if (["scene_update", "world_updated", "presence_updated"].includes(type)) app?.refreshState?.({ silent: true });
+    return;
+  }
+  if (app?._acceptMapEvent && !app._acceptMapEvent(msg)) return;
+  if (type === "backdrop_update") {
+    store.applyLivePatch(payload, type);
+    app?.hydrateWorldBackdrops?.();
+    return;
+  }
+  if (type === "quota_update") {
+    store.set({ quota: { ...store.state.quota, ...(payload.quota || payload) } }, "quota");
+    return;
+  }
+  if (type === "wishlist_updated") {
+    if (store.state.scope === "group") return;
+    if (payload.sync_required) app?.refreshState?.({ silent: true });
+    else store.applyLivePatch(payload, type);
+    return;
+  }
 
   if (type === "sync_required") {
     const nowTs = Date.now();
@@ -416,8 +418,24 @@ export function routeSseEventToApp(app, store, msg) {
     return;
   }
 
-  if (type === "presence_tick" || type === "presence_update" || type === "scene_update") {
-    store.applyLivePatch(payload, type);
+  if (["presence_tick", "presence_update", "presence_updated", "scene_update"].includes(type)) {
+    const progress = payload.transit_progress;
+    const partial = progress != null && !payload.scene_snapshot && !payload.places && !payload.indoor_spaces && !payload.world;
+    if (partial) {
+      const decision = progressDecision(store.state, payload);
+      if (decision === "ignore") return;
+      if (decision === "refresh") {
+        if (app && app._transitRead !== store.target) {
+          const target = store.target;
+          app._transitRead = target;
+          const clear = () => { if (app._transitRead === target) app._transitRead = null; };
+          Promise.resolve(app.refreshState?.({ silent: true })).then(clear, clear);
+        }
+        return;
+      }
+    }
+    const reason = partial ? "presence_tick" : type === "presence_tick" ? "presence_updated" : type;
+    store.applyLivePatch(payload, reason);
     return;
   }
 
@@ -427,7 +445,7 @@ export function routeSseEventToApp(app, store, msg) {
     return;
   }
 
-  if (type === "presence_updated" || type === "routine_moved") {
+  if (type === "routine_moved") {
     store.applyLivePatch(payload, type);
     if (type === "routine_moved") {
       const msgText =
@@ -490,7 +508,7 @@ export function routeSseEventToApp(app, store, msg) {
     return;
   }
 
-  if (type === "art_job_updated") {
+  if (type === "art_job_updated" || type === "art_job_update") {
     const job = payload.job || (payload.job_id ? payload : null);
     if (job) {
       app?.artJobTracker?.handleWsJobEvent?.(job);
@@ -499,20 +517,12 @@ export function routeSseEventToApp(app, store, msg) {
   }
 
   if (type === "avatar_updated") {
-    if (payload.avatar) {
-      store.applyLivePatch({ avatar: payload.avatar }, "avatar_updated");
-      app?._hydrateAvatar?.(true);
-    }
-    if (
-      payload.target === "user" ||
-      "user_avatar_mode" in payload ||
-      "user_avatar_url" in payload ||
-      payload.user_avatar
-    ) {
-      app?.userAvatar?.refresh?.(true, payload);
-    } else if (!payload.avatar) {
-      app?._hydrateAvatar?.(true);
+    if (!store.accepts(payload) || store.state.scope === "group") return;
+    // Events announce a change. Only a fresh read may replace a confirmed image or mode.
+    if (!payload.sync_required && payload.target === "user" && payload.user_avatar_mode === store.state.config?.user_avatar_mode) {
       app?.userAvatar?.refresh?.(true);
+    } else {
+      app?.refreshState?.({ silent: true, full: false });
     }
     return;
   }
@@ -524,17 +534,11 @@ export function routeSseEventToApp(app, store, msg) {
   }
 
   if (type === "album_updated") {
-    if (Array.isArray(payload.entries)) {
+    if (store.state.scope === "group" || !store.accepts(payload)) return;
+    if (payload.action === "deleted" || payload.deleted_id) {
+      store.removeAlbumEntry(payload.deleted_id || payload.entry_id);
+    } else if (Array.isArray(payload.entries)) {
       store.setAlbumEntries(payload.entries, "album_updated");
-    } else if (payload.action === "deleted" || payload.deleted_id) {
-      const delId = payload.deleted_id || payload.entry_id;
-      if (delId) {
-        const prev = store.state.album_entries || [];
-        store.setAlbumEntries(
-          prev.filter((e) => e.entry_id !== delId),
-          "album_updated"
-        );
-      }
     } else if (payload.entry && payload.entry.entry_id) {
       const prev = store.state.album_entries || [];
       const filtered = prev.filter((e) => e.entry_id !== payload.entry.entry_id);
@@ -643,38 +647,42 @@ export function routeSseEventToApp(app, store, msg) {
     return;
   }
 
-  if (type === "memory_added") {
-    const mem = payload.memory || (payload.memory_id ? payload : null);
-    if (mem && mem.memory_id) {
-      const prev = store.state.place_memories || [];
-      if (!prev.some((m) => m.memory_id === mem.memory_id)) {
-        store.set({ place_memories: [mem, ...prev] }, "memory_added");
-      }
-    }
-    return;
-  }
-
-  if (type === "memory_deleted") {
-    const delId = payload.memory_id || payload.deleted_id;
-    if (delId) {
-      const prev = store.state.place_memories || [];
-      store.set(
-        { place_memories: prev.filter((m) => m.memory_id !== delId) },
-        "memory_deleted"
-      );
+  if (type === "memory_added" || type === "memory_deleted") {
+    const item = payload.memory || payload;
+    if (store.state.scope === "group" || !item ||
+        [item, payload].some(row => row.world_id && row.world_id !== store.target?.world_id ||
+          row.role_id && row.role_id !== store.target?.role_id)) return;
+    const row = item.deleted_id ? { ...item, memory_id: item.deleted_id } : item;
+    if (!memoryKey(row) || (type === "memory_added" && !row.content && !row.text && !row.summary)) {
+      // Private notices identify a change, they do not carry the journal entry.
+      void app?.refreshState?.({ silent: true });
+    } else {
+      const record = row.text && !row.content ? { ...row, content: row.text } : row;
+      applyMemoryChange(store, record, type === "memory_deleted");
     }
     return;
   }
 
   if (type === "user_device_update") {
     if (store.state.scope === "group") return;
-    store.applyLivePatch(payload, "user_device_update");
+    if (payload.sync_required || !payload.user_live_context && !payload.user_home) {
+      store.clearDeviceLocation?.();
+      if (app) {
+        app._deviceGeneration = (app._deviceGeneration || 0) + 1;
+        clearTimeout(app._deviceRefreshTimer);
+        const target = store.target;
+        app._deviceRefreshTimer = setTimeout(() => {
+          if (target === store.target) app.refreshState?.({ silent: true });
+        }, 40);
+      }
+    } else store.applyLivePatch(payload, "user_device_update");
     return;
   }
 
   if (type === "spatial_activity") {
     if (store.state.scope === "group") return;
-    store.applyLivePatch(payload, "spatial_activity");
+    if ("spatial_activity" in payload) store.applyLivePatch(payload, "spatial_activity");
+    app?.refreshState?.({ silent: true });
     return;
   }
 
@@ -723,6 +731,8 @@ export class DashboardEventPoller {
     onEvent,
     isFastMode = () => false,
     isPaused = () => false,
+    onBootIdChanged = null,
+    onSyncRequired = onBootIdChanged,
     fastMs = FAST_POLL_INTERVAL_MS,
     idleMs = IDLE_POLL_INTERVAL_MS,
   } = {}) {
@@ -734,8 +744,8 @@ export class DashboardEventPoller {
     this._idleMs = Math.max(this._fastMs, Number(idleMs) || IDLE_POLL_INTERVAL_MS);
     this._sinceSeq = 0;
     this._serverBootId = "";
-    this._onBootIdChanged = typeof arguments[0]?.onBootIdChanged === "function" ? arguments[0].onBootIdChanged : null;
-    this._initialized = false;
+    this._onSyncRequired = onSyncRequired;
+    this._generation = 0;
     this._running = false;
     this._inflight = false;
     this._timer = null;
@@ -745,6 +755,21 @@ export class DashboardEventPoller {
 
   get lastSeq() {
     return this._sinceSeq;
+  }
+
+  get healthy() {
+    return this._running && !this._failCount;
+  }
+
+  resetCursorForBoot(bootId, since = 0) {
+    this._generation++;
+    this._serverBootId = String(bootId || "");
+    this._sinceSeq = Number(since) || 0;
+  }
+
+  advanceCursor(value) {
+    const seq = Number(value);
+    if (Number.isSafeInteger(seq) && seq > this._sinceSeq) this._sinceSeq = seq;
   }
 
   start() {
@@ -767,6 +792,7 @@ export class DashboardEventPoller {
   }
 
   stop() {
+    this._generation++;
     this._running = false;
     this._clearTimer();
     if (typeof document !== "undefined" && this._boundVis) {
@@ -799,181 +825,339 @@ export class DashboardEventPoller {
     this._timer?.unref?.();
   }
 
-  async pollOnce() {
-    if (!this._running) return { skipped: true };
-    const hidden = typeof document !== "undefined" && Boolean(document.hidden);
-    if (hidden || this._isPaused() || this._inflight) {
+  async pollOnce({ catchUp = false } = {}) {
+    if ((!this._running || this._isPaused() || globalThis.document?.hidden) && !catchUp) {
       this._schedule(this._idleMs);
       return { skipped: true };
     }
-    this._inflight = true;
+    if (this._inflight) return this._inflight;
+    this._inflight = this._readPages(this._generation, catchUp);
     try {
-      const res = await this._pollFn({ since_seq: this._sinceSeq, limit: 48 });
-      this._failCount = 0;
-      const incomingBoot = String(res?.server_boot_id || "").trim();
-      if (res?.seq_reset === true) {
-        this._sinceSeq = 0;
-        this._onBootIdChanged?.(incomingBoot || "seq_reset");
-      } else if (incomingBoot) {
-        if (!this._serverBootId) this._serverBootId = incomingBoot;
-        else if (this._serverBootId !== incomingBoot) {
-          this._serverBootId = incomingBoot;
-          this._sinceSeq = 0;
-          this._onBootIdChanged?.(incomingBoot);
-        }
-      }
-      const latest = Number(res?.latest_seq);
-      const events = Array.isArray(res?.events) ? res.events : [];
-      if (!this._initialized) {
-        this._initialized = true;
-        // 首次握手直接对齐服务端最新序列号，仅重放待处理提案类关键事件，避免重复弹出历史 Toast
-        for (const ev of events) {
-          const s = Number(ev?.seq || 0);
-          if (s > this._sinceSeq) this._sinceSeq = s;
-          if (
-            ev?.type === "room_proposal_created" ||
-            ev?.type === "town_proposal_created" ||
-            ev?.type === "cocreate_proposal_created"
-          ) {
-            this._onEvent?.({ type: ev.type, data: ev.data ?? {}, seq: s });
-          }
-        }
-        if (Number.isFinite(latest) && latest > this._sinceSeq) this._sinceSeq = latest;
-      } else {
-        for (const ev of events) {
-          const s = Number(ev?.seq || 0);
-          if (s <= this._sinceSeq) continue;
-          this._sinceSeq = s;
-          if (ev?.type) this._onEvent?.({ type: ev.type, data: ev.data ?? {}, seq: s });
-        }
-        if (Number.isFinite(latest) && latest > this._sinceSeq) this._sinceSeq = latest;
-      }
-      return { ok: true, count: events.length, latest_seq: this._sinceSeq };
-    } catch (_) {
-      this._failCount += 1;
-      return { ok: false };
+      return await this._inflight;
     } finally {
-      this._inflight = false;
+      this._inflight = null;
       this._schedule();
     }
   }
+
+  async _readPages(generation, catchUp) {
+    let count = 0;
+    try {
+      // A bounded burst drains the ring without starving input under continuous updates.
+      for (let page = 0; page < 4; page++) {
+        const since = this._sinceSeq;
+        const res = await this._pollFn({ since_seq: since, limit: 48, server_boot_id: this._serverBootId });
+        if (generation !== this._generation || (!catchUp && this._isPaused())) return { skipped: true };
+        const boot = String(res?.server_boot_id || "");
+        if (res?.sync_required || res?.seq_reset || (boot && this._serverBootId && this._serverBootId !== boot)) {
+          await this._onSyncRequired?.(boot);
+          return { sync_required: true };
+        }
+        if (!Array.isArray(res?.events)) throw new Error("事件列表不完整。");
+        if (boot) this._serverBootId = boot;
+        for (const ev of res.events) {
+          if (generation !== this._generation) return { skipped: true };
+          const seq = Number(ev?.seq);
+          if (!Number.isSafeInteger(seq) || !ev.type) throw new Error("事件格式不完整。");
+          if (seq <= this._sinceSeq) continue;
+          this._onEvent?.({ type: ev.type, data: ev.data ?? {}, seq });
+          this.advanceCursor(seq);
+          count++;
+        }
+        // Invisible events can advance next_seq. head_seq may include unread pages.
+        this.advanceCursor(res.next_seq ?? (!res.has_more ? res.latest_seq : undefined));
+        this._failCount = 0;
+        if (!res.has_more) return { ok: true, count, latest_seq: this._sinceSeq };
+        if (this._sinceSeq <= since) throw new Error("未能继续读取事件。");
+      }
+      return { ok: true, count, has_more: true, latest_seq: this._sinceSeq };
+    } catch (_) {
+      this._failCount++;
+      return { ok: false };
+    }
+  }
+
 }
 
-/**
- * 统一挂载独立端 WebSocket/SSE 与 Dashboard 沙盒（优先直连本机 `:18768` SSE → 回退 1.5s 自适应轮询）。
- */
-export function setupAdaptiveRealtimeSync(app, store, apiClient) {
-  const isDashboard = Boolean(apiClient?.isDashboardHost);
-
-  const sseClient = new SseSyncClient({
-    enabled: !isDashboard,
-    urlProvider: () =>
-      buildSseUrl(
-        typeof window !== "undefined" ? window.location?.href : "",
-        store.state.scope,
-        apiClient.directLoopbackBase || "",
-        { isDashboardHost: isDashboard }
-      ),
-    onStatusChange: (connected) => store.set({ sseConnected: Boolean(connected) }, "sse_status"),
-    onAuthProbe: () => apiClient?.probeAuthPing?.(),
-    isAuthBlocked: () => Boolean(apiClient?.isAuthCircuitOpen),
-    onBootIdChanged: (bootId) => {
-      if (bootId) apiClient?.observeServerBootId?.(bootId);
-      app?.refreshState?.({ silent: true });
-    },
-    onEvent: (msg) => routeSseEventToApp(app, store, msg),
-  });
-  app.sseClient = sseClient;
-
-  if (typeof apiClient?.onAuthRefreshed === "function") {
-    apiClient.onAuthRefreshed(() => {
-      if (!isDashboard && !apiClient.isWsConnected) {
-        sseClient.reconnectNow();
-      }
-      app?.refreshState?.({ silent: true });
+// A Dashboard and its loopback service may belong to different sessions.
+async function verifiedLoopback(store, apiClient, target) {
+  const scope = store.state.client_scope;
+  if (target.scope !== "private" || !scope || store.state.renderTier === "text") return "";
+  let base = apiClient.directLoopbackBase;
+  if (!base) {
+    const { probeDirectLoopbackBase } = await import("./map-tile-transport.js?v=1.1.0");
+    base = await probeDirectLoopbackBase({
+      standalonePort: store.state.standalone_port ?? store.state.config?.standalone_port,
+      standaloneEnabled: (store.state.standalone_enabled ?? store.state.config?.standalone_enabled) !== false,
     });
   }
+  if (store.target !== target || !base || apiClient.isAuthCircuitOpen) return "";
+  const url = new URL("/api/auth/ping", base);
+  url.searchParams.set("scope", target.scope);
+  url.searchParams.set("role_id", target.role_id);
+  const response = await fetch(url, { cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(3000) });
+  if (!response.ok) return "";
+  const { data } = await response.json();
+  return data?.authenticated === true && data.client_scope === scope ? base : "";
+}
 
-  const poller = new DashboardEventPoller({
-    pollFn: (params) => apiClient.pollEvents({ ...params, scope: store.state.scope }),
-    onEvent: (msg) => routeSseEventToApp(app, store, msg),
-    onBootIdChanged: (bootId) => {
-      if (bootId) apiClient?.observeServerBootId?.(bootId);
-      app?.refreshState?.({ silent: true });
-    },
-    isFastMode: () =>
-      store.state.activeView === "indoor" ||
-      Boolean(app.indoorStudio?.isActive?.()) ||
-      Boolean(app.townStudio?.isOpen?.()) ||
-      Boolean(app.cocreateStudio?.isOpen),
-    isPaused: () => Boolean(app.sseClient?.connected || apiClient.isWsConnected || apiClient?.isAuthCircuitOpen),
-  });
-  app.dashboardEventPoller = poller;
-
-  if (typeof apiClient?.onServerBootIdChanged === "function") {
-    apiClient.onServerBootIdChanged((newBootId) => {
-      sseClient.resetCursorForBoot(newBootId);
-      poller._sinceSeq = 0;
-      poller._serverBootId = String(newBootId || "").trim();
-      app?.refreshState?.({ silent: true });
-    });
+function setupTarget(app, store, apiClient, target) {
+  const dashboard = apiClient.isDashboardHost;
+  let retired = false, direct = "", boot = store.state.server_boot_id || "";
+  let retryTimer = null, failureCount = 0;
+  let cursor = Number(store.state.latest_sse_seq || 0), needsFull = false, read = null;
+  const active = () => !retired && store.target === target && !app._sessionPaused && !apiClient.isAuthCircuitOpen;
+  const online = () => globalThis.navigator?.onLine !== false;
+  const queued = [], seen = new Set();
+  function advance(seq) {
+    if (!Number.isSafeInteger(seq) || seq <= cursor) return;
+    cursor = seq;
+    poller.advanceCursor(seq);
+    sseClient.advanceCursor(seq);
   }
 
-  if (app && !app._lifecycleTeardownBound && typeof window !== "undefined") {
-    app._lifecycleTeardownBound = true;
-    app.destroy = () => {
-      if (app._pollTimer) { clearInterval(app._pollTimer); app._pollTimer = null; }
-      sseClient.disconnect?.();
-      poller.stop?.();
-      apiClient?.disconnectWs?.();
-      app.mapEngine?.destroy?.();
-      app.mobileUx?.mapHud?.destroy?.();
-      app.mobileMapHud?.destroy?.();
-      app.vnStage?.destroy?.();
-      app.customCanvas?.destroy?.();
-      app.indoorRenderer?.dispose?.();
-      app.ecosystemBridge?.unmount?.();
-    };
-    window.addEventListener("pagehide", app.destroy);
-    window.addEventListener("beforeunload", app.destroy);
-  }
-
-  if (!isDashboard) {
-    if (typeof apiClient?.onWsEvent === "function") {
-      apiClient.onWsEvent((msg) => {
-        if (msg?.type !== "ws_status") return;
-        if (msg.data?.connected) sseClient.pauseForWs();
-        else sseClient.resumeAfterWs();
-      });
-    }
-    if (apiClient?.isWsConnected) sseClient.pauseForWs();
-    else sseClient.connect();
-    return { sseClient, poller };
-  }
-
-  // Dashboard 沙盒：优先 600ms 静默探测本机 `:18768` 直连 SSE，不可达时启用 1.5s 自适应 `/page/events/poll`
-  const tryConnectDirectSse = (directBase) => {
-    if (!directBase) return false;
-    apiClient.setDirectLoopbackBase(directBase);
-    sseClient._enabled = true;
-    return sseClient.connect();
+  const receive = message => {
+    if (active()) routeSseEventToApp(app, store, message);
   };
-
-  if (apiClient.directLoopbackBase) {
-    tryConnectDirectSse(apiClient.directLoopbackBase);
-  } else {
-    const port = Number(store.state.standalone_port ?? store.state.config?.standalone_port) || 18768;
-    const enabled = (store.state.standalone_enabled ?? store.state.config?.standalone_enabled) !== false;
-    import("./map-tile-transport.js?v=1.1.0")
-      .then(({ probeDirectLoopbackBase }) =>
-        probeDirectLoopbackBase({ standalonePort: port, standaloneEnabled: enabled })
-      )
-      .then((directBase) => {
-        if (!tryConnectDirectSse(directBase)) poller.start();
-      })
-      .catch(() => poller.start());
+  const poller = app.dashboardEventPoller = new DashboardEventPoller({
+    pollFn: params => apiClient.pollEvents({ ...params, ...target }),
+    onEvent: msg => receive({ ...msg, replay: true }),
+    onSyncRequired: () => { needsFull = true; if (!read) return recover(true); },
+    isFastMode: () => store.state.activeView === "indoor" || app.indoorStudio?.isActive?.() ||
+      app.townStudio?.isOpen?.() || !!app.cocreateStudio?.isOpen,
+    isPaused: () => !active() || !online() || !!read || sseClient.connected || apiClient.isWsConnected,
+  });
+  function handshake(data) {
+    if (!active()) return;
+    if (data?.server_boot_id && boot && data.server_boot_id !== boot) return recover(true);
+    if (!data?.replayed && data?.latest_seq > cursor) return recover(false);
   }
-  // 同时预热兜底轮询（直连 SSE 连通后 isPaused 会自动静默跳过网络请求）
-  poller.start();
-  return { sseClient, poller };
+  const sseClient = app.sseClient = new SseSyncClient({
+    enabled: !dashboard,
+    urlProvider: () => {
+      const url = dashboard ? buildSseUrl("", target.scope, direct) : apiClient.getSseStreamUrl();
+      if (!url) return "";
+      const params = new URLSearchParams();
+      for (const key of ["role_id", "world_id"]) if (target[key]) params.set(key, target[key]);
+      return url + "&" + params;
+    },
+    onStatusChange: connected => {
+      if (!active()) return;
+      store.set({ sseConnected: connected }, "sse_status");
+      if (!connected && dashboard) poller.nudge();
+    },
+    onAuthProbe: () => !dashboard && active() && apiClient.probeAuthPing(),
+    isAuthBlocked: () => !active(),
+    onHandshake: handshake,
+    onBootIdChanged: () => recover(true),
+    onEvent: receive,
+  });
+  poller.resetCursorForBoot(boot, cursor);
+  sseClient.resetCursorForBoot(boot);
+  sseClient.advanceCursor(cursor);
+
+  function recover(full = false) {
+    needsFull ||= full;
+    if (!active() || !online() || read) return read;
+    clearTimeout(retryTimer);
+    read = Promise.resolve().then(async () => {
+      if (!active()) return;
+      if (!boot || (!needsFull && !(await poller.pollOnce({ catchUp: true })).ok)) needsFull = true;
+      if (active() && needsFull) {
+        needsFull = false;
+        if (!await app.refreshState({ silent: true })) needsFull = true;
+      }
+      if (active()) app._showSyncStatus(needsFull);
+    }).finally(() => {
+      read = null;
+      if (!active()) return;
+      if (needsFull && online()) {
+        const delay = Math.min(30000, 1500 * 2 ** Math.min(failureCount++, 5));
+        retryTimer = setTimeout(() => recover(true), delay);
+      } else {
+        failureCount = 0;
+        advance(poller.lastSeq);
+      }
+      for (const msg of queued.splice(0)) receive(msg);
+    });
+    return read;
+  }
+
+  app._acceptMapEvent = msg => {
+    if (!active()) return false;
+    const { type, data } = msg;
+    if (type === "sync_required" || type === "resync_required") {
+      void recover(true);
+      return false;
+    }
+    if (read && !msg.replay) {
+      if (queued.length < 128) queued.push(msg);
+      else needsFull = true;
+      return false;
+    }
+    const seq = Number(msg.seq || data?.seq), id = msg.event_id || data?.event_id;
+    if (seq && seq <= cursor) return false;
+    advance(seq);
+    if (id) {
+      if (seen.has(id)) return false;
+      seen.add(id);
+      if (seen.size > 256) seen.delete(seen.values().next().value);
+    }
+    return true;
+  };
+  const off = apiClient.onWsEvent(msg => {
+    if (!active() || msg.type !== "ws_status") return;
+    if (msg.data?.connected) {
+      sseClient.pauseForWs();
+      handshake(msg.data);
+    } else {
+      sseClient.resumeAfterWs();
+      if (msg.data?.code === 1013) void recover(true);
+    }
+  });
+  apiClient.setScope(target.scope);
+  if (dashboard) {
+    poller.start();
+    Promise.resolve().then(() => verifiedLoopback(store, apiClient, target)).then(base => {
+      if (!base || !active()) return;
+      direct = base;
+      sseClient._enabled = true;
+      sseClient.connect();
+    }).catch(() => { /* The authorized bridge stays active. */ });
+  } else {
+    apiClient.connectWs(target);
+    sseClient.connect();
+  }
+  return {
+    recover,
+    adopt(snapshot) {
+      if (snapshot.server_boot_id && boot && boot !== snapshot.server_boot_id) return app._switchMapTarget();
+      boot ||= snapshot.server_boot_id || "";
+      advance(Number(snapshot.latest_sse_seq));
+    },
+    close() {
+      retired = true;
+      clearTimeout(retryTimer);
+      off();
+      sseClient.disconnect();
+      poller.stop();
+      apiClient?.disconnectWs?.();
+      queued.length = 0;
+      seen.clear();
+    },
+  };
+}
+
+/** One owner for transport callbacks, account revalidation and history restoration. */
+export function setupAdaptiveRealtimeSync(app, store, apiClient) {
+  let session, destroyed = false, parked = false, validating = null;
+  let lastUpdate = store.target.world_id ? Date.now() : 0;
+  const button = document.getElementById("mc-sync-note");
+  const root = document.documentElement;
+  app._showSyncStatus = pending => {
+    if (!pending && !app._sessionPaused && store.target.world_id) lastUpdate = Date.now();
+    if (!button) return;
+    button.hidden = !pending || apiClient.isAuthCircuitOpen;
+    if (!button.hidden) {
+      const time = lastUpdate && !app._sessionPaused ? new Date(lastUpdate).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+      button.textContent = time ? `上次更新 ${time} · 重新连接` : "暂未连上地图 · 点此重试";
+      button.title = button.textContent;
+    }
+  };
+  app._switchMapTarget = () => {
+    session?.close();
+    session = null;
+    app._acceptMapEvent = () => false;
+    if (!destroyed && !app._sessionPaused && !apiClient.isAuthCircuitOpen && store.target.world_id) {
+      session = setupTarget(app, store, apiClient, store.target);
+      app._showSyncStatus(false);
+    }
+  };
+  app._adoptSnapshot = snap => {
+    session?.adopt(snap);
+    app._showSyncStatus(false);
+  };
+  const suspend = () => {
+    app._sessionPaused = true;
+    app._refreshing = null;
+    validating = null;
+    apiClient.invalidateSession();
+    app._switchMapTarget();
+    root.dataset.revalidating = "true";
+    if (!parked) for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
+    app._showSyncStatus(false);
+  };
+  const validate = () => {
+    if (parked || destroyed || apiClient.isAuthCircuitOpen) return;
+    suspend();
+    if (globalThis.navigator?.onLine === false) {
+      app._showSyncStatus(true);
+      return;
+    }
+    const record = validating = {};
+    void app.refreshState({ silent: true, revalidate: true }).then(data => {
+      if (validating !== record) return;
+      validating = null;
+      if (!data) {
+        app._showSyncStatus(true);
+        return;
+      }
+      app._sessionPaused = false;
+      delete root.dataset.revalidating;
+      app._switchMapTarget();
+    });
+  };
+  const online = () => {
+    if (destroyed || apiClient.isAuthCircuitOpen || validating || parked) return;
+    if (app._sessionPaused) return validate();
+    if (session) return session.recover();
+    return app.refreshState({ silent: true });
+  };
+  const offline = () => app._showSyncStatus(true);
+  const pagehide = event => {
+    if (!event.persisted) return app.destroy();
+    parked = true;
+    suspend();
+  };
+  const pageshow = event => {
+    if (!event.persisted || !parked) return;
+    parked = false;
+    validate();
+  };
+  const offAuth = apiClient.onAuthRefreshed(validate);
+  const offBlocked = apiClient.onAuthBlocked(suspend);
+  apiClient.bindSessionSignals();
+  app._validateMapSession = validate;
+  button?.addEventListener("click", online);
+  window.addEventListener("online", online);
+  window.addEventListener("offline", offline);
+  window.addEventListener("pagehide", pagehide);
+  window.addEventListener("pageshow", pageshow);
+  app.destroy = () => {
+    if (destroyed) return;
+    destroyed = true;
+    suspend();
+    if (app._pollTimer) { clearInterval(app._pollTimer); app._pollTimer = null; }
+    button?.removeEventListener("click", online);
+    window.removeEventListener("online", online);
+    window.removeEventListener("offline", offline);
+    window.removeEventListener("pagehide", pagehide);
+    window.removeEventListener("pageshow", pageshow);
+    offAuth();
+    offBlocked();
+    app._offWs?.();
+    if (typeof app._offContext === "function") app._offContext();
+    apiClient._unbindSessionSignals?.();
+    app.artJobTracker?.destroy?.();
+    app.mapEngine?.destroy?.();
+    app.mobileUx?.mapHud?.destroy?.();
+    app.mobileMapHud?.destroy?.();
+    app.vnStage?.destroy?.();
+    app.customCanvas?.destroy?.();
+    app.indoorRenderer?.dispose?.();
+    app.ecosystemBridge?.unmount?.();
+  };
+  app._switchMapTarget();
+  if (apiClient.isAuthCircuitOpen) suspend();
+  else if (globalThis.navigator?.onLine === false) offline();
 }

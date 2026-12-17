@@ -79,6 +79,9 @@ class CachedSnapshot:
     room_id: str = ""
     place_id: str = ""
     source: str = "live_webgl"
+    owner_id: str = ""
+    layout_rev: int = 0
+    world_revision: int = 0
 
 
 class VisionSnapshotCache:
@@ -141,6 +144,9 @@ class VisionSnapshotCache:
         room_id: str = "",
         place_id: str = "",
         source: str = "live_webgl",
+        owner_id: str = "",
+        layout_rev: int = 0,
+        world_revision: int = 0,
         ttl_seconds: float | None = None,
     ) -> dict[str, Any]:
         payload = raw_bytes
@@ -169,8 +175,9 @@ class VisionSnapshotCache:
             expires_at=now + eff_ttl,
             width=w,
             height=h,
-            room_id=str(room_id or "")[:48],
-            place_id=str(place_id or "")[:64],
+            room_id=str(room_id or ""),
+            place_id=str(place_id or ""),
+            owner_id=owner_id, layout_rev=layout_rev, world_revision=world_revision,
             source=str(source or "live_webgl")[:32],
         )
         with self._lock:
@@ -277,9 +284,13 @@ def _encode_jpeg_bounded(img: Image.Image, max_bytes: int = MAX_RENDERED_JPEG_BY
         data = buf.getvalue()
         if len(data) <= max_bytes:
             return data
-    buf = io.BytesIO()
-    rgb.save(buf, format="JPEG", quality=45, optimize=False)
-    return buf.getvalue()
+    while rgb.width > 1 or rgb.height > 1:
+        rgb = rgb.resize((max(1, rgb.width * 3 // 4), max(1, rgb.height * 3 // 4)), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=60, optimize=False)
+        if buf.tell() <= max_bytes:
+            return buf.getvalue()
+    raise ValueError("画面无法压缩到允许的大小。")
 
 
 # ------------------------------------ Tier-B Fast Room & Voxel Renderer
@@ -445,9 +456,15 @@ def render_room_snapshot_jpeg(
     pad_x, pad_top, pad_bot = 26, header_h + 16, 28
     avail_w = w - pad_x * 2
     avail_h = h - pad_top - pad_bot
-    scale = min(avail_w / DEFAULT_VIEWBOX_W, avail_h / DEFAULT_VIEWBOX_H)
-    ox = pad_x + (avail_w - DEFAULT_VIEWBOX_W * scale) * 0.5
-    oy = pad_top + (avail_h - DEFAULT_VIEWBOX_H * scale) * 0.5
+    try:
+        vx, vy, vw, vh = map(float, space.viewbox.split())
+        if min(vw, vh) <= 0 or not all(math.isfinite(v) for v in (vx, vy, vw, vh)):
+            raise ValueError
+    except (ValueError, AttributeError):
+        vx, vy, vw, vh = 0.0, 0.0, DEFAULT_VIEWBOX_W, DEFAULT_VIEWBOX_H
+    scale = min(avail_w / vw, avail_h / vh)
+    ox = pad_x + (avail_w - vw * scale) * 0.5 - vx * scale
+    oy = pad_top + (avail_h - vh * scale) * 0.5 - vy * scale
 
     # Active floor rooms (show all rooms on active room's floor)
     target_floor_id = active_room.floor_id if active_room is not None else "F1"

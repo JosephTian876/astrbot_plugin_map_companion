@@ -25,9 +25,10 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
-from .world_models import IndoorSpace, RoomSpec, utc_now_iso
+from .world_models import IndoorSpace, RoomSpec
 
 SPATIAL_SOURCES: frozenset[str] = frozenset({"together", "game", "live", "reality"})
 SPATIAL_PHASES: frozenset[str] = frozenset({"start", "update", "end"})
@@ -185,13 +186,20 @@ def normalize_presence_interaction(event: Mapping[str, Any] | None) -> SpatialIn
     source = _clean_str(event.get("source") or event.get("extension"), 16).lower()
     if source not in SPATIAL_SOURCES:
         return None
-    raw_phase = _clean_str(
-        event.get("phase") or event.get("state") or event.get("action") or "start",
-        16,
-    ).lower()
-    phase = _PHASE_ALIASES.get(raw_phase, "update" if raw_phase else "start")
+    if event.get("group_id") or any(event.get(k, "private") != "private" for k in ("scope", "scope_kind")):
+        return None
+    active = event.get("active")
+    if "active" in event and type(active) is not bool:
+        return None
+    raw_phase = event.get("phase") or event.get("state") or event.get("action")
+    phase = _PHASE_ALIASES.get(str(raw_phase or ("end" if active is False else "start")).strip().lower())
+    if not phase or (active is not None and active == (phase == "end")):
+        return None
+    session = str(event.get("session_id") or event.get("match_id") or "").strip()
+    if len(session) > 160 or any(len(str(event.get(k) or "")) > 120 for k in ("role_id", "user_id")):
+        return None
     activity = _clean_str(
-        event.get("activity") or event.get("kind") or event.get("game") or event.get("activity_type") or "",
+        event.get("activity") or event.get("game_type") or event.get("kind") or event.get("game") or event.get("activity_type") or "",
         32,
     ).lower()
     return SpatialInteraction(
@@ -200,12 +208,13 @@ def normalize_presence_interaction(event: Mapping[str, Any] | None) -> SpatialIn
         activity=activity,
         role_id=_clean_str(event.get("role_id"), 128),
         user_id=_clean_str(event.get("user_id"), 128),
-        session_id=_clean_str(event.get("session_id") or event.get("match_id"), 96),
+        session_id=session,
         mood=_mapping(event.get("mood")),
         result=_mapping(event.get("result")),
         location=_mapping(event.get("location")),
         weather=_mapping(event.get("weather")),
-        occurred_at=_clean_str(event.get("occurred_at") or event.get("at"), 40) or utc_now_iso(),
+        occurred_at=str(event.get("occurred_at") or event.get("observed_at") or event.get("at") or "").strip()
+        or datetime.now(timezone.utc).isoformat(),
     )
 
 
@@ -364,7 +373,7 @@ def build_spatial_activity(
         "room_name": room_name,
         "anchor_furniture": anchor,
         "furniture_label": furniture_label,
-        "lighting": dict(profile.lighting),
+        "lighting": dict(profile.lighting) if room and interaction.is_active else {},
         "chip_label": chip,
         "weather_delta_label": delta_label,
         "weather_care": dict(weather_care) if weather_care else None,
@@ -390,7 +399,6 @@ def build_match_capsule(interaction: SpatialInteraction) -> tuple[str, str, dict
     meta = {
         "source": "game",
         "activity": interaction.activity,
-        "session_id": interaction.session_id,
         "outcome": outcome,
         "moves": int(moves) if moves is not None else None,
     }

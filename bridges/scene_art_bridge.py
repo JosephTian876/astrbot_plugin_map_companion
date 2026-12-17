@@ -8,7 +8,6 @@ Clean backward-compatible facade composing cohesive submodules under
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 from collections.abc import Callable
 from typing import Any
@@ -35,7 +34,6 @@ from .scene_art.common import (  # noqa: F401
     MAX_REFERENCE_IMAGES,
     SCENE_ASPECT_RATIO_DIMENSIONS,
     SCENE_PROMPT_LLM_TIMEOUT_S,
-    SUPPORTED_NAI_MODELS,
     SUPPORTED_PROMPT_MODES,
     SUPPORTED_SCENE_ASPECT_RATIOS,
     _ASCII_LETTER_RE,
@@ -44,7 +42,6 @@ from .scene_art.common import (  # noqa: F401
     _IMAGE_EXTS,
     _INLINE_PREVIEW_CACHE,
     _MARKER_NAME_RE,
-    _NSFW_TAG_RE,
     _SAFE_KEY_RE,
     _TERRAIN_PROMPT_HINTS,
     _UNSAFE_MARKUP_RE,
@@ -79,8 +76,6 @@ from .scene_art.common import (  # noqa: F401
 from .scene_art.generation import SceneArtGenerationMixin
 from .scene_art.media_jobs import SceneArtMediaJobsMixin
 from .scene_art.providers import SceneArtProvidersMixin
-
-logger = logging.getLogger(__name__)
 
 
 class SceneArtBridge(SceneArtProvidersMixin, SceneArtBackendsMixin, SceneArtGenerationMixin, SceneArtMediaJobsMixin):
@@ -117,7 +112,6 @@ class SceneArtBridge(SceneArtProvidersMixin, SceneArtBackendsMixin, SceneArtGene
         self._art_job_keys: dict[str, str] = {}
         self._inflight_scene_art_by_role: dict[str, str] = {}
         self._auto_scene_art_pending_roles: set[str] = set()
-        self._last_backend_meta: dict[str, Any] = {}
         self.art_review_gate = ArtVisionReviewGate(
             config_getter=lambda: self.service.config,
             astrbot_context_getter=self._effective_astrbot_context,

@@ -185,11 +185,13 @@ async def _run_offline_pack_dem_e2e(tmp_path: Path):
         assert "world-terrain-dem" in style_http["sources"]
         assert style_http["sources"]["world-terrain-dem"]["type"] == "raster-dem"
         assert style_http["sources"]["world-terrain-dem"]["encoding"] == "terrarium"
-        assert style_http["sources"]["world-terrain-dem"]["tiles"] == ["/api/offline/dem/{z}/{x}/{y}"]
+        dem_version = mgr._dem_version(installed)
+        assert dem_version
+        assert style_http["sources"]["world-terrain-dem"]["tiles"] == ["/api/offline/dem/{z}/{x}/{y}?v=" + dem_version]
         assert style_http["sources"]["world-terrain-dem"]["maxzoom"] <= OFFLINE_DEM_MAX_ZOOM
 
         style_bridge = mgr.build_offline_maplibre_style(tile_base_url="mcbridge://local")
-        assert style_bridge["sources"]["world-terrain-dem"]["tiles"] == ["mcbridge://offline-dem/{z}/{x}/{y}"]
+        assert style_bridge["sources"]["world-terrain-dem"]["tiles"] == ["mcbridge://offline-dem/{z}/{x}/{y}?v=" + dem_version]
 
         # RoutingEngine offline pack cached-route lookup works with NO SQLite DB & NO network!
         offline_router = RoutingEngine(enable_online_routing=False, storage=None)
@@ -208,6 +210,12 @@ async def _run_offline_pack_dem_e2e(tmp_path: Path):
         ws = MapWebServer(svc, host="127.0.0.1", port=0)
         app = ws._build_app()
         async with TestClient(TestServer(app)) as client:
+            stale = await client.get("/api/offline/dem/0/0/0?v=old")
+            assert stale.status == 204 and "no-store" in stale.headers["Cache-Control"]
+            stale_b64 = await client.get("/api/offline/dem-b64/0/0/0?v=old")
+            assert (await stale_b64.json())["data"]["empty"]
+            current = await client.get("/api/offline/dem/0/0/0?v=" + dem_version)
+            assert current.status == 200
             r_bin = await client.get("/api/offline/dem/0/0/0")
             assert r_bin.status == 200
             assert r_bin.headers.get("Content-Type", "").startswith("image/png")

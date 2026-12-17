@@ -8,19 +8,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..living_routine import extract_structured_life_signals, synthesize_autonomous_daily_itinerary
-from ..presence_fsm import deduplicate_schedule_items
+from ..host_calendar import CalendarBatch, commit_calendar, resolve_entries
+from ..place_requests import PlaceRequest
 from ..sleep_sync import (
     extract_active_episode_lock,
     has_authoritative_companion_agenda,
     has_authoritative_host_living_state,
     is_within_unscheduled_daytime_gap,
-    map_schedule_item_to_place,
 )
 from ..weather_service import get_local_time_info
 from ..world_models import new_id, utc_now_iso
@@ -33,10 +34,10 @@ class PresenceItineraryMixin(MapServiceBase):
     # ---------------------------------------- Schedule & Autonomous Itinerary Support
     def _enrich_itinerary_legs(self, world_id: str, legs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         places = {p.place_id: p for p in self.storage.list_places(world_id)}
-        room_names: dict[str, str] = {}
+        room_names: dict[tuple[str, str], str] = {}
         for sp in self.storage.list_indoor_spaces(world_id):
             for rm in sp.rooms:
-                room_names[rm.room_id] = rm.name
+                room_names[(sp.place_id, rm.room_id)] = rm.name
         enriched: list[dict[str, Any]] = []
         for leg in legs:
             p = places.get(leg["place_id"])
@@ -46,7 +47,7 @@ class PresenceItineraryMixin(MapServiceBase):
                     "place_name": p.name if p else leg["place_id"],
                     "place_city": p.city if p else "",
                     "place_kind": p.kind if p else "landmark",
-                    "room_name": room_names.get(leg.get("room_id") or "", ""),
+                    "room_name": room_names.get((leg["place_id"], leg.get("room_id") or ""), ""),
                 }
             )
         return enriched
@@ -56,125 +57,84 @@ class PresenceItineraryMixin(MapServiceBase):
         *,
         role_id: str | None = None,
         world_id: str | None = None,
+        now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        rid, world, presence, place = self.resolve_active_context(role_id=role_id, world_id=world_id)
+        rid, world, presence, place = self.resolve_active_context(
+            role_id=role_id, world_id=world_id, auto_advance_commute=False,
+        )
         eff_tz = self._resolve_role_display_timezone(place)
-        tz_info = get_local_time_info(eff_tz)
-        today_start_utc = (
-            tz_info["local_dt"]
-            .replace(hour=0, minute=0, second=0, microsecond=0)
-            .astimezone(timezone.utc)
-            .isoformat(timespec="seconds")
-        )
-        legs = self.storage.list_itinerary_legs(
-            world.world_id, rid, limit=48, since_iso=today_start_utc
-        )
-        if not legs:
-            legs = self.storage.list_itinerary_legs(world.world_id, rid, limit=30)
+        tz_info = get_local_time_info(eff_tz, now_utc)
+        local = tz_info["local_dt"]
+        start = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        lo, hi, end = [(start + timedelta(days=n)).astimezone(timezone.utc).isoformat(timespec="seconds")
+                       for n in range(3)]
+        with self.storage.transaction():
+            revision, count = self.storage.itinerary_revision(world.world_id, rid)
+            today = self.storage.list_itinerary_legs(world.world_id, rid, limit=200, since_iso=lo, until_iso=hi)
+            following = self.storage.list_itinerary_legs(world.world_id, rid, limit=200, since_iso=hi, until_iso=end)
+            following = [l for l in following if l["planned_depart_at"] >= hi]
+        legs = self._enrich_itinerary_legs(world.world_id, [*today, *following])
+        for leg in legs:
+            departure = self._parse_iso_utc(leg["planned_depart_at"])
+            arrival = self._parse_iso_utc(leg["planned_arrive_at"])
+            leg["departure_local"] = departure.astimezone(local.tzinfo).isoformat() if departure else ""
+            leg["arrival_local"] = arrival.astimezone(local.tzinfo).isoformat() if arrival else ""
+            leg["continuing"] = leg["planned_depart_at"] < lo
         return {
             "ok": True,
             "role_id": rid,
             "world_id": world.world_id,
+            "plan_revision": revision,
+            "cancelable_count": count,
             "current_place_id": place.place_id,
             "current_place_name": place.name,
             "presence_state": presence.state,
             "co_present": bool(presence.co_present),
             "manual_override_active": self.living_routine.is_manual_override_active(rid),
             "autonomous_itinerary_enabled": bool(self.config.get("autonomous_itinerary_enabled", True)),
-            "legs": self._enrich_itinerary_legs(world.world_id, legs),
+            "timezone": tz_info["timezone"], "local_date": local.date().isoformat(),
+            "timezone_estimated": tz_info["timezone"] != eff_tz or (
+                isinstance(local.tzinfo, timezone) and tz_info["timezone"] != "UTC"
+            ),
+            "legs": legs[:len(today)],
+            "continuing": [leg for leg in legs if leg["continuing"]],
+            "tomorrow": legs[len(today):],
         }
 
-    def commit_schedule_items(self, role_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
-        """Persist committed companion schedule blocks as executable ``itinerary_legs`` (never drops sleep/home!)."""
-        rid, world, presence, current_place = self.resolve_active_context(role_id)
-        deduped, removed = deduplicate_schedule_items(items)
-        places_list = self.storage.list_places(world.world_id)
-        indoor_spaces = self.storage.list_indoor_spaces(world.world_id)
-        proto_router = self._resolve_routine_prototype_router()
-        now = datetime.now(timezone.utc)
-        cursor = now + timedelta(minutes=2)
-        built_legs: list[dict[str, Any]] = []
-        for idx, item in enumerate(deduped, start=1):
-            raw_status = str(item.get("status") or "").strip().lower()
-            if raw_status in ("cancelled", "canceled", "deleted"):
-                continue
-            target, mapped_room_id = map_schedule_item_to_place(
-                item,
-                world,
-                places_list,
-                indoor_spaces,
-                prototype_router=proto_router,
+    def commit_schedule_items(
+        self, role_id: str, items: list[dict[str, Any]], *, calendar=None, still_current=None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile one host calendar, without replacing manual or another date's plans."""
+        rid = self.resolve_canonical_role_id(role_id)
+        owner = self.private_owner(rid)
+        active = self.storage.get_presence(rid)
+        world = self.storage.get_world(active.world_id) if active else None
+        if not world or not owner or world.role_id != rid or not isinstance(items, list):
+            return {"accepted": False, "planned_legs": 0, "reason": "calendar_target_unavailable"}
+        place = self.storage.get_place(world.world_id, active.current_place_id)
+        if not place:
+            return {"accepted": False, "planned_legs": 0, "reason": "calendar_place_unavailable"}
+        now = now_utc or datetime.now(timezone.utc)
+        try:
+            batch = CalendarBatch.parse(
+                calendar or {}, now=now, default_timezone=place.timezone or "Asia/Shanghai",
             )
-            if target is None:
-                continue
-            raw_start = str(item.get("start") or item.get("start_at") or item.get("planned_depart_at") or "").strip()
-            depart_dt = self._parse_iso_utc(raw_start) or cursor
-            raw_end = str(item.get("planned_arrive_at") or item.get("end_at") or item.get("end") or "").strip()
-            end_dt = self._parse_iso_utc(raw_end)
-            raw_dur = item.get("minutes") or item.get("dwell_minutes") or item.get("duration_minutes")
-            if raw_dur is None and end_dt is not None and end_dt > depart_dt:
-                raw_dur = int(round((end_dt - depart_dt).total_seconds() / 60.0))
-            dwell_min = max(10, min(720, int(raw_dur or 45)))
-            mode = str(item.get("transit_mode") or "walk").strip().lower() or "walk"
-            arrive_dt = end_dt or (depart_dt + timedelta(minutes=dwell_min))
-
-            # Derive accurate leg status so past-morning items are shown as completed and never re-executed
-            if raw_status in ("completed", "done", "finished"):
-                leg_status = "completed"
-            elif raw_status == "skipped":
-                leg_status = "skipped"
-            elif raw_status in ("active", "in_progress", "ongoing", "arrived"):
-                leg_status = "arrived" if target.place_id == current_place.place_id else "planned"
-            elif end_dt is not None and end_dt <= now:
-                leg_status = "completed"
-            elif depart_dt <= now < arrive_dt and target.place_id == current_place.place_id:
-                leg_status = "arrived"
-            else:
-                leg_status = "planned"
-
-            detail_txt = str(item.get("detail") or item.get("presence") or "").strip()[:240]
-            built_legs.append(
-                {
-                    "id": str(item.get("id") or new_id("leg")),
-                    "world_id": world.world_id,
-                    "role_id": rid,
-                    "seq": idx,
-                    "place_id": target.place_id,
-                    "room_id": str(item.get("room_id") or mapped_room_id or "").strip(),
-                    "title": str(item.get("title") or f"行程安排 · {target.name}").strip()[:120],
-                    "detail": detail_txt,
-                    "transit_mode": mode,
-                    "planned_depart_at": depart_dt.isoformat(timespec="seconds"),
-                    "planned_arrive_at": arrive_dt.isoformat(timespec="seconds"),
-                    "dwell_minutes": dwell_min,
-                    "status": leg_status,
-                    "source": "companion_schedule",
-                }
+            changes = resolve_entries(
+                items, batch, world=world, places=self.storage.list_places(world.world_id),
+                spaces=self.storage.list_indoor_spaces(world.world_id), owner=owner, now=now,
+                router=self._resolve_routine_prototype_router(rid, still_current=still_current) if items else None,
             )
-            cursor = arrive_dt + timedelta(minutes=min(15, dwell_min))
-
-        if built_legs:
-            # Supersede stale unfinished autonomous_daily fake trips whenever host schedule arrives!
-            self.storage.cancel_unfinished_autonomous_legs(world.world_id, rid)
-
-        saved = (
-            self.storage.replace_planned_itinerary_legs(
-                world.world_id,
-                rid,
-                built_legs,
-                source="companion_schedule",
+            result = commit_calendar(
+                self.storage, world, batch, changes, owner=owner, still_current=still_current,
             )
-            if built_legs
-            else []
-        )
-        if saved:
+        except (ValueError, TypeError, OverflowError) as exc:
+            return {"accepted": False, "planned_legs": 0, "reason": "invalid_calendar",
+                    "error_type": type(exc).__name__}
+        result["legs"] = self._enrich_itinerary_legs(world.world_id, result["legs"])
+        if result.get("changed"):
             self.publish_sse_event("itinerary_updated", self.get_itinerary(role_id=rid, world_id=world.world_id))
-        return {
-            "accepted": True,
-            "planned_legs": len(saved),
-            "deduplicated": removed,
-            "legs": self._enrich_itinerary_legs(world.world_id, saved),
-        }
+        return result
 
     async def plan_autonomous_itinerary(
         self,
@@ -182,6 +142,8 @@ class PresenceItineraryMixin(MapServiceBase):
         role_id: str | None = None,
         world_id: str | None = None,
         force: bool = False,
+        plan_revision: str = "",
+        preview: bool = False,
         now_utc: datetime | None = None,
         local_hour: int | None = None,
         snapshot_override: Mapping[str, Any] | None = None,
@@ -211,6 +173,8 @@ class PresenceItineraryMixin(MapServiceBase):
 
         # HARD SLEEP INVARIANT: while sleeping, plan_autonomous_itinerary NEVER plans outings!
         sleep_info = self._resolve_sleep_state(rid, snapshot=comp_snap, now_ts=now.timestamp())
+        if sleep_info.get("pending"):
+            return {"planned": False, "reason": "sleep_sync_pending"}
         if sleep_info["is_sleeping"]:
             cur = await asyncio.to_thread(self.get_itinerary, role_id=rid, world_id=world.world_id)
             return {
@@ -242,7 +206,6 @@ class PresenceItineraryMixin(MapServiceBase):
             )
         )
         if not force and host_authoritative:
-            await asyncio.to_thread(self.storage.cancel_unfinished_autonomous_legs, world.world_id, rid)
             cur = await asyncio.to_thread(self.get_itinerary, role_id=rid, world_id=world.world_id)
             return {
                 **cur,
@@ -250,18 +213,80 @@ class PresenceItineraryMixin(MapServiceBase):
                 "reason": "companion_agenda_authoritative",
             }
 
-        existing = await asyncio.to_thread(
-            self.storage.list_itinerary_legs, world.world_id, rid, statuses=("planned", "departed")
-        )
-        if existing and not force:
-            cur = await asyncio.to_thread(self.get_itinerary, role_id=rid, world_id=world.world_id)
-            return {**cur, "planned": False, "reason": "already_planned"}
-
         eff_tz = self._resolve_role_display_timezone(current_place, snapshot=comp_snap)
-        tz_info = get_local_time_info(eff_tz, now)
-        eff_local_hour = int(local_hour) if local_hour is not None else int(tz_info["local_dt"].hour)
-        day_key = tz_info["local_dt"].strftime("%Y-%m-%d")
+        info = get_local_time_info(eff_tz, now)
+        local = info["local_dt"]
+        hour = int(local_hour) if local_hour is not None else local.hour
+        day = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        if force and hour >= 23:
+            day += timedelta(days=1)
+        lo = day.astimezone(timezone.utc).isoformat(timespec="seconds")
+        hi = (day + timedelta(days=1)).astimezone(timezone.utc).isoformat(timespec="seconds")
+        owner = self.private_owner(rid)
+        if not owner:
+            raise ValueError("当前窗口不可用，请重新连接。")
+        key = (owner, rid, world.world_id, day.date().isoformat(), info["timezone"])
+        gate = self._daily_plan_locks.setdefault((asyncio.get_running_loop(), key), asyncio.Lock())
+        async with gate:
+            def _read_state():
+                with self.storage.transaction():
+                    base, count = self.storage.itinerary_revision(world.world_id, rid)
+                    if plan_revision and base != plan_revision:
+                        raise ValueError("计划版本已更新，请重新核对。")
+                    prior, retry = self.storage.daily_plan_state(key)
+                    active = self.storage.list_itinerary_legs(
+                        world.world_id, rid, statuses=("planned", "departed"), since_iso=lo, until_iso=hi, limit=200
+                    )
+                    return base, count, prior, retry, active
 
+            base, count, prior, retry, active = await asyncio.to_thread(_read_state)
+            previous = [l for l in active if l["status"] == "planned" and l["source"] == "autonomous_daily"]
+            if not preview and ((not force and (prior or active or retry > now.timestamp()))
+                                or (force and previous and not plan_revision)):
+                reason = "retry_later" if not prior and retry > now.timestamp() else "already_planned"
+                cur = await asyncio.to_thread(self.get_itinerary, role_id=rid, world_id=world.world_id, now_utc=now)
+                return {**cur, "planned": False, "reason": reason, "added": 0, "cancelled": 0, "preserved": count}
+            try:
+                generated = await self._generate_plan(
+                    world, current_place, eff_tz, comp_snap, now, hour, force,
+                )
+                if preview or not generated:
+                    if not generated and not preview:
+                        await asyncio.to_thread(self.storage.save_daily_plan_state, key, retry_after=now.timestamp()+900)
+                    cur = await asyncio.to_thread(self.get_itinerary, role_id=rid, world_id=world.world_id, now_utc=now)
+                    return {**cur, "planned": False, "reason": "preview" if preview else "no_stops",
+                            "added": 0, "cancelled": 0, "preserved": count, "suggestions": generated}
+
+                def _save():
+                    with self.storage.transaction():
+                        latest = self.storage.get_presence(rid)
+                        if (not latest or latest.world_id != world.world_id or latest.current_place_id != current_place.place_id
+                                or self.private_owner(rid) != owner
+                                or self.storage.itinerary_revision(world.world_id, rid)[0] != base):
+                            raise ValueError("计划、窗口或所在地已变化，请重新确认。")
+                        for leg in generated:
+                            if not self.storage.get_place(world.world_id, leg["place_id"]):
+                                raise ValueError("目的地已变化，请重新规划。")
+                        saved = self.storage.replace_planned_itinerary_legs(
+                            world.world_id, rid, generated, source="autonomous_daily", since_iso=lo, until_iso=hi,
+                        )
+                        revision = self.storage.itinerary_revision(world.world_id, rid)[0]
+                        self.storage.save_daily_plan_state(key, revision=revision)
+                    return saved, self.get_itinerary(role_id=rid, world_id=world.world_id, now_utc=now)
+
+                saved, res = await asyncio.to_thread(_save)
+            except (OSError, sqlite3.Error):
+                try:
+                    await asyncio.to_thread(self.storage.save_daily_plan_state, key, retry_after=now.timestamp()+60)
+                except (OSError, sqlite3.Error):
+                    pass
+                raise
+            self.publish_sse_event("itinerary_updated", res)
+            return {**res, "planned": True, "added": len(saved), "created_legs": saved,
+                    "planned_date": key[3], "cancelled": len(previous), "preserved": count - len(previous)}
+
+    async def _generate_plan(self, world, current_place, eff_tz, comp_snap, now, eff_local_hour, force):
+        rid = world.role_id
         def _load_plan_inputs_sync():
             l_mood = self._resolve_live_mood(rid) or (
                 comp_snap.get("mood")
@@ -282,7 +307,7 @@ class PresenceItineraryMixin(MapServiceBase):
 
         live_mood, weather, places, indoor_spaces = await asyncio.to_thread(_load_plan_inputs_sync)
 
-        synthesized = synthesize_autonomous_daily_itinerary(
+        return synthesize_autonomous_daily_itinerary(
             world_id=world.world_id,
             role_id=rid,
             places=places,
@@ -295,72 +320,71 @@ class PresenceItineraryMixin(MapServiceBase):
             companion_snapshot=comp_snap,
             structured=extract_structured_life_signals(comp_snap),
             max_stops=4,
-            allow_upcoming_day_if_night=bool(force),
+            allow_upcoming_day_if_night=bool(force), role_timezone=eff_tz,
         )
-        self.living_routine.mark_auto_plan_day(rid, day_key)
-        if not synthesized:
-            cur = await asyncio.to_thread(self.get_itinerary, role_id=rid, world_id=world.world_id)
-            return {**cur, "planned": False, "reason": "no_stops"}
-
-        def _save_and_get_sync() -> dict[str, Any]:
-            self.storage.replace_planned_itinerary_legs(
-                world.world_id,
-                rid,
-                synthesized,
-                source="autonomous_daily" if not force else None,
-            )
-            return self.get_itinerary(role_id=rid, world_id=world.world_id)
-
-        res = await asyncio.to_thread(_save_and_get_sync)
-        self.publish_sse_event("itinerary_updated", res)
-        return {**res, "planned": True}
 
     async def plan_itinerary(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Plan either explicit multi-stop legs (from LLM tool / API) or trigger autonomous daily planning."""
         req = dict(payload or {})
-        rid, world, presence, current_place = await asyncio.to_thread(
-            self.resolve_active_context,
-            role_id=req.get("role_id"),
-            world_id=req.get("world_id"),
-        )
+        if self._normalize_scope(req) != "private":
+            raise ValueError("请在私人窗口规划行程。")
+
+        def _plan_scope():
+            rid = self.resolve_canonical_role_id(req.get("role_id") or self._scoped_role_id())
+            active = self.storage.get_presence(rid)
+            world = self.storage.get_world(active.world_id) if active else None
+            if not world or world.role_id != rid or (req.get("world_id") and req["world_id"] != world.world_id):
+                raise ValueError("计划所属角色或世界已变化，请重新选择。")
+            return rid, world
+
+        rid, world = await asyncio.to_thread(_plan_scope)
+        owner = self.private_owner(rid)
+        action = str(req.get("action") or "").strip()
+        revision = str(req.get("plan_revision") or "").strip()
+        if action and action not in {"suggest", "plan_today", "append"}:
+            raise ValueError("请选择查看建议、规划或添加行程。")
+        if action == "plan_today" and not (revision and req.get("role_id") and req.get("world_id")):
+            raise ValueError("请刷新今日行程后重新确认。")
+        if "legs" not in req and action != "append":
+            return await self.plan_autonomous_itinerary(
+                role_id=rid, world_id=world.world_id, force=True, preview=action == "suggest",
+                plan_revision=revision,
+            )
         raw_legs = req.get("legs")
-        if isinstance(raw_legs, str) and raw_legs.strip():
+        if isinstance(raw_legs, str):
             try:
                 raw_legs = json.loads(raw_legs)
-            except Exception as exc:
-                raise ValueError(f"legs_json 解析失败：{exc}") from exc
-
-        if not isinstance(raw_legs, list) or not raw_legs:
-            return await self.plan_autonomous_itinerary(
-                role_id=rid,
-                world_id=world.world_id,
-                force=True,
-            )
-
+            except ValueError as exc:
+                raise ValueError("行程须为有效的 JSON 数组。") from exc
+        if not isinstance(raw_legs, list) or not raw_legs or action in ("suggest", "plan_today"):
+            raise ValueError("请提供完整的新增站点，或单独选择自主规划。")
+        operation = PlaceRequest.prepare(self.storage, rid, "itinerary", req)
+        base, count = await asyncio.to_thread(self.storage.itinerary_revision, world.world_id, rid)
+        if revision and revision != base and not operation.request_id:
+            raise ValueError("计划版本已变化，请刷新。")
         places = await asyncio.to_thread(self.storage.list_places, world.world_id)
         by_id = {p.place_id: p for p in places}
-        by_name = {p.name.strip().lower(): p for p in places}
-        source = str(req.get("source") or "llm_tool").strip().lower()
-        if source not in ("companion_schedule", "autonomous_daily", "llm_tool", "user_queue"):
-            source = "llm_tool"
+        source = "user_queue" if req.get("source") == "user_queue" else "llm_tool"
 
         now = datetime.now(timezone.utc)
         cursor = now + timedelta(minutes=2)
         built: list[dict[str, Any]] = []
         for idx, item in enumerate(raw_legs, start=1):
             if not isinstance(item, Mapping):
-                continue
+                raise ValueError(f"第 {idx} 站格式不正确。")
             pid = str(item.get("place_id") or "").strip()
             pname = str(item.get("place_name") or item.get("name") or "").strip()
             target = by_id.get(pid)
-            if target is None and pname:
-                low = pname.lower()
-                target = by_name.get(low) or next((p for p in places if low in p.name.lower()), None)
+            if not pid and pname:
+                matches = [p for p in places if p.name.strip().casefold() == pname.casefold()]
+                target = matches[0] if len(matches) == 1 else None
             if target is None:
-                continue
+                raise ValueError(f"第 {idx} 站地点已失效或重名，请按编号选择。")
 
             depart_dt = self._parse_iso_utc(str(item.get("planned_depart_at") or item.get("depart_at") or ""))
             if depart_dt is None:
+                if item.get("planned_depart_at") or item.get("depart_at"):
+                    raise ValueError(f"第 {idx} 站出发时间无效。")
                 in_mins = item.get("depart_in_minutes")
                 if in_mins is not None:
                     depart_dt = now + timedelta(minutes=max(0, int(in_mins)))
@@ -368,12 +392,13 @@ class PresenceItineraryMixin(MapServiceBase):
                     depart_dt = cursor
             dwell_min = max(10, min(480, int(item.get("dwell_minutes") or 45)))
             mode = str(item.get("transit_mode") or item.get("mode") or "walk").strip().lower() or "walk"
-            arrive_dt = self._parse_iso_utc(str(item.get("planned_arrive_at") or "")) or (
-                depart_dt + timedelta(minutes=12)
-            )
+            arrive_dt = (self._parse_iso_utc(str(item["planned_arrive_at"])) if item.get("planned_arrive_at")
+                         else depart_dt + timedelta(minutes=12))
+            if not arrive_dt or arrive_dt <= depart_dt:
+                raise ValueError(f"第 {idx} 站预计抵达时间无效。")
             built.append(
                 {
-                    "id": str(item.get("id") or new_id("leg")),
+                    "id": new_id("leg"),
                     "world_id": world.world_id,
                     "role_id": rid,
                     "seq": idx,
@@ -391,25 +416,138 @@ class PresenceItineraryMixin(MapServiceBase):
             )
             cursor = arrive_dt + timedelta(minutes=dwell_min)
 
-        if not built:
-            raise ValueError("未能匹配到当前世界的有效目的地，请检查地标名称或 place_id。")
+        def _save_explicit_sync():
+            with self.storage.transaction() as conn:
+                previous = operation.previous(conn)
+                if previous:
+                    return [], True
+                active = self.storage.get_presence(rid)
+                if (not active or active.world_id != world.world_id or owner != self.private_owner(rid)
+                        or self.storage.itinerary_revision(world.world_id, rid)[0] != base or (revision and revision != base)):
+                    raise ValueError("行程或窗口已改变，请重新核对。")
+                saved = []
+                for leg in built:
+                    target = self.storage.get_place(world.world_id, leg["place_id"])
+                    if target != by_id[leg["place_id"]]:
+                        raise ValueError("站点已经变化，请重新核对。")
+                    if leg["room_id"]:
+                        indoor = self.storage.require_indoor_space(target.indoor_space_id, world.world_id, target.place_id)
+                        if not indoor.find_room(leg["room_id"]):
+                            raise ValueError("所选房间已经变化，请重新选择。")
+                    saved.append(self.storage.upsert_itinerary_leg(leg))
+                operation.commit(conn, self.storage, saved[0]["id"])
+                return saved, False
 
-        def _save_explicit_sync() -> dict[str, Any]:
-            self.storage.replace_planned_itinerary_legs(world.world_id, rid, built)
-            return self.get_itinerary(role_id=rid, world_id=world.world_id)
-
-        res = await asyncio.to_thread(_save_explicit_sync)
-        self.publish_sse_event("itinerary_updated", res)
-        return {**res, "planned": True}
+        saved, deduplicated = await asyncio.to_thread(_save_explicit_sync)
+        res = await asyncio.to_thread(self.get_itinerary, role_id=rid, world_id=world.world_id)
+        if saved:
+            self.publish_sse_event("itinerary_updated", res)
+        return {**res, "planned": bool(saved), "added": len(saved), "created_legs": saved,
+                "deduplicated": deduplicated, "cancelled": 0, "preserved": count}
 
     def cancel_itinerary(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        req = dict(payload or {})
-        rid, world, _, _ = self.resolve_active_context(role_id=req.get("role_id"), world_id=req.get("world_id"))
-        leg_id = str(req.get("leg_id") or req.get("id") or "").strip() or None
-        cancelled = self.storage.cancel_itinerary_legs(world.world_id, rid, leg_id=leg_id)
-        res = self.get_itinerary(role_id=rid, world_id=world.world_id)
-        self.publish_sse_event("itinerary_updated", res)
+        if not isinstance(payload, Mapping):
+            raise ValueError("请指定要取消的行程。")
+        for key in ("role_id", "world_id", "leg_id", "id", "plan_revision", "action"):
+            if key in payload and (not isinstance(payload[key], str) or not payload[key].strip()):
+                raise ValueError("取消行程的目标字段无效。")
+        for key in ("all", "clear_only"):
+            if key in payload and type(payload[key]) is not bool:
+                raise ValueError("请明确确认取消范围。")
+        ids = {str(payload[k]).strip() for k in ("id", "leg_id") if k in payload}
+        leg_id = next(iter(ids), None)
+        action = str(payload.get("action") or ("single" if leg_id else "")).strip()
+        flags = {payload[k] for k in ("all", "clear_only") if k in payload}
+        if not action and flags == {True}:
+            action = "all"
+        if len(ids) > 1 or action not in ("single", "all") or (action == "single") != bool(leg_id):
+            raise ValueError("请明确选择取消单站或清空全部行程。")
+        if flags and flags != {action == "all"}:
+            raise ValueError("取消范围不一致。")
+        revision = str(payload.get("plan_revision") or "").strip()
+        if not leg_id and not (revision and payload.get("world_id") and payload.get("role_id")):
+            raise ValueError("请刷新行程，确认当前角色、世界和计划版本后再清空。")
+        rid = str(payload.get("role_id") or self._scoped_role_id() or self._primary_role_id()).strip()
+        rid = self._role_aliases().get(rid, rid)
+        with self.storage.transaction():
+            presence = self.storage.get_presence(rid)
+            world_id = str(payload.get("world_id") or (presence.world_id if presence else "")).strip()
+            world = self.storage.get_world(world_id)
+            if (not world or world.role_id != rid or not presence
+                    or presence.world_id != world_id or not self.private_owner(rid)):
+                raise ValueError("当前角色或世界不可用。")
+            current, _ = self.storage.itinerary_revision(world_id, rid)
+            if revision and revision != current:
+                raise ValueError("行程已有变化，请刷新后重新确认。")
+            if leg_id:
+                leg = self.storage.get_itinerary_leg(leg_id)
+                if not leg or leg["role_id"] != rid or leg["world_id"] != world_id:
+                    raise ValueError("当前行程中没有该站。")
+            cancelled = self.storage.cancel_itinerary_legs(world_id, rid, leg_id=leg_id)
+            transit = presence.transit if presence and presence.world_id == world_id else None
+            active_id = str((transit or {}).get("itinerary_leg_id") or "")
+            if cancelled and active_id and (not leg_id or active_id == leg_id):
+                linked = self.storage.get_itinerary_leg(active_id)
+                if linked and linked["status"] == "cancelled" and linked["world_id"] == world_id and linked["role_id"] == rid:
+                    origin = self.storage.get_place(world_id, presence.current_place_id)
+                    self.storage.upsert_presence(replace(
+                        presence, state="co_present" if presence.co_present else "staying", transit=None,
+                        activity="行程已取消", status_line="已取消本段行程。", updated_at=utc_now_iso(),
+                        current_lat=origin.lat if origin else presence.current_lat,
+                        current_lng=origin.lng if origin else presence.current_lng,
+                    ))
+            res = self.get_itinerary(role_id=rid, world_id=world_id)
+        if cancelled:
+            self.publish_sse_event("itinerary_updated", res)
         return {**res, "cancelled": cancelled}
+
+    def _check_departure_leg(self, leg, world, when, *, expected_revision=""):
+        current = self.storage.get_itinerary_leg(leg["id"])
+        if (not current or current != leg or current["world_id"] != world.world_id or current["role_id"] != world.role_id
+                or current["status"] != "planned"):
+            raise ValueError("行程已变更，请重新确认。")
+        if expected_revision and self.storage.itinerary_revision(world.world_id, world.role_id)[0] != expected_revision:
+            raise ValueError("计划版本已更新，请重新确认。")
+        ends = self._parse_iso_utc(current.get("activity_ends_at"))
+        if current["source"] == "companion_schedule" and ends and when >= ends:
+            raise ValueError("该日程已经结束，无法再次出发。")
+        place = self.storage.get_place(world.world_id, current["place_id"])
+        if not place:
+            raise ValueError("目的地已变更，请重新确认。")
+        rid = current["room_id"]
+        if rid:
+            space = self.storage.get_indoor_space(place.indoor_space_id)
+            if not (space and space.place_id == place.place_id and space.world_id == world.world_id and space.find_room(rid)):
+                rid = ""
+        return place, rid
+
+    async def depart_itinerary_leg(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """The selected server-side leg is authoritative for destination, mode and room."""
+        revision = str(payload.get("plan_revision") or "").strip()
+        lid = str(payload.get("leg_id") or "").strip()
+        if (not lid or not revision or not payload.get("role_id") or not payload.get("world_id")
+                or self._normalize_scope(payload) != "private" or payload.get("action") != "start_leg"):
+            raise ValueError("请在当前行程中选择一站再出发。")
+
+        def read_leg():
+            with self.storage.transaction():
+                rid = self.resolve_canonical_role_id(payload["role_id"])
+                world = self.storage.get_world(payload["world_id"])
+                presence = self.storage.get_presence(rid)
+                leg = self.storage.get_itinerary_leg(lid)
+                if (not world or world.role_id != rid or not presence or presence.world_id != world.world_id
+                        or presence.transit or not leg):
+                    raise ValueError("当前角色、世界或行程已变化。")
+                target, _ = self._check_departure_leg(leg, world, datetime.now(timezone.utc), expected_revision=revision)
+                if payload.get("to_place_id") and payload["to_place_id"] != target.place_id:
+                    raise ValueError("目标站点与所选行程不一致。")
+                current = self.storage.get_place(world.world_id, presence.current_place_id)
+                if not current:
+                    raise ValueError("当前位置不可用。")
+                return world, presence, current, leg
+
+        world, presence, current, leg = await asyncio.to_thread(read_leg)
+        return await self._execute_leg(world, presence, current, leg, expected_revision=revision)
 
     async def advance_itinerary(
         self,
@@ -443,6 +581,8 @@ class PresenceItineraryMixin(MapServiceBase):
         )
         # HARD SLEEP INVARIANT: freeze ALL non-home departures while sleeping!
         sleep_info = self._resolve_sleep_state(rid, snapshot=comp_snap, now_ts=now.timestamp())
+        if sleep_info.get("pending"):
+            return {"advanced": False, "reason": "sleep_sync_pending"}
         if sleep_info["is_sleeping"]:
             return {
                 "advanced": False,
@@ -466,35 +606,35 @@ class PresenceItineraryMixin(MapServiceBase):
 
         # Complete arrived legs whose dwell window has elapsed and fetch planned legs off event loop
         def _advance_legs_sync() -> list[dict[str, Any]]:
-            if host_owns_live:
-                self.storage.cancel_unfinished_autonomous_legs(world.world_id, rid)
             arrived_legs = self.storage.list_itinerary_legs(world.world_id, rid, statuses=("arrived",))
             for aleg in arrived_legs:
-                ref_dt = self._parse_iso_utc(aleg.get("updated_at") or aleg.get("planned_arrive_at"))
-                if ref_dt is not None and now >= ref_dt + timedelta(minutes=int(aleg.get("dwell_minutes") or 45)):
-                    self.storage.update_itinerary_leg_status(aleg["id"], "completed")
-            legs_out = self.storage.list_itinerary_legs(world.world_id, rid, statuses=("planned",))
+                ends = self._parse_iso_utc(aleg.get("activity_ends_at"))
+                ref_dt = self._parse_iso_utc(aleg.get("arrived_at") or aleg.get("planned_arrive_at"))
+                if (ends and now >= ends) or (not ends and ref_dt and now >= ref_dt + timedelta(minutes=aleg["dwell_minutes"])):
+                    self.storage.update_itinerary_leg_status(aleg["id"], "completed", expected="arrived")
+            legs_out = []
+            for leg in self.storage.list_itinerary_legs(world.world_id, rid, statuses=("planned",), limit=200):
+                end = self._parse_iso_utc(leg.get("activity_ends_at"))
+                if leg["source"] == "companion_schedule" and end and end <= now:
+                    self.storage.update_itinerary_leg_status(leg["id"], "skipped", expected="planned")
+                else:
+                    legs_out.append(leg)
             if host_owns_live:
                 legs_out = [lg for lg in legs_out if str(lg.get("source") or "").strip().lower() != "autonomous_daily"]
             return legs_out
 
         planned_legs = await asyncio.to_thread(_advance_legs_sync)
         if not planned_legs and not host_owns_live and auto_plan_if_empty and bool(self.config.get("autonomous_itinerary_enabled", True)):
-            eff_tz = self._resolve_role_display_timezone(current_place, snapshot=comp_snap)
-            tz_info = get_local_time_info(eff_tz, now)
-            day_key = tz_info["local_dt"].strftime("%Y-%m-%d")
-            if not self.living_routine.already_auto_planned_day(rid, day_key):
-                await self.plan_autonomous_itinerary(
-                    role_id=rid,
-                    world_id=world.world_id,
-                    force=False,
-                    now_utc=now,
-                    snapshot_override=comp_snap,
-                )
-                planned_legs = await asyncio.to_thread(
-                    self.storage.list_itinerary_legs, world.world_id, rid, statuses=("planned",)
-                )
-
+            await self.plan_autonomous_itinerary(
+                role_id=rid,
+                world_id=world.world_id,
+                force=False,
+                now_utc=now,
+                snapshot_override=comp_snap,
+            )
+            planned_legs = await asyncio.to_thread(
+                self.storage.list_itinerary_legs, world.world_id, rid, statuses=("planned",)
+            )
         if not planned_legs:
             return {"advanced": False, "reason": "no_planned_legs"}
 
@@ -503,11 +643,19 @@ class PresenceItineraryMixin(MapServiceBase):
         if depart_dt is not None and depart_dt > now:
             return {"advanced": False, "reason": "waiting_depart_time", "next_leg_id": next_leg["id"]}
 
-        target_place = await asyncio.to_thread(self.storage.get_place, world.world_id, next_leg["place_id"])
-        if target_place is None:
-            await asyncio.to_thread(self.storage.update_itinerary_leg_status, next_leg["id"], "skipped")
-            return {"advanced": False, "reason": "place_missing"}
+        try:
+            return await self._execute_leg(world, presence, current_place, next_leg, now_utc=now_utc)
+        except ValueError:
+            return {"advanced": False, "reason": "schedule_changed"}
 
+    async def _execute_leg(
+        self, world, presence, current_place, next_leg, *, expected_revision="", now_utc=None,
+    ) -> dict[str, Any]:
+        rid = world.role_id
+        target_place, room_id = await asyncio.to_thread(
+            self._check_departure_leg, next_leg, world, now_utc or datetime.now(timezone.utc),
+            expected_revision=expected_revision,
+        )
         # Different landmark -> initiate REAL commute via start_travel(is_autonomous=True)!
         if target_place.place_id != current_place.place_id:
             travel_res = await self.start_travel(
@@ -517,14 +665,13 @@ class PresenceItineraryMixin(MapServiceBase):
                     "to_place_id": target_place.place_id,
                     "mode": next_leg.get("transit_mode") or "",
                     "activity": next_leg.get("title") or f"前往{target_place.name}",
-                    "is_autonomous": True,
-                    "target_room_id": next_leg.get("room_id") or "",
-                    "itinerary_leg_id": next_leg["id"],
-                }
+                    "is_autonomous": not expected_revision,
+                    "target_room_id": room_id,
+                },
+                _leg=next_leg, _plan_revision=expected_revision, _now_utc=now_utc,
             )
 
-            def _mark_departed_sync() -> dict[str, Any]:
-                self.storage.update_itinerary_leg_status(next_leg["id"], "departed")
+            def _departure_candidate_sync() -> dict[str, Any]:
                 try:
                     eff_target_tz = self._resolve_role_display_timezone(target_place)
                     weather = self.weather_service.get_weather_sync(
@@ -545,12 +692,12 @@ class PresenceItineraryMixin(MapServiceBase):
                         origin_place=current_place,
                     )
                     if cand is not None:
-                        self.storage.add_proactive_candidate(cand)
+                        self.storage.add_proactive_candidate(cand, world_id=world.world_id)
                 except Exception:
                     pass
                 return self.get_itinerary(role_id=rid, world_id=world.world_id)
 
-            itin_payload = await asyncio.to_thread(_mark_departed_sync)
+            itin_payload = await asyncio.to_thread(_departure_candidate_sync)
             self._schedule_host_presence_notify(
                 action="itinerary_departed",
                 role_id=rid,
@@ -566,11 +713,11 @@ class PresenceItineraryMixin(MapServiceBase):
                 "action": "commute_started",
                 "leg_id": next_leg["id"],
                 "to_place_id": target_place.place_id,
-                "presence": travel_res.get("presence"),
+                "presence": travel_res.get("presence"), "scene_snapshot": travel_res.get("scene_snapshot"),
             }
 
         # Already at target place -> step into target indoor room if requested and mark arrived
-        desired_room = str(next_leg.get("room_id") or "").strip() or presence.room_id
+        desired_room = room_id or (presence.room_id if not next_leg.get("room_id") else None)
         updated = replace(
             presence,
             room_id=desired_room,
@@ -581,8 +728,15 @@ class PresenceItineraryMixin(MapServiceBase):
 
         def _commit_indoor_step_sync() -> dict[str, Any]:
             with self.storage.transaction():
+                when = now_utc or datetime.now(timezone.utc)
+                _, actual_room = self._check_departure_leg(next_leg, world, when, expected_revision=expected_revision)
+                if self.storage.get_presence(rid) != presence or actual_room != room_id:
+                    raise ValueError("当前房间或位置已经变化。")
                 self.storage.upsert_presence(updated)
-                self.storage.update_itinerary_leg_status(next_leg["id"], "arrived")
+                self.storage.update_itinerary_leg_status(
+                    next_leg["id"], "arrived", expected="planned",
+                    extra_fields={"room_id": room_id, "arrived_at": when.isoformat(timespec="seconds")},
+                )
             return self.get_itinerary(role_id=rid, world_id=world.world_id)
 
         itin_payload = await asyncio.to_thread(_commit_indoor_step_sync)
@@ -594,5 +748,5 @@ class PresenceItineraryMixin(MapServiceBase):
             "action": "indoor_step",
             "leg_id": next_leg["id"],
             "to_place_id": target_place.place_id,
-            "to_room_id": desired_room,
+            "to_room_id": desired_room, "presence": updated.to_dict(), "scene_snapshot": snap.to_dict(),
         }

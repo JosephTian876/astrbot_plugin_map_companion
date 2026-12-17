@@ -12,14 +12,12 @@ Pure ``core/`` module (ZERO AstrBot hard imports):
 from __future__ import annotations
 
 import inspect
-import logging
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from . import diagnostics
 from .world_generator import extract_json_object
 from .world_models import new_id
-
-logger = logging.getLogger(__name__)
 
 VALID_LANDMARK_KINDS: frozenset[str] = frozenset({
     "home",
@@ -185,6 +183,9 @@ def normalize_vision_map_proposal(
                 p["is_home"] = True
                 p["fog_state"] = "home"
 
+    for p in places:
+        p["is_home"] = p["place_id"] == rec_home_id
+
     routes: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
     raw_routes = raw.get("routes") if isinstance(raw.get("routes"), list) else []
@@ -298,7 +299,7 @@ async def analyze_world_map_with_vision(
             "message": f"AI 已识别 {len(proposal['places'])} 处地标与 {len(proposal['routes'])} 条路线，已载入预览草案，微调后点击「保存世界修改」生效。",
         }
     except Exception as exc:
-        logger.debug("Vision map analysis graceful fallback: %s", exc)
+        diagnostics.logger.debug("Vision map analysis graceful fallback: %s", type(exc).__name__)
         return {
             "ok": False,
             "vision_available": False,

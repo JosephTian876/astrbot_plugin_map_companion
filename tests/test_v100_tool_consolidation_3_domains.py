@@ -139,6 +139,30 @@ def test_legacy_disabled_llm_tools_migration() -> None:
 
 
 @pytest.mark.asyncio
+async def test_legacy_action_and_invalid_autonomy_settings_fail_closed_after_reload(tmp_path: Path) -> None:
+    from bridges.mcp_http import _dispatch_tool_call
+    from core.map_service import MapCompanionService
+
+    config = {"disabled_llm_tools": ["map_apply_world_template"], "autonomous_photo_share_mode": "invalid"}
+    for _ in range(2):
+        svc = MapCompanionService(data_dir=tmp_path, config=config, offline_weather_only=True)
+        try:
+            assert svc.config["autonomous_photo_share_mode"] == "off"
+            assert svc.is_llm_tool_disabled("map_apply_world_template")
+            assert not svc.is_llm_tool_disabled("map_pin_memory")
+            assert not svc.is_llm_tool_disabled("map_world_edit")
+            result = await _dispatch_tool_call(svc, "map_world_edit", {"action": "apply_template"})
+            assert result["isError"]
+            await svc.toggle_skill_tools({"tool_name": "map_observe", "enabled": True})
+            with pytest.raises(ValueError):
+                await svc.update_settings({"auto_photo_on_arrival": True, "autonomous_photo_share_mode": "invalid"})
+            assert svc.config["auto_photo_on_arrival"] is False
+            assert svc.config["autonomous_photo_share_mode"] == "off"
+        finally:
+            svc.close()
+
+
+@pytest.mark.asyncio
 async def test_three_domain_tools_end_to_end_and_privacy_gating(tmp_path: Path) -> None:
     plugin = _make_plugin(tmp_path)
     owner_ev = SimpleNamespace(is_private_chat=lambda: True, is_admin=lambda: True, get_sender_id=lambda: "owner_1", get_group_id=lambda: "")

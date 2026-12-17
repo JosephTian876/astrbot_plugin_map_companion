@@ -9,7 +9,6 @@ import hashlib
 import inspect
 import io
 import json
-import logging
 import os
 import re
 import tempfile
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .. import diagnostics
 from .common import *  # noqa: F401,F403
 from .common import (
     ArtVisionReviewGate,
@@ -28,17 +28,19 @@ from .common import (
     ImageOps,
     IndoorSpace,
     MapCompanionService,
+    MediaTarget,
     PLUGIN_ID,
     PlaceNode,
     SceneSnapshot,
+    SUPPORTED_REFERENCE_MIME_TYPES,
     World,
     _ASCII_LETTER_RE,
     _CJK_RE,
     _FURNITURE_EN,
     _INLINE_PREVIEW_CACHE,
     _IMAGE_EXTS,
+    _IMAGE_TASK_RECEIPT,
     _MARKER_NAME_RE,
-    _NSFW_TAG_RE,
     _SAFE_KEY_RE,
     _TERRAIN_PROMPT_HINTS,
     _UNSAFE_MARKUP_RE,
@@ -65,7 +67,7 @@ from .common import (
     http_get_bytes,
     invoke_external_album_image_registration,
     is_companion_sleeping,
-    load_photo_pin_meta_map,
+    photo_capture,
     normalize_bypass_domains,
     normalize_scene_auto_cooldown,
     normalize_scene_auto_daily_limit,
@@ -75,8 +77,6 @@ from .common import (
     utc_now_iso,
     validate_avatar_filename,
 )
-
-logger = logging.getLogger("bridges.scene_art_bridge")
 
 
 class SceneArtGenerationMixin:
@@ -92,10 +92,11 @@ class SceneArtGenerationMixin:
         aspect_ratio: str = "",
         scope_kind: str = "private",
         trigger_source: str = "manual",
+        selected_place: bool | None = None,
+        arrival_log_id: str = "",
         mode: str = "generate",
         prompt_mode: str = "blend_scene",
         negative_prompt: str = "",
-        nai_model_override: str = "",
         llm_provider_id: str = "",
         refine_prompt_with_llm: bool | None = None,
         save_to_companion_album: bool = True,
@@ -123,12 +124,11 @@ class SceneArtGenerationMixin:
         eff_prompt_mode = _normalize_prompt_mode(prompt_mode)
         clean_custom_note = _normalize_custom_note(
             custom_note,
-            max_chars=MAX_PROMPT_OVERRIDE_CHARS if eff_prompt_mode == "raw_nai_tags" else MAX_CUSTOM_NOTE_CHARS,
+            max_chars=MAX_CUSTOM_NOTE_CHARS,
         )
         clean_prompt_override = str(prompt_override or "").strip()[:MAX_PROMPT_OVERRIDE_CHARS]
         clean_negative = _normalize_negative_prompt(negative_prompt)
         clean_caption = str(caption or "").strip()[:160]
-        eff_nai_model = str(nai_model_override or self.service.config.get("nai_model_override") or "").strip()
 
         raw_trigger = str(trigger_source or "manual").strip()
         if raw_trigger == "auto" or raw_trigger.startswith("auto:"):
@@ -148,21 +148,30 @@ class SceneArtGenerationMixin:
         target_place = (
             await asyncio.to_thread(self.service.storage.get_place, world.world_id, place_id)
             if place_id
-            else None
-        ) or current_place
+            else current_place
+        )
+        if target_place is None:
+            return {"ok": False, "code": "place_unavailable", "message": "目标地点已变更。"}
         snap = await self.service._build_snapshot_async(
             world=world, presence=presence, place=target_place, scope_kind=eff_scope
         )
         sig_parts = _extract_scene_signature_parts(snap)
-        cache_key = _scene_cache_key(
-            rid,
-            target_place.place_id,
-            snap.solar_phase,
-            sig_parts["weather_code"],
-            room_id=sig_parts["room_id"],
-            mood_label=sig_parts["mood_label"],
-            transit_bucket=sig_parts["transit_bucket"],
+        cache_key = self._scene_file_key(sig_parts)
+        media_target = await asyncio.to_thread(MediaTarget.resolve, self.service, rid, world.world_id)
+        pin_only = eff_trigger == "auto:autonomous_photo_pin_only" or (
+            eff_trigger in ("auto:arrival_auto_photo", "auto:location_transition")
+            and self.service.config.get("autonomous_photo_share_mode") == "pin_only"
         )
+        if pin_only:
+            save_to_companion_album = False
+        if arrival_log_id and not await asyncio.to_thread(
+            self.service.journey_receipts.resolve, arrival_log_id, rid, world.world_id, target_place.place_id,
+        ):
+            return {"ok": False, "code": "authorization_changed", "message": "抵达事件的授权已经变化。"}
+        override = bool(place_id and place_id != current_place.place_id) if selected_place is None else bool(selected_place)
+        capture = photo_capture(presence, target_place, taken_at=snap.captured_at, selected=override)
+        if arrival_log_id:
+            capture["arrival_log_id"] = arrival_log_id
 
         if not force and not clean_custom_note and not clean_prompt_override and eff_mode != "edit" and eff_prompt_mode == "blend_scene":
             existing = await self.get_scene_art_info_async(snap, include_data_url=True)
@@ -178,17 +187,18 @@ class SceneArtGenerationMixin:
                     cache_key=cache_key, place_id=target_place.place_id
                 )
                 pin_out = None
-                if pin_to_place:
-                    loaded = self._read_image_by_key(self.scene_art_dir, cache_key)
+                removed = eff_trigger.startswith("auto") and await asyncio.to_thread(
+                    self.service.storage.removed_photo_art, rid, world.world_id, str(existing.get("art_key") or cache_key),
+                )
+                if pin_to_place and not removed:
+                    loaded = await asyncio.to_thread(self._read_image_by_key, self.scene_art_dir, cache_key)
                     if loaded is not None:
                         cached_bytes = loaded[0]
                         cached_sha = hashlib.sha256(cached_bytes).hexdigest()
                         cached_art_key = str(existing.get("art_key") or cache_key)
-                        pin_lat, pin_lng, is_en_route = resolve_photo_pin_coords(
-                            presence=presence,
-                            target_place=target_place,
-                            explicit_place_id=str(place_id or ""),
-                        )
+                        original = existing.get("capture") or {}
+                        pin_lat, pin_lng = original.get("lat"), original.get("lng")
+                        is_en_route = bool(original.get("en_route"))
                         hhmm = str(snap.local_time_label or "").split(" ", 1)[0].strip()
                         factual_cap = clean_caption or format_photo_pin_caption(
                             place_name=target_place.name,
@@ -197,12 +207,14 @@ class SceneArtGenerationMixin:
                             weather_condition=str((snap.weather or {}).get("condition") or ""),
                             presence_state=presence.state,
                             transit=presence.transit if isinstance(presence.transit, Mapping) else None,
-                            explicit_place_override=bool(place_id),
+                            explicit_place_override=override,
                         )
                         transit_info = presence.transit if (is_en_route and isinstance(presence.transit, Mapping)) else {}
                         pin_out = await asyncio.to_thread(
                             self._create_photo_pin_from_bytes,
                             raw=cached_bytes,
+                            media_target=media_target, capture=original,
+                            taken_at=original.get("taken_at") or existing.get("generated_at"),
                             role_id=rid,
                             place_id=target_place.place_id,
                             caption=factual_cap,
@@ -218,6 +230,7 @@ class SceneArtGenerationMixin:
                 return {
                     "ok": True,
                     "cached": True,
+                    "submitted": False, "pinned": bool(pin_out), "pin_removed": bool(removed),
                     "mode": eff_mode,
                     "prompt_mode": eff_prompt_mode,
                     "scene_art": existing,
@@ -275,16 +288,6 @@ class SceneArtGenerationMixin:
         if clean_prompt_override:
             prompt = clean_prompt_override
             refine_status = "skipped"
-        elif eff_prompt_mode == "raw_nai_tags":
-            prompt = self._compose_scene_prompt(
-                snap,
-                appearance_hint="",
-                custom_note=clean_custom_note,
-                refined_note="",
-                mode=eff_mode,
-                prompt_mode="raw_nai_tags",
-            )
-            refine_status = "skipped"
         else:
             has_explicit_llm = bool(str(llm_provider_id or "").strip())
             should_refine = (
@@ -330,7 +333,7 @@ class SceneArtGenerationMixin:
                         "llm_refine_status": refine_status,
                         "llm_refine_warning": refine_warning,
                         "llm_provider_used": used_provider_id,
-                        "suggested_actions": ["switch_prompt_llm", "use_raw_nai_tags"],
+                        "suggested_actions": ["switch_prompt_llm"],
                         "scene_art": self.get_scene_art_info(snap, include_data_url=False),
                         "message": refine_warning,
                     }
@@ -349,108 +352,119 @@ class SceneArtGenerationMixin:
                 world_canon=getattr(world, "world_canon", None),
             )
 
-        is_raw_nai = eff_prompt_mode == "raw_nai_tags"
         backend_extra: dict[str, Any] = {}
         if clean_negative:
             backend_extra["negative_prompt"] = clean_negative
-        if is_raw_nai:
-            backend_extra["prompt_format"] = "nai"
-            backend_extra["preserve_source_style"] = False
-        if eff_nai_model:
-            backend_extra["nai_model_override"] = eff_nai_model
 
-        if eff_mode == "edit":
-            generated = await self._invoke_image_backend(
-                prompt,
-                role_id=rid,
-                cache_key=cache_key,
-                operation="edit",
-                include_character=not is_raw_nai,
-                reference_image_bytes=base_bytes,
-                aspect_ratio=eff_ratio,
-                **backend_extra,
-            )
-        else:
-            generated = await self._invoke_image_backend(
-                prompt,
-                role_id=rid,
-                cache_key=cache_key,
-                operation="generate",
-                include_character=not is_raw_nai,
-                aspect_ratio=eff_ratio,
-                **backend_extra,
-            )
-        curated_nsfw_warning = self._last_backend_meta.get("curated_nsfw_warning")
-        if generated is None:
+        task_receipt: dict[str, Any] = {}
+        receipt_token = _IMAGE_TASK_RECEIPT.set(task_receipt)
+        try:
             if eff_mode == "edit":
-                return {
-                    "ok": False,
-                    "code": "edit_mode_failed",
-                    "mode": "edit",
-                    "prompt_mode": eff_prompt_mode,
-                    "llm_refine_status": refine_status,
-                    "curated_nsfw_warning": curated_nsfw_warning,
-                    "scene_art": self.get_scene_art_info(snap, include_data_url=False),
-                    "capabilities": self.get_scene_art_capabilities(snap),
-                    "message": "当前生图后端未能完成「基于当前图微调」，请检查编图后端配置，或切换为「按需求重绘（文生图）」。",
-                }
-            return {
-                "ok": False,
-                "code": "image_backend_unavailable",
-                "mode": eff_mode,
-                "prompt_mode": eff_prompt_mode,
-                "llm_refine_status": refine_status,
-                "curated_nsfw_warning": curated_nsfw_warning,
-                "scene_art": self.get_scene_art_info(snap, include_data_url=False),
-                "message": "当前未检测到已启用的生图后端（陪伴插件原生生图 / NAI 绘图插件 / 自定义生图服务）。可先配置生图服务，或直接上传本地图片。",
-            }
-
-        raw_bytes, backend_name = generated
-        vision_review_telemetry: dict[str, Any] | None = None
-        if eff_mode == "generate" and not is_raw_nai and self.art_review_gate is not None:
-            tr_info = snap.transit if (snap.status == "commuting" and isinstance(snap.transit, Mapping)) else {}
-            review_ctx = {
-                "is_commuting": bool(snap.status == "commuting" and tr_info),
-                "transit_mode": str(tr_info.get("mode") or ""),
-                "transit_phase": sig_parts.get("transit_phase") or "",
-                "to_place_name": str(tr_info.get("to_place_name") or ""),
-                "place_name": snap.place_name,
-                "city": snap.city,
-                "indoor_or_outdoor": snap.indoor_or_outdoor,
-                "weather": str((snap.weather or {}).get("condition") or ""),
-                "solar_phase": snap.solar_phase,
-                "world_canon": getattr(world, "world_canon", None) or {},
-            }
-
-            async def _regen_scene(refined_prompt: str) -> tuple[bytes, str] | None:
-                return await self._invoke_image_backend(
-                    refined_prompt,
+                generated = await self._invoke_image_backend(
+                    prompt,
                     role_id=rid,
                     cache_key=cache_key,
-                    operation="generate",
-                    include_character=not is_raw_nai,
+                    operation="edit",
+                    include_character=True,
+                    reference_image_bytes=base_bytes,
                     aspect_ratio=eff_ratio,
                     **backend_extra,
                 )
+            else:
+                generated = await self._invoke_image_backend(
+                    prompt,
+                    role_id=rid,
+                    cache_key=cache_key,
+                    operation="generate",
+                    include_character=True,
+                    aspect_ratio=eff_ratio,
+                    **backend_extra,
+                )
+            if generated is None:
+                if eff_mode == "edit":
+                    return {
+                        "ok": False,
+                        "code": "edit_mode_failed",
+                        "mode": "edit",
+                        "prompt_mode": eff_prompt_mode,
+                        "llm_refine_status": refine_status,
+                        "scene_art": self.get_scene_art_info(snap, include_data_url=False),
+                        "capabilities": self.get_scene_art_capabilities(snap),
+                        "message": "当前生图后端未能完成「基于当前图微调」，请检查编图后端配置，或切换为「按需求重绘（文生图）」。",
+                    }
+                return {
+                    "ok": False,
+                    "code": "image_backend_unavailable",
+                    "mode": eff_mode,
+                    "prompt_mode": eff_prompt_mode,
+                    "llm_refine_status": refine_status,
+                    "scene_art": self.get_scene_art_info(snap, include_data_url=False),
+                    "message": "当前未检测到已启用的生图后端（陪伴插件原生生图 / 自定义生图服务）。可先配置生图服务，或直接上传本地图片。",
+                }
 
-            raw_bytes, backend_name, vision_review_telemetry = await self.art_review_gate.review_and_refine(
-                initial_bytes=raw_bytes,
-                initial_backend=backend_name,
-                base_prompt=prompt,
-                target="scene",
-                context_meta=review_ctx,
-                regenerate_fn=_regen_scene,
-            )
+            raw_bytes, backend_name = generated
+            initial_op_key = str(task_receipt.get("operation_key") or "")
+            vision_review_telemetry: dict[str, Any] | None = None
+            if eff_mode == "generate" and self.art_review_gate is not None:
+                tr_info = snap.transit if (snap.status == "commuting" and isinstance(snap.transit, Mapping)) else {}
+                review_ctx = {
+                    "is_commuting": bool(snap.status == "commuting" and tr_info),
+                    "transit_mode": str(tr_info.get("mode") or ""),
+                    "transit_phase": sig_parts.get("transit_phase") or "",
+                    "to_place_name": str(tr_info.get("to_place_name") or ""),
+                    "place_name": snap.place_name,
+                    "city": snap.city,
+                    "indoor_or_outdoor": snap.indoor_or_outdoor,
+                    "weather": str((snap.weather or {}).get("condition") or ""),
+                    "solar_phase": snap.solar_phase,
+                    "world_canon": getattr(world, "world_canon", None) or {},
+                }
 
-        created_iso = utc_now_iso()
+                async def _regen_scene(refined_prompt: str) -> tuple[bytes, str] | None:
+                    if initial_op_key:
+                        task_receipt["parent_operation_key"] = initial_op_key
+                    return await self._invoke_image_backend(
+                        refined_prompt,
+                        role_id=rid,
+                        cache_key=cache_key,
+                        operation="generate",
+                        include_character=True,
+                        aspect_ratio=eff_ratio,
+                        **backend_extra,
+                    )
+
+                raw_bytes, backend_name, vision_review_telemetry = await self.art_review_gate.review_and_refine(
+                    initial_bytes=raw_bytes,
+                    initial_backend=backend_name,
+                    base_prompt=prompt,
+                    target="scene",
+                    context_meta=review_ctx,
+                    regenerate_fn=_regen_scene,
+                )
+        finally:
+            _IMAGE_TASK_RECEIPT.reset(receipt_token)
+
+        art_key = f"art_{uuid4().hex[:12]}"
+        attribution = self._build_task_attribution(
+            task_receipt=task_receipt,
+            backend_name=backend_name,
+            fallback_op_key=art_key,
+            vision_review_telemetry=vision_review_telemetry,
+        )
+
+        if arrival_log_id and not await asyncio.to_thread(
+            self.service.journey_receipts.resolve, arrival_log_id, rid, world.world_id, target_place.place_id,
+        ):
+            return {"ok": False, "code": "authorization_changed", "message": "抵达事件的授权已经变化。"}
+        created_iso = snap.captured_at or utc_now_iso()
         source_label = self._resolve_scene_art_source_label(
             eff_trigger,
             eff_mode,
             bool(clean_custom_note or clean_prompt_override),
         )
         # Immutable per-generation art file (`scene_art/art_{uuid12}.{ext}`), NEVER overwritten!
-        art_key = f"art_{uuid4().hex[:12]}"
         common_meta = {
+            "capture": capture,
             "role_id": rid,
             "place_id": target_place.place_id,
             "place_name": target_place.name,
@@ -463,6 +477,7 @@ class SceneArtGenerationMixin:
             "weather_code": sig_parts["weather_code"],
             "aspect_ratio": eff_ratio,
             "backend": backend_name,
+            "attribution": attribution,
             "mode": eff_mode,
             "prompt_mode": eff_prompt_mode,
             "trigger_source": eff_trigger,
@@ -478,21 +493,21 @@ class SceneArtGenerationMixin:
             "cache_key": cache_key,
             **({"vision_review": vision_review_telemetry} if vision_review_telemetry is not None else {}),
         }
-        _mime, saved_ext, saved_etag = self._write_image_by_key(
-            self.scene_art_dir,
+        _mime, saved_ext, saved_etag = await asyncio.to_thread(
+            self._write_image_by_key, self.scene_art_dir,
             art_key,
             raw_bytes,
-            meta=common_meta,
+            meta=common_meta, media_target=media_target,
         )
         # Keep {cache_key} purely as the current-stage pointer!
-        self._write_image_by_key(
-            self.scene_art_dir,
+        await asyncio.to_thread(
+            self._write_image_by_key, self.scene_art_dir,
             cache_key,
             raw_bytes,
-            meta=common_meta,
+            meta=common_meta, media_target=media_target,
         )
         saved_image_path = self._safe_file(self.scene_art_dir, f"{art_key}.{saved_ext}")
-        immutable_art_url = f"./api/scene/art/{art_key}?v={saved_etag}"
+        immutable_art_url = media_target.link(f"./api/scene/art/{art_key}", saved_etag)
         art_info = await self.get_scene_art_info_async(snap, include_data_url=True)
         art_info["art_key"] = art_key
         art_info["immutable_image_url"] = immutable_art_url
@@ -510,7 +525,7 @@ class SceneArtGenerationMixin:
         mood_summary = str(live_mood.get("mood_summary") or snap.status_line or "")
         tr_dict = (
             snap.transit
-            if (snap.status in ("commuting", "traveling") and isinstance(snap.transit, Mapping))
+            if (capture.get("en_route") and isinstance(snap.transit, Mapping))
             else None
         )
         if tr_dict is not None:
@@ -562,6 +577,7 @@ class SceneArtGenerationMixin:
             {
                 "world_id": world.world_id,
                 "place_id": album_place_id,
+                "capture": capture,
                 "place_name": album_place_name,
                 "city": album_city,
                 "room_name": album_room_name,
@@ -593,7 +609,7 @@ class SceneArtGenerationMixin:
             model_label = (
                 str(self.service.config.get("custom_image_model") or "").strip()
                 if "自定义" in str(backend_name)
-                else str(self._last_backend_meta.get("nai_model_used") or backend_name or "")
+                else str(backend_name or "")
             )
             companion_album = await self._register_scene_art_in_companion_album(
                 image_path=saved_image_path,
@@ -616,50 +632,14 @@ class SceneArtGenerationMixin:
                 "saved_to_companion_album": False,
             }
 
-        # Emit optional low-coupling memory_companion capsule linked to immutable art_key.
-        # Avoid double-capsule emission when auto_photo fires immediately after an arrival capsule!
-        recent_arrivals = getattr(self.service, "_recent_arrival_logs", None)
-        recent_arrival_entry = (
-            recent_arrivals.get(rid)
-            if isinstance(recent_arrivals, Mapping)
-            else None
-        )
-        linked_arrival_log_id = ""
-        if (
-            eff_trigger in ("auto:arrival_auto_photo", "auto:location_transition", "auto:autonomous_photo_pin_only")
-            and isinstance(recent_arrival_entry, tuple)
-            and len(recent_arrival_entry) == 3
-            and recent_arrival_entry[0] == target_place.place_id
-            and (time.monotonic() - float(recent_arrival_entry[2])) <= 90.0
-        ):
-            linked_arrival_log_id = str(recent_arrival_entry[1] or "").strip()
-
-        if linked_arrival_log_id:
-            updater = getattr(self.service, "_memory_updater", None)
-            if callable(updater):
-                try:
-                    self.service._call_memory_hook(
-                        updater,
-                        {
-                            "memory_id": f"cap_arr_{linked_arrival_log_id}",
-                            "role_id": rid,
-                            "world_id": world.world_id,
-                            "place": target_place,
-                            "title": f"抵达{target_place.name}",
-                            "content": f"{album_caption}（{weather_label}" + (f"，心境：{mood_label}" if mood_label else "") + "）",
-                            "extra_meta": {
-                                "arrival_log_id": linked_arrival_log_id,
-                                "album_entry_id": album_entry["entry_id"],
-                                "art_key": art_key,
-                                "cache_key": cache_key,
-                                "image_url": immutable_art_url,
-                                "photo_url": immutable_art_url,
-                            },
-                        },
-                    )
-                except Exception as exc:
-                    logger.debug("Arrival auto-photo capsule merge skipped: %s", exc)
-        else:
+        attachment = "not_requested"
+        if arrival_log_id and not pin_only:
+            attachment = await self.service.attach_arrival_photo(
+                log_id=arrival_log_id, role_id=rid, world_id=world.world_id, place=target_place,
+                art_key=art_key, cache_key=cache_key, photo_url=immutable_art_url,
+                album_entry_id=album_entry["entry_id"],
+            )
+        elif eff_trigger not in ("auto:autonomous_photo_pin_only", "auto:arrival_auto_photo", "auto:location_transition"):
             self.service.emit_memory_capsule(
                 role_id=rid,
                 world_id=world.world_id,
@@ -684,11 +664,8 @@ class SceneArtGenerationMixin:
 
         pin_out = None
         if pin_to_place:
-            pin_lat, pin_lng, is_en_route = resolve_photo_pin_coords(
-                presence=presence,
-                target_place=target_place,
-                explicit_place_id=str(place_id or ""),
-            )
+            pin_lat, pin_lng = capture.get("lat"), capture.get("lng")
+            is_en_route = bool(capture.get("en_route"))
             hhmm = str(snap.local_time_label or "").split(" ", 1)[0].strip()
             factual_cap = clean_caption or format_photo_pin_caption(
                 place_name=target_place.name,
@@ -697,12 +674,13 @@ class SceneArtGenerationMixin:
                 weather_condition=str((snap.weather or {}).get("condition") or ""),
                 presence_state=presence.state,
                 transit=presence.transit if isinstance(presence.transit, Mapping) else None,
-                explicit_place_override=bool(place_id),
+                explicit_place_override=override,
             )
             transit_info = presence.transit if (is_en_route and isinstance(presence.transit, Mapping)) else {}
             pin_out = await asyncio.to_thread(
                 self._create_photo_pin_from_bytes,
-                raw=raw_bytes,
+                raw=raw_bytes, media_target=media_target, capture=capture,
+                taken_at=created_iso,
                 role_id=rid,
                 place_id=target_place.place_id,
                 caption=factual_cap,
@@ -727,16 +705,20 @@ class SceneArtGenerationMixin:
         return {
             "ok": True,
             "cached": False,
+            "arrival_memory_status": attachment,
+            "submitted": True, "pinned": bool(pin_out),
+            "history_recorded": bool(album_entry), "companion_album_recorded": bool(companion_album.get("recorded")),
+            "private_chat_requested": False,
             "mode": eff_mode,
             "prompt_mode": eff_prompt_mode,
             "art_key": art_key,
+            "attribution": attribution,
             "source_label": source_label,
             "custom_note": clean_custom_note,
             "negative_prompt": clean_negative,
             "llm_refined": used_llm_refine,
             "llm_refine_status": refine_status,
             "llm_provider_used": used_provider_id,
-            "curated_nsfw_warning": curated_nsfw_warning,
             "prompt_used": prompt,
             "save_to_companion_album": want_companion_album,
             **({"vision_review": vision_review_telemetry} if vision_review_telemetry is not None else {}),
@@ -842,7 +824,7 @@ class SceneArtGenerationMixin:
         rid, world, _presence, current_place = self.service.resolve_active_context(world_id=world_id)
         if tgt == "indoor":
             sid = (space_id or current_place.indoor_space_id or "").strip()
-            space = self.service.storage.get_indoor_space(sid) if sid else None
+            space = self.service.storage.require_indoor_space(sid, world.world_id) if sid else None
             if space is None:
                 spaces = self.service.storage.list_indoor_spaces(world.world_id)
                 space = spaces[0] if spaces else None
@@ -851,22 +833,96 @@ class SceneArtGenerationMixin:
             return rid, world, space, space.space_id
         return rid, world, None, world.world_id
 
+    @staticmethod
+    def _build_task_attribution(
+        *,
+        task_receipt: Mapping[str, Any],
+        backend_name: str,
+        fallback_op_key: str,
+        vision_review_telemetry: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if vision_review_telemetry is None or not vision_review_telemetry.get("enabled", True):
+            review_status = "unreviewed"
+        else:
+            final_rev = vision_review_telemetry.get("final_review") or {}
+            if final_rev.get("tier") == "skipped":
+                review_status = "unreviewed" if final_rev.get("skipped_reason") == "disabled" else "skipped"
+            elif final_rev.get("passed"):
+                review_status = "passed"
+            else:
+                review_status = "failed"
+        out: dict[str, Any] = {
+            "provider_id": str(task_receipt.get("provider_id") or ""),
+            "model_id": str(task_receipt.get("model_id") or backend_name),
+            "backend_label": str(backend_name or ""),
+            "operation_key": str(task_receipt.get("operation_key") or fallback_op_key),
+            "review_status": review_status,
+            "reference_count_sent": int(task_receipt.get("reference_count_sent") or 0),
+            "reference_mime_types": list(task_receipt.get("reference_mime_types") or []),
+        }
+        if task_receipt.get("parent_operation_key"):
+            out["parent_operation_key"] = str(task_receipt["parent_operation_key"])
+        return out
+
+    def _validate_reference_capabilities(
+        self,
+        *,
+        provider_preference: str,
+        has_base_or_structure: bool,
+        reference_images: Sequence[bytes],
+    ) -> None:
+        ref_count = len(reference_images)
+        if ref_count <= 0:
+            return
+        if ref_count > MAX_REFERENCE_IMAGES:
+            raise ValueError(f"单次最多支持 {MAX_REFERENCE_IMAGES} 张参考图，请删减后重试。")
+        caps = self.get_studio_capabilities()
+        providers = list(caps.get("providers") or [])
+        if not providers:
+            return
+        cfg_pref = str(self.service.config.get("image_backend_preference") or "auto").strip().lower()
+        eff_pref = (provider_preference or ("" if cfg_pref == "auto" else cfg_pref)).strip().lower()
+        candidates = [p for p in providers if p.get("id") == eff_pref] if (eff_pref and eff_pref != "auto") else providers
+        if not candidates:
+            return
+        if has_base_or_structure:
+            max_allowed = max(int(p.get("max_style_references_with_base") or 0) for p in candidates)
+            if ref_count > max_allowed:
+                raise ValueError(
+                    f"当前所选生图服务在附带底图或结构参考时最多支持 {max_allowed} 张额外参考图（当前传入 {ref_count} 张）。"
+                )
+        else:
+            max_allowed = max(int(p.get("max_reference_images") or 0) for p in candidates)
+            if ref_count > max_allowed:
+                raise ValueError(
+                    f"当前所选生图服务最多支持 {max_allowed} 张参考图（当前传入 {ref_count} 张），请删减后重试。"
+                )
+
     def _parse_reference_list(self, reference_images: Sequence[Any] | None) -> list[bytes]:
         out: list[bytes] = []
         if not reference_images:
             return out
-        for item in list(reference_images)[:MAX_REFERENCE_IMAGES]:
-            if item is None:
-                continue
+        non_empty = [
+            item
+            for item in reference_images
+            if item is not None and not (isinstance(item, str) and not item.strip())
+        ]
+        if len(non_empty) > MAX_REFERENCE_IMAGES:
+            raise ValueError(f"单次最多支持 {MAX_REFERENCE_IMAGES} 张参考图，请删减后重试。")
+        for item in non_empty:
             if isinstance(item, (bytes, bytearray, memoryview)):
-                clean, _, _ = sanitize_and_strip_exif(bytes(item))
+                clean, mime, _ = sanitize_and_strip_exif(bytes(item))
+                if mime not in SUPPORTED_REFERENCE_MIME_TYPES:
+                    raise ValueError(f"参考图格式不受支持：{mime}（仅支持 PNG / JPEG / WebP）。")
                 out.append(clean)
             elif isinstance(item, str) and item.strip():
                 raw = decode_image_input(
                     data_url=item if item.strip().startswith("data:") else None,
                     base64_str=None if item.strip().startswith("data:") else item,
                 )
-                clean, _, _ = sanitize_and_strip_exif(raw)
+                clean, mime, _ = sanitize_and_strip_exif(raw)
+                if mime not in SUPPORTED_REFERENCE_MIME_TYPES:
+                    raise ValueError(f"参考图格式不受支持：{mime}（仅支持 PNG / JPEG / WebP）。")
                 out.append(clean)
             elif isinstance(item, Mapping):
                 raw = decode_image_input(
@@ -874,7 +930,9 @@ class SceneArtGenerationMixin:
                     base64_str=item.get("base64"),
                     filename=item.get("filename"),
                 )
-                clean, _, _ = sanitize_and_strip_exif(raw, filename=item.get("filename"))
+                clean, mime, _ = sanitize_and_strip_exif(raw, filename=item.get("filename"))
+                if mime not in SUPPORTED_REFERENCE_MIME_TYPES:
+                    raise ValueError(f"参考图格式不受支持：{mime}（仅支持 PNG / JPEG / WebP）。")
                 out.append(clean)
         return out
 
@@ -991,62 +1049,79 @@ class SceneArtGenerationMixin:
             )
 
         op_kind = "edit" if (struct_bytes is not None or parsed_refs) else "generate"
-        generated = await self._invoke_image_backend(
-            prompt,
-            role_id=rid,
-            cache_key=art_key,
-            operation=op_kind,
-            include_character=False,
-            structure_ref=struct_bytes,
-            reference_images=parsed_refs,
-            strength=strength,
-            reference_mode=reference_mode,
-            aspect_ratio="3:2",
+        self._validate_reference_capabilities(
             provider_preference=provider,
+            has_base_or_structure=struct_bytes is not None,
+            reference_images=parsed_refs,
         )
-        if generated is None:
-            return {
-                "ok": False,
-                "code": "image_backend_unavailable",
-                "target": "indoor",
-                "capabilities": self.get_studio_capabilities(),
-                "message": "当前未检测到已启用的生图后端。你可以在陪伴插件或插件设置中启用生图服务，或点击「自传底图」上传本地精绘平面图。",
-            }
-
-        raw_bytes, backend_name = generated
-        vision_review_telemetry: dict[str, Any] | None = None
-        if self.art_review_gate is not None:
-            fp_review_ctx = {
-                "space_id": space.space_id,
-                "space_name": space.name,
-                "room_count": len(space.rooms),
-                "room_names": [rm.name for rm in space.rooms[:10]],
-                "world_canon": getattr(world, "world_canon", None) or {},
-            }
-
-            async def _regen_floorplan(refined_prompt: str) -> tuple[bytes, str] | None:
-                return await self._invoke_image_backend(
-                    refined_prompt,
-                    role_id=rid,
-                    cache_key=art_key,
-                    operation=op_kind,
-                    include_character=False,
-                    structure_ref=struct_bytes,
-                    reference_images=parsed_refs,
-                    strength=strength,
-                    reference_mode=reference_mode,
-                    aspect_ratio="3:2",
-                    provider_preference=provider,
-                )
-
-            raw_bytes, backend_name, vision_review_telemetry = await self.art_review_gate.review_and_refine(
-                initial_bytes=raw_bytes,
-                initial_backend=backend_name,
-                base_prompt=prompt,
-                target="floorplan",
-                context_meta=fp_review_ctx,
-                regenerate_fn=_regen_floorplan,
+        task_receipt: dict[str, Any] = {}
+        receipt_token = _IMAGE_TASK_RECEIPT.set(task_receipt)
+        try:
+            generated = await self._invoke_image_backend(
+                prompt,
+                role_id=rid,
+                cache_key=art_key,
+                operation=op_kind,
+                include_character=False,
+                structure_ref=struct_bytes,
+                reference_images=parsed_refs,
+                strength=strength,
+                reference_mode=reference_mode,
+                aspect_ratio="3:2",
+                provider_preference=provider,
             )
+            if generated is None:
+                return {
+                    "ok": False,
+                    "code": "image_backend_unavailable",
+                    "target": "indoor",
+                    "capabilities": self.get_studio_capabilities(),
+                    "message": "当前未检测到已启用的生图后端。你可以在陪伴插件或插件设置中启用生图服务，或点击「自传底图」上传本地精绘平面图。",
+                }
+
+            raw_bytes, backend_name = generated
+            vision_review_telemetry: dict[str, Any] | None = None
+            if self.art_review_gate is not None:
+                fp_review_ctx = {
+                    "space_id": space.space_id,
+                    "space_name": space.name,
+                    "room_count": len(space.rooms),
+                    "room_names": [rm.name for rm in space.rooms[:10]],
+                    "world_canon": getattr(world, "world_canon", None) or {},
+                }
+
+                async def _regen_floorplan(refined_prompt: str) -> tuple[bytes, str] | None:
+                    return await self._invoke_image_backend(
+                        refined_prompt,
+                        role_id=rid,
+                        cache_key=art_key,
+                        operation=op_kind,
+                        include_character=False,
+                        structure_ref=struct_bytes,
+                        reference_images=parsed_refs,
+                        strength=strength,
+                        reference_mode=reference_mode,
+                        aspect_ratio="3:2",
+                        provider_preference=provider,
+                    )
+
+                raw_bytes, backend_name, vision_review_telemetry = await self.art_review_gate.review_and_refine(
+                    initial_bytes=raw_bytes,
+                    initial_backend=backend_name,
+                    base_prompt=prompt,
+                    target="floorplan",
+                    context_meta=fp_review_ctx,
+                    regenerate_fn=_regen_floorplan,
+                )
+        finally:
+            _IMAGE_TASK_RECEIPT.reset(receipt_token)
+
+        attribution = self._build_task_attribution(
+            task_receipt=task_receipt,
+            backend_name=backend_name,
+            fallback_op_key=art_key,
+            vision_review_telemetry=vision_review_telemetry,
+        )
 
         clean_bytes, _, _ = sanitize_and_strip_exif(raw_bytes)
         mime, _ext, etag = self._write_image_by_key(
@@ -1093,20 +1168,23 @@ class SceneArtGenerationMixin:
             space_id=space.space_id,
             world_id=world.world_id,
         )
-        return await self._make_art_response_async(
-            art_key=art_key,
-            raw_bytes=clean_bytes,
-            mime=mime,
-            etag=etag,
-            target="indoor",
-            mode="ai_art",
-            backend=backend_name,
-            cached=False,
-            prompt_preview=prompt,
-            state_update=state_upd,
-            version=ver,
-            message=f"已通过「{backend_name}」绘制并永久缓存室内精绘底图！如位置有偏差可点「微调房间位置」直接拖拽校准。",
-        )
+        return {
+            **(await self._make_art_response_async(
+                art_key=art_key,
+                raw_bytes=clean_bytes,
+                mime=mime,
+                etag=etag,
+                target="indoor",
+                mode="ai_art",
+                backend=backend_name,
+                cached=False,
+                prompt_preview=prompt,
+                state_update=state_upd,
+                version=ver,
+                message=f"已通过「{backend_name}」绘制并永久缓存室内精绘底图！如位置有偏差可点「微调房间位置」直接拖拽校准。",
+            )),
+            "attribution": attribution,
+        }
 
     async def generate_illustrated_vector_map(
         self,
@@ -1170,19 +1248,29 @@ class SceneArtGenerationMixin:
             )
 
         op_kind = "edit" if (struct_bytes is not None or parsed_refs) else "generate"
-        generated = await self._invoke_image_backend(
-            prompt,
-            role_id=rid,
-            cache_key=art_key,
-            operation=op_kind,
-            include_character=False,
-            structure_ref=struct_bytes,
-            reference_images=parsed_refs,
-            strength=strength,
-            reference_mode=reference_mode,
-            aspect_ratio="3:2",
+        self._validate_reference_capabilities(
             provider_preference=provider,
+            has_base_or_structure=struct_bytes is not None,
+            reference_images=parsed_refs,
         )
+        task_receipt_vm: dict[str, Any] = {}
+        receipt_token_vm = _IMAGE_TASK_RECEIPT.set(task_receipt_vm)
+        try:
+            generated = await self._invoke_image_backend(
+                prompt,
+                role_id=rid,
+                cache_key=art_key,
+                operation=op_kind,
+                include_character=False,
+                structure_ref=struct_bytes,
+                reference_images=parsed_refs,
+                strength=strength,
+                reference_mode=reference_mode,
+                aspect_ratio="3:2",
+                provider_preference=provider,
+            )
+        finally:
+            _IMAGE_TASK_RECEIPT.reset(receipt_token_vm)
         if generated is None:
             return {
                 "ok": False,
@@ -1193,6 +1281,11 @@ class SceneArtGenerationMixin:
             }
 
         raw_bytes, backend_name = generated
+        vm_attribution = self._build_task_attribution(
+            task_receipt=task_receipt_vm,
+            backend_name=backend_name,
+            fallback_op_key=art_key,
+        )
         clean_bytes, _, _ = sanitize_and_strip_exif(raw_bytes)
         mime, _ext, etag = self._write_image_by_key(
             self.map_art_dir,
@@ -1224,20 +1317,23 @@ class SceneArtGenerationMixin:
             ai_backdrop_key=art_key,
             world_id=world.world_id,
         )
-        return await self._make_art_response_async(
-            art_key=art_key,
-            raw_bytes=clean_bytes,
-            mime=mime,
-            etag=etag,
-            target="vector",
-            mode="ai_art",
-            backend=backend_name,
-            cached=False,
-            prompt_preview=prompt,
-            state_update=state_upd,
-            version=ver,
-            message=f"已通过「{backend_name}」绘制并永久缓存手绘地图底图！如地标略有偏移可点「微调地标位置」拖拽校准。",
-        )
+        return {
+            **(await self._make_art_response_async(
+                art_key=art_key,
+                raw_bytes=clean_bytes,
+                mime=mime,
+                etag=etag,
+                target="vector",
+                mode="ai_art",
+                backend=backend_name,
+                cached=False,
+                prompt_preview=prompt,
+                state_update=state_upd,
+                version=ver,
+                message=f"已通过「{backend_name}」绘制并永久缓存手绘地图底图！如地标略有偏移可点「微调地标位置」拖拽校准。",
+            )),
+            "attribution": vm_attribution,
+        }
 
     async def edit_backdrop_with_mask(
         self,
@@ -1256,8 +1352,7 @@ class SceneArtGenerationMixin:
 
         Accepts ``mask_data_url`` (white = repaint, black = keep) + ``edit_prompt`` +
         optional ``base_image_data_url`` (falls back to currently active backdrop on disk).
-        Guarantees 100% unmasked-region pixel preservation via feathered Pillow compositing
-        whenever the selected provider does not natively support binary mask inpainting.
+        Validate the selection before dispatch and always composite locally on the original pixels.
         """
         clean_edit = (edit_prompt or "").strip()
         if not clean_edit:
@@ -1270,11 +1365,24 @@ class SceneArtGenerationMixin:
         )
         tgt = (target or "indoor").strip().lower()
 
+        audience = MediaTarget.resolve(self.service, rid, world.world_id)
+
+        def verify_target():
+            if MediaTarget.resolve(self.service, rid) != audience:
+                raise ValueError("当前角色或世界已变化，请重新选择底图。")
+            if space:
+                current = self.service.storage.require_indoor_space(space.space_id, world.world_id, space.place_id)
+                if current.to_dict() != space.to_dict():
+                    raise ValueError("当前户型或底图已变化，请重新涂抹选区。")
+            else:
+                latest = self.service.storage.get_world(world.world_id)
+                if not latest or latest.vector_map != world.vector_map:
+                    raise ValueError("当前地图已变化，请重新涂抹选区。")
+
         # Resolve base image bytes: explicit data URL OR currently active cached/custom backdrop on disk
         base_bytes: bytes | None = None
         if base_image_data_url and str(base_image_data_url).strip():
-            raw_base = decode_image_input(data_url=str(base_image_data_url).strip())
-            base_bytes, _, _ = sanitize_and_strip_exif(raw_base)
+            base_bytes = decode_image_input(data_url=str(base_image_data_url).strip())
         else:
             existing_key = (
                 (space.backdrop_cache_key or space.ai_backdrop_key or space.custom_backdrop_key)
@@ -1294,10 +1402,16 @@ class SceneArtGenerationMixin:
             raise ValueError("当前没有可供局部改图的底图，请先生成 AI 底图、上传底图，或提供底图快照。")
 
         raw_mask = decode_image_input(data_url=str(mask_data_url).strip())
-        mask_bytes, _, _ = sanitize_and_strip_exif(raw_mask)
+        base_bytes, mask_bytes, _ = await asyncio.to_thread(normalize_mask_pair, base_bytes, raw_mask)
         parsed_refs = self._parse_reference_list(reference_images)
+        self._validate_reference_capabilities(
+            provider_preference=provider,
+            has_base_or_structure=True,
+            reference_images=parsed_refs,
+        )
 
-        region_hint = describe_mask_region(mask_bytes)
+        region_hint = await asyncio.to_thread(describe_mask_region, mask_bytes)
+        await asyncio.to_thread(verify_target)
         kind_desc = "top-down 2D architectural floorplan" if tgt == "indoor" else "top-down 2D illustrated pictorial map"
         full_prompt = (
             f"Localized inpainting edit on this {kind_desc}: ONLY modify {region_hint} according to this instruction: "
@@ -1306,20 +1420,25 @@ class SceneArtGenerationMixin:
         )[:1500]
 
         art_key = f"ed_{tgt[:2]}_{sanitize_role_slug(target_id)[:14]}_{uuid4().hex[:10]}"
-        generated = await self._invoke_image_backend(
-            full_prompt,
-            role_id=rid,
-            cache_key=art_key,
-            operation="mask_edit",
-            include_character=False,
-            base_image=base_bytes,
-            mask_bytes=mask_bytes,
-            reference_images=parsed_refs,
-            strength=strength,
-            reference_mode="img2img",
-            aspect_ratio="3:2",
-            provider_preference=provider,
-        )
+        task_receipt_ed: dict[str, Any] = {}
+        receipt_token_ed = _IMAGE_TASK_RECEIPT.set(task_receipt_ed)
+        try:
+            generated = await self._invoke_image_backend(
+                full_prompt,
+                role_id=rid,
+                cache_key=art_key,
+                operation="mask_edit",
+                include_character=False,
+                base_image=base_bytes,
+                mask_bytes=mask_bytes,
+                reference_images=parsed_refs,
+                strength=strength,
+                reference_mode="img2img",
+                aspect_ratio="3:2",
+                provider_preference=provider,
+            )
+        finally:
+            _IMAGE_TASK_RECEIPT.reset(receipt_token_ed)
         if generated is None:
             return {
                 "ok": False,
@@ -1330,11 +1449,18 @@ class SceneArtGenerationMixin:
             }
 
         final_bytes, backend_name = generated
-        clean_final, _, _ = sanitize_and_strip_exif(final_bytes)
+        ed_attribution = self._build_task_attribution(
+            task_receipt=task_receipt_ed,
+            backend_name=backend_name,
+            fallback_op_key=art_key,
+        )
+        clean_final = await asyncio.to_thread(composite_masked_edit, base_bytes, final_bytes, mask_bytes)
+        await asyncio.to_thread(verify_target)
         mime, _ext, etag = self._write_image_by_key(
             self.map_art_dir,
             art_key,
             clean_final,
+            media_target=audience,
             meta={
                 "target": tgt,
                 "target_id": target_id,
@@ -1361,7 +1487,7 @@ class SceneArtGenerationMixin:
             space_id=space.space_id if space is not None else None,
             world_id=world.world_id,
         )
-        return await self._make_art_response_async(
+        response = await self._make_art_response_async(
             art_key=art_key,
             raw_bytes=clean_final,
             mime=mime,
@@ -1373,8 +1499,9 @@ class SceneArtGenerationMixin:
             prompt_preview=clean_edit,
             state_update=state_upd,
             version=ver,
-            message=f"已完成局部蒙版改图（{backend_name}），未涂抹区域已完整保留！",
+            message=f"已完成局部蒙版改图（{backend_name}），选区外像素已保留。",
         )
+        return {**response, "composited": True, "attribution": ed_attribution}
 
     def save_uploaded_backdrop(
         self,

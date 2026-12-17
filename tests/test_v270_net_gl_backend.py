@@ -264,31 +264,19 @@ async def test_coalesced_fetch_survives_caller1_cancellation_and_never_deadlocks
 @pytest.mark.asyncio
 async def test_openfreemap_planet_tilejson_ttl_capped_at_1800s_and_dead_source_removed():
     assert "openfreemap" not in ALLOWED_OPEN_TILE_SOURCES
+    assert "openfreemap_vector" not in ALLOWED_OPEN_TILE_SOURCES
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         storage = MapStorage(tmp / "test.sqlite3")
         gw = GeoGateway(storage=storage, config={})
         try:
-            fake_tj = json.dumps({"tiles": ["https://tiles.openfreemap.org/planet/20261201/{z}/{x}/{y}.pbf"]}).encode()
-
-            async def _fake_get(url, **_kwargs):
-                return 200, fake_tj, "application/json"
-
-            with patch("core.geo_gateway.http_get_bytes", side_effect=_fake_get):
-                for url in (
-                    "https://tiles.openfreemap.org/planet",
-                    "https://tiles.openfreemap.org/backup_planet",
-                ):
-                    data, ctype = await gw.fetch_allowlisted_proxy_url(url)
-                    await gw.disk_cache.flush_pending_writes()
-                    assert data == fake_tj
-                    assert "json" in ctype
-                    digest = gw.disk_cache._digest(f"proxy:{url}")
-                    _, meta_path = gw.disk_cache._paths_for_digest(digest)
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    ttl = meta["expires_at"] - meta["stored_at"]
-                    assert 1700 <= ttl <= 1805, f"Expected <=1800s TTL for {url}, got {ttl}"
+            for url in (
+                "https://tiles.openfreemap.org/planet",
+                "https://tiles.openfreemap.org/backup_planet",
+            ):
+                with pytest.raises(PermissionError):
+                    await gw.fetch_allowlisted_proxy_url(url)
         finally:
             await gw.shutdown_prefetch()
             storage.close()
@@ -352,7 +340,7 @@ async def test_offline_city_search_includes_expanded_catalog_world_cities_and_ge
         remote_hits = await mgr.search_cities_async("因斯布鲁克", geo_gateway=fake_gw)
         assert len(remote_hits) == 1
         assert remote_hits[0]["name"] == "因斯布鲁克"
-        fake_gw.geo_search.assert_awaited_once_with("因斯布鲁克", mode="city", limit=8)
+        fake_gw.geo_search.assert_awaited_once_with("因斯布鲁克", mode="city", limit=8, purpose="suggest")
 
 
 @pytest.mark.asyncio
@@ -366,37 +354,26 @@ async def test_offline_tilejson_tries_backup_planet_rejects_dead_template_and_fa
             config={"http_proxy": "http://127.0.0.1:7890"},
         )
 
-        # 1. /planet fails -> falls back to /backup_planet using live get_configured_proxy (legacy http_proxy too!)
+        # 1. Without an explicit licensed offline_tile_source -> refuses bulk download cleanly
+        with pytest.raises(ValueError, match="未设置授权离线图源"):
+            await mgr._resolve_tile_template()
+
+        # 2. Licensed Protomaps TileJSON manifest resolves using live get_configured_proxy (legacy http_proxy too!)
         seen_calls: list[tuple[str, str]] = []
 
-        async def _backup_works(url, **kwargs):
+        async def _licensed_manifest(url, **kwargs):
             seen_calls.append((url, kwargs.get("proxy_url", "")))
-            if url.endswith("/planet"):
-                return 503, b"", "text/plain"
-            doc = {"tiles": ["https://tiles.openfreemap.org/planet/20261201/{z}/{x}/{y}.pbf"], "maxzoom": 14}
+            doc = {"tiles": ["https://build.protomaps.com/20261201/{z}/{x}/{y}.pbf"], "maxzoom": 14}
             return 200, json.dumps(doc).encode(), "application/json"
 
-        with patch("core.offline_packs.http_get_bytes", side_effect=_backup_works):
-            tpl, max_z = await mgr._resolve_tile_template()
-        assert tpl == "https://tiles.openfreemap.org/planet/20261201/{z}/{x}/{y}.pbf"
+        with patch("core.offline_packs.http_get_bytes", side_effect=_licensed_manifest):
+            tpl, max_z = await mgr._resolve_tile_template("https://build.protomaps.com/manifest.json")
+        assert tpl == "https://build.protomaps.com/20261201/{z}/{x}/{y}.pbf"
         assert max_z == 14
-        assert seen_calls == [
-            ("https://tiles.openfreemap.org/planet", "http://127.0.0.1:7890"),
-            ("https://tiles.openfreemap.org/backup_planet", "http://127.0.0.1:7890"),
-        ]
+        assert seen_calls == [("https://build.protomaps.com/manifest.json", "http://127.0.0.1:7890")]
 
-        # 2. Both unreachable -> MUST fail fast (NEVER return dead 0-byte /planet/{z}/{x}/{y}.pbf!)
-        mgr._resolved_ofm_template = None
-
-        async def _all_dead(_url, **_kwargs):
-            raise RuntimeError("proxy down")
-
-        with patch("core.offline_packs.http_get_bytes", side_effect=_all_dead):
-            with pytest.raises(RuntimeError, match="backup_planet"):
-                await mgr._resolve_tile_template()
-
-        # 3. Direct dead 0-byte template explicitly rejected
-        with pytest.raises(RuntimeError, match="已失效"):
+        # 3. Unallowlisted public OpenFreeMap template explicitly rejected
+        with pytest.raises(PermissionError):
             await mgr._resolve_tile_template("https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf")
 
 
@@ -404,7 +381,10 @@ async def test_offline_tilejson_tries_backup_planet_rejects_dead_template_and_fa
 async def test_offline_download_circuit_breaker_aborts_on_consecutive_failures_and_rejects_zero_tiles():
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        cfg = {"proxy_url": "http://127.0.0.1:7890"}
+        cfg = {
+            "proxy_url": "http://127.0.0.1:7890",
+            "offline_tile_source": "https://build.protomaps.com/manifest.json",
+        }
         mgr = OfflinePackManager(plugin_root=REPO_ROOT, data_dir=tmp, storage=None, config=cfg)
 
         # Simulate TileJSON succeeding, then EVERY tile returning 0-byte HTTP 200 (dead endpoint)
@@ -414,8 +394,8 @@ async def test_offline_download_circuit_breaker_aborts_on_consecutive_failures_a
         async def _zero_byte_tiles(url, **kwargs):
             nonlocal tile_attempts
             proxies_used.append(kwargs.get("proxy_url", ""))
-            if url.endswith("/planet"):
-                doc = {"tiles": ["https://tiles.openfreemap.org/planet/20261201/{z}/{x}/{y}.pbf"], "maxzoom": 14}
+            if url.endswith("/manifest.json"):
+                doc = {"tiles": ["https://build.protomaps.com/20261201/{z}/{x}/{y}.pbf"], "maxzoom": 14}
                 return 200, json.dumps(doc).encode(), "application/json"
             tile_attempts += 1
             return 200, b"", "application/x-protobuf"
@@ -563,56 +543,7 @@ async def test_scene_art_all_five_aspect_ratios_exact_64px_dimensions_across_all
             assert res_default["ok"] is True
             assert pc_hook_calls[0] == {"aspect_ratio": "4:3", "width": 1152, "height": 896, "size": "1152x896"}
 
-            # 4) nai_image bridge receives exact ratio + 64px width/height (and size on edit) for all 5 ratios
-            nai_reqs: list[dict] = []
-
-            class _FakeNaiApi:
-                async def generate_for_companion(self, _caller, req):
-                    nai_reqs.append(dict(req))
-                    img_path = tmp / f"nai_{len(nai_reqs)}.png"
-                    img_path.write_bytes(_make_png(req["width"], req["height"]))
-                    return {"handled": True, "image_path": str(img_path)}
-
-            bridge_nai = SceneArtBridge(svc, host_api_fn=lambda: None)
-            bridge_nai._discover_nai_api = lambda: _FakeNaiApi()
-            for ratio, (ew, eh) in expected_dims.items():
-                got = await bridge_nai._run_nai_bridge(
-                    nai_api=_FakeNaiApi(),
-                    prompt="cozy balcony",
-                    role_id="r1",
-                    operation="generate",
-                    include_character=True,
-                    base_image=None,
-                    structure_ref=None,
-                    reference_images=(),
-                    strength=0.6,
-                    reference_mode="vibe",
-                    aspect_ratio=ratio,
-                )
-                assert got is not None
-            assert [(r["ratio"], r["width"], r["height"]) for r in nai_reqs] == [
-                (r, w, h) for r, (w, h) in expected_dims.items()
-            ]
-            # Edit flow also passes explicit 64px size
-            nai_reqs.clear()
-            got_edit = await bridge_nai._run_nai_bridge(
-                nai_api=_FakeNaiApi(),
-                prompt="add sunset",
-                role_id="r1",
-                operation="edit",
-                include_character=True,
-                base_image=_make_png(1152, 896),
-                structure_ref=None,
-                reference_images=(),
-                strength=0.6,
-                reference_mode="img2img",
-                aspect_ratio="4:3",
-            )
-            assert got_edit is not None
-            assert nai_reqs[0]["ratio"] == "4:3"
-            assert nai_reqs[0]["size"] == "1152x896"
-
-            # 5) openai_compatible direct backend sends exact 64px size for all 5 ratios
+            # 4) openai_compatible direct backend sends exact 64px size for all 5 ratios
             oai_sizes: list[str] = []
 
             class _FakeResp:

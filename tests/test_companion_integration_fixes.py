@@ -653,7 +653,7 @@ async def test_vector_tile_pbf_retry_and_crisp_balanced_dpr(tmp_path: Path, monk
     svc = _make_service(tmp_path)
     gw = svc.geo_gateway
     try:
-        pbf_url = "https://tiles.openfreemap.org/planet/20260401/14/8936/5681.pbf"
+        pbf_url = "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2020_3857/default/g/14/8936/5681.pbf"
         calls: list[dict[str, Any]] = []
 
         async def _fake_http_get_bytes(url: str, **kwargs: Any) -> tuple[int, bytes, str]:
@@ -682,7 +682,7 @@ async def test_vector_tile_pbf_retry_and_crisp_balanced_dpr(tmp_path: Path, monk
 
         monkeypatch.setattr(gw_mod, "http_get_bytes", _fake_404)
         with pytest.raises(RuntimeError, match="HTTP 404"):
-            await gw.fetch_allowlisted_proxy_url("https://tiles.openfreemap.org/planet/20260401/14/1/1.pbf")
+            await gw.fetch_allowlisted_proxy_url("https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2020_3857/default/g/14/1/1.pbf")
         assert len(calls_404) == 1
     finally:
         svc.close()

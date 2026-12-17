@@ -7,7 +7,7 @@ free of host/sibling plugin coupling.
 Capabilities:
 1. On-demand AI Scene Art Generation (``POST /api/scene/generate-art``):
    - Integrates with ``astrbot_plugin_private_companion`` (``qzone_life_images`` /
-     native ``image`` extension), ``astrbot_plugin_nai_image``, OR standalone
+     native ``image`` extension) or standalone
      OpenAI-compatible image APIs (Image2 / Imagen / GPT-Image / Flux / Seedream).
    - Disk-caches generated high-res illustrations under ``data/scene_art/``.
 2. Hybrid AI Illustrated Floorplan & Vector Atlas Studio:
@@ -31,11 +31,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextvars
 import hashlib
 import inspect
 import io
 import json
-import logging
 import os
 import re
 import tempfile
@@ -56,6 +56,8 @@ except Exception:  # pragma: no cover
 
 try:
     from ...core.art_review_gate import ArtVisionReviewGate
+    from ...core.media_access import MediaTarget
+    from ...core.place_requests import PlaceRequest
     from ...core.map_service import (
         MapCompanionService,
         normalize_scene_auto_cooldown,
@@ -65,6 +67,7 @@ try:
         find_duplicate_photo_pin,
         format_photo_pin_caption,
         load_photo_pin_meta_map,
+        photo_capture,
         resolve_photo_pin_coords,
     )
     from ...core.proxy_config import get_configured_proxy, http_get_bytes, normalize_bypass_domains, resolve_effective_proxy
@@ -72,6 +75,8 @@ try:
     from ...core.world_models import DEFAULT_ROLE_ID, IndoorSpace, PlaceNode, SceneSnapshot, World, utc_now_iso
 except ImportError:
     from core.art_review_gate import ArtVisionReviewGate
+    from core.media_access import MediaTarget
+    from core.place_requests import PlaceRequest
     from core.map_service import (
         MapCompanionService,
         normalize_scene_auto_cooldown,
@@ -81,6 +86,7 @@ except ImportError:
         find_duplicate_photo_pin,
         format_photo_pin_caption,
         load_photo_pin_meta_map,
+        photo_capture,
         resolve_photo_pin_coords,
     )
     from core.proxy_config import get_configured_proxy, http_get_bytes, normalize_bypass_domains, resolve_effective_proxy
@@ -94,12 +100,15 @@ from ..companion_bridge import (
     invoke_external_album_image_registration,
 )
 
-logger = logging.getLogger(__name__)
-
 MAX_PHOTO_UPLOAD_BYTES = 8 * 1024 * 1024
 MAX_BACKDROP_UPLOAD_BYTES = MAX_PHOTO_UPLOAD_BYTES
 MAX_BACKDROP_HISTORY = 8
 MAX_REFERENCE_IMAGES = 3
+SUPPORTED_REFERENCE_MIME_TYPES: tuple[str, ...] = ("image/png", "image/jpeg", "image/webp")
+_IMAGE_TASK_RECEIPT: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "mc_image_task_receipt",
+    default=None,
+)
 MAX_CUSTOM_NOTE_CHARS = 500
 MAX_PROMPT_OVERRIDE_CHARS = 2200
 MAX_NEGATIVE_PROMPT_CHARS = 1200
@@ -136,16 +145,7 @@ def infer_aspect_ratio_from_size(width: int, height: int) -> str:
             best_err = err
             best_key = key
     return best_key
-SUPPORTED_PROMPT_MODES: tuple[str, ...] = ("blend_scene", "custom_priority", "raw_nai_tags")
-SUPPORTED_NAI_MODELS: tuple[dict[str, Any], ...] = (
-    {"id": "", "label": "跟随 NAI 插件设置", "curated": False, "version": "auto"},
-    {"id": "nai-diffusion-5-curated", "label": "NovelAI V5 Curated · 清爽日常推荐", "curated": True, "version": "v5"},
-    {"id": "nai-diffusion-5-full", "label": "NovelAI V5 Full · 全量精细", "curated": False, "version": "v5"},
-    {"id": "nai-diffusion-4-5-curated", "label": "NovelAI V4.5 Curated · 清爽日常", "curated": True, "version": "v4.5"},
-    {"id": "nai-diffusion-4-5-full", "label": "NovelAI V4.5 Full · 全量精细", "curated": False, "version": "v4.5"},
-    {"id": "nai-diffusion-4-curated", "label": "NovelAI V4 Curated · 清爽经典", "curated": True, "version": "v4"},
-    {"id": "nai-diffusion-4-full", "label": "NovelAI V4 Full · 全量经典", "curated": False, "version": "v4"},
-)
+SUPPORTED_PROMPT_MODES: tuple[str, ...] = ("blend_scene", "custom_priority")
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{4,96}$")
 _MARKER_NAME_RE = re.compile(r"^[0-9a-f]{64}\.(?:png|jpg|webp|gif|bin)$")
 _UNSAFE_MARKUP_RE = re.compile(rb"<\s*(?:svg|html|script|!doctype|\?xml)\b", re.IGNORECASE)
@@ -344,6 +344,7 @@ def _derive_transit_phase(transit: Mapping[str, Any] | None) -> str:
 def _extract_scene_signature_parts(snapshot: SceneSnapshot | Mapping[str, Any]) -> dict[str, str]:
     """Extract canonical ``(place_id, room_id, mood_label, time_period, transit_bucket)`` parts from snapshot."""
     if isinstance(snapshot, SceneSnapshot):
+        world_id = str(snapshot.world_id or "")
         role_id = str(snapshot.role_id or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
         place_id = str(snapshot.place_id or "").strip()
         room_id = str(snapshot.room_id or "").strip()
@@ -354,6 +355,7 @@ def _extract_scene_signature_parts(snapshot: SceneSnapshot | Mapping[str, Any]) 
         status = str(snapshot.status or "staying").strip().lower()
         transit = snapshot.transit if isinstance(snapshot.transit, Mapping) else None
     else:
+        world_id = str(snapshot.get("world_id") or "")
         role_id = str(snapshot.get("role_id") or DEFAULT_ROLE_ID).strip() or DEFAULT_ROLE_ID
         place_id = str(snapshot.get("place_id") or "").strip()
         room_id = str(snapshot.get("room_id") or "").strip()
@@ -383,6 +385,7 @@ def _extract_scene_signature_parts(snapshot: SceneSnapshot | Mapping[str, Any]) 
     else:
         signature = f"{place_id}|{room_id}|{mood_label}|{time_period}"
     return {
+        "world_id": world_id,
         "role_id": role_id,
         "place_id": place_id,
         "room_id": room_id,
@@ -813,6 +816,19 @@ def describe_mask_region(mask_bytes: bytes) -> str:
         return "the marked region"
 
 
+def _binary_selection(raw, size):
+    """Use the visible white region. Transparent white cannot authorize an edit."""
+    rgba = raw.convert("RGBA")
+    gray = rgba.convert("L")
+    mask = Image.composite(gray, Image.new("L", gray.size), rgba.getchannel("A"))
+    if mask.size != size:
+        mask = mask.resize(size, resample=getattr(Image, "Resampling", Image).NEAREST)
+    selected = mask.point(lambda pixel: 255 if pixel >= 128 else 0)
+    if selected.getbbox() is None:
+        raise ValueError("蒙版没有有效选区，请先涂抹要修改的区域。")
+    return selected
+
+
 def composite_masked_edit(
     base_bytes: bytes,
     edited_bytes: bytes,
@@ -827,36 +843,26 @@ def composite_masked_edit(
     unmasked regions).
     """
     if Image is None:
-        return edited_bytes
+        raise ValueError("缺少图片处理组件，无法验证选区。原图已保留。")
     with Image.open(io.BytesIO(base_bytes)) as base_raw, Image.open(
         io.BytesIO(edited_bytes)
     ) as edited_raw, Image.open(io.BytesIO(mask_bytes)) as mask_raw:
         if ImageOps is not None:
             base_raw = ImageOps.exif_transpose(base_raw)
             edited_raw = ImageOps.exif_transpose(edited_raw)
-        base_img = base_raw.convert("RGB")
+        mode = "RGBA" if "A" in base_raw.getbands() or "transparency" in base_raw.info else "RGB"
+        base_img = base_raw.convert(mode)
         target_size = base_img.size
-        edited_img = edited_raw.convert("RGB")
+        edited_img = edited_raw.convert(mode)
         if edited_img.size != target_size:
             resample = getattr(Image, "Resampling", Image).LANCZOS
             edited_img = edited_img.resize(target_size, resample=resample)
 
-        mask_l = mask_raw.convert("L")
-        if mask_l.size != target_size:
-            resample = getattr(Image, "Resampling", Image).BILINEAR
-            mask_l = mask_l.resize(target_size, resample=resample)
-
-        # Threshold raw binary mask so unmasked (0) regions remain strictly untouched
-        raw_binary = mask_l.point(lambda p: 255 if p >= 128 else 0)
+        raw_binary = _binary_selection(mask_raw, target_size)
         eff_feather = 0 if min(target_size) < 32 else min(int(feather_px), max(1, min(target_size) // 24))
         if eff_feather > 0 and ImageFilter is not None:
             blurred = raw_binary.filter(ImageFilter.GaussianBlur(radius=eff_feather))
-            # Clamp alpha to 0 wherever original mask was 0 -> guarantees 100% untouched unmasked pixels
-            # while feathering smoothly inside the masked edge!
-            raw_px = raw_binary.tobytes()
-            blur_px = blurred.tobytes()
-            clamped = bytes(b if r > 0 else 0 for r, b in zip(raw_px, blur_px))
-            alpha_mask = Image.frombytes("L", target_size, clamped)
+            alpha_mask = Image.composite(blurred, Image.new("L", target_size), raw_binary)
         else:
             alpha_mask = raw_binary
 
@@ -867,24 +873,29 @@ def composite_masked_edit(
 
 
 def normalize_mask_pair(base_bytes: bytes, mask_bytes: bytes) -> tuple[bytes, bytes, tuple[int, int]]:
-    """Normalize base image (RGB PNG) and binary mask (L PNG) to identical dimensions."""
+    """Decode once to the original oriented pixels and a binary, matching-size selection."""
     if Image is None:
-        return base_bytes, mask_bytes, (0, 0)
-    with Image.open(io.BytesIO(base_bytes)) as base_raw, Image.open(io.BytesIO(mask_bytes)) as mask_raw:
-        if ImageOps is not None:
-            base_raw = ImageOps.exif_transpose(base_raw)
-        base_rgb = base_raw.convert("RGB")
-        size = base_rgb.size
-        mask_l = mask_raw.convert("L")
-        if mask_l.size != size:
-            resample = getattr(Image, "Resampling", Image).BILINEAR
-            mask_l = mask_l.resize(size, resample=resample)
-        mask_bin = mask_l.point(lambda p: 255 if p >= 128 else 0)
-        b_out = io.BytesIO()
-        base_rgb.save(b_out, format="PNG")
-        m_out = io.BytesIO()
-        mask_bin.save(m_out, format="PNG")
-        return b_out.getvalue(), m_out.getvalue(), size
+        raise ValueError("缺少图片处理组件，无法验证选区。原图已保留。")
+    for raw in (base_bytes, mask_bytes):
+        if len(raw) > MAX_PHOTO_UPLOAD_BYTES or not detect_avatar_image_format(raw):
+            raise ValueError("原图或蒙版文件过大或格式无效。")
+    try:
+        with Image.open(io.BytesIO(base_bytes)) as base_raw, Image.open(io.BytesIO(mask_bytes)) as mask_raw:
+            if ImageOps is not None:
+                base_raw = ImageOps.exif_transpose(base_raw)
+                mask_raw = ImageOps.exif_transpose(mask_raw)
+            mode = "RGBA" if "A" in base_raw.getbands() or "transparency" in base_raw.info else "RGB"
+            base = base_raw.convert(mode)
+            base.info.clear()
+            mask = _binary_selection(mask_raw, base.size)
+            b_out, m_out = io.BytesIO(), io.BytesIO()
+            base.save(b_out, format="PNG")
+            mask.save(m_out, format="PNG")
+            if max(b_out.tell(), m_out.tell()) > MAX_PHOTO_UPLOAD_BYTES:
+                raise ValueError("转换后的原图或蒙版超过 8 MB，请缩小图片。")
+            return b_out.getvalue(), m_out.getvalue(), base.size
+    except OSError as exc:
+        raise ValueError("无法读取原图或蒙版，请检查文件。") from exc
 
 
 def _parse_viewbox_dims(viewbox: Any) -> tuple[float, float]:

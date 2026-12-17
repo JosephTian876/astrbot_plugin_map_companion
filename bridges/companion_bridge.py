@@ -2,7 +2,7 @@
 
 Implements ``pc_hook_contract.md`` 100%:
 - Synchronous ``companion_v2_status()`` (``companion.provider-status.v1``)
-- Dynamic discovery of ``get_private_companion_api()`` via ``sys.modules``
+- Exact discovery through the active AstrBot Star registry
 - ``register_world_provider()`` with all 7 callbacks (A–G)
 - Strict ``<= 120``-token ``prompt_context`` compaction
 - Strict ``<= 80``-char ``visual_brief`` compaction
@@ -17,17 +17,22 @@ import base64
 import copy
 import hashlib
 import inspect
+import functools
 import json
-import logging
 import re
-import sys
 import time
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
+
+from . import diagnostics
+from .extension_window import COMPANION_ID, ExtensionWindow, active_star
+from .readonly_role import RoleReader
+from .approved_artifacts import ApprovedArtifacts, ArtifactError
 
 try:
     from ..core.fog_of_war import (
@@ -40,13 +45,15 @@ try:
     from ..core.map_service import MapCompanionService
     from ..core.photo_autonomy import format_photo_pin_caption, resolve_photo_pin_coords
     from ..core.presence_fsm import PresenceFSM
-    from ..core.room_sync import normalize_wardrobe_preview, sanitize_daily_outfit, sanitize_outfit_text
+    from ..core.room_sync import normalize_room_sync_payload as normalize_room_document, sanitize_daily_outfit, sanitize_outfit_text
     from ..core.sleep_sync import extract_sleep_state, is_ambient_slice_fresh
     from ..core.weather_service import get_local_time_info
     from ..core.world_context_writer import (
         build_scene_visual_brief_text,
         build_world_live_context,
     )
+    from ..core.media_access import MediaTarget
+    from ..core.services.role_scope import current_memory_target
     from ..core.world_models import DEFAULT_ROLE_NAME, utc_now_iso
     from .gateway_mount import MAP_PROXY_PREFIX, MapGatewayMount
     from .peer_probe import (
@@ -68,13 +75,15 @@ except ImportError:
     from core.map_service import MapCompanionService
     from core.photo_autonomy import format_photo_pin_caption, resolve_photo_pin_coords
     from core.presence_fsm import PresenceFSM
-    from core.room_sync import normalize_wardrobe_preview, sanitize_daily_outfit, sanitize_outfit_text
+    from core.room_sync import normalize_room_sync_payload as normalize_room_document, sanitize_daily_outfit, sanitize_outfit_text
     from core.sleep_sync import extract_sleep_state, is_ambient_slice_fresh
     from core.weather_service import get_local_time_info
     from core.world_context_writer import (
         build_scene_visual_brief_text,
         build_world_live_context,
     )
+    from core.media_access import MediaTarget
+    from core.services.role_scope import current_memory_target
     from core.world_models import DEFAULT_ROLE_NAME, utc_now_iso
     from bridges.gateway_mount import MAP_PROXY_PREFIX, MapGatewayMount
     from bridges.peer_probe import (
@@ -85,8 +94,6 @@ except ImportError:
         settle_awaitable,
     )
     from bridges.scene_whisper import MapSceneWhisperRouter
-
-logger = logging.getLogger(__name__)
 
 PLUGIN_ID = "astrbot_plugin_map_companion"
 STATUS_SCHEMA = "companion.provider-status.v1"
@@ -257,42 +264,11 @@ def _clean_text(value: Any, max_len: int) -> str:
     return " ".join(str(value or "").split())[:max_len]
 
 
-def normalize_room_sync_payload(
-    raw: Mapping[str, Any] | None,
-    *,
-    default_origin: str = "private_companion",
-) -> dict[str, Any] | None:
-    """Normalize a ``companion.room-sync.v1`` document (transport hygiene only, no semantics).
-
-    Returns ``None`` when ``raw`` is not a mapping or declares a different schema.
-    """
+def normalize_room_sync_payload(raw: Mapping[str, Any] | None, *, default_origin="private_companion"):
+    """Use the shared schema without converting nested lighting into a string."""
     if not isinstance(raw, Mapping):
         return None
-    schema = str(raw.get("schema") or ROOM_SYNC_SCHEMA).strip()
-    if schema != ROOM_SYNC_SCHEMA:
-        return None
-    origin = str(raw.get("origin") or default_origin).strip().lower()
-    if origin not in ROOM_SYNC_ORIGINS:
-        origin = default_origin
-
-    def _section(name: str, keys: tuple[str, ...], max_len: int = 240) -> dict[str, str]:
-        src = raw.get(name)
-        if not isinstance(src, Mapping):
-            return {}
-        return {k: _clean_text(src.get(k), max_len if not k.endswith("_url") else 1024) for k in keys if src.get(k) not in (None, "")}
-
-    decor = raw.get("decor_style") or raw.get("houseStyle") or raw.get("house_style") or ""
-    return {
-        "schema": ROOM_SYNC_SCHEMA,
-        "role_id": _clean_text(raw.get("role_id"), 120),
-        "user_id": _clean_text(raw.get("user_id"), 160),
-        "origin": origin,
-        "decor_style": _clean_text(decor, 48).lower(),
-        "window": _section("window", ("weather_code", "weather_label", "solar_phase", "lighting"), 64),
-        "wardrobe": normalize_wardrobe_preview(raw.get("wardrobe") if isinstance(raw.get("wardrobe"), Mapping) else None),
-        "travel_frame": _section("travel_frame", ("photo_url", "place_id", "place_name", "captured_at")),
-        "updated_at": _clean_text(raw.get("updated_at"), 64) or utc_now_iso(),
-    }
+    return normalize_room_document({"origin": default_origin, **raw})
 
 
 def _infer_spatial_extension(raw: Mapping[str, Any]) -> str:
@@ -338,15 +314,22 @@ def normalize_spatial_interaction(raw: Mapping[str, Any] | None) -> dict[str, An
     raw_detail = raw.get("detail")
     detail_text = _clean_text(raw_detail, 240) if isinstance(raw_detail, str) else ""
     detail_map = _json_safe_mapping(raw_detail) if isinstance(raw_detail, Mapping) else {}
-    observed_at = _clean_text(raw.get("observed_at") or raw.get("at"), 64)
+    observed_at = _clean_text(raw.get("occurred_at") or raw.get("observed_at") or raw.get("at"), 64)
     activity = _clean_text(
-        raw.get("activity") or raw.get("game_type") or raw.get("kind") or raw.get("game") or raw.get("event") or raw.get("action"),
+        raw.get("game_type") or raw.get("activity") or raw.get("kind") or raw.get("game") or raw.get("event") or raw.get("action"),
         48,
     ).lower()
     if ":" in activity and activity.startswith("native_v2:"):
         activity = activity.split(":", 1)[1]
     phase = _clean_text(raw.get("phase") or raw.get("state"), 24).lower()
-    raw_kind = _clean_text(raw.get("kind"), 48).lower()
+    raw_kind = _clean_text(raw.get("kind") or raw.get("event"), 48).lower()
+    if extension == "together" and (not raw.get("activity") or activity.startswith("together_")):
+        mode = str(raw.get("mode") or "").strip().lower()
+        activity = {"call": "voice_call", "video_call": "video_call", "watch": "watch_party"}.get(
+            mode, "watch_party" if raw_kind.startswith("together_") else activity
+        )
+    if not phase and raw.get("active") is False:
+        phase = "end"
     if not phase and raw_kind:
         if raw_kind.endswith(("_created", "_started", "_joined", "_opened")):
             phase = "start"
@@ -356,25 +339,30 @@ def normalize_spatial_interaction(raw: Mapping[str, Any] | None) -> dict[str, An
             phase = "update"
     out: dict[str, Any] = {
         "schema": SPATIAL_INTERACTION_SCHEMA,
-        "source": extension or src_field or "together",
-        "extension": extension or src_field or "together",
+        "source": extension or src_field,
+        "extension": extension or src_field,
         "action": _clean_text(raw.get("action"), 48).lower(),
         "kind": raw_kind or activity,
         "activity": activity,
         "user_id": _clean_text(raw.get("user_id"), 160),
-        "role_id": _clean_text(raw.get("role_id"), 120),
+        "role_id": _clean_text(raw.get("role_id"), 160),
         "scope_kind": _clean_text(raw.get("scope_kind") or raw.get("scope") or "private", 16).lower(),
         "at": observed_at,
         "observed_at": observed_at,
-        "active": bool(raw.get("active", phase != "end")),
         "label": _clean_text(raw.get("label") or raw.get("title") or detail_text, 120),
         "detail": detail_map if detail_map else detail_text,
     }
     if phase:
         out["phase"] = phase
+    if "active" in raw or phase in ("start", "update", "end"):
+        out["active"] = raw.get("active", phase != "end")
+    if "revision" in raw:
+        out["revision"] = raw["revision"]
+    if "world_id" in raw:
+        out["world_id"] = raw["world_id"]
     if "co_present" in raw:
         out["co_present"] = bool(raw.get("co_present"))
-    elif out["source"] in ("together", "game") and out["active"]:
+    elif out["source"] in ("together", "game") and out.get("active", True):
         out["co_present"] = True
     for opt_key, lim in (
         ("mode", 32),
@@ -382,18 +370,27 @@ def normalize_spatial_interaction(raw: Mapping[str, Any] | None) -> dict[str, An
         ("room_hint", 64),
         ("tag", 64),
         ("hotkey_id", 64),
-        ("session_id", 96),
-        ("match_id", 96),
+        ("session_id", 161),
+        ("match_id", 161),
         ("game", 48),
         ("game_type", 64),
     ):
         val = _clean_text(raw.get(opt_key), lim)
         if val:
             out[opt_key] = val
+    if extension == "game" and not (out.get("session_id") or out.get("match_id")) and schema == CEP_ACTIVITY_SCHEMA:
+        out["session_id"] = _clean_text(raw.get("room_id"), 161)
     for map_key in ("weather", "mood", "result", "location"):
         if isinstance(raw.get(map_key), Mapping):
             out[map_key] = _json_safe_mapping(raw[map_key])
     return out
+
+
+def _room_confirmed(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        flags = [value[k] for k in ("ok", "accepted", "synced", "applied", "saved") if k in value]
+        return bool(flags) and not value.get("scheduled") and all(flag is True for flag in flags)
+    return value is True
 
 
 def _peer_result_ok(res: Any) -> bool:
@@ -479,29 +476,9 @@ def compact_prompt_context(raw: dict[str, Any], *, max_tokens: int = 120) -> dic
     return ctx
 
 
-def discover_private_companion_api() -> Any | None:
-    """Weakly discover active ``private_companion`` Extension API from ``sys.modules``."""
-    direct = sys.modules.get("astrbot_plugin_private_companion.main")
-    candidates = [direct] if direct is not None else []
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None or mod is direct:
-            continue
-        if not (mod_name.endswith(".main") or "private_companion" in mod_name):
-            continue
-        if hasattr(mod, "get_private_companion_api"):
-            candidates.append(mod)
-
-    for mod in candidates:
-        getter = getattr(mod, "get_private_companion_api", None)
-        if not callable(getter):
-            continue
-        try:
-            api = getter()
-            if api is not None:
-                return api
-        except Exception as exc:
-            logger.debug("private_companion API discovery probe failed: %s", exc)
-    return None
+def discover_private_companion_api(context: Any | None = None) -> Any | None:
+    """Resolve the public API of the exact active host plugin."""
+    return getattr(active_star(context, COMPANION_ID), "extension_api", None)
 
 
 class CompanionBridge:
@@ -526,6 +503,11 @@ class CompanionBridge:
         self._astrbot_context: Any | None = astrbot_context or getattr(plugin, "context", None)
         self._is_enabled_fn = is_enabled_fn or (lambda: bool(service.config.get("enabled", True)))
         self._is_ready_fn = is_ready_fn or (lambda: True)
+        if scene_art_bridge is None:
+            # A standalone server may already own this service's image store.
+            server_bridge = getattr(getattr(plugin, "web_server", None), "scene_art_bridge", None)
+            if getattr(server_bridge, "service", None) is service:
+                scene_art_bridge = server_bridge
         self._scene_art_bridge: Any | None = scene_art_bridge
         self._host_api: Any | None = None
         self._registration_id: str | None = None
@@ -533,7 +515,6 @@ class CompanionBridge:
         self._resolved_role_id: str = ""
         self._pc_to_map_role_id: dict[str, str] = {}
         self._map_to_pc_role_id: dict[str, str] = {}
-        self._last_synced_schedule_sig: dict[str, str] = {}
         self._last_reconcile_mono: float = 0.0
         self._caps: PeerCapabilities | None = None
         self._accepted_callbacks: frozenset[str] = frozenset()
@@ -561,6 +542,12 @@ class CompanionBridge:
         self._mood_cache_epoch: int = 0
         self._role_profile_cache: tuple[int, bool, float, dict[str, Any]] | None = None
         self._explicit_host_api: bool = False
+        self._host_generation = 0
+        self._reader: RoleReader | None = None
+        self._connection_lock = threading.RLock()
+        self._window_keys: dict[str, tuple[Any, ...]] = {}
+        self._state_leases: dict[str, tuple[str, float, str]] = {}
+        self._activity_summaries: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self._globe_telemetry_cache: dict[tuple[str, str], tuple[float, int, dict[str, Any]]] = {}
         self._globe_telemetry_ttl_s: float = 20.0
         self._globe_refresh_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
@@ -599,6 +586,9 @@ class CompanionBridge:
 
     def clear_caches(self) -> None:
         """Clear all short-TTL bridge caches (useful on reconnect, unregister, and tests)."""
+        self._snapshot_cache_epoch += 1
+        if self._reader is not None:
+            self._reader.clear()
         self._snapshot_cache.clear()
         self.invalidate_mood_cache()
         self._role_profile_cache = None
@@ -627,7 +617,7 @@ class CompanionBridge:
                     if not self.service.storage.list_worlds(pc_rid):
                         remember(pc_rid, map_rid)
                 except Exception as exc:
-                    logger.debug("Persisting role_id alias %s -> %s skipped: %s", pc_rid, map_rid, exc)
+                    diagnostics.logger.debug("Persisting role_id alias %s -> %s skipped: %s", pc_rid, map_rid, type(exc).__name__)
         if not self._resolved_role_id or self._resolved_role_id == map_rid:
             self._resolved_role_id = pc_rid
         return pc_rid, map_rid
@@ -696,13 +686,56 @@ class CompanionBridge:
                         return False
                 except Exception:
                     return False
-        ctrl = getattr(api, "controller", None)
-        if ctrl is not None and bool(getattr(ctrl, "_terminated", False)):
+        if getattr(api, "_terminated", False) is True:
             return False
         return True
 
+    def _discover_host(self) -> Any | None:
+        if self._astrbot_context is None:
+            return discover_private_companion_api()
+        return discover_private_companion_api(self._astrbot_context)
+
+    def _window_target(self, *, role_id: str = "", user_id: str = "") -> dict[str, Any] | None:
+        api = self._host_api
+        if not isinstance(api, ExtensionWindow):
+            return None
+        grant = api.target(role_id=role_id, user_id=user_id)
+        key = tuple(grant.get(k) for k in ("authorization_version", "account_id", "role_id", "window_id"))
+        slot = grant.get("role_id") or role_id or ""
+        if self._window_keys.get(slot) != key:
+            self._window_keys[slot] = key
+            self.clear_caches()
+            self._resolved_user_id = ""
+            self._resolved_role_id = ""
+            self._state_leases.clear()
+            self._activity_summaries.clear()
+            self._last_reconcile_mono = 0.0
+            invalidator = getattr(self.service, "_memory_cache_invalidator", None)
+            if callable(invalidator):
+                invalidator()
+        return grant if grant["ok"] else None
+
+    def _available_api(self, explicit: Any = None) -> Any | None:
+        if not self._is_enabled_fn() or self.service.config.get("enable_companion_bridge", True) is not True:
+            return None
+        if explicit is not None:
+            return explicit
+        if isinstance(self._host_api, ExtensionWindow):
+            return self._host_api if self._host_api.is_active() else None
+        if self._host_api is not None:
+            if not self._explicit_host_api and self._astrbot_context is not None and self._discover_host() is not self._host_api:
+                return None
+            return self._host_api if self._is_host_api_alive(self._host_api) else None
+        return None
+
     @property
     def is_connected(self) -> bool:
+        if not self._is_enabled_fn() or self.service.config.get("enable_companion_bridge", True) is not True:
+            return False
+        if isinstance(self._host_api, ExtensionWindow):
+            return self._host_api.registered and self._host_api.is_active()
+        if self._reader is not None:
+            return self._reader.connected
         has_binding = bool(
             self._host_api is not None
             and (
@@ -721,14 +754,20 @@ class CompanionBridge:
         if not self._is_host_api_alive(self._host_api):
             return False
         if not self._explicit_host_api:
-            live_api = discover_private_companion_api()
-            if live_api is not None and live_api is not self._host_api and self._is_host_api_alive(live_api):
+            live_api = self._discover_host()
+            if live_api is not self._host_api:
                 return False
         return True
 
     @property
     def host_handles_context_injection(self) -> bool:
         """True ONLY when the connected host injects map context (False in Tier-0 vanilla readonly mode)."""
+        if isinstance(self._host_api, ExtensionWindow):
+            grant = self._window_target()
+            return bool(
+                grant and "external_state.write" in grant["capabilities"]
+                and (self._state_current(grant) or self._cep_context_token)
+            )
         return bool(
             self.is_connected
             and (self._cep_context_token or self._cep_v2_state_active or self._registration_id)
@@ -772,7 +811,7 @@ class CompanionBridge:
     # ------------------------------------------------ Capability probing
     def _peer(self, api: Any | None = None) -> PeerCapabilities | None:
         """Resolve (and cache per host object) the probed capabilities of ``private_companion``."""
-        target = api if api is not None else (self._host_api or discover_private_companion_api())
+        target = self._available_api(api)
         if target is None:
             return None
         if self._caps is None or self._caps.owner is not target:
@@ -793,7 +832,7 @@ class CompanionBridge:
                 return {}
             return _json_safe_mapping(raw)
         except Exception as exc:
-            logger.debug("Host capabilities() probe skipped: %s", exc)
+            diagnostics.logger.debug("Host capabilities() probe skipped: %s", type(exc).__name__)
             return {}
 
     def host_capabilities(self) -> dict[str, Any]:
@@ -856,6 +895,52 @@ class CompanionBridge:
         }
 
     # -------------------------------------------------- Hook 2: Registration
+    def _guard_listener(self, api: Any, fn: Callable[..., Any], capability: str) -> Callable[..., Any]:
+        """An old subscription cannot become active again just because a new host is live."""
+        generation = self._host_generation
+
+        @functools.wraps(fn)
+        def guarded(*args: Any, **kwargs: Any) -> Any:
+            if generation != self._host_generation or self._host_api is not api or not self.is_connected:
+                return None
+            if isinstance(api, ExtensionWindow):
+                request = args[0] if args else kwargs.get("request") or kwargs.get("payload")
+                if kwargs.get("scope") == "group" and fn in (self._get_cep_context, self._get_cep_visual_brief):
+                    return fn(*args, **kwargs)
+                grant = api.callback_target(request, capability)
+                if not grant:
+                    return None
+                if fn == self._get_cep_context and self._state_current(grant):
+                    return None
+            return fn(*args, **kwargs)
+
+        return guarded
+
+    def _state_current(self, grant: Mapping[str, Any], *, renew_in: float = 0.0) -> bool:
+        lease = self._state_leases.get(grant["window_id"])
+        return bool(
+            lease and lease[0] == grant["authorization_version"]
+            and lease[1] > time.monotonic() + renew_in
+        )
+
+    def refresh_authorized_window(self, *, role_id: str = "") -> None:
+        """Renew only an authorized state slot and refresh metadata without replaying events."""
+        api = self._available_api()
+        if not isinstance(api, ExtensionWindow):
+            return
+        grant = self._window_target(role_id=role_id)
+        if not grant:
+            return
+        if "external_state.write" in grant["capabilities"] and not self._state_current(grant, renew_in=120):
+            self.sync_cep_v2_external_state(role_id=role_id)
+        if "role_activities.read" in grant["capabilities"]:
+            try:
+                rows = api.activities(role_id)
+                if api is self._host_api and api.current(grant):
+                    self._activity_summaries[grant["window_id"]] = (grant["authorization_version"], rows)
+            except Exception as exc:
+                diagnostics.logger.debug("Role activities unavailable: %s", type(exc).__name__)
+
     def _register_cep_v1_hooks(self, caps: PeerCapabilities, plugin_obj: Any) -> bool:
         """Register 100% map-owned extensions via CEP v1 generic microkernel hooks.
 
@@ -866,7 +951,11 @@ class CompanionBridge:
         4. ``companion_whisper`` -> map-owned scene/streetview/capsule whisper router
         5. ``register_ui_extension_card`` -> cottage extension entry card
         """
-        is_active = lambda: bool(self._is_enabled_fn() and self._is_ready_fn())  # noqa: E731
+        generation = self._host_generation
+
+        def is_active():
+            return generation == self._host_generation and self._is_enabled_fn() and self._is_ready_fn()
+
         registered_any = False
 
         # Hook 1: ContextProviderRegistry
@@ -874,9 +963,9 @@ class CompanionBridge:
         if reg_ctx is not None:
             ctx_offered: dict[str, Any] = {
                 "display_name": "陪伴地图 · 世界伴侣",
-                "get_context": self._get_cep_context,
-                "get_visual_brief": self._get_cep_visual_brief,
-                "poll_proactive": self.poll_proactive_candidates,
+                "get_context": self._guard_listener(caps.owner, self._get_cep_context, "external_state.write"),
+                "get_visual_brief": self._guard_listener(caps.owner, self._get_cep_visual_brief, "external_state.write"),
+                "poll_proactive": self._guard_listener(caps.owner, self.poll_proactive_candidates, "proactive.signal"),
                 "priority": 50,
                 "is_active": is_active,
                 "timeout_seconds": 3.0,
@@ -889,7 +978,7 @@ class CompanionBridge:
                     self._cep_context_token = str(tok or PLUGIN_ID)
                     registered_any = True
                 except Exception as exc:
-                    logger.warning("CEP v1 register_context_provider failed: %s", exc)
+                    diagnostics.logger.warning("CEP v1 register_context_provider failed: %s", type(exc).__name__)
 
         # Hook 2: ExtensionEventBus (6 neutral topics incl. room.state_synced)
         sub_ev = caps.get("subscribe_event")
@@ -902,7 +991,13 @@ class CompanionBridge:
                 ("media.generated", self._on_cep_media_generated),
                 ("room.state_synced", self._on_cep_room_state_synced),
             )
+            permissions = {
+                "device.context_updated": "device_context.read", "moment.created": "artifacts.read",
+                "role.state_changed": "role_context.read", "activity.interaction": "role_activities.read",
+                "media.generated": "artifacts.read", "room.state_synced": "room_state.sync",
+            }
             for topic, handler in topic_handlers:
+                handler = self._guard_listener(caps.owner, handler, permissions[topic])
                 sub_kwargs = sub_ev.filter_kwargs({"subscriber_id": PLUGIN_ID, "is_active": is_active})
                 if not sub_ev.missing_required(2, sub_kwargs):
                     try:
@@ -910,7 +1005,7 @@ class CompanionBridge:
                         self._cep_event_tokens.append((topic, str(sub_tok or f"{PLUGIN_ID}:{topic}")))
                         registered_any = True
                     except Exception as exc:
-                        logger.debug("CEP v1 subscribe_event(%s) failed: %s", topic, exc)
+                        diagnostics.logger.debug("CEP v1 subscribe_event(%s) failed: %s", topic, type(exc).__name__)
 
         # Hook 3: GatewayExtensionMount (/map/* & /map/ws reverse proxy owned by map_companion)
         reg_gw = caps.get("register_gateway_extension")
@@ -928,6 +1023,7 @@ class CompanionBridge:
                 "ws_handler": self._gateway_mount.handle_ws,
                 "status_fn": self._gateway_mount.status,
                 "plugin_id": PLUGIN_ID,
+                "plugin": self._plugin,
                 "capabilities_key": "map",
                 "feature_key": "map_proxy",
                 "is_active": is_active,
@@ -939,7 +1035,7 @@ class CompanionBridge:
                     self._cep_gateway_token = str(gw_tok or "map")
                     registered_any = True
                 except Exception as exc:
-                    logger.warning("CEP v1 register_gateway_extension failed: %s", exc)
+                    diagnostics.logger.warning("CEP v1 register_gateway_extension failed: %s", type(exc).__name__)
 
         # Hook 4: companion_whisper() -> map-owned scene/streetview/capsule whisper router
         whisper = caps.get("companion_whisper")
@@ -982,7 +1078,7 @@ class CompanionBridge:
                     "action_label": "前往漫游",
                     "supports_theme_sync": True,
                 },
-                "get_telemetry": self._get_cep_globe_telemetry,
+                "get_telemetry": self._guard_listener(caps.owner, self._get_cep_globe_telemetry, "external_state.write"),
             }
             try:
                 if reg_card.can_call(card_spec):
@@ -996,7 +1092,7 @@ class CompanionBridge:
                         self._cep_ui_card_token = str(card_tok or "map_companion")
                         registered_any = True
             except Exception as exc:
-                logger.debug("CEP v1 register_ui_extension_card failed: %s", exc)
+                diagnostics.logger.debug("CEP v1 register_ui_extension_card failed: %s", type(exc).__name__)
 
         # Hook 6 (CEP v2): companion.external-state.v1 & companion.external-proactive.v1
         if caps.get("put_external_state") is not None:
@@ -1045,9 +1141,14 @@ class CompanionBridge:
         pin_requested = merged.get("pin_to_map")
         if pin_requested is None and "pin_to_map" in extras:
             pin_requested = extras.get("pin_to_map")
-        if pin_requested is None:
+        if isinstance(self._host_api, ExtensionWindow):
+            pin_requested = payload.get("pin_to_map")
+            if any(inner.get(key) and inner[key] != payload.get(key)
+                   for key in ("window_id", "account_id", "role_id", "user_id")):
+                return {"pinned": False, "pinned_to_map": False, "reason": "identity_conflict"}
+        elif pin_requested is None:
             pin_requested = bool(self.service.config.get("auto_pin_mobile_moments", False))
-        if not bool(pin_requested):
+        if pin_requested is not True:
             return {"pinned": False, "pin_id": "", "pinned_to_map": False, "map_pin_id": "", "skipped": True}
 
         loc = merged.get("location") if isinstance(merged.get("location"), Mapping) else {}
@@ -1061,7 +1162,9 @@ class CompanionBridge:
             "caption": str(merged.get("caption") or "").strip(),
             "artifact_id": str(merged.get("moment_id") or merged.get("artifact_id") or "").strip(),
             "taken_at": str(merged.get("taken_at") or "").strip(),
-            "thumb_ref": str(merged.get("thumb_ref") or merged.get("photo_url") or merged.get("file_path") or "").strip(),
+            "thumb_ref": str(merged.get("thumb_ref") or merged.get("photo_url") or "").strip(),
+            "window_id": merged.get("window_id"), "account_id": merged.get("account_id"),
+            "world_id": merged.get("world_id") or extras.get("world_id"),
         }
         if lat is not None and lng is not None:
             event["lat"] = lat
@@ -1073,12 +1176,10 @@ class CompanionBridge:
             "image_base64",
             "base64",
             "data_url",
-            "file_path",
-            "image_path",
         ):
             if merged.get(media_key) not in (None, ""):
                 event[media_key] = merged[media_key]
-        res = self.on_photo_generated(event)
+        res = self.on_photo_generated(event, _confirmed_moment=True)
         out = dict(res) if isinstance(res, Mapping) else {"pinned": False}
         pinned = bool(out.get("pinned", False))
         pin_id = str(out.get("pin_id") or "")
@@ -1103,13 +1204,28 @@ class CompanionBridge:
                 asyncio.run_coroutine_threadsafe(result, main_loop)
                 return {"accepted": True, "dispatched": "main_loop"}
             except Exception as exc:
-                logger.debug("CEP coroutine dispatch onto main_loop skipped: %s", exc)
+                diagnostics.logger.debug("CEP coroutine dispatch onto main_loop skipped: %s", type(exc).__name__)
         return result
+
+    def _needs_calendar_worker(self) -> bool:
+        enabled = getattr(self.service, "uses_title_semantics", None)
+        if not callable(enabled) or not enabled():
+            return False
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return True
 
     def _on_cep_role_state_changed(self, payload: Mapping[str, Any] | None = None) -> Any:
         """CEP v1 ``role.state_changed`` subscriber (sleep, room_hint, room_sync, schedule, role_state, mood)."""
         if not self._is_enabled_fn() or not isinstance(payload, Mapping):
             return {"accepted": False}
+        if self._needs_calendar_worker() and not (
+            payload.get("kind") in ("sleep", "room_hint", "room_sync", "mood")
+            or payload.get("schema") == ROOM_SYNC_SCHEMA
+        ):
+            return asyncio.to_thread(self._on_cep_role_state_changed, dict(payload))
         self.invalidate_snapshot_cache()
         raw_rid = str(payload.get("role_id") or "").strip()
         map_rid = ""
@@ -1139,16 +1255,16 @@ class CompanionBridge:
             }
             if raw_rid and not sched_ev.get("role_id"):
                 sched_ev["role_id"] = raw_rid
-            items = sched_ev.get("items")
             snap: dict[str, Any] | None = None
-            if not (isinstance(items, list) and any(isinstance(it, Mapping) for it in items)):
+            if "items" not in sched_ev:
                 snap = self.get_companion_snapshot(role_id=raw_rid or map_rid)
-                snap_items = snap.get("today_calendar_items")
-                if isinstance(snap_items, list) and snap_items:
-                    sched_ev["items"] = list(snap_items)
-                elif isinstance(snap.get("active_calendar_item"), Mapping) and snap["active_calendar_item"]:
-                    sched_ev["items"] = [dict(snap["active_calendar_item"])]
-            commit_res = self.on_schedule_committed(sched_ev)
+                sched_ev = {**snap, "items": snap.get("today_calendar_items")}
+            commit_res = (
+                self._commit_calendar(sched_ev, role_id=map_rid or self.resolve_map_role_id(raw_rid), from_snapshot=True)
+                if snap is not None else self.on_schedule_committed(sched_ev)
+            )
+            if not commit_res.get("accepted") or not sched_ev.get("items") or commit_res.get("skipped"):
+                return commit_res
             try:
                 reconcile_snap = dict(snap) if isinstance(snap, Mapping) else self.get_companion_snapshot(role_id=raw_rid or map_rid)
                 if isinstance(payload.get("active_calendar_item"), Mapping) and payload["active_calendar_item"]:
@@ -1157,7 +1273,7 @@ class CompanionBridge:
                 if callable(reconciler) and isinstance(reconcile_snap, Mapping):
                     reconciler(role_id=map_rid or None, snapshot=reconcile_snap)
             except Exception as exc:
-                logger.debug("Post-schedule authoritative presence reconcile skipped: %s", exc)
+                diagnostics.logger.debug("Post-schedule authoritative presence reconcile skipped: %s", type(exc).__name__)
             return {"accepted": True, **commit_res}
         is_role_state_ev = (
             kind in ("role_state", "state", "location", "busy")
@@ -1207,7 +1323,7 @@ class CompanionBridge:
                 if callable(reconciler):
                     reconciler(role_id=map_rid or None, snapshot=merged)
             except Exception as exc:
-                logger.debug("CEP v1 role_state reconcile skipped: %s", exc)
+                diagnostics.logger.debug("CEP v1 role_state reconcile skipped: %s", type(exc).__name__)
             return {"accepted": True}
         if kind == "mood":
             return {"accepted": True}
@@ -1217,16 +1333,10 @@ class CompanionBridge:
         """CEP v1 ``activity.interaction`` subscriber for neutral companion activities."""
         if not self._is_enabled_fn() or not isinstance(payload, Mapping):
             return None
-        enriched = dict(payload)
-        inferred_ext = _infer_spatial_extension(enriched)
-        if inferred_ext:
-            enriched.setdefault("extension", inferred_ext)
-            enriched.setdefault("source", inferred_ext)
-            enriched.setdefault("schema", SPATIAL_INTERACTION_SCHEMA)
-        elif str(enriched.get("schema") or "").strip() == CEP_ACTIVITY_SCHEMA:
-            enriched.setdefault("extension", "together")
-            enriched.setdefault("source", "together")
-        return self._dispatch_cep_result(self.on_presence_interaction(enriched))
+        if not payload.get("window_id") and not (payload.get("role_id") and payload.get("user_id")):
+            return {"accepted": False, "reason": "missing_attribution"}
+        self.invalidate_snapshot_cache()
+        return self._dispatch_cep_result(self.on_spatial_interaction(payload))
 
     def _on_cep_media_generated(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
         """CEP v1 ``media.generated`` subscriber for generated scene/companion images."""
@@ -1252,22 +1362,40 @@ class CompanionBridge:
         role_id: str = "",
         ttl_seconds: int = 900,
         host_api: Any | None = None,
+        expected_scene: tuple[str, str, str, str, str] | None = None,
+        note: str = "",
     ) -> dict[str, Any]:
         """Push declarative map/room location into CEP v2 ``companion.external-state.v1``."""
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return {"ok": False, "reason": "bridge_disabled"}
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
         caps = self._peer(api)
         put_fn = caps.get("put_external_state") if caps is not None else None
         if put_fn is None:
             return {"ok": False, "reason": "cep_v2_external_state_absent"}
 
-        eff_scope = "group" if str(scope or "").strip().lower() == "group" else "private"
-        eff_uid, eff_rid = self._resolve_bound_identity(api, user_id=user_id, role_id=role_id)
+        eff_scope = "private" if scope == "private" else "group"
+        grant = None
+        token = self._cep_v2_state_token or None
+        if isinstance(api, ExtensionWindow):
+            grant = api.target(role_id=role_id, user_id=user_id)
+            if not grant["ok"]:
+                return grant
+            if eff_scope != "private" or "external_state.write" not in grant["capabilities"]:
+                return {"ok": False, "reason": "capability_denied"}
+            prior = self._state_leases.get(grant["window_id"])
+            token = prior[2] if prior and prior[0] == grant["authorization_version"] else None
+            eff_uid, eff_rid = grant["user_id"], grant["role_id"]
+        else:
+            eff_uid, eff_rid = self._resolve_bound_identity(api, user_id=user_id, role_id=role_id)
         state = self._compute_location_state({"role_id": role_id} if role_id else None, scope=eff_scope, prompt_max_tokens=95)
         snap = state["snap"]
         place = state["place"]
         world = state["world"]
+        if expected_scene and expected_scene != (
+            world.role_id, world.world_id, place.place_id, snap.room_id or "", self.service.private_owner(world.role_id),
+        ):
+            return {"ok": False, "reason": "scene_changed"}
         active_room = None
         if not state["is_group"] and snap.room_id and snap.status not in ("commuting", "in_transit"):
             try:
@@ -1285,16 +1413,19 @@ class CompanionBridge:
             "busy_hint": "soft" if snap.status in ("commuting", "in_transit") else "none",
             "usage_hints": ["chat_ambient", "daily_selfie"],
             "exclude_actions": ["image.edit", "cosplay"],
-            "revision": int(getattr(self.service, "_state_revision", 0) or 0),
+            "revision": self.service.current_state_revision(),
             "updated_at": utc_now_iso(),
         }
+        if note and not state["is_group"]:
+            payload["facts"]["scene_note"] = note.strip()[:160]
         offered_kwargs: dict[str, Any] = {
             "user_id": eff_uid,
             "role_id": eff_rid,
             "scope": eff_scope,
             "ttl_seconds": max(60, min(3600, int(ttl_seconds or 900))),
             "priority": 50,
-            "token": self._cep_v2_state_token or None,
+            "token": token,
+            **({"authorization_version": grant["authorization_version"]} if grant else {}),
         }
         call_kwargs = put_fn.filter_kwargs(offered_kwargs)
         if put_fn.missing_required(3, call_kwargs):
@@ -1305,22 +1436,31 @@ class CompanionBridge:
                 try:
                     task = asyncio.get_running_loop().create_task(res)
                     task.add_done_callback(lambda t: t.cancelled() or t.exception())
-                    res = {"ok": True, "scheduled": True}
+                    return {"ok": False, "scheduled": True, "reason": "pending"}
                 except RuntimeError:
                     discard_awaitable(res)
                     return {"ok": False, "reason": "async_requires_loop"}
             if isinstance(res, Mapping):
                 tok = str(res.get("token") or "")
+                if grant:
+                    if not _peer_result_ok(res):
+                        return {"ok": False, "reason": res.get("reason") or res.get("error") or "rejected"}
+                    if api is not self._host_api or not api.current(grant):
+                        return {"ok": False, "reason": "authorization_changed"}
+                    self._state_leases[grant["window_id"]] = (
+                        grant["authorization_version"], time.monotonic() + offered_kwargs["ttl_seconds"], tok,
+                    )
+                    return {"ok": True, "ttl_seconds": offered_kwargs["ttl_seconds"]}
                 if tok:
                     self._cep_v2_state_token = tok
                 return {"ok": _peer_result_ok(res), "result": dict(res), "payload": payload}
             if isinstance(res, str) and res.strip():
                 self._cep_v2_state_token = res.strip()
                 return {"ok": True, "token": self._cep_v2_state_token, "payload": payload}
-            return {"ok": bool(res is not False), "payload": payload}
+            return {"ok": res is True, "payload": payload}
         except Exception as exc:
-            logger.debug("CEP v2 put_external_state failed: %s", exc)
-            return {"ok": False, "reason": str(exc)}
+            diagnostics.logger.debug("CEP v2 put_external_state failed: %s", type(exc).__name__)
+            return {"ok": False, "reason": "host_unavailable"}
 
     def record_cep_v2_afterglow(
         self,
@@ -1338,7 +1478,7 @@ class CompanionBridge:
         """Push an idempotent map experience afterglow via CEP v2 ``record_external_afterglow``."""
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return {"ok": False, "reason": "bridge_disabled"}
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
         caps = self._peer(api)
         rec_fn = caps.get("record_external_afterglow") if caps is not None else None
         if rec_fn is None:
@@ -1369,15 +1509,23 @@ class CompanionBridge:
                     return {"ok": False, "reason": "async_requires_loop"}
             return {"ok": _peer_result_ok(res), "result": dict(res) if isinstance(res, Mapping) else res}
         except Exception as exc:
-            logger.debug("CEP v2 record_external_afterglow failed: %s", exc)
+            diagnostics.logger.debug("CEP v2 record_external_afterglow failed: %s", type(exc).__name__)
             return {"ok": False, "reason": str(exc)}
 
     def try_register(self, host_api: Any | None = None) -> bool:
+        with self._connection_lock:
+            return self._register_active_host(host_api)
+
+    def _register_active_host(self, host_api: Any | None = None) -> bool:
         """Register with ``private_companion`` via CEP v1 pure opt-in hooks (with legacy fallback)."""
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return False
+        if self._reader and self._reader.active() and (host_api is None or host_api is self._host_api):
+            return self._reader.connected
         if host_api is not None:
-            if self.is_connected and self._host_api is host_api:
+            if self.is_connected and (
+                self._host_api is host_api or isinstance(self._host_api, ExtensionWindow) and self._host_api.matches(host_api)
+            ):
                 return True
             if self._host_api is not None:
                 self.unregister(_close_mount=True)
@@ -1387,14 +1535,31 @@ class CompanionBridge:
             if self._host_api is not None:
                 self.unregister(_close_mount=True)
 
-        api = host_api or discover_private_companion_api()
+        api = host_api or self._discover_host()
         if api is None or not self._is_host_api_alive(api):
             return False
+        plugin_obj = self._plugin or self
+        if callable(getattr(api, "get_extension_target", None)):
+            raw_api = api
+            generation = self._host_generation
+
+            def active() -> bool:
+                return bool(
+                    generation == self._host_generation and self._is_enabled_fn() and self._is_ready_fn()
+                    and self.service.config.get("enable_companion_bridge", True)
+                    and self._is_host_api_alive(raw_api)
+                    and (host_api is not None or self._discover_host() is raw_api)
+                )
+
+            api = ExtensionWindow(
+                raw_api, plugin=plugin_obj, primary_role=self.service._primary_role_id(), active=active,
+            )
+            if not api.registered:
+                return False
         caps = self._peer(api)
         if caps is None:
             return False
 
-        plugin_obj = self._plugin or self
         has_cep_v1 = any(
             caps.get(m) is not None
             for m in (
@@ -1442,9 +1607,9 @@ class CompanionBridge:
                         self._accepted_callbacks = frozenset(k for k in _OPTIONAL_PROVIDER_CALLBACKS if k in accepted_kwargs)
                         legacy_ok = True
                     except Exception as exc:
-                        logger.warning("Failed to register WorldProvider with private_companion: %s", exc)
+                        diagnostics.logger.warning("Failed to register WorldProvider with private_companion: %s", type(exc).__name__)
                 else:
-                    logger.debug("register_world_provider requires unsupported params %s", sorted(missing))
+                    diagnostics.logger.debug("register_world_provider requires unsupported params %s", sorted(missing))
 
         # Tier-0 upstream vanilla private_companion readonly-snapshot fallback bridge:
         # Connects out-of-the-box for ordinary AstrBot Marketplace users running vanilla private_companion
@@ -1463,13 +1628,26 @@ class CompanionBridge:
                 self._tier0_readonly_mode = True
                 tier0_ok = True
 
+        if isinstance(api, ExtensionWindow):
+            self._cep_mode = True
+            cep_ok = True
         if not cep_ok and not legacy_ok and not tier0_ok:
-            logger.debug("private_companion detected without CEP/WorldProvider/readonly snapshot; running standalone")
+            diagnostics.logger.debug("private_companion detected without CEP/WorldProvider/readonly snapshot; running standalone")
             return False
 
         self._host_api = api
+        if isinstance(api, ExtensionWindow):
+            self.service.attach_hooks(memory_target_fn=self._window_target)
         self._explicit_host_api = host_api is not None
         self.clear_caches()
+        if tier0_ok:
+            generation = self._host_generation
+            self._reader = RoleReader(
+                api, primary=self.service._primary_role_id(),
+                active=lambda: self._host_generation == generation and self._available_api() is api,
+            )
+            self._reader.read("", "", "")
+            return self._reader.connected
         if legacy_ok:
             self._bind_secondary_listeners(caps, plugin_obj)
 
@@ -1494,7 +1672,7 @@ class CompanionBridge:
                 # Stage II outbound cottage room-sync hook (only when the service declares it).
                 attach.call(**hook_kwargs, room_sync_fn=self.push_room_sync)
         except Exception as exc:
-            logger.debug("Companion service hook binding skipped: %s", exc)
+            diagnostics.logger.debug("Companion service hook binding skipped: %s", type(exc).__name__)
 
         # Pull initial live phone device context if phone already reported before map booted.
         initial_getter = caps.first(("get_device_context", "get_world_map_user_device_context"))
@@ -1504,13 +1682,13 @@ class CompanionBridge:
                 if isinstance(initial_ctx, Mapping) and initial_ctx.get("available"):
                     self.on_user_device_context(initial_ctx)
             except Exception as exc:
-                logger.debug("Initial user device context pull skipped: %s", exc)
+                diagnostics.logger.debug("Initial user device context pull skipped: %s", type(exc).__name__)
 
         # Dynamically pull connected character's real name & profile (zero hardcoded lore!).
         try:
             self.sync_role_profile_from_host()
         except Exception as exc:
-            logger.debug("Initial companion role profile sync skipped: %s", exc)
+            diagnostics.logger.debug("Initial companion role profile sync skipped: %s", type(exc).__name__)
 
         # On CEP v1/v2 or Tier-0 connections, immediately pull authoritative snapshot & reconcile
         # schedule + current indoor room/activity so restarts never miss events!
@@ -1518,14 +1696,16 @@ class CompanionBridge:
             try:
                 self.reconcile_from_host_snapshot(force=True)
             except Exception as exc:
-                logger.debug("Initial host snapshot reconciliation skipped: %s", exc)
-        if self._cep_v2_state_active:
+                diagnostics.logger.debug("Initial host snapshot reconciliation skipped: %s", type(exc).__name__)
+        if isinstance(api, ExtensionWindow):
+            self.refresh_authorized_window()
+        elif self._cep_v2_state_active:
             try:
                 self.sync_cep_v2_external_state(scope="private")
             except Exception as exc:
-                logger.debug("Initial CEP v2 external state push skipped: %s", exc)
+                diagnostics.logger.debug("Initial CEP v2 external state push skipped: %s", type(exc).__name__)
 
-        logger.info(
+        diagnostics.logger.info(
             "Connected to private_companion (tier=%s, cep_v1=%s, cep_v2=%s, tier0=%s, legacy_reg=%s, events=%d, gateway_mount=%s, ui_card=%s)",
             self.bridge_tier,
             self._cep_mode,
@@ -1548,7 +1728,7 @@ class CompanionBridge:
                         listen.call(PLUGIN_ID, self.on_sleep_state_changed, plugin=plugin_obj) or ""
                     )
                 except Exception as exc:
-                    logger.debug("register_sleep_state_listener skipped: %s", exc)
+                    diagnostics.logger.debug("register_sleep_state_listener skipped: %s", type(exc).__name__)
         if "on_room_hint" not in self._accepted_callbacks:
             listen_hint = caps.first(("register_room_hint_listener", "register_world_hint_listener"))
             is_active = lambda: bool(self._is_enabled_fn() and self._is_ready_fn())  # noqa: E731
@@ -1565,7 +1745,7 @@ class CompanionBridge:
                         else "unregister_world_hint_listener"
                     )
                 except Exception as exc:
-                    logger.debug("%s skipped: %s", listen_hint.name, exc)
+                    diagnostics.logger.debug("%s skipped: %s", listen_hint.name, type(exc).__name__)
 
     def _probe_astrbot_native_persona(self) -> tuple[str, str]:
         """Read-only synchronous probe of AstrBot's native ``context.persona_mgr`` for standalone mode."""
@@ -1630,10 +1810,38 @@ class CompanionBridge:
                 best_name = nm[:48]
         return best_name, best_prompt
 
+    @property
+    def has_readonly_host(self) -> bool:
+        return self._reader is not None and self._reader.active()
+
+    async def refresh_readonly_role(
+        self, *, user_id: str = "", role_id: str = "", window_id: str = "",
+    ) -> dict[str, Any]:
+        """A role response is meaningful only while its originating host is still current."""
+        reader = self._reader
+        if reader is None:
+            return {}
+        result = await reader.refresh(user_id, role_id, window_id)
+        if reader is not self._reader or not result:
+            return {}
+        return result
+
+    def _readonly_projection(self, user_id: str = "", role_id: str = "") -> dict[str, Any]:
+        reader = self._reader
+        target = current_memory_target() or {}
+        if not reader or target.get("scope") == "group":
+            return {}
+        return reader.read(
+            user_id or str(target.get("user_id") or ""), role_id,
+            str(target.get("window_id") or target.get("session_id") or ""),
+        )
+
     def get_connected_role_profile(self) -> dict[str, Any]:
         """Dynamically pull connected character's name, persona, city & private-chat binding."""
-        api = self._host_api or discover_private_companion_api()
-        if api is not None and self._role_profile_cache_ttl_s > 0:
+        api = self._available_api()
+        if isinstance(api, ExtensionWindow):
+            self._window_target()
+        if api is not None and not self._reader and self._role_profile_cache_ttl_s > 0:
             cached = self._role_profile_cache
             if (
                 cached is not None
@@ -1659,6 +1867,19 @@ class CompanionBridge:
                 "badge_label": "已自动绑定私聊会话" if self.is_connected else "",
             },
         }
+        if self._reader:
+            projected = self._readonly_projection()
+            profile.update(
+                connected=bool(projected), role_name=projected.get("role_name", ""),
+                role_id=projected.get("role_id", ""), city=projected.get("city", ""),
+                effective_role_timezone=projected.get("effective_timezone", ""),
+                timezone_mode=projected.get("timezone_mode", ""),
+                private_chat_binding={"bound": False, "platform_label": "只读", "badge_label": ""},
+            )
+            return profile
+        if isinstance(api, ExtensionWindow) and not self._window_target():
+            profile.update(connected=False, private_chat_binding={"bound": False})
+            return profile
         if api is None:
             native_name, native_prompt = self._probe_astrbot_native_persona()
             if native_name or native_prompt:
@@ -1685,7 +1906,7 @@ class CompanionBridge:
             try:
                 res = pc.call(**filtered)
             except Exception as exc:
-                logger.debug("Role profile probe %s skipped: %s", pc.name, exc)
+                diagnostics.logger.debug("Role profile probe %s skipped: %s", pc.name, type(exc).__name__)
                 return None
             return None if discard_awaitable(res) else res
 
@@ -1700,6 +1921,14 @@ class CompanionBridge:
             profile["effective_role_timezone"] = str(res.get("effective_role_timezone") or res.get("role_timezone") or "").strip()
             if res.get("platform_label"):
                 profile["private_chat_binding"]["platform_label"] = str(res["platform_label"]).strip()
+            binding = res.get("private_chat_binding")
+            if isinstance(binding, Mapping):
+                profile["private_chat_binding"] = {
+                    "bound": binding.get("bound") is True,
+                    "platform": str(binding.get("platform") or "")[:40],
+                    "platform_label": str(binding.get("platform_label") or "私聊会话")[:60],
+                    "badge_label": str(binding.get("badge_label") or "")[:80],
+                }
 
         # 2. Plan-A single-source timezone policy (``companion.timezone-policy.v1``) + snapshot identity
         if not profile["timezone_mode"]:
@@ -1728,152 +1957,6 @@ class CompanionBridge:
                 if not profile["effective_role_timezone"]:
                     profile["effective_role_timezone"] = str(snap_res.get("effective_role_timezone") or snap_res.get("role_timezone") or "").strip()
 
-        # 3. Read-only probe of private_companion V2 configuration_store (zero credentials touched!)
-        controller = getattr(api, "controller", None)
-        runtime = getattr(controller, "runtime", None) if controller is not None else None
-        session = (getattr(controller, "session", None) or getattr(controller, "last_session", None)) if controller is not None else None
-        if runtime is None and session is not None:
-            runtime = getattr(getattr(session, "application", None), "runtime", None)
-        target_ctx = getattr(getattr(session, "profile", None), "target", None) if session is not None else None
-        if target_ctx is not None:
-            platform = str(getattr(target_ctx, "platform", "") or getattr(getattr(target_ctx, "scope", None), "platform", "") or "").strip()
-            platform_map = {
-                "aiocqhttp": "QQ 私聊",
-                "qq_official": "QQ 私聊",
-                "telegram": "Telegram 私聊",
-                "discord": "Discord 私聊",
-                "wechat": "微信私聊",
-                "webchat": "WebChat 私聊",
-            }
-            if platform:
-                label = platform_map.get(platform.lower(), f"{platform} 私聊")
-                profile["private_chat_binding"]["platform"] = platform.lower()
-                profile["private_chat_binding"]["platform_label"] = label
-                profile["private_chat_binding"]["badge_label"] = f"已自动绑定{label}"
-                profile["private_chat_binding"]["bound"] = True
-
-        want = (
-            "role.life.timezone_mode",
-            "role.life.sleep_timezone",
-            "role.life.timezone",
-            "role.profile.name",
-            "role.profile.display_name",
-            "role.profile.nickname",
-            "role.profile.bio",
-            "role.profile.persona",
-            "role.profile.background",
-            "role.profile.city",
-            "role.profile.location",
-            "role.profile.world",
-            "role.profile.appearance_points",
-            "role.profile.timezone_mode",
-            "role.timezone_mode",
-            "schedule.timezone_mode",
-            "companion.timezone_mode",
-            "time.timezone_mode",
-            "role.profile.timezone",
-            "role.timezone",
-        )
-        placeholders = ",".join("?" for _ in want)
-        query_sql = (
-            f"SELECT field_id, value_json FROM configuration_values "
-            f"WHERE field_id IN ({placeholders}) ORDER BY revision DESC LIMIT 30"
-        )
-        rows: Any = ()
-        store = getattr(runtime, "configuration_store", None) or runtime
-        read_all = getattr(store, "read_all", None) if store is not None else None
-        if callable(read_all):
-            try:
-                rows = read_all(query_sql, want)
-            except Exception:
-                rows = ()
-
-        # Direct read-only SQLite fallback when private_companion exposes data_root without read_all
-        if not rows and controller is not None:
-            import sqlite3
-            from pathlib import Path
-
-            data_roots = []
-            for obj in (controller, runtime):
-                dr = getattr(obj, "data_root", None) if obj is not None else None
-                if dr:
-                    data_roots.append(Path(dr))
-            for dr in data_roots:
-                for cand in (dr / "configuration" / "companion-v2.sqlite3", dr / "companion-v2.sqlite3"):
-                    if not cand.is_file():
-                        continue
-                    try:
-                        conn = sqlite3.connect(f"{cand.resolve().as_uri()}?mode=ro", uri=True, timeout=1.5)
-                        conn.row_factory = sqlite3.Row
-                        try:
-                            conn.execute("PRAGMA busy_timeout=1500")
-                            rows = [dict(r) for r in conn.execute(query_sql, want).fetchall()]
-                        finally:
-                            conn.close()
-                    except Exception:
-                        rows = ()
-                    if rows:
-                        break
-                if rows:
-                    break
-
-        if rows:
-            picked: dict[str, str] = {}
-            for row in rows or ():
-                try:
-                    fid = str(row["field_id"])
-                    raw_val = row["value_json"]
-                except Exception:
-                    continue
-                if fid in picked:
-                    continue
-                try:
-                    parsed = json.loads(raw_val)
-                except Exception:
-                    parsed = str(raw_val or "")
-                val_str = str(parsed or "").strip()
-                if val_str:
-                    picked[fid] = val_str[:800]
-            if not profile["role_name"]:
-                profile["role_name"] = (
-                    picked.get("role.profile.display_name")
-                    or picked.get("role.profile.name")
-                    or picked.get("role.profile.nickname")
-                    or ""
-                )
-            if not profile["city"]:
-                profile["city"] = picked.get("role.profile.city") or picked.get("role.profile.location") or ""
-            if not profile["world_hint"]:
-                profile["world_hint"] = picked.get("role.profile.world") or ""
-            if not profile["timezone_mode"]:
-                for tz_key in (
-                    "role.life.timezone_mode",
-                    "role.profile.timezone_mode",
-                    "role.timezone_mode",
-                    "schedule.timezone_mode",
-                    "companion.timezone_mode",
-                    "time.timezone_mode",
-                ):
-                    norm = _norm_tz_mode(picked.get(tz_key))
-                    if norm:
-                        profile["timezone_mode"] = norm
-                        break
-            if not profile["effective_role_timezone"]:
-                profile["effective_role_timezone"] = (
-                    picked.get("role.life.timezone")
-                    or picked.get("role.life.sleep_timezone")
-                    or picked.get("role.profile.timezone")
-                    or picked.get("role.timezone")
-                    or ""
-                )
-            if not profile["persona_text"]:
-                parts = [
-                    picked[k]
-                    for k in ("role.profile.persona", "role.profile.bio", "role.profile.background", "role.profile.world", "role.profile.appearance_points")
-                    if k in picked
-                ]
-                profile["persona_text"] = "\n".join(parts)[:1800]
-
         if self._role_profile_cache_ttl_s > 0:
             self._role_profile_cache = (id(api), bool(self.is_connected), time.monotonic(), copy.deepcopy(profile))
         return profile
@@ -1886,10 +1969,16 @@ class CompanionBridge:
         _skip_snapshot_probe: bool = False,
     ) -> dict[str, Any] | None:
         """Pull secret-free live companion mood from ``private_companion`` (zero hard dependency)."""
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         if api is None:
             return None
 
+        if self._reader:
+            return self._readonly_projection(user_id, role_id).get("mood")
+        if isinstance(api, ExtensionWindow):
+            target = self._window_target(role_id=role_id, user_id=user_id)
+            if not target or "role_context.read" not in target["capabilities"]:
+                return None
         req_uid = str(user_id or "").strip()
         req_rid = str(role_id or "").strip()
         mood_cache_key = (id(api), req_uid, req_rid, bool(_skip_snapshot_probe), self._mood_cache_epoch)
@@ -2019,40 +2108,22 @@ class CompanionBridge:
             try:
                 raw = pc.call(**filtered)
             except Exception as exc:
-                logger.debug("Live mood probe %s skipped: %s", pc.name, exc)
+                diagnostics.logger.debug("Live mood probe %s skipped: %s", pc.name, type(exc).__name__)
                 continue
             if discard_awaitable(raw):
                 continue
             parsed = _extract_mood(raw)
             if parsed is not None:
                 return _store_mood(parsed)
-        if any(pc.name in ("get_companion_mood", "get_live_mood") for pc in public_mood_sources):
-            # A Plan-A host answered authoritatively (possibly "no mood yet"); never scrape private internals.
-            return _store_mood(None)
-
-        # Legacy hosts only: read-only probe of controller -> session -> application.role_state
-        controller = getattr(api, "controller", None)
-        if controller is not None:
-            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-            app = getattr(session, "application", None) if session is not None else None
-            role_state = getattr(app, "role_state", None) if app is not None else None
-            if role_state is not None:
-                for attr in ("snapshot", "current", "get", "get_state", "latest"):
-                    fn = getattr(role_state, attr, None)
-                    if not callable(fn):
-                        continue
-                    try:
-                        raw = fn()
-                        parsed = _extract_mood(raw)
-                        if parsed is not None:
-                            return _store_mood(parsed)
-                    except Exception:
-                        continue
         return _store_mood(None)
 
     def _resolve_bound_identity(self, api: Any, *, user_id: str = "", role_id: str = "") -> tuple[str, str]:
         """Deterministically resolve ``(user_id, role_id)`` so host snapshots never fall back on blank args."""
-        eff_uid = str(user_id or self._resolved_user_id or "").strip()
+        if isinstance(api, ExtensionWindow):
+            target = self._window_target(role_id=role_id, user_id=user_id)
+            return (target["user_id"], target["role_id"]) if target else ("", "")
+        event = current_memory_target() or {}
+        eff_uid = str(user_id or event.get("user_id") or self._resolved_user_id or "").strip()
         req_rid = str(role_id or "").strip()
         eff_rid = self.resolve_host_role_id(req_rid) if req_rid else self.resolve_host_role_id("")
         if not eff_rid:
@@ -2063,30 +2134,6 @@ class CompanionBridge:
             except Exception:
                 eff_rid = ""
 
-        controller = getattr(api, "controller", None) if api is not None else None
-        if controller is not None and (not eff_uid or not eff_rid):
-            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-            profile = getattr(session, "profile", None) if session is not None else None
-            target_ctx = getattr(profile, "target", None) if profile is not None else None
-            if not eff_rid and profile is not None:
-                for attr in ("role_id", "character_id"):
-                    cand = str(getattr(profile, attr, "") or "").strip()
-                    if cand:
-                        eff_rid = cand[:64]
-                        break
-            if target_ctx is not None and not eff_uid:
-                for attr in ("user_id", "sender_id", "owner_id", "target_id", "account_id"):
-                    cand = str(getattr(target_ctx, attr, "") or "").strip()
-                    if cand:
-                        eff_uid = cand[:64]
-                        break
-                if not eff_uid:
-                    scope_obj = getattr(target_ctx, "scope", None)
-                    for attr in ("user_id", "target_id", "owner_id"):
-                        cand = str(getattr(scope_obj, attr, "") or "").strip()
-                        if cand:
-                            eff_uid = cand[:64]
-                            break
         return eff_uid, eff_rid
 
     @staticmethod
@@ -2100,7 +2147,7 @@ class CompanionBridge:
             wanted["role_id"] = role_id
         filtered = pc.filter_kwargs(wanted)
         if pc.missing_required(0, filtered):
-            logger.debug("Host getter %s requires unsupported params; skipped", pc.name)
+            diagnostics.logger.debug("Host getter %s requires unsupported params; skipped", pc.name)
             return None
         res = pc.call(**filtered)
         return None if discard_awaitable(res) else res
@@ -2111,7 +2158,7 @@ class CompanionBridge:
         ZERO hardcoded QQ IDs, ZERO hard imports, 100% standalone-safe when
         ``astrbot_plugin_private_companion`` is absent.
         """
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         snap: dict[str, Any] = {
             "connected": bool(self.is_connected or api is not None),
             "user_id": "",
@@ -2127,6 +2174,7 @@ class CompanionBridge:
             "schedule_slot_id": "",
             "sleep_status": "",
             "is_sleeping": False,
+            "sleep_confirmed": False,
             "active_sleep_execution": None,
             "life_lease": None,
             "active_episode": None,
@@ -2156,6 +2204,20 @@ class CompanionBridge:
         if api is None:
             return snap
 
+        if self._reader:
+            projected = self._readonly_projection(user_id, role_id)
+            if not projected:
+                return {**snap, "connected": False, "available": False}
+            snap.update(projected, connected=True, available=True)
+            snap["host_role_id"] = snap["role_id"]
+            snap["map_role_id"] = role_id or self._reader.primary
+            snap["is_sleeping"] = bool(extract_sleep_state(snap)["is_sleeping"])
+            return snap
+        grant = self._window_target(role_id=role_id, user_id=user_id) if isinstance(api, ExtensionWindow) else None
+        if isinstance(api, ExtensionWindow) and (not grant or "role_context.read" not in grant["capabilities"]):
+            return {**snap, "connected": False, "available": False}
+        generation = self._host_generation
+        epoch = self._snapshot_cache_epoch
         req_uid = str(user_id or "").strip()
         req_rid = str(role_id or "").strip()
         cache_key = (id(api), req_uid, req_rid)
@@ -2221,8 +2283,21 @@ class CompanionBridge:
                     snap["mood_axes"] = axes
 
         def _merge_mapping(raw: Any) -> None:
-            if not isinstance(raw, Mapping):
+            if not isinstance(raw, Mapping) or raw.get("ok") is False or raw.get("available") is False:
                 return
+            if grant:
+                for key in ("user_id", "role_id", "window_id", "account_id"):
+                    if raw.get(key) and grant[key] != raw[key]:
+                        return
+                for key in self._CALENDAR_FIELDS:
+                    if key in raw:
+                        snap[key] = raw[key]
+                items = raw.get("today_calendar_items")
+                if "calendar_complete" in raw and (
+                    not isinstance(items, list) or len(items) > 48 or not all(isinstance(i, Mapping) for i in items)
+                ):
+                    snap["calendar_complete"] = False
+                snap["_calendar_binding"] = self._calendar_binding(grant)
             _merge_structured(raw)
             if not snap["user_id"]:
                 for key in ("user_id", "owner_user_id", "owner_qq", "qq_id", "owner_id", "target_user_id"):
@@ -2424,6 +2499,9 @@ class CompanionBridge:
                 ).strip()
                 if pw:
                     snap["planned_wake_at"] = pw
+            if any(type(source.get(field)) is bool for source in (raw_sleep or {}, raw)
+                   for field in ("is_sleeping", "sleeping")):
+                snap["sleep_confirmed"] = True
             if not snap["is_sleeping"] and bool(
                 (raw_sleep.get("is_sleeping") if raw_sleep else False)
                 or raw.get("is_sleeping")
@@ -2491,58 +2569,12 @@ class CompanionBridge:
                             res = retry_res
                 _merge_mapping(res)
             except Exception as exc:
-                logger.debug("Companion snapshot probe %s skipped: %s", pc.name, exc)
-
-        # 2. Read-only probe of V2 configuration_values for owner/user avatar & identity ONLY
-        # (NEVER probe nonexistent field_id='sleep.status'!)
-        controller = getattr(api, "controller", None)
-        if controller is not None and (not snap["user_avatar_url"] or not snap["user_id"]):
-            runtime = getattr(controller, "runtime", None)
-            if runtime is None:
-                session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-                runtime = getattr(getattr(session, "application", None), "runtime", None)
-            store = getattr(runtime, "configuration_store", None) or runtime
-            read_all = getattr(store, "read_all", None) if store is not None else None
-            if callable(read_all):
-                want = (
-                    "user.profile.avatar_url",
-                    "owner.avatar_url",
-                    "owner.user_id",
-                    "owner.qq_id",
-                )
-                placeholders = ",".join("?" for _ in want)
-                sql = (
-                    f"SELECT field_id, value_json FROM configuration_values "
-                    f"WHERE field_id IN ({placeholders}) ORDER BY revision DESC LIMIT 16"
-                )
-                try:
-                    rows = read_all(sql, want)
-                    picked: dict[str, str] = {}
-                    for row in rows or ():
-                        try:
-                            fid = str(row["field_id"])
-                            raw_val = row["value_json"]
-                        except Exception:
-                            continue
-                        if fid in picked:
-                            continue
-                        try:
-                            parsed = json.loads(raw_val)
-                        except Exception:
-                            parsed = str(raw_val or "")
-                        val_str = str(parsed or "").strip()
-                        if val_str:
-                            picked[fid] = val_str[:512]
-                    if not snap["user_avatar_url"]:
-                        snap["user_avatar_url"] = picked.get("user.profile.avatar_url") or picked.get("owner.avatar_url") or ""
-                    if not snap["user_id"]:
-                        snap["user_id"] = picked.get("owner.user_id") or picked.get("owner.qq_id") or ""
-                except Exception:
-                    pass
+                diagnostics.logger.debug("Companion snapshot probe %s skipped: %s", pc.name, type(exc).__name__)
 
         if snap["mood"] is None:
             snap["mood"] = self.get_live_mood(
                 user_id=user_id or snap["user_id"],
+                role_id=role_id,
                 _skip_snapshot_probe=has_public_snapshot,
             )
 
@@ -2555,77 +2587,7 @@ class CompanionBridge:
                     if isinstance(tz_res, Mapping) and tz_res:
                         _merge_mapping({"timezone_policy": tz_res})
                 except Exception as exc:
-                    logger.debug("Public timezone_policy probe skipped: %s", exc)
-
-        # 3b. Legacy gap-filling read-only probe of controller.application internals ONLY when needed
-        # (never runs deprecated probes when public get_companion_snapshot() already populated state!)
-        has_public_live_core = has_public_snapshot and bool(
-            snap["role_state"] or snap["active_calendar_item"] or snap["today_calendar_items"] or snap["timezone_policy"]
-        )
-        needs_legacy_gap_fill = (not has_public_live_core) and (
-            not snap["active_schedule"]
-            or not snap["role_state"]
-            or not snap["today_outfit"]
-            or not snap["daily_outfit"]
-        )
-        if controller is not None and needs_legacy_gap_fill:
-            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-            app = getattr(session, "application", None) if session is not None else None
-            if app is not None:
-                role_state = getattr(app, "role_state", None)
-                if role_state is not None and not snap["role_state"]:
-                    for attr in ("snapshot", "current", "get_state", "latest"):
-                        pc = probe_callable(role_state, attr)
-                        if pc is not None and pc.can_call():
-                            try:
-                                rs = pc.call()
-                                if not discard_awaitable(rs) and isinstance(rs, Mapping):
-                                    _merge_mapping(rs)
-                                    if "energy" in rs and "energy" not in snap:
-                                        snap["energy"] = rs["energy"]
-                                    break
-                            except Exception as exc:
-                                logger.debug("Legacy role_state.%s probe skipped: %s", attr, exc)
-                cal = getattr(app, "calendar", None)
-                occ_pc = probe_callable(cal, "occurrences") if cal is not None else None
-                if occ_pc is not None and occ_pc.can_call() and not snap["active_schedule"]:
-                    try:
-                        occs = occ_pc.call()
-                        if not discard_awaitable(occs) and isinstance(occs, (list, tuple)) and occs:
-                            first = occs[0]
-                            if isinstance(first, Mapping):
-                                _merge_mapping({"active_schedule": first})
-                            else:
-                                title = str(getattr(first, "title", "") or getattr(first, "label", "") or "").strip()
-                                if title:
-                                    snap["active_schedule"] = title[:160]
-                    except Exception as exc:
-                        logger.debug("Legacy calendar.occurrences probe skipped: %s", exc)
-                if not snap["today_outfit"] or not snap["daily_outfit"]:
-                    for outfit_owner in (getattr(app, "daily_outfit", None), getattr(app, "outfit_planner", None), app):
-                        outfit_pc = probe_callable(outfit_owner, "today_outfit") if outfit_owner is not None else None
-                        if outfit_pc is not None and outfit_pc.can_call():
-                            try:
-                                res = outfit_pc.call()
-                                if discard_awaitable(res):
-                                    continue
-                                if isinstance(res, Mapping):
-                                    _merge_mapping({"today_outfit": res, "daily_outfit": res})
-                                elif isinstance(res, str) and res.strip():
-                                    snap["today_outfit"] = res.strip()[:220]
-                                elif res is not None:
-                                    txt = str(
-                                        getattr(res, "summary", "")
-                                        or getattr(res, "description", "")
-                                        or getattr(res, "prompt", "")
-                                        or ""
-                                    ).strip()
-                                    if txt:
-                                        snap["today_outfit"] = txt[:220]
-                                if snap["today_outfit"] or snap["daily_outfit"]:
-                                    break
-                            except Exception as exc:
-                                logger.debug("Legacy today_outfit probe skipped: %s", exc)
+                    diagnostics.logger.debug("Public timezone_policy probe skipped: %s", type(exc).__name__)
 
         # Defensive sanitization: discard accidental stringified dict/list reprs in outfit fields
         snap["today_outfit"] = sanitize_outfit_text(snap.get("today_outfit"), 220)
@@ -2639,6 +2601,10 @@ class CompanionBridge:
         snap["is_sleeping"] = bool(sleep_info["is_sleeping"])
         if sleep_info["planned_wake_at"] and not snap["planned_wake_at"]:
             snap["planned_wake_at"] = sleep_info["planned_wake_at"]
+        if generation != self._host_generation or api is not self._host_api or epoch != self._snapshot_cache_epoch:
+            return {"connected": False, "available": False, "reason": "host_changed"}
+        if grant and (not api.current(grant) or not snap.get("role_id")):
+            return {"connected": False, "available": False, "reason": "authorization_changed"}
         if snap["user_id"]:
             self._resolved_user_id = snap["user_id"]
         host_returned_rid = str(snap.get("role_id") or "").strip()
@@ -2671,10 +2637,8 @@ class CompanionBridge:
             ):
                 if alt_key != cache_key:
                     self._snapshot_cache[alt_key] = (ts, copy.deepcopy(frozen))
-            if len(self._snapshot_cache) > 64:
-                self._snapshot_cache = {
-                    k: v for k, v in self._snapshot_cache.items() if (ts - v[0]) < self._snapshot_cache_ttl_s
-                }
+            while len(self._snapshot_cache) > 64:
+                self._snapshot_cache.pop(next(iter(self._snapshot_cache)), None)
 
         return snap
 
@@ -2711,44 +2675,11 @@ class CompanionBridge:
 
         schedule_committed = 0
         raw_items = snap.get("today_calendar_items")
-        items: list[dict[str, Any]] = [
-            dict(it) for it in raw_items if isinstance(it, Mapping)
-        ] if isinstance(raw_items, (list, tuple)) else []
-        active_cal = snap.get("active_calendar_item")
-        if not items and isinstance(active_cal, Mapping) and active_cal:
-            items = [dict(active_cal)]
-
-        if items:
-            sig_parts = [
-                (
-                    str(it.get("id") or ""),
-                    str(it.get("title") or ""),
-                    str(it.get("start_at") or it.get("start") or ""),
-                    str(it.get("end_at") or it.get("end") or ""),
-                    str(it.get("status") or ""),
-                    str(it.get("presence") or ""),
-                )
-                for it in items
-            ]
-            sched_sig = json.dumps(sig_parts, ensure_ascii=False, sort_keys=False)
-            has_stale_auto = False
-            try:
-                _, w_cur, _, _ = self.service.resolve_active_context(role_id=map_rid)
-                auto_unfinished = [
-                    lg
-                    for lg in self.service.storage.list_itinerary_legs(
-                        w_cur.world_id, map_rid, statuses=("planned", "departed", "arrived"), limit=20
-                    )
-                    if str(lg.get("source") or "").strip().lower() == "autonomous_daily"
-                ]
-                has_stale_auto = bool(auto_unfinished)
-            except Exception:
-                has_stale_auto = False
-
-            if force or has_stale_auto or self._last_synced_schedule_sig.get(map_rid) != sched_sig:
-                commit_res = self.service.commit_schedule_items(map_rid, items)
-                schedule_committed = int(commit_res.get("planned_legs") or 0)
-                self._last_synced_schedule_sig[map_rid] = sched_sig
+        if isinstance(raw_items, list) and (raw_items or "calendar_complete" in snap):
+            result = self._commit_calendar({**snap, "items": raw_items}, role_id=map_rid, from_snapshot=True)
+            if not result.get("accepted"):
+                return {"reconciled": False, "reason": result.get("reason", "invalid_calendar")}
+            schedule_committed = result["planned_legs"]
 
         presence_res: dict[str, Any] = {}
         reconciler = getattr(self.service, "reconcile_authoritative_host_presence", None)
@@ -2760,7 +2691,7 @@ class CompanionBridge:
                 else:
                     presence_res = reconciler(role_id=map_rid, snapshot=snap) or {}
             except Exception as exc:
-                logger.debug("Authoritative host presence reconcile skipped: %s", exc)
+                diagnostics.logger.debug("Authoritative host presence reconcile skipped: %s", type(exc).__name__)
 
         return {
             "reconciled": True,
@@ -2774,6 +2705,16 @@ class CompanionBridge:
 
     def get_private_chat_binding(self) -> dict[str, Any]:
         """Return platform-agnostic private-chat binding metadata for UI badges."""
+        if isinstance(self._host_api, ExtensionWindow):
+            target = self._window_target()
+            permissions = self._host_api.permissions()
+            activities = self._activity_summaries.get(target["window_id"]) if target else None
+            rows = activities[1] if activities and target and activities[0] == target["authorization_version"] else []
+            return {
+                "permissions": permissions, "activities": copy.deepcopy(rows),
+                "bound": bool(target), "platform_label": "私聊会话",
+                "badge_label": "已授权的私聊窗口" if target else "尚未授权私聊窗口",
+            }
         info = self.get_connected_role_profile()
         return dict(info.get("private_chat_binding") or {
             "bound": bool(self.is_connected),
@@ -2784,6 +2725,8 @@ class CompanionBridge:
     def sync_role_profile_from_host(self) -> dict[str, Any]:
         """Apply connected companion's real name onto generic default worlds automatically."""
         profile = self.get_connected_role_profile()
+        if isinstance(self._host_api, ExtensionWindow):
+            return profile
         real_name = str(profile.get("role_name") or "").strip()
         if real_name and real_name != DEFAULT_ROLE_NAME:
             cur_default = str(self.service.config.get("default_role_name") or "").strip()
@@ -2799,6 +2742,10 @@ class CompanionBridge:
         return profile
 
     def unregister(self, *, _close_mount: bool = True) -> bool:
+        with self._connection_lock:
+            return self._unregister_host(_close_mount=_close_mount)
+
+    def _unregister_host(self, *, _close_mount: bool = True) -> bool:
         """Cleanly unregister all CEP v1 and legacy hooks during plugin termination (zero residuals)."""
         # Always detach server-side AMap proxy, presence notify hook, whisper router, and live phone overlay.
         detach = probe_callable(self.service, "attach_hooks")
@@ -2826,8 +2773,19 @@ class CompanionBridge:
 
         self.service.update_user_device_context(None)
         self.clear_caches()
-
+        self._window_keys.clear()
+        self._state_leases.clear()
+        self._activity_summaries.clear()
+        self._reader = None
+        self._resolved_user_id = ""
+        self._resolved_role_id = ""
+        self._pc_to_map_role_id.clear()
+        self._map_to_pc_role_id.clear()
+        self._last_reconcile_mono = 0.0
         api = self._host_api
+        if isinstance(api, ExtensionWindow):
+            self.service.attach_hooks(memory_target_fn=None)
+        self._host_generation += 1
         reg_id = self._registration_id
         cep_ctx_tok = self._cep_context_token
         cep_ev_tokens = list(self._cep_event_tokens)
@@ -2846,6 +2804,7 @@ class CompanionBridge:
             or cep_v2_state_active
             or self._cep_v2_proactive_active
             or was_tier0
+            or isinstance(api, ExtensionWindow)
         )
         if api is None or not has_any_reg:
             self._host_api = None
@@ -2892,14 +2851,14 @@ class CompanionBridge:
                             discard_awaitable(res_clr)
                             unregistered_any = True
                         except Exception as exc:
-                            logger.debug("clear_external_state error ignored: %s", exc)
+                            diagnostics.logger.debug("clear_external_state error ignored: %s", type(exc).__name__)
             if cep_ctx_tok:
                 unreg_ctx = caps.get("unregister_context_provider")
                 if unreg_ctx is not None and unreg_ctx.can_call(cep_ctx_tok):
                     try:
                         unregistered_any = bool(unreg_ctx.call(cep_ctx_tok)) or unregistered_any
                     except Exception as exc:
-                        logger.debug("unregister_context_provider error ignored: %s", exc)
+                        diagnostics.logger.debug("unregister_context_provider error ignored: %s", type(exc).__name__)
             if cep_ev_tokens:
                 unsub_ev = caps.get("unsubscribe_event")
                 if unsub_ev is not None:
@@ -2908,21 +2867,21 @@ class CompanionBridge:
                             try:
                                 unregistered_any = bool(unsub_ev.call(ev_tok)) or unregistered_any
                             except Exception as exc:
-                                logger.debug("unsubscribe_event error ignored: %s", exc)
+                                diagnostics.logger.debug("unsubscribe_event error ignored: %s", type(exc).__name__)
             if cep_gw_tok:
                 unreg_gw = caps.get("unregister_gateway_extension")
                 if unreg_gw is not None and unreg_gw.can_call(cep_gw_tok):
                     try:
                         unregistered_any = bool(unreg_gw.call(cep_gw_tok)) or unregistered_any
                     except Exception as exc:
-                        logger.debug("unregister_gateway_extension error ignored: %s", exc)
+                        diagnostics.logger.debug("unregister_gateway_extension error ignored: %s", type(exc).__name__)
             if cep_card_tok:
                 unreg_card = caps.get("unregister_ui_extension_card")
                 if unreg_card is not None and unreg_card.can_call(cep_card_tok):
                     try:
                         unregistered_any = bool(unreg_card.call(cep_card_tok)) or unregistered_any
                     except Exception as exc:
-                        logger.debug("unregister_ui_extension_card error ignored: %s", exc)
+                        diagnostics.logger.debug("unregister_ui_extension_card error ignored: %s", type(exc).__name__)
 
         # 2. Cleanly unregister legacy secondary listeners & WorldProvider
         for token_attr, unreg_name in (
@@ -2936,14 +2895,16 @@ class CompanionBridge:
                 try:
                     unreg_listener.call(token)
                 except Exception as exc:
-                    logger.debug("%s error ignored: %s", unreg_name, exc)
+                    diagnostics.logger.debug("%s error ignored: %s", unreg_name, type(exc).__name__)
         unreg = caps.get("unregister_world_provider") if (caps is not None and reg_id) else None
         self._caps = None
         if unreg is not None and unreg.can_call(reg_id):
             try:
                 unregistered_any = bool(unreg.call(reg_id)) or unregistered_any
             except Exception as exc:
-                logger.debug("unregister_world_provider error ignored: %s", exc)
+                diagnostics.logger.debug("unregister_world_provider error ignored: %s", type(exc).__name__)
+        if isinstance(api, ExtensionWindow):
+            unregistered_any = api.close() or unregistered_any
         return unregistered_any
 
     async def aclose(self) -> bool:
@@ -3345,12 +3306,12 @@ class CompanionBridge:
         # Event-driven TTL delta slot (omitted completely when idle -> 0 extra tokens)
         if not is_group:
             delta_text = ""
+            act_fn = getattr(self.service, "_active_spatial_activity", None)
+            active_act = act_fn(world.role_id, world.world_id) if callable(act_fn) else None
             recent_rc = str(prompt_ctx.pop("recent_room_change", "") or "").strip()
             if recent_rc:
                 delta_text = _truncate_chars(recent_rc, 24)
             else:
-                act_fn = getattr(self.service, "_active_spatial_activity", None)
-                active_act = act_fn(world.role_id) if callable(act_fn) else None
                 if isinstance(active_act, Mapping) and active_act.get("active"):
                     src_tag = str(active_act.get("source") or "").strip()
                     act_lbl = str(active_act.get("label") or active_act.get("activity") or src_tag).strip()
@@ -3360,13 +3321,12 @@ class CompanionBridge:
                 prompt_ctx["delta"] = delta_text
 
             # Dual-city weather contrast cue when |ΔT| >= 8°C (private-only)
-            care_fn = getattr(self.service, "_active_reality_care", None)
-            care = care_fn(world.role_id) if callable(care_fn) else None
+            care = (active_act or {}).get("weather_care")
             if isinstance(care, Mapping):
-                t_delta = care.get("temp_delta_c")
+                t_delta = care.get("delta_temperature_c")
                 if isinstance(t_delta, (int, float)) and abs(float(t_delta)) >= 8.0:
-                    u_cond = str(care.get("user_condition") or "").strip()
-                    u_temp = care.get("user_temp_c")
+                    u_cond = str(care.get("user_weather_label") or "").strip()
+                    u_temp = care.get("user_temperature_c")
                     if u_cond and isinstance(u_temp, (int, float)):
                         prompt_ctx["wx_gap"] = _truncate_chars(f"{u_cond} {int(round(float(u_temp)))}°C", 14)
 
@@ -3592,7 +3552,7 @@ class CompanionBridge:
                 cur_rev = int(getattr(self.service, "_state_revision", 0) or 0)
                 self._globe_telemetry_cache[key] = (time.monotonic(), cur_rev, proj)
             except Exception as exc:
-                logger.debug("Async globe telemetry cache refresh skipped: %s", exc)
+                diagnostics.logger.debug("Async globe telemetry cache refresh skipped: %s", type(exc).__name__)
             finally:
                 self._globe_refresh_tasks.pop(key, None)
 
@@ -3922,7 +3882,7 @@ class CompanionBridge:
         user_id: str = "",
     ) -> dict[str, Any]:
         """Safely read private_companion's configured task model route (secret-free)."""
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         route_kind = str(kind or "image.prompt_authoring").strip()
         if api is None:
             return {"connected": False, "kind": route_kind, "provider": "", "fallback": ""}
@@ -3948,7 +3908,7 @@ class CompanionBridge:
                     "fallback": str(res.get("fallback") or "").strip(),
                 }
         except Exception as exc:
-            logger.debug("private_companion task_model_route(%s) skipped: %s", route_kind, exc)
+            diagnostics.logger.debug("private_companion task_model_route(%s) skipped: %s", route_kind, type(exc).__name__)
         return {"connected": bool(self.is_connected), "kind": route_kind, "provider": "", "fallback": ""}
 
     def push_mobile_event(
@@ -3960,12 +3920,34 @@ class CompanionBridge:
         namespace: str = "map",
     ) -> int:
         """Push live map state updates onto ``private_companion`` mobile ``/events/ws`` as ``ext.map.<event>``."""
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         if api is None:
             return 0
         ev = str(event_type or "").strip().lower()
         if not ev or not isinstance(data, Mapping):
             return 0
+        if isinstance(api, ExtensionWindow):
+            callback = getattr(api, "push_extension_mobile_event", None)
+            if not callable(callback):
+                return 0
+            target = self._window_target(
+                role_id=str(data.get("role_id") or ""), user_id=user_id or str(data.get("scope_user_id") or ""),
+            )
+            if not target or "external_state.write" not in target["capabilities"]:
+                return 0
+            world_id = str(data.get("world_id") or "")
+            if not world_id:
+                return 0
+            kind = {"photo_pinned": "album", "memory_added": "memory", "presence_changed": "presence",
+                    "itinerary_updated": "schedule", "world_updated": "world"}.get(ev, "layout")
+            notice = {
+                "event_id": str(data.get("event_id") or uuid4().hex),
+                "revision": int(data.get("revision") or self.service.current_state_revision()),
+                "world_id": world_id, "role_id": target["role_id"], "scope": "private", "kind": kind,
+            }
+            result = callback(event_type="ext.map.map_changed", payload=notice,
+                              role_id=target["role_id"], authorization_version=target["authorization_version"])
+            return int(result.get("scheduled") or 0) if isinstance(result, Mapping) and result.get("ok") else 0
         caps = self._peer(api)
         pusher = caps.get("push_mobile_event") if caps is not None else None
         if pusher is None:
@@ -3973,12 +3955,14 @@ class CompanionBridge:
             if not callable(raw_fn):
                 return 0
         uid = str(user_id or data.get("scope_user_id") or "").strip()
-        if not uid:
-            ids = self._identity_kwargs(api)
-            uid = str(ids.get("user_id") or self._resolved_user_id or "").strip()
-        if not uid:
-            uid = "*"
-        payload = {k: v for k, v in data.items() if k != "scope_user_id"}
+        if not uid or uid == "*" or (user_id and data.get("scope_user_id") not in (None, "", user_id)):
+            return 0
+        payload = {
+            k: data[k] for k in (
+                "event_id", "revision", "world_id", "role_id", "place_id", "space_id", "layout_rev",
+                "pin_id", "photo_id", "memory_id", "proposal_id", "kind", "decision",
+            ) if k in data
+        }
         try:
             if pusher is not None and pusher.can_call(uid, namespace, ev, payload):
                 res = pusher.call(uid, namespace, ev, payload)
@@ -3988,7 +3972,7 @@ class CompanionBridge:
                 res = raw_fn(uid, namespace, ev, payload)
                 return int(res or 0) if not inspect.isawaitable(res) else 0
         except Exception as exc:
-            logger.debug("push_mobile_event(%s, %s) skipped: %s", namespace, ev, exc)
+            diagnostics.logger.debug("push_mobile_event(%s, %s) skipped: %s", namespace, ev, type(exc).__name__)
         return 0
 
     async def notify_host_presence_interaction(self, **event: Any) -> bool:
@@ -3999,9 +3983,15 @@ class CompanionBridge:
         remains the single authoritative owner of ``role_state`` (zero dual-brain
         ping-pong loops!).
         """
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         if api is None:
             return False
+        if isinstance(api, ExtensionWindow):
+            res = await asyncio.to_thread(
+                self.sync_cep_v2_external_state, role_id=str(event.get("role_id") or ""),
+                user_id=str(event.get("user_id") or ""), scope=str(event.get("scope") or "private"),
+            )
+            return res.get("ok") is True
         payload = {
             "plugin_id": PLUGIN_ID,
             **{k: v for k, v in event.items() if v is not None},
@@ -4029,32 +4019,61 @@ class CompanionBridge:
                     await settle_awaitable(emitter.call("world.presence_changed", payload), timeout=2.0)
                     return True
                 except Exception as exc:
-                    logger.debug("Host extension_bus %s('world.presence_changed') skipped: %s", emitter.name, exc)
+                    diagnostics.logger.debug("Host extension_bus %s('world.presence_changed') skipped: %s", emitter.name, type(exc).__name__)
 
         # Fallback: legacy read-only presence notification callbacks (NEVER push_role_state!)
         for pc in caps.available(("on_map_presence_changed", "notify_world_presence", "record_world_presence_event")):
             if not pc.can_call_with_payload(payload):
-                logger.debug("Host presence notify %s declares incompatible params; skipped", pc.name)
+                diagnostics.logger.debug("Host presence notify %s declares incompatible params; skipped", pc.name)
                 continue
             try:
                 await settle_awaitable(pc.call_with_payload(payload), timeout=2.0)
                 return True
             except Exception as exc:
-                logger.debug("Host presence notify %s skipped: %s", pc.name, exc)
+                diagnostics.logger.debug("Host presence notify %s skipped: %s", pc.name, type(exc).__name__)
 
         return False
 
     # --------------------------------------- Callback (C): Schedule Committed
-    def on_schedule_committed(self, event: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """Receive committed schedule items and deduplicate consecutive identical blocks."""
-        if not self._is_enabled_fn():
-            return {"accepted": False, "planned_legs": 0, "deduplicated": 0}
+    _CALENDAR_FIELDS = ("calendar_date", "calendar_timezone", "calendar_revision",
+                        "calendar_complete", "calendar_source")
+
+    @staticmethod
+    def _calendar_binding(grant: Mapping[str, Any]) -> str:
+        parts = [grant[key] for key in ("role_id", "window_id", "account_id", "authorization_version")]
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+    def _commit_calendar(self, event: Mapping[str, Any], *, role_id: str, from_snapshot=False):
+        api = self._host_api
+        items = event.get("items")
+        refused = {"accepted": False, "planned_legs": 0, "deduplicated": 0}
+        if not self._is_enabled_fn() or not isinstance(items, list):
+            return {**refused, "reason": "missing_calendar"}
+        fields = {key: event[key] for key in self._CALENDAR_FIELDS if key in event}
+        current = None
+        if isinstance(api, ExtensionWindow):
+            if from_snapshot:
+                grant = self._window_target(role_id=role_id)
+                if not grant or self._calendar_binding(grant) != event.get("_calendar_binding"):
+                    return {**refused, "reason": "authorization_changed"}
+            else:
+                grant = api.callback_target(event, "role_context.read")
+            if not grant or not fields or "role_context.read" not in grant["capabilities"]:
+                return {**refused, "reason": "calendar_not_authorized"}
+
+            def current():
+                return self._host_api is api and api.current(grant)
+
+        return self.service.commit_schedule_items(role_id, items, calendar=fields, still_current=current)
+
+    def on_schedule_committed(self, event: Mapping[str, Any] | None = None) -> Any:
+        """Apply only changes from the authorized window, including explicit empty days."""
+        if self._needs_calendar_worker():
+            return asyncio.to_thread(self.on_schedule_committed, dict(event or {}))
         self.invalidate_snapshot_cache()
         ev = dict(event or {})
-        role_id = self.service.resolve_canonical_role_id(str(ev.get("role_id") or "") or None)
-        raw_items = ev.get("items") or []
-        items = [dict(i) for i in raw_items if isinstance(i, Mapping)]
-        return self.service.commit_schedule_items(role_id, items)
+        role_id = self.resolve_map_role_id(str(ev.get("role_id") or ""))
+        return self._commit_calendar(ev, role_id=role_id)
 
     # --------------------------------------- Callback (D): Scene Visual Brief
     def get_scene_visual_brief(
@@ -4112,31 +4131,6 @@ class CompanionBridge:
         }
 
     # ------------------------------------------ Callback (E): Photo Generated
-    _PCNIMG_MARKER = b"\x00PCNIMG1/"
-    _PCNIMG_REL_RE = re.compile(r"^[0-9a-f]{2}/[0-9a-f]{64}\.(?:png|jpg|jpeg|webp|gif|bin)$")
-
-    @classmethod
-    def _resolve_pcnimg_marker(cls, raw: bytes, db_file: Path) -> bytes | None:
-        """Decode content-addressed ``\\x00PCNIMG1/<2-hex>/<64-hex>.<ext>`` offload pointers safely."""
-        if not raw or not raw.startswith(cls._PCNIMG_MARKER):
-            return None
-        try:
-            rel = raw[len(cls._PCNIMG_MARKER) :].decode("ascii", errors="strict")
-        except UnicodeDecodeError:
-            return None
-        if not cls._PCNIMG_REL_RE.match(rel):
-            return None
-        try:
-            media_root = (db_file.parent / "media" / "images").resolve()
-            target = (media_root / rel).resolve()
-            target.relative_to(media_root)
-            if not target.is_file():
-                return None
-            data = target.read_bytes()
-            return data if cls._looks_like_image_bytes(data) else None
-        except Exception:
-            return None
-
     @staticmethod
     def _extract_imgart_id(thumb_ref: str, artifact_id: str) -> str:
         aid = str(artifact_id or "").strip()
@@ -4158,30 +4152,26 @@ class CompanionBridge:
             or raw.startswith((b"GIF87a", b"GIF89a"))
         )
 
-    @staticmethod
-    def _detect_image_ext(raw: bytes) -> tuple[str, str]:
-        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-            return "image/png", "png"
-        if raw.startswith(b"\xff\xd8\xff"):
-            return "image/jpeg", "jpg"
-        if raw.startswith(b"RIFF") and b"WEBP" in raw[:16]:
-            return "image/webp", "webp"
-        return "image/png", "png"
-
     def _resolve_foreign_artifact_bytes(
-        self,
-        *,
-        artifact_id: str = "",
-        thumb_ref: str = "",
-        event: Mapping[str, Any] | None = None,
+        self, *, artifact_id: str = "", thumb_ref: str = "",
+        event: Mapping[str, Any] | None = None, confirmed_moment: bool = False,
     ) -> bytes | None:
-        """Resolve real image bytes via event payload, CEP ``read_extension_artifact``, or host in-memory store.
-
-        Strictly zero cross-plugin filesystem walking or direct host DB scraping!
-        """
+        """An artifact identifier or file path cannot independently grant media access."""
         ev = event if isinstance(event, Mapping) else {}
+        api = self._available_api()
+        if isinstance(api, ExtensionWindow) and not confirmed_moment:
+            aid = self._extract_imgart_id(thumb_ref, artifact_id)
+            if not aid:
+                return None
+            try:
+                return ApprovedArtifacts(api, ev.get("role_id") or "", ev.get("user_id") or "").read(aid)
+            except ArtifactError:
+                return None
+        if isinstance(self._host_api, ExtensionWindow) and not api:
+            return None
         raw_direct = ev.get("image_bytes") or ev.get("bytes") or ev.get("content")
-        if isinstance(raw_direct, (bytes, bytearray, memoryview)) and self._looks_like_image_bytes(bytes(raw_direct)):
+        if (isinstance(raw_direct, (bytes, bytearray, memoryview)) and len(raw_direct) <= 8 * 1024 * 1024
+                and self._looks_like_image_bytes(bytes(raw_direct))):
             return bytes(raw_direct)
 
         b64_val = str(
@@ -4191,212 +4181,97 @@ class CompanionBridge:
             or ev.get("data_url")
             or ""
         ).strip()
-        if b64_val:
+        if b64_val and len(b64_val) <= 12 * 1024 * 1024:
             try:
                 if b64_val.startswith("data:") and "," in b64_val:
                     b64_val = b64_val.split(",", 1)[1]
-                decoded = base64.b64decode(b64_val, validate=False)
+                decoded = base64.b64decode(b64_val, validate=True)
                 if self._looks_like_image_bytes(decoded):
                     return decoded
             except Exception:
                 pass
 
-        for path_key in ("file_path", "image_path", "path"):
-            fp = str(ev.get(path_key) or "").strip()
-            if fp:
-                try:
-                    p = Path(fp)
-                    if p.is_file():
-                        data = p.read_bytes()
-                        if self._looks_like_image_bytes(data):
-                            return data
-                except Exception:
-                    pass
-
-        aid = self._extract_imgart_id(thumb_ref, artifact_id)
-        if not aid:
-            return None
-
-        def _extract_bytes_from_artifact_result(art: Any) -> bytes | None:
-            if art is None:
-                return None
-            if isinstance(art, (bytes, bytearray, memoryview)):
-                raw_b = bytes(art)
-                return raw_b if self._looks_like_image_bytes(raw_b) else None
-            for b_attr in ("bytes", "content", "data", "raw_bytes"):
-                bv = art.get(b_attr) if isinstance(art, Mapping) else getattr(art, b_attr, None)
-                if isinstance(bv, (bytes, bytearray, memoryview)) and self._looks_like_image_bytes(bytes(bv)):
-                    return bytes(bv)
-            for b64_attr in ("media_base64", "image_base64", "base64", "data_url"):
-                sv = art.get(b64_attr) if isinstance(art, Mapping) else getattr(art, b64_attr, None)
-                if isinstance(sv, str) and sv.strip():
-                    try:
-                        sval = sv.strip()
-                        if sval.startswith("data:") and "," in sval:
-                            sval = sval.split(",", 1)[1]
-                        dec = base64.b64decode(sval, validate=False)
-                        if self._looks_like_image_bytes(dec):
-                            return dec
-                    except Exception:
-                        pass
-            for p_attr in ("file_path", "path", "blob_path", "storage_path"):
-                pv = art.get(p_attr) if isinstance(art, Mapping) else getattr(art, p_attr, None)
-                if pv and Path(str(pv)).is_file():
-                    try:
-                        data = Path(str(pv)).read_bytes()
-                        if self._looks_like_image_bytes(data):
-                            return data
-                    except Exception:
-                        pass
-            return None
-
-        api = self._host_api or discover_private_companion_api()
-        if api is None:
-            return None
-
-        # 1. Preferred CEP v2 standard artifact read API (zero internal DB coupling!)
-        caps = self._peer(api)
-        if caps is not None:
-            reader = caps.first(("read_extension_artifact", "get_extension_artifact", "read_artifact_bytes"))
-            if reader is not None and reader.can_call(aid):
-                try:
-                    raw_art = reader.call(aid)
-                    if not discard_awaitable(raw_art):
-                        extracted = _extract_bytes_from_artifact_result(raw_art)
-                        if extracted is not None:
-                            return extracted
-                except Exception as exc:
-                    logger.debug("CEP read_extension_artifact(%s) skipped: %s", aid, exc)
-
-        # 2. Clean in-memory host native image service store probe (no SQLite scraping, no os.walk!)
-        controller = getattr(api, "controller", None)
-        if controller is not None:
-            native_ext = getattr(controller, "native_extensions", None)
-            svc_getter = getattr(native_ext, "service", None) if native_ext is not None else None
-            img_owner = None
-            if callable(svc_getter):
-                try:
-                    img_owner = svc_getter("image")
-                except Exception:
-                    img_owner = None
-            if img_owner is not None:
-                store = getattr(img_owner, "store", None) or img_owner
-                for fn_name in ("read_artifact_bytes", "get_artifact_bytes"):
-                    fn = getattr(store, fn_name, None)
-                    if callable(fn):
-                        try:
-                            data = fn(aid)
-                            if isinstance(data, (bytes, bytearray, memoryview)) and self._looks_like_image_bytes(bytes(data)):
-                                return bytes(data)
-                        except Exception:
-                            pass
-                for fn_name in ("artifact", "get_artifact", "find_artifact"):
-                    fn = getattr(store, fn_name, None)
-                    if callable(fn):
-                        try:
-                            extracted = _extract_bytes_from_artifact_result(fn(aid))
-                            if extracted is not None:
-                                return extracted
-                        except Exception:
-                            pass
         return None
 
-    def _persist_local_photo_bytes(
-        self,
-        raw: bytes,
-        *,
-        place_id: str,
-        caption: str,
-        source_tag: str = "companion_artifact",
-    ) -> tuple[str, str]:
-        """Persist bytes into map_companion's local ``photo_pins`` directory; returns ``(pin_key, thumb_ref)``."""
-        bridge = self._scene_art_bridge
-        if bridge is not None and callable(getattr(bridge, "_write_image_by_key", None)) and hasattr(bridge, "photo_pins_dir"):
-            pin_key = f"ph_{uuid4().hex[:14]}"
-            _mime, _ext, etag = bridge._write_image_by_key(
-                bridge.photo_pins_dir,
-                pin_key,
-                raw,
-                meta={"source": source_tag, "place_id": place_id, "caption": caption[:160]},
-            )
-            return pin_key, f"./api/photos/image/{pin_key}?v={etag}"
-
-        photo_dir = self.service.data_dir / "photo_pins"
-        photo_dir.mkdir(parents=True, exist_ok=True)
-        pin_key = f"ph_{uuid4().hex[:14]}"
-        mime, ext = self._detect_image_ext(raw)
-        etag = hashlib.sha256(raw).hexdigest()[:12]
-        (photo_dir / f"{pin_key}.{ext}").write_bytes(raw)
-        meta = {
-            "etag": etag,
-            "mime_type": mime,
-            "ext": ext,
-            "source": source_tag,
-            "place_id": place_id,
-            "caption": caption[:160],
-            "updated_at": utc_now_iso(),
-        }
-        (photo_dir / f"{pin_key}.meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-        return pin_key, f"./api/photos/image/{pin_key}?v={etag}"
-
     def _backfill_foreign_photo_pins(self) -> dict[str, int]:
-        """Idempotently repair existing ``/artifacts/imgart_*`` rows into local servable ``./api/photos/image/ph_*``."""
-        repaired = 0
-        marked_unresolvable = 0
+        """Upgrade proven legacy references for the selected window, never scan another plugin's storage."""
+        stats = {"repaired": 0, "marked_unresolvable": 0}
+        bridge = self._scene_art_bridge
+        if bridge is None:
+            return stats
         try:
-            for world in self.service.storage.list_worlds():
-                pins = self.service.storage.list_photo_pins(world.world_id, include_private=True, limit=200)
-                for pin in pins:
-                    thumb = str(pin.thumb_ref or "").strip()
-                    aid = str(pin.artifact_id or "").strip()
-                    retry_unresolvable = (
-                        aid.startswith("unresolvable:imgart_")
-                        and not thumb.startswith("./api/photos/image/")
+            session = ApprovedArtifacts(self._available_api())
+            rid = session.grant["map_role_id"]
+            target = MediaTarget.resolve(self.service, rid)
+            pins = self.service.storage.list_photo_pins(target.world_id, role_id=rid, owned=True, limit=200)
+            for pin in pins:
+                if pin.thumb_ref.startswith("./api/photos/image/"):
+                    continue
+                aid = self._extract_imgart_id(pin.thumb_ref, pin.artifact_id.removeprefix("unresolvable:"))
+                if not aid:
+                    continue
+                try:
+                    data = session.read(aid)
+                except ArtifactError as exc:
+                    if exc.reason != "artifact_not_found":
+                        raise
+                    if not pin.artifact_id.startswith("unresolvable:"):
+                        session.check()
+                        self.service.storage.add_photo_pin(replace(pin, thumb_ref="", artifact_id=f"unresolvable:{aid}"))
+                        stats["marked_unresolvable"] += 1
+                    continue
+                key = f"ph_{uuid4().hex[:14]}"
+                session.check()
+                _, _, etag = bridge._write_image_by_key(
+                    bridge.photo_pins_dir, key, data, media_target=target, pin_id=pin.pin_id,
+                    meta={"source": "companion_backfill", "place_id": pin.place_id},
+                )
+                with self.service.storage.transaction():
+                    latest = self.service.storage.list_photo_pins(
+                        target.world_id, role_id=rid, owned=True, pin_id=pin.pin_id, limit=1,
                     )
-                    is_foreign = (
-                        thumb.startswith("/artifacts/")
-                        or (aid.startswith("imgart_") and not thumb.startswith("./api/photos/image/"))
-                        or retry_unresolvable
-                    )
-                    if not is_foreign:
+                    if latest != [pin]:
                         continue
-                    lookup_aid = aid[len("unresolvable:") :] if retry_unresolvable else aid
-                    img_bytes = self._resolve_foreign_artifact_bytes(artifact_id=lookup_aid, thumb_ref=thumb)
-                    if img_bytes:
-                        pin_key, local_ref = self._persist_local_photo_bytes(
-                            img_bytes,
-                            place_id=pin.place_id,
-                            caption=pin.caption,
-                            source_tag="companion_backfill",
-                        )
-                        fixed = replace(pin, thumb_ref=local_ref, artifact_id=f"local:{pin_key}")
-                        self.service.storage.add_photo_pin(fixed)
-                        repaired += 1
-                    elif not retry_unresolvable:
-                        clean_aid = self._extract_imgart_id(thumb, aid) or aid or pin.pin_id
-                        cleaned = replace(pin, thumb_ref="", artifact_id=f"unresolvable:{clean_aid}")
-                        self.service.storage.add_photo_pin(cleaned)
-                        marked_unresolvable += 1
-        except Exception as exc:
-            logger.debug("Foreign photo pin backfill skipped: %s", exc)
-        return {"repaired": repaired, "marked_unresolvable": marked_unresolvable}
+                    self.service.storage.add_photo_pin(replace(
+                        pin, thumb_ref=target.link(f"./api/photos/image/{key}", etag), artifact_id=f"local:{key}",
+                    ))
+                    stats["repaired"] += 1
+        except (ArtifactError, OSError, ValueError) as exc:
+            diagnostics.logger.debug("Photo migration skipped: %s", type(exc).__name__)
+        return stats
 
-    def on_photo_generated(self, event: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    def on_photo_generated(
+        self, event: Mapping[str, Any] | None = None, *, _confirmed_moment: bool = False,
+    ) -> dict[str, Any] | None:
         """Auto-pin generated photos onto the real place or en-route coordinates with accurate factual captions."""
         if not self._is_enabled_fn() or not event:
             return None
         ev = dict(event)
         scope_kind, role_id = self._extract_scope_and_role(ev)
         user_id = str(ev.get("user_id") or "").strip()
-        _, world, presence, place = self.service.resolve_active_context(role_id=role_id)
+        current = self._available_api()
+        grant = None
+        if isinstance(self._host_api, ExtensionWindow):
+            grant = current.callback_target(ev, "artifacts.read") if current else None
+            if not grant or scope_kind != "private":
+                return {"pinned": False, "reason": "capability_denied"}
+            primary = current.target()
+            role_id = primary["map_role_id"] if primary.get("window_id") == grant["window_id"] else grant["map_role_id"]
+        rid, world, presence, place = self.service.resolve_active_context(role_id=role_id)
+        if ev.get("world_id") and ev["world_id"] != world.world_id:
+            return {"pinned": False, "reason": "target_changed"}
+        if ev.get("origin") in ("received", "attachment") or ev.get("status") in ("failed", "deleted", "pending"):
+            return {"pinned": False, "reason": "not_generated"}
         visibility = "private_pair" if scope_kind == "private" else "public"
 
         explicit_place_id = str(ev.get("place_id") or "").strip()
         target_place = (
             self.service.storage.get_place(world.world_id, explicit_place_id)
             if explicit_place_id
-            else None
-        ) or place
+            else place
+        )
+        if target_place is None:
+            return {"pinned": False, "reason": "target_changed"}
         target_place_id = target_place.place_id
 
         pin_lat, pin_lng, is_en_route = resolve_photo_pin_coords(
@@ -4480,15 +4355,19 @@ class CompanionBridge:
             resolved_bytes = self._resolve_foreign_artifact_bytes(
                 artifact_id=raw_aid,
                 thumb_ref=raw_thumb,
-                event=ev,
+                event=ev, confirmed_moment=_confirmed_moment,
             )
+            if grant and not current.current(grant):
+                return {"pinned": False, "reason": "authorization_changed"}
             if resolved_bytes:
                 sha256_hex = hashlib.sha256(resolved_bytes).hexdigest()
                 bridge = self._scene_art_bridge
                 if bridge is not None and callable(getattr(bridge, "_create_photo_pin_from_bytes", None)):
                     create_kwargs: dict[str, Any] = {
                         "raw": resolved_bytes,
-                        "role_id": role_id,
+                        "role_id": rid,
+                        "media_target": MediaTarget.resolve(self.service, rid, world.world_id),
+                        "artifact_id": raw_aid,
                         "place_id": target_place_id,
                         "caption": caption,
                         "source_tag": "companion_photo_generated",
@@ -4517,38 +4396,7 @@ class CompanionBridge:
                         "thumb_ref": pin_dict.get("thumb_ref", ""),
                         "copied_local": True,
                     }
-                pin_key, local_ref = self._persist_local_photo_bytes(
-                    resolved_bytes,
-                    place_id=target_place_id,
-                    caption=caption,
-                    source_tag="companion_photo_generated",
-                )
-                pin_payload: dict[str, Any] = {
-                    "role_id": role_id,
-                    "place_id": target_place_id,
-                    "caption": caption,
-                    "thumb_ref": local_ref,
-                    "artifact_id": f"local:{pin_key}",
-                    "taken_at": taken_at,
-                    "visibility": visibility,
-                    "sha256": sha256_hex,
-                    **extra_pin_meta,
-                }
-                if user_id:
-                    pin_payload["user_id"] = user_id
-                res = self.service.pin_photo(pin_payload)
-                pin = res["pin"]
-                return {
-                    "pinned": True,
-                    "pin_id": pin["pin_id"],
-                    "place_id": pin["place_id"],
-                    "caption": pin.get("caption", caption),
-                    "lat": pin.get("lat", pin_lat),
-                    "lng": pin.get("lng", pin_lng),
-                    "en_route": bool(pin.get("en_route", is_en_route)),
-                    "thumb_ref": pin.get("thumb_ref", ""),
-                    "copied_local": True,
-                }
+                return {"pinned": False, "reason": "local_storage_unavailable"}
             # Unresolvable foreign /artifacts/* path -> never persist a guaranteed-404 thumb_ref!
             if raw_thumb.startswith("/artifacts/"):
                 return {
@@ -4563,7 +4411,7 @@ class CompanionBridge:
                     "place_id": target_place_id,
                 }
 
-        if not raw_thumb:
+        if not raw_thumb.startswith("./api/photos/image/") or grant:
             return {
                 "pinned": False,
                 "reason": "no_resolvable_media",
@@ -4600,17 +4448,40 @@ class CompanionBridge:
         """Poll high-resonance ``map.journey`` candidates for host proactive pool."""
         if not self._is_enabled_fn():
             return []
-        req = dict(request or {})
-        role_id = self.service.resolve_canonical_role_id(str(req.get("role_id") or "") or None)
+        req = dict(request) if isinstance(request, Mapping) else {}
+        if req.get("scope", "private") != "private" or req.get("scope_kind", "private") != "private":
+            return []
+        api = self._available_api()
+        grant = None
+        if isinstance(api, ExtensionWindow):
+            grant = api.callback_target(request, "proactive.signal")
+            if not grant:
+                return []
+            primary = api.target()
+            role_id = (
+                primary["map_role_id"] if primary.get("window_id") == grant["window_id"]
+                else self.resolve_map_role_id(grant["role_id"])
+            )
+        elif isinstance(self._host_api, ExtensionWindow):
+            return []
+        else:
+            role_id = self.service.resolve_canonical_role_id(str(req.get("role_id") or "") or None)
         since = str(req.get("since") or "").strip() or None
         limit = max(1, min(10, int(req.get("limit") or 5)))
         candidates = self.service.storage.poll_proactive_candidates(
-            role_id,
-            since=since,
-            limit=limit,
-            mark_consumed=bool(req.get("mark_consumed", False)),
+            role_id, since=since, limit=limit,
+            mark_consumed=not grant and req.get("mark_consumed") is True,
         )
-        return [c.to_dict() for c in candidates]
+        if grant and not api.current(grant):
+            return []
+        return [
+            {
+                **item.to_dict(), "signal_id": item.candidate_id,
+                "summary": " · ".join(v for v in (item.title, item.detail) if v)[:500],
+                "role_id": grant["role_id"] if grant else role_id,
+                **({"window_id": grant["window_id"], "user_id": grant["user_id"]} if grant else {}),
+            } for item in candidates if item.expires_at or not grant
+        ]
 
     # ------------------------------------- Callback (G): Presence Interaction
     def on_presence_interaction(self, event: Mapping[str, Any] | None = None) -> Any:
@@ -4708,7 +4579,26 @@ class CompanionBridge:
         if not self._is_enabled_fn():
             return {"accepted": False, "reason": "map_companion_disabled"}
         self.invalidate_snapshot_cache()
-        return self.service.update_user_device_context(snapshot, defer_io=True)
+        api = self._host_api
+        if not isinstance(api, ExtensionWindow):
+            return self.service.update_user_device_context(snapshot, defer_io=True)
+        if not isinstance(snapshot, Mapping):
+            return {"accepted": False, "reason": "missing_attribution"}
+        request = dict(snapshot)
+        if not request.get("window_id") and request.get("ok") is True:
+            active = api.target(user_id=str(request.get("user_id") or ""))
+            if active.get("ok"):
+                request["window_id"] = active["window_id"]
+        grant = api.callback_target(request, "device_context.read")
+        if not grant:
+            return {"accepted": False, "reason": "authorization_changed"}
+        rid = self.resolve_map_role_id(grant["map_role_id"])
+        binding = self.service.client_scope(rid)
+        if not binding or not api.current(grant):
+            return {"accepted": False, "reason": "authorization_changed"}
+        return self.service.update_user_device_context(
+            snapshot, user_id=grant["user_id"], role_id=rid, defer_io=True, verified_grant=binding,
+        )
 
     # ---------------------------------- Callback (I): Structured <pc_meta> Room Hint
     def on_room_hint(self, event: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -4730,40 +4620,124 @@ class CompanionBridge:
         normalized = normalize_spatial_interaction(event)
         if normalized is None:
             return {"accepted": False, "reason": "not_spatial_interaction"}
-        if normalized["scope_kind"] == "group":
+        if (normalized["scope_kind"] != "private" or event.get("group_id")
+                or event.get("scope", "private") != "private"):
             return {"accepted": False, "reason": "private_scope_required"}
+        api = self._host_api
+        if isinstance(api, ExtensionWindow):
+            grant = api.callback_target(event, "role_activities.read")
+            if not grant or event.get("authorization_version", grant["authorization_version"]) != grant["authorization_version"]:
+                return {"accepted": False, "reason": "authorization_changed"}
+            normalized.update(role_id=self.resolve_map_role_id(grant["map_role_id"]), user_id=grant["user_id"])
+            return await self.service.on_presence_interaction(
+                normalized, still_current=lambda: self._host_api is api and api.current(grant),
+            )
+        if event.get("schema") == CEP_ACTIVITY_SCHEMA and not (normalized["user_id"] and normalized["role_id"]):
+            return {"accepted": False, "reason": "missing_attribution"}
         handler = probe_callable(self.service, "on_presence_interaction")
         if handler is None or not handler.can_call_with_payload(normalized):
             return {"accepted": False, "reason": "service_handler_absent"}
         try:
             res = await settle_awaitable(handler.call_with_payload(normalized), timeout=3.0)
         except Exception as exc:
-            logger.debug("Spatial interaction handling skipped: %s", exc)
+            diagnostics.logger.debug("Spatial interaction handling skipped: %s", type(exc).__name__)
             return {"accepted": False, "reason": f"error:{type(exc).__name__}"}
         return dict(res) if isinstance(res, Mapping) else {"accepted": bool(res)}
 
     # ---------------------------------- Stage II: cottage <-> map room sync (companion.room-sync.v1)
+    def _room_enabled(self) -> bool:
+        return bool(self._is_enabled_fn() and self.service.config.get("enable_companion_bridge", True)
+                    and self.service.config.get("sync_cottage_house_style", True) is True)
+
+    def _read_window_room(self, api, grant):
+        if (not self._room_enabled() or not grant or "room_state.sync" not in grant["capabilities"]
+                or not callable(getattr(api, "sync_room_state", None))):
+            return None
+        result = api.sync_room_state(
+            "get", role_id=grant["map_role_id"], user_id=grant["user_id"],
+            authorization_version=grant["authorization_version"],
+        )
+        if not isinstance(result, Mapping) or result.get("ok") is not True or not api.current(grant):
+            return None
+        state = result.get("state")
+        if (not isinstance(state, Mapping) or state.get("role_id") != grant["role_id"]
+                or type(state.get("revision")) is not int):
+            return None
+        return state
+
+    def _update_window_style(self, api, grant, style, expected=None):
+        unavailable = {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "room_state_unavailable"}
+        current = self._read_window_room(api, grant)
+        if not current or not style or not self._room_enabled():
+            return unavailable
+        revision = current["revision"]
+        if expected is not None and (type(expected) is not int or expected != revision):
+            return {**unavailable, "reason": "revision_conflict"}
+        if current.get("house_style") != style:
+            result = api.sync_room_state(
+                "apply", {"house_style": style, "source_plugin": PLUGIN_ID, "expected_revision": revision},
+                role_id=grant["map_role_id"], user_id=grant["user_id"],
+                authorization_version=grant["authorization_version"],
+            )
+            if not isinstance(result, Mapping) or result.get("ok") is not True:
+                return {**unavailable, "reason": "host_rejected"}
+            current = result.get("state")
+            if (not isinstance(current, Mapping) or current.get("house_style") != style
+                    or current.get("revision") != revision + 1 or current.get("role_id") != grant["role_id"]):
+                return unavailable
+        if self._host_api is not api or not api.current(grant):
+            return {**unavailable, "reason": "authorization_changed"}
+        return {"schema": ROOM_SYNC_SCHEMA, "synced": True, "direction": "push",
+                "house_style": style, "revision": current["revision"]}
+
     async def on_room_sync(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """Inbound cottage -> map room sync: normalize, suppress echoes, delegate to ``service.apply_room_sync``."""
-        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
-            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": "bridge_disabled"}
+        """The bus carries a revision hint. Re-read the authorized document before applying it."""
+        no = {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "applied": False}
+        if not self._room_enabled():
+            return {**no, "reason": "room_sync_disabled"}
+        if not isinstance(payload, Mapping) or payload.get("schema", ROOM_SYNC_SCHEMA) != ROOM_SYNC_SCHEMA:
+            return {**no, "reason": "invalid_room_sync"}
+        if payload.get("origin") == "map_companion" or payload.get("source_plugin") == PLUGIN_ID:
+            return {**no, "reason": "echo_suppressed"}
         self.invalidate_snapshot_cache()
-        doc = normalize_room_sync_payload(payload, default_origin="private_companion")
-        if doc is None:
-            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": "invalid_room_sync"}
-        if doc["origin"] == "map_companion":
-            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": "echo_suppressed"}
+        api = self._available_api()
+        grant = None
+        role = self.resolve_map_role_id(str(payload.get("role_id") or ""))
+        if isinstance(api, ExtensionWindow):
+            grant = api.callback_target(payload, "room_state.sync")
+            if not grant:
+                return {**no, "reason": "authorization_changed"}
+            role = self.resolve_map_role_id(grant["map_role_id"])
+            position = await asyncio.to_thread(self.service.storage.get_presence, role)
+            if not position:
+                return {**no, "reason": "missing_position"}
+            state = await asyncio.to_thread(self._read_window_room, api, grant)
+            revision = payload.get("revision")
+            if not state or (revision is not None and revision != state.get("revision")):
+                return {**no, "reason": "stale_revision"}
+            if state.get("source_plugin") == PLUGIN_ID:
+                return {**no, "reason": "echo_suppressed"}
+            payload = {**state, "role_id": role, "world_id": position.world_id, "origin": "private_companion"}
+        elif payload.get("revision") is None:
+            payload = await asyncio.to_thread(self.pull_room_sync, role_id=role)
+            if not payload or payload.get("revision") is None:
+                return {**no, "reason": "revision_required"}
+        if not any(key in payload for key in ("house_style", "houseStyle", "decor_style")):
+            return {**no, "reason": "style_unavailable"}
+        if not self._room_enabled() or (grant and (self._host_api is not api or not api.current(grant))):
+            return {**no, "reason": "authorization_changed"}
         apply = probe_callable(self.service, "apply_room_sync")
-        if apply is None or not apply.can_call_with_payload(doc):
-            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": "service_handler_absent"}
+        if apply is None:
+            return {**no, "reason": "service_handler_absent"}
         try:
-            res = await settle_awaitable(apply.call_with_payload(doc), timeout=3.0)
+            extra = {}
+            if grant:
+                extra["still_current"] = lambda: self._host_api is api and api.current(grant)
+            result = await settle_awaitable(apply.call_with_payload(payload, **extra), timeout=3.0)
         except Exception as exc:
-            logger.debug("Inbound room sync skipped: %s", exc)
-            return {"schema": ROOM_SYNC_SCHEMA, "accepted": False, "reason": f"error:{type(exc).__name__}"}
-        out = dict(res) if isinstance(res, Mapping) else {"accepted": bool(res)}
-        out.setdefault("schema", ROOM_SYNC_SCHEMA)
-        return out
+            diagnostics.logger.debug("Inbound room sync skipped: %s", type(exc).__name__)
+            return {**no, "reason": "apply_failed"}
+        return {"schema": ROOM_SYNC_SCHEMA, **dict(result)}
 
     async def push_room_sync(self, payload: Mapping[str, Any] | None) -> bool:
         """Outbound map -> cottage ``companion.room-sync.v1`` push (capability-probed, never raises).
@@ -4779,48 +4753,35 @@ class CompanionBridge:
         doc = normalize_room_sync_payload(payload, default_origin="map_companion")
         if doc is None or doc["origin"] != "map_companion":
             return False  # never bounce cottage-originated documents back to the cottage
-        api = self._host_api or discover_private_companion_api()
+        api = self._available_api()
         caps = self._peer(api)
         if caps is None:
             return False
+        style = doc["decor_style"]
+        if not style:
+            return False
+        if isinstance(api, ExtensionWindow):
+            grant = self._window_target(role_id=doc["role_id"], user_id=doc["user_id"])
+            result = await asyncio.to_thread(
+                self._update_window_style, api, grant, style, payload.get("expected_revision"),
+            )
+            return bool(result["synced"])
         ids = self._identity_kwargs(api, user_id=doc["user_id"], role_id=doc["role_id"])
-        if not doc["user_id"] and ids.get("user_id"):
-            doc["user_id"] = ids["user_id"]
-        if not doc["role_id"] and ids.get("role_id"):
-            doc["role_id"] = ids["role_id"]
+        doc = {key: doc[key] for key in ("schema", "origin", "role_id", "user_id", "decor_style", "updated_at")}
         try:
-            # Priority 1: CEP v1 minimal primitive #3 — sync_room_state("apply", payload, **ids)
             sync_prim = caps.get("sync_room_state")
             if sync_prim is not None:
-                style = normalize_house_style(doc["decor_style"]) if doc["decor_style"] else ""
-                prim_payload: dict[str, Any] = {
-                    "source_plugin": PLUGIN_ID,
-                    "metadata": {
-                        "schema": ROOM_SYNC_SCHEMA,
-                        "origin": doc["origin"],
-                        "window": doc.get("window") or {},
-                        "wardrobe": doc.get("wardrobe") or {},
-                        "travel_frame": doc.get("travel_frame") or {},
-                        "updated_at": doc["updated_at"],
-                    },
-                }
-                if style:
-                    prim_payload["house_style"] = style
-                if isinstance(payload, Mapping):
-                    if isinstance(payload.get("room_layout"), Mapping):
-                        prim_payload["room_layout"] = _json_safe_mapping(payload["room_layout"])
-                    if isinstance(payload.get("furniture"), Mapping):
-                        prim_payload["furniture"] = _json_safe_mapping(payload["furniture"])
-                    if isinstance(payload.get("expected_revision"), int):
-                        prim_payload["expected_revision"] = payload["expected_revision"]
+                prim_payload = {"source_plugin": PLUGIN_ID, "house_style": style}
+                if type(payload.get("expected_revision")) is int:
+                    prim_payload["expected_revision"] = payload["expected_revision"]
                 if sync_prim.can_call("apply", prim_payload, **ids):
                     res = await settle_awaitable(sync_prim.call("apply", prim_payload, **ids), timeout=3.0)
-                    return _peer_result_ok(res)
+                    return _room_confirmed(res)
 
             # Legacy fallback: apply_room_sync / patch_cottage_room_layout
             native = caps.first(("apply_room_sync", "push_room_sync", "on_room_sync"))
             if native is not None and native.can_call_with_payload(doc, **ids):
-                return _peer_result_ok(await settle_awaitable(native.call_with_payload(doc, **ids), timeout=3.0))
+                return _room_confirmed(await settle_awaitable(native.call_with_payload(doc, **ids), timeout=3.0))
             style = normalize_house_style(doc["decor_style"]) if doc["decor_style"] else ""
             patcher = caps.get("patch_cottage_room_layout")
             if patcher is None or not style:
@@ -4834,16 +4795,26 @@ class CompanionBridge:
             }
             if not patcher.can_call_with_payload(patch, **ids):
                 return False
-            return _peer_result_ok(await settle_awaitable(patcher.call_with_payload(patch, **ids), timeout=3.0))
+            return _room_confirmed(await settle_awaitable(patcher.call_with_payload(patch, **ids), timeout=3.0))
         except Exception as exc:
-            logger.debug("Outbound cottage room sync skipped: %s", exc)
+            diagnostics.logger.debug("Outbound cottage room sync skipped: %s", type(exc).__name__)
             return False
 
     def pull_room_sync(self, *, user_id: str = "", role_id: str = "", host_api: Any | None = None) -> dict[str, Any] | None:
         """Read the latest cottage ``companion.room-sync.v1`` envelope (prefers CEP v1 ``sync_room_state('get')``)."""
-        if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
+        if not self._room_enabled():
             return None
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
+        if isinstance(api, ExtensionWindow):
+            grant = self._window_target(user_id=user_id, role_id=role_id)
+            state = self._read_window_room(api, grant)
+            if not state:
+                return None
+            return normalize_room_sync_payload({
+                "role_id": self.resolve_map_role_id(grant["map_role_id"]), "origin": "private_companion",
+                "revision": state["revision"], "source_plugin": state.get("source_plugin") or "",
+                "house_style": state.get("house_style"),
+            })
         caps = self._peer(api)
         if caps is None:
             return None
@@ -4860,6 +4831,7 @@ class CompanionBridge:
                     style = normalize_house_style(st.get("house_style") or st.get("houseStyle") or meta.get("decor_style"))
                     envelope: dict[str, Any] = {
                         "schema": ROOM_SYNC_SCHEMA,
+                        "revision": st.get("revision"), "source_plugin": st.get("source_plugin") or "",
                         "role_id": str(st.get("role_id") or ids.get("role_id") or ""),
                         "user_id": str(ids.get("user_id") or ""),
                         "origin": "private_companion",
@@ -4874,7 +4846,7 @@ class CompanionBridge:
                         if norm is not None:
                             return norm
             except Exception as exc:
-                logger.debug("sync_room_state('get') skipped: %s", exc)
+                diagnostics.logger.debug("sync_room_state('get') skipped: %s", type(exc).__name__)
 
         reader = caps.get("get_room_sync_state")
         if reader is not None and reader.can_call(**ids):
@@ -4885,7 +4857,7 @@ class CompanionBridge:
                     if norm is not None:
                         return norm
             except Exception as exc:
-                logger.debug("get_room_sync_state skipped: %s", exc)
+                diagnostics.logger.debug("get_room_sync_state skipped: %s", type(exc).__name__)
         getter = caps.get("get_cottage_room_layout")
         if getter is not None and getter.can_call(**ids):
             try:
@@ -4905,7 +4877,7 @@ class CompanionBridge:
                             default_origin="private_companion",
                         )
             except Exception as exc:
-                logger.debug("get_cottage_room_layout pull_room_sync skipped: %s", exc)
+                diagnostics.logger.debug("get_cottage_room_layout pull_room_sync skipped: %s", type(exc).__name__)
         return None
 
     # ---------------------------------- Callback (J): Real-Time Sleep State Push
@@ -4930,7 +4902,7 @@ class CompanionBridge:
         """
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return {"delivered": False, "blocked": False, "reason": "bridge_disabled"}
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
         if api is None:
             return {"delivered": False, "blocked": False, "reason": "companion_absent"}
 
@@ -4974,7 +4946,7 @@ class CompanionBridge:
                     return out
                 return {"delivered": bool(res), "blocked": False, "reason": "ok" if res else "not_delivered"}
             except Exception as exc:
-                logger.debug("submit_extension_media_moment(active_chat) bridge call failed: %s", exc)
+                diagnostics.logger.debug("submit_extension_media_moment(active_chat) bridge call failed: %s", type(exc).__name__)
                 return {"delivered": False, "blocked": False, "reason": f"error:{exc}"}
 
         # Legacy fallback: deliver_world_photo_to_user
@@ -5001,7 +4973,7 @@ class CompanionBridge:
                 return out
             return {"delivered": bool(res), "blocked": False, "reason": "ok" if res else "not_delivered"}
         except Exception as exc:
-            logger.debug("deliver_world_photo_to_user bridge call failed: %s", exc)
+            diagnostics.logger.debug("deliver_world_photo_to_user bridge call failed: %s", type(exc).__name__)
             return {"delivered": False, "blocked": False, "reason": f"error:{exc}"}
 
     async def submit_autonomous_photo_moment(
@@ -5019,7 +4991,7 @@ class CompanionBridge:
         """
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return {"submitted": False, "fallback_pin_only": True, "reason": "bridge_disabled"}
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
         if api is None:
             return {"submitted": False, "fallback_pin_only": True, "reason": "companion_absent"}
 
@@ -5082,7 +5054,7 @@ class CompanionBridge:
                     res = await settle_awaitable(pro_sig.call(sig_id, **sig_kwargs), timeout=15.0)
                     return _normalize_proactive_response(res)
                 except Exception as exc:
-                    logger.debug("CEP v2 submit_proactive_signal failed: %s", exc)
+                    diagnostics.logger.debug("CEP v2 submit_proactive_signal failed: %s", type(exc).__name__)
                     return {"submitted": False, "fallback_pin_only": True, "reason": f"error:{exc}"}
 
         # Priority 1: CEP v1 minimal primitive #2 — submit_extension_media_moment(payload, mode="proactive")
@@ -5095,7 +5067,7 @@ class CompanionBridge:
                 )
                 return _normalize_proactive_response(res)
             except Exception as exc:
-                logger.debug("submit_extension_media_moment(proactive) bridge call failed: %s", exc)
+                diagnostics.logger.debug("submit_extension_media_moment(proactive) bridge call failed: %s", type(exc).__name__)
                 return {"submitted": False, "fallback_pin_only": True, "reason": f"error:{exc}"}
 
         # Legacy fallback: submit_autonomous_photo_moment
@@ -5109,7 +5081,7 @@ class CompanionBridge:
             res = await settle_awaitable(submit.call_with_payload(req), timeout=15.0)
             return _normalize_proactive_response(res)
         except Exception as exc:
-            logger.debug("submit_autonomous_photo_moment bridge call failed: %s", exc)
+            diagnostics.logger.debug("submit_autonomous_photo_moment bridge call failed: %s", type(exc).__name__)
             return {"submitted": False, "fallback_pin_only": True, "reason": f"error:{exc}"}
 
     # ---------------------- Opt-In Cottage House Style Sync (companion.room-sync.v1)
@@ -5120,6 +5092,7 @@ class CompanionBridge:
         direction: str = "push",
         user_id: str = "",
         host_api: Any | None = None,
+        role_id: str = "", expected_revision: int | None = None,
     ) -> dict[str, Any]:
         """Opt-in ``companion.room-sync.v1`` sync for ``houseStyle`` with ``private_companion`` Cottage.
 
@@ -5133,12 +5106,20 @@ class CompanionBridge:
         if not bool(self.service.config.get("sync_cottage_house_style", True)):
             return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "room_sync_disabled"}
 
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
         if api is None:
             return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "companion_absent"}
 
         norm_style = normalize_house_style(house_style)
         dir_norm = "pull" if str(direction or "").strip().lower() == "pull" else "push"
+        if isinstance(api, ExtensionWindow):
+            grant = self._window_target(user_id=user_id, role_id=role_id)
+            if dir_norm == "push":
+                return self._update_window_style(api, grant, norm_style, expected_revision)
+            state = self._read_window_room(api, grant)
+            style = normalize_house_style(state.get("house_style")) if state else ""
+            return {"schema": ROOM_SYNC_SCHEMA, "synced": bool(style), "direction": "pull",
+                    "house_style": style, "revision": state.get("revision") if state else None}
         uid = str(user_id or "").strip()
         if not uid:
             try:
@@ -5157,7 +5138,7 @@ class CompanionBridge:
                 try:
                     raw_res = sync_prim.call("get", **ids)
                 except Exception as exc:
-                    return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": str(exc)}
+                    return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "host_unavailable"}
                 if discard_awaitable(raw_res):
                     return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "async_layout_requires_await"}
                 if isinstance(raw_res, Mapping) and raw_res.get("ok") is not False:
@@ -5180,7 +5161,7 @@ class CompanionBridge:
             try:
                 layout = getter.call(**ids)
             except Exception as exc:
-                return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": str(exc)}
+                return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "host_unavailable"}
             if discard_awaitable(layout):
                 return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "async_layout_requires_await"}
             if not isinstance(layout, Mapping):
@@ -5217,11 +5198,11 @@ class CompanionBridge:
                         try:
                             task = asyncio.get_running_loop().create_task(res)
                             task.add_done_callback(lambda t: t.cancelled() or t.exception())
-                            res = {"ok": True, "scheduled": True}
+                            return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "scheduled": True, "reason": "pending"}
                         except RuntimeError:
                             discard_awaitable(res)
                             return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "async_patch_requires_loop"}
-                    if not _peer_result_ok(res):
+                    if not _room_confirmed(res):
                         return {
                             "schema": ROOM_SYNC_SCHEMA,
                             "synced": False,
@@ -5237,8 +5218,8 @@ class CompanionBridge:
                         "host_result": dict(res) if isinstance(res, Mapping) else {"ok": True},
                     }
                 except Exception as exc:
-                    logger.debug("Cottage sync_room_state houseStyle push skipped: %s", exc)
-                    return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": str(exc)}
+                    diagnostics.logger.debug("Cottage sync_room_state houseStyle push skipped: %s", type(exc).__name__)
+                    return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "host_unavailable"}
         patcher = caps.get("patch_cottage_room_layout") if caps is not None else None
         if patcher is None:
             return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "api_method_absent"}
@@ -5258,11 +5239,11 @@ class CompanionBridge:
                 try:
                     task = asyncio.get_running_loop().create_task(res)
                     task.add_done_callback(lambda t: t.cancelled() or t.exception())
-                    res = {"ok": True, "scheduled": True}
+                    return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "scheduled": True, "reason": "pending"}
                 except RuntimeError:
                     discard_awaitable(res)
                     return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "async_patch_requires_loop"}
-            if not _peer_result_ok(res):
+            if not _room_confirmed(res):
                 return {
                     "schema": ROOM_SYNC_SCHEMA,
                     "synced": False,
@@ -5276,8 +5257,8 @@ class CompanionBridge:
                 "host_result": dict(res) if isinstance(res, Mapping) else {"ok": bool(res) if res is not None else True},
             }
         except Exception as exc:
-            logger.debug("Cottage houseStyle sync skipped: %s", exc)
-            return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": str(exc)}
+            diagnostics.logger.debug("Cottage houseStyle sync skipped: %s", type(exc).__name__)
+            return {"schema": ROOM_SYNC_SCHEMA, "synced": False, "reason": "host_unavailable"}
 
     # ---------------------- Best-Effort External Album Registration (v2.4.2+)
     async def record_external_album_image(
@@ -5320,7 +5301,7 @@ class CompanionBridge:
             except Exception:
                 resolved_user_id = ""
 
-        api = host_api or self._host_api or discover_private_companion_api()
+        api = self._available_api(host_api)
         return await invoke_external_album_image_registration(
             service=self.service,
             host_api=api,
@@ -5459,7 +5440,7 @@ async def invoke_external_album_image_registration(
         )
         res = await settle_awaitable(raw_res, timeout=15.0)
     except Exception as exc:
-        logger.debug("private_companion record_external_album_image best-effort call skipped: %s", exc)
+        diagnostics.logger.debug("private_companion record_external_album_image best-effort call skipped: %s", type(exc).__name__)
         return {
             "recorded": False,
             "skipped": True,

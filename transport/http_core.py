@@ -143,7 +143,7 @@ class NeutralRequest:
         headers: Mapping[str, Any] | None = None,
         content_type: str = "",
         is_multipart: bool = False,
-        json_loader: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        json_loader: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
         body_loader: Callable[[], Awaitable[bytes]] | None = None,
         multipart_loader: MultipartLoader | None = None,
         remote: str = "",
@@ -197,6 +197,12 @@ class NeutralRequest:
         """Query value as stripped-free ``str`` (``""`` when absent/empty)."""
         return str(self.q(name) or default)
 
+    def q_ids(self, name: str) -> frozenset[str] | None:
+        """A missing selection differs from an explicit empty selection."""
+        if self.q(name) is None:
+            return None
+        return frozenset(item.strip() for item in self.qs(name).split(",") if item.strip())
+
     def q_flag(self, name: str) -> bool:
         return str(self.q(name) or "").strip().lower() in TRUTHY
 
@@ -236,16 +242,35 @@ class NeutralRequest:
     def accepts_gzip(self) -> bool:
         if not self.is_standalone:
             return False
-        ae = (self.header("Accept-Encoding") or "").lower()
-        return "gzip" in ae
+        weights: dict[str, float] = {}
+        for part in (self.header("Accept-Encoding") or "").lower().split(","):
+            name, *parameters = (item.strip() for item in part.split(";"))
+            if name not in ("gzip", "identity", "*"):
+                continue
+            weight = 1.0
+            for parameter in parameters:
+                key, sep, raw = parameter.partition("=")
+                if key.strip() != "q":
+                    continue
+                try:
+                    q = float(raw) if sep else 0.0
+                except ValueError:
+                    q = 0.0
+                weight = min(weight, q if 0 <= q <= 1 else 0.0)
+            weights[name] = min(weights.get(name, 1.0), weight)
+        gzip_weight = weights.get("gzip", weights.get("*", 0.0))
+        return gzip_weight > 0 and gzip_weight >= weights.get("identity", 0.0)
 
     # ------------------------------------------------------------ Bodies
-    async def json(self) -> dict[str, Any]:
+    async def json(self, *, require_object: bool = False) -> dict[str, Any]:
         if self._json_cache is None:
             data: Any = {}
             if self._json_loader is not None:
                 data = await self._json_loader()
-            self._json_cache = data if isinstance(data, dict) else {}
+            self._json_object = isinstance(data, dict)
+            self._json_cache = data if self._json_object else {}
+        if require_object and not getattr(self, "_json_object", False):
+            raise ValueError("请求正文必须是有效的 JSON 对象。")
         return self._json_cache
 
     async def read(self) -> bytes:
@@ -265,10 +290,10 @@ class NeutralRequest:
         if spool_dir is not None:
             try:
                 sig = inspect.signature(self._multipart_loader)
-                if "spool_dir" in sig.parameters:
-                    return await self._multipart_loader(tuple(file_fields), max_bytes, spool_dir=spool_dir)
             except (TypeError, ValueError):
-                pass
+                sig = None
+            if sig is not None and "spool_dir" in sig.parameters:
+                return await self._multipart_loader(tuple(file_fields), max_bytes, spool_dir=spool_dir)
         return await self._multipart_loader(tuple(file_fields), max_bytes)
 
 
@@ -376,7 +401,16 @@ def body_call(
 
     async def _handler(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         try:
-            payload = await req.json()
+            payload = await req.json(require_object=method in ("cancel_itinerary", "plan_itinerary", "respond_arrival_prompt", "queue_next_stop"))
+            if method == "cancel_itinerary" and not payload:
+                return err("请指定要取消的行程。", 400)
+            scope = req.qs("scope").strip().lower()
+            if scope and scope != "private":
+                payload = {**payload, "scope": "group"}
+            if method in ("pin_photo", "update_photo_pin", "add_memory", "cancel_itinerary", "plan_itinerary") and any(
+                payload.get(k) not in ("private", "", None) for k in ("scope", "scope_kind")
+            ):
+                return err("仅限私聊窗口操作。", 403, strict=True)
             fn = getattr(ctx.service, method)
             if inspect.iscoroutinefunction(fn):
                 res = await fn(payload)

@@ -67,6 +67,25 @@
         "default": [],
         "hint": "默认仅允许 AstrBot 管理员或陪伴主插件已绑定主人在私聊中打开地图链接与执行修改指令，防止陌生人私聊越权；如需额外授权请填入平台用户编号。"
       },
+      "allow_group_world_mutations": {
+        "description": "允许指定群使用已选的地图操作",
+        "type": "bool",
+        "default": false,
+        "hint": "还需要填写群号并选择动作。任一清单为空时，群聊只能使用公开查询。"
+      },
+      "group_mutation_ids": {
+        "description": "获准操作地图的群号",
+        "type": "list",
+        "items": {"type": "string"},
+        "default": []
+      },
+      "group_mutation_actions": {
+        "description": "这些群可用的动作",
+        "type": "list",
+        "items": {"type": "string"},
+        "default": [],
+        "hint": "按需填写 map_move_to_place（移动）、map_plan_itinerary（规划行程）或 map_generate_scene_art（绘图，可能消耗额度）。"
+      },
       "default_role_name": {
         "description": "默认伙伴显示名称",
         "type": "string",
@@ -352,6 +371,12 @@
         "default": 512,
         "hint": "仅缓存开源地图瓦片与卫星图（默认 512 MB、上限 1024 MB 自动平滑清理旧缓存），缩放拖动秒开不白屏，绝不缓存谷歌商业 3D。"
       },
+      "offline_tile_source": {
+        "description": "授权离线图源（可选）",
+        "type": "string",
+        "default": "",
+        "hint": "仅填写已获离线使用和批量下载许可的矢量图层地址或 TileJSON 清单。留空可使用内置底图或挂载本地地图包。"
+      },
       "offline_packs_dir": {
         "description": "离线地图包存放目录（可选，可设至数据盘节省系统盘空间）",
         "type": "string",
@@ -369,7 +394,7 @@
   "ai_art_models": {
     "description": "🖼️ AI 绘景、精绘底图与模型配置（选填）",
     "type": "object",
-    "hint": "留空时自动复用 AstrBot 默认模型与陪伴/绘图插件已有能力，无需重复配置。",
+    "hint": "留空时自动复用 AstrBot 默认模型与陪伴插件已有能力，无需重复配置。",
     "items": {
       "image_backend_preference": {
         "description": "场景生图后端偏好",
@@ -378,46 +403,20 @@
         "options": [
           "auto",
           "private_companion",
-          "nai_image",
           "openai_compatible"
         ],
         "labels": [
           "自动选择（默认）",
           "陪伴插件原生生图",
-          "绘图插件通道",
           "独立兼容生图接口"
         ],
-        "hint": "决定绘制此刻场景与地图底图时优先调用的图像后端；自动模式下按 陪伴原生 → 绘图插件 → 独立接口 依次回退。"
-      },
-      "nai_model_override": {
-        "description": "绘图模型覆盖（可选，留空跟随绘图插件配置）",
-        "type": "string",
-        "default": "",
-        "options": [
-          "",
-          "nai-diffusion-5-curated",
-          "nai-diffusion-5-full",
-          "nai-diffusion-4-5-curated",
-          "nai-diffusion-4-5-full",
-          "nai-diffusion-4-curated",
-          "nai-diffusion-4-full"
-        ],
-        "labels": [
-          "跟随绘图插件当前设置（默认）",
-          "NovelAI 5 精选版 · 清爽日常推荐",
-          "NovelAI 5 完整版 · 全量精细",
-          "NovelAI 4.5 精选版 · 清爽日常",
-          "NovelAI 4.5 完整版 · 全量精细",
-          "NovelAI 4 精选版 · 清爽经典",
-          "NovelAI 4 完整版 · 全量经典"
-        ],
-        "hint": "直连绘图插件或陪伴插件通道时可覆盖使用的模型版本；精选版偏向清爽日常，完整版支持更细粒度的标签。"
+        "hint": "自动选择使用可用的陪伴或独立图像服务。指定后仅用所选服务。"
       },
       "custom_image_api_url": {
         "description": "独立 AI 精绘底图接口地址（可选，兼容常见生图服务）",
         "type": "string",
         "default": "",
-        "hint": "留空时自动复用陪伴插件与绘图插件的现有生图能力；若单独使用，可填写公开可访问的生图服务基础地址（例如 https://api.openai.com/v1）。"
+        "hint": "留空时自动复用陪伴插件的现有生图能力；若单独使用，可填写公开可访问的生图服务基础地址（例如 https://api.openai.com/v1）。"
       },
       "custom_image_api_key": {
         "description": "独立 AI 精绘底图接口密钥（可选）",
@@ -430,6 +429,12 @@
         "type": "string",
         "default": "",
         "hint": "例如 gpt-image-1、imagen-3.0-generate-002 或你的生图服务模型名；留空使用服务端默认模型。"
+      },
+      "routine_title_embedding_provider": {
+        "description": "允许指定向量服务分类私人日程标题",
+        "type": "string",
+        "default": "",
+        "hint": "留空仅在本机判断。填入 AstrBot 向量服务 ID 即允许在已授权的私人窗口中，把无法按结构化字段判断的日程标题（最多 120 字）及内置分类例句交给此服务。远端服务会收到这些文本。不会另发地点、详情、状态或人设，服务不可用时不切换。"
       },
       "llm_provider_scene_prompt": {
         "description": "场景提示词润色与翻译模型（留空自动复用）",
@@ -447,7 +452,7 @@
         "description": "地图识图与画质自检模型（留空自动复用）",
         "type": "string",
         "default": "",
-        "hint": "用于识别自定义地图并自动校验生图质量；留空时自动继承陪伴主插件视觉任务路由，其次使用默认模型。"
+        "hint": "地图识图可继承陪伴主插件视觉任务路由。画质自检只使用指定的视觉模型，留空时使用画质自检任务路由或支持图片的决策服务。不能确认能力时跳过自检。"
       },
       "enable_art_vision_review": {
         "description": "启用 AI 绘景与精绘底图多模态自检（可选）",

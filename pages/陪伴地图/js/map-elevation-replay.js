@@ -6,6 +6,13 @@
  * 3. 一键导出标准 GPX 1.1 XML 与 RFC 7946 GeoJSON FeatureCollection（纯本地 0 CDN 0 外部依赖）
  */
 
+import { longitudeAt } from "./route-geometry.js";
+
+const finite = value => (typeof value === "number" || typeof value === "string" && value.trim() !== "") &&
+  Number.isFinite(Number(value));
+const hasCoordinates = point => finite(point?.lat) && finite(point?.lng) &&
+  Math.abs(point.lat) <= 90 && Math.abs(point.lng) <= 180;
+
 const DEG2RAD = Math.PI / 180;
 const EARTH_RADIUS_KM = 6371.0088;
 const KM_TO_MI = 0.621371192;
@@ -30,8 +37,8 @@ export function computeElevationProfileData(samples = [], { totalKm = null, unit
   const rawList = (Array.isArray(samples) ? samples : [])
     .map((s) => (typeof s === "number" ? { lat: NaN, lng: NaN, elevM: s } : s && typeof s === "object"
       ? { lat: Number(s.lat ?? s.latitude), lng: Number(s.lng ?? s.longitude), elevM: Number(s.elevM ?? s.elevation ?? s.ele), distKm: Number(s.distKm) } : null))
-    .filter((p) => p && Number.isFinite(p.elevM));
-  if (rawList.length < 2) return null;
+    .filter(Boolean);
+  if (rawList.filter(p => Number.isFinite(p.elevM)).length < 2) return null;
 
   const hasGeo = rawList.every((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng));
   let cumKm = 0;
@@ -49,19 +56,20 @@ export function computeElevationProfileData(samples = [], { totalKm = null, unit
   let gain = 0, loss = 0, maxSlopePct = 0;
   for (let i = 0; i < points.length; i += 1) {
     points[i].ratio = maxDistKm > 1e-6 ? points[i].distKm / maxDistKm : i / (points.length - 1);
-    if (i > 0) { const dE = points[i].elevM - points[i - 1].elevM; if (dE > 0) gain += dE; else loss += -dE; }
+    if (i > 0 && Number.isFinite(points[i].elevM) && Number.isFinite(points[i - 1].elevM)) { const dE = points[i].elevM - points[i - 1].elevM; if (dE > 0) gain += dE; else loss += -dE; }
     const a = points[Math.max(0, i - 1)], b = points[Math.min(points.length - 1, i + 1)];
+    if (![a, b, points[i]].every(p => Number.isFinite(p.elevM))) continue;
     const runM = Math.max(1, (b.distKm - a.distKm) * 1000);
     points[i].slopePct = Number(clamp(((b.elevM - a.elevM) / runM) * 100, -100, 100).toFixed(1));
     if (Math.abs(points[i].slopePct) > maxSlopePct) maxSlopePct = Math.abs(points[i].slopePct);
   }
 
-  const sorted = points.map((p) => p.elevM).sort((a, b) => a - b);
+  const sorted = points.map((p) => p.elevM).filter(Number.isFinite).sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   const median = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
   return {
     points, hasGeo, unitSystem, totalKm: Number(maxDistKm.toFixed(3)),
-    stats: { min: Math.round(sorted[0]), median: Math.round(median), max: Math.round(sorted[sorted.length - 1]), gain: Math.round(gain), loss: Math.round(loss), maxSlopePct: Number(maxSlopePct.toFixed(1)), count: points.length },
+    stats: { min: Math.round(sorted[0]), median: Math.round(median), max: Math.round(sorted[sorted.length - 1]), gain: Math.round(gain), loss: Math.round(loss), maxSlopePct: Number(maxSlopePct.toFixed(1)), count: sorted.length },
   };
 }
 
@@ -73,9 +81,15 @@ export function interpolateElevationSampleAtRatio(profileData, ratio = 0) {
   let lo = 0, hi = pts.length - 1;
   while (lo < hi - 1) { const m = (lo + hi) >> 1; if (pts[m].ratio <= r) lo = m; else hi = m; }
   const a = pts[lo], b = pts[hi], f = clamp((r - a.ratio) / Math.max(1e-6, b.ratio - a.ratio), 0, 1);
+  if (f === 0 || f === 1) {
+    const point = f === 0 ? a : b;
+    if (!Number.isFinite(point.elevM)) return null;
+    return { ...point, index: f === 0 ? lo : hi, ratio: r };
+  }
+  if (!Number.isFinite(a.elevM) || !Number.isFinite(b.elevM)) return null;
   const lerp = (u, v) => (Number.isFinite(u) && Number.isFinite(v) ? u + (v - u) * f : NaN);
   return {
-    ratio: r, index: lo, lat: lerp(a.lat, b.lat), lng: lerp(a.lng, b.lng),
+    ratio: r, index: lo, lat: lerp(a.lat, b.lat), lng: longitudeAt(a.lng, b.lng, f),
     elevM: Number((a.elevM + (b.elevM - a.elevM) * f).toFixed(1)),
     distKm: Number((a.distKm + (b.distKm - a.distKm) * f).toFixed(3)),
     slopePct: Number((a.slopePct + (b.slopePct - a.slopePct) * f).toFixed(1)),
@@ -89,6 +103,12 @@ export function formatScrubReadout(point, unitSystem = "metric") {
   return `海拔 ${elevStr} · 坡度 ${point.slopePct > 0 ? "+" : ""}${point.slopePct.toFixed(1)}% · 距离 ${distStr}`;
 }
 
+function profileSummary(stats, units) {
+  const fmt = m => units === "imperial" ? Math.round(m * M_TO_FT).toLocaleString("en-US") + "ft" :
+    Math.round(m).toLocaleString("en-US") + "m";
+  return "最低 " + fmt(stats.min) + " · 中位 " + fmt(stats.median) + " · 最高 " + fmt(stats.max) + " · 爬升 +" + fmt(stats.gain);
+}
+
 /** 构建带悬停十字准星与脉冲指示点的交互式海拔剖面 SVG HTML。 */
 export function buildInteractiveElevationProfile(samples = [], { unitSystem = "metric", width = 280, height = 56, totalKm = null } = {}) {
   const data = computeElevationProfileData(samples, { totalKm, unitSystem });
@@ -96,14 +116,21 @@ export function buildInteractiveElevationProfile(samples = [], { unitSystem = "m
   const padX = 4, padY = 6, innerW = Math.max(40, width - padX * 2), innerH = Math.max(20, height - padY * 2);
   const span = Math.max(10, data.stats.max - data.stats.min);
   const svgPts = data.points.map((p) => [Number((padX + innerW * p.ratio).toFixed(1)), Number((padY + innerH - ((p.elevM - data.stats.min) / span) * innerH).toFixed(1))]);
-  const linePath = svgPts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x},${y}`).join(" ");
-  const areaPath = `${linePath} L${svgPts[svgPts.length - 1][0]},${height - padY} L${svgPts[0][0]},${height - padY} Z`;
+  const segments = [];
+  svgPts.forEach(([x, y], i) => {
+    if (!Number.isFinite(y)) return;
+    if (!Number.isFinite(svgPts[i - 1]?.[1])) segments.push([]);
+    segments.at(-1).push([x, y]);
+  });
+  const line = segment => "M" + segment.join(" L");
+  const linePath = segments.map(line).join(" ");
+  const areaPath = segments.map(segment => line(segment) +
+    " L" + segment.at(-1)[0] + "," + (height - padY) +
+    " L" + segment[0][0] + "," + (height - padY) + " Z").join(" ");
   const medY = Number((padY + innerH - ((data.stats.median - data.stats.min) / span) * innerH).toFixed(1));
-  const fmt = (m) => (unitSystem === "imperial" ? `${Math.round(m * M_TO_FT).toLocaleString("en-US")}ft` : `${Math.round(m).toLocaleString("en-US")}m`);
-
   return {
     data, stats: data.stats, layout: { width, height, padX, padY, innerW, innerH, span },
-    summaryText: `最低 ${fmt(data.stats.min)} · 中位 ${fmt(data.stats.median)} · 最高 ${fmt(data.stats.max)} · 爬升 +${fmt(data.stats.gain)}`,
+    summaryText: profileSummary(data.stats, unitSystem),
     svg: `<svg class="mc-ge-elev-svg is-interactive" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="交互式海拔剖面图"><defs><linearGradient id="mcElevGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#64e3ff" stop-opacity="0.48"/><stop offset="100%" stop-color="#64e3ff" stop-opacity="0.04"/></linearGradient></defs><line x1="${padX}" y1="${medY}" x2="${width - padX}" y2="${medY}" stroke="#ffd479" stroke-opacity="0.42" stroke-dasharray="3 3" stroke-width="1"/><path d="${areaPath}" fill="url(#mcElevGrad)"/><path d="${linePath}" fill="none" stroke="#64e3ff" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><line class="mc-elev-crosshair" x1="${padX}" y1="${padY}" x2="${padX}" y2="${height - padY}" stroke="#ffd479" stroke-width="1.2" stroke-dasharray="2 2" opacity="0"/><circle class="mc-elev-dot" cx="${padX}" cy="${medY}" r="3.6" fill="#ffd479" stroke="#102030" stroke-width="1.4" opacity="0"/></svg>`,
   };
 }
@@ -124,7 +151,7 @@ export function mountInteractiveElevationProfile(
   const crosshair = containerEl.querySelector(".mc-elev-crosshair");
   const dot = containerEl.querySelector(".mc-elev-dot");
   const readout = containerEl.querySelector(".mc-ge-elev-scrub-readout");
-  let scrubMarker = null;
+  let scrubMarker = null, selectedPoint = null;
 
   const syncGlobePin = (pt) => {
     if (!map || !pt || !Number.isFinite(pt.lat) || !Number.isFinite(pt.lng)) return;
@@ -140,17 +167,23 @@ export function mountInteractiveElevationProfile(
 
   const scrubRatio = (rawRatio) => {
     const pt = interpolateElevationSampleAtRatio(built.data, rawRatio);
-    if (!pt) return null;
+    if (!pt) {
+      onOut();
+      if (readout) readout.textContent = "这段路线暂无海拔数据";
+      return null;
+    }
     const { padX, padY, innerW, innerH, span } = built.layout;
     const cx = padX + innerW * pt.ratio, cy = padY + innerH - ((pt.elevM - built.stats.min) / span) * innerH;
     if (crosshair) { crosshair.setAttribute("x1", cx.toFixed(1)); crosshair.setAttribute("x2", cx.toFixed(1)); crosshair.setAttribute("opacity", "0.92"); }
     if (dot) { dot.setAttribute("cx", cx.toFixed(1)); dot.setAttribute("cy", cy.toFixed(1)); dot.setAttribute("opacity", "1"); }
+    selectedPoint = pt;
     if (readout) readout.textContent = formatScrubReadout(pt, unitSystem);
     syncGlobePin(pt); onScrub?.(pt);
     return pt;
   };
   const onMove = (ev) => { const r = svgEl?.getBoundingClientRect?.(); if (r && r.width > 0) scrubRatio(clamp((ev.clientX - r.left) / r.width, 0, 1)); };
   const onOut = () => {
+    selectedPoint = null;
     if (crosshair) crosshair.setAttribute("opacity", "0");
     if (dot) dot.setAttribute("opacity", "0");
     if (readout) readout.textContent = "悬停剖面查看海拔、坡度与地球同步坐标";
@@ -162,6 +195,14 @@ export function mountInteractiveElevationProfile(
 
   return {
     profile: built, scrubRatio,
+    setUnits(next) {
+      unitSystem = next;
+      built.data.unitSystem = next;
+      const header = containerEl.querySelector(".mc-ge-elev-hdr");
+      built.summaryText = profileSummary(built.stats, next);
+      if (header) header.textContent = headerPrefix + " · " + built.summaryText;
+      if (selectedPoint && readout) readout.textContent = formatScrubReadout(selectedPoint, next);
+    },
     destroy() {
       svgEl?.removeEventListener?.("pointermove", onMove);
       svgEl?.removeEventListener?.("pointerdown", onMove);
@@ -173,27 +214,24 @@ export function mountInteractiveElevationProfile(
 
 // ==================== 2. 旅途航点汇总 & GPX 1.1 / GeoJSON 导出 ====================
 
-/** 汇总旅途手账帧与已探访地标，生成按时间顺序排列的完整旅途航点列表。 */
+/** 仅在当前筛选的旅途手账中，按时间汇总有可靠位置的航点。 */
 export function extractJourneyWaypoints(state = {}, albumEntries = null) {
   const places = Array.isArray(state?.places) ? state.places : [];
   const byId = new Map(places.map((p) => [String(p.place_id || ""), p]));
-  const byName = new Map(places.map((p) => [String(p.name || "").trim().toLowerCase(), p]));
-  const byCity = new Map();
-  for (const p of places) { const c = String(p.city || "").trim().toLowerCase(); if (c && !byCity.has(c)) byCity.set(c, p); }
-
+  if (state?.scope === "group") return [];
   const rawEntries = Array.isArray(albumEntries) ? albumEntries : (Array.isArray(state?.album_entries) ? state.album_entries : []);
   const sorted = [...rawEntries].filter((e) => e && typeof e === "object").sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
   const stops = [];
 
   const pushStop = (item) => {
+    if (!hasCoordinates(item)) return;
     const lat = Number(item.lat), lng = Number(item.lng);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) return;
     const prev = stops[stops.length - 1];
     const distFromPrevKm = prev ? Number(haversineKm(prev.lat, prev.lng, lat, lng).toFixed(2)) : 0;
     stops.push({
       id: String(item.id || `stop_${stops.length + 1}`), name: String(item.name || "旅途驿站").trim(),
       city: String(item.city || "").trim(), lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)),
-      elevationM: Number.isFinite(Number(item.elevationM)) ? Number(item.elevationM) : null,
+      elevationM: finite(item.elevationM) ? Number(item.elevationM) : null,
       timestamp: String(item.timestamp || "").trim(), caption: String(item.caption || "").trim(),
       imageSrc: String(item.imageSrc || "").trim(), mood: String(item.mood || "").trim(),
       weather: String(item.weather || "").trim(), placeId: String(item.placeId || "").trim(),
@@ -202,41 +240,35 @@ export function extractJourneyWaypoints(state = {}, albumEntries = null) {
   };
 
   for (const e of sorted) {
-    const m = byId.get(String(e.place_id || "")) || byName.get(String(e.place_name || "").trim().toLowerCase()) || byCity.get(String(e.city || "").trim().toLowerCase());
+    if (e.world_id && e.world_id !== state.world?.world_id || e.role_id && e.role_id !== state.world?.role_id) continue;
+    const m = e.place_id ? byId.get(String(e.place_id)) : null;
+    const point = hasCoordinates(e) ? e : hasCoordinates(e.capture) ? e.capture :
+      (e.capture?.en_route || e.is_commute || e.city && m?.city && e.city !== m.city ? null : m);
+    if (!hasCoordinates(point)) continue;
     pushStop({
       id: e.entry_id || `album_${stops.length + 1}`, name: e.place_name || m?.name || e.city || "旅途记忆",
-      city: e.city || m?.city || "", lat: Number.isFinite(Number(e.lat)) ? Number(e.lat) : Number(m?.lat),
-      lng: Number.isFinite(Number(e.lng)) ? Number(e.lng) : Number(m?.lng), elevationM: e.elevation_m,
+      city: e.city || m?.city || "", lat: point.lat,
+      lng: point.lng, elevationM: e.elevation_m,
       timestamp: e.created_at || "", caption: e.caption || e.mood_summary || "", imageSrc: e.data_url || e.image_url || "",
       mood: e.mood_label || "", weather: e.weather_label || "", placeId: e.place_id || m?.place_id || "",
     });
   }
 
-  if (stops.length < 2) {
-    const seen = new Set(stops.map((s) => s.placeId).filter(Boolean));
-    for (const p of places) {
-      if (!p || p.fog_state === "hidden" || seen.has(p.place_id)) continue;
-      if (p.fog_state === "visited" || p.place_id === state?.scene_snapshot?.place_id || stops.length < 6) {
-        seen.add(p.place_id);
-        pushStop({ id: p.place_id, name: p.name, city: p.city || p.region_name || "", lat: p.lat, lng: p.lng, caption: p.summary || "", placeId: p.place_id });
-      }
-    }
-  }
   return stops;
 }
 
 /** 生成标准 GPX 1.1 XML（兼容 Garmin / Organic Maps / Google Earth）。 */
 export function buildJourneyGpx11(waypoints = [], { name = "陪伴地图旅途足迹", description = "Exported from AstrBot MapCompanion", creator = "AstrBot MapCompanion 3.2.0" } = {}) {
-  const valid = (Array.isArray(waypoints) ? waypoints : []).filter((w) => w && Number.isFinite(Number(w.lat)) && Number.isFinite(Number(w.lng)));
+  const valid = (Array.isArray(waypoints) ? waypoints : []).filter(hasCoordinates);
   const nowIso = new Date().toISOString();
   const wptXml = valid.map((w) => {
-    const ele = Number.isFinite(Number(w.elevationM)) ? `<ele>${Number(w.elevationM).toFixed(1)}</ele>` : "";
+    const ele = finite(w.elevationM) ? `<ele>${Number(w.elevationM).toFixed(1)}</ele>` : "";
     const time = w.timestamp ? `<time>${escXml(w.timestamp)}</time>` : "";
     const desc = [w.city, w.weather, w.mood, w.caption].filter(Boolean).join(" · ");
     return `  <wpt lat="${Number(w.lat).toFixed(6)}" lon="${Number(w.lng).toFixed(6)}">${ele}${time}<name>${escXml(w.name || "Waypoint")}</name>${desc ? `<desc>${escXml(desc)}</desc>` : ""}</wpt>`;
   }).join("\n");
   const trkptXml = valid.map((w) => {
-    const ele = Number.isFinite(Number(w.elevationM)) ? `<ele>${Number(w.elevationM).toFixed(1)}</ele>` : "";
+    const ele = finite(w.elevationM) ? `<ele>${Number(w.elevationM).toFixed(1)}</ele>` : "";
     const time = w.timestamp ? `<time>${escXml(w.timestamp)}</time>` : "";
     return `      <trkpt lat="${Number(w.lat).toFixed(6)}" lon="${Number(w.lng).toFixed(6)}">${ele}${time}</trkpt>`;
   }).join("\n");
@@ -245,20 +277,20 @@ export function buildJourneyGpx11(waypoints = [], { name = "陪伴地图旅途�
     `<gpx version="1.1" creator="${escXml(creator)}" xmlns="http://www.topografix.com/GPX/1/1">`,
     `  <metadata><name>${escXml(name)}</name><desc>${escXml(description)}</desc><time>${escXml(nowIso)}</time></metadata>`,
     wptXml,
-    `  <trk><name>${escXml(name)}</name><trkseg>`,
-    trkptXml,
-    `  </trkseg></trk>`,
+    ...(valid.length > 1 ? [
+      `  <trk><name>${escXml(name)}</name><trkseg>`, trkptXml, "  </trkseg></trk>",
+    ] : []),
     `</gpx>`,
   ].filter(Boolean).join("\n");
 }
 
 /** 生成标准 RFC 7946 GeoJSON FeatureCollection（含 LineString 路线 + Point 航点）。 */
 export function buildJourneyGeoJson(waypoints = [], { name = "陪伴地图旅途足迹", description = "Exported from AstrBot MapCompanion" } = {}) {
-  const valid = (Array.isArray(waypoints) ? waypoints : []).filter((w) => w && Number.isFinite(Number(w.lat)) && Number.isFinite(Number(w.lng)));
+  const valid = (Array.isArray(waypoints) ? waypoints : []).filter(hasCoordinates);
   const features = [];
   let totalKm = 0;
   for (let i = 1; i < valid.length; i += 1) totalKm += haversineKm(Number(valid[i - 1].lat), Number(valid[i - 1].lng), Number(valid[i].lat), Number(valid[i].lng));
-  const toCoord = (w) => Number.isFinite(Number(w.elevationM))
+  const toCoord = (w) => finite(w.elevationM)
     ? [Number(Number(w.lng).toFixed(6)), Number(Number(w.lat).toFixed(6)), Number(Number(w.elevationM).toFixed(1))]
     : [Number(Number(w.lng).toFixed(6)), Number(Number(w.lat).toFixed(6))];
   if (valid.length >= 2) {
@@ -271,7 +303,7 @@ export function buildJourneyGeoJson(waypoints = [], { name = "陪伴地图旅途
   valid.forEach((w, idx) => {
     features.push({
       type: "Feature",
-      properties: { kind: "journey_waypoint", index: idx + 1, name: w.name || `第 ${idx + 1} 站`, city: w.city || "", timestamp: w.timestamp || "", caption: w.caption || "", mood: w.mood || "", weather: w.weather || "", place_id: w.placeId || "", elevation_m: Number.isFinite(Number(w.elevationM)) ? Number(w.elevationM) : null },
+      properties: { kind: "journey_waypoint", index: idx + 1, name: w.name || `第 ${idx + 1} 站`, city: w.city || "", timestamp: w.timestamp || "", caption: w.caption || "", mood: w.mood || "", weather: w.weather || "", place_id: w.placeId || "", elevation_m: finite(w.elevationM) ? Number(w.elevationM) : null },
       geometry: { type: "Point", coordinates: toCoord(w) },
     });
   });
@@ -280,13 +312,22 @@ export function buildJourneyGeoJson(waypoints = [], { name = "陪伴地图旅途
 
 export function triggerTextDownload(content, filename, mimeType = "application/octet-stream") {
   if (typeof document === "undefined" || typeof Blob === "undefined") return false;
+  let url, link;
   try {
-    const url = URL.createObjectURL(new Blob([content], { type: mimeType }));
-    const a = document.createElement("a"); a.href = url; a.download = filename; a.rel = "noopener";
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 1500);
+    url = URL.createObjectURL(new Blob([content], { type: mimeType }));
+    link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.rel = "noopener";
+    document.body.appendChild(link);
+    link.click();
     return true;
-  } catch (_) { return false; }
+  } catch (_) {
+    return false;
+  } finally {
+    link?.remove();
+    if (url) setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
 }
 
 // ==================== 3. 电影级「▶ 重温旅途」3D 地球航迹回放控制器 ====================
@@ -312,7 +353,7 @@ export class TravelTimelineReplayController {
   }
 
   start(waypoints = [], { autoPlay = true, speed = 1 } = {}) {
-    const valid = (Array.isArray(waypoints) ? waypoints : []).filter((w) => w && Number.isFinite(Number(w.lat)) && Number.isFinite(Number(w.lng)));
+    const valid = (Array.isArray(waypoints) ? waypoints : []).filter(hasCoordinates);
     if (!valid.length) { this.onToast?.("暂无带坐标的旅途记录可供重温，请先前往任意地标或生成场景手账。", "warn"); return false; }
     this.stop({ silent: true });
     this.waypoints = valid; this.active = true; this.currentIndex = 0;

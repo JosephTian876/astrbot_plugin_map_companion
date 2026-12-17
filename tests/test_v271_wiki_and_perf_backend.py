@@ -346,7 +346,7 @@ async def test_backend_cors_pna_bootstrap_batch_endpoint_and_raw_gzip_pbf():
                         return (200, gz_pbf, "application/x-protobuf")
                     return (200, b"\x89PNG\r\n\x1a\nTILE", "image/png")
 
-                pbf_url = "https://tiles.openfreemap.org/planet/20261201/12/2100/1400.pbf"
+                pbf_url = "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2020_3857/default/g/12/2100/1400.pbf"
                 with patch("core.geo_gateway.http_get_bytes", side_effect=fake_upstream):
                     # Binary proxy with Accept-Encoding: gzip serves raw gzipped bytes directly (zero re-gzip!)
                     r_gz = await client.get(
@@ -427,12 +427,7 @@ async def test_dem_clamping_ram_lru_128mb_s3_semaphore_and_zero_hot_sqlite_mirro
                 assert st["sources"]["world-hillshade-dem"]["minzoom"] == 6
                 assert st["sources"]["world-hillshade-dem"]["maxzoom"] == 11
 
-            raw_ofm = {
-                "version": 8,
-                "sources": {"openmaptiles": {"type": "vector", "tiles": ["https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf"]}},
-                "layers": [{"id": "background", "type": "background"}],
-            }
-            v3d = gw._enhance_openfreemap_style(raw_ofm, theme_id="muji_paper", tile_base_url="/api", style_mode="vector3d")
+            v3d = gw.build_maplibre_style("muji_paper", tile_base_url="/api", map_layer_mode="vector3d")
             assert v3d["sources"]["world-terrain-dem"]["maxzoom"] == 12
             assert v3d["sources"]["world-hillshade-dem"]["minzoom"] == 6
             assert v3d["sources"]["world-hillshade-dem"]["maxzoom"] == 11

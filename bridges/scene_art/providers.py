@@ -9,7 +9,6 @@ import hashlib
 import inspect
 import io
 import json
-import logging
 import os
 import re
 import tempfile
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .. import diagnostics
 from .common import *  # noqa: F401,F403
 from .common import (
     ArtVisionReviewGate,
@@ -28,9 +28,11 @@ from .common import (
     ImageOps,
     IndoorSpace,
     MapCompanionService,
+    MediaTarget,
     PLUGIN_ID,
     PlaceNode,
     SceneSnapshot,
+    SUPPORTED_REFERENCE_MIME_TYPES,
     World,
     _ASCII_LETTER_RE,
     _CJK_RE,
@@ -38,7 +40,6 @@ from .common import (
     _INLINE_PREVIEW_CACHE,
     _IMAGE_EXTS,
     _MARKER_NAME_RE,
-    _NSFW_TAG_RE,
     _SAFE_KEY_RE,
     _TERRAIN_PROMPT_HINTS,
     _UNSAFE_MARKUP_RE,
@@ -77,8 +78,6 @@ from .common import (
     validate_avatar_filename,
 )
 
-logger = logging.getLogger("bridges.scene_art_bridge")
-
 
 class SceneArtProvidersMixin:
     def _resolve_multimodal_decision_service(self) -> Any | None:
@@ -110,6 +109,22 @@ class SceneArtProvidersMixin:
                 return path, mime
         return None
 
+    def _scene_file_key(self, parts: Mapping[str, str]) -> str:
+        base = _scene_cache_key(
+            parts["role_id"], parts["place_id"], parts["solar_phase"], parts["weather_code"],
+            room_id=parts["room_id"], mood_label=parts["mood_label"], transit_bucket=parts["transit_bucket"],
+        )
+        owner = self.service.private_owner(parts["role_id"])
+        tag = hashlib.sha256(f'{owner}|{parts["world_id"]}'.encode()).hexdigest()[:16]
+        return f"{base}_{tag}"
+
+    def _media_kind(self, base_dir: Path) -> str:
+        if base_dir == self.scene_art_dir:
+            return "scene"
+        if base_dir == self.photo_pins_dir:
+            return "photo"
+        return ""
+
     def _write_image_by_key(
         self,
         base_dir: Path,
@@ -117,6 +132,8 @@ class SceneArtProvidersMixin:
         payload: bytes,
         *,
         meta: dict[str, Any] | None = None,
+        media_target: MediaTarget | None = None,
+        pin_id: str = "",
     ) -> tuple[str, str, str]:
         if not _SAFE_KEY_RE.fullmatch(str(key or "")):
             raise ValueError("非法图片标识")
@@ -126,6 +143,11 @@ class SceneArtProvidersMixin:
         if detected is None:
             raise ValueError("仅支持 PNG、JPEG 或 WebP 格式图片（已校验文件头魔数）。")
         mime, ext = detected
+        kind = self._media_kind(base_dir)
+        digest = hashlib.sha256(payload).hexdigest()
+        if kind:
+            audience = media_target or MediaTarget.resolve(self.service)
+            self.service.storage.register_media_file(kind, key, audience, digest, pin_id=pin_id)
         for old_ext, _ in _IMAGE_EXTS:
             old_path = self._safe_file(base_dir, f"{key}.{old_ext}")
             if old_ext != ext and old_path.exists():
@@ -134,10 +156,13 @@ class SceneArtProvidersMixin:
                 except OSError:
                     pass
         target = self._safe_file(base_dir, f"{key}.{ext}")
-        tmp = self._safe_file(base_dir, f"{key}.{ext}.tmp")
-        tmp.write_bytes(payload)
-        tmp.replace(target)
-        etag = hashlib.sha256(payload).hexdigest()[:16]
+        tmp = self._safe_file(base_dir, f"{key}.{uuid4().hex}.tmp")
+        try:
+            tmp.write_bytes(payload)
+            tmp.replace(target)
+        finally:
+            tmp.unlink(missing_ok=True)
+        etag = digest[:16]
         if meta is not None:
             doc = {**meta, "etag": etag, "mime_type": mime, "size_bytes": len(payload), "updated_at": utc_now_iso()}
             self._safe_file(base_dir, f"{key}.meta.json").write_text(
@@ -145,7 +170,17 @@ class SceneArtProvidersMixin:
             )
         return mime, ext, etag
 
-    def _read_image_by_key(self, base_dir: Path, key: str) -> tuple[bytes, str, str] | None:
+    def _read_image_by_key(
+        self, base_dir: Path, key: str, *, role_id: str = "", world_id: str = "", public: bool = False,
+    ) -> tuple[bytes, str, str] | None:
+        kind = self._media_kind(base_dir)
+        expected = ""
+        if kind:
+            expected = self.service.storage.authorize_media_file(
+                kind, key, role_id=role_id, world_id=world_id, public=public,
+            )
+            if not expected:
+                return None
         found = self._find_image_by_key(base_dir, key)
         if found is None:
             return None
@@ -159,14 +194,28 @@ class SceneArtProvidersMixin:
         detected = detect_avatar_image_format(raw)
         if detected is None:
             return None
-        etag = hashlib.sha256(raw).hexdigest()[:16]
-        return raw, (detected[0] or fallback_mime), etag
+        digest = hashlib.sha256(raw).hexdigest()
+        if expected and digest != expected:
+            return None
+        return raw, (detected[0] or fallback_mime), digest[:16]
 
     # ---------------------------------------------- Backend Discovery & Status
     def _has_custom_openai_image_api(self) -> bool:
         url = str(self.service.config.get("custom_image_api_url") or "").strip()
         key = str(self.service.config.get("custom_image_api_key") or "").strip()
         return bool(url and key)
+
+    @staticmethod
+    def _callable_supports_multi_refs(fn: Any) -> bool:
+        if not callable(fn):
+            return False
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            return True
+        return "reference_images" in sig.parameters
 
     @staticmethod
     def _callable_supports_edit_kwargs(fn: Any) -> bool:
@@ -308,78 +357,7 @@ class SceneArtProvidersMixin:
                 pass
         return "", "astrbot_default"
 
-    def _get_nai_plugin_configured_model(self) -> str:
-        """Safely inspect installed nai_image plugin's active model name (secret-free)."""
-        nai_api = self._discover_nai_api()
-        if nai_api is None:
-            return ""
-
-        def _clean(val: Any) -> str:
-            s = str(val or "").strip()
-            return "" if not s or s == "未配置" else s
-
-        def _ordered_keys(mode: str, use_openai: Any) -> tuple[str, ...]:
-            m = mode.strip().lower()
-            if m == "openai" or use_openai is True:
-                return ("openai_api_model", "novelai_api_model", "openai_model", "model", "nai_model")
-            if m == "direct" or use_openai is False:
-                return ("model", "novelai_api_model", "openai_api_model", "openai_model", "nai_model")
-            return ("openai_api_model", "novelai_api_model", "openai_model", "model", "nai_model")
-
-        status_fn = getattr(nai_api, "status", None)
-        if callable(status_fn):
-            try:
-                st = status_fn()
-                if isinstance(st, Mapping):
-                    for k in ("default_model", "active_model", "effective_model"):
-                        val = _clean(st.get(k))
-                        if val:
-                            return val
-                    st_mode = str(st.get("call_mode") or st.get("api_mode") or "")
-                    st_use_openai = st.get("use_openai_api")
-                    for k in _ordered_keys(st_mode, st_use_openai):
-                        val = _clean(st.get(k))
-                        if val:
-                            return val
-            except Exception:
-                pass
-
-        plugin = getattr(nai_api, "_plugin", None)
-        targets = [plugin, nai_api] if plugin is not None else [nai_api]
-        for target in targets:
-            slot_fn = getattr(target, "_slot_model", None)
-            if callable(slot_fn):
-                try:
-                    slot_val = _clean(slot_fn())
-                    if slot_val:
-                        return slot_val
-                except Exception:
-                    pass
-            cfg = getattr(target, "config", None)
-            cfg_map = cfg if isinstance(cfg, Mapping) else {}
-            raw_mode = str(
-                getattr(target, "call_mode", "")
-                or getattr(target, "api_mode", "")
-                or cfg_map.get("call_mode")
-                or cfg_map.get("api_mode")
-                or ""
-            )
-            use_openai = getattr(target, "use_openai_api", None)
-            if use_openai is None and "use_openai_api" in cfg_map:
-                use_openai = cfg_map.get("use_openai_api")
-            keys = _ordered_keys(raw_mode, use_openai)
-            for attr in keys:
-                val = _clean(getattr(target, attr, ""))
-                if val:
-                    return val
-            for k in keys:
-                val = _clean(cfg_map.get(k))
-                if val:
-                    return val
-
-        return ""
-
-    def _get_companion_image_backend_info(self, *, nai_default_model: str = "") -> tuple[str, str]:
+    def _get_companion_image_backend_info(self) -> tuple[str, str]:
         """Secret-free inspection of private_companion's active image backend & model."""
         api = self._host_api_fn()
         if api is None:
@@ -470,10 +448,6 @@ class SceneArtProvidersMixin:
                 except Exception:
                     pass
 
-        if backend in ("nai_image", "novelai"):
-            backend = "nai"
-        if backend == "nai" and not model and nai_default_model:
-            model = nai_default_model
         return backend, model
 
     def list_available_providers(self) -> dict[str, Any]:
@@ -498,7 +472,7 @@ class SceneArtProvidersMixin:
                         seen_ids.add(entry["id"])
                         text_providers.append(entry)
             except Exception as exc:
-                logger.debug("AstrBot get_all_providers skipped: %s", exc)
+                diagnostics.logger.debug("AstrBot get_all_providers skipped: %s", type(exc).__name__)
         if default_id and default_id not in seen_ids and ctx is not None:
             try:
                 def_entry = self._extract_provider_entry(ctx.get_using_provider(), default_id=default_id)
@@ -512,29 +486,20 @@ class SceneArtProvidersMixin:
         available_ids = [str(p.get("id") or "") for p in image_backends if p.get("id")]
         companion_route = self.get_companion_task_model_route("image.prompt_authoring")
         eff_pid, eff_source = self.resolve_scene_prompt_provider()
-        nai_plugin_model = self._get_nai_plugin_configured_model()
-        comp_img_backend, comp_img_model = self._get_companion_image_backend_info(
-            nai_default_model=nai_plugin_model
-        )
+        comp_img_backend, comp_img_model = self._get_companion_image_backend_info()
         custom_img_model = str(self.service.config.get("custom_image_model") or "").strip()
         pref = str(self.service.config.get("image_backend_preference") or "auto").strip().lower()
-        nai_override = str(self.service.config.get("nai_model_override") or "").strip()
 
         # Compute live active_resolved_backend & active_resolved_model
-        if pref in available_ids:
-            resolved_backend = pref
+        if pref and pref != "auto":
+            resolved_backend = pref if pref in available_ids else ""
         elif available_ids:
             resolved_backend = available_ids[0]
         else:
             resolved_backend = ""
 
-        if resolved_backend == "nai_image":
-            resolved_model = nai_override or nai_plugin_model
-        elif resolved_backend == "private_companion":
-            if comp_img_backend == "nai":
-                resolved_model = nai_override or comp_img_model or nai_plugin_model
-            else:
-                resolved_model = comp_img_model
+        if resolved_backend == "private_companion":
+            resolved_model = comp_img_model
         elif resolved_backend == "openai_compatible":
             resolved_model = custom_img_model
         else:
@@ -546,10 +511,6 @@ class SceneArtProvidersMixin:
             "default_text_provider_id": default_id,
             "image_backends": image_backends,
             "image_backend_available": bool(caps.get("available")),
-            "nai_plugin_model": nai_plugin_model,
-            "nai_default_model": nai_plugin_model,
-            "nai_models": [dict(m) for m in SUPPORTED_NAI_MODELS if m.get("id")],
-            "nai_model_options": [dict(m) for m in SUPPORTED_NAI_MODELS],
             "companion_image_backend": comp_img_backend,
             "companion_image_model": comp_img_model,
             "custom_image_model": custom_img_model,
@@ -565,7 +526,6 @@ class SceneArtProvidersMixin:
                 "llm_provider_world_gen": str(self.service.config.get("llm_provider_world_gen") or "").strip(),
                 "vision_provider_map_analyze": str(self.service.config.get("vision_provider_map_analyze") or "").strip(),
                 "image_backend_preference": pref,
-                "nai_model_override": nai_override,
                 "custom_image_model": custom_img_model,
             },
         }
@@ -634,7 +594,7 @@ class SceneArtProvidersMixin:
                             return resp.strip(), target_pid, ""
                         return "", target_pid, "empty"
                 except Exception as exc:
-                    logger.debug("Scene prompt explicit provider %s text_chat failed: %s", target_pid, exc)
+                    diagnostics.logger.debug("Scene prompt explicit provider %s text_chat failed: %s", target_pid, type(exc).__name__)
                     return "", target_pid, "error"
             llm_gen = getattr(ctx, "llm_generate", None)
             if callable(llm_gen):
@@ -652,7 +612,7 @@ class SceneArtProvidersMixin:
                         return text.strip(), target_pid, ""
                     return "", target_pid, "empty"
                 except Exception as exc:
-                    logger.debug("Scene prompt explicit llm_generate(%s) failed: %s", target_pid, exc)
+                    diagnostics.logger.debug("Scene prompt explicit llm_generate(%s) failed: %s", target_pid, type(exc).__name__)
                     return "", target_pid, "error"
 
         # 2. Injected callable (unit tests or host-wired helper)
@@ -673,7 +633,7 @@ class SceneArtProvidersMixin:
                         return text.strip(), target_pid, ""
                     return "", target_pid, "empty"
                 except Exception as exc:
-                    logger.debug("Scene prompt LLM callable failed: %s", exc)
+                    diagnostics.logger.debug("Scene prompt LLM callable failed: %s", type(exc).__name__)
                     return "", target_pid, "error"
 
         if ctx is None:
@@ -697,7 +657,7 @@ class SceneArtProvidersMixin:
                         return resp.strip(), used_id, ""
                     return "", used_id, "empty"
             except Exception as exc:
-                logger.debug("Scene prompt AstrBot provider.text_chat failed: %s", exc)
+                diagnostics.logger.debug("Scene prompt AstrBot provider.text_chat failed: %s", type(exc).__name__)
                 return "", target_pid, "error"
         llm_gen = getattr(ctx, "llm_generate", None)
         if callable(llm_gen):
@@ -717,7 +677,7 @@ class SceneArtProvidersMixin:
                     return text.strip(), str(pid or ""), ""
                 return "", str(pid or ""), "empty"
             except Exception as exc:
-                logger.debug("Scene prompt AstrBot llm_generate failed: %s", exc)
+                diagnostics.logger.debug("Scene prompt AstrBot llm_generate failed: %s", type(exc).__name__)
                 return "", target_pid, "error"
         return "", target_pid, "unavailable"
 
@@ -760,23 +720,13 @@ class SceneArtProvidersMixin:
                 "provider_id": resolved_pid,
                 "provider_source": pid_source,
             }
-        if eff_pm == "raw_nai_tags":
-            return {
-                "refined": "",
-                "used_llm": False,
-                "status": "skipped",
-                "warning": "",
-                "provider_id": resolved_pid,
-                "provider_source": pid_source,
-            }
         if not self._is_llm_refine_available() and not resolved_pid:
             return {
                 "refined": "",
                 "used_llm": False,
                 "status": "unavailable",
                 "warning": (
-                    "未检测到可用的提示词润色模型。请在下方选择 AstrBot 文本模型，"
-                    "或切换为「原生 NAI / Danbooru 标签直通」直接输入英文标签。"
+                    "未检测到可用的提示词润色模型。请在下方选择 AstrBot 文本模型。"
                 ),
                 "provider_id": "",
                 "provider_source": "none",
@@ -840,7 +790,6 @@ class SceneArtProvidersMixin:
                 "overrides_framing": False,
                 "warning": (
                     "当前提示词润色模型拒绝了该中文描述，已拦截本次生图（未发送原始中文，也未复用旧缓存图）。"
-                    "请在下方一键切换其他提示词模型，或切至「原生 NAI / Danbooru 标签直通」直接输入英文标签。"
                 ),
                 "provider_id": effective_pid,
                 "provider_source": pid_source,
@@ -856,7 +805,6 @@ class SceneArtProvidersMixin:
                 "overrides_framing": False,
                 "warning": (
                     "提示词润色模型调用失败或未能产出有效英文视觉提示词，已拦截本次生图（未发送原始中文，也未复用旧缓存图）。"
-                    "可一键切换其他提示词模型重试，或改用「原生 NAI / Danbooru 标签直通」。"
                 ),
                 "provider_id": effective_pid,
                 "provider_source": pid_source,
@@ -871,8 +819,7 @@ class SceneArtProvidersMixin:
                 "overrides_lighting": False,
                 "overrides_framing": False,
                 "warning": (
-                    "提示词润色模型仅返回了中文而未转译为英文视觉标签，已拦截本次生图以避免 NAI 忽略中文描述。"
-                    "请切换其他提示词模型，或切至「原生 NAI / Danbooru 标签直通」直接填写英文标签。"
+                    "提示词润色模型未返回有效的英文视觉提示词，已停止本次生图。"
                 ),
                 "provider_id": effective_pid,
                 "provider_source": pid_source,
@@ -909,7 +856,7 @@ class SceneArtProvidersMixin:
         return str(res.get("refined") or ""), bool(res.get("used_llm"))
 
     def get_studio_capabilities(self) -> dict[str, Any]:
-        """Return detailed availability across all 3 image provider bridges."""
+        """Return the available image services and their advertised capabilities."""
         providers: list[dict[str, Any]] = []
         api = self._host_api_fn()
         controller = getattr(api, "controller", None) if api is not None else None
@@ -946,25 +893,28 @@ class SceneArtProvidersMixin:
                 )
             )
         )
+        has_host_multi_ref_hook = bool(
+            api is not None
+            and any(
+                self._callable_supports_multi_refs(getattr(api, m, None))
+                for m in ("edit_world_image", "generate_world_scene_image", "generate_scene_image")
+            )
+        )
         if has_native_image or has_life_images or has_host_hook:
             pc_supports_edit = bool(has_native_image or has_host_edit_hook)
+            pc_multi_refs = bool(has_native_image or has_host_multi_ref_hook)
+            pc_max_refs = MAX_REFERENCE_IMAGES if pc_multi_refs else (1 if pc_supports_edit else 0)
+            pc_max_style_with_base = MAX_REFERENCE_IMAGES if pc_multi_refs else 0
             providers.append(
                 {
                     "id": "private_companion",
                     "label": "陪伴插件原生生图",
                     "supports_edit": pc_supports_edit,
-                    "supports_reference": pc_supports_edit,
+                    "supports_reference": pc_max_refs > 0,
                     "supports_mask_edit": pc_supports_edit,
-                }
-            )
-        if self._discover_nai_api() is not None:
-            providers.append(
-                {
-                    "id": "nai_image",
-                    "label": "NAI 绘图插件",
-                    "supports_edit": True,
-                    "supports_reference": True,
-                    "supports_mask_edit": True,
+                    "max_reference_images": pc_max_refs,
+                    "max_style_references_with_base": pc_max_style_with_base,
+                    "supported_reference_types": list(SUPPORTED_REFERENCE_MIME_TYPES) if pc_max_refs > 0 else [],
                 }
             )
         if self._has_custom_openai_image_api():
@@ -975,13 +925,22 @@ class SceneArtProvidersMixin:
                     "supports_edit": True,
                     "supports_reference": True,
                     "supports_mask_edit": True,
+                    "max_reference_images": 1,
+                    "max_style_references_with_base": 0,
+                    "supported_reference_types": list(SUPPORTED_REFERENCE_MIME_TYPES),
                 }
             )
+        top_max_refs = (
+            max((int(p.get("max_reference_images") or 0) for p in providers), default=0)
+            if providers
+            else MAX_REFERENCE_IMAGES
+        )
         return {
             "available": bool(providers),
             "providers": providers,
             "default_label": providers[0]["label"] if providers else "未检测到已启用的生图服务",
-            "max_reference_images": MAX_REFERENCE_IMAGES,
+            "max_reference_images": top_max_refs,
+            "supported_reference_types": list(SUPPORTED_REFERENCE_MIME_TYPES),
             "max_history": MAX_BACKDROP_HISTORY,
         }
 
@@ -998,20 +957,16 @@ class SceneArtProvidersMixin:
         has_base_art: bool | None = None
         if snapshot is not None:
             sig_parts = _extract_scene_signature_parts(snapshot)
-            ck = _scene_cache_key(
-                sig_parts["role_id"],
-                sig_parts["place_id"],
-                sig_parts["solar_phase"],
-                sig_parts["weather_code"],
-                room_id=sig_parts["room_id"],
-                mood_label=sig_parts["mood_label"],
+            ck = self._scene_file_key(sig_parts)
+            has_base_art = bool(
+                self.service.storage.authorize_media_file("scene", ck)
+                and self._find_image_by_key(self.scene_art_dir, ck)
             )
-            has_base_art = self._find_image_by_key(self.scene_art_dir, ck) is not None
 
         if not providers:
-            edit_reason = "当前未检测到已启用的生图后端，请先配置陪伴生图、NAI 绘图或自定义生图接口。"
+            edit_reason = "当前未检测到已启用的生图后端，请先配置陪伴生图或自定义生图接口。"
         elif not edit_supported:
-            edit_reason = "当前生图后端仅支持文生图，暂不支持基于当前图微调（请启用陪伴原生图像扩展、NAI 绘图或自定义生图服务）。"
+            edit_reason = "当前生图后端仅支持文生图，暂不支持基于当前图微调（请启用陪伴原生图像扩展或自定义生图服务）。"
         elif snapshot is not None and not has_base_art:
             edit_reason = "当前地点尚未生成场景底图，请先生成一幅场景图后再基于当前图微调。"
         else:
@@ -1031,9 +986,6 @@ class SceneArtProvidersMixin:
             "negative_prompt_max_length": MAX_NEGATIVE_PROMPT_CHARS,
             "supported_aspect_ratios": list(SUPPORTED_SCENE_ASPECT_RATIOS),
             "supported_prompt_modes": list(SUPPORTED_PROMPT_MODES),
-            "nai_available": any(p.get("id") == "nai_image" for p in providers),
-            "nai_plugin_model": self._get_nai_plugin_configured_model(),
-            "nai_model_options": [dict(m) for m in SUPPORTED_NAI_MODELS],
         }
 
     def get_backend_availability(self) -> tuple[bool, str]:
@@ -1048,15 +1000,7 @@ class SceneArtProvidersMixin:
         include_data_url: bool = False,
     ) -> dict[str, Any]:
         sig_parts = _extract_scene_signature_parts(snapshot)
-        cache_key = _scene_cache_key(
-            sig_parts["role_id"],
-            sig_parts["place_id"],
-            sig_parts["solar_phase"],
-            sig_parts["weather_code"],
-            room_id=sig_parts["room_id"],
-            mood_label=sig_parts["mood_label"],
-            transit_bucket=sig_parts["transit_bucket"],
-        )
+        cache_key = self._scene_file_key(sig_parts)
         backend_avail, backend_label = self.get_backend_availability()
         loaded = self._read_image_by_key(self.scene_art_dir, cache_key)
         if loaded is None:
@@ -1077,6 +1021,7 @@ class SceneArtProvidersMixin:
             }
 
         raw, mime, etag = loaded
+        media_target = MediaTarget.resolve(self.service, sig_parts["role_id"], sig_parts["world_id"])
         meta: dict[str, Any] = {}
         try:
             meta_path = self._safe_file(self.scene_art_dir, f"{cache_key}.meta.json")
@@ -1102,6 +1047,7 @@ class SceneArtProvidersMixin:
         )
         info: dict[str, Any] = {
             "has_art": True,
+            "capture": dict(meta["capture"]) if isinstance(meta.get("capture"), Mapping) else {},
             "cache_key": cache_key,
             "art_key": art_key or cache_key,
             "signature": sig_parts["signature"],
@@ -1113,8 +1059,8 @@ class SceneArtProvidersMixin:
             "height": img_h,
             "etag": etag,
             "mime_type": mime,
-            "image_url": f"./api/scene/art/{cache_key}?v={etag}",
-            "immutable_image_url": f"./api/scene/art/{art_key}?v={etag}" if art_key else f"./api/scene/art/{cache_key}?v={etag}",
+            "image_url": media_target.link(f"./api/scene/art/{cache_key}", etag),
+            "immutable_image_url": media_target.link(f"./api/scene/art/{art_key or cache_key}", etag),
             "backend_available": backend_avail,
             "backend_label": str(meta.get("backend") or backend_label),
             "generated_at": str(meta.get("updated_at") or ""),
@@ -1143,11 +1089,11 @@ class SceneArtProvidersMixin:
             include_data_url=include_data_url,
         )
 
-    def get_scene_art_bytes(self, cache_key: str) -> tuple[bytes, str, str] | None:
-        return self._read_image_by_key(self.scene_art_dir, cache_key)
+    def get_scene_art_bytes(self, cache_key: str, **scope: Any) -> tuple[bytes, str, str] | None:
+        return self._read_image_by_key(self.scene_art_dir, cache_key, **scope)
 
-    def get_scene_art_data_url(self, cache_key: str) -> dict[str, Any] | None:
-        loaded = self._read_image_by_key(self.scene_art_dir, cache_key)
+    def get_scene_art_data_url(self, cache_key: str, **scope: Any) -> dict[str, Any] | None:
+        loaded = self._read_image_by_key(self.scene_art_dir, cache_key, **scope)
         if loaded is None:
             return None
         raw, mime, etag = loaded

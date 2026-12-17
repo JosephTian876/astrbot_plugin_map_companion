@@ -10,6 +10,7 @@
  * 3. 无极点空洞 WebGL2 球面晨昏线与探索迷雾层同步。
  */
 
+import { companionPoint } from "./transit-progress.js";
 import { computeSolarSkyAndLight, haversineDistanceKm } from "./map-controls-3d.js";
 import { create3dArcsCustomLayer, normalizeRouteLineMode } from "./map-3d-arcs-layer.js";
 import { create3dTransitVehiclesLayer, extractActiveTransitVehicles } from "./map-3d-transit-vehicles.js";
@@ -24,7 +25,7 @@ import {
   computeStreetTetherBadge,
   isCompanionTravelling,
   isDistanceArcVisible,
-  isEdgeOnDemandVisible,
+  activeRoute, visibleRoutes, extractOwnerUserTravel,
   isGroundTransitMode,
   isOwnerUserTravelling,
   normalizeWaypointsLngLat,
@@ -62,9 +63,21 @@ export function stepCriticallyDampedSpring(
   return { position: nextPos, velocity: nextVel };
 }
 
+const SPRING_EASE_END = 1 - Math.exp(-6.5) * (1 + 6.5 * 0.42);
+
 export function springEaseOut(t) {
   const x = Math.max(0, Math.min(1, Number(t) || 0));
-  return 1 - Math.exp(-6.5 * x) * (1 + 6.5 * x * 0.42);
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  return (1 - Math.exp(-6.5 * x) * (1 + 6.5 * x * 0.42)) / SPRING_EASE_END;
+}
+
+function prefersReducedMotion() {
+  try {
+    return Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+  } catch (_) {
+    return false;
+  }
 }
 
 export const AERIAL_LONG_HAUL_FRAMING = Object.freeze({
@@ -75,18 +88,10 @@ export const AERIAL_LONG_HAUL_FRAMING = Object.freeze({
 
 export function resolveCompanionCoords(snap) {
   if (!snap) return null;
-  const rawTLat = snap.transit?.current_lat;
-  const rawTLng = snap.transit?.current_lng;
-  const tLat = rawTLat === null || rawTLat === undefined ? NaN : Number(rawTLat);
-  const tLng = rawTLng === null || rawTLng === undefined ? NaN : Number(rawTLng);
-  const sLat = snap.latitude === null || snap.latitude === undefined ? NaN : Number(snap.latitude);
-  const sLng = snap.longitude === null || snap.longitude === undefined ? NaN : Number(snap.longitude);
-  const lat = Number.isFinite(tLat) ? tLat : Number.isFinite(sLat) ? sLat : NaN;
-  const lng = Number.isFinite(tLng) ? tLng : Number.isFinite(sLng) ? sLng : NaN;
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  const point = companionPoint(snap);
+  if (!point) return null;
   return {
-    lat,
-    lng,
+    ...point,
     isTransit: Boolean(snap.transit && Number.isFinite(Number(snap.transit.progress))),
   };
 }
@@ -167,20 +172,23 @@ export class CinematicCameraController {
     this._orbitRaf = null;
     this._lastTs = 0;
     this._pendingMoveEnd = null;
+    this._pendingMap = null;
+    this._flightToken = 0;
+    this._flightCancelled = false;
     this._cancelCleanups = [];
+  }
+
+  cancelFlightAndOrbit() {
+    this._flightToken += 1;
+    this._flightCancelled = true;
+    this.stopOrbit();
   }
 
   attachUserCancelListeners(map) {
     this.detachUserCancelListeners();
     const canvas = map?.getCanvas?.();
     if (!canvas) return;
-    const cancelAll = () => {
-      if (this.orbiting) this.stopOrbit();
-      if (this._pendingMoveEnd) {
-        try { map.off?.("moveend", this._pendingMoveEnd); } catch (_) {}
-        this._pendingMoveEnd = null;
-      }
-    };
+    const cancelAll = () => this.cancelFlightAndOrbit();
     const events = ["pointerdown", "wheel", "touchstart"];
     for (const ev of events) {
       canvas.addEventListener(ev, cancelAll, { passive: true });
@@ -196,11 +204,12 @@ export class CinematicCameraController {
   }
 
   _clearPendingArrival() {
-    const map = this._getMap?.();
+    const map = this._pendingMap || this._getMap?.();
     if (this._pendingMoveEnd && map) {
       try { map.off?.("moveend", this._pendingMoveEnd); } catch (_) {}
     }
     this._pendingMoveEnd = null;
+    this._pendingMap = null;
   }
 
   stopOrbit() {
@@ -270,6 +279,9 @@ export class CinematicCameraController {
     const map = this._getMap?.();
     if (!map || !Number.isFinite(lat) || !Number.isFinite(lng)) return null;
     this.stopOrbit();
+    const token = ++this._flightToken;
+    this._flightCancelled = false;
+    const reduced = prefersReducedMotion();
     const state = this._getState?.();
     const cur = map.getCenter?.();
     const distKm = cur && Number.isFinite(cur.lat) ? haversineDistanceKm(cur.lat, cur.lng, lat, lng) : 0;
@@ -289,20 +301,26 @@ export class CinematicCameraController {
       minZoom: map.getMinZoom?.() ?? 1.3,
       padding: extra.padding ?? resolveDefaultMapCameraPadding(zoom),
     });
-    try {
-      map.flyTo?.(opts);
-    } catch (_) {}
+    if (reduced) opts.duration = 0;
 
-    if (typeof extra.onArrive === "function") {
+    if (typeof extra.onArrive === "function" && !reduced) {
       const cb = () => {
-        if (this._pendingMoveEnd === cb) {
+        if (this._pendingMoveEnd === cb && this._flightToken === token && !this._flightCancelled && this._getMap?.() === map) {
           this._pendingMoveEnd = null;
+          this._pendingMap = null;
           extra.onArrive();
         }
       };
       this._pendingMoveEnd = cb;
+      this._pendingMap = map;
       map.once?.("moveend", cb);
     }
+
+    try {
+      if (reduced && typeof map.jumpTo === "function") map.jumpTo({ center: opts.center, zoom: opts.zoom, pitch: opts.pitch, bearing: opts.bearing, padding: opts.padding });
+      else map.flyTo?.(opts);
+    } catch (_) {}
+
     return opts;
   }
 
@@ -445,23 +463,7 @@ export async function dispatchMcBridgeProtocolRequest(params, { apiClient, semap
   });
 }
 
-export function extractOwnerUserTravel(state) {
-  if (!state || state.scope === "group" || state.scope_kind === "group") return null;
-  const devCtx = state.user_device_context || null;
-  const liveCtx = state.user_live_context || state.scene_snapshot?.user_live_context || null;
-  if (devCtx?.scope_kind === "group" || liveCtx?.scope_kind === "group") return null;
-  const base = devCtx?.travel || liveCtx?.travel || null;
-  const flightArc = base?.flight_arc || devCtx?.flight_arc || liveCtx?.flight_arc || null;
-  const userTrail = base?.user_trail || devCtx?.user_trail || liveCtx?.user_trail || null;
-  const tripPlan = base?.trip_plan || devCtx?.trip_plan || liveCtx?.trip_plan || null;
-  if (!base && !flightArc && !userTrail && !tripPlan) return null;
-  return {
-    ...(base || {}),
-    flight_arc: flightArc,
-    user_trail: userTrail,
-    trip_plan: tripPlan,
-  };
-}
+export { extractOwnerUserTravel };
 
 export function buildUserTrailGeoJson(state) {
   const empty = { type: "FeatureCollection", features: [] };
@@ -610,13 +612,9 @@ export function syncRouteLineModeAnd3dArcs(
   const places = state?.places || [];
   const placeMap = new Map(places.map((p) => [p.place_id, p]));
 
-  const visibleEdgeEntries = [];
-  if (showTrails) {
-    for (const edge of edges) {
-      const vis = isEdgeOnDemandVisible(edge, { hoveredRouteKey: hoverKey, selectedPlaceId: selectedId, snap, travelling });
-      if (vis.visible) visibleEdgeEntries.push({ edge, vis });
-    }
-  }
+  const visibleEdgeEntries = visibleRoutes(state, {
+    hoveredRouteKey: hoverKey, selectedPlaceId: selectedId, snap, travelling,
+  });
 
   // 1. 仅对当前按需激活的路线（悬停 / 选中 / 活跃通勤）显示贴地矢量线与穿墙虚线；静息态严格零杂线
   const useNativeGroundXray = mode === "ground_xray" && showTrails && visibleEdgeEntries.length > 0;
@@ -653,25 +651,12 @@ export function syncRouteLineModeAnd3dArcs(
   }
 
   // 1c. 地面/铁路活跃通勤：真实折线按进度拆分为「已走过暖金流光段」+「前方虚线预览段」+ 方向 V 形箭头
-  const tr = showTrails ? snap?.transit : null;
+  const tr = activeRoute(state);
   let trTraversed = [];
   let trRemaining = [];
   const chevronLines = [];
-  if (tr && isGroundTransitMode(tr.mode) && tr.active !== false) {
-    let trCoords = normalizeWaypointsLngLat(tr.waypoints);
-    if (trCoords.length < 2) {
-      const matchEdge = edges.find(
-        (e) => (tr.edge_id && e.edge_id === tr.edge_id) || (e.from_place_id === tr.from_place_id && e.to_place_id === tr.to_place_id)
-      );
-      trCoords = normalizeWaypointsLngLat(matchEdge?.waypoints);
-    }
-    if (trCoords.length < 2) {
-      const a = placeMap.get(tr.from_place_id);
-      const b = placeMap.get(tr.to_place_id);
-      if (a && b && Number.isFinite(Number(a.lat)) && Number.isFinite(Number(b.lat))) {
-        trCoords = [[Number(a.lng), Number(a.lat)], [Number(b.lng), Number(b.lat)]];
-      }
-    }
+  if (tr && isGroundTransitMode(tr.mode) && tr.progress !== null) {
+    const trCoords = tr.coords;
     if (trCoords.length >= 2) {
       chevronLines.push(trCoords);
       const split = splitPolylineByProgress(trCoords, Number(tr.progress) || 0);
@@ -750,9 +735,9 @@ export function syncRouteLineModeAnd3dArcs(
   if (showTrails) {
     if (mode !== "ground_xray") {
       for (const { edge, vis } of visibleEdgeEntries) {
-        const a = placeMap.get(edge.from_place_id);
-        const b = placeMap.get(edge.to_place_id);
-        if (!a || !b || !Number.isFinite(a.lat) || !Number.isFinite(b.lat)) continue;
+        const a = edge.from || placeMap.get(edge.from_place_id);
+        const b = edge.to || placeMap.get(edge.to_place_id);
+        if (![a?.lat, a?.lng, b?.lat, b?.lng].every(Number.isFinite)) continue;
 
         // 地面/铁路边若已拥有真实街道/铁道折线 (≥3 点)，由原生贴地矢量线承接，仅航班与跨洲大圆走 3D 抛物光弧
         if (mode !== "hover_only" && isGroundTransitMode(edge.mode) && normalizeWaypointsLngLat(edge.waypoints).length >= 3) {

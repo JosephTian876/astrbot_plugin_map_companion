@@ -8,6 +8,17 @@
 
 import { apiClient } from "./api-client.js";
 import { store } from "./state-store.js";
+import { readAvatar, writeAvatar, receiveAvatarMode } from "./avatar-requests.js";
+import { avatarBelongsTo } from "./avatar-state.js";
+
+const refreshFeedback = {
+  updated: ["已更新你的头像。", "info"],
+  unchanged: ["头像没有变化。", "info"],
+  stale: ["暂时无法更新，正在显示同一来源的旧头像。", "warn"],
+  unavailable: ["当前没有可用的头像，已显示文字徽标。", "warn"],
+  failed: ["头像刷新失败，请稍后重试。", "risk"],
+  initials: ["当前使用文字徽标，无需刷新图片。", "info"],
+};
 
 function _arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -57,10 +68,7 @@ export function updateUserPinElement(el, { avatarSrc = "", mode = "auto_qq" } = 
     const pills = preservePills();
     const existingImg = el.querySelector?.("img.mc-user-pin-img") || null;
     el.classList?.add?.("has-photo");
-    if (existingImg) {
-      if (existingImg.getAttribute?.("src") !== cleanSrc && existingImg.src !== cleanSrc) {
-        existingImg.src = cleanSrc;
-      }
+    if (existingImg && (existingImg.getAttribute?.("src") === cleanSrc || existingImg.src === cleanSrc)) {
       reattachPills(pills);
     } else {
       el.textContent = "";
@@ -69,7 +77,11 @@ export function updateUserPinElement(el, { avatarSrc = "", mode = "auto_qq" } = 
       img.alt = "我的头像";
       img.src = cleanSrc;
       img.decoding = "async";
-      img.addEventListener("error", renderFallback, { once: true });
+      img.addEventListener("error", () => {
+        if (img.parentNode !== el || el.dataset?.userPinSig !== sig) return;
+        delete el.dataset.userPinSig;
+        renderFallback();
+      }, { once: true });
       el.appendChild(img);
       reattachPills(pills);
     }
@@ -104,7 +116,6 @@ export function buildUserPinElement({ avatarSrc = "", mode = "auto_qq", title = 
 export class UserAvatarController {
   constructor(app) {
     this.app = app;
-    this._cacheBust = "";
     this._bound = false;
   }
 
@@ -122,15 +133,18 @@ export class UserAvatarController {
       await this.setMode(mode);
     });
 
+    let recipient;
     uploadBtn?.addEventListener("click", () => {
+      recipient = store.target;
       fileInput?.click();
     });
 
     refreshBtn?.addEventListener("click", async () => {
       if (refreshBtn) refreshBtn.disabled = true;
       try {
-        await this.refresh(true);
-        this.app?.ui?.toast?.("已刷新用户头像状态");
+        const target = store.target;
+        const status = await this.refresh(true, null, { explicit: true });
+        if (target === store.target && status) this.app.ui.toast(...refreshFeedback[status]);
       } finally {
         if (refreshBtn) refreshBtn.disabled = false;
       }
@@ -140,32 +154,30 @@ export class UserAvatarController {
       const file = ev.target.files?.[0];
       ev.target.value = "";
       if (!file) return;
-      await this.uploadFile(file);
+      if (recipient === store.target) await this.uploadFile(file);
     });
   }
 
   async setMode(mode) {
+    const target = store.target;
     const clean = normalizeUserAvatarMode(mode);
-    store.applyUserAvatar(
-      {
-        ...(store.state.user_avatar || {}),
-        mode: clean,
-        ...(clean === "initials" ? { data_url: "", image_url: "", has_image: false } : {}),
-      },
-      { isDashboardHost: apiClient.isDashboardHost }
-    );
-    await this.app?.updateSettingsPartial?.({ user_avatar_mode: clean }, { silent: true });
-    if (clean !== "initials") {
-      await this.refresh(true);
-    } else {
-      this.app?.mapEngine?.syncUserAvatarPin?.();
-    }
-    const labelMap = {
-      auto_qq: "已切换为自动同步 QQ 头像",
-      custom: "已切换为自定义用户头像（可上传本地图片）",
-      initials: "已切换为文字徽标「你」",
-    };
-    this.app?.ui?.toast?.(labelMap[clean] || "用户头像模式已更新");
+    return writeAvatar("user", target, async active => {
+      const saved = await this.app.updateSettingsPartial({ user_avatar_mode: clean }, { silent: true });
+      if (!active()) return false;
+      if (!saved || store.state.config?.user_avatar_mode !== clean) {
+        const select = document.getElementById("settings-user-avatar-mode");
+        if (select) select.value = normalizeUserAvatarMode(store.state.config?.user_avatar_mode);
+        this.app.ui.toast("头像模式未确认，保留原设置。", "warn");
+        return false;
+      }
+      if (clean !== "initials") await this.refresh(true);
+      else this.app.mapEngine?.syncUserAvatarPin?.();
+      if (active() && !this.app.settingsSession?.hostPending) {
+        const names = { auto_qq: "自动同步", custom: "自定义头像", initials: "文字徽标" };
+        this.app.ui.toast("已切换为" + names[clean] + "。");
+      }
+      return true;
+    });
   }
 
   async uploadFile(file) {
@@ -174,109 +186,69 @@ export class UserAvatarController {
       this.app?.ui?.toast?.("用户头像超过 4 MB 大小上限，请压缩后再上传。", "risk");
       return false;
     }
-    try {
-      const buf = await file.arrayBuffer();
-      const base64 = _arrayBufferToBase64(buf);
-      const mime = file.type || "image/png";
-      const localPreviewDataUrl = `data:${mime};base64,${base64}`;
-      const res = await apiClient.uploadUserAvatar({
-        base64,
-        filename: file.name || "user_avatar.png",
-        mime_type: mime,
-      });
-      this._cacheBust = String(res?.etag || Date.now());
-      const resolvedUrl = res?.user_avatar_url || apiClient.getUserAvatarUrl(this._cacheBust);
-      store.applyUserAvatar(
-        {
-          mode: "custom",
-          source: "custom",
-          has_image: true,
-          etag: this._cacheBust,
-          image_url: resolvedUrl,
-          data_url: res?.data_url || localPreviewDataUrl,
-        },
-        { isDashboardHost: apiClient.isDashboardHost }
-      );
-      this.app?.mapEngine?.syncUserAvatarPin?.();
-      this.app?.ui?.toast?.(res?.message || "自定义用户头像已上传并生效");
-      return true;
-    } catch (err) {
-      this.app?.ui?.toast?.(err?.message || "上传用户头像失败", "risk");
-      return false;
-    }
+    const target = store.target;
+    return writeAvatar("user", target, async active => {
+      try {
+        const buf = await file.arrayBuffer();
+        if (!active()) return false;
+        const res = await apiClient.uploadUserAvatar({
+          ...target, client_scope: store.state.client_scope || "", base64: _arrayBufferToBase64(buf), filename: file.name || "user_avatar.png", mime_type: file.type,
+        });
+        if (!active()) return false;
+        if (!res?.ok || !store.accepts(res) || !avatarBelongsTo(res, target.role_id) || res.user_avatar_mode !== "custom" || !res.has_image || !res.etag) {
+          throw new Error("未能确认头像已保存，请刷新核对。");
+        }
+        receiveAvatarMode(this.app, res, "user_avatar_mode", "custom");
+        store.applyUserAvatar({
+          role_id: res.role_id, source_version: res.source_version, mode: "custom", source: "custom_upload",
+          has_image: true, etag: res.etag, image_url: res.user_avatar_url || apiClient.getUserAvatarUrl(res.etag),
+          data_url: res.data_url || "",
+        }, { isDashboardHost: apiClient.isDashboardHost });
+        this.app.mapEngine?.syncUserAvatarPin?.();
+        this.app.ui.toast(res.cleanup_pending ? "新头像已保存，旧文件暂时无法清理。" : "自定义用户头像已保存。");
+        return true;
+      } catch (error) {
+        if (active()) this.app.ui.toast(error.message || "上传用户头像失败", "risk");
+        return false;
+      }
+    });
   }
 
-  async refresh(force = false, hintPayload = null, { commit = true } = {}) {
-    const emit = (payload, opts) => {
-      if (!commit) return { user_avatar: payload, isDashboardHost: Boolean(opts?.isDashboardHost) };
-      store.applyUserAvatar(payload, opts);
+  async refresh(force = false, hint = null, { commit = true, explicit = false } = {}) {
+    const target = store.target;
+    if (target.scope === "group" || hint && !store.accepts(hint)) return null;
+    const active = readAvatar("user");
+    const token = this._read = {};
+    const current = () => active() && token === this._read;
+    const mode = normalizeUserAvatarMode(store.state.config?.user_avatar_mode || store.state.user_avatar?.mode);
+    const emit = (payload, status) => {
+      if (!current()) return null;
+      if (!commit) return { user_avatar: payload, isDashboardHost: apiClient.isDashboardHost };
+      store.applyUserAvatar(payload, { isDashboardHost: apiClient.isDashboardHost });
       this.app?.mapEngine?.syncUserAvatarPin?.();
-      return null;
+      return status;
     };
-    if (store.state.scope === "group") {
-      return emit({ mode: "initials", has_image: false, data_url: "", image_url: "" }, { isDashboardHost: apiClient.isDashboardHost });
-    }
-    const mode = normalizeUserAvatarMode(
-      hintPayload?.user_avatar_mode ||
-        hintPayload?.user_avatar?.mode ||
-        store.state.config?.user_avatar_mode ||
-        store.state.user_avatar?.mode ||
-        "auto_qq"
-    );
-    if (mode === "initials") {
-      return emit({ mode: "initials", source: "initials", has_image: false, data_url: "", image_url: "" }, { isDashboardHost: apiClient.isDashboardHost });
-    }
-
-    if (force) this._cacheBust = String(hintPayload?.etag || hintPayload?.user_avatar?.etag || Date.now());
-    const hintUrl = String(hintPayload?.user_avatar_url || hintPayload?.user_avatar?.image_url || store.state.user_avatar?.image_url || "").trim();
-    const hintData = String(hintPayload?.data_url || hintPayload?.user_avatar?.data_url || "").trim();
-
-    if (hintData) {
-      return emit(
-        { mode, source: mode, has_image: true, etag: this._cacheBust, image_url: hintUrl, data_url: hintData },
-        { isDashboardHost: apiClient.isDashboardHost }
-      );
-    }
-
-    const isPendingSource = String(store.state.user_avatar?.source || "") === "auto_qq_pending";
-    if (!force && !apiClient.isDashboardHost && hintUrl && !isPendingSource) {
-      const bustUrl =
-        this._cacheBust && !hintUrl.includes("v=") && !hintUrl.startsWith("data:")
-          ? `${hintUrl}${hintUrl.includes("?") ? "&" : "?"}v=${encodeURIComponent(this._cacheBust)}`
-          : hintUrl;
-      return emit(
-        { mode, source: mode, has_image: true, etag: this._cacheBust, image_url: bustUrl },
-        { isDashboardHost: false }
-      );
-    }
-
-    // Query JSON metadata (HTTP 200 even when unconfigured) so standalone & sandboxed iframe resolve real data_url
+    if (mode === "initials") return emit({ mode, has_image: false }, "initials");
+    if (!explicit && !force && store.state.resolvedUserAvatarSrc) return null;
+    const clear = status => emit({ mode, has_image: false }, status);
     try {
-      const res = await apiClient.getUserAvatarData({});
-      if (res && typeof res === "object") {
-        const resData = String(res.data_url || "").trim();
-        const resUrl = String(res.image_url || res.user_avatar_url || "").trim();
-        const hasImg = Boolean((res.has_image !== false) && (resData || resUrl));
-        const bustUrl =
-          hasImg && resUrl && !apiClient.isDashboardHost && this._cacheBust && !resUrl.includes("v=") && !resUrl.startsWith("data:")
-            ? `${resUrl}${resUrl.includes("?") ? "&" : "?"}v=${encodeURIComponent(this._cacheBust)}`
-            : resUrl;
-        return emit(
-          {
-            mode: normalizeUserAvatarMode(res.mode || res.user_avatar_mode || mode),
-            source: res.source || mode,
-            has_image: hasImg,
-            etag: String(res.etag || this._cacheBust),
-            image_url: hasImg ? bustUrl : "",
-            data_url: hasImg ? resData : "",
-          },
-          { isDashboardHost: apiClient.isDashboardHost }
-        );
-      }
+      const res = await apiClient.getUserAvatarData(explicit ? { ...target, refresh: "1" } : target);
+      if (!current()) return null;
+      if (!avatarBelongsTo(res, target.role_id) || !store.accepts(res)) return clear("unavailable");
+      const receivedMode = res.mode || res.user_avatar_mode || mode;
+      if (receivedMode !== mode) return clear("unavailable");
+      const status = res.refresh_status;
+      if (status === "failed" || status === "unavailable") return clear(status);
+      const hasImage = res.has_image && res.etag && (res.data_url || res.image_url || res.user_avatar_url);
+      if (!hasImage || status === "stale" && !res.source_version) return clear("unavailable");
+      const verified = ["updated", "unchanged", "stale"].includes(status);
+      return emit({ ...res, mode, image_url: res.image_url || res.user_avatar_url || "" },
+        verified ? status : "failed");
     } catch (_) {
-      /* 后端暂未配置用户头像时静默保持「你」文字徽标 */
+      if (!current()) return null;
+      if (mode === "auto_qq" && explicit) return clear("failed");
+      return explicit ? "failed" : null;
     }
-    return null;
   }
 
   renderSettings(state) {
@@ -301,6 +273,8 @@ export class UserAvatarController {
           img.alt = "我的头像预览";
           img.src = src;
           img.addEventListener("error", () => {
+            if (preview.dataset.userAvSig !== sig || img.parentNode !== preview) return;
+            delete preview.dataset.userAvSig;
             preview.textContent = "你";
             preview.classList.remove("has-photo");
           }, { once: true });

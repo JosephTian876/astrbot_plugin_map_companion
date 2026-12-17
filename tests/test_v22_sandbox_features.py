@@ -271,6 +271,109 @@ class TestV22HttpAndBridgeEndToEnd(AioHTTPTestCase):
         self.assertEqual(all_data["scene_snapshot"]["anti_spoiler_hint"], "")
         self.assertEqual(len(all_data["world"]["discovered_place_ids"]), len(places))
 
+    async def test_temporary_discovery_mode_cannot_permanently_reveal_a_place(self) -> None:
+        from dataclasses import replace
+        svc = self.svc
+        rid, world, _, here = svc.resolve_active_context()
+        nearby = next(p for p in svc.storage.list_places(world.world_id) if p.place_id != here.place_id)
+        hidden = replace(nearby, visit_count=0, fog_state="heard", name="hidden-name",
+                         lat=here.lat, lng=here.lng, canvas_x=here.canvas_x, canvas_y=here.canvas_y)
+        svc.storage.upsert_place(hidden)
+        modes = ("fog_explore", "all_known", "mostly_known", "fog_explore")
+        for index, mode in enumerate(modes):
+            result = await svc.update_world_familiarity({"mode": mode, "reset_fog": index == 0})
+            self.assertNotIn(hidden.place_id, result["explored_place_ids"])
+            self.assertNotIn(hidden.place_id, svc.storage.get_world(world.world_id).discovered_place_ids)
+            nearby = await svc.check_world(mode="nearby")
+            if mode == "all_known":
+                self.assertIn("hidden-name", str(nearby))
+            else:
+                self.assertNotIn("hidden-name", str(nearby))
+                self.assertNotIn("hidden-name", str((await svc.look_around(include_image=False))["sight"]["nearby_landmarks"]))
+                self.assertNotIn("hidden-name", str(svc.build_standalone_ambient_context()))
+                self.assertNotIn("hidden-name", str(self.bridge.get_live_location()["prompt_context"]))
+        backup = self.tmp_path / "fog"
+        svc.storage.backup_to(backup / "world.sqlite3")
+        reopened = MapCompanionService(data_dir=backup, offline_weather_only=True)
+        try:
+            self.assertNotIn("hidden-name", str(await reopened.check_world(mode="nearby")))
+            self.assertEqual(reopened.storage.get_place(world.world_id, hidden.place_id).visit_count, 0)
+        finally:
+            reopened.close()
+
+    async def test_next_stop_stale_actions_failed_route_and_competing_confirmations(self) -> None:
+        import asyncio
+        from unittest.mock import patch
+
+        svc = self.svc
+        rid, world, _, origin = svc.resolve_active_context()
+        a, b, c = [p for p in svc.storage.list_places(world.world_id) if p.place_id != origin.place_id][:3]
+        await svc.start_travel({"to_place_id": a.place_id, "journey_days": 2})
+        await svc.queue_next_stop({"place_id": b.place_id})
+        restart = self.tmp_path / "reopened"
+        svc.storage.backup_to(restart / "world.sqlite3")
+        reopened = MapCompanionService(data_dir=restart, offline_weather_only=True, config={"enable_online_routing": False})
+        try:
+            persisted = (await reopened.arrive_travel({}))["pending_arrival_prompt"]
+            assert persisted["next_place_id"] == b.place_id
+            reopened.storage.delete_place(world.world_id, b.place_id)
+            with self.assertRaises(ValueError):
+                await reopened.respond_arrival_prompt({
+                    "action": "continue", "next_place_id": b.place_id, "prompt_revision": persisted["prompt_revision"],
+                })
+            assert reopened.storage.get_presence(rid).pending_arrival_prompt == persisted
+        finally:
+            reopened.close()
+        original = (await svc.arrive_travel({}))["pending_arrival_prompt"]
+        changed = (await svc.queue_next_stop({"place_id": c.place_id}))["presence"]["pending_arrival_prompt"]
+        assert changed["journey_id"] == original["journey_id"]
+        assert changed["prompt_revision"] != original["prompt_revision"] and changed["next_place_id"] == c.place_id
+        before = svc.storage.write_revision
+        for action in ("continue", "dismiss"):
+            bad = {"action": action, "next_place_id": b.place_id, "prompt_revision": original["prompt_revision"]}
+            assert (await self.client.post("/api/travel/continue-next", json=bad)).status == 400
+            assert (await self.client.post("/api/travel/continue-next", json={"action": action})).status == 400
+        assert (await self.client.post("/api/travel/queue-next", json={"clear": "false"})).status == 400
+        assert svc.storage.write_revision == before
+        confirm = {"action": "continue", "next_place_id": c.place_id, "prompt_revision": changed["prompt_revision"]}
+        with patch.object(svc.routing_engine, "plan_route", side_effect=RuntimeError("route unavailable")):
+            with self.assertRaises(RuntimeError):
+                await svc.respond_arrival_prompt(confirm)
+        assert svc.storage.get_presence(rid).pending_arrival_prompt == changed
+        results = await asyncio.gather(
+            svc.respond_arrival_prompt(confirm), svc.respond_arrival_prompt(confirm), return_exceptions=True,
+        )
+        assert sum(isinstance(item, dict) for item in results) == 1
+        stored = svc.storage.get_presence(rid)
+        assert stored.transit["to_place_id"] == c.place_id and not stored.queued_next_place_id
+        assert not stored.pending_arrival_prompt
+
+    async def test_same_journey_rebooking_changes_revision_even_for_the_same_stop(self) -> None:
+        rid, world, _, origin = self.svc.resolve_active_context()
+        a, b, c = [p for p in self.svc.storage.list_places(world.world_id) if p.place_id != origin.place_id][:3]
+        moving = (await self.svc.start_travel({"to_place_id": a.place_id, "journey_days": 2}))["presence"]
+        claim = {"world_id": world.world_id, "role_id": rid, "journey_id": moving["transit"]["journey_id"],
+                 "queue_revision": moving["queue_revision"], "expected_next_place_id": ""}
+        previous = None
+        for stop in (b, c, c, b):
+            result = await self.svc.queue_next_stop({**claim, "place_id": stop.place_id})
+            version = result["presence"]["queue_revision"]
+            self.assertEqual(result["scene_snapshot"]["queue_revision"], version)
+            self.assertNotEqual(version, claim["queue_revision"])
+            if previous:
+                with self.assertRaises(ValueError):
+                    await self.svc.queue_next_stop({**previous, "clear": True})
+                with self.assertRaises(ValueError):
+                    await self.svc.start_travel({**previous, "to_place_id": previous["expected_next_place_id"]})
+            previous = claim
+            claim = {**claim, "expected_next_place_id": stop.place_id, "queue_revision": version}
+        saved = self.svc.storage.get_presence(rid)
+        self.assertEqual(saved.queue_revision, claim["queue_revision"])
+        self.assertEqual(saved.queued_next_place_id, b.place_id)
+        cleared = await self.svc.queue_next_stop({**claim, "clear": True})
+        self.assertFalse(cleared["presence"]["queued_next_place_id"])
+        self.assertNotEqual(cleared["presence"]["queue_revision"], claim["queue_revision"])
+
     async def test_multi_day_journey_next_stop_queue_and_auto_arrival_prompt(self) -> None:
         r_boot = await self.client.get("/api/bootstrap")
         places = (await r_boot.json())["data"]["places"]
@@ -312,7 +415,7 @@ class TestV22HttpAndBridgeEndToEnd(AioHTTPTestCase):
         # 4. Continue directly to stop_b via /api/travel/continue-next
         r_cont = await self.client.post(
             "/api/travel/continue-next",
-            json={"action": "continue"},
+            json={"action": "continue", "next_place_id": prompt["next_place_id"], "prompt_revision": prompt["prompt_revision"]},
         )
         self.assertEqual(r_cont.status, 200)
         cont_snap = (await r_cont.json())["data"]["scene_snapshot"]

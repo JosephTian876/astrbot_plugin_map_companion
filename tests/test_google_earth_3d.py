@@ -20,6 +20,7 @@ import asyncio
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -445,20 +446,70 @@ class TestGoogleEarthStylesAndChineseSearch(unittest.IsolatedAsyncioTestCase):
         for needle in ("5.24.1", "BSD-3-Clause", "Pannellum", "MIT", "NASA GIBS", "EOX", "CC-BY-4.0", "CC-BY-SA-4.0", "Panoramax", "KartaView", "Esri"):
             self.assertIn(needle, notices)
 
-        # 3. Vector3D rewrites symbol text-field to Chinese name:zh priority + attaches Terrarium DEM
-        fake_liberty = {
-            "version": 8,
-            "name": "Liberty",
-            "sources": {"openmaptiles": {"type": "vector", "tiles": ["https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf"]}},
-            "layers": [
-                {"id": "background", "type": "background", "paint": {"background-color": "#fff"}},
-                {"id": "label_country", "type": "symbol", "source": "openmaptiles", "layout": {"text-field": "{name:latin}"}},
-            ],
-        }
-        enhanced = self.gw._enhance_openfreemap_style(fake_liberty, theme_id="classical_copper", tile_base_url="/api")
-        self.assertIn("world-terrain-dem", enhanced["sources"])
-        sym = next(l for l in enhanced["layers"] if l["id"] == "label_country")
-        self.assertIn("name:zh", json.dumps(sym["layout"]["text-field"]))
+        # 3. Local MapLibre style attaches Terrarium DEM cleanly without external OpenFreeMap probing
+        styled = self.gw.build_maplibre_style(theme_id="classical_copper", tile_base_url="/api", map_layer_mode="satellite")
+        self.assertIn("world-terrain-dem", styled["sources"])
+        self.assertIn("world-hillshade-dem", styled["sources"])
+
+    async def test_search_shares_worker_probe_and_ignores_obsolete_success(self) -> None:
+        loop = asyncio.get_running_loop()
+        started, release = asyncio.Event(), threading.Event()
+        calls = []
+
+        def probe(url, **kwargs):
+            self.assertIsNot(threading.current_thread(), main)
+            calls.append(url)
+            if "old" in url:
+                loop.call_soon_threadsafe(started.set)
+                self.assertTrue(release.wait(3))
+                return True
+            return False
+
+        main = threading.current_thread()
+        self.gw.update_config({"proxy_url": "http://old.example:8080"})
+        with patch("core.geo_gateway.probe_proxy_tcp_sync", side_effect=probe):
+            first = asyncio.create_task(self.gw.search_poi("missing-place"))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                other = asyncio.create_task(self.gw.probe_proxy())
+                await asyncio.sleep(0)
+                first.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+                self.assertFalse(other.done())
+                self.gw.update_config({"proxy_url": "http://new.example:8080"})
+                self.assertFalse(await asyncio.wait_for(self.gw.probe_proxy(), 2))
+            finally:
+                release.set()
+            self.assertFalse(await other)
+            self.assertFalse(await self.gw.probe_proxy())
+            self.assertEqual(len(calls), 2)
+
+    async def test_shutdown_drains_proxy_and_rejects_late_success(self) -> None:
+        loop = asyncio.get_running_loop()
+        started, release = asyncio.Event(), threading.Event()
+
+        def probe(*args, **kwargs):
+            loop.call_soon_threadsafe(started.set)
+            return release.wait(3)
+
+        self.gw.update_config({"proxy_url": "http://slow.example:8080"})
+        with patch("core.geo_gateway.probe_proxy_tcp_sync", side_effect=probe) as worker:
+            waiter = asyncio.create_task(self.gw.probe_proxy())
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                draining = asyncio.create_task(self.gw.shutdown_probes())
+                await asyncio.sleep(0)
+                self.assertFalse(await self.gw.probe_proxy())
+            finally:
+                release.set()
+            await draining
+            self.assertFalse(await waiter)
+            self.assertFalse(self.gw._probe_tasks)
+            self.assertIsNone(self.gw._proxy_probe_cache)
+            self.gw.resume_probes()
+            self.assertTrue(await self.gw.probe_proxy())
+            self.assertEqual(worker.call_count, 2)
 
     async def test_coordinate_parsing_chinese_nominatim_and_search_cache(self) -> None:
         # Decimal & DMS coordinate parsing
@@ -497,9 +548,12 @@ class TestGoogleEarthStylesAndChineseSearch(unittest.IsolatedAsyncioTestCase):
             return (200, b'{"features":[]}', "application/json")
 
         with (
-            patch.object(self.gw, "probe_proxy_sync", return_value=True),
+            patch.object(self.gw, "probe_proxy", return_value=True),
             patch("core.geo_gateway.http_get_bytes", side_effect=fake_http_get),
         ):
+            for purpose in ("suggest", "calibrate"):
+                await self.gw.geo_search("日内瓦湖", purpose=purpose)
+            self.assertEqual(calls, [])
             r1 = await self.gw.geo_search("日内瓦湖", lat=47.3769, lng=8.5417, limit=5)
             r2 = await self.gw.geo_search("日内瓦湖", lat=47.3769, lng=8.5417, limit=5)
 

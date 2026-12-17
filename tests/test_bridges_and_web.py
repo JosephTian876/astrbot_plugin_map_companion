@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from bridges.companion_bridge import CompanionBridge, estimate_compact_tokens
+from memory_fixture import private_target  # noqa: E402
 from bridges.memory_bridge import MemoryBridge
 from bridges.web_server import MapWebServer
 from core.map_service import MapCompanionService
@@ -41,6 +42,10 @@ class _MockCompanionHostAPI:
 class _MockAsyncMemoryBridge:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
+
+    async def record_capsule(self, **kwargs: Any) -> str:
+        self.calls.append({"method": "record_capsule", **kwargs})
+        return "cap_1"
 
     async def record_shared_experience(self, **kwargs: Any) -> str:
         self.calls.append({"method": "record_shared_experience", **kwargs})
@@ -174,6 +179,7 @@ class TestCompanionAndMemoryBridges(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.cbridge.is_connected)
 
     async def test_memory_bridge_strict_metadata_zero_tag_pollution(self) -> None:
+        self.service.attach_hooks(memory_target_fn=private_target("user_001"))
         mock_mc = _MockAsyncMemoryBridge()
         _, world, _, _ = self.service.resolve_active_context("companion")
         target = self.service.storage.get_place(world.world_id, "apt:boardwalk")
@@ -189,7 +195,8 @@ class TestCompanionAndMemoryBridges(unittest.IsolatedAsyncioTestCase):
             user_id="user_001",
             external_bridge=mock_mc,
         )
-        await asyncio.sleep(0.02)  # let scheduled async task finish cleanly
+        self.assertFalse(res["forwarded"])
+        await self.mbridge.drain_pending_tasks()
         self.assertTrue(res["forwarded"])
         self.assertEqual(len(mock_mc.calls), 1)
         call = mock_mc.calls[0]

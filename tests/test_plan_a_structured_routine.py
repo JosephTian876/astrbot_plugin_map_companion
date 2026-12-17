@@ -350,7 +350,15 @@ def test_structured_organic_room_engine_and_itinerary_bypass_all_wordlists(poiso
         structured=extract_structured_life_signals({"body_clock": {"state": "awake", "workload_score": 72}}),
     )
     assert target is not None and target.room is not None and target.room.room_id == "study"
-    # Second identical evaluate deduplicates cleanly
+    # Before a successful write the same target remains eligible for a retry.
+    retry = engine.evaluate(
+        role_id="r1", snapshot={"body_clock": {"state": "awake", "workload_score": 72}},
+        presence_state="idle", co_present=False, places=places, indoor_spaces=spaces,
+        current_place=home, current_room_id="living",
+        structured=extract_structured_life_signals({"body_clock": {"state": "awake", "workload_score": 72}}),
+    )
+    assert retry == target
+    # The actual applied position is the deduplication boundary.
     dup = engine.evaluate(
         role_id="r1",
         snapshot={"body_clock": {"state": "awake", "workload_score": 72}},
@@ -359,7 +367,7 @@ def test_structured_organic_room_engine_and_itinerary_bypass_all_wordlists(poiso
         places=places,
         indoor_spaces=spaces,
         current_place=home,
-        current_room_id="living",
+        current_room_id=target.room.room_id,
         structured=extract_structured_life_signals({"body_clock": {"state": "awake", "workload_score": 72}}),
     )
     assert dup is None

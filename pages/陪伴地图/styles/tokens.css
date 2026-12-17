@@ -915,7 +915,7 @@
    注：旧版主题名 (muji_paper / courtyard_sage / dusk_amber / classical_copper / starlight_blueprint)
    已以选择器别名并入上述 6 套官方主题块，零冗余复制。
    ============================================================================ */
-:root[data-embed="android"][data-embed-theme="dark"],
+:root:where([data-embed="android"][data-embed-theme="dark"]),
 :root[data-theme="botanical_dark"],
 [data-theme="botanical_dark"] {
   color-scheme: dark;
@@ -948,7 +948,7 @@
   --mc-ok-ink: #a2e3bf;
 }
 
-:root[data-embed="android"][data-embed-theme="light"],
+:root:where([data-embed="android"][data-embed-theme="light"]),
 :root[data-theme="botanical"],
 [data-theme="botanical"] {
   color-scheme: light;

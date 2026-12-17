@@ -88,24 +88,22 @@ test("All JS modules pass node --check, <= 1,200 lines, 0 bare localStorage, 0 C
   }
 });
 
-test("Item #11 & #18: 3 Prompt Modes, UC, NAI Model Override, Inline LLM Selector & Actionable Warning Banner", () => {
-  assert.deepEqual([...SCENE_PROMPT_MODES], ["blend_scene", "custom_priority", "raw_nai_tags"]);
+test("Item #11 & #18: 2 Generic Prompt Modes, UC Negative Prompt, Inline LLM Selector & Actionable Warning Banner", () => {
+  assert.deepEqual([...SCENE_PROMPT_MODES], ["blend_scene", "custom_priority"]);
 
-  const payloadRaw = buildSceneArtRequestPayload({
+  const payloadCustom = buildSceneArtRequestPayload({
     roleId: "companion",
     placeId: "p1",
-    customNote: "1girl, solo, rating:explicit, nsfw, 1.2::sunset glow::",
-    promptMode: "raw_nai_tags",
+    customNote: "换成黄昏逆光与窗外细雨",
+    promptMode: "custom_priority",
     negativePrompt: "lowres, bad hands",
-    naiModelOverride: "nai-diffusion-5-full",
     llmProviderId: "provider_prompt_1",
-    refineWithLlm: true,
+    refinePromptWithLlm: false,
   });
-  assert.equal(payloadRaw.prompt_mode, "raw_nai_tags");
-  assert.equal(payloadRaw.negative_prompt, "lowres, bad hands");
-  assert.equal(payloadRaw.nai_model_override, "nai-diffusion-5-full");
-  assert.equal(payloadRaw.llm_provider_id, "provider_prompt_1");
-  assert.equal(payloadRaw.refine_prompt_with_llm, false, "raw_nai_tags must bypass LLM refinement");
+  assert.equal(payloadCustom.prompt_mode, "custom_priority");
+  assert.equal(payloadCustom.negative_prompt, "lowres, bad hands");
+  assert.equal(payloadCustom.llm_provider_id, "provider_prompt_1");
+  assert.equal(payloadCustom.refine_prompt_with_llm, false);
 
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
   for (const id of [
@@ -113,15 +111,14 @@ test("Item #11 & #18: 3 Prompt Modes, UC, NAI Model Override, Inline LLM Selecto
     "scene-custom-prompt-mode-seg",
     "btn-prompt-mode-blend",
     "btn-prompt-mode-priority",
-    "btn-prompt-mode-raw-nai",
     "scene-custom-llm-provider",
     "btn-scene-llm-set-default",
     "btn-scene-llm-route-link",
     "scene-custom-negative-prompt",
-    "scene-custom-nai-model",
   ]) {
     assert.ok(html.includes(`id="${id}"`), `Missing #${id} in index.html`);
   }
+  assert.ok(!html.includes('id="btn-prompt-mode-raw-nai"'), "Generic image services mode must not expose NAI-only button");
 });
 
 test("Item #12 & #19: Model Settings Panel, Provider Options & Live City Autocomplete Helpers", () => {
@@ -146,7 +143,6 @@ test("Item #12 & #19: Model Settings Panel, Provider Options & Live City Autocom
     "settings-llm-world-gen",
     "settings-vision-map-analyze",
     "settings-image-backend-pref",
-    "settings-nai-model-override",
     "settings-home-city-suggestions",
   ]) {
     assert.ok(html.includes(`id="${id}"`), `Missing #${id} in index.html`);
@@ -171,10 +167,10 @@ test("Item #13 & #19: Chinese Built-In Skill, Ctrl+K 'skill' Search, Welcome Car
       `Ctrl+K query '${query}' must surface work:builtin_skill`
     );
   }
-  for (const query of ["模型配置", "提示词模型", "NAI 模型"]) {
+  for (const query of ["模型配置", "提示词模型", "生图后端"]) {
     const hits = searchSixLayerItems(index, query).results || [];
     assert.ok(
-      hits.some((h) => h.targetId === "settings-model-config-section" || h.targetId === "settings-llm-scene-prompt" || h.targetId === "settings-nai-model-override"),
+      hits.some((h) => h.targetId === "settings-model-config-section" || h.targetId === "settings-llm-scene-prompt" || h.targetId === "settings-image-backend-pref"),
       `Ctrl+K query '${query}' must find model settings`
     );
   }
@@ -184,7 +180,6 @@ test("Item #13 & #19: Chinese Built-In Skill, Ctrl+K 'skill' Search, Welcome Car
     "settings-llm-world-gen",
     "settings-vision-map-analyze",
     "settings-image-backend-pref",
-    "settings-nai-model-override",
   ]) {
     assert.ok(regIds.has(sid), `SETTINGS_SEARCH_REGISTRY missing ${sid}`);
   }

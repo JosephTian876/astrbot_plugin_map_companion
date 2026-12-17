@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import logging
 import math
 import statistics
 import threading
@@ -17,8 +16,9 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
+from .. import diagnostics
 from ..coord_transform import bd09_to_gcj02, gcj02_to_wgs84, haversine_km, wgs84_to_gcj02
-from ..weather_service import resolve_tzinfo
+from ..weather_service import is_valid_timezone
 from ..world_models import DEFAULT_ROLE_ID
 from .common import (
     PRECISION_LABELS_ZH,
@@ -28,8 +28,6 @@ from .common import (
 )
 from .base import MapServiceBase
 from .role_scope import PRIMARY_SCOPE, bind_scope, current_scope, role_scoped, scoped_state_property
-
-logger = logging.getLogger(__name__)
 
 LAST_KNOWN_USER_LOCATION_SETTING_KEY = "last_known_user_location_v1"
 
@@ -108,6 +106,46 @@ class UserDeviceSyncService(MapServiceBase):
             return LAST_KNOWN_USER_LOCATION_SETTING_KEY
         return f"{LAST_KNOWN_USER_LOCATION_SETTING_KEY}:{uid}:{rkey}"
 
+    def _location_barrier_key(self) -> str:
+        return "location_reset_v1:" + self._last_known_location_setting_key()
+
+    def _forget_location(self, *, revoke: bool) -> None:
+        """Scrub travel data and invalidate both queued and already-drained writes."""
+        state = self._scoped_device_state()
+        state.location_generation += 1
+        state.location_reset_at = time.time()
+        state.last_known_user_location = None
+        state.last_location_revoked = revoke
+        state.cleanup_pending = True
+        self._hydrated_location_scopes().add(current_scope())
+        with self._device_io_lock():
+            self._pending_device_io_map().pop(current_scope(), None)
+        self._wipe_user_travel_state()
+        if state.live_user_context:
+            state.live_user_context = {
+                name: value for name, value in state.live_user_context.items()
+                if name in ("schema", "available", "observed_at", "activity", "device", "health", "privacy")
+            }
+            state.live_user_context["location"] = {
+                "available": False, "freshness": "revoked" if revoke else "returned_home",
+            }
+        barrier = {"at": state.location_reset_at, "revoked": revoke, "grant": state.location_grant}
+        try:
+            with self.storage.transaction():
+                self.storage.save_setting(self._location_barrier_key(), barrier)
+                key = self._last_known_location_setting_key()
+                self.storage.delete_setting(key)
+                self._persisted_loc_meta_map().pop(key, None)
+        except Exception as exc:
+            # Keep a coordinate-free marker if the delete itself was interrupted.
+            try:
+                self.storage.save_setting(self._location_barrier_key(), {**barrier, "cleanup_pending": True})
+            except Exception as failure:
+                diagnostics.logger.warning("Location reset persistence unavailable: %s", type(failure).__name__)
+            raise RuntimeError("定位清理未完成，已暂停使用旧位置。请稍后重试。") from exc
+        state.cleanup_pending = False
+        self._live_device_revision = getattr(self, "_live_device_revision", 0) + 1
+
     def _hydrated_location_scopes(self) -> set[tuple[str, str]]:
         scopes = getattr(self, "_hydrated_last_known_loc_scopes", None)
         if not isinstance(scopes, set):
@@ -176,7 +214,11 @@ class UserDeviceSyncService(MapServiceBase):
                         and prev_stale == is_stale
                     ):
                         return False
-                storage.save_setting(key, dict(loc))
+                row = dict(loc)
+                grant = self._scoped_device_state().location_grant
+                if grant:
+                    row["_grant"] = grant
+                storage.save_setting(key, row)
                 meta[key] = (now_m, lat, lng, label, is_stale)
                 return True
             meta.pop(key, None)
@@ -186,7 +228,7 @@ class UserDeviceSyncService(MapServiceBase):
                 storage.save_setting(key, None)
             return True
         except Exception as exc:
-            logger.debug("Persist last_known_user_location_v1 skipped: %s", exc)
+            diagnostics.logger.debug("Persist last_known_user_location_v1 skipped: %s", type(exc).__name__)
             return False
 
     def _execute_device_io_for_scope(
@@ -196,7 +238,10 @@ class UserDeviceSyncService(MapServiceBase):
     ) -> None:
         """Run deferred SQLite persistence + snapshot broadcast for a single ``(user_id, role_id)`` scope."""
         uid, rkey = scope
-        with bind_scope(uid, rkey):
+        with bind_scope(uid, rkey), self._device_update_lock:
+            state = self._scoped_device_state()
+            if state.cleanup_pending or entry.get("generation", 0) != state.location_generation:
+                return
             if entry.get("needs_persist"):
                 self._persist_last_known_user_location(
                     entry.get("persist_loc"),
@@ -226,7 +271,7 @@ class UserDeviceSyncService(MapServiceBase):
                         },
                     )
                 except Exception as exc:
-                    logger.debug("Deferred user_device_update broadcast skipped: %s", exc)
+                    diagnostics.logger.debug("Deferred user_device_update broadcast skipped: %s", type(exc).__name__)
 
     def flush_pending_device_io(self) -> int:
         """Synchronously drain any queued deferred device persistence/broadcasts (safe on shutdown)."""
@@ -260,6 +305,7 @@ class UserDeviceSyncService(MapServiceBase):
             )
             pending[scope] = {
                 "persist_loc": merged_loc,
+                "generation": self._scoped_device_state().location_generation,
                 "needs_persist": merged_persist,
                 "force_persist": bool(force_persist or prev.get("force_persist")),
                 "is_clear": bool(is_clear),
@@ -294,7 +340,7 @@ class UserDeviceSyncService(MapServiceBase):
             except Exception as exc:
                 with self._device_io_lock():
                     self._device_io_flush_scheduled = False
-                logger.debug("Async deferred device IO flush warning: %s", exc)
+                diagnostics.logger.debug("Async deferred device IO flush warning: %s", type(exc).__name__)
 
         loop: asyncio.AbstractEventLoop | None = None
         on_running_loop = False
@@ -355,7 +401,7 @@ class UserDeviceSyncService(MapServiceBase):
             except Exception as exc:
                 with self._device_io_lock():
                     self._device_io_flush_scheduled = False
-                logger.debug("Thread deferred device IO flush warning: %s", exc)
+                diagnostics.logger.debug("Thread deferred device IO flush warning: %s", type(exc).__name__)
 
         t = threading.Thread(target=_thread_flush, name="map_device_io_flush", daemon=True)
         t.start()
@@ -365,7 +411,7 @@ class UserDeviceSyncService(MapServiceBase):
         mem = self._last_known_user_location
         if isinstance(mem, dict) and mem.get("available"):
             return mem
-        if self._last_location_revoked:
+        if self._last_location_revoked or self._scoped_device_state().cleanup_pending:
             return None
         scope = current_scope()
         hydrated = self._hydrated_location_scopes()
@@ -376,9 +422,21 @@ class UserDeviceSyncService(MapServiceBase):
         if storage is None or not callable(getattr(storage, "get_setting", None)):
             return None
         try:
+            state = self._scoped_device_state()
+            barrier = storage.get_setting(self._location_barrier_key())
+            if isinstance(barrier, Mapping):
+                state.location_reset_at = float(barrier["at"])
+                state.last_location_revoked = bool(barrier.get("revoked"))
+                state.location_grant = str(barrier.get("grant") or "")
+                state.cleanup_pending = bool(barrier.get("cleanup_pending"))
+                if state.last_location_revoked or state.cleanup_pending:
+                    return None
             saved = storage.get_setting(self._last_known_location_setting_key(), None)
+            if self._location_record_ts(saved) <= state.location_reset_at:
+                return None
         except Exception as exc:
-            logger.debug("Hydrate last_known_user_location_v1 skipped: %s", exc)
+            self._scoped_device_state().cleanup_pending = True
+            diagnostics.logger.debug("Hydrate last_known_user_location_v1 skipped: %s", type(exc).__name__)
             return None
         if not isinstance(saved, Mapping) or not saved.get("available"):
             return None
@@ -387,6 +445,7 @@ class UserDeviceSyncService(MapServiceBase):
         if lat is None or lng is None or not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
             return None
         restored = dict(saved)
+        state.location_grant = str(restored.pop("_grant", "") or "")
         restored["lat"] = round(lat, 6)
         restored["lng"] = round(lng, 6)
         self._last_known_user_location = restored
@@ -406,13 +465,16 @@ class UserDeviceSyncService(MapServiceBase):
         ctx = self._live_user_context
         if (isinstance(ctx, dict) and ctx.get("available")) or self._last_location_revoked:
             return True
-        return self._get_last_known_user_location() is not None
+        if self._get_last_known_user_location() is not None:
+            return True
+        state = self._scoped_device_state()
+        return bool(state.location_reset_at or state.cleanup_pending)
 
     @classmethod
     def _location_record_ts(cls, rec: Any) -> float:
         if not isinstance(rec, Mapping):
             return 0.0
-        for key in ("received_at", "captured_at", "observed_at"):
+        for key in ("captured_at", "observed_at", "received_at"):
             val = cls._finite_float(rec.get(key))
             if val:
                 return val
@@ -431,7 +493,7 @@ class UserDeviceSyncService(MapServiceBase):
             else:
                 return []
         except Exception as exc:
-            logger.debug("Scan of scoped last_known_user_location_v1 skipped: %s", exc)
+            diagnostics.logger.debug("Scan of scoped last_known_user_location_v1 skipped: %s", type(exc).__name__)
             return []
         out: list[tuple[str, dict[str, Any]]] = []
         for key, rec in (rows or {}).items():
@@ -461,6 +523,12 @@ class UserDeviceSyncService(MapServiceBase):
            ``(s_uid, "")`` in memory or SQLite).
         """
         uid, role_key = current_scope()
+        if self._memory_target_fn is not None:
+            target = self.memory_target(role_key or self._primary_role_id()) or {}
+            owner = target.get("user_id")
+            if owner and (not uid or uid == owner):
+                return (owner, role_key)
+            return None
         if self._scope_has_own_location_state():
             return None
         states = getattr(self, "_user_device_states", None) or {}
@@ -501,7 +569,7 @@ class UserDeviceSyncService(MapServiceBase):
                     best_uid, best_ts = s_uid, ts
             for s_uid, rec in self._stored_user_scoped_locations(target_rkey):
                 ts = self._location_record_ts(rec)
-                if s_uid not in revoked and ts > best_ts:
+                if s_uid not in revoked and not rec.get("_grant") and ts > best_ts:
                     best_uid, best_ts = s_uid, ts
             return best_uid or None
 
@@ -735,6 +803,7 @@ class UserDeviceSyncService(MapServiceBase):
         if age > max_window:
             return None
         stale_loc = dict(loc)
+        stale_loc["retained_until"] = ref_ts + max_window
         age_mins = max(1, int(round(age / 60.0)))
         age_label = cls._format_stale_age_label(age)
         label = str(stale_loc.get("display_label") or stale_loc.get("city") or "上次位置").strip()
@@ -1031,6 +1100,46 @@ class UserDeviceSyncService(MapServiceBase):
         user_id: str | None = None,
         role_id: str | None = None,
         defer_io: bool = False,
+        verified_grant: str = "",
+    ) -> dict[str, Any]:
+        """Serialize a new sample with reset, revocation and deferred persistence."""
+        with self._device_update_lock:
+            previous = self._get_last_known_user_location()
+            state = self._scoped_device_state()
+            if verified_grant and verified_grant != self.client_scope(self._scoped_role_id() or self._primary_role_id()):
+                return {"accepted": False, "reason": "authorization_changed"}
+            if isinstance(snapshot, Mapping) and snapshot.get("available"):
+                raw = snapshot.get("location")
+                if isinstance(raw, Mapping) and raw.get("available"):
+                    now = time.time()
+                    sampled = self._location_record_ts(raw) if raw.get("captured_at") is not None else (
+                        self._finite_float(snapshot.get("observed_at")) or self._location_record_ts(raw)
+                    )
+                    if (state.cleanup_pending or
+                            (state.last_location_revoked and (not verified_grant or verified_grant == state.location_grant))):
+                        return {"accepted": False, "reason": "location_revoked"}
+                    if (sampled > now + 120 or (state.location_reset_at and sampled <= state.location_reset_at)
+                            or (sampled and sampled < self._location_record_ts(previous))):
+                        return {"accepted": False, "reason": "stale_location"}
+                    if state.location_grant and state.location_grant != verified_grant and not state.last_location_revoked:
+                        if not verified_grant:
+                            return {"accepted": False, "reason": "authorization_changed"}
+                        self._wipe_user_travel_state()
+                        state.live_user_context = None
+                        state.location_generation += 1
+                        self._persisted_loc_meta_map().pop(self._last_known_location_setting_key(), None)
+                    if state.last_location_revoked:
+                        self.storage.save_setting(self._location_barrier_key(), {
+                            "at": state.location_reset_at, "revoked": False, "grant": verified_grant,
+                        })
+                    if verified_grant:
+                        state.location_grant = verified_grant
+            if verified_grant and not state.location_grant:
+                state.location_grant = verified_grant
+            return self._update_device_sample(snapshot, defer_io=defer_io)
+
+    def _update_device_sample(
+        self, snapshot: Mapping[str, Any] | None, *, defer_io: bool
     ) -> dict[str, Any]:
         """Accept owner-private phone GPS, address precision, activity, health & travel trail telemetry.
 
@@ -1048,9 +1157,7 @@ class UserDeviceSyncService(MapServiceBase):
         self._live_device_revision = int(getattr(self, "_live_device_revision", 0) or 0) + 1
         if snapshot is None:
             self._live_user_context = None
-            self._last_known_user_location = None
-            self._last_location_revoked = False
-            self._wipe_user_travel_state()
+            self._forget_location(revoke=self._last_location_revoked)
             if defer_io:
                 self._schedule_deferred_device_io(
                     persist_loc=None,
@@ -1081,11 +1188,7 @@ class UserDeviceSyncService(MapServiceBase):
             is_revoked = (not reason) or (reason in self._LOCATION_REVOKED_REASONS)
             if is_revoked:
                 self._live_user_context = None
-                self._last_known_user_location = None
-                self._last_location_revoked = True
-                self._wipe_user_travel_state()
-                # Privacy red line: ALWAYS scrub SQLite persisted location immediately on revocation!
-                self._persist_last_known_user_location(None, force=True)
+                self._forget_location(revoke=True)
             else:
                 stale_loc = self._make_stale_recent_location(self._get_last_known_user_location(), now)
                 if stale_loc is not None:
@@ -1279,7 +1382,7 @@ class UserDeviceSyncService(MapServiceBase):
                 is_incoming_stale = bool(
                     raw_loc.get("stale")
                     or incoming_freshness in ("stale_recent", "stale")
-                    or (now > (rec_at + ttl_s))
+                    or (now >= min(rec_at, cap_at) + ttl_s)
                 )
                 age_sec = max(0.0, now - cap_at)
                 age_mins = max(1, int(round(age_sec / 60.0))) if is_incoming_stale else 0
@@ -1326,7 +1429,7 @@ class UserDeviceSyncService(MapServiceBase):
                     "activity_note": str(raw_loc.get("activity_note") or "").strip(),
                     "captured_at": cap_at,
                     "received_at": rec_at,
-                    "expires_at": rec_at + ttl_s,
+                    "expires_at": min(rec_at, cap_at) + ttl_s,
                     "ttl_seconds": int(ttl_s),
                     "freshness": "stale_recent" if is_incoming_stale else "fresh",
                     "stale": is_incoming_stale,
@@ -1382,14 +1485,10 @@ class UserDeviceSyncService(MapServiceBase):
             )
             if is_loc_revoked:
                 eff_reason = loc_reason or "revoked"
-                self._last_known_user_location = None
-                self._last_location_revoked = True
-                self._wipe_user_travel_state()
+                self._forget_location(revoke=True)
                 persist_loc_target = None
-                needs_persist = True
+                needs_persist = False
                 force_persist = True
-                # Privacy red line: scrub SQLite immediately even when defer_io=True!
-                self._persist_last_known_user_location(None, force=True)
                 loc_out = {
                     "available": False,
                     "freshness": "revoked",
@@ -1582,6 +1681,10 @@ class UserDeviceSyncService(MapServiceBase):
                 self._user_travel_state = {
                     "available": True,
                     "active": t_active,
+                    "expires_at": min(
+                        self._finite_float(raw_travel.get("expires_at")) or now + self.FRESH_LOCATION_TTL_SECONDS,
+                        loc_out.get("expires_at") or now + self.FRESH_LOCATION_TTL_SECONDS,
+                    ),
                     "in_transit": t_active,
                     "current_phase": t_phase,
                     "mode": t_mode,
@@ -1690,6 +1793,18 @@ class UserDeviceSyncService(MapServiceBase):
     def _active_user_live_context(self) -> dict[str, Any] | None:
         """Return live user phone context, retaining expired GPS in ``stale_recent`` for up to 24h."""
         with self._owner_view_scope():
+            self._get_last_known_user_location()
+            state = self._scoped_device_state()
+            if state.cleanup_pending:
+                return None
+            if state.location_grant or self._memory_target_fn is not None:
+                uid, key = current_scope()
+                rid = key or self._primary_role_id()
+                target = self.memory_target(rid) or {}
+                if (not state.location_grant or uid != target.get("user_id")
+                        or "device_context.read" not in target.get("capabilities", ())
+                        or state.location_grant != self.client_scope(rid)):
+                    return None
             return self._scope_user_live_context()
 
     def _scope_user_live_context(self) -> dict[str, Any] | None:
@@ -1726,7 +1841,7 @@ class UserDeviceSyncService(MapServiceBase):
         wifi_anchor = out.get("wifi_anchor") if isinstance(out.get("wifi_anchor"), Mapping) else None
         if loc.get("available"):
             exp = float(loc.get("expires_at") or 0.0)
-            if exp > 0.0 and now > exp:
+            if exp > 0.0 and now >= exp:
                 stale_loc = self._make_stale_recent_location(loc, now, home_base=home_base, wifi_anchor=wifi_anchor)
                 loc = stale_loc if stale_loc is not None else {"available": False, "freshness": "expired", "reason": "location_expired"}
             else:
@@ -1747,7 +1862,18 @@ class UserDeviceSyncService(MapServiceBase):
             )
             if retained is not None:
                 loc = retained
+        if loc.get("available"):
+            duration = (self.STALE_TRAVEL_MAX_SECONDS if loc.get("stay_mode") == "traveling_away"
+                        else self.SOFT_STALE_LOCATION_MAX_SECONDS)
+            loc["retained_until"] = self._location_record_ts(loc) + duration
         out["location"] = loc
+        travel = out.get("travel")
+        if travel and (loc.get("stale") or now >= travel.get("expires_at", float("inf"))):
+            out["travel"] = {**travel, "active": False, "in_transit": False, "eta_minutes": None,
+                             "eta_at": None, "progress_pct": None}
+            out["hud_badges"] = self._build_user_hud_badges(
+                {}, out.get("activity") or {}, out.get("health") or {}, out.get("device") or {}, travel=None,
+            )
         if not (
             loc.get("available")
             or (out.get("activity") or {}).get("available")
@@ -1782,12 +1908,12 @@ class UserDeviceSyncService(MapServiceBase):
         for cand in candidates:
             if not cand or len(cand) > 64:
                 continue
-            try:
-                if resolve_tzinfo(cand) is not None:
-                    return cand
-            except Exception:
-                continue
-        return str(fallback_tz or "Asia/Shanghai").strip() or "Asia/Shanghai"
+            if is_valid_timezone(cand):
+                return cand
+        fb = str(fallback_tz or "").strip()
+        if is_valid_timezone(fb):
+            return fb
+        return "Asia/Shanghai"
 
     def _scope_user_home_dict(self) -> dict[str, Any]:
         home_base = self._build_home_base_dict()
@@ -1815,6 +1941,9 @@ class UserDeviceSyncService(MapServiceBase):
                 "accuracy_m": loc.get("accuracy_m"),
                 "address_precision": str(loc.get("address_precision") or "district"),
                 "source": "reality_phone_stale" if is_stale else "reality_phone",
+                "captured_at": self._location_record_ts(loc),
+                "expires_at": loc.get("expires_at"),
+                "retained_until": loc.get("retained_until"),
                 "freshness": freshness,
                 "stale": is_stale,
                 "age_minutes": loc.get("age_minutes"),
@@ -1853,20 +1982,30 @@ class UserDeviceSyncService(MapServiceBase):
             "can_confirm_returned_home": False,
         }
 
-    def confirm_user_returned_home(self, *, role_id: str | None = None, world_id: str | None = None) -> dict[str, Any]:
-        """One-click soft-landing reset: clear away-travel cached location and return presence to immutable ``home_base``."""
-        with self._owner_view_scope():
-            self._last_known_user_location = None
-            self._last_location_revoked = False
-            if isinstance(self._live_user_context, dict):
-                ctx_copy = dict(self._live_user_context)
-                ctx_copy["location"] = {"available": False, "freshness": "returned_home"}
-                self._live_user_context = ctx_copy
-            self._wipe_user_travel_state()
-            self._persist_last_known_user_location(None)
-            home_dict = self._scope_user_home_dict()
+    @role_scoped
+    def confirm_user_returned_home(
+        self, *, role_id: str | None = None, world_id: str | None = None
+    ) -> dict[str, Any]:
+        """Clear the selected private trip after verifying the current map."""
+        rid = self._scoped_role_id() or self._primary_role_id()
+        with self._device_update_lock:
+            presence = self.storage.get_presence(rid)
+            if not presence or (world_id and world_id != presence.world_id):
+                raise ValueError("地图目标已变更，请刷新后再确认。")
+            world = self.storage.get_world(presence.world_id)
+            place = self.storage.get_place(presence.world_id, presence.current_place_id)
+            if not world or not place or world.role_id != rid:
+                raise ValueError("当前位置不可用，请刷新地图。")
+            owner = self._resolve_owner_view_scope()
+            if not owner and self._memory_target_fn is not None:
+                raise ValueError("无法确认本次定位的归属，请刷新授权。")
+            owner = owner or current_scope()
+            # Inherited locations belong to the shared phone. Hide them only for this role.
+            with bind_scope(owner[0], current_scope()[1]):
+                self._get_last_known_user_location()
+                self._forget_location(revoke=self._last_location_revoked)
+                home_dict = self._scope_user_home_dict()
 
-        _, world, presence, place = self.resolve_active_context(role_id=role_id, world_id=world_id)
         snap = self._build_snapshot_sync(world=world, presence=presence, place=place, scope_kind="private")
         self._schedule_broadcast(
             "user_device_update",
@@ -1907,7 +2046,7 @@ class UserDeviceSyncService(MapServiceBase):
             try:
                 raw = self._call_with_optional_role_id(self._live_mood_fn, rid)
             except Exception as exc:
-                logger.debug("Live mood hook failed: %s", exc)
+                diagnostics.logger.debug("Live mood hook failed: %s", type(exc).__name__)
         if not isinstance(raw, Mapping) and callable(self._role_profile_fn):
             try:
                 prof = self._call_with_optional_role_id(self._role_profile_fn, rid)

@@ -481,15 +481,26 @@ test("(f) Mobile GPU budget, custom sphere segment halving, CSS zero-blur on mob
   const uploaded = [];
   const stubGl = {
     VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
-    ARRAY_BUFFER: 5, ELEMENT_ARRAY_BUFFER: 6, STATIC_DRAW: 7,
+    ARRAY_BUFFER: 5, ELEMENT_ARRAY_BUFFER: 6, STATIC_DRAW: 7, FLOAT: 5126,
+    BLEND: 3042, DEPTH_TEST: 2929, CULL_FACE: 2884, TRIANGLES: 4, UNSIGNED_SHORT: 5123,
+    ONE: 1, ONE_MINUS_SRC_ALPHA: 771,
     createShader: () => ({}), shaderSource() {}, compileShader() {}, getShaderParameter: () => true, deleteShader() {},
     createProgram: () => ({}), attachShader() {}, linkProgram() {}, getProgramParameter: () => true, deleteProgram() {},
     createBuffer: () => ({}), bindBuffer() {},
     bufferData(target, data) { if (target === 6) uploaded.push(data.length); },
     getAttribLocation: () => 0, getUniformLocation: () => ({}),
+    useProgram() {}, uniformMatrix4fv() {}, uniform4fv() {}, uniform3f() {}, uniform1f() {},
+    bindVertexArray() {}, enableVertexAttribArray() {}, disableVertexAttribArray() {}, vertexAttribPointer() {},
+    enable() {}, disable() {}, blendFuncSeparate() {}, drawElements() {},
   };
-  atmoMod.createGlobeAtmosphereLayer("atmo_mob", { latBands: 48, lonBands: 96 }).onAdd({}, stubGl);
-  termMod.createSphericalTerminatorLayer("term_mob", { latBands: 32, lonBands: 64 }).onAdd({}, stubGl);
+  const mobAtmo = atmoMod.createGlobeAtmosphereLayer("atmo_mob", { latBands: 48, lonBands: 96 });
+  const mobTerm = termMod.createSphericalTerminatorLayer("term_mob", { latBands: 32, lonBands: 64 });
+  mobAtmo.onAdd({ getZoom: () => 2, triggerRepaint() {} }, stubGl);
+  mobTerm.onAdd({ getZoom: () => 2, triggerRepaint() {} }, stubGl);
+  assert.equal(uploaded.length, 0, "Fallback sphere meshes must upload lazily, not eagerly in onAdd");
+  const singularArgs = { defaultProjectionData: { mainMatrix: new Float32Array(16), clippingPlane: new Float32Array([0, 0, 1, -0.35]), projectionTransition: 1.0 } };
+  mobAtmo.render(stubGl, singularArgs);
+  mobTerm.render(stubGl, singularArgs);
   assert.equal(uploaded[0], 48 * 96 * 6);
   assert.equal(uploaded[1], 32 * 64 * 6);
 

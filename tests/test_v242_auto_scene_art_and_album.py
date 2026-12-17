@@ -298,6 +298,53 @@ class TestV242AutoSceneArtAndAlbum(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(calls), 3)
 
     # ------------------------------------------------------------ 3. Cooldown & Daily Cap
+    async def test_photo_reservations_survive_late_rollback_and_cached_unpin(self) -> None:
+        from core.photo_autonomy import AutonomousPhotoBudgetLedger
+
+        storage = self.service.storage
+        ledger = AutonomousPhotoBudgetLedger(storage)
+        rid, world, _, place = self.service.resolve_active_context()
+        start = 1767261600.0
+        for kind in ("scene", "moment"):
+            options = dict(cooldown_minutes=10, daily_limit=3)
+            attempts = await asyncio.gather(*(
+                asyncio.to_thread(storage.reserve_photo, kind, rid, now_ts=start, **options) for _ in range(8)
+            ))
+            accepted = [result for result in attempts if result[0]]
+            assert len(accepted) == 1
+            newer = storage.reserve_photo(kind, rid, now_ts=start + 900, **options)
+            assert newer[0]
+            storage.settle_photo(kind, rid, newer[3], submitted=True)
+            for reservation in (accepted[0][3], accepted[0][3], newer[3]):
+                storage.settle_photo(kind, rid, reservation, submitted=False)
+            status = storage.photo_budget_status(kind, rid, now_ts=start+901, **options)
+            assert status["daily_count"] == 1 and status["last_triggered_ts"] == start + 900
+            assert storage.photo_budget_status(kind, rid, now_ts=start+86400, **options)["daily_count"] == 0
+
+        calls = []
+        async def draw(*args, **kwargs):
+            calls.append("draw")
+            return _make_png((120, 40, 90)), "fixture"
+
+        self.service.attach_hooks(memory_capsule_emitter=lambda **kw: calls.append("memory") or {})
+        self.service.config["autonomous_photo_share_mode"] = "pin_only"
+        self.service.config["scene_auto_generate"] = True
+        self.art_bridge._invoke_image_backend = draw
+        image = await self.art_bridge.generate_scene_art(
+            role_id=rid, trigger_source="auto:autonomous_photo_pin_only", force=True,
+        )
+        assert image["pinned"] and not image["companion_album_recorded"]
+        assert not image["private_chat_requested"] and calls == ["draw"]
+        pin_id = image["pin"]["pin_id"]
+        cached = await self.art_bridge.maybe_auto_generate_scene_art(role_id=rid, reason="autonomous_photo_pin_only")
+        assert cached["pinned"] and cached["pin_id"] == pin_id and not cached["triggered"]
+        self.service.delete_photo_pin(pin_id, role_id=rid, world_id=world.world_id)
+        after = await self.art_bridge.maybe_auto_generate_scene_art(role_id=rid, reason="autonomous_photo_pin_only")
+        assert after["cached"] and after["pin_removed"] and not after["pinned"]
+        assert not storage.list_photo_pins(world.world_id, place_id=place.place_id)
+        assert calls == ["draw"]
+        assert ledger.get_status(rid, now_ts=start+901)["daily_count"] == 1
+
     async def test_cooldown_and_daily_limit_enforcement_and_next_day_reset(self) -> None:
         await self.service.update_settings(
             {

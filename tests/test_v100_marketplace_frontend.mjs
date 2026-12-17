@@ -654,8 +654,16 @@ test("[Area 8] Unified ?v=<version>, z-index ladder, 0 WebGL blur, 4-axis Cottag
   for (const axis of ['data-radius="sharp"', 'data-density="compact"', 'data-type-scale="l"', 'data-type-scale="xl"', 'data-motion="off"']) {
     assert.ok(tokensCss.includes(axis), `tokens.css missing 4-axis selector ${axis}`);
   }
-  assert.ok(tokensCss.includes(':root[data-embed="android"][data-embed-theme="dark"]') && tokensCss.includes("#0c1613"));
-  assert.ok(tokensCss.includes(':root[data-embed="android"][data-embed-theme="light"]') && tokensCss.includes("#f6f8f5"));
+  assert.ok(
+    (tokensCss.includes(':root[data-embed="android"][data-embed-theme="dark"]') ||
+      tokensCss.includes(':root:where([data-embed="android"][data-embed-theme="dark"])')) &&
+    tokensCss.includes("#0c1613")
+  );
+  assert.ok(
+    (tokensCss.includes(':root[data-embed="android"][data-embed-theme="light"]') ||
+      tokensCss.includes(':root:where([data-embed="android"][data-embed-theme="light"])')) &&
+    tokensCss.includes("#f6f8f5")
+  );
 
   // 8c. Zero WebGL backdrop-filter: blur on all 5 fixed rules
   const layoutCss = readPage("styles/layout.css");

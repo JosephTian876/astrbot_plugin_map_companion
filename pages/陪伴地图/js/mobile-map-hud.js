@@ -3,7 +3,7 @@
  * (mobile-map-hud.js)
  * ----------------------------------------------------------------------------
  * 职责单一、低耦合、100% 沙盒 iframe 安全、0 裸本地存储、桌面端 0 像素影响：
- * 1. 顶部单行可横滑底图模式胶囊条 (`#mc-m-mode-bar`)：
+ * 1. 顶部单行自适应底图模式胶囊条 (`#mc-m-mode-bar`)：
  *    [3D建筑 | 卫星地球 | 实景夜景 | 矢量手绘 | 全球] + 原地平滑展开搜索钮 (`🔍`) + 菜单钮 (`☰`)。
  * 2. 右侧拇指顺手 4 组竖排浮钮轨 (`#mc-mobile-map-rail`，0 backdrop-filter)：
  *    - 组 1：定位TA / 我的位置（单击定位自己 · 双击或长按双城全景）/ 进屋
@@ -14,15 +14,17 @@
  * 4. 底部比例尺 + 离线重连轻胶囊宿主页 + 智能指南针 (`|bearing| > 1.5°` 浮现)。
  */
 
+import { watchMobileMapLayout } from "./mobile-map-layout.js";
+import { roleMonogram } from "./avatar-state.js";
 import { mcIcon } from "./mc-icons.js";
 import { resolveSafeAvatarSrc } from "./api-client.js";
 
 export const MOBILE_MODE_ITEMS = Object.freeze([
-  Object.freeze({ id: "vector3d", label: "3D建筑", title: "3D 立体城市建筑地球" }),
-  Object.freeze({ id: "satellite", label: "卫星地球", title: "高清蓝宝石真实卫星地球" }),
-  Object.freeze({ id: "night", label: "实景夜景", title: "NASA 黑大理石实景夜景地球" }),
-  Object.freeze({ id: "custom", label: "矢量手绘", title: "手绘插画矢量地图" }),
-  Object.freeze({ id: "globe", label: "全球", title: "太空俯瞰 3D 地球与双城金色弧线" }),
+  Object.freeze({ id: "vector3d", label: "3D建筑", short: "建筑", icon: "building", title: "3D 立体城市建筑地球" }),
+  Object.freeze({ id: "satellite", label: "卫星地球", short: "卫星", icon: "satellite", title: "高清蓝宝石真实卫星地球" }),
+  Object.freeze({ id: "night", label: "实景夜景", short: "夜景", icon: "moon", title: "NASA 黑大理石实景夜景地球" }),
+  Object.freeze({ id: "custom", label: "矢量手绘", short: "手绘", icon: "leaf", title: "手绘插画矢量地图" }),
+  Object.freeze({ id: "globe", label: "全球", short: "全球", icon: "globe", title: "太空俯瞰 3D 地球与双城金色弧线" }),
 ]);
 
 const INTERACTIVE_EXCLUDE_SEL =
@@ -74,37 +76,55 @@ export function mountMobileMapHud(
     const flag = Boolean(next);
     if (hudHidden === flag) return;
     hudHidden = flag;
+    if (flag && searchOpen) setSearchOpen(false);
+    for (const id of ["mc-m-mode-bar", "mc-mobile-map-rail", "mc-mobile-bottom-chrome", "btn-m-quick-map"]) {
+      const el = doc.getElementById(id);
+      if (!el) continue;
+      if (flag && el.contains?.(doc.activeElement)) doc.activeElement?.blur?.();
+      el.inert = flag || (id === "mc-mobile-bottom-chrome" && el.classList.contains("is-sheet-raised"));
+    }
     viewMap.classList.toggle("is-m-hud-hidden", flag);
     const mainSheet = doc.getElementById("mobile-sheet");
     if (mainSheet) {
-      mainSheet.classList.toggle("is-immersive-hidden", flag && (mainSheet.dataset.snap || "peek") === "peek");
+      const hide = flag && (mainSheet.dataset.snap || "peek") === "peek";
+      if (hide && mainSheet.contains?.(doc.activeElement)) doc.activeElement?.blur?.();
+      mainSheet.classList.toggle("is-immersive-hidden", hide);
+      mainSheet.inert = hide || mainSheet.classList.contains("is-hidden") || mainSheet.classList.contains("is-obscured");
     }
   };
 
-  const setSearchOpen = (open) => {
-    const hasGeSearch = Boolean(doc.getElementById("ge-search-shell"));
-    if (open && !hasGeSearch) {
-      doc.getElementById("btn-open-global-search")?.click();
-      return false;
-    }
-    const next = Boolean(open && hasGeSearch);
-    searchOpen = next;
-    if (next) setHudHidden(false);
-    viewMap.classList.toggle("is-m-search-open", next);
+  let searchInput = null;
+  const setSearchOpen = (open, { restore = true } = {}) => {
+    if (!open && !searchOpen) return false;
     const bar = doc.getElementById("mc-m-mode-bar");
-    if (bar) bar.setAttribute("aria-hidden", String(next));
-    const searchBtn = doc.getElementById("btn-m-mode-search");
-    if (searchBtn) searchBtn.setAttribute("aria-expanded", String(next));
-    ensureSearchCloseBtn();
-    const input = doc.getElementById("ge-search-input");
-    const dropdown = doc.getElementById("ge-search-dropdown");
-    if (next) {
-      setTimeout(() => { try { input?.focus?.(); } catch (_) {} }, 60);
+    const trigger = doc.getElementById("btn-m-mode-search");
+    const shell = doc.getElementById("ge-search-shell");
+    const previous = searchInput;
+    if (open) {
+      setHudHidden(false);
+      ensureSearchCloseBtn();
+      const state = ctrl.getState?.();
+      const world = doc.getElementById("map-layer-world");
+      const input = doc.getElementById("ge-search-input");
+      if (state?.mapSubView !== "custom" && world?.classList.contains("is-active") && shell?.contains(input)) {
+        viewMap.classList.add("is-m-search-open");
+        if (input.getClientRects().length && !input.disabled) {
+          input.focus({ preventScroll: true });
+          if (doc.activeElement === input) searchInput = input;
+        }
+      }
     } else {
-      try { input?.blur?.(); } catch (_) {}
-      if (dropdown) dropdown.hidden = true;
+      searchInput = null;
+      ctrl.app?.mapEngine?.geHud?.cancelSearch?.();
+      previous?.blur?.();
     }
-    return next;
+    searchOpen = Boolean(searchInput);
+    viewMap.classList.toggle("is-m-search-open", searchOpen);
+    if (bar) bar.inert = searchOpen || hudHidden;
+    trigger?.setAttribute("aria-expanded", String(searchOpen));
+    if (open && !searchOpen) doc.getElementById("btn-open-global-search")?.click();
+    else if (!open && restore && !hudHidden) trigger?.focus?.({ preventScroll: true });
+    return searchOpen;
   };
 
   const ensureSearchCloseBtn = () => {
@@ -125,7 +145,7 @@ export function mountMobileMapHud(
     searchBar.appendChild(closeBtn);
   };
 
-  // 1. 顶部单行可横滑底图模式胶囊条 + 🔍 + ☰
+  // 1. 顶部单行自适应底图模式胶囊条 + 🔍 + ☰
   if (!doc.getElementById("mc-m-mode-bar")) {
     const bar = doc.createElement("div");
     bar.id = "mc-m-mode-bar";
@@ -136,7 +156,9 @@ export function mountMobileMapHud(
       <div class="mc-m-mode-pills" id="mc-m-mode-pills" role="tablist" aria-label="地球模式切换">
         ${MOBILE_MODE_ITEMS.map(
           (item) =>
-            `<button type="button" class="mc-m-mode-pill" id="btn-m-mode-${item.id}" data-m-mode="${item.id}" role="tab" aria-selected="false" title="${item.title}">${item.label}</button>`
+            `<button type="button" class="mc-m-mode-pill" id="btn-m-mode-${item.id}" data-m-mode="${item.id}" role="tab" aria-selected="false" aria-label="${item.label}" title="${item.title}">
+              <span class="mc-mode-full">${item.label}</span><span class="mc-mode-short">${item.short}</span>${mcIcon(item.icon)}
+            </button>`
         ).join("")}
       </div>
       <div class="mc-m-mode-actions">
@@ -144,7 +166,15 @@ export function mountMobileMapHud(
         <button type="button" class="mc-m-mode-ico-btn mc-embed-menu-btn" id="btn-embed-search-menu" aria-label="更多菜单" title="手账、工坊、设置与离线包">${mcIcon("menu")}</button>
       </div>
     `;
-    bar.querySelectorAll("[data-m-mode]").forEach((btn) => {
+    const modes = Array.from(bar.querySelectorAll("[data-m-mode]"));
+    modes.forEach((btn, index) => {
+      btn.addEventListener("keydown", ev => {
+        const next = { Home: 0, End: modes.length - 1, ArrowLeft: index - 1, ArrowRight: index + 1 }[ev.key];
+        if (!Number.isInteger(next) || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        modes[(next + modes.length) % modes.length].focus();
+      });
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         const mode = btn.getAttribute("data-m-mode");
@@ -178,6 +208,17 @@ export function mountMobileMapHud(
   }
 
   // 2. 右侧拇指顺手分组浮钮轨 (0 backdrop-filter)
+  if (!doc.getElementById("btn-m-quick-map")) {
+    const quick = doc.createElement("button");
+    quick.id = "btn-m-quick-map";
+    quick.type = "button";
+    quick.className = "mc-btn";
+    quick.setAttribute("aria-haspopup", "dialog");
+    quick.setAttribute("aria-label", "地图工具与设置");
+    quick.textContent = "工具";
+    quick.addEventListener("click", () => ctrl.openSheet?.("quick-map"));
+    viewMap.appendChild(quick);
+  }
   let rail = doc.getElementById("mc-mobile-map-rail");
   if (!rail || !rail.querySelector?.("#btn-m-rail-tools")) {
     if (!rail) {
@@ -307,9 +348,9 @@ export function mountMobileMapHud(
     bar.className = "mc-m-bottom-chrome";
     bar.innerHTML = `
       <div class="mc-m-bottom-left" id="mc-mobile-bottom-left">
-        <div class="mc-m-scale-pill" id="mc-mobile-scale-pill" aria-label="地图比例尺">
+        <div class="mc-m-scale-pill" id="mc-mobile-scale-pill" aria-label="地图比例尺" hidden>
           <span class="mc-m-scale-line" id="mc-m-scale-line"></span>
-          <span id="mc-m-scale-label">500 米</span>
+          <span id="mc-m-scale-label"></span>
         </div>
       </div>
       <button type="button" class="mc-m-compass-btn" id="mc-mobile-compass" title="点击回正北方" aria-label="回正北方" hidden>
@@ -465,6 +506,8 @@ export function mountMobileMapHud(
     const snap = state?.scene_snapshot;
     const roleName = String(snap?.role_name || state?.world?.role_name || "伴").trim();
     const src = resolveSafeAvatarSrc(state, snap, ctrl.app?.apiClient);
+    const mono = roleMonogram(roleName);
+    orb.dataset.avatarMono = mono;
     if (src) {
       if (orb.dataset.avatarSrc !== src) {
         orb.dataset.avatarSrc = src;
@@ -473,20 +516,29 @@ export function mountMobileMapHud(
         img.src = src;
         img.alt = "";
         img.decoding = "async";
+        img.addEventListener("error", () => {
+          if (img.parentNode !== orb || orb.dataset.avatarSrc !== src) return;
+          delete orb.dataset.avatarSrc;
+          orb.textContent = orb.dataset.avatarMono;
+        }, { once: true });
         orb.appendChild(img);
       }
-    } else if (orb.dataset.avatarSrc || !orb.textContent) {
+    } else if (orb.dataset.avatarSrc || orb.textContent !== mono) {
       delete orb.dataset.avatarSrc;
-      orb.textContent = roleName.slice(0, 1) || "伴";
+      orb.textContent = mono;
     }
   };
 
   const syncChrome = (state = {}) => {
+    if (searchOpen && (state?.mapSubView === "custom" || state?.activeView !== "map" || !searchInput?.isConnected)) {
+      setSearchOpen(false, { restore: state?.activeView === "map" });
+    }
     const activeId = resolveActiveModePillId(state, ctrl.app?.mapEngine);
     doc.querySelectorAll("#mc-m-mode-pills [data-m-mode]").forEach((btn) => {
       const active = btn.getAttribute("data-m-mode") === activeId;
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-selected", String(active));
+      btn.tabIndex = active ? 0 : -1;
     });
 
     const isGroup = state?.scope === "group";
@@ -515,6 +567,13 @@ export function mountMobileMapHud(
     ensureSearchCloseBtn();
   };
 
+  const onSearchDetach = ev => {
+    if (ev.target?.contains?.(searchInput)) setSearchOpen(false, { restore: false });
+  };
+  viewMap.addEventListener("mc-search-detach", onSearchDetach);
+  _cleanups.push(() => viewMap.removeEventListener("mc-search-detach", onSearchDetach));
+  _cleanups.push(watchMobileMapLayout(doc, win, () => ctrl.app?.mapEngine?.refreshMarkerVisibility?.()));
+
   const destroy = () => {
     if (userLocLongTimer !== null) {
       clearTimeout(userLocLongTimer);
@@ -530,7 +589,7 @@ export function mountMobileMapHud(
     get isSearchOpen() { return searchOpen; },
     get isHudHidden() { return hudHidden; },
     openSearch: () => setSearchOpen(true),
-    closeSearch: () => setSearchOpen(false),
+    closeSearch: opts => setSearchOpen(false, opts),
     setHudHidden,
     syncTiltButton,
     syncChrome,

@@ -1327,7 +1327,8 @@
 
 .mc-ws-slot-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
+  overflow-wrap: anywhere;
   gap: 12px;
 }
 
@@ -1340,6 +1341,12 @@
   border: 1px solid var(--mc-line-firm);
   background: var(--mc-surface);
   box-shadow: var(--mc-shadow-sm);
+}
+
+.mc-ws-more {
+  grid-column: 1 / -1;
+  min-height: 44px;
+  white-space: normal;
 }
 
 .mc-ws-slot-card.is-auto {
@@ -1623,7 +1630,7 @@
 /* 360px 移动端 + 角色立绘并排验收弹窗 */
 .mc-preview-gate-grid {
   display: grid;
-  grid-template-columns: 360px 1fr;
+  grid-template-columns: minmax(0, 360px) minmax(0, 1fr);
   gap: 16px;
   align-items: start;
 }
@@ -1651,7 +1658,8 @@
 }
 
 .mc-phone-stage {
-  height: 360px;
+  aspect-ratio: 1;
+  width: 100%;
   position: relative;
   overflow: hidden;
 }
@@ -1938,7 +1946,7 @@ body.mc-replay-active #ge-knowledge-card {
   }
 
   .mc-preview-gate-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .mc-toast-stack {
@@ -2093,3 +2101,20 @@ body.mc-replay-active #ge-knowledge-card {
     animation: none !important;
   }
 }
+
+.mc-settings-notice {
+  color: var(--mc-text);
+  padding: 8px 16px;
+  background: var(--mc-surface-soft);
+  border-bottom: 1px solid var(--mc-line);
+  max-height: 22dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.mc-settings-notice:empty { display: none; }
+#settings-home-confirm { min-height: 44px; white-space: normal; }
+
+#modal-preview-gate .mc-modal-body > * { flex: none; }
+#modal-preview-gate .mc-phone-bar { height: auto; min-height: 36px; flex-wrap: wrap; overflow-wrap: anywhere; }
+body:has(#modal-preview-gate.is-open) .mc-toast-stack { visibility: hidden; }
+#preview-gate-portrait-slot { min-height: 220px; height: auto; overflow-wrap: anywhere; }

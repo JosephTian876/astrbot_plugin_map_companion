@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 from typing import Any
 
 from .http_core import (
@@ -22,11 +21,9 @@ from .http_core import (
     RouterContext,
     binary,
     body_call,
-    cached_binary,
     empty,
     err,
     file_result,
-    json_error_bytes,
     json_result,
     ok,
     route_handler,
@@ -98,6 +95,11 @@ async def h_vision_snapshot(ctx: RouterContext, req: NeutralRequest) -> HttpResu
                 payload = {**meta, "raw_bytes": upload.data if upload.found else None}
         else:
             payload = await req.json()
+        if req.qs("scope", "private") != "private":
+            return err("实时画面仅限私人窗口。", 403)
+        for key in ("role_id", "world_id", "layout_rev"):
+            if req.q(key) is not None:
+                payload.setdefault(key, req.q(key))
         return ok(await asyncio.to_thread(ctx.service.put_vision_snapshot, payload))
     except ValueError as exc:
         return err(str(exc), 400)
@@ -138,9 +140,12 @@ async def h_indoor_proposals_list(ctx: RouterContext, req: NeutralRequest) -> Ht
         return ok(
             await asyncio.to_thread(
                 ctx.service.list_room_proposals,
+                scope=req.qs("scope", "private"),
                 space_id=req.q("space_id") or None,
                 status=req.q("status") or "pending",
                 role_id=req.q("role_id") or None,
+                world_id=req.q("world_id") or None,
+                proposal_id=req.q("proposal_id") or "",
             )
         )
     except Exception as exc:
@@ -149,7 +154,15 @@ async def h_indoor_proposals_list(ctx: RouterContext, req: NeutralRequest) -> Ht
 
 async def _decide(ctx: RouterContext, proposal_id: str, payload: dict[str, Any]) -> HttpResult:
     decision = str(payload.get("decision") or payload.get("action") or "").strip()
-    return ok(await ctx.service.decide_room_proposal(proposal_id, decision, role_id=payload.get("role_id") or None))
+    if payload.get("proposal_id") and proposal_id != payload["proposal_id"]:
+        return err("提案编号不一致。", 400)
+    if payload.get("scope_kind") not in (None, "private"):
+        return err("仅私人窗口可以操作装修提案。", 403)
+    return ok(await ctx.service.decide_room_proposal(
+        proposal_id, decision, role_id=payload.get("role_id"), world_id=payload.get("world_id"),
+        place_id=payload.get("place_id"), space_id=payload.get("space_id"),
+        base_rev=payload.get("base_rev"), scope=payload.get("scope") or "private",
+    ))
 
 
 @route_handler("indoor_proposal_decide")
@@ -157,6 +170,8 @@ async def h_indoor_proposal_decide(ctx: RouterContext, req: NeutralRequest) -> H
     try:
         proposal_id = req.param("proposal_id")
         payload = await req.json()
+        if req.qs("scope", "private") != "private":
+            return err("仅私人窗口可以操作装修提案。", 403)
         return await _decide(ctx, proposal_id, payload)
     except ValueError as exc:
         return err(str(exc), 400)
@@ -169,6 +184,8 @@ async def h_indoor_proposal_decide_post(ctx: RouterContext, req: NeutralRequest)
     try:
         payload = await req.json()
         proposal_id = str(payload.get("proposal_id") or "").strip()
+        if req.qs("scope", "private") != "private":
+            return err("仅私人窗口可以操作装修提案。", 403)
         return await _decide(ctx, proposal_id, payload)
     except ValueError as exc:
         return err(str(exc), 400)
@@ -185,11 +202,14 @@ def _limit(req: NeutralRequest, default: int) -> int:
 
 @route_handler("indoor_history_list")
 async def h_indoor_history_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可以查看装修历史。", 403)
     limit = _limit(req, 20)
     try:
         return ok(
             await asyncio.to_thread(
                 ctx.service.list_room_history,
+                world_id=req.q("world_id") or None,
                 space_id=req.q("space_id") or None,
                 role_id=req.q("role_id") or None,
                 limit=limit,
@@ -204,9 +224,15 @@ async def h_indoor_history_restore(ctx: RouterContext, req: NeutralRequest) -> H
     try:
         rev = int(req.param("rev"))
         payload = await req.json()
+        if req.qs("scope", "private") != "private" or payload.get("scope", "private") != "private":
+            return err("仅私人窗口可以恢复装修历史。", 403)
+        if "rev" in payload and payload["rev"] != rev:
+            return err("目标布局版本不一致。", 400)
         return ok(
             await ctx.service.restore_room_history(
                 rev,
+                world_id=payload.get("world_id") or req.q("world_id") or None,
+                revision_id=payload.get("revision_id", payload.get("rev_id")), base_rev=payload.get("base_rev"),
                 space_id=payload.get("space_id") or req.q("space_id") or None,
                 role_id=payload.get("role_id") or req.q("role_id") or None,
             )
@@ -221,10 +247,14 @@ async def h_indoor_history_restore(ctx: RouterContext, req: NeutralRequest) -> H
 async def h_indoor_history_restore_post(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
+        if req.qs("scope", "private") != "private" or payload.get("scope", "private") != "private":
+            return err("仅私人窗口可以恢复装修历史。", 403)
         rev = int(payload.get("rev", payload.get("layout_rev", 0)))
         return ok(
             await ctx.service.restore_room_history(
                 rev,
+                world_id=payload.get("world_id") or req.q("world_id") or None,
+                revision_id=payload.get("revision_id", payload.get("rev_id")), base_rev=payload.get("base_rev"),
                 space_id=payload.get("space_id") or None,
                 role_id=payload.get("role_id") or None,
             )
@@ -237,10 +267,16 @@ async def h_indoor_history_restore_post(ctx: RouterContext, req: NeutralRequest)
 
 @route_handler("indoor_blueprint_export")
 async def h_indoor_blueprint_export(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if req.qs("scope", "private") != "private":
+        return err("仅私人窗口可以导出户型。", 403)
     try:
         return ok(
             await asyncio.to_thread(
                 ctx.service.export_room_blueprint,
+                world_id=req.q("world_id") or None,
+                base_rev=int(req.q("base_rev")) if req.q("base_rev") is not None else None,
+                room_ids=req.q_ids("room_ids") or req.q_ids("room_id"),
+                entire_space=req.q_flag("entire_space"), include_names=req.q_flag("include_names"),
                 space_id=req.q("space_id") or None,
                 role_id=req.q("role_id") or None,
             )
@@ -264,7 +300,8 @@ route_handler("companion_room_hint")(
 async def h_offline_packs_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         return ok(
-            ctx.service.get_offline_packs_status(
+            await asyncio.to_thread(
+                ctx.service.get_offline_packs_status,
                 role_id=req.q("role_id") or None,
                 world_id=req.q("world_id") or None,
             )
@@ -283,7 +320,7 @@ async def h_offline_cities_search(ctx: RouterContext, req: NeutralRequest) -> Ht
         role_id = req.q("role_id") or None
         world_id = req.q("world_id") or None
     svc = ctx.service
-    world_cities = svc._collect_active_world_cities(role_id=role_id, world_id=world_id)
+    world_cities = await asyncio.to_thread(svc._collect_active_world_cities, role_id=role_id, world_id=world_id)
     cities = await svc.offline_packs.search_cities_async(query, geo_gateway=svc.geo_gateway, world_cities=world_cities)
     return ok({"cities": cities})
 
@@ -292,6 +329,10 @@ async def h_offline_cities_search(ctx: RouterContext, req: NeutralRequest) -> Ht
 async def h_offline_packs_download(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
+        allow_routes = payload.get("include_cached_routes") is True
+        scope = str(payload.get("scope") or "private").strip().lower()
+        if allow_routes and (scope != "private" or not payload.get("role_id") or not payload.get("world_id")):
+            raise ValueError("附带路线前请在私有地图中选定角色和世界。")
         return ok(ctx.service.offline_packs.start_download(payload))
     except PermissionError as exc:
         return err(str(exc), 403)
@@ -299,6 +340,23 @@ async def h_offline_packs_download(ctx: RouterContext, req: NeutralRequest) -> H
         return err(str(exc), 400)
     except Exception as exc:
         return err(f"启动离线包下载失败：{exc}", 500)
+
+
+@route_handler("offline_packs_copy_without_routes")
+async def h_offline_packs_copy_without_routes(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    try:
+        payload = await req.json()
+        return ok(await asyncio.to_thread(
+            ctx.service.offline_packs.copy_without_routes,
+            str(payload.get("pack_id") or "").strip(),
+            str(payload.get("content_version") or "").strip(),
+        ))
+    except FileNotFoundError:
+        return err("原地图包或目录已变更，请刷新后重试。", 409, strict=True)
+    except ValueError as exc:
+        return err(str(exc), 400)
+    except Exception:
+        return err("无法生成无路线副本，请检查原地图及存储空间。原件已保留。", 500)
 
 
 @route_handler("offline_packs_cancel")
@@ -323,7 +381,7 @@ async def h_offline_packs_mount(ctx: RouterContext, req: NeutralRequest) -> Http
                 return err("安全限制：仅允许从本机回环地址挂载服务器本地离线地图文件。", 403)
         payload = await req.json()
         file_path = str(payload.get("path") or payload.get("file_path") or "").strip()
-        return ok(ctx.service.offline_packs.mount_local_pack(file_path, name=payload.get("name")))
+        return ok(await asyncio.to_thread(ctx.service.offline_packs.mount_local_pack, file_path, name=payload.get("name")))
     except FileNotFoundError as exc:
         return err(str(exc), 404)
     except ValueError as exc:
@@ -346,7 +404,7 @@ async def h_offline_packs_delete(ctx: RouterContext, req: NeutralRequest) -> Htt
             if not pack_id:
                 payload = await req.json()
                 pack_id = str(payload.get("pack_id") or "").strip()
-        return ok(ctx.service.offline_packs.delete_or_unmount_pack(pack_id))
+        return ok(await asyncio.to_thread(ctx.service.offline_packs.delete_or_unmount_pack, pack_id))
     except FileNotFoundError as exc:
         return err(str(exc), 404)
     except PermissionError as exc:
@@ -364,7 +422,7 @@ async def h_offline_settings(ctx: RouterContext, req: NeutralRequest) -> HttpRes
             if not is_strict_loopback_request(req.remote, req.host, req.headers):
                 return err("安全限制：仅允许从本机回环地址修改离线地图目录设置。", 403)
         payload = await req.json()
-        return ok(ctx.service.offline_packs.update_settings(payload))
+        return ok(await asyncio.to_thread(ctx.service.offline_packs.update_settings, payload))
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception as exc:
@@ -388,7 +446,9 @@ async def h_offline_style(ctx: RouterContext, req: NeutralRequest) -> HttpResult
     else:
         bridge = (req.q("bridge") or "") in TRUTHY
         tile_base = "mcbridge://" if bridge else standalone_tile_base(req)
-    return json_result(ctx.service.offline_packs.build_offline_maplibre_style(theme_id=theme, tile_base_url=tile_base))
+    return json_result(await asyncio.to_thread(
+        ctx.service.offline_packs.build_offline_maplibre_style, theme_id=theme, tile_base_url=tile_base,
+    ))
 
 
 def _tile_xyz(req: NeutralRequest) -> tuple[int, int, int]:
@@ -403,15 +463,17 @@ async def h_offline_tile(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     except ValueError:
         return err("Invalid tile coordinates", 400)
     try:
-        payload, content_type, is_gzip = ctx.service.offline_packs.get_tile(pack_id, z, x, y)
-        headers = {"Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff"}
+        payload, content_type, is_gzip = await asyncio.to_thread(ctx.service.offline_packs.get_tile, pack_id, z, x, y, req.q("v") or "")
+        versioned = req.q("v")
+        policy = "private, max-age=604800" if versioned else "private, no-cache"
+        headers = {"Cache-Control": policy, "X-Content-Type-Options": "nosniff"}
         if is_gzip:
             headers["Content-Encoding"] = "gzip"
         return binary(payload, content_type, headers=headers)
     except FileNotFoundError:
         if req.is_dashboard:
-            return binary(b"", "application/x-protobuf", 204)
-        return empty(204, headers={"Cache-Control": "public, max-age=3600"})
+            return binary(b"", "application/x-protobuf", 204, headers={"Cache-Control": "no-store"})
+        return empty(204, headers={"Cache-Control": "no-store"})
     except Exception as exc:
         return err(f"Offline tile read failed: {exc}", 500)
 
@@ -424,7 +486,7 @@ async def h_offline_tile_b64(ctx: RouterContext, req: NeutralRequest) -> HttpRes
     except ValueError:
         return err("Invalid tile coordinates", 400)
     try:
-        payload, content_type, is_gzip = ctx.service.offline_packs.get_tile(pack_id, z, x, y)
+        payload, content_type, is_gzip = await asyncio.to_thread(ctx.service.offline_packs.get_tile, pack_id, z, x, y, req.q("v") or "")
         return ok(
             {
                 "content_type": content_type,
@@ -445,17 +507,17 @@ async def h_offline_dem_tile(ctx: RouterContext, req: NeutralRequest) -> HttpRes
     except ValueError:
         return err("Invalid DEM tile coordinates", 400)
     try:
-        hit = ctx.service.offline_packs.get_dem_tile(z, x, y)
+        hit = await asyncio.to_thread(ctx.service.offline_packs.get_dem_tile, z, x, y, version=req.q("v") or "")
     except Exception as exc:
         if not req.is_dashboard:
             raise  # legacy standalone did not catch lookup failures
         return err(str(exc), 500)
     if hit is None:
         if req.is_dashboard:
-            return binary(b"", "image/png", 204)
-        return empty(204, headers={"Cache-Control": "public, max-age=3600"})
+            return binary(b"", "image/png", 204, headers={"Cache-Control": "no-store"})
+        return empty(204, headers={"Cache-Control": "no-store"})
     payload, ctype = hit
-    return binary(payload, ctype, headers={"Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff"})
+    return binary(payload, ctype, headers={"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"})
 
 
 @route_handler("offline_dem_tile_b64")
@@ -465,7 +527,7 @@ async def h_offline_dem_tile_b64(ctx: RouterContext, req: NeutralRequest) -> Htt
     except ValueError:
         return err("Invalid DEM tile coordinates", 400)
     try:
-        hit = ctx.service.offline_packs.get_dem_tile(z, x, y)
+        hit = await asyncio.to_thread(ctx.service.offline_packs.get_dem_tile, z, x, y, version=req.q("v") or "")
     except Exception as exc:
         if not req.is_dashboard:
             raise  # legacy standalone did not catch lookup failures
@@ -478,12 +540,13 @@ async def h_offline_dem_tile_b64(ctx: RouterContext, req: NeutralRequest) -> Htt
 
 @route_handler("offline_pmtiles")
 async def h_offline_pmtiles(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    version = req.q("v") or ""
     try:
-        fpath = ctx.service.offline_packs.get_pmtiles_file(req.param("pack_id"))
+        fpath = await asyncio.to_thread(ctx.service.offline_packs.get_pmtiles_file, req.param("pack_id"), version)
     except FileNotFoundError as exc:
-        return err(str(exc), 404)
+        return err(str(exc), 404, headers={"Cache-Control": "no-store"})
     except ValueError as exc:
-        return err(str(exc), 400)
+        return err(str(exc), 400, headers={"Cache-Control": "no-store"})
     except Exception as exc:
         if not req.is_dashboard:
             raise  # legacy standalone did not catch other failures
@@ -492,10 +555,11 @@ async def h_offline_pmtiles(ctx: RouterContext, req: NeutralRequest) -> HttpResu
     st = fpath.stat()
     file_size = st.st_size
     etag = f'"{file_size:x}-{int(st.st_mtime_ns):x}"'
+    cache_policy = "private, max-age=604800" if version else "private, no-cache"
     base_headers = {
         "Accept-Ranges": "bytes",
         "ETag": etag,
-        "Cache-Control": "public, max-age=604800",
+        "Cache-Control": cache_policy,
         "X-Content-Type-Options": "nosniff",
     }
     if req.method == "HEAD":

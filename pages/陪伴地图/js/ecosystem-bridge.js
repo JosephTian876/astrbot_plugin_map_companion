@@ -11,12 +11,12 @@ import {
   COTTAGE_PAGE_NAME, COTTAGE_PLUGIN_NAME, COTTAGE_PLUGIN_VIEW_HASH,
   DEFAULT_PENDING_MAP_INTENT_TTL_MS, MEMORY_PAGE_NAME, MEMORY_PLUGIN_NAME,
   MEMORY_PLUGIN_VIEW_HASH, PENDING_MAP_INTENT_KEY, buildCottageDashboardUrl,
-  buildMemoryDashboardUrl, buildMemoryGalaxyQuery, buildMemoryGalaxyQueryObject,
+  buildMemoryDashboardUrl, buildMemoryGalaxyQuery, buildMemoryGalaxyQueryObject, clearPendingMapIntent,
   consumePendingMapIntent, computeDreamCardLayoutMetrics, createDreamCardLayoutManager,
   dispatchMemoryGalaxyJump, dispatchThreeContextNavigation,
   isAllowedMessageOrigin, openCottageQuickJumpPopover, openQuickJumpPopover,
   parseMapDeepLink, playThemeCrossfadeVeil, readPendingMapIntent,
-  readPluginViewContextQuery, registerSafeStorageAdapter, resolveDashboardOrigin,
+  readPluginViewContextQuery, registerSafeStorageAdapter, resolveDashboardBaseUrl, resolveDashboardOrigin,
   resolvePluginViewBridge, resolveSafeParentOrigin,
 } from "./ecosystem-nav-helpers.js";
 
@@ -24,10 +24,10 @@ export {
   COTTAGE_PAGE_NAME, COTTAGE_PLUGIN_NAME, COTTAGE_PLUGIN_VIEW_HASH,
   DEFAULT_PENDING_MAP_INTENT_TTL_MS, MEMORY_PAGE_NAME, MEMORY_PLUGIN_NAME,
   MEMORY_PLUGIN_VIEW_HASH, PENDING_MAP_INTENT_KEY, buildCottageDashboardUrl,
-  buildMemoryDashboardUrl, buildMemoryGalaxyQuery, buildMemoryGalaxyQueryObject,
+  buildMemoryDashboardUrl, buildMemoryGalaxyQuery, buildMemoryGalaxyQueryObject, clearPendingMapIntent,
   computeDreamCardLayoutMetrics, consumePendingMapIntent, openCottageQuickJumpPopover, openQuickJumpPopover,
-  parseMapDeepLink, readPendingMapIntent, readPluginViewContextQuery,
-  registerSafeStorageAdapter, resolveDashboardOrigin, resolveSafeParentOrigin,
+  parseMapDeepLink, playThemeCrossfadeVeil, readPendingMapIntent, readPluginViewContextQuery,
+  registerSafeStorageAdapter, resolveDashboardBaseUrl, resolveDashboardOrigin, resolveSafeParentOrigin,
 };
 
 export const CANONICAL_THEMES = Object.freeze([
@@ -82,6 +82,21 @@ export function getThemeLabel(themeId) {
 function resolveKnownThemeOrNull(raw) {
   const clean = String(raw || "").trim().toLowerCase();
   return clean && (CANONICAL_SET.has(clean) || THEME_LEGACY_ALIASES[clean]) ? resolveCanonicalTheme(clean) : null;
+}
+
+export function followsCottage(config) {
+  return ["auto_follow_cottage", "auto", "follow_cottage"].includes(
+    String(config?.ui_theme_configured || config?.ui_theme || "").trim().toLowerCase()
+  );
+}
+
+export function displayTheme(state, locked = globalThis.window?.__MC_ANDROID_LOCKED_THEME__) {
+  const config = state?.config || {};
+  const fixed = resolveKnownThemeOrNull(config.ui_theme_configured);
+  const cottage = state?.liveCottageTheme || state?.companion_snapshot?.ui_theme ||
+    config.cottage_ui_theme || state?.scene_snapshot?.ui_theme;
+  return resolveCanonicalTheme(locked || state?.initialTheme ||
+    (followsCottage(config) ? cottage : fixed) || config.ui_theme || state?.world?.theme_id);
 }
 
 export function readThemeFromSearch(search = "") {
@@ -330,11 +345,13 @@ export function navigateToMemoryGalaxy(
 export async function executeMapDeepLink(target, { app, store, apiClient } = {}) {
   if (!target || !target.hasTarget || !store) return { applied: false };
   const result = { applied: false, worldSwitched: false, placeFocused: false, roomFocused: false, memoryOpened: false };
-  if (target.worldId && store.state?.world?.world_id !== target.worldId && apiClient?.bootstrap) {
+  if (target.worldId && store.state?.world?.world_id !== target.worldId) {
+    if (!apiClient?.bootstrap) return { ...result, worldUnavailable: true };
     try {
       const fresh = await apiClient.bootstrap({ world_id: target.worldId, scope: store.state.scope });
-      if (fresh) { store.applyBootstrap?.(fresh); result.worldSwitched = true; result.applied = true; }
-    } catch (_) {}
+      if (!fresh || (fresh.world?.world_id && fresh.world.world_id !== target.worldId)) return { ...result, worldUnavailable: true };
+      store.applyBootstrap?.(fresh); result.worldSwitched = true; result.applied = true;
+    } catch (_) { return { ...result, worldUnavailable: true }; }
   }
   const places = store.state?.places || [];
   const normName = String(target.placeName || "").trim().toLowerCase();
@@ -412,6 +429,11 @@ export class EcosystemBridgeController {
       this.applySyncedTheme(urlTheme, { persist: false, broadcast: false });
     }
 
+    const receiveTheme = theme => {
+      if (!followsCottage(this.store?.state?.config) || this.win.__MC_ANDROID_LOCKED_THEME__) return;
+      this._urlThemeLocked = false;
+      this.store.set({ liveCottageTheme: theme, initialTheme: null }, "cottage_theme");
+    };
     this._onMessage = (event) => {
       const data = event?.data;
       if (!data || typeof data !== "object") return;
@@ -420,8 +442,7 @@ export class EcosystemBridgeController {
       }
       const incomingTheme = extractThemeFromMessage(data);
       if (incomingTheme) {
-        this._urlThemeLocked = false;
-        this.applySyncedTheme(incomingTheme, { persist: false, broadcast: false, crossfade: true });
+        receiveTheme(incomingTheme);
         return;
       }
       const deepLink = parseMapDeepLink({ messageData: data });
@@ -431,8 +452,7 @@ export class EcosystemBridgeController {
       const detail = ev?.detail;
       const incoming = resolveKnownThemeOrNull(typeof detail === "string" ? detail : (detail?.theme ?? detail?.theme_id ?? detail?.value));
       if (!incoming) return;
-      this._urlThemeLocked = false;
-      this.applySyncedTheme(incoming, { persist: false, broadcast: false, crossfade: true });
+      receiveTheme(incoming);
     };
     this._onHashChange = () => {
       const deepLink = parseMapDeepLink({ hash: this.win.location?.hash || "", search: this.win.location?.search || "" });
@@ -472,19 +492,15 @@ export class EcosystemBridgeController {
   applySyncedTheme(themeId, { persist = false, broadcast = true, crossfade = false } = {}) {
     const canonical = resolveCanonicalTheme(themeId);
     if (typeof document !== "undefined") {
-      const prevTheme = document.documentElement.dataset.theme || "";
-      if (crossfade && prevTheme && prevTheme !== canonical) {
-        playThemeCrossfadeVeil(prevTheme, canonical, { doc: document, win: this.win });
+      const root = document.documentElement;
+      const prevTheme = root.dataset.theme || "";
+      if (crossfade && prevTheme && prevTheme !== canonical) playThemeCrossfadeVeil(prevTheme, canonical, { doc: document, win: this.win });
+      root.dataset.theme = canonical;
+      root.dataset.embedTheme = isDarkTheme(canonical) ? "dark" : "light";
+      if (persist && root.style?.removeProperty) {
+        for (const k of ["--mc-accent", "--mc-accent-solid", "--mc-accent-soft", "--mc-accent-quiet", "--mc-surface"]) root.style.removeProperty(k);
+        if (root.dataset.mcOverlayActive === "true") delete root.dataset.mcPreOverlayTheme;
       }
-      document.documentElement.dataset.theme = canonical;
-      document.documentElement.dataset.embedTheme = isDarkTheme(canonical) ? "dark" : "light";
-    }
-    const curCfgTheme = String(
-      this.store?.state?.config?.ui_theme_configured || this.store?.state?.config?.ui_theme || ""
-    ).trim().toLowerCase();
-    const keepAutoFollow = !persist && (curCfgTheme === "auto_follow_cottage" || curCfgTheme === "auto" || curCfgTheme === "follow_cottage");
-    if (this.store?.state && !keepAutoFollow && this.store.state.config?.ui_theme !== canonical) {
-      this.store.set({ config: { ...(this.store.state.config || {}), ui_theme: canonical } }, "ecosystem_theme");
     }
     if (persist) this.app?.updateSettingsPartial?.({ ui_theme: canonical }, { silent: true });
     if (broadcast) broadcastThemeChange(canonical, { state: this.store?.state, win: this.win });
@@ -493,63 +509,41 @@ export class EcosystemBridgeController {
 
   async handleInitialDeepLink(options = {}) {
     if (!this.win) return { applied: false };
+    const scopeOpts = { storage: options.storage || null, nowMs: options.nowMs, ttlMs: options.ttlMs, expectedScope: this.store?.state?.scope || "", expectedRoleId: this.store?.state?.world?.role_id || "" };
     let target = parseMapDeepLink({ hash: this.win.location?.hash || "", search: this.win.location?.search || "" });
-    if (!target.hasTarget) {
-      const ctxQuery = readPluginViewContextQuery(this.win);
-      if (ctxQuery) target = parseMapDeepLink({ query: ctxQuery });
+    if (!target.hasTarget) { const q = readPluginViewContextQuery(this.win); if (q) target = parseMapDeepLink({ query: q }); }
+    if (target.hasTarget) {
+      clearPendingMapIntent({ storage: scopeOpts.storage, expectedScope: scopeOpts.expectedScope, expectedRoleId: scopeOpts.expectedRoleId });
+      return this._dispatchDeepLinkDedup(target);
     }
-    if (!target.hasTarget) {
-      const pending = consumePendingMapIntent({ storage: options.storage || null, nowMs: options.nowMs, ttlMs: options.ttlMs });
-      if (pending) target = parseMapDeepLink({ pendingIntent: pending });
-    }
-    return target.hasTarget ? this._dispatchDeepLinkDedup(target) : { applied: false };
+    const pending = readPendingMapIntent({ ...scopeOpts, consume: false });
+    if (!pending) return { applied: false };
+    target = parseMapDeepLink({ pendingIntent: pending });
+    if (!target.hasTarget) { clearPendingMapIntent({ storage: scopeOpts.storage }); return { applied: false }; }
+    const res = await this._dispatchDeepLinkDedup(target);
+    if (res?.applied) clearPendingMapIntent({ storage: scopeOpts.storage, expectedScope: scopeOpts.expectedScope, expectedRoleId: scopeOpts.expectedRoleId });
+    return res;
   }
 
   syncState(state = this.store?.state) {
     if (typeof document === "undefined" || !state) return;
     if (!this._urlThemeLocked) {
-      const rawCfgTheme = String(
-        state.config?.ui_theme_configured || state.config?.ui_theme || ""
-      ).trim().toLowerCase();
-      const followCottage = rawCfgTheme === "auto_follow_cottage" || rawCfgTheme === "auto" || rawCfgTheme === "follow_cottage";
-      const snapTheme = resolveKnownThemeOrNull(
-        (followCottage ? "" : state.config?.ui_theme) ||
-        state.companion_snapshot?.ui_theme ||
-        state.config?.cottage_ui_theme ||
-        state.scene_snapshot?.ui_theme ||
-        ""
-      );
-      if (snapTheme && snapTheme !== this._appliedSnapshotTheme) {
-        this._appliedSnapshotTheme = snapTheme;
-        if (document.documentElement?.dataset?.theme !== snapTheme) {
-          this.applySyncedTheme(snapTheme, { persist: false, broadcast: false });
-        }
-      }
+      const theme = displayTheme(state, this.win?.__MC_ANDROID_LOCKED_THEME__);
+      const docDs = document.documentElement?.dataset;
+      if (docDs?.mcOverlayActive === "true") docDs.mcPreOverlayTheme = theme;
+      else if (theme !== docDs?.theme) this.applySyncedTheme(theme, { persist: false, broadcast: false });
     }
-
     const showReturn = isCottageReturnVisible(state, { win: this.win });
     const topBtn = document.getElementById("btn-return-cottage");
     if (topBtn) topBtn.hidden = !showReturn;
     this._syncIndoorReturnButton(state, showReturn);
-
     const pillEl = document.getElementById("topbar-spatial-activity-pill");
-    if (pillEl) {
-      renderSpatialActivityPill(pillEl, state, {
-        onActivate: (info) => {
-          if (info.roomId) {
-            executeMapDeepLink({ worldId: "", placeId: info.placeId, roomId: info.roomId, memoryId: "", hasTarget: true }, { app: this.app, store: this.store, apiClient: this.apiClient });
-          } else if (info.placeId) this.app?.focusPlaceById?.(info.placeId);
-        },
-      });
-    }
-
+    if (pillEl) renderSpatialActivityPill(pillEl, state, {
+      onActivate: (info) => info.roomId ? executeMapDeepLink({ worldId: "", placeId: info.placeId, roomId: info.roomId, memoryId: "", hasTarget: true }, { app: this.app, store: this.store, apiClient: this.apiClient }) : info.placeId && this.app?.focusPlaceById?.(info.placeId),
+    });
     const stageBody = document.getElementById("indoor-stage-body");
     if (stageBody) {
-      const dreamCard = renderLastDreamCard(stageBody, state, {
-        activeSpace: this.store?.getActiveIndoorSpace?.() || null,
-        collapsed: this._dreamCollapsed,
-        onToggle: () => { this._dreamCollapsed = !this._dreamCollapsed; this.syncState(this.store?.state); },
-      });
+      const dreamCard = renderLastDreamCard(stageBody, state, { activeSpace: this.store?.getActiveIndoorSpace?.() || null, collapsed: this._dreamCollapsed, onToggle: () => { this._dreamCollapsed = !this._dreamCollapsed; this.syncState(this.store?.state); } });
       if (dreamCard && !dreamCard.hidden) (this._dreamLayout ||= createDreamCardLayoutManager({ win: this.win })).observe(stageBody);
     }
     this._enhancePlacePopover(state);

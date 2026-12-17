@@ -7,7 +7,10 @@
  * - 预留可选扩展舞台挂载接口（`attachStage`），支持后续由拓展包按需注入增强视图
  */
 
+import { mcIcon } from "./mc-icons.js";
 import { apiClient } from "./api-client.js";
+import { reviewBlueprint } from "./blueprint-review.js";
+import { describe, reviewDialog } from "./review-dialog.js";
 import { safeStorageGet, safeStorageSet, store } from "./state-store.js";
 import {
   DEFAULT_RENDER_MODE,
@@ -187,18 +190,6 @@ export function normalizeCoBuildDeltaForStage(delta = {}) {
   return { ...delta, ops };
 }
 
-async function copyTextSafely(text) {
-  try {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch (_) {
-    /* clipboard blocked inside iframe */
-  }
-  return false;
-}
-
 export class IndoorStudioController {
   constructor(app, deps = {}) {
     this.app = app;
@@ -208,9 +199,9 @@ export class IndoorStudioController {
     this.lightingPreset = "natural";
     this.audioState = { playing: false, mode: "mute" };
     this.stage = null;
-    this._localRevThumbs = {};
+    this._roomTarget = null;
+    this._proposalRead = this._historyRead = 0;
     this._historyRevs = [];
-    this._lastProposalsSpaceId = "";
     this._pendingProposals = [];
     this._cobuildBannerTimer = null;
     this._moreMenuOpen = false;
@@ -270,7 +261,9 @@ export class IndoorStudioController {
     this._ensureOverlaysMounted();
     const space = this._getActiveSpace(state);
     this._ensureModeInitialized(space);
-    this._renderModeHeader(space, state);
+    const draft = this.app?.indoorRenderer?.draft;
+    const working = draft?.spaceId === space?.space_id && draft?.draftSpace || space;
+    this._renderModeHeader(working, state);
 
     const root2d = this._el("indoor-renderer-root");
     if (root2d) root2d.hidden = false;
@@ -279,20 +272,51 @@ export class IndoorStudioController {
       this.app?.indoorRenderer?.render?.(state);
     }
 
-    if (!space) {
-      this._renderProposalOverlay();
-      return;
-    }
-
+    const context = this._syncRoomTarget();
+    if (!context) return;
     this.app?.dashboardEventPoller?.nudge?.();
-    if (this._lastProposalsSpaceId !== space.space_id) {
-      this._lastProposalsSpaceId = space.space_id;
-      this.loadPendingProposals(space.space_id);
+    if (!context.loading && !context.loaded && !context.failed) void this.loadPendingProposals();
+  }
+
+  _syncRoomTarget() {
+    const target = this.store.target;
+    const space = this.isActive() && this._getActiveSpace();
+    const previous = this._roomTarget;
+    const valid = target?.scope === "private" && target.role_id && target.world_id &&
+      space?.world_id === target.world_id && space.space_id && space.place_id && space.layout_rev > 0;
+    if (valid && this._current(previous)) return previous;
+    if (previous) {
+      this._closeHistoryPopover();
+      this._proposalRead++;
+      this._pendingProposals = [];
+      this._historyRevs = [];
+      this._historyReview?.close();
+      for (const id of ["indoor-proposal-card", "indoor-cobuild-toast"]) {
+        const panel = this._el(id);
+        if (panel) { panel.hidden = true; panel.textContent = ""; }
+      }
     }
-    this._renderProposalOverlay();
+    this._roomTarget = valid ? {
+      target, params: { ...target, space_id: space.space_id, place_id: space.place_id, base_rev: space.layout_rev },
+    } : null;
+    return this._roomTarget;
+  }
+
+  _current(context) {
+    if (!context || this._roomTarget !== context || context.target !== this.store.target || !this.isActive()) return false;
+    const space = this._getActiveSpace();
+    const { space_id, world_id, place_id, base_rev } = context.params;
+    return space?.space_id === space_id && space.world_id === world_id &&
+      space.place_id === place_id && space.layout_rev === base_rev;
+  }
+
+  _matches(item, context) {
+    if (!item || !this._current(context)) return false;
+    return ["role_id", "world_id", "space_id", "place_id"].every(key => !item[key] || item[key] === context.params[key]);
   }
 
   onViewLeave() {
+    if (this._roomTarget) this._syncRoomTarget();
     if (typeof this.stage?.pause === "function") this.stage.pause();
     else this.stage?._stopLoop?.();
     this.app?.indoorRenderer?.onViewLeave?.();
@@ -377,9 +401,10 @@ export class IndoorStudioController {
         ${mobileTagHtml}
       </div>
       <div class="mc-indoor-mode-right">
-        <button type="button" class="mc-btn mc-btn-sm ${studioOpen ? "mc-btn-primary" : "mc-btn-quiet"}" id="btn-indoor-toggle-studio" data-arrange-toggle="true" aria-pressed="${studioOpen ? "true" : "false"}" title="${studioOpen ? "退出布置模式，回到纯净浏览视图" : "进入布置小家模式，拖拽摆放家具与更换款式"}">${studioOpen ? "完成布置" : "布置小家"}</button>
+        <button type="button" class="mc-btn mc-btn-sm ${studioOpen ? "mc-btn-primary" : "mc-btn-quiet"}" id="btn-indoor-toggle-studio" data-arrange-toggle="true" aria-label="${studioOpen ? "完成布置" : "布置小家"}" aria-pressed="${studioOpen ? "true" : "false"}" title="${studioOpen ? "退出布置模式，回到纯净浏览视图" : "进入布置小家模式，拖拽摆放家具与更换款式"}">${studioOpen ? '完成<span class="mc-indoor-label-extra">布置</span>' : '布置<span class="mc-indoor-label-extra">小家</span>'}</button>
         <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet${this._moreMenuOpen ? " is-active" : ""}" id="btn-indoor-more-btn" aria-haspopup="menu" aria-expanded="${this._moreMenuOpen ? "true" : "false"}" title="底图模式、精绘改图、锚点微调、进化史与蓝图">⋯ 更多</button>
-        <button type="button" class="mc-btn mc-btn-sm" id="btn-indoor-exit" title="返回户外地图">走出屋外</button>
+        <button type="button" class="mc-embed-menu-btn" id="btn-embed-indoor-menu" aria-label="更多菜单" title="手账、工坊、设置与离线包">${mcIcon("menu")}</button>
+        <button type="button" class="mc-btn mc-btn-sm" id="btn-indoor-exit" title="返回户外地图" aria-label="走出屋外">走出<span class="mc-indoor-label-extra">屋外</span></button>
       </div>
     `;
 
@@ -405,6 +430,11 @@ export class IndoorStudioController {
     header.querySelector("#btn-indoor-more-btn")?.addEventListener("click", (e) => {
       e.stopPropagation();
       this.toggleMorePopover(space, state);
+    });
+    header.querySelector("#btn-embed-indoor-menu")?.addEventListener("click", () => {
+      this._closeMorePopover();
+      this.app?.mobileUx?.bridge?.triggerHaptic?.("light");
+      this.app?.mobileUx?.openSheet?.("overflow");
     });
     header.querySelector("#btn-indoor-exit")?.addEventListener("click", () => {
       this._closeMorePopover();
@@ -509,9 +539,11 @@ export class IndoorStudioController {
     this._moreMenuOpen = true;
     this._renderMorePopoverContent(space || this._getActiveSpace(state), state);
     pop.hidden = false;
+    pop.scrollTop = 0;
     const moreBtn = this._el("btn-indoor-more-btn");
     moreBtn?.setAttribute("aria-expanded", "true");
     moreBtn?.classList.add("is-active");
+    pop.querySelector(".mc-more-seg-btn.is-active")?.focus?.({ preventScroll: true });
 
     if (!this._outsideMoreClickHandler && typeof document !== "undefined") {
       this._outsideMoreClickHandler = (ev) => {
@@ -528,7 +560,10 @@ export class IndoorStudioController {
   _closeMorePopover() {
     this._moreMenuOpen = false;
     const pop = this._el("indoor-more-popover");
-    if (pop) pop.hidden = true;
+    if (pop) {
+      if (pop.contains?.(document.activeElement)) this._el("btn-indoor-more-btn")?.focus?.({ preventScroll: true });
+      pop.hidden = true;
+    }
     const moreBtn = this._el("btn-indoor-more-btn");
     moreBtn?.setAttribute("aria-expanded", "false");
     moreBtn?.classList.remove("is-active");
@@ -582,102 +617,27 @@ export class IndoorStudioController {
       pop.querySelector("#btn-close-indoor-history")?.addEventListener("click", () => this._closeHistoryPopover());
     }
 
-    const appRoot = this._el("mc-app") || document.body;
-    if (appRoot && !this._el("modal-indoor-blueprint")) {
-      const m = document.createElement("div");
-      m.className = "mc-modal-backdrop";
-      m.id = "modal-indoor-blueprint";
-      m.setAttribute("role", "dialog");
-      m.setAttribute("aria-modal", "true");
-      m.innerHTML = `
-        <div class="mc-modal mc-modal-card">
-          <div class="mc-modal-head mc-modal-header">
-            <h2>📦 分享房间蓝图</h2>
-            <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" id="btn-close-indoor-bp">✕</button>
-          </div>
-          <div class="mc-modal-body" style="display:flex;flex-direction:column;gap:12px;">
-            <div class="mc-field">
-              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
-                <label class="mc-label" for="bp-export-text">当前房间紧凑蓝图码（MCBP1）</label>
-                <span class="mc-badge" id="bp-export-size">生成中…</span>
-              </div>
-              <textarea class="mc-textarea" id="bp-export-text" rows="3" readonly></textarea>
-              <div class="mc-action-row" style="margin-top:6px;">
-                <button type="button" class="mc-btn mc-btn-sm mc-btn-primary" id="btn-bp-copy">📋 复制蓝图码</button>
-              </div>
-            </div>
-            <div class="mc-field">
-              <label class="mc-label" for="bp-import-text">导入好友分享的蓝图码（粘贴 MCBP1: 开头代码）</label>
-              <textarea class="mc-textarea" id="bp-import-text" rows="3" placeholder="粘贴 MCBP1:... 蓝图分享码"></textarea>
-              <div class="mc-action-row" style="margin-top:6px;">
-                <button type="button" class="mc-btn mc-btn-sm" id="btn-bp-import">📥 导入并应用蓝图</button>
-              </div>
-            </div>
-          </div>
-          <div class="mc-modal-foot mc-modal-footer">
-            <button type="button" class="mc-btn" id="btn-done-indoor-bp">完成</button>
-          </div>
-        </div>
-      `;
-      appRoot.appendChild(m);
-      this._bindBlueprintModal(m);
-    }
-  }
-
-  _bindBlueprintModal(m) {
-    const close = () => m.classList.remove("is-open");
-    m.querySelector("#btn-close-indoor-bp")?.addEventListener("click", close);
-    m.querySelector("#btn-done-indoor-bp")?.addEventListener("click", close);
-    m.querySelector("#btn-bp-copy")?.addEventListener("click", async () => {
-      const code = m.querySelector("#bp-export-text")?.value?.trim() || "";
-      if (!code) return;
-      const ok = await copyTextSafely(code);
-      this.app?.ui?.toast?.(ok ? "已复制 MCBP1 房间蓝图码，可直接发给好友！" : "请手动全选复制上方蓝图码");
-    });
-    m.querySelector("#btn-bp-import")?.addEventListener("click", async () => {
-      const raw = m.querySelector("#bp-import-text")?.value?.trim() || "";
-      if (!raw) {
-        this.app?.ui?.toast?.("请先粘贴 MCBP1: 蓝图码", "warn");
-        return;
-      }
-      try {
-        const space = this._getActiveSpace();
-        const payload = raw.startsWith("MCBP1:")
-          ? { compact_code: raw, space_id: space?.space_id, role_id: this.store.state.world?.role_id }
-          : { blueprint: JSON.parse(raw), space_id: space?.space_id, role_id: this.store.state.world?.role_id };
-        const res = await this.api.importIndoorBlueprint(payload);
-        if (res?.indoor_space) {
-          this.store.applyLivePatch({ indoor_space: res.indoor_space }, "blueprint_imported");
-          this.syncState(this.store.state, "blueprint_imported");
-        }
-        close();
-        this.app?.ui?.toast?.("蓝图已导入并生效！");
-      } catch (err) {
-        this.app?.ui?.toast?.(err.message || "蓝图码格式有误", "risk");
-      }
-    });
   }
 
   // ==================== Bot 实时共筑横幅、撤回与提案审批 ====================
 
   handleCoBuildDelta(delta) {
-    if (!delta || typeof delta !== "object") return;
+    const context = this._syncRoomTarget();
+    if (!delta?.space_id || !this._matches(delta, context) || context.params.base_rev !== delta.layout_rev) return;
     if (this.store.state.activeView === "indoor") {
       this.app?.indoorRenderer?.render?.(this.store.state);
     }
     const isBot = String(delta.actor || "").toLowerCase() === "bot";
     if (isBot) {
-      const rev = Number(delta.layout_rev || 2);
-      const prevRev = Math.max(1, rev - 1);
       const roleName = this.store.state.scene_snapshot?.role_name || this.store.state.world?.role_name || "伙伴";
       const text =
         delta.narration ||
         (Array.isArray(delta.diff_summary) ? delta.diff_summary.join("、") : "为你微调了房间布置");
-      this._showBotCoBuildBanner(`${roleName}：${text}`, prevRev, delta.space_id);
+      this._showBotCoBuildBanner(`${roleName}：${text}`, context, delta.previous_revision_id);
     }
   }
 
-  _showBotCoBuildBanner(message, prevRev, spaceId) {
+  _showBotCoBuildBanner(message, context, revisionId) {
     const banner = this._el("indoor-cobuild-toast");
     if (!banner) {
       this.app?.ui?.toast?.(message, "info", 5200);
@@ -687,12 +647,17 @@ export class IndoorStudioController {
     banner.hidden = false;
     banner.innerHTML = `
       <span>✨ ${esc(message)}</span>
-      <button type="button" class="mc-btn mc-btn-xs mc-btn-primary" id="btn-i3d-undo-bot">↩ 撤回</button>
+      <button type="button" class="mc-btn mc-btn-xs mc-btn-primary" id="btn-i3d-undo-bot">查看并撤回</button>
       <button type="button" class="mc-btn mc-btn-ghost mc-btn-xs" id="btn-i3d-dismiss-bot">✕</button>
     `;
     banner.querySelector("#btn-i3d-undo-bot")?.addEventListener("click", async () => {
       banner.hidden = true;
-      await this.restoreHistoryRevision(prevRev, spaceId);
+      if (!this._current(context)) return;
+      this._closeHistoryPopover();
+      await this.toggleHistoryPopover();
+      if (!this._current(context) || !revisionId) return;
+      const previous = this._historyRevs.find(item => item.revision_id === revisionId);
+      if (previous) this._reviewRevision(previous, context);
     });
     banner.querySelector("#btn-i3d-dismiss-bot")?.addEventListener("click", () => {
       banner.hidden = true;
@@ -702,42 +667,57 @@ export class IndoorStudioController {
     }, 9500);
   }
 
-  async loadPendingProposals(spaceId = null) {
+  async loadPendingProposals() {
+    const context = this._syncRoomTarget();
+    if (!context) return;
+    const id = ++this._proposalRead;
+    const current = () => this._current(context) && id === this._proposalRead;
+    context.loading = true;
+    context.failed = false;
     try {
-      const sid = spaceId || this._getActiveSpace()?.space_id || "";
-      const res = await this.api.getIndoorProposals({
-        space_id: sid,
-        status: "pending",
-        role_id: this.store.state.world?.role_id,
-      });
-      this._pendingProposals = Array.isArray(res?.proposals) ? res.proposals : [];
+      const res = await this.api.getIndoorProposals({ ...context.params, status: "pending" });
+      if (!current()) return;
+      if (!this._matches(res, context) || !res.space_id || !Array.isArray(res.proposals)) {
+        throw new Error("未确认提案归属，请重新载入。");
+      }
+      this._pendingProposals = res.proposals.filter(prop =>
+        prop.space_id && prop.world_id && prop.status === "pending" && this._matches(prop, context));
+      context.loaded = true;
       this._renderProposalOverlay();
-    } catch (_) {
-      /* silent */
+    } catch (error) {
+      if (!current()) return;
+      context.failed = true;
+      const card = this._el("indoor-proposal-card");
+      if (!card) return;
+      card.hidden = false;
+      card.textContent = "";
+      describe(card, error.message || "提案暂时无法载入。", "p");
+      const btn = describe(card, "重新加载提案", "button");
+      btn.className = "mc-btn";
+      btn.onclick = () => { if (this._current(context) && !context.loading) this.loadPendingProposals(); };
+    } finally {
+      if (current()) context.loading = false;
     }
   }
 
   handleProposalCreated(payload) {
     const prop = payload?.proposal || payload;
-    if (!prop?.proposal_id) return;
-    if (!this._pendingProposals.some((p) => p.proposal_id === prop.proposal_id)) {
-      this._pendingProposals = [prop, ...this._pendingProposals];
-    }
-    this._renderProposalOverlay();
-    const roleName = this.store.state.scene_snapshot?.role_name || "伙伴";
-    this.app?.ui?.toast?.(`${roleName}提交了一份房间装修提案，等你确认施工！`, "info", 4800);
+    const context = this._syncRoomTarget();
+    if (prop?.proposal_id && prop.space_id && this._matches(prop, context)) return this.loadPendingProposals();
   }
 
   handleProposalDecided(payload) {
-    const pid = payload?.proposal_id || payload?.proposal?.proposal_id;
-    if (pid) this._pendingProposals = this._pendingProposals.filter((p) => p.proposal_id !== pid);
+    const context = this._syncRoomTarget();
+    if (!payload?.space_id || !this._matches(payload, context)) return;
+    const id = payload.proposal_id || payload.proposal?.proposal_id;
+    if (!id || id === context.deciding) return;
+    this._pendingProposals = this._pendingProposals.filter(prop => prop.proposal_id !== id);
     this._renderProposalOverlay();
+    return this.loadPendingProposals();
   }
 
   handleLayoutUpdated() {
-    if (this.store.state.activeView === "indoor") {
-      this.syncState(this.store.state, "layout_updated");
-    }
+    if (this.isActive()) this.syncState(this.store.state, "layout_updated");
   }
 
   _renderProposalOverlay() {
@@ -748,8 +728,14 @@ export class IndoorStudioController {
       card.hidden = true;
       return;
     }
+    const context = this._roomTarget;
+    if (!this._matches(prop, context)) return;
+    const space = this._getActiveSpace();
+    const room = space.rooms?.find(item => item.room_id === prop.room_id);
     const roleName = this.store.state.scene_snapshot?.role_name || "伙伴";
     const lines = formatProposalDiffLines(prop);
+    const editable = this.store.state.edit_version === 1;
+    const outdated = context.params.base_rev !== prop.base_rev;
     card.hidden = false;
     card.innerHTML = `
       <div class="mc-i3d-proposal-head">
@@ -757,32 +743,56 @@ export class IndoorStudioController {
         <span class="mc-badge mc-badge-accent">待确认${this._pendingProposals.length > 1 ? ` (${this._pendingProposals.length})` : ""}</span>
       </div>
       ${prop.narration ? `<p class="mc-hint" style="margin:0;">“${esc(prop.narration)}”</p>` : ""}
+      <p class="mc-hint">${esc(space.name)} · ${esc(room?.name || prop.room_id)} · 基于版本 ${Number(prop.base_rev)}</p>
+      ${outdated ? '<p class="mc-hint">布局已更改，请重新提案。</p>' : ""}
+      ${editable ? "" : '<p class="mc-hint">更新地图服务后可以审批。</p>'}
       <ul class="mc-i3d-proposal-list">${lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>
       <div class="mc-i3d-proposal-actions">
         <button type="button" class="mc-btn mc-btn-sm" id="btn-proposal-reject">暂不采纳</button>
         <button type="button" class="mc-btn mc-btn-sm mc-btn-primary" id="btn-proposal-approve">✅ 批准施工</button>
       </div>
     `;
-    card.querySelector("#btn-proposal-approve")?.addEventListener("click", () => this.decideProposal(prop.proposal_id, "approve"));
-    card.querySelector("#btn-proposal-reject")?.addEventListener("click", () => this.decideProposal(prop.proposal_id, "reject"));
+    const buttons = card.querySelectorAll("button");
+    for (const btn of buttons) {
+      const approve = btn.id === "btn-proposal-approve";
+      btn.disabled = !editable || (approve && outdated) || Boolean(context.deciding);
+      btn.addEventListener("click", () => {
+        if (btn.isConnected && this._current(context)) this.decideProposal(prop.proposal_id, approve ? "approve" : "reject");
+      });
+    }
   }
 
   async decideProposal(proposalId, decision) {
+    const context = this._roomTarget;
+    const prop = this._pendingProposals.find(item => item.proposal_id === proposalId);
+    if (!this._matches(prop, context) || context.deciding || this.store.state.edit_version !== 1) return;
+    if (decision === "approve" && prop.base_rev !== context.params.base_rev) return;
+    context.deciding = proposalId;
+    this._renderProposalOverlay();
     try {
       const res = await this.api.decideIndoorProposal(proposalId, decision, {
-        role_id: this.store.state.world?.role_id,
+        ...context.params, room_id: prop.room_id, base_rev: prop.base_rev,
       });
-      this._pendingProposals = this._pendingProposals.filter((p) => p.proposal_id !== proposalId);
-      this._renderProposalOverlay();
-      if (decision === "approve") {
-        const sp = res?.result?.indoor_space || res?.indoor_space;
-        if (sp) this.store.applyLivePatch({ indoor_space: sp }, "proposal_approved");
-        this.app?.ui?.toast?.("已批准施工，房间已焕然一新！");
-      } else {
-        this.app?.ui?.toast?.("已暂缓该装修提案，原房间保持不变");
+      if (!this._current(context)) return;
+      if (!res?.ok || res.conflict || !["approved", "rejected"].includes(res.decision) ||
+          res.proposal?.proposal_id !== proposalId || !this._matches(res.proposal, context)) {
+        throw new Error(res?.message || "提案仍待确认，请重新查看。");
       }
-    } catch (err) {
-      this.app?.ui?.toast?.(err.message || "处理提案失败", "risk");
+      this._pendingProposals = this._pendingProposals.filter(item => item.proposal_id !== proposalId);
+      const accepted = res.decision === "approved";
+      const label = accepted ? "采纳" : "拒绝";
+      this.app.ui.toast((res.already_decided ? "其他窗口已" : "本次已") + label + "该提案。");
+      if (accepted) {
+        const space = res.result?.indoor_space;
+        if (this._matches(space, context) && space.layout_rev > context.params.base_rev) {
+          this.store.applyLivePatch({ indoor_space: space }, "proposal_approved");
+        } else await this.app.refreshState?.();
+      }
+    } catch (error) {
+      if (this._current(context)) this.app.ui.toast(error.message || "处理提案失败", "risk");
+    } finally {
+      context.deciding = null;
+      if (this._current(context)) this._renderProposalOverlay();
     }
   }
 
@@ -796,17 +806,20 @@ export class IndoorStudioController {
       this._closeHistoryPopover();
       return;
     }
+    const context = this._syncRoomTarget();
+    if (!context) return;
+    const read = ++this._historyRead;
+    const live = () => read === this._historyRead && !pop.hidden && this._current(context);
     pop.hidden = false;
     const listEl = this._el("indoor-history-list");
     if (listEl) listEl.innerHTML = `<p class="mc-hint">正在载入装修进化史…</p>`;
     try {
-      const space = this._getActiveSpace();
-      const res = await this.api.getIndoorHistory({
-        space_id: space?.space_id,
-        role_id: this.store.state.world?.role_id,
-        limit: 24,
-      });
-      this._historyRevs = normalizeFilmstripRevisions(res?.revisions || [], this._localRevThumbs);
+      this._historyRevs = [];
+      const res = await this.api.getIndoorHistory({ ...context.params, limit: 24 });
+      if (!live()) return;
+      if (!this._matches(res, context) || !res.space_id || res.current_rev !== context.params.base_rev ||
+          !Array.isArray(res.revisions)) throw new Error("当前布局已变化，请刷新。");
+      this._historyRevs = normalizeFilmstripRevisions(res.revisions.filter(row => this._matches(row, context)));
       if (!this._historyRevs.length) {
         if (listEl) listEl.innerHTML = `<p class="mc-hint">暂无历史快照，完成任意一次共筑或改造后会自动记录。</p>`;
         return;
@@ -814,11 +827,14 @@ export class IndoorStudioController {
       if (listEl) {
         listEl.innerHTML = this._historyRevs
           .map(
-            (r) => {
+            (r, index) => {
               const revNum = Number(r.layout_rev) || 0;
+              const enabled = this.store.state.edit_version === 1 && r.revision_id && revNum > 0;
+              const thumb = r.thumbnail ? '<img class="mc-i3d-film-thumb" alt="该版房间预览" loading="lazy" src="' + esc(r.thumbnail) + '">'
+                : '<div class="mc-i3d-film-thumb mc-i3d-film-thumb-empty">v' + revNum + '</div>';
               return `
             <div class="mc-i3d-film-frame">
-              <div class="mc-i3d-film-thumb mc-i3d-film-thumb-empty">v${revNum}</div>
+              ${thumb}
               <div class="mc-i3d-film-meta">
                 <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
                   <span class="mc-badge mc-badge-accent">v${revNum}</span>
@@ -828,7 +844,7 @@ export class IndoorStudioController {
                 <div class="mc-hint">${esc(r.timeLabel)}</div>
               </div>
               <div class="mc-i3d-film-actions">
-                <button type="button" class="mc-btn mc-btn-xs mc-btn-primary" data-restore-rev="${revNum}">恢复此版本</button>
+                <button type="button" class="mc-btn mc-btn-xs mc-btn-primary" data-restore-rev="${index}" ${enabled ? "" : "disabled"}>${enabled ? "恢复此版本" : "仅供查看"}</button>
               </div>
             </div>`;
             }
@@ -836,42 +852,39 @@ export class IndoorStudioController {
           .join("");
         listEl.querySelectorAll("[data-restore-rev]").forEach((btn) =>
           btn.addEventListener("click", async () => {
-            await this.restoreHistoryRevision(Number(btn.getAttribute("data-restore-rev")), space?.space_id);
-            this._closeHistoryPopover();
+            if (live() && btn.isConnected) this._reviewRevision(this._historyRevs[Number(btn.dataset.restoreRev)], context);
           })
         );
       }
     } catch (err) {
-      if (listEl) listEl.innerHTML = `<p class="mc-hint">加载失败：${esc(err.message)}</p>`;
+      if (!live() || !listEl) return;
+      listEl.textContent = "";
+      const retry = describe(listEl, "加载失败，点此重试", "button");
+      retry.className = "mc-btn";
+      retry.onclick = () => { if (live()) { pop.hidden = true; this.toggleHistoryPopover(); } };
     }
   }
 
   _closeHistoryPopover() {
+    this._historyRead++;
     const pop = this._el("indoor-history-popover");
     if (pop) pop.hidden = true;
   }
 
-  async openBlueprintModal() {
-    this._ensureOverlaysMounted();
-    const m = this._el("modal-indoor-blueprint");
-    if (!m) return;
-    m.classList.add("is-open");
-    const out = m.querySelector("#bp-export-text");
-    const sz = m.querySelector("#bp-export-size");
-    if (out) out.value = "正在打包蓝图…";
-    try {
-      const space = this._getActiveSpace();
-      const res = await this.api.exportIndoorBlueprint({
-        space_id: space?.space_id,
-        role_id: this.store.state.world?.role_id,
-      });
-      if (out) out.value = res?.compact_code || "";
-      if (sz) sz.textContent = `${(Number(res?.compact_bytes || 0) / 1024).toFixed(1)} KB`;
-    } catch (err) {
-      if (out) out.value = "";
-      if (sz) sz.textContent = "导出失败";
-      this.app?.ui?.toast?.(err.message || "导出蓝图失败", "risk");
+  openBlueprintModal() {
+    const space = this._getActiveSpace();
+    if (!space || !space.space_id || space.world_id !== this.store.target.world_id) {
+      this.app.ui.toast("请先打开一个已保存的室内空间。", "risk");
+      return;
     }
+    this._el("modal-indoor-blueprint")?.close();
+    return reviewBlueprint({
+      app: this.app, api: this.api, space,
+      onApplied: result => {
+        this.store.applyLivePatch({ indoor_space: result.indoor_space }, "blueprint_imported");
+        this.syncState(this.store.state, "blueprint_imported");
+      },
+    });
   }
 
   selectSoundscape(mode = "mute") {
@@ -897,7 +910,7 @@ export class IndoorStudioController {
   closeOpenOverlays() {
     this._closeMorePopover();
     this._closeHistoryPopover();
-    this._el("modal-indoor-blueprint")?.classList?.remove("is-open");
+    this._el("modal-indoor-blueprint")?.close();
   }
 
   applyPerformanceTuning(values = {}, snapshot = null) {
@@ -906,26 +919,49 @@ export class IndoorStudioController {
     return this.stage?.applyPerformanceTuning?.(values, snapshot) || null;
   }
 
-  async restoreHistoryRevision(rev, spaceId = null) {
+  _reviewRevision(entry, context) {
+    if (!entry?.revision_id || !this._current(context) || this.store.state.edit_version !== 1) return;
+    const review = reviewDialog("恢复房间布局", context.target);
+    this._historyReview = review.dialog;
+    describe(review.fields, this._getActiveSpace().name + " · 版本 " + context.params.base_rev + " → 版本 " + entry.layout_rev, "strong");
+    describe(review.fields, entry.summary);
+    describe(review.fields, "这会替换整个空间的布局，并保留当前版本。");
+    review.next("确认恢复", async live => {
+      const result = await this.restoreHistoryRevision(entry.layout_rev, context.params.space_id, entry.revision_id);
+      if (!live()) return;
+      if (!result) throw new Error("尚未确认恢复，请先刷新布局。");
+      review.dialog.close();
+      this._closeHistoryPopover();
+    }, "正在恢复…", true);
+  }
+
+  async restoreHistoryRevision(rev, spaceId, revisionId) {
+    const context = this._roomTarget;
+    if (!this._current(context) || context.params.space_id !== spaceId || !revisionId || context.restoring ||
+        this.store.state.edit_version !== 1) return;
+    context.restoring = true;
     try {
-      const sid = spaceId || this._getActiveSpace()?.space_id;
-      const res = await this.api.restoreIndoorHistory(rev, {
-        space_id: sid,
-        role_id: this.store.state.world?.role_id,
-      });
-      if (res?.indoor_space) {
-        this.store.applyLivePatch({ indoor_space: res.indoor_space }, "history_restored");
-        this.syncState(this.store.state, "history_restored");
+      const res = await this.api.restoreIndoorHistory(rev, { ...context.params, revision_id: revisionId });
+      if (!this._current(context)) return;
+      const space = res?.indoor_space;
+      if (!res?.ok || res.restored_from_rev !== rev || !this._matches(space, context) ||
+          space.space_id !== spaceId || !(space.layout_rev > context.params.base_rev)) {
+        throw new Error(res?.message || "恢复结果不完整，请刷新。");
       }
-      this.app?.ui?.toast?.(`已恢复至历史版本 v${rev}`);
+      this.store.applyLivePatch({ indoor_space: space }, "history_restored");
+      this.app.ui.toast("已恢复版本 " + rev + " 的布局，当前版本为 " + space.layout_rev + "。");
       return res;
-    } catch (err) {
-      this.app?.ui?.toast?.(err.message || "恢复历史版本失败", "risk");
+    } catch (error) {
+      if (this._current(context)) this.app.ui.toast(error.message || "恢复历史版本失败", "risk");
       return null;
+    } finally {
+      context.restoring = false;
     }
   }
 
   dispose() {
+    this._roomTarget = null;
+    this._historyReview?.close();
     if (this._cobuildBannerTimer) clearTimeout(this._cobuildBannerTimer);
     if (this._outsideMoreClickHandler && typeof document !== "undefined") {
       document.removeEventListener("click", this._outsideMoreClickHandler);

@@ -29,7 +29,7 @@ export const BUILTIN_SKILL_SUMMARY = Object.freeze({
   highlights: [
     "7 套通用世界模板：现代暖光公寓 / 都市复式 Loft / 江南古风雅院 / 青春校园 / 海滨小屋 / 奇幻星象塔楼 / 移动陆行舰",
     "6 种建筑级矢量地板（原木条纹 / 人字拼木 / 榻榻米 / 石板 / 水磨石 / 编织地毯）与 16 件可 90° 旋转家具",
-    "此刻场景支持 3 种重绘模式（智能融合 / 用户指令优先 / 原生 NAI 标签直通）与不可变历史手账落盘",
+    "此刻场景支持智能融合与用户指令优先两种重绘模式，成图可保存至历史手账。",
     "可在「⚙️ 设置 → 🧠 模型配置」按任务为提示词润色、人设生世界与 AI 识图独立指派模型",
   ],
 });
@@ -45,12 +45,16 @@ export class WorldWelcomeCardController {
     if (this._bound || typeof document === "undefined") return;
     this._bound = true;
 
+    const scrollBehavior = () =>
+      Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) ? "auto" : "smooth";
+
     document.getElementById("btn-welcome-from-persona")?.addEventListener("click", () => {
       this.dismiss({ persist: false });
       store.set({ workshopOpen: true }, "welcome_persona");
       requestAnimationFrame(() => {
+        if (!store.state.workshopOpen) return;
         const input = document.getElementById("persona-world-input");
-        input?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+        input?.scrollIntoView?.({ behavior: scrollBehavior(), block: "center" });
         input?.focus?.();
       });
     });
@@ -58,7 +62,13 @@ export class WorldWelcomeCardController {
     document.getElementById("btn-welcome-real-city")?.addEventListener("click", () => {
       this.dismiss({ persist: false });
       this.app?.ui?.openModal?.("modal-ai-builder");
+      const modeSel = document.getElementById("ai-builder-mode");
+      if (modeSel) {
+        modeSel.value = "real";
+        modeSel.dispatchEvent?.(new Event("change"));
+      }
       requestAnimationFrame(() => {
+        if (!document.getElementById("modal-ai-builder")?.classList?.contains?.("is-open")) return;
         const promptEl = document.getElementById("ai-builder-prompt");
         if (promptEl && !promptEl.value.trim()) {
           promptEl.placeholder = "例如：帮我在京都鸭川边建一间温馨町屋，周围有咖啡馆、旧书店与哲学之道…";
@@ -71,7 +81,8 @@ export class WorldWelcomeCardController {
       this.dismiss({ persist: false });
       store.set({ workshopOpen: true }, "welcome_templates");
       requestAnimationFrame(() => {
-        document.getElementById("workshop-template-grid")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+        if (!store.state.workshopOpen) return;
+        document.getElementById("workshop-template-grid")?.scrollIntoView?.({ behavior: scrollBehavior(), block: "start" });
       });
     });
 

@@ -33,6 +33,7 @@ from bridges.companion_bridge import (  # noqa: E402
     normalize_room_sync_payload,
     normalize_spatial_interaction,
 )
+from memory_fixture import private_target  # noqa: E402
 from bridges.memory_bridge import MemoryBridge  # noqa: E402
 from bridges.peer_probe import PeerCallable, PeerCapabilities  # noqa: E402
 from core.map_service import MapCompanionService  # noqa: E402
@@ -303,6 +304,7 @@ class _StrictPlanAMemoryPeer:
         scope: str = "private",
         source_plugin: str = "astrbot_plugin_map_companion",
         source_surface: str = "",
+        visibility: str = "",
     ) -> str:
         self.calls.append((
             "record_capsule",
@@ -312,6 +314,7 @@ class _StrictPlanAMemoryPeer:
                 "title": title,
                 "content": content,
                 "capsule_kind": capsule_kind,
+                "visibility": visibility,
                 "geo_place_id": geo_place_id,
                 "geo_place_name": geo_place_name,
                 "geo_world_id": geo_world_id,
@@ -362,6 +365,9 @@ class _StrictPlanAMemoryPeer:
         *,
         user_id: str = "",
         role_id: str = "",
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        session_id: str = "",
         geo_place_id: str = "",
         geo_world_id: str = "",
         geo_city: str = "",
@@ -551,13 +557,13 @@ async def test_companion_bridge_plan_a_full_seam_parity() -> None:
         }
         assert await bridge.push_room_sync(sync_payload) is True
         assert host.layout["houseStyle"] == "washitsu"
-        assert host.room_sync_state["window"]["weather_code"] == "clear"
+        assert not {"window", "wardrobe", "travel_frame"}.intersection(host.room_sync_state)
 
         # Pull room sync back from Plan-A host
         pulled_sync = bridge.pull_room_sync(user_id="u_owner_42", role_id="role_alpha")
         assert pulled_sync is not None
         assert pulled_sync["decor_style"] == "washitsu"
-        assert pulled_sync["travel_frame"]["place_name"] == "咖啡馆"
+        assert not pulled_sync["travel_frame"]
 
         # Outbound presence notification + autonomous photo moment + active photo delivery
         assert await bridge.notify_host_presence_interaction(
@@ -633,6 +639,7 @@ async def test_companion_bridge_inbound_room_sync_and_spatial_interactions() -> 
             "role_id": "r1",
             "user_id": "u1",
             "origin": "private_companion",
+            "revision": 1,
             "decor_style": "cabin",
             "window": {"weather_code": "snow", "solar_phase": "dusk"},
             "wardrobe": {"outfit_id": "coat_02", "label": "格纹大衣"},
@@ -787,6 +794,7 @@ async def test_companion_bridge_legacy_peer_and_standalone_resilience() -> None:
 async def test_memory_bridge_plan_a_mc_pr27_parity() -> None:
     with _temp_service() as svc:
         mbridge = MemoryBridge(svc)
+        svc.attach_hooks(memory_target_fn=private_target("u_owner_42"))
         peer = _StrictPlanAMemoryPeer()
         place = _sample_place()
 
@@ -808,7 +816,8 @@ async def test_memory_bridge_plan_a_mc_pr27_parity() -> None:
             extra_meta={"mood": "warm", "photo_url": "./api/photos/image/ph_01"},
             external_bridge=peer,
         )
-        await asyncio.sleep(0)
+        assert emitted["queued"] and not emitted["emitted"]
+        await mbridge.drain_pending_tasks()
         assert emitted["emitted"] is True and emitted["method"] == "record_capsule"
         cap_call = next(c[1] for c in peer.calls if c[0] == "record_capsule")
         assert cap_call["geo_place_id"] == "cafe_central"
@@ -819,7 +828,7 @@ async def test_memory_bridge_plan_a_mc_pr27_parity() -> None:
         assert cap_call["source_surface"] == "map_companion"
         assert "tags" not in cap_call
 
-        # record_memory co_present=True -> record_shared_experience; False -> record_persona_life
+        # Both private writes must keep the verified scope.
         r_shared = mbridge.record_memory(
             role_id="role_alpha",
             world_id="w_harbor",
@@ -839,9 +848,10 @@ async def test_memory_bridge_plan_a_mc_pr27_parity() -> None:
             co_present=False,
             external_bridge=peer,
         )
-        await asyncio.sleep(0)
-        assert r_shared["method"] == "record_shared_experience"
-        assert r_solo["method"] == "record_persona_life"
+        await mbridge.drain_pending_tasks()
+        assert r_shared["method"] == r_solo["method"] == "record_capsule"
+        assert r_shared["emitted"] and r_solo["emitted"]
+        assert [row["visibility"] for _, row in peer.calls] == ["private_pair"] * 3
 
         # query_location_memories -> Plan-A query_geo_memories (with role_id + include_private) + search
         items = await mbridge.query_location_memories(
@@ -902,21 +912,21 @@ async def test_memory_bridge_legacy_peer_no_typeerror_fallback() -> None:
         legacy = _LegacyMemoryPeer()
         place = _sample_place()
 
-        # No record_capsule -> directly routes to record_persona_life without TypeError
+        # A legacy personal diary cannot enforce visibility or attribution.
+        svc.attach_hooks(memory_target_fn=private_target("u1"))
         res = mbridge.emit_capsule(
             role_id="r1",
-            world_id="w1",
+            world_id=place.world_id,
             place=place,
             event_kind="footprint",
             title="路过",
             content="短暂停留",
             external_bridge=legacy,
         )
-        assert res["emitted"] is True and res["method"] == "record_persona_life"
-        assert legacy.persona_calls == 1
+        assert not res["emitted"] and res["reason"] == "no_private_channel"
+        assert legacy.persona_calls == 0
 
-        # query_location_memories calls query_geo_memories ONCE (skips city query since geo_city not declared!)
-        # and calls 1-arg search ONCE without top_k / session_context!
+        # Narrow readers cannot enforce the authenticated window. Never send private queries.
         rows = await mbridge.query_location_memories(
             place_name="转角咖啡馆",
             city="晨光城",
@@ -925,9 +935,9 @@ async def test_memory_bridge_legacy_peer_no_typeerror_fallback() -> None:
             external_bridge=legacy,
             include_local=False,
         )
-        assert legacy.geo_calls == 1
-        assert legacy.search_calls == 1
-        assert {r["id"] for r in rows} == {"leg_1", "leg_2"}
+        assert legacy.geo_calls == 0
+        assert legacy.search_calls == 0
+        assert rows == []
 
         # Group scope strictly isolated
         assert await mbridge.query_location_memories(

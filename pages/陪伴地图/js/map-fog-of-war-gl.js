@@ -88,22 +88,25 @@ export function buildFlatQuadGridBuffers(steps = 8) {
 export function buildFogUniformPayload(state) {
   const centers = new Float32Array(MAX_FOG_LIT_PLACES * 3);
   const radiiKm = new Float32Array(MAX_FOG_LIT_PLACES);
-  const visible = Boolean(state?.showFog);
+  const familiarity = String(state?.world?.world_familiarity || "").trim().toLowerCase();
+  const visible = Boolean(state?.showFog) && familiarity !== "all_known";
   const places = (state?.places || []).filter(
     (p) => p && Number.isFinite(Number(p.lat)) && Number.isFinite(Number(p.lng))
   );
   const currentId = state?.scene_snapshot?.place_id || "";
+  const selectedId = state?.selectedPlaceId || "";
 
   const litList = [];
   for (const p of places) {
     const isCurrent = Boolean(currentId && p.place_id === currentId);
+    const isSelected = Boolean(selectedId && p.place_id === selectedId);
     const isLit = isCurrent || !isPlaceUndiscovered(p, state?.world, true);
     if (!isLit) continue;
     litList.push({
       lat: Number(p.lat),
       lng: Number(p.lng),
       radiusKm: isCurrent ? 1.08 : p.indoor_space_id ? 0.92 : 0.78,
-      priority: isCurrent ? 3 : p.indoor_space_id ? 2 : 1,
+      priority: isCurrent ? 4 : isSelected ? 3 : p.indoor_space_id ? 2 : 1,
     });
   }
 
@@ -114,29 +117,34 @@ export function buildFogUniformPayload(state) {
     Number.isFinite(Number(snap.latitude)) &&
     Number.isFinite(Number(snap.longitude))
   ) {
-    litList.push({ lat: Number(snap.latitude), lng: Number(snap.longitude), radiusKm: 1.08, priority: 3 });
+    litList.push({ lat: Number(snap.latitude), lng: Number(snap.longitude), radiusKm: 1.08, priority: 4 });
   }
 
   litList.sort((a, b) => b.priority - a.priority);
-  const count = Math.min(MAX_FOG_LIT_PLACES, litList.length);
-  const litItems = [];
+  const allLitItems = litList.map((item) => ({
+    lat: item.lat,
+    lng: item.lng,
+    radiusKm: item.radiusKm,
+    priority: item.priority,
+    vec: computeSubsolarUnitVec(item.lat, item.lng),
+  }));
+  const count = Math.min(MAX_FOG_LIT_PLACES, allLitItems.length);
   for (let i = 0; i < count; i += 1) {
-    const item = litList[i];
-    const vec = computeSubsolarUnitVec(item.lat, item.lng);
-    centers[i * 3] = vec[0];
-    centers[i * 3 + 1] = vec[1];
-    centers[i * 3 + 2] = vec[2];
+    const item = allLitItems[i];
+    centers[i * 3] = item.vec[0];
+    centers[i * 3 + 1] = item.vec[1];
+    centers[i * 3 + 2] = item.vec[2];
     radiiKm[i] = item.radiusKm;
-    litItems.push({ lat: item.lat, lng: item.lng, radiusKm: item.radiusKm, vec });
   }
 
   return {
     visible,
     litCount: count,
+    allLitCount: allLitItems.length,
     totalCount: places.length,
     centers,
     radiiKm,
-    litItems,
+    litItems: allLitItems,
   };
 }
 
@@ -168,10 +176,12 @@ export function bakeSphericalFogSdfTexture(
     cosLng[x] = Math.cos(lng);
   }
 
-  const count = Math.min(MAX_FOG_LIT_PLACES, litCount);
+  const count = Array.isArray(centers) ? centers.length : Math.min(MAX_FOG_LIT_PLACES, litCount);
+  const useItemArr = Array.isArray(centers);
   const rOffsets = new Float32Array(count);
   for (let i = 0; i < count; i += 1) {
-    rOffsets[i] = Math.max(0, (radiiKm[i] || 0.78) - 0.78);
+    const r = useItemArr ? centers[i]?.radiusKm : radiiKm[i];
+    rOffsets[i] = Math.max(0, (r || 0.78) - 0.78);
   }
 
   let ptr = 0;
@@ -186,10 +196,17 @@ export function bakeSphericalFogSdfTexture(
 
       let minDist = 20000.0;
       for (let i = 0; i < count; i += 1) {
-        const o = i * 3;
-        const dx = nx - centers[o];
-        const dy = ny - centers[o + 1];
-        const dz = nz - centers[o + 2];
+        let cx, cy, cz;
+        if (useItemArr) {
+          const v = centers[i].vec;
+          cx = v[0]; cy = v[1]; cz = v[2];
+        } else {
+          const o = i * 3;
+          cx = centers[o]; cy = centers[o + 1]; cz = centers[o + 2];
+        }
+        const dx = nx - cx;
+        const dy = ny - cy;
+        const dz = nz - cz;
         const halfChord = 0.5 * Math.sqrt(dx * dx + dy * dy + dz * dz);
         const distKm = EARTH_DIAMETER_KM * Math.asin(halfChord > 1 ? 1 : halfChord);
         const dEff = Math.max(0, distKm - rOffsets[i]);
@@ -289,7 +306,7 @@ export function cullLitPlacesToBounds(
     Number.isFinite(bounds.north);
 
   let count = 0;
-  if (!hasBounds || bounds.east < bounds.west) {
+  if (!hasBounds) {
     count = Math.min(MAX_FOG_LIT_PLACES, litItems.length);
     for (let i = 0; i < count; i += 1) {
       const it = litItems[i];
@@ -306,12 +323,17 @@ export function cullLitPlacesToBounds(
   const lngPad = padKm / Math.max(15.0, 111.0 * Math.cos(midLat * DEG2RAD));
   const minLat = bounds.south - latPad;
   const maxLat = bounds.north + latPad;
+  const wrapsDateline = bounds.east < bounds.west;
   const minLng = bounds.west - lngPad;
   const maxLng = bounds.east + lngPad;
 
   for (let i = 0; i < litItems.length && count < MAX_FOG_LIT_PLACES; i += 1) {
     const it = litItems[i];
-    if (it.lat < minLat || it.lat > maxLat || it.lng < minLng || it.lng > maxLng) continue;
+    if (it.lat < minLat || it.lat > maxLat) continue;
+    const lngOk = wrapsDateline
+      ? (it.lng >= minLng || it.lng <= maxLng)
+      : (it.lng >= minLng && it.lng <= maxLng);
+    if (!lngOk) continue;
     centers[count * 3] = it.vec[0];
     centers[count * 3 + 1] = it.vec[1];
     centers[count * 3 + 2] = it.vec[2];
@@ -623,9 +645,10 @@ function collectSharedUniforms(gl, prog) {
 }
 
 function computeLitFingerprint(payload) {
-  let acc = `${payload.litCount}|`;
-  for (let i = 0; i < payload.litCount; i += 1) {
-    const it = payload.litItems[i];
+  const list = Array.isArray(payload.litItems) ? payload.litItems : [];
+  let acc = `${list.length}|`;
+  for (let i = 0; i < list.length; i += 1) {
+    const it = list[i];
     acc += `${it.lat.toFixed(4)},${it.lng.toFixed(4)},${it.radiusKm.toFixed(2)};`;
   }
   return acc;
@@ -722,7 +745,7 @@ export function createFogOfWarCustomLayer(
 
   const uploadSdfTextureIfDirty = (gl) => {
     if (!hasTexSupport || !sdfTex || !sdfDirty) return;
-    bakeSphericalFogSdfTexture(litCenters, litRadiiKm, litCount, {
+    bakeSphericalFogSdfTexture(litItems.length ? litItems : litCenters, litRadiiKm, litItems.length || litCount, {
       width: FOG_SDF_WIDTH,
       height: FOG_SDF_HEIGHT,
       outData: sdfPixelsBuf,

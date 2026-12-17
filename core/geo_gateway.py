@@ -8,11 +8,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
-import gzip
 import json
-import logging
 import math
 import re
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
@@ -22,8 +21,10 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urlparse, urlunparse
 from uuid import uuid4
 
+from . import diagnostics
 from .city_seeds import CURATED_CITIES as _CANONICAL_CURATED_CITIES
-from .coord_transform import gcj02_to_wgs84, haversine_km, is_in_china_mainland, wgs84_to_gcj02
+from .weather_service import is_valid_timezone
+from .coord_transform import checked_lat_lng, gcj02_to_wgs84, haversine_km, is_in_china_mainland, wgs84_to_gcj02
 from .world_models import resolve_tile_theme_id
 from .proxy_config import (
     ALLOWED_TILE_STYLE_PROXY_HOSTS,
@@ -42,7 +43,6 @@ from .proxy_config import (
     validate_photorealistic_3d_config,
 )
 from .storage import MapStorage
-from .style_optimizer import consolidate_transportation_layers
 from .tile_cache import (
     DEFAULT_DISK_CACHE_MAX_MB,
     MAX_DISK_CACHE_CAP_MB,
@@ -51,12 +51,6 @@ from .tile_cache import (
     assert_tos_cacheable,
 )
 from .world_models import PlaceNode
-
-logger = logging.getLogger(__name__)
-
-OPENFREEMAP_LIBERTY_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
-OPENFREEMAP_DARK_STYLE_URL = "https://tiles.openfreemap.org/styles/dark"
-OPENFREEMAP_BRIGHT_STYLE_URL = "https://tiles.openfreemap.org/styles/bright"
 
 PHOTOREALISTIC_3D_SETUP_STEPS: tuple[dict[str, str], ...] = (
     {
@@ -341,13 +335,9 @@ def _extract_wiki_page_coords(page: Mapping[str, Any]) -> tuple[float, float] | 
     if not isinstance(first, Mapping):
         return None
     try:
-        plat = float(first["lat"])
-        plng = float(first["lon"])
-    except (KeyError, TypeError, ValueError):
+        return checked_lat_lng(first["lat"], first["lon"])
+    except (KeyError, ValueError):
         return None
-    if not (math.isfinite(plat) and math.isfinite(plng)):
-        return None
-    return plat, plng
 
 
 def _wiki_title_overlap_score(title: str, query: str) -> float:
@@ -414,7 +404,7 @@ def select_best_wiki_page(
                 dist_km = haversine_km(float(lat), float(lng), p_coords[0], p_coords[1])
                 if mode in ("search", "geosearch") and dist_km > float(max_distance_km):
                     continue
-            elif mode == "search":
+            elif mode == "search" or (mode == "geosearch" and "coordinates" in page):
                 # Strict Haversine guard: reject missing-coord search hits when lat/lng are provided
                 continue
 
@@ -585,7 +575,13 @@ class GeoGateway:
     def __init__(self, storage: MapStorage, config: dict[str, Any]) -> None:
         self.storage = storage
         self.config = dict(config)
-        self._proxy_probe_cache: tuple[float, bool] | None = None
+        self._search_revision = 0
+        self._probes_stopped = False
+        self._nominatim_gate = threading.Lock()
+        self._next_nominatim = 0.0
+        self._proxy_probe_cache: tuple[object, str, float, bool] | None = None
+        self._probe_lock = threading.Lock()
+        self._probe_tasks: dict[tuple[asyncio.AbstractEventLoop, int, str], asyncio.Task[bool]] = {}
         # Optional server-side AMap proxy callback injected by CompanionBridge (zero raw secrets!)
         self._amap_proxy: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None
         self._amap_proxy_available_fn: Callable[[], bool] = lambda: False
@@ -601,7 +597,6 @@ class GeoGateway:
             max(8, int(self.config.get("tile_cache_max_mb", DEFAULT_DISK_CACHE_MAX_MB))),
         )
         self.disk_cache = DiskMemoryTileCache(cache_dir, max_disk_mb=max_disk_mb)
-        self._active_openfreemap_tile_template: str = ""
         self._inflight: dict[str, asyncio.Future[tuple[bytes, str]]] = {}
         self._search_cache: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
         self._wiki_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
@@ -630,6 +625,7 @@ class GeoGateway:
         amap_proxy_available_fn: Callable[[], bool] | None = None,
     ) -> None:
         """Attach or detach host server-side AMap Web Service proxy (never exposes API keys)."""
+        self._invalidate_search()
         self._amap_proxy = amap_proxy
         if amap_proxy_available_fn is not None:
             self._amap_proxy_available_fn = amap_proxy_available_fn
@@ -653,12 +649,19 @@ class GeoGateway:
             return list(DEFAULT_PROXY_BYPASS_DOMAINS)
         return normalize_bypass_domains(raw, fallback_default=False)
 
+    def _invalidate_search(self) -> None:
+        self._search_revision += 1
+        self._search_cache.clear()
+
     def update_config(self, partial: dict[str, Any]) -> None:
         self.config.update(partial)
         if any(k in partial for k in ("proxy_url", "http_proxy", "proxy_bypass_domains")):
+            # New settings must not wait for DNS or TCP on an obsolete endpoint.
+            self._probe_lock = threading.Lock()
             self._proxy_probe_cache = None
-        if any(k in partial for k in ("amap_js_key", "amap_security_code", "china_provider")):
-            self._search_cache.clear()
+            self._invalidate_search()
+        elif any(k in partial for k in ("amap_js_key", "amap_security_code", "china_provider")):
+            self._invalidate_search()
         if "tile_cache_max_mb" in partial:
             cap_mb = max(8, min(MAX_DISK_CACHE_CAP_MB, int(partial["tile_cache_max_mb"])))
             self.storage.tile_cache_max_mb = cap_mb
@@ -670,8 +673,9 @@ class GeoGateway:
         return now.strftime("%Y-%m")
 
     # ------------------------------------------------------------ Proxy Probe
-    def probe_proxy_sync(self, *, ttl_seconds: float = 30.0) -> bool:
-        """Fast non-blocking TCP probe to check if configured or system proxy is reachable."""
+    def _probe_target(self) -> str:
+        if self._probes_stopped:
+            return ""
         proxy_url = self._effective_proxy_url()
         if not proxy_url:
             env_proxy, mode = resolve_effective_proxy(
@@ -680,14 +684,88 @@ class GeoGateway:
                 bypass_domains=self._bypass_domains(),
             )
             proxy_url = env_proxy or "" if mode == "env" else ""
+        return proxy_url
+
+    def _cached_probe(self, proxy_url: str, ttl_seconds: float = 30.0) -> bool | None:
+        cached = self._proxy_probe_cache
+        if (cached and cached[0] is self._probe_lock and cached[1] == proxy_url
+                and time.monotonic() - cached[2] < ttl_seconds):
+            return cached[3]
+        return None
+
+    def probe_proxy_sync(self, *, ttl_seconds: float = 30.0) -> bool:
+        """Blocking probe for worker threads only. Share with concurrent status snapshots."""
+        lock = self._probe_lock
+        proxy_url = self._probe_target()
         if not proxy_url:
             return False
-        now = time.monotonic()
-        if self._proxy_probe_cache and (now - self._proxy_probe_cache[0]) < ttl_seconds:
-            return self._proxy_probe_cache[1]
-        ok = probe_proxy_tcp_sync(proxy_url, timeout=0.35)
-        self._proxy_probe_cache = (now, ok)
-        return ok
+        with lock:
+            if lock is not self._probe_lock:
+                return False
+            cached = self._cached_probe(proxy_url, ttl_seconds)
+            if cached is not None:
+                return cached
+            ok = probe_proxy_tcp_sync(proxy_url, timeout=0.35)
+            if lock is not self._probe_lock or proxy_url != self._probe_target():
+                return False
+            self._proxy_probe_cache = (lock, proxy_url, time.monotonic(), ok)
+            return ok
+
+    async def probe_proxy(self) -> bool:
+        """Share one worker per loop and settings revision, even if a caller cancels."""
+        proxy_url = self._probe_target()
+        if not proxy_url:
+            return False
+        cached = self._cached_probe(proxy_url)
+        if cached is not None:
+            return cached
+        key = (asyncio.get_running_loop(), self._search_revision, proxy_url)
+        task = self._probe_tasks.get(key)
+        if task is None:
+            task = asyncio.create_task(asyncio.to_thread(self.probe_proxy_sync))
+            self._probe_tasks[key] = task
+
+            def finished(done: asyncio.Task[bool]) -> None:
+                self._probe_tasks.pop(key, None)
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(finished)
+        try:
+            reachable = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled() and not asyncio.current_task().cancelling():
+                return False
+            raise
+        return reachable and key[1] == self._search_revision and key[2] == self._probe_target()
+
+    def resume_probes(self) -> None:
+        self._probes_stopped = False
+
+    async def shutdown_probes(self) -> None:
+        """Invalidate pending results before draining workers on their owning loop."""
+        self._probes_stopped = True
+        self._invalidate_search()
+        self._probe_lock = threading.Lock()
+        self._proxy_probe_cache = None
+        current = asyncio.get_running_loop()
+        local = []
+        for (loop, _, _), task in self._probe_tasks.copy().items():
+            if loop is current:
+                local.append(task)
+            elif not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(task.cancel)
+                except RuntimeError:
+                    if not loop.is_closed():
+                        raise
+        if local:
+            # System DNS can outlive its caller. A detached worker cannot publish
+            # results across the lock generation or touch plugin storage.
+            _, pending = await asyncio.wait(local, timeout=2.0)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*local, return_exceptions=True)
 
     # ------------------------------------------------------- 4-Tier Status
     def get_quota_status(self) -> dict[str, Any]:
@@ -733,7 +811,7 @@ class GeoGateway:
         if allow_probe:
             proxy_ok = self.probe_proxy_sync()
         else:
-            proxy_ok = bool(self._proxy_probe_cache[1]) if self._proxy_probe_cache else False
+            proxy_ok = bool(self._cached_probe(self._probe_target()))
         in_china = is_in_china_mainland(role_lat, role_lng)
         own_amap_ready = bool(str(self.config.get("amap_js_key") or "").strip())
         amap_proxy_ready = self.is_amap_proxy_available()
@@ -784,7 +862,7 @@ class GeoGateway:
             "resolved_tier": resolved,
             "world_mode": world_mode,
             "proxy_configured": bool(proxy_url),
-            "proxy_url": proxy_url,
+            "proxy_url": "",
             "proxy_reachable": proxy_ok,
             "in_china_mainland": in_china,
             "china_no_key_hint": china_no_key_hint,
@@ -1107,11 +1185,8 @@ class GeoGateway:
         - Enforces per-provider cooldown & 10s sliding window rate limit.
         """
         raw_provider = str(provider or "").strip()
-        low_provider = raw_provider.lower()
-        if low_provider in ("openfreemap_vector", "vector3d"):
-            return self._schedule_openfreemap_vector_prefetch(
-                z, x, y, wait_for_completion=wait_for_completion
-            )
+        if raw_provider.lower() == "vector3d":
+            raw_provider = "osm"
         if raw_provider == "terrain":
             raw_provider = "aws_terrarium"
         elif raw_provider == "esri_imagery":
@@ -1123,8 +1198,8 @@ class GeoGateway:
         persist_disk = self._should_persist_source_to_disk(normalized)
 
         zi = int(z)
-        if zi > max_z:
-            return {
+        if normalized == "osm" or zi > max_z:
+            skipped = {
                 "ok": True,
                 "provider": normalized,
                 "z": zi,
@@ -1135,11 +1210,14 @@ class GeoGateway:
                 "already_cached": 0,
                 "neighbors_checked": 0,
                 "skipped": True,
-                "reason": "zoom_out_of_range",
+                "reason": "viewport_only" if normalized == "osm" else "zoom_out_of_range",
                 "maxzoom": max_z,
                 "rate_limited": False,
                 "persist_disk": persist_disk,
             }
+            if wait_for_completion:
+                return asyncio.sleep(0, result=skipped)
+            return skipped
 
         neighbors = self.compute_neighbor_tiles(
             z, x, y, max_z=max_z, max_neighbors=self._prefetch_max_neighbors
@@ -1233,135 +1311,6 @@ class GeoGateway:
                 pass
         return summary
 
-    def _schedule_openfreemap_vector_prefetch(
-        self,
-        z: int,
-        x: int,
-        y: int,
-        *,
-        wait_for_completion: bool = False,
-    ) -> dict[str, Any] | Awaitable[dict[str, Any]]:
-        """Rate-limited 1-ring neighborhood `.pbf` prefetch for OpenFreeMap vector3d/night tiles."""
-        zi, xi, yi = int(z), int(x), int(y)
-        if zi < 0 or zi > 20 or xi < 0 or yi < 0 or xi >= (1 << zi) or yi >= (1 << zi):
-            raise ValueError(f"Tile coordinates out of range: z={zi}, x={xi}, y={yi}")
-        template = str(self._active_openfreemap_tile_template or "").strip()
-        if not template or "{z}" not in template or "{x}" not in template or "{y}" not in template:
-            res_skip: dict[str, Any] = {
-                "ok": True,
-                "provider": "openfreemap_vector",
-                "z": zi,
-                "x": xi,
-                "y": yi,
-                "scheduled": 0,
-                "prefetched": 0,
-                "already_cached": 0,
-                "neighbors_checked": 0,
-                "skipped": True,
-                "reason": "no_active_template",
-                "rate_limited": False,
-                "persist_disk": True,
-            }
-            if wait_for_completion:
-                async def _noop_skip() -> dict[str, Any]:
-                    return res_skip
-                return _noop_skip()
-            return res_skip
-
-        # OpenFreeMap vector tiles clamp at maxzoom=14; overzoomed z15..18 map cleanly to their z14 parent tile.
-        eff_z = min(zi, 14)
-        shift = zi - eff_z
-        eff_x = xi >> shift
-        eff_y = yi >> shift
-        neighbors = self.compute_neighbor_tiles(
-            eff_z, eff_x, eff_y, max_z=14, max_neighbors=self._prefetch_max_neighbors
-        )
-
-        now = time.monotonic()
-        self._prefetch_window_hits = [ts for ts in self._prefetch_window_hits if (now - ts) < 10.0]
-        last_src = self._prefetch_last_by_source.get("openfreemap_vector", -1e9)
-        if (
-            (now - last_src) < self._prefetch_min_interval_sec
-            or len(self._prefetch_window_hits) >= self._prefetch_max_per_10s
-        ):
-            res_rl: dict[str, Any] = {
-                "ok": True,
-                "provider": "openfreemap_vector",
-                "z": eff_z,
-                "x": eff_x,
-                "y": eff_y,
-                "scheduled": 0,
-                "prefetched": 0,
-                "already_cached": 0,
-                "neighbors_checked": len(neighbors),
-                "rate_limited": True,
-                "persist_disk": True,
-            }
-            if wait_for_completion:
-                async def _noop_rl() -> dict[str, Any]:
-                    return res_rl
-                return _noop_rl()
-            return res_rl
-
-        to_fetch_urls: list[str] = []
-        already_cached = 0
-        for nz, nx, ny in neighbors:
-            u = template.replace("{z}", str(nz)).replace("{x}", str(nx)).replace("{y}", str(ny))
-            if self.disk_cache.get_mem(f"proxy:{u}") is not None:
-                already_cached += 1
-                continue
-            to_fetch_urls.append(u)
-
-        self._prefetch_last_by_source["openfreemap_vector"] = now
-        self._prefetch_window_hits.append(now)
-
-        summary: dict[str, Any] = {
-            "ok": True,
-            "provider": "openfreemap_vector",
-            "z": eff_z,
-            "x": eff_x,
-            "y": eff_y,
-            "scheduled": len(to_fetch_urls),
-            "prefetched": len(to_fetch_urls),
-            "already_cached": already_cached,
-            "neighbors_checked": len(neighbors),
-            "rate_limited": False,
-            "persist_disk": True,
-        }
-
-        async def _warm_vec_batch() -> dict[str, Any]:
-            if not to_fetch_urls:
-                return summary
-            sem = asyncio.Semaphore(4)
-            warmed = 0
-
-            async def _warm_one(url: str) -> None:
-                nonlocal warmed
-                async with sem:
-                    try:
-                        await self.fetch_allowlisted_proxy_url(url)
-                        warmed += 1
-                    except Exception:
-                        pass
-
-            await asyncio.gather(*(_warm_one(u) for u in to_fetch_urls))
-            return {**summary, "prefetched": warmed}
-
-        if wait_for_completion:
-            return _warm_vec_batch()
-        if to_fetch_urls:
-            try:
-                loop = asyncio.get_running_loop()
-                task: asyncio.Task[Any] = loop.create_task(
-                    _warm_vec_batch(),
-                    name=f"map_prefetch_ofm_{eff_z}_{eff_x}_{eff_y}",
-                )
-                self._prefetch_tasks.add(task)
-                task.add_done_callback(self._prefetch_tasks.discard)
-            except RuntimeError:
-                pass
-        return summary
-
     async def shutdown_prefetch(self) -> None:
         """Cancel any in-flight background tile prefetch tasks and flush pending disk writes cleanly."""
         tasks = list(self._prefetch_tasks)
@@ -1446,7 +1395,6 @@ class GeoGateway:
             parsed_clean = urlparse(clean_url)
             low_u = clean_url.lower()
             host = (parsed_clean.hostname or "").lower()
-            clean_path = (parsed_clean.path or "").rstrip("/").lower()
             is_esri = host.endswith("arcgisonline.com")
             is_ephemeral = (
                 is_esri
@@ -1455,18 +1403,7 @@ class GeoGateway:
                 or ("gibs.earthdata.nasa.gov" in host and ("imerg_" in low_u or "modis_" in low_u))
             )
             is_wiki = host.endswith("wikipedia.org") or host.endswith("wikimedia.org")
-            is_planet_tilejson = host == "tiles.openfreemap.org" and clean_path in ("/planet", "/backup_planet")
-            # Immutable versioned sprite JSON/PNGs (e.g. /sprites/ofm_f384/ofm.json) stay cached 7 days,
-            # preventing 30-min JSON expiry skew against 7-day PNG cache!
-            is_meta = (
-                not is_sprite_asset
-                and (
-                    is_planet_tilejson
-                    or clean_url.endswith("/liberty")
-                    or clean_url.endswith(".json")
-                    or "/styles/" in clean_url
-                )
-            )
+            is_meta = not is_sprite_asset and (clean_url.endswith(".json") or "/styles/" in clean_url)
             if is_esri:
                 ttl = 1800
             elif is_ephemeral:
@@ -2070,349 +2007,35 @@ class GeoGateway:
             "layers": layers,
         }
 
-    def _enhance_openfreemap_style(
-        self,
-        raw_style: dict[str, Any],
-        *,
-        theme_id: str,
-        tile_base_url: str,
-        resolved_sources: dict[str, dict[str, Any]] | None = None,
-        style_mode: str = "vector3d",
-    ) -> dict[str, Any]:
-        """Rewrite OpenFreeMap style (Liberty/Dark/Bright) for local cached proxy, 3D Globe, Terrarium DEM, NASA Night & 3D buildings."""
-        eff_theme = resolve_tile_theme_id(theme_id)
-        tokens = THEME_STYLE_TOKENS.get(eff_theme, THEME_STYLE_TOKENS["muji_paper"])
-        is_night = style_mode == "night"
-        is_classic = style_mode == "classic"
-        style = copy.deepcopy(raw_style)
-        style["projection"] = {"type": "globe"}
-        style["sky"] = self._build_sky_config(theme_id, satellite=False, night=is_night)
-        style["light"] = {
-            "anchor": "viewport",
-            "color": "#a8c7fa" if (is_night or eff_theme == "starlight_blueprint") else "#f7f1e6",
-            "intensity": 0.28 if is_night else 0.32,
-            "position": [1.2, 210, 42],
-        }
-
-        # Rewrite top-level sprite & glyphs through our SSRF-safe cached proxy
-        if isinstance(style.get("sprite"), str) and style["sprite"].startswith("https://"):
-            style["sprite"] = self._proxy_url_for(style["sprite"], tile_base_url)
-        elif isinstance(style.get("sprite"), list):
-            for entry in style["sprite"]:
-                if isinstance(entry, dict) and isinstance(entry.get("url"), str) and entry["url"].startswith("https://"):
-                    entry["url"] = self._proxy_url_for(entry["url"], tile_base_url)
-        if isinstance(style.get("glyphs"), str) and style["glyphs"].startswith("https://"):
-            style["glyphs"] = self._proxy_url_for(style["glyphs"], tile_base_url)
-
-        # Rewrite vector sources + inline TileJSON tiles + clamp maxzoom=14 for razor-sharp overzoom!
-        sources = style.get("sources")
-        if not isinstance(sources, dict):
-            sources = {}
-            style["sources"] = sources
-        vector_source_id = "openmaptiles"
-        for src_id, src_def in list(sources.items()):
-            if not isinstance(src_def, dict):
-                continue
-            if src_def.get("type") == "vector":
-                vector_source_id = src_id
-            if resolved_sources and src_id in resolved_sources:
-                tilejson = resolved_sources[src_id]
-                merged = {k: v for k, v in src_def.items() if k != "url"}
-                if isinstance(tilejson.get("tiles"), list):
-                    for raw_u in tilejson["tiles"]:
-                        if (
-                            isinstance(raw_u, str)
-                            and raw_u.startswith("https://tiles.openfreemap.org/")
-                            and "{z}" in raw_u
-                            and raw_u.lower().endswith(".pbf")
-                        ):
-                            self._active_openfreemap_tile_template = raw_u
-                            break
-                    merged["tiles"] = [
-                        self._proxy_url_for(u, tile_base_url) for u in tilejson["tiles"] if isinstance(u, str)
-                    ]
-                if tilejson.get("attribution"):
-                    merged["attribution"] = tilejson["attribution"]
-                if isinstance(tilejson.get("bounds"), list):
-                    merged["bounds"] = tilejson["bounds"]
-                merged["minzoom"] = int(tilejson.get("minzoom", merged.get("minzoom", 0)))
-                merged["maxzoom"] = min(14, int(tilejson.get("maxzoom", merged.get("maxzoom", 14))))
-                sources[src_id] = merged
-            else:
-                if isinstance(src_def.get("url"), str) and src_def["url"].startswith("https://"):
-                    src_def["url"] = self._proxy_url_for(src_def["url"], tile_base_url)
-                if isinstance(src_def.get("tiles"), list):
-                    for raw_u in src_def["tiles"]:
-                        if (
-                            isinstance(raw_u, str)
-                            and raw_u.startswith("https://tiles.openfreemap.org/")
-                            and "{z}" in raw_u
-                            and raw_u.lower().endswith(".pbf")
-                        ):
-                            self._active_openfreemap_tile_template = raw_u
-                            break
-                    src_def["tiles"] = [
-                        self._proxy_url_for(u, tile_base_url) for u in src_def["tiles"] if isinstance(u, str)
-                    ]
-                if src_def.get("type") == "vector":
-                    src_def["maxzoom"] = min(14, int(src_def.get("maxzoom", 14)))
-
-        # Attach FREE AWS Terrarium 3D terrain & hillshade DEM sources
-        sources.update(self._build_terrain_dem_sources(tile_base_url))
-
-        layers = style.get("layers")
-        if not isinstance(layers, list):
-            layers = []
-            style["layers"] = layers
-
-        # For Night mode: layer real NASA VIIRS Black Marble city lights (z0-z8) smoothly over OpenFreeMap Dark vector cartography (z8-z19)
-        if is_night:
-            sources["nasa-black-marble"] = {
-                "type": "raster",
-                "tiles": [self._tile_template_for("nasa_black_marble", tile_base_url)],
-                "tileSize": 256,
-                "minzoom": 0,
-                "maxzoom": 8,
-                "attribution": ALLOWED_OPEN_TILE_SOURCES["nasa_black_marble"]["attribution"],
-            }
-            bm_insert_idx = next(
-                (i for i, lyr in enumerate(layers) if isinstance(lyr, dict) and lyr.get("type") == "symbol"),
-                len(layers),
-            )
-            layers.insert(
-                bm_insert_idx,
-                {
-                    "id": "nasa-black-marble-layer",
-                    "type": "raster",
-                    "source": "nasa-black-marble",
-                    "minzoom": 0,
-                    "maxzoom": 13,
-                    "paint": {
-                        "raster-fade-duration": 80,
-                        "raster-opacity": ["interpolate", ["linear"], ["zoom"], 0, 1.0, 7.0, 0.94, 9.2, 0.14, 11.5, 0.0],
-                        "raster-contrast": 0.12,
-                        "raster-brightness-max": 0.96,
-                    },
-                },
-            )
-
-        # Remove pale-white Natural Earth shaded raster overlay on vector3d so global view stays rich, crisp & never whitewashes!
-        if style_mode == "vector3d":
-            layers[:] = [
-                lyr for lyr in layers
-                if not (isinstance(lyr, dict) and str(lyr.get("id") or "").lower() in ("natural_earth", "ne2_shaded"))
-            ]
-            sources.pop("ne2_shaded", None)
-
-        # Insert subtle terrain hillshade above background/landcover and below roads/buildings (off by default on flat vector3d cities to keep streets crisp & save DEM bandwidth)
-        if not any(isinstance(lyr, dict) and lyr.get("id") == "world-terrain-hillshade" for lyr in layers):
-            insert_idx = min(2, len(layers))
-            for idx, lyr in enumerate(layers):
-                if isinstance(lyr, dict) and lyr.get("type") in ("line", "fill-extrusion", "symbol"):
-                    insert_idx = idx
-                    break
-            hs_layer = self._build_hillshade_layer(
-                exaggeration=0.15 if style_mode == "vector3d" else 0.18,
-                night=(is_night or theme_id == "starlight_blueprint"),
-            )
-            if style_mode == "vector3d":
-                hs_layer["minzoom"] = 6
-                hs_layer["maxzoom"] = 12
-            layers.insert(insert_idx, hs_layer)
-
-        bldg_paint = {
-            "fill-extrusion-color": [
-                "interpolate",
-                ["linear"],
-                ["coalesce", ["get", "render_height"], ["get", "height"], 12],
-                0,
-                "#182338" if is_night else tokens["building_base"],
-                25,
-                "#2a3f63" if is_night else tokens["building_mid"],
-                80,
-                "#4d6b99" if is_night else tokens["building_tall"],
-            ],
-            "fill-extrusion-height": [
-                "interpolate",
-                ["linear"],
-                ["zoom"],
-                13.5,
-                0,
-                14.5,
-                ["coalesce", ["get", "render_height"], ["get", "height"], 12],
-            ],
-            "fill-extrusion-base": [
-                "interpolate",
-                ["linear"],
-                ["zoom"],
-                13.5,
-                0,
-                14.5,
-                ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0],
-            ],
-            "fill-extrusion-opacity": 1.0,
-            "fill-extrusion-vertical-gradient": True,
-        }
-
-        has_extrusion = False
-        # Clean single-language Simplified Chinese label expression: prefers name:zh-Hans,
-        # and cleanly strips duplicate Traditional/regional suffixes after "/", ";", "／", or "；".
-        zh_text_field = [
-            "let",
-            "raw",
-            [
-                "coalesce",
-                ["get", "name:zh-Hans"],
-                ["get", "name:zh"],
-                ["get", "name_zh"],
-                ["get", "name:latin"],
-                ["get", "name"],
-                "",
-            ],
-            [
-                "let",
-                "s1",
-                [
-                    "case",
-                    [">=", ["index-of", "/", ["var", "raw"]], 0],
-                    ["slice", ["var", "raw"], 0, ["index-of", "/", ["var", "raw"]]],
-                    ["var", "raw"],
-                ],
-                [
-                    "let",
-                    "s2",
-                    [
-                        "case",
-                        [">=", ["index-of", ";", ["var", "s1"]], 0],
-                        ["slice", ["var", "s1"], 0, ["index-of", ";", ["var", "s1"]]],
-                        ["var", "s1"],
+    @staticmethod
+    def add_local_buildings(style, sources, theme_id):
+        """Add building geometry from mounted city archives to the street globe."""
+        if not sources:
+            return
+        tokens = THEME_STYLE_TOKENS.get(resolve_tile_theme_id(theme_id), THEME_STYLE_TOKENS["muji_paper"])
+        height = ["to-number", ["get", "render_height"], ["get", "height"], 12]
+        floor = ["to-number", ["get", "render_min_height"], ["get", "min_height"], 0]
+        for index, source in enumerate(sources):
+            key = f"local-city-{index}"
+            style["sources"][key] = source
+            style["layers"].append({
+                "id": f"{key}-building-3d",
+                "type": "fill-extrusion",
+                "source": key,
+                "source-layer": "building",
+                "minzoom": 13.5,
+                "filter": ["!=", ["get", "hide_3d"], True],
+                "paint": {
+                    "fill-extrusion-opacity": 1.0,
+                    "fill-extrusion-height": ["interpolate", ["linear"], ["zoom"], 13.5, 0, 14.5, height],
+                    "fill-extrusion-base": ["interpolate", ["linear"], ["zoom"], 13.5, 0, 14.5, floor],
+                    "fill-extrusion-color": [
+                        "interpolate", ["linear"], height,
+                        0, tokens["building_base"], 28, tokens["building_mid"], 85, tokens["building_tall"],
                     ],
-                    [
-                        "case",
-                        [">=", ["index-of", "；", ["var", "s2"]], 0],
-                        ["slice", ["var", "s2"], 0, ["index-of", "；", ["var", "s2"]]],
-                        [
-                            "case",
-                            [">=", ["index-of", "／", ["var", "s2"]], 0],
-                            ["slice", ["var", "s2"], 0, ["index-of", "／", ["var", "s2"]]],
-                            ["var", "s2"],
-                        ],
-                    ],
-                ],
-            ],
-        ]
-        for layer in layers:
-            if not isinstance(layer, dict):
-                continue
-            lid = str(layer.get("id") or "").lower()
-            ltype = layer.get("type")
-            if ltype == "fill-extrusion":
-                has_extrusion = True
-                layer["minzoom"] = max(float(layer.get("minzoom", 13.5)), 13.5)
-                layer["paint"] = {**(layer.get("paint") or {}), **bldg_paint}
-            elif ltype == "symbol":
-                layout = layer.get("layout")
-                if isinstance(layout, dict) and "text-field" in layout:
-                    tf_text = json.dumps(layout["text-field"], ensure_ascii=False)
-                    if "name" in tf_text:
-                        layout["text-field"] = zh_text_field
-            elif ltype == "background":
-                if is_night:
-                    layer["paint"] = {**(layer.get("paint") or {}), "background-color": "#060b16"}
-                elif theme_id == "starlight_blueprint":
-                    layer["paint"] = {**(layer.get("paint") or {}), "background-color": "#0d1626"}
-                elif style_mode == "vector3d":
-                    # Crisp parchment land tone for refined Google-Earth-grade cartographic contrast
-                    layer["paint"] = {**(layer.get("paint") or {}), "background-color": "#ebe6da"}
-            elif style_mode == "vector3d" and ltype == "fill" and "water" in lid and theme_id != "starlight_blueprint":
-                # Zoom-interpolated luminous cerulean ocean (#2b6cb0 -> #3b82c4 -> #6ca6d6)
-                paint = dict(layer.get("paint") or {})
-                if "fill-color" in paint:
-                    paint["fill-color"] = [
-                        "interpolate",
-                        ["linear"],
-                        ["zoom"],
-                        0,
-                        "#2b6cb0",
-                        4,
-                        "#3b82c4",
-                        10,
-                        "#6ca6d6",
-                    ]
-                    layer["paint"] = paint
-
-        if not has_extrusion and not is_classic:
-            label_idx = next(
-                (i for i, lyr in enumerate(layers) if isinstance(lyr, dict) and lyr.get("type") == "symbol"),
-                len(layers),
-            )
-            layers.insert(
-                label_idx,
-                {
-                    "id": "building-3d",
-                    "type": "fill-extrusion",
-                    "source": vector_source_id,
-                    "source-layer": "building",
-                    "minzoom": 13.5,
-                    "filter": ["!=", ["get", "hide_3d"], True],
-                    "paint": bldg_paint,
                 },
-            )
-
-        layers[:] = consolidate_transportation_layers(layers)
-
-        meta = dict(style.get("metadata") or {})
-        meta.update(
-            {
-                "mc_style_mode": style_mode,
-                "mc_max_zoom": 19.5 if style_mode == "vector3d" else 19.0,
-                "mc_source_maxzoom": 14,
-                "mc_has_3d_buildings": not is_classic,
-                "mc_has_terrain": True,
-                "mc_terrain_source": "world-terrain-dem",
-                "mc_terrain_exaggeration": 1.35,
-                "mc_has_labels_overlay": False,
-                "mc_labels_layers": [],
-                "mc_has_nasa_black_marble": is_night,
-            }
-        )
-        style["metadata"] = meta
-        return style
-
-    async def _resolve_openfreemap_variant(
-        self,
-        style_url: str,
-        *,
-        theme_id: str,
-        tile_base_url: str,
-        style_mode: str,
-    ) -> dict[str, Any]:
-        raw_bytes, _ctype = await self.fetch_allowlisted_proxy_url(style_url)
-        raw_style = json.loads(raw_bytes.decode("utf-8"))
-        if not isinstance(raw_style, dict) or not raw_style.get("version"):
-            raise ValueError("Invalid OpenFreeMap style document")
-
-        resolved_sources: dict[str, dict[str, Any]] = {}
-        for src_id, src_def in (raw_style.get("sources") or {}).items():
-            if not isinstance(src_def, dict):
-                continue
-            src_url = src_def.get("url")
-            if isinstance(src_url, str) and src_url.startswith("https://"):
-                try:
-                    tj_bytes, _ = await self.fetch_allowlisted_proxy_url(src_url)
-                    tj_doc = json.loads(tj_bytes.decode("utf-8"))
-                    if isinstance(tj_doc, dict) and isinstance(tj_doc.get("tiles"), list):
-                        resolved_sources[src_id] = tj_doc
-                except Exception as tj_exc:
-                    logger.debug("OpenFreeMap TileJSON inline skipped for %s: %s", src_id, tj_exc)
-
-        return self._enhance_openfreemap_style(
-            raw_style,
-            theme_id=theme_id,
-            tile_base_url=tile_base_url,
-            resolved_sources=resolved_sources,
-            style_mode=style_mode,
-        )
+            })
+        style["metadata"].update(mc_has_3d_buildings=True, mc_style_mode="vector3d")
 
     async def build_maplibre_style_resolved(
         self,
@@ -2421,54 +2044,13 @@ class GeoGateway:
         *,
         map_layer_mode: str = "vector3d",
     ) -> dict[str, Any]:
-        """Resolve flagship 3D Vector (OpenFreeMap Liberty), Zero-Key Night Globe (NASA VIIRS + OpenFreeMap Dark), Esri Satellite+Terrain, EOX Sentinel-2, or Classic."""
+        """Build the requested style locally without probing an external style server."""
         mode = (map_layer_mode or "vector3d").strip().lower()
-        if mode == "3d_buildings":
-            mode = "vector3d"
-        if mode in ("satellite", "sentinel2", "raster"):
-            return self.build_maplibre_style(theme_id=theme_id, tile_base_url=tile_base_url, map_layer_mode=mode)
-
-        if mode == "night":
-            try:
-                return await self._resolve_openfreemap_variant(
-                    OPENFREEMAP_DARK_STYLE_URL,
-                    theme_id=theme_id,
-                    tile_base_url=tile_base_url,
-                    style_mode="night",
-                )
-            except Exception as exc:
-                logger.debug("OpenFreeMap Dark unavailable (%s); falling back to NASA Black Marble + Esri Dark Gray", exc)
-                return self.build_maplibre_style(theme_id=theme_id, tile_base_url=tile_base_url, map_layer_mode="night")
-
-        if mode == "classic":
-            try:
-                return await self._resolve_openfreemap_variant(
-                    OPENFREEMAP_BRIGHT_STYLE_URL,
-                    theme_id=theme_id,
-                    tile_base_url=tile_base_url,
-                    style_mode="classic",
-                )
-            except Exception as exc:
-                logger.debug("OpenFreeMap Bright unavailable (%s); falling back to Esri Street Map", exc)
-                return self.build_maplibre_style(theme_id=theme_id, tile_base_url=tile_base_url, map_layer_mode="classic")
-
-        # Flagship vector3d: load & cache OpenFreeMap Liberty style + inline its TileJSON
-        try:
-            return await self._resolve_openfreemap_variant(
-                OPENFREEMAP_LIBERTY_STYLE_URL,
-                theme_id=theme_id,
-                tile_base_url=tile_base_url,
-                style_mode="vector3d",
-            )
-        except Exception as exc:
-            logger.debug("OpenFreeMap 3D vector style unavailable (%s); falling back to cached OSM raster", exc)
-            fallback = self.build_maplibre_style(
-                theme_id=theme_id,
-                tile_base_url=tile_base_url,
-                map_layer_mode="raster",
-            )
-            fallback.setdefault("metadata", {})["mc_style_mode"] = "raster_fallback"
-            return fallback
+        if mode in {"vector3d", "3d_buildings"}:
+            style = self.build_maplibre_style(theme_id, tile_base_url, map_layer_mode="raster")
+            style["metadata"]["mc_style_mode"] = "raster_fallback"
+            return style
+        return self.build_maplibre_style(theme_id, tile_base_url, map_layer_mode=mode)
 
     # --------------------------------------- Google 3D Session + 800 Hard Fuse
     def request_google_3d_session(
@@ -2668,14 +2250,18 @@ class GeoGateway:
             c_norm = cls._normalize_city_token(c_low)
             r_low = region.lower()
 
+            aliases = [
+                cls._normalize_city_token(str(item.get(key) or "").lower())
+                for key in ("en_name", "en", "zh_name", "ja_name", "asciiname", "matched_alias")
+            ]
             score = 0
             if not q_norm:
                 score = 10
-            elif n_norm == q_norm or c_norm == q_norm or n_low == q_raw or c_low == q_raw:
+            elif q_norm in aliases or n_norm == q_norm or c_norm == q_norm or n_low == q_raw or c_low == q_raw:
                 score = 100
             elif n_norm.startswith(q_norm) or c_norm.startswith(q_norm):
                 score = 75
-            elif q_norm in n_norm or q_norm in c_norm:
+            elif q_norm in n_norm or q_norm in c_norm or any(q_norm in alias for alias in aliases):
                 score = 50
             elif q_norm in r_low:
                 score = 20
@@ -2704,6 +2290,7 @@ class GeoGateway:
         city: str = "",
         limit: int = 12,
         mode: str = "all",
+        purpose: str = "search",
     ) -> list[dict[str, Any]]:
         """Google-Earth style global search alias delegating to ``search_poi``."""
         return await self.search_poi(
@@ -2713,7 +2300,7 @@ class GeoGateway:
             lng=lng,
             city=city,
             limit=limit,
-            mode=mode,
+            mode=mode, purpose=purpose,
         )
 
     async def search_poi(
@@ -2726,6 +2313,7 @@ class GeoGateway:
         city: str = "",
         limit: int = 12,
         mode: str = "all",
+        purpose: str = "search",
     ) -> list[dict[str, Any]]:
         """Search direct coords + active world places + curated placebook + AMap proxy / Nominatim / Photon.
 
@@ -2733,6 +2321,8 @@ class GeoGateway:
         to Nominatim and ``osm_tag=place:city`` to Photon, filters out restaurants/streets/POIs,
         and ranks exact local/Chinese city name matches first.
         """
+        if purpose not in ("search", "suggest", "calibrate"):
+            raise ValueError("地名检索用途无效。")
         search_mode = "city" if str(mode or "").strip().lower() == "city" else "all"
         city_only = search_mode == "city"
         raw_q = (query or "").strip()
@@ -2740,20 +2330,40 @@ class GeoGateway:
         q_norm = self._normalize_city_token(q)
         results: list[dict[str, Any]] = []
         seen_names: set[str] = set()
+        seen_city_buckets: dict[tuple[str, int, int], dict[str, Any]] = {}
 
         def _append(item: dict[str, Any]) -> None:
             norm_name = self._normalize_city_token(str(item.get("name") or "")) if city_only else str(item.get("name") or "").lower()
-            key = (
-                f"{norm_name}::{round(float(item.get('lat', 0.0)), 1)}::{round(float(item.get('lng', 0.0)), 1)}"
-                if city_only
-                else f"{str(item.get('name', '')).lower()}::{str(item.get('city', '')).lower()}::{round(float(item.get('lat', 0.0)), 3)}"
-            )
+            lat_f = float(item.get("lat", 0.0))
+            lng_f = float(item.get("lng", 0.0))
+            stable_id = item.get("geonameid") or item.get("place_id")
+            if stable_id:
+                key = f"{item.get('source')}::{stable_id}"
+            else:
+                key = f"{norm_name}::{round(lat_f, 4)}::{round(lng_f, 4)}"
             if key in seen_names:
                 return
+            if city_only and norm_name:
+                bucket = (norm_name, round(lat_f * 5), round(lng_f * 5))
+                existing = seen_city_buckets.get(bucket)
+                if existing is not None:
+                    # Enrich existing cross-source city match without duplicating the same city.
+                    if existing.get("source") == "city_atlas" and item.get("source") == "offline_geocoder_pack":
+                        existing["source"] = "offline_geocoder_pack"
+                    for field in ("en_name", "ja_name", "zh_name", "asciiname", "matched_alias", "geonameid", "country_code", "population"):
+                        if not existing.get(field) and item.get(field):
+                            existing[field] = item[field]
+                    if not existing.get("timezone_known") and item.get("timezone_known") and item.get("timezone"):
+                        existing["timezone"] = item["timezone"]
+                        existing["timezone_known"] = True
+                        existing["timezone_source"] = item.get("timezone_source") or "geocoder"
+                    seen_names.add(key)
+                    return
+                seen_city_buckets[bucket] = item
             seen_names.add(key)
             if lat is not None and lng is not None and not city_only:
                 item["distance_km"] = round(
-                    haversine_km(lat, lng, float(item["lat"]), float(item["lng"])), 2
+                    haversine_km(lat, lng, lat_f, lng_f), 2
                 )
             results.append(item)
 
@@ -2765,14 +2375,23 @@ class GeoGateway:
         if city_only:
             # City-only offline atlas matches (exact/substring on city or region, zero POI noise)
             for item in self._CURATED_CITIES:
-                hay = f"{item['name']} {item['city']} {item['region']}".lower()
+                hay = " ".join(str(item.get(k) or "") for k in ("name", "city", "region", "en", "en_name", "ja_name")).lower()
                 if not q_norm or q_norm in hay or q in hay:
-                    _append({"source": "city_atlas", "kind": "city", "indoor_or_outdoor": "outdoor", **item})
+                    tz_ok = is_valid_timezone(item.get("timezone"))
+                    _append({
+                        "source": "city_atlas",
+                        "kind": "city",
+                        "indoor_or_outdoor": "outdoor",
+                        "timezone_known": tz_ok,
+                        "timezone_source": "preset" if tz_ok else "unknown",
+                        **item,
+                    })
         else:
             # 1. Active world places
             for p in local_places or []:
                 hay = f"{p.name} {p.city} {p.region_name} {p.subtitle} {p.summary} {p.kind}".lower()
                 if not q or q in hay:
+                    tz_ok = is_valid_timezone(p.timezone)
                     _append(
                         {
                             "source": "world",
@@ -2784,6 +2403,8 @@ class GeoGateway:
                             "lat": p.lat,
                             "lng": p.lng,
                             "timezone": p.timezone,
+                            "timezone_known": tz_ok,
+                            "timezone_source": "world" if tz_ok else "unknown",
                             "indoor_or_outdoor": p.indoor_or_outdoor,
                         }
                     )
@@ -2792,30 +2413,47 @@ class GeoGateway:
             for item in CURATED_PLACEBOOK:
                 hay = f"{item['name']} {item['city']} {item['region']} {item['kind']}".lower()
                 if not q or q in hay:
-                    _append({"source": "placebook", **item})
+                    tz_ok = is_valid_timezone(item.get("timezone"))
+                    _append({
+                        "source": "placebook",
+                        "timezone_known": tz_ok,
+                        "timezone_source": "preset" if tz_ok else "unknown",
+                        **item,
+                    })
 
         # 2b. Installed offline bilingual geocoder expansion pack (pack_offline_geocoder_routing_v1, <1ms SQLite FTS5)
         pack_hits_count = 0
-        if raw_q and coord_hit is None and self.offline_geocoder.is_available():
+        if raw_q and coord_hit is None:
             try:
-                pack_hits = self.offline_geocoder.search(
+                # The search itself checks availability under its read lock.
+                pack_hits = await asyncio.to_thread(
+                    self.offline_geocoder.search,
                     raw_q,
                     limit=max(limit, 8),
                     city_only=city_only,
                 )
+                if city_only:
+                    pack_hits = self._rank_city_results(raw_q, pack_hits)
+                before = len(results)
                 for item in pack_hits:
                     _append(item)
-                pack_hits_count = len(pack_hits)
+                pack_hits_count = len(results) - before
             except Exception as exc:
-                logger.debug("Offline geocoder pack search skipped: %s", exc)
+                diagnostics.logger.debug("Offline geocoder pack search skipped: %s", type(exc).__name__)
 
         # 3. Online search enrichment with 5-min LRU cache for instant repeat queries
         own_amap_key_fast = str(self.config.get("amap_js_key") or "").strip()
         skip_online_for_pack = bool(
             city_only and pack_hits_count > 0 and not own_amap_key_fast and not self.is_amap_proxy_available()
         )
-        if raw_q and coord_hit is None and len(results) < limit and not skip_online_for_pack:
-            cache_key = f"{search_mode}|{q}|{city.strip().lower() if not city_only else ''}|{round(lat, 1) if (lat is not None and not city_only) else ''}|{round(lng, 1) if (lng is not None and not city_only) else ''}|{limit}"
+        if raw_q and coord_hit is None and len(results) < limit and not skip_online_for_pack and purpose != "suggest":
+            revision = self._search_revision
+            cache_key = json.dumps((
+                revision, purpose, self.is_amap_proxy_available(), search_mode, q,
+                city.strip().lower() if not city_only else "",
+                round(lat, 1) if lat is not None and not city_only else None,
+                round(lng, 1) if lng is not None and not city_only else None, limit,
+            ))
             cached_online = self._get_cached_search(cache_key)
             if cached_online is not None:
                 for item in cached_online:
@@ -2839,6 +2477,8 @@ class GeoGateway:
                                     "lat": geo_hit["lat"],
                                     "lng": geo_hit["lng"],
                                     "timezone": "Asia/Shanghai",
+                                    "timezone_known": True,
+                                    "timezone_source": "amap",
                                     "indoor_or_outdoor": "outdoor",
                                 }
                             )
@@ -2848,7 +2488,7 @@ class GeoGateway:
                         )
                         online_hits.extend(amap_items)
 
-                if not online_hits and self.is_amap_proxy_available():
+                if revision == self._search_revision and not online_hits and self.is_amap_proxy_available():
                     if city_only:
                         geo_hit = await self.geocode_via_proxy(raw_q)
                         if geo_hit and geo_hit.get("lat") is not None and geo_hit.get("lng") is not None:
@@ -2863,6 +2503,8 @@ class GeoGateway:
                                     "lat": geo_hit["lat"],
                                     "lng": geo_hit["lng"],
                                     "timezone": "Asia/Shanghai",
+                                    "timezone_known": True,
+                                    "timezone_source": "amap",
                                     "indoor_or_outdoor": "outdoor",
                                 }
                             )
@@ -2873,14 +2515,15 @@ class GeoGateway:
                         online_hits.extend(amap_items)
 
                 # 3b. Nominatim (zh-CN bilingual) + Photon online enrichment when proxy reachable
-                if len(results) + len(online_hits) < limit and self.probe_proxy_sync():
+                if (purpose == "search" and revision == self._search_revision and len(results) + len(online_hits) < limit
+                        and await self.probe_proxy()):
                     nom_items = await self._search_nominatim(
                         raw_q,
                         limit=limit - len(results) - len(online_hits),
                         city_only=city_only,
                     )
                     online_hits.extend(nom_items)
-                    if len(results) + len(online_hits) < limit:
+                    if revision == self._search_revision and len(results) + len(online_hits) < limit:
                         photon_items = await self._search_photon(
                             raw_q,
                             lat=None if city_only else lat,
@@ -2893,7 +2536,7 @@ class GeoGateway:
                 if city_only:
                     online_hits = self._rank_city_results(raw_q, online_hits)
 
-                if online_hits:
+                if online_hits and revision == self._search_revision:
                     self._put_cached_search(cache_key, online_hits)
                     for item in online_hits:
                         _append(item)
@@ -3005,10 +2648,10 @@ class GeoGateway:
                     return []
                 data = json.loads(raw_body.decode("utf-8"))
             except Exception as exc:
-                logger.debug("Direct AMap place/text search skipped: %s", exc)
+                diagnostics.logger.debug("Direct AMap place/text search skipped: %s", type(exc).__name__)
                 return []
             if not isinstance(data, dict) or str(data.get("status") or "") != "1":
-                logger.debug(
+                diagnostics.logger.debug(
                     "Direct AMap place/text non-OK: info=%s infocode=%s",
                     data.get("info") if isinstance(data, dict) else "",
                     data.get("infocode") if isinstance(data, dict) else "",
@@ -3098,7 +2741,7 @@ class GeoGateway:
                 return None
             data = json.loads(raw_body.decode("utf-8"))
         except Exception as exc:
-            logger.debug("Direct AMap geocode/geo skipped: %s", exc)
+            diagnostics.logger.debug("Direct AMap geocode/geo skipped: %s", type(exc).__name__)
             return None
 
         if not isinstance(data, dict) or str(data.get("status") or "") != "1":
@@ -3164,7 +2807,7 @@ class GeoGateway:
                 {"query": query, "city": city, "limit": max(1, min(12, int(limit)))},
             )
         except Exception as exc:
-            logger.debug("Server-side AMap POI proxy fallback: %s", exc)
+            diagnostics.logger.debug("Server-side AMap POI proxy fallback: %s", type(exc).__name__)
             return []
         if not isinstance(resp, dict) or not resp.get("ok"):
             return []
@@ -3322,7 +2965,9 @@ class GeoGateway:
                     "kind": osm_val or feat_type or ("city" if city_only else "landmark"),
                     "lat": round(float(coords[1]), 6),
                     "lng": round(float(coords[0]), 6),
-                    "timezone": "Asia/Shanghai",
+                    "timezone": "",
+                    "timezone_known": False,
+                    "timezone_source": "unknown",
                     "indoor_or_outdoor": "outdoor",
                 }
             )
@@ -3335,7 +2980,15 @@ class GeoGateway:
         limit: int = 5,
         city_only: bool = False,
     ) -> list[dict[str, Any]]:
-        """Proxy-aware Nominatim geocoding enrichment."""
+        """Rate-limited explicit searches only. Never used for autocomplete or bulk calibration."""
+        while True:
+            with self._nominatim_gate:
+                now = time.monotonic()
+                wait = self._next_nominatim - now
+                if wait <= 0:
+                    self._next_nominatim = now + 1.0
+                    break
+            await asyncio.sleep(wait)
         params = {
             "q": query,
             "format": "jsonv2",
@@ -3397,7 +3050,9 @@ class GeoGateway:
                     "kind": row_type or ("city" if city_only else "landmark"),
                     "lat": round(lat_val, 6),
                     "lng": round(lng_val, 6),
-                    "timezone": "Asia/Shanghai",
+                    "timezone": "",
+                    "timezone_known": False,
+                    "timezone_source": "unknown",
                     "indoor_or_outdoor": "outdoor",
                 }
             )
@@ -3424,13 +3079,12 @@ class GeoGateway:
           5) Coordinate-verified ``en`` search (extracted English query, ``<= 60 km``)
           6) Ranked ``en`` geosearch (``ggsradius=10000``, ``ggslimit=5``, disaster-filtered)
         """
-        lat_f, lng_f = float(lat), float(lng)
-        rlat = round(lat_f, 3)
-        rlng = round(lng_f, 3)
+        lat_f, lng_f = checked_lat_lng(lat, lng)
+        rad = max(200, min(10000, int(radius_m)))
         clean_q = str(query or "").strip()
         clean_wt = str(wiki_title or "").strip()
         clean_wet = str(wiki_en_title or "").strip()
-        cache_key = f"{rlat:.3f},{rlng:.3f}|{clean_q.lower()}|{clean_wt.lower()}|{clean_wet.lower()}"
+        cache_key = json.dumps([lat_f, lng_f, rad, clean_q, clean_wt, clean_wet], ensure_ascii=False)
         now = time.monotonic()
         hit = self._wiki_cache.get(cache_key)
         if hit is not None and now < hit[0]:
@@ -3438,7 +3092,7 @@ class GeoGateway:
             return copy.deepcopy(hit[1])
 
         wiki_ua = WIKIMEDIA_USER_AGENT
-        rad = max(200, min(10000, int(radius_m)))
+        failed = False
         zh_query, en_query = split_bilingual_wiki_query(clean_q)
 
         async def _query_wiki(
@@ -3448,6 +3102,7 @@ class GeoGateway:
             search_text: str = "",
             exact_title: str = "",
         ) -> dict[str, Any] | None:
+            nonlocal failed
             endpoint = f"https://{lang}.wikipedia.org/w/api.php"
             params: dict[str, Any] = {
                 "action": "query",
@@ -3492,11 +3147,17 @@ class GeoGateway:
                     max_bytes=512 * 1024,
                 )
                 if status != 200:
-                    return None
+                    raise OSError("Wikipedia unavailable")
                 doc = json.loads(raw.decode("utf-8"))
-            except Exception:
+                if "error" in doc or not isinstance(doc.get("query"), Mapping):
+                    raise ValueError("Invalid Wikipedia response")
+                pages = doc["query"].get("pages", {})
+                if not isinstance(pages, Mapping):
+                    raise ValueError("Invalid Wikipedia pages")
+            except Exception as exc:
+                failed = True
+                diagnostics.logger.debug("Wikipedia lookup failed: %s", type(exc).__name__)
                 return None
-            pages = (doc.get("query") or {}).get("pages")
             page = select_best_wiki_page(
                 pages if isinstance(pages, Mapping) else {},
                 lat=lat_f,
@@ -3504,7 +3165,7 @@ class GeoGateway:
                 raw_query=clean_q,
                 target_query=exact_title or search_text or clean_q,
                 mode=mode,
-                max_distance_km=MAX_WIKI_SEARCH_DISTANCE_KM,
+                max_distance_km=rad / 1000.0 if mode == "geosearch" else MAX_WIKI_SEARCH_DISTANCE_KM,
             )
             if not page or not page.get("title"):
                 return None
@@ -3512,6 +3173,7 @@ class GeoGateway:
             title_str = str(page.get("title") or "").strip()
             return {
                 "found": True,
+                "mode": mode,
                 "lang": lang,
                 "title": title_str,
                 "extract": str(page.get("extract") or "").strip(),
@@ -3538,8 +3200,11 @@ class GeoGateway:
         if card is None:
             card = await _query_wiki("en", mode="geosearch", search_text=en_query)
 
+        if card is None and failed:
+            raise OSError("Wikipedia unavailable")
         result = card or {
             "found": False,
+            "mode": "none",
             "lang": "zh",
             "title": clean_q or "",
             "extract": "",
@@ -3549,6 +3214,7 @@ class GeoGateway:
             "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
             "attribution": "Wikipedia / Wikimedia Commons (CC-BY-SA-4.0)",
         }
+        result["radius_m"] = rad
         self._wiki_cache[cache_key] = (now + (24 * 3600 if result["found"] else 600), copy.deepcopy(result))
         self._wiki_cache.move_to_end(cache_key)
         while len(self._wiki_cache) > 256:
@@ -3563,9 +3229,10 @@ class GeoGateway:
         radius_m: int = 400,
     ) -> dict[str, Any]:
         """Fetch zero-key open 360° street-level imagery from Panoramax (preferring fov=360) with KartaView fallback."""
-        lat_f, lng_f = float(lat), float(lng)
+        lat_f, lng_f = checked_lat_lng(lat, lng)
         rad = max(50, min(5000, int(radius_m)))
-        cache_key = f"{round(lat_f, 4):.4f},{round(lng_f, 4):.4f}|{rad}"
+        cache_key = f"{lat_f},{lng_f}|{rad}"
+        failed = False
         now = time.monotonic()
         hit = self._streetview_cache.get(cache_key)
         if hit is not None and now < hit[0]:
@@ -3588,52 +3255,62 @@ class GeoGateway:
                 timeout_seconds=6.0,
                 max_bytes=1024 * 1024,
             )
-            if status == 200:
-                doc = json.loads(raw.decode("utf-8"))
-                for feat in doc.get("features") or []:
-                    if not isinstance(feat, dict):
-                        continue
-                    props = feat.get("properties") or {}
-                    assets = feat.get("assets") or {}
-                    coords = (feat.get("geometry") or {}).get("coordinates") or []
-                    if len(coords) < 2:
-                        continue
-                    p_lng, p_lat = float(coords[0]), float(coords[1])
-                    orient = props.get("pers:interior_orientation") or {}
-                    fov = int(orient.get("field_of_view") or 0)
-                    sd_url = str((assets.get("sd") or {}).get("href") or "")
-                    hd_url = str((assets.get("hd") or {}).get("href") or "")
-                    thumb_url = str((assets.get("thumb") or {}).get("href") or "")
-                    img_url = sd_url or hd_url or thumb_url
-                    if not img_url:
-                        continue
-                    providers = feat.get("providers") or []
-                    author = next(
-                        (str(p.get("name") or "") for p in providers if isinstance(p, dict) and p.get("name")),
-                        "Panoramax Contributor",
-                    )
-                    lic = str(props.get("license") or "CC-BY-SA-4.0")
-                    items.append(
-                        {
-                            "id": str(feat.get("id") or ""),
-                            "provider": "panoramax",
-                            "is_360": fov >= 350,
-                            "field_of_view": fov or 90,
-                            "image_url": img_url,
-                            "hd_url": hd_url or img_url,
-                            "thumb_url": thumb_url or img_url,
-                            "azimuth_deg": float(props.get("view:azimuth") or 0.0),
-                            "captured_at": str(props.get("datetime") or ""),
-                            "author": author,
-                            "license": lic,
-                            "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-                            "lat": round(p_lat, 6),
-                            "lng": round(p_lng, 6),
-                            "distance_m": round(haversine_km(lat_f, lng_f, p_lat, p_lng) * 1000.0, 1),
-                        }
-                    )
+            if status != 200:
+                raise OSError("Panoramax unavailable")
+            doc = json.loads(raw.decode("utf-8"))
+            if "error" in doc or not isinstance(doc.get("features"), list):
+                raise ValueError("Invalid Panoramax response")
+            for feat in doc["features"]:
+                if not isinstance(feat, dict):
+                    continue
+                props = feat.get("properties") or {}
+                assets = feat.get("assets") or {}
+                coords = (feat.get("geometry") or {}).get("coordinates") or []
+                if len(coords) < 2:
+                    continue
+                try:
+                    p_lat, p_lng = checked_lat_lng(coords[1], coords[0])
+                except ValueError:
+                    continue
+                distance = haversine_km(lat_f, lng_f, p_lat, p_lng) * 1000.0
+                if distance > rad:
+                    continue
+                orient = props.get("pers:interior_orientation") or {}
+                fov = int(orient.get("field_of_view") or 0)
+                sd_url = str((assets.get("sd") or {}).get("href") or "")
+                hd_url = str((assets.get("hd") or {}).get("href") or "")
+                thumb_url = str((assets.get("thumb") or {}).get("href") or "")
+                img_url = sd_url or hd_url or thumb_url
+                if not img_url:
+                    continue
+                providers = feat.get("providers") or []
+                author = next(
+                    (str(p.get("name") or "") for p in providers if isinstance(p, dict) and p.get("name")),
+                    "Panoramax Contributor",
+                )
+                lic = str(props.get("license") or "CC-BY-SA-4.0")
+                items.append(
+                    {
+                        "id": str(feat.get("id") or ""),
+                        "provider": "panoramax",
+                        "is_360": fov >= 350,
+                        "field_of_view": fov or 90,
+                        "image_url": img_url,
+                        "hd_url": hd_url or img_url,
+                        "thumb_url": thumb_url or img_url,
+                        "azimuth_deg": float(props.get("view:azimuth") or 0.0),
+                        "captured_at": str(props.get("datetime") or ""),
+                        "author": author,
+                        "license": lic,
+                        "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+                        "lat": round(p_lat, 6),
+                        "lng": round(p_lng, 6),
+                        "distance_m": round(distance, 1),
+                    }
+                )
         except Exception as exc:
-            logger.debug("Panoramax nearby lookup failed: %s", exc)
+            failed = True
+            diagnostics.logger.debug("Panoramax nearby lookup failed: %s", type(exc).__name__)
 
         # 2. Fallback: KartaView v2 API (explicitly api.kartaview.org, never deprecated openstreetcam.org)
         if not items:
@@ -3652,46 +3329,54 @@ class GeoGateway:
                     timeout_seconds=6.0,
                     max_bytes=1024 * 1024,
                 )
-                if status == 200:
-                    doc = json.loads(raw.decode("utf-8"))
-                    rows = (doc.get("result") or {}).get("data") or []
-                    for row in rows:
-                        if not isinstance(row, dict):
-                            continue
-                        try:
-                            p_lat = float(row["lat"])
-                            p_lng = float(row["lng"])
-                        except (KeyError, TypeError, ValueError):
-                            continue
-                        img_url = str(row.get("fileurlProc") or row.get("fileurlLTh") or "").strip()
-                        if not img_url:
-                            continue
-                        proj = str(row.get("projection") or "").upper()
-                        fov = int(row.get("fieldOfView") or (360 if "SPHERE" in proj or "EQUI" in proj else 90))
-                        items.append(
-                            {
-                                "id": str(row.get("id") or ""),
-                                "provider": "kartaview",
-                                "is_360": fov >= 350 or "SPHERE" in proj or "EQUI" in proj,
-                                "field_of_view": fov,
-                                "image_url": img_url,
-                                "hd_url": img_url,
-                                "thumb_url": str(row.get("fileurlLTh") or img_url),
-                                "azimuth_deg": float(row.get("heading") or 0.0),
-                                "captured_at": str(row.get("shotDate") or ""),
-                                "author": str(row.get("username") or "KartaView Contributor"),
-                                "license": "CC-BY-SA-4.0",
-                                "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-                                "lat": round(p_lat, 6),
-                                "lng": round(p_lng, 6),
-                                "distance_m": round(haversine_km(lat_f, lng_f, p_lat, p_lng) * 1000.0, 1),
-                            }
-                        )
+                if status != 200:
+                    raise OSError("KartaView unavailable")
+                doc = json.loads(raw.decode("utf-8"))
+                rows = (doc.get("result") or {}).get("data")
+                if "error" in doc or not isinstance(rows, list):
+                    raise ValueError("Invalid KartaView response")
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        p_lat, p_lng = checked_lat_lng(row["lat"], row["lng"])
+                    except (KeyError, ValueError):
+                        continue
+                    distance = haversine_km(lat_f, lng_f, p_lat, p_lng) * 1000.0
+                    if distance > rad:
+                        continue
+                    img_url = str(row.get("fileurlProc") or row.get("fileurlLTh") or "").strip()
+                    if not img_url:
+                        continue
+                    proj = str(row.get("projection") or "").upper()
+                    fov = int(row.get("fieldOfView") or (360 if "SPHERE" in proj or "EQUI" in proj else 90))
+                    items.append(
+                        {
+                            "id": str(row.get("id") or ""),
+                            "provider": "kartaview",
+                            "is_360": fov >= 350 or "SPHERE" in proj or "EQUI" in proj,
+                            "field_of_view": fov,
+                            "image_url": img_url,
+                            "hd_url": img_url,
+                            "thumb_url": str(row.get("fileurlLTh") or img_url),
+                            "azimuth_deg": float(row.get("heading") or 0.0),
+                            "captured_at": str(row.get("shotDate") or ""),
+                            "author": str(row.get("username") or "KartaView Contributor"),
+                            "license": "CC-BY-SA-4.0",
+                            "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+                            "lat": round(p_lat, 6),
+                            "lng": round(p_lng, 6),
+                            "distance_m": round(distance, 1),
+                        }
+                    )
             except Exception as exc:
-                logger.debug("KartaView nearby lookup failed: %s", exc)
+                failed = True
+                diagnostics.logger.debug("KartaView nearby lookup failed: %s", type(exc).__name__)
 
         # Rank 360° equirectangular panoramas first, then nearest distance
-        items.sort(key=lambda x: (0 if x.get("is_360") else 1, float(x.get("distance_m") or 99999.0)))
+        items.sort(key=lambda x: (0 if x.get("is_360") else 1, x["distance_m"]))
+        if not items and failed:
+            raise OSError("Street view unavailable")
         best = items[0] if items else None
         result: dict[str, Any] = {
             "found": best is not None,

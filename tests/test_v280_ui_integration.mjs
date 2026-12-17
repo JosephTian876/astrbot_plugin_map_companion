@@ -231,20 +231,26 @@ describe("v2.8.0 IndoorStudioController Runtime Behaviors", () => {
 
     // Controller integration with mock stage & mock API
     const apiLog = [];
+    const scope = { role_id: "test", world_id: "garden", space_id: "sp_1", place_id: "home" };
+    const proposal = { ...scope, proposal_id: "prop_9", status: "pending", base_rev: 4, room_id: "living" };
     const mockApi = {
+      getIndoorProposals: async params => ({ space_id: params.space_id, proposals: [proposal] }),
       postVisionSnapshot: async (p) => { apiLog.push(["snapshot", p]); return { ok: true }; },
-      decideIndoorProposal: async (id, dec) => {
-        apiLog.push(["decide", id, dec]);
-        return { ok: true, decision: dec, result: { indoor_space: { space_id: "sp_1", name: "小屋", layout_rev: 5 } } };
+      decideIndoorProposal: async (id, dec, extra) => {
+        apiLog.push(["decide", id, dec, extra]);
+        return { ok: true, proposal, decision: "approved", result: { indoor_space: { ...scope, name: "小屋", layout_rev: 5 } } };
       },
-      restoreIndoorHistory: async (rev) => {
-        apiLog.push(["restore", rev]);
-        return { ok: true, restored_from_rev: rev, indoor_space: { space_id: "sp_1", name: "小屋", layout_rev: 6 } };
+      restoreIndoorHistory: async (rev, params) => {
+        apiLog.push(["restore", rev, params]);
+        return { ok: true, restored_from_rev: rev, indoor_space: { ...scope, name: "小屋", layout_rev: 6 } };
       },
     };
     const rendered = [];
     const toasts = [];
-    storeMod.store.set({ activeView: "indoor" }, "test_view");
+    storeMod.store.set({
+      activeView: "indoor", activeIndoorSpaceId: scope.space_id, scope: "private", edit_version: 1,
+      world: { role_id: scope.role_id, world_id: scope.world_id }, indoor_spaces: [{ ...scope, layout_rev: 4 }]
+    }, "test_view");
     const ctrl = new studioMod.IndoorStudioController(
       {
         ui: { toast: (m) => toasts.push(m) },
@@ -263,10 +269,19 @@ describe("v2.8.0 IndoorStudioController Runtime Behaviors", () => {
     assert.equal(rendered.length, 1);
     assert.ok(toasts.some((t) => t.includes("暖黄落地灯")));
 
-    await ctrl.decideProposal("prop_9", "approve");
+    await ctrl.loadPendingProposals();
+    await Promise.all([ctrl.decideProposal("prop_9", "approve"), ctrl.decideProposal("prop_9", "approve")]);
+    assert.equal(apiLog.length, 1);
+    assert.equal(apiLog[0][3].base_rev, 4);
+    assert.equal(apiLog[0][3].world_id, scope.world_id);
     assert.ok(apiLog.some((e) => e[0] === "decide" && e[1] === "prop_9" && e[2] === "approve"));
 
+    await ctrl.loadPendingProposals();
     await ctrl.restoreHistoryRevision(3, "sp_1");
+    assert.equal(apiLog.length, 1, "Do not guess when a historical version has no record id");
+    await ctrl.restoreHistoryRevision(3, "sp_1", 42);
+    assert.equal(apiLog[1][2].revision_id, 42);
+    assert.equal(apiLog[1][2].base_rev, 5);
     assert.ok(apiLog.some((e) => e[0] === "restore" && e[1] === 3));
 
     ctrl.dispose();

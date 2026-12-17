@@ -6,7 +6,7 @@ is available, so art generation is never broken.
 
 Tier 1: Optional AstrBot ``context.decision`` / ``companion_bridge`` multimodal decision service
         (downscaled <=768px image + rubric choices ``{pass, reject_mismatch, reject_artifact, reject_perspective}``).
-Tier 2: Fallback to configured ``vision_provider_map_analyze`` or first live image-capable
+Tier 2: Configured ``vision_provider_map_analyze`` or image.review task route to a declared vision
         AstrBot LLM via ``text_chat(prompt=..., image_urls=[data_url])`` returning structured
         ``{"verdict", "issues", "prompt_patch"}``.
 """
@@ -18,19 +18,18 @@ import base64
 import inspect
 import io
 import json
-import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import diagnostics
+
 try:
     from PIL import Image
 except Exception:  # pragma: no cover - Pillow optional in minimal test envs
     Image = None  # type: ignore[assignment]
-
-logger = logging.getLogger(__name__)
 
 DEFAULT_VLM_REVIEW_TIMEOUT_S: float = 45.0
 TIER1_DECISION_PROBE_TIMEOUT_S: float = 10.0
@@ -63,6 +62,7 @@ class ArtReviewResult:
         return {
             "verdict": self.verdict,
             "passed": bool(self.passed),
+            "reviewed": self.tier != "skipped",
             "tier": self.tier,
             "issues": list(self.issues[:6]),
             "prompt_patch": self.prompt_patch[:320],
@@ -81,29 +81,18 @@ def downscale_image_for_review(
 ) -> tuple[bytes, str]:
     """Downscale image to ``<= max_dim`` px for fast multimodal review; returns ``(bytes, mime)``."""
     eff_max = max(64, int(max_side if max_side is not None else max_dim))
-    if not raw_bytes:
-        return b"", "image/png"
-    mime = "image/png"
-    if raw_bytes.startswith(b"\xff\xd8\xff"):
-        mime = "image/jpeg"
-    elif raw_bytes.startswith(b"RIFF") and b"WEBP" in raw_bytes[:16]:
-        mime = "image/webp"
-
-    if Image is None:
-        return raw_bytes, mime
-
+    if not raw_bytes or Image is None:
+        return b"", ""
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
-            w, h = img.size
-            if max(w, h) <= eff_max and len(raw_bytes) <= 420 * 1024:
-                return raw_bytes, mime
+            img.thumbnail((eff_max, eff_max))
             work = img.convert("RGB")
-            work.thumbnail((eff_max, eff_max))
+            work.info.clear()
             buf = io.BytesIO()
             work.save(buf, format="JPEG", quality=82, optimize=True)
             return buf.getvalue(), "image/jpeg"
     except Exception:
-        return raw_bytes, mime
+        return b"", ""
 
 
 def _build_data_url(raw_bytes: bytes, mime: str) -> str:
@@ -270,7 +259,7 @@ def build_review_prompt(target: str, context_meta: Mapping[str, Any]) -> str:
 
 
 def _normalize_verdict(raw: str, *, target: str) -> str:
-    val = str(raw or "pass").strip().lower()
+    val = str(raw or "").strip().lower()
     if val in ("pass", "ok", "accept", "accepted", "good", "true"):
         return "pass"
     if val in ("reject_perspective", "perspective", "not_top_down"):
@@ -279,7 +268,7 @@ def _normalize_verdict(raw: str, *, target: str) -> str:
         return "reject_artifact"
     if val in ("reject_mismatch", "mismatch", "wrong_scene", "retry", "fail", "reject", "false"):
         return "reject_mismatch"
-    return "pass"
+    return ""
 
 
 class ArtVisionReviewGate:
@@ -356,9 +345,7 @@ class ArtVisionReviewGate:
         try:
             if callable(classify_fn):
                 sig = inspect.signature(classify_fn)
-                if "images" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
+                if "images" in sig.parameters:
                     q_spec = {
                         "art_review": {
                             "type": "choice",
@@ -372,9 +359,7 @@ class ArtVisionReviewGate:
                     )
             elif callable(ask_fn):
                 sig = inspect.signature(ask_fn)
-                if "images" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
+                if "images" in sig.parameters:
                     q_spec = {
                         "art_review": {
                             "type": "choice",
@@ -387,7 +372,7 @@ class ArtVisionReviewGate:
                         timeout=min(self.timeout_seconds, self.tier1_timeout_seconds),
                     )
         except Exception as exc:
-            logger.debug("ArtVisionReviewGate Tier 1 decision probe fell back: %s", exc)
+            diagnostics.logger.debug("ArtVisionReviewGate Decision review did not complete: %s", type(exc).__name__)
             return None
 
         if raw_ans is None:
@@ -441,6 +426,8 @@ class ArtVisionReviewGate:
             return None
 
         verdict = _normalize_verdict(raw_verdict, target=target)
+        if not verdict:
+            return None
         passed = verdict == "pass" or conf < 0.55
         if not passed and not patch:
             patch = _default_correction_patch(target=target, verdict=verdict, context_meta=context_meta)
@@ -456,73 +443,22 @@ class ArtVisionReviewGate:
             latency_ms=int((time.monotonic() - t0) * 1000),
         )
 
-    def _collect_tier2_providers(self) -> list[tuple[str, Any]]:
-        ctx = None
+    def _review_provider(self, pid: str) -> Any | None:
+        """A callable text provider alone does not prove image support."""
         try:
             ctx = self._astrbot_context_getter()
-        except Exception:
-            ctx = None
-        if ctx is None:
-            return []
-
-        cfg = self._config_getter() or {}
-        pref_pid = str(cfg.get("vision_provider_map_analyze") or "").strip()
-        seen: set[int] = set()
-        out: list[tuple[str, Any]] = []
-
-        def _add(pid_hint: str, prov: Any) -> None:
-            if prov is None or id(prov) in seen:
-                return
-            if not callable(getattr(prov, "text_chat", None)):
-                return
-            seen.add(id(prov))
-            meta_fn = getattr(prov, "meta", None)
-            pid = pid_hint
-            if not pid and callable(meta_fn):
-                try:
-                    pid = str(getattr(meta_fn(), "id", "") or "")
-                except Exception:
-                    pid = ""
-            out.append((pid or "astrbot_vlm", prov))
-
-        candidate_pids: list[str] = []
-        if pref_pid:
-            candidate_pids.append(pref_pid)
-        elif callable(self._task_model_route_getter):
-            for route_kind in ("image.review", "screen.interpretation"):
-                try:
-                    route = self._task_model_route_getter(route_kind)
-                except Exception:
-                    route = None
-                if isinstance(route, Mapping):
-                    for k in ("provider", "fallback"):
-                        rpid = str(route.get(k) or "").strip()
-                        if rpid and rpid not in candidate_pids:
-                            candidate_pids.append(rpid)
-
-        get_by_id = getattr(ctx, "get_provider_by_id", None)
-        if candidate_pids and callable(get_by_id):
-            for cpid in candidate_pids:
-                try:
-                    _add(cpid, get_by_id(cpid))
-                except Exception:
-                    pass
-
-        get_all = getattr(ctx, "get_all_providers", None)
-        if callable(get_all):
-            try:
-                for p in get_all() or []:
-                    _add("", p)
-            except Exception:
-                pass
-
-        get_using = getattr(ctx, "get_using_provider", None)
-        if callable(get_using):
-            try:
-                _add("", get_using())
-            except Exception:
-                pass
-        return out
+            provider = ctx.get_provider_by_id(pid)
+            config = getattr(provider, "provider_config", None)
+            if not isinstance(config, Mapping) or not callable(getattr(provider, "text_chat", None)):
+                return None
+            if any(value and value != pid for value in (config.get("id"), getattr(provider, "id", None))):
+                return None
+            modalities = config.get("modalities")
+            if isinstance(modalities, list) and "image" in modalities and config.get("enable") is not False:
+                return provider
+        except Exception as exc:
+            diagnostics.logger.debug("Review provider unavailable: %s", type(exc).__name__)
+        return None
 
     async def _try_tier2_vlm(
         self,
@@ -531,62 +467,41 @@ class ArtVisionReviewGate:
         mime: str,
         target: str,
         context_meta: Mapping[str, Any],
+        provider_id: str,
     ) -> ArtReviewResult | None:
         t0 = time.monotonic()
         prompt = build_review_prompt(target, context_meta)
         data_url = _build_data_url(downscaled, mime)
-
-        raw_text = ""
-        used_pid = ""
-        if callable(self._vision_callable):
-            try:
-                raw_text = str(
-                    await asyncio.wait_for(
-                        self._vision_callable(prompt, data_url),
-                        timeout=self.timeout_seconds,
-                    )
-                    or ""
-                )
-                used_pid = "injected_vision"
-            except Exception as exc:
-                logger.debug("ArtVisionReviewGate injected vision callable failed: %s", exc)
-                raw_text = ""
-
-        if not raw_text:
-            for pid, prov in self._collect_tier2_providers()[:3]:
-                try:
-                    resp = await asyncio.wait_for(
-                        prov.text_chat(prompt=prompt, image_urls=[data_url]),
-                        timeout=self.timeout_seconds,
-                    )
-                    text = getattr(resp, "completion_text", None)
-                    if not isinstance(text, str) and isinstance(resp, str):
-                        text = resp
-                    if isinstance(text, str) and text.strip():
-                        raw_text = text.strip()
-                        used_pid = pid
-                        break
-                except Exception as exc:
-                    logger.debug("ArtVisionReviewGate Tier 2 provider %s skipped: %s", pid, exc)
-                    continue
-
-        if not raw_text:
+        used_pid = provider_id or "injected_vision"
+        try:
+            if provider_id:
+                provider = self._review_provider(provider_id)
+                if provider is None:
+                    return None
+                request = provider.text_chat(prompt=prompt, image_urls=[data_url])
+            elif callable(self._vision_callable):
+                request = self._vision_callable(prompt, data_url)
+            else:
+                return None
+            reply = await asyncio.wait_for(request, timeout=self.timeout_seconds)
+        except Exception as exc:
+            diagnostics.logger.debug("Image review did not complete: %s", type(exc).__name__)
+            return None
+        raw_text = getattr(reply, "completion_text", reply)
+        if not isinstance(raw_text, str) or not raw_text.strip():
             return None
 
         parsed = _extract_json_dict(raw_text)
         if not parsed:
-            # Best-effort keyword fallback if VLM replied in plain text
-            low = raw_text.lower()
-            if "reject_perspective" in low or "not top-down" in low:
-                parsed = {"verdict": "reject_perspective", "issues": ["non_top_down_perspective"]}
-            elif "reject_mismatch" in low or "mismatch" in low:
-                parsed = {"verdict": "reject_mismatch", "issues": ["scene_mismatch"]}
-            elif "reject_artifact" in low:
-                parsed = {"verdict": "reject_artifact", "issues": ["visual_artifact"]}
-            else:
-                parsed = {"verdict": "pass", "issues": []}
-
-        verdict = _normalize_verdict(str(parsed.get("verdict") or "pass"), target=target)
+            if raw_text.strip().lower() not in REVIEW_RUBRIC_CHOICES:
+                return None
+            parsed = {"verdict": raw_text.strip().lower()}
+        choice = parsed.get("verdict", parsed.get("passed"))
+        if not isinstance(choice, (str, bool)):
+            return None
+        verdict = _normalize_verdict(str(choice), target=target)
+        if not verdict:
+            return None
         passed = verdict == "pass"
         raw_issues = parsed.get("issues")
         issues = [str(x).strip()[:120] for x in (raw_issues if isinstance(raw_issues, list) else []) if str(x).strip()]
@@ -611,39 +526,52 @@ class ArtVisionReviewGate:
         target: str = "scene",
         context_meta: Mapping[str, Any] | None = None,
     ) -> ArtReviewResult:
-        """Review a generated image via Tier 1 -> Tier 2; strictly fail-open if unavailable."""
+        """Review once with a chosen service. Keep the artwork on any uncertain result."""
+        def skipped(reason, provider_id=""):
+            return ArtReviewResult(tier="skipped", skipped_reason=reason, provider_id=provider_id, confidence=0)
+
         if not self.is_enabled():
-            return ArtReviewResult(verdict="pass", passed=True, tier="skipped", skipped_reason="disabled")
+            return skipped("disabled")
         if not raw_bytes:
-            return ArtReviewResult(verdict="pass", passed=True, tier="skipped", skipped_reason="empty_bytes")
-
-        ctx_meta = dict(context_meta or {})
-        downscaled, mime = downscale_image_for_review(raw_bytes, max_dim=self.max_dim)
-
-        tier1 = await self._try_tier1_decision(
-            downscaled=downscaled,
-            mime=mime,
-            target=target,
-            context_meta=ctx_meta,
-        )
-        if tier1 is not None:
-            return tier1
-
-        tier2 = await self._try_tier2_vlm(
-            downscaled=downscaled,
-            mime=mime,
-            target=target,
-            context_meta=ctx_meta,
-        )
-        if tier2 is not None:
-            return tier2
-
-        return ArtReviewResult(
-            verdict="pass",
-            passed=True,
-            tier="skipped",
-            skipped_reason="no_vision_reviewer_available",
-        )
+            return skipped("empty_bytes")
+        selected = str((self._config_getter() or {}).get("vision_provider_map_analyze") or "").strip()
+        downscaled, mime = await asyncio.to_thread(downscale_image_for_review, raw_bytes, max_dim=self.max_dim)
+        if not downscaled:
+            return skipped("thumbnail_unavailable")
+        config = self._config_getter() or {}
+        if config.get("enable_art_vision_review", True) is not True:
+            return skipped("disabled")
+        provider_id = str(config.get("vision_provider_map_analyze") or "").strip()
+        if provider_id != selected:
+            return skipped("review_selection_changed")
+        if not provider_id and callable(self._task_model_route_getter):
+            try:
+                route = self._task_model_route_getter("image.review")
+            except Exception:
+                return skipped("route_unavailable")
+            if not isinstance(route, Mapping) or route.get("connected") is False:
+                return skipped("route_unavailable")
+            provider_id = str(route.get("provider") or "").strip()
+        meta = {k: v for k, v in (context_meta or {}).items() if k in {
+            "room_count", "room_names", "space_name", "is_commuting", "transit_mode", "transit_phase",
+            "place_name", "to_place_name", "weather", "solar_phase", "indoor_or_outdoor",
+        }}
+        canon = (context_meta or {}).get("world_canon")
+        if isinstance(canon, Mapping):
+            meta["world_canon"] = {
+                "pets": [True] if canon.get("pets") else [],
+                "era": canon.get("era") or canon.get("setting_genre"),
+                "forbid_visual_elements": canon.get("forbid_visual_elements"),
+            }
+        if provider_id or callable(self._vision_callable):
+            result = await self._try_tier2_vlm(
+                downscaled=downscaled, mime=mime, target=target, context_meta=meta, provider_id=provider_id,
+            )
+        else:
+            result = await self._try_tier1_decision(
+                downscaled=downscaled, mime=mime, target=target, context_meta=meta,
+            )
+        return result or skipped("no_vision_reviewer_available", provider_id)
 
     async def review_and_refine(
         self,
@@ -684,7 +612,7 @@ class ArtVisionReviewGate:
             try:
                 regen = await regenerate_fn(refined_prompt)
             except Exception as exc:
-                logger.debug("ArtVisionReviewGate regenerate attempt %d failed: %s", attempt, exc)
+                diagnostics.logger.debug("ArtVisionReviewGate regenerate attempt %d failed: %s", attempt, type(exc).__name__)
                 break
             if regen is None:
                 break
@@ -694,7 +622,9 @@ class ArtVisionReviewGate:
             telemetry["applied_prompt_patch"] = patch[:320]
             second = await self.review_image(cand_bytes, target=target, context_meta=context_meta)
             telemetry["final_review"] = second.to_dict()
-            # Prefer regenerated image whenever it passes (or on final retry when initial failed mismatch)
+            if second.tier == "skipped":
+                telemetry["retained_previous"] = True
+                break
             best_bytes = cand_bytes
             best_backend = cand_backend
             last_review = second

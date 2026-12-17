@@ -5,8 +5,8 @@ anti-drift GPS/timezone accuracy, Hook 6 memory sync, and live log regression fi
 from __future__ import annotations
 
 import asyncio
+import io
 import json
-import logging
 import sys
 import tempfile
 import threading
@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
@@ -26,6 +27,7 @@ if str(PLUGIN_ROOT) not in sys.path:
 import bridges.http_transport as http_transport
 from bridges.companion_bridge import CompanionBridge
 from bridges.memory_bridge import MemoryBridge
+from memory_fixture import private_target
 from bridges.web_server import MapWebServer
 from core.art_review_gate import ArtVisionReviewGate
 from core.map_service import MAP_SKILL_TOOL_NAMES, MapCompanionService
@@ -69,7 +71,7 @@ def _make_service(tmp_path: Path, config: dict[str, Any] | None = None) -> MapCo
 
 
 @pytest.mark.asyncio
-async def test_aiohttp_eviction_identity_guard_cooldown_grace_close_and_log(caplog: pytest.LogCaptureFixture) -> None:
+async def test_aiohttp_eviction_identity_guard_cooldown_grace_close_and_log() -> None:
     http_transport._AIOHTTP_POOL.clear()
     http_transport._LAST_EVICT_AT.clear()
     http_transport._CLIENT_ERROR_STREAKS.clear()
@@ -104,7 +106,7 @@ async def test_aiohttp_eviction_identity_guard_cooldown_grace_close_and_log(capl
 
     # Active sibling in-flight triggers grace close instead of abrupt immediate close
     http_transport._INFLIGHT_COUNTS[id(sess_b)] = 1
-    with caplog.at_level(logging.WARNING, logger="bridges.http_transport"):
+    with patch.object(http_transport.diagnostics, "logger") as sink:
         await http_transport._record_pool_error(
             "aiohttp",
             key,
@@ -115,7 +117,11 @@ async def test_aiohttp_eviction_identity_guard_cooldown_grace_close_and_log(capl
         )
     assert key not in http_transport._AIOHTTP_POOL
     assert sess_b.closed is False  # Still in grace window while sibling finishes
-    assert any("tile.example.org" in rec.message and "ConnectionResetError" in rec.message for rec in caplog.records)
+    sink.warning.assert_called_once()
+    message, *args = sink.warning.call_args.args
+    rendered = message % tuple(args)
+    assert "tile.example.org" in rendered and "ConnectionResetError" in rendered
+    assert key[1] not in rendered
 
     # Cooldown suppresses immediate repeat eviction cascade on newly created session
     sess_c = _DummySession("c")
@@ -529,6 +535,7 @@ async def test_ecosystem_zero_config_models_theme_sleep_calendar_kv_cache_and_ho
     class _FakeProv:
         def __init__(self, pid: str) -> None:
             self.pid = pid
+            self.provider_config = {"id": pid, "modalities": ["image"]}
 
         async def text_chat(self, **kwargs: Any) -> Any:
             called_pids.append(self.pid)
@@ -556,8 +563,10 @@ async def test_ecosystem_zero_config_models_theme_sleep_calendar_kv_cache_and_ho
         astrbot_context_getter=lambda: fake_ctx,
         task_model_route_getter=plugin.companion_bridge.get_task_model_route,
     )
+    sample = io.BytesIO()
+    Image.new("RGB", (8, 8), "green").save(sample, format="PNG")
     review_res = await gate.review_image(
-        b"\xff\xd8\xff\xd9",
+        sample.getvalue(),
         target="scene",
         context_meta={"place_name": "海滨咖啡馆"},
     )
@@ -631,6 +640,7 @@ async def test_ecosystem_zero_config_models_theme_sleep_calendar_kv_cache_and_ho
             title: str = "",
             content: str = "",
             capsule_kind: str = "",
+            visibility: str = "",
             metadata: dict[str, Any] | None = None,
             source_plugin: str = "",
             idempotency_key: str = "",
@@ -647,7 +657,7 @@ async def test_ecosystem_zero_config_models_theme_sleep_calendar_kv_cache_and_ho
                     "idempotency_key": idempotency_key,
                 }
             )
-            return {"ok": True, "id": "cap_1"}
+            return {"ok": True, "memory_id": "cap_1"}
 
         def update_capsule(self, **kw: Any) -> dict[str, Any]:
             updated.append(dict(kw))
@@ -664,6 +674,7 @@ async def test_ecosystem_zero_config_models_theme_sleep_calendar_kv_cache_and_ho
     fake_mem_host = _FakeMemoryHost()
     mbridge.get_external_bridge = lambda: fake_mem_host  # type: ignore[method-assign]
     svc.attach_hooks(
+        memory_target_fn=private_target(),
         memory_capsule_emitter=mbridge.emit_capsule,
         memory_updater=mbridge.update_capsule_sync,
         memory_deleter=mbridge.delete_capsule_sync,

@@ -574,6 +574,16 @@ test("v2.3.0: Ocean depth formatting, top-layer route elevation, 3D starfield pr
   assert.equal(vwPayload.edges.length, 1);
   assert.equal(vw.undo(), true);
   assert.equal(vw.getWorkingEdges(baseState).length, 0);
+  const reopened = { ...baseState, world_revision: "saved", places: vwPayload.places, edges: vwPayload.edges };
+  vw.exit();
+  vw.enter(reopened);
+  vw.stageUpdatePin(reopened, "p1", { name: "新母港" });
+  const rename = vw.buildSavePayload("mobile_ark", "role_1");
+  assert.equal("edges" in rename, false, "A rename must not overwrite the last confirmed routes");
+  assert.equal("current_place_id" in rename, false, "A rename must not roll back the current position");
+  assert.equal(rename.base_world_revision, "saved");
+  vw.stageToggleRoute(reopened, "p1", added.place_id);
+  assert.deepEqual(vw.buildSavePayload("mobile_ark", "role_1").edges, [], "An explicit disconnect must survive an empty list");
 
   // 6. SceneArtGallery helpers: default contain framing, upper-third cover default, aspect ratio matching
   assert.equal(galleryMod.DEFAULT_FRAMING.fit_mode, "contain");

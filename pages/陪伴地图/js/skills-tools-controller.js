@@ -4,7 +4,8 @@
  * - 对接 `GET /api/skills/tools` 与 `POST /api/skills/tools/toggle`，实时读取并切换
  *   3 个高内聚地图域工具的启用状态（服务端即时同步 AstrBot `activate/deactivate_llm_tool`
  *   并双重持久化至 SQLite 与插件配置）。
- * - 提供「全部开启」「仅只读感知」一键预设与单工具即时开关（数量全部随服务端动态计算）。
+ * - 首次打开以读取态呈现真实服务端状态，区分「宿主已确认」与「本地已保存、宿主待同步」，
+ *   以单调请求序号隔离并发读取与写入，并在渲染时保留焦点。
  */
 
 import { apiClient } from "./api-client.js";
@@ -15,6 +16,12 @@ function esc(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function sanitizeSkillError(err, fallback) {
+  const msg = String(err?.message || "").trim();
+  if (!msg || /traceback|exception|sql|file "|at\s+\S+:\d+/i.test(msg)) return fallback;
+  return msg.slice(0, 140);
 }
 
 export const BUILTIN_SKILL_TOOLS = Object.freeze([
@@ -48,118 +55,223 @@ export function computeSkillToolStats(tools = []) {
   return { total, enabledCount };
 }
 
+export function classifySkillSyncOutcome(res = {}) {
+  if (!res || typeof res !== "object") return { ok: false, hostConfirmed: false, notice: "未收到服务端确认，请稍后重试。" };
+  if (res.ok === false || res.error) {
+    return {
+      ok: false,
+      hostConfirmed: false,
+      notice: sanitizeSkillError({ message: res.message || res.error }, "切换地图工具失败，已恢复原状态。"),
+    };
+  }
+  const warnings = Array.isArray(res.sync_warnings) ? res.sync_warnings.filter(Boolean) : [];
+  const hostPending =
+    res.host_status === "pending" ||
+    res.host_synced === false ||
+    warnings.length > 0;
+  if (hostPending) {
+    return {
+      ok: true,
+      hostConfirmed: false,
+      notice: "本地配置已保存，宿主工具状态待同步（可点击重试或稍后刷新确认）。",
+    };
+  }
+  return { ok: true, hostConfirmed: true, notice: "保存成功（宿主已确认生效）。" };
+}
+
 export class SkillsToolsController {
   constructor(app) {
     this.app = app;
     this.tools = BUILTIN_SKILL_TOOLS.map((t) => ({ ...t }));
     this._loading = false;
+    this._loaded = false;
     this._busy = false;
+    this._reqSeq = 0;
+    this._writeSeq = 0;
+    this._loadError = "";
+    this._syncNotice = "";
+    this._syncPending = false;
+    this._lastAction = null;
   }
 
   async openModal() {
+    this._syncNotice = "";
+    this._loadError = "";
     this.render();
     this.app?.ui?.openModal?.("modal-skill-guide");
     await this.loadTools({ silent: true });
   }
 
   async loadTools({ silent = false } = {}) {
-    if (this._loading) return this.tools;
+    const seq = ++this._reqSeq;
+    const writeAtStart = this._writeSeq;
     this._loading = true;
+    this._loadError = "";
+    this.render();
     try {
       const res = await apiClient.getSkillTools();
+      if (seq !== this._reqSeq || writeAtStart !== this._writeSeq) return this.tools;
       if (Array.isArray(res?.tools) && res.tools.length) {
         this.tools = res.tools.map((t) => ({ ...t, enabled: Boolean(t.enabled) }));
+        this._loaded = true;
+        this._loadError = "";
+        if (res?.host_status === "pending" || (Array.isArray(res?.sync_warnings) && res.sync_warnings.length)) {
+          this._syncPending = true;
+          this._syncNotice = "当前显示最近保存的配置，宿主工具状态待同步。";
+        }
+      } else {
+        throw new Error("未读取到有效工具清单，请稍后重试。");
       }
-      this.render();
       return this.tools;
     } catch (err) {
-      if (!silent) {
-        this.app?.ui?.toast?.(err?.message || "拉取地图技能工具状态失败", "warn");
-      }
-      this.render();
+      if (seq !== this._reqSeq || writeAtStart !== this._writeSeq) return this.tools;
+      const msg = sanitizeSkillError(err, "读取地图技能工具状态失败，请稍后重试。");
+      this._loadError = msg;
+      if (!silent) this.app?.ui?.toast?.(msg, "warn");
       return this.tools;
     } finally {
-      this._loading = false;
+      if (seq === this._reqSeq) {
+        this._loading = false;
+        this.render();
+      }
     }
   }
 
   async toggleTool(toolName, enabled) {
-    if (this._busy) return;
+    if (this._busy || !this._loaded) return false;
     const prev = this.tools.map((t) => ({ ...t }));
+    const seq = ++this._reqSeq;
+    const writeSeq = ++this._writeSeq;
     this._busy = true;
+    this._syncNotice = "";
+    this._syncPending = false;
+    this._lastAction = { type: "toggle", toolName, enabled: Boolean(enabled) };
     this.tools = this.tools.map((t) => (t.name === toolName ? { ...t, enabled: Boolean(enabled) } : t));
     this.render();
     try {
       const res = await apiClient.toggleSkillTools({ tool_name: toolName, enabled: Boolean(enabled) });
+      if (writeSeq !== this._writeSeq || seq !== this._reqSeq) return false;
+      const outcome = classifySkillSyncOutcome(res);
+      if (!outcome.ok) {
+        this.tools = prev;
+        this._syncNotice = outcome.notice;
+        this._syncPending = false;
+        this.app?.ui?.toast?.(outcome.notice, "risk");
+        return false;
+      }
       if (Array.isArray(res?.tools) && res.tools.length) {
         this.tools = res.tools.map((t) => ({ ...t, enabled: Boolean(t.enabled) }));
       }
+      this._loaded = true;
+      this._syncPending = !outcome.hostConfirmed;
+      this._syncNotice = outcome.notice;
       const target = this.tools.find((t) => t.name === toolName);
+      const statusSuffix = outcome.hostConfirmed ? "（宿主已确认）" : "（本地已保存，宿主待同步）";
       this.app?.ui?.toast?.(
-        `${target?.title || toolName} 已${enabled ? "开启" : "关闭"}（即时生效）`
+        `${target?.title || toolName} 已${enabled ? "开启" : "关闭"}${statusSuffix}`,
+        outcome.hostConfirmed ? undefined : "warn"
       );
+      return true;
     } catch (err) {
+      if (writeSeq !== this._writeSeq) return false;
       this.tools = prev;
-      this.app?.ui?.toast?.(err?.message || "切换工具开关失败", "risk");
+      const msg = sanitizeSkillError(err, "切换工具开关失败，已保留原状态。");
+      this._syncNotice = msg;
+      this.app?.ui?.toast?.(msg, "risk");
+      return false;
     } finally {
-      this._busy = false;
-      this.render();
+      if (writeSeq === this._writeSeq) {
+        this._busy = false;
+        this.render();
+      }
     }
   }
 
   async applyPreset(preset) {
-    if (this._busy) return;
+    if (this._busy || !this._loaded) return false;
     const prev = this.tools.map((t) => ({ ...t }));
+    const seq = ++this._reqSeq;
+    const writeSeq = ++this._writeSeq;
     this._busy = true;
+    this._syncNotice = "";
+    this._syncPending = false;
+    this._lastAction = { type: "preset", preset };
+    this.render();
     try {
       const res = await apiClient.toggleSkillTools({ preset });
+      if (writeSeq !== this._writeSeq || seq !== this._reqSeq) return false;
+      const outcome = classifySkillSyncOutcome(res);
+      if (!outcome.ok) {
+        this.tools = prev;
+        this._syncNotice = outcome.notice;
+        this.app?.ui?.toast?.(outcome.notice, "risk");
+        return false;
+      }
       if (Array.isArray(res?.tools) && res.tools.length) {
         this.tools = res.tools.map((t) => ({ ...t, enabled: Boolean(t.enabled) }));
       }
+      this._loaded = true;
+      this._syncPending = !outcome.hostConfirmed;
+      this._syncNotice = outcome.notice;
       const totalCount = this.tools.length;
-      const basicCount = this.tools.filter((t) => t?.tier === "basic").length;
       const enabledCount = this.tools.filter((t) => t?.enabled !== false).length;
+      const suffix = outcome.hostConfirmed ? "（宿主已确认）" : "（本地已保存，宿主待同步）";
       const label =
-        preset === "all"
-          ? `已开启全部 ${totalCount} 个地图工具`
-          : preset === "companion"
-          ? `已切换为默认精简 3 域陪伴模式（${enabledCount} 个核心工具，省 78% Token）`
-          : `已切换为仅开启 ${basicCount || enabledCount} 个基础工具`;
-      this.app?.ui?.toast?.(label);
+        preset === "all" || preset === "companion"
+          ? `已开启全部 ${totalCount} 个地图域工具${suffix}`
+          : `已切换为仅开启 ${enabledCount} 个基础工具${suffix}`;
+      this.app?.ui?.toast?.(label, outcome.hostConfirmed ? undefined : "warn");
+      return true;
     } catch (err) {
+      if (writeSeq !== this._writeSeq) return false;
       this.tools = prev;
-      this.app?.ui?.toast?.(err?.message || "应用工具预设失败", "risk");
+      const msg = sanitizeSkillError(err, "应用工具预设失败，已保留原状态。");
+      this._syncNotice = msg;
+      this.app?.ui?.toast?.(msg, "risk");
+      return false;
     } finally {
-      this._busy = false;
-      this.render();
+      if (writeSeq === this._writeSeq) {
+        this._busy = false;
+        this.render();
+      }
     }
+  }
+
+  async retryLastSync() {
+    if (this._busy) return false;
+    const act = this._lastAction;
+    if (act?.type === "toggle") return this.toggleTool(act.toolName, act.enabled);
+    if (act?.type === "preset") return this.applyPreset(act.preset);
+    return this.loadTools({ silent: false });
   }
 
   render() {
     if (typeof document === "undefined") return;
     const body = document.getElementById("skill-guide-body");
     if (!body) return;
-    const { total, enabledCount } = computeSkillToolStats(this.tools);
 
-    body.innerHTML = `
-      <div class="mc-skill-hero">
-        <div class="mc-skill-hero-top">
-          <span class="mc-badge mc-badge-ok">🧩 内置 Agent Skill</span>
-          <span class="mc-badge ${enabledCount === total ? "mc-badge-ok" : "mc-badge-warn"}" id="skill-tools-count-badge">${enabledCount} / ${total} 已开启</span>
-        </div>
-        <code class="mc-skill-path">skills/world-architect/SKILL.md</code>
-        <p class="mc-hint" style="margin:6px 0 0;">面向 AstrBot 对话与世界工坊的 100% 角色中立通用空间设计 & 自主行程技能，可按需逐项启停对话工具（无需重启）。</p>
-      </div>
-      <div class="mc-skill-toolbar">
-        <span class="mc-skill-h4">对话可用地图工具（${total} 项）</span>
-        <div class="mc-skill-preset-btns">
-          <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-preset-companion" ${this._busy ? "disabled" : ""}>默认 3 域陪伴</button>
-          <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-preset-all" ${this._busy ? "disabled" : ""}>全部开启</button>
-          <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-preset-basic" ${this._busy ? "disabled" : ""}>仅基础工具</button>
-        </div>
-      </div>
-      <div class="mc-skill-tools-grid" id="skill-tools-switch-list">
-        ${this.tools
+    const active = document.activeElement;
+    const focusTool = active && body.contains?.(active) ? active.getAttribute?.("data-skill-tool") : null;
+    const focusId = active && body.contains?.(active) ? active.id : "";
+
+    const { total, enabledCount } = computeSkillToolStats(this.tools);
+    const basicCount = this.tools.filter((t) => t?.tier === "basic").length;
+    const controlsDisabled = this._busy || !this._loaded;
+    const badgeText = !this._loaded
+      ? (this._loading ? "正在读取…" : "尚未同步")
+      : this._loading
+      ? `${enabledCount} / ${total}（上次确认 · 刷新中）`
+      : `${enabledCount} / ${total} 已开启`;
+
+    const statusBanner = this._loadError
+      ? `<div class="mc-hint" role="alert" id="skill-tools-status-banner" style="margin-top:8px;">⚠️ ${esc(this._loadError)} <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-retry">重新读取</button></div>`
+      : this._syncNotice
+      ? `<div class="mc-hint" role="status" id="skill-tools-status-banner" style="margin-top:8px;">${this._syncPending ? "⏳" : "✅"} ${esc(this._syncNotice)}${this._syncPending ? ` <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-retry">重试同步</button>` : ""}</div>`
+      : "";
+
+    const listMarkup = !this._loaded
+      ? `<div class="mc-hint" id="skill-tools-loading-state" style="padding:14px 4px;">${this._loading ? "正在读取服务端实际工具启用状态…" : "暂未获取到服务端工具状态，请点击「重新读取」。"}</div>`
+      : this.tools
           .map((t) => {
             const isOn = t.enabled !== false;
             const tierLabel = t.tier === "basic" ? "基础" : "进阶";
@@ -179,7 +291,7 @@ export class SkillsToolsController {
                     role="switch"
                     data-skill-tool="${esc(t.name)}"
                     ${isOn ? "checked" : ""}
-                    ${this._busy ? "disabled" : ""}
+                    ${controlsDisabled ? "disabled" : ""}
                     aria-label="切换工具 ${esc(t.title || t.name)}"
                   />
                   <span class="mc-switch-track" aria-hidden="true"></span>
@@ -187,18 +299,47 @@ export class SkillsToolsController {
               </label>
             `;
           })
-          .join("")}
+          .join("");
+
+    body.innerHTML = `
+      <div class="mc-skill-hero">
+        <div class="mc-skill-hero-top">
+          <span class="mc-badge mc-badge-ok">🧩 内置 Agent Skill</span>
+          <span class="mc-badge ${this._loaded && enabledCount === total ? "mc-badge-ok" : "mc-badge-warn"}" id="skill-tools-count-badge">${esc(badgeText)}</span>
+        </div>
+        <code class="mc-skill-path">skills/world-architect/SKILL.md</code>
+        <p class="mc-hint" style="margin:6px 0 0;">面向 AstrBot 对话与世界工坊的通用空间设计 & 自主行程技能，按当前服务端实际状态逐项启停对话工具。</p>
+        ${statusBanner}
       </div>
+      <div class="mc-skill-toolbar">
+        <span class="mc-skill-h4">对话可用地图工具（${total} 项）</span>
+        <div class="mc-skill-preset-btns">
+          <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-preset-all" ${controlsDisabled ? "disabled" : ""}>全部开启（${total} 项）</button>
+          <button type="button" class="mc-btn mc-btn-xs" id="btn-skill-preset-basic" ${controlsDisabled ? "disabled" : ""}>仅基础工具（${basicCount} 项）</button>
+        </div>
+      </div>
+      <div class="mc-skill-tools-grid" id="skill-tools-switch-list">${listMarkup}</div>
     `;
 
-    body.querySelector("#btn-skill-preset-companion")?.addEventListener("click", () => this.applyPreset("companion"));
     body.querySelector("#btn-skill-preset-all")?.addEventListener("click", () => this.applyPreset("all"));
     body.querySelector("#btn-skill-preset-basic")?.addEventListener("click", () => this.applyPreset("basic"));
+    body.querySelector("#btn-skill-retry")?.addEventListener("click", () => {
+      if (this._loadError || !this._loaded) this.loadTools({ silent: false });
+      else this.retryLastSync();
+    });
     body.querySelectorAll("[data-skill-tool]").forEach((input) => {
       input.addEventListener("change", (ev) => {
         const name = input.getAttribute("data-skill-tool");
         if (name) this.toggleTool(name, Boolean(ev.target.checked));
       });
     });
+
+    if (focusTool) {
+      const target = [...body.querySelectorAll("[data-skill-tool]")].find((el) => el.getAttribute("data-skill-tool") === focusTool);
+      if (target && !target.disabled) target.focus?.({ preventScroll: true });
+    } else if (focusId) {
+      const target = body.querySelector(`#${focusId}`);
+      if (target && !target.disabled) target.focus?.({ preventScroll: true });
+    }
   }
 }

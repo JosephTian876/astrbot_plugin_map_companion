@@ -21,6 +21,7 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
+from .fog_of_war import visible_by_distance
 from .indoor_3d_schema import (
     DEFAULT_RENDER_MODE,
     FURNITURE_CATALOG_V280,
@@ -244,7 +245,10 @@ def build_world_live_context(
     if nearby_places and transit_out is None:
         near_names = [
             truncate_chars(p.name, 12)
-            for p in nearby_places
+            for p in visible_by_distance(
+                nearby_places, place, world_mode=snap.world_mode, familiarity=world_familiarity,
+                discovered_place_ids=snap.discovered_place_ids, public=is_group,
+            )
             if p.place_id != place.place_id and p.name
         ][:3]
         if near_names:

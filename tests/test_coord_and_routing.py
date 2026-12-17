@@ -12,6 +12,7 @@ if str(ROOT) not in sys.path:
 
 from core.coord_transform import (
     bd09_to_gcj02,
+    compute_cumulative_ratios,
     gcj02_to_bd09,
     gcj02_to_wgs84,
     great_circle_points,
@@ -26,6 +27,69 @@ from core.world_models import PlaceNode, WeatherInfo
 
 
 class TestCoordTransform(unittest.TestCase):
+    def test_dateline_short_arc_repeated_points_and_constant_route_index(self) -> None:
+        from unittest.mock import patch
+        from datetime import datetime, timezone
+        from core.presence_fsm import PresenceFSM
+        from core.photo_autonomy import resolve_photo_pin_coords
+        from core.world_models import PresenceState
+
+        for lat in (0.0, 89.9, -89.9):
+            for sign in (1, -1):
+                points = [(lat, sign * 179.0), (lat, sign * 179.0), (lat, sign * -179.0)]
+                index = compute_cumulative_ratios(points)
+                with patch("core.coord_transform.haversine_km", side_effect=AssertionError("recomputed")):
+                    samples = [interpolate_polyline(points, i / 10, cumulative_ratios=index) for i in range(11)]
+                assert samples[0] == points[0] and samples[-1] == points[-1]
+                assert abs(samples[5][1]) == 180
+                for (_, a), (_, b) in zip(samples, samples[1:]):
+                    assert abs((b - a + 180) % 360 - 180) <= 0.201
+                assert interpolate_polyline(points, 0.5, geographic=False) == (lat, 0.0)
+        presence = PresenceState(
+            role_id="r", world_id="w", current_place_id="origin", state="commuting",
+            transit={"waypoints": [[10, 179], [10, -179]], "mode": "flight",
+                     "started_at": "2026-01-01T00:00:00+00:00", "eta_at": "2026-01-01T02:00:00+00:00"},
+        )
+        half, done = PresenceFSM.advance_commute(presence, now_utc=datetime(2026, 1, 1, 1, tzinfo=timezone.utc))
+        assert not done and abs(half.current_lng) == 180
+        assert resolve_photo_pin_coords(presence=half, target_place=None) == (10.0, half.current_lng, True)
+        assert half.transit["cumulative_ratios"] == [0.0, 1.0]
+
+    def test_leg_mode_position_and_progress_follow_durations(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from core.presence_fsm import PresenceFSM
+        from core.routing_engine import RouteLeg, RoutePlan
+        from core.world_models import PresenceState
+
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        plan = RoutePlan(
+            "edge", "a", "b", "B", "flight", "飞机", 101, 60, 60, 1, False,
+            waypoints=[[0, 0], [0, 1], [0, 101]],
+            legs=[
+                RouteLeg("walk", "步行", "A", "X", 1, 30, [[0, 0], [0, 1]]),
+                RouteLeg("flight", "飞行", "X", "B", 100, 30, [[0, 1], [0, 101]]),
+            ],
+        )
+        transit = plan.to_transit_dict(start)
+        assert transit["active_leg_mode"] == "walk"
+        assert transit["active_leg_position"] == {"x": 0, "y": 0}
+        presence = PresenceState(role_id="r", world_id="w", current_place_id="a",
+                                 state="commuting", transit=transit)
+        for minute, idx, fraction, lng in ((15, 0, .5, .5), (30, 1, 0, 1),
+                                           (45, 1, .5, 51), (60, 1, 1, 101)):
+            now = start + timedelta(minutes=minute)
+            updated, done = PresenceFSM.advance_commute(presence, now_utc=now)
+            projected = updated.transit
+            assert projected["active_leg_mode"] == plan.legs[idx].mode
+            assert projected["active_leg_label"] == plan.legs[idx].label
+            assert projected["active_leg_index"] == idx
+            assert projected["active_leg_progress"] == fraction
+            assert projected["active_leg_position"] == {"x": lng, "y": 0}
+            assert updated.current_lng == lng and done == (minute == 60)
+        transit["legs"][1]["waypoints"] = []
+        updated, _ = PresenceFSM.advance_commute(presence, now_utc=start + timedelta(minutes=45))
+        assert updated.transit["active_leg_position"] is None
+
     def test_china_mainland_detection(self) -> None:
         self.assertTrue(is_in_china_mainland(39.9042, 116.4074))   # Beijing
         self.assertTrue(is_in_china_mainland(31.2304, 121.4737))   # Shanghai

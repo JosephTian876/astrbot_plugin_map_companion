@@ -187,7 +187,9 @@ def validate_widget_spec(raw: Mapping[str, Any], *, actor: str = "bot") -> dict[
         if not isinstance(raw_items, list):
             raise ValueError("co_checklist_card.items 必须是数组。")
         items: list[dict[str, Any]] = []
-        for idx, it in enumerate(raw_items[:12]):
+        if len(raw_items) > 12:
+            raise ValueError("约定清单最多保留 12 项，请拆分后再试。")
+        for idx, it in enumerate(raw_items):
             if isinstance(it, str):
                 txt = sanitize_plain_text(it, 48)
                 if txt:
@@ -199,8 +201,10 @@ def validate_widget_spec(raw: Mapping[str, Any], *, actor: str = "bot") -> dict[
                         "id": sanitize_plain_text(it.get("id") or f"ck_{idx + 1}", 24) or f"ck_{idx + 1}",
                         "text": txt,
                         "done": bool(it.get("done", False)),
-                        "by": "bot" if str(it.get("by") or actor).lower() == "bot" else "user",
+                        "by": "bot" if actor == "bot" else "user",
                     })
+        if len({it["id"] for it in items}) != len(items):
+            raise ValueError("约定清单项编号重复，请重新编号。")
         cfg = {"items": items}
     elif wtype == "vinyl_playlist_shelf":
         raw_tracks = cfg_raw.get("tracks") or []
@@ -243,7 +247,7 @@ def validate_widget_spec(raw: Mapping[str, Any], *, actor: str = "bot") -> dict[
         "placement": placement,
         "accent_tone": tone,
         "enabled": bool(raw.get("enabled", True)),
-        "author": "bot" if str(raw.get("author") or actor).strip().lower() == "bot" else "user",
+        "author": "bot" if actor == "bot" else "user",
         "config": cfg,
         "updated_at": str(raw.get("updated_at") or utc_now_iso()),
     }
@@ -377,7 +381,7 @@ def validate_rule_spec(raw: Mapping[str, Any], *, actor: str = "bot") -> dict[st
         "do": clean_do,
         "cooldown_minutes": cooldown_min,
         "last_fired_ts": float(raw.get("last_fired_ts") or 0.0),
-        "author": "bot" if str(raw.get("author") or actor).strip().lower() == "bot" else "user",
+        "author": "bot" if actor == "bot" else "user",
         "updated_at": str(raw.get("updated_at") or utc_now_iso()),
     }
 

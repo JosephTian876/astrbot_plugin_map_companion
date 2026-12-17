@@ -23,12 +23,12 @@ from .routine_constants import (
     CANONICAL_INDOOR_CATEGORIES,
     CANONICAL_OUTDOOR_CATEGORIES,
     OUTING_KIND_TO_PLACE_KINDS,
-    infer_indoor_category_from_text,
-    infer_outdoor_kind_from_text,
+    infer_routine_categories,
     normalize_room_category,
     resolve_room_in_space,
 )
 from .weather_service import get_local_time_info, resolve_tzinfo
+from .world_editor import primary_home
 from .world_models import IndoorSpace, PlaceNode, RoomSpec, World
 
 # Canonical structured enum sets ONLY (no free-text prose keyword lists!)
@@ -395,7 +395,8 @@ def resolve_authoritative_timezone(
             clean = str(cand or "").strip()
             if clean:
                 _, canonical = resolve_tzinfo(clean)
-                return canonical
+                if canonical == clean:
+                    return canonical
 
         snap_mode = str(
             snapshot.get("timezone_mode")
@@ -452,31 +453,15 @@ def resolve_authoritative_home_bedroom(
     Checks ONLY structured attributes (``place.kind == "home"``, ``place.fog_state == "home"``,
     ``room.kind == "bedroom"``, ``room.room_id == "bedroom"``, furniture ``type == "bed"``).
     """
-    home_place: PlaceNode | None = None
-    for p in places:
-        if (p.kind or "").strip().lower() == "home" or (p.fog_state or "").strip().lower() == "home":
-            home_place = p
-            break
-    if home_place is None:
-        for p in places:
-            if p.indoor_space_id:
-                home_place = p
-                break
-    if home_place is None and places:
-        home_place = places[0]
-
-    space_by_id = {sp.space_id: sp for sp in spaces}
-    target_space: IndoorSpace | None = None
-    if home_place is not None and home_place.indoor_space_id:
-        target_space = space_by_id.get(home_place.indoor_space_id)
-    if target_space is None and spaces:
-        if home_place is not None:
-            target_space = next(
-                (sp for sp in spaces if sp.place_id == home_place.place_id),
-                None,
-            )
-        if target_space is None:
-            target_space = spaces[0]
+    home_id = primary_home(world, places) if world else ""
+    home_place = next((p for p in places if p.place_id == home_id), None)
+    if not home_place or not home_place.indoor_space_id:
+        return home_place, None
+    target_space = next(
+        (sp for sp in spaces if sp.space_id == home_place.indoor_space_id
+         and sp.world_id == world.world_id and sp.place_id == home_place.place_id),
+        None,
+    )
 
     bedroom: RoomSpec | None = None
     if target_space is not None and target_space.rooms:
@@ -572,7 +557,9 @@ def map_schedule_item_to_place(
 
     # 1. Explicit canonical place_id
     pid = str(item.get("place_id") or planning_meta.get("place_id") or "").strip()
-    if pid and pid in by_id:
+    if pid and pid not in by_id:
+        return None, ""
+    if pid:
         target = by_id[pid]
         resolved_rm = explicit_room_id or _resolve_room_id_for_place(target, item, spaces)
         return target, resolved_rm
@@ -663,7 +650,8 @@ def map_schedule_item_to_place(
                     return p, explicit_room_id or _resolve_room_id_for_place(p, item, spaces)
 
     # 6. Neutral CEP v1 calendar item semantic resolution (title / presence / detail, zero map hardcoding in host)
-    title_str = str(item.get("title") or "").strip()
+    raw_title = item.get("title")
+    title_str = raw_title.strip() if isinstance(raw_title, str) else ""
     presence_str = str(item.get("presence") or "").strip()
     detail_str = str(item.get("detail") or "").strip()
     if title_str or presence_str or detail_str:
@@ -683,18 +671,8 @@ def map_schedule_item_to_place(
 
         home_place, bedroom = resolve_authoritative_home_bedroom(world, spaces, places)
         # 6b. Check indoor room semantic match FIRST when title/location signals indoor routine
-        indoor_cat = infer_indoor_category_from_text(
-            place_hint,
-            title_str,
-            presence_str,
-            detail_str,
-            prototype_router=prototype_router,
-        )
-        outdoor_kind = infer_outdoor_kind_from_text(
-            place_hint,
-            title_str,
-            presence_str,
-            detail_str,
+        indoor_cat, outdoor_kind = infer_routine_categories(
+            title_str, place_hint, presence_str, detail_str,
             prototype_router=prototype_router,
         )
         if outdoor_kind and not indoor_cat:

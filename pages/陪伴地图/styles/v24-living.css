@@ -62,9 +62,43 @@
   display: flex;
 }
 
+body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
+  visibility: hidden;
+}
+
+.mc-gs-modal > :not(.mc-gs-results),
+.mc-gs-results .mc-gs-item {
+  flex-shrink: 0;
+}
+
+@media (max-height: 460px) {
+  body .mc-gs-backdrop {
+    padding: max(8px, env(safe-area-inset-top)) 12px max(8px, env(safe-area-inset-bottom));
+  }
+  body .mc-gs-modal { max-height: 100%; }
+  body .mc-gs-results { min-height: 0; }
+  body .mc-gs-input-row { padding-block: 6px; }
+  body .mc-gs-status { white-space: normal; overflow-wrap: anywhere; }
+}
+
+@media (max-width: 420px) {
+  body .mc-gs-input-row {
+    display: grid;
+    grid-template-columns: auto 1fr auto auto;
+    gap: 6px;
+    padding: 8px 10px;
+  }
+  body .mc-gs-input { grid-column: 2 / -1; width: 100%; min-height: 36px; }
+  body .mc-gs-input-row > button { min-height: 40px; }
+  body #btn-global-search-clear { grid-column: 2; justify-self: start; }
+  body #btn-global-search-help { grid-column: 3; }
+  body #btn-global-search-close { grid-column: 4; }
+}
+
+
 .mc-gs-modal {
   width: min(680px, 100%);
-  max-height: min(640px, calc(100dvh - 96px));
+  max-height: min(640px, calc(var(--mc-gs-avail-h, 100dvh) - 24px));
   display: flex;
   flex-direction: column;
   background: var(--mc-surface);
@@ -161,8 +195,8 @@
 }
 
 .mc-gs-results {
-  flex: 1;
-  min-height: 160px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   padding: 8px;
   display: flex;
@@ -1158,8 +1192,10 @@
 
 .mc-tour-card {
   position: fixed;
-  max-width: calc(100vw - 20px);
-  padding: 16px 16px 14px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 16px);
+  overflow: hidden;
+  padding: 14px 16px;
   border-radius: var(--radius-card);
   background: var(--mc-surface-raised);
   color: var(--mc-text);
@@ -1167,14 +1203,24 @@
   box-shadow: var(--mc-shadow-lift);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   transition: left 220ms var(--mc-ease), top 220ms var(--mc-ease);
 }
 
 .mc-tour-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+}
+
+.mc-tour-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
 
@@ -1657,11 +1703,8 @@
 }
 
 .mc-city-suggest-list {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: calc(100% + 4px);
-  z-index: 40;
+  position: relative;
+  overscroll-behavior: contain;
   max-height: 220px;
   overflow-y: auto;
   padding: 4px;
@@ -1680,6 +1723,9 @@
 
 .mc-city-suggest-item {
   width: 100%;
+  min-height: 44px;
+  flex: none;
+  overflow-wrap: anywhere;
   border: none;
   border-radius: var(--mc-r-xs);
   background: transparent;
@@ -1695,6 +1741,7 @@
   transition: background 140ms ease;
 }
 
+.mc-city-suggest-item[aria-selected="true"],
 .mc-city-suggest-item:hover,
 .mc-city-suggest-item:focus-visible {
   background: var(--mc-accent-quiet);
@@ -1747,6 +1794,7 @@
 }
 
 /* ---------- 记忆胶囊详情模态窗 (#modal-memory-detail) ---------- */
+#memory-detail-body > * { flex: none; }
 .mc-mem-detail-badges {
   display: flex;
   align-items: center;
@@ -2453,11 +2501,14 @@
 .mc-jp-back {
   transform: rotateY(180deg);
   padding: 18px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
 }
 
 .mc-jp-back-grid {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 auto;
+  min-height: min-content;
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) 1px minmax(0, 0.85fr);
   gap: 16px;
@@ -2631,10 +2682,26 @@
   flex-wrap: wrap;
 }
 
+.mc-jp-actions .mc-btn,
+.mc-jp-back-head .mc-btn,
+.mc-jp-note-editor .mc-btn {
+  min-height: 44px;
+}
+
+.mc-jp-temp-compare.is-group {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.mc-jp-dialog .mc-jp-addr-row,
+.mc-jp-dialog .mc-jp-temp-city {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .mc-jp-close-btn {
-  width: 36px;
-  height: 36px;
-  min-width: 36px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
   padding: 0;
   border-radius: 50%;
   display: inline-flex;

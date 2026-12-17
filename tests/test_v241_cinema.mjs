@@ -418,11 +418,13 @@ test("Visible Fog-of-War veil + unlocked halos, unified Photo Wall & real Memory
   assert.equal(unified[1].lat, 47.3712);
 
   // Indoor furniture popover integrates real bridged memory summary
-  const furnMeta = livingMod.getFurnitureInteractionMeta(
-    { type: "piano", label: "立式钢琴" },
-    { room_id: "r1", name: "琴房" },
-    [{ id: "m1", title: "雨夜练琴", summary: "我们在立式钢琴旁听完了一整首夜曲", source: "memory_companion" }]
-  );
+  const instrument = { type: "piano", label: "立式钢琴", item_id: "p_1" };
+  const study = { room_id: "r1", name: "琴房", furniture: [instrument] };
+  const record = { id: "m1", title: "雨夜练琴", summary: "我们在立式钢琴旁听完了一整首夜曲", source: "memory_companion" };
+  assert.equal(livingMod.getFurnitureInteractionMeta(instrument, study, [record]).anchoredCount, 0);
+  const furnMeta = livingMod.getFurnitureInteractionMeta(instrument, study, [
+    { ...record, room_id: "r1", furniture_id: "p_1" }
+  ]);
   assert.ok(furnMeta.memorySnippet.includes("雨夜练琴") && furnMeta.memorySnippet.includes("夜曲"));
 });
 

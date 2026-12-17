@@ -1,3 +1,4 @@
+import { toggleQuickChat } from "./quick-chat-slot.js";
 /**
  * 陪伴地图 · 愿望清单徽章、实时出行 ETA 进度 HUD 与双城作息天气同频条 (Map Synergy HUD)
  * ----------------------------------------------------------------------------
@@ -66,19 +67,11 @@ const ETA_RING_CIRCUMFERENCE = 87.96; // 2 * Math.PI * 14
 
 export function resolvePlaceWishlistStatus(place, wishlist = []) {
   if (!place || typeof place !== "object") return "";
+  const hit = place.place_id && Array.isArray(wishlist) && wishlist.find(w => w?.place_id === place.place_id);
+  if (hit) return hit.status === "visited" ? "visited" : "want";
   const direct = String(place.wishlist_status || "").trim().toLowerCase();
   if (direct === "want" || direct === "visited") return direct;
-  const pid = String(place.place_id || place.id || "").trim();
-  const pname = String(place.name || "").trim().toLowerCase();
-  if (Array.isArray(wishlist) && wishlist.length) {
-    const hit = wishlist.find(
-      (w) =>
-        w &&
-        ((pid && String(w.place_id || "") === pid) ||
-          (pname && String(w.name || "").trim().toLowerCase() === pname))
-    );
-    if (hit) return hit.status === "visited" ? "visited" : "want";
-  }
+  if (place.wishlist_status === "") return "";
   const tags = Array.isArray(place.tags) ? place.tags : [];
   if (tags.includes("wishlist:visited")) return "visited";
   if (tags.includes("wishlist:want") || String(place.kind || "").toLowerCase() === "wishlist") return "want";
@@ -91,7 +84,7 @@ export function formatWishlistActionMeta(status = "") {
     return { status: "want", nextAction: "checkin", buttonLabel: "✓ 打卡愿望", badgeText: "♡ 想去", title: "点击将「想去」标记为「已打卡」" };
   }
   if (s === "visited") {
-    return { status: "visited", nextAction: "remove", buttonLabel: "✓ 已打卡", badgeText: "✓ 已打卡", title: "已完成愿望打卡（点击可移出愿望清单）" };
+    return { status: "visited", nextAction: "remove", buttonLabel: "✓ 已打卡 · 移出愿望", badgeText: "✓ 已打卡", title: "已完成愿望打卡（点击可移出愿望清单）" };
   }
   return { status: "", nextAction: "add", buttonLabel: "♡ 想去", badgeText: "", title: "加入共同愿望清单" };
 }
@@ -119,8 +112,9 @@ export function attachKnowledgeCardSynergyActions(
   slot.id = "ge-kc-quick-chat-slot";
   slot.hidden = true;
 
-  let qcHandle = null;
-  chatBtn.addEventListener("click", async () => {
+  const target = store?.target;
+  chatBtn.addEventListener("click", () => {
+    if (target !== store?.target || isGroup || chatBtn.isConnected === false) return;
     const ctx = {
       surface: "landmark",
       landmark_id: String(item.place_id || ""),
@@ -132,22 +126,15 @@ export function attachKnowledgeCardSynergyActions(
       summary: String(item.blurb || item.summary || "").slice(0, 180),
     };
     if (typeof onOpenQuickChat === "function" && onOpenQuickChat(ctx)) return;
-    if (qcHandle && !slot.hidden) {
-      qcHandle.destroy();
-      qcHandle = null;
-      return;
-    }
-    const mod = await import("./quick-chat-composer.js?v=1.1.0");
-    qcHandle = mod.mountInlineQuickChat(slot, {
+    void toggleQuickChat(slot, chatBtn, () => import("./quick-chat-composer.js?v=1.1.0"), {
       context: ctx,
       apiClient: apiClient || undefined,
       store: store || undefined,
       placeholder: `就「${item.name || "这里"}」和 TA 聊两句…`,
       onToast,
     });
-    qcHandle?.focus?.();
   });
-  actionsEl.appendChild(chatBtn);
+  if (!isGroup) actionsEl.appendChild(chatBtn);
 
   if (!isGroup && typeof onManageWishlist === "function") {
     const curStatus = resolvePlaceWishlistStatus(item, store?.state?.wishlist || []);
@@ -159,11 +146,14 @@ export function attachKnowledgeCardSynergyActions(
     wishBtn.textContent = currentMeta.buttonLabel;
     wishBtn.title = currentMeta.title;
     wishBtn.addEventListener("click", async () => {
+      if (target !== store?.target || wishBtn.isConnected === false || wishBtn.disabled) return;
       const action = currentMeta.nextAction;
-      const res = await onManageWishlist(item, action);
-      if (!res) return;
-      const fallbackNext = action === "add" ? "want" : action === "checkin" ? "visited" : "";
-      const nextSt = res?.removed ? "" : String(res?.pin?.status ?? fallbackNext);
+      wishBtn.disabled = true;
+      let res;
+      try { res = await onManageWishlist(item, action); }
+      finally { wishBtn.disabled = false; }
+      if (target !== store?.target || !res || res.ok === false || (!res.removed && !res.pin?.status)) return;
+      const nextSt = res.removed ? "" : res.pin.status;
       currentMeta = formatWishlistActionMeta(nextSt);
       wishBtn.textContent = currentMeta.buttonLabel;
       wishBtn.title = currentMeta.title;
@@ -254,6 +244,7 @@ export function renderTravelEtaHud(containerEl, state, { onAccompanyDeparture = 
   if (!containerEl || typeof document === "undefined") return null;
   const info = resolveActiveTravelEtaState(state);
   if (!info.active) {
+    containerEl._mcEtaInfo = null;
     containerEl.hidden = true;
     return info;
   }
@@ -287,7 +278,7 @@ export function renderTravelEtaHud(containerEl, state, { onAccompanyDeparture = 
       <button type="button" class="mc-btn mc-btn-primary mc-btn-xs mc-hud-eta-cta" id="btn-hud-accompany-departure">${esc(ctaLabel)}</button>
     `;
     containerEl.querySelector("#btn-hud-accompany-departure")?.addEventListener("click", () => {
-      onAccompanyDeparture?.(containerEl._mcEtaInfo || info);
+      if (containerEl._mcEtaInfo?.showAccompanyCta) onAccompanyDeparture?.(containerEl._mcEtaInfo);
     });
   } else {
     const fg = containerEl.querySelector("#hud-travel-eta-arc-fg");

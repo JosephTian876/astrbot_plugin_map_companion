@@ -189,9 +189,28 @@ def test_performance_tuner_service_persistence_and_hot_apply() -> None:
             assert after_one["overrides"].get("sqlite_cache_mb") == 20
 
             # Full reset returns to auto with 0 overrides
-            after_all = svc.reset_performance_tuning()
+            svc.get_performance_tuning(client_hardware={"gpu_tier": "software"})
+            after_all = svc.reset_performance_tuning(profile="compat", client_hardware={"gpu_tier": "discrete"})
+            assert after_all["hardware"]["client"]["gpu_tier"] == "discrete"
             assert after_all["profile"] == "auto"
             assert after_all["overrides"] == {}
+            previous = svc.storage.database_tuning()
+            assert set(previous) == {"sqlite_conn", "sqlite_cache_conn"}
+            old_limit = svc.geo_gateway.disk_cache.max_disk_mb
+            old_config = svc.storage.load_all_settings()
+            from unittest.mock import patch
+            with patch.object(svc.storage, "save_setting", side_effect=OSError("disk full")):
+                with pytest.raises(OSError):
+                    svc.update_performance_tuning({"profile": "compat", "render_tier": "text"})
+            assert svc.storage.database_tuning() == previous
+            assert svc.geo_gateway.disk_cache.max_disk_mb == old_limit
+            assert svc.storage.load_all_settings() == old_config
+            from core.storage import MapStorage
+            single = MapStorage(Path(td) / "single.sqlite3")
+            try:
+                assert set(single.apply_database_tuning(16, "FULL")) == {"sqlite_conn"}
+            finally:
+                single.close()
         finally:
             svc.storage.close()
 
@@ -199,6 +218,23 @@ def test_performance_tuner_service_persistence_and_hot_apply() -> None:
 # =====================================================================
 # 3. Unified Expansion Pack Hub (SHA-256, Zip-Slip, Range Resume, Safe Uninstall)
 # =====================================================================
+
+def _mini_geocoder_bytes() -> bytes:
+    import sqlite3
+
+    db = sqlite3.connect(":memory:")
+    try:
+        db.executescript("""
+            CREATE TABLE countries (iso TEXT, country TEXT);
+            CREATE TABLE places (geonameid INTEGER, name TEXT, zh_name TEXT, ja_name TEXT, asciiname TEXT,
+                                 lat REAL, lon REAL, feature_code TEXT, country_code TEXT, population INTEGER,
+                                 timezone TEXT);
+            INSERT INTO places VALUES (1, 'Test', '测试', 'テスト', 'Test', 0, 0, 'PPL', '', 1, 'UTC');
+        """)
+        return db.serialize()
+    finally:
+        db.close()
+
 
 def test_expansion_hub_security_tamper_zipslip_symlink_and_safe_uninstall() -> None:
     with tempfile.TemporaryDirectory() as td:
@@ -220,8 +256,16 @@ def test_expansion_hub_security_tamper_zipslip_symlink_and_safe_uninstall() -> N
             "pack_offline_geocoder_routing_v1",
         }
 
+        doc_only = _make_zip_bytes({"geocoder/places.json": b'{"version":1}', "routing/readme.txt": b"MIT"})
+        installed = hub.import_pack_zip("pack_offline_geocoder_routing_v1", doc_only)
+        assert not installed["capabilities"]["capabilities"]["offline_bilingual_geocoder"]
+        item = next(p for p in hub.list_catalog()["packs"] if p["pack_id"] == "pack_offline_geocoder_routing_v1")
+        assert item["installed"] and not item["usable"] and item["unavailable_reason"]
+        hub.uninstall_pack("pack_offline_geocoder_routing_v1")
+
         good_zip = _make_zip_bytes(
             {
+                "geocoder/geocoder.sqlite3": _mini_geocoder_bytes(),
                 "geocoder/places.json": b'{"version":1}',
                 "routing/readme.txt": b"MIT/CC0",
             }
@@ -322,7 +366,7 @@ def test_expansion_hub_http_range_resume_on_part_file() -> None:
             hub = ExpansionPackHub(data_dir=td)
             # Pre-seed half-downloaded .zip.part to test RFC 7233 HTTP 206 Range resume!
             half = len(payload) // 2
-            part_file = Path(td) / "packs" / ".downloads" / "pack_offline_geocoder_routing_v1.zip.part"
+            part_file = hub._part_path("pack_offline_geocoder_routing_v1", expected_sha)
             part_file.write_bytes(payload[:half])
 
             url = f"http://127.0.0.1:{srv.server_address[1]}/pack_offline_geocoder_routing_v1.zip"
@@ -363,7 +407,8 @@ async def test_v340_http_routes_end_to_end() -> None:
 
                 r_post = await client.post(
                     "/api/performance/tuning",
-                    json={"profile": "balanced", "overrides": {"max_dpr": 1.5}, "show_fps_overlay": True},
+                    json={"profile": "balanced", "overrides": {"max_dpr": 1.5}, "show_fps_overlay": True,
+                          "client_hardware": {"gpu_tier": "software"}},
                 )
                 assert r_post.status == 200
                 j_post = await r_post.json()
@@ -380,7 +425,10 @@ async def test_v340_http_routes_end_to_end() -> None:
                 assert r_packs.status == 200
                 assert len((await r_packs.json())["data"]["packs"]) == 2
 
-                pack_zip = _make_zip_bytes({"geocoder/cities.json": b'{"ok":true}'})
+                pack_zip = _make_zip_bytes({
+                    "geocoder/cities.json": b'{"ok":true}',
+                    "geocoder/geocoder.sqlite3": _mini_geocoder_bytes(),
+                })
                 r_imp = await client.post(
                     "/api/packs/import",
                     json={

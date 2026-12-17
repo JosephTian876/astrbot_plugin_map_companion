@@ -634,7 +634,9 @@ test("Item #11: IME Enter guard on #ge-search-input & ? 使用说明 modal wired
     assert.ok(modal1, "Clicking ? 使用说明 must open search guide modal");
     assert.equal(modal1.dataset.guideContext, "earth_search");
     const cardHtml = modal1.children[0]?.innerHTML || modal1.innerHTML;
-    assert.ok(cardHtml.includes("WASD") && cardHtml.includes("Alt") && cardHtml.includes("回档"));
+    assert.ok(cardHtml.includes("N / U / O / X") && cardHtml.includes("Ctrl + K") && cardHtml.includes("回档"));
+    assert.equal(cardHtml.includes("WASD"), false, "Guide must not claim unsupported 3D indoor WASD walkthrough");
+    assert.equal(cardHtml.includes("15 个"), false, "Guide must reflect real 3 domain tools, not stale 15");
     closeSearchGuideModal();
     assert.equal(doc.getElementById("mc-search-guide-modal"), null);
 

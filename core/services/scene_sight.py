@@ -6,13 +6,13 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 
 from __future__ import annotations
 
-import logging
-
+import asyncio
 from collections.abc import Mapping
 from typing import Any
 
+from .. import diagnostics
 from ..coord_transform import haversine_km
-from ..fog_of_war import is_place_discovered, resolve_discovered_place_ids
+from ..fog_of_war import is_place_discovered, resolve_discovered_place_ids, visible_by_distance
 from ..indoor_3d_schema import (
     normalize_lighting,
     normalize_palette,
@@ -23,11 +23,8 @@ from ..spatial_renderer import (
     render_map_snapshot_jpeg,
     render_room_snapshot_jpeg,
 )
-from ..world_models import IndoorSpace, RoomSpec
 from .base import MapServiceBase
-from .role_scope import role_scoped
-
-logger = logging.getLogger(__name__)
+from .role_scope import current_scope, role_scoped
 
 
 class SceneSightMixin(MapServiceBase):
@@ -35,7 +32,20 @@ class SceneSightMixin(MapServiceBase):
 
     def put_vision_snapshot(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Store a live WebGL2 / MapLibre / First-Person / Town canvas JPEG frame in RAM-only TTL cache (never disk)."""
-        rid, world, _, place = self.resolve_active_context(payload.get("role_id"), payload.get("world_id"))
+        if self._normalize_scope(payload) != "private":
+            raise ValueError("实时画面仅限本人的私人窗口。")
+        rid, world, presence, place = self.resolve_active_context(
+            payload.get("role_id"), payload.get("world_id"), auto_advance_commute=False,
+        )
+        if payload.get("place_id") and payload["place_id"] != place.place_id:
+            raise ValueError("画面地点已变更，请重新截取。")
+        room = str(payload.get("room_id") or presence.room_id or "")
+        space = self._resolve_indoor_for_place(world.world_id, place)
+        if payload.get("room_id") and (not space or not space.find_room(room)):
+            raise ValueError("画面房间已变更。")
+        revision = space.layout_rev if space else 0
+        if payload.get("layout_rev") is not None and int(payload["layout_rev"]) != revision:
+            raise ValueError("布局已变更，请重新截取。")
         return self.vision_cache.put(
             role_id=rid,
             world_id=world.world_id,
@@ -44,8 +54,8 @@ class SceneSightMixin(MapServiceBase):
             raw_bytes=payload.get("raw_bytes") if isinstance(payload.get("raw_bytes"), (bytes, bytearray)) else None,
             base64_str=str(payload.get("base64") or payload.get("image_base64") or ""),
             data_url=str(payload.get("data_url") or ""),
-            room_id=str(payload.get("room_id") or ""),
-            place_id=str(payload.get("place_id") or place.place_id),
+            room_id=room, place_id=place.place_id,
+            owner_id=current_scope()[0], layout_rev=revision, world_revision=self.storage.write_revision,
             source=str(payload.get("source") or "live_webgl"),
             ttl_seconds=float(payload["ttl_seconds"]) if payload.get("ttl_seconds") else None,
         )
@@ -61,56 +71,35 @@ class SceneSightMixin(MapServiceBase):
         scope: str = "private",
     ) -> tuple[bytes, str]:
         """Return (jpeg_bytes, source_tag): Tier-A live RAM canvas frame if fresh, else Tier-B <25ms PIL."""
-        rid, world, presence, current_place = self.resolve_active_context(role_id=role_id)
-        tgt = str(target or "auto").strip().lower()
-        resolved_tgt = tgt
-        if tgt == "auto":
-            resolved_tgt = (
-                "map"
-                if presence.state == "commuting" or current_place.indoor_or_outdoor != "indoor"
-                else "room"
-            )
-        elif tgt == "both":
-            resolved_tgt = "room" if current_place.indoor_or_outdoor == "indoor" else "map"
-        elif tgt not in ("room", "map"):
-            resolved_tgt = "map"
+        if scope != "private":
+            raise ValueError("公开范围仅提供文字概览。")
+        rid, world, presence, current = self.resolve_active_context(role_id=role_id, auto_advance_commute=False)
+        place = self._resolve_place_by_id_or_name(world.world_id, place_id=place_id, fallback=current)
+        space = self._resolve_indoor_for_place(world.world_id, place)
+        snap = self._build_snapshot_sync(world=world, presence=presence, place=place, scope_kind=scope)
+        return self._render_sight(target, world, presence, place, space, room_id, snap)
 
-        # Tier A: fresh live MapLibre / canvas frame from RAM cache (when no custom place override)
-        if not place_id:
-            cached = self.vision_cache.get(role_id=rid, world_id=world.world_id, target=resolved_tgt)
-            if cached is not None:
-                return cached.jpeg_bytes, f"tier_a:{cached.source}"
-
-        # Tier B: pure-Python Pillow renderer (<25ms)
-        if resolved_tgt == "map":
-            places = self.storage.list_places(world.world_id)
-            edges = self.storage.list_edges(world.world_id)
-            snap = self._build_snapshot_sync(world=world, presence=presence, place=current_place, scope_kind=scope)
-            jpeg = render_map_snapshot_jpeg(
-                world,
-                places,
-                edges,
-                presence,
-                scope_kind=scope,
-                distance_arc=snap.distance_arc,
-            )
-            return jpeg, "tier_b:pil_map"
-
-        space, target_place = self._resolve_target_indoor_space(
-            world_id=world.world_id,
-            role_id=rid,
-            current_place=current_place,
-            place_id=place_id,
+    def _render_sight(self, target, world, presence, place, space, room_id, snap):
+        resolved = target if target in ("map", "room") else (
+            "room" if space and presence.state != "commuting" else "map"
         )
-        snap = self._build_snapshot_sync(world=world, presence=presence, place=target_place, scope_kind=scope)
-        jpeg = render_room_snapshot_jpeg(
-            space,
-            room_id=room_id or presence.room_id,
-            presence=presence,
-            solar_phase=snap.solar_phase,
-            scope_kind=scope,
-        )
-        return jpeg, "tier_b:pil_room"
+        current = place.place_id == presence.current_place_id
+        selected_room = room_id or (presence.room_id if current else None)
+        if resolved == "room" and (not space or (selected_room and not space.find_room(selected_room))):
+            raise ValueError("未找到可确认的室内画面。")
+        cached = self.vision_cache.get(role_id=world.role_id, world_id=world.world_id, target=resolved)
+        if (cached and cached.owner_id == current_scope()[0] and cached.place_id == place.place_id
+                and cached.room_id == (selected_room or "") and cached.layout_rev == (space.layout_rev if space else 0)
+                and cached.world_revision == self.storage.write_revision):
+            return cached.jpeg_bytes, f"tier_a:{cached.source}"
+        if resolved == "map":
+            places, edges, _ = self._visible_topology(world, is_group=False)
+            return render_map_snapshot_jpeg(world, places, edges, presence, scope_kind="private",
+                                            distance_arc=snap.distance_arc), "tier_b:pil_map"
+        return render_room_snapshot_jpeg(
+            space, room_id=selected_room, presence=presence if current else None,
+            solar_phase=snap.solar_phase, scope_kind="private",
+        ), "tier_b:pil_room"
 
     @role_scoped
     async def look_around(
@@ -131,41 +120,33 @@ class SceneSightMixin(MapServiceBase):
         if tgt_norm not in ("auto", "room", "map", "both"):
             tgt_norm = "map"
         pov_norm = "overview"
-        rid, world, presence, current_place = self.resolve_active_context(role_id=role_id)
-        target_place = (
-            self.storage.get_place(world.world_id, place_id.strip())
-            if place_id and place_id.strip()
-            else None
-        ) or current_place
-        snap = await self._build_snapshot_async(
-            world=world, presence=presence, place=target_place, scope_kind=eff_scope
-        )
-        all_places = self.storage.list_places(world.world_id)
-        edges = self.storage.list_edges(world.world_id)
-        discovered_ids = resolve_discovered_place_ids(
-            all_places,
-            existing_ids=world.discovered_place_ids,
-            current_place_id=target_place.place_id,
-        )
+        def resolve():
+            with self.storage._lock:
+                rid, world, presence, current = self.resolve_active_context(role_id=role_id, auto_advance_commute=False)
+                place = self._resolve_place_by_id_or_name(world.world_id, place_id=place_id, fallback=current)
+                if is_group and place.kind == "wishlist":
+                    raise ValueError("该地点不在公开范围。")
+                places, edges, _ = self._visible_topology(world, is_group=is_group)
+                if (world.world_familiarity=="fog_explore" and place.place_id != current.place_id
+                        and not is_place_discovered(place, world_familiarity="fog_explore",
+                                                    discovered_place_ids=world.discovered_place_ids)):
+                    raise ValueError("该地点尚未探索。")
+                space = self._resolve_indoor_for_place(world.world_id, place)
+                if room_id and (space is None or not space.find_room(room_id)):
+                    raise ValueError("所选房间与地点不匹配。")
+                return rid, world, presence, place, places, edges, space
 
-        space: IndoorSpace | None = None
-        active_room: RoomSpec | None = None
-        if target_place.indoor_space_id or target_place.indoor_or_outdoor == "indoor" or room_id:
-            try:
-                space, _ = self._resolve_target_indoor_space(
-                    world_id=world.world_id,
-                    role_id=rid,
-                    current_place=target_place,
-                    place_id=target_place.place_id,
-                )
-                active_room = (
-                    space.find_room(room_id.strip()) if room_id and room_id.strip() else None
-                ) or (
-                    space.find_room(presence.room_id) if presence.room_id else None
-                ) or (space.rooms[0] if space.rooms else None)
-            except Exception:
-                space = None
-                active_room = None
+        rid, world, presence, target_place, all_places, edges, space = await asyncio.to_thread(resolve)
+        snap = await self._build_snapshot_async(
+            world=world, presence=presence, place=target_place, scope_kind=eff_scope, observe_only=True,
+        )
+        discovered_ids = resolve_discovered_place_ids(
+            all_places, existing_ids=world.discovered_place_ids, current_place_id=target_place.place_id,
+        )
+        selected_room = room_id or (presence.room_id if target_place.place_id == presence.current_place_id else None)
+        active_room = None
+        if space and not is_group:
+            active_room = space.find_room(selected_room) if selected_room else (space.rooms[0] if space.rooms else None)
 
         room_payload: dict[str, Any] | None = None
         if space is not None and active_room is not None:
@@ -202,10 +183,11 @@ class SceneSightMixin(MapServiceBase):
             }
 
         nearby_list = []
-        for p in all_places:
+        for p in visible_by_distance(
+            all_places, target_place, world_mode=world.mode, familiarity=world.world_familiarity,
+            discovered_place_ids=discovered_ids, public=is_group,
+        ):
             if p.place_id == target_place.place_id:
-                continue
-            if not is_place_discovered(p, world_familiarity=world.world_familiarity, discovered_place_ids=discovered_ids):
                 continue
             dist_km = round(haversine_km(target_place.lat, target_place.lng, p.lat, p.lng), 2) if world.mode == "real" else None
             nearby_list.append(
@@ -220,7 +202,7 @@ class SceneSightMixin(MapServiceBase):
             if len(nearby_list) >= 8:
                 break
 
-        pins = self.storage.list_photo_pins(world.world_id, include_private=not is_group, limit=6)
+        pins = self.storage.list_photo_pins(world.world_id, role_id=rid, include_private=not is_group, limit=6)
         memories = self.storage.list_place_memories(
             world.world_id,
             place_id=target_place.place_id,
@@ -239,7 +221,7 @@ class SceneSightMixin(MapServiceBase):
                 "city": target_place.city,
                 "kind": target_place.kind,
                 "indoor_or_outdoor": target_place.indoor_or_outdoor,
-                "summary": target_place.summary or target_place.subtitle,
+                "summary": "" if is_group else target_place.summary or target_place.subtitle,
             },
             "time_and_weather": {
                 "local_time": snap.local_time_label,
@@ -248,9 +230,9 @@ class SceneSightMixin(MapServiceBase):
             },
             "status": snap.status,
             "activity": snap.activity,
-            "transit": snap.transit,
+            "transit": None if is_group else snap.transit,
             "room": room_payload,
-            "recent_room_change": self.get_recent_room_change(rid, world.world_id),
+            "recent_room_change": "" if is_group else self.get_recent_room_change(rid, world.world_id),
             "nearby_landmarks": nearby_list,
             "connected_routes_count": len(edges),
             "recent_photo_pins": [
@@ -280,18 +262,13 @@ class SceneSightMixin(MapServiceBase):
 
         jpeg_bytes: bytes | None = None
         image_source = "none"
-        if include_image:
+        if include_image is True and not is_group:
             try:
-                jpeg_bytes, image_source = self.get_spatial_snapshot_jpeg(
-                    target=tgt_norm,
-                    pov=pov_norm,
-                    role_id=rid,
-                    place_id=place_id or None,
-                    room_id=room_id or None,
-                    scope=eff_scope,
+                jpeg_bytes, image_source = await asyncio.to_thread(
+                    self._render_sight, tgt_norm, world, presence, target_place, space, selected_room, snap,
                 )
             except Exception as exc:
-                logger.debug("look_around snapshot fallback to text-only: %s", exc)
+                diagnostics.logger.debug("look_around snapshot fallback to text-only: %s", type(exc).__name__)
 
         sight["pov"] = pov_norm
         sight["visual_source"] = image_source
@@ -332,7 +309,7 @@ class SceneSightMixin(MapServiceBase):
             return out
 
         if eff_mode == "route":
-            places = self.storage.list_places(world.world_id)
+            places = self._visible_places(world.world_id, is_group=is_group)
             q_low = str(query or "").strip().lower()
             dest = None
             if q_low:
@@ -394,8 +371,8 @@ class SceneSightMixin(MapServiceBase):
             return {"mode": "memories", "place": current_place.name, "memories": mems.get("memories") or []}
 
         if eff_mode == "album":
-            album = self.list_album(world_id=world.world_id, limit=8)
-            pins = self.storage.list_photo_pins(world.world_id, include_private=not is_group, limit=8)
+            album = {} if is_group else self.list_album(world_id=world.world_id, role_id=rid, limit=8)
+            pins = self.storage.list_photo_pins(world.world_id, role_id=rid, include_private=not is_group, limit=8)
             return {
                 "mode": "album",
                 "album_entries": [
@@ -414,15 +391,16 @@ class SceneSightMixin(MapServiceBase):
             }
 
         # Default: nearby landmarks + optional query search
-        places = self.storage.list_places(world.world_id)
+        places = self._visible_places(world.world_id, is_group=is_group)
         discovered_ids = resolve_discovered_place_ids(
             places, existing_ids=world.discovered_place_ids, current_place_id=current_place.place_id
         )
         items = []
         q_low = str(query or "").strip().lower()
-        for p in places:
-            if not is_place_discovered(p, world_familiarity=world.world_familiarity, discovered_place_ids=discovered_ids):
-                continue
+        for p in visible_by_distance(
+            places, current_place, world_mode=world.mode, familiarity=world.world_familiarity,
+            discovered_place_ids=discovered_ids, public=is_group,
+        ):
             if q_low and q_low not in p.name.lower() and q_low not in p.city.lower() and q_low not in p.kind.lower():
                 continue
             items.append(
@@ -435,5 +413,4 @@ class SceneSightMixin(MapServiceBase):
                     "summary": (p.summary or p.subtitle)[:60],
                 }
             )
-        items.sort(key=lambda x: x["distance_km"])
         return {"mode": "nearby", "current_place": current_place.name, "landmarks": items[:10]}

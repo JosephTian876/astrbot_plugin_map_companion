@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -183,6 +184,7 @@ def test_upsert_place_syncs_staying_presence_edges_and_calibrate(tmp_path: Path)
         svc.storage.upsert_edge(
             TransitEdge(
                 edge_id="edge:p_home->p_cafe:walk",
+                origin="planned",
                 world_id="w_test",
                 from_place_id="p_home",
                 to_place_id="p_cafe",
@@ -192,7 +194,7 @@ def test_upsert_place_syncs_staying_presence_edges_and_calibrate(tmp_path: Path)
                 waypoints=[[31.2304, 121.4737], [31.24, 121.49]],
             )
         )
-        svc.storage.upsert_presence(
+        svc.storage.activate_presence(
             PresenceState(
                 role_id="companion",
                 world_id="w_test",
@@ -244,6 +246,46 @@ def test_upsert_place_syncs_staying_presence_edges_and_calibrate(tmp_path: Path)
         assert abs(pres_after.current_lat - 31.2400) < 1e-6
 
     asyncio.run(_run())
+
+
+async def test_calibration_preserves_late_edits_and_does_not_announce_empty_results(tmp_path: Path) -> None:
+    svc = MapCompanionService(data_dir=tmp_path, offline_weather_only=True)
+    try:
+        rid, world, _, place = svc.resolve_active_context()
+        storage = svc.storage
+        storage.upsert_world(replace(world, mode="real"))
+        old_revision = storage.write_revision
+        with patch.object(svc, "_schedule_broadcast") as notify:
+            with patch.object(svc.geo_gateway, "search_poi", return_value=[]):
+                empty = await svc.calibrate_world_places()
+            assert not empty["verified_count"] and empty["unmatched_count"] > 0
+            with patch.object(svc.geo_gateway, "search_poi", side_effect=TimeoutError):
+                failed = await svc.calibrate_world_places()
+            assert failed["failed_count"] > 0
+            notify.assert_not_called()
+            assert storage.write_revision == old_revision
+
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def late(candidate, **kwargs):
+            if candidate.place_id == place.place_id:
+                started.set()
+                await release.wait()
+                return {"lat": 1.0, "lng": 2.0}
+            return None
+
+        with patch.object(svc, "_geocode_real_place_candidate", side_effect=late):
+            work = asyncio.create_task(svc.calibrate_world_places())
+            await asyncio.wait_for(started.wait(), 2)
+            renamed = replace(place, name="edited while waiting")
+            storage.upsert_place(renamed)
+            release.set()
+            result = await work
+        assert result["conflict_count"] == 1 and result["calibrated_count"] == 0
+        assert storage.get_place(world.world_id, place.place_id) == renamed
+        assert storage.get_presence(rid).world_id == world.world_id
+    finally:
+        svc.close()
 
 
 def test_amap_poi_kind_prefers_structured_typecode() -> None:

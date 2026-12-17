@@ -5,6 +5,7 @@ SSE Ring Buffer, and Deep Companion Ecosystem Fusion.
 from __future__ import annotations
 
 import base64
+import asyncio
 import io
 import json
 import sys
@@ -149,6 +150,14 @@ def test_schema_v280_catalog_voxels_caps_and_non_destructive_cobuild():
     # User's sofa untouched at exact original coordinates
     usr_sofa = next(i for i in rm.furniture if i["item_id"] == "usr_sofa")
     assert usr_sofa["x"] == 60.0 and usr_sofa["y"] == 70.0 and usr_sofa["placed_by"] == "user"
+    for invalid in (
+        [{"op": "set_lighting"}] * 33,
+        [{"op": "remove_item", "item_id": "stale", "type": "sofa"}],
+        [{"op": "rotate_item", "item_id": "usr_sofa", "room_id": "stale"}],
+    ):
+        with pytest.raises(ValueError):
+            apply_cobuild_operations(new_sp, invalid)
+    assert new_sp.layout_rev == 2 and rm.furniture[0]["item_id"] == "usr_sofa"
     # New bot armchair placed without colliding
     bot_chair = next(i for i in rm.furniture if i["placed_by"] == "bot")
     assert not (bot_chair["x"] == 60.0 and bot_chair["y"] == 70.0)
@@ -252,14 +261,142 @@ async def test_autonomy_gate_micro_surprise_vs_major_proposal_and_timeline_resto
             bp = svc.export_room_blueprint()
             assert bp["compact_code"].startswith("MCBP1:")
             assert bp["json_bytes"] < 16 * 1024
-            imp = await svc.import_room_blueprint({"compact_code": bp["compact_code"]})
+            request = {"compact_code": bp["compact_code"], "mode": "replace"}
+            preview = await svc.import_room_blueprint(request)
+            assert preview["preview"] and preview["room_count"] == 1
+            assert svc.list_room_history()["current_rev"] == restored["layout_rev"]
+            imp = await svc.import_room_blueprint({**request, **preview, "confirm": True})
             assert imp["ok"] is True
             assert imp["layout_rev"] > restored["layout_rev"]
         finally:
             svc.close()
 
 
+@pytest.mark.asyncio
+async def test_room_history_uses_exact_row_and_blueprint_copy_replays_once(tmp_path: Path):
+    from core.indoor_3d_schema import compact_space_snapshot
+    svc = _make_service(tmp_path)
+    try:
+        rid, world, _, place = svc.resolve_active_context()
+        space = svc._existing_room_space(rid, place.indoor_space_id)
+        target = dict(role_id=rid, world_id=world.world_id, space_id=space.space_id)
+        snap = {**compact_space_snapshot(space), "name": "first"}
+        svc.storage.save_indoor_revision(space_id=space.space_id, layout_rev=1, snapshot=snap,
+                                         actor="user", summary="first")
+        with pytest.raises(ValueError):
+            svc.storage.save_indoor_revision(space_id=space.space_id, layout_rev=1,
+                                              snapshot={**snap, "name": "second"}, actor="user", summary="second")
+        # Simulate a legacy database that already contained duplicate revision numbers.
+        with svc.storage.transaction() as conn:
+            conn.execute(
+                """INSERT INTO indoor_revisions(space_id, layout_rev, actor, summary, snapshot_json, created_at)
+                VALUES(?, 1, 'user', 'second', ?, '2025-01-01T00:00:00Z')""",
+                (space.space_id, json.dumps({**snap, "name": "second"})),
+            )
+        rows = svc.list_room_history(**target)["revisions"]
+        first = next(r for r in rows if r["summary"] == "first")
+        assert first["revision_id"] == first["rev_id"]
+        with pytest.raises(ValueError):
+            await svc.restore_room_history(1, **target)
+        with pytest.raises(ValueError):
+            await svc.restore_room_history(1, revision_id=first["rev_id"], base_rev=99, **target)
+        with pytest.raises(ValueError):
+            await svc.restore_room_history(1, revision_id=999999, base_rev=1, **target)
+        assert svc.list_room_history(**target)["current_rev"] == 1
+        restored = await svc.restore_room_history(1, revision_id=first["rev_id"], base_rev=1, **target)
+        assert restored["indoor_space"]["name"] == "first"
+        with pytest.raises(ValueError):
+            svc.export_room_blueprint(**target, base_rev=1)
+        exported = svc.export_room_blueprint(**target, base_rev=2, entire_space=True)
+        assert exported["world_id"] == world.world_id and exported["base_rev"] == 2
+        source = {**target, "compact_code": exported["compact_code"], "mode": "copy"}
+        preview = await svc.import_room_blueprint(source)
+        confirm = {**source, **preview, "confirm": True, "request_id": "copy-1"}
+        first, second = await asyncio.gather(svc.import_room_blueprint(confirm), svc.import_room_blueprint(confirm))
+        assert first["space_id"] == second["space_id"] and first["world_id"] == second["world_id"]
+        assert bool(first.get("deduplicated")) != bool(second.get("deduplicated"))
+        assert len(svc.storage.list_worlds(rid)) == 2
+        with pytest.raises(ValueError):
+            await svc.import_room_blueprint({**confirm, "mode": "replace"})
+    finally:
+        svc.close()
+
+
+@pytest.mark.asyncio
+async def test_proposal_preserves_reviewed_ids_and_rechecks_scope_revision_and_commit(tmp_path: Path):
+    svc = _make_service(tmp_path)
+    try:
+        request = {
+            "actor": "bot", "user_approved": "false", "active_cobuild_session": True,
+            "operations": [{"op": "set_room_style", "house_style": "cabin"},
+                           {"op": "place_item", "type": "flower_vase"}],
+        }
+        proposal = (await svc.cobuild_indoor_room(request))["pending_proposal"]
+        pid = proposal["proposal_id"]
+        assert not svc.list_room_proposals(scope="group")["proposals"]
+        with pytest.raises(ValueError):
+            await svc.decide_room_proposal(pid, "approve", role_id="other")
+        with patch.object(svc.storage, "update_indoor_proposal_status", side_effect=OSError("interrupted")):
+            with pytest.raises(OSError):
+                await svc.decide_room_proposal(pid, "approve")
+        assert svc.storage.get_indoor_proposal(pid)["status"] == "pending"
+        assert svc.list_room_history()["current_rev"] == proposal["base_rev"]
+        accepted = await svc.decide_room_proposal(pid, "approve")
+        selected = proposal["ops"][-1]["item"]["item_id"]
+        assert selected in accepted["result"]["highlight_item_ids"]
+        assert selected in json.dumps(accepted["result"]["indoor_space"])
+        assert (await svc.decide_room_proposal(pid, "reject"))["decision"] == "approved"
+
+        stale = (await svc.cobuild_indoor_room(request))["pending_proposal"]
+        await svc.cobuild_indoor_room({"operations": [{"op": "set_lighting", "lamps_on": False}]})
+        result = await svc.decide_room_proposal(stale["proposal_id"], "approve")
+        assert result["conflict"] and not result["applied"]
+        assert svc.storage.get_indoor_proposal(stale["proposal_id"])["status"] == "pending"
+        race = (await svc.cobuild_indoor_room(request))["pending_proposal"]
+        called = await asyncio.gather(*(svc.decide_room_proposal(race["proposal_id"], d) for d in ("reject", "approve")))
+        final = svc.storage.get_indoor_proposal(race["proposal_id"])["status"]
+        assert all(not item.get("ok") or item["decision"] == final for item in called)
+    finally:
+        svc.close()
+
+
 # ----------------------------------------- 3. Fast PIL Spatial Renderer & RAM Cache
+
+@pytest.mark.asyncio
+async def test_blueprint_room_selection_bounds_and_copy_are_non_destructive(tmp_path: Path):
+    svc = _make_service(tmp_path)
+    try:
+        rid, world, before, place = svc.resolve_active_context()
+        space = svc.storage.get_indoor_space(place.indoor_space_id)
+        selected = space.rooms[0]
+        selected.name = "PRIVATE_LABEL"
+        selected.furniture[0]["photo_ref"] = "PRIVATE_PHOTO"
+        svc.storage.upsert_indoor_space(space)
+        export = svc.export_room_blueprint(room_ids=frozenset({selected.room_id}))
+        assert len(export["blueprint"]["rooms"]) == 1
+        assert "PRIVATE_" not in json.dumps(export["blueprint"])
+        request = {"compact_code": export["compact_code"]}
+        preview = await svc.import_room_blueprint(request)
+        assert preview["mode"] == "copy" and preview["replaced_rooms"] == 0
+        with pytest.raises(ValueError):
+            await svc.import_room_blueprint({**preview, **request, "mode": "replace", "confirm": True})
+        copied = await svc.import_room_blueprint({**preview, **request, "confirm": True})
+        assert copied["world_id"] != world.world_id and copied["space_id"] != space.space_id
+        assert svc.storage.get_presence(rid) == before
+        assert svc.storage.get_indoor_space(space.space_id).rooms[0].name == "PRIVATE_LABEL"
+        rooms = [{"id": f"r{n}", "name": "长中文房间名" * 5, "floor_id": f"F{1 + n // 4}"} for n in range(12)]
+        rooms[0]["doorways"] = [{"to_room_id": "r1"}, {"to_room_id": "r2"}]
+        result = import_room_blueprint({"rooms": rooms}, target_space=space)
+        assert len(result.rooms) == 12 and len(result.floors) == 3
+        assert len(result.rooms[0].doorways) == 2 and result.rooms[0].name == rooms[0]["name"]
+        with pytest.raises(ValueError):
+            import_room_blueprint({"rooms": rooms + [{"id": "r12"}]}, target_space=space)
+        import gzip
+        bomb = "MCBP1:" + base64.b64encode(gzip.compress(b"x" * (512 * 1024 + 1))).decode()
+        with pytest.raises(ValueError):
+            import_room_blueprint(bomb, target_space=space)
+    finally:
+        svc.close()
 
 
 def test_pil_spatial_renderer_performance_and_ram_snapshot_cache():
@@ -357,13 +494,15 @@ async def test_world_context_writer_standalone_dedup_and_all_four_llm_tools():
             assert "distance_km" not in req_grp.system_prompt
 
             # Auto-skip (ZERO double-injection!) when private_companion bridge IS active!
-            plugin.companion_bridge._registration_id = "reg_active_mock"
-            plugin.companion_bridge._host_api = SimpleNamespace()
+            registered = SimpleNamespace(
+                register_world_provider=lambda plugin_id, **kw: "reg_active_mock",
+                unregister_world_provider=lambda reg_id: reg_id == "reg_active_mock",
+            )
+            assert plugin.companion_bridge.try_register(host_api=registered)
             req_dedup = SimpleNamespace(system_prompt="Base prompt.")
             await plugin.on_llm_request_ambient_world(priv_ev, req_dedup)
             assert req_dedup.system_prompt == "Base prompt."
-            plugin.companion_bridge._registration_id = None
-            plugin.companion_bridge._host_api = None
+            assert plugin.companion_bridge.unregister()
 
             # Tool 1: map_look_around -> returns CallToolResult(content=[TextContent, ImageContent])
             res_img = await plugin.map_look_around(priv_ev, target="room", include_image=True)
@@ -381,6 +520,27 @@ async def test_world_context_writer_standalone_dedup_and_all_four_llm_tools():
             plugin.service.put_vision_snapshot({"target": "room", "raw_bytes": _make_sample_room_image()})
             res_tier_a = await plugin.map_look_around(priv_ev, target="room", include_image=True)
             assert json.loads(res_tier_a.content[0].text)["visual_source"].startswith("tier_a:")
+
+            svc = plugin.service
+            _, world, pres, current = svc.resolve_active_context()
+            space = svc.storage.get_indoor_space(current.indoor_space_id)
+            other = next(room for room in space.rooms if room.room_id != pres.room_id)
+            room = await svc.look_around(target="room", include_image=True, room_id=other.room_id)
+            assert room["sight"]["room"]["room_id"] == other.room_id
+            assert room["visual_source"].startswith("tier_b:")
+            public = await svc.look_around(scope="group", target="room", include_image=True)
+            assert public["jpeg_bytes"] is None and public["sight"]["room"] is None
+            outside = next(p for p in svc.storage.list_places(world.world_id) if not p.indoor_space_id)
+            before = svc.storage.write_revision
+            await svc.look_around(place_id=outside.place_id, target="room", include_image=False)
+            assert svc.storage.write_revision == before
+            assert not svc.storage.get_place(world.world_id, outside.place_id).indoor_space_id
+            with pytest.raises(ValueError):
+                svc.put_vision_snapshot({"raw_bytes": _make_sample_room_image(), "layout_rev": space.layout_rev + 1})
+            space.layout_rev += 1
+            svc.storage.upsert_indoor_space(space)
+            after = await svc.look_around(target="room", include_image=True)
+            assert after["visual_source"].startswith("tier_b:")
 
             # Text-only fallback when include_image=False & group privacy stripping
             res_grp = await plugin.map_look_around(grp_ev, target="room", include_image=False)
@@ -553,11 +713,12 @@ async def test_sse_ring_buffer_rest_routes_and_companion_ecosystem_fusion():
                 preview = await art_bridge.preview_scene_prompt(prompt_mode="blend_scene", refine_prompt_with_llm=False)
                 assert "米白色针织开衫" in preview["prompt"]
                 assert "room interior details:" in preview["prompt"]
-                # Raw NAI tags stays 100% pure (no outfit/room prose injected!)
-                raw_prev = await art_bridge.preview_scene_prompt(
-                    custom_note="1girl, solo, window", prompt_mode="raw_nai_tags", refine_prompt_with_llm=False
+                # custom_priority focuses tightly on user visual direction without boilerplate bloat
+                pri_prev = await art_bridge.preview_scene_prompt(
+                    custom_note="close-up portrait by warm lamp window", prompt_mode="custom_priority", refine_prompt_with_llm=False
                 )
-                assert raw_prev["prompt"] == "1girl, solo, window"
+                assert "close-up portrait by warm lamp window" in pri_prev["prompt"]
+                assert pri_prev["prompt_mode"] == "custom_priority"
 
                 # (d) MemoryBridge writes geo_room_id / geo_room_name / geo_event_kind strictly in metadata (never tags!)
                 place = svc.resolve_active_context()[3]
@@ -569,13 +730,16 @@ async def test_sse_ring_buffer_rest_routes_and_companion_ecosystem_fusion():
                 assert meta["geo_event_kind"] == "co_build_milestone"
                 assert "tags" not in meta
                 recorded_calls: list[dict[str, Any]] = []
+                from memory_fixture import private_target
+
+                svc.attach_hooks(memory_target_fn=private_target())
                 fake_mem_bridge = SimpleNamespace(
-                    record_persona_life=lambda **kw: recorded_calls.append(kw),
+                    record_capsule=lambda **kw: recorded_calls.append(kw) or "capsule_1",
                 )
                 mbridge = MemoryBridge(svc)
                 mbridge.record_memory(
                     role_id="companion",
-                    world_id="w1",
+                    world_id=place.world_id,
                     place=place,
                     title="摆上钢琴",
                     content="一起布置好了角落",
@@ -663,7 +827,7 @@ async def test_proposal_reject_revision_cap_mcp_types_and_group_poll_privacy():
         with patch.object(plugin_main.StarTools, "get_data_dir", return_value=str(tmp_path / "p2_data")):
             plugin = plugin_main.MapCompanionPlugin(context=None, config={})
         try:
-            ev = SimpleNamespace(is_private_chat=lambda: True, get_group_id=lambda: "")
+            ev = SimpleNamespace(is_private_chat=lambda: True, is_admin=lambda: True, get_group_id=lambda: "")
             res_real_mcp = await plugin.map_look_around(ev, target="room", include_image=True)
             assert isinstance(res_real_mcp, mcp_types.CallToolResult)
             assert isinstance(res_real_mcp.content[0], mcp_types.TextContent)

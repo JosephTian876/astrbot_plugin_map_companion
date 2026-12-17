@@ -12,14 +12,13 @@
  */
 
 import { apiClient } from "./api-client.js";
-import { DEFAULT_NAI_MODEL_OPTIONS, buildProviderOptionList } from "./model-settings-panel.js";
+import { buildProviderOptionList } from "./model-settings-panel.js";
 import { detectStageAspectRatio } from "./scene-art-gallery.js";
 import { safeStorageGet, safeStorageSet, store } from "./state-store.js";
 import { createImeGuard, isImeEventGuarded } from "./ime-guard.js";
 
 export const MAX_CUSTOM_NOTE_LEN = 500;
-export const MAX_RAW_NAI_TAGS_LEN = 2200;
-export const SCENE_PROMPT_MODES = Object.freeze(["blend_scene", "custom_priority", "raw_nai_tags"]);
+export const SCENE_PROMPT_MODES = Object.freeze(["blend_scene", "custom_priority"]);
 export const SCENE_ART_RATIO_STORAGE_KEY = "mc_scene_art_aspect_ratio_v1";
 
 function esc(str) {
@@ -49,8 +48,9 @@ export const SCENE_ART_ASPECT_RATIOS = Object.freeze(["16:9", "3:2", "4:3", "1:1
  */
 export function resolvePreferredSceneAspectRatio(state = {}, stageEl = null, savedRatio = "") {
   const prefCandidates = [
-    savedRatio,
+    state?.pendingSceneRatio,
     state?.ui_prefs?.scene_art_aspect_ratio,
+    savedRatio,
     state?.scene_art?.aspect_ratio,
     state?.scene_snapshot?.scene_art?.aspect_ratio,
   ];
@@ -64,6 +64,28 @@ export function resolvePreferredSceneAspectRatio(state = {}, stageEl = null, sav
 /**
  * 纯函数：统一构造 `/api/scene/generate-art` 请求体（保持 app.js 简洁紧凑）。
  */
+function prefersReducedMotion() {
+  try {
+    return Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+  } catch (_) {
+    return false;
+  }
+}
+
+export function resolveSceneArtBaseIdentity(state = {}) {
+  const art = state?.scene_art || state?.scene_snapshot?.scene_art || {};
+  const snap = state?.scene_snapshot || {};
+  const roleId = String(state?.world?.role_id || "").trim();
+  const worldId = String(state?.world?.world_id || "").trim();
+  const scope = String(state?.scope || "private").trim();
+  const placeId = String(snap.place_id || art.place_id || "").trim();
+  const artKey = String(art.art_key || "").trim();
+  const cacheKey = String(art.cache_key || "").trim();
+  const etag = String(art.etag || "").trim();
+  const key = [roleId, worldId, scope, placeId, artKey || cacheKey || etag || "none"].join("|");
+  return { key, role_id: roleId, world_id: worldId, scope, place_id: placeId, art_key: artKey, cache_key: cacheKey, etag };
+}
+
 export function buildSceneArtRequestPayload(opts = {}, state = {}, stageEl = null, isDashboardHost = false) {
   const {
     force = false,
@@ -75,20 +97,24 @@ export function buildSceneArtRequestPayload(opts = {}, state = {}, stageEl = nul
     mode = "generate",
     promptMode = "blend_scene",
     negativePrompt = "",
-    naiModelOverride = "",
     llmProviderId = "",
     aspectRatio = "",
     saveToCompanionAlbum = true,
     refinePromptWithLlm = null,
     promptOverride = "",
     triggerSource = "",
+    baseArtKey = "",
+    baseCacheKey = "",
+    baseEtag = "",
   } = opts || {};
   const persistedRatio = safeStorageGet(SCENE_ART_RATIO_STORAGE_KEY);
   const effRatio = SCENE_ART_ASPECT_RATIOS.includes(aspectRatio)
     ? aspectRatio
     : resolvePreferredSceneAspectRatio(state, stageEl, persistedRatio);
   const effPromptMode = SCENE_PROMPT_MODES.includes(promptMode) ? promptMode : "blend_scene";
-  const maxNoteLen = effPromptMode === "raw_nai_tags" ? MAX_RAW_NAI_TAGS_LEN : MAX_CUSTOM_NOTE_LEN;
+  const maxNoteLen = MAX_CUSTOM_NOTE_LEN;
+  const effMode = mode === "edit" ? "edit" : "generate";
+  const artMeta = state?.scene_art || state?.scene_snapshot?.scene_art || {};
   const payload = {
     role_id: state?.world?.role_id,
     place_id: placeId || state?.scene_snapshot?.place_id,
@@ -98,7 +124,7 @@ export function buildSceneArtRequestPayload(opts = {}, state = {}, stageEl = nul
     aspect_ratio: effRatio,
     async_mode: true,
     scope: state?.scope || "private",
-    mode: mode === "edit" ? "edit" : "generate",
+    mode: effMode,
     prompt_mode: effPromptMode,
     save_to_companion_album: Boolean(saveToCompanionAlbum),
     data: Boolean(isDashboardHost),
@@ -106,15 +132,18 @@ export function buildSceneArtRequestPayload(opts = {}, state = {}, stageEl = nul
   if (auto) payload.auto = true;
   if (String(customNote || "").trim()) payload.custom_note = String(customNote).trim().slice(0, maxNoteLen);
   if (String(negativePrompt || "").trim()) payload.negative_prompt = String(negativePrompt).trim().slice(0, 1200);
-  if (String(naiModelOverride || "").trim()) payload.nai_model_override = String(naiModelOverride).trim().slice(0, 80);
   if (String(llmProviderId || "").trim()) payload.llm_provider_id = String(llmProviderId).trim().slice(0, 120);
-  if (effPromptMode === "raw_nai_tags") {
-    payload.refine_prompt_with_llm = false;
-  } else if (typeof refinePromptWithLlm === "boolean") {
+  if (typeof refinePromptWithLlm === "boolean") {
     payload.refine_prompt_with_llm = refinePromptWithLlm;
   }
   if (String(promptOverride || "").trim()) payload.prompt_override = String(promptOverride).trim();
   if (String(triggerSource || "").trim()) payload.trigger_source = String(triggerSource).trim();
+  const effBaseArtKey = String(baseArtKey || (effMode === "edit" ? artMeta.art_key : "") || "").trim();
+  const effBaseCacheKey = String(baseCacheKey || (effMode === "edit" ? artMeta.cache_key : "") || "").trim();
+  const effBaseEtag = String(baseEtag || (effMode === "edit" ? artMeta.etag : "") || "").trim();
+  if (effBaseArtKey) payload.base_art_key = effBaseArtKey;
+  if (effBaseCacheKey) payload.base_cache_key = effBaseCacheKey;
+  if (effBaseEtag) payload.base_etag = effBaseEtag;
   return payload;
 }
 
@@ -132,6 +161,28 @@ export function isChipActiveInNote(note, chip) {
 /**
  * 纯函数：点击快捷标签时，优雅追加或移除对应片段（中文顿号分隔，严格不超过 500 字）。
  */
+export function tryToggleChipInNote(note, chip, maxLen = MAX_CUSTOM_NOTE_LEN) {
+  const raw = String(note || "").trim();
+  const text = String(chip?.text || chip?.label || "").trim();
+  const label = String(chip?.label || "").trim();
+  if (!text) return { value: raw, overflow: false, maxLen };
+
+  const sepRe = /[、，,\s]+$/;
+  const leadRe = /^[、，,\s]+/;
+  const cleanJoin = (s) =>
+    s
+      .replace(/[、，,]{2,}/g, "、")
+      .replace(/^[、，,\s]+|[、，,\s]+$/g, "")
+      .trim();
+
+  if (raw.includes(text)) return { value: cleanJoin(raw.replace(text, "")), overflow: false, maxLen };
+  if (label && raw.includes(label)) return { value: cleanJoin(raw.replace(label, "")), overflow: false, maxLen };
+  const base = raw.replace(sepRe, "");
+  const next = base ? `${base}、${text.replace(leadRe, "")}` : text;
+  if (next.length > maxLen) return { value: raw, overflow: true, maxLen };
+  return { value: next, overflow: false, maxLen };
+}
+
 export function toggleChipInNote(note, chip, maxLen = MAX_CUSTOM_NOTE_LEN) {
   const raw = String(note || "").trim();
   const text = String(chip?.text || chip?.label || "").trim();
@@ -169,15 +220,18 @@ export function computeEditModeAvailability(state) {
       state?.scene_snapshot?.backdrop_url
   );
   const backendSupported = Boolean(caps.scene_art_edit_supported);
-  const available = hasBaseArt && backendSupported;
+  const backendReady = typeof caps.scene_art_edit_ready === "boolean" ? caps.scene_art_edit_ready : true;
+  const available = hasBaseArt && backendSupported && backendReady;
 
   let reason = "";
   if (!hasBaseArt) {
     reason = "当前地点尚未生成场景底图，请先生成一幅场景图后再基于当前图微调。";
-  } else if (!backendSupported) {
+  } else if (!backendSupported || !backendReady) {
     reason =
       String(caps.scene_art_edit_reason || "").trim() ||
-      "当前生图后端暂不支持基于当前图微调，请使用「按需求重绘（文生图）」。";
+      (!backendReady
+        ? "当前场景底图尚未就绪（原图暂不可用于编图），请稍候或手动切换为「按需求重绘」。"
+        : "当前生图后端暂不支持基于当前图微调，请使用「按需求重绘（文生图）」。");
   } else {
     reason =
       String(caps.scene_art_edit_reason || "").trim() ||
@@ -188,6 +242,7 @@ export function computeEditModeAvailability(state) {
     available,
     hasBaseArt,
     backendSupported,
+    backendReady,
     reason,
     llmRefineAvailable: Boolean(caps.scene_art_llm_refine_available),
   };
@@ -198,25 +253,88 @@ export class SceneCustomArtPopover {
     this.app = app;
     this.isOpen = false;
     this.mode = "generate"; // "generate" | "edit"
-    this.promptMode = "blend_scene"; // "blend_scene" | "custom_priority" | "raw_nai_tags"
+    this.promptMode = "blend_scene";
     const initialSavedRatio = String(safeStorageGet(SCENE_ART_RATIO_STORAGE_KEY) || "").trim();
     this.aspectRatio = SCENE_ART_ASPECT_RATIOS.includes(initialSavedRatio) ? initialSavedRatio : "16:9";
     this._ratioTouchedByUser = SCENE_ART_ASPECT_RATIOS.includes(initialSavedRatio);
     this.saveToCompanionAlbum = true;
     this.refineWithLlm = true;
     this.selectedLlmProvider = "";
-    this.selectedNaiModel = "";
     this._llmTouchedByUser = false;
     this._promptManuallyEdited = false;
     this._previewLoading = false;
+    this._previewStale = false;
     this._previewReqId = 0;
     this._isComposing = false;
     this._docBound = false;
+    this._destroyed = false;
+    this._sceneIdentityKey = "";
+    this._drafts = new Map();
 
     this._onDocKeyDown = (e) => this._handleDocKeyDown(e);
     this._onDocPointerDown = (e) => this._handleDocPointerDown(e);
 
     this._bindEvents();
+  }
+
+  _activeNoteLimit() {
+    return MAX_CUSTOM_NOTE_LEN;
+  }
+
+  _invalidatePreview() {
+    this._previewReqId += 1;
+    this._previewLoading = false;
+    if (!this._promptManuallyEdited && this._el("scene-custom-prompt-override")?.value?.trim()) {
+      this._previewStale = true;
+    }
+    this._syncPromptBadge();
+  }
+
+  _captureDraft() {
+    return {
+      note: String(this._el("scene-custom-note")?.value || ""),
+      negative: String(this._el("scene-custom-negative-prompt")?.value || ""),
+      caption: String(this._el("scene-custom-caption")?.value || ""),
+      override: String(this._el("scene-custom-prompt-override")?.value || ""),
+      promptManuallyEdited: this._promptManuallyEdited,
+      mode: this.mode,
+      promptMode: this.promptMode,
+    };
+  }
+
+  _applyDraft(draft = null) {
+    const d = draft || { note: "", negative: "", caption: "", override: "", promptManuallyEdited: false, mode: "generate", promptMode: this.promptMode };
+    const noteEl = this._el("scene-custom-note");
+    const negEl = this._el("scene-custom-negative-prompt");
+    const capEl = this._el("scene-custom-caption");
+    const ovEl = this._el("scene-custom-prompt-override");
+    if (noteEl) noteEl.value = d.note || "";
+    if (negEl) negEl.value = d.negative || "";
+    if (capEl) capEl.value = d.caption || "";
+    if (ovEl) ovEl.value = d.override || "";
+    this._promptManuallyEdited = Boolean(d.promptManuallyEdited);
+    this._previewStale = false;
+    this.mode = d.mode === "edit" ? "edit" : "generate";
+    if (SCENE_PROMPT_MODES.includes(d.promptMode)) this.promptMode = d.promptMode;
+  }
+
+  _syncSceneDraftScope(state) {
+    const ident = resolveSceneArtBaseIdentity(state);
+    if (!this._sceneIdentityKey) {
+      this._sceneIdentityKey = ident.key;
+      return ident;
+    }
+    if (ident.key !== this._sceneIdentityKey) {
+      this._drafts.set(this._sceneIdentityKey, this._captureDraft());
+      if (this._drafts.size > 24) this._drafts.delete(this._drafts.keys().next().value);
+      this._sceneIdentityKey = ident.key;
+      this._previewReqId += 1;
+      this._previewLoading = false;
+      this._clearWarningBanner();
+      this._clearInlineMsg();
+      this._applyDraft(this._drafts.get(ident.key) || null);
+    }
+    return ident;
   }
 
   _el(id) {
@@ -245,11 +363,13 @@ export class SceneCustomArtPopover {
         this._syncNoteUi();
       });
       noteEl.addEventListener("input", () => {
-        const cap = this.promptMode === "raw_nai_tags" ? MAX_RAW_NAI_TAGS_LEN : MAX_CUSTOM_NOTE_LEN;
+        const cap = this._activeNoteLimit();
         if (noteEl.value.length > cap) {
-          noteEl.value = noteEl.value.slice(0, cap);
+          this._showInlineMsg(`当前内容 ${noteEl.value.length} 字，超出本模式 ${cap} 字上限，请精简后再提交。`);
+        } else {
+          this._clearInlineMsg();
         }
-        this._clearInlineMsg();
+        this._invalidatePreview();
         this._syncNoteUi();
       });
       noteEl.addEventListener("keydown", (e) => this._handleSubmitShortcut(e));
@@ -275,27 +395,28 @@ export class SceneCustomArtPopover {
           const cid = btn.getAttribute("data-quick-chip");
           const chip = QUICK_SCENE_ART_CHIPS.find((c) => c.id === cid);
           if (!chip || !noteEl) return;
-          noteEl.value = toggleChipInNote(noteEl.value, chip, MAX_CUSTOM_NOTE_LEN);
+          const cap = this._activeNoteLimit();
+          const next = tryToggleChipInNote(noteEl.value, chip, cap);
+          if (next.overflow) {
+            this._showInlineMsg(`已接近 ${cap} 字上限，无法完整加入「${chip.label}」，已保留原有内容。`);
+            return;
+          }
+          noteEl.value = next.value;
           this._clearInlineMsg();
+          this._invalidatePreview();
           this._syncNoteUi();
           noteEl.focus();
-          if (this._isAdvancedOpen() && !this._promptManuallyEdited) {
-            this.loadPromptPreview();
-          }
         });
       });
     }
 
-    // 3 Prompt modes: blend_scene | custom_priority | raw_nai_tags
     const pmHost = this._el("scene-custom-prompt-mode-seg");
     if (pmHost) {
       pmHost.querySelectorAll("[data-prompt-mode]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const next = String(btn.getAttribute("data-prompt-mode") || "blend_scene");
           this.setPromptMode(next);
-          if (this._isAdvancedOpen() && !this._promptManuallyEdited) {
-            this.loadPromptPreview();
-          }
+          this._invalidatePreview();
         });
       });
     }
@@ -304,9 +425,7 @@ export class SceneCustomArtPopover {
     this._el("scene-custom-llm-provider")?.addEventListener("change", (e) => {
       this.selectedLlmProvider = String(e.target.value || "").trim();
       this._clearWarningBanner();
-      if (this._isAdvancedOpen() && !this._promptManuallyEdited) {
-        this.loadPromptPreview();
-      }
+      this._invalidatePreview();
     });
     this._el("btn-scene-llm-set-default")?.addEventListener("click", async () => {
       const pid = String(this._el("scene-custom-llm-provider")?.value || "").trim();
@@ -327,16 +446,12 @@ export class SceneCustomArtPopover {
       this.app?.globalSearch?.jumpToSettingField?.("settings-model-config-section");
     });
 
-    // Optional NAI model override + UC (Negative Prompt)
-    this._el("scene-custom-nai-model")?.addEventListener("change", (e) => {
-      this.selectedNaiModel = String(e.target.value || "").trim();
-      this._clearWarningBanner();
-    });
     const negEl = this._el("scene-custom-negative-prompt");
     if (negEl) {
       createImeGuard(negEl);
       negEl.addEventListener("compositionstart", () => { this._isComposing = true; });
       negEl.addEventListener("compositionend", () => { this._isComposing = false; });
+      negEl.addEventListener("input", () => this._invalidatePreview());
       negEl.addEventListener("keydown", (e) => this._handleSubmitShortcut(e));
     }
 
@@ -348,9 +463,8 @@ export class SceneCustomArtPopover {
           if (btn.disabled) return;
           const nextMode = btn.getAttribute("data-scene-art-mode") === "edit" ? "edit" : "generate";
           this.setMode(nextMode);
-          if (this._isAdvancedOpen() && !this._promptManuallyEdited) {
-            this.loadPromptPreview();
-          }
+          this._clearInlineMsg();
+          this._invalidatePreview();
         });
       });
     }
@@ -375,9 +489,7 @@ export class SceneCustomArtPopover {
     this._el("scene-custom-llm-refine")?.addEventListener("change", (e) => {
       this._llmTouchedByUser = true;
       this.refineWithLlm = Boolean(e.target.checked);
-      if (this._isAdvancedOpen() && !this._promptManuallyEdited) {
-        this.loadPromptPreview();
-      }
+      this._invalidatePreview();
     });
 
     // Collapsible advanced prompt preview
@@ -477,75 +589,49 @@ export class SceneCustomArtPopover {
   }
 
   /**
-   * 展示可一键操作的中文警告条：润色模型拒答/失败 或 NAI Curated 模型 NSFW 冲突提示。
+   * 展示提示词润色失败或拒绝的原因。
    */
-  showActionableWarning(res = {}) {
-    if (typeof document === "undefined" || !res) return;
+  showActionableWarning(res = {}, { autoOpen = false } = {}) {
+    if (typeof document === "undefined" || !res || this._destroyed) return;
     const banner = this._el("scene-custom-art-warning-banner");
     if (!banner) return;
 
     const refineStatus = String(res.llm_refine_status || "").trim();
     const refineWarn = String(res.llm_refine_warning || "").trim();
-    const curated = res.curated_nsfw_warning && typeof res.curated_nsfw_warning === "object"
-      ? res.curated_nsfw_warning
-      : null;
-
     const isRefineIssue = refineStatus === "refused" || refineStatus === "failed" || refineStatus === "unavailable";
-    if (!isRefineIssue && !curated) {
+    if (!isRefineIssue) {
       this._clearWarningBanner();
       return;
     }
 
+    // 面板已关闭或已销毁时绝不主动重新弹出，仅在面板开启或明确允许自动打开时展示内嵌横幅
     if (!this.isOpen) {
-      this.open();
+      if (autoOpen) this.open();
+      else return;
     }
 
     if (isRefineIssue) {
       const title = refineStatus === "refused" ? "⚠️ 提示词润色模型拒绝了该描述" : "⚠️ 提示词润色失败（已拦截原始中文）";
       banner.innerHTML = `
         <div class="mc-custom-warn-head">${esc(title)}</div>
-        <p class="mc-custom-warn-text">${esc(refineWarn || res.message || "请切换提示词模型，或切至原生 NAI 标签直通。")}</p>
+        <p class="mc-custom-warn-text">${esc(refineWarn || res.message || "请检查提示词和所选模型。")}</p>
         <div class="mc-custom-warn-actions">
           <button type="button" class="mc-custom-mini-btn is-accent" id="btn-warn-switch-llm">🧠 切换提示词模型</button>
-          <button type="button" class="mc-custom-mini-btn" id="btn-warn-use-raw-nai">🏷️ 改用原生 NAI 标签直通</button>
         </div>
       `;
       banner.hidden = false;
       banner.querySelector("#btn-warn-switch-llm")?.addEventListener("click", () => {
         const sel = this._el("scene-custom-llm-provider");
         if (sel && sel.options.length > 1) {
-          sel.scrollIntoView?.({ behavior: "smooth", block: "center" });
+          sel.scrollIntoView?.({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
           sel.focus();
         } else {
           this.close();
           this.app?.globalSearch?.jumpToSettingField?.("settings-model-config-section");
         }
       });
-      banner.querySelector("#btn-warn-use-raw-nai")?.addEventListener("click", () => {
-        this.setPromptMode("raw_nai_tags");
-        this._clearWarningBanner();
-        this._el("scene-custom-note")?.focus();
-      });
       return;
     }
-
-    const recModel = String(curated.recommended_model || "nai-diffusion-5-full");
-    banner.innerHTML = `
-      <div class="mc-custom-warn-head">⚠️ 检测到 NAI Curated 模型与标签冲突</div>
-      <p class="mc-custom-warn-text">${esc(curated.message || `建议一键切换至 ${recModel} 以完整保留所有标签效果。`)}</p>
-      <div class="mc-custom-warn-actions">
-        <button type="button" class="mc-custom-mini-btn is-accent" id="btn-warn-switch-nai-full">🚀 一键切换 ${esc(recModel)}</button>
-      </div>
-    `;
-    banner.hidden = false;
-    banner.querySelector("#btn-warn-switch-nai-full")?.addEventListener("click", async () => {
-      this.selectedNaiModel = recModel;
-      const sel = this._el("scene-custom-nai-model");
-      if (sel) sel.value = recModel;
-      await this.app?.updateSettingsPartial?.({ nai_model_override: recModel }, { silent: true });
-      this._clearWarningBanner();
-      this.app?.ui?.toast?.(`已切换 NAI 模型为「${recModel}」，可立即重新点击绘景！`);
-    });
   }
 
   setPromptMode(nextMode) {
@@ -556,31 +642,20 @@ export class SceneCustomArtPopover {
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-pressed", String(active));
     });
-    const isRaw = this.promptMode === "raw_nai_tags";
+    const cap = this._activeNoteLimit();
     const noteEl = this._el("scene-custom-note");
     if (noteEl) {
-      noteEl.maxLength = isRaw ? MAX_RAW_NAI_TAGS_LEN : MAX_CUSTOM_NOTE_LEN;
-      noteEl.placeholder = isRaw
-        ? "直接输入原生 NAI / Danbooru 标签（零样板包装），例如：1girl, solo, 1.2::warm sunset lighting::, indoors..."
-        : this.promptMode === "custom_priority"
+      // 不静默截断既有草稿：仅超限时给出明确提示，由用户自行精简
+      noteEl.maxLength = Math.max(cap, noteEl.value.length);
+      noteEl.placeholder = this.promptMode === "custom_priority"
         ? "用户指令优先：剥离默认日常宽景样板词，仅保留角色外观与你的精确画面要求…"
         : "例如：换成黄昏逆光、窗外飘细雪、镜头拉远一点露出整架钢琴…";
-    }
-    const naiBox = this._el("scene-custom-nai-extras");
-    if (naiBox) {
-      const showNaiExtras = isRaw || Boolean(store.state.capabilities?.nai_available);
-      naiBox.hidden = !showNaiExtras;
-    }
-    const llmRow = this._el("scene-custom-llm-row-wrap");
-    if (llmRow) {
-      llmRow.classList.toggle("is-dimmed", isRaw);
+      if (noteEl.value.length > cap) {
+        this._showInlineMsg(`当前内容 ${noteEl.value.length} 字，超出该模式 ${cap} 字上限（已保留原文，请精简后再提交）。`);
+      }
     }
     const llmCb = this._el("scene-custom-llm-refine");
-    if (llmCb) {
-      llmCb.disabled = isRaw;
-      if (isRaw) llmCb.checked = false;
-      else llmCb.checked = Boolean(this.refineWithLlm);
-    }
+    if (llmCb) llmCb.checked = Boolean(this.refineWithLlm);
     this._syncNoteUi();
   }
 
@@ -602,24 +677,6 @@ export class SceneCustomArtPopover {
       llmSel.value = this.selectedLlmProvider || "";
     }
 
-    const naiSel = this._el("scene-custom-nai-model");
-    if (naiSel) {
-      const cur = this.selectedNaiModel || cfg.nai_model_override || "";
-      const opts = Array.isArray(cat.nai_model_options) && cat.nai_model_options.length
-        ? cat.nai_model_options
-        : DEFAULT_NAI_MODEL_OPTIONS;
-      const pluginM = cat.nai_default_model || cat.nai_plugin_model || state?.capabilities?.nai_plugin_model || "";
-      naiSel.innerHTML = opts
-        .map((m) => `<option value="${esc(m.id)}">${esc(m.id === "" && pluginM ? `${m.label} · 当前：${pluginM}` : m.label)}</option>`)
-        .join("");
-      if (cur && ![...naiSel.options].some((o) => o.value === cur)) {
-        const extra = document.createElement("option");
-        extra.value = cur;
-        extra.textContent = `${cur}（已配置）`;
-        naiSel.appendChild(extra);
-      }
-      naiSel.value = cur;
-    }
   }
 
   _setAspectRatio(ratio, { persist = false } = {}) {
@@ -629,11 +686,21 @@ export class SceneCustomArtPopover {
     this._ratioTouchedByUser = true;
     this._syncRatioUi();
     if (persist) {
+      const target = store.target;
+      if (target.scope !== "private") return;
+      const request = this._ratioRequest = {};
       safeStorageSet(SCENE_ART_RATIO_STORAGE_KEY, clean);
-      if (store.state?.ui_prefs && typeof store.state.ui_prefs === "object") {
-        store.state.ui_prefs.scene_art_aspect_ratio = clean;
-      }
-      apiClient.updateUiPrefs?.({ scene_art_aspect_ratio: clean })?.catch?.(() => {});
+      store.set({ pendingSceneRatio: clean }, "ratio_pending");
+      this._savingRatio = (this._savingRatio || Promise.resolve()).then(async () => {
+        if (target !== store.target || request !== this._ratioRequest) return;
+        const confirmed = await apiClient.updateUiPrefs({ ...target, scene_art_aspect_ratio: clean });
+        if (target !== store.target || request !== this._ratioRequest) return;
+        if (confirmed?.scene_art_aspect_ratio !== clean) throw new Error("未确认画幅。");
+        store.applyUiPrefs(confirmed, "ui_prefs_confirmed");
+        store.set({ pendingSceneRatio: null }, "ratio_saved");
+      }).catch(() => {
+        if (request === this._ratioRequest && target === store.target) this.app.ui.toast("画幅仅在本机生效，服务尚未确认。", "warn");
+      });
     }
   }
 
@@ -645,17 +712,14 @@ export class SceneCustomArtPopover {
     if (!pop) return;
 
     const savedRatio = String(safeStorageGet(SCENE_ART_RATIO_STORAGE_KEY) || "").trim();
-    if (!this._ratioTouchedByUser || !SCENE_ART_ASPECT_RATIOS.includes(this.aspectRatio)) {
-      this.aspectRatio = resolvePreferredSceneAspectRatio(store.state, this._el("scene-stage"), savedRatio);
-    }
+    this.aspectRatio = resolvePreferredSceneAspectRatio(store.state, this._el("scene-stage"), savedRatio);
     this.syncFromState(store.state);
     this.app?.modelSettings?.refreshProviders?.().then(() => {
       if (this.isOpen) this._syncProvidersUi(store.state);
     });
 
     if (mode === "edit" || mode === "generate") {
-      const avail = computeEditModeAvailability(store.state);
-      this.setMode(mode === "edit" && avail.available ? "edit" : "generate");
+      this.setMode(mode);
     }
 
     this.app?.mobileUx?.closeSheet?.();
@@ -688,6 +752,8 @@ export class SceneCustomArtPopover {
     const trigger = this._el("btn-scene-custom-art-trigger");
     this.isOpen = false;
     this._isComposing = false;
+    this._previewReqId += 1;
+    this._previewLoading = false;
     document.documentElement.classList.remove("mc-custom-art-open");
     if (trigger) trigger.setAttribute("aria-expanded", "false");
     if (pop) {
@@ -728,7 +794,7 @@ export class SceneCustomArtPopover {
     const noteEl = this._el("scene-custom-note");
     const countEl = this._el("scene-custom-note-count");
     const val = noteEl ? noteEl.value : "";
-    const maxLen = this.promptMode === "raw_nai_tags" ? MAX_RAW_NAI_TAGS_LEN : MAX_CUSTOM_NOTE_LEN;
+    const maxLen = MAX_CUSTOM_NOTE_LEN;
     if (countEl) {
       countEl.textContent = `${val.length} / ${maxLen}`;
       countEl.classList.toggle("is-near-limit", val.length >= Math.round(maxLen * 0.86) && val.length < maxLen);
@@ -765,6 +831,9 @@ export class SceneCustomArtPopover {
       } else if (this._promptManuallyEdited) {
         badge.textContent = "已手改";
         badge.classList.add("is-edited");
+      } else if (this._previewStale) {
+        badge.textContent = "预览待刷新";
+        badge.classList.remove("is-edited");
       } else {
         badge.textContent = "自动拼接";
         badge.classList.remove("is-edited");
@@ -775,6 +844,8 @@ export class SceneCustomArtPopover {
 
   syncFromState(state) {
     if (typeof document === "undefined" || !state) return;
+
+    this._syncSceneDraftScope(state);
 
     // Close smoothly if user left Scene view
     if (this.isOpen && state.activeView !== "scene") {
@@ -798,13 +869,12 @@ export class SceneCustomArtPopover {
       editBtn.classList.toggle("is-disabled", !editInfo.available);
       editBtn.title = editInfo.reason;
     }
-    if (!editInfo.available && this.mode === "edit") {
-      this.setMode("generate");
-    } else {
-      this.setMode(this.mode);
-    }
+    // 保留用户的编图意图，不静默切回文生图导致误触发整图重绘
+    this.setMode(this.mode);
     if (editHint) {
-      editHint.textContent = editInfo.reason;
+      editHint.textContent = !editInfo.available && this.mode === "edit"
+        ? `${editInfo.reason} 若需全新绘制，请手动切换至「按需求重绘」。`
+        : editInfo.reason;
       editHint.classList.toggle("is-ready", editInfo.available);
     }
 
@@ -859,31 +929,37 @@ export class SceneCustomArtPopover {
 
   async loadPromptPreview() {
     const overrideEl = this._el("scene-custom-prompt-override");
-    if (!overrideEl) return;
+    if (!overrideEl || !this.isOpen || this._destroyed) return;
     const reqId = ++this._previewReqId;
+    const ident = resolveSceneArtBaseIdentity(store.state);
     this._previewLoading = true;
+    this._previewStale = false;
     this._syncPromptBadge();
     try {
       const note = String(this._el("scene-custom-note")?.value || "").trim();
       const negPrompt = String(this._el("scene-custom-negative-prompt")?.value || "").trim();
       const res = await apiClient.previewScenePrompt({
-        role_id: store.state.world?.role_id,
-        place_id: store.state.scene_snapshot?.place_id,
+        role_id: ident.role_id || store.state.world?.role_id,
+        world_id: ident.world_id || store.state.world?.world_id,
+        place_id: ident.place_id || store.state.scene_snapshot?.place_id,
         custom_note: note,
         mode: this.mode,
         prompt_mode: this.promptMode,
         negative_prompt: negPrompt,
-        nai_model_override: this.selectedNaiModel || "",
         llm_provider_id: this.selectedLlmProvider || "",
-        refine_prompt_with_llm: this.promptMode === "raw_nai_tags" ? false : this.refineWithLlm,
+        refine_prompt_with_llm: this.refineWithLlm,
+        ...(this.mode === "edit" && ident.art_key ? { base_art_key: ident.art_key } : {}),
+        ...(this.mode === "edit" && ident.cache_key ? { base_cache_key: ident.cache_key } : {}),
+        ...(this.mode === "edit" && ident.etag ? { base_etag: ident.etag } : {}),
       });
-      if (reqId !== this._previewReqId) return;
+      if (reqId !== this._previewReqId || !this.isOpen || this._destroyed) return;
+      if (resolveSceneArtBaseIdentity(store.state).key !== ident.key) return;
       if (
         res?.llm_refine_status === "refused" ||
         res?.llm_refine_status === "failed" ||
-        res?.curated_nsfw_warning
+        res?.llm_refine_status === "unavailable"
       ) {
-        this.showActionableWarning(res);
+        this.showActionableWarning(res, { autoOpen: false });
       } else {
         this._clearWarningBanner();
       }
@@ -891,7 +967,7 @@ export class SceneCustomArtPopover {
         overrideEl.value = res.prompt;
       }
     } catch (err) {
-      if (reqId === this._previewReqId) {
+      if (reqId === this._previewReqId && this.isOpen && !this._destroyed) {
         this._showInlineMsg(err?.message || "加载提示词预览失败，可直接开始绘景。");
       }
     } finally {
@@ -906,20 +982,27 @@ export class SceneCustomArtPopover {
     if (store.state.sceneArtGenerating || this.app?.artJobTracker?.hasActiveSceneJob?.()) {
       return false;
     }
-    const maxLen = this.promptMode === "raw_nai_tags" ? MAX_RAW_NAI_TAGS_LEN : MAX_CUSTOM_NOTE_LEN;
-    const customNote = String(this._el("scene-custom-note")?.value || "").trim().slice(0, maxLen);
+    const maxLen = this._activeNoteLimit();
+    const rawNote = String(this._el("scene-custom-note")?.value || "").trim();
+    if (rawNote.length > maxLen) {
+      this._showInlineMsg(`当前内容 ${rawNote.length} 字，超出本模式 ${maxLen} 字上限，请精简后再提交。`);
+      this._el("scene-custom-note")?.focus();
+      return false;
+    }
+    const customNote = rawNote;
     const negativePrompt = String(this._el("scene-custom-negative-prompt")?.value || "").trim().slice(0, 1200);
     const caption = String(this._el("scene-custom-caption")?.value || "").trim().slice(0, 80);
     const promptOverride = this._promptManuallyEdited
       ? String(this._el("scene-custom-prompt-override")?.value || "").trim()
       : "";
 
+    const ident = resolveSceneArtBaseIdentity(store.state);
     const editInfo = computeEditModeAvailability(store.state);
     const effMode = this.mode === "edit" ? "edit" : "generate";
 
     if (effMode === "edit") {
       if (!editInfo.available) {
-        this._showInlineMsg(editInfo.reason);
+        this._showInlineMsg(`${editInfo.reason} 若需全新重绘，请手动切换为「按需求重绘」。`);
         return false;
       }
       if (!customNote && !promptOverride) {
@@ -943,6 +1026,11 @@ export class SceneCustomArtPopover {
 
     return this.app.generateSceneArt({
       force: true,
+      placeId: ident.place_id || store.state.scene_snapshot?.place_id,
+      expectedIdentityKey: ident.key,
+      baseArtKey: effMode === "edit" ? ident.art_key : "",
+      baseCacheKey: effMode === "edit" ? ident.cache_key : "",
+      baseEtag: effMode === "edit" ? ident.etag : "",
       pinToPlace: true,
       customNote,
       negativePrompt,
@@ -950,9 +1038,8 @@ export class SceneCustomArtPopover {
       aspectRatio: this.aspectRatio,
       mode: effMode,
       promptMode: this.promptMode,
-      naiModelOverride: this.selectedNaiModel || "",
       llmProviderId: this.selectedLlmProvider || "",
-      refinePromptWithLlm: this.promptMode === "raw_nai_tags" ? false : this.refineWithLlm,
+      refinePromptWithLlm: this.refineWithLlm,
       saveToCompanionAlbum: store.state.scope !== "group" && this.saveToCompanionAlbum,
       promptOverride,
       triggerSource,
@@ -960,6 +1047,7 @@ export class SceneCustomArtPopover {
   }
 
   destroy() {
+    this._destroyed = true;
     this.close();
   }
 }

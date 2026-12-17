@@ -450,14 +450,31 @@ export function renderStorybookRoomLabel(room, lbl, { isInspected = false, isRol
 
   const borderColor = isInspected ? "var(--mc-accent)" : isRoleHere ? "var(--mc-ok)" : "var(--mc-fp-ribbon-edge)";
   const glyphColor = isInspected ? "var(--mc-accent-ink)" : isRoleHere ? "var(--mc-ok-ink)" : "var(--mc-fp-ink-soft)";
+  const fullName = String(lbl.fullLabel || lbl.label || room?.name || "");
 
   return `
-    <g class="mc-room-label-pill mc-fp-ribbon-label${isInspected ? " is-selected" : ""}${isRoleHere ? " is-role-here" : ""}" pointer-events="none">
+    <g class="mc-room-label-pill mc-fp-ribbon-label${isInspected ? " is-selected" : ""}${isRoleHere ? " is-role-here" : ""}" data-room-id="${esc(room?.room_id || "")}" data-full-label="${esc(fullName)}" pointer-events="none">
+      <title>${esc(fullName)}</title>
       <path d="${ribbonD}" transform="translate(0, 1.4)" fill="var(--mc-fp-shadow)" opacity="0.12" />
       <path class="mc-fp-ribbon-bg" d="${ribbonD}" fill="var(--mc-fp-ribbon-bg)" stroke="${borderColor}" stroke-width="${isInspected ? "1.35" : "0.95"}" stroke-linejoin="round" />
-      <line x1="${round1(x + 7)}" y1="${round1(y + 2.4)}" x2="${round1(xRight - 9)}" y2="${round1(y + 2.4)}" stroke="${borderColor}" stroke-width="0.55" opacity="0.35" />
+      <line class="mc-fp-ribbon-stitch" x1="${round1(x + 7)}" y1="${round1(y + 2.4)}" x2="${round1(xRight - 9)}" y2="${round1(y + 2.4)}" stroke="${borderColor}" stroke-width="0.55" opacity="0.35" />
       ${renderSvgGlyphGroup(room?.kind, x + 6.2, y + 4.1, 0.74, glyphColor)}
       <text x="${round1(x + 21.5)}" y="${round1(y + 14.3)}" fill="var(--mc-text-strong)" font-size="10.8" font-weight="600" letter-spacing="0.02em" font-family="var(--mc-heading-font)">${esc(lbl.label)}</text>
     </g>
   `;
+}
+
+/** 局部刷新绘本房名绶带高亮状态（随角色移动/房间选中即时同步，无需重建静态平面） */
+export function syncStorybookRoomRibbonStates(svg, roleRid, inspRid) {
+  svg?.querySelectorAll?.(".mc-room-label-pill[data-room-id]")?.forEach((pill) => {
+    const rid = pill.getAttribute("data-room-id");
+    const isRole = Boolean(roleRid && rid === roleRid);
+    const isSel = Boolean(inspRid && rid === inspRid);
+    pill.classList?.toggle("is-role-here", isRole);
+    pill.classList?.toggle("is-selected", isSel);
+    const border = isSel ? "var(--mc-accent)" : isRole ? "var(--mc-ok)" : "var(--mc-fp-ribbon-edge)";
+    const bg = pill.querySelector?.(".mc-fp-ribbon-bg");
+    if (bg) { bg.setAttribute?.("stroke", border); bg.setAttribute?.("stroke-width", isSel ? "1.35" : "0.95"); }
+    pill.querySelector?.(".mc-fp-ribbon-stitch")?.setAttribute?.("stroke", border);
+  });
 }

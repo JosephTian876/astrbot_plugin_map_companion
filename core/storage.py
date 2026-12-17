@@ -33,17 +33,20 @@ from __future__ import annotations
 
 import contextlib
 import json
-import logging
 import os
 import re
 import shutil
 import sqlite3
 import threading
 import time
+import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import diagnostics
+from .photo_autonomy import clean_photo_metadata
 from .world_models import (
     IndoorSpace,
     JourneyLog,
@@ -55,10 +58,9 @@ from .world_models import (
     SceneMessage,
     TransitEdge,
     World,
+    new_id,
     utc_now_iso,
 )
-
-logger = logging.getLogger(__name__)
 
 WORLD_DB_FILENAME = "world.sqlite3"
 CACHE_DIRNAME = "cache"
@@ -70,6 +72,7 @@ PRE_SPLIT_BACKUP_SUFFIX = ".pre_split.bak"
 CACHE_TABLES: tuple[str, ...] = ("tile_cache", "route_cache")
 # Per-role state tables that gained a ``role_id TEXT NOT NULL DEFAULT ''`` column in Plan-A M2.
 ROLE_SCOPED_MIGRATED_TABLES: tuple[str, ...] = ("travel_album", "ui_prefs")
+PRIVATE_TABLES = ("photo_pins", "place_memories", "scene_messages", "art_jobs", "travel_album", "proactive_candidates", "indoor_proposals", "itinerary_legs")
 
 # Legacy commute postcard caption pattern (v3.4.0 idempotent backfill)
 _LEGACY_COMMUTE_CAPTION_RE = re.compile(r"^(.+?)前往(.+?)(?:\s*·\s*.*)?$")
@@ -101,6 +104,60 @@ def _strip_bilingual_paren(text: str) -> str:
     return re.sub(r"\s*[\(（][^)）]*[\)）]\s*", "", str(text or "")).strip()
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS client_scope_key (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    salt BLOB NOT NULL
+);
+INSERT OR IGNORE INTO client_scope_key(singleton,salt) VALUES(1,randomblob(32));
+
+CREATE TABLE IF NOT EXISTS world_presence_history (
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    presence_json TEXT NOT NULL,
+    PRIMARY KEY (role_id, world_id)
+);
+
+CREATE TABLE IF NOT EXISTS place_request_receipts (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    PRIMARY KEY(owner_key,role_id,request_id)
+);
+
+CREATE TABLE IF NOT EXISTS indoor_request_receipts (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    space_id TEXT NOT NULL,
+    layout_rev INTEGER NOT NULL,
+    PRIMARY KEY(owner_key,role_id,request_id)
+);
+
+CREATE TABLE IF NOT EXISTS transfer_receipts (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    preview_hash TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY (owner_key,role_id,request_id)
+);
+
+CREATE TABLE IF NOT EXISTS world_imports (
+    role_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    rollback_snapshot_id TEXT NOT NULL,
+    PRIMARY KEY (role_id, request_id)
+);
+
 CREATE TABLE IF NOT EXISTS worlds (
     world_id TEXT PRIMARY KEY,
     role_id TEXT NOT NULL,
@@ -206,10 +263,27 @@ CREATE TABLE IF NOT EXISTS transit_edges (
     distance_km REAL NOT NULL DEFAULT 0.0,
     waypoints_json TEXT NOT NULL DEFAULT '[]',
     bidirectional INTEGER NOT NULL DEFAULT 1,
+    origin TEXT NOT NULL DEFAULT 'unknown',
     PRIMARY KEY (world_id, edge_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_transit_edges_world_id ON transit_edges(world_id);
+
+CREATE TABLE IF NOT EXISTS spatial_sessions (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    session_key TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    observed REAL NOT NULL,
+    expires_at TEXT NOT NULL,
+    controlling INTEGER NOT NULL,
+    ended INTEGER NOT NULL,
+    PRIMARY KEY(owner_key,role_id,world_id,session_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_active_spatial_control
+    ON spatial_sessions(role_id,world_id) WHERE controlling=1;
+CREATE INDEX IF NOT EXISTS idx_spatial_latest ON spatial_sessions(role_id,world_id,observed);
 
 CREATE TABLE IF NOT EXISTS presence_state (
     role_id TEXT PRIMARY KEY,
@@ -228,6 +302,7 @@ CREATE TABLE IF NOT EXISTS presence_state (
     current_lat REAL NOT NULL DEFAULT 0.0,
     current_lng REAL NOT NULL DEFAULT 0.0,
     transit_json TEXT,
+    queue_revision TEXT NOT NULL DEFAULT '',
     queued_next_place_id TEXT,
     pending_arrival_prompt_json TEXT,
     last_slice_text TEXT NOT NULL DEFAULT '',
@@ -253,6 +328,8 @@ CREATE TABLE IF NOT EXISTS journey_logs (
 CREATE INDEX IF NOT EXISTS idx_journey_logs_world_place ON journey_logs(world_id, place_id, arrived_at DESC);
 
 CREATE TABLE IF NOT EXISTS photo_pins (
+    capture_json TEXT NOT NULL DEFAULT '{}',
+    owner_key TEXT NOT NULL DEFAULT '',
     pin_id TEXT PRIMARY KEY,
     role_id TEXT NOT NULL,
     world_id TEXT NOT NULL,
@@ -266,7 +343,20 @@ CREATE TABLE IF NOT EXISTS photo_pins (
 );
 CREATE INDEX IF NOT EXISTS idx_photo_pins_world_place ON photo_pins(world_id, place_id, taken_at DESC);
 
+CREATE TABLE IF NOT EXISTS private_media_files (
+    kind TEXT NOT NULL,
+    media_key TEXT NOT NULL,
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    pin_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (kind, media_key)
+);
+CREATE INDEX IF NOT EXISTS idx_media_files_pin ON private_media_files(pin_id);
+
 CREATE TABLE IF NOT EXISTS place_memories (
+    owner_key TEXT NOT NULL DEFAULT '',
     memory_id TEXT PRIMARY KEY,
     role_id TEXT NOT NULL,
     world_id TEXT NOT NULL,
@@ -291,6 +381,8 @@ CREATE TABLE IF NOT EXISTS quota_ledger (
 );
 
 CREATE TABLE IF NOT EXISTS proactive_candidates (
+    owner_key TEXT NOT NULL DEFAULT '',
+    world_id TEXT NOT NULL DEFAULT '',
     candidate_id TEXT PRIMARY KEY,
     role_id TEXT NOT NULL,
     source_owner TEXT NOT NULL DEFAULT 'map.journey',
@@ -308,6 +400,7 @@ CREATE TABLE IF NOT EXISTS proactive_candidates (
 CREATE INDEX IF NOT EXISTS idx_proactive_role ON proactive_candidates(role_id, consumed, occurred_at DESC);
 
 CREATE TABLE IF NOT EXISTS scene_messages (
+    owner_key TEXT NOT NULL DEFAULT '',
     id TEXT PRIMARY KEY,
     role_id TEXT NOT NULL,
     world_id TEXT NOT NULL,
@@ -321,6 +414,30 @@ CREATE TABLE IF NOT EXISTS scene_messages (
     visibility TEXT NOT NULL DEFAULT 'private_pair'
 );
 CREATE INDEX IF NOT EXISTS idx_scene_messages_world ON scene_messages(world_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS scene_chat_receipts (
+    owner_key TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    user_message_id TEXT NOT NULL DEFAULT '',
+    reply_id TEXT NOT NULL DEFAULT '',
+    status_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (owner_key, request_id)
+);
+
+CREATE TABLE IF NOT EXISTS journey_receipts (
+    journey_id TEXT PRIMARY KEY,
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    place_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    authority TEXT NOT NULL,
+    log_id TEXT UNIQUE,
+    memory_id TEXT NOT NULL DEFAULT '',
+    memory_status TEXT NOT NULL DEFAULT 'unknown',
+    art_key TEXT NOT NULL DEFAULT '',
+    photo_status TEXT NOT NULL DEFAULT ''
+);
 
 CREATE TABLE IF NOT EXISTS runtime_settings (
     key TEXT PRIMARY KEY,
@@ -337,6 +454,7 @@ CREATE TABLE IF NOT EXISTS ui_prefs (
 );
 
 CREATE TABLE IF NOT EXISTS art_jobs (
+    owner_key TEXT NOT NULL DEFAULT '',
     job_id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -356,6 +474,8 @@ CREATE INDEX IF NOT EXISTS idx_art_jobs_status ON art_jobs(status, updated_at DE
 CREATE INDEX IF NOT EXISTS idx_art_jobs_role_updated ON art_jobs(role_id, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS travel_album (
+    capture_json TEXT NOT NULL DEFAULT '{}',
+    owner_key TEXT NOT NULL DEFAULT '',
     entry_id TEXT PRIMARY KEY,
     world_id TEXT NOT NULL,
     place_id TEXT NOT NULL DEFAULT '',
@@ -365,6 +485,8 @@ CREATE TABLE IF NOT EXISTS travel_album (
     image_url TEXT NOT NULL DEFAULT '',
     cache_key TEXT NOT NULL DEFAULT '',
     art_key TEXT NOT NULL DEFAULT '',
+    legacy_commute INTEGER NOT NULL DEFAULT 0,
+    legacy_location_json TEXT NOT NULL DEFAULT '',
     caption TEXT NOT NULL DEFAULT '',
     weather_label TEXT NOT NULL DEFAULT '',
     mood_label TEXT NOT NULL DEFAULT '',
@@ -374,6 +496,27 @@ CREATE TABLE IF NOT EXISTS travel_album (
 );
 CREATE INDEX IF NOT EXISTS idx_travel_album_world_created ON travel_album(world_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS photo_reservations (
+    reservation_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    day_key TEXT NOT NULL,
+    triggered_at REAL NOT NULL,
+    signature TEXT NOT NULL DEFAULT '',
+    confirmed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_photo_reservations_scope
+    ON photo_reservations(kind, owner_key, role_id, triggered_at DESC);
+
+CREATE TABLE IF NOT EXISTS removed_photo_art (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    art_key TEXT NOT NULL,
+    PRIMARY KEY(owner_key,role_id,world_id,art_key)
+);
+
 CREATE TABLE IF NOT EXISTS scene_auto_art_state (
     role_id TEXT PRIMARY KEY,
     day_key TEXT NOT NULL DEFAULT '',
@@ -381,6 +524,28 @@ CREATE TABLE IF NOT EXISTS scene_auto_art_state (
     last_triggered_ts REAL NOT NULL DEFAULT 0.0,
     last_signature TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_plans (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    local_day TEXT NOT NULL,
+    zone TEXT NOT NULL,
+    plan_revision TEXT NOT NULL DEFAULT '',
+    retry_after REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY(owner_key,role_id,world_id,local_day,zone)
+);
+
+CREATE TABLE IF NOT EXISTS calendar_receipts (
+    owner_key TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    world_id TEXT NOT NULL,
+    local_day TEXT NOT NULL,
+    zone TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY(owner_key,role_id,world_id,local_day,zone)
 );
 
 CREATE TABLE IF NOT EXISTS itinerary_legs (
@@ -418,6 +583,7 @@ CREATE TABLE IF NOT EXISTS indoor_revisions (
 CREATE INDEX IF NOT EXISTS idx_indoor_revisions_space ON indoor_revisions(space_id, layout_rev DESC, rev_id DESC);
 
 CREATE TABLE IF NOT EXISTS indoor_proposals (
+    owner_key TEXT NOT NULL DEFAULT '',
     proposal_id TEXT PRIMARY KEY,
     space_id TEXT NOT NULL,
     place_id TEXT NOT NULL DEFAULT '',
@@ -594,7 +760,7 @@ def migrate_legacy_single_file_db(
 
     os.replace(tmp, world)
     _preserve_legacy_db(legacy)
-    logger.info(
+    diagnostics.logger.info(
         "Migrated legacy %s -> %s (%d durable tables, %d rows; caches dropped)",
         legacy.name,
         world.name,
@@ -638,7 +804,7 @@ def _preserve_legacy_db(legacy: Path) -> Path | None:
             shutil.copy2(legacy, bak)
             return bak
         except OSError:
-            logger.warning("Could not preserve legacy DB %s as %s", legacy, bak, exc_info=True)
+            diagnostics.logger.warning("Could not preserve legacy DB %s as %s", legacy, bak, exc_info=True)
             return None
 
 
@@ -650,7 +816,7 @@ def _relocate_legacy_disk_tile_cache(data_dir: Path, cache_dir: Path) -> None:
         try:
             os.replace(old, new)
         except OSError:
-            logger.debug("Disk tile cache relocation skipped", exc_info=True)
+            diagnostics.logger.debug("Disk tile cache relocation skipped", exc_info=True)
 
 
 def _clean_role(role_id: str | None) -> str:
@@ -716,11 +882,14 @@ class MapStorage:
         SAME file and connection. A distinct ``cache_db_path`` opens a second WAL connection
         for ``CACHE_TABLES`` and guarantees they are absent from the durable DB.
         """
+        self.private_owner: Callable[[str | None], str | None] = lambda _: "standalone"
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.tile_cache_max_mb = max(8, int(tile_cache_max_mb))
         self._lock = threading.RLock()
         self._tx_depth: int = 0
+        self._commit_listeners: list[Callable[[], None]] = []
+        self.on_world_switched: Callable[[str, str], None] | None = None
         self._write_revision: int = 1
         self._last_maintenance_ts: float = time.monotonic()
         self._tile_cache_bytes: int | None = None
@@ -741,7 +910,9 @@ class MapStorage:
         self.is_split = bool(split)
         with self._lock:
             self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._migrate_private_owners()
             self._conn.executescript(SCHEMA_SQL)
+            self.client_scope_salt = self._conn.execute("SELECT salt FROM client_scope_key WHERE singleton=1").fetchone()[0]
             self._migrate_v2_columns()
             self._migrate_role_scoping()
             self._migrate_legacy_commute_album_titles_locked()
@@ -796,12 +967,15 @@ class MapStorage:
             outer = self._tx_depth == 0
             if outer:
                 self._conn.execute("BEGIN IMMEDIATE;")
+            checkpoint = len(self._commit_listeners)
             self._tx_depth += 1
             try:
                 yield self._conn
                 if outer:
                     self._conn.execute("COMMIT;")
+                    listeners, self._commit_listeners = self._commit_listeners, []
             except BaseException:
+                del self._commit_listeners[checkpoint:]
                 if outer:
                     try:
                         self._conn.execute("ROLLBACK;")
@@ -810,6 +984,58 @@ class MapStorage:
                 raise
             finally:
                 self._tx_depth -= 1
+        if outer:
+            for notify in listeners:
+                try:
+                    notify()
+                except Exception as exc:
+                    diagnostics.logger.warning("Map notification unavailable: %s", type(exc).__name__)
+
+    def after_commit(self, notify: Callable[[], None]) -> None:
+        """Only notify observers after the surrounding durable change is visible."""
+        with self._lock:
+            if self._tx_depth:
+                self._commit_listeners.append(notify)
+                return
+        notify()
+
+    def _tuning_connections(self):
+        yield "sqlite_conn", self._conn, self._lock
+        if self._cache_conn is not self._conn:
+            yield "sqlite_cache_conn", self._cache_conn, self._cache_lock
+
+    def database_tuning(self) -> dict[str, tuple[int, int]]:
+        values = {}
+        for name, conn, lock in self._tuning_connections():
+            with lock:
+                values[name] = (
+                    int(conn.execute("PRAGMA cache_size").fetchone()[0]),
+                    int(conn.execute("PRAGMA synchronous").fetchone()[0]),
+                )
+        return values
+
+    def restore_database_tuning(self, values: dict[str, tuple[int, int]]) -> None:
+        for name, conn, lock in self._tuning_connections():
+            with lock:
+                size, sync = values[name]
+                conn.execute(f"PRAGMA cache_size = {int(size)}")
+                conn.execute(f"PRAGMA synchronous = {int(sync)}")
+
+    def apply_database_tuning(self, cache_mb: int, sync: str) -> dict[str, Any]:
+        if sync not in ("NORMAL", "FULL") or int(cache_mb) <= 0:
+            raise ValueError("数据库缓存或同步级别无效。")
+        previous = self.database_tuning()
+        applied = {}
+        try:
+            for name, conn, lock in self._tuning_connections():
+                with lock:
+                    conn.execute(f"PRAGMA cache_size = -{int(cache_mb) * 1024}")
+                    conn.execute(f"PRAGMA synchronous = {sync}")
+                applied[name] = {"cache_mb": cache_mb, "synchronous": sync}
+        except BaseException:
+            self.restore_database_tuning(previous)
+            raise
+        return applied
 
     def maintenance_checkpoint(self, *, truncate: bool = True, optimize: bool = True) -> dict[str, Any]:
         """Run WAL checkpoint (TRUNCATE by default) and ``PRAGMA optimize`` on durable & cache DBs."""
@@ -824,7 +1050,7 @@ class MapStorage:
                     self._conn.execute("PRAGMA optimize;")
                     result["optimized"] = True
             except Exception as exc:
-                logger.debug("Durable SQLite maintenance checkpoint skipped: %s", exc)
+                diagnostics.logger.debug("Durable SQLite maintenance checkpoint skipped: %s", type(exc).__name__)
             self._last_maintenance_ts = time.monotonic()
         if self._cache_conn is not self._conn:
             with self._cache_lock:
@@ -835,7 +1061,7 @@ class MapStorage:
                     if optimize:
                         self._cache_conn.execute("PRAGMA optimize;")
                 except Exception as exc:
-                    logger.debug("Cache SQLite maintenance checkpoint skipped: %s", exc)
+                    diagnostics.logger.debug("Cache SQLite maintenance checkpoint skipped: %s", type(exc).__name__)
         return result
 
     def maybe_run_idle_maintenance(self, *, interval_seconds: float = 900.0) -> dict[str, Any] | None:
@@ -902,6 +1128,46 @@ class MapStorage:
             raise
         return dest
 
+    def _migrate_private_owners(self) -> None:
+        missing = []
+        for table in PRIVATE_TABLES:
+            columns = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            if columns and "owner_key" not in columns:
+                missing.append(table)
+        if not missing:
+            return
+        if any(self._conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in missing):
+            snapshot = self.db_path.with_name(f"{self.db_path.name}.{uuid.uuid4().hex}.pre_owners.bak")
+            self.backup_to(snapshot)
+            with contextlib.closing(sqlite3.connect(str(snapshot))) as check:
+                if check.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise RuntimeError("旧版地图快照校验失败，已停止迁移。")
+        with self.transaction():
+            for table in missing:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN owner_key TEXT NOT NULL DEFAULT ''")
+                if table == "proactive_candidates":
+                    self._conn.execute("ALTER TABLE proactive_candidates ADD COLUMN world_id TEXT NOT NULL DEFAULT ''")
+
+    def _require_owner(self, role_id: str | None) -> str:
+        key = self.private_owner(role_id)
+        if not key:
+            raise ValueError("当前窗口身份不可用，请重新连接后再操作。")
+        return key
+
+    def _private_rows(
+        self, role_id: str | None, *, include_private: bool = True, allow_public: bool = False,
+    ) -> tuple[list[str], list[Any]]:
+        owner = self.private_owner(role_id) if include_private else None
+        if allow_public:
+            clauses = ["(visibility='public' OR owner_key=?)"]
+        else:
+            clauses = ["owner_key=?"]
+        params: list[Any] = [owner]
+        if role_id is not None:
+            clauses.append("role_id IN ('', ?)" if owner == "standalone" else "role_id=?")
+            params.append(_clean_role(role_id))
+        return clauses, params
+
     def _migrate_role_scoping(self) -> None:
         """Plan-A M2: idempotent zero-loss ``role_id`` scoping for per-role tables.
 
@@ -911,11 +1177,22 @@ class MapStorage:
         Tables already scoped (photo_pins, place_memories, art_jobs, scene_auto_art_state,
         journey_logs, scene_messages, itinerary_legs, world_snapshots, ...) are untouched.
         """
+        for table in ("photo_pins", "travel_album"):
+            names = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            if "capture_json" not in names:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN capture_json TEXT NOT NULL DEFAULT '{{}}'")
+        edge_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(transit_edges)")}
+        if "origin" not in edge_cols:
+            self._conn.execute("ALTER TABLE transit_edges ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown'")
+
         album_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(travel_album)").fetchall()}
         if "role_id" not in album_cols:
             self._conn.execute("ALTER TABLE travel_album ADD COLUMN role_id TEXT NOT NULL DEFAULT ''")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_travel_album_role_created ON travel_album(role_id, created_at DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_album_page ON travel_album(owner_key,role_id,world_id,created_at)"
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_art_jobs_role_updated ON art_jobs(role_id, updated_at DESC)"
@@ -1006,6 +1283,7 @@ class MapStorage:
 
         presence_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(presence_state)").fetchall()}
         for col, ddl in (
+            ("queue_revision", "TEXT NOT NULL DEFAULT ''"),
             ("queued_next_place_id", "TEXT"),
             ("pending_arrival_prompt_json", "TEXT"),
             ("custom_mood_note", "TEXT NOT NULL DEFAULT ''"),
@@ -1019,6 +1297,13 @@ class MapStorage:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_transit_edges_world_id ON transit_edges(world_id)")
 
         album_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(travel_album)").fetchall()}
+        if "legacy_commute" not in album_cols:
+            self._conn.execute("ALTER TABLE travel_album ADD COLUMN legacy_commute INTEGER NOT NULL DEFAULT 0")
+            if "art_key" not in album_cols:
+                # Only a pre-art-key schema proves this row predates the modern caption writer.
+                self._conn.execute("UPDATE travel_album SET legacy_commute=1")
+        if "legacy_location_json" not in album_cols:
+            self._conn.execute("ALTER TABLE travel_album ADD COLUMN legacy_location_json TEXT NOT NULL DEFAULT ''")
         if "art_key" not in album_cols:
             self._conn.execute("ALTER TABLE travel_album ADD COLUMN art_key TEXT NOT NULL DEFAULT ''")
 
@@ -1050,6 +1335,15 @@ class MapStorage:
             CREATE INDEX IF NOT EXISTS idx_itinerary_legs_world_role
                 ON itinerary_legs(world_id, role_id, seq ASC, planned_depart_at ASC)
             """
+        )
+
+        leg_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(itinerary_legs)")}
+        for name in ("owner_key", "calendar_date", "calendar_timezone", "source_event", "activity_ends_at", "arrived_at"):
+            if name not in leg_columns:
+                self._conn.execute(f"ALTER TABLE itinerary_legs ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_scoped_itinerary "
+            "ON itinerary_legs(owner_key,world_id,role_id,source,calendar_date,calendar_timezone,status)"
         )
 
         # v2.7.0 route_cache now lives in CACHE_SCHEMA_SQL (cache connection; see __init__).
@@ -1167,6 +1461,22 @@ class MapStorage:
             """
         )
 
+        snapshot_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(world_snapshots)")}
+        if "summary_json" not in snapshot_columns:
+            self._conn.execute("ALTER TABLE world_snapshots ADD COLUMN summary_json TEXT")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_snapshot_cursor ON world_snapshots(role_id,created_at DESC,snapshot_id DESC)"
+        )
+        # Backfill gradually; older snapshots outside this batch remain readable on demand.
+        pending = self._conn.execute(
+            "SELECT snapshot_id, bundle_json, presence_json FROM world_snapshots WHERE summary_json IS NULL LIMIT 32"
+        ).fetchall()
+        self._conn.executemany(
+            "UPDATE world_snapshots SET summary_json=? WHERE snapshot_id=?",
+            [(json.dumps(self._snapshot_summary(row["bundle_json"], row["presence_json"]), ensure_ascii=False),
+              row["snapshot_id"]) for row in pending],
+        )
+
     def _migrate_legacy_commute_album_titles_locked(self) -> int:
         """v3.4.0 idempotent, zero-loss backfill for legacy commute rows in ``travel_album``.
 
@@ -1179,13 +1489,13 @@ class MapStorage:
             """
             SELECT entry_id, world_id, place_id, place_name, city, room_name, caption
             FROM travel_album
-            WHERE room_name = '' AND caption LIKE '%前往%'
+            WHERE legacy_commute=1
             """
         ).fetchall()
         if not rows:
             return 0
 
-        # Index known places per world lazily so destination lookup is O(1)
+        # Fetch each affected world's places only once.
         world_places_cache: dict[str, list[dict[str, str]]] = {}
 
         def _get_world_places(wid: str) -> list[dict[str, str]]:
@@ -1211,19 +1521,14 @@ class MapStorage:
             if not clean_dest:
                 return None
             places = _get_world_places(wid)
-            for p in places:
-                if p["name"] == clean_dest:
-                    return p
-            for p in places:
-                if short_dest and p["short_name"] == short_dest:
-                    return p
-            city_matches = [p for p in places if p["city"] and p["city"] == clean_dest]
-            if len(city_matches) == 1:
-                return city_matches[0]
-            return None
+            exact = [p for p in places if p["name"] == clean_dest]
+            matches = exact or [p for p in places if short_dest and p["short_name"] == short_dest]
+            return matches[0] if len(matches) == 1 else None
 
-        updates: list[tuple[str, str, str, str]] = []
+        updates: list[tuple[str, str, str, str, str]] = []
         for r in rows:
+            if r["room_name"]:
+                continue
             place_name = str(r["place_name"] or "").strip()
             caption = str(r["caption"] or "").strip()
             if not caption or place_name.startswith("在途 · 前往"):
@@ -1259,31 +1564,27 @@ class MapStorage:
                 prefix.startswith(mp) or prefix.endswith(mp)
                 for mp in _COMMUTE_PREFIX_MODES
             )
-            cur_points_elsewhere = bool(
-                dest_place is not None and cur_pid != dest_place["place_id"]
-            )
-            if not (place_matches_origin or (prefix_is_transit and bool(place_name)) or cur_points_elsewhere):
+            if not dest_place or dest_place["place_id"] == cur_pid:
+                continue
+            if not place_matches_origin and not (prefix_is_transit and place_name):
                 continue
 
-            new_place_name = f"在途 · 前往 {dest}"[:120]
-            new_place_id = dest_place["place_id"] if dest_place is not None else cur_pid
-            new_city = (dest_place["city"] or cur_city) if dest_place is not None else cur_city
-            updates.append((new_place_name, new_place_id, new_city, str(r["entry_id"])))
-
-        if not updates:
-            return 0
-
-        self._conn.execute("BEGIN IMMEDIATE;")
-        try:
-            self._conn.executemany(
-                "UPDATE travel_album SET place_name=?, place_id=?, city=? WHERE entry_id=?",
-                updates,
+            original = json.dumps(
+                {"place_name": place_name, "place_id": cur_pid, "city": cur_city}, ensure_ascii=False
             )
-            self._conn.execute("COMMIT;")
-        except BaseException:
-            self._conn.execute("ROLLBACK;")
-            raise
-        logger.info("Backfilled %d legacy commute travel_album titles", len(updates))
+            updates.append((
+                f"在途 · 前往 {dest}"[:120], dest_place["place_id"],
+                dest_place["city"] or cur_city, original, str(r["entry_id"]),
+            ))
+
+        with self.transaction() as conn:
+            conn.executemany(
+                "UPDATE travel_album SET place_name=?, place_id=?, city=?, legacy_location_json=? "
+                "WHERE entry_id=? AND legacy_commute=1", updates,
+            )
+            # Ambiguous rows stay as they were. A future place rename cannot make them eligible.
+            conn.execute("UPDATE travel_album SET legacy_commute=0 WHERE legacy_commute=1")
+        diagnostics.logger.info("Backfilled %d legacy commute travel_album titles", len(updates))
         return len(updates)
 
     def migrate_legacy_commute_album_titles(self) -> int:
@@ -1317,7 +1618,7 @@ class MapStorage:
         now = utc_now_iso()
         world.updated_at = now
         with self._lock:
-            self._conn.execute(
+            cursor = self._conn.execute(
                 """
                 INSERT INTO worlds (
                     world_id, role_id, role_name, name, tagline, aesthetic_hint, description, mode,
@@ -1347,6 +1648,7 @@ class MapStorage:
                     tags_json=excluded.tags_json,
                     canon_json=excluded.canon_json,
                     updated_at=excluded.updated_at
+                WHERE worlds.role_id=excluded.role_id
                 """,
                 (
                     world.world_id,
@@ -1373,6 +1675,8 @@ class MapStorage:
                     world.updated_at,
                 ),
             )
+            if not cursor.rowcount:
+                raise ValueError("世界编号已属于其他角色。")
         return world
 
     def get_world(self, world_id: str) -> World | None:
@@ -1560,7 +1864,7 @@ class MapStorage:
         else:
             eff_vr = str(raw_vr or "").strip()
         with self._lock:
-            self._conn.execute(
+            cursor = self._conn.execute(
                 """
                 INSERT INTO indoor_spaces (
                     space_id, place_id, world_id, name, subtitle,
@@ -1610,6 +1914,7 @@ class MapStorage:
                     floor_stack_mode=excluded.floor_stack_mode,
                     roof_style=excluded.roof_style,
                     pets_json=excluded.pets_json
+                WHERE indoor_spaces.world_id=excluded.world_id AND indoor_spaces.place_id=excluded.place_id
                 """,
                 (
                     space.space_id,
@@ -1658,6 +1963,8 @@ class MapStorage:
             setattr(space, "designed_by", eff_designer)
         if eff_vr:
             setattr(space, "vision_review_json", eff_vr)
+        if not cursor.rowcount:
+            raise ValueError("室内空间已属于其他世界或地标。")
         return space
 
     def update_indoor_space_meta(
@@ -1734,6 +2041,7 @@ class MapStorage:
             }
         )
         setattr(space, "origin_kind", str(r["origin_kind"] or "") if "origin_kind" in keys else "")
+        space.assign_legacy_item_ids()
         setattr(space, "archetype", str(r["archetype"] or "") if "archetype" in keys else "")
         setattr(space, "designed_by", str(r["designed_by"] or "") if "designed_by" in keys else "")
         setattr(space, "vision_review_json", str(r["vision_review_json"] or "") if "vision_review_json" in keys else "")
@@ -1746,6 +2054,25 @@ class MapStorage:
                 (world_id,),
             ).fetchall()
         return [self._row_to_indoor_space(r) for r in rows]
+
+    def rebind_indoor_space(self, space: IndoorSpace, place_id: str) -> None:
+        """Move a known space only when the destination already points back to it."""
+        with self._lock:
+            changed = self._conn.execute(
+                """UPDATE indoor_spaces SET place_id=?,layout_rev=layout_rev+1
+                WHERE world_id=? AND place_id=? AND space_id=? AND layout_rev=?
+                AND EXISTS (SELECT 1 FROM places p WHERE p.world_id=indoor_spaces.world_id
+                    AND p.place_id=? AND p.indoor_space_id=indoor_spaces.space_id)""",
+                (place_id, space.world_id, space.place_id, space.space_id, space.layout_rev, place_id),
+            )
+            if not changed.rowcount:
+                raise ValueError("房屋归属已变化，请重新确认。")
+
+    def require_indoor_space(self, space_id: str, world_id: str, place_id: str | None = None) -> IndoorSpace:
+        space = self.get_indoor_space(space_id)
+        if not space or space.world_id != world_id or (place_id and place_id != space.place_id):
+            raise ValueError("室内空间与当前世界或地标不匹配，请重新选择。")
+        return space
 
     def get_indoor_space(self, space_id: str | None) -> IndoorSpace | None:
         if not space_id:
@@ -1763,8 +2090,8 @@ class MapStorage:
                 """
                 INSERT INTO transit_edges (
                     edge_id, world_id, from_place_id, to_place_id, mode,
-                    label, duration_min, distance_km, waypoints_json, bidirectional
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    label, duration_min, distance_km, waypoints_json, bidirectional, origin
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(world_id, edge_id) DO UPDATE SET
                     from_place_id=excluded.from_place_id,
                     to_place_id=excluded.to_place_id,
@@ -1773,7 +2100,8 @@ class MapStorage:
                     duration_min=excluded.duration_min,
                     distance_km=excluded.distance_km,
                     waypoints_json=excluded.waypoints_json,
-                    bidirectional=excluded.bidirectional
+                    bidirectional=excluded.bidirectional,
+                    origin=excluded.origin
                 """,
                 (
                     edge.edge_id,
@@ -1786,6 +2114,7 @@ class MapStorage:
                     float(edge.distance_km),
                     json.dumps(edge.waypoints, ensure_ascii=False),
                     1 if edge.bidirectional else 0,
+                    edge.origin,
                 ),
             )
         return edge
@@ -1815,6 +2144,7 @@ class MapStorage:
                 distance_km=float(r["distance_km"]),
                 waypoints=_loads(r["waypoints_json"], []),
                 bidirectional=bool(r["bidirectional"]),
+                origin=r["origin"],
             )
             for r in rows
         ]
@@ -1836,17 +2166,39 @@ class MapStorage:
         return exact_match or fallback_match
 
     # ---------------------------------------------------------- Presence State
-    def upsert_presence(self, presence: PresenceState) -> PresenceState:
+    def archived_presence(self, role_id: str, world_id: str) -> PresenceState | None:
         with self._lock:
-            self._conn.execute(
+            row = self._conn.execute(
+                "SELECT presence_json FROM world_presence_history WHERE role_id=? AND world_id=?",
+                (role_id, world_id),
+            ).fetchone()
+        return PresenceState.from_dict(json.loads(row[0])) if row else None
+
+    def activate_presence(self, presence: PresenceState) -> PresenceState:
+        """Explicitly switch worlds, preserving the previous world's position and journey."""
+        with self.transaction() as conn:
+            current = self.get_presence(presence.role_id)
+            if current and current.world_id != presence.world_id:
+                conn.execute(
+                    "INSERT OR REPLACE INTO world_presence_history VALUES (?,?,?)",
+                    (current.role_id, current.world_id, json.dumps(current.to_dict(), ensure_ascii=False)),
+                )
+                notify = self.on_world_switched
+                if notify:
+                    self.after_commit(lambda: notify(current.role_id, current.world_id))
+            return self.upsert_presence(presence, activate=True)
+
+    def upsert_presence(self, presence: PresenceState, *, activate: bool = False) -> PresenceState:
+        with self._lock:
+            cursor = self._conn.execute(
                 """
                 INSERT INTO presence_state (
                     role_id, world_id, current_place_id, room_id, state,
                     presence_mode, co_present, co_present_expires_at, mood, mood_label, custom_mood_note, activity,
                     status_line, current_lat, current_lng, transit_json,
-                    queued_next_place_id, pending_arrival_prompt_json,
+                    queue_revision, queued_next_place_id, pending_arrival_prompt_json,
                     last_slice_text, last_slice_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(role_id) DO UPDATE SET
                     world_id=excluded.world_id,
                     current_place_id=excluded.current_place_id,
@@ -1863,11 +2215,13 @@ class MapStorage:
                     current_lat=excluded.current_lat,
                     current_lng=excluded.current_lng,
                     transit_json=excluded.transit_json,
+                    queue_revision=excluded.queue_revision,
                     queued_next_place_id=excluded.queued_next_place_id,
                     pending_arrival_prompt_json=excluded.pending_arrival_prompt_json,
                     last_slice_text=excluded.last_slice_text,
                     last_slice_at=excluded.last_slice_at,
                     updated_at=excluded.updated_at
+                WHERE presence_state.world_id=excluded.world_id OR ?
                 """,
                 (
                     presence.role_id,
@@ -1886,6 +2240,7 @@ class MapStorage:
                     float(presence.current_lat),
                     float(presence.current_lng),
                     json.dumps(presence.transit, ensure_ascii=False) if presence.transit is not None else None,
+                    presence.queue_revision,
                     presence.queued_next_place_id,
                     (
                         json.dumps(presence.pending_arrival_prompt, ensure_ascii=False)
@@ -1895,8 +2250,11 @@ class MapStorage:
                     presence.last_slice_text,
                     presence.last_slice_at,
                     presence.updated_at,
+                    activate,
                 ),
             )
+            if not cursor.rowcount:
+                raise ValueError("当前世界已切换，请刷新后重试。")
         return presence
 
     @staticmethod
@@ -1921,6 +2279,7 @@ class MapStorage:
             current_lat=float(r["current_lat"]),
             current_lng=float(r["current_lng"]),
             transit=_loads(r["transit_json"], None),
+            queue_revision=str(r["queue_revision"] or ""),
             queued_next_place_id=r["queued_next_place_id"] if "queued_next_place_id" in keys else None,
             pending_arrival_prompt=(
                 _loads(r["pending_arrival_prompt_json"], None)
@@ -1940,8 +2299,12 @@ class MapStorage:
         return self._row_to_presence(r)
 
     def list_presences(self) -> list[PresenceState]:
+        """List active positions only. Keep unowned legacy rows available for review."""
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM presence_state").fetchall()
+            rows = self._conn.execute(
+                "SELECT p.* FROM presence_state p JOIN worlds w "
+                "ON w.world_id=p.world_id AND w.role_id=p.role_id"
+            ).fetchall()
         return [self._row_to_presence(r) for r in rows]
 
     def delete_presence(self, role_id: str) -> bool:
@@ -2024,17 +2387,74 @@ class MapStorage:
             for r in rows
         ]
 
+    def media_file(self, kind: str, key: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM private_media_files WHERE kind=? AND media_key=?", (kind, key),
+            ).fetchone()
+
+    def register_media_file(self, kind: str, key: str, target: Any, digest: str, *, pin_id: str = "") -> None:
+        with self._lock:
+            if self.private_owner(target.role_id) != target.owner:
+                raise ValueError("当前窗口身份已变更。")
+            cur = self._conn.execute(
+                """INSERT INTO private_media_files(kind, media_key, owner_key, role_id, world_id, digest, pin_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(kind,media_key) DO UPDATE SET digest=excluded.digest, pin_id=excluded.pin_id
+                WHERE private_media_files.owner_key=excluded.owner_key AND private_media_files.role_id=excluded.role_id
+                    AND private_media_files.world_id=excluded.world_id""",
+                (kind, key, target.owner, target.role_id, target.world_id, digest, pin_id),
+            )
+            if not cur.rowcount:
+                raise ValueError("无法替换其他窗口的作品。")
+
+    def authorize_media_file(
+        self, kind: str, key: str, *, role_id: str = "", world_id: str = "", public: bool = False,
+    ) -> str | None:
+        """Return the expected content hash only for an authorized live link."""
+        with self._lock:
+            row = self.media_file(kind, key)
+            if not row or (role_id and row["role_id"] != role_id) or (world_id and row["world_id"] != world_id):
+                return None
+            world = self.get_world(row["world_id"])
+            if not world or world.role_id != row["role_id"]:
+                return None
+            owner = self.private_owner(row["role_id"])
+            if row["pin_id"]:
+                pin = self._conn.execute(
+                    """SELECT visibility FROM photo_pins
+                    WHERE pin_id=? AND role_id=? AND world_id=? AND owner_key=?""",
+                    (row["pin_id"], row["role_id"], row["world_id"], row["owner_key"]),
+                ).fetchone()
+                if not pin:
+                    return None
+                if pin["visibility"] == "public":
+                    return row["digest"]
+            return row["digest"] if not public and row["owner_key"] == owner else None
+
     # -------------------------------------------------------------- Photo Pins
     def add_photo_pin(self, pin: PhotoPin) -> PhotoPin:
+        owner = self._require_owner(pin.role_id)
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
-                INSERT OR REPLACE INTO photo_pins (
+                INSERT INTO photo_pins (
+                    owner_key,
                     pin_id, role_id, world_id, place_id, caption, taken_at,
-                    thumb_ref, artifact_id, palette_json, visibility
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    thumb_ref, artifact_id, palette_json, visibility, capture_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pin_id) DO UPDATE SET
+                    caption=excluded.caption,
+                    taken_at=excluded.taken_at,
+                    thumb_ref=excluded.thumb_ref,
+                    artifact_id=excluded.artifact_id,
+                    palette_json=excluded.palette_json,
+                    visibility=excluded.visibility
+                WHERE photo_pins.owner_key=excluded.owner_key AND photo_pins.role_id=excluded.role_id
+                  AND photo_pins.world_id=excluded.world_id AND photo_pins.place_id=excluded.place_id
                 """,
                 (
+                    owner,
                     pin.pin_id,
                     pin.role_id,
                     pin.world_id,
@@ -2045,8 +2465,11 @@ class MapStorage:
                     pin.artifact_id,
                     json.dumps(pin.palette, ensure_ascii=False),
                     pin.visibility,
+                    json.dumps(clean_photo_metadata(pin.capture), ensure_ascii=False),
                 ),
             )
+            if not cur.rowcount:
+                raise ValueError("该记录不属于当前窗口或地点。")
         return pin
 
     def list_photo_pins(
@@ -2055,25 +2478,43 @@ class MapStorage:
         *,
         place_id: str | None = None,
         include_private: bool = True,
+        owned: bool = False,
+        pin_id: str | None = None,
+        source: tuple[str, str, str] | None = None,
         limit: int = 50,
         role_id: str | None = None,
     ) -> list[PhotoPin]:
-        clauses = ["world_id=?"]
-        params: list[Any] = [world_id]
+        clauses, params = self._private_rows(role_id, include_private=include_private, allow_public=not owned)
+        if pin_id:
+            clauses.append("pin_id=?")
+            params.append(pin_id)
+        if source:
+            art_key, sha256, artifact_id = source
+            terms = []
+            if art_key:
+                terms.append("(artifact_id=? OR json_extract(capture_json,'$.art_key')=?)")
+                params.extend(("scene_art:" + art_key, art_key))
+            if sha256:
+                terms.append("json_extract(capture_json,'$.sha256')=?")
+                params.append(sha256.lower())
+            if artifact_id:
+                terms.append("artifact_id=?")
+                params.append(artifact_id)
+            if not terms:
+                return []
+            clauses.append("(" + " OR ".join(terms) + ")")
+        clauses.append("world_id=?")
+        params.append(world_id)
         if place_id:
             clauses.append("place_id=?")
             params.append(place_id)
-        if not include_private:
-            clauses.append("visibility = 'public'")
-        if role_id is not None:
-            clauses.append("role_id IN ('', ?)")
-            params.append(_clean_role(role_id))
         params.append(max(1, int(limit)))
         sql = f"SELECT * FROM photo_pins WHERE {' AND '.join(clauses)} ORDER BY taken_at DESC LIMIT ?"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [
             PhotoPin(
+                capture=_loads(r["capture_json"], {}),
                 pin_id=r["pin_id"],
                 role_id=r["role_id"],
                 world_id=r["world_id"],
@@ -2088,17 +2529,53 @@ class MapStorage:
             for r in rows
         ]
 
+    def delete_photo_pin(self, pin_id: str, *, role_id: str, world_id: str) -> bool:
+        with self.transaction():
+            owner = self.private_owner(role_id)
+            self._conn.execute(
+                """INSERT OR IGNORE INTO removed_photo_art(owner_key,role_id,world_id,art_key)
+                SELECT owner_key,role_id,world_id,json_extract(capture_json,'$.art_key') FROM photo_pins
+                WHERE pin_id=? AND owner_key=? AND role_id=? AND world_id=?
+                AND COALESCE(json_extract(capture_json,'$.art_key'),'')<>''""",
+                (pin_id, owner, role_id, world_id),
+            )
+            result = self._conn.execute(
+                "DELETE FROM photo_pins WHERE pin_id=? AND owner_key=? AND role_id=? AND world_id=?",
+                (pin_id, owner, role_id, world_id),
+            )
+            if result.rowcount:
+                self._conn.execute("DELETE FROM private_media_files WHERE pin_id=?", (pin_id,))
+        return bool(result.rowcount)
+
+    def removed_photo_art(self, role_id: str, world_id: str, art_key: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                """SELECT 1 FROM removed_photo_art WHERE owner_key=? AND role_id=? AND world_id=? AND art_key=?""",
+                (self.private_owner(role_id), role_id, world_id, art_key),
+            ).fetchone() is not None
+
     # ---------------------------------------------------------- Place Memories
     def add_place_memory(self, mem: PlaceMemory) -> PlaceMemory:
+        owner = self._require_owner(mem.role_id)
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
-                INSERT OR REPLACE INTO place_memories (
+                INSERT INTO place_memories (
+                    owner_key,
                     memory_id, role_id, world_id, place_id, title, content,
                     created_at, visibility, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(memory_id) DO UPDATE SET
+                    title=excluded.title,
+                    content=excluded.content,
+                    created_at=excluded.created_at,
+                    visibility=excluded.visibility,
+                    metadata_json=excluded.metadata_json
+                WHERE place_memories.owner_key=excluded.owner_key AND place_memories.role_id=excluded.role_id
+                  AND place_memories.world_id=excluded.world_id AND place_memories.place_id=excluded.place_id
                 """,
                 (
+                    owner,
                     mem.memory_id,
                     mem.role_id,
                     mem.world_id,
@@ -2110,6 +2587,8 @@ class MapStorage:
                     json.dumps(mem.metadata, ensure_ascii=False),
                 ),
             )
+            if not cur.rowcount:
+                raise ValueError("该记录不属于当前窗口或地点。")
         return mem
 
     def list_place_memories(
@@ -2120,19 +2599,35 @@ class MapStorage:
         include_private: bool = True,
         limit: int = 50,
         role_id: str | None = None,
+        room_id: str = "",
+        room_name: str = "",
+        furniture_id: str = "",
+        furniture: str = "",
     ) -> list[PlaceMemory]:
-        clauses = ["world_id=?"]
-        params: list[Any] = [world_id]
+        clauses, params = self._private_rows(role_id, include_private=include_private, allow_public=True)
+        clauses.append("world_id=?")
+        params.append(world_id)
         if place_id:
             clauses.append("place_id=?")
             params.append(place_id)
-        if not include_private:
-            clauses.append("visibility = 'public'")
-        if role_id is not None:
-            clauses.append("role_id IN ('', ?)")
-            params.append(_clean_role(role_id))
+        order = "created_at DESC, memory_id"
+        if room_id or room_name:
+            # Prioritize verified room/item metadata before limiting a busy place's history.
+            order = """CASE WHEN json_valid(metadata_json) THEN
+                CASE WHEN
+                    CASE WHEN ? <> '' AND COALESCE(json_extract(metadata_json, '$.geo_room_id'), '') <> ''
+                    THEN json_extract(metadata_json, '$.geo_room_id') = ?
+                    ELSE ? <> '' AND coalesce(json_extract(metadata_json, '$.geo_room_name'),
+                                              json_extract(metadata_json, '$.room_name')) = ? END
+                THEN CASE WHEN ? <> '' AND COALESCE(json_extract(metadata_json, '$.furniture_id'), '') <> ''
+                    THEN CASE WHEN json_extract(metadata_json, '$.furniture_id') = ? THEN 2 ELSE 1 END
+                    WHEN ? <> '' AND coalesce(json_extract(metadata_json, '$.furniture'),
+                                              json_extract(metadata_json, '$.geo_anchor_item')) = ? THEN 2
+                    ELSE 1 END
+                ELSE 0 END ELSE 0 END DESC, """ + order
+            params.extend((room_id, room_id, room_name, room_name, furniture_id, furniture_id, furniture, furniture))
         params.append(max(1, int(limit)))
-        sql = f"SELECT * FROM place_memories WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?"
+        sql = f"SELECT * FROM place_memories WHERE {' AND '.join(clauses)} ORDER BY {order} LIMIT ?"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [
@@ -2150,20 +2645,32 @@ class MapStorage:
             for r in rows
         ]
 
-    def delete_place_memory(self, memory_id: str) -> bool:
+    def delete_place_memory(self, memory_id: str, *, role_id: str | None = None, world_id: str | None = None) -> bool:
         mid = str(memory_id or "").strip()
         if not mid:
             return False
+        clauses, params = self._private_rows(role_id)
+        clauses.append("memory_id=?")
+        params.append(mid)
+        if world_id:
+            clauses.append("world_id=?")
+            params.append(world_id)
         with self._lock:
-            cur = self._conn.execute("DELETE FROM place_memories WHERE memory_id=?", (mid,))
+            cur = self._conn.execute(f"DELETE FROM place_memories WHERE {' AND '.join(clauses)}", params)
         return cur.rowcount > 0
 
-    def get_place_memory(self, memory_id: str) -> PlaceMemory | None:
+    def get_place_memory(self, memory_id: str, *, role_id: str | None = None, world_id: str | None = None) -> PlaceMemory | None:
         mid = str(memory_id or "").strip()
         if not mid:
             return None
+        clauses, params = self._private_rows(role_id)
+        clauses.append("memory_id=?")
+        params.append(mid)
+        if world_id:
+            clauses.append("world_id=?")
+            params.append(world_id)
         with self._lock:
-            r = self._conn.execute("SELECT * FROM place_memories WHERE memory_id=?", (mid,)).fetchone()
+            r = self._conn.execute(f"SELECT * FROM place_memories WHERE {' AND '.join(clauses)}", params).fetchone()
         if r is None:
             return None
         return PlaceMemory(
@@ -2180,15 +2687,28 @@ class MapStorage:
 
     # ---------------------------------------------------------- Scene Messages
     def add_scene_message(self, msg: SceneMessage) -> SceneMessage:
+        owner = self._require_owner(msg.role_id)
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
-                INSERT OR REPLACE INTO scene_messages (
+                INSERT INTO scene_messages (
+                    owner_key,
                     id, role_id, world_id, place_id, sender, name,
                     text, timestamp, created_at, mode, visibility
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    sender=excluded.sender,
+                    name=excluded.name,
+                    text=excluded.text,
+                    timestamp=excluded.timestamp,
+                    created_at=excluded.created_at,
+                    mode=excluded.mode,
+                    visibility=excluded.visibility
+                WHERE scene_messages.owner_key=excluded.owner_key AND scene_messages.role_id=excluded.role_id
+                  AND scene_messages.world_id=excluded.world_id AND scene_messages.place_id=excluded.place_id
                 """,
                 (
+                    owner,
                     msg.id,
                     msg.role_id,
                     msg.world_id,
@@ -2202,6 +2722,8 @@ class MapStorage:
                     msg.visibility,
                 ),
             )
+            if not cur.rowcount:
+                raise ValueError("该记录不属于当前窗口或地点。")
         return msg
 
     def list_scene_messages(
@@ -2212,14 +2734,12 @@ class MapStorage:
         limit: int = 50,
         role_id: str | None = None,
     ) -> list[SceneMessage]:
-        clauses = ["world_id=?"]
-        params: list[Any] = [world_id]
+        clauses, params = self._private_rows(role_id)
+        clauses.append("world_id=?")
+        params.append(world_id)
         if place_id:
             clauses.append("place_id=?")
             params.append(place_id)
-        if role_id is not None:
-            clauses.append("role_id IN ('', ?)")
-            params.append(_clean_role(role_id))
         params.append(max(1, int(limit)))
         sql = (
             f"SELECT * FROM (SELECT *, rowid AS _rid FROM scene_messages WHERE {' AND '.join(clauses)} "
@@ -2245,15 +2765,19 @@ class MapStorage:
         ]
 
     # ---------------------------------------------------- Proactive Candidates
-    def add_proactive_candidate(self, cand: ProactiveCandidate) -> ProactiveCandidate:
+    def add_proactive_candidate(self, cand: ProactiveCandidate, *, world_id: str = "") -> ProactiveCandidate:
         with self._lock:
+            owner = self.private_owner(cand.role_id)
+            presence = self.get_presence(cand.role_id)
+            if not owner or not presence:
+                return cand
             self._conn.execute(
                 """
-                INSERT OR REPLACE INTO proactive_candidates (
+                INSERT OR IGNORE INTO proactive_candidates (
                     candidate_id, role_id, source_owner, thought_origin, event_type,
                     title, detail, note, place_id, occurred_at, expires_at,
-                    resonance_score, consumed
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    resonance_score, consumed, owner_key, world_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cand.candidate_id,
@@ -2269,6 +2793,8 @@ class MapStorage:
                     cand.expires_at,
                     float(cand.resonance_score),
                     1 if cand.consumed else 0,
+                    owner,
+                    world_id or presence.world_id,
                 ),
             )
         return cand
@@ -2282,8 +2808,11 @@ class MapStorage:
         mark_consumed: bool = False,
     ) -> list[ProactiveCandidate]:
         now_iso = utc_now_iso()
-        clauses = ["role_id=?", "consumed=0", "(expires_at='' OR expires_at >= ?)"]
-        params: list[Any] = [role_id, now_iso]
+        presence = self.get_presence(role_id)
+        if not presence:
+            return []
+        clauses = ["role_id=?", "owner_key=?", "world_id=?", "consumed=0", "(expires_at='' OR expires_at > ?)"]
+        params: list[Any] = [role_id, self.private_owner(role_id), presence.world_id, now_iso]
         if since:
             clauses.append("occurred_at >= ?")
             params.append(since)
@@ -2541,6 +3070,16 @@ class MapStorage:
                 "created_at": float(row["created_at"] or 0.0),
                 "expires_at": float(row["expires_at"] or 0.0),
             }
+
+    def repair_cached_duration(self, key: str, previous: float, corrected: float) -> bool:
+        """Repair only the matching legacy route. Preserve its original expiry."""
+        with self._cache_lock:
+            result = self._cache_conn.execute(
+                "UPDATE route_cache SET duration_min=? WHERE cache_key=? AND source='brouter' "
+                "AND duration_min=? AND expires_at>?",
+                (corrected, key, previous, time.time()),
+            )
+            return bool(result.rowcount)
 
     def put_cached_route(
         self,
@@ -2806,13 +3345,15 @@ class MapStorage:
             "updated_at": updated,
             "completed_at": completed,
         }
+        owner = self._require_owner(rec["role_id"])
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
                 INSERT INTO art_jobs (
+                    owner_key,
                     job_id, kind, status, role_id, world_id, place_id, space_id, target,
                     message, result_json, error, created_at, updated_at, completed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_id) DO UPDATE SET
                     status=excluded.status,
                     message=excluded.message,
@@ -2820,8 +3361,11 @@ class MapStorage:
                     error=excluded.error,
                     updated_at=excluded.updated_at,
                     completed_at=excluded.completed_at
+                WHERE art_jobs.owner_key=excluded.owner_key AND art_jobs.role_id=excluded.role_id
+                  AND art_jobs.world_id=excluded.world_id AND art_jobs.place_id=excluded.place_id
                 """,
                 (
+                    owner,
                     rec["job_id"],
                     rec["kind"],
                     rec["status"],
@@ -2838,24 +3382,29 @@ class MapStorage:
                     rec["completed_at"],
                 ),
             )
+            if not cur.rowcount:
+                raise ValueError("当前窗口无权修改该任务。")
             # Prune oldest completed/failed jobs beyond 40 rows to keep SQLite crisp
             self._conn.execute(
                 """
                 DELETE FROM art_jobs
-                WHERE status IN ('completed', 'failed')
+                WHERE owner_key=? AND role_id=? AND status IN ('completed', 'failed')
                   AND job_id NOT IN (
-                      SELECT job_id FROM art_jobs
+                      SELECT job_id FROM art_jobs WHERE owner_key=? AND role_id=?
                       ORDER BY updated_at DESC
                       LIMIT 40
                   )
-                """
+                """, (owner, effective_role, owner, effective_role),
             )
         return rec
 
-    def get_art_job(self, job_id: str) -> dict[str, Any] | None:
+    def get_art_job(self, job_id: str, *, role_id: str | None = None) -> dict[str, Any] | None:
+        clauses, params = self._private_rows(role_id)
+        clauses.append("job_id=?")
+        params.append(str(job_id or ""))
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM art_jobs WHERE job_id=?", (str(job_id or ""),)
+                f"SELECT * FROM art_jobs WHERE {' AND '.join(clauses)}", params
             ).fetchone()
         return self._row_to_art_job(row) if row else None
 
@@ -2867,8 +3416,7 @@ class MapStorage:
         statuses: tuple[str, ...] | None = None,
         role_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        clauses: list[str] = []
-        params: list[Any] = []
+        clauses, params = self._private_rows(role_id)
         if world_id:
             clauses.append("world_id=?")
             params.append(world_id)
@@ -2876,9 +3424,6 @@ class MapStorage:
             placeholders = ",".join("?" for _ in statuses)
             clauses.append(f"status IN ({placeholders})")
             params.extend(statuses)
-        if role_id is not None:
-            clauses.append("role_id IN ('', ?)")
-            params.append(_clean_role(role_id))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM art_jobs {where} ORDER BY updated_at DESC LIMIT ?"
         params.append(max(1, min(50, int(limit))))
@@ -2892,6 +3437,7 @@ class MapStorage:
         keys = row.keys()
         art_key = str(row["art_key"] or "") if "art_key" in keys else ""
         return {
+            "capture": _loads(row["capture_json"], {}),
             "entry_id": row["entry_id"],
             "role_id": str(row["role_id"] or "") if "role_id" in keys else "",
             "world_id": row["world_id"],
@@ -2921,6 +3467,7 @@ class MapStorage:
         An existing entry's owner role is never rewritten on update.
         """
         rec = {
+            "capture": clean_photo_metadata(entry["capture"]) if isinstance(entry.get("capture"), dict) else {},
             "entry_id": str(entry.get("entry_id") or "").strip(),
             "role_id": _clean_role(role_id if role_id is not None else entry.get("role_id")),
             "world_id": str(entry.get("world_id") or "").strip(),
@@ -2938,16 +3485,17 @@ class MapStorage:
             "created_at": str(entry.get("created_at") or utc_now_iso()),
         }
         if not rec["entry_id"]:
-            from .world_models import new_id
             rec["entry_id"] = new_id("alb")
+        owner = self._require_owner(rec["role_id"])
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
                 INSERT INTO travel_album (
+                    owner_key,
                     entry_id, world_id, place_id, place_name, city, room_name,
                     image_url, cache_key, art_key, caption, weather_label, mood_label,
-                    mood_summary, created_at, role_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    mood_summary, created_at, role_id, legacy_commute, capture_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(entry_id) DO UPDATE SET
                     place_name=excluded.place_name,
                     city=excluded.city,
@@ -2959,8 +3507,11 @@ class MapStorage:
                     weather_label=excluded.weather_label,
                     mood_label=excluded.mood_label,
                     mood_summary=excluded.mood_summary
+                WHERE travel_album.owner_key=excluded.owner_key AND travel_album.role_id=excluded.role_id
+                  AND travel_album.world_id=excluded.world_id AND travel_album.place_id=excluded.place_id
                 """,
                 (
+                    owner,
                     rec["entry_id"],
                     rec["world_id"],
                     rec["place_id"],
@@ -2976,63 +3527,72 @@ class MapStorage:
                     rec["mood_summary"],
                     rec["created_at"],
                     rec["role_id"],
+                    int(entry.get("legacy_commute") is True),
+                    json.dumps(rec["capture"], ensure_ascii=False),
                 ),
             )
+            if not cur.rowcount:
+                raise ValueError("该相册记录不属于当前窗口或地点。")
         return rec
 
     def get_travel_album_entry(self, entry_id: str, *, role_id: str | None = None) -> dict[str, Any] | None:
-        sql = "SELECT * FROM travel_album WHERE entry_id=?"
-        params: list[Any] = [str(entry_id or "").strip()]
-        if role_id is not None:
-            sql += " AND role_id IN ('', ?)"
-            params.append(_clean_role(role_id))
+        clauses, params = self._private_rows(role_id)
+        clauses.append("entry_id=?")
+        params.append(str(entry_id or "").strip())
+        sql = f"SELECT * FROM travel_album WHERE {' AND '.join(clauses)}"
         with self._lock:
             row = self._conn.execute(sql, params).fetchone()
         return self._row_to_travel_album(row) if row else None
 
     def list_travel_album(
-        self,
-        *,
-        world_id: str | None = None,
-        place_id: str | None = None,
-        limit: int = 60,
-        offset: int = 0,
-        role_id: str | None = None,
+        self, *, world_id: str | None = None, place_id: str | None = None,
+        limit: int = 60, offset: int = 0, role_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        """List Travel Journal Album entries sorted newest-first.
+        entries, total, _ = self.album_page(
+            world_id=world_id, place_id=place_id, limit=limit, offset=offset, role_id=role_id,
+        )
+        return entries, total
 
-        ``role_id=None`` -> legacy (all rows). A value -> that role's rows plus legacy ``''`` rows.
-        """
+    def album_page(
+        self, *, world_id: str | None = None, place_id: str | None = None,
+        limit: int = 60, offset: int = 0, role_id: str | None = None,
+        cursor: str = "", entry_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int, str]:
+        """Seek within the authorized album using the previous page's final record."""
         lim = max(1, min(200, int(limit)))
         off = max(0, int(offset))
-        clauses: list[str] = []
-        params: list[Any] = []
-        if role_id is not None:
-            clauses.append("role_id IN ('', ?)")
-            params.append(_clean_role(role_id))
+        if (cursor and off) or (entry_id is not None and (cursor or off)):
+            raise ValueError("请只指定一种手账定位方式。")
+        clauses, params = self._private_rows(role_id)
         if world_id:
             clauses.append("world_id=?")
-            params.append(str(world_id))
+            params.append(world_id)
         if place_id:
             clauses.append("place_id=?")
-            params.append(str(place_id))
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(place_id)
+        if entry_id is not None:
+            clauses.append("entry_id=?")
+            params.append(entry_id.strip())
+        where = " AND ".join(clauses)
         with self._lock:
-            total_row = self._conn.execute(
-                f"SELECT COUNT(*) AS cnt FROM travel_album {where_sql}",
-                params,
-            ).fetchone()
+            total = self._conn.execute(
+                f"SELECT COUNT(*) FROM travel_album WHERE {where}", params,
+            ).fetchone()[0]
+            if cursor:
+                anchor = self._conn.execute(
+                    f"SELECT created_at, rowid FROM travel_album WHERE {where} AND entry_id=?",
+                    [*params, cursor],
+                ).fetchone()
+                if not anchor:
+                    raise ValueError("手账列表已变化，请刷新后重试。")
+                where += " AND (created_at, rowid)<(?,?)"
+                params.extend(anchor)
             rows = self._conn.execute(
-                f"""
-                SELECT * FROM travel_album
-                {where_sql}
-                ORDER BY created_at DESC, rowid DESC
-                LIMIT ? OFFSET ?
-                """,
-                [*params, lim, off],
+                f"SELECT * FROM travel_album WHERE {where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
+                [*params, lim + 1, off],
             ).fetchall()
-        total = int(total_row["cnt"]) if total_row else 0
-        return [self._row_to_travel_album(r) for r in rows], total
+        next_cursor = rows[lim-1]["entry_id"] if len(rows) > lim else ""
+        return [self._row_to_travel_album(r) for r in rows[:lim]], int(total), next_cursor
 
     def delete_travel_album_entry(self, entry_id: str, *, role_id: str | None = None) -> bool:
         """Delete a Travel Journal Album entry by ID; returns True if deleted.
@@ -3042,11 +3602,10 @@ class MapStorage:
         eid = str(entry_id or "").strip()
         if not eid:
             return False
-        sql = "DELETE FROM travel_album WHERE entry_id=?"
-        params: list[Any] = [eid]
-        if role_id is not None:
-            sql += " AND role_id IN ('', ?)"
-            params.append(_clean_role(role_id))
+        clauses, params = self._private_rows(role_id)
+        clauses.append("entry_id=?")
+        params.append(eid)
+        sql = f"DELETE FROM travel_album WHERE {' AND '.join(clauses)}"
         with self._lock:
             cur = self._conn.execute(sql, params)
             return cur.rowcount > 0
@@ -3056,214 +3615,107 @@ class MapStorage:
     def _day_key_from_ts(ts: float) -> str:
         return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%d")
 
-    def get_scene_auto_art_status(
-        self,
-        role_id: str,
-        *,
-        cooldown_minutes: int = 30,
-        daily_limit: int = 8,
-        now_ts: float | None = None,
+    def photo_budget_status(
+        self, kind: str, role_id: str, *, cooldown_minutes: int, daily_limit: int, now_ts: float | None = None,
     ) -> dict[str, Any]:
-        """Read current cooldown & daily cap status for opt-in auto scene art."""
+        """Combine immutable legacy totals with individually identifiable dispatches."""
         rid = str(role_id or "companion").strip() or "companion"
         now = float(now_ts if now_ts is not None else time.time())
-        day_key = self._day_key_from_ts(now)
-        cap = max(1, min(50, int(daily_limit)))
-        cooldown_sec = max(5, min(720, int(cooldown_minutes))) * 60
+        day = self._day_key_from_ts(now)
+        owner = self.private_owner(rid)
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM scene_auto_art_state WHERE role_id=?",
-                (rid,),
-            ).fetchone()
-        if row is None:
-            return {
-                "role_id": rid,
-                "day_key": day_key,
-                "daily_count": 0,
-                "daily_limit": cap,
-                "remaining_today": cap,
-                "last_triggered_ts": 0.0,
-                "cooldown_seconds": cooldown_sec,
-                "cooldown_remaining_seconds": 0,
-                "last_signature": "",
-            }
-        stored_day = str(row["day_key"] or "")
-        used_today = int(row["daily_count"]) if stored_day == day_key else 0
-        last_ts = float(row["last_triggered_ts"] or 0.0)
-        elapsed = max(0.0, now - last_ts) if last_ts > 0.0 else float(cooldown_sec)
-        cd_rem = max(0, int(round(cooldown_sec - elapsed))) if last_ts > 0.0 and elapsed < cooldown_sec else 0
+            if kind == "scene":
+                row = self._conn.execute("SELECT * FROM scene_auto_art_state WHERE role_id=?", (rid,)).fetchone()
+                legacy = dict(row) if row else {}
+            else:
+                old = self.get_setting("autonomous_photo_ledger_v1", {})
+                legacy = old.get(rid) if isinstance(old, dict) else None
+                legacy = legacy if isinstance(legacy, dict) else {}
+            rows = self._conn.execute(
+                """SELECT triggered_at,day_key,signature FROM photo_reservations
+                WHERE kind=? AND owner_key=? AND role_id=? AND triggered_at>=?
+                ORDER BY triggered_at DESC""",
+                (kind, owner, rid, now - 172800),
+            ).fetchall()
+        used = int(legacy.get("daily_count") or 0) if legacy.get("day_key") == day else 0
+        used += sum(row["day_key"] == day for row in rows)
+        last = float(rows[0]["triggered_at"] if rows else legacy.get("last_triggered_ts") or 0)
+        seconds = cooldown_minutes * 60
         return {
-            "role_id": rid,
-            "day_key": day_key,
-            "daily_count": used_today,
-            "daily_limit": cap,
-            "remaining_today": max(0, cap - used_today),
-            "last_triggered_ts": last_ts,
-            "cooldown_seconds": cooldown_sec,
-            "cooldown_remaining_seconds": cd_rem,
-            "last_signature": str(row["last_signature"] or ""),
+            "role_id": rid, "day_key": day, "daily_count": used, "daily_limit": daily_limit,
+            "remaining_today": max(0, daily_limit - used), "last_triggered_ts": last,
+            "cooldown_seconds": seconds,
+            "cooldown_remaining_seconds": max(0, int(round(seconds - (now - last)))) if last else 0,
+            "last_signature": str(rows[0]["signature"] if rows else legacy.get("last_signature") or ""),
         }
 
-    def try_reserve_scene_auto_art(
-        self,
-        role_id: str,
-        *,
-        signature: str,
-        cooldown_minutes: int = 30,
-        daily_limit: int = 8,
-        now_ts: float | None = None,
+    def reserve_photo(
+        self, kind: str, role_id: str, *, cooldown_minutes: int, daily_limit: int,
+        now_ts: float | None = None, signature: str = "",
     ) -> tuple[bool, str, dict[str, Any], dict[str, Any] | None]:
-        """Atomically enforce cooldown & daily cap and reserve 1 auto-scene-art slot.
-
-        Returns ``(allowed, reason, status, prev_snapshot_for_rollback)``.
-        """
-        rid = str(role_id or "companion").strip() or "companion"
-        sig = str(signature or "").strip()[:240]
         now = float(now_ts if now_ts is not None else time.time())
-        day_key = self._day_key_from_ts(now)
-        cap = max(1, min(50, int(daily_limit)))
-        cooldown_sec = max(5, min(720, int(cooldown_minutes))) * 60
-        now_iso = utc_now_iso()
+        with self.transaction() as conn:
+            state = self.photo_budget_status(
+                kind, role_id, cooldown_minutes=cooldown_minutes, daily_limit=daily_limit, now_ts=now,
+            )
+            rid = state["role_id"]
+            owner = self.private_owner(rid)
+            if not owner:
+                return False, "authorization_changed", state, None
+            if not state["remaining_today"]:
+                return False, "daily_limit_reached", state, None
+            if state["last_triggered_ts"] and now - state["last_triggered_ts"] < state["cooldown_seconds"]:
+                return False, "cooldown_active", state, None
+            token = uuid.uuid4().hex
+            conn.execute(
+                """INSERT INTO photo_reservations(
+                  reservation_id,kind,owner_key,role_id,day_key,triggered_at,signature
+                ) VALUES(?,?,?,?,?,?,?)""",
+                (token, kind, owner, rid, state["day_key"], now, signature[:240]),
+            )
+            conn.execute(
+                "DELETE FROM photo_reservations WHERE kind=? AND owner_key=? AND role_id=? AND triggered_at<?",
+                (kind, owner, rid, now - 172800),
+            )
+            state.update(
+                daily_count=state["daily_count"] + 1, remaining_today=state["remaining_today"] - 1,
+                last_triggered_ts=now, cooldown_remaining_seconds=state["cooldown_seconds"],
+                last_signature=signature[:240],
+            )
+            return True, "reserved", state, {"reservation_id": token}
 
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                row = self._conn.execute(
-                    "SELECT * FROM scene_auto_art_state WHERE role_id=?",
-                    (rid,),
-                ).fetchone()
-                prev_snapshot: dict[str, Any] | None = (
-                    {
-                        "role_id": row["role_id"],
-                        "day_key": row["day_key"],
-                        "daily_count": int(row["daily_count"]),
-                        "last_triggered_ts": float(row["last_triggered_ts"]),
-                        "last_signature": str(row["last_signature"] or ""),
-                        "updated_at": str(row["updated_at"] or now_iso),
-                    }
-                    if row is not None
-                    else None
-                )
-                stored_day = str(row["day_key"] or "") if row is not None else ""
-                used_today = int(row["daily_count"]) if (row is not None and stored_day == day_key) else 0
-                last_ts = float(row["last_triggered_ts"] or 0.0) if row is not None else 0.0
-                last_sig = str(row["last_signature"] or "") if row is not None else ""
-
-                elapsed = (now - last_ts) if last_ts > 0.0 else float(cooldown_sec)
-                cd_rem = max(0, int(round(cooldown_sec - elapsed))) if (last_ts > 0.0 and elapsed < cooldown_sec) else 0
-
-                if used_today >= cap:
-                    self._conn.execute("ROLLBACK;")
-                    return (
-                        False,
-                        "daily_limit_reached",
-                        {
-                            "role_id": rid,
-                            "day_key": day_key,
-                            "daily_count": used_today,
-                            "daily_limit": cap,
-                            "remaining_today": 0,
-                            "last_triggered_ts": last_ts,
-                            "cooldown_seconds": cooldown_sec,
-                            "cooldown_remaining_seconds": cd_rem,
-                            "last_signature": last_sig,
-                        },
-                        None,
-                    )
-
-                if last_ts > 0.0 and elapsed < cooldown_sec:
-                    self._conn.execute("ROLLBACK;")
-                    return (
-                        False,
-                        "cooldown_active",
-                        {
-                            "role_id": rid,
-                            "day_key": day_key,
-                            "daily_count": used_today,
-                            "daily_limit": cap,
-                            "remaining_today": max(0, cap - used_today),
-                            "last_triggered_ts": last_ts,
-                            "cooldown_seconds": cooldown_sec,
-                            "cooldown_remaining_seconds": cd_rem,
-                            "last_signature": last_sig,
-                        },
-                        None,
-                    )
-
-                new_count = used_today + 1
-                self._conn.execute(
-                    """
-                    INSERT INTO scene_auto_art_state (
-                        role_id, day_key, daily_count, last_triggered_ts, last_signature, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(role_id) DO UPDATE SET
-                        day_key=excluded.day_key,
-                        daily_count=excluded.daily_count,
-                        last_triggered_ts=excluded.last_triggered_ts,
-                        last_signature=excluded.last_signature,
-                        updated_at=excluded.updated_at
-                    """,
-                    (rid, day_key, new_count, now, sig, now_iso),
-                )
-                self._conn.execute("COMMIT;")
-                return (
-                    True,
-                    "reserved",
-                    {
-                        "role_id": rid,
-                        "day_key": day_key,
-                        "daily_count": new_count,
-                        "daily_limit": cap,
-                        "remaining_today": max(0, cap - new_count),
-                        "last_triggered_ts": now,
-                        "cooldown_seconds": cooldown_sec,
-                        "cooldown_remaining_seconds": cooldown_sec,
-                        "last_signature": sig,
-                    },
-                    prev_snapshot,
-                )
-            except Exception:
-                self._conn.execute("ROLLBACK;")
-                raise
-
-    def rollback_scene_auto_art_reservation(
-        self,
-        role_id: str,
-        prev_snapshot: dict[str, Any] | None,
+    def settle_photo(
+        self, kind: str, role_id: str, reservation: dict[str, Any] | None, *, submitted: bool,
     ) -> None:
-        """Restore prior auto-scene-art state if a reserved job never actually ran."""
-        rid = str(role_id or "companion").strip() or "companion"
+        token = (reservation or {}).get("reservation_id")
+        if not token:
+            return
+        sql = "UPDATE photo_reservations SET confirmed=1" if submitted else "DELETE FROM photo_reservations"
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                if prev_snapshot is None:
-                    self._conn.execute("DELETE FROM scene_auto_art_state WHERE role_id=?", (rid,))
-                else:
-                    self._conn.execute(
-                        """
-                        INSERT INTO scene_auto_art_state (
-                            role_id, day_key, daily_count, last_triggered_ts, last_signature, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(role_id) DO UPDATE SET
-                            day_key=excluded.day_key,
-                            daily_count=excluded.daily_count,
-                            last_triggered_ts=excluded.last_triggered_ts,
-                            last_signature=excluded.last_signature,
-                            updated_at=excluded.updated_at
-                        """,
-                        (
-                            rid,
-                            str(prev_snapshot.get("day_key") or ""),
-                            int(prev_snapshot.get("daily_count") or 0),
-                            float(prev_snapshot.get("last_triggered_ts") or 0.0),
-                            str(prev_snapshot.get("last_signature") or ""),
-                            str(prev_snapshot.get("updated_at") or utc_now_iso()),
-                        ),
-                    )
-                self._conn.execute("COMMIT;")
-            except Exception:
-                self._conn.execute("ROLLBACK;")
-                raise
+            self._conn.execute(
+                sql + " WHERE reservation_id=? AND kind=? AND role_id=? AND confirmed=0",
+                (token, kind, str(role_id or "companion").strip() or "companion"),
+            )
+
+    def get_scene_auto_art_status(
+        self, role_id: str, *, cooldown_minutes: int = 30, daily_limit: int = 8, now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        return self.photo_budget_status(
+            "scene", role_id, cooldown_minutes=max(5, min(720, int(cooldown_minutes))),
+            daily_limit=max(1, min(50, int(daily_limit))), now_ts=now_ts,
+        )
+
+    def try_reserve_scene_auto_art(
+        self, role_id: str, *, signature: str, cooldown_minutes: int = 30,
+        daily_limit: int = 8, now_ts: float | None = None,
+    ) -> tuple[bool, str, dict[str, Any], dict[str, Any] | None]:
+        return self.reserve_photo(
+            "scene", role_id, signature=signature, cooldown_minutes=max(5, min(720, int(cooldown_minutes))),
+            daily_limit=max(1, min(50, int(daily_limit))), now_ts=now_ts,
+        )
+
+    def rollback_scene_auto_art_reservation(self, role_id: str, prev_snapshot: dict[str, Any] | None) -> None:
+        self.settle_photo("scene", role_id, prev_snapshot, submitted=False)
 
     # ---------------------------------------------------- Autonomous Itinerary Legs
     @staticmethod
@@ -3283,13 +3735,15 @@ class MapStorage:
             "dwell_minutes": int(row["dwell_minutes"] or 45),
             "status": str(row["status"] or "planned"),
             "source": str(row["source"] or "autonomous_daily"),
+            "activity_ends_at": row["activity_ends_at"],
+            "arrived_at": row["arrived_at"],
             "created_at": str(row["created_at"] or ""),
             "updated_at": str(row["updated_at"] or ""),
         }
 
     def upsert_itinerary_leg(self, leg: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
-        leg_id = str(leg.get("id") or f"leg_{int(time.time() * 1000)}").strip()
+        leg_id = str(leg.get("id") or new_id("leg")).strip()
         valid_statuses = ("planned", "departed", "arrived", "completed", "skipped", "cancelled")
         raw_status = str(leg.get("status") or "planned").strip().lower()
         status = raw_status if raw_status in valid_statuses else "planned"
@@ -3308,20 +3762,24 @@ class MapStorage:
             "transit_mode": str(leg.get("transit_mode") or "walk").strip().lower() or "walk",
             "planned_depart_at": str(leg.get("planned_depart_at") or now).strip(),
             "planned_arrive_at": str(leg.get("planned_arrive_at") or "").strip(),
-            "dwell_minutes": max(5, min(720, int(leg.get("dwell_minutes") or 45))),
+            "dwell_minutes": max(1, min(1440, int(leg.get("dwell_minutes") or 45))),
             "status": status,
             "source": source,
+            "activity_ends_at": str(leg.get("activity_ends_at") or ""),
+            "arrived_at": str(leg.get("arrived_at") or ""),
             "created_at": str(leg.get("created_at") or now).strip(),
             "updated_at": now,
         }
         with self._lock:
-            self._conn.execute(
+            owner = self._require_owner(rec["role_id"])
+            cursor = self._conn.execute(
                 """
                 INSERT INTO itinerary_legs (
                     id, world_id, role_id, seq, place_id, room_id, title, detail,
                     transit_mode, planned_depart_at, planned_arrive_at, dwell_minutes,
-                    status, source, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, source, created_at, updated_at, owner_key, calendar_date,
+                    calendar_timezone, source_event, activity_ends_at, arrived_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     seq=excluded.seq,
                     place_id=excluded.place_id,
@@ -3334,7 +3792,14 @@ class MapStorage:
                     dwell_minutes=excluded.dwell_minutes,
                     status=excluded.status,
                     source=excluded.source,
-                    updated_at=excluded.updated_at
+                    updated_at=excluded.updated_at,
+                    calendar_date=excluded.calendar_date,
+                    calendar_timezone=excluded.calendar_timezone,
+                    source_event=excluded.source_event,
+                    activity_ends_at=excluded.activity_ends_at,
+                    arrived_at=excluded.arrived_at
+                WHERE itinerary_legs.world_id=excluded.world_id AND itinerary_legs.role_id=excluded.role_id
+                  AND itinerary_legs.owner_key=excluded.owner_key AND itinerary_legs.source=excluded.source
                 """,
                 (
                     rec["id"],
@@ -3352,136 +3817,67 @@ class MapStorage:
                     rec["status"],
                     rec["source"],
                     rec["created_at"],
-                    rec["updated_at"],
+                    rec["updated_at"], owner, str(leg.get("calendar_date") or ""),
+                    str(leg.get("calendar_timezone") or ""), str(leg.get("source_event") or ""),
+                    rec["activity_ends_at"], rec["arrived_at"],
                 ),
             )
+            if not cursor.rowcount:
+                raise ValueError("行程编号已被其他目标占用。")
         return rec
 
     def replace_planned_itinerary_legs(
-        self,
-        world_id: str,
-        role_id: str,
-        legs: list[dict[str, Any]],
-        *,
-        source: str | None = None,
+        self, world_id: str, role_id: str, legs: list[dict[str, Any]], *,
+        source: str | None = None, since_iso: str = "", until_iso: str = "",
     ) -> list[dict[str, Any]]:
-        now = utc_now_iso()
-        wid = str(world_id or "").strip()
-        rid = str(role_id or "companion").strip() or "companion"
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                if source:
-                    self._conn.execute(
-                        """
-                        UPDATE itinerary_legs
-                        SET status='cancelled', updated_at=?
-                        WHERE world_id=? AND role_id=? AND status='planned' AND source=?
-                        """,
-                        (now, wid, rid, str(source).strip().lower()),
-                    )
-                else:
-                    self._conn.execute(
-                        """
-                        UPDATE itinerary_legs
-                        SET status='cancelled', updated_at=?
-                        WHERE world_id=? AND role_id=? AND status='planned'
-                        """,
-                        (now, wid, rid),
-                    )
-                saved: list[dict[str, Any]] = []
-                for idx, item in enumerate(legs):
-                    payload = {
-                        **dict(item),
-                        "world_id": wid,
-                        "role_id": rid,
-                        "seq": int(item.get("seq", idx + 1)),
-                        "status": str(item.get("status") or "planned"),
-                    }
-                    saved.append(self.upsert_itinerary_leg(payload))
-                self._conn.execute("COMMIT;")
-                return saved
-            except Exception:
-                self._conn.execute("ROLLBACK;")
-                raise
+        """Replace only the submitted sources and date range in the current window."""
+        sources = {source} if source else {item.get("source") or "autonomous_daily" for item in legs}
+        with self.transaction() as conn:
+            owner = self._require_owner(role_id)
+            for origin in sources:
+                conn.execute(
+                    """UPDATE itinerary_legs SET status='cancelled', updated_at=?
+                    WHERE world_id=? AND role_id=? AND owner_key=? AND status='planned' AND source=?
+                      AND (?='' OR planned_depart_at>=?) AND (?='' OR planned_depart_at<?)""",
+                    (utc_now_iso(), world_id, role_id, owner, origin, since_iso, since_iso, until_iso, until_iso),
+                )
+            return [self.upsert_itinerary_leg({
+                **item, "world_id": world_id, "role_id": role_id, "seq": item.get("seq", idx),
+                "source": source or item.get("source") or "autonomous_daily",
+            }) for idx, item in enumerate(legs, 1)]
 
     def list_itinerary_legs(
-        self,
-        world_id: str,
-        role_id: str,
-        *,
-        statuses: list[str] | tuple[str, ...] | None = None,
-        limit: int = 30,
-        since_iso: str | None = None,
+        self, world_id: str, role_id: str, *, statuses: list[str] | tuple[str, ...] | None = None,
+        limit: int = 30, since_iso: str | None = None, until_iso: str | None = None,
     ) -> list[dict[str, Any]]:
-        wid = str(world_id or "").strip()
-        rid = str(role_id or "companion").strip() or "companion"
-        lim = max(1, min(200, int(limit)))
-        since = str(since_iso or "").strip()
+        where = ["world_id=?", "role_id=?", "owner_key=?"]
+        params: list[Any] = [world_id, role_id, self.private_owner(role_id)]
+        if statuses:
+            where.append("status IN (" + ",".join("?" for _ in statuses) + ")")
+            params.extend(statuses)
+        else:
+            where.append("status<>'cancelled'")
+        if since_iso:
+            where.append("(planned_depart_at>=? OR (status IN ('departed','arrived') AND "
+                         "(status='departed' OR MAX(activity_ends_at,planned_arrive_at)>?)))")
+            params.extend((since_iso, since_iso))
+        if until_iso:
+            where.append("planned_depart_at<?")
+            params.append(until_iso)
+        order = "planned_depart_at,seq,id"
+        if not statuses:
+            order = (
+                "CASE WHEN status IN ('departed','arrived','planned') THEN 0 ELSE 1 END,"
+                "CASE WHEN status IN ('departed','arrived','planned') THEN planned_depart_at END,"
+                "planned_depart_at DESC,seq,id"
+            )
         with self._lock:
-            if statuses:
-                clean_st = [str(s).strip().lower() for s in statuses if str(s).strip()]
-                placeholders = ",".join("?" for _ in clean_st)
-                if since:
-                    rows = self._conn.execute(
-                        f"""
-                        SELECT * FROM itinerary_legs
-                        WHERE world_id=? AND role_id=? AND status IN ({placeholders})
-                          AND (planned_depart_at >= ? OR planned_arrive_at >= ?)
-                        ORDER BY planned_depart_at ASC, seq ASC
-                        LIMIT ?
-                        """,
-                        (wid, rid, *clean_st, since, since, lim),
-                    ).fetchall()
-                else:
-                    rows = self._conn.execute(
-                        f"""
-                        SELECT * FROM itinerary_legs
-                        WHERE world_id=? AND role_id=? AND status IN ({placeholders})
-                        ORDER BY planned_depart_at ASC, seq ASC
-                        LIMIT ?
-                        """,
-                        (wid, rid, *clean_st, lim),
-                    ).fetchall()
-            elif since:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM (
-                        SELECT * FROM itinerary_legs
-                        WHERE world_id=? AND role_id=? AND status != 'cancelled'
-                          AND (
-                              status IN ('departed', 'arrived', 'planned')
-                              OR planned_depart_at >= ?
-                              OR planned_arrive_at >= ?
-                          )
-                        ORDER BY
-                            CASE WHEN status IN ('departed', 'arrived', 'planned') THEN 0 ELSE 1 END ASC,
-                            planned_depart_at ASC,
-                            seq ASC
-                        LIMIT ?
-                    )
-                    ORDER BY planned_depart_at ASC, seq ASC
-                    """,
-                    (wid, rid, since, since, lim),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM (
-                        SELECT * FROM itinerary_legs
-                        WHERE world_id=? AND role_id=? AND status != 'cancelled'
-                        ORDER BY
-                            CASE WHEN status IN ('departed', 'arrived', 'planned') THEN 0 ELSE 1 END ASC,
-                            CASE WHEN status IN ('departed', 'arrived', 'planned') THEN planned_depart_at ELSE '' END ASC,
-                            planned_depart_at DESC,
-                            seq DESC
-                        LIMIT ?
-                    )
-                    ORDER BY planned_depart_at ASC, seq ASC
-                    """,
-                    (wid, rid, lim),
-                ).fetchall()
-        return [self._row_to_itinerary_leg(r) for r in rows]
+            rows = self._conn.execute(
+                f"SELECT * FROM (SELECT * FROM itinerary_legs WHERE {' AND '.join(where)} "
+                f"ORDER BY {order} LIMIT ?) ORDER BY planned_depart_at,seq,id",
+                [*params, max(1, min(200, int(limit)))],
+            ).fetchall()
+        return [self._row_to_itinerary_leg(row) for row in rows]
 
     def get_itinerary_leg(self, leg_id: str) -> dict[str, Any] | None:
         lid = str(leg_id or "").strip()
@@ -3489,7 +3885,9 @@ class MapStorage:
             return None
         with self._lock:
             row = self._conn.execute("SELECT * FROM itinerary_legs WHERE id=?", (lid,)).fetchone()
-        return self._row_to_itinerary_leg(row) if row is not None else None
+        if row is None or row["owner_key"] != self.private_owner(row["role_id"]):
+            return None
+        return self._row_to_itinerary_leg(row)
 
     def update_itinerary_leg_status(
         self,
@@ -3497,6 +3895,7 @@ class MapStorage:
         status: str,
         *,
         extra_fields: dict[str, Any] | None = None,
+        expected: str = "",
     ) -> dict[str, Any] | None:
         lid = str(leg_id or "").strip()
         if not lid:
@@ -3507,18 +3906,58 @@ class MapStorage:
             return None
         now = utc_now_iso()
         extra = dict(extra_fields or {})
-        allowed_extra = {"planned_arrive_at", "room_id", "title", "detail", "transit_mode", "dwell_minutes"}
+        allowed_extra = {"arrived_at", "planned_arrive_at", "room_id", "title", "detail", "transit_mode", "dwell_minutes"}
+        if st == "arrived":
+            extra.setdefault("arrived_at", now)
         sets = ["status=?", "updated_at=?"]
         vals: list[Any] = [st, now]
         for k, v in extra.items():
             if k in allowed_extra and v is not None:
                 sets.append(f"{k}=?")
                 vals.append(v)
-        vals.append(lid)
+        with self.transaction() as conn:
+            current = self.get_itinerary_leg(lid)
+            if not current or (expected and current["status"] != expected):
+                return None
+            if current["status"] in ("cancelled", "skipped", "completed") and current["status"] != st:
+                return None
+            conn.execute(f"UPDATE itinerary_legs SET {', '.join(sets)} WHERE id=?", [*vals, lid])
+            return self.get_itinerary_leg(lid)
+
+    def daily_plan_state(self, key: tuple[str, ...]) -> tuple[str, float]:
         with self._lock:
-            self._conn.execute(f"UPDATE itinerary_legs SET {', '.join(sets)} WHERE id=?", vals)
-            row = self._conn.execute("SELECT * FROM itinerary_legs WHERE id=?", (lid,)).fetchone()
-        return self._row_to_itinerary_leg(row) if row is not None else None
+            row = self._conn.execute(
+                "SELECT plan_revision,retry_after FROM daily_plans "
+                "WHERE owner_key=? AND role_id=? AND world_id=? AND local_day=? AND zone=?", key,
+            ).fetchone()
+        return (row["plan_revision"], row["retry_after"]) if row else ("", 0.0)
+
+    def save_daily_plan_state(self, key: tuple[str, ...], *, revision: str = "", retry_after: float = 0.0) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO daily_plans(owner_key,role_id,world_id,local_day,zone,plan_revision,retry_after)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner_key,role_id,world_id,local_day,zone) DO UPDATE SET
+                plan_revision=CASE WHEN excluded.plan_revision<>'' THEN excluded.plan_revision ELSE plan_revision END,
+                retry_after=excluded.retry_after""", (*key, revision, retry_after),
+            )
+
+    def itinerary_revision(self, world_id: str, role_id: str) -> tuple[str, int]:
+        """A cancellation claim describes the entire active plan, including rows outside the first page."""
+        import hashlib
+
+        digest = hashlib.sha256()
+        owner = self.private_owner(role_id)
+        digest.update(json.dumps((world_id, role_id, owner)).encode())
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM itinerary_legs WHERE world_id=? AND role_id=?
+                AND owner_key=? AND status IN ('planned','departed') ORDER BY id""", (world_id, role_id, owner),
+            )
+            count = 0
+            for row in rows:
+                digest.update(json.dumps(dict(row), sort_keys=True, separators=(",", ":")).encode())
+                count += 1
+        return digest.hexdigest()[:24], count
 
     def cancel_itinerary_legs(
         self,
@@ -3537,18 +3976,18 @@ class MapStorage:
                     """
                     UPDATE itinerary_legs
                     SET status='cancelled', updated_at=?
-                    WHERE id=? AND world_id=? AND role_id=? AND status IN ('planned', 'departed')
+                    WHERE id=? AND world_id=? AND role_id=? AND owner_key=? AND status IN ('planned', 'departed')
                     """,
-                    (now, lid, wid, rid),
+                    (now, lid, wid, rid, self.private_owner(rid)),
                 )
             else:
                 cur = self._conn.execute(
                     """
                     UPDATE itinerary_legs
                     SET status='cancelled', updated_at=?
-                    WHERE world_id=? AND role_id=? AND status IN ('planned', 'departed')
+                    WHERE world_id=? AND role_id=? AND owner_key=? AND status IN ('planned', 'departed')
                     """,
-                    (now, wid, rid),
+                    (now, wid, rid, self.private_owner(rid)),
                 )
             return int(cur.rowcount or 0)
 
@@ -3556,6 +3995,7 @@ class MapStorage:
         self,
         world_id: str,
         role_id: str,
+        *, since_iso: str = "", until_iso: str = "",
     ) -> int:
         """Cancel unfinished ``autonomous_daily`` legs when an authoritative host schedule arrives."""
         now = utc_now_iso()
@@ -3567,14 +4007,42 @@ class MapStorage:
                 UPDATE itinerary_legs
                 SET status='cancelled', updated_at=?
                 WHERE world_id=? AND role_id=?
-                  AND source='autonomous_daily'
-                  AND status IN ('planned', 'departed', 'arrived')
+                  AND source='autonomous_daily' AND owner_key=? AND status='planned'
+                  AND (?='' OR planned_depart_at>=?) AND (?='' OR planned_depart_at<?)
                 """,
-                (now, wid, rid),
+                (now, wid, rid, self.private_owner(rid), since_iso, since_iso, until_iso, until_iso),
             )
             return int(cur.rowcount or 0)
 
     # ------------------------------------------ Indoor Timeline & Proposals (v2.8 / v3.0)
+    def indoor_request(
+        self, role_id: str, request_id: str, intent: str, *, committed: IndoorSpace | None = None,
+    ) -> dict[str, Any] | None:
+        """Reserve no space until commit. Reuse a completed response only for the same intent."""
+        if not request_id:
+            return None
+        if len(request_id) > 128:
+            raise ValueError("请求编号无效。")
+        owner = self._require_owner(role_id)
+        with self._lock:
+            if committed is not None:
+                self._conn.execute(
+                    """INSERT INTO indoor_request_receipts
+                    (owner_key,role_id,request_id,intent,world_id,space_id,layout_rev)
+                    VALUES(?,?,?,?,?,?,?)""",
+                    (owner, role_id, request_id, intent, committed.world_id, committed.space_id, committed.layout_rev),
+                )
+                return None
+            row = self._conn.execute(
+                """SELECT * FROM indoor_request_receipts WHERE owner_key=? AND role_id=? AND request_id=?""",
+                (owner, role_id, request_id),
+            ).fetchone()
+        if not row:
+            return None
+        if row["intent"] != intent:
+            raise ValueError("同一请求编号已经用于其他操作，请重新确认。")
+        return {"world_id": row["world_id"], "space_id": row["space_id"], "layout_rev": row["layout_rev"]}
+
     def save_indoor_revision(
         self,
         *,
@@ -3593,6 +4061,15 @@ class MapStorage:
         snap_json = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
         clean_thumb = normalize_revision_thumbnail_b64(thumbnail_b64)
         with self._lock:
+            existing = self.get_indoor_revision(sid, layout_rev)
+            if existing:
+                if existing["snapshot"] != snapshot:
+                    raise ValueError("同一布局版本已保存不同内容，请重新读取。")
+                if clean_thumb and not existing.get("thumbnail_b64"):
+                    self._conn.execute("UPDATE indoor_revisions SET thumbnail_b64=? WHERE rev_id=?",
+                                       (clean_thumb, existing["rev_id"]))
+                    existing["thumbnail_b64"] = clean_thumb
+                return {k: v for k, v in existing.items() if k != "snapshot"}
             cur = self._conn.execute(
                 """
                 INSERT INTO indoor_revisions (
@@ -3659,6 +4136,7 @@ class MapStorage:
             thumb_val = str(r["thumbnail_b64"] or "") if "thumbnail_b64" in r.keys() else ""
             item: dict[str, Any] = {
                 "rev_id": int(r["rev_id"]),
+                "revision_id": int(r["rev_id"]),
                 "space_id": r["space_id"],
                 "layout_rev": int(r["layout_rev"]),
                 "actor": r["actor"],
@@ -3672,18 +4150,20 @@ class MapStorage:
             out.append(item)
         return out
 
-    def get_indoor_revision(self, space_id: str, layout_rev: int) -> dict[str, Any] | None:
+    def get_indoor_revision(
+        self, space_id: str, layout_rev: int, *, revision_id: int | None = None, unique: bool = False,
+    ) -> dict[str, Any] | None:
         sid = str(space_id or "").strip()
+        sql = "SELECT * FROM indoor_revisions WHERE space_id=? AND layout_rev=?"
+        params: list[Any] = [sid, int(layout_rev)]
+        if revision_id is not None:
+            sql += " AND rev_id=?"
+            params.append(revision_id)
         with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT * FROM indoor_revisions
-                WHERE space_id=? AND layout_rev=?
-                ORDER BY rev_id DESC
-                LIMIT 1
-                """,
-                (sid, int(layout_rev)),
-            ).fetchone()
+            rows = self._conn.execute(sql + " ORDER BY rev_id DESC LIMIT 2", params).fetchall()
+        if len(rows) > 1 and unique:
+            raise ValueError("该版本存在多份历史记录，请按记录编号重新选择。")
+        row = rows[0] if rows else None
         if row is None:
             return None
         thumb_val = str(row["thumbnail_b64"] or "") if "thumbnail_b64" in row.keys() else ""
@@ -3702,19 +4182,21 @@ class MapStorage:
     def create_indoor_proposal(self, proposal: dict[str, Any]) -> dict[str, Any]:
         now = str(proposal.get("created_at") or utc_now_iso())
         pid = str(proposal.get("proposal_id") or "").strip()
+        world = self.get_world(proposal.get("world_id"))
+        if not world:
+            raise ValueError("当前世界已经变化。")
+        owner = self._require_owner(world.role_id)
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO indoor_proposals (
-                    proposal_id, space_id, place_id, world_id, room_id, base_rev,
+                    owner_key, proposal_id, space_id, place_id, world_id, room_id, base_rev,
                     actor, narration, summary, diff_summary_json, ops_json,
                     preview_json, status, created_at, decided_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(proposal_id) DO UPDATE SET
-                    status=excluded.status,
-                    decided_at=excluded.decided_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    owner,
                     pid,
                     str(proposal.get("space_id") or ""),
                     str(proposal.get("place_id") or ""),
@@ -3763,7 +4245,10 @@ class MapStorage:
                 "SELECT * FROM indoor_proposals WHERE proposal_id=?",
                 (pid,),
             ).fetchone()
-        return self._row_to_indoor_proposal(row) if row is not None else None
+        world = self.get_world(row["world_id"]) if row else None
+        if not world or not row["owner_key"] or self.private_owner(world.role_id) != row["owner_key"]:
+            return None
+        return self._row_to_indoor_proposal(row)
 
     def list_indoor_proposals(
         self,
@@ -3771,10 +4256,15 @@ class MapStorage:
         space_id: str | None = None,
         status: str | None = "pending",
         limit: int = 20,
+        role_id: str | None = None, proposal_id: str = "",
     ) -> list[dict[str, Any]]:
         lim = max(1, min(50, int(limit)))
-        where: list[str] = []
-        args: list[Any] = []
+        where: list[str] = ["owner_key=?"]
+        args: list[Any] = [self.private_owner(role_id)]
+        if proposal_id:
+            where.append("proposal_id=?")
+            args.append(proposal_id)
+            status = None
         if space_id:
             where.append("space_id=?")
             args.append(str(space_id).strip())
@@ -3796,9 +4286,12 @@ class MapStorage:
         if not pid or st not in ("pending", "approved", "rejected"):
             return None
         now = utc_now_iso()
-        with self._lock:
+        with self.transaction():
+            existing = self.get_indoor_proposal(pid)
+            if not existing or existing["status"] != "pending":
+                return existing
             self._conn.execute(
-                "UPDATE indoor_proposals SET status=?, decided_at=? WHERE proposal_id=?",
+                "UPDATE indoor_proposals SET status=?, decided_at=? WHERE proposal_id=? AND status='pending'",
                 (st, now, pid),
             )
         return self.get_indoor_proposal(pid)
@@ -3983,6 +4476,25 @@ class MapStorage:
         }
 
     # ---------------------------------------------- v3.3.0 World Snapshots
+    @staticmethod
+    def _snapshot_summary(bundle_json: str, presence_json: str) -> dict[str, Any]:
+        bundle, position = _loads(bundle_json, {}), _loads(presence_json, {})
+        if not isinstance(bundle, dict) or not isinstance(position, dict):
+            return {"damaged": True}
+        world, places, spaces = (bundle.get(key) for key in ("world", "places", "indoor_spaces"))
+        if (not isinstance(world, dict) or not isinstance(places, list) or not isinstance(spaces, list)
+                or any(not isinstance(p, dict) for p in places)
+                or any(not isinstance(s, dict) or not isinstance(s.get("rooms"), list) for s in spaces)):
+            return {"damaged": True}
+        current = position.get("current_place_id", "")
+        return {
+            "world_name": world.get("name", ""), "world_mode": world.get("mode", "real"),
+            "place_count": len(places), "indoor_space_count": len(spaces),
+            "room_count": sum(len(s["rooms"]) for s in spaces), "current_place_id": current,
+            "current_place_name": next((p.get("name", "") for p in places if p.get("place_id") == current), ""),
+            "damaged": False,
+        }
+
     def insert_world_snapshot(
         self,
         *,
@@ -4003,18 +4515,8 @@ class MapStorage:
                 """
                 INSERT INTO world_snapshots (
                     snapshot_id, role_id, world_id, slot_kind, name, note,
-                    bundle_json, presence_json, ui_theme, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(snapshot_id) DO UPDATE SET
-                    role_id=excluded.role_id,
-                    world_id=excluded.world_id,
-                    slot_kind=excluded.slot_kind,
-                    name=excluded.name,
-                    note=excluded.note,
-                    bundle_json=excluded.bundle_json,
-                    presence_json=excluded.presence_json,
-                    ui_theme=excluded.ui_theme,
-                    created_at=excluded.created_at
+                    bundle_json, presence_json, ui_theme, created_at, summary_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(snapshot_id),
@@ -4027,6 +4529,7 @@ class MapStorage:
                     str(presence_json or "{}"),
                     str(ui_theme or "muji_paper")[:48],
                     ts,
+                    json.dumps(self._snapshot_summary(bundle_json, presence_json), ensure_ascii=False),
                 ),
             )
         return {
@@ -4040,67 +4543,58 @@ class MapStorage:
             "created_at": ts,
         }
 
-    def list_world_snapshots(
-        self,
-        role_id: str | None = None,
-        *,
-        slot_kind: str | None = None,
-        limit: int = 60,
-        include_payload: bool = False,
-    ) -> list[dict[str, Any]]:
-        lim = max(1, min(120, int(limit)))
-        clauses: list[str] = []
-        params: list[Any] = []
+    def snapshot_page(
+        self, role_id: str | None = None, *, slot_kind: str | None = None,
+        limit: int = 60, cursor: str = "", include_payload: bool = False,
+    ) -> tuple[list[dict[str, Any]], int, str]:
+        limit = max(1, min(120, int(limit)))
+        clauses, params = [], []
         if role_id:
             clauses.append("role_id=?")
             params.append(str(role_id))
-        if slot_kind:
-            sk = str(slot_kind).strip()
-            if sk == "auto":
-                clauses.append("slot_kind LIKE 'auto_pre_%'")
-            else:
-                clauses.append("slot_kind=?")
-                params.append(sk)
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM world_snapshots {where} ORDER BY created_at DESC LIMIT ?"
-        params.append(lim)
+        if slot_kind == "auto":
+            clauses.append("slot_kind LIKE 'auto_pre_%'")
+        elif slot_kind:
+            clauses.append("slot_kind=?")
+            params.append(slot_kind)
+        where = " AND ".join(clauses) or "1"
+        fields = "snapshot_id,role_id,world_id,slot_kind,name,note,ui_theme,created_at,summary_json"
+        if include_payload:
+            fields += ",bundle_json,presence_json"
+        else:
+            fields += ",CASE WHEN summary_json IS NULL THEN bundle_json END AS bundle_json"
+            fields += ",CASE WHEN summary_json IS NULL THEN presence_json END AS presence_json"
         with self._lock:
-            rows = self._conn.execute(sql, tuple(params)).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            bundle = _loads(r["bundle_json"], {})
-            presence = _loads(r["presence_json"], {})
-            w_meta = bundle.get("world") if isinstance(bundle, dict) else {}
-            places = bundle.get("places") if isinstance(bundle, dict) else []
-            spaces = bundle.get("indoor_spaces") if isinstance(bundle, dict) else []
-            room_count = sum(len(s.get("rooms") or []) for s in spaces if isinstance(s, dict))
-            cur_pid = presence.get("current_place_id") if isinstance(presence, dict) else ""
-            cur_pname = next(
-                (p.get("name") for p in places if isinstance(p, dict) and p.get("place_id") == cur_pid),
-                "",
-            )
-            item: dict[str, Any] = {
-                "snapshot_id": r["snapshot_id"],
-                "role_id": r["role_id"],
-                "world_id": r["world_id"],
-                "slot_kind": r["slot_kind"],
-                "name": r["name"],
-                "note": r["note"],
-                "ui_theme": r["ui_theme"],
-                "created_at": float(r["created_at"]),
-                "world_name": (w_meta.get("name") if isinstance(w_meta, dict) else "") or r["world_id"],
-                "world_mode": (w_meta.get("mode") if isinstance(w_meta, dict) else "real") or "real",
-                "place_count": len(places) if isinstance(places, list) else 0,
-                "indoor_space_count": len(spaces) if isinstance(spaces, list) else 0,
-                "room_count": room_count,
-                "current_place_id": cur_pid or "",
-                "current_place_name": cur_pname or "",
-            }
-            if include_payload:
-                item["bundle_json"] = r["bundle_json"]
-                item["presence_json"] = r["presence_json"]
+            total = self._conn.execute(f"SELECT COUNT(*) FROM world_snapshots WHERE {where}", params).fetchone()[0]
+            if cursor:
+                anchor = self._conn.execute(
+                    f"SELECT created_at FROM world_snapshots WHERE {where} AND snapshot_id=?", (*params, cursor),
+                ).fetchone()
+                if not anchor:
+                    raise ValueError("存档列表已变更，请重新加载。")
+                where += " AND (created_at,snapshot_id)<(?,?)"
+                params.extend((anchor[0], cursor))
+            rows = self._conn.execute(
+                f"SELECT {fields} FROM world_snapshots WHERE {where} ORDER BY created_at DESC,snapshot_id DESC LIMIT ?",
+                (*params, limit + 1),
+            ).fetchall()
+        out = []
+        for row in rows[:limit]:
+            item = dict(row)
+            summary = item.pop("summary_json")
+            info = self._snapshot_summary(item["bundle_json"], item["presence_json"]) if summary is None else _loads(summary, None)
+            if not include_payload:
+                item.pop("bundle_json")
+                item.pop("presence_json")
+            item.update(info if isinstance(info, dict) else {"damaged": True})
             out.append(item)
-        return out
+        return out, int(total), out[-1]["snapshot_id"] if len(rows) > limit else ""
+
+    def list_world_snapshots(
+        self, role_id: str | None = None, *, slot_kind: str | None = None,
+        limit: int = 60, include_payload: bool = False,
+    ) -> list[dict[str, Any]]:
+        return self.snapshot_page(role_id, slot_kind=slot_kind, limit=limit, include_payload=include_payload)[0]
 
     def get_world_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
         sid = str(snapshot_id or "").strip()
@@ -4177,8 +4671,9 @@ class MapStorage:
             "name": str(row["name"] or ""),
             "city": str(row["city"] or ""),
             "region_name": str(row["region_name"] or ""),
-            "lat": float(row["lat"] or 0.0),
-            "lng": float(row["lng"] or 0.0),
+            "location_pending": not bool(row["place_id"]),
+            "lat": float(row["lat"]) if row["place_id"] else None,
+            "lng": float(row["lng"]) if row["place_id"] else None,
             "status": "visited" if str(row["status"] or "") == "visited" else "want",
             "note": str(row["note"] or ""),
             "added_by": str(row["added_by"] or "user"),
@@ -4211,7 +4706,7 @@ class MapStorage:
             "updated_at": str(pin.get("updated_at") or now),
         }
         with self.transaction():
-            self._conn.execute(
+            saved = self._conn.execute(
                 """
                 INSERT INTO wishlist_pins (
                     wishlist_id, role_id, world_id, place_id, name, city, region_name,
@@ -4231,9 +4726,12 @@ class MapStorage:
                     note=excluded.note,
                     visited_at=excluded.visited_at,
                     updated_at=excluded.updated_at
+                WHERE wishlist_pins.role_id=excluded.role_id AND wishlist_pins.world_id=excluded.world_id
                 """,
                 row_data,
             )
+            if not saved.rowcount:
+                raise ValueError("愿望已属于其他世界或角色。")
         return row_data
 
     def list_wishlist_pins(

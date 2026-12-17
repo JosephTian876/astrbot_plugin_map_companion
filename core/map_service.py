@@ -8,18 +8,24 @@ imports any AstrBot SDK module.
 from __future__ import annotations
 
 import asyncio
-import logging
+import hmac
+import json
 import re
 import threading
+import weakref
+from uuid import uuid4
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from . import diagnostics
+from .public_scope import public_event, public_presence, public_snapshot
 from .encounter_engine import EncounterEngine
 from .geo_gateway import GeoGateway
 from .spatial_renderer import VisionSnapshotCache
 from .config_defaults import (
+    standalone_data_dir,
     normalize_auto_photo_on_arrival,
     normalize_autonomous_photo_cooldown_minutes,
     normalize_autonomous_photo_daily_limit,
@@ -51,7 +57,9 @@ from .services.memory_chat import MemoryChatService
 from .services.runtime_config import RuntimeConfigService
 from .services.wishlist import WishlistService
 from .services.cocreate_service import CoCreateServiceMixin
-from .services.role_scope import ScopeKey, UserDeviceState, current_scope, has_bound_scope
+from .private_identity import record_owner
+from .journey_receipts import JourneyReceipts
+from .services.role_scope import ScopeKey, UserDeviceState, current_memory_target, current_scope, has_bound_scope
 from .services.common import (  # noqa: F401  (backward-compatible re-exports)
     ACTIVITY_CATEGORY_BADGES,
     AI_INDOOR_REMODEL_LLM_TIMEOUT_S,
@@ -80,8 +88,6 @@ from .services.common import (  # noqa: F401  (backward-compatible re-exports)
     normalize_scene_auto_cooldown,
     normalize_scene_auto_daily_limit,
 )
-
-logger = logging.getLogger(__name__)
 
 __all__ = [
     "MapCompanionService",
@@ -141,7 +147,7 @@ class MapCompanionService(
         offline_weather_only: bool = False,
     ) -> None:
         self.plugin_root = Path(plugin_root) if plugin_root else Path(__file__).resolve().parent.parent
-        self.data_dir = Path(data_dir) if data_dir else (self.plugin_root / "data")
+        self.data_dir = Path(data_dir) if data_dir else standalone_data_dir(self.plugin_root)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.assets_dir = self.plugin_root / "assets"
         self.presets_dir = self.assets_dir / "presets"
@@ -157,7 +163,7 @@ class MapCompanionService(
             try:
                 effective_proxy = validate_proxy_url(effective_proxy)
             except ValueError:
-                logger.warning("Ignoring invalid initial proxy_url configuration")
+                diagnostics.logger.warning("Ignoring invalid initial proxy_url configuration")
                 effective_proxy = ""
         merged_cfg["proxy_url"] = effective_proxy
         merged_cfg["http_proxy"] = effective_proxy
@@ -255,10 +261,10 @@ class MapCompanionService(
         )
         self.expansion_hub = ExpansionPackHub(
             data_dir=self.data_dir,
+            geocoder=self.geo_gateway.offline_geocoder,
             config=self.config,
             offline_packs=self.offline_packs,
         )
-        self._client_hardware_report: dict[str, Any] | None = None
         try:
             saved_tuning = saved_settings.get(TUNING_SETTING_KEY)
             if isinstance(saved_tuning, Mapping):
@@ -270,7 +276,7 @@ class MapCompanionService(
                     config=self.config,
                 )
         except Exception as exc:
-            logger.debug("Boot performance tuning apply skipped: %s", exc)
+            diagnostics.logger.debug("Boot performance tuning apply skipped: %s", type(exc).__name__)
         self.geo_gateway.set_offline_dem_provider(self.offline_packs.get_dem_tile)
         self.routing_engine.set_offline_route_provider(self.offline_packs.lookup_cached_route)
 
@@ -279,6 +285,11 @@ class MapCompanionService(
         self._memory_updater: Callable[..., Any] | None = None
         self._memory_deleter: Callable[..., Any] | None = None
         self._memory_querier: Callable[..., list[dict[str, Any]]] | None = None
+        self._memory_target_fn: Callable[..., Mapping[str, str] | None] | None = None
+        self._chat_operations: weakref.WeakValueDictionary[tuple[Any, ...], asyncio.Lock] = weakref.WeakValueDictionary()
+        self._daily_plan_locks = weakref.WeakValueDictionary()
+        self.storage.private_owner = self.private_owner
+        self.journey_receipts = JourneyReceipts(self)
         self._location_memory_querier: Callable[..., Any] | None = None
         self._memory_connected_fn: Callable[[], bool] = lambda: False
         self._memory_cache_invalidator: Callable[[], None] | None = None
@@ -302,6 +313,8 @@ class MapCompanionService(
         # Owner-private live state (phone GPS, trails, flight arc, trip plan, manual mood override)
         # strictly isolated per ``(user_id, role_id)`` scope — see ``core/services/role_scope.py``.
         self._user_device_states: dict[ScopeKey, UserDeviceState] = {}
+        self._device_update_lock = threading.RLock()
+        self._pending_device_io_lock = threading.Lock()
         self._last_mood_signature: dict[str, tuple[str, str]] = {}
         self._private_chat_binding_fn: Callable[[], dict[str, Any]] = lambda: {
             "bound": False,
@@ -318,11 +331,15 @@ class MapCompanionService(
         self._amap_proxy: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None
         self._amap_proxy_available_fn: Callable[[], bool] = lambda: False
         self._presence_notify_fn: Callable[..., Any] | None = None
-        self._config_persist_fn: Callable[[dict[str, Any]], None] | None = None
+        self._config_persist_fn: Callable[[dict[str, Any]], bool | None] | None = None
         self._llm_tool_sync_fn: Callable[[str, bool], Any] | None = None
-        self._last_weather_codes: dict[str, str] = {}
+        self._last_weather_codes: dict[tuple[str, str, str], tuple[str, str]] = {}
+        self._cached_host_weather_by_place: dict[tuple[Any, ...], Any] = {}
+        self._weather_observation_lock = threading.RLock()
+        self._weather_candidate_lock = threading.Lock()
         self._arrival_locks: dict[str, asyncio.Lock] = {}
         self._arrival_sync_lock = threading.RLock()
+        self._settings_lock = threading.RLock()
 
         # Real-time SSE hub, RAM-only vision cache & Zero-token Living Routine Engine
         self.sse_hub = SSEEventHub()
@@ -333,15 +350,15 @@ class MapCompanionService(
         self._ambient_soundscape: dict[tuple[str, str], dict[str, Any]] = {}
         self._pushed_room_hints: dict[str, tuple[dict[str, Any], float]] = {}
         self._pushed_mood_hints: dict[str, tuple[dict[str, Any], float]] = {}
-        self._active_cobuild_sessions: dict[tuple[str, str], float] = {}
+        self._active_cobuild_sessions: dict[tuple[str, str, str], float] = {}
         self._cottage_style_sync_fn: Callable[..., Any] | None = None
         self._room_sync_fn: Callable[..., Any] | None = None
         self._mobile_event_pusher: Callable[..., Any] | None = None
+        self._routine_semantics = None
         self._routine_prototype_router: Any | None = None
         self._routine_embed_fn: Callable[..., Any] | None = None
-        self._spatial_activities: dict[ScopeKey, dict[str, Any]] = {}
-        self._reality_care_by_scope: dict[ScopeKey, dict[str, Any]] = {}
-        self._room_sync_by_role: dict[str, dict[str, Any]] = {}
+        self._spatial_lock = threading.Lock()
+        self._spatial_activities: dict[tuple[str, str, str], dict[str, Any]] = {}
 
         # WebSocket subscribers: set of async callbacks ``(event_type, data) -> Awaitable[None]``
         self._ws_subscribers: set[Callable[[str, dict[str, Any]], Awaitable[None]]] = set()
@@ -349,23 +366,51 @@ class MapCompanionService(
         self._bg_task: asyncio.Task[Any] | None = None
         self._main_event_loop: asyncio.AbstractEventLoop | None = None
         self._stopped = False
-        self._past_visit_hints: dict[tuple[str, str, str], tuple[str, float]] = {}
+        self._past_visit_hints: dict[tuple[str, str, str, str], tuple[str, float]] = {}
 
-        # Ensure default world exists on first boot, sanitize bogus flight edges & self-heal BRouter 45km/h cache rows
+        # Preserve unknown and user-authored entries during versioned data repairs.
+        self.storage.on_world_switched = self._notify_previous_world
         self._ensure_bootstrapped_default()
         self._sanitize_bogus_flight_edges()
         try:
             healed = self.routing_engine.heal_brouter_dirty_caches(self.storage)
             if healed.get("route_cache_healed") or healed.get("edges_healed"):
-                logger.info(
+                diagnostics.logger.info(
                     "Self-healed BRouter transit durations (route_cache=%d, transit_edges=%d)",
                     healed.get("route_cache_healed", 0),
                     healed.get("edges_healed", 0),
                 )
         except Exception as exc:
-            logger.debug("Startup BRouter cache self-heal skipped: %s", exc)
+            diagnostics.logger.debug("Startup BRouter cache self-heal skipped: %s", type(exc).__name__)
 
     # ----------------------------------------------------- Lifecycle & Hooks
+    def memory_target(self, role_id: str | None = None) -> Mapping[str, str] | None:
+        """A bound host event supersedes the authorized private extension window."""
+        target = current_memory_target()
+        if target is not None or self._memory_target_fn is None:
+            return target
+        try:
+            result = self._memory_target_fn(role_id=role_id or self._primary_role_id())
+        except Exception as exc:
+            diagnostics.logger.debug("Private window unavailable: %s", type(exc).__name__)
+            return {}
+        return result if result is None or isinstance(result, Mapping) else {}
+
+    def private_owner(self, role_id: str | None = None) -> str | None:
+        role = role_id or current_scope()[1] or self._primary_role_id()
+        return record_owner(self.memory_target(role), role)
+
+    def client_scope(self, role_id: str) -> str:
+        """Opaque browser storage namespace independent of the selected world."""
+        target = self.memory_target(role_id)
+        return self._window_scope(role_id, target, record_owner(target, role_id))
+
+    def _window_scope(self, role_id, target, owner) -> str:
+        if not owner or not target or target.get("scope") == "group":
+            return ""
+        fields = [owner, role_id, target.get("authorization_version") or ""]
+        return hmac.digest(self.storage.client_scope_salt, json.dumps(fields).encode(), "sha256").hex()
+
     def attach_hooks(
         self,
         *,
@@ -373,6 +418,7 @@ class MapCompanionService(
         memory_updater: Any = _UNSET,
         memory_deleter: Any = _UNSET,
         memory_querier: Callable[..., list[dict[str, Any]]] | None = None,
+        memory_target_fn: Any = _UNSET,
         location_memory_querier: Any = _UNSET,
         memory_connected_fn: Any = _UNSET,
         memory_atlas_jump_fn: Any = _UNSET,
@@ -405,6 +451,7 @@ class MapCompanionService(
         autonomous_photo_moment_fn: Any = _UNSET,
         mobile_event_pusher: Any = _UNSET,
         prototype_router: Any = _UNSET,
+        routine_provider: Any = _UNSET,
         embed_fn: Any = _UNSET,
     ) -> None:
         if memory_recorder is not None:
@@ -415,6 +462,8 @@ class MapCompanionService(
             self._memory_deleter = memory_deleter
         if memory_querier is not None:
             self._memory_querier = memory_querier
+        if memory_target_fn is not _UNSET:
+            self._memory_target_fn = memory_target_fn
         if location_memory_querier is not _UNSET:
             self._location_memory_querier = location_memory_querier
         if memory_connected_fn is not _UNSET:
@@ -473,6 +522,12 @@ class MapCompanionService(
             self._autonomous_photo_moment_fn = autonomous_photo_moment_fn
         if mobile_event_pusher is not _UNSET:
             self._mobile_event_pusher = mobile_event_pusher
+        if routine_provider is not _UNSET:
+            from .routine_semantics import RoutineSemantics
+
+            if self._routine_semantics:
+                self._routine_semantics.close()
+            self._routine_semantics = RoutineSemantics(routine_provider) if routine_provider else None
         if prototype_router is not _UNSET:
             self._routine_prototype_router = prototype_router
         if embed_fn is not _UNSET:
@@ -495,12 +550,48 @@ class MapCompanionService(
                 amap_proxy_available_fn=avail_cb,
             )
 
-    def _resolve_routine_prototype_router(self) -> Any | None:
+    def _title_scope(self, role_id: str) -> str:
+        lookup = self._memory_target_fn
+        if not lookup or self._stopped or self.config.get("enable_companion_bridge") is not True:
+            return ""
+        try:
+            fresh = lookup(role_id=role_id)
+            if (not fresh or fresh.get("authorized") is not True or fresh.get("scope") != "private"
+                    or not all(fresh.get(k) for k in ("authorization_version", "account_id", "window_id"))
+                    or "role_context.read" not in (fresh.get("capabilities") or ())):
+                return ""
+            scope = self._window_scope(role_id, fresh, record_owner(fresh, role_id))
+            bound = current_memory_target()
+            if bound and self._window_scope(role_id, bound, record_owner(bound, role_id)) != scope:
+                return ""
+            return scope
+        except Exception as exc:
+            diagnostics.logger.debug("Routine window not available: %s", type(exc).__name__)
+            return ""
+
+    def uses_title_semantics(self) -> bool:
+        return bool(self._routine_semantics and str(
+            self.config.get("routine_title_embedding_provider") or ""
+        ).strip())
+
+    def _resolve_routine_prototype_router(self, role_id="", *, still_current=None) -> Any | None:
         """Return optional embedding prototype router for zero-lexicon routine intent routing (Fail-Open)."""
         if self._routine_prototype_router is not None:
             return self._routine_prototype_router
         if self._routine_embed_fn is None:
-            return None
+            if not role_id or not self.uses_title_semantics():
+                return None
+            from .routine_semantics import CalendarTitleRouter
+
+            scope = self._title_scope(role_id)
+            if not scope:
+                return None
+
+            def allowed():
+                return ((not still_current or still_current())
+                        and self._title_scope(role_id) == scope)
+
+            return CalendarTitleRouter(self._routine_semantics, self._main_event_loop, scope, allowed)
         try:
             from .prototype_router import (
                 ROUTINE_INTENT_PROTOTYPE_ROUTES,
@@ -513,7 +604,7 @@ class MapCompanionService(
                 self._routine_embed_fn,
             )
         except Exception as exc:
-            logger.debug("Routine prototype router unavailable; failing open: %s", exc)
+            diagnostics.logger.debug("Routine prototype router unavailable; failing open: %s", type(exc).__name__)
             return None
 
     def register_cep_scene_chat_handler(self, handler: Callable[..., Awaitable[Any]] | None) -> None:
@@ -539,7 +630,7 @@ class MapCompanionService(
         if self._cep_scene_chat_handler is not None and not force:
             if handler is self._cep_scene_chat_handler:
                 return True
-            logger.debug("Ignoring external register_scene_chat_handler while CEP v1 whisper router is active")
+            diagnostics.logger.debug("Ignoring external register_scene_chat_handler while CEP v1 whisper router is active")
             return False
         self._scene_chat_handler = handler
         return True
@@ -562,85 +653,72 @@ class MapCompanionService(
         sse_seq = int(getattr(self.sse_hub, "latest_seq", 0) or 0)
         return db_rev + sse_seq + self._state_revision
 
-    @staticmethod
-    def _sanitize_presence_for_group(presence_dict: Mapping[str, Any]) -> dict[str, Any]:
-        out = dict(presence_dict)
-        out["co_present"] = False
-        out["co_present_expires_at"] = ""
-        out["presence_mode"] = "observing"
-        if out.get("state") == "co_present":
-            out["state"] = "staying"
-        return out
+    _sanitize_presence_for_group = staticmethod(public_presence)
+    _sanitize_snapshot_for_group = staticmethod(public_snapshot)
 
     @staticmethod
-    def _sanitize_snapshot_for_group(snap_dict: Mapping[str, Any]) -> dict[str, Any]:
-        out = dict(snap_dict)
-        out["user_live_context"] = None
-        out["distance_arc"] = None
-        out["co_present"] = False
-        out["presence_mode"] = "observing"
-        if out.get("status") == "co_present":
-            out["status"] = "staying"
-        out["recent_messages"] = []
-        raw_logs = out.get("place_logs")
-        if isinstance(raw_logs, list):
-            out["place_logs"] = [
-                dict(item)
-                for item in raw_logs
-                if isinstance(item, Mapping) and item.get("visibility") != "private_pair"
-            ]
-        return out
-
-    @classmethod
     def sanitize_event_for_scope(
-        cls,
-        event_type: str,
-        data: Mapping[str, Any],
-        *,
-        scope_kind: str = "private",
+        event_type: str, data: Mapping[str, Any], *, scope_kind: str = "private",
     ) -> dict[str, Any] | None:
-        """Sanitize or drop WebSocket broadcast frames for group-scoped listeners.
-
-        Returns ``None`` if the entire event must be dropped for ``scope_kind == "group"``.
-        """
-        if (scope_kind or "private").strip().lower() != "group":
-            return dict(data) if isinstance(data, Mapping) else {}
-        if event_type in (
-            "user_device_update",
-            "wishlist_updated",
-            "cocreate_proposal_created",
-            "cocreate_proposal_decided",
-            "cocreate_scene_delta",
-            "cocreate_session_changed",
-            "cocreate_rule_fired",
-        ):
-            return None
         if not isinstance(data, Mapping):
             return None
-        if event_type == "avatar_updated" and str(data.get("target") or "").strip().lower() == "user":
-            return None
-        if event_type == "photo_pinned":
-            pin = data.get("pin") if isinstance(data.get("pin"), Mapping) else data
-            if isinstance(pin, Mapping) and pin.get("visibility") == "private_pair":
-                return None
-        if event_type == "memory_added":
-            mem = data.get("memory") if isinstance(data.get("memory"), Mapping) else data
-            if isinstance(mem, Mapping) and mem.get("visibility") == "private_pair":
-                return None
+        if str(scope_kind).strip().lower() == "private":
+            return {k: v for k, v in data.items() if k not in ("_record_owner", "_window_scope", "scope_user_id")}
+        return public_event(event_type, data)
 
-        out: dict[str, Any] = {}
-        for key, val in data.items():
-            if key in ("user_live_context", "user_home", "distance_arc", "wishlist"):
-                continue
-            if key == "reply_message" and isinstance(val, Mapping) and val.get("visibility") == "private_pair":
-                continue
-            if key == "scene_snapshot" and isinstance(val, Mapping):
-                out[key] = cls._sanitize_snapshot_for_group(val)
-            elif key == "presence" and isinstance(val, Mapping):
-                out[key] = cls._sanitize_presence_for_group(val)
-            else:
-                out[key] = val
-        return out
+    def event_filter(
+        self, *, role_id: str | None = None, world_id: str | None = None,
+    ) -> Callable[[Mapping[str, Any]], bool]:
+        """Bind an event stream to one verified owner context and one active world."""
+        primary = self._primary_role_id()
+        uid, bound_role = current_scope()
+        rid = str(role_id or bound_role or primary).strip()
+        position = self.storage.get_presence(rid)
+        wid = str(world_id or (position.world_id if position else "")).strip()
+        world = self.storage.get_world(wid) if wid else None
+        if not world or world.role_id != rid or (bound_role and bound_role != rid):
+            raise ValueError("当前角色或世界不可用，请刷新。")
+        primary_view = rid == primary and not uid and position and position.world_id == wid
+        binding = self.memory_target(rid)
+        viewer = record_owner(binding, rid)
+        window = self._window_scope(rid, binding, viewer)
+        bound_window = current_memory_target() is not None
+        lookup = self._memory_target_fn
+
+        def accepts(payload: Mapping[str, Any]) -> bool:
+            if lookup is not self._memory_target_fn:
+                return False
+            if not bound_window and lookup is not None:
+                try:
+                    fresh = lookup(role_id=rid)
+                except Exception:
+                    return False
+                if (not fresh or record_owner(fresh, rid) != viewer
+                        or self._window_scope(rid, fresh, viewer) != window):
+                    return False
+            if "_window_scope" in payload and payload["_window_scope"] != window:
+                return False
+            if "_record_owner" in payload and (not viewer or payload["_record_owner"] != viewer):
+                return False
+            owner = str(payload.get("scope_user_id") or "").strip()
+            if owner and owner != uid:
+                return False
+            roles = {str(payload.get(key)) for key in ("scope_role_id", "role_id") if payload.get(key)}
+            worlds = {str(payload["world_id"])} if payload.get("world_id") else set()
+            for key in ("scene_snapshot", "presence", "world", "pin", "memory", "proposal", "indoor_space"):
+                item = payload.get(key)
+                if isinstance(item, Mapping):
+                    if item.get("role_id"):
+                        roles.add(str(item["role_id"]))
+                    if item.get("world_id"):
+                        worlds.add(str(item["world_id"]))
+            if (roles and roles != {rid}) or (worlds and worlds != {wid}):
+                return False
+            if uid and not owner:
+                return False
+            return bool(worlds or (roles and position and position.world_id == wid) or primary_view)
+
+        return accepts
 
     def subscribe_ws(self, callback: Callable[[str, dict[str, Any]], Awaitable[None]]) -> None:
         self._ws_subscribers.add(callback)
@@ -657,49 +735,67 @@ class MapCompanionService(
         """Publish an event immediately to all connected SSE subscribers (non-blocking, bounded)."""
         return self.sse_hub.publish(
             event_type,
-            data,
+            self._event_payload(event_type, dict(data)),
             sanitizer=lambda ev, payload, sc: self.sanitize_event_for_scope(ev, payload, scope_kind=sc),
         )
 
-    def _mirror_to_sse(self, event_type: str, data: dict[str, Any]) -> None:
-        """Map internal WS event names onto canonical v2.8.0 SSE event types automatically."""
-        if event_type in ("scene_update", "presence_tick"):
-            self.publish_sse_event("presence_updated", data)
-        elif event_type == "art_job_update":
-            self.publish_sse_event("art_job_updated", data)
-        elif event_type in (
-            "presence_updated",
-            "mood_updated",
-            "art_job_updated",
-            "avatar_updated",
-            "album_updated",
-            "routine_moved",
-            "room_cobuild_delta",
-            "room_proposal_created",
-            "room_proposal_decided",
-            "indoor_layout_updated",
-            "world_updated",
-            "photo_pinned",
-            "photo_pin_updated",
-            "photo_pin_deleted",
-            "sleep_state_changed",
-            "memory_added",
-            "memory_deleted",
-            "itinerary_updated",
-            "user_device_update",
-            "cocreate_proposal_created",
-            "cocreate_proposal_decided",
-            "cocreate_scene_delta",
-            "cocreate_session_changed",
-            "cocreate_rule_fired",
-            "ui_prefs_updated",
-        ):
-            self.publish_sse_event(event_type, data)
+    def _notify_previous_world(self, role_id: str, world_id: str) -> None:
+        self._schedule_broadcast("sync_required", {
+            "role_id": role_id, "world_id": world_id, "sync_required": True,
+            "reason": "active_world_changed",
+        })
 
-    @staticmethod
-    def _tag_event_scope(data: dict[str, Any]) -> dict[str, Any]:
+    def _record_broadcast(self, event_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Stamp a single record for websocket delivery, SSE and later polling."""
+        kind = {"scene_update": "presence_updated", "art_job_update": "art_job_updated"}.get(event_type, event_type)
+        payload = self._event_payload(kind, data)
+        payload["seq"] = self.sse_hub.publish(
+            kind, payload, return_sequence=True,
+            sanitizer=lambda ev, item, scope: self.sanitize_event_for_scope(ev, item, scope_kind=scope),
+        )
+        self._forward_mobile_event(event_type, payload)
+        return payload
+
+    _PRIVATE_EVENTS = {
+        "photo_pinned": "pin", "photo_pin_updated": "pin", "photo_pin_deleted": "pin",
+        "memory_added": "memory", "memory_deleted": "memory", "album_updated": "entry",
+        "art_job_update": "job", "art_job_updated": "job",
+    }
+
+    def _event_payload(self, event_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Keep private bytes, captions and prompts out of event queues and replay history."""
+        if event_type == "user_device_update":
+            # Replay carries only a refresh signal. Coordinates can be revoked before delivery.
+            scene = data.get("scene_snapshot") or {}
+            data = {"role_id": scene.get("role_id") or self._scoped_role_id() or self._primary_role_id(),
+                    "world_id": scene.get("world_id"), "sync_required": True}
+        field = self._PRIVATE_EVENTS.get(event_type)
+        if field:
+            record = data.get(field)
+            row = record if isinstance(record, Mapping) else data
+            if field in ("entry", "job") or row.get("visibility") != "public":
+                notice = {
+                    k: row.get(k) or data.get(k) for k in
+                    ("pin_id", "photo_id", "memory_id", "entry_id", "job_id", "role_id", "world_id",
+                     "place_id", "scope_user_id", "scope_role_id")
+                    if row.get(k) or data.get(k)
+                }
+                data = {
+                    **notice, "event_id": data.get("event_id") or uuid4().hex,
+                    "revision": data.get("revision") or self.current_state_revision(),
+                    "action": data.get("action") or row.get("status") or event_type,
+                }
+        return self._tag_event_scope({
+            **data, "event_id": data.get("event_id") or uuid4().hex, "event_kind": event_type,
+        })
+
+    def _tag_event_scope(self, data: dict[str, Any]) -> dict[str, Any]:
         """Tag events emitted inside a non-primary `(user_id, role_id)` scope so clients can filter."""
         user_id, role_key = current_scope()
+        rid = str(data.get("role_id") or role_key or self._primary_role_id())
+        target = self.memory_target(rid)
+        owner = record_owner(target, rid)
+        data = {**data, "_record_owner": owner, "_window_scope": self._window_scope(rid, target, owner)}
         if not (user_id or role_key) or not isinstance(data, dict):
             return data
         return {**data, "scope_user_id": user_id, "scope_role_id": role_key}
@@ -721,14 +817,12 @@ class MapCompanionService(
         if not callable(pusher):
             return
         try:
-            pusher(event_type, data)
+            pusher(event_type, {k: v for k, v in data.items() if k not in ("_record_owner", "_window_scope")})
         except Exception as exc:
-            logger.debug("Mobile WS event forward '%s' skipped: %s", event_type, exc)
+            diagnostics.logger.debug("Mobile WS event forward '%s' skipped: %s", event_type, type(exc).__name__)
 
     async def broadcast_event(self, event_type: str, data: dict[str, Any]) -> None:
-        data = self._tag_event_scope(data)
-        self._mirror_to_sse(event_type, data)
-        self._forward_mobile_event(event_type, data)
+        data = self._record_broadcast(event_type, data)
         await self._broadcast_ws_only(event_type, data)
 
     def set_main_event_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
@@ -741,9 +835,7 @@ class MapCompanionService(
         return task
 
     def _schedule_broadcast(self, event_type: str, data: dict[str, Any]) -> None:
-        data = self._tag_event_scope(data)
-        self._mirror_to_sse(event_type, data)
-        self._forward_mobile_event(event_type, data)
+        data = self._record_broadcast(event_type, data)
         if not self._ws_subscribers:
             return
         try:
@@ -783,6 +875,8 @@ class MapCompanionService(
         if self._bg_task is not None and not self._bg_task.done():
             return
         self._stopped = False
+        self.expansion_hub.resume()
+        self.geo_gateway.resume_probes()
 
         async def _runner() -> None:
             while not self._stopped:
@@ -792,7 +886,7 @@ class MapCompanionService(
                 except asyncio.CancelledError:
                     break
                 except Exception as exc:
-                    logger.debug("Background map tick warning: %s", exc)
+                    diagnostics.logger.debug("Background map tick warning: %s", type(exc).__name__)
 
         self._bg_task = asyncio.create_task(_runner(), name="map_companion_tick")
 
@@ -805,6 +899,11 @@ class MapCompanionService(
             except asyncio.CancelledError:
                 pass
             self._bg_task = None
+        pending = list(self._bg_tasks)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         flush_fn = getattr(self, "flush_pending_device_io", None)
         if callable(flush_fn):
             try:
@@ -812,6 +911,8 @@ class MapCompanionService(
             except Exception:
                 pass
         self.sse_hub.close_all()
+        await self.expansion_hub.close()
+        await self.geo_gateway.shutdown_probes()
         self.geo_gateway.offline_geocoder.close()
         await self.geo_gateway.shutdown_prefetch()
         await self.offline_packs.close()
@@ -819,6 +920,9 @@ class MapCompanionService(
 
     def close(self) -> None:
         self._stopped = True
+        if self._routine_semantics:
+            self._routine_semantics.close()
+        self._routine_embed_fn = self._routine_prototype_router = None
         flush_fn = getattr(self, "flush_pending_device_io", None)
         if callable(flush_fn):
             try:
@@ -866,7 +970,7 @@ class MapCompanionService(
                         "effective_role_timezone": str(info.get("effective_role_timezone") or "").strip(),
                     }
             except Exception as exc:
-                logger.debug("Role profile hook fallback: %s", exc)
+                diagnostics.logger.debug("Role profile hook fallback: %s", type(exc).__name__)
         return {
             "connected": False,
             "native_persona_available": False,
@@ -888,7 +992,7 @@ class MapCompanionService(
                 if isinstance(info, Mapping):
                     return dict(info)
             except Exception as exc:
-                logger.debug("Private chat binding hook fallback: %s", exc)
+                diagnostics.logger.debug("Private chat binding hook fallback: %s", type(exc).__name__)
         return {
             "bound": False,
             "platform": "",
@@ -927,17 +1031,7 @@ class MapCompanionService(
         if aliases.get(alias_clean) != canon_clean:
             aliases[alias_clean] = canon_clean
             self.storage.save_setting(self._ROLE_ALIASES_SETTING_KEY, aliases)
-        # Retire stale duplicate orphan presence_state row for the aliased host role_id
-        # (ONLY when alias_clean owns zero dedicated worlds and canonical_rid already has presence).
-        try:
-            if (
-                not self.storage.list_worlds(alias_clean)
-                and self.storage.get_presence(alias_clean) is not None
-                and self.storage.get_presence(canon_clean) is not None
-            ):
-                self.storage.delete_presence(alias_clean)
-        except Exception as exc:
-            logger.debug("Orphan presence cleanup skipped for %s -> %s: %s", alias_clean, canon_clean, exc)
+        # Orphaned legacy positions remain available for owner review.
 
     def resolve_alias_for_canonical_role(self, canonical_rid: str | None) -> str:
         """Reverse-lookup persisted ``role_aliases``: map world ``role_id`` -> host PC ``role_id``."""
@@ -958,7 +1052,7 @@ class MapCompanionService(
     ) -> str:
         """Resolve a requested ``role_id`` onto its canonical presence row.
 
-        * empty / WebUI default role -> primary role (or the explicit world's owner);
+        * empty / WebUI default role -> primary role;
         * the connected companion's own ``role-<hash>`` (or a single-owner opaque
           ``role-<hex>`` alias before any second role exists) -> primary role,
           bound once in ``role_aliases`` so subsequent distinct roles never collapse;
@@ -968,19 +1062,7 @@ class MapCompanionService(
         default_rid = self._primary_role_id()
         req_rid = str(role_id or "").strip()
         if not req_rid or req_rid == default_rid:
-            if world_id:
-                target_world = self.storage.get_world(world_id)
-                if target_world is not None and target_world.role_id:
-                    return target_world.role_id
             return default_rid
-
-        if world_id:
-            target_world = self.storage.get_world(world_id)
-            if target_world is not None and target_world.role_id:
-                if target_world.role_id == req_rid:
-                    return req_rid
-                if not self.storage.list_worlds(req_rid):
-                    return target_world.role_id
 
         # Dedicated worlds keep independent multi-role presence isolation
         if self.storage.list_worlds(req_rid):
@@ -1062,18 +1144,16 @@ class MapCompanionService(
         world: World | None = None
         if world_id:
             world = self.storage.get_world(world_id)
-        if world is None and presence is not None:
+            if world is None or world.role_id != rid:
+                raise ValueError("目标世界已变更，请刷新后重新选择。")
+        elif presence is not None:
             world = self.storage.get_world(presence.world_id)
+            if world and world.role_id != rid:
+                world = None
         if world is None:
             worlds = self.storage.list_worlds(rid)
-            if not worlds and not is_primary:
-                world = self._bootstrap_world_for_role(rid)
-            else:
-                worlds = worlds or self.storage.list_worlds()
-                world = worlds[0] if worlds else None
-        if world is None:
-            self._ensure_bootstrapped_default()
-            world = self.storage.list_worlds()[0]
+            world = worlds[0] if worlds else self._bootstrap_world_for_role(rid)
+        preview = bool(world_id and (presence is None or presence.world_id != world.world_id))
 
         # Dynamically reflect the connected companion's real name on the primary role's placeholder world
         if is_primary and (not world.role_name or world.role_name == DEFAULT_ROLE_NAME):
@@ -1081,11 +1161,18 @@ class MapCompanionService(
             if profile["connected"] and profile["role_name"]:
                 world = replace(world, role_name=profile["role_name"])
 
-        presence = self._ensure_presence_for_world(rid, world)
+        presence = self._ensure_presence_for_world(rid, world, preview=preview)
+        if preview:
+            place = self.storage.get_place(world.world_id, presence.current_place_id)
+            if place is None:
+                raise ValueError("预览世界中没有可用的地点。")
+            return rid, world, presence, place
         # Advance live commute if needed (serialized across threads to prevent duplicate arrivals)
         if auto_advance_commute and presence.state == "commuting":
             with self._arrival_sync_lock:
                 fresh_p = self.storage.get_presence(rid) or presence
+                if fresh_p.world_id != world.world_id:
+                    raise ValueError("当前世界已切换，请刷新后重试。")
                 if fresh_p.state == "commuting" and fresh_p.transit:
                     updated, arrived = PresenceFSM.advance_commute(fresh_p)
                     if arrived:
@@ -1112,11 +1199,15 @@ class MapCompanionService(
         since_seq: int = 0,
         scope: str = "private",
         limit: int = 64,
+        role_id: str | None = None,
+        world_id: str | None = None,
+        server_boot_id: str = "",
     ) -> dict[str, Any]:
         """Poll bounded SSE ring buffer for Dashboard iframe near-real-time co-build updates."""
-        eff_scope = "group" if str(scope or "").strip().lower() == "group" else "private"
+        eff_scope = "private" if str(scope).strip().lower() == "private" else "group"
         return self.sse_hub.poll_events(
-            since_seq=since_seq,
+            since_seq=since_seq, server_boot_id=server_boot_id,
+            accepts=self.event_filter(role_id=role_id, world_id=world_id),
             scope_kind=eff_scope,
             sanitizer=lambda ev, payload, sc: self.sanitize_event_for_scope(ev, payload, scope_kind=sc),
             limit=limit,

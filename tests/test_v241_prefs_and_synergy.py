@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from memory_fixture import private_target  # noqa: E402
 from bridges.memory_bridge import MemoryBridge  # noqa: E402
 from bridges.scene_art_bridge import SceneArtBridge  # noqa: E402
 from bridges.web_server import MapWebServer  # noqa: E402
@@ -71,6 +72,9 @@ class _FakeMemoryCompanionBridge:
         self,
         *,
         user_id: str = "",
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        role_id: str = "",
         geo_place_id: str = "",
         geo_world_id: str = "",
         geo_city: str = "",
@@ -218,6 +222,7 @@ class TestV241PrefsAndSynergyHttp(AioHTTPTestCase):
         self.memory_bridge.get_external_bridge = lambda: self.fake_mc  # type: ignore[method-assign]
 
         self.svc.attach_hooks(
+            memory_target_fn=private_target("test_user_42"),
             memory_recorder=self.memory_bridge.record_memory,
             memory_querier=self.memory_bridge.query_place_memories,
             location_memory_querier=self.memory_bridge.query_location_memories,
@@ -567,7 +572,10 @@ class TestV241PrefsAndSynergyHttp(AioHTTPTestCase):
         grp_photos = (await (await self.client.get("/api/photos?scope=group")).json())["data"]
         grp_ids = {p["photo_id"] for p in grp_photos["photos"]}
         self.assertNotIn(uploaded_pin["pin_id"], grp_ids)
-        self.assertIn("alb_demo_1", grp_ids)
+        self.assertNotIn("alb_demo_1", grp_ids)
+        captions = [p["caption"] for p in grp_photos["photos"]]
+        self.assertNotIn("晨光微风插画", captions)
+        self.assertIn("重复插画引用", captions)
 
 
 class TestV241MemoryBridgeResilienceAndDashboardParity(unittest.IsolatedAsyncioTestCase):
@@ -579,6 +587,7 @@ class TestV241MemoryBridgeResilienceAndDashboardParity(unittest.IsolatedAsyncioT
             data_dir=self.tmp_dir / "data",
             offline_weather_only=True,
         )
+        self.svc.attach_hooks(memory_target_fn=private_target())
         self.mbridge = MemoryBridge(self.svc)
 
     async def asyncTearDown(self) -> None:
@@ -645,6 +654,178 @@ class TestV241MemoryBridgeResilienceAndDashboardParity(unittest.IsolatedAsyncioT
         self.mbridge.invalidate_location_cache()
         await self.mbridge.query_location_memories("晨光海滨公寓", "晨光海滨城", limit=4)
         self.assertEqual(len(good_bridge.search_calls), 2)
+
+    async def test_private_windows_cannot_read_edit_or_delete_another_owners_rows(self) -> None:
+        from core.services.role_scope import bind_memory_target
+        from core.world_models import SceneMessage
+
+        svc = self.svc
+        rid, world, _, place = svc.resolve_active_context()
+        wid = world.world_id
+        first = private_target("owner_a")(role_id=rid)
+        second = private_target("owner_b")(role_id=rid)
+        with bind_memory_target(first):
+            mem = svc.add_memory({"title": "first", "content": "private marker"})["memory"]
+            pin = svc.pin_photo({"caption": "private marker", "artifact_id": "synthetic"})["pin"]
+            svc.storage.add_scene_message(SceneMessage("message", rid, wid, place.place_id, "user", "name", "private marker", "10:00"))
+            svc.storage.add_travel_album_entry({"entry_id": "album", "world_id": wid, "caption": "private marker"}, role_id=rid)
+            svc.storage.upsert_art_job({"job_id": "job", "world_id": wid, "status": "completed", "message": "private marker"}, role_id=rid)
+            event = svc._tag_event_scope({"memory": mem})
+            assert svc.event_filter()(event)
+            assert "_record_owner" not in svc.sanitize_event_for_scope("memory_added", event)
+            assert "owner_a" not in str(mem)
+        for foreign in (second, {**first, "account_id": "another"}, {**first, "window_id": "another"},
+                        {**first, "persona_id": "another"}, {**first, "owner_bot_id": "another"}, {}):
+            with bind_memory_target(foreign):
+                assert not svc.event_filter()(event)
+                assert not svc.storage.list_scene_messages(wid)
+                assert not svc.storage.list_photo_pins(wid)
+                assert not svc.storage.list_place_memories(wid)
+                assert not svc.storage.get_art_job("job")
+                assert not svc.storage.list_art_jobs()
+                assert svc.storage.list_travel_album() == ([], 0)
+                assert not svc.storage.delete_travel_album_entry("album")
+                assert not svc.delete_memory(mem["memory_id"])["deleted"]
+                assert not svc.delete_photo_pin(pin["pin_id"])["deleted"]
+                with self.assertRaises(ValueError):
+                    svc.update_photo_pin({"pin_id": pin["pin_id"], "caption": "changed"})
+                with self.assertRaises(ValueError):
+                    svc.storage.upsert_art_job({"job_id": "job", "world_id": wid}, role_id=rid)
+                assert "private marker" not in str(await svc.get_bootstrap())
+        with bind_memory_target(first):
+            assert svc.storage.get_place_memory(mem["memory_id"]).content == "private marker"
+            assert svc.storage.get_travel_album_entry("album")["caption"] == "private marker"
+            assert svc.storage.list_scene_messages(wid)[0].text == "private marker"
+            assert svc.storage.list_photo_pins(wid)[0].caption == "private marker"
+            assert svc.storage.get_art_job("job")["message"] == "private marker"
+            assert svc.delete_photo_pin(pin["pin_id"])["deleted"]
+            assert svc.delete_memory(mem["memory_id"])["deleted"]
+
+    async def test_memory_recall_cache_hard_limit_reload_and_late_delete(self) -> None:
+        _, world, _, place = self.svc.resolve_active_context()
+        peer = _FakeMemoryCompanionBridge(geo_items=[{"id": "remote", "content": "before edit"}])
+        self.mbridge.get_external_bridge = lambda: peer
+        target = dict(role_id=world.role_id, world_id=world.world_id, include_local=False)
+
+        async def read(pid: str):
+            return await self.mbridge.query_location_memories("place", place_id=pid, **target)
+
+        for idx in range(100):
+            assert await read(f"place_{idx}")
+            assert len(self.mbridge._location_cache) <= 64
+        peer.geo_calls.clear()
+        results = await asyncio.gather(*(read(place.place_id) for _ in range(16)))
+        assert len(peer.geo_calls) == 1
+        results[0][0]["metadata"]["room_name"] = "caller mutated"
+        assert "room_name" not in (await read(place.place_id))[0]["metadata"]
+
+        started, release = asyncio.Event(), asyncio.Event()
+
+        class SlowPeer:
+            async def query_geo_memories(self, **kwargs: Any):
+                started.set()
+                await release.wait()
+                return [{"id": "deleted", "content": "stale"}]
+
+        peer = SlowPeer()
+        late = asyncio.create_task(read(place.place_id))
+        await asyncio.wait_for(started.wait(), 1)
+        self.mbridge.invalidate_location_cache()
+        release.set()
+        assert await late == []
+        assert not self.mbridge._location_cache
+
+        peer = _FakeMemoryCompanionBridge(geo_items=[{"id": "after", "content": "reconnected"}])
+        assert (await read(place.place_id))[0]["id"] == "after"
+        peer._active = False
+        assert await read(place.place_id) == []
+        peer._active = True
+        peer.geo_items = []
+        assert await read(place.place_id) == []
+        assert len(peer.geo_calls) == 2
+
+    async def test_sealing_note_uses_saved_item_identity_and_one_local_receipt(self) -> None:
+        rid, world, _, place = self.svc.resolve_active_context()
+        store = self.svc.storage
+        room_space = store.require_indoor_space(place.indoor_space_id, world.world_id)
+        room = room_space.rooms[0]
+        room.furniture = [{"type": "lamp", "label": "灯"}, {"type": "lamp", "label": "灯"}]
+        store.upsert_indoor_space(room_space)
+        reloaded = store.get_indoor_space(room_space.space_id)
+        lamps = reloaded.rooms[0].furniture
+        self.assertNotEqual(lamps[0]["item_id"], lamps[1]["item_id"])
+        request = dict(role_id=rid, world_id=world.world_id, place_id=place.place_id,
+                       space_id=room_space.space_id, base_rev=room_space.layout_rev,
+                       room_id=room.room_id, item_id=lamps[1]["item_id"], furniture="wrong",
+                       content="memo", request_id="memo-1")
+        events = []
+        self.svc.attach_hooks(memory_capsule_emitter=lambda **kw: events.append(kw))
+        for invalid in (dict(room_id="gone"), dict(item_id="gone"), dict(world_id="gone"), dict(place_id="gone"),
+                        dict(furniture_id=lamps[0]["item_id"]), dict(base_rev=0), dict(visibility="unknown")):
+            with self.assertRaises(ValueError):
+                self.svc.add_memory({**request, **invalid})
+        sealed = await asyncio.gather(*(asyncio.to_thread(self.svc.add_memory, request) for _ in range(8)))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(sum(row["deduplicated"] for row in sealed), 7)
+        self.assertEqual(len({row["memory"]["memory_id"] for row in sealed}), 1)
+        memory = sealed[0]["memory"]
+        self.assertEqual(memory["metadata"]["furniture_id"], request["item_id"])
+        self.assertEqual(memory["metadata"]["furniture"], "灯")
+        self.assertEqual(memory["metadata"]["geo_room_name"], room.name)
+        self.assertEqual(memory["visibility"], "private_pair")
+        with self.assertRaises(ValueError):
+            self.svc.add_memory({**request, "content": "changed"})
+        self.svc.delete_memory(memory["memory_id"])
+        with self.assertRaises(ValueError):
+            self.svc.add_memory(request)
+        self.assertIsNone(store.get_place_memory(memory["memory_id"]))
+
+    async def test_memory_recall_keeps_distinct_sources_and_actual_furniture(self) -> None:
+        from core.memory_recall import capsule_key
+
+        rid, world, _, place = self.svc.resolve_active_context()
+        room_space = self.svc.storage.require_indoor_space(place.indoor_space_id, world.world_id)
+        room_space.rooms[0].room_id = "room_a"
+        room_space.rooms[0].furniture = [{"item_id": "table_a", "type": "desk", "label": "桌子"}]
+        self.svc.storage.upsert_indoor_space(room_space)
+        common = "shared opening " * 10
+        local = self.svc.add_memory({
+            "title": "local", "content": common + "A", "room_id": "room_a",
+            "furniture_id": "table_a", "furniture": "桌子",
+        })
+        external = [
+            {"id": "place", "content": common + "B", "metadata": {"account_id": "private"}},
+            {"id": "other", "content": common + "C",
+             "metadata": {"geo_room_id": "room_b", "furniture": "桌子"}},
+            {"id": "room", "content": common + "D", "metadata": {"geo_room_id": "room_a"}},
+            {"id": "other_user", "content": "wrong", "metadata": {"user_id": "wrong"}},
+        ]
+        peer = _FakeMemoryCompanionBridge(geo_items=external)
+        self.mbridge.get_external_bridge = lambda: peer
+        target = dict(
+            place_name=place.name, place_id=place.place_id, world_id=world.world_id, role_id=rid,
+            room_id="room_a", furniture_name="桌子", furniture_id="table_a",
+        )
+        rows = await self.mbridge.query_location_memories(**target, limit=3)
+        assert [r["id"] for r in rows] == [local["memory"]["memory_id"], "room", "place"]
+        assert [r["match_scope"] for r in rows] == ["item", "room", "place"]
+        assert not rows[-1]["room_name"] and not rows[-1]["furniture"]
+        assert "account_id" not in rows[-1]["metadata"]
+        rows = await self.mbridge.query_location_memories(**target, limit=8)
+        assert [r["content"][-1] for r in rows] == ["A", "D", "B", "C"]
+        assert rows[-1]["room_id"] == "room_b" and rows[-1]["match_scope"] == "place"
+        peer.geo_items[0]["external_event_id"] = capsule_key(local["memory"]["memory_id"])
+        rows = await self.mbridge.query_location_memories(**target, bypass_cache=True)
+        assert [r["content"][-1] for r in rows] == ["A", "D", "C"]
+        peer.raise_on_call = True
+        rows = await self.mbridge.query_location_memories(**target, bypass_cache=True)
+        assert [r["id"] for r in rows] == [local["memory"]["memory_id"]]
+        for idx in range(24):
+            self.svc.add_memory({"title": "at this location", "content": str(idx)})
+        rows = await self.mbridge.query_location_memories(**target, limit=1, bypass_cache=True)
+        assert rows[0]["id"] == local["memory"]["memory_id"]
+        with self.assertRaises(ValueError):
+            await self.svc.get_scene_memories(place_id="deleted_place")
 
     async def test_dashboard_bridge_routes_mirror_all_v241_endpoints(self) -> None:
         ctx = _FakeAstrBotContext()

@@ -508,6 +508,57 @@ def test_cep_v1_scene_whisper_context_mode_ab_and_group_privacy() -> None:
 
 
 @pytest.mark.asyncio
+async def test_ws_handshake_failure_and_parent_cancellation_close_both_pumps() -> None:
+    from types import SimpleNamespace
+
+    class Side:
+        def __init__(self):
+            self.closed = False
+            self.started = asyncio.Event()
+            self.finished = False
+
+        async def prepare(self, request):
+            if request.fail:
+                raise ConnectionError("fixture")
+
+        async def close(self):
+            self.closed = True
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            self.started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.finished = True
+
+    server = SimpleNamespace(bound_port=19000, base_url="http://127.0.0.1:19000", auth_token="")
+    mount = MapGatewayMount(web_server_fn=lambda: server)
+    request = SimpleNamespace(headers={}, query={}, raw_path="/map/ws", fail=True)
+    for fail in (True, False):
+        request.fail = fail
+        inbound, outbound = Side(), Side()
+        async def connect(*args, **kwargs):
+            return outbound
+        with patch.object(mount, "_ensure_session", return_value=SimpleNamespace(ws_connect=connect)), \
+                patch.object(web, "WebSocketResponse", return_value=inbound):
+            task = asyncio.create_task(mount.handle_ws(request, "/ws", {"authenticated": True}))
+            if fail:
+                with pytest.raises(ConnectionError):
+                    await task
+            else:
+                await asyncio.wait_for(asyncio.gather(inbound.started.wait(), outbound.started.wait()), timeout=2)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert inbound.finished and outbound.finished and inbound.closed
+            assert outbound.closed and not mount._active_websockets
+    await mount.aclose()
+
+
+@pytest.mark.asyncio
 async def test_cep_v1_gateway_mount_live_http_and_ws_proxy(tmp_path: Path) -> None:
     svc = MapCompanionService(plugin_root=PLUGIN_ROOT, data_dir=tmp_path, config={"enabled": True})
     map_server = MapWebServer(
@@ -585,6 +636,15 @@ async def test_cep_v1_gateway_mount_live_http_and_ws_proxy(tmp_path: Path) -> No
                 headers={"Cookie": f"{MAP_PROXY_COOKIE_NAME}={cookie_val}"},
             ) as r_cookie_api:
                 assert r_cookie_api.status == 200
+            for encoding, compressed in (("identity", False), ("gzip;q=0,*;q=1", False), ("gzip", True)):
+                async with client.get(
+                    f"{gw_base}/map/api/mobile-bundle?include_bootstrap=1",
+                    headers={"Cookie": f"{MAP_PROXY_COOKIE_NAME}={cookie_val}", "Accept-Encoding": encoding},
+                    auto_decompress=False,
+                ) as reply:
+                    assert reply.status == 200
+                    assert (reply.headers.get("Content-Encoding") == "gzip") == compressed
+                    assert (await reply.read()).startswith(b"\x1f\x8b" if compressed else b"{")
 
             # 5. WebSocket /map/ws live proxy succeeds!
             async with client.ws_connect(
@@ -670,7 +730,9 @@ async def test_dual_matrix_zero_intrusion_full_synergy_and_hot_uninstall(tmp_pat
         assert "地点：" in host.whisper_calls[-1]["scene_hint"]
 
         r_b = await svc.scene_chat({"text": "一起去看日落吧", "sync_to_qq": True, "scope": "private"})
-        assert r_b["synced_to_qq"] is True
+        # The legacy host only confirms recording in chat history, not delivery.
+        assert r_b["history_recorded"] is True
+        assert r_b["synced_to_qq"] is False and r_b["delivery_status"] == "unknown"
         assert host.whisper_calls[-1]["sync_to_chat"] is True
 
         # S2-8: Group scope forces sync_to_chat=False and strips private fields
@@ -702,6 +764,13 @@ async def test_dual_matrix_zero_intrusion_full_synergy_and_hot_uninstall(tmp_pat
         )
         assert pin_ev["merged"].get("pinned") is True
         assert pin_ev["merged"].get("pin_id")
+        row = svc.storage.list_photo_pins(
+            svc.storage.get_presence("companion").world_id, pin_id=pin_ev["merged"]["pin_id"],
+            role_id="companion", owned=True,
+        )[0]
+        assert row.thumb_ref.startswith("./api/photos/image/")
+        key = row.thumb_ref.split("/")[-1].split("?")[0]
+        assert map_server.scene_art_bridge.get_photo_pin_bytes(key)[0]
 
         # S2-5: device.context_updated event feeds fused ETA into user_device_sync.py
         await host.emit_event(

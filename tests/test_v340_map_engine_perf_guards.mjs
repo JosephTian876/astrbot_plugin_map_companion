@@ -106,7 +106,17 @@ test("Terrain hysteresis (6.2/4.6), idempotent setTerrain, DEM alias dedup & sin
   assert.ok(gwSrc.includes('"minzoom": 5'), "geo_gateway.py must clamp world-terrain-dem minzoom to 5");
   assert.ok(offSrc.includes('"fill-extrusion-opacity": 1.0'), "offline_packs.py must default 3D buildings to opacity 1.0");
   assert.ok(offSrc.includes('"minzoom": 13.5'), "offline_packs.py must lift offline building-3d minzoom to 13.5");
-  assert.ok(offSrc.includes('"minzoom": 5'), "offline_packs.py must clamp offline DEM minzoom to 5");
+  assert.ok(offSrc.includes('"minzoom": max(0, min(dem_min_z, dem_max_z, OFFLINE_DEM_MAX_ZOOM))'));
+  for (const prefix of ["/api/offline/", "mcbridge://offline-"]) {
+    const style = { sources: {
+      "world-terrain-dem": { type: "raster-dem", minzoom: 0, maxzoom: 2, tiles: [prefix + "dem/{z}/{x}/{y}?v=abc"] },
+      local: { type: "vector", minzoom: 15, maxzoom: 16, tiles: [prefix + "tiles/city/{z}/{x}/{y}?v=abc"] },
+    } };
+    transport.normalizeStyleTileUrls(style, false, "");
+    const dem = style.sources["world-terrain-dem"];
+    assert.deepEqual([dem.minzoom, dem.maxzoom], [0, 2]);
+    assert.deepEqual([style.sources.local.minzoom, style.sources.local.maxzoom], [15, 16]);
+  }
 });
 
 test("Interaction controller scopes is-interacting, toggles sky-ribbon freeze, dynamically scales DPR & debounces hash", async () => {

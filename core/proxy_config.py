@@ -11,10 +11,10 @@ aiohttp/httpx transport at runtime; when none is installed, a pure-stdlib
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import gzip
 import io
 import ipaddress
-import logging
 import os
 import socket
 import time
@@ -25,10 +25,20 @@ from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple, Protocol, runtime_checkable
 from urllib.parse import urlencode, urlparse, urlsplit, urlunsplit
 
-logger = logging.getLogger(__name__)
+from . import diagnostics
 
 MAX_TILEJSON_DECOMPRESSED_BYTES: int = 1 * 1024 * 1024
 MAX_PROXY_DECOMPRESSED_BYTES: int = 8 * 1024 * 1024
+
+_HTTP_REQUEST_SCOPE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "mc_http_request_scope",
+    default=None,
+)
+
+
+def get_active_http_request_scope() -> dict[str, Any] | None:
+    """Return the active per-request scope dict for timeout attribution, if inside ``http_get_bytes``."""
+    return _HTTP_REQUEST_SCOPE.get()
 
 
 class GzipSizeLimitError(ValueError):
@@ -92,7 +102,7 @@ ALLOWED_PROXY_SCHEMES: frozenset[str] = frozenset({
     "socks5h",
 })
 
-# Strict SSRF-safe allowlist for Tier-1 MapLibre / OSM / OpenFreeMap / Esri Satellite, Dark Gray & Labels /
+# Strict SSRF-safe allowlist for Tier-1 MapLibre / OSM / Esri Satellite, Dark Gray & Labels /
 # AWS Open Terrarium DEM / NASA GIBS / EOX Sentinel-2 / Tianditu / Wikipedia / Panoramax / KartaView.
 # NEVER includes CARTO (requires API key) or Google commercial 3D / Photorealistic / StreetView / Cesium commercial mesh endpoints.
 ALLOWED_TILE_STYLE_PROXY_HOSTS: frozenset[str] = frozenset({
@@ -100,7 +110,6 @@ ALLOWED_TILE_STYLE_PROXY_HOSTS: frozenset[str] = frozenset({
     "a.tile.openstreetmap.org",
     "b.tile.openstreetmap.org",
     "c.tile.openstreetmap.org",
-    "tiles.openfreemap.org",
     "server.arcgisonline.com",
     "services.arcgisonline.com",
     "s3.amazonaws.com",
@@ -383,7 +392,7 @@ async def reset_shared_http_clients() -> None:
         try:
             await reset()
         except Exception:
-            logger.debug("HTTP transport reset failed", exc_info=True)
+            diagnostics.logger.debug("HTTP transport reset failed", exc_info=True)
 
 
 async def close_shared_http_clients() -> None:
@@ -512,15 +521,16 @@ def validate_public_http_url(
     except ValueError:
         try:
             infos = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+            if not infos:
+                raise ValueError(f"{label}域名没有可用地址，请检查网络或域名。")
             for _fam, _type, _proto, _canon, sockaddr in infos:
                 resolved_ip = str(sockaddr[0]).split("%", 1)[0]
                 if _is_non_public_ip(resolved_ip):
                     raise ValueError(f"安全拦截：{label}域名 {host} 解析到私网/回环地址 ({resolved_ip})")
         except ValueError:
             raise
-        except OSError:
-            # Offline/unresolvable DNS is handled downstream at connect time; literal checks already ran.
-            pass
+        except OSError as exc:
+            raise ValueError(f"{label}域名解析失败，请检查网络或域名。") from exc
     return clean
 
 
@@ -787,6 +797,14 @@ async def http_get_bytes(
 
     transport = get_http_transport()
     last_proxy_ref: list[str | None] = []
+    req_scope: dict[str, Any] = {
+        "entered_network": False,
+        "client": None,
+        "pool_kind": "",
+        "pool_key": None,
+        "host": "",
+    }
+    scope_token = _HTTP_REQUEST_SCOPE.set(req_scope)
 
     async def _execute_get() -> tuple[int, bytes, str]:
         current_url = url
@@ -845,8 +863,10 @@ async def http_get_bytes(
             try:
                 await note(last_proxy_ref[0])
             except Exception:
-                logger.debug("HTTP transport note_timeout failed", exc_info=True)
+                diagnostics.logger.debug("HTTP transport note_timeout failed", exc_info=True)
         raise
+    finally:
+        _HTTP_REQUEST_SCOPE.reset(scope_token)
 
 
 async def test_proxy_connectivity(
@@ -858,14 +878,15 @@ async def test_proxy_connectivity(
     """Validate and probe proxy connectivity with a lightweight overseas endpoint."""
     try:
         validated = validate_proxy_url(proxy_url)
-    except ValueError as exc:
+    except ValueError:
         return {
             "ok": False,
             "reachable": False,
-            "proxy_url": str(proxy_url or "").strip(),
+            "proxy_url": "",
+            "proxy_configured": False,
             "mode": "invalid",
             "latency_ms": 0,
-            "message": str(exc),
+            "message": "代理地址格式无效，请检查协议、主机名和端口。",
         }
 
     probe_url = (
@@ -886,10 +907,11 @@ async def test_proxy_connectivity(
             return {
                 "ok": False,
                 "reachable": False,
-                "proxy_url": effective_proxy,
+                "proxy_url": "",
+                "proxy_configured": True,
                 "mode": mode,
                 "latency_ms": elapsed,
-                "message": f"无法连接到代理端口 {effective_proxy}，请确认本地代理客户端已启动且端口一致。",
+                "message": "无法连接到代理端口，请确认本地代理客户端已启动且端口一致。",
             }
 
     try:
@@ -902,15 +924,11 @@ async def test_proxy_connectivity(
         )
         elapsed = int(round((time.monotonic() - started) * 1000))
         if 200 <= status < 400:
-            via = (
-                f"代理 {effective_proxy}"
-                if mode == "proxy"
-                else (f"系统环境代理 {effective_proxy}" if mode == "env" else "直连网络")
-            )
+            via = {"proxy": "指定代理", "env": "系统环境代理"}.get(mode, "直连网络")
             return {
                 "ok": True,
                 "reachable": True,
-                "proxy_url": effective_proxy or "",
+                "proxy_url": "", "proxy_configured": bool(effective_proxy),
                 "mode": mode,
                 "latency_ms": elapsed,
                 "message": f"连通正常（经由{via}，耗时 {elapsed} ms，国内白名单域名自动直连）。",
@@ -918,18 +936,18 @@ async def test_proxy_connectivity(
         return {
             "ok": False,
             "reachable": False,
-            "proxy_url": effective_proxy or "",
+            "proxy_url": "", "proxy_configured": bool(effective_proxy),
             "mode": mode,
             "latency_ms": elapsed,
             "message": f"连通测试返回异常状态码 HTTP {status}，请检查代理节点状态。",
         }
-    except Exception as exc:
+    except Exception:
         elapsed = int(round((time.monotonic() - started) * 1000))
         return {
             "ok": False,
             "reachable": False,
-            "proxy_url": effective_proxy or "",
+            "proxy_url": "", "proxy_configured": bool(effective_proxy),
             "mode": mode,
             "latency_ms": elapsed,
-            "message": f"代理连通测试失败（{elapsed} ms）：{exc}",
+            "message": f"代理连通测试失败（{elapsed} ms），请检查网络后重试。",
         }

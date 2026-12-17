@@ -45,6 +45,7 @@ import {
 import { createImeGuard, isImeEventGuarded } from "../pages/陪伴地图/js/ime-guard.js";
 import { createAndroidBridge } from "../pages/陪伴地图/js/mobile-ux-controller.js";
 import { MapCompanionApiClient } from "../pages/陪伴地图/js/api-client.js";
+import { store } from "../pages/陪伴地图/js/state-store.js";
 import { SseSyncClient } from "../pages/陪伴地图/js/sse-sync-client.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -175,7 +176,8 @@ test("P0-1 & S2 P1-3: companion:theme-changed postMessage + CustomEvent + strict
   const docEl = makeEl("html");
   globalThis.document = { documentElement: docEl, body: makeEl("body"), getElementById: () => null, createElement: (t) => makeEl(t) };
   try {
-    const fakeStore = { state: { config: { ui_theme: "dawn" } }, set(p) { Object.assign(this.state, p); } };
+    const fakeStore = new store.constructor();
+    fakeStore.set({ config: { ui_theme: "dawn", ui_theme_configured: "auto_follow_cottage" } });
     const ctrl = new EcosystemBridgeController({}, { store: fakeStore, apiClient: {}, win });
     ctrl.mount();
 
@@ -196,6 +198,9 @@ test("P0-1 & S2 P1-3: companion:theme-changed postMessage + CustomEvent + strict
       fn({ detail: { theme: "walnut", scheme: "dark" } });
     }
     assert.equal(docEl.dataset.theme, "walnut");
+    fakeStore.set({ config: { ui_theme_configured: "dusk" } });
+    for (const fn of winListeners.get("companion:theme-changed") || []) fn({ detail: { theme: "night" } });
+    assert.equal(docEl.dataset.theme, "dusk", "A fixed map theme must remain selected");
   } finally {
     globalThis.document = prevDoc;
   }
@@ -383,7 +388,7 @@ test("S4 F-07 & P1: downloadImage absolutizes ./api/... URLs, OKLCH palette & __
 
 test("S2 P2-2, P1-5 & P2-1: Journey Postcard pulls MC memories, enforces group wall, safe emoji wrap", () => {
   const privModel = buildJourneyPostcardModel(
-    { entry_id: "e1", place_id: "p_tower", city: "京都", place_name: "鸭川桥", caption: "晚风好温柔" },
+    { entry_id: "e1", snapshot_source: "current", place_id: "p_tower", city: "京都", place_name: "鸭川桥", caption: "晚风好温柔" },
     {
       scope: "private",
       user_home: { city: "上海" },
