@@ -432,8 +432,12 @@ test("v3.4.0 Cross-Track Seam: PerformanceTuner live hot-apply to Stage & MapEng
   const html = fs.readFileSync(path.join(PAGE_ROOT, "index.html"), "utf8");
   const assetVer = html.match(/<meta\s+name="mc-asset-version"\s+content="([^"]+)"/i)?.[1] || "";
   assert.ok(assetVer === ver || (ver === "1.1.0" && assetVer === "1.1.1"), `mc-asset-version (${assetVer}) must align with metadata (${ver}) or target 1.1.1`);
-  assert.ok(html.includes(`./styles/tokens.css?v=${assetVer}`), `index.html CSS must use ?v=${assetVer} cache-buster`);
-  assert.ok(html.includes(`./js/app.js?v=${assetVer}`), `index.html app.js must use ?v=${assetVer} cache-buster`);
+  assert.ok(
+    html.includes(`./styles/tokens.css?v=${assetVer}`) || html.includes(`./dist/app.css?v=${assetVer}`),
+    `index.html CSS must use ?v=${assetVer} cache-buster`
+  );
+  assert.ok(html.includes(`./js/app.js?v=${assetVer}`), `index.html importmap must use ?v=${assetVer} cache-buster`);
+  assert.ok(html.includes(`./dist/boot.js?v=${assetVer}`), `index.html boot bundle must use ?v=${assetVer} cache-buster`);
   assert.equal(html.includes("?v=1.0.0-beta.4"), false, "index.html must have 0 stale ?v=1.0.0-beta.4 query strings");
   assert.equal(html.includes("?v=3.3.0"), false, "index.html must have 0 stale ?v=3.3.0 query strings");
   assert.equal(html.includes("?v=3.4.0"), false, "index.html must have 0 stale ?v=3.4.0 query strings");

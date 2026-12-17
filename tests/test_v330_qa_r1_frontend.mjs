@@ -76,6 +76,6 @@ test("QA R1 #6 & #8: Embedded topbar ellipsis/flex & Globe telemetry offset", ()
   const mapViewsCss = fs.readFileSync(path.join(STYLES_ROOT, "map-views.css"), "utf8");
   const hudRule = mapViewsCss.match(/\.mc-ge-right-hud\s*\{([^}]*)\}/);
   assert.ok(hudRule, ".mc-ge-right-hud rule must exist");
-  const bottomMatch = hudRule[1].match(/bottom\s*:\s*(\d+)px/);
-  assert.ok(bottomMatch && Number(bottomMatch[1]) >= 32, "Globe right HUD must offset >=32px above MapLibre attribution");
+  assert.match(hudRule[1], /bottom\s*:\s*var\(--mc-hud-inset\)/, "Globe right HUD must align cleanly to unified --mc-hud-inset baseline (floating attribution removed)");
+  assert.match(hudRule[1], /right\s*:\s*var\(--mc-hud-inset\)/, "Globe right HUD must flush-align right edge to --mc-hud-inset");
 });

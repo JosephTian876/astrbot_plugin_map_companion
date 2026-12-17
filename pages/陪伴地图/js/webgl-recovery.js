@@ -243,6 +243,7 @@ export function teardownMapLibreInstance(engine, detachGraticuleFn = null) {
   engine.mlGraticuleMarkers = [];
   engine.geHud?.destroy?.(); engine.geHud = null;
   engine.mlControls?.destroy?.(); engine.mlControls = null;
+  try { engine.fogGlLayer?.dispose?.(); } catch (_) {}
   engine.arcs3dLayer = null; engine.transitVehiclesLayer = null;
   engine.terminatorGlLayer = null; engine.atmosphereGlLayer = null; engine.fogGlLayer = null;
   if (engine.starfieldGlLayer) { try { engine.starfieldGlLayer.destroy?.(); } catch (_) {} engine.starfieldGlLayer = null; }

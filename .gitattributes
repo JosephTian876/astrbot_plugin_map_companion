@@ -2,6 +2,8 @@
 /tests export-ignore
 /docs export-ignore
 /scratch export-ignore
+/scripts export-ignore
+/node_modules export-ignore
 /.github export-ignore
 /.pytest_cache export-ignore
 /.ruff_cache export-ignore

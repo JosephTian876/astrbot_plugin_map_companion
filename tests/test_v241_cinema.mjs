@@ -229,10 +229,11 @@ test("6-step Spotlight Onboarding Tour geometry clamps cleanly at 1440x900 & 390
 
 // 4. TRUE 3D Elevated WebGL2 Parabolic Light Arcs (3 modes + Ctrl+K 100% Settings coverage)
 test("3D WebGL2 parabolic arcs clear all 3D rooftops, support 3 modes & 100% Ctrl+K coverage", () => {
-  assert.deepEqual(arcsMod.ROUTE_LINE_MODES, ["arc_3d", "ground_xray", "hover_only"]);
+  assert.deepEqual(arcsMod.ROUTE_LINE_MODES, ["arc_3d", "ground_xray", "hover_only", "nav_on_demand"]);
   assert.equal(arcsMod.normalizeRouteLineMode("bogus"), "arc_3d");
   assert.equal(arcsMod.normalizeRouteLineMode("ground_xray"), "ground_xray");
   assert.equal(arcsMod.normalizeRouteLineMode("hover_only"), "hover_only");
+  assert.equal(arcsMod.normalizeRouteLineMode("nav_on_demand"), "nav_on_demand");
 
   // Local city hop (1.5 km) soars cleanly above 3D buildings (85m-165m)
   const localPeak = arcsMod.computeArcPeakMeters(1.5);

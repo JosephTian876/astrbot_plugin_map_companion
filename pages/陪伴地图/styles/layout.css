@@ -1,3 +1,4 @@
+@layer base {
 /* ============================================================================
    陪伴地图 · 响应式总控布局 (1440px 桌面端 与 360px 移动端同等打磨)
    ============================================================================ */
@@ -187,21 +188,38 @@
 .mc-linkage-pill.is-full::before { background: var(--mc-ok); }
 
 /* 联动诊断轻量浮卡 */
+@keyframes mcLinkagePopIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 .mc-linkage-popover {
   position: fixed;
   top: 56px;
   left: 16px;
   width: min(340px, calc(100vw - 24px));
+  max-height: calc(100dvh - 72px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   z-index: var(--mc-z-popover, 60);
   padding: 13px 14px;
   border-radius: var(--mc-r-panel);
   background: var(--mc-surface-raised);
   border: 1px solid var(--mc-line-firm);
   box-shadow: var(--mc-shadow-lg, var(--mc-shadow));
+  backdrop-filter: blur(14px) saturate(1.12);
+  -webkit-backdrop-filter: blur(14px) saturate(1.12);
   color: var(--mc-text);
   display: flex;
   flex-direction: column;
   gap: 9px;
+  animation: mcLinkagePopIn 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .mc-lp-head {
@@ -251,8 +269,12 @@
 }
 
 .mc-lp-close {
-  width: 24px;
-  height: 24px;
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   border-radius: 50%;
   border: none;
   background: transparent;
@@ -369,7 +391,7 @@
 }
 .mc-seg-tabs {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
   gap: 3px;
   width: 100%;
   padding: 3px;
@@ -382,6 +404,8 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
+  min-width: 0;
+  overflow: hidden;
   padding: 6px 8px;
   border-radius: var(--radius-control);
   border: none;
@@ -394,6 +418,12 @@
   transition: background var(--mc-dur-fast) var(--mc-ease),
               color var(--mc-dur-fast) var(--mc-ease),
               box-shadow var(--mc-dur-fast) var(--mc-ease);
+}
+.mc-seg-tab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .mc-seg-tab:hover { color: var(--mc-text-strong); }
 .mc-seg-tab.is-active,
@@ -712,16 +742,95 @@
 
 @media (max-width: 1160px) {
   .mc-brand-sub {
-    display: none;
+    padding: 1px 7px 1px 5px;
+    font-size: 10.5px;
   }
   .mc-distance-pill {
     max-width: 148px;
   }
 }
 
+@media (max-width: 1100px) {
+  .mc-seg-tab {
+    padding: 6px 5px;
+    gap: 4px;
+  }
+  .mc-seg-tab-ico {
+    display: none;
+  }
+}
+
+@media (min-width: 768px) and (max-width: 1024px) {
+  .mc-topbar {
+    padding: 0 8px;
+    gap: 5px;
+  }
+  .mc-topbar-left {
+    gap: 5px;
+  }
+  .mc-brand {
+    max-width: 180px;
+    min-width: 0;
+    gap: 5px;
+  }
+  .mc-brand-title {
+    font-size: 13px;
+  }
+  .mc-brand-sub {
+    padding: 1px 6px 1px 5px;
+    gap: 4px;
+  }
+  .mc-triad-btn {
+    padding: 6px 6px;
+    font-size: 12px;
+    gap: 3px;
+  }
+  .mc-triad-btn .mc-ico {
+    display: none;
+  }
+  .mc-live-pill {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+  .mc-live-city {
+    min-width: 3em;
+  }
+  .mc-topbar-right {
+    gap: 4px;
+  }
+}
+
 @media (max-width: 1020px) {
   .mc-distance-pill {
     display: none;
+  }
+}
+
+@media (max-width: 900px), (pointer: coarse) {
+  .mc-input,
+  .mc-select,
+  .mc-textarea,
+  .mc-gs-input,
+  .mc-ge-search-input {
+    font-size: 16px;
+  }
+  .mc-topbar-right #btn-open-global-search,
+  .mc-topbar-right #btn-return-cottage,
+  .mc-topbar-right #btn-topbar-overflow,
+  .mc-topbar-right #btn-open-settings {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .mc-triad-btn,
+  .mc-seg-tab,
+  .mc-realism-btn,
+  .mc-day-tab {
+    min-height: 44px;
+  }
+  .mc-brand-mark {
+    width: 44px;
+    height: 44px;
+    padding: 5px;
   }
 }
 
@@ -986,7 +1095,7 @@
   inset: 0;
   border-radius: 50%;
   background: rgba(24, 20, 16, 0.52);
-  color: var(--mc-hud-text-strong);
+  color: var(--mc-on-scrim);
   font-size: 14px;
   display: flex;
   align-items: center;
@@ -1574,7 +1683,7 @@
 }
 
 .mc-ws-pane[hidden] {
-  display: none !important;
+  display: none;
 }
 
 .mc-ws-gallery-split {
@@ -2000,7 +2109,7 @@ body.mc-replay-active .mc-toast-stack {
 
 body.mc-replay-active .mc-place-popover,
 body.mc-replay-active #ge-knowledge-card {
-  display: none !important;
+  display: none;
 }
 
 .mc-toast {
@@ -2074,7 +2183,7 @@ body.mc-replay-active #ge-knowledge-card {
   }
 }
 
-@media (max-width: 820px) {
+@media (max-width: 767.98px) {
   .mc-topbar {
     height: var(--mc-mobile-topbar-h);
     padding: 0 10px;
@@ -2084,7 +2193,7 @@ body.mc-replay-active #ge-knowledge-card {
   .mc-brand-text,
   .mc-topbar-center,
   .mc-desktop-only {
-    display: none !important;
+    display: none;
   }
 
   .mc-brand-mark {
@@ -2391,12 +2500,24 @@ body.mc-replay-active #ge-knowledge-card {
 
 @media (prefers-reduced-motion: reduce) {
   .mc-theme-crossfade-veil {
-    display: none !important;
-    transition: none !important;
+    display: none;
+    transition: none;
   }
-  .mc-view.is-active {
-    animation: none !important;
+  .mc-view.is-active,
+  .mc-linkage-popover {
+    animation: none;
   }
+}
+
+:root[data-motion="off"] .mc-theme-crossfade-veil {
+  display: none;
+  transition: none;
+}
+
+:root[data-motion="off"] .mc-view.is-active,
+:root[data-motion="off"] .mc-linkage-popover {
+  animation: none;
+  transition: none;
 }
 
 .mc-settings-notice {
@@ -2409,9 +2530,13 @@ body.mc-replay-active #ge-knowledge-card {
   overflow-wrap: anywhere;
 }
 .mc-settings-notice:empty { display: none; }
+#modal-settings .mc-fuse-card:empty,
+#ws-apply-impact-summary:empty,
+#settings-offline-packs-section:empty { display: none; }
 #settings-home-confirm { min-height: 44px; white-space: normal; }
 
 #modal-preview-gate .mc-modal-body > * { flex: none; }
 #modal-preview-gate .mc-phone-bar { height: auto; min-height: 36px; flex-wrap: wrap; overflow-wrap: anywhere; }
 body:has(#modal-preview-gate.is-open) .mc-toast-stack { visibility: hidden; }
 #preview-gate-portrait-slot { min-height: 220px; height: auto; overflow-wrap: anywhere; }
+}

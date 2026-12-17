@@ -460,6 +460,10 @@ async def test_explicit_source_or_local_globe(manager, monkeypatch):
 async def test_street_globe_buildings_use_local_versioned_tiles(manager, base, monkeypatch):
     gateway = GeoGateway(manager.storage, {})
     try:
+        async def _offline_proxy(_url):
+            raise RuntimeError("offline")
+
+        monkeypatch.setattr(gateway, "fetch_allowlisted_proxy_url", _offline_proxy)
         for mode in ["satellite", "night", "classic", "sentinel2", "vector3d"]:
             style = await gateway.build_maplibre_style_resolved(tile_base_url=base, map_layer_mode=mode)
             assert style["projection"]["type"] == "globe"

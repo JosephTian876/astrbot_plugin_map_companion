@@ -132,9 +132,9 @@ export const SETTINGS_SEARCH_REGISTRY = Object.freeze([
   {
     id: "setting:route_line_mode",
     targetId: "settings-route-line-mode",
-    title: "路线连线样式（3D 凌空光弧 / 贴地透视 / 悬停升弧）",
-    subtitle: "切换 3D 抛物线凌空光弧、贴地透视路线或极简悬停升弧模式",
-    keywords: ["路线连线样式", "路线样式", "3d光弧", "凌空光弧", "光弧", "贴地透视", "悬停升弧", "连线", "route_line_mode", "arc_3d"],
+    title: "路线连线样式（3D 凌空光弧 / 贴地透视 / 悬停升弧 / 导航按需）",
+    subtitle: "切换 3D 抛物线凌空光弧、贴地透视路线、悬停升弧或仅导航按需显示模式",
+    keywords: ["路线连线样式", "路线样式", "3d光弧", "凌空光弧", "光弧", "贴地透视", "悬停升弧", "导航按需", "连线", "route_line_mode", "arc_3d", "nav_on_demand"],
   },
   {
     id: "setting:onboarding_tour",
@@ -524,7 +524,7 @@ const SYNONYM_GROUPS = [
   ["台灯", "lamp", "灯光"],
   ["书架", "bookshelf", "图书"],
   ["新手引导", "引导", "教程", "导览", "帮助", "tour", "onboarding"],
-  ["3d凌空光弧", "光弧", "路线连线样式", "贴地透视", "悬停升弧", "arc_3d", "ground_xray", "hover_only"],
+  ["3d凌空光弧", "光弧", "路线连线样式", "贴地透视", "悬停升弧", "导航按需", "arc_3d", "ground_xray", "hover_only", "nav_on_demand"],
   ["照片墙", "地点照片墙", "实景照片", "相片", "photos"],
 ];
 
@@ -690,6 +690,7 @@ export function buildAllSixLayerItems(state = {}, opts = {}) {
     { id: "view:arc_3d", title: "路线样式：3D 凌空光弧", subtitle: "开启真 3D 抛物线光弧，优雅飞越所有立体建筑屋顶", icon: "✨", keywords: ["光弧", "3d光弧", "凌空光弧", "路线连线样式", "arc_3d"], action: { type: "set_route_line_mode", mode: "arc_3d" } },
     { id: "view:ground_xray", title: "路线样式：贴地透视路线", subtitle: "半透明 3D 建筑透视街道贴地路线", icon: "🛣️", keywords: ["贴地透视", "透视路线", "ground_xray"], action: { type: "set_route_line_mode", mode: "ground_xray" } },
     { id: "view:hover_only", title: "路线样式：极简纯净·悬停升弧", subtitle: "平时隐藏路线，悬停下一站或选中地标时丝滑升弧", icon: "🪄", keywords: ["悬停升弧", "极简纯净", "hover_only"], action: { type: "set_route_line_mode", mode: "hover_only" } },
+    { id: "view:nav_on_demand", title: "路线样式：仅导航与悬停显示", subtitle: "仅在通勤途中或悬停选中地标时显示路线，静息纯净无干扰", icon: "🧭", keywords: ["导航按需", "仅导航", "nav_on_demand"], action: { type: "set_route_line_mode", mode: "nav_on_demand" } },
     { id: "view:expand", title: "沉浸大图", subtitle: "收起左侧边栏，将地图舞台扩展至 100% 宽度", icon: "◧", keywords: ["沉浸", "大图", "宽屏", "expand"], action: { type: "toggle_expand" } },
     { id: "view:locate_role", title: "定位 TA", subtitle: `飞往 ${snap.role_name || "伙伴"} 当前所在地点「${snap.place_name || ""}」`, icon: "📍", keywords: ["定位ta", "定位伙伴", "找到她", "locate"], action: { type: "locate_role" } },
     { id: "view:locate_user", title: "我的位置", subtitle: "平滑飞往你的实时坐标与城市位置", icon: "📱", keywords: ["我的位置", "自己", "手机定位", "user"], action: { type: "locate_user" } },

@@ -1,48 +1,17 @@
-/**
- * 独立页按当前身份订阅 WebSocket 和 SSE。面板先轮询授权桥接，
- * 仅在回环服务确认相同窗口后切换到直连 SSE。
- * 各通道共享已送达序号，切换世界、恢复页面和认证续期均重建订阅。
- */
+/** 独立页 WebSocket/SSE 与 Dashboard 轮询自适应实时同步模块 */
 
 import { progressDecision } from "./transit-progress.js";
 import { applyMemoryChange, memoryKey } from "./memory-records.js";
 
 export const SSE_EVENT_TYPES = Object.freeze([
-  "presence_updated",
-  "presence_update",
-  "scene_update",
-  "backdrop_update",
-  "quota_update",
-  "wishlist_updated",
-  "location_enriched",
-  "art_job_update",
-  "presence_tick",
-  "mood_updated",
-  "art_job_updated",
-  "avatar_updated",
-  "album_updated",
-  "routine_moved",
-  "room_cobuild_delta",
-  "room_interaction",
-  "room_proposal_created",
-  "room_proposal_decided",
-  "indoor_layout_updated",
-  "town_cobuild_delta",
-  "town_layout_updated",
-  "town_proposal_created",
-  "world_updated",
-  "photo_pinned",
-  "photo_pin_updated",
-  "photo_pin_deleted",
-  "sleep_state_changed",
-  "memory_added",
-  "memory_deleted",
-  "itinerary_updated",
-  "user_device_update",
-  "spatial_activity",
-  "room_sync_updated",
-  "ui_prefs_updated",
-  "sync_required",
+  "presence_updated", "presence_update", "scene_update", "backdrop_update", "quota_update",
+  "wishlist_updated", "location_enriched", "art_job_update", "presence_tick", "mood_updated",
+  "art_job_updated", "avatar_updated", "album_updated", "routine_moved", "room_cobuild_delta",
+  "room_interaction", "room_proposal_created", "room_proposal_decided", "indoor_layout_updated",
+  "town_cobuild_delta", "town_layout_updated", "town_proposal_created", "world_updated",
+  "photo_pinned", "photo_pin_updated", "photo_pin_deleted", "sleep_state_changed", "memory_added",
+  "memory_deleted", "itinerary_updated", "user_device_update", "spatial_activity",
+  "room_sync_updated", "ui_prefs_updated", "sync_required",
   "resync_required",
   "cocreate_proposal_created",
   "cocreate_proposal_decided",
@@ -811,7 +780,8 @@ export class DashboardEventPoller {
   _computeNextDelay() {
     const base = this._isFastMode() ? this._fastMs : this._idleMs;
     if (this._failCount <= 0) return base;
-    return Math.min(24000, Math.round(base * Math.pow(1.6, Math.min(this._failCount, 4))));
+    const raw = Math.min(24000, Math.round(base * Math.pow(1.6, Math.min(this._failCount, 4))));
+    return Math.max(400, Math.round(raw * (0.75 + Math.random() * 0.5)));
   }
 
   _schedule(delayMs = null) {
@@ -972,7 +942,8 @@ function setupTarget(app, store, apiClient, target) {
       read = null;
       if (!active()) return;
       if (needsFull && online()) {
-        const delay = Math.min(30000, 1500 * 2 ** Math.min(failureCount++, 5));
+        const baseDelay = Math.min(30000, 1500 * 2 ** Math.min(failureCount++, 5));
+        const delay = Math.max(500, Math.round(baseDelay * (0.75 + Math.random() * 0.5)));
         retryTimer = setTimeout(() => recover(true), delay);
       } else {
         failureCount = 0;

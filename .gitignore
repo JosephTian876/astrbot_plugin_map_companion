@@ -11,7 +11,7 @@ data/*
 .pytest_cache/
 .venv/
 node_modules/
-dist/
+/dist/
 *.log
 .DS_Store
 Thumbs.db

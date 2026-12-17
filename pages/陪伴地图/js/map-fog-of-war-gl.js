@@ -662,6 +662,8 @@ export function createFogOfWarCustomLayer(
   const meshLon = Math.max(32, Math.round(Number(lonBands) || 48));
   const pulseIntervalMs = isMobile ? 220 : 90;
   let mapRef = null;
+  let glRef = null;
+  let lifecycleAc = null;
   let globeRayProg = null;
   let globeProg = null;
   let flatProg = null;
@@ -760,7 +762,26 @@ export function createFogOfWarCustomLayer(
     sdfBakeCount += 1;
   };
 
-  return {
+  const countLiveHandles = () =>
+    [quadVbo, quadIbo, sphereVbo, sphereIbo, flatVbo, flatIbo, sdfTex, cloudTex, globeRayProg, globeProg, flatProg].filter(Boolean).length;
+
+  const releaseGlResources = (gl) => {
+    for (const b of [quadVbo, quadIbo, sphereVbo, sphereIbo, flatVbo, flatIbo]) {
+      if (b && gl?.deleteBuffer) { try { gl.deleteBuffer(b); } catch (_) {} }
+    }
+    for (const t of [sdfTex, cloudTex]) {
+      if (t && typeof gl?.deleteTexture === "function") { try { gl.deleteTexture(t); } catch (_) {} }
+    }
+    for (const p of [globeRayProg, globeProg, flatProg]) {
+      if (p && gl?.deleteProgram) { try { gl.deleteProgram(p); } catch (_) {} }
+    }
+    quadVbo = quadIbo = sphereVbo = sphereIbo = flatVbo = flatIbo = null;
+    sdfTex = cloudTex = null;
+    globeRayProg = globeProg = flatProg = null;
+    globeRayLocs = globeLocs = flatLocs = null;
+  };
+
+  const layer = {
     id,
     type: "custom",
     renderingMode: "2d",
@@ -780,6 +801,8 @@ export function createFogOfWarCustomLayer(
         fallbackGlobeDraws,
         flatDraws,
         sdfTexLookupsDraws,
+        liveGlHandles: countLiveHandles(),
+        disposed: !ready && glRef === null && countLiveHandles() === 0,
       };
     },
 
@@ -820,9 +843,17 @@ export function createFogOfWarCustomLayer(
     },
 
     onAdd(map, gl) {
+      if (glRef || mapRef) layer.onRemove(mapRef, glRef);
       mapRef = map;
+      glRef = gl;
+      lifecycleAc = typeof AbortController === "function" ? new AbortController() : null;
       map?.on?.("movestart", onMoveStart);
       map?.on?.("moveend", onMoveEnd);
+      const canvasEl = map?.getCanvas?.();
+      if (canvasEl && typeof canvasEl.addEventListener === "function") {
+        const opts = lifecycleAc ? { signal: lifecycleAc.signal } : undefined;
+        canvasEl.addEventListener("webglcontextlost", () => { clearIdlePulse(); ready = false; }, opts);
+      }
       try {
         globeProg = buildProgram(gl, FOG_GLOBE_VS, FOG_FRAGMENT_SHADER);
         flatProg = buildProgram(gl, FOG_FLAT_VS, FOG_FRAGMENT_SHADER);
@@ -875,6 +906,8 @@ export function createFogOfWarCustomLayer(
             ...collectSharedUniforms(gl, globeRayProg),
           };
         } catch (_) {
+          for (const b of [quadVbo, quadIbo]) { if (b && gl?.deleteBuffer) { try { gl.deleteBuffer(b); } catch (__) {} } }
+          if (globeRayProg && gl?.deleteProgram) { try { gl.deleteProgram(globeRayProg); } catch (__) {} }
           globeRayProg = null;
           quadVbo = quadIbo = null;
         }
@@ -905,29 +938,31 @@ export function createFogOfWarCustomLayer(
 
         ready = true;
       } catch (_) {
+        releaseGlResources(gl);
         ready = false;
       }
     },
 
     onRemove(_map, gl) {
       clearIdlePulse();
+      lifecycleAc?.abort?.();
+      lifecycleAc = null;
       mapRef?.off?.("movestart", onMoveStart);
       mapRef?.off?.("moveend", onMoveEnd);
       ready = false;
-      for (const b of [quadVbo, quadIbo, sphereVbo, sphereIbo, flatVbo, flatIbo]) {
-        if (b) { try { gl.deleteBuffer(b); } catch (_) {} }
-      }
-      for (const t of [sdfTex, cloudTex]) {
-        if (t && typeof gl.deleteTexture === "function") { try { gl.deleteTexture(t); } catch (_) {} }
-      }
-      for (const p of [globeRayProg, globeProg, flatProg]) {
-        if (p) { try { gl.deleteProgram(p); } catch (_) {} }
-      }
-      quadVbo = quadIbo = sphereVbo = sphereIbo = flatVbo = flatIbo = null;
-      sdfTex = cloudTex = null;
-      globeRayProg = globeProg = flatProg = null;
+      releaseGlResources(gl || glRef);
       hasTexSupport = false;
+      lastLitFp = "";
+      lastFogStateFp = "";
+      litItems = [];
+      litCount = 0;
+      sdfDirty = true;
+      glRef = null;
       mapRef = null;
+    },
+
+    dispose(glOverride = null) {
+      layer.onRemove(mapRef, glOverride || glRef);
     },
 
     render(gl, args) {
@@ -1091,4 +1126,5 @@ export function createFogOfWarCustomLayer(
       }
     },
   };
+  return layer;
 }

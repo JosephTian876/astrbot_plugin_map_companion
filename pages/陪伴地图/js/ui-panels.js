@@ -401,7 +401,11 @@ export class UiPanels {
     const outgoing = this._collectDestinations(state, snap.place_id);
     const selection = stopSelection(state);
     const queuedNextId = selection.expected_next_place_id;
-    if (edgeCount) edgeCount.textContent = `${outgoing.length} 条路线`;
+    if (edgeCount) {
+      edgeCount.textContent = String(outgoing.length);
+      edgeCount.setAttribute?.("aria-label", `${outgoing.length} 条路线`);
+      edgeCount.title = `${outgoing.length} 条可选路线`;
+    }
     if (destList) {
       if (!outgoing.length) {
         destList.innerHTML = `<p class="mc-hint">当前地点暂无预设路线，可在「工坊」中自由连接或新增地点。</p>`;

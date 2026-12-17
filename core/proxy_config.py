@@ -102,14 +102,16 @@ ALLOWED_PROXY_SCHEMES: frozenset[str] = frozenset({
     "socks5h",
 })
 
-# Strict SSRF-safe allowlist for Tier-1 MapLibre / OSM / Esri Satellite, Dark Gray & Labels /
-# AWS Open Terrarium DEM / NASA GIBS / EOX Sentinel-2 / Tianditu / Wikipedia / Panoramax / KartaView.
+# Strict SSRF-safe allowlist for Tier-1 MapLibre / OSM / OpenFreeMap (live viewport vector 3D only,
+# zero bulk offline scraping) / Esri Satellite, Dark Gray & Labels / AWS Open Terrarium DEM /
+# NASA GIBS / EOX Sentinel-2 / Tianditu / Wikipedia / Panoramax / KartaView.
 # NEVER includes CARTO (requires API key) or Google commercial 3D / Photorealistic / StreetView / Cesium commercial mesh endpoints.
 ALLOWED_TILE_STYLE_PROXY_HOSTS: frozenset[str] = frozenset({
     "tile.openstreetmap.org",
     "a.tile.openstreetmap.org",
     "b.tile.openstreetmap.org",
     "c.tile.openstreetmap.org",
+    "tiles.openfreemap.org",
     "server.arcgisonline.com",
     "services.arcgisonline.com",
     "s3.amazonaws.com",
@@ -150,6 +152,15 @@ _PANORAMAX_MEDIA_PREFIXES: tuple[str, ...] = (
 
 # Path-prefix restrictions for multi-tenant cloud & public API hosts so SSRF cannot reach unrelated endpoints.
 ALLOWED_PROXY_HOST_PATH_PREFIXES: dict[str, tuple[str, ...]] = {
+    "tiles.openfreemap.org": (
+        "/styles/",
+        "/planet",
+        "/backup_planet",
+        "/sprites/",
+        "/fonts/",
+        "/natural_earth/",
+        "/media/",
+    ),
     "s3.amazonaws.com": ("/elevation-tiles-prod/terrarium/",),
     "services.arcgisonline.com": (
         "/arcgis/rest/services/reference/",

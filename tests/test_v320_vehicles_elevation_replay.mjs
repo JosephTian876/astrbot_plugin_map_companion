@@ -513,7 +513,7 @@ test("v3.2.0 strict invariants: JS <= 1200L + new file caps + node --check + 0 p
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
-        if (ent.name === "vendor" || ent.name === "node_modules") continue;
+        if (ent.name === "vendor" || ent.name === "dist" || ent.name === "node_modules") continue;
         out.push(...walkFiles(full, exts));
       } else if (exts.some((ext) => ent.name.endsWith(ext))) {
         out.push(full);

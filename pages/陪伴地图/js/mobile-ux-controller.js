@@ -27,6 +27,7 @@ import {
   registerNativeDownloadResultHandler,
   resolveCanonicalTheme,
 } from "./android-bridge-helpers.js";
+import { resolveKnownThemeOrNull } from "./ecosystem-bridge.js";
 export { createAndroidBridge };
 
 let _sheetsRendererPromise = null;
@@ -84,14 +85,19 @@ function clamp(v, lo, hi) {
 }
 
 export function parseEmbedParams(searchStr = "") {
-  const out = { embed: "", isAndroidEmbed: false, themeParam: "" };
+  const out = { embed: "", isAndroidEmbed: false, themeParam: "", isGenericThemeParam: false, locksEmbedTheme: false };
   try {
     const sp = new URLSearchParams(String(searchStr || ""));
     const embed = String(sp.get("embed") || "").trim().toLowerCase();
     const theme = String(sp.get("theme") || "").trim().toLowerCase();
     out.embed = embed;
     out.isAndroidEmbed = embed === "android";
-    out.themeParam = theme === "dark" || theme === "light" ? theme : "";
+    const isGeneric = theme === "dark" || theme === "light";
+    out.themeParam = isGeneric
+      ? theme
+      : (resolveKnownThemeOrNull(theme) || "");
+    out.isGenericThemeParam = isGeneric;
+    out.locksEmbedTheme = Boolean(out.themeParam) && (out.isAndroidEmbed || !isGeneric);
   } catch (_) {
     /* ignore malformed query */
   }
@@ -151,7 +157,7 @@ export class MobileUxController {
     this._indoorObserver = null;
     this._indoorTransform = { scale: 1, x: 0, y: 0 };
     this._webglBannerDismissed = false;
-    this._embedThemeLocked = Boolean(this.params.themeParam);
+    this._embedThemeLocked = Boolean(this.params.locksEmbedTheme);
     this._resizeRaf = null;
     this._lastActiveView = store.state?.activeView || "map";
     this._suppressNextViewCallback = false;
@@ -211,8 +217,15 @@ export class MobileUxController {
       document.documentElement.dataset.embed = "android";
       document.documentElement.classList.add("mc-embed-android");
     }
-    if (this.params.themeParam) {
+    if (this.params.isAndroidEmbed && this.params.themeParam) {
       this.applyEmbedTheme(this.params.themeParam);
+    } else if (this.params.locksEmbedTheme && this.params.themeParam) {
+      const target = resolveCanonicalTheme(this.params.themeParam, "dawn");
+      if (this.app?.ecosystemBridge?.applySyncedTheme) {
+        this.app.ecosystemBridge.applySyncedTheme(target, { persist: false, broadcast: false });
+      } else {
+        document.documentElement.dataset.theme = target;
+      }
     }
 
     this._syncViewportClass();

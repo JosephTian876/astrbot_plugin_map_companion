@@ -222,17 +222,23 @@ export class VnSceneStage {
     }
   }
 
+  _currentActiveView() {
+    return (this.callbacks?.store || store)?.state?.activeView || this.state?.activeView || "";
+  }
+
   startWeatherLoop() {
     this._weatherLoopWanted = true;
     this._bindVisibilityGuard();
     if (this._running) return;
     if (typeof document !== "undefined" && document.hidden) return;
-    if (this.state && this.state.activeView && this.state.activeView !== "scene") return;
+    const view = this._currentActiveView();
+    if (view && view !== "scene") return;
     this._running = true;
     this._lastTime = typeof performance !== "undefined" ? performance.now() : Date.now();
     const tick = (now) => {
       if (!this._running) return;
-      if ((typeof document !== "undefined" && document.hidden) || (this.state?.activeView && this.state.activeView !== "scene")) {
+      const curView = this._currentActiveView();
+      if ((typeof document !== "undefined" && document.hidden) || (curView && curView !== "scene")) {
         this._pauseWeatherRafOnly();
         return;
       }
@@ -255,9 +261,10 @@ export class VnSceneStage {
   _bindVisibilityGuard() {
     if (this._boundVis || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
     this._boundVis = () => {
+      const curView = this._currentActiveView();
       if (document.hidden) {
         this._pauseWeatherRafOnly();
-      } else if (this._weatherLoopWanted && (!this.state?.activeView || this.state.activeView === "scene")) {
+      } else if (this._weatherLoopWanted && (!curView || curView === "scene")) {
         this.startWeatherLoop();
       }
     };

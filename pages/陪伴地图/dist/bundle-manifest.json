@@ -1,0 +1,49 @@
+{
+  "bundler": "esbuild@0.28.2",
+  "license": "MIT",
+  "format": "esm",
+  "splitting": true,
+  "boot_entry": "dist/boot.js",
+  "css_bundle": "dist/app.css",
+  "static_boot_js": [
+    "dist/boot.js",
+    "dist/chunks/chunk-GJTGPYK2.js"
+  ],
+  "lazy_chunks": [
+    {
+      "file": "dist/chunks/mc-virtual_lazy-panels-MPBNWHAX.js",
+      "bytes": 762106
+    }
+  ],
+  "all_js_outputs": [
+    {
+      "file": "dist/boot.js",
+      "bytes": 112018
+    },
+    {
+      "file": "dist/chunks/chunk-GJTGPYK2.js",
+      "bytes": 1042088
+    },
+    {
+      "file": "dist/chunks/mc-virtual_lazy-panels-MPBNWHAX.js",
+      "bytes": 762106
+    }
+  ],
+  "css_outputs": [
+    {
+      "file": "dist/app.css",
+      "bytes": 378844
+    }
+  ],
+  "cold_start_assets": [
+    "index.html",
+    "assets/plugin-icon.png",
+    "vendor/maplibre-gl.css",
+    "dist/app.css",
+    "dist/boot.js",
+    "dist/chunks/chunk-GJTGPYK2.js",
+    "vendor/maplibre-gl.js"
+  ],
+  "cold_start_request_count": 7,
+  "total_dist_bytes": 2295056
+}

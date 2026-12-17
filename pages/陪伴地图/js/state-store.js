@@ -1,13 +1,6 @@
-/**
- * 陪伴地图 · 单一真相源响应式状态仓 (Pub/Sub Store)
- * ----------------------------------------------------------------------------
- * 核心不变量：
- * 1. 所有天气、太阳时段、室内外状态、情绪、地点记录严格取自 `scene_snapshot`。
- * 2. `getPlaceLogsStrict(placeId)` 强制校验 `log.place_id === placeId`，零跨地点污染。
- * 3. `applyBootstrap` 与局部更新均通知订阅器并同步 DOM 主题与轻量化属性。
- */
+/** 陪伴地图 · 单一真相源响应式状态仓 (Pub/Sub Store · 严格 place_id 隔离与 DOM 主题同步) */
 
-import { displayTheme, readThemeFromSearch, registerSafeStorageAdapter, resolveCanonicalTheme } from "./ecosystem-bridge.js";
+import { displayTheme, registerSafeStorageAdapter, resolveBootstrapUrlTheme, resolveCanonicalTheme } from "./ecosystem-bridge.js";
 import { normalizeClientMapLayerMode, resolveInitialMapLayerMode, resolveUserFocusLatLng } from "./map-layer-prefs.js";
 import { detectPageScope } from "./page-scope.js";
 import { mergeTransitDelta } from "./transit-progress.js";
@@ -173,7 +166,7 @@ export function mergeUiPrefs(prev = {}, raw = {}, { partial = false } = {}) {
   next.onboarding_completed = typeof raw.onboarding_completed === "boolean" ? raw.onboarding_completed : !!prev.onboarding_completed;
   next.onboarding_version = Math.max(0, Number(raw.onboarding_version ?? prev.onboarding_version) || 0);
   const mode = raw.route_line_mode ?? prev.route_line_mode;
-  next.route_line_mode = ["arc_3d", "ground_xray", "hover_only"].includes(mode) ? mode : "arc_3d";
+  next.route_line_mode = ["arc_3d", "ground_xray", "hover_only", "nav_on_demand"].includes(mode) ? mode : "arc_3d";
   if ("map_layer_mode" in raw) {
     const layer = normalizeClientMapLayerMode(raw.map_layer_mode, null);
     if (layer) next.map_layer_mode = layer;
@@ -702,8 +695,9 @@ class StateStore {
       ...(data.config || {}),
     };
     const isInitialBootstrap = Boolean(previous.isLoading);
+    const cottageTheme = data.companion_snapshot?.ui_theme || config.cottage_ui_theme || scene_snapshot?.ui_theme || "";
     const urlThemeOverride =
-      typeof window !== "undefined" ? readThemeFromSearch(window.location?.search || "") : null;
+      typeof window !== "undefined" ? resolveBootstrapUrlTheme(window.location?.search || "", config, cottageTheme) : null;
     if (urlThemeOverride && isInitialBootstrap) {
       config.ui_theme = urlThemeOverride;
     } else if (!config.ui_theme && world?.theme_id) {

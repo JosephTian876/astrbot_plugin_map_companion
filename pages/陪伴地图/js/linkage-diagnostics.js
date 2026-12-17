@@ -38,9 +38,9 @@ export async function openCottageAuthAction(app, store) {
       win: typeof window !== "undefined" ? window : null,
       onToast: (m, t, d) => app?.ui?.toast?.(m, t, d),
     });
-    app?.ui?.toast?.("请在陪伴小屋「管理 → 外部同频授权」确认勾选头像、日程与天气权限。", "info", 4200);
+    app?.ui?.toast?.("请在陪伴小屋「行动 → 外部插件授权」确认勾选头像、日程与天气权限。", "info", 4200);
   } catch (_) {
-    app?.ui?.toast?.("请打开陪伴小屋「管理 → 外部同频授权」调整同步权限。", "info", 3800);
+    app?.ui?.toast?.("请打开陪伴小屋「行动 → 外部插件授权」调整同步权限。", "info", 3800);
   }
 }
 
@@ -225,7 +225,9 @@ export function resolveLinkageDiagnostics(state = {}) {
       badgeLabel: "已联动小屋",
       tone: "ok",
       cls: "is-full",
-      summary: "已与陪伴小屋完成完整同频，头像、今日日程、实况天气与主题均自动保持一致。",
+      summary: themeOk
+        ? "已与陪伴小屋完成完整同频，头像、今日日程、实况天气与主题均自动保持一致。"
+        : "头像、今日日程与实况天气已与陪伴小屋同步（界面主题按你的手动选择固定）。",
     },
   };
   const chosen = metaByStatus[status] || metaByStatus.standalone;
@@ -481,7 +483,7 @@ export function openLinkageDiagnosticPopover(anchorEl, state, { onNavigateCottag
           <div class="mc-lp-item ${it.ok ? "is-ok" : "is-off"}" data-linkage-item="${esc(it.id)}">
             <span class="mc-lp-dot" aria-hidden="true"></span>
             <span class="mc-lp-label">${esc(it.label)}</span>
-            <span class="mc-lp-detail">${esc(it.detail)}</span>
+            <span class="mc-lp-detail" title="${esc(it.detail)}">${esc(it.detail)}</span>
           </div>
         `
       )
@@ -524,9 +526,23 @@ export function openLinkageDiagnosticPopover(anchorEl, state, { onNavigateCottag
     });
   };
 
+  const positionPopover = () => {
+    if (typeof anchorEl?.getBoundingClientRect !== "function" || !pop.style) return;
+    const rect = anchorEl.getBoundingClientRect();
+    const vw = typeof window !== "undefined" ? window.innerWidth || 1280 : 1280;
+    const width = Math.min(340, Math.max(260, vw - 24));
+    const left = Math.max(12, Math.min(rect.left || 14, vw - width - 12));
+    const top = Math.max(44, (rect.bottom || 52) + 8);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  };
+
+  const popAc = typeof AbortController === "function" ? new AbortController() : null;
   const closePop = () => {
+    popAc?.abort?.();
     document.removeEventListener?.("keydown", onKey);
     document.removeEventListener?.("click", onOutside, true);
+    if (typeof window !== "undefined") window.removeEventListener?.("resize", positionPopover);
     anchorEl?.setAttribute?.("aria-expanded", "false");
     pop.remove?.();
     onClose?.();
@@ -546,25 +562,19 @@ export function openLinkageDiagnosticPopover(anchorEl, state, { onNavigateCottag
   };
 
   pop._mcClose = closePop;
+  pop.dispose = closePop;
   pop._mcUpdate = (nextState) => renderBody(nextState);
+  pop.setAttribute("tabindex", "-1");
   renderBody(state);
-
-  // 紧贴触发胶囊下方定位，并防溢出视口左右边缘
-  if (typeof anchorEl?.getBoundingClientRect === "function") {
-    const rect = anchorEl.getBoundingClientRect();
-    const vw = typeof window !== "undefined" ? window.innerWidth || 1280 : 1280;
-    const width = Math.min(340, Math.max(260, vw - 24));
-    const left = Math.max(12, Math.min(rect.left || 14, vw - width - 12));
-    const top = Math.max(44, (rect.bottom || 52) + 8);
-    if (pop.style) {
-      pop.style.left = `${Math.round(left)}px`;
-      pop.style.top = `${Math.round(top)}px`;
-    }
-  }
+  positionPopover();
 
   anchorEl?.setAttribute?.("aria-expanded", "true");
-  document.addEventListener?.("keydown", onKey);
-  document.addEventListener?.("click", onOutside, true);
+  document.addEventListener?.("keydown", onKey, popAc ? { signal: popAc.signal } : undefined);
+  document.addEventListener?.("click", onOutside, popAc ? { capture: true, signal: popAc.signal } : true);
+  if (typeof window !== "undefined") {
+    window.addEventListener?.("resize", positionPopover, popAc ? { passive: true, signal: popAc.signal } : { passive: true });
+  }
   document.body.appendChild(pop);
+  pop.focus?.({ preventScroll: true });
   return pop;
 }

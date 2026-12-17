@@ -397,7 +397,10 @@ test("[P0-5] Luxury Mobile HUD mounts mode bar + 4-group rail, syncs state, and 
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
   const assetVer = html.match(/<meta\s+name="mc-asset-version"\s+content="([^"]+)"/i)?.[1] || "";
   assert.ok(assetVer === metaVer || (metaVer === "1.1.0" && assetVer === "1.1.1"), `mc-asset-version (${assetVer}) must align with metadata (${metaVer}) or target 1.1.1`);
-  assert.ok(html.includes(`./css/mobile-responsive.css?v=${assetVer}`));
+  assert.ok(
+    html.includes(`./css/mobile-responsive.css?v=${assetVer}`) || html.includes(`./dist/app.css?v=${assetVer}`),
+    "index.html must load bundled ./dist/app.css or ./css/mobile-responsive.css with current version"
+  );
   assert.ok(html.includes(`./js/app.js?v=${assetVer}`));
   assert.equal(html.includes("?v=4.1.0"), false, "index.html must have 0 stale ?v=4.1.0");
   assert.ok((html.match(/rel=["']modulepreload["']/g) || []).length <= 10);

@@ -1,15 +1,4 @@
-/**
- * 陪伴地图 · 双通道 API 与 WebSocket 客户端
- * ----------------------------------------------------------------------------
- * 自动识别运行环境：
- * 1. AstrBot Dashboard 内嵌 iframe (window.AstrBotPluginView / window.AstrBotPluginPage)
- *    -> 严格遵循 AstrBot PluginViewFrame 桥接契约：
- *       endpoint 路径绝不含 `?` / `#` / `://` / `\` / `.` / `..`，
- *       查询参数统一作为第二参数 `params` 传入 `apiGet("page/<route>", params)`！
- * 2. 独立移动端 Web 服务 (standalone aiohttp server / 手机 `/map/*` 反向代理)
- *    -> 逻辑路由映射为 `./api/<route>` + 自动重连 WebSocket (`./ws`)
- * 所有接口路径严格对齐 `docs/API_CONTRACT.md`。
- */
+/** 陪伴地图 · 双通道 API 与 WebSocket 客户端 (Dashboard iframe / 独立站 ./api/* + ./ws) */
 
 import { performAndroidHapticFeedback, postAndroidChannelMessage, probeStandaloneAuthPing, resolveAppBaseDirUrl, resolveAppRelativeUrl } from "./app-transport.js";
 import {

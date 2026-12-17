@@ -1,3 +1,4 @@
+@layer overrides {
 /* ============================================================================
    陪伴地图 · 移动端与嵌入 WebUI 旗舰响应式设计系统 (mobile-responsive.css)
    ----------------------------------------------------------------------------
@@ -71,7 +72,7 @@
 }
 
 .mc-offline-reconnect-pill[hidden] {
-  display: none !important;
+  display: none;
 }
 
 .mc-offline-pill-dot {
@@ -109,7 +110,7 @@
   #view-map .mc-map-fab-stack,
   #view-map .mc-ge-orbit-toast,
   #view-map .mc-place-popover:not(.is-open) {
-    display: none !important;
+    display: none;
   }
 }
 
@@ -118,7 +119,7 @@
    ============================================================================ */
 :root.mc-mobile-ui,
 :root[data-embed="android"] {
-  --mc-m-topbar-h: 44px;
+  --mc-m-topbar-h: 54px;
   --mc-m-sheet-peek: 74px;
 }
 
@@ -132,7 +133,7 @@
 }
 
 :root[data-embed="android"] .mc-embed-menu-btn {
-  display: inline-flex !important;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 30px;
@@ -155,7 +156,7 @@
 }
 
 :root[data-embed="android"] #btn-m-rail-menu:not([hidden]) {
-  display: inline-flex !important;
+  display: inline-flex;
 }
 
 :root.mc-mobile-ui,
@@ -180,14 +181,14 @@
 
 :root.mc-mobile-ui .mc-sidebar,
 :root[data-embed="android"] .mc-sidebar {
-  display: none !important;
+  display: none;
 }
 
 :root.mc-mobile-ui:not([data-embed="android"]) .mc-topbar {
-  height: calc(var(--mc-m-topbar-h, 44px) + env(safe-area-inset-top, 0px));
-  min-height: var(--mc-m-topbar-h, 44px);
-  padding: env(safe-area-inset-top, 0px) calc(8px + env(safe-area-inset-right, 0px)) 0 calc(8px + env(safe-area-inset-left, 0px));
-  gap: 6px;
+  height: calc(var(--mc-m-topbar-h, 54px) + env(safe-area-inset-top, 0px));
+  min-height: var(--mc-m-topbar-h, 54px);
+  padding: env(safe-area-inset-top, 0px) calc(4px + env(safe-area-inset-right, 0px)) 0 calc(4px + env(safe-area-inset-left, 0px));
+  gap: 4px;
   flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
@@ -215,14 +216,14 @@
 :root[data-embed="android"] #btn-open-workshop,
 :root[data-embed="android"] #btn-open-skills,
 :root[data-embed="android"] #btn-open-settings {
-  display: none !important;
+  display: none;
 }
 
 :root.mc-mobile-ui .mc-topbar-left,
 :root[data-embed="android"] .mc-topbar-left {
   flex: 1 1 auto;
   min-width: 0;
-  gap: 6px;
+  gap: 4px;
   align-items: center;
 }
 
@@ -230,14 +231,43 @@
 :root[data-embed="android"] .mc-brand {
   flex: 0 0 auto;
   min-width: 0;
-  max-width: 30px;
+  max-width: 44px;
 }
 
 :root.mc-mobile-ui .mc-brand-mark,
 :root[data-embed="android"] .mc-brand-mark {
-  width: 28px;
-  height: 28px;
+  position: relative;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px;
   border-radius: var(--mc-r-sm);
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+:root.mc-mobile-ui .mc-brand-mark::after {
+  content: "";
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--mc-surface);
+  background: var(--mc-text-faint);
+  pointer-events: none;
+}
+
+:root.mc-mobile-ui .mc-brand-mark.is-linkage-full::after {
+  background: var(--mc-ok);
+}
+
+:root.mc-mobile-ui .mc-brand-mark.is-linkage-pending::after,
+:root.mc-mobile-ui .mc-brand-mark.is-linkage-partial::after {
+  background: var(--mc-warn);
 }
 
 :root.mc-mobile-ui .mc-triad,
@@ -245,7 +275,7 @@
   flex: 1 1 auto;
   min-width: 0;
   max-width: 248px;
-  height: 34px;
+  height: 52px;
   padding: 3px;
   gap: 2px;
   border-radius: var(--mc-r-track);
@@ -253,10 +283,12 @@
 
 :root.mc-mobile-ui .mc-triad-btn,
 :root[data-embed="android"] .mc-triad-btn {
+  position: relative;
   flex: 1 1 0;
-  min-width: 0;
-  height: 26px;
-  padding: 0 6px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0 4px;
   border-radius: var(--mc-r-control);
   font-size: 12.5px;
   font-weight: 500;
@@ -266,12 +298,12 @@
 
 :root.mc-mobile-ui .mc-triad-btn.has-mobile-short > span:not(.mc-triad-short),
 :root[data-embed="android"] .mc-triad-btn.has-mobile-short > span:not(.mc-triad-short) {
-  display: none !important;
+  display: none;
 }
 
 :root.mc-mobile-ui .mc-triad-btn.has-mobile-short > .mc-triad-short,
 :root[data-embed="android"] .mc-triad-btn.has-mobile-short > .mc-triad-short {
-  display: inline !important;
+  display: inline;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -280,19 +312,22 @@
 :root.mc-mobile-ui .mc-topbar-right,
 :root[data-embed="android"] .mc-topbar-right {
   flex: 0 0 auto;
-  gap: 5px;
+  gap: 3px;
   align-items: center;
 }
 
+:root.mc-mobile-ui #btn-return-cottage,
 :root.mc-mobile-ui #btn-open-global-search,
 :root.mc-mobile-ui #btn-mobile-overflow,
+:root[data-embed="android"] #btn-return-cottage,
 :root[data-embed="android"] #btn-open-global-search,
 :root[data-embed="android"] #btn-mobile-overflow {
-  display: inline-flex !important;
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
-  min-height: 34px;
+  position: relative;
+  display: inline-flex;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0;
   border-radius: var(--mc-r-md);
   align-items: center;
@@ -304,9 +339,25 @@
   cursor: pointer;
 }
 
+:root.mc-mobile-ui #btn-return-cottage[hidden],
+:root[data-embed="android"] #btn-return-cottage[hidden] {
+  display: none;
+}
+
+:root.mc-mobile-ui .mc-gs-input,
+:root.mc-mobile-ui .mc-input,
+:root.mc-mobile-ui .mc-select,
+:root.mc-mobile-ui .mc-textarea,
+:root[data-embed="android"] .mc-gs-input,
+:root[data-embed="android"] .mc-input,
+:root[data-embed="android"] .mc-select,
+:root[data-embed="android"] .mc-textarea {
+  font-size: 16px;
+}
+
 :root.mc-mobile-ui #btn-open-global-search .mc-btn-label-hide-xs,
 :root[data-embed="android"] #btn-open-global-search .mc-btn-label-hide-xs {
-  display: none !important;
+  display: none;
 }
 
 /* ============================================================================
@@ -332,7 +383,7 @@
 :root[data-embed="android"] #view-map .mc-place-popover:not(.is-open),
 :root[data-embed="android"] #view-map .mc-vector-backdrop-bar,
 :root[data-embed="android"] #view-map .mc-custom-zoom-controls {
-  display: none !important;
+  display: none;
 }
 
 /* 移动端 & Android 嵌入：点选地图图钉后弹出清晰可触控的地点操作浮卡，置于底抽屉预览栏之上 */
@@ -428,83 +479,15 @@
   #view-map .mc-map-load-choices button { flex: 1 0 auto; }
 }
 
-/* Native MapLibre attribution stays above the scale and outside the tool rail. */
-#view-map .mc-map-credits {
-  inset: auto auto 104px 12px;
-  display: flex;
-  align-items: center;
-  width: max-content;
-  max-width: calc(100% - 88px);
-  z-index: 23;
-  gap: 4px;
+/* Floating map canvas attribution bar is hidden (attributions live in README / THIRD_PARTY_NOTICES / Settings). */
+#view-map {
+  --mc-credit-height: 0px;
 }
-#view-map .mc-map-credit:not([hidden]),
-#view-map .mc-map-credits .maplibregl-ctrl-attrib.maplibregl-compact {
-  background: var(--mc-veil-strong);
-  color: var(--mc-text-strong);
-  border: 1px solid var(--mc-line);
-  border-radius: var(--mc-r-sm);
-  font: 600 11px/1.3 system-ui, sans-serif;
-  pointer-events: auto;
+#view-map .mc-map-credits,
+#view-map .mc-map-credit,
+#view-map .maplibregl-ctrl-attrib {
+  display: none;
 }
-#view-map .mc-map-credit:not([hidden]) {
-  display: inline-flex;
-  align-items: center;
-  box-sizing: border-box;
-  min-height: 36px;
-  min-width: 0;
-  padding: 3px 5px;
-  text-underline-offset: 2px;
-  overflow-wrap: anywhere;
-}
-#view-map .mc-map-credits .maplibregl-ctrl-attrib.maplibregl-compact {
-  margin: 0;
-  flex: 0 0 36px;
-  order: -1;
-  padding: 0;
-  min-height: 36px;
-  position: relative;
-}
-#view-map .mc-map-credits .maplibregl-ctrl-attrib-button {
-  position: static;
-  width: 36px;
-  height: 36px;
-  border-radius: inherit;
-  background: none;
-  color: inherit;
-  display: grid;
-  place-items: center;
-  font-size: 16px;
-}
-#view-map .mc-map-credits .maplibregl-ctrl-attrib-button::before {
-  content: "";
-  width: 20px;
-  height: 20px;
-  border: 1.5px solid currentColor;
-  border-radius: 50%;
-  background: radial-gradient(circle at 50% 26%, currentColor 1px, transparent 1.5px),
-    linear-gradient(currentColor, currentColor) center 70% / 2px 7px no-repeat;
-}
-#view-map .mc-map-credits .maplibregl-ctrl-attrib::after { display: none; }
-#view-map .mc-map-credits .maplibregl-ctrl-attrib-inner {
-  position: absolute;
-  bottom: calc(100% + 5px);
-  left: 0;
-  overflow: auto;
-  max-height: 25vh;
-  box-sizing: border-box;
-  width: min(330px, 100vw - 88px);
-  padding: 10px;
-  background: var(--mc-veil-strong);
-  color: var(--mc-text-strong);
-  border: 1px solid var(--mc-line);
-  border-radius: var(--mc-r-sm);
-  font-size: 12px;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-#view-map .mc-map-credits a { color: inherit; text-decoration: underline; }
-#view-map .mc-map-credits :focus-visible { outline: 2px solid var(--mc-accent); outline-offset: 2px; }
 :root.mc-mobile-ui #view-map {
   --mc-m-left: calc(10px + env(safe-area-inset-left, 0px));
   --mc-m-right: calc(10px + env(safe-area-inset-right, 0px));
@@ -730,7 +713,7 @@
 
 :root.mc-mobile-ui .mc-m-mode-ico-btn,
 :root[data-embed="android"] .mc-m-mode-ico-btn {
-  display: inline-flex !important;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 44px;
@@ -791,7 +774,7 @@
 :root.mc-mobile-ui #view-map:not(.is-m-search-open) .mc-ge-search-dropdown,
 :root[data-embed="android"] #view-map:not(.is-m-search-open) .mc-ge-search-bar,
 :root[data-embed="android"] #view-map:not(.is-m-search-open) .mc-ge-search-dropdown {
-  display: none !important;
+  display: none;
 }
 
 :root.mc-mobile-ui #view-map:not(.is-m-search-open) .mc-ge-knowledge-card:not([hidden]),
@@ -807,8 +790,9 @@
 
 :root.mc-mobile-ui #view-map .mc-ge-search-bar,
 :root[data-embed="android"] #view-map .mc-ge-search-bar {
-  height: 36px;
-  padding: 0 8px 0 12px;
+  height: 48px;
+  min-height: 48px;
+  padding: 0 4px 0 10px;
   border-radius: var(--mc-r-pill);
   background: var(--mc-veil-strong);
   border: 1px solid var(--mc-line-firm);
@@ -819,17 +803,19 @@
 
 :root.mc-mobile-ui .mc-m-search-close,
 :root[data-embed="android"] .mc-m-search-close {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
-  min-width: 28px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   border-radius: 50%;
   border: 0;
   background: var(--mc-surface-sunken);
   color: var(--mc-text-strong);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 700;
   cursor: pointer;
   flex-shrink: 0;
@@ -843,7 +829,7 @@
 :root.mc-mobile-ui #view-map .mc-ge-search-input,
 :root[data-embed="android"] #view-map .mc-ge-search-input {
   color: var(--mc-text-strong);
-  font-size: 15px;
+  font-size: 16px;
   line-height: 1.25;
 }
 
@@ -854,10 +840,13 @@
 
 :root.mc-mobile-ui #view-map .mc-ge-search-clear,
 :root[data-embed="android"] #view-map .mc-ge-search-clear {
+  position: relative;
   background: var(--mc-surface-sunken);
   color: var(--mc-text-strong);
-  width: 24px;
-  height: 24px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
 }
 
 :root.mc-mobile-ui #view-map .mc-ge-search-dropdown,
@@ -981,7 +970,7 @@
 
 :root.mc-mobile-ui .mc-m-search-fallback[hidden],
 :root[data-embed="android"] .mc-m-search-fallback[hidden] {
-  display: none !important;
+  display: none;
 }
 
 /* 美学封神 #5: 移动端统一顶栏垂直 Flex 浮条堆栈（ETA / 测距 / WebGL 提示自动顺排，彻底零碰撞） */
@@ -1004,11 +993,11 @@
 
 :root.mc-mobile-ui .mc-m-top-stack > *,
 :root[data-embed="android"] .mc-m-top-stack > * {
-  position: relative !important;
-  top: auto !important;
-  left: auto !important;
-  right: auto !important;
-  transform: none !important;
+  position: relative;
+  top: auto;
+  left: auto;
+  right: auto;
+  transform: none;
   width: 100%;
   max-width: 100%;
   pointer-events: auto;
@@ -1035,7 +1024,7 @@
 
 :root.mc-mobile-ui .mc-m-webgl-banner[hidden],
 :root[data-embed="android"] .mc-m-webgl-banner[hidden] {
-  display: none !important;
+  display: none;
 }
 
 :root.mc-mobile-ui .mc-m-webgl-banner-close,
@@ -1072,7 +1061,7 @@
 
 :root.mc-mobile-ui .mc-m-measure-bar[hidden],
 :root[data-embed="android"] .mc-m-measure-bar[hidden] {
-  display: none !important;
+  display: none;
 }
 
 /* 实时出行 ETA 进度 HUD（避让右侧 42px 图标轨，严格零碰撞） */
@@ -1093,7 +1082,7 @@
 
 :root.mc-mobile-ui .mc-hud-travel-eta[hidden],
 :root[data-embed="android"] .mc-hud-travel-eta[hidden] {
-  display: none !important;
+  display: none;
 }
 
 :root.mc-mobile-ui .mc-hud-travel-eta .mc-hud-eta-body,
@@ -1149,8 +1138,10 @@
 :root.mc-mobile-ui .mc-m-rail-btn,
 :root[data-embed="android"] .mc-m-rail-btn {
   position: relative;
-  width: 40px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -1167,12 +1158,12 @@
 
 :root.mc-mobile-ui .mc-m-rail-group[data-m-rail-group="locate"] .mc-m-rail-btn,
 :root[data-embed="android"] .mc-m-rail-group[data-m-rail-group="locate"] .mc-m-rail-btn {
-  height: 38px;
+  height: 44px;
 }
 
 :root.mc-mobile-ui .mc-m-rail-zoom .mc-m-rail-btn,
 :root[data-embed="android"] .mc-m-rail-zoom .mc-m-rail-btn {
-  height: 34px;
+  height: 44px;
   font-size: 17px;
   font-weight: 600;
 }
@@ -1227,7 +1218,7 @@
 
 :root.mc-mobile-ui .mc-m-rail-btn[hidden],
 :root[data-embed="android"] .mc-m-rail-btn[hidden] {
-  display: none !important;
+  display: none;
 }
 
 /* 轻点空白沉浸观球：优雅退隐浮层 (220ms cubic-bezier(0.22, 1, 0.36, 1)) */
@@ -1282,7 +1273,7 @@
 
 :root.mc-mobile-ui .mc-m-locate-pop[hidden],
 :root[data-embed="android"] .mc-m-locate-pop[hidden] {
-  display: none !important;
+  display: none;
 }
 
 :root.mc-mobile-ui .mc-m-locate-opt,
@@ -1314,7 +1305,7 @@
 
 :root.mc-mobile-ui .mc-m-locate-opt[hidden],
 :root[data-embed="android"] .mc-m-locate-opt[hidden] {
-  display: none !important;
+  display: none;
 }
 
 @media (max-height: 375px) and (min-width: 450px) {
@@ -1485,8 +1476,10 @@
 :root.mc-mobile-ui .mc-m-compass-btn,
 :root[data-embed="android"] .mc-m-compass-btn {
   pointer-events: auto;
-  width: 38px;
-  height: 38px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   border-radius: 50%;
   border: 1px solid var(--mc-line-firm);
   background: var(--mc-veil-strong);
@@ -1501,7 +1494,7 @@
 :root.mc-mobile-ui #mc-mobile-scale-pill[hidden],
 :root.mc-mobile-ui .mc-m-compass-btn[hidden],
 :root[data-embed="android"] .mc-m-compass-btn[hidden] {
-  display: none !important;
+  display: none;
 }
 
 :root.mc-mobile-ui #mc-mobile-bottom-chrome {
@@ -1583,7 +1576,7 @@
 /* 三档丝滑拖拽 Apple-Maps Bottom Sheet (peek 70px / half 46dvh / full 82dvh) */
 :root.mc-mobile-ui .mc-mobile-sheet,
 :root[data-embed="android"] .mc-mobile-sheet {
-  display: flex !important;
+  display: flex;
   flex-direction: column;
   position: fixed;
   left: 0;
@@ -1607,7 +1600,7 @@
 
 :root.mc-mobile-ui .mc-mobile-sheet.is-dragging,
 :root[data-embed="android"] .mc-mobile-sheet.is-dragging {
-  transition: none !important;
+  transition: none;
 }
 
 :root.mc-mobile-ui .mc-mobile-sheet[data-snap="peek"] {
@@ -1733,12 +1726,14 @@
 
 :root.mc-mobile-ui #btn-sheet-peek-cta,
 :root[data-embed="android"] #btn-sheet-peek-cta {
-  display: inline-flex !important;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 32px;
-  padding: 0 11px;
+  min-width: 44px;
+  min-height: 44px;
+  height: auto;
+  padding: 6px 12px;
   border-radius: var(--mc-r-md);
   border: 0;
   background: var(--mc-accent-solid);
@@ -1828,10 +1823,10 @@
 :root.mc-mobile-ui #view-scene .mc-scene-topbar,
 :root[data-embed="android"] #view-scene .mc-scene-topbar {
   flex: 0 0 auto;
-  flex-direction: row !important;
-  align-items: center !important;
+  flex-direction: row;
+  align-items: center;
   justify-content: space-between;
-  flex-wrap: nowrap !important;
+  flex-wrap: nowrap;
   gap: 8px;
   padding: calc(8px + env(safe-area-inset-top, 0px)) calc(10px + env(safe-area-inset-right, 0px)) 6px calc(10px + env(safe-area-inset-left, 0px));
 }
@@ -1840,7 +1835,7 @@
 :root[data-embed="android"] #view-scene .mc-scene-place-pill {
   flex: 1 1 auto;
   min-width: 0;
-  max-width: none !important;
+  max-width: none;
   padding: 6px 10px;
   border-radius: var(--mc-r-subcard);
   gap: 1px;
@@ -1871,8 +1866,8 @@
   justify-content: flex-end;
   gap: 6px;
   flex-wrap: nowrap;
-  overflow: visible !important;
-  padding-bottom: 0 !important;
+  overflow: visible;
+  padding-bottom: 0;
 }
 
 /* 收纳溢出的次级按钮到 ··· 场景菜单底抽屉，彻底消灭右缘裁切 */
@@ -1890,7 +1885,7 @@
 :root[data-embed="android"] #btn-scene-indoor,
 :root[data-embed="android"] #btn-scene-open-album,
 :root[data-embed="android"] #btn-toggle-scene-drawer {
-  display: none !important;
+  display: none;
 }
 
 :root.mc-mobile-ui #scene-art-split-pill,
@@ -1908,7 +1903,7 @@
   min-height: 36px;
   padding: 6px 8px 6px 10px;
   font-size: 12px;
-  border-radius: 0 !important;
+  border-radius: 0;
   white-space: nowrap;
   max-width: 118px;
   overflow: hidden;
@@ -1917,11 +1912,11 @@
 
 :root.mc-mobile-ui #btn-scene-custom-art-trigger,
 :root[data-embed="android"] #btn-scene-custom-art-trigger {
-  min-height: 36px;
-  width: 30px;
-  min-width: 30px;
+  min-height: 44px;
+  width: 44px;
+  min-width: 44px;
   padding: 0;
-  border-radius: 0 !important;
+  border-radius: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1949,17 +1944,18 @@
 
   :root.mc-mobile-ui #btn-scene-custom-art-trigger,
   :root[data-embed="android"] #btn-scene-custom-art-trigger {
-    width: 28px;
-    min-width: 28px;
+    width: 40px;
+    min-width: 40px;
   }
 }
 
 :root.mc-mobile-ui #btn-mobile-scene-more,
 :root[data-embed="android"] #btn-mobile-scene-more {
-  display: inline-flex !important;
-  width: 36px;
-  height: 36px;
-  min-width: 36px;
+  display: inline-flex;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0;
   border-radius: var(--mc-r-md);
   align-items: center;
@@ -2198,12 +2194,12 @@
 
 :root.mc-mobile-ui #view-scene .mc-chat-bind-badge,
 :root[data-embed="android"] #view-scene .mc-chat-bind-badge {
-  display: none !important;
+  display: none;
 }
 
 :root.mc-mobile-ui #view-scene .mc-vn-card.is-expanded .mc-chat-bind-badge:not([hidden]),
 :root[data-embed="android"] #view-scene .mc-vn-card.is-expanded .mc-chat-bind-badge:not([hidden]) {
-  display: inline-flex !important;
+  display: inline-flex;
 }
 
 :root.mc-mobile-ui #view-scene .mc-vn-card-head .mc-action-row,
@@ -2387,7 +2383,7 @@
    ============================================================================ */
 :root.mc-mobile-ui .mc-indoor-wrap,
 :root[data-embed="android"] .mc-indoor-wrap {
-  padding: 0 !important;
+  padding: 0;
   align-items: stretch;
   justify-content: stretch;
 }
@@ -2420,7 +2416,7 @@
 :root[data-embed="android"] .mc-indoor-header,
 :root[data-embed="android"] .mc-floor-tabs,
 :root[data-embed="android"] .mc-indoor-stage-card > .mc-backdrop-toolbar {
-  display: none !important;
+  display: none;
 }
 
 /* 室内工具由同一个顶栏管理。楼层多时只横滑当前行。 */
@@ -2458,7 +2454,7 @@
   white-space: nowrap;
 }
 :root.mc-mobile-ui #indoor-mode-header .mc-indoor-space-select {
-  max-width: min(224px, 50vw) !important;
+  max-width: min(224px, 50vw);
 }
 @media (max-width: 380px) {
   :root.mc-mobile-ui #indoor-mode-header .mc-indoor-label-extra {
@@ -2535,8 +2531,8 @@
 /* 扣除工具、提示和底栏后，剩余空间留给平面图。 */
 :root.mc-mobile-ui .mc-indoor-svg-box,
 :root[data-embed="android"] .mc-indoor-svg-box {
-  flex: 1 1 0 !important;
-  min-height: 132px !important;
+  flex: 1 1 0;
+  min-height: 132px;
   padding: 6px;
   position: relative;
   overflow: hidden;
@@ -2556,7 +2552,7 @@
 
 :root.mc-mobile-ui .mc-m-indoor-fit-btn,
 :root[data-embed="android"] .mc-m-indoor-fit-btn {
-  display: inline-flex !important;
+  display: inline-flex;
   position: absolute;
   right: 10px;
   bottom: 10px;
@@ -2578,12 +2574,12 @@
 /* 详情过高时单独滚动，避免挤压画布和操作按钮。 */
 :root.mc-mobile-ui .mc-indoor-footer,
 :root[data-embed="android"] .mc-indoor-footer {
-  flex: 0 0 auto !important;
-  padding: 6px 12px calc(10px + env(safe-area-inset-bottom, 0px)) !important;
-  gap: 6px !important;
-  flex-direction: column !important;
-  align-items: stretch !important;
-  flex-wrap: nowrap !important;
+  flex: 0 0 auto;
+  padding: 6px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+  gap: 6px;
+  flex-direction: column;
+  align-items: stretch;
+  flex-wrap: nowrap;
   border-top: 1px solid var(--mc-line-firm);
   background: var(--mc-surface);
   max-height: 44dvh;
@@ -2592,7 +2588,7 @@
 
 :root.mc-mobile-ui .mc-m-indoor-peek-handle,
 :root[data-embed="android"] .mc-m-indoor-peek-handle {
-  display: flex !important;
+  display: flex;
   align-items: center;
   justify-content: center;
   width: 100%;
@@ -2614,7 +2610,7 @@
 
 :root.mc-mobile-ui .mc-indoor-ambient,
 :root[data-embed="android"] .mc-indoor-ambient {
-  flex: none !important;
+  flex: none;
   min-width: 0;
   gap: 3px;
   overflow-wrap: anywhere;
@@ -2685,13 +2681,13 @@
 /* 家具互动气泡在移动端固定贴底展示，绝不裁切出屏 */
 :root.mc-mobile-ui .mc-living-furn-popover,
 :root[data-embed="android"] .mc-living-furn-popover {
-  position: fixed !important;
-  left: 10px !important;
-  right: 10px !important;
-  top: auto !important;
-  bottom: calc(106px + env(safe-area-inset-bottom, 0px)) !important;
-  width: auto !important;
-  transform: none !important;
+  position: fixed;
+  left: 10px;
+  right: 10px;
+  top: auto;
+  bottom: calc(106px + env(safe-area-inset-bottom, 0px));
+  width: auto;
+  transform: none;
   z-index: var(--mc-z-furn-popover, 62);
 }
 
@@ -2741,7 +2737,7 @@
 
 :root.mc-mobile-ui .mc-m-sheet-backdrop[hidden],
 :root[data-embed="android"] .mc-m-sheet-backdrop[hidden] {
-  display: none !important;
+  display: none;
 }
 
 :root.mc-mobile-ui .mc-m-bottom-sheet,
@@ -2772,7 +2768,7 @@
 
 :root.mc-mobile-ui .mc-m-bottom-sheet[hidden],
 :root[data-embed="android"] .mc-m-bottom-sheet[hidden] {
-  display: none !important;
+  display: none;
 }
 
 @keyframes mcMSheetSlideUp {
@@ -2964,7 +2960,7 @@
 }
 
 .mc-m-pill-btn {
-  min-height: 38px;
+  min-height: 44px;
   padding: 6px 10px;
   border-radius: var(--mc-r-md);
   border: 1px solid var(--mc-line-firm);
@@ -3038,12 +3034,13 @@
 
   :root.mc-mobile-ui .mc-triad,
   :root[data-embed="android"] .mc-triad {
-    height: 30px;
+    height: 36px;
   }
 
   :root.mc-mobile-ui .mc-triad-btn,
   :root[data-embed="android"] .mc-triad-btn {
-    height: 24px;
+    height: 30px;
+    min-height: 30px;
     font-size: 12px;
   }
 
@@ -3051,10 +3048,10 @@
   :root.mc-mobile-ui #btn-mobile-overflow,
   :root[data-embed="android"] #btn-open-global-search,
   :root[data-embed="android"] #btn-mobile-overflow {
-    width: 30px;
-    height: 30px;
-    min-width: 30px;
-    min-height: 30px;
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
   }
 
   :root.mc-mobile-ui .mc-m-mode-bar,
@@ -3094,7 +3091,8 @@
   :root.mc-mobile-ui .mc-m-search-fallback,
   :root[data-embed="android"] #view-map .mc-ge-search-bar,
   :root[data-embed="android"] .mc-m-search-fallback {
-    height: 34px;
+    height: 40px;
+    min-height: 40px;
   }
 
   :root.mc-mobile-ui .mc-m-top-stack,
@@ -3277,14 +3275,14 @@
 
   :root.mc-mobile-ui .mc-indoor-svg-box,
   :root[data-embed="android"] .mc-indoor-svg-box {
-    min-height: 108px !important;
+    min-height: 108px;
     padding: 4px;
   }
 
   :root.mc-mobile-ui .mc-indoor-footer,
   :root[data-embed="android"] .mc-indoor-footer {
-    padding: 2px 8px calc(4px + env(safe-area-inset-bottom, 0px)) !important;
-    gap: 2px !important;
+    padding: 2px 8px calc(4px + env(safe-area-inset-bottom, 0px));
+    gap: 2px;
   }
 }
 
@@ -3292,8 +3290,8 @@
   :root.mc-mobile-ui .mc-indoor-footer {
     display: grid;
     grid-template-columns: 44px minmax(0, 1fr) minmax(0, auto);
-    align-items: start !important;
-    gap: 10px !important;
+    align-items: start;
+    gap: 10px;
   }
 
   :root.mc-mobile-ui .mc-m-indoor-peek-handle {
@@ -3408,7 +3406,7 @@
 :root[data-render-tier="text"] #hud-travel-eta,
 :root[data-render-tier="text"] #mc-mobile-measure-bar,
 :root[data-render-tier="text"] #mc-mobile-bottom-chrome {
-  display: none !important;
+  display: none;
 }
 
 :root.mc-mobile-ui .mc-text-companion-panel,
@@ -3447,7 +3445,7 @@
 
   :root.mc-mobile-ui #view-map .mc-ge-search-input,
   :root[data-embed="android"] #view-map .mc-ge-search-input {
-    font-size: 14px;
+    font-size: 16px;
     min-width: 0;
   }
 
@@ -3455,9 +3453,11 @@
   :root.mc-mobile-ui #view-map .mc-ge-search-help,
   :root[data-embed="android"] #view-map #btn-ge-search-help,
   :root[data-embed="android"] #view-map .mc-ge-search-help {
-    width: 28px;
-    height: 28px;
-    min-width: 28px;
+    position: relative;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
     padding: 0;
     border-radius: var(--mc-r-control);
     display: inline-flex;
@@ -3483,8 +3483,8 @@
   .mc-m-rail-btn,
   .mc-m-bottom-chrome,
   .mc-offline-reconnect-pill {
-    animation: none !important;
-    transition: none !important;
+    animation: none;
+    transition: none;
   }
 }
 
@@ -3500,6 +3500,77 @@
 :root[data-embed="android"] .mc-workshop-drawer .mc-drawer-head { gap: 4px; }
 :root.mc-mobile-ui .mc-m-action-item { font-size: var(--mc-text-base); flex-wrap: wrap; }
 :root.mc-mobile-ui .mc-m-action-item-sub { font-size: var(--mc-text-xs); }
+
+/* 移动端溢出菜单内的小屋四态联动状态卡片 + 移动端诊断浮卡适配 */
+.mc-m-linkage-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: var(--mc-r-subcard);
+  background: var(--mc-surface-soft);
+  border: 1px solid var(--mc-line-firm);
+}
+
+.mc-m-linkage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mc-m-linkage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: var(--mc-r-pill);
+  font-size: var(--mc-text-xs);
+  font-weight: 600;
+  background: var(--mc-surface-sunken);
+  color: var(--mc-text-strong);
+}
+
+.mc-m-linkage-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mc-text-faint);
+  flex-shrink: 0;
+}
+
+.mc-m-linkage-pill.is-full {
+  background: var(--mc-ok-quiet);
+  color: var(--mc-ok-ink);
+}
+.mc-m-linkage-pill.is-full .mc-m-linkage-dot { background: var(--mc-ok); }
+
+.mc-m-linkage-pill.is-pending,
+.mc-m-linkage-pill.is-partial {
+  background: var(--mc-warn-quiet);
+  color: var(--mc-warn-ink);
+}
+.mc-m-linkage-pill.is-pending .mc-m-linkage-dot,
+.mc-m-linkage-pill.is-partial .mc-m-linkage-dot { background: var(--mc-warn); }
+
+.mc-m-linkage-sub {
+  font-size: var(--mc-text-2xs);
+  color: var(--mc-text-soft);
+}
+
+.mc-m-linkage-actions {
+  margin: 0;
+}
+
+:root.mc-mobile-ui .mc-linkage-popover,
+:root[data-embed="android"] .mc-linkage-popover {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  width: min(352px, calc(100vw - 24px));
+  max-height: calc(100dvh - 76px);
+}
 
 :root.mc-mobile-ui body.mc-cocreate-drawer-open .mc-tryon-bar,
 :root.mc-mobile-ui body.mc-cocreate-drawer-open:not(.mc-tryon-active) .mc-cocreate-drawer {
@@ -3561,4 +3632,20 @@ body > .mc-reauth-banner {
   top: 40%;
   visibility: visible !important;
   pointer-events: auto !important;
+}
+
+@media (max-width: 1160px) and (pointer: coarse), (max-width: 900px) {
+  .mc-input,
+  .mc-input-sm,
+  .mc-select,
+  .mc-textarea,
+  .mc-gs-input,
+  .mc-ge-search-input,
+  #ge-search-input,
+  #global-search-input,
+  #poi-search-input,
+  #settings-home-city {
+    font-size: 16px;
+  }
+}
 }

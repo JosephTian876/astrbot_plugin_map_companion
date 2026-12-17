@@ -47,14 +47,7 @@
   <meta name="mc-asset-version" content="1.1.0" />
   <meta name="mc-maplibre-vendor-src" content="./vendor/maplibre-gl.js" />
   <link rel="stylesheet" href="./vendor/maplibre-gl.css" />
-  <link rel="stylesheet" href="./styles/tokens.css?v=1.1.0" />
-  <link rel="stylesheet" href="./styles/layout.css?v=1.1.0" />
-  <link rel="stylesheet" href="./styles/map-views.css?v=1.1.0" />
-  <link rel="stylesheet" href="./styles/scene-stage.css?v=1.1.0" />
-  <link rel="stylesheet" href="./styles/world-studio.css?v=1.1.0" />
-  <link rel="stylesheet" href="./styles/v24-living.css?v=1.1.0" />
-  <link rel="stylesheet" href="./styles/cocreate-studio.css?v=1.1.0" />
-  <link rel="stylesheet" href="./css/mobile-responsive.css?v=1.1.0" />
+  <link rel="stylesheet" href="./dist/app.css?v=1.1.0" />
   <script type="importmap">
     {
       "imports": {
@@ -192,16 +185,8 @@
       }
     }
   </script>
-  <link rel="modulepreload" href="./js/mc-icons.js?v=1.1.0" />
-  <link rel="modulepreload" href="./js/api-client.js?v=1.1.0" />
-  <link rel="modulepreload" href="./js/state-store.js?v=1.1.0" />
-  <link rel="modulepreload" href="./js/ecosystem-bridge.js?v=1.1.0" />
-  <link rel="modulepreload" href="./js/ui-panels.js?v=1.1.0" />
-  <link rel="modulepreload" href="./js/photo-pin-hydrator.js?v=1.1.0" />
-  <link rel="modulepreload" href="./js/sse-sync-client.js?v=1.1.0" />
-  <link rel="modulepreload" href="./js/render-tier-manager.js?v=1.1.0" />
-  <link rel="modulepreload" href="./js/mobile-ux-controller.js?v=1.1.0" />
-  <link rel="modulepreload" href="./js/lazy-controllers.js?v=1.1.0" />
+  <link rel="modulepreload" href="./dist/boot.js?v=1.1.0" />
+  <link rel="modulepreload" href="./dist/chunks/chunk-GJTGPYK2.js?v=1.1.0" />
 </head>
 <body>
   <div class="mc-app" id="mc-app">
@@ -281,6 +266,10 @@
             <span aria-hidden="true">⋯</span>
           </button>
           <div class="mc-topbar-overflow-menu" id="topbar-overflow-menu" role="menu" aria-label="更多工具" hidden>
+            <button type="button" class="mc-overflow-item" role="menuitem" id="btn-overflow-linkage-diag" title="查看与陪伴小屋的逐项同频授权与实时同步状态">
+              <span class="mc-ico" aria-hidden="true">🔗</span>
+              <span class="mc-overflow-item-copy"><span class="mc-overflow-item-title">小屋联动诊断</span><span class="mc-overflow-item-sub" id="overflow-linkage-sub">点击查看逐项同步授权</span></span>
+            </button>
             <button type="button" class="mc-overflow-item" role="menuitem" id="btn-open-album" title="打开旅途手账画册与复古邮戳明信片">
               <svg class="mc-ico" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="m4.5 6.8 7.5 5.8 7.5-5.8"/></svg>
               <span class="mc-overflow-item-copy"><span class="mc-overflow-item-title">手账</span><span class="mc-overflow-item-sub">旅途画册与复古邮戳明信片</span></span>
@@ -394,8 +383,8 @@
           <section class="mc-card mc-schedule-route-card" id="sidebar-schedule-route-card" aria-label="今日行程与出行路线">
             <div class="mc-card-head mc-dual-tab-head">
               <div class="mc-seg-tabs" role="tablist" aria-label="今日行程与前往下一站切换">
-                <button type="button" class="mc-seg-tab is-active" id="tab-sidebar-itinerary" role="tab" data-sidebar-tab="itinerary" aria-selected="true" aria-controls="sidebar-itinerary-panel">🗓️ 今日行程<span class="mc-seg-count" id="sidebar-itin-count" hidden>0</span></button>
-                <button type="button" class="mc-seg-tab" id="tab-sidebar-routes" role="tab" data-sidebar-tab="routes" aria-selected="false" aria-controls="sidebar-dest-list">🚆 前往下一站<span class="mc-seg-count" id="sidebar-edge-count">0 条路线</span></button>
+                <button type="button" class="mc-seg-tab is-active" id="tab-sidebar-itinerary" role="tab" data-sidebar-tab="itinerary" aria-selected="true" aria-controls="sidebar-itinerary-panel"><span class="mc-seg-tab-label"><span class="mc-seg-tab-ico" aria-hidden="true">🗓️ </span>今日行程</span><span class="mc-seg-count" id="sidebar-itin-count" hidden>0</span></button>
+                <button type="button" class="mc-seg-tab" id="tab-sidebar-routes" role="tab" data-sidebar-tab="routes" aria-selected="false" aria-controls="sidebar-dest-list"><span class="mc-seg-tab-label"><span class="mc-seg-tab-ico" aria-hidden="true">🚆 </span>前往下一站</span><span class="mc-seg-count" id="sidebar-edge-count" aria-label="0 条路线">0</span></button>
               </div>
             </div>
             <div class="mc-itinerary-panel" id="sidebar-itinerary-panel" role="tabpanel" aria-labelledby="tab-sidebar-itinerary" aria-label="今日自主行程"></div>
@@ -1147,11 +1136,11 @@
                   <div class="mc-grid-2">
                     <div class="mc-field">
                       <label class="mc-label" for="place-form-lat">纬度 / 画布 X</label>
-                      <input type="number" step="any" class="mc-input" id="place-form-lat" placeholder="31.230" />
+                      <input type="number" step="any" class="mc-input" id="place-form-lat" placeholder="36.067" />
                     </div>
                     <div class="mc-field">
                       <label class="mc-label" for="place-form-lng">经度 / 画布 Y</label>
-                      <input type="number" step="any" class="mc-input" id="place-form-lng" placeholder="121.474" />
+                      <input type="number" step="any" class="mc-input" id="place-form-lng" placeholder="120.383" />
                     </div>
                   </div>
                   <div class="mc-field">
@@ -1539,6 +1528,7 @@
                   <option value="arc_3d">✨ 3D 凌空光弧（默认 · 抛物线飞越 3D 建筑屋顶）</option>
                   <option value="ground_xray">🛣️ 贴地透视路线（柔和半透明 3D 建筑透视街道）</option>
                   <option value="hover_only">🪄 极简纯净·悬停升弧（平时隐去，悬停路线丝滑升弧）</option>
+                  <option value="nav_on_demand">🧭 仅导航与悬停显示（通勤途中或悬停选中地标时显示路线）</option>
                 </select>
               </div>
               <div class="mc-field">
@@ -1849,6 +1839,12 @@
               <span class="mc-label">开启低功耗省电渲染模式（降低画布倍率与连续粒子动画，适合旧手机省电）</span>
             </label>
             <div class="mc-hint" style="margin-top: -4px;">如需五档性能预设（自动 / 省电 / 平衡推荐 / 高性能 / 兼容）、3D 建筑、高清清晰度、渲染档位或实时帧率浮窗，请点顶部「⚡ 性能调优 &amp; 帧率浮窗」。</div>
+            <details class="mc-settings-about-details" id="settings-about-attributions" style="margin-top: 6px;">
+              <summary class="mc-label" style="cursor: pointer;">关于与地图数据开源致谢</summary>
+              <div class="mc-hint" style="margin-top: 6px; line-height: 1.6;">
+                底图与地理数据致谢：© OpenFreeMap（MIT / ODbL）、© OpenStreetMap contributors（ODbL 1.0）、Esri 影像与路网、NASA 地球观测数据、EOX 无云卫星（CC-BY-4.0）、AWS 开源地形、Natural Earth（CC0）、开源全景与维基百科（CC-BY-SA-4.0）。完整开源组件与许可清单见仓库 README 与 THIRD_PARTY_NOTICES.md。
+              </div>
+            </details>
           </div>
           <div class="mc-modal-foot mc-modal-footer">
             <button type="button" class="mc-btn mc-btn-ghost" id="btn-settings-reset-defaults" style="margin-right: auto;">恢复默认</button>
@@ -2104,7 +2100,7 @@
     <div class="mc-toast-stack" id="toast-stack" aria-live="polite" aria-atomic="true"></div>
   </div>
 
-  <!-- 零外部 CDN：全部使用本地打包依赖；MapLibre 引擎仅在 full/flat 档位按需加载；photo-pin-hydrator.js 由 app.js 单实例静态导入 -->
-  <script type="module" src="./js/app.js?v=1.1.0"></script>
+  <!-- 零外部 CDN：由 MIT esbuild 静态分包输出确定性 ESM 入口（dist/boot.js + shared core + lazy panels），源码完整保留于 js/ -->
+  <script type="module" src="./dist/boot.js?v=1.1.0"></script>
 </body>
 </html>

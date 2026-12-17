@@ -352,12 +352,12 @@ await test("Coordination hooks & settings toggles (index.html + model-settings-p
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
   assert.match(
     html,
-    /href="\.\/js\/photo-pin-hydrator\.js(?:\?[^"]*)?"/,
-    "index.html must preload ./js/photo-pin-hydrator.js for Branch 1 coordination"
+    /href="\.\/(?:js\/photo-pin-hydrator|dist\/boot)\.js(?:\?[^"]*)?"/,
+    "index.html must preload ./dist/boot.js (bundling photo-pin-hydrator) or ./js/photo-pin-hydrator.js"
   );
-  const appScriptIdx = html.search(/<script type="module" src="\.\/js\/app\.js(?:\?[^"]*)?"><\/script>/);
+  const appScriptIdx = html.search(/<script type="module" src="\.\/(?:dist\/boot|js\/app)\.js(?:\?[^"]*)?"><\/script>/);
   const appJsSrc = fs.readFileSync(path.join(JS_DIR, "app.js"), "utf8");
-  assert.ok(appScriptIdx > 0, "index.html must load app.js module");
+  assert.ok(appScriptIdx > 0, "index.html must load boot/app module");
   assert.ok(appJsSrc.includes("./photo-pin-hydrator.js"), "app.js must statically import photo-pin-hydrator.js (single instance)");
   assert.equal(
     /<script type="module" src="\.\/js\/photo-pin-hydrator\.js/.test(html),

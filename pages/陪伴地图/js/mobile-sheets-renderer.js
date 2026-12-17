@@ -12,12 +12,14 @@
 import { store } from "./state-store.js";
 import { getStyleThumbSvg } from "./layer-popover-art.js";
 import { mcIcon } from "./mc-icons.js";
+import { resolveLinkageStatus } from "./linkage-core.js";
 
-const ROUTE_LINE_MODES = Object.freeze(["arc_3d", "ground_xray", "hover_only"]);
+const ROUTE_LINE_MODES = Object.freeze(["arc_3d", "ground_xray", "hover_only", "nav_on_demand"]);
 const ROUTE_LINE_MODE_META = Object.freeze({
   arc_3d: { id: "arc_3d", label: "3D 凌空光弧", shortLabel: "3D 光弧", desc: "高细分丝滑 C¹ 立体光弧自适应拱高飞越建筑屋顶，零遮挡" },
   ground_xray: { id: "ground_xray", label: "贴地透视路线", shortLabel: "贴地透视", desc: "原生贴地矢量路线 + 建筑轻盈透视虚影，零地形闪烁、零霓虹糊斑" },
   hover_only: { id: "hover_only", label: "极简纯净·悬停升弧", shortLabel: "悬停升弧", desc: "平时零线条干扰，悬停下一站或选中地标时丝滑升起光弧" },
+  nav_on_demand: { id: "nav_on_demand", label: "仅导航与悬停显示", shortLabel: "导航按需", desc: "仅在通勤途中或悬停选中地标时显示路线，静息画布纯净无干扰" },
 });
 
 function esc(str) {
@@ -95,7 +97,7 @@ function renderLayersSheet(ctx, titleEl, bodyEl) {
       <button type="button" class="mc-m-pill-btn ${!isCustom && layerMode === "sentinel2" ? "is-active" : ""}" data-m-layer="sentinel2">${mcIcon("satellite")} 无云卫星</button>
       <button type="button" class="mc-m-pill-btn ${!isCustom && layerMode === "classic" ? "is-active" : ""}" data-m-layer="classic">${mcIcon("map")} 经典政区</button>
     </div>
-    <div class="mc-m-pill-row is-3">
+    <div class="mc-m-pill-row">
       ${ROUTE_LINE_MODES.map((rm) => {
         const meta = ROUTE_LINE_MODE_META[rm];
         return `<button type="button" class="mc-m-pill-btn ${routeMode === rm ? "is-active" : ""}" data-m-route="${rm}">${esc(meta.shortLabel)}</button>`;
@@ -357,6 +359,8 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
 
 function renderOverflowSheet(ctx, titleEl, bodyEl) {
   titleEl.innerHTML = `${mcIcon("menu")}<span>更多功能</span>`;
+  const state = ctx.getState?.() || store.state || {};
+  const diag = resolveLinkageStatus(state);
   const rows = [
     { id: "album", ico: mcIcon("mail"), label: "旅途手账画册", sub: "复古邮戳明信片" },
     { id: "workshop", ico: mcIcon("wrench"), label: "世界工坊", sub: "存档、编辑与分享" },
@@ -371,7 +375,22 @@ function renderOverflowSheet(ctx, titleEl, bodyEl) {
       { id: "native-radar", ico: mcIcon("radar"), label: "切换原生雷达", sub: "客户端视角" }
     );
   }
-  bodyEl.innerHTML = `<div class="mc-m-action-list">${rows
+  const linkageCardHtml = `
+    <div class="mc-m-linkage-card ${esc(diag.cls)}" data-linkage-status="${esc(diag.status)}">
+      <div class="mc-m-linkage-head">
+        <span class="mc-m-linkage-pill ${esc(diag.cls)}">
+          <span class="mc-m-linkage-dot" aria-hidden="true"></span>
+          <span>小屋联动 · ${esc(diag.badgeLabel)}</span>
+        </span>
+        <span class="mc-m-linkage-sub">${diag.connected ? "权限与同步诊断" : "独立运行"}</span>
+      </div>
+      <div class="mc-m-pill-row mc-m-linkage-actions">
+        <button type="button" class="mc-m-pill-btn" data-m-ov="linkage-diag">逐项诊断</button>
+        <button type="button" class="mc-m-pill-btn" data-m-ov="linkage-sync">立即同步</button>
+      </div>
+    </div>
+  `;
+  bodyEl.innerHTML = `${linkageCardHtml}<div class="mc-m-action-list">${rows
     .map(
       (r) => `<button type="button" class="mc-m-action-item" data-m-ov="${r.id}">
         <span class="mc-m-action-item-left"><span aria-hidden="true">${r.ico}</span><span>${r.label}</span></span>
@@ -385,7 +404,16 @@ function renderOverflowSheet(ctx, titleEl, bodyEl) {
       const id = btn.getAttribute("data-m-ov");
       ctx.bridge.triggerHaptic("light");
       ctx.closeSheet();
-      if (id === "album") document.getElementById("btn-open-album")?.click();
+      if (id === "linkage-diag") {
+        const anchor = document.getElementById("btn-mobile-overflow") || document.getElementById("btn-brand-icon");
+        void import("./linkage-diagnostics.js?v=1.1.0").then((m) =>
+          m.openLinkageDiagnosticPopover(anchor, ctx.getState?.() || store.state || {}, {
+            onNavigateCottage: () => ctx.app?.openCottageAuthorization?.(),
+            onSyncNow: () => ctx.app?.syncCompanionLinkageNow?.(),
+          })
+        );
+      } else if (id === "linkage-sync") ctx.app?.syncCompanionLinkageNow?.();
+      else if (id === "album") document.getElementById("btn-open-album")?.click();
       else if (id === "workshop") document.getElementById("btn-open-workshop")?.click();
       else if (id === "cocreate") ctx.app.cocreateStudio.open();
       else if (id === "settings") document.getElementById("btn-open-settings")?.click();

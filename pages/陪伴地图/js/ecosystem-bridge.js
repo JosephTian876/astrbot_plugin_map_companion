@@ -1,11 +1,4 @@
-/**
- * 陪伴地图 · 生态融合桥接与空间 UX 模块
- * 1. 6 套官方主题注册表（与「陪伴小屋」100% 同源）+ 历史别名迁移 + 启动与父窗口双向同步
- * 2. 「回到小屋」三端空间导航（顶栏 + 室内顶栏，修复为 `/#/plugin-page/` 标准路由）
- * 3. 卧室晨间「昨夜梦境」可折叠暖纸浮卡（仅读取结构化 last_dream）
- * 4. 原生扩展共处状态胶囊（together / game / live / reality，纯结构化字段，零关键词匹配）
- * 5. 地图 ↔ 记忆星图双向深链（三端导航回退 + 入站 hash / query / message）
- */
+/** 陪伴地图 · 生态融合桥接与空间 UX 模块 (6 套主题同源 / 回到小屋 / 昨夜梦境 / 共处状态 / 记忆星图双向深链) */
 
 import {
   COTTAGE_PAGE_NAME, COTTAGE_PLUGIN_NAME, COTTAGE_PLUGIN_VIEW_HASH,
@@ -79,7 +72,7 @@ export function getThemeLabel(themeId) {
   return CANONICAL_THEMES.find((t) => t.id === canonical)?.label || canonical;
 }
 
-function resolveKnownThemeOrNull(raw) {
+export function resolveKnownThemeOrNull(raw) {
   const clean = String(raw || "").trim().toLowerCase();
   return clean && (CANONICAL_SET.has(clean) || THEME_LEGACY_ALIASES[clean]) ? resolveCanonicalTheme(clean) : null;
 }
@@ -99,33 +92,41 @@ export function displayTheme(state, locked = globalThis.window?.__MC_ANDROID_LOC
     (followsCottage(config) ? cottage : fixed) || config.ui_theme || state?.world?.theme_id);
 }
 
-export function readThemeFromSearch(search = "") {
+const POLARITY_THEMES = new Set(["light", "dark"]);
+export function readThemeFromSearchInfo(search = "") {
   try {
-    return resolveKnownThemeOrNull(new URLSearchParams(String(search || "")).get("theme"));
-  } catch (_) {
-    return null;
-  }
+    const raw = String(new URLSearchParams(String(search || "")).get("theme") || "").trim().toLowerCase();
+    const theme = resolveKnownThemeOrNull(raw);
+    return { raw, theme, generic: Boolean(theme && POLARITY_THEMES.has(raw)) };
+  } catch (_) { return { raw: "", theme: null, generic: false }; }
 }
-
-export function extractThemeFromMessage(data) {
-  if (!data || typeof data !== "object") return null;
+export function readThemeFromSearch(search = "") { return readThemeFromSearchInfo(search).theme; }
+export function resolveBootstrapUrlTheme(search = "", config = {}, cottageTheme = "") {
+  const info = readThemeFromSearchInfo(search);
+  if (!info.theme) return null;
+  if (!info.generic) return info.theme;
+  const cottage = resolveKnownThemeOrNull(cottageTheme);
+  if (followsCottage(config) && cottage) return info.raw === "light" || isDarkTheme(cottage) === (info.raw === "dark") ? null : info.theme;
+  const fixed = resolveKnownThemeOrNull(config?.ui_theme_configured);
+  if (fixed && info.raw === "light" && !isDarkTheme(fixed)) return null;
+  return info.theme;
+}
+function rawThemeFromMessage(data) {
+  if (!data || typeof data !== "object") return "";
   const type = String(data.type || "").trim();
-  if (
-    type === "companion:theme-changed" ||
-    type === "companion:theme-change" ||
-    type === "cottage:theme-change" ||
-    data.channel === "companion-extension"
-  ) {
-    const candidate = data.theme ?? data.theme_id ?? data.value ?? data.detail?.theme;
-    if (candidate !== undefined) return resolveKnownThemeOrNull(candidate);
+  if (type === "companion:theme-changed" || type === "companion:theme-change" || type === "cottage:theme-change" || data.channel === "companion-extension") {
+    const c = data.theme ?? data.theme_id ?? data.value ?? data.detail?.theme;
+    return c !== undefined ? String(c || "").trim().toLowerCase() : "";
   }
   if (data.channel === "companion-workspace") {
-    if (data.kind === "theme") return resolveKnownThemeOrNull(data.theme);
-    if (data.kind === "appearance") {
-      return resolveKnownThemeOrNull(data.appearance?.theme ?? (data.name === "theme" ? data.value : ""));
-    }
+    if (data.kind === "theme") return String(data.theme || "").trim().toLowerCase();
+    if (data.kind === "appearance") return String(data.appearance?.theme ?? (data.name === "theme" ? data.value : "") ?? "").trim().toLowerCase();
   }
-  return null;
+  return "";
+}
+export function extractThemeFromMessage(data) {
+  const raw = rawThemeFromMessage(data);
+  return raw ? resolveKnownThemeOrNull(raw) : null;
 }
 
 export function broadcastThemeChange(
@@ -207,12 +208,9 @@ export function isBedroomRoom(room) {
 
 function findRoomsInSpace(space) {
   if (!space || typeof space !== "object") return [];
-  if (Array.isArray(space.floors) && space.floors.length) {
-    return space.floors.flatMap((fl) => (Array.isArray(fl?.rooms) ? fl.rooms : []));
-  }
+  if (Array.isArray(space.floors) && space.floors.length) return space.floors.flatMap((fl) => (Array.isArray(fl?.rooms) ? fl.rooms : []));
   return Array.isArray(space.rooms) ? space.rooms : [];
 }
-
 export function shouldShowLastDreamCard(state = {}, { activeSpace = null, focusedRoomId = null } = {}) {
   if (!extractLastDream(state) || state?.activeView !== "indoor") return false;
   const rooms = findRoomsInSpace(activeSpace);
@@ -220,9 +218,7 @@ export function shouldShowLastDreamCard(state = {}, { activeSpace = null, focuse
   const targetRoomId = String(focusedRoomId || state?.inspectedRoomId || "").trim();
   if (targetRoomId && rooms.length) {
     const matched = rooms.find((r) => r && r.room_id === targetRoomId);
-    if (matched && (matched.room_type || matched.type || matched.kind || matched.role) && !isBedroomRoom(matched)) {
-      return false;
-    }
+    if (matched && (matched.room_type || matched.type || matched.kind || matched.role) && !isBedroomRoom(matched)) return false;
   }
   return true;
 }
@@ -305,41 +301,25 @@ export function resolveSpatialActivityPill(state = {}) {
 export function renderSpatialActivityPill(pillEl, state = {}, { onActivate = null } = {}) {
   if (!pillEl) return null;
   const info = resolveSpatialActivityPill(state);
-  if (!info) {
-    pillEl.hidden = true;
-    pillEl.removeAttribute("data-activity-source");
-    return null;
-  }
-  pillEl.hidden = false;
-  pillEl.dataset.activitySource = info.source;
-  pillEl.dataset.activityTone = info.tone;
-  pillEl.title = info.tooltip;
+  if (!info) { pillEl.hidden = true; pillEl.removeAttribute("data-activity-source"); return null; }
+  pillEl.hidden = false; pillEl.dataset.activitySource = info.source; pillEl.dataset.activityTone = info.tone; pillEl.title = info.tooltip;
   const textNode = pillEl.querySelector?.("#topbar-spatial-activity-text") || pillEl;
   if (textNode.textContent !== info.text) textNode.textContent = info.text;
   if (onActivate && !pillEl._mcSpatialClickBound) {
     pillEl._mcSpatialClickBound = true;
-    pillEl.addEventListener("click", () => {
-      const latest = resolveSpatialActivityPill(pillEl._mcLatestState || state);
-      if (latest) onActivate(latest);
-    });
+    pillEl.addEventListener("click", () => { const latest = resolveSpatialActivityPill(pillEl._mcLatestState || state); if (latest) onActivate(latest); });
   }
   pillEl._mcLatestState = state;
   return info;
 }
-
-// ==================== 地图 ↔ 记忆星图 双向深链 (3-Context) ====================
-
 export function navigateToMemoryGalaxy(
   { geo_place_id = "", place_name = "", memory_id = "", world_id = "" } = {},
   { state = {}, apiClient = null, win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null, onToast = null, ackTimeoutMs = 650 } = {}
 ) {
-  const clean = {
-    geo_place_id: String(geo_place_id || "").trim(),
-    place_name: String(place_name || "").trim(),
-    memory_id: String(memory_id || "").trim(),
-    world_id: String(world_id || "").trim(),
-  };
-  return dispatchMemoryGalaxyJump(clean, { state, apiClient, win, doc, onToast, ackTimeoutMs });
+  return dispatchMemoryGalaxyJump({
+    geo_place_id: String(geo_place_id || "").trim(), place_name: String(place_name || "").trim(),
+    memory_id: String(memory_id || "").trim(), world_id: String(world_id || "").trim(),
+  }, { state, apiClient, win, doc, onToast, ackTimeoutMs });
 }
 
 export async function executeMapDeepLink(target, { app, store, apiClient } = {}) {
@@ -430,14 +410,20 @@ export class EcosystemBridgeController {
   mount() {
     if (this._mounted || !this.win) return;
     this._mounted = true;
-    const urlTheme = readThemeFromSearch(this.win.location?.search || "");
-    if (urlTheme) {
-      this._urlThemeLocked = true;
-      this.applySyncedTheme(urlTheme, { persist: false, broadcast: false });
+    const urlInfo = readThemeFromSearchInfo(this.win.location?.search || "");
+    if (urlInfo.theme) {
+      this._urlThemeLocked = !urlInfo.generic;
+      this.applySyncedTheme(urlInfo.theme, { persist: false, broadcast: false });
     }
 
-    const receiveTheme = theme => {
+    const receiveTheme = (theme, raw = "") => {
       if (!followsCottage(this.store?.state?.config) || this.win.__MC_ANDROID_LOCKED_THEME__) return;
+      const cleanRaw = String(raw || "").trim().toLowerCase();
+      if (POLARITY_THEMES.has(cleanRaw)) {
+        const st = this.store?.state || {};
+        const cur = resolveKnownThemeOrNull(st.liveCottageTheme || st.companion_snapshot?.ui_theme || st.config?.cottage_ui_theme || st.scene_snapshot?.ui_theme);
+        if (cur && (cleanRaw === "light" || isDarkTheme(cur) === (cleanRaw === "dark"))) return;
+      }
       this._urlThemeLocked = false;
       this.store.set({ liveCottageTheme: theme, initialTheme: null }, "cottage_theme");
     };
@@ -447,9 +433,10 @@ export class EcosystemBridgeController {
       if (typeof event?.origin === "string" && event.origin !== "") {
         if (!isAllowedMessageOrigin(event.origin, this.store?.state, { win: this.win, source: event.source })) return;
       }
-      const incomingTheme = extractThemeFromMessage(data);
+      const rawTheme = rawThemeFromMessage(data);
+      const incomingTheme = rawTheme ? resolveKnownThemeOrNull(rawTheme) : null;
       if (incomingTheme) {
-        receiveTheme(incomingTheme);
+        receiveTheme(incomingTheme, rawTheme);
         return;
       }
       const deepLink = parseMapDeepLink({ messageData: data });
@@ -457,9 +444,10 @@ export class EcosystemBridgeController {
     };
     this._onThemeChangedEvent = (ev) => {
       const detail = ev?.detail;
-      const incoming = resolveKnownThemeOrNull(typeof detail === "string" ? detail : (detail?.theme ?? detail?.theme_id ?? detail?.value));
+      const rawEv = typeof detail === "string" ? detail : (detail?.theme ?? detail?.theme_id ?? detail?.value);
+      const incoming = resolveKnownThemeOrNull(rawEv);
       if (!incoming) return;
-      receiveTheme(incoming);
+      receiveTheme(incoming, rawEv);
     };
     this._onHashChange = () => {
       const deepLink = parseMapDeepLink({ hash: this.win.location?.hash || "", search: this.win.location?.search || "" });
@@ -505,7 +493,7 @@ export class EcosystemBridgeController {
       root.dataset.theme = canonical;
       root.dataset.embedTheme = isDarkTheme(canonical) ? "dark" : "light";
       if (persist && root.style?.removeProperty) {
-        for (const k of ["--mc-accent", "--mc-accent-solid", "--mc-accent-soft", "--mc-accent-quiet", "--mc-surface"]) root.style.removeProperty(k);
+        for (const k of ["--mc-accent", "--mc-accent-solid", "--mc-accent-soft", "--mc-accent-quiet", "--mc-surface", "--mc-canvas", "--mc-text", "--mc-text-soft", "--mc-text-faint"]) root.style.removeProperty(k);
         if (root.dataset.mcOverlayActive === "true") delete root.dataset.mcPreOverlayTheme;
       }
     }

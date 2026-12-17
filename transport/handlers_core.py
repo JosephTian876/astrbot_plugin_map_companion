@@ -1038,6 +1038,11 @@ def _is_immutable_proxy_asset(target_url: str) -> bool:
     low = (target_url or "").lower()
     if "/elevation-tiles-prod/terrarium/" in low:
         return True
+    if "tiles.openfreemap.org/" in low:
+        if low.endswith(".pbf") and ("/planet/20" in low or "/backup_planet/20" in low):
+            return True
+        if "/sprites/" in low and low.endswith((".json", ".png")):
+            return True
     return False
 
 
@@ -1298,8 +1303,9 @@ async def tile_style(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             map_layer_mode=mode,
         )
         if mode in ("vector3d", "3d_buildings"):
-            local = await asyncio.to_thread(ctx.service.offline_packs.building_sources, tile_base)
-            ctx.service.geo_gateway.add_local_buildings(style, local, theme)
+            if not (style.get("metadata") or {}).get("mc_has_3d_buildings"):
+                local = await asyncio.to_thread(ctx.service.offline_packs.building_sources, tile_base)
+                ctx.service.geo_gateway.add_local_buildings(style, local, theme)
     else:
         style = ctx.service.geo_gateway.build_maplibre_style(theme_id=theme, tile_base_url=tile_base)
     return json_result(style)

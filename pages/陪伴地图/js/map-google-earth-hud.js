@@ -75,6 +75,8 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   };
   if (!map || !worldLayer || typeof document === "undefined") return noop;
 
+  const lifecycleAc = typeof AbortController === "function" ? new AbortController() : null;
+  let cardAc = null;
   const cleanups = [];
   const nodes = [];
   worldLayer.classList.add("has-ge-hud");
@@ -94,7 +96,10 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     return el;
   };
   const on = (el, ev, fn, opts) => {
-    el.addEventListener(ev, fn, opts);
+    const bindOpts = lifecycleAc
+      ? { ...(typeof opts === "object" && opts ? opts : typeof opts === "boolean" ? { capture: opts } : {}), signal: lifecycleAc.signal }
+      : opts;
+    el.addEventListener(ev, fn, bindOpts);
     cleanups.push(() => el.removeEventListener(ev, fn, opts));
   };
 
@@ -141,6 +146,8 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     dropdown.innerHTML = "";
   };
   const closeCard = () => {
+    cardAc?.abort?.();
+    cardAc = null;
     closeQuickChat(knowledgeCard.querySelector("#ge-kc-quick-chat-slot"));
     activeCardItem = null;
     knowledgeCard.hidden = true;
@@ -284,6 +291,9 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
   const showKnowledgeCard = (item, extra = {}) => {
     closeQuickChat(knowledgeCard.querySelector("#ge-kc-quick-chat-slot"));
     if (!item) { closeCard(); return; }
+    cardAc?.abort?.();
+    cardAc = typeof AbortController === "function" ? new AbortController() : null;
+    const cardSig = cardAc ? { signal: cardAc.signal } : undefined;
     cancelSearch();
     activeCardItem = item;
     knowledgeCard.scrollTop = 0;
@@ -300,7 +310,7 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     titleBox.append(h4, sub);
     const closeBtn = mk("button", "mc-ge-kc-close", "✕");
     closeBtn.type = "button"; closeBtn.setAttribute("aria-label", "关闭地点知识卡片");
-    closeBtn.addEventListener("click", closeCard);
+    closeBtn.addEventListener("click", closeCard, cardSig);
     head.append(titleBox);
 
     wikiSlotEl = mk("div", "mc-ge-kc-wiki");
@@ -325,7 +335,7 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
     btnInvite.type = "button";
     const btnStreetView = mkIco("button", "mc-ge-kc-btn is-sv", "walk", "360° 街景");
     btnStreetView.type = "button"; btnStreetView.id = "btn-ge-kc-streetview";
-    btnStreetView.addEventListener("click", () => callbacks.onOpenStreetViewAt?.(place.saved || item));
+    btnStreetView.addEventListener("click", () => callbacks.onOpenStreetViewAt?.(place.saved || item), cardSig);
     const btnBookmark = mkIco("button", "mc-ge-kc-btn", "pin", "收藏地标");
     btnBookmark.type = "button";
     const syncBookmark = () => {
@@ -342,13 +352,13 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
       }
     };
     syncBookmark();
-    btnInvite.addEventListener("click", () => act("invite"));
-    btnBookmark.addEventListener("click", () => act("save"));
+    btnInvite.addEventListener("click", () => act("invite"), cardSig);
+    btnBookmark.addEventListener("click", () => act("save"), cardSig);
     const btnMeasure = mkIco("button", "mc-ge-kc-btn", "ruler", "测距");
-    btnMeasure.type = "button"; btnMeasure.addEventListener("click", () => callbacks.onMeasureToPlace?.(item));
+    btnMeasure.type = "button"; btnMeasure.addEventListener("click", () => callbacks.onMeasureToPlace?.(item), cardSig);
     const btnKcHelp = mk("button", "mc-ge-kc-btn is-help", "? 使用说明");
     btnKcHelp.type = "button"; btnKcHelp.id = "btn-ge-kc-help";
-    btnKcHelp.addEventListener("click", () => openSearchGuideModal({ context: "search_result_card" }));
+    btnKcHelp.addEventListener("click", () => openSearchGuideModal({ context: "search_result_card" }), cardSig);
     if (!place.enabled) actions.append(btnStreetView, btnMeasure, btnKcHelp);
     else actions.append(btnInvite, btnStreetView, btnBookmark, btnMeasure, btnKcHelp);
     knowledgeCard.append(closeBtn, kcHeroSlotEl, head, wikiSlotEl, metrics, actions);
@@ -1133,6 +1143,9 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
       searchShell.dispatchEvent?.(new Event("mc-search-detach", { bubbles: true }));
       elevProfileHandle?.destroy?.();
       resetSearch();
+      cardAc?.abort?.();
+      cardAc = null;
+      lifecycleAc?.abort?.();
       closeUserGpsReconnectPopover();
       document.getElementById("ge-gps-status-pill")?.remove?.();
       worldLayer.classList.remove("has-ge-hud", "is-dark-basemap");
@@ -1140,7 +1153,9 @@ export function attachGoogleEarthHud(map, worldLayer, callbacks = {}) {
       document.body?.classList?.remove("mc-globe-expanded", "mc-theater-fullscreen");
       document.getElementById("mc-app")?.classList?.remove("mc-globe-expanded", "mc-theater-fullscreen");
       for (const fn of cleanups) { try { fn(); } catch (_) {} }
+      cleanups.length = 0;
       for (const n of nodes) { try { n.remove(); } catch (_) {} }
+      nodes.length = 0;
     },
   };
 }

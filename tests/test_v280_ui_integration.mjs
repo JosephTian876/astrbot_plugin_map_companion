@@ -26,13 +26,16 @@ const earthToolsMod = await importJs("map-earth-tools.js");
 describe("v2.8.0 index.html Asset & Script Order", () => {
   it("loads local world-studio.css, indoor-catalog.js, indoor-studio-controller.js & 2D indoor shell with 0 CDN", () => {
     const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
-    assert.ok(html.includes("./styles/world-studio.css"), "Missing world-studio.css stylesheet link");
+    assert.ok(
+      html.includes("./styles/world-studio.css") || html.includes("./dist/app.css?v="),
+      "Missing world-studio.css or bundled dist/app.css stylesheet link"
+    );
     const lazyJs = fs.readFileSync(path.join(JS_DIR, "lazy-controllers.js"), "utf8");
     const indoorCtrlJs = fs.readFileSync(path.join(JS_DIR, "indoor-studio-controller.js"), "utf8");
     assert.match(lazyJs, /import\("\.\/indoor-studio-controller\.js(?:\?v=[^"]+)?"\)/, "lazy-controllers.js must lazy-import indoor-studio-controller.js");
     assert.ok(indoorCtrlJs.includes("./indoor-catalog.js"), "indoor-studio-controller.js must import indoor-catalog.js");
-    const appIdx = html.search(/<script type="module" src="\.\/js\/app\.js(?:\?[^"]*)?"><\/script>/);
-    assert.ok(appIdx > 0, "js/app.js module script must be present");
+    const appIdx = html.search(/<script type="module" src="\.\/(?:dist\/boot|js\/app)\.js(?:\?[^"]*)?"><\/script>/);
+    assert.ok(appIdx > 0, "dist/boot.js or js/app.js module script must be present");
 
     for (const id of [
       "indoor-studio-shell",
