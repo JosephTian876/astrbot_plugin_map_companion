@@ -374,7 +374,7 @@ export class OfflinePacksUiController {
         </div>
       </div>
       <div class="mc-hint" id="offline-packs-brief-hint">
-        零下载已内置全球自然地球矢量底图；可按需下载全球基础包、单城 3D 建筑包，或直接挂载本机 .pmtiles / .mbtiles 档案。
+        零下载已内置全球自然地球矢量底图；可按需下载全球基础包、单城 3D 建筑包，或直接挂载本机离线地图档案。
       </div>
       <div class="mc-op-body" id="offline-packs-panel-body" hidden>
         <!-- 1. 内置自然地球状态与快速预览 -->
@@ -448,9 +448,9 @@ export class OfflinePacksUiController {
 
         <!-- 6. 挂载本地 .pmtiles / .mbtiles 文件 -->
         <div>
-          <div class="mc-op-section-title">📂 挂载本机 .pmtiles / .mbtiles 离线地图文件（零复制直读）</div>
+          <div class="mc-op-section-title">📂 挂载本机离线地图档案（零复制直读）</div>
           <div class="mc-op-inline-form">
-            <input type="text" class="mc-input" id="offline-mount-path-input" placeholder="输入完整路径，如 D:\\Maps\\planet.pmtiles 或 city.mbtiles" autocomplete="off" />
+            <input type="text" class="mc-input" id="offline-mount-path-input" placeholder="输入本机离线地图文件的完整路径（如 D:\\Maps\\city-pack）" autocomplete="off" />
             <button type="button" class="mc-btn mc-btn-sm mc-btn-primary" id="btn-offline-mount-file">挂载本地文件</button>
           </div>
           <div class="mc-op-status-msg" id="offline-mount-status">挂载外部文件后仅按需分片读取，卸载时绝不删除您的本机源文件。</div>
@@ -592,7 +592,7 @@ export class OfflinePacksUiController {
       const rawPath = pathInput?.value?.trim() || "";
       if (!rawPath) {
         if (statusEl) {
-          statusEl.textContent = "请先填写本地 .pmtiles 或 .mbtiles 文件路径。";
+          statusEl.textContent = "请先填写本机离线地图文件的完整路径。";
           statusEl.className = "mc-op-status-msg is-err";
         }
         return;
@@ -912,7 +912,7 @@ export class OfflinePacksUiController {
             <div class="mc-op-item-row">
               <strong>${escHtml(p.name || p.pack_id)}</strong>
               <div class="mc-op-head-right">
-                <span class="mc-badge">${escHtml((p.kind || "mbtiles").toUpperCase())}</span>
+                <span class="mc-badge">离线地图包</span>
                 ${p.has_3d_buildings ? `<span class="mc-badge mc-badge-ok">3D 建筑</span>` : ""}
                 ${p.has_dem ? `<span class="mc-badge mc-badge-ok">3D 地形 DEM</span>` : ""}
                 ${isExt ? `<span class="mc-badge">外部挂载</span>` : ""}

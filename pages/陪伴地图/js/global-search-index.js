@@ -39,8 +39,8 @@ export const SETTINGS_SEARCH_REGISTRY = Object.freeze([
     targetId: "btn-open-perf-tuner",
     icon: "⚡",
     action: { type: "open_perf_tuner" },
-    title: "性能调优 & FPS 浮窗（五档预设 / 3D 建筑 / HiDPI·DPR / 渲染档位）",
-    subtitle: "硬件体检 · 自动 / 省电(eco) / 平衡推荐(balanced) / 高性能(turbo) / 兼容(compat) · 3D 建筑、DPR·HiDPI 清晰度、渲染档位与实时 FPS 浮窗",
+    title: "性能调优 & 帧率浮窗（五档预设 / 3D 建筑 / 清晰度 / 渲染档位）",
+    subtitle: "硬件体检 · 自动 / 省电 / 平衡推荐 / 高性能 / 兼容 · 3D 建筑、高清清晰度、渲染档位与实时帧率浮窗",
     keywords: [
       "性能调优", "性能", "画质", "清晰度", "分辨率", "hidpi", "dpr", "最大渲染像素比", "像素比",
       "3d建筑", "fps", "fps浮窗", "帧率", "流畅度", "卡顿", "发糊", "模糊",
@@ -93,8 +93,8 @@ export const SETTINGS_SEARCH_REGISTRY = Object.freeze([
     targetId: "settings-offline-packs-section",
     focusId: "btn-toggle-offline-panel",
     expandOfflinePanel: true,
-    title: "离线地图包管理（自然地球 / PMTiles / MBTiles）",
-    subtitle: "内置自然地球零下载可用，支持下载全球/城市 3D 建筑离线包或挂载本地 .pmtiles / .mbtiles",
+    title: "离线地图包管理（自然地球与本地离线地图包）",
+    subtitle: "内置自然地球零下载可用，支持下载全球/城市 3D 建筑离线包或挂载本地离线地图档案",
     keywords: ["离线地图包管理", "离线地图", "离线包", "自然地球", "pmtiles", "mbtiles", "断网地图", "3d建筑包", "offline"],
   },
   {
@@ -683,7 +683,7 @@ export function buildAllSixLayerItems(state = {}, opts = {}) {
     { id: "view:satellite", title: "卫星地球", subtitle: "切换到全球高清真实卫星地球视图", icon: "🛰️", keywords: ["卫星", "实景", "satellite"], action: { type: "map_layer", mode: "satellite" } },
     { id: "view:night", title: "实景夜景", subtitle: "切换到 NASA 黑大理石夜景与深色街景", icon: "🌙", keywords: ["夜景", "夜晚", "night", "nasa"], action: { type: "map_layer", mode: "night" } },
     { id: "view:custom", title: "矢量手绘", subtitle: "切换到手绘插画矢量图集与自定义世界地图", icon: "🌿", keywords: ["手绘", "矢量", "插画", "custom"], action: { type: "map_sub", sub: "custom" } },
-    { id: "view:offline_globe", title: "离线 3D 地球（自然地球）", subtitle: "立即预览零下载内置自然地球与已安装 PMTiles / MBTiles 离线包", icon: "🌍", keywords: ["离线地图", "离线地球", "自然地球", "断网", "pmtiles", "mbtiles", "offline"], action: { type: "preview_offline_globe" } },
+    { id: "view:offline_globe", title: "离线 3D 地球（自然地球）", subtitle: "立即预览零下载内置自然地球与已安装的本地离线地图包", icon: "🌍", keywords: ["离线地图", "离线地球", "自然地球", "断网", "pmtiles", "mbtiles", "offline"], action: { type: "preview_offline_globe" } },
     { id: "view:globe", title: "全球视角", subtitle: "飞升太空俯瞰完整 3D 地球与跨城金色弧线", icon: "🌐", keywords: ["全球", "太空", "地球", "globe"], action: { type: "globe_overview" } },
     { id: "view:fog", title: "切换迷雾", subtitle: "显示或隐藏世界探索认知迷雾覆盖", icon: "🌫️", keywords: ["迷雾", "探索", "fog"], action: { type: "toggle_fog" } },
     { id: "view:photo_wall", title: "地点照片墙", subtitle: "打开统一地点照片墙抽屉（实景照片 + 旅途手账）", icon: "📷", keywords: ["照片墙", "地点照片墙", "照片", "photos"], action: { type: "open_photo_wall" } },
@@ -844,9 +844,9 @@ export function buildAllSixLayerItems(state = {}, opts = {}) {
     { id: "work:standalone", title: "独立全屏页", subtitle: "在独立浏览器标签页或影院满屏打开 3D 地球", icon: "↗", keywords: ["独立全屏页", "全屏", "独立页", "standalone"], action: { type: "open_standalone" } },
     { id: "work:open_album", title: "旅途手账与明信片", subtitle: "打开旅途手账画册并一键导出复古邮戳明信片", icon: "📖", keywords: ["旅途手账", "明信片", "画册", "album"], action: { type: "open_album" } },
     { id: "work:onboarding_tour", title: "新手引导（6 步聚光灯导览）", subtitle: "重新播放 6 步交互式新手引导，快速掌握 3D 地球、光弧与工坊", icon: "✨", keywords: ["新手引导", "重新播放新手引导", "使用引导", "教程", "tour", "onboarding"], action: { type: "replay_onboarding_tour" } },
-    { id: "work:perf_tuner", title: "性能调优 & FPS 浮窗", subtitle: "打开硬件体检、五档预设（balanced / 3D 建筑 / DPR·HiDPI / 渲染档位）与实时 FPS 浮窗", icon: "⚡", keywords: ["性能调优", "性能", "画质", "清晰度", "分辨率", "hidpi", "dpr", "3d建筑", "fps", "fps浮窗", "帧率", "平衡推荐", "balanced", "渲染档位", "纯文字模式", "perf_tuner"], action: { type: "open_perf_tuner" } },
+    { id: "work:perf_tuner", title: "性能调优 & 帧率浮窗", subtitle: "打开硬件体检、五档画质预设（平衡推荐 / 3D 建筑 / 高清清晰度 / 渲染档位）与实时帧率浮窗", icon: "⚡", keywords: ["性能调优", "性能", "画质", "清晰度", "分辨率", "hidpi", "dpr", "3d建筑", "fps", "fps浮窗", "帧率", "平衡推荐", "balanced", "渲染档位", "纯文字模式", "perf_tuner"], action: { type: "open_perf_tuner" } },
     { id: "work:expansion_hub", title: "拓展包中心", subtitle: "打开统一拓展包中心，按需安装离线地图、3D 建筑与路网拓展包（支持断点续传）", icon: "🧩", keywords: ["拓展包中心", "拓展包", "扩展包", "路网拓展", "离线导入", "断点续传", "expansion_hub", "expansion"], action: { type: "open_expansion_hub" } },
-    { id: "work:offline_packs", title: "离线地图包管理", subtitle: "下载全球或城市 3D 建筑离线包、配置离线存放目录与挂载 PMTiles / MBTiles", icon: "📦", keywords: ["离线地图包管理", "离线地图", "离线包", "pmtiles", "mbtiles", "离线存放目录", "离线自动回退", "offline"], action: { type: "open_setting", targetId: "settings-offline-packs-section", focusId: "btn-toggle-offline-panel", expandOfflinePanel: true } },
+    { id: "work:offline_packs", title: "离线地图包管理", subtitle: "下载全球或城市 3D 建筑离线包、配置离线存放目录与挂载本地离线地图包", icon: "📦", keywords: ["离线地图包管理", "离线地图", "离线包", "pmtiles", "mbtiles", "离线存放目录", "离线自动回退", "offline"], action: { type: "open_setting", targetId: "settings-offline-packs-section", focusId: "btn-toggle-offline-panel", expandOfflinePanel: true } },
   ];
   for (const cmd of workshopCommands) items.push({ ...cmd, layer: "workshop" });
 

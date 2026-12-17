@@ -287,11 +287,11 @@ export class MapEngineManager {
   _badgeForStyleMode(styleMode) {
     const demTag = this.terrainEnabled && !this.terrainDegraded ? " · 3D地形" : "";
     if (styleMode === "satellite") return `真实卫星地球${demTag}`;
-    if (styleMode === "sentinel2") return `无云卫星 S2${demTag}`;
+    if (styleMode === "sentinel2") return `无云卫星地球${demTag}`;
     if (styleMode === "classic") return `经典政区地球${demTag}`;
-    if (styleMode === "night") return `NASA 实景夜景${demTag}`;
+    if (styleMode === "night") return `实景夜景地球${demTag}`;
     if (styleMode === "vector3d") return `3D 矢量建筑${demTag}`;
-    return "免费 3D 地球 · 缓存底图";
+    return "标准平面底图（点击切换卫星/手绘或配置代理开 3D）";
   }
 
   _fetchNormalizedStyle(theme, mode) {
@@ -553,7 +553,7 @@ export class MapEngineManager {
     this.mlControls?.setLiteMode?.(Boolean(this.state?.config?.lite_performance_mode));
     this.mlControls?.syncHintVisibility?.(Boolean(this.callbacks.isHintDismissed?.("drag_tilt_hint")));
     this.geHud?.syncHudState?.({
-      layerMode: this.currentLayerMode, detailPreset: this.detailPreset,
+      layerMode: this.currentLayerMode, resolvedStyleMode: this.resolvedStyleMode, detailPreset: this.detailPreset,
       routeLineMode: this.routeLineMode, offlineActive: Boolean(this._offlineGlobeActive),
       terrainEnabled: this.terrainEnabled, terrainDegraded: this.terrainDegraded,
       labelsEnabled: this.labelsEnabled, satBuildingsEnabled: this.satBuildingsEnabled,
