@@ -240,7 +240,7 @@ export function renderPreviewGateModal(ui, { apiClient, store }) {
     const render = async () => {
       mapSlot.textContent = "正在准备预览…";
       try {
-        const module = await import("./custom-world-canvas.js?v=1.1.0");
+        const module = await import("./custom-world-canvas.js?v=1.1.1");
         if (target === store.target) module.renderCustomWorldPreview(mapSlot, snapState);
       } catch {
         if (target !== store.target) return;

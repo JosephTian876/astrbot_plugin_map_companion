@@ -34,23 +34,85 @@ jobs:
           python - <<'PY'
           import json, pathlib, re, tomllib
 
+          OFFICIAL_MARKET_CATEGORIES = {
+              "utility",
+              "ai_context",
+              "entertainment",
+              "game",
+              "media",
+              "productivity",
+              "integration",
+              "platform_adapter",
+              "provider_adapter",
+              "other",
+          }
+
           root = pathlib.Path(".")
           meta = (root / "metadata.yaml").read_text(encoding="utf-8")
           pyproj = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
           main_py = (root / "main.py").read_text(encoding="utf-8")
+          mcp_py = (root / "bridges" / "mcp_http.py").read_text(encoding="utf-8")
+          proxy_py = (root / "core" / "proxy_config.py").read_text(encoding="utf-8")
           readme = (root / "README.md").read_text(encoding="utf-8")
           notices = (root / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
           schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
 
           m_meta = re.search(r'^version:\s*"?([^"\s]+)"?', meta, re.M)
+          m_cat = re.search(r'^category:\s*"?([^"\r\n#]+)"?', meta, re.M)
           m_main = re.search(r'^PLUGIN_VERSION\s*=\s*"([^"]+)"', main_py, re.M)
-          assert m_meta and m_main, "Missing version declaration"
-          v_meta, v_main, v_pyproj = m_meta.group(1), m_main.group(1), pyproj["project"]["version"]
-          assert v_meta == v_main == v_pyproj, f"Version mismatch: {v_meta} vs {v_main} vs {v_pyproj}"
+          m_mcp = re.search(r'^MCP_SERVER_VERSION\s*=\s*"([^"]+)"', mcp_py, re.M)
+          assert m_meta and m_main and m_mcp, "Missing version declaration (metadata/main/mcp)"
+          assert m_cat, "Missing category in metadata.yaml"
+          cat = m_cat.group(1).strip()
+          assert cat in OFFICIAL_MARKET_CATEGORIES, f"Non-standard marketplace category: {cat!r}"
+
+          v_meta, v_main, v_pyproj, v_mcp = (
+              m_meta.group(1),
+              m_main.group(1),
+              pyproj["project"]["version"],
+              m_mcp.group(1),
+          )
+          assert re.fullmatch(r"\d+\.\d+\.\d+", v_meta), f"Non-semver version: {v_meta!r}"
+          assert v_meta == v_main == v_pyproj == v_mcp, (
+              f"Version mismatch: metadata={v_meta} main={v_main} pyproject={v_pyproj} mcp={v_mcp}"
+          )
+          assert f"AstrBot-MapCompanion/{v_meta}" in proxy_py, "DEFAULT_USER_AGENT version mismatch"
+          assert f"AstrBotMapCompanion/{v_meta}" in proxy_py, "WIKIMEDIA_USER_AGENT version mismatch"
+
+          # Verify frontend static asset ?v= and mc-asset-version parity across pages/陪伴地图/
+          fe_root = root / "pages" / "陪伴地图"
+          index_html = (fe_root / "index.html").read_text(encoding="utf-8")
+          m_fe_meta = re.search(r'name="mc-asset-version"\s+content="([^"]+)"', index_html)
+          assert m_fe_meta and m_fe_meta.group(1) == v_meta, (
+              f"Frontend mc-asset-version mismatch: {m_fe_meta.group(1) if m_fe_meta else None!r} vs {v_meta!r}"
+          )
+          fe_hits = 0
+          fe_mismatches = []
+          for p in sorted(fe_root.rglob("*")):
+              if not p.is_file() or p.suffix not in {".html", ".js", ".mjs", ".css"} or "vendor" in p.parts:
+                  continue
+              text = p.read_text(encoding="utf-8", errors="ignore")
+              for m in re.finditer(r"\?v=([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?)", text):
+                  fe_hits += 1
+                  if m.group(1) != v_meta:
+                      fe_mismatches.append(f"{p.relative_to(root).as_posix()}:?v={m.group(1)}")
+          assert fe_hits > 0, "Expected at least one ?v= asset reference under pages/陪伴地图/"
+          assert not fe_mismatches, f"Frontend ?v= version mismatch (expected {v_meta}): {fe_mismatches[:10]}"
+
           assert "default_world_template" not in readme, "Outdated config key default_world_template in README.md"
           assert "GeoNames" in notices and "CC-BY-4.0" in notices, "Missing GeoNames CC-BY-4.0 attribution"
           assert len(schema) >= 6, "Expected grouped config sections in _conf_schema.json"
-          print(f"Marketplace manifest OK: v{v_meta} ({len(schema)} config sections)")
+          for sec_name, sec_def in schema.items():
+              assert sec_def.get("config_view") == "陪伴地图", f"Section {sec_name} missing config_view"
+              for key, item in (sec_def.get("items") or {}).items():
+                  assert item.get("config_view") == "陪伴地图", f"Item {sec_name}.{key} missing config_view"
+                  assert isinstance(item.get("search_aliases"), list) and item["search_aliases"], (
+                      f"Item {sec_name}.{key} missing search_aliases"
+                  )
+          print(
+              f"Marketplace manifest OK: v{v_meta} (category={cat}, {len(schema)} config sections, "
+              f"{fe_hits} frontend ?v= refs)"
+          )
           PY
 
       - name: Check the marketplace archive and logging boundary

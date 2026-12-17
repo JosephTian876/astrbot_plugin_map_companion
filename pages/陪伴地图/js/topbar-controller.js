@@ -101,7 +101,7 @@ export class TopbarController {
         onSyncNow: () => this._callbacks.onSyncLinkage?.(),
       };
       if (typeof this._callbacks.openPopover === "function") { this._callbacks.openPopover(anchor, this._latestState || {}, opts); return; }
-      void import("./linkage-diagnostics.js?v=1.1.0").then((m) => m.openLinkageDiagnosticPopover(anchor, this._latestState || {}, opts));
+      void import("./linkage-diagnostics.js?v=1.1.1").then((m) => m.openLinkageDiagnosticPopover(anchor, this._latestState || {}, opts));
     };
     this._bind(subEl, "click", openFrom(subEl));
     const ovDiag = document.getElementById("btn-overflow-linkage-diag");

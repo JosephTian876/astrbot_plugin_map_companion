@@ -225,7 +225,7 @@ else:
     )
 
 PLUGIN_NAME = "astrbot_plugin_map_companion"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.1.1"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
 
 _CONFIG_KEY_TO_SECTION_CACHE: dict[str, str] | None = None

@@ -33,7 +33,7 @@ const AVATAR_SOURCE_DETAIL_ZH = Object.freeze({
 
 export async function openCottageAuthAction(app, store) {
   try {
-    const { navigateToCottage } = await import("./ecosystem-nav-helpers.js?v=1.1.0");
+    const { navigateToCottage } = await import("./ecosystem-nav-helpers.js?v=1.1.1");
     navigateToCottage(store.state, {
       win: typeof window !== "undefined" ? window : null,
       onToast: (m, t, d) => app?.ui?.toast?.(m, t, d),

@@ -60,7 +60,7 @@ export class UiPanels {
     const el = document.getElementById("sidebar-active-schedule-banner");
     if (!el) return;
     if (!hasSch) { el.hidden = true; el.innerHTML = ""; return; }
-    void import("./linkage-diagnostics.js?v=1.1.0").then((m) => m.renderActiveScheduleBanner(el, this.state || state, this._itineraryLegs, { onClickBanner: () => this.setSidebarTab("itinerary", { isManual: true, scroll: true }) }));
+    void import("./linkage-diagnostics.js?v=1.1.1").then((m) => m.renderActiveScheduleBanner(el, this.state || state, this._itineraryLegs, { onClickBanner: () => this.setSidebarTab("itinerary", { isManual: true, scroll: true }) }));
   }
 
   // ==================== Toast 轻提示（全局去重 + 最多显示 2 条） ====================
@@ -727,7 +727,7 @@ export class UiPanels {
       if (chatTarget !== store.target || !event.currentTarget.isConnected || store.state.selectedPlaceId !== place.place_id) return;
       const ctx = { surface: "landmark", landmark_id: place.place_id, landmark_name: place.name, place_name: place.name, city: place.city || "", lat: place.lat, lng: place.lng, summary: place.summary || "" };
       if (this.callbacks.onOpenQuickChat?.(ctx) || !qcSlot) return;
-      void toggleQuickChat(qcSlot, event.currentTarget, () => import("./quick-chat-composer.js?v=1.1.0"), {
+      void toggleQuickChat(qcSlot, event.currentTarget, () => import("./quick-chat-composer.js?v=1.1.1"), {
         context: ctx, apiClient, store, placeholder: `就「${place.name}」聊两句…`, onToast: (m, t) => this.toast(m, t),
       });
     });
@@ -991,7 +991,7 @@ export class UiPanels {
       avBadge.className = `mc-badge ${avSource === "monogram" ? "" : "mc-badge-ok"}`;
     }
     if (avStatus) {
-      void import("./linkage-diagnostics.js?v=1.1.0").then((m) =>
+      void import("./linkage-diagnostics.js?v=1.1.1").then((m) =>
         m.renderAvatarSyncStatus(avStatus, this.state || state, { onOpenCottageAuth: () => this.callbacks.onOpenCottageAuth?.() })
       );
     }
@@ -1050,7 +1050,7 @@ export class UiPanels {
 
   openPhotoLightbox(pin) {
     if (!pin) return;
-    void import("./photo-lightbox-actions.js?v=1.1.0").then((m) => m.renderPhotoLightboxModal(this, pin, { apiClient, store, quickPhotoSrc }));
+    void import("./photo-lightbox-actions.js?v=1.1.1").then((m) => m.renderPhotoLightboxModal(this, pin, { apiClient, store, quickPhotoSrc }));
   }
 
   openAddPhotoModal(placeId) { return this._openPlaceForm("photo", placeId); }
@@ -1059,7 +1059,7 @@ export class UiPanels {
   async _openPlaceForm(kind, placeId = store.state.scene_snapshot?.place_id) {
     const target = store.target;
     try {
-      const mod = await import("./place-records.js?v=1.1.0");
+      const mod = await import("./place-records.js?v=1.1.1");
       if (target === store.target) mod.openPlaceForm(this._photoPinAppRef, kind, placeId, target);
     } catch (error) {
       this.toast(error.message || "表单暂时无法打开，请稍后重试。", "risk");
@@ -1067,7 +1067,7 @@ export class UiPanels {
   }
 
   openPreviewGateModal() {
-    void import("./photo-lightbox-actions.js?v=1.1.0").then((m) => m.renderPreviewGateModal(this, { apiClient, store }));
+    void import("./photo-lightbox-actions.js?v=1.1.1").then((m) => m.renderPreviewGateModal(this, { apiClient, store }));
   }
 
   _collectDestinations(state, currentPlaceId) {
