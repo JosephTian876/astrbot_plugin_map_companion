@@ -644,6 +644,7 @@ class StateStore {
       ...this._defaults, scope, authEpoch: (this._state.authEpoch || 0) + 1, client_scope: "",
       world_revision: "", world_edit_version: 0, edit_version: 0, media_version: 0, itinerary_version: 0,
       providerCatalog: null, inspectedMemories: [], companion_permissions: null, role_activities: [],
+      bridge_tier: "", linkage_status: "", linkage_diagnostics: null,
       deviceSyncPending: false, user_device_context: null, spatial_activity: null,
       companion_snapshot: null, user_home: null, user_travel_state: null, user_trip_plan: null,
       liveCottageTheme: null, initialTheme: null, world_map_image_url: "",
@@ -767,6 +768,9 @@ class StateStore {
         media_version: data.media_version ?? 0,
         itinerary_version: data.itinerary_version ?? 0,
         companion_permissions: isGroup ? null : data.companion_permissions ?? null,
+        bridge_tier: isGroup ? "" : String(data.bridge_tier || ""),
+        linkage_status: isGroup ? "" : String(data.linkage_status || ""),
+        linkage_diagnostics: isGroup ? null : data.linkage_diagnostics ?? null,
         worlds: Array.isArray(data.worlds) ? data.worlds : prior.worlds,
         presets: Array.isArray(data.presets) ? data.presets : prior.presets,
         places,
@@ -869,8 +873,8 @@ class StateStore {
     const isGroup = this._state.scope === "group";
     if (isGroup && reason === "user_device_update") return;
     const patch = {};
-    for (const key of ["revision", "server_boot_id", "latest_sse_seq", "world_revision", "role_activities", "companion_permissions"]) {
-      if (key in data && !(isGroup && ["role_activities", "companion_permissions"].includes(key))) patch[key] = data[key];
+    for (const key of ["revision", "server_boot_id", "latest_sse_seq", "world_revision", "role_activities", "companion_permissions", "bridge_tier", "linkage_status", "linkage_diagnostics"]) {
+      if (key in data && !(isGroup && ["role_activities", "companion_permissions", "bridge_tier", "linkage_status", "linkage_diagnostics"].includes(key))) patch[key] = data[key];
     }
     if (Array.isArray(data.edges)) patch.edges = data.edges;
     if (Array.isArray(data.worlds)) patch.worlds = data.worlds;

@@ -877,7 +877,17 @@ class PresenceRoutineMixin(MapServiceBase):
                 "soft_lock_until": episode_lock["soft_lock_until"],
             }
 
-        # 4. Gate living routine when an active arrived companion_schedule leg already owns this time slot
+        # 4. Gate living routine when connected via CEP v2 without ``role_context.read`` authorization
+        #    (NEVER fabricate organic_indoor_stroll while awaiting cottage sync authorization!)
+        companion_auth_pending = (
+            not (isinstance(snapshot_override, Mapping) and snapshot_override.get("connected"))
+            and not bool(comp_snap.get("connected"))
+            and self._companion_context_pending_authorization()
+        )
+        if companion_auth_pending:
+            return {"checked": True, "moved": False, "reason": "companion_authorization_pending"}
+
+        # 4b. Gate living routine when an active arrived companion_schedule leg already owns this time slot
         #    (unless host role_state explicitly places the character in a different room/activity!)
         host_owns_live = has_authoritative_host_living_state(comp_snap)
         try:
@@ -1003,6 +1013,7 @@ class PresenceRoutineMixin(MapServiceBase):
             if (
                 not force
                 and not host_owns_live
+                and not companion_auth_pending
                 and not sleep_info["is_sleeping"]
                 and not episode_lock["locked"]
                 and bool(self.config.get("autonomous_itinerary_enabled", True))

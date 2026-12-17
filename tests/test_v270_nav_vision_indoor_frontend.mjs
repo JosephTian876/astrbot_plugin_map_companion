@@ -371,7 +371,12 @@ await test("Coordination hooks & settings toggles (index.html + model-settings-p
   assert.equal(typeof hydratorMod.hydratePin, "function", "photo-pin-hydrator.js must export hydratePin");
   assert.equal(typeof hydratorMod.MapCompanionPhotoHydrator?.hydratePin, "function");
   const uiPanelsSrc = fs.readFileSync(path.join(JS_DIR, "ui-panels.js"), "utf8");
-  assert.ok(uiPanelsSrc.includes("resolvePhotoSrc") && uiPanelsSrc.includes("hydratePin"), "ui-panels.js must wire resolvePhotoSrc & hydratePin");
+  const lightboxActionsSrc = fs.readFileSync(path.join(JS_DIR, "photo-lightbox-actions.js"), "utf8");
+  assert.ok(
+    uiPanelsSrc.includes("resolvePhotoSrc") &&
+      (uiPanelsSrc.includes("hydratePin") || (uiPanelsSrc.includes("photo-lightbox-actions.js") && lightboxActionsSrc.includes("hydratePin"))),
+    "ui-panels.js (and lazy photo-lightbox-actions.js) must wire resolvePhotoSrc & hydratePin"
+  );
 
   // Version bump parity across metadata.yaml, pyproject.toml, main.py & RELEASE_NOTES.md
   const metaVer = fs.readFileSync(path.join(ROOT, "metadata.yaml"), "utf8").match(/^version:\s*"?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)"?\s*$/m)?.[1];

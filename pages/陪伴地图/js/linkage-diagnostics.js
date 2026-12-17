@@ -1,0 +1,570 @@
+/**
+ * 陪伴地图 · 小屋联动四态诊断、首屏日程与天气/时钟统一格式辅助 (linkage-diagnostics.js)
+ * ----------------------------------------------------------------------------
+ * 1. 四态联动诊断模型（独立运行 / 待开启同步 / 部分未同步 / 已联动小屋）与磨砂浮卡。
+ * 2. 统一气温精度格式化与诚实天气来源标注（与小屋同源 / 实时天气 / 离线估算）。
+ * 3. 头像权限缺失诚实文案 + 首屏进行中日程横幅 + 今日行程/下一站双标签卡联动。
+ */
+
+import { isImeEventGuarded } from "./ime-guard.js";
+import {
+  applySidebarDualTab,
+  formatLiveClockHHMM,
+  formatUnifiedTemp,
+  resolveLinkageStatus,
+  resolveWeatherSourceMeta,
+} from "./linkage-core.js";
+export { applySidebarDualTab, formatLiveClockHHMM, formatUnifiedTemp, resolveLinkageStatus, resolveWeatherSourceMeta };
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+const AVATAR_SOURCE_DETAIL_ZH = Object.freeze({
+  role_profile: "陪伴小屋「自我 → 角色档案」头像",
+  companion_brand_icon: "陪伴小屋插件图标",
+  together_bot: "陪伴联动账号头像",
+  reference_asset: "角色参考立绘",
+});
+
+export async function openCottageAuthAction(app, store) {
+  try {
+    const { navigateToCottage } = await import("./ecosystem-nav-helpers.js?v=1.1.0");
+    navigateToCottage(store.state, {
+      win: typeof window !== "undefined" ? window : null,
+      onToast: (m, t, d) => app?.ui?.toast?.(m, t, d),
+    });
+    app?.ui?.toast?.("请在陪伴小屋「管理 → 外部同频授权」确认勾选头像、日程与天气权限。", "info", 4200);
+  } catch (_) {
+    app?.ui?.toast?.("请打开陪伴小屋「管理 → 外部同频授权」调整同步权限。", "info", 3800);
+  }
+}
+
+export async function syncCompanionLinkageAction(app, store, apiClient) {
+  const target = store.target;
+  if (target.scope === "group") return store.state;
+  try {
+    await apiClient.syncCompanionLinkage({ role_id: target.role_id, world_id: target.world_id }).catch(() =>
+      apiClient.syncAvatar({ role_id: target.role_id, world_id: target.world_id, switch_to_auto: false }).catch(() => null)
+    );
+    await app?.refreshState?.({ silent: true, full: true });
+    await app?.itineraryPanel?.refresh?.({ force: true, silent: true });
+    app?.ui?.toast?.("已向陪伴小屋重新同步最新授权、头像与今日日程。");
+  } catch (err) {
+    app?.ui?.toast?.(err?.message || "立即同步未完成，请稍后重试。", "warn");
+  }
+  return store.state;
+}
+
+export function resolveLinkageDiagnostics(state = {}) {
+  const s = state && typeof state === "object" ? state : {};
+  const isGroup = String(s.scope || "").toLowerCase() === "group";
+  const diag = s.linkage_diagnostics && typeof s.linkage_diagnostics === "object" ? s.linkage_diagnostics : null;
+  const perms = s.companion_permissions && typeof s.companion_permissions === "object" ? s.companion_permissions : null;
+  const base = resolveLinkageStatus(s);
+  const connected = base.connected;
+  const explicitModel = base.explicit;
+  const grantedSet = base.granted;
+
+  const hasCap = (key) => {
+    if (!connected) return false;
+    if (explicitModel) return grantedSet.has(key);
+    return true;
+  };
+
+  const avatarGranted =
+    typeof s.avatar?.avatar_permission_granted === "boolean"
+      ? s.avatar.avatar_permission_granted
+      : s.avatar?.source === "companion_sync"
+        ? true
+        : hasCap("role_identity.read");
+
+  const contextGranted = hasCap("role_context.read");
+  const roomGranted = Boolean(hasCap("room_state.sync") || s.cottage_room_sync?.synced);
+  const deviceGranted = Boolean(hasCap("device_context.read") || (!isGroup && s.user_live_context?.available));
+
+  const weatherMeta = resolveWeatherSourceMeta(s.scene_snapshot?.weather);
+  const weatherOk = Boolean(
+    weatherMeta.code === "host" ||
+    (contextGranted && weatherMeta.code !== "fallback") ||
+    (!connected && weatherMeta.code === "live")
+  );
+  const weatherNote = weatherMeta.label
+    ? weatherMeta.label
+    : weatherOk
+      ? "实时天气"
+      : connected
+        ? "待开启上下文授权"
+        : "离线估算";
+
+  const cfgTheme = String(s.config?.ui_theme_configured || s.config?.ui_theme || "").trim().toLowerCase();
+  const followsCottageTheme = !cfgTheme || cfgTheme === "auto_follow_cottage" || cfgTheme === "follow_cottage";
+  const themeOk = Boolean(connected && contextGranted && followsCottageTheme);
+  const themeNote = !connected
+    ? "本地主题"
+    : !contextGranted
+      ? "待开启同步授权"
+      : followsCottageTheme
+        ? "跟随小屋主题"
+        : "已手动固定主题";
+
+  const items = [
+    {
+      id: "avatar",
+      capKey: "role_identity.read",
+      label: "角色头像",
+      ok: Boolean(connected && avatarGranted),
+      detail: !connected
+        ? "独立模式显示首字或自定义头像"
+        : avatarGranted
+          ? s.avatar?.source === "companion_sync"
+            ? "已同步角色档案头像"
+            : "已授权读取角色头像"
+          : "未开启头像读取授权",
+    },
+    {
+      id: "schedule",
+      capKey: "role_context.read",
+      label: "今日日程与活动",
+      ok: Boolean(connected && contextGranted),
+      detail: !connected
+        ? "独立规划今日行程"
+        : contextGranted
+          ? "实时同步小屋今日日程与活动"
+          : "未开启日程与上下文授权",
+    },
+    {
+      id: "weather",
+      capKey: "role_context.read",
+      label: "实况天气",
+      ok: Boolean(weatherOk && !weatherMeta.isFallback),
+      detail: weatherNote,
+    },
+    {
+      id: "theme",
+      capKey: "role_context.read",
+      label: "小屋主题",
+      ok: themeOk,
+      detail: themeNote,
+    },
+    {
+      id: "room_sync",
+      capKey: "room_state.sync",
+      label: "房间同步",
+      ok: Boolean(connected && roomGranted),
+      detail: !connected
+        ? "本地空间独立展示"
+        : roomGranted
+          ? "室内房间与动线保持同步"
+          : "未开启房间状态同步",
+    },
+    {
+      id: "device_location",
+      capKey: "device_context.read",
+      label: "手机定位",
+      ok: Boolean(connected && deviceGranted),
+      detail: isGroup
+        ? "群聊模式自动隐匿私密定位"
+        : !connected
+          ? "未连接陪伴小屋"
+          : deviceGranted
+            ? s.user_live_context?.available
+              ? "已接收手机实时坐标"
+              : "已授权接收手机定位"
+            : "未开启手机定位读取",
+    },
+  ];
+
+  // 四态判定：优先采信后端显式 linkage_status / linkage_diagnostics.status
+  let status = String(s.linkage_status || diag?.status || "").trim().toLowerCase();
+  if (!["standalone", "pending_authorization", "partial", "full"].includes(status)) {
+    if (!connected) {
+      status = "standalone";
+    } else if (explicitModel) {
+      const defaultKeys = Array.isArray(diag?.default_capabilities) && diag.default_capabilities.length
+        ? diag.default_capabilities
+        : ["role_identity.read", "role_context.read", "external_state.write", "room_state.sync", "device_context.read"];
+      const grantedCount = defaultKeys.filter((k) => grantedSet.has(k)).length;
+      const explicitlyUnauthorized =
+        diag?.authorized === false ||
+        perms?.authorized === false ||
+        perms?.bound === false ||
+        grantedCount === 0;
+      if (explicitlyUnauthorized) status = "pending_authorization";
+      else if (grantedCount < defaultKeys.length) status = "partial";
+      else status = "full";
+    } else {
+      status = "full";
+    }
+  }
+
+  const metaByStatus = {
+    standalone: {
+      badgeLabel: "独立运行",
+      tone: "muted",
+      cls: "is-standalone",
+      summary: "当前未连接陪伴小屋，地图正以独立模式运行；连接后可同步头像、日程与实况天气。",
+    },
+    pending_authorization: {
+      badgeLabel: "待开启同步",
+      tone: "warn",
+      cls: "is-pending",
+      summary: "已发现陪伴小屋，但尚未开启基础同频授权；前往小屋一键确认后即可自动同步。",
+    },
+    partial: {
+      badgeLabel: "部分未同步",
+      tone: "soft-warn",
+      cls: "is-partial",
+      summary: "已连通陪伴小屋，但部分同频项目未授权（下方灰灯项），可随时前往小屋补充开启。",
+    },
+    full: {
+      badgeLabel: "已联动小屋",
+      tone: "ok",
+      cls: "is-full",
+      summary: "已与陪伴小屋完成完整同频，头像、今日日程、实况天气与主题均自动保持一致。",
+    },
+  };
+  const chosen = metaByStatus[status] || metaByStatus.standalone;
+
+  return {
+    status,
+    connected,
+    badgeLabel: chosen.badgeLabel,
+    tone: chosen.tone,
+    cls: chosen.cls,
+    summary: chosen.summary,
+    avatarPermissionGranted: Boolean(connected && avatarGranted),
+    contextPermissionGranted: Boolean(connected && contextGranted),
+    weatherMeta,
+    items,
+    grantedItemsCount: items.filter((i) => i.ok).length,
+    totalItemsCount: items.length,
+  };
+}
+
+/**
+ * 诚实生成设置页「角色头像同步」状态文案：缺 role_identity.read 绝不甩锅给“角色档案没头像”。
+ */
+export function resolveAvatarSyncStatusCopy(state = {}) {
+  const cfg = state?.config || {};
+  const avSource = state?.avatar?.source || "monogram";
+  const avDetail = state?.avatar?.source_detail || "";
+  const avMode = cfg.character_avatar_mode || state?.avatar?.mode || "auto_sync";
+  if (avMode === "custom") {
+    return {
+      needsAuthAction: false,
+      text:
+        avSource === "custom_upload"
+          ? "当前正在使用本地上传的自定义头像；也可切换回「自动同步陪伴插件」。"
+          : avSource === "custom_url"
+            ? "当前正在使用自定义链接头像；加载失败时自动优雅回退为首字徽章。"
+            : "自定义模式尚未上传图片或填写链接，请上传 PNG/JPG/WebP（≤5 MB）或填写链接。",
+    };
+  }
+  if (avSource === "companion_sync") {
+    const detailName = AVATAR_SOURCE_DETAIL_ZH[avDetail] || avDetail || "陪伴小屋";
+    return {
+      needsAuthAction: false,
+      text: `已自动同步来自${detailName}的真实头像，点「同步成功后切为自动」可刷新。`,
+    };
+  }
+  const diag = resolveLinkageDiagnostics(state);
+  if (diag.connected && !diag.avatarPermissionGranted) {
+    return {
+      needsAuthAction: true,
+      text: "已连接陪伴小屋，但尚未开启「角色头像」同步授权；请先前往陪伴小屋开启基础同频授权后再同步（或暂改用自定义头像）。",
+    };
+  }
+  if (diag.connected) {
+    return {
+      needsAuthAction: false,
+      text: "已连接陪伴小屋且头像读取权限已就绪，暂未在角色档案中检测到头像图片；可重试同步或改用自定义头像。",
+    };
+  }
+  return {
+    needsAuthAction: false,
+    text: "当前未检测到陪伴小屋，暂显示雅致首字徽章；连接后自动同步或可直接自定义上传。",
+  };
+}
+
+export function renderAvatarSyncStatus(el, state, { onOpenCottageAuth = null } = {}) {
+  if (!el) return null;
+  const res = resolveAvatarSyncStatusCopy(state);
+  if (!res.needsAuthAction || typeof document === "undefined" || typeof el.appendChild !== "function") {
+    el.textContent = res.text;
+    return res;
+  }
+  el.textContent = "";
+  const span = document.createElement("span");
+  span.textContent = res.text + " ";
+  el.appendChild(span);
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "mc-inline-link-btn";
+  btn.id = "btn-avatar-open-cottage-auth";
+  btn.textContent = "前往陪伴小屋开启授权 →";
+  btn.addEventListener("click", () => onOpenCottageAuth?.());
+  el.appendChild(btn);
+  return res;
+}
+
+function fmtShortTime(raw, timeZone = "") {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const m = s.match(/^(\d{1,2}:\d{2})$/);
+  if (m) return m[1];
+  const dt = new Date(s);
+  if (!Number.isNaN(dt.getTime())) return formatLiveClockHHMM(timeZone || undefined, dt);
+  const hit = s.match(/(\d{1,2}:\d{2})/);
+  return hit ? hit[1] : "";
+}
+
+/**
+ * 解析当前进行中的陪伴日程横幅数据（直接呈现于左侧角色状态卡，呼应陪伴小屋首屏体验）。
+ */
+export function resolveActiveScheduleBanner(state = {}, legs = []) {
+  if (!state || String(state.scope || "").toLowerCase() === "group") return null;
+  const snap = state.scene_snapshot || {};
+  const list = Array.isArray(legs) ? legs.filter((l) => l && l.status !== "cancelled") : [];
+  const totalCount = list.length;
+  const doneCount = list.filter((l) => ["completed", "skipped"].includes(l.status)).length;
+  const tz = snap.timezone || state.user_home?.timezone || "";
+
+  const cal = snap.active_calendar_item || state.active_schedule || snap.active_schedule || null;
+  if (cal && typeof cal === "object" && (cal.title || cal.summary || cal.activity)) {
+    const start = fmtShortTime(cal.start_local || cal.start_time || cal.start_at, tz);
+    const end = fmtShortTime(cal.end_local || cal.end_time || cal.end_at, tz);
+    const windowStr = start && end ? `${start}–${end}` : start || "";
+    const title = String(cal.title || cal.summary || cal.activity).trim();
+    const placeLabel = String(cal.room_name || cal.place_name || cal.location || "").trim();
+    return {
+      stateLabel: cal.status === "planned" || cal.status === "upcoming" ? "即将" : "进行中",
+      isLive: cal.status !== "planned" && cal.status !== "upcoming",
+      windowStr,
+      title,
+      placeLabel,
+      progressLabel: totalCount > 1 ? `${doneCount}/${totalCount}` : "",
+      source: "companion_schedule",
+    };
+  }
+
+  const liveLeg =
+    list.find((l) => l.source === "companion_schedule" && (l.status === "arrived" || l.status === "departed")) ||
+    list.find((l) => l.status === "arrived" || l.status === "departed");
+  const nextLeg = !liveLeg ? list.find((l) => l.status === "planned") : null;
+  const chosen = liveLeg || nextLeg;
+  if (!chosen) return null;
+
+  const start = fmtShortTime(chosen.departure_local || chosen.planned_depart_at || chosen.start_at, tz);
+  let end = fmtShortTime(chosen.end_local || chosen.end_at, tz);
+  if (!end && start && Number.isFinite(Number(chosen.dwell_minutes)) && Number(chosen.dwell_minutes) > 0) {
+    const [hh, mm] = start.split(":").map(Number);
+    if (Number.isFinite(hh) && Number.isFinite(mm)) {
+      const totalMin = (hh * 60 + mm + Number(chosen.dwell_minutes)) % (24 * 60);
+      end = `${String(Math.floor(totalMin / 60)).padStart(2, "0")}:${String(totalMin % 60).padStart(2, "0")}`;
+    }
+  }
+  const windowStr = start && end ? `${start}–${end}` : start;
+  const title = String(chosen.title || chosen.place_name || "今日行程").trim();
+  const placeLabel = chosen.room_name
+    ? `${chosen.place_name || ""}${chosen.place_name ? " · " : ""}${chosen.room_name}`
+    : String(chosen.place_name || "").trim();
+
+  return {
+    stateLabel: chosen.status === "departed" ? "前往中" : chosen.status === "arrived" ? "进行中" : "下一项",
+    isLive: chosen.status === "arrived" || chosen.status === "departed",
+    windowStr,
+    title,
+    placeLabel: placeLabel === title ? "" : placeLabel,
+    progressLabel: totalCount > 1 ? `${doneCount}/${totalCount}` : "",
+    source: chosen.source || "autonomous_daily",
+  };
+}
+
+export function renderActiveScheduleBanner(el, state, legs = [], { onClickBanner = null } = {}) {
+  if (!el) return null;
+  const item = resolveActiveScheduleBanner(state, legs);
+  if (!item) {
+    el.hidden = true;
+    el.innerHTML = "";
+    return null;
+  }
+  el.hidden = false;
+  el.classList?.toggle?.("is-live", item.isLive);
+  const timePart = item.windowStr ? `<span class="mc-asb-time">${esc(item.windowStr)}</span>` : "";
+  const progPart = item.progressLabel ? `<span class="mc-asb-progress">${esc(item.progressLabel)}</span>` : "";
+  const placePart = item.placeLabel ? `<div class="mc-asb-place">${esc(item.placeLabel)}</div>` : "";
+  el.innerHTML = `
+    <button type="button" class="mc-asb-btn" title="查看今日完整行程安排">
+      <span class="mc-asb-top">
+        <span class="mc-asb-dot" aria-hidden="true"></span>
+        <span class="mc-asb-state">${esc(item.stateLabel)}</span>
+        ${timePart}
+        ${progPart}
+      </span>
+      <span class="mc-asb-title">${esc(item.title)}</span>
+      ${placePart}
+    </button>
+  `;
+  const btn = el.querySelector?.(".mc-asb-btn");
+  if (btn && typeof onClickBanner === "function") {
+    btn.addEventListener("click", () => onClickBanner(item));
+  }
+  return item;
+}
+
+export function createSidebarScheduleDualTabHelper(ui) {
+  let activeTab = "routes";
+  let manual = false;
+  let cachedLegs = [];
+  const setTab = (tab, { isManual = false, scroll = false } = {}) => {
+    if (isManual) manual = true;
+    activeTab = applySidebarDualTab(tab, { isGroup: ui?.state?.scope === "group" });
+    if (scroll && typeof document !== "undefined") {
+      document.getElementById("sidebar-schedule-route-card")?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    }
+    return activeTab;
+  };
+  if (typeof document !== "undefined") {
+    document.querySelectorAll?.("[data-sidebar-tab]")?.forEach?.((btn) => {
+      btn.addEventListener("click", () => {
+        setTab(btn.getAttribute("data-sidebar-tab") === "itinerary" ? "itinerary" : "routes", { isManual: true });
+      });
+    });
+  }
+  return {
+    getTab: () => activeTab,
+    setTab,
+    sync(state = ui?.state, legs = cachedLegs) {
+      if (Array.isArray(legs)) cachedLegs = legs;
+      if (!state || typeof document === "undefined") return;
+      renderActiveScheduleBanner(document.getElementById("sidebar-active-schedule-banner"), state, cachedLegs, {
+        onClickBanner: () => setTab("itinerary", { isManual: true, scroll: true }),
+      });
+      const hasSchedule = Boolean(
+        state.scene_snapshot?.active_calendar_item ||
+        cachedLegs.some((l) => l && l.status !== "cancelled")
+      );
+      if (!manual && state.scope !== "group") activeTab = applySidebarDualTab(hasSchedule ? "itinerary" : "routes", { isGroup: false });
+      else applySidebarDualTab(activeTab, { isGroup: state.scope === "group" });
+    },
+  };
+}
+
+/**
+ * 打开顶栏四态联动诊断磨砂轻浮卡（逐项绿/灰灯 + 前往小屋调整授权 + 立即同步）。
+ */
+export function openLinkageDiagnosticPopover(anchorEl, state, { onNavigateCottage = null, onSyncNow = null, onClose = null } = {}) {
+  if (typeof document === "undefined" || !document.body) return null;
+  const existing = document.getElementById("mc-linkage-popover");
+  if (existing) {
+    existing._mcClose?.();
+    return null;
+  }
+
+  const pop = document.createElement("div");
+  pop.id = "mc-linkage-popover";
+  pop.className = "mc-linkage-popover";
+  pop.setAttribute("role", "dialog");
+  pop.setAttribute("aria-label", "陪伴小屋联动诊断");
+
+  let syncing = false;
+  const renderBody = (st) => {
+    const diag = resolveLinkageDiagnostics(st);
+    const rowsHtml = diag.items
+      .map(
+        (it) => `
+          <div class="mc-lp-item ${it.ok ? "is-ok" : "is-off"}" data-linkage-item="${esc(it.id)}">
+            <span class="mc-lp-dot" aria-hidden="true"></span>
+            <span class="mc-lp-label">${esc(it.label)}</span>
+            <span class="mc-lp-detail">${esc(it.detail)}</span>
+          </div>
+        `
+      )
+      .join("");
+    pop.innerHTML = `
+      <div class="mc-lp-head">
+        <div class="mc-lp-title-wrap">
+          <span class="mc-lp-status-pill ${esc(diag.cls)}">
+            <span class="mc-lp-pill-dot" aria-hidden="true"></span>
+            ${esc(diag.badgeLabel)}
+          </span>
+          <span class="mc-lp-count">${diag.grantedItemsCount}/${diag.totalItemsCount} 项已就绪</span>
+        </div>
+        <button type="button" class="mc-lp-close" aria-label="关闭诊断">✕</button>
+      </div>
+      <p class="mc-lp-summary">${esc(diag.summary)}</p>
+      <div class="mc-lp-list">${rowsHtml}</div>
+      <div class="mc-lp-actions">
+        <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-linkage-open-cottage">前往陪伴小屋调整授权 →</button>
+        <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-linkage-sync-now" ${syncing ? "disabled" : ""}>${syncing ? "同步中…" : "立即同步"}</button>
+      </div>
+    `;
+    pop.querySelector(".mc-lp-close")?.addEventListener("click", closePop);
+    pop.querySelector("#btn-linkage-open-cottage")?.addEventListener("click", () => {
+      closePop();
+      onNavigateCottage?.();
+    });
+    pop.querySelector("#btn-linkage-sync-now")?.addEventListener("click", async () => {
+      if (syncing) return;
+      syncing = true;
+      renderBody(st);
+      try {
+        const nextState = await onSyncNow?.();
+        syncing = false;
+        if (pop.isConnected !== false) renderBody(nextState || st);
+      } catch (_) {
+        syncing = false;
+        if (pop.isConnected !== false) renderBody(st);
+      }
+    });
+  };
+
+  const closePop = () => {
+    document.removeEventListener?.("keydown", onKey);
+    document.removeEventListener?.("click", onOutside, true);
+    anchorEl?.setAttribute?.("aria-expanded", "false");
+    pop.remove?.();
+    onClose?.();
+  };
+  const onKey = (ev) => {
+    if (isImeEventGuarded(ev)) return;
+    if (ev?.key === "Escape") {
+      closePop();
+      anchorEl?.focus?.();
+    }
+  };
+  const onOutside = (ev) => {
+    const t = ev?.target;
+    if (!t) return;
+    if (pop.contains?.(t) || anchorEl?.contains?.(t)) return;
+    closePop();
+  };
+
+  pop._mcClose = closePop;
+  pop._mcUpdate = (nextState) => renderBody(nextState);
+  renderBody(state);
+
+  // 紧贴触发胶囊下方定位，并防溢出视口左右边缘
+  if (typeof anchorEl?.getBoundingClientRect === "function") {
+    const rect = anchorEl.getBoundingClientRect();
+    const vw = typeof window !== "undefined" ? window.innerWidth || 1280 : 1280;
+    const width = Math.min(340, Math.max(260, vw - 24));
+    const left = Math.max(12, Math.min(rect.left || 14, vw - width - 12));
+    const top = Math.max(44, (rect.bottom || 52) + 8);
+    if (pop.style) {
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+    }
+  }
+
+  anchorEl?.setAttribute?.("aria-expanded", "true");
+  document.addEventListener?.("keydown", onKey);
+  document.addEventListener?.("click", onOutside, true);
+  document.body.appendChild(pop);
+  return pop;
+}

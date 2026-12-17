@@ -42,8 +42,228 @@ def _weather_location(context):
     return location.get("available") and not location.get("stale") and location.get("freshness") == "fresh"
 
 
+DEFAULT_SYNC_CAPABILITIES: tuple[str, ...] = (
+    "role_identity.read",
+    "role_context.read",
+    "external_state.write",
+    "room_state.sync",
+    "device_context.read",
+)
+
+DEFAULT_SYNC_CAPABILITY_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("role_identity.read", "角色头像", "同步伙伴头像与公开称呼"),
+    ("role_context.read", "日程、天气与主题", "同步今日日程、当前活动、实况天气与小屋主题"),
+    ("external_state.write", "地图位置回写", "将地图所在地点与房间同步回陪伴小屋对话上下文"),
+    ("room_state.sync", "室内房间同步", "与陪伴小屋双向同步室内房间布局与风格"),
+    ("device_context.read", "手机定位共鸣", "读取手机端位置与近况以计算实时距离与同频弧线"),
+)
+
+_LINKAGE_STATUS_LABELS: dict[str, str] = {
+    "standalone": "独立运行模式",
+    "pending_authorization": "已发现陪伴小屋 · 待开启同步",
+    "partial": "已联动陪伴插件（部分未同步）",
+    "full": "已联动陪伴插件",
+}
+
+
+def derive_linkage_diagnostics(
+    *,
+    companion_connected: bool,
+    bridge_tier: str = "",
+    companion_permissions: Mapping[str, Any] | None = None,
+    private_chat_binding: Mapping[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Derive explicit 4-state ``linkage_status`` and per-capability diagnostics.
+
+    States:
+      - ``standalone``: companion bridge disconnected / not installed.
+      - ``pending_authorization``: CEP v2 host registered, but 0 capabilities granted or unbound.
+      - ``partial``: connected & bound (or Tier-0 readonly), with >=1 default capability missing.
+      - ``full``: connected and all offered default sync capabilities active.
+    """
+    binding = private_chat_binding if isinstance(private_chat_binding, Mapping) else {}
+    perms = companion_permissions if isinstance(companion_permissions, Mapping) else None
+    raw_tier = str(bridge_tier or binding.get("bridge_tier") or "").strip().lower()
+    connected = bool(companion_connected or binding.get("host_connected"))
+    if not connected or raw_tier == "standalone":
+        tier = "standalone"
+        items = [
+            {
+                "key": key,
+                "label": label,
+                "description": desc,
+                "granted": False,
+                "status": "unavailable",
+                "default_sync": True,
+            }
+            for key, label, desc in DEFAULT_SYNC_CAPABILITY_SPECS
+        ]
+        return "standalone", {
+            "status": "standalone",
+            "bridge_tier": tier,
+            "connected": False,
+            "authorized": False,
+            "bound": False,
+            "reason": "",
+            "label": _LINKAGE_STATUS_LABELS["standalone"],
+            "default_capabilities": list(DEFAULT_SYNC_CAPABILITIES),
+            "granted_count": 0,
+            "total_default_count": len(DEFAULT_SYNC_CAPABILITIES),
+            "missing_default_capabilities": list(DEFAULT_SYNC_CAPABILITIES),
+            "capabilities": items,
+        }
+
+    if perms is not None:
+        tier = raw_tier or "cep_v2"
+        bound = bool(perms.get("bound"))
+        reason = str(perms.get("reason") or "").strip()
+        granted_set = {str(c).strip() for c in (perms.get("granted") or ()) if str(c).strip()}
+        unavailable_set = {str(c).strip() for c in (perms.get("unavailable") or ()) if str(c).strip()}
+        items = []
+        missing_defaults: list[str] = []
+        offered_defaults = 0
+        granted_defaults = 0
+        for key, label, desc in DEFAULT_SYNC_CAPABILITY_SPECS:
+            if key in unavailable_set:
+                items.append({
+                    "key": key,
+                    "label": label,
+                    "description": desc,
+                    "granted": False,
+                    "status": "unavailable",
+                    "default_sync": True,
+                })
+                continue
+            offered_defaults += 1
+            is_granted = bound and (key in granted_set)
+            if is_granted:
+                granted_defaults += 1
+            else:
+                missing_defaults.append(key)
+            items.append({
+                "key": key,
+                "label": label,
+                "description": desc,
+                "granted": is_granted,
+                "status": "granted" if is_granted else "pending",
+                "default_sync": True,
+            })
+        authorized = bool(bound and granted_set)
+        if not authorized:
+            status = "pending_authorization"
+        elif not missing_defaults and offered_defaults > 0:
+            status = "full"
+        else:
+            status = "partial"
+        return status, {
+            "status": status,
+            "bridge_tier": tier,
+            "connected": True,
+            "authorized": authorized,
+            "bound": bound,
+            "reason": reason,
+            "label": _LINKAGE_STATUS_LABELS[status],
+            "default_capabilities": list(DEFAULT_SYNC_CAPABILITIES),
+            "granted_count": granted_defaults,
+            "total_default_count": len(DEFAULT_SYNC_CAPABILITIES),
+            "missing_default_capabilities": missing_defaults,
+            "capabilities": items,
+        }
+
+    # Non-CEP-v2 connected tiers (tier0_readonly / cep_v1 / legacy_world_provider)
+    tier = raw_tier or "cep_v1"
+    if tier == "tier0_readonly":
+        readonly_granted = {"role_context.read"}
+        items = []
+        missing_defaults = []
+        for key, label, desc in DEFAULT_SYNC_CAPABILITY_SPECS:
+            ok_cap = key in readonly_granted
+            if not ok_cap:
+                missing_defaults.append(key)
+            items.append({
+                "key": key,
+                "label": label,
+                "description": desc,
+                "granted": ok_cap,
+                "status": "granted" if ok_cap else "unavailable",
+                "default_sync": True,
+            })
+        return "partial", {
+            "status": "partial",
+            "bridge_tier": tier,
+            "connected": True,
+            "authorized": True,
+            "bound": bool(binding.get("bound", False)),
+            "reason": "tier0_readonly",
+            "label": _LINKAGE_STATUS_LABELS["partial"],
+            "default_capabilities": list(DEFAULT_SYNC_CAPABILITIES),
+            "granted_count": len(readonly_granted),
+            "total_default_count": len(DEFAULT_SYNC_CAPABILITIES),
+            "missing_default_capabilities": missing_defaults,
+            "capabilities": items,
+        }
+
+    items = [
+        {
+            "key": key,
+            "label": label,
+            "description": desc,
+            "granted": True,
+            "status": "granted",
+            "default_sync": True,
+        }
+        for key, label, desc in DEFAULT_SYNC_CAPABILITY_SPECS
+    ]
+    return "full", {
+        "status": "full",
+        "bridge_tier": tier,
+        "connected": True,
+        "authorized": True,
+        "bound": bool(binding.get("bound", True)),
+        "reason": "",
+        "label": _LINKAGE_STATUS_LABELS["full"],
+        "default_capabilities": list(DEFAULT_SYNC_CAPABILITIES),
+        "granted_count": len(DEFAULT_SYNC_CAPABILITIES),
+        "total_default_count": len(DEFAULT_SYNC_CAPABILITIES),
+        "missing_default_capabilities": [],
+        "capabilities": items,
+    }
+
+
 class StateSnapshotMixin(MapServiceBase):
     """Runtime sub-helper: snapshot, timeline, virtual sync fields, bootstrap & live state assembly."""
+
+    def _companion_context_pending_authorization(self) -> bool:
+        """Return True when linked to companion via CEP v2 without ``role_context.read`` permission."""
+        binding = self._private_chat_binding_info()
+        connected = bool(self._companion_connected_fn()) or bool(binding.get("host_connected"))
+        if not connected:
+            return False
+        perms = binding.get("permissions")
+        if not isinstance(perms, Mapping):
+            return False
+        bound = bool(perms.get("bound"))
+        granted = set(perms.get("granted") or ())
+        return (not bound) or ("role_context.read" not in granted)
+
+    def _resolve_linkage_state(
+        self,
+        *,
+        is_group: bool,
+        binding: Mapping[str, Any],
+        permissions: Mapping[str, Any] | None,
+    ) -> tuple[str, str, dict[str, Any] | None]:
+        raw_connected = bool(self._companion_connected_fn()) or bool(binding.get("host_connected"))
+        raw_tier = str(binding.get("bridge_tier") or "").strip()
+        if is_group:
+            return ("standalone" if not raw_connected else (raw_tier or "cep_v1")), "standalone", None
+        status, diag = derive_linkage_diagnostics(
+            companion_connected=raw_connected,
+            bridge_tier=raw_tier,
+            companion_permissions=permissions,
+            private_chat_binding=binding,
+        )
+        return diag["bridge_tier"], status, diag
 
     def _resolve_host_weather_if_fresh(
         self,
@@ -759,6 +979,11 @@ class StateSnapshotMixin(MapServiceBase):
             binding = {} if is_group else self._private_chat_binding_info()
             permissions = binding.pop("permissions", None)
             role_activities = binding.pop("activities", [])
+            bridge_tier, linkage_status, linkage_diagnostics = self._resolve_linkage_state(
+                is_group=is_group,
+                binding=binding,
+                permissions=permissions,
+            )
             user_av = None if is_group else self._user_avatar_meta(rid)
             return {
                 "client_scope": "" if is_group else self.client_scope(rid),
@@ -801,6 +1026,9 @@ class StateSnapshotMixin(MapServiceBase):
                 "user_home": None if is_group else self._user_home_dict(),
                 "user_live_context": None if is_group else snapshot.user_live_context,
                 "companion_connected": bool(self._companion_connected_fn()),
+                "bridge_tier": bridge_tier,
+                "linkage_status": linkage_status,
+                "linkage_diagnostics": linkage_diagnostics,
                 "connected_role_profile": None if is_group else {
                     "connected": bool(role_prof["connected"]),
                     "role_id": role_prof["role_id"],
@@ -905,6 +1133,11 @@ class StateSnapshotMixin(MapServiceBase):
             binding = {} if is_group else self._private_chat_binding_info()
             permissions = binding.pop("permissions", None)
             role_activities = binding.pop("activities", [])
+            bridge_tier, linkage_status, linkage_diagnostics = self._resolve_linkage_state(
+                is_group=is_group,
+                binding=binding,
+                permissions=permissions,
+            )
             user_av = None if is_group else self._user_avatar_meta(rid)
             return {
                 "client_scope": "" if is_group else self.client_scope(rid),
@@ -931,6 +1164,9 @@ class StateSnapshotMixin(MapServiceBase):
                 "quota": self.geo_gateway.get_quota_status(),
                 "timeline": self._build_timeline(world, presence, include_private=not is_group),
                 "companion_connected": bool(self._companion_connected_fn()),
+                "bridge_tier": bridge_tier,
+                "linkage_status": linkage_status,
+                "linkage_diagnostics": linkage_diagnostics,
                 "private_chat_binding": None if is_group else binding,
                 "companion_permissions": permissions,
                 "role_activities": role_activities,

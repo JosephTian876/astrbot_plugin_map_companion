@@ -105,6 +105,14 @@ SPATIAL_INTERACTION_SCHEMA = "companion.spatial-interaction.v1"
 CEP_ACTIVITY_SCHEMA = "cep.activity.v1"
 EXTERNAL_STATE_SCHEMA = "companion.external-state.v1"
 EXTERNAL_PROACTIVE_SCHEMA = "companion.external-proactive.v1"
+EXTENSION_PERMISSIONS_CHANGED_TOPIC = "extension.permissions_changed"
+DEFAULT_SYNC_CAPABILITIES: frozenset[str] = frozenset({
+    "role_identity.read",
+    "role_context.read",
+    "external_state.write",
+    "room_state.sync",
+    "device_context.read",
+})
 ROOM_SYNC_ORIGINS: frozenset[str] = frozenset({"map_companion", "private_companion"})
 
 # Image/visual-brief actions that must NEVER receive indoor furniture/room background cues
@@ -497,12 +505,14 @@ class CompanionBridge:
         is_enabled_fn: Callable[[], bool] | None = None,
         is_ready_fn: Callable[[], bool] | None = None,
         scene_art_bridge: Any | None = None,
+        avatar_sync_fn: Callable[..., Any] | None = None,
     ) -> None:
         self.service = service
         self._plugin = plugin
         self._astrbot_context: Any | None = astrbot_context or getattr(plugin, "context", None)
         self._is_enabled_fn = is_enabled_fn or (lambda: bool(service.config.get("enabled", True)))
         self._is_ready_fn = is_ready_fn or (lambda: True)
+        self._avatar_sync_fn: Callable[..., Any] | None = avatar_sync_fn
         if scene_art_bridge is None:
             # A standalone server may already own this service's image store.
             server_bridge = getattr(getattr(plugin, "web_server", None), "scene_art_bridge", None)
@@ -551,6 +561,22 @@ class CompanionBridge:
         self._globe_telemetry_cache: dict[tuple[str, str], tuple[float, int, dict[str, Any]]] = {}
         self._globe_telemetry_ttl_s: float = 20.0
         self._globe_refresh_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
+        self._last_granted_capabilities: frozenset[str] = frozenset()
+        self._last_permission_version: str = ""
+        self._avatar_synced_grant_version: str = ""
+        self._perm_heal_in_progress: bool = False
+        self._perm_heal_rerun: bool = False
+
+    def set_avatar_sync_fn(self, fn: Callable[..., Any] | None) -> None:
+        """Bind async avatar sync callback invoked when ``role_identity.read`` becomes available."""
+        self._avatar_sync_fn = fn
+
+    def _resolve_avatar_sync_fn(self) -> Callable[..., Any] | None:
+        if callable(self._avatar_sync_fn):
+            return self._avatar_sync_fn
+        bridge = getattr(self._plugin, "avatar_bridge", None)
+        fn = getattr(bridge, "sync_from_companion", None)
+        return fn if callable(fn) else None
 
     def invalidate_snapshot_cache(
         self,
@@ -760,6 +786,16 @@ class CompanionBridge:
         return True
 
     @property
+    def is_authorized(self) -> bool:
+        """True only when connected AND (for CEP v2 ExtensionWindow) bound with >= 1 granted capability."""
+        if not self.is_connected:
+            return False
+        if isinstance(self._host_api, ExtensionWindow):
+            target = self._window_target()
+            return bool(target and target.get("capabilities"))
+        return True
+
+    @property
     def host_handles_context_injection(self) -> bool:
         """True ONLY when the connected host injects map context (False in Tier-0 vanilla readonly mode)."""
         if isinstance(self._host_api, ExtensionWindow):
@@ -861,6 +897,7 @@ class CompanionBridge:
         amap_proxy_ready = bool(declared.get("amap_proxy")) if "amap_proxy" in declared else caps.has("world_map_amap_request")
         return {
             "connected": bool(self.is_connected),
+            "authorized": self.is_authorized,
             "bridge_tier": self.bridge_tier,
             "cep_v2_active": self.cep_v2_active,
             "tier0_readonly": self.tier0_readonly_active,
@@ -912,6 +949,18 @@ class CompanionBridge:
                     return None
                 if fn == self._get_cep_context and self._state_current(grant):
                     return None
+            return fn(*args, **kwargs)
+
+        return guarded
+
+    def _guard_bus_signal(self, api: Any, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Generation/connection guard for windowless bus signals such as ``extension.permissions_changed``."""
+        generation = self._host_generation
+
+        @functools.wraps(fn)
+        def guarded(*args: Any, **kwargs: Any) -> Any:
+            if generation != self._host_generation or self._host_api is not api or not self.is_connected:
+                return None
             return fn(*args, **kwargs)
 
         return guarded
@@ -980,7 +1029,7 @@ class CompanionBridge:
                 except Exception as exc:
                     diagnostics.logger.warning("CEP v1 register_context_provider failed: %s", type(exc).__name__)
 
-        # Hook 2: ExtensionEventBus (6 neutral topics incl. room.state_synced)
+        # Hook 2: ExtensionEventBus (6 private topics + 1 windowless permission hot-heal topic)
         sub_ev = caps.get("subscribe_event")
         if sub_ev is not None:
             topic_handlers: tuple[tuple[str, Callable[[Any], Any]], ...] = (
@@ -1006,6 +1055,21 @@ class CompanionBridge:
                         registered_any = True
                     except Exception as exc:
                         diagnostics.logger.debug("CEP v1 subscribe_event(%s) failed: %s", topic, type(exc).__name__)
+            perm_handler = self._guard_bus_signal(caps.owner, self._on_cep_permissions_changed)
+            perm_kwargs = sub_ev.filter_kwargs({"subscriber_id": PLUGIN_ID, "is_active": is_active})
+            if not sub_ev.missing_required(2, perm_kwargs):
+                try:
+                    sub_tok = sub_ev.call(EXTENSION_PERMISSIONS_CHANGED_TOPIC, perm_handler, **perm_kwargs)
+                    self._cep_event_tokens.append(
+                        (EXTENSION_PERMISSIONS_CHANGED_TOPIC, str(sub_tok or f"{PLUGIN_ID}:{EXTENSION_PERMISSIONS_CHANGED_TOPIC}"))
+                    )
+                    registered_any = True
+                except Exception as exc:
+                    diagnostics.logger.debug(
+                        "CEP v1 subscribe_event(%s) failed: %s",
+                        EXTENSION_PERMISSIONS_CHANGED_TOPIC,
+                        type(exc).__name__,
+                    )
 
         # Hook 3: GatewayExtensionMount (/map/* & /map/ws reverse proxy owned by map_companion)
         reg_gw = caps.get("register_gateway_extension")
@@ -1354,6 +1418,224 @@ class CompanionBridge:
         self.invalidate_snapshot_cache()
         return self._dispatch_cep_result(self.on_room_sync(payload))
 
+    def _on_cep_permissions_changed(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """CEP v2 ``extension.permissions_changed`` subscriber triggering <1s hot-heal."""
+        if not self._is_enabled_fn():
+            return {"accepted": False, "reason": "disabled"}
+        if isinstance(payload, Mapping):
+            ext_id = str(payload.get("extension_id") or "").strip()
+            if ext_id and ext_id != PLUGIN_ID:
+                return {"accepted": False, "reason": "other_extension"}
+        coro = self.reconcile_permissions_change_async(force=True, reason="permissions_changed")
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(coro, name="map_companion_perm_hot_heal")
+            tracker = getattr(self.service, "_track_bg_task", None)
+            if callable(tracker):
+                tracker(task)
+            return {"accepted": True, "scheduled": True}
+        except RuntimeError:
+            pass
+        main_loop = getattr(self.service, "_main_event_loop", None)
+        if main_loop is not None and not main_loop.is_closed() and main_loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(coro, main_loop)
+                return {"accepted": True, "scheduled": True, "dispatched": "main_loop"}
+            except Exception as exc:
+                coro.close()
+                diagnostics.logger.debug("Permissions hot-heal dispatch skipped: %s", type(exc).__name__)
+                return {"accepted": False, "reason": "dispatch_failed"}
+        coro.close()
+        # Pure synchronous fallback (no active event loop)
+        self.clear_caches()
+        self._last_reconcile_mono = 0.0
+        self.refresh_authorized_window()
+        self.reconcile_from_host_snapshot(force=True)
+        return {"accepted": True, "scheduled": False, "synced_sync": True}
+
+    def _probe_permission_state_sync(self) -> tuple[bool, str, frozenset[str]]:
+        api = self._available_api()
+        if not isinstance(api, ExtensionWindow):
+            return bool(self.is_connected), "", DEFAULT_SYNC_CAPABILITIES if self.is_connected else frozenset()
+        grant = self._window_target()
+        if not grant:
+            return False, "", frozenset()
+        return (
+            True,
+            str(grant.get("authorization_version") or ""),
+            frozenset(grant.get("capabilities") or ()),
+        )
+
+    async def reconcile_permissions_change_async(
+        self,
+        *,
+        force: bool = False,
+        reason: str = "permissions_changed",
+    ) -> dict[str, Any]:
+        """Hot-heal avatar, schedule, weather, device context & UI state after CEP v2 permission changes."""
+        if not self._is_enabled_fn() or not self.is_connected:
+            return {"ok": False, "reason": "disconnected", "changed": False}
+        if self._perm_heal_in_progress:
+            self._perm_heal_rerun = True
+            return {"ok": True, "coalesced": True, "reason": reason}
+
+        self._perm_heal_in_progress = True
+        last_result: dict[str, Any] = {"ok": True, "changed": False, "reason": reason}
+        try:
+            while True:
+                self._perm_heal_rerun = False
+                last_result = await self._run_permissions_heal_pass(force=force, reason=reason)
+                force = False
+                if not self._perm_heal_rerun:
+                    break
+        finally:
+            self._perm_heal_in_progress = False
+        return last_result
+
+    async def _run_permissions_heal_pass(self, *, force: bool, reason: str) -> dict[str, Any]:
+        bound, cur_ver, cur_caps = await asyncio.to_thread(self._probe_permission_state_sync)
+        with self._connection_lock:
+            prev_ver = self._last_permission_version
+            prev_caps = self._last_granted_capabilities
+            avatar_synced_ver = self._avatar_synced_grant_version
+            newly_granted = cur_caps - prev_caps
+            revoked_caps = prev_caps - cur_caps
+            version_changed = cur_ver != prev_ver
+            avatar_mode = str(self.service.config.get("character_avatar_mode") or "auto_sync").strip().lower()
+            avatar_needs_heal = bool(
+                bound
+                and "role_identity.read" in cur_caps
+                and avatar_mode != "custom"
+                and (
+                    force
+                    or "role_identity.read" in newly_granted
+                    or version_changed
+                    or (cur_ver and avatar_synced_ver != cur_ver)
+                    or (not cur_ver and not avatar_synced_ver)
+                )
+            )
+            context_needs_heal = bool(
+                bound
+                and "role_context.read" in cur_caps
+                and (force or "role_context.read" in newly_granted or version_changed)
+            )
+            device_needs_heal = bool(
+                bound
+                and "device_context.read" in cur_caps
+                and (force or "device_context.read" in newly_granted or version_changed)
+            )
+            changed = bool(force or version_changed or newly_granted or revoked_caps or avatar_needs_heal)
+            self._last_permission_version = cur_ver
+            self._last_granted_capabilities = cur_caps
+            if "role_identity.read" in revoked_caps or not bound:
+                self._avatar_synced_grant_version = ""
+
+        if not changed:
+            return {"ok": True, "changed": False, "reason": "unchanged"}
+
+        self.clear_caches()
+        self._last_reconcile_mono = 0.0
+        await asyncio.to_thread(self.refresh_authorized_window)
+
+        avatar_synced = False
+        if avatar_needs_heal:
+            sync_fn = self._resolve_avatar_sync_fn()
+            if callable(sync_fn):
+                try:
+                    raw_res = sync_fn()
+                    avatar_res = await raw_res if inspect.isawaitable(raw_res) else raw_res
+                    avatar_synced = bool(isinstance(avatar_res, Mapping) and avatar_res.get("synced"))
+                    if avatar_synced:
+                        with self._connection_lock:
+                            self._avatar_synced_grant_version = cur_ver or "synced"
+                except Exception as exc:
+                    diagnostics.logger.debug("Permission hot-heal avatar sync skipped: %s", type(exc).__name__)
+        elif "role_identity.read" in revoked_caps:
+            rid = self.service._primary_role_id()
+            self.service.publish_sse_event(
+                "avatar_updated",
+                {
+                    "target": "character",
+                    "role_id": rid,
+                    "mode": str(self.service.config.get("character_avatar_mode") or "auto_sync"),
+                    "etag": "",
+                    "has_image": False,
+                    "sync_required": True,
+                },
+            )
+
+        reconciled = False
+        reconcile_res: dict[str, Any] = {}
+        if context_needs_heal:
+            try:
+                reconcile_res = await asyncio.to_thread(self.reconcile_from_host_snapshot, force=True)
+                reconciled = bool(reconcile_res.get("reconciled"))
+            except Exception as exc:
+                diagnostics.logger.debug("Permission hot-heal snapshot reconcile skipped: %s", type(exc).__name__)
+
+        if device_needs_heal:
+            def _pull_device() -> None:
+                caps = self._peer()
+                getter = caps.first(("get_device_context", "get_world_map_user_device_context")) if caps else None
+                if getter is not None and getter.can_call():
+                    try:
+                        ctx = getter.call()
+                        if isinstance(ctx, Mapping) and ctx.get("available"):
+                            self.on_user_device_context(ctx)
+                    except Exception:
+                        pass
+
+            await asyncio.to_thread(_pull_device)
+
+        # Broadcast fresh scene_update + itinerary_updated so UI reflects permissions/weather/schedule in <1s
+        try:
+            def _load_broadcast_payload() -> tuple[dict[str, Any], dict[str, Any]]:
+                rid, world, presence, place = self.service.resolve_active_context()
+                comp_snap = self.get_companion_snapshot(role_id=rid) if "role_context.read" in cur_caps else {}
+                snap = self.service._build_snapshot_sync(
+                    world=world,
+                    presence=presence,
+                    place=place,
+                    scope_kind="private",
+                    companion_snapshot=comp_snap,
+                )
+                itin = self.service.get_itinerary(role_id=rid, world_id=world.world_id)
+                return (
+                    {
+                        "role_id": rid,
+                        "world_id": world.world_id,
+                        "presence": presence.to_dict(),
+                        "scene_snapshot": snap.to_dict(),
+                        "sync_required": True,
+                        "reason": reason,
+                    },
+                    itin,
+                )
+
+            scene_payload, itin_payload = await asyncio.to_thread(_load_broadcast_payload)
+            self.service._schedule_broadcast("scene_update", scene_payload)
+            if context_needs_heal or "role_context.read" in revoked_caps:
+                self.service.publish_sse_event("itinerary_updated", itin_payload)
+        except Exception as exc:
+            diagnostics.logger.debug("Permission hot-heal broadcast skipped: %s", type(exc).__name__)
+
+        return {
+            "ok": True,
+            "changed": True,
+            "reason": reason,
+            "bound": bound,
+            "granted": sorted(cur_caps),
+            "newly_granted": sorted(newly_granted),
+            "revoked": sorted(revoked_caps),
+            "avatar_synced": avatar_synced,
+            "reconciled": reconciled,
+            "schedule_committed": int(reconcile_res.get("schedule_committed") or 0),
+        }
+
+    async def watchdog_sync_permissions_async(self) -> dict[str, Any]:
+        """30-second watchdog fallback ensuring missed bus events still hot-heal avatar & schedule."""
+        return await self.reconcile_permissions_change_async(force=False, reason="watchdog")
+
     def sync_cep_v2_external_state(
         self,
         *,
@@ -1699,6 +1981,10 @@ class CompanionBridge:
                 diagnostics.logger.debug("Initial host snapshot reconciliation skipped: %s", type(exc).__name__)
         if isinstance(api, ExtensionWindow):
             self.refresh_authorized_window()
+            _bound, _ver, _caps = self._probe_permission_state_sync()
+            self._last_permission_version = _ver
+            self._last_granted_capabilities = _caps
+            self._avatar_synced_grant_version = ""
         elif self._cep_v2_state_active:
             try:
                 self.sync_cep_v2_external_state(scope="private")
@@ -2708,19 +2994,38 @@ class CompanionBridge:
         if isinstance(self._host_api, ExtensionWindow):
             target = self._window_target()
             permissions = self._host_api.permissions()
+            granted = set(permissions.get("granted") or ())
+            unavailable = set(permissions.get("unavailable") or ())
+            required_defaults = DEFAULT_SYNC_CAPABILITIES - unavailable
+            authorized = bool(target and granted)
+            if not authorized:
+                badge_label = "尚未授权私聊窗口"
+            elif required_defaults and not required_defaults.issubset(granted):
+                badge_label = "已部分授权私聊窗口"
+            else:
+                badge_label = "已授权的私聊窗口"
             activities = self._activity_summaries.get(target["window_id"]) if target else None
             rows = activities[1] if activities and target and activities[0] == target["authorization_version"] else []
             return {
-                "permissions": permissions, "activities": copy.deepcopy(rows),
-                "bound": bool(target), "platform_label": "私聊会话",
-                "badge_label": "已授权的私聊窗口" if target else "尚未授权私聊窗口",
+                "permissions": permissions,
+                "activities": copy.deepcopy(rows),
+                "bound": bool(target),
+                "authorized": authorized,
+                "host_connected": bool(self.is_connected),
+                "bridge_tier": self.bridge_tier,
+                "platform_label": "私聊会话",
+                "badge_label": badge_label,
             }
         info = self.get_connected_role_profile()
-        return dict(info.get("private_chat_binding") or {
+        out = dict(info.get("private_chat_binding") or {
             "bound": bool(self.is_connected),
             "platform_label": "私聊会话",
             "badge_label": "已自动绑定私聊会话" if self.is_connected else "",
         })
+        out.setdefault("bridge_tier", self.bridge_tier)
+        out.setdefault("host_connected", bool(self.is_connected))
+        out.setdefault("authorized", bool(self.is_connected))
+        return out
 
     def sync_role_profile_from_host(self) -> dict[str, Any]:
         """Apply connected companion's real name onto generic default worlds automatically."""
@@ -2776,6 +3081,9 @@ class CompanionBridge:
         self._window_keys.clear()
         self._state_leases.clear()
         self._activity_summaries.clear()
+        self._last_granted_capabilities = frozenset()
+        self._last_permission_version = ""
+        self._avatar_synced_grant_version = ""
         self._reader = None
         self._resolved_user_id = ""
         self._resolved_role_id = ""

@@ -356,9 +356,10 @@ async def test_cep_v2_external_state_proactive_room_sync_and_honest_delivery(tmp
         assert cb.bridge_tier == "cep_v2"
         assert cb.host_handles_context_injection is True
 
-        # 1. room.state_synced topic subscribed alongside the 5 existing topics
+        # 1. room.state_synced + extension.permissions_changed subscribed alongside the 5 existing topics
         assert "room.state_synced" in subscribed_topics
-        assert len(subscribed_topics) == 6
+        assert "extension.permissions_changed" in subscribed_topics
+        assert len(subscribed_topics) == 7
 
         # 2. Initial put_external_state pushed with usage_hints & exclude_actions
         assert len(pushed_states) >= 1

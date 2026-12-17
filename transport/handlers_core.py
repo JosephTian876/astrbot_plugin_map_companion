@@ -42,11 +42,13 @@ from .http_core import (
 
 try:
     from ..bridges.scene_art.common import sanitize_and_strip_exif
+    from ..core import diagnostics
     from ..core.config_defaults import resolve_standalone_port
     from ..core.coord_transform import checked_lat_lng
     from ..core.proxy_config import MAX_PROXY_DECOMPRESSED_BYTES, decompress_gzip_bounded
 except ImportError:  # pragma: no cover - flat sys.path layout (tests / standalone)
     from bridges.scene_art.common import sanitize_and_strip_exif
+    from core import diagnostics
     from core.config_defaults import resolve_standalone_port
     from core.coord_transform import checked_lat_lng
     from core.proxy_config import MAX_PROXY_DECOMPRESSED_BYTES, decompress_gzip_bounded
@@ -519,6 +521,38 @@ async def scene_memories(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         return err("目标地点已变更，请刷新后重新选择。", 400)
     except Exception:
         return err("暂时无法读取地点记忆，请稍后重试。", 503)
+
+
+@route_handler("companion_sync")
+async def companion_sync(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    """Manual trigger from linkage diagnostics popover to hot-sync avatar, schedule, weather & permissions."""
+    if _scope(req) != "private":
+        return err("群聊视图不支持同步私聊联动状态。", 403)
+    cb = getattr(ctx, "companion_bridge", None)
+    heal_res: dict[str, Any] = {"ok": False, "changed": False, "reason": "standalone"}
+    if cb is not None and callable(getattr(cb, "reconcile_permissions_change_async", None)):
+        try:
+            heal_res = await cb.reconcile_permissions_change_async(force=True, reason="manual_sync")
+        except Exception as exc:
+            diagnostics.logger.warning("Manual companion sync failed: %s", type(exc).__name__)
+            return err("联动同步暂时不可用，请稍后重试。", 500)
+    state = await ctx.service.get_state(
+        role_id=req.q("role_id") or None,
+        world_id=req.q("world_id") or None,
+        scope="private",
+        user_id=_user_id(req),
+    )
+    return ok(
+        {
+            **heal_res,
+            "companion_connected": state.get("companion_connected", False),
+            "bridge_tier": state.get("bridge_tier", "standalone"),
+            "linkage_status": state.get("linkage_status", "standalone"),
+            "linkage_diagnostics": state.get("linkage_diagnostics"),
+            "companion_permissions": state.get("companion_permissions"),
+            "avatar": state.get("avatar"),
+        }
+    )
 
 
 @route_handler("memory_atlas_jump")

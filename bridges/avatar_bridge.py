@@ -250,6 +250,24 @@ class CharacterAvatarBridge:
         scope = self.service.client_scope(rid)
         mode = self._avatar_mode()
         url = self._custom_url()
+        api = self._host_api_fn()
+        avatar_perm_granted = bool(self._companion_connected_fn())
+        perm_reason = ""
+        if isinstance(api, ExtensionWindow):
+            if not self.service.config.get("enable_companion_bridge", True):
+                avatar_perm_granted = False
+                perm_reason = "bridge_disabled"
+            else:
+                grant = api.target(role_id=rid)
+                if not grant.get("ok"):
+                    avatar_perm_granted = False
+                    perm_reason = str(grant.get("reason") or "account_not_authorized")
+                elif "role_identity.read" not in grant.get("capabilities", ()):
+                    avatar_perm_granted = False
+                    perm_reason = "capability_denied"
+                else:
+                    avatar_perm_granted = True
+                    perm_reason = ""
         image, meta = self._read(rid, mode)
         info = {
             "role_id": rid,
@@ -266,6 +284,8 @@ class CharacterAvatarBridge:
             "source_version": "",
             "custom_url": url,
             "companion_connected": bool(self._companion_connected_fn()),
+            "avatar_permission_granted": avatar_perm_granted,
+            "permission_reason": perm_reason,
             "custom_upload_exists": bool(image)
             if mode == "custom"
             else bool(self._read(rid, "custom")[0]),

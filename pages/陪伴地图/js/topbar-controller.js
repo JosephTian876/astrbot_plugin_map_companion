@@ -7,29 +7,51 @@
  */
 
 import { isImeEventGuarded } from "./ime-guard.js";
+import { formatLiveClockHHMM, formatUnifiedTemp, resolveLinkageStatus, resolveWeatherSourceMeta } from "./linkage-core.js";
 
-export function buildTopbarLiveParts(snap, config = null) {
+export function buildTopbarLiveParts(snap, config = null, { nowDate = null, userTimezone = "" } = {}) {
   if (!snap || typeof snap !== "object") {
-    return { city: "", weather: "", time: "", fullText: "", isTransit: false };
+    return {
+      city: "",
+      weather: "",
+      time: "",
+      fullText: "",
+      isTransit: false,
+      weatherSourceCode: "unknown",
+      weatherSourceLabel: "",
+      weatherSourceDetail: "",
+    };
   }
   const w = snap.weather || {};
   const city = String(snap.city || "").trim();
   const cond = String(w.condition || "晴").trim();
-  const temp = Number.isFinite(w.temperature_c) ? `${w.temperature_c}°C` : "";
+  const temp = formatUnifiedTemp(w.temperature_c);
   const weather = [cond, temp].filter(Boolean).join(" ");
+  const weatherSrc = resolveWeatherSourceMeta(w);
   const followUserTz =
     snap.distance_arc?.timezone_mode === "follow_user" ||
     snap.timezone_mode === "follow_user" ||
     config?.role_timezone_mode === "follow_user";
   const rawTime = String(snap.local_time_label || "").trim();
-  const time = rawTime && followUserTz && !rawTime.includes("同频") ? `${rawTime} · 同频` : rawTime;
+  const tz = userTimezone || snap.distance_arc?.user_timezone || config?.user_home_timezone || "Asia/Shanghai";
+  const baseTime = followUserTz && nowDate instanceof Date ? formatLiveClockHHMM(tz, nowDate) : rawTime;
+  const time = baseTime && followUserTz && !baseTime.includes("同频") ? `${baseTime} · 同频` : baseTime;
   const fullText = [city, weather, time].filter(Boolean).join(" · ");
   const status = String(snap.status || "").trim().toLowerCase();
   const isTransit =
     status === "commuting" ||
     status === "in_transit" ||
     Boolean(snap.transit && snap.transit.active !== false);
-  return { city, weather, time, fullText, isTransit };
+  return {
+    city,
+    weather,
+    time,
+    fullText,
+    isTransit,
+    weatherSourceCode: weatherSrc.code,
+    weatherSourceLabel: weatherSrc.label,
+    weatherSourceDetail: weatherSrc.detail,
+  };
 }
 
 export function syncBrandIconDom(src) {
@@ -52,11 +74,39 @@ export function syncBrandIconDom(src) {
 }
 
 export class TopbarController {
-  constructor() {
+  constructor(callbacks = {}) {
+    this._callbacks = callbacks || {};
     this._overflowBound = false;
     this._overflowOpen = false;
+    this._linkageBound = false;
+    this._latestState = null;
     this._cleanups = [];
     this.bindOverflowMenu();
+    this.bindLinkagePill();
+  }
+
+  bindLinkagePill() {
+    if (this._linkageBound || typeof document === "undefined") return;
+    const subEl = document.getElementById("topbar-world-sub");
+    if (!subEl) return;
+    this._linkageBound = true;
+    const onOpenDiag = (ev) => {
+      ev?.stopPropagation?.();
+      this.setOverflowOpen(false);
+      const opts = {
+        onNavigateCottage: () => this._callbacks.onOpenCottageAuth?.(),
+        onSyncNow: () => this._callbacks.onSyncLinkage?.(),
+      };
+      if (typeof this._callbacks.openPopover === "function") {
+        this._callbacks.openPopover(subEl, this._latestState || {}, opts);
+        return;
+      }
+      void import("./linkage-diagnostics.js?v=1.1.0").then((m) =>
+        m.openLinkageDiagnosticPopover(subEl, this._latestState || {}, opts)
+      );
+    };
+    subEl.addEventListener("click", onOpenDiag);
+    this._cleanups.push(() => subEl.removeEventListener("click", onOpenDiag));
   }
 
   setOverflowOpen(open) {
@@ -114,7 +164,9 @@ export class TopbarController {
 
   render(state) {
     if (!state || typeof document === "undefined") return;
+    this._latestState = state;
     this.bindOverflowMenu();
+    this.bindLinkagePill();
     const world = state.world;
     const snap = state.scene_snapshot;
 
@@ -128,11 +180,15 @@ export class TopbarController {
       titleEl.title = worldTitle;
     }
     if (subEl) {
-      const modeTag = world?.mode === "custom" ? "手绘矢量世界" : "真实地球坐标";
-      const connTag = state.companion_connected ? "已联动陪伴插件" : "独立运行模式";
-      const subText = `${modeTag} · ${connTag}`;
+      const modeTag = world?.mode === "custom" ? "手绘世界" : "真实地球";
+      const diag = resolveLinkageStatus(state);
+      const subText = `${modeTag} · ${diag.badgeLabel}`;
+      subEl.classList?.remove?.("is-standalone", "is-pending", "is-partial", "is-full");
+      subEl.classList?.add?.("mc-linkage-pill", diag.cls);
+      if (subEl.dataset) subEl.dataset.linkageStatus = diag.status;
       subEl.textContent = subText;
-      subEl.title = subText;
+      subEl.title = `${subText}（点击查看逐项同步诊断）`;
+      document.getElementById("mc-linkage-popover")?._mcUpdate?.(state);
     }
 
     // 核心三视图导航高亮：3D 地图 / 此刻场景 / 室内空间
@@ -161,30 +217,39 @@ export class TopbarController {
     const livePill = document.getElementById("topbar-live-pill");
     const liveText = document.getElementById("topbar-live-text");
     if (snap && liveText) {
-      const parts = buildTopbarLiveParts(snap, state.config);
+      const isFollowMode = Boolean(
+        snap.distance_arc?.timezone_mode === "follow_user" ||
+        snap.timezone_mode === "follow_user" ||
+        state.config?.role_timezone_mode === "follow_user"
+      );
+      const userTz = snap.distance_arc?.user_timezone || state.user_home?.timezone || state.config?.user_home_timezone || "Asia/Shanghai";
+      const parts = buildTopbarLiveParts(snap, state.config, {
+        nowDate: isFollowMode ? new Date() : null,
+        userTimezone: userTz,
+      });
       livePill?.classList.toggle("is-transit", parts.isTransit);
+      livePill?.classList.toggle("is-weather-fallback", parts.weatherSourceCode === "fallback");
       const cityEl = document.getElementById("topbar-live-city");
       const weatherEl = document.getElementById("topbar-live-weather");
       const timeEl = document.getElementById("topbar-live-time");
       const sep1 = document.getElementById("topbar-live-sep-1");
       const sep2 = document.getElementById("topbar-live-sep-2");
+      const weatherText = parts.weather && parts.weatherSourceCode === "fallback"
+        ? `${parts.weather}（离线估算）`
+        : parts.weather;
       if (cityEl && weatherEl && timeEl) {
         cityEl.textContent = parts.city || snap.place_name || "当前世界";
-        weatherEl.textContent = parts.weather;
+        weatherEl.textContent = weatherText;
         timeEl.textContent = parts.time;
-        if (sep1) sep1.hidden = !(cityEl.textContent && parts.weather);
-        if (sep2) sep2.hidden = !(parts.time && (cityEl.textContent || parts.weather));
+        if (sep1) sep1.hidden = !(cityEl.textContent && weatherText);
+        if (sep2) sep2.hidden = !(parts.time && (cityEl.textContent || weatherText));
       } else {
         liveText.textContent = parts.fullText;
       }
       const placeNote = snap.place_name && snap.place_name !== parts.city ? `（${snap.place_name}）` : "";
-      const isFollow = Boolean(
-        snap.distance_arc?.timezone_mode === "follow_user" ||
-        snap.timezone_mode === "follow_user" ||
-        state.config?.role_timezone_mode === "follow_user"
-      );
+      const srcNote = parts.weatherSourceLabel ? ` · 天气来源：${parts.weatherSourceLabel}` : "";
       let realLocalClock = "";
-      if (isFollow && typeof Intl !== "undefined") {
+      if (isFollowMode && typeof Intl !== "undefined") {
         const curPlace = (state.places || []).find((p) => p?.place_id === snap.place_id);
         const cityTz = curPlace?.timezone || "";
         if (cityTz && cityTz !== snap.timezone) {
@@ -200,10 +265,10 @@ export class TopbarController {
           }
         }
       }
-      const followNote = isFollow
+      const followNote = isFollowMode
         ? ` · 作息同频你的时区${realLocalClock ? `（${parts.city || "当地"}真实时刻 ${realLocalClock}）` : "（保留当地风景与天气）"}`
         : "";
-      const tip = `${parts.fullText}${placeNote}${followNote}`;
+      const tip = `${parts.fullText}${placeNote}${srcNote}${followNote}`;
       if (livePill) livePill.title = tip;
       if (timeEl) timeEl.title = tip;
       liveText.title = tip;
@@ -222,7 +287,8 @@ export class TopbarController {
       if (compactLabel) {
         distText.textContent = compactLabel;
         const uw = arc?.user_weather;
-        const weatherTip = uw?.condition ? ` · 你那边 ${uw.condition} ${Math.round(uw.temperature_c)}°C` : "";
+        const uTempStr = formatUnifiedTemp(uw?.temperature_c);
+        const weatherTip = uw?.condition ? ` · 你那边 ${uw.condition}${uTempStr ? ` ${uTempStr}` : ""}` : "";
         const isFollowTz = arc?.timezone_mode === "follow_user";
         distPill.title =
           arc?.source === "reality_phone"
@@ -253,5 +319,7 @@ export class TopbarController {
     }
     this._cleanups = [];
     this._overflowBound = false;
+    this._linkageBound = false;
+    document.getElementById("mc-linkage-popover")?._mcClose?.();
   }
 }

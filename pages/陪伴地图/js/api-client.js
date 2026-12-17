@@ -465,6 +465,14 @@ class MapCompanionApiClient {
     return this.get("scene", { scope: this._scope, ...params });
   }
 
+  syncCompanionLinkage(payload = {}) {
+    return this.post("companion/sync", { scope: this._scope, ...payload });
+  }
+
+  getSettingsSearchCatalog(params = {}) {
+    return this.get("settings-search-catalog", params);
+  }
+
   listWorlds(params = {}) {
     return this.get("worlds", params);
   }

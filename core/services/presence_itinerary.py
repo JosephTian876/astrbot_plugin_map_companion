@@ -171,6 +171,20 @@ class PresenceItineraryMixin(MapServiceBase):
         if comp_snap is None:
             comp_snap = await asyncio.to_thread(self._get_companion_snapshot_safe, role_id=rid)
 
+        # Anti-schizophrenia guard: when connected to companion plugin via CEP v2 without
+        # ``role_context.read``, NEVER fabricate autonomous_daily outings that clash with the cottage!
+        if (
+            not force
+            and not (isinstance(snapshot_override, Mapping) and snapshot_override.get("connected"))
+            and self._companion_context_pending_authorization()
+        ):
+            cur = await asyncio.to_thread(self.get_itinerary, role_id=rid, world_id=world.world_id)
+            return {
+                **cur,
+                "planned": False,
+                "reason": "companion_authorization_pending",
+            }
+
         # HARD SLEEP INVARIANT: while sleeping, plan_autonomous_itinerary NEVER plans outings!
         sleep_info = self._resolve_sleep_state(rid, snapshot=comp_snap, now_ts=now.timestamp())
         if sleep_info.get("pending"):
@@ -603,6 +617,10 @@ class PresenceItineraryMixin(MapServiceBase):
             }
 
         host_owns_live = has_authoritative_host_living_state(comp_snap)
+        companion_auth_pending = (
+            not (isinstance(snapshot_override, Mapping) and snapshot_override.get("connected"))
+            and self._companion_context_pending_authorization()
+        )
 
         # Complete arrived legs whose dwell window has elapsed and fetch planned legs off event loop
         def _advance_legs_sync() -> list[dict[str, Any]]:
@@ -619,12 +637,18 @@ class PresenceItineraryMixin(MapServiceBase):
                     self.storage.update_itinerary_leg_status(leg["id"], "skipped", expected="planned")
                 else:
                     legs_out.append(leg)
-            if host_owns_live:
+            if host_owns_live or companion_auth_pending:
                 legs_out = [lg for lg in legs_out if str(lg.get("source") or "").strip().lower() != "autonomous_daily"]
             return legs_out
 
         planned_legs = await asyncio.to_thread(_advance_legs_sync)
-        if not planned_legs and not host_owns_live and auto_plan_if_empty and bool(self.config.get("autonomous_itinerary_enabled", True)):
+        if (
+            not planned_legs
+            and not host_owns_live
+            and not companion_auth_pending
+            and auto_plan_if_empty
+            and bool(self.config.get("autonomous_itinerary_enabled", True))
+        ):
             await self.plan_autonomous_itinerary(
                 role_id=rid,
                 world_id=world.world_id,

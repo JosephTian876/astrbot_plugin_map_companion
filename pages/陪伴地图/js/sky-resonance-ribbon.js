@@ -1,5 +1,6 @@
 import { resolveUserFocusLatLng } from "./map-layer-prefs.js";
 import { toggleQuickChat } from "./quick-chat-slot.js";
+import { formatUnifiedTemp, resolveWeatherSourceMeta } from "./linkage-core.js";
 /**
  * 陪伴地图 · 「晴雨天光共鸣带」(Dual-City Sky & Weather Resonance Ribbon)
  * ----------------------------------------------------------------------------
@@ -268,7 +269,10 @@ export function buildSkyResonanceRibbonModel(state = {}, nowDate = new Date()) {
     : String(snap.timezone || "Asia/Shanghai");
   const ownerTime = formatHHMM(ownerTz, nowDate);
   const rawRoleTime = String(snap.local_time_label || "").trim();
-  const roleTime = rawRoleTime.match(/\b(\d{1,2}:\d{2})\b/)?.[1] || formatHHMM(roleTz, nowDate);
+  // 同频模式（follow_user）下伙伴时钟与用户时钟共用同一前端实时分钟时钟，彻底消灭 21:15 vs 21:14 差 1 分钟穿帮
+  const roleTime = followUserTz
+    ? ownerTime || formatHHMM(roleTz, nowDate)
+    : rawRoleTime.match(/\b(\d{1,2}:\d{2})\b/)?.[1] || formatHHMM(roleTz, nowDate);
 
   const uw = uLive?.weather || dArc.user_weather || {};
   const rw = snap.weather || {};
@@ -317,6 +321,11 @@ export function buildSkyResonanceRibbonModel(state = {}, nowDate = new Date()) {
     connector = "双城 · 同频";
   }
 
+  const ownerTempStr = formatUnifiedTemp(ownerTemp);
+  const roleTempStr = formatUnifiedTemp(roleTemp);
+  const ownerWeatherSource = resolveWeatherSourceMeta(uw);
+  const roleWeatherSource = resolveWeatherSourceMeta(rw);
+
   const model = {
     roleName,
     ownerCity: ownerCity || "你的城市",
@@ -327,8 +336,19 @@ export function buildSkyResonanceRibbonModel(state = {}, nowDate = new Date()) {
     roleWeatherCond,
     ownerTemp,
     roleTemp,
-    ownerMeta: [ownerTime, ownerWeatherCond, ownerTemp !== null ? `${Math.round(ownerTemp)}°C` : ""].filter(Boolean).join(" · "),
-    roleMeta: [roleTime, roleWeatherCond, roleTemp !== null ? `${Math.round(roleTemp)}°C` : ""].filter(Boolean).join(" · "),
+    ownerWeatherSource: ownerWeatherSource.code,
+    ownerWeatherSourceLabel: ownerWeatherSource.label,
+    roleWeatherSource: roleWeatherSource.code,
+    roleWeatherSourceLabel: roleWeatherSource.label,
+    ownerMeta: [ownerTime, ownerWeatherCond, ownerTempStr].filter(Boolean).join(" · "),
+    roleMeta: [
+      roleTime,
+      roleWeatherCond,
+      roleTempStr,
+      roleWeatherSource.isFallback ? "估算" : "",
+    ]
+      .filter(Boolean)
+      .join(" · "),
     ownerSkyPhase: ownerSky.phase,
     roleSkyPhase: roleSky.phase,
     ownerElevationDeg: ownerSky.elevationDeg,
@@ -395,7 +415,8 @@ export function renderSkyResonanceRibbon(
   const shortRole = model.roleName.length > 4 ? model.roleName.slice(0, 4) : model.roleName;
   const leftCityLabel = isNarrow ? (model.sameCity ? `你 · ${model.ownerCity}` : model.ownerCity) : `你 · ${model.ownerCity}`;
   const rightCityLabel = isNarrow ? (model.sameCity ? `${shortRole} · ${model.roleCity}` : model.roleCity) : `${model.roleName} · ${model.roleCity}`;
-  btn.title = `你（${model.ownerCity} ${model.ownerMeta}）↔ ${model.roleName}（${model.roleCity} ${model.roleMeta}）`;
+  const srcSuffix = model.roleWeatherSourceLabel ? `（${model.roleWeatherSourceLabel}）` : "";
+  btn.title = `你（${model.ownerCity} ${model.ownerMeta}）↔ ${model.roleName}（${model.roleCity} ${model.roleMeta}${srcSuffix}）`;
 
   const sig = `${isNarrow ? "1" : "0"}|${omitConnector ? "1" : "0"}|${leftCityLabel}|${model.ownerMeta}|${model.connector}|${model.resonance?.kind || ""}|${model.resonance?.label || ""}|${rightCityLabel}|${model.roleMeta}|${model.ownerSkyPhase}|${model.roleSkyPhase}|${model.ownerWeatherCond}|${model.roleWeatherCond}`;
   if (btn.dataset.skySig !== sig) {

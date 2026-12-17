@@ -11,6 +11,7 @@ import { mcIcon, resolveTransitModeMeta } from "./mc-icons.js";
 import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
 import { estimateGeodesicDestinationLite, formatJourneyProgress, formatRouteDurationZh, isPlaceUndiscovered, journeySignature, renderJourneyStatusAndQueue, stopSelection } from "./journey-planner.js";
 import { syncBrandIconDom, TopbarController } from "./topbar-controller.js";
+import { applySidebarDualTab, formatUnifiedTemp } from "./linkage-core.js";
 
 function esc(str) { return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
 function quickPhotoSrc(pin) {
@@ -30,21 +31,36 @@ const REALISM_COPY = {
 
 const MODE_LABELS = { walk: "步行", tram: "电车", subway: "地铁", rail: "铁路", flight: "航班", car: "乘车", ferry: "渡轮" };
 
-const AVATAR_SOURCE_DETAIL_ZH = {
-  role_profile: "陪伴小屋「自我 → 角色档案」头像",
-  companion_brand_icon: "陪伴小屋插件图标",
-  together_bot: "陪伴联动账号头像",
-  reference_asset: "角色参考立绘",
-};
-
 export class UiPanels {
   constructor(callbacks = {}) {
     this.callbacks = callbacks;
     this.state = null;
     this._sheetSnap = "peek";
-    this._topbar = new TopbarController();
+    this._topbar = new TopbarController({
+      onOpenCottageAuth: () => this.callbacks.onOpenCottageAuth?.(),
+      onSyncLinkage: () => this.callbacks.onSyncLinkage?.(),
+    });
     this._initMobileSheetGesture();
     this._bindStaticModals();
+    this._sidebarTab = "routes"; this._sidebarTabManual = false; this._itineraryLegs = [];
+    document.querySelectorAll?.("[data-sidebar-tab]")?.forEach?.((b) => b.addEventListener("click", () => this.setSidebarTab(b.getAttribute("data-sidebar-tab"), { isManual: true })));
+  }
+  setSidebarTab(tab, { isManual = false, scroll = false } = {}) {
+    if (isManual) this._sidebarTabManual = true;
+    this._sidebarTab = applySidebarDualTab(tab, { isGroup: this.state?.scope === "group" });
+    if (scroll) document.getElementById("sidebar-schedule-route-card")?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    return this._sidebarTab;
+  }
+  syncActiveSchedule(state = this.state, legs = this._itineraryLegs) {
+    if (Array.isArray(legs)) this._itineraryLegs = legs;
+    if (!state || typeof document === "undefined") return;
+    const hasSch = Boolean(state.scene_snapshot?.active_calendar_item || this._itineraryLegs.some((l) => l && l.status !== "cancelled"));
+    if (!this._sidebarTabManual && state.scope !== "group") this._sidebarTab = applySidebarDualTab(hasSch ? "itinerary" : "routes", { isGroup: false });
+    else applySidebarDualTab(this._sidebarTab, { isGroup: state.scope === "group" });
+    const el = document.getElementById("sidebar-active-schedule-banner");
+    if (!el) return;
+    if (!hasSch) { el.hidden = true; el.innerHTML = ""; return; }
+    void import("./linkage-diagnostics.js?v=1.1.0").then((m) => m.renderActiveScheduleBanner(el, this.state || state, this._itineraryLegs, { onClickBanner: () => this.setSidebarTab("itinerary", { isManual: true, scroll: true }) }));
   }
 
   // ==================== Toast 轻提示（全局去重 + 最多显示 2 条） ====================
@@ -269,6 +285,7 @@ export class UiPanels {
     const famLineEl = document.getElementById("sidebar-familiarity-line");
     if (famLineEl) { famLineEl.textContent = famLineEl.title = showActMeta ? (famBase ? `${actLine} · ${famBase}` : actLine) : famBase; }
     setText("sidebar-status-quote", snap.status_line || actLine || "");
+    this.syncActiveSchedule(state);
 
     const indoorBtn = document.getElementById("btn-sidebar-indoor");
     const curPlace = (state.places || []).find((p) => p.place_id === snap.place_id);
@@ -335,8 +352,8 @@ export class UiPanels {
         if (cmpEl) {
           if (uw?.condition && rw?.condition) {
             cmpEl.hidden = false;
-            const uTemp = Number.isFinite(uw.temperature_c) ? `${Math.round(uw.temperature_c)}°C` : "";
-            const rTemp = Number.isFinite(rw.temperature_c) ? `${Math.round(rw.temperature_c)}°C` : "";
+            const uTemp = formatUnifiedTemp(uw.temperature_c);
+            const rTemp = formatUnifiedTemp(rw.temperature_c);
             cmpEl.textContent = `你：${uw.condition} ${uTemp}  ↔  ${roleName}：${rw.condition} ${rTemp}`;
           } else {
             cmpEl.hidden = true;
@@ -521,7 +538,7 @@ export class UiPanels {
     };
 
     const w = snap.weather || {};
-    const temp = Number.isFinite(w.temperature_c) ? `${w.temperature_c}°C` : "";
+    const temp = formatUnifiedTemp(w.temperature_c);
     const followUserTz =
       snap.distance_arc?.timezone_mode === "follow_user" ||
       snap.timezone_mode === "follow_user" ||
@@ -970,22 +987,9 @@ export class UiPanels {
       avBadge.className = `mc-badge ${avSource === "monogram" ? "" : "mc-badge-ok"}`;
     }
     if (avStatus) {
-      if (avMode === "custom") {
-        avStatus.textContent =
-          avSource === "custom_upload"
-            ? "当前正在使用本地上传的自定义头像；也可切换回「自动同步陪伴插件」。"
-            : avSource === "custom_url"
-            ? "当前正在使用自定义链接头像；加载失败时自动优雅回退为首字徽章。"
-            : "自定义模式尚未上传图片或填写链接，请上传 PNG/JPG/WebP（≤5 MB）或填写链接。";
-      } else {
-        const detailName = AVATAR_SOURCE_DETAIL_ZH[avDetail] || avDetail || "陪伴插件";
-        avStatus.textContent =
-          avSource === "companion_sync"
-            ? `已自动同步来自${detailName}的真实头像，点「同步成功后切为自动」可刷新。`
-            : state.companion_connected
-            ? "已连接陪伴插件，暂未在角色档案中检测到头像；可重试同步或改用自定义头像。"
-            : "当前未检测到陪伴插件，暂显示雅致首字徽章；连接后自动同步或可直接自定义上传。";
-      }
+      void import("./linkage-diagnostics.js?v=1.1.0").then((m) =>
+        m.renderAvatarSyncStatus(avStatus, this.state || state, { onOpenCottageAuth: () => this.callbacks.onOpenCottageAuth?.() })
+      );
     }
 
     // 代理状态徽章
@@ -1041,28 +1045,8 @@ export class UiPanels {
   // ==================== 照片钉灯箱 / 新增照片 / 封存记忆 / 360px 预览 ====================
 
   openPhotoLightbox(pin) {
-    const body = document.getElementById("photo-lightbox-body");
-    if (!body || !pin) return;
-    const openSeq = String((this._photoLightboxOpenSeq = (this._photoLightboxOpenSeq || 0) + 1));
-    if (body.dataset) { body.dataset.lightboxSeq = openSeq; body.dataset.lightboxPinId = String(pin.pin_id || pin.photo_id || ""); }
-    const placeName = (this.state?.places || []).find((p) => p.place_id === pin.place_id)?.name || pin.place_id;
-    const imgSrc = quickPhotoSrc(pin);
-    const fbHtml = `<div class="mc-photo-fallback" style="text-align:center;padding:24px;${imgSrc ? "display:none;" : ""}"><div style="font-size:28px;margin-bottom:6px;">📷</div><div style="font-family:var(--mc-font-serif);font-size:16px;">${esc(placeName)}</div></div>`;
-    body.innerHTML = `<div style="border-radius:var(--mc-r-md);overflow:hidden;aspect-ratio:16/10;background:var(--mc-surface-sunken);display:flex;align-items:center;justify-content:center;color:var(--mc-text-soft);position:relative;"><img id="photo-lightbox-img" ${imgSrc ? `src="${esc(imgSrc)}"` : "hidden"} alt="${esc(pin.caption || "")}" style="width:100%;height:100%;object-fit:cover;" />${fbHtml}</div><p data-lightbox-caption style="font-family:var(--mc-font-serif);font-size:16px;color:var(--mc-text-strong);">“${esc(pin.caption || "")}”</p><div class="mc-hint">📍 ${esc(placeName)} · 拍摄于 ${esc(String(pin.taken_at || "").replace("T", " ").slice(0, 16))}</div>`;
-    const imgEl = body.querySelector("#photo-lightbox-img");
-    if (imgEl) imgEl.onerror = () => { if (body.dataset?.lightboxSeq !== openSeq) return; imgEl.hidden = true; const fb = body.querySelector(".mc-photo-fallback"); if (fb) fb.style.display = "block"; };
-    if (!imgSrc || !pin.data_url) {
-      const hydP = typeof window !== "undefined" && window.MapCompanionPhotoHydrator?.hydratePin ? Promise.resolve(window.MapCompanionPhotoHydrator.hydratePin(pin, apiClient)) : import("./photo-pin-hydrator.js?v=1.1.0").then((m) => m.hydratePin(pin, apiClient));
-      hydP.then((u) => { if (u && imgEl && body.dataset?.lightboxSeq === openSeq) { imgEl.hidden = false; imgEl.src = u; const fb = body.querySelector(".mc-photo-fallback"); if (fb) fb.style.display = "none"; } }).catch(() => {});
-    }
-    import("./photo-lightbox-actions.js?v=1.1.0")
-      .then(({ attachPhotoLightboxActions }) => {
-        if (body.dataset?.lightboxSeq === openSeq) {
-          attachPhotoLightboxActions(body, pin, { apiClient, store, app: this._photoPinAppRef, onClose: () => this.closeModal("modal-photo-lightbox"), openSeq });
-        }
-      })
-      .catch(() => {});
-    this.openModal("modal-photo-lightbox");
+    if (!pin) return;
+    void import("./photo-lightbox-actions.js?v=1.1.0").then((m) => m.renderPhotoLightboxModal(this, pin, { apiClient, store, quickPhotoSrc }));
   }
 
   openAddPhotoModal(placeId) { return this._openPlaceForm("photo", placeId); }
@@ -1079,41 +1063,7 @@ export class UiPanels {
   }
 
   openPreviewGateModal() {
-    this._previewOrigin = document.activeElement;
-    const mapSlot = document.getElementById("preview-gate-map-slot");
-    const portraitSlot = document.getElementById("preview-gate-portrait-slot");
-    const tag = document.getElementById("preview-gate-world-tag");
-    if (tag) tag.textContent = this.state?.world?.name || "当前世界";
-    if (mapSlot && this.state) {
-      const snapState = this.state;
-      const target = store.target;
-      const render = async () => {
-        mapSlot.textContent = "正在准备预览…";
-        try {
-          const module = await import("./custom-world-canvas.js?v=1.1.0");
-          if (target === store.target) module.renderCustomWorldPreview(mapSlot, snapState);
-        } catch {
-          if (target !== store.target) return;
-          const retry = document.createElement("button");
-          retry.className = "mc-btn";
-          retry.textContent = "预览加载失败，重新载入";
-          retry.onclick = render;
-          mapSlot.replaceChildren(retry);
-        }
-      };
-      void render();
-    }
-    if (portraitSlot && this.state) {
-      const snap = this.state.scene_snapshot || {};
-      const roleName = snap.role_name || this.state.world?.role_name || "你的伙伴";
-      const avatarSrc = resolveSafeAvatarSrc(this.state, snap, apiClient);
-      portraitSlot.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:10px;padding:16px;text-align:center;"><div style="width:112px;height:112px;border-radius:50%;overflow:hidden;border:3px solid var(--mc-accent);background:var(--mc-accent-quiet);display:flex;align-items:center;justify-content:center;box-shadow:var(--mc-shadow);">${
-        avatarSrc
-          ? `<img src="${esc(avatarSrc)}" alt="${esc(roleName)}" style="width:100%;height:100%;object-fit:cover;" />`
-          : `<span style="font-family:var(--mc-font-serif);font-size:36px;font-weight:700;color:var(--mc-accent-ink);">${esc(roleMonogram(roleName))}</span>`
-      }</div><div style="font-family:var(--mc-font-serif);font-size:15px;font-weight:600;color:var(--mc-text-strong);">${esc(roleName)}</div><span class="mc-badge mc-badge-accent">${esc(snap.mood_label || "专注")}</span></div>`;
-    }
-    this.openModal("modal-preview-gate");
+    void import("./photo-lightbox-actions.js?v=1.1.0").then((m) => m.renderPreviewGateModal(this, { apiClient, store }));
   }
 
   _collectDestinations(state, currentPlaceId) {

@@ -101,6 +101,8 @@
         "./js/journey-postcard.js": "./js/journey-postcard.js?v=1.1.0",
         "./js/layer-popover-art.js": "./js/layer-popover-art.js?v=1.1.0",
         "./js/lazy-controllers.js": "./js/lazy-controllers.js?v=1.1.0",
+        "./js/linkage-core.js": "./js/linkage-core.js?v=1.1.0",
+        "./js/linkage-diagnostics.js": "./js/linkage-diagnostics.js?v=1.1.0",
         "./js/map-3d-arcs-layer.js": "./js/map-3d-arcs-layer.js?v=1.1.0",
         "./js/map-3d-transit-vehicles.js": "./js/map-3d-transit-vehicles.js?v=1.1.0",
         "./js/map-art-studio.js": "./js/map-art-studio.js?v=1.1.0",
@@ -227,7 +229,7 @@
           </script>
           <div class="mc-brand-text">
             <span class="mc-brand-title" id="topbar-world-name">陪伴地图 · 世界伴侣</span>
-            <span class="mc-brand-sub" id="topbar-world-sub">正在载入世界坐标…</span>
+            <button type="button" class="mc-brand-sub mc-linkage-pill is-standalone" id="topbar-world-sub" aria-haspopup="dialog" aria-expanded="false">正在载入世界坐标…</button>
           </div>
         </div>
 
@@ -342,6 +344,9 @@
             </div>
             <p class="mc-role-quote" id="sidebar-status-quote">正在连接世界伴侣状态…</p>
 
+            <!-- 首屏进行中陪伴日程横幅 -->
+            <div class="mc-active-schedule-banner" id="sidebar-active-schedule-banner" hidden></div>
+
             <!-- 通勤中动态进度框 -->
             <div class="mc-transit-box" id="sidebar-transit-box" hidden>
               <div class="mc-transit-row">
@@ -383,14 +388,16 @@
           <!-- 双城天气与作息同频条（仅私聊可见，零额外 LLM/轮询开销） -->
           <section class="mc-card mc-dual-city-card" id="sidebar-dual-city-resonance" aria-label="双城天气与作息同频" hidden></section>
 
-          <!-- 快速出行目的地 -->
-          <section class="mc-card" aria-label="出行与交通路线">
-            <div class="mc-card-head">
-              <h2 class="mc-card-title">🚆 前往下一站</h2>
-              <span class="mc-badge" id="sidebar-edge-count">0 条路线</span>
+          <!-- 首屏双标签卡：今日行程安排 ↔ 前往下一站 -->
+          <section class="mc-card mc-schedule-route-card" id="sidebar-schedule-route-card" aria-label="今日行程与出行路线">
+            <div class="mc-card-head mc-dual-tab-head">
+              <div class="mc-seg-tabs" role="tablist" aria-label="今日行程与前往下一站切换">
+                <button type="button" class="mc-seg-tab is-active" id="tab-sidebar-itinerary" role="tab" data-sidebar-tab="itinerary" aria-selected="true" aria-controls="sidebar-itinerary-panel">🗓️ 今日行程<span class="mc-seg-count" id="sidebar-itin-count" hidden>0</span></button>
+                <button type="button" class="mc-seg-tab" id="tab-sidebar-routes" role="tab" data-sidebar-tab="routes" aria-selected="false" aria-controls="sidebar-dest-list">🚆 前往下一站<span class="mc-seg-count" id="sidebar-edge-count">0 条路线</span></button>
+              </div>
             </div>
-            <div class="mc-dest-list" id="sidebar-dest-list"></div>
-            <div class="mc-itinerary-panel" id="sidebar-itinerary-panel" aria-label="今日自主行程"></div>
+            <div class="mc-itinerary-panel" id="sidebar-itinerary-panel" role="tabpanel" aria-labelledby="tab-sidebar-itinerary" aria-label="今日自主行程"></div>
+            <div class="mc-dest-list" id="sidebar-dest-list" role="tabpanel" aria-labelledby="tab-sidebar-routes" hidden></div>
           </section>
 
           <!-- 三档通勤拟真度 -->
