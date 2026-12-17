@@ -759,6 +759,7 @@ class SceneArtGenerationMixin:
         label: str,
         backend: str,
         prompt_preview: str = "",
+        media_target: MediaTarget | None = None,
     ) -> dict[str, Any]:
         """Append a versioned snapshot to ``data/map_art/history/`` (pruning > 8)."""
         version_id = f"ver_{uuid4().hex[:14]}"
@@ -766,6 +767,7 @@ class SceneArtGenerationMixin:
             self.map_art_history_dir,
             version_id,
             raw_bytes,
+            media_target=media_target,
             meta={
                 "target": target,
                 "target_id": target_id,
@@ -817,11 +819,14 @@ class SceneArtGenerationMixin:
         target: str,
         space_id: str | None = None,
         world_id: str | None = None,
+        role_id: str | None = None,
     ) -> tuple[str, World, IndoorSpace | None, str]:
         tgt = (target or "indoor").strip().lower()
         if tgt not in ("indoor", "vector"):
             raise ValueError("目标画布类型仅支持 indoor（室内平面图）或 vector（手绘矢量地图）。")
-        rid, world, _presence, current_place = self.service.resolve_active_context(world_id=world_id)
+        rid, world, _presence, current_place = self.service.resolve_active_context(
+            role_id=role_id, world_id=world_id
+        )
         if tgt == "indoor":
             sid = (space_id or current_place.indoor_space_id or "").strip()
             space = self.service.storage.require_indoor_space(sid, world.world_id) if sid else None
@@ -984,6 +989,7 @@ class SceneArtGenerationMixin:
         *,
         space_id: str | None = None,
         world_id: str | None = None,
+        role_id: str | None = None,
         style_hint: str = "",
         reference_images: Sequence[Any] | None = None,
         structure_ref_data_url: str = "",
@@ -994,8 +1000,9 @@ class SceneArtGenerationMixin:
     ) -> dict[str, Any]:
         """Generate (or reuse disk-cached) AI-illustrated top-down floorplan for an IndoorSpace."""
         rid, world, space, target_id = self._resolve_target_context(
-            target="indoor", space_id=space_id, world_id=world_id
+            target="indoor", space_id=space_id, world_id=world_id, role_id=role_id
         )
+        audience = MediaTarget.resolve(self.service, rid, world.world_id)
         assert space is not None
         prompt = compose_floorplan_prompt(
             space,
@@ -1017,7 +1024,9 @@ class SceneArtGenerationMixin:
         art_key = f"fp_{sanitize_role_slug(space.space_id)[:18]}_{fp_sig}"
 
         if not force and not parsed_refs and struct_bytes is None:
-            cached_img = self._read_image_by_key(self.map_art_dir, art_key)
+            cached_img = self._read_image_by_key(
+                self.map_art_dir, art_key, role_id=rid, world_id=world.world_id
+            )
             if cached_img is not None:
                 raw, mime, etag = cached_img
                 state_upd = self.service.update_backdrop_state(
@@ -1027,6 +1036,7 @@ class SceneArtGenerationMixin:
                     ai_backdrop_key=art_key,
                     space_id=space.space_id,
                     world_id=world.world_id,
+                    role_id=rid,
                 )
                 return await self._make_art_response_async(
                     art_key=art_key,
@@ -1128,6 +1138,7 @@ class SceneArtGenerationMixin:
             self.map_art_dir,
             art_key,
             clean_bytes,
+            media_target=audience,
             meta={
                 "target": "indoor",
                 "space_id": space.space_id,
@@ -1159,6 +1170,7 @@ class SceneArtGenerationMixin:
             label="AI 精绘 · 结构参考" if struct_bytes else ("AI 精绘 · 参考图" if parsed_refs else "AI 精绘户型"),
             backend=backend_name,
             prompt_preview=prompt,
+            media_target=audience,
         )
         state_upd = self.service.update_backdrop_state(
             target="indoor",
@@ -1167,6 +1179,7 @@ class SceneArtGenerationMixin:
             ai_backdrop_key=art_key,
             space_id=space.space_id,
             world_id=world.world_id,
+            role_id=rid,
         )
         return {
             **(await self._make_art_response_async(
@@ -1190,6 +1203,7 @@ class SceneArtGenerationMixin:
         self,
         *,
         world_id: str | None = None,
+        role_id: str | None = None,
         style_hint: str = "",
         reference_images: Sequence[Any] | None = None,
         structure_ref_data_url: str = "",
@@ -1200,8 +1214,9 @@ class SceneArtGenerationMixin:
     ) -> dict[str, Any]:
         """Generate (or reuse disk-cached) AI-illustrated pictorial atlas for the Vector Map."""
         rid, world, _space, target_id = await asyncio.to_thread(
-            self._resolve_target_context, target="vector", world_id=world_id
+            self._resolve_target_context, target="vector", world_id=world_id, role_id=role_id
         )
+        audience = MediaTarget.resolve(self.service, rid, world.world_id)
         places = await asyncio.to_thread(self.service.storage.list_places, world.world_id)
         prompt = compose_vector_map_prompt(world, places, style_hint=style_hint)
 
@@ -1217,7 +1232,9 @@ class SceneArtGenerationMixin:
         art_key = f"vm_{sanitize_role_slug(world.world_id)[:18]}_{vm_sig}"
 
         if not force and not parsed_refs and struct_bytes is None:
-            cached_img = self._read_image_by_key(self.map_art_dir, art_key)
+            cached_img = self._read_image_by_key(
+                self.map_art_dir, art_key, role_id=rid, world_id=world.world_id
+            )
             if cached_img is not None:
                 raw, mime, etag = cached_img
                 state_upd = self.service.update_backdrop_state(
@@ -1226,6 +1243,7 @@ class SceneArtGenerationMixin:
                     ai_backdrop_url=f"./api/world/art/{art_key}?v={etag}",
                     ai_backdrop_key=art_key,
                     world_id=world.world_id,
+                    role_id=rid,
                 )
                 return await self._make_art_response_async(
                     art_key=art_key,
@@ -1291,6 +1309,7 @@ class SceneArtGenerationMixin:
             self.map_art_dir,
             art_key,
             clean_bytes,
+            media_target=audience,
             meta={
                 "target": "vector",
                 "world_id": world.world_id,
@@ -1309,6 +1328,7 @@ class SceneArtGenerationMixin:
             label="AI 精绘地图 · 结构参考" if struct_bytes else ("AI 精绘地图 · 参考图" if parsed_refs else "AI 精绘手绘地图"),
             backend=backend_name,
             prompt_preview=prompt,
+            media_target=audience,
         )
         state_upd = self.service.update_backdrop_state(
             target="vector",
@@ -1316,6 +1336,7 @@ class SceneArtGenerationMixin:
             ai_backdrop_url=f"./api/world/art/{art_key}?v={etag}",
             ai_backdrop_key=art_key,
             world_id=world.world_id,
+            role_id=rid,
         )
         return {
             **(await self._make_art_response_async(
@@ -1346,6 +1367,7 @@ class SceneArtGenerationMixin:
         strength: float = 0.72,
         space_id: str | None = None,
         world_id: str | None = None,
+        role_id: str | None = None,
         provider: str = "",
     ) -> dict[str, Any]:
         """Interactive localized mask inpainting / repaint for Indoor Floorplan or Vector Atlas.
@@ -1361,7 +1383,7 @@ class SceneArtGenerationMixin:
             raise ValueError("请先在画布上涂抹需要局部修改的区域。")
 
         rid, world, space, target_id = self._resolve_target_context(
-            target=target, space_id=space_id, world_id=world_id
+            target=target, space_id=space_id, world_id=world_id, role_id=role_id
         )
         tgt = (target or "indoor").strip().lower()
 
@@ -1395,7 +1417,7 @@ class SceneArtGenerationMixin:
                 )
             )
             if existing_key:
-                loaded = self.get_map_art_bytes(existing_key)
+                loaded = self.get_map_art_bytes(existing_key, role_id=rid, world_id=world.world_id)
                 if loaded is not None:
                     base_bytes = loaded[0]
         if base_bytes is None:
@@ -1478,6 +1500,7 @@ class SceneArtGenerationMixin:
             label=f"局部改图 · {clean_edit[:18]}",
             backend=backend_name,
             prompt_preview=clean_edit,
+            media_target=audience,
         )
         state_upd = self.service.update_backdrop_state(
             target=tgt,
@@ -1486,6 +1509,7 @@ class SceneArtGenerationMixin:
             ai_backdrop_key=art_key,
             space_id=space.space_id if space is not None else None,
             world_id=world.world_id,
+            role_id=rid,
         )
         response = await self._make_art_response_async(
             art_key=art_key,
@@ -1513,11 +1537,13 @@ class SceneArtGenerationMixin:
         filename: str = "",
         space_id: str | None = None,
         world_id: str | None = None,
+        role_id: str | None = None,
     ) -> dict[str, Any]:
         """Validate (magic bytes, <= 8 MiB, no SVG/XSS, EXIF stripped) & save custom DIY backdrop."""
-        _rid, world, space, target_id = self._resolve_target_context(
-            target=target, space_id=space_id, world_id=world_id
+        rid, world, space, target_id = self._resolve_target_context(
+            target=target, space_id=space_id, world_id=world_id, role_id=role_id
         )
+        audience = MediaTarget.resolve(self.service, rid, world.world_id)
         tgt = (target or "indoor").strip().lower()
         decoded = decode_image_input(
             raw_bytes=raw_bytes,
@@ -1531,6 +1557,7 @@ class SceneArtGenerationMixin:
             self.map_art_dir,
             art_key,
             clean_bytes,
+            media_target=audience,
             meta={
                 "target": tgt,
                 "target_id": target_id,
@@ -1546,6 +1573,7 @@ class SceneArtGenerationMixin:
             label="自传底图",
             backend="本地自传图片",
             prompt_preview=filename or "自定义上传底图",
+            media_target=audience,
         )
         state_upd = self.service.update_backdrop_state(
             target=tgt,
@@ -1554,6 +1582,7 @@ class SceneArtGenerationMixin:
             custom_backdrop_key=art_key,
             space_id=space.space_id if space is not None else None,
             world_id=world.world_id,
+            role_id=rid,
         )
         return self._make_art_response(
             art_key=art_key,
@@ -1576,11 +1605,12 @@ class SceneArtGenerationMixin:
         target: str = "indoor",
         space_id: str | None = None,
         world_id: str | None = None,
+        role_id: str | None = None,
         include_thumbs: bool = True,
     ) -> dict[str, Any]:
         """List up to 8 recent backdrop versions for the active indoor floorplan or vector map."""
-        _rid, _world, _space, target_id = self._resolve_target_context(
-            target=target, space_id=space_id, world_id=world_id
+        rid, world, _space, target_id = self._resolve_target_context(
+            target=target, space_id=space_id, world_id=world_id, role_id=role_id
         )
         tgt = (target or "indoor").strip().lower()
         entries = self._load_history_index(tgt, target_id)
@@ -1589,7 +1619,9 @@ class SceneArtGenerationMixin:
             vid = str(entry.get("version_id") or "")
             item = dict(entry)
             if include_thumbs and vid:
-                loaded = self._read_image_by_key(self.map_art_history_dir, vid)
+                loaded = self._read_image_by_key(
+                    self.map_art_history_dir, vid, role_id=rid, world_id=world.world_id
+                )
                 if loaded is not None:
                     p_bytes, p_mime = _make_inline_preview(
                         loaded[0],
@@ -1614,20 +1646,23 @@ class SceneArtGenerationMixin:
         target: str = "indoor",
         space_id: str | None = None,
         world_id: str | None = None,
+        role_id: str | None = None,
     ) -> dict[str, Any]:
         """Revert active indoor or vector backdrop to a stored history version."""
         vid = str(version_id or "").strip()
         if not _SAFE_KEY_RE.fullmatch(vid):
             raise ValueError("无效的历史版本标识。")
-        _rid, world, space, target_id = self._resolve_target_context(
-            target=target, space_id=space_id, world_id=world_id
+        rid, world, space, target_id = self._resolve_target_context(
+            target=target, space_id=space_id, world_id=world_id, role_id=role_id
         )
         tgt = (target or "indoor").strip().lower()
         entries = self._load_history_index(tgt, target_id)
         matched = next((e for e in entries if e.get("version_id") == vid), None)
         if matched is None:
             raise ValueError("未找到对应的历史版本记录。")
-        loaded = self._read_image_by_key(self.map_art_history_dir, vid)
+        loaded = self._read_image_by_key(
+            self.map_art_history_dir, vid, role_id=rid, world_id=world.world_id
+        )
         if loaded is None:
             raise ValueError("该历史版本的图片文件已不存在。")
         raw, mime, etag = loaded
@@ -1642,6 +1677,7 @@ class SceneArtGenerationMixin:
             "backdrop_cache_key": vid,
             "space_id": space.space_id if space is not None else None,
             "world_id": world.world_id,
+            "role_id": rid,
         }
         if restored_mode == "custom_image":
             kwargs["custom_backdrop_url"] = url
@@ -1665,14 +1701,32 @@ class SceneArtGenerationMixin:
             message=f"已回退至历史版本「{matched.get('label') or vid}」。",
         )
 
-    def get_map_art_bytes(self, art_key: str) -> tuple[bytes, str, str] | None:
-        loaded = self._read_image_by_key(self.map_art_dir, art_key)
+    def get_map_art_bytes(
+        self,
+        art_key: str,
+        *,
+        role_id: str = "",
+        world_id: str = "",
+        public: bool = False,
+    ) -> tuple[bytes, str, str] | None:
+        loaded = self._read_image_by_key(
+            self.map_art_dir, art_key, role_id=role_id, world_id=world_id, public=public
+        )
         if loaded is not None:
             return loaded
-        return self._read_image_by_key(self.map_art_history_dir, art_key)
+        return self._read_image_by_key(
+            self.map_art_history_dir, art_key, role_id=role_id, world_id=world_id, public=public
+        )
 
-    def get_map_art_data_url(self, art_key: str) -> dict[str, Any] | None:
-        loaded = self.get_map_art_bytes(art_key)
+    def get_map_art_data_url(
+        self,
+        art_key: str,
+        *,
+        role_id: str = "",
+        world_id: str = "",
+        public: bool = False,
+    ) -> dict[str, Any] | None:
+        loaded = self.get_map_art_bytes(art_key, role_id=role_id, world_id=world_id, public=public)
         if loaded is None:
             return None
         raw, mime, etag = loaded
@@ -1690,6 +1744,15 @@ class SceneArtGenerationMixin:
             "data_url": f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}",
         }
 
-    async def get_map_art_data_url_async(self, art_key: str) -> dict[str, Any] | None:
+    async def get_map_art_data_url_async(
+        self,
+        art_key: str,
+        *,
+        role_id: str = "",
+        world_id: str = "",
+        public: bool = False,
+    ) -> dict[str, Any] | None:
         """Non-blocking map art inline data-URL loader."""
-        return await asyncio.to_thread(self.get_map_art_data_url, art_key)
+        return await asyncio.to_thread(
+            self.get_map_art_data_url, art_key, role_id=role_id, world_id=world_id, public=public
+        )

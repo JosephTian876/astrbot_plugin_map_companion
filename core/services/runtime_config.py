@@ -72,9 +72,10 @@ from .role_scope import role_scoped
 class RuntimeConfigService(StateSnapshotMixin):
     """Runtime config domain: public config, settings, UI prefs/themes, avatars, skill tools, offline & health."""
 
-    def _resolve_effective_ui_theme(self) -> tuple[str, str]:
+    def _resolve_effective_ui_theme(self, configured_override: str | None = None) -> tuple[str, str]:
         """Resolve UI theme inheriting Cottage's active theme when ``auto_follow_cottage`` is active."""
-        configured = normalize_ui_theme(self.config.get("ui_theme", DEFAULT_UI_THEME), default=DEFAULT_UI_THEME)
+        raw_cfg = self.config.get("ui_theme", DEFAULT_UI_THEME) if configured_override is None else configured_override
+        configured = normalize_ui_theme(raw_cfg, default=DEFAULT_UI_THEME)
         cottage_theme = ""
         try:
             snap = self._get_companion_snapshot_safe()
@@ -298,15 +299,36 @@ class RuntimeConfigService(StateSnapshotMixin):
         rid = self._scoped_role_id()
         return None if rid is None or rid == self._primary_role_id() else rid
 
+    def _world_setting_overrides(self, world: Any) -> set[str]:
+        raw = self.storage.get_setting(f"world_settings:{world.world_id}")
+        if isinstance(raw, Mapping):
+            return {str(k) for k, v in raw.items() if v}
+        if raw is True:
+            # Backward compatibility with legacy boolean marker without breaking auto_follow_cottage
+            global_theme = normalize_ui_theme(self.config.get("ui_theme", DEFAULT_UI_THEME), default=DEFAULT_UI_THEME)
+            out = {"commute_realism_level", "world_familiarity"}
+            world_theme = str(getattr(world, "theme_id", "") or "").strip()
+            if world_theme and (global_theme != AUTO_FOLLOW_COTTAGE_THEME or world_theme != "muji_paper"):
+                out.add("ui_theme")
+            return out
+        return set()
+
     def _config_for_world(self, world: Any, scope: str) -> dict[str, Any]:
         config = self._public_config(scope=scope)
         if scope != "private":
             return config
-        if world.role_id != self._primary_role_id() or self.storage.get_setting(f"world_settings:{world.world_id}"):
-            config.update(
-                ui_theme=world.theme_id, ui_theme_configured=world.theme_id,
-                commute_realism_level=world.realism_level, world_familiarity=world.world_familiarity,
-            )
+        overrides = self._world_setting_overrides(world)
+        if not overrides:
+            return config
+        if "ui_theme" in overrides:
+            eff_theme, cottage_theme = self._resolve_effective_ui_theme(world.theme_id)
+            config["ui_theme"] = eff_theme
+            config["ui_theme_configured"] = normalize_ui_theme(world.theme_id, default=DEFAULT_UI_THEME)
+            config["cottage_ui_theme"] = cottage_theme
+        if "commute_realism_level" in overrides:
+            config["commute_realism_level"] = world.realism_level
+        if "world_familiarity" in overrides:
+            config["world_familiarity"] = world.world_familiarity
         return config
 
     @role_scoped
@@ -658,7 +680,8 @@ class RuntimeConfigService(StateSnapshotMixin):
                             continue
                         self.storage.save_setting(key, value)
                         changed[key] = value
-                    if world_keys.intersection(validated_updates):
+                    touched_world_keys = world_keys.intersection(validated_updates)
+                    if touched_world_keys:
                         world = replace(
                             world,
                             theme_id=validated_updates.get("ui_theme", world.theme_id),
@@ -667,7 +690,17 @@ class RuntimeConfigService(StateSnapshotMixin):
                         )
                         self.storage.upsert_world(world)
                         if pref_role or payload.get("world_id"):
-                            self.storage.save_setting(f"world_settings:{world.world_id}", True)
+                            ws_key = f"world_settings:{world.world_id}"
+                            existing_ws = self.storage.get_setting(ws_key)
+                            if isinstance(existing_ws, Mapping):
+                                next_ws = {str(k): bool(v) for k, v in existing_ws.items() if v}
+                            elif existing_ws is True:
+                                next_ws = {k: True for k in self._world_setting_overrides(world)}
+                            else:
+                                next_ws = {}
+                            for wk in touched_world_keys:
+                                next_ws[wk] = True
+                            self.storage.save_setting(ws_key, next_ws)
                     if "render_tier" in changed:
                         tuning = self._load_raw_tuning_config()
                         self.storage.save_setting(TUNING_SETTING_KEY, {**tuning, "render_tier": changed["render_tier"]})
@@ -683,6 +716,13 @@ class RuntimeConfigService(StateSnapshotMixin):
                 host_status = self._persist_host_config(host_changes)
                 if host_status == "confirmed":
                     self.storage.save_setting("host_config_pending", [])
+                    if host_changes:
+                        snap_prev = self.storage.get_setting("last_host_config_snapshot")
+                        next_snap = dict(snap_prev) if isinstance(snap_prev, Mapping) else {}
+                        for hk, hv in host_changes.items():
+                            if hk in UPDATABLE_SETTING_KEYS:
+                                next_snap[hk] = hv
+                        self.storage.save_setting("last_host_config_snapshot", next_snap)
                 return world, revision, host_status
 
         world, revision, host_status = await asyncio.to_thread(_persist_updates_sync)

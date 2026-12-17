@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -79,6 +80,28 @@ def err(message: str, status: int = 400, *, strict: bool = False, headers: dict[
     return HttpResult("json", err_envelope(message), status=status, headers=dict(headers or {}), strict_status=strict)
 
 
+_CREDENTIAL_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
+_WIN_PATH_RE = re.compile(r"(?i)\b[a-z]:\\[^\s'\",;)}\]]+")
+_UNIX_PATH_RE = re.compile(r"(?<![a-zA-Z0-9_:])/(?:Users|home|var|etc|tmp|opt|srv|root|proc|app|data)/[^\s'\",;)}\]]+")
+_INTERNAL_EXC_RE = re.compile(r"(?i)\b(?:traceback|sqlite3|operationalerror|integrityerror|errno\s+\d+|file\s+\"[^\"]+\", line \d+)\b")
+
+
+def sanitize_user_error(exc: Exception | str, fallback: str = "请求参数无效，请检查后重试。") -> str:
+    """Clean a user-facing validation error string so filesystem paths/credentials/SQL never leak."""
+    raw = str(exc or "").strip()
+    if not raw:
+        return fallback
+    if _INTERNAL_EXC_RE.search(raw):
+        return fallback
+    cleaned = _CREDENTIAL_URL_RE.sub(r"\1***:***@", raw)
+    cleaned = _WIN_PATH_RE.sub("[路径已脱敏]", cleaned)
+    cleaned = _UNIX_PATH_RE.sub("[路径已脱敏]", cleaned)
+    cleaned = cleaned.replace("\r", " ").replace("\n", " ").strip()
+    if len(cleaned) > 280:
+        cleaned = cleaned[:277] + "..."
+    return cleaned or fallback
+
+
 def internal_error(
     context: str,
     exc: Exception,
@@ -87,9 +110,31 @@ def internal_error(
     status: int = 500,
     headers: dict[str, str] | None = None,
 ) -> HttpResult:
-    """Log detailed failure server-side and return a redacted 500 message (never echo paths/SQL)."""
+    """Log detailed failure server-side and return a redacted error message (never echo paths/SQL)."""
     diagnostics.logger.warning("%s failed (%s)", context, type(exc).__name__)
     return err(message, status, headers=headers)
+
+
+def safe_handler_error(
+    context: str,
+    exc: Exception,
+    fallback: str = "操作暂时不可用，请稍后重试。",
+    *,
+    prefix: str = "",
+    status: int = 500,
+    value_error_status: int = 400,
+    headers: dict[str, str] | None = None,
+) -> HttpResult:
+    """Expose sanitized ``ValueError`` messages; redact every unexpected exception via ``internal_error``."""
+    if isinstance(exc, ValueError):
+        msg = sanitize_user_error(exc, fallback=fallback)
+        if prefix and not msg.startswith(prefix):
+            msg = f"{prefix}{msg}"
+        return err(msg, value_error_status, headers=headers)
+    safe_msg = fallback
+    if prefix and not safe_msg.startswith(prefix):
+        safe_msg = f"{prefix}{safe_msg}"
+    return internal_error(context, exc, safe_msg, status=status, headers=headers)
 
 
 def json_result(
@@ -437,14 +482,14 @@ def body_call(
                     res = await res
             return ok(res)
         except ValueError as exc:
-            if value_error_status is not None:
-                return err(str(exc), value_error_status)
-            return err(f"{prefix}{exc}", status)
+            ve_status = value_error_status if value_error_status is not None else status
+            msg = sanitize_user_error(exc)
+            if prefix and not msg.startswith(prefix):
+                msg = f"{prefix}{msg}"
+            return err(msg, ve_status)
         except Exception as exc:
-            if status >= 500:
-                safe_msg = f"{prefix}服务暂时不可用，请稍后重试。" if prefix else "操作暂时不可用，请稍后重试。"
-                return internal_error(f"body_call:{method}", exc, safe_msg, status=status)
-            return err(f"{prefix}{exc}", status)
+            safe_msg = f"{prefix}服务暂时不可用，请稍后重试。" if prefix else "操作暂时不可用，请稍后重试。"
+            return internal_error(f"body_call:{method}", exc, safe_msg, status=status if status >= 500 else 500)
 
     _handler.__name__ = f"body_call_{method}"
     return _handler

@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import aiohttp
 from aiohttp import WSMsgType, web
 
 from . import diagnostics
@@ -80,6 +81,15 @@ _LOOPBACK_ORIGIN_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", ":
 _CORS_ALLOW_METHODS = "GET, HEAD, POST, PUT, DELETE, OPTIONS"
 _CORS_ALLOW_HEADERS = "Content-Type, Accept, Authorization, X-Requested-With, X-Map-Companion-Token, Range, If-None-Match"
 _CORS_EXPOSE_HEADERS = "Content-Range, Accept-Ranges, Content-Length, ETag, Content-Encoding"
+_SSE_DISCONNECT_ERRORS: tuple[type[BaseException], ...] = (
+    asyncio.CancelledError,
+    ConnectionResetError,
+    BrokenPipeError,
+    getattr(aiohttp, "ClientConnectionResetError", ConnectionResetError),
+    getattr(aiohttp, "ClientConnectionError", ConnectionError),
+    RuntimeError,
+    OSError,
+)
 
 
 def normalize_origin(raw: str | None) -> str:
@@ -545,7 +555,8 @@ class MapWebServer:
                     for k, v in parse_qsl(request.query_string, keep_blank_values=True)
                     if k not in ("code", "token")
                 ]
-                clean_target = request.path + (f"?{urlencode(kept_qs)}" if kept_qs else "")
+                safe_path = "/" + (request.path or "").lstrip("/")
+                clean_target = safe_path + (f"?{urlencode(kept_qs)}" if kept_qs else "")
                 resp_redir = web.Response(
                     status=302,
                     headers={"Location": clean_target, "Cache-Control": "no-store"},
@@ -872,20 +883,26 @@ class MapWebServer:
             },
         )
         self._apply_cors_headers(request, resp, allowed_origin=allowed_origin)
-        await resp.prepare(request)
-        def sanitizer(event: str, payload: dict[str, Any], scope: str):
-            return self.service.sanitize_event_for_scope(event, payload, scope_kind=scope)
-        # Subscribe BEFORE replaying so live frames published during replay are never lost.
-        sub = self.service.sse_hub.subscribe(scope_kind=sse_scope, accepts=accepts)
-        replay_frames, needs_sync, replayed_max_seq = self.service.sse_hub.replay_frames_with_max_seq(
-            last_event_id,
-            scope_kind=sse_scope,
-            sanitizer=sanitizer, accepts=accepts,
-            server_boot_id=request.query.get("server_boot_id", ""),
-        )
-        latest_seq = replayed_max_seq
-        boot_id = getattr(self.service.sse_hub, "server_boot_id", "")
+        sub = None
+        prepared = False
         try:
+            await resp.prepare(request)
+            prepared = True
+
+            def sanitizer(event: str, payload: dict[str, Any], scope: str):
+                return self.service.sanitize_event_for_scope(event, payload, scope_kind=scope)
+
+            # Subscribe BEFORE replaying so live frames published during replay are never lost.
+            sub = self.service.sse_hub.subscribe(scope_kind=sse_scope, accepts=accepts)
+            replay_frames, needs_sync, replayed_max_seq = self.service.sse_hub.replay_frames_with_max_seq(
+                last_event_id,
+                scope_kind=sse_scope,
+                sanitizer=sanitizer,
+                accepts=accepts,
+                server_boot_id=request.query.get("server_boot_id", ""),
+            )
+            latest_seq = replayed_max_seq
+            boot_id = getattr(self.service.sse_hub, "server_boot_id", "")
             await resp.write(
                 format_sse_frame(
                     "connected",
@@ -936,12 +953,14 @@ class MapWebServer:
                     if 0 < ev_seq <= replayed_max_seq:
                         continue
                 await resp.write(frame)
-        except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, RuntimeError, OSError):
+        except _SSE_DISCONNECT_ERRORS:
             pass
         finally:
-            self.service.sse_hub.unsubscribe(sub)
-        try:
-            await resp.write_eof()
-        except Exception:
-            pass
+            if sub is not None:
+                self.service.sse_hub.unsubscribe(sub)
+        if prepared:
+            try:
+                await resp.write_eof()
+            except Exception:
+                pass
         return resp

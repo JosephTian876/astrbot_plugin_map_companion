@@ -969,12 +969,16 @@ class MapCompanionPlugin(Star):
         if str(self.service.config.get("character_avatar_mode") or "auto_sync") == "auto_sync":
             try:
                 res = await self.avatar_bridge.sync_from_companion()
-                if isinstance(res, Mapping) and res.get("synced"):
+                res_reason = str(res.get("reason") or "").strip().lower() if isinstance(res, Mapping) else ""
+                if isinstance(res, Mapping) and (
+                    res.get("synced") or res_reason in ("avatar_unavailable", "avatar_removed", "no_avatar")
+                ):
                     _bound, _ver, _caps = await asyncio.to_thread(
                         self.companion_bridge._probe_permission_state_sync
                     )
                     if _bound:
-                        self.companion_bridge._avatar_synced_grant_version = _ver or "synced"
+                        with self.companion_bridge._connection_lock:
+                            self.companion_bridge._avatar_synced_grant_version = _ver or "synced"
             except Exception as exc:
                 logger.debug("Post-connect avatar auto-sync skipped: %s", type(exc).__name__)
 
@@ -1494,7 +1498,13 @@ class MapCompanionPlugin(Star):
             items = summary.get("itinerary") or []
             if items:
                 for idx, it in enumerate(items, start=1):
-                    t_label = f" · {it['scheduled_time']}" if it.get("scheduled_time") else ""
+                    raw_t = str(it.get("planned_depart_at") or it.get("scheduled_time") or "").strip()
+                    if raw_t:
+                        m_hm = re.search(r"T(\d{2}:\d{2})", raw_t)
+                        hhmm = m_hm.group(1) if m_hm else raw_t[:16]
+                        t_label = f" · {hhmm}"
+                    else:
+                        t_label = ""
                     title_seg = f"（{it['title']}）" if it.get("title") else ""
                     lines.append(f"{idx}. {it['place_name']}{title_seg}{t_label} [{it.get('status') or 'planned'}]")
             else:
@@ -1533,8 +1543,13 @@ class MapCompanionPlugin(Star):
             if diary:
                 lines.append("✍️ 最近日记：")
                 for entry in diary[:5]:
-                    title = entry.get("title") or entry.get("place_name") or "旅途小记"
-                    text_seg = str(entry.get("text") or "").strip()[:48]
+                    place_label = str(entry.get("place_name") or "").strip()
+                    summary_label = str(entry.get("summary") or "").strip()
+                    title = str(entry.get("title") or "").strip() or place_label or summary_label or "旅途小记"
+                    raw_body = str(entry.get("slice_text") or entry.get("text") or "").strip()
+                    if not raw_body and summary_label and summary_label != title:
+                        raw_body = summary_label
+                    text_seg = raw_body[:60]
                     lines.append(f"  · {title}：{text_seg}" if text_seg else f"  · {title}")
             album = summary.get("recent_album") or []
             if album:
@@ -1931,7 +1946,8 @@ class MapCompanionPlugin(Star):
                     f"已为你生成柔化版试穿预览（WCAG 最低对比度 {wcag_ratio}:1，未写库），可在陪伴地图顶部试穿预览条一键采纳。"
                 )
             except Exception as exc:
-                yield event.plain_result(f"柔化预览失败：{exc}")
+                diagnostics.logger.warning("Co-create soften preview failed (%s)", type(exc).__name__)
+                yield event.plain_result("柔化预览暂不可用，请稍后重试。")
             return
 
         try:

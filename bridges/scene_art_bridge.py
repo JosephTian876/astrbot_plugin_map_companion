@@ -104,6 +104,7 @@ class SceneArtBridge(SceneArtProvidersMixin, SceneArtBackendsMixin, SceneArtGene
         self.scene_art_dir.mkdir(parents=True, exist_ok=True)
         self.photo_pins_dir = (self.service.data_dir / "photo_pins").resolve()
         self.photo_pins_dir.mkdir(parents=True, exist_ok=True)
+        self.service.storage.backfill_legacy_photo_pin_media(self.photo_pins_dir)
         self.map_art_dir = (self.service.data_dir / "map_art").resolve()
         self.map_art_dir.mkdir(parents=True, exist_ok=True)
         self.map_art_history_dir = (self.map_art_dir / "history").resolve()

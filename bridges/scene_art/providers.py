@@ -96,15 +96,24 @@ class SceneArtProvidersMixin:
     def _safe_file(self, base_dir: Path, filename: str) -> Path:
         if ".." in filename or "/" in filename or "\\" in filename or "\x00" in filename:
             raise ValueError("非法图片文件路径")
-        candidate = (base_dir / filename).resolve()
-        candidate.relative_to(base_dir)
+        base_resolved = base_dir.resolve()
+        candidate = (base_resolved / filename).resolve()
+        if not candidate.is_relative_to(base_resolved):
+            raise ValueError("非法图片文件路径")
         return candidate
 
     def _find_image_by_key(self, base_dir: Path, key: str) -> tuple[Path, str] | None:
         if not _SAFE_KEY_RE.fullmatch(str(key or "")):
             return None
+        base_resolved = base_dir.resolve()
         for ext, mime in _IMAGE_EXTS:
-            path = self._safe_file(base_dir, f"{key}.{ext}")
+            raw_path = base_resolved / f"{key}.{ext}"
+            try:
+                if raw_path.is_symlink():
+                    continue
+                path = self._safe_file(base_resolved, f"{key}.{ext}")
+            except (ValueError, OSError):
+                continue
             if path.is_file() and not path.is_symlink():
                 return path, mime
         return None
@@ -123,6 +132,10 @@ class SceneArtProvidersMixin:
             return "scene"
         if base_dir == self.photo_pins_dir:
             return "photo"
+        if base_dir == self.map_art_dir:
+            return "map_art"
+        if base_dir == self.map_art_history_dir:
+            return "map_art_history"
         return ""
 
     def _write_image_by_key(
@@ -170,15 +183,155 @@ class SceneArtProvidersMixin:
             )
         return mime, ext, etag
 
+    def _heal_legacy_photo_media(
+        self,
+        base_dir: Path,
+        key: str,
+        *,
+        role_id: str = "",
+        world_id: str = "",
+        public: bool = False,
+    ) -> str | None:
+        """Idempotently self-heal ``private_media_files`` for an authorized legacy ``photo_pins`` file."""
+        legacy = self.service.storage.resolve_legacy_photo_pin_for_media(
+            key, role_id=role_id, world_id=world_id, public=public,
+        )
+        if not legacy:
+            return None
+        found = self._find_image_by_key(base_dir, key)
+        if found is None:
+            return None
+        path, _ = found
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return None
+        if not raw or len(raw) > MAX_PHOTO_UPLOAD_BYTES:
+            return None
+        if detect_avatar_image_format(raw) is None:
+            return None
+        digest = hashlib.sha256(raw).hexdigest()
+        self.service.storage.backfill_legacy_media_file(
+            "photo",
+            key,
+            owner_key=legacy["owner_key"],
+            role_id=legacy["role_id"],
+            world_id=legacy["world_id"],
+            digest=digest,
+            pin_id=legacy["pin_id"],
+        )
+        return self.service.storage.authorize_media_file(
+            "photo", key, role_id=role_id, world_id=world_id, public=public,
+        )
+
+    def _heal_legacy_map_art_media(
+        self,
+        base_dir: Path,
+        kind: str,
+        key: str,
+        *,
+        role_id: str = "",
+        world_id: str = "",
+        public: bool = False,
+    ) -> str | None:
+        """Self-heal legacy unindexed ``map_art`` / ``map_art_history`` ONLY for its verified owner world."""
+        if public:
+            return None
+        if self.service.storage.media_file(kind, key) is not None:
+            return None
+        found = self._find_image_by_key(base_dir, key)
+        if found is None:
+            return None
+        path, _ = found
+        # Locate candidate world(s) owned by role_id/world_id that actively reference this key
+        worlds: list[Any] = []
+        if world_id:
+            w = self.service.storage.get_world(world_id)
+            if w and (not role_id or w.role_id == role_id):
+                worlds.append(w)
+        elif role_id:
+            worlds.extend(self.service.storage.list_worlds(role_id))
+        else:
+            worlds.extend(self.service.storage.list_worlds())
+
+        matched_world = None
+        for w in worlds:
+            if role_id and w.role_id != role_id:
+                continue
+            vec = w.vector_map if isinstance(w.vector_map, dict) else {}
+            vec_keys = {
+                str(vec.get("backdrop_cache_key") or "").strip(),
+                str(vec.get("ai_backdrop_key") or "").strip(),
+                str(vec.get("custom_backdrop_key") or "").strip(),
+            }
+            if key in vec_keys:
+                matched_world = w
+                break
+            spaces = self.service.storage.list_indoor_spaces(w.world_id)
+            for sp in spaces:
+                sp_keys = {
+                    str(sp.backdrop_cache_key or "").strip(),
+                    str(sp.ai_backdrop_key or "").strip(),
+                    str(sp.custom_backdrop_key or "").strip(),
+                }
+                if key in sp_keys:
+                    matched_world = w
+                    break
+            if matched_world is not None:
+                break
+            if kind == "map_art_history":
+                loader = getattr(self, "_load_history_index", None)
+                if callable(loader):
+                    if any(str(e.get("version_id") or "") == key for e in loader("vector", w.world_id)):
+                        matched_world = w
+                        break
+                    for sp in spaces:
+                        if any(str(e.get("version_id") or "") == key for e in loader("indoor", sp.space_id)):
+                            matched_world = w
+                            break
+                    if matched_world is not None:
+                        break
+        if matched_world is None:
+            return None
+        owner = self.service.storage.private_owner(matched_world.role_id)
+        if not owner:
+            return None
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return None
+        if not raw or len(raw) > MAX_PHOTO_UPLOAD_BYTES or detect_avatar_image_format(raw) is None:
+            return None
+        digest = hashlib.sha256(raw).hexdigest()
+        self.service.storage.backfill_legacy_media_file(
+            kind,
+            key,
+            owner_key=owner,
+            role_id=matched_world.role_id,
+            world_id=matched_world.world_id,
+            digest=digest,
+        )
+        return self.service.storage.authorize_media_file(
+            kind, key, role_id=role_id, world_id=world_id, public=public,
+        )
+
     def _read_image_by_key(
         self, base_dir: Path, key: str, *, role_id: str = "", world_id: str = "", public: bool = False,
     ) -> tuple[bytes, str, str] | None:
         kind = self._media_kind(base_dir)
-        expected = ""
+        expected: str | None = ""
         if kind:
             expected = self.service.storage.authorize_media_file(
                 kind, key, role_id=role_id, world_id=world_id, public=public,
             )
+            if not expected and kind == "photo":
+                expected = self._heal_legacy_photo_media(
+                    base_dir, key, role_id=role_id, world_id=world_id, public=public,
+                )
+            elif not expected and kind in ("map_art", "map_art_history"):
+                expected = self._heal_legacy_map_art_media(
+                    base_dir, kind, key, role_id=role_id, world_id=world_id, public=public,
+                )
             if not expected:
                 return None
         found = self._find_image_by_key(base_dir, key)

@@ -156,6 +156,7 @@ class WorldEditingMixin(MapServiceBase):
         custom_backdrop_key: str | None = None,
         space_id: str | None = None,
         world_id: str | None = None,
+        role_id: str | None = None,
     ) -> dict[str, Any]:
         """Update backdrop mode / URL / cache key on an IndoorSpace or World.vector_map."""
         tgt = (target or "indoor").strip().lower()
@@ -168,7 +169,7 @@ class WorldEditingMixin(MapServiceBase):
                 raise ValueError("底图模式仅支持 vector、ai_art 或 custom_image。")
             mode_val = m
 
-        _, world, _, current_place = self.resolve_active_context(world_id=world_id)
+        _, world, _, current_place = self.resolve_active_context(role_id=role_id, world_id=world_id)
 
         if tgt == "indoor":
             sid = (space_id or current_place.indoor_space_id or "").strip()

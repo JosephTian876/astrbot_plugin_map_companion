@@ -22,6 +22,7 @@ from .extension_window import ExtensionWindow
 try:
     from ..core.map_service import MapCompanionService
     from ..core.proxy_config import (
+        _is_non_public_ip,
         get_configured_proxy,
         http_get_bytes,
         normalize_bypass_domains,
@@ -31,6 +32,7 @@ try:
 except ImportError:
     from core.map_service import MapCompanionService
     from core.proxy_config import (
+        _is_non_public_ip,
         get_configured_proxy,
         http_get_bytes,
         normalize_bypass_domains,
@@ -561,25 +563,14 @@ def validate_safe_public_avatar_url(raw: str | None) -> str:
         raise ValueError("头像地址不能包含凭据。")
     if (
         not host
-        or host in ("localhost", "localhost.localdomain")
+        or host in ("localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback", "metadata.google.internal")
+        or host.endswith(".localhost")
         or host.endswith(".local")
         or host.endswith(".internal")
     ):
         raise ValueError("拒绝访问本地或内网地址作为用户头像。")
-    try:
-        ip_obj = ipaddress.ip_address(host.strip("[]"))
-        if (
-            ip_obj.is_loopback
-            or ip_obj.is_private
-            or ip_obj.is_link_local
-            or ip_obj.is_reserved
-            or ip_obj.is_multicast
-            or ip_obj.is_unspecified
-        ):
-            raise ValueError("拒绝访问私网或环回 IP 作为用户头像。")
-    except ValueError as exc:
-        if "拒绝访问" in str(exc):
-            raise
+    if _is_non_public_ip(host):
+        raise ValueError("拒绝访问私网、保留或环回 IP 作为用户头像。")
     return cleaned
 
 

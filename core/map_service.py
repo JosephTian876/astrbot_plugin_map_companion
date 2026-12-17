@@ -183,20 +183,65 @@ class MapCompanionService(
             self.data_dir,
             tile_cache_max_mb=int(self.config.get("tile_cache_max_mb", DEFAULT_TILE_CACHE_MAX_MB)),
         )
-        # Overlay persisted runtime preferences on top of initial config
+        # Overlay persisted runtime preferences on top of initial config while letting
+        # explicit host config.json edits override stale runtime_settings values.
+        raw_flat_config = flatten_plugin_config(config) if config else {}
+        host_cfg_snapshot = {k: self.config.get(k) for k in UPDATABLE_SETTING_KEYS}
         saved_settings = self.storage.load_all_settings()
+        prev_host_snapshot = saved_settings.get("last_host_config_snapshot")
+        has_prev_snapshot = isinstance(prev_host_snapshot, Mapping)
+        host_overridden_keys: set[str] = set()
+        for k in UPDATABLE_SETTING_KEYS:
+            host_val = host_cfg_snapshot.get(k)
+            if has_prev_snapshot and k in prev_host_snapshot:
+                if host_val != prev_host_snapshot.get(k):
+                    host_overridden_keys.add(k)
+            elif (
+                not has_prev_snapshot
+                and k in raw_flat_config
+                and host_val is not None
+                and host_val != DEFAULT_CONFIG.get(k)
+                and (k == "ui_theme" or (k in saved_settings and host_val != saved_settings.get(k)))
+            ):
+                host_overridden_keys.add(k)
         for k, v in saved_settings.items():
-            if k in UPDATABLE_SETTING_KEYS and v is not None:
-                self.config[k] = v
-        if "proxy_url" in saved_settings and saved_settings["proxy_url"] is not None:
+            if k not in UPDATABLE_SETTING_KEYS or v is None or k in host_overridden_keys:
+                continue
+            self.config[k] = v
+        if host_overridden_keys:
+            for k in host_overridden_keys:
+                self.storage.save_setting(k, self.config.get(k))
+            if "ui_theme" in host_overridden_keys:
+                # Clear stale world-level theme lock on the primary role's active world when host config changes ui_theme
+                primary_pres = self.storage.get_presence(self._primary_role_id())
+                if primary_pres and primary_pres.world_id:
+                    ws_key = f"world_settings:{primary_pres.world_id}"
+                    ws_val = saved_settings.get(ws_key)
+                    if isinstance(ws_val, Mapping) and ws_val.get("ui_theme"):
+                        cleaned_ws = {fk: fv for fk, fv in ws_val.items() if fk != "ui_theme" and fv}
+                        self.storage.save_setting(ws_key, cleaned_ws)
+                    elif ws_val is True:
+                        self.storage.save_setting(
+                            ws_key, {"commute_realism_level": True, "world_familiarity": True}
+                        )
+        if not has_prev_snapshot or host_overridden_keys or prev_host_snapshot != host_cfg_snapshot:
+            self.storage.save_setting("last_host_config_snapshot", host_cfg_snapshot)
+        if "proxy_url" not in host_overridden_keys:
+            if "proxy_url" in saved_settings and saved_settings["proxy_url"] is not None:
+                self.config["http_proxy"] = str(self.config.get("proxy_url") or "")
+            elif "http_proxy" in saved_settings and not str(self.config.get("proxy_url") or ""):
+                self.config["proxy_url"] = str(self.config.get("http_proxy") or "")
+        else:
             self.config["http_proxy"] = str(self.config.get("proxy_url") or "")
-        elif "http_proxy" in saved_settings and not str(self.config.get("proxy_url") or ""):
-            self.config["proxy_url"] = str(self.config.get("http_proxy") or "")
         self.config["proxy_bypass_domains"] = normalize_bypass_domains(
             self.config.get("proxy_bypass_domains")
         )
         saved_ui_route_mode = self.storage.get_ui_pref("route_line_mode")
-        if saved_ui_route_mode is not None:
+        if "route_line_mode" in host_overridden_keys:
+            norm_route = normalize_route_line_mode(self.config.get("route_line_mode", "arc_3d"))
+            self.config["route_line_mode"] = norm_route
+            self.storage.save_ui_pref("route_line_mode", norm_route)
+        elif saved_ui_route_mode is not None:
             self.config["route_line_mode"] = normalize_route_line_mode(saved_ui_route_mode)
         else:
             self.config["route_line_mode"] = normalize_route_line_mode(
