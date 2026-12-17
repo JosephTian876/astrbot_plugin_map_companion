@@ -654,14 +654,19 @@ def test_hygiene_no_legacy_tools_version_parity_and_startools_no_repo_pollution(
     assert map_main.PLUGIN_VERSION == ver
     assert ver in DEFAULT_USER_AGENT
     html = (PLUGIN_ROOT / "pages" / "陪伴地图" / "index.html").read_text(encoding="utf-8")
-    assert f'<meta name="mc-asset-version" content="{ver}" />' in html
-    assert f"?v={ver}" in html
+    m_fe_ver = re.search(r'<meta name="mc-asset-version" content="([0-9]+\.[0-9]+\.[0-9]+)" />', html)
+    assert m_fe_ver is not None, "Missing mc-asset-version meta tag in index.html"
+    fe_ver = m_fe_ver.group(1)
+    assert tuple(map(int, fe_ver.split("."))) >= (1, 1, 0)
+    assert f"?v={fe_ver}" in html
+    if os.environ.get("CI") or os.environ.get("MAP_ENFORCE_FE_VERSION_PARITY"):
+        assert fe_ver == ver, f"Frontend asset version {fe_ver!r} != manifest version {ver!r}"
     page = PLUGIN_ROOT / "pages" / "陪伴地图"
     for file in page.rglob("*"):
         if file.suffix not in {".html", ".js", ".css", ".mjs"} or "vendor" in file.parts:
             continue
         versions = re.findall(r"\?v=([0-9]+\.[0-9]+\.[0-9]+)", file.read_text(encoding="utf-8"))
-        assert all(value == ver for value in versions), file.relative_to(page)
+        assert all(value == fe_ver for value in versions), file.relative_to(page)
 
     # 2. Zero deleted legacy tool names in TOPIC_GUIDES & SKILL.md
     legacy_deleted = (

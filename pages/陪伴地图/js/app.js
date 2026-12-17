@@ -11,7 +11,7 @@ import { readAvatar } from "./avatar-requests.js";
 import { avatarBelongsTo, sameAvatarVersion } from "./avatar-state.js";
 import { setupAdaptiveRealtimeSync, routeSseEventToApp } from "./sse-sync-client.js";
 import { attachRenderTierLifecycle } from "./render-tier-manager.js";
-const hydratePhotoPins = (...a) => import("./photo-pin-hydrator.js?v=1.1.0").then((m) => m.hydratePhotoPins(...a));
+const hydratePhotoPins = (...a) => import("./photo-pin-hydrator.js?v=1.1.1").then((m) => m.hydratePhotoPins(...a));
 import { EcosystemBridgeController } from "./ecosystem-bridge.js";
 import { attachLazyControllers } from "./lazy-controllers.js";
 import { ensureGlobalImeTracking, isImeEventGuarded } from "./ime-guard.js";
@@ -61,7 +61,7 @@ class MapCompanionApp {
   _ensureMobileUx() {
     if (this.mobileUx) return Promise.resolve(this.mobileUx);
     if (!this._mobileUxPromise) {
-      this._mobileUxPromise = import("./mobile-ux-controller.js?v=1.1.0").then((m) => {
+      this._mobileUxPromise = import("./mobile-ux-controller.js?v=1.1.1").then((m) => {
         this.mobileUx = new m.MobileUxController(this); this.mobileUx.mount();
         if (store.state?.world) this.mobileUx.sync(store.state);
         return this.mobileUx;
@@ -613,7 +613,7 @@ class MapCompanionApp {
   async inviteToIndoorRoom(roomId, space) {
     const target = store.target;
     try {
-      const { inviteToIndoorRoom } = await import("./indoor-actions.js?v=1.1.0");
+      const { inviteToIndoorRoom } = await import("./indoor-actions.js?v=1.1.1");
       return await inviteToIndoorRoom(this, target, space, roomId);
     } catch (error) {
       if (target === store.target) this.ui.toast(error.message || "暂时无法邀请。", "risk");
@@ -714,7 +714,7 @@ class MapCompanionApp {
   async actOnStop(action, placeId, selection) {
     const target = store.target;
     try {
-      const mod = await import("./travel-actions.js?v=1.1.0");
+      const mod = await import("./travel-actions.js?v=1.1.1");
       return await mod.actOnStop(this, target, action, placeId, selection);
     } catch (error) {
       if (target === store.target) this.ui.toast(error.message || "请重新打开行程卡片。", "risk");
@@ -724,7 +724,7 @@ class MapCompanionApp {
   async accompanyDeparture(eta) {
     const target = store.target;
     try {
-      const mod = await import("./travel-actions.js?v=1.1.0");
+      const mod = await import("./travel-actions.js?v=1.1.1");
       return await mod.accompany(this, target, eta);
     } catch (error) {
       if (store.target === target) this.ui.toast(error.message || "请重试同行。", "warn");
@@ -734,7 +734,7 @@ class MapCompanionApp {
   _syncSynergyHud(state) {
     if (typeof document === "undefined") return;
     if (!this._synergyHudModPromise) {
-      this._synergyHudModPromise = import("./map-synergy-hud.js?v=1.1.0").catch(() => {
+      this._synergyHudModPromise = import("./map-synergy-hud.js?v=1.1.1").catch(() => {
         this._synergyHudModPromise = null;
         return null;
       });
@@ -842,7 +842,7 @@ class MapCompanionApp {
   async updateSettingsPartial(partial, options = {}) {
     const target = store.target;
     const session = this.settingsSession;
-    const { saveSettings } = await import("./settings-persistence.js?v=1.1.0");
+    const { saveSettings } = await import("./settings-persistence.js?v=1.1.1");
     return saveSettings(this, partial, { session, ...options }, target);
   }
 
@@ -1069,7 +1069,7 @@ class MapCompanionApp {
     document.getElementById("ai-builder-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        const { submitAiWorldBuilder } = await import("./world-transfer.js?v=1.1.0");
+        const { submitAiWorldBuilder } = await import("./world-transfer.js?v=1.1.1");
         await submitAiWorldBuilder(this);
       } catch (err) {
         this.ui.toast(err?.message || "创建世界失败", "risk");
@@ -1088,7 +1088,7 @@ class MapCompanionApp {
       let recipient;
       const open = async (target, file) => {
         try {
-          const { openWorldTransfer } = await import("./world-transfer.js?v=1.1.0");
+          const { openWorldTransfer } = await import("./world-transfer.js?v=1.1.1");
           if (target === store.target) openWorldTransfer(this, { target, zipped, file });
         } catch (error) {
           this.ui.toast(error.message || "请重新打开分享窗口", "risk");
@@ -1136,17 +1136,17 @@ class MapCompanionApp {
     });
   }
   openCottageAuthorization() {
-    void import("./linkage-diagnostics.js?v=1.1.0").then((m) => m.openCottageAuthAction(this, store));
+    void import("./linkage-diagnostics.js?v=1.1.1").then((m) => m.openCottageAuthAction(this, store));
   }
 
   syncCompanionLinkageNow() {
-    return import("./linkage-diagnostics.js?v=1.1.0").then((m) => m.syncCompanionLinkageAction(this, store, apiClient));
+    return import("./linkage-diagnostics.js?v=1.1.1").then((m) => m.syncCompanionLinkageAction(this, store, apiClient));
   }
 
   async openStandalonePage() {
     const target = store.target;
     const { computeReachableStandaloneUrl, openStandaloneFullscreen, showStandaloneAddress, canUseNativeFullscreen } =
-      await import("./standalone-fullscreen.js?v=1.1.0");
+      await import("./standalone-fullscreen.js?v=1.1.1");
     if (target !== store.target) return;
     const url = computeReachableStandaloneUrl({
       scope: target.scope,

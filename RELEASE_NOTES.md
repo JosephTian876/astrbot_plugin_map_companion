@@ -1,5 +1,30 @@
 # 陪伴地图 (`astrbot_plugin_map_companion`) 发布说明
 
+## v1.1.1 — 5 项联动 1 秒热自愈与四态诊断 × 25km/90m 真实天气同步 × 异步 SQLite 解阻 × 市场上架合规守卫
+
+本维护版本基于 `v1.1.0`（AGPL-3.0）发布，重点修复生态联动未授权假报状态与天气/行程脱节，全面卸载异步服务热路径中的同步 SQLite 阻塞与 500 错误脱敏，并对齐 AstrBot 官方插件市场分类、版本一致性及全局搜索深链契约。
+
+---
+
+### 1. 四态生态联动诊断 × 权限 1 秒热自愈 × 防假行程守卫
+- **显式四态诊断（`linkage_status`）**：基于真实授权列表与 `bridge_tier` 派生 `standalone` / `pending_authorization` / `partial` / `full` 四态及 5 项默认同频能力状态清单（头像 `role_identity.read`、日程与天气 `role_context.read`、位置回写 `external_state.write`、房间同步 `room_state.sync`、手机定位 `device_context.read`），零授权时不再误报已联动。
+- **1 秒授权热自愈与 30 秒看门狗**：订阅陪伴插件 `extension.permissions_changed` 事件，并辅以 30 秒兜底巡检——一旦 `role_identity.read` 获批即异步同步头像并推送 SSE `avatar_updated`；一旦 `role_context.read` 获批即立即同步宿主日程与天气并推送 `scene_update` + `itinerary_updated`，并提供 `POST /api/companion/sync` 手动触发入口。
+- **防虚构行程与居家日程平滑归属**：已连接陪伴插件但未获 `role_context.read` 授权期间，严禁自行编造 `autonomous_daily` 外出或 `organic_indoor_stroll` 室内踱步；宿主居家日程自动归属至家地点与对应室内房间，不再静默跳过。
+
+### 2. 25km/时区实况天气同步 × 统一配置默认值 × 全局搜索深链元数据
+- **宿主实况天气精准匹配与 90 分钟有效留存**：优先按 `<= 25 km` 坐标距离匹配宿主天气，辅以规范化多语言城市别名与 IANA 时区兜底；尊重宿主 `valid_until`（上限 90 分钟），独立模式 Open-Meteo 超时放宽至 `6.0s` 且失败时优先延续近期实况缓存（`open-meteo:stale_cache`），明确透出天气 `source`。
+- **配置收口与控制台全局搜索直达**：主题默认改为 `auto_follow_cottage`（无陪伴插件自动回落 `dawn`），统一瓦片缓存单一真源默认值 `512 MiB`，移除默认居家坐标硬编码（改为 `0.0` 未配置），并将群聊变更动作升级为中文友好选项；为 `_conf_schema.json` 全量配置补齐 `config_view` 与 `search_aliases`，新增 `GET /api/settings-search-catalog`。
+
+### 3. 异步 SQLite 解阻 × 500 错误脱敏 × 有界 LRU 缓存
+- **事件循环零阻塞**：将 `presence_routine`、`presence_travel`、`world_editing`、`scene_sight`、`world_lifecycle` 及 `role_scope` 异步入口中的同步 `storage.*` 调用统一迁入 `asyncio.to_thread`，消除后台写锁竞争阻塞事件循环风险。
+- **500 响应脱敏与有界 LRU**：所有 500 接口响应统一脱敏（绝不回显原始异常路径或 SQL，详错统一写入 `core/diagnostics.py` 宿主日志）；`_STATE_ETAG_CACHE` 与 `_STATIC_GZIP_CACHE` 升级为 `OrderedDict` 有界 LRU 逐条淘汰。
+
+### 4. 插件市场上架规范与 CI 三方版本守卫
+- 将 `metadata.yaml` 版本升至 `1.1.1`、修正 `category` 为 AstrBot 官方推荐分类 `ai_context`，同步 `pyproject.toml`、`main.py`、`bridges/mcp_http.py`（`MCP_SERVER_VERSION`）与 `core/proxy_config.py`。
+- 升级 `.github/workflows/ci.yml` 清单守卫，强制校验 `metadata.yaml` 分类枚举与版本号、`MCP_SERVER_VERSION` 及 `pages/陪伴地图/` 静态资源 `?v=` / `mc-asset-version` 全链路一致。
+
+---
+
 ## v1.1.0 — 声明式世界设定（WorldCanon）× 20 项商铺矢量家具与 5 层 Z-Order × 离线包真接线 × 国内开箱 3D 地球 × 旅居分离与 Android 实时推送
 
 本版本基于 `v1.0.2`（AGPL-3.0）发布，系统性消除室内世界与人设设定矛盾、打通离线拓展包运行时真加载与国内零配置开箱 3D 地球体验、上线「常驻地 vs 旅居地」分离架构与 AstrBot 原生人设独立开箱支持，并清理全部遗留工具名称与版本缓存一致性。

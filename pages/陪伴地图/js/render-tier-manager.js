@@ -280,7 +280,7 @@ export function attachRenderTierLifecycle(app, store, apiClient) {
   const ensureTextPanel = async () => {
     if (app.textCompanionPanel) return app.textCompanionPanel;
     if (!_textPanelPromise) {
-      _textPanelPromise = import("./text-companion-panel.js?v=1.1.0")
+      _textPanelPromise = import("./text-companion-panel.js?v=1.1.1")
         .then(({ TextCompanionPanel }) => {
           app.textCompanionPanel = new TextCompanionPanel(app, {
             store,
@@ -376,7 +376,7 @@ export function attachRenderTierLifecycle(app, store, apiClient) {
           }
           app.mapEngine._webglPaused = true;
           try {
-            const w = await import("./webgl-recovery.js?v=1.1.0");
+            const w = await import("./webgl-recovery.js?v=1.1.1");
             if (seq !== _switchSeq) return { ...resolution, superseded: true };
             const pose = w.snapshotCameraPose?.(app.mapEngine.mlMap);
             if (pose) app.mapEngine._pendingRebuildCameraPose = pose;
@@ -398,7 +398,7 @@ export function attachRenderTierLifecycle(app, store, apiClient) {
         if (app.mapEngine?._webglPaused) {
           app.mapEngine._webglPaused = false;
           try {
-            const w = await import("./webgl-recovery.js?v=1.1.0");
+            const w = await import("./webgl-recovery.js?v=1.1.1");
             if (seq !== _switchSeq) return { ...resolution, superseded: true };
             w.resumeEngineGlActivity?.(app.mapEngine);
           } catch (_) {}
