@@ -68,6 +68,7 @@ export function registerNativeDownloadResultHandler(app, win = typeof window !==
 
 export const NATIVE_INLINE_THEME_TOKENS = Object.freeze([
   "--mc-accent", "--mc-accent-solid", "--mc-accent-soft", "--mc-accent-quiet", "--mc-surface",
+  "--mc-canvas", "--mc-text", "--mc-text-soft", "--mc-text-faint",
 ]);
 
 export function clearNativeInlineThemeTokens(root = typeof document !== "undefined" ? document.documentElement : null) {

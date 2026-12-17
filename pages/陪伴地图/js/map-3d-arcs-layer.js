@@ -18,11 +18,12 @@
 const DEG2RAD = Math.PI / 180;
 const EARTH_RADIUS_KM = 6371.0088;
 
-export const ROUTE_LINE_MODES = Object.freeze(["arc_3d", "ground_xray", "hover_only"]);
+export const ROUTE_LINE_MODES = Object.freeze(["arc_3d", "ground_xray", "hover_only", "nav_on_demand"]);
 export const ROUTE_LINE_MODE_META = Object.freeze({
   arc_3d: { id: "arc_3d", label: "3D 凌空光弧", shortLabel: "3D 光弧", desc: "高细分丝滑 C¹ 立体光弧自适应拱高飞越建筑屋顶，零遮挡" },
   ground_xray: { id: "ground_xray", label: "贴地透视路线", shortLabel: "贴地透视", desc: "原生贴地矢量路线 + 建筑轻盈透视虚影，零地形闪烁、零霓虹糊斑" },
   hover_only: { id: "hover_only", label: "极简纯净·悬停升弧", shortLabel: "悬停升弧", desc: "平时零线条干扰，悬停下一站或选中地标时丝滑升起光弧" },
+  nav_on_demand: { id: "nav_on_demand", label: "仅导航与悬停显示", shortLabel: "导航按需", desc: "仅在通勤途中或悬停选中地标时显示路线，静息画布纯净无干扰" },
 });
 
 export function normalizeRouteLineMode(raw) {
@@ -868,7 +869,7 @@ export function create3dArcsCustomLayer(id = "mc-3d-parabolic-arcs", { isMobile 
       maxPeakMeters = Math.max(120, built.maxPeakMeters || 620000);
       mercOrigin = Array.isArray(built.mercOrigin) ? built.mercOrigin : [0, 0];
       dirtyBuffer = true;
-      if (mode === "hover_only" && arcCount > 0 && prevCount === 0) {
+      if ((mode === "hover_only" || mode === "nav_on_demand") && arcCount > 0 && prevCount === 0) {
         liftStartMs = getNow();
         liftAnimActive = true;
       } else if (arcCount === 0) {

@@ -87,6 +87,8 @@ class MapCompanionApp {
       }
       if (state.activeView !== _prev.activeView || state.mapSubView !== _prev.mapSubView) {
         this.mapEngine?.setMapVisible?.(state.activeView === "map" && state.mapSubView === "world");
+        if (state.activeView !== "scene" && _prev.activeView === "scene") this.vnStage?.stopWeatherLoop?.();
+        else if (state.activeView === "scene" && _prev.activeView !== "scene") this.vnStage?.startWeatherLoop?.();
       }
       if (reason === "sse_status") return;
       if (reason === "presence_tick") {
@@ -438,9 +440,8 @@ class MapCompanionApp {
       this.ui.toast("当前世界尚未配置室内空间", "warn");
       return;
     }
-    if (view !== "indoor" && store.state.activeView === "indoor") {
-      this.indoorStudio?.onViewLeave?.();
-    }
+    if (view !== "indoor" && store.state.activeView === "indoor") this.indoorStudio?.onViewLeave?.();
+    if (view !== "scene" && store.state.activeView === "scene") this.vnStage?.stopWeatherLoop?.();
     if (view !== "map") {
       this.onboardingTour?.cancelAutoStart?.();
       this.mapEngine?.cinematicCam?.cancelFlightAndOrbit?.();
@@ -451,7 +452,7 @@ class MapCompanionApp {
       else if (store.state.mapSubView === "custom") this.ensureCustomCanvas().then((c) => c.render(store.state));
       else requestAnimationFrame(() => this.mapEngine?.resize?.());
     } else if (view === "scene") {
-      this.ensureVnStage().then((st) => st.render(store.state));
+      this.ensureVnStage().then((st) => { st.render(store.state); st.startWeatherLoop?.(); });
       this.ensureSceneGallery();
       this._refreshSceneSnapshot();
     } else if (view === "indoor") {

@@ -43,6 +43,7 @@ from .proxy_config import (
     validate_photorealistic_3d_config,
 )
 from .storage import MapStorage
+from .style_optimizer import consolidate_transportation_layers
 from .tile_cache import (
     DEFAULT_DISK_CACHE_MAX_MB,
     MAX_DISK_CACHE_CAP_MB,
@@ -51,6 +52,10 @@ from .tile_cache import (
     assert_tos_cacheable,
 )
 from .world_models import PlaceNode
+
+OPENFREEMAP_LIBERTY_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
+OPENFREEMAP_DARK_STYLE_URL = "https://tiles.openfreemap.org/styles/dark"
+OPENFREEMAP_BRIGHT_STYLE_URL = "https://tiles.openfreemap.org/styles/bright"
 
 PHOTOREALISTIC_3D_SETUP_STEPS: tuple[dict[str, str], ...] = (
     {
@@ -608,6 +613,8 @@ class GeoGateway:
         self._prefetch_min_interval_sec: float = 1.5
         self._prefetch_max_per_10s: int = 16
         self._prefetch_max_neighbors: int = 8
+        self._openfreemap_direct_fail_until: float = 0.0
+        self._direct_geocode_fail_until: float = 0.0
         # Optional installed offline bilingual geocoder pack reader (packs/pack_offline_geocoder_routing_v1)
         from .offline_geocoder import OfflineGeocoderPack
 
@@ -659,6 +666,8 @@ class GeoGateway:
             # New settings must not wait for DNS or TCP on an obsolete endpoint.
             self._probe_lock = threading.Lock()
             self._proxy_probe_cache = None
+            self._openfreemap_direct_fail_until = 0.0
+            self._direct_geocode_fail_until = 0.0
             self._invalidate_search()
         elif any(k in partial for k in ("amap_js_key", "amap_security_code", "china_provider")):
             self._invalidate_search()
@@ -1346,13 +1355,23 @@ class GeoGateway:
             return cached
 
         parsed_initial = urlparse(clean_url)
+        clean_host_initial = (parsed_initial.hostname or "").lower()
         clean_path_initial = (parsed_initial.path or "").rstrip("/").lower()
         preserve_raw_gzip = clean_path_initial.endswith(".pbf")
         is_vector_tile = preserve_raw_gzip
         is_sprite_asset = "/sprites/" in clean_path_initial and clean_path_initial.endswith((".json", ".png"))
+        is_ofm_direct_style = (
+            clean_host_initial == "tiles.openfreemap.org"
+            and "/styles/" in clean_path_initial
+            and not self._probe_target()
+        )
+        if is_ofm_direct_style and time.monotonic() < self._openfreemap_direct_fail_until:
+            raise RuntimeError("OpenFreeMap direct style probe in fast-fail cooldown")
 
         async def _fetch_upstream() -> tuple[bytes, str]:
-            if is_vector_tile:
+            if is_ofm_direct_style:
+                max_attempts = 1
+            elif is_vector_tile:
                 max_attempts = 3
             elif is_sprite_asset or clean_path_initial.endswith(".json") or "/styles/" in clean_path_initial:
                 max_attempts = 2
@@ -1361,7 +1380,10 @@ class GeoGateway:
             last_exc: Exception | None = None
             status, payload, ctype = 0, b"", ""
             for attempt in range(max_attempts):
-                req_timeout = (10.0 + attempt * 2.5) if is_vector_tile else (8.0 if attempt == 0 else 10.0)
+                if is_ofm_direct_style:
+                    req_timeout = 3.5
+                else:
+                    req_timeout = (10.0 + attempt * 2.5) if is_vector_tile else (8.0 if attempt == 0 else 10.0)
                 fetch_kwargs: dict[str, Any] = {
                     "proxy_url": self._effective_proxy_url(),
                     "bypass_domains": self._bypass_domains(),
@@ -1378,6 +1400,8 @@ class GeoGateway:
                         **fetch_kwargs,
                     )
                     if status == 200:
+                        if is_ofm_direct_style:
+                            self._openfreemap_direct_fail_until = 0.0
                         last_exc = None
                         break
                     last_exc = RuntimeError(f"Upstream tile/style HTTP {status}")
@@ -1388,13 +1412,18 @@ class GeoGateway:
                 if attempt + 1 < max_attempts:
                     await asyncio.sleep(0.25 * (attempt + 1) if is_vector_tile else 0.35)
             if last_exc is not None:
+                if is_ofm_direct_style:
+                    self._openfreemap_direct_fail_until = time.monotonic() + 120.0
                 raise last_exc
             if status != 200:
+                if is_ofm_direct_style:
+                    self._openfreemap_direct_fail_until = time.monotonic() + 120.0
                 raise RuntimeError(f"Upstream tile/style HTTP {status}")
             eff_ctype = ctype or ("application/json" if clean_path_initial.endswith(".json") else "application/octet-stream")
             parsed_clean = urlparse(clean_url)
             low_u = clean_url.lower()
             host = (parsed_clean.hostname or "").lower()
+            clean_path = (parsed_clean.path or "").rstrip("/").lower()
             is_esri = host.endswith("arcgisonline.com")
             is_ephemeral = (
                 is_esri
@@ -1403,7 +1432,20 @@ class GeoGateway:
                 or ("gibs.earthdata.nasa.gov" in host and ("imerg_" in low_u or "modis_" in low_u))
             )
             is_wiki = host.endswith("wikipedia.org") or host.endswith("wikimedia.org")
-            is_meta = not is_sprite_asset and (clean_url.endswith(".json") or "/styles/" in clean_url)
+            is_planet_tilejson = host == "tiles.openfreemap.org" and clean_path in ("/planet", "/backup_planet")
+            # Immutable versioned sprite JSON/PNGs (e.g. /sprites/ofm_f384/ofm.json) stay cached 7 days,
+            # while mutable TileJSON & style JSON stay capped at 1800s.
+            is_meta = (
+                not is_sprite_asset
+                and (
+                    is_planet_tilejson
+                    or clean_url.endswith("/liberty")
+                    or clean_url.endswith("/dark")
+                    or clean_url.endswith("/bright")
+                    or clean_url.endswith(".json")
+                    or "/styles/" in clean_url
+                )
+            )
             if is_esri:
                 ttl = 1800
             elif is_ephemeral:
@@ -1509,10 +1551,11 @@ class GeoGateway:
                 }
             except PermissionError as exc:
                 return {"id": item_id, "ok": False, "status": 403, "content_type": "", "b64": "", "error": str(exc)}
-            except FileNotFoundError as exc:
-                return {"id": item_id, "ok": False, "status": 404, "content_type": "", "b64": "", "error": str(exc)}
+            except FileNotFoundError:
+                return {"id": item_id, "ok": False, "status": 404, "content_type": "", "b64": "", "error": "未找到目标瓦片资源"}
             except Exception as exc:
-                return {"id": item_id, "ok": False, "status": 502, "content_type": "", "b64": "", "error": str(exc)}
+                diagnostics.logger.warning("Batch tile fetch failed (%s)", type(exc).__name__)
+                return {"id": item_id, "ok": False, "status": 502, "content_type": "", "b64": "", "error": "上游瓦片服务暂不可用"}
 
         items = await asyncio.gather(*(_fetch_one(it, idx) for idx, it in enumerate(requests_list)))
         return {"items": list(items)}
@@ -2007,6 +2050,330 @@ class GeoGateway:
             "layers": layers,
         }
 
+    def _enhance_openfreemap_style(
+        self,
+        raw_style: dict[str, Any],
+        *,
+        theme_id: str,
+        tile_base_url: str,
+        resolved_sources: dict[str, dict[str, Any]] | None = None,
+        style_mode: str = "vector3d",
+    ) -> dict[str, Any]:
+        """Rewrite OpenFreeMap style (Liberty/Dark/Bright) for local cached proxy, 3D Globe, Terrarium DEM, NASA Night & 3D buildings."""
+        eff_theme = resolve_tile_theme_id(theme_id)
+        tokens = THEME_STYLE_TOKENS.get(eff_theme, THEME_STYLE_TOKENS["muji_paper"])
+        is_night = style_mode == "night"
+        is_classic = style_mode == "classic"
+        style = copy.deepcopy(raw_style)
+        style["projection"] = {"type": "globe"}
+        style["sky"] = self._build_sky_config(theme_id, satellite=False, night=is_night)
+        style["light"] = {
+            "anchor": "viewport",
+            "color": "#a8c7fa" if (is_night or eff_theme == "starlight_blueprint") else "#f7f1e6",
+            "intensity": 0.28 if is_night else 0.34,
+            "position": [1.2, 210, 42],
+        }
+
+        # Rewrite top-level sprite & glyphs through our SSRF-safe cached proxy
+        if isinstance(style.get("sprite"), str) and style["sprite"].startswith("https://"):
+            style["sprite"] = self._proxy_url_for(style["sprite"], tile_base_url)
+        elif isinstance(style.get("sprite"), list):
+            for entry in style["sprite"]:
+                if isinstance(entry, dict) and isinstance(entry.get("url"), str) and entry["url"].startswith("https://"):
+                    entry["url"] = self._proxy_url_for(entry["url"], tile_base_url)
+        if isinstance(style.get("glyphs"), str) and style["glyphs"].startswith("https://"):
+            style["glyphs"] = self._proxy_url_for(style["glyphs"], tile_base_url)
+
+        # Rewrite vector sources + inline TileJSON tiles + clamp maxzoom=14 for razor-sharp overzoom
+        sources = style.get("sources")
+        if not isinstance(sources, dict):
+            sources = {}
+            style["sources"] = sources
+        vector_source_id = "openmaptiles"
+        for src_id, src_def in list(sources.items()):
+            if not isinstance(src_def, dict):
+                continue
+            if src_def.get("type") == "vector":
+                vector_source_id = src_id
+            if resolved_sources and src_id in resolved_sources:
+                tilejson = resolved_sources[src_id]
+                merged = {k: v for k, v in src_def.items() if k != "url"}
+                if isinstance(tilejson.get("tiles"), list):
+                    merged["tiles"] = [
+                        self._proxy_url_for(u, tile_base_url) for u in tilejson["tiles"] if isinstance(u, str)
+                    ]
+                if tilejson.get("attribution"):
+                    merged["attribution"] = tilejson["attribution"]
+                if isinstance(tilejson.get("bounds"), list):
+                    merged["bounds"] = tilejson["bounds"]
+                merged["minzoom"] = int(tilejson.get("minzoom", merged.get("minzoom", 0)))
+                merged["maxzoom"] = min(14, int(tilejson.get("maxzoom", merged.get("maxzoom", 14))))
+                sources[src_id] = merged
+            else:
+                if isinstance(src_def.get("url"), str) and src_def["url"].startswith("https://"):
+                    src_def["url"] = self._proxy_url_for(src_def["url"], tile_base_url)
+                if isinstance(src_def.get("tiles"), list):
+                    src_def["tiles"] = [
+                        self._proxy_url_for(u, tile_base_url) for u in src_def["tiles"] if isinstance(u, str)
+                    ]
+                if src_def.get("type") == "vector":
+                    src_def["maxzoom"] = min(14, int(src_def.get("maxzoom", 14)))
+
+        # Attach FREE AWS Terrarium 3D terrain & hillshade DEM sources
+        sources.update(self._build_terrain_dem_sources(tile_base_url))
+
+        layers = style.get("layers")
+        if not isinstance(layers, list):
+            layers = []
+            style["layers"] = layers
+
+        # For Night mode: layer real NASA VIIRS Black Marble city lights (z0-z8) over OpenFreeMap Dark
+        if is_night:
+            sources["nasa-black-marble"] = {
+                "type": "raster",
+                "tiles": [self._tile_template_for("nasa_black_marble", tile_base_url)],
+                "tileSize": 256,
+                "minzoom": 0,
+                "maxzoom": 8,
+                "attribution": ALLOWED_OPEN_TILE_SOURCES["nasa_black_marble"]["attribution"],
+            }
+            bm_insert_idx = next(
+                (i for i, lyr in enumerate(layers) if isinstance(lyr, dict) and lyr.get("type") == "symbol"),
+                len(layers),
+            )
+            layers.insert(
+                bm_insert_idx,
+                {
+                    "id": "nasa-black-marble-layer",
+                    "type": "raster",
+                    "source": "nasa-black-marble",
+                    "minzoom": 0,
+                    "maxzoom": 13,
+                    "paint": {
+                        "raster-fade-duration": 80,
+                        "raster-opacity": ["interpolate", ["linear"], ["zoom"], 0, 1.0, 7.0, 0.94, 9.2, 0.14, 11.5, 0.0],
+                        "raster-contrast": 0.12,
+                        "raster-brightness-max": 0.96,
+                    },
+                },
+            )
+
+        # Remove pale-white Natural Earth shaded raster overlay on vector3d so global view stays rich & crisp
+        if style_mode == "vector3d":
+            layers[:] = [
+                lyr for lyr in layers
+                if not (isinstance(lyr, dict) and str(lyr.get("id") or "").lower() in ("natural_earth", "ne2_shaded"))
+            ]
+            sources.pop("ne2_shaded", None)
+
+        # Insert subtle terrain hillshade above background/landcover and below roads/buildings
+        if not any(isinstance(lyr, dict) and lyr.get("id") == "world-terrain-hillshade" for lyr in layers):
+            insert_idx = min(2, len(layers))
+            for idx, lyr in enumerate(layers):
+                if isinstance(lyr, dict) and lyr.get("type") in ("line", "fill-extrusion", "symbol"):
+                    insert_idx = idx
+                    break
+            hs_layer = self._build_hillshade_layer(
+                exaggeration=0.15 if style_mode == "vector3d" else 0.18,
+                night=(is_night or eff_theme == "starlight_blueprint"),
+            )
+            hs_layer["minzoom"] = 6
+            if style_mode == "vector3d":
+                hs_layer["maxzoom"] = 12
+            layers.insert(insert_idx, hs_layer)
+
+        bldg_height = ["coalesce", ["get", "render_height"], ["get", "height"], 12]
+        bldg_base = ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0]
+        bldg_paint = {
+            "fill-extrusion-color": [
+                "interpolate",
+                ["linear"],
+                bldg_height,
+                0,
+                "#182338" if is_night else tokens["building_base"],
+                25,
+                "#2a3f63" if is_night else tokens["building_mid"],
+                80,
+                "#4d6b99" if is_night else tokens["building_tall"],
+            ],
+            "fill-extrusion-height": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                13.5,
+                0,
+                14.5,
+                bldg_height,
+            ],
+            "fill-extrusion-base": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                13.5,
+                0,
+                14.5,
+                bldg_base,
+            ],
+            "fill-extrusion-opacity": 1.0,
+            "fill-extrusion-vertical-gradient": True,
+        }
+
+        has_extrusion = False
+        zh_text_field = [
+            "let",
+            "raw",
+            [
+                "coalesce",
+                ["get", "name:zh-Hans"],
+                ["get", "name:zh"],
+                ["get", "name_zh"],
+                ["get", "name:latin"],
+                ["get", "name"],
+                "",
+            ],
+            [
+                "let",
+                "s1",
+                [
+                    "case",
+                    [">=", ["index-of", "/", ["var", "raw"]], 0],
+                    ["slice", ["var", "raw"], 0, ["index-of", "/", ["var", "raw"]]],
+                    ["var", "raw"],
+                ],
+                [
+                    "let",
+                    "s2",
+                    [
+                        "case",
+                        [">=", ["index-of", ";", ["var", "s1"]], 0],
+                        ["slice", ["var", "s1"], 0, ["index-of", ";", ["var", "s1"]]],
+                        ["var", "s1"],
+                    ],
+                    [
+                        "case",
+                        [">=", ["index-of", "；", ["var", "s2"]], 0],
+                        ["slice", ["var", "s2"], 0, ["index-of", "；", ["var", "s2"]]],
+                        [
+                            "case",
+                            [">=", ["index-of", "／", ["var", "s2"]], 0],
+                            ["slice", ["var", "s2"], 0, ["index-of", "／", ["var", "s2"]]],
+                            ["var", "s2"],
+                        ],
+                    ],
+                ],
+            ],
+        ]
+        for layer in layers:
+            if not isinstance(layer, dict):
+                continue
+            lid = str(layer.get("id") or "").lower()
+            ltype = layer.get("type")
+            if ltype == "fill-extrusion":
+                has_extrusion = True
+                layer["minzoom"] = max(float(layer.get("minzoom", 13.5)), 13.5)
+                layer["paint"] = {**(layer.get("paint") or {}), **bldg_paint}
+            elif ltype == "symbol":
+                layout = layer.get("layout")
+                if isinstance(layout, dict) and "text-field" in layout:
+                    tf_text = json.dumps(layout["text-field"], ensure_ascii=False)
+                    if "name" in tf_text:
+                        layout["text-field"] = zh_text_field
+            elif ltype == "background":
+                if is_night:
+                    layer["paint"] = {**(layer.get("paint") or {}), "background-color": "#060b16"}
+                elif eff_theme == "starlight_blueprint":
+                    layer["paint"] = {**(layer.get("paint") or {}), "background-color": "#0d1626"}
+                elif style_mode == "vector3d":
+                    layer["paint"] = {**(layer.get("paint") or {}), "background-color": "#ebe6da"}
+            elif style_mode == "vector3d" and ltype == "fill" and "water" in lid and eff_theme != "starlight_blueprint":
+                paint = dict(layer.get("paint") or {})
+                if "fill-color" in paint:
+                    paint["fill-color"] = [
+                        "interpolate",
+                        ["linear"],
+                        ["zoom"],
+                        0,
+                        "#2b6cb0",
+                        4,
+                        "#3b82c4",
+                        10,
+                        "#6ca6d6",
+                    ]
+                    layer["paint"] = paint
+
+        if not has_extrusion and not is_classic:
+            label_idx = next(
+                (i for i, lyr in enumerate(layers) if isinstance(lyr, dict) and lyr.get("type") == "symbol"),
+                len(layers),
+            )
+            layers.insert(
+                label_idx,
+                {
+                    "id": "building-3d",
+                    "type": "fill-extrusion",
+                    "source": vector_source_id,
+                    "source-layer": "building",
+                    "minzoom": 13.5,
+                    "filter": ["!=", ["get", "hide_3d"], True],
+                    "paint": bldg_paint,
+                },
+            )
+
+        layers[:] = consolidate_transportation_layers(layers)
+
+        meta = dict(style.get("metadata") or {})
+        meta.update(
+            {
+                "mc_style_mode": style_mode,
+                "mc_max_zoom": 19.5 if style_mode == "vector3d" else 19.0,
+                "mc_source_maxzoom": 14,
+                "mc_has_3d_buildings": not is_classic,
+                "mc_has_terrain": True,
+                "mc_terrain_source": "world-terrain-dem",
+                "mc_terrain_exaggeration": 1.35,
+                "mc_has_labels_overlay": False,
+                "mc_labels_layers": [],
+                "mc_has_nasa_black_marble": is_night,
+            }
+        )
+        style["metadata"] = meta
+        return style
+
+    async def _resolve_openfreemap_variant(
+        self,
+        style_url: str,
+        *,
+        theme_id: str,
+        tile_base_url: str,
+        style_mode: str,
+    ) -> dict[str, Any]:
+        raw_bytes, _ctype = await self.fetch_allowlisted_proxy_url(style_url)
+        raw_style = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(raw_style, dict) or not raw_style.get("version"):
+            raise ValueError("Invalid OpenFreeMap style document")
+
+        resolved_sources: dict[str, dict[str, Any]] = {}
+        for src_id, src_def in (raw_style.get("sources") or {}).items():
+            if not isinstance(src_def, dict):
+                continue
+            src_url = src_def.get("url")
+            if isinstance(src_url, str) and src_url.startswith("https://"):
+                try:
+                    tj_bytes, _ = await self.fetch_allowlisted_proxy_url(src_url)
+                    tj_doc = json.loads(tj_bytes.decode("utf-8"))
+                    if isinstance(tj_doc, dict) and isinstance(tj_doc.get("tiles"), list):
+                        resolved_sources[src_id] = tj_doc
+                except Exception as tj_exc:
+                    diagnostics.logger.debug("OpenFreeMap TileJSON inline skipped for %s: %s", src_id, tj_exc)
+
+        return self._enhance_openfreemap_style(
+            raw_style,
+            theme_id=theme_id,
+            tile_base_url=tile_base_url,
+            resolved_sources=resolved_sources,
+            style_mode=style_mode,
+        )
+
     @staticmethod
     def add_local_buildings(style, sources, theme_id):
         """Add building geometry from mounted city archives to the street globe."""
@@ -2044,13 +2411,70 @@ class GeoGateway:
         *,
         map_layer_mode: str = "vector3d",
     ) -> dict[str, Any]:
-        """Build the requested style locally without probing an external style server."""
+        """Resolve flagship 3D Vector (OpenFreeMap Liberty live viewport tiles), Zero-Key Night Globe (NASA VIIRS + OpenFreeMap Dark), Esri Satellite+Terrain, EOX Sentinel-2, or Classic."""
         mode = (map_layer_mode or "vector3d").strip().lower()
-        if mode in {"vector3d", "3d_buildings"}:
-            style = self.build_maplibre_style(theme_id, tile_base_url, map_layer_mode="raster")
-            style["metadata"]["mc_style_mode"] = "raster_fallback"
-            return style
-        return self.build_maplibre_style(theme_id, tile_base_url, map_layer_mode=mode)
+        if mode == "3d_buildings":
+            mode = "vector3d"
+        if mode in ("satellite", "sentinel2", "raster"):
+            return self.build_maplibre_style(theme_id=theme_id, tile_base_url=tile_base_url, map_layer_mode=mode)
+
+        if mode == "night":
+            try:
+                return await self._resolve_openfreemap_variant(
+                    OPENFREEMAP_DARK_STYLE_URL,
+                    theme_id=theme_id,
+                    tile_base_url=tile_base_url,
+                    style_mode="night",
+                )
+            except Exception as exc:
+                diagnostics.logger.debug(
+                    "OpenFreeMap Dark unavailable (%s); falling back to NASA Black Marble + Esri Dark Gray",
+                    type(exc).__name__,
+                )
+                return self.build_maplibre_style(theme_id=theme_id, tile_base_url=tile_base_url, map_layer_mode="night")
+
+        if mode == "classic":
+            try:
+                return await self._resolve_openfreemap_variant(
+                    OPENFREEMAP_BRIGHT_STYLE_URL,
+                    theme_id=theme_id,
+                    tile_base_url=tile_base_url,
+                    style_mode="classic",
+                )
+            except Exception as exc:
+                diagnostics.logger.debug(
+                    "OpenFreeMap Bright unavailable (%s); falling back to Esri Street Map",
+                    type(exc).__name__,
+                )
+                return self.build_maplibre_style(theme_id=theme_id, tile_base_url=tile_base_url, map_layer_mode="classic")
+
+        # Flagship vector3d: load & cache OpenFreeMap Liberty style + inline its TileJSON (live viewport only, zero bulk scraping)
+        try:
+            return await self._resolve_openfreemap_variant(
+                OPENFREEMAP_LIBERTY_STYLE_URL,
+                theme_id=theme_id,
+                tile_base_url=tile_base_url,
+                style_mode="vector3d",
+            )
+        except Exception as exc:
+            diagnostics.logger.debug(
+                "OpenFreeMap 3D vector style unavailable (%s); falling back to cached OSM raster",
+                type(exc).__name__,
+            )
+            fallback = self.build_maplibre_style(
+                theme_id=theme_id,
+                tile_base_url=tile_base_url,
+                map_layer_mode="raster",
+            )
+            fb_meta = fallback.setdefault("metadata", {})
+            fb_meta["mc_style_mode"] = "raster_fallback"
+            if (
+                not self._probe_target()
+                and not str(self.config.get("amap_js_key") or "").strip()
+                and not self.is_amap_proxy_available()
+            ):
+                fb_meta["mc_fast_offline_recommended"] = True
+            return fallback
 
     # --------------------------------------- Google 3D Session + 800 Hard Fuse
     def request_google_3d_session(
@@ -2434,10 +2858,9 @@ class GeoGateway:
                 )
                 if city_only:
                     pack_hits = self._rank_city_results(raw_q, pack_hits)
-                before = len(results)
                 for item in pack_hits:
                     _append(item)
-                pack_hits_count = len(results) - before
+                pack_hits_count = sum(1 for row in results if row.get("source") == "offline_geocoder_pack")
             except Exception as exc:
                 diagnostics.logger.debug("Offline geocoder pack search skipped: %s", type(exc).__name__)
 
@@ -2514,24 +2937,45 @@ class GeoGateway:
                         )
                         online_hits.extend(amap_items)
 
-                # 3b. Nominatim (zh-CN bilingual) + Photon online enrichment when proxy reachable
-                if (purpose == "search" and revision == self._search_revision and len(results) + len(online_hits) < limit
-                        and await self.probe_proxy()):
-                    nom_items = await self._search_nominatim(
-                        raw_q,
-                        limit=limit - len(results) - len(online_hits),
-                        city_only=city_only,
+                # 3b. Nominatim (zh-CN bilingual) + Photon online enrichment:
+                # Try when proxy is reachable, OR directly (short timeout + circuit breaker) when no proxy_url is configured
+                # and no domestic AMap hit already satisfied the query (supports overseas direct & TUN/virtual-NIC proxy users).
+                if purpose == "search" and revision == self._search_revision and len(results) + len(online_hits) < limit:
+                    has_proxy_cfg = bool(self._probe_target())
+                    proxy_ok = await self.probe_proxy()
+                    direct_allowed = (
+                        not has_proxy_cfg
+                        and not online_hits
+                        and not own_amap_key
+                        and not self.is_amap_proxy_available()
+                        and time.monotonic() >= self._direct_geocode_fail_until
                     )
-                    online_hits.extend(nom_items)
-                    if revision == self._search_revision and len(results) + len(online_hits) < limit:
-                        photon_items = await self._search_photon(
+                    if proxy_ok or direct_allowed:
+                        direct_only = direct_allowed and not proxy_ok
+                        req_timeout = 3.5 if direct_only else 4.0
+                        nom_ok, nom_items = await self._search_nominatim_status(
                             raw_q,
-                            lat=None if city_only else lat,
-                            lng=None if city_only else lng,
                             limit=limit - len(results) - len(online_hits),
                             city_only=city_only,
+                            timeout_seconds=req_timeout,
                         )
-                        online_hits.extend(photon_items)
+                        online_hits.extend(nom_items)
+                        photon_ok = True
+                        if revision == self._search_revision and len(results) + len(online_hits) < limit:
+                            photon_ok, photon_items = await self._search_photon_status(
+                                raw_q,
+                                lat=None if city_only else lat,
+                                lng=None if city_only else lng,
+                                limit=limit - len(results) - len(online_hits),
+                                city_only=city_only,
+                                timeout_seconds=req_timeout,
+                            )
+                            online_hits.extend(photon_items)
+                        if direct_only:
+                            if not nom_ok and not photon_ok:
+                                self._direct_geocode_fail_until = time.monotonic() + 180.0
+                            else:
+                                self._direct_geocode_fail_until = 0.0
 
                 if city_only:
                     online_hits = self._rank_city_results(raw_q, online_hits)
@@ -2926,9 +3370,12 @@ class GeoGateway:
                 max_bytes=512 * 1024,
             )
             if status != 200:
+                if status in (0, 429, 500, 502, 503, 504):
+                    self._last_photon_transport_ok = False
                 return []
             data = json.loads(raw_body.decode("utf-8"))
         except Exception:
+            self._last_photon_transport_ok = False
             return []
 
         found: list[dict[str, Any]] = []
@@ -2973,6 +3420,36 @@ class GeoGateway:
             )
         return found
 
+    async def _search_photon_status(
+        self,
+        query: str,
+        *,
+        lat: float | None = None,
+        lng: float | None = None,
+        limit: int = 5,
+        city_only: bool = False,
+        timeout_seconds: float = 4.0,
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """Wrapper preserving monkeypatchable ``_search_photon`` while reporting transport failure."""
+        self._last_photon_transport_ok = True
+        items = await self._search_photon(
+            query, lat=lat, lng=lng, limit=limit, city_only=city_only
+        )
+        return bool(getattr(self, "_last_photon_transport_ok", True)), items
+
+    async def _search_nominatim_status(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        city_only: bool = False,
+        timeout_seconds: float = 4.0,
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """Wrapper preserving monkeypatchable ``_search_nominatim`` while reporting transport failure."""
+        self._last_nominatim_transport_ok = True
+        items = await self._search_nominatim(query, limit=limit, city_only=city_only)
+        return bool(getattr(self, "_last_nominatim_transport_ok", True)), items
+
     async def _search_nominatim(
         self,
         query: str,
@@ -3009,9 +3486,12 @@ class GeoGateway:
                 max_bytes=512 * 1024,
             )
             if status != 200:
+                if status in (0, 429, 500, 502, 503, 504):
+                    self._last_nominatim_transport_ok = False
                 return []
             rows = json.loads(raw_body.decode("utf-8"))
         except Exception:
+            self._last_nominatim_transport_ok = False
             return []
         if not isinstance(rows, list):
             return []

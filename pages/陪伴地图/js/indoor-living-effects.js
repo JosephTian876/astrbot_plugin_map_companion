@@ -1123,7 +1123,7 @@ export function renderSideBySideUserAvatarSvg({ userAnchor, userAvatarSrc = "", 
   `;
 }
 
-export function attachIndoorUserAvatarFallback(svgEl) {
+export function attachIndoorUserAvatarFallback(svgEl, { signal } = {}) {
   if (!svgEl) return;
   const img = svgEl.querySelector("#mc-indoor-user-avatar-img");
   if (!img || img._mcFallbackBound) return;
@@ -1143,6 +1143,6 @@ export function attachIndoorUserAvatarFallback(svgEl) {
       t.textContent = "你";
       parent.insertBefore(t, parent.querySelector("rect"));
     },
-    { once: true }
+    signal ? { once: true, signal } : { once: true }
   );
 }

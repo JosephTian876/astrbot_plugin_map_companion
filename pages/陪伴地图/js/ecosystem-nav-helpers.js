@@ -93,6 +93,7 @@ export function playThemeCrossfadeVeil(
   { doc = typeof document !== "undefined" ? document : null, win = typeof window !== "undefined" ? window : null } = {}
 ) {
   if (!doc?.body || !previousTheme || !nextTheme || previousTheme === nextTheme) return false;
+  if (doc.documentElement?.dataset?.motion === "off") return false;
   try {
     if (win?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return false;
   } catch (_) {}

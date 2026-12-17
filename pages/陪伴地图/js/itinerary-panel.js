@@ -292,7 +292,11 @@ export class ItineraryPanelController {
                   `;
                 })
                 .join("")}
-            </div>`
+            </div>${
+              view?.truncated || view?.calendar_complete === false || Number(view?.total_count || 0) > visibleLegs.length || visibleLegs.length >= 48
+                ? `<p class="mc-itin-trunc-note">今日日程较密集，已优先展示进行中与即将出发的行程（最多显示 48 条）。</p>`
+                : ""
+            }`
           : `<div class="mc-itin-empty">暂未排定后续行程，点「✨ 规划」即可按天气与心境自动安排今日去处。</div>`
       }
     `;

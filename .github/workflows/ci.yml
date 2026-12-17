@@ -64,7 +64,17 @@ jobs:
           with zipfile.ZipFile(archive) as package:
               names = package.namelist()
               assert {"main.py", "core/diagnostics.py", "metadata.yaml", "LICENSE"} <= set(names)
-              assert not any(p.startswith(("tests/", ".github/")) or p.endswith((".pyc", ".sqlite3")) for p in names)
+              assert not any(p.startswith(("tests/", ".github/", "node_modules/")) or p.endswith((".pyc", ".sqlite3")) for p in names)
+              assert "pages/陪伴地图/dist/boot.js" in names, "Missing esbuild boot bundle"
+              assert "pages/陪伴地图/dist/app.css" in names, "Missing esbuild CSS @layer bundle"
+              assert "pages/陪伴地图/dist/bundle-manifest.json" in names, "Missing esbuild bundle manifest"
+              import json as _json
+              bm = _json.loads(package.read("pages/陪伴地图/dist/bundle-manifest.json").decode("utf-8"))
+              assert bm.get("format") == "esm" and bm.get("splitting") is True
+              assert int(bm.get("cold_start_request_count", 999)) <= 10, f"Cold start requests > 10: {bm}"
+              app_css = package.read("pages/陪伴地图/dist/app.css").decode("utf-8")
+              assert "@layer reset,tokens,base,hud,themes,overrides" in app_css, "Missing W3C @layer order in dist/app.css"
+              assert app_css.count("!important") <= 48, f"Too many !important in dist/app.css: {app_css.count('!important')}"
               notices = package.read("THIRD_PARTY_NOTICES.md").decode("utf-8")
               expected = {
                   "licenses/maplibre-gl-js-5.24.1-LICENSE.txt": "ee5fc05a0677eaf69601d2c7db0d9ecd6cc27c3abc1d0733bc9ed34707cf8ef2",

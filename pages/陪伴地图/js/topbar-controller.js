@@ -74,9 +74,18 @@ export class TopbarController {
     this._overflowOpen = false;
     this._linkageBound = false;
     this._latestState = null;
+    this._ac = typeof AbortController === "function" ? new AbortController() : null;
     this._cleanups = [];
     this.bindOverflowMenu();
     this.bindLinkagePill();
+  }
+
+  _bind(el, ev, fn, opts) {
+    if (!el?.addEventListener) return;
+    if (!this._ac && typeof AbortController === "function") this._ac = new AbortController();
+    const o = this._ac ? { ...(opts && typeof opts === "object" ? opts : {}), signal: this._ac.signal } : opts;
+    el.addEventListener(ev, fn, o);
+    this._cleanups.push(() => el.removeEventListener(ev, fn, opts));
   }
 
   bindLinkagePill() {
@@ -84,23 +93,19 @@ export class TopbarController {
     const subEl = document.getElementById("topbar-world-sub");
     if (!subEl) return;
     this._linkageBound = true;
-    const onOpenDiag = (ev) => {
+    const openFrom = (anchor) => (ev) => {
       ev?.stopPropagation?.();
       this.setOverflowOpen(false);
       const opts = {
         onNavigateCottage: () => this._callbacks.onOpenCottageAuth?.(),
         onSyncNow: () => this._callbacks.onSyncLinkage?.(),
       };
-      if (typeof this._callbacks.openPopover === "function") {
-        this._callbacks.openPopover(subEl, this._latestState || {}, opts);
-        return;
-      }
-      void import("./linkage-diagnostics.js?v=1.1.0").then((m) =>
-        m.openLinkageDiagnosticPopover(subEl, this._latestState || {}, opts)
-      );
+      if (typeof this._callbacks.openPopover === "function") { this._callbacks.openPopover(anchor, this._latestState || {}, opts); return; }
+      void import("./linkage-diagnostics.js?v=1.1.0").then((m) => m.openLinkageDiagnosticPopover(anchor, this._latestState || {}, opts));
     };
-    subEl.addEventListener("click", onOpenDiag);
-    this._cleanups.push(() => subEl.removeEventListener("click", onOpenDiag));
+    this._bind(subEl, "click", openFrom(subEl));
+    const ovDiag = document.getElementById("btn-overflow-linkage-diag");
+    if (ovDiag) this._bind(ovDiag, "click", openFrom(document.getElementById("btn-topbar-overflow") || subEl));
   }
 
   setOverflowOpen(open) {
@@ -122,38 +127,21 @@ export class TopbarController {
     if (!wrap || !btn || !menu) return;
     this._overflowBound = true;
 
-    const onToggle = (ev) => {
-      ev?.stopPropagation?.();
-      this.setOverflowOpen(!this._overflowOpen);
-    };
+    const onToggle = (ev) => { ev?.stopPropagation?.(); this.setOverflowOpen(!this._overflowOpen); };
     const onMenuClick = (ev) => {
-      if (ev?.target?.closest?.(".mc-overflow-item") || ev?.target?.classList?.contains?.("mc-overflow-item")) {
-        this.setOverflowOpen(false);
-      }
+      if (ev?.target?.closest?.(".mc-overflow-item") || ev?.target?.classList?.contains?.("mc-overflow-item")) this.setOverflowOpen(false);
     };
     const onDocClick = (ev) => {
-      if (!this._overflowOpen) return;
-      if (typeof wrap.contains === "function" && wrap.contains(ev?.target)) return;
-      this.setOverflowOpen(false);
+      if (this._overflowOpen && !(typeof wrap.contains === "function" && wrap.contains(ev?.target))) this.setOverflowOpen(false);
     };
     const onKeyDown = (ev) => {
-      if (isImeEventGuarded(ev)) return;
-      if (ev?.key === "Escape" && this._overflowOpen) {
-        this.setOverflowOpen(false);
-        btn.focus?.();
-      }
+      if (!isImeEventGuarded(ev) && ev?.key === "Escape" && this._overflowOpen) { this.setOverflowOpen(false); btn.focus?.(); }
     };
 
-    btn.addEventListener("click", onToggle);
-    menu.addEventListener("click", onMenuClick);
-    document.addEventListener("click", onDocClick);
-    document.addEventListener("keydown", onKeyDown);
-    this._cleanups.push(() => {
-      btn.removeEventListener("click", onToggle);
-      menu.removeEventListener("click", onMenuClick);
-      document.removeEventListener("click", onDocClick);
-      document.removeEventListener("keydown", onKeyDown);
-    });
+    this._bind(btn, "click", onToggle);
+    this._bind(menu, "click", onMenuClick);
+    this._bind(document, "click", onDocClick);
+    this._bind(document, "keydown", onKeyDown);
   }
 
   render(state) {
@@ -182,6 +170,14 @@ export class TopbarController {
       if (subEl.dataset) subEl.dataset.linkageStatus = diag.status;
       subEl.textContent = subText;
       subEl.title = `${subText}（点击查看逐项同步诊断）`;
+      const brandBtn = document.getElementById("btn-brand-icon");
+      if (brandBtn) {
+        brandBtn.classList?.remove?.("is-linkage-standalone", "is-linkage-pending", "is-linkage-partial", "is-linkage-full");
+        brandBtn.classList?.add?.(`is-linkage-${diag.status === "pending_authorization" ? "pending" : diag.status}`);
+        if (brandBtn.dataset) brandBtn.dataset.linkageStatus = diag.status;
+      }
+      const ovSub = document.getElementById("overflow-linkage-sub");
+      if (ovSub) ovSub.textContent = `${subText} · 点击诊断`;
       document.getElementById("mc-linkage-popover")?._mcUpdate?.(state);
     }
 
@@ -294,14 +290,12 @@ export class TopbarController {
   }
 
   destroy() {
-    for (const fn of this._cleanups) {
-      try {
-        fn();
-      } catch (_) {}
-    }
+    this._ac?.abort?.();
+    this._ac = null;
+    for (const fn of this._cleanups) { try { fn(); } catch (_) {} }
     this._cleanups = [];
-    this._overflowBound = false;
-    this._linkageBound = false;
+    this._overflowBound = this._linkageBound = false;
     document.getElementById("mc-linkage-popover")?._mcClose?.();
   }
+  dispose() { this.destroy(); }
 }

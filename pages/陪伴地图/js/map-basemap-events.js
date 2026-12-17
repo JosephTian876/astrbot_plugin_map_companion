@@ -6,6 +6,8 @@ import { hideMapLoadChoices, showMapLoadChoices } from "./map-load-choices.js";
 
 const FAILURE_WINDOW_MS = 12000;
 const MAX_FAILURES = 14;
+const FAST_OFFLINE_WINDOW_MS = 6000;
+const FAST_OFFLINE_MAX_FAILURES = 4;
 
 export function beginBasemap(engine, style) {
   engine._basemap?.finish?.(false);
@@ -15,7 +17,8 @@ export function beginBasemap(engine, style) {
     return type === "raster" && layer.type === "raster" ||
       type === "vector" && ["fill", "line", "fill-extrusion"].includes(layer.type);
   })?.source;
-  engine._basemap = { source, ready: false, failures: [], finish: null };
+  const fastOffline = Boolean(style?.metadata?.mc_fast_offline_recommended);
+  engine._basemap = { source, ready: false, failures: [], finish: null, fastOffline };
 }
 
 function currentBaseTile(engine, ev) {
@@ -31,9 +34,11 @@ export function recordBasemapFailure(engine, ev, now = Date.now()) {
   if (!currentBaseTile(engine, ev) || !canRetryTile({ ...ev.error, name: ev.error?.name,
     message: ev.error?.message, retryExhausted: false })) return false;
   const base = engine._basemap;
-  base.failures = base.failures.filter(time => now - time < FAILURE_WINDOW_MS);
+  const windowMs = base.fastOffline ? FAST_OFFLINE_WINDOW_MS : FAILURE_WINDOW_MS;
+  const maxFailures = base.fastOffline ? FAST_OFFLINE_MAX_FAILURES : MAX_FAILURES;
+  base.failures = base.failures.filter(time => now - time < windowMs);
   base.failures.push(now);
-  if (base.failures.length < MAX_FAILURES) return false;
+  if (base.failures.length < maxFailures) return false;
   base.failures = [];
   if (base.finish) {
     base.finish(false);
@@ -74,9 +79,18 @@ export function handleMapTileError(engine, ev) {
   if (engine.state?.config?.offline_auto_fallback === false) {
     if (!engine._basemap.ready && !engine._mapChoices) showMapLoadChoices(engine);
   } else if (!engine._offlineRecovery?.isOfflineFallbackActive) {
-    engine._activateTier0("离线 3D 地球（网络波动已保护切换）", true);
+    const fastHint = Boolean(engine._basemap?.fastOffline);
+    engine._activateTier0(
+      fastHint ? "离线 3D 地球（当前网络直连模式）" : "离线 3D 地球（网络波动已保护切换）",
+      true
+    );
     engine._offlineRecovery?.enterAutoOfflineFallback?.(engine.currentLayerMode);
-    engine.callbacks.onToast?.("地图暂时离线，可点「重连」恢复。", "warn");
+    engine.callbacks.onToast?.(
+      fastHint
+        ? "当前网络直连离线地图，配置高德 Key 或代理可解锁高清街景。"
+        : "地图暂时离线，可点「重连」恢复。",
+      "warn"
+    );
   }
 }
 
@@ -112,12 +126,13 @@ export function restoreOfflineGlobe(engine, snapshot) {
   engine._syncHud();
 }
 
-export function waitForBasemap(engine, timeout = FAILURE_WINDOW_MS) {
+export function waitForBasemap(engine, timeout = null) {
   const base = engine._basemap;
   if (!base?.source) return Promise.resolve(false);
   if (base.ready) return Promise.resolve(true);
+  const waitMs = timeout ?? (base.fastOffline ? FAST_OFFLINE_WINDOW_MS : FAILURE_WINDOW_MS);
   return new Promise(resolve => {
-    const timer = setTimeout(() => base.finish?.(false), timeout);
+    const timer = setTimeout(() => base.finish?.(false), waitMs);
     base.finish = ok => {
       clearTimeout(timer);
       base.finish = null;

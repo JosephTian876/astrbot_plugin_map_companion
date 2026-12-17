@@ -1,3 +1,4 @@
+@layer base {
 /* ============================================================================
    陪伴地图 · 此刻场景舞台 (🖼️ 此刻场景 · 真实 AI 场景插画 + 植物明信片舞台)
    ============================================================================ */
@@ -298,11 +299,11 @@
   box-shadow: 0 6px 18px rgba(14, 18, 28, 0.32);
 }
 
-.mc-scene-art-split-main,
-.mc-scene-art-split-caret {
-  border: none !important;
-  border-radius: 0 !important;
-  background: transparent !important;
+.mc-scene-art-split .mc-scene-art-split-main,
+.mc-scene-art-split .mc-scene-art-split-caret {
+  border: none;
+  border-radius: 0;
+  background: transparent;
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   color: var(--mc-on-solid);
@@ -313,9 +314,9 @@
   font-weight: 600;
 }
 
-.mc-scene-art-split-main:hover:not(:disabled),
-.mc-scene-art-split-caret:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.14) !important;
+.mc-scene-art-split .mc-scene-art-split-main:hover:not(:disabled),
+.mc-scene-art-split .mc-scene-art-split-caret:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
 }
 
 .mc-scene-art-split-divider {
@@ -337,8 +338,8 @@
   transition: transform 0.2s var(--mc-ease);
 }
 
-.mc-scene-art-split-caret[aria-expanded="true"] {
-  background: rgba(255, 255, 255, 0.18) !important;
+.mc-scene-art-split .mc-scene-art-split-caret[aria-expanded="true"] {
+  background: rgba(255, 255, 255, 0.18);
 }
 
 .mc-scene-art-split-caret[aria-expanded="true"] svg {
@@ -372,12 +373,12 @@
 
 .mc-custom-art-backdrop[hidden],
 .mc-custom-art-popover[hidden] {
-  display: none !important;
+  display: none;
 }
 
 .mc-scene-stage.is-pure-art .mc-custom-art-backdrop,
 .mc-scene-stage.is-pure-art .mc-custom-art-popover {
-  display: none !important;
+  display: none;
 }
 
 .mc-custom-art-popover {
@@ -1210,7 +1211,7 @@
 }
 
 .mc-mood-popover[hidden] {
-  display: none !important;
+  display: none;
 }
 
 .mc-mood-hero-card {
@@ -1629,8 +1630,8 @@
 .mc-polaroid-date {
   position: relative;
   z-index: 1;
-  background: rgba(16, 20, 28, 0.54);
-  color: var(--mc-hud-text-strong);
+  background: rgba(16, 20, 28, 0.64);
+  color: var(--mc-on-scrim);
   padding: 1px 6px;
   border-radius: var(--mc-r-pill);
   font-size: 10px;
@@ -1648,7 +1649,7 @@
   }
 }
 
-@media (max-width: 820px) {
+@media (max-width: 767.98px) {
   .mc-scene-topbar {
     padding: 8px 10px;
   }
@@ -1895,4 +1896,5 @@
   border-radius: var(--mc-r-sm);
   background: var(--mc-surface-soft);
   border: 1px dashed var(--mc-line-firm);
+}
 }

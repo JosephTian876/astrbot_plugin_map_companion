@@ -87,7 +87,21 @@ test("offline-packs-ui.js exists, passes syntax check, <= 1200 lines, 0 CDN, 0 b
 
 test("Settings modal wires #settings-offline-packs-section, modulepreload, and 0 CDN", () => {
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
-  assert.ok(html.includes('id="settings-offline-packs-section"'), "index.html missing #settings-offline-packs-section");
+  assert.ok(
+    html.includes('<div class="mc-fuse-card" id="settings-offline-packs-section"></div>'),
+    "index.html must keep #settings-offline-packs-section strictly empty before lazy mount so :empty matches"
+  );
+  const layoutCss = fs.readFileSync(path.join(PAGE_DIR, "styles", "layout.css"), "utf8");
+  const distCss = fs.readFileSync(path.join(PAGE_DIR, "dist", "app.css"), "utf8");
+  assert.match(
+    layoutCss,
+    /#settings-offline-packs-section:empty\s*\{\s*display:\s*none;\s*\}/,
+    "layout.css must hide empty #settings-offline-packs-section to prevent blank rounded bar"
+  );
+  assert.ok(
+    distCss.includes("#settings-offline-packs-section:empty{display:none}"),
+    "dist/app.css must include #settings-offline-packs-section:empty{display:none}"
+  );
   const lazyJs = fs.readFileSync(path.join(PAGE_DIR, "js", "lazy-controllers.js"), "utf8");
   assert.match(lazyJs, /import\("\.\.\/offline-packs-ui\.js(?:\?v=[^"]+)?"\)/, "lazy-controllers.js must lazy-import ../offline-packs-ui.js on demand");
 

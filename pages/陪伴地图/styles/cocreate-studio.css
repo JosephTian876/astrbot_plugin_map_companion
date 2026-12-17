@@ -1,3 +1,4 @@
+@layer base {
 /* ============================================================================
    陪伴地图 · 共创工作室、零刷新试穿预览条与安全小组件样式 (cocreate-studio.css)
    - 100% 语义令牌驱动 (--mc-*)，0 硬编码色值，0 裸 px 圆角（严守三阶同心圆角法则）
@@ -529,4 +530,5 @@
     background-size: var(--mc-paper-size);
   }
   .mc-cocreate-heading { font-size: var(--mc-text-sm); }
+}
 }

@@ -181,13 +181,16 @@ export function mountCompactToolsMoreCluster(
 /**
  * 绑定右侧精简 FAB 栏中的「图层」可展开浮层（收纳 足迹 / 迷雾 / 照片），将右侧 7 键精简为 4 键。
  */
-export function bindFabLayersPopover({ on } = {}) {
-  if (typeof document === "undefined") return { close() {} };
+export function bindFabLayersPopover({ on, signal } = {}) {
+  if (typeof document === "undefined") return { close() {}, destroy() {} };
   const wrap = document.getElementById("fab-layers-wrap");
   const toggleBtn = document.getElementById("fab-layers-toggle");
   const pop = document.getElementById("fab-layers-popover");
-  if (!wrap || !toggleBtn || !pop) return { close() {} };
+  if (!wrap || !toggleBtn || !pop) return { close() {}, destroy() {} };
 
+  const ownAc = !on && !signal && typeof AbortController === "function" ? new AbortController() : null;
+  const effSignal = signal || ownAc?.signal;
+  const cleanups = [];
   const setOpen = (open) => {
     const next = Boolean(open);
     pop.hidden = !next;
@@ -197,7 +200,10 @@ export function bindFabLayersPopover({ on } = {}) {
 
   const listen = typeof on === "function"
     ? on
-    : (el, ev, fn) => el.addEventListener(ev, fn);
+    : (el, ev, fn) => {
+        el.addEventListener(ev, fn, effSignal ? { signal: effSignal } : undefined);
+        cleanups.push(() => el.removeEventListener(ev, fn));
+      };
 
   listen(toggleBtn, "click", (ev) => {
     ev.stopPropagation();
@@ -209,7 +215,15 @@ export function bindFabLayersPopover({ on } = {}) {
   listen(document, "keydown", (ev) => {
     if (!isImeEventGuarded(ev) && ev.key === "Escape" && !pop.hidden) setOpen(false);
   });
-  return { setOpen, close: () => setOpen(false) };
+  return {
+    setOpen,
+    close: () => setOpen(false),
+    destroy() {
+      ownAc?.abort?.();
+      for (const fn of cleanups) { try { fn(); } catch (_) {} }
+      cleanups.length = 0;
+    },
+  };
 }
 
 /**

@@ -270,13 +270,28 @@ async def test_openfreemap_planet_tilejson_ttl_capped_at_1800s_and_dead_source_r
         tmp = Path(td)
         storage = MapStorage(tmp / "test.sqlite3")
         gw = GeoGateway(storage=storage, config={})
+        recorded_ttls: list[tuple[str, int]] = []
+        orig_put = gw.disk_cache.put_mem_and_schedule_disk
+
+        def _capture_put(key, data, content_type, ttl_seconds=86400, persist_disk=True):
+            recorded_ttls.append((key, int(ttl_seconds)))
+            return orig_put(key, data, content_type, ttl_seconds=ttl_seconds, persist_disk=persist_disk)
+
+        async def _fake_http_get(url, **kwargs):
+            return 200, b'{"tilejson":"3.0.0","tiles":["https://tiles.openfreemap.org/planet/20260101/{z}/{x}/{y}.pbf"]}', "application/json"
+
         try:
-            for url in (
-                "https://tiles.openfreemap.org/planet",
-                "https://tiles.openfreemap.org/backup_planet",
+            with patch.object(gw.disk_cache, "put_mem_and_schedule_disk", side_effect=_capture_put), patch(
+                "core.geo_gateway.http_get_bytes", side_effect=_fake_http_get
             ):
-                with pytest.raises(PermissionError):
+                for url in (
+                    "https://tiles.openfreemap.org/planet",
+                    "https://tiles.openfreemap.org/backup_planet",
+                ):
                     await gw.fetch_allowlisted_proxy_url(url)
+            assert len(recorded_ttls) == 2
+            for key, ttl in recorded_ttls:
+                assert ttl <= 1800, f"Expected TileJSON TTL <= 1800s for {key}, got {ttl}"
         finally:
             await gw.shutdown_prefetch()
             storage.close()

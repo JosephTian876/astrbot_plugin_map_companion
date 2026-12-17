@@ -183,8 +183,11 @@ test("index.html uses ZERO external CDN links and loads local vendor + world-stu
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
   assert.ok(html.includes("./vendor/maplibre-gl.js"), "Must load local maplibre-gl.js");
   assert.ok(html.includes("./vendor/maplibre-gl.css"), "Must load local maplibre-gl.css");
-  assert.ok(html.includes("./styles/world-studio.css"), "Must load ./styles/world-studio.css");
-  assert.ok(html.includes("./js/lazy-controllers.js"), "Must preload ./js/lazy-controllers.js");
+  assert.ok(
+    html.includes("./styles/world-studio.css") || html.includes("./dist/app.css?v="),
+    "Must load ./dist/app.css bundle (or ./styles/world-studio.css)"
+  );
+  assert.ok(html.includes("./js/lazy-controllers.js"), "Must keep ./js/lazy-controllers.js in importmap");
   assert.ok((html.match(/rel="modulepreload"/g) || []).length <= 10, "index.html must keep <= 10 critical modulepreload tags");
   assert.ok(fs.existsSync(path.join(JS_DIR, "map-google-earth-hud.js")) && fs.existsSync(path.join(JS_DIR, "map-streetview-modal.js")));
   assert.ok(html.includes("./js/app.js"), "Must load ./js/app.js ES module");

@@ -60,8 +60,8 @@ import {
   DESKTOP_TILE_CACHE_ZOOM_LEVELS, installSpringWheelZoom, runMapSettledTasks, setSourceDataIfChanged, shouldUseInteractionDynamicDpr,
 } from "./map-engine-perf.js";
 import {
-  createWebglRecoveryStateMachine, detectMobileGpuBudget,
-  installWindowWebglHooks, isMapStyleAlive, teardownMapLibreInstance,
+  createWebglRecoveryStateMachine, detectMobileGpuBudget, installWindowWebglHooks,
+  isMapStyleAlive, pauseEngineGlActivity, resumeEngineGlActivity, teardownMapLibreInstance,
 } from "./webgl-recovery.js";
 import {
   createDebouncedServerLayerSync, createOfflineRecoveryController,
@@ -166,8 +166,15 @@ export class MapEngineManager {
 
   setMapVisible(visible) {
     this._viewHidden = !visible;
-    if (!visible) { this.cinematicCam?.cancelFlightAndOrbit?.(); this._tilePrefetcher.cancel(); if (this._offlineRecovery?.isOfflineFallbackActive) this._basemap?.finish?.(false); }
-    else this._webglRecovery?.onVisibilityResume?.();
+    if (!visible) {
+      this.cinematicCam?.cancelFlightAndOrbit?.(); this._tilePrefetcher.cancel();
+      this._stopArcPulseLoop(); pauseEngineGlActivity(this); this.tier0?.stop?.();
+      if (this._offlineRecovery?.isOfflineFallbackActive) this._basemap?.finish?.(false);
+    } else {
+      this._webglRecovery?.onVisibilityResume?.();
+      if (this.activeTier === "tier0_offline" && !this._offlineGlobeActive) this.tier0?.start?.();
+      else if (!this._webglPaused && !this._webglContextLost && this.mlMap) { resumeEngineGlActivity(this); this._applySolarLighting(); }
+    }
   }
 
   _beginStyleChange() {
@@ -379,7 +386,7 @@ export class MapEngineManager {
         canvasContextAttributes: { antialias: budget.antialias, alpha: false, powerPreference: budget.powerPreference },
         dragPan: resolveDragPanInertia(startZoom), dragRotate: true, pitchWithRotate: true, boxZoom: false,
         touchPitch: true, touchZoomRotate: true, doubleClickZoom: true, scrollZoom: true,
-        keyboard: true, fadeDuration: 120, renderWorldCopies: false, attributionControl: { compact: true },
+        keyboard: true, fadeDuration: 120, renderWorldCopies: false, attributionControl: false,
       };
       if (isFlat) applyFlatTierMapOptions(mapOpts);
       const map = new window.maplibregl.Map(mapOpts);
@@ -908,9 +915,10 @@ export class MapEngineManager {
   }
 
   _startSolarRefreshTimer() {
-    if (this._solarTimer) clearInterval(this._solarTimer);
+    if (this._solarTimer) { clearInterval(this._solarTimer); this._solarTimer = null; }
+    if (this._viewHidden || this._webglPaused) return;
     this._solarTimer = setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
+      if ((typeof document !== "undefined" && document.hidden) || this._viewHidden || this._webglPaused) return;
       if (this.activeTier === "tier1_maplibre" && this.mlReady) this._applySolarLighting();
     }, 60000);
   }

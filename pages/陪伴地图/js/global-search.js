@@ -635,7 +635,10 @@ export class GlobalSearchPalette {
       expandAncestorDetails(target);
       const highlightBox = target.closest?.(".mc-fuse-card, .mc-field, label") || target;
       expandAncestorDetails(highlightBox);
-      const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+      const reduced = Boolean(
+        globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ||
+        document.documentElement?.dataset?.motion === "off"
+      );
       highlightBox.scrollIntoView?.({ behavior: reduced ? "instant" : "smooth", block: "center" });
       if (typeof target.focus === "function" && ["INPUT", "SELECT", "TEXTAREA", "BUTTON"].includes(target.tagName)) {
         try {
@@ -645,14 +648,12 @@ export class GlobalSearchPalette {
         }
       }
       document.querySelectorAll(".mc-setting-pulse").forEach((el) => el.classList.remove("mc-setting-pulse"));
-      if (!reduced) {
-        highlightBox.classList.add("mc-setting-pulse");
-        if (this._pulseTimer) clearTimeout(this._pulseTimer);
-        this._pulseTimer = setTimeout(() => {
-          highlightBox.classList.remove("mc-setting-pulse");
-          this._pulseTimer = null;
-        }, 2400);
-      }
+      highlightBox.classList.add("mc-setting-pulse");
+      if (this._pulseTimer) clearTimeout(this._pulseTimer);
+      this._pulseTimer = setTimeout(() => {
+        highlightBox.classList.remove("mc-setting-pulse");
+        this._pulseTimer = null;
+      }, 2400);
       return true;
     };
     if (typeof requestAnimationFrame === "function") {

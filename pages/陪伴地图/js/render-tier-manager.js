@@ -1,13 +1,4 @@
-/**
- * 陪伴地图 · 三档渐进式渲染调度器
- * ----------------------------------------------------------------------------
- * - 优先级：URL `?tier=` > safeStorage(`mc_render_tier_v1`) > 服务端性能调优 > 插件配置 > 客户端能力探针。
- * - `auto`：凡设备支持 WebGL（无论内存/核数）一律解析为完整 3D 地球 (`full`)，绝不因低帧率或
- *   `webglcontextlost` 自动降级；仅当设备完全不支持 WebGL 时平滑回退至纯文字陪伴卡片 (`text`)。
- * - `flat`：用户显式选择的轻量 2D 平面 MapLibre 地图，关闭 3D 地形/建筑与厚重光效。
- * - `text`：纯文字陪伴面板，完全跳过地图引擎初始化，零 WebGL/瓦片负载。
- * - 严禁直接读写裸浏览器存储，统一经 `state-store.js` 安全包装读写。
- */
+/** 陪伴地图 · 三档渐进式渲染调度器 (auto -> full / text, flat, text) */
 
 import { safeStorageGet, safeStorageRemove, safeStorageSet } from "./state-store.js";
 import { probeWebGLSupportCached } from "./webgl-probe.js";

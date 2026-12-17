@@ -1,19 +1,11 @@
+@layer reset, tokens, base, hud, themes, overrides;
+
 /* ============================================================================
    陪伴地图 · 语义设计令牌层 (6 套官方主题 · 与「陪伴小屋」100% 同源色板)
-   ----------------------------------------------------------------------------
-   规范：
-   1. 与「陪伴小屋」完整对齐 6 套官方主题：
-      dawn (晨雾) / courtyard (庭院) / dusk (暮色) /
-      night (夜读) / walnut (深林) / contrast (高对比)。
-   2. 保留旧地图主题 ID 兼容别名（muji_paper / warm_cream / courtyard_sage /
-      moss_courtyard / dusk_amber / amber_dusk / classical_copper /
-      starlight_blueprint / midnight_ink / walnut_study 等）。
-   3. 每套主题必须完整声明所有 --mc-* 变量，正文与次要文字严格满足 WCAG AA ≥ 4.5:1。
-   4. 焦点环 --mc-focus 一律采用不透明实色（WCAG 1.4.11 ≥ 3:1）。
-   5. 每套主题同时写 :root[data-theme="..."] 与 [data-theme="..."] 两条选择器，
-      让主题色卡预览直接读取真实令牌，所见即所得。
+   规范：dawn/courtyard/dusk/night/walnut/contrast 全对齐 WCAG AA >= 4.5:1。
    ============================================================================ */
 
+@layer tokens {
 :root {
   /* 基础排版与字阶 */
   --mc-font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "MiSans", "Noto Sans SC", system-ui, -apple-system, sans-serif;
@@ -152,7 +144,13 @@
   --mc-hud-gold: var(--mc-warn);
   --mc-hud-risk-soft: var(--mc-risk-ink);
   --mc-hud-paper-ink: #f7f4ec;
+  --mc-on-scrim: #ffffff;
+  --mc-on-scrim-soft: rgba(255, 255, 255, 0.9);
   --mc-hud-text-shadow: 0 1px 2px rgba(255, 255, 255, 0.72);
+  --mc-hud-inset: 16px;
+  --mc-hud-inset-compact: 10px;
+  --mc-hud-gap: 10px;
+  --mc-hud-stack-gap: 8px;
 
   /* 晴雨天光共鸣带 (Dual-City Sky & Weather Resonance Ribbon) 天光语义令牌（全 6 主题 × 8 天象 WCAG AA >= 5.3:1） */
   --mc-sky-dawn: #6d93b0;
@@ -222,6 +220,9 @@
 :root[data-type-scale="xl"] { --type-scale: 1.18; }
 :root[data-motion="low"] { --motion: 0.35; --mc-dur-fast: 60ms; --mc-dur-base: 100ms; --mc-dur-slow: 160ms; }
 :root[data-motion="off"] { --motion: 0; --mc-dur-fast: 0ms; --mc-dur-base: 0ms; --mc-dur-slow: 0ms; }
+}
+
+@layer overrides {
 :root[data-motion="low"] *, :root[data-motion="low"] *::before, :root[data-motion="low"] *::after,
 :root[data-motion="off"] *, :root[data-motion="off"] *::before, :root[data-motion="off"] *::after {
   animation-duration: 0s !important;
@@ -230,10 +231,10 @@
   transition-duration: 0s !important;
   transition-delay: 0s !important;
 }
+}
 
-/* ============================================================================
-   官方主题 1 / 6：晨雾 (dawn · 默认主题，与陪伴小屋 dawn 100% 同源)
-   ============================================================================ */
+@layer themes {
+/* 官方主题 1 / 6：晨雾 (dawn · 默认主题，与陪伴小屋 dawn 100% 同源) */
 :root,
 :root[data-theme="dawn"],
 [data-theme="dawn"],
@@ -908,13 +909,13 @@
   --mc-fp-vignette: rgba(0, 0, 0, 0.22);
   --mc-fp-cat: #8a5a00;
 
-  --mc-hud-surface: #000000;
-  --mc-hud-surface-deep: #000000;
-  --mc-hud-surface-sunken: #000000;
-  --mc-hud-text: #ffffff;
-  --mc-hud-text-soft: #f0f4ff;
-  --mc-hud-accent: #66b3ff;
-  --mc-hud-accent-solid: #0033cc;
+  --mc-hud-surface: #ffffff; --mc-hud-surface-deep: #ffffff; --mc-hud-surface-sunken: #f0f0f0;
+  --mc-hud-glass-bg: #ffffff; --mc-hud-glass-bg-strong: #ffffff; --mc-hud-glass-hover: #e0e8ff;
+  --mc-hud-glass-border: #000000; --mc-hud-glass-border-subtle: rgba(0, 0, 0, 0.56); --mc-hud-border-dark: #000000;
+  --mc-hud-text: #000000; --mc-hud-text-strong: #000000; --mc-hud-text-soft: #1a1a1a; --mc-hud-text-muted: #2b2b2b;
+  --mc-hud-accent: #0033cc; --mc-hud-accent-bright: #002599; --mc-hud-accent-soft: #002599;
+  --mc-hud-accent-solid: #0033cc; --mc-hud-accent-solid-hover: #002599; --mc-hud-on-accent: #ffffff;
+  --mc-hud-text-shadow: 0 1px 0 #ffffff;
 }
 
 /* ============================================================================
@@ -987,10 +988,10 @@
   --mc-ok-quiet: #e3f0e8;
   --mc-ok-ink: #1e4d38;
 }
+}
 
-/* ============================================================================
-   全局重置、无障碍焦点环、轻量省电模式与减动效适配
-   ============================================================================ */
+@layer reset {
+/* 全局重置与无障碍焦点环 */
 *,
 *::before,
 *::after {
@@ -1051,10 +1052,6 @@ p {
   margin: 0;
 }
 
-[hidden] {
-  display: none !important;
-}
-
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -1068,7 +1065,9 @@ p {
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+}
 
+@layer themes {
 /* 高对比主题强化轮廓与焦点可见性 */
 :root[data-theme="contrast"] .mc-card,
 :root[data-theme="contrast"] .mc-btn,
@@ -1081,23 +1080,11 @@ p {
   border-color: var(--mc-line-firm);
 }
 
-/* 轻量省电模式 & 系统减动效 */
-:root[data-lite="true"] .mc-backdrop-particles,
-:root[data-lite="true"] .mc-ambient-pulse,
-:root[data-lite="true"] .mc-avatar-breathe {
-  animation: none !important;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
-}
+:is(:root[data-theme="contrast"], :root[data-theme="high_contrast"]) :is(
+  .mc-ge-search-bar, .mc-ge-search-dropdown, .mc-ge-knowledge-card, .mc-ge-tools-popover,
+  .mc-ge-telemetry-bar, .mc-ge-compass-popover, .mc-ge-standalone-popover, .mc-photo3d-sheet,
+  .mc-ge-circle-btn, .mc-ge-zoom-pill
+) { border-width: 2px; border-color: var(--mc-hud-glass-border); }
 
 /* 深色主题 & 暗色底图（卫星/夜景/太空）平滑切深色磨砂玻璃 HUD，主色仍遵循当前主题令牌 */
 :root[data-theme="night"], :root[data-theme="walnut"], :root[data-theme="starlight_blueprint"],
@@ -1124,20 +1111,29 @@ p {
   }
   :root[data-theme="night"], :root[data-theme="walnut"], :root[data-theme="starlight_blueprint"],
   :root[data-theme="midnight_ink"], :root[data-theme="dark"], :root[data-theme="walnut_study"],
+  :root[data-theme="botanical_dark"], :root:where([data-embed="android"][data-embed-theme="dark"]),
   #map-layer-world.is-dark-basemap, #map-layer-world.is-globe-space {
     --mc-hud-glass-bg: rgba(16, 23, 38, 0.95);
     --mc-hud-glass-bg-strong: rgba(16, 23, 38, 0.98);
   }
 }
+}
 
+@layer overrides {
+[hidden] { display: none !important; }
+:root[data-lite="true"] .mc-backdrop-particles,
+:root[data-lite="true"] .mc-ambient-pulse,
+:root[data-lite="true"] .mc-avatar-breathe { animation: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
 .sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 }

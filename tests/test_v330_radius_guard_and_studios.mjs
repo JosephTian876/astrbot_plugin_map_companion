@@ -26,7 +26,7 @@ function walkFiles(dir, exts) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) {
-      if (ent.name === "vendor" || ent.name === "node_modules") continue;
+      if (ent.name === "vendor" || ent.name === "dist" || ent.name === "node_modules") continue;
       out.push(...walkFiles(full, exts));
     } else if (exts.some((ext) => ent.name.endsWith(ext))) {
       out.push(full);
@@ -363,7 +363,7 @@ test("v3.3.0 Full-Canvas World & Decor Studio: <=900L, read-only preview, impact
   const assetVer = html.match(/<meta\s+name="mc-asset-version"\s+content="([^"]+)"/i)?.[1] || "";
   assert.ok(assetVer === metaVer || (metaVer === "1.1.0" && assetVer === "1.1.1"), `mc-asset-version (${assetVer}) must align with metadata (${metaVer}) or target 1.1.1`);
   const escVer = assetVer.replace(/\./g, "\\.");
-  assert.match(html, new RegExp(`\\.\\/styles\\/tokens\\.css\\?v=${escVer}\\b`), "CSS links must include current version cache-buster");
+  assert.match(html, new RegExp(`\\.\\/(?:styles\\/tokens|dist\\/app)\\.css\\?v=${escVer}\\b`), "CSS links must include current version cache-buster");
   assert.match(html, new RegExp(`\\.\\/js\\/app\\.js\\?v=${escVer}\\b`), "Root app.js module must include current version cache-buster");
 });
 

@@ -827,7 +827,7 @@ export function syncRouteLineModeAnd3dArcs(
       mode,
       isDarkMap,
       liteMode: Boolean(liteMode),
-      enabled: showTrails && (travelling || mode !== "hover_only"),
+      enabled: showTrails && (travelling || (mode !== "hover_only" && mode !== "nav_on_demand")),
     });
   }
 }

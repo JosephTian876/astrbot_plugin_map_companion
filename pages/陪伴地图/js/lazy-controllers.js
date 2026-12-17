@@ -1,9 +1,4 @@
-/**
- * 陪伴地图 · 按需动态模块加载器与轻量代理 (lazy-controllers.js)
- * ----------------------------------------------------------------------------
- * 将 8 个非首屏工坊/弹窗控制器及重型视图引擎全部改为首次打开/进入时 dynamic `import()`，
- * 确保首屏静态 JS 图严格控制在 <= 450 KB 且对全部交互保持 100% 透明兼容。
- */
+/** 陪伴地图 · 按需动态模块加载器与轻量代理 (lazy-controllers.js) */
 
 import { apiClient } from "./api-client.js";
 import { store } from "./state-store.js";
