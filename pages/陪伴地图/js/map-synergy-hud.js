@@ -331,11 +331,15 @@ export function buildDualCityResonanceModel(state = {}, nowDate = new Date()) {
   const roleCity = String(snap.city || snap.place_name || "").trim();
   if (!ownerCity && !roleCity) return null;
 
+  const rawTzMode = String(snap.timezone_mode || dArc?.timezone_mode || state.config?.role_timezone_mode || "").trim().toLowerCase();
+  const followUserTz = rawTzMode === "follow_user";
   const ownerTz = String(dArc?.user_timezone || uHome?.timezone || "Asia/Shanghai");
-  const roleTz = String(snap.timezone || "Asia/Shanghai");
+  const roleTz = followUserTz ? ownerTz : String(snap.timezone || "Asia/Shanghai");
   const ownerTime = formatCityLocalTime(ownerTz, nowDate);
   const rawRoleTime = String(snap.local_time_label || "").trim();
-  const roleTime = rawRoleTime.match(/\b(\d{1,2}:\d{2})\b/)?.[1] || formatCityLocalTime(roleTz, nowDate);
+  const roleTime = followUserTz
+    ? ownerTime || formatCityLocalTime(roleTz, nowDate)
+    : rawRoleTime.match(/\b(\d{1,2}:\d{2})\b/)?.[1] || formatCityLocalTime(roleTz, nowDate);
 
   const uw = uLive?.weather || dArc?.user_weather || null;
   const rw = snap.weather || null;

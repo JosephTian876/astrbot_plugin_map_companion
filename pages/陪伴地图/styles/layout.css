@@ -124,6 +124,303 @@
   text-overflow: ellipsis;
 }
 
+/* 顶栏四态联动诊断胶囊（独立运行灰 / 待开启同步琥珀 / 部分未同步浅琥珀 / 已联动青绿） */
+.mc-linkage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  margin-top: 2px;
+  padding: 2px 8px 2px 6px;
+  border-radius: var(--mc-r-pill);
+  border: 1px solid var(--mc-line);
+  background: var(--mc-surface-soft);
+  color: var(--mc-text-soft);
+  font-size: var(--mc-text-2xs);
+  line-height: 1.35;
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--mc-dur-fast) var(--mc-ease),
+              border-color var(--mc-dur-fast) var(--mc-ease),
+              color var(--mc-dur-fast) var(--mc-ease);
+}
+
+.mc-linkage-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mc-text-faint);
+  flex-shrink: 0;
+}
+
+.mc-linkage-pill:hover {
+  border-color: var(--mc-line-firm);
+  background: var(--mc-surface-raised);
+  color: var(--mc-text-strong);
+}
+
+.mc-linkage-pill:focus-visible {
+  outline: 2px solid var(--mc-focus);
+  outline-offset: 1px;
+}
+
+.mc-linkage-pill.is-pending {
+  background: var(--mc-warn-quiet);
+  border-color: color-mix(in srgb, var(--mc-warn) 42%, var(--mc-line));
+  color: var(--mc-warn-ink);
+}
+.mc-linkage-pill.is-pending::before { background: var(--mc-warn); }
+
+.mc-linkage-pill.is-partial {
+  background: color-mix(in srgb, var(--mc-warn-quiet) 62%, var(--mc-surface-soft));
+  border-color: color-mix(in srgb, var(--mc-warn) 28%, var(--mc-line));
+  color: var(--mc-warn-ink);
+}
+.mc-linkage-pill.is-partial::before { background: color-mix(in srgb, var(--mc-warn) 78%, var(--mc-ok)); }
+
+.mc-linkage-pill.is-full {
+  background: var(--mc-ok-quiet);
+  border-color: color-mix(in srgb, var(--mc-ok) 36%, var(--mc-line));
+  color: var(--mc-ok-ink);
+}
+.mc-linkage-pill.is-full::before { background: var(--mc-ok); }
+
+/* 联动诊断轻量浮卡 */
+.mc-linkage-popover {
+  position: fixed;
+  top: 56px;
+  left: 16px;
+  width: min(340px, calc(100vw - 24px));
+  z-index: var(--mc-z-popover, 60);
+  padding: 13px 14px;
+  border-radius: var(--mc-r-panel);
+  background: var(--mc-surface-raised);
+  border: 1px solid var(--mc-line-firm);
+  box-shadow: var(--mc-shadow-lg, var(--mc-shadow));
+  color: var(--mc-text);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.mc-lp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mc-lp-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mc-lp-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--mc-r-pill);
+  font-size: var(--mc-text-xs);
+  font-weight: 600;
+  background: var(--mc-surface-sunken);
+  color: var(--mc-text-soft);
+}
+
+.mc-lp-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mc-text-faint);
+}
+
+.mc-lp-status-pill.is-pending { background: var(--mc-warn-quiet); color: var(--mc-warn-ink); }
+.mc-lp-status-pill.is-pending .mc-lp-pill-dot { background: var(--mc-warn); }
+.mc-lp-status-pill.is-partial { background: color-mix(in srgb, var(--mc-warn-quiet) 65%, var(--mc-surface-soft)); color: var(--mc-warn-ink); }
+.mc-lp-status-pill.is-partial .mc-lp-pill-dot { background: var(--mc-warn); }
+.mc-lp-status-pill.is-full { background: var(--mc-ok-quiet); color: var(--mc-ok-ink); }
+.mc-lp-status-pill.is-full .mc-lp-pill-dot { background: var(--mc-ok); }
+
+.mc-lp-count {
+  font-size: var(--mc-text-2xs);
+  color: var(--mc-text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.mc-lp-close {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: var(--mc-text-soft);
+  cursor: pointer;
+}
+.mc-lp-close:hover { background: var(--mc-surface-sunken); color: var(--mc-text-strong); }
+
+.mc-lp-summary {
+  margin: 0;
+  font-size: var(--mc-text-xs);
+  line-height: 1.5;
+  color: var(--mc-text-soft);
+}
+
+.mc-lp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 0;
+  border-top: 1px solid var(--mc-line);
+  border-bottom: 1px solid var(--mc-line);
+}
+
+.mc-lp-item {
+  display: grid;
+  grid-template-columns: 10px auto 1fr;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--mc-text-xs);
+}
+
+.mc-lp-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mc-text-faint);
+}
+
+.mc-lp-item.is-ok .mc-lp-dot { background: var(--mc-ok); }
+.mc-lp-item.is-off .mc-lp-dot { background: var(--mc-line-firm); }
+.mc-lp-label { font-weight: 500; color: var(--mc-text-strong); white-space: nowrap; }
+.mc-lp-detail { font-size: var(--mc-text-2xs); color: var(--mc-text-soft); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-lp-item.is-off .mc-lp-detail { color: var(--mc-text-faint); }
+
+.mc-lp-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mc-lp-actions .mc-btn-primary { flex: 1 1 auto; }
+
+/* 设置页内联操作链接按钮 */
+.mc-inline-link-btn {
+  display: inline;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--mc-accent-ink);
+  font-weight: 600;
+  font-size: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.mc-inline-link-btn:hover { color: var(--mc-accent-solid); }
+
+/* 首屏角色卡内进行中日程横幅 */
+.mc-active-schedule-banner {
+  margin-top: 8px;
+}
+.mc-asb-btn {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: var(--mc-r-control);
+  border: 1px solid color-mix(in srgb, var(--mc-accent) 28%, var(--mc-line));
+  background: color-mix(in srgb, var(--mc-accent-quiet) 58%, var(--mc-surface-soft));
+  color: var(--mc-text);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  cursor: pointer;
+  transition: border-color var(--mc-dur-fast) var(--mc-ease), background var(--mc-dur-fast) var(--mc-ease);
+}
+.mc-asb-btn:hover {
+  border-color: var(--mc-accent);
+  background: var(--mc-accent-quiet);
+}
+.mc-asb-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--mc-text-2xs);
+  color: var(--mc-accent-ink);
+  font-weight: 600;
+}
+.mc-asb-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mc-accent);
+  flex-shrink: 0;
+}
+.mc-active-schedule-banner.is-live .mc-asb-dot { background: var(--mc-ok); }
+.mc-asb-time { font-variant-numeric: tabular-nums; color: var(--mc-text-soft); font-weight: 500; }
+.mc-asb-progress { margin-left: auto; color: var(--mc-text-faint); font-variant-numeric: tabular-nums; }
+.mc-asb-title { font-size: var(--mc-text-xs); font-weight: 600; color: var(--mc-text-strong); line-height: 1.35; }
+.mc-asb-place { font-size: var(--mc-text-2xs); color: var(--mc-text-soft); }
+
+/* 左侧栏首屏双标签卡：今日行程 ↔ 前往下一站 */
+.mc-dual-tab-head {
+  margin-bottom: 10px;
+}
+.mc-seg-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  width: 100%;
+  padding: 3px;
+  border-radius: var(--radius-track);
+  background: var(--mc-surface-sunken);
+  border: 1px solid var(--mc-line);
+}
+.mc-seg-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  border: none;
+  background: transparent;
+  color: var(--mc-text-soft);
+  font-size: var(--mc-text-xs);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--mc-dur-fast) var(--mc-ease),
+              color var(--mc-dur-fast) var(--mc-ease),
+              box-shadow var(--mc-dur-fast) var(--mc-ease);
+}
+.mc-seg-tab:hover { color: var(--mc-text-strong); }
+.mc-seg-tab.is-active,
+.mc-seg-tab[aria-selected="true"] {
+  background: var(--mc-surface-raised);
+  color: var(--mc-accent-ink);
+  font-weight: 600;
+  box-shadow: var(--mc-shadow-sm);
+}
+.mc-seg-count {
+  font-size: var(--mc-text-2xs);
+  padding: 1px 5px;
+  border-radius: var(--mc-r-pill);
+  background: var(--mc-surface-soft);
+  color: var(--mc-text-soft);
+  font-variant-numeric: tabular-nums;
+}
+.mc-seg-tab.is-active .mc-seg-count {
+  background: var(--mc-accent-quiet);
+  color: var(--mc-accent-ink);
+}
+.mc-schedule-route-card .mc-itinerary-panel {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+}
+
 /* 三联切换器 (3D 地图 | 此刻场景 | 室内空间 — 生态 5 阶同心圆角: 12px 轨道 - 3px 内距 ≈ 8px 控件) */
 .mc-triad {
   display: inline-flex;

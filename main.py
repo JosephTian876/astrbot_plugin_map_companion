@@ -579,6 +579,7 @@ class MapCompanionPlugin(Star):
             host_api_fn=self._available_host_api,
             companion_connected_fn=lambda: self.companion_bridge.is_connected,
         )
+        self.companion_bridge.set_avatar_sync_fn(self.avatar_bridge.sync_from_companion)
         self.user_avatar_bridge = UserAvatarBridge(
             self.service,
             companion_snapshot_fn=self.companion_bridge.get_companion_snapshot if bridge_enabled else None,
@@ -967,7 +968,13 @@ class MapCompanionPlugin(Star):
     async def _post_connect_sync_async(self) -> None:
         if str(self.service.config.get("character_avatar_mode") or "auto_sync") == "auto_sync":
             try:
-                await self.avatar_bridge.sync_from_companion()
+                res = await self.avatar_bridge.sync_from_companion()
+                if isinstance(res, Mapping) and res.get("synced"):
+                    _bound, _ver, _caps = await asyncio.to_thread(
+                        self.companion_bridge._probe_permission_state_sync
+                    )
+                    if _bound:
+                        self.companion_bridge._avatar_synced_grant_version = _ver or "synced"
             except Exception as exc:
                 logger.debug("Post-connect avatar auto-sync skipped: %s", type(exc).__name__)
 
@@ -1000,6 +1007,7 @@ class MapCompanionPlugin(Star):
                 miss_streak = 0
                 if self.companion_bridge.cep_v1_active:
                     try:
+                        await self.companion_bridge.watchdog_sync_permissions_async()
                         await asyncio.to_thread(self.companion_bridge.refresh_authorized_window)
                         await asyncio.to_thread(
                             self.companion_bridge.reconcile_from_host_snapshot,

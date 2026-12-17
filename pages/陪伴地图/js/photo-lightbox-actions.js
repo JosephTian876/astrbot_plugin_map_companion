@@ -4,9 +4,15 @@
  * - 严格按 openSeq + pinId + store.target 守卫迟到回执，避免旧照片编辑/删除覆盖新打开的灯箱
  */
 
+import { roleMonogram } from "./avatar-state.js";
+import { resolveSafeAvatarSrc } from "./api-client.js";
 import { navigateToMemoryGalaxy } from "./ecosystem-bridge.js";
 import { createImeGuard } from "./ime-guard.js";
-import { flyToPhotoPin, resolvePhotoPinCoords } from "./photo-pin-hydrator.js";
+import { flyToPhotoPin, hydratePin, resolvePhotoPinCoords } from "./photo-pin-hydrator.js";
+
+function escHtml(str) {
+  return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
 
 export function attachPhotoLightboxActions(bodyEl, pin, { apiClient = null, store = null, app = null, onClose = null, openSeq = null } = {}) {
   if (!bodyEl || !pin || typeof document === "undefined") return;
@@ -201,4 +207,61 @@ export function attachPhotoLightboxActions(bodyEl, pin, { apiClient = null, stor
   if (bar.childElementCount > 0) {
     bodyEl.appendChild(bar);
   }
+}
+
+export function renderPhotoLightboxModal(ui, pin, { apiClient, store, quickPhotoSrc }) {
+  const body = document.getElementById("photo-lightbox-body");
+  if (!body || !pin) return;
+  const openSeq = String((ui._photoLightboxOpenSeq = (ui._photoLightboxOpenSeq || 0) + 1));
+  if (body.dataset) { body.dataset.lightboxSeq = openSeq; body.dataset.lightboxPinId = String(pin.pin_id || pin.photo_id || ""); }
+  const placeName = (ui.state?.places || []).find((p) => p.place_id === pin.place_id)?.name || pin.place_id;
+  const imgSrc = quickPhotoSrc(pin);
+  const fbHtml = `<div class="mc-photo-fallback" style="text-align:center;padding:24px;${imgSrc ? "display:none;" : ""}"><div style="font-size:28px;margin-bottom:6px;">📷</div><div style="font-family:var(--mc-font-serif);font-size:16px;">${escHtml(placeName)}</div></div>`;
+  body.innerHTML = `<div style="border-radius:var(--mc-r-md);overflow:hidden;aspect-ratio:16/10;background:var(--mc-surface-sunken);display:flex;align-items:center;justify-content:center;color:var(--mc-text-soft);position:relative;"><img id="photo-lightbox-img" ${imgSrc ? `src="${escHtml(imgSrc)}"` : "hidden"} alt="${escHtml(pin.caption || "")}" style="width:100%;height:100%;object-fit:cover;" />${fbHtml}</div><p data-lightbox-caption style="font-family:var(--mc-font-serif);font-size:16px;color:var(--mc-text-strong);">“${escHtml(pin.caption || "")}”</p><div class="mc-hint">📍 ${escHtml(placeName)} · 拍摄于 ${escHtml(String(pin.taken_at || "").replace("T", " ").slice(0, 16))}</div>`;
+  const imgEl = body.querySelector("#photo-lightbox-img");
+  if (imgEl) imgEl.onerror = () => { if (body.dataset?.lightboxSeq !== openSeq) return; imgEl.hidden = true; const fb = body.querySelector(".mc-photo-fallback"); if (fb) fb.style.display = "block"; };
+  if (!imgSrc || !pin.data_url) {
+    const hydP = typeof window !== "undefined" && window.MapCompanionPhotoHydrator?.hydratePin ? Promise.resolve(window.MapCompanionPhotoHydrator.hydratePin(pin, apiClient)) : hydratePin(pin, apiClient);
+    hydP.then((u) => { if (u && imgEl && body.dataset?.lightboxSeq === openSeq) { imgEl.hidden = false; imgEl.src = u; const fb = body.querySelector(".mc-photo-fallback"); if (fb) fb.style.display = "none"; } }).catch(() => {});
+  }
+  attachPhotoLightboxActions(body, pin, { apiClient, store, app: ui._photoPinAppRef, onClose: () => ui.closeModal("modal-photo-lightbox"), openSeq });
+  ui.openModal("modal-photo-lightbox");
+}
+
+export function renderPreviewGateModal(ui, { apiClient, store }) {
+  ui._previewOrigin = document.activeElement;
+  const mapSlot = document.getElementById("preview-gate-map-slot");
+  const portraitSlot = document.getElementById("preview-gate-portrait-slot");
+  const tag = document.getElementById("preview-gate-world-tag");
+  if (tag) tag.textContent = ui.state?.world?.name || "当前世界";
+  if (mapSlot && ui.state) {
+    const snapState = ui.state;
+    const target = store.target;
+    const render = async () => {
+      mapSlot.textContent = "正在准备预览…";
+      try {
+        const module = await import("./custom-world-canvas.js?v=1.1.0");
+        if (target === store.target) module.renderCustomWorldPreview(mapSlot, snapState);
+      } catch {
+        if (target !== store.target) return;
+        const retry = document.createElement("button");
+        retry.className = "mc-btn";
+        retry.textContent = "预览加载失败，重新载入";
+        retry.onclick = render;
+        mapSlot.replaceChildren(retry);
+      }
+    };
+    void render();
+  }
+  if (portraitSlot && ui.state) {
+    const snap = ui.state.scene_snapshot || {};
+    const roleName = snap.role_name || ui.state.world?.role_name || "你的伙伴";
+    const avatarSrc = resolveSafeAvatarSrc(ui.state, snap, apiClient);
+    portraitSlot.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:10px;padding:16px;text-align:center;"><div style="width:112px;height:112px;border-radius:50%;overflow:hidden;border:3px solid var(--mc-accent);background:var(--mc-accent-quiet);display:flex;align-items:center;justify-content:center;box-shadow:var(--mc-shadow);">${
+      avatarSrc
+        ? `<img src="${escHtml(avatarSrc)}" alt="${escHtml(roleName)}" style="width:100%;height:100%;object-fit:cover;" />`
+        : `<span style="font-family:var(--mc-font-serif);font-size:36px;font-weight:700;color:var(--mc-accent-ink);">${escHtml(roleMonogram(roleName))}</span>`
+    }</div><div style="font-family:var(--mc-font-serif);font-size:15px;font-weight:600;color:var(--mc-text-strong);">${escHtml(roleName)}</div><span class="mc-badge mc-badge-accent">${escHtml(snap.mood_label || "专注")}</span></div>`;
+  }
+  ui.openModal("modal-preview-gate");
 }

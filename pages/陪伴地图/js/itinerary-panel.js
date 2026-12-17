@@ -223,9 +223,9 @@ export class ItineraryPanelController {
     if (store.state.scope === "group") {
       host.hidden = true;
       host.innerHTML = "";
+      this.app?.ui?.syncActiveSchedule?.(store.state, []);
       return;
     }
-    host.hidden = false;
 
     const view = this.view;
     const activeLegs = this.legs.filter(leg => leg && leg.status !== "cancelled");
@@ -236,6 +236,12 @@ export class ItineraryPanelController {
     const disabled = this.failed || this._busy || !view;
     const hasSyncedSchedule = activeLegs.some((l) => l.source === "companion_schedule");
     const panelTitle = hasSyncedSchedule ? "🗓️ 今日行程安排" : "🗓️ 今日自主行程";
+    const countBadge = document.getElementById("sidebar-itin-count");
+    if (countBadge) {
+      countBadge.textContent = String(visibleLegs.length);
+      countBadge.hidden = visibleLegs.length === 0;
+    }
+    this.app?.ui?.syncActiveSchedule?.(store.state, activeLegs);
 
     host.innerHTML = `
       <div class="mc-itin-head">

@@ -9,7 +9,17 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any
 
-from .sleep_sync import map_schedule_item_to_place
+from .routine_constants import (
+    CANONICAL_INDOOR_CATEGORIES,
+    normalize_room_category,
+    resolve_room_in_space,
+)
+from .sleep_sync import (
+    HOME_ACTIVITY_KINDS,
+    SLEEP_ACTIVITY_KINDS,
+    map_schedule_item_to_place,
+    resolve_authoritative_home_bedroom,
+)
 from .weather_service import resolve_tzinfo
 from .world_models import utc_now_iso
 
@@ -111,6 +121,96 @@ class CalendarChanges:
         return _digest([self.entries, sorted(self.cancellations), self.skipped])
 
 
+_HOME_PLACE_ID_ALIASES: frozenset[str] = frozenset({
+    "home",
+    "apartment",
+    "cottage",
+    "residence",
+    "indoor",
+    "at_home",
+})
+_HOME_OUTING_KINDS: frozenset[str] = frozenset({
+    "stay_in",
+    "stay_home",
+    "home",
+    "indoor",
+})
+
+
+def _resolve_home_schedule_fallback(
+    item: Mapping[str, Any],
+    *,
+    world: Any,
+    places: Any,
+    spaces: Any,
+    by_space: Mapping[str, Any],
+) -> tuple[Any, str]:
+    """Gracefully assign indoor/home schedule items to ``home_place`` + matching room instead of skipping."""
+    if not places:
+        return None, ""
+    planning = item.get("planning") if isinstance(item.get("planning"), Mapping) else {}
+    pid = str(item.get("place_id") or planning.get("place_id") or "").strip()
+    activity_kind = str(
+        item.get("activity_kind")
+        or item.get("kind")
+        or item.get("category")
+        or planning.get("activity_kind")
+        or ""
+    ).strip().lower()
+    outing_kind = str(item.get("outing_kind") or planning.get("outing_kind") or "").strip().lower()
+    raw_room_cat = str(
+        item.get("room_category")
+        or planning.get("room_category")
+        or item.get("room_hint")
+        or planning.get("room_hint")
+        or ""
+    ).strip().lower()
+    room_cat = normalize_room_category(raw_room_cat)
+    explicit_room = str(item.get("room_id") or planning.get("room_id") or "").strip()
+
+    is_home_signal = (
+        activity_kind in HOME_ACTIVITY_KINDS
+        or activity_kind in SLEEP_ACTIVITY_KINDS
+        or outing_kind in _HOME_OUTING_KINDS
+        or room_cat in CANONICAL_INDOOR_CATEGORIES
+        or bool(explicit_room)
+        or pid.lower() in _HOME_PLACE_ID_ALIASES
+        or (not pid and not outing_kind)
+    )
+    if not is_home_signal:
+        return None, ""
+
+    home_place, bedroom = resolve_authoritative_home_bedroom(world, spaces, places)
+    if home_place is None:
+        home_place = next((p for p in places if (getattr(p, "kind", "") or "").lower() == "home"), None)
+    if home_place is None:
+        return None, ""
+
+    home_space = by_space.get(getattr(home_place, "indoor_space_id", "") or "")
+    resolved_room = ""
+    if explicit_room and home_space is not None and home_space.find_room(explicit_room):
+        resolved_room = explicit_room
+    if not resolved_room and home_space is not None:
+        loc_text = str(item.get("location") or item.get("place_hint") or planning.get("location") or "").strip()
+        title_text = str(item.get("title") or "").strip()
+        presence_text = str(item.get("presence") or "").strip()
+        detail_text = str(item.get("detail") or "").strip()
+        matched = resolve_room_in_space(
+            home_space,
+            location_text=loc_text,
+            title_text=f"{title_text} {presence_text}".strip(),
+            detail_text=detail_text,
+            category=room_cat,
+        )
+        if matched is not None:
+            resolved_room = str(matched.room_id or "")
+    if not resolved_room and (activity_kind in SLEEP_ACTIVITY_KINDS or room_cat == "bedroom") and bedroom is not None:
+        resolved_room = str(bedroom.room_id or "")
+    if not resolved_room and home_space is not None and home_space.rooms:
+        resolved_room = str(home_space.rooms[0].room_id or "")
+    return home_place, resolved_room
+
+
 def resolve_entries(
     items,
     batch: CalendarBatch,
@@ -160,6 +260,14 @@ def resolve_entries(
         target, room_id = map_schedule_item_to_place(
             item, world, places, spaces, prototype_router=router
         )
+        if target is None:
+            target, room_id = _resolve_home_schedule_fallback(
+                item,
+                world=world,
+                places=places,
+                spaces=spaces,
+                by_space=by_space,
+            )
         if target is None:
             changes.skipped += 1
             continue

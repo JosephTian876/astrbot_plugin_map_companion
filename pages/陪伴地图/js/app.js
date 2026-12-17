@@ -48,6 +48,8 @@ class MapCompanionApp {
       onManageWishlist: (place, action) => this.manageWishlist(place, action),
       onOpenQuickChat: (ctx) => this.mobileUx?.bridge?.openQuickChat?.(ctx) || false,
       onOpenExternalNavigation: (place) => this.mobileUx?.bridge?.openExternalNavigation?.(place),
+      onOpenCottageAuth: () => this.openCottageAuthorization(),
+      onSyncLinkage: () => this.syncCompanionLinkageNow(),
     });
 
     this.ui._photoPinAppRef = this; this.mobileUx = null; this._mobileUxPromise = null;
@@ -1132,6 +1134,14 @@ class MapCompanionApp {
       else if ((e.key === "r" || e.key === "R") && store.state.activeView === "scene") { e.preventDefault(); this.customSceneArt?.open?.(); }
     });
   }
+  openCottageAuthorization() {
+    void import("./linkage-diagnostics.js?v=1.1.0").then((m) => m.openCottageAuthAction(this, store));
+  }
+
+  syncCompanionLinkageNow() {
+    return import("./linkage-diagnostics.js?v=1.1.0").then((m) => m.syncCompanionLinkageAction(this, store, apiClient));
+  }
+
   async openStandalonePage() {
     const target = store.target;
     const { computeReachableStandaloneUrl, openStandaloneFullscreen, showStandaloneAddress, canUseNativeFullscreen } =

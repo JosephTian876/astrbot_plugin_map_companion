@@ -346,10 +346,9 @@ class RouterContext:
 
     @property
     def companion_bridge(self) -> Any:
-        if self.plugin is not None:
-            cb = getattr(self.plugin, "companion_bridge", None)
-            if cb is not None:
-                return cb
+        cb = self._pick("companion_bridge")
+        if cb is not None:
+            return cb
         return getattr(self.scene_art_bridge, "_companion_bridge", None)
 
     @property
