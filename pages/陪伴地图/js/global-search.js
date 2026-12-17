@@ -9,11 +9,15 @@
  */
 
 import { store } from "./state-store.js";
+import { apiClient } from "./api-client.js";
 import {
   buildAllSixLayerItems,
+  resolveSettingByConfigPath,
   SEARCH_LAYERS,
   searchSixLayerItems,
+  SETTINGS_SEARCH_REGISTRY,
 } from "./global-search-index.js";
+import { expandAncestorDetails, openHostPluginConfig } from "./settings-schema-catalog.js";
 import { createSearchHelpButton, openSearchGuideModal } from "./search-guide-modal.js";
 import { createImeGuard, isImeEventGuarded } from "./ime-guard.js";
 import {
@@ -163,6 +167,7 @@ export class GlobalSearchPalette {
     this.query = String(initialQuery || "");
     this.activeIndex = 0;
     this._allItems = buildAllSixLayerItems(store.state);
+    this._hydrateRemoteSettingsCatalog();
 
     backdrop.classList.add("is-open");
     backdrop.removeAttribute("hidden");
@@ -177,6 +182,28 @@ export class GlobalSearchPalette {
       });
     }
     this._render();
+  }
+
+  _hydrateRemoteSettingsCatalog() {
+    if (this._remoteCatalogLoaded || this._remoteCatalogLoading) return;
+    if (typeof apiClient?.getSettingsSearchCatalog !== "function") return;
+    this._remoteCatalogLoading = true;
+    Promise.resolve(apiClient.getSettingsSearchCatalog())
+      .then((res) => {
+        const rows = Array.isArray(res?.items) ? res.items : (Array.isArray(res?.catalog) ? res.catalog : []);
+        this._remoteCatalogLoaded = true;
+        if (rows.length) {
+          store.set({ settings_search_catalog: rows }, "settings_search_catalog");
+          if (this.isOpen) {
+            this._allItems = buildAllSixLayerItems(store.state);
+            this._render();
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this._remoteCatalogLoading = false;
+      });
   }
 
   _ensureHelpButton(backdrop, closeBtn) {
@@ -519,13 +546,72 @@ export class GlobalSearchPalette {
           focusId: act.focusId || "",
           expandOfflinePanel: Boolean(act.expandOfflinePanel),
         });
+      case "open_host_config":
+        return openHostPluginConfig(
+          act.schemaKey,
+          { title: act.title || "", groupLabel: act.groupLabel || "插件配置" },
+          { onToast: (m, t, d) => app?.ui?.toast?.(m, t, d) }
+        );
       default:
         return;
     }
   }
 
+  async jumpToConfigPath(configPath) {
+    const raw = String(configPath || "").trim();
+    if (!raw) return { matched: false, kind: "", schemaKey: "" };
+    const resolved = resolveSettingByConfigPath(
+      raw,
+      SETTINGS_SEARCH_REGISTRY,
+      store.state?.settings_search_catalog || []
+    );
+    if (!resolved) {
+      this.app?.ui?.openModal?.("modal-settings");
+      this.app?.ui?.toast?.(`未找到配置项「${raw}」，已为您打开设置面板。`, "warn", 3200);
+      return { matched: false, kind: "", schemaKey: raw };
+    }
+    if (resolved.kind === "host") {
+      const nav = openHostPluginConfig(
+        resolved.schemaKey,
+        { title: resolved.title, groupLabel: resolved.groupLabel },
+        { onToast: (m, t, d) => this.app?.ui?.toast?.(m, t, d) }
+      );
+      return { matched: true, kind: "host", schemaKey: resolved.schemaKey, ...nav };
+    }
+    if (resolved.action && resolved.action.type !== "open_setting") {
+      try {
+        await this._execute(resolved.action, () => true);
+        return { matched: true, kind: "local", schemaKey: resolved.schemaKey, action: resolved.action.type };
+      } catch (_) {
+        if (resolved.targetId) {
+          const ok = await this.jumpToSettingField(resolved.targetId, {
+            focusId: resolved.focusId || "",
+            expandOfflinePanel: Boolean(resolved.expandOfflinePanel),
+          });
+          return { matched: Boolean(ok), kind: "local", schemaKey: resolved.schemaKey, targetId: resolved.targetId };
+        }
+        const nav = openHostPluginConfig(
+          resolved.schemaKey,
+          { title: resolved.title, groupLabel: resolved.groupLabel },
+          { onToast: (m, t, d) => this.app?.ui?.toast?.(m, t, d) }
+        );
+        return { matched: true, kind: "host", schemaKey: resolved.schemaKey, ...nav };
+      }
+    }
+    const located = await this.jumpToSettingField(resolved.targetId, {
+      focusId: resolved.focusId || "",
+      expandOfflinePanel: Boolean(resolved.expandOfflinePanel),
+    });
+    return {
+      matched: Boolean(located),
+      kind: "local",
+      schemaKey: resolved.schemaKey,
+      targetId: resolved.targetId || "",
+    };
+  }
+
   async jumpToSettingField(targetId, opts = {}) {
-    if (!targetId || typeof document === "undefined") return;
+    if (!targetId || typeof document === "undefined") return false;
     ensurePhotoAutonomySettingsSection();
     syncPhotoAutonomySettingsControls(store.state);
     this.app?.ui?.openModal?.("modal-settings");
@@ -536,14 +622,19 @@ export class GlobalSearchPalette {
     if (opts.expandOfflinePanel || targetId === "settings-offline-packs-section") {
       const panel = await this.app?.ensureOfflinePacksUi?.();
       if (request !== this._settingJump || owner !== store.target ||
-          !document.getElementById("modal-settings")?.classList.contains("is-open")) return;
+          !document.getElementById("modal-settings")?.classList.contains("is-open")) return false;
       panel?.setExpanded(true);
     }
-    requestAnimationFrame(() => {
-      if (request !== this._settingJump || owner !== store.target) return;
+    const focusTarget = () => {
+      if (request !== this._settingJump || owner !== store.target) return false;
       const target = (opts.focusId && document.getElementById(opts.focusId)) || document.getElementById(targetId);
-      if (!target) return this.app?.ui?.toast?.("未找到该设置，请从设置分类中查看。", "warn");
+      if (!target) {
+        this.app?.ui?.toast?.("未找到该设置，请从设置分类中查看。", "warn");
+        return false;
+      }
+      expandAncestorDetails(target);
       const highlightBox = target.closest?.(".mc-fuse-card, .mc-field, label") || target;
+      expandAncestorDetails(highlightBox);
       const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
       highlightBox.scrollIntoView?.({ behavior: reduced ? "instant" : "smooth", block: "center" });
       if (typeof target.focus === "function" && ["INPUT", "SELECT", "TEXTAREA", "BUTTON"].includes(target.tagName)) {
@@ -554,13 +645,21 @@ export class GlobalSearchPalette {
         }
       }
       document.querySelectorAll(".mc-setting-pulse").forEach((el) => el.classList.remove("mc-setting-pulse"));
-      if (reduced) return;
-      highlightBox.classList.add("mc-setting-pulse");
-      if (this._pulseTimer) clearTimeout(this._pulseTimer);
-      this._pulseTimer = setTimeout(() => {
-        highlightBox.classList.remove("mc-setting-pulse");
-        this._pulseTimer = null;
-      }, 2400);
-    });
+      if (!reduced) {
+        highlightBox.classList.add("mc-setting-pulse");
+        if (this._pulseTimer) clearTimeout(this._pulseTimer);
+        this._pulseTimer = setTimeout(() => {
+          highlightBox.classList.remove("mc-setting-pulse");
+          this._pulseTimer = null;
+        }, 2400);
+      }
+      return true;
+    };
+    if (typeof requestAnimationFrame === "function") {
+      return new Promise((resolve) => {
+        requestAnimationFrame(() => resolve(focusTarget()));
+      });
+    }
+    return focusTarget();
   }
 }

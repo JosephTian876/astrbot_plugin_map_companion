@@ -705,14 +705,18 @@ class UserDeviceSyncService(MapServiceBase):
         """Return immutable configured home base (NEVER overwritten by traveling GPS fixes)."""
         raw_city = str(self.config.get("user_home_city") or "").strip()
         static_city = raw_city or DEFAULT_UNSET_CITY_LABEL
-        static_lat = float(self.config.get("user_home_lat", 31.2304))
-        static_lng = float(self.config.get("user_home_lng", 121.4737))
+        raw_lat = self.config.get("user_home_lat")
+        raw_lng = self.config.get("user_home_lng")
+        static_lat = float(raw_lat) if raw_lat not in (None, "") else 0.0
+        static_lng = float(raw_lng) if raw_lng not in (None, "") else 0.0
+        coords_configured = bool(abs(static_lat) > 1e-6 or abs(static_lng) > 1e-6)
         static_tz = str(self.config.get("user_home_timezone") or "Asia/Shanghai")
-        g_lat, g_lng = wgs84_to_gcj02(static_lat, static_lng)
+        g_lat, g_lng = wgs84_to_gcj02(static_lat, static_lng) if coords_configured else (0.0, 0.0)
         return {
             "city": static_city,
             "display_label": static_city,
             "city_configured": bool(raw_city),
+            "coords_configured": coords_configured,
             "lat": static_lat,
             "lng": static_lng,
             "gcj02_lat": round(g_lat, 6),
@@ -733,10 +737,14 @@ class UserDeviceSyncService(MapServiceBase):
             return "at_home", 0.0
         if not isinstance(home_base, Mapping) or home_base.get("lat") is None or home_base.get("lng") is None:
             return "at_home", 0.0
+        h_lat = float(home_base["lat"])
+        h_lng = float(home_base["lng"])
+        if home_base.get("coords_configured") is False or (abs(h_lat) <= 1e-6 and abs(h_lng) <= 1e-6):
+            return "at_home", 0.0
         dist_km = round(
             haversine_km(
-                float(home_base["lat"]),
-                float(home_base["lng"]),
+                h_lat,
+                h_lng,
                 float(loc["lat"]),
                 float(loc["lng"]),
             ),
@@ -1952,6 +1960,7 @@ class UserDeviceSyncService(MapServiceBase):
             return {
                 **presence_obj,
                 "city_configured": True,
+                "coords_configured": True,
                 "home_base": home_base,
                 "current_presence": presence_obj,
                 "stay_mode": stay_mode,
@@ -1975,6 +1984,7 @@ class UserDeviceSyncService(MapServiceBase):
         return {
             **presence_obj,
             "city_configured": home_base["city_configured"],
+            "coords_configured": home_base["coords_configured"],
             "home_base": home_base,
             "current_presence": presence_obj,
             "stay_mode": "at_home",

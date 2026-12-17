@@ -698,6 +698,12 @@ class PresenceRoutineMixin(MapServiceBase):
             "activity": updated.activity,
         }
 
+    def _load_world_topology_sync(self, world_id: str) -> tuple[list[PlaceNode], list[IndoorSpace]]:
+        return (
+            self.storage.list_places(world_id),
+            self.storage.list_indoor_spaces(world_id),
+        )
+
     # --------------------------------------- Zero-Token Living Routine Engine
     @role_scoped
     async def sync_living_routine(
@@ -748,10 +754,7 @@ class PresenceRoutineMixin(MapServiceBase):
             return {"checked": True, "moved": False, "reason": "sleep_sync_pending"}
         if sleep_info["is_sleeping"]:
             places, indoor_spaces = await asyncio.to_thread(
-                lambda: (
-                    self.storage.list_places(world.world_id),
-                    self.storage.list_indoor_spaces(world.world_id),
-                )
+                self._load_world_topology_sync, world.world_id
             )
             home_place, bedroom = resolve_authoritative_home_bedroom(world, indoor_spaces, places)
             target_place = home_place or current_place
@@ -932,10 +935,7 @@ class PresenceRoutineMixin(MapServiceBase):
             return {"checked": True, "moved": False, "reason": "no_snapshot"}
 
         places, indoor_spaces = await asyncio.to_thread(
-            lambda: (
-                self.storage.list_places(world.world_id),
-                self.storage.list_indoor_spaces(world.world_id),
-            )
+            self._load_world_topology_sync, world.world_id
         )
         structured_signals = extract_structured_life_signals(comp_snap)
         proto_router = self._resolve_routine_prototype_router(rid)

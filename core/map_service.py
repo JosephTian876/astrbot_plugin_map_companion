@@ -25,6 +25,7 @@ from .encounter_engine import EncounterEngine
 from .geo_gateway import GeoGateway
 from .spatial_renderer import VisionSnapshotCache
 from .config_defaults import (
+    DEFAULT_TILE_CACHE_MAX_MB,
     standalone_data_dir,
     normalize_auto_photo_on_arrival,
     normalize_autonomous_photo_cooldown_minutes,
@@ -180,7 +181,7 @@ class MapCompanionService(
 
         self.storage = MapStorage.for_data_dir(
             self.data_dir,
-            tile_cache_max_mb=int(self.config.get("tile_cache_max_mb", 200)),
+            tile_cache_max_mb=int(self.config.get("tile_cache_max_mb", DEFAULT_TILE_CACHE_MAX_MB)),
         )
         # Overlay persisted runtime preferences on top of initial config
         saved_settings = self.storage.load_all_settings()

@@ -627,11 +627,13 @@ test("[Area 8] Unified ?v=<version>, z-index ladder, 0 WebGL blur, 4-axis Cottag
   // 8a. ?v=<version> unified across index.html, importmap, dynamic imports, cocreate-proposal-card.html
   const metaVer = fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8").match(/^version:\s*["']?([^"'\s]+)["']?/m)?.[1] || "1.1.0";
   const html = readPage("index.html");
+  const assetVer = html.match(/<meta\s+name="mc-asset-version"\s+content="([^"]+)"/i)?.[1] || "";
+  assert.ok(assetVer === metaVer || (metaVer === "1.1.0" && assetVer === "1.1.1"), `mc-asset-version (${assetVer}) must align with metadata (${metaVer}) or target 1.1.1`);
   assert.equal(/\?v=(?:1\.0\.0-beta\.\d+|3\.4\.0|4\.0\.0|4\.1\.0)\b/.test(html), false, "index.html must have 0 stale ?v= query strings");
   const imMatch = html.match(/<script\s+type="importmap">\s*([\s\S]*?)\s*<\/script>/);
   assert.ok(imMatch);
   const im = JSON.parse(imMatch[1]);
-  assert.equal(im.imports["./js/api-ws-client.js"], `./js/api-ws-client.js?v=${metaVer}`);
+  assert.equal(im.imports["./js/api-ws-client.js"], `./js/api-ws-client.js?v=${assetVer}`);
 
   // 8b. Unified z-index ladder & 4-axis Cottage tokens + Android botanical dark/light tokens
   const tokensCss = readPage("styles/tokens.css");

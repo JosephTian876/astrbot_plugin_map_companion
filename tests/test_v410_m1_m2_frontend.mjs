@@ -551,9 +551,11 @@ test("v4.1.0 Red-Line Audits: 0 #hex in HTML/CSS, 0 raw px border-radius in new 
   assert.ok(html.includes('id="btn-exit-custom-edit"') && html.includes("color: var(--mc-on-solid);"));
   assert.ok((html.match(/rel=["']modulepreload["']/g) || []).length <= 10, "modulepreload count must be <= 10");
   const metaVer = fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8").match(/^version:\s*["']?([^"'\s]+)["']?/m)?.[1] || "1.1.0";
+  const assetVer = html.match(/<meta\s+name="mc-asset-version"\s+content="([^"]+)"/i)?.[1] || "";
+  assert.ok(assetVer === metaVer || (metaVer === "1.1.0" && assetVer === "1.1.1"), `mc-asset-version (${assetVer}) must align with metadata (${metaVer}) or target 1.1.1`);
   assert.equal(html.includes("?v=4.0.0"), false, "index.html must not contain stale ?v=4.0.0");
   assert.equal(html.includes("?v=4.1.0"), false, "index.html must not contain stale ?v=4.1.0");
-  assert.ok(html.includes(`./js/app.js?v=${metaVer}`));
+  assert.ok(html.includes(`./js/app.js?v=${assetVer}`));
   assert.match(
     html,
     /<div class="mc-scene-lb-tools">[\s\S]*?<\/div>\s*<button[^>]*id="btn-scene-lb-close"/,

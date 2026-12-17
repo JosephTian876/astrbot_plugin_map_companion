@@ -396,6 +396,13 @@ export async function executeMapDeepLink(target, { app, store, apiClient } = {})
     result.memoryOpened = Boolean(matchedMem);
     result.applied = true;
   }
+  if (target.configPath) {
+    const gs = typeof app?.ensureGlobalSearch === "function" ? await app.ensureGlobalSearch() : app?.globalSearch;
+    const cfg = await gs?.jumpToConfigPath?.(target.configPath);
+    result.configPath = target.configPath;
+    result.configPathFocused = Boolean(cfg?.matched);
+    if (cfg?.matched) result.applied = true;
+  }
   return result;
 }
 
@@ -410,7 +417,7 @@ export class EcosystemBridgeController {
 
   _dispatchDeepLinkDedup(deepLink) {
     if (!deepLink || !deepLink.hasTarget) return Promise.resolve({ applied: false });
-    const sig = `${deepLink.worldId || ""}|${deepLink.placeId || ""}|${deepLink.placeName || ""}|${deepLink.roomId || ""}|${deepLink.memoryId || ""}|${deepLink.view || ""}`;
+    const sig = `${deepLink.worldId || ""}|${deepLink.placeId || ""}|${deepLink.placeName || ""}|${deepLink.roomId || ""}|${deepLink.memoryId || ""}|${deepLink.view || ""}|${deepLink.configPath || ""}`;
     const now = Date.now();
     if (sig && sig === this._lastDeepLinkSig && (now - this._lastDeepLinkAt) < 800) {
       return Promise.resolve({ applied: false, deduplicated: true });

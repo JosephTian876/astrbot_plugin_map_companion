@@ -614,7 +614,9 @@ export function consumePendingMapIntent(options = {}) {
 }
 
 function parseKvParams(raw) {
-  const cleaned = String(raw || "").trim().replace(/^[#?]+/, "");
+  let cleaned = String(raw || "").trim().replace(/^[#?]+/, "");
+  const qIdx = cleaned.indexOf("?");
+  if (qIdx >= 0) cleaned = cleaned.slice(qIdx + 1);
   return cleaned && cleaned.includes("=") ? new URLSearchParams(cleaned) : new URLSearchParams();
 }
 
@@ -647,6 +649,7 @@ export function parseMapDeepLink({ hash = "", search = "", messageData = null, q
   const placeName = pick("place_name", "geo_place_name");
   const roomId = pick("room", "room_id");
   const memoryId = pick("memory", "memory_id");
+  const configPath = pick("config_path", "configPath", "setting");
   const rawView = pick("view").toLowerCase();
   const view = ["map", "indoor", "scene"].includes(rawView) ? rawView : "";
   return {
@@ -655,8 +658,9 @@ export function parseMapDeepLink({ hash = "", search = "", messageData = null, q
     ...(placeName ? { placeName } : {}),
     roomId,
     memoryId,
+    ...(configPath ? { configPath } : {}),
     ...(view ? { view } : {}),
-    hasTarget: Boolean(worldId || placeId || placeName || roomId || memoryId || view),
+    hasTarget: Boolean(worldId || placeId || placeName || roomId || memoryId || configPath || view),
   };
 }
 
@@ -669,6 +673,7 @@ export function parseDeepLinkObject(obj) {
   const placeName = String(obj.place_name || obj.placeName || obj.geo_place_name || "").trim();
   const roomId = String(obj.room_id || obj.roomId || obj.room || "").trim();
   const memoryId = String(obj.memory_id || obj.memoryId || obj.memory || "").trim();
+  const configPath = String(obj.config_path || obj.configPath || obj.setting || "").trim();
   const rawView = String(obj.view || "").trim().toLowerCase();
   const view = ["map", "indoor", "scene"].includes(rawView) ? rawView : "";
   return {
@@ -677,8 +682,9 @@ export function parseDeepLinkObject(obj) {
     ...(placeName ? { placeName } : {}),
     roomId,
     memoryId,
+    ...(configPath ? { configPath } : {}),
     ...(view ? { view } : {}),
-    hasTarget: Boolean(worldId || placeId || placeName || roomId || memoryId || view),
+    hasTarget: Boolean(worldId || placeId || placeName || roomId || memoryId || configPath || view),
   };
 }
 

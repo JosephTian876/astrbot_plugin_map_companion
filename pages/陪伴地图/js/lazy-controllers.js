@@ -298,6 +298,8 @@ export function attachLazyControllers(app) {
     bindEvents: () => {},
     open: (...a) => app.ensureGlobalSearch().then((c) => c.open?.(...a)),
     close: () => loaded.globalSearch?.close?.(),
+    jumpToSettingField: (...a) => app.ensureGlobalSearch().then((c) => c.jumpToSettingField?.(...a)),
+    jumpToConfigPath: (...a) => app.ensureGlobalSearch().then((c) => c.jumpToConfigPath?.(...a)),
   };
 
   app.ensureOfflinePacksUi = () =>

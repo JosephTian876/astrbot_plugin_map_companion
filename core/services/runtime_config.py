@@ -16,6 +16,10 @@ from .. import diagnostics
 from .. import proxy_config
 from ..fog_of_war import normalize_world_familiarity
 from ..config_defaults import (
+    DEFAULT_TILE_CACHE_MAX_MB,
+    DEFAULT_UI_THEME,
+    DEFAULT_USER_HOME_LAT,
+    DEFAULT_USER_HOME_LNG,
     VALID_AUTONOMOUS_PHOTO_SHARE_MODES,
     normalize_auto_photo_on_arrival,
     normalize_autonomous_photo_cooldown_minutes,
@@ -70,7 +74,7 @@ class RuntimeConfigService(StateSnapshotMixin):
 
     def _resolve_effective_ui_theme(self) -> tuple[str, str]:
         """Resolve UI theme inheriting Cottage's active theme when ``auto_follow_cottage`` is active."""
-        configured = normalize_ui_theme(self.config.get("ui_theme", "dawn"), default="dawn")
+        configured = normalize_ui_theme(self.config.get("ui_theme", DEFAULT_UI_THEME), default=DEFAULT_UI_THEME)
         cottage_theme = ""
         try:
             snap = self._get_companion_snapshot_safe()
@@ -124,7 +128,7 @@ class RuntimeConfigService(StateSnapshotMixin):
             "commute_realism_level": int(self.config.get("commute_realism_level", 1)),
             "world_familiarity": normalize_world_familiarity(self.config.get("world_familiarity", "mostly_known")),
             "ui_theme": raw_theme,
-            "ui_theme_configured": normalize_ui_theme(self.config.get("ui_theme", "dawn"), default="dawn"),
+            "ui_theme_configured": normalize_ui_theme(self.config.get("ui_theme", DEFAULT_UI_THEME), default=DEFAULT_UI_THEME),
             "cottage_ui_theme": cottage_theme,
             "companion_dashboard_url": "" if is_group else str(self.config.get("companion_dashboard_url") or "").strip(),
             "user_home_city": "" if is_group else str(self.config.get("user_home_city") or ""),
@@ -133,8 +137,8 @@ class RuntimeConfigService(StateSnapshotMixin):
                 if is_group
                 else (str(self.config.get("user_home_city") or "").strip() or DEFAULT_UNSET_CITY_LABEL)
             ),
-            "user_home_lat": None if is_group else float(self.config.get("user_home_lat", 31.2304)),
-            "user_home_lng": None if is_group else float(self.config.get("user_home_lng", 121.4737)),
+            "user_home_lat": None if is_group else float(self.config.get("user_home_lat", DEFAULT_USER_HOME_LAT) or 0.0),
+            "user_home_lng": None if is_group else float(self.config.get("user_home_lng", DEFAULT_USER_HOME_LNG) or 0.0),
             "user_home_timezone": "" if is_group else str(self.config.get("user_home_timezone", "Asia/Shanghai")),
             "role_timezone_mode": self._effective_timezone_mode(),
             "proxy_configured": bool(configured_proxy) and not is_group,
@@ -175,7 +179,7 @@ class RuntimeConfigService(StateSnapshotMixin):
             "tianditu_configured": bool(str(self.config.get("tianditu_token", "")).strip()),
             "google_3d_configured": bool(str(self.config.get("google_3d_api_key", "")).strip()),
             "google_3d_monthly_cap": int(self.config.get("google_3d_monthly_cap", 800)),
-            "tile_cache_max_mb": int(self.config.get("tile_cache_max_mb", 200)),
+            "tile_cache_max_mb": int(self.config.get("tile_cache_max_mb", DEFAULT_TILE_CACHE_MAX_MB)),
             "lite_performance_mode": bool(self.config.get("lite_performance_mode", False)),
             "scene_auto_generate": bool(
                 self.config.get("scene_auto_generate", self.config.get("auto_generate_scene_art", False))

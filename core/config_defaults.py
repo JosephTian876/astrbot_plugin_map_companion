@@ -57,6 +57,12 @@ DEFAULT_STANDALONE_PORT: int = 18768
 LEGACY_STANDALONE_PORT: int = 18765
 STANDALONE_PORT_CONFIG_KEYS: tuple[str, ...] = ("standalone_port", "web_port")
 
+# Single-source-of-truth defaults shared across schema, runtime_config, storage and geo_gateway.
+DEFAULT_TILE_CACHE_MAX_MB: int = 512
+DEFAULT_UI_THEME: str = "auto_follow_cottage"
+DEFAULT_USER_HOME_LAT: float = 0.0
+DEFAULT_USER_HOME_LNG: float = 0.0
+
 
 def resolve_standalone_port(config: Any = None, *, default: int = DEFAULT_STANDALONE_PORT) -> int:
     """Resolve the effective standalone listen port from a config mapping.

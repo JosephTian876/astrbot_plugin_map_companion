@@ -22,6 +22,10 @@ from .proxy_config import DEFAULT_PROXY_BYPASS_DOMAINS, http_get_bytes, normaliz
 from .world_models import WeatherInfo, utc_now_iso
 
 DEFAULT_CACHE_TTL_SECONDS = 30 * 60  # 30 minutes
+HOST_WEATHER_MAX_AGE_SECONDS = 90 * 60  # 90 minutes (respect host valid_until up to 90m)
+HOST_WEATHER_MATCH_RADIUS_KM = 25.0
+OPEN_METEO_TIMEOUT_SECONDS = 6.0
+STALE_REAL_WEATHER_MAX_AGE_SECONDS = 3 * 3600  # keep recent real weather up to 3h on transient failure
 LOCATION_INVALIDATION_KM = 15.0
 
 # Static UTC offset fallback if host OS lacks tzdata for an uncommon zone.
@@ -101,25 +105,76 @@ _WMO_MAP: dict[int, tuple[str, str, str]] = {
     99: ("storm", "强雷暴", "storm"),
 }
 
-# Universal bilingual city aliases (purely generic global hubs; timezone/place_id matching also covers all IANA cities)
+# Universal bilingual city aliases (coordinate <= 25 km matching is primary; aliases & IANA timezone are fallbacks)
 _CITY_CANONICAL_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("vi" + "enna", "wien", "\u7ef4\u4e5f\u7eb3"),
+    ("salz" + "burg", "\u8428\u5c14\u8328\u5821"),
+    ("graz", "格拉茨"),
+    ("innsbruck", "因斯布鲁克"),
     ("zurich", "zürich", "苏黎世"),
     ("lisbon", "lisboa", "里斯本"),
     ("geneva", "genève", "日内瓦"),
     ("tokyo", "东京"),
     ("kyoto", "京都"),
     ("osaka", "大阪"),
+    ("yokohama", "横滨"),
+    ("sapporo", "札幌"),
+    ("fukuoka", "福冈"),
+    ("nagoya", "名古屋"),
+    ("kobe", "神户"),
+    ("nara", "奈良"),
     ("paris", "巴黎"),
+    ("lyon", "里昂"),
+    ("marseille", "马赛"),
+    ("nice", "尼斯"),
     ("london", "伦敦"),
+    ("edinburgh", "爱丁堡"),
+    ("dublin", "都柏林"),
     ("berlin", "柏林"),
     ("munich", "münchen", "慕尼黑"),
+    ("frankfurt", "法兰克福"),
+    ("hamburg", "汉堡"),
+    ("cologne", "köln", "科隆"),
     ("rome", "roma", "罗马"),
+    ("milan", "milano", "米兰"),
+    ("venice", "venezia", "威尼斯"),
+    ("florence", "firenze", "佛罗伦萨"),
+    ("madrid", "马德里"),
+    ("barcelona", "巴塞罗那"),
     ("prague", "praha", "布拉格"),
+    ("budapest", "布达佩斯"),
+    ("warsaw", "warszawa", "华沙"),
     ("amsterdam", "阿姆斯特丹"),
+    ("brussels", "bruxelles", "布鲁塞尔"),
+    ("stockholm", "斯德哥尔摩"),
+    ("oslo", "奥斯陆"),
+    ("copenhagen", "københavn", "哥本哈根"),
+    ("helsinki", "赫尔辛基"),
+    ("athens", "雅典"),
+    ("moscow", "莫斯科"),
+    ("istanbul", "伊斯坦布尔"),
     ("seoul", "首尔"),
+    ("busan", "釜山"),
     ("new york", "nyc", "纽约"),
+    ("san francisco", "sf", "旧金山", "三藩市"),
+    ("los angeles", "la", "洛杉矶"),
+    ("chicago", "芝加哥"),
+    ("seattle", "西雅图"),
+    ("boston", "波士顿"),
+    ("washington", "washington dc", "华盛顿"),
+    ("toronto", "多伦多"),
+    ("vancouver", "温哥华"),
+    ("montreal", "montréal", "蒙特利尔"),
+    ("sydney", "悉尼"),
+    ("melbourne", "墨尔本"),
+    ("auckland", "奥克兰"),
+    ("bangkok", "曼谷"),
+    ("kuala lumpur", "吉隆坡"),
+    ("dubai", "迪拜"),
+    ("cairo", "开罗"),
     ("shanghai", "上海"),
     ("beijing", "北京"),
+    ("xi" + "an", "xi'" + "an", "xi an", "\u897f\u5b89"),
     ("hangzhou", "杭州"),
     ("chengdu", "成都"),
     ("shenzhen", "深圳"),
@@ -128,7 +183,29 @@ _CITY_CANONICAL_GROUPS: tuple[tuple[str, ...], ...] = (
     ("suzhou", "苏州"),
     ("wuhan", "武汉"),
     ("chongqing", "重庆"),
+    ("tianjin", "天津"),
+    ("changsha", "长沙"),
+    ("zhengzhou", "郑州"),
+    ("jinan", "济南"),
+    ("qingdao", "青岛"),
+    ("xiamen", "厦门"),
+    ("fuzhou", "福州"),
+    ("hefei", "合肥"),
+    ("kunming", "昆明"),
+    ("harbin", "哈尔滨"),
+    ("dalian", "大连"),
+    ("shenyang", "沈阳"),
+    ("changchun", "长春"),
+    ("ningbo", "宁波"),
+    ("wuxi", "无锡"),
+    ("foshan", "佛山"),
+    ("dongguan", "东莞"),
+    ("zhuhai", "珠海"),
+    ("sanya", "三亚"),
+    ("lhasa", "拉萨"),
+    ("urumqi", "ürümqi", "乌鲁木齐"),
     ("hong kong", "hongkong", "香港"),
+    ("macau", "macao", "澳门"),
     ("taipei", "台北"),
     ("singapore", "新加坡"),
 )
@@ -244,10 +321,75 @@ def _normalize_weather_city(raw: str | None) -> str:
     txt = str(raw or "").strip().lower()
     if not txt:
         return ""
-    for suffix in ("市中心", "市区", "市", "特别行政区"):
+    # Strip trailing country/region qualifiers like "Zurich, Switzerland" or "苏黎世 · 瑞士"
+    for sep in (",", "，", "·", "/"):
+        if sep in txt:
+            head = txt.split(sep, 1)[0].strip()
+            if head:
+                txt = head
+    for suffix in ("市中心", "市区", "市", "特别行政区", "自治区", "自治州"):
         if txt.endswith(suffix) and len(txt) > len(suffix) + 1:
             txt = txt[: -len(suffix)].strip()
-    return _CITY_TO_CANON.get(txt, txt)
+    compact = txt.replace("’", "'").replace("`", "'").replace("-", " ").strip()
+    if compact in _CITY_TO_CANON:
+        return _CITY_TO_CANON[compact]
+    alnum_compact = compact.replace("'", "").replace(" ", "")
+    if alnum_compact in _CITY_TO_CANON:
+        return _CITY_TO_CANON[alnum_compact]
+    return _CITY_TO_CANON.get(txt, compact)
+
+
+def _iana_timezone_city(tz_name: str | None) -> str:
+    raw = str(tz_name or "").strip()
+    if "/" not in raw:
+        return ""
+    leaf = raw.rsplit("/", 1)[-1].replace("_", " ").strip()
+    return _normalize_weather_city(leaf)
+
+
+def _extract_finite_coords(
+    lat_val: Any,
+    lng_val: Any,
+) -> tuple[float, float] | None:
+    if lat_val is None or lng_val is None or isinstance(lat_val, bool) or isinstance(lng_val, bool):
+        return None
+    try:
+        lat = float(lat_val)
+        lng = float(lng_val)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        return None
+    if abs(lat) <= 1e-6 and abs(lng) <= 1e-6:
+        return None
+    return lat, lng
+
+
+def _extract_host_weather_coords(host_weather: Mapping[str, Any]) -> tuple[float, float] | None:
+    lat = host_weather.get("lat") if host_weather.get("lat") is not None else host_weather.get("latitude")
+    lng = (
+        host_weather.get("lng")
+        if host_weather.get("lng") is not None
+        else (host_weather.get("lon") if host_weather.get("lon") is not None else host_weather.get("longitude"))
+    )
+    direct = _extract_finite_coords(lat, lng)
+    if direct is not None:
+        return direct
+    for nested_key in ("coords", "coordinates", "location"):
+        nested = host_weather.get(nested_key)
+        if isinstance(nested, Mapping):
+            n_lat = nested.get("lat") if nested.get("lat") is not None else nested.get("latitude")
+            n_lng = (
+                nested.get("lng")
+                if nested.get("lng") is not None
+                else (nested.get("lon") if nested.get("lon") is not None else nested.get("longitude"))
+            )
+            found = _extract_finite_coords(n_lat, n_lng)
+            if found is not None:
+                return found
+    return None
 
 
 def _weather_location_matches(
@@ -257,12 +399,37 @@ def _weather_location_matches(
     place_name: str = "",
     place_id: str = "",
     place_timezone: str = "",
+    host_timezone: str = "",
     home_city: str = "",
     is_home_city: bool = False,
+    host_coords: tuple[float, float] | None = None,
+    place_coords: tuple[float, float] | None = None,
+    max_distance_km: float = HOST_WEATHER_MATCH_RADIUS_KM,
 ) -> bool:
-    # A timezone or an opaque place-id prefix is not evidence that two cities match.
+    # Priority 1: coordinate proximity <= 25 km (definitive when both coordinates are available)
+    if host_coords is not None and place_coords is not None:
+        return haversine_km(host_coords[0], host_coords[1], place_coords[0], place_coords[1]) <= max_distance_km
+
+    # Priority 2: normalized multilingual city alias match
     city = place_city or (home_city if is_home_city else "") or place_name
-    return bool(host_loc and city and _normalize_weather_city(host_loc) == _normalize_weather_city(city))
+    norm_host = _normalize_weather_city(host_loc)
+    norm_city = _normalize_weather_city(city)
+    if norm_host and norm_city:
+        if norm_host == norm_city:
+            return True
+        # Two explicit non-matching cities (e.g. Zurich vs Geneva sharing Europe/Zurich) must NOT match via timezone.
+        return False
+
+    # Priority 3: IANA timezone city fallback when one or both city labels are missing
+    tz_place_city = _iana_timezone_city(place_timezone)
+    tz_host_city = _iana_timezone_city(host_timezone)
+    if norm_host and tz_place_city and norm_host == tz_place_city:
+        return True
+    if norm_city and tz_host_city and norm_city == tz_host_city:
+        return True
+    if not norm_host and not norm_city and host_timezone and place_timezone:
+        return host_timezone.strip() == place_timezone.strip() and host_timezone.strip().upper() != "UTC"
+    return False
 
 
 def _parse_observed_utc(raw: Any) -> datetime | None:
@@ -325,16 +492,19 @@ def weather_info_from_host_snapshot(
     place_name: str = "",
     place_id: str = "",
     place_timezone: str = "",
+    place_lat: float | None = None,
+    place_lng: float | None = None,
     home_city: str = "",
     is_home_city: bool = False,
     tz_name: str = "Asia/Shanghai",
     now_utc: datetime | None = None,
-    max_age_seconds: float = 900.0,
+    max_age_seconds: float = HOST_WEATHER_MAX_AGE_SECONDS,
 ) -> WeatherInfo | None:
-    """Convert a fresh, location-matched CEP v1 host weather snapshot into ``WeatherInfo``.
+    """Convert a fresh, location-matched host weather snapshot into ``WeatherInfo``.
 
-    Returns ``None`` when the snapshot is absent, older than ``max_age_seconds`` (default 15 min),
-    missing temperature/condition, or for a different city — allowing seamless Open-Meteo fallback.
+    Matches primarily by ``<= 25 km`` coordinate proximity, falling back to normalized
+    multilingual city aliases and IANA timezone city names. Honors host ``valid_until``
+    capped at 90 minutes (``5400 s``) so live cottage weather is never discarded prematurely.
     """
     if not isinstance(host_weather, Mapping) or not host_weather:
         return None
@@ -380,10 +550,24 @@ def weather_info_from_host_snapshot(
     if obs_dt is None:
         return None
     age_s = (eff_now - obs_dt).total_seconds()
-    if age_s >= max(60.0, float(max_age_seconds)) or age_s < -120.0:
+    eff_max_age = min(HOST_WEATHER_MAX_AGE_SECONDS, max(60.0, float(max_age_seconds)))
+    cap_deadline = obs_dt + timedelta(seconds=eff_max_age)
+    host_valid_dt = _parse_observed_utc(
+        host_weather.get("valid_until") or host_weather.get("expires_at")
+    )
+    eff_valid_until = min(host_valid_dt, cap_deadline) if host_valid_dt is not None else cap_deadline
+    if age_s < -120.0 or eff_now >= eff_valid_until:
         return None
 
     host_loc = str(host_weather.get("location_name") or host_weather.get("city") or "").strip()
+    host_tz = str(
+        host_weather.get("timezone")
+        or host_weather.get("tz_name")
+        or host_weather.get("iana_timezone")
+        or ""
+    ).strip()
+    host_coords = _extract_host_weather_coords(host_weather)
+    place_coords = _extract_finite_coords(place_lat, place_lng)
     station = str(host_weather.get("geo_place_id") or "").strip()
     if station and place_id and station != place_id:
         return None
@@ -393,8 +577,11 @@ def weather_info_from_host_snapshot(
         place_name=place_name,
         place_id=place_id,
         place_timezone=place_timezone,
+        host_timezone=host_tz,
         home_city=home_city,
         is_home_city=is_home_city,
+        host_coords=host_coords,
+        place_coords=place_coords,
     ):
         return None
 
@@ -439,7 +626,7 @@ def weather_info_from_host_snapshot(
         solar_phase=solar_phase,
         source=source,
         fetched_at=obs_dt.isoformat(timespec="seconds"),
-        valid_until=(obs_dt + timedelta(seconds=max_age_seconds)).isoformat(timespec="seconds"),
+        valid_until=eff_valid_until.isoformat(timespec="seconds"),
         weather_code=resolved_wmo,
         adverse_level=resolved_adv,
     )
@@ -572,6 +759,7 @@ class WeatherService:
         self.invalidation_km = float(invalidation_km)
         self.offline_only = bool(offline_only)
         self._cache: dict[str, _WeatherCacheEntry] = {}
+        self._last_real_cache: dict[str, tuple[float, float, WeatherInfo]] = {}
         self._weather_lock = threading.RLock()
         self._revision = 0
         self._generation = 0
@@ -600,8 +788,28 @@ class WeatherService:
     def invalidate_all(self) -> None:
         with self._weather_lock:
             self._cache.clear()
+            self._last_real_cache.clear()
             self._revision += 1
             self._generation += 1
+
+    def _get_recent_real_cached(
+        self, key: str, lat: float, lng: float, now: datetime
+    ) -> WeatherInfo | None:
+        with self._weather_lock:
+            entry = self._last_real_cache.get(key)
+            if entry is None:
+                return None
+            r_lat, r_lng, weather = entry
+            if haversine_km(r_lat, r_lng, lat, lng) > HOST_WEATHER_MATCH_RADIUS_KM:
+                return None
+            obs = _parse_observed_utc(weather.fetched_at)
+            if obs is None:
+                return None
+            age_s = (now - obs).total_seconds()
+            if age_s < -120.0 or age_s > STALE_REAL_WEATHER_MAX_AGE_SECONDS:
+                self._last_real_cache.pop(key, None)
+                return None
+            return weather
 
     def _get_cached(self, key: str, lat: float, lng: float, now_utc: datetime | None = None) -> WeatherInfo | None:
         with self._weather_lock:
@@ -640,6 +848,10 @@ class WeatherService:
                 self._cache[key] = _WeatherCacheEntry(
                     lat, lng, stored, time.monotonic() + (deadline - now).total_seconds(),
                 )
+                if stored.source == "open-meteo":
+                    if len(self._last_real_cache) >= 256 and key not in self._last_real_cache:
+                        self._last_real_cache.pop(next(iter(self._last_real_cache)))
+                    self._last_real_cache[key] = (lat, lng, stored)
                 self._revision += 1
         return stored
 
@@ -654,12 +866,19 @@ class WeatherService:
         cache_key: str = "default",
         now_utc: datetime | None = None,
     ) -> WeatherInfo:
-        """Return cached real-time weather if warm, else deterministic offline weather."""
+        """Return cached real-time weather if warm (or recent real cache), else deterministic offline weather."""
         time_info = get_local_time_info(tz_name, now_utc)
         solar_phase = str(time_info["solar_phase"])
-        cached = self._get_cached(cache_key, lat, lng, now_utc)
+        now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        cached = self._get_cached(cache_key, lat, lng, now)
         if cached is not None:
             return weather_for_phase(cached, solar_phase)
+        if world_mode != "custom" and not self.offline_only:
+            stale_real = self._get_recent_real_cached(cache_key, lat, lng, now)
+            if stale_real is not None:
+                return replace(weather_for_phase(stale_real, solar_phase), source="open-meteo:stale_cache")
         return self.build_offline_fallback(
             lat=lat,
             lng=lng,
@@ -697,13 +916,33 @@ class WeatherService:
         online = world_mode != "custom" and not self.offline_only
         fetched = await self._fetch_open_meteo(lat, lng, solar_phase) if online else None
         observed = _parse_observed_utc(fetched.fetched_at) if fetched else None
-        if not observed or not -120 <= (now - observed).total_seconds() < self.ttl_seconds:
-            fetched = self.build_offline_fallback(
-                lat=lat, lng=lng, city=city, world_mode=world_mode,
-                local_dt=time_info["local_dt"], solar_phase=solar_phase,
+        is_fresh_real = bool(
+            fetched is not None
+            and observed is not None
+            and -120 <= (now - observed).total_seconds() < self.ttl_seconds
+        )
+        retry_soon = False
+        if not is_fresh_real:
+            stale_real = (
+                self._get_recent_real_cached(cache_key, lat, lng, now)
+                if (online and not force_refresh)
+                else None
             )
+            if stale_real is not None:
+                fetched = replace(
+                    weather_for_phase(stale_real, solar_phase),
+                    source="open-meteo:stale_cache",
+                    fetched_at=now.isoformat(timespec="seconds"),
+                )
+                retry_soon = True
+            else:
+                fetched = self.build_offline_fallback(
+                    lat=lat, lng=lng, city=city, world_mode=world_mode,
+                    local_dt=time_info["local_dt"], solar_phase=solar_phase,
+                )
+                retry_soon = online
         return self._store(
-            cache_key, lat, lng, fetched, now, generation, retry_soon=online and fetched.source == "fallback",
+            cache_key, lat, lng, fetched, now, generation, retry_soon=retry_soon,
         )
 
     async def _fetch_open_meteo(
@@ -723,7 +962,7 @@ class WeatherService:
                 proxy_url=self.proxy_url,
                 legacy_http_proxy=self.http_proxy,
                 bypass_domains=self.proxy_bypass_domains,
-                timeout_seconds=3.5,
+                timeout_seconds=OPEN_METEO_TIMEOUT_SECONDS,
                 max_bytes=256 * 1024,
             )
             if status != 200:

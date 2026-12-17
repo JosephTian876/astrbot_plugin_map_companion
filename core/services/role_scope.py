@@ -19,6 +19,7 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import hashlib
 import inspect
@@ -139,8 +140,12 @@ def role_scoped(func: F) -> F:
 
         @functools.wraps(func)
         async def _async_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-            user_id, role_key = _scope_args(self, args, kwargs)
-            with bind_scope(user_id, role_key):
+            user_id, role_id = _extract_ids(sig, (self, *args), kwargs)
+            if role_id in (None, ""):
+                role_key = None
+            else:
+                role_key = await asyncio.to_thread(self.scope_role_key, role_id)
+            with bind_scope(None if user_id in (None, "") else user_id, role_key):
                 return await func(self, *args, **kwargs)
 
         return _async_wrapper  # type: ignore[return-value]

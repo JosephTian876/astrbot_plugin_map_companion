@@ -134,9 +134,33 @@ class SceneSightMixin(MapServiceBase):
                 space = self._resolve_indoor_for_place(world.world_id, place)
                 if room_id and (space is None or not space.find_room(room_id)):
                     raise ValueError("所选房间与地点不匹配。")
-                return rid, world, presence, place, places, edges, space
+                pending_proposals_count = (
+                    len(self.storage.list_indoor_proposals(space_id=space.space_id, status="pending"))
+                    if (space is not None and not is_group)
+                    else 0
+                )
+                pins = self.storage.list_photo_pins(world.world_id, role_id=rid, include_private=not is_group, limit=6)
+                memories = self.storage.list_place_memories(
+                    world.world_id,
+                    place_id=place.place_id,
+                    include_private=not is_group,
+                    limit=6,
+                    role_id=rid,
+                )
+                return rid, world, presence, place, places, edges, space, pending_proposals_count, pins, memories
 
-        rid, world, presence, target_place, all_places, edges, space = await asyncio.to_thread(resolve)
+        (
+            rid,
+            world,
+            presence,
+            target_place,
+            all_places,
+            edges,
+            space,
+            pending_proposals_count,
+            pins,
+            memories,
+        ) = await asyncio.to_thread(resolve)
         snap = await self._build_snapshot_async(
             world=world, presence=presence, place=target_place, scope_kind=eff_scope, observe_only=True,
         )
@@ -179,7 +203,7 @@ class SceneSightMixin(MapServiceBase):
                     if isinstance(it, Mapping)
                 ],
                 "all_rooms": [{"room_id": r.room_id, "name": r.name, "floor_id": r.floor_id} for r in space.rooms],
-                "pending_proposals": len(self.storage.list_indoor_proposals(space_id=space.space_id, status="pending")),
+                "pending_proposals": pending_proposals_count,
             }
 
         nearby_list = []
@@ -201,15 +225,6 @@ class SceneSightMixin(MapServiceBase):
             )
             if len(nearby_list) >= 8:
                 break
-
-        pins = self.storage.list_photo_pins(world.world_id, role_id=rid, include_private=not is_group, limit=6)
-        memories = self.storage.list_place_memories(
-            world.world_id,
-            place_id=target_place.place_id,
-            include_private=not is_group,
-            limit=6,
-            role_id=rid,
-        )
 
         sight: dict[str, Any] = {
             "scope": eff_scope,
@@ -287,7 +302,9 @@ class SceneSightMixin(MapServiceBase):
         eff_scope = "group" if str(scope or "").strip().lower() == "group" else "private"
         is_group = eff_scope == "group"
         eff_mode = str(mode or "nearby").strip().lower()
-        rid, world, presence, current_place = self.resolve_active_context(role_id=role_id)
+        rid, world, presence, current_place = await asyncio.to_thread(
+            self.resolve_active_context, role_id=role_id
+        )
         snap = await self._build_snapshot_async(
             world=world, presence=presence, place=current_place, scope_kind=eff_scope
         )
@@ -309,7 +326,14 @@ class SceneSightMixin(MapServiceBase):
             return out
 
         if eff_mode == "route":
-            places = self._visible_places(world.world_id, is_group=is_group)
+            def _load_route_snapshot_sync():
+                with self.storage._lock:
+                    return (
+                        self._visible_places(world.world_id, is_group=is_group),
+                        self.storage.list_edges(world.world_id),
+                    )
+
+            places, edges = await asyncio.to_thread(_load_route_snapshot_sync)
             q_low = str(query or "").strip().lower()
             dest = None
             if q_low:
@@ -318,7 +342,6 @@ class SceneSightMixin(MapServiceBase):
                 )
             if dest is not None and dest.place_id != current_place.place_id:
                 dist = round(haversine_km(current_place.lat, current_place.lng, dest.lat, dest.lng), 2)
-                edges = self.storage.list_edges(world.world_id)
                 direct = next(
                     (
                         e
@@ -356,7 +379,7 @@ class SceneSightMixin(MapServiceBase):
                         "duration_min": e.duration_min,
                         "label": e.label,
                     }
-                    for e in self.storage.list_edges(world.world_id)[:10]
+                    for e in edges[:10]
                 ],
             }
 
@@ -371,8 +394,13 @@ class SceneSightMixin(MapServiceBase):
             return {"mode": "memories", "place": current_place.name, "memories": mems.get("memories") or []}
 
         if eff_mode == "album":
-            album = {} if is_group else self.list_album(world_id=world.world_id, role_id=rid, limit=8)
-            pins = self.storage.list_photo_pins(world.world_id, role_id=rid, include_private=not is_group, limit=8)
+            def _load_album_snapshot_sync():
+                with self.storage._lock:
+                    alb = {} if is_group else self.list_album(world_id=world.world_id, role_id=rid, limit=8)
+                    pin_rows = self.storage.list_photo_pins(world.world_id, role_id=rid, include_private=not is_group, limit=8)
+                    return alb, pin_rows
+
+            album, pins = await asyncio.to_thread(_load_album_snapshot_sync)
             return {
                 "mode": "album",
                 "album_entries": [
@@ -391,7 +419,7 @@ class SceneSightMixin(MapServiceBase):
             }
 
         # Default: nearby landmarks + optional query search
-        places = self._visible_places(world.world_id, is_group=is_group)
+        places = await asyncio.to_thread(self._visible_places, world.world_id, is_group=is_group)
         discovered_ids = resolve_discovered_place_ids(
             places, existing_ids=world.discovered_place_ids, current_place_id=current_place.place_id
         )
