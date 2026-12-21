@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -105,7 +106,7 @@ test("Item #11 & #18: 2 Generic Prompt Modes, UC Negative Prompt, Inline LLM Sel
   assert.equal(payloadCustom.llm_provider_id, "provider_prompt_1");
   assert.equal(payloadCustom.refine_prompt_with_llm, false);
 
-  const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_DIR);
   for (const id of [
     "scene-custom-art-warning-banner",
     "scene-custom-prompt-mode-seg",
@@ -136,7 +137,7 @@ test("Item #12 & #19: Model Settings Panel, Provider Options & Live City Autocom
   assert.equal(inferTimezoneFromCoords(51.5074, -0.1278, "伦敦"), "Europe/London");
   assert.ok(QUICK_CITY_PRESETS.length >= 15);
 
-  const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_DIR);
   for (const id of [
     "settings-model-config-section",
     "settings-llm-scene-prompt",
@@ -186,7 +187,7 @@ test("Item #13 & #19: Chinese Built-In Skill, Ctrl+K 'skill' Search, Welcome Car
 
   // Zero stale "6 套模板" copy drift across active UI/controller files
   const wsJs = fs.readFileSync(path.join(JS_DIR, "world-studio-controller.js"), "utf8");
-  const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_DIR);
   assert.ok(!wsJs.includes("6 套"), "world-studio-controller.js must not say '6 套'");
   assert.ok(html.includes("id=\"world-welcome-card\""), "index.html missing #world-welcome-card");
   assert.ok(html.includes("id=\"modal-skill-guide\""), "index.html missing #modal-skill-guide");
@@ -250,7 +251,7 @@ test("Item #16: Clickable Memory Capsules & Detail Modal ViewModel", () => {
 
   const uiJs = fs.readFileSync(path.join(JS_DIR, "ui-panels.js"), "utf8");
   const vnJs = fs.readFileSync(path.join(JS_DIR, "vn-scene-stage.js"), "utf8");
-  const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_DIR);
   assert.ok(uiJs.includes("mc-memory-card-btn"), "ui-panels.js must render clickable button memory cards");
   assert.ok(vnJs.includes("mc-memory-card-btn"), "vn-scene-stage.js must render clickable button memory cards");
   assert.ok(html.includes('id="modal-memory-detail"'), "index.html must include #modal-memory-detail");

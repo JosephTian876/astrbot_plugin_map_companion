@@ -58,6 +58,35 @@ PACK_META_FILENAME = ".pack_meta.json"
 DOWNLOADS_DIRNAME = ".downloads"
 
 _ALLOWED_DOWNLOAD_SCHEMES: frozenset[str] = frozenset({"https", "http"})
+DEFAULT_CHINA_MIRROR_PREFIXES: tuple[str, ...] = (
+    "https://ghfast.top/",
+    "https://gh-proxy.com/",
+    "https://ghproxy.net/",
+)
+
+
+def build_china_mirror_urls(
+    origin_url: str,
+    *,
+    prefixes: tuple[str, ...] = DEFAULT_CHINA_MIRROR_PREFIXES,
+) -> tuple[str, ...]:
+    """Generate ordered China-friendly multi-mirror failover URLs for a GitHub release asset."""
+    clean_origin = str(origin_url or "").strip()
+    if not clean_origin:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for pref in prefixes:
+        p = str(pref or "").strip()
+        if not p:
+            continue
+        if not p.endswith("/"):
+            p += "/"
+        candidate = f"{p}{clean_origin}"
+        if candidate not in seen:
+            seen.add(candidate)
+            out.append(candidate)
+    return tuple(out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,10 +104,22 @@ class ExpansionPackSpec:
     notices: tuple[dict[str, str], ...]
     proxy_url_template: str
     mirror_url_template: str
+    mirror_url_templates: tuple[str, ...] = ()
     expected_sha256: str = ""
     bridges_offline_packs: bool = False
 
+    def resolved_mirror_urls(self) -> tuple[str, ...]:
+        urls: list[str] = []
+        seen: set[str] = set()
+        for raw in (*self.mirror_url_templates, self.mirror_url_template, *build_china_mirror_urls(self.proxy_url_template)):
+            u = str(raw or "").strip()
+            if u and u not in seen:
+                seen.add(u)
+                urls.append(u)
+        return tuple(urls)
+
     def to_catalog_dict(self) -> dict[str, Any]:
+        mirrors = self.resolved_mirror_urls()
         return {
             "pack_id": self.pack_id,
             "name": self.name,
@@ -94,17 +135,21 @@ class ExpansionPackSpec:
             "notices": [dict(n) for n in self.notices],
             "expected_sha256": self.expected_sha256,
             "bridges_offline_packs": self.bridges_offline_packs,
+            "mirror_urls": list(mirrors),
             "sources": [
                 {
                     "tier": "proxy",
                     "label": "官方源 / 系统代理加速",
                     "url": self.proxy_url_template,
                 },
-                {
-                    "tier": "mirror",
-                    "label": "国内镜像加速源",
-                    "url": self.mirror_url_template,
-                },
+                *[
+                    {
+                        "tier": "mirror" if idx == 0 else f"mirror_{idx + 1}",
+                        "label": "国内镜像加速源" if idx == 0 else f"国内备用镜像源 #{idx + 1}",
+                        "url": m_url,
+                    }
+                    for idx, m_url in enumerate(mirrors)
+                ],
                 {
                     "tier": "manual_zip",
                     "label": "100% 离线手动拖入 .zip 导入",
@@ -154,7 +199,12 @@ EXPANSION_PACK_CATALOG: tuple[ExpansionPackSpec, ...] = (
             },
         ),
         proxy_url_template="https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geo_hd_v1.zip",
-        mirror_url_template="https://gh-proxy.com/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geo_hd_v1.zip",
+        mirror_url_template="https://ghfast.top/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geo_hd_v1.zip",
+        mirror_url_templates=(
+            "https://ghfast.top/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geo_hd_v1.zip",
+            "https://gh-proxy.com/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geo_hd_v1.zip",
+            "https://ghproxy.net/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geo_hd_v1.zip",
+        ),
         expected_sha256="dd0fb3d2bae8f401ef2bd3e5e5ab722d1a5ddc8a4cd12e51a564ff92c983f80a",
         bridges_offline_packs=True,
     ),
@@ -190,7 +240,12 @@ EXPANSION_PACK_CATALOG: tuple[ExpansionPackSpec, ...] = (
             },
         ),
         proxy_url_template="https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geocoder_routing_v1.zip",
-        mirror_url_template="https://gh-proxy.com/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geocoder_routing_v1.zip",
+        mirror_url_template="https://ghfast.top/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geocoder_routing_v1.zip",
+        mirror_url_templates=(
+            "https://ghfast.top/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geocoder_routing_v1.zip",
+            "https://gh-proxy.com/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geocoder_routing_v1.zip",
+            "https://ghproxy.net/https://github.com/JosephTian876/astrbot_plugin_map_companion/releases/download/packs-v1.0.0/pack_offline_geocoder_routing_v1.zip",
+        ),
         expected_sha256="0ceeca3fff816d0602da92782d18750cc7771a8dc11f2c67fd133b55364bbf44",
     ),
 )
@@ -417,17 +472,41 @@ class ExpansionPackHub:
             return {"connected": False, "installed_packs": 0, "total_bytes": 0}
 
     def resolve_source_tiers(self, pack_id: str, custom_url: str = "") -> list[dict[str, str]]:
-        """Return ordered 3-tier China-friendly download resolution chain."""
+        """Return ordered multi-mirror China-friendly download failover chain (no single mirror SPOF)."""
         spec = PACK_CATALOG_BY_ID[validate_pack_id(pack_id)]
         proxy_url = get_configured_proxy(self.config)
+        custom_prefixes = self.config.get("expansion_mirror_prefixes")
+        mirror_urls: list[str] = []
+        if isinstance(custom_prefixes, (list, tuple)) and custom_prefixes:
+            mirror_urls.extend(
+                build_china_mirror_urls(
+                    spec.proxy_url_template,
+                    prefixes=tuple(str(p) for p in custom_prefixes if str(p or "").strip()),
+                )
+            )
+        for m_url in spec.resolved_mirror_urls():
+            if m_url not in mirror_urls:
+                mirror_urls.append(m_url)
+
+        def _mirror_tiers() -> list[dict[str, str]]:
+            return [
+                {
+                    "tier": "mirror" if idx == 0 else f"mirror_{idx + 1}",
+                    "label": "国内镜像直连源" if idx == 0 else f"国内备用镜像源 #{idx + 1}",
+                    "url": m_url,
+                    "proxy": "",
+                }
+                for idx, m_url in enumerate(mirror_urls)
+            ]
+
         tiers: list[dict[str, str]] = []
         if custom_url:
             tiers.append({"tier": "custom", "label": "指定下载源", "url": custom_url, "proxy": proxy_url})
         if proxy_url:
             tiers.append({"tier": "proxy", "label": "系统代理加速官方源", "url": spec.proxy_url_template, "proxy": proxy_url})
-            tiers.append({"tier": "mirror", "label": "国内镜像直连源", "url": spec.mirror_url_template, "proxy": ""})
+            tiers.extend(_mirror_tiers())
         else:
-            tiers.append({"tier": "mirror", "label": "国内镜像直连源", "url": spec.mirror_url_template, "proxy": ""})
+            tiers.extend(_mirror_tiers())
             tiers.append({"tier": "proxy", "label": "官方源直连", "url": spec.proxy_url_template, "proxy": ""})
         tiers.append({"tier": "manual_zip", "label": "100% 离线手动拖入 .zip 导入", "url": "", "proxy": ""})
         return tiers

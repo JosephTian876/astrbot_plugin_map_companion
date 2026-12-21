@@ -206,9 +206,9 @@ _FORBIDDEN_PROXY_SUBSTRINGS: tuple[str, ...] = (
     "cesium_mesh",
 )
 
-DEFAULT_USER_AGENT = "AstrBot-MapCompanion/1.1.1"
+DEFAULT_USER_AGENT = "AstrBot-MapCompanion/1.2.0"
 WIKIMEDIA_USER_AGENT = (
-    "AstrBotMapCompanion/1.1.1 "
+    "AstrBotMapCompanion/1.2.0 "
     "(https://github.com/JosephTian876/astrbot_plugin_map_companion; map-companion@astrbot.app)"
 )
 HOST_CONCURRENCY_LIMITS: dict[str, int] = {

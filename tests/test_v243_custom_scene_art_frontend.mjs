@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -44,7 +45,7 @@ const {
   searchSixLayerItems,
 } = await import(toUrl("global-search-index.js"));
 
-const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+const html = readAllPageMarkupSync(PAGE_DIR);
 const css = fs.readFileSync(path.join(PAGE_DIR, "styles", "scene-stage.css"), "utf8");
 const metadata = fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8");
 const releaseNotes = fs.readFileSync(path.join(REPO_ROOT, "RELEASE_NOTES.md"), "utf8");

@@ -13,6 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -132,7 +133,7 @@ test("UX Fixes (#172): Optical HUD grid alignment (--mc-hud-inset / --mc-hud-gap
   assert.equal(props.get("--mc-credit-height"), "0px");
 
   // Attributions retained cleanly in Settings -> About & THIRD_PARTY_NOTICES.md
-  const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_DIR);
   assert.ok(html.includes('id="settings-about-attributions"'), "Settings About must retain attribution disclosures");
   assert.ok(html.includes("OpenStreetMap") && html.includes("OpenFreeMap"));
 });

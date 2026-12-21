@@ -14,6 +14,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -705,7 +706,7 @@ test("v3.4.0 Track B Invariants: JS line limits, node --check, 0 #hex CSS, 0 raw
 test("v3.4.0 Hot-Deploy #14 QA R2 Fixes: P0 #2 z-index 1200, P1 #3 pill/tether separation, P1 #5 Skills trigger, P2 #7 light-theme help contrast", () => {
   const mapViewsCss = fs.readFileSync(path.join(STYLES_DIR, "map-views.css"), "utf8");
   const mobileCss = fs.readFileSync(path.join(PAGE_DIR, "css", "mobile-responsive.css"), "utf8");
-  const indexHtml = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const indexHtml = readAllPageMarkupSync(PAGE_DIR);
 
   // P0 #2: #mc-search-guide-modal uses unified z-index token (92, strictly above #modal-global-search 88 and below toast 110)
   assert.match(mapViewsCss, /\.mc-search-guide-backdrop\s*\{[^}]*z-index:\s*var\(--mc-z-search-guide,\s*92\);/s);

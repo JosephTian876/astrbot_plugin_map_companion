@@ -4,6 +4,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -187,10 +188,11 @@ test("index.html uses ZERO external CDN links and loads local vendor + world-stu
     html.includes("./styles/world-studio.css") || html.includes("./dist/app.css?v="),
     "Must load ./dist/app.css bundle (or ./styles/world-studio.css)"
   );
-  assert.ok(html.includes("./js/lazy-controllers.js"), "Must keep ./js/lazy-controllers.js in importmap");
+  assert.ok(fs.existsSync(path.join(JS_DIR, "lazy-controllers.js")), "Must keep ./js/lazy-controllers.js");
+  assert.ok(!html.includes('<script type="importmap">'), "Dead importmap must be removed in favor of esbuild bundle");
   assert.ok((html.match(/rel="modulepreload"/g) || []).length <= 10, "index.html must keep <= 10 critical modulepreload tags");
   assert.ok(fs.existsSync(path.join(JS_DIR, "map-google-earth-hud.js")) && fs.existsSync(path.join(JS_DIR, "map-streetview-modal.js")));
-  assert.ok(html.includes("./js/app.js"), "Must load ./js/app.js ES module");
+  assert.ok(html.includes("./dist/boot.js") || html.includes("./js/app.js"), "Must load ./dist/boot.js (or ./js/app.js) ES module");
   assert.ok(
     !/https?:\/\/(unpkg\.com|cdn\.jsdelivr\.net|cdnjs\.cloudflare\.com|fonts\.googleapis\.com)/i.test(html),
     "index.html must NOT depend on external CDN URLs"
@@ -341,7 +343,7 @@ test("All 6 universal WorldPack v2 templates, offline geojson, and _conf_schema.
 });
 
 test("Universal World Engine UI: 3-tab nav, World Studio, 3 Backdrop Modes, Pro Art Studio, ZERO jargon & lore", () => {
-  const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_DIR);
   const vnJs = fs.readFileSync(path.join(JS_DIR, "vn-scene-stage.js"), "utf8");
   const uiJs = fs.readFileSync(path.join(JS_DIR, "ui-panels.js"), "utf8");
   const indoorJs = fs.readFileSync(path.join(JS_DIR, "indoor-svg-renderer.js"), "utf8");
@@ -658,12 +660,12 @@ test("Regression guards: 3-view CSS cascade, [hidden] rule, commuting status, re
   assert.ok(mapCss.includes(".mc-role-pin-stack") && mapCss.includes("margin-bottom: 10px"), "map-views.css must enforce 10px vertical gap on stacked character pin");
   assert.ok(mapCss.includes(".mc-globe-cosmos-backdrop"), "map-views.css must include starry cosmos backdrop");
 
-  const appJs = fs.readFileSync(path.join(JS_DIR, "app.js"), "utf8");
+  const appJs = fs.readFileSync(path.join(JS_DIR, "app.js"), "utf8") + "\n" + fs.readFileSync(path.join(JS_DIR, "app-actions.js"), "utf8");
   const uiJs = fs.readFileSync(path.join(JS_DIR, "ui-panels.js"), "utf8");
   const engJs = fs.readFileSync(path.join(JS_DIR, "map-engine-manager.js"), "utf8");
   const storeJs = fs.readFileSync(path.join(JS_DIR, "state-store.js"), "utf8");
 
-  assert.ok(appJs.includes('"commuting"'), "app.js must check status === 'commuting'");
+  assert.ok(appJs.includes('"commuting"'), "app.js/app-actions.js must check status === 'commuting'");
   assert.ok(uiJs.includes('"commuting"'), "ui-panels.js must check status === 'commuting'");
   assert.ok(engJs.includes("resolved_tier"), "map-engine-manager.js must read resolved_tier");
   assert.ok(
@@ -673,10 +675,10 @@ test("Regression guards: 3-view CSS cascade, [hidden] rule, commuting status, re
 });
 
 test("Phone-map bridge: HTML, CSS, JS markers and runtime StateStore live phone sync + revocation", () => {
-  const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_DIR);
   const mapCss = fs.readFileSync(path.join(STYLES_DIR, "map-views.css"), "utf8");
   const appJs = fs.readFileSync(path.join(JS_DIR, "app.js"), "utf8");
-  const uiJs = fs.readFileSync(path.join(JS_DIR, "ui-panels.js"), "utf8");
+  const uiJs = fs.readFileSync(path.join(JS_DIR, "ui-panels.js"), "utf8") + "\n" + fs.readFileSync(path.join(JS_DIR, "ui-mobile-sheet.js"), "utf8");
   const engJs = fs.readFileSync(path.join(JS_DIR, "map-engine-manager.js"), "utf8");
   const tier0Js = fs.readFileSync(path.join(JS_DIR, "map-tier0-canvas.js"), "utf8");
 
@@ -865,7 +867,7 @@ await testAsync("AstrBot Plugin-View Bridge: api-client passes clean v2 & Univer
 });
 
 test("Proxy settings, Character Avatar & Custom Brand Icon Zero-FOUC StateStore bindings", () => {
-  const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_DIR);
   const appJs = fs.readFileSync(path.join(JS_DIR, "app.js"), "utf8");
   const engJs = fs.readFileSync(path.join(JS_DIR, "map-engine-manager.js"), "utf8");
   const tier0Js = fs.readFileSync(path.join(JS_DIR, "map-tier0-canvas.js"), "utf8");

@@ -263,6 +263,15 @@ async def _read_multipart(
     return upload
 
 
+def _resolve_forwarded_prefix(request: Any) -> str:
+    """Extract a safe leading-slash reverse-proxy mount prefix (e.g. ``/map``) from ``X-Forwarded-Prefix``."""
+    raw = str((getattr(request, "headers", None) or {}).get("X-Forwarded-Prefix") or "").strip()
+    if not raw or not raw.startswith("/") or "://" in raw or ".." in raw or "\\" in raw:
+        return ""
+    clean = "/" + raw.strip("/")
+    return "" if clean == "/" else clean
+
+
 class MapWebServer:
     """Standalone HTTP + WebSocket server with automatic port fallback (+10 ports)."""
 
@@ -466,6 +475,9 @@ class MapWebServer:
     ) -> None:
         if resp.prepared:
             return
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
         raw_origin = (request.headers.get("Origin") or "").strip()
         is_health = request.path in _HEALTH_PATHS
         if allowed_origin:
@@ -556,6 +568,9 @@ class MapWebServer:
                     if k not in ("code", "token")
                 ]
                 safe_path = "/" + (request.path or "").lstrip("/")
+                clean_prefix = _resolve_forwarded_prefix(request)
+                if clean_prefix and not (safe_path == clean_prefix or safe_path.startswith(clean_prefix + "/")):
+                    safe_path = clean_prefix + safe_path
                 clean_target = safe_path + (f"?{urlencode(kept_qs)}" if kept_qs else "")
                 resp_redir = web.Response(
                     status=302,

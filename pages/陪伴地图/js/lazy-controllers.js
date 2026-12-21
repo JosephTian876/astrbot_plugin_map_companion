@@ -2,6 +2,8 @@
 
 import { apiClient } from "./api-client.js";
 import { store } from "./state-store.js";
+const ensureModalDom = (id, app) => import("./lazy-dom-hydrator.js?v=1.2.0").then((m) => m.ensureModalDom(id, app));
+const ensureViewDom = (key, app) => import("./lazy-dom-hydrator.js?v=1.2.0").then((m) => m.ensureViewDom(key, app));
 
 export const LAZY_PANEL_MODULES = Object.freeze({
   mapArtStudio: "./map-art-studio.js",
@@ -19,6 +21,8 @@ export function attachLazyControllers(app) {
   const loaded = Object.create(null);
   const pending = Object.create(null);
   app._lazyLoaded = loaded;
+  app.ensureModalDom = (modalId) => ensureModalDom(modalId, app);
+  app.ensureViewDom = (viewKey) => ensureViewDom(viewKey, app);
 
   const loadOnce = (key, factory) => {
     if (loaded[key]) return Promise.resolve(loaded[key]);
@@ -41,7 +45,7 @@ export function attachLazyControllers(app) {
 
   app.ensureMapEngine = () =>
     loadOnce("mapEngine", async () => {
-      const { MapEngineManager } = await import("./map-engine-manager.js?v=1.1.1");
+      const { MapEngineManager } = await import("./map-engine-manager.js?v=1.2.0");
       const eng = new MapEngineManager(
         {
           slotTier0: document.getElementById("slot-tier0-canvas"),
@@ -83,134 +87,25 @@ export function attachLazyControllers(app) {
 
   app.ensureIndoorRenderer = () =>
     loadOnce("indoorRenderer", async () => {
-      const { IndoorSvgRenderer } = await import("./indoor-svg-renderer.js?v=1.1.1");
-      const r = new IndoorSvgRenderer(document.getElementById("indoor-renderer-root"), {
-        onInspectRoom: (roomId) => app.inspectIndoorRoom(roomId),
-        onInviteToRoom: (roomId, space) => app.inviteToIndoorRoom(roomId, space),
-        onSwitchSpace: (spaceId) => {
-          store.set({ activeIndoorSpaceId: spaceId, activeIndoorFloorId: null, inspectedRoomId: null }, "indoor_space");
-          app.hydrateWorldBackdrops?.();
-        },
-        onSwitchFloor: (floorId, roomId = null) => {
-          store.set({ activeIndoorFloorId: floorId || null, inspectedRoomId: roomId || null }, "indoor_floor");
-        },
-        onToggleIndoorStudio: (forced = null) => {
-          const next = forced === null ? !store.state.indoorStudioOpen : Boolean(forced);
-          store.set({ indoorStudioOpen: next }, "toggle_indoor_studio");
-        },
-        onToast: (message, tone) => app.ui.toast(message, tone),
-        onSaveIndoorDraft: (payload, draft, ticket) => {
-          const target = store.target;
-          return app.ensureWorldStudio().then(() => app.saveIndoorDraft(payload, draft, ticket, target));
-        },
-        onAiRemodelIndoor: async (instruction, spaceId) => {
-          const target = store.target;
-          await app.ensureWorldStudio();
-          if (target === store.target) return app.aiRemodelIndoor(instruction, spaceId);
-        },
-        onGotoCompanionSpace: (spaceId) => {
-          if (spaceId) {
-            store.set({ activeIndoorSpaceId: spaceId, activeIndoorFloorId: null, inspectedRoomId: null }, "indoor_goto_companion");
-            app.hydrateWorldBackdrops?.();
-          } else {
-            app.exitIndoorView();
-          }
-        },
-        onExitIndoor: () => app.exitIndoorView(),
-        onRoomAction: (action, roomId, space) => app.performPresenceAction(action, space?.place_id, roomId),
-        onFurnitureWhisper: (meta) => {
-          if (meta?.whisper) app.ui.toast(`「${meta.label}」${meta.whisper}`, "info", 4200);
-        },
-        onInspectFurniture: (space, room, item) => {
-          app.refreshSceneMemories({
-            placeId: space.place_id, spaceId: space.space_id, roomId: room.room_id,
-            furnitureId: item.item_id, furniture: item.label || item.type || "", limit: 6,
-          });
-        },
-        onOpenScene: () => app.switchView("scene"),
-        onChangeBackdropMode: (target, mode, space) => app.ensureWorldStudio().then(() => app.changeBackdropMode?.(target, mode, space)),
-        onOpenArtStudio: (target, space, opts) => app.artStudio?.open(target, space, opts),
-        onUploadBackdrop: (target, file, space) => app.ensureWorldStudio().then(() => app.uploadBackdropFile?.(target, file, space)),
-        onToggleCalibrate: (target, forced) => app.ensureWorldStudio().then(() => app.toggleAnchorCalibrate?.(target, forced)),
-        onSaveRoomAnchors: (space, anchors) => app.ensureWorldStudio().then(() => app.saveIndoorRoomAnchors?.(space, anchors)),
-      });
+      const { createIndoorRenderer } = await import("./lazy-view-factories.js?v=1.2.0");
+      const r = await createIndoorRenderer(app);
       app.indoorRenderer = r;
       return r;
     });
 
   app.ensureCustomCanvas = () =>
     loadOnce("customCanvas", async () => {
-      const { CustomWorldCanvas } = await import("./custom-world-canvas.js?v=1.1.1");
-      const c = new CustomWorldCanvas(
-        document.getElementById("custom-world-svg"),
-        document.getElementById("custom-edit-banner"),
-        {
-          onSelectPlace: (place) => app.selectPlace(place),
-          onEnterIndoor: (place) => app.enterIndoorForPlace(place),
-          onOpenPhoto: (pin) => app.ui.openPhotoLightbox(pin),
-          onMovePlace: (place, cx, cy) => app.saveMovedPlace(place, cx, cy),
-          onCalibratePlaceAnchor: (place, cx, cy) => app.saveMovedPlace(place, cx, cy),
-          onConnectPlace: (place) => app.handleConnectPlaceClick(place),
-          onSaveWorldEditor: () => app.ensureWorldStudio().then(() => app.saveVirtualWorldDraft?.()),
-          onCancelWorldEditor: () => app.toggleVirtualWorldEditor?.(false),
-        }, {
-          bar: document.getElementById("virtual-world-draft-bar"),
-          pin: document.getElementById("virtual-world-pin-popover"),
-          zoom: document.getElementById("custom-zoom-pct"),
-        }
-      );
+      const { createCustomCanvas } = await import("./lazy-view-factories.js?v=1.2.0");
+      const c = await createCustomCanvas(app);
       app.customCanvas = c;
       return c;
     });
 
   app.ensureVnStage = () =>
     loadOnce("vnStage", async () => {
-      const { VnSceneStage } = await import("./vn-scene-stage.js?v=1.1.1");
-      const stage = new VnSceneStage(
-        {
-          stage: document.getElementById("scene-stage"),
-          backdrop: document.getElementById("scene-backdrop"),
-          weatherCanvas: document.getElementById("scene-weather-canvas"),
-          placeName: document.getElementById("scene-place-name"),
-          placeMeta: document.getElementById("scene-place-meta"),
-          btnSceneIndoor: document.getElementById("btn-scene-indoor"),
-          btnGenerateArt: document.getElementById("btn-scene-generate-art"),
-          btnCustomArtTrigger: document.getElementById("btn-scene-custom-art-trigger"),
-          charLayer: document.getElementById("scene-character-layer"),
-          speakerAvatar: document.getElementById("vn-speaker-avatar"),
-          speakerName: document.getElementById("vn-speaker-name"),
-          moodPill: document.getElementById("vn-mood-pill"),
-          presenceStatus: document.getElementById("vn-presence-status"),
-          presenceCta: document.getElementById("btn-vn-presence-cta"),
-          btnSceneSync: document.getElementById("btn-scene-sync-qq"),
-          chatBindBadge: document.getElementById("vn-chat-bind-badge"),
-          speechText: document.getElementById("vn-speech-text"),
-          drawer: document.getElementById("scene-drawer"),
-          drawerTitle: document.getElementById("scene-drawer-title"),
-          drawerBody: document.getElementById("scene-drawer-body"),
-          btnToggleDrawer: document.getElementById("btn-toggle-scene-drawer"),
-        },
-        {
-          onOpenPhoto: (pin) => app.ui.openPhotoLightbox(pin),
-          onOpenAddPhoto: (pid) => app.ui.openAddPhotoModal(pid),
-          onOpenAddMemory: (pid) => app.ui.openAddMemoryModal(pid),
-          onSyncCompanionPhotos: async placeId => {
-            const target = store.target;
-            try {
-              const mod = await import("./place-records.js?v=1.1.1");
-              if (target === store.target) await mod.syncCompanionPhotos(app, target, placeId);
-            } catch (error) {
-              if (target === store.target) app.ui.toast(error.message || "同步失败，请稍后重试。", "risk");
-            }
-          },
-          onGenerateSceneArt: (opts) => app.generateSceneArt(opts),
-          onOpenCustomSceneArt: (opts) => app.customSceneArt?.open?.(opts),
-          onOpenMemoryDetail: (mem) => app.memoryModal?.open?.(mem),
-        }
-      );
+      const { createVnStage } = await import("./lazy-view-factories.js?v=1.2.0");
+      const stage = await createVnStage(app);
       app.vnStage = stage;
-      stage.render(store.state);
-      stage.startWeatherLoop();
       return stage;
     });
 
@@ -218,7 +113,8 @@ export function attachLazyControllers(app) {
 
   app.ensureArtStudio = () =>
     loadOnce("artStudio", async () => {
-      const { MapArtStudio } = await import("./map-art-studio.js?v=1.1.1");
+      await ensureModalDom("modal-art-studio", app);
+      const { MapArtStudio } = await import("./map-art-studio.js?v=1.2.0");
       const inst = new MapArtStudio(app);
       app.artStudio = inst;
       return inst;
@@ -231,7 +127,7 @@ export function attachLazyControllers(app) {
 
   app.ensureIndoorStudio = () =>
     loadOnce("indoorStudio", async () => {
-      const { IndoorStudioController } = await import("./indoor-studio-controller.js?v=1.1.1");
+      const { IndoorStudioController } = await import("./indoor-studio-controller.js?v=1.2.0");
       const inst = new IndoorStudioController(app);
       app.indoorStudio = inst;
       return inst;
@@ -244,7 +140,8 @@ export function attachLazyControllers(app) {
 
   app.ensureModelSettings = () =>
     loadOnce("modelSettings", async () => {
-      const { ModelSettingsPanel } = await import("./model-settings-panel.js?v=1.1.1");
+      await ensureModalDom("modal-settings", app);
+      const { ModelSettingsPanel } = await import("./model-settings-panel.js?v=1.2.0");
       const inst = new ModelSettingsPanel(app);
       inst.bindEvents();
       inst.syncFromState?.(store.state);
@@ -260,7 +157,8 @@ export function attachLazyControllers(app) {
 
   app.ensureTravelAlbum = () =>
     loadOnce("travelAlbum", async () => {
-      const { TravelAlbumController } = await import("./travel-album.js?v=1.1.1");
+      await ensureModalDom("modal-travel-album", app);
+      const { TravelAlbumController } = await import("./travel-album.js?v=1.2.0");
       const inst = new TravelAlbumController(app);
       inst.bindEvents();
       inst.render?.(store.state);
@@ -282,7 +180,8 @@ export function attachLazyControllers(app) {
 
   app.ensureGlobalSearch = () =>
     loadOnce("globalSearch", async () => {
-      const { GlobalSearchPalette } = await import("./global-search.js?v=1.1.1");
+      await ensureModalDom("modal-global-search", app);
+      const { GlobalSearchPalette } = await import("./global-search.js?v=1.2.0");
       const inst = new GlobalSearchPalette(app);
       inst.bindEvents();
       app.globalSearch = inst;
@@ -299,7 +198,8 @@ export function attachLazyControllers(app) {
 
   app.ensureOfflinePacksUi = () =>
     loadOnce("offlinePacksUi", async () => {
-      const { OfflinePacksUiController } = await import("../offline-packs-ui.js?v=1.1.1");
+      await ensureModalDom("modal-settings", app);
+      const { OfflinePacksUiController } = await import("../offline-packs-ui.js?v=1.2.0");
       const inst = new OfflinePacksUiController(app);
       inst.mount?.();
       app.offlinePacksUi = inst;
@@ -314,7 +214,8 @@ export function attachLazyControllers(app) {
 
   app.ensureSceneGallery = () =>
     loadOnce("sceneGallery", async () => {
-      const { SceneArtGallery } = await import("./scene-art-gallery.js?v=1.1.1");
+      await ensureViewDom("scene", app);
+      const { SceneArtGallery } = await import("./scene-art-gallery.js?v=1.2.0");
       const inst = new SceneArtGallery(app);
       inst.syncFromState?.(store.state);
       app.sceneGallery = inst;
@@ -329,7 +230,8 @@ export function attachLazyControllers(app) {
 
   app.ensureMemoryModal = () =>
     loadOnce("memoryModal", async () => {
-      const { MemoryCapsuleModal } = await import("./memory-capsule-modal.js?v=1.1.1");
+      await ensureModalDom("modal-memory-detail", app);
+      const { MemoryCapsuleModal } = await import("./memory-capsule-modal.js?v=1.2.0");
       const inst = new MemoryCapsuleModal(app);
       app.memoryModal = inst;
       return inst;
@@ -346,7 +248,7 @@ export function attachLazyControllers(app) {
 
   app.ensureMoodPopover = () =>
     loadOnce("moodPopover", async () => {
-      const { MoodPopoverController } = await import("./mood-popover.js?v=1.1.1");
+      const { MoodPopoverController } = await import("./mood-popover.js?v=1.2.0");
       const inst = new MoodPopoverController(app);
       app.moodPopover = inst;
       return inst;
@@ -360,7 +262,8 @@ export function attachLazyControllers(app) {
 
   app.ensureCustomSceneArt = () =>
     loadOnce("customSceneArt", async () => {
-      const mod = await import("./scene-custom-art-popover.js?v=1.1.1");
+      await ensureViewDom("scene", app);
+      const mod = await import("./scene-custom-art-popover.js?v=1.2.0");
       const inst = new mod.SceneCustomArtPopover(app);
       inst.syncFromState?.(store.state);
       app.customSceneArt = inst;
@@ -387,7 +290,7 @@ export function attachLazyControllers(app) {
 
   app.ensureArtJobTracker = () =>
     loadOnce("artJobTracker", async () => {
-      const { ArtJobTracker } = await import("./art-job-tracker.js?v=1.1.1");
+      const { ArtJobTracker } = await import("./art-job-tracker.js?v=1.2.0");
       const inst = new ArtJobTracker(app, {
         onBackdropReady: async (a, job, res) => { await a.hydrateWorldBackdrops?.(); await a.artStudio?.onBackdropJobReady?.(job, res); },
       });
@@ -434,7 +337,8 @@ export function attachLazyControllers(app) {
 
   app.ensureWorldStudio = () =>
     loadOnce("worldStudio", async () => {
-      const mod = await import("./world-studio-controller.js?v=1.1.1");
+      await Promise.all([ensureViewDom("workshop", app), ensureModalDom("modal-world-apply-confirm", app)]);
+      const mod = await import("./world-studio-controller.js?v=1.2.0");
       mod.bindWorldStudioEvents(app);
       return mod;
     });
@@ -470,7 +374,7 @@ export function attachLazyControllers(app) {
 
   app.ensureCinemaControllers = () =>
     loadOnce("cinema", async () => {
-      const mod = await import("./v241-cinema-bridge.js?v=1.1.1");
+      const mod = await import("./v241-cinema-bridge.js?v=1.2.0");
       mod.attachV241CinemaControllers(app);
       return mod;
     });
@@ -494,14 +398,15 @@ export function attachLazyControllers(app) {
 
   app.ensureSettingsMedia = () =>
     loadOnce("settingsMedia", async () => {
-      const mod = await import("./settings-media-controller.js?v=1.1.1");
+      await ensureModalDom("modal-settings", app);
+      const mod = await import("./settings-media-controller.js?v=1.2.0");
       mod.bindSettingsAndMediaEvents(app);
       return mod;
     });
 
   app.ensureUserAvatar = () =>
     loadOnce("userAvatar", async () => {
-      const { UserAvatarController } = await import("./user-avatar-controller.js?v=1.1.1");
+      const { UserAvatarController } = await import("./user-avatar-controller.js?v=1.2.0");
       const inst = new UserAvatarController(app);
       inst.bindEvents();
       inst.renderSettings?.(store.state);
@@ -518,7 +423,7 @@ export function attachLazyControllers(app) {
 
   app.ensureWorldWelcome = () =>
     loadOnce("worldWelcome", async () => {
-      const { WorldWelcomeCardController } = await import("./world-welcome-card.js?v=1.1.1");
+      const { WorldWelcomeCardController } = await import("./world-welcome-card.js?v=1.2.0");
       const inst = new WorldWelcomeCardController(app);
       inst.bindEvents();
       inst.render?.(store.state);
@@ -528,7 +433,7 @@ export function attachLazyControllers(app) {
 
   app.ensureCoCreateStudio = () =>
     loadOnce("cocreateStudio", async () => {
-      const { CoCreateStudioController } = await import("./cocreate-studio.js?v=1.1.1");
+      const { CoCreateStudioController } = await import("./cocreate-studio.js?v=1.2.0");
       const inst = new CoCreateStudioController(app, store, apiClient);
       inst.mount();
       app.cocreateStudio = inst;

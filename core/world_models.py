@@ -197,29 +197,25 @@ VALID_MOBILE_BASE_KINDS = frozenset({"", "campervan", "yacht", "airship", "touri
 VALID_WALL_DISPLAY_MODES = frozenset({"full", "cutaway", "low"})
 VALID_FLOOR_STACK_MODES = frozenset({"single", "translucent", "solid"})
 VALID_ROOF_STYLES = frozenset({"none", "flat", "gable", "hipped"})
-VALID_FURNITURE_TYPES = frozenset({
+# Canonical 41-piece reusable 2D architectural SVG furniture catalog (SSOT)
+CANONICAL_SVG_FURNITURE_TYPES: tuple[str, ...] = (
     "sofa",
     "bed",
     "desk",
     "bookshelf",
     "dining_table",
     "kitchen_counter",
-    "counter",
     "armchair",
-    "chair",
     "plant",
     "rug",
     "piano",
-    "grand_piano",
-    "piano_bench",
     "easel",
     "tea_table",
-    "kotatsu",
     "alchemy_desk",
     "telescope",
     "lamp",
     "window",
-    # Venue & entryway architectural types
+    # Venue, cafe & architectural detail pieces (25 additional -> 41 total)
     "coffee_bar",
     "round_table",
     "stage",
@@ -245,6 +241,15 @@ VALID_FURNITURE_TYPES = frozenset({
     "potted_plant",
     "velvet_banquette",
     "wall_clock",
+)
+
+# Full accepted set including backward-compatible legacy furniture aliases
+VALID_FURNITURE_TYPES = frozenset(CANONICAL_SVG_FURNITURE_TYPES) | frozenset({
+    "counter",
+    "chair",
+    "grand_piano",
+    "piano_bench",
+    "kotatsu",
 })
 
 VALID_SETTING_GENRES = frozenset({

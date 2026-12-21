@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 const PAGE_ROOT = path.join(REPO_ROOT, "pages", "陪伴地图");
 const JS_ROOT = path.join(PAGE_ROOT, "js");
 
@@ -207,13 +208,15 @@ test("PR-S3 Gate C: 100% of _conf_schema.json leaf keys (67/67) are indexed and 
 });
 
 test("PR-S3 Gate C: LOCAL_REGISTRY_SCHEMA_KEYS + HOST_SCHEMA_SETTINGS_CATALOG have zero dead IDs and clean partitioning", () => {
-  const html = fs.readFileSync(path.join(PAGE_ROOT, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_ROOT);
   const offlineSrc = fs.readFileSync(path.join(PAGE_ROOT, "offline-packs-ui.js"), "utf8");
   const mediaSettingsSrc = fs.readFileSync(path.join(JS_ROOT, "settings-media-controller.js"), "utf8");
+  const cinemaBridgeSrc = fs.readFileSync(path.join(JS_ROOT, "v241-cinema-bridge.js"), "utf8");
   const hasControlId = (id) =>
     html.includes(`id="${id}"`) ||
     offlineSrc.includes(`id="${id}"`) ||
-    mediaSettingsSrc.includes(`id="${id}"`);
+    mediaSettingsSrc.includes(`id="${id}"`) ||
+    cinemaBridgeSrc.includes(`id="${id}"`);
   for (const entry of SETTINGS_SEARCH_REGISTRY) {
     assert.ok(
       hasControlId(entry.targetId),
@@ -371,7 +374,8 @@ test("Asset Version Alignment: pages/陪伴地图/* unified with metadata.yaml v
   assert.ok(expectedVer, "metadata.yaml must declare semver version");
   const html = fs.readFileSync(path.join(PAGE_ROOT, "index.html"), "utf8");
   assert.ok(html.includes(`<meta name="mc-asset-version" content="${expectedVer}" />`), `mc-asset-version must be ${expectedVer}`);
-  assert.ok(html.includes(`"./js/settings-schema-catalog.js": "./js/settings-schema-catalog.js?v=${expectedVer}"`), `importmap must include settings-schema-catalog.js?v=${expectedVer}`);
+  assert.ok(html.includes(`./dist/boot.js?v=${expectedVer}`), `index.html must load ./dist/boot.js?v=${expectedVer}`);
+  assert.equal(html.includes('<script type="importmap">'), false, "Dead importmap must stay removed in v1.2+");
 
   const staleFiles = [];
   const allAssetVersions = new Set();

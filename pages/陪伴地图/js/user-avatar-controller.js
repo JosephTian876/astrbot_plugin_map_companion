@@ -117,45 +117,63 @@ export class UserAvatarController {
   constructor(app) {
     this.app = app;
     this._bound = false;
+    this._uploadRecipient = null;
   }
 
   bindEvents() {
-    if (this._bound || typeof document === "undefined") return;
-    this._bound = true;
+    this._bindSettingsControls();
+  }
 
+  _bindSettingsControls() {
+    if (typeof document === "undefined") return false;
     const modeSel = document.getElementById("settings-user-avatar-mode");
     const uploadBtn = document.getElementById("btn-upload-user-avatar");
     const refreshBtn = document.getElementById("btn-refresh-user-avatar");
     const fileInput = document.getElementById("settings-user-avatar-file");
+    if (!modeSel && !uploadBtn && !refreshBtn && !fileInput) return false;
 
-    modeSel?.addEventListener("change", async (ev) => {
-      const mode = normalizeUserAvatarMode(ev.target.value);
-      await this.setMode(mode);
-    });
+    if (modeSel && !modeSel._mcUserAvatarBound) {
+      modeSel._mcUserAvatarBound = true;
+      modeSel.addEventListener("change", async (ev) => {
+        const mode = normalizeUserAvatarMode(ev.target.value);
+        await this.setMode(mode);
+      });
+    }
 
-    let recipient;
-    uploadBtn?.addEventListener("click", () => {
-      recipient = store.target;
-      fileInput?.click();
-    });
+    if (uploadBtn && !uploadBtn._mcUserAvatarBound) {
+      uploadBtn._mcUserAvatarBound = true;
+      uploadBtn.addEventListener("click", () => {
+        this._uploadRecipient = store.target;
+        document.getElementById("settings-user-avatar-file")?.click();
+      });
+    }
 
-    refreshBtn?.addEventListener("click", async () => {
-      if (refreshBtn) refreshBtn.disabled = true;
-      try {
-        const target = store.target;
-        const status = await this.refresh(true, null, { explicit: true });
-        if (target === store.target && status) this.app.ui.toast(...refreshFeedback[status]);
-      } finally {
-        if (refreshBtn) refreshBtn.disabled = false;
-      }
-    });
+    if (refreshBtn && !refreshBtn._mcUserAvatarBound) {
+      refreshBtn._mcUserAvatarBound = true;
+      refreshBtn.addEventListener("click", async () => {
+        refreshBtn.disabled = true;
+        try {
+          const target = store.target;
+          const status = await this.refresh(true, null, { explicit: true });
+          if (target === store.target && status) this.app.ui.toast(...refreshFeedback[status]);
+        } finally {
+          refreshBtn.disabled = false;
+        }
+      });
+    }
 
-    fileInput?.addEventListener("change", async (ev) => {
-      const file = ev.target.files?.[0];
-      ev.target.value = "";
-      if (!file) return;
-      if (recipient === store.target) await this.uploadFile(file);
-    });
+    if (fileInput && !fileInput._mcUserAvatarBound) {
+      fileInput._mcUserAvatarBound = true;
+      fileInput.addEventListener("change", async (ev) => {
+        const file = ev.target.files?.[0];
+        ev.target.value = "";
+        if (!file) return;
+        if (this._uploadRecipient === store.target) await this.uploadFile(file);
+      });
+    }
+
+    this._bound = true;
+    return true;
   }
 
   async setMode(mode) {
@@ -253,6 +271,7 @@ export class UserAvatarController {
 
   renderSettings(state) {
     if (typeof document === "undefined") return;
+    this._bindSettingsControls();
     const mode = normalizeUserAvatarMode(state?.config?.user_avatar_mode || state?.user_avatar?.mode || "auto_qq");
     const src = mode === "initials" ? "" : String(state?.resolvedUserAvatarSrc || "").trim();
 

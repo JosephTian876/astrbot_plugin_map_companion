@@ -88,6 +88,7 @@ MAP_PROXY_ROOT_STATIC_EXTS: frozenset[str] = frozenset({
 MAP_PROXY_ALLOWED_PREFIXES: tuple[str, ...] = (
     "/api/",
     "/tiles/",
+    "/dist/",
     "/assets/",
     "/styles/",
     "/css/",

@@ -58,20 +58,21 @@ def _clean_str(value: Any, max_len: int = 240) -> str:
     return text[: max(1, max_len - 1)].rstrip() + "…"
 
 
+_DURABLE_EVENT_KINDS: frozenset[str] = frozenset({
+    "journey_milestone",
+    "co_build_milestone",
+    "memory_seal",
+    "milestone",
+    "manual_pin",
+})
+
 VALID_GEO_EVENT_KINDS: frozenset[str] = frozenset({
     "footprint",
     "room_build",
     "photo_pin",
     "co_build_milestone",
     "wishlist",
-})
-
-_DURABLE_EVENT_KINDS: frozenset[str] = frozenset({
-    "journey_milestone",
-    "co_build_milestone",
-    "memory_seal",
-    "milestone",
-})
+}) | _DURABLE_EVENT_KINDS
 
 def build_geo_metadata(
     world_id: str,

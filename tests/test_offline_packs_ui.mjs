@@ -4,6 +4,7 @@ import zlib from "node:zlib";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -86,7 +87,7 @@ test("offline-packs-ui.js exists, passes syntax check, <= 1200 lines, 0 CDN, 0 b
 });
 
 test("Settings modal wires #settings-offline-packs-section, modulepreload, and 0 CDN", () => {
-  const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_DIR);
   assert.ok(
     html.includes('<div class="mc-fuse-card" id="settings-offline-packs-section"></div>'),
     "index.html must keep #settings-offline-packs-section strictly empty before lazy mount so :empty matches"

@@ -281,7 +281,7 @@ export async function exportPostcardPng(rawEntry, onToast = () => {}) {
   const entry = { ...rawEntry };
   const target = store.target;
   const current = () => target === store.target && target.scope === "private" && !store.deletedAlbumIds.has(entry.entry_id);
-  const { loadImgSafe, triggerPostcardSave } = await import("./journey-postcard.js?v=1.1.1");
+  const { loadImgSafe, triggerPostcardSave } = await import("./journey-postcard.js?v=1.2.0");
   if (!current()) return false;
   const src = String(entry.data_url || entry.image_url || "").trim();
   const city = String(entry.city || entry.place_name || "旅途").replace(/[\\/:*?"<>|\s]+/g, "_");
@@ -693,7 +693,7 @@ export class TravelAlbumController {
     try {
       const scope = store.target;
       const opening = this._opening = {};
-      const mod = await import("./journey-postcard.js?v=1.1.1");
+      const mod = await import("./journey-postcard.js?v=1.2.0");
       if (this._opening !== opening || scope !== store.target || scope.scope !== "private" ||
           entry && (!store.accepts(entry) || store.deletedAlbumIds.has(entry.entry_id))) return null;
       const target = entry || mod.buildMilestonePostcardFromSnapshot(store.state);

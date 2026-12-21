@@ -1,5 +1,9 @@
 /** 陪伴地图 · 生态三端导航与安全跨窗口通信辅助模块 */
 
+import { getSafeStorageAdapter, registerSafeStorageAdapter } from "./theme-core.js";
+import { resolvePluginViewBridge, readPluginViewContextQuery } from "./page-scope.js";
+export { registerSafeStorageAdapter, resolvePluginViewBridge, readPluginViewContextQuery };
+
 export const COTTAGE_PLUGIN_NAME = "astrbot_plugin_private_companion";
 export const COTTAGE_PAGE_NAME = "陪伴小屋";
 export const COTTAGE_PLUGIN_VIEW_HASH =
@@ -515,41 +519,14 @@ export function dispatchMemoryGalaxyJump(
 export const PENDING_MAP_INTENT_KEY = "pending_map_intent";
 export const DEFAULT_PENDING_MAP_INTENT_TTL_MS = 120000;
 
-let _safeStorageAdapter = null;
 let _navReqSeq = 0;
 const _latestNavReqByPopover = new Map();
-
-export function registerSafeStorageAdapter(adapter) {
-  if (adapter && typeof adapter.getItem === "function") _safeStorageAdapter = adapter;
-}
-
-export function resolvePluginViewBridge(win = typeof window !== "undefined" ? window : null) {
-  if (!win || typeof win !== "object") return null;
-  if (win.AstrBotPluginView || win.AstrBotPluginPage) return win.AstrBotPluginView || win.AstrBotPluginPage;
-  try {
-    if (win.parent && win.parent !== win && (win.parent.AstrBotPluginView || win.parent.AstrBotPluginPage)) {
-      return win.parent.AstrBotPluginView || win.parent.AstrBotPluginPage;
-    }
-  } catch (_) {}
-  return null;
-}
-
-export function readPluginViewContextQuery(win = typeof window !== "undefined" ? window : null) {
-  const bridge = resolvePluginViewBridge(win);
-  if (!bridge || typeof bridge !== "object") return null;
-  try {
-    const ctx = typeof bridge.getContext === "function" ? bridge.getContext() : bridge.context;
-    const query = ctx && typeof ctx === "object" ? ctx.query : null;
-    return query && typeof query === "object" ? query : null;
-  } catch (_) {
-    return null;
-  }
-}
 
 export function clearPendingMapIntent({ storage = null, expectedScope = "", expectedRoleId = "", onlyBeforeMs = null } = {}) {
   const stores = [];
   if (storage && typeof storage.getItem === "function") stores.push(storage);
-  if (_safeStorageAdapter && !stores.includes(_safeStorageAdapter)) stores.push(_safeStorageAdapter);
+  const adapter = getSafeStorageAdapter();
+  if (adapter && !stores.includes(adapter)) stores.push(adapter);
   for (const st of stores) {
     try {
       const raw = st.getItem(PENDING_MAP_INTENT_KEY);
@@ -579,7 +556,8 @@ export function readPendingMapIntent({
   const effTtl = Number.isFinite(Number(ttlMs)) ? Math.max(5000, Math.min(600000, Number(ttlMs))) : DEFAULT_PENDING_MAP_INTENT_TTL_MS;
   const stores = [];
   if (storage && typeof storage.getItem === "function") stores.push(storage);
-  if (_safeStorageAdapter && !stores.includes(_safeStorageAdapter)) stores.push(_safeStorageAdapter);
+  const adapter = getSafeStorageAdapter();
+  if (adapter && !stores.includes(adapter)) stores.push(adapter);
   for (const st of stores) {
     let raw = null;
     try { raw = st.getItem(PENDING_MAP_INTENT_KEY); } catch (_) { continue; }

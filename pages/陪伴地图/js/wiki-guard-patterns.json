@@ -1,0 +1,4 @@
+{
+  "zh": "空難|空难|事故|墜機|坠机|海難|海难|謀殺|谋杀|兇殺|凶杀|暗殺|暗杀|戰役|战役|大屠殺|大屠杀|災難|灾难|襲擊|袭击|恐怖|政變|政变|撞船|出軌|出轨|火災|火灾|爆炸",
+  "en": "\\b(?:crash|flight\\s+\\d+|disaster|accident|murder|assassination|massacre|battle|siege|shooting|bombing|attack|derailment|sinking|hijacking|fire)\\b"
+}

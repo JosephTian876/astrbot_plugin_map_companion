@@ -79,41 +79,4 @@ export function mcIconLabel(name, text, opts = {}) {
   return `${mcIcon(name, opts)}<span>${escIconText(text)}</span>`;
 }
 
-const TRANSIT_MODE_TABLE = Object.freeze({
-  bike: Object.freeze({ mode: "bike", icon: "🚲", label: "骑行" }),
-  walk: Object.freeze({ mode: "walk", icon: "🚶", label: "步行" }),
-  car: Object.freeze({ mode: "car", icon: "🚗", label: "驾车" }),
-  taxi: Object.freeze({ mode: "taxi", icon: "🚕", label: "打车" }),
-  bus: Object.freeze({ mode: "bus", icon: "🚌", label: "公交" }),
-  subway: Object.freeze({ mode: "subway", icon: "🚇", label: "轨交" }),
-  tram: Object.freeze({ mode: "tram", icon: "🚊", label: "电车" }),
-  rail: Object.freeze({ mode: "rail", icon: "🚆", label: "列车" }),
-  flight: Object.freeze({ mode: "flight", icon: "✈️", label: "航班" }),
-  ferry: Object.freeze({ mode: "ferry", icon: "⛴️", label: "轮渡" }),
-  commuting: Object.freeze({ mode: "commuting", icon: "🚌", label: "通勤" }),
-  stay: Object.freeze({ mode: "stay", icon: "📍", label: "停留" }),
-});
-
-const TRANSIT_MODE_ALIASES = Object.freeze({
-  bike: "bike", cycling: "bike", bicycle: "bike", cycle: "bike", ebike: "bike",
-  walk: "walk", walking: "walk", foot: "walk", on_foot: "walk", stroll: "walk", hike: "walk", hiking: "walk",
-  car: "car", drive: "car", driving: "car", in_vehicle: "car", auto: "car",
-  taxi: "taxi", ridehail: "taxi", cab: "taxi", rideshare: "taxi",
-  bus: "bus", transit: "bus", coach: "bus", shuttle: "bus",
-  commuting: "commuting",
-  subway: "subway", metro: "subway", underground: "subway",
-  tram: "tram", streetcar: "tram", light_rail: "tram", lightrail: "tram",
-  rail: "rail", train: "rail", hsr: "rail", high_speed_rail: "rail", shinkansen: "rail", railway: "rail",
-  flight: "flight", plane: "flight", air: "flight", airplane: "flight", fly: "flight", flying: "flight",
-  ferry: "ferry", ship: "ferry", boat: "ferry", cruise: "ferry", water_taxi: "ferry",
-  stay: "stay", idle: "stay", staying: "stay", stationary: "stay", resting: "stay",
-});
-
-export function resolveTransitModeMeta(mode = "") {
-  const raw = String(mode ?? "").trim().toLowerCase();
-  const canonical = TRANSIT_MODE_ALIASES[raw];
-  if (canonical && TRANSIT_MODE_TABLE[canonical]) {
-    return TRANSIT_MODE_TABLE[canonical];
-  }
-  return { mode: raw || "unknown", icon: "🧭", label: "前行" };
-}
+export { resolveTransitModeMeta } from "./transit-progress.js";

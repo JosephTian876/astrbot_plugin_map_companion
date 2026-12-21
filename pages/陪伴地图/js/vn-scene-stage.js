@@ -103,18 +103,52 @@ const MOOD_LABELS = {
 
 const MOOD_ORDER = ["focused", "calm", "smile", "shy", "thinking", "tired", "warm"];
 
-function skyPalette(solar) {
-  switch (solar) {
+export function skyPalette(solar) {
+  switch (String(solar || "").trim().toLowerCase()) {
     case "dawn":
-      return { top: "#485d7d", mid: "#bf8f7e", bot: "#ecc6a7", accent: "#f8d8a8" };
+      return {
+        top: "var(--mc-vn-sky-dawn-top, #485d7d)",
+        mid: "var(--mc-vn-sky-dawn-mid, #bf8f7e)",
+        bot: "var(--mc-vn-sky-dawn-bot, #ecc6a7)",
+        accent: "var(--mc-vn-sky-dawn-accent, #f8d8a8)",
+      };
     case "morning":
-      return { top: "#5a82a6", mid: "#9cb9cf", bot: "#e5ded0", accent: "#fff3d1" };
+      return {
+        top: "var(--mc-vn-sky-morning-top, #5a82a6)",
+        mid: "var(--mc-vn-sky-morning-mid, #9cb9cf)",
+        bot: "var(--mc-vn-sky-morning-bot, #e5ded0)",
+        accent: "var(--mc-vn-sky-morning-accent, #fff3d1)",
+      };
     case "dusk":
-      return { top: "#272d4d", mid: "#854c57", bot: "#d89566", accent: "#ffd296" };
+    case "sunset":
+      return {
+        top: "var(--mc-vn-sky-dusk-top, #272d4d)",
+        mid: "var(--mc-vn-sky-dusk-mid, #854c57)",
+        bot: "var(--mc-vn-sky-dusk-bot, #d89566)",
+        accent: "var(--mc-vn-sky-dusk-accent, #ffd296)",
+      };
+    case "blue_hour":
+    case "twilight":
+      return {
+        top: "var(--mc-vn-sky-blue-top, #141e3c)",
+        mid: "var(--mc-vn-sky-blue-mid, #2c4373)",
+        bot: "var(--mc-vn-sky-blue-bot, #5f7aa8)",
+        accent: "var(--mc-vn-sky-blue-accent, #f7d08a)",
+      };
     case "night":
-      return { top: "#0b1222", mid: "#17243f", bot: "#263654", accent: "#f5c978" };
+      return {
+        top: "var(--mc-vn-sky-night-top, #0b1222)",
+        mid: "var(--mc-vn-sky-night-mid, #17243f)",
+        bot: "var(--mc-vn-sky-night-bot, #263654)",
+        accent: "var(--mc-vn-sky-night-accent, #f5c978)",
+      };
     default:
-      return { top: "#4c6a8a", mid: "#8ca4b8", bot: "#dad1c1", accent: "#f7deb0" };
+      return {
+        top: "var(--mc-vn-sky-day-top, #4c6a8a)",
+        mid: "var(--mc-vn-sky-day-mid, #8ca4b8)",
+        bot: "var(--mc-vn-sky-day-bot, #dad1c1)",
+        accent: "var(--mc-vn-sky-day-accent, #f7deb0)",
+      };
   }
 }
 

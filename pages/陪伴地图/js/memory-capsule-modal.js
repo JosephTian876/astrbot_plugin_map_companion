@@ -274,7 +274,7 @@ export class MemoryCapsuleModal {
       };
       if (this.app?.mobileUx?.bridge?.openQuickChat?.(ctx)) return;
       this._chatSlot = body.querySelector("#mem-quick-chat-slot");
-      void toggleQuickChat(this._chatSlot, event.currentTarget, () => import("./quick-chat-composer.js?v=1.1.1"), {
+      void toggleQuickChat(this._chatSlot, event.currentTarget, () => import("./quick-chat-composer.js?v=1.2.0"), {
         context: ctx,
         apiClient,
         store,

@@ -88,8 +88,23 @@ function createV340ModalHost(id, title, onOpen, onClose) {
   return backdrop;
 }
 
-function mountV340SettingsLauncherBar(app) {
+export function mountV340SettingsLauncherBar(app) {
   if (typeof document === "undefined") return;
+  const tunerModal = createV340ModalHost(
+    "modal-v340-perf-tuner",
+    "⚡ 性能调优与硬件自适应",
+    (slot) => app.perfTuner?.mount?.(slot),
+    () => app.perfTuner?.unmount?.()
+  );
+  const hubModal = createV340ModalHost(
+    "modal-v340-expansion-hub",
+    "🧩 统一拓展包中心 (Expansion Pack Hub)",
+    (slot) => app.expansionHub?.mount?.(slot),
+    () => app.expansionHub?.unmount?.()
+  );
+  app.openPerformanceTuner = () => tunerModal?._mcOpen?.();
+  app.openExpansionHub = () => hubModal?._mcOpen?.();
+
   const body = document.querySelector("#settings-form .mc-modal-body");
   let bar = document.getElementById("mc-v340-launcher-bar");
   if (!bar) {
@@ -110,26 +125,11 @@ function mountV340SettingsLauncherBar(app) {
     body.insertBefore(bar, body.firstChild);
   }
 
-  const tunerModal = createV340ModalHost(
-    "modal-v340-perf-tuner",
-    "⚡ 性能调优与硬件自适应",
-    (slot) => app.perfTuner?.mount?.(slot),
-    () => app.perfTuner?.unmount?.()
-  );
-  const hubModal = createV340ModalHost(
-    "modal-v340-expansion-hub",
-    "🧩 统一拓展包中心 (Expansion Pack Hub)",
-    (slot) => app.expansionHub?.mount?.(slot),
-    () => app.expansionHub?.unmount?.()
-  );
-
   if (!bar._mcLauncherBound) {
     bar._mcLauncherBound = true;
     bar.querySelector("#btn-open-perf-tuner")?.addEventListener("click", () => tunerModal?._mcOpen?.());
     bar.querySelector("#btn-open-expansion-hub")?.addEventListener("click", () => hubModal?._mcOpen?.());
   }
-  app.openPerformanceTuner = () => tunerModal?._mcOpen?.();
-  app.openExpansionHub = () => hubModal?._mcOpen?.();
 }
 
 export function attachV241CinemaControllers(app) {
@@ -154,6 +154,7 @@ export function attachV241CinemaControllers(app) {
   });
   app.perfTuner = new PerformanceTunerPage(app);
   app.expansionHub = new ExpansionHubPage(app);
+  app.mountV340SettingsLauncherBar = () => mountV340SettingsLauncherBar(app);
   mountV340SettingsLauncherBar(app);
   if (typeof window !== "undefined") {
     window.__MC_V340_HUB__ = {

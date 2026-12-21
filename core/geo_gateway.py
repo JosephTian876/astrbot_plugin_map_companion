@@ -288,15 +288,23 @@ MAX_TILE_BATCH_SIZE = 16
 _BATCH_TILE_PATH_RE = re.compile(r"^/api/tiles/([A-Za-z0-9_-]+)/(\d+)/(\d+)/(\d+)$")
 _BATCH_PROXY_PATH_RE = re.compile(r"^/api/tile-proxy((?:@2x)?\.(?:json|png))?\?(.+)$")
 _PAREN_SEGMENT_RE = re.compile(r"[（(]([^()（）]+)[)）]")
-_WIKI_DISASTER_ZH_RE = re.compile(
-    r"空難|空难|事故|墜機|坠机|海難|海难|謀殺|谋杀|兇殺|凶杀|暗殺|暗杀|"
-    r"戰役|战役|大屠殺|大屠杀|災難|灾难|襲擊|袭击|恐怖|政變|政变|撞船|出軌|出轨|火災|火灾|爆炸"
-)
-_WIKI_DISASTER_EN_RE = re.compile(
-    r"\b(?:crash|flight\s+\d+|disaster|accident|murder|assassination|massacre|"
-    r"battle|siege|shooting|bombing|attack|derailment|sinking|hijacking|fire)\b",
-    re.IGNORECASE,
-)
+def _load_wiki_disaster_regexes() -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """Load shared Wiki disaster title guard patterns from the single frontend/backend SSOT JSON."""
+    ssot = Path(__file__).resolve().parent.parent / "pages" / "陪伴地图" / "js" / "wiki-guard-patterns.json"
+    zh_pat = r"空難|空难|事故|墜機|坠机|災難|灾难"
+    en_pat = r"\b(?:crash|disaster|accident)\b"
+    try:
+        if ssot.is_file():
+            doc = json.loads(ssot.read_text(encoding="utf-8"))
+            if isinstance(doc, Mapping):
+                zh_pat = str(doc.get("zh") or zh_pat)
+                en_pat = str(doc.get("en") or en_pat)
+    except Exception:
+        pass
+    return re.compile(zh_pat), re.compile(en_pat, re.IGNORECASE)
+
+
+_WIKI_DISASTER_ZH_RE, _WIKI_DISASTER_EN_RE = _load_wiki_disaster_regexes()
 
 
 def split_bilingual_wiki_query(raw_query: str) -> tuple[str, str]:

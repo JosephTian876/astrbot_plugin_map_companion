@@ -1,6 +1,6 @@
 /** 陪伴地图 · 单一真相源响应式状态仓 (Pub/Sub Store · 严格 place_id 隔离与 DOM 主题同步) */
 
-import { displayTheme, registerSafeStorageAdapter, resolveBootstrapUrlTheme, resolveCanonicalTheme } from "./ecosystem-bridge.js";
+import { displayTheme, registerSafeStorageAdapter, resolveBootstrapUrlTheme, resolveCanonicalTheme } from "./theme-core.js";
 import { normalizeClientMapLayerMode, resolveInitialMapLayerMode, resolveUserFocusLatLng } from "./map-layer-prefs.js";
 import { detectPageScope } from "./page-scope.js";
 import { mergeTransitDelta } from "./transit-progress.js";
@@ -437,8 +437,9 @@ class StateStore {
     // Keep active CoCreate try-on overlay intact across ordinary live polls while tracking latest confirmed baseline
     if (root.dataset.mcOverlayActive === "true") {
       root.dataset.mcPreOverlayTheme = theme;
-    } else if (root.dataset.theme !== theme) {
-      root.dataset.theme = theme;
+    } else {
+      if (root.dataset.mapTheme !== theme) root.dataset.mapTheme = theme;
+      if (root.dataset.theme !== theme) root.dataset.theme = theme;
     }
     root.dataset.lite = this._state.config?.lite_performance_mode ? "true" : "false";
     const avState = this._state.avatarState || "loading";

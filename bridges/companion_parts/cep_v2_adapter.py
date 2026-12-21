@@ -237,7 +237,7 @@ class CepV2AdapterMixin:
                 "plugin_id": PLUGIN_ID,
                 "title": "陪伴地图",
                 "subtitle": "实时世界地图 · 室内空间 · 此刻场景",
-                "route": f"/#/plugin-page/{PLUGIN_ID}/{quote('陪伴地图', safe='')}",
+                "route": f"/#/plugin-view/{PLUGIN_ID}/{quote('陪伴地图', safe='')}",
                 "icon": "globe",
                 "supports_theme_sync": True,
                 "priority": 70,
@@ -941,17 +941,29 @@ class CepV2AdapterMixin:
         metadata: Mapping[str, Any] | None = None,
         user_id: str = "",
         role_id: str = "",
+        scope: str = "private",
         host_api: Any | None = None,
     ) -> dict[str, Any]:
         """Push an idempotent map experience afterglow via CEP v2 ``record_external_afterglow``."""
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
             return {"ok": False, "reason": "bridge_disabled"}
+        clean_scope = str(scope or "private").strip().lower() or "private"
+        if clean_scope != "private":
+            return {"ok": False, "reason": "group_scope_blocked"}
         api = self._available_api(host_api)
+        grant = None
+        if isinstance(api, ExtensionWindow):
+            grant = self._window_target(user_id=user_id, role_id=role_id)
+            if not grant or "afterglow.record" not in grant.get("capabilities", ()):
+                return {"ok": False, "reason": "capability_denied"}
         caps = self._peer(api)
         rec_fn = caps.get("record_external_afterglow") if caps is not None else None
         if rec_fn is None:
             return {"ok": False, "reason": "cep_v2_afterglow_absent"}
-        eff_uid, eff_rid = self._resolve_bound_identity(api, user_id=user_id, role_id=role_id)
+        if grant:
+            eff_uid, eff_rid = grant["user_id"], grant["role_id"]
+        else:
+            eff_uid, eff_rid = self._resolve_bound_identity(api, user_id=user_id, role_id=role_id)
         offered = {
             "user_id": eff_uid,
             "role_id": eff_rid,
@@ -961,6 +973,7 @@ class CepV2AdapterMixin:
             "mood_cue": _truncate_chars(mood_cue, 80),
             "ttl_seconds": max(60, min(86400, int(ttl_seconds or 7200))),
             "metadata": dict(metadata or {}),
+            **({"authorization_version": grant["authorization_version"]} if grant else {}),
         }
         call_kwargs = rec_fn.filter_kwargs(offered)
         if rec_fn.missing_required(1, call_kwargs):

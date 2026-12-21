@@ -13,6 +13,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -246,7 +247,7 @@ test("Plan A Theme Resolver, Switcher UI & Parent Sync: legacy aliases, Chinese 
 
   // Official Chinese labels in registry & index.html
   const expectedLabels = { dawn: "晨雾", courtyard: "庭院", dusk: "暮色", night: "夜读", walnut: "深林", contrast: "高对比" };
-  const html = fs.readFileSync(path.join(PAGE_ROOT, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_ROOT);
   for (const [id, label] of Object.entries(expectedLabels)) {
     assert.equal(getThemeLabel(id), label);
     assert.ok(html.includes(`data-pick-theme="${id}"`), `index.html missing theme swatch for ${id}`);

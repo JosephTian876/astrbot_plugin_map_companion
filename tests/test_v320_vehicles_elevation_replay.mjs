@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -481,7 +482,7 @@ test("v3.2.0 exports & replay: GPX 1.1, RFC 7946 GeoJSON, and TravelTimelineRepl
 // =====================================================================
 
 test("v3.2.0 wiring: index.html, cinematic camera, earth tools, HUD, travel album & offline DEM UI", () => {
-  const html = fs.readFileSync(path.join(PAGE_ROOT, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_ROOT);
   assert.ok(fs.existsSync(path.join(JS_ROOT, "map-3d-transit-vehicles.js")));
   assert.ok(fs.existsSync(path.join(JS_ROOT, "map-elevation-replay.js")));
   assert.ok(html.includes('id="btn-album-replay"'));

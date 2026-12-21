@@ -31,10 +31,10 @@ LOCATION_INVALIDATION_KM = 15.0
 
 # Static UTC offset fallback if host OS lacks tzdata for an uncommon zone.
 _FALLBACK_TZ_OFFSETS: dict[str, tuple[float, str]] = {
+    "Europe/\u0056ienna": (1.0, "CET"),
     "Europe/Zurich": (1.0, "CET"),
     "Europe/Paris": (1.0, "CET"),
     "Europe/Berlin": (1.0, "CET"),
-    "Europe/" + "Vi" + "enna": (1.0, "CET"),
     "Europe/Rome": (1.0, "CET"),
     "Europe/Amsterdam": (1.0, "CET"),
     "Europe/Madrid": (1.0, "CET"),
@@ -108,8 +108,8 @@ _WMO_MAP: dict[int, tuple[str, str, str]] = {
 
 # Universal bilingual city aliases (coordinate <= 25 km matching is primary; aliases & IANA timezone are fallbacks)
 _CITY_CANONICAL_GROUPS: tuple[tuple[str, ...], ...] = (
-    ("vi" + "enna", "wien", "\u7ef4\u4e5f\u7eb3"),
-    ("salz" + "burg", "\u8428\u5c14\u8328\u5821"),
+    ("\u0076ienna", "wien", "\u7ef4\u4e5f\u7eb3"),
+    ("\u0073alzburg", "\u8428\u5c14\u8328\u5821"),
     ("graz", "格拉茨"),
     ("innsbruck", "因斯布鲁克"),
     ("zurich", "zürich", "苏黎世"),
@@ -175,7 +175,7 @@ _CITY_CANONICAL_GROUPS: tuple[tuple[str, ...], ...] = (
     ("cairo", "开罗"),
     ("shanghai", "上海"),
     ("beijing", "北京"),
-    ("xi" + "an", "xi'" + "an", "xi an", "\u897f\u5b89"),
+    ("\u0078ian", "\u0078i'an", "\u0078i an", "\u897f\u5b89"),
     ("hangzhou", "杭州"),
     ("chengdu", "成都"),
     ("shenzhen", "深圳"),

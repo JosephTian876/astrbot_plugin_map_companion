@@ -11,6 +11,7 @@
  */
 
 import assert from "node:assert/strict";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -350,6 +351,7 @@ await test("#13 Multi-place indoor switcher, unoccupied/commuting banner CTA & 5
 
 await test("Coordination hooks & settings toggles (index.html + model-settings-panel.js + Ctrl+K registry)", async () => {
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const allHtml = readAllPageMarkupSync(PAGE_DIR);
   assert.match(
     html,
     /href="\.\/(?:js\/photo-pin-hydrator|dist\/boot)\.js(?:\?[^"]*)?"/,
@@ -364,8 +366,8 @@ await test("Coordination hooks & settings toggles (index.html + model-settings-p
     false,
     "index.html must not double-load photo-pin-hydrator.js via duplicate script tag"
   );
-  assert.ok(html.includes('id="settings-enable-art-vision-review"'));
-  assert.ok(html.includes('id="settings-enable-online-routing"'));
+  assert.ok(allHtml.includes('id="settings-enable-art-vision-review"'));
+  assert.ok(allHtml.includes('id="settings-enable-online-routing"'));
 
   const hydratorMod = await import(new URL(`file:///${path.join(JS_DIR, "photo-pin-hydrator.js").replace(/\\/g, "/")}`));
   assert.equal(typeof hydratorMod.hydratePin, "function", "photo-pin-hydrator.js must export hydratePin");

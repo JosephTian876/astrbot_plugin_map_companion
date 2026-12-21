@@ -268,7 +268,7 @@ test("Deliverable 3: Unified 1.6px monochrome SVG icon system replaces raw emoji
   const mobileSheetsSrc = fs.readFileSync(path.join(JS_DIR, "mobile-sheets-renderer.js"), "utf8");
   const geHudSrc = fs.readFileSync(path.join(JS_DIR, "map-google-earth-hud.js"), "utf8");
 
-  assert.ok(indexHtml.includes('./js/mc-icons.js'), "index.html must modulepreload mc-icons.js");
+  assert.ok(fs.existsSync(path.join(JS_DIR, "mc-icons.js")), "mc-icons.js must exist as unified SVG icon registry");
   // Mobile rail & HUD controls must contain 0 raw colorful emojis
   const FORBIDDEN_HUD_EMOJIS = /🗺️|📍|🏠|🧰|🔍|🖼️|⚙️|📮|🛠️/;
   assert.doesNotMatch(mobileCtrlSrc, FORBIDDEN_HUD_EMOJIS, "mobile-ux-controller.js must use monochrome SVGs instead of raw emojis");

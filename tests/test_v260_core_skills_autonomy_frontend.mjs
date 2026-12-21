@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -182,18 +183,18 @@ test("Item #7: Generic image service routing & backend-reactive right-side model
   assert.equal(ctrlNone.controlType, "status");
   assert.equal(ctrlNone.showCustomInput, false);
 
-  const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_DIR);
   assert.ok(html.includes('id="settings-image-model-label"'));
   assert.ok(html.includes('id="settings-image-model-custom-inline"'));
   assert.ok(html.includes('id="settings-image-model-status"'));
 });
 
 test("Item #8: Settings modal poll-freeze, mode=city autocomplete & GPS fallback hint", () => {
-  const uiJs = fs.readFileSync(path.join(JS_DIR, "ui-panels.js"), "utf8");
+  const uiJs = fs.readFileSync(path.join(JS_DIR, "ui-panels.js"), "utf8") + "\n" + fs.readFileSync(path.join(JS_DIR, "settings-form-renderer.js"), "utf8");
   const mspJs = fs.readFileSync(path.join(JS_DIR, "model-settings-panel.js"), "utf8");
-  const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_DIR);
 
-  assert.ok(uiJs.includes("isSettingsModalOpen()") && uiJs.includes("freezeForm"), "ui-panels.js must freeze settings form while modal is open");
+  assert.ok(uiJs.includes("isSettingsModalOpen()") && uiJs.includes("freezeForm"), "ui-panels.js/settings-form-renderer.js must freeze settings form while modal is open");
   assert.ok(mspJs.includes('mode: "city"'), "model-settings-panel.js must request city-only geocoding");
   assert.ok(QUICK_CITY_PRESETS.length >= 35, "Expanded neutral city presets");
   assert.ok(html.includes("手机端实时定位开启时优先生效，常驻城市作离线兜底"));

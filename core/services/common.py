@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import json
+from pathlib import Path
 import re
 from typing import Any
 
@@ -215,11 +217,39 @@ DEFAULT_CONFIG: dict[str, Any] = {
 CONFIG_SECTION_KEYS: tuple[str, ...] = (
     "basic",
     "visual",
+    "permissions",
     "geo_network",
     "ai_art_models",
     "autonomy",
     "advanced_server",
 )
+
+
+_SCHEMA_KEY_TO_SECTION_CACHE: dict[str, str] | None = None
+
+
+def get_config_key_to_section() -> dict[str, str]:
+    """Lazily map flat config keys to their canonical ``_conf_schema.json`` section name."""
+    global _SCHEMA_KEY_TO_SECTION_CACHE
+    if _SCHEMA_KEY_TO_SECTION_CACHE is not None:
+        return _SCHEMA_KEY_TO_SECTION_CACHE
+    mapping: dict[str, str] = {}
+    try:
+        schema_path = Path(__file__).resolve().parents[2] / "_conf_schema.json"
+        raw_schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        if isinstance(raw_schema, dict):
+            for sec_name, sec_def in raw_schema.items():
+                if (
+                    isinstance(sec_def, dict)
+                    and sec_def.get("type") == "object"
+                    and isinstance(sec_def.get("items"), dict)
+                ):
+                    for field_key in sec_def["items"]:
+                        mapping[str(field_key)] = str(sec_name)
+    except Exception:
+        mapping = {}
+    _SCHEMA_KEY_TO_SECTION_CACHE = mapping
+    return mapping
 
 
 def flatten_plugin_config(raw_config: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -228,24 +258,46 @@ def flatten_plugin_config(raw_config: Mapping[str, Any] | None) -> dict[str, Any
     Supports three layouts transparently:
     1. Grouped object sections (AstrBot v1.0.0+ Marketplace UI): ``{"basic": {"enabled": True}, ...}``
     2. Legacy flat configs (beta / unit tests): ``{"enabled": True, "user_home_city": "Suzhou"}``
-    3. Mixed upgrade configs (legacy flat + newly initialized default sections):
-       a non-default value edited inside a grouped section always wins; if the grouped section
-       still holds the untouched default, an existing non-default legacy flat value is preserved.
+    3. Mixed upgrade configs (legacy flat or migrated sections + newly initialized default sections):
+       canonical sections always take precedence over non-canonical sections regardless of JSON
+       key order, while preserving a customized legacy value if the canonical section still holds
+       the untouched default.
     """
     if not isinstance(raw_config, Mapping):
         return {}
 
-    section_values: dict[str, Any] = {}
+    key_to_section = get_config_key_to_section()
+    legacy_section_values: dict[str, Any] = {}
+    canonical_section_values: dict[str, Any] = {}
     top_values: dict[str, Any] = {}
+
+    # Iterate sections in deterministic canonical order (never raw dict insertion order).
+    for sec in CONFIG_SECTION_KEYS:
+        sec_val = raw_config.get(sec)
+        if not isinstance(sec_val, Mapping):
+            continue
+        for sub_k, sub_v in sec_val.items():
+            if sub_v is None:
+                continue
+            key_s = str(sub_k)
+            canonical_sec = key_to_section.get(key_s)
+            if not canonical_sec or canonical_sec == sec:
+                canonical_section_values[key_s] = sub_v
+            else:
+                legacy_section_values[key_s] = sub_v
+
     for k, v in raw_config.items():
-        if k in CONFIG_SECTION_KEYS and isinstance(v, Mapping):
-            for sub_k, sub_v in v.items():
-                if sub_v is not None:
-                    section_values[str(sub_k)] = sub_v
-        elif k not in CONFIG_SECTION_KEYS and v is not None:
+        if k not in CONFIG_SECTION_KEYS and v is not None:
             top_values[str(k)] = v
 
-    flat = dict(section_values)
+    flat = dict(legacy_section_values)
+    for k, v_can in canonical_section_values.items():
+        if k in flat:
+            default_val = DEFAULT_CONFIG.get(k, _UNSET)
+            if default_val is not _UNSET and v_can == default_val and flat[k] != default_val:
+                continue
+        flat[k] = v_can
+
     for k, v_top in top_values.items():
         if k not in flat:
             flat[k] = v_top

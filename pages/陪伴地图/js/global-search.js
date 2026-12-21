@@ -612,12 +612,17 @@ export class GlobalSearchPalette {
 
   async jumpToSettingField(targetId, opts = {}) {
     if (!targetId || typeof document === "undefined") return false;
-    ensurePhotoAutonomySettingsSection();
-    syncPhotoAutonomySettingsControls(store.state);
-    this.app?.ui?.openModal?.("modal-settings");
-    this.app?.ensureCinemaControllers?.();
     const request = this._settingJump = {};
     const owner = store.target;
+    if (this.app?.ensureModalDom) await this.app.ensureModalDom("modal-settings");
+    if (request !== this._settingJump || owner !== store.target) return false;
+    ensurePhotoAutonomySettingsSection();
+    syncPhotoAutonomySettingsControls(store.state);
+    await this.app?.ui?.openModal?.("modal-settings");
+    if (request !== this._settingJump || owner !== store.target) return false;
+    await this.app?.ensureCinemaControllers?.();
+    if (request !== this._settingJump || owner !== store.target) return false;
+    this.app?.mountV340SettingsLauncherBar?.();
     this.app?.modelSettings?.refreshProviders?.();
     if (opts.expandOfflinePanel || targetId === "settings-offline-packs-section") {
       const panel = await this.app?.ensureOfflinePacksUi?.();

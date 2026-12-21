@@ -3,6 +3,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,7 +58,7 @@ const searchMod = await import(toUrl("global-search-index.js"));
 const livingMod = await import(toUrl("indoor-living-effects.js"));
 const controls3dMod = await import(toUrl("map-controls-3d.js"));
 
-const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+const html = readAllPageMarkupSync(PAGE_DIR);
 const layoutCss = fs.readFileSync(path.join(STYLES_DIR, "layout.css"), "utf8");
 const mapViewsCss = fs.readFileSync(path.join(STYLES_DIR, "map-views.css"), "utf8");
 const v24Css = fs.readFileSync(path.join(STYLES_DIR, "v24-living.css"), "utf8");

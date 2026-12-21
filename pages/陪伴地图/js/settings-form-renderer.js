@@ -1,0 +1,213 @@
+/**
+ * 陪伴地图 · 设置面板表单值同步器 (settings-form-renderer.js)
+ * 从 ui-panels.js 拆出以精简首屏 boot-shell，仅在打开设置弹窗时按需加载。
+ */
+
+import { displayTheme } from "./theme-core.js";
+import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
+import { store } from "./state-store.js";
+import { renderAvatarSyncStatus } from "./linkage-diagnostics.js";
+
+function esc(str) {
+  return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+export function renderSettingsFormValues(ui, state, { forceForm = false } = {}) {
+  if (!state || typeof document === "undefined") return;
+  if (!document.getElementById("modal-settings")) return;
+  const cfg = state.config || {};
+  const freezeForm = !forceForm && ui.isSettingsModalOpen();
+  const activeTheme = displayTheme(state);
+
+  document.querySelectorAll("[data-pick-theme]").forEach((btn) => {
+    btn.classList.toggle("is-active", btn.getAttribute("data-pick-theme") === activeTheme);
+  });
+
+  if (!freezeForm) {
+    const setVal = (id, v) => {
+      const el = document.getElementById(id);
+      if (el && (forceForm || document.activeElement !== el)) el.value = v ?? "";
+    };
+    setVal("settings-engine-tier", cfg.map_engine_tier || "auto");
+    setVal("settings-default-map-style", cfg.default_map_style || "3d_buildings");
+    setVal("settings-route-line-mode", state.ui_prefs?.route_line_mode || cfg.route_line_mode || "arc_3d");
+    setVal("settings-realism", String(cfg.commute_realism_level ?? 1));
+    setVal("settings-world-familiarity", state.world?.world_familiarity || cfg.world_familiarity || "mostly_known");
+    setVal("settings-home-city", cfg.user_home_city || "");
+    setVal("settings-home-tz", cfg.user_home_timezone || state.user_home?.timezone || "Asia/Shanghai");
+    setVal("settings-role-tz-mode", cfg.role_timezone_mode || "follow_user");
+    const homeConfigured = Boolean(cfg.user_home_city || state.user_home?.city_configured);
+    setVal("settings-home-lat", homeConfigured ? (cfg.user_home_lat ?? state.user_home?.lat ?? "") : (cfg.user_home_lat ?? ""));
+    setVal("settings-home-lng", homeConfigured ? (cfg.user_home_lng ?? state.user_home?.lng ?? "") : (cfg.user_home_lng ?? ""));
+    setVal("settings-proxy-url", cfg.proxy_url ?? cfg.http_proxy ?? "");
+    const bypassArr = Array.isArray(cfg.proxy_bypass_domains)
+      ? cfg.proxy_bypass_domains
+      : ["localhost", "127.0.0.1", "::1", ".amap.com", "restapi.amap.com"];
+    setVal("settings-proxy-bypass", bypassArr.join(", "));
+    setVal("settings-avatar-mode", cfg.character_avatar_mode || state.avatar?.mode || "auto_sync");
+    setVal("settings-avatar-url", cfg.character_avatar_url ?? state.avatar?.custom_url ?? "");
+    setVal("settings-custom-image-url", cfg.custom_image_api_url || "");
+    setVal("settings-custom-image-model", cfg.custom_image_model || "");
+  }
+
+  const brandCustom = Boolean(state.brand_icon?.custom);
+  const brandSrc =
+    String(state.resolvedBrandIconSrc || "").trim() ||
+    (brandCustom && typeof apiClient?.brandIconUrl === "function"
+      ? apiClient.brandIconUrl(state.brand_icon?.version)
+      : "./assets/plugin-icon.png");
+  ui._syncBrandIconDom?.(brandSrc);
+  const brandBadge = document.getElementById("settings-brand-icon-badge");
+  const brandStatus = document.getElementById("settings-brand-icon-status");
+  if (brandBadge) {
+    brandBadge.textContent = brandCustom ? "已使用自定义图标" : "内置默认图标";
+    brandBadge.className = `mc-badge ${brandCustom ? "mc-badge-ok" : ""}`;
+  }
+  if (brandStatus) {
+    brandStatus.textContent = brandCustom
+      ? "当前左上角展示你的自定义插件图标（已开启首帧无闪烁缓存），点「恢复默认图标」可随时还原。"
+      : "当前使用默认插件图标；支持上传 PNG / JPEG / WebP（≤ 5 MB），点击左上角图标亦可直达更换。";
+  }
+
+  const roleName = state.scene_snapshot?.role_name || state.world?.role_name || "你的伙伴";
+  const avatarSrc = resolveSafeAvatarSrc(state, state.scene_snapshot, apiClient);
+  ui._renderAvatarNode(document.getElementById("settings-avatar-preview"), avatarSrc, roleName);
+  const avBadge = document.getElementById("settings-avatar-badge");
+  const avStatus = document.getElementById("settings-avatar-status");
+  const avSource = state.avatar?.source || "monogram";
+  const avDetail = state.avatar?.source_detail || "";
+  if (avBadge) {
+    const sourceText =
+      avSource === "companion_sync"
+        ? avDetail === "role_profile" || avDetail.includes("角色档案")
+          ? "已同步角色档案头像"
+          : "已同步陪伴头像"
+        : avSource === "custom_upload"
+        ? "自定义本地上传"
+        : avSource === "custom_url"
+        ? "自定义图片链接"
+        : "首字徽章";
+    avBadge.textContent = sourceText;
+    avBadge.className = `mc-badge ${avSource === "monogram" ? "" : "mc-badge-ok"}`;
+  }
+  if (avStatus) {
+    renderAvatarSyncStatus(avStatus, ui.state || state, { onOpenCottageAuth: () => ui.callbacks.onOpenCottageAuth?.() });
+  }
+
+  const proxyBadge = document.getElementById("settings-proxy-badge");
+  if (proxyBadge) {
+    const pUrl = String(cfg.proxy_url ?? cfg.http_proxy ?? "").trim();
+    const reachable = Boolean(state.engine_status?.proxy_reachable);
+    if (pUrl || cfg.proxy_configured) {
+      proxyBadge.textContent = reachable ? "代理已就绪" : "已填代理";
+      proxyBadge.className = `mc-badge ${reachable ? "mc-badge-ok" : "mc-badge-warn"}`;
+    } else {
+      proxyBadge.textContent = reachable ? "系统代理可用" : "自动检测/直连";
+      proxyBadge.className = `mc-badge ${reachable ? "mc-badge-ok" : ""}`;
+    }
+  }
+
+  if (!freezeForm) {
+    const autoArtCheck = document.getElementById("settings-auto-scene-art");
+    if (autoArtCheck) autoArtCheck.checked = Boolean(cfg.scene_auto_generate ?? cfg.auto_generate_scene_art);
+    const autoCooldownEl = document.getElementById("settings-scene-auto-cooldown");
+    if (autoCooldownEl) autoCooldownEl.value = String(cfg.scene_auto_generate_cooldown_minutes ?? 30);
+    const autoDailyEl = document.getElementById("settings-scene-auto-daily-limit");
+    if (autoDailyEl) autoDailyEl.value = String(cfg.scene_auto_generate_daily_limit ?? 8);
+    const liteCheck = document.getElementById("settings-lite-mode");
+    if (liteCheck) liteCheck.checked = Boolean(cfg.lite_performance_mode);
+  }
+
+  const quota = state.quota || {};
+  const used = Number(quota.used_count ?? 0);
+  const cap = Math.max(1, Number(quota.hard_cap ?? cfg.google_3d_monthly_cap ?? 800));
+  const pct = Math.min(100, Math.round((used / cap) * 100));
+
+  const badge = document.getElementById("settings-fuse-badge");
+  const fill = document.getElementById("settings-fuse-fill");
+  if (badge) {
+    badge.textContent = `${used} / ${cap} 会话`;
+    badge.className = `mc-badge ${pct >= 100 ? "mc-badge-risk" : pct >= 80 ? "mc-badge-warn" : "mc-badge-ok"}`;
+  }
+  if (fill) {
+    fill.style.width = `${pct}%`;
+    fill.className = `mc-fuse-fill${pct >= 100 ? " is-tripped" : pct >= 80 ? " is-warn" : ""}`;
+  }
+
+  const amapNote = document.getElementById("settings-amap-proxy-note");
+  if (amapNote) {
+    const proxyReady = Boolean(state.engine_status?.tiers?.tier2_china_direct?.amap_proxy_available || cfg.amap_proxy_available);
+    amapNote.hidden = !proxyReady;
+  }
+  if (!freezeForm) ui.callbacks.onSyncModelSettings?.(state);
+}
+
+export function renderWorkshopDrawer(ui, state) {
+  const select = document.getElementById("workshop-world-select");
+  if (select && (ui._worldOptions !== state.worlds || ui._worldPresets !== state.presets || ui._worldTarget !== store.target)) {
+    ui._worldOptions = state.worlds;
+    ui._worldPresets = state.presets;
+    ui._worldTarget = store.target;
+    select.replaceChildren();
+    const worlds = state.worlds || [];
+    const add = (kind, label, rows) => {
+      if (!rows.length) return;
+      const group = document.createElement("optgroup");
+      group.label = label;
+      for (const row of rows) {
+        const id = kind === "world" ? row.world_id : row.preset_id || row.template_id;
+        if (!id) continue;
+        const option = new Option(row.name || id, id, false, kind === "world" && id === store.target.world_id);
+        option.dataset.kind = kind;
+        group.appendChild(option);
+      }
+      select.appendChild(group);
+    };
+    add("world", "已载入世界", worlds);
+    const existing = new Set(worlds.map((w) => w.world_id));
+    add("preset", "开箱预设包", (state.presets || []).filter((p) => !existing.has(p.preset_id || p.template_id)));
+    select.disabled = state.scope !== "private" || !!ui._photoPinAppRef?._switching;
+  }
+
+  const dragBtn = document.getElementById("btn-toggle-drag-edit");
+  if (dragBtn) {
+    dragBtn.classList.toggle("is-active", Boolean(state.workshopEditMode));
+    dragBtn.textContent = state.workshopEditMode ? "✅ 退出拖拽编辑" : "✋ 开启拖拽编辑";
+  }
+  document.getElementById("fab-drag-edit")?.classList.toggle("is-active", Boolean(state.workshopEditMode));
+  const connBtn = document.getElementById("btn-toggle-connect-mode");
+  if (connBtn) {
+    connBtn.classList.toggle("is-active", Boolean(state.connectingFromPlaceId));
+    connBtn.textContent = state.connectingFromPlaceId ? "🔗 取消连线模式" : "🔗 连接路线模式";
+  }
+
+  const placeList = document.getElementById("workshop-place-list");
+  const placeCount = document.getElementById("workshop-place-count");
+  const places = state.places || [];
+  if (placeCount) placeCount.textContent = `${places.length} 处`;
+  const calBtn = document.getElementById("btn-calibrate-world-places");
+  if (calBtn) calBtn.hidden = state.world?.mode === "custom" || !places.length;
+  if (placeList && (ui._workshopPlaces !== places || ui._placeTarget !== store.target)) {
+    ui._workshopPlaces = places;
+    const target = (ui._placeTarget = store.target);
+    placeList.innerHTML = places
+      .map(
+        (p) => `
+        <div class="mc-dest-item">
+          <div class="mc-dest-info">
+            <div class="mc-dest-name">${esc(p.name)}</div>
+            <div class="mc-dest-meta">${esc(p.city || p.region_name || "")} · ${esc(p.kind || "地标")}</div>
+          </div>
+          <button type="button" class="mc-btn mc-btn-sm" data-edit-place="${esc(p.place_id)}">编辑</button>
+        </div>
+      `
+      )
+      .join("");
+    placeList.querySelectorAll("[data-edit-place]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const p = places.find((item) => item.place_id === btn.getAttribute("data-edit-place"));
+        if (p && target === store.target && btn.isConnected) ui._photoPinAppRef?.placeEditor?.edit(p);
+      });
+    });
+  }
+}

@@ -12,6 +12,7 @@ import { toggleQuickChat, closeQuickChat } from "./quick-chat-slot.js";
 import { store } from "./state-store.js";
 import { isImeEventGuarded } from "./ime-guard.js";
 import { resolveAppRelativeUrl } from "./api-client.js";
+import wikiGuardPatterns from "./wiki-guard-patterns.json" with { type: "json" };
 
 const _wikiClientCache = new Map();
 const _svClientCache = new Map();
@@ -132,8 +133,8 @@ export async function resolveProxiedImageUrl(upstreamUrl, apiClient) {
 // ==================== 3. Wikipedia / Wikimedia Commons 知识卡片客户端 ====================
 
 export const MAX_WIKI_SEARCH_DISTANCE_KM = 60.0;
-const WIKI_DISASTER_ZH_RE = /空難|空难|事故|墜機|坠机|海難|海难|謀殺|谋杀|兇殺|凶杀|暗殺|暗杀|戰役|战役|大屠殺|大屠杀|災難|灾难|襲擊|袭击|恐怖|政變|政变|撞船|出軌|出轨|火災|火灾|爆炸/;
-const WIKI_DISASTER_EN_RE = /\b(?:crash|flight\s+\d+|disaster|accident|murder|assassination|massacre|battle|siege|shooting|bombing|attack|derailment|sinking|hijacking|fire)\b/i;
+const WIKI_DISASTER_ZH_RE = new RegExp(wikiGuardPatterns.zh);
+const WIKI_DISASTER_EN_RE = new RegExp(wikiGuardPatterns.en, "i");
 
 export function splitBilingualWikiQuery(rawQuery = "") {
   const text = String(rawQuery || "").trim();
@@ -656,7 +657,7 @@ export function openStreetViewModal(
         return;
       }
     } catch (_) {}
-    void toggleQuickChat(qcSlot, quickChatBtn, () => import("./quick-chat-composer.js?v=1.1.1"), {
+    void toggleQuickChat(qcSlot, quickChatBtn, () => import("./quick-chat-composer.js?v=1.2.0"), {
       context: ctx,
       getContext: buildStreetViewChatContext,
       apiClient: apiClient || undefined,

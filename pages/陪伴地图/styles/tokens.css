@@ -158,9 +158,18 @@
   --mc-sky-afternoon: #c99a67;
   --mc-sky-sunset: #c97542;
   --mc-sky-dusk: #786596;
+  --mc-sky-blue-hour: #355084;
   --mc-sky-night: #253459;
   --mc-sky-rain: #586f82;
   --mc-sky-snow: #849eb5;
+
+  /* 此刻场景舞台 (VN Stage) 建筑明信片天光渐变令牌 */
+  --mc-vn-sky-dawn-top: #485d7d; --mc-vn-sky-dawn-mid: #bf8f7e; --mc-vn-sky-dawn-bot: #ecc6a7; --mc-vn-sky-dawn-accent: #f8d8a8;
+  --mc-vn-sky-morning-top: #5a82a6; --mc-vn-sky-morning-mid: #9cb9cf; --mc-vn-sky-morning-bot: #e5ded0; --mc-vn-sky-morning-accent: #fff3d1;
+  --mc-vn-sky-day-top: #4c6a8a; --mc-vn-sky-day-mid: #8ca4b8; --mc-vn-sky-day-bot: #dad1c1; --mc-vn-sky-day-accent: #f7deb0;
+  --mc-vn-sky-dusk-top: #272d4d; --mc-vn-sky-dusk-mid: #854c57; --mc-vn-sky-dusk-bot: #d89566; --mc-vn-sky-dusk-accent: #ffd296;
+  --mc-vn-sky-blue-top: #141e3c; --mc-vn-sky-blue-mid: #2c4373; --mc-vn-sky-blue-bot: #5f7aa8; --mc-vn-sky-blue-accent: #f7d08a;
+  --mc-vn-sky-night-top: #0b1222; --mc-vn-sky-night-mid: #17243f; --mc-vn-sky-night-bot: #263654; --mc-vn-sky-night-accent: #f5c978;
   --mc-sky-scrim: rgba(14, 18, 28, 0.42);
   --mc-sky-scrim-deep: rgba(12, 16, 26, 0.52);
   --mc-sky-edge-scrim: rgba(10, 14, 24, 0.24);
@@ -236,6 +245,7 @@
 @layer themes {
 /* 官方主题 1 / 6：晨雾 (dawn · 默认主题，与陪伴小屋 dawn 100% 同源) */
 :root,
+:root[data-map-theme="dawn"],
 :root[data-theme="dawn"],
 [data-theme="dawn"],
 :root[data-theme="muji_paper"],
@@ -244,8 +254,8 @@
 [data-theme="classical_copper"],
 :root[data-theme="warm_cream"],
 [data-theme="warm_cream"],
-:root[data-theme="light"],
-[data-theme="light"],
+:root:not([data-map-theme])[data-theme="light"],
+[data-theme="light"]:not([data-map-theme]),
 :root[data-theme="mist"],
 [data-theme="mist"] {
   color-scheme: light;
@@ -352,6 +362,7 @@
 /* ============================================================================
    官方主题 2 / 6：庭院 (courtyard · 日间清爽草绿与天光)
    ============================================================================ */
+:root[data-map-theme="courtyard"],
 :root[data-theme="courtyard"],
 [data-theme="courtyard"],
 :root[data-theme="courtyard_sage"],
@@ -463,6 +474,7 @@
 /* ============================================================================
    官方主题 3 / 6：暮色 (dusk · 偏深暖的琥珀与陶土)
    ============================================================================ */
+:root[data-map-theme="dusk"],
 :root[data-theme="dusk"],
 [data-theme="dusk"],
 :root[data-theme="dusk_amber"],
@@ -574,14 +586,15 @@
 /* ============================================================================
    官方主题 4 / 6：夜读 (night · 低照度靛蓝与月白，夜间查看)
    ============================================================================ */
+:root[data-map-theme="night"],
 :root[data-theme="night"],
 [data-theme="night"],
 :root[data-theme="starlight_blueprint"],
 [data-theme="starlight_blueprint"],
 :root[data-theme="midnight_ink"],
 [data-theme="midnight_ink"],
-:root[data-theme="dark"],
-[data-theme="dark"] {
+:root:not([data-map-theme])[data-theme="dark"],
+[data-theme="dark"]:not([data-map-theme]) {
   color-scheme: dark;
   --mc-scheme: dark;
   --mc-canvas: #15171f;
@@ -685,6 +698,7 @@
 /* ============================================================================
    官方主题 5 / 6：深林 (walnut · 胡桃木与苔绿的深色，暖而稳)
    ============================================================================ */
+:root[data-map-theme="walnut"],
 :root[data-theme="walnut"],
 [data-theme="walnut"],
 :root[data-theme="walnut_study"],
@@ -792,6 +806,7 @@
 /* ============================================================================
    官方主题 6 / 6：高对比 (contrast · 纯黑白加高饱和强调，弱视与强光友好)
    ============================================================================ */
+:root[data-map-theme="contrast"],
 :root[data-theme="contrast"],
 [data-theme="contrast"],
 :root[data-theme="high_contrast"],
@@ -1069,26 +1084,20 @@ p {
 
 @layer themes {
 /* 高对比主题强化轮廓与焦点可见性 */
-:root[data-theme="contrast"] .mc-card,
-:root[data-theme="contrast"] .mc-btn,
-:root[data-theme="contrast"] .mc-live-pill,
-:root[data-theme="contrast"] .mc-distance-pill,
-:root[data-theme="contrast"] .mc-spatial-activity-pill,
-:root[data-theme="contrast"] .mc-dream-card,
-:root[data-theme="high_contrast"] .mc-card,
-:root[data-theme="high_contrast"] .mc-btn {
-  border-color: var(--mc-line-firm);
-}
+:is(:root[data-map-theme="contrast"], :root[data-theme="contrast"], :root[data-theme="high_contrast"]) :is(
+  .mc-card, .mc-btn, .mc-live-pill, .mc-distance-pill, .mc-spatial-activity-pill, .mc-dream-card
+) { border-color: var(--mc-line-firm); }
 
-:is(:root[data-theme="contrast"], :root[data-theme="high_contrast"]) :is(
+:is(:root[data-map-theme="contrast"], :root[data-theme="contrast"], :root[data-theme="high_contrast"]) :is(
   .mc-ge-search-bar, .mc-ge-search-dropdown, .mc-ge-knowledge-card, .mc-ge-tools-popover,
   .mc-ge-telemetry-bar, .mc-ge-compass-popover, .mc-ge-standalone-popover, .mc-photo3d-sheet,
   .mc-ge-circle-btn, .mc-ge-zoom-pill
 ) { border-width: 2px; border-color: var(--mc-hud-glass-border); }
 
 /* 深色主题 & 暗色底图（卫星/夜景/太空）平滑切深色磨砂玻璃 HUD，主色仍遵循当前主题令牌 */
+:root[data-map-theme="night"], :root[data-map-theme="walnut"],
 :root[data-theme="night"], :root[data-theme="walnut"], :root[data-theme="starlight_blueprint"],
-:root[data-theme="midnight_ink"], :root[data-theme="dark"], :root[data-theme="walnut_study"],
+:root[data-theme="midnight_ink"], :root:not([data-map-theme])[data-theme="dark"], :root[data-theme="walnut_study"],
 :root[data-theme="botanical_dark"], :root:where([data-embed="android"][data-embed-theme="dark"]),
 #map-layer-world.is-dark-basemap, #map-layer-world.is-globe-space {
   --mc-hud-surface: #121a2a; --mc-hud-surface-deep: #0d1422; --mc-hud-surface-sunken: #0a101b;
@@ -1109,8 +1118,9 @@ p {
     --mc-veil: color-mix(in srgb, var(--mc-surface) 95%, transparent);
     --mc-veil-strong: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
   }
+  :root[data-map-theme="night"], :root[data-map-theme="walnut"],
   :root[data-theme="night"], :root[data-theme="walnut"], :root[data-theme="starlight_blueprint"],
-  :root[data-theme="midnight_ink"], :root[data-theme="dark"], :root[data-theme="walnut_study"],
+  :root[data-theme="midnight_ink"], :root:not([data-map-theme])[data-theme="dark"], :root[data-theme="walnut_study"],
   :root[data-theme="botanical_dark"], :root:where([data-embed="android"][data-embed-theme="dark"]),
   #map-layer-world.is-dark-basemap, #map-layer-world.is-globe-space {
     --mc-hud-glass-bg: rgba(16, 23, 38, 0.95);

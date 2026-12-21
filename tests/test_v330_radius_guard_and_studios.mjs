@@ -9,6 +9,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -280,7 +281,7 @@ test("Unified 5-Tier CSS/JS/HTML Border-Radius Guard (G1-G7): 6 canonical tokens
 // =====================================================================
 
 test("v3.3.0 Copy Upgrade: index.html & app.js use 室内空间 / 进入空间 with ZERO outdated 3D 空间 / 室内平面 / 进屋平面", () => {
-  const html = fs.readFileSync(path.join(PAGE_ROOT, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_ROOT);
   const appJs = fs.readFileSync(path.join(JS_ROOT, "app.js"), "utf8");
 
   assert.ok(html.includes("室内空间"), "index.html must label indoor view as 室内空间");
@@ -300,7 +301,7 @@ test("v3.3.0 Full-Canvas World & Decor Studio: <=900L, read-only preview, impact
   const wsPagePath = path.join(JS_ROOT, "world-studio-page.js");
   const wsPageSrc = fs.readFileSync(wsPagePath, "utf8");
   const wsCtrlSrc = fs.readFileSync(path.join(JS_ROOT, "world-studio-controller.js"), "utf8");
-  const html = fs.readFileSync(path.join(PAGE_ROOT, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_ROOT);
   const layoutCss = fs.readFileSync(path.join(STYLES_ROOT, "layout.css"), "utf8");
 
   const lines = wsPageSrc.split(/\r?\n/).length;
@@ -364,7 +365,7 @@ test("v3.3.0 Full-Canvas World & Decor Studio: <=900L, read-only preview, impact
   assert.ok(assetVer === metaVer || (metaVer === "1.1.0" && assetVer === "1.1.1"), `mc-asset-version (${assetVer}) must align with metadata (${metaVer}) or target 1.1.1`);
   const escVer = assetVer.replace(/\./g, "\\.");
   assert.match(html, new RegExp(`\\.\\/(?:styles\\/tokens|dist\\/app)\\.css\\?v=${escVer}\\b`), "CSS links must include current version cache-buster");
-  assert.match(html, new RegExp(`\\.\\/js\\/app\\.js\\?v=${escVer}\\b`), "Root app.js module must include current version cache-buster");
+  assert.match(html, new RegExp(`\\.\\/(?:dist\\/boot|js\\/app)\\.js\\?v=${escVer}\\b`), "Root boot/app module must include current version cache-buster");
 });
 
 // =====================================================================

@@ -171,8 +171,8 @@
   background: var(--mc-hud-glass-bg);
   border: 1px solid var(--mc-hud-glass-border);
   box-shadow: var(--mc-hud-glass-shadow);
-  backdrop-filter: blur(12px) saturate(1.12);
-  -webkit-backdrop-filter: blur(12px) saturate(1.12);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   flex-wrap: wrap;
 }
 
@@ -221,8 +221,8 @@
   font-size: var(--mc-text-2xs);
   color: var(--mc-hud-text-strong);
   box-shadow: var(--mc-hud-glass-shadow);
-  backdrop-filter: blur(12px) saturate(1.12);
-  -webkit-backdrop-filter: blur(12px) saturate(1.12);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   white-space: nowrap;
   max-width: min(360px, 52vw);
   overflow: hidden;
@@ -403,8 +403,8 @@
   font-size: var(--mc-text-xs);
   font-weight: 600;
   box-shadow: var(--mc-hud-glass-shadow);
-  backdrop-filter: blur(12px) saturate(1.12);
-  -webkit-backdrop-filter: blur(12px) saturate(1.12);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   transition: background var(--mc-dur-fast) var(--mc-ease), border-color var(--mc-dur-fast) var(--mc-ease), color var(--mc-dur-fast) var(--mc-ease);
   white-space: nowrap;
 }
@@ -440,8 +440,8 @@
   background: var(--mc-hud-glass-bg-strong);
   border: 1px solid var(--mc-hud-glass-border);
   box-shadow: var(--mc-hud-glass-shadow);
-  backdrop-filter: blur(14px) saturate(1.14);
-  -webkit-backdrop-filter: blur(14px) saturate(1.14);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   z-index: var(--mc-z-popover);
 }
 
@@ -1408,6 +1408,7 @@ body.map-interacting .mc-fab-btn {
 #map-layer-world.is-interacting .mc-hud-travel-eta,
 body.map-interacting #map-layer-world .mc-map-pill-group,
 body.map-interacting #map-layer-world .mc-ge-vp-bar,
+body.map-interacting #map-layer-world .mc-ge-vp-menu-btn,
 body.map-interacting #map-layer-world .mc-ge-solar-badge,
 body.map-interacting #map-layer-world .mc-ge-zoom-pill,
 body.map-interacting #map-layer-world .mc-ge-telemetry-bar,
@@ -1415,6 +1416,8 @@ body.map-interacting #map-layer-world .mc-ge-search-bar,
 body.map-interacting #map-layer-world .mc-ge-search-box,
 body.map-interacting #map-layer-world .mc-ge-gps-status-pill,
 body.map-interacting #map-layer-world .mc-ge-circle-btn,
+body.map-interacting #map-layer-world .mc-map-pill-group,
+body.map-interacting #map-layer-world .mc-engine-badge,
 body.map-interacting #map-layer-world .mc-fab-btn {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
@@ -1481,8 +1484,8 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   background: var(--mc-hud-glass-bg);
   border: 1px solid var(--mc-hud-glass-border);
   box-shadow: var(--mc-hud-glass-shadow);
-  backdrop-filter: blur(12px) saturate(1.12);
-  -webkit-backdrop-filter: blur(12px) saturate(1.12);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   transition: border-color 160ms ease, box-shadow 160ms ease, background 160ms ease;
 }
 
@@ -1790,8 +1793,8 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   font-size: var(--mc-text-2xs);
   font-weight: 600;
   box-shadow: var(--mc-hud-glass-shadow);
-  backdrop-filter: blur(12px) saturate(1.12);
-  -webkit-backdrop-filter: blur(12px) saturate(1.12);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   cursor: pointer;
   transition: background var(--mc-dur-fast) var(--mc-ease), border-color var(--mc-dur-fast) var(--mc-ease);
 }
@@ -1814,8 +1817,8 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   background: var(--mc-hud-glass-bg-strong);
   border: 1px solid var(--mc-hud-glass-border);
   box-shadow: var(--mc-hud-glass-shadow);
-  backdrop-filter: blur(14px) saturate(1.14);
-  -webkit-backdrop-filter: blur(14px) saturate(1.14);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .mc-ge-vp-popover[hidden] {
@@ -2397,8 +2400,8 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   justify-content: center;
   cursor: pointer;
   box-shadow: var(--mc-hud-glass-shadow);
-  backdrop-filter: blur(12px) saturate(1.12);
-  -webkit-backdrop-filter: blur(12px) saturate(1.12);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   transition: transform 140ms ease, background 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 
@@ -2442,8 +2445,8 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   background: var(--mc-hud-glass-bg);
   border: 1px solid var(--mc-hud-glass-border);
   box-shadow: var(--mc-hud-glass-shadow);
-  backdrop-filter: blur(12px) saturate(1.12);
-  -webkit-backdrop-filter: blur(12px) saturate(1.12);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .mc-ge-zoom-btn {
@@ -2473,8 +2476,8 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   background: var(--mc-hud-glass-bg-strong);
   border: 1px solid var(--mc-hud-glass-border);
   box-shadow: var(--mc-hud-glass-shadow);
-  backdrop-filter: blur(14px) saturate(1.14);
-  -webkit-backdrop-filter: blur(14px) saturate(1.14);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2565,8 +2568,8 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   border: 1px solid var(--mc-hud-glass-border);
   color: var(--mc-hud-text-soft);
   box-shadow: var(--mc-hud-glass-shadow);
-  backdrop-filter: blur(12px) saturate(1.12);
-  -webkit-backdrop-filter: blur(12px) saturate(1.12);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -4185,6 +4188,10 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   border-color: var(--mc-hud-accent);
   color: var(--mc-hud-text-strong);
 }
+:root[data-map-theme="dawn"] #btn-ge-search-help,
+:root[data-map-theme="courtyard"] #btn-ge-search-help,
+:root[data-map-theme="dusk"] #btn-ge-search-help,
+:root[data-map-theme="contrast"] #btn-ge-search-help,
 :root[data-theme="dawn"] #btn-ge-search-help,
 :root[data-theme="courtyard"] #btn-ge-search-help,
 :root[data-theme="dusk"] #btn-ge-search-help,
@@ -4197,6 +4204,10 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   border-color: var(--mc-line-firm);
   color: var(--mc-text-strong);
 }
+:root[data-map-theme="dawn"] #btn-ge-search-help:hover,
+:root[data-map-theme="courtyard"] #btn-ge-search-help:hover,
+:root[data-map-theme="dusk"] #btn-ge-search-help:hover,
+:root[data-map-theme="contrast"] #btn-ge-search-help:hover,
 :root[data-theme="dawn"] #btn-ge-search-help:hover,
 :root[data-theme="courtyard"] #btn-ge-search-help:hover,
 :root[data-theme="dusk"] #btn-ge-search-help:hover,
@@ -4956,10 +4967,12 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   display: none;
 }
 
+:root[data-map-theme="contrast"] .mc-sky-ribbon,
 :root[data-theme="contrast"] .mc-sky-ribbon {
   border-width: 2px;
 }
 
+:root[data-map-theme="contrast"] .mc-sky-ribbon-badge,
 :root[data-theme="contrast"] .mc-sky-ribbon-badge {
   border-width: 1.5px;
   animation: none;

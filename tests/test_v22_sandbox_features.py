@@ -135,7 +135,7 @@ class TestV22HttpAndBridgeEndToEnd(AioHTTPTestCase):
         self.svc = MapCompanionService(
             plugin_root=ROOT,
             data_dir=self.tmp_path / "data",
-            config={},
+            config={"enable_online_routing": False},
             offline_weather_only=True,
         )
         self.bridge = CompanionBridge(self.svc)

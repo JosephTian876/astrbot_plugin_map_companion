@@ -24,7 +24,7 @@ from . import diagnostics
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "astrbot-map-companion"
-MCP_SERVER_VERSION = "1.1.1"
+MCP_SERVER_VERSION = "1.2.0"
 
 # Canonical 3 high-cohesion domain tools exposed over external MCP (sorted alphabetically for deterministic caching)
 MCP_CORE_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
@@ -41,7 +41,7 @@ MCP_CORE_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                 },
                 "query": {"type": "string", "description": "可选关键词或 check 模式(nearby|route|weather|memories|album)"},
                 "target": {"type": "string", "description": "look 目标：auto | room | map | both"},
-                "include_image": {"type": "boolean", "description": "look 模式是否附带 JPEG 画面（默认 true）"},
+                "include_image": {"type": "boolean", "description": "look 模式是否附带 JPEG 画面（默认 false）"},
                 "place_id": {"type": "string", "description": "可选地标 ID"},
                 "room_id": {"type": "string", "description": "可选房间 ID"},
             },

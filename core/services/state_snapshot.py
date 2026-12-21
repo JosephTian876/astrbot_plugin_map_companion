@@ -58,12 +58,114 @@ DEFAULT_SYNC_CAPABILITY_SPECS: tuple[tuple[str, str, str], ...] = (
     ("device_context.read", "手机定位共鸣", "读取手机端位置与近况以计算实时距离与同频弧线"),
 )
 
+# Extended CEP v2 capabilities (previously hidden behind "5/5 full") grouped by tier.
+# Tuple format: (capability_key, tier, zh_label, zh_description)
+EXTENDED_LINKAGE_CAPABILITY_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("scene_chat.reply", "standard", "点哪聊哪 · 人设轻语", "在地图或室内点击地点时以伙伴真实人设轻声回复"),
+    ("memory.sync", "standard", "双向记忆同步", "与「我会牢牢记住你」互通旅途足迹、地点回忆与永久里程碑"),
+    ("image.generate", "standard", "复用小屋生图引擎", "直接复用陪伴主插件的角色参考图与绘景通道生成此刻场景"),
+    ("artifacts.read", "standard", "自拍自动钉图", "将陪伴日常自拍与生活照自动钉入对应地点照片墙"),
+    ("album.write", "standard", "场景画作同步相册", "将地图绘制的此刻场景画同步存入陪伴小屋图库"),
+    ("role_activities.read", "standard", "伴随活动同频", "同步「一起看 / 玩游戏 / 直播」等实时活动状态，避免时空割裂"),
+    ("afterglow.record", "standard", "旅途余韵回响", "抵达新地点或结束出行后向对话上下文写入自然旅途余韵"),
+    ("scene_chat.deliver", "autonomous", "轻语同步私聊", "将地图内「点哪聊哪」的互动轻语同步投递回私聊窗口"),
+    ("proactive.signal", "autonomous", "旅途主动分享信号", "允许伙伴在抵达新地点时通过主插件主动节奏发起分享"),
+    ("media_moment.submit", "autonomous", "到站留影自主分享", "允许伙伴在遵守频率上限的前提下将风景留影分享给你"),
+    ("external_state.read", "autonomous", "读取扩展状态总线", "读取陪伴小屋外部扩展总线状态以便多插件协同"),
+)
+
+STANDARD_LINKAGE_CAPABILITIES: tuple[str, ...] = DEFAULT_SYNC_CAPABILITIES + tuple(
+    key for key, tier, _, _ in EXTENDED_LINKAGE_CAPABILITY_SPECS if tier == "standard"
+)
+FULL_LINKAGE_CAPABILITIES: tuple[str, ...] = DEFAULT_SYNC_CAPABILITIES + tuple(
+    key for key, _, _, _ in EXTENDED_LINKAGE_CAPABILITY_SPECS
+)
+
+LINKAGE_PRESETS: dict[str, dict[str, Any]] = {
+    "basic": {
+        "id": "basic",
+        "label": "基础只读同步（5 项）",
+        "description": "同步头像、今日日程、实况天气、小屋主题、室内房间与手机定位共鸣。",
+        "capabilities": list(DEFAULT_SYNC_CAPABILITIES),
+    },
+    "standard": {
+        "id": "standard",
+        "label": "标准陪伴联动（12 项 · 推荐）",
+        "description": "在基础同步上解锁「点哪聊哪」、双向记忆里程碑、复用小屋画图、自拍钉图、活动同频与旅途余韵。",
+        "capabilities": list(STANDARD_LINKAGE_CAPABILITIES),
+    },
+    "full": {
+        "id": "full",
+        "label": "完整自主旅途分享（16 项）",
+        "description": "包含全部标准联动能力，并允许轻语同步私聊及到站自主留影分享。",
+        "capabilities": list(FULL_LINKAGE_CAPABILITIES),
+    },
+}
+
 _LINKAGE_STATUS_LABELS: dict[str, str] = {
     "standalone": "独立运行模式",
     "pending_authorization": "已发现陪伴小屋 · 待开启同步",
     "partial": "已联动陪伴插件（部分未同步）",
     "full": "已联动陪伴插件",
 }
+
+_CAPABILITY_TIER_LABELS: dict[str, str] = {
+    "standalone": "独立运行模式",
+    "pending": "待开启授权",
+    "partial_basic": "基础联动未完整",
+    "basic": "基础已联动（进阶能力待解锁）",
+    "standard": "标准陪伴联动已就绪",
+    "full": "完整陪伴联动已就绪",
+}
+
+
+def _build_extended_capability_items(
+    *,
+    connected: bool,
+    bound: bool,
+    granted_set: set[str],
+    unavailable_set: set[str],
+    all_legacy_granted: bool = False,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for key, tier, label, desc in EXTENDED_LINKAGE_CAPABILITY_SPECS:
+        if not connected:
+            st = "unavailable"
+            ok_cap = False
+        elif all_legacy_granted:
+            st = "granted"
+            ok_cap = True
+        elif key in unavailable_set:
+            st = "unavailable"
+            ok_cap = False
+        elif bound and key in granted_set:
+            st = "granted"
+            ok_cap = True
+        else:
+            st = "pending"
+            ok_cap = False
+        out.append({
+            "key": key,
+            "tier": tier,
+            "label": label,
+            "description": desc,
+            "granted": ok_cap,
+            "status": st,
+            "default_sync": False,
+        })
+    return out
+
+
+def _multi_target_hint(reason: str) -> str:
+    clean = str(reason or "").strip().lower()
+    if clean == "ambiguous_target":
+        return (
+            "检测到陪伴小屋存在多个私聊通道（例如 QQ + Android App）或多个人设，"
+            "系统已按安全策略暂停自动授权；请前往陪伴小屋扩展页勾选当前要联动的私聊账号，或在地图「私聊与群聊权限边界」设置中填写你的主人账号。"
+        )
+    if clean == "account_not_authorized":
+        return "陪伴小屋尚未授权地图访问当前私聊窗口；前往小屋扩展页一键确认「标准陪伴联动」即可立即生效。"
+    return ""
 
 
 def derive_linkage_diagnostics(
@@ -98,19 +200,34 @@ def derive_linkage_diagnostics(
             }
             for key, label, desc in DEFAULT_SYNC_CAPABILITY_SPECS
         ]
+        ext_items = _build_extended_capability_items(
+            connected=False, bound=False, granted_set=set(), unavailable_set=set()
+        )
         return "standalone", {
             "status": "standalone",
+            "capability_tier": "standalone",
+            "capability_tier_label": _CAPABILITY_TIER_LABELS["standalone"],
             "bridge_tier": tier,
             "connected": False,
             "authorized": False,
             "bound": False,
             "reason": "",
+            "multi_target_hint": "",
             "label": _LINKAGE_STATUS_LABELS["standalone"],
             "default_capabilities": list(DEFAULT_SYNC_CAPABILITIES),
             "granted_count": 0,
             "total_default_count": len(DEFAULT_SYNC_CAPABILITIES),
             "missing_default_capabilities": list(DEFAULT_SYNC_CAPABILITIES),
             "capabilities": items,
+            "extended_capabilities": ext_items,
+            "all_granted_count": 0,
+            "all_total_count": len(items) + len(ext_items),
+            "missing_standard_capabilities": list(STANDARD_LINKAGE_CAPABILITIES),
+            "missing_autonomous_capabilities": [
+                k for k, t, _, _ in EXTENDED_LINKAGE_CAPABILITY_SPECS if t == "autonomous"
+            ],
+            "recommended_preset": "standard",
+            "presets": LINKAGE_PRESETS,
         }
 
     if perms is not None:
@@ -155,19 +272,59 @@ def derive_linkage_diagnostics(
             status = "full"
         else:
             status = "partial"
+        ext_items = _build_extended_capability_items(
+            connected=True,
+            bound=bound,
+            granted_set=granted_set,
+            unavailable_set=unavailable_set,
+        )
+        offered_ext = [it for it in ext_items if it["status"] != "unavailable"]
+        granted_ext_count = sum(1 for it in ext_items if it["granted"])
+        missing_standard = [
+            it["key"]
+            for it in (*items, *ext_items)
+            if it["key"] in STANDARD_LINKAGE_CAPABILITIES and it["status"] == "pending"
+        ]
+        missing_autonomous = [
+            it["key"]
+            for it in ext_items
+            if it["tier"] == "autonomous" and it["status"] == "pending"
+        ]
+        all_offered_total = offered_defaults + len(offered_ext)
+        all_granted_total = granted_defaults + granted_ext_count
+        if not authorized:
+            cap_tier = "pending"
+        elif missing_defaults:
+            cap_tier = "partial_basic"
+        elif missing_standard:
+            cap_tier = "basic"
+        elif missing_autonomous:
+            cap_tier = "standard"
+        else:
+            cap_tier = "full"
         return status, {
             "status": status,
+            "capability_tier": cap_tier,
+            "capability_tier_label": _CAPABILITY_TIER_LABELS[cap_tier],
             "bridge_tier": tier,
             "connected": True,
             "authorized": authorized,
             "bound": bound,
             "reason": reason,
+            "multi_target_hint": _multi_target_hint(reason),
             "label": _LINKAGE_STATUS_LABELS[status],
             "default_capabilities": list(DEFAULT_SYNC_CAPABILITIES),
             "granted_count": granted_defaults,
             "total_default_count": len(DEFAULT_SYNC_CAPABILITIES),
             "missing_default_capabilities": missing_defaults,
             "capabilities": items,
+            "extended_capabilities": ext_items,
+            "all_granted_count": all_granted_total,
+            "all_total_count": all_offered_total or (len(items) + len(ext_items)),
+            "missing_standard_capabilities": missing_standard,
+            "missing_autonomous_capabilities": missing_autonomous,
+            "recommended_preset": "standard" if missing_standard else ("full" if missing_autonomous else "full"),
+            "presets": LINKAGE_PRESETS,
         }
 
     # Non-CEP-v2 connected tiers (tier0_readonly / cep_v1 / legacy_world_provider)
@@ -188,19 +345,36 @@ def derive_linkage_diagnostics(
                 "status": "granted" if ok_cap else "unavailable",
                 "default_sync": True,
             })
+        all_ext_unavailable = {key for key, _, _, _ in EXTENDED_LINKAGE_CAPABILITY_SPECS}
+        ext_items = _build_extended_capability_items(
+            connected=True,
+            bound=False,
+            granted_set=set(),
+            unavailable_set=all_ext_unavailable,
+        )
         return "partial", {
             "status": "partial",
+            "capability_tier": "partial_basic",
+            "capability_tier_label": _CAPABILITY_TIER_LABELS["partial_basic"],
             "bridge_tier": tier,
             "connected": True,
             "authorized": True,
             "bound": bool(binding.get("bound", False)),
             "reason": "tier0_readonly",
+            "multi_target_hint": "",
             "label": _LINKAGE_STATUS_LABELS["partial"],
             "default_capabilities": list(DEFAULT_SYNC_CAPABILITIES),
             "granted_count": len(readonly_granted),
             "total_default_count": len(DEFAULT_SYNC_CAPABILITIES),
             "missing_default_capabilities": missing_defaults,
             "capabilities": items,
+            "extended_capabilities": ext_items,
+            "all_granted_count": len(readonly_granted),
+            "all_total_count": len(items) + len(ext_items),
+            "missing_standard_capabilities": [],
+            "missing_autonomous_capabilities": [],
+            "recommended_preset": "",
+            "presets": LINKAGE_PRESETS,
         }
 
     items = [
@@ -214,19 +388,36 @@ def derive_linkage_diagnostics(
         }
         for key, label, desc in DEFAULT_SYNC_CAPABILITY_SPECS
     ]
+    ext_items = _build_extended_capability_items(
+        connected=True,
+        bound=True,
+        granted_set=set(),
+        unavailable_set=set(),
+        all_legacy_granted=True,
+    )
     return "full", {
         "status": "full",
+        "capability_tier": "full",
+        "capability_tier_label": _CAPABILITY_TIER_LABELS["full"],
         "bridge_tier": tier,
         "connected": True,
         "authorized": True,
         "bound": bool(binding.get("bound", True)),
         "reason": "",
+        "multi_target_hint": "",
         "label": _LINKAGE_STATUS_LABELS["full"],
         "default_capabilities": list(DEFAULT_SYNC_CAPABILITIES),
         "granted_count": len(DEFAULT_SYNC_CAPABILITIES),
         "total_default_count": len(DEFAULT_SYNC_CAPABILITIES),
         "missing_default_capabilities": [],
         "capabilities": items,
+        "extended_capabilities": ext_items,
+        "all_granted_count": len(items) + len(ext_items),
+        "all_total_count": len(items) + len(ext_items),
+        "missing_standard_capabilities": [],
+        "missing_autonomous_capabilities": [],
+        "recommended_preset": "full",
+        "presets": LINKAGE_PRESETS,
     }
 
 

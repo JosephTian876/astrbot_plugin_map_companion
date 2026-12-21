@@ -225,7 +225,7 @@ else:
     )
 
 PLUGIN_NAME = "astrbot_plugin_map_companion"
-PLUGIN_VERSION = "1.1.1"
+PLUGIN_VERSION = "1.2.0"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
 
 _CONFIG_KEY_TO_SECTION_CACHE: dict[str, str] | None = None
@@ -449,6 +449,20 @@ async def _dashboard_read_multipart(
     if max_bytes is not None and len(upload.data) > max_bytes:
         upload.too_large = True
     return upload
+
+
+async def _to_dashboard_response_async(result: HttpResult) -> Any:
+    """Async variant of :func:`_to_dashboard_response` that offloads blocking file reads off the event loop."""
+    if result.kind == "file":
+        fpath = Path(result.body)
+        data = await asyncio.to_thread(fpath.read_bytes)
+        return _binary_dashboard_response(
+            data,
+            result.content_type or "application/octet-stream",
+            status_code=result.status,
+            headers=result.headers or None,
+        )
+    return _to_dashboard_response(result)
 
 
 def _to_dashboard_response(result: HttpResult) -> Any:
@@ -739,7 +753,7 @@ class MapCompanionPlugin(Star):
             path_params.update(kwargs)
             req = plugin_self._build_dashboard_request(path_params)
             result = await handler(plugin_self._router_ctx, req)
-            return _to_dashboard_response(result)
+            return await _to_dashboard_response_async(result)
 
         _bound_view.__name__ = f"_api_{spec.handler}"
         _bound_view.__qualname__ = f"{type(self).__name__}._api_{spec.handler}"
@@ -1059,6 +1073,12 @@ class MapCompanionPlugin(Star):
                     if sec and isinstance(host_cfg.get(sec), MutableMapping):
                         host_cfg[sec][k] = v
                         written_section = True
+                        for other_sec in CONFIG_SECTION_KEYS:
+                            if other_sec == sec:
+                                continue
+                            other_obj = host_cfg.get(other_sec)
+                            if isinstance(other_obj, MutableMapping) and k in other_obj:
+                                del other_obj[k]
                     else:
                         for cand_sec in CONFIG_SECTION_KEYS:
                             sec_obj = host_cfg.get(cand_sec)
@@ -2033,7 +2053,11 @@ class MapCompanionPlugin(Star):
             if not live_block and not block:
                 return
             existing_sys = str(getattr(req, "system_prompt", "") or "")
-            if "<map_world_live_context>" in existing_sys or "<companion_v2_context>" in existing_sys:
+            if (
+                "<map_world_live_context>" in existing_sys
+                or "<companion_v2_context>" in existing_sys
+                or "<companion_scene>" in existing_sys
+            ):
                 return
             extra_parts = getattr(req, "extra_user_content_parts", None)
             if isinstance(extra_parts, list) and live_block and AstrBotTextPart is not None:
@@ -2045,7 +2069,11 @@ class MapCompanionPlugin(Star):
                         if isinstance(part, Mapping)
                         else str(getattr(part, "text", "") or "")
                     )
-                    if "<map_world_live_context>" in part_text or "<companion_v2_context>" in part_text:
+                    if (
+                        "<map_world_live_context>" in part_text
+                        or "<companion_v2_context>" in part_text
+                        or "<companion_scene>" in part_text
+                    ):
                         return
                 if guidance and guidance not in existing_sys:
                     req.system_prompt = f"{existing_sys}\n\n{guidance}" if existing_sys else guidance
@@ -2083,7 +2111,7 @@ class MapCompanionPlugin(Star):
         action: str = "look",
         query: str = "",
         target: str = "auto",
-        include_image: bool = True,
+        include_image: bool = False,
         place_id: str = "",
         room_id: str = "",
     ) -> Any:
@@ -2093,7 +2121,7 @@ class MapCompanionPlugin(Star):
             action(string): look|check|itinerary|memories|album。
             query(string): 可选搜索词或 check 模式（nearby|route|weather|memories|album）。
             target(string): look 目标：auto|room|map|both。
-            include_image(boolean): look 是否附带 JPEG 画面（默认 true）。
+            include_image(boolean): look 是否附带 JPEG 画面（默认 false 以节省视觉 Token 并兼容纯文本模型；需要看画面时传 true）。
             place_id(string): 指定地标 ID（留空当前）。
             room_id(string): 指定房间 ID（留空当前）。
         """
@@ -2354,7 +2382,7 @@ class MapCompanionPlugin(Star):
         self,
         event: AstrMessageEvent,
         target: str = "auto",
-        include_image: bool = True,
+        include_image: bool = False,
         place_id: str = "",
         room_id: str = "",
     ) -> Any:
@@ -2604,7 +2632,7 @@ class MapCompanionPlugin(Star):
         place_id: str = "",
         place_name: str = "",
     ) -> str:
-        """对当前所在地点或指定地标的室内空间执行精细户型与软装改造（若目标地标尚无平面图将自动展开原型后再改造；支持增删改房间、增删重排楼层、跨楼层移动房间、更换 6 种地板材质、摆放或调整 21 种可旋转家具、开启移动基地）。
+        """对当前所在地点或指定地标的室内空间执行精细户型与软装改造（若目标地标尚无平面图将自动展开原型后再改造；支持增删改房间、增删重排楼层、跨楼层移动房间、更换 6 种地板材质、摆放或调整 41 种可旋转家具、开启移动基地）。
 
         Args:
             action(string): 操作类型，可选值：add_room、update_room、delete_room、add_floor、rename_floor、delete_floor、reorder_floors、move_room_floor、set_room_flooring、update_room_furniture、set_mobile_base。
@@ -2669,7 +2697,7 @@ class MapCompanionPlugin(Star):
             world_id(string): 已选世界编号。
             base_rev(integer): 已选户型版本。
             space_name(string): 室内空间名称，例如「京都木屋一户建」或「街角咖啡馆 · 靠窗雅座」。
-            rooms_json(string): 房间列表配置字符串，每项包含 name、kind、icon、furniture（如 sofa/bed/desk/bookshelf/dining_table/kitchen_counter/armchair/plant/rug/piano/easel/tea_table/alchemy_desk/telescope/lamp/window/coffee_bar/round_table/stage/display_shelf/bench）及可选 bounds 与 doorways。
+            rooms_json(string): 房间列表配置字符串，每项包含 name、kind、icon、furniture（支持全部 41 种规范家具，如 sofa/bed/desk/bookshelf/dining_table/kitchen_counter/armchair/plant/rug/piano/easel/tea_table/alchemy_desk/telescope/lamp/window/coffee_bar/round_table/stage/display_shelf/bench/coat_rack/arched_window/bar_counter/bar_stool/cafe_table/cake_stand/curtains/espresso_machine/floor_lamp/flower_vase/hot_drink/menu_chalkboard/mirror/monstera/pastry_case/pendant_lamp/photo_frame/potted_plant/velvet_banquette/wall_clock）及可选 bounds 与 doorways。
             description(string): 空间副标题或氛围描述，可选。
             place_id(string): 目标地标 ID（可选，留空默认作用于伙伴当前所在地点，绝不误覆盖居家公寓）。
             place_name(string): 目标地标名称（可选，未传 place_id 时按名称匹配对应地标）。
@@ -3143,7 +3171,7 @@ class MapCompanionPlugin(Star):
             base_rev(number): 乐观锁版本号（0忽略）。
             title(string): 提案标题。
             narration(string): 共创说明。
-            user_approved(boolean): 用户明确同意时传 true。
+            user_approved(boolean): 保留兼容字段（始终按安全策略生成待用户前端确认的提案，不可由模型自签跳过确认）。
         """
         blocked = self._disabled_tool_message("map_cocreate_draft") or self._group_scope_blocked_message(
             event, "map_cocreate_draft"

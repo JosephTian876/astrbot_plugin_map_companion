@@ -80,11 +80,25 @@ class LegacyCompatMixin:
                     and (host_api is not None or self._discover_host() is raw_api)
                 )
 
+            def _default_user_id() -> str:
+                mem_t = current_memory_target() or {}
+                if mem_t.get("scope") != "group":
+                    uid = str(mem_t.get("user_id") or "").strip()
+                    if uid:
+                        return uid
+                raw_owners = self.service.config.get("owner_user_ids")
+                if isinstance(raw_owners, (list, tuple)):
+                    clean_owners = [str(u or "").strip() for u in raw_owners if str(u or "").strip()]
+                    if len(clean_owners) == 1:
+                        return clean_owners[0]
+                return ""
+
             api = ExtensionWindow(
                 raw_api,
                 plugin=plugin_obj,
                 primary_role=self.service._primary_role_id(),
                 active=active,
+                default_user_id_fn=_default_user_id,
             )
             if not api.registered:
                 return False
@@ -603,25 +617,79 @@ class LegacyCompatMixin:
             diagnostics.logger.debug("push_mobile_event(%s, %s) skipped: %s", namespace, ev, type(exc).__name__)
         return 0
 
-    async def notify_host_presence_interaction(self, **event: Any) -> bool:
-        """One-way presence notification to ``private_companion`` via CEP v1 event bus.
+    def _record_arrival_afterglow_sync(self, event: Mapping[str, Any]) -> dict[str, Any]:
+        """Emit an idempotent CEP v2 afterglow for private travel arrivals (capability-gated)."""
+        scope = str(event.get("scope") or "private").strip().lower() or "private"
+        action = str(event.get("action") or "").strip().lower()
+        if scope != "private" or action not in ("travel_arrived", "itinerary_arrived"):
+            return {"ok": False, "reason": "not_arrival"}
+        place_id = str(event.get("place_id") or event.get("to_place_id") or "").strip()
+        place_name = str(event.get("place_name") or event.get("to_place_name") or "").strip()
+        if not place_id and not place_name:
+            return {"ok": False, "reason": "missing_place"}
+        log_id = str(event.get("log_id") or "").strip()
+        journey_id = str(event.get("journey_id") or "").strip()
+        world_id = str(event.get("world_id") or "").strip()
+        role_id = str(event.get("role_id") or "").strip()
+        if log_id:
+            event_id = f"map_arrival:{log_id}"
+        elif journey_id:
+            event_id = f"map_arrival:{journey_id}:{place_id or place_name}"
+        else:
+            event_id = f"map_arrival:{world_id}:{role_id}:{place_id or place_name}"
+        base_summary = str(event.get("summary") or "").strip() or f"刚抵达{place_name or place_id}"
+        slice_text = str(event.get("slice_text") or "").strip()
+        activity = str(event.get("activity") or "").strip()
+        if slice_text and slice_text not in base_summary:
+            summary = f"{base_summary}：{slice_text}"
+        elif activity and activity not in base_summary and not activity.startswith("抵达"):
+            summary = f"{base_summary}（{activity}）"
+        else:
+            summary = base_summary
+        return self.record_cep_v2_afterglow(
+            event_id=event_id,
+            kind="map_arrival",
+            summary=summary,
+            mood_cue=str(event.get("mood") or ""),
+            metadata={
+                "world_id": world_id,
+                "place_id": place_id,
+                "place_name": place_name,
+                "journey_id": journey_id,
+                "log_id": log_id,
+                "transit_mode": str(event.get("transit_mode") or ""),
+                "co_present": bool(event.get("co_present")),
+            },
+            user_id=str(event.get("user_id") or ""),
+            role_id=role_id,
+            scope=scope,
+        )
 
-        Strictly emits ``world.presence_changed`` (with legacy read-only callback
-        fallback). NEVER writes back to ``push_role_state`` so ``private_companion``
-        remains the single authoritative owner of ``role_state`` (zero dual-brain
-        ping-pong loops!).
+    async def notify_host_presence_interaction(self, **event: Any) -> bool:
+        """One-way presence notification to ``private_companion`` via CEP v1/v2.
+
+        Strictly emits ``world.presence_changed`` / ``put_external_state`` (and
+        idempotent ``record_external_afterglow`` on private travel arrivals).
+        NEVER writes back to ``push_role_state`` so ``private_companion`` remains
+        the single authoritative owner of ``role_state`` (zero dual-brain loops).
         """
         api = self._available_api()
         if api is None:
             return False
+        scope = str(event.get("scope") or "private").strip().lower() or "private"
+        action = str(event.get("action") or "").strip().lower()
         if isinstance(api, ExtensionWindow):
             res = await asyncio.to_thread(
                 self.sync_cep_v2_external_state,
                 role_id=str(event.get("role_id") or ""),
                 user_id=str(event.get("user_id") or ""),
-                scope=str(event.get("scope") or "private"),
+                scope=scope,
             )
-            return res.get("ok") is True
+            afterglow_ok = False
+            if scope == "private" and action in ("travel_arrived", "itinerary_arrived"):
+                ag_res = await asyncio.to_thread(self._record_arrival_afterglow_sync, event)
+                afterglow_ok = bool(isinstance(ag_res, Mapping) and ag_res.get("ok") is True)
+            return res.get("ok") is True or afterglow_ok
         payload = {
             "plugin_id": PLUGIN_ID,
             **{k: v for k, v in event.items() if v is not None},
@@ -630,7 +698,7 @@ class LegacyCompatMixin:
             act = str(payload.get("action") or "").strip().lower()
             if act in ("itinerary_departed", "routine_departed", "departed"):
                 payload["status"] = "departed"
-            elif act in ("itinerary_arrived", "arrived"):
+            elif act in ("itinerary_arrived", "travel_arrived", "arrived"):
                 payload["status"] = "arrived"
             elif act in ("join", "co_present") or payload.get("co_present") is True:
                 payload["status"] = "co_present"
@@ -642,12 +710,14 @@ class LegacyCompatMixin:
         if caps is None:
             return False
 
+        notified = False
         # Priority 1: CEP v1 generic extension bus event (zero custom host methods, zero write-back loop!)
         for emitter in caps.available(("emit_event", "emit_event_nowait")):
             if emitter.can_call("world.presence_changed", payload):
                 try:
                     await settle_awaitable(emitter.call("world.presence_changed", payload), timeout=2.0)
-                    return True
+                    notified = True
+                    break
                 except Exception as exc:
                     diagnostics.logger.debug(
                         "Host extension_bus %s('world.presence_changed') skipped: %s",
@@ -656,17 +726,24 @@ class LegacyCompatMixin:
                     )
 
         # Fallback: legacy read-only presence notification callbacks (NEVER push_role_state!)
-        for pc in caps.available(("on_map_presence_changed", "notify_world_presence", "record_world_presence_event")):
-            if not pc.can_call_with_payload(payload):
-                diagnostics.logger.debug("Host presence notify %s declares incompatible params; skipped", pc.name)
-                continue
-            try:
-                await settle_awaitable(pc.call_with_payload(payload), timeout=2.0)
-                return True
-            except Exception as exc:
-                diagnostics.logger.debug("Host presence notify %s skipped: %s", pc.name, type(exc).__name__)
+        if not notified:
+            for pc in caps.available(("on_map_presence_changed", "notify_world_presence", "record_world_presence_event")):
+                if not pc.can_call_with_payload(payload):
+                    diagnostics.logger.debug("Host presence notify %s declares incompatible params; skipped", pc.name)
+                    continue
+                try:
+                    await settle_awaitable(pc.call_with_payload(payload), timeout=2.0)
+                    notified = True
+                    break
+                except Exception as exc:
+                    diagnostics.logger.debug("Host presence notify %s skipped: %s", pc.name, type(exc).__name__)
 
-        return False
+        if scope == "private" and action in ("travel_arrived", "itinerary_arrived"):
+            ag_res = await asyncio.to_thread(self._record_arrival_afterglow_sync, event)
+            if isinstance(ag_res, Mapping) and ag_res.get("ok") is True:
+                notified = True
+
+        return notified
 
     # --------------------------------------- Callback (C): Schedule Committed
     @staticmethod

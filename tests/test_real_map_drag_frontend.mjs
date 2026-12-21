@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -128,7 +129,7 @@ test("MapLibre marker CSS classes keep position: absolute and index.html exposes
     const block = css.slice(idx, css.indexOf("}", idx));
     assert.match(block, /position:\s*absolute\s*;/);
   }
-  const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf-8");
+  const html = readAllPageMarkupSync(PAGE_DIR);
   assert.match(html, /id="fab-drag-edit"/);
   assert.match(html, /id="world-edit-banner"/);
   assert.match(html, /id="btn-calibrate-world-places"/);

@@ -678,6 +678,75 @@ async def companion_sync(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     )
 
 
+@route_handler("companion_linkage_preset")
+async def companion_linkage_preset(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    """Apply or guide a one-click companion linkage preset (basic / standard / full)."""
+    if _scope(req) != "private":
+        return err("群聊视图不支持修改私聊联动预设。", 403)
+    from core.services.state_snapshot import LINKAGE_PRESETS
+
+    try:
+        payload = await req.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    preset_id = str(payload.get("preset") or "standard").strip().lower()
+    if preset_id not in LINKAGE_PRESETS:
+        return err(f"未知的联动预设：{preset_id!r}（可选 basic / standard / full）。", 400, strict=True)
+    preset_spec = LINKAGE_PRESETS[preset_id]
+    desired_caps = list(preset_spec["capabilities"])
+
+    cb = getattr(ctx, "companion_bridge", None)
+    if cb is not None and callable(getattr(cb, "reconcile_permissions_change_async", None)):
+        try:
+            await cb.reconcile_permissions_change_async(force=True, reason=f"preset_{preset_id}")
+        except Exception as exc:
+            diagnostics.logger.debug("Preset pre-sync skipped: %s", type(exc).__name__)
+
+    state = await ctx.service.get_state(
+        role_id=req.q("role_id") or None,
+        world_id=req.q("world_id") or None,
+        scope="private",
+        user_id=_user_id(req),
+    )
+    diag = state.get("linkage_diagnostics") or {}
+    perms = state.get("companion_permissions") or {}
+    granted = {str(c).strip() for c in (perms.get("granted") or ()) if str(c).strip()}
+    unavailable = {str(c).strip() for c in (perms.get("unavailable") or ()) if str(c).strip()}
+    missing = [c for c in desired_caps if c not in granted and c not in unavailable]
+    connected = bool(state.get("companion_connected", False))
+    already_satisfied = connected and bool(diag.get("authorized")) and not missing
+
+    if not connected:
+        msg = "当前尚未检测到运行中的「我会永远陪着你」陪伴小屋插件，安装并启用后即可一键开启联动。"
+    elif already_satisfied:
+        msg = f"「{preset_spec['label']}」所需能力已全部就绪！"
+    else:
+        msg = (
+            f"已为你整理「{preset_spec['label']}」所需权限清单（尚缺 {len(missing)} 项）。"
+            "出于隐私安全边界，请在陪伴小屋的扩展授权面板中一键确认放行。"
+        )
+    return ok(
+        {
+            "ok": True,
+            "preset": preset_id,
+            "preset_label": preset_spec["label"],
+            "preset_description": preset_spec["description"],
+            "requested_capabilities": desired_caps,
+            "missing_capabilities": missing,
+            "unavailable_capabilities": [c for c in desired_caps if c in unavailable],
+            "already_satisfied": already_satisfied,
+            "requires_cottage_confirm": bool(connected and not already_satisfied),
+            "message": msg,
+            "companion_connected": connected,
+            "linkage_status": state.get("linkage_status", "standalone"),
+            "linkage_diagnostics": diag,
+            "companion_permissions": perms,
+        }
+    )
+
+
 @route_handler("memory_atlas_jump")
 async def memory_atlas_jump(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:

@@ -243,7 +243,7 @@ def test_config_convergence_defaults_and_friendly_group_actions(tmp_path: Path) 
         assert pub_linked["cottage_ui_theme"] == "courtyard"
 
         # 4. group_mutation_actions has Chinese-friendly options + labels & backend accepts both canonical & Chinese labels
-        gma_schema = schema["basic"]["items"]["group_mutation_actions"]
+        gma_schema = schema["permissions"]["items"]["group_mutation_actions"]
         assert gma_schema["options"] == ["map_move_to_place", "map_plan_itinerary", "map_generate_scene_art"]
         assert len(gma_schema["labels"]) == 3
         assert all(any("\u4e00" <= ch <= "\u9fff" for ch in lb) for lb in gma_schema["labels"])

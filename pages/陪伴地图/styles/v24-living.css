@@ -1719,6 +1719,155 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
   gap: 6px;
 }
 
+.mc-welcome-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mc-welcome-stepper {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--mc-r-control);
+  background: var(--mc-surface-sunken);
+  border: 1px solid var(--mc-line);
+}
+
+.mc-welcome-step-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 3px 6px;
+  border: none;
+  border-radius: var(--mc-r-micro);
+  background: transparent;
+  color: var(--mc-text-soft);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 160ms ease, color 160ms ease;
+}
+
+.mc-welcome-step-pill.is-active {
+  background: var(--mc-surface-raised);
+  color: var(--mc-text-strong);
+  box-shadow: var(--mc-shadow-soft, var(--mc-shadow));
+}
+
+.mc-welcome-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--mc-r-pill);
+  background: var(--mc-accent-quiet);
+  color: var(--mc-accent-ink);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.mc-welcome-step-pill.is-active .mc-welcome-step-num {
+  background: var(--mc-accent-solid);
+  color: var(--mc-on-solid);
+}
+
+.mc-welcome-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mc-welcome-tier-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+
+.mc-welcome-tier-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  text-align: left;
+  border-radius: var(--mc-r-subcard);
+  border: 1px solid var(--mc-line);
+  background: var(--mc-surface);
+  color: var(--mc-text);
+  cursor: pointer;
+  transition: border-color 160ms ease, background 160ms ease;
+}
+
+.mc-welcome-tier-card:hover {
+  border-color: var(--mc-line-firm);
+  background: var(--mc-surface-raised);
+}
+
+.mc-welcome-tier-card.is-active {
+  border-color: var(--mc-accent);
+  background: var(--mc-accent-quiet);
+}
+
+.mc-welcome-tier-ico {
+  font-size: 18px;
+  line-height: 1;
+}
+
+.mc-welcome-tier-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mc-welcome-tier-copy strong {
+  font-size: 12.5px;
+  color: var(--mc-text-strong);
+}
+
+.mc-welcome-tier-copy small {
+  font-size: 11px;
+  color: var(--mc-text-soft);
+}
+
+.mc-welcome-tip {
+  margin: 0;
+  font-size: 11px;
+  color: var(--mc-text-faint);
+}
+
+.mc-welcome-linkage-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--mc-r-subcard);
+  background: var(--mc-surface-sunken);
+  border: 1px solid var(--mc-line);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--mc-text-soft);
+}
+
+.mc-welcome-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--mc-line);
+}
+
+.mc-welcome-step-caption {
+  font-size: 11px;
+  color: var(--mc-text-faint);
+}
+
 /* ---------- 设置 → 我的常驻城市实时地理编码联想 ---------- */
 .mc-city-suggest-field {
   position: relative;

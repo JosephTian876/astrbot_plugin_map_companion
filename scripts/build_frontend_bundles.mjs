@@ -1,19 +1,20 @@
 #!/usr/bin/env node
 /**
  * Deterministic MIT esbuild static bundler for pages/陪伴地图/dist/.
- * - Produces ES2022 code-split ESM bundles (`splitting: true`, `format: "esm"`):
- *   1) `dist/boot.js`         — cold-start app shell, state store, UI panels & mobile UX
- *   2) `dist/chunks/engine-*` — 3D MapLibre globe engine (loaded on Tier 1/2 activation)
- *   3) `dist/chunks/lazy-*`   — non-boot studios, indoor/scene views & modals (loaded on demand)
- *   4) `dist/chunks/chunk-*`  — deterministic shared singleton runtime (store / apiClient / icons)
- *   5) `dist/app.css`         — W3C CSS `@layer reset, tokens, base, hud, themes, overrides;` bundle
+ * True 3-Tier+ Domain Code-Splitting (`splitting: true`, `format: "esm"`):
+ *   1) `dist/boot.js`             — lean cold-start app shell (<= 60 KB gzipped! ZERO WebGL / ZERO mobile-shell!)
+ *   2) `dist/chunks/engine-*`     — 3D MapLibre globe engine (loaded ONLY in full/flat tiers; 0 bytes in text tier!)
+ *   3) `dist/chunks/mobile-*`     — mobile bottom-sheet & Android bridge UX (loaded ONLY on <768px / Android!)
+ *   4) `dist/chunks/lazy-text-*`  — ultra-light pure-text companion panel
+ *   5) `dist/chunks/lazy-indoor-*`, `lazy-scene-*`, `lazy-studio-*`, `lazy-overlays-*`, `lazy-settings-*`, `lazy-modals-*`, `lazy-views-*`
+ *   6) `dist/app.css`             — W3C CSS `@layer reset, tokens, base, hud, themes, overrides;` bundle
  * - Leaves readable source modules in pages/陪伴地图/js/ and styles/ 100% untouched
  *   so Node unit tests import js/*.js directly with zero build step.
- * - Uses external dev-only MIT esbuild (E:/Tools/esbuild-pkg or ESBUILD_PATH); ZERO node_modules/ in repo.
  */
 
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -39,61 +40,124 @@ function resolveEsbuildPath() {
 const esbuildMod = await import(pathToFileURL(resolveEsbuildPath()).href);
 const esbuild = esbuildMod.default || esbuildMod;
 
-const BOOT_INLINED = new Set([
-  "photo-pin-hydrator.js",
-  "mobile-ux-controller.js",
-  "mobile-sheets-renderer.js",
-  "mobile-map-hud.js",
-  "map-synergy-hud.js",
-  "sky-resonance-ribbon.js",
-  "user-avatar-controller.js",
-  "art-job-tracker.js",
-  "linkage-diagnostics.js",
-  "ecosystem-nav-helpers.js",
-  "map-engine-manager.js",
-  "webgl-recovery.js",
-  "map-tile-transport.js",
-  "map-earth-tools.js",
-  "standalone-fullscreen.js",
-]);
+// Clean domain-split lazy ESM chunks (keeps static_boot_js <= 3 files / <= 60 KB gz,
+// cold_start_request_count <= 8, ZERO WebGL in text tier, ZERO mobile-shell on desktop!)
+const LAZY_CHUNKS = {
+  "mc-virtual:engine-globe": [
+    "map-engine-manager.js",
+    "webgl-recovery.js",
+    "map-tile-transport.js",
+    "map-earth-tools.js",
+  ],
+  "mc-virtual:mobile-shell": [
+    "mobile-ux-controller.js",
+    "mobile-sheets-renderer.js",
+    "mobile-map-hud.js",
+    "ui-mobile-sheet.js",
+  ],
+  "mc-virtual:lazy-text": [
+    "text-companion-panel.js",
+  ],
+  "mc-virtual:lazy-runtime": [
+    "app-actions.js",
+    "lazy-view-factories.js",
+    "scene-context.js",
+    "sse-sync-client.js",
+    "ecosystem-bridge.js",
+    "ecosystem-nav-helpers.js",
+    "lazy-dom-hydrator.js",
+    "linkage-diagnostics.js",
+    "map-synergy-hud.js",
+    "sky-resonance-ribbon.js",
+    "user-avatar-controller.js",
+    "art-job-tracker.js",
+    "standalone-fullscreen.js",
+    "settings-form-renderer.js",
+    "photo-pin-hydrator.js",
+  ],
+  "mc-virtual:lazy-indoor": [
+    "indoor-svg-renderer.js",
+    "indoor-studio-controller.js",
+    "indoor-actions.js",
+  ],
+  "mc-virtual:lazy-scene": [
+    "vn-scene-stage.js",
+    "scene-art-gallery.js",
+    "scene-custom-art-popover.js",
+    "mood-popover.js",
+    "photo-lightbox-actions.js",
+  ],
+  "mc-virtual:lazy-studio": [
+    "custom-world-canvas.js",
+    "world-studio-controller.js",
+    "map-art-studio.js",
+    "cocreate-studio.js",
+    "world-transfer.js",
+  ],
+  "mc-virtual:lazy-overlays": [
+    "model-settings-panel.js",
+    "settings-media-controller.js",
+    "settings-persistence.js",
+    "offline-packs-ui.js",
+    "travel-album.js",
+    "journey-postcard.js",
+    "global-search.js",
+    "memory-capsule-modal.js",
+    "world-welcome-card.js",
+    "v241-cinema-bridge.js",
+    "travel-actions.js",
+    "place-records.js",
+    "quick-chat-composer.js",
+  ],
+  "mc-virtual:lazy-views-markup": ["lazy-views-markup.js"],
+  "mc-virtual:lazy-modals-markup": ["lazy-modals-markup.js"],
+  "mc-virtual:lazy-settings-markup": ["lazy-settings-markup.js"],
+};
 
-const LAZY_GROUP = new Set([
-  "indoor-svg-renderer.js",
-  "custom-world-canvas.js",
-  "vn-scene-stage.js",
-  "map-art-studio.js",
-  "indoor-studio-controller.js",
-  "model-settings-panel.js",
-  "travel-album.js",
-  "global-search.js",
-  "offline-packs-ui.js",
-  "scene-art-gallery.js",
-  "memory-capsule-modal.js",
-  "mood-popover.js",
-  "scene-custom-art-popover.js",
-  "world-studio-controller.js",
-  "v241-cinema-bridge.js",
-  "settings-media-controller.js",
-  "world-welcome-card.js",
-  "cocreate-studio.js",
-  "indoor-actions.js",
-  "travel-actions.js",
-  "settings-persistence.js",
-  "world-transfer.js",
-  "place-records.js",
-  "quick-chat-composer.js",
-  "photo-lightbox-actions.js",
-  "text-companion-panel.js",
-  "journey-postcard.js",
-]);
+const FILE_TO_CHUNK = new Map();
+for (const [ns, files] of Object.entries(LAZY_CHUNKS)) {
+  for (const f of files) FILE_TO_CHUNK.set(f, ns);
+}
 
 function resolveSourceFile(key) {
   if (key === "offline-packs-ui.js") return path.join(PAGE_DIR, "offline-packs-ui.js");
   return path.join(JS_DIR, key);
 }
 
-function buildGroupModuleSource(keys) {
+// Tree-shakeable core anchor: imports ONLY symbols already live in boot.js so esbuild
+// collapses shared runtime into ONE cohesive chunk WITHOUT disabling tree-shaking!
+const CORE_ANCHOR_IMPORTS = [
+  ["state-store.js", "store"],
+  ["api-client.js", "apiClient"],
+  ["theme-core.js", "displayTheme"],
+  ["ime-guard.js", "isImeEventGuarded"],
+  ["linkage-core.js", "formatUnifiedTemp"],
+  ["avatar-state.js", "roleMonogram"],
+  ["journey-planner.js", "stopSelection"],
+  ["quick-chat-slot.js", "closeQuickChat"],
+  ["memory-records.js", "mergeMemories"],
+  ["avatar-requests.js", "readAvatar"],
+  ["webgl-probe.js", "probeWebGLSupportCached"],
+  ["render-tier-manager.js", "RENDER_TIER_STORAGE_KEY"],
+];
+
+function buildCoreAnchorSource() {
   const lines = [];
+  const refs = [];
+  let idx = 0;
+  for (const [key, sym] of CORE_ANCHOR_IMPORTS) {
+    const abs = resolveSourceFile(key);
+    if (!fs.existsSync(abs)) continue;
+    const varName = `_c${idx++}`;
+    lines.push(`import { ${sym} as ${varName} } from ${JSON.stringify(abs)};`);
+    refs.push(varName);
+  }
+  lines.push(`export const __MC_CORE_ANCHOR__ = [${refs.join(", ")}];`);
+  return lines.join("\n") + "\n";
+}
+
+function buildGroupModuleSource(keys) {
+  const lines = [`import { __MC_CORE_ANCHOR__ } from "mc-virtual:core-anchor"; void __MC_CORE_ANCHOR__;`];
   const entries = [];
   let idx = 0;
   for (const key of [...keys].sort()) {
@@ -107,9 +171,6 @@ function buildGroupModuleSource(keys) {
   lines.push(`export function getModule(k) { return MODULES[k]; }`);
   return lines.join("\n") + "\n";
 }
-
-const VIRTUAL_BOOT_NS = "mc-virtual:boot-inlined";
-const VIRTUAL_LAZY_NS = "mc-virtual:lazy-panels";
 
 const bundleTopologyPlugin = {
   name: "mc-esm-3tier-topology",
@@ -128,65 +189,61 @@ const bundleTopologyPlugin = {
     });
 
     build.onLoad({ filter: /.*/, namespace: "mc-virtual" }, (args) => {
-      if (args.path === VIRTUAL_BOOT_NS) {
-        return { contents: buildGroupModuleSource(BOOT_INLINED), resolveDir: JS_DIR, loader: "js" };
+      if (args.path === "mc-virtual:core-anchor") {
+        return { contents: buildCoreAnchorSource(), resolveDir: JS_DIR, loader: "js" };
       }
-      if (args.path === VIRTUAL_LAZY_NS) {
-        return { contents: buildGroupModuleSource(LAZY_GROUP), resolveDir: JS_DIR, loader: "js" };
-      }
-      return null;
+      const keys = LAZY_CHUNKS[args.path];
+      if (!keys) return null;
+      return { contents: buildGroupModuleSource(keys), resolveDir: JS_DIR, loader: "js" };
     });
 
-    // Collapse scattered dynamic import("./foo.js?v=...") into boot / core-shared / lazy ESM chunks
+    // Route dynamic import("./foo.js?v=...") to its dedicated lazy domain chunk
     build.onLoad({ filter: /\.js$/ }, (args) => {
       const absPath = path.resolve(args.path);
-      if (!absPath.startsWith(PAGE_DIR) || absPath.includes(`${path.sep}vendor${path.sep}`) || absPath.includes(`${path.sep}dist${path.sep}`)) {
+      if (
+        !absPath.startsWith(PAGE_DIR) ||
+        absPath.includes(`${path.sep}vendor${path.sep}`) ||
+        absPath.includes(`${path.sep}dist${path.sep}`)
+      ) {
         return null;
       }
       let src = fs.readFileSync(absPath, "utf8");
-      if (!src.includes("import(")) return null;
+      const isAppEntry = path.basename(absPath) === "app.js";
+      if (!src.includes("import(") && !isAppEntry) return null;
 
-      let needsBootStatic = false;
-      // Handle mobile-ux-controller.js dynamic variable `import(src)` for mobile-sheets-renderer.js
+      // Keep mobile-sheets-renderer inside the mobile-shell lazy chunk
       if (path.basename(absPath) === "mobile-ux-controller.js") {
         src = src.replace(
           /const src = "\.\/mobile-sheets-renderer\.js\?v=[^"]*" \+ \(attempt \? "&retry=" \+ attempt : ""\);\s*_sheetsRendererPromise = import\(src\)/,
-          `needs_placeholder_mobile_sheets`
+          `_sheetsRendererPromise = import("mc-virtual:mobile-shell").then((m) => m.getModule("mobile-sheets-renderer.js"))`
         );
-        if (src.includes("needs_placeholder_mobile_sheets")) {
-          needsBootStatic = true;
-          src = src.replace(
-            "needs_placeholder_mobile_sheets",
-            `_sheetsRendererPromise = Promise.resolve(__mcBootInlined.getModule("mobile-sheets-renderer.js"))`
-          );
-        }
       }
 
-      src = src.replace(
-        /\bimport\(\s*["'](\.\.?\/[^"'?]+\.js)(?:\?[^"']*)?["']\s*\)/g,
-        (full, relSpec) => {
-          const base = path.basename(relSpec);
-          if (BOOT_INLINED.has(base)) {
-            needsBootStatic = true;
-            return `Promise.resolve(__mcBootInlined.getModule(${JSON.stringify(base)}))`;
+      if (src.includes("import(")) {
+        src = src.replace(
+          /\bimport\(\s*["'](\.\.?\/[^"'?]+\.js)(?:\?[^"']*)?["']\s*\)/g,
+          (full, relSpec) => {
+            const base = path.basename(relSpec);
+            const targetNs = FILE_TO_CHUNK.get(base);
+            if (targetNs) {
+              return `import(${JSON.stringify(targetNs)}).then((m) => m.getModule(${JSON.stringify(base)}))`;
+            }
+            return full;
           }
-          if (LAZY_GROUP.has(base)) {
-            return `import(${JSON.stringify(VIRTUAL_LAZY_NS)}).then((m) => m.getModule(${JSON.stringify(base)}))`;
-          }
-          return full;
-        }
-      );
-
-      if (needsBootStatic) {
-        src = `import * as __mcBootInlined from ${JSON.stringify(VIRTUAL_BOOT_NS)};\n` + src;
+        );
       }
+
+      if (isAppEntry) {
+        src = `import { __MC_CORE_ANCHOR__ } from "mc-virtual:core-anchor"; void __MC_CORE_ANCHOR__;\n` + src;
+      }
+
       return { contents: src, resolveDir: path.dirname(absPath), loader: "js" };
     });
   },
 };
 
 const metaYaml = fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8");
-const ASSET_VER = metaYaml.match(/^version:\s*["']?([^"'\s]+)["']?/m)?.[1] || "1.1.1";
+const ASSET_VER = metaYaml.match(/^version:\s*["']?([^"'\s]+)["']?/m)?.[1] || "1.2.0";
 
 fs.rmSync(DIST_DIR, { recursive: true, force: true });
 fs.mkdirSync(DIST_DIR, { recursive: true });
@@ -242,21 +299,7 @@ while (q.length) {
   }
 }
 
-const engineKey = Object.keys(jsOutputs).find((k) => /map-engine-/.test(k));
-const engineDeps = new Set();
-const qEng = engineKey ? [engineKey] : [];
-while (qEng.length) {
-  const cur = qEng.shift();
-  if (staticBootJs.has(cur) || engineDeps.has(cur)) continue;
-  engineDeps.add(cur);
-  for (const imp of jsOutputs[cur]?.imports || []) {
-    if (imp.kind === "import-statement" && jsOutputs[imp.path]) qEng.push(imp.path);
-  }
-}
-
 // Stamp deterministic ?v=<ASSET_VER> onto relative chunk imports inside dist/*.js
-// so <link rel="modulepreload" href="./dist/chunks/...js?v=1.1.1"> matches 1:1 with zero double loads
-// and triggers immutable HTTP caching via handlers_core.py.
 for (const outKey of Object.keys(jsOutputs)) {
   const absOut = path.resolve(REPO_ROOT, outKey);
   let code = fs.readFileSync(absOut, "utf8");
@@ -269,26 +312,40 @@ for (const outKey of Object.keys(jsOutputs)) {
   }
 }
 
-const allChunks = Object.keys(jsOutputs).map((k) => {
+const allChunks = Object.keys(jsOutputs)
+  .map((k) => {
+    const absOut = path.resolve(REPO_ROOT, k);
+    const buf = fs.readFileSync(absOut);
+    return {
+      file: toRelPage(k),
+      bytes: buf.length,
+      gzip_bytes: zlib.gzipSync(buf, { level: 9 }).length,
+    };
+  })
+  .sort((a, b) => a.file.localeCompare(b.file));
+
+const cssChunks = Object.keys(cssOutputs).map((k) => {
   const absOut = path.resolve(REPO_ROOT, k);
+  const buf = fs.readFileSync(absOut);
   return {
     file: toRelPage(k),
-    bytes: fs.statSync(absOut).size,
+    bytes: buf.length,
+    gzip_bytes: zlib.gzipSync(buf, { level: 9 }).length,
   };
-}).sort((a, b) => a.file.localeCompare(b.file));
+});
 
-const cssChunks = Object.keys(cssOutputs).map((k) => ({
-  file: toRelPage(k),
-  bytes: cssOutputs[k].bytes,
-}));
+const staticBootList = [...staticBootJs].map(toRelPage).sort();
+const staticBootSet = new Set(staticBootList);
+const bootShellChunks = allChunks.filter((c) => staticBootSet.has(c.file));
+const bootShellBytes = bootShellChunks.reduce((s, o) => s + o.bytes, 0);
+const bootShellGzipBytes = bootShellChunks.reduce((s, o) => s + o.gzip_bytes, 0);
 
 const coldStartAssets = [
   "index.html",
   "assets/plugin-icon.png",
   "vendor/maplibre-gl.css",
   "dist/app.css",
-  ...[...staticBootJs].map(toRelPage).sort(),
-  "vendor/maplibre-gl.js",
+  ...staticBootList,
 ];
 
 const totalDistBytes =
@@ -302,8 +359,13 @@ const manifest = {
   splitting: true,
   boot_entry: "dist/boot.js",
   css_bundle: "dist/app.css",
-  static_boot_js: [...staticBootJs].map(toRelPage).sort(),
-  lazy_chunks: allChunks.filter((c) => !staticBootJs.has(Object.keys(jsOutputs).find((k) => toRelPage(k) === c.file))),
+  static_boot_js: staticBootList,
+  boot_shell_bytes: bootShellBytes,
+  boot_shell_gzip_bytes: bootShellGzipBytes,
+  engine_chunk: allChunks.find((c) => c.file.includes("engine-globe"))?.file || null,
+  mobile_chunk: allChunks.find((c) => c.file.includes("mobile-shell"))?.file || null,
+  text_chunk: allChunks.find((c) => c.file.includes("lazy-text"))?.file || null,
+  lazy_chunks: allChunks.filter((c) => !staticBootSet.has(c.file)),
   all_js_outputs: allChunks,
   css_outputs: cssChunks,
   cold_start_assets: coldStartAssets,

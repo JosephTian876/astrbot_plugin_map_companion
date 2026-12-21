@@ -112,6 +112,7 @@ ROUTES: tuple[RouteSpec, ...] = (
     _r("/mobile-bundle", "GET", "mobile_bundle", "Single-RTT ETag delta bundle for Android / mobile clients (Contract C)"),
     _r("/scene/memories", "GET", "scene_memories", "Query live location memory capsules"),
     _r("/companion/sync", "POST", "companion_sync", "Trigger immediate companion permission, avatar & schedule hot-sync"),
+    _r("/companion/linkage/preset", "POST", "companion_linkage_preset", "Inspect or request a companion linkage capability preset (basic / standard / full)"),
     _r("/memory/atlas-jump", "POST", "memory_atlas_jump", "Stage in-process 3D memory atlas navigation intent"),
     _r("/worlds", "GET", "worlds", "MapCompanion worlds and presets"),
     _r("/worlds/switch", "POST", "worlds_switch", "Switch active world or preset"),

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -377,7 +378,7 @@ test("HUD ETA pill clears telemetry bar, route durations avoid orphan wraps, and
 });
 
 test("Discoverability: Ctrl+K indexes Perf Tuner, Expansion Hub, Photo Autonomy (4 controls), 6 themes & auto_follow_cottage with 0 dynamic DOM blind spots", async () => {
-  const html = fs.readFileSync(path.join(PAGE_ROOT, "index.html"), "utf8");
+  const html = readAllPageMarkupSync(PAGE_ROOT);
   const bridgeSrc = fs.readFileSync(path.join(JS_ROOT, "v241-cinema-bridge.js"), "utf8");
   const mediaSrc = fs.readFileSync(path.join(JS_ROOT, "settings-media-controller.js"), "utf8");
   const idxSrc = fs.readFileSync(path.join(JS_ROOT, "global-search-index.js"), "utf8");

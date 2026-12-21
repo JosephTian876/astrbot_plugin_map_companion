@@ -587,6 +587,13 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             room_id=default_room_id or "",
             activity=activity,
             co_present=arrived_presence.co_present,
+            journey_id=str(transit.get("journey_id") or ""),
+            log_id=str(log.log_id or ""),
+            summary=str(log.summary or ""),
+            slice_text=str(slice_text or ""),
+            mood=str(arrived_presence.mood or ""),
+            user_id=str(user_id or current_scope()[0] or "").strip()[:64],
+            scope="private",
         )
 
         # Record arrival diary / milestone into optional memory_companion bridge (Hook 6: metadata.geo_*, never tags!)
@@ -789,6 +796,8 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
 
     @role_scoped
     async def arrive_travel(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if self._main_event_loop is None or self._main_event_loop.is_closed():
+            self._main_event_loop = asyncio.get_running_loop()
         scope = self._normalize_scope(payload)
         is_group = scope == "group"
         rid, world, presence, current_place = await asyncio.to_thread(

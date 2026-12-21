@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 const ROOT = path.resolve(import.meta.dirname, "..");
 const PAGE_DIR = path.join(ROOT, "pages", "陪伴地图");
 const JS_DIR = path.join(PAGE_DIR, "js");
@@ -175,8 +176,8 @@ test("Resilience: fast offline threshold, nav_on_demand parity & backoff jitter"
   const { ROUTE_LINE_MODES, normalizeRouteLineMode } = await importJs("map-3d-arcs-layer.js");
   assert.ok(ROUTE_LINE_MODES.includes("nav_on_demand"));
   assert.equal(normalizeRouteLineMode("nav_on_demand"), "nav_on_demand");
-  const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
-  assert.ok(html.includes('value="nav_on_demand"'), "index.html must expose nav_on_demand option");
+  const html = readAllPageMarkupSync(PAGE_DIR);
+  assert.ok(html.includes('value="nav_on_demand"'), "Settings markup must expose nav_on_demand option");
   assert.ok(html.includes('placeholder="36.067"') && html.includes('placeholder="120.383"'), "Neutral preset coord placeholders");
 
   const { DashboardEventPoller } = await importJs("sse-sync-client.js");

@@ -483,7 +483,7 @@ export function renderSkyResonanceRibbon(
         }
       }
       if (!qcSlot) return;
-      void toggleQuickChat(qcSlot, btn, () => import("./quick-chat-composer.js?v=1.1.1"), {
+      void toggleQuickChat(qcSlot, btn, () => import("./quick-chat-composer.js?v=1.2.0"), {
         context: ctx,
         apiClient: apiClient || undefined,
         store,

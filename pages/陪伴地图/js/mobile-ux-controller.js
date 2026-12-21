@@ -35,7 +35,7 @@ let _sheetsLoadAttempts = 0;
 function loadMobileSheetsRenderer() {
   if (!_sheetsRendererPromise) {
     const attempt = _sheetsLoadAttempts++;
-    const src = "./mobile-sheets-renderer.js?v=1.1.1" + (attempt ? "&retry=" + attempt : "");
+    const src = "./mobile-sheets-renderer.js?v=1.2.0" + (attempt ? "&retry=" + attempt : "");
     _sheetsRendererPromise = import(src).catch((err) => {
       _sheetsRendererPromise = null;
       throw err;
@@ -48,8 +48,8 @@ let _mapHudPromise = null;
 function loadMobileMapHud(retry = false) {
   if (!_mapHudPromise) {
     const pending = retry
-      ? import("./mobile-map-hud.js?v=1.1.1&retry=1")
-      : import("./mobile-map-hud.js?v=1.1.1");
+      ? import("./mobile-map-hud.js?v=1.2.0&retry=1")
+      : import("./mobile-map-hud.js?v=1.2.0");
     _mapHudPromise = pending.catch((err) => {
       _mapHudPromise = null;
       throw err;
@@ -319,8 +319,10 @@ export class MobileUxController {
       ev.stopImmediatePropagation();
     }, true);
 
-    document.getElementById("settings-theme-grid")?.addEventListener("click", () => {
-      this._embedThemeLocked = false;
+    document.addEventListener("click", (ev) => {
+      if (ev.target?.closest?.("#settings-theme-grid")) {
+        this._embedThemeLocked = false;
+      }
     });
   }
 
@@ -924,7 +926,7 @@ export class MobileUxController {
   }
 
   async openOfflineManager() {
-    this.app?.ui?.openModal?.("modal-settings");
+    await this.app?.ui?.openModal?.("modal-settings");
     await this.app?.ensureOfflinePacksUi?.();
     const toggleBtn = document.getElementById("btn-toggle-offline-panel");
     if (toggleBtn && toggleBtn.getAttribute("aria-expanded") !== "true") toggleBtn.click();

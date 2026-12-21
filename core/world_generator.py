@@ -33,6 +33,7 @@ from .world_models import (
     DEFAULT_ROLE_NAME,
     DEFAULT_VIEWBOX_H,
     DEFAULT_VIEWBOX_W,
+    CANONICAL_SVG_FURNITURE_TYPES,
     VALID_FURNITURE_TYPES,
     VALID_TERRAIN_STYLES,
     IndoorCanvas,
@@ -47,44 +48,33 @@ from .worldpack import WORLDPACK_SCHEMA_VERSION, WorldBundle, WorldPackManager
 
 CANONICAL_FURNITURE_TYPES: frozenset[str] = VALID_FURNITURE_TYPES
 
-# Canonical 16-piece reusable SVG furniture library + friendly synonyms
+# Canonical 41-piece reusable SVG furniture library (derived from world_models SSOT) + friendly synonyms
 FURNITURE_ALIASES: dict[str, str] = {
-    "sofa": "sofa",
+    **{ftype: ftype for ftype in CANONICAL_SVG_FURNITURE_TYPES},
     "couch": "sofa",
-    "bed": "bed",
-    "desk": "desk",
     "workdesk": "desk",
     "study_desk": "desk",
-    "bookshelf": "bookshelf",
     "bookcase": "bookshelf",
     "shelf": "bookshelf",
-    "dining_table": "dining_table",
     "table": "dining_table",
-    "kitchen_counter": "kitchen_counter",
     "counter": "kitchen_counter",
-    "bar": "kitchen_counter",
-    "armchair": "armchair",
+    "bar": "bar_counter",
     "chair": "armchair",
-    "plant": "plant",
     "tree": "plant",
-    "flower": "plant",
-    "rug": "rug",
+    "flower": "flower_vase",
     "carpet": "rug",
-    "piano": "piano",
     "grand_piano": "piano",
-    "piano_bench": "armchair",
-    "easel": "easel",
+    "piano_bench": "bench",
     "canvas": "easel",
-    "tea_table": "tea_table",
     "coffee_table": "tea_table",
     "kotatsu": "tea_table",
-    "alchemy_desk": "alchemy_desk",
     "cauldron": "alchemy_desk",
-    "telescope": "telescope",
-    "lamp": "lamp",
     "lantern": "lamp",
-    "window": "window",
+    "stool": "bar_stool",
+    "banquette": "velvet_banquette",
+    "chalkboard": "menu_chalkboard",
 }
+_FURNITURE_PROMPT_LIST: str = ", ".join(CANONICAL_SVG_FURNITURE_TYPES)
 
 DEFAULT_ROOM_FURNITURE: dict[str, list[tuple[str, str]]] = {
     "living": [("rug", "棉麻地毯"), ("sofa", "舒适沙发"), ("tea_table", "原木茶几"), ("plant", "绿植盆栽")],
@@ -163,7 +153,7 @@ JSON 必须严格遵循 WorldPack v2 结构：
 约束：
 1. 生成 5-6 个相互连通的地点（第 1 个为 home 并绑定 indoor_space_id，至少 1 个地点 fog_state 为 "heard" 作为待探索迷雾地点）。
 2. 生成 4-6 个互不重叠的室内房间，总画布范围 x∈[36,604], y∈[46,402]（推荐上排 2-3 间、下排 2-3 间紧密拼接）。
-3. 家具 type 仅限以下 16 种：sofa, bed, desk, bookshelf, dining_table, kitchen_counter, armchair, plant, rug, piano, easel, tea_table, alchemy_desk, telescope, lamp, window。
+3. 家具 type 仅限以下 """ + str(len(CANONICAL_SVG_FURNITURE_TYPES)) + """ 种规范类型：""" + _FURNITURE_PROMPT_LIST + """。
 4. world_canon 必须严格忠实于角色人设：仅当人设明确写明角色养有宠物时才在 pets 中声明 [{"species":"cat|dog|bird|...","name":"...","room_id":"..."}]；未明确提及养宠物时，pets 必须为空数组 []，绝不擅自添加猫狗！
 5. 只输出合法 JSON，禁止任何额外文本。"""
 
@@ -359,6 +349,31 @@ def _normalize_room_furniture(
         "telescope": (34.0, 34.0),
         "lamp": (20.0, 20.0),
         "window": (min(rw * 0.42, 84.0), 12.0),
+        "coffee_bar": (min(rw * 0.50, 128.0), 36.0),
+        "round_table": (48.0, 48.0),
+        "stage": (min(rw * 0.68, 172.0), min(rh * 0.42, 82.0)),
+        "display_shelf": (min(rw * 0.42, 92.0), 30.0),
+        "bench": (min(rw * 0.40, 86.0), 28.0),
+        "coat_rack": (28.0, 28.0),
+        "arched_window": (min(rw * 0.42, 84.0), 14.0),
+        "bar_counter": (min(rw * 0.48, 120.0), 34.0),
+        "bar_stool": (22.0, 22.0),
+        "cafe_table": (46.0, 46.0),
+        "cake_stand": (22.0, 22.0),
+        "curtains": (min(rw * 0.42, 84.0), 14.0),
+        "espresso_machine": (26.0, 22.0),
+        "floor_lamp": (24.0, 24.0),
+        "flower_vase": (20.0, 20.0),
+        "hot_drink": (18.0, 18.0),
+        "menu_chalkboard": (40.0, 14.0),
+        "mirror": (34.0, 18.0),
+        "monstera": (32.0, 32.0),
+        "pastry_case": (min(rw * 0.36, 80.0), 36.0),
+        "pendant_lamp": (22.0, 22.0),
+        "photo_frame": (28.0, 14.0),
+        "potted_plant": (26.0, 26.0),
+        "velvet_banquette": (min(rw * 0.48, 112.0), 38.0),
+        "wall_clock": (22.0, 14.0),
     }
 
     normalized: list[dict[str, Any]] = []

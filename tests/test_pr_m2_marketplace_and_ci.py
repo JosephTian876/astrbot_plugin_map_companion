@@ -105,7 +105,7 @@ def test_metadata_v111_official_category_and_backend_version_parity() -> None:
 
     ver = m_ver.group(1)
     cat = m_cat.group(1).strip()
-    assert ver == "1.1.1"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", ver) and tuple(int(x) for x in ver.split(".")) >= (1, 1, 1)
     assert cat == "ai_context"
     assert cat in OFFICIAL_MARKET_CATEGORIES
 
@@ -121,17 +121,18 @@ def test_metadata_v111_official_category_and_backend_version_parity() -> None:
 def test_ci_manifest_guard_passes_when_merged_and_blocks_drift(tmp_path: Path) -> None:
     script = _extract_ci_manifest_script()
 
-    # 1. Merged map-be + map-fe (all aligned to 1.1.1) -> 100% green!
+    # 1. Merged map-be + map-fe (all aligned to current release version) -> 100% green!
+    cur_ver = plugin_main.PLUGIN_VERSION
     ok_dir = tmp_path / "merged_ok"
-    _stage_merged_fixture(ok_dir, fe_version="1.1.1")
+    _stage_merged_fixture(ok_dir, fe_version=cur_ver)
     res_ok = _run_ci_script(script, ok_dir)
     assert res_ok.returncode == 0, f"CI guard failed on valid merged fixture:\n{res_ok.stderr}\n{res_ok.stdout}"
-    assert "Marketplace manifest OK: v1.1.1" in res_ok.stdout
+    assert f"Marketplace manifest OK: v{cur_ver}" in res_ok.stdout
     assert "category=ai_context" in res_ok.stdout
 
-    # 2. Frontend ?v= drift (1.1.0 vs 1.1.1) -> blocked!
+    # 2. Frontend ?v= drift (1.1.0 vs current) -> blocked!
     fe_drift = tmp_path / "fe_drift"
-    _stage_merged_fixture(fe_drift, fe_version="1.1.1")
+    _stage_merged_fixture(fe_drift, fe_version=cur_ver)
     (fe_drift / "pages" / "陪伴地图" / "js" / "app.js").write_text(
         'import { boot } from "./boot.js?v=1.1.0";\n',
         encoding="utf-8",
@@ -142,10 +143,10 @@ def test_ci_manifest_guard_passes_when_merged_and_blocks_drift(tmp_path: Path) -
 
     # 3. MCP_SERVER_VERSION drift -> blocked!
     mcp_drift = tmp_path / "mcp_drift"
-    _stage_merged_fixture(mcp_drift, fe_version="1.1.1")
+    _stage_merged_fixture(mcp_drift, fe_version=cur_ver)
     mcp_path = mcp_drift / "bridges" / "mcp_http.py"
     mcp_path.write_text(
-        mcp_path.read_text(encoding="utf-8").replace('MCP_SERVER_VERSION = "1.1.1"', 'MCP_SERVER_VERSION = "1.1.0-m3"'),
+        mcp_path.read_text(encoding="utf-8").replace(f'MCP_SERVER_VERSION = "{cur_ver}"', 'MCP_SERVER_VERSION = "1.1.0-m3"'),
         encoding="utf-8",
     )
     res_mcp = _run_ci_script(script, mcp_drift)

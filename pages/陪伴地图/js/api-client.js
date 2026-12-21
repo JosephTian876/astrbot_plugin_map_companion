@@ -458,6 +458,10 @@ class MapCompanionApiClient {
     return this.post("companion/sync", { scope: this._scope, ...payload });
   }
 
+  applyLinkagePreset(preset = "standard", payload = {}) {
+    return this.post("companion/linkage/preset", { scope: this._scope, preset, ...payload });
+  }
+
   getSettingsSearchCatalog(params = {}) {
     return this.get("settings-search-catalog", params);
   }

@@ -30,6 +30,7 @@ _PERMISSIONS = {
     "list_extension_artifacts": "artifacts.read",
     "read_extension_artifact": "artifacts.read",
     "record_external_album_image": "album.write",
+    "record_external_afterglow": "afterglow.record",
     "get_device_context": "device_context.read",
     "extension_scene_whisper": "scene_chat.reply",
     "submit_extension_image": "image.generate",
@@ -89,10 +90,12 @@ class ExtensionWindow:
         plugin: Any,
         primary_role: str,
         active: Callable[[], bool],
+        default_user_id_fn: Callable[[], str] | None = None,
     ) -> None:
         self._api = api
         self._active = active
         self._primary_role = primary_role
+        self._default_user_id_fn = default_user_id_fn
         self._token = ""
         self._closed = False
         self._methods: frozenset[str] = frozenset()
@@ -237,17 +240,57 @@ class ExtensionWindow:
             )
             return False
 
+    def _call_get_extension_target(self, *, role_id: str = "", user_id: str = "") -> Any:
+        fn = self._api.get_extension_target
+        kwargs: dict[str, Any] = {
+            "extension_id": MAP_ID,
+            "extension_token": self._token,
+            "role_id": role_id,
+        }
+        clean_uid = str(user_id or "").strip()
+        if clean_uid:
+            try:
+                params = inspect.signature(fn).parameters
+                if "user_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    kwargs["user_id"] = clean_uid
+            except (TypeError, ValueError):
+                kwargs["user_id"] = clean_uid
+        return fn(**kwargs)
+
+    def _resolve_fallback_user_id(self) -> str:
+        if callable(self._default_user_id_fn):
+            try:
+                uid = str(self._default_user_id_fn() or "").strip()
+                if uid:
+                    return uid
+            except Exception:
+                pass
+        return ""
+
     def target(self, *, role_id: str = "", user_id: str = "") -> dict[str, Any]:
         if not self.registered or not self.is_active():
             return _rejected("unregistered_extension")
         requested = str(role_id or "").strip()
         host_role = "" if requested in (self._primary_role, "default") else requested
+        clean_uid = str(user_id or "").strip()
         try:
-            raw = self._api.get_extension_target(
-                extension_id=MAP_ID,
-                extension_token=self._token,
-                role_id=host_role,
-            )
+            raw = self._call_get_extension_target(role_id=host_role, user_id=clean_uid)
+            # Multi-target / multi-role disambiguation: if host reports ambiguous_target and we
+            # know an unambiguous owner/session user_id, retry once with explicit user_id so
+            # multi-channel users (e.g. QQ + Android) don't silently drop to 0/5 auto-grant.
+            if (
+                not clean_uid
+                and not discard_awaitable(raw)
+                and isinstance(raw, Mapping)
+                and raw.get("ok") is not True
+                and (raw.get("reason") or raw.get("error")) in ("ambiguous_target", "account_not_authorized")
+            ):
+                fallback_uid = self._resolve_fallback_user_id()
+                if fallback_uid:
+                    retry_raw = self._call_get_extension_target(role_id=host_role, user_id=fallback_uid)
+                    if not discard_awaitable(retry_raw) and isinstance(retry_raw, Mapping) and retry_raw.get("ok") is True:
+                        raw = retry_raw
+                        clean_uid = fallback_uid
         except Exception as exc:
             diagnostics.logger.debug(
                 "Private window unavailable: %s", type(exc).__name__
@@ -295,11 +338,14 @@ class ExtensionWindow:
         }
 
     @staticmethod
-    def _arguments(method: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    def _arguments(method: Any, kwargs: dict[str, Any], *, name: str = "") -> dict[str, Any]:
         params = inspect.signature(method).parameters
         if any(item.kind == inspect.Parameter.VAR_KEYWORD for item in params.values()):
             return kwargs
-        if not {*_TARGET, "extension_id", "extension_token"} <= params.keys():
+        required_keys = {*_TARGET, "extension_id", "extension_token"}
+        if name == "record_external_afterglow" and "authorization_version" not in params:
+            required_keys.discard("authorization_version")
+        if not required_keys <= params.keys():
             raise ValueError("incompatible_authorization")
         return {key: value for key, value in kwargs.items() if key in params}
 
@@ -332,7 +378,7 @@ class ExtensionWindow:
             "extension_id": MAP_ID,
             "extension_token": self._token,
         }
-        return grant, self._arguments(getattr(self._api, name), params)
+        return grant, self._arguments(getattr(self._api, name), params, name=name)
 
     def current(self, grant: Mapping[str, Any]) -> bool:
         if not grant.get("ok"):

@@ -29,11 +29,11 @@ class SnapshotMapperMixin:
     """Host persona/profile probing, live mood extraction, companion snapshot mapping, and reconciliation."""
 
     def _probe_astrbot_native_persona(self) -> tuple[str, str]:
-        """Read-only synchronous probe of AstrBot's native ``context.persona_mgr`` for standalone mode."""
+        """Read-only synchronous probe of AstrBot's native ``context.persona_manager`` (or legacy ``persona_mgr``)."""
         ctx = self._astrbot_context or getattr(self._plugin, "context", None)
         if ctx is None:
             return "", ""
-        pmgr = getattr(ctx, "persona_mgr", None)
+        pmgr = getattr(ctx, "persona_manager", None) or getattr(ctx, "persona_mgr", None)
         if pmgr is None:
             return "", ""
 
@@ -226,7 +226,7 @@ class SnapshotMapperMixin:
                 profile["timezone_mode"] = _norm_tz_mode(tz_res.get("timezone_mode") or tz_res.get("role_timezone_mode"))
                 if not profile["effective_role_timezone"]:
                     profile["effective_role_timezone"] = str(tz_res.get("effective_role_timezone") or tz_res.get("role_timezone") or "").strip()
-        if not profile["role_name"] or not profile["timezone_mode"] or not profile["role_id"]:
+        if not profile["role_name"] or not profile["timezone_mode"] or not profile["role_id"] or not profile["persona_text"]:
             snap_res = _probe_call(caps.get("get_companion_snapshot"), **ids)
             if isinstance(snap_res, Mapping):
                 host_rid = str(snap_res.get("role_id") or "").strip()
@@ -238,13 +238,54 @@ class SnapshotMapperMixin:
                         pass
                 if not profile["role_name"]:
                     profile["role_name"] = str(snap_res.get("role_name") or "").strip()
+                if not profile["persona_text"]:
+                    snap_persona = str(
+                        snap_res.get("persona_text")
+                        or snap_res.get("persona_prompt")
+                        or snap_res.get("persona_summary")
+                        or snap_res.get("persona")
+                        or ""
+                    ).strip()
+                    if snap_persona:
+                        profile["persona_text"] = snap_persona[:4000]
+                        profile["persona"] = profile["persona_text"]
+                        profile["persona_source"] = "companion_snapshot"
+                if not profile["city"]:
+                    profile["city"] = str(snap_res.get("city") or snap_res.get("location") or "").strip()
+                if not profile["world_hint"]:
+                    profile["world_hint"] = str(snap_res.get("world_hint") or snap_res.get("world") or "").strip()
+                snap_binding = snap_res.get("private_chat_binding")
+                if isinstance(snap_binding, Mapping) and not profile["private_chat_binding"].get("bound"):
+                    profile["private_chat_binding"] = {
+                        "bound": snap_binding.get("bound") is True,
+                        "platform": str(snap_binding.get("platform") or "")[:40],
+                        "platform_label": str(snap_binding.get("platform_label") or "私聊会话")[:60],
+                        "badge_label": str(snap_binding.get("badge_label") or "")[:80],
+                    }
+                nested_tz = snap_res.get("timezone_policy") if isinstance(snap_res.get("timezone_policy"), Mapping) else {}
                 if not profile["timezone_mode"]:
-                    nested_tz = snap_res.get("timezone_policy") if isinstance(snap_res.get("timezone_policy"), Mapping) else {}
                     profile["timezone_mode"] = _norm_tz_mode(
                         snap_res.get("timezone_mode") or snap_res.get("role_timezone_mode") or nested_tz.get("timezone_mode")
                     )
                 if not profile["effective_role_timezone"]:
-                    profile["effective_role_timezone"] = str(snap_res.get("effective_role_timezone") or snap_res.get("role_timezone") or "").strip()
+                    profile["effective_role_timezone"] = str(
+                        snap_res.get("effective_role_timezone")
+                        or snap_res.get("role_timezone")
+                        or nested_tz.get("effective_role_timezone")
+                        or nested_tz.get("role_timezone")
+                        or ""
+                    ).strip()
+
+        # 3. Graceful fallback to AstrBot native persona_manager if host snapshot omitted persona_text
+        if not profile["persona_text"]:
+            native_name, native_prompt = self._probe_astrbot_native_persona()
+            if native_prompt:
+                profile["persona_text"] = native_prompt
+                profile["persona"] = native_prompt
+                profile["native_persona_available"] = True
+                profile["persona_source"] = "astrbot_native_fallback"
+            if not profile["role_name"] and native_name:
+                profile["role_name"] = native_name
 
         if self._role_profile_cache_ttl_s > 0:
             with self._cache_lock:

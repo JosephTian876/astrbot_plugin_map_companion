@@ -6,8 +6,7 @@ import { roleMonogram } from "./avatar-state.js";
 import { closeQuickChat, toggleQuickChat } from "./quick-chat-slot.js";
 import { mergeMemories } from "./memory-records.js";
 import { resolveUserFocusLatLng, safeStorageRemove, store } from "./state-store.js";
-import { displayTheme, resolveCanonicalTheme } from "./ecosystem-bridge.js";
-import { mcIcon, resolveTransitModeMeta } from "./mc-icons.js";
+import { resolveTransitModeMeta } from "./transit-progress.js";
 import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
 import { estimateGeodesicDestinationLite, formatJourneyProgress, formatRouteDurationZh, isPlaceUndiscovered, journeySignature, renderJourneyStatusAndQueue, stopSelection } from "./journey-planner.js";
 import { syncBrandIconDom, TopbarController } from "./topbar-controller.js";
@@ -39,6 +38,7 @@ export class UiPanels {
     this._topbar = new TopbarController({
       onOpenCottageAuth: () => this.callbacks.onOpenCottageAuth?.(),
       onSyncLinkage: () => this.callbacks.onSyncLinkage?.(),
+      onApplyLinkagePreset: (preset) => this.callbacks.onApplyLinkagePreset?.(preset),
     });
     this._initMobileSheetGesture();
     this._bindStaticModals();
@@ -60,7 +60,7 @@ export class UiPanels {
     const el = document.getElementById("sidebar-active-schedule-banner");
     if (!el) return;
     if (!hasSch) { el.hidden = true; el.innerHTML = ""; return; }
-    void import("./linkage-diagnostics.js?v=1.1.1").then((m) => m.renderActiveScheduleBanner(el, this.state || state, this._itineraryLegs, { onClickBanner: () => this.setSidebarTab("itinerary", { isManual: true, scroll: true }) }));
+    void import("./linkage-diagnostics.js?v=1.2.0").then((m) => m.renderActiveScheduleBanner(el, this.state || state, this._itineraryLegs, { onClickBanner: () => this.setSidebarTab("itinerary", { isManual: true, scroll: true }) }));
   }
 
   // ==================== Toast 轻提示（全局去重 + 最多显示 2 条） ====================
@@ -116,7 +116,7 @@ export class UiPanels {
     if (!el || !el.isConnected) return;
     el.style.opacity = "0";
     el.style.transform = "translateY(8px)";
-    el.style.transition = "all 220ms ease";
+    el.style.transition = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease";
     setTimeout(() => el.remove(), 240);
   }
 
@@ -131,17 +131,30 @@ export class UiPanels {
   }
 
   openModal(modalId) {
+    if (typeof document === "undefined") return;
     const el = document.getElementById(modalId);
-    if (!el) return;
+    if (!el) {
+      const app = this._photoPinAppRef;
+      if (app?.ensureModalDom) {
+        return app.ensureModalDom(modalId).then((mounted) => {
+          if (mounted) return this.openModal(modalId);
+          return null;
+        });
+      }
+      return;
+    }
     if (modalId === "modal-settings" && !el.classList.contains("is-open")) {
       const app = this._photoPinAppRef;
       const target = store.target;
       app?.ensureSettingsMedia?.().then(() => {
         if (el.classList.contains("is-open") && store.target === target) app.beginSettingsEdit?.();
       });
+      app?.ensureModelSettings?.().catch?.(() => {});
+      app?.ensureOfflinePacksUi?.().catch?.(() => {});
       if (store.target.scope !== "group") {
         app?.ensureUserAvatar?.()?.then?.((u) => u?.renderSettings?.(this.state || store.state)).catch?.(() => {});
       }
+      app?.mountV340SettingsLauncherBar?.();
       if (this.state) this._renderSettingsValues(this.state, { forceForm: true });
       app?.beginSettingsEdit?.();
     }
@@ -167,8 +180,19 @@ export class UiPanels {
   }
 
   _bindStaticModals() {
-    document.querySelectorAll("[data-close-modal]").forEach((btn) => btn.addEventListener("click", () => this.closeModal(btn.getAttribute("data-close-modal"))));
-    document.querySelectorAll(".mc-modal-backdrop").forEach((backdrop) => backdrop.addEventListener("click", (e) => { if (e.target === backdrop) backdrop.classList.remove("is-open"); }));
+    if (typeof document === "undefined" || this._staticModalsBound) return;
+    this._staticModalsBound = true;
+    document.addEventListener("click", (e) => {
+      const closeBtn = e.target?.closest?.("[data-close-modal]");
+      if (closeBtn) {
+        this.closeModal(closeBtn.getAttribute("data-close-modal"));
+        return;
+      }
+      if (e.target?.classList?.contains?.("mc-modal-backdrop")) {
+        if (e.target.id) this.closeModal(e.target.id);
+        else e.target.classList.remove("is-open");
+      }
+    });
   }
 
   _initMobileSheetGesture() {
@@ -533,137 +557,26 @@ export class UiPanels {
   }
 
   _renderMobileSheet(state) {
-    const snap = state.scene_snapshot;
-    if (!snap) return;
-
-    const setText = (id, text) => {
-      const el = document.getElementById(id);
-      if (el) el.textContent = text;
-    };
-
+    const snap = state?.scene_snapshot;
+    if (!snap || typeof document === "undefined") return;
     const w = snap.weather || {};
     const temp = formatUnifiedTemp(w.temperature_c);
-    const followUserTz =
-      snap.distance_arc?.timezone_mode === "follow_user" ||
-      snap.timezone_mode === "follow_user" ||
-      state.config?.role_timezone_mode === "follow_user";
+    const followUserTz = snap.distance_arc?.timezone_mode === "follow_user" || snap.timezone_mode === "follow_user" || state.config?.role_timezone_mode === "follow_user";
     const rawTime = String(snap.local_time_label || "").trim();
     const timeText = rawTime && followUserTz && !rawTime.includes("同频") ? `${rawTime} · 同频` : rawTime;
     const place = (snap.place_name || "").replace(/\s*\([^)]*\)/g, "");
     const weather = `${snap.city || ""} · ${w.condition || ""} ${temp} · ${timeText}`;
-    setText("sheet-place-title", place);
-    setText("sheet-place-detail", place);
-    setText("sheet-weather-line", weather);
-    setText("sheet-weather-detail", weather);
-    const sheetMood = document.getElementById("sheet-mood-badge");
-    if (sheetMood) {
-      const lm = snap.live_mood;
-      const synced = Boolean(lm && lm.synced && !lm.manual_override);
-      sheetMood.textContent = snap.mood_label || "平静";
-      sheetMood.classList.toggle("is-live-synced", synced);
-      sheetMood.classList.add("mc-mood-pill-btn");
-    }
-    setText("sheet-status-quote", snap.status_line || snap.activity || "");
-
-    const isGroup = state.scope === "group";
-    const mobileStrip = document.getElementById("mobile-user-live-strip");
-    const liveCtx = isGroup ? null : state.user_live_context || snap.user_live_context || null;
-    if (mobileStrip) {
-      const showStrip = Boolean(!isGroup && liveCtx && liveCtx.available);
-      mobileStrip.hidden = !showStrip;
-      if (showStrip) {
-        const loc = liveCtx.location || {};
-        const roleName = snap.role_name || state.world?.role_name || "她";
-        setText("mobile-user-precision-badge", loc.precision_label || "手机已连接");
-        const placeText = loc.available
-          ? `📱 ${loc.display_label || loc.city || "实时定位中"}${Number.isFinite(loc.accuracy_m) && loc.accuracy_m > 0 ? ` · ±${Math.round(loc.accuracy_m)}m` : ""}`
-          : "📱 手机状态已同步";
-        setText("mobile-user-place-line", placeText);
-
-        const mCmp = document.getElementById("mobile-weather-compare");
-        const uw = liveCtx.weather || snap.distance_arc?.user_weather;
-        if (mCmp) {
-          if (uw?.condition && w?.condition) {
-            mCmp.hidden = false;
-            const uT = Number.isFinite(uw.temperature_c) ? `${Math.round(uw.temperature_c)}°C` : "";
-            const rT = Number.isFinite(w.temperature_c) ? `${Math.round(w.temperature_c)}°C` : "";
-            mCmp.textContent = `你：${uw.condition} ${uT}  ↔  ${roleName}：${w.condition} ${rT}`;
-          } else {
-            mCmp.hidden = true;
-          }
-        }
-        const mChips = document.getElementById("mobile-user-hud-chips");
-        if (mChips) {
-          const badges = Array.isArray(liveCtx.hud_badges) ? liveCtx.hud_badges : [];
-          mChips.innerHTML = badges
-            .slice(0, 4)
-            .map((b) => `<span class="mc-user-hud-chip">${esc(b.icon || "•")} ${esc(b.label || "")}</span>`)
-            .join("");
-          mChips.hidden = badges.length === 0;
-        }
-      }
-    }
-
-    const chips = document.getElementById("sheet-quick-chips");
-    if (chips) {
-      const pinCount = (state.photo_pins || []).filter((p) => p && (p.thumb_ref || p.data_url)).length;
-      const memCount = (state.place_memories || []).length;
-      const distLabel = isGroup ? "" : snap.distance_arc?.compact_label || snap.distance_arc?.label || "";
-      chips.innerHTML = `
-        ${distLabel ? `<span class="mc-sheet-chip">${mcIcon("compass")} ${esc(distLabel)}</span>` : ""}
-        <button type="button" class="mc-sheet-chip" id="sheet-chip-photo">${mcIcon("camera")} 照片钉 (${pinCount})</button>
-        <button type="button" class="mc-sheet-chip" id="sheet-chip-memory">${mcIcon("mail")} 记忆 (${memCount})</button>
-        <button type="button" class="mc-sheet-chip" id="sheet-chip-indoor">${mcIcon("home")} 室内平面</button>
-      `;
-      chips.querySelector("#sheet-chip-photo")?.addEventListener("click", () => this.openAddPhotoModal());
-      chips.querySelector("#sheet-chip-memory")?.addEventListener("click", () => this.openAddMemoryModal());
-      chips.querySelector("#sheet-chip-indoor")?.addEventListener("click", () => this.callbacks.onSwitchView?.("indoor"));
-    }
-
-    const destEl = document.getElementById("sheet-dest-list");
-    if (destEl) {
-      const outgoing = this._collectDestinations(state, snap.place_id).slice(0, 4);
-      destEl.innerHTML = outgoing
-        .map(
-          (item) => `
-          <div class="mc-dest-item">
-            <div class="mc-dest-info">
-              <div class="mc-dest-name">${esc(item.place.name.replace(/\s*\([^)]*\)/g, ""))}</div>
-              <div class="mc-dest-meta">${esc(item.label || MODE_LABELS[item.mode] || "前往")} · ${esc(item.duration_min || 10)}m</div>
-            </div>
-            <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" data-sheet-travel="${esc(item.place.place_id)}" data-sheet-mode="${esc(item.mode || "walk")}">出发</button>
-          </div>
-        `
-        )
-        .join("");
-      destEl.querySelectorAll("[data-sheet-travel]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          this.callbacks.onStartTravel?.(
-            btn.getAttribute("data-sheet-travel"),
-            btn.getAttribute("data-sheet-mode")
-          );
-        });
-      });
-    }
-
-    const tlEl = document.getElementById("sheet-timeline-list");
-    if (tlEl) {
-      const today = (state.timeline || []).filter((t) => Number(t.day_offset ?? 0) === 0).slice(0, 4);
-      tlEl.innerHTML = today.length
-        ? today
-            .map(
-              (t) => `
-            <div class="mc-timeline-item">
-              <span class="mc-timeline-time">${esc(t.time_label || "")}</span>
-              <span class="mc-timeline-body">
-                <div class="mc-timeline-summary">${esc(t.summary || "")}</div>
-              </span>
-            </div>
-          `
-            )
-            .join("")
-        : `<p class="mc-hint">今日行程记录同步中…</p>`;
-    }
+    const pt = document.getElementById("sheet-place-title"); if (pt) pt.textContent = place;
+    const wl = document.getElementById("sheet-weather-line"); if (wl) wl.textContent = weather;
+    if (typeof window === "undefined") return;
+    const root = document.documentElement;
+    const isMobile =
+      root?.dataset?.embed === "android" ||
+      root?.classList?.contains?.("mc-mobile-ui") ||
+      window.innerWidth < 768 ||
+      (window.innerHeight <= 500 && window.innerWidth <= 960);
+    if (!isMobile) return;
+    void import("./ui-mobile-sheet.js?v=1.2.0").then((m) => m.renderMobileSheetDom(this, this.state || state));
   }
 
   closePlaceChat() {
@@ -721,16 +634,33 @@ export class UiPanels {
       finally { button.disabled = false; }
     });
     actions.querySelector("#pop-btn-ext-nav")?.addEventListener("click", () => this.callbacks.onOpenExternalNavigation?.(place));
-    actions.querySelector("#pop-btn-drag-edit")?.addEventListener("click", () => document.getElementById("btn-toggle-drag-edit")?.click());
+    actions.querySelector("#pop-btn-drag-edit")?.addEventListener("click", () => this.toggleWorkshopDragEdit());
     const chatTarget = store.target;
     actions.querySelector("#pop-btn-quick-chat")?.addEventListener("click", event => {
       if (chatTarget !== store.target || !event.currentTarget.isConnected || store.state.selectedPlaceId !== place.place_id) return;
       const ctx = { surface: "landmark", landmark_id: place.place_id, landmark_name: place.name, place_name: place.name, city: place.city || "", lat: place.lat, lng: place.lng, summary: place.summary || "" };
       if (this.callbacks.onOpenQuickChat?.(ctx) || !qcSlot) return;
-      void toggleQuickChat(qcSlot, event.currentTarget, () => import("./quick-chat-composer.js?v=1.1.1"), {
+      void toggleQuickChat(qcSlot, event.currentTarget, () => import("./quick-chat-composer.js?v=1.2.0"), {
         context: ctx, apiClient, store, placeholder: `就「${place.name}」聊两句…`, onToast: (m, t) => this.toast(m, t),
       });
     });
+  }
+
+  toggleWorkshopDragEdit() {
+    const next = !store.state.workshopEditMode;
+    const sub = store.state.mapSubView === "custom" ? "custom" : "world";
+    store.set(
+      { activeView: "map", mapSubView: sub, workshopEditMode: next, connectingFromPlaceId: null, workshopOpen: false },
+      "toggle_edit"
+    );
+    if (next) {
+      this.toast(
+        sub === "custom"
+          ? "已进入手绘地图拖拽编辑模式，拖动任意地标松手即保存"
+          : "已开启真实地图拖拽编辑模式，拖动任意地标或居所松手即保存"
+      );
+    }
+    return next;
   }
 
   _renderMapSubControls(state) {
@@ -774,75 +704,8 @@ export class UiPanels {
     drawer?.setAttribute("aria-hidden", String(!open));
     if (drawer) drawer.inert = !open;
     backdrop?.classList.toggle("is-open", open);
-
     if (!open) return;
-    const select = document.getElementById("workshop-world-select");
-    if (select && (this._worldOptions !== state.worlds || this._worldPresets !== state.presets || this._worldTarget !== store.target)) {
-      this._worldOptions = state.worlds;
-      this._worldPresets = state.presets;
-      this._worldTarget = store.target;
-      select.replaceChildren();
-      const worlds = state.worlds || [];
-      const add = (kind, label, rows) => {
-        if (!rows.length) return;
-        const group = document.createElement("optgroup");
-        group.label = label;
-        for (const row of rows) {
-          const id = kind === "world" ? row.world_id : row.preset_id || row.template_id;
-          if (!id) continue;
-          const option = new Option(row.name || id, id, false, kind === "world" && id === store.target.world_id);
-          option.dataset.kind = kind;
-          group.appendChild(option);
-        }
-        select.appendChild(group);
-      };
-      add("world", "已载入世界", worlds);
-      const existing = new Set(worlds.map(w => w.world_id));
-      add("preset", "开箱预设包", (state.presets || []).filter(p => !existing.has(p.preset_id || p.template_id)));
-      select.disabled = state.scope !== "private" || !!this._photoPinAppRef?._switching;
-    }
-
-    const dragBtn = document.getElementById("btn-toggle-drag-edit");
-    if (dragBtn) {
-      dragBtn.classList.toggle("is-active", Boolean(state.workshopEditMode));
-      dragBtn.textContent = state.workshopEditMode ? "✅ 退出拖拽编辑" : "✋ 开启拖拽编辑";
-    }
-    document.getElementById("fab-drag-edit")?.classList.toggle("is-active", Boolean(state.workshopEditMode));
-    const connBtn = document.getElementById("btn-toggle-connect-mode");
-    if (connBtn) {
-      connBtn.classList.toggle("is-active", Boolean(state.connectingFromPlaceId));
-      connBtn.textContent = state.connectingFromPlaceId ? "🔗 取消连线模式" : "🔗 连接路线模式";
-    }
-
-    const placeList = document.getElementById("workshop-place-list");
-    const placeCount = document.getElementById("workshop-place-count");
-    const places = state.places || [];
-    if (placeCount) placeCount.textContent = `${places.length} 处`;
-    const calBtn = document.getElementById("btn-calibrate-world-places");
-    if (calBtn) calBtn.hidden = state.world?.mode === "custom" || !places.length;
-    if (placeList && (this._workshopPlaces !== places || this._placeTarget !== store.target)) {
-      this._workshopPlaces = places;
-      const target = this._placeTarget = store.target;
-      placeList.innerHTML = places
-        .map(
-          (p) => `
-          <div class="mc-dest-item">
-            <div class="mc-dest-info">
-              <div class="mc-dest-name">${esc(p.name)}</div>
-              <div class="mc-dest-meta">${esc(p.city || p.region_name || "")} · ${esc(p.kind || "地标")}</div>
-            </div>
-            <button type="button" class="mc-btn mc-btn-sm" data-edit-place="${esc(p.place_id)}">编辑</button>
-          </div>
-        `
-        )
-        .join("");
-      placeList.querySelectorAll("[data-edit-place]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const p = places.find((item) => item.place_id === btn.getAttribute("data-edit-place"));
-          if (p && target === store.target && btn.isConnected) this._photoPinAppRef?.placeEditor?.edit(p);
-        });
-      });
-    }
+    void import("./settings-form-renderer.js?v=1.2.0").then((m) => m.renderWorkshopDrawer(this, this.state || state));
   }
 
   _renderAvatarNode(el, src, roleName) {
@@ -918,139 +781,20 @@ export class UiPanels {
   }
 
   _renderSettingsValues(state, { forceForm = false } = {}) {
-    const cfg = state.config || {};
-    const freezeForm = !forceForm && this.isSettingsModalOpen();
-    const activeTheme = displayTheme(state);
-
-    document.querySelectorAll("[data-pick-theme]").forEach((btn) => {
-      btn.classList.toggle("is-active", btn.getAttribute("data-pick-theme") === activeTheme);
-    });
-
-    if (!freezeForm) {
-      const setVal = (id, v) => {
-        const el = document.getElementById(id);
-        if (el && (forceForm || document.activeElement !== el)) el.value = v ?? "";
-      };
-      setVal("settings-engine-tier", cfg.map_engine_tier || "auto");
-      setVal("settings-default-map-style", cfg.default_map_style || "3d_buildings");
-      setVal("settings-route-line-mode", state.ui_prefs?.route_line_mode || cfg.route_line_mode || "arc_3d");
-      setVal("settings-realism", String(cfg.commute_realism_level ?? 1));
-      setVal("settings-world-familiarity", state.world?.world_familiarity || cfg.world_familiarity || "mostly_known");
-      setVal("settings-home-city", cfg.user_home_city || "");
-      setVal("settings-home-tz", cfg.user_home_timezone || state.user_home?.timezone || "Asia/Shanghai");
-      setVal("settings-role-tz-mode", cfg.role_timezone_mode || "follow_user");
-      const homeConfigured = Boolean(cfg.user_home_city || state.user_home?.city_configured);
-      setVal("settings-home-lat", homeConfigured ? (cfg.user_home_lat ?? state.user_home?.lat ?? "") : (cfg.user_home_lat ?? ""));
-      setVal("settings-home-lng", homeConfigured ? (cfg.user_home_lng ?? state.user_home?.lng ?? "") : (cfg.user_home_lng ?? ""));
-      setVal("settings-proxy-url", cfg.proxy_url ?? cfg.http_proxy ?? "");
-      const bypassArr = Array.isArray(cfg.proxy_bypass_domains)
-        ? cfg.proxy_bypass_domains
-        : ["localhost", "127.0.0.1", "::1", ".amap.com", "restapi.amap.com"];
-      setVal("settings-proxy-bypass", bypassArr.join(", "));
-      setVal("settings-avatar-mode", cfg.character_avatar_mode || state.avatar?.mode || "auto_sync");
-      setVal("settings-avatar-url", cfg.character_avatar_url ?? state.avatar?.custom_url ?? "");
-      setVal("settings-custom-image-url", cfg.custom_image_api_url || "");
-      setVal("settings-custom-image-model", cfg.custom_image_model || "");
-    }
-
-    // 插件图标预览与状态
-    const brandCustom = Boolean(state.brand_icon?.custom);
-    const brandBadge = document.getElementById("settings-brand-icon-badge");
-    const brandStatus = document.getElementById("settings-brand-icon-status");
-    if (brandBadge) {
-      brandBadge.textContent = brandCustom ? "已使用自定义图标" : "内置默认图标";
-      brandBadge.className = `mc-badge ${brandCustom ? "mc-badge-ok" : ""}`;
-    }
-    if (brandStatus) {
-      brandStatus.textContent = brandCustom
-        ? "当前左上角展示你的自定义插件图标（已开启首帧无闪烁缓存），点「恢复默认图标」可随时还原。"
-        : "当前使用默认插件图标；支持上传 PNG / JPEG / WebP（≤ 5 MB），点击左上角图标亦可直达更换。";
-    }
-
-    // 角色头像预览与来源标签
-    const roleName = state.scene_snapshot?.role_name || state.world?.role_name || "你的伙伴";
-    const avatarSrc = resolveSafeAvatarSrc(state, state.scene_snapshot, apiClient);
-    this._renderAvatarNode(document.getElementById("settings-avatar-preview"), avatarSrc, roleName);
-    const avBadge = document.getElementById("settings-avatar-badge");
-    const avStatus = document.getElementById("settings-avatar-status");
-    const avSource = state.avatar?.source || "monogram";
-    const avDetail = state.avatar?.source_detail || "";
-    const avMode = cfg.character_avatar_mode || state.avatar?.mode || "auto_sync";
-    if (avBadge) {
-      const sourceText =
-        avSource === "companion_sync"
-          ? avDetail === "role_profile" || avDetail.includes("角色档案")
-            ? "已同步角色档案头像"
-            : "已同步陪伴头像"
-          : avSource === "custom_upload"
-          ? "自定义本地上传"
-          : avSource === "custom_url"
-          ? "自定义图片链接"
-          : "首字徽章";
-      avBadge.textContent = sourceText;
-      avBadge.className = `mc-badge ${avSource === "monogram" ? "" : "mc-badge-ok"}`;
-    }
-    if (avStatus) {
-      void import("./linkage-diagnostics.js?v=1.1.1").then((m) =>
-        m.renderAvatarSyncStatus(avStatus, this.state || state, { onOpenCottageAuth: () => this.callbacks.onOpenCottageAuth?.() })
-      );
-    }
-
-    // 代理状态徽章
-    const proxyBadge = document.getElementById("settings-proxy-badge");
-    if (proxyBadge) {
-      const pUrl = String(cfg.proxy_url ?? cfg.http_proxy ?? "").trim();
-      const reachable = Boolean(state.engine_status?.proxy_reachable);
-      if (pUrl || cfg.proxy_configured) {
-        proxyBadge.textContent = reachable ? "代理已就绪" : "已填代理";
-        proxyBadge.className = `mc-badge ${reachable ? "mc-badge-ok" : "mc-badge-warn"}`;
-      } else {
-        proxyBadge.textContent = reachable ? "系统代理可用" : "自动检测/直连";
-        proxyBadge.className = `mc-badge ${reachable ? "mc-badge-ok" : ""}`;
-      }
-    }
-
-    if (!freezeForm) {
-      const autoArtCheck = document.getElementById("settings-auto-scene-art");
-      if (autoArtCheck) autoArtCheck.checked = Boolean(cfg.scene_auto_generate ?? cfg.auto_generate_scene_art);
-      const autoCooldownEl = document.getElementById("settings-scene-auto-cooldown");
-      if (autoCooldownEl) autoCooldownEl.value = String(cfg.scene_auto_generate_cooldown_minutes ?? 30);
-      const autoDailyEl = document.getElementById("settings-scene-auto-daily-limit");
-      if (autoDailyEl) autoDailyEl.value = String(cfg.scene_auto_generate_daily_limit ?? 8);
-      const liteCheck = document.getElementById("settings-lite-mode");
-      if (liteCheck) liteCheck.checked = Boolean(cfg.lite_performance_mode);
-    }
-
-    // 谷歌实景 3D 800 次安全熔断仪
-    const quota = state.quota || {};
-    const used = Number(quota.used_count ?? 0);
-    const cap = Math.max(1, Number(quota.hard_cap ?? cfg.google_3d_monthly_cap ?? 800));
-    const pct = Math.min(100, Math.round((used / cap) * 100));
-
-    const badge = document.getElementById("settings-fuse-badge");
-    const fill = document.getElementById("settings-fuse-fill");
-    if (badge) {
-      badge.textContent = `${used} / ${cap} 会话`;
-      badge.className = `mc-badge ${pct >= 100 ? "mc-badge-risk" : pct >= 80 ? "mc-badge-warn" : "mc-badge-ok"}`;
-    }
-    if (fill) {
-      fill.style.width = `${pct}%`;
-      fill.className = `mc-fuse-fill${pct >= 100 ? " is-tripped" : pct >= 80 ? " is-warn" : ""}`;
-    }
-
-    const amapNote = document.getElementById("settings-amap-proxy-note");
-    if (amapNote) {
-      const proxyReady = Boolean(state.engine_status?.tiers?.tier2_china_direct?.amap_proxy_available || cfg.amap_proxy_available);
-      amapNote.hidden = !proxyReady;
-    }
-    if (!freezeForm) this.callbacks.onSyncModelSettings?.(state);
+    if (typeof document === "undefined" || !document.getElementById("modal-settings")) return;
+    void import("./settings-form-renderer.js?v=1.2.0").then((m) =>
+      m.renderSettingsFormValues(this, this.state || state, { forceForm })
+    );
   }
 
   // ==================== 照片钉灯箱 / 新增照片 / 封存记忆 / 360px 预览 ====================
 
   openPhotoLightbox(pin) {
     if (!pin) return;
-    void import("./photo-lightbox-actions.js?v=1.1.1").then((m) => m.renderPhotoLightboxModal(this, pin, { apiClient, store, quickPhotoSrc }));
+    void Promise.all([
+      this._photoPinAppRef?.ensureModalDom?.("modal-photo-lightbox"),
+      import("./photo-lightbox-actions.js?v=1.2.0"),
+    ]).then(([, m]) => m.renderPhotoLightboxModal(this, pin, { apiClient, store, quickPhotoSrc }));
   }
 
   openAddPhotoModal(placeId) { return this._openPlaceForm("photo", placeId); }
@@ -1059,7 +803,11 @@ export class UiPanels {
   async _openPlaceForm(kind, placeId = store.state.scene_snapshot?.place_id) {
     const target = store.target;
     try {
-      const mod = await import("./place-records.js?v=1.1.1");
+      const modalId = kind === "memory" ? "modal-add-memory" : "modal-add-photo";
+      const [, mod] = await Promise.all([
+        this._photoPinAppRef?.ensureModalDom?.(modalId),
+        import("./place-records.js?v=1.2.0"),
+      ]);
       if (target === store.target) mod.openPlaceForm(this._photoPinAppRef, kind, placeId, target);
     } catch (error) {
       this.toast(error.message || "表单暂时无法打开，请稍后重试。", "risk");
@@ -1067,7 +815,10 @@ export class UiPanels {
   }
 
   openPreviewGateModal() {
-    void import("./photo-lightbox-actions.js?v=1.1.1").then((m) => m.renderPreviewGateModal(this, { apiClient, store }));
+    void Promise.all([
+      this._photoPinAppRef?.ensureModalDom?.("modal-preview-gate"),
+      import("./photo-lightbox-actions.js?v=1.2.0"),
+    ]).then(([, m]) => m.renderPreviewGateModal(this, { apiClient, store }));
   }
 
   _collectDestinations(state, currentPlaceId) {

@@ -388,10 +388,10 @@ class TestLegacyPhotoMediaAndSseResilience(AioHTTPTestCase):
     # ---------------------------------------- [P3 / M3] Settings blank bar CSS
     async def test_settings_offline_packs_section_empty_css_in_source_and_dist(self) -> None:
         page_dir = ROOT / "pages" / "陪伴地图"
-        html = (page_dir / "index.html").read_text(encoding="utf-8")
+        settings_markup = (page_dir / "js" / "lazy-settings-markup.js").read_text(encoding="utf-8").replace('\\"', '"')
         layout_css = (page_dir / "styles" / "layout.css").read_text(encoding="utf-8")
         dist_css = (page_dir / "dist" / "app.css").read_text(encoding="utf-8")
 
-        assert '<div class="mc-fuse-card" id="settings-offline-packs-section"></div>' in html
+        assert '<div class="mc-fuse-card" id="settings-offline-packs-section"></div>' in settings_markup
         assert "#settings-offline-packs-section:empty" in layout_css
         assert "#settings-offline-packs-section:empty{display:none}" in dist_css

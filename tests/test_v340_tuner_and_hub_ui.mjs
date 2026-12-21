@@ -436,7 +436,7 @@ test("v3.4.0 Cross-Track Seam: PerformanceTuner live hot-apply to Stage & MapEng
     html.includes(`./styles/tokens.css?v=${assetVer}`) || html.includes(`./dist/app.css?v=${assetVer}`),
     `index.html CSS must use ?v=${assetVer} cache-buster`
   );
-  assert.ok(html.includes(`./js/app.js?v=${assetVer}`), `index.html importmap must use ?v=${assetVer} cache-buster`);
+  assert.equal(html.includes('<script type="importmap">'), false, "Dead importmap must stay removed in v1.2+");
   assert.ok(html.includes(`./dist/boot.js?v=${assetVer}`), `index.html boot bundle must use ?v=${assetVer} cache-buster`);
   assert.equal(html.includes("?v=1.0.0-beta.4"), false, "index.html must have 0 stale ?v=1.0.0-beta.4 query strings");
   assert.equal(html.includes("?v=3.3.0"), false, "index.html must have 0 stale ?v=3.3.0 query strings");

@@ -401,7 +401,10 @@ test("[P0-5] Luxury Mobile HUD mounts mode bar + 4-group rail, syncs state, and 
     html.includes(`./css/mobile-responsive.css?v=${assetVer}`) || html.includes(`./dist/app.css?v=${assetVer}`),
     "index.html must load bundled ./dist/app.css or ./css/mobile-responsive.css with current version"
   );
-  assert.ok(html.includes(`./js/app.js?v=${assetVer}`));
+  assert.ok(
+    html.includes(`./dist/boot.js?v=${assetVer}`) || html.includes(`./js/app.js?v=${assetVer}`),
+    "index.html must load ./dist/boot.js or ./js/app.js with current version"
+  );
   assert.equal(html.includes("?v=4.1.0"), false, "index.html must have 0 stale ?v=4.1.0");
   assert.ok((html.match(/rel=["']modulepreload["']/g) || []).length <= 10);
 
@@ -639,14 +642,13 @@ test("[Hardening P1-2] Every dynamic import() carries current ?v=<version>, impo
     assert.ok(href.includes(`?v=${assetVer}`), `modulepreload missing ?v=${assetVer}: ${href}`);
   }
 
-  // Validate importmap covers every local JS module
-  const imMatch = html.match(/<script\s+type="importmap">\s*([\s\S]*?)\s*<\/script>/);
-  assert.ok(imMatch, "index.html must include importmap for static/dynamic single-instance cache busting");
-  const imJson = JSON.parse(imMatch[1]);
-  assert.equal(imJson.imports["./offline-packs-ui.js"], `./offline-packs-ui.js?v=${assetVer}`);
+  // Validate esbuild manifest replaces legacy importmap and every dynamic import carries ?v=<assetVer>
+  assert.equal(html.includes('<script type="importmap">'), false, "Dead importmap must be removed in favor of esbuild bundle");
+  const manifest = JSON.parse(fs.readFileSync(path.join(PAGE_DIR, "dist", "bundle-manifest.json"), "utf8"));
+  assert.equal(manifest.boot_entry, "dist/boot.js");
+  assert.equal(manifest.splitting, true);
   const jsFiles = fs.readdirSync(JS_DIR).filter((f) => f.endsWith(".js"));
   for (const f of jsFiles) {
-    assert.equal(imJson.imports[`./js/${f}`], `./js/${f}?v=${assetVer}`, `importmap missing ./js/${f}`);
     const src = fs.readFileSync(path.join(JS_DIR, f), "utf8");
     const noComments = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
     for (const m of noComments.matchAll(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g)) {

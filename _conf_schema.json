@@ -1,9 +1,9 @@
 {
   "basic": {
-    "description": "🚀 基础与开箱设置（萌新只需看这里）",
+    "description": "🚀 快速开始（新手只需看这 6 项）",
     "type": "object",
     "config_view": "陪伴地图",
-    "hint": "初次安装只需按需调整以下几项即可开箱使用，其余分组全部保持默认即可。",
+    "hint": "初次安装只需按需调整这 6 项常用设置即可开箱使用，下方进阶分组全部保持默认即可。",
     "items": {
       "enabled": {
         "description": "启用陪伴地图 · 通用世界引擎",
@@ -67,57 +67,6 @@
         "search_aliases": ["我的城市", "常驻城市", "所在地", "距离弧线", "城市名"],
         "hint": "留空时自动显示为「你的城市」；仅保存在本机并在私聊视图展示真实距离与时差，群聊视图自动隐藏。"
       },
-      "owner_user_ids": {
-        "description": "允许私聊管理地图的主人账号列表（可选，留空自动跟随 AstrBot 管理员）",
-        "type": "list",
-        "items": {
-          "type": "string"
-        },
-        "default": [],
-        "config_view": "陪伴地图",
-        "search_aliases": ["主人账号", "管理员名单", "私聊权限", "白名单用户", "主人QQ"],
-        "hint": "默认仅允许 AstrBot 管理员或陪伴主插件已绑定主人在私聊中打开地图链接与执行修改指令，防止陌生人私聊越权；如需额外授权请填入平台用户编号。"
-      },
-      "allow_group_world_mutations": {
-        "description": "允许指定群使用已选的地图操作",
-        "type": "bool",
-        "default": false,
-        "config_view": "陪伴地图",
-        "search_aliases": ["群聊写权限", "允许群操作", "群聊修改地图", "群权限总开关"],
-        "hint": "还需要填写群号并勾选允许的操作。任一清单为空时，群聊只能使用公开查询。"
-      },
-      "group_mutation_ids": {
-        "description": "获准操作地图的群号",
-        "type": "list",
-        "items": {
-          "type": "string"
-        },
-        "default": [],
-        "config_view": "陪伴地图",
-        "search_aliases": ["群白名单", "允许群号", "授权群聊", "群聊ID"],
-        "hint": "填入允许执行已选地图操作的群号；留空时所有群聊均保持只读。"
-      },
-      "group_mutation_actions": {
-        "description": "允许指定群使用的地图操作",
-        "type": "list",
-        "options": [
-          "map_move_to_place",
-          "map_plan_itinerary",
-          "map_generate_scene_art"
-        ],
-        "labels": [
-          "移动与切换地点（前往地标 / 进出室内房间）",
-          "规划日常行程（安排多站路线与出行计划）",
-          "绘制此刻场景（AI 绘景，可能消耗生图额度）"
-        ],
-        "items": {
-          "type": "string"
-        },
-        "default": [],
-        "config_view": "陪伴地图",
-        "search_aliases": ["群操作动作", "群聊动作白名单", "群移动权限", "群规划行程", "群绘景权限"],
-        "hint": "直接勾选允许指定群聊使用的操作即可，无需手敲英文工具名；留空时群聊仅开放公开只读查询。"
-      },
       "default_role_name": {
         "description": "默认伙伴显示名称",
         "type": "string",
@@ -125,14 +74,6 @@
         "config_view": "陪伴地图",
         "search_aliases": ["伙伴名字", "角色称呼", "角色名称", "默认名字"],
         "hint": "未连接陪伴主插件时显示的默认称呼；接入陪伴主插件后会自动同步当前伙伴的真实名称。"
-      },
-      "default_role_id": {
-        "description": "默认伙伴标识",
-        "type": "string",
-        "default": "companion",
-        "config_view": "陪伴地图",
-        "search_aliases": ["角色ID", "伙伴标识", "多角色隔离"],
-        "hint": "独立运行时使用的默认角色标识；接入陪伴主插件后会自动读取当前绑定伙伴并按角色隔离多世界。"
       },
       "role_timezone_mode": {
         "description": "角色作息时区策略",
@@ -153,7 +94,7 @@
     }
   },
   "visual": {
-    "description": "🎨 地图外观、主题与头像",
+    "description": "🎨 地图外观、主题与头像（进阶）",
     "type": "object",
     "config_view": "陪伴地图",
     "hint": "定制默认底图风格、路线连线样式、六套纸感主题、双人头像与省电选项。",
@@ -334,8 +275,75 @@
       }
     }
   },
+  "permissions": {
+    "description": "🛡️ 私聊与群聊权限边界（进阶 · 默认安全）",
+    "type": "object",
+    "config_view": "陪伴地图",
+    "hint": "默认仅管理员与已绑定主人在私聊中可编辑地图，群聊严格只读；仅在需要额外授权主人账号、开放群聊操作或自定义多角色标识时展开。",
+    "items": {
+      "owner_user_ids": {
+        "description": "允许私聊管理地图的主人账号列表（留空自动跟随管理员）",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": [],
+        "config_view": "陪伴地图",
+        "search_aliases": ["主人账号", "管理员名单", "私聊权限", "白名单用户", "主人QQ"],
+        "hint": "默认仅允许 AstrBot 管理员或陪伴主插件已绑定主人在私聊中打开地图链接与执行修改指令，防止陌生人私聊越权；如需额外授权请填入平台用户编号。"
+      },
+      "allow_group_world_mutations": {
+        "description": "允许指定群使用已选的地图操作",
+        "type": "bool",
+        "default": false,
+        "config_view": "陪伴地图",
+        "search_aliases": ["群聊写权限", "允许群操作", "群聊修改地图", "群权限总开关"],
+        "hint": "还需在下方填写群号并勾选允许的操作；任一清单为空时，所有群聊均保持公开只读。"
+      },
+      "group_mutation_ids": {
+        "description": "获准操作地图的群号列表",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": [],
+        "config_view": "陪伴地图",
+        "search_aliases": ["群白名单", "允许群号", "授权群聊", "群聊ID"],
+        "hint": "填入允许执行已选地图操作的群号；留空时所有群聊均保持只读。"
+      },
+      "group_mutation_actions": {
+        "description": "允许指定群使用的地图操作",
+        "type": "list",
+        "options": [
+          "map_move_to_place",
+          "map_plan_itinerary",
+          "map_generate_scene_art"
+        ],
+        "labels": [
+          "移动与切换地点（前往地标 / 进出室内房间）",
+          "规划日常行程（安排多站路线与出行计划）",
+          "绘制此刻场景（AI 绘景，可能消耗生图额度）"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "default": [],
+        "config_view": "陪伴地图",
+        "search_aliases": ["群操作动作", "群聊动作白名单", "群移动权限", "群规划行程", "群绘景权限"],
+        "hint": "直接勾选允许指定群聊使用的操作即可，无需手敲英文工具名；留空时群聊仅开放公开只读查询。"
+      },
+      "default_role_id": {
+        "description": "独立模式默认角色标识（多角色隔离键）",
+        "type": "string",
+        "default": "companion",
+        "config_view": "陪伴地图",
+        "search_aliases": ["角色ID", "伙伴标识", "多角色隔离"],
+        "hint": "仅在独立运行模式下使用的角色存储键；接入陪伴主插件后会自动读取当前绑定伙伴并按角色隔离多世界。"
+      }
+    }
+  },
   "geo_network": {
-    "description": "🌐 城市坐标、代理与地图服务密钥（选填）",
+    "description": "🌐 城市坐标、代理与地图服务密钥（进阶选填）",
     "type": "object",
     "config_view": "陪伴地图",
     "hint": "零配置即可直接使用开源地图与免费 3D 地球；仅在需要自定义代理、国内直连密钥或外置离线包目录时按需填写。",
@@ -536,12 +544,12 @@
         "hint": "例如 gpt-image-1、imagen-3.0-generate-002 或你的生图服务模型名；留空使用服务端默认模型。"
       },
       "routine_title_embedding_provider": {
-        "description": "允许指定向量服务分类私人日程标题",
+        "description": "私人日程语义归类服务（可选，留空仅本机判断）",
         "type": "string",
         "default": "",
         "config_view": "陪伴地图",
         "search_aliases": ["日程向量分类", "日程标题语义", "向量模型", "embedding"],
-        "hint": "留空仅在本机判断。填入 AstrBot 向量服务 ID 即允许在已授权的私人窗口中，把无法按结构化字段判断的日程标题（最多 120 字）及内置分类例句交给此服务。远端服务会收到这些文本。不会另发地点、详情、状态或人设，服务不可用时不切换。"
+        "hint": "留空时完全在本地完成日程归类，不外发任何文字。仅在需要更精细识别自由日程标题时填入 AstrBot 向量服务编号；远端仅收到简短日程标题（最多 120 字），绝不发送地点、聊天或人设。"
       },
       "llm_provider_scene_prompt": {
         "description": "场景提示词润色与翻译模型（留空自动复用）",
@@ -648,7 +656,7 @@
         "hint": "每日允许自动绘制此刻场景的最大次数（范围 1～50，默认 8 次）；达到上限后自动暂停，仍可随时手动点击绘制。"
       },
       "scene_auto_decision_gate": {
-        "description": "自动绘景视觉显著变化前置判定（可选）",
+        "description": "自动绘景防重复省流开关（可选）",
         "type": "string",
         "default": "auto_jev",
         "options": [
@@ -656,12 +664,12 @@
           "off"
         ],
         "labels": [
-          "自动启用（检测到决策模型时过滤微小抖动）",
-          "关闭（仅按签名与冷却判断）"
+          "智能省流过滤（自动跳过微小变化，节省生图额度）",
+          "关闭智能过滤（仅按时间冷却判断）"
         ],
         "config_view": "陪伴地图",
         "search_aliases": ["绘景前置判定", "省流过滤", "视觉变化门控", "绘景防抖"],
-        "hint": "开启时若检测到轻量决策模型，会在自动绘景消耗生图额度前快速判断本次场景或心境变化是否值得重绘；未配置时静默放行。"
+        "hint": "开启后，在自动绘景消耗生图额度前会先快速判断是否真的发生了明显场景或心境变化；未配置轻量决策模型时自动静默跳过。"
       },
       "auto_photo_on_arrival": {
         "description": "到达地点自动留影（默认关闭）",
@@ -749,12 +757,12 @@
         "hint": "启动独立局域网网页端口，方便手机随时查看。"
       },
       "standalone_host": {
-        "description": "独立网页服务监听地址",
+        "description": "独立网页服务访问范围（仅本机 / 局域网手机）",
         "type": "string",
         "default": "127.0.0.1",
         "config_view": "陪伴地图",
         "search_aliases": ["监听地址", "绑定IP", "局域网IP", "0.0.0.0"],
-        "hint": "仅本机访问填 127.0.0.1；局域网手机直接访问可填 0.0.0.0。"
+        "hint": "仅本机电脑查看填 127.0.0.1（最安全）；如需同一 Wi-Fi 下的手机直接访问请改为 0.0.0.0。"
       },
       "standalone_port": {
         "description": "独立网页服务端口",
@@ -773,12 +781,12 @@
         "hint": "免配置生成临时公网访问链接，方便出门在外用手机查看；默认关闭以保障本地安全。"
       },
       "enable_mcp_server": {
-        "description": "启用对外无状态 MCP 协议接口（默认关闭）",
+        "description": "开放外部 AI 客户端接入（MCP 协议，默认关闭）",
         "type": "bool",
         "default": false,
         "config_view": "陪伴地图",
         "search_aliases": ["MCP接口", "外部协议", "MCP服务", "外部客户端接入"],
-        "hint": "默认关闭（返回 404 且零常驻内存开销）。开启后供外部客户端凭访问密钥接入陪伴地图；请勿在 AstrBot 自身配置中回连本接口。"
+        "hint": "普通用户保持关闭即可（零额外内存开销）。仅在需要让桌面 AI 工具凭专属密钥读取地图状态时开启；请勿在 AstrBot 自身配置中回连本接口。"
       }
     }
   }

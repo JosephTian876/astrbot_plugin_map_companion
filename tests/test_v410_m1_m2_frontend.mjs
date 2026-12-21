@@ -18,6 +18,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -547,17 +548,18 @@ test("M-2 topbar-controller & ui-panels append · 同频 when follow_user withou
 
 test("v4.1.0 Red-Line Audits: 0 #hex in HTML/CSS, 0 raw px border-radius in new rules, <=10 modulepreload, <=1200L JS", () => {
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+  const allHtml = readAllPageMarkupSync(PAGE_DIR);
   assert.deepEqual(html.match(/#[0-9a-fA-F]{3,8}\b/g) || [], [], "index.html must contain 0 #hex literals");
-  assert.ok(html.includes('id="btn-exit-custom-edit"') && html.includes("color: var(--mc-on-solid);"));
+  assert.ok(allHtml.includes('id="btn-exit-custom-edit"') && allHtml.includes("color: var(--mc-on-solid);"));
   assert.ok((html.match(/rel=["']modulepreload["']/g) || []).length <= 10, "modulepreload count must be <= 10");
   const metaVer = fs.readFileSync(path.join(REPO_ROOT, "metadata.yaml"), "utf8").match(/^version:\s*["']?([^"'\s]+)["']?/m)?.[1] || "1.1.0";
   const assetVer = html.match(/<meta\s+name="mc-asset-version"\s+content="([^"]+)"/i)?.[1] || "";
   assert.ok(assetVer === metaVer || (metaVer === "1.1.0" && assetVer === "1.1.1"), `mc-asset-version (${assetVer}) must align with metadata (${metaVer}) or target 1.1.1`);
   assert.equal(html.includes("?v=4.0.0"), false, "index.html must not contain stale ?v=4.0.0");
   assert.equal(html.includes("?v=4.1.0"), false, "index.html must not contain stale ?v=4.1.0");
-  assert.ok(html.includes(`./js/app.js?v=${assetVer}`));
+  assert.ok(html.includes(`./dist/boot.js?v=${assetVer}`) || html.includes(`./js/app.js?v=${assetVer}`));
   assert.match(
-    html,
+    allHtml,
     /<div class="mc-scene-lb-tools">[\s\S]*?<\/div>\s*<button[^>]*id="btn-scene-lb-close"/,
     "#btn-scene-lb-close must be placed directly after .mc-scene-lb-tools inside .mc-scene-lb-bar"
   );

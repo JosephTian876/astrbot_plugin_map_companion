@@ -97,8 +97,9 @@ export class SkillsToolsController {
   async openModal() {
     this._syncNotice = "";
     this._loadError = "";
+    if (this.app?.ensureModalDom) await this.app.ensureModalDom("modal-skill-guide");
     this.render();
-    this.app?.ui?.openModal?.("modal-skill-guide");
+    await this.app?.ui?.openModal?.("modal-skill-guide");
     await this.loadTools({ silent: true });
   }
 

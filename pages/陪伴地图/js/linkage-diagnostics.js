@@ -33,7 +33,7 @@ const AVATAR_SOURCE_DETAIL_ZH = Object.freeze({
 
 export async function openCottageAuthAction(app, store) {
   try {
-    const { navigateToCottage } = await import("./ecosystem-nav-helpers.js?v=1.1.1");
+    const { navigateToCottage } = await import("./ecosystem-nav-helpers.js?v=1.2.0");
     navigateToCottage(store.state, {
       win: typeof window !== "undefined" ? window : null,
       onToast: (m, t, d) => app?.ui?.toast?.(m, t, d),
@@ -56,6 +56,31 @@ export async function syncCompanionLinkageAction(app, store, apiClient) {
     app?.ui?.toast?.("已向陪伴小屋重新同步最新授权、头像与今日日程。");
   } catch (err) {
     app?.ui?.toast?.(err?.message || "立即同步未完成，请稍后重试。", "warn");
+  }
+  return store.state;
+}
+
+export async function applyLinkagePresetAction(app, store, apiClient, preset = "standard") {
+  const target = store.target;
+  if (target.scope === "group") return store.state;
+  try {
+    const res = await apiClient.applyLinkagePreset(preset, {
+      role_id: target.role_id,
+      world_id: target.world_id,
+    });
+    await app?.refreshState?.({ silent: true, full: true });
+    if (res?.already_satisfied) {
+      app?.ui?.toast?.(res.message || "「标准陪伴联动」能力已全部就绪！");
+      return store.state;
+    }
+    if (res?.requires_cottage_confirm) {
+      app?.ui?.toast?.(res.message || "正在前往陪伴小屋确认「标准陪伴联动」权限…", "info", 4800);
+      await openCottageAuthAction(app, store);
+      return store.state;
+    }
+    app?.ui?.toast?.(res?.message || "未检测到陪伴小屋，可先独立使用地图。", "info", 3800);
+  } catch (err) {
+    app?.ui?.toast?.(err?.message || "联动预设检查未完成，请稍后重试。", "warn");
   }
   return store.state;
 }
@@ -232,19 +257,103 @@ export function resolveLinkageDiagnostics(state = {}) {
   };
   const chosen = metaByStatus[status] || metaByStatus.standalone;
 
+  // Honest extended capability audit (prevents "5/5 full" false green hiding 10+ denied capabilities)
+  const rawExtended = Array.isArray(diag?.extended_capabilities) ? diag.extended_capabilities : [];
+  const defaultExtendedDefs = [
+    ["scene_chat.reply", "standard", "点哪聊哪 · 人设轻语", "点击地点或房间时以伙伴人设轻声互动"],
+    ["memory.sync", "standard", "双向记忆同步", "与「我会牢牢记住你」互通足迹与永久里程碑"],
+    ["image.generate", "standard", "复用小屋生图", "复用陪伴主插件绘景通道与角色参考图"],
+    ["artifacts.read", "standard", "自拍自动钉图", "将陪伴日常自拍自动钉入地点照片墙"],
+    ["album.write", "standard", "画作同步相册", "将地图场景画存入陪伴小屋图库"],
+    ["role_activities.read", "standard", "伴随活动同频", "同步一起看/游戏/直播等活动，避免时空割裂"],
+    ["afterglow.record", "standard", "旅途余韵回响", "抵达地标后写入对话余韵，聊天自然回味"],
+    ["scene_chat.deliver", "autonomous", "轻语同步私聊", "把地图轻语同步投递回私聊窗口"],
+    ["proactive.signal", "autonomous", "主动分享信号", "抵达新地点时通过主插件主动节奏发起分享"],
+    ["media_moment.submit", "autonomous", "到站自主留影", "遵守频率限制把旅途风景留影分享给你"],
+    ["external_state.read", "autonomous", "扩展总线协同", "读取陪伴小屋外部扩展状态实现多插件联动"],
+  ];
+  const extendedItems = rawExtended.length
+    ? rawExtended.map((c) => ({
+        id: c.key,
+        capKey: c.key,
+        tier: c.tier || "standard",
+        label: c.label || c.key,
+        ok: Boolean(connected && c.granted),
+        status: c.status || (connected && c.granted ? "granted" : connected ? "pending" : "unavailable"),
+        detail: c.granted
+          ? "已开启"
+          : c.status === "unavailable"
+            ? "当前宿主版本暂未开放"
+            : c.description || "未授权（需在陪伴小屋开启）",
+      }))
+    : defaultExtendedDefs.map(([key, tier, label, desc]) => {
+        const granted = Boolean(connected && (explicitModel ? grantedSet.has(key) : false));
+        return {
+          id: key,
+          capKey: key,
+          tier,
+          label,
+          ok: granted,
+          status: !connected ? "unavailable" : granted ? "granted" : "pending",
+          detail: !connected ? "未连接陪伴小屋" : granted ? "已开启" : desc,
+        };
+      });
+
+  const missingStandardItems = extendedItems.filter((it) => it.tier === "standard" && it.status === "pending");
+  const missingAutonomousItems = extendedItems.filter((it) => it.tier === "autonomous" && it.status === "pending");
+  const allGrantedCount =
+    typeof diag?.all_granted_count === "number"
+      ? diag.all_granted_count
+      : items.filter((i) => i.ok).length + extendedItems.filter((i) => i.ok).length;
+  const allTotalCount =
+    typeof diag?.all_total_count === "number"
+      ? diag.all_total_count
+      : items.length + extendedItems.length;
+  const multiTargetHint = String(diag?.multi_target_hint || "").trim() ||
+    (String(diag?.reason || perms?.reason || "").trim().toLowerCase() === "ambiguous_target"
+      ? "检测到陪伴小屋存在多个私聊通道或角色，已暂停自动授权；请在小屋扩展页绑定当前账号，或在「私聊与群聊权限边界」设置填入主人账号。"
+      : "");
+  const capabilityTier = String(diag?.capability_tier || "").trim() || (
+    !connected
+      ? "standalone"
+      : status === "pending_authorization"
+        ? "pending"
+        : status === "partial"
+          ? "partial_basic"
+          : missingStandardItems.length > 0
+            ? "basic"
+            : missingAutonomousItems.length > 0
+              ? "standard"
+              : "full"
+  );
+  const hasUnunlockedStandard = Boolean(connected && status === "full" && explicitModel && missingStandardItems.length > 0);
+  const effectiveSummary = multiTargetHint
+    ? multiTargetHint
+    : hasUnunlockedStandard
+      ? `基础 5 项已同频，但「点哪聊哪 / 双向记忆 / 复用画图」等 ${missingStandardItems.length} 项进阶联动尚未授权；点击下方「标准陪伴联动」一键解锁。`
+      : chosen.summary;
+  const effectiveBadgeLabel = hasUnunlockedStandard ? "基础已联动" : chosen.badgeLabel;
+
   return {
     status,
     connected,
-    badgeLabel: chosen.badgeLabel,
+    badgeLabel: effectiveBadgeLabel,
     tone: chosen.tone,
     cls: chosen.cls,
-    summary: chosen.summary,
+    summary: effectiveSummary,
+    capabilityTier,
+    multiTargetHint,
     avatarPermissionGranted: Boolean(connected && avatarGranted),
     contextPermissionGranted: Boolean(connected && contextGranted),
     weatherMeta,
     items,
+    extendedItems,
+    missingStandardCount: missingStandardItems.length,
+    missingAutonomousCount: missingAutonomousItems.length,
     grantedItemsCount: items.filter((i) => i.ok).length,
     totalItemsCount: items.length,
+    allGrantedCount,
+    allTotalCount,
   };
 }
 
@@ -460,7 +569,11 @@ export function createSidebarScheduleDualTabHelper(ui) {
 /**
  * 打开顶栏四态联动诊断磨砂轻浮卡（逐项绿/灰灯 + 前往小屋调整授权 + 立即同步）。
  */
-export function openLinkageDiagnosticPopover(anchorEl, state, { onNavigateCottage = null, onSyncNow = null, onClose = null } = {}) {
+export function openLinkageDiagnosticPopover(
+  anchorEl,
+  state,
+  { onNavigateCottage = null, onSyncNow = null, onApplyStandardPreset = null, onClose = null } = {}
+) {
   if (typeof document === "undefined" || !document.body) return null;
   const existing = document.getElementById("mc-linkage-popover");
   if (existing) {
@@ -475,6 +588,7 @@ export function openLinkageDiagnosticPopover(anchorEl, state, { onNavigateCottag
   pop.setAttribute("aria-label", "陪伴小屋联动诊断");
 
   let syncing = false;
+  let applyingPreset = false;
   const renderBody = (st) => {
     const diag = resolveLinkageDiagnostics(st);
     const rowsHtml = diag.items
@@ -488,6 +602,20 @@ export function openLinkageDiagnosticPopover(anchorEl, state, { onNavigateCottag
         `
       )
       .join("");
+    const extList = Array.isArray(diag.extendedItems) ? diag.extendedItems : [];
+    const extGranted = extList.filter((it) => it.ok).length;
+    const extRowsHtml = extList
+      .map(
+        (it) => `
+          <div class="mc-lp-item ${it.ok ? "is-ok" : "is-off"}" data-linkage-ext-item="${esc(it.id)}">
+            <span class="mc-lp-dot" aria-hidden="true"></span>
+            <span class="mc-lp-label">${esc(it.label)}</span>
+            <span class="mc-lp-detail" title="${esc(it.detail)}">${esc(it.detail)}</span>
+          </div>
+        `
+      )
+      .join("");
+    const showPresetBtn = diag.connected && (diag.status !== "full" || diag.missingStandardCount > 0);
     pop.innerHTML = `
       <div class="mc-lp-head">
         <div class="mc-lp-title-wrap">
@@ -495,18 +623,50 @@ export function openLinkageDiagnosticPopover(anchorEl, state, { onNavigateCottag
             <span class="mc-lp-pill-dot" aria-hidden="true"></span>
             ${esc(diag.badgeLabel)}
           </span>
-          <span class="mc-lp-count">${diag.grantedItemsCount}/${diag.totalItemsCount} 项已就绪</span>
+          <span class="mc-lp-count">基础 ${diag.grantedItemsCount}/${diag.totalItemsCount} · 进阶 ${extGranted}/${extList.length}</span>
         </div>
         <button type="button" class="mc-lp-close" aria-label="关闭诊断">✕</button>
       </div>
       <p class="mc-lp-summary">${esc(diag.summary)}</p>
       <div class="mc-lp-list">${rowsHtml}</div>
+      ${
+        extList.length
+          ? `<details class="mc-lp-ext-group"${diag.missingStandardCount > 0 ? " open" : ""}>
+               <summary class="mc-lp-ext-summary">进阶与自主联动能力（${extGranted}/${extList.length} 已授权）</summary>
+               <div class="mc-lp-list mc-lp-ext-list">${extRowsHtml}</div>
+             </details>`
+          : ""
+      }
       <div class="mc-lp-actions">
-        <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-linkage-open-cottage">前往陪伴小屋调整授权 →</button>
+        ${
+          showPresetBtn
+            ? `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-linkage-apply-standard" ${applyingPreset ? "disabled" : ""}>${applyingPreset ? "准备中…" : "✨ 一键开启「标准陪伴联动」"}</button>`
+            : ""
+        }
+        <button type="button" class="mc-btn ${showPresetBtn ? "mc-btn-quiet" : "mc-btn-primary"} mc-btn-sm" id="btn-linkage-open-cottage">前往陪伴小屋调整授权 →</button>
         <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-linkage-sync-now" ${syncing ? "disabled" : ""}>${syncing ? "同步中…" : "立即同步"}</button>
       </div>
     `;
     pop.querySelector(".mc-lp-close")?.addEventListener("click", closePop);
+    pop.querySelector("#btn-linkage-apply-standard")?.addEventListener("click", async () => {
+      if (applyingPreset) return;
+      applyingPreset = true;
+      renderBody(st);
+      try {
+        if (typeof onApplyStandardPreset === "function") {
+          const nextState = await onApplyStandardPreset("standard");
+          applyingPreset = false;
+          if (pop.isConnected !== false) renderBody(nextState || st);
+        } else {
+          applyingPreset = false;
+          closePop();
+          onNavigateCottage?.();
+        }
+      } catch (_) {
+        applyingPreset = false;
+        if (pop.isConnected !== false) renderBody(st);
+      }
+    });
     pop.querySelector("#btn-linkage-open-cottage")?.addEventListener("click", () => {
       closePop();
       onNavigateCottage?.();

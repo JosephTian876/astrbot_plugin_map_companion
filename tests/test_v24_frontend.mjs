@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
+import { readAllPageMarkupSync, readSettingsModalMarkupSync } from "./_markup_helper.mjs";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -85,7 +86,7 @@ const { normalizeUserAvatarMode, buildUserPinElement } = await import(toFileUrl(
 const { store } = await import(toFileUrl("state-store.js"));
 const { MapCompanionApiClient } = await import(toFileUrl("api-client.js"));
 
-const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+const html = readAllPageMarkupSync(PAGE_DIR);
 const layoutCss = fs.readFileSync(path.join(STYLES_DIR, "layout.css"), "utf8");
 const mapViewsCss = fs.readFileSync(path.join(STYLES_DIR, "map-views.css"), "utf8");
 const v24Css = fs.readFileSync(path.join(STYLES_DIR, "v24-living.css"), "utf8");
@@ -188,10 +189,8 @@ test("Ctrl+K 6-Layer Search: Chinese, Pinyin initials, synonym matching & all 6 
 });
 
 test("Ctrl+K Settings Registry: 100% Settings modal coverage & 0 dead DOM targets", () => {
-  const startIdx = html.indexOf('id="modal-settings"');
-  const endIdx = html.indexOf('id="modal-preview-gate"');
-  assert.ok(startIdx > 0 && endIdx > startIdx, "Cannot locate #modal-settings slice in index.html");
-  const settingsHtml = html.slice(startIdx, endIdx);
+  const settingsHtml = readSettingsModalMarkupSync(PAGE_DIR);
+  assert.ok(settingsHtml.includes('id="modal-settings"'), "Cannot locate #modal-settings markup");
 
   // 1. ZERO dead targets: every targetId in SETTINGS_SEARCH_REGISTRY MUST exist inside #modal-settings
   const registryTargets = new Set(SETTINGS_SEARCH_REGISTRY.map((s) => s.targetId));

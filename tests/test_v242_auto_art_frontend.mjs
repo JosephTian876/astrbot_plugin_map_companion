@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
+import { readAllPageMarkupSync, readSettingsModalMarkupSync } from "./_markup_helper.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -36,7 +37,7 @@ const {
 } = await import(toUrl("global-search-index.js"));
 const { store } = await import(toUrl("state-store.js"));
 
-const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
+const html = readAllPageMarkupSync(PAGE_DIR);
 const rawSchema = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "_conf_schema.json"), "utf8"));
 const schema = Object.fromEntries(
   Object.entries(rawSchema).flatMap(([k, v]) =>
@@ -66,10 +67,8 @@ test("v2.4.2 schema & metadata expose opt-in scene_auto_generate settings with s
 });
 
 test("Settings modal wires all 3 opt-in auto scene art controls with bounds & 100% Ctrl+K coverage", () => {
-  const startIdx = html.indexOf('id="modal-settings"');
-  const endIdx = html.indexOf('id="modal-preview-gate"');
-  assert.ok(startIdx > 0 && endIdx > startIdx);
-  const settingsHtml = html.slice(startIdx, endIdx);
+  const settingsHtml = readSettingsModalMarkupSync(PAGE_DIR);
+  assert.ok(settingsHtml.includes('id="modal-settings"'));
 
   assert.ok(settingsHtml.includes('id="settings-auto-scene-art"'));
   assert.ok(settingsHtml.includes('id="settings-scene-auto-cooldown"'));
