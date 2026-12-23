@@ -21,7 +21,7 @@ from typing import Any
 
 from .. import diagnostics
 from ..coord_transform import haversine_km
-from ..spatial_sessions import SessionEvent, activity_scope
+from ..spatial_sessions import SessionEvent, activity_scope, is_session_controlling_or_ended
 from ..room_sync import (
     build_room_sync_payload as codec_build_room_sync_payload,
     normalize_room_sync_payload,
@@ -63,17 +63,41 @@ class SpatialHooksMixin(MapServiceBase):
             return None, home
         return space, home
 
+    def _spatial_interaction_ttl_minutes(self, event, raw: Mapping[str, Any] | None = None) -> float:
+        """Bound game activity TTL cleanly (<= 20 min without heartbeat instead of 90m)."""
+        base_ttl = self._co_present_ttl_minutes()
+        raw_ttl = raw.get("ttl_seconds") if isinstance(raw, Mapping) else None
+        if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool) and raw_ttl > 0:
+            clamped_min = max(1.0, min(30.0, float(raw_ttl) / 60.0))
+            return min(clamped_min, 20.0) if event.source == "game" else clamped_min
+        if event.source == "game":
+            return min(base_ttl, 20.0)
+        return base_ttl
+
     def _active_spatial_activity(self, role_id: str, world_id: str | None):
-        """Project the session onto the *current* room, never onto a stale layout."""
+        """Project the session onto the *current* room, never onto a stale layout or split-brain co_present."""
         if not self._spatial_activities:
             return None
         presence = self.storage.get_presence(role_id)
         if not presence or (world_id and world_id != presence.world_id):
             return None
         key = activity_scope(self, role_id, presence.world_id)
-        doc = self._spatial_activities.get(key)
-        if not doc or datetime.fromisoformat(doc["expires_at"]) <= datetime.now(timezone.utc):
+        if not key:
             return None
+        doc = self._spatial_activities.get(key)
+        if not doc:
+            return None
+        if datetime.fromisoformat(doc["expires_at"]) <= datetime.now(timezone.utc):
+            self._spatial_activities.pop(key, None)
+            return None
+        # Prevent split-brain: if this co_present activity's session was ended or left controlling=1
+        # after presence.co_present flipped to False (e.g. observe/leave), evict it immediately.
+        if doc.get("co_present") and not presence.co_present:
+            with self.storage._lock:
+                stale = is_session_controlling_or_ended(self.storage._conn, key)
+            if stale:
+                self._spatial_activities.pop(key, None)
+                return None
         if doc["space_id"]:
             space = self.storage.get_indoor_space(doc["space_id"])
             if (presence.state == "commuting" or presence.transit
@@ -164,7 +188,8 @@ class SpatialHooksMixin(MapServiceBase):
                         and (not old or old["source"] != event.source)):
                     return reject("activity_in_progress")
                 now = datetime.now(timezone.utc)
-                expires = (now + timedelta(minutes=self._co_present_ttl_minutes())).isoformat()
+                ttl_min = self._spatial_interaction_ttl_minutes(event, raw)
+                expires = (now + timedelta(minutes=ttl_min)).isoformat()
                 if not session.claim(conn, expires):
                     return reject("stale_session")
                 space, room, anchor = self._spatial_room(event, presence, place)
@@ -175,6 +200,10 @@ class SpatialHooksMixin(MapServiceBase):
                     together = weather["same_city"]
                 if not event.activity and old and old["source"] == event.source:
                     event = replace(event, activity=old["activity"])
+                if not event.display_label and old and old["source"] == event.source and old.get("activity_label"):
+                    prev_lbl = str(old.get("activity_label") or "")
+                    if prev_lbl and prev_lbl.lower() != event.activity:
+                        event = replace(event, display_label=prev_lbl)
                 activity = build_spatial_activity(
                     event, room=room, place_id=place.place_id, anchor=anchor,
                     co_present=together, weather_care=weather,

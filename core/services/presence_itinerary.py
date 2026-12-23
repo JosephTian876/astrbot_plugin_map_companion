@@ -53,6 +53,35 @@ class PresenceItineraryMixin(MapServiceBase):
             )
         return enriched
 
+    def _sweep_orphan_departed_legs(
+        self,
+        world_id: str,
+        role_id: str,
+        presence: Any,
+        *,
+        now_utc: datetime | None = None,
+        cancel_autonomous: bool = False,
+    ) -> int:
+        """Close orphan ``departed`` legs that are no longer backed by an active ``presence.transit``."""
+        now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        transit = presence.transit if (presence and getattr(presence, "state", "") == "commuting" and isinstance(presence.transit, Mapping)) else None
+        active_leg_id = str(transit.get("itinerary_leg_id") or "").strip() if transit else ""
+        departed = self.storage.list_itinerary_legs(world_id, role_id, statuses=("departed",), limit=200)
+        swept = 0
+        for dleg in departed:
+            if active_leg_id and dleg["id"] == active_leg_id:
+                continue
+            src = str(dleg.get("source") or "").strip().lower()
+            end_dt = self._parse_iso_utc(dleg.get("activity_ends_at") or dleg.get("planned_arrive_at"))
+            if src == "autonomous_daily":
+                if cancel_autonomous or not transit or end_dt is None or now >= end_dt:
+                    if self.storage.update_itinerary_leg_status(dleg["id"], "cancelled", expected="departed"):
+                        swept += 1
+            elif not transit and (end_dt is None or now >= end_dt):
+                if self.storage.update_itinerary_leg_status(dleg["id"], "skipped", expected="departed"):
+                    swept += 1
+        return swept
+
     def get_itinerary(
         self,
         *,
@@ -70,6 +99,7 @@ class PresenceItineraryMixin(MapServiceBase):
         lo, hi, end = [(start + timedelta(days=n)).astimezone(timezone.utc).isoformat(timespec="seconds")
                        for n in range(3)]
         with self.storage.transaction():
+            self._sweep_orphan_departed_legs(world.world_id, rid, presence, now_utc=now_utc)
             revision, count = self.storage.itinerary_revision(world.world_id, rid)
             today = self.storage.list_itinerary_legs(world.world_id, rid, limit=200, since_iso=lo, until_iso=hi)
             following = self.storage.list_itinerary_legs(world.world_id, rid, limit=200, since_iso=hi, until_iso=end)
@@ -637,8 +667,15 @@ class PresenceItineraryMixin(MapServiceBase):
             and self._companion_context_pending_authorization()
         )
 
-        # Complete arrived legs whose dwell window has elapsed and fetch planned legs off event loop
+        # Complete arrived legs whose dwell window has elapsed, sweep orphan departed legs, and fetch planned legs
         def _advance_legs_sync() -> list[dict[str, Any]]:
+            self._sweep_orphan_departed_legs(
+                world.world_id,
+                rid,
+                presence,
+                now_utc=now,
+                cancel_autonomous=bool(host_owns_live or companion_auth_pending),
+            )
             arrived_legs = self.storage.list_itinerary_legs(world.world_id, rid, statuses=("arrived",))
             for aleg in arrived_legs:
                 ends = self._parse_iso_utc(aleg.get("activity_ends_at"))

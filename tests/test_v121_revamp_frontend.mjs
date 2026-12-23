@@ -131,14 +131,14 @@ test("Every apiClient.* call across pages/陪伴地图/js/*.js resolves to a def
     [
       {
         postcard_id: "album:alb_1",
-        place_name: "维也纳公寓",
-        caption: "维也纳公寓 · 雾 2°C",
+        place_name: "湖畔公寓",
+        caption: "湖畔公寓 · 雾 2°C",
         image_url: "./api/scene/art/art_1?v=abc",
         postmark_date: "2026-12-16",
       },
       {
         postcard_id: "pin:pin_2",
-        place_name: "金色大厅",
+        place_name: "老城音乐厅",
         caption: "排练后",
         image_url: "/api/photos/image/ph_2?v=def",
         postmark_date: "2026-12-15",

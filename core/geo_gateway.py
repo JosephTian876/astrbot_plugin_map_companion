@@ -519,61 +519,66 @@ THEME_STYLE_TOKENS: dict[str, dict[str, str]] = {
     "muji_paper": {
         "tile_source": "osm",
         "bg": "#0b1326",
-        "sky": "#1b3a6b",
-        "horizon": "#84b9f2",
-        "fog": "#d8e6f5",
+        "sky": "#b9d4ea",
+        "horizon": "#f2ece0",
+        "fog": "#ece5d8",
         "space": "#050a18",
-        "building_base": "#efe7d8",
-        "building_mid": "#e2d4bc",
-        "building_tall": "#d4b996",
+        "building_base": "#e4d9c7",
+        "building_mid": "#efe6d6",
+        "building_tall": "#f7f0e2",
+        "building_landmark": "#e6cfb3",
         "building_accent": "#9a6f45",
     },
     "courtyard_sage": {
         "tile_source": "osm",
         "bg": "#0a1718",
-        "sky": "#1a4252",
-        "horizon": "#7ebfb8",
-        "fog": "#d4e6de",
+        "sky": "#b8d6da",
+        "horizon": "#edf2ea",
+        "fog": "#e4ece1",
         "space": "#061112",
-        "building_base": "#e7efe5",
-        "building_mid": "#d2e0cf",
-        "building_tall": "#b9cfb6",
+        "building_base": "#dce5d9",
+        "building_mid": "#e8efe5",
+        "building_tall": "#f3f7f0",
+        "building_landmark": "#d4dfc7",
         "building_accent": "#4a7c50",
     },
     "dusk_amber": {
         "tile_source": "osm",
         "bg": "#151020",
-        "sky": "#2c2448",
-        "horizon": "#e09f6d",
-        "fog": "#f0d3ba",
+        "sky": "#8ea4c4",
+        "horizon": "#f3c89c",
+        "fog": "#ebd7c2",
         "space": "#090714",
-        "building_base": "#f2e4d4",
-        "building_mid": "#e4ccb2",
-        "building_tall": "#d6ad88",
+        "building_base": "#e2cfc0",
+        "building_mid": "#efd9c4",
+        "building_tall": "#f8e6d0",
+        "building_landmark": "#e2a87c",
         "building_accent": "#b56738",
     },
     "classical_copper": {
         "tile_source": "osm",
         "bg": "#0c1222",
-        "sky": "#1f355e",
-        "horizon": "#c9b38f",
-        "fog": "#eae0ce",
+        "sky": "#b9d4ea",
+        "horizon": "#f2ece0",
+        "fog": "#ece5d8",
         "space": "#070b16",
-        "building_base": "#f1e8d9",
-        "building_mid": "#dfd0b7",
-        "building_tall": "#cab28e",
+        "building_base": "#e4d9c7",
+        "building_mid": "#efe6d6",
+        "building_tall": "#f7f0e2",
+        "building_landmark": "#e6cfb3",
         "building_accent": "#8d6334",
     },
     "starlight_blueprint": {
         "tile_source": "osm",
         "bg": "#060b16",
-        "sky": "#0e2242",
-        "horizon": "#3f6ea6",
-        "fog": "#192d4a",
+        "sky": "#071020",
+        "horizon": "#182b4a",
+        "fog": "#101d34",
         "space": "#030710",
-        "building_base": "#1e2e49",
-        "building_mid": "#283e61",
-        "building_tall": "#385680",
+        "building_base": "#1c2940",
+        "building_mid": "#263957",
+        "building_tall": "#38527a",
+        "building_landmark": "#c99d62",
         "building_accent": "#d9aa63",
     },
 }
@@ -2293,36 +2298,86 @@ class GeoGateway:
                 hs_layer["maxzoom"] = 12
             layers.insert(insert_idx, hs_layer)
 
+        is_dark_style = is_night or eff_theme == "starlight_blueprint"
+        if style_mode == "vector3d" and not is_dark_style:
+            style["sky"] = {
+                "sky-color": tokens.get("sky", "#b9d4ea"),
+                "horizon-color": tokens.get("horizon", "#f2ece0"),
+                "fog-color": tokens.get("fog", "#ece5d8"),
+                "sky-horizon-blend": 0.44,
+                "horizon-fog-blend": 0.24,
+                "fog-ground-blend": 0.32,
+                "atmosphere-blend": 0,
+            }
+        elif is_dark_style:
+            style["sky"] = {
+                "sky-color": "#071020",
+                "horizon-color": "#182b4a",
+                "fog-color": "#101d34",
+                "sky-horizon-blend": 0.50,
+                "horizon-fog-blend": 0.24,
+                "fog-ground-blend": 0.42,
+                "atmosphere-blend": 0,
+            }
+
         bldg_height = ["coalesce", ["get", "render_height"], ["get", "height"], 12]
         bldg_base = ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0]
+        height_ramp: list[Any] = [
+            "interpolate",
+            ["linear"],
+            bldg_height,
+            0,
+            "#1c2940" if is_dark_style else tokens["building_base"],
+            16,
+            "#263957" if is_dark_style else tokens["building_mid"],
+            38,
+            "#38527a" if is_dark_style else tokens["building_tall"],
+            65,
+            "#c99d62" if is_dark_style else tokens.get("building_landmark", "#e6cfb3"),
+        ]
+        # Soft calibrated OSM architectural colour pass-through on light vector3d
+        # (preserves real cream/ochre/terracotta/patina landmarks while blocking neon/clashing hues)
+        bldg_color: Any = (
+            height_ramp
+            if is_dark_style
+            else [
+                "match",
+                ["downcase", ["coalesce", ["get", "colour"], ""]],
+                ["white", "whitesmoke", "floralwhite", "ivory", "seashell", "oldlace"],
+                "#f6f1e7",
+                ["cream", "beige", "linen", "cornsilk", "antiquewhite", "bisque", "blanchedalmond", "papayawhip"],
+                "#efe4cf",
+                ["yellow", "lightyellow", "lemonchiffon", "khaki", "wheat", "moccasin", "navajowhite", "ochre", "gold"],
+                "#eedeb8",
+                ["sand", "tan", "burlywood", "peachpuff", "sandybrown"],
+                "#e6d1b5",
+                ["terracotta", "sienna", "peru", "salmon", "orange", "coral", "red", "darkred", "brown", "rosybrown"],
+                "#dfb99b",
+                ["grey", "gray", "lightgray", "lightgrey", "silver", "gainsboro", "stone"],
+                "#e2dcd1",
+                ["green", "lightgreen", "sage", "olive", "copper", "turquoise"],
+                "#cfd9ce",
+                height_ramp,
+            ]
+        )
         bldg_paint = {
-            "fill-extrusion-color": [
-                "interpolate",
-                ["linear"],
-                bldg_height,
-                0,
-                "#182338" if is_night else tokens["building_base"],
-                25,
-                "#2a3f63" if is_night else tokens["building_mid"],
-                80,
-                "#4d6b99" if is_night else tokens["building_tall"],
-            ],
+            "fill-extrusion-color": bldg_color,
             "fill-extrusion-height": [
                 "interpolate",
                 ["linear"],
                 ["zoom"],
-                13.5,
+                13.8,
                 0,
-                14.5,
+                15.0,
                 bldg_height,
             ],
             "fill-extrusion-base": [
                 "interpolate",
                 ["linear"],
                 ["zoom"],
-                13.5,
+                13.8,
                 0,
-                14.5,
+                15.0,
                 bldg_base,
             ],
             "fill-extrusion-opacity": 1.0,
@@ -2330,6 +2385,8 @@ class GeoGateway:
         }
 
         has_extrusion = False
+        has_ao_shadow = any(isinstance(lyr, dict) and lyr.get("id") == "building-ao-shadow" for lyr in layers)
+        first_2d_bldg_idx: int | None = None
         zh_text_field = [
             "let",
             "raw",
@@ -2374,7 +2431,7 @@ class GeoGateway:
                 ],
             ],
         ]
-        for layer in layers:
+        for idx, layer in enumerate(layers):
             if not isinstance(layer, dict):
                 continue
             lid = str(layer.get("id") or "").lower()
@@ -2382,13 +2439,33 @@ class GeoGateway:
             if ltype == "fill-extrusion":
                 has_extrusion = True
                 layer["minzoom"] = max(float(layer.get("minzoom", 13.5)), 13.5)
+                layer["filter"] = ["!=", ["get", "hide_3d"], True]
                 layer["paint"] = {**(layer.get("paint") or {}), **bldg_paint}
+            elif ltype == "fill" and (
+                layer.get("source-layer") == "building" or lid in ("building", "building-top", "building-2d")
+            ):
+                if first_2d_bldg_idx is None:
+                    first_2d_bldg_idx = idx
+                layer["paint"] = {
+                    **(layer.get("paint") or {}),
+                    "fill-color": "#172236" if is_dark_style else "#ddd3c2",
+                    "fill-outline-color": "rgba(120, 152, 200, 0.18)" if is_dark_style else "rgba(110, 92, 68, 0.26)",
+                }
             elif ltype == "symbol":
                 layout = layer.get("layout")
                 if isinstance(layout, dict) and "text-field" in layout:
                     tf_text = json.dumps(layout["text-field"], ensure_ascii=False)
                     if "name" in tf_text:
                         layout["text-field"] = zh_text_field
+                    paint = dict(layer.get("paint") or {})
+                    if not is_dark_style and style_mode == "vector3d":
+                        paint["text-halo-color"] = "rgba(252, 248, 240, 0.92)"
+                        paint["text-halo-width"] = max(float(paint.get("text-halo-width") or 0), 1.8) if isinstance(paint.get("text-halo-width"), (int, float)) else 1.8
+                        paint["text-halo-blur"] = 0.6
+                    elif is_dark_style:
+                        paint["text-halo-color"] = "rgba(10, 18, 34, 0.88)"
+                        paint["text-halo-width"] = max(float(paint.get("text-halo-width") or 0), 1.6) if isinstance(paint.get("text-halo-width"), (int, float)) else 1.6
+                    layer["paint"] = paint
             elif ltype == "background":
                 if is_night:
                     layer["paint"] = {**(layer.get("paint") or {}), "background-color": "#060b16"}
@@ -2412,6 +2489,29 @@ class GeoGateway:
                     ]
                     layer["paint"] = paint
 
+        # Low-cost 2D contact AO shadow directly beneath building footprints
+        if not has_ao_shadow and not is_classic and vector_source_id in sources:
+            ao_layer = {
+                "id": "building-ao-shadow",
+                "type": "fill",
+                "source": vector_source_id,
+                "source-layer": "building",
+                "minzoom": 14.5,
+                "paint": {
+                    "fill-color": "rgba(4, 8, 18, 0.28)" if is_dark_style else "rgba(92, 74, 52, 0.14)",
+                    "fill-translate": [3, 3],
+                    "fill-antialias": False,
+                },
+            }
+            if first_2d_bldg_idx is not None:
+                layers.insert(first_2d_bldg_idx, ao_layer)
+            else:
+                first_sym = next(
+                    (i for i, lyr in enumerate(layers) if isinstance(lyr, dict) and lyr.get("type") == "symbol"),
+                    len(layers),
+                )
+                layers.insert(first_sym, ao_layer)
+
         if not has_extrusion and not is_classic:
             label_idx = next(
                 (i for i, lyr in enumerate(layers) if isinstance(lyr, dict) and lyr.get("type") == "symbol"),
@@ -2429,6 +2529,16 @@ class GeoGateway:
                     "paint": bldg_paint,
                 },
             )
+
+        # Guarantee ALL 3D fill-extrusion layers sit strictly BELOW every road/POI symbol label!
+        extrusions = [lyr for lyr in layers if isinstance(lyr, dict) and lyr.get("type") == "fill-extrusion"]
+        if extrusions:
+            non_extrusions = [lyr for lyr in layers if not (isinstance(lyr, dict) and lyr.get("type") == "fill-extrusion")]
+            first_symbol_idx = next(
+                (i for i, lyr in enumerate(non_extrusions) if isinstance(lyr, dict) and lyr.get("type") == "symbol"),
+                len(non_extrusions),
+            )
+            layers[:] = non_extrusions[:first_symbol_idx] + extrusions + non_extrusions[first_symbol_idx:]
 
         layers[:] = consolidate_transportation_layers(layers)
 
@@ -2493,10 +2603,15 @@ class GeoGateway:
         tokens = THEME_STYLE_TOKENS.get(resolve_tile_theme_id(theme_id), THEME_STYLE_TOKENS["muji_paper"])
         height = ["to-number", ["get", "render_height"], ["get", "height"], 12]
         floor = ["to-number", ["get", "render_min_height"], ["get", "min_height"], 0]
+        layers = style["layers"]
+        insert_idx = next(
+            (i for i, lyr in enumerate(layers) if isinstance(lyr, dict) and lyr.get("type") == "symbol"),
+            len(layers),
+        )
         for index, source in enumerate(sources):
             key = f"local-city-{index}"
             style["sources"][key] = source
-            style["layers"].append({
+            layers.insert(insert_idx + index, {
                 "id": f"{key}-building-3d",
                 "type": "fill-extrusion",
                 "source": key,
@@ -2505,11 +2620,15 @@ class GeoGateway:
                 "filter": ["!=", ["get", "hide_3d"], True],
                 "paint": {
                     "fill-extrusion-opacity": 1.0,
-                    "fill-extrusion-height": ["interpolate", ["linear"], ["zoom"], 13.5, 0, 14.5, height],
-                    "fill-extrusion-base": ["interpolate", ["linear"], ["zoom"], 13.5, 0, 14.5, floor],
+                    "fill-extrusion-vertical-gradient": True,
+                    "fill-extrusion-height": ["interpolate", ["linear"], ["zoom"], 13.8, 0, 15.0, height],
+                    "fill-extrusion-base": ["interpolate", ["linear"], ["zoom"], 13.8, 0, 15.0, floor],
                     "fill-extrusion-color": [
                         "interpolate", ["linear"], height,
-                        0, tokens["building_base"], 28, tokens["building_mid"], 85, tokens["building_tall"],
+                        0, tokens["building_base"],
+                        16, tokens["building_mid"],
+                        38, tokens["building_tall"],
+                        65, tokens.get("building_landmark", "#e6cfb3"),
                     ],
                 },
             })

@@ -1149,7 +1149,10 @@ export class MapEngineManager {
     if (this.activeTier === "tier1_maplibre" || this._offlineGlobeActive) {
       if (this.mlReady && isMapStyleAlive(this.mlMap)) {
         if (this._isMapBusy()) this._deferredOverlaySync = true;
-        else this._syncMapLibreOverlays();
+        else {
+          this._syncMapLibreOverlays();
+          if (this.renderTier !== "flat") this._applySolarLighting();
+        }
       }
       this._syncHud();
     }

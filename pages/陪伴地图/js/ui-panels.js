@@ -58,7 +58,11 @@ export class UiPanels {
   syncActiveSchedule(state = this.state, legs = this._itineraryLegs) {
     if (Array.isArray(legs)) this._itineraryLegs = legs;
     if (!state || typeof document === "undefined") return;
-    const hasSch = Boolean(state.scene_snapshot?.active_calendar_item || this._itineraryLegs.some((l) => l && l.status !== "cancelled"));
+    const hasSch = Boolean(
+      state.scene_snapshot?.active_calendar_item ||
+      (Array.isArray(state.scene_snapshot?.today_calendar_items) && state.scene_snapshot.today_calendar_items.length > 0) ||
+      this._itineraryLegs.some((l) => l && l.status !== "cancelled")
+    );
     if (!this._sidebarTabManual && state.scope !== "group") this._sidebarTab = applySidebarDualTab(hasSch ? "itinerary" : "routes", { isGroup: false });
     else applySidebarDualTab(this._sidebarTab, { isGroup: state.scope === "group" });
     const el = document.getElementById("sidebar-active-schedule-banner");

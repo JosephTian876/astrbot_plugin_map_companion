@@ -1,4 +1,4 @@
-import{O as p}from"./chunk-2CF2SZDD.js?v=1.2.0";function S(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,"0")).join("")}function k(n,i=p.target){let e=document.createElement("dialog");e.className="mc-review",e.setAttribute("aria-label",n),e.innerHTML=`
+import{O as p}from"./chunk-WDGJN5H5.js?v=1.2.0";function S(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,"0")).join("")}function k(n,i=p.target){let e=document.createElement("dialog");e.className="mc-review",e.setAttribute("aria-label",n),e.innerHTML=`
     <div class="mc-review-content">
       <h2></h2>
       <div class="mc-review-fields"></div>

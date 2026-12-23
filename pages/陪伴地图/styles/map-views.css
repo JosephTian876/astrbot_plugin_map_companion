@@ -214,7 +214,8 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 11px;
+  min-height: 30px;
+  padding: 5px 11px;
   border-radius: var(--radius-control);
   background: var(--mc-hud-glass-bg);
   border: 1px solid var(--mc-hud-glass-border);
@@ -1752,7 +1753,8 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 11px;
+  min-height: 30px;
+  padding: 5px 11px;
   border-radius: var(--radius-control);
   background: var(--mc-hud-glass-bg);
   border: 1px solid var(--mc-hud-glass-border);
@@ -1993,26 +1995,28 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 .mc-ge-thumb-card {
   width: 76px;
   height: 76px;
-  padding: 0;
+  padding: 3px;
   border-radius: var(--mc-r-subcard);
   border: 1px solid var(--mc-line-firm);
   background: var(--mc-surface-raised);
   overflow: hidden;
   position: relative;
   cursor: pointer;
-  box-shadow: 0 0 0 2px var(--mc-surface-raised), 0 10px 26px rgba(20, 18, 14, 0.28);
+  box-shadow: 0 10px 26px rgba(20, 18, 14, 0.24);
   transition: transform 160ms var(--mc-ease), border-color 160ms ease, box-shadow 160ms ease;
 }
 
 .mc-ge-thumb-card:hover {
   transform: translateY(-2px);
   border-color: var(--mc-accent);
-  box-shadow: 0 0 0 2px var(--mc-surface-raised), 0 14px 30px rgba(20, 18, 14, 0.34);
+  box-shadow: 0 14px 30px rgba(20, 18, 14, 0.32);
 }
 
 .mc-ge-thumb-preview {
-  position: absolute;
-  inset: 0;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--mc-r-control);
   overflow: hidden;
 }
 
@@ -2025,10 +2029,12 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 
 .mc-ge-thumb-label {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  left: 3px;
+  right: 3px;
+  bottom: 3px;
   padding: 3px 5px;
+  border-bottom-left-radius: var(--mc-r-control);
+  border-bottom-right-radius: var(--mc-r-control);
   background: linear-gradient(to top, rgba(16, 20, 28, 0.88) 0%, rgba(16, 20, 28, 0.56) 72%, rgba(16, 20, 28, 0) 100%);
   color: var(--mc-on-scrim);
   font-size: 10.5px;
@@ -2391,8 +2397,8 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 }
 
 .mc-ge-dial-btn {
-  width: 40px;
-  height: 40px;
+  width: 38px;
+  height: 38px;
   border-radius: 50%;
   cursor: grab;
 }

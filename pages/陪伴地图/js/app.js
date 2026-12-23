@@ -22,6 +22,10 @@ class MapCompanionApp {
     this.vnStage = null;
     this.worldWelcome = null;
     this.sseClient = null;
+    this._switchMapTarget = () => {};
+    this._adoptSnapshot = () => {};
+    this._showSyncStatus = () => {};
+    this._validateMapSession = () => {};
 
     this.ui = new UiPanels({
       onSwitchView: (v) => this.switchView(v),

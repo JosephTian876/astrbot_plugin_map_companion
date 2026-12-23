@@ -398,14 +398,17 @@ def commit_calendar(storage, world, batch, changes, *, owner, still_current=None
             if entry["source_event"] in changes.cancellations:
                 continue
             current = known.get(entry["id"])
-            if current and current["status"] in {
-                "cancelled",
-                "skipped",
-                "completed",
-                "departed",
-                "arrived",
-            }:
-                # A repeated projection cannot undo an arrival, a user cancellation or a departure.
+            if current and current["status"] in {"cancelled", "skipped", "completed"}:
+                # Terminal local state cannot be reverted by a repeated projection.
+                continue
+            if current and current["status"] in {"departed", "arrived"}:
+                # Allow monotonic forward transition when host marks the item completed/skipped (e.g. interrupted sleep).
+                if entry["status"] in {"completed", "skipped"}:
+                    upd = storage.update_itinerary_leg_status(current["id"], entry["status"])
+                    if upd:
+                        saved.append(upd)
+                        if current["status"] == "departed":
+                            cancelled.add(current["id"])
                 continue
             if current and all(current[k] == v for k, v in entry.items()):
                 continue
@@ -419,7 +422,7 @@ def commit_calendar(storage, world, batch, changes, *, owner, still_current=None
                 if not space.find_room(entry["room_id"]):
                     raise ValueError("日程目标房间已改变。")
             saved.append(storage.upsert_itinerary_leg(entry))
-        if any(entry["status"] == "planned" for entry in changes.entries):
+        if changes.entries:
             changed += storage.cancel_unfinished_autonomous_legs(
                 wid,
                 role,

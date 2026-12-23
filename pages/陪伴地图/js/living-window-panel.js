@@ -41,6 +41,13 @@ function formatStepCount(n) {
   return v.toLocaleString("zh-CN");
 }
 
+function formatCompactPlaceName(raw) {
+  const full = String(raw || "").trim();
+  if (!full) return "";
+  const stripped = full.replace(/\s*[（(][^)）]{1,48}[)）]\s*$/, "").trim();
+  return stripped || full;
+}
+
 function resolvePostcardThumb(card) {
   if (!card || typeof card !== "object") return "";
   const raw = String(card.data_url || card.image_url || card.thumb_ref || "").trim();
@@ -211,7 +218,7 @@ export class LivingWindowController {
     }
   }
 
-  // ==================== #5 3~5 天连载微剧情弧 ====================
+  // ==================== #5 3~5 天连载微剧情弧（统一暖卡 + 2 行不截断排版） ====================
 
   _renderStoryArcStrip(state, isGroup) {
     const arc = !isGroup && state.story_arc?.active ? state.story_arc : null;
@@ -222,41 +229,60 @@ export class LivingWindowController {
       } else {
         strip.hidden = false;
         const cur = arc.current_chapter || {};
-        const sig = `${arc.arc_id}|${arc.current_chapter_index}|${this._arcPopoverOpen ? "1" : "0"}`;
+        const total = Number(arc.chapter_count || (arc.chapters || []).length || 1);
+        const curNum = Number(arc.current_chapter_index || 0) + 1;
+        const beatText = String(arc.display_beat || cur.beat_summary || "").trim();
+        const sig = `${arc.arc_id}|${arc.current_chapter_index}|${arc.updated_at || ""}|${beatText}|${this._arcPopoverOpen ? "1" : "0"}|${this._busyAction === "story_arc" ? "1" : "0"}`;
         if (strip.dataset.arcSig !== sig) {
           strip.dataset.arcSig = sig;
+          const isNight = Boolean(arc.is_night_whisper);
+          const busyArc = this._busyAction === "story_arc";
           strip.innerHTML = `
-            <button type="button" class="mc-arc-pill" id="btn-toggle-arc-chapters" aria-expanded="${String(this._arcPopoverOpen)}">
-              <span class="mc-arc-pill-badge">📖 ${esc(arc.badge_label || arc.title)}</span>
-              <span class="mc-arc-pill-title">${esc(arc.title)}</span>
-              <span class="mc-arc-pill-caret" aria-hidden="true">${this._arcPopoverOpen ? "▴" : "▾"}</span>
-            </button>
-            ${this._arcPopoverOpen ? `
-              <div class="mc-arc-drawer" role="region" aria-label="连载微剧情章节">
-                <p class="mc-arc-beat">${esc(cur.beat_summary || "")}</p>
-                <ol class="mc-arc-chapters">
-                  ${(arc.chapters || []).map((ch, idx) => {
-                    const isCur = idx === arc.current_chapter_index;
-                    const cls = isCur ? "is-current" : ch.completed ? "is-done" : "";
-                    return `<li class="mc-arc-ch ${cls}">
-                      <span class="mc-arc-ch-day">Day ${Number(ch.day_index || idx + 1)}</span>
-                      <span class="mc-arc-ch-name">${esc(ch.title || "")}</span>
-                      ${ch.place_name ? `<span class="mc-arc-ch-place">${esc(ch.place_name)}</span>` : ""}
-                    </li>`;
-                  }).join("")}
-                </ol>
-                <div class="mc-arc-foot">
-                  <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet" id="btn-advance-story-arc">推进下一幕 ›</button>
+            <div class="mc-story-arc-card${this._arcPopoverOpen ? " is-open" : ""}">
+              <button type="button" class="mc-arc-pill" id="btn-toggle-arc-chapters" aria-expanded="${String(this._arcPopoverOpen)}" title="${esc(arc.title)} · ${esc(cur.title || "")}">
+                <span class="mc-arc-pill-badge">📖 第 ${curNum}/${total} 幕</span>
+                <span class="mc-arc-pill-title">${esc(arc.title)}</span>
+                <span class="mc-arc-pill-caret" aria-hidden="true">${this._arcPopoverOpen ? "▴" : "▾"}</span>
+              </button>
+              ${this._arcPopoverOpen ? `
+                <div class="mc-arc-drawer" role="region" aria-label="连载微剧情章节">
+                  <div class="mc-arc-cur-head">
+                    <span class="mc-arc-cur-title">${esc(cur.title || arc.title)}</span>
+                    ${isNight ? `<span class="mc-arc-cur-tag">🌙 夜语</span>` : (arc.theme_tag ? `<span class="mc-arc-cur-tag">${esc(arc.theme_tag)}</span>` : "")}
+                  </div>
+                  <p class="mc-arc-beat">${esc(beatText)}</p>
+                  <ol class="mc-arc-chapters">
+                    ${(arc.chapters || []).map((ch, idx) => {
+                      const isCur = idx === arc.current_chapter_index;
+                      const cls = isCur ? "is-current" : ch.completed ? "is-done" : "";
+                      const fullPlace = String(ch.place_name || "").trim();
+                      const shortPlace = formatCompactPlaceName(fullPlace);
+                      return `<li class="mc-arc-ch ${cls}">
+                        <div class="mc-arc-ch-row1">
+                          <span class="mc-arc-ch-day">Day ${Number(ch.day_index || idx + 1)}</span>
+                          <span class="mc-arc-ch-name">${esc(ch.title || "")}</span>
+                        </div>
+                        ${shortPlace ? `<div class="mc-arc-ch-place" title="${esc(fullPlace)}">📍 ${esc(shortPlace)}</div>` : ""}
+                      </li>`;
+                    }).join("")}
+                  </ol>
+                  <div class="mc-arc-foot">
+                    <button type="button" class="mc-btn mc-btn-xs mc-btn-ghost" id="btn-refresh-story-arc" ${busyArc ? "disabled" : ""} title="结合最新记忆与日程生成一段新的 4 天微故事">${busyArc ? "生成中…" : "✨ 换段新故事"}</button>
+                    <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet" id="btn-advance-story-arc" ${busyArc ? "disabled" : ""}>推进下一幕 ›</button>
+                  </div>
                 </div>
-              </div>
-            ` : ""}
+              ` : ""}
+            </div>
           `;
           strip.querySelector("#btn-toggle-arc-chapters")?.addEventListener("click", () => {
             this._arcPopoverOpen = !this._arcPopoverOpen;
             this._renderStoryArcStrip(store.state, false);
           });
+          strip.querySelector("#btn-refresh-story-arc")?.addEventListener("click", () => {
+            void this.advanceStoryArc({ startNew: true });
+          });
           strip.querySelector("#btn-advance-story-arc")?.addEventListener("click", () => {
-            void this.advanceStoryArc();
+            void this.advanceStoryArc({ startNew: false });
           });
         }
       }
@@ -273,18 +299,29 @@ export class LivingWindowController {
     }
   }
 
-  async advanceStoryArc() {
+  async advanceStoryArc({ startNew = false } = {}) {
+    if (this._busyAction === "story_arc") return;
+    this._busyAction = "story_arc";
+    this._renderStoryArcStrip(store.state, false);
     try {
       const res = await apiClient.post("story-arc/advance", {
         role_id: store.state.world?.role_id,
         world_id: store.state.world?.world_id,
+        start_new: Boolean(startNew),
       });
       if (res) {
         store.set({ story_arc: res }, "story_arc_advance");
-        this.app?.ui?.toast?.(`📖 已进入「${res.title} · ${res.badge_label || ""}」`);
+        this.app?.ui?.toast?.(
+          startNew
+            ? `✨ 已生成新微剧情「${res.title}」`
+            : `📖 已进入「${res.title} · ${res.badge_label || ""}」`
+        );
       }
     } catch (err) {
       this.app?.ui?.toast?.(err?.message || "推进微剧情失败，请稍后重试。", "warn");
+    } finally {
+      this._busyAction = "";
+      this._renderStoryArcStrip(store.state, false);
     }
   }
 

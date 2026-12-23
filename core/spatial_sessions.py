@@ -98,11 +98,11 @@ class SessionEvent:
         return True
 
 
-def release_expired(conn, presence):
+def release_expired(conn, presence, *, now_iso: str = ""):
     row = conn.execute(
         """SELECT owner_key FROM spatial_sessions WHERE role_id=? AND world_id=?
-           AND controlling=1 AND expires_at=?""",
-        (presence.role_id, presence.world_id, presence.co_present_expires_at),
+           AND controlling=1 AND (expires_at=? OR (?<>'' AND expires_at<=?))""",
+        (presence.role_id, presence.world_id, presence.co_present_expires_at, now_iso, now_iso),
     ).fetchone()
     if not row:
         return None
@@ -113,3 +113,33 @@ def release_expired(conn, presence):
         key,
     )
     return key
+
+
+def release_active_sessions(conn, role_id: str, world_id: str) -> list[tuple[str, str, str]]:
+    """Release all controlling spatial sessions for ``(role_id, world_id)`` on manual observe/leave."""
+    rows = conn.execute(
+        """SELECT DISTINCT owner_key FROM spatial_sessions
+           WHERE role_id=? AND world_id=? AND controlling=1""",
+        (role_id, world_id),
+    ).fetchall()
+    if not rows:
+        return []
+    conn.execute(
+        """UPDATE spatial_sessions SET controlling=0, ended=1
+           WHERE role_id=? AND world_id=? AND controlling=1""",
+        (role_id, world_id),
+    )
+    return [(row["owner_key"], role_id, world_id) for row in rows]
+
+
+def is_session_controlling_or_ended(conn, key: tuple[str, str, str]) -> bool:
+    """Return True when the latest session row for ``key`` is controlling (split-brain) or ended."""
+    row = conn.execute(
+        """SELECT controlling, ended FROM spatial_sessions
+           WHERE owner_key=? AND role_id=? AND world_id=?
+           ORDER BY observed DESC LIMIT 1""",
+        key,
+    ).fetchone()
+    if row is None:
+        return True
+    return bool(row["controlling"] or row["ended"])

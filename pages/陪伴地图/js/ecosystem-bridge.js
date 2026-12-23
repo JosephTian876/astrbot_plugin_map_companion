@@ -206,7 +206,10 @@ const SOURCE_DEFAULTS = Object.freeze({
 export function resolveSpatialActivityPill(state = {}) {
   if (!state || typeof state !== "object" || state.scope === "group") return null;
   const snap = state.scene_snapshot || {};
-  const act = snap.spatial_activity || state.spatial_activity || snap.presence_interaction || state.presence_interaction || null;
+  const hasStateAct = Object.prototype.hasOwnProperty.call(state, "spatial_activity");
+  const act = (hasStateAct && state.spatial_activity === null)
+    ? null
+    : (state.spatial_activity ?? snap.spatial_activity ?? snap.presence_interaction ?? state.presence_interaction ?? null);
   if (act && typeof act === "object" && act.active !== false) {
     const source = String(act.source || act.extension || "").trim().toLowerCase();
     const kind = String(act.kind || act.activity_type || "").trim().toLowerCase();

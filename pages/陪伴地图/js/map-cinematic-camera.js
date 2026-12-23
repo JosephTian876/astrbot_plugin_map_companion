@@ -950,21 +950,22 @@ export function applySolarLightingToMap(map, ctx, nowDate = new Date()) {
   const badgeRef = snap && Number.isFinite(Number(snap.latitude)) && Number.isFinite(Number(snap.longitude))
     ? { lat: Number(snap.latitude), lng: Number(snap.longitude) }
     : ctx.defaultCenter || { lat: 47.3769, lng: 8.5417 };
+  const weatherCode = String(snap?.weather?.code || snap?.weather?.condition || "").trim();
   const isCity = zoom >= 7.0;
   // WebGL2 球面晨昏线就绪时旧 GeoJSON 灰带图层已隐藏：不再构建 ~1,050 次三角运算的多边形、也不再跨 Worker 克隆 setData
   const glTerminatorReady = Boolean(ctx.terminatorGlLayer?.isReady?.());
   const lighting = computeSolarSkyAndLight(isCity ? center.lat : badgeRef.lat, isCity ? center.lng : badgeRef.lng, {
-    date: nowDate, realDayNight: ctx.realDayNight, layerMode: ctx.currentLayerMode, theme: ctx.currentTheme, zoom,
+    date: nowDate, realDayNight: ctx.realDayNight, layerMode: ctx.currentLayerMode, theme: ctx.currentTheme, zoom, weatherCode,
     includeTerminatorGeoJson: !glTerminatorReady, skipTerminatorGeoJson: glTerminatorReady,
   });
   const badgeLighting = isCity
     ? computeSolarSkyAndLight(badgeRef.lat, badgeRef.lng, {
-        date: nowDate, realDayNight: ctx.realDayNight, layerMode: ctx.currentLayerMode, theme: ctx.currentTheme, zoom: 12,
+        date: nowDate, realDayNight: ctx.realDayNight, layerMode: ctx.currentLayerMode, theme: ctx.currentTheme, zoom: 12, weatherCode,
         includeTerminatorGeoJson: false, skipTerminatorGeoJson: true,
       })
     : lighting;
   const sig = isCity
-    ? `c|${lighting.phase}|${lighting.light.position.join(",")}|${ctx.currentLayerMode}`
+    ? `c|${lighting.atmospherePreset || ""}|${lighting.phase}|${lighting.light.color}|${lighting.light.position.join(",")}|${ctx.currentLayerMode}|${ctx.currentTheme}`
     : `g|${ctx.realDayNight}|${ctx.currentLayerMode}`;
   if (sig !== ctx._lastSolarSig) {
     ctx._lastSolarSig = sig;

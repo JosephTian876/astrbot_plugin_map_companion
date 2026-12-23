@@ -1,4 +1,4 @@
-import{a as v}from"./chunk-2CJHSERY.js?v=1.2.0";import"./chunk-EAGU26D7.js?v=1.2.0";import{B as g,a as w,pa as f}from"./chunk-2CF2SZDD.js?v=1.2.0";var b={};w(b,{TextCompanionPanel:()=>_});function a(l){return String(l??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;")}var y="mc-text-companion-style",S=`
+import{a as v}from"./chunk-JGT4ILOB.js?v=1.2.0";import"./chunk-EAGU26D7.js?v=1.2.0";import{B as g,a as w,pa as f}from"./chunk-WDGJN5H5.js?v=1.2.0";var b={};w(b,{TextCompanionPanel:()=>_});function a(l){return String(l??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;")}var y="mc-text-companion-style",S=`
 :root[data-render-tier="text"] #view-map .mc-map-top-controls,
 :root[data-render-tier="text"] #view-map .mc-map-fab-stack,
 :root[data-render-tier="text"] #mc-map-boot-veil,

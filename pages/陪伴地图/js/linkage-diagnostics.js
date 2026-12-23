@@ -436,37 +436,107 @@ function fmtShortTime(raw, timeZone = "") {
 }
 
 /**
- * 解析当前进行中的陪伴日程横幅数据（直接呈现于左侧角色状态卡，呼应陪伴小屋首屏体验）。
+ * 解析当前进行中的陪伴日程横幅数据（直接呈现于左侧角色状态卡，100% 实时镜像陪伴小屋日程，绝不展示僵尸假出行）。
  */
 export function resolveActiveScheduleBanner(state = {}, legs = []) {
   if (!state || String(state.scope || "").toLowerCase() === "group") return null;
   const snap = state.scene_snapshot || {};
-  const list = Array.isArray(legs) ? legs.filter((l) => l && l.status !== "cancelled") : [];
-  const totalCount = list.length;
-  const doneCount = list.filter((l) => ["completed", "skipped"].includes(l.status)).length;
+  const presence = state.presence || {};
+  const isActuallyCommuting =
+    String(presence.state || snap.status || "").toLowerCase() === "commuting" && Boolean(presence.transit || snap.transit);
+  const activeTransitLegId = String((presence.transit || snap.transit || {}).itinerary_leg_id || "").trim();
   const tz = snap.timezone || state.user_home?.timezone || "";
 
+  const allLegs = Array.isArray(legs) ? legs.filter((l) => l && l.status !== "cancelled") : [];
+  const hostLegs = allLegs.filter((l) => l.source === "companion_schedule");
+  const todayCal = Array.isArray(snap.today_calendar_items)
+    ? snap.today_calendar_items.filter((x) => x && typeof x === "object" && !["cancelled", "canceled", "deleted"].includes(String(x.status || "").toLowerCase()))
+    : Array.isArray(state.today_calendar_items)
+      ? state.today_calendar_items.filter((x) => x && typeof x === "object" && !["cancelled", "canceled", "deleted"].includes(String(x.status || "").toLowerCase()))
+      : [];
+
+  const isDoneStatus = (st) => ["completed", "done", "finished", "skipped"].includes(String(st || "").toLowerCase());
+  const isUpcomingStatus = (st) => ["planned", "upcoming", "scheduled", "pending", ""].includes(String(st || "").toLowerCase());
+  const isVerifiedDeparted = (leg) =>
+    leg.status === "departed" && isActuallyCommuting && (!activeTransitLegId || activeTransitLegId === leg.id);
+
+  // Use authoritative host schedule count whenever available (never diluted by stray autonomous_daily rows)
+  const useHostCal = todayCal.length > 0;
+  const list = hostLegs.length > 0 ? allLegs.filter((l) => l.source !== "autonomous_daily") : allLegs;
+  const totalCount = useHostCal ? todayCal.length : list.length;
+  const doneCount = useHostCal
+    ? todayCal.filter((it) => isDoneStatus(it.status)).length
+    : list.filter((l) => isDoneStatus(l.status)).length;
+  const progressLabel = totalCount > 1 ? `${doneCount}/${totalCount}` : "";
+
   const cal = snap.active_calendar_item || state.active_schedule || snap.active_schedule || null;
-  if (cal && typeof cal === "object" && (cal.title || cal.summary || cal.activity)) {
+  if (cal && typeof cal === "object" && (cal.title || cal.summary || cal.activity) && !isDoneStatus(cal.status)) {
     const start = fmtShortTime(cal.start_local || cal.start_time || cal.start_at, tz);
     const end = fmtShortTime(cal.end_local || cal.end_time || cal.end_at, tz);
     const windowStr = start && end ? `${start}–${end}` : start || "";
     const title = String(cal.title || cal.summary || cal.activity).trim();
     const placeLabel = String(cal.room_name || cal.place_name || cal.location || "").trim();
+    const upcoming = cal.status === "planned" || cal.status === "upcoming";
     return {
-      stateLabel: cal.status === "planned" || cal.status === "upcoming" ? "即将" : "进行中",
-      isLive: cal.status !== "planned" && cal.status !== "upcoming",
+      stateLabel: upcoming ? "即将" : "进行中",
+      isLive: !upcoming,
       windowStr,
       title,
       placeLabel,
-      progressLabel: totalCount > 1 ? `${doneCount}/${totalCount}` : "",
+      progressLabel,
       source: "companion_schedule",
     };
   }
 
+  // Live host today_calendar_items idle-gap mirror (e.g. "当前空闲 · 下一项 10:31" + exact "1/7")
+  if (useHostCal) {
+    const activeCalFromList = todayCal.find((it) => ["active", "in_progress", "ongoing", "running"].includes(String(it.status || "").toLowerCase()));
+    if (activeCalFromList) {
+      const start = fmtShortTime(activeCalFromList.start_local || activeCalFromList.start_time || activeCalFromList.start_at, tz);
+      const end = fmtShortTime(activeCalFromList.end_local || activeCalFromList.end_time || activeCalFromList.end_at, tz);
+      return {
+        stateLabel: "进行中",
+        isLive: true,
+        windowStr: start && end ? `${start}–${end}` : start,
+        title: String(activeCalFromList.title || activeCalFromList.summary || activeCalFromList.activity || "今日日程").trim(),
+        placeLabel: String(activeCalFromList.room_name || activeCalFromList.place_name || activeCalFromList.location || "").trim(),
+        progressLabel,
+        source: "companion_schedule",
+      };
+    }
+    const nextCal = todayCal.find((it) => isUpcomingStatus(it.status));
+    if (nextCal) {
+      const start = fmtShortTime(nextCal.start_local || nextCal.start_time || nextCal.start_at, tz);
+      const end = fmtShortTime(nextCal.end_local || nextCal.end_time || nextCal.end_at, tz);
+      const title = String(nextCal.title || nextCal.summary || nextCal.activity || "下一项日程").trim();
+      const placeLabel = String(nextCal.room_name || nextCal.place_name || nextCal.location || snap.place_name || "").trim();
+      return {
+        stateLabel: "当前空闲 · 下一项",
+        isLive: false,
+        windowStr: start || (start && end ? `${start}–${end}` : ""),
+        title,
+        placeLabel: placeLabel === title ? "" : placeLabel,
+        progressLabel,
+        source: "companion_schedule",
+      };
+    }
+    if (doneCount >= totalCount && totalCount > 0) {
+      return {
+        stateLabel: "当前空闲",
+        isLive: false,
+        windowStr: "",
+        title: "今日日程已全部完成",
+        placeLabel: String(snap.place_name || "").trim(),
+        progressLabel,
+        source: "companion_schedule",
+      };
+    }
+  }
+
+  // Fallback onto local itinerary_legs (NEVER accept a zombie departed leg when presence is not commuting!)
   const liveLeg =
-    list.find((l) => l.source === "companion_schedule" && (l.status === "arrived" || l.status === "departed")) ||
-    list.find((l) => l.status === "arrived" || l.status === "departed");
+    list.find((l) => l.source === "companion_schedule" && (l.status === "arrived" || isVerifiedDeparted(l))) ||
+    list.find((l) => l.status === "arrived" || isVerifiedDeparted(l));
   const nextLeg = !liveLeg ? list.find((l) => l.status === "planned") : null;
   const chosen = liveLeg || nextLeg;
   if (!chosen) return null;
@@ -485,14 +555,21 @@ export function resolveActiveScheduleBanner(state = {}, legs = []) {
   const placeLabel = chosen.room_name
     ? `${chosen.place_name || ""}${chosen.place_name ? " · " : ""}${chosen.room_name}`
     : String(chosen.place_name || "").trim();
+  const isHostIdleGap = !liveLeg && chosen.source === "companion_schedule";
 
   return {
-    stateLabel: chosen.status === "departed" ? "前往中" : chosen.status === "arrived" ? "进行中" : "下一项",
+    stateLabel: chosen.status === "departed"
+      ? "前往中"
+      : chosen.status === "arrived"
+        ? "进行中"
+        : isHostIdleGap
+          ? "当前空闲 · 下一项"
+          : "下一项",
     isLive: chosen.status === "arrived" || chosen.status === "departed",
-    windowStr,
+    windowStr: isHostIdleGap ? (start || windowStr) : windowStr,
     title,
     placeLabel: placeLabel === title ? "" : placeLabel,
-    progressLabel: totalCount > 1 ? `${doneCount}/${totalCount}` : "",
+    progressLabel,
     source: chosen.source || "autonomous_daily",
   };
 }
@@ -559,6 +636,7 @@ export function createSidebarScheduleDualTabHelper(ui) {
       });
       const hasSchedule = Boolean(
         state.scene_snapshot?.active_calendar_item ||
+        (Array.isArray(state.scene_snapshot?.today_calendar_items) && state.scene_snapshot.today_calendar_items.length > 0) ||
         cachedLegs.some((l) => l && l.status !== "cancelled")
       );
       if (!manual && state.scope !== "group") activeTab = applySidebarDualTab(hasSchedule ? "itinerary" : "routes", { isGroup: false });

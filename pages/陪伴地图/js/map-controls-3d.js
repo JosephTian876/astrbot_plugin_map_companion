@@ -11,6 +11,7 @@ import { roleMonogram } from "./avatar-state.js";
 import { safeStorageGet, safeStorageSet } from "./state-store.js";
 import { attachCelestialStarfield } from "./celestial-starfield.js";
 import { resolveTransitModeMeta } from "./mc-icons.js";
+import { resolveCityAtmospherePreset } from "./map-lighting-presets.js";
 import {
   applyPhotoStackZoomVisibility,
   getRegisteredMapPhotoEntries,
@@ -266,7 +267,7 @@ export function buildSolarTerminatorGeoJson(subsolarLat, subsolarLng, steps = 24
 export function computeSolarSkyAndLight(
   viewLat = 35,
   viewLng = 105,
-  { date = new Date(), realDayNight = true, layerMode = "vector3d", theme = "muji_paper", zoom = 12, includeTerminatorGeoJson = true, skipTerminatorGeoJson = false } = {}
+  { date = new Date(), realDayNight = true, layerMode = "vector3d", theme = "muji_paper", zoom = 12, weatherCode = "", includeTerminatorGeoJson = true, skipTerminatorGeoJson = false } = {}
 ) {
   const sub = computeSubsolarPoint(date);
   const lat = Number.isFinite(viewLat) ? viewLat : 35;
@@ -282,34 +283,9 @@ export function computeSolarSkyAndLight(
   const cosAz = (Math.sin(delta) - Math.sin(phi) * sinAlt) / (Math.max(1e-5, Math.cos(phi)) * cosAlt);
   const azDeg = (((Math.atan2(sinAz, cosAz) * RAD2DEG) % 360) + 360) % 360;
 
-  const isNightLayer = layerMode === "night" || theme === "starlight_blueprint";
+  const isNightLayer = layerMode === "night" || theme === "starlight_blueprint" || theme === "night" || theme === "walnut";
   const effAlt = !realDayNight ? (isNightLayer ? -18 : 42) : isNightLayer ? Math.min(altDeg, -8) : altDeg;
-
-  let phase = "day", phaseLabel = "白昼日光";
-  let skyColor = "#06152e", horizonColor = "#3d85d6", fogColor = "#122a4e";
-  let lightColor = "#f5efe4", lightIntensity = 0.30, polarDeg = clamp(90 - Math.max(16, effAlt), 24, 68);
-
-  if (effAlt < -12) {
-    phase = "night"; phaseLabel = "深邃夜幕";
-    skyColor = "#030712"; horizonColor = "#2d7ce0"; fogColor = "#0a1a36";
-    lightColor = "#8fb3e8"; lightIntensity = 0.24; polarDeg = 58;
-  } else if (effAlt <= 8) {
-    phase = "twilight"; phaseLabel = "晨昏暮光";
-    const t = clamp((effAlt + 12) / 20, 0, 1);
-    skyColor = mixHex("#050c1e", "#0a2048", t);
-    horizonColor = t < 0.5 ? mixHex("#2d7ce0", "#c97a52", t * 2) : mixHex("#c97a52", "#4c94de", (t - 0.5) * 2);
-    fogColor = mixHex("#0c1830", "#3a4566", t);
-    lightColor = mixHex("#a8bce2", "#f0c898", t);
-    lightIntensity = Number(lerp(0.24, 0.30, t).toFixed(2));
-    polarDeg = Math.round(lerp(72, 52, t));
-  } else {
-    const t = clamp((effAlt - 8) / 48, 0, 1);
-    skyColor = mixHex("#091e46", "#061532", t);
-    horizonColor = mixHex("#4284c9", "#3472bd", t);
-    fogColor = mixHex("#163057", "#102442", t);
-    lightColor = "#f2ebe0";
-    lightIntensity = Number(lerp(0.18, 0.24, t).toFixed(2));
-  }
+  const cityAtmo = resolveCityAtmospherePreset({ effAlt, azDeg, realDayNight, layerMode, theme, weatherCode });
 
   const isGlobeZoom = Number.isFinite(Number(zoom)) && Number(zoom) < 6.5;
   const useCityTopocentric = !Number.isFinite(Number(zoom)) || Number(zoom) >= 7.0;
@@ -319,18 +295,13 @@ export function computeSolarSkyAndLight(
     subsolar: sub,
     solarAltDeg: Number(altDeg.toFixed(2)),
     solarAzDeg: Number(azDeg.toFixed(1)),
-    phase,
-    phaseLabel: realDayNight ? phaseLabel : "常亮清晰",
+    phase: cityAtmo.phase,
+    phaseLabel: cityAtmo.phaseLabel,
+    atmospherePreset: cityAtmo.atmospherePreset,
     realDayNight: Boolean(realDayNight),
     isGlobeZoom,
-    sky: isGlobeZoom ? fixedSpaceSky : {
-      "sky-color": skyColor, "horizon-color": horizonColor, "fog-color": fogColor,
-      "sky-horizon-blend": phase === "night" ? 0.50 : 0.42, "horizon-fog-blend": 0.16, "fog-ground-blend": 0.03,
-      "atmosphere-blend": 0,
-    },
-    light: useCityTopocentric
-      ? { anchor: "map", color: lightColor, intensity: lightIntensity, position: [1.25, Math.round(realDayNight ? azDeg : 210), Math.round(polarDeg)] }
-      : fixedSpaceLight,
+    sky: isGlobeZoom ? fixedSpaceSky : cityAtmo.sky,
+    light: useCityTopocentric ? cityAtmo.light : fixedSpaceLight,
     hillshadeDirection: Math.round(realDayNight ? azDeg : 315) % 360,
     hillshadeAltitude: clamp(Math.round(realDayNight ? Math.max(22, effAlt) : 45), 22, 74),
     terminatorGeoJson: (skipTerminatorGeoJson || includeTerminatorGeoJson === false) ? null : buildSolarTerminatorGeoJson(sub.lat, sub.lng, 240),

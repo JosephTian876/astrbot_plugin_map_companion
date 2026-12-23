@@ -612,6 +612,7 @@ class MapCompanionPlugin(Star):
             memory_deleter=self.memory_bridge.delete_capsule_sync,
             memory_querier=self.memory_bridge.query_place_memories,
             location_memory_querier=self.memory_bridge.query_location_memories,
+            story_grounding_fn=self.memory_bridge.get_story_grounding_snippets,
             memory_connected_fn=lambda: self.memory_bridge.is_connected,
             memory_atlas_jump_fn=self.memory_bridge.stage_atlas_jump,
             memory_cache_invalidator=self.memory_bridge.invalidate_location_cache,

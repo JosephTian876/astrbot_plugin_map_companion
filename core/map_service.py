@@ -339,6 +339,9 @@ class MapCompanionService(
         self.storage.private_owner = self.private_owner
         self.journey_receipts = JourneyReceipts(self)
         self._location_memory_querier: Callable[..., Any] | None = None
+        self._story_grounding_fn: Callable[..., Any] | None = None
+        self._story_arc_llm_inflight: set[str] = set()
+        self._story_arc_llm_attempted: set[str] = set()
         self._memory_connected_fn: Callable[[], bool] = lambda: False
         self._memory_cache_invalidator: Callable[[], None] | None = None
         self._companion_connected_fn: Callable[[], bool] = lambda: False
@@ -474,6 +477,7 @@ class MapCompanionService(
         memory_querier: Callable[..., list[dict[str, Any]]] | None = None,
         memory_target_fn: Any = _UNSET,
         location_memory_querier: Any = _UNSET,
+        story_grounding_fn: Any = _UNSET,
         memory_connected_fn: Any = _UNSET,
         memory_atlas_jump_fn: Any = _UNSET,
         memory_cache_invalidator: Any = _UNSET,
@@ -522,6 +526,8 @@ class MapCompanionService(
             self._memory_target_fn = memory_target_fn
         if location_memory_querier is not _UNSET:
             self._location_memory_querier = location_memory_querier
+        if story_grounding_fn is not _UNSET:
+            self._story_grounding_fn = story_grounding_fn
         if memory_connected_fn is not _UNSET:
             self._memory_connected_fn = memory_connected_fn or (lambda: False)
         if memory_atlas_jump_fn is not _UNSET:

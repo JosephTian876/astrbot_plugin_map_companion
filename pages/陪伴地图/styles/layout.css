@@ -350,7 +350,7 @@
   width: 100%;
   text-align: left;
   padding: 8px 10px;
-  border-radius: var(--mc-r-control);
+  border-radius: var(--mc-r-subcard);
   border: 1px solid color-mix(in srgb, var(--mc-accent) 28%, var(--mc-line));
   background: color-mix(in srgb, var(--mc-accent-quiet) 58%, var(--mc-surface-soft));
   color: var(--mc-text);
@@ -985,7 +985,7 @@
   background: var(--mc-surface);
   border: 1px solid var(--mc-line);
   border-radius: var(--mc-r-panel);
-  padding: 13px;
+  padding: 12px;
   box-shadow: var(--mc-shadow-sm);
 }
 
@@ -1224,7 +1224,7 @@
   position: relative;
   margin-top: 9px;
   padding: 9px 11px 9px 18px;
-  border-radius: var(--mc-r-control);
+  border-radius: var(--mc-r-subcard);
   background: var(--mc-surface-soft);
   font-size: var(--mc-text-sm);
   color: var(--mc-text);

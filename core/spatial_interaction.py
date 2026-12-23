@@ -57,22 +57,128 @@ _PHASE_ALIASES: dict[str, str] = {
     "leave": "end",
 }
 
-# Enumerated activity ids -> display labels (protocol enums, not text matching).
+# Enumerated activity ids -> authoritative Chinese display labels
+# Covers all 94 WebUI games (62 core + 32 v20) + 13 chat games + together/live/reality enums.
 ACTIVITY_LABELS: dict[str, str] = {
+    # Native companion extensions
     "watch_party": "一起看",
     "voice_call": "语音通话",
     "video_call": "视频通话",
     "listen_together": "一起听",
-    "gomoku": "五子棋",
-    "chess": "国际象棋",
-    "xiangqi": "象棋",
-    "go": "围棋",
-    "turtle_soup": "海龟汤",
-    "draw_guess": "你画我猜",
     "live2d": "桌面互动",
     "avatar": "桌面互动",
     "gps": "同城共处",
     "weather": "天气关怀",
+    # 62 Core WebUI games
+    "gomoku": "五子棋",
+    "xiangqi": "中国象棋",
+    "tictactoe": "井字棋",
+    "othello": "黑白棋",
+    "connect4": "四子棋",
+    "liars_dice": "大话骰",
+    "battleship": "海战棋",
+    "mastermind": "珠玑妙算",
+    "twenty_questions": "20问",
+    "fate_roulette": "命运轮盘",
+    "ludo": "飞行棋",
+    "liars_bar": "骗子酒馆",
+    "old_maid": "抽鬼牌",
+    "custom_board": "自定义冒险棋",
+    "truth_or_dare": "真心话大冒险",
+    "hanabi": "烟花协奏",
+    "bomb_defusal": "双人拆弹",
+    "boss_raid": "秘境共斗",
+    "coop_minesweeper": "协力扫雷",
+    "codenames_duet": "双人代号",
+    "the_mind": "心灵感应",
+    "laser_chess": "星镜折射",
+    "azul": "琉璃花窗",
+    "chain_reaction": "量子链爆",
+    "tsuro": "星河航道",
+    "peggle": "星辉弹珠",
+    "turtle_soup": "海龟汤",
+    "pig_dice": "贪心骰子",
+    "draw_guess": "你画我猜",
+    "blackjack": "二十一点",
+    "werewolf": "月影狼人杀",
+    "avalon": "阿瓦隆",
+    "undercover": "谁是卧底",
+    "uno": "霓虹UNO",
+    "draw_relay": "灵魂画手传声筒",
+    "texas_holdem": "星曜德州扑克",
+    "chess": "国际象棋",
+    "go": "迷你围棋",
+    "hive": "昆虫棋",
+    "game_2048": "星穹2048",
+    "doudizhu": "斗地主",
+    "mahjong": "星穹麻将",
+    "splendor": "璀璨宝石",
+    "love_letter": "星穹密信",
+    "da_vinci_code": "达芬奇密码",
+    "exploding_kittens": "超新星炸弹猫",
+    "wavelength": "星盘波长",
+    "micro_mystery": "迷你搜证推理",
+    "planet_merge": "行星大合成",
+    "word_connections": "星穹连词",
+    "starlight_echo": "星盘回响",
+    "starlight_rhythm": "星轨节拍",
+    "spire_climb": "星穹爬塔",
+    "starlight_auction": "星穹拍卖行",
+    "mini_monopoly": "迷你星际大富翁",
+    "starlight_settlers": "星海拓荒",
+    "auto_battler": "星穹迷你自走棋",
+    "starlight_chase": "星海追凶",
+    "blokus": "星界拼砖",
+    "carcassonne": "星界卡卡颂",
+    "starlight_court": "星穹荒诞法庭",
+    "mini_trpg": "10回合微跑团",
+    # 32 v0.20.0 WebUI games
+    "jungle_chess": "斗兽棋",
+    "dark_xiangqi": "象棋翻翻棋",
+    "luzhanqi": "军棋",
+    "chinese_checkers": "中国跳棋",
+    "quoridor": "步步为营",
+    "mancala": "播棋",
+    "dots_boxes": "点格棋",
+    "rummikub": "拉密",
+    "jaipur": "斋浦尔",
+    "lost_cities": "失落的城市",
+    "hanamikoji": "花见小路",
+    "yahtzee": "快艇骰子",
+    "starlight_duel": "星穹双城对决",
+    "paodekuai": "跑得快",
+    "hearts": "红心大战",
+    "sevens": "憋七",
+    "six_nimmt": "谁是牛头王",
+    "coup": "政变",
+    "skull": "骷髅玫瑰",
+    "diamant": "星窟探险",
+    "tetris_vs": "星穹俄罗斯方块对战",
+    "air_hockey": "霓虹空气曲棍球",
+    "bubble_bobble": "星晶泡泡龙对决",
+    "match3_duel": "星穹三消对战",
+    "neon_snake": "光轮贪吃蛇",
+    "starlight_zuma": "星轨祖玛",
+    "memory_duel": "技能记忆翻牌",
+    "handle_idiom": "汉兜成语",
+    "nonogram": "星图数织",
+    "mirror_escape": "星穹镜像密室",
+    "fake_artist": "伪装画家",
+    "starlight_dixit": "星穹画语",
+    # 13 Chat-native games (7 core + 6 v20)
+    "coupon_pouch": "心动扭蛋券包",
+    "daily_fortune": "每日奇遇签",
+    "fate_dice": "命运骰与剧情卡",
+    "secret_capsule": "暗号惊喜胶囊",
+    "surprise_box": "双向惊喜盲盒",
+    "taboo_trap": "禁词地雷",
+    "telepathy_sync": "心灵感应盲答",
+    "number_bomb": "数字炸弹",
+    "would_you_rather": "灵魂二选一",
+    "idiom_relay": "成语接龙/飞花令",
+    "story_relay": "一句故事接龙",
+    "emoji_charades": "Emoji猜词大作战",
+    "daily_quest": "日常心动悬赏",
 }
 
 FURNITURE_LABELS: dict[str, str] = {
@@ -141,6 +247,7 @@ class SpatialInteraction:
     source: str
     phase: str
     activity: str
+    display_label: str = ""
     role_id: str = ""
     user_id: str = ""
     session_id: str = ""
@@ -156,7 +263,10 @@ class SpatialInteraction:
 
     @property
     def activity_label(self) -> str:
-        return ACTIVITY_LABELS.get(self.activity, self.activity or self.source)
+        # Prefer explicit authoritative Chinese display label when it isn't just echoing the raw slug
+        if self.display_label and self.display_label.lower() != self.activity:
+            return self.display_label
+        return ACTIVITY_LABELS.get(self.activity, self.display_label or self.activity or self.source)
 
     @property
     def is_active(self) -> bool:
@@ -202,10 +312,15 @@ def normalize_presence_interaction(event: Mapping[str, Any] | None) -> SpatialIn
         event.get("activity") or event.get("game_type") or event.get("kind") or event.get("game") or event.get("activity_type") or "",
         32,
     ).lower()
+    raw_display = event.get("activity_label") or event.get("game_label") or event.get("game_title") or ""
+    display_label = " ".join(
+        "".join(ch for ch in str(raw_display) if ch >= " " and ch != "\x7f").split()
+    )[:32]
     return SpatialInteraction(
         source=source,
         phase=phase,
         activity=activity,
+        display_label=display_label,
         role_id=_clean_str(event.get("role_id"), 128),
         user_id=_clean_str(event.get("user_id"), 128),
         session_id=session,

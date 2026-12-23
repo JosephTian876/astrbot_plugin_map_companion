@@ -21,6 +21,7 @@ from ..transit_leg import LEG_FIELDS
 from .. import diagnostics
 from ..fog_of_war import record_visit, resolve_discovered_place_ids
 from ..presence_fsm import PresenceFSM
+from ..spatial_sessions import activity_scope, release_active_sessions
 from ..weather_service import compute_timezone_diff_hours, get_local_time_info
 from ..world_editor import WorldEdit
 from ..world_models import (
@@ -1182,6 +1183,17 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 co_present_ttl_minutes=self._co_present_ttl_minutes(),
             )
             self.storage.upsert_presence(upd)
+            if action in ("observe", "leave"):
+                released_keys = release_active_sessions(self.storage._conn, world.role_id, world.world_id)
+                cur_key = activity_scope(self, world.role_id, world.world_id)
+                if cur_key and cur_key not in released_keys:
+                    released_keys.append(cur_key)
+                if released_keys:
+                    def _clear_spatial(keys=tuple(released_keys)) -> None:
+                        with self._spatial_lock:
+                            for k in keys:
+                                self._spatial_activities.pop(k, None)
+                    self.storage.after_commit(_clear_spatial)
             if action in ("enter_room", "join", "observe", "leave"):
                 self.storage.after_commit(lambda: self.living_routine.mark_manual_override(world.role_id))
             if action == "join" and not is_group:
@@ -1269,10 +1281,14 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         snapshot = await self._build_snapshot_async(
             world=world, presence=updated, place=target_place, scope_kind=scope
         )
-        self._schedule_broadcast(
-            "scene_update",
-            {"presence": updated.to_dict(), "scene_snapshot": snapshot.to_dict()},
-        )
+        scene_event_payload: dict[str, Any] = {
+            "presence": updated.to_dict(),
+            "scene_snapshot": snapshot.to_dict(),
+        }
+        if not is_group and action in ("observe", "leave"):
+            scene_event_payload["spatial_activity"] = None
+            scene_event_payload["reality_care"] = None
+        self._schedule_broadcast("scene_update", scene_event_payload)
         if action == "set_mood":
             live_m = snapshot.live_mood if isinstance(snapshot.live_mood, dict) else {}
             live_connected = bool(live_m.get("synced"))

@@ -181,7 +181,7 @@ class ItineraryStorageMixin:
         if since_iso:
             where.append(
                 "(planned_depart_at>=? OR (status IN ('departed','arrived') AND "
-                "(status='departed' OR MAX(activity_ends_at,planned_arrive_at)>?)))"
+                "MAX(activity_ends_at,planned_arrive_at)>?))"
             )
             params.extend((since_iso, since_iso))
         if until_iso:
@@ -323,7 +323,7 @@ class ItineraryStorageMixin:
         since_iso: str = "",
         until_iso: str = "",
     ) -> int:
-        """Cancel unfinished ``autonomous_daily`` legs when an authoritative host schedule arrives."""
+        """Cancel unfinished (both ``planned`` and stale ``departed``) ``autonomous_daily`` legs."""
         now = utc_now_iso()
         wid = str(world_id or "").strip()
         rid = str(role_id or "companion").strip() or "companion"
@@ -333,10 +333,24 @@ class ItineraryStorageMixin:
                 UPDATE itinerary_legs
                 SET status='cancelled', updated_at=?
                 WHERE world_id=? AND role_id=?
-                  AND source='autonomous_daily' AND owner_key=? AND status='planned'
-                  AND (?='' OR planned_depart_at>=?) AND (?='' OR planned_depart_at<?)
+                  AND source='autonomous_daily' AND owner_key=?
+                  AND (
+                    (status='planned' AND (?='' OR planned_depart_at>=?) AND (?='' OR planned_depart_at<?))
+                    OR (status='departed' AND (?='' OR planned_depart_at<?))
+                  )
                 """,
-                (now, wid, rid, self.private_owner(rid), since_iso, since_iso, until_iso, until_iso),
+                (
+                    now,
+                    wid,
+                    rid,
+                    self.private_owner(rid),
+                    since_iso,
+                    since_iso,
+                    until_iso,
+                    until_iso,
+                    until_iso,
+                    until_iso,
+                ),
             )
             return int(cur.rowcount or 0)
 

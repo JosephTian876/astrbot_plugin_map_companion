@@ -25,6 +25,7 @@ from ..living_moments import (
 )
 from ..story_arc_engine import (
     advance_story_arc_chapter,
+    generate_llm_story_arc,
     render_story_arc_line,
     serialize_story_arc_summary,
     sync_story_arc_for_time,
@@ -240,10 +241,184 @@ class LivingExperienceMixin(MapServiceBase):
             self._schedule_broadcast("scene_update", {"legacy_claimed": res["claimed_total"], "role_id": rid})
         return res
 
-    # ------------------------------------------------- #5: 3-5 Day Micro-Story Arcs
+    # ------------------------------------------------- #5: 3-5 Day Micro-Story Arcs (1-Shot LLM + Cached Fallback)
     def _story_arc_setting_key(self, role_id: str, world_id: str) -> str:
         owner = self.private_owner(role_id) or "standalone"
+        return f"story_arc_v2:{owner}:{role_id}:{world_id}"
+
+    def _legacy_story_arc_setting_key(self, role_id: str, world_id: str) -> str:
+        owner = self.private_owner(role_id) or "standalone"
         return f"story_arc_v1:{owner}:{role_id}:{world_id}"
+
+    def _is_story_arc_night_or_sleep(
+        self,
+        *,
+        role_id: str,
+        place: PlaceNode | None = None,
+        comp_snap: Mapping[str, Any] | None = None,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        try:
+            sleep_st = self._resolve_sleep_state(role_id, snapshot=comp_snap, observe_only=True)
+            if sleep_st.get("is_sleeping"):
+                return True
+        except Exception:
+            pass
+        if place is not None:
+            try:
+                eff_tz = self._resolve_role_display_timezone(place, snapshot=comp_snap)
+                local_dt = get_local_time_info(eff_tz, now_utc).get("local_dt")
+                if local_dt is not None and (local_dt.hour >= 23 or local_dt.hour < 6):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _collect_story_grounding_sync(
+        self,
+        world: World,
+        *,
+        comp_snap: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        snap = dict(comp_snap) if isinstance(comp_snap, Mapping) else (self._get_companion_snapshot_safe(role_id=world.role_id) or {})
+        prof = self._connected_role_profile()
+        persona_text = str(
+            prof.get("persona_text")
+            or prof.get("persona")
+            or snap.get("persona_brief")
+            or snap.get("persona_summary")
+            or ""
+        ).strip()
+        role_name = str(prof.get("role_name") or snap.get("role_name") or world.role_name or "").strip()
+        today_cal = snap.get("today_calendar_items")
+        schedule_items = [dict(x) for x in today_cal if isinstance(x, Mapping)] if isinstance(today_cal, (list, tuple)) else []
+        schedule_titles = [
+            str(it.get("title") or it.get("summary") or "").strip()
+            for it in schedule_items
+            if str(it.get("title") or it.get("summary") or "").strip()
+        ]
+        last_dream = dict(snap["last_dream"]) if isinstance(snap.get("last_dream"), Mapping) else None
+        role_state = snap.get("role_state") if isinstance(snap.get("role_state"), Mapping) else {}
+        role_mood = str(role_state.get("mood_summary") or snap.get("mood_label") or "").strip()
+        local_mems = self.storage.list_place_memories(world.world_id, include_private=True, limit=5, role_id=world.role_id)
+        local_snippets = [
+            f"{m.title}：{m.content}" if (m.title and m.title not in m.content) else (m.content or m.title)
+            for m in local_mems
+            if (m.content or m.title)
+        ]
+        return {
+            "role_name": role_name,
+            "persona_text": persona_text,
+            "today_schedule": schedule_items,
+            "schedule_titles": schedule_titles,
+            "last_dream": last_dream,
+            "role_mood": role_mood,
+            "local_memories": local_snippets,
+            "comp_snap": snap,
+        }
+
+    async def _generate_and_save_llm_story_arc(
+        self,
+        *,
+        world: World,
+        places: list[PlaceNode],
+        place: PlaceNode | None = None,
+        previous_title: str = "",
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        llm_fn = getattr(self, "_llm_callable", None)
+        if not callable(llm_fn) or not places:
+            return None
+        ground = await asyncio.to_thread(self._collect_story_grounding_sync, world)
+        memories: list[str] = list(ground["local_memories"])
+        bot_profile = ""
+        grounding_fn = getattr(self, "_story_grounding_fn", None)
+        if callable(grounding_fn):
+            try:
+                ext = grounding_fn(
+                    role_id=world.role_id,
+                    world_id=world.world_id,
+                    city=str((place.city if place else "") or (world.default_city or {}).get("name") or ""),
+                    scope="private",
+                    limit=5,
+                )
+                if inspect.isawaitable(ext):
+                    ext = await asyncio.wait_for(ext, timeout=2.5)
+                if isinstance(ext, Mapping):
+                    ext_mems = [str(m).strip() for m in (ext.get("memories") or []) if str(m).strip()]
+                    if ext_mems:
+                        memories = list(dict.fromkeys([*ext_mems, *memories]))[:5]
+                    bot_profile = str(ext.get("bot_profile") or "").strip()
+            except Exception as exc:
+                diagnostics.logger.debug("Story grounding bridge read skipped: %s", type(exc).__name__)
+        weather_obj = None
+        if place is not None:
+            try:
+                eff_tz = self._resolve_role_display_timezone(place, snapshot=ground["comp_snap"])
+                weather_obj = self.weather_service.get_weather_sync(
+                    lat=place.lat,
+                    lng=place.lng,
+                    tz_name=eff_tz,
+                    city=place.city or place.name,
+                    world_mode=world.mode,
+                    cache_key=f"{world.role_id}:{world.world_id}:{place.place_id}:{eff_tz}",
+                )
+            except Exception:
+                weather_obj = None
+        llm_arc = await generate_llm_story_arc(
+            llm_fn,
+            world=world,
+            places=places,
+            role_name=ground["role_name"],
+            persona_text=ground["persona_text"],
+            bot_profile=bot_profile,
+            memory_snippets=memories,
+            today_schedule=ground["today_schedule"],
+            last_dream=ground["last_dream"],
+            weather=weather_obj,
+            role_mood=ground["role_mood"],
+            previous_title=previous_title,
+            now_utc=now_utc,
+        )
+        if llm_arc is None:
+            return None
+        key = self._story_arc_setting_key(world.role_id, world.world_id)
+        await asyncio.to_thread(self.storage.save_setting, key, llm_arc)
+        return llm_arc
+
+    def _schedule_llm_story_arc_upgrade(self, world: World, places: list[PlaceNode], place: PlaceNode | None, arc_id: str) -> None:
+        """Fire at most ONE background 1-shot LLM upgrade for a fallback template arc (zero boot latency)."""
+        if not callable(getattr(self, "_llm_callable", None)) or not places:
+            return
+        dedup_key = f"{world.role_id}:{world.world_id}:{arc_id}"
+        inflight = getattr(self, "_story_arc_llm_inflight", None)
+        attempted = getattr(self, "_story_arc_llm_attempted", None)
+        if inflight is None or attempted is None or dedup_key in inflight or dedup_key in attempted:
+            return
+        loop = getattr(self, "_main_event_loop", None)
+        if loop is None or loop.is_closed() or not loop.is_running():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        inflight.add(dedup_key)
+        attempted.add(dedup_key)
+
+        async def _run_upgrade() -> None:
+            try:
+                llm_arc = await self._generate_and_save_llm_story_arc(world=world, places=places, place=place)
+                if llm_arc is not None:
+                    is_night = self._is_story_arc_night_or_sleep(role_id=world.role_id, place=place)
+                    self.publish_sse_event("story_arc_updated", serialize_story_arc_summary(llm_arc, is_night_or_sleep=is_night))
+            except Exception as exc:
+                diagnostics.logger.debug("Background LLM story arc upgrade skipped: %s", type(exc).__name__)
+            finally:
+                inflight.discard(dedup_key)
+
+        try:
+            asyncio.run_coroutine_threadsafe(_run_upgrade(), loop)
+        except RuntimeError:
+            inflight.discard(dedup_key)
 
     def _ensure_story_arc_sync(
         self,
@@ -251,13 +426,30 @@ class LivingExperienceMixin(MapServiceBase):
         places: list[PlaceNode] | None = None,
         *,
         now_utc: datetime | None = None,
+        place: PlaceNode | None = None,
+        schedule_llm_upgrade: bool = True,
     ) -> tuple[dict[str, Any], bool]:
         pl = places if places is not None else self.storage.list_places(world.world_id)
         key = self._story_arc_setting_key(world.role_id, world.world_id)
         raw = self.storage.get_setting(key)
-        arc, changed = sync_story_arc_for_time(raw, world=world, places=pl, now_utc=now_utc)
+        if not isinstance(raw, Mapping):
+            raw = self.storage.get_setting(self._legacy_story_arc_setting_key(world.role_id, world.world_id))
+            # Upgrade legacy ungrounded v1 arcs cleanly when places had duplicate POIs
+            if isinstance(raw, Mapping) and raw.get("grounding_source") != "llm_persona_memory":
+                raw = None
+        ground = self._collect_story_grounding_sync(world)
+        arc, changed = sync_story_arc_for_time(
+            raw,
+            world=world,
+            places=pl,
+            now_utc=now_utc,
+            persona_text=ground["persona_text"],
+            schedule_titles=ground["schedule_titles"],
+        )
         if changed or not isinstance(raw, Mapping):
             self.storage.save_setting(key, arc)
+        if schedule_llm_upgrade and arc.get("grounding_source") != "llm_persona_memory":
+            self._schedule_llm_story_arc_upgrade(world, pl, place, str(arc.get("arc_id") or ""))
         return arc, changed
 
     def get_story_arc(
@@ -269,9 +461,10 @@ class LivingExperienceMixin(MapServiceBase):
     ) -> dict[str, Any]:
         if str(scope or "private").strip().lower() == "group":
             return serialize_story_arc_summary(None)
-        rid, world, _, _ = self.resolve_active_context(role_id=role_id, world_id=world_id, auto_advance_commute=False)
-        arc, _ = self._ensure_story_arc_sync(world)
-        return serialize_story_arc_summary(arc)
+        rid, world, _, place = self.resolve_active_context(role_id=role_id, world_id=world_id, auto_advance_commute=False)
+        arc, _ = self._ensure_story_arc_sync(world, place=place)
+        is_night = self._is_story_arc_night_or_sleep(role_id=rid, place=place)
+        return serialize_story_arc_summary(arc, is_night_or_sleep=is_night)
 
     async def advance_story_arc(
         self,
@@ -284,19 +477,52 @@ class LivingExperienceMixin(MapServiceBase):
         if str(scope or "private").strip().lower() != "private":
             raise PermissionError("仅私聊窗口可以推进微剧情弧。")
 
-        def _adv_sync():
+        def _load_ctx():
             rid, world, pres, place = self.resolve_active_context(
                 role_id=role_id, world_id=world_id, auto_advance_commute=False
             )
             places = self.storage.list_places(world.world_id)
             key = self._story_arc_setting_key(rid, world.world_id)
-            prev = self.storage.get_setting(key)
-            nxt = advance_story_arc_chapter(prev, world=world, places=places, start_new=start_new)
-            self.storage.save_setting(key, nxt)
-            return rid, world, pres, place, nxt
+            prev = self.storage.get_setting(key) or self.storage.get_setting(self._legacy_story_arc_setting_key(rid, world.world_id))
+            return rid, world, pres, place, places, key, prev
 
-        rid, world, pres, place, nxt = await asyncio.to_thread(_adv_sync)
-        summary = serialize_story_arc_summary(nxt)
+        rid, world, pres, place, places, key, prev = await asyncio.to_thread(_load_ctx)
+        prev_chapters = prev.get("chapters") if isinstance(prev, Mapping) else None
+        cur_idx = int((prev or {}).get("current_chapter_index") or 0) if isinstance(prev, Mapping) else 0
+        rotating_to_new = bool(
+            start_new
+            or not isinstance(prev_chapters, list)
+            or not prev_chapters
+            or (cur_idx + 1 >= len(prev_chapters))
+        )
+
+        nxt: dict[str, Any] | None = None
+        if rotating_to_new and callable(getattr(self, "_llm_callable", None)):
+            nxt = await self._generate_and_save_llm_story_arc(
+                world=world,
+                places=places,
+                place=place,
+                previous_title=str((prev or {}).get("title") or ""),
+            )
+
+        if nxt is None:
+            def _adv_fallback():
+                ground = self._collect_story_grounding_sync(world)
+                out = advance_story_arc_chapter(
+                    prev,
+                    world=world,
+                    places=places,
+                    start_new=start_new,
+                    persona_text=ground["persona_text"],
+                    schedule_titles=ground["schedule_titles"],
+                )
+                self.storage.save_setting(key, out)
+                return out
+
+            nxt = await asyncio.to_thread(_adv_fallback)
+
+        is_night = await asyncio.to_thread(self._is_story_arc_night_or_sleep, role_id=rid, place=place)
+        summary = serialize_story_arc_summary(nxt, is_night_or_sleep=is_night)
         self.publish_sse_event("story_arc_updated", summary)
         # Smart M5 wake-up on story arc chapter transition (non-blocking, respects toggle/cooldown/budget)
         snap = await self._build_snapshot_async(world=world, presence=pres, place=place, scope_kind="private")
@@ -582,17 +808,19 @@ class LivingExperienceMixin(MapServiceBase):
             arc_summary = serialize_story_arc_summary(None)
             contextual_line = snap.status_line or snap.activity or ""
             if not is_group:
-                arc_state, _ = self._ensure_story_arc_sync(world, places)
-                arc_summary = serialize_story_arc_summary(arc_state)
+                arc_state, _ = self._ensure_story_arc_sync(world, places, place=place)
+                is_night_story = self._is_story_arc_night_or_sleep(role_id=rid, place=place, comp_snap=comp_snap)
+                arc_summary = serialize_story_arc_summary(arc_state, is_night_or_sleep=is_night_story)
                 recent_logs = self.storage.list_journey_logs(world.world_id, limit=5, include_private=True)
                 recent_slices = [lg.slice_text for lg in recent_logs if lg.slice_text]
-                sched_title = str((snap.active_calendar_item or {}).get("title") or "") if isinstance(getattr(snap, "active_calendar_item", None), Mapping) else ""
+                sched_title = str((comp_snap.get("active_calendar_item") or {}).get("title") or "") if isinstance(comp_snap.get("active_calendar_item"), Mapping) else ""
                 arc_line = render_story_arc_line(
                     arc_state,
                     place=place,
                     weather=snap.weather,
                     schedule_title=sched_title,
                     recent_slices=recent_slices,
+                    is_night_or_sleep=is_night_story,
                 )
                 if arc_line and (not contextual_line or contextual_line in recent_slices):
                     contextual_line = arc_line

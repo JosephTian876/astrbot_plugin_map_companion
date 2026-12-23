@@ -296,7 +296,7 @@ async function probeViewportReliefAsync(context, points) {
   return vals.length < 3 ? null : Math.max(...vals) - Math.min(...vals);
 }
 
-/** Google Earth 级单遍不透明 3D 建筑材质色阶（零半透双遍 Depth+Blend 开销，卫星/夜景依旧精致通透）。 */
+/** Google Earth 级单遍不透明 3D 建筑材质色阶（零半透双遍 Depth+Blend 开销，暖石灰岩白昼 / 午夜蓝图暖金冠顶）。 */
 export function buildSatellite3dBuildingPaint(layerMode = "satellite") {
   const isNight = layerMode === "night";
   return {
@@ -304,9 +304,10 @@ export function buildSatellite3dBuildingPaint(layerMode = "satellite") {
       "interpolate",
       ["linear"],
       ["coalesce", ["get", "render_height"], ["get", "height"], 14],
-      0, isNight ? "#182338" : "#b8bec8",
-      25, isNight ? "#2a3f63" : "#cfd6e0",
-      80, isNight ? "#4d6b99" : "#e3e8f0",
+      0, isNight ? "#1c2940" : "#e0d6c6",
+      16, isNight ? "#263957" : "#ede4d4",
+      38, isNight ? "#38527a" : "#f6efe2",
+      65, isNight ? "#c99d62" : "#e6cfb3",
     ],
     "fill-extrusion-height": ["coalesce", ["get", "render_height"], ["get", "height"], 14],
     "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0],

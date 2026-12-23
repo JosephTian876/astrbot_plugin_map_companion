@@ -11,7 +11,7 @@ export const SSE_EVENT_TYPES = Object.freeze([
   "town_cobuild_delta", "town_layout_updated", "town_proposal_created", "world_updated",
   "photo_pinned", "photo_pin_updated", "photo_pin_deleted", "sleep_state_changed", "memory_added",
   "memory_deleted", "itinerary_updated", "user_device_update", "spatial_activity",
-  "room_sync_updated", "ui_prefs_updated", "sync_required",
+  "story_arc_updated", "room_sync_updated", "ui_prefs_updated", "sync_required",
   "resync_required",
   "cocreate_proposal_created",
   "cocreate_proposal_decided",
@@ -652,6 +652,14 @@ export function routeSseEventToApp(app, store, msg) {
     if (store.state.scope === "group") return;
     if ("spatial_activity" in payload) store.applyLivePatch(payload, "spatial_activity");
     app?.refreshState?.({ silent: true });
+    return;
+  }
+
+  if (type === "story_arc_updated") {
+    if (store.state.scope === "group") return;
+    if (payload && typeof payload === "object") {
+      store.applyLivePatch({ story_arc: payload }, "story_arc_updated");
+    }
     return;
   }
 

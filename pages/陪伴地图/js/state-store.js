@@ -1006,8 +1006,20 @@ class StateStore {
     if ("body_clock" in data) patch.body_clock = data.body_clock ?? null;
     if ("cottage_room_sync" in data) patch.cottage_room_sync = data.cottage_room_sync ?? null;
     if (!isGroup && "last_dream" in data) patch.last_dream = data.last_dream ?? null;
-    if (!isGroup && "spatial_activity" in data) patch.spatial_activity = data.spatial_activity ?? null;
-    if (!isGroup && "reality_care" in data) patch.reality_care = data.reality_care ?? null;
+    if (!isGroup && "spatial_activity" in data) {
+      patch.spatial_activity = data.spatial_activity ?? null;
+      const baseSnap = patch.scene_snapshot || this._state.scene_snapshot;
+      if (baseSnap && typeof baseSnap === "object") {
+        patch.scene_snapshot = { ...baseSnap, spatial_activity: data.spatial_activity ?? null };
+      }
+    }
+    if (!isGroup && "reality_care" in data) {
+      patch.reality_care = data.reality_care ?? null;
+      const baseSnap = patch.scene_snapshot || this._state.scene_snapshot;
+      if (baseSnap && typeof baseSnap === "object") {
+        patch.scene_snapshot = { ...baseSnap, reality_care: data.reality_care ?? null };
+      }
+    }
     if (!isGroup && "private_chat_binding" in data) {
       patch.private_chat_binding = data.private_chat_binding;
     }

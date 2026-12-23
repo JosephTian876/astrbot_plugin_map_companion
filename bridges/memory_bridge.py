@@ -1137,3 +1137,79 @@ class MemoryBridge:
         except Exception as exc:
             diagnostics.logger.debug("memory_companion set_pending_atlas_intent degraded safely: %s", type(exc).__name__)
         return base_resp
+
+    async def get_story_grounding_snippets(
+        self,
+        *,
+        role_id: str = "",
+        world_id: str = "",
+        city: str = "",
+        scope: str = "private",
+        user_id: str = "",
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        """Collect compact, private-only memory & bot personal profile snippets for 1-shot story arc grounding."""
+        if str(scope or "private").strip().lower() != "private":
+            return {"memories": [], "bot_profile": ""}
+        lim = max(1, min(8, int(limit or 5)))
+        rid = role_id or self.service.resolve_canonical_role_id(current_scope()[1])
+        memories_out: list[str] = []
+        seen_text: set[str] = set()
+        bot_profile = ""
+
+        # 1. Recent location / geo memories (merges memory_companion + local place_memories cleanly)
+        try:
+            capsules = await self.query_location_memories(
+                "",
+                city=_clean_str(city, 48),
+                limit=lim,
+                role_id=rid,
+                world_id=world_id,
+                user_id=user_id,
+                scope_kind="private",
+            )
+            for item in capsules[:lim]:
+                if not isinstance(item, Mapping):
+                    continue
+                place_lbl = _clean_str(item.get("place_name") or item.get("city") or "", 20)
+                body = _clean_str(item.get("content") or item.get("summary") or item.get("title") or "", 64)
+                if not body:
+                    continue
+                line = f"{place_lbl}：{body}" if (place_lbl and place_lbl not in body) else body
+                line = _clean_str(line, 76)
+                if line and line not in seen_text:
+                    seen_text.add(line)
+                    memories_out.append(line)
+        except Exception as exc:
+            diagnostics.logger.debug("Story grounding geo memories skipped: %s", type(exc).__name__)
+
+        # 2. Concise bot personal profile from memory_companion (read-only, bounded <= 160 chars)
+        try:
+            env = self._resolve_mc_identity_envelope(explicit_user_id=user_id, role_id=rid)
+            peer = self._recall_peer(env)
+            if peer is not None:
+                caps = PeerCapabilities(peer)
+                prof_pc = caps.get("read_bot_personal_profile")
+                if prof_pc is not None:
+                    kwargs = prof_pc.filter_kwargs(
+                        {k: v for k, v in env.items() if k != "identity_error" and v}
+                    )
+                    if not prof_pc.missing_required(0, kwargs):
+                        raw_prof = prof_pc.call(**kwargs)
+                        if inspect.isawaitable(raw_prof):
+                            raw_prof = await asyncio.wait_for(raw_prof, timeout=DEFAULT_BRIDGE_READ_TIMEOUT)
+                        if isinstance(raw_prof, str):
+                            bot_profile = _clean_str(raw_prof, 160)
+                        elif isinstance(raw_prof, Mapping):
+                            bot_profile = _clean_str(
+                                raw_prof.get("summary")
+                                or raw_prof.get("profile")
+                                or raw_prof.get("text")
+                                or raw_prof.get("content")
+                                or "",
+                                160,
+                            )
+        except Exception as exc:
+            diagnostics.logger.debug("Story grounding bot profile skipped: %s", type(exc).__name__)
+
+        return {"memories": memories_out[:lim], "bot_profile": bot_profile}

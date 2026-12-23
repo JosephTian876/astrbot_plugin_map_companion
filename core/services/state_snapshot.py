@@ -982,13 +982,37 @@ class StateSnapshotMixin(MapServiceBase):
         if is_group:
             # Do not query a private album or host profile just to remove it afterwards.
             return dict.fromkeys((
-                "daily_outfit", "last_dream", "body_clock", "cottage_room_sync", "spatial_activity", "reality_care",
+                "daily_outfit", "last_dream", "body_clock", "cottage_room_sync",
+                "spatial_activity", "reality_care", "active_calendar_item", "today_calendar_items",
             ))
         comp = (
             dict(companion_snapshot)
             if isinstance(companion_snapshot, Mapping)
             else (self._get_companion_snapshot_safe(role_id=rid) or {})
         )
+
+        def _sanitize_cal_item(raw_it: Any) -> dict[str, Any] | None:
+            if not isinstance(raw_it, Mapping) or not (raw_it.get("title") or raw_it.get("summary") or raw_it.get("activity")):
+                return None
+            out_it: dict[str, Any] = {}
+            for k, lim in (
+                ("id", 96), ("event_id", 96), ("title", 120), ("summary", 120), ("activity", 80),
+                ("status", 24), ("kind", 32), ("activity_kind", 32),
+                ("start_local", 32), ("end_local", 32), ("start_time", 32), ("end_time", 32),
+                ("start_at", 64), ("end_at", 64), ("location", 80), ("place_name", 80), ("room_name", 64),
+            ):
+                val = raw_it.get(k)
+                if isinstance(val, str) and val.strip():
+                    out_it[k] = val.strip()[:lim]
+            return out_it or None
+
+        active_calendar_item = _sanitize_cal_item(comp.get("active_calendar_item"))
+        raw_today_cal = comp.get("today_calendar_items")
+        today_calendar_items: list[dict[str, Any]] | None = None
+        if isinstance(raw_today_cal, (list, tuple)):
+            sanitized_cal = [it for it in (_sanitize_cal_item(x) for x in raw_today_cal[:48]) if it is not None]
+            if sanitized_cal:
+                today_calendar_items = sanitized_cal
 
         raw_outfit = comp.get("daily_outfit")
         daily_outfit: dict[str, Any] | None = (
@@ -1036,6 +1060,8 @@ class StateSnapshotMixin(MapServiceBase):
             "cottage_room_sync": cottage_room_sync,
             "spatial_activity": spatial_activity,
             "reality_care": reality_care,
+            "active_calendar_item": active_calendar_item,
+            "today_calendar_items": today_calendar_items,
         }
 
     def _visible_places(self, world_id: str, *, is_group: bool) -> list[PlaceNode]:

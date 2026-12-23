@@ -221,7 +221,7 @@
 /* ==================== 陪伴小屋 4 轴无障碍/版式联动令牌 ==================== */
 :root[data-radius="sharp"] { --mc-r-2xs: 2px; --mc-r-micro: 4px; --mc-r-control: 6px; --mc-r-subcard: 8px; --mc-r-panel: 12px; --mc-r-stage: 16px; }
 :root[data-radius="standard"] { --mc-r-2xs: 4px; --mc-r-micro: 6px; --mc-r-control: 8px; --mc-r-subcard: 12px; --mc-r-panel: 16px; --mc-r-stage: 20px; }
-:root[data-radius="round"] { --mc-r-2xs: 6px; --mc-r-micro: 8px; --mc-r-control: 10px; --mc-r-subcard: 14px; --mc-r-panel: 20px; --mc-r-stage: 24px; }
+:root[data-radius="round"] { --mc-r-2xs: 4px; --mc-r-micro: 6px; --mc-r-control: 10px; --mc-r-subcard: 14px; --mc-r-panel: 18px; --mc-r-stage: 22px; }
 :root[data-density="compact"] { --mc-gap: 9px; --mc-pad: 15px; --mc-pad-lg: 19px; --density-scale: 0.96; }
 :root[data-density="roomy"] { --mc-gap: 18px; --mc-pad: 26px; --mc-pad-lg: 34px; --density-scale: 1.04; }
 :root[data-type-scale="s"] { --type-scale: 0.94; }

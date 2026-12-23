@@ -369,10 +369,20 @@ def normalize_spatial_interaction(raw: Mapping[str, Any] | None) -> dict[str, An
         ("match_id", 161),
         ("game", 48),
         ("game_type", 64),
+        ("activity_label", 48),
+        ("game_label", 48),
+        ("game_title", 48),
     ):
         val = _clean_text(raw.get(opt_key), lim)
         if val:
             out[opt_key] = val
+    if not out.get("activity_label"):
+        fallback_lbl = out.get("game_label") or out.get("game_title") or ""
+        if fallback_lbl:
+            out["activity_label"] = fallback_lbl
+    raw_ttl = raw.get("ttl_seconds")
+    if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool) and raw_ttl > 0:
+        out["ttl_seconds"] = float(raw_ttl)
     if extension == "game" and not (out.get("session_id") or out.get("match_id")) and schema == CEP_ACTIVITY_SCHEMA:
         out["session_id"] = _clean_text(raw.get("room_id"), 161)
     for map_key in ("weather", "mood", "result", "location"):

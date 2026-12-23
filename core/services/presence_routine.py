@@ -79,7 +79,7 @@ class PresenceRoutineMixin(MapServiceBase):
                 latest = self.storage.get_presence(presence.role_id)
                 if latest != presence:
                     return latest or presence, False
-                key = release_expired(conn, presence)
+                key = release_expired(conn, presence, now_iso=eff_now.isoformat())
                 legacy = not key and not presence.co_present_expires_at and presence.activity.startswith("正在shared_watch")
                 released = replace(
                     presence, state="staying" if presence.state == "co_present" else presence.state,
@@ -196,11 +196,24 @@ class PresenceRoutineMixin(MapServiceBase):
             place_timezone=str(place.timezone or ""),
         )
 
+    def _close_cleared_transit_leg(self, presence: PresenceState, *, status: str = "cancelled") -> None:
+        """Close the active ``itinerary_leg_id`` whenever ``presence.transit`` is cleared on sleep/host override."""
+        transit = presence.transit if isinstance(presence.transit, Mapping) else None
+        if not transit:
+            return
+        leg_id = str(transit.get("itinerary_leg_id") or "").strip()
+        if not leg_id:
+            return
+        updated = self.storage.update_itinerary_leg_status(leg_id, status, expected="departed")
+        if updated is None:
+            self.storage.update_itinerary_leg_status(leg_id, status, expected="planned")
+
     def apply_sleep_state_change(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Real-time push receiver for ``private_companion`` sleep start/finish/interrupt events."""
         ev = dict(payload or {})
         rid, world, presence, current_place = self.resolve_active_context(
-            role_id=str(ev.get("role_id") or "") or None
+            role_id=str(ev.get("role_id") or "") or None,
+            auto_advance_commute=False,
         )
         event_name = str(ev.get("event") or ev.get("action") or "").strip().lower()
         ase = ev.get("active_sleep_execution") if isinstance(ev.get("active_sleep_execution"), Mapping) else None
@@ -274,7 +287,9 @@ class PresenceRoutineMixin(MapServiceBase):
                 current_lng=target_place.lng,
                 updated_at=utc_now_iso(),
             )
-            self.storage.upsert_presence(updated)
+            with self.storage.transaction():
+                self._close_cleared_transit_leg(presence, status="cancelled")
+                self.storage.upsert_presence(updated)
             snap = self._build_snapshot_sync(
                 world=world,
                 presence=updated,
@@ -395,7 +410,9 @@ class PresenceRoutineMixin(MapServiceBase):
                 current_lng=target_place.lng,
                 updated_at=utc_now_iso(),
             )
-            self.storage.upsert_presence(updated_sleep)
+            with self.storage.transaction():
+                self._close_cleared_transit_leg(presence, status="cancelled")
+                self.storage.upsert_presence(updated_sleep)
             snap = self._build_snapshot_sync(
                 world=world, presence=updated_sleep, place=target_place, scope_kind="private", companion_snapshot=comp_snap, now_utc=eff_now
             )
@@ -654,6 +671,7 @@ class PresenceRoutineMixin(MapServiceBase):
         with self.storage.transaction():
             if self.storage.get_presence(rid) != presence or self.journey_receipts.authority(rid) != authority:
                 return {"updated": False, "reason": "target_changed"}
+            self._close_cleared_transit_leg(presence, status="cancelled")
             if leg and leg["status"] == "planned":
                 self._check_departure_leg(leg, world, eff_now)
                 self.storage.update_itinerary_leg_status(
@@ -798,7 +816,12 @@ class PresenceRoutineMixin(MapServiceBase):
                 current_lng=target_place.lng,
                 updated_at=utc_now_iso(),
             )
-            await asyncio.to_thread(self.storage.upsert_presence, updated_sleep)
+            def _commit_sleep_sync():
+                with self.storage.transaction():
+                    self._close_cleared_transit_leg(presence, status="cancelled")
+                    self.storage.upsert_presence(updated_sleep)
+
+            await asyncio.to_thread(_commit_sleep_sync)
             sleep_snap = await self._build_snapshot_async(
                 world=world,
                 presence=updated_sleep,
@@ -1165,6 +1188,7 @@ class PresenceRoutineMixin(MapServiceBase):
             with self.storage.transaction():
                 if self.storage.get_presence(rid) != presence or self.living_routine.is_manual_override_active(rid):
                     return False
+                self._close_cleared_transit_leg(presence, status="cancelled")
                 self.storage.upsert_presence(updated)
                 return True
 
