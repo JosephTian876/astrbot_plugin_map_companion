@@ -177,6 +177,7 @@ export function attachLazyControllers(app) {
     loadEntries: (...a) => (loaded.travelAlbum ? loaded.travelAlbum.loadEntries?.(...a) : undefined),
     render: (st) => loaded.travelAlbum?.render?.(st),
   };
+  app.openTravelAlbum = (...a) => app.travelAlbum.open(...a);
 
   app.ensureGlobalSearch = () =>
     loadOnce("globalSearch", async () => {

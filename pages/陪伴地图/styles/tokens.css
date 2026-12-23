@@ -1099,7 +1099,7 @@ p {
 :root[data-theme="night"], :root[data-theme="walnut"], :root[data-theme="starlight_blueprint"],
 :root[data-theme="midnight_ink"], :root:not([data-map-theme])[data-theme="dark"], :root[data-theme="walnut_study"],
 :root[data-theme="botanical_dark"], :root:where([data-embed="android"][data-embed-theme="dark"]),
-#map-layer-world.is-dark-basemap, #map-layer-world.is-globe-space {
+#map-layer-world.is-dark-basemap, #map-layer-world.is-globe-space, #view-map:has(#map-layer-world.is-dark-basemap), #view-map:has(#map-layer-world.is-globe-space) {
   --mc-hud-surface: #121a2a; --mc-hud-surface-deep: #0d1422; --mc-hud-surface-sunken: #0a101b;
   --mc-hud-glass-bg: rgba(16, 23, 38, 0.84); --mc-hud-glass-bg-strong: rgba(16, 23, 38, 0.94);
   --mc-hud-glass-hover: rgba(255, 255, 255, 0.14); --mc-hud-glass-border: rgba(255, 255, 255, 0.18);
@@ -1122,7 +1122,7 @@ p {
   :root[data-theme="night"], :root[data-theme="walnut"], :root[data-theme="starlight_blueprint"],
   :root[data-theme="midnight_ink"], :root:not([data-map-theme])[data-theme="dark"], :root[data-theme="walnut_study"],
   :root[data-theme="botanical_dark"], :root:where([data-embed="android"][data-embed-theme="dark"]),
-  #map-layer-world.is-dark-basemap, #map-layer-world.is-globe-space {
+  #map-layer-world.is-dark-basemap, #map-layer-world.is-globe-space, #view-map:has(#map-layer-world.is-dark-basemap), #view-map:has(#map-layer-world.is-globe-space) {
     --mc-hud-glass-bg: rgba(16, 23, 38, 0.95);
     --mc-hud-glass-bg-strong: rgba(16, 23, 38, 0.98);
   }

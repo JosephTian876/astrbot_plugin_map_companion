@@ -2438,7 +2438,7 @@ class GeoGateway:
             ltype = layer.get("type")
             if ltype == "fill-extrusion":
                 has_extrusion = True
-                layer["minzoom"] = max(float(layer.get("minzoom", 13.5)), 13.5)
+                layer["minzoom"] = 13.5
                 layer["filter"] = ["!=", ["get", "hide_3d"], True]
                 layer["paint"] = {**(layer.get("paint") or {}), **bldg_paint}
             elif ltype == "fill" and (
@@ -2463,8 +2463,11 @@ class GeoGateway:
                         paint["text-halo-width"] = max(float(paint.get("text-halo-width") or 0), 1.8) if isinstance(paint.get("text-halo-width"), (int, float)) else 1.8
                         paint["text-halo-blur"] = 0.6
                     elif is_dark_style:
-                        paint["text-halo-color"] = "rgba(10, 18, 34, 0.88)"
-                        paint["text-halo-width"] = max(float(paint.get("text-halo-width") or 0), 1.6) if isinstance(paint.get("text-halo-width"), (int, float)) else 1.6
+                        if "shield" not in lid:
+                            paint["text-color"] = "#d8e4f5"
+                        paint["text-halo-color"] = "#0a1222"
+                        paint["text-halo-width"] = max(float(paint.get("text-halo-width") or 0), 1.8) if isinstance(paint.get("text-halo-width"), (int, float)) else 1.8
+                        paint["text-halo-blur"] = 0.5
                     layer["paint"] = paint
             elif ltype == "background":
                 if is_night:
@@ -2489,16 +2492,17 @@ class GeoGateway:
                     ]
                     layer["paint"] = paint
 
-        # Low-cost 2D contact AO shadow directly beneath building footprints
+        # Low-cost 2D contact AO shadow directly beneath building footprints (smooth z14.0->14.8 ramp)
         if not has_ao_shadow and not is_classic and vector_source_id in sources:
             ao_layer = {
                 "id": "building-ao-shadow",
                 "type": "fill",
                 "source": vector_source_id,
                 "source-layer": "building",
-                "minzoom": 14.5,
+                "minzoom": 14.0,
                 "paint": {
                     "fill-color": "rgba(4, 8, 18, 0.28)" if is_dark_style else "rgba(92, 74, 52, 0.14)",
+                    "fill-opacity": ["interpolate", ["linear"], ["zoom"], 14.0, 0, 14.8, 1],
                     "fill-translate": [3, 3],
                     "fill-antialias": False,
                 },
@@ -2506,19 +2510,10 @@ class GeoGateway:
             if first_2d_bldg_idx is not None:
                 layers.insert(first_2d_bldg_idx, ao_layer)
             else:
-                first_sym = next(
-                    (i for i, lyr in enumerate(layers) if isinstance(lyr, dict) and lyr.get("type") == "symbol"),
-                    len(layers),
-                )
-                layers.insert(first_sym, ao_layer)
+                layers.append(ao_layer)
 
         if not has_extrusion and not is_classic:
-            label_idx = next(
-                (i for i, lyr in enumerate(layers) if isinstance(lyr, dict) and lyr.get("type") == "symbol"),
-                len(layers),
-            )
-            layers.insert(
-                label_idx,
+            layers.append(
                 {
                     "id": "building-3d",
                     "type": "fill-extrusion",
@@ -2527,18 +2522,40 @@ class GeoGateway:
                     "minzoom": 13.5,
                     "filter": ["!=", ["get", "hide_3d"], True],
                     "paint": bldg_paint,
-                },
+                }
             )
 
-        # Guarantee ALL 3D fill-extrusion layers sit strictly BELOW every road/POI symbol label!
+        # Clean 3-way partition for BOTH light (Liberty) & dark (Dark/Blueprint) styles:
+        # 1) Ground fills, roads, bridges, road_one_way* arrows, building-ao-shadow & 2D building fills BELOW building-3d
+        # 2) ALL 3D fill-extrusion layers right above 2D buildings/bridges
+        # 3) ALL text/POI/water/highway/place symbol labels strictly ABOVE building-3d
         extrusions = [lyr for lyr in layers if isinstance(lyr, dict) and lyr.get("type") == "fill-extrusion"]
         if extrusions:
-            non_extrusions = [lyr for lyr in layers if not (isinstance(lyr, dict) and lyr.get("type") == "fill-extrusion")]
-            first_symbol_idx = next(
-                (i for i, lyr in enumerate(non_extrusions) if isinstance(lyr, dict) and lyr.get("type") == "symbol"),
-                len(non_extrusions),
-            )
-            layers[:] = non_extrusions[:first_symbol_idx] + extrusions + non_extrusions[first_symbol_idx:]
+            below_extrusions: list[Any] = []
+            above_extrusions: list[Any] = []
+            for lyr in layers:
+                if not isinstance(lyr, dict):
+                    below_extrusions.append(lyr)
+                    continue
+                ltype = lyr.get("type")
+                if ltype == "fill-extrusion":
+                    continue
+                if ltype == "symbol":
+                    lid = str(lyr.get("id") or "").lower()
+                    layout = lyr.get("layout") if isinstance(lyr.get("layout"), dict) else {}
+                    has_text_field = "text-field" in layout
+                    is_road_surface_icon = (
+                        "one_way" in lid
+                        or "oneway" in lid
+                        or (not has_text_field and "arrow" in lid)
+                    )
+                    if is_road_surface_icon:
+                        below_extrusions.append(lyr)
+                    else:
+                        above_extrusions.append(lyr)
+                else:
+                    below_extrusions.append(lyr)
+            layers[:] = below_extrusions + extrusions + above_extrusions
 
         layers[:] = consolidate_transportation_layers(layers)
 

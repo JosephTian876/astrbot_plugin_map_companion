@@ -46,6 +46,8 @@ export function renderMobileSheetDom(ui, state) {
   setText("sheet-status-quote", snap.status_line || snap.activity || "");
 
   const isGroup = state.scope === "group";
+  ui.syncActiveSchedule?.(state);
+  ui._photoPinAppRef?.livingWindow?.render?.(state);
   const mobileStrip = document.getElementById("mobile-user-live-strip");
   const liveCtx = isGroup ? null : state.user_live_context || snap.user_live_context || null;
   if (mobileStrip) {

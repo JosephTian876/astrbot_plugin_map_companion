@@ -228,13 +228,24 @@ export class ItineraryPanelController {
     }
 
     const view = this.view;
+    const snap = store.state.scene_snapshot || {};
+    const presence = store.state.presence || {};
+    const isActuallyCommuting =
+      String(presence.state || snap.status || "").toLowerCase() === "commuting" && Boolean(presence.transit || snap.transit);
+    const activeTransitLegId = String((presence.transit || snap.transit || {}).itinerary_leg_id || "").trim();
+    const isStaleDeparted = (leg) =>
+      leg.status === "departed" && (!isActuallyCommuting || (Boolean(activeTransitLegId) && activeTransitLegId !== leg.id));
+
     const activeLegs = this.legs.filter(leg => leg && leg.status !== "cancelled");
-    const ongoing = activeLegs.filter(leg => ["planned", "departed", "arrived"].includes(leg.status));
-    const done = activeLegs.filter(leg => !["planned", "departed", "arrived"].includes(leg.status));
+    const hasSyncedSchedule = activeLegs.some((l) => l.source === "companion_schedule");
+    const sanitizedLegs = activeLegs
+      .filter((leg) => !(leg.source === "autonomous_daily" && isStaleDeparted(leg)))
+      .map((leg) => (isStaleDeparted(leg) ? { ...leg, status: "completed", _staleDemoted: true } : leg));
+    const ongoing = sanitizedLegs.filter(leg => ["planned", "departed", "arrived"].includes(leg.status));
+    const done = sanitizedLegs.filter(leg => !["planned", "departed", "arrived"].includes(leg.status));
     const visibleLegs = [...ongoing, ...done];
     const hasPlanned = view?.count > 0;
     const disabled = this.failed || this._busy || !view;
-    const hasSyncedSchedule = activeLegs.some((l) => l.source === "companion_schedule");
     const panelTitle = hasSyncedSchedule ? "🗓️ 今日行程安排" : "🗓️ 今日自主行程";
     const countBadge = document.getElementById("sidebar-itin-count");
     if (countBadge) {
@@ -264,14 +275,16 @@ export class ItineraryPanelController {
                 .map((leg) => {
                   const baseSt = ITINERARY_STATUS_META[leg.status] || ITINERARY_STATUS_META.planned;
                   const st =
-                    leg.status === "arrived" && leg.source === "companion_schedule"
+                    leg._staleDemoted
+                      ? { label: "已结束", cls: "" }
+                      : leg.status === "arrived" && leg.source === "companion_schedule"
                       ? { label: "进行中", cls: "mc-badge-ok" }
                       : baseSt;
                   const src = ITINERARY_SOURCE_META[leg.source] || "自主行程";
                   const ico = resolveTransitModeMeta(leg.transit_mode).icon;
                   const timeStr = formatItineraryTime(leg.departure_local || leg.planned_depart_at, view?.timezone);
                   const roomPart = leg.room_name ? ` · ${leg.room_name}` : "";
-                  const canCancel = leg.id && ["planned", "departed"].includes(leg.status);
+                  const canCancel = leg.id && !leg._staleDemoted && ["planned", "departed"].includes(leg.status);
                   return `
                     <div class="mc-itin-leg is-${esc(leg.status || "planned")}">
                       <div class="mc-itin-leg-top">

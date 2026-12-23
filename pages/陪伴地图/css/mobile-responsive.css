@@ -626,8 +626,8 @@
   height: 44px;
   display: flex;
   align-items: center;
-  gap: 0;
-  padding: 0;
+  gap: 2px;
+  padding: 3px;
   border-radius: var(--mc-r-pill);
   background: var(--mc-veil-strong);
   border: 1px solid var(--mc-line-firm);
@@ -672,8 +672,8 @@
 :root[data-embed="android"] .mc-m-mode-pill {
   flex: 1 1 0;
   min-width: 0;
-  height: 44px;
-  min-height: 44px;
+  height: 36px;
+  min-height: 36px;
   padding: 0;
   border-radius: var(--mc-r-pill);
   border: 0;
@@ -1127,11 +1127,11 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  width: 40px;
+  width: 44px;
   border-radius: var(--mc-r-subcard);
-  border: 1px solid var(--mc-line-firm);
+  border: 0;
   background: var(--mc-veil-strong);
-  box-shadow: 0 4px 16px rgba(18, 22, 30, 0.14);
+  box-shadow: 0 0 0 1px var(--mc-line-firm), 0 4px 16px rgba(18, 22, 30, 0.14);
   overflow: hidden;
 }
 
@@ -1139,8 +1139,9 @@
 :root[data-embed="android"] .mc-m-rail-btn {
   position: relative;
   width: 44px;
+  max-width: 100%;
   height: 44px;
-  min-width: 44px;
+  min-width: 42px;
   min-height: 44px;
   border: 0;
   border-radius: 0;
@@ -1799,12 +1800,22 @@
 
 :root.mc-mobile-ui .mc-toast-stack,
 :root[data-embed="android"] .mc-toast-stack {
-  top: calc(env(safe-area-inset-top, 0px) + 114px);
-  bottom: auto;
+  top: auto;
+  bottom: calc(var(--mc-m-sheet-peek, 74px) + 48px + env(safe-area-inset-bottom, 0px));
 }
 
 :root[data-embed="android"] .mc-toast-stack {
-  top: calc(env(safe-area-inset-top, 0px) + 60px);
+  top: auto;
+  bottom: calc(var(--mc-m-sheet-peek, 70px) + 48px);
+}
+
+:root.mc-mobile-ui .mc-mobile-living-schedule,
+:root[data-embed="android"] .mc-mobile-living-schedule,
+:root.mc-mobile-ui .mc-mobile-story-arc,
+:root[data-embed="android"] .mc-mobile-story-arc,
+:root.mc-mobile-ui .mc-mobile-window-strip,
+:root[data-embed="android"] .mc-mobile-window-strip {
+  margin: 0 0 10px;
 }
 
 /* ============================================================================
@@ -3459,7 +3470,7 @@
     min-width: 44px;
     min-height: 44px;
     padding: 0;
-    border-radius: var(--mc-r-control);
+    border-radius: var(--mc-r-pill);
     display: inline-flex;
     align-items: center;
     justify-content: center;

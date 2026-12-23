@@ -176,12 +176,16 @@
   flex-wrap: wrap;
 }
 
-/* 桌面端 GE 交互 HUD 激活时由左下角缩略图层卡统一承担底图切换，消除顶栏重复 5 键 */
+/* 桌面端 GE 交互 HUD 激活时由左下角缩略图层卡统一承担底图切换，消除顶栏重复 5 键；启动遮罩期间同步隐藏杜绝 1.5s 闪现 */
 @media (min-width: 768px) {
   #view-map:has(#map-layer-world.has-ge-hud) .mc-map-pill-group {
     display: none;
   }
-  #view-map:has(#map-layer-world.has-ge-hud) .mc-map-top-controls {
+  #view-map:has(#mc-map-boot-veil:not(.is-ready)) .mc-map-pill-group {
+    display: none;
+  }
+  #view-map:has(#map-layer-world.has-ge-hud) .mc-map-top-controls,
+  #view-map:has(#mc-map-boot-veil:not(.is-ready)) .mc-map-top-controls {
     justify-content: flex-end;
   }
   #view-map .mc-fab-indoor {
@@ -436,7 +440,7 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
-  padding: 6px;
+  padding: 4px;
   border-radius: var(--mc-r-subcard);
   background: var(--mc-hud-glass-bg-strong);
   border: 1px solid var(--mc-hud-glass-border);
@@ -451,6 +455,7 @@
 }
 
 .mc-fab-layers-popover .mc-fab-btn {
+  border-radius: var(--mc-r-micro);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   box-shadow: none;
@@ -1997,18 +2002,18 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   height: 76px;
   padding: 3px;
   border-radius: var(--mc-r-subcard);
-  border: 1px solid var(--mc-line-firm);
-  background: var(--mc-surface-raised);
+  border: 1px solid var(--mc-hud-glass-border);
+  background: var(--mc-hud-glass-bg-strong);
   overflow: hidden;
   position: relative;
   cursor: pointer;
-  box-shadow: 0 10px 26px rgba(20, 18, 14, 0.24);
+  box-shadow: var(--mc-hud-glass-shadow);
   transition: transform 160ms var(--mc-ease), border-color 160ms ease, box-shadow 160ms ease;
 }
 
 .mc-ge-thumb-card:hover {
   transform: translateY(-2px);
-  border-color: var(--mc-accent);
+  border-color: var(--mc-hud-accent);
   box-shadow: 0 14px 30px rgba(20, 18, 14, 0.32);
 }
 
@@ -2044,15 +2049,15 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   white-space: nowrap;
 }
 
-/* 双主题自适应图层弹层：亮色纸感主题为温润象牙白纸，星夜蓝图主题为深海午夜蓝（绝不在 WebGL 上叠加 blur） */
+/* 双主题与暗底图统一自适应磨砂玻璃图层弹层（绝不在 WebGL 上叠加 blur） */
 .mc-ge-layer-popover {
   width: 288px;
   padding: 12px;
   border-radius: var(--radius-card);
-  background: var(--mc-surface-raised);
-  color: var(--mc-text);
-  border: 1px solid var(--mc-line-firm);
-  box-shadow: var(--mc-shadow-lift);
+  background: var(--mc-hud-glass-bg-strong);
+  color: var(--mc-hud-text);
+  border: 1px solid var(--mc-hud-glass-border);
+  box-shadow: var(--mc-hud-glass-shadow);
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -2069,15 +2074,15 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   font-family: var(--mc-font-serif);
   font-size: 13px;
   font-weight: 600;
-  color: var(--mc-text-strong);
+  color: var(--mc-hud-text-strong);
 }
 
 .mc-ge-lp-kbd {
   padding: 1px 6px;
   border-radius: var(--mc-r-xs);
-  background: var(--mc-surface-sunken);
-  border: 1px solid var(--mc-line);
-  color: var(--mc-text-soft);
+  background: var(--mc-hud-surface-sunken);
+  border: 1px solid var(--mc-hud-glass-border-subtle);
+  color: var(--mc-hud-text-soft);
   font-family: var(--mc-font-mono);
   font-size: 10px;
 }
@@ -2091,26 +2096,26 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 .mc-ge-lp-mode {
   padding: 0;
   border-radius: var(--mc-r-md);
-  border: 1.5px solid var(--mc-line);
-  background: var(--mc-surface-soft);
+  border: 1.5px solid var(--mc-hud-glass-border-subtle);
+  background: var(--mc-hud-surface);
   overflow: hidden;
   display: flex;
   flex-direction: column;
   align-items: stretch;
   cursor: pointer;
-  color: var(--mc-text-strong);
+  color: var(--mc-hud-text-strong);
   text-align: left;
   transition: border-color 140ms ease, transform 140ms var(--mc-ease), box-shadow 140ms ease;
 }
 
 .mc-ge-lp-mode:hover {
-  border-color: var(--mc-accent);
+  border-color: var(--mc-hud-accent);
   transform: translateY(-1px);
 }
 
 .mc-ge-lp-mode.is-active {
-  border-color: var(--mc-accent-solid);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mc-accent) 26%, transparent);
+  border-color: var(--mc-hud-accent-solid);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mc-hud-accent) 26%, transparent);
 }
 
 .mc-ge-lp-mode-art {
@@ -2118,7 +2123,7 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   width: 100%;
   height: 52px;
   overflow: hidden;
-  border-bottom: 1px solid var(--mc-line);
+  border-bottom: 1px solid var(--mc-hud-glass-border-subtle);
 }
 
 .mc-ge-lp-mode-meta {
@@ -2127,24 +2132,24 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   justify-content: space-between;
   gap: 4px;
   padding: 6px 8px;
-  background: var(--mc-surface);
+  background: var(--mc-hud-surface);
 }
 
 .mc-ge-lp-mode-lbl {
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--mc-text-strong);
+  color: var(--mc-hud-text-strong);
   white-space: nowrap;
 }
 
 .mc-ge-lp-mode-sub {
   font-size: 10px;
-  color: var(--mc-text-soft);
+  color: var(--mc-hud-text-soft);
   white-space: nowrap;
 }
 
 .mc-ge-lp-mode.is-active .mc-ge-lp-mode-lbl {
-  color: var(--mc-accent-ink);
+  color: var(--mc-hud-accent-bright);
 }
 
 .mc-ge-lp-secondary {
@@ -2160,9 +2165,9 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   gap: 5px;
   padding: 6px 8px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--mc-line);
-  background: var(--mc-surface-soft);
-  color: var(--mc-text);
+  border: 1px solid var(--mc-hud-glass-border-subtle);
+  background: var(--mc-hud-surface);
+  color: var(--mc-hud-text);
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
@@ -2194,14 +2199,14 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 }
 
 .mc-ge-lp-sec-btn:hover {
-  border-color: var(--mc-accent);
-  color: var(--mc-text-strong);
+  border-color: var(--mc-hud-accent);
+  color: var(--mc-hud-text-strong);
 }
 
 .mc-ge-lp-sec-btn.is-active {
-  background: var(--mc-accent-quiet);
-  border-color: var(--mc-accent);
-  color: var(--mc-accent-ink);
+  background: var(--mc-hud-glass-hover);
+  border-color: var(--mc-hud-accent);
+  color: var(--mc-hud-accent-bright);
   font-weight: 600;
 }
 
@@ -2214,25 +2219,26 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 .mc-ge-lp-sec-label {
   font-size: 11px;
   font-weight: 600;
-  color: var(--mc-text-soft);
+  color: var(--mc-hud-text-soft);
 }
 
 .mc-ge-lp-route-seg {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 4px;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 3px;
   padding: 3px;
   border-radius: var(--radius-track);
-  background: var(--mc-surface-sunken);
-  border: 1px solid var(--mc-line);
+  background: var(--mc-hud-surface-sunken);
+  border: 1px solid var(--mc-hud-glass-border-subtle);
 }
 
 .mc-ge-lp-route-btn {
-  padding: 5px 4px;
+  padding: 5px 3px;
   border: 0;
-  border-radius: var(--mc-r-md);
+  border-radius: var(--mc-r-control);
   background: transparent;
-  color: var(--mc-text-soft);
+  color: var(--mc-hud-text-soft);
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
@@ -2241,12 +2247,12 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 }
 
 .mc-ge-lp-route-btn:hover {
-  color: var(--mc-text-strong);
+  color: var(--mc-hud-text-strong);
 }
 
 .mc-ge-lp-route-btn.is-active {
-  background: var(--mc-accent-solid);
-  color: var(--mc-on-solid);
+  background: var(--mc-hud-accent-solid);
+  color: var(--mc-hud-on-accent);
   font-weight: 600;
   box-shadow: var(--mc-shadow-sm);
 }
@@ -2260,9 +2266,9 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 .mc-ge-lp-toggle {
   padding: 6px 8px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--mc-line);
-  background: var(--mc-surface-soft);
-  color: var(--mc-text);
+  border: 1px solid var(--mc-hud-glass-border-subtle);
+  background: var(--mc-hud-surface);
+  color: var(--mc-hud-text);
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
@@ -2272,20 +2278,20 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 }
 
 .mc-ge-lp-toggle:hover {
-  border-color: var(--mc-accent);
-  color: var(--mc-text-strong);
+  border-color: var(--mc-hud-accent);
+  color: var(--mc-hud-text-strong);
 }
 
 .mc-ge-lp-toggle.is-active {
-  background: var(--mc-accent-quiet);
-  border-color: var(--mc-accent);
-  color: var(--mc-accent-ink);
+  background: var(--mc-hud-glass-hover);
+  border-color: var(--mc-hud-accent);
+  color: var(--mc-hud-accent-bright);
   font-weight: 600;
 }
 
 .mc-ge-lp-foot {
   padding-top: 6px;
-  border-top: 1px solid var(--mc-line);
+  border-top: 1px solid var(--mc-hud-glass-border-subtle);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2295,9 +2301,9 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   width: 100%;
   padding: 7px 10px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--mc-line-firm);
-  background: var(--mc-surface-soft);
-  color: var(--mc-accent-ink);
+  border: 1px solid var(--mc-hud-glass-border);
+  background: var(--mc-hud-surface);
+  color: var(--mc-hud-accent-bright);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
@@ -2305,8 +2311,8 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 }
 
 .mc-ge-lp-photo3d:hover {
-  background: var(--mc-accent-quiet);
-  border-color: var(--mc-accent);
+  background: var(--mc-hud-glass-hover);
+  border-color: var(--mc-hud-accent);
 }
 
 /* ---------- 右下角：谷歌地球圆形导航簇 + 测距横幅 + 比例尺/相机高度/DMS 遥测条 ---------- */
@@ -2321,6 +2327,10 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   gap: var(--mc-hud-gap);
   pointer-events: none;
   contain: layout style;
+}
+
+#ge-right-hud:has(.mc-ge-tools-popover:not([hidden])) {
+  z-index: var(--mc-z-popover);
 }
 
 .mc-ge-measure-banner {
@@ -2439,11 +2449,14 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   color: var(--mc-hud-accent-bright);
 }
 
-/* 「⋯ 探索工具」磨砂玻璃收纳浮层 */
+/* 「⋯ 探索工具」磨砂玻璃收纳浮层（避让右侧 .mc-map-fab-stack，零重叠） */
 .mc-ge-tools-popover {
   pointer-events: auto;
-  order: -1;
+  position: absolute;
+  right: 98px;
+  bottom: 84px;
   width: 248px;
+  max-width: calc(100vw - 124px);
   padding: 10px 11px;
   border-radius: var(--mc-r-panel);
   background: var(--mc-hud-glass-bg-strong);
@@ -2454,6 +2467,7 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  z-index: var(--mc-z-popover);
 }
 
 .mc-ge-tools-popover[hidden] {
@@ -2987,15 +3001,15 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   background: rgba(71, 223, 160, 0.28);
 }
 
-/* 图层面板：4 档细节预设胶囊（双主题自适应，零硬编码深色底） */
+/* 图层面板：4 档细节预设胶囊（双主题与暗底图统一自适应，零硬编码深色底） */
 .mc-ge-lp-presets {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   gap: 3px;
   padding: 3px;
   border-radius: var(--mc-r-track);
-  background: var(--mc-surface-sunken);
-  border: 1px solid var(--mc-line);
+  background: var(--mc-hud-surface-sunken);
+  border: 1px solid var(--mc-hud-glass-border-subtle);
 }
 
 .mc-ge-lp-preset-btn {
@@ -3003,7 +3017,7 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   border: 0;
   border-radius: var(--mc-r-control);
   background: transparent;
-  color: var(--mc-text-soft);
+  color: var(--mc-hud-text-soft);
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
@@ -3011,13 +3025,48 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 }
 
 .mc-ge-lp-preset-btn:hover {
-  color: var(--mc-text-strong);
+  color: var(--mc-hud-text-strong);
 }
 
 .mc-ge-lp-preset-btn.is-active {
-  background: var(--mc-surface-raised);
-  color: var(--mc-accent-ink);
+  background: var(--mc-hud-surface);
+  color: var(--mc-hud-accent-bright);
   box-shadow: var(--mc-shadow-sm);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes mcPopoverEnter {
+    from {
+      opacity: 0;
+      transform: translateY(4px) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  @keyframes mcFabPopoverEnter {
+    from {
+      opacity: 0;
+      transform: translateY(calc(-50% + 4px)) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(-50%) scale(1);
+    }
+  }
+
+  .mc-ge-layer-popover:not([hidden]),
+  .mc-ge-compass-popover:not([hidden]),
+  .mc-ge-tools-popover:not([hidden]),
+  .mc-ge-vp-popover:not([hidden]) {
+    animation: mcPopoverEnter 150ms var(--mc-ease) both;
+  }
+
+  .mc-fab-layers-popover:not([hidden]) {
+    animation: mcFabPopoverEnter 150ms var(--mc-ease) both;
+  }
 }
 
 /* 测距横幅（含迷你 SVG 海拔剖面）+ 光标附着暖金浮标 */

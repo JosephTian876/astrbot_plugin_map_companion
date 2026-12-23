@@ -178,15 +178,43 @@
   .mc-arc-pill-caret {
     color: var(--mc-text-faint);
     flex-shrink: 0;
+    display: inline-block;
+    transition: transform 200ms var(--mc-ease);
+  }
+
+  .mc-story-arc-card.is-open .mc-arc-pill-caret {
+    transform: rotate(180deg);
   }
 
   .mc-arc-drawer {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
     margin-top: 0;
-    padding: 8px;
     border-radius: 0;
     border: none;
-    border-top: 1px solid var(--mc-line);
+    border-top: 1px solid transparent;
     background: var(--mc-surface-raised);
+    transition: grid-template-rows 200ms var(--mc-ease),
+                opacity 200ms var(--mc-ease),
+                border-color 200ms var(--mc-ease);
+  }
+
+  .mc-story-arc-card.is-open .mc-arc-drawer {
+    grid-template-rows: 1fr;
+    opacity: 1;
+    border-top-color: var(--mc-line);
+  }
+
+  .mc-arc-drawer-inner {
+    overflow: hidden;
+    min-height: 0;
+    padding: 0 8px;
+    transition: padding 200ms var(--mc-ease);
+  }
+
+  .mc-story-arc-card.is-open .mc-arc-drawer-inner {
+    padding: 8px;
   }
 
   .mc-arc-cur-head {
@@ -300,6 +328,10 @@
     white-space: nowrap;
   }
 
+  .mc-arc-ch.is-current .mc-arc-ch-place {
+    color: var(--mc-text-soft);
+  }
+
   .mc-arc-foot {
     margin-top: 8px;
     display: flex;
@@ -318,7 +350,7 @@
     align-items: center;
     gap: 4px;
     padding: 3px 9px;
-    border-radius: var(--mc-r-pill);
+    border-radius: var(--mc-r-micro);
     background: color-mix(in srgb, var(--mc-surface-raised) 82%, transparent);
     border: 1px solid var(--mc-line);
     color: var(--mc-text-soft);
@@ -502,8 +534,8 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    padding: 5px;
-    border-radius: var(--mc-r-control);
+    padding: 6px;
+    border-radius: var(--mc-r-subcard);
     border: 1px solid var(--mc-line);
     background: var(--mc-surface-raised);
     cursor: pointer;

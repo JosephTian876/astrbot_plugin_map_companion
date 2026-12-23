@@ -75,17 +75,19 @@ class TestWarm3dArchitectureStyle(unittest.TestCase):
         self.assertGreaterEqual(styled["sky"]["fog-ground-blend"], 0.30)
         self.assertEqual(styled["sky"]["horizon-color"], "#f2ece0")
 
-        # 2. Low-cost 2D contact AO shadow exists below building footprint
+        # 2. Low-cost 2D contact AO shadow exists below building footprint with smooth z14.0->14.8 opacity ramp
         self.assertIn("building-ao-shadow", ids)
         ao = next(l for l in layers if l["id"] == "building-ao-shadow")
         self.assertEqual(ao["paint"]["fill-translate"], [3, 3])
-        self.assertEqual(ao["minzoom"], 14.5)
+        self.assertEqual(ao["minzoom"], 14.0)
+        self.assertEqual(ao["paint"]["fill-opacity"], ["interpolate", ["linear"], ["zoom"], 14.0, 0, 14.8, 1])
 
-        # 3. ALL fill-extrusion layers strictly BELOW the first symbol layer
+        # 3. ALL fill-extrusion layers strictly BELOW the first text label symbol layer & unconditionally minzoom 13.5
         first_sym_idx = next(i for i, l in enumerate(layers) if l.get("type") == "symbol")
         for idx, lyr in enumerate(layers):
             if lyr.get("type") == "fill-extrusion":
                 self.assertLess(idx, first_sym_idx, f"fill-extrusion {lyr['id']} must sit below road/POI symbol layers")
+                self.assertEqual(lyr["minzoom"], 13.5)
 
         # 4. Single-pass opaque 1.0, smooth z13.8->15.0 extrusion, bright-rising sandstone ramp + soft OSM colour pass-through
         b3d = next(l for l in layers if l["id"] == "building-3d")
@@ -107,7 +109,7 @@ class TestWarm3dArchitectureStyle(unittest.TestCase):
         self.assertEqual(road_lbl["paint"]["text-halo-color"], "rgba(252, 248, 240, 0.92)")
         self.assertGreaterEqual(road_lbl["paint"]["text-halo-width"], 1.8)
 
-        # 6. Night mode uses midnight blueprint ramp + warm gold landmark crown
+        # 6. Night mode uses midnight blueprint ramp + warm gold landmark crown + moonlight road labels
         dark = self.gw._enhance_openfreemap_style(
             raw_liberty,
             theme_id="starlight_blueprint",
@@ -118,6 +120,74 @@ class TestWarm3dArchitectureStyle(unittest.TestCase):
         self.assertIn("#1c2940", dark_b3d["paint"]["fill-extrusion-color"])
         self.assertIn("#c99d62", dark_b3d["paint"]["fill-extrusion-color"])
         self.assertEqual(THEME_STYLE_TOKENS["starlight_blueprint"]["building_landmark"], "#c99d62")
+        dark_lbl = next(l for l in dark["layers"] if l["id"] == "road_label")
+        self.assertEqual(dark_lbl["paint"]["text-color"], "#d8e4f5")
+        self.assertEqual(dark_lbl["paint"]["text-halo-color"], "#0a1222")
+
+    def test_openfreemap_liberty_and_dark_3d_layer_partition_order(self) -> None:
+        # Regression for #236-1 & #236-3:
+        # Liberty places road_one_way_arrow (symbol) BEFORE bridge_* & 2D building;
+        # Dark places water_name (symbol) BEFORE 2D building & roads.
+        # Clean 3-way partition must place ground/roads/bridges/one_way/AO/2D-building < building-3d < text labels.
+        liberty_like = {
+            "version": 8,
+            "sources": {"openmaptiles": {"type": "vector", "tiles": ["https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf"]}},
+            "layers": [
+                {"id": "background", "type": "background", "paint": {"background-color": "#f8f4f0"}},
+                {"id": "water", "type": "fill", "source": "openmaptiles", "source-layer": "water", "paint": {"fill-color": "#9bc"}},
+                {"id": "road_primary", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": {}},
+                {"id": "road_one_way_arrow", "type": "symbol", "source": "openmaptiles", "source-layer": "transportation", "layout": {"icon-image": "oneway"}, "paint": {}},
+                {"id": "bridge_primary", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": {}},
+                {"id": "building", "type": "fill", "source": "openmaptiles", "source-layer": "building", "paint": {"fill-color": "#ccc"}},
+                {"id": "building-3d", "type": "fill-extrusion", "source": "openmaptiles", "source-layer": "building", "minzoom": 14, "paint": {}},
+                {"id": "waterway_line_label", "type": "symbol", "source": "openmaptiles", "source-layer": "waterway", "layout": {"text-field": "{name}"}, "paint": {}},
+                {"id": "highway_name_major", "type": "symbol", "source": "openmaptiles", "source-layer": "transportation_name", "layout": {"text-field": "{name}"}, "paint": {}},
+                {"id": "poi_r1", "type": "symbol", "source": "openmaptiles", "source-layer": "poi", "layout": {"text-field": "{name}"}, "paint": {}},
+                {"id": "place_city", "type": "symbol", "source": "openmaptiles", "source-layer": "place", "layout": {"text-field": "{name}"}, "paint": {}},
+            ],
+        }
+        styled_light = self.gw._enhance_openfreemap_style(
+            liberty_like, theme_id="muji_paper", tile_base_url="/api", style_mode="vector3d"
+        )
+        light_ids = [l["id"] for l in styled_light["layers"]]
+        b3d_idx = light_ids.index("building-3d")
+        self.assertEqual(styled_light["layers"][b3d_idx]["minzoom"], 13.5)
+        for below_id in ("background", "water", "road_one_way_arrow", "building-ao-shadow", "building"):
+            self.assertLess(light_ids.index(below_id), b3d_idx, f"{below_id} must sit below building-3d in Liberty")
+        self.assertLess(light_ids.index("building-ao-shadow"), light_ids.index("building"))
+        for above_id in ("waterway_line_label", "highway_name_major", "poi_r1", "place_city"):
+            self.assertGreater(light_ids.index(above_id), b3d_idx, f"{above_id} must sit above building-3d in Liberty")
+
+        dark_like = {
+            "version": 8,
+            "sources": {"openmaptiles": {"type": "vector", "tiles": ["https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf"]}},
+            "layers": [
+                {"id": "background", "type": "background", "paint": {"background-color": "#090f1c"}},
+                {"id": "water", "type": "fill", "source": "openmaptiles", "source-layer": "water", "paint": {"fill-color": "#0e1d36"}},
+                {"id": "water_name", "type": "symbol", "source": "openmaptiles", "source-layer": "water_name", "layout": {"text-field": "{name}"}, "paint": {}},
+                {"id": "building", "type": "fill", "source": "openmaptiles", "source-layer": "building", "paint": {"fill-color": "#1a2234"}},
+                {"id": "road_primary", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": {}},
+                {"id": "bridge_primary", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": {}},
+                {"id": "label_road", "type": "symbol", "source": "openmaptiles", "source-layer": "transportation_name", "layout": {"text-field": "{name}"}, "paint": {"text-color": "#334466"}},
+                {"id": "place_city", "type": "symbol", "source": "openmaptiles", "source-layer": "place", "layout": {"text-field": "{name}"}, "paint": {}},
+            ],
+        }
+        styled_dark = self.gw._enhance_openfreemap_style(
+            dark_like, theme_id="starlight_blueprint", tile_base_url="/api", style_mode="night"
+        )
+        dark_ids = [l["id"] for l in styled_dark["layers"]]
+        dark_b3d_idx = dark_ids.index("building-3d")
+        self.assertEqual(styled_dark["layers"][dark_b3d_idx]["minzoom"], 13.5)
+        for below_id in ("background", "water", "building-ao-shadow", "building"):
+            self.assertLess(dark_ids.index(below_id), dark_b3d_idx, f"{below_id} must sit below building-3d in Dark")
+        for idx, lyr in enumerate(styled_dark["layers"]):
+            if lyr.get("type") == "line":
+                self.assertLess(idx, dark_b3d_idx, f"road/bridge line {lyr['id']} must sit below building-3d in Dark")
+        for above_id in ("water_name", "label_road", "place_city"):
+            self.assertGreater(dark_ids.index(above_id), dark_b3d_idx, f"{above_id} must sit above building-3d in Dark")
+            lbl = next(l for l in styled_dark["layers"] if l["id"] == above_id)
+            self.assertEqual(lbl["paint"]["text-color"], "#d8e4f5")
+            self.assertEqual(lbl["paint"]["text-halo-color"], "#0a1222")
 
 
 class TestZeroZombieGameSyncAndChineseLabels(unittest.IsolatedAsyncioTestCase):

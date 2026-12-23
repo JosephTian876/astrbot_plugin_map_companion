@@ -705,8 +705,9 @@ class StateStore {
     const cottageTheme = data.companion_snapshot?.ui_theme || config.cottage_ui_theme || scene_snapshot?.ui_theme || "";
     const urlThemeOverride =
       typeof window !== "undefined" ? resolveBootstrapUrlTheme(window.location?.search || "", config, cottageTheme) : null;
-    if (urlThemeOverride && isInitialBootstrap) {
-      config.ui_theme = urlThemeOverride;
+    const nextInitialTheme = isInitialBootstrap ? urlThemeOverride : (previous.initialTheme ?? null);
+    if (nextInitialTheme) {
+      config.ui_theme = nextInitialTheme;
     } else if (!config.ui_theme && world?.theme_id) {
       config.ui_theme = normalizeTheme(world.theme_id);
     }
@@ -762,7 +763,7 @@ class StateStore {
         revision: data.revision, server_boot_id: data.server_boot_id, latest_sse_seq: data.latest_sse_seq ?? 0,
         role_activities: isGroup ? [] : data.role_activities || [],
         world_edit_version: data.world_edit_version ?? 0,
-        initialTheme: isInitialBootstrap ? urlThemeOverride : null,
+        initialTheme: nextInitialTheme,
         liveCottageTheme: null,
         transfer_version: data.transfer_version ?? 0,
         edit_version: data.edit_version ?? 0,
@@ -985,7 +986,12 @@ class StateStore {
     if (data.engine_status) patch.engine_status = { ...this._state.engine_status, ...data.engine_status };
     if (data.quota) patch.quota = { ...this._state.quota, ...data.quota };
     if (data.timeline !== undefined && data.timeline !== null) patch.timeline = normalizeTimelinePayload(data.timeline, this._state.timeline);
-    if (data.config) patch.config = { ...this._state.config, ...data.config };
+    if (data.config) {
+      patch.config = { ...this._state.config, ...data.config };
+      if (reason === "settings_update" && ("ui_theme" in data.config || "ui_theme_configured" in data.config)) {
+        patch.initialTheme = null;
+      }
+    }
     if (data.brand_icon && typeof data.brand_icon === "object") patch.brand_icon = { ...this._state.brand_icon, ...data.brand_icon };
     const nextSnapPlace = patch.scene_snapshot?.place_id ?? this._state.scene_snapshot?.place_id;
     const placeMoved = Boolean(patch.scene_snapshot && patch.scene_snapshot.place_id !== this._state.scene_snapshot?.place_id);

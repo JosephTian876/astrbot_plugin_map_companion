@@ -144,7 +144,18 @@
   justify-content: space-between;
   gap: 8px;
   pointer-events: none;
-  transition: opacity 0.24s ease, transform 0.24s ease;
+  transition: opacity 0.24s ease, transform 0.24s ease, padding-right var(--mc-dur-base) var(--mc-ease);
+}
+
+@media (min-width: 981px) {
+  #view-scene:has(#scene-drawer:not(.is-collapsed)) .mc-scene-topbar {
+    padding-right: calc(min(var(--mc-drawer-w, 336px), 88vw) + 14px);
+    align-items: flex-start;
+  }
+
+  #view-scene:has(#scene-drawer:not(.is-collapsed)) .mc-scene-top-tools {
+    flex-wrap: wrap;
+  }
 }
 
 .mc-scene-place-pill {
@@ -1628,13 +1639,17 @@
 }
 
 .mc-polaroid-date {
-  position: relative;
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
   z-index: 1;
-  background: rgba(16, 20, 28, 0.64);
-  color: var(--mc-on-scrim);
-  padding: 1px 6px;
-  border-radius: var(--mc-r-pill);
-  font-size: 10px;
+  background: color-mix(in srgb, var(--mc-surface-raised) 88%, transparent);
+  color: var(--mc-text-strong);
+  padding: 1px 5px;
+  border-radius: var(--mc-r-micro);
+  font-size: var(--mc-text-2xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
 }
 
 @media (max-width: 980px) {

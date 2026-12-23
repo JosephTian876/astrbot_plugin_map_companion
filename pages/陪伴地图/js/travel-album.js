@@ -512,8 +512,9 @@ export class TravelAlbumController {
     if (!modal || !modal.classList.contains("is-open")) return;
 
     const entries = Array.isArray(state?.album_entries) ? state.album_entries : [];
+    const isInitialAlbumLoading = !entries.length && !state?.albumLoaded && !this._error;
     const countBadge = document.getElementById("album-count-badge");
-    if (countBadge) countBadge.textContent = `${entries.length} 帧手账`;
+    if (countBadge) countBadge.textContent = isInitialAlbumLoading ? "载入中…" : `${entries.length} 帧手账`;
 
     const cities = [...new Set(entries.map((e) => String(e.city || "旅途记忆").trim()).filter(Boolean))];
     if (this._cityFilter !== "all" && !cities.includes(this._cityFilter)) {
@@ -559,6 +560,19 @@ export class TravelAlbumController {
           <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-album-milestone-postcard">✨ 翻面赏图</button>
         </div>`
       : "";
+
+    if (isInitialAlbumLoading) {
+      body.innerHTML = `${milestoneHtml}
+        <div class="mc-album-loading" role="status" aria-live="polite">
+          <span class="mc-album-loading-dot" aria-hidden="true"></span>
+          <p class="mc-hint">正在整理旅途手账与明信片…</p>
+        </div>
+      `;
+      body.querySelector("#btn-album-milestone-postcard")?.addEventListener("click", () => {
+        this.openJourneyPostcard(null);
+      });
+      return;
+    }
 
     if (!filtered.length) {
       body.innerHTML = `${milestoneHtml}

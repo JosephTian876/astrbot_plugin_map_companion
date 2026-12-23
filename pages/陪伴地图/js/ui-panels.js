@@ -66,9 +66,30 @@ export class UiPanels {
     if (!this._sidebarTabManual && state.scope !== "group") this._sidebarTab = applySidebarDualTab(hasSch ? "itinerary" : "routes", { isGroup: false });
     else applySidebarDualTab(this._sidebarTab, { isGroup: state.scope === "group" });
     const el = document.getElementById("sidebar-active-schedule-banner");
-    if (!el) return;
-    if (!hasSch) { el.hidden = true; el.innerHTML = ""; return; }
-    void import("./linkage-diagnostics.js?v=1.2.0").then((m) => m.renderActiveScheduleBanner(el, this.state || state, this._itineraryLegs, { onClickBanner: () => this.setSidebarTab("itinerary", { isManual: true, scroll: true }) }));
+    const mobEl = document.getElementById("mobile-active-schedule-banner");
+    if (!el && !mobEl) return;
+    if (!hasSch) {
+      if (el) { el.hidden = true; el.innerHTML = ""; }
+      if (mobEl) { mobEl.hidden = true; mobEl.innerHTML = ""; }
+      return;
+    }
+    void import("./linkage-diagnostics.js?v=1.2.0").then((m) => {
+      const latest = this.state || state;
+      if (el) {
+        m.renderActiveScheduleBanner(el, latest, this._itineraryLegs, {
+          onClickBanner: () => this.setSidebarTab("itinerary", { isManual: true, scroll: true }),
+        });
+      }
+      if (mobEl) {
+        m.renderActiveScheduleBanner(mobEl, latest, this._itineraryLegs, {
+          onClickBanner: () => {
+            const sheet = document.getElementById("mobile-sheet");
+            if (sheet) sheet.dataset.snap = "full";
+            document.getElementById("sheet-timeline-list")?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+          },
+        });
+      }
+    });
   }
 
   // ==================== Toast 轻提示（全局去重 + 最多显示 2 条） ====================

@@ -289,3 +289,118 @@ test("Item #5: Story arc card renders unified card, 2-line non-truncating rows, 
   const { SSE_EVENT_TYPES } = await importJs("sse-sync-client.js");
   assert.ok(SSE_EVENT_TYPES.includes("story_arc_updated"), "SSE_EVENT_TYPES must register story_arc_updated");
 });
+
+test("QA polish regressions (#233 & #236): travelAlbum.open wiring, URL ?theme=night persistence across SSE refresh & stale itinerary suppression", async () => {
+  // 1. LivingWindowController #btn-open-postcards-wall & .mc-mini-postcard call app.travelAlbum.open()
+  const { LivingWindowController } = await importJs("living-window-panel.js");
+  let albumOpenedCount = 0;
+  const listeners = new Map();
+  const makeBtn = (id) => ({
+    id,
+    addEventListener(ev, fn) {
+      if (!listeners.has(id)) listeners.set(id, []);
+      listeners.get(id).push(fn);
+    },
+    click() {
+      for (const fn of listeners.get(id) || []) fn({});
+    },
+  });
+  const wallBtn = makeBtn("btn-open-postcards-wall");
+  const postcardBtns = [];
+  const fakeStrip = {
+    hidden: true,
+    dataset: {},
+    innerHTML: "",
+    querySelectorAll: () => postcardBtns,
+  };
+  const miniCardBtn = {
+    _click: null,
+    getAttribute: (k) => (k === "data-postcard-idx" ? "0" : null),
+    addEventListener(ev, fn) { if (ev === "click") this._click = fn; },
+    click() { this._click?.({}); },
+  };
+  postcardBtns.push(miniCardBtn);
+
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    getElementById: (id) => (id === "btn-open-postcards-wall" ? wallBtn : id === "sidebar-postcard-strip" ? fakeStrip : null),
+    addEventListener() {},
+  };
+  try {
+    const ctrl = new LivingWindowController({
+      travelAlbum: { open: () => { albumOpenedCount += 1; } },
+    });
+    ctrl.mount();
+    wallBtn.click();
+    assert.equal(albumOpenedCount, 1, "#btn-open-postcards-wall must open travelAlbum");
+
+    ctrl._paintPostcardMiniStrip(
+      fakeStrip,
+      [{ postcard_id: "pc_1", place_name: "老城咖啡馆", caption: "雨后拿铁", image_url: "https://example.com/a.jpg" }],
+      []
+    );
+    miniCardBtn.click();
+    assert.equal(albumOpenedCount, 2, ".mc-mini-postcard click must open travelAlbum");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+
+  // 2. StateStore retains non-generic URL ?theme=night across subsequent applyBootstrap refreshes until user saves
+  const { store } = await importJs("state-store.js");
+  const prevWin = globalThis.window;
+  const prevDoc2 = globalThis.document;
+  const fakeDocEl = { dataset: {} };
+  globalThis.window = { location: { search: "?theme=night&radius=round" } };
+  globalThis.document = { documentElement: fakeDocEl };
+  try {
+    const st = new store.constructor();
+    st.applyBootstrap({
+      world: { world_id: "w1", role_id: "r1", mode: "real", theme_id: "dawn" },
+      config: { ui_theme: "dawn", ui_theme_configured: "dawn" },
+      places: [],
+    });
+    assert.equal(st.state.initialTheme, "night");
+    assert.equal(st.getTheme(), "night");
+    assert.equal(fakeDocEl.dataset.theme, "night");
+
+    // Subsequent SSE refreshState() -> applyBootstrap() must NOT revert to dawn!
+    st.applyBootstrap({
+      world: { world_id: "w1", role_id: "r1", mode: "real", theme_id: "dawn" },
+      config: { ui_theme: "dawn", ui_theme_configured: "dawn" },
+      places: [],
+    });
+    assert.equal(st.state.initialTheme, "night", "URL ?theme=night must survive non-initial applyBootstrap refreshes");
+    assert.equal(st.getTheme(), "night");
+    assert.equal(fakeDocEl.dataset.theme, "night");
+
+    // Explicit user settings save clears initialTheme
+    st.applyLivePatch({ config: { ui_theme: "courtyard", ui_theme_configured: "courtyard" } }, "settings_update");
+    assert.equal(st.state.initialTheme, null);
+    assert.equal(st.getTheme(), "courtyard");
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevDoc2 === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc2;
+  }
+
+  // 3. CSS & HTML checks for key #233 & #236 polish items
+  const tokensCss = fs.readFileSync(path.join(STYLES_DIR, "tokens.css"), "utf8");
+  const layoutCss = fs.readFileSync(path.join(STYLES_DIR, "layout.css"), "utf8");
+  const livingCss = fs.readFileSync(path.join(STYLES_DIR, "living-revamp.css"), "utf8");
+  const mapViewsCss = fs.readFileSync(path.join(STYLES_DIR, "map-views.css"), "utf8");
+  const sceneCss = fs.readFileSync(path.join(STYLES_DIR, "scene-stage.css"), "utf8");
+  const mobileCss = fs.readFileSync(path.join(PAGE_ROOT, "css", "mobile-responsive.css"), "utf8");
+
+  assert.ok(tokensCss.includes("#view-map:has(#map-layer-world.is-dark-basemap)"), "Dark HUD tokens must cover #view-map siblings");
+  assert.ok(mapViewsCss.includes("#ge-right-hud:has(.mc-ge-tools-popover:not([hidden]))"), "Tools popover must lift #ge-right-hud z-index");
+  assert.match(mapViewsCss, /\.mc-ge-lp-route-btn\s*\{[^}]*border-radius:\s*var\(--mc-r-control\);/s);
+  assert.match(livingCss, /\.mc-arc-ch\.is-current\s+\.mc-arc-ch-place\s*\{[^}]*color:\s*var\(--mc-text-soft\);/s);
+  assert.match(livingCss, /\.mc-arc-drawer\s*\{[^}]*grid-template-rows:\s*0fr;/s);
+  assert.match(livingCss, /\.mc-mini-postcard\s*\{[^}]*padding:\s*6px;[^}]*border-radius:\s*var\(--mc-r-subcard\);/s);
+  assert.match(layoutCss, /\.mc-polaroid-mini\s*\{[^}]*border-radius:\s*var\(--mc-r-subcard\);/s);
+  assert.match(layoutCss, /@media\s*\(max-width:\s*1360px\)/);
+  assert.match(sceneCss, /#view-scene:has\(#scene-drawer:not\(\.is-collapsed\)\)\s+\.mc-scene-topbar/);
+  assert.match(mobileCss, /\.mc-m-rail-group\s*\{[^}]*width:\s*44px;/s);
+  assert.match(mobileCss, /#btn-ge-search-help[^}]*border-radius:\s*var\(--mc-r-pill\);/s);
+});

@@ -476,7 +476,14 @@ class MapCompanionApp {
       else if (store.state.mapSubView === "custom") this.ensureCustomCanvas().then((c) => c.render(store.state));
       else requestAnimationFrame(() => this.mapEngine?.resize?.());
     } else if (view === "scene") {
-      this.ensureVnStage().then((st) => { st.render(store.state); st.startWeatherLoop?.(); });
+      this.ensureVnStage().then((st) => {
+        st.render(store.state);
+        st.startWeatherLoop?.();
+        this.livingWindow?.render?.(store.state);
+        if (store.state.activeView === "scene") {
+          this.ui?._renderTopbar?.(store.state);
+        }
+      });
       this.ensureSceneGallery();
       this._refreshSceneSnapshot();
     } else if (view === "indoor") {

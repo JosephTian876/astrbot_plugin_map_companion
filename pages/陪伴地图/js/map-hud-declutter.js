@@ -157,11 +157,32 @@ export function mountCompactToolsMoreCluster(
   cluster.append(...primaryControls, btnMore);
   rightHud.appendChild(popover);
 
+  const syncToolsPopoverPosition = () => {
+    if (popover.hidden || !popover.style) return;
+    if (typeof document.querySelector !== "function" || typeof rightHud.getBoundingClientRect !== "function") return;
+    const fabEl = document.querySelector("#view-map .mc-map-fab-stack");
+    const fabStyle = fabEl && typeof window !== "undefined" && typeof window.getComputedStyle === "function"
+      ? window.getComputedStyle(fabEl)
+      : null;
+    const fabVisible = Boolean(fabEl && (!fabStyle || (fabStyle.display !== "none" && fabStyle.visibility !== "hidden")));
+    const fabRect = fabVisible && typeof fabEl.getBoundingClientRect === "function" ? fabEl.getBoundingClientRect() : null;
+    const hudRect = rightHud.getBoundingClientRect();
+    if (fabRect && fabRect.width > 0 && fabRect.height > 0 && hudRect && hudRect.width > 0) {
+      const clearRight = Math.max(98, Math.ceil(hudRect.right - fabRect.left + 12));
+      popover.style.right = `${clearRight}px`;
+      popover.style.bottom = "84px";
+    } else {
+      popover.style.right = "";
+      popover.style.bottom = "";
+    }
+  };
+
   const setOpen = (open) => {
     const next = Boolean(open);
     popover.hidden = !next;
     btnMore.setAttribute("aria-expanded", String(next));
     btnMore.classList.toggle("is-active", next);
+    if (next) syncToolsPopoverPosition();
   };
 
   on(btnMore, "click", (ev) => {
@@ -174,6 +195,9 @@ export function mountCompactToolsMoreCluster(
   on(document, "keydown", (ev) => {
     if (!isImeEventGuarded(ev) && ev.key === "Escape" && !popover.hidden) setOpen(false);
   });
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    on(window, "resize", syncToolsPopoverPosition, { passive: true });
+  }
 
   return { btnMore, popover, setOpen, close: () => setOpen(false) };
 }

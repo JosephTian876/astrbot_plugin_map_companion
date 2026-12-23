@@ -194,8 +194,15 @@ export class TopbarController {
       scene: document.getElementById("view-scene"),
       indoor: document.getElementById("view-indoor"),
     };
-    for (const [k, el] of Object.entries(viewMap)) {
-      el?.classList.toggle("is-active", k === state.activeView);
+    const scenePendingHydration = Boolean(
+      state.activeView === "scene" &&
+      viewMap.scene &&
+      (viewMap.scene.hasAttribute?.("data-lazy-view") || !viewMap.scene.children?.length)
+    );
+    if (!scenePendingHydration) {
+      for (const [k, el] of Object.entries(viewMap)) {
+        el?.classList.toggle("is-active", k === state.activeView);
+      }
     }
 
     // 移动端 Bottom Sheet 仅在地图视图展示

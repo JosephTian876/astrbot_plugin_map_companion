@@ -90,7 +90,7 @@ export class LivingWindowController {
       this.setToolsDrawerOpen(false);
     });
     document.getElementById("btn-open-postcards-wall")?.addEventListener("click", () => {
-      void this.app?.openTravelAlbum?.();
+      void this.app?.travelAlbum?.open?.();
     });
     document.getElementById("btn-sidebar-window-scene")?.addEventListener("click", () => {
       this.app?.switchView?.("scene");
@@ -138,6 +138,7 @@ export class LivingWindowController {
     const hosts = [
       document.getElementById("sidebar-window-strip"),
       document.getElementById("scene-window-micro-bar"),
+      document.getElementById("mobile-window-strip"),
     ].filter(Boolean);
     if (!hosts.length) return;
 
@@ -222,69 +223,79 @@ export class LivingWindowController {
 
   _renderStoryArcStrip(state, isGroup) {
     const arc = !isGroup && state.story_arc?.active ? state.story_arc : null;
-    const strip = document.getElementById("sidebar-story-arc-strip");
-    if (strip) {
+    const hosts = [
+      { el: document.getElementById("sidebar-story-arc-strip"), prefix: "" },
+      { el: document.getElementById("mobile-story-arc-strip"), prefix: "m-" },
+    ].filter((h) => Boolean(h.el));
+
+    for (const { el: strip, prefix } of hosts) {
       if (!arc) {
         strip.hidden = true;
-      } else {
-        strip.hidden = false;
-        const cur = arc.current_chapter || {};
-        const total = Number(arc.chapter_count || (arc.chapters || []).length || 1);
-        const curNum = Number(arc.current_chapter_index || 0) + 1;
-        const beatText = String(arc.display_beat || cur.beat_summary || "").trim();
-        const sig = `${arc.arc_id}|${arc.current_chapter_index}|${arc.updated_at || ""}|${beatText}|${this._arcPopoverOpen ? "1" : "0"}|${this._busyAction === "story_arc" ? "1" : "0"}`;
-        if (strip.dataset.arcSig !== sig) {
-          strip.dataset.arcSig = sig;
-          const isNight = Boolean(arc.is_night_whisper);
-          const busyArc = this._busyAction === "story_arc";
-          strip.innerHTML = `
-            <div class="mc-story-arc-card${this._arcPopoverOpen ? " is-open" : ""}">
-              <button type="button" class="mc-arc-pill" id="btn-toggle-arc-chapters" aria-expanded="${String(this._arcPopoverOpen)}" title="${esc(arc.title)} · ${esc(cur.title || "")}">
-                <span class="mc-arc-pill-badge">📖 第 ${curNum}/${total} 幕</span>
-                <span class="mc-arc-pill-title">${esc(arc.title)}</span>
-                <span class="mc-arc-pill-caret" aria-hidden="true">${this._arcPopoverOpen ? "▴" : "▾"}</span>
-              </button>
-              ${this._arcPopoverOpen ? `
-                <div class="mc-arc-drawer" role="region" aria-label="连载微剧情章节">
-                  <div class="mc-arc-cur-head">
-                    <span class="mc-arc-cur-title">${esc(cur.title || arc.title)}</span>
-                    ${isNight ? `<span class="mc-arc-cur-tag">🌙 夜语</span>` : (arc.theme_tag ? `<span class="mc-arc-cur-tag">${esc(arc.theme_tag)}</span>` : "")}
-                  </div>
-                  <p class="mc-arc-beat">${esc(beatText)}</p>
-                  <ol class="mc-arc-chapters">
-                    ${(arc.chapters || []).map((ch, idx) => {
-                      const isCur = idx === arc.current_chapter_index;
-                      const cls = isCur ? "is-current" : ch.completed ? "is-done" : "";
-                      const fullPlace = String(ch.place_name || "").trim();
-                      const shortPlace = formatCompactPlaceName(fullPlace);
-                      return `<li class="mc-arc-ch ${cls}">
-                        <div class="mc-arc-ch-row1">
-                          <span class="mc-arc-ch-day">Day ${Number(ch.day_index || idx + 1)}</span>
-                          <span class="mc-arc-ch-name">${esc(ch.title || "")}</span>
-                        </div>
-                        ${shortPlace ? `<div class="mc-arc-ch-place" title="${esc(fullPlace)}">📍 ${esc(shortPlace)}</div>` : ""}
-                      </li>`;
-                    }).join("")}
-                  </ol>
-                  <div class="mc-arc-foot">
-                    <button type="button" class="mc-btn mc-btn-xs mc-btn-ghost" id="btn-refresh-story-arc" ${busyArc ? "disabled" : ""} title="结合最新记忆与日程生成一段新的 4 天微故事">${busyArc ? "生成中…" : "✨ 换段新故事"}</button>
-                    <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet" id="btn-advance-story-arc" ${busyArc ? "disabled" : ""}>推进下一幕 ›</button>
-                  </div>
+        continue;
+      }
+      strip.hidden = false;
+      const cur = arc.current_chapter || {};
+      const total = Number(arc.chapter_count || (arc.chapters || []).length || 1);
+      const curNum = Number(arc.current_chapter_index || 0) + 1;
+      const beatText = String(arc.display_beat || cur.beat_summary || "").trim();
+      const dataSig = `${arc.arc_id}|${arc.current_chapter_index}|${arc.updated_at || ""}|${beatText}|${this._busyAction === "story_arc" ? "1" : "0"}`;
+      if (strip.dataset.arcSig !== dataSig) {
+        strip.dataset.arcSig = dataSig;
+        const isNight = Boolean(arc.is_night_whisper);
+        const busyArc = this._busyAction === "story_arc";
+        const isOpen = Boolean(this._arcPopoverOpen);
+        const toggleId = prefix ? `${prefix}btn-toggle-arc-chapters` : "btn-toggle-arc-chapters";
+        const refreshId = prefix ? `${prefix}btn-refresh-story-arc` : "btn-refresh-story-arc";
+        const advanceId = prefix ? `${prefix}btn-advance-story-arc` : "btn-advance-story-arc";
+        strip.innerHTML = `
+          <div class="mc-story-arc-card${isOpen ? " is-open" : ""}">
+            <button type="button" class="mc-arc-pill" id="${toggleId}" aria-expanded="${String(isOpen)}" title="${esc(arc.title)} · ${esc(cur.title || "")}">
+              <span class="mc-arc-pill-badge">📖 第 ${curNum}/${total} 幕</span>
+              <span class="mc-arc-pill-title">${esc(arc.title)}</span>
+              <span class="mc-arc-pill-caret" aria-hidden="true">▾</span>
+            </button>
+            <div class="mc-arc-drawer" role="region" aria-label="连载微剧情章节" aria-hidden="${String(!isOpen)}"${isOpen ? "" : " inert"}>
+              <div class="mc-arc-drawer-inner">
+                <div class="mc-arc-cur-head">
+                  <span class="mc-arc-cur-title">${esc(cur.title || arc.title)}</span>
+                  ${isNight ? `<span class="mc-arc-cur-tag">🌙 夜语</span>` : (arc.theme_tag ? `<span class="mc-arc-cur-tag">${esc(arc.theme_tag)}</span>` : "")}
                 </div>
-              ` : ""}
+                <p class="mc-arc-beat">${esc(beatText)}</p>
+                <ol class="mc-arc-chapters">
+                  ${(arc.chapters || []).map((ch, idx) => {
+                    const isCur = idx === arc.current_chapter_index;
+                    const cls = isCur ? "is-current" : ch.completed ? "is-done" : "";
+                    const fullPlace = String(ch.place_name || "").trim();
+                    const shortPlace = formatCompactPlaceName(fullPlace);
+                    return `<li class="mc-arc-ch ${cls}">
+                      <div class="mc-arc-ch-row1">
+                        <span class="mc-arc-ch-day">Day ${Number(ch.day_index || idx + 1)}</span>
+                        <span class="mc-arc-ch-name">${esc(ch.title || "")}</span>
+                      </div>
+                      ${shortPlace ? `<div class="mc-arc-ch-place" title="${esc(fullPlace)}">📍 ${esc(shortPlace)}</div>` : ""}
+                    </li>`;
+                  }).join("")}
+                </ol>
+                <div class="mc-arc-foot">
+                  <button type="button" class="mc-btn mc-btn-xs mc-btn-ghost" id="${refreshId}" ${busyArc ? "disabled" : ""} title="结合最新记忆与日程生成一段新的 4 天微故事">${busyArc ? "生成中…" : "✨ 换段新故事"}</button>
+                  <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet" id="${advanceId}" ${busyArc ? "disabled" : ""}>推进下一幕 ›</button>
+                </div>
+              </div>
             </div>
-          `;
-          strip.querySelector("#btn-toggle-arc-chapters")?.addEventListener("click", () => {
-            this._arcPopoverOpen = !this._arcPopoverOpen;
-            this._renderStoryArcStrip(store.state, false);
-          });
-          strip.querySelector("#btn-refresh-story-arc")?.addEventListener("click", () => {
-            void this.advanceStoryArc({ startNew: true });
-          });
-          strip.querySelector("#btn-advance-story-arc")?.addEventListener("click", () => {
-            void this.advanceStoryArc({ startNew: false });
-          });
-        }
+          </div>
+        `;
+        strip.querySelector(`#${toggleId}`)?.addEventListener("click", () => {
+          this._arcPopoverOpen = !this._arcPopoverOpen;
+          this._syncStoryArcOpenState();
+        });
+        strip.querySelector(`#${refreshId}`)?.addEventListener("click", () => {
+          void this.advanceStoryArc({ startNew: true });
+        });
+        strip.querySelector(`#${advanceId}`)?.addEventListener("click", () => {
+          void this.advanceStoryArc({ startNew: false });
+        });
+      } else {
+        this._syncStoryArcOpenState(strip);
       }
     }
 
@@ -295,6 +306,28 @@ export class LivingWindowController {
       } else {
         scenePill.hidden = false;
         scenePill.textContent = `📖 ${arc.title} · ${arc.badge_label || ""}`;
+      }
+    }
+  }
+
+  _syncStoryArcOpenState(targetStrip = null) {
+    if (typeof document === "undefined") return;
+    const isOpen = Boolean(this._arcPopoverOpen);
+    const strips = targetStrip
+      ? [targetStrip]
+      : [
+          document.getElementById("sidebar-story-arc-strip"),
+          document.getElementById("mobile-story-arc-strip"),
+        ].filter(Boolean);
+    for (const strip of strips) {
+      const card = strip.querySelector?.(".mc-story-arc-card");
+      const btn = strip.querySelector?.(".mc-arc-pill");
+      const drawer = strip.querySelector?.(".mc-arc-drawer");
+      card?.classList?.toggle("is-open", isOpen);
+      btn?.setAttribute?.("aria-expanded", String(isOpen));
+      if (drawer) {
+        drawer.setAttribute?.("aria-hidden", String(!isOpen));
+        drawer.inert = !isOpen;
       }
     }
   }
@@ -524,7 +557,7 @@ export class LivingWindowController {
         if (card._rawPin) {
           this.app?.ui?.openPhotoLightbox?.(card._rawPin);
         } else {
-          void this.app?.openTravelAlbum?.();
+          void this.app?.travelAlbum?.open?.();
         }
       });
     });

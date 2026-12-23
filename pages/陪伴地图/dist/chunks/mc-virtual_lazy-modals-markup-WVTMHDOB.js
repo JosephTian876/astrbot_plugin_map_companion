@@ -1,4 +1,4 @@
-import{a as l}from"./chunk-WDGJN5H5.js?v=1.2.0";var a={};l(a,{LAZY_MODAL_MARKUP:()=>n});var n=Object.freeze({"modal-world-apply-confirm":`    <div class="mc-modal-backdrop" id="modal-world-apply-confirm" role="dialog" aria-modal="true" aria-labelledby="ws-apply-confirm-title">
+import{a as l}from"./chunk-QI2GCUB2.js?v=1.2.0";var a={};l(a,{LAZY_MODAL_MARKUP:()=>n});var n=Object.freeze({"modal-world-apply-confirm":`    <div class="mc-modal-backdrop" id="modal-world-apply-confirm" role="dialog" aria-modal="true" aria-labelledby="ws-apply-confirm-title">
       <div class="mc-modal mc-modal-card">
         <div class="mc-modal-head mc-modal-header">
           <h2 id="ws-apply-confirm-title">\u{1F6E1}\uFE0F \u5E94\u7528\u4E16\u754C\u65B9\u6848 \xB7 \u5F71\u54CD\u786E\u8BA4</h2>
@@ -358,18 +358,18 @@ import{a as l}from"./chunk-WDGJN5H5.js?v=1.2.0";var a={};l(a,{LAZY_MODAL_MARKUP:
       </div>
     </div>`,"modal-travel-album":`    <div class="mc-modal-backdrop" id="modal-travel-album" role="dialog" aria-modal="true" aria-labelledby="travel-album-title">
       <div class="mc-modal mc-modal-card mc-modal-wide">
-        <div class="mc-modal-head mc-modal-header">
-          <div style="display:flex;align-items:center;gap:8px;">
+        <div class="mc-modal-head mc-modal-header mc-album-modal-head">
+          <div class="mc-album-head-title-row">
             <h2 id="travel-album-title">\u{1F4EE} \u65C5\u9014\u624B\u8D26\u4E0E\u590D\u53E4\u660E\u4FE1\u7247</h2>
             <span class="mc-badge mc-badge-accent" id="album-count-badge">0 \u5E27\u624B\u8D26</span>
           </div>
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <div class="mc-album-head-actions">
             <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-album-replay" title="\u5728 3D \u5730\u7403\u4E0A\u6CBF\u65C5\u9014\u8DB3\u8FF9\u4E0E\u660E\u4FE1\u7247\u5E73\u6ED1\u98DE\u8D8A\u91CD\u6E29">\u25B6 \u91CD\u6E29\u65C5\u9014</button>
             <button type="button" class="mc-btn mc-btn-sm" id="btn-album-export-gpx" title="\u5BFC\u51FA\u6807\u51C6 GPX 1.1 \u8F68\u8FF9\u6587\u4EF6">\u2B07 GPX</button>
             <button type="button" class="mc-btn mc-btn-sm" id="btn-album-export-geojson" title="\u5BFC\u51FA RFC 7946 GeoJSON \u8DEF\u7EBF\u4E0E\u8DB3\u8FF9\u70B9">\u2B07 GeoJSON</button>
             <button type="button" class="mc-btn mc-btn-sm" id="btn-album-refresh">\u{1F504} \u5237\u65B0</button>
-            <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" data-close-modal="modal-travel-album" aria-label="\u5173\u95ED\u65C5\u9014\u624B\u8D26">\u2715</button>
           </div>
+          <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm mc-album-head-close" data-close-modal="modal-travel-album" aria-label="\u5173\u95ED\u65C5\u9014\u624B\u8D26">\u2715</button>
         </div>
         <div class="mc-modal-body">
           <div class="mc-album-chips" id="album-city-filters" role="tablist" aria-label="\u6309\u57CE\u5E02\u7B5B\u9009\u624B\u8D26"></div>
@@ -400,4 +400,4 @@ import{a as l}from"./chunk-WDGJN5H5.js?v=1.2.0";var a={};l(a,{LAZY_MODAL_MARKUP:
           <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-skill-open-workshop">\u{1F6E0}\uFE0F \u6253\u5F00\u4E16\u754C\u5DE5\u574A</button>
         </div>
       </div>
-    </div>`});var s={"lazy-modals-markup.js":a};function d(t){return s[t]}export{s as MODULES,d as getModule};
+    </div>`});var s={"lazy-modals-markup.js":a};function e(t){return s[t]}export{s as MODULES,e as getModule};
