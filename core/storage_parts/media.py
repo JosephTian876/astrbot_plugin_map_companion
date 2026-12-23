@@ -172,6 +172,51 @@ class MediaStorageMixin:
                 }
         return None
 
+    def resolve_legacy_scene_art_for_media(
+        self,
+        key: str,
+        *,
+        role_id: str = "",
+        world_id: str = "",
+        public: bool = False,
+    ) -> dict[str, str] | None:
+        """Find an authorized legacy ``travel_album`` scene art row not yet indexed in ``private_media_files``."""
+        if public:
+            return None
+        clean_key = str(key or "").strip()
+        if not _SAFE_MEDIA_KEY_RE.fullmatch(clean_key):
+            return None
+        escaped = clean_key.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        clauses = ["(art_key=? OR cache_key=? OR image_url LIKE ? ESCAPE '!')"]
+        params: list[Any] = [clean_key, clean_key, f"%api/scene/art/{escaped}%"]
+        if role_id:
+            clauses.append("role_id=?")
+            params.append(role_id)
+        if world_id:
+            clauses.append("world_id=?")
+            params.append(world_id)
+        sql = (
+            "SELECT owner_key, role_id, world_id, art_key, cache_key, image_url "
+            f"FROM travel_album WHERE {' AND '.join(clauses)} ORDER BY created_at DESC, rowid DESC"
+        )
+        with self._lock:
+            if self.media_file("scene", clean_key) is not None:
+                return None
+            rows = self._conn.execute(sql, params).fetchall()
+            for row in rows:
+                world = self.get_world(row["world_id"])
+                if not world or world.role_id != row["role_id"]:
+                    continue
+                owner = self.private_owner(row["role_id"])
+                if not owner or row["owner_key"] != owner:
+                    continue
+                return {
+                    "owner_key": str(row["owner_key"]),
+                    "role_id": str(row["role_id"]),
+                    "world_id": str(row["world_id"]),
+                }
+        return None
+
     def backfill_legacy_media_file(
         self,
         kind: str,

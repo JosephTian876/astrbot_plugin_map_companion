@@ -124,7 +124,7 @@ class TestM1ToM7AndCreativeUpgradesUnit(unittest.TestCase):
             conn.execute(
                 """INSERT INTO travel_album(owner_key, entry_id, world_id, place_id, place_name, city, room_name,
                 image_url, cache_key, art_key, caption, weather_label, mood_label, mood_summary, created_at, role_id, legacy_commute, capture_json)
-                VALUES ('', 'alb_leg_1', ?, ?, ?, ?, '', './api/scene/art/a1', 'a1', 'a1', '旧手账', '晴 18°C', '平静', '', ?, '', 0, '{}')""",
+                VALUES ('', 'alb_leg_1', ?, ?, ?, ?, '', './api/scene/art/art_leg1', 'art_leg1', 'art_leg1', '旧手账', '晴 18°C', '平静', '', ?, '', 0, '{}')""",
                 (world.world_id, place.place_id, place.name, place.city, now),
             )
             conn.execute(
@@ -159,6 +159,23 @@ class TestM1ToM7AndCreativeUpgradesUnit(unittest.TestCase):
         claimed2 = self.svc.claim_legacy_footprints(role_id=rid, world_id=world.world_id, scope="private")
         self.assertEqual(claimed2["claimed_total"], 0)
         self.assertTrue(claimed2["already_claimed"])
+
+        # Claimed legacy travel_album scene art file self-heals private_media_files for verified owner only
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00\x00\x02\x00\x01"
+            b"\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        scene_dir = self.data_dir / "scene_art"
+        scene_dir.mkdir(parents=True, exist_ok=True)
+        (scene_dir / "art_leg1.png").write_bytes(png_bytes)
+        art_bridge = SceneArtBridge(self.svc)
+        self.assertIsNone(art_bridge.get_scene_art_bytes("art_leg1", role_id=rid, world_id=world.world_id, public=True))
+        loaded = art_bridge.get_scene_art_bytes("art_leg1", role_id=rid, world_id=world.world_id, public=False)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(loaded[0], png_bytes)
+        self.assertIsNotNone(self.svc.storage.media_file("scene", "art_leg1"))
 
     def test_m7_orphan_presence_cleanup_and_physical_timezone_separation(self) -> None:
         """M7: Retire orphan 'companion' presence row and separate city physical timezone from display mode."""

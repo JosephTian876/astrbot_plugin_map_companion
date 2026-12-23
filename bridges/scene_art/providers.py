@@ -224,6 +224,46 @@ class SceneArtProvidersMixin:
             "photo", key, role_id=role_id, world_id=world_id, public=public,
         )
 
+    def _heal_legacy_scene_art_media(
+        self,
+        base_dir: Path,
+        key: str,
+        *,
+        role_id: str = "",
+        world_id: str = "",
+        public: bool = False,
+    ) -> str | None:
+        """Idempotently self-heal ``private_media_files`` for an authorized legacy ``travel_album`` scene art file."""
+        legacy = self.service.storage.resolve_legacy_scene_art_for_media(
+            key, role_id=role_id, world_id=world_id, public=public,
+        )
+        if not legacy:
+            return None
+        found = self._find_image_by_key(base_dir, key)
+        if found is None:
+            return None
+        path, _ = found
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return None
+        if not raw or len(raw) > MAX_PHOTO_UPLOAD_BYTES:
+            return None
+        if detect_avatar_image_format(raw) is None:
+            return None
+        digest = hashlib.sha256(raw).hexdigest()
+        self.service.storage.backfill_legacy_media_file(
+            "scene",
+            key,
+            owner_key=legacy["owner_key"],
+            role_id=legacy["role_id"],
+            world_id=legacy["world_id"],
+            digest=digest,
+        )
+        return self.service.storage.authorize_media_file(
+            "scene", key, role_id=role_id, world_id=world_id, public=public,
+        )
+
     def _heal_legacy_map_art_media(
         self,
         base_dir: Path,
@@ -326,6 +366,10 @@ class SceneArtProvidersMixin:
             )
             if not expected and kind == "photo":
                 expected = self._heal_legacy_photo_media(
+                    base_dir, key, role_id=role_id, world_id=world_id, public=public,
+                )
+            elif not expected and kind == "scene":
+                expected = self._heal_legacy_scene_art_media(
                     base_dir, key, role_id=role_id, world_id=world_id, public=public,
                 )
             elif not expected and kind in ("map_art", "map_art_history"):
