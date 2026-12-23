@@ -11,7 +11,7 @@
  *   M5 自动绘景透明状态条（「上次绘景时间 / 跳过原因」）
  */
 
-import { apiClient } from "./api-client.js";
+import { apiClient, resolveAppRelativeUrl } from "./api-client.js";
 import { store } from "./state-store.js";
 
 function esc(str) {
@@ -50,8 +50,9 @@ function resolvePostcardThumb(card) {
     const direct = String(apiClient.directLoopbackBase || "").trim().replace(/\/+$/, "");
     return direct ? `${direct}/${raw.replace(/^\.?\//, "")}` : "";
   }
-  return raw.startsWith("./") || raw.startsWith("/") || raw.startsWith("http")
-    ? apiClient.resolveAssetUrl(raw)
+  if (/^https?:\/\//i.test(raw)) return raw;
+  return raw.startsWith("./") || raw.startsWith("/")
+    ? resolveAppRelativeUrl(raw)
     : "";
 }
 

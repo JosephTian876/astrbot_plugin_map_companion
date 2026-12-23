@@ -1,4 +1,4 @@
-import{a as s}from"./chunk-SKK7BFSA.js?v=1.2.0";var t={};s(t,{LAZY_VIEW_MARKUP:()=>a});var a=Object.freeze({custom:`            <div class="mc-custom-world-wrap" id="custom-world-root">
+import{a as s}from"./chunk-2CF2SZDD.js?v=1.2.0";var t={};s(t,{LAZY_VIEW_MARKUP:()=>a});var a=Object.freeze({custom:`            <div class="mc-custom-world-wrap" id="custom-world-root">
               <div class="mc-vector-backdrop-bar" id="vector-backdrop-bar">
                 <div class="mc-backdrop-toolbar" role="toolbar" aria-label="\u624B\u7ED8\u5730\u56FE\u5E95\u56FE\u6A21\u5F0F">
                   <div class="mc-backdrop-seg" role="tablist" aria-label="\u77E2\u91CF\u56FE\u5E95\u56FE\u5207\u6362">

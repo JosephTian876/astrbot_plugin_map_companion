@@ -98,3 +98,63 @@ test("New revamp assets pass strict red-line hygiene: 0 #hex, 0 raw px border-ra
   const impCount = (appCss.match(/!important/g) || []).length;
   assert.ok(impCount <= 48, `dist/app.css !important count ${impCount} exceeds 48`);
 });
+
+test("Every apiClient.* call across pages/陪伴地图/js/*.js resolves to a defined method/getter & postcard strip renders without error", async () => {
+  const apiSrc = fs.readFileSync(path.join(JS_DIR, "api-client.js"), "utf8");
+  const defined = new Set();
+  for (const m of apiSrc.matchAll(/^\s*(?:async\s+)?(?:get\s+|set\s+)?([A-Za-z0-9_]+)\s*\(/gm)) defined.add(m[1]);
+  for (const m of apiSrc.matchAll(/this\.([A-Za-z0-9_]+)\s*=/g)) defined.add(m[1]);
+
+  const missing = [];
+  for (const file of fs.readdirSync(JS_DIR).filter((f) => f.endsWith(".js"))) {
+    const src = fs.readFileSync(path.join(JS_DIR, file), "utf8");
+    const lines = src.split(/\r?\n/);
+    lines.forEach((line, idx) => {
+      for (const m of line.matchAll(/\bapiClient\.([A-Za-z0-9_]+)/g)) {
+        if (!defined.has(m[1])) missing.push(`${file}:${idx + 1} apiClient.${m[1]}`);
+      }
+    });
+  }
+  assert.deepEqual(missing, [], `Undefined apiClient members referenced: ${missing.join(", ")}`);
+
+  const { LivingWindowController } = await import("../pages/陪伴地图/js/living-window-panel.js");
+  const ctrl = new LivingWindowController({});
+  const hostEl = {
+    hidden: true,
+    innerHTML: "",
+    querySelectorAll() {
+      return [];
+    },
+  };
+  ctrl._paintPostcardMiniStrip(
+    hostEl,
+    [
+      {
+        postcard_id: "album:alb_1",
+        place_name: "维也纳公寓",
+        caption: "维也纳公寓 · 雾 2°C",
+        image_url: "./api/scene/art/art_1?v=abc",
+        postmark_date: "2026-12-16",
+      },
+      {
+        postcard_id: "pin:pin_2",
+        place_name: "金色大厅",
+        caption: "排练后",
+        image_url: "/api/photos/image/ph_2?v=def",
+        postmark_date: "2026-12-15",
+      },
+      {
+        postcard_id: "ext:3",
+        place_name: "外部图",
+        caption: "外链",
+        image_url: "https://example.invalid/postcard.jpg",
+        postmark_date: "2026-12-14",
+      },
+    ],
+    []
+  );
+  assert.equal(hostEl.hidden, false);
+  assert.ok(hostEl.innerHTML.includes("./api/scene/art/art_1?v=abc"), "Relative ./api postcard URL must render");
+  assert.ok(hostEl.innerHTML.includes("./api/photos/image/ph_2?v=def"), "Root-relative /api postcard URL must render");
+  assert.ok(hostEl.innerHTML.includes("https://example.invalid/postcard.jpg"), "Absolute https postcard URL must pass through unchanged");
+});

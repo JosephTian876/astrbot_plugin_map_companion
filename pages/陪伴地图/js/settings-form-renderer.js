@@ -53,8 +53,8 @@ export function renderSettingsFormValues(ui, state, { forceForm = false } = {}) 
   const brandCustom = Boolean(state.brand_icon?.custom);
   const brandSrc =
     String(state.resolvedBrandIconSrc || "").trim() ||
-    (brandCustom && typeof apiClient?.brandIconUrl === "function"
-      ? apiClient.brandIconUrl(state.brand_icon?.version)
+    (brandCustom && typeof apiClient?.getBrandIconImageUrl === "function"
+      ? apiClient.getBrandIconImageUrl(state.brand_icon?.version) || "./assets/plugin-icon.png"
       : "./assets/plugin-icon.png");
   ui._syncBrandIconDom?.(brandSrc);
   const brandBadge = document.getElementById("settings-brand-icon-badge");

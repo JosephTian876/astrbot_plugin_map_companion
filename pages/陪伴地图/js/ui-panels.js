@@ -7,7 +7,7 @@ import { closeQuickChat, toggleQuickChat } from "./quick-chat-slot.js";
 import { mergeMemories } from "./memory-records.js";
 import { resolveUserFocusLatLng, safeStorageRemove, store } from "./state-store.js";
 import { resolveTransitModeMeta } from "./transit-progress.js";
-import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
+import { apiClient, resolveAppRelativeUrl, resolveSafeAvatarSrc } from "./api-client.js";
 import { estimateGeodesicDestinationLite, formatJourneyProgress, formatRouteDurationZh, isPlaceUndiscovered, journeySignature, renderJourneyStatusAndQueue, stopSelection } from "./journey-planner.js";
 import { syncBrandIconDom, TopbarController } from "./topbar-controller.js";
 import { applySidebarDualTab, formatUnifiedTemp } from "./linkage-core.js";
@@ -19,7 +19,8 @@ function quickPhotoSrc(pin) {
   if (typeof pin.data_url === "string" && pin.data_url.startsWith("data:image/")) return pin.data_url;
   const raw = String(pin.thumb_ref || "").trim();
   if (!raw || raw.startsWith("companion_media:") || apiClient.isDashboardHost) return "";
-  return raw.startsWith("./") || raw.startsWith("/") || raw.startsWith("http") ? apiClient.resolveAssetUrl(raw) : "";
+  if (/^https?:\/\//i.test(raw)) return raw;
+  return raw.startsWith("./") || raw.startsWith("/") ? resolveAppRelativeUrl(raw) : "";
 }
 
 const REALISM_COPY = {
