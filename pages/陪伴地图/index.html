@@ -50,7 +50,7 @@
   <link rel="stylesheet" href="./vendor/maplibre-gl.css" />
   <link rel="stylesheet" href="./dist/app.css?v=1.2.0" />
   <link rel="modulepreload" href="./dist/boot.js?v=1.2.0" />
-  <link rel="modulepreload" href="./dist/chunks/chunk-HPMM3QYD.js?v=1.2.0" />
+  <link rel="modulepreload" href="./dist/chunks/chunk-SKK7BFSA.js?v=1.2.0" />
 </head>
 <body>
   <div class="mc-app" id="mc-app">
@@ -159,9 +159,10 @@
 
   <button type="button" id="mc-sync-note" class="mc-btn mc-sync-note" hidden aria-live="polite"></button>
   <div class="mc-workspace">
-   <aside class="mc-sidebar" id="desktop-sidebar" aria-label="角色状态与足迹侧栏">
+   <aside class="mc-sidebar" id="desktop-sidebar" aria-label="角色状态与双城足迹侧栏">
     <div class="mc-sidebar-scroll">
-    <section class="mc-card" id="sidebar-role-card" aria-label="角色实时位置">
+    <!-- 核心暖卡 1：此刻的她（含氛围小窗微互动 & 连载微剧情弧） -->
+    <section class="mc-card" id="sidebar-role-card" aria-label="此刻的她">
     <div class="mc-role-hero">
     <button type="button" class="mc-role-avatar is-editable" id="sidebar-role-avatar" title="点击自定义或自动同步伙伴头像" aria-label="设置伙伴头像">
     <span class="mc-role-avatar-face" id="sidebar-role-avatar-face">伴</span>
@@ -195,6 +196,7 @@
     </div>
     <p class="mc-role-quote" id="sidebar-status-quote">正在连接世界伴侣状态…</p>
 
+    <div class="mc-story-arc-strip" id="sidebar-story-arc-strip" hidden></div>
     <div class="mc-active-schedule-banner" id="sidebar-active-schedule-banner" hidden></div>
 
     <div class="mc-transit-box" id="sidebar-transit-box" hidden>
@@ -212,13 +214,48 @@
     <div id="sidebar-arrival-prompt" hidden></div>
     <div id="sidebar-queued-next-card" hidden></div>
 
+    <div class="mc-window-strip" id="sidebar-window-strip" hidden aria-label="推窗见她氛围微互动"></div>
+
     <div class="mc-action-row">
     <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-sidebar-join">🚶 过去陪伴</button>
     <button type="button" class="mc-btn mc-btn-sm" id="btn-sidebar-observe">👀 悄悄看</button>
     <button type="button" class="mc-btn mc-btn-quiet mc-btn-sm" id="btn-sidebar-indoor" hidden>🏠 进入空间</button>
+    <button type="button" class="mc-btn mc-btn-quiet mc-btn-sm" id="btn-toggle-tools-drawer" aria-expanded="false" aria-controls="sidebar-tools-drawer" title="展开行程、路线、通勤拟真度与记忆胶囊工具抽屉">🧭 行程与工具</button>
     </div>
     </section>
 
+    <!-- 核心暖卡 2：双城足迹（融合双城奇遇、步数迷雾、旧照认领、拍立得明信片与三日轨迹） -->
+    <section class="mc-card mc-footprints-card" id="sidebar-footprints-card" aria-label="双城足迹">
+    <div class="mc-card-head">
+    <h2 class="mc-card-title">✨ 双城足迹</h2>
+    <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet" id="btn-open-postcards-wall" title="打开有声明信片墙与旅途手账">📮 明信片墙</button>
+    </div>
+    <div class="mc-resonance-chip" id="sidebar-resonance-chip" hidden role="status"></div>
+    <div class="mc-dual-city-embedded" id="sidebar-dual-city-resonance" aria-label="双城天气与作息同频" hidden></div>
+    <div class="mc-step-fog-strip" id="sidebar-step-fog-strip" hidden aria-label="同行步数点亮迷雾"></div>
+    <div class="mc-legacy-claim-banner" id="sidebar-legacy-claim-banner" hidden role="region" aria-label="认领历史地图足迹"></div>
+    <div class="mc-postcard-mini-strip" id="sidebar-postcard-strip" hidden aria-label="近期明信片"></div>
+    <div class="mc-footprints-timeline-head">
+    <span class="mc-footprints-subhead">🕰️ 轨迹时间线</span>
+    <div class="mc-day-tabs" role="tablist" aria-label="时间线日期">
+    <button type="button" class="mc-day-tab" data-day="-1">昨</button>
+    <button type="button" class="mc-day-tab is-active" data-day="0">今</button>
+    <button type="button" class="mc-day-tab" data-day="1">明</button>
+    </div>
+    </div>
+    <div class="mc-timeline-list" id="sidebar-timeline-list"></div>
+    </section>
+    </div>
+   </aside>
+
+   <!-- 减法美学：高级行程、路线、定位、拟真度、照片钉与记忆胶囊统一收纳进滑出抽屉 -->
+   <div class="mc-tools-drawer-backdrop" id="sidebar-tools-backdrop"></div>
+   <aside class="mc-tools-drawer" id="sidebar-tools-drawer" inert aria-hidden="true" aria-label="行程、路线与地点工具抽屉">
+    <div class="mc-tools-drawer-head">
+    <h2 class="mc-card-title">🧭 行程、路线与地点工具</h2>
+    <button type="button" class="mc-btn mc-btn-ghost mc-btn-sm" id="btn-close-tools-drawer" aria-label="关闭工具抽屉">✕ 收起</button>
+    </div>
+    <div class="mc-tools-drawer-body">
     <section class="mc-card mc-user-live-card" id="sidebar-user-live-card" aria-label="你的实时手机同步" hidden>
     <div class="mc-card-head">
     <h2 class="mc-card-title">📱 我的实时坐标</h2>
@@ -231,8 +268,6 @@
     <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet" id="btn-user-returned-home">🏠 我已回到常驻地</button>
     </div>
     </section>
-
-    <section class="mc-card mc-dual-city-card" id="sidebar-dual-city-resonance" aria-label="双城天气与作息同频" hidden></section>
 
     <section class="mc-card mc-schedule-route-card" id="sidebar-schedule-route-card" aria-label="今日行程与出行路线">
     <div class="mc-card-head mc-dual-tab-head">
@@ -256,18 +291,6 @@
     <button type="button" class="mc-realism-btn" data-realism="3">硬核档</button>
     </div>
     <p class="mc-realism-desc" id="sidebar-realism-desc">1 · 意境轻享档：保留实时通勤动画与临场感，绝不硬锁聊天。</p>
-    </section>
-
-    <section class="mc-card" aria-label="三日轨迹时间线">
-    <div class="mc-card-head">
-    <h2 class="mc-card-title">🕰️ 轨迹时间线</h2>
-    <div class="mc-day-tabs" role="tablist" aria-label="时间线日期">
-    <button type="button" class="mc-day-tab" data-day="-1">昨</button>
-    <button type="button" class="mc-day-tab is-active" data-day="0">今</button>
-    <button type="button" class="mc-day-tab" data-day="1">明</button>
-    </div>
-    </div>
-    <div class="mc-timeline-list" id="sidebar-timeline-list"></div>
     </section>
 
     <section class="mc-card" aria-label="地点照片钉">

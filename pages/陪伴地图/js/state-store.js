@@ -249,6 +249,7 @@ class StateStore {
         scene_auto_generate: false,
         scene_auto_generate_cooldown_minutes: 30,
         scene_auto_generate_daily_limit: 8,
+        scene_auto_decision_gate: "auto_jev",
         auto_generate_scene_art: false,
         default_map_style: "3d_buildings",
         map_layer_mode: "vector3d",
@@ -334,6 +335,11 @@ class StateStore {
       connected_role_profile: null,
       private_chat_binding: null,
       tunnel: null,
+      story_arc: null,
+      dual_city_resonance: null,
+      step_fog: null,
+      unclaimed_legacy_footprints: null,
+      scene_auto_art_status: null,
 
       // 混合底图与锚点校准状态
       resolvedIndoorBackdropSrc: "",
@@ -808,6 +814,11 @@ class StateStore {
         daily_outfit: data.daily_outfit ?? scene_snapshot?.daily_outfit ?? prior.daily_outfit ?? null,
         body_clock: data.body_clock ?? scene_snapshot?.body_clock ?? prior.body_clock ?? null,
         cottage_room_sync: data.cottage_room_sync ?? scene_snapshot?.cottage_room_sync ?? prior.cottage_room_sync ?? null,
+        story_arc: isGroup ? null : ("story_arc" in data ? data.story_arc : prior.story_arc ?? null),
+        dual_city_resonance: isGroup ? null : ("dual_city_resonance" in data ? data.dual_city_resonance : prior.dual_city_resonance ?? null),
+        step_fog: isGroup ? null : ("step_fog" in data ? data.step_fog : prior.step_fog ?? null),
+        unclaimed_legacy_footprints: isGroup ? null : ("unclaimed_legacy_footprints" in data ? data.unclaimed_legacy_footprints : prior.unclaimed_legacy_footprints ?? null),
+        scene_auto_art_status: isGroup ? null : ("scene_auto_art_status" in data ? data.scene_auto_art_status : prior.scene_auto_art_status ?? null),
         last_dream: isGroup ? null : (data.last_dream ?? scene_snapshot?.last_dream ?? prior.last_dream ?? null),
         spatial_activity: isGroup ? null : ("spatial_activity" in data ? data.spatial_activity : scene_snapshot?.spatial_activity ?? null),
         reality_care: isGroup ? null : (data.reality_care ?? scene_snapshot?.reality_care ?? prior.reality_care ?? null),
@@ -956,6 +967,17 @@ class StateStore {
     if (isGroup) {
       patch.user_live_context = null;
       patch.user_home = null;
+      patch.story_arc = null;
+      patch.dual_city_resonance = null;
+      patch.step_fog = null;
+      patch.unclaimed_legacy_footprints = null;
+      patch.scene_auto_art_status = null;
+    } else {
+      if ("story_arc" in data) patch.story_arc = data.story_arc;
+      if ("dual_city_resonance" in data) patch.dual_city_resonance = data.dual_city_resonance;
+      if ("step_fog" in data) patch.step_fog = data.step_fog;
+      if ("unclaimed_legacy_footprints" in data) patch.unclaimed_legacy_footprints = data.unclaimed_legacy_footprints;
+      if ("scene_auto_art_status" in data) patch.scene_auto_art_status = data.scene_auto_art_status;
     }
     if (Array.isArray(data.wishlist)) {
       patch.wishlist = isGroup ? [] : data.wishlist;

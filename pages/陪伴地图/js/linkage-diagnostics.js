@@ -348,6 +348,7 @@ export function resolveLinkageDiagnostics(state = {}) {
     weatherMeta,
     items,
     extendedItems,
+    hostCapabilityGaps: Array.isArray(diag?.host_capability_gaps) ? diag.host_capability_gaps : [],
     missingStandardCount: missingStandardItems.length,
     missingAutonomousCount: missingAutonomousItems.length,
     grantedItemsCount: items.filter((i) => i.ok).length,

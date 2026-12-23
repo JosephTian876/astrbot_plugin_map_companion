@@ -1325,39 +1325,6 @@
   cursor: grabbing;
 }
 
-/* 全球中文大洋与国家双语地标（z < 6.8 清晰悬浮，零遮挡） */
-.mc-zh-globe-label {
-  pointer-events: none;
-  user-select: none;
-  white-space: nowrap;
-  font-family: var(--mc-font-sans);
-  transition: opacity 260ms ease;
-}
-
-.mc-zh-globe-label.is-ocean {
-  font-size: 11.5px;
-  font-style: italic;
-  font-weight: 500;
-  letter-spacing: 0.24em;
-  color: rgba(164, 212, 255, 0.86);
-  text-shadow: 0 1px 6px rgba(2, 10, 28, 0.92), 0 0 12px rgba(48, 128, 224, 0.35);
-}
-
-.mc-zh-globe-label.is-country {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  color: rgba(255, 253, 245, 0.92);
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.92), 0 0 2px rgba(0, 0, 0, 0.95);
-}
-
-.mc-zh-globe-label.is-city {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--mc-hud-warm);
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
-}
-
 /* ---------- 拖拽/缩放期间暂停非必要动画、过渡与毛玻璃重算（收窄至 #map-layer-world.is-interacting 零全页样式重算） ---------- */
 #map-layer-world.is-interacting .mc-role-pin-avatar::after,
 #map-layer-world.is-interacting .mc-ml-user-marker::after,
@@ -3047,20 +3014,6 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   box-shadow: var(--mc-shadow-sm);
 }
 
-/* 经纬网格标注：无底盒纯双色描边字（主渲染已迁移至 WebGL Symbol 图层） */
-.mc-ge-grat-label {
-  pointer-events: none;
-  user-select: none;
-  padding: 0;
-  background: transparent;
-  border: 0;
-  color: var(--mc-hud-text-muted);
-  font-size: 10.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  text-shadow: var(--mc-hud-text-shadow);
-}
-
 /* 测距横幅（含迷你 SVG 海拔剖面）+ 光标附着暖金浮标 */
 .mc-ge-measure-banner {
   flex-direction: column;
@@ -4049,16 +4002,6 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   font-family: var(--mc-font-mono);
   font-size: 11px;
 }
-.mc-gps-help-steps {
-  margin: 0;
-  padding-left: 18px;
-  font-size: 12px;
-  line-height: 1.55;
-  color: var(--mc-text);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
 .mc-gps-help-actions,
 .mc-gps-pop-actions,
 .mc-cjp-actions,
@@ -4067,17 +4010,6 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-.mc-cottage-jump-url {
-  display: block;
-  padding: 7px 9px;
-  border-radius: var(--mc-r-control);
-  background: var(--mc-surface-sunken);
-  border: 1px solid var(--mc-line);
-  color: var(--mc-text-strong);
-  font-family: var(--mc-font-mono);
-  font-size: 11px;
-  word-break: break-all;
 }
 
 /* 按需导航与路线预览轻玻璃 ETA 胶囊（严格位于右下角遥测条与控件簇上方 13px，零重叠零遮挡版权条） */
@@ -4131,19 +4063,6 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 :root.mc-mobile-ui .mc-nav-eta-pill,
 :root[data-embed="android"] .mc-nav-eta-pill {
   display: none;
-}
-
-/* Item #1: 在途明信片徽章 */
-.mc-album-commute-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border-radius: var(--mc-r-pill);
-  background: var(--mc-accent-quiet);
-  color: var(--mc-accent-ink);
-  font-size: 11px;
-  font-weight: 600;
-  margin-right: 5px;
 }
 
 /* Item #11: 搜索栏 ? 使用说明按钮 + 新手友好使用说明弹窗 */

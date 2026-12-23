@@ -28,6 +28,7 @@ const keys = {
   "auto-scene-art": "scene_auto_generate",
   "scene-auto-cooldown": "scene_auto_generate_cooldown_minutes",
   "scene-auto-daily-limit": "scene_auto_generate_daily_limit",
+  "scene-auto-decision-gate": "scene_auto_decision_gate",
   "auto-photo-on-arrival": "auto_photo_on_arrival",
   "autonomous-photo-share-mode": "autonomous_photo_share_mode",
   "autonomous-photo-daily-limit": "autonomous_photo_daily_limit",

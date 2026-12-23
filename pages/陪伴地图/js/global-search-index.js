@@ -326,6 +326,13 @@ export const SETTINGS_SEARCH_REGISTRY = Object.freeze([
     keywords: ["每日自动绘景上限", "每日上限", "绘景上限", "次数上限", "scene_auto_generate_daily_limit", "daily_limit"],
   },
   {
+    id: "setting:scene_auto_decision_gate",
+    targetId: "settings-scene-auto-decision-gate",
+    title: "自动绘景防重复省流开关",
+    subtitle: "自动过滤微小变化节省生图额度（与陪伴小屋 Laya 控制中心互通）",
+    keywords: ["绘景前置判定", "省流过滤", "视觉变化门控", "绘景防抖", "Laya", "scene_auto_decision_gate", "autonomy.scene_auto_decision_gate"],
+  },
+  {
     id: "setting:auto_photo_on_arrival",
     targetId: "settings-auto-photo-on-arrival",
     title: "到达地点自动留影",

@@ -48,7 +48,10 @@ export class UiPanels {
   setSidebarTab(tab, { isManual = false, scroll = false } = {}) {
     if (isManual) this._sidebarTabManual = true;
     this._sidebarTab = applySidebarDualTab(tab, { isGroup: this.state?.scope === "group" });
-    if (scroll) document.getElementById("sidebar-schedule-route-card")?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    if (scroll) {
+      this._photoPinAppRef?.livingWindow?.setToolsDrawerOpen?.(true);
+      document.getElementById("sidebar-schedule-route-card")?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    }
     return this._sidebarTab;
   }
   syncActiveSchedule(state = this.state, legs = this._itineraryLegs) {

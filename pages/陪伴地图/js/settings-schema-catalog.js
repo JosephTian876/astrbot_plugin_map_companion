@@ -50,6 +50,7 @@ export const LOCAL_REGISTRY_SCHEMA_KEYS = Object.freeze({
   "setting:auto_scene_art": "autonomy.scene_auto_generate",
   "setting:scene_auto_cooldown": "autonomy.scene_auto_generate_cooldown_minutes",
   "setting:scene_auto_daily_limit": "autonomy.scene_auto_generate_daily_limit",
+  "setting:scene_auto_decision_gate": "autonomy.scene_auto_decision_gate",
   "setting:auto_photo_on_arrival": "autonomy.auto_photo_on_arrival",
   "setting:autonomous_photo_share_mode": "autonomy.autonomous_photo_share_mode",
   "setting:autonomous_photo_daily_limit": "autonomy.autonomous_photo_daily_limit",
@@ -258,15 +259,6 @@ export const HOST_SCHEMA_SETTINGS_CATALOG = Object.freeze([
     title: "与陪伴小屋同步屋舍风格主题",
     subtitle: "自动保持室内空间外观风格与陪伴小屋一致，不覆盖小屋工位",
     keywords: ["同步屋舍风格", "小屋风格同步", "房间风格同步", "sync_cottage_house_style", "autonomy.sync_cottage_house_style"],
-  },
-  {
-    id: "schema:autonomy.scene_auto_decision_gate",
-    schemaKey: "autonomy.scene_auto_decision_gate",
-    groupLabel: "自主生活、房间共创与留影节律",
-    icon: "🚦",
-    title: "自动绘景视觉显著变化前置判定",
-    subtitle: "自动过滤微小波动避免重复耗额生图，可按需开启或关闭",
-    keywords: ["绘景判定", "防重复生图", "显著变化门控", "省生图额度", "scene_auto_decision_gate", "autonomy.scene_auto_decision_gate"],
   },
 
   // advanced_server (8 keys; disabled_llm_tools also links cleanly to local Skills Guide!)

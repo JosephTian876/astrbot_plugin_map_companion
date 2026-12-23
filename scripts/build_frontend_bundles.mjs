@@ -74,6 +74,7 @@ const LAZY_CHUNKS = {
     "standalone-fullscreen.js",
     "settings-form-renderer.js",
     "photo-pin-hydrator.js",
+    "living-window-panel.js",
   ],
   "mc-virtual:lazy-indoor": [
     "indoor-svg-renderer.js",

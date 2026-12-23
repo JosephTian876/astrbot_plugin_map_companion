@@ -52,8 +52,22 @@ class MapCompanionApp {
 
     this.ui._photoPinAppRef = this; this.mobileUx = null; this._mobileUxPromise = null;
     this.ecosystemBridge = null; this._ecosystemBridgePromise = null;
+    this.livingWindow = null; this._livingWindowPromise = null;
     attachLazyControllers(this);
     attachRenderTierLifecycle(this, store, apiClient);
+  }
+
+  _ensureLivingWindow() {
+    if (this.livingWindow) return Promise.resolve(this.livingWindow);
+    if (!this._livingWindowPromise) {
+      this._livingWindowPromise = import("./living-window-panel.js?v=1.2.0").then((m) => {
+        this.livingWindow = new m.LivingWindowController(this);
+        this.livingWindow.mount();
+        if (store.state?.world) this.livingWindow.render(store.state);
+        return this.livingWindow;
+      }).catch((err) => { this._livingWindowPromise = null; throw err; });
+    }
+    return this._livingWindowPromise;
   }
 
   _ensureEcosystemBridge() {
@@ -103,6 +117,7 @@ class MapCompanionApp {
       mq.addEventListener?.("change", onCompact);
     }
     const ecosystemPromise = this._ensureEcosystemBridge().catch(() => null);
+    const livingWindowPromise = this._ensureLivingWindow().catch(() => null);
 
 
     store.subscribe((state, reason, _prev, changedKeys) => {
@@ -130,6 +145,7 @@ class MapCompanionApp {
       }
 
       this.ui.render(state);
+      this.livingWindow?.render?.(state);
       if (state.activeView === "scene") {
         this.vnStage?.render?.(state);
         this.sceneGallery?.syncFromState?.(state);
@@ -216,7 +232,8 @@ class MapCompanionApp {
       if (store.state.avatarState === "loading") store.set({ avatarState: "default" }, "avatar_fallback");
     }
 
-    await Promise.all([renderBootPromise || this.resolveAndInitRenderTier(null), mobileUxPromise, ecosystemPromise]);
+    await Promise.all([renderBootPromise || this.resolveAndInitRenderTier(null), mobileUxPromise, ecosystemPromise, livingWindowPromise]);
+    this.livingWindow?.render?.(store.state);
     this.mapEngine?.syncUserAvatarPin?.();
     this.mobileUx?.sync?.(store.state);
     this.mobileUx?.notifyReady();

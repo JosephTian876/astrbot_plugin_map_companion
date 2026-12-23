@@ -630,7 +630,7 @@ export function parseMapDeepLink({ hash = "", search = "", messageData = null, q
   const memoryId = pick("memory", "memory_id");
   const configPath = pick("config_path", "configPath", "setting");
   const rawView = pick("view").toLowerCase();
-  const view = ["map", "indoor", "scene"].includes(rawView) ? rawView : "";
+  const view = rawView === "window" ? "scene" : (["map", "indoor", "scene"].includes(rawView) ? rawView : "");
   return {
     worldId,
     placeId,

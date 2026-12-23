@@ -1919,21 +1919,6 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
   outline: none;
 }
 
-.mc-city-suggest-name {
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.mc-city-suggest-meta {
-  font-size: 11px;
-  color: var(--mc-text-soft);
-  font-family: var(--mc-font-mono);
-  flex-shrink: 0;
-}
-
 /* ---------- 可点击记忆胶囊卡片 (.mc-memory-card-btn) ---------- */
 .mc-memory-card-btn {
   display: block;
@@ -1954,14 +1939,6 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
 .mc-memory-card-btn:focus-visible {
   outline: 2px solid var(--mc-focus);
   outline-offset: 2px;
-}
-
-.mc-memory-card-more {
-  margin-top: 4px;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--mc-accent-ink);
-  opacity: 0.84;
 }
 
 /* ---------- 记忆胶囊详情模态窗 (#modal-memory-detail) ---------- */
@@ -2046,11 +2023,6 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
   font-weight: 600;
 }
 
-.mc-mem-art-actions {
-  display: flex;
-  justify-content: flex-end;
-}
-
 .mc-mem-detail-actions {
   display: flex;
   align-items: center;
@@ -2118,17 +2090,6 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
   font-size: 11.5px;
   font-weight: 600;
   color: var(--mc-accent-ink);
-}
-
-.mc-skill-bullets {
-  margin: 0;
-  padding-left: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: var(--mc-text);
 }
 
 /* ---------- v2.6 · Skill 工具逐项开关 & 今日自主行程面板（零硬编码 px 圆角） ---------- */

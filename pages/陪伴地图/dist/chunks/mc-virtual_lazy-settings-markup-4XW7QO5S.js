@@ -1,4 +1,4 @@
-import{a as t}from"./chunk-HPMM3QYD.js?v=1.2.0";var n={};t(n,{SETTINGS_MODAL_MARKUP:()=>e});var e=`    <div class="mc-modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+import{a as t}from"./chunk-SKK7BFSA.js?v=1.2.0";var n={};t(n,{SETTINGS_MODAL_MARKUP:()=>e});var e=`    <div class="mc-modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <div class="mc-modal mc-modal-card mc-modal-wide">
         <div class="mc-modal-head mc-modal-header">
           <h2 id="settings-title">\u2699\uFE0F \u5916\u89C2\u4E3B\u9898\u3001\u5730\u56FE\u6A21\u5F0F\u4E0E\u4E2A\u6027\u8BBE\u7F6E</h2>
@@ -404,6 +404,14 @@ import{a as t}from"./chunk-HPMM3QYD.js?v=1.2.0";var n={};t(n,{SETTINGS_MODAL_MAR
                   <label class="mc-label" for="settings-scene-auto-daily-limit">\u6BCF\u65E5\u81EA\u52A8\u7ED8\u666F\u4E0A\u9650</label>
                   <input type="number" class="mc-input" id="settings-scene-auto-daily-limit" min="1" max="50" step="1" placeholder="8" />
                 </div>
+              </div>
+              <div class="mc-field">
+                <label class="mc-label" for="settings-scene-auto-decision-gate">\u81EA\u52A8\u7ED8\u666F\u9632\u91CD\u590D\u7701\u6D41\u5F00\u5173\uFF08Laya \u89C6\u89C9\u95E8\u63A7\uFF09</label>
+                <select class="mc-select" id="settings-scene-auto-decision-gate">
+                  <option value="auto_jev">\u667A\u80FD\u7701\u6D41\u8FC7\u6EE4\uFF08\u81EA\u52A8\u8DF3\u8FC7\u5FAE\u5C0F\u53D8\u5316\uFF0C\u8282\u7701\u751F\u56FE\u989D\u5EA6\uFF09</option>
+                  <option value="off">\u5173\u95ED\u667A\u80FD\u8FC7\u6EE4\uFF08\u4EC5\u6309\u65F6\u95F4\u51B7\u5374\u5224\u65AD\uFF09</option>
+                </select>
+                <div class="mc-hint" id="settings-scene-auto-status">\u5C1A\u672A\u89E6\u53D1\u81EA\u52A8\u7ED8\u666F</div>
               </div>
               <div class="mc-hint">\u9ED8\u8BA4\u5173\u95ED\u907F\u514D\u610F\u5916\u6D88\u8017\u989D\u5EA6\uFF1B\u5F00\u542F\u540E\u53D7\u51B7\u5374\u95F4\u9694\uFF085\uFF5E720 \u5206\u949F\uFF09\u4E0E\u6BCF\u65E5\u4E0A\u9650\uFF081\uFF5E50 \u6B21\uFF09\u4FDD\u62A4\uFF0C\u65B0\u7ED8\u753B\u9762\u540C\u6B65\u6536\u5F55\u8FDB\u65C5\u9014\u624B\u8D26\u4E0E\u966A\u4F34\u4EA7\u51FA\u56FE\u5E93\u3002</div>
             </div>

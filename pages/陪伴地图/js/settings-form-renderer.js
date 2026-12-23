@@ -114,6 +114,8 @@ export function renderSettingsFormValues(ui, state, { forceForm = false } = {}) 
     if (autoCooldownEl) autoCooldownEl.value = String(cfg.scene_auto_generate_cooldown_minutes ?? 30);
     const autoDailyEl = document.getElementById("settings-scene-auto-daily-limit");
     if (autoDailyEl) autoDailyEl.value = String(cfg.scene_auto_generate_daily_limit ?? 8);
+    const autoGateEl = document.getElementById("settings-scene-auto-decision-gate");
+    if (autoGateEl) autoGateEl.value = String(cfg.scene_auto_decision_gate || "auto_jev") === "off" ? "off" : "auto_jev";
     const liteCheck = document.getElementById("settings-lite-mode");
     if (liteCheck) liteCheck.checked = Boolean(cfg.lite_performance_mode);
   }

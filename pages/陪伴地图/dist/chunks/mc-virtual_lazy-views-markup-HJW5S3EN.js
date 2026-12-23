@@ -1,4 +1,4 @@
-import{a as s}from"./chunk-HPMM3QYD.js?v=1.2.0";var t={};s(t,{LAZY_VIEW_MARKUP:()=>a});var a=Object.freeze({custom:`            <div class="mc-custom-world-wrap" id="custom-world-root">
+import{a as s}from"./chunk-SKK7BFSA.js?v=1.2.0";var t={};s(t,{LAZY_VIEW_MARKUP:()=>a});var a=Object.freeze({custom:`            <div class="mc-custom-world-wrap" id="custom-world-root">
               <div class="mc-vector-backdrop-bar" id="vector-backdrop-bar">
                 <div class="mc-backdrop-toolbar" role="toolbar" aria-label="\u624B\u7ED8\u5730\u56FE\u5E95\u56FE\u6A21\u5F0F">
                   <div class="mc-backdrop-seg" role="tablist" aria-label="\u77E2\u91CF\u56FE\u5E95\u56FE\u5207\u6362">
@@ -45,6 +45,10 @@ import{a as s}from"./chunk-HPMM3QYD.js?v=1.2.0";var t={};s(t,{LAZY_VIEW_MARKUP:(
                 <div class="mc-scene-place-name" id="scene-place-name">\u6B63\u5728\u8F7D\u5165\u573A\u666F\u2026</div>
                 <div class="mc-scene-place-meta" id="scene-place-meta">
                   <span>\u540C\u6B65\u4E2D\u2026</span>
+                </div>
+                <div class="mc-scene-living-meta" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;">
+                  <span class="mc-scene-arc-pill" id="scene-story-arc-pill" hidden></span>
+                  <span class="mc-scene-auto-art-pill" id="scene-auto-art-status-pill" hidden></span>
                 </div>
               </div>
               <div class="mc-scene-top-tools">
@@ -303,6 +307,7 @@ import{a as s}from"./chunk-HPMM3QYD.js?v=1.2.0";var t={};s(t,{LAZY_VIEW_MARKUP:(
                   <div class="mc-vn-speech" id="vn-speech-text">\u6B63\u5728\u52A0\u8F7D\u5F53\u524D\u573A\u666F\u6C1B\u56F4\u2026</div>
                   <button type="button" class="mc-btn mc-btn-quiet mc-btn-xs" id="btn-vn-expand" aria-controls="vn-speech-text" aria-expanded="false">\u5C55\u5F00</button>
                 </div>
+                <div class="mc-scene-window-micro-bar" id="scene-window-micro-bar" hidden aria-label="\u63A8\u7A97\u89C1\u5979\u6C1B\u56F4\u5FAE\u4E92\u52A8"></div>
               </div>
             </div>
           </div>
