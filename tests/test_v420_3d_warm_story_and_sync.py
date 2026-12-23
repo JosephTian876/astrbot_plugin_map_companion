@@ -24,6 +24,7 @@ from bridges.companion_parts.helpers import normalize_spatial_interaction
 from core.geo_gateway import GeoGateway, THEME_STYLE_TOKENS
 from core.map_service import MapCompanionService
 from core.spatial_interaction import ACTIVITY_LABELS, build_spatial_activity, normalize_presence_interaction
+from core.sse_hub import CANONICAL_SSE_EVENTS
 from core.story_arc_engine import (
     build_story_arc_llm_prompts,
     create_story_arc_state,
@@ -303,6 +304,91 @@ class TestZeroZombieGameSyncAndChineseLabels(unittest.IsolatedAsyncioTestCase):
         p_now = self.svc.storage.get_presence(rid)
         self.svc.storage.upsert_presence(replace(p_now, co_present=False, co_present_expires_at=""))
         self.assertIsNone(self.svc._active_spatial_activity(rid, world.world_id))
+
+    async def test_primary_view_sse_filter_accepts_bound_owner_spatial_activity_and_rejects_foreign(self) -> None:
+        # Regression for #255 Finding #1:
+        # Standalone `:18768/` SSE (primary_view=True, uid="") must accept spatial_activity start & end
+        # stamped with scope_user_id == bound_uid while still rejecting foreign non-bound user IDs.
+        for ev in ("spatial_activity", "story_arc_updated", "room_sync_updated", "ui_prefs_updated"):
+            self.assertIn(ev, CANONICAL_SSE_EVENTS)
+
+        rid, world, _, _ = self.svc.resolve_active_context()
+        bound_uid = "owner_uid_1001"
+        foreign_uid = "foreign_uid_9999"
+        self.svc._memory_target_fn = (
+            lambda *, role_id=None: {
+                "platform": "aiocqhttp",
+                "owner_bot_id": "bot_1",
+                "session_id": f"qq_main:FriendMessage:{bound_uid}",
+                "user_id": bound_uid,
+                "persona_id": "persona_alpha",
+                "scope": "private",
+            }
+        )
+
+        accepts = self.svc.event_filter(role_id=rid, world_id=world.world_id)
+        seq_before = self.svc.sse_hub.latest_seq
+
+        start_res = await self.svc.on_presence_interaction(
+            {
+                "source": "game",
+                "phase": "start",
+                "game_type": "neon_snake",
+                "session_id": "room_sse_1",
+                "revision": 0,
+                "role_id": rid,
+                "user_id": bound_uid,
+            }
+        )
+        self.assertTrue(start_res["accepted"])
+
+        end_res = await self.svc.on_presence_interaction(
+            {
+                "source": "game",
+                "phase": "end",
+                "game_type": "neon_snake",
+                "session_id": "room_sse_1",
+                "revision": 1,
+                "role_id": rid,
+                "user_id": bound_uid,
+            }
+        )
+        self.assertTrue(end_res["accepted"])
+
+        polled = self.svc.sse_hub.poll_events(
+            seq_before,
+            scope_kind="private",
+            sanitizer=lambda ev, payload, sc: self.svc.sanitize_event_for_scope(ev, payload, scope_kind=sc),
+            accepts=accepts,
+        )
+        spatial_events = [item for item in polled["events"] if item["type"] == "spatial_activity"]
+        self.assertEqual(len(spatial_events), 2, f"Expected start & end spatial_activity SSE events, got: {polled}")
+        self.assertIsNotNone(spatial_events[0]["data"].get("spatial_activity"))
+        self.assertIn("光轮贪吃蛇", spatial_events[0]["data"]["spatial_activity"].get("chip_label", ""))
+        self.assertIsNone(spatial_events[1]["data"].get("spatial_activity"))
+
+        # Foreign user event with scope_user_id != bound_uid MUST still be rejected!
+        self.assertFalse(
+            accepts(
+                {
+                    "role_id": rid,
+                    "world_id": world.world_id,
+                    "scope_user_id": foreign_uid,
+                    "spatial_activity": {"active": True, "source": "game"},
+                }
+            )
+        )
+        # Bound owner direct payload accepted
+        self.assertTrue(
+            accepts(
+                {
+                    "role_id": rid,
+                    "world_id": world.world_id,
+                    "scope_user_id": bound_uid,
+                    "spatial_activity": None,
+                }
+            )
+        )
 
 
 class TestZombieItineraryFixesAndLlmStoryArc(unittest.IsolatedAsyncioTestCase):

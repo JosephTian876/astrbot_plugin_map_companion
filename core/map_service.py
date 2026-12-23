@@ -746,6 +746,7 @@ class MapCompanionService(
             raise ValueError("当前角色或世界不可用，请刷新。")
         primary_view = rid == primary and not uid and position and position.world_id == wid
         binding = self.memory_target(rid)
+        bound_uid = str((binding or {}).get("user_id") or "").strip()
         viewer = record_owner(binding, rid)
         window = self._window_scope(rid, binding, viewer)
         bound_window = current_memory_target() is not None
@@ -767,7 +768,7 @@ class MapCompanionService(
             if "_record_owner" in payload and (not viewer or payload["_record_owner"] != viewer):
                 return False
             owner = str(payload.get("scope_user_id") or "").strip()
-            if owner and owner != uid:
+            if owner and owner != uid and not (primary_view and bound_uid and owner == bound_uid):
                 return False
             roles = {str(payload.get(key)) for key in ("scope_role_id", "role_id") if payload.get(key)}
             worlds = {str(payload["world_id"])} if payload.get("world_id") else set()
