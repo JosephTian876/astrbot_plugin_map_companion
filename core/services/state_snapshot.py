@@ -292,6 +292,22 @@ def derive_linkage_diagnostics(
         ]
         all_offered_total = offered_defaults + len(offered_ext)
         all_granted_total = granted_defaults + granted_ext_count
+        host_capability_gaps: list[dict[str, str]] = []
+        for it in (*items, *ext_items):
+            if it["status"] == "unavailable":
+                host_capability_gaps.append({
+                    "key": it["key"],
+                    "label": it["label"],
+                    "kind": "host_unavailable",
+                    "hint": f"宿主插件当前未开放「{it['label']}」({it['key']}) 能力，升级陪伴主插件即可启用。",
+                })
+            elif it["key"] in ("afterglow.record", "album.write", "proactive.signal") and it["status"] == "pending":
+                host_capability_gaps.append({
+                    "key": it["key"],
+                    "label": it["label"],
+                    "kind": "pending_grant",
+                    "hint": f"尚未授权「{it['label']}」({it['key']})，在陪伴小屋扩展页勾选确认后即可生效。",
+                })
         if not authorized:
             cap_tier = "pending"
         elif missing_defaults:
@@ -319,6 +335,7 @@ def derive_linkage_diagnostics(
             "missing_default_capabilities": missing_defaults,
             "capabilities": items,
             "extended_capabilities": ext_items,
+            "host_capability_gaps": host_capability_gaps,
             "all_granted_count": all_granted_total,
             "all_total_count": all_offered_total or (len(items) + len(ext_items)),
             "missing_standard_capabilities": missing_standard,
@@ -1254,6 +1271,19 @@ class StateSnapshotMixin(MapServiceBase):
                 ),
                 "standalone_port": resolve_standalone_port(self.config),
                 "standalone_enabled": bool(self.config.get("enable_standalone_server", True)),
+                "story_arc": None if is_group else self.get_story_arc(role_id=rid, world_id=world.world_id, scope="private"),
+                "dual_city_resonance": (
+                    None
+                    if is_group
+                    else self.get_dual_city_resonance(role_id=rid, world_id=world.world_id, scope="private", snapshot=snapshot)
+                ),
+                "step_fog": None if is_group else self.get_step_fog_progress(role_id=rid, world_id=world.world_id, scope="private"),
+                "unclaimed_legacy_footprints": (
+                    None
+                    if is_group
+                    else self.get_legacy_footprints_status(role_id=rid, world_id=world.world_id, scope="private")
+                ),
+                "scene_auto_art_status": None if is_group else self.get_scene_auto_art_diagnostics(role_id=rid),
                 **stage2,
                 **({**sync_fields, "world_map_image_url": "", "indoor_floors": None} if is_group else sync_fields),
             }
@@ -1373,6 +1403,19 @@ class StateSnapshotMixin(MapServiceBase):
                 "art_jobs": [] if is_group else self._art_jobs_list(world_id=world.world_id, role_id=rid),
                 "ui_prefs": {} if is_group else self.get_ui_prefs(),
                 "server_boot_id": getattr(self.sse_hub, "server_boot_id", ""),
+                "story_arc": None if is_group else self.get_story_arc(role_id=rid, world_id=world.world_id, scope="private"),
+                "dual_city_resonance": (
+                    None
+                    if is_group
+                    else self.get_dual_city_resonance(role_id=rid, world_id=world.world_id, scope="private", snapshot=snapshot)
+                ),
+                "step_fog": None if is_group else self.get_step_fog_progress(role_id=rid, world_id=world.world_id, scope="private"),
+                "unclaimed_legacy_footprints": (
+                    None
+                    if is_group
+                    else self.get_legacy_footprints_status(role_id=rid, world_id=world.world_id, scope="private")
+                ),
+                "scene_auto_art_status": None if is_group else self.get_scene_auto_art_diagnostics(role_id=rid),
                 **stage2,
                 **({**sync_fields, "world_map_image_url": "", "indoor_floors": None} if is_group else sync_fields),
             }

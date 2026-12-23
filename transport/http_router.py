@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from . import handlers_cocreate as _handlers_cocreate  # noqa: F401
 from . import handlers_core as _handlers_core  # noqa: F401  (registers shared handlers)
 from . import handlers_indoor as _handlers_indoor  # noqa: F401
+from . import handlers_living as _handlers_living  # noqa: F401
 from . import handlers_media as _handlers_media  # noqa: F401
 from .http_core import HANDLERS, Handler
 
@@ -321,6 +322,21 @@ ROUTES: tuple[RouteSpec, ...] = (
     _r("/cocreate/blueprint/import", "POST", "cocreate_blueprint_import", "Import and validate MCBP2 co-creation blueprint"),
     _r("/cocreate/rules/evaluate", "POST", "cocreate_rules_evaluate", "Dry-run or evaluate deterministic Trigger-Action rules"),
     _r("/cocreate/guide", "GET", "cocreate_guide", "Get single-source progressive co-creation topic guide"),
+    # ---------------------------------------------------------------- Living Companion Revamp (M3, Laya & #1-#5)
+    _r("/footprints/legacy-status", "GET", "legacy_footprints_status", "Inspect unclaimed legacy ownerless footprints"),
+    _r("/footprints/claim-legacy", "POST", "legacy_footprints_claim", "Safely claim legacy footprints for verified private owner"),
+    _r("/laya/gate-status", "GET", "laya_gate_status", "Cross-plugin Laya Control Center gate status snapshot"),
+    _r("/laya/gate-update", "POST", "laya_gate_update", "Update Laya decision gate settings"),
+    _r("/window/now", "GET", "window_now", "Light-first atmospheric window snapshot (no WebGL required)"),
+    _r("/window/interact", "POST", "window_interact", "Send atmospheric window micro-interaction writing CEP v2 afterglow"),
+    _r("/steps/fog-progress", "GET", "steps_fog_progress", "Get real-steps tour fog milestone progress"),
+    _r("/steps/sync", "POST", "steps_sync", "Ingest Health Connect steps and unlock reached tour fog milestones"),
+    _r("/resonance/dual-city", "GET", "dual_city_resonance", "Evaluate dual-city weather & homecoming light resonance"),
+    _r("/postcards/feed", "GET", "postcards_feed", "Unified audio postcard wall feed (claimed photos + scene art + milestones)"),
+    _r("/postcards/widget", "GET", "postcards_widget", "ETag-cached 4x2 Polaroid widget postcard payload"),
+    _r("/postcards/voice-note", "POST", "postcards_voice_note", "Attach lightweight voice note metadata to a postcard"),
+    _r("/story-arc", "GET", "story_arc_get", "Get active 3-5 day serialized micro-story arc"),
+    _r("/story-arc/advance", "POST", "story_arc_advance", "Advance or rotate 3-5 day micro-story arc chapter"),
     # ---------------------------------------------------------------- Quick Tunnel
     _r("/tunnel/status", "GET", "tunnel_status", "Cloudflare Quick Tunnel status"),
     _r("/tunnel/start", "POST", "tunnel_start", "Start Cloudflare Quick Tunnel"),

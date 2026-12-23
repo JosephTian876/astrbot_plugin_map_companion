@@ -280,6 +280,9 @@ class EncounterEngine:
         setting_genre: str = "",
         status: str = "",
         world_canon: dict | None = None,
+        story_arc_line: str = "",
+        schedule_title: str = "",
+        recent_slices: Iterable[str] = (),
     ) -> str | None:
         """Evaluate all 4 gates + WorldCanon era/status gate and return a spatially consistent slice or None."""
         # Never fabricate awake tea/stroll slices while the companion is sleeping!
@@ -296,6 +299,15 @@ class EncounterEngine:
                 elapsed_hours = (now - prev_dt).total_seconds() / 3600.0
                 if elapsed_hours < self.cooldown_hours:
                     return None
+
+        recent_set = {str(s or "").strip() for s in recent_slices if str(s or "").strip()}
+        clean_arc_line = str(story_arc_line or "").strip()
+        if clean_arc_line and clean_arc_line not in recent_set:
+            # Physical consistency sanity: never mention outdoor sunshine indoors or at night
+            io_check = (place.indoor_or_outdoor or "outdoor").lower()
+            solar_check = (weather.solar_phase or "afternoon").lower()
+            if not ((io_check == "indoor" or solar_check in NIGHT_PHASES) and "阳光" in clean_arc_line):
+                return clean_arc_line
 
         io = (place.indoor_or_outdoor or "outdoor").lower()
         solar = (weather.solar_phase or "afternoon").lower()
@@ -329,22 +341,39 @@ class EncounterEngine:
             specificity = 2 if tpl.allowed_weather else 1
             candidates.append((overlap * 3 + genre_bonus + specificity, tpl))
 
+        clean_sched = str(schedule_title or "").strip()[:28]
+
+        def _contextualize(text: str) -> str:
+            if clean_sched and clean_sched not in text:
+                return f"{clean_sched}间隙，{text}"
+            return text
+
         if not candidates:
             # Safe indoor/outdoor/time-consistent fallback (never mentions outdoor sunshine)
             if io == "indoor":
                 if solar in NIGHT_PHASES:
-                    return f"{place.name}里灯光柔和，窗外夜色沉静，当地{weather.short_summary()}。"
-                return f"{place.name}内安静舒适，透过窗子能感到外面{weather.short_summary()}的气息。"
+                    return _contextualize(f"{place.name}里灯光柔和，窗外夜色沉静，当地{weather.short_summary()}。")
+                return _contextualize(f"{place.name}内安静舒适，透过窗子能感到外面{weather.short_summary()}的气息。")
             if solar in NIGHT_PHASES:
-                return f"{place.name}一带晚风轻拂，夜色下街灯安静亮着（{weather.short_summary()}）。"
-            return f"漫步在{place.name}附近，此刻当地{weather.short_summary()}。"
+                return _contextualize(f"{place.name}一带晚风轻拂，夜色下街灯安静亮着（{weather.short_summary()}）。")
+            return _contextualize(f"漫步在{place.name}附近，此刻当地{weather.short_summary()}。")
 
         candidates.sort(key=lambda pair: pair[0], reverse=True)
-        top_score = candidates[0][0]
-        top_pool = [tpl for score, tpl in candidates if score == top_score]
+        # Prefer candidates not recently emitted verbatim across consecutive days
+        fresh_candidates = [tpl for _, tpl in candidates if _contextualize(tpl.text) not in recent_set and tpl.text not in recent_set]
+        if fresh_candidates:
+            pool = fresh_candidates[:3]
+        else:
+            top_score = candidates[0][0]
+            pool = [tpl for score, tpl in candidates if score == top_score]
         seed = f"{place.place_id}:{w_code}:{solar}:{now.strftime('%Y-%m-%d-%H')}"
-        idx = int(hashlib.md5(seed.encode("utf-8")).hexdigest()[:8], 16) % len(top_pool)
-        return top_pool[idx].text
+        idx = int(hashlib.md5(seed.encode("utf-8")).hexdigest()[:8], 16) % len(pool)
+        picked = _contextualize(pool[idx].text)
+        if picked in recent_set:
+            if io == "indoor":
+                return f"在{place.name}安静停驻片刻，当地此刻{weather.short_summary()}。"
+            return f"经过{place.name}附近，当地此刻{weather.short_summary()}。"
+        return picked
 
     @staticmethod
     def build_proactive_candidate(

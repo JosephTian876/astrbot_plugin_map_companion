@@ -16,6 +16,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
+from ..story_arc_engine import render_story_arc_line
 from ..transit_leg import LEG_FIELDS
 from .. import diagnostics
 from ..fog_of_war import record_visit, resolve_discovered_place_ids
@@ -452,7 +453,22 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         )
         time_info = get_local_time_info(eff_dest_tz)
 
-        # Generate arrival spatial slice (force=True on arrival, strictly passing 4-gate physical invariants!)
+        # Generate contextual non-repetitive arrival slice anchored to active 3-5 day story arc
+        story_line = ""
+        recent_slices: list[str] = []
+        if authorized:
+            try:
+                recent_logs = self.storage.list_journey_logs(world.world_id, limit=6, include_private=True)
+                recent_slices = [lg.slice_text for lg in recent_logs if lg.slice_text]
+                arc_state, _ = self._ensure_story_arc_sync(world)
+                story_line = render_story_arc_line(
+                    arc_state,
+                    place=updated_dest,
+                    weather=weather,
+                    recent_slices=recent_slices,
+                )
+            except Exception:
+                story_line = ""
         slice_text = self.encounter_engine.generate_slice(
             place=updated_dest,
             weather=weather,
@@ -461,6 +477,8 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             force=True,
             world_canon=getattr(world, "world_canon", None),
             status=presence.state,
+            story_arc_line=story_line,
+            recent_slices=recent_slices,
         ) if authorized else None
 
         # Determine initial room if destination has an indoor floorplan (or active mobile base)
@@ -572,6 +590,21 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             )
         if cand is not None:
             self.storage.add_proactive_candidate(cand, world_id=world.world_id)
+            dispatch_fn = getattr(self, "_proactive_dispatch_fn", None)
+            if callable(dispatch_fn):
+                try:
+                    main_loop = getattr(self, "_main_event_loop", None)
+                    coro = dispatch_fn(cand, world_id=world.world_id, role_id=presence.role_id)
+                    if inspect.isawaitable(coro):
+                        if main_loop is not None and not main_loop.is_closed() and main_loop.is_running():
+                            asyncio.run_coroutine_threadsafe(coro, main_loop)
+                        else:
+                            try:
+                                asyncio.get_running_loop().create_task(coro)
+                            except RuntimeError:
+                                coro.close()
+                except Exception as exc:
+                    diagnostics.logger.debug("Proactive candidate dispatch schedule skipped: %s", type(exc).__name__)
 
         self._schedule_host_presence_notify(
             action="itinerary_arrived" if (transit.get("is_autonomous") or itinerary_leg_id) else "travel_arrived",

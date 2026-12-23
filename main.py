@@ -637,6 +637,8 @@ class MapCompanionPlugin(Star):
             cottage_style_sync_fn=self.companion_bridge.sync_cottage_house_style if bridge_enabled else None,
             room_sync_fn=self.companion_bridge.push_room_sync if bridge_enabled else None,
             autonomous_photo_moment_fn=self.companion_bridge.submit_autonomous_photo_moment if bridge_enabled else None,
+            cep_afterglow_fn=self.companion_bridge.record_cep_v2_afterglow if bridge_enabled else None,
+            proactive_dispatch_fn=self.companion_bridge.dispatch_proactive_candidate_async if bridge_enabled else None,
             mobile_event_pusher=self.companion_bridge.push_mobile_event if bridge_enabled else None,
             routine_provider=self._routine_title_provider,
         )
@@ -1333,6 +1335,17 @@ class MapCompanionPlugin(Star):
 
         await self._sync_all_llm_tools()
         await self.service.start_background_loop(interval_seconds=bg_interval)
+
+        # M1: Prewarm Natural Earth HD 1:10m lightweight (mtime, size) metadata off the event loop!
+        async def _bg_prewarm_hd_geo() -> None:
+            try:
+                await asyncio.to_thread(self.service.offline_packs.prewarm_hd_geo_cache)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug("Background HD GeoJSON metadata prewarm skipped: %s", type(exc).__name__)
+
+        asyncio.create_task(_bg_prewarm_hd_geo())
         if not pure_text_boot and bool(self.service.config.get("enable_standalone_server", True)):
             try:
                 await self.web_server.start()
@@ -1410,6 +1423,15 @@ class MapCompanionPlugin(Star):
         await self.web_server.stop()
         self.service.close()
 
+    # ---------------------------------------- Cross-Plugin Laya Control Center Hook
+    def laya_gate_status_snapshot(self) -> dict[str, Any]:
+        """Read-only duck-typed snapshot consumed by ``private_companion`` Laya Control Center."""
+        return self.service.laya_gate_status_snapshot()
+
+    async def update_laya_gate_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        """Update map_companion Laya decision gate settings cleanly."""
+        return await self.service.update_laya_gate_settings(updates)
+
     # ------------------------------------------------------ Chat Commands
     @staticmethod
     def _group_command_blocked_message(sub_label: str, *, access_scope: str = "group") -> str:
@@ -1461,6 +1483,22 @@ class MapCompanionPlugin(Star):
         arg = " ".join(parts[2:]).strip() if len(parts) > 2 else ""
         access_scope = self._resolve_access_scope(event)
         scope = self._effective_data_scope(access_scope)
+
+        if sub in ("claim", "认领", "认领历史足迹", "恢复足迹"):
+            if access_scope != "private":
+                return self._group_command_blocked_message("认领历史足迹", access_scope=access_scope)
+            try:
+                res = await asyncio.to_thread(self.service.claim_legacy_footprints, scope="private")
+                if res.get("already_claimed"):
+                    return "当前世界没有待认领的历史足迹，所有照片钉与手账均已归属完成。"
+                c = res.get("claimed") or {}
+                return (
+                    f"已安全认领 {res.get('claimed_total', 0)} 条历史地图足迹"
+                    f"（照片钉 {c.get('photo_pins', 0)} · 旅行手账 {c.get('travel_album', 0)} · "
+                    f"地点记忆 {c.get('place_memories', 0)} · 绘景记录 {c.get('art_jobs', 0)}）。"
+                )
+            except (ValueError, PermissionError, RuntimeError) as exc:
+                return f"认领历史足迹失败：{exc}"
 
         if sub in ("join", "陪她", "过来", "同行"):
             if access_scope != "private":

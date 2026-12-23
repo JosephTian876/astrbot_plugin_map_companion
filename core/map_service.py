@@ -58,6 +58,7 @@ from .services.memory_chat import MemoryChatService
 from .services.runtime_config import RuntimeConfigService
 from .services.wishlist import WishlistService
 from .services.cocreate_service import CoCreateServiceMixin
+from .services.living_experience import LivingExperienceMixin
 from .private_identity import record_owner
 from .journey_receipts import JourneyReceipts
 from .services.role_scope import ScopeKey, UserDeviceState, current_memory_target, current_scope, has_bound_scope
@@ -130,6 +131,7 @@ class MapCompanionService(
     MemoryChatService,
     WishlistService,
     CoCreateServiceMixin,
+    LivingExperienceMixin,
     RuntimeConfigService,
 ):
     """Thin facade composing the 7 cohesive domain services (see ``core/services/``).
@@ -377,7 +379,13 @@ class MapCompanionService(
         self._amap_proxy: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None
         self._amap_proxy_available_fn: Callable[[], bool] = lambda: False
         self._presence_notify_fn: Callable[..., Any] | None = None
+        self._cep_afterglow_fn: Callable[..., Any] | None = None
+        self._proactive_dispatch_fn: Callable[..., Any] | None = None
         self._config_persist_fn: Callable[[dict[str, Any]], bool | None] | None = None
+        try:
+            self.run_data_hygiene_pass()
+        except Exception as exc:
+            diagnostics.logger.debug("Initial data hygiene pass skipped: %s", type(exc).__name__)
         self._llm_tool_sync_fn: Callable[[str, bool], Any] | None = None
         self._last_weather_codes: dict[tuple[str, str, str], tuple[str, str]] = {}
         self._cached_host_weather_by_place: dict[tuple[Any, ...], Any] = {}
@@ -490,6 +498,8 @@ class MapCompanionService(
         scene_chat_handler: Any = _UNSET,
         scene_chat_qq_sync_fn: Any = _UNSET,
         presence_notify_fn: Any = _UNSET,
+        cep_afterglow_fn: Any = _UNSET,
+        proactive_dispatch_fn: Any = _UNSET,
         config_persist_fn: Any = _UNSET,
         llm_tool_sync_fn: Any = _UNSET,
         cottage_style_sync_fn: Any = _UNSET,
@@ -556,6 +566,10 @@ class MapCompanionService(
             self._scene_chat_qq_sync_fn = scene_chat_qq_sync_fn
         if presence_notify_fn is not _UNSET:
             self._presence_notify_fn = presence_notify_fn
+        if cep_afterglow_fn is not _UNSET:
+            self._cep_afterglow_fn = cep_afterglow_fn
+        if proactive_dispatch_fn is not _UNSET:
+            self._proactive_dispatch_fn = proactive_dispatch_fn
         if config_persist_fn is not _UNSET:
             self._config_persist_fn = config_persist_fn
         if llm_tool_sync_fn is not _UNSET:

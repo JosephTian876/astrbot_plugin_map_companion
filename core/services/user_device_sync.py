@@ -1534,6 +1534,18 @@ class UserDeviceSyncService(MapServiceBase):
                       "activity_state", "activity_label", "activity_duration_minutes", "summary"):
                 if raw_health.get(k) not in (None, ""):
                     health_out[k] = raw_health[k]
+            raw_steps = raw_health.get("steps")
+            if isinstance(raw_steps, (int, float)) and not isinstance(raw_steps, bool) and raw_steps > 0:
+                sync_steps_fn = getattr(self, "sync_health_steps", None)
+                if callable(sync_steps_fn):
+                    try:
+                        sync_steps_fn(
+                            daily_steps=int(round(raw_steps)),
+                            source="device_context",
+                            scope="private",
+                        )
+                    except Exception as exc:
+                        diagnostics.logger.debug("Auto step fog sync from device context skipped: %s", type(exc).__name__)
 
         # Compact device status (no identifiers/tokens)
         dev_out: dict[str, Any] = {"available": False}
