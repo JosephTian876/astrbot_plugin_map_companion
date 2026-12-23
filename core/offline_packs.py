@@ -80,6 +80,26 @@ MAX_BASE_TILES = 3000
 MAX_BASE_BYTES = 50_000_000
 MAX_RANGE_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB cap per HTTP 206 response chunk
 
+_BUNDLED_GEO_CACHE_LOCK = threading.Lock()
+_BUNDLED_GEO_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def _load_bundled_json_cached(path: Path) -> dict[str, Any]:
+    """Load an immutable bundled GeoJSON asset once per process, keyed by (path, size, mtime_ns)."""
+    resolved = path.resolve()
+    st = resolved.stat()
+    key = (str(resolved), int(st.st_size), int(st.st_mtime_ns))
+    with _BUNDLED_GEO_CACHE_LOCK:
+        hit = _BUNDLED_GEO_CACHE.get(key)
+        if hit is not None:
+            return hit
+    parsed = json.loads(resolved.read_text(encoding="utf-8"))
+    with _BUNDLED_GEO_CACHE_LOCK:
+        if len(_BUNDLED_GEO_CACHE) >= 8:
+            _BUNDLED_GEO_CACHE.clear()
+        _BUNDLED_GEO_CACHE[key] = parsed
+    return parsed
+
 # Tier definitions presented to the UI
 OFFLINE_TIERS: tuple[dict[str, Any], ...] = (
     {
@@ -1143,6 +1163,7 @@ class OfflinePackManager:
     SETTINGS_DIR_KEY = "offline_packs_dir"
     SETTINGS_FALLBACK_KEY = "offline_auto_fallback"
     SETTINGS_MOUNTED_KEY = "offline_mounted_packs"
+    SETTINGS_HD_META_KEY = "offline_hd_geo_meta_v1"
 
     def __init__(
         self,
@@ -1163,7 +1184,10 @@ class OfflinePackManager:
         self._natural_earth_path = self.plugin_root / "data" / "natural_earth_110m.json"
         self._legacy_offline_geo_path = self.plugin_root / "assets" / "offline_world_geo.json"
         self._natural_earth_cache: dict[str, Any] | None = None
+        self._natural_earth_response_cache: dict[tuple[bool, str], dict[str, Any]] = {}
         self._hd_layers: dict[str, tuple[list[Any], int]] = {}
+        self._hd_lock = threading.RLock()
+        self._load_hd_meta_cache()
 
         self._pmtiles_readers: dict[str, PMTilesReader] = {}
         self._mbtiles_readers: dict[str, MBTilesReader] = {}
@@ -1228,6 +1252,41 @@ class OfflinePackManager:
                 if isinstance(entry, dict) and entry.get("pack_id") and entry.get("file_path"):
                     self._mounted[str(entry["pack_id"])] = dict(entry)
 
+    def _load_hd_meta_cache(self) -> None:
+        """Restore persisted lightweight ``(mtime, size)`` HD GeoJSON metadata index so cold boot skips ``json.load``."""
+        raw = self._load_setting(self.SETTINGS_HD_META_KEY)
+        if not isinstance(raw, dict):
+            return
+        for key, entry in raw.items():
+            if not isinstance(entry, dict):
+                continue
+            marker = entry.get("marker")
+            count = entry.get("feature_count")
+            if isinstance(marker, list) and len(marker) >= 5 and isinstance(count, int) and count >= 0:
+                self._hd_layers[str(key)] = (marker, count)
+
+    def _persist_hd_meta_cache(self) -> None:
+        """Persist lightweight HD GeoJSON ``(path, dev, ino, size, mtime_ns) -> feature_count`` index."""
+        payload: dict[str, Any] = {}
+        for key, (marker, count) in self._hd_layers.items():
+            if isinstance(marker, list) and len(marker) >= 5:
+                payload[str(key)] = {
+                    "marker": marker,
+                    "size": int(marker[3]),
+                    "mtime_ns": int(marker[4]),
+                    "feature_count": int(count),
+                }
+        try:
+            self._save_setting(self.SETTINGS_HD_META_KEY, payload)
+        except Exception as exc:
+            diagnostics.logger.debug("Persisting HD GeoJSON metadata cache skipped: %s", type(exc).__name__)
+
+    def prewarm_hd_geo_cache(self) -> dict[str, Any]:
+        """Prewarm Natural Earth base & HD 1:10m lightweight metadata index off the event loop."""
+        info = self.get_hd_geo_pack_info()
+        self.get_natural_earth(prefer_hd=False)
+        return info
+
     # ---------------------------------------------------- Tier 0 Natural Earth & HD 1:10m Pack
     def get_hd_geo_pack_info(self) -> dict[str, Any]:
         """Inspect installed ``pack_offline_geo_hd_v1`` (Natural Earth 1:10m vectors) cleanly."""
@@ -1252,46 +1311,64 @@ class OfflinePackManager:
             "lakes": "geo/ne_10m_lakes.geojson",
         }
         layers: dict[str, dict[str, Any]] = {}
-        for key, fallback_rel in default_map.items():
-            meta = raw_layers.get(key) if isinstance(raw_layers.get(key), dict) else {}
-            rel = str(meta.get("path") or fallback_rel).replace("\\", "/")
-            try:
-                fpath = (geo_dir.parent / rel).resolve()
-                if not fpath.is_relative_to(geo_dir.resolve()) or not fpath.is_file():
+        dirty = False
+        with self._hd_lock:
+            for key, fallback_rel in default_map.items():
+                meta = raw_layers.get(key) if isinstance(raw_layers.get(key), dict) else {}
+                rel = str(meta.get("path") or fallback_rel).replace("\\", "/")
+                try:
+                    fpath = (geo_dir.parent / rel).resolve()
+                    if not fpath.is_relative_to(geo_dir.resolve()) or not fpath.is_file():
+                        continue
+                    if fpath.suffix.lower() != ".geojson":
+                        continue
+                    identity = self._file_identity(fpath)
+                    marker = [str(fpath), *identity]
+                    cached = self._hd_layers.get(key)
+                    # Match exact file identity OR portable (path, size, mtime_ns) across restarts/volumes
+                    cache_hit = bool(
+                        cached
+                        and (
+                            cached[0] == marker
+                            or (
+                                len(cached[0]) >= 5
+                                and cached[0][0] == marker[0]
+                                and cached[0][3] == marker[3]
+                                and cached[0][4] == marker[4]
+                            )
+                        )
+                    )
+                    if cache_hit and cached is not None:
+                        count = cached[1]
+                    else:
+                        with fpath.open(encoding="utf8") as stream:
+                            data = json.load(stream)
+                        features = data.get("features") if isinstance(data, dict) else None
+                        count = len(features) if (isinstance(features, list)
+                            and data.get("type") == "FeatureCollection" and all(
+                                isinstance(feature, dict) and feature.get("type") == "Feature"
+                                and isinstance(feature.get("geometry"), dict)
+                                and feature["geometry"].get("coordinates") for feature in features
+                            )) else 0
+                        del data, features
+                        self._hd_layers[key] = (marker, count)
+                        dirty = True
+                    if not count:
+                        continue
+                    version = hashlib.blake2s(repr(marker).encode(), digest_size=10).hexdigest()
+                    rel = fpath.relative_to(geo_dir.parent.resolve()).as_posix()
+                    layers[key] = {
+                        "path": rel,
+                        "url": f"./api/packs/{pack_id}/files/{rel}?v={version}",
+                        "content_version": version,
+                        "scale": str(meta.get("scale") or "1:10m"),
+                        "bytes": identity[2],
+                        "feature_count": count,
+                    }
+                except (OSError, ValueError, RecursionError):
                     continue
-                if fpath.suffix.lower() != ".geojson":
-                    continue
-                identity = self._file_identity(fpath)
-                marker = [str(fpath), *identity]
-                cached = self._hd_layers.get(key)
-                if cached and cached[0] == marker:
-                    count = cached[1]
-                else:
-                    with fpath.open(encoding="utf8") as stream:
-                        data = json.load(stream)
-                    features = data.get("features") if isinstance(data, dict) else None
-                    count = len(features) if (isinstance(features, list)
-                        and data.get("type") == "FeatureCollection" and all(
-                            isinstance(feature, dict) and feature.get("type") == "Feature"
-                            and isinstance(feature.get("geometry"), dict)
-                            and feature["geometry"].get("coordinates") for feature in features
-                        )) else 0
-                    del data, features
-                    self._hd_layers[key] = (marker, count)
-                if not count:
-                    continue
-                version = hashlib.blake2s(repr(marker).encode(), digest_size=10).hexdigest()
-                rel = fpath.relative_to(geo_dir.parent.resolve()).as_posix()
-                layers[key] = {
-                    "path": rel,
-                    "url": f"./api/packs/{pack_id}/files/{rel}?v={version}",
-                    "content_version": version,
-                    "scale": str(meta.get("scale") or "1:10m"),
-                    "bytes": identity[2],
-                    "feature_count": count,
-                }
-            except (OSError, ValueError, RecursionError):
-                continue
+            if dirty:
+                self._persist_hd_meta_cache()
         return {
             "installed": bool(layers),
             "pack_id": pack_id,
@@ -1304,16 +1381,24 @@ class OfflinePackManager:
         """Return Tier 0 Natural Earth vector bundle, wired with installed 1:10m HD pack layers."""
         if self._natural_earth_cache is None:
             if self._natural_earth_path.is_file():
-                self._natural_earth_cache = json.loads(self._natural_earth_path.read_text(encoding="utf-8"))
+                self._natural_earth_cache = _load_bundled_json_cached(self._natural_earth_path)
             elif self._legacy_offline_geo_path.is_file():
-                self._natural_earth_cache = json.loads(self._legacy_offline_geo_path.read_text(encoding="utf-8"))
+                self._natural_earth_cache = _load_bundled_json_cached(self._legacy_offline_geo_path)
             else:
                 self._natural_earth_cache = {"type": "FeatureCollection", "features": [], "cities": []}
 
         base = self._natural_earth_cache
         hd_info = self.get_hd_geo_pack_info()
+        hd_ver = str(hd_info.get("content_version") or "")
+        resp_key = (bool(prefer_hd), hd_ver)
+        cached_resp = self._natural_earth_response_cache.get(resp_key)
+        if cached_resp is not None:
+            return cached_resp
+
         if not hd_info["installed"]:
-            return {**base, "hd_pack": hd_info}
+            out = {**base, "hd_pack": hd_info}
+            self._natural_earth_response_cache[resp_key] = out
+            return out
 
         if prefer_hd:
             countries_meta = hd_info["layers"].get("countries") or hd_info["layers"].get("coastline")
@@ -1322,7 +1407,7 @@ class OfflinePackManager:
                 try:
                     hd_fc = json.loads(hd_path.read_text(encoding="utf-8"))
                     if isinstance(hd_fc, dict) and isinstance(hd_fc.get("features"), list):
-                        return {
+                        out = {
                             **base,
                             "type": "FeatureCollection",
                             "features": hd_fc["features"],
@@ -1333,10 +1418,14 @@ class OfflinePackManager:
                             },
                             "hd_pack": hd_info,
                         }
+                        self._natural_earth_response_cache[resp_key] = out
+                        return out
                 except Exception as exc:
                     diagnostics.logger.warning("Failed to load HD Natural Earth layer %s: %s", hd_path, type(exc).__name__)
 
-        return {**base, "hd_pack": hd_info}
+        out = {**base, "hd_pack": hd_info}
+        self._natural_earth_response_cache[resp_key] = out
+        return out
 
     def get_natural_earth_info(self) -> dict[str, Any]:
         exists = self._natural_earth_path.is_file()

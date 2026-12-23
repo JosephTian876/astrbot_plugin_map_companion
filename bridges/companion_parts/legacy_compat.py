@@ -809,24 +809,33 @@ class LegacyCompatMixin:
             role_id = self.service.resolve_canonical_role_id(str(req.get("role_id") or "") or None)
         since = str(req.get("since") or "").strip() or None
         limit = max(1, min(10, int(req.get("limit") or 5)))
+        # Read first without pre-consuming; only mark consumed after verifying the live grant is still valid!
         candidates = self.service.storage.poll_proactive_candidates(
             role_id,
             since=since,
             limit=limit,
-            mark_consumed=not grant and req.get("mark_consumed") is True,
+            mark_consumed=False,
         )
         if grant and not api.current(grant):
             return []
+        eligible = [item for item in candidates if item.expires_at or not grant]
+        should_consume = req.get("mark_consumed") is True or (grant is not None and req.get("mark_consumed") is not False and req.get("confirm_consume") is True)
+        if should_consume and eligible:
+            if not grant or api.current(grant):
+                self.service.storage.mark_proactive_candidates_consumed(
+                    [item.candidate_id for item in eligible],
+                    role_id=role_id,
+                )
         return [
             {
                 **item.to_dict(),
                 "signal_id": item.candidate_id,
+                "idempotency_key": f"map_proactive:{item.candidate_id}",
                 "summary": " · ".join(v for v in (item.title, item.detail) if v)[:500],
                 "role_id": grant["role_id"] if grant else role_id,
                 **({"window_id": grant["window_id"], "user_id": grant["user_id"]} if grant else {}),
             }
-            for item in candidates
-            if item.expires_at or not grant
+            for item in eligible
         ]
 
     # ------------------------------------- Callback (G): Presence Interaction

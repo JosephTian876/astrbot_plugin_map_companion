@@ -435,7 +435,7 @@ async def h_offline_settings(ctx: RouterContext, req: NeutralRequest) -> HttpRes
 @route_handler("offline_natural_earth")
 async def h_offline_natural_earth(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     return json_result(
-        ctx.service.offline_packs.get_natural_earth(),
+        await asyncio.to_thread(ctx.service.offline_packs.get_natural_earth),
         headers={"Cache-Control": "public, max-age=604800"},
     )
 

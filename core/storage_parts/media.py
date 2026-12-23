@@ -260,6 +260,142 @@ class MediaStorageMixin:
             diagnostics.logger.info("Backfilled %d legacy photo_pins into private_media_files", healed)
         return healed
 
+    # ---------------------------------------------- M3: Legacy Footprint Claim
+    _LEGACY_CLAIM_TABLES: tuple[tuple[str, str], ...] = (
+        ("photo_pins", "photo_pins"),
+        ("travel_album", "travel_album"),
+        ("place_memories", "place_memories"),
+        ("art_jobs", "art_jobs"),
+        ("scene_messages", "scene_messages"),
+    )
+
+    def inspect_unclaimed_legacy_footprints(
+        self,
+        *,
+        role_id: str | None = None,
+        world_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Count legacy rows with ``owner_key=''`` belonging to valid worlds of ``role_id``."""
+        clean_rid = _clean_role(role_id)
+        clean_wid = str(world_id or "").strip()
+        counts: dict[str, int] = {name: 0 for _, name in self._LEGACY_CLAIM_TABLES}
+        with self._lock:
+            if clean_wid:
+                world_rows = self._conn.execute(
+                    "SELECT world_id, role_id FROM worlds WHERE world_id=?",
+                    (clean_wid,),
+                ).fetchall()
+            elif clean_rid:
+                world_rows = self._conn.execute(
+                    "SELECT world_id, role_id FROM worlds WHERE role_id=?",
+                    (clean_rid,),
+                ).fetchall()
+            else:
+                world_rows = self._conn.execute("SELECT world_id, role_id FROM worlds").fetchall()
+            world_ids = [str(r["world_id"]) for r in world_rows]
+            if not world_ids:
+                return {"total": 0, "world_ids": [], "counts": counts}
+            ph = ",".join("?" for _ in world_ids)
+            for table, key in self._LEGACY_CLAIM_TABLES:
+                try:
+                    row = self._conn.execute(
+                        f'SELECT COUNT(*) FROM "{table}" WHERE owner_key = \'\' AND world_id IN ({ph})',
+                        world_ids,
+                    ).fetchone()
+                    counts[key] = int(row[0]) if row else 0
+                except sqlite3.OperationalError:
+                    counts[key] = 0
+        total = sum(counts.values())
+        return {
+            "total": total,
+            "world_ids": world_ids,
+            "counts": counts,
+            "photo_pins": counts["photo_pins"],
+            "travel_album": counts["travel_album"],
+            "place_memories": counts["place_memories"],
+            "art_jobs": counts["art_jobs"],
+            "scene_messages": counts["scene_messages"],
+        }
+
+    def claim_legacy_footprints(
+        self,
+        *,
+        role_id: str,
+        owner_key: str,
+        world_id: str | None = None,
+        photo_pins_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Atomically and idempotently bind legacy ``owner_key=''`` records to a verified private owner."""
+        clean_rid = _clean_role(role_id)
+        clean_owner = str(owner_key or "").strip()
+        clean_wid = str(world_id or "").strip()
+        if not clean_rid or not clean_owner:
+            raise ValueError("需要已验证的私聊主人身份才能认领历史足迹。")
+        live_owner = self.private_owner(clean_rid)
+        if not live_owner or live_owner != clean_owner:
+            raise ValueError("当前窗口身份核验未通过，已取消历史足迹认领。")
+
+        claimed: dict[str, int] = {name: 0 for _, name in self._LEGACY_CLAIM_TABLES}
+        with self.transaction() as conn:
+            if clean_wid:
+                world_rows = conn.execute(
+                    "SELECT world_id, role_id FROM worlds WHERE world_id=? AND role_id=?",
+                    (clean_wid, clean_rid),
+                ).fetchall()
+            else:
+                world_rows = conn.execute(
+                    "SELECT world_id, role_id FROM worlds WHERE role_id=?",
+                    (clean_rid,),
+                ).fetchall()
+            world_ids = [str(r["world_id"]) for r in world_rows]
+            if not world_ids:
+                return {
+                    "ok": True,
+                    "role_id": clean_rid,
+                    "claimed_total": 0,
+                    "already_claimed": True,
+                    "claimed": claimed,
+                    "backfilled_media": 0,
+                }
+            ph = ",".join("?" for _ in world_ids)
+            for table, key in self._LEGACY_CLAIM_TABLES:
+                try:
+                    cur = conn.execute(
+                        f'UPDATE "{table}" '
+                        f"SET owner_key = ?, role_id = CASE WHEN role_id = '' THEN ? ELSE role_id END "
+                        f"WHERE owner_key = '' AND world_id IN ({ph}) AND (role_id = '' OR role_id = ?)",
+                        (clean_owner, clean_rid, *world_ids, clean_rid),
+                    )
+                    claimed[key] = int(cur.rowcount or 0)
+                except sqlite3.OperationalError:
+                    claimed[key] = 0
+            # Also repair any legacy private_media_files entries tied to those claimed photo pins
+            try:
+                conn.execute(
+                    f"UPDATE private_media_files SET owner_key = ?, "
+                    f"role_id = CASE WHEN role_id = '' THEN ? ELSE role_id END "
+                    f"WHERE owner_key = '' AND world_id IN ({ph}) AND (role_id = '' OR role_id = ?)",
+                    (clean_owner, clean_rid, *world_ids, clean_rid),
+                )
+            except sqlite3.OperationalError:
+                pass
+            if sum(claimed.values()) > 0:
+                self._write_revision += 1
+
+        backfilled_media = 0
+        if claimed["photo_pins"] > 0:
+            backfilled_media = self.backfill_legacy_photo_pin_media(photo_pins_dir=photo_pins_dir)
+        total = sum(claimed.values())
+        return {
+            "ok": True,
+            "role_id": clean_rid,
+            "world_ids": world_ids,
+            "claimed_total": total,
+            "already_claimed": total == 0,
+            "claimed": claimed,
+            "backfilled_media": backfilled_media,
+        }
+
     # -------------------------------------------------------------- Photo Pins
     def add_photo_pin(self, pin: PhotoPin) -> PhotoPin:
         owner = self._require_owner(pin.role_id)
@@ -830,6 +966,69 @@ class MediaStorageMixin:
                 (token, kind, str(role_id or "companion").strip() or "companion"),
             )
 
+    _SCENE_AUTO_REASON_ZH: dict[str, str] = {
+        "disabled": "自动绘景开关未开启",
+        "group_scope_disallowed": "群聊视角不触发自动绘景",
+        "sleeping": "伙伴正在休息中，暂不打扰",
+        "target_changed": "目标地点已变化",
+        "in_flight": "已有绘景任务正在后台进行中",
+        "already_cached": "当前场景、时段与天气已有缓存画作，无需重复消耗额度",
+        "image_backend_unavailable": "尚未配置可用的生图服务",
+        "visual_shift_not_worthy": "智能省流判定本次变化细微，已跳过节省生图额度",
+        "cooldown_active": "距离上次绘景间隔未满，冷却保护中",
+        "daily_limit_reached": "已达到今日自动绘景次数上限",
+        "authorization_changed": "窗口身份状态变化，已跳过",
+        "scene_opened": "打开此刻场景自动绘景",
+        "weather_shift": "天气显著转折自动绘景",
+        "mood_shift": "心境变化自动绘景",
+        "story_arc_transition": "连载微剧情新章节自动绘景",
+        "arrival_auto_photo": "抵达新地点自动留影",
+    }
+
+    def _scene_auto_diag_key(self, role_id: str) -> str:
+        rid = str(role_id or "companion").strip() or "companion"
+        owner = self.private_owner(rid) or "standalone"
+        return f"scene_auto_art_diag_v1:{owner}:{rid}"
+
+    def record_scene_auto_art_outcome(
+        self,
+        role_id: str,
+        *,
+        triggered: bool,
+        reason: str,
+        trigger_source: str = "",
+        decision_gate: str = "",
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Persist lightweight last-run / skip diagnostic metadata for clear UI status."""
+        now_iso = (
+            datetime.fromtimestamp(float(now_ts), tz=timezone.utc).isoformat(timespec="seconds")
+            if now_ts is not None
+            else utc_now_iso()
+        )
+        key = self._scene_auto_diag_key(role_id)
+        prev = self.get_setting(key, {})
+        rec = dict(prev) if isinstance(prev, dict) else {}
+        clean_reason = str(reason or "").strip()[:64]
+        rec["last_checked_at"] = now_iso
+        rec["last_outcome"] = "triggered" if triggered else "skipped"
+        if triggered:
+            rec["last_triggered_at"] = now_iso
+            rec["last_trigger_reason"] = clean_reason or str(trigger_source or "scene_opened")
+            rec["last_skip_reason"] = ""
+            rec["last_skip_reason_zh"] = ""
+        else:
+            rec["last_skip_at"] = now_iso
+            rec["last_skip_reason"] = clean_reason
+            rec["last_skip_reason_zh"] = self._SCENE_AUTO_REASON_ZH.get(clean_reason, clean_reason or "已跳过")
+        if decision_gate:
+            rec["last_decision_gate"] = str(decision_gate).strip()[:40]
+        try:
+            self.save_setting(key, rec)
+        except Exception:
+            pass
+        return rec
+
     def get_scene_auto_art_status(
         self,
         role_id: str,
@@ -838,13 +1037,36 @@ class MediaStorageMixin:
         daily_limit: int = 8,
         now_ts: float | None = None,
     ) -> dict[str, Any]:
-        return self.photo_budget_status(
+        base = self.photo_budget_status(
             "scene",
             role_id,
             cooldown_minutes=max(5, min(720, int(cooldown_minutes))),
             daily_limit=max(1, min(50, int(daily_limit))),
             now_ts=now_ts,
         )
+        diag = self.get_setting(self._scene_auto_diag_key(role_id), {})
+        diag_map = dict(diag) if isinstance(diag, dict) else {}
+        last_ts = float(base.get("last_triggered_ts") or 0.0)
+        last_iso = str(diag_map.get("last_triggered_at") or "")
+        if not last_iso and last_ts > 0:
+            last_iso = datetime.fromtimestamp(last_ts, tz=timezone.utc).isoformat(timespec="seconds")
+        skip_reason = str(diag_map.get("last_skip_reason") or "")
+        skip_zh = str(diag_map.get("last_skip_reason_zh") or "")
+        if not skip_zh and skip_reason:
+            skip_zh = self._SCENE_AUTO_REASON_ZH.get(skip_reason, skip_reason)
+        base.update(
+            {
+                "last_triggered_at": last_iso,
+                "last_checked_at": str(diag_map.get("last_checked_at") or ""),
+                "last_outcome": str(diag_map.get("last_outcome") or ("triggered" if last_iso else "idle")),
+                "last_trigger_reason": str(diag_map.get("last_trigger_reason") or ""),
+                "last_skip_at": str(diag_map.get("last_skip_at") or ""),
+                "last_skip_reason": skip_reason,
+                "last_skip_reason_zh": skip_zh,
+                "last_decision_gate": str(diag_map.get("last_decision_gate") or ""),
+            }
+        )
+        return base
 
     def try_reserve_scene_auto_art(
         self,

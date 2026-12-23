@@ -591,10 +591,22 @@ class SceneArtMediaJobsMixin:
            daily limit (``scene_auto_generate_daily_limit``, 1..50, default 8) atomically persisted in SQLite
         6. Detached non-blocking submission via ``submit_art_job(..., wait_for_completion=False)``
         """
-        if not bypass_toggle and not bool(
-            self.service.config.get("scene_auto_generate")
-            or self.service.config.get("auto_generate_scene_art")
-        ):
+        auto_enabled = self.service.config.get("scene_auto_generate")
+        if auto_enabled is None:
+            auto_enabled = self.service.config.get("auto_generate_scene_art", False)
+        if not bypass_toggle and not bool(auto_enabled):
+            try:
+                eff_rid = self.service.resolve_canonical_role_id(role_id)
+                await asyncio.to_thread(
+                    self.service.storage.record_scene_auto_art_outcome,
+                    eff_rid,
+                    triggered=False,
+                    reason="disabled",
+                    trigger_source=reason,
+                    now_ts=now_ts,
+                )
+            except Exception:
+                pass
             return {"ok": True, "triggered": False, "reason": "disabled"}
 
         if str(scope or "private").strip().lower() != "private":
@@ -603,9 +615,25 @@ class SceneArtMediaJobsMixin:
         rid, world, presence, current_place = await asyncio.to_thread(
             self.service.resolve_active_context, role_id=role_id
         )
-        if reason in ("arrival_auto_photo", "autonomous_photo_pin_only"):
+
+        async def _note_outcome(triggered: bool, out_reason: str, gate: str = "") -> None:
+            try:
+                await asyncio.to_thread(
+                    self.service.storage.record_scene_auto_art_outcome,
+                    rid,
+                    triggered=triggered,
+                    reason=out_reason,
+                    trigger_source=reason,
+                    decision_gate=gate,
+                    now_ts=now_ts,
+                )
+            except Exception:
+                pass
+
+        if reason in ("arrival_auto_photo", "autonomous_photo_pin_only", "weather_shift", "mood_shift", "story_arc_transition"):
             comp_snap = await asyncio.to_thread(self.service._get_companion_snapshot_safe, role_id=rid)
             if is_companion_sleeping(comp_snap, now_ts=now_ts):
+                await _note_outcome(False, "sleeping")
                 return {"ok": True, "triggered": False, "reason": "sleeping"}
         target_place = (
             await asyncio.to_thread(self.service.storage.get_place, world.world_id, place_id)
@@ -670,6 +698,7 @@ class SceneArtMediaJobsMixin:
                                 capture=original, lat=original.get("lat"), lng=original.get("lng"),
                             )
                             pin_id = str(pin.get("pin_id") or "")
+                await _note_outcome(False, "already_cached")
                 return {
                     "ok": True,
                     "triggered": False,
@@ -684,6 +713,7 @@ class SceneArtMediaJobsMixin:
 
             backend_avail, _ = self.get_backend_availability()
             if not backend_avail and not self._is_image_backend_patched():
+                await _note_outcome(False, "image_backend_unavailable")
                 return {
                     "ok": True,
                     "triggered": False,
@@ -698,6 +728,7 @@ class SceneArtMediaJobsMixin:
                 reason=reason,
             )
             if not worthy:
+                await _note_outcome(False, "visual_shift_not_worthy", gate=gate_status)
                 return {
                     "ok": True,
                     "triggered": False,
@@ -722,6 +753,7 @@ class SceneArtMediaJobsMixin:
                 now_ts=eff_now,
             )
             if not allowed:
+                await _note_outcome(False, reserve_reason, gate=gate_status)
                 return {
                     "ok": True,
                     "triggered": False,
@@ -775,6 +807,7 @@ class SceneArtMediaJobsMixin:
                     "job": submit_res.get("job"),
                     "signature": sig,
                 }
+            await _note_outcome(True, str(reason or "scene_opened"), gate=gate_status)
             return {
                 "ok": True,
                 "triggered": True,
@@ -788,6 +821,26 @@ class SceneArtMediaJobsMixin:
             }
         finally:
             self._auto_scene_art_pending_roles.discard(pending_role)
+
+    async def maybe_trigger_smart_scene_art(
+        self,
+        *,
+        role_id: str | None = None,
+        reason: str = "weather_shift",
+        snapshot: SceneSnapshot | None = None,
+        scope: str = "private",
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Smart low-frequency wake-up for ``scene_auto_art`` on weather/mood/arc transitions."""
+        allowed_reasons = ("weather_shift", "mood_shift", "story_arc_transition", "scene_opened")
+        eff_reason = reason if reason in allowed_reasons else "weather_shift"
+        return await self.maybe_auto_generate_scene_art(
+            role_id=role_id,
+            snapshot=snapshot,
+            reason=eff_reason,
+            scope=scope,
+            now_ts=now_ts,
+        )
 
     def _job_role_key(self, role_id: str | None) -> str:
         role = self.service.resolve_canonical_role_id(role_id)

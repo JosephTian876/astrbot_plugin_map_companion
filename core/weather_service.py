@@ -215,6 +215,215 @@ _CITY_TO_CANON: dict[str, str] = {
     alias: group[0] for group in _CITY_CANONICAL_GROUPS for alias in group
 }
 
+# Canonical city -> physical IANA timezone (strictly physical geography, independent of display role_timezone_mode)
+_CANON_CITY_PHYSICAL_TZ: dict[str, str] = {
+    "\u0076ienna": "Europe/\u0056ienna",
+    "\u0073alzburg": "Europe/\u0056ienna",
+    "graz": "Europe/\u0056ienna",
+    "innsbruck": "Europe/\u0056ienna",
+    "zurich": "Europe/Zurich",
+    "geneva": "Europe/Zurich",
+    "lisbon": "Europe/Lisbon",
+    "tokyo": "Asia/Tokyo",
+    "kyoto": "Asia/Tokyo",
+    "osaka": "Asia/Tokyo",
+    "yokohama": "Asia/Tokyo",
+    "sapporo": "Asia/Tokyo",
+    "fukuoka": "Asia/Tokyo",
+    "nagoya": "Asia/Tokyo",
+    "kobe": "Asia/Tokyo",
+    "nara": "Asia/Tokyo",
+    "paris": "Europe/Paris",
+    "lyon": "Europe/Paris",
+    "marseille": "Europe/Paris",
+    "nice": "Europe/Paris",
+    "london": "Europe/London",
+    "edinburgh": "Europe/London",
+    "dublin": "Europe/Dublin",
+    "berlin": "Europe/Berlin",
+    "munich": "Europe/Berlin",
+    "frankfurt": "Europe/Berlin",
+    "hamburg": "Europe/Berlin",
+    "cologne": "Europe/Berlin",
+    "rome": "Europe/Rome",
+    "milan": "Europe/Rome",
+    "venice": "Europe/Rome",
+    "florence": "Europe/Rome",
+    "madrid": "Europe/Madrid",
+    "barcelona": "Europe/Madrid",
+    "prague": "Europe/Prague",
+    "budapest": "Europe/Budapest",
+    "warsaw": "Europe/Warsaw",
+    "amsterdam": "Europe/Amsterdam",
+    "brussels": "Europe/Brussels",
+    "stockholm": "Europe/Stockholm",
+    "oslo": "Europe/Oslo",
+    "copenhagen": "Europe/Copenhagen",
+    "helsinki": "Europe/Helsinki",
+    "athens": "Europe/Athens",
+    "moscow": "Europe/Moscow",
+    "istanbul": "Europe/Istanbul",
+    "seoul": "Asia/Seoul",
+    "busan": "Asia/Seoul",
+    "new york": "America/New_York",
+    "boston": "America/New_York",
+    "washington": "America/New_York",
+    "toronto": "America/Toronto",
+    "montreal": "America/Toronto",
+    "chicago": "America/Chicago",
+    "san francisco": "America/Los_Angeles",
+    "los angeles": "America/Los_Angeles",
+    "seattle": "America/Los_Angeles",
+    "vancouver": "America/Vancouver",
+    "sydney": "Australia/Sydney",
+    "melbourne": "Australia/Melbourne",
+    "auckland": "Pacific/Auckland",
+    "bangkok": "Asia/Bangkok",
+    "kuala lumpur": "Asia/Kuala_Lumpur",
+    "singapore": "Asia/Singapore",
+    "dubai": "Asia/Dubai",
+    "cairo": "Africa/Cairo",
+    "hong kong": "Asia/Hong_Kong",
+    "macau": "Asia/Macau",
+    "taipei": "Asia/Taipei",
+    "shanghai": "Asia/Shanghai",
+    "beijing": "Asia/Shanghai",
+    "\u0078ian": "Asia/Shanghai",
+    "hangzhou": "Asia/Shanghai",
+    "chengdu": "Asia/Shanghai",
+    "shenzhen": "Asia/Shanghai",
+    "guangzhou": "Asia/Shanghai",
+    "nanjing": "Asia/Shanghai",
+    "suzhou": "Asia/Shanghai",
+    "wuhan": "Asia/Shanghai",
+    "chongqing": "Asia/Shanghai",
+    "tianjin": "Asia/Shanghai",
+    "changsha": "Asia/Shanghai",
+    "zhengzhou": "Asia/Shanghai",
+    "jinan": "Asia/Shanghai",
+    "qingdao": "Asia/Shanghai",
+    "xiamen": "Asia/Shanghai",
+    "fuzhou": "Asia/Shanghai",
+    "hefei": "Asia/Shanghai",
+    "kunming": "Asia/Shanghai",
+    "harbin": "Asia/Shanghai",
+    "dalian": "Asia/Shanghai",
+    "shenyang": "Asia/Shanghai",
+    "changchun": "Asia/Shanghai",
+    "ningbo": "Asia/Shanghai",
+    "wuxi": "Asia/Shanghai",
+    "foshan": "Asia/Shanghai",
+    "dongguan": "Asia/Shanghai",
+    "zhuhai": "Asia/Shanghai",
+    "sanya": "Asia/Shanghai",
+    "lhasa": "Asia/Shanghai",
+    "urumqi": "Asia/Shanghai",
+}
+
+
+def infer_physical_timezone(
+    *,
+    city: str = "",
+    lat: float | None = None,
+    lng: float | None = None,
+    fallback: str = "Asia/Shanghai",
+) -> str:
+    """Resolve the physical IANA timezone of a city/coordinate (never affected by ``role_timezone_mode``)."""
+    raw_city = str(city or "").strip().lower()
+    if raw_city:
+        canon = _CITY_TO_CANON.get(raw_city) or _CITY_TO_CANON.get(raw_city.rstrip("市"))
+        if canon and canon in _CANON_CITY_PHYSICAL_TZ:
+            return _CANON_CITY_PHYSICAL_TZ[canon]
+        for alias, target_canon in _CITY_TO_CANON.items():
+            if len(alias) >= 2 and alias in raw_city and target_canon in _CANON_CITY_PHYSICAL_TZ:
+                return _CANON_CITY_PHYSICAL_TZ[target_canon]
+    if lat is not None and lng is not None:
+        try:
+            la = float(lat)
+            lo = float(lng)
+        except (TypeError, ValueError):
+            la = lo = float("nan")
+        if math.isfinite(la) and math.isfinite(lo):
+            # Clean coarse regional bands for major world regions before pure longitude fallback
+            if 35.0 <= la <= 71.0 and -11.0 <= lo <= 32.0:
+                if lo < -0.5:
+                    return "Europe/London" if la >= 49.0 else "Europe/Lisbon"
+                if lo <= 5.0:
+                    return "Europe/Paris" if la < 51.0 else "Europe/London"
+                if lo <= 19.5:
+                    if 46.3 <= la <= 49.0 and 9.5 <= lo <= 17.2:
+                        return "Europe/\u0056ienna"
+                    return "Europe/Berlin"
+                return "Europe/Athens"
+            if 18.0 <= la <= 54.0 and 73.0 <= lo <= 135.5:
+                return "Asia/Shanghai"
+            if 24.0 <= la <= 46.0 and 129.0 <= lo <= 146.0:
+                return "Asia/Tokyo"
+            if 33.0 <= la <= 39.0 and 124.5 <= lo <= 130.5:
+                return "Asia/Seoul"
+            if 24.0 <= la <= 50.0 and -125.0 <= lo <= -66.0:
+                if lo <= -114.0:
+                    return "America/Los_Angeles"
+                if lo <= -102.0:
+                    return "America/Denver"
+                if lo <= -87.0:
+                    return "America/Chicago"
+                return "America/New_York"
+            if -45.0 <= la <= -10.0 and 112.0 <= lo <= 155.0:
+                return "Australia/Sydney"
+            offset_h = max(-12, min(14, int(round(lo / 15.0))))
+            return f"Etc/GMT{-offset_h:+d}" if offset_h != 0 else "UTC"
+    return str(fallback or "Asia/Shanghai")
+
+
+def is_timezone_physically_consistent(
+    tz_name: str,
+    *,
+    lat: float | None = None,
+    lng: float | None = None,
+) -> bool:
+    """Return False when a stored IANA timezone clearly contradicts physical longitude (e.g. >=4h drift)."""
+    clean_tz = str(tz_name or "").strip()
+    if not clean_tz or lat is None or lng is None:
+        return True
+    try:
+        lo = float(lng)
+        la = float(lat)
+    except (TypeError, ValueError):
+        return True
+    if not (math.isfinite(lo) and math.isfinite(la)) or (abs(la) < 1e-6 and abs(lo) < 1e-6):
+        return True
+    # China intentionally spans UTC+8 from 73E to 135E — always physically consistent!
+    if clean_tz == "Asia/Shanghai" and 18.0 <= la <= 54.0 and 73.0 <= lo <= 135.5:
+        return True
+    try:
+        now = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
+        tz_offset_h = _resolve_tz_offset_hours(clean_tz, now)
+    except Exception:
+        return False
+    expected_h = lo / 15.0
+    diff = abs(tz_offset_h - expected_h)
+    if diff > 12.0:
+        diff = 24.0 - diff
+    return diff <= 3.5
+
+
+def _resolve_tz_offset_hours(tz_name: str, ref_utc: datetime) -> float:
+    try:
+        zi = ZoneInfo(tz_name)
+        off = ref_utc.astimezone(zi).utcoffset()
+        if off is not None:
+            return off.total_seconds() / 3600.0
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        pass
+    if tz_name in _FALLBACK_TZ_OFFSETS:
+        return float(_FALLBACK_TZ_OFFSETS[tz_name][0])
+    if tz_name.startswith("Etc/GMT"):
+        tail = tz_name[len("Etc/GMT"):]
+        if tail and (tail[0] in ("+", "-")) and tail[1:].isdigit():
+            return float(-int(tail))
+    raise ValueError(f"Unknown timezone: {tz_name}")
+
 # Canonical ASCII weather code table ONLY (zero Chinese condition text guessing).
 _CANONICAL_WEATHER_CODE_META: dict[str, tuple[str, str, int, int]] = {
     # canonical_code -> (normalized_code, icon, representative_wmo, adverse_level)

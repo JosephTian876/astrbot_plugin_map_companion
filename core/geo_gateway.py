@@ -579,6 +579,56 @@ THEME_STYLE_TOKENS: dict[str, dict[str, str]] = {
 }
 
 
+class TileUpstreamError(RuntimeError):
+    """Structured upstream tile/proxy failure carrying sanitized source & HTTP status."""
+
+    def __init__(
+        self,
+        source: str,
+        *,
+        status_code: int = 502,
+        category: str = "upstream_error",
+        detail: str = "",
+    ) -> None:
+        self.source = str(source or "tile").strip()[:64]
+        self.status_code = int(status_code or 502)
+        self.category = str(category or "upstream_error").strip()[:32]
+        self.detail = str(detail or "").strip()[:120]
+        msg = f"Tile upstream {self.source} HTTP {self.status_code} ({self.category})"
+        if self.detail:
+            msg = f"{msg}: {self.detail}"
+        super().__init__(msg)
+
+
+def _classify_upstream_status(status: int) -> str:
+    code = int(status or 0)
+    if code in (204, 404):
+        return "not_found"
+    if code == 429:
+        return "rate_limited"
+    if code in (401, 403):
+        return "auth_rejected"
+    if 500 <= code <= 599:
+        return "upstream_5xx"
+    if code == 0:
+        return "proxy_unreachable"
+    return "upstream_error"
+
+
+def _classify_network_exception(exc: BaseException) -> tuple[int, str]:
+    name = type(exc).__name__.lower()
+    msg = str(exc or "").lower()
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "timeout" in name or "timed out" in msg:
+        return 504, "timeout"
+    if "proxy" in msg or "127.0.0.1" in msg or "localhost" in msg or "connect" in name or "refused" in msg:
+        return 502, "proxy_unreachable"
+    return 502, "upstream_network_error"
+
+
+async def _empty_tile_upstream_error(source: str, status: int) -> TileUpstreamError:
+    return TileUpstreamError(source, status_code=status, category=_classify_upstream_status(status))
+
+
 class GeoGateway:
     """Progressive 4-Tier geo gateway, tile proxy, Google 3D quota fuse, and POI lookup."""
 
@@ -1101,16 +1151,24 @@ class GeoGateway:
         bypass = self._bypass_domains() if spec["use_proxy"] else ["*"]
 
         async def _fetch_upstream() -> tuple[bytes, str]:
-            status, payload, ctype = await http_get_bytes(
-                url,
-                proxy_url=proxy_cfg,
-                bypass_domains=bypass,
-                timeout_seconds=8.0,
-                max_bytes=4 * 1024 * 1024,
-                allow_allowlisted_redirects=True,
-            )
+            try:
+                status, payload, ctype = await http_get_bytes(
+                    url,
+                    proxy_url=proxy_cfg,
+                    bypass_domains=bypass,
+                    timeout_seconds=8.0,
+                    max_bytes=4 * 1024 * 1024,
+                    allow_allowlisted_redirects=True,
+                )
+            except Exception as exc:
+                st, cat = _classify_network_exception(exc)
+                raise TileUpstreamError(normalized, status_code=st, category=cat) from exc
             if status != 200:
-                raise RuntimeError(f"Upstream tile HTTP {status} for {normalized}/{zi}/{xi}/{yi}")
+                raise TileUpstreamError(
+                    normalized,
+                    status_code=status,
+                    category=_classify_upstream_status(status),
+                )
             eff_ctype = ctype or spec["content_type"]
             self.disk_cache.put_mem_and_schedule_disk(
                 disk_key,
@@ -1193,6 +1251,7 @@ class GeoGateway:
         y: int,
         *,
         wait_for_completion: bool = False,
+        loop: asyncio.AbstractEventLoop | None = None,
     ) -> dict[str, Any] | Awaitable[dict[str, Any]]:
         """Rate-limited background neighborhood tile prefetch (<= 8 neighbors, memory-only for Esri/AMap).
 
@@ -1316,16 +1375,31 @@ class GeoGateway:
             return _warm_batch()
 
         if to_fetch:
-            try:
-                loop = asyncio.get_running_loop()
-                task: asyncio.Task[Any] = loop.create_task(
-                    _warm_batch(),
-                    name=f"map_prefetch_{normalized}_{int(z)}_{int(x)}_{int(y)}",
-                )
-                self._prefetch_tasks.add(task)
-                task.add_done_callback(self._prefetch_tasks.discard)
-            except RuntimeError:
-                pass
+            target_loop = loop
+            if target_loop is None:
+                try:
+                    target_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    target_loop = None
+            if target_loop is not None and not target_loop.is_closed():
+                def _spawn() -> None:
+                    task: asyncio.Task[Any] = target_loop.create_task(
+                        _warm_batch(),
+                        name=f"map_prefetch_{normalized}_{int(z)}_{int(x)}_{int(y)}",
+                    )
+                    self._prefetch_tasks.add(task)
+                    task.add_done_callback(self._prefetch_tasks.discard)
+
+                try:
+                    if asyncio.get_running_loop() is target_loop:
+                        _spawn()
+                    else:
+                        target_loop.call_soon_threadsafe(_spawn)
+                except RuntimeError:
+                    try:
+                        target_loop.call_soon_threadsafe(_spawn)
+                    except RuntimeError:
+                        pass
         return summary
 
     async def shutdown_prefetch(self) -> None:
@@ -1374,7 +1448,7 @@ class GeoGateway:
             and not self._probe_target()
         )
         if is_ofm_direct_style and time.monotonic() < self._openfreemap_direct_fail_until:
-            raise RuntimeError("OpenFreeMap direct style probe in fast-fail cooldown")
+            raise TileUpstreamError(clean_host_initial or "openfreemap", status_code=503, category="cooldown")
 
         async def _fetch_upstream() -> tuple[bytes, str]:
             if is_ofm_direct_style:
@@ -1412,11 +1486,19 @@ class GeoGateway:
                             self._openfreemap_direct_fail_until = 0.0
                         last_exc = None
                         break
-                    last_exc = RuntimeError(f"Upstream tile/style HTTP {status}")
+                    last_exc = TileUpstreamError(
+                        clean_host_initial or "tile_proxy",
+                        status_code=status,
+                        category=_classify_upstream_status(status),
+                    )
                     if status < 500 and status != 429:
                         break
                 except Exception as exc:
-                    last_exc = exc
+                    if isinstance(exc, TileUpstreamError):
+                        last_exc = exc
+                    else:
+                        st, cat = _classify_network_exception(exc)
+                        last_exc = TileUpstreamError(clean_host_initial or "tile_proxy", status_code=st, category=cat)
                 if attempt + 1 < max_attempts:
                     await asyncio.sleep(0.25 * (attempt + 1) if is_vector_tile else 0.35)
             if last_exc is not None:
@@ -1426,7 +1508,11 @@ class GeoGateway:
             if status != 200:
                 if is_ofm_direct_style:
                     self._openfreemap_direct_fail_until = time.monotonic() + 120.0
-                raise RuntimeError(f"Upstream tile/style HTTP {status}")
+                raise TileUpstreamError(
+                    clean_host_initial or "tile_proxy",
+                    status_code=status,
+                    category=_classify_upstream_status(status),
+                )
             eff_ctype = ctype or ("application/json" if clean_path_initial.endswith(".json") else "application/octet-stream")
             parsed_clean = urlparse(clean_url)
             low_u = clean_url.lower()
@@ -1561,6 +1647,23 @@ class GeoGateway:
                 return {"id": item_id, "ok": False, "status": 403, "content_type": "", "b64": "", "error": str(exc)}
             except FileNotFoundError:
                 return {"id": item_id, "ok": False, "status": 404, "content_type": "", "b64": "", "error": "未找到目标瓦片资源"}
+            except TileUpstreamError as exc:
+                if exc.status_code in (204, 404):
+                    return {"id": item_id, "ok": True, "status": 204, "empty": True, "content_type": "image/png", "b64": ""}
+                diagnostics.logger.warning(
+                    "Batch tile upstream unavailable (source=%s status=%d category=%s)",
+                    exc.source,
+                    exc.status_code,
+                    exc.category,
+                )
+                return {
+                    "id": item_id,
+                    "ok": False,
+                    "status": 429 if exc.status_code == 429 else (503 if exc.status_code == 503 else 502),
+                    "content_type": "",
+                    "b64": "",
+                    "error": f"上游瓦片暂不可用 ({exc.source}:{exc.status_code})",
+                }
             except Exception as exc:
                 diagnostics.logger.warning("Batch tile fetch failed (%s)", type(exc).__name__)
                 return {"id": item_id, "ok": False, "status": 502, "content_type": "", "b64": "", "error": "上游瓦片服务暂不可用"}

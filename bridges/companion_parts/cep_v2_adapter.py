@@ -954,16 +954,33 @@ class CepV2AdapterMixin:
         grant = None
         if isinstance(api, ExtensionWindow):
             grant = self._window_target(user_id=user_id, role_id=role_id)
-            if not grant or "afterglow.record" not in grant.get("capabilities", ()):
-                return {"ok": False, "reason": "capability_denied"}
+            if not grant:
+                out = {"ok": False, "reason": "window_unbound"}
+                self._last_afterglow_diag = out
+                return out
+            if "afterglow.record" not in grant.get("capabilities", ()):
+                perms = api.permissions(role_id=role_id)
+                unavailable = set(perms.get("unavailable") or ())
+                reason = "host_capability_missing" if "afterglow.record" in unavailable else "capability_denied"
+                out = {
+                    "ok": False,
+                    "reason": reason,
+                    "missing_capability": "afterglow.record",
+                    "host_offered": "afterglow.record" not in unavailable,
+                }
+                self._last_afterglow_diag = out
+                return out
         caps = self._peer(api)
         rec_fn = caps.get("record_external_afterglow") if caps is not None else None
         if rec_fn is None:
-            return {"ok": False, "reason": "cep_v2_afterglow_absent"}
+            out = {"ok": False, "reason": "cep_v2_afterglow_absent", "host_offered": False}
+            self._last_afterglow_diag = out
+            return out
         if grant:
             eff_uid, eff_rid = grant["user_id"], grant["role_id"]
         else:
             eff_uid, eff_rid = self._resolve_bound_identity(api, user_id=user_id, role_id=role_id)
+        eff_event_id = str(event_id or uuid4().hex).strip()[:96]
         offered = {
             "user_id": eff_uid,
             "role_id": eff_rid,
@@ -973,22 +990,63 @@ class CepV2AdapterMixin:
             "mood_cue": _truncate_chars(mood_cue, 80),
             "ttl_seconds": max(60, min(86400, int(ttl_seconds or 7200))),
             "metadata": dict(metadata or {}),
+            "idempotency_key": eff_event_id,
             **({"authorization_version": grant["authorization_version"]} if grant else {}),
         }
         call_kwargs = rec_fn.filter_kwargs(offered)
         if rec_fn.missing_required(1, call_kwargs):
-            return {"ok": False, "reason": "api_signature_incompatible"}
+            out = {"ok": False, "reason": "api_signature_incompatible"}
+            self._last_afterglow_diag = out
+            return out
         try:
-            res = rec_fn.call(str(event_id or uuid4().hex), **call_kwargs)
+            res = rec_fn.call(eff_event_id, **call_kwargs)
             if inspect.isawaitable(res):
                 try:
                     task = asyncio.get_running_loop().create_task(res)
                     task.add_done_callback(lambda t: t.cancelled() or t.exception())
-                    return {"ok": True, "scheduled": True}
+                    out = {"ok": True, "scheduled": True, "event_id": eff_event_id, "ttl_seconds": offered["ttl_seconds"]}
+                    self._last_afterglow_diag = out
+                    return out
                 except RuntimeError:
                     discard_awaitable(res)
-                    return {"ok": False, "reason": "async_requires_loop"}
-            return {"ok": _peer_result_ok(res), "result": dict(res) if isinstance(res, Mapping) else res}
+                    out = {"ok": False, "reason": "async_requires_loop"}
+                    self._last_afterglow_diag = out
+                    return out
+            ok_flag = _peer_result_ok(res)
+            out = {
+                "ok": ok_flag,
+                "event_id": eff_event_id,
+                "ttl_seconds": offered["ttl_seconds"],
+                "result": dict(res) if isinstance(res, Mapping) else res,
+            }
+            if not ok_flag and isinstance(res, Mapping):
+                out["reason"] = str(res.get("reason") or res.get("error") or "rejected")
+            self._last_afterglow_diag = out
+            return out
         except Exception as exc:
             diagnostics.logger.debug("CEP v2 record_external_afterglow failed: %s", type(exc).__name__)
-            return {"ok": False, "reason": str(exc)}
+            out = {"ok": False, "reason": str(exc)}
+            self._last_afterglow_diag = out
+            return out
+
+    def get_afterglow_diagnostics(self) -> dict[str, Any]:
+        """Return diagnostic status of ``afterglow.record`` capability and last push attempt."""
+        api = self._available_api()
+        offered = False
+        granted = False
+        if isinstance(api, ExtensionWindow):
+            perms = api.permissions()
+            unavailable = set(perms.get("unavailable") or ())
+            granted_set = set(perms.get("granted") or ())
+            offered = "afterglow.record" not in unavailable
+            granted = bool(perms.get("bound") and "afterglow.record" in granted_set)
+        elif api is not None:
+            caps = self._peer(api)
+            offered = bool(caps is not None and caps.get("record_external_afterglow") is not None)
+            granted = offered
+        return {
+            "capability": "afterglow.record",
+            "host_offered": offered,
+            "granted": granted,
+            "last_result": dict(getattr(self, "_last_afterglow_diag", {}) or {}),
+        }

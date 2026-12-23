@@ -508,36 +508,51 @@ class MediaBridgeMixin:
         # Priority 0: CEP v2 companion.external-proactive.v1 — submit_proactive_signal
         pro_sig = probe_callable(api, "submit_proactive_signal")
         if pro_sig is not None:
+            grant = None
+            if isinstance(api, ExtensionWindow):
+                grant = self._window_target(user_id=eff_uid, role_id=eff_rid)
+                if not grant or "proactive.signal" not in grant.get("capabilities", ()):
+                    return {"submitted": False, "fallback_pin_only": True, "reason": "capability_denied"}
+                eff_uid, eff_rid = grant["user_id"], grant["role_id"]
             place_name = str(req.get("place_name") or req.get("place_id") or "新地点").strip()
             summary = _truncate_chars(
                 str(req.get("caption") or req.get("summary") or f"刚抵达{place_name}并拍下留影"),
                 240,
             )
-            sig_id = str(req.get("signal_id") or req.get("pin_id") or f"map_photo_{uuid4().hex[:10]}")
+            sig_id = str(req.get("signal_id") or req.get("candidate_id") or req.get("pin_id") or f"map_photo_{uuid4().hex[:10]}")
+            idem_key = str(req.get("idempotency_key") or f"map_proactive:{sig_id}")
+            facts_payload = {
+                "schema": EXTERNAL_PROACTIVE_SCHEMA,
+                "place_id": str(req.get("place_id") or ""),
+                "place_name": place_name,
+                "city": str(req.get("city") or ""),
+                "weather": str(req.get("weather_label") or req.get("weather") or ""),
+                "pin_id": str(req.get("pin_id") or ""),
+                "event_type": str(req.get("event_type") or ""),
+            }
+            if isinstance(req.get("facts"), Mapping):
+                facts_payload.update({str(k): v for k, v in req["facts"].items()})
             offered_sig: dict[str, Any] = {
                 "user_id": eff_uid,
                 "role_id": eff_rid,
                 "source_plugin": PLUGIN_ID,
                 "purpose": str(req.get("purpose") or "map_arrival_photo"),
                 "summary": summary,
-                "facts": {
-                    "schema": EXTERNAL_PROACTIVE_SCHEMA,
-                    "place_id": str(req.get("place_id") or ""),
-                    "place_name": place_name,
-                    "city": str(req.get("city") or ""),
-                    "weather": str(req.get("weather_label") or req.get("weather") or ""),
-                    "pin_id": str(req.get("pin_id") or ""),
-                },
+                "facts": facts_payload,
                 "urgency": str(req.get("urgency") or "ambient"),
                 "media_ref": str(req.get("image_path") or req.get("thumb_ref") or req.get("art_key") or ""),
-                "ttl_seconds": 1800,
-                "idempotency_key": str(req.get("idempotency_key") or sig_id),
+                "ttl_seconds": max(300, min(14400, int(req.get("ttl_seconds") or 1800))),
+                "idempotency_key": idem_key,
+                **({"authorization_version": grant["authorization_version"]} if grant else {}),
             }
             sig_kwargs = pro_sig.filter_kwargs(offered_sig)
             if not pro_sig.missing_required(1, sig_kwargs):
                 try:
                     res = await settle_awaitable(pro_sig.call(sig_id, **sig_kwargs), timeout=15.0)
-                    return _normalize_proactive_response(res)
+                    normalized = _normalize_proactive_response(res)
+                    normalized["idempotency_key"] = idem_key
+                    normalized["signal_id"] = sig_id
+                    return normalized
                 except Exception as exc:
                     diagnostics.logger.debug("CEP v2 submit_proactive_signal failed: %s", type(exc).__name__)
                     return {"submitted": False, "fallback_pin_only": True, "reason": f"error:{exc}"}
@@ -568,6 +583,96 @@ class MediaBridgeMixin:
         except Exception as exc:
             diagnostics.logger.debug("submit_autonomous_photo_moment bridge call failed: %s", type(exc).__name__)
             return {"submitted": False, "fallback_pin_only": True, "reason": f"error:{exc}"}
+
+    async def dispatch_proactive_candidate_async(
+        self,
+        cand: Any,
+        *,
+        world_id: str = "",
+        role_id: str = "",
+        host_api: Any | None = None,
+    ) -> dict[str, Any]:
+        """Submit a stored ``ProactiveCandidate`` via CEP v2 ``submit_proactive_signal`` with ``idempotency_key``.
+
+        Marks ``consumed=1`` in SQLite STRICTLY AFTER confirmed host acceptance!
+        """
+        cid = str(getattr(cand, "candidate_id", "") or (cand.get("candidate_id") if isinstance(cand, Mapping) else "")).strip()
+        if not cid:
+            return {"submitted": False, "consumed": False, "reason": "missing_candidate_id"}
+        eff_rid = str(
+            role_id
+            or getattr(cand, "role_id", "")
+            or (cand.get("role_id") if isinstance(cand, Mapping) else "")
+            or self.service._primary_role_id()
+        ).strip()
+        title = str(getattr(cand, "title", "") or (cand.get("title") if isinstance(cand, Mapping) else "")).strip()
+        detail = str(getattr(cand, "detail", "") or (cand.get("detail") if isinstance(cand, Mapping) else "")).strip()
+        ev_type = str(getattr(cand, "event_type", "") or (cand.get("event_type") if isinstance(cand, Mapping) else "journey")).strip()
+        place_id = str(getattr(cand, "place_id", "") or (cand.get("place_id") if isinstance(cand, Mapping) else "")).strip()
+        summary = " · ".join(part for part in (title, detail) if part)[:240]
+        idem_key = f"map_proactive:{cid}"
+
+        res = await self.submit_autonomous_photo_moment(
+            {
+                "role_id": eff_rid,
+                "signal_id": cid,
+                "candidate_id": cid,
+                "idempotency_key": idem_key,
+                "purpose": f"map_{ev_type}",
+                "event_type": ev_type,
+                "place_id": place_id,
+                "place_name": title or place_id or "旅途节点",
+                "summary": summary,
+                "urgency": "ambient",
+                "facts": {
+                    "candidate_id": cid,
+                    "world_id": str(world_id or ""),
+                    "event_type": ev_type,
+                    "place_id": place_id,
+                },
+            },
+            host_api=host_api,
+        )
+        submitted = bool(isinstance(res, Mapping) and res.get("submitted") is True)
+        consumed_count = 0
+        if submitted:
+            consumed_count = await asyncio.to_thread(
+                self.service.storage.mark_proactive_candidates_consumed,
+                [cid],
+                role_id=eff_rid,
+            )
+        return {
+            **dict(res if isinstance(res, Mapping) else {}),
+            "candidate_id": cid,
+            "idempotency_key": idem_key,
+            "submitted": submitted,
+            "consumed": bool(consumed_count > 0),
+        }
+
+    async def drain_pending_proactive_candidates_async(
+        self,
+        role_id: str = "",
+        *,
+        limit: int = 5,
+        host_api: Any | None = None,
+    ) -> dict[str, Any]:
+        """Best-effort drain of unconsumed proactive candidates via CEP v2 ``submit_proactive_signal``."""
+        eff_rid = self.service.resolve_canonical_role_id(role_id or None)
+        pending = await asyncio.to_thread(
+            self.service.storage.poll_proactive_candidates,
+            eff_rid,
+            limit=limit,
+            mark_consumed=False,
+        )
+        submitted = 0
+        consumed = 0
+        for item in pending:
+            r = await self.dispatch_proactive_candidate_async(item, role_id=eff_rid, host_api=host_api)
+            if r.get("submitted"):
+                submitted += 1
+            if r.get("consumed"):
+                consumed += 1
+        return {"checked": len(pending), "submitted": submitted, "consumed": consumed}
 
     # ---------------------- Best-Effort External Album Registration (v2.4.2+)
     async def record_external_album_image(

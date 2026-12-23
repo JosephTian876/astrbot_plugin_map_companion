@@ -777,9 +777,12 @@ async def memory_atlas_jump(ctx: RouterContext, req: NeutralRequest) -> HttpResu
             "user_id": _user_id(req) or "",
         }
         if callable(jump_fn):
-            res = jump_fn(**kwargs)
-            if inspect.isawaitable(res):
-                res = await res
+            if inspect.iscoroutinefunction(jump_fn):
+                res = await jump_fn(**kwargs)
+            else:
+                res = await asyncio.to_thread(jump_fn, **kwargs)
+                if inspect.isawaitable(res):
+                    res = await res
             return ok(res if isinstance(res, dict) else {"ok": True})
         query = {"view": kwargs["view"], "tab": kwargs["tab"], "dim": kwargs["dim"]}
         for k in ("geo_place_id", "place_name", "memory_id", "world_id"):
@@ -802,7 +805,7 @@ async def memory_atlas_jump(ctx: RouterContext, req: NeutralRequest) -> HttpResu
 
 @route_handler("worlds")
 async def worlds(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    return ok(ctx.service.list_worlds(role_id=req.q("role_id") or None))
+    return ok(await asyncio.to_thread(ctx.service.list_worlds, role_id=req.q("role_id") or None))
 
 
 # --------------------------------------------------------------- Photos & memories
@@ -877,7 +880,7 @@ async def providers(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 @route_handler("skills_tools")
 async def skills_tools(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        return ok(ctx.service.get_skill_tools_status())
+        return ok(await asyncio.to_thread(ctx.service.get_skill_tools_status))
     except Exception as exc:
         return safe_handler_error("route:skills_tools", exc, "查询内置技能工具列表失败，请稍后重试。", prefix="查询内置技能工具列表失败：")
 
@@ -989,7 +992,11 @@ async def geo_solar(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 async def google3d_session(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
-        return ok(ctx.service.request_google3d_session(force_new=bool(payload.get("force_new", False))))
+        res = await asyncio.to_thread(
+            ctx.service.request_google3d_session,
+            force_new=bool(payload.get("force_new", False)),
+        )
+        return ok(res)
     except Exception as exc:
         return safe_handler_error("route:google3d_session", exc, "获取 3D 地图会话失败，请稍后重试。")
 
@@ -1066,7 +1073,7 @@ async def wishlist_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 async def offline_geo(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     detail = str(req.q("detail") or "").strip().lower()
     prefer_hd = detail in ("hd", "10m", "high", "1", "true")
-    return json_result(ctx.service.get_offline_geo(prefer_hd=prefer_hd))
+    return json_result(await asyncio.to_thread(ctx.service.get_offline_geo, prefer_hd=prefer_hd))
 
 
 @route_handler("user_return_home")
@@ -1150,6 +1157,27 @@ async def tile(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     except FileNotFoundError:
         return err("未找到目标瓦片资源", 404)
     except Exception as exc:
+        if getattr(exc, "status_code", None) in (204, 404) and getattr(exc, "category", "") == "not_found":
+            return empty(
+                204,
+                headers={
+                    "Cache-Control": "public, max-age=3600",
+                    "X-Content-Type-Options": "nosniff",
+                    "X-MC-Tile-Status": "empty-404",
+                },
+            )
+        src_lbl = getattr(exc, "source", "")
+        st_code = getattr(exc, "status_code", 0)
+        cat_lbl = getattr(exc, "category", "")
+        if src_lbl and st_code:
+            diagnostics.logger.warning(
+                "route:tile upstream unavailable (source=%s status=%s category=%s)",
+                src_lbl,
+                st_code,
+                cat_lbl or "error",
+            )
+            http_st = 429 if st_code == 429 else (503 if st_code == 503 else 502)
+            return err(f"上游瓦片服务暂不可用（{src_lbl}:{st_code}），请稍后重试。", http_st)
         return internal_error("route:tile", exc, "上游瓦片服务暂不可用，请稍后重试。", status=502)
 
 
@@ -1173,6 +1201,20 @@ async def tile_b64(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     except FileNotFoundError:
         return err("未找到目标瓦片资源", 404)
     except Exception as exc:
+        if getattr(exc, "status_code", None) in (204, 404) and getattr(exc, "category", "") == "not_found":
+            return ok({"content_type": "image/png", "base64": "", "empty": True, "status": 204})
+        src_lbl = getattr(exc, "source", "")
+        st_code = getattr(exc, "status_code", 0)
+        cat_lbl = getattr(exc, "category", "")
+        if src_lbl and st_code:
+            diagnostics.logger.warning(
+                "route:tile_b64 upstream unavailable (source=%s status=%s category=%s)",
+                src_lbl,
+                st_code,
+                cat_lbl or "error",
+            )
+            http_st = 429 if st_code == 429 else (503 if st_code == 503 else 502)
+            return err(f"上游瓦片服务暂不可用（{src_lbl}:{st_code}），请稍后重试。", http_st)
         return internal_error("route:tile_b64", exc, "上游瓦片服务暂不可用，请稍后重试。", status=502)
 
 
@@ -1204,7 +1246,17 @@ async def tiles_prefetch(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             y = int(payload["y"])
         except (KeyError, TypeError, ValueError):
             return err("瓦片坐标参数 z/x/y 无效", 400)
-        return ok(ctx.service.geo_gateway.schedule_neighbor_prefetch(provider, z, x, y))
+        loop = asyncio.get_running_loop()
+        return ok(
+            await asyncio.to_thread(
+                ctx.service.geo_gateway.schedule_neighbor_prefetch,
+                provider,
+                z,
+                x,
+                y,
+                loop=loop,
+            )
+        )
     except PermissionError as exc:
         return err(sanitize_user_error(exc, "禁止预热目标瓦片源"), 403)
     except ValueError as exc:
@@ -1321,6 +1373,28 @@ async def tile_proxy(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
                     "X-MC-Fallback": "empty-sprite",
                 },
             )
+        if getattr(exc, "status_code", None) in (204, 404) and getattr(exc, "category", "") == "not_found":
+            if low_url.endswith((".pbf", ".png", ".jpg", ".jpeg", ".webp", ".mvt")):
+                return empty(
+                    204,
+                    headers={
+                        "Cache-Control": "public, max-age=3600",
+                        "X-Content-Type-Options": "nosniff",
+                        "X-MC-Tile-Status": "empty-404",
+                    },
+                )
+        src_lbl = getattr(exc, "source", "")
+        st_code = getattr(exc, "status_code", 0)
+        cat_lbl = getattr(exc, "category", "")
+        if src_lbl and st_code:
+            diagnostics.logger.warning(
+                "route:tile_proxy upstream unavailable (source=%s status=%s category=%s)",
+                src_lbl,
+                st_code,
+                cat_lbl or "error",
+            )
+            http_st = 429 if st_code == 429 else (503 if st_code == 503 else 502)
+            return err(f"瓦片或样式代理暂不可用（{src_lbl}:{st_code}），请稍后重试。", http_st)
         return internal_error("route:tile_proxy", exc, "瓦片或样式代理暂不可用，请稍后重试。", status=502)
 
 
@@ -1349,6 +1423,22 @@ async def tile_proxy_b64(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     except PermissionError as exc:
         return err(sanitize_user_error(exc, "禁止代理目标地址"), 403)
     except Exception as exc:
+        low_url = target_url.lower()
+        if getattr(exc, "status_code", None) in (204, 404) and getattr(exc, "category", "") == "not_found":
+            if low_url.endswith((".pbf", ".png", ".jpg", ".jpeg", ".webp", ".mvt")):
+                return ok({"content_type": "image/png", "base64": "", "empty": True, "status": 204})
+        src_lbl = getattr(exc, "source", "")
+        st_code = getattr(exc, "status_code", 0)
+        cat_lbl = getattr(exc, "category", "")
+        if src_lbl and st_code:
+            diagnostics.logger.warning(
+                "route:tile_proxy_b64 upstream unavailable (source=%s status=%s category=%s)",
+                src_lbl,
+                st_code,
+                cat_lbl or "error",
+            )
+            http_st = 429 if st_code == 429 else (503 if st_code == 503 else 502)
+            return err(f"瓦片或样式代理暂不可用（{src_lbl}:{st_code}），请稍后重试。", http_st)
         return internal_error("route:tile_proxy_b64", exc, "瓦片或样式代理暂不可用，请稍后重试。", status=502)
 
 
@@ -1487,7 +1577,7 @@ async def packs_download(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 async def packs_pause(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
-        return ok(ctx.service.pause_expansion_pack_download(payload))
+        return ok(await asyncio.to_thread(ctx.service.pause_expansion_pack_download, payload))
     except ValueError as exc:
         return err(sanitize_user_error(exc), 400)
     except Exception as exc:
@@ -1498,7 +1588,7 @@ async def packs_pause(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 async def packs_cancel(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
-        return ok(ctx.service.cancel_expansion_pack_download(payload))
+        return ok(await asyncio.to_thread(ctx.service.cancel_expansion_pack_download, payload))
     except ValueError as exc:
         return err(sanitize_user_error(exc), 400)
     except Exception as exc:

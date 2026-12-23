@@ -7,6 +7,7 @@ Pure ``core/`` module: ZERO AstrBot / aiohttp / quart / bridges imports.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import sqlite3
 from collections.abc import Mapping
@@ -731,11 +732,21 @@ class PresenceItineraryMixin(MapServiceBase):
                     )
                     if cand is not None:
                         self.storage.add_proactive_candidate(cand, world_id=world.world_id)
+                        return self.get_itinerary(role_id=rid, world_id=world.world_id), cand
                 except Exception:
                     pass
-                return self.get_itinerary(role_id=rid, world_id=world.world_id)
+                return self.get_itinerary(role_id=rid, world_id=world.world_id), None
 
-            itin_payload = await asyncio.to_thread(_departure_candidate_sync)
+            itin_payload, departed_cand = await asyncio.to_thread(_departure_candidate_sync)
+            if departed_cand is not None:
+                dispatch_fn = getattr(self, "_proactive_dispatch_fn", None)
+                if callable(dispatch_fn):
+                    try:
+                        coro = dispatch_fn(departed_cand, world_id=world.world_id, role_id=rid)
+                        if inspect.isawaitable(coro):
+                            asyncio.get_running_loop().create_task(coro)
+                    except Exception:
+                        pass
             self._schedule_host_presence_notify(
                 action="itinerary_departed",
                 role_id=rid,

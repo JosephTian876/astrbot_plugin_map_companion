@@ -171,6 +171,38 @@ class PresenceStorageMixin:
             cur = self._conn.execute("DELETE FROM presence_state WHERE role_id=?", (rid,))
             return int(cur.rowcount or 0) > 0
 
+    def cleanup_orphan_presence_rows(self) -> list[str]:
+        """Safely retire orphaned ``presence_state`` rows whose ``role_id`` owns no world.
+
+        Only deletes an orphan row (e.g. legacy ``role_id='companion'`` left after migrating to
+        a canonical ``role-*`` ID) when at least one valid world-owning ``presence_state`` row
+        already exists, guaranteeing single-role fresh DBs are never touched.
+        """
+        removed: list[str] = []
+        with self.transaction() as conn:
+            valid_rows = conn.execute(
+                "SELECT p.role_id FROM presence_state p "
+                "INNER JOIN worlds w ON w.world_id = p.world_id AND w.role_id = p.role_id"
+            ).fetchall()
+            if not valid_rows:
+                return removed
+            world_owners = {
+                str(r["role_id"])
+                for r in conn.execute("SELECT DISTINCT role_id FROM worlds").fetchall()
+                if r["role_id"]
+            }
+            all_presences = [
+                str(r["role_id"])
+                for r in conn.execute("SELECT role_id FROM presence_state").fetchall()
+                if r["role_id"]
+            ]
+            orphans = [rid for rid in all_presences if rid not in world_owners]
+            for rid in orphans:
+                cur = conn.execute("DELETE FROM presence_state WHERE role_id=?", (rid,))
+                if int(cur.rowcount or 0) > 0:
+                    removed.append(rid)
+        return removed
+
     # ------------------------------------------------------------ Journey Logs
     def add_journey_log(self, log: JourneyLog) -> JourneyLog:
         with self._lock:
@@ -541,3 +573,26 @@ class PresenceStorageMixin:
                     ids,
                 )
         return items
+
+    def mark_proactive_candidates_consumed(
+        self,
+        candidate_ids: list[str] | tuple[str, ...],
+        *,
+        role_id: str | None = None,
+    ) -> int:
+        """Mark exact confirmed proactive candidate IDs as consumed (never pre-consume on failure)."""
+        clean_ids = [str(cid or "").strip() for cid in (candidate_ids or ()) if str(cid or "").strip()]
+        if not clean_ids:
+            return 0
+        placeholders = ",".join("?" for _ in clean_ids)
+        clauses = [f"candidate_id IN ({placeholders})", "consumed=0"]
+        params: list[Any] = list(clean_ids)
+        if role_id is not None:
+            clauses.append("role_id=?")
+            params.append(_clean_role(role_id))
+        with self._lock:
+            cur = self._conn.execute(
+                f"UPDATE proactive_candidates SET consumed=1 WHERE {' AND '.join(clauses)}",
+                params,
+            )
+            return int(cur.rowcount or 0)
