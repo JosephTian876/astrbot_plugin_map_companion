@@ -342,7 +342,7 @@ export class PerformanceTunerPage {
     return this._clientHw;
   }
 
-  hydrateOnBoot() { return this.load({ boot: true }); }
+  hydrateOnBoot(b = null) { const p = b?.performance_tuning; if (p?.values && !this.state.data) { this._ingestData(p); applyClientPerformancePlan(p, this.app); } return this.load({ boot: true }); }
 
   _ingestData(data) {
     if (!data || typeof data !== "object") return;

@@ -650,7 +650,7 @@ function buildAvatarStampHtml(src, fallbackLabel) {
 export function openJourneyPostcardModal(entry, { app = null, state = {}, onToast = () => {} } = {}) {
   if (typeof document === "undefined") return null;
   if (typeof _activeClose === "function") {
-    try { _activeClose(); } catch (_) {}
+    try { _activeClose({ immediate: true }); } catch (_) {}
     _activeClose = null;
   }
 
@@ -665,7 +665,7 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
 
   backdrop = document.createElement("div");
   backdrop.id = "mc-journey-postcard-modal";
-  backdrop.className = "mc-jp-backdrop";
+  backdrop.className = "mc-jp-backdrop is-open";
   backdrop.setAttribute("role", "dialog");
   backdrop.setAttribute("aria-modal", "true");
   backdrop.setAttribute("aria-label", `时光明信片：${model.placeName}`);
@@ -846,7 +846,7 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
       card.classList.toggle("is-flipped", flipped);
       card.setAttribute("aria-pressed", String(flipped));
       if (flipShadowTimer) clearTimeout(flipShadowTimer);
-      flipShadowTimer = setTimeout(() => card.classList.remove("is-flipping"), 460);
+      flipShadowTimer = setTimeout(() => card.classList.remove("is-flipping"), 560);
     }
     if (flipBtn) flipBtn.textContent = flipped ? "🔄 翻回正面" : "🔄 翻看背面";
     app?.mobileUx?.bridge?.triggerHaptic?.("light");
@@ -860,7 +860,7 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
   const unsubscribe = store.subscribe(() => {
     if (target !== store.target || entry?.entry_id && store.deletedAlbumIds.has(entry.entry_id)) close();
   });
-  const close = () => {
+  const close = ({ immediate = false } = {}) => {
     if (closed) return;
     closed = true;
     lifetime.abort();
@@ -871,7 +871,16 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
     if (typeof window !== "undefined" && window.__MC_CLOSE_JOURNEY_POSTCARD__ === close) {
       window.__MC_CLOSE_JOURNEY_POSTCARD__ = null;
     }
-    backdrop.remove();
+    const reduced = typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    const canAnimate = !immediate && !reduced && typeof setTimeout === "function" && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function";
+    if (canAnimate) {
+      backdrop.inert = true;
+      backdrop.classList?.remove?.("is-open");
+      backdrop.classList?.add?.("is-closing");
+      setTimeout(() => { backdrop.remove(); }, 185);
+    } else {
+      backdrop.remove();
+    }
     if (prevFocus && typeof prevFocus.focus === "function" && prevFocus.isConnected !== false) {
       try { prevFocus.focus(); } catch (_) {}
     }

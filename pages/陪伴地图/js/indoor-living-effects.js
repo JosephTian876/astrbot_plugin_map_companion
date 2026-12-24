@@ -521,19 +521,20 @@ export function computeFurniturePopoverPixelRect({
   const anchorTopY = offsetY + iy * scale;
   const anchorBottomY = offsetY + (iy + ih) * scale;
 
-  const spaceAbove = anchorTopY - margin;
+  const topSafeMargin = Math.max(margin, Math.round(offsetY + 34 * scale));
+  const spaceAbove = anchorTopY - topSafeMargin;
   const spaceBelow = boxH - margin - anchorBottomY;
   let placement = "above";
   let rawTop = anchorTopY - cH - gap;
-  if (rawTop < margin && (spaceBelow >= cH + gap || spaceBelow > spaceAbove)) {
+  if (rawTop < topSafeMargin && (spaceBelow >= cH + gap || spaceBelow > spaceAbove)) {
     placement = "below";
     rawTop = anchorBottomY + gap;
   }
 
   const maxLeft = Math.max(margin, boxW - cW - margin);
-  const maxTop = Math.max(margin, boxH - cH - margin);
+  const maxTop = Math.max(topSafeMargin, boxH - cH - margin);
   const left = Math.round(clamp(anchorCenterX - cW * 0.5, margin, maxLeft));
-  const top = Math.round(clamp(rawTop, margin, maxTop));
+  const top = Math.round(clamp(rawTop, topSafeMargin, maxTop));
   const arrowX = Math.round(clamp(anchorCenterX - left, 18, Math.max(18, cW - 18)));
   return {
     left,
@@ -707,6 +708,15 @@ export function getSolarLightingProfile(solarInput = "afternoon", opts = {}) {
     }
   }
 
+  const lightTheme = Boolean(solarInput && typeof solarInput === "object" ? solarInput.lightTheme : opts?.lightTheme);
+  const isSleeping = Boolean(solarInput && typeof solarInput === "object" ? solarInput.isSleeping : opts?.isSleeping);
+  const weatherPhase = String(solarInput && typeof solarInput === "object" ? solarInput.weatherSolarPhase || "" : "").trim().toLowerCase();
+  const isDayWeatherPhase = weatherPhase === "dawn" || weatherPhase === "morning" || weatherPhase === "afternoon";
+  if (isDayWeatherPhase && (hour < 5.5 || hour >= 19.5)) {
+    hour = PHASE_TO_HOUR[weatherPhase];
+    explicitPhase = weatherPhase;
+  }
+
   const phase = explicitPhase || resolvePhaseNameFromHour(hour);
   const kf = sampleSolarKeyframe(hour);
   const weatherKind = classifyWeatherKind(weatherCode);
@@ -726,29 +736,39 @@ export function getSolarLightingProfile(solarInput = "afternoon", opts = {}) {
   // Dampen harsh sunbeams slightly on rainy/overcast/foggy days while warming indoor lamps
   const beamDamp = weatherKind === "storm" ? 0.42 : overcastWeather ? 0.62 : 1.0;
   const lighting = solarInput?.lighting;
-  const brightness = Number.isFinite(lighting?.brightness) ? clamp(lighting.brightness, 0, 1) : 1;
+  let brightness = Number.isFinite(lighting?.brightness) ? clamp(lighting.brightness, 0, 1) : 1;
   const lampIntensity = lighting?.lamps_on === false ? 0 : clamp(
     overcastWeather ? Math.max(kf.lampIntensity, weatherKind === "storm" ? 0.85 : 0.66) : kf.lampIntensity,
     0,
     1
   );
   const lampHalo = lampIntensity >= 0.42 || phase === "dusk" || phase === "night" || overcastWeather;
-  const vignetteOpacity = clamp(
+  let vignetteOpacity = clamp(
     overcastWeather ? Math.max(kf.vignetteOpacity, 0.14) : kf.vignetteOpacity,
     0,
     0.58
   );
+  let ambientOverlay = rgbaStr(kf.ambR, kf.ambG, kf.ambB, kf.ambA + (overcastWeather ? 0.04 : 0));
+  const isNightPhase = phase === "night" || hour < 5.3 || hour >= 20.0;
+  if (lightTheme && !isSleeping && (isNightPhase || brightness < 0.92)) {
+    vignetteOpacity = Math.min(vignetteOpacity, overcastWeather ? 0.08 : 0.04);
+    brightness = Math.max(brightness, overcastWeather ? 0.92 : 0.96);
+    if (isNightPhase) ambientOverlay = rgbaStr(255, 246, 224, overcastWeather ? 0.06 : 0.03);
+  }
 
   return {
     phase,
     hour: Number(hour.toFixed(2)),
     solarElevation: Number(solarElevation.toFixed(3)),
-    isNight: phase === "night" || hour < 5.3 || hour >= 20.0,
+    isNight: isNightPhase,
     isWarmNight: phase === "dusk" || phase === "night" || hour < 6.0 || hour >= 17.4,
     beamStart: rgbaStr(kf.beamR, kf.beamG, kf.beamB, kf.beamA * beamDamp),
     beamEnd: rgbaStr(kf.beamR, kf.beamG, kf.beamB, 0),
-    ambientOverlay: rgbaStr(kf.ambR, kf.ambG, kf.ambB, kf.ambA + (overcastWeather ? 0.04 : 0)),
+    ambientOverlay,
     lighting,
+    lightTheme,
+    isSleeping,
+    weatherSolarPhase: weatherPhase,
     brightness,
     lampHalo: lighting?.lamps_on ?? lampHalo,
     lampIntensity: Number((lampIntensity * brightness).toFixed(2)),

@@ -1061,14 +1061,50 @@
   z-index: 12;
 }
 
+.mc-indoor-space-picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  max-width: 196px;
+}
+
 .mc-indoor-space-select {
-  height: 29px;
-  padding: 0 10px;
+  appearance: none;
+  -webkit-appearance: none;
+  height: 30px;
+  padding: 0 28px 0 11px;
+  font-family: var(--mc-heading-font, var(--mc-font-serif));
   font-size: var(--mc-text-xs);
   font-weight: 600;
   width: auto;
-  max-width: 176px;
+  max-width: 196px;
   border-radius: var(--mc-r-control);
+  border: 1px solid var(--mc-line-firm);
+  background-color: var(--mc-surface-raised);
+  background-image: none;
+  color: var(--mc-text-strong);
+  box-shadow: var(--mc-shadow-xs);
+  cursor: pointer;
+  text-overflow: ellipsis;
+  transition: border-color var(--mc-dur-fast) var(--mc-ease), background-color var(--mc-dur-fast) var(--mc-ease);
+}
+
+.mc-indoor-space-select:hover {
+  border-color: var(--mc-accent);
+  background-color: var(--mc-surface-soft);
+}
+
+.mc-indoor-space-picker-ico {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--mc-text-soft);
+  font-size: 13px;
+  pointer-events: none;
 }
 
 .mc-indoor-floor-track {

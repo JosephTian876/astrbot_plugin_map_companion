@@ -17,6 +17,7 @@ export const MC_ICON_PATHS = Object.freeze({
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
   ellipsis: '<circle cx="5.5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.4" fill="currentColor" stroke="none"/>',
   chevronUp: '<path d="m6 14.5 6-5.5 6 5.5"/>',
+  chevronDown: '<path d="m6 9.5 6 5.5 6-5.5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   minus: '<path d="M5 12h14"/>',
   compass: '<circle cx="12" cy="12" r="8.5"/><polygon points="15.8 8.2 13.7 13.7 8.2 15.8 10.3 10.3 15.8 8.2"/>',

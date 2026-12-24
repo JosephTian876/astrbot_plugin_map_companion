@@ -508,7 +508,7 @@ export class LivingWindowController {
       void apiClient.get("postcards/feed", {
         role_id: state.world?.role_id || "",
         world_id: state.world?.world_id || "",
-        limit: 4,
+        limit: 8,
       }).then((feed) => {
         if (Array.isArray(feed?.items)) {
           this._postcards = feed.items;
@@ -537,13 +537,32 @@ export class LivingWindowController {
       el.hidden = true;
       return;
     }
+    const buildMiniStampSvg = (card) => {
+      const title = esc(String(card.place_name || card.city || "旅途足迹").slice(0, 8));
+      const stamp = esc(String(card.city || "驿站").slice(0, 5));
+      return `<svg class="mc-mini-postcard-stamp-svg" viewBox="0 0 160 120" role="img" aria-label="${title}">
+        <rect width="160" height="120" fill="var(--mc-indoor-bg)" />
+        <path d="M 0 88 Q 48 72 96 84 T 160 76 L 160 120 L 0 120 Z" fill="var(--mc-map-land)" opacity="0.65" />
+        <path d="M 24 78 Q 80 28 134 66" fill="none" stroke="var(--mc-map-arc)" stroke-width="2" stroke-dasharray="4 3.5" stroke-linecap="round" />
+        <circle cx="24" cy="78" r="4" fill="var(--mc-surface)" stroke="var(--mc-map-distance)" stroke-width="2" />
+        <circle cx="134" cy="66" r="4.5" fill="var(--mc-accent)" stroke="var(--mc-surface)" stroke-width="2" />
+        <g transform="translate(124 30) rotate(-10)">
+          <circle r="16" fill="var(--mc-veil)" stroke="var(--mc-risk)" stroke-width="1.4" />
+          <circle r="12.5" fill="none" stroke="var(--mc-accent)" stroke-width="0.8" stroke-dasharray="2.5 2" />
+          <text y="3" text-anchor="middle" fill="var(--mc-risk)" font-size="6.5" font-weight="700" font-family="var(--mc-font-serif)">${stamp}</text>
+        </g>
+        <text x="14" y="106" fill="var(--mc-text-strong)" font-size="9.5" font-weight="600" font-family="var(--mc-font-serif)">${title}</text>
+      </svg>`;
+    };
+    const sortedItems = [...items].sort((a, b) => (resolvePostcardThumb(b) ? 1 : 0) - (resolvePostcardThumb(a) ? 1 : 0));
+    const displayItems = sortedItems.slice(0, 4);
     el.hidden = false;
-    el.innerHTML = items.slice(0, 4).map((card, idx) => {
+    el.innerHTML = displayItems.map((card, idx) => {
       const src = resolvePostcardThumb(card);
       const dateLbl = String(card.postmark_date || card.created_at || "").slice(5, 10);
       return `<button type="button" class="mc-mini-postcard" data-postcard-idx="${idx}" title="${esc(card.caption || card.place_name || "明信片")}">
         <div class="mc-mini-postcard-frame">
-          ${src ? `<img class="mc-mini-postcard-img" src="${esc(src)}" alt="${esc(card.place_name || "明信片")}" loading="lazy" />` : `<span class="mc-mini-postcard-empty" aria-hidden="true">📮</span>`}
+          ${src ? `<img class="mc-mini-postcard-img" src="${esc(src)}" alt="${esc(card.place_name || "明信片")}" loading="lazy" />` : buildMiniStampSvg(card)}
           ${card.has_voice_note ? `<span class="mc-mini-postcard-voice" title="含语音便签">🎙️</span>` : ""}
           ${dateLbl ? `<span class="mc-mini-postcard-date">${esc(dateLbl)}</span>` : ""}
         </div>
@@ -552,7 +571,7 @@ export class LivingWindowController {
     }).join("");
     el.querySelectorAll("[data-postcard-idx]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const card = items[Number(btn.getAttribute("data-postcard-idx"))];
+        const card = displayItems[Number(btn.getAttribute("data-postcard-idx"))];
         if (!card) return;
         if (card._rawPin) {
           this.app?.ui?.openPhotoLightbox?.(card._rawPin);

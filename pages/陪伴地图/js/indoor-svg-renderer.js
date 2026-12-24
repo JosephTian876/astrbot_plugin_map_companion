@@ -30,6 +30,7 @@ import {
   renderUnoccupiedSpaceBanner,
 } from "./indoor-architect-panel.js";
 import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
+import { displayTheme, isDarkTheme } from "./theme-core.js";
 import { store } from "./state-store.js";
 import {
   attachIndoorUserAvatarFallback,
@@ -159,10 +160,9 @@ function shortFloorTabLabel(fl) {
 }
 
 function parseClockTime(snap = {}, fallbackHour = 10) {
+  const wp = String(snap?.weather?.solar_phase || "").trim().toLowerCase();
   const m = String(snap?.local_time_label || "").match(/(\d{1,2})\s*[:：]\s*(\d{2})/);
-  if (m) {
-    return { hour: Number(m[1]) % 24, minute: Number(m[2]) % 60 };
-  }
+  if (m && !((wp === "dawn" || wp === "morning" || wp === "afternoon") && snap?.distance_arc?.timezone_mode === "follow_user" && (Number(m[1]) < 5 || Number(m[1]) >= 20))) return { hour: Number(m[1]) % 24, minute: Number(m[2]) % 60 };
   const h = Number.isFinite(Number(fallbackHour)) ? Number(fallbackHour) : 10;
   return { hour: Math.floor(h) % 24, minute: Math.floor((h - Math.floor(h)) * 60) % 60 };
 }
@@ -535,14 +535,10 @@ export class IndoorSvgRenderer {
     const vb = parseViewBox(space.viewbox || space.view_box);
     const snap = state.scene_snapshot || {};
     const weather = snap.weather || {};
-    const solarPhase = snap.solar_phase || "afternoon";
+    const solarPhase = snap.weather?.solar_phase || snap.solar_phase || "afternoon";
+    const isLightTheme = !isDarkTheme(displayTheme(state));
     const lighting = serverSpace.effective_lighting ?? space.lighting;
-    const lightingProf = getSolarLightingProfile({
-      lighting,
-      hour: parseSolarHour(snap, state),
-      solarPhase,
-      weatherCode: weather.code || weather.condition || "",
-    });
+    const lightingProf = getSolarLightingProfile({ lighting, hour: parseSolarHour(snap, state), solarPhase, weatherSolarPhase: weather.solar_phase || "", lightTheme: isLightTheme, isSleeping: isSleepingState(snap, state), weatherCode: weather.code || weather.condition || "" });
     const lite = Boolean(state.config?.lite_performance_mode || isDomLiteMode());
     const reducedMotion = prefersReducedMotion();
     const floors = normalizeSpaceFloors(space);
@@ -630,7 +626,7 @@ export class IndoorSvgRenderer {
       ir: usingImageBackdrop ? (inspectedRoom?.room_id || "") : "", sf: arrangeMode ? selFurn : null,
       am: arrangeMode, cal: calibrating, lite, rm: reducedMotion, hb: Math.round(lightingProf.hour * 4) / 4,
       ck: `${clockBucket.hour}:${Math.floor(clockBucket.minute / 5)}`,
-      wk: weather.code || weather.condition || "", scw: showCityWeather, lighting,
+      wk: weather.code || weather.condition || "", scw: showCityWeather, lighting, lt: isLightTheme ? 1 : 0,
       occ: occSteamKey, slp: isSleeping ? 1 : 0,
       pets: declaredPetsSig, era: state?.world?.world_canon?.era || state?.world?.world_canon?.setting_genre || "",
     });

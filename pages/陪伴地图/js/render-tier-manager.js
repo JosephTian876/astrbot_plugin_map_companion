@@ -328,7 +328,11 @@ export function attachRenderTierLifecycle(app, store, apiClient) {
       ensureMapLibreVendorLoaded(),
       !app.mapEngine && typeof app.ensureMapEngine === "function" ? app.ensureMapEngine() : Promise.resolve(),
     ]);
-    await app.mapEngine?.init?.(store.state, { renderTier: resolution.resolvedTier });
+    await app.mapEngine?.init?.(store.state, {
+      renderTier: resolution.resolvedTier,
+      performanceTuning: bootstrapData?.performance_tuning || store.state?.performance_tuning || null,
+      capabilities: resolution.capabilities || null,
+    });
     app._mapEngineBooted = true;
     return resolution;
   };
@@ -409,7 +413,11 @@ export function attachRenderTierLifecycle(app, store, apiClient) {
             !app.mapEngine && typeof app.ensureMapEngine === "function" ? app.ensureMapEngine() : Promise.resolve(),
           ]);
           if (seq !== _switchSeq) return { ...resolution, superseded: true };
-          await app.mapEngine?.init?.(store.state, { renderTier: resolution.resolvedTier });
+          await app.mapEngine?.init?.(store.state, {
+            renderTier: resolution.resolvedTier,
+            performanceTuning: store.state?.performance_tuning || null,
+            capabilities: resolution.capabilities || null,
+          });
           if (seq !== _switchSeq) return { ...resolution, superseded: true };
           app._mapEngineBooted = true;
         } else {

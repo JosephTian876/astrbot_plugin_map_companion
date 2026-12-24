@@ -362,12 +362,12 @@ export class IndoorStudioController {
 
     const spaceSelectHtml =
       orderedSpaces.length > 1
-        ? `<select class="mc-select mc-indoor-space-select" id="indoor-header-space-select" aria-label="切换室内空间">${orderedSpaces
+        ? `<span class="mc-indoor-space-picker"><select class="mc-select mc-indoor-space-select" id="indoor-header-space-select" aria-label="切换室内空间">${orderedSpaces
             .map(
               (s) =>
                 `<option value="${esc(s.space_id)}"${s.space_id === space?.space_id ? " selected" : ""}>${s.companion_present ? "● " : ""}${esc(s.name || s.space_id)}</option>`
             )
-            .join("")}</select>`
+            .join("")}</select><span class="mc-indoor-space-picker-ico" aria-hidden="true">${mcIcon("chevronDown")}</span></span>`
         : `<span class="mc-indoor-mode-title">${esc(space?.name || "室内空间")}</span>`;
 
     const shortFloorLabel = (fl) => {

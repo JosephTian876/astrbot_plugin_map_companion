@@ -520,7 +520,12 @@ export class MobileUxController {
         if (snap === "peek" && body.contains(document.activeElement)) summary?.focus({ preventScroll: true });
         body.inert = snap === "peek";
       }
-      if (snap !== "peek") this.mapHud?.setHudHidden?.(false);
+      if (snap !== "peek") {
+        this.mapHud?.setHudHidden?.(false);
+        this.mapHud?.closeLayers?.();
+        this.mapHud?.setLayersOpen?.(false);
+        this.app?.ui?.closePlacePopover?.();
+      }
       if (this.app?.ui) this.app.ui._sheetSnap = snap;
       this._syncBottomChromeVisibility();
     };

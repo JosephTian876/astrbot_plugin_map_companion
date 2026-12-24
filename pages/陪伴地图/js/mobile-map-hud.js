@@ -178,7 +178,7 @@ export function mountMobileMapHud(
       </div>
       <div class="mc-m-mode-actions">
         <button type="button" class="mc-m-mode-ico-btn" id="btn-m-mode-search" aria-label="展开地图搜索" aria-expanded="false" title="搜索地球任意地点">${mcIcon("search")}</button>
-        <button type="button" class="mc-m-mode-ico-btn mc-embed-menu-btn" id="btn-embed-search-menu" aria-label="更多菜单" title="手账、工坊、设置与离线包">${mcIcon("ellipsis")}</button>
+        <button type="button" class="mc-m-mode-ico-btn mc-embed-menu-btn" id="btn-embed-search-menu" aria-label="地图菜单" title="手账、工坊、设置与离线包">${mcIcon("menu")}</button>
       </div>
     `;
     const modes = Array.from(bar.querySelectorAll("[data-m-mode]"));

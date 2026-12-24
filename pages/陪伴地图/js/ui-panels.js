@@ -630,6 +630,20 @@ export class UiPanels {
     closeQuickChat(document.getElementById("pop-quick-chat-slot"));
   }
 
+  closePlacePopover() {
+    if (store.state.selectedPlaceId) {
+      store.set({ selectedPlaceId: null }, "close_popover");
+    }
+    if (typeof document !== "undefined") {
+      const pop = document.getElementById("map-place-popover");
+      if (pop) {
+        pop.classList.remove("is-open");
+        pop.inert = true;
+      }
+    }
+    this.closePlaceChat();
+  }
+
   _renderPlacePopover(state) {
     const pop = document.getElementById("map-place-popover");
     if (!pop) return;
