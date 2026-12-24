@@ -209,7 +209,7 @@ test("Wave 3 #6, #7, #8: Indoor button visibility, clear GPS pill copy, scene CS
   assert.equal(disp.statusPill.startsWith("离线"), false, "Must not lead with ambiguous 离线");
 
   const layoutCss = fs.readFileSync(path.join(STYLES_ROOT, "layout.css"), "utf8");
-  assert.match(layoutCss, /:root\[data-active-view="scene"\]\s+\.mc-toast-stack\s*\{[^}]*bottom\s*:\s*164px/);
+  assert.match(layoutCss, /:root\[data-active-view="scene"\]\s+\.mc-toast-stack\s*\{[^}]*bottom\s*:\s*232px/);
 
   const sceneCss = fs.readFileSync(path.join(STYLES_ROOT, "scene-stage.css"), "utf8");
   assert.match(sceneCss, /\.mc-scene-top-tools\s*\{[^}]*flex-wrap\s*:\s*nowrap/);

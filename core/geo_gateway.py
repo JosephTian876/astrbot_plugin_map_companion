@@ -2320,8 +2320,8 @@ class GeoGateway:
                 "atmosphere-blend": 0,
             }
 
-        bldg_height = ["coalesce", ["get", "render_height"], ["get", "height"], 12]
-        bldg_base = ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0]
+        bldg_height = ["to-number", ["get", "render_height"], ["get", "height"], 12]
+        bldg_base = ["to-number", ["get", "render_min_height"], ["get", "min_height"], 0]
         height_ramp: list[Any] = [
             "interpolate",
             ["linear"],
@@ -2431,9 +2431,30 @@ class GeoGateway:
                 ],
             ],
         ]
+        def _guard_nullable_numeric_filter(expr: Any) -> Any:
+            if not isinstance(expr, list) or not expr:
+                return expr
+            op = expr[0]
+            if (
+                op in ("<", "<=", ">", ">=")
+                and len(expr) == 3
+                and isinstance(expr[1], list)
+                and len(expr[1]) == 2
+                and expr[1][0] == "get"
+                and isinstance(expr[1][1], str)
+                and isinstance(expr[2], (int, float))
+                and not isinstance(expr[2], bool)
+            ):
+                return ["all", ["==", ["typeof", expr[1]], "number"], expr]
+            if op in ("all", "any", "!", "case"):
+                return [op] + [_guard_nullable_numeric_filter(arg) for arg in expr[1:]]
+            return expr
+
         for idx, layer in enumerate(layers):
             if not isinstance(layer, dict):
                 continue
+            if isinstance(layer.get("filter"), list):
+                layer["filter"] = _guard_nullable_numeric_filter(layer["filter"])
             lid = str(layer.get("id") or "").lower()
             ltype = layer.get("type")
             if ltype == "fill-extrusion":
@@ -2464,10 +2485,34 @@ class GeoGateway:
                         paint["text-halo-blur"] = 0.6
                     elif is_dark_style:
                         if "shield" not in lid:
-                            paint["text-color"] = "#d8e4f5"
+                            paint["text-color"] = "#edf3ff"
                         paint["text-halo-color"] = "#0a1222"
-                        paint["text-halo-width"] = max(float(paint.get("text-halo-width") or 0), 1.8) if isinstance(paint.get("text-halo-width"), (int, float)) else 1.8
-                        paint["text-halo-blur"] = 0.5
+                        paint["text-halo-width"] = 1.35
+                        paint["text-halo-blur"] = 0.35
+                        is_road_label = (
+                            layer.get("source-layer") == "transportation_name"
+                            or "road" in lid
+                            or "highway" in lid
+                        )
+                        if is_road_label:
+                            ts = layout.get("text-size")
+                            if ts is None:
+                                layout["text-size"] = 13
+                            elif isinstance(ts, (int, float)):
+                                layout["text-size"] = max(13, ts)
+                            elif isinstance(ts, list) and len(ts) >= 5 and ts[0] == "interpolate":
+                                lifted = list(ts)
+                                for k in range(4, len(lifted), 2):
+                                    if isinstance(lifted[k], (int, float)) and lifted[k] < 13:
+                                        lifted[k] = 13
+                                layout["text-size"] = lifted
+                    layer["paint"] = paint
+            elif is_dark_style and ltype == "line":
+                flt_text = json.dumps(layer.get("filter") or "", ensure_ascii=False).lower()
+                if "rail" in lid or "railway" in flt_text or '"rail"' in flt_text:
+                    paint = dict(layer.get("paint") or {})
+                    paint["line-color"] = "#4e668a"
+                    paint["line-opacity"] = 0.55
                     layer["paint"] = paint
             elif ltype == "background":
                 if is_night:
@@ -2563,7 +2608,7 @@ class GeoGateway:
         meta.update(
             {
                 "mc_style_mode": style_mode,
-                "mc_max_zoom": 19.5 if style_mode == "vector3d" else 19.0,
+                "mc_max_zoom": 18.2 if style_mode == "vector3d" else 19.0,
                 "mc_source_maxzoom": 14,
                 "mc_has_3d_buildings": not is_classic,
                 "mc_has_terrain": True,
@@ -2695,10 +2740,16 @@ class GeoGateway:
                 )
                 return self.build_maplibre_style(theme_id=theme_id, tile_base_url=tile_base_url, map_layer_mode="classic")
 
-        # Flagship vector3d: load & cache OpenFreeMap Liberty style + inline its TileJSON (live viewport only, zero bulk scraping)
+        # Flagship vector3d: load & cache OpenFreeMap Dark (night/starlight theme) or Liberty (light themes)
+        # + inline its TileJSON (live viewport only, zero bulk scraping)
+        ofm_vector3d_url = (
+            OPENFREEMAP_DARK_STYLE_URL
+            if resolve_tile_theme_id(theme_id) == "starlight_blueprint"
+            else OPENFREEMAP_LIBERTY_STYLE_URL
+        )
         try:
             return await self._resolve_openfreemap_variant(
-                OPENFREEMAP_LIBERTY_STYLE_URL,
+                ofm_vector3d_url,
                 theme_id=theme_id,
                 tile_base_url=tile_base_url,
                 style_mode="vector3d",

@@ -500,19 +500,44 @@ export function deduplicateStyleDemSources(styleObj) {
   if (!srcs || typeof srcs !== "object") return styleObj;
   const t = srcs["world-terrain-dem"];
   const h = srcs["world-hillshade-dem"];
+  const layers = Array.isArray(styleObj.layers) ? styleObj.layers : [];
+  const hillshadeLayers = layers.filter((lyr) => lyr && lyr.type === "hillshade");
+
+  // MapLibre GL warns & artifacts when a hillshade layer shares the exact same raster-dem source as 3D terrain.
+  // Keep `world-hillshade-dem` strictly separate whenever hillshade is active, and drop it only if unused.
   if (t?.type === "raster-dem" && h?.type === "raster-dem") {
-    const tUrl = canonicalDemTemplate(Array.isArray(t.tiles) ? t.tiles[0] : t.url || "");
-    const hUrl = canonicalDemTemplate(Array.isArray(h.tiles) ? h.tiles[0] : h.url || "");
-    if (tUrl && tUrl === hUrl) {
-      if (Array.isArray(styleObj.layers)) {
-        for (const lyr of styleObj.layers) {
-          if (lyr && lyr.source === "world-hillshade-dem") {
-            lyr.source = "world-terrain-dem";
-            if (!Number.isFinite(lyr.minzoom) || lyr.minzoom < 6) lyr.minzoom = 6;
-          }
+    if (hillshadeLayers.length === 0) {
+      delete srcs["world-hillshade-dem"];
+      return styleObj;
+    }
+    h.minzoom = Math.max(6, Number(h.minzoom) || 0);
+    h.maxzoom = Math.min(11, Number.isFinite(h.maxzoom) ? h.maxzoom : 11);
+    for (const lyr of hillshadeLayers) {
+      if (lyr.source === "world-terrain-dem" || lyr.source === "world-hillshade-dem") {
+        lyr.source = "world-hillshade-dem";
+        if (!Number.isFinite(lyr.minzoom) || lyr.minzoom < 6) lyr.minzoom = 6;
+      }
+    }
+    return styleObj;
+  }
+
+  // If a style has hillshade pointing at world-terrain-dem alongside 3D terrain, synthesize a dedicated hillshade DEM source.
+  if (t?.type === "raster-dem" && !h && hillshadeLayers.some((lyr) => lyr.source === "world-terrain-dem")) {
+    const baseTiles = Array.isArray(t.tiles) ? t.tiles : [];
+    if (baseTiles.length) {
+      const hsTiles = baseTiles.map((u) => String(u).replace(/\/tiles\/aws_terrarium\//i, "/tiles/terrain/"));
+      srcs["world-hillshade-dem"] = {
+        ...t,
+        tiles: hsTiles,
+        minzoom: 6,
+        maxzoom: Math.min(11, Number.isFinite(t.maxzoom) ? t.maxzoom : 11),
+      };
+      for (const lyr of hillshadeLayers) {
+        if (lyr.source === "world-terrain-dem") {
+          lyr.source = "world-hillshade-dem";
+          if (!Number.isFinite(lyr.minzoom) || lyr.minzoom < 6) lyr.minzoom = 6;
         }
       }
-      delete srcs["world-hillshade-dem"];
     }
   }
   return styleObj;

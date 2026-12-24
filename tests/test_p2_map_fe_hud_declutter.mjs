@@ -221,6 +221,6 @@ test("Honest raster_fallback labeling & non-active 3D Buildings highlight + plai
   const mvCss = fs.readFileSync(path.join(STYLES_DIR, "map-views.css"), "utf8");
   assert.equal(mvCss.includes("rgba(14, 21, 36, 0.93)"), false);
   assert.equal(mvCss.includes("rgba(24, 98, 184, 0.94)"), false);
-  assert.match(mvCss, /#view-map:has\(#map-layer-world\.has-ge-hud\)\s*\.mc-map-pill-group\s*\{\s*display:\s*none;/);
+  assert.match(mvCss, /#view-map:has\(#map-layer-world\.is-active\.has-ge-hud\)\s*\.mc-map-pill-group\s*\{\s*display:\s*none;/);
   assert.match(mvCss, /@media\s*\(prefers-reduced-transparency:\s*reduce\)/);
 });

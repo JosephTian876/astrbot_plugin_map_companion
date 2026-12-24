@@ -1,4 +1,4 @@
-import{a as t}from"./chunk-YBSM5V3I.js?v=1.2.0";var n={};t(n,{SETTINGS_MODAL_MARKUP:()=>e});var e=`    <div class="mc-modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+import{a as t}from"./chunk-2CIOXF7Y.js?v=1.2.0";var n={};t(n,{SETTINGS_MODAL_MARKUP:()=>e});var e=`    <div class="mc-modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <div class="mc-modal mc-modal-card mc-modal-wide">
         <div class="mc-modal-head mc-modal-header">
           <h2 id="settings-title">\u2699\uFE0F \u5916\u89C2\u4E3B\u9898\u3001\u5730\u56FE\u6A21\u5F0F\u4E0E\u4E2A\u6027\u8BBE\u7F6E</h2>

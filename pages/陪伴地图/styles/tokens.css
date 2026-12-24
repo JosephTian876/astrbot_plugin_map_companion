@@ -608,7 +608,7 @@
   --mc-text: #e5e6ec;
   --mc-text-strong: #f5f5f9;
   --mc-text-soft: #a5a8b8;
-  --mc-text-faint: #878b9a;
+  --mc-text-faint: #969aad;
   --mc-text-invert: #171920;
 
   --mc-accent: #93a8d8;
@@ -1063,23 +1063,11 @@ h1, h2, h3, h4 {
   letter-spacing: 0.01em;
 }
 
-p {
-  margin: 0;
-}
-
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-::-webkit-scrollbar-thumb {
-  background: var(--mc-line-firm);
-  border-radius: var(--mc-r-pill);
-}
-
-::-webkit-scrollbar-track {
-  background: transparent;
-}
+p { margin: 0; }
+* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--mc-line-firm) 62%, transparent) transparent; }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--mc-line-firm) 62%, transparent); border-radius: var(--mc-r-pill); }
+::-webkit-scrollbar-track { background: transparent; }
 }
 
 @layer themes {

@@ -732,10 +732,14 @@ export function openJourneyPostcardModal(entry, { app = null, state = {}, onToas
             <div class="mc-jp-back-grid">
               <div class="mc-jp-back-left">
                 <div class="mc-jp-back-head">
-                  <span class="mc-jp-back-kicker">${model.singleCity ? "POSTCARD · 旅途足迹" : "POSTCARD · 两城气象与回忆"}</span>
-                  ${memSourceBadge}
-                  ${memCycleHtml}
-                  <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet mc-jp-edit-note" id="btn-jp-edit-note">✏️ 亲手题字</button>
+                  <div class="mc-jp-back-head-meta">
+                    <span class="mc-jp-back-kicker">${model.singleCity ? "POSTCARD · 旅途足迹" : "POSTCARD · 两城气象与回忆"}</span>
+                    ${memSourceBadge}
+                  </div>
+                  <div class="mc-jp-back-head-actions">
+                    ${memCycleHtml}
+                    <button type="button" class="mc-btn mc-btn-xs mc-btn-quiet mc-jp-edit-note" id="btn-jp-edit-note">✏️ 亲手题字</button>
+                  </div>
                 </div>
                 ${tempCompareHtml}
                 <p class="mc-jp-back-note" id="mc-jp-back-note">${esc(model.memoryNote)}</p>

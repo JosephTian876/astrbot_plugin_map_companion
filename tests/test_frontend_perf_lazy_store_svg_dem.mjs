@@ -299,24 +299,38 @@ test("IndoorSvgRenderer memoizes staticPlanHtml/defsHtml and updates avatar tran
   assert.equal(staticLayerInnerHtmlSets, 1);
 });
 
-test("MapEngineManager deduplicates duplicate world-hillshade-dem onto single world-terrain-dem source", async () => {
+test("MapEngineManager preserves dedicated world-hillshade-dem for active hillshade (zero MapLibre warning) and strips unused", async () => {
   const { deduplicateStyleDemSources } = await import(`file:///${path.join(JS_DIR, "map-engine-manager.js").replace(/\\/g, "/")}`);
   const style = {
     version: 8,
     sources: {
       "world-terrain-dem": { type: "raster-dem", tiles: ["/api/tiles/aws_terrarium/{z}/{x}/{y}"], encoding: "terrarium", maxzoom: 12 },
-      "world-hillshade-dem": { type: "raster-dem", tiles: ["/api/tiles/aws_terrarium/{z}/{x}/{y}"], encoding: "terrarium", minzoom: 6, maxzoom: 11 },
+      "world-hillshade-dem": { type: "raster-dem", tiles: ["/api/tiles/terrain/{z}/{x}/{y}"], encoding: "terrarium", minzoom: 4, maxzoom: 12 },
     },
     layers: [
       { id: "world-terrain-hillshade", type: "hillshade", source: "world-hillshade-dem", minzoom: 4, maxzoom: 16 },
     ],
   };
-  const deduped = deduplicateStyleDemSources(style);
-  assert.equal("world-hillshade-dem" in deduped.sources, false, "Duplicate world-hillshade-dem source must be removed");
-  assert.ok(deduped.sources["world-terrain-dem"], "Primary world-terrain-dem source must be kept");
-  const hs = deduped.layers.find((l) => l.id === "world-terrain-hillshade");
-  assert.equal(hs.source, "world-terrain-dem", "Hillshade layer must share world-terrain-dem");
+  const checked = deduplicateStyleDemSources(style);
+  assert.ok(checked.sources["world-terrain-dem"], "Primary world-terrain-dem source must be kept");
+  assert.ok(checked.sources["world-hillshade-dem"], "Separate world-hillshade-dem source must be preserved to prevent MapLibre same-source warning");
+  assert.equal(checked.sources["world-hillshade-dem"].minzoom, 6);
+  assert.equal(checked.sources["world-hillshade-dem"].maxzoom, 11);
+  const hs = checked.layers.find((l) => l.id === "world-terrain-hillshade");
+  assert.equal(hs.source, "world-hillshade-dem", "Hillshade layer must stay on dedicated world-hillshade-dem");
   assert.ok(hs.minzoom >= 6, "Hillshade layer minzoom must stay >= 6");
+
+  // Unused hillshade DEM source is removed cleanly when no hillshade layer exists
+  const noHsStyle = {
+    version: 8,
+    sources: {
+      "world-terrain-dem": { type: "raster-dem", tiles: ["/api/tiles/aws_terrarium/{z}/{x}/{y}"], encoding: "terrarium", maxzoom: 12 },
+      "world-hillshade-dem": { type: "raster-dem", tiles: ["/api/tiles/terrain/{z}/{x}/{y}"], encoding: "terrarium", minzoom: 6, maxzoom: 11 },
+    },
+    layers: [],
+  };
+  deduplicateStyleDemSources(noHsStyle);
+  assert.equal("world-hillshade-dem" in noHsStyle.sources, false, "Unused world-hillshade-dem source must be stripped");
 });
 
 test("Changing world or private window clears old records, media and preferences before subscribers run", async () => {

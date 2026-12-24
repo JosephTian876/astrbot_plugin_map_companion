@@ -208,7 +208,7 @@ assert.ok(!fs.readFileSync(path.join(mapDir, "styles", "world-studio.css"), "utf
 
 // 8. Indoor toast bottom bar clearance (desktop + mobile specificity reset)
 const layoutCss = fs.readFileSync(path.join(mapDir, "styles", "layout.css"), "utf-8");
-assert.match(layoutCss, /:root\[data-active-view="indoor"\]\s*\.mc-toast-stack\s*\{\s*bottom:\s*84px;/);
+assert.match(layoutCss, /:root\[data-active-view="indoor"\]\s*\.mc-toast-stack\s*\{\s*top:\s*calc\(var\(--mc-topbar-h\)\s*\+\s*60px\);\s*bottom:\s*auto;/);
 assert.match(layoutCss, /@media\s*\(max-width:\s*768px\)[\s\S]*?:root\[data-active-view\]\s*\.mc-toast-stack[\s\S]*?bottom:\s*auto;/);
 
 // 9. Journey postcard weather/temperature deduplication & clean back-side compare formatting

@@ -1,6 +1,7 @@
-import{a as s}from"./chunk-YBSM5V3I.js?v=1.2.0";var t={};s(t,{LAZY_VIEW_MARKUP:()=>a});var a=Object.freeze({custom:`            <div class="mc-custom-world-wrap" id="custom-world-root">
+import{a as s}from"./chunk-2CIOXF7Y.js?v=1.2.0";var t={};s(t,{LAZY_VIEW_MARKUP:()=>a});var a=Object.freeze({custom:`            <div class="mc-custom-world-wrap" id="custom-world-root">
               <div class="mc-vector-backdrop-bar" id="vector-backdrop-bar">
                 <div class="mc-backdrop-toolbar" role="toolbar" aria-label="\u624B\u7ED8\u5730\u56FE\u5E95\u56FE\u6A21\u5F0F">
+                  <button type="button" class="mc-btn mc-btn-sm mc-btn-primary mc-vector-back-btn" id="btn-vector-back-3d" title="\u8FD4\u56DE 3D \u7ACB\u4F53\u5730\u7403\u4E0E\u57CE\u5E02\u5730\u56FE">\u2190 \u8FD4\u56DE 3D \u5730\u56FE</button>
                   <div class="mc-backdrop-seg" role="tablist" aria-label="\u77E2\u91CF\u56FE\u5E95\u56FE\u5207\u6362">
                     <button type="button" class="mc-backdrop-seg-btn is-active" data-vector-backdrop-mode="vector" title="\u96F6\u8D39\u7528\u624B\u7ED8\u77E2\u91CF\u5730\u5F62\uFF08\u9ED8\u8BA4\uFF09">\u{1F4D0} \u77E2\u91CF\u5EFA\u7B51\u624B\u7ED8</button>
                     <button type="button" class="mc-backdrop-seg-btn" data-vector-backdrop-mode="ai_art" title="AI \u7CBE\u7ED8\u624B\u7ED8\u6C34\u5F69\u5730\u56FE\u5E95\u56FE\uFF0C\u6C38\u4E45\u7F13\u5B58\u5728\u672C\u5730">\u{1F3A8} AI \u7CBE\u7ED8\u5E95\u56FE</button>

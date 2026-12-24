@@ -113,12 +113,12 @@ test("OCD Border-Radius #175: all 8 concentric & sibling border-radius fixes ver
     /:root\[data-radius="round"\]\s*\{[^}]*--mc-r-2xs:\s*4px;[^}]*--mc-r-micro:\s*6px;[^}]*--mc-r-control:\s*10px;[^}]*--mc-r-subcard:\s*14px;[^}]*--mc-r-panel:\s*18px;[^}]*--mc-r-stage:\s*22px;/
   );
 
-  // Unified sidebar sub-blocks inside .mc-card (padding 12px) all share --mc-r-subcard
-  assert.match(layoutCss, /\.mc-card\s*\{[^}]*padding:\s*12px;/s);
-  assert.match(layoutCss, /\.mc-role-quote\s*\{[^}]*border-radius:\s*var\(--mc-r-subcard\);/s);
-  assert.match(layoutCss, /\.mc-asb-btn\s*\{[^}]*border-radius:\s*var\(--mc-r-subcard\);/s);
-  assert.match(livingCss, /\.mc-story-arc-card\s*\{[^}]*border-radius:\s*var\(--mc-r-subcard\);/s);
-  assert.match(livingCss, /\.mc-window-strip\s*\{[^}]*padding:\s*8px\s+10px;[^}]*border-radius:\s*var\(--mc-r-subcard\);/s);
+  // Concentric sidebar sub-blocks inside .mc-card (outer --mc-r-stage 20px - padding 12px = inner --mc-r-control 8px exact)
+  assert.match(layoutCss, /\.mc-card\s*\{[^}]*border-radius:\s*var\(--mc-r-stage\);[^}]*padding:\s*12px;/s);
+  assert.match(layoutCss, /\.mc-role-quote\s*\{[^}]*border-radius:\s*var\(--mc-r-control\);/s);
+  assert.match(layoutCss, /\.mc-asb-btn\s*\{[^}]*border-radius:\s*var\(--mc-r-control\);/s);
+  assert.match(livingCss, /\.mc-story-arc-card\s*\{[^}]*border-radius:\s*var\(--mc-r-control\);/s);
+  assert.match(livingCss, /\.mc-window-strip\s*\{[^}]*padding:\s*8px\s+10px;[^}]*border-radius:\s*var\(--mc-r-control\);/s);
 
   // Concentric inner controls inside .mc-window-strip and .mc-story-arc-card
   assert.match(livingCss, /\.mc-win-pill\s*\{[^}]*border-radius:\s*var\(--mc-r-micro\);/s);
@@ -397,10 +397,10 @@ test("QA polish regressions (#233 & #236): travelAlbum.open wiring, URL ?theme=n
   assert.match(mapViewsCss, /\.mc-ge-lp-route-btn\s*\{[^}]*border-radius:\s*var\(--mc-r-control\);/s);
   assert.match(livingCss, /\.mc-arc-ch\.is-current\s+\.mc-arc-ch-place\s*\{[^}]*color:\s*var\(--mc-text-soft\);/s);
   assert.match(livingCss, /\.mc-arc-drawer\s*\{[^}]*grid-template-rows:\s*0fr;/s);
-  assert.match(livingCss, /\.mc-mini-postcard\s*\{[^}]*padding:\s*6px;[^}]*border-radius:\s*var\(--mc-r-subcard\);/s);
-  assert.match(layoutCss, /\.mc-polaroid-mini\s*\{[^}]*border-radius:\s*var\(--mc-r-subcard\);/s);
+  assert.match(livingCss, /\.mc-mini-postcard\s*\{[^}]*padding:\s*6px;[^}]*border-radius:\s*var\(--mc-r-control\);/s);
+  assert.match(layoutCss, /\.mc-polaroid-mini\s*\{[^}]*border-radius:\s*var\(--mc-r-control\);/s);
   assert.match(layoutCss, /@media\s*\(max-width:\s*1360px\)/);
   assert.match(sceneCss, /#view-scene:has\(#scene-drawer:not\(\.is-collapsed\)\)\s+\.mc-scene-topbar/);
-  assert.match(mobileCss, /\.mc-m-rail-group\s*\{[^}]*width:\s*44px;/s);
+  assert.match(mobileCss, /\.mc-m-rail-group\s*\{[^}]*width:\s*46px;/s);
   assert.match(mobileCss, /#btn-ge-search-help[^}]*border-radius:\s*var\(--mc-r-pill\);/s);
 });

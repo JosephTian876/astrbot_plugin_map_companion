@@ -350,7 +350,7 @@
   width: 100%;
   text-align: left;
   padding: 8px 10px;
-  border-radius: var(--mc-r-subcard);
+  border-radius: var(--mc-r-control);
   border: 1px solid color-mix(in srgb, var(--mc-accent) 28%, var(--mc-line));
   background: color-mix(in srgb, var(--mc-accent-quiet) 58%, var(--mc-surface-soft));
   color: var(--mc-text);
@@ -672,7 +672,15 @@
 
 .mc-overflow-item .mc-ico {
   flex-shrink: 0;
+  width: 20px;
+  min-width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
   font-size: var(--mc-text-base);
+  line-height: 1;
 }
 
 .mc-overflow-item-copy {
@@ -980,11 +988,11 @@
   justify-content: flex-end;
 }
 
-/* 侧边栏卡片 */
+/* 侧边栏卡片（外 20 - 12 垫 = 内 8 精准同心） */
 .mc-card {
   background: var(--mc-surface);
   border: 1px solid var(--mc-line);
-  border-radius: var(--mc-r-panel);
+  border-radius: var(--mc-r-stage);
   padding: 12px;
   box-shadow: var(--mc-shadow-sm);
 }
@@ -1224,7 +1232,7 @@
   position: relative;
   margin-top: 9px;
   padding: 9px 11px 9px 18px;
-  border-radius: var(--mc-r-subcard);
+  border-radius: var(--mc-r-control);
   background: var(--mc-surface-soft);
   font-size: var(--mc-text-sm);
   color: var(--mc-text);
@@ -1252,6 +1260,16 @@
 
 .mc-action-row .mc-btn {
   flex: 1 1 auto;
+}
+
+#sidebar-role-card .mc-action-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+#sidebar-role-card .mc-action-row:has(#btn-sidebar-indoor[hidden]) #btn-toggle-tools-drawer {
+  grid-column: 1 / -1;
 }
 
 /* 通勤进度条 */
@@ -1349,6 +1367,13 @@
   flex-direction: column;
   gap: 8px;
   position: relative;
+}
+
+#sidebar-timeline-list {
+  max-height: 280px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
 }
 
 .mc-timeline-item {
@@ -1460,14 +1485,16 @@
 /* 拍立得照片钉与记忆胶囊 */
 .mc-photo-strip {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
 
 .mc-polaroid-mini {
+  min-width: 0;
+  overflow: hidden;
   background: var(--mc-surface-raised);
   border: 1px solid var(--mc-line);
-  border-radius: var(--mc-r-subcard);
+  border-radius: var(--mc-r-control);
   padding: 6px 6px 8px;
   box-shadow: var(--mc-shadow-sm);
   text-align: left;
@@ -2130,11 +2157,12 @@ body.mc-replay-active .mc-toast-stack {
 }
 
 :root[data-active-view="scene"] .mc-toast-stack {
-  bottom: 164px;
+  bottom: 232px;
 }
 
 :root[data-active-view="indoor"] .mc-toast-stack {
-  bottom: 84px;
+  top: calc(var(--mc-topbar-h) + 60px);
+  bottom: auto;
 }
 
 body.mc-replay-active .mc-place-popover,
@@ -2368,6 +2396,7 @@ body.mc-replay-active #ge-knowledge-card {
     gap: 6px;
     overflow-x: auto;
     padding-bottom: 2px;
+    flex-shrink: 0;
   }
 
   .mc-sheet-chip {

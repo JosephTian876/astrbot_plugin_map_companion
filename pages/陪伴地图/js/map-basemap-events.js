@@ -9,6 +9,29 @@ const MAX_FAILURES = 14;
 const FAST_OFFLINE_WINDOW_MS = 6000;
 const FAST_OFFLINE_MAX_FAILURES = 4;
 
+export function clearBootVeilTimer(engine) {
+  if (engine?._bootVeilTimer) {
+    clearTimeout(engine._bootVeilTimer);
+    engine._bootVeilTimer = null;
+  }
+  if (engine) engine._bootVeilPending = false;
+}
+
+export function scheduleBootVeilDismiss(engine, map = engine?.mlMap, maxWaitMs = 2500) {
+  if (!engine || typeof document === "undefined") return;
+  const veil = document.getElementById("mc-map-boot-veil");
+  if (!veil || veil.classList.contains("is-ready")) return;
+  if (engine._basemap?.ready || engine._offlineGlobeActive || engine.renderTier === "flat" || !map) {
+    engine._dismissBootVeil(false);
+    return;
+  }
+  if (engine._bootVeilPending) return;
+  engine._bootVeilPending = true;
+  engine._bootVeilTimer = setTimeout(() => {
+    engine._dismissBootVeil(false);
+  }, maxWaitMs);
+}
+
 export function beginBasemap(engine, style) {
   engine._basemap?.finish?.(false);
   // A DEM, labels or weather may load even when every base tile fails.
@@ -160,6 +183,7 @@ export function bindBasemapEvents(engine, map) {
         base.ready = true;
         base.failures = [];
         base.finish?.(true);
+        if (engine._bootVeilPending) engine._dismissBootVeil?.(false);
         engine._offlineRecovery?.notifyOnlineTileLoaded?.();
       }
     }
@@ -179,6 +203,7 @@ export function bindBasemapEvents(engine, map) {
   });
   map.on("idle", () => {
     if (map !== engine.mlMap) return;
+    if (engine._bootVeilPending) engine._dismissBootVeil?.(false);
     engine._maybeResyncTerrainArcs(map);
     engine._streamTotal = 0; engine._streamLoaded = 0;
     engine.geHud?.updateStreamProgress?.(100, { overseas: isOverseasBasemapActive(engine._basemapCtx()) });

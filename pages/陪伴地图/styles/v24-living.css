@@ -880,7 +880,7 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
 
 .mc-album-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(238px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
   gap: 12px;
 }
 
@@ -972,9 +972,21 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
 .mc-album-card-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   margin-top: 4px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+}
+
+.mc-album-card-actions .mc-btn {
+  padding: 5px 7px;
+  font-size: var(--mc-text-2xs);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mc-album-card-actions [data-album-delete] {
+  margin-left: auto;
+  padding: 5px 7px;
 }
 
 .mc-album-modal-head {
@@ -2530,9 +2542,9 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
 .mc-album-milestone-sub {
   font-size: var(--mc-text-2xs);
   color: var(--mc-text-soft);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .mc-jp-backdrop {
@@ -2822,12 +2834,28 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
 .mc-jp-back-head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.mc-jp-back-head-meta {
+  display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+}
+
+.mc-jp-back-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
 }
 
 .mc-jp-mem-cycle {
-  margin-left: auto;
   font-size: var(--mc-text-2xs);
 }
 
@@ -2920,6 +2948,13 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
 .mc-jp-back-head .mc-btn,
 .mc-jp-note-editor .mc-btn {
   min-height: 44px;
+}
+
+@media (min-width: 769px) {
+  .mc-jp-back-head .mc-btn {
+    min-height: 28px;
+    padding: 3px 9px;
+  }
 }
 
 .mc-jp-temp-compare.is-group {

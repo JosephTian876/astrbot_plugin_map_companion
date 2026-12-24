@@ -180,13 +180,13 @@
 
 /* 桌面端 GE 交互 HUD 激活时由左下角缩略图层卡统一承担底图切换，消除顶栏重复 5 键；启动遮罩期间同步隐藏杜绝 1.5s 闪现 */
 @media (min-width: 768px) {
-  #view-map:has(#map-layer-world.has-ge-hud) .mc-map-pill-group {
+  #view-map:has(#map-layer-world.is-active.has-ge-hud) .mc-map-pill-group {
     display: none;
   }
   #view-map:has(#mc-map-boot-veil:not(.is-ready)) .mc-map-pill-group {
     display: none;
   }
-  #view-map:has(#map-layer-world.has-ge-hud) .mc-map-top-controls,
+  #view-map:has(#map-layer-world.is-active.has-ge-hud) .mc-map-top-controls,
   #view-map:has(#mc-map-boot-veil:not(.is-ready)) .mc-map-top-controls {
     justify-content: flex-end;
   }
@@ -1999,6 +1999,10 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   gap: var(--mc-hud-stack-gap);
 }
 
+.mc-ge-layer-deck:has(.mc-ge-layer-popover:not([hidden])) {
+  z-index: calc(var(--mc-z-popover) + 1);
+}
+
 .mc-ge-thumb-card {
   width: 76px;
   height: 76px;
@@ -2051,11 +2055,14 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   white-space: nowrap;
 }
 
-/* 双主题与暗底图统一自适应磨砂玻璃图层弹层（绝不在 WebGL 上叠加 blur） */
+/* 双主题与暗底图统一自适应磨砂玻璃图层弹层（绝不在 WebGL 上叠加 blur；外 20 - 12 垫 = 内 8 精准同心） */
 .mc-ge-layer-popover {
   width: 288px;
+  max-height: calc(100dvh - var(--mc-topbar-h) - 180px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 12px;
-  border-radius: var(--radius-card);
+  border-radius: var(--mc-r-stage);
   background: var(--mc-hud-glass-bg-strong);
   color: var(--mc-hud-text);
   border: 1px solid var(--mc-hud-glass-border);
@@ -2097,7 +2104,7 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 
 .mc-ge-lp-mode {
   padding: 0;
-  border-radius: var(--mc-r-md);
+  border-radius: var(--mc-r-control);
   border: 1.5px solid var(--mc-hud-glass-border-subtle);
   background: var(--mc-hud-surface);
   overflow: hidden;

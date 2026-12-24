@@ -555,7 +555,7 @@ export class TravelAlbumController {
       ? `<div class="mc-album-milestone-bar">
           <div class="mc-album-milestone-info">
             <span class="mc-album-milestone-title">💌 此刻旅途 · ${esc(snap.city || snap.place_name || "旅途驿站")}纸感明信片</span>
-            <span class="mc-album-milestone-sub">纯前端实时冲印（0 Token），支持 3D 翻看背面两城气温与联名邮票</span>
+            <span class="mc-album-milestone-sub">本地实时冲印 · 支持 3D 翻看双城气温与邮票</span>
           </div>
           <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-album-milestone-postcard">✨ 翻面赏图</button>
         </div>`

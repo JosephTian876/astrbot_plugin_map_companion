@@ -129,8 +129,16 @@ export function computeSnapDetent({
     const order = ["peek", "half", "full"];
     return order[(order.indexOf(currentSnap) + 1) % order.length];
   }
-  if (velocityY < -0.45) return currentSnap === "peek" ? "half" : "full";
-  if (velocityY > 0.45) return currentSnap === "full" ? "half" : "peek";
+  if (velocityY < -0.45) {
+    return (endHeight >= (halfH + fullH) * 0.52 || velocityY < -1.35)
+      ? "full"
+      : (currentSnap === "peek" ? "half" : "full");
+  }
+  if (velocityY > 0.45) {
+    return (endHeight <= (peekH + halfH) * 0.55 || velocityY > 1.35)
+      ? "peek"
+      : (currentSnap === "full" ? "half" : "peek");
+  }
 
   const candidates = [
     { name: "peek", dist: Math.abs(endHeight - peekH) },

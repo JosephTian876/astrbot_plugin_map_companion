@@ -252,7 +252,11 @@ export function renderSpatialActivityPill(pillEl, state = {}, { onActivate = nul
   const info = resolveSpatialActivityPill(state);
   if (!info) { pillEl.hidden = true; pillEl.removeAttribute("data-activity-source"); return null; }
   pillEl.hidden = false; pillEl.dataset.activitySource = info.source; pillEl.dataset.activityTone = info.tone; pillEl.title = info.tooltip;
-  const textNode = pillEl.querySelector?.("#topbar-spatial-activity-text") || pillEl;
+  const textNode =
+    pillEl.querySelector?.("#topbar-spatial-activity-text") ||
+    pillEl.querySelector?.("#mobile-spatial-activity-text") ||
+    pillEl.querySelector?.(".mc-spatial-activity-text") ||
+    pillEl;
   if (textNode.textContent !== info.text) textNode.textContent = info.text;
   if (onActivate && !pillEl._mcSpatialClickBound) {
     pillEl._mcSpatialClickBound = true;
@@ -481,10 +485,14 @@ export class EcosystemBridgeController {
     const topBtn = document.getElementById("btn-return-cottage");
     if (topBtn) topBtn.hidden = !showReturn;
     this._syncIndoorReturnButton(state, showReturn);
-    const pillEl = document.getElementById("topbar-spatial-activity-pill");
-    if (pillEl) renderSpatialActivityPill(pillEl, state, {
-      onActivate: (info) => info.roomId ? executeMapDeepLink({ worldId: "", placeId: info.placeId, roomId: info.roomId, memoryId: "", hasTarget: true }, { app: this.app, store: this.store, apiClient: this.apiClient }) : info.placeId && this.app?.focusPlaceById?.(info.placeId),
-    });
+    const onSpatialActivate = (info) =>
+      info.roomId
+        ? executeMapDeepLink({ worldId: "", placeId: info.placeId, roomId: info.roomId, memoryId: "", hasTarget: true }, { app: this.app, store: this.store, apiClient: this.apiClient })
+        : info.placeId && this.app?.focusPlaceById?.(info.placeId);
+    for (const pillId of ["topbar-spatial-activity-pill", "mobile-spatial-activity-pill"]) {
+      const pillEl = document.getElementById(pillId);
+      if (pillEl) renderSpatialActivityPill(pillEl, state, { onActivate: onSpatialActivate });
+    }
     const stageBody = document.getElementById("indoor-stage-body");
     if (stageBody) {
       const dreamCard = renderLastDreamCard(stageBody, state, { activeSpace: this.store?.getActiveIndoorSpace?.() || null, collapsed: this._dreamCollapsed, onToggle: () => { this._dreamCollapsed = !this._dreamCollapsed; this.syncState(this.store?.state); } });

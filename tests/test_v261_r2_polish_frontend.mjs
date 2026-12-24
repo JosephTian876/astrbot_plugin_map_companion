@@ -147,7 +147,7 @@ test("Deliverable 1: .mc-toast & .mc-toast-stack eliminate multi-line circle exp
   assert.match(toastBody, /backdrop-filter\s*:\s*none/i, ".mc-toast must avoid WebGL-stalling backdrop-filter blur");
 
   assert.match(layoutCss, /@media\s*\(max-width:\s*768px\)\s*\{[^}]*\.mc-toast-stack\s*\{[^}]*top\s*:\s*calc\(env\(safe-area-inset-top,\s*0px\)\s*\+\s*114px\)[^}]*bottom\s*:\s*auto/s);
-  assert.match(mobileCss, /:root\.mc-mobile-ui\s+\.mc-toast-stack[^}]*top\s*:\s*auto;[^}]*bottom\s*:\s*calc\(var\(--mc-m-sheet-peek/s);
+  assert.match(mobileCss, /:root\.mc-mobile-ui\s+\.mc-toast-stack[^}]*top\s*:\s*calc\(var\(--mc-m-topbar-h[^}]*bottom\s*:\s*auto/s);
 
   // 举一反三: multi-line-capable pill selectors downgraded to --mc-r-subcard / --mc-r-md (never --mc-r-pill)
   assert.match(mapViewsCss, /\.mc-custom-edit-banner\s*\{[^}]*border-radius\s*:\s*var\(--mc-r-subcard\)/s);

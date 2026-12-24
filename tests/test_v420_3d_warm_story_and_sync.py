@@ -122,7 +122,7 @@ class TestWarm3dArchitectureStyle(unittest.TestCase):
         self.assertIn("#c99d62", dark_b3d["paint"]["fill-extrusion-color"])
         self.assertEqual(THEME_STYLE_TOKENS["starlight_blueprint"]["building_landmark"], "#c99d62")
         dark_lbl = next(l for l in dark["layers"] if l["id"] == "road_label")
-        self.assertEqual(dark_lbl["paint"]["text-color"], "#d8e4f5")
+        self.assertEqual(dark_lbl["paint"]["text-color"], "#edf3ff")
         self.assertEqual(dark_lbl["paint"]["text-halo-color"], "#0a1222")
 
     def test_openfreemap_liberty_and_dark_3d_layer_partition_order(self) -> None:
@@ -187,7 +187,7 @@ class TestWarm3dArchitectureStyle(unittest.TestCase):
         for above_id in ("water_name", "label_road", "place_city"):
             self.assertGreater(dark_ids.index(above_id), dark_b3d_idx, f"{above_id} must sit above building-3d in Dark")
             lbl = next(l for l in styled_dark["layers"] if l["id"] == above_id)
-            self.assertEqual(lbl["paint"]["text-color"], "#d8e4f5")
+            self.assertEqual(lbl["paint"]["text-color"], "#edf3ff")
             self.assertEqual(lbl["paint"]["text-halo-color"], "#0a1222")
 
 

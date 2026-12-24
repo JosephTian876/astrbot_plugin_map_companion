@@ -326,6 +326,53 @@ export class CustomWorldCanvas {
     this._drafts.delete(key);
     this.scale = this._targetScale = 1;
     this.tx = this._targetTx = this.ty = this._targetTy = 0;
+    this._userCameraTouched = false;
+  }
+
+  _computeDefaultFit(places = []) {
+    // Reserve right-edge safe zone (~124 SVG units) so right-most labels clear .mc-map-fab-stack,
+    // plus top safe zone (~58 units) for #vector-backdrop-bar when interactive controls are mounted.
+    if (!this.controls || !Array.isArray(places) || !places.length) {
+      return { scale: 1, tx: 0, ty: 0 };
+    }
+    const rightPad = 124;
+    const leftPad = 24;
+    const topPad = 56;
+    const bottomPad = 36;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    places.forEach((p, idx) => {
+      const pos = placeToCanvasXY(p, idx, places.length, this.vbW, this.vbH);
+      const shortName = String(p.name || "").replace(/\s*\([^)]*\)/g, "");
+      const halfLabelW = Math.max(46, [...shortName].length * 6 + 16);
+      minX = Math.min(minX, pos.x - halfLabelW);
+      maxX = Math.max(maxX, pos.x + halfLabelW);
+      minY = Math.min(minY, pos.y - 44);
+      maxY = Math.max(maxY, pos.y + 46);
+    });
+    const availW = Math.max(240, this.vbW - leftPad - rightPad);
+    const availH = Math.max(200, this.vbH - topPad - bottomPad);
+    const spanW = Math.max(120, maxX - minX);
+    const spanH = Math.max(120, maxY - minY);
+    const needsRightShift = maxX > (this.vbW - rightPad);
+    const needsScale = spanW > availW || spanH > availH;
+    if (!needsRightShift && !needsScale) {
+      return { scale: 1, tx: 0, ty: 0 };
+    }
+    const fitScale = clamp(Math.min(1, availW / spanW, availH / spanH), 0.72, 1);
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const targetCx = leftPad + availW * 0.5;
+    const targetCy = topPad + availH * 0.5;
+    let tx = targetCx - cx * fitScale;
+    let ty = targetCy - cy * fitScale;
+    // Clamp so right-most label stays strictly inside (vbW - rightPad)
+    if (maxX * fitScale + tx > this.vbW - rightPad) {
+      tx = (this.vbW - rightPad) - maxX * fitScale;
+    }
+    if (minX * fitScale + tx < leftPad) {
+      tx = leftPad - minX * fitScale;
+    }
+    return { scale: fitScale, tx, ty };
   }
 
   getSvgElement() {
@@ -405,6 +452,7 @@ export class CustomWorldCanvas {
 
   zoomAtClientPoint(clientX, clientY, factor) {
     if (!this.svg) return;
+    this._userCameraTouched = true;
     const point = screenPoint(this.svg, { w: this.vbW, h: this.vbH }, clientX, clientY);
     if (!point) return;
     const { x: sx, y: sy } = point;
@@ -423,9 +471,12 @@ export class CustomWorldCanvas {
   }
 
   resetView() {
-    this._targetScale = 1;
-    this._targetTx = 0;
-    this._targetTy = 0;
+    this._userCameraTouched = false;
+    const places = this.state ? this.editor.getWorkingPlaces(this.state) : [];
+    const fit = this._computeDefaultFit(places);
+    this._targetScale = fit.scale;
+    this._targetTx = fit.tx;
+    this._targetTy = fit.ty;
     this._ensureSmoothLoop();
   }
 
@@ -480,6 +531,12 @@ export class CustomWorldCanvas {
 
     const places = this.editor.getWorkingPlaces(state);
     const edges = this.editor.getWorkingEdges(state);
+    if (!this._userCameraTouched && this.scale === 1 && this.tx === 0 && this.ty === 0) {
+      const fit = this._computeDefaultFit(places);
+      this.scale = this._targetScale = fit.scale;
+      this.tx = this._targetTx = fit.tx;
+      this.ty = this._targetTy = fit.ty;
+    }
     const posMap = new Map();
     places.forEach((p, idx) => {
       posMap.set(p.place_id, placeToCanvasXY(p, idx, places.length, this.vbW, this.vbH));

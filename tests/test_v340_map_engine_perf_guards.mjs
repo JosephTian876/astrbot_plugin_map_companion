@@ -78,7 +78,7 @@ test("Terrain hysteresis (6.2/4.6), idempotent setTerrain, DEM alias dedup & sin
   assert.equal(perf.applyTerrainIfChanged(mockMap, null, memo), false);
   assert.equal(setTerrainCalls, 2);
 
-  // Alias DEM dedup collapses /tiles/terrain/ onto /tiles/aws_terrarium/ across HTTP & mcbridge
+  // Active hillshade keeps dedicated world-hillshade-dem separate from 3D terrain (zero MapLibre same-source warning)
   for (const [tUrl, hUrl] of [
     ["http://127.0.0.1:18765/api/tiles/aws_terrarium/{z}/{x}/{y}", "http://127.0.0.1:18765/api/tiles/terrain/{z}/{x}/{y}"],
     ["mcbridge://tiles/aws_terrarium/{z}/{x}/{y}", "mcbridge://tiles/terrain/{z}/{x}/{y}"],
@@ -86,16 +86,17 @@ test("Terrain hysteresis (6.2/4.6), idempotent setTerrain, DEM alias dedup & sin
     const style = {
       sources: {
         "world-terrain-dem": { type: "raster-dem", tiles: [tUrl], minzoom: 0, maxzoom: 12 },
-        "world-hillshade-dem": { type: "raster-dem", tiles: [hUrl], minzoom: 6, maxzoom: 11 },
+        "world-hillshade-dem": { type: "raster-dem", tiles: [hUrl], minzoom: 4, maxzoom: 12 },
       },
       layers: [{ id: "world-terrain-hillshade", type: "hillshade", source: "world-hillshade-dem", minzoom: 4 }],
     };
     transport.normalizeStyleTileUrls(style, false, "");
     assert.equal(style.sources["world-terrain-dem"].minzoom, 5, "world-terrain-dem minzoom must clamp >= 5");
     transport.deduplicateStyleDemSources(style);
-    assert.equal("world-hillshade-dem" in style.sources, false, "Duplicate alias hillshade DEM must collapse");
-    assert.equal(style.layers[0].source, "world-terrain-dem");
+    assert.equal("world-hillshade-dem" in style.sources, true, "Active hillshade must keep separate world-hillshade-dem source");
+    assert.equal(style.layers[0].source, "world-hillshade-dem");
     assert.equal(style.layers[0].minzoom, 6);
+    assert.equal(style.sources["world-hillshade-dem"].maxzoom, 11);
   }
 
   // Backend style defaults: single-pass opacity 1.0, minzoom 13.5, DEM minzoom 5

@@ -43,6 +43,10 @@ export function renderMobileSheetDom(ui, state) {
   setText("sheet-place-detail", placeDetail);
   setText("sheet-weather-line", weather);
   setText("sheet-weather-detail", weather);
+  const detailsEl = document.getElementById("sheet-details");
+  if (detailsEl) {
+    detailsEl.dataset.transitRoute = inTransit && placeDetail !== place ? "1" : "0";
+  }
   const sheetMood = document.getElementById("sheet-mood-badge");
   if (sheetMood) {
     const lm = snap.live_mood;

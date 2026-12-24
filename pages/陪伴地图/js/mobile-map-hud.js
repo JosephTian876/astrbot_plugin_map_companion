@@ -252,7 +252,7 @@ export function mountMobileMapHud(
       </div>
       <div class="mc-m-rail-group" data-m-rail-group="layers" role="group" aria-label="图层与更多工具">
         <button type="button" class="mc-m-rail-btn" id="btn-m-rail-layers-toggle" aria-haspopup="dialog" aria-expanded="false" aria-controls="mc-m-layers-popover" title="切换足迹、迷雾、照片与 2D/3D 倾角" aria-label="图层">${mcIcon("layers")}</button>
-        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-tools" title="缩放、测距、街景、环绕、离线包与更多地图工具" aria-label="更多地图工具">${mcIcon("ellipsis")}</button>
+        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-tools" title="缩放、测距、街景、环绕、离线包与更多地图工具" aria-label="更多地图工具">${mcIcon("sliders")}</button>
       </div>
     `;
 

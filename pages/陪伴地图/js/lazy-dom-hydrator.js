@@ -105,6 +105,9 @@ function _bindViewDomOnce(viewKey, app) {
       });
     });
   } else if (viewKey === "custom") {
+    document.getElementById("btn-vector-back-3d")?.addEventListener("click", () => {
+      app?.switchMapSubView?.("world");
+    });
     document.getElementById("btn-custom-zoom-in")?.addEventListener("click", () => app?.customCanvas?.zoomByStep?.(1.28));
     document.getElementById("btn-custom-zoom-out")?.addEventListener("click", () => app?.customCanvas?.zoomByStep?.(0.78));
     document.getElementById("btn-custom-zoom-reset")?.addEventListener("click", () => app?.customCanvas?.resetView?.());

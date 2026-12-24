@@ -4,8 +4,8 @@
  */
 
 import {
-  beginBasemap, bindBasemapEvents, handleMapTileError, restoreOfflineGlobe,
-  snapshotOfflineGlobe, waitForBasemap, watchInitialBasemap,
+  beginBasemap, bindBasemapEvents, clearBootVeilTimer, handleMapTileError, restoreOfflineGlobe,
+  scheduleBootVeilDismiss, snapshotOfflineGlobe, waitForBasemap, watchInitialBasemap,
 } from "./map-basemap-events.js";
 import { apiClient, createConcurrencySemaphore, resolveSafeAvatarSrc } from "./api-client.js";
 import { displayTheme, resolveTileStyleTheme } from "./ecosystem-bridge.js";
@@ -231,7 +231,7 @@ export class MapEngineManager {
   _handleWebglContextRestored() { this._webglRecovery?.onContextRestored?.(); }
   _reapplyStyleAfterRestore() { if (!this.mlMap || this._webglContextLost || !this._lastStyleObj) return false; try { this._safeSetStyle(this._lastStyleObj); return true; } catch (_) { return false; } }
   _rebuildMapLibreInstance(opts = {}) { return this._webglRecovery?.rebuildInstance?.(opts); }
-  _teardownMapLibreForRebuild() { this._detachEnginePerf(); teardownMapLibreInstance(this, detachGraticuleOverlay); }
+  _teardownMapLibreForRebuild() { clearBootVeilTimer(this); this._detachEnginePerf(); teardownMapLibreInstance(this, detachGraticuleOverlay); }
   _detachEnginePerf() { this._interaction?.destroy?.(); this._interaction = null; this._springWheel?.uninstall?.(); this._springWheel = null; this._tileRetry?.destroy?.(); this._tileRetry = null; }
   _setBasePixelRatio(r) { if (!this._interaction?.setBasePixelRatio?.(r)) { try { this.mlMap?.setPixelRatio?.(r); } catch (_) {} } }
   _isMapBusy() { try { return Boolean(this._interaction?.isInteracting?.() && this.mlMap?.isMoving?.()); } catch (_) { return false; } }
@@ -265,6 +265,7 @@ export class MapEngineManager {
   }
 
   _dismissBootVeil(tier0Fallback = false) {
+    clearBootVeilTimer(this);
     if (typeof document === "undefined") return;
     document.getElementById("mc-map-boot-veil")?.classList?.add("is-ready");
     const wl = document.getElementById("map-layer-world");
@@ -332,7 +333,7 @@ export class MapEngineManager {
 
     const meta = styleObj.metadata || {};
     this.resolvedStyleMode = meta.mc_style_mode || mode;
-    const targetMaxZoom = Number(meta.mc_max_zoom) || (this.resolvedStyleMode === "vector3d" ? 19.5 : 19.0);
+    const targetMaxZoom = Number(meta.mc_max_zoom) || (this.resolvedStyleMode === "vector3d" ? 18.2 : 19.0);
 
     this.tier0?.stop();
     this._showSlot("slot-tier1-maplibre");
@@ -505,7 +506,7 @@ export class MapEngineManager {
         this._syncHud();
         this._lastShowLandmarks = null; this._lastMarkerZoomBucket = null;
         this.refreshMarkerVisibility(map);
-        this._dismissBootVeil(false);
+        scheduleBootVeilDismiss(this, map);
         this._webglRecovery?.onStyleLoadAfterRecovery?.(map);
       });
 
@@ -797,11 +798,12 @@ export class MapEngineManager {
   _ensureTerrainAndHillshade() {
     const map = this.mlMap;
     if (!map || !this.mlReady || this._webglContextLost || !isMapStyleAlive(map)) return;
-    const demUrl = rewriteSingleUrl("/api/tiles/aws_terrarium/{z}/{x}/{y}", apiClient.isDashboardHost, apiClient.directLoopbackBase);
-    // Single shared raster-dem source for both 3D terrain mesh & hillshade (eliminates duplicate DEM fetches/VRAM)
+    const rw = (u) => rewriteSingleUrl(u, apiClient.isDashboardHost, apiClient.directLoopbackBase);
     if (!map.getSource("world-terrain-dem")) {
-      try { map.addSource("world-terrain-dem", { type: "raster-dem", tiles: [demUrl], tileSize: 256, encoding: "terrarium", minzoom: 5, maxzoom: 12 }); }
-      catch (_) { this.terrainDegraded = true; }
+      try { map.addSource("world-terrain-dem", { type: "raster-dem", tiles: [rw("/api/tiles/aws_terrarium/{z}/{x}/{y}")], tileSize: 256, encoding: "terrarium", minzoom: 5, maxzoom: 12 }); } catch (_) { this.terrainDegraded = true; }
+    }
+    if (map.getLayer?.("world-terrain-hillshade")?.source === "world-hillshade-dem" && !map.getSource("world-hillshade-dem") && this.terrainEnabled && !this._gpuBudget?.skipHillshadeDem) {
+      try { map.addSource("world-hillshade-dem", { type: "raster-dem", tiles: [rw("/api/tiles/terrain/{z}/{x}/{y}")], tileSize: 256, encoding: "terrarium", minzoom: 6, maxzoom: 11 }); } catch (_) {}
     }
     this._applyTerrainState();
   }
@@ -967,7 +969,7 @@ export class MapEngineManager {
         if (!recovering) this._offlineRecovery?.exitOfflineFallback?.({ resetBackoff: persistServer !== false });
         const meta = styleObj.metadata || {};
         this.resolvedStyleMode = meta.mc_style_mode || clean;
-        const maxZ = Number(meta.mc_max_zoom) || (this.resolvedStyleMode === "vector3d" ? 19.5 : 19.0);
+        const maxZ = Number(meta.mc_max_zoom) || (this.resolvedStyleMode === "vector3d" ? 18.2 : 19.0);
         this._appliedStyleKey = `${theme}|${clean}`;
         this.mlMap.setMaxZoom(maxZ);
         if (this.mlMap.getZoom() > maxZ) this.mlMap.setZoom(maxZ);
