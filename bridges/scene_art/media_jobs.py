@@ -477,9 +477,12 @@ class SceneArtMediaJobsMixin:
         signature: str,
         reason: str = "scene_opened",
     ) -> tuple[bool, str]:
-        """Optional fast Laya/JEV pre-gate via AstrBot ``context.decision.ask``.
+        """Optional fast Laya/GD2 pre-gate via AstrBot ``context.decision.ask`` or ``LayaDecisionPort``.
 
-        Always silently allows fallback when decision service is unavailable, disabled, or errors.
+        Tries AstrBot native ``context.decision`` first (e.g. ``hajimi_gemini_decision_2``),
+        and seamlessly falls back to ``companion_bridge`` / ``private_companion`` ``LayaDecisionPort``
+        when AstrBot ``context.decision`` is unavailable or unconfigured.
+        Always fails open (allows generation) when disabled, unavailable, or on error.
         """
         gate_mode = str(self.service.config.get("scene_auto_decision_gate", "auto_jev") or "auto_jev").strip().lower()
         if gate_mode in ("off", "false", "0", "disabled"):
@@ -488,8 +491,13 @@ class SceneArtMediaJobsMixin:
         ctx = self._effective_astrbot_context()
         decision_svc = getattr(ctx, "decision", None) if ctx is not None else None
         ask_fn = getattr(decision_svc, "ask", None) if decision_svc is not None else None
+
+        port = None
         if not callable(ask_fn):
-            return True, "decision_unavailable"
+            resolver = getattr(self, "_resolve_laya_decision_port", None)
+            port = resolver() if callable(resolver) else None
+            if port is None:
+                return True, "decision_unavailable"
 
         prev_sig = ""
         try:
@@ -501,29 +509,17 @@ class SceneArtMediaJobsMixin:
         except Exception:
             prev_sig = ""
 
-        # Build AstrBot DecisionBooleanQuestion if available, else lightweight dict
-        question_obj: Any
-        try:
-            from astrbot.core.provider.entities import DecisionBooleanQuestion
-
-            question_obj = DecisionBooleanQuestion(
-                instructions=(
-                    "Does this scene transition represent a genuinely meaningful visual shift "
-                    "(new location/room, noticeable weather or time-of-day shift, or strong emotional shift) "
-                    "worth generating a fresh companion scene illustration rather than skipping a minor tick?"
-                ),
-                criteria={
-                    "true": "Meaningful visual change in place, room, lighting, weather, or clear mood scene worth new artwork.",
-                    "false": "Minor incremental mood/tick fluctuation with minimal visual difference; skip spending image credits.",
-                },
-            )
-        except Exception:
-            question_obj = {
-                "type": "boolean",
-                "instructions": (
-                    "Is this scene shift visually meaningful enough to generate a fresh scene illustration?"
-                ),
-            }
+        instructions = (
+            "Does this scene transition represent a genuinely meaningful visual shift "
+            "(new location/room, noticeable weather or time-of-day shift, or strong emotional shift) "
+            "worth generating a fresh companion scene illustration rather than skipping a minor tick?"
+        )
+        true_criteria = (
+            "Meaningful visual change in place, room, lighting, weather, or clear mood scene worth new artwork."
+        )
+        false_criteria = (
+            "Minor incremental mood/tick fluctuation with minimal visual difference; skip spending image credits."
+        )
 
         state = {
             "trigger_reason": str(reason or "scene_opened"),
@@ -538,34 +534,148 @@ class SceneArtMediaJobsMixin:
             "current_signature": signature,
             "previous_signature": prev_sig,
         }
-        try:
-            answers = await asyncio.wait_for(
-                ask_fn({"visual_shift_worthy": question_obj}, state=state),
-                timeout=3.0,
-            )
-            ans = answers.get("visual_shift_worthy") if isinstance(answers, Mapping) else None
-            if ans is None:
-                return True, "decision_empty_allow"
-            if isinstance(ans, bool):
-                return ans, ("jev_allow" if ans else "jev_skip")
-            if isinstance(ans, Mapping):
-                if "value" in ans:
-                    val = bool(ans["value"])
+
+        if callable(ask_fn):
+            question_obj: Any
+            try:
+                from astrbot.core.provider.entities import DecisionBooleanQuestion
+
+                question_obj = DecisionBooleanQuestion(
+                    instructions=instructions,
+                    criteria={
+                        "true": true_criteria,
+                        "false": false_criteria,
+                    },
+                )
+            except Exception:
+                question_obj = {
+                    "type": "boolean",
+                    "instructions": instructions,
+                }
+            try:
+                answers = await asyncio.wait_for(
+                    ask_fn({"visual_shift_worthy": question_obj}, state=state),
+                    timeout=5.0,
+                )
+                ans = answers.get("visual_shift_worthy") if isinstance(answers, Mapping) else None
+                if ans is None:
+                    return True, "decision_empty_allow"
+                if isinstance(ans, bool):
+                    return ans, ("jev_allow" if ans else "jev_skip")
+                if isinstance(ans, Mapping):
+                    if "value" in ans:
+                        val = bool(ans["value"])
+                        return val, ("jev_allow" if val else "jev_skip")
+                    if "probability" in ans:
+                        val = float(ans["probability"]) >= 0.5
+                        return val, ("jev_allow" if val else "jev_skip")
+                    return True, "decision_allow"
+                if hasattr(ans, "value"):
+                    val = bool(getattr(ans, "value"))
                     return val, ("jev_allow" if val else "jev_skip")
-                if "probability" in ans:
-                    val = float(ans["probability"]) >= 0.5
+                if hasattr(ans, "probability"):
+                    val = float(getattr(ans, "probability")) >= 0.5
                     return val, ("jev_allow" if val else "jev_skip")
                 return True, "decision_allow"
-            if hasattr(ans, "value"):
-                val = bool(getattr(ans, "value"))
-                return val, ("jev_allow" if val else "jev_skip")
-            if hasattr(ans, "probability"):
-                val = float(getattr(ans, "probability")) >= 0.5
-                return val, ("jev_allow" if val else "jev_skip")
-            return True, "decision_allow"
-        except Exception as exc:
-            diagnostics.logger.debug("Optional visual_shift_worthy decision gate fell back to allow: %s", type(exc).__name__)
+            except Exception as exc:
+                diagnostics.logger.debug(
+                    "AstrBot visual_shift_worthy decision gate unavailable, checking LayaDecisionPort: %s",
+                    type(exc).__name__,
+                )
+
+        # Fallback: companion_bridge / private_companion LayaDecisionPort bus
+        if port is None:
+            resolver = getattr(self, "_resolve_laya_decision_port", None)
+            port = resolver() if callable(resolver) else None
+        if port is None:
             return True, "decision_fallback_allow"
+
+        is_ready_fn = getattr(port, "is_ready", None)
+        if callable(is_ready_fn):
+            try:
+                if is_ready_fn() is False:
+                    return True, "laya_port_not_ready"
+            except Exception:
+                return True, "decision_fallback_allow"
+
+        state_json = json.dumps(state, ensure_ascii=False, separators=(",", ":"), default=str)
+        ask_bool_fn = getattr(port, "ask_boolean", None)
+        classify_fn = getattr(port, "classify_questions", None)
+        try:
+            if callable(ask_bool_fn):
+                offered = {
+                    "logical_source": "map_companion.scene_auto_art",
+                    "timeout_seconds": 5.0,
+                    "true_criteria": true_criteria,
+                    "false_criteria": false_criteria,
+                }
+                try:
+                    params = inspect.signature(ask_bool_fn).parameters
+                    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                        kwargs = offered
+                    else:
+                        kwargs = {k: v for k, v in offered.items() if k in params}
+                except (TypeError, ValueError):
+                    kwargs = {}
+                res = await asyncio.wait_for(
+                    ask_bool_fn("visual_shift_worthy", instructions, state_json, **kwargs),
+                    timeout=5.5,
+                )
+                if isinstance(res, Mapping) and res.get("status") == "ok" and isinstance(res.get("answer"), bool):
+                    val = bool(res["answer"])
+                    return val, ("laya_allow" if val else "laya_skip")
+                return True, "decision_fallback_allow"
+
+            if callable(classify_fn):
+                q_spec = {
+                    "visual_shift_worthy": {
+                        "type": "noul",
+                        "instructions": instructions,
+                        "criteria": {
+                            "true": true_criteria,
+                            "false": false_criteria,
+                        },
+                    }
+                }
+                offered_cls = {
+                    "logical_source": "map_companion.scene_auto_art",
+                    "timeout_seconds": 5.0,
+                }
+                try:
+                    params = inspect.signature(classify_fn).parameters
+                    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                        cls_kwargs = offered_cls
+                    else:
+                        cls_kwargs = {k: v for k, v in offered_cls.items() if k in params}
+                except (TypeError, ValueError):
+                    cls_kwargs = {}
+                raw = await asyncio.wait_for(
+                    classify_fn(state_json, q_spec, **cls_kwargs),
+                    timeout=5.5,
+                )
+                if isinstance(raw, Mapping):
+                    inner = raw.get("answers")
+                    container = inner if isinstance(inner, Mapping) else raw
+                    ans = container.get("visual_shift_worthy")
+                    if isinstance(ans, bool):
+                        return ans, ("laya_allow" if ans else "laya_skip")
+                    if isinstance(ans, Mapping):
+                        if isinstance(ans.get("value"), bool):
+                            val = bool(ans["value"])
+                            return val, ("laya_allow" if val else "laya_skip")
+                        for prob_key in ("noul", "probability"):
+                            if ans.get(prob_key) is not None:
+                                val = float(ans[prob_key]) >= 0.5
+                                return val, ("laya_allow" if val else "laya_skip")
+                        raw_choice = str(ans.get("choice") or "").strip().lower()
+                        if raw_choice in {"yes", "true", "1"}:
+                            return True, "laya_allow"
+                        if raw_choice in {"no", "false", "0"}:
+                            return False, "laya_skip"
+                return True, "decision_fallback_allow"
+        except Exception as exc:
+            diagnostics.logger.debug("Optional LayaDecisionPort visual_shift_worthy gate fell back to allow: %s", type(exc).__name__)
+        return True, "decision_fallback_allow"
 
     async def maybe_auto_generate_scene_art(
         self,

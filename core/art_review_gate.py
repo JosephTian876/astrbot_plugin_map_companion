@@ -33,6 +33,8 @@ except Exception:  # pragma: no cover - Pillow optional in minimal test envs
 
 DEFAULT_VLM_REVIEW_TIMEOUT_S: float = 45.0
 TIER1_DECISION_PROBE_TIMEOUT_S: float = 10.0
+DEFAULT_TIER1_CONFIDENCE_THRESHOLD: float = 0.75
+TIER1_IMAGE_RESOLUTION: str = "medium"
 
 REVIEW_RUBRIC_CHOICES: tuple[str, ...] = (
     "pass",
@@ -40,6 +42,25 @@ REVIEW_RUBRIC_CHOICES: tuple[str, ...] = (
     "reject_artifact",
     "reject_perspective",
 )
+
+REVIEW_RUBRIC_CRITERIA: dict[str, str] = {
+    "pass": (
+        "Artwork faithfully matches the expected location/transit setting or 2D floorplan, "
+        "weather, lighting, world canon, and clean character framing without severe artifacts."
+    ),
+    "reject_mismatch": (
+        "Artwork depicts the wrong location, transit mode, weather/lighting, or violates "
+        "world canon (such as unowned pets or forbidden visual elements)."
+    ),
+    "reject_artifact": (
+        "Artwork has severe anatomy collapse, broken hands/limbs, harsh head cropping, "
+        "garbled text labels, or watermarks."
+    ),
+    "reject_perspective": (
+        "Floorplan is isometric, 3D perspective, or a first-person room photo instead of "
+        "a flat 90-degree top-down orthographic architectural blueprint."
+    ),
+}
 
 _JSON_BLOCK_RE = re.compile(r"\{[\s\S]*\}")
 
@@ -285,6 +306,7 @@ class ArtVisionReviewGate:
         max_dim: int = 768,
         timeout_seconds: float = DEFAULT_VLM_REVIEW_TIMEOUT_S,
         tier1_timeout_seconds: float = TIER1_DECISION_PROBE_TIMEOUT_S,
+        tier1_confidence_threshold: float = DEFAULT_TIER1_CONFIDENCE_THRESHOLD,
     ) -> None:
         self._config_getter = config_getter or (lambda: {})
         self._astrbot_context_getter = astrbot_context_getter or (lambda: None)
@@ -294,10 +316,21 @@ class ArtVisionReviewGate:
         self.max_dim = max(256, int(max_dim))
         self.timeout_seconds = max(3.0, float(timeout_seconds))
         self.tier1_timeout_seconds = max(2.0, min(self.timeout_seconds, float(tier1_timeout_seconds)))
+        self._tier1_confidence_threshold = max(0.5, min(0.99, float(tier1_confidence_threshold)))
 
     def is_enabled(self) -> bool:
         cfg = self._config_getter() or {}
         return bool(cfg.get("enable_art_vision_review", True))
+
+    def tier1_confidence_threshold(self) -> float:
+        cfg = self._config_getter() or {}
+        raw = cfg.get("art_review_tier1_confidence_threshold")
+        if raw is not None:
+            try:
+                return max(0.5, min(0.99, float(raw)))
+            except Exception:
+                pass
+        return self._tier1_confidence_threshold
 
     def max_retries(self) -> int:
         cfg = self._config_getter() or {}
@@ -332,10 +365,49 @@ class ArtVisionReviewGate:
         if svc is None:
             return None
 
+        # Never run image review blindly through a text-only or unready decision backend.
+        supports_mm = getattr(svc, "supports_multimodal", None)
+        if supports_mm is False:
+            return None
+        is_ready_fn = getattr(svc, "is_ready", None)
+        if callable(is_ready_fn):
+            try:
+                if is_ready_fn() is False:
+                    return None
+            except Exception:
+                return None
+        if supports_mm is None:
+            status_fn = getattr(svc, "status", None)
+            if callable(status_fn):
+                try:
+                    st = status_fn()
+                    if isinstance(st, Mapping) and st.get("supports_multimodal") is False:
+                        return None
+                except Exception:
+                    pass
+
         t0 = time.monotonic()
         prompt = build_review_prompt(target, context_meta)
         b64_data = base64.b64encode(downscaled).decode("ascii")
-        image_item = {"mime_type": mime, "data": b64_data}
+        image_item = {
+            "type": "image",
+            "mime_type": mime,
+            "data": b64_data,
+            "resolution": TIER1_IMAGE_RESOLUTION,
+        }
+        state_json = json.dumps(
+            dict(context_meta),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=str,
+        )
+        q_spec = {
+            "art_review": {
+                "type": "choice",
+                "criteria": dict(REVIEW_RUBRIC_CRITERIA),
+                "instructions": prompt,
+            }
+        }
 
         # Support both `classify_questions(state, questions, images=[...])` and `ask(questions, state=..., images=[...])`
         classify_fn = getattr(svc, "classify_questions", None)
@@ -346,29 +418,15 @@ class ArtVisionReviewGate:
             if callable(classify_fn):
                 sig = inspect.signature(classify_fn)
                 if "images" in sig.parameters:
-                    q_spec = {
-                        "art_review": {
-                            "type": "choice",
-                            "choices": list(REVIEW_RUBRIC_CHOICES),
-                            "instructions": prompt,
-                        }
-                    }
                     raw_ans = await asyncio.wait_for(
-                        classify_fn(dict(context_meta), q_spec, images=[image_item]),
+                        classify_fn(state_json, q_spec, images=[image_item]),
                         timeout=min(self.timeout_seconds, self.tier1_timeout_seconds),
                     )
             elif callable(ask_fn):
                 sig = inspect.signature(ask_fn)
                 if "images" in sig.parameters:
-                    q_spec = {
-                        "art_review": {
-                            "type": "choice",
-                            "choices": list(REVIEW_RUBRIC_CHOICES),
-                            "instructions": prompt,
-                        }
-                    }
                     raw_ans = await asyncio.wait_for(
-                        ask_fn(q_spec, state=dict(context_meta), images=[image_item]),
+                        ask_fn(q_spec, state=state_json, images=[image_item]),
                         timeout=min(self.timeout_seconds, self.tier1_timeout_seconds),
                     )
         except Exception as exc:
@@ -378,7 +436,12 @@ class ArtVisionReviewGate:
         if raw_ans is None:
             return None
 
-        ans_item = raw_ans.get("art_review") if isinstance(raw_ans, Mapping) else raw_ans
+        if isinstance(raw_ans, Mapping):
+            inner_answers = raw_ans.get("answers")
+            container = inner_answers if isinstance(inner_answers, Mapping) else raw_ans
+            ans_item = container.get("art_review")
+        else:
+            ans_item = raw_ans
         if ans_item is None:
             return None
 
@@ -401,6 +464,8 @@ class ArtVisionReviewGate:
                     conf = float(ans_item["confidence"])
                 elif ans_item.get("answer_confidence") is not None:
                     conf = float(ans_item["answer_confidence"])
+                elif ans_item.get("probability") is not None:
+                    conf = float(ans_item["probability"])
             except Exception:
                 conf = 0.85
             if isinstance(ans_item.get("issues"), list):
@@ -544,14 +609,17 @@ class ArtVisionReviewGate:
         provider_id = str(config.get("vision_provider_map_analyze") or "").strip()
         if provider_id != selected:
             return skipped("review_selection_changed")
+        route_unavailable = False
         if not provider_id and callable(self._task_model_route_getter):
             try:
                 route = self._task_model_route_getter("image.review")
             except Exception:
-                return skipped("route_unavailable")
+                route = None
+                route_unavailable = True
             if not isinstance(route, Mapping) or route.get("connected") is False:
-                return skipped("route_unavailable")
-            provider_id = str(route.get("provider") or "").strip()
+                route_unavailable = True
+            else:
+                provider_id = str(route.get("provider") or "").strip()
         meta = {k: v for k, v in (context_meta or {}).items() if k in {
             "room_count", "room_names", "space_name", "is_commuting", "transit_mode", "transit_phase",
             "place_name", "to_place_name", "weather", "solar_phase", "indoor_or_outdoor",
@@ -563,15 +631,28 @@ class ArtVisionReviewGate:
                 "era": canon.get("era") or canon.get("setting_genre"),
                 "forbid_visual_elements": canon.get("forbid_visual_elements"),
             }
-        if provider_id or callable(self._vision_callable):
-            result = await self._try_tier2_vlm(
+        has_tier2 = bool(provider_id or callable(self._vision_callable))
+        tier1_result = await self._try_tier1_decision(
+            downscaled=downscaled, mime=mime, target=target, context_meta=meta,
+        )
+        if tier1_result is not None:
+            if tier1_result.passed and tier1_result.confidence >= self.tier1_confidence_threshold():
+                return tier1_result
+            if has_tier2:
+                tier2_result = await self._try_tier2_vlm(
+                    downscaled=downscaled, mime=mime, target=target, context_meta=meta, provider_id=provider_id,
+                )
+                if tier2_result is not None:
+                    return tier2_result
+            return tier1_result
+        if has_tier2:
+            tier2_result = await self._try_tier2_vlm(
                 downscaled=downscaled, mime=mime, target=target, context_meta=meta, provider_id=provider_id,
             )
-        else:
-            result = await self._try_tier1_decision(
-                downscaled=downscaled, mime=mime, target=target, context_meta=meta,
-            )
-        return result or skipped("no_vision_reviewer_available", provider_id)
+            return tier2_result or skipped("no_vision_reviewer_available", provider_id)
+        if route_unavailable:
+            return skipped("route_unavailable")
+        return skipped("no_vision_reviewer_available", provider_id)
 
     async def review_and_refine(
         self,

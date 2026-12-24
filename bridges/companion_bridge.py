@@ -15,6 +15,7 @@ every public and legacy symbol for 100% backward compatibility:
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -529,6 +530,52 @@ class CompanionBridge(
         if rid:
             out["role_id"] = rid
         return out
+
+    def get_laya_decision_port(self) -> Any | None:
+        """Resolve an optional cross-plugin ``LayaDecisionPort`` without hard imports."""
+        ctx = self._astrbot_context
+        if ctx is not None:
+            port = getattr(ctx, "_companion_v2_laya_decision_port", None)
+            if port is not None:
+                return port
+        api = self._host_api
+        if api is not None:
+            raw_api = getattr(api, "_api", api)
+            for candidate in (api, raw_api):
+                for attr in ("laya_decision_port", "decision_port", "decision_service"):
+                    port = getattr(candidate, attr, None)
+                    if port is not None:
+                        return port
+                controller = getattr(candidate, "controller", None)
+                if controller is not None:
+                    for attr in (
+                        "laya_decision_port",
+                        "decision_port",
+                        "decision_service",
+                        "decision",
+                        "laya_decision_resolver",
+                    ):
+                        port = getattr(controller, attr, None)
+                        if port is not None:
+                            return port
+        port_mod = sys.modules.get("companion_v2.decision.port")
+        if port_mod is not None:
+            getter = getattr(port_mod, "get_registered_laya_decision_port", None)
+            if callable(getter):
+                try:
+                    port = getter(ctx) if ctx is not None else getter()
+                    if port is not None:
+                        return port
+                except TypeError:
+                    try:
+                        port = getter()
+                        if port is not None:
+                            return port
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+        return None
 
     # ---------------------------------------------------- Hook 1: Sync Status
     def companion_v2_status(self) -> dict[str, Any]:

@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -79,18 +80,127 @@ from .common import (
 )
 
 
+class _AstrBotMultimodalDecisionAdapter:
+    """Thin bridge adapter converting pure-dict choice specs into AstrBot DecisionChoiceQuestion."""
+
+    def __init__(self, decision_service: Any) -> None:
+        self._svc = decision_service
+
+    @property
+    def supports_multimodal(self) -> bool | None:
+        return getattr(self._svc, "supports_multimodal", None)
+
+    async def ask(
+        self,
+        questions: Mapping[str, Any],
+        state: Any = None,
+        *,
+        images: Sequence[Any] | None = None,
+    ) -> Any:
+        adapted: dict[str, Any] = {}
+        try:
+            from astrbot.core.provider.entities import DecisionChoiceQuestion
+        except Exception:
+            DecisionChoiceQuestion = None  # type: ignore[assignment]
+        for qid, spec in questions.items():
+            if (
+                DecisionChoiceQuestion is not None
+                and isinstance(spec, Mapping)
+                and str(spec.get("type") or "choice").strip().lower() == "choice"
+                and isinstance(spec.get("criteria"), Mapping)
+            ):
+                adapted[qid] = DecisionChoiceQuestion(
+                    instructions=str(spec.get("instructions") or ""),
+                    criteria={str(k): str(v) for k, v in spec["criteria"].items()},
+                )
+            else:
+                adapted[qid] = spec
+        return await self._svc.ask(adapted, state=state, images=images)
+
+
 class SceneArtProvidersMixin:
+    def _resolve_laya_decision_port(self) -> Any | None:
+        """Resolve optional ``LayaDecisionPort`` from ``companion_bridge``, context, or host API."""
+        cb = getattr(self, "_companion_bridge", None)
+        if cb is not None:
+            getter = getattr(cb, "get_laya_decision_port", None)
+            if callable(getter):
+                try:
+                    port = getter()
+                    if port is not None:
+                        return port
+                except Exception:
+                    pass
+            for attr in ("laya_decision_port", "decision_port", "decision_service"):
+                port = getattr(cb, attr, None)
+                if port is not None:
+                    return port
+        ctx = self._effective_astrbot_context()
+        if ctx is not None:
+            port = getattr(ctx, "_companion_v2_laya_decision_port", None)
+            if port is not None:
+                return port
+        api = self._host_api_fn()
+        if api is not None:
+            raw_api = getattr(api, "_api", api)
+            for candidate in (api, raw_api):
+                for attr in ("laya_decision_port", "decision_port", "decision_service"):
+                    port = getattr(candidate, attr, None)
+                    if port is not None:
+                        return port
+                controller = getattr(candidate, "controller", None)
+                if controller is not None:
+                    for attr in (
+                        "laya_decision_port",
+                        "decision_port",
+                        "decision_service",
+                        "decision",
+                        "laya_decision_resolver",
+                    ):
+                        svc = getattr(controller, attr, None)
+                        if svc is not None:
+                            return svc
+        port_mod = sys.modules.get("companion_v2.decision.port")
+        if port_mod is not None:
+            getter = getattr(port_mod, "get_registered_laya_decision_port", None)
+            if callable(getter):
+                try:
+                    port = getter(ctx) if ctx is not None else getter()
+                    if port is not None:
+                        return port
+                except TypeError:
+                    try:
+                        port = getter()
+                        if port is not None:
+                            return port
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+        return None
+
     def _resolve_multimodal_decision_service(self) -> Any | None:
         ctx = self._effective_astrbot_context()
-        if ctx is not None and getattr(ctx, "decision", None) is not None:
-            return getattr(ctx, "decision")
-        api = self._host_api_fn()
-        controller = getattr(api, "controller", None) if api is not None else None
-        for attr in ("decision_service", "decision", "laya_decision_resolver"):
-            svc = getattr(controller, attr, None) if controller is not None else None
-            if svc is not None:
-                return svc
-        return None
+        ctx_decision = getattr(ctx, "decision", None) if ctx is not None else None
+        if ctx_decision is not None:
+            supports_mm = getattr(ctx_decision, "supports_multimodal", None)
+            ask_fn = getattr(ctx_decision, "ask", None)
+            has_images_param = False
+            if callable(ask_fn):
+                try:
+                    has_images_param = "images" in inspect.signature(ask_fn).parameters
+                except (TypeError, ValueError):
+                    has_images_param = False
+            if supports_mm is not False and (
+                has_images_param or callable(getattr(ctx_decision, "classify_questions", None))
+            ):
+                if has_images_param and hasattr(ctx_decision, "provider_manager"):
+                    return _AstrBotMultimodalDecisionAdapter(ctx_decision)
+                return ctx_decision
+        port = self._resolve_laya_decision_port()
+        if port is not None:
+            return port
+        return ctx_decision
 
     # ---------------------------------------------------- Safe Disk Helpers
     def _safe_file(self, base_dir: Path, filename: str) -> Path:
