@@ -290,13 +290,31 @@ class CepV2AdapterMixin:
         if not isinstance(payload, Mapping):
             return {"accepted": False, "reason": "invalid_payload"}
         normalized = dict(payload)
+        revoked_reasons = getattr(
+            self.service,
+            "_LOCATION_REVOKED_REASONS",
+            frozenset({"revoked", "permission_denied", "disabled", "share_off", "unregistered", "cleared"}),
+        )
+        reason = str(normalized.get("reason") or "").strip().lower()
+        kind = str(normalized.get("kind") or "").strip().lower()
+        is_explicit_revocation = (normalized.get("revoked") is True) or (reason in revoked_reasons)
+        has_signal = any(
+            isinstance(normalized.get(k), Mapping) and bool(normalized.get(k))
+            for k in ("location", "travel", "activity", "health", "telemetry", "device", "wifi_anchor")
+        )
         if "available" not in normalized:
-            has_signal = any(
-                isinstance(normalized.get(k), Mapping) and bool(normalized.get(k))
-                for k in ("location", "travel", "activity", "health", "device", "wifi_anchor")
-            )
-            if has_signal and not normalized.get("reason"):
+            if has_signal and not is_explicit_revocation:
                 normalized["available"] = True
+            elif is_explicit_revocation:
+                normalized["available"] = False
+            elif kind == "health_snapshot" or not has_signal:
+                # Partial or metadata-only notifications lacking both `available` and any
+                # domain payload (e.g. legacy `health_snapshot`) must never revoke location.
+                return {
+                    "accepted": False,
+                    "ignored": True,
+                    "reason": "partial_non_revocation_event",
+                }
         return self.on_user_device_context(normalized)
 
     def _on_cep_moment_created(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:

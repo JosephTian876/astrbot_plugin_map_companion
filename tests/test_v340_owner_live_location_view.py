@@ -177,10 +177,25 @@ class TestOwnerLiveLocationView(unittest.IsolatedAsyncioTestCase):
         target["capabilities"] = []
         self.assertIsNone(self._city(await svc.get_state()))
         target["capabilities"] = ["device_context.read"]
+        pre_revoke_ts = time.time() - 5.0
         self.assertTrue(send({"available": False, "reason": "revoked"})["accepted"])
-        self.assertFalse(send(_phone_snapshot(32, 130, "old"))["accepted"])
+        # Pre-revocation stale replay & unverified upload MUST remain blocked
+        self.assertFalse(send(_phone_snapshot(32, 130, "old", ts=pre_revoke_ts))["accepted"])
+        self.assertFalse(
+            svc.update_user_device_context(
+                _phone_snapshot(32, 130, "unverified", ts=time.time() + 1.0),
+                user_id=OWNER_UID,
+                role_id=rid,
+                verified_grant="",
+            )["accepted"]
+        )
+        # Fresh upload (sampled > location_reset_at) under the SAME verified CEP grant recovers cleanly
+        self.assertTrue(send(_phone_snapshot(32.5, 130.5, "same-grant-fresh", ts=time.time() + 1.0))["accepted"])
+        self.assertEqual(self._city(await svc.get_state()), "same-grant-fresh")
+        # Explicit revocation followed by re-authorized grant also recovers cleanly, while window switch hides state
+        self.assertTrue(send({"available": False, "reason": "revoked"})["accepted"])
         target["authorization_version"] = "two"
-        self.assertTrue(send(_phone_snapshot(33, 130, "new"))["accepted"])
+        self.assertTrue(send(_phone_snapshot(33, 130, "new", ts=time.time() + 2.0))["accepted"])
         self.assertEqual(self._city(await svc.get_state()), "new")
         target["window_id"] = "B"
         self.assertIsNone(self._city(await svc.get_state()))

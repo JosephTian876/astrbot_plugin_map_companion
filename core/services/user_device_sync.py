@@ -39,6 +39,9 @@ class UserDeviceSyncService(MapServiceBase):
     FRESH_LOCATION_TTL_SECONDS: float = 1800.0
     SOFT_STALE_LOCATION_MAX_SECONDS: float = 24.0 * 3600.0
     STALE_TRAVEL_MAX_SECONDS: float = 7.0 * 24.0 * 3600.0
+    _DOMAIN_ACTIVITY_TTL_SECONDS: float = 3600.0
+    _DOMAIN_DEVICE_TTL_SECONDS: float = 3600.0
+    _DOMAIN_HEALTH_TTL_SECONDS: float = 24.0 * 3600.0
     _DEVICE_PERSIST_DEBOUNCE_SECONDS: float = 20.0
     _DEVICE_BROADCAST_DEBOUNCE_SECONDS: float = 0.12
     _TRAIL_MAX_ACCURACY_M: float = 60.0
@@ -166,6 +169,166 @@ class UserDeviceSyncService(MapServiceBase):
             pending = {}
             self._pending_device_io = pending
         return pending
+
+    def _domain_updated_at_map(self) -> dict[tuple[str, str], dict[str, float]]:
+        mapping = getattr(self, "_device_domain_updated_at", None)
+        if not isinstance(mapping, dict):
+            mapping = {}
+            self._device_domain_updated_at = mapping
+        return mapping
+
+    @classmethod
+    def _extract_health_snapshot(
+        cls,
+        raw_health: Any,
+        raw_telemetry: Any = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Parse flat top-level health keys AND nested ``measurements[]`` + ``activity{}`` schema.
+
+        Returns ``(health_out, domain_supplied)`` where ``domain_supplied=False`` indicates
+        health/telemetry were omitted from a partial update (safe to merge from prior state).
+        """
+        candidates: list[Mapping[str, Any]] = []
+        if isinstance(raw_health, Mapping) and raw_health:
+            candidates.append(raw_health)
+        if isinstance(raw_telemetry, Mapping) and raw_telemetry and raw_telemetry is not raw_health:
+            candidates.append(raw_telemetry)
+        if not candidates:
+            return {"available": False}, False
+
+        usable = [
+            src
+            for src in candidates
+            if src.get("available") is not False
+        ]
+        if not usable:
+            return {"available": False}, True
+
+        health_out: dict[str, Any] = {"available": True}
+        resting_hr_fallback: int | float | None = None
+        sleep_asleep_fallback: tuple[int | float, str] | None = None
+
+        for src in usable:
+            # 1. Flat top-level canonical fields (highest priority)
+            for k in (
+                "steps",
+                "heart_rate",
+                "sleep_duration",
+                "sleep_unit",
+                "active_calories",
+                "activity_state",
+                "activity_label",
+                "activity_duration_minutes",
+                "summary",
+                "source",
+                "date",
+            ):
+                if k not in health_out and src.get(k) not in (None, ""):
+                    val = src.get(k)
+                    if k == "steps":
+                        num = cls._finite_float(val)
+                        if num is not None and not isinstance(val, bool) and num >= 0:
+                            health_out["steps"] = int(round(num))
+                    elif k == "heart_rate":
+                        num = cls._finite_float(val)
+                        if num is not None and not isinstance(val, bool) and num > 0:
+                            health_out["heart_rate"] = int(round(num)) if float(num).is_integer() else round(num, 1)
+                    elif k == "activity_state":
+                        cleaned = str(val).strip().lower()[:24]
+                        if cleaned:
+                            health_out["activity_state"] = cleaned
+                    elif k == "activity_label":
+                        cleaned = str(val).strip()[:32]
+                        if cleaned:
+                            health_out["activity_label"] = cleaned
+                    elif k == "activity_duration_minutes":
+                        num = cls._finite_float(val)
+                        if num is not None and not isinstance(val, bool) and num >= 0:
+                            health_out["activity_duration_minutes"] = round(num, 1)
+                    else:
+                        health_out[k] = val
+
+            if resting_hr_fallback is None:
+                for hr_alias in ("resting_hr", "resting_heart_rate"):
+                    raw_rhr = src.get(hr_alias)
+                    num = cls._finite_float(raw_rhr)
+                    if num is not None and not isinstance(raw_rhr, bool) and num > 0:
+                        resting_hr_fallback = int(round(num)) if float(num).is_integer() else round(num, 1)
+                        break
+
+            if "active_calories" not in health_out and src.get("active_energy_kcal") not in (None, ""):
+                raw_kcal = src.get("active_energy_kcal")
+                num = cls._finite_float(raw_kcal)
+                if num is not None and not isinstance(raw_kcal, bool) and num >= 0:
+                    health_out["active_calories"] = round(num, 1)
+
+            if sleep_asleep_fallback is None and src.get("sleep_asleep_min") not in (None, ""):
+                raw_slp = src.get("sleep_asleep_min")
+                num = cls._finite_float(raw_slp)
+                if num is not None and not isinstance(raw_slp, bool) and num > 0:
+                    sleep_asleep_fallback = (int(round(num)), "min")
+
+            # 2. Nested _mobile_telemetry_snapshot() / project_daily_health_context() measurements[]
+            raw_meas = src.get("measurements")
+            meas_entries: list[tuple[str, Mapping[str, Any]]] = []
+            if isinstance(raw_meas, Sequence) and not isinstance(raw_meas, (str, bytes)):
+                for entry in raw_meas:
+                    if isinstance(entry, Mapping):
+                        meas_entries.append((str(entry.get("type") or "").strip().lower(), entry))
+            elif isinstance(raw_meas, Mapping):
+                for mkey, entry in raw_meas.items():
+                    if isinstance(entry, Mapping):
+                        meas_entries.append((str(entry.get("type") or mkey or "").strip().lower(), entry))
+
+            for mtype, entry in meas_entries:
+                raw_val = entry.get("value")
+                mval = cls._finite_float(raw_val)
+                if mval is None or isinstance(raw_val, bool):
+                    continue
+                munit = str(entry.get("unit") or "").strip()[:16]
+                if mtype == "steps" and mval >= 0 and "steps" not in health_out:
+                    health_out["steps"] = int(round(mval))
+                elif mtype == "heart_rate" and mval > 0 and "heart_rate" not in health_out:
+                    health_out["heart_rate"] = int(round(mval)) if float(mval).is_integer() else round(mval, 1)
+                elif mtype in ("resting_heart_rate", "resting_hr") and mval > 0 and resting_hr_fallback is None:
+                    resting_hr_fallback = int(round(mval)) if float(mval).is_integer() else round(mval, 1)
+                elif mtype == "sleep_duration" and mval > 0 and "sleep_duration" not in health_out:
+                    health_out["sleep_duration"] = round(mval, 2)
+                    if munit and "sleep_unit" not in health_out:
+                        health_out["sleep_unit"] = munit
+                elif mtype == "sleep_asleep_min" and mval > 0 and sleep_asleep_fallback is None:
+                    sleep_asleep_fallback = (int(round(mval)), munit or "min")
+                elif mtype in ("active_calories", "active_energy_kcal") and mval >= 0 and "active_calories" not in health_out:
+                    health_out["active_calories"] = round(mval, 1)
+
+            # 3. Nested activity: {state, type, label, duration_minutes}
+            nested_act = src.get("activity") if isinstance(src.get("activity"), Mapping) else {}
+            if nested_act:
+                if "activity_state" not in health_out:
+                    act_st = str(nested_act.get("state") or nested_act.get("type") or "").strip().lower()[:24]
+                    if act_st:
+                        health_out["activity_state"] = act_st
+                if "activity_label" not in health_out:
+                    act_lbl = str(nested_act.get("label") or "").strip()[:32]
+                    if act_lbl:
+                        health_out["activity_label"] = act_lbl
+                if "activity_duration_minutes" not in health_out:
+                    raw_dur = nested_act.get("duration_minutes")
+                    dur = cls._finite_float(raw_dur)
+                    if dur is not None and not isinstance(raw_dur, bool) and dur > 0:
+                        health_out["activity_duration_minutes"] = round(dur, 1)
+
+        if "heart_rate" not in health_out and resting_hr_fallback is not None:
+            health_out["heart_rate"] = resting_hr_fallback
+        if "sleep_duration" not in health_out and sleep_asleep_fallback is not None:
+            health_out["sleep_duration"], sleep_unit = sleep_asleep_fallback
+            if sleep_unit and "sleep_unit" not in health_out:
+                health_out["sleep_unit"] = sleep_unit
+
+        has_explicit_available = any(src.get("available") is True for src in usable)
+        if not has_explicit_available and len(health_out) <= 1:
+            return {"available": False}, True
+        return health_out, True
 
     def _device_io_lock(self) -> threading.Lock:
         lock = getattr(self, "_pending_device_io_lock", None)
@@ -1127,20 +1290,31 @@ class UserDeviceSyncService(MapServiceBase):
                     sampled = self._location_record_ts(raw) if raw.get("captured_at") is not None else (
                         self._finite_float(snapshot.get("observed_at")) or self._location_record_ts(raw)
                     )
-                    if (state.cleanup_pending or
-                            (state.last_location_revoked and (not verified_grant or verified_grant == state.location_grant))):
+                    if state.cleanup_pending or (state.last_location_revoked and not verified_grant):
                         return {"accepted": False, "reason": "location_revoked"}
                     if (sampled > now + 120 or (state.location_reset_at and sampled <= state.location_reset_at)
                             or (sampled and sampled < self._location_record_ts(previous))):
                         return {"accepted": False, "reason": "stale_location"}
+                    in_lat = self._finite_float(raw.get("lat", raw.get("latitude")))
+                    in_lng = self._finite_float(raw.get("lng", raw.get("longitude")))
+                    has_valid_coords = (
+                        in_lat is not None
+                        and in_lng is not None
+                        and -90.0 <= in_lat <= 90.0
+                        and -180.0 <= in_lng <= 180.0
+                    )
+                    if state.last_location_revoked and not has_valid_coords:
+                        return {"accepted": False, "reason": "invalid_location"}
                     if state.location_grant and state.location_grant != verified_grant and not state.last_location_revoked:
                         if not verified_grant:
                             return {"accepted": False, "reason": "authorization_changed"}
                         self._wipe_user_travel_state()
                         state.live_user_context = None
+                        self._domain_updated_at_map().pop(current_scope(), None)
                         state.location_generation += 1
                         self._persisted_loc_meta_map().pop(self._last_known_location_setting_key(), None)
-                    if state.last_location_revoked:
+                    if state.last_location_revoked and has_valid_coords:
+                        state.last_location_revoked = False
                         self.storage.save_setting(self._location_barrier_key(), {
                             "at": state.location_reset_at, "revoked": False, "grant": verified_grant,
                         })
@@ -1169,6 +1343,7 @@ class UserDeviceSyncService(MapServiceBase):
         self._live_device_revision = int(getattr(self, "_live_device_revision", 0) or 0) + 1
         if snapshot is None:
             self._live_user_context = None
+            self._domain_updated_at_map().pop(current_scope(), None)
             self._forget_location(revoke=self._last_location_revoked)
             if defer_io:
                 self._schedule_deferred_device_io(
@@ -1185,32 +1360,61 @@ class UserDeviceSyncService(MapServiceBase):
 
         if not isinstance(snapshot, Mapping) or not snapshot.get("available"):
             reason = str(snapshot.get("reason") or "").strip().lower() if isinstance(snapshot, Mapping) else "revoked"
-            is_revoked = (not reason) or (reason in self._LOCATION_REVOKED_REASONS)
+            nested_loc = (
+                snapshot.get("location")
+                if isinstance(snapshot, Mapping) and isinstance(snapshot.get("location"), Mapping)
+                else {}
+            )
+            nested_loc_reason = str(nested_loc.get("reason") or "").strip().lower()
+            explicit_revoked = isinstance(snapshot, Mapping) and (
+                (snapshot.get("revoked") is True)
+                or (nested_loc.get("revoked") is True)
+                or (nested_loc_reason in self._LOCATION_REVOKED_REASONS)
+            )
+            is_revoked = (
+                (not isinstance(snapshot, Mapping))
+                or explicit_revoked
+                or (reason in self._LOCATION_REVOKED_REASONS)
+            )
             if is_revoked:
                 self._live_user_context = None
+                self._domain_updated_at_map().pop(current_scope(), None)
                 self._forget_location(revoke=True)
             else:
-                stale_loc = self._make_stale_recent_location(self._get_last_known_user_location(), now)
-                if stale_loc is not None:
-                    self._last_location_revoked = False
-                    prev = dict(self._live_user_context or {})
-                    self._live_user_context = {
-                        "schema": "companion.user-device-context.v1",
-                        "available": True,
-                        "observed_at": float(prev.get("observed_at") or now),
-                        "location": stale_loc,
-                        "activity": {"available": False},
-                        "health": {"available": False},
-                        "device": {"available": False},
-                        "hud_badges": [],
-                        "privacy": dict(prev.get("privacy") or {
-                            "scope": "owner_private_only",
-                            "strip_in_group": True,
-                            "address_precision": str(stale_loc.get("address_precision") or "district"),
-                        }),
-                    }
+                kind = str(snapshot.get("kind") or "").strip().lower() if isinstance(snapshot, Mapping) else ""
+                is_partial_noop = (
+                    isinstance(snapshot, Mapping)
+                    and (("available" not in snapshot) or kind == "health_snapshot" or (not reason))
+                )
+                prev_existing = (
+                    dict(self._live_user_context)
+                    if isinstance(self._live_user_context, Mapping) and self._live_user_context.get("available")
+                    else None
+                )
+                if is_partial_noop and prev_existing is not None:
+                    pass
                 else:
-                    self._live_user_context = None
+                    stale_loc = self._make_stale_recent_location(self._get_last_known_user_location(), now)
+                    if stale_loc is not None:
+                        self._last_location_revoked = False
+                        prev = dict(self._live_user_context or {})
+                        self._live_user_context = {
+                            "schema": "companion.user-device-context.v1",
+                            "available": True,
+                            "observed_at": float(prev.get("observed_at") or now),
+                            "location": stale_loc,
+                            "activity": dict(prev.get("activity")) if isinstance(prev.get("activity"), Mapping) else {"available": False},
+                            "health": dict(prev.get("health")) if isinstance(prev.get("health"), Mapping) else {"available": False},
+                            "device": dict(prev.get("device")) if isinstance(prev.get("device"), Mapping) else {"available": False},
+                            "hud_badges": list(prev.get("hud_badges") or []),
+                            "privacy": dict(prev.get("privacy") or {
+                                "scope": "owner_private_only",
+                                "strip_in_group": True,
+                                "address_precision": str(stale_loc.get("address_precision") or "district"),
+                            }),
+                        }
+                    elif not is_partial_noop:
+                        self._live_user_context = None
             if defer_io:
                 self._schedule_deferred_device_io(
                     persist_loc=None,
@@ -1221,24 +1425,53 @@ class UserDeviceSyncService(MapServiceBase):
                 )
             else:
                 self._broadcast_user_device_update_sync(clear_context=False)
+            cur_loc = (
+                (self._live_user_context.get("location") or {})
+                if isinstance(self._live_user_context, dict)
+                else {}
+            )
             return {
                 "accepted": True,
                 "available": bool(self._live_user_context),
-                "location_available": bool(
-                    isinstance(self._live_user_context, dict)
-                    and (self._live_user_context.get("location") or {}).get("available")
+                "location_available": bool(cur_loc.get("available")),
+                "freshness": (
+                    "revoked"
+                    if is_revoked
+                    else (str(cur_loc.get("freshness") or "stale_recent") if self._live_user_context else "expired")
                 ),
-                "freshness": "revoked" if is_revoked else ("stale_recent" if self._live_user_context else "expired"),
             }
+        prev_ctx = (
+            dict(self._live_user_context)
+            if isinstance(self._live_user_context, Mapping) and self._live_user_context.get("available")
+            else {}
+        )
+        prev_obs = self._finite_float(prev_ctx.get("observed_at")) or 0.0
+        prev_loc_existing = prev_ctx.get("location") if isinstance(prev_ctx.get("location"), Mapping) else None
+        domain_ts = self._domain_updated_at_map().setdefault(current_scope(), {})
+
+        def _fresh_prev_domain(name: str, ttl: float) -> dict[str, Any] | None:
+            prev_domain = prev_ctx.get(name)
+            if not isinstance(prev_domain, Mapping) or not prev_domain.get("available"):
+                return None
+            recorded_at = domain_ts.get(name, prev_obs)
+            if recorded_at > 0.0 and (now - recorded_at) > ttl:
+                return None
+            return dict(prev_domain)
+
         privacy_raw = snapshot.get("privacy") if isinstance(snapshot.get("privacy"), Mapping) else {}
         raw_loc = snapshot.get("location") if isinstance(snapshot.get("location"), Mapping) else {}
         raw_dev = snapshot.get("device") if isinstance(snapshot.get("device"), Mapping) else {}
         raw_act = snapshot.get("activity") if isinstance(snapshot.get("activity"), Mapping) else {}
         raw_health = snapshot.get("health") if isinstance(snapshot.get("health"), Mapping) else {}
+        raw_telemetry = snapshot.get("telemetry") if isinstance(snapshot.get("telemetry"), Mapping) else {}
+        parsed_health, health_supplied = self._extract_health_snapshot(raw_health, raw_telemetry)
+        incoming_health_motion = str(parsed_health.get("activity_state") or "").strip().lower()
 
         precision = str(
             raw_loc.get("address_precision")
             or privacy_raw.get("address_precision")
+            or (prev_loc_existing.get("address_precision") if isinstance(prev_loc_existing, Mapping) else "")
+            or ((prev_ctx.get("privacy") or {}).get("address_precision") if isinstance(prev_ctx.get("privacy"), Mapping) else "")
             or "district"
         ).strip().lower()
         if precision not in PRECISION_LABELS_ZH:
@@ -1433,7 +1666,7 @@ class UserDeviceSyncService(MapServiceBase):
                 if not defer_io:
                     self._persist_last_known_user_location(loc_out)
                 if not is_incoming_stale:
-                    eff_fix_motion = loc_motion or str(raw_health.get("activity_state") or "").strip().lower()
+                    eff_fix_motion = loc_motion or incoming_health_motion
                     self._append_user_trail_points(
                         [
                             {
@@ -1453,23 +1686,11 @@ class UserDeviceSyncService(MapServiceBase):
         else:
             explicit_loc_unavailable = isinstance(raw_loc, Mapping) and ("available" in raw_loc) and (raw_loc.get("available") is False)
             loc_reason = str(raw_loc.get("reason") or "").strip().lower()
-            is_soft_stale_reason = loc_reason in (
-                "expired",
-                "location_expired",
-                "stale",
-                "stale_recent",
-                "offline",
-                "timeout",
-                "no_recent_location",
-                "not_reported",
-                "unavailable",
-                "cold_start",
-                "mobile_gateway_disabled",
-                "user_missing",
-            )
+            loc_revoked_flag = isinstance(raw_loc, Mapping) and (raw_loc.get("revoked") is True)
             is_loc_revoked = (
-                loc_reason in self._LOCATION_REVOKED_REASONS
-                or (explicit_loc_unavailable and not is_soft_stale_reason)
+                loc_revoked_flag
+                or (loc_reason in self._LOCATION_REVOKED_REASONS)
+                or (snapshot.get("revoked") is True)
             )
             if is_loc_revoked:
                 eff_reason = loc_reason or "revoked"
@@ -1484,13 +1705,25 @@ class UserDeviceSyncService(MapServiceBase):
                     "status_label": "未共享定位",
                 }
             else:
-                retained = self._make_stale_recent_location(self._get_last_known_user_location(), now)
-                if retained is not None:
-                    loc_out = retained
+                prev_loc_exp = self._finite_float(prev_loc_existing.get("expires_at")) if isinstance(prev_loc_existing, Mapping) else None
+                keep_fresh_prev = (
+                    isinstance(prev_loc_existing, Mapping)
+                    and prev_loc_existing.get("available")
+                    and not prev_loc_existing.get("stale")
+                    and (prev_loc_exp is None or prev_loc_exp > now)
+                    and (not explicit_loc_unavailable or not loc_reason)
+                )
+                if keep_fresh_prev:
+                    loc_out = dict(prev_loc_existing)
                     self._last_location_revoked = False
+                else:
+                    retained = self._make_stale_recent_location(self._get_last_known_user_location(), now)
+                    if retained is not None:
+                        loc_out = retained
+                        self._last_location_revoked = False
 
-        # Compact device status (no identifiers/tokens; accept both battery_pct and battery_percent)
-        # Prompt-safe activity projection (strip any raw app_id defensively)
+        # Prompt-safe activity projection (strip any raw app_id defensively; preserve now_playing)
+        act_supplied = isinstance(snapshot.get("activity"), Mapping) and bool(snapshot.get("activity"))
         act_out: dict[str, Any] = {"available": False}
         if raw_act.get("available"):
             music_raw = raw_act.get("music") if isinstance(raw_act.get("music"), Mapping) else {}
@@ -1505,29 +1738,62 @@ class UserDeviceSyncService(MapServiceBase):
                     "source": str(music_raw.get("source") or "").strip()[:24],
                 },
             }
+            np_raw = raw_act.get("now_playing") if isinstance(raw_act.get("now_playing"), Mapping) else None
+            if np_raw is not None:
+                np_title = str(np_raw.get("title") or "").strip()[:100]
+                np_artist = str(np_raw.get("artist") or "").strip()[:80]
+                np_album = str(np_raw.get("album") or "").strip()[:80]
+                np_app = str(np_raw.get("app") or "").strip()[:40]
+                if np_title or np_artist:
+                    np_out: dict[str, Any] = {
+                        "title": np_title,
+                        "artist": np_artist,
+                        "app": np_app,
+                        "is_playing": bool(np_raw.get("is_playing", music_raw.get("playing", True))),
+                    }
+                    if np_album:
+                        np_out["album"] = np_album
+                    act_out["now_playing"] = np_out
+                    if np_out["is_playing"] and not act_out["music"]["playing"]:
+                        act_out["music"]["playing"] = True
+                    if np_app and not act_out["music"]["source"]:
+                        act_out["music"]["source"] = np_app[:24]
+            domain_ts["activity"] = now
+        elif act_supplied:
+            domain_ts.pop("activity", None)
+        else:
+            merged_act = _fresh_prev_domain("activity", self._DOMAIN_ACTIVITY_TTL_SECONDS)
+            if merged_act is not None:
+                act_out = merged_act
 
-        # Health summary
+        # Health summary (supports flat keys + nested measurements[] & activity{}; merges when omitted)
         health_out: dict[str, Any] = {"available": False}
-        if raw_health.get("available"):
-            health_out = {"available": True}
-            for k in ("steps", "heart_rate", "sleep_duration", "sleep_unit", "active_calories",
-                      "activity_state", "activity_label", "activity_duration_minutes", "summary"):
-                if raw_health.get(k) not in (None, ""):
-                    health_out[k] = raw_health[k]
-            raw_steps = raw_health.get("steps")
+        if parsed_health.get("available"):
+            health_out = parsed_health
+            domain_ts["health"] = now
+            raw_steps = health_out.get("steps")
             if isinstance(raw_steps, (int, float)) and not isinstance(raw_steps, bool) and raw_steps > 0:
                 sync_steps_fn = getattr(self, "sync_health_steps", None)
                 if callable(sync_steps_fn):
                     try:
                         sync_steps_fn(
                             daily_steps=int(round(raw_steps)),
+                            date_key=str(health_out.get("date") or ""),
                             source="device_context",
+                            role_id=self._scoped_role_id() or None,
                             scope="private",
                         )
                     except Exception as exc:
                         diagnostics.logger.debug("Auto step fog sync from device context skipped: %s", type(exc).__name__)
+        elif health_supplied:
+            domain_ts.pop("health", None)
+        else:
+            merged_health = _fresh_prev_domain("health", self._DOMAIN_HEALTH_TTL_SECONDS)
+            if merged_health is not None:
+                health_out = merged_health
 
-        # Compact device status (no identifiers/tokens)
+        # Compact device status (no identifiers/tokens; accept both battery_pct and battery_percent; merges when omitted)
+        dev_supplied = isinstance(snapshot.get("device"), Mapping) and bool(snapshot.get("device"))
         dev_out: dict[str, Any] = {"available": False}
         if raw_dev.get("available"):
             dev_out = {"available": True}
@@ -1538,9 +1804,21 @@ class UserDeviceSyncService(MapServiceBase):
             for k in ("charging", "network", "screen_on", "timezone"):
                 if raw_dev.get(k) is not None:
                     dev_out[k] = raw_dev[k]
+            domain_ts["device"] = now
+        elif dev_supplied:
+            domain_ts.pop("device", None)
+        else:
+            merged_dev = _fresh_prev_domain("device", self._DOMAIN_DEVICE_TTL_SECONDS)
+            if merged_dev is not None:
+                dev_out = merged_dev
 
         # Owner-private real-world travel / user_trail (<=120 ring buffer) / flight_arc / trip_plan / wifi_anchor
         raw_travel = snapshot.get("travel") if isinstance(snapshot.get("travel"), Mapping) else {}
+        wifi_anchor_supplied = (
+            ("wifi_anchor" in snapshot)
+            or ("wifi_anchor" in raw_travel)
+            or ("wifi_anchor" in raw_loc)
+        )
         raw_wifi_anchor = (
             snapshot.get("wifi_anchor")
             if snapshot.get("wifi_anchor") is not None
@@ -1550,7 +1828,12 @@ class UserDeviceSyncService(MapServiceBase):
                 else raw_loc.get("wifi_anchor")
             )
         )
-        wifi_anchor_out = self._sanitize_wifi_anchor(raw_wifi_anchor)
+        if wifi_anchor_supplied:
+            wifi_anchor_out = self._sanitize_wifi_anchor(raw_wifi_anchor)
+        elif not self._last_location_revoked and isinstance(prev_ctx.get("wifi_anchor"), Mapping):
+            wifi_anchor_out = dict(prev_ctx["wifi_anchor"])
+        else:
+            wifi_anchor_out = None
         is_wifi_anchored_stationary = bool(
             wifi_anchor_out
             and wifi_anchor_out.get("anchored")
