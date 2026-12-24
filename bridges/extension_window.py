@@ -11,6 +11,7 @@ from . import diagnostics
 from .peer_probe import discard_awaitable
 
 MAP_ID = "astrbot_plugin_map_companion"
+MAP_DISPLAY_NAME = "陪伴地图"
 COMPANION_ID = "astrbot_plugin_private_companion"
 MEMORY_ID = "astrbot_plugin_memory_companion"
 
@@ -110,13 +111,22 @@ class ExtensionWindow:
             self._requested = _REQUESTED & offered if offered else _REQUESTED
             if not {"register_extension", "get_extension_target"} <= self._methods:
                 return
-            token = self._api.register_extension(
-                MAP_ID,
-                plugin_id=MAP_ID,
-                plugin=plugin,
-                capabilities=tuple(sorted(self._requested)),
-                is_active=self.is_active,
-            )
+            reg_fn = self._api.register_extension
+            reg_kwargs: dict[str, Any] = {
+                "plugin_id": MAP_ID,
+                "plugin": plugin,
+                "capabilities": tuple(sorted(self._requested)),
+                "is_active": self.is_active,
+            }
+            try:
+                reg_params = inspect.signature(reg_fn).parameters
+                if "display_name" in reg_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in reg_params.values()
+                ):
+                    reg_kwargs["display_name"] = MAP_DISPLAY_NAME
+            except (TypeError, ValueError):
+                reg_kwargs["display_name"] = MAP_DISPLAY_NAME
+            token = reg_fn(MAP_ID, **reg_kwargs)
             if isinstance(token, str):
                 self._token = token.strip()
             else:

@@ -135,6 +135,7 @@ def test_cep_v2_afterglow_registration_and_multi_target_disambiguation():
     assert EXT_PERMISSIONS.get("record_external_afterglow") == "afterglow.record"
 
     calls: list[dict] = []
+    registered_kwargs: list[dict] = []
 
     class _FakeCompanion:
         def capabilities(self):
@@ -149,6 +150,7 @@ def test_cep_v2_afterglow_registration_and_multi_target_disambiguation():
             }
 
         def register_extension(self, *_args, **_kwargs):
+            registered_kwargs.append(dict(_kwargs))
             return "ext_tok_v120"
 
         def unregister_extension(self, *_args, **_kwargs):
@@ -180,10 +182,43 @@ def test_cep_v2_afterglow_registration_and_multi_target_disambiguation():
         default_user_id_fn=lambda: "u_owner_1",
     )
     assert win.registered is True
+    assert registered_kwargs and registered_kwargs[-1].get("display_name") == "陪伴地图"
     tgt = win.target(role_id="role_a")
     assert tgt is not None
     assert tgt.get("ok") is True and tgt.get("user_id") == "u_owner_1"
     assert any(c.get("user_id") == "u_owner_1" for c in calls)
+
+
+def test_extension_window_register_passes_display_name_and_tolerates_legacy_host():
+    explicit_calls: list[dict] = []
+
+    class _ModernHost:
+        def capabilities(self):
+            return {"cep_v2_primitives": ["register_extension", "get_extension_target"]}
+
+        def register_extension(self, extension_id, *, plugin_id="", display_name="", plugin=None, capabilities=(), is_active=None):
+            explicit_calls.append({"extension_id": extension_id, "plugin_id": plugin_id, "display_name": display_name})
+            return "tok-modern"
+
+    modern_win = ExtensionWindow(_ModernHost(), plugin=object(), primary_role="role_a", active=lambda: True)
+    assert modern_win.registered is True
+    assert explicit_calls == [
+        {"extension_id": "astrbot_plugin_map_companion", "plugin_id": "astrbot_plugin_map_companion", "display_name": "陪伴地图"}
+    ]
+
+    legacy_calls: list[str] = []
+
+    class _LegacyHost:
+        def capabilities(self):
+            return {"cep_v2_primitives": ["register_extension", "get_extension_target"]}
+
+        def register_extension(self, extension_id, *, plugin_id="", plugin=None, capabilities=(), is_active=None):
+            legacy_calls.append(extension_id)
+            return "tok-legacy"
+
+    legacy_win = ExtensionWindow(_LegacyHost(), plugin=object(), primary_role="role_a", active=lambda: True)
+    assert legacy_win.registered is True
+    assert legacy_calls == ["astrbot_plugin_map_companion"]
 
 
 def test_memory_bridge_valid_geo_event_kinds_aligned_with_durable_kinds():
