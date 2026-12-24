@@ -9,7 +9,7 @@ import { UiPanels } from "./ui-panels.js";
 import { readAvatar } from "./avatar-requests.js";
 import { avatarBelongsTo, sameAvatarVersion } from "./avatar-state.js";
 import { attachRenderTierLifecycle } from "./render-tier-manager.js";
-const hydratePhotoPins = (...a) => import("./photo-pin-hydrator.js?v=1.2.0").then((m) => m.hydratePhotoPins(...a));
+const hydratePhotoPins = (...a) => import("./photo-pin-hydrator.js?v=1.3.0").then((m) => m.hydratePhotoPins(...a));
 import { attachLazyControllers } from "./lazy-controllers.js";
 import { ensureGlobalImeTracking, isImeEventGuarded } from "./ime-guard.js";
 
@@ -64,7 +64,7 @@ class MapCompanionApp {
   _ensureLivingWindow() {
     if (this.livingWindow) return Promise.resolve(this.livingWindow);
     if (!this._livingWindowPromise) {
-      this._livingWindowPromise = import("./living-window-panel.js?v=1.2.0").then((m) => {
+      this._livingWindowPromise = import("./living-window-panel.js?v=1.3.0").then((m) => {
         this.livingWindow = new m.LivingWindowController(this);
         this.livingWindow.mount();
         if (store.state?.world) this.livingWindow.render(store.state);
@@ -77,7 +77,7 @@ class MapCompanionApp {
   _ensureEcosystemBridge() {
     if (this.ecosystemBridge) return Promise.resolve(this.ecosystemBridge);
     if (!this._ecosystemBridgePromise) {
-      this._ecosystemBridgePromise = import("./ecosystem-bridge.js?v=1.2.0").then((m) => {
+      this._ecosystemBridgePromise = import("./ecosystem-bridge.js?v=1.3.0").then((m) => {
         this.ecosystemBridge = new m.EcosystemBridgeController(this, { store, apiClient });
         this.ecosystemBridge.mount();
         if (store.state?.world) this.ecosystemBridge.syncState(store.state);
@@ -97,7 +97,7 @@ class MapCompanionApp {
   _ensureMobileUx() {
     if (this.mobileUx) return Promise.resolve(this.mobileUx);
     if (!this._mobileUxPromise) {
-      this._mobileUxPromise = import("./mobile-ux-controller.js?v=1.2.0").then((m) => {
+      this._mobileUxPromise = import("./mobile-ux-controller.js?v=1.3.0").then((m) => {
         this.mobileUx = new m.MobileUxController(this); this.mobileUx.mount();
         if (store.state?.world) this.mobileUx.sync(store.state);
         return this.mobileUx;
@@ -347,7 +347,7 @@ class MapCompanionApp {
   }
 
   _setupRealtimeSync() {
-    void import("./sse-sync-client.js?v=1.2.0").then(({ routeSseEventToApp, setupAdaptiveRealtimeSync }) => {
+    void import("./sse-sync-client.js?v=1.3.0").then(({ routeSseEventToApp, setupAdaptiveRealtimeSync }) => {
       this._offWs = apiClient.onWsEvent(message => routeSseEventToApp(this, store, message));
       setupAdaptiveRealtimeSync(this, store, apiClient);
     }).catch(() => {});
@@ -432,7 +432,7 @@ class MapCompanionApp {
   }
 
   async switchWorld(id, opts = {}) {
-    const mod = await import("./app-actions.js?v=1.2.0");
+    const mod = await import("./app-actions.js?v=1.3.0");
     return mod.switchWorld(this, id, opts);
   }
 
@@ -644,7 +644,7 @@ class MapCompanionApp {
   async inviteToIndoorRoom(roomId, space) {
     const target = store.target;
     try {
-      const { inviteToIndoorRoom } = await import("./indoor-actions.js?v=1.2.0");
+      const { inviteToIndoorRoom } = await import("./indoor-actions.js?v=1.3.0");
       return await inviteToIndoorRoom(this, target, space, roomId);
     } catch (error) {
       if (target === store.target) this.ui.toast(error.message || "暂时无法邀请。", "risk");
@@ -652,24 +652,24 @@ class MapCompanionApp {
   }
 
   async performPresenceAction(action, placeId = null, roomId = null, mood = null, extra = null) {
-    const mod = await import("./app-actions.js?v=1.2.0");
+    const mod = await import("./app-actions.js?v=1.3.0");
     return mod.performPresenceAction(this, action, placeId, roomId, mood, extra);
   }
 
   async startTravel(toPlaceId, mode = null, opts = {}) {
-    const mod = await import("./app-actions.js?v=1.2.0");
+    const mod = await import("./app-actions.js?v=1.3.0");
     return mod.startTravel(this, toPlaceId, mode, opts);
   }
 
   async manageWishlist(placeOrItem, action = "toggle") {
-    const mod = await import("./app-actions.js?v=1.2.0");
+    const mod = await import("./app-actions.js?v=1.3.0");
     return mod.manageWishlist(this, placeOrItem, action);
   }
 
   async actOnStop(action, placeId, selection) {
     const target = store.target;
     try {
-      const mod = await import("./travel-actions.js?v=1.2.0");
+      const mod = await import("./travel-actions.js?v=1.3.0");
       return await mod.actOnStop(this, target, action, placeId, selection);
     } catch (error) {
       if (target === store.target) this.ui.toast(error.message || "请重新打开行程卡片。", "risk");
@@ -679,7 +679,7 @@ class MapCompanionApp {
   async accompanyDeparture(eta) {
     const target = store.target;
     try {
-      const mod = await import("./travel-actions.js?v=1.2.0");
+      const mod = await import("./travel-actions.js?v=1.3.0");
       return await mod.accompany(this, target, eta);
     } catch (error) {
       if (store.target === target) this.ui.toast(error.message || "请重试同行。", "warn");
@@ -689,7 +689,7 @@ class MapCompanionApp {
   _syncSynergyHud(state) {
     if (typeof document === "undefined") return;
     if (!this._synergyHudModPromise) {
-      this._synergyHudModPromise = import("./map-synergy-hud.js?v=1.2.0").catch(() => {
+      this._synergyHudModPromise = import("./map-synergy-hud.js?v=1.3.0").catch(() => {
         this._synergyHudModPromise = null;
         return null;
       });
@@ -713,17 +713,17 @@ class MapCompanionApp {
   }
 
   async arriveNow() {
-    const mod = await import("./app-actions.js?v=1.2.0");
+    const mod = await import("./app-actions.js?v=1.3.0");
     return mod.arriveNow(this);
   }
 
   async generateSceneArt(opts = {}) {
-    const mod = await import("./app-actions.js?v=1.2.0");
+    const mod = await import("./app-actions.js?v=1.3.0");
     return mod.generateSceneArt(this, opts);
   }
 
   async syncSceneToChat() {
-    const { syncSceneToChat } = await import("./scene-context.js?v=1.2.0");
+    const { syncSceneToChat } = await import("./scene-context.js?v=1.3.0");
     return syncSceneToChat(this);
   }
 
@@ -734,17 +734,17 @@ class MapCompanionApp {
   async updateSettingsPartial(partial, options = {}) {
     const target = store.target;
     const session = this.settingsSession;
-    const { saveSettings } = await import("./settings-persistence.js?v=1.2.0");
+    const { saveSettings } = await import("./settings-persistence.js?v=1.3.0");
     return saveSettings(this, partial, { session, ...options }, target);
   }
 
   async saveMovedPlace(place, posOrCanvasX, maybeCanvasY) {
-    const mod = await import("./app-actions.js?v=1.2.0");
+    const mod = await import("./app-actions.js?v=1.3.0");
     return mod.saveMovedPlace(this, place, posOrCanvasX, maybeCanvasY);
   }
 
   async handleConnectPlaceClick(place) {
-    const mod = await import("./app-actions.js?v=1.2.0");
+    const mod = await import("./app-actions.js?v=1.3.0");
     return mod.handleConnectPlaceClick(this, place);
   }
 
@@ -869,21 +869,21 @@ class MapCompanionApp {
     });
   }
   openCottageAuthorization() {
-    void import("./linkage-diagnostics.js?v=1.2.0").then((m) => m.openCottageAuthAction(this, store));
+    void import("./linkage-diagnostics.js?v=1.3.0").then((m) => m.openCottageAuthAction(this, store));
   }
 
   syncCompanionLinkageNow() {
-    return import("./linkage-diagnostics.js?v=1.2.0").then((m) => m.syncCompanionLinkageAction(this, store, apiClient));
+    return import("./linkage-diagnostics.js?v=1.3.0").then((m) => m.syncCompanionLinkageAction(this, store, apiClient));
   }
 
   applyLinkagePresetNow(preset = "standard") {
-    return import("./linkage-diagnostics.js?v=1.2.0").then((m) => m.applyLinkagePresetAction(this, store, apiClient, preset));
+    return import("./linkage-diagnostics.js?v=1.3.0").then((m) => m.applyLinkagePresetAction(this, store, apiClient, preset));
   }
 
   async openStandalonePage() {
     const target = store.target;
     const { computeReachableStandaloneUrl, openStandaloneFullscreen, showStandaloneAddress, canUseNativeFullscreen } =
-      await import("./standalone-fullscreen.js?v=1.2.0");
+      await import("./standalone-fullscreen.js?v=1.3.0");
     if (target !== store.target) return;
     const url = computeReachableStandaloneUrl({
       scope: target.scope,

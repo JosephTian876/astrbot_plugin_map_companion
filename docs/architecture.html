@@ -1,0 +1,834 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>astrbot_plugin_map_companion · 陪伴地图系统架构</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --grid: #e5eaf1;
+      --surface: #ffffff;
+      --surface-soft: #f7f9fc;
+      --border: #dde3ee;
+      --border-strong: #c6d0e0;
+      --ink: #0f172a;
+      --ink-2: #334155;
+      --ink-muted: #64748b;
+
+      --c-fe-bg: #eefbfd;
+      --c-fe-bd: rgba(8, 145, 178, 0.34);
+      --c-fe-ink: #0e7490;
+
+      --c-tr-bg: #fff8ee;
+      --c-tr-bd: rgba(217, 119, 6, 0.36);
+      --c-tr-ink: #b45309;
+
+      --c-sec-bg: #fff2f4;
+      --c-sec-bd: rgba(225, 29, 72, 0.32);
+      --c-sec-ink: #be123c;
+
+      --c-core-bg: #eefcf5;
+      --c-core-bd: rgba(5, 150, 105, 0.34);
+      --c-core-ink: #047857;
+
+      --c-db-bg: #f6f3ff;
+      --c-db-bd: rgba(124, 58, 237, 0.32);
+      --c-db-ink: #6d28d9;
+
+      --c-ai-bg: #eff6ff;
+      --c-ai-bd: rgba(37, 99, 235, 0.32);
+      --c-ai-ink: #1d4ed8;
+
+      --c-eco-bg: #f8fafc;
+      --c-eco-bd: rgba(100, 116, 139, 0.32);
+      --c-eco-ink: #334155;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "PingFang SC", "Microsoft YaHei UI", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      display: flex;
+      justify-content: center;
+      padding: 24px;
+    }
+
+    .canvas {
+      width: 1440px;
+      background: var(--surface);
+      background-image: radial-gradient(var(--grid) 1px, transparent 1px);
+      background-size: 20px 20px;
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      box-shadow: 0 20px 56px rgba(15, 23, 42, 0.06);
+      padding: 26px 30px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 16px;
+      margin-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      gap: 24px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-shrink: 0;
+    }
+
+    .brand-mark {
+      width: 46px;
+      height: 46px;
+      border-radius: 13px;
+      background: linear-gradient(135deg, #cf8258 0%, #945134 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 6px 16px rgba(148, 81, 52, 0.25);
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-size: 21px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      white-space: nowrap;
+    }
+
+    .brand-title code {
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      font-size: 13px;
+      font-weight: 600;
+      color: #8f4e32;
+      background: #fdf4ec;
+      border: 1px solid #efd0b9;
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+
+    .brand-sub {
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      margin-top: 4px;
+      white-space: nowrap;
+    }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      justify-content: flex-end;
+      max-width: 560px;
+    }
+
+    .leg-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ink-2);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 4px 10px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .leg-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 3px;
+      flex-shrink: 0;
+    }
+
+    /* Layer Container */
+    .layer {
+      background: rgba(255, 255, 255, 0.92);
+      border: 1.5px solid var(--border);
+      border-radius: 16px;
+      padding: 14px 18px 15px;
+      position: relative;
+    }
+
+    .layer-dashed {
+      border-style: dashed;
+      border-color: #c7d2e2;
+      background: rgba(248, 250, 252, 0.88);
+    }
+
+    .layer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 11px;
+      gap: 12px;
+    }
+
+    .layer-title-group {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      flex-wrap: nowrap;
+    }
+
+    .layer-badge {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      padding: 3px 8px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }
+
+    .layer-name {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .layer-path {
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      padding: 2px 8px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }
+
+    .layer-tag {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    /* Grids */
+    .grid-5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 11px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
+    .grid-core { display: grid; grid-template-columns: 1.38fr 1fr; gap: 13px; }
+    .grid-bottom { display: grid; grid-template-columns: 0.90fr 1.40fr; gap: 14px; }
+    .stack { display: flex; flex-direction: column; gap: 10px; }
+
+    /* Node Cards */
+    .node {
+      border-radius: 12px;
+      padding: 11px 13px;
+      border: 1.5px solid var(--border);
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .node-fe   { background: var(--c-fe-bg);   border-color: var(--c-fe-bd); }
+    .node-tr   { background: var(--c-tr-bg);   border-color: var(--c-tr-bd); }
+    .node-sec  { background: var(--c-sec-bg);  border-color: var(--c-sec-bd); }
+    .node-core { background: var(--c-core-bg); border-color: var(--c-core-bd); }
+    .node-db   { background: var(--c-db-bg);   border-color: var(--c-db-bd); }
+    .node-ai   { background: var(--c-ai-bg);   border-color: var(--c-ai-bd); }
+    .node-eco  { background: var(--c-eco-bg);  border-color: var(--c-eco-bd); }
+
+    .node-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .node-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .ico-box {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      background: rgba(255, 255, 255, 0.85);
+      border: 1px solid rgba(15, 23, 42, 0.08);
+    }
+
+    .ico-box svg {
+      width: 13px;
+      height: 13px;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      fill: none;
+    }
+
+    .node-chip {
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.88);
+      border: 1px solid rgba(15, 23, 42, 0.10);
+      color: var(--ink-2);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .node-desc {
+      font-size: 11.8px;
+      line-height: 1.48;
+      color: var(--ink-2);
+    }
+
+    .tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 2px;
+    }
+
+    .tag {
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--ink-2);
+      background: rgba(255, 255, 255, 0.82);
+      border: 1px solid rgba(15, 23, 42, 0.09);
+      padding: 2px 7px;
+      border-radius: 5px;
+    }
+
+    .tag-zh {
+      font-family: inherit;
+    }
+
+    /* Vertical flow rails between layers */
+    .flow-band {
+      height: 36px;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      align-items: center;
+      justify-items: center;
+      position: relative;
+    }
+
+    .flow-band-2 {
+      grid-template-columns: 0.90fr 1.40fr;
+      gap: 14px;
+    }
+
+    .flow-item {
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+
+    .flow-item::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 50%;
+      width: 2px;
+      transform: translateX(-50%);
+      background: repeating-linear-gradient(
+        to bottom,
+        #94a3b8 0px,
+        #94a3b8 4px,
+        transparent 4px,
+        transparent 7px
+      );
+      z-index: 0;
+    }
+
+    .flow-pill {
+      position: relative;
+      z-index: 1;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      padding: 3px 12px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-2);
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+      white-space: nowrap;
+    }
+
+    .flow-arrow {
+      font-weight: 800;
+      color: #0891b2;
+    }
+
+    /* Footer architecture principles */
+    .footer-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin-top: 16px;
+    }
+
+    .foot-card {
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 15px;
+    }
+
+    .foot-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin-bottom: 6px;
+    }
+
+    .foot-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .foot-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11.8px;
+      line-height: 1.44;
+      color: var(--ink-2);
+    }
+
+    .foot-list li::before {
+      content: "•";
+      font-weight: 900;
+      color: var(--ink-muted);
+      margin-right: 6px;
+    }
+
+    .mono {
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      font-size: 10.8px;
+      color: var(--ink);
+      background: rgba(15, 23, 42, 0.055);
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+  </style>
+</head>
+<body>
+  <main class="canvas">
+    <!-- HEADER -->
+    <header class="header">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff9f0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"/>
+            <ellipse cx="12" cy="12" rx="4" ry="9"/>
+            <path d="M3.6 12h16.8M5.2 7.5h13.6M5.2 16.5h13.6"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">
+            陪伴地图 · 通用世界引擎架构
+            <code>astrbot_plugin_map_companion</code>
+          </div>
+          <div class="brand-sub">三档渐进渲染前端 · 双模统一路由传输 · 零宿主耦合核心领域引擎 · 离线地理缓存 · 零硬依赖热插拔生态</div>
+        </div>
+      </div>
+
+      <div class="legend">
+        <span class="leg-pill"><span class="leg-dot" style="background:#0891b2"></span>三档前端渲染</span>
+        <span class="leg-pill"><span class="leg-dot" style="background:#d97706"></span>双模传输</span>
+        <span class="leg-pill"><span class="leg-dot" style="background:#e11d48"></span>鉴权与隐私铁壁</span>
+        <span class="leg-pill"><span class="leg-dot" style="background:#059669"></span>核心领域引擎</span>
+        <span class="leg-pill"><span class="leg-dot" style="background:#7c3aed"></span>地理缓存 / 持久化</span>
+        <span class="leg-pill"><span class="leg-dot" style="background:#2563eb"></span>对话工具与审图</span>
+        <span class="leg-pill"><span class="leg-dot" style="background:#64748b"></span>纯选装生态桥接</span>
+      </div>
+    </header>
+
+    <!-- LAYER 1: FRONTEND -->
+    <section class="layer">
+      <div class="layer-head">
+        <div class="layer-title-group">
+          <span class="layer-badge" style="background:var(--c-fe-bg);color:var(--c-fe-ink);border:1px solid var(--c-fe-bd)">LAYER 1</span>
+          <span class="layer-name">渐进式三档前端与领域代码分割</span>
+          <span class="layer-path">pages/陪伴地图/</span>
+        </div>
+        <span class="layer-tag">ESM 按需懒加载 · W3C CSS @layer · 多套 WCAG AA 纸感与深色主题</span>
+      </div>
+
+      <div class="grid-5">
+        <article class="node node-fe">
+          <div class="node-top">
+            <span class="node-title">
+              <span class="ico-box" style="color:var(--c-fe-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3.5 12h17"/></svg></span>
+              3D 地球与建筑
+            </span>
+            <span class="node-chip">full / flat</span>
+          </div>
+          <p class="node-desc">本地 MapLibre GL 渲染，五态天光建筑光照（暖阳 / 黄金时刻 / 雨雾 / 暖夜 / 午夜蓝图）与实时通勤弧。</p>
+        </article>
+
+        <article class="node node-fe">
+          <div class="node-top">
+            <span class="node-title">
+              <span class="ico-box" style="color:var(--c-fe-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><rect x="6" y="3" width="12" height="18" rx="2.5"/><path d="M10.5 17.5h3"/></svg></span>
+              移动端 HUD
+            </span>
+            <span class="node-chip">mobile-shell</span>
+          </div>
+          <p class="node-desc">Apple 地图风格模式胶囊、右侧单列极简控制轨、真实双指捏合缩放与三档手势吸附底部抽屉。</p>
+        </article>
+
+        <article class="node node-fe">
+          <div class="node-top">
+            <span class="node-title">
+              <span class="ico-box" style="color:var(--c-fe-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><path d="M3.5 10.5 12 4l8.5 6.5"/><path d="M5.5 9.5V19a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V9.5"/><path d="M10 20v-5h4v5"/></svg></span>
+              绘本室内与工坊
+            </span>
+            <span class="node-chip">lazy-indoor</span>
+          </div>
+          <p class="node-desc">多楼层 2D 建筑平面、5 层 Z-Order 矢量家具、窗光雨雪与 AI 精绘 / 局部蒙版改图工作室。</p>
+        </article>
+
+        <article class="node node-fe">
+          <div class="node-top">
+            <span class="node-title">
+              <span class="ico-box" style="color:var(--c-fe-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 5.5L20 7"/></svg></span>
+              轻陪伴与明信片
+            </span>
+            <span class="node-chip">living-window</span>
+          </div>
+          <p class="node-desc">双核心暖卡 + 滑出工具抽屉、推窗见TA微互动、此刻场景舞台与 3D 纸感翻面有声拍立得墙。</p>
+        </article>
+
+        <article class="node node-fe">
+          <div class="node-top">
+            <span class="node-title">
+              <span class="ico-box" style="color:var(--c-fe-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><path d="M5 6h14M5 12h14M5 18h9"/></svg></span>
+              零 WebGL 文字档
+            </span>
+            <span class="node-chip">lazy-text</span>
+          </div>
+          <p class="node-desc">零地图引擎下载、零显存占用，呈现双城天气、当地时刻、通勤进度与房间氛围卡片。</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- CONNECTOR 1 -> 2 -->
+    <div class="flow-band">
+      <div class="flow-item"><span class="flow-pill"><span class="flow-arrow">⇅</span> REST /api/* &amp; AstrBot Dashboard 沙盒桥接</span></div>
+      <div class="flow-item"><span class="flow-pill"><span class="flow-arrow">↓</span> SSE 实时事件流 &amp; WebSocket 增量推送</span></div>
+      <div class="flow-item"><span class="flow-pill"><span class="flow-arrow">↑</span> 瓦片批处理代理 &amp; RFC 7233 范围流式加载</span></div>
+    </div>
+
+    <!-- LAYER 2: TRANSPORT & SECURITY -->
+    <section class="layer">
+      <div class="layer-head">
+        <div class="layer-title-group">
+          <span class="layer-badge" style="background:var(--c-tr-bg);color:var(--c-tr-ink);border:1px solid var(--c-tr-bd)">LAYER 2</span>
+          <span class="layer-name">双模统一传输层与零信任隐私边界</span>
+          <span class="layer-path">transport/ · bridges/web_server.py · gateway_mount.py</span>
+        </div>
+        <span class="layer-tag">单一路由真源 · 异步非阻塞 I/O · 公开群聊零私密泄露</span>
+      </div>
+
+      <div class="grid-2">
+        <article class="node node-tr">
+          <div class="node-top">
+            <span class="node-title">
+              <span class="ico-box" style="color:var(--c-tr-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><path d="M4 7h6l4 10h6M4 17h6l4-10h6"/></svg></span>
+              单一声明式路由表与双端适配器
+            </span>
+            <span class="node-chip">http_router.py</span>
+          </div>
+          <p class="node-desc">全部 HTTP/SSE/WS 路由与请求处理器零框架声明，同时挂载至 AstrBot Dashboard 沙盒页面接口与独立回环服务（支持移动网关 <span class="mono">/map/*</span> 反向代理与多客户端实时广播）。</p>
+          <div class="tags">
+            <span class="tag">handlers_core</span>
+            <span class="tag">handlers_living</span>
+            <span class="tag">handlers_indoor</span>
+            <span class="tag">handlers_media</span>
+            <span class="tag">handlers_cocreate</span>
+            <span class="tag">sse_hub</span>
+          </div>
+        </article>
+
+        <article class="node node-sec">
+          <div class="node-top">
+            <span class="node-title">
+              <span class="ico-box" style="color:var(--c-sec-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z"/><path d="m9.2 12 2 2 3.8-4"/></svg></span>
+              鉴权守卫、群聊隐私铁壁与供应链安全
+            </span>
+            <span class="node-chip">public_scope.py</span>
+          </div>
+          <p class="node-desc">短期一次性 <span class="mono">?code=</span> 换取 <span class="mono">HttpOnly; SameSite=Strict</span> 会话；群聊前后端双重剥离坐标、步数、回忆与写权限；上传图像校验魔数并剥离 EXIF，外网与拓展包强制域名白名单、SSRF 与 SHA-256 校验。</p>
+          <div class="tags">
+            <span class="tag tag-zh">一次性鉴权码</span>
+            <span class="tag tag-zh">群聊自动脱敏</span>
+            <span class="tag tag-zh">Wi-Fi 零原始 MAC</span>
+            <span class="tag tag-zh">SSRF / EXIF 剥离</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- CONNECTOR 2 -> 3 -->
+    <div class="flow-band">
+      <div class="flow-item"><span class="flow-pill"><span class="flow-arrow">⇅</span> NeutralRequest → MapCompanionService 领域调用</span></div>
+      <div class="flow-item"><span class="flow-pill"><span class="flow-arrow">↓</span> asyncio.to_thread 异步卸载 SQLite 与图像编解码</span></div>
+      <div class="flow-item"><span class="flow-pill"><span class="flow-arrow">↑</span> Single-Source SceneSnapshot 统一天气 / 时区 / 场景状态</span></div>
+    </div>
+
+    <!-- LAYER 3: CORE ENGINE + GEO CACHE + ART REVIEW GATE -->
+    <section class="layer">
+      <div class="layer-head">
+        <div class="layer-title-group">
+          <span class="layer-badge" style="background:var(--c-core-bg);color:var(--c-core-ink);border:1px solid var(--c-core-bd)">LAYER 3</span>
+          <span class="layer-name">核心世界引擎、离线地理缓存与视觉审图门控</span>
+          <span class="layer-path">core/（零宿主框架依赖 · 纯领域层）</span>
+        </div>
+        <span class="layer-tag">单一真源 SceneSnapshot · 零 Token 确定性通勤 · 离线优先</span>
+      </div>
+
+      <div class="grid-core">
+        <div class="stack">
+          <article class="node node-core">
+            <div class="node-top">
+              <span class="node-title">
+                <span class="ico-box" style="color:var(--c-core-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M3.5 12h17"/></svg></span>
+                World Engine &amp; Presence FSM
+              </span>
+              <span class="node-chip">map_service · world_models</span>
+            </div>
+            <p class="node-desc">驱动真实地球与架空手绘双模式世界、多套角色中立 <span class="mono">WorldPack</span> 模板、<span class="mono">WorldCanon</span> 声明式世界设定、常驻/旅居分离、确定性跨城通勤动画与 <span class="mono">host_calendar</span> 日程投影。</p>
+          </article>
+
+          <article class="node node-core">
+            <div class="node-top">
+              <span class="node-title">
+                <span class="ico-box" style="color:var(--c-core-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><path d="M5 10h11v5a4 4 0 0 1-4 4H9a4 4 0 0 1-4-4v-5Z"/><path d="M16 11h2a2 2 0 0 1 0 4h-2"/><path d="M8 6.5c0-1 .8-1.5 1.2-2.5M12 6.5c0-1 .8-1.5 1.2-2.5"/></svg></span>
+                Living Companion &amp; Micro-Story Arc Engine
+              </span>
+              <span class="node-chip">living_moments · story_arc_engine</span>
+            </div>
+            <p class="node-desc">承载「推窗见TA」氛围小窗微互动、步数里程碑点亮迷雾、双城晴雨/温差/归途亮灯奇遇、有声明信片墙与单次低 Token 连载微剧情弧（离线双语模板回退）。</p>
+          </article>
+
+          <article class="node node-core">
+            <div class="node-top">
+              <span class="node-title">
+                <span class="ico-box" style="color:var(--c-core-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 12h16M12 4v16"/></svg></span>
+                Indoor Co-Build, Moment Stage &amp; Co-Create Ledger
+              </span>
+              <span class="node-chip">indoor_cobuild · cocreate_engine</span>
+            </div>
+            <p class="node-desc">非破坏式室内增量共创与提案审批、L1–L3 世界共创与时光机无损回滚、此刻场景插画队列与异步有界 LRU 内联预览缓存。</p>
+          </article>
+        </div>
+
+        <div class="stack">
+          <article class="node node-db">
+            <div class="node-top">
+              <span class="node-title">
+                <span class="ico-box" style="color:var(--c-db-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><path d="m3.5 6.5 5.5-2 6 2 5.5-2v13l-5.5 2-6-2-5.5 2Z"/><path d="M9 4.5v13M15 6.5v13"/></svg></span>
+                Offline Geo Cache &amp; Routing Gateway
+              </span>
+              <span class="node-chip">geo_gateway · offline_packs</span>
+            </div>
+            <p class="node-desc">内置 Natural Earth 基础矢量 + 扩展包中心按需加载高清地形、PMTiles 瓦片与 SQLite FTS5/R-Tree 离线地名搜索；本地 LRU 缓存代理严守商业底图零落盘规范。</p>
+          </article>
+
+          <article class="node node-ai">
+            <div class="node-top">
+              <span class="node-title">
+                <span class="ico-box" style="color:var(--c-ai-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.8"/></svg></span>
+                Art Vision Review Gate（多模态视觉审图）
+              </span>
+              <span class="node-chip">art_review_gate.py</span>
+            </div>
+            <p class="node-desc">结构化多模态审图门控与可配置置信度升级复核，校验场景画作与 <span class="mono">WorldCanon</span> / 天气 / 透视一致性；自动绘景配额透明可观测，支持跨插件 <span class="mono">LayaDecisionPort</span> 协同。</p>
+          </article>
+
+          <article class="node node-db">
+            <div class="node-top">
+              <span class="node-title">
+                <span class="ico-box" style="color:var(--c-db-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><ellipse cx="12" cy="6.5" rx="7.5" ry="3"/><path d="M4.5 6.5v11c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-11"/><path d="M4.5 12c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3"/></svg></span>
+                SQLite 持久化与私有归属隔离
+              </span>
+              <span class="node-chip">storage_parts/ · private_backup</span>
+            </div>
+            <p class="node-desc">按会话 / 账号 / 角色 / 世界严格隔离世界拓扑、足迹、相册、步数台账与共创修订；支持历史足迹安全认领与 SHA-256 私人备份还原。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- CONNECTOR 3 -> 4/5 -->
+    <div class="flow-band flow-band-2">
+      <div class="flow-item"><span class="flow-pill"><span class="flow-arrow">⇅</span> 3 域精简对话工具 &amp; 临时尾注上下文注入</span></div>
+      <div class="flow-item"><span class="flow-pill"><span class="flow-arrow">⇄</span> 纯选装热插拔协议（无硬依赖 · 卸载零残留）</span></div>
+    </div>
+
+    <!-- LAYER 4 & 5: LLM TOOLS + OPTIONAL ECOSYSTEM -->
+    <div class="grid-bottom">
+      <section class="layer">
+        <div class="layer-head">
+          <div class="layer-title-group">
+            <span class="layer-badge" style="background:var(--c-ai-bg);color:var(--c-ai-ink);border:1px solid var(--c-ai-bd)">LAYER 4</span>
+            <span class="layer-name">3 域高内聚对话工具与宿主入口</span>
+            <span class="layer-path">main.py · skills/</span>
+          </div>
+        </div>
+
+        <div class="stack">
+          <article class="node node-ai">
+            <div class="node-top">
+              <span class="node-title">
+                <span class="ico-box" style="color:var(--c-ai-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg></span>
+                map_observe
+              </span>
+              <span class="node-chip">私聊 / 群聊只读</span>
+            </div>
+            <p class="node-desc">环顾房间与地图（可选实时 JPEG 画面）、查周边地标/路线/天气、行程、回忆与手账；群聊自动脱敏。</p>
+          </article>
+
+          <article class="node node-ai">
+            <div class="node-top">
+              <span class="node-title">
+                <span class="ico-box" style="color:var(--c-ai-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><path d="M14.7 6.3a4.5 4.5 0 0 0-5.4 6.1L4.2 17.5a1.6 1.6 0 0 0 2.3 2.3l5.1-5.1a4.5 4.5 0 0 0 6.1-5.4l-2.6 2.6-2.2-.8-.8-2.2Z"/></svg></span>
+                map_room_studio &amp; map_world_edit
+              </span>
+              <span class="node-chip">仅主人私聊</span>
+            </div>
+            <p class="node-desc">覆盖通勤、多站日程、室内共创、户型设计、共创提案、场景绘景、世界模板切换、愿望清单与回忆封存，配合 <span class="mono">world-architect</span> Skill 锁定前缀缓存稳定。</p>
+          </article>
+        </div>
+      </section>
+
+      <section class="layer layer-dashed">
+        <div class="layer-head">
+          <div class="layer-title-group">
+            <span class="layer-badge" style="background:#e2e8f0;color:#334155">OPTIONAL</span>
+            <span class="layer-name">零硬依赖生态桥接层</span>
+            <span class="layer-path">bridges/</span>
+          </div>
+          <span class="layer-tag">独立即可满血运行 · 检测到生态插件自动热挂载</span>
+        </div>
+
+        <div class="grid-2">
+          <article class="node node-eco">
+            <div class="node-top">
+              <span class="node-title">
+                <span class="ico-box" style="color:var(--c-eco-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><path d="M4 11 12 4l8 7"/><path d="M6 10v9h12v-9"/></svg></span>
+                陪伴小屋 · Tier-0 / CEP v2
+              </span>
+              <span class="node-chip">companion_bridge</span>
+            </div>
+            <p class="node-desc">原版只读快照开箱即联；CEP v2 启用位置槽位、主动留影、小窗余韵写回（<span class="mono">afterglow.record</span>）、Laya 门控与小屋 3D 入口。</p>
+          </article>
+
+          <article class="node node-eco">
+            <div class="node-top">
+              <span class="node-title">
+                <span class="ico-box" style="color:var(--c-eco-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/></svg></span>
+                记忆伴侣
+              </span>
+              <span class="node-chip">memory_bridge</span>
+            </div>
+            <p class="node-desc">空间回忆与愿望清单双向写入 <span class="mono">metadata.geo_*</span>，未安装时无缝回退至本地 SQLite 记忆胶囊。</p>
+          </article>
+
+          <article class="node node-eco">
+            <div class="node-top">
+              <span class="node-title">
+                <span class="ico-box" style="color:var(--c-eco-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><rect x="3" y="8" width="18" height="10" rx="4"/><path d="M7.5 13h3M9 11.5v3M15.5 12h.01M17.5 14h.01"/></svg></span>
+                游戏伴侣
+              </span>
+              <span class="node-chip">spatial_activity</span>
+            </div>
+            <p class="node-desc">实时接收跨插件游戏同玩在场活动事件，经主视图 SSE 同步展示在桌面顶栏与移动端底部抽屉。</p>
+          </article>
+
+          <article class="node node-eco">
+            <div class="node-top">
+              <span class="node-title">
+                <span class="ico-box" style="color:var(--c-eco-ink)"><svg viewBox="0 0 24 24" stroke="currentColor"><rect x="6" y="3" width="12" height="18" rx="2.5"/><path d="M9.5 17.5h5"/></svg></span>
+                Android 伴侣端
+              </span>
+              <span class="node-chip">WebView / Widget</span>
+            </div>
+            <p class="node-desc">双向 JS 通道实时推送与返回小屋、Health Connect 步数同步点亮迷雾、ETag 协商缓存的 4×2 拍立得微件接口。</p>
+          </article>
+        </div>
+      </section>
+    </div>
+
+    <!-- ARCHITECTURAL GUARANTEES FOOTER -->
+    <section class="footer-grid">
+      <div class="foot-card">
+        <div class="foot-title"><span class="foot-dot" style="background:#059669"></span>架构分层与宿主边界</div>
+        <ul class="foot-list">
+          <li>仅 <span class="mono">main.py</span> 导入 AstrBot 宿主并注入 <span class="mono">astrbot.api.logger</span></li>
+          <li><span class="mono">core/</span> 与 <span class="mono">transport/</span> 保持纯领域逻辑，零 Web 框架耦合</li>
+          <li>Dashboard 沙盒与独立回环服务共享同一路由与业务代码</li>
+        </ul>
+      </div>
+
+      <div class="foot-card">
+        <div class="foot-title"><span class="foot-dot" style="background:#0891b2"></span>性能、渲染与离线韧性</div>
+        <ul class="foot-list">
+          <li>按领域 ESM 分包懒加载，纯文字档零 WebGL 引擎下载</li>
+          <li>热路径数据库读写与图像预览统一异步线程卸载，零阻塞</li>
+          <li>多镜像扩展包容灾，断网回落内置地理矢量与离线缓存</li>
+        </ul>
+      </div>
+
+      <div class="foot-card">
+        <div class="foot-title"><span class="foot-dot" style="background:#e11d48"></span>隐私隔离与合规守卫</div>
+        <ul class="foot-list">
+          <li>私密照片、手账与记忆按会话、账号、角色与世界四维隔离</li>
+          <li>群聊严格隐藏真实定位、步数与私密记录并关闭写操作工具</li>
+          <li>商业受限瓦片严守条款仅驻留内存 LRU，绝不落盘缓存</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

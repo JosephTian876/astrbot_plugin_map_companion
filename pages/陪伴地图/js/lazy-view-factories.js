@@ -6,7 +6,7 @@
 import { store } from "./state-store.js";
 
 export async function createIndoorRenderer(app) {
-  const { IndoorSvgRenderer } = await import("./indoor-svg-renderer.js?v=1.2.0");
+  const { IndoorSvgRenderer } = await import("./indoor-svg-renderer.js?v=1.3.0");
   return new IndoorSvgRenderer(document.getElementById("indoor-renderer-root"), {
     onInspectRoom: (roomId) => app.inspectIndoorRoom(roomId),
     onInviteToRoom: (roomId, space) => app.inviteToIndoorRoom(roomId, space),
@@ -61,7 +61,7 @@ export async function createIndoorRenderer(app) {
 
 export async function createCustomCanvas(app) {
   await app.ensureViewDom("custom");
-  const { CustomWorldCanvas } = await import("./custom-world-canvas.js?v=1.2.0");
+  const { CustomWorldCanvas } = await import("./custom-world-canvas.js?v=1.3.0");
   return new CustomWorldCanvas(
     document.getElementById("custom-world-svg"),
     document.getElementById("custom-edit-banner"),
@@ -84,7 +84,7 @@ export async function createCustomCanvas(app) {
 
 export async function createVnStage(app) {
   await app.ensureViewDom("scene");
-  const { VnSceneStage } = await import("./vn-scene-stage.js?v=1.2.0");
+  const { VnSceneStage } = await import("./vn-scene-stage.js?v=1.3.0");
   const stage = new VnSceneStage(
     {
       stage: document.getElementById("scene-stage"),
@@ -116,7 +116,7 @@ export async function createVnStage(app) {
       onSyncCompanionPhotos: async (placeId) => {
         const target = store.target;
         try {
-          const mod = await import("./place-records.js?v=1.2.0");
+          const mod = await import("./place-records.js?v=1.3.0");
           if (target === store.target) await mod.syncCompanionPhotos(app, target, placeId);
         } catch (error) {
           if (target === store.target) app.ui.toast(error.message || "同步失败，请稍后重试。", "risk");

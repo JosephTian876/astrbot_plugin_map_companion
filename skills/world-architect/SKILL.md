@@ -39,7 +39,7 @@ description: 陪伴地图世界架构师（World Architect）内置技能：通�
 - **离线扩展包与性能调优**：核心插件 `< 16 MB`，支持在扩展包中心按需加载 `pack_offline_geo_hd_v1`（1:10m 高清底图）与 `pack_offline_geocoder_routing_v1`（毫秒级离线双语地名搜索），并提供性能调优器与 3 档渲染（3D 地球 / 2D 平面 / 极速纯文字）。
 - **群聊隐私铁壁**：公开群聊仅开放只读 `map_observe`，严格隐藏用户 GPS、常驻城市、旅居状态、距离时差与私密回忆，禁用一切写入型工具。
 
-## 三、世界格式、生图规范与扩展接口（v1.1.0）
+## 三、世界格式、视觉审图与生活陪伴（v1.3.0）
 
-- **WorldPack v2（`schema_version: "2.0"`）与快照回档**：所有世界切换与重大布局变更前自动留存快照，支持一键无损回档；多地点室内空间通过 `companion_present` 标记实时在场状态，避免空置空间出现幽灵角色。
-- **精绘底图与场景插画约束**：室内/地图底图提示词严格要求纯净建筑构图（`NO text labels`，无水印、无未声明宠物，符合 `world_canon` 时代与风格），生图后端与模型能力可通过 `GET /api/providers` 动态探查。
+- **WorldPack v2 与快照回档**：切换世界与重大改造前自动存快照支持无损回档；室内空间以 `companion_present` 标记在场状态防幽灵角色。
+- **审图门控与生活陪伴**：底图提示词禁文字水印（`NO text labels`）与未声明宠物并对齐 `world_canon`；生图后端经 `GET /api/providers` 探查，自动绘景受 `ArtVisionReviewGate` 多模态审图与 `LayaDecisionPort` 门控约束；私聊支持氛围小窗余韵、步数迷雾、双城共鸣与微剧情弧，群聊严格脱敏。
