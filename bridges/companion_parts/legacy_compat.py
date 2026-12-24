@@ -309,11 +309,11 @@ class LegacyCompatMixin:
                 except Exception as exc:
                     diagnostics.logger.debug("%s skipped: %s", listen_hint.name, type(exc).__name__)
 
-    def unregister(self, *, _close_mount: bool = True) -> bool:
+    def unregister(self, *, _close_mount: bool = True, _defer_device_io: bool = False) -> bool:
         with self._connection_lock:
-            return self._unregister_host(_close_mount=_close_mount)
+            return self._unregister_host(_close_mount=_close_mount, _defer_device_io=_defer_device_io)
 
-    def _unregister_host(self, *, _close_mount: bool = True) -> bool:
+    def _unregister_host(self, *, _close_mount: bool = True, _defer_device_io: bool = False) -> bool:
         """Cleanly unregister all CEP v1 and legacy hooks during plugin termination (zero residuals)."""
         # Always detach server-side AMap proxy, presence notify hook, whisper router, and live phone overlay.
         detach = probe_callable(self.service, "attach_hooks")
@@ -339,7 +339,7 @@ class LegacyCompatMixin:
         if mount is not None and _close_mount:
             mount.close()
 
-        self.service.update_user_device_context(None)
+        self.service.update_user_device_context(None, defer_io=_defer_device_io)
         self.clear_caches()
         with self._cache_lock:
             self._window_keys.clear()
@@ -485,7 +485,10 @@ class LegacyCompatMixin:
     async def aclose(self) -> bool:
         """Async teardown for ``terminate()``: unregisters all hooks and closes proxy sessions."""
         mount = self._gateway_mount
-        res = self.unregister(_close_mount=False)
+        res = self.unregister(_close_mount=False, _defer_device_io=True)
+        flush_fn = getattr(self.service, "flush_pending_device_io", None)
+        if callable(flush_fn):
+            await asyncio.to_thread(flush_fn)
         if mount is not None:
             await mount.aclose()
         return res

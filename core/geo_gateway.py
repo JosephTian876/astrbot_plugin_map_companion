@@ -869,19 +869,41 @@ class GeoGateway:
         """Return real-time subsolar point & UTC timestamp for 3D globe illumination."""
         return compute_subsolar_point(now_utc)
 
-    def get_engine_status(
+    def _schedule_background_proxy_probe(self) -> None:
+        """Schedule a deduplicated off-loop proxy probe when an event loop is running."""
+        proxy_url = self._probe_target()
+        if not proxy_url or self._cached_probe(proxy_url) is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        key = (loop, self._search_revision, proxy_url)
+        if key in self._probe_tasks:
+            return
+        task = loop.create_task(asyncio.to_thread(self.probe_proxy_sync))
+        self._probe_tasks[key] = task
+
+        def _finished(done: asyncio.Task[bool]) -> None:
+            self._probe_tasks.pop(key, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_finished)
+
+    def _build_engine_status_sync(
         self,
         *,
         role_lat: float = 47.3769,
         role_lng: float = 8.5417,
         world_mode: str = "real",
-        allow_probe: bool = True,
+        proxy_ok_override: bool | None = None,
     ) -> dict[str, Any]:
-        """Evaluate 4-tier progressive engine availability & resolved active tier."""
+        """Assemble 4-tier progressive engine availability without performing blocking TCP probes."""
         requested = str(self.config.get("map_engine_tier") or "auto")
         proxy_url = self._effective_proxy_url()
-        if allow_probe:
-            proxy_ok = self.probe_proxy_sync()
+        if proxy_ok_override is not None:
+            proxy_ok = bool(proxy_ok_override)
         else:
             proxy_ok = bool(self._cached_probe(self._probe_target()))
         in_china = is_in_china_mainland(role_lat, role_lng)
@@ -979,6 +1001,57 @@ class GeoGateway:
                 **disk_stats,
             },
         }
+
+    def get_engine_status(
+        self,
+        *,
+        role_lat: float = 47.3769,
+        role_lng: float = 8.5417,
+        world_mode: str = "real",
+        allow_probe: bool = False,
+    ) -> dict[str, Any]:
+        """Evaluate 4-tier progressive engine availability & resolved active tier (cache-only, never blocks).
+
+        Never invokes synchronous TCP probing; when ``allow_probe=True`` is requested while an
+        event loop is running, schedules a deduplicated background refresh and returns immediately
+        with the cached reachability state. From async contexts, prefer :meth:`aget_engine_status`.
+        """
+        if allow_probe:
+            self._schedule_background_proxy_probe()
+        return self._build_engine_status_sync(
+            role_lat=role_lat,
+            role_lng=role_lng,
+            world_mode=world_mode,
+            proxy_ok_override=None,
+        )
+
+    async def aget_engine_status(
+        self,
+        *,
+        role_lat: float = 47.3769,
+        role_lng: float = 8.5417,
+        world_mode: str = "real",
+        allow_probe: bool = False,
+    ) -> dict[str, Any]:
+        """Non-blocking async 4-tier engine status evaluation (offloads probe and storage I/O off-loop)."""
+        if getattr(self.get_engine_status, "__func__", None) is not GeoGateway.get_engine_status:
+            return await asyncio.to_thread(
+                self.get_engine_status,
+                role_lat=role_lat,
+                role_lng=role_lng,
+                world_mode=world_mode,
+                allow_probe=False,
+            )
+        proxy_ok: bool | None = None
+        if allow_probe:
+            proxy_ok = await self.probe_proxy()
+        return await asyncio.to_thread(
+            self._build_engine_status_sync,
+            role_lat=role_lat,
+            role_lng=role_lng,
+            world_mode=world_mode,
+            proxy_ok_override=proxy_ok,
+        )
 
     # ---------------------------------------------------- HARD TOS Tile Guard
     def set_offline_dem_provider(
@@ -2457,6 +2530,18 @@ class GeoGateway:
                 layer["filter"] = _guard_nullable_numeric_filter(layer["filter"])
             lid = str(layer.get("id") or "").lower()
             ltype = layer.get("type")
+            if is_dark_style and ltype == "fill":
+                raw_paint = layer.get("paint")
+                if isinstance(raw_paint, dict) and "fill-pattern" in raw_paint:
+                    fill_pat = raw_paint.get("fill-pattern")
+                    if fill_pat == "wood-pattern" or (
+                        isinstance(fill_pat, list)
+                        and "wood-pattern" in json.dumps(fill_pat, ensure_ascii=False)
+                    ):
+                        cleaned_paint = dict(raw_paint)
+                        cleaned_paint.pop("fill-pattern", None)
+                        cleaned_paint.setdefault("fill-color", "#0f1e22")
+                        layer["paint"] = cleaned_paint
             if ltype == "fill-extrusion":
                 has_extrusion = True
                 layer["minzoom"] = 13.5
@@ -2506,6 +2591,8 @@ class GeoGateway:
                                     if isinstance(lifted[k], (int, float)) and lifted[k] < 13:
                                         lifted[k] = 13
                                 layout["text-size"] = lifted
+                            layout.setdefault("symbol-spacing", 340)
+                            layout.setdefault("text-padding", 4)
                     layer["paint"] = paint
             elif is_dark_style and ltype == "line":
                 flt_text = json.dumps(layer.get("filter") or "", ensure_ascii=False).lower()

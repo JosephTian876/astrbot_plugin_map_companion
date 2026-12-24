@@ -9,6 +9,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import sys
 import tempfile
 import zipfile
 from contextlib import closing
@@ -235,8 +236,8 @@ def main() -> None:
         zipfile.BadZipFile,
     ) as exc:
         parser.error(str(exc))
-    print(
-        f"私人备份校验通过，共 {count} 个文件。请将含私密资料的备份保存在受保护位置。"
+    sys.stdout.write(
+        f"私人备份校验通过，共 {count} 个文件。请将含私密资料的备份保存在受保护位置。\n"
     )
 
 

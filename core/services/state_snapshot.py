@@ -1154,6 +1154,13 @@ class StateSnapshotMixin(MapServiceBase):
             except Exception as exc:
                 diagnostics.logger.debug("Bootstrap memory_capsules load skipped: %s", type(exc).__name__)
 
+        engine_status = await self.geo_gateway.aget_engine_status(
+            role_lat=place.lat,
+            role_lng=place.lng,
+            world_mode=world.mode,
+            allow_probe=True,
+        )
+
         def _assemble_bootstrap_sync() -> dict[str, Any]:
             stage2 = self._extract_stage2_fields(
                 rid=rid, world_id=world.world_id,
@@ -1169,11 +1176,6 @@ class StateSnapshotMixin(MapServiceBase):
                 world.world_id,
                 include_private=not is_group,
                 role_id=rid,
-            )
-            engine_status = self.geo_gateway.get_engine_status(
-                role_lat=place.lat,
-                role_lng=place.lng,
-                world_mode=world.mode,
             )
             scene_art = None if is_group else self._scene_art_meta(snapshot)
             snap_dict = public_snapshot(snapshot.to_dict()) if is_group else snapshot.to_dict()
@@ -1348,6 +1350,12 @@ class StateSnapshotMixin(MapServiceBase):
         )
 
         weather_revision = self.weather_service.revision
+        engine_status = await self.geo_gateway.aget_engine_status(
+            role_lat=place.lat,
+            role_lng=place.lng,
+            world_mode=world.mode,
+            allow_probe=True,
+        )
 
         def _assemble_state_sync() -> dict[str, Any]:
             stage2 = self._extract_stage2_fields(
@@ -1405,11 +1413,7 @@ class StateSnapshotMixin(MapServiceBase):
                 "ambient_soundscape": self.get_ambient_soundscape(role_id=world.role_id, world_id=world.world_id),
                 "user_home": None if is_group else self._user_home_dict(),
                 "user_live_context": None if is_group else snapshot.user_live_context,
-                "engine_status": self.geo_gateway.get_engine_status(
-                    role_lat=place.lat,
-                    role_lng=place.lng,
-                    world_mode=world.mode,
-                ),
+                "engine_status": engine_status,
                 "quota": self.geo_gateway.get_quota_status(),
                 "timeline": self._build_timeline(world, presence, include_private=not is_group),
                 "companion_connected": bool(self._companion_connected_fn()),

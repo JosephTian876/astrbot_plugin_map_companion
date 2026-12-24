@@ -2834,7 +2834,7 @@ class OfflinePackManager:
             await _stage_io(self._publish_pack, part_path, final_path, finish_on_cancel=True)
             job["status"] = "completed"
             job["percent"] = 100.0
-            job["size_bytes"] = final_path.stat().st_size
+            job["size_bytes"] = await _stage_io(lambda: final_path.stat().st_size, finish_on_cancel=True)
             job["updated_at"] = time.time()
         except asyncio.CancelledError:
             job["status"] = "cancelled"

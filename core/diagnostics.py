@@ -19,7 +19,8 @@ class PreviewSink:
         pass
 
     def info(self, message: str, *args: object, **kwargs: Any) -> None:
-        print("[MapCompanion]", message % args if args else message, file=sys.stderr)
+        rendered = message % args if args else message
+        sys.stderr.write(f"[MapCompanion] {rendered}\n")
 
     warning = info
 

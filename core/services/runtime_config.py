@@ -789,9 +789,8 @@ class RuntimeConfigService(StateSnapshotMixin):
                 )
             except Exception:
                 pass
-        # Offload probe_proxy_sync inside get_engine_status to worker thread so event loop never stalls!
-        engine_status = await asyncio.to_thread(
-            self.geo_gateway.get_engine_status,
+        # Evaluate engine status & optional proxy probe strictly off the event loop.
+        engine_status = await self.geo_gateway.aget_engine_status(
             role_lat=place.lat,
             role_lng=place.lng,
             world_mode=world.mode,

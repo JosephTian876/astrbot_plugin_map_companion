@@ -974,7 +974,7 @@ class MapCompanionService(
         flush_fn = getattr(self, "flush_pending_device_io", None)
         if callable(flush_fn):
             try:
-                flush_fn()
+                await asyncio.to_thread(flush_fn)
             except Exception:
                 pass
         self.sse_hub.close_all()

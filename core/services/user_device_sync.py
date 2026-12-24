@@ -231,6 +231,30 @@ class UserDeviceSyncService(MapServiceBase):
             diagnostics.logger.debug("Persist last_known_user_location_v1 skipped: %s", type(exc).__name__)
             return False
 
+    def _broadcast_user_device_update_sync(self, *, clear_context: bool = False) -> None:
+        """Assemble and schedule a ``user_device_update`` broadcast using cache-only engine status (zero TCP probe)."""
+        _, world, presence, place = self.resolve_active_context()
+        snap = self._build_snapshot_sync(
+            world=world,
+            presence=presence,
+            place=place,
+            scope_kind="private",
+        )
+        self._schedule_broadcast(
+            "user_device_update",
+            {
+                "user_live_context": None if clear_context else snap.user_live_context,
+                "user_home": self._user_home_dict(),
+                "scene_snapshot": snap.to_dict(),
+                "engine_status": self.geo_gateway.get_engine_status(
+                    role_lat=place.lat,
+                    role_lng=place.lng,
+                    world_mode=world.mode,
+                    allow_probe=False,
+                ),
+            },
+        )
+
     def _execute_device_io_for_scope(
         self,
         scope: tuple[str, str],
@@ -249,27 +273,7 @@ class UserDeviceSyncService(MapServiceBase):
                 )
             if entry.get("broadcast", True):
                 try:
-                    _, world, presence, place = self.resolve_active_context()
-                    snap = self._build_snapshot_sync(
-                        world=world,
-                        presence=presence,
-                        place=place,
-                        scope_kind="private",
-                    )
-                    self._schedule_broadcast(
-                        "user_device_update",
-                        {
-                            "user_live_context": None if entry.get("is_clear") else snap.user_live_context,
-                            "user_home": self._user_home_dict(),
-                            "scene_snapshot": snap.to_dict(),
-                            "engine_status": self.geo_gateway.get_engine_status(
-                                role_lat=place.lat,
-                                role_lng=place.lng,
-                                world_mode=world.mode,
-                                allow_probe=False,
-                            ),
-                        },
-                    )
+                    self._broadcast_user_device_update_sync(clear_context=bool(entry.get("is_clear")))
                 except Exception as exc:
                     diagnostics.logger.debug("Deferred user_device_update broadcast skipped: %s", type(exc).__name__)
 
@@ -1176,19 +1180,7 @@ class UserDeviceSyncService(MapServiceBase):
                 )
             else:
                 self._persist_last_known_user_location(None, force=True)
-                _, world, presence, place = self.resolve_active_context()
-                snap = self._build_snapshot_sync(world=world, presence=presence, place=place, scope_kind="private")
-                self._schedule_broadcast(
-                    "user_device_update",
-                    {
-                        "user_live_context": None,
-                        "user_home": self._user_home_dict(),
-                        "scene_snapshot": snap.to_dict(),
-                        "engine_status": self.geo_gateway.get_engine_status(
-                            role_lat=place.lat, role_lng=place.lng, world_mode=world.mode, allow_probe=False
-                        ),
-                    },
-                )
+                self._broadcast_user_device_update_sync(clear_context=True)
             return {"accepted": True, "available": False, "location_available": False, "freshness": "cleared"}
 
         if not isinstance(snapshot, Mapping) or not snapshot.get("available"):
@@ -1228,19 +1220,7 @@ class UserDeviceSyncService(MapServiceBase):
                     immediate=is_revoked,
                 )
             else:
-                _, world, presence, place = self.resolve_active_context()
-                snap = self._build_snapshot_sync(world=world, presence=presence, place=place, scope_kind="private")
-                self._schedule_broadcast(
-                    "user_device_update",
-                    {
-                        "user_live_context": snap.user_live_context,
-                        "user_home": self._user_home_dict(),
-                        "scene_snapshot": snap.to_dict(),
-                        "engine_status": self.geo_gateway.get_engine_status(
-                            role_lat=place.lat, role_lng=place.lng, world_mode=world.mode, allow_probe=False
-                        ),
-                    },
-                )
+                self._broadcast_user_device_update_sync(clear_context=False)
             return {
                 "accepted": True,
                 "available": bool(self._live_user_context),
@@ -1790,19 +1770,7 @@ class UserDeviceSyncService(MapServiceBase):
                 immediate=force_persist,
             )
         else:
-            _, world, presence, place = self.resolve_active_context()
-            snap = self._build_snapshot_sync(world=world, presence=presence, place=place, scope_kind="private")
-            self._schedule_broadcast(
-                "user_device_update",
-                {
-                    "user_live_context": snap.user_live_context,
-                    "user_home": self._user_home_dict(),
-                    "scene_snapshot": snap.to_dict(),
-                    "engine_status": self.geo_gateway.get_engine_status(
-                        role_lat=place.lat, role_lng=place.lng, world_mode=world.mode, allow_probe=False
-                    ),
-                },
-            )
+            self._broadcast_user_device_update_sync(clear_context=False)
         return {
             "accepted": True,
             "available": bool(self._live_user_context),

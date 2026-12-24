@@ -19,6 +19,7 @@ import functools
 import inspect
 import json
 import re
+import sys
 import types
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path
@@ -3262,7 +3263,8 @@ async def _run_standalone_cli(host: str, port: int, offline: bool, data_dir: str
     server = MapWebServer(service, host=host, port=port, tunnel_manager=tunnel)
     await service.start_background_loop(interval_seconds=5.0)
     bound_port = await server.start()
-    print(f"MapCompanion standalone server running at http://{host}:{bound_port} (Ctrl+C to stop)")
+    sys.stdout.write(f"MapCompanion standalone server running at http://{host}:{bound_port} (Ctrl+C to stop)\n")
+    sys.stdout.flush()
     try:
         while True:
             await asyncio.sleep(3600)

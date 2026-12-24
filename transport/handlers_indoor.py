@@ -555,7 +555,7 @@ async def h_offline_pmtiles(ctx: RouterContext, req: NeutralRequest) -> HttpResu
             raise  # legacy standalone did not catch other failures
         return internal_error("route:offline_pmtiles", exc, "读取离线地图包文件失败，请稍后重试。")
 
-    st = fpath.stat()
+    st = await asyncio.to_thread(fpath.stat)
     file_size = st.st_size
     etag = f'"{file_size:x}-{int(st.st_mtime_ns):x}"'
     cache_policy = "private, max-age=604800" if version else "private, no-cache"
@@ -582,7 +582,7 @@ async def h_offline_pmtiles(ctx: RouterContext, req: NeutralRequest) -> HttpResu
             if req.is_dashboard:
                 return binary(b"", _PMTILES_CTYPE, 416, headers=headers_416)
             return empty(416, headers=headers_416)
-        chunk = read_file_byte_range(fpath, start, end)
+        chunk = await asyncio.to_thread(read_file_byte_range, fpath, start, end)
         return binary(
             chunk,
             _PMTILES_CTYPE,
@@ -597,7 +597,9 @@ async def h_offline_pmtiles(ctx: RouterContext, req: NeutralRequest) -> HttpResu
     if req.is_dashboard:
         # Dashboard legacy: no file streaming, first 16 MiB chunk with 200.
         chunk = (
-            read_file_byte_range(fpath, 0, min(file_size - 1, _DASHBOARD_PMTILES_FULL_CAP - 1)) if file_size > 0 else b""
+            await asyncio.to_thread(read_file_byte_range, fpath, 0, min(file_size - 1, _DASHBOARD_PMTILES_FULL_CAP - 1))
+            if file_size > 0
+            else b""
         )
         return binary(chunk, _PMTILES_CTYPE, 200, headers={**base_headers, "Content-Length": str(len(chunk))})
     return file_result(fpath, headers={**base_headers, "Content-Type": _PMTILES_CTYPE})
