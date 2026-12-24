@@ -377,6 +377,26 @@ export function buildDualCityResonanceModel(state = {}, nowDate = new Date()) {
     (Array.isArray(uLive?.hud_badges) && uLive.hud_badges[0]?.label) || (ownerWeather ? "" : "本地时刻")
   ).trim().slice(0, 14);
 
+  const uLoc = uLive?.location && typeof uLive.location === "object" ? uLive.location : null;
+  const locAgeMin = Number(uLoc?.age_minutes);
+  const locAge = Number(uLoc?.age_seconds);
+  const locFresh = String(uLoc?.freshness || "").trim().toLowerCase();
+  const isLiveLocationFresh = Boolean(
+    uLive?.available && uLoc?.available && uLoc?.stale !== true && (
+      locFresh === "live" || locFresh === "fresh" ||
+      (Number.isFinite(locAgeMin) && locAgeMin <= 3) ||
+      (Number.isFinite(locAge) && locAge <= 180) ||
+      (!locFresh && !Number.isFinite(locAgeMin) && !Number.isFinite(locAge))
+    )
+  );
+  const liveLocationSyncLabel = isLiveLocationFresh
+    ? (Number.isFinite(locAgeMin) && locAgeMin >= 1
+        ? `实时定位 · ${Math.round(locAgeMin)}分钟前`
+        : Number.isFinite(locAge) && locAge >= 60
+        ? `实时定位 · ${Math.round(locAge / 60)}分钟前`
+        : "实时定位 · 刚刚同步")
+    : "";
+
   return {
     ownerCity: ownerCity || "你的城市",
     ownerTime,
@@ -389,6 +409,7 @@ export function buildDualCityResonanceModel(state = {}, nowDate = new Date()) {
     roleRoutine,
     sameCity,
     connector,
+    liveLocationSyncLabel,
   };
 }
 
@@ -405,11 +426,15 @@ export function renderDualCityResonance(containerEl, state, opts = {}) {
 
   let skySlot = containerEl.querySelector?.(".mc-dual-city-sky-slot");
   let headBadge = containerEl.querySelector?.(".mc-dual-city-badge");
+  let syncPill = containerEl.querySelector?.(".mc-live-loc-sync-pill");
   if (!skySlot) {
     containerEl.innerHTML = `
       <div class="mc-dual-city-head">
         <span class="mc-dual-city-title">🌤️ 晴雨天光共鸣</span>
-        <span class="mc-badge mc-dual-city-badge ${model.sameCity ? "mc-badge-ok" : "mc-badge-accent"}">${esc(model.connector)}</span>
+        <span class="mc-dual-city-head-badges">
+          <span class="mc-live-loc-sync-pill" title="你的实时定位已同步至 3D 地球"${model.liveLocationSyncLabel ? "" : " hidden"}><span class="mc-live-loc-dot" aria-hidden="true"></span><span class="mc-live-loc-sync-text">${esc(model.liveLocationSyncLabel)}</span></span>
+          <span class="mc-badge mc-dual-city-badge ${model.sameCity ? "mc-badge-ok" : "mc-badge-accent"}">${esc(model.connector)}</span>
+        </span>
       </div>
       <div class="mc-dual-city-sky-slot">
         <div class="mc-dual-city-grid">
@@ -427,9 +452,17 @@ export function renderDualCityResonance(containerEl, state, opts = {}) {
     `;
     skySlot = containerEl.querySelector?.(".mc-dual-city-sky-slot");
     headBadge = containerEl.querySelector?.(".mc-dual-city-badge");
-  } else if (headBadge) {
-    headBadge.className = `mc-badge mc-dual-city-badge ${model.sameCity ? "mc-badge-ok" : "mc-badge-accent"}`;
-    if (headBadge.textContent !== model.connector) headBadge.textContent = model.connector;
+    syncPill = containerEl.querySelector?.(".mc-live-loc-sync-pill");
+  } else {
+    if (headBadge) {
+      headBadge.className = `mc-badge mc-dual-city-badge ${model.sameCity ? "mc-badge-ok" : "mc-badge-accent"}`;
+      if (headBadge.textContent !== model.connector) headBadge.textContent = model.connector;
+    }
+    if (syncPill) {
+      syncPill.hidden = !model.liveLocationSyncLabel;
+      const syncTxt = syncPill.querySelector?.(".mc-live-loc-sync-text");
+      if (syncTxt && syncTxt.textContent !== model.liveLocationSyncLabel) syncTxt.textContent = model.liveLocationSyncLabel;
+    }
   }
 
   if (skySlot) {

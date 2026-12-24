@@ -1002,6 +1002,65 @@ export function applySolarLightingToMap(map, ctx, nowDate = new Date()) {
   return lighting;
 }
 
+export function registerMissingStyleImageHandler(map) {
+  map?.on?.("styleimagemissing", (ev) => {
+    const id = ev?.id;
+    if (id && !map.hasImage?.(id)) {
+      try { map.addImage?.(id, { width: 1, height: 1, data: new Uint8Array(4) }); } catch (_) {}
+    }
+  });
+}
+
+export function seedMapEnginePerformanceTuning(engine, tuning = null, { capabilities = null } = {}) {
+  if (!engine) return null;
+  if (tuning && typeof tuning === "object" && tuning.values && typeof tuning.values === "object") {
+    const vals = tuning.values;
+    engine._perfTuningValues = { ...(engine._perfTuningValues || {}), ...vals };
+    engine._perfTuningSnapshot = tuning;
+    if (vals.enable_3d_buildings !== undefined) {
+      engine._perfEnable3dBuildings = Boolean(vals.enable_3d_buildings);
+      engine.satBuildingsEnabled = engine._perfEnable3dBuildings;
+    }
+    if (vals.enable_terrain_3d !== undefined) engine.terrainEnabled = Boolean(vals.enable_terrain_3d);
+    if (vals.enable_atmosphere_gl !== undefined) engine._atmosphereGlEnabled = Boolean(vals.enable_atmosphere_gl);
+    if (typeof window !== "undefined" && !window.__MC_PERF_TUNING__?.values) {
+      window.__MC_PERF_TUNING__ = { ...tuning, values: { ...vals } };
+    }
+    return engine._perfTuningValues;
+  }
+  if (!engine._perfTuningValues && capabilities && (!capabilities.webgl2 || capabilities.gpuTier === "software")) {
+    const preValues = { enable_3d_buildings: false, enable_terrain_3d: false, enable_atmosphere_gl: false };
+    engine._perfTuningValues = preValues;
+    engine._perfTuningSnapshot = {
+      profile: "auto",
+      resolved_profile: capabilities.webgl2 ? "eco" : "compat",
+      pre_seeded: true,
+      values: { ...preValues },
+    };
+    engine._perfEnable3dBuildings = false;
+    engine.satBuildingsEnabled = false;
+    engine.terrainEnabled = false;
+    engine._atmosphereGlEnabled = false;
+    return preValues;
+  }
+  return engine._perfTuningValues || null;
+}
+
+export function prepareStyleWithPerfTuning(styleObj, engine, sanitizeFlat) {
+  const base = engine?.renderTier === "flat" && typeof sanitizeFlat === "function" ? sanitizeFlat(styleObj) : styleObj;
+  if (!base || !Array.isArray(base.layers)) return base;
+  const disable3d = engine?._perfEnable3dBuildings === false || engine?._perfTuningValues?.enable_3d_buildings === false;
+  if (!disable3d) return base;
+  return {
+    ...base,
+    layers: base.layers.map((layer) =>
+      layer && ["building-3d", "mc-buildings-extrusion", "mc-sat-ofm-3d-buildings"].includes(layer.id)
+        ? { ...layer, layout: { ...(layer.layout || {}), visibility: "none" } }
+        : layer
+    ),
+  };
+}
+
 /**
  * Live hot-apply performance tuning knobs (`enable_3d_buildings`, `enable_terrain_3d`,
  * `enable_atmosphere_gl`, `max_dpr`, `arc_animation_mode`, `target_fps`) onto a live
@@ -1072,7 +1131,10 @@ export function applyMapEnginePerformanceTuning(engine, values = {}, snapshot = 
     applied.target_fps = engine._targetFps;
   }
 
-  engine._syncHud?.();
+  if (typeof engine._syncHud === "function") engine._syncHud();
+  else if (engine.activeTier === "tier1_maplibre" && typeof engine._updateBadge === "function" && typeof engine._badgeForStyleMode === "function") {
+    engine._updateBadge(engine._badgeForStyleMode(engine.resolvedStyleMode), engine.resolvedStyleMode === "raster_fallback");
+  }
   if (ready) { try { map?.triggerRepaint?.(); } catch (_) {} }
   return applied;
 }

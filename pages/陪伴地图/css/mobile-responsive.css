@@ -382,7 +382,7 @@
 :root[data-embed="android"] .mc-input,
 :root[data-embed="android"] .mc-select,
 :root[data-embed="android"] .mc-textarea {
-  font-size: 16px;
+  font-size: max(16px, 1em);
 }
 
 :root.mc-mobile-ui #btn-open-global-search .mc-btn-label-hide-xs,
@@ -639,7 +639,7 @@
   top: 8px;
   left: calc(10px + env(safe-area-inset-left, 0px));
   right: calc(10px + env(safe-area-inset-right, 0px));
-  height: 48px;
+  height: 52px;
   z-index: var(--mc-z-mobile-mode-bar, 29);
   pointer-events: none;
   transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms cubic-bezier(0.22, 1, 0.36, 1), visibility 220ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -656,15 +656,15 @@
   width: fit-content;
   max-width: 100%;
   min-width: 0;
-  height: 48px;
+  height: 52px;
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
+  gap: 3px;
+  padding: 3px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-  border-radius: var(--mc-r-pill);
+  border-radius: var(--mc-r-panel);
   background: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
   border: 1px solid var(--mc-line);
   box-shadow: 0 3px 14px rgba(60, 48, 34, 0.11);
@@ -716,7 +716,7 @@
   height: 44px;
   min-height: 44px;
   padding: 0 10px;
-  border-radius: var(--mc-r-pill);
+  border-radius: var(--mc-r-subcard);
   border: 0;
   background: transparent;
   color: var(--mc-text-strong);
@@ -766,13 +766,13 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 44px;
-  height: 44px;
+  width: 46px;
+  height: 46px;
   min-width: 44px;
   min-height: 44px;
   padding: 0;
   margin: 0;
-  border-radius: 50%;
+  border-radius: var(--mc-r-panel);
   border: 1px solid var(--mc-line);
   background: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
   color: var(--mc-text-strong);
@@ -840,10 +840,10 @@
 
 :root.mc-mobile-ui #view-map .mc-ge-search-bar,
 :root[data-embed="android"] #view-map .mc-ge-search-bar {
-  height: 48px;
-  min-height: 48px;
-  padding: 0 4px 0 10px;
-  border-radius: var(--mc-r-pill);
+  height: 52px;
+  min-height: 52px;
+  padding: 3px 3px 3px 12px;
+  border-radius: var(--mc-r-panel);
   background: var(--mc-veil-strong);
   border: 1px solid var(--mc-line-firm);
   box-shadow: 0 4px 18px rgba(18, 22, 30, 0.16);
@@ -861,7 +861,7 @@
   height: 44px;
   min-width: 44px;
   min-height: 44px;
-  border-radius: 50%;
+  border-radius: var(--mc-r-subcard);
   border: 0;
   background: var(--mc-surface-sunken);
   color: var(--mc-text-strong);
@@ -893,6 +893,7 @@
   position: relative;
   background: var(--mc-surface-sunken);
   color: var(--mc-text-strong);
+  border-radius: var(--mc-r-subcard);
   width: 44px;
   height: 44px;
   min-width: 44px;
@@ -1215,7 +1216,7 @@
   flex-direction: column;
   align-items: center;
   width: 46px;
-  border-radius: var(--mc-r-subcard);
+  border-radius: var(--mc-r-panel);
   border: 1px solid var(--mc-line);
   background: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
   box-shadow: 0 3px 14px rgba(60, 48, 34, 0.11);
@@ -1231,15 +1232,16 @@
   min-width: 44px;
   min-height: 44px;
   border: 0;
-  border-radius: 0;
+  border-radius: var(--mc-r-subcard);
   background: transparent;
+  background-clip: content-box;
   color: var(--mc-text-strong);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   font-size: 17px;
   line-height: 1;
-  padding: 0;
+  padding: 3px;
   cursor: pointer;
   transition: transform 110ms var(--mc-ease), background 140ms var(--mc-ease), color 140ms var(--mc-ease);
 }
@@ -1259,7 +1261,7 @@
   top: calc(var(--mc-m-tools-top, 58px) + 96px);
   right: calc(var(--mc-m-right, calc(10px + env(safe-area-inset-right, 0px))) + 54px);
   min-width: 152px;
-  padding: 6px;
+  padding: 4px;
   border-radius: var(--mc-r-panel);
   border: 1px solid var(--mc-line);
   background: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
@@ -1287,7 +1289,7 @@
   min-height: 44px;
   padding: 0 10px;
   border: 0;
-  border-radius: var(--mc-r-control);
+  border-radius: var(--mc-r-subcard);
   background: transparent;
   color: var(--mc-text-strong);
   font-family: var(--mc-font-sans);
@@ -1335,7 +1337,7 @@
 :root[data-embed="android"] .mc-m-layer-pop-more {
   position: relative;
   margin-top: 7px;
-  border-radius: var(--mc-r-control);
+  border-radius: var(--mc-r-subcard);
   color: var(--mc-text-soft);
 }
 
@@ -1366,7 +1368,20 @@
 
 :root.mc-mobile-ui .mc-m-rail-btn + .mc-m-rail-btn:not([hidden]),
 :root[data-embed="android"] .mc-m-rail-btn + .mc-m-rail-btn:not([hidden]) {
-  border-top: 1px solid var(--mc-line);
+  border-top: 0;
+}
+
+:root.mc-mobile-ui .mc-m-rail-btn + .mc-m-rail-btn:not([hidden])::before,
+:root[data-embed="android"] .mc-m-rail-btn + .mc-m-rail-btn:not([hidden])::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 0;
+  height: 1px;
+  background: var(--mc-line);
+  border-radius: 0;
+  pointer-events: none;
 }
 
 :root.mc-mobile-ui .mc-m-rail-btn:active,
@@ -1632,7 +1647,7 @@
   gap: 6px;
   height: 26px;
   padding: 0 10px;
-  border-radius: var(--mc-r-pill);
+  border-radius: var(--mc-r-subcard);
   background: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
   border: 1px solid var(--mc-line);
   color: var(--mc-text-strong);
@@ -1795,7 +1810,7 @@
 
 :root.mc-mobile-ui .mc-mobile-sheet[data-snap="half"],
 :root[data-embed="android"] .mc-mobile-sheet[data-snap="half"] {
-  height: 46dvh;
+  height: 50dvh;
 }
 
 :root.mc-mobile-ui .mc-mobile-sheet[data-snap="full"],
@@ -1940,7 +1955,7 @@
   min-width: 44px;
   min-height: 44px;
   padding: 0 10px;
-  border-radius: var(--mc-r-control);
+  border-radius: var(--mc-r-subcard);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1976,6 +1991,10 @@
 #sheet-details[data-transit-route="1"] {
   display: grid;
 }
+#mobile-sheet:not(.is-large-type) #sheet-weather-detail,
+#sheet-weather-detail[hidden] {
+  display: none;
+}
 #mobile-sheet.is-large-type #sheet-weather-line { display: none; }
 #mobile-sheet.is-large-type #btn-sheet-peek-cta {
   min-height: 44px;
@@ -2008,21 +2027,22 @@
 :root.mc-mobile-ui .mc-sheet-chips,
 :root[data-embed="android"] .mc-sheet-chips {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  overflow-x: auto;
+  overflow-x: visible;
   padding: 2px 0 4px;
   flex-shrink: 0;
-  scrollbar-width: none;
 }
 :root.mc-mobile-ui .mc-sheet-chip,
 :root[data-embed="android"] .mc-sheet-chip {
   min-height: 44px;
-  padding: 0 12px;
+  padding: 0 11px;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  max-width: 100%;
   font-size: 12.5px;
   font-weight: 500;
 }
@@ -2113,17 +2133,27 @@
 }
 
 :root[data-embed="android"] .mc-sheet-scroll {
-  padding: 2px 14px 18px;
+  padding: 2px 14px calc(18px + env(safe-area-inset-bottom, 0px));
 }
 
 :root.mc-mobile-ui .mc-toast-stack,
 :root[data-embed="android"] .mc-toast-stack {
-  top: calc(var(--mc-m-topbar-h, 52px) + 8px + env(safe-area-inset-top, 0px));
+  top: calc(var(--mc-m-topbar-h, 52px) + 66px + env(safe-area-inset-top, 0px));
   bottom: auto;
 }
 
 :root[data-embed="android"] .mc-toast-stack {
-  top: calc(8px + env(safe-area-inset-top, 0px));
+  top: calc(66px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+}
+
+:root.mc-mobile-ui:has(#view-map.is-travel-eta-visible) .mc-toast-stack {
+  top: calc(var(--mc-m-topbar-h, 52px) + 128px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+}
+
+:root[data-embed="android"]:has(#view-map.is-travel-eta-visible) .mc-toast-stack {
+  top: calc(128px + env(safe-area-inset-top, 0px));
   bottom: auto;
 }
 
@@ -2133,7 +2163,22 @@
 :root[data-embed="android"] .mc-mobile-story-arc,
 :root.mc-mobile-ui .mc-mobile-window-strip,
 :root[data-embed="android"] .mc-mobile-window-strip {
-  margin: 0 0 10px;
+  margin: 0 0 6px;
+}
+
+#mobile-user-precision-badge.is-live-sync {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+#mobile-user-precision-badge.is-live-sync::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mc-ok);
+  flex-shrink: 0;
 }
 
 /* ============================================================================
@@ -2784,6 +2829,7 @@
 }
 :root.mc-mobile-ui #indoor-mode-header .mc-indoor-space-select {
   max-width: min(224px, 50vw);
+  font-size: max(16px, 1em);
 }
 @media (max-width: 380px) {
   :root.mc-mobile-ui #indoor-mode-header .mc-indoor-label-extra {

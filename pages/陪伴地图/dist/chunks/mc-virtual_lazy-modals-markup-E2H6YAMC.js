@@ -1,4 +1,4 @@
-import{a as l}from"./chunk-FKDG6US7.js?v=1.3.0";var a={};l(a,{LAZY_MODAL_MARKUP:()=>n});var n=Object.freeze({"modal-world-apply-confirm":`    <div class="mc-modal-backdrop" id="modal-world-apply-confirm" role="dialog" aria-modal="true" aria-labelledby="ws-apply-confirm-title">
+import{a as l}from"./chunk-BI3NPO6N.js?v=1.3.0";var a={};l(a,{LAZY_MODAL_MARKUP:()=>n});var n=Object.freeze({"modal-world-apply-confirm":`    <div class="mc-modal-backdrop" id="modal-world-apply-confirm" role="dialog" aria-modal="true" aria-labelledby="ws-apply-confirm-title">
       <div class="mc-modal mc-modal-card">
         <div class="mc-modal-head mc-modal-header">
           <h2 id="ws-apply-confirm-title">\u{1F6E1}\uFE0F \u5E94\u7528\u4E16\u754C\u65B9\u6848 \xB7 \u5F71\u54CD\u786E\u8BA4</h2>

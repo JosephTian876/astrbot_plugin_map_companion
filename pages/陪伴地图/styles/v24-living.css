@@ -928,6 +928,16 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
   text-align: center;
 }
 
+.mc-album-thumb-fallback.is-illustrated {
+  padding: 0;
+}
+
+.mc-album-thumb-fallback-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
 .mc-album-stamp-pill {
   position: absolute;
   right: 8px;
@@ -2547,6 +2557,16 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
   overflow-wrap: anywhere;
 }
 
+@keyframes mcJpBackdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes mcJpDialogIn {
+  from { opacity: 0; transform: scale(0.96) translateY(8px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+
 .mc-jp-backdrop {
   position: fixed;
   inset: 0;
@@ -2556,6 +2576,14 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
   align-items: center;
   justify-content: center;
   padding: calc(16px + env(safe-area-inset-top, 0px)) 16px calc(16px + env(safe-area-inset-bottom, 0px));
+  opacity: 1;
+  transition: opacity 180ms var(--mc-ease);
+  animation: mcJpBackdropIn 180ms var(--mc-ease);
+}
+
+.mc-jp-backdrop.is-closing {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .mc-jp-backdrop[hidden] {
@@ -2565,14 +2593,24 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
 .mc-jp-dialog {
   width: min(680px, 100%);
   max-height: 92dvh;
+  overflow-x: hidden;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 12px;
   outline: none;
+  transition: transform 180ms var(--mc-ease), opacity 180ms var(--mc-ease);
+  animation: mcJpDialogIn 180ms var(--mc-ease);
+}
+
+.mc-jp-backdrop.is-closing .mc-jp-dialog {
+  opacity: 0;
+  transform: scale(0.96) translateY(6px);
 }
 
 .mc-jp-topbar {
+  position: relative;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2595,11 +2633,15 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
 }
 
 .mc-jp-stage {
-  perspective: 1200px;
+  position: relative;
+  z-index: 1;
+  isolation: isolate;
+  perspective: 1600px;
   width: 100%;
   aspect-ratio: 4 / 3;
   min-height: 260px;
   max-height: 66dvh;
+  margin-block: 8px;
 }
 
 .mc-jp-card {
@@ -2613,8 +2655,16 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
   border-radius: var(--mc-r-stage);
 }
 
+.mc-jp-card.is-flipping {
+  transform: scale(0.90) rotateX(var(--mc-jp-rx, 0deg)) rotateY(var(--mc-jp-ry, 0deg));
+}
+
 .mc-jp-card.is-flipped {
   transform: rotateX(var(--mc-jp-rx, 0deg)) rotateY(calc(180deg + var(--mc-jp-ry, 0deg)));
+}
+
+.mc-jp-card.is-flipped.is-flipping {
+  transform: scale(0.90) rotateX(var(--mc-jp-rx, 0deg)) rotateY(calc(180deg + var(--mc-jp-ry, 0deg)));
 }
 
 .mc-jp-face {
@@ -2937,11 +2987,21 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
 }
 
 .mc-jp-actions {
+  position: relative;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-jp-backdrop,
+  .mc-jp-dialog {
+    animation: none;
+    transition: none;
+  }
 }
 
 .mc-jp-actions .mc-btn,

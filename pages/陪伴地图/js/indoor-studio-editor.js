@@ -299,8 +299,57 @@ export function renderDoorClearanceZones(room, emphasized = false) {
 }
 
 /**
+ * 计算房间窗户（含窗台与内垂窗帘）的避让区矩形，避免房名绶带压在窗框或拱窗上。
+ */
+export function getWindowObstacleRects(room, pad = 4) {
+  const rects = [];
+  for (const win of room?.windows || []) {
+    const wx = Number(win?.x);
+    const wy = Number(win?.y);
+    if (!Number.isFinite(wx) || !Number.isFinite(wy)) continue;
+    const ww = Math.max(24, Number(win?.w || 84));
+    const side = String(win?.side || "top").toLowerCase();
+    if (side === "left") {
+      rects.push({ x: wx - 4 - pad, y: wy - 3 - pad, w: 18 + pad * 2, h: ww + 6 + pad * 2 });
+    } else if (side === "right") {
+      rects.push({ x: wx - 14 - pad, y: wy - 3 - pad, w: 18 + pad * 2, h: ww + 6 + pad * 2 });
+    } else if (side === "bottom") {
+      rects.push({ x: wx - 3 - pad, y: wy - 14 - pad, w: ww + 6 + pad * 2, h: 18 + pad * 2 });
+    } else {
+      rects.push({ x: wx - 3 - pad, y: wy - 4 - pad, w: ww + 6 + pad * 2, h: 18 + pad * 2 });
+    }
+  }
+  return rects;
+}
+
+/**
+ * 计算房间内非地毯类家具的避让区矩形，避免房名绶带压在吧台/沙发/拱窗组件上。
+ */
+export function getFurnitureObstacleRects(room, pad = 3) {
+  const rects = [];
+  for (const item of room?.furniture || []) {
+    if (!item || typeof item !== "object") continue;
+    const t = String(item.type || "").trim().toLowerCase();
+    if (t === "rug" || t === "carpet" || item.layer === 0) continue;
+    const ix = Number(item.x);
+    const iy = Number(item.y);
+    if (!Number.isFinite(ix) || !Number.isFinite(iy)) continue;
+    const iw = Math.max(10, Number(item.w || 24));
+    const ih = Math.max(10, Number(item.h || 24));
+    rects.push({ x: ix - pad, y: iy - pad, w: iw + pad * 2, h: ih + pad * 2 });
+  }
+  return rects;
+}
+
+function rectOverlapArea(a, b) {
+  const ox = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+  const oy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  return ox * oy;
+}
+
+/**
  * 智能房间标签防碰撞定位：
- * - 自动避开门扇弧线（若有顶门/左门则顺滑下移或右移至无碰撞区）
+ * - 自动避开门扇弧线、窗户/窗帘与非地毯家具（吧台/卡座/沙发/柜体等）
  * - 底排与窄宽房间绝不挤成 2 字窄条，始终保留完整清晰胶囊底板！
  */
 export function computeSmartRoomLabelPosition(room) {
@@ -329,26 +378,68 @@ export function computeSmartRoomLabelPosition(room) {
   }
   const pillH = 21;
   const doorRects = getDoorClearanceRects(room, 4);
+  const windowRects = getWindowObstacleRects(room, 4);
+  const furnRects = getFurnitureObstacleRects(room, 3);
+  const archRects = [...doorRects, ...windowRects];
 
-  // 候选位置按美学优先级排列：左上 -> 左上门扇下方 -> 右上 -> 左下 -> 底部居中
-  const maxDoorBottomTopWall = doorRects
-    .filter((dr) => dr.door.orientation === "top" || dr.y < ry + 34)
-    .reduce((acc, dr) => Math.max(acc, dr.y + dr.h + 4), ry + 10);
+  const minX = rx + 8;
+  const maxX = Math.max(minX, rx + rw - idealW - 8);
+  const minY = ry + 8;
+  const maxY = Math.max(minY, ry + rh - pillH - 8);
+  const midX = clamp(rx + (rw - idealW) * 0.5, minX, maxX);
+  const midY = clamp(ry + (rh - pillH) * 0.5, minY, maxY);
 
+  const maxArchBottomTopWall = archRects
+    .filter((ar) => ar.y < ry + 34)
+    .reduce((acc, ar) => Math.max(acc, ar.y + ar.h + 4), ry + 10);
+  const safeTopY = clamp(maxArchBottomTopWall, minY, maxY);
+  const bottomAboveWinY = clamp(
+    windowRects.filter((wr) => wr.y + wr.h > ry + rh - 34).reduce((acc, wr) => Math.min(acc, wr.y - pillH - 4), maxY),
+    minY,
+    maxY
+  );
+
+  // 候选位置按美学优先级排列：顶左 -> 顶窗/门下方 -> 顶右 -> 底左 -> 底右 -> 顶/底居中 -> 中段留白 -> 细网格扫描
   const candidates = [
-    { x: rx + 8, y: ry + 8 },
-    { x: rx + 8, y: clamp(maxDoorBottomTopWall, ry + 8, ry + rh - pillH - 8) },
-    { x: Math.max(rx + 8, rx + rw - idealW - 8), y: ry + 8 },
-    { x: rx + 8, y: Math.max(ry + 8, ry + rh - pillH - 8) },
-    { x: rx + (rw - idealW) * 0.5, y: ry + 8 },
+    { x: minX, y: minY },
+    { x: minX, y: safeTopY },
+    { x: maxX, y: minY },
+    { x: maxX, y: safeTopY },
+    { x: minX, y: bottomAboveWinY },
+    { x: maxX, y: bottomAboveWinY },
+    { x: midX, y: minY },
+    { x: midX, y: safeTopY },
+    { x: midX, y: bottomAboveWinY },
+    { x: minX, y: midY },
+    { x: maxX, y: midY },
+    { x: midX, y: midY },
   ];
 
+  // 追加室内细粒度候选网格（优先避开门窗与家具密集区）
+  const stepX = Math.max(18, Math.floor((maxX - minX) / 4) || 18);
+  const stepY = Math.max(16, Math.floor((maxY - minY) / 4) || 16);
+  for (let cy = minY; cy <= maxY; cy += stepY) {
+    for (let cx = minX; cx <= maxX; cx += stepX) {
+      candidates.push({ x: cx, y: cy });
+    }
+  }
+
   let chosen = candidates[0];
-  for (const cand of candidates) {
+  let bestScore = Infinity;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const cand = candidates[i];
     const box = { x: cand.x, y: cand.y, w: idealW, h: pillH };
-    if (doorRects.every((dr) => !rectsOverlap(box, dr))) {
+    const archOverlap = archRects.reduce((sum, r) => sum + rectOverlapArea(box, r), 0);
+    const furnOverlap = furnRects.reduce((sum, r) => sum + rectOverlapArea(box, r), 0);
+    if (archOverlap === 0 && furnOverlap === 0) {
       chosen = cand;
       break;
+    }
+    // 严重惩罚门窗遮挡（×8），其次惩罚家具遮挡，微弱偏好靠前的美学锚点
+    const score = archOverlap * 8 + furnOverlap + i * 0.25;
+    if (score < bestScore) {
+      bestScore = score;
+      chosen = cand;
     }
   }
 

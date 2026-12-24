@@ -43,8 +43,8 @@ import { computeGlobeFramingOptions } from "./map-globe-atmosphere-gl.js";
 import { enhanceMapLibreTouchGestures, resolveDragPanInertia } from "./map-mobile-gestures.js";
 import {
   applyMapEnginePerformanceTuning, applySolarLightingToMap, CinematicCameraController, dispatchMcBridgeProtocolRequest,
-  mountGlobeCustomGlLayers, resolveCompanionCoords, resolveCompanionFraming, resolveDefaultMapCameraPadding,
-  syncFogOfWarOverlay, syncRouteLineModeAnd3dArcs,
+  mountGlobeCustomGlLayers, prepareStyleWithPerfTuning, registerMissingStyleImageHandler, resolveCompanionCoords,
+  resolveCompanionFraming, resolveDefaultMapCameraPadding, seedMapEnginePerformanceTuning, syncFogOfWarOverlay, syncRouteLineModeAnd3dArcs,
 } from "./map-cinematic-camera.js";
 import {
   activateTier3Google3D, applyFlatTierMapOptions, applyFlatTierToLiveMap,
@@ -192,6 +192,7 @@ export class MapEngineManager {
     const mergedOpts = isWrap ? { ...stateOrOpts, ...opts } : (opts || {});
     this.state = state; registerLocalPlacesProvider(() => this.state?.places || []);
     this.renderTier = normalizeRenderTier(mergedOpts.renderTier ?? state?.render_tier ?? state?.config?.render_tier ?? this.renderTier);
+    seedMapEnginePerformanceTuning(this, mergedOpts.performanceTuning || state?.performance_tuning || (typeof window !== "undefined" ? window.__MC_PERF_TUNING__ : null), { capabilities: mergedOpts.capabilities || null });
     this.tier0?.setRenderTier?.(this.renderTier);
     if (this.renderTier === "text") { this.tier0?.stop?.(); return; }
     this.currentTheme = displayTheme(state);
@@ -298,7 +299,7 @@ export class MapEngineManager {
     if (styleMode === "sentinel2") return `无云卫星地球${demTag}`;
     if (styleMode === "classic") return `经典政区地球${demTag}`;
     if (styleMode === "night") return `实景夜景地球${demTag}`;
-    if (styleMode === "vector3d") return `3D 矢量建筑${demTag}`;
+    if (styleMode === "vector3d") return (this.renderTier === "flat" || this._perfEnable3dBuildings === false || this._perfTuningValues?.enable_3d_buildings === false) ? `2D 矢量街区（省电模式）${demTag}` : `3D 矢量建筑${demTag}`;
     return "标准平面底图（点击切换卫星/手绘或配置代理开 3D）";
   }
 
@@ -373,7 +374,7 @@ export class MapEngineManager {
       budget.maxParallelImageRequests = resolveTileRequestConcurrency(budget, apiClient);
       this._gpuBudget = budget;
       configureMapLibreWorkerPool(window.maplibregl, { budget });
-      const effectiveStyle = isFlat ? sanitizeStyleForFlatTier(styleObj) : styleObj;
+      const effectiveStyle = prepareStyleWithPerfTuning(styleObj, this, sanitizeStyleForFlatTier);
       beginBasemap(this, styleObj);
       this._lastStyleObj = styleObj; this._everStyleLoaded = false;
       try { window.maplibregl?.setMaxParallelImageRequests?.(budget.maxParallelImageRequests); } catch (_) {}
@@ -391,7 +392,7 @@ export class MapEngineManager {
       };
       if (isFlat) applyFlatTierMapOptions(mapOpts);
       const map = new window.maplibregl.Map(mapOpts);
-      attachMapAttribution(map);
+      registerMissingStyleImageHandler(map); attachMapAttribution(map);
       this._webglLostCleanup?.();
       this._webglLostCleanup = attachWebglContextLostGuard(map, {
         getDetail: () => ({ activeTier: this.activeTier, renderTier: this.renderTier, layerMode: this.currentLayerMode }),
@@ -552,7 +553,7 @@ export class MapEngineManager {
     try { this.mlMap.setTerrain?.(null); } catch (_) {}
     this._terrainMemo = { key: "off" }; this.mlReady = false; this._streamTotal = 0; this._streamLoaded = 0;
     this.geHud?.updateStreamProgress?.(100, { overseas: isOverseasBasemapActive(this._basemapCtx()) });
-    this.mlMap.setStyle(this.renderTier === "flat" ? sanitizeStyleForFlatTier(styleObj) : styleObj, { diff: false });
+    this.mlMap.setStyle(prepareStyleWithPerfTuning(styleObj, this, sanitizeStyleForFlatTier), { diff: false });
   }
 
   _handleMapLibreError(ev) { handleMapTileError(this, ev); }

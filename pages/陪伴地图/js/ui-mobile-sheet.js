@@ -42,7 +42,13 @@ export function renderMobileSheetDom(ui, state) {
   setText("sheet-place-title", place);
   setText("sheet-place-detail", placeDetail);
   setText("sheet-weather-line", weather);
-  setText("sheet-weather-detail", weather);
+  const weatherDetailEl = document.getElementById("sheet-weather-detail");
+  if (weatherDetailEl) {
+    weatherDetailEl.textContent = weather;
+    const isLargeType = Boolean(document.getElementById("mobile-sheet")?.classList?.contains?.("is-large-type"));
+    const headerWeather = document.getElementById("sheet-weather-line")?.textContent?.trim() || "";
+    weatherDetailEl.hidden = !weather || (!isLargeType && weather === headerWeather);
+  }
   const detailsEl = document.getElementById("sheet-details");
   if (detailsEl) {
     detailsEl.dataset.transitRoute = inTransit && placeDetail !== place ? "1" : "0";
@@ -68,7 +74,28 @@ export function renderMobileSheetDom(ui, state) {
     if (showStrip) {
       const loc = liveCtx.location || {};
       const roleName = snap.role_name || state.world?.role_name || "她";
-      setText("mobile-user-precision-badge", loc.precision_label || "手机已连接");
+      const ageMin = Number(loc.age_minutes);
+      const ageSec = Number(loc.age_seconds);
+      const freshness = String(loc.freshness || "").trim().toLowerCase();
+      const isLiveSync = Boolean(
+        loc.available && loc.stale !== true && (
+          freshness === "live" || freshness === "fresh" ||
+          (Number.isFinite(ageMin) && ageMin <= 3) ||
+          (Number.isFinite(ageSec) && ageSec <= 180) ||
+          (!freshness && !Number.isFinite(ageMin) && !Number.isFinite(ageSec))
+        )
+      );
+      const badgeEl = document.getElementById("mobile-user-precision-badge");
+      if (badgeEl) {
+        badgeEl.classList.toggle("is-live-sync", isLiveSync);
+        badgeEl.textContent = isLiveSync
+          ? (Number.isFinite(ageMin) && ageMin >= 1
+              ? `实时定位 · ${Math.round(ageMin)}分钟前`
+              : Number.isFinite(ageSec) && ageSec >= 60
+              ? `实时定位 · ${Math.round(ageSec / 60)}分钟前`
+              : "实时定位 · 刚刚同步")
+          : (loc.precision_label || "手机已连接");
+      }
       const placeText = loc.available
         ? `📱 ${loc.display_label || loc.city || "实时定位中"}${Number.isFinite(loc.accuracy_m) && loc.accuracy_m > 0 ? ` · ±${Math.round(loc.accuracy_m)}m` : ""}`
         : "📱 手机状态已同步";

@@ -265,6 +265,6 @@ export function attachV241CinemaControllers(app) {
       app.tour?.maybeAutoStart?.(store.state.ui_prefs);
     }
     // 6. 静默拉取并热应用服务端保存的性能调优档位与实时 FPS 浮窗状态
-    app.perfTuner?.hydrateOnBoot?.();
+    app.perfTuner?.hydrateOnBoot?.(bootstrapData);
   };
 }

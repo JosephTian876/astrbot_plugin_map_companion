@@ -593,6 +593,27 @@ export class TravelAlbumController {
       return;
     }
 
+    const buildAlbumStampSvg = (placeLbl, cityLbl = "", dateLbl = "") => {
+      const pTxt = esc(String(placeLbl || "旅途记忆").slice(0, 14));
+      const cTxt = esc(String(cityLbl || "旅途").slice(0, 6));
+      const dTxt = esc(String(dateLbl || "POSTMARK").slice(0, 10));
+      return `<div class="mc-album-thumb-fallback is-illustrated" role="img" aria-label="${pTxt}">
+        <svg class="mc-album-thumb-fallback-svg" viewBox="0 0 320 200" aria-hidden="true">
+          <rect width="320" height="200" fill="var(--mc-indoor-bg)" />
+          <path d="M 0 148 Q 92 124 176 142 T 320 130 L 320 200 L 0 200 Z" fill="var(--mc-map-land)" opacity="0.62" />
+          <path d="M 48 130 Q 160 44 268 112" fill="none" stroke="var(--mc-map-arc)" stroke-width="2.4" stroke-dasharray="6 5" stroke-linecap="round" />
+          <circle cx="48" cy="130" r="5" fill="var(--mc-surface)" stroke="var(--mc-map-distance)" stroke-width="2.4" />
+          <circle cx="268" cy="112" r="6" fill="var(--mc-accent)" stroke="var(--mc-surface)" stroke-width="2.4" />
+          <g transform="translate(254 52) rotate(-11)">
+            <circle r="28" fill="var(--mc-veil)" stroke="var(--mc-risk)" stroke-width="1.8" />
+            <circle r="22" fill="none" stroke="var(--mc-accent)" stroke-width="1" stroke-dasharray="3 2.5" />
+            <text y="-2" text-anchor="middle" fill="var(--mc-risk)" font-size="9" font-weight="700" font-family="var(--mc-font-serif)">${cTxt}</text>
+            <text y="12" text-anchor="middle" fill="var(--mc-accent-ink)" font-size="7.5" font-family="var(--mc-font-mono)">${dTxt}</text>
+          </g>
+          <text x="24" y="176" fill="var(--mc-text-strong)" font-size="13" font-weight="600" font-family="var(--mc-font-serif)">${pTxt}</text>
+        </svg>
+      </div>`;
+    };
     const groups = groupAlbumEntriesByCityDate(filtered);
     body.innerHTML = milestoneHtml + groups
       .map(
@@ -620,7 +641,7 @@ export class TravelAlbumController {
                       ${
                         imgSrc
                           ? `<img src="${esc(imgSrc)}" alt="${esc(hInfo.headline || "旅途画作")}" loading="lazy" decoding="async" />`
-                          : `<div class="mc-album-thumb-fallback">${esc(hInfo.placeLabel || "旅途记忆")}</div>`
+                          : buildAlbumStampSvg(hInfo.placeLabel || hInfo.headline || "旅途记忆", g.city, g.date)
                       }
                       <span class="mc-album-stamp-pill">${esc(timeShort || g.date)}</span>
                     </div>
@@ -651,10 +672,10 @@ export class TravelAlbumController {
 
     body.querySelectorAll(".mc-album-thumb img").forEach((img) => {
       img.addEventListener("error", () => {
-        const fb = document.createElement("div");
-        fb.className = "mc-album-thumb-fallback";
-        fb.textContent = img.alt || "旅途记忆";
-        img.replaceWith(fb);
+        const wrap = document.createElement("div");
+        wrap.innerHTML = buildAlbumStampSvg(img.alt || "旅途记忆", "", "");
+        const fb = wrap.firstElementChild;
+        if (fb) img.replaceWith(fb);
       }, { once: true });
     });
 

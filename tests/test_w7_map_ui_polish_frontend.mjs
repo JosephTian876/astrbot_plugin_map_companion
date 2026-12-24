@@ -161,6 +161,6 @@ test("Mobile #467 (M1–M10): quick-chips, full->peek snap, spatial pill, distin
   // M10 [P2]: Pre-rendered avatar mini (0 CLS), gated boot veil, top safe-area mobile toast, non-clipping album sub
   assert.ok(indexHtml.includes('<span id="sheet-role-avatar-mini" class="mc-sheet-mini-avatar"'));
   assert.ok(basemapJs.includes("scheduleBootVeilDismiss"));
-  assert.match(mobileCss, /:root\.mc-mobile-ui\s+\.mc-toast-stack[^}]*top:\s*calc\(var\(--mc-m-topbar-h,\s*52px\)\s*\+\s*8px/s);
+  assert.match(mobileCss, /:root\.mc-mobile-ui\s+\.mc-toast-stack[^}]*top:\s*calc\(var\(--mc-m-topbar-h,\s*52px\)\s*\+\s*66px/s);
   assert.match(v24Css, /\.mc-album-milestone-sub\s*\{[^}]*white-space:\s*normal;/s);
 });

@@ -502,14 +502,24 @@ export function openPhotoLightbox(worldLayer, { src, title = "", attribution = "
   if (pageUrl) { aEl.href = pageUrl; aEl.target = "_blank"; aEl.rel = "noopener noreferrer"; }
   meta.append(tEl, aEl);
 
+  const dismissOverlay = () => {
+    const reduced = typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    if (!reduced && typeof setTimeout === "function" && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      overlay.inert = true;
+      overlay.classList?.add?.("is-closing");
+      setTimeout(() => overlay.remove(), 185);
+    } else {
+      overlay.remove();
+    }
+  };
   const closeBtn = document.createElement("button");
   closeBtn.type = "button"; closeBtn.className = "mc-ge-modal-close"; closeBtn.textContent = "✕";
-  closeBtn.addEventListener("click", () => overlay.remove());
+  closeBtn.addEventListener("click", dismissOverlay);
   bar.append(meta, closeBtn);
 
   card.append(frame, bar);
   overlay.appendChild(card);
-  overlay.addEventListener("click", (ev) => { if (ev.target === overlay) overlay.remove(); });
+  overlay.addEventListener("click", (ev) => { if (ev.target === overlay) dismissOverlay(); });
   worldLayer.appendChild(overlay);
   return overlay;
 }
@@ -523,7 +533,7 @@ export function openStreetViewModal(
   { lat, lng, placeName = "", placeId = "", city = "", apiClient = null, onToast = null, onOpenQuickChat = null } = {}
 ) {
   if (!worldLayer || typeof document === "undefined") return null;
-  closeCurrentStreetView?.();
+  closeCurrentStreetView?.({ immediate: true });
   const returnFocus = document.activeElement;
   let imageSequence = 0;
 
@@ -593,7 +603,7 @@ export function openStreetViewModal(
   const closeBtn = document.createElement("button");
   closeBtn.type = "button"; closeBtn.className = "mc-ge-modal-close"; closeBtn.textContent = "✕";
   closeBtn.setAttribute("aria-label", "关闭街景窗口");
-  const close = () => {
+  const close = ({ immediate = false } = {}) => {
     if (destroyed) return;
     destroyed = true;
     closeCurrentStreetView = null;
@@ -602,7 +612,15 @@ export function openStreetViewModal(
     closeQuickChat(qcSlot);
     cleanupViewer();
     window.removeEventListener("keydown", onEsc);
-    overlay.remove();
+    const reduced = typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    const canAnimate = !immediate && !reduced && typeof setTimeout === "function" && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function";
+    if (canAnimate) {
+      overlay.inert = true;
+      overlay.classList?.add?.("is-closing");
+      setTimeout(() => { overlay.remove(); }, 185);
+    } else {
+      overlay.remove();
+    }
     if (returnFocus?.isConnected) returnFocus.focus?.({ preventScroll: true });
   };
   closeCurrentStreetView = close;
