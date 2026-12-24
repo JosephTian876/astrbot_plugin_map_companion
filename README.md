@@ -10,10 +10,10 @@
 面向 AstrBot 官方插件市场打造的 **100% 角色中立、跨平台通用空间陪伴插件（`v1.3.0` 正式版）**——内置 **3 档渐进式渲染**（3D 地球与五态天光建筑 / 轻量 2D 平面 / 零负载纯文字陪伴）、**极速冷启动分包（`~58 KB gz`，冷启动仅 6 个请求）**、**Apple 地图风格移动端交互与真实双指捏合缩放**、**绘本建筑风 2D 温馨室内平面图**、**「推窗见TA」轻陪伴闭环与 3–5 天连载微剧情弧**、**有声拍立得明信片墙与 3D 翻面时光明信片**、**多模态视觉审图门控**、**7 套零成本通用世界模板**、**6 套纸感与深色主题**、**3 个高内聚域对话工具（较旧 16 工具直降 ~78% Token）**，以及 **开箱兼容原版陪伴插件的 Tier-0 只读快照桥接 + CEP v2 纯选装零侵入热插拔联动**。
 
 <p align="center">
-  <img src="docs/screenshots/hero-desktop-3d-sunlit.webp" alt="陪伴地图桌面端暖阳 3D 城市建筑与双核心暖卡侧栏" width="100%" />
+  <img src="docs/screenshots/hero-desktop-3d-sunlit.webp" alt="陪伴地图桌面端暖阳 3D 维也纳城市建筑与冬马和纱双核心暖卡侧栏" width="100%" />
 </p>
 <p align="center">
-  <sub>桌面端 <b>晨光纸页（Dawn）</b>：暖阳 3D 城市建筑、双城天光共鸣、推窗见TA微互动、同行步数迷雾与连载微剧情弧（演示数据完全虚构）</sub>
+  <sub>桌面端 <b>晨光纸页（Dawn）</b>：暖阳 3D 城市建筑、双城天光共鸣、推窗见TA微互动、同行步数迷雾与连载微剧情弧（图示为「冬马和纱 × 有所思」维也纳巡演虚构演示与原创矢量插画，插件本身 100% 角色中立）</sub>
 </p>
 
 ---
@@ -22,13 +22,13 @@
 
 | 🌙 午夜蓝图 · 深色 3D 城市建筑 | 📮 有声拍立得明信片墙 · 3D 翻面时光手账 |
 | :---: | :---: |
-| ![午夜蓝图深色 3D 城市建筑](docs/screenshots/desktop-night-3d.webp) | ![有声拍立得明信片墙与复古邮戳手账](docs/screenshots/desktop-postcard-wall.webp) |
+| ![午夜蓝图深色 3D 维也纳夜景建筑与巡演散场状态](docs/screenshots/desktop-night-3d.webp) | ![有声拍立得明信片墙与维也纳巡演复古邮戳手账](docs/screenshots/desktop-postcard-wall.webp) |
 | 深色主题专属 `OpenFreeMap Dark` 午夜蓝图、高可读街道标注与柔化夜景氛围 | 照片钉、旅途手账与语音便签统一编排，支持 3D 纸感翻面与复古邮戳导出 |
 
-| 🏠 绘本建筑风 2D 室内空间 · 多楼层共创 | 📱 移动端 Apple 地图风格 · 明暗双主题 |
+| 🏠 绘本建筑风 2D 室内空间 · 排练琴房共创 | 📱 移动端 Apple 地图风格 · 明暗双主题 |
 | :---: | :---: |
-| ![绘本建筑风 2D 室内空间平面图](docs/screenshots/desktop-indoor-moment.webp) | ![移动端 Apple 地图风格明暗双主题](docs/screenshots/mobile-dual-theme.webp) |
-| 41 件矢量家具 5 层 Z-Order 排序、窗光雨雪联动与非破坏式室内共创 | 单行模式胶囊、右侧 4 键极简悬浮轨、真实双指捏合缩放与三档手势底抽屉 |
+| ![绘本建筑风 2D 维也纳排练寓所室内平面图与微互动栏](docs/screenshots/desktop-indoor-moment.webp) | ![移动端 Apple 地图风格明暗双主题实机展示](docs/screenshots/mobile-dual-theme.webp) |
+| 41 件矢量家具 5 层 Z-Order 排序、三角钢琴与窗光联动、侧栏直连微互动与非破坏式室内共创 | 单行模式胶囊、右侧 4 键极简悬浮轨、真实双指捏合缩放与三档手势底抽屉 |
 
 ---
 
