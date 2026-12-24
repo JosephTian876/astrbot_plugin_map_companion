@@ -23,9 +23,9 @@ function esc(str) {
 }
 
 const DEFAULT_MICRO_INTERACTIONS = Object.freeze([
-  { action: "warm_drink", icon: "☕", label: "递一杯热饮", short_label: "递热饮" },
-  { action: "gentle_nudge", icon: "✨", label: "轻轻碰她一下", short_label: "轻轻碰TA" },
-  { action: "send_moment", icon: "📮", label: "寄一张此刻", short_label: "寄此刻" },
+  { action: "warm_drink", icon: "☕", label: "递一杯热饮", short_label: "递热饮", micro_label: "热饮" },
+  { action: "gentle_nudge", icon: "✨", label: "轻轻碰她一下", short_label: "轻轻碰TA", micro_label: "轻碰" },
+  { action: "send_moment", icon: "📮", label: "寄一张此刻", short_label: "寄此刻", micro_label: "寄此刻" },
 ]);
 
 function formatShortTime(isoStr) {
@@ -168,9 +168,12 @@ export class LivingWindowController {
         <div class="mc-win-actions" role="group" aria-label="氛围小窗微互动">
           ${DEFAULT_MICRO_INTERACTIONS.map((item) => {
             const busy = this._busyAction === item.action;
+            const labelHtml = isSceneBar
+              ? `<span class="mc-win-lbl-full">${esc(item.label)}</span><span class="mc-win-lbl-short">${esc(item.micro_label || item.short_label)}</span>`
+              : esc(item.short_label);
             return `<button type="button" class="mc-win-pill${busy ? " is-sending" : ""}" data-win-action="${esc(item.action)}" ${busy ? "disabled" : ""} title="${esc(item.label)}（写入私聊余韵，稍后聊天时TA会自然提起）">
               <span class="mc-win-pill-ico" aria-hidden="true">${esc(item.icon)}</span>
-              <span class="mc-win-pill-label">${esc(isSceneBar ? item.label : item.short_label)}</span>
+              <span class="mc-win-pill-label">${labelHtml}</span>
             </button>`;
           }).join("")}
         </div>
@@ -300,12 +303,31 @@ export class LivingWindowController {
     }
 
     const scenePill = document.getElementById("scene-story-arc-pill");
+    const sceneRibbonBar = document.getElementById("scene-arc-ribbon-bar");
     if (scenePill) {
       if (!arc) {
         scenePill.hidden = true;
+        if (sceneRibbonBar) sceneRibbonBar.hidden = true;
       } else {
+        const cur = arc.current_chapter || {};
+        const total = Number(arc.chapter_count || (arc.chapters || []).length || 1);
+        const curNum = Number(arc.current_chapter_index || 0) + 1;
+        const badge = arc.badge_label || `第 ${curNum}/${total} 幕`;
+        const beat = String(arc.display_beat || cur.beat_summary || "").trim();
         scenePill.hidden = false;
-        scenePill.textContent = `📖 ${arc.title} · ${arc.badge_label || ""}`;
+        if (sceneRibbonBar) sceneRibbonBar.hidden = false;
+        scenePill.textContent = `📖 ${arc.title} · ${badge}`;
+        scenePill.title = beat ? `${arc.title}（${badge}）· ${beat}` : `${arc.title} · ${badge}`;
+        scenePill._mcArcDetail = { title: arc.title, badge, chapter: cur.title || "", beat };
+        if (!scenePill._mcArcBound) {
+          scenePill._mcArcBound = true;
+          scenePill.addEventListener("click", () => {
+            const info = scenePill._mcArcDetail;
+            if (!info) return;
+            const summary = [info.chapter, info.beat].filter(Boolean).join(" · ");
+            this.app?.ui?.toast?.(`📖 ${info.title}（${info.badge}）${summary ? `：${summary}` : ""}`, "info", 4800);
+          });
+        }
       }
     }
   }

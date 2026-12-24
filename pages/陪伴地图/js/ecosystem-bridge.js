@@ -173,7 +173,9 @@ export function renderLastDreamCard(hostEl, state = {}, { activeSpace = null, co
   if (!hostEl || typeof document === "undefined") return null;
   let card = hostEl.querySelector?.("#indoor-last-dream-card") || document.getElementById("indoor-last-dream-card");
   const dream = extractLastDream(state);
-  if (!shouldShowLastDreamCard(state, { activeSpace }) || !dream) {
+  const indoorRoot = hostEl.querySelector?.("#indoor-renderer-root");
+  const hasRenderedFloorplan = !indoorRoot || Boolean(indoorRoot.querySelector?.(".mc-indoor-stage-card, svg"));
+  if (!hasRenderedFloorplan || !shouldShowLastDreamCard(state, { activeSpace }) || !dream) {
     if (card) card.hidden = true;
     return card || null;
   }
@@ -495,7 +497,13 @@ export class EcosystemBridgeController {
     }
     const stageBody = document.getElementById("indoor-stage-body");
     if (stageBody) {
-      const dreamCard = renderLastDreamCard(stageBody, state, { activeSpace: this.store?.getActiveIndoorSpace?.() || null, collapsed: this._dreamCollapsed, onToggle: () => { this._dreamCollapsed = !this._dreamCollapsed; this.syncState(this.store?.state); } });
+      const indoorRoot = document.getElementById("indoor-renderer-root");
+      const hasFloorplan = Boolean(indoorRoot && indoorRoot.querySelector?.(".mc-indoor-stage-card, svg"));
+      const dreamCard = renderLastDreamCard(stageBody, state, {
+        activeSpace: hasFloorplan ? (this.store?.getActiveIndoorSpace?.() || null) : null,
+        collapsed: this._dreamCollapsed,
+        onToggle: () => { this._dreamCollapsed = !this._dreamCollapsed; this.syncState(this.store?.state); },
+      });
       if (dreamCard && !dreamCard.hidden) (this._dreamLayout ||= createDreamCardLayoutManager({ win: this.win })).observe(stageBody);
     }
     this._enhancePlacePopover(state);

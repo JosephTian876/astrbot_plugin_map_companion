@@ -197,6 +197,7 @@ export class TopbarController {
     const scenePendingHydration = Boolean(
       state.activeView === "scene" &&
       viewMap.scene &&
+      !viewMap.scene.querySelector?.("[data-chunk-retry]") &&
       (viewMap.scene.hasAttribute?.("data-lazy-view") || !viewMap.scene.children?.length)
     );
     if (!scenePendingHydration) {

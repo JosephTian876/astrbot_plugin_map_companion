@@ -452,12 +452,26 @@ function renderOverflowSheet(ctx, titleEl, bodyEl) {
   });
 }
 
+function formatSceneAutoArtNote(state) {
+  if (!state || String(state.scope || "").toLowerCase() === "group") return "";
+  const autoSt = state.scene_auto_art_status;
+  if (!autoSt) return "";
+  if (!autoSt.enabled) return "自动绘景：未开启（可在设置按需启用）";
+  const rawTime = String(autoSt.last_triggered_at || "").trim();
+  const m = rawTime.match(/(\d{2}-\d{2})[T ](\d{2}:\d{2})/);
+  const shortTime = !rawTime ? "暂无记录" : m ? `${m[1]} ${m[2]}` : rawTime.slice(0, 16).replace("T", " ");
+  return `上次绘景：${shortTime} · ${autoSt.last_skip_reason_zh || autoSt.status_label || "已就绪"}（今日 ${autoSt.daily_count || 0}/${autoSt.daily_limit || 8}）`;
+}
+
 function renderSceneSheet(ctx, titleEl, bodyEl) {
   titleEl.innerHTML = `${mcIcon("image")}<span>场景舞台选项</span>`;
   const stage = document.getElementById("scene-stage");
   const hasArt = Boolean(stage?.classList.contains("has-scene-art"));
   const fitMode = stage?.dataset?.artFit || "contain";
   const hasIndoor = !document.getElementById("btn-scene-indoor")?.hidden;
+  const syncBtn = document.getElementById("btn-scene-sync-qq");
+  const canSyncChat = Boolean(syncBtn && !syncBtn.hidden);
+  const autoArtNote = formatSceneAutoArtNote(ctx.getState?.() || store.state || {});
 
   bodyEl.innerHTML = `
     ${
@@ -473,11 +487,13 @@ function renderSceneSheet(ctx, titleEl, bodyEl) {
       <button type="button" class="mc-m-action-item" data-m-scene="custom-art"><span class="mc-m-action-item-left">${mcIcon("palette")}<span>定制重绘</span></span><span class="mc-m-action-item-sub">需求 / 编图微调</span></button>
       ${hasArt ? `<button type="button" class="mc-m-action-item" data-m-scene="pure"><span class="mc-m-action-item-left">${mcIcon("eye")}<span>纯净赏图</span></span><span class="mc-m-action-item-sub">隐藏悬浮层</span></button>` : ""}
       ${hasArt && fitMode === "cover" ? `<button type="button" class="mc-m-action-item" data-m-scene="crop"><span class="mc-m-action-item-left">${mcIcon("target")}<span>调整构图焦点</span></span><span class="mc-m-action-item-sub">拖动微调</span></button>` : ""}
+      ${canSyncChat ? `<button type="button" class="mc-m-action-item" data-m-scene="sync-qq"><span class="mc-m-action-item-left">${mcIcon("mail")}<span>更新私聊场景</span></span><span class="mc-m-action-item-sub">仅同步上下文</span></button>` : ""}
       <button type="button" class="mc-m-action-item" data-m-scene="mood"><span class="mc-m-action-item-left">${mcIcon("sliders")}<span>切换神态预览</span></span><span class="mc-m-action-item-sub">情绪联动</span></button>
       ${hasIndoor ? `<button type="button" class="mc-m-action-item" data-m-scene="indoor"><span class="mc-m-action-item-left">${mcIcon("home")}<span>进屋平面图</span></span><span class="mc-m-action-item-sub">查看居所</span></button>` : ""}
       <button type="button" class="mc-m-action-item" data-m-scene="album"><span class="mc-m-action-item-left">${mcIcon("mail")}<span>旅途手账画册</span></span><span class="mc-m-action-item-sub">导出明信片</span></button>
       <button type="button" class="mc-m-action-item" data-m-scene="drawer"><span class="mc-m-action-item-left">${mcIcon("book")}<span>场景记录与记忆</span></span><span class="mc-m-action-item-sub">日志 / 照片</span></button>
     </div>
+    ${autoArtNote ? `<div class="mc-m-scene-auto-art-note" role="status">🎨 ${esc(autoArtNote)}</div>` : ""}
   `;
 
   bodyEl.querySelectorAll("[data-m-scene]").forEach((btn) => {
@@ -498,6 +514,7 @@ function renderSceneSheet(ctx, titleEl, bodyEl) {
         "fit-cover": "btn-scene-fit-cover",
         pure: "btn-scene-pure-art",
         crop: "btn-scene-crop-adjust",
+        "sync-qq": "btn-scene-sync-qq",
         mood: "btn-scene-mood-cycle",
         indoor: "btn-scene-indoor",
         album: "btn-scene-open-album",

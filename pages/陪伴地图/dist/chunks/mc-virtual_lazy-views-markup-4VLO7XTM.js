@@ -1,4 +1,4 @@
-import{a as s}from"./chunk-BI3NPO6N.js?v=1.3.0";var t={};s(t,{LAZY_VIEW_MARKUP:()=>a});var a=Object.freeze({custom:`            <div class="mc-custom-world-wrap" id="custom-world-root">
+import{a as s}from"./chunk-ZFZRJRHE.js?v=1.3.0";var t={};s(t,{LAZY_VIEW_MARKUP:()=>a});var a=Object.freeze({custom:`            <div class="mc-custom-world-wrap" id="custom-world-root">
               <div class="mc-vector-backdrop-bar" id="vector-backdrop-bar">
                 <div class="mc-backdrop-toolbar" role="toolbar" aria-label="\u624B\u7ED8\u5730\u56FE\u5E95\u56FE\u6A21\u5F0F">
                   <button type="button" class="mc-btn mc-btn-sm mc-btn-primary mc-vector-back-btn" id="btn-vector-back-3d" title="\u8FD4\u56DE 3D \u7ACB\u4F53\u5730\u7403\u4E0E\u57CE\u5E02\u5730\u56FE">\u2190 \u8FD4\u56DE 3D \u5730\u56FE</button>
@@ -47,10 +47,6 @@ import{a as s}from"./chunk-BI3NPO6N.js?v=1.3.0";var t={};s(t,{LAZY_VIEW_MARKUP:(
                 <div class="mc-scene-place-meta" id="scene-place-meta">
                   <span>\u540C\u6B65\u4E2D\u2026</span>
                 </div>
-                <div class="mc-scene-living-meta" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;">
-                  <span class="mc-scene-arc-pill" id="scene-story-arc-pill" hidden></span>
-                  <span class="mc-scene-auto-art-pill" id="scene-auto-art-status-pill" hidden></span>
-                </div>
               </div>
               <div class="mc-scene-top-tools">
                 <div class="mc-scene-fit-seg" id="scene-art-fit-group" role="group" aria-label="\u753B\u5E45\u663E\u793A\u6A21\u5F0F" hidden>
@@ -65,7 +61,7 @@ import{a as s}from"./chunk-BI3NPO6N.js?v=1.3.0";var t={};s(t,{LAZY_VIEW_MARKUP:(
                 </button>
                 <div class="mc-scene-art-split" id="scene-art-split-pill">
                   <button type="button" class="mc-scene-glass-btn mc-scene-art-cta mc-scene-art-split-main" id="btn-scene-generate-art" title="\u4E00\u952E\u7ED8\u5236\u6216\u91CD\u65B0\u7ED8\u5236\u6B64\u523B\u573A\u666F\u63D2\u753B\uFF08\u5207\u6362\u63D2\u4EF6\u4E0D\u4E2D\u65AD\uFF09">
-                    \u2728 \u751F\u6210\u6B64\u523B\u573A\u666F\u56FE
+                    \u2728 <span class="mc-art-label-full">\u751F\u6210\u6B64\u523B\u573A\u666F\u56FE</span><span class="mc-art-label-short">\u7ED8\u666F</span>
                   </button>
                   <span class="mc-scene-art-split-divider" aria-hidden="true"></span>
                   <button
@@ -98,6 +94,10 @@ import{a as s}from"./chunk-BI3NPO6N.js?v=1.3.0";var t={};s(t,{LAZY_VIEW_MARKUP:(
               </div>
             </div>
 
+            <div class="mc-scene-arc-ribbon-bar" id="scene-arc-ribbon-bar" hidden>
+              <button type="button" class="mc-scene-arc-pill mc-scene-arc-ribbon" id="scene-story-arc-pill" hidden></button>
+            </div>
+
             <!-- \u5B9A\u5236\u91CD\u7ED8\u4E0E\u7F16\u56FE\u5FAE\u8C03\u60AC\u6D6E\u9762\u677F\uFF08\u684C\u9762\u951A\u5B9A\u73BB\u7483 Popover / \u79FB\u52A8\u5E95\u90E8\u62BD\u5C49 Drawer\uFF09 -->
             <div class="mc-custom-art-backdrop" id="scene-custom-art-backdrop" hidden></div>
             <section
@@ -118,6 +118,7 @@ import{a as s}from"./chunk-BI3NPO6N.js?v=1.3.0";var t={};s(t,{LAZY_VIEW_MARKUP:(
 
               <div class="mc-custom-art-body">
                 <div class="mc-custom-art-warning" id="scene-custom-art-warning-banner" role="alert" hidden></div>
+                <div class="mc-scene-auto-art-pill" id="scene-auto-art-status-pill" hidden></div>
 
                 <!-- 2 \u6863\u63D0\u793A\u8BCD\u7B56\u7565\u6A21\u5F0F -->
                 <div class="mc-custom-art-group">

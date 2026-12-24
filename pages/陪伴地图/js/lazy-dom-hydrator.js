@@ -41,7 +41,9 @@ function _bindModalDomOnce(modalId, app) {
     document.getElementById("btn-skill-open-workshop")?.addEventListener("click", () => {
       app?.ui?.closeModal?.("modal-skill-guide");
       store.set({ workshopOpen: true }, "skill_open_workshop");
-      app?.ensureWorldStudio?.().then(() => app?.worldStudioPage?.onStudioOpened?.());
+      app?.ensureWorldStudio?.()
+        .then(() => app?.worldStudioPage?.onStudioOpened?.())
+        .catch((err) => app?.handleLazyChunkError?.(err, "workshop"));
     });
     document.getElementById("btn-skill-open-models")?.addEventListener("click", () => {
       app?.ui?.closeModal?.("modal-skill-guide");
@@ -79,7 +81,7 @@ function _bindViewDomOnce(viewKey, app) {
       ["btn-scene-pure-exit", (g) => g.togglePureArt?.(false)],
     ]) {
       document.getElementById(id)?.addEventListener("click", () => {
-        if (!app?._lazyLoaded?.sceneGallery) app?.ensureSceneGallery?.().then(fn);
+        if (!app?._lazyLoaded?.sceneGallery) app?.ensureSceneGallery?.().then(fn).catch(() => {});
       });
     }
     app?.mobileUx?._mountSceneMobileControls?.();

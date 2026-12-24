@@ -195,6 +195,8 @@ def _static_gzip_cache_put(key: tuple[str, int, int], data: bytes) -> None:
         _, evicted = _STATIC_GZIP_CACHE.popitem(last=False)
         _STATIC_GZIP_CACHE_BYTES = max(0, _STATIC_GZIP_CACHE_BYTES - len(evicted))
 _IMMUTABLE_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
+_CONTENT_HASHED_CHUNK_RE = re.compile(r"^dist/chunks/[^/]+-[A-Za-z0-9_-]{8}\.(?:js|mjs|css)$")
+_BUILD_HASH_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]+-[0-9a-fA-F]{8}$")
 _COMPRESSIBLE_STATIC_EXTS: frozenset[str] = frozenset({".html", ".js", ".mjs", ".css", ".json", ".svg"})
 _VERSIONABLE_STATIC_EXTS: frozenset[str] = frozenset(
     {".js", ".mjs", ".css", ".json", ".svg", ".woff2", ".png", ".jpg", ".jpeg", ".webp", ".ico"}
@@ -498,6 +500,7 @@ def _mobile_bundle(state_data: dict[str, Any], *, lite: bool, include_bootstrap:
                 else None
             ),
             "recent_memories_pins": [],
+            "story_arc": state_data.get("story_arc"),
         }
     else:
         bundle = {
@@ -505,6 +508,7 @@ def _mobile_bundle(state_data: dict[str, Any], *, lite: bool, include_bootstrap:
             "weather": weather,
             "indoor_summary": indoor_summary,
             "recent_memories_pins": recent_memories_pins,
+            "story_arc": state_data.get("story_arc"),
         }
         if include_bootstrap:
             bundle["bootstrap"] = state_data
@@ -1757,8 +1761,12 @@ async def static_file(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     etag = static_etag(candidate)
     headers: dict[str, str] = {"ETag": etag}
     v_tag = str(req.q("v") or "").strip()
-    is_versioned = bool(v_tag and _IMMUTABLE_VERSION_RE.match(v_tag) and ext in _VERSIONABLE_STATIC_EXTS)
-    if is_versioned:
+    rel_posix = rel.replace("\\", "/")
+    is_hashed_chunk = bool(_CONTENT_HASHED_CHUNK_RE.match(rel_posix))
+    has_build_hash_tag = bool(
+        v_tag and _BUILD_HASH_VERSION_RE.match(v_tag) and ext in _VERSIONABLE_STATIC_EXTS
+    )
+    if is_hashed_chunk or has_build_hash_tag:
         headers["Cache-Control"] = "public, max-age=31536000, immutable"
     else:
         headers["Cache-Control"] = "no-cache" if ext in _NO_CACHE_EXTS else "public, max-age=86400"

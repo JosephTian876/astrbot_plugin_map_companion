@@ -11,6 +11,7 @@ import { apiClient, resolveAppRelativeUrl, resolveSafeAvatarSrc } from "./api-cl
 import { estimateGeodesicDestinationLite, formatJourneyProgress, formatRouteDurationZh, isPlaceUndiscovered, journeySignature, renderJourneyStatusAndQueue, stopSelection } from "./journey-planner.js";
 import { syncBrandIconDom, TopbarController } from "./topbar-controller.js";
 import { applySidebarDualTab, formatUnifiedTemp } from "./linkage-core.js";
+import { handleLazyChunkError } from "./lazy-chunk-recovery.js";
 
 function esc(str) { return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
 function quickPhotoSrc(pin) {
@@ -168,6 +169,9 @@ export class UiPanels {
         return app.ensureModalDom(modalId).then((mounted) => {
           if (mounted) return this.openModal(modalId);
           return null;
+        }).catch((err) => {
+          handleLazyChunkError(err, modalId || "modal", { app, store });
+          return null;
         });
       }
       return;
@@ -177,7 +181,7 @@ export class UiPanels {
       const target = store.target;
       app?.ensureSettingsMedia?.().then(() => {
         if (el.classList.contains("is-open") && store.target === target) app.beginSettingsEdit?.();
-      });
+      }).catch((err) => handleLazyChunkError(err, "modal-settings", { app, store }));
       app?.ensureModelSettings?.().catch?.(() => {});
       app?.ensureOfflinePacksUi?.().catch?.(() => {});
       if (store.target.scope !== "group") {
@@ -843,9 +847,9 @@ export class UiPanels {
 
   _renderSettingsValues(state, { forceForm = false } = {}) {
     if (typeof document === "undefined" || !document.getElementById("modal-settings")) return;
-    void import("./settings-form-renderer.js?v=1.3.0").then((m) =>
-      m.renderSettingsFormValues(this, this.state || state, { forceForm })
-    );
+    void import("./settings-form-renderer.js?v=1.3.0")
+      .then((m) => m.renderSettingsFormValues(this, this.state || state, { forceForm }))
+      .catch((err) => handleLazyChunkError(err, "modal-settings", { app: this._photoPinAppRef, store }));
   }
 
   // ==================== 照片钉灯箱 / 新增照片 / 封存记忆 / 360px 预览 ====================
@@ -855,7 +859,9 @@ export class UiPanels {
     void Promise.all([
       this._photoPinAppRef?.ensureModalDom?.("modal-photo-lightbox"),
       import("./photo-lightbox-actions.js?v=1.3.0"),
-    ]).then(([, m]) => m.renderPhotoLightboxModal(this, pin, { apiClient, store, quickPhotoSrc }));
+    ])
+      .then(([, m]) => m.renderPhotoLightboxModal(this, pin, { apiClient, store, quickPhotoSrc }))
+      .catch((err) => handleLazyChunkError(err, "modal-photo-lightbox", { app: this._photoPinAppRef, store }));
   }
 
   openAddPhotoModal(placeId) { return this._openPlaceForm("photo", placeId); }
@@ -871,7 +877,10 @@ export class UiPanels {
       ]);
       if (target === store.target) mod.openPlaceForm(this._photoPinAppRef, kind, placeId, target);
     } catch (error) {
-      this.toast(error.message || "表单暂时无法打开，请稍后重试。", "risk");
+      const res = handleLazyChunkError(error, "modal", { app: this._photoPinAppRef, store });
+      if (!res?.reloaded && !res?.isChunkError) {
+        this.toast(error.message || "表单暂时无法打开，请稍后重试。", "risk");
+      }
     }
   }
 
@@ -879,7 +888,9 @@ export class UiPanels {
     void Promise.all([
       this._photoPinAppRef?.ensureModalDom?.("modal-preview-gate"),
       import("./photo-lightbox-actions.js?v=1.3.0"),
-    ]).then(([, m]) => m.renderPreviewGateModal(this, { apiClient, store }));
+    ])
+      .then(([, m]) => m.renderPreviewGateModal(this, { apiClient, store }))
+      .catch((err) => handleLazyChunkError(err, "modal-preview-gate", { app: this._photoPinAppRef, store }));
   }
 
   _collectDestinations(state, currentPlaceId) {

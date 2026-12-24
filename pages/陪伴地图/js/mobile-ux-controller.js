@@ -695,13 +695,13 @@ export class MobileUxController {
     const svgBox = card.querySelector(".mc-indoor-svg-box");
     const svgEl = svgBox?.querySelector("#mc-indoor-svg") || svgBox?.querySelector("svg");
     if (svgBox && svgEl) {
-      this._applyIndoorTransform(svgEl);
       if (!svgBox.querySelector("#btn-m-indoor-fit")) {
         const fitBtn = document.createElement("button");
         fitBtn.type = "button";
         fitBtn.id = "btn-m-indoor-fit";
         fitBtn.className = "mc-m-indoor-fit-btn";
-        fitBtn.textContent = "⟲ 居中";
+        fitBtn.textContent = "↺ 居中";
+        fitBtn.hidden = true;
         fitBtn.addEventListener("pointerdown", (ev) => ev.stopPropagation());
         fitBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
@@ -711,6 +711,7 @@ export class MobileUxController {
         });
         svgBox.appendChild(fitBtn);
       }
+      this._applyIndoorTransform(svgEl);
       if (!svgBox.dataset.mobilePanZoomBound) {
         svgBox.dataset.mobilePanZoomBound = "1";
         this._bindIndoorPanZoom(svgBox, svgEl);
@@ -737,11 +738,16 @@ export class MobileUxController {
   _applyIndoorTransform(svgEl) {
     if (!svgEl) return;
     const { scale, x, y } = this._indoorTransform;
-    if (Math.abs(scale - 1) < 0.005 && Math.abs(x) < 0.5 && Math.abs(y) < 0.5) {
+    const isIdentity = Math.abs(scale - 1) < 0.005 && Math.abs(x) < 0.5 && Math.abs(y) < 0.5;
+    if (isIdentity) {
       svgEl.style.transform = "";
     } else {
       svgEl.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) scale(${scale.toFixed(3)})`;
     }
+    const fitBtn =
+      svgEl.closest?.(".mc-indoor-svg-box")?.querySelector?.("#btn-m-indoor-fit") ||
+      (typeof document !== "undefined" ? document.getElementById("btn-m-indoor-fit") : null);
+    if (fitBtn) fitBtn.hidden = isIdentity;
   }
 
   _bindIndoorPanZoom(svgBox, svgEl) {

@@ -12,6 +12,7 @@
  *   so Node unit tests import js/*.js directly with zero build step.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -353,11 +354,24 @@ const totalDistBytes =
   allChunks.reduce((s, o) => s + o.bytes, 0) +
   cssChunks.reduce((s, o) => s + o.bytes, 0);
 
+const bootBuf = fs.readFileSync(path.join(DIST_DIR, "boot.js"));
+const appCssBuf = fs.readFileSync(path.join(DIST_DIR, "app.css"));
+const bootHash8 = crypto
+  .createHash("sha256")
+  .update(bootBuf)
+  .update(appCssBuf)
+  .digest("hex")
+  .slice(0, 8);
+const ENTRY_VER = `${ASSET_VER}-${bootHash8}`;
+
 const manifest = {
   bundler: `esbuild@${esbuild.version}`,
   license: "MIT",
   format: "esm",
   splitting: true,
+  asset_version: ASSET_VER,
+  build_hash: bootHash8,
+  entry_version_tag: ENTRY_VER,
   boot_entry: "dist/boot.js",
   css_bundle: "dist/app.css",
   static_boot_js: staticBootList,
@@ -376,15 +390,23 @@ const manifest = {
 
 fs.writeFileSync(path.join(DIST_DIR, "bundle-manifest.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
 
-// Keep index.html modulepreload tags 1:1 aligned with dist/boot.js + static shared chunk(s)
+// Keep index.html dist/app.css, dist/boot.js, and modulepreload tags 1:1 aligned with content-hashed ?v=<ver>-<bootHash8>
 const indexPath = path.join(PAGE_DIR, "index.html");
 const indexHtml = fs.readFileSync(indexPath, "utf8");
 const preloadTags = manifest.static_boot_js
-  .map((rel) => `  <link rel="modulepreload" href="./${rel}?v=${ASSET_VER}" />`)
+  .map((rel) => `  <link rel="modulepreload" href="./${rel}?v=${ENTRY_VER}" />`)
   .join("\n");
-const updatedHtml = indexHtml.replace(
+let updatedHtml = indexHtml.replace(
   /(?:  <link rel="modulepreload" href="\.\/dist\/[^"]+" \/>\r?\n?)+/,
   preloadTags + "\n"
+);
+updatedHtml = updatedHtml.replace(
+  /(<link\s+rel="stylesheet"\s+href="\.\/dist\/app\.css)(?:\?v=[^"]*)?("\s*\/>)/,
+  `$1?v=${ENTRY_VER}$2`
+);
+updatedHtml = updatedHtml.replace(
+  /(<script\s+type="module"\s+src="\.\/dist\/boot\.js)(?:\?v=[^"]*)?("><\/script>)/,
+  `$1?v=${ENTRY_VER}$2`
 );
 if (updatedHtml !== indexHtml) {
   fs.writeFileSync(indexPath, updatedHtml, "utf8");

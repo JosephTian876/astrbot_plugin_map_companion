@@ -2202,7 +2202,8 @@
   justify-content: space-between;
   flex-wrap: nowrap;
   gap: 8px;
-  padding: calc(8px + env(safe-area-inset-top, 0px)) calc(10px + env(safe-area-inset-right, 0px)) 6px calc(10px + env(safe-area-inset-left, 0px));
+  min-height: 46px;
+  padding: calc(5px + env(safe-area-inset-top, 0px)) calc(10px + env(safe-area-inset-right, 0px)) 5px calc(10px + env(safe-area-inset-left, 0px));
 }
 
 :root.mc-mobile-ui #view-scene .mc-scene-place-pill,
@@ -2210,7 +2211,8 @@
   flex: 1 1 auto;
   min-width: 0;
   max-width: none;
-  padding: 6px 10px;
+  overflow: hidden;
+  padding: 3px 10px;
   border-radius: var(--mc-r-subcard);
   gap: 1px;
 }
@@ -2218,6 +2220,7 @@
 :root.mc-mobile-ui #view-scene .mc-scene-place-name,
 :root[data-embed="android"] #view-scene .mc-scene-place-name {
   font-size: 13.5px;
+  line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2227,9 +2230,24 @@
 :root[data-embed="android"] #view-scene .mc-scene-place-meta {
   display: block;
   font-size: 11px;
+  line-height: 1.25;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+:root.mc-mobile-ui #view-scene .mc-scene-arc-ribbon-bar,
+:root[data-embed="android"] #view-scene .mc-scene-arc-ribbon-bar {
+  padding: 0 calc(10px + env(safe-area-inset-right, 0px)) 1px calc(10px + env(safe-area-inset-left, 0px));
+}
+
+:root.mc-mobile-ui #view-scene .mc-scene-arc-ribbon,
+:root[data-embed="android"] #view-scene .mc-scene-arc-ribbon {
+  max-width: 100%;
+  height: 22px;
+  line-height: 20px;
+  font-size: 11px;
+  padding: 0 9px;
 }
 
 :root.mc-mobile-ui #view-scene .mc-scene-top-tools,
@@ -2242,6 +2260,16 @@
   flex-wrap: nowrap;
   overflow: visible;
   padding-bottom: 0;
+}
+
+:root.mc-mobile-ui #view-scene .mc-art-label-full,
+:root[data-embed="android"] #view-scene .mc-art-label-full {
+  display: none;
+}
+
+:root.mc-mobile-ui #view-scene .mc-art-label-short,
+:root[data-embed="android"] #view-scene .mc-art-label-short {
+  display: inline;
 }
 
 /* 收纳溢出的次级按钮到 ··· 场景菜单底抽屉，彻底消灭右缘裁切 */
@@ -2268,27 +2296,28 @@
   border-radius: var(--mc-r-md);
   flex-shrink: 0;
   display: inline-flex;
-  align-items: stretch;
+  align-items: center;
   overflow: hidden;
 }
 
 :root.mc-mobile-ui #btn-scene-generate-art,
 :root[data-embed="android"] #btn-scene-generate-art {
+  height: 36px;
   min-height: 36px;
-  padding: 6px 8px 6px 10px;
+  padding: 0 10px;
   font-size: 12px;
   border-radius: 0;
   white-space: nowrap;
-  max-width: 118px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  max-width: none;
+  flex-shrink: 0;
 }
 
 :root.mc-mobile-ui #btn-scene-custom-art-trigger,
 :root[data-embed="android"] #btn-scene-custom-art-trigger {
-  min-height: 44px;
-  width: 44px;
-  min-width: 44px;
+  height: 36px;
+  min-height: 36px;
+  width: 32px;
+  min-width: 32px;
   padding: 0;
   border-radius: 0;
   display: inline-flex;
@@ -2301,7 +2330,7 @@
   :root.mc-mobile-ui #view-scene .mc-scene-topbar,
   :root[data-embed="android"] #view-scene .mc-scene-topbar {
     gap: 6px;
-    padding: 8px 8px 6px;
+    padding: 6px 8px;
   }
 
   :root.mc-mobile-ui #view-scene .mc-scene-top-tools,
@@ -2311,33 +2340,52 @@
 
   :root.mc-mobile-ui #btn-scene-generate-art,
   :root[data-embed="android"] #btn-scene-generate-art {
-    max-width: 104px;
-    padding: 6px 6px 6px 8px;
+    padding: 0 8px;
     font-size: 11.5px;
   }
 
   :root.mc-mobile-ui #btn-scene-custom-art-trigger,
   :root[data-embed="android"] #btn-scene-custom-art-trigger {
-    width: 40px;
-    min-width: 40px;
+    width: 30px;
+    min-width: 30px;
   }
 }
 
 :root.mc-mobile-ui #btn-mobile-scene-more,
 :root[data-embed="android"] #btn-mobile-scene-more {
+  position: relative;
   display: inline-flex;
-  width: 44px;
-  height: 44px;
-  min-width: 44px;
-  min-height: 44px;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
   padding: 0;
   border-radius: var(--mc-r-md);
   align-items: center;
   justify-content: center;
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 700;
   letter-spacing: 1px;
   flex-shrink: 0;
+}
+
+:root.mc-mobile-ui #btn-mobile-scene-more::before,
+:root[data-embed="android"] #btn-mobile-scene-more::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+
+:root[data-embed="android"] #btn-embed-scene-menu {
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  margin-left: 0;
+  border-radius: var(--mc-r-md);
+  background: rgba(20, 25, 34, 0.62);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: var(--mc-hud-paper-ink);
 }
 
 /* v2.4.3 定制重绘与编图微调底抽屉（覆盖全移动视口与 ?embed=android，突破 .mc-stage-host 堆叠上下文） */
@@ -2416,7 +2464,7 @@
   min-height: 40px;
 }
 
-/* 中央插画 / 明信片弹性舞台（独立滚动缓冲，永远与底部叙事条互不重叠） */
+/* 中央插画 / 明信片弹性舞台（safe center 独立滚动缓冲，永远与顶栏/底部叙事条互不重叠且绝不硬裁切） */
 :root.mc-mobile-ui #view-scene .mc-scene-character-layer,
 :root[data-embed="android"] #view-scene .mc-scene-character-layer {
   flex: 1 1 auto;
@@ -2428,7 +2476,7 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   pointer-events: auto;
 }
 
@@ -2442,7 +2490,7 @@
 :root[data-embed="android"] #view-scene .mc-editorial-postcard {
   width: 100%;
   max-width: 380px;
-  margin: auto 0;
+  margin: 0;
   padding: 14px 16px;
   border-radius: var(--mc-r-xl);
   flex-shrink: 0;
@@ -2508,7 +2556,108 @@
   margin-top: 0;
 }
 
-/* 底部紧致可点击展开叙事条 */
+/* 短视口移动端 (<=700px 高，如 WebUI iframe / 390×580)：紧凑横向明信片，释放 >=60% 清晰舞台呼吸空间 */
+@media (max-height: 700px) {
+  :root.mc-mobile-ui #view-scene .mc-scene-character-layer,
+  :root[data-embed="android"] #view-scene .mc-scene-character-layer {
+    padding: 6px 10px;
+  }
+
+  :root.mc-mobile-ui #scene-stage:not(.has-scene-art) .mc-editorial-postcard,
+  :root[data-embed="android"] #scene-stage:not(.has-scene-art) .mc-editorial-postcard {
+    padding: 10px 12px;
+    border-radius: var(--mc-r-panel);
+  }
+
+  :root.mc-mobile-ui #scene-stage:not(.has-scene-art) .mc-postcard-frame,
+  :root[data-embed="android"] #scene-stage:not(.has-scene-art) .mc-postcard-frame {
+    flex-direction: row;
+    align-items: center;
+    text-align: left;
+    gap: 11px;
+  }
+
+  :root.mc-mobile-ui #scene-stage:not(.has-scene-art) .mc-postcard-portrait,
+  :root[data-embed="android"] #scene-stage:not(.has-scene-art) .mc-postcard-portrait {
+    width: 56px;
+    height: 68px;
+    padding: 3px 3px 6px;
+    transform: rotate(-1deg);
+  }
+
+  :root.mc-mobile-ui #scene-stage:not(.has-scene-art) .mc-postcard-avatar-mono,
+  :root[data-embed="android"] #scene-stage:not(.has-scene-art) .mc-postcard-avatar-mono {
+    font-size: 22px;
+  }
+
+  :root.mc-mobile-ui #scene-stage:not(.has-scene-art) .mc-postcard-meta,
+  :root[data-embed="android"] #scene-stage:not(.has-scene-art) .mc-postcard-meta {
+    align-items: flex-start;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  :root.mc-mobile-ui #scene-stage:not(.has-scene-art) .mc-postcard-stamp,
+  :root[data-embed="android"] #scene-stage:not(.has-scene-art) .mc-postcard-stamp {
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding: 1px 7px;
+    font-size: 10.5px;
+  }
+
+  :root.mc-mobile-ui #scene-stage:not(.has-scene-art) .mc-postcard-place,
+  :root[data-embed="android"] #scene-stage:not(.has-scene-art) .mc-postcard-place {
+    font-size: 14.5px;
+    line-height: 1.25;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  :root.mc-mobile-ui #scene-stage:not(.has-scene-art) .mc-postcard-quote,
+  :root[data-embed="android"] #scene-stage:not(.has-scene-art) .mc-postcard-quote {
+    display: none;
+  }
+
+  :root.mc-mobile-ui #scene-stage:not(.has-scene-art) .mc-postcard-cta-row,
+  :root[data-embed="android"] #scene-stage:not(.has-scene-art) .mc-postcard-cta-row {
+    justify-content: flex-start;
+    flex-wrap: nowrap;
+    gap: 6px;
+    margin-top: 2px;
+  }
+
+  :root.mc-mobile-ui #scene-stage:not(.has-scene-art) .mc-postcard-cta-full,
+  :root[data-embed="android"] #scene-stage:not(.has-scene-art) .mc-postcard-cta-full {
+    display: none;
+  }
+
+  :root.mc-mobile-ui #scene-stage:not(.has-scene-art) .mc-postcard-cta-short,
+  :root[data-embed="android"] #scene-stage:not(.has-scene-art) .mc-postcard-cta-short {
+    display: inline;
+  }
+
+  :root.mc-mobile-ui #scene-stage:not(.has-scene-art) #btn-postcard-generate-art,
+  :root.mc-mobile-ui #scene-stage:not(.has-scene-art) #btn-postcard-custom-art,
+  :root[data-embed="android"] #scene-stage:not(.has-scene-art) #btn-postcard-generate-art,
+  :root[data-embed="android"] #scene-stage:not(.has-scene-art) #btn-postcard-custom-art {
+    min-height: 32px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+
+  :root.mc-mobile-ui #view-scene .mc-vn-dialogue-dock,
+  :root[data-embed="android"] #view-scene .mc-vn-dialogue-dock {
+    padding-top: 2px;
+    padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* 底部紧致可点击展开叙事条 (<= 148px 折叠态：单行身份+内联陪伴胶囊 / 2 行文案+展开 / 紧凑 3 颗微互动胶囊) */
 :root.mc-mobile-ui #view-scene .mc-vn-dialogue-dock,
 :root[data-embed="android"] #view-scene .mc-vn-dialogue-dock {
   flex: 0 0 auto;
@@ -2520,21 +2669,23 @@
 :root.mc-mobile-ui #view-scene .mc-vn-card,
 :root[data-embed="android"] #view-scene .mc-vn-card {
   width: 100%;
-  padding: 9px 12px;
-  border-radius: var(--mc-r-xl);
-  gap: 6px;
+  padding: 8px 11px;
+  border-radius: var(--mc-r-panel);
+  gap: 5px;
 }
 
 :root.mc-mobile-ui #view-scene .mc-vn-card-head,
 :root[data-embed="android"] #view-scene .mc-vn-card-head {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 7px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   flex-wrap: nowrap;
 }
 
 :root.mc-mobile-ui #view-scene .mc-vn-speaker-group,
 :root[data-embed="android"] #view-scene .mc-vn-speaker-group {
+  flex: 1 1 auto;
   flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
@@ -2551,19 +2702,25 @@
 
 :root.mc-mobile-ui #view-scene .mc-vn-name-pill,
 :root[data-embed="android"] #view-scene .mc-vn-name-pill {
-  padding: 2px 9px;
+  padding: 2px 8px;
   font-size: 12px;
   flex-shrink: 0;
 }
 
 :root.mc-mobile-ui #view-scene .mc-vn-presence-tag,
 :root[data-embed="android"] #view-scene .mc-vn-presence-tag {
+  display: none;
   font-size: 11px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   flex: 1 1 auto;
   min-width: 0;
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-card.is-expanded .mc-vn-presence-tag,
+:root[data-embed="android"] #view-scene .mc-vn-card.is-expanded .mc-vn-presence-tag {
+  display: inline;
 }
 
 :root.mc-mobile-ui #view-scene .mc-chat-bind-badge,
@@ -2578,25 +2735,47 @@
 
 :root.mc-mobile-ui #view-scene .mc-vn-card-head .mc-action-row,
 :root[data-embed="android"] #view-scene .mc-vn-card-head .mc-action-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   margin-top: 0;
-  width: 100%;
+  width: auto;
+  flex-shrink: 0;
+}
+
+:root.mc-mobile-ui #view-scene #btn-scene-sync-qq,
+:root[data-embed="android"] #view-scene #btn-scene-sync-qq {
+  display: none;
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-card.is-expanded #btn-scene-sync-qq:not([hidden]),
+:root[data-embed="android"] #view-scene .mc-vn-card.is-expanded #btn-scene-sync-qq:not([hidden]) {
+  display: inline-flex;
 }
 
 :root.mc-mobile-ui #view-scene .mc-vn-card-head .mc-action-row .mc-btn,
 :root[data-embed="android"] #view-scene .mc-vn-card-head .mc-action-row .mc-btn {
-  min-height: 36px;
-  padding: 6px 8px;
-  font-size: 12.5px;
-  border-radius: var(--mc-r-md);
+  min-height: 30px;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  border-radius: var(--mc-r-pill);
+  white-space: nowrap;
+}
+
+:root.mc-mobile-ui #view-scene .mc-vn-reading,
+:root[data-embed="android"] #view-scene .mc-vn-reading {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
 }
 
 :root.mc-mobile-ui #view-scene .mc-vn-speech,
 :root[data-embed="android"] #view-scene .mc-vn-speech {
-  font-size: 13px;
-  line-height: 1.48;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.44;
   min-height: 0;
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -2605,12 +2784,62 @@
   cursor: pointer;
 }
 
+:root.mc-mobile-ui #view-scene #btn-vn-expand,
+:root[data-embed="android"] #view-scene #btn-vn-expand {
+  flex-shrink: 0;
+  min-height: 24px;
+  padding: 2px 7px;
+  font-size: 11px;
+  border-radius: var(--mc-r-pill);
+}
+
 :root.mc-mobile-ui #view-scene .mc-vn-card.is-expanded .mc-vn-speech,
 :root[data-embed="android"] #view-scene .mc-vn-card.is-expanded .mc-vn-speech {
   display: block;
   -webkit-line-clamp: unset;
   max-height: 26dvh;
   overflow-y: auto;
+}
+
+:root.mc-mobile-ui #scene-window-micro-bar,
+:root[data-embed="android"] #scene-window-micro-bar {
+  margin-top: 1px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+
+:root.mc-mobile-ui #scene-window-micro-bar .mc-win-head,
+:root[data-embed="android"] #scene-window-micro-bar .mc-win-head {
+  display: none;
+}
+
+:root.mc-mobile-ui #scene-window-micro-bar .mc-win-actions,
+:root[data-embed="android"] #scene-window-micro-bar .mc-win-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+:root.mc-mobile-ui #scene-window-micro-bar .mc-win-pill,
+:root[data-embed="android"] #scene-window-micro-bar .mc-win-pill {
+  min-height: 32px;
+  height: 32px;
+  padding: 4px 6px;
+  font-size: 11.5px;
+  border-radius: var(--mc-r-pill);
+  justify-content: center;
+  white-space: nowrap;
+}
+
+:root.mc-mobile-ui #scene-window-micro-bar .mc-win-lbl-full,
+:root[data-embed="android"] #scene-window-micro-bar .mc-win-lbl-full {
+  display: none;
+}
+
+:root.mc-mobile-ui #scene-window-micro-bar .mc-win-lbl-short,
+:root[data-embed="android"] #scene-window-micro-bar .mc-win-lbl-short {
+  display: inline;
 }
 
 :root.mc-mobile-ui .mc-scene-drawer,
@@ -2778,9 +3007,10 @@
   border-radius: 0;
   border: 0;
   box-shadow: none;
+  background: var(--mc-indoor-bg);
   display: flex;
   flex-direction: column;
-  overflow-y: auto;
+  overflow: hidden;
 }
 
 /* 隐藏桌面端三层堆叠工具条，释放 > 220px 垂直空间给室内平面画布 */
@@ -2793,59 +3023,148 @@
   display: none;
 }
 
-/* 室内工具由同一个顶栏管理。楼层多时只横滑当前行。 */
-:root.mc-mobile-ui #indoor-mode-header {
+/* 移动端单行 48px 建筑画册风室内顶栏（左：胶囊空间选择器，右：[布置] + [⋯]） */
+:root.mc-mobile-ui #indoor-mode-header,
+:root[data-embed="android"] #indoor-mode-header {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
   flex-shrink: 0;
-  padding: 4px 8px;
-  gap: 4px 8px;
-  max-height: max(110px, 32dvh);
-  overflow-y: auto;
+  height: 48px;
+  min-height: 48px;
+  max-height: 48px;
+  padding: 6px 12px;
+  gap: 8px;
+  overflow: visible;
+  background: var(--mc-surface);
+  border-bottom: 1px solid var(--mc-line);
 }
-:root.mc-mobile-ui #indoor-mode-header :is(.mc-indoor-mode-left, .mc-indoor-mode-right) {
+
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-mode-left,
+:root[data-embed="android"] #indoor-mode-header .mc-indoor-mode-left {
+  flex: 1 1 auto;
   min-width: 0;
   max-width: 100%;
+  display: flex;
+  align-items: center;
   flex-wrap: nowrap;
-  overflow-x: auto;
+  overflow: hidden;
   gap: 6px;
   mask-image: none;
   padding: 0;
 }
-:root.mc-mobile-ui #indoor-mode-header .mc-indoor-floor-track {
-  flex: none;
-  flex-wrap: nowrap;
+
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-space-picker,
+:root[data-embed="android"] #indoor-mode-header .mc-indoor-space-picker {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  position: relative;
 }
-:root.mc-mobile-ui #indoor-mode-header .mc-indoor-mode-right {
-  flex: 1 0 auto;
-  justify-content: safe flex-end;
-}
-:root.mc-mobile-ui #indoor-mode-header :is(button, select) {
-  flex-shrink: 0;
-  min-height: 44px;
-  min-width: 44px;
-  height: auto;
-  white-space: nowrap;
-}
-:root.mc-mobile-ui #indoor-mode-header .mc-indoor-space-select {
-  max-width: min(224px, 50vw);
+
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-space-select,
+:root[data-embed="android"] #indoor-mode-header .mc-indoor-space-select {
+  width: 100%;
+  max-width: 100%;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 30px 0 12px;
+  border-radius: var(--mc-r-pill);
   font-size: max(16px, 1em);
+  font-weight: 500;
+  line-height: 1.2;
 }
-@media (max-width: 380px) {
-  :root.mc-mobile-ui #indoor-mode-header .mc-indoor-label-extra {
-    display: none;
-  }
+
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-floor-track,
+:root[data-embed="android"] #indoor-mode-header .mc-indoor-floor-track,
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-mobile-pill,
+:root[data-embed="android"] #indoor-mode-header .mc-indoor-mobile-pill,
+:root.mc-mobile-ui #btn-indoor-return-cottage,
+:root[data-embed="android"] #btn-indoor-return-cottage,
+:root.mc-mobile-ui #btn-indoor-exit,
+:root[data-embed="android"] #btn-indoor-exit,
+:root.mc-mobile-ui #btn-embed-indoor-menu,
+:root[data-embed="android"] #btn-embed-indoor-menu,
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-label-extra,
+:root[data-embed="android"] #indoor-mode-header .mc-indoor-label-extra {
+  display: none;
 }
-:root.mc-mobile-ui #indoor-mode-header .mc-indoor-mode-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
+
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-mode-right,
+:root[data-embed="android"] #indoor-mode-header .mc-indoor-mode-right {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  overflow: visible;
+  gap: 6px;
+  mask-image: none;
+  padding: 0;
+}
+
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-mode-right button,
+:root[data-embed="android"] #indoor-mode-header .mc-indoor-mode-right button {
+  position: relative;
+  flex-shrink: 0;
+  height: 36px;
+  min-height: 36px;
+  min-width: 36px;
+  padding: 0 12px;
+  border-radius: var(--mc-r-pill);
+  font-size: 13px;
+  font-weight: 600;
   white-space: nowrap;
 }
 
-:root.mc-mobile-ui #indoor-more-popover {
+:root.mc-mobile-ui #indoor-mode-header #btn-indoor-more-btn,
+:root[data-embed="android"] #indoor-mode-header #btn-indoor-more-btn {
+  width: 36px;
+  padding: 0;
+  justify-content: center;
+  font-size: 16px;
+}
+
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-more-full,
+:root[data-embed="android"] #indoor-mode-header .mc-indoor-more-full {
+  display: none;
+}
+
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-more-short,
+:root[data-embed="android"] #indoor-mode-header .mc-indoor-more-short {
+  display: inline;
+}
+
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-mode-right button::before,
+:root[data-embed="android"] #indoor-mode-header .mc-indoor-mode-right button::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+
+:root.mc-mobile-ui #indoor-mode-header .mc-indoor-mode-title,
+:root[data-embed="android"] #indoor-mode-header .mc-indoor-mode-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+:root.mc-mobile-ui #indoor-more-popover,
+:root[data-embed="android"] #indoor-more-popover {
+  top: 52px;
   max-height: calc(100% - 64px);
   right: 12px;
   overflow-y: auto;
+}
+
+:root.mc-mobile-ui #indoor-more-popover .mc-more-pop-mobile-only,
+:root[data-embed="android"] #indoor-more-popover .mc-more-pop-mobile-only {
+  display: flex;
 }
 :root.mc-mobile-ui #indoor-more-popover :is(.mc-more-seg-btn, .mc-more-pop-item) {
   min-height: 44px;
@@ -2903,12 +3222,17 @@
   flex: 0 1 auto;
 }
 
-/* 扣除工具、提示和底栏后，剩余空间留给平面图。 */
+/* 建筑图纸风圆角卡片画布（底色统一 --mc-fp-paper，消除异色黑边与留白割裂） */
 :root.mc-mobile-ui .mc-indoor-svg-box,
 :root[data-embed="android"] .mc-indoor-svg-box {
   flex: 1 1 0;
   min-height: 132px;
-  padding: 6px;
+  margin: 8px 10px;
+  padding: 4px;
+  border-radius: var(--mc-r-panel);
+  border: 1px solid var(--mc-line);
+  background: var(--mc-fp-paper);
+  box-shadow: var(--mc-shadow-sm);
   position: relative;
   overflow: hidden;
   touch-action: none;
@@ -2925,6 +3249,41 @@
   will-change: transform;
 }
 
+:root.mc-mobile-ui .mc-m-indoor-floor-pill,
+:root[data-embed="android"] .mc-m-indoor-floor-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 12;
+  padding: 3px;
+  border-radius: var(--mc-r-pill);
+  border: 1px solid var(--mc-line-firm);
+  background: var(--mc-veil-strong);
+  box-shadow: var(--mc-shadow-sm);
+}
+
+:root.mc-mobile-ui .mc-m-indoor-floor-btn,
+:root[data-embed="android"] .mc-m-indoor-floor-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--mc-r-pill);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mc-text-soft);
+}
+
+:root.mc-mobile-ui .mc-m-indoor-floor-btn.is-active,
+:root[data-embed="android"] .mc-m-indoor-floor-btn.is-active {
+  background: var(--mc-accent-solid);
+  color: var(--mc-on-solid);
+}
+
 :root.mc-mobile-ui .mc-m-indoor-fit-btn,
 :root[data-embed="android"] .mc-m-indoor-fit-btn {
   display: inline-flex;
@@ -2933,8 +3292,8 @@
   bottom: 10px;
   z-index: 12;
   height: 32px;
-  padding: 0 10px;
-  border-radius: var(--mc-r-md);
+  padding: 0 11px;
+  border-radius: var(--mc-r-pill);
   border: 1px solid var(--mc-line-firm);
   background: var(--mc-veil-strong);
   color: var(--mc-text-strong);
@@ -2942,21 +3301,28 @@
   font-weight: 600;
   align-items: center;
   gap: 4px;
-  box-shadow: 0 4px 12px rgba(18, 22, 30, 0.14);
+  box-shadow: var(--mc-shadow-sm);
   cursor: pointer;
 }
 
-/* 详情过高时单独滚动，避免挤压画布和操作按钮。 */
+:root.mc-mobile-ui .mc-m-indoor-fit-btn[hidden],
+:root[data-embed="android"] .mc-m-indoor-fit-btn[hidden] {
+  display: none;
+}
+
+/* 悬浮触感底部房间信息面板（柔和圆角、轻盈阴影、2 行自然韵律文案、1.45fr : 1fr 均衡双钮） */
 :root.mc-mobile-ui .mc-indoor-footer,
 :root[data-embed="android"] .mc-indoor-footer {
   flex: 0 0 auto;
-  padding: 6px 12px calc(10px + env(safe-area-inset-bottom, 0px));
-  gap: 6px;
+  padding: 4px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+  gap: 7px;
   flex-direction: column;
   align-items: stretch;
   flex-wrap: nowrap;
-  border-top: 1px solid var(--mc-line-firm);
-  background: var(--mc-surface);
+  border-top: 1px solid var(--mc-line);
+  border-radius: var(--mc-r-stage) var(--mc-r-stage) 0 0;
+  background: var(--mc-surface-raised);
+  box-shadow: 0 -6px 22px rgba(42, 34, 24, 0.08);
   max-height: 44dvh;
   overflow-y: auto;
 }
@@ -2967,8 +3333,9 @@
   align-items: center;
   justify-content: center;
   width: 100%;
-  padding: 2px 0 3px;
-  min-height: 32px;
+  padding: 4px 0 2px;
+  height: 18px;
+  min-height: 18px;
   border: 0;
   background: transparent;
   cursor: pointer;
@@ -2977,7 +3344,7 @@
 :root.mc-mobile-ui .mc-m-indoor-peek-handle::before,
 :root[data-embed="android"] .mc-m-indoor-peek-handle::before {
   content: "";
-  width: 34px;
+  width: 36px;
   height: 3.5px;
   border-radius: var(--mc-r-pill);
   background: var(--mc-line-firm);
@@ -2987,7 +3354,7 @@
 :root[data-embed="android"] .mc-indoor-ambient {
   flex: none;
   min-width: 0;
-  gap: 3px;
+  gap: 4px;
   overflow-wrap: anywhere;
 }
 
@@ -2995,16 +3362,35 @@
 :root[data-embed="android"] .mc-indoor-room-headline {
   justify-content: space-between;
   flex-wrap: nowrap;
-  gap: 6px;
+  gap: 8px;
 }
 
-:root.mc-mobile-ui .mc-indoor-room-headline .mc-badge {
+:root.mc-mobile-ui .mc-indoor-room-headline .mc-badge,
+:root[data-embed="android"] .mc-indoor-room-headline .mc-badge {
   max-width: 60%;
+  flex-shrink: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  display: block;
   white-space: nowrap;
 }
+
+:root.mc-mobile-ui .mc-indoor-room-headline .mc-indoor-status-pill,
+:root[data-embed="android"] .mc-indoor-room-headline .mc-indoor-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: var(--mc-r-pill);
+  padding: 2px 9px;
+  font-size: 11px;
+}
+
+:root.mc-mobile-ui .mc-indoor-room-headline .mc-indoor-status-text,
+:root[data-embed="android"] .mc-indoor-room-headline .mc-indoor-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 :root.mc-mobile-ui .mc-indoor-footer.is-expanded .mc-indoor-room-headline {
   flex-wrap: wrap;
 }
@@ -3014,6 +3400,7 @@
 }
 :root.mc-mobile-ui .mc-indoor-room-headline strong,
 :root[data-embed="android"] .mc-indoor-room-headline strong {
+  font-size: 15px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3021,10 +3408,11 @@
 
 :root.mc-mobile-ui .mc-indoor-room-desc,
 :root[data-embed="android"] .mc-indoor-room-desc {
-  font-size: 12px;
-  line-height: 1.42;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--mc-text-soft);
   display: -webkit-box;
-  -webkit-line-clamp: 1;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
@@ -3038,19 +3426,21 @@
 :root.mc-mobile-ui #mc-indoor-footer-slot > .mc-action-row,
 :root[data-embed="android"] #mc-indoor-footer-slot > .mc-action-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
-  gap: 7px;
-  margin-top: 1px;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  gap: 8px;
+  margin-top: 2px;
 }
 
 :root.mc-mobile-ui #mc-indoor-footer-slot > .mc-action-row .mc-btn,
 :root[data-embed="android"] #mc-indoor-footer-slot > .mc-action-row .mc-btn {
-  min-height: 44px;
-  padding: 5px 5px;
-  font-size: 12px;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  border-radius: var(--mc-r-md);
+  min-height: 40px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-radius: var(--mc-r-subcard);
 }
 
 /* 家具互动气泡在移动端固定贴底展示，绝不裁切出屏 */

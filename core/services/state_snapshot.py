@@ -1109,9 +1109,13 @@ class StateSnapshotMixin(MapServiceBase):
             role_id=rid, world_id=world.world_id, place_id=place.place_id, room_id=snap.room_id,
             limit=6, scope=scope, user_id=user_id,
         )).get("memories", [])
+        story_arc = None if lite else await asyncio.to_thread(
+            self.get_story_arc, role_id=rid, world_id=world.world_id, scope="private",
+        )
         return {
             "scene_snapshot": snap.to_dict(), "indoor_space": indoor,
-            "memory_capsules": memories, "weather_revision": weather_revision,
+            "memory_capsules": memories, "story_arc": story_arc,
+            "weather_revision": weather_revision,
         }
 
     @role_scoped

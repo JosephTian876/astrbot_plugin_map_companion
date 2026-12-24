@@ -333,13 +333,6 @@ export class IndoorSvgRenderer {
       ? `<image id="mc-indoor-backdrop-img" href="${esc(backdropSrc)}" x="0" y="0" width="${vb.w}" height="${vb.h}" preserveAspectRatio="xMidYMid slice" />`
       : `<rect class="mc-fp-paper-backdrop" x="0" y="0" width="${vb.w}" height="${vb.h}" fill="url(#mc-fp-paper-grain)" />`;
 
-    const botanicalCorner = usingImageBackdrop
-      ? ""
-      : `<g class="mc-fp-botanical" opacity="0.46" stroke="var(--mc-indoor-plant)" fill="none" stroke-width="1.3" stroke-linecap="round" pointer-events="none">
-           <path d="M 10 38 Q 22 20 34 10" /><path d="M 18 28 L 10 21 M 22 22 L 29 24 M 26 16 L 19 10" />
-           <circle cx="15" cy="14" r="1.5" fill="var(--mc-indoor-plant)" />
-         </g>`;
-
     const timeText = showCityWeather
       ? `${esc(snap.local_time_label || "")}${state.config?.role_timezone_mode === "role_city" ? "" : snap.local_time_label ? " · 同频陪伴" : "同频陪伴"}`
       : esc(serverSpace.place_city || "");
@@ -349,12 +342,12 @@ export class IndoorSvgRenderer {
         ? ` · ${weather.condition || "晴"}${Number.isFinite(weather.temperature_c) ? ` ${weather.temperature_c}°C` : ""}`
         : ` · ${serverSpace.place_city || "另一座城市"} · 当前空置`
     }`;
-    const maxLeftChars = Math.max(18, Math.floor((vb.w - (timeText ? 228 : 96)) / 10.5));
+    const maxLeftChars = Math.max(20, Math.floor((vb.w - (timeText ? 204 : 72)) / 10.5));
     const safeLeftCaption = truncateVisualLabel(rawLeftCaption, maxLeftChars);
     const headerCaptionSvg = usingImageBackdrop
       ? ""
-      : `<text class="mc-fp-caption-left" x="48" y="25" fill="var(--mc-text-soft)" font-size="11" font-family="var(--mc-font-sans)">${esc(safeLeftCaption)}</text>
-         ${timeText ? `<text class="mc-fp-caption-right" x="${(vb.w - 36).toFixed(1)}" y="25" text-anchor="end" fill="var(--mc-text-faint)" font-size="10.5" font-family="var(--mc-font-mono)">${timeText}</text>` : ""}`;
+      : `<text class="mc-fp-caption-left" x="24" y="25" fill="var(--mc-text-soft)" font-size="11" font-family="var(--mc-font-sans)">${esc(safeLeftCaption)}</text>
+         ${timeText ? `<text class="mc-fp-caption-right" x="${(vb.w - 24).toFixed(1)}" y="25" text-anchor="end" fill="var(--mc-text-faint)" font-size="10.5" font-family="var(--mc-font-mono)">${timeText}</text>` : ""}`;
 
     let planBodySvg = "";
     if (usingImageBackdrop) {
@@ -481,7 +474,7 @@ export class IndoorSvgRenderer {
 
     return {
       defsHtml,
-      staticPlanHtml: `${imageBackdropLayer}${botanicalCorner}${headerCaptionSvg}${planBodySvg}${lightingOverlay}${weatherOverlay}${emptyFloorHint}`,
+      staticPlanHtml: `${imageBackdropLayer}${headerCaptionSvg}${planBodySvg}${lightingOverlay}${weatherOverlay}${emptyFloorHint}`,
     };
   }
 
@@ -959,8 +952,9 @@ export class IndoorSvgRenderer {
         <div class="mc-indoor-ambient">
           <div class="mc-indoor-room-headline">
             <strong>${esc(inspectedRoom?.name || activeFloor?.label || "")}</strong>
-            <span class="mc-badge ${isSameAsRole ? "mc-badge-ok" : isCompanionInThisSpace ? "mc-badge-accent" : ""}">
-              ${!isCompanionInThisSpace ? "空置房间 · 无人在此" : isSameAsRole ? `${esc(roleName)}正在这里` : roleOnThisFloor ? "查看房间中" : `${esc(roleName)}在 ${esc(shortFloorTabLabel(floors.find((f) => f.floor_id === roleFloorId)))}`}
+            <span class="mc-badge mc-indoor-status-pill ${isSameAsRole ? "mc-badge-ok" : isCompanionInThisSpace ? "mc-badge-accent" : ""}">
+              <span class="mc-indoor-status-dot" aria-hidden="true"></span>
+              <span class="mc-indoor-status-text">${!isCompanionInThisSpace ? "空置房间 · 无人在此" : isSameAsRole ? `${esc(roleName)}正在这里` : roleOnThisFloor ? "查看房间中" : `${esc(roleName)}在 ${esc(shortFloorTabLabel(floors.find((f) => f.floor_id === roleFloorId)))}`}</span>
             </span>
           </div>
           <div class="mc-indoor-room-desc" id="mc-indoor-room-details">
@@ -970,7 +964,7 @@ export class IndoorSvgRenderer {
         <div class="mc-action-row" style="margin-top:0;flex-shrink:0;">
           ${inspectedRoom && !isSameAsRole ? `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-indoor-invite-room"${
             serverSpace.rooms?.some(room => room.room_id === inspectedRoom.room_id)
-              ? ">邀伙伴来这间房" : " disabled>请先保存这间房"
+              ? ">邀TA来这里" : " disabled>请先保存这间房"
           }</button>` : `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-indoor-join">${coPresent ? "回到旁观" : "过去陪伴"}</button>`}
           <button type="button" class="mc-btn mc-btn-quiet mc-btn-sm" id="btn-indoor-goto-scene">此刻场景</button>
         </div>`;

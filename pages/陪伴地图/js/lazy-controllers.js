@@ -133,7 +133,7 @@ export function attachLazyControllers(app) {
       return inst;
     });
   app.indoorStudio = {
-    syncState: (...a) => app.ensureIndoorStudio().then((c) => c.syncState(...a)),
+    syncState: (...a) => app.ensureIndoorStudio().then((c) => c.syncState(...a)).catch((err) => app.handleLazyChunkError?.(err, "indoor")),
     onViewLeave: () => loaded.indoorStudio?.onViewLeave?.(),
     closeOpenOverlays: () => loaded.indoorStudio?.closeOpenOverlays?.(),
   };

@@ -47,10 +47,13 @@ test("PR-M6 [1]: MIT esbuild deterministic ESM bundles keep cold-start HTTP requ
   const html = fs.readFileSync(path.join(PAGE_DIR, "index.html"), "utf8");
   const ver = html.match(/name="mc-asset-version"\s+content="([^"]+)"/)?.[1];
   assert.equal(ver, metaVer);
-  assert.ok(html.includes(`./dist/app.css?v=${ver}`), `index.html must load dist/app.css?v=${ver}`);
+  const entryVer = manifest.entry_version_tag || ver;
+  assert.match(manifest.build_hash || "", /^[0-9a-f]{8}$/, "bundle-manifest.json must record 8-hex build_hash");
+  assert.equal(entryVer, `${ver}-${manifest.build_hash}`, "entry_version_tag must be <ver>-<build_hash>");
+  assert.ok(html.includes(`./dist/app.css?v=${entryVer}`), `index.html must load dist/app.css?v=${entryVer}`);
   assert.ok(
-    html.includes(`<script type="module" src="./dist/boot.js?v=${ver}"></script>`),
-    `index.html must boot via dist/boot.js?v=${ver}`
+    html.includes(`<script type="module" src="./dist/boot.js?v=${entryVer}"></script>`),
+    `index.html must boot via dist/boot.js?v=${entryVer}`
   );
   const stylesheetLinks = html.match(/<link[^>]+rel="stylesheet"[^>]*>/g) || [];
   assert.ok(stylesheetLinks.length <= 2, `Cold-start stylesheet links must be <= 2, got ${stylesheetLinks.length}`);

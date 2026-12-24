@@ -417,11 +417,17 @@ export class VnSceneStage {
     // 顶部生图 Split Pill 按钮文案联动
     if (this.dom.btnGenerateArt) {
       this.dom.btnGenerateArt.disabled = generating;
-      this.dom.btnGenerateArt.textContent = generating
-        ? "✨ 后台绘制中…"
+      const fullLbl = generating
+        ? "后台绘制中…"
         : hasAiArt
-        ? "✨ 重新绘景"
-        : "✨ 生成此刻场景图";
+        ? "重新绘景"
+        : "生成此刻场景图";
+      const shortLbl = generating
+        ? "绘景中…"
+        : hasAiArt
+        ? "重绘"
+        : "绘景";
+      this.dom.btnGenerateArt.innerHTML = `✨ <span class="mc-art-label-full">${fullLbl}</span><span class="mc-art-label-short">${shortLbl}</span>`;
     }
     if (this.dom.btnCustomArtTrigger) {
       this.dom.btnCustomArtTrigger.disabled = generating;
@@ -461,10 +467,12 @@ export class VnSceneStage {
                   <p class="mc-postcard-quote">${esc(quoteText)}</p>
                   <div class="mc-postcard-cta-row">
                     <button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="btn-postcard-generate-art" ${generating ? "disabled" : ""}>
-                      ${generating ? "✨ 正在调用生图绘制…" : "✨ 调用生图绘制此刻场景"}
+                      ${generating
+                        ? '✨ <span class="mc-postcard-cta-full">正在调用生图绘制…</span><span class="mc-postcard-cta-short">绘制中…</span>'
+                        : '✨ <span class="mc-postcard-cta-full">调用生图绘制此刻场景</span><span class="mc-postcard-cta-short">绘制此刻场景</span>'}
                     </button>
                     <button type="button" class="mc-btn mc-btn-sm" id="btn-postcard-custom-art" ${generating ? "disabled" : ""}>
-                      🎨 定制画面需求
+                      🎨 <span class="mc-postcard-cta-full">定制画面需求</span><span class="mc-postcard-cta-short">定制需求</span>
                     </button>
                   </div>
                 </div>

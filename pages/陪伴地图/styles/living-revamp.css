@@ -343,6 +343,25 @@
     border-radius: var(--mc-r-micro);
   }
 
+  .mc-win-lbl-short {
+    display: none;
+  }
+
+  .mc-scene-arc-ribbon-bar {
+    position: relative;
+    z-index: 6;
+    flex: 0 0 auto;
+    padding: 0 14px 4px;
+    display: flex;
+    align-items: center;
+    pointer-events: none;
+    transition: opacity var(--mc-dur-base) var(--mc-ease);
+  }
+
+  .mc-scene-arc-ribbon-bar[hidden] {
+    display: none;
+  }
+
   .mc-scene-arc-pill,
   .mc-scene-auto-art-pill {
     display: inline-flex;
@@ -355,6 +374,56 @@
     color: var(--mc-text-soft);
     font-size: var(--mc-text-2xs);
     line-height: 1.3;
+  }
+
+  .mc-scene-arc-ribbon {
+    pointer-events: auto;
+    display: inline-block;
+    max-width: min(460px, 100%);
+    height: 24px;
+    line-height: 22px;
+    padding: 0 10px;
+    border-radius: var(--mc-r-pill);
+    background: color-mix(in srgb, var(--mc-stage-dark-bg) 64%, transparent);
+    border: 1px solid color-mix(in srgb, var(--mc-hud-paper-ink) 20%, transparent);
+    color: var(--mc-hud-paper-ink);
+    font-size: var(--mc-text-2xs);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .mc-scene-arc-ribbon:hover {
+    background: color-mix(in srgb, var(--mc-stage-dark-bg) 82%, transparent);
+  }
+
+  .mc-custom-art-body .mc-scene-auto-art-pill {
+    display: block;
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: var(--mc-r-sm);
+    background: var(--mc-surface-soft);
+    border: 1px solid var(--mc-line);
+    color: var(--mc-text-soft);
+    font-size: var(--mc-text-xs);
+    line-height: 1.45;
+  }
+
+  .mc-custom-art-body .mc-scene-auto-art-pill[hidden] {
+    display: none;
+  }
+
+  .mc-m-scene-auto-art-note {
+    margin-top: 8px;
+    padding: 8px 11px;
+    border-radius: var(--mc-r-sm);
+    background: var(--mc-surface-soft);
+    border: 1px solid var(--mc-line);
+    color: var(--mc-text-soft);
+    font-size: var(--mc-text-xs);
+    line-height: 1.45;
   }
 
   /* ==================== #3 双城真实奇遇徽章 ==================== */

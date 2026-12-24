@@ -11,6 +11,7 @@ import { avatarBelongsTo, sameAvatarVersion } from "./avatar-state.js";
 import { attachRenderTierLifecycle } from "./render-tier-manager.js";
 const hydratePhotoPins = (...a) => import("./photo-pin-hydrator.js?v=1.3.0").then((m) => m.hydratePhotoPins(...a));
 import { attachLazyControllers } from "./lazy-controllers.js";
+import { handleLazyChunkError } from "./lazy-chunk-recovery.js";
 import { ensureGlobalImeTracking, isImeEventGuarded } from "./ime-guard.js";
 
 class MapCompanionApp {
@@ -243,8 +244,8 @@ class MapCompanionApp {
     this.mobileUx?.notifyReady();
     await this.ecosystemBridge?.handleInitialDeepLink();
     if (store.state.mapSubView === "custom") {
-      this.ensureCustomCanvas().then((c) => c.render(store.state));
-      this.ensureWorldStudio();
+      this.ensureCustomCanvas().then((c) => c.render(store.state)).catch((err) => this.handleLazyChunkError(err, "custom"));
+      this.ensureWorldStudio().catch((err) => this.handleLazyChunkError(err, "workshop"));
     }
     // 延迟背景挂载非首屏辅助模块（新手引导 / 欢迎浮卡），零阻塞首屏渲染
     const scheduleIdle = typeof window !== "undefined" && typeof window.requestIdleCallback === "function"
@@ -458,6 +459,10 @@ class MapCompanionApp {
 
   // ==================== 核心视图与交互动作 ====================
 
+  handleLazyChunkError(err, viewName) {
+    return handleLazyChunkError(err, viewName, { app: this, store });
+  }
+
   switchView(view) {
     if (!["map", "scene", "indoor"].includes(view)) return;
     if (view === "indoor" && !(store.state.indoor_spaces || []).length) {
@@ -473,8 +478,9 @@ class MapCompanionApp {
     store.set({ activeView: view }, "view_switch");
     if (view === "map") {
       if (this.isTextRenderTier?.()) this.textCompanionPanel?.syncState?.(store.state);
-      else if (store.state.mapSubView === "custom") this.ensureCustomCanvas().then((c) => c.render(store.state));
-      else requestAnimationFrame(() => this.mapEngine?.resize?.());
+      else if (store.state.mapSubView === "custom") {
+        this.ensureCustomCanvas().then((c) => c.render(store.state)).catch((err) => this.handleLazyChunkError(err, "custom"));
+      } else requestAnimationFrame(() => this.mapEngine?.resize?.());
     } else if (view === "scene") {
       this.ensureVnStage().then((st) => {
         st.render(store.state);
@@ -483,14 +489,15 @@ class MapCompanionApp {
         if (store.state.activeView === "scene") {
           this.ui?._renderTopbar?.(store.state);
         }
-      });
-      this.ensureSceneGallery();
+      }).catch((err) => this.handleLazyChunkError(err, "scene"));
+      this.ensureSceneGallery().catch(() => {});
       this._refreshSceneSnapshot();
     } else if (view === "indoor") {
       Promise.all([this.ensureIndoorRenderer(), this.ensureIndoorStudio()]).then(([r, s]) => {
         r.render(store.state);
         s.syncState(store.state, "view_switch", { renderFloorplan: false });
-      });
+        this.ecosystemBridge?.syncState?.(store.state);
+      }).catch((err) => this.handleLazyChunkError(err, "indoor"));
     }
   }
 
@@ -552,8 +559,8 @@ class MapCompanionApp {
   switchMapSubView(sub) {
     if (sub === "custom") {
       store.set({ activeView: "map", mapSubView: "custom" }, "map_sub_view");
-      this.ensureCustomCanvas().then((c) => c.render(store.state));
-      this.ensureWorldStudio();
+      this.ensureCustomCanvas().then((c) => c.render(store.state)).catch((err) => this.handleLazyChunkError(err, "custom"));
+      this.ensureWorldStudio().catch((err) => this.handleLazyChunkError(err, "workshop"));
       return;
     }
     store.set({ activeView: "map", mapSubView: "world" }, "map_sub_view");
@@ -571,7 +578,7 @@ class MapCompanionApp {
     store.set({ activeView: "map", selectedPlaceId: place.place_id }, "focus_place");
     if (this.isTextRenderTier?.()) return;
     if (store.state.mapSubView === "custom") {
-      this.ensureCustomCanvas().then((c) => c.focusPlace(place));
+      this.ensureCustomCanvas().then((c) => c.focusPlace(place)).catch((err) => this.handleLazyChunkError(err, "custom"));
     } else if (Number.isFinite(place.lat) && Number.isFinite(place.lng)) {
       this.mapEngine?.flyTo?.(place.lat, place.lng, 14.8);
     }
@@ -584,7 +591,7 @@ class MapCompanionApp {
     if (this.isTextRenderTier?.()) { this.textCompanionPanel?.syncState?.(store.state); return; }
     if (store.state.mapSubView === "custom") {
       const p = store.getPlaceById(snap.place_id);
-      if (p) this.ensureCustomCanvas().then((c) => c.focusPlace(p));
+      if (p) this.ensureCustomCanvas().then((c) => c.focusPlace(p)).catch((err) => this.handleLazyChunkError(err, "custom"));
       this.ui.toast(`已定位至 ${snap.role_name || "她"} 所在的「${snap.place_name || ""}」`);
     } else if (Number.isFinite(snap.latitude) && Number.isFinite(snap.longitude)) {
       this.mapEngine?.cinematicCompanionSwoop?.() || this.mapEngine?.flyTo?.(snap.latitude, snap.longitude, 14.8);
@@ -614,7 +621,8 @@ class MapCompanionApp {
     Promise.all([this.ensureIndoorRenderer(), this.ensureIndoorStudio()]).then(([r, s]) => {
       r.render(store.state);
       s.syncState(store.state, "enter_indoor", { renderFloorplan: false });
-    });
+      this.ecosystemBridge?.syncState?.(store.state);
+    }).catch((err) => this.handleLazyChunkError(err, "indoor"));
     return true;
   }
   enterIndoorForPlace(place) {
@@ -624,7 +632,8 @@ class MapCompanionApp {
     Promise.all([this.ensureIndoorRenderer(), this.ensureIndoorStudio()]).then(([r, s]) => {
       r.render(store.state);
       s.syncState(store.state, "enter_indoor", { renderFloorplan: false });
-    });
+      this.ecosystemBridge?.syncState?.(store.state);
+    }).catch((err) => this.handleLazyChunkError(err, "indoor"));
   }
 
   exitIndoorView() {
@@ -824,7 +833,11 @@ class MapCompanionApp {
     // 世界与家装工坊开关（严格默认收起，首次打开时按需挂载 DOM 并加载工坊控制器）
     const setWorkshop = (open) => {
       store.set({ workshopOpen: open }, "workshop_toggle");
-      if (open) this.ensureWorldStudio().then(() => this.worldStudioPage?.onStudioOpened?.());
+      if (open) {
+        this.ensureWorldStudio()
+          .then(() => this.worldStudioPage?.onStudioOpened?.())
+          .catch((err) => this.handleLazyChunkError(err, "workshop"));
+      }
     };
     document.getElementById("btn-open-workshop")?.addEventListener("click", () => setWorkshop(!store.state.workshopOpen));
     document.getElementById("workshop-backdrop")?.addEventListener("click", () => setWorkshop(false));

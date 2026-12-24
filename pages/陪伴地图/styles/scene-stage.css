@@ -174,6 +174,12 @@
   flex: 0 1 auto;
   min-width: 0;
   max-width: min(260px, 34vw);
+  overflow: hidden;
+}
+
+.mc-art-label-short,
+.mc-postcard-cta-short {
+  display: none;
 }
 
 .mc-scene-place-name {
@@ -862,11 +868,18 @@
   z-index: 4;
   flex: 1 1 auto;
   min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   padding: 12px 20px;
   pointer-events: none;
+}
+
+.mc-scene-stage.has-scene-art .mc-scene-character-layer {
+  overflow: hidden;
 }
 
 .mc-editorial-postcard {
@@ -980,6 +993,7 @@
 
 /* 纯净赏图模式：全部 HUD 淡隐，仅保留右下轻巧退出胶囊 */
 .mc-scene-stage.is-pure-art .mc-scene-topbar,
+.mc-scene-stage.is-pure-art .mc-scene-arc-ribbon-bar,
 .mc-scene-stage.is-pure-art .mc-vn-dialogue-dock,
 .mc-scene-stage.is-crop-adjusting .mc-vn-dialogue-dock {
   opacity: 0;

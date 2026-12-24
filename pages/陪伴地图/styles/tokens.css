@@ -418,8 +418,7 @@
   --mc-shadow-lift: 0 14px 36px rgba(58, 80, 60, 0.12);
 
   --mc-heading-font: var(--mc-font-sans);
-  --mc-paper-pattern:
-    linear-gradient(90deg, transparent 0 63px, rgba(74, 124, 80, 0.045) 63px 64px);
+  --mc-paper-pattern: none;
   --mc-paper-size: auto;
 
   --mc-map-ocean: #d3e5e1;

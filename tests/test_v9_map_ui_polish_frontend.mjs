@@ -287,7 +287,7 @@ test("v9 #648: Unified Concentric Squircle HUD (16px/12px Mobile+Desktop), disti
   // 3) Bonus #4 — Subtle Live Location Sync Indicator (both "fresh" real backend schema and "live")
   const liveModel = buildDualCityResonanceModel({
     scope: "private",
-    scene_snapshot: { city: "维也纳", role_name: "和纱", weather: { condition: "晴朗", temperature_c: 16 } },
+    scene_snapshot: { city: "苏黎世", role_name: "林澄", weather: { condition: "晴朗", temperature_c: 16 } },
     user_live_context: {
       available: true,
       location: { available: true, city: "北京", freshness: "fresh", stale: false, age_minutes: 0 },
@@ -296,7 +296,7 @@ test("v9 #648: Unified Concentric Squircle HUD (16px/12px Mobile+Desktop), disti
   assert.equal(liveModel.liveLocationSyncLabel, "实时定位 · 刚刚同步");
   const staleModel = buildDualCityResonanceModel({
     scope: "private",
-    scene_snapshot: { city: "维也纳", role_name: "和纱", weather: { condition: "晴朗", temperature_c: 16 } },
+    scene_snapshot: { city: "苏黎世", role_name: "林澄", weather: { condition: "晴朗", temperature_c: 16 } },
     user_live_context: {
       available: true,
       location: { available: true, city: "北京", freshness: "stale", stale: true, age_minutes: 15 },

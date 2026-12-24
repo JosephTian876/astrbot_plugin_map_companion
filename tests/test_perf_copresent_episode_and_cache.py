@@ -329,13 +329,13 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
             self.assertEqual(dash_res.status, 200)
             self.assertEqual(dash_res.kind, "json")
 
-            # 3. Versioned ?v=4.0.0 static JS immutable vs unversioned no-cache
+            # 3. Build-hashed ?v=4.0.0-a1b2c3d4 static JS immutable vs bare ?v=4.0.0 & unversioned no-cache
             js_v = await h_static_file(
                 ctx,
                 NeutralRequest(
                     transport="standalone",
                     method="GET",
-                    query={"v": "4.0.0"},
+                    query={"v": "4.0.0-a1b2c3d4"},
                     headers={"Accept-Encoding": "gzip"},
                     path_params={"path": "js/state-store.js"},
                 ),
@@ -343,6 +343,19 @@ class TestPerfCoPresentEpisodeAndCache(IsolatedAsyncioTestCase):
             self.assertEqual(js_v.status, 200)
             self.assertEqual(js_v.headers.get("Cache-Control"), "public, max-age=31536000, immutable")
             self.assertEqual(js_v.headers.get("Content-Encoding"), "gzip")
+
+            js_bare_ver = await h_static_file(
+                ctx,
+                NeutralRequest(
+                    transport="standalone",
+                    method="GET",
+                    query={"v": "4.0.0"},
+                    path_params={"path": "js/state-store.js"},
+                ),
+            )
+            self.assertEqual(js_bare_ver.status, 200)
+            self.assertEqual(js_bare_ver.headers.get("Cache-Control"), "no-cache")
+            self.assertTrue(js_bare_ver.headers.get("ETag"))
 
             js_dev = await h_static_file(
                 ctx,

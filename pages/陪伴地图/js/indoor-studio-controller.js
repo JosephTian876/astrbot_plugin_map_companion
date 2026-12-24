@@ -402,7 +402,7 @@ export class IndoorStudioController {
       </div>
       <div class="mc-indoor-mode-right">
         <button type="button" class="mc-btn mc-btn-sm ${studioOpen ? "mc-btn-primary" : "mc-btn-quiet"}" id="btn-indoor-toggle-studio" data-arrange-toggle="true" aria-label="${studioOpen ? "完成布置" : "布置小家"}" aria-pressed="${studioOpen ? "true" : "false"}" title="${studioOpen ? "退出布置模式，回到纯净浏览视图" : "进入布置小家模式，拖拽摆放家具与更换款式"}">${studioOpen ? '完成<span class="mc-indoor-label-extra">布置</span>' : '布置<span class="mc-indoor-label-extra">小家</span>'}</button>
-        <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet${this._moreMenuOpen ? " is-active" : ""}" id="btn-indoor-more-btn" aria-haspopup="menu" aria-expanded="${this._moreMenuOpen ? "true" : "false"}" title="底图模式、精绘改图、锚点微调、进化史与蓝图">⋯ 更多</button>
+        <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet${this._moreMenuOpen ? " is-active" : ""}" id="btn-indoor-more-btn" aria-haspopup="menu" aria-expanded="${this._moreMenuOpen ? "true" : "false"}" aria-label="更多室内选项" title="底图模式、精绘改图、锚点微调、进化史与蓝图"><span class="mc-indoor-more-full">⋯ 更多</span><span class="mc-indoor-more-short" aria-hidden="true">⋯</span></button>
         <button type="button" class="mc-embed-menu-btn" id="btn-embed-indoor-menu" aria-label="更多菜单" title="手账、工坊、设置与离线包">${mcIcon("menu")}</button>
         <button type="button" class="mc-btn mc-btn-sm" id="btn-indoor-exit" title="返回户外地图" aria-label="走出屋外">走出<span class="mc-indoor-label-extra">屋外</span></button>
       </div>
@@ -442,6 +442,44 @@ export class IndoorStudioController {
     });
 
     this._renderMorePopoverContent(space, state);
+    this._syncMobileFloorPill(floors, activeFloor, roleFloorId);
+  }
+
+  _syncMobileFloorPill(floors, activeFloor, roleFloorId) {
+    if (typeof document === "undefined" || typeof document.querySelector !== "function") return;
+    const svgBox = document.querySelector("#indoor-renderer-root .mc-indoor-svg-box");
+    if (!svgBox) return;
+    let pill = svgBox.querySelector("#mc-m-indoor-floor-pill");
+    if (!Array.isArray(floors) || floors.length <= 1) {
+      if (pill) pill.remove();
+      return;
+    }
+    if (!pill) {
+      pill = document.createElement("div");
+      pill.id = "mc-m-indoor-floor-pill";
+      pill.className = "mc-m-indoor-floor-pill";
+      pill.setAttribute("role", "tablist");
+      pill.setAttribute("aria-label", "楼层快速切换");
+      pill.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+      svgBox.appendChild(pill);
+    }
+    const shortFloorLabel = (fl) => {
+      const full = String(fl?.label || fl?.floor_id || "1层").trim();
+      return full.split("·")[0].trim() || fl?.floor_id || "1层";
+    };
+    pill.innerHTML = floors
+      .map((fl) => {
+        const isActive = fl.floor_id === activeFloor?.floor_id;
+        const hasRole = fl.floor_id === roleFloorId;
+        return `<button type="button" role="tab" aria-selected="${isActive ? "true" : "false"}" class="mc-m-indoor-floor-btn${isActive ? " is-active" : ""}${hasRole ? " has-role" : ""}" data-m-switch-floor="${esc(fl.floor_id)}">${esc(shortFloorLabel(fl))}${hasRole ? '<span class="mc-floor-role-dot" aria-hidden="true"></span>' : ""}</button>`;
+      })
+      .join("");
+    pill.querySelectorAll("[data-m-switch-floor]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.store.set({ activeIndoorFloorId: btn.getAttribute("data-m-switch-floor") }, "indoor_floor");
+      });
+    });
   }
 
   _renderMorePopoverContent(space, state) {
@@ -484,6 +522,16 @@ export class IndoorStudioController {
           <span>分享 / 导入蓝图</span>
           <span class="mc-more-pop-hint">MCBP1 紧凑蓝图码</span>
         </button>
+        <button type="button" class="mc-more-pop-item mc-more-pop-mobile-only" role="menuitem" id="btn-indoor-more-exit">
+          <span>走出屋外</span>
+          <span class="mc-more-pop-hint">返回户外地图</span>
+        </button>
+        ${typeof document !== "undefined" && document.documentElement?.dataset?.embed === "android"
+          ? `<button type="button" class="mc-more-pop-item mc-more-pop-mobile-only" role="menuitem" id="btn-indoor-more-app-menu">
+          <span>更多功能</span>
+          <span class="mc-more-pop-hint">手账、工坊、设置与离线包</span>
+        </button>`
+          : ""}
       </div>
     `;
 
@@ -524,6 +572,15 @@ export class IndoorStudioController {
     pop.querySelector("#btn-indoor-blueprint-btn")?.addEventListener("click", () => {
       this._closeMorePopover();
       this.openBlueprintModal();
+    });
+    pop.querySelector("#btn-indoor-more-exit")?.addEventListener("click", () => {
+      this._closeMorePopover();
+      this.app?.exitIndoorView?.();
+    });
+    pop.querySelector("#btn-indoor-more-app-menu")?.addEventListener("click", () => {
+      this._closeMorePopover();
+      this.app?.mobileUx?.bridge?.triggerHaptic?.("light");
+      this.app?.mobileUx?.openSheet?.("overflow");
     });
   }
 
