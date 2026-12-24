@@ -633,13 +633,13 @@ def test_android_ws_push_mobile_event_forwarding(tmp_path: Path) -> None:
         svc.config["enable_companion_bridge"] = True
         svc._schedule_broadcast("photo_pinned", {"pin_id": "unknown"})
         assert not pushed
-        svc._schedule_broadcast("indoor_layout_updated", {"space_id": "indoor:1", "scope_user_id": "1538054427"})
-        svc._schedule_broadcast("photo_pinned", {"pin_id": "pin_1", "scope_user_id": "1538054427"})
+        svc._schedule_broadcast("indoor_layout_updated", {"space_id": "indoor:1", "scope_user_id": "1000010001"})
+        svc._schedule_broadcast("photo_pinned", {"pin_id": "pin_1", "scope_user_id": "1000010001"})
         svc._schedule_broadcast("unrelated_ping", {"ok": True})
 
         assert len(pushed) == 2
-        assert pushed[0][:3] == ("1538054427", "map", "indoor_layout_updated")
-        assert pushed[1][:3] == ("1538054427", "map", "photo_pinned")
+        assert pushed[0][:3] == ("1000010001", "map", "indoor_layout_updated")
+        assert pushed[1][:3] == ("1000010001", "map", "photo_pinned")
     finally:
         svc.close()
 
