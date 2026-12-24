@@ -41,12 +41,14 @@ export function mobileMarkerObstacles(map, roleMarker) {
   const bounds = host.getBoundingClientRect();
   const rects = [];
   const obstacles = [...view.querySelectorAll([
-    "#mc-m-mode-bar", ".mc-m-mode-actions", "#btn-m-quick-map", "#mc-mobile-map-rail",
+    "#mc-m-mode-bar", ".mc-m-mode-actions", "#mc-m-top-stack", "#hud-travel-eta",
+    "#btn-m-quick-map", "#mc-mobile-map-rail", "#mc-m-layers-popover",
     "#ge-gps-status-pill", "#world-welcome-card", ".mc-map-credits", "#mc-mobile-bottom-chrome",
   ].join(","))];
   const reconnect = view.ownerDocument?.getElementById("mc-sync-note");
   if (reconnect && !reconnect.hidden) obstacles.push(reconnect);
   for (const el of obstacles) {
+    if (el.hidden) continue;
     const r = el.getBoundingClientRect();
     if (r.width && r.height) rects.push({
       left: r.left - bounds.left, right: r.right - bounds.left,
@@ -61,25 +63,32 @@ export function mobileMarkerObstacles(map, roleMarker) {
   );
   const root = roleMarker?.getElement?.();
   const label = root?.querySelector?.(".mc-role-pin-pill");
-  if (label && view.classList.contains("is-compact-tools")) {
+  const isCompact = view.classList.contains("is-compact-tools");
+  const isMobile = Boolean(view.ownerDocument?.documentElement?.classList?.contains?.("mc-mobile-ui"));
+  if (label && (isCompact || isMobile)) {
     const { x, y } = map.project(roleMarker.getLngLat());
-    const half = label.offsetWidth / 2;
-    const height = label.offsetHeight;
-    const positions = [
-      [x, y - root.offsetHeight - 4 - height], [x, y + 4],
-      [x + half + 34, Math.max(2, y - 28 - height / 2)], [x - half - 34, Math.max(2, y - 28 - height / 2)],
-      [x - half - 34, y - height / 2], [x + half + 34, y - height / 2],
-    ];
-    const fit = positions.find(([cx, top]) =>
+    const half = label.offsetWidth / 2, height = label.offsetHeight;
+    const top0 = isCompact || label.classList.contains("is-repositioned") ? y - root.offsetHeight - 4 - height : y - root.offsetHeight;
+    const clear = (cx, top) =>
       cx - half >= 2 && cx + half <= edge - 2 && top >= 2 && rects.every(r =>
-        top + height + 2 <= r.top || top >= r.bottom + 2 || cx + half + 2 <= r.left || cx - half >= r.right + 2));
+        top + height + 2 <= r.top || top >= r.bottom + 2 || cx + half + 2 <= r.left || cx - half >= r.right + 2);
+    if (!isCompact && clear(x, top0)) {
+      label.classList.remove("is-repositioned", "is-obscured");
+      label.style.removeProperty("--mc-label-x"); label.style.removeProperty("--mc-label-y");
+      rects.push({ left: x - half, right: x + half, top: top0, bottom: top0 + height });
+      return rects;
+    }
+    const fit = [
+      [x, top0], [x, y + 4], [x + half + 34, Math.max(2, y - 28 - height / 2)],
+      [x - half - 34, Math.max(2, y - 28 - height / 2)], [x - half - 34, y - height / 2], [x + half + 34, y - height / 2],
+    ].find(([cx, top]) => clear(cx, top));
     label.classList.toggle("is-obscured", !fit);
+    if (!isCompact) label.classList.toggle("is-repositioned", Boolean(fit));
     if (!fit) return rects;
     const [cx, top] = fit;
-    const left = cx - half, right = cx + half;
     label.style.setProperty("--mc-label-x", (cx - x) + "px");
     label.style.setProperty("--mc-label-y", (top - y) + "px");
-    rects.push({ left, right, top, bottom: top + height });
+    rects.push({ left: cx - half, right: cx + half, top, bottom: top + height });
   }
   return rects;
 }

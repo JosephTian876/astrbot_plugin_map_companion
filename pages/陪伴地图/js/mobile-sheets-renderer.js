@@ -249,7 +249,15 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
     { id: "standalone", ico: mcIcon("popout"), label: "独立全屏页", active: false },
   ];
 
+  const rawZoom = Number(engine?.mlMap?.getZoom?.());
+  const zoomText = isCustom ? "画布缩放" : (Number.isFinite(rawZoom) ? `当前缩放 z${rawZoom.toFixed(1)}` : "精细缩放");
+
   bodyEl.innerHTML = `
+    <div class="mc-m-bs-sec-label">精细缩放 <span class="mc-m-zoom-readout" id="mc-m-tool-zoom-readout">${zoomText}</span></div>
+    <div class="mc-m-pill-row mc-m-zoom-row">
+      <button type="button" class="mc-m-pill-btn" id="btn-m-tool-zoom-out" data-m-zoom="out">${mcIcon("minus")} 缩小视野</button>
+      <button type="button" class="mc-m-pill-btn" id="btn-m-tool-zoom-in" data-m-zoom="in">${mcIcon("plus")} 放大视野</button>
+    </div>
     <div class="mc-m-tool-grid">
       ${tiles
         .map(
@@ -274,6 +282,25 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
            </div>`
     }
   `;
+
+  bodyEl.querySelectorAll("[data-m-zoom]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const dir = btn.getAttribute("data-m-zoom");
+      ctx.bridge.triggerHaptic("light");
+      if (store.state.mapSubView === "custom") {
+        ctx.app?.customCanvas?.zoomByStep?.(dir === "in" ? 1.28 : 0.78);
+      } else if (dir === "in") {
+        engine?.zoomIn?.();
+      } else {
+        engine?.zoomOut?.();
+      }
+      setTimeout(() => {
+        const el = document.getElementById("mc-m-tool-zoom-readout");
+        const z = Number(engine?.mlMap?.getZoom?.());
+        if (el && Number.isFinite(z)) el.textContent = `当前缩放 z${z.toFixed(1)}`;
+      }, 260);
+    });
+  });
 
   bodyEl.querySelectorAll("[data-m-tool]").forEach((btn) => {
     btn.addEventListener("click", () => {

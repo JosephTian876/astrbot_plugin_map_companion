@@ -31,7 +31,7 @@ const INTERACTIVE_EXCLUDE_SEL =
   "button, a, input, textarea, select, label, [role='button'], [role='dialog'], " +
   ".maplibregl-marker, .maplibregl-ctrl, .maplibregl-popup, .mc-ml-pin, .mc-role-pin-pill, " +
   ".mc-ge-search-pin, .mc-earth-reload-banner, .mc-hud-travel-eta, .mc-sky-ribbon-badge, .mc-ge-gps-status-pill, " +
-  "#mc-m-mode-bar, #mc-mobile-map-rail, #mobile-sheet, #ge-search-shell, #mc-mobile-bottom-chrome, " +
+  "#mc-m-mode-bar, #mc-mobile-map-rail, #mc-m-layers-popover, #mobile-sheet, #ge-search-shell, #mc-mobile-bottom-chrome, " +
   "#mc-m-top-stack, #mc-offline-reconnect-pill, .mc-ge-knowledge-card, .mc-ge-search-dropdown, .mc-modal, .mc-popover";
 
 export function resolveActiveModePillId(state = {}, engine = null) {
@@ -67,16 +67,30 @@ export function mountMobileMapHud(
 
   let searchOpen = false;
   let hudHidden = false;
+  let layersOpen = false;
   let lastUserLocTapAt = 0;
   let userLocLongTimer = null;
   let userLocLongFired = false;
   const _cleanups = [];
+
+  const setLayersOpen = (next) => {
+    const flag = Boolean(next);
+    const pop = doc.getElementById("mc-m-layers-popover");
+    const btn = doc.getElementById("btn-m-rail-layers-toggle");
+    layersOpen = Boolean(flag && pop);
+    if (pop) pop.hidden = !layersOpen;
+    if (btn) {
+      btn.setAttribute("aria-expanded", String(layersOpen));
+      btn.classList.toggle("is-popover-open", layersOpen);
+    }
+  };
 
   const setHudHidden = (next) => {
     const flag = Boolean(next);
     if (hudHidden === flag) return;
     hudHidden = flag;
     if (flag && searchOpen) setSearchOpen(false);
+    if (flag && layersOpen) setLayersOpen(false);
     for (const id of ["mc-m-mode-bar", "mc-mobile-map-rail", "mc-mobile-bottom-chrome", "btn-m-quick-map"]) {
       const el = doc.getElementById(id);
       if (!el) continue;
@@ -102,6 +116,7 @@ export function mountMobileMapHud(
     const previous = searchInput;
     if (open) {
       setHudHidden(false);
+      setLayersOpen(false);
       ensureSearchCloseBtn();
       const state = ctrl.getState?.();
       const world = doc.getElementById("map-layer-world");
@@ -163,7 +178,7 @@ export function mountMobileMapHud(
       </div>
       <div class="mc-m-mode-actions">
         <button type="button" class="mc-m-mode-ico-btn" id="btn-m-mode-search" aria-label="展开地图搜索" aria-expanded="false" title="搜索地球任意地点">${mcIcon("search")}</button>
-        <button type="button" class="mc-m-mode-ico-btn mc-embed-menu-btn" id="btn-embed-search-menu" aria-label="更多菜单" title="手账、工坊、设置与离线包">${mcIcon("menu")}</button>
+        <button type="button" class="mc-m-mode-ico-btn mc-embed-menu-btn" id="btn-embed-search-menu" aria-label="更多菜单" title="手账、工坊、设置与离线包">${mcIcon("ellipsis")}</button>
       </div>
     `;
     const modes = Array.from(bar.querySelectorAll("[data-m-mode]"));
@@ -185,6 +200,8 @@ export function mountMobileMapHud(
           ctrl.app?.switchMapSubView?.("custom");
         } else if (mode === "globe") {
           if (engine) engine._globeOverviewPinned = true;
+          setLayersOpen(false);
+          ctrl.collapseMainSheetToPeek?.();
           if (ctrl.getState?.()?.mapSubView === "custom") ctrl.app?.switchMapSubView?.("world");
           ctrl.app?.mapEngine?.flyToGlobe?.();
         } else {
@@ -229,28 +246,52 @@ export function mountMobileMapHud(
       viewMap.appendChild(rail);
     }
     rail.innerHTML = `
-      <div class="mc-m-rail-group" data-m-rail-group="locate" role="group" aria-label="定位与空间">
+      <div class="mc-m-rail-group" data-m-rail-group="locate" role="group" aria-label="定位控制">
         <button type="button" class="mc-m-rail-btn" id="btn-m-rail-locate-role" title="定位到伙伴所在位置" aria-label="定位TA">${mcIcon("locate")}</button>
         <button type="button" class="mc-m-rail-btn" id="btn-m-rail-locate-user" title="单击定位自己，双击或长按双城全景" aria-label="我的位置">${mcIcon("phone")}</button>
-        <button type="button" class="mc-m-rail-btn is-accent" id="btn-m-rail-indoor" title="推门进入当前地点的室内空间" aria-label="进屋" hidden>${mcIcon("home")}</button>
       </div>
-      <div class="mc-m-rail-group" data-m-rail-group="layers" role="group" aria-label="图层叠加与立体倾角">
-        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-trails" title="显示或隐藏交通足迹弧线" aria-label="足迹" aria-pressed="true">${mcIcon("footprints")}</button>
-        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-fog" title="切换认知迷雾覆盖" aria-label="迷雾" aria-pressed="false">${mcIcon("fog")}</button>
-        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-photos" title="显示或隐藏地点照片墙" aria-label="照片" aria-pressed="false">${mcIcon("camera")}</button>
-        <button type="button" class="mc-m-rail-btn mc-m-rail-tilt" id="btn-m-rail-tilt" title="平滑切换 2D 俯视 / 3D 立体倾角" aria-label="切换 2D 或 3D 视角" aria-pressed="true"><span class="mc-m-tilt-code" id="mc-m-tilt-code">3D</span></button>
-      </div>
-      <div class="mc-m-rail-group mc-m-rail-zoom" data-m-rail-group="zoom" role="group" aria-label="单手缩放">
-        <button type="button" class="mc-m-rail-btn mc-m-rail-zoom-btn" id="btn-m-rail-zoom-in" title="放大视角" aria-label="放大">＋</button>
-        <button type="button" class="mc-m-rail-btn mc-m-rail-zoom-btn" id="btn-m-rail-zoom-out" title="缩小视角" aria-label="缩小">－</button>
-      </div>
-      <div class="mc-m-rail-group" data-m-rail-group="more" role="group" aria-label="更多地图工具">
-        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-tools" title="测距、街景、环绕、昼夜、离线包与渲染档位" aria-label="更多地图工具"><span aria-hidden="true">⋯</span></button>
+      <div class="mc-m-rail-group" data-m-rail-group="layers" role="group" aria-label="图层与更多工具">
+        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-layers-toggle" aria-haspopup="dialog" aria-expanded="false" aria-controls="mc-m-layers-popover" title="切换足迹、迷雾、照片与 2D/3D 倾角" aria-label="图层">${mcIcon("layers")}</button>
+        <button type="button" class="mc-m-rail-btn" id="btn-m-rail-tools" title="缩放、测距、街景、环绕、离线包与更多地图工具" aria-label="更多地图工具">${mcIcon("ellipsis")}</button>
       </div>
     `;
 
+    let layersPop = doc.getElementById("mc-m-layers-popover");
+    if (!layersPop) {
+      layersPop = doc.createElement("div");
+      layersPop.id = "mc-m-layers-popover";
+      layersPop.className = "mc-m-layers-popover";
+      layersPop.setAttribute("role", "dialog");
+      layersPop.setAttribute("aria-label", "地图覆盖层与立体视角");
+      layersPop.hidden = true;
+      layersPop.innerHTML = `
+        <button type="button" class="mc-m-layer-pop-btn" id="btn-m-rail-trails" title="显示或隐藏交通足迹弧线" aria-label="足迹" aria-pressed="true">${mcIcon("footprints")}<span class="mc-m-layer-pop-label">足迹</span><span class="mc-m-layer-pop-dot" aria-hidden="true"></span></button>
+        <button type="button" class="mc-m-layer-pop-btn" id="btn-m-rail-fog" title="切换认知迷雾覆盖" aria-label="迷雾" aria-pressed="false">${mcIcon("fog")}<span class="mc-m-layer-pop-label">迷雾</span><span class="mc-m-layer-pop-dot" aria-hidden="true"></span></button>
+        <button type="button" class="mc-m-layer-pop-btn" id="btn-m-rail-photos" title="显示或隐藏地点照片墙" aria-label="照片" aria-pressed="false">${mcIcon("camera")}<span class="mc-m-layer-pop-label">照片</span><span class="mc-m-layer-pop-dot" aria-hidden="true"></span></button>
+        <button type="button" class="mc-m-layer-pop-btn mc-m-rail-tilt" id="btn-m-rail-tilt" title="平滑切换 2D 俯视 / 3D 立体倾角" aria-label="切换 2D 或 3D 视角" aria-pressed="true">${mcIcon("cube")}<span class="mc-m-layer-pop-label">立体视角</span><span class="mc-m-tilt-code" id="mc-m-tilt-code">3D</span></button>
+        <button type="button" class="mc-m-layer-pop-btn mc-m-layer-pop-more" id="btn-m-layers-more" title="打开底图与路线完整设置">${mcIcon("sliders")}<span class="mc-m-layer-pop-label">更多底图…</span></button>
+      `;
+      viewMap.appendChild(layersPop);
+    }
+
+    let railAux = doc.getElementById("mc-m-rail-aux");
+    if (!railAux) {
+      railAux = doc.createElement("div");
+      railAux.id = "mc-m-rail-aux";
+      railAux.className = "mc-m-rail-aux";
+      railAux.hidden = true;
+      railAux.setAttribute("aria-hidden", "true");
+      railAux.innerHTML = `
+        <button type="button" id="btn-m-rail-indoor" tabindex="-1" hidden>进屋</button>
+        <button type="button" id="btn-m-rail-zoom-in" tabindex="-1">放大</button>
+        <button type="button" id="btn-m-rail-zoom-out" tabindex="-1">缩小</button>
+      `;
+      viewMap.appendChild(railAux);
+    }
+
     rail.querySelector("#btn-m-rail-locate-role")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      setLayersOpen(false);
       ctrl.bridge?.triggerHaptic?.("light");
       ctrl.app?.locateRole?.();
     });
@@ -274,6 +315,7 @@ export function mountMobileMapHud(
     userLocBtn?.addEventListener("pointerleave", clearUserLong);
     userLocBtn?.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      setLayersOpen(false);
       clearUserLong();
       if (userLocLongFired) { userLocLongFired = false; return; }
       const nowTs = Date.now();
@@ -288,27 +330,29 @@ export function mountMobileMapHud(
       }
     });
 
-    rail.querySelector("#btn-m-rail-indoor")?.addEventListener("click", (ev) => {
+    rail.querySelector("#btn-m-rail-layers-toggle")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      ctrl.bridge?.triggerHaptic?.("medium");
-      ctrl.app?.enterIndoorForPlace?.();
+      ctrl.bridge?.triggerHaptic?.("light");
+      setLayersOpen(!layersOpen);
     });
-    rail.querySelector("#btn-m-rail-trails")?.addEventListener("click", (ev) => {
+
+    layersPop.querySelector("#btn-m-rail-trails")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
       ctrl.bridge?.triggerHaptic?.("light");
       doc.getElementById("fab-trails")?.click();
     });
-    rail.querySelector("#btn-m-rail-fog")?.addEventListener("click", (ev) => {
+    layersPop.querySelector("#btn-m-rail-fog")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
       ctrl.bridge?.triggerHaptic?.("light");
       doc.getElementById("fab-fog")?.click();
     });
-    rail.querySelector("#btn-m-rail-photos")?.addEventListener("click", (ev) => {
+    layersPop.querySelector("#btn-m-rail-photos")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
       ctrl.bridge?.triggerHaptic?.("light");
+      setLayersOpen(false);
       doc.getElementById("fab-photos")?.click();
     });
-    rail.querySelector("#btn-m-rail-tilt")?.addEventListener("click", (ev) => {
+    layersPop.querySelector("#btn-m-rail-tilt")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
       ctrl.bridge?.triggerHaptic?.("light");
       const engine = ctrl.app?.mapEngine;
@@ -322,13 +366,25 @@ export function mountMobileMapHud(
       }
       setTimeout(() => syncTiltButton(ctrl.getState?.()), 120);
     });
-    rail.querySelector("#btn-m-rail-zoom-in")?.addEventListener("click", (ev) => {
+    layersPop.querySelector("#btn-m-layers-more")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("light");
+      setLayersOpen(false);
+      ctrl.openSheet?.("layers");
+    });
+
+    railAux.querySelector("#btn-m-rail-indoor")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ctrl.bridge?.triggerHaptic?.("medium");
+      ctrl.app?.enterIndoorForPlace?.();
+    });
+    railAux.querySelector("#btn-m-rail-zoom-in")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
       ctrl.bridge?.triggerHaptic?.("light");
       if (ctrl.getState?.()?.mapSubView === "custom") ctrl.app?.customCanvas?.zoomByStep?.(1.28);
       else ctrl.app?.mapEngine?.zoomIn?.();
     });
-    rail.querySelector("#btn-m-rail-zoom-out")?.addEventListener("click", (ev) => {
+    railAux.querySelector("#btn-m-rail-zoom-out")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
       ctrl.bridge?.triggerHaptic?.("light");
       if (ctrl.getState?.()?.mapSubView === "custom") ctrl.app?.customCanvas?.zoomByStep?.(0.78);
@@ -336,9 +392,21 @@ export function mountMobileMapHud(
     });
     rail.querySelector("#btn-m-rail-tools")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      setLayersOpen(false);
       ctrl.bridge?.triggerHaptic?.("light");
       ctrl.openSheet?.("tools");
     });
+
+    const onOutsideLayersClick = (ev) => {
+      if (!layersOpen) return;
+      const target = ev.target;
+      if (layersPop.contains?.(target) || rail.querySelector("#btn-m-rail-layers-toggle")?.contains?.(target)) return;
+      setLayersOpen(false);
+    };
+    if (typeof doc.addEventListener === "function") {
+      doc.addEventListener("pointerdown", onOutsideLayersClick, { passive: true });
+      _cleanups.push(() => doc.removeEventListener?.("pointerdown", onOutsideLayersClick));
+    }
   }
 
   // 3. 底部比例尺 + 离线重连轻胶囊宿主页 + 智能指南针
@@ -588,8 +656,10 @@ export function mountMobileMapHud(
   return {
     get isSearchOpen() { return searchOpen; },
     get isHudHidden() { return hudHidden; },
+    get isLayersOpen() { return layersOpen; },
     openSearch: () => setSearchOpen(true),
     closeSearch: opts => setSearchOpen(false, opts),
+    closeLayers: () => setLayersOpen(false),
     setHudHidden,
     syncTiltButton,
     syncChrome,

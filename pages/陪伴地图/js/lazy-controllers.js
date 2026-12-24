@@ -215,7 +215,7 @@ export function attachLazyControllers(app) {
 
   app.ensureSceneGallery = () =>
     loadOnce("sceneGallery", async () => {
-      await ensureViewDom("scene", app);
+      await Promise.all([ensureViewDom("scene", app), ensureModalDom("modal-art-studio", app)]);
       const { SceneArtGallery } = await import("./scene-art-gallery.js?v=1.2.0");
       const inst = new SceneArtGallery(app);
       inst.syncFromState?.(store.state);

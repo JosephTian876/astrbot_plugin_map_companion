@@ -227,10 +227,15 @@ export class UiPanels {
   _initMobileSheetGesture() {
     const sheet = document.getElementById("mobile-sheet"), handle = document.getElementById("mobile-sheet-handle");
     if (!sheet || !handle) return;
-    let startY = 0, moved = false;
-    handle.addEventListener("pointerdown", (e) => { startY = e.clientY; moved = false; handle.setPointerCapture?.(e.pointerId); });
-    handle.addEventListener("pointermove", (e) => { if (Math.abs(e.clientY - startY) > 12) moved = true; });
+    let startY = 0, moved = false, tracking = false;
+    handle.addEventListener("pointerdown", (e) => {
+      if (sheet.dataset.mobileGestureOwned === "1" || e.target?.closest?.("button")) { tracking = false; return; }
+      tracking = true; startY = e.clientY; moved = false; handle.setPointerCapture?.(e.pointerId);
+    });
+    handle.addEventListener("pointermove", (e) => { if (tracking && Math.abs(e.clientY - startY) > 12) moved = true; });
     handle.addEventListener("pointerup", (e) => {
+      if (!tracking || sheet.dataset.mobileGestureOwned === "1" || e.target?.closest?.("button")) { tracking = false; return; }
+      tracking = false;
       const dy = e.clientY - startY, order = ["peek", "half", "full"], idx = order.indexOf(this._sheetSnap);
       this._sheetSnap = !moved ? order[(idx + 1) % order.length] : dy < -28 ? order[Math.min(order.length - 1, idx + 1)] : dy > 28 ? order[Math.max(0, idx - 1)] : this._sheetSnap;
       sheet.dataset.snap = this._sheetSnap;
@@ -278,13 +283,16 @@ export class UiPanels {
       if (inTransit) {
         const prog = formatJourneyProgress(transit);
         const pct = Math.round(prog.pct * 100);
-        setText("sidebar-transit-label", `${MODE_LABELS[transit.mode] || "通勤"}前往 ${transit.to_place_name || "下一站"}`);
+        const modeLbl = MODE_LABELS[transit.mode] || resolveTransitModeMeta(transit.active_leg_mode || transit.mode).label || "通勤";
+        const etaMins = Number.isFinite(Number(transit.eta_minutes)) ? Math.max(0, Math.round(Number(transit.eta_minutes))) : null;
+        const hudEtaText = etaMins !== null ? `${modeLbl} · 预计 ${etaMins} 分钟 · ${pct}%` : `${modeLbl} · ${prog.pillText || `${pct}%`}`;
+        setText("sidebar-transit-label", `${modeLbl}前往 ${transit.to_place_name || "下一站"}`);
         setText("sidebar-transit-eta", prog.pillText || `${pct}%`);
         const fill = document.getElementById("sidebar-transit-progress");
         if (fill) fill.style.width = `${pct}%`;
         const hFill = document.getElementById("hud-travel-eta-fill"); if (hFill) hFill.style.width = `${pct}%`;
         const hArc = document.getElementById("hud-travel-eta-arc-fg"); if (hArc) hArc.setAttribute("stroke-dashoffset", (87.96 * (1 - pct / 100)).toFixed(2));
-        setText("hud-travel-eta-pct", `${pct}%`); setText("hud-travel-eta-text", prog.pillText || `${pct}%`);
+        setText("hud-travel-eta-pct", `${pct}%`); setText("hud-travel-eta-text", hudEtaText);
       }
     }
   }
@@ -434,16 +442,19 @@ export class UiPanels {
       if (inTransit) {
         const prog = formatJourneyProgress(transit);
         const pct = Math.round(prog.pct * 100);
+        const modeLbl = MODE_LABELS[transit.mode] || resolveTransitModeMeta(transit.active_leg_mode || transit.mode).label || "通勤";
+        const etaMins = Number.isFinite(Number(transit.eta_minutes)) ? Math.max(0, Math.round(Number(transit.eta_minutes))) : null;
+        const hudEtaText = etaMins !== null ? `${modeLbl} · 预计 ${etaMins} 分钟 · ${pct}%` : `${modeLbl} · ${prog.pillText || `${pct}%`}`;
         setText(
           "sidebar-transit-label",
-          `${MODE_LABELS[transit.mode] || resolveTransitModeMeta(transit.active_leg_mode || transit.mode).label || "通勤"}前往 ${transit.to_place_name || "下一站"}`
+          `${modeLbl}前往 ${transit.to_place_name || "下一站"}`
         );
         setText("sidebar-transit-eta", prog.pillText || `${pct}%`);
         const fill = document.getElementById("sidebar-transit-progress");
         if (fill) fill.style.width = `${pct}%`;
         const hFill = document.getElementById("hud-travel-eta-fill"); if (hFill) hFill.style.width = `${pct}%`;
         const hArc = document.getElementById("hud-travel-eta-arc-fg"); if (hArc) hArc.setAttribute("stroke-dashoffset", (87.96 * (1 - pct / 100)).toFixed(2));
-        setText("hud-travel-eta-pct", `${pct}%`); setText("hud-travel-eta-text", prog.pillText || `${pct}%`);
+        setText("hud-travel-eta-pct", `${pct}%`); setText("hud-travel-eta-text", hudEtaText);
       }
     }
     renderJourneyStatusAndQueue(state, this.callbacks);
@@ -593,8 +604,15 @@ export class UiPanels {
     const followUserTz = snap.distance_arc?.timezone_mode === "follow_user" || snap.timezone_mode === "follow_user" || state.config?.role_timezone_mode === "follow_user";
     const rawTime = String(snap.local_time_label || "").trim();
     const timeText = rawTime && followUserTz && !rawTime.includes("同频") ? `${rawTime} · 同频` : rawTime;
-    const place = (snap.place_name || "").replace(/\s*\([^)]*\)/g, "");
-    const weather = `${snap.city || ""} · ${w.condition || ""} ${temp} · ${timeText}`;
+    const transit = snap.transit && typeof snap.transit === "object" ? snap.transit : null;
+    const inTransit = Boolean(transit && (snap.status === "commuting" || snap.status === "in_transit"));
+    const cleanName = (s) => String(s || "").replace(/\s*[\(（][^)）]*[\)）]\s*/g, "").trim();
+    const toName = inTransit ? cleanName(transit.to_place_name || transit.dest_city) : "";
+    const fromName = inTransit ? cleanName(transit.from_place_name || snap.place_name) : "";
+    const place = inTransit && toName ? `前往 ${toName}` : cleanName(snap.place_name);
+    const originLead = snap.city || fromName || "";
+    const weatherCore = [w.condition || "", temp].filter(Boolean).join(" ").trim();
+    const weather = [originLead, weatherCore, timeText].filter(Boolean).join(" · ");
     const pt = document.getElementById("sheet-place-title"); if (pt) pt.textContent = place;
     const wl = document.getElementById("sheet-weather-line"); if (wl) wl.textContent = weather;
     if (typeof window === "undefined") return;

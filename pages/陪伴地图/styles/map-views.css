@@ -64,7 +64,9 @@
   -webkit-touch-callout: none;
 }
 
-#slot-tier1-maplibre {
+#slot-tier1-maplibre,
+#slot-tier1-maplibre .maplibregl-canvas-container,
+#slot-tier1-maplibre .maplibregl-canvas {
   touch-action: none;
   overscroll-behavior: none;
   user-select: none;
@@ -4510,22 +4512,24 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  max-width: min(480px, calc(100% - 28px));
-  padding: 7px 12px;
-  border-radius: var(--mc-r-panel);
-  background: color-mix(in srgb, var(--mc-surface-raised) 96%, transparent);
+  max-width: min(460px, calc(100% - 28px));
+  padding: 7px 11px;
+  border-radius: var(--mc-r-subcard);
+  background: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
   color: var(--mc-text-strong);
-  border: 1px solid var(--mc-line-firm);
+  border: 1px solid var(--mc-line);
   box-shadow: var(--mc-shadow-lift);
+  font-family: var(--mc-font-sans);
+  font-variant-numeric: tabular-nums;
   backdrop-filter: none;
 }
 @media (max-width: 767.98px) {
   .mc-hud-travel-eta {
-    top: 94px;
-    left: 8px;
+    top: auto;
+    left: auto;
     right: auto;
     transform: none;
-    max-width: min(490px, calc(100% - 266px));
+    max-width: 100%;
   }
 }
 .mc-hud-eta-ring {
@@ -4541,7 +4545,7 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 }
 .mc-hud-eta-arc-bg {
   fill: none;
-  stroke: var(--mc-line);
+  stroke: var(--mc-surface-sunken);
   stroke-width: 3.2;
 }
 .mc-hud-eta-arc-fg {
@@ -4555,13 +4559,14 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   position: absolute;
   font-size: 9.5px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   color: var(--mc-text-strong);
 }
 .mc-hud-eta-body {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  min-width: 140px;
+  gap: 2px;
+  min-width: 0;
   flex: 1 1 auto;
 }
 .mc-hud-eta-top {
@@ -4572,14 +4577,22 @@ body.map-interacting #map-layer-world .mc-fab-btn {
   font-size: var(--mc-text-xs);
 }
 .mc-hud-eta-label {
+  font-size: 13px;
   font-weight: 600;
+  line-height: 1.25;
+  color: var(--mc-text-strong);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .mc-hud-eta-time {
-  font-size: var(--mc-text-2xs);
-  color: var(--mc-accent-ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--mc-text-soft);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .mc-hud-eta-track {
@@ -4589,7 +4602,21 @@ body.map-interacting #map-layer-world .mc-fab-btn {
 .mc-hud-eta-cta {
   flex: 0 0 auto;
   white-space: nowrap;
-  border-radius: var(--mc-r-control);
+  height: 28px;
+  min-height: 28px;
+  padding: 0 11px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: var(--mc-r-pill);
+  background: var(--mc-accent-quiet);
+  color: var(--mc-accent-ink);
+  border: 1px solid color-mix(in srgb, var(--mc-accent) 26%, transparent);
+}
+.mc-hud-eta-cta:hover,
+.mc-hud-eta-cta:active {
+  background: var(--mc-accent-solid);
+  color: var(--mc-on-solid);
+  border-color: transparent;
 }
 
 /* Dual-City Routine & Weather Resonance Strip */

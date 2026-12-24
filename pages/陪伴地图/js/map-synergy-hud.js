@@ -193,7 +193,7 @@ export function resolveActiveTravelEtaState(state = {}) {
       modeLabel,
       pct,
       etaMinutes: etaMin,
-      etaText: etaMin !== null ? `约 ${etaMin} 分钟 · ${pct}%` : `${pct}%`,
+      etaText: etaMin !== null ? `${modeLabel} · 预计 ${etaMin} 分钟 · ${pct}%` : `${modeLabel} · ${pct}%`,
       coPresent: Boolean(!isGroup && snap?.co_present),
       showAccompanyCta: Boolean(!isGroup && !snap?.co_present),
     };
@@ -231,7 +231,7 @@ export function resolveActiveTravelEtaState(state = {}) {
         modeLabel,
         pct,
         etaMinutes: etaMin,
-        etaText: etaMin !== null ? `预计 ${etaMin} 分钟 · ${pct}%` : `${modeLabel} · ${pct}%`,
+        etaText: etaMin !== null ? `${modeLabel} · 预计 ${etaMin} 分钟 · ${pct}%` : `${modeLabel} · ${pct}%`,
         coPresent: Boolean(snap?.co_present),
         showAccompanyCta: Boolean(!snap?.co_present),
       };
@@ -242,17 +242,20 @@ export function resolveActiveTravelEtaState(state = {}) {
 
 export function renderTravelEtaHud(containerEl, state, { onAccompanyDeparture = null } = {}) {
   if (!containerEl || typeof document === "undefined") return null;
+  const viewMap = typeof document.getElementById === "function" ? document.getElementById("view-map") : null;
   const info = resolveActiveTravelEtaState(state);
   if (!info.active) {
     containerEl._mcEtaInfo = null;
     containerEl.hidden = true;
+    viewMap?.classList?.toggle?.("is-travel-eta-visible", false);
     return info;
   }
   containerEl.hidden = false;
+  viewMap?.classList?.toggle?.("is-travel-eta-visible", true);
   const offset = (ETA_RING_CIRCUMFERENCE * (1 - info.pct / 100)).toFixed(2);
   const headline = info.actor === "owner"
-    ? `你在途中 · ${info.modeLabel}前往 ${info.destination}`
-    : `${info.modeLabel}前往 ${info.destination}`;
+    ? `你在途中 · 前往 ${info.destination}`
+    : `前往 ${info.destination}`;
   const ctaLabel = info.actor === "companion"
     ? "去陪TA"
     : `让 ${info.roleName} 陪我出发`;
@@ -267,13 +270,8 @@ export function renderTravelEtaHud(containerEl, state, { onAccompanyDeparture = 
         <span class="mc-hud-eta-pct" id="hud-travel-eta-pct">${info.pct}%</span>
       </div>
       <div class="mc-hud-eta-body">
-        <div class="mc-hud-eta-top">
-          <span class="mc-hud-eta-label" id="hud-travel-eta-label">${esc(headline)}</span>
-          <span class="mc-hud-eta-time" id="hud-travel-eta-text">${esc(info.etaText)}</span>
-        </div>
-        <div class="mc-progress-track mc-hud-eta-track">
-          <div class="mc-progress-fill" id="hud-travel-eta-fill" style="width:${info.pct}%"></div>
-        </div>
+        <div class="mc-hud-eta-label" id="hud-travel-eta-label">${esc(headline)}</div>
+        <div class="mc-hud-eta-time" id="hud-travel-eta-text">${esc(info.etaText)}</div>
       </div>
       <button type="button" class="mc-btn mc-btn-primary mc-btn-xs mc-hud-eta-cta" id="btn-hud-accompany-departure">${esc(ctaLabel)}</button>
     `;
@@ -289,8 +287,6 @@ export function renderTravelEtaHud(containerEl, state, { onAccompanyDeparture = 
     if (lblEl && lblEl.textContent !== headline) lblEl.textContent = headline;
     const txtEl = containerEl.querySelector("#hud-travel-eta-text");
     if (txtEl && txtEl.textContent !== info.etaText) txtEl.textContent = info.etaText;
-    const fillEl = containerEl.querySelector("#hud-travel-eta-fill");
-    if (fillEl) fillEl.style.width = `${info.pct}%`;
   }
   containerEl._mcEtaInfo = info;
   const ctaBtn = containerEl.querySelector("#btn-hud-accompany-departure");

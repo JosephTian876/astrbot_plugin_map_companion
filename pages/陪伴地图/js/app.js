@@ -700,6 +700,7 @@ class MapCompanionApp {
       mod.renderTravelEtaHud(document.getElementById("hud-travel-eta"), latest, {
         onAccompanyDeparture: (etaInfo) => this.accompanyDeparture(etaInfo),
       });
+      this.mapEngine?.refreshMarkerVisibility?.();
       const dcOpts = {
         onOpenQuickChat: (ctx) => this.mobileUx?.bridge?.openQuickChat?.(ctx) || false,
         apiClient,

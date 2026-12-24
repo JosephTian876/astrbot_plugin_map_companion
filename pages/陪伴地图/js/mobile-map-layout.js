@@ -38,9 +38,9 @@ export function watchMobileMapLayout(doc, win, onLayout) {
     const peek = parseFloat(win.getComputedStyle(view).getPropertyValue("--mc-m-sheet-peek")) || 74;
     const bottomSpace = Math.max(38, bottom.offsetHeight);
     const railRoom = view.clientHeight - peek - bottomSpace - 16 - railStart;
-    view.classList.toggle("is-compact-tools", (compact && bar.clientWidth <= 460) || railRoom < 202);
+    view.classList.toggle("is-compact-tools", (compact && bar.clientWidth <= 460) || railRoom < 144);
     view.dataset.modeLabels = mode;
-    view.dataset.railLayout = railRoom >= 388 ? "single" : railRoom >= 222 ? "double" : "short";
+    view.dataset.railLayout = railRoom >= 196 ? "single" : "short";
     view.style.setProperty("--mc-m-quick-top", quickTop + "px");
     view.style.setProperty("--mc-m-tools-top", railStart + "px");
     view.style.setProperty("--mc-m-bottom-space", bottomSpace + "px");

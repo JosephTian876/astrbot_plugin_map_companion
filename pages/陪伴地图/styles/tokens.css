@@ -113,8 +113,8 @@
   --mc-dur-slow: 420ms;
 
   /* 3D 地球深空与场景暗幕 + 6 主题自适应磨砂纸感玻璃 HUD 语义令牌（浅色主题同源暖白纸感，仅暗底图/深色主题切深色磨砂） */
-  --mc-space-bg: #03060f;
-  --mc-space-radial: radial-gradient(circle at 50% 50%, #0d1b36 0%, #060e1f 56%, #02050c 100%);
+  --mc-space-bg: #1e2c42;
+  --mc-space-radial: radial-gradient(circle at 50% 48%, #344a6b 0%, #24354f 54%, #1a263a 100%);
   --mc-stage-dark-bg: #141820;
   --mc-hud-surface: var(--mc-surface-raised);
   --mc-hud-surface-deep: var(--mc-surface);
@@ -602,8 +602,8 @@
   --mc-surface-soft: #1c1f28;
   --mc-surface-raised: #282c38;
   --mc-surface-sunken: #181a22;
-  --mc-veil: rgba(28, 30, 39, 0.86);
-  --mc-veil-strong: rgba(28, 30, 39, 0.95);
+  --mc-veil: rgba(28, 30, 39, 0.86); --mc-space-bg: #131c2e;
+  --mc-veil-strong: rgba(28, 30, 39, 0.95); --mc-space-radial: radial-gradient(circle at 50% 48%, #223352 0%, #162238 55%, #10192b 100%);
 
   --mc-text: #e5e6ec;
   --mc-text-strong: #f5f5f9;
@@ -710,8 +710,8 @@
   --mc-surface-soft: #242019;
   --mc-surface-raised: #332e26;
   --mc-surface-sunken: #1a1713;
-  --mc-veil: rgba(36, 32, 25, 0.88);
-  --mc-veil-strong: rgba(36, 32, 25, 0.96);
+  --mc-veil: rgba(36, 32, 25, 0.88); --mc-space-bg: #1a1e28;
+  --mc-veil-strong: rgba(36, 32, 25, 0.96); --mc-space-radial: radial-gradient(circle at 50% 48%, #2b3345 0%, #1f2533 55%, #161b26 100%);
 
   --mc-text: #e8e2d6;
   --mc-text-strong: #f5f0e6;

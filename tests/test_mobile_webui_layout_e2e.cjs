@@ -630,11 +630,15 @@ async function runSuite() {
       embed: "android",
       isAndroidEmbed: true,
       themeParam: "dark",
+      isGenericThemeParam: true,
+      locksEmbedTheme: true,
     });
     assert.deepEqual(parseEmbedParams("?embed=android&theme=light"), {
       embed: "android",
       isAndroidEmbed: true,
       themeParam: "light",
+      isGenericThemeParam: true,
+      locksEmbedTheme: true,
     });
     assert.equal(detectMobileViewport({ width: 390, height: 844 }), true);
     assert.equal(detectMobileViewport({ width: 844, height: 390 }), true);
@@ -800,7 +804,11 @@ async function runSuite() {
 
             // 1) Open via Split Pill caret (▾) and close via Escape
             await page.click("#btn-scene-custom-art-trigger");
-            await page.waitForTimeout(240);
+            await page.waitForFunction(() => {
+              const p = document.getElementById("scene-custom-art-popover");
+              return Boolean(p && !p.hidden);
+            }, null, { timeout: 4000 });
+            await page.waitForTimeout(320);
             await assertCustomArtSheetClean("split-caret");
             await page.keyboard.press("Escape");
             await page.waitForTimeout(160);
@@ -1018,14 +1026,14 @@ async function runSuite() {
       const mon = attachMonitors(page);
       try {
         await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "domcontentloaded" });
-        await page.waitForFunction(() => window.__MC_READY__ === true, null, { timeout: 10000 });
+        await page.waitForFunction(() => Boolean(window.__MC_MAP_DEBUG__?.getMap?.() && document.getElementById("sidebar-role-name")?.textContent !== "你的伙伴"), null, { timeout: 10000 });
         await page.waitForTimeout(300);
 
         const desk = await page.evaluate(() => ({
           hasMobileClass: document.documentElement.classList.contains("mc-mobile-ui"),
           sidebarW: document.getElementById("desktop-sidebar")?.getBoundingClientRect().width || 0,
-          railDisplay: window.getComputedStyle(document.getElementById("mc-mobile-map-rail")).display,
-          overflowDisplay: window.getComputedStyle(document.getElementById("btn-mobile-overflow")).display,
+          railDisplay: document.getElementById("mc-mobile-map-rail") ? window.getComputedStyle(document.getElementById("mc-mobile-map-rail")).display : "none",
+          overflowDisplay: document.getElementById("btn-mobile-overflow") ? window.getComputedStyle(document.getElementById("btn-mobile-overflow")).display : "none",
           desktopPillsDisplay: window.getComputedStyle(document.querySelector(".mc-map-top-controls")).display,
         }));
         assert.equal(desk.hasMobileClass, false, "Desktop 1440x900 must NOT have mc-mobile-ui class");
@@ -1396,6 +1404,320 @@ async function runSuite() {
         await context.close();
       }
     });
+
+    // 9. Apple Maps Redesign Matrix: 390x560 (AstrBot mobile iframe), 720x900 (squeezed narrow desktop), 390x844
+    for (const vp of [
+      { name: "390x560-astrbot-iframe", width: 390, height: 560, testPinch: true },
+      { name: "720x900-narrow-desktop", width: 720, height: 900, testPinch: false },
+      { name: "390x844-standard-mobile", width: 390, height: 844, testPinch: true },
+    ]) {
+      await testAsync(`Apple Maps Redesign (${vp.name}): 0 ETA/rail/pin collisions, <=1 search btn, single-col 4-btn rail, opaque untruncated peek, layer popover, fine zoom & pinch-zoom`, async () => {
+        stateRef.theme = "dawn";
+        stateRef.mutateBootstrap = (b) => {
+          b.config.role_timezone_mode = "follow_user";
+          b.scene_snapshot.city = "维也纳";
+          b.scene_snapshot.place_name = "斯蒂芬大教堂";
+          b.scene_snapshot.local_time_label = "17:17 CST";
+          b.scene_snapshot.weather = { condition: "阵雨", temperature_c: 5 };
+          b.scene_snapshot.status = "commuting";
+          b.scene_snapshot.co_present = false;
+          b.scene_snapshot.transit = {
+            mode: "walk",
+            active_leg_mode: "walk",
+            to_place_id: "p_cafe",
+            to_place_name: "维也纳金色大厅",
+            from_place_id: "p_home",
+            from_place_name: "斯蒂芬大教堂",
+            progress: 0.48,
+            eta_minutes: 14,
+            current_lat: 35.3212,
+            current_lng: 139.5494,
+          };
+          b.scene_snapshot.distance_arc = {
+            ...b.scene_snapshot.distance_arc,
+            timezone_mode: "follow_user",
+          };
+        };
+        const context = await browser.newContext({
+          viewport: { width: vp.width, height: vp.height },
+          hasTouch: true,
+          isMobile: true,
+        });
+        const page = await context.newPage();
+        const mon = attachMonitors(page);
+        try {
+          await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "domcontentloaded" });
+          await page.waitForFunction(() => Boolean(window.__MC_READY__ && window.__MC_MAP_DEBUG__?.getMap?.()), null, { timeout: 12000 });
+          await page.waitForFunction(() => {
+            const hud = document.getElementById("hud-travel-eta");
+            const pin = document.querySelector(".mc-role-pin-pill");
+            return Boolean(hud && !hud.hidden && pin);
+          }, null, { timeout: 10000 });
+          await page.waitForTimeout(300);
+
+          const audit = await page.evaluate(() => {
+            const isVis = (el) => {
+              if (!el) return false;
+              const st = getComputedStyle(el);
+              if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 1 && r.height > 1;
+            };
+            const area = (a, b) => {
+              if (!a || !b) return 0;
+              const x = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+              const y = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+              return Math.round(x * y);
+            };
+            const rect = (el) => {
+              if (!el || !isVis(el)) return null;
+              const r = el.getBoundingClientRect();
+              return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+            };
+            const hud = document.getElementById("hud-travel-eta");
+            const rail = document.getElementById("mc-mobile-map-rail");
+            const pin = document.querySelector(".mc-role-pin-pill");
+            const modeBar = document.getElementById("mc-m-mode-bar");
+            const modePills = document.getElementById("mc-m-mode-pills");
+            const triad = document.querySelector(".mc-triad");
+            const sheet = document.getElementById("mobile-sheet");
+            const weatherLine = document.getElementById("sheet-weather-line");
+            const sheetTitle = document.getElementById("sheet-place-title");
+            const searchButtons = [
+              document.getElementById("btn-open-global-search"),
+              document.getElementById("btn-m-mode-search"),
+            ].filter(isVis);
+            const railButtons = [...(rail?.querySelectorAll("button") || [])].filter(isVis);
+            const etaRect = rect(hud);
+            const railRect = rect(rail);
+            const pinRect = rect(pin);
+            const modeBarRect = rect(modeBar);
+            const modePillsRect = rect(modePills);
+            const sheetBg = sheet ? getComputedStyle(sheet).backgroundColor : "";
+            const map = window.__MC_MAP_DEBUG__?.getMap?.();
+            const canvas = document.querySelector("#slot-tier1-maplibre .maplibregl-canvas");
+            return {
+              vw: window.innerWidth,
+              scrollW: document.documentElement.scrollWidth,
+              visibleSearchCount: searchButtons.length,
+              railButtonIds: railButtons.map((b) => b.id),
+              railRect,
+              etaRect,
+              pinRect,
+              modeBarRect,
+              modePillsRect,
+              triadH: triad ? Math.round(triad.getBoundingClientRect().height) : 0,
+              etaHeadline: document.getElementById("hud-travel-eta-label")?.textContent?.trim() || "",
+              etaSub: document.getElementById("hud-travel-eta-text")?.textContent?.trim() || "",
+              hasRedundantLinearBar: Boolean(hud?.querySelector(".mc-hud-eta-track")),
+              pinText: pin?.textContent?.trim() || "",
+              hasPeekCta: Boolean(document.getElementById("btn-sheet-peek-cta")),
+              hasPeekChevron: Boolean(document.getElementById("btn-sheet-peek-chevron")),
+              sheetBg,
+              sheetTitleText: sheetTitle?.textContent?.trim() || "",
+              weatherText: weatherLine?.textContent?.trim() || "",
+              weatherTruncated: weatherLine ? weatherLine.scrollWidth > weatherLine.clientWidth + 1 : true,
+              overlaps: {
+                etaRail: area(etaRect, railRect),
+                etaPin: area(etaRect, pinRect),
+                etaModeBar: area(etaRect, modeBarRect),
+                railPin: area(railRect, pinRect),
+                modeBarPin: area(modeBarRect, pinRect),
+              },
+              touchActionCanvas: canvas ? getComputedStyle(canvas).touchAction : "",
+              touchZoomEnabled: Boolean(map?.touchZoomRotate?.isEnabled?.()),
+              doubleClickZoomEnabled: Boolean(map?.doubleClickZoom?.isEnabled?.()),
+              dragPanEnabled: Boolean(map?.dragPan?.isEnabled?.()),
+              pointerEventsTopStack: getComputedStyle(document.getElementById("mc-m-top-stack")).pointerEvents,
+              pointerEventsModeBar: getComputedStyle(modeBar).pointerEvents,
+              pointerEventsRail: getComputedStyle(rail).pointerEvents,
+            };
+          });
+
+          assert.ok(audit.scrollW <= audit.vw, `${vp.name} horizontal overflow: ${audit.scrollW} > ${audit.vw}`);
+          assert.ok(audit.visibleSearchCount <= 1, `${vp.name} must show <= 1 search button, got ${audit.visibleSearchCount}`);
+          assert.ok(audit.railRect && audit.railRect.width <= 52, `${vp.name} rail must be single-column <=52px wide, got ${audit.railRect?.width}px`);
+          assert.deepEqual(
+            audit.railButtonIds,
+            ["btn-m-rail-locate-role", "btn-m-rail-locate-user", "btn-m-rail-layers-toggle", "btn-m-rail-tools"],
+            `${vp.name} rail must contain strictly 4 Apple Maps buttons`
+          );
+          assert.ok(audit.triadH >= 32 && audit.triadH <= 38, `${vp.name} .mc-triad height must be ~36px, got ${audit.triadH}px`);
+          if (vp.width >= 700) {
+            assert.ok(audit.modePillsRect && audit.modePillsRect.width <= 460, `${vp.name} mode pills must stay compact (<=460px), got ${audit.modePillsRect?.width}px`);
+          }
+          assert.equal(audit.etaHeadline, "前往 维也纳金色大厅", `${vp.name} ETA line 1 must show full destination`);
+          assert.match(audit.etaSub, /步行\s*·\s*预计\s*14\s*分钟/, `${vp.name} ETA line 2 must show mode + ETA`);
+          assert.equal(audit.hasRedundantLinearBar, false, `${vp.name} ETA HUD must remove redundant linear bar`);
+          assert.ok(audit.pinText.includes("行进中") && !audit.pinText.includes("维也纳金色大厅"), `${vp.name} pin pill must not duplicate ETA destination, got "${audit.pinText}"`);
+          assert.equal(audit.hasPeekCta, false, `${vp.name} peek sheet must NOT render duplicate brown [场景] CTA`);
+          assert.equal(audit.hasPeekChevron, true, `${vp.name} peek sheet must render expand chevron`);
+          assert.match(audit.sheetBg, /^rgb\(/, `${vp.name} #mobile-sheet must be 100% opaque rgb(), got ${audit.sheetBg}`);
+          assert.equal(audit.sheetTitleText, "前往 维也纳金色大厅", `${vp.name} peek sheet title must sync with traveling destination`);
+          assert.equal(audit.weatherTruncated, false, `${vp.name} peek weather line "${audit.weatherText}" must NOT truncate`);
+          assert.deepEqual(audit.overlaps, { etaRail: 0, etaPin: 0, etaModeBar: 0, railPin: 0, modeBarPin: 0 }, `${vp.name} zero overlap required: ${JSON.stringify(audit.overlaps)}`);
+          assert.equal(audit.touchActionCanvas, "none", `${vp.name} map canvas must enforce touch-action: none`);
+          assert.equal(audit.touchZoomEnabled, true, `${vp.name} touchZoomRotate must be enabled`);
+          assert.equal(audit.doubleClickZoomEnabled, true, `${vp.name} doubleClickZoom must be enabled`);
+          assert.equal(audit.dragPanEnabled, true, `${vp.name} dragPan must be enabled`);
+          assert.equal(audit.pointerEventsTopStack, "none", `${vp.name} #mc-m-top-stack must pass through empty touches`);
+          assert.equal(audit.pointerEventsModeBar, "none", `${vp.name} #mc-m-mode-bar must pass through empty touches`);
+          assert.equal(audit.pointerEventsRail, "none", `${vp.name} #mc-mobile-map-rail must pass through gap touches`);
+
+          // Layer popover check
+          await page.click("#btn-m-rail-layers-toggle");
+          await page.waitForTimeout(140);
+          assert.equal(await page.locator("#mc-m-layers-popover").isVisible(), true, `${vp.name} layer popover must open`);
+          await page.click("#btn-m-rail-fog");
+          await page.waitForTimeout(100);
+          assert.equal(
+            await page.evaluate(() => document.getElementById("btn-m-rail-fog")?.classList.contains("is-active")),
+            true,
+            `${vp.name} toggling 迷雾 inside layer popover must activate it`
+          );
+          await page.click("#btn-m-rail-layers-toggle");
+          await page.waitForTimeout(120);
+          assert.equal(await page.locator("#mc-m-layers-popover").isVisible(), false, `${vp.name} layer popover must close cleanly`);
+
+          // Fine zoom inside ⋯ tools sheet check
+          const zBeforeTools = await page.evaluate(() => window.__MC_MAP_DEBUG__.getZoom());
+          await page.click("#btn-m-rail-tools");
+          await page.waitForTimeout(180);
+          assert.equal(await page.locator("#btn-m-tool-zoom-in").isVisible(), true, `${vp.name} fine zoom + must exist in ⋯ sheet`);
+          await page.click("#btn-m-tool-zoom-in");
+          await page.waitForTimeout(450);
+          const zAfterToolsIn = await page.evaluate(() => window.__MC_MAP_DEBUG__.getZoom());
+          assert.ok(zAfterToolsIn > zBeforeTools + 0.2, `${vp.name} fine zoom + must increase zoom (${zBeforeTools} -> ${zAfterToolsIn})`);
+          await page.click("#btn-m-bs-close");
+          await page.waitForTimeout(150);
+
+          // Peek chevron expand -> collapse cleanly back to peek!
+          await page.click("#btn-sheet-peek-chevron");
+          await page.waitForTimeout(320);
+          assert.equal(await page.evaluate(() => document.getElementById("mobile-sheet")?.dataset.snap), "half", `${vp.name} chevron click 1 must expand sheet to half`);
+          await page.click("#btn-sheet-peek-chevron");
+          await page.waitForTimeout(320);
+          assert.equal(await page.evaluate(() => document.getElementById("mobile-sheet")?.dataset.snap), "peek", `${vp.name} chevron click 2 must collapse sheet back to peek`);
+
+          // Globe space backdrop softening check (not harsh pure #000 / #030816)
+          const spaceColors = await page.evaluate(() => {
+            const st = getComputedStyle(document.documentElement);
+            return {
+              bg: st.getPropertyValue("--mc-space-bg").trim().toLowerCase(),
+              radial: st.getPropertyValue("--mc-space-radial").trim().toLowerCase(),
+            };
+          });
+          assert.equal(spaceColors.bg.includes("#000") || spaceColors.bg === "#03060f", false, `${vp.name} --mc-space-bg must be softened deep twilight slate, got ${spaceColors.bg}`);
+          assert.equal(spaceColors.radial.includes("#02050c"), false, `${vp.name} --mc-space-radial must be softened, got ${spaceColors.radial}`);
+
+          // Real Mobile Touch Pinch-to-Zoom (pinch-out & pinch-in), Double-Tap Zoom & Single-Finger Drag Pan!
+          if (vp.testPinch) {
+            const gestureRes = await page.evaluate(async () => {
+              const map = window.__MC_MAP_DEBUG__.getMap();
+              const canvas = map.getCanvas();
+              const rect = canvas.getBoundingClientRect();
+              const cx = rect.left + rect.width * 0.44;
+              const cy = rect.top + rect.height * 0.56;
+              const makeTouch = (id, x, y) => new Touch({ identifier: id, target: canvas, clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y });
+              const fireTouch = (type, touches, changed) => {
+                const ev = new TouchEvent(type, { cancelable: true, bubbles: true, touches, targetTouches: touches, changedTouches: changed });
+                canvas.dispatchEvent(ev);
+              };
+              const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+              // Stabilize at z=12 before touch gestures
+              map.jumpTo({ center: [139.5467, 35.3192], zoom: 12, pitch: 0, bearing: 0 });
+              await wait(120);
+
+              // 1) Two-finger PINCH-OUT (spread fingers apart -> zoom IN)
+              const zStartOut = map.getZoom();
+              let t1 = makeTouch(1, cx - 28, cy);
+              let t2 = makeTouch(2, cx + 28, cy);
+              fireTouch("touchstart", [t1, t2], [t1, t2]);
+              for (let i = 1; i <= 10; i++) {
+                await wait(18);
+                const dx = 28 + i * 9;
+                t1 = makeTouch(1, cx - dx, cy);
+                t2 = makeTouch(2, cx + dx, cy);
+                fireTouch("touchmove", [t1, t2], [t1, t2]);
+              }
+              fireTouch("touchend", [], [t1, t2]);
+              await wait(220);
+              const zAfterPinchOut = map.getZoom();
+
+              // 2) Two-finger PINCH-IN (bring fingers together -> zoom OUT)
+              const zStartIn = map.getZoom();
+              t1 = makeTouch(3, cx - 115, cy);
+              t2 = makeTouch(4, cx + 115, cy);
+              fireTouch("touchstart", [t1, t2], [t1, t2]);
+              for (let i = 1; i <= 10; i++) {
+                await wait(18);
+                const dx = 115 - i * 8.5;
+                t1 = makeTouch(3, cx - dx, cy);
+                t2 = makeTouch(4, cx + dx, cy);
+                fireTouch("touchmove", [t1, t2], [t1, t2]);
+              }
+              fireTouch("touchend", [], [t1, t2]);
+              await wait(220);
+              const zAfterPinchIn = map.getZoom();
+
+              // 3) Single-finger DRAG PAN
+              const cBeforePan = map.getCenter();
+              let p1 = makeTouch(5, cx, cy);
+              fireTouch("touchstart", [p1], [p1]);
+              for (let i = 1; i <= 8; i++) {
+                await wait(16);
+                p1 = makeTouch(5, cx + i * 10, cy + i * 6);
+                fireTouch("touchmove", [p1], [p1]);
+              }
+              fireTouch("touchend", [], [p1]);
+              await wait(260);
+              const cAfterPan = map.getCenter();
+              const panDelta = Math.hypot(cAfterPan.lng - cBeforePan.lng, cAfterPan.lat - cBeforePan.lat);
+
+              // 4) Double-tap zoom (two quick touch tap pairs)
+              const zBeforeDbl = map.getZoom();
+              let d1 = makeTouch(6, cx, cy);
+              fireTouch("touchstart", [d1], [d1]);
+              await wait(20);
+              fireTouch("touchend", [], [d1]);
+              await wait(70);
+              let d2 = makeTouch(7, cx, cy);
+              fireTouch("touchstart", [d2], [d2]);
+              await wait(20);
+              fireTouch("touchend", [], [d2]);
+              await wait(480);
+              const zAfterDbl = map.getZoom();
+
+              return { zStartOut, zAfterPinchOut, zStartIn, zAfterPinchIn, panDelta, zBeforeDbl, zAfterDbl };
+            });
+
+            assert.ok(
+              gestureRes.zAfterPinchOut > gestureRes.zStartOut + 0.35,
+              `${vp.name} two-finger pinch-out must zoom in (${gestureRes.zStartOut.toFixed(2)} -> ${gestureRes.zAfterPinchOut.toFixed(2)})`
+            );
+            assert.ok(
+              gestureRes.zAfterPinchIn < gestureRes.zStartIn - 0.35,
+              `${vp.name} two-finger pinch-in must zoom out (${gestureRes.zStartIn.toFixed(2)} -> ${gestureRes.zAfterPinchIn.toFixed(2)})`
+            );
+            assert.ok(
+              gestureRes.panDelta > 0.002,
+              `${vp.name} single-finger drag pan must move map center (delta=${gestureRes.panDelta})`
+            );
+            assert.ok(
+              gestureRes.zAfterDbl > gestureRes.zBeforeDbl + 0.35,
+              `${vp.name} double-tap must zoom in (${gestureRes.zBeforeDbl.toFixed(2)} -> ${gestureRes.zAfterDbl.toFixed(2)})`
+            );
+          }
+
+          assert.deepEqual(mon.consoleErrors, [], `${vp.name} console errors: ${mon.consoleErrors.join("; ")}`);
+          assert.deepEqual(mon.pageErrors, [], `${vp.name} page errors: ${mon.pageErrors.join("; ")}`);
+        } finally {
+          stateRef.mutateBootstrap = null;
+          await context.close();
+        }
+      });
+    }
   } finally {
     await browser.close();
     server.close();

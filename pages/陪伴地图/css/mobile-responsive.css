@@ -15,7 +15,10 @@
 .mc-m-search-close,
 .mc-m-rail,
 .mc-m-rail-group,
+.mc-m-layers-popover,
+.mc-m-rail-aux,
 .mc-m-locate-pop,
+.mc-sheet-peek-chevron,
 .mc-m-bottom-chrome,
 .mc-m-bottom-left,
 .mc-m-search-fallback,
@@ -119,7 +122,7 @@
    ============================================================================ */
 :root.mc-mobile-ui,
 :root[data-embed="android"] {
-  --mc-m-topbar-h: 54px;
+  --mc-m-topbar-h: 52px;
   --mc-m-sheet-peek: 74px;
 }
 
@@ -185,10 +188,10 @@
 }
 
 :root.mc-mobile-ui:not([data-embed="android"]) .mc-topbar {
-  height: calc(var(--mc-m-topbar-h, 54px) + env(safe-area-inset-top, 0px));
-  min-height: var(--mc-m-topbar-h, 54px);
-  padding: env(safe-area-inset-top, 0px) calc(4px + env(safe-area-inset-right, 0px)) 0 calc(4px + env(safe-area-inset-left, 0px));
-  gap: 4px;
+  height: calc(var(--mc-m-topbar-h, 52px) + env(safe-area-inset-top, 0px));
+  min-height: var(--mc-m-topbar-h, 52px);
+  padding: env(safe-area-inset-top, 0px) calc(10px + env(safe-area-inset-right, 0px)) 0 calc(10px + env(safe-area-inset-left, 0px));
+  gap: 8px;
   flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
@@ -223,7 +226,7 @@
 :root[data-embed="android"] .mc-topbar-left {
   flex: 1 1 auto;
   min-width: 0;
-  gap: 4px;
+  gap: 8px;
   align-items: center;
 }
 
@@ -275,7 +278,7 @@
   flex: 1 1 auto;
   min-width: 0;
   max-width: 248px;
-  height: 52px;
+  height: 36px;
   padding: 3px;
   gap: 2px;
   border-radius: var(--mc-r-track);
@@ -286,14 +289,21 @@
   position: relative;
   flex: 1 1 0;
   min-width: 44px;
-  height: 44px;
-  min-height: 44px;
-  padding: 0 4px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 8px;
   border-radius: var(--mc-r-control);
   font-size: 12.5px;
   font-weight: 500;
   gap: 0;
   justify-content: center;
+}
+
+:root.mc-mobile-ui .mc-triad-btn::before,
+:root[data-embed="android"] .mc-triad-btn::before {
+  content: "";
+  position: absolute;
+  inset: -7px 0;
 }
 
 :root.mc-mobile-ui .mc-triad-btn.has-mobile-short > span:not(.mc-triad-short),
@@ -312,7 +322,7 @@
 :root.mc-mobile-ui .mc-topbar-right,
 :root[data-embed="android"] .mc-topbar-right {
   flex: 0 0 auto;
-  gap: 3px;
+  gap: 2px;
   align-items: center;
 }
 
@@ -329,14 +339,34 @@
   min-width: 44px;
   min-height: 44px;
   padding: 0;
-  border-radius: var(--mc-r-md);
+  border-radius: var(--mc-r-control);
   align-items: center;
   justify-content: center;
-  font-size: 15px;
-  border: 1px solid var(--mc-line-firm);
-  background: var(--mc-surface-soft);
+  font-size: 17px;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
   color: var(--mc-text-strong);
   cursor: pointer;
+  transition: background 140ms var(--mc-ease), transform 110ms var(--mc-ease);
+}
+
+:root.mc-mobile-ui #btn-return-cottage:hover,
+:root.mc-mobile-ui #btn-return-cottage:active,
+:root.mc-mobile-ui #btn-open-global-search:hover,
+:root.mc-mobile-ui #btn-open-global-search:active,
+:root.mc-mobile-ui #btn-mobile-overflow:hover,
+:root.mc-mobile-ui #btn-mobile-overflow:active,
+:root[data-embed="android"] #btn-return-cottage:active,
+:root[data-embed="android"] #btn-open-global-search:active,
+:root[data-embed="android"] #btn-mobile-overflow:active {
+  background: var(--mc-surface-sunken);
+}
+
+/* 地图页顶部模式条已有原地搜索按钮 (#btn-m-mode-search)，隐去顶栏重复搜索键，全屏严格 <= 1 个可见搜索图标 */
+:root.mc-mobile-ui:not([data-embed="android"]):not([data-render-tier="text"]).mc-map-tab-active #btn-open-global-search,
+:root.mc-mobile-ui:not([data-embed="android"]):not([data-render-tier="text"]):has(#view-map.is-active) #btn-open-global-search {
+  display: none;
 }
 
 :root.mc-mobile-ui #btn-return-cottage[hidden],
@@ -492,7 +522,7 @@
   --mc-m-left: calc(10px + env(safe-area-inset-left, 0px));
   --mc-m-right: calc(10px + env(safe-area-inset-right, 0px));
   --mc-m-floor: calc(var(--mc-m-sheet-peek) + 8px + env(safe-area-inset-bottom, 0px));
-  --mc-m-rail-space: 94px;
+  --mc-m-rail-space: 48px;
   --mc-m-credits-bottom: calc(var(--mc-m-floor) + var(--mc-m-bottom-space, 38px) + 6px);
 }
 :root[data-embed="android"] #view-map {
@@ -598,12 +628,13 @@
   min-height: 32px;
 }
 
-/* 顶部单行可横滑底图模式胶囊条 + 原地平滑展开搜索框（6 套主题自适应 · 0 backdrop-filter） */
+/* 顶部单行紧凑自适应底图模式胶囊条 + 原地平滑展开搜索框（Apple Maps 双阶圆角 · 0 backdrop-filter） */
 :root.mc-mobile-ui .mc-m-mode-bar,
 :root[data-embed="android"] .mc-m-mode-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 8px;
   position: absolute;
   top: 8px;
   left: calc(10px + env(safe-area-inset-left, 0px));
@@ -621,17 +652,27 @@
 :root.mc-mobile-ui .mc-m-mode-pills,
 :root[data-embed="android"] .mc-m-mode-pills {
   pointer-events: auto;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: 100%;
   min-width: 0;
-  height: 44px;
+  height: 42px;
   display: flex;
   align-items: center;
   gap: 2px;
   padding: 3px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
   border-radius: var(--mc-r-pill);
-  background: var(--mc-veil-strong);
-  border: 1px solid var(--mc-line-firm);
-  box-shadow: 0 4px 16px rgba(18, 22, 30, 0.14);
+  background: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
+  border: 1px solid var(--mc-line);
+  box-shadow: 0 3px 14px rgba(60, 48, 34, 0.11);
+}
+
+:root.mc-mobile-ui .mc-m-mode-pills::-webkit-scrollbar,
+:root[data-embed="android"] .mc-m-mode-pills::-webkit-scrollbar {
+  display: none;
 }
 
 /* Keep both labels measurable when Android changes the actual text size. */
@@ -670,15 +711,16 @@
 
 :root.mc-mobile-ui .mc-m-mode-pill,
 :root[data-embed="android"] .mc-m-mode-pill {
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-width: 0;
   height: 36px;
   min-height: 36px;
-  padding: 0;
+  padding: 0 11px;
   border-radius: var(--mc-r-pill);
   border: 0;
   background: transparent;
   color: var(--mc-text-strong);
+  font-family: var(--mc-font-sans);
   font-size: 0.8125rem;
   font-weight: 600;
   line-height: 1;
@@ -688,6 +730,13 @@
   justify-content: center;
   cursor: pointer;
   transition: background 150ms var(--mc-ease), color 150ms var(--mc-ease), transform 110ms var(--mc-ease);
+}
+
+@media (max-width: 420px) {
+  :root.mc-mobile-ui .mc-m-mode-pill,
+  :root[data-embed="android"] .mc-m-mode-pill {
+    padding: 0 8px;
+  }
 }
 
 :root.mc-mobile-ui .mc-m-mode-pill:active,
@@ -723,12 +772,12 @@
   padding: 0;
   margin: 0;
   border-radius: 50%;
-  border: 1px solid var(--mc-line-firm);
-  background: var(--mc-veil-strong);
+  border: 1px solid var(--mc-line);
+  background: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
   color: var(--mc-text-strong);
-  font-size: 15px;
+  font-size: 16px;
   line-height: 1;
-  box-shadow: 0 4px 14px rgba(18, 22, 30, 0.14);
+  box-shadow: 0 3px 14px rgba(60, 48, 34, 0.11);
   cursor: pointer;
   flex-shrink: 0;
   transition: transform 120ms var(--mc-ease), background 140ms var(--mc-ease), border-color 140ms var(--mc-ease);
@@ -973,13 +1022,15 @@
   display: none;
 }
 
-/* 美学封神 #5: 移动端统一顶栏垂直 Flex 浮条堆栈（ETA / 测距 / WebGL 提示自动顺排，彻底零碰撞） */
+/* 移动端统一顶栏垂直 Flex 浮条堆栈（ETA / 测距 / WebGL 提示唯一坐标真相源，彻底零碰撞） */
 :root.mc-mobile-ui .mc-m-top-stack,
 :root[data-embed="android"] .mc-m-top-stack {
   position: absolute;
-  top: 58px;
-  left: calc(10px + env(safe-area-inset-left, 0px));
-  right: calc(62px + env(safe-area-inset-right, 0px));
+  top: var(--mc-m-tools-top, 58px);
+  left: var(--mc-m-left, calc(10px + env(safe-area-inset-left, 0px)));
+  right: 62px;
+  right: calc(var(--mc-m-right, calc(10px + env(safe-area-inset-right, 0px))) + var(--mc-m-rail-space, 48px) + 8px);
+  max-width: 440px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -988,7 +1039,7 @@
 }
 
 :root[data-embed="android"] .mc-m-top-stack {
-  top: calc(58px + env(safe-area-inset-top, 0px));
+  top: var(--mc-m-tools-top, calc(58px + env(safe-area-inset-top, 0px)));
 }
 
 :root.mc-mobile-ui .mc-m-top-stack > *,
@@ -1064,18 +1115,25 @@
   display: none;
 }
 
-/* 实时出行 ETA 进度 HUD（避让右侧 42px 图标轨，严格零碰撞） */
+/* 实时出行 ETA 进度 HUD（严格由 .mc-m-top-stack 单源定位，零相对偏移碰撞） */
 :root.mc-mobile-ui .mc-hud-travel-eta,
 :root[data-embed="android"] .mc-hud-travel-eta {
   display: flex;
-  left: 12px;
-  right: 62px;
-  top: 62px;
+  position: relative;
+  top: auto;
+  left: auto;
+  right: auto;
   transform: none;
-  max-width: none;
-  width: auto;
-  padding: 6px 10px;
-  gap: 8px;
+  max-width: 100%;
+  width: 100%;
+  padding: 7px 10px;
+  gap: 9px;
+  border-radius: var(--mc-r-subcard);
+  background: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
+  border: 1px solid var(--mc-line);
+  box-shadow: 0 3px 14px rgba(60, 48, 34, 0.11);
+  font-family: var(--mc-font-sans);
+  font-variant-numeric: tabular-nums;
   box-sizing: border-box;
   overflow: hidden;
 }
@@ -1088,6 +1146,7 @@
 :root.mc-mobile-ui .mc-hud-travel-eta .mc-hud-eta-body,
 :root[data-embed="android"] .mc-hud-travel-eta .mc-hud-eta-body {
   min-width: 0;
+  gap: 2px;
 }
 
 :root.mc-mobile-ui .mc-hud-travel-eta .mc-hud-eta-top,
@@ -1099,39 +1158,54 @@
 :root.mc-mobile-ui .mc-hud-travel-eta .mc-hud-eta-label,
 :root[data-embed="android"] .mc-hud-travel-eta .mc-hud-eta-label {
   min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* 右侧拇指顺手 4 组分段浮钮轨（温润半透实底卡 · 0 backdrop-filter · 精准触控） */
+:root.mc-mobile-ui .mc-hud-travel-eta .mc-hud-eta-time,
+:root[data-embed="android"] .mc-hud-travel-eta .mc-hud-eta-time {
+  min-width: 0;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--mc-text-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 右侧 Apple Maps 极简单列 2 胶囊 4 钮轨（永不拆双列 · 高不透暖纸卡 · 0 backdrop-filter） */
 :root.mc-mobile-ui .mc-m-rail,
 :root[data-embed="android"] .mc-m-rail {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   position: absolute;
-  top: 58px;
-  right: calc(10px + env(safe-area-inset-right, 0px));
+  top: var(--mc-m-tools-top, 58px);
+  right: var(--mc-m-right, calc(10px + env(safe-area-inset-right, 0px)));
   z-index: 25;
+  pointer-events: none;
   transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 :root[data-embed="android"] .mc-m-rail {
-  top: calc(58px + env(safe-area-inset-top, 0px));
+  top: var(--mc-m-tools-top, calc(58px + env(safe-area-inset-top, 0px)));
 }
 
 :root.mc-mobile-ui .mc-m-rail-group,
 :root[data-embed="android"] .mc-m-rail-group {
+  pointer-events: auto;
   display: flex;
   flex-direction: column;
   align-items: center;
   width: 44px;
   border-radius: var(--mc-r-subcard);
-  border: 0;
-  background: var(--mc-veil-strong);
-  box-shadow: 0 0 0 1px var(--mc-line-firm), 0 4px 16px rgba(18, 22, 30, 0.14);
+  border: 1px solid var(--mc-line);
+  background: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
+  box-shadow: 0 3px 14px rgba(60, 48, 34, 0.11);
   overflow: hidden;
 }
 
@@ -1150,11 +1224,106 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 16px;
+  font-size: 17px;
   line-height: 1;
   padding: 0;
   cursor: pointer;
   transition: transform 110ms var(--mc-ease), background 140ms var(--mc-ease), color 140ms var(--mc-ease);
+}
+
+:root.mc-mobile-ui .mc-m-rail-btn.is-popover-open,
+:root[data-embed="android"] .mc-m-rail-btn.is-popover-open {
+  background: var(--mc-accent-quiet);
+  color: var(--mc-accent-ink);
+}
+
+:root.mc-mobile-ui .mc-m-layers-popover,
+:root[data-embed="android"] .mc-m-layers-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  position: absolute;
+  top: calc(var(--mc-m-tools-top, 58px) + 96px);
+  right: calc(var(--mc-m-right, calc(10px + env(safe-area-inset-right, 0px))) + 52px);
+  min-width: 152px;
+  padding: 6px;
+  border-radius: var(--mc-r-subcard);
+  border: 1px solid var(--mc-line);
+  background: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
+  box-shadow: var(--mc-shadow-lift);
+  z-index: 30;
+  font-family: var(--mc-font-sans);
+}
+
+:root[data-embed="android"] .mc-m-layers-popover {
+  top: calc(var(--mc-m-tools-top, calc(58px + env(safe-area-inset-top, 0px))) + 96px);
+}
+
+:root.mc-mobile-ui .mc-m-layers-popover[hidden],
+:root[data-embed="android"] .mc-m-layers-popover[hidden],
+.mc-m-rail-aux {
+  display: none !important;
+}
+
+:root.mc-mobile-ui .mc-m-layer-pop-btn,
+:root[data-embed="android"] .mc-m-layer-pop-btn {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--mc-r-control);
+  background: transparent;
+  color: var(--mc-text-strong);
+  font-family: var(--mc-font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms var(--mc-ease), color 140ms var(--mc-ease);
+}
+
+:root.mc-mobile-ui .mc-m-layer-pop-btn:hover,
+:root.mc-mobile-ui .mc-m-layer-pop-btn:active,
+:root[data-embed="android"] .mc-m-layer-pop-btn:active {
+  background: var(--mc-surface-sunken);
+}
+
+:root.mc-mobile-ui .mc-m-layer-pop-btn.is-active,
+:root[data-embed="android"] .mc-m-layer-pop-btn.is-active {
+  background: var(--mc-accent-quiet);
+  color: var(--mc-accent-ink);
+  font-weight: 600;
+}
+
+:root.mc-mobile-ui .mc-m-layer-pop-label,
+:root[data-embed="android"] .mc-m-layer-pop-label {
+  flex: 1 1 auto;
+  white-space: nowrap;
+}
+
+:root.mc-mobile-ui .mc-m-layer-pop-dot,
+:root[data-embed="android"] .mc-m-layer-pop-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mc-line-firm);
+  flex-shrink: 0;
+}
+
+:root.mc-mobile-ui .mc-m-layer-pop-btn.is-active .mc-m-layer-pop-dot,
+:root[data-embed="android"] .mc-m-layer-pop-btn.is-active .mc-m-layer-pop-dot {
+  background: var(--mc-accent-solid);
+}
+
+:root.mc-mobile-ui .mc-m-layer-pop-more,
+:root[data-embed="android"] .mc-m-layer-pop-more {
+  margin-top: 3px;
+  border-top: 1px solid var(--mc-line);
+  border-radius: var(--mc-r-control);
+  color: var(--mc-text-soft);
 }
 
 :root.mc-mobile-ui .mc-m-rail-group[data-m-rail-group="locate"] .mc-m-rail-btn,
@@ -1310,14 +1479,7 @@
 }
 
 @media (max-height: 375px) and (min-width: 450px) {
-  :root.mc-mobile-ui #view-map { --mc-m-rail-space: 140px; }
-  #view-map[data-rail-layout="short"] #mc-mobile-map-rail {
-    grid-template-rows: auto 1fr;
-  }
-  #view-map[data-rail-layout="short"] [data-m-rail-group="layers"] { grid-area: 1 / 1 / 3 / 2; }
-  #view-map[data-rail-layout="short"] [data-m-rail-group="locate"] { grid-area: 1 / 2 / 3 / 3; }
-  #view-map[data-rail-layout="short"] [data-m-rail-group="zoom"] { grid-area: 1 / 3; }
-  #view-map[data-rail-layout="short"] [data-m-rail-group="more"] { grid-area: 2 / 3; }
+  :root.mc-mobile-ui #view-map { --mc-m-rail-space: 48px; }
 }
 
 #btn-m-quick-map { display: none; }
@@ -1345,7 +1507,8 @@
   color: var(--mc-text-strong);
   font-size: 12px;
 }
-:root.mc-mobile-ui #view-map.is-compact-tools .mc-role-pin-pill {
+:root.mc-mobile-ui #view-map.is-compact-tools .mc-role-pin-pill,
+:root.mc-mobile-ui #view-map .mc-role-pin-pill.is-repositioned {
   position: absolute;
   top: calc(100% + var(--mc-label-y, 4px));
   translate: var(--mc-label-x, 0px) 0;
@@ -1353,7 +1516,8 @@
   max-width: calc(100vw - 44px);
   margin: 0;
 }
-:root.mc-mobile-ui #view-map.is-compact-tools .mc-role-pin-pill.is-obscured {
+:root.mc-mobile-ui #view-map.is-compact-tools .mc-role-pin-pill.is-obscured,
+:root.mc-mobile-ui #view-map .mc-role-pin-pill.is-obscured {
   visibility: hidden;
 }
 :root.mc-mobile-ui #view-map.is-compact-tools .mc-ml-pin { min-height: 44px; }
@@ -1381,30 +1545,20 @@
   border-color: var(--mc-accent);
 }
 
-/* Keep all four button groups above the compass at each actual map height. */
+/* 永远保持 Apple Maps 单列 2 胶囊 4 钮，绝不拆为双列 */
 :root.mc-mobile-ui #mc-mobile-map-rail {
   top: var(--mc-m-tools-top, 58px);
   right: var(--mc-m-right);
   max-height: calc(100% - var(--mc-m-tools-top, 58px) - var(--mc-m-credits-bottom));
-  overflow-y: auto;
-  scrollbar-width: thin;
+  overflow: visible;
 }
 :root.mc-mobile-ui #mc-mobile-map-rail .mc-m-rail-group { flex-shrink: 0; }
-#view-map:is([data-rail-layout="double"], [data-rail-layout="short"]) #mc-mobile-map-rail {
-  display: grid;
-  grid-template-columns: auto auto;
-  align-items: start;
+#view-map[data-rail-layout="short"] #mc-mobile-map-rail {
   gap: 5px;
 }
-#mc-mobile-map-rail [data-m-rail-group="layers"] { grid-area: 1 / 1; }
-#mc-mobile-map-rail [data-m-rail-group="locate"] { grid-area: 1 / 2; }
-#mc-mobile-map-rail [data-m-rail-group="zoom"] { grid-area: 2 / 1; }
-#mc-mobile-map-rail [data-m-rail-group="more"] { grid-area: 2 / 2; }
 #view-map[data-rail-layout="short"] #mc-mobile-map-rail .mc-m-rail-btn {
-  height: 30px;
-}
-#view-map[data-rail-layout="double"] #mc-mobile-map-rail .mc-m-rail-btn {
-  height: 35px;
+  height: 38px;
+  min-height: 38px;
 }
 
 /* 底部极简比例尺 + 非侵入式离线重连胶囊 + 旋转时浮现的迷你指南针 */
@@ -1450,16 +1604,17 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: var(--mc-r-sm);
-  background: var(--mc-veil-strong);
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--mc-r-pill);
+  background: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
   border: 1px solid var(--mc-line);
   color: var(--mc-text-strong);
+  font-family: var(--mc-font-sans);
   font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  box-shadow: 0 2px 8px rgba(18, 22, 30, 0.12);
+  box-shadow: 0 2px 10px rgba(60, 48, 34, 0.10);
 }
 
 :root.mc-mobile-ui .mc-m-scale-line,
@@ -1482,13 +1637,13 @@
   min-width: 44px;
   min-height: 44px;
   border-radius: 50%;
-  border: 1px solid var(--mc-line-firm);
-  background: var(--mc-veil-strong);
+  border: 1px solid var(--mc-line);
+  background: color-mix(in srgb, var(--mc-surface-raised) 98%, transparent);
   color: var(--mc-text-strong);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 4px 14px rgba(18, 22, 30, 0.16);
+  box-shadow: 0 3px 14px rgba(60, 48, 34, 0.12);
   cursor: pointer;
 }
 
@@ -1574,7 +1729,7 @@
   #mc-mobile-bottom-sheet .mc-m-bs-body { padding-block: 3px; }
 }
 
-/* 三档丝滑拖拽 Apple-Maps Bottom Sheet (peek 70px / half 46dvh / full 82dvh) */
+/* 三档丝滑拖拽 Apple-Maps Bottom Sheet (100% 不透明暖纸底，彻底零街名透字) */
 :root.mc-mobile-ui .mc-mobile-sheet,
 :root[data-embed="android"] .mc-mobile-sheet {
   display: flex;
@@ -1583,12 +1738,12 @@
   left: 0;
   right: 0;
   bottom: 0;
-  background: var(--mc-veil-strong);
-  border-top: 1px solid var(--mc-line-firm);
+  background: var(--mc-surface);
+  border-top: 1px solid var(--mc-line);
   border-radius: var(--mc-r-stage) var(--mc-r-stage) 0 0;
-  box-shadow: 0 -8px 28px rgba(18, 22, 30, 0.15);
+  box-shadow: 0 -6px 24px rgba(60, 48, 34, 0.10);
   z-index: var(--mc-z-sheet, 45);
-  max-height: calc(100dvh - var(--mc-m-topbar-h, 44px) - 8px);
+  max-height: calc(100dvh - var(--mc-m-topbar-h, 52px) - 8px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
   overflow: hidden;
   touch-action: none;
@@ -1713,37 +1868,63 @@
 
 :root.mc-mobile-ui .mc-sheet-place-title,
 :root[data-embed="android"] .mc-sheet-place-title {
-  font-size: 15px;
+  font-family: var(--mc-font-sans);
+  font-size: 14.5px;
+  font-weight: 600;
   line-height: 1.25;
-}
-
-:root.mc-mobile-ui #sheet-weather-line,
-:root[data-embed="android"] #sheet-weather-line {
-  font-size: 11.5px;
+  color: var(--mc-text-strong);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-:root.mc-mobile-ui #btn-sheet-peek-cta,
-:root[data-embed="android"] #btn-sheet-peek-cta {
+:root.mc-mobile-ui #sheet-weather-line,
+:root[data-embed="android"] #sheet-weather-line {
+  font-family: var(--mc-font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--mc-text-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root.mc-mobile-ui .mc-sheet-peek-chevron,
+:root[data-embed="android"] .mc-sheet-peek-chevron {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  min-width: 44px;
-  min-height: 44px;
-  height: auto;
-  padding: 6px 12px;
-  border-radius: var(--mc-r-md);
+  width: 32px;
+  height: 36px;
+  min-width: 32px;
+  min-height: 36px;
+  padding: 0;
   border: 0;
-  background: var(--mc-accent-solid);
-  color: var(--mc-on-solid);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  flex-shrink: 0;
+  border-radius: var(--mc-r-control);
+  background: transparent;
+  color: var(--mc-text-soft);
+  font-size: 16px;
   cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 180ms var(--mc-ease), background 140ms var(--mc-ease), color 140ms var(--mc-ease);
+}
+
+:root.mc-mobile-ui .mc-sheet-peek-chevron:hover,
+:root.mc-mobile-ui .mc-sheet-peek-chevron:active,
+:root[data-embed="android"] .mc-sheet-peek-chevron:active {
+  background: var(--mc-surface-sunken);
+  color: var(--mc-text-strong);
+}
+
+:root.mc-mobile-ui .mc-sheet-peek-chevron[aria-expanded="true"],
+:root[data-embed="android"] .mc-sheet-peek-chevron[aria-expanded="true"] {
+  transform: rotate(180deg);
+}
+
+:root.mc-mobile-ui #btn-sheet-peek-cta,
+:root[data-embed="android"] #btn-sheet-peek-cta {
+  display: none;
+  min-height: 44px;
 }
 
 #sheet-summary:focus-visible { outline: 2px solid var(--mc-accent); }
@@ -2848,10 +3029,27 @@
 }
 
 .mc-m-bs-sec-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--mc-font-sans);
   font-size: 11.5px;
   font-weight: 600;
   color: var(--mc-text-soft);
   margin-bottom: -4px;
+}
+
+.mc-m-zoom-readout {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: var(--mc-text-faint);
+}
+
+.mc-m-zoom-row .mc-m-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
 }
 
 /* 2×2 精致微缩制图 SVG 图层卡网格 */
@@ -3055,6 +3253,20 @@
     font-size: 12px;
   }
 
+  :root.mc-mobile-ui .mc-brand,
+  :root[data-embed="android"] .mc-brand {
+    max-width: 36px;
+  }
+
+  :root.mc-mobile-ui .mc-brand-mark,
+  :root[data-embed="android"] .mc-brand-mark {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+    padding: 3px;
+  }
+
   :root.mc-mobile-ui #btn-open-global-search,
   :root.mc-mobile-ui #btn-mobile-overflow,
   :root[data-embed="android"] #btn-open-global-search,
@@ -3108,22 +3320,22 @@
 
   :root.mc-mobile-ui .mc-m-top-stack,
   :root[data-embed="android"] .mc-m-top-stack {
-    top: 52px;
-    left: 10px;
-    right: 94px;
+    top: var(--mc-m-tools-top, 52px);
+    left: var(--mc-m-left, 10px);
+    right: calc(var(--mc-m-right, 10px) + var(--mc-m-rail-space, 48px) + 8px);
   }
 
   :root.mc-mobile-ui .mc-m-locate-pop,
   :root[data-embed="android"] .mc-m-locate-pop {
     top: 46px;
-    right: 92px;
+    right: 62px;
   }
 
   :root.mc-mobile-ui .mc-hud-travel-eta,
   :root[data-embed="android"] .mc-hud-travel-eta {
-    top: 46px;
-    left: 10px;
-    right: 94px;
+    top: auto;
+    left: auto;
+    right: auto;
   }
 
   :root.mc-mobile-ui .mc-sheet-handle-area,
@@ -3360,6 +3572,7 @@
 :root.mc-mobile-ui #view-map .mc-map-pill-group,
 :root.mc-mobile-ui .mc-m-rail-group,
 :root.mc-mobile-ui .mc-m-rail-btn,
+:root.mc-mobile-ui .mc-m-layers-popover,
 :root.mc-mobile-ui .mc-m-scale-pill,
 :root.mc-mobile-ui .mc-m-compass-btn,
 :root.mc-mobile-ui .mc-m-compass,
@@ -3392,6 +3605,7 @@
 :root[data-embed="android"] #view-map .mc-map-pill-group,
 :root[data-embed="android"] .mc-m-rail-group,
 :root[data-embed="android"] .mc-m-rail-btn,
+:root[data-embed="android"] .mc-m-layers-popover,
 :root[data-embed="android"] .mc-m-scale-pill,
 :root[data-embed="android"] .mc-m-compass-btn,
 :root[data-embed="android"] .mc-m-compass,
@@ -3444,6 +3658,8 @@
   max-width: 156px;
   overflow: hidden;
   text-overflow: ellipsis;
+  font-family: var(--mc-font-sans);
+  font-variant-numeric: tabular-nums;
 }
 
 /* 紧凑手机屏幕 (<=480px)：紧凑 ? 图标按钮 + 搜索栏空间最大化，杜绝占位文字半字截断 */

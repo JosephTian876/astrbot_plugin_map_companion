@@ -289,7 +289,9 @@ export function computeSolarSkyAndLight(
 
   const isGlobeZoom = Number.isFinite(Number(zoom)) && Number(zoom) < 6.5;
   const useCityTopocentric = !Number.isFinite(Number(zoom)) || Number(zoom) >= 7.0;
-  const fixedSpaceSky = { "sky-color": "#030816", "horizon-color": "#1a3c6e", "fog-color": "#081428", "sky-horizon-blend": 0.42, "horizon-fog-blend": 0.12, "fog-ground-blend": 0.02, "atmosphere-blend": 0 };
+  const fixedSpaceSky = isNightLayer
+    ? { "sky-color": "#121d31", "horizon-color": "#284974", "fog-color": "#192842", "sky-horizon-blend": 0.48, "horizon-fog-blend": 0.16, "fog-ground-blend": 0.03, "atmosphere-blend": 0 }
+    : { "sky-color": "#1e2c42", "horizon-color": "#46668f", "fog-color": "#2a3d5a", "sky-horizon-blend": 0.52, "horizon-fog-blend": 0.2, "fog-ground-blend": 0.04, "atmosphere-blend": 0 };
   const fixedSpaceLight = { anchor: "viewport", color: "#ffffff", intensity: 0.12, position: [1.15, 210, 42] };
   return {
     subsolar: sub,
@@ -349,7 +351,7 @@ export function buildClientNightStyle(tpl) {
     },
     projection: { type: "globe" },
     sky: {
-      "sky-color": "#030712", "horizon-color": "#14294f", "fog-color": "#081224",
+      "sky-color": "#121d31", "horizon-color": "#26446e", "fog-color": "#182640",
       "sky-horizon-blend": 0.56, "horizon-fog-blend": 0.22, "fog-ground-blend": 0.06,
       "atmosphere-blend": 0,
     },
@@ -381,7 +383,7 @@ export function buildClientSentinel2Style(tpl) {
     },
     projection: { type: "globe" },
     sky: {
-      "sky-color": "#06152e", "horizon-color": "#3b82d6", "fog-color": "#122c52",
+      "sky-color": "#182a45", "horizon-color": "#4676b3", "fog-color": "#233c60",
       "sky-horizon-blend": 0.52, "horizon-fog-blend": 0.20, "fog-ground-blend": 0.05,
       "atmosphere-blend": 0,
     },
@@ -411,7 +413,7 @@ export function buildClientClassicStyle(tpl) {
     },
     projection: { type: "globe" },
     sky: {
-      "sky-color": "#091f44", "horizon-color": "#4f9be0", "fog-color": "#1a3860",
+      "sky-color": "#1d3150", "horizon-color": "#588ec4", "fog-color": "#2a466e",
       "sky-horizon-blend": 0.48, "horizon-fog-blend": 0.20, "fog-ground-blend": 0.05,
       "atmosphere-blend": 0,
     },

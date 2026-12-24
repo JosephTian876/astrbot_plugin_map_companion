@@ -610,9 +610,7 @@ export function reconcileRoleMarker(mgr, map, { snap, rolePos, placeMap, avatarS
   const curPlace = placeMap?.get?.(snap.place_id);
   const roleName = snap.role_name || "你的伙伴";
   const transitMode = snap.transit?.active_leg_mode || snap.transit?.mode || "";
-  const placeName = isTransit
-    ? (snap.transit?.journey_progress_label || `前往 ${snap.transit?.to_place_name || ""}`)
-    : snap.place_name || "";
+  const placeName = isTransit ? "行进中" : (snap.place_name || "");
   const coPresent = Boolean(snap.co_present);
   const onClick = () => { if (curPlace) onSelectPlace?.(curPlace); };
 

@@ -58,6 +58,31 @@ function _bindViewDomOnce(viewKey, app) {
     document.getElementById("btn-scene-generate-art")?.addEventListener("click", () => {
       app?.generateSceneArt?.({ force: Boolean(store.state.resolvedSceneArtSrc) });
     });
+    document.getElementById("btn-scene-custom-art-trigger")?.addEventListener("click", (e) => {
+      if (!app?._lazyLoaded?.customSceneArt) {
+        e.stopPropagation();
+        app?.customSceneArt?.open?.();
+      }
+    });
+    document.getElementById("btn-scene-open-album")?.addEventListener("click", () => {
+      if (!app?._lazyLoaded?.travelAlbum) app?.travelAlbum?.open?.();
+    });
+    document.getElementById("vn-mood-pill")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      app?.moodPopover?.toggle?.(e.currentTarget);
+    });
+    for (const [id, fn] of [
+      ["btn-scene-fit-contain", (g) => g.setFitMode?.("contain")],
+      ["btn-scene-fit-cover", (g) => g.setFitMode?.("cover")],
+      ["btn-scene-crop-adjust", (g) => g.toggleCropAdjust?.()],
+      ["btn-scene-pure-art", (g) => g.togglePureArt?.()],
+      ["btn-scene-pure-exit", (g) => g.togglePureArt?.(false)],
+    ]) {
+      document.getElementById(id)?.addEventListener("click", () => {
+        if (!app?._lazyLoaded?.sceneGallery) app?.ensureSceneGallery?.().then(fn);
+      });
+    }
+    app?.mobileUx?._mountSceneMobileControls?.();
     document.getElementById("btn-scene-sync-qq")?.addEventListener("click", () => app?.syncSceneToQq?.());
     document.getElementById("btn-vn-presence-cta")?.addEventListener("click", (e) => {
       const next = e.currentTarget.dataset.nextAction || "join";

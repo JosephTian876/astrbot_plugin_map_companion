@@ -312,6 +312,7 @@ export class MobileUxController {
       if (document.querySelector("dialog[open], .mc-modal-backdrop.is-open") || this.app?.globalSearch?.isOpen) return;
       if (this._activeSheetType) this.closeSheet();
       else if (store.state?.workshopOpen || store.state?.photoWallOpen) return;
+      else if (this.mapHud?.isLayersOpen) this.mapHud.closeLayers();
       else if (this.mapHud?.isSearchOpen) this.mapHud.closeSearch();
       else if (this.mapHud?.isHudHidden) this.mapHud.setHudHidden(false);
       else return;
@@ -346,7 +347,7 @@ export class MobileUxController {
       btn.className = "mc-btn mc-btn-sm mc-btn-icon";
       btn.setAttribute("aria-label", "更多菜单");
       btn.title = "手账、工坊、设置、离线包与独立全屏页";
-      btn.innerHTML = mcIcon("menu");
+      btn.innerHTML = mcIcon("ellipsis");
       btn.addEventListener("click", () => {
         this.bridge.triggerHaptic("light");
         this.openSheet("overflow");
@@ -463,24 +464,31 @@ export class MobileUxController {
     const handle = document.getElementById("mobile-sheet-handle");
     const headerRow = handle?.querySelector(".mc-sheet-header-row");
     if (!sheet || !handle || !headerRow) return;
+    sheet.dataset.mobileGestureOwned = "1";
 
-    if (!document.getElementById("btn-sheet-peek-cta")) {
+    if (!document.getElementById("btn-sheet-peek-chevron")) {
       const moodBadge = document.getElementById("sheet-mood-badge");
       const rightWrap = document.createElement("div");
       rightWrap.className = "mc-sheet-header-right";
-      rightWrap.style.cssText = "display:inline-flex;align-items:center;gap:6px;flex-shrink:0;";
+      rightWrap.style.cssText = "display:inline-flex;align-items:center;gap:4px;flex-shrink:0;";
       if (moodBadge && moodBadge.parentElement === headerRow) rightWrap.appendChild(moodBadge);
-      const cta = document.createElement("button");
-      cta.type = "button";
-      cta.id = "btn-sheet-peek-cta";
-      cta.innerHTML = `${mcIcon("image")}<span>场景</span>`;
-      cta.addEventListener("pointerdown", (ev) => ev.stopPropagation());
-      cta.addEventListener("click", (ev) => {
+      const chevron = document.createElement("button");
+      chevron.type = "button";
+      chevron.id = "btn-sheet-peek-chevron";
+      chevron.className = "mc-sheet-peek-chevron";
+      chevron.setAttribute("aria-label", "展开或收起状态面板");
+      chevron.setAttribute("aria-expanded", "false");
+      chevron.title = "展开或收起状态详情";
+      chevron.innerHTML = mcIcon("chevronUp");
+      chevron.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+      chevron.addEventListener("pointerup", (ev) => ev.stopPropagation());
+      chevron.addEventListener("click", (ev) => {
         ev.stopPropagation();
         this.bridge.triggerHaptic("light");
-        this.app?.switchView?.("scene");
+        const nextSnap = (sheet.dataset.snap || "peek") === "peek" ? "half" : "peek";
+        applySnap(nextSnap);
       });
-      rightWrap.appendChild(cta);
+      rightWrap.appendChild(chevron);
       headerRow.appendChild(rightWrap);
     }
 
@@ -499,6 +507,7 @@ export class MobileUxController {
       sheet.style.height = "";
       sheet.dataset.snap = snap;
       summary?.setAttribute("aria-expanded", String(snap !== "peek"));
+      document.getElementById("btn-sheet-peek-chevron")?.setAttribute("aria-expanded", String(snap !== "peek"));
       if (body) {
         if (snap === "peek" && body.contains(document.activeElement)) summary?.focus({ preventScroll: true });
         body.inert = snap === "peek";
@@ -1035,9 +1044,11 @@ export class MobileUxController {
     if (!this._mounted || !state) return;
 
     const curView = state.activeView || "map";
+    document.documentElement.classList.toggle("mc-map-tab-active", curView === "map");
     if (curView !== this._lastActiveView) {
       this._lastActiveView = curView;
       if (curView !== "map") {
+        this.mapHud?.closeLayers?.();
         this.mapHud?.closeSearch?.({ restore: false });
         this.mapHud?.setHudHidden?.(false);
       }
