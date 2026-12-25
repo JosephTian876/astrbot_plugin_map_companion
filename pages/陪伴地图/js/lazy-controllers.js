@@ -333,6 +333,7 @@ export function attachLazyControllers(app) {
     },
     hasActiveSceneJob: () => Boolean(loaded.artJobTracker ? loaded.artJobTracker.hasActiveSceneJob?.() : hasPending(true)),
     hasActiveBackdropJob: () => Boolean(loaded.artJobTracker ? loaded.artJobTracker.hasActiveBackdropJob?.() : hasPending(false)),
+    hasSettledJob: (id) => Boolean(loaded.artJobTracker?.hasSettledJob?.(id)),
     destroy: () => { trackerOff = true; pendingSubs.clear(); pendingJobs.clear(); loaded.artJobTracker?.destroy?.(); },
   };
 

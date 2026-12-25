@@ -13,6 +13,7 @@
 import { apiClient } from "./api-client.js";
 import { safeStorageGet, safeStorageSet, store } from "./state-store.js";
 
+export const ART_JOB_QUEUED_TOAST_KEY = "art-job-queued";
 const SEEN_JOB_STORAGE_KEY = "mc_seen_completed_art_jobs_v1";
 const POLL_INTERVAL_MS = 1600;
 const RECENT_COMPLETION_WINDOW_MS = 30 * 60 * 1000;
@@ -114,6 +115,10 @@ export class ArtJobTracker {
       if (j.kind !== "scene_art" && (j.status === "running" || j.status === "queued") && jobBelongsToTarget(j)) return true;
     }
     return false;
+  }
+
+  hasSettledJob(jobId) {
+    return Boolean(jobId && (this._finalizedIds.has(jobId) || this._finalizingIds.has(jobId)));
   }
 
   _syncGeneratingFlags() {
@@ -299,8 +304,14 @@ export class ArtJobTracker {
       const targetAtStart = store.target;
       const inCurrentTarget = jobBelongsToTarget(job, targetAtStart);
       const res = job.result && typeof job.result === "object" ? job.result : {};
+      const dismissQueuedToast = () => {
+        if (inCurrentTarget) {
+          this.app.ui?.dismissToast?.(ART_JOB_QUEUED_TOAST_KEY, { immediate: true });
+        }
+      };
       if (job.status === "failed") {
         if (!fromReload && inCurrentTarget) {
+          dismissQueuedToast();
           if (
             job.kind === "scene_art" &&
             ["refused", "failed", "unavailable"].includes(res.llm_refine_status)
@@ -318,6 +329,7 @@ export class ArtJobTracker {
 
       if (job.kind === "scene_art") {
         if (!inCurrentTarget) return;
+        dismissQueuedToast();
         let art = res.scene_art || null;
         const jobPlaceId = job.place_id || res.place_id || art?.place_id || "";
         if (art && art.has_art) {
@@ -347,6 +359,7 @@ export class ArtJobTracker {
           (store.state.scene_art?.has_art && (store.state.scene_art?.image_url || store.state.scene_art?.data_url || store.state.scene_art?.art_url)) ||
           store.state.scene_snapshot?.backdrop_url
         );
+        dismissQueuedToast();
         if (!hasRenderedArt) {
           if (!fromReload) {
             this.app.ui?.toast(res.message || "场景画作暂未成功载入，请稍后刷新或重试绘制。", "warn", 4800);
@@ -369,6 +382,7 @@ export class ArtJobTracker {
       // Indoor / Vector / Mask-edit backdrop completion: require explicit backdrop_* kind!
       if (typeof job.kind !== "string" || !job.kind.startsWith("backdrop_")) return;
       if (!inCurrentTarget) return;
+      dismissQueuedToast();
       try {
         const fresh = await apiClient.bootstrap({ scope: targetAtStart.scope, role_id: targetAtStart.role_id });
         if (this._destroyed || store.target !== targetAtStart) return;
@@ -382,6 +396,7 @@ export class ArtJobTracker {
         }
       }
       if (this._destroyed || store.target !== targetAtStart) return;
+      dismissQueuedToast();
       this.app.ui?.toast(
         fromReload
           ? "✨ 后台精绘的地图底图已完成并自动生效！"

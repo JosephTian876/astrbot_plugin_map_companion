@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from .. import diagnostics
+from ..approved_artifacts import _IMAGE_LIMIT as _APPROVED_ARTIFACT_MAX_BYTES
 from .helpers import (
     EXTERNAL_PROACTIVE_SCHEMA,
     PLUGIN_ID,
@@ -143,6 +144,7 @@ class MediaBridgeMixin:
                     media_target=target,
                     pin_id=pin.pin_id,
                     meta={"source": "companion_backfill", "place_id": pin.place_id},
+                    max_bytes=_APPROVED_ARTIFACT_MAX_BYTES,
                 )
                 with self.service.storage.transaction():
                     latest = self.service.storage.list_photo_pins(
@@ -310,10 +312,11 @@ class MediaBridgeMixin:
                         "to_place_name": extra_pin_meta["to_place_name"],
                         "transit_mode": extra_pin_meta["transit_mode"],
                     }
-                    if user_id:
-                        create_pc = probe_callable(bridge, "_create_photo_pin_from_bytes")
-                        if create_pc is not None and create_pc.accepts("user_id"):
-                            create_kwargs["user_id"] = user_id
+                    create_pc = probe_callable(bridge, "_create_photo_pin_from_bytes")
+                    if user_id and create_pc is not None and create_pc.accepts("user_id"):
+                        create_kwargs["user_id"] = user_id
+                    if create_pc is not None and create_pc.accepts("max_bytes"):
+                        create_kwargs["max_bytes"] = _APPROVED_ARTIFACT_MAX_BYTES
                     pin_dict = bridge._create_photo_pin_from_bytes(**create_kwargs)
                     return {
                         "pinned": True,

@@ -102,9 +102,33 @@ from ..companion_bridge import (
 
 MAX_PHOTO_UPLOAD_BYTES = 8 * 1024 * 1024
 MAX_BACKDROP_UPLOAD_BYTES = MAX_PHOTO_UPLOAD_BYTES
+MAX_GENERATED_ARTIFACT_BYTES = 32 * 1024 * 1024
 MAX_BACKDROP_HISTORY = 8
 MAX_REFERENCE_IMAGES = 3
 SUPPORTED_REFERENCE_MIME_TYPES: tuple[str, ...] = ("image/png", "image/jpeg", "image/webp")
+_CEP_V2_ERROR_GUIDANCE_ZH: dict[str, str] = {
+    "backend_result_unconfirmed": "生图服务暂时未返回确认结果，请稍后重试或检查陪伴插件中的生图线路状态。",
+    "backend_rate_limited": "生图服务当前触发频率限制，请稍等片刻后再试，或在陪伴插件中配置备用生图线路。",
+    "native_endpoint_rejected": "生图接口拒绝了本次请求，请检查陪伴插件的生图接口密钥、余额或模型配置。",
+    "native_endpoints_rejected": "已配置的生图线路均未能受理本次请求，请检查陪伴插件中的生图线路配置与服务状态。",
+    "image_generation_timeout": "生图等待时间较长已超时，请稍后重试或切换到响应更快的生图线路。",
+    "artifact_read_failed": "画作已生成但读取结果失败，请稍后重试或检查陪伴插件的图库读取授权。",
+    "gateway_unavailable": "生图服务网关暂时不可用，请稍后重试或检查备用生图线路。",
+    "connect_error": "无法连接到生图服务，请检查网络连接、代理设置或生图接口地址。",
+    "image_backend_unavailable": "当前未检测到可用的生图后端，请先在陪伴插件或插件设置中启用生图服务。",
+}
+
+
+def format_image_generation_error(subject: str, reason: str = "") -> str:
+    """Translate known CEP v2 / image-backend error codes into helpful Chinese user guidance."""
+    clean_subject = str(subject or "场景画作绘制").strip() or "场景画作绘制"
+    clean_reason = str(reason or "").strip()
+    guide = _CEP_V2_ERROR_GUIDANCE_ZH.get(clean_reason)
+    if guide:
+        return f"{clean_subject}未能完成：{guide}"
+    if clean_reason:
+        return f"{clean_subject}未能完成（{clean_reason}），请稍后重试或检查陪伴生图配置。"
+    return f"{clean_subject}未能完成，请稍后重试或检查陪伴生图配置。"
 _IMAGE_TASK_RECEIPT: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "mc_image_task_receipt",
     default=None,
@@ -669,7 +693,8 @@ def decode_image_input(
     except (binascii.Error, ValueError) as exc:
         raise ValueError("图片数据解码失败，请重新选择图片。") from exc
     if not payload or len(payload) > max_bytes:
-        raise ValueError("图片为空或超过 8 MB 大小上限。")
+        limit_mb = max(1, max_bytes // (1024 * 1024))
+        raise ValueError(f"图片为空或超过 {limit_mb} MB 大小上限。")
     return payload
 
 
@@ -754,7 +779,8 @@ def sanitize_and_strip_exif(
     if filename:
         validate_avatar_filename(filename)
     if not payload or len(payload) > max_bytes:
-        raise ValueError("图片为空或超过 8 MB 大小上限。")
+        limit_mb = max(1, max_bytes // (1024 * 1024))
+        raise ValueError(f"图片为空或超过 {limit_mb} MB 大小上限。")
     head = payload[:512].lstrip()
     if _UNSAFE_MARKUP_RE.search(head):
         raise ValueError("出于安全限制，不支持 SVG / HTML / XML 等含脚本风险的文件。")

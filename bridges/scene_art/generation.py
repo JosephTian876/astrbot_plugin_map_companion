@@ -385,12 +385,12 @@ class SceneArtGenerationMixin:
                 err_reason = str(task_receipt.get("last_error_reason") or "").strip()
                 err_extra = {
                     k: task_receipt[k]
-                    for k in ("submitted", "may_be_billed")
+                    for k in ("submitted", "may_be_billed", "http_status")
                     if k in task_receipt
                 }
                 if eff_mode == "edit":
                     msg = (
-                        f"当前生图后端未能完成「基于当前图微调」（{err_reason}），请稍后重试或检查编图后端配置。"
+                        format_image_generation_error("基于当前图微调", err_reason)
                         if err_reason
                         else "当前生图后端未能完成「基于当前图微调」，请检查编图后端配置，或切换为「按需求重绘（文生图）」。"
                     )
@@ -406,7 +406,7 @@ class SceneArtGenerationMixin:
                         "capabilities": self.get_scene_art_capabilities(snap),
                         "message": msg,
                     }
-                if err_reason and err_reason != "image_provider_unavailable":
+                if err_reason and err_reason not in ("image_provider_unavailable", "image_backend_unavailable"):
                     return {
                         "ok": False,
                         "code": "image_generation_failed",
@@ -416,7 +416,7 @@ class SceneArtGenerationMixin:
                         "prompt_mode": eff_prompt_mode,
                         "llm_refine_status": refine_status,
                         "scene_art": self.get_scene_art_info(snap, include_data_url=False),
-                        "message": f"场景画作绘制未能完成（{err_reason}），请稍后重试或检查陪伴生图配置。",
+                        "message": format_image_generation_error("场景画作绘制", err_reason),
                     }
                 return {
                     "ok": False,
@@ -427,7 +427,11 @@ class SceneArtGenerationMixin:
                     "prompt_mode": eff_prompt_mode,
                     "llm_refine_status": refine_status,
                     "scene_art": self.get_scene_art_info(snap, include_data_url=False),
-                    "message": "当前未检测到已启用的生图后端（陪伴插件原生生图 / 自定义生图服务）。可先配置生图服务，或直接上传本地图片。",
+                    "message": (
+                        format_image_generation_error("场景画作绘制", err_reason)
+                        if err_reason == "image_backend_unavailable"
+                        else "当前未检测到已启用的生图后端（陪伴插件原生生图 / 自定义生图服务）。可先配置生图服务，或直接上传本地图片。"
+                    ),
                 }
 
             raw_bytes, backend_name = generated
@@ -526,6 +530,7 @@ class SceneArtGenerationMixin:
             art_key,
             raw_bytes,
             meta=common_meta, media_target=media_target,
+            max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
         )
         # Keep {cache_key} purely as the current-stage pointer!
         await asyncio.to_thread(
@@ -533,6 +538,7 @@ class SceneArtGenerationMixin:
             cache_key,
             raw_bytes,
             meta=common_meta, media_target=media_target,
+            max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
         )
         saved_image_path = self._safe_file(self.scene_art_dir, f"{art_key}.{saved_ext}")
         immutable_art_url = media_target.link(f"./api/scene/art/{art_key}", saved_etag)
@@ -720,6 +726,7 @@ class SceneArtGenerationMixin:
                 en_route=is_en_route,
                 to_place_name=str(transit_info.get("to_place_name") or ""),
                 transit_mode=str(transit_info.get("mode") or ""),
+                max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
             )
 
         action_word = "微调重绘" if eff_mode == "edit" else ("定制重绘" if (clean_custom_note or clean_prompt_override) else "绘制")
@@ -788,6 +795,7 @@ class SceneArtGenerationMixin:
         backend: str,
         prompt_preview: str = "",
         media_target: MediaTarget | None = None,
+        max_bytes: int = MAX_PHOTO_UPLOAD_BYTES,
     ) -> dict[str, Any]:
         """Append a versioned snapshot to ``data/map_art/history/`` (pruning > 8)."""
         version_id = f"ver_{uuid4().hex[:14]}"
@@ -796,6 +804,7 @@ class SceneArtGenerationMixin:
             version_id,
             raw_bytes,
             media_target=media_target,
+            max_bytes=max_bytes,
             meta={
                 "target": target,
                 "target_id": target_id,
@@ -1110,21 +1119,33 @@ class SceneArtGenerationMixin:
             )
             if generated is None:
                 err_reason = str(task_receipt.get("last_error_reason") or "").strip()
-                if err_reason and err_reason != "image_provider_unavailable":
+                err_extra = {
+                    k: task_receipt[k]
+                    for k in ("submitted", "may_be_billed", "http_status")
+                    if k in task_receipt
+                }
+                if err_reason and err_reason not in ("image_provider_unavailable", "image_backend_unavailable"):
                     return {
                         "ok": False,
                         "code": "image_generation_failed",
                         "reason": err_reason,
+                        **err_extra,
                         "target": "indoor",
                         "capabilities": self.get_studio_capabilities(role_id=rid),
-                        "message": f"室内精绘底图未能完成（{err_reason}），请稍后重试或检查陪伴生图配置。",
+                        "message": format_image_generation_error("室内精绘底图", err_reason),
                     }
                 return {
                     "ok": False,
                     "code": "image_backend_unavailable",
+                    "reason": err_reason or "image_backend_unavailable",
+                    **err_extra,
                     "target": "indoor",
                     "capabilities": self.get_studio_capabilities(role_id=rid),
-                    "message": "当前未检测到已启用的生图后端。你可以在陪伴插件或插件设置中启用生图服务，或点击「自传底图」上传本地精绘平面图。",
+                    "message": (
+                        format_image_generation_error("室内精绘底图", err_reason)
+                        if err_reason == "image_backend_unavailable"
+                        else "当前未检测到已启用的生图后端。你可以在陪伴插件或插件设置中启用生图服务，或点击「自传底图」上传本地精绘平面图。"
+                    ),
                 }
 
             raw_bytes, backend_name = generated
@@ -1171,12 +1192,13 @@ class SceneArtGenerationMixin:
             vision_review_telemetry=vision_review_telemetry,
         )
 
-        clean_bytes, _, _ = sanitize_and_strip_exif(raw_bytes)
+        clean_bytes, _, _ = sanitize_and_strip_exif(raw_bytes, max_bytes=MAX_GENERATED_ARTIFACT_BYTES)
         mime, _ext, etag = self._write_image_by_key(
             self.map_art_dir,
             art_key,
             clean_bytes,
             media_target=audience,
+            max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
             meta={
                 "target": "indoor",
                 "space_id": space.space_id,
@@ -1209,6 +1231,7 @@ class SceneArtGenerationMixin:
             backend=backend_name,
             prompt_preview=prompt,
             media_target=audience,
+            max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
         )
         state_upd = self.service.update_backdrop_state(
             target="indoor",
@@ -1329,21 +1352,33 @@ class SceneArtGenerationMixin:
             _IMAGE_TASK_RECEIPT.reset(receipt_token_vm)
         if generated is None:
             err_reason = str(task_receipt_vm.get("last_error_reason") or "").strip()
-            if err_reason and err_reason != "image_provider_unavailable":
+            err_extra_vm = {
+                k: task_receipt_vm[k]
+                for k in ("submitted", "may_be_billed", "http_status")
+                if k in task_receipt_vm
+            }
+            if err_reason and err_reason not in ("image_provider_unavailable", "image_backend_unavailable"):
                 return {
                     "ok": False,
                     "code": "image_generation_failed",
                     "reason": err_reason,
+                    **err_extra_vm,
                     "target": "vector",
                     "capabilities": self.get_studio_capabilities(role_id=rid),
-                    "message": f"手绘地图底图未能完成（{err_reason}），请稍后重试或检查陪伴生图配置。",
+                    "message": format_image_generation_error("手绘地图底图", err_reason),
                 }
             return {
                 "ok": False,
                 "code": "image_backend_unavailable",
+                "reason": err_reason or "image_backend_unavailable",
+                **err_extra_vm,
                 "target": "vector",
                 "capabilities": self.get_studio_capabilities(role_id=rid),
-                "message": "当前未检测到已启用的生图后端。你可以在陪伴插件或插件设置中启用生图服务，或点击「自传底图」上传本地精绘地图。",
+                "message": (
+                    format_image_generation_error("手绘地图底图", err_reason)
+                    if err_reason == "image_backend_unavailable"
+                    else "当前未检测到已启用的生图后端。你可以在陪伴插件或插件设置中启用生图服务，或点击「自传底图」上传本地精绘地图。"
+                ),
             }
 
         raw_bytes, backend_name = generated
@@ -1352,12 +1387,13 @@ class SceneArtGenerationMixin:
             backend_name=backend_name,
             fallback_op_key=art_key,
         )
-        clean_bytes, _, _ = sanitize_and_strip_exif(raw_bytes)
+        clean_bytes, _, _ = sanitize_and_strip_exif(raw_bytes, max_bytes=MAX_GENERATED_ARTIFACT_BYTES)
         mime, _ext, etag = self._write_image_by_key(
             self.map_art_dir,
             art_key,
             clean_bytes,
             media_target=audience,
+            max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
             meta={
                 "target": "vector",
                 "world_id": world.world_id,
@@ -1377,6 +1413,7 @@ class SceneArtGenerationMixin:
             backend=backend_name,
             prompt_preview=prompt,
             media_target=audience,
+            max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
         )
         state_upd = self.service.update_backdrop_state(
             target="vector",
@@ -1511,21 +1548,33 @@ class SceneArtGenerationMixin:
             _IMAGE_TASK_RECEIPT.reset(receipt_token_ed)
         if generated is None:
             err_reason = str(task_receipt_ed.get("last_error_reason") or "").strip()
-            if err_reason and err_reason != "image_provider_unavailable":
+            err_extra_ed = {
+                k: task_receipt_ed[k]
+                for k in ("submitted", "may_be_billed", "http_status")
+                if k in task_receipt_ed
+            }
+            if err_reason and err_reason not in ("image_provider_unavailable", "image_backend_unavailable"):
                 return {
                     "ok": False,
                     "code": "image_generation_failed",
                     "reason": err_reason,
+                    **err_extra_ed,
                     "target": tgt,
                     "capabilities": self.get_studio_capabilities(role_id=rid),
-                    "message": f"局部蒙版改图未能完成（{err_reason}），请稍后重试或检查陪伴生图配置。",
+                    "message": format_image_generation_error("局部蒙版改图", err_reason),
                 }
             return {
                 "ok": False,
                 "code": "image_backend_unavailable",
+                "reason": err_reason or "image_backend_unavailable",
+                **err_extra_ed,
                 "target": tgt,
                 "capabilities": self.get_studio_capabilities(role_id=rid),
-                "message": "当前未检测到已启用的生图后端，无法执行局部蒙版改图。",
+                "message": (
+                    format_image_generation_error("局部蒙版改图", err_reason)
+                    if err_reason == "image_backend_unavailable"
+                    else "当前未检测到已启用的生图后端，无法执行局部蒙版改图。"
+                ),
             }
 
         final_bytes, backend_name = generated
@@ -1541,6 +1590,7 @@ class SceneArtGenerationMixin:
             art_key,
             clean_final,
             media_target=audience,
+            max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
             meta={
                 "target": tgt,
                 "target_id": target_id,
@@ -1559,6 +1609,7 @@ class SceneArtGenerationMixin:
             backend=backend_name,
             prompt_preview=clean_edit,
             media_target=audience,
+            max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
         )
         state_upd = self.service.update_backdrop_state(
             target=tgt,

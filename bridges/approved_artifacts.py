@@ -9,7 +9,7 @@ from typing import Any
 
 from .extension_window import ExtensionWindow
 
-_IMAGE_LIMIT = 8 * 1024 * 1024
+_IMAGE_LIMIT = 32 * 1024 * 1024
 _HASH = re.compile("[a-f0-9]{64}")
 
 

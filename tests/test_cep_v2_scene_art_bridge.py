@@ -609,3 +609,174 @@ def test_event_payload_art_job_updated_keeps_kind_and_status_strips_secrets(tmp_
         assert "SECRET_PROMPT" not in str(payload)
     finally:
         svc.close()
+
+
+def _make_padded_valid_png(min_size_bytes: int) -> bytes:
+    """Create a spec-valid PNG >= min_size_bytes by inserting a valid ancillary chunk before IEND."""
+    import struct
+    import zlib
+
+    base = _make_png((72, 132, 188), size=(64, 64))
+    iend = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    assert base.endswith(iend)
+    pad_len = max(0, min_size_bytes - len(base))
+    chunk_type = b"mcPd"
+    chunk_data = b"\x00" * pad_len
+    crc = zlib.crc32(chunk_type + chunk_data) & 0xFFFFFFFF
+    chunk = struct.pack(">I", len(chunk_data)) + chunk_type + chunk_data + struct.pack(">I", crc)
+    return base[: -len(iend)] + chunk + iend
+
+
+def test_cep_v2_timeout_300s_and_32mb_artifact_limit_vs_8mb_user_upload() -> None:
+    from bridges.approved_artifacts import _IMAGE_LIMIT
+    from bridges.scene_art.backends import SceneArtBackendsMixin
+    from bridges.scene_art.common import (
+        MAX_GENERATED_ARTIFACT_BYTES,
+        MAX_PHOTO_UPLOAD_BYTES,
+    )
+
+    assert SceneArtBackendsMixin._CEP_V2_IMAGE_POLL_TIMEOUT_S == 300.0
+    assert SceneArtBridge._CEP_V2_IMAGE_POLL_TIMEOUT_S == 300.0
+    assert _IMAGE_LIMIT == 32 * 1024 * 1024
+    assert MAX_GENERATED_ARTIFACT_BYTES == 32 * 1024 * 1024
+    assert MAX_PHOTO_UPLOAD_BYTES == 8 * 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_cep_v2_accepts_over_8mb_upscaled_generated_png_while_user_upload_stays_8mb(tmp_path: Path) -> None:
+    large_png = _make_padded_valid_png(9 * 1024 * 1024)
+    assert len(large_png) > 8 * 1024 * 1024
+    assert len(large_png) < 32 * 1024 * 1024
+
+    svc, bridge, host, rid = _build_env(tmp_path / "large_art", poll_steps=0)
+    host.output_png = large_png
+    try:
+        # 1) Generated 9 MiB upscaled PNG passes ApprovedArtifacts.read -> _coerce_image_bytes -> disk write & read!
+        res = await bridge.generate_scene_art(
+            role_id=rid,
+            force=True,
+            save_to_companion_album=False,
+            pin_to_place=True,
+        )
+        assert res["ok"] is True
+        assert res["scene_art"]["has_art"] is True
+        art_key = res["art_key"]
+        loaded = bridge.get_scene_art_bytes(art_key, role_id=rid)
+        assert loaded is not None
+        assert len(loaded[0]) == len(large_png)
+
+        # 2) User uploads STILL enforce the strict 8 MiB ceiling!
+        with pytest.raises(ValueError, match="8 MB"):
+            bridge.save_uploaded_photo_pin(raw_bytes=large_png, filename="oversized.png", role_id=rid)
+    finally:
+        svc.close()
+
+
+@pytest.mark.asyncio
+async def test_cep_v2_known_error_codes_map_to_friendly_zh_and_preserve_structured_diagnostics(tmp_path: Path) -> None:
+    from bridges.scene_art.common import format_image_generation_error
+
+    known_codes = [
+        "backend_result_unconfirmed",
+        "backend_rate_limited",
+        "native_endpoint_rejected",
+        "native_endpoints_rejected",
+        "image_generation_timeout",
+        "artifact_read_failed",
+        "gateway_unavailable",
+        "connect_error",
+        "image_backend_unavailable",
+    ]
+    for code in known_codes:
+        msg = format_image_generation_error("场景画作绘制", code)
+        assert code not in msg, f"Raw error code {code} leaked into user-facing Chinese message: {msg}"
+        assert "场景画作绘制未能完成：" in msg
+
+    # End-to-end check across scene_art + indoor + vector + mask_edit + art_jobs result_json diagnostics
+    svc, bridge, host, rid = _build_env(
+        tmp_path / "err_map",
+        fail_response={
+            "ok": False,
+            "status": "unknown",
+            "reason": "backend_result_unconfirmed",
+            "submitted": True,
+            "may_be_billed": True,
+            "retryable": False,
+            "diagnostics": [{"endpoint_id": "route-1", "status": 502, "reason": "server_error"}],
+        },
+    )
+    try:
+        _, world, _, _ = svc.resolve_active_context(role_id=rid)
+        spaces = svc.storage.list_indoor_spaces(world.world_id)
+        space_id = spaces[0].space_id
+
+        # Scene art job via submit_art_job preserves structured code/reason/http_status in art_jobs result_json
+        job_res = await bridge.submit_art_job(
+            kind="scene_art",
+            role_id=rid,
+            world_id=world.world_id,
+            coro_factory=lambda: bridge.generate_scene_art(
+                role_id=rid,
+                force=True,
+                save_to_companion_album=False,
+                pin_to_place=False,
+            ),
+            wait_for_completion=True,
+        )
+        assert job_res["ok"] is False
+        assert job_res["code"] == "image_generation_failed"
+        assert job_res["reason"] == "backend_result_unconfirmed"
+        assert job_res["http_status"] == 502
+        assert "backend_result_unconfirmed" not in job_res["message"]
+        assert "生图服务暂时未返回确认结果" in job_res["message"]
+
+        stored = bridge.get_art_job(job_res["job_id"], role_id=rid)
+        assert stored is not None
+        assert stored["status"] == "failed"
+        assert stored["result"]["code"] == "image_generation_failed"
+        assert stored["result"]["reason"] == "backend_result_unconfirmed"
+        assert stored["result"]["http_status"] == 502
+        assert "backend_result_unconfirmed" not in stored["error"]
+
+        # Sibling backdrop generators (indoor, vector, mask_edit) also map known errors cleanly
+        host.fail_response = {
+            "ok": False,
+            "status": "failed",
+            "reason": "gateway_unavailable",
+            "http_status": 503,
+            "submitted": False,
+            "may_be_billed": False,
+            "retryable": True,
+        }
+        res_in = await bridge.generate_illustrated_floorplan(
+            space_id=space_id, world_id=world.world_id, role_id=rid, force=True,
+        )
+        assert res_in["ok"] is False
+        assert res_in["reason"] == "gateway_unavailable"
+        assert res_in["http_status"] == 503
+        assert "gateway_unavailable" not in res_in["message"]
+        assert "网关暂时不可用" in res_in["message"]
+
+        res_vec = await bridge.generate_illustrated_vector_map(
+            world_id=world.world_id, role_id=rid, force=True,
+        )
+        assert res_vec["ok"] is False
+        assert res_vec["reason"] == "gateway_unavailable"
+        assert res_vec["http_status"] == 503
+        assert "gateway_unavailable" not in res_vec["message"]
+
+        res_mask = await bridge.edit_backdrop_with_mask(
+            target="indoor",
+            edit_prompt="add piano",
+            base_image_data_url=_data_url(_make_png((30, 50, 70))),
+            mask_data_url=_data_url(_make_mask()),
+            space_id=space_id,
+            world_id=world.world_id,
+            role_id=rid,
+        )
+        assert res_mask["ok"] is False
+        assert res_mask["reason"] == "gateway_unavailable"
+        assert res_mask["http_status"] == 503
+        assert "gateway_unavailable" not in res_mask["message"]
+    finally:
+        svc.close()

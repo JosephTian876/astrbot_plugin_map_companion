@@ -1,4 +1,4 @@
-import{a as s}from"./chunk-UW4GKE7W.js?v=1.3.0";var t={};s(t,{LAZY_VIEW_MARKUP:()=>a});var a=Object.freeze({custom:`            <div class="mc-custom-world-wrap" id="custom-world-root">
+import{a as s}from"./chunk-2OPKQCB5.js?v=1.3.0";var t={};s(t,{LAZY_VIEW_MARKUP:()=>a});var a=Object.freeze({custom:`            <div class="mc-custom-world-wrap" id="custom-world-root">
               <div class="mc-vector-backdrop-bar" id="vector-backdrop-bar">
                 <div class="mc-backdrop-toolbar" role="toolbar" aria-label="\u624B\u7ED8\u5730\u56FE\u5E95\u56FE\u6A21\u5F0F">
                   <button type="button" class="mc-btn mc-btn-sm mc-btn-primary mc-vector-back-btn" id="btn-vector-back-3d" title="\u8FD4\u56DE 3D \u7ACB\u4F53\u5730\u7403\u4E0E\u57CE\u5E02\u5730\u56FE">\u2190 \u8FD4\u56DE 3D \u5730\u56FE</button>

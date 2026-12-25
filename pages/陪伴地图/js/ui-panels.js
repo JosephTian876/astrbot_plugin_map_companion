@@ -95,23 +95,22 @@ export class UiPanels {
 
   // ==================== Toast 轻提示（全局去重 + 最多显示 2 条） ====================
 
-  toast(message, tone = "info", durationMs = 3400) {
+  toast(message, tone = "info", durationMs = 3400, opts = null) {
     const stack = document.getElementById("toast-stack");
     const text = String(message || "").trim();
     if (!stack || !text) return;
     if (!this._toastRecords) this._toastRecords = new Map();
-
-    // 相同文案去重：如果当前已有完全相同的提示，刷新计时器并轻微高亮而非堆叠两条
-    const existing = this._toastRecords.get(text);
-    if (existing && existing.el && existing.el.isConnected) {
+    const key = String(opts?.key || "").trim() || text;
+    const cls = `mc-toast${tone === "warn" ? " is-warn" : tone === "risk" ? " is-risk" : ""}`;
+    const existing = this._toastRecords.get(key);
+    if (existing?.el?.isConnected) {
       clearTimeout(existing.timer);
-      existing.el.className = `mc-toast${tone === "warn" ? " is-warn" : tone === "risk" ? " is-risk" : ""} is-refreshed`;
+      existing.el.textContent = text;
+      existing.el.className = `${cls} is-refreshed`;
       setTimeout(() => existing.el?.classList?.remove("is-refreshed"), 260);
-      existing.timer = setTimeout(() => this._dismissToast(text, existing.el), durationMs);
+      existing.timer = setTimeout(() => this._dismissToast(key, existing.el), durationMs);
       return;
     }
-
-    // 限制同时最多展示 2 条，避免遮挡视口
     while (stack.children.length >= 2) {
       const oldest = stack.firstElementChild;
       if (!oldest) break;
@@ -122,28 +121,24 @@ export class UiPanels {
       }
       oldest.remove();
     }
-
     const item = document.createElement("div");
-    item.className = `mc-toast${tone === "warn" ? " is-warn" : tone === "risk" ? " is-risk" : ""}`;
-    item.dataset.toastKey = text;
+    item.className = cls;
+    item.dataset.toastKey = key;
     item.textContent = text;
     stack.appendChild(item);
-
-    const timer = setTimeout(() => this._dismissToast(text, item), durationMs);
-    this._toastRecords.set(text, { el: item, timer });
+    this._toastRecords.set(key, { el: item, timer: setTimeout(() => this._dismissToast(key, item), durationMs) });
   }
 
-  dismissToast(message) {
-    const key = String(message || "").trim();
-    const rec = key ? this._toastRecords?.get(key) : null;
-    if (rec) { clearTimeout(rec.timer); this._dismissToast(key, rec.el); }
+  dismissToast(key, opts = false) {
+    const k = String(key || "").trim();
+    const rec = k ? this._toastRecords?.get(k) : null;
+    if (rec) { clearTimeout(rec.timer); this._dismissToast(k, rec.el, opts === true || Boolean(opts?.immediate)); }
   }
 
-  _dismissToast(key, el) {
-    if (this._toastRecords?.get(key)?.el === el) {
-      this._toastRecords.delete(key);
-    }
+  _dismissToast(key, el, immediate = false) {
+    if (this._toastRecords?.get(key)?.el === el) this._toastRecords.delete(key);
     if (!el || !el.isConnected) return;
+    if (immediate) { el.remove(); return; }
     el.style.opacity = "0";
     el.style.transform = "translateY(8px)";
     el.style.transition = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease";

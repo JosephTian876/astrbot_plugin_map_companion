@@ -817,7 +817,16 @@ export class MapArtStudio {
           scope: res.job.scope || scope.scope,
         };
         await this.app.artJobTracker?.trackJob?.(job);
-        this.app.ui.toast(res.message || "✨ 已转入后台精绘底图，切换插件也不会中断！");
+        const alreadySettled =
+          job.status === "completed" || job.status === "failed" || Boolean(this.app.artJobTracker?.hasSettledJob?.(job.job_id));
+        if (!alreadySettled) {
+          this.app.ui.toast(
+            res.message || "✨ 已转入后台精绘底图，切换插件也不会中断！",
+            "info",
+            3400,
+            { key: "art-job-queued" }
+          );
+        }
         return true;
       } else if (res?.ok) {
         this._applyBackdropResult(res, scope);
@@ -897,7 +906,16 @@ export class MapArtStudio {
           scope: res.job.scope || scope.scope,
         };
         await this.app.artJobTracker?.trackJob?.(job);
-        this.app.ui.toast(res.message || "🖌️ 局部蒙版改图已转入后台运行，切换插件也不会中断！");
+        const alreadySettled =
+          job.status === "completed" || job.status === "failed" || Boolean(this.app.artJobTracker?.hasSettledJob?.(job.job_id));
+        if (!alreadySettled) {
+          this.app.ui.toast(
+            res.message || "🖌️ 局部蒙版改图已转入后台运行，切换插件也不会中断！",
+            "info",
+            3400,
+            { key: "art-job-queued" }
+          );
+        }
         return true;
       } else if (res?.ok) {
         this._applyBackdropResult(res, scope);

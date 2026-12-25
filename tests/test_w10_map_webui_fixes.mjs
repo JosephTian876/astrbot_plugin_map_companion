@@ -390,3 +390,158 @@ test("W10 [7]: Stripped photo_pinned / photo_pin_updated SSE triggers silent ref
     /:root\[data-embed="android"\]\[data-active-view="scene"\]:has\(#scene-arc-ribbon-bar:not\(\[hidden\]\)\)\s+\.mc-toast-stack\s*\{[^}]*top:\s*calc\(88px\s*\+\s*env\(safe-area-inset-top,\s*0px\)\);/s
   );
 });
+
+test("W10 [8]: Queued art-job toast is dismissed immediately inside _finalizeJob so contradictory white+amber toasts NEVER stack", async (t) => {
+  const { UiPanels } = await importJs("ui-panels.js");
+  const { ArtJobTracker, ART_JOB_QUEUED_TOAST_KEY } = await importJs("art-job-tracker.js");
+  const { generateSceneArt } = await importJs("app-actions.js");
+  const { store } = await importJs("state-store.js");
+  const { apiClient } = await importJs("api-client.js");
+
+  assert.equal(ART_JOB_QUEUED_TOAST_KEY, "art-job-queued");
+
+  // Lightweight live #toast-stack DOM stub tracking real parent-child membership
+  const stack = {
+    id: "toast-stack",
+    children: [],
+    get firstElementChild() { return this.children[0] || null; },
+    appendChild(node) {
+      node._parent = this;
+      node.isConnected = true;
+      this.children.push(node);
+      return node;
+    },
+    removeChild(node) {
+      const idx = this.children.indexOf(node);
+      if (idx >= 0) this.children.splice(idx, 1);
+      node.isConnected = false;
+      node._parent = null;
+    },
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    documentElement: { dataset: {}, style: { setProperty() {} } },
+    body: { dataset: {}, classList: { toggle() {}, add() {}, remove() {} } },
+    getElementById: (id) => (id === "toast-stack" ? stack : null),
+    createElement: (tag) => {
+      const node = {
+        tagName: tag,
+        className: "",
+        dataset: {},
+        textContent: "",
+        style: {},
+        isConnected: false,
+        _parent: null,
+        classList: { remove() {}, add() {} },
+        remove() { this._parent?.removeChild(this); },
+      };
+      return node;
+    },
+  };
+
+  store.applyBootstrap({
+    world: { world_id: "w_toast", role_id: "r_toast", mode: "real" },
+    places: [{ place_id: "p_toast", name: "维也纳公寓" }],
+    scene_snapshot: { place_id: "p_toast", place_name: "维也纳公寓" },
+    scene_art: { has_art: false },
+  });
+
+  const ui = {
+    _toastRecords: new Map(),
+    toast: UiPanels.prototype.toast,
+    dismissToast: UiPanels.prototype.dismissToast,
+    _dismissToast: UiPanels.prototype._dismissToast,
+  };
+  const app = {
+    ui,
+    ensureCustomSceneArt: async () => {},
+    _refreshSceneSnapshot: async () => {},
+    _mergePhotoPins: () => {},
+    travelAlbum: { loadEntries: () => {} },
+  };
+  const tracker = new ArtJobTracker(app);
+  app.artJobTracker = tracker;
+
+  t.mock.method(apiClient, "generateSceneArt", async () => ({
+    ok: true,
+    async: true,
+    job: { job_id: "job_stack_fail_1", kind: "scene_art", status: "running", role_id: "r_toast", world_id: "w_toast", place_id: "p_toast" },
+    message: "已转入后台绘制，切换插件或刷新页面也不会丢失结果。",
+  }));
+
+  try {
+    // 1) Submitting scene_art displays the tagged in-flight white toast
+    const ok = await generateSceneArt(app, { force: true });
+    assert.equal(ok, true);
+    assert.equal(stack.children.length, 1);
+    assert.equal(stack.children[0].dataset.toastKey, "art-job-queued");
+    assert.ok(stack.children[0].textContent.includes("已转入后台绘制"));
+
+    // 2) Job fails shortly after -> _finalizeJob MUST dismiss queued toast immediately BEFORE showing amber warn toast!
+    await tracker._finalizeJob({
+      job_id: "job_stack_fail_1",
+      kind: "scene_art",
+      status: "failed",
+      role_id: "r_toast",
+      world_id: "w_toast",
+      place_id: "p_toast",
+      error: "场景画作绘制未能完成：生图服务暂时未返回确认结果，请稍后重试或检查陪伴插件中的生图线路状态。",
+      result: { code: "image_generation_failed", reason: "backend_result_unconfirmed" },
+    });
+    assert.equal(stack.children.length, 1, "Queued white toast MUST be dismissed so white+amber toasts NEVER stack");
+    assert.ok(stack.children[0].className.includes("is-warn"));
+    assert.ok(stack.children[0].textContent.includes("未能完成"));
+    assert.equal(stack.children.some((n) => n.dataset.toastKey === "art-job-queued"), false);
+
+    // Clear stack before testing completed scene_art & backdrop_indoor
+    for (const c of [...stack.children]) c.remove();
+    ui._toastRecords.clear();
+
+    // 3) Completed scene_art ALSO dismisses queued toast immediately
+    ui.toast("已转入后台绘制，切换插件或刷新页面也不会丢失结果。", "info", 3400, { key: "art-job-queued" });
+    assert.equal(stack.children.length, 1);
+    await tracker._finalizeJob({
+      job_id: "job_stack_ok_2",
+      kind: "scene_art",
+      status: "completed",
+      role_id: "r_toast",
+      world_id: "w_toast",
+      place_id: "p_toast",
+      result: {
+        scene_art: { has_art: true, art_key: "art_done_2", cache_key: "sc_done_2", image_url: "./api/scene/art/art_done_2?v=1" },
+      },
+    });
+    assert.equal(stack.children.length, 1, "Completed scene_art must replace queued toast, not stack two");
+    assert.equal(stack.children.some((n) => n.dataset.toastKey === "art-job-queued"), false);
+    assert.ok(stack.children[0].textContent.includes("此刻实景画作已绘制完成"));
+
+    // 4) Sibling backdrop queued toasts (map-art-studio.js) carry the exact same dismiss key & backdrop finalize dismisses it
+    const studioSrc = readText(path.join(JS_DIR, "map-art-studio.js"));
+    const keyHits = studioSrc.match(/key:\s*"art-job-queued"/g) || [];
+    assert.equal(keyHits.length, 2, "Both backdrop generate & mask-edit queued toasts in map-art-studio.js must tag key: 'art-job-queued'");
+
+    for (const c of [...stack.children]) c.remove();
+    for (const rec of ui._toastRecords.values()) clearTimeout(rec.timer);
+    ui._toastRecords.clear();
+    t.mock.method(apiClient, "bootstrap", async () => null);
+    ui.toast("✨ 已转入后台精绘底图，切换插件也不会中断！", "info", 3400, { key: "art-job-queued" });
+    assert.equal(stack.children.length, 1);
+    await tracker._finalizeJob({
+      job_id: "job_backdrop_done_3",
+      kind: "backdrop_indoor",
+      status: "completed",
+      role_id: "r_toast",
+      world_id: "w_toast",
+      result: { message: "✨ AI 精绘底图已生成并缓存在本地！" },
+    });
+    assert.equal(stack.children.length, 1);
+    assert.equal(stack.children.some((n) => n.dataset.toastKey === "art-job-queued"), false);
+    assert.ok(stack.children[0].textContent.includes("AI 精绘底图已生成"));
+  } finally {
+    for (const rec of ui._toastRecords.values()) clearTimeout(rec.timer);
+    ui._toastRecords.clear();
+    tracker.destroy();
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+});

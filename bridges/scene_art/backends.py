@@ -81,7 +81,7 @@ from .common import (
 class SceneArtBackendsMixin:
     _CEP_V2_IMAGE_POLL_INITIAL_S: float = 0.4
     _CEP_V2_IMAGE_POLL_MAX_S: float = 2.0
-    _CEP_V2_IMAGE_POLL_TIMEOUT_S: float = 120.0
+    _CEP_V2_IMAGE_POLL_TIMEOUT_S: float = 300.0
 
     # ---------------------------------------- Real AI Scene Art Generation
     def _read_role_appearance_hints(self, controller: Any) -> str:
@@ -655,7 +655,7 @@ class SceneArtBackendsMixin:
                     proxy_url=proxy_url,
                     bypass_domains=bypass,
                     timeout_seconds=30.0,
-                    max_bytes=MAX_PHOTO_UPLOAD_BYTES,
+                    max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
                 )
                 if status == 200 and detect_avatar_image_format(raw):
                     self._record_task_receipt(
@@ -671,12 +671,30 @@ class SceneArtBackendsMixin:
         return None
 
     @staticmethod
+    def _extract_http_status(err_doc: Mapping[str, Any] | None) -> int | None:
+        if not isinstance(err_doc, Mapping):
+            return None
+        for key in ("http_status", "status_code"):
+            val = err_doc.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+        diags = err_doc.get("diagnostics")
+        if isinstance(diags, Sequence) and not isinstance(diags, (str, bytes)):
+            for item in diags:
+                if isinstance(item, Mapping):
+                    val = item.get("status")
+                    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                        return val
+        return None
+
+    @staticmethod
     def _record_backend_error(
         *,
         reason: str,
         submitted: bool | None = None,
         may_be_billed: bool | None = None,
         retryable: bool | None = None,
+        http_status: int | None = None,
     ) -> None:
         bucket = _IMAGE_TASK_RECEIPT.get()
         if bucket is not None:
@@ -687,6 +705,8 @@ class SceneArtBackendsMixin:
                 bucket["may_be_billed"] = bool(may_be_billed)
             if retryable is not None:
                 bucket["retryable"] = bool(retryable)
+            if http_status is not None:
+                bucket["http_status"] = int(http_status)
 
     @staticmethod
     def _build_cep_v2_ref(raw: bytes, role: str) -> dict[str, Any]:
@@ -916,6 +936,7 @@ class SceneArtBackendsMixin:
                             submitted=err_doc.get("submitted") if isinstance(err_doc, Mapping) else None,
                             may_be_billed=err_doc.get("may_be_billed") if isinstance(err_doc, Mapping) else None,
                             retryable=err_doc.get("retryable") if isinstance(err_doc, Mapping) else None,
+                            http_status=self._extract_http_status(err_doc),
                         )
                         return None, not self._allows_cross_provider_fallback(err_doc)
                 # Fallback to reference-edit (unmasked pixels preserved by local composite_masked_edit)
@@ -931,6 +952,7 @@ class SceneArtBackendsMixin:
                     submitted=err_doc.get("submitted") if isinstance(err_doc, Mapping) else None,
                     may_be_billed=err_doc.get("may_be_billed") if isinstance(err_doc, Mapping) else None,
                     retryable=err_doc.get("retryable") if isinstance(err_doc, Mapping) else None,
+                    http_status=self._extract_http_status(err_doc),
                 )
                 return None, not self._allows_cross_provider_fallback(err_doc)
 
@@ -956,6 +978,7 @@ class SceneArtBackendsMixin:
                     submitted=err_doc.get("submitted") if isinstance(err_doc, Mapping) else None,
                     may_be_billed=err_doc.get("may_be_billed") if isinstance(err_doc, Mapping) else None,
                     retryable=err_doc.get("retryable") if isinstance(err_doc, Mapping) else None,
+                    http_status=self._extract_http_status(err_doc),
                 )
                 return None, not self._allows_cross_provider_fallback(err_doc)
 
@@ -968,6 +991,7 @@ class SceneArtBackendsMixin:
                 submitted=err_doc.get("submitted") if isinstance(err_doc, Mapping) else None,
                 may_be_billed=err_doc.get("may_be_billed") if isinstance(err_doc, Mapping) else None,
                 retryable=err_doc.get("retryable") if isinstance(err_doc, Mapping) else None,
+                http_status=self._extract_http_status(err_doc),
             )
             return None, not self._allows_cross_provider_fallback(err_doc)
         except (asyncio.TimeoutError, TimeoutError):
@@ -1476,14 +1500,18 @@ class SceneArtBackendsMixin:
         return None
 
     @staticmethod
-    def _coerce_image_bytes(obj: Any) -> bytes | None:
+    def _coerce_image_bytes(
+        obj: Any,
+        *,
+        max_bytes: int = MAX_GENERATED_ARTIFACT_BYTES,
+    ) -> bytes | None:
         if obj is None:
             return None
         if isinstance(obj, (bytes, bytearray, memoryview)):
             raw = bytes(obj)
-            return raw if (12 <= len(raw) <= MAX_PHOTO_UPLOAD_BYTES and detect_avatar_image_format(raw)) else None
+            return raw if (12 <= len(raw) <= max_bytes and detect_avatar_image_format(raw)) else None
         if isinstance(obj, Path):
-            if obj.is_file() and obj.stat().st_size <= MAX_PHOTO_UPLOAD_BYTES:
+            if obj.is_file() and obj.stat().st_size <= max_bytes:
                 raw = obj.read_bytes()
                 return raw if detect_avatar_image_format(raw) else None
             return None
@@ -1492,18 +1520,18 @@ class SceneArtBackendsMixin:
             if text.startswith("data:") and ";base64," in text.lower():
                 try:
                     raw = base64.b64decode(text.split(",", 1)[1], validate=True)
-                    return raw if detect_avatar_image_format(raw) else None
+                    return raw if (12 <= len(raw) <= max_bytes and detect_avatar_image_format(raw)) else None
                 except Exception:
                     return None
             p = Path(text)
-            if p.is_file() and p.stat().st_size <= MAX_PHOTO_UPLOAD_BYTES:
+            if p.is_file() and p.stat().st_size <= max_bytes:
                 raw = p.read_bytes()
                 return raw if detect_avatar_image_format(raw) else None
             return None
         if isinstance(obj, Mapping):
             for key in ("content", "bytes", "image_bytes", "data"):
                 if key in obj:
-                    got = SceneArtBackendsMixin._coerce_image_bytes(obj[key])
+                    got = SceneArtBackendsMixin._coerce_image_bytes(obj[key], max_bytes=max_bytes)
                     if got is not None:
                         return got
             for key in ("b64_json", "content_b64", "base64"):
@@ -1511,26 +1539,26 @@ class SceneArtBackendsMixin:
                 if isinstance(b64_val, str) and b64_val.strip():
                     try:
                         raw = base64.b64decode(b64_val.strip(), validate=True)
-                        if 12 <= len(raw) <= MAX_PHOTO_UPLOAD_BYTES and detect_avatar_image_format(raw):
+                        if 12 <= len(raw) <= max_bytes and detect_avatar_image_format(raw):
                             return raw
                     except Exception:
                         pass
             for key in ("path", "file_path", "image_path", "data_url"):
                 if key in obj:
-                    got = SceneArtBackendsMixin._coerce_image_bytes(obj[key])
+                    got = SceneArtBackendsMixin._coerce_image_bytes(obj[key], max_bytes=max_bytes)
                     if got is not None:
                         return got
             for key in ("images", "image_paths", "paths"):
                 seq = obj.get(key)
                 if isinstance(seq, (list, tuple)) and seq:
-                    got = SceneArtBackendsMixin._coerce_image_bytes(seq[0])
+                    got = SceneArtBackendsMixin._coerce_image_bytes(seq[0], max_bytes=max_bytes)
                     if got is not None:
                         return got
             return None
         for attr in ("content", "bytes", "image_bytes", "data", "path", "file_path", "image_path", "data_url"):
             val = getattr(obj, attr, None)
             if val is not None:
-                got = SceneArtBackendsMixin._coerce_image_bytes(val)
+                got = SceneArtBackendsMixin._coerce_image_bytes(val, max_bytes=max_bytes)
                 if got is not None:
                     return got
         return None

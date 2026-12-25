@@ -103,6 +103,7 @@ class SceneArtMediaJobsMixin:
         transit_mode: str = "",
         user_id: str = "",
         request_id: str = "",
+        max_bytes: int = MAX_PHOTO_UPLOAD_BYTES,
     ) -> dict[str, Any]:
         digest = hashlib.sha256(raw).hexdigest()
         eff_sha = str(sha256 or "").strip().lower() or digest
@@ -123,6 +124,7 @@ class SceneArtMediaJobsMixin:
             self._write_image_by_key(
                 self.photo_pins_dir, pin_key, raw, media_target=audience, pin_id=pin_id,
                 meta={"source": source_tag, "place_id": place_id, "art_key": eff_art, "sha256": eff_sha},
+                max_bytes=max_bytes,
             )
 
         try:
@@ -262,7 +264,7 @@ class SceneArtMediaJobsMixin:
                 ):
                     continue
                 raw = session.read(aid, sha256=digest)
-                clean, _, _ = sanitize_and_strip_exif(raw)
+                clean, _, _ = sanitize_and_strip_exif(raw, max_bytes=MAX_GENERATED_ARTIFACT_BYTES)
                 session.check()
                 current = self.service.storage.get_presence(rid)
                 if (not current or current.world_id != target.world_id
@@ -274,6 +276,7 @@ class SceneArtMediaJobsMixin:
                     raw=clean, media_target=target, role_id=rid, place_id=pid,
                     caption=f"{place.name} · 生活照", source_tag="companion_sync", artifact_id=aid,
                     taken_at=item.get("created_at"), sha256=digest,
+                    max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
                 )
                 if not pin.get("deduplicated"):
                     imported.append(pin)
@@ -806,6 +809,7 @@ class SceneArtMediaJobsMixin:
                                 art_key=art_key, caption=target_place.name, source_tag="scene_art",
                                 taken_at=original.get("taken_at") or art_info.get("generated_at"),
                                 capture=original, lat=original.get("lat"), lng=original.get("lng"),
+                                max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
                             )
                             pin_id = str(pin.get("pin_id") or "")
                 await _note_outcome(False, "already_cached")

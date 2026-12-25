@@ -258,11 +258,13 @@ class SceneArtProvidersMixin:
         meta: dict[str, Any] | None = None,
         media_target: MediaTarget | None = None,
         pin_id: str = "",
+        max_bytes: int = MAX_PHOTO_UPLOAD_BYTES,
     ) -> tuple[str, str, str]:
         if not _SAFE_KEY_RE.fullmatch(str(key or "")):
             raise ValueError("非法图片标识")
-        if not payload or len(payload) > MAX_PHOTO_UPLOAD_BYTES:
-            raise ValueError("图片为空或超过 8 MB 大小上限。")
+        if not payload or len(payload) > max_bytes:
+            limit_mb = max(1, max_bytes // (1024 * 1024))
+            raise ValueError(f"图片为空或超过 {limit_mb} MB 大小上限。")
         detected = detect_avatar_image_format(payload)
         if detected is None:
             raise ValueError("仅支持 PNG、JPEG 或 WebP 格式图片（已校验文件头魔数）。")
@@ -317,7 +319,7 @@ class SceneArtProvidersMixin:
             raw = path.read_bytes()
         except OSError:
             return None
-        if not raw or len(raw) > MAX_PHOTO_UPLOAD_BYTES:
+        if not raw or len(raw) > MAX_GENERATED_ARTIFACT_BYTES:
             return None
         if detect_avatar_image_format(raw) is None:
             return None
@@ -358,7 +360,7 @@ class SceneArtProvidersMixin:
             raw = path.read_bytes()
         except OSError:
             return None
-        if not raw or len(raw) > MAX_PHOTO_UPLOAD_BYTES:
+        if not raw or len(raw) > MAX_GENERATED_ARTIFACT_BYTES:
             return None
         if detect_avatar_image_format(raw) is None:
             return None
@@ -451,7 +453,7 @@ class SceneArtProvidersMixin:
             raw = path.read_bytes()
         except OSError:
             return None
-        if not raw or len(raw) > MAX_PHOTO_UPLOAD_BYTES or detect_avatar_image_format(raw) is None:
+        if not raw or len(raw) > MAX_GENERATED_ARTIFACT_BYTES or detect_avatar_image_format(raw) is None:
             return None
         digest = hashlib.sha256(raw).hexdigest()
         self.service.storage.backfill_legacy_media_file(
@@ -497,7 +499,7 @@ class SceneArtProvidersMixin:
             raw = path.read_bytes()
         except OSError:
             return None
-        if not raw or len(raw) > MAX_PHOTO_UPLOAD_BYTES:
+        if not raw or len(raw) > MAX_GENERATED_ARTIFACT_BYTES:
             return None
         detected = detect_avatar_image_format(raw)
         if detected is None:

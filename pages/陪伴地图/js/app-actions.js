@@ -143,10 +143,19 @@ export async function generateSceneArt(app, opts = {}) {
     if (res?.async && res?.job) {
       const job = { ...res.job, role_id: res.job.role_id || target.role_id, world_id: res.job.world_id || target.world_id, scope: res.job.scope || target.scope };
       const tracked = await app.artJobTracker.trackJob(job);
+      const alreadySettled =
+        job.status === "completed" || job.status === "failed" || Boolean(app.artJobTracker?.hasSettledJob?.(job.job_id));
       if (!silentFail) {
-        app.ui.toast(tracked === false
-          ? `任务已受理（${job.job_id}），追踪模块暂不可用，请稍后刷新查询，无需重复提交。`
-          : res.message || "已转入后台绘制，切换插件或刷新页面也不会丢失结果", tracked === false ? "warn" : undefined);
+        if (tracked === false) {
+          app.ui.toast(`任务已受理（${job.job_id}），追踪模块暂不可用，请稍后刷新查询，无需重复提交。`, "warn");
+        } else if (!alreadySettled) {
+          app.ui.toast(
+            res.message || "已转入后台绘制，切换插件或刷新页面也不会丢失结果",
+            "info",
+            3400,
+            { key: "art-job-queued" }
+          );
+        }
       }
       return true;
     }
